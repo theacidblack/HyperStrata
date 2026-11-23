@@ -64,8 +64,8 @@ void situ_rows(const float* gu, float* h, int n_ff, int rows, float beta, float 
 /// query's n_rel values (r) with rel_bias's column d, and 0 from `extent` on; a softmax with one more term of
 /// score 0 weighs the values.  With `window` > 0 only the keys at distances under it are read.  The cache's row
 /// of a position is the position, or its remainder by `ring` when ring > 0.  Head h reads the keys of head
-/// h / (n_head / n_kv).  `score` is scratch of ink_attend_floats() a token.  The q4_0 row is expanded into a small
-/// fp16 workspace in shared memory and read exactly as upstream's fp16 lane does.
+/// h / (n_head / n_kv).  `score` is scratch of ink_attend_floats() a token.  A q4_0 cache row is read where it
+/// lies: no expansion into a side workspace.
 struct InkAttn {
     const float* q = nullptr;        ///< rows * n_head * dim
     const float* r = nullptr;        ///< rows * n_head * n_rel
@@ -84,10 +84,8 @@ struct InkAttn {
     int room = 0;
     int rows = 0, n_head = 0, n_kv = 0, dim = 0, n_rel = 0, extent = 0, window = 0, ring = 0;
     float scale = 1.f;
-    /// INKLING2_Q4_FUSED=1: read the q4_0 rows where they lie instead of expanding each into the fp16 workspace.
-    bool q4_fused = false;
-    /// INKLING2_Q4_CHECK=1 (debug): compute each checked row by both reads, keep the workspace result, and report the
-    /// largest difference once a site through `check` (3 maxima, then 3 unsigned long long counts).
+    /// INKLING2_Q4_CHECK=1 (debug): compare each read row with a scalar reference in register, once a site, and
+    /// report the largest difference through `check` (3 maxima, then 3 unsigned long long counts).
     bool q4_check = false;
     float* check = nullptr;
 };

@@ -464,6 +464,11 @@ protected:
     /// The scores of a layer's router for n tokens, into rl_.  The engine's own: the router's matrix times the
     /// experts' input (xn_).
     virtual void router_scores(const Layer& L, int n);
+    /// What `rows` rows of the routed experts' products become: gu holds n_ff gate values and then n_ff up values a
+    /// row, and h gets n_ff values a row.  limit is the layer's limit on the up values.  The base's is GELU of the
+    /// gate when gelu_, else SiLU within limit.
+    virtual void experts_act(const float* gu, float* h, int n_ff, int rows, float limit,
+                             const ExpertScales* es) const;
     /// What is done to `rows` rows of logits on the card before they are copied out.
     virtual void finish_logits(float* logits, int rows) { (void) logits, (void) rows; }
     /// What a token's embedding is multiplied by on its way in.
@@ -484,10 +489,15 @@ protected:
     /// Which recording of a layer's head fits n tokens from pos().  Launches that are sized by the rows they read
     /// are recorded once for each size (room()), and the architecture numbers the sizes from 0.
     virtual int head_key(int il, int n) const { (void) il, (void) n; return 0; }
+    /// Which recording of a layer's tail fits n tokens: a recording numbered as the head's is.
+    virtual int tail_key(int il, int n) const { (void) il, (void) n; return 0; }
     /// layer_head() takes step()'s rows in one call: the products for every row at once, and each row's recurrent
     /// state and attention rows from its own sequence (rows_of_, seq_state(), seq_buf()), its position from at_.
     /// Otherwise step() runs the head a row at a time, with the row's sequence bound.
     virtual bool batch_heads() const { return false; }
+    /// read() may take a layer through every call's rows before the next layer does.  False: it takes each call
+    /// through the layers in order, which a model whose layers run more than once needs.
+    virtual bool reads_by_layer() const { return true; }
     /// The architecture's step() rows leave the recurrent state after a row at Row::snap (step() with guesses).
     virtual bool rows_snaps() const { return false; }
     /// While step() runs a head in one call: each row's sequence and position, row after row; else null.  snap: for
@@ -507,6 +517,10 @@ protected:
     /// The rotary position of a row of text: its place in the sequence, unless pictures before it took fewer
     /// positions than rows.
     virtual int64_t turn(int64_t row) const { return row; }
+    /// The layer the model runs after il: the base's is the next one.
+    virtual int next_layer(int il) const { return il + 1; }
+    /// How many layer runs a call makes: the base's is a run a layer.
+    virtual int visits() const { return hi_ - lo_; }
     /// The buffers that hold a row a token, and pos(), moved `by` rows on (back, when negative): a call for one
     /// token then works in the place of another row of a window (run()).  An architecture adds its own buffers
     /// that a layer's head leaves for the layer's tail.
@@ -717,6 +731,8 @@ protected:
     void* ev_out_[2] = {};    ///< marks the card done with a call in each half
     float rms_eps_ = 0;
     bool gelu_ = false;       ///< the routed experts' activation: GELU of the gate, else SiLU within the layer's limits
+    int visit_ = 0;           ///< which of a call's visits the engine is on: the loops set it before each run
+    float expert_situ_b_ = 0.f, expert_situ_lb_ = 0.f;   ///< SiTU's betas, on the gate and on the up values, when set
     std::vector<float> clamp_exp_, clamp_shexp_;   ///< a layer's SwiGLU limits: the routed experts', the shared one's
     /// a prompt batch's products go through guard_half_sums(): the model's activations can sum past a half's range
     /// in a block.  Off for the models whose sums stay in range: it cost LFM2.5 4% of a 30K prompt's read on a 5090.

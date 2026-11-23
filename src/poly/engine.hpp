@@ -85,6 +85,11 @@ struct Options {
                                   ///< below 0: as the two took the time between them; 0: none
     int expert_swaps = 64;        ///< experts on their way into the cache at a time while an answer is written, each
                                   ///< to the slot of one the answer uses less; 0: the cache stays as it was loaded
+    // Inkling 2 only: models of other families read neither, and ignore the two flags as they did before they existed.
+    std::string attn_requant;     ///< --attn-requant: its attention's six matrices quantized again to this type at
+                                  ///< load, fewer bytes a token than the file's own; empty: the file's types
+    bool loop_bf16 = false;       ///< --loop-bf16: its loop controllers' (lo, ld) matrices in BF16, not the file's
+                                  ///< F32: half the bytes a token, and a lossy path (--loop-bf16)
     int64_t ram_experts_mib = -2; ///< the memory this process holds for the experts outside VRAM, answer or not:
                                   ///< the ones used most lately are read into it from the files; the others are left
                                   ///< to the file cache, which gives them to whatever needs the memory, and come back
@@ -555,9 +560,11 @@ protected:
     /// The rows a call of n tokens leaves in r_, to h (pinned) for the next card's engine, which goes on from them.
     void hand_on(int64_t pos, int n, float* h);
     float* pass_rows(int n);
-    /// kGuessMat: quantized again to Q4_0, for a matrix only guesses are made with: a guess is checked, so a less
-    /// exact one costs a wrong guess now and then and no token.
+    /// kGuessMat: quantized again to guess_type_ (Q4_0, Q5_0 or IQ4_NL), for a matrix only guesses are made with: a
+    /// guess is checked, so a less exact one costs a wrong guess now and then and no token.  --attn-requant points
+    /// it at its type too: the attention's matrices are read every token, and the smaller ones leave the answers close.
     enum Want { kF32, kFloatMat, kAnyMat, kGuessMat };
+    uint32_t guess_type_ = 2;   ///< kGuessMat's type, GGML_TYPE_Q4_0 unless --attn-requant says Q5_0 (6) or IQ4_NL (20)
     Dev upload(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                float (*fix)(float) = nullptr);
     Dev upload_as(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
@@ -908,6 +915,8 @@ protected:
     std::vector<std::vector<int32_t>> stage_set_ahead_;
     int stage_kept_ = 0, stage_recopy_ = 0;       ///< INKLING2_STAGE_INFO: a read's retained and re-copied rounds
     int stage_copies_ = 0;                        ///< INKLING2_STAGE_INFO: a read's rounds copied into a slice
+    size_t stage_moved_ = 0;                      ///< INKLING2_STAGE_INFO: bytes of expert weights the read copied
+    std::vector<uint8_t> stage_seen_;             ///< INKLING2_STAGE_INFO: per layer, staged at least once this read
     int stage_calls_ = 0, stage_groups_ = 0;      ///< INKLING2_STAGE_INFO: the last read's calls and groups
     uint8_t* stage_base() const { return stage_at_ ? stage_at_ : stage_; }
     double ahead_ms_ = 0, route_ms_ = 0;          ///< what that layer's copy ahead took, and the card to its routing

@@ -90,6 +90,24 @@ void Inkling2::load_geometry() {
     // every expert's scale goes on its joined gate and up product, whatever the experts' type
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
     clamp_shexp_ = clamp_exp_;
+    // --attn-requant: the attention's six matrices quantized again to that type at load, fewer bytes a token than the
+    // file's own.  --loop-bf16: the loop controllers' matrices as BF16, half the bytes of their F32.  Both are this
+    // model's alone; another family never reads them, and neither touches the q4_0 KV caches or the context.
+    attn_type_ = opt_.attn_requant == "q4_0" ? 2 : opt_.attn_requant == "q5_0" ? 6 : opt_.attn_requant == "iq4_nl" ? 20 : 0;
+    if (!opt_.attn_requant.empty() && attn_type_ == 0)
+        throw std::runtime_error("--attn-requant takes q4_0, q5_0 or iq4_nl");
+    if (attn_type_) guess_type_ = attn_type_;
+    ctrl_bf16_ = opt_.loop_bf16;
+    if (attn_type_) {
+        const double bytes = (attn_type_ == 6 ? 22.0 : 18.0) / 32.0;   // Q5_0 a 22-byte block, Q4_0 and IQ4_NL 18
+        std::fprintf(stderr, "strata-poly: --attn-requant %s: the attention's six matrices quantized again at load, "
+                             "%.2f bytes a weight instead of the file's; the answers move a little\n",
+                     opt_.attn_requant.c_str(), bytes);
+    }
+    if (ctrl_bf16_) {
+        std::fprintf(stderr, "strata-poly: --loop-bf16: the loop controllers' matrices in BF16, not F32: half the "
+                             "bytes a token, on a lossy path, so the answers move a little\n");
+    }
 
     const MetaValue* pattern = find("attention.sliding_window_pattern");
     need(pattern && pattern->type == MetaType::ARRAY && (int) pattern->items.size() >= n_layer_,
@@ -137,6 +155,11 @@ void Inkling2::load_layer(int il) {
     Block& B = blocks_[(size_t) il];
     auto f32 = [&](const char* n, int64_t a, int64_t b = 1) { return upload(tensor(il, n), blk(il, n), a, b, kF32); };
     auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
+    // --attn-requant: the six matrices the attention reads every token, quantized again at load; the rest stay as the
+    // file has them (the sink and a full layer's convolution taps are small)
+    auto att = [&](const char* n, int64_t a, int64_t b) {
+        return upload(tensor(il, n), blk(il, n), a, b, attn_type_ ? kGuessMat : kAnyMat);
+    };
     const int64_t e = n_embd_, hq = (int64_t) n_head_ * head_dim_, kv = (int64_t) n_kv_ * head_dim_;
 
     if (il == 0) {
@@ -147,12 +170,12 @@ void Inkling2::load_layer(int il) {
     // The launches read the position on the card (at_) when they are recorded: head_key()/tail_key() give each of
     // the 48 applications its own graph.  The q4 debug check syncs and prints, so it stays on the one-by-one path.
     L.fixed = !q4_check_;
-    B.wq = mat("attn_q.weight", e, hq);
-    B.wk = mat("attn_k.weight", e, kv);
-    B.wv = mat("attn_v.weight", e, kv);
-    B.wo = mat("attn_output.weight", hq, e);
-    B.gate = mat("attn_gate.weight", e, hq);
-    B.rel = mat("attn_rel.weight", e, (int64_t) n_rel_ * n_head_);
+    B.wq = att("attn_q.weight", e, hq);
+    B.wk = att("attn_k.weight", e, kv);
+    B.wv = att("attn_v.weight", e, kv);
+    B.wo = att("attn_output.weight", hq, e);
+    B.gate = att("attn_gate.weight", e, hq);
+    B.rel = att("attn_rel.weight", e, (int64_t) n_rel_ * n_head_);
     B.sink = mat("attn_sink_proj.weight", e, n_head_);
     B.q_clip = f32("attn_q_clip.weight", head_dim_, n_head_);
     B.rel_clip = f32("attn_rel_clip.weight", n_rel_, n_head_);
@@ -181,11 +204,17 @@ void Inkling2::load_layer(int il) {
     B.ffn_norm = f32("ffn_norm.weight", e);
     if (il >= core_start_ && il < core_end_) {
         B.msg_query = f32("loop_msg_query.weight", e, kCtrl);
+        // --loop-bf16: a `fix` takes upload() past the file's F32 to the matrices' BF16; the kernels read both
+        auto ctl = [&](const std::string& n, int64_t a, int64_t b) {
+            return ctrl_bf16_ ? upload(tensor(il, n.c_str()), blk(il, n.c_str()), a, b, kFloatMat,
+                                       [](float v) { return v; })
+                              : f32(n.c_str(), a, b);
+        };
         for (int c = 0; c < kCtrl; ++c) {
             const std::string pre = std::string("loop_") + kCtrlName[c] + "_ctrl_";
-            B.ctrl[c].down = f32((pre + "down.weight").c_str(), 2 * e, rank_);
-            B.ctrl[c].gain = f32((pre + "gain.weight").c_str(), rank_, e);
-            B.ctrl[c].forget = f32((pre + "forget.weight").c_str(), rank_, e);
+            B.ctrl[c].down = ctl(pre + "down.weight", 2 * e, rank_);
+            B.ctrl[c].gain = ctl(pre + "gain.weight", rank_, e);
+            B.ctrl[c].forget = ctl(pre + "forget.weight", rank_, e);
         }
     }
     load_moe(il, false);

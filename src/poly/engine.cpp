@@ -1788,14 +1788,14 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
                                  std::to_string(n_out) + "]");
     const size_t bytes = home(*t).payload(*t), count = (size_t) t->elements();
     if (dense_) uploaded_.emplace_back(home(*t).data(*t), bytes);
-    if (want == kGuessMat && !fix && n_in % ggml_blck_size(GGML_TYPE_Q4_0) == 0 &&
+    if (want == kGuessMat && !fix && n_in % ggml_blck_size((ggml_type) guess_type_) == 0 &&
         ggml_get_type_traits((ggml_type) t->type)->to_float) {
-        const size_t row = ggml_row_size(GGML_TYPE_Q4_0, n_in), out = row * (size_t) n_out;
-        const Dev d{dense_ ? dense_ + dense_at_ : nullptr, (uint32_t) GGML_TYPE_Q4_0, (int) n_in, (int) n_out};
+        const size_t row = ggml_row_size((ggml_type) guess_type_, n_in), out = row * (size_t) n_out;
+        const Dev d{dense_ ? dense_ + dense_at_ : nullptr, guess_type_, (int) n_in, (int) n_out};
         dense_at_ += pad(out) + kTail;
         if (!dense_) return d;
         if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + t->name);
-        // a few thousand rows at a time, to floats and to Q4_0, on threads of their own: the engine's are not
+        // a few thousand rows at a time, to floats and to the type, on threads of their own: the engine's are not
         // started yet
         const size_t in_row = bytes / (size_t) n_out, rows = 4096;
         std::vector<uint8_t> q(out);
@@ -1808,7 +1808,7 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
             pool.run((int) ((m + 255) / 256), [&](int k) {
                 const size_t a = (size_t) k * 256, b = std::min(m, a + 256);
                 to_float(src + (r0 + a) * in_row, f.data() + a * n_in, (int64_t) ((b - a) * n_in));
-                ggml_quantize_chunk(GGML_TYPE_Q4_0, f.data() + a * n_in, q.data() + (r0 + a) * row, 0,
+                ggml_quantize_chunk((ggml_type) guess_type_, f.data() + a * n_in, q.data() + (r0 + a) * row, 0,
                                     (int64_t) (b - a), n_in, nullptr);
             });
         }
@@ -4343,8 +4343,16 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
     // whatever the buffer (or the read's slice of it) held, it holds other experts now
     if (stage_set_ >= 0 && stage_set_ < (int) stage_set_il_.size()) stage_set_il_[(size_t) stage_set_] = -1;
     staged_il_ = -1;
+    const int il = (int) (&L - layers_.data());
     const size_t step = L.gu_step, down_at = pad((size_t) m * step);
     const int per = (int) (chunk_bytes_ / (step + L.d_bytes));
+    // INKLING2_STAGE_INFO: every staging round, counted wherever it is asked for, and the weight bytes it moves.
+    ++stage_copies_;
+    if (il >= 0 && il < (int) stage_seen_.size()) {
+        if (stage_seen_[(size_t) il]) ++stage_recopy_;
+        else stage_seen_[(size_t) il] = 1;
+    }
+    stage_moved_ += (size_t) m * (step + L.d_bytes);
     for (int j0 = 0; j0 < m; j0 += per) {
         const size_t c = (size_t) std::min(per, m - j0);
         stage_turn_ ^= 1;
@@ -4353,7 +4361,6 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         ck(cudaEventSynchronize(left), "expert staging");
         // Under the RAM budget an expert outside kept_ comes from its pool_ slot, or else from the file, not the
         // mapping (read_file()).  Nothing takes a slot while a prompt batch is read.
-        const int il = (int) (&L - layers_.data());
         const auto put = [&](void* dst, const void* src, size_t bytes) {
             if (stream_stage_) stage_copy_streaming(dst, src, bytes);
             else std::memcpy(dst, src, bytes);
@@ -4445,10 +4452,6 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (mine && set_ok) ++stage_kept_;
     const bool early = n_ahead > 0 && !mine;
     if (early) {
-        if (set_ok) {
-            ++stage_copies_;
-            if (stage_set_il_[(size_t) stage_set_] == il) ++stage_recopy_;
-        }
         const Clock::time_point t = Clock::now();
         // the buffer is free once the layer before has read it
         ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "expert staging");
@@ -4723,10 +4726,6 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             } else if (r == 0 && early) {
                 ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ahead_, 0), "expert staging");
             } else if (rows > 0) {
-                if (set_ok) {
-                    ++stage_copies_;
-                    if (stage_set_il_[(size_t) stage_set_] == il) ++stage_recopy_;
-                }
                 stage(L, group_.data() + g0, m, st_, n_cpu > 0);
                 holds = r;
             }
@@ -5556,9 +5555,15 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     size_t stage_lent_arena = 0;   // VRAM the expert cache lent the group arena, given back at the read's end
     float* stage_arena = nullptr;  // a read's group arena: g calls' parts, freed at the read's end
     int stage_group_size = 0;      // the calls in one group of a read, as the info line reports it
+    size_t stage_one_expert = 0;   // the largest expert's bytes across the model's layers, for the info line
+    int stage_group_cap = 0;       // the staging buffer's cap on a group, as the info line reports it
+    const char* stage_group_cap_why = "not computed";  // what set that cap
+    bool stage_group_default_cap = false;  // the default eight calls set the cap, and it is what bounds the group
     bool stage_group_short = false;  // the arena could not hold every call, even after the cache lent it VRAM
     bool stage_group_shrank = false; // the arena ended below what free VRAM alone held: must not happen
     stage_kept_ = stage_recopy_ = stage_copies_ = 0;
+    stage_moved_ = 0;
+    stage_seen_.assign(layers_.size(), 0);
     stage_calls_ = stage_groups_ = 0;
     if (stage_layers() > 1 && slice > 0) {
         size_t free_b = 0, total_b = 0;
@@ -5629,19 +5634,25 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (info) {
             const size_t lent_total = (lent_slices + lent_arena) >> 20;
             char note[160] = "";
+            if (stage_group_default_cap && stage_group_size < stage_calls_)
+                std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note),
+                              ", the default cap of 8 bounds the group");
             if (stage_group_short)
                 std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note),
                               ", VRAM short: the group could not take every call");
             if (stage_group_shrank)   // the borrow must never end below what free VRAM alone held
                 std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note),
                               ", group below pre-lend size (must not happen)");
-            char line[480];
+            char line[640];
             const int len = std::snprintf(
                 line, sizeof line,
-                "strata-poly: inkling2 stage: calls %d, groups %d, group size %d, lent %zu MiB, slices %d, "
-                "copies %d, re-copied %d, cache before/after %zu/%zu MiB%s",
-                stage_calls_, stage_groups_, stage_group_size, lent_total,
+                "strata-poly: inkling2 stage: calls %d, groups %d, group size %d, cap %d (%s), lent %zu MiB, "
+                "slices %d, copies %d, re-copied %d, stage %zu/%zu MiB, layer experts %d x %zu B, picks %zu, "
+                "bytes %zu MiB, cache before/after %zu/%zu MiB%s",
+                stage_calls_, stage_groups_, stage_group_size, stage_group_cap, stage_group_cap_why, lent_total,
                 (int) (stage_set_il_.empty() ? 1 : stage_set_il_.size()), stage_copies_, stage_recopy_,
+                stage_bytes_ >> 20, stage_wide_ >> 20, n_expert_, stage_one_expert,
+                (size_t) stage_group_size * (size_t) rows_ * (size_t) n_used_, stage_moved_ >> 20,
                 cache_before >> 20, arena_.mapped >> 20, note);
             if (len > 0) {
                 std::fprintf(stderr, "%s\n", line);
@@ -5684,17 +5695,64 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         int g = n_calls;
         if (free_b > keep) g = std::min(g, std::max(1, (int) ((free_b - keep) / row_bytes)));
         const int g_free = g;   // what free VRAM alone holds, and the floor the borrow must never fall below
+        // What the staging buffer holds sets the group's ceiling: one layer's distinct experts, from stage_wide_ and
+        // the largest expert.  A group of g calls routes g * rows_ * n_used_ picks over n_expert_ experts, whose
+        // expected distinct count is the occupancy estimate below.  The largest g that still fits is the cap.
+        for (int il = 0; il < n_layer_; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (L.moe) stage_one_expert = std::max(stage_one_expert, L.gu_step + L.d_bytes);
+        }
+        const size_t cap_experts = stage_one_expert > 0 ? stage_wide_ / stage_one_expert : (size_t) n_expert_;
+        int cap = n_calls;
+        stage_group_cap_why = "the staging buffer holds the layer";
+        if (n_used_ > 0 && rows_ > 0 && cap_experts < (size_t) n_expert_) {
+            const double E = (double) n_expert_, per_call = (double) rows_ * n_used_;
+            cap = 1;
+            for (int gg = n_calls; gg >= 1; --gg) {
+                const double picks = per_call * (double) gg;
+                if (E * (1.0 - std::pow(1.0 - 1.0 / E, picks)) <= (double) cap_experts) {
+                    cap = gg;
+                    break;
+                }
+            }
+            stage_group_cap_why = "the staging buffer's capacity";
+        }
+        // A group of every call the card can hold is not the fastest: at a 13k read, group 8 took 17 s where the
+        // computed 14 took 43-60 s, the extra calls costing the layer's experts a re-copy and buying nothing.  So
+        // the default caps a group at eight calls; a smaller computed cap still decides.
+        const int kGroupCapDefault = 8;
+        const int cap_fits = cap;   // what free VRAM and the staging buffer hold: a larger group cannot be staged
+        if (cap > kGroupCapDefault) {
+            cap = kGroupCapDefault;
+            stage_group_cap_why = "the default cap of 8 calls";
+            stage_group_default_cap = true;
+        }
+        // INKLING2_GROUP_MAX: a test's hard cap, after every other rule, including the borrow.  It may raise the
+        // group past the default again (the A/B control arm), up to what the staging buffer and VRAM hold.
+        if (const char* v = std::getenv("INKLING2_GROUP_MAX")) {
+            const int forced = std::atoi(v);
+            if (forced > 0) {
+                cap = std::min(forced, cap_fits);
+                stage_group_cap_why =
+                    forced > cap_fits ? "INKLING2_GROUP_MAX, bounded by the staging buffer and free VRAM"
+                                      : "INKLING2_GROUP_MAX";
+                stage_group_default_cap = false;
+            }
+        }
+        stage_group_cap = cap;
+        const int target = std::min(n_calls, std::max(1, cap));
+        g = std::min(g, target);
         // Free VRAM alone falls short of one group of every call: the expert cache lends the difference, as it lends
         // the staging slices above.  Its least used experts go, with a floor of a quarter of the cache as it is now
         // (and 768 MiB), and it lends at most 60% of itself in one read.  The lend goes back at the read's end.
         // When free VRAM already holds every call (g == n_calls) nothing is borrowed: the short read keeps its path.
-        if (g < n_calls && arena_.mapped > 0) {
+        if (g < target && arena_.mapped > 0) {
             const size_t cache_now = arena_.mapped;
             const size_t floor = std::max(cache_now / 4, (size_t) 768 << 20);
             if (cache_now > floor) {
-                const size_t cap = std::min(cache_now - floor, cache_now / 5 * 3);
-                const size_t missing = (size_t) (n_calls - g) * row_bytes;
-                const size_t lend = std::min(missing, cap);
+                const size_t lend_cap = std::min(cache_now - floor, cache_now / 5 * 3);
+                const size_t missing = (size_t) (target - g) * row_bytes;
+                const size_t lend = std::min(missing, lend_cap);
                 if (lend > 0) {
                     const size_t had = arena_.mapped;
                     shrink_cache(lend);
@@ -5703,7 +5761,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
                         if (free_b > keep)
                             g = std::max(g_free,
-                                         std::min(n_calls, std::max(1, (int) ((free_b - keep) / row_bytes))));
+                                         std::min(target, std::max(1, (int) ((free_b - keep) / row_bytes))));
                     }
                 }
             }
@@ -5714,10 +5772,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             g = (g + 1) / 2;
         }
         if (!stage_arena) g = 1;   // one call a group, in r_'s own part
-        stage_group_shrank = g < g_free;   // the borrow must not end below what free VRAM alone held
+        stage_group_shrank = g < std::min(g_free, target);   // the borrow must not end below what free VRAM held
         const int groups = (n_calls + g - 1) / g;
         stage_group_size = g;
-        stage_group_short = g < n_calls;   // the arena stayed below the calls, so the info line says so
+        // the arena stayed below what the staging buffer and VRAM hold, so the info line says VRAM was short
+        stage_group_short = g < std::min(n_calls, cap_fits);
         stage_calls_ = n_calls;
         stage_groups_ = groups;
         const int runs = visits(), turns = runs + (draft_ ? 1 : 0), steps = groups * turns;

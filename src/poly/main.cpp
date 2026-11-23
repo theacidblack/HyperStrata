@@ -1498,6 +1498,12 @@ void usage() {
                  "  --tail-skip N          an expert outside VRAM that every token of a window ranks at place N+1\n"
                  "                         or later among its experts is left out: faster, and the answers move a\n"
                  "                         little (default 0 = none is; setup gives Qwen3.6 6)\n"
+                 "  --attn-requant TYPE    Inkling 2: its attention's matrices quantized again to TYPE (q5_0, q4_0\n"
+                 "                         or iq4_nl) at load: fewer bytes a token, and the answers move a little\n"
+                 "                         (default: the file's types; setup gives an 8 GB card q5_0).  Not a KV\n"
+                 "                         format: the caches stay q4_0\n"
+                 "  --loop-bf16            Inkling 2: its loop controllers' matrices in BF16, not F32: half the bytes\n"
+                 "                         a token, on a lossy path (default off)\n"
                  "  --skip-weight F        in place of --tail-skip: an expert outside VRAM that every token of a\n"
                  "                         window weighs under F of its experts' weight is left out (default 0 = off)\n"
                  "  --cache-bias F         qwen35moe: a token's router scores get F added for each expert in VRAM\n"
@@ -1588,6 +1594,8 @@ int main(int argc, char** argv) {
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
         else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
+        else if (a == "--attn-requant") o.attn_requant = val();
+        else if (a == "--loop-bf16") o.loop_bf16 = true;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
         else if (a == "--cache-bias") o.cache_bias = (float) std::atof(val());
         else if (a == "--layer-split") o.layer_split = val();
@@ -1679,6 +1687,9 @@ int main(int argc, char** argv) {
                                  "at place %d or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns "
                                  "it off\n",
                          o.tail_skip, o.tail_skip + 1);
+        if (o.expert_swaps == 0)
+            std::fprintf(stderr, "strata-poly: expert swaps 0: the cache stays as it was loaded, so an expert the "
+                                 "answer asks for that is not in it comes from RAM or the disk\n");
         // Pages on another node than the threads are read at about two thirds of the speed.  The file cache puts a
         // page on the node of whatever read it first, so a file read back by something else lands on any.
         const bool far = engine.numa_share() > 0.0 && engine.numa_share() < 0.95;

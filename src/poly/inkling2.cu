@@ -333,34 +333,6 @@ constexpr int kValueWarps = 24;   // its sums and the row workspace fit 48 KiB t
 constexpr size_t kValueShared = size_t(36) << 10;
 static_assert(kMaxPer * kValueKeys <= 32, "a warp's weights are a lane each");
 
-// A q4_0 row's head g, expanded by its warp into `dst` (dim halves) as ggml Q4_0 dequantizes it: a 32-value block's
-// byte j holds values j and j + 16 as its low and high nibbles, value = (nibble - 8) * scale.
-__device__ __forceinline__ void q4_row(const Kvq4& c, long long row, int n_kv, int dim, int g, __half* dst) {
-    const int n = n_kv * dim;
-    const uint8_t* q = c.quants + (size_t) row * (size_t) (n / 2);
-    const __half* sc = (const __half*) c.scales + (size_t) row * (size_t) (n / 32);
-    for (int i = threadIdx.x & 31; i < dim; i += 32) {
-        const int v = g * dim + i, b = v >> 5;
-        const uint8_t byte = q[size_t(b) * 16 + (v & 15)];
-        const int nib = (v & 16) ? (byte >> 4) : (byte & 15);
-        dst[i] = __float2half((float) (nib - 8) * __half2float(sc[b]));
-    }
-    __syncwarp();
-}
-
-// A lane's share of a head's row of the cache, which the warp reads side by side: n halves of the row's 32 * n, as
-// floats.  The rest of out is 0.
-__device__ __forceinline__ void lane_halves(const __half* head, int lane, int n, float* out) {
-    const __half2* p = (const __half2*) (head + lane * n);
-#pragma unroll
-    for (int c = 0; c < kLaneHalves / 2; ++c) {
-        float2 f = make_float2(0.0f, 0.0f);
-        if (2 * c < n) f = __half22float2(p[c]);
-        out[2 * c] = f.x;
-        out[2 * c + 1] = f.y;
-    }
-}
-
 // The fused read: a lane's `n` values of a q4_0 row's head g, straight from the nibbles.  dev's proven arithmetic
 // (kernels.cu:1667-1678, attn_split_kernel) and block order: ggml Q4_0, values j and j + 16 share byte j as its low
 // and high nibbles; g * dim is a multiple of 32, so the lane's values lie in one 32-value block, byte
@@ -380,6 +352,15 @@ __device__ __forceinline__ void q4_lane(const Kvq4& c, long long row, int n_kv, 
         out[j] = j < n ? ((float) (hi ? (b[j] >> 4) : (b[j] & 15)) - 8.f) * s : 0.0f;
 }
 
+// The debug check's scalar reference: value `i` of a q4_0 row's head g, one value at a time, its byte and scale
+// looked up from the value's index instead of q4_lane()'s per-lane block arithmetic.  In register: no copy.
+__device__ __forceinline__ float q4_ref(const Kvq4& c, long long row, int n_kv, int dim, int g, int i) {
+    const int width = n_kv * dim, v = g * dim + i, b = v >> 5;
+    const uint8_t byte = c.quants[(size_t) row * (size_t) (width / 2) + (size_t) b * 16 + (size_t) (v & 15)];
+    const float s = __half2float(((const __half*) c.scales)[(size_t) row * (size_t) (width / 32) + (size_t) b]);
+    return (float) (((v & 16) ? (byte >> 4) : (byte & 15)) - 8) * s;
+}
+
 // The debug check's one site: the largest |diff| and the count of its values, into a.check (the 3 maxima, then the
 // 3 counts at check + 4 as unsigned long long).
 __device__ __forceinline__ void q4_ck_add(float* check, int idx, float diff, unsigned long long count) {
@@ -390,15 +371,14 @@ __device__ __forceinline__ void q4_ck_add(float* check, int idx, float diff, uns
 // The scores of a token's heads on one key head (blockIdx.x) against a block of keys (blockIdx.y).  A warp has
 // kScoreKeys keys, one at a time: its lanes read the key side by side, once for all of the group's heads, and their
 // products with the queries are summed across the warp.  The bias's products are the first n_rel lanes'.
-// t0 is the launch's first token among the call's, nk_max the scores a head has room for.  Q4: the fused read.
-// CHECK (debug, INKLING2_Q4_CHECK=1): both reads of the same row, the workspace's into k[u], the fused one compared
-// against it; the model keeps the workspace's.
-template <bool Q4, bool CHECK>
+// t0 is the launch's first token among the call's, nk_max the scores a head has room for.
+// Q4 rows are read in place by q4_lane().  CHECK (debug, INKLING2_Q4_CHECK=1): the same value from q4_ref() beside
+// the lane, compared and reported; the model keeps the fused lane's.
+template <bool CHECK>
 __global__ void ink_score_kernel(InkAttn a, int t0, int nk_max) {
     __shared__ float qs[kMaxPer * 128];
     __shared__ float rs[kMaxPer * 32];
     __shared__ float sinks[kMaxPer];
-    __shared__ __half rows[kScoreWarps][128];
     const int per = a.n_head / a.n_kv, lh = a.dim / 32;
     const int tt = blockIdx.x / a.n_kv, g = blockIdx.x % a.n_kv, t = t0 + tt;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -427,22 +407,14 @@ __global__ void ink_score_kernel(InkAttn a, int t0, int nk_max) {
 #pragma unroll
     for (int u = 0; u < kScoreKeys; ++u) {
         if (j0 + u < j1) {
-            if (CHECK) {   // DEBUG: the workspace read the model keeps, and the fused one beside it
-                q4_row(a.keys, row, a.n_kv, a.dim, g, rows[warp]);
-                lane_halves(rows[warp], lane, lh, k[u]);
-                float f[kLaneHalves];
-                q4_lane(a.keys, row, a.n_kv, a.dim, g, lane, lh, f);
+            q4_lane(a.keys, row, a.n_kv, a.dim, g, lane, lh, k[u]);
+            if (CHECK) {   // DEBUG: the scalar reference beside the fused lane
                 float m = 0.0f;
 #pragma unroll
                 for (int c = 0; c < kLaneHalves; ++c)
-                    if (c < lh) m = fmaxf(m, fabsf(f[c] - k[u][c]));
+                    if (c < lh) m = fmaxf(m, fabsf(q4_ref(a.keys, row, a.n_kv, a.dim, g, lane * lh + c) - k[u][c]));
                 m = warp_max(m);
                 if (lane == 0) q4_ck_add(a.check, 0, m, (unsigned long long) (WARP * lh));
-            } else if (Q4) {
-                q4_lane(a.keys, row, a.n_kv, a.dim, g, lane, lh, k[u]);
-            } else {
-                q4_row(a.keys, row, a.n_kv, a.dim, g, rows[warp]);
-                lane_halves(rows[warp], lane, lh, k[u]);
             }
             const long long dist = p - (lo + j0 + u);
             rb[u] = lane < a.n_rel && dist < a.extent ? a.rel_bias[size_t(dist) * a.n_rel + lane] : 0.0f;
@@ -490,11 +462,10 @@ __global__ void ink_softmax_kernel(InkAttn a, int t0, int nk_max, float* norm) {
 // The values' sums under the weights for a token's heads on one key head (blockIdx.x), a block of keys
 // (blockIdx.y), into parts: `dim` values a head and a block.  A warp has kValueKeys values, one at a time, read as
 // the score kernel reads a key; a lane holds one of the warp's weights, a head and a key each.  The warps' sums are
-// added in their order.  Q4: the fused read (q4_lane()).  CHECK (debug): both reads, the workspace's kept.
-template <bool Q4, bool CHECK>
+// added in their order.  Q4 rows are read in place by q4_lane().  CHECK (debug): q4_ref() beside it.
+template <bool CHECK>
 __global__ void __launch_bounds__(1024) ink_value_kernel(InkAttn a, int t0, int nk_max, float* parts, int n_parts) {
     extern __shared__ float sums[];   // a warp's, a head of the group: dim
-    __shared__ __half rows[kValueWarps][128];
     const int per = a.n_head / a.n_kv, lh = a.dim / 32;
     const int tt = blockIdx.x / a.n_kv, g = blockIdx.x % a.n_kv, t = t0 + tt;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, warps = blockDim.x / 32;
@@ -518,22 +489,14 @@ __global__ void __launch_bounds__(1024) ink_value_kernel(InkAttn a, int t0, int 
 #pragma unroll
     for (int u = 0; u < kValueKeys; ++u) {
         if (j0 + u < j1) {
-            if (CHECK) {   // DEBUG: the workspace read the model keeps, and the fused one beside it
-                q4_row(a.vals, row, a.n_kv, a.dim, g, rows[warp]);
-                lane_halves(rows[warp], lane, lh, v[u]);
-                float f[kLaneHalves];
-                q4_lane(a.vals, row, a.n_kv, a.dim, g, lane, lh, f);
+            q4_lane(a.vals, row, a.n_kv, a.dim, g, lane, lh, v[u]);
+            if (CHECK) {   // DEBUG: the scalar reference beside the fused lane
                 float m = 0.0f;
 #pragma unroll
                 for (int c = 0; c < kLaneHalves; ++c)
-                    if (c < lh) m = fmaxf(m, fabsf(f[c] - v[u][c]));
+                    if (c < lh) m = fmaxf(m, fabsf(q4_ref(a.vals, row, a.n_kv, a.dim, g, lane * lh + c) - v[u][c]));
                 m = warp_max(m);
                 if (lane == 0) q4_ck_add(a.check, 1, m, (unsigned long long) (WARP * lh));
-            } else if (Q4) {
-                q4_lane(a.vals, row, a.n_kv, a.dim, g, lane, lh, v[u]);
-            } else {
-                q4_row(a.vals, row, a.n_kv, a.dim, g, rows[warp]);
-                lane_halves(rows[warp], lane, lh, v[u]);
             }
             if (++row == a.ring) row = 0;
         }
@@ -593,8 +556,8 @@ int value_warps(int n_head, int n_kv, int dim) {
 // softmax kept as it goes, so no score leaves the registers.  A score is what ink_attend() makes of it: the query
 // rounded to halves, its product with the key summed in floats and times the scale, plus the bias by distance (r
 // against rel_bias's column), less the sink.  A weight is rounded to a half for the values' product, and the softmax
-// has one more term of score 0.  The q4_0 rows are expanded into the fp16 shared workspace the fetch fills, so the
-// products are the fp16 lane's.
+// has one more term of score 0.  The q4_0 bytes are staged a tile of rows at a time and expanded in shared into the
+// mma's fp16 operand layout; nothing expands the cache into a side workspace and reads it back.
 #if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
 #define INK_FLASH 0
 #else
@@ -640,43 +603,6 @@ template <int ahead> __device__ __forceinline__ void ink_cp_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(ahead));
 }
 
-// Eight values of a q4_0 cache row's head g from `base`, as halves: value = (nibble - 8) * scale a 32-value block.
-// base is a multiple of 8, so the eight are one block's.
-__device__ __forceinline__ uint4 q4_eight(const Kvq4& c, long long row, int n_kv, int dim, int g, int base) {
-    const int n = n_kv * dim;
-    const uint8_t* q = c.quants + (size_t) row * (size_t) (n / 2);
-    const __half* sc = (const __half*) c.scales + (size_t) row * (size_t) (n / 32);
-    uint32_t h[4];
-#pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        const int v0 = g * dim + base + 2 * e, b = v0 >> 5;
-        const uint8_t b0 = q[size_t(b) * 16 + (v0 & 15)];
-        const uint8_t b1 = q[size_t(b) * 16 + ((v0 + 1) & 15)];
-        const float scale = __half2float(sc[b]);
-        const float x0 = (float) (((v0 & 16) ? (b0 >> 4) : (b0 & 15)) - 8) * scale;
-        const float x1 = (float) ((((v0 + 1) & 16) ? (b1 >> 4) : (b1 & 15)) - 8) * scale;
-        h[e] = ink_h2(x0, x1);
-    }
-    return make_uint4(h[0], h[1], h[2], h[3]);
-}
-
-// One 32-value block of a q4_0 row's head g as halves, straight from the nibbles: dev's attn_split order
-// (kernels.cu:1667-1678): byte j holds values j and j + 16 as its low and high nibbles, scale a block, and
-// value = (nibble - 8) * scale.  `blk` is the block within the head; dst is 32 halves.
-__device__ __forceinline__ void q4_block_to(__half* dst, const Kvq4& c, long long row, int n_kv, int dim, int g,
-                                            int blk) {
-    const int width = n_kv * dim;
-    const uint8_t* q = c.quants + (size_t) row * (size_t) (width / 2) + (size_t) g * (dim / 2) + (size_t) blk * 16;
-    const __half* sc = (const __half*) c.scales + (size_t) row * (size_t) (width / 32) + (size_t) g * (dim / 32);
-    const float s = __half2float(sc[blk]);
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const uint8_t b = q[j];
-        dst[j] = __float2half(((float) (b & 15) - 8.f) * s);
-        dst[j + 16] = __float2half(((float) (b >> 4) - 8.f) * s);
-    }
-}
-
 constexpr int kFlashTokens = 64, kFlashKeys = 64, kFlashRow = 128 + 8, kFlashRel = 16;
 constexpr size_t kFlashKv = size_t(4) * kFlashKeys * kFlashRow * sizeof(__half);
 
@@ -717,7 +643,7 @@ __global__ void __launch_bounds__(kFlashTokens / 16 * G * 32, 1) ink_flash_kerne
     // The tile's K and V fetched a row at a time with cp.async: a row's 64 quant bytes and 4 scales, K and V, are
     // copied into one of two shared slots while the row before is expanded from the other.  The expansion is the
     // fused q4 read (values j and j+16 share byte j, (nibble - 8) * block scale), so the shared layout and every
-    // product after it are unchanged; the workspace check (CHECK) compares the same two formulas on the staged row.
+    // product after it are unchanged; the CHECK compares it with q4_ref()'s scalar read of the same cache value.
     __shared__ __align__(16) uint8_t q4row[2][160];   // K quants 0..63, K scales 64..71; V quants 80..143, V scales 144..151
     const auto fetch = [&](int buf, long long k0) {
         const int width = a.n_kv * DIM;
@@ -755,10 +681,15 @@ __global__ void __launch_bounds__(kFlashTokens / 16 * G * 32, 1) ink_flash_kerne
             const float vx = (float) ((hi ? (vb >> 4) : (vb & 15)) - 8) * vsc;
             ks[buf][r][v] = __float2half(kx);
             vs[buf][r][v] = __float2half(vx);
-            if (CHECK) {   // DEBUG: the workspace route's value, from the same staged row
-                const float rk = (float) ((hi ? (kb >> 4) : (kb & 15)) - 8) * ksc;
-                const float rv = (float) ((hi ? (vb >> 4) : (vb & 15)) - 8) * vsc;
-                q4_ck_add(a.check, 2, fabsf(rk - kx) + fabsf(rv - vx), 2);
+            if (CHECK) {   // DEBUG: the same value from the cache by the scalar reference
+                const long long key = k0 + r;
+                const long long top = a.pos + min(t0 + kFlashTokens, a.rows);
+                if (key >= lo && key < top) {
+                    const long long row = a.ring > 0 ? key % a.ring : key;
+                    const float rk = q4_ref(a.keys, row, a.n_kv, DIM, g, v);
+                    const float rv = q4_ref(a.vals, row, a.n_kv, DIM, g, v);
+                    q4_ck_add(a.check, 2, fabsf(rk - kx) + fabsf(rv - vx), 2);
+                }
             }
         };
         const auto in = [&](long long key) { return key >= lo && key < hi; };
@@ -1195,33 +1126,27 @@ void ink_attend(const InkAttn& a, void* stream) {
     float* norm = a.score + (size_t) chunk * a.n_head * nk_max;
     float* parts = norm + (size_t) chunk * a.n_head;
     const cudaStream_t s = cs(stream);
-    // DEBUG (INKLING2_Q4_CHECK=1): the first launch of this site computes both reads and reports the difference; the
-    // model keeps the workspace's.  Unset or already reported, this is false and nothing is added.
+    // DEBUG (INKLING2_Q4_CHECK=1): the first launch of this site compares each read with q4_ref() and reports the
+    // difference; the model keeps the fused lane's.  Unset or already reported, this is false and nothing is added.
     static bool checked = false;
     const bool check = a.q4_check && a.check && !checked;
     if (check) cudaMemsetAsync(a.check, 0, 10 * sizeof(float), s);
     for (int t0 = 0; t0 < a.rows; t0 += chunk) {
         const int m = std::min(chunk, a.rows - t0);
         if (check) {
-            ink_score_kernel<true, true><<<dim3(m * a.n_kv, score_blocks), kScoreWarps * 32, 0, s>>>(a, t0, nk_max);
-        } else if (a.q4_fused) {
-            ink_score_kernel<true, false><<<dim3(m * a.n_kv, score_blocks), kScoreWarps * 32, 0, s>>>(a, t0, nk_max);
+            ink_score_kernel<true><<<dim3(m * a.n_kv, score_blocks), kScoreWarps * 32, 0, s>>>(a, t0, nk_max);
         } else {
-            ink_score_kernel<false, false><<<dim3(m * a.n_kv, score_blocks), kScoreWarps * 32, 0, s>>>(a, t0, nk_max);
+            ink_score_kernel<false><<<dim3(m * a.n_kv, score_blocks), kScoreWarps * 32, 0, s>>>(a, t0, nk_max);
         }
         ink_softmax_kernel<<<dim3(m * a.n_head), kAttnThreads, 0, s>>>(a, t0, nk_max, norm);
         if (check) {
-            ink_value_kernel<true, true><<<dim3(m * a.n_kv, n_parts), warps * 32,
-                                            (size_t) warps * group * a.dim * sizeof(float), s>>>(a, t0, nk_max, parts,
-                                                                                                 n_parts);
-        } else if (a.q4_fused) {
-            ink_value_kernel<true, false><<<dim3(m * a.n_kv, n_parts), warps * 32,
-                                             (size_t) warps * group * a.dim * sizeof(float), s>>>(a, t0, nk_max, parts,
-                                                                                                  n_parts);
+            ink_value_kernel<true><<<dim3(m * a.n_kv, n_parts), warps * 32,
+                                        (size_t) warps * group * a.dim * sizeof(float), s>>>(a, t0, nk_max, parts,
+                                                                                             n_parts);
         } else {
-            ink_value_kernel<false, false><<<dim3(m * a.n_kv, n_parts), warps * 32,
-                                              (size_t) warps * group * a.dim * sizeof(float), s>>>(a, t0, nk_max, parts,
-                                                                                                   n_parts);
+            ink_value_kernel<false><<<dim3(m * a.n_kv, n_parts), warps * 32,
+                                        (size_t) warps * group * a.dim * sizeof(float), s>>>(a, t0, nk_max, parts,
+                                                                                             n_parts);
         }
         ink_join_kernel<<<dim3(m * a.n_head), 128, 0, s>>>(a, t0, parts, n_parts, norm);
     }
@@ -1249,8 +1174,9 @@ bool ink_attend_batch(const InkAttn& a, void* stream) {
             throw std::runtime_error(std::string("ink_attend_batch: shared memory: ") + cudaGetErrorString(e));
         kernel<<<dim3(grid((size_t) a.rows, kFlashTokens), a.n_kv), kFlashTokens / 16 * g * 32, smem, cs(stream)>>>(a);
     };
-    // DEBUG (INKLING2_Q4_CHECK=1): the first fetch computes both the block expand and the workspace expansion and
-    // reports the difference; the shared layout keeps the workspace's.  Unset or reported, nothing is added.
+    // DEBUG (INKLING2_Q4_CHECK=1): the first fetch compares each expanded value with q4_ref()'s scalar read of the
+    // same cache value and reports the difference; the shared layout keeps the fused expansion's.  Unset or
+    // reported, nothing is added.
     static bool checked = false;
     const bool check = a.q4_check && a.check && !checked;
     if (check) cudaMemsetAsync(a.check, 0, 10 * sizeof(float), cs(stream));

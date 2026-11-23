@@ -36,7 +36,12 @@ void Inkling2::load_geometry() {
     opt_.draft = false;
     need(opt_.batch == 0, "Inkling 2 runs one sequence (--batch is not supported for it yet)");
     need(opt_.layer_split.empty(), "Inkling 2 runs on one card (--layer-split is not supported for it yet)");
-    need(opt_.kv_format == KvFmt::kQ4_0, "Inkling 2's attention caches are q4_0: --kv q4_0");
+    need(opt_.kv_format == KvFmt::kQ4_0 || !opt_.kv_given,
+         "Inkling 2's attention caches are q4_0: --kv q4_0 (its only format)");
+    if (!opt_.kv_given) {
+        opt_.kv_format = KvFmt::kQ4_0;
+        std::fprintf(stderr, "strata-poly: Inkling 2: --kv not given, using q4_0, the model's only cache format\n");
+    }
     load_shape();
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
     auto first_u = [&](const char* key) {   // a number, or a list's first where every layer has the same
@@ -130,21 +135,16 @@ void Inkling2::load_geometry() {
     if (split_read) opt_.prompt_batch = 1;
     // Default ON since 2026-11-24: the attention reads the q4_0 rows in place (the fused nibble lane and the block
     // fetch) instead of expanding each row into the fp16 workspace.  Measured on a 19,020-token read, same binary:
-    // 34 s / 559 tok/s with it, 42 s / 453 tok/s on the workspace route, and 40.6 against 37.8 tok/s decode.
-    // INKLING2_Q4_FUSED=0 keeps the workspace route for an A/B.
-    static const bool q4_fused = [] {
-        const char* v = std::getenv("INKLING2_Q4_FUSED");
-        return v == nullptr || v[0] != '0';
-    }();
-    q4_fused_ = q4_fused;
+    // 34 s / 559 tok/s with it, 42 s / 453 tok/s on the workspace route, and 40.6 against 37.8 tok/s decode.  The
+    // workspace route is gone: there is no switch back to it.
     // A/B switch, default on: INKLING2_GROUP_READ=0 makes reads_by_layer() false, so read() takes each call through
     // eval() as it did before the grouped path (the base guard is untouched).  Read here, once.
     group_read_ = [] {
         const char* v = std::getenv("INKLING2_GROUP_READ");
         return !(v && v[0] == '0');
     }();
-    // DEBUG, off unless INKLING2_Q4_CHECK=1: the attention computes each checked row by both reads (the fused q4 lane
-    // and the fp16 workspace expansion), reports the largest difference once a site, and keeps the workspace's result.
+    // DEBUG, off unless INKLING2_Q4_CHECK=1: the attention compares each checked read row with a scalar reference
+    // in register (q4_ref), reports the largest difference once a site, and keeps the fused lane's result.
     static const bool q4_check = [] {
         const char* v = std::getenv("INKLING2_Q4_CHECK");
         return v && v[0] == '1';
@@ -461,7 +461,6 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     a.window = B.swa ? window_ : 0;
     a.ring = B.swa ? ring_ : 0;
     a.scale = 1.f / std::sqrt((float) head_dim_);
-    a.q4_fused = q4_fused_;
     a.q4_check = q4_check_;
     a.check = ck_;
     if (n >= kStageRows && ink_attend_batch(a, st_)) {

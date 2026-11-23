@@ -1436,10 +1436,11 @@ void usage() {
                  "                         unchanged); q8_0 (ggml Q8_0 blocks: half the KV VRAM, slightly\n"
                  "                         different answers; qwen35moe's, kolibri1's and Flint's); q4_0 (ggml Q4_0\n"
                  "                         blocks: about a quarter of the fp16 VRAM, slightly different answers;\n"
-                 "                         qwen35moe's, Flint's and Inkling 2's); int8 / int8k (Gemma 4's:\n"
-                 "                         the same Q8_0 rule with the codes and their deltas in two arrays, so a\n"
-                 "                         reader takes four codes to a load; int8k keeps the keys' side\n"
-                 "                         quantized and the values' in fp16)\n"
+                 "                         qwen35moe's, Flint's and Inkling 2's, whose only format it is: an\n"
+                 "                         Inkling 2 file defaults to it when --kv is not given); int8 / int8k\n"
+                 "                         (Gemma 4's: the same Q8_0 rule with the codes and their deltas in two\n"
+                 "                         arrays, so a reader takes four codes to a load; int8k keeps the keys'\n"
+                 "                         side quantized and the values' in fp16)\n"
 #if defined(STRATA_GPU_METAL)
                  "                         Metal default: q8_0 for a compatible Qwen35MoE geometry, else fp16\n"
 #endif
@@ -1576,6 +1577,7 @@ int main(int argc, char** argv) {
         else if (a == "--kv-whole") o.kv_grow = false;
         else if (a == "--kv") {
             const std::string fmt = val();
+            o.kv_given = true;
             if (fmt == "fp16") o.kv_format = KvFmt::kFp16;
             else if (fmt == "q8_0") o.kv_format = KvFmt::kQ8_0;
             else if (fmt == "q4_0") o.kv_format = KvFmt::kQ4_0;

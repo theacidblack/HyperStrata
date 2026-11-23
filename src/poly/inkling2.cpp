@@ -128,11 +128,13 @@ void Inkling2::load_geometry() {
         return v && v[0] == '1';
     }();
     if (split_read) opt_.prompt_batch = 1;
-    // DEBUG, off unless INKLING2_Q4_FUSED=1: the attention reads the q4_0 rows in place (the fused nibble lane and the
-    // block fetch) instead of expanding each row into the fp16 workspace.  Unset, the workspace route runs as before.
+    // Default ON since 2026-11-24: the attention reads the q4_0 rows in place (the fused nibble lane and the block
+    // fetch) instead of expanding each row into the fp16 workspace.  Measured on a 19,020-token read, same binary:
+    // 34 s / 559 tok/s with it, 42 s / 453 tok/s on the workspace route, and 40.6 against 37.8 tok/s decode.
+    // INKLING2_Q4_FUSED=0 keeps the workspace route for an A/B.
     static const bool q4_fused = [] {
         const char* v = std::getenv("INKLING2_Q4_FUSED");
-        return v && v[0] == '1';
+        return v == nullptr || v[0] != '0';
     }();
     q4_fused_ = q4_fused;
     // A/B switch, default on: INKLING2_GROUP_READ=0 makes reads_by_layer() false, so read() takes each call through

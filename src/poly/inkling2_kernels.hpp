@@ -79,6 +79,12 @@ struct InkAttn {
     int64_t pos = 0;
     int rows = 0, n_head = 0, n_kv = 0, dim = 0, n_rel = 0, extent = 0, window = 0, ring = 0;
     float scale = 1.f;
+    /// INKLING2_Q4_FUSED=1: read the q4_0 rows where they lie instead of expanding each into the fp16 workspace.
+    bool q4_fused = false;
+    /// INKLING2_Q4_CHECK=1 (debug): compute each checked row by both reads, keep the workspace result, and report the
+    /// largest difference once a site through `check` (3 maxima, then 3 unsigned long long counts).
+    bool q4_check = false;
+    float* check = nullptr;
 };
 void ink_attend(const InkAttn& a, void* stream);
 /// ink_attend() of a prompt batch on the tensor cores, FlashAttention-2's way: heads of 128 values, up to 4 on a key

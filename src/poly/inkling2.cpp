@@ -110,6 +110,20 @@ void Inkling2::load_geometry() {
         return v && v[0] == '1';
     }();
     if (split_read) opt_.prompt_batch = 1;
+    // DEBUG, off unless INKLING2_Q4_FUSED=1: the attention reads the q4_0 rows in place (the fused nibble lane and the
+    // block fetch) instead of expanding each row into the fp16 workspace.  Unset, the workspace route runs as before.
+    static const bool q4_fused = [] {
+        const char* v = std::getenv("INKLING2_Q4_FUSED");
+        return v && v[0] == '1';
+    }();
+    q4_fused_ = q4_fused;
+    // DEBUG, off unless INKLING2_Q4_CHECK=1: the attention computes each checked row by both reads (the fused q4 lane
+    // and the fp16 workspace expansion), reports the largest difference once a site, and keeps the workspace's result.
+    static const bool q4_check = [] {
+        const char* v = std::getenv("INKLING2_Q4_CHECK");
+        return v && v[0] == '1';
+    }();
+    q4_check_ = q4_check;
 }
 
 void Inkling2::load_layer(int il) {
@@ -244,6 +258,7 @@ void Inkling2::assign_scratch() {
     // a token's scores of the whole context, and what ink_attend() keeps beside them
     score_n_ = ink_attend_floats(n_head_, n_kv_, head_dim_, opt_.max_context);
     score_ = fbuf(score_n_);
+    ck_ = fbuf(10);
 }
 
 // The first `blocks` residual streams and the current one, from float `at` of each.
@@ -386,6 +401,9 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     a.window = B.swa ? window_ : 0;
     a.ring = B.swa ? ring_ : 0;
     a.scale = 1.f / std::sqrt((float) head_dim_);
+    a.q4_fused = q4_fused_;
+    a.q4_check = q4_check_;
+    a.check = ck_;
     if (n >= kStageRows && ink_attend_batch(a, st_)) {
         // the prompt's tokens on the tensor cores, no score written out
     } else {

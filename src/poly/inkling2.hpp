@@ -122,6 +122,9 @@ private:
     int n_unpadded_ = 0;
     float qk_clip_ = 0, rel_clip_ = 0, log_alpha_ = 0, log_floor_ = 1, softcap_ = 0;
     float w_scale_ = 0;
+    bool q4_fused_ = false;   ///< INKLING2_Q4_FUSED=1: the attention reads the q4_0 rows in place
+    bool q4_check_ = false;   ///< INKLING2_Q4_CHECK=1 (debug): compare both reads once a site
+    float* ck_ = nullptr;     ///< its scratch: 3 maxima, then 3 unsigned long long counts at + 4 floats
 
     // device scratch, a row a token
     float* bl_[kBlocks] = {};   ///< the residual streams the blocks started from

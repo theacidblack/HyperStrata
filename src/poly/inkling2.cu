@@ -1,0 +1,638 @@
+// src/poly/inkling2.cu - the decode kernels of Inkling 2's layers (inkling2_kernels.hpp).  The reference for the math
+// is llama.cpp's inkling2 graph (src/models/inkling2.cpp, inkling2-loop.cpp); the arithmetic follows upstream's
+// inkling2.cu term for term.
+//
+// A token a block, sums in a fixed order so that a token comes out the same in any company.  The attention of one
+// token reads a key or a value with a warp, its lanes side by side: ink_attend().  A q4_0 row is expanded into a
+// small fp16 workspace in shared memory before that read, so the lane math is the fp16 lane's.
+#include "inkling2_kernels.hpp"
+
+#include "strata/poly/kernels.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace strata::poly {
+namespace {
+
+inline cudaStream_t cs(void* s) { return (cudaStream_t) s; }
+inline int grid(size_t n, int per) { return (int) ((n + (size_t) per - 1) / (size_t) per); }
+
+constexpr int WARP = 32;
+
+__device__ __forceinline__ float warp_sum(float x) {
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffff, x, o, WARP);
+    return x;
+}
+
+__device__ __forceinline__ float warp_max(float x) {
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, o, WARP));
+    return x;
+}
+
+__device__ __forceinline__ float block_sum(float x, float* part) {
+    x = warp_sum(x);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = x;
+    __syncthreads();
+    float s = 0.0f;
+    for (int k = 0; k < int(blockDim.x) / WARP; ++k) s += part[k];
+    __syncthreads();
+    return s;
+}
+
+__device__ __forceinline__ float block_max(float x, float* part) {
+    x = warp_max(x);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = x;
+    __syncthreads();
+    float m = part[0];
+    for (int k = 1; k < int(blockDim.x) / WARP; ++k) m = fmaxf(m, part[k]);
+    __syncthreads();
+    return m;
+}
+
+// ---- the mix over the residual streams ----
+
+constexpr int kQueries = 4;
+constexpr int kMixThreads = 1024;
+constexpr int kMixSums = 1 + kQueries;   // a state's sum of squares, and its product with each query
+
+struct MixArgs {
+    const float* s[InkStates::kMax];
+    int n;
+    const float* query;
+    int nq;
+    float* out[kQueries];
+};
+
+// A token a block.  A thread has every kMixThreads-th value of the row and reads each query's and each state's
+// once: the states' squares and their products with the queries are summed over the warp, then over the warps in
+// their order.
+template <int NS, int NQ>
+__device__ __forceinline__ void mix_row(const MixArgs& a, int n_embd) {
+    __shared__ float part[InkStates::kMax * kMixSums][kMixThreads / WARP];
+    __shared__ float whole[InkStates::kMax * kMixSums];
+    __shared__ float coef[InkStates::kMax * kQueries];
+    const size_t row = size_t(blockIdx.x) * n_embd;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    float sum[NS][1 + NQ];
+#pragma unroll
+    for (int s = 0; s < NS; ++s) {
+#pragma unroll
+        for (int k = 0; k < 1 + NQ; ++k) sum[s][k] = 0.0f;
+    }
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        float q[NQ];
+#pragma unroll
+        for (int j = 0; j < NQ; ++j) q[j] = a.query[size_t(j) * n_embd + i];
+#pragma unroll
+        for (int s = 0; s < NS; ++s) {
+            const float v = a.s[s][row + i];
+            sum[s][0] += v * v;
+#pragma unroll
+            for (int j = 0; j < NQ; ++j) sum[s][1 + j] += v * q[j];
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < NS; ++s) {
+#pragma unroll
+        for (int k = 0; k < 1 + NQ; ++k) {
+            const float w = warp_sum(sum[s][k]);
+            if (lane == 0) part[s * kMixSums + k][warp] = w;
+        }
+    }
+    __syncthreads();
+    if (tid < NS * kMixSums && tid % kMixSums <= NQ) {
+        float t = 0.0f;
+        for (int w = 0; w < kMixThreads / WARP; ++w) t += part[tid][w];
+        whole[tid] = t;
+    }
+    __syncthreads();
+    if (tid < NQ) {
+        const int j = tid;
+        const float sc = 1.0f / sqrtf((float) n_embd);
+        float v[NS], inv[NS];
+        float m = -INFINITY;
+        for (int s = 0; s < NS; ++s) {
+            inv[s] = 1.0f / sqrtf(whole[s * kMixSums] / (float) n_embd + 1e-6f);
+            v[s] = whole[s * kMixSums + 1 + j] * inv[s] * sc;
+            m = fmaxf(m, v[s]);
+        }
+        float total = 0.0f;
+        for (int s = 0; s < NS; ++s) {
+            v[s] = expf(v[s] - m);
+            total += v[s];
+        }
+        for (int s = 0; s < NS; ++s) coef[s * kQueries + j] = v[s] / total * inv[s];
+    }
+    __syncthreads();
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        float x[NS];
+#pragma unroll
+        for (int s = 0; s < NS; ++s) x[s] = a.s[s][row + i];
+#pragma unroll
+        for (int j = 0; j < NQ; ++j) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int s = 0; s < NS; ++s) acc += coef[s * kQueries + j] * x[s];
+            a.out[j][row + i] = acc;
+        }
+    }
+}
+
+template <int NS, int NQ>
+__global__ void __launch_bounds__(kMixThreads) ink_mix_kernel(MixArgs a, int n_embd) {
+    mix_row<NS, NQ>(a, n_embd);
+}
+
+template <int NS>
+void launch_mix_nq(int nq, dim3 g, cudaStream_t s, const MixArgs& a, int n_embd) {
+    switch (nq) {
+        case 1: ink_mix_kernel<NS, 1><<<g, kMixThreads, 0, s>>>(a, n_embd); break;
+        case 2: ink_mix_kernel<NS, 2><<<g, kMixThreads, 0, s>>>(a, n_embd); break;
+        case 3: ink_mix_kernel<NS, 3><<<g, kMixThreads, 0, s>>>(a, n_embd); break;
+        default: ink_mix_kernel<NS, 4><<<g, kMixThreads, 0, s>>>(a, n_embd); break;
+    }
+}
+
+// ---- the loop controllers ----
+
+constexpr int kCatThreads = 256;
+
+__device__ __forceinline__ float cat_scale(float sum, int n_embd) {
+    return 1.0f / sqrtf(sum / (float) n_embd + 1e-6f);
+}
+
+__global__ void ink_cat_norm_kernel(const float* __restrict__ cur, const float* __restrict__ msg,
+                                    float* __restrict__ out, int n_embd, int nrows) {
+    __shared__ float part[kCatThreads / WARP];
+    const size_t row = size_t(blockIdx.x) * n_embd;
+    const int tid = threadIdx.x;
+    float a = 0.0f, b = 0.0f;
+    for (int i = tid; i < n_embd; i += kCatThreads) {
+        a += cur[row + i] * cur[row + i];
+        b += msg[row + i] * msg[row + i];
+    }
+    const float ia = cat_scale(block_sum(a, part), n_embd);
+    const float ib = cat_scale(block_sum(b, part), n_embd);
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        out[2 * row + i] = cur[row + i] * ia;
+        out[2 * row + n_embd + i] = msg[row + i] * ib;
+    }
+}
+
+__global__ void ink_gate_kernel(const float* __restrict__ cur, const float* __restrict__ msg,
+                                const float* __restrict__ gain, const float* __restrict__ forget,
+                                float* __restrict__ out, size_t n) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float c = cur[i];
+    out[i] = c - tanhf(forget[i]) * c + tanhf(gain[i]) * msg[i];
+}
+
+// ---- the short convolutions ----
+
+__device__ __forceinline__ float conv_value(const float* x, const float* state, const float* __restrict__ w,
+                                            const float* dyn, int channels, int heads, int taps, int t, int c,
+                                            float norm) {
+    float past[8];   // past[k]: the input k tokens back
+    for (int k = 0; k < taps; ++k) {
+        const int u = t - k;
+        past[k] = u >= 0 ? x[size_t(u) * channels + c] : state[size_t(taps - 1 + u) * channels + c];
+    }
+    float acc = 0.0f;
+    for (int j = 0; j < taps; ++j) acc += past[taps - 1 - j] * w[size_t(c) * taps + j];
+    if (dyn) {
+        const int head = c / (channels / heads);
+        const float* d = dyn + (size_t(t) * heads + head) * taps;
+        for (int lag = 0; lag < taps; ++lag) acc += past[lag] * d[lag];
+    }
+    return (past[0] + acc) * norm;
+}
+
+__device__ __forceinline__ void conv_state_at(const float* x, float* state, int channels, int taps, int rows, int c) {
+    const int keep = taps - 1;
+    for (int k = 0; k < keep; ++k) {
+        const int u = rows - keep + k;
+        state[size_t(k) * channels + c] =
+            u >= 0 ? x[size_t(u) * channels + c] : state[size_t(keep + u) * channels + c];
+    }
+}
+
+__global__ void ink_conv_kernel(const float* __restrict__ x, const float* __restrict__ state,
+                                const float* __restrict__ w, const float* __restrict__ dyn, float* __restrict__ out,
+                                int channels, int heads, int taps, int rows, float norm) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= size_t(rows) * channels) return;
+    const int t = (int) (idx / channels), c = (int) (idx % channels);
+    out[idx] = conv_value(x, state, w, dyn, channels, heads, taps, t, c, norm);
+}
+
+__global__ void ink_conv_state_kernel(const float* __restrict__ x, float* state, int channels, int taps, int rows) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    conv_state_at(x, state, channels, taps, rows, c);
+}
+
+__global__ void ink_conv_add_kernel(const float* x, float* state, const float* __restrict__ w,
+                                    float* __restrict__ out, float* acc, float* keep, float a, int mode, int channels,
+                                    int taps, float norm) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    const float y = conv_value(x, state, w, nullptr, channels, 1, taps, 0, c, norm);
+    out[c] = y;
+    conv_state_at(x, state, channels, taps, 1, c);
+    if (mode == 0) {
+        acc[c] = acc[c] + y * a;
+    } else {
+        if (mode == 1) keep[c] = acc[c];
+        acc[c] = y;
+    }
+}
+
+// ---- the clips, the head RMS, the soft cap ----
+
+__device__ __forceinline__ void clip_head(float* v, const float* __restrict__ sc, float thr, int dim, float alpha,
+                                          float floor_, long long p, float* part) {
+    const int tid = threadIdx.x;
+    float ss = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        const float y = sc ? v[i] * sc[i] : v[i];
+        ss += y * y;
+    }
+    const float tot = block_sum(ss, part);
+    float f = fminf(thr / (sqrtf(tot) + 1e-6f), 1.0f);
+    if (alpha > 0.0f) f *= 1.0f + alpha * logf(fmaxf(1.0f, (float) (p + 1) / floor_));
+    for (int i = tid; i < dim; i += blockDim.x) v[i] = (sc ? v[i] * sc[i] : v[i]) * f;
+}
+
+__device__ __forceinline__ void rms_head(float* v, int dim, float eps, float* part) {
+    const int tid = threadIdx.x;
+    float ss = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) ss += v[i] * v[i];
+    const float f = 1.0f / sqrtf(block_sum(ss, part) / (float) dim + eps);
+    for (int i = tid; i < dim; i += blockDim.x) v[i] *= f;
+}
+
+__global__ void ink_clip_kernel(float* x, const float* __restrict__ scale, float thr, int dim, int heads,
+                                long long pos, float alpha, float floor_, int rows) {
+    __shared__ float part[128 / WARP];
+    const int row = blockIdx.x / heads, head = blockIdx.x % heads;
+    clip_head(x + (size_t(row) * heads + head) * dim, scale ? scale + size_t(head) * dim : nullptr, thr, dim, alpha,
+              floor_, pos + row, part);
+}
+
+__global__ void ink_head_rms_kernel(float* x, int dim, int heads, float eps) {
+    __shared__ float part[128 / WARP];
+    rms_head(x + size_t(blockIdx.x) * dim, dim, eps, part);
+}
+
+__global__ void ink_softcap_kernel(float* logits, int n_keep, int n_all, int rows, float cap) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= size_t(rows) * n_all) return;
+    logits[idx] = (int) (idx % n_all) < n_keep ? (cap > 0.0f ? cap * tanhf(logits[idx] / cap) : logits[idx])
+                                               : -INFINITY;
+}
+
+// ---- SiTU, the routed experts' activation ----
+
+__device__ __forceinline__ float2 situ_scales(const ExpertScales& s, int row) {
+    if (!s.gate && !s.up) return make_float2(1.0f, 1.0f);
+    const int e = s.ids ? s.ids[row] : s.e[row];
+    return make_float2(s.gate ? s.gate[e] : 1.0f, s.up ? s.up[e] : 1.0f);
+}
+
+__global__ void situ_rows_kernel(const float* gate_up, float* __restrict__ out, int n, float beta, float lb,
+                                 ExpertScales s) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float* row = gate_up + size_t(blockIdx.y) * 2 * n;
+    const float2 sc = situ_scales(s, blockIdx.y);
+    const float g = row[i] * sc.x;
+    float u = row[n + i] * sc.y;
+    if (lb > 0.0f) u = lb * tanhf(u / lb);
+    out[size_t(blockIdx.y) * n + i] = beta * tanhf(g / beta) / (1.0f + expf(-g)) * u;
+}
+
+// ---- the attention ----
+
+constexpr int kAttnThreads = 1024;
+constexpr int kMaxPer = 4;
+constexpr int kLaneHalves = 4;
+constexpr int kScoreWarps = 8;
+constexpr int kScoreKeys = 4;
+constexpr int kValueKeys = 8;
+constexpr int kValueWarps = 24;   // its sums and the row workspace fit 48 KiB together
+constexpr size_t kValueShared = size_t(36) << 10;
+static_assert(kMaxPer * kValueKeys <= 32, "a warp's weights are a lane each");
+
+// A q4_0 row's head g, expanded by its warp into `dst` (dim halves) as ggml Q4_0 dequantizes it: a 32-value block's
+// byte j holds values j and j + 16 as its low and high nibbles, value = (nibble - 8) * scale.
+__device__ __forceinline__ void q4_row(const Kvq4& c, long long row, int n_kv, int dim, int g, __half* dst) {
+    const int n = n_kv * dim;
+    const uint8_t* q = c.quants + (size_t) row * (size_t) (n / 2);
+    const __half* sc = (const __half*) c.scales + (size_t) row * (size_t) (n / 32);
+    for (int i = threadIdx.x & 31; i < dim; i += 32) {
+        const int v = g * dim + i, b = v >> 5;
+        const uint8_t byte = q[size_t(b) * 16 + (v & 15)];
+        const int nib = (v & 16) ? (byte >> 4) : (byte & 15);
+        dst[i] = __float2half((float) (nib - 8) * __half2float(sc[b]));
+    }
+    __syncwarp();
+}
+
+// A lane's share of a head's row of the cache, which the warp reads side by side: n halves of the row's 32 * n, as
+// floats.  The rest of out is 0.
+__device__ __forceinline__ void lane_halves(const __half* head, int lane, int n, float* out) {
+    const __half2* p = (const __half2*) (head + lane * n);
+#pragma unroll
+    for (int c = 0; c < kLaneHalves / 2; ++c) {
+        float2 f = make_float2(0.0f, 0.0f);
+        if (2 * c < n) f = __half22float2(p[c]);
+        out[2 * c] = f.x;
+        out[2 * c + 1] = f.y;
+    }
+}
+
+// The scores of a token's heads on one key head (blockIdx.x) against a block of keys (blockIdx.y).  A warp has
+// kScoreKeys keys, one at a time: its lanes read the key side by side, once for all of the group's heads, and their
+// products with the queries are summed across the warp.  The bias's products are the first n_rel lanes'.
+// t0 is the launch's first token among the call's, nk_max the scores a head has room for.
+__global__ void ink_score_kernel(InkAttn a, int t0, int nk_max) {
+    __shared__ float qs[kMaxPer * 128];
+    __shared__ float rs[kMaxPer * 32];
+    __shared__ float sinks[kMaxPer];
+    __shared__ __half rows[kScoreWarps][128];
+    const int per = a.n_head / a.n_kv, lh = a.dim / 32;
+    const int tt = blockIdx.x / a.n_kv, g = blockIdx.x % a.n_kv, t = t0 + tt;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const long long p = a.pos + t;
+    const long long lo = a.window > 0 ? (p - a.window + 1 > 0 ? p - a.window + 1 : 0) : 0;
+    const int nk = (int) (p - lo + 1);
+    if ((int) (blockIdx.y * kScoreWarps * kScoreKeys) >= nk) return;   // (the whole block)
+    const size_t head0 = size_t(t) * a.n_head + size_t(g) * per;       // the group's heads lie together
+    for (int i = tid; i < per * a.dim; i += blockDim.x) qs[i] = a.q[head0 * a.dim + i] * a.scale;
+    for (int i = tid; i < per * a.n_rel; i += blockDim.x) rs[i] = a.r[head0 * a.n_rel + i];
+    if (tid < per) sinks[tid] = a.sink[head0 + tid];
+    __syncthreads();
+    const int j0 = (blockIdx.y * kScoreWarps + warp) * kScoreKeys, j1 = j0 + kScoreKeys < nk ? j0 + kScoreKeys : nk;
+    if (j0 >= nk) return;   // (a whole warp)
+    float q[kMaxPer][kLaneHalves], r[kMaxPer];
+#pragma unroll
+    for (int hp = 0; hp < kMaxPer; ++hp) {
+#pragma unroll
+        for (int c = 0; c < kLaneHalves; ++c) q[hp][c] = hp < per && c < lh ? qs[hp * a.dim + lane * lh + c] : 0.0f;
+        r[hp] = hp < per && lane < a.n_rel ? rs[hp * a.n_rel + lane] : 0.0f;
+    }
+    float* s = a.score + (size_t(tt) * a.n_head + size_t(g) * per) * nk_max;
+    // the warp's keys and their bias values first, so that their reads are on their way together
+    float k[kScoreKeys][kLaneHalves], rb[kScoreKeys];
+    long long row = a.ring > 0 ? (lo + j0) % a.ring : lo + j0;
+#pragma unroll
+    for (int u = 0; u < kScoreKeys; ++u) {
+        if (j0 + u < j1) {
+            q4_row(a.keys, row, a.n_kv, a.dim, g, rows[warp]);
+            lane_halves(rows[warp], lane, lh, k[u]);
+            const long long dist = p - (lo + j0 + u);
+            rb[u] = lane < a.n_rel && dist < a.extent ? a.rel_bias[size_t(dist) * a.n_rel + lane] : 0.0f;
+            if (++row == a.ring) row = 0;
+        }
+    }
+#pragma unroll
+    for (int u = 0; u < kScoreKeys; ++u) {
+        if (j0 + u < j1) {
+#pragma unroll
+            for (int hp = 0; hp < kMaxPer; ++hp) {
+                if (hp < per) {
+                    float d = rb[u] * r[hp];
+#pragma unroll
+                    for (int c = 0; c < kLaneHalves; ++c) d += q[hp][c] * k[u][c];
+                    d = warp_sum(d);
+                    if (lane == 0) s[size_t(hp) * nk_max + j0 + u] = d - sinks[hp];
+                }
+            }
+        }
+    }
+}
+
+// A token's head a block: the scores' softmax with its extra term of score 0.  The scores become the weights'
+// numerators (exp against the largest), and norm gets what they are divided by, a token's head each.
+__global__ void ink_softmax_kernel(InkAttn a, int t0, int nk_max, float* norm) {
+    __shared__ float part[kAttnThreads / WARP];
+    const int tt = blockIdx.x / a.n_head, h = blockIdx.x % a.n_head, t = t0 + tt, tid = threadIdx.x;
+    const long long p = a.pos + t;
+    const long long lo = a.window > 0 ? (p - a.window + 1 > 0 ? p - a.window + 1 : 0) : 0;
+    const int nk = (int) (p - lo + 1);
+    float* s = a.score + (size_t(tt) * a.n_head + h) * nk_max;
+    float m = -INFINITY;
+    for (int j = tid; j < nk; j += blockDim.x) m = fmaxf(m, s[j]);
+    m = fmaxf(block_max(m, part), 0.0f);
+    float sum = 0.0f;
+    for (int j = tid; j < nk; j += blockDim.x) {
+        s[j] = expf(s[j] - m);
+        sum += s[j];
+    }
+    sum = block_sum(sum, part);
+    if (tid == 0) norm[blockIdx.x] = sum + expf(-m);
+}
+
+// The values' sums under the weights for a token's heads on one key head (blockIdx.x), a block of keys
+// (blockIdx.y), into parts: `dim` values a head and a block.  A warp has kValueKeys values, one at a time, read as
+// the score kernel reads a key; a lane holds one of the warp's weights, a head and a key each.  The warps' sums are
+// added in their order.
+__global__ void __launch_bounds__(1024) ink_value_kernel(InkAttn a, int t0, int nk_max, float* parts, int n_parts) {
+    extern __shared__ float sums[];   // a warp's, a head of the group: dim
+    __shared__ __half rows[kValueWarps][128];
+    const int per = a.n_head / a.n_kv, lh = a.dim / 32;
+    const int tt = blockIdx.x / a.n_kv, g = blockIdx.x % a.n_kv, t = t0 + tt;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, warps = blockDim.x / 32;
+    const long long p = a.pos + t;
+    const long long lo = a.window > 0 ? (p - a.window + 1 > 0 ? p - a.window + 1 : 0) : 0;
+    const int nk = (int) (p - lo + 1);
+    const int j0 = (blockIdx.y * warps + warp) * kValueKeys, j1 = j0 + kValueKeys < nk ? j0 + kValueKeys : nk;
+    const size_t head0 = size_t(tt) * a.n_head + size_t(g) * per;
+    const float* s = a.score + head0 * nk_max;
+    const int mine = j0 + lane % kValueKeys;   // the key of this lane's weight, for head lane / kValueKeys
+    const float weight = lane < per * kValueKeys && mine < nk ? s[size_t(lane / kValueKeys) * nk_max + mine] : 0.0f;
+    float acc[kMaxPer][kLaneHalves];
+#pragma unroll
+    for (int hp = 0; hp < kMaxPer; ++hp) {
+#pragma unroll
+        for (int c = 0; c < kLaneHalves; ++c) acc[hp][c] = 0.0f;
+    }
+    // the warp's values first, so that their reads are on their way together; then each in its turn
+    long long row = a.ring > 0 ? (lo + j0) % a.ring : lo + j0;
+    float v[kValueKeys][kLaneHalves];
+#pragma unroll
+    for (int u = 0; u < kValueKeys; ++u) {
+        if (j0 + u < j1) {
+            q4_row(a.vals, row, a.n_kv, a.dim, g, rows[warp]);
+            lane_halves(rows[warp], lane, lh, v[u]);
+            if (++row == a.ring) row = 0;
+        }
+    }
+#pragma unroll
+    for (int u = 0; u < kValueKeys; ++u) {
+        if (j0 + u < j1) {
+#pragma unroll
+            for (int hp = 0; hp < kMaxPer; ++hp) {
+                if (hp < per) {
+                    const float w = __shfl_sync(0xffffffff, weight, hp * kValueKeys + u, WARP);
+#pragma unroll
+                    for (int c = 0; c < kLaneHalves; ++c) acc[hp][c] += w * v[u][c];
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int hp = 0; hp < kMaxPer; ++hp) {
+#pragma unroll
+        for (int c = 0; c < kLaneHalves; ++c) {
+            if (hp < per && c < lh) sums[(size_t(warp) * per + hp) * a.dim + lane * lh + c] = acc[hp][c];
+        }
+    }
+    __syncthreads();
+    for (int e = tid; e < per * a.dim; e += blockDim.x) {   // value e % dim of head e / dim
+        float total = 0.0f;
+        for (int w = 0; w < warps; ++w) total += sums[size_t(w) * per * a.dim + e];
+        parts[((head0 + e / a.dim) * n_parts + blockIdx.y) * a.dim + e % a.dim] = total;
+    }
+}
+
+// A token's head a block: its parts added in their order, over its softmax's norm.
+__global__ void ink_join_kernel(InkAttn a, int t0, const float* parts, int n_parts, const float* norm) {
+    const int tt = blockIdx.x / a.n_head, h = blockIdx.x % a.n_head, t = t0 + tt;
+    const float inv = 1.0f / norm[blockIdx.x];
+    const float* pt = parts + size_t(blockIdx.x) * n_parts * a.dim;
+    for (int i = threadIdx.x; i < a.dim; i += blockDim.x) {
+        float total = 0.0f;
+        for (int k = 0; k < n_parts; ++k) total += pt[size_t(k) * a.dim + i];
+        const size_t at = (size_t(t) * a.n_head + h) * a.dim + i;
+        float v = total * inv;
+        if (a.gate) v *= 1.0f / (1.0f + expf(-a.gate[at]));
+        a.out[at] = v;
+    }
+}
+
+// The warps of a block of the value kernel: as many as have their sums in a block's shared memory.
+int value_warps(int n_head, int n_kv, int dim) {
+    return (int) std::min<size_t>(kValueWarps, kValueShared / ((size_t) (n_head / n_kv) * dim * sizeof(float)));
+}
+
+}  // namespace
+
+// ---- the host side ----
+
+void ink_mix(const InkStates& states, const float* query, int n_query, float* const* out, int n_embd, int rows,
+             void* stream) {
+    if (rows <= 0 || states.n <= 0 || n_query <= 0) return;
+    if (states.n > InkStates::kMax || n_query > kQueries) throw std::invalid_argument("ink_mix: too many states");
+    MixArgs a;
+    for (int s = 0; s < states.n; ++s) a.s[s] = states.p[s];
+    a.n = states.n;
+    a.query = query;
+    a.nq = n_query;
+    for (int j = 0; j < n_query; ++j) a.out[j] = out[j];
+    const dim3 g((unsigned) rows);
+    const cudaStream_t s = cs(stream);
+    switch (states.n) {
+        case 1: launch_mix_nq<1>(n_query, g, s, a, n_embd); break;
+        case 2: launch_mix_nq<2>(n_query, g, s, a, n_embd); break;
+        case 3: launch_mix_nq<3>(n_query, g, s, a, n_embd); break;
+        case 4: launch_mix_nq<4>(n_query, g, s, a, n_embd); break;
+        case 5: launch_mix_nq<5>(n_query, g, s, a, n_embd); break;
+        default: launch_mix_nq<6>(n_query, g, s, a, n_embd); break;
+    }
+}
+
+void ink_cat_norm(const float* cur, const float* msg, float* out, int n_embd, int rows, void* stream) {
+    if (rows <= 0) return;
+    ink_cat_norm_kernel<<<rows, kCatThreads, 0, cs(stream)>>>(cur, msg, out, n_embd, rows);
+}
+
+void ink_gate(const float* cur, const float* msg, const float* gain, const float* forget, float* out, size_t n,
+              void* stream) {
+    if (n == 0) return;
+    ink_gate_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(cur, msg, gain, forget, out, n);
+}
+
+void ink_conv(const float* x, float* state, const float* w, const float* dyn, float* out, int channels, int heads,
+              int taps, int rows, void* stream) {
+    if (rows <= 0) return;
+    const float norm = 1.0f / sqrtf((dyn ? 2.0f : 1.0f) * (float) taps + 1.0f);
+    ink_conv_kernel<<<grid((size_t) rows * channels, 256), 256, 0, cs(stream)>>>(x, state, w, dyn, out, channels,
+                                                                                   heads, taps, rows, norm);
+    ink_conv_state_kernel<<<grid(channels, 128), 128, 0, cs(stream)>>>(x, state, channels, taps, rows);
+}
+
+void ink_conv_add(const float* x, float* state, const float* w, float* out, float* acc, float* keep, float a, int mode,
+                  int channels, int taps, void* stream) {
+    const float norm = 1.0f / sqrtf((float) taps + 1.0f);
+    ink_conv_add_kernel<<<grid(channels, 128), 128, 0, cs(stream)>>>(x, state, w, out, acc, keep, a, mode, channels,
+                                                                       taps, norm);
+}
+
+void ink_clip(float* x, const float* scale, float thr, int dim, int heads, int rows, int64_t pos, float alpha,
+              float floor, void* stream) {
+    if (rows <= 0) return;
+    ink_clip_kernel<<<rows * heads, 128, 0, cs(stream)>>>(x, scale, thr, dim, heads, (long long) pos, alpha, floor,
+                                                            rows);
+}
+
+void ink_head_rms(float* x, int dim, int heads, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    ink_head_rms_kernel<<<rows * heads, 128, 0, cs(stream)>>>(x, dim, heads, eps);
+}
+
+void ink_softcap(float* logits, int n_keep, int n_all, int rows, float cap, void* stream) {
+    if (rows <= 0) return;
+    ink_softcap_kernel<<<grid((size_t) rows * n_all, 256), 256, 0, cs(stream)>>>(logits, n_keep, n_all, rows, cap);
+}
+
+void situ_rows(const float* gu, float* h, int n_ff, int rows, float beta, float lb, void* stream,
+               const ExpertScales* es) {
+    if (rows <= 0) return;
+    situ_rows_kernel<<<dim3((unsigned) grid(n_ff, 256), (unsigned) rows), 256, 0, cs(stream)>>>(gu, h, n_ff, beta, lb,
+                                                                                                 es ? *es
+                                                                                                    : ExpertScales{});
+}
+
+size_t ink_attend_floats(int n_head, int n_kv, int dim, int64_t keys) {
+    // a head's scores, its softmax's norm, and its values' sums a block of the value kernel
+    const int64_t block = (int64_t) value_warps(n_head, n_kv, dim) * kValueKeys;
+    return (size_t) n_head * ((size_t) keys + 1 + (size_t) ((keys + block - 1) / block) * dim);
+}
+
+void ink_attend(const InkAttn& a, void* stream) {
+    if (a.rows <= 0) return;
+    if (a.n_kv < 1 || a.n_head % a.n_kv != 0 || a.n_head / a.n_kv > kMaxPer || (a.dim != 64 && a.dim != 128) ||
+        a.n_rel < 1 || a.n_rel > 32)
+        throw std::invalid_argument("ink_attend: heads of 64 or 128 values, up to 4 on a key head, up to 32 relative "
+                                    "values");
+    const int64_t last = a.pos + a.rows;
+    const int nk_max = (int) (a.window > 0 ? std::min<int64_t>(a.window, last) : last);
+    const int group = a.n_head / a.n_kv, warps = value_warps(a.n_head, a.n_kv, a.dim);
+    const int n_parts = (nk_max + warps * kValueKeys - 1) / (warps * kValueKeys);
+    const int score_blocks = (nk_max + kScoreWarps * kScoreKeys - 1) / (kScoreWarps * kScoreKeys);
+    const size_t per = ink_attend_floats(a.n_head, a.n_kv, a.dim, nk_max);
+    if (a.score_n < per) throw std::logic_error("ink_attend: the scores of one token do not fit the scratch");
+    const int chunk = (int) std::min<size_t>(a.score_n / per, (size_t) a.rows);
+    float* norm = a.score + (size_t) chunk * a.n_head * nk_max;
+    float* parts = norm + (size_t) chunk * a.n_head;
+    const cudaStream_t s = cs(stream);
+    for (int t0 = 0; t0 < a.rows; t0 += chunk) {
+        const int m = std::min(chunk, a.rows - t0);
+        ink_score_kernel<<<dim3(m * a.n_kv, score_blocks), kScoreWarps * 32, 0, s>>>(a, t0, nk_max);
+        ink_softmax_kernel<<<dim3(m * a.n_head), kAttnThreads, 0, s>>>(a, t0, nk_max, norm);
+        ink_value_kernel<<<dim3(m * a.n_kv, n_parts), warps * 32, (size_t) warps * group * a.dim * sizeof(float), s>>>(
+            a, t0, nk_max, parts, n_parts);
+        ink_join_kernel<<<dim3(m * a.n_head), 128, 0, s>>>(a, t0, parts, n_parts, norm);
+    }
+}
+
+}  // namespace strata::poly

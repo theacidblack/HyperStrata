@@ -9,6 +9,7 @@
 #include "kolibri1.hpp"
 #include "lfm2moe.hpp"
 #include "flint.hpp"
+#include "inkling2.hpp"
 #include "mmq.hpp"
 #include "qwen35.hpp"
 #include "runtime.hpp"
@@ -1619,8 +1620,9 @@ void Engine::load_moe(int il, bool shared) {
     // (llama.cpp's ffn_*_exps_s).  Gate's and up's go on their products ahead of the activation (ExpertScales),
     // down's on the expert's weight in its token's sum.  Only NVFP4's: Gemma 4's ffn_down_exps.scale is its own.
     const bool nv = L.gu_type == GGML_TYPE_NVFP4 || L.u_type == GGML_TYPE_NVFP4 || L.d_type == GGML_TYPE_NVFP4;
-    if (nv && tensor(il, "ffn_gate_up_exps.scale"))
-        throw std::runtime_error(blk(il, "ffn_gate_up_exps.scale: NVFP4 scales of a joined gate and up are not supported"));
+    // A file may keep gate and up in one tensor: then it has one scale an expert for both halves, and the same
+    // factor goes on each product.  Read after the separate scales below, so that their absence cannot clear it.
+    const TensorInfo* joined_s = nv ? tensor(il, "ffn_gate_up_exps.scale") : nullptr;
     // A projection of another type in the same layer has none (Qwen3.6 NVFP4-MTP-HQ: some ups are Q4_K).
     const auto one = [&](const char* n, uint32_t type, Dev& d, std::vector<float>& h) {
         const TensorInfo* t = tensor(il, n);
@@ -1634,6 +1636,18 @@ void Engine::load_moe(int il, bool shared) {
     one("ffn_gate_exps.scale", L.gu_type, L.s_gate, L.h_s_gate);
     one("ffn_up_exps.scale", L.u_type, L.s_up, L.h_s_up);
     one("ffn_down_exps.scale", L.d_type, L.s_down, L.h_s_down);
+    if (joined_s) {
+        if (L.gu_type != GGML_TYPE_NVFP4 || L.u_type != L.gu_type)
+            throw std::runtime_error(joined_s->name + " is the scale of a joined gate and up, but this layer's are not");
+        if (joined_s->type != kTypeF32 || (int64_t) joined_s->elements() != n_expert_)
+            throw std::runtime_error(joined_s->name + " is " + shape_of(*joined_s) + ", expected F32 [" +
+                                     std::to_string(n_expert_) + "]");
+        L.s_gate = upload(joined_s, blk(il, "ffn_gate_up_exps.scale"), n_expert_, 1, kF32);
+        L.s_up = L.s_gate;
+        L.h_s_gate.resize((size_t) n_expert_);
+        std::memcpy(L.h_s_gate.data(), home(*joined_s).data(*joined_s), L.h_s_gate.size() * sizeof(float));
+        L.h_s_up = L.h_s_gate;
+    }
     std::string err;
     if (!cpu_expert_types_ok((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_, err) ||
         !cpu_expert_types_ok((int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_, err))
@@ -1652,10 +1666,11 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && name != "kolibri1" && name != "flint" && name != "lfm2moe")
         throw std::runtime_error("--kv q8_0 is supported for qwen35moe, kolibri1, flint and lfm2moe models in v1; "
                                  "this is a '" + name + "' model");
-    // q4_0 is qwen35moe's and Flint's: the same Q4_0 blocks, the same readers.  A window layer's ring is a run of rows.
-    if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && name != "flint")
-        throw std::runtime_error("--kv q4_0 is supported for qwen35moe and flint models in v1; this is a '" + name +
-                                 "' model");
+    // q4_0 is qwen35moe's, Flint's and Inkling 2's: the same Q4_0 blocks, the same readers.  A window layer's ring is
+    // a run of rows.
+    if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && name != "flint" && name != "inkling2_loop")
+        throw std::runtime_error("--kv q4_0 is supported for qwen35moe, flint and inkling2_loop models in v1; this is "
+                                 "a '" + name + "' model");
     // int8 and int8k are Gemma 4's: their readers are not the arithmetic q8_0's are, so a model takes one
     // family or the other rather than a choice between them.
     if (name != "gemma4" && (o.kv_format == KvFmt::kInt8 || o.kv_format == KvFmt::kInt8K))
@@ -1671,6 +1686,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (name == "deepseek4") return std::make_unique<DeepSeek4>();
         if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
         if (name == "flint") return std::make_unique<Flint>();
+        if (name == "inkling2_loop") return std::make_unique<Inkling2>();
         if (name == "kolibri1") return std::make_unique<Kolibri1>();
         throw std::runtime_error(o.model + " is a '" + name + "' model, which this engine does not run");
     };

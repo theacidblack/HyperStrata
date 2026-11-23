@@ -4445,7 +4445,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (mine && set_ok) ++stage_kept_;
     const bool early = n_ahead > 0 && !mine;
     if (early) {
-        if (set_ok && stage_set_il_[(size_t) stage_set_] == il) ++stage_recopy_;
+        if (set_ok) {
+            ++stage_copies_;
+            if (stage_set_il_[(size_t) stage_set_] == il) ++stage_recopy_;
+        }
         const Clock::time_point t = Clock::now();
         // the buffer is free once the layer before has read it
         ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "expert staging");
@@ -4720,7 +4723,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             } else if (r == 0 && early) {
                 ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ahead_, 0), "expert staging");
             } else if (rows > 0) {
-                if (set_ok && stage_set_il_[(size_t) stage_set_] == il) ++stage_recopy_;
+                if (set_ok) {
+                    ++stage_copies_;
+                    if (stage_set_il_[(size_t) stage_set_] == il) ++stage_recopy_;
+                }
                 stage(L, group_.data() + g0, m, st_, n_cpu > 0);
                 holds = r;
             }
@@ -5503,11 +5509,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         return (const std::function<bool(int, int)>*) &share;
     };
     // A family that carries rows from one layer run to the next (carry_rows() > 0) takes a group of calls through
-    // each run, but only the two-call group: with three or more a call's half, and its carry, is reused for the call
-    // two on, before that call's next run.  A family without carries, or not read by layer, takes the eval path as
-    // before: reads_by_layer() is true and carry_rows() is 0 for them, so this is exactly today's !reads_by_layer().
+    // each run, in as many groups as the rows fit; the group's calls each keep their own carried rows.  A family
+    // without carries, or not read by layer, takes the eval path as before: reads_by_layer() is true and carry_rows()
+    // is 0 for them, so this is exactly today's !reads_by_layer().
     if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead ||
-        !(reads_by_layer() && (carry_rows() == 0 || (n_calls == 2 && !next_ && !draft_)))) {
+        !(reads_by_layer() && (carry_rows() == 0 || (!next_ && !draft_)))) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.
@@ -5547,7 +5553,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const size_t slice = up_to(stage_wide_ + 256 + kTail, pool_on_ ? pg_ : std::max<size_t>(grain_, 4096));
     const size_t cache_before = arena_.mapped;
     size_t stage_lent = 0;   // VRAM the expert cache lent the slices, given back at the read's end
-    stage_kept_ = stage_recopy_ = 0;
+    size_t stage_lent_arena = 0;   // VRAM the expert cache lent the group arena, given back at the read's end
+    float* stage_arena = nullptr;  // a read's group arena: g calls' parts, freed at the read's end
+    int stage_group_size = 0;      // the calls in one group of a read, as the info line reports it
+    bool stage_group_short = false;  // the arena could not hold every call, even after the cache lent it VRAM
+    bool stage_group_shrank = false; // the arena ended below what free VRAM alone held: must not happen
+    stage_kept_ = stage_recopy_ = stage_copies_ = 0;
+    stage_calls_ = stage_groups_ = 0;
     if (stage_layers() > 1 && slice > 0) {
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
@@ -5600,22 +5612,202 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             stage_more_.clear();
             stage_bytes_ = stage_held;
         }
+        if (stage_arena) {   // the group arena goes after the stream's last use of it
+            ck(cudaStreamSynchronize(cs(st_)), "the group arena");
+            cudaFree(stage_arena);
+            stage_arena = nullptr;
+        }
+        const size_t lent_slices = stage_lent, lent_arena = stage_lent_arena;
         if (stage_lent > 0) {   // the cache takes back what it lent; grow_cache() refills it from the most used
             grow_cache(stage_lent, true);
             stage_lent = 0;
         }
-        if (info)
-            std::fprintf(stderr,
-                         "strata-poly: inkling2 stage: slices %d, rounds kept %d, re-copied %d, cache before/after "
-                         "%zu/%zu MiB\n",
-                         (int) (stage_set_il_.empty() ? 1 : stage_set_il_.size()), stage_kept_, stage_recopy_,
-                         cache_before >> 20, arena_.mapped >> 20);
+        if (stage_lent_arena > 0) {
+            grow_cache(stage_lent_arena, true);
+            stage_lent_arena = 0;
+        }
+        if (info) {
+            const size_t lent_total = (lent_slices + lent_arena) >> 20;
+            char note[160] = "";
+            if (stage_group_short)
+                std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note),
+                              ", VRAM short: the group could not take every call");
+            if (stage_group_shrank)   // the borrow must never end below what free VRAM alone held
+                std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note),
+                              ", group below pre-lend size (must not happen)");
+            char line[480];
+            const int len = std::snprintf(
+                line, sizeof line,
+                "strata-poly: inkling2 stage: calls %d, groups %d, group size %d, lent %zu MiB, slices %d, "
+                "copies %d, re-copied %d, cache before/after %zu/%zu MiB%s",
+                stage_calls_, stage_groups_, stage_group_size, lent_total,
+                (int) (stage_set_il_.empty() ? 1 : stage_set_il_.size()), stage_copies_, stage_recopy_,
+                cache_before >> 20, arena_.mapped >> 20, note);
+            if (len > 0) {
+                std::fprintf(stderr, "%s\n", line);
+                static const char* const log_path = std::getenv("INKLING2_STAGE_LOG");
+                if (log_path && log_path[0]) {
+                    if (FILE* f = std::fopen(log_path, "a")) {
+                        std::fwrite(line, 1, (size_t) len, f);
+                        std::fputc('\n', f);
+                        std::fclose(f);
+                    }
+                }
+            }
+        }
         stage_set_il_.clear();
         stage_set_ahead_.clear();
     };
     turn = share_to(hi_);
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+
+    // ---- a family that carries rows between layer runs: any number of calls in a group ----
+    // A group is as many calls as its parts fit in VRAM, each call a part of r_'s size (its token rows then its
+    // carry_rows() row each).  Every group runs all the visits for its calls, so a call's carried rows never leave
+    // its part: the group boundary needs no handoff, only the layer state and caches, which are the sequence's.  The
+    // staging slices set up above are kept for the whole read, so a physical layer's experts are staged once even
+    // across groups.  Families with carry_rows() == 0 do not enter this block and keep the read they had.
+    if (carry_rows() > 0) {
+        ck(cudaStreamSynchronize(cs(st_)), "read");
+        if (n_swap_ > 0) follow(0);
+        const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
+        const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row +
+                            (size_t) carry_rows() * rows_ * e_row;
+        const size_t row_bytes = part * sizeof(float);
+        const float scale = embed_scale();
+        float* const r0 = r_;
+        const int64_t pos0 = pos_;
+        size_t free_b = 0, total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        const size_t keep = size_t(std::max(reserve_mib_, 0)) << 20;
+        int g = n_calls;
+        if (free_b > keep) g = std::min(g, std::max(1, (int) ((free_b - keep) / row_bytes)));
+        const int g_free = g;   // what free VRAM alone holds, and the floor the borrow must never fall below
+        // Free VRAM alone falls short of one group of every call: the expert cache lends the difference, as it lends
+        // the staging slices above.  Its least used experts go, with a floor of a quarter of the cache as it is now
+        // (and 768 MiB), and it lends at most 60% of itself in one read.  The lend goes back at the read's end.
+        // When free VRAM already holds every call (g == n_calls) nothing is borrowed: the short read keeps its path.
+        if (g < n_calls && arena_.mapped > 0) {
+            const size_t cache_now = arena_.mapped;
+            const size_t floor = std::max(cache_now / 4, (size_t) 768 << 20);
+            if (cache_now > floor) {
+                const size_t cap = std::min(cache_now - floor, cache_now / 5 * 3);
+                const size_t missing = (size_t) (n_calls - g) * row_bytes;
+                const size_t lend = std::min(missing, cap);
+                if (lend > 0) {
+                    const size_t had = arena_.mapped;
+                    shrink_cache(lend);
+                    stage_lent_arena = had - arena_.mapped;
+                    if (stage_lent_arena > 0) {
+                        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+                        if (free_b > keep)
+                            g = std::max(g_free,
+                                         std::min(n_calls, std::max(1, (int) ((free_b - keep) / row_bytes))));
+                    }
+                }
+            }
+        }
+        while (g > 1) {
+            if (cudaMalloc(&stage_arena, (size_t) g * row_bytes) == cudaSuccess) break;
+            cudaGetLastError();
+            g = (g + 1) / 2;
+        }
+        if (!stage_arena) g = 1;   // one call a group, in r_'s own part
+        stage_group_shrank = g < g_free;   // the borrow must not end below what free VRAM alone held
+        const int groups = (n_calls + g - 1) / g;
+        stage_group_size = g;
+        stage_group_short = g < n_calls;   // the arena stayed below the calls, so the info line says so
+        stage_calls_ = n_calls;
+        stage_groups_ = groups;
+        const int runs = visits(), turns = runs + (draft_ ? 1 : 0), steps = groups * turns;
+        shared_ahead_ = true;
+        try {
+            int step = 0;
+            for (int c0 = 0; c0 < n_calls; c0 += g) {
+                const int c1 = std::min(n_calls, c0 + g);
+                for (int c = c0; c < c1; ++c) {   // the group's rows, token rows only
+                    const Call& call = calls_[(size_t) c];
+                    float* dst = stage_arena ? stage_arena + (size_t) (c - c0) * part : r0;
+                    if (pass_) {
+                        for (int t = 0; t < call.m; ++t)
+                            std::memcpy(h_r_ + (size_t) t * r_row,
+                                        pass_ + (size_t) (pos0 + call.at + t) * r_row, r_bytes);
+                    } else {
+                        for (int t = 0; t < call.m; ++t) {
+                            float* r = h_r_ + (size_t) t * r_row;
+                            if (!input(tokens[call.at + t], pos0 + call.at + t, r) && scale != 1.f)
+                                for (size_t i = 0; i < e_row; ++i) r[i] *= scale;
+                            for (int h = 1; h < streams(); ++h)
+                                std::memcpy(r + (size_t) h * e_row, r, e_row * sizeof(float));
+                        }
+                    }
+                    ck(cudaMemcpyAsync(dst, h_r_, (size_t) call.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
+                    ck(cudaStreamSynchronize(cs(st_)), "embed");   // h_r_ is filled again
+                }
+                for (int k = 0, il = lo_; k < turns; ++k, il = next_layer(il)) {
+                    visit_ = k;
+                    if (turn && step > 0 && !(*turn)(step, steps)) {
+                        ck(cudaStreamSynchronize(cs(st_)), "read");
+                        shared_ahead_ = false;
+                        r_ = r0;
+                        carry_at(nullptr);
+                        stage_restore();
+                        pos_ = pos0;
+                        return false;
+                    }
+                    // the slice of the staging area this application of its physical layer uses
+                    if (!stage_more_.empty()) {
+                        const int key = stage_layer(il);
+                        stage_set_ = key >= 0 && key < (int) stage_set_il_.size() ? key : -1;
+                        stage_at_ = stage_set_ > 0 ? stage_more_[(size_t) stage_set_ - 1] : nullptr;
+                    }
+                    for (int c = c0; c < c1; ++c) {
+                        const Call& call = calls_[(size_t) c];
+                        float* rows = stage_arena ? stage_arena + (size_t) (c - c0) * part : r0;
+                        r_ = rows;
+                        // the call's carried rows start after its token rows, above any row a token kernel reads
+                        if (carry_rows() > 0) carry_at(rows + (size_t) rows_ * r_row);
+                        pos_ = pos0 + call.at;
+                        tok_ = tokens + call.at;
+                        if (k < runs) {
+                            layer(il, call.m);
+                        } else {
+                            output_rows(0, call.m, hn_ + n_embd_);
+                            draft_rows(tokens + call.at, ahead_pos_ == pos_ && tokens[call.at] == ahead_tok_ ? 1 : 0,
+                                       call.m);
+                            ++read_draft_calls_;
+                        }
+                        if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
+                            ck(cudaStreamSynchronize(cs(st_)), "read");
+                            const int64_t pos = pos_ + call.m;
+                            if (k < runs) save_layer(il, pos, state);
+                            if (k == turns - 1) {   // what no turn is for: a layer behind the model's, the last output
+                                for (int j = n_layer_; j < (int) layers_.size(); ++j) save_layer(j, pos, state);
+                                save_last(state);
+                            }
+                        }
+                    }
+                    ++step;
+                }
+            }
+            ck(cudaStreamSynchronize(cs(st_)), "read");
+        } catch (...) {
+            shared_ahead_ = false;
+            r_ = r0;
+            carry_at(nullptr);
+            stage_restore();
+            pos_ = pos0;
+            throw;
+        }
+        shared_ahead_ = false;
+        r_ = r0;
+        carry_at(nullptr);
+        stage_restore();
+        pos_ = pos0 + n;
+        stats_.tokens += n;
+        return true;
+    }
 
     ck(cudaStreamSynchronize(cs(st_)), "read");
     if (n_swap_ > 0) follow(0);

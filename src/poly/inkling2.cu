@@ -622,6 +622,23 @@ __device__ __forceinline__ uint32_t ink_h2(float lo, float hi) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
+// A row's q4 bytes to shared while the row before is expanded: 16 bytes a copy, and 8 for the four scales.
+__device__ __forceinline__ void ink_cp16(__half* dst, const __half* src, bool whole) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(whole ? 16 : 0));
+}
+
+__device__ __forceinline__ void ink_cp8(uint8_t* dst, const uint8_t* src, bool whole) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
+                 :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(whole ? 8 : 0));
+}
+
+__device__ __forceinline__ void ink_cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+
+template <int ahead> __device__ __forceinline__ void ink_cp_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(ahead));
+}
+
 // Eight values of a q4_0 cache row's head g from `base`, as halves: value = (nibble - 8) * scale a 32-value block.
 // base is a multiple of 8, so the eight are one block's.
 __device__ __forceinline__ uint4 q4_eight(const Kvq4& c, long long row, int n_kv, int dim, int g, int base) {
@@ -696,61 +713,67 @@ __global__ void __launch_bounds__(kFlashTokens / 16 * G * 32, 1) ink_flash_kerne
     // the block's tokens attend positions [lo, hi): from the first one's window to the last one
     const long long hi = a.pos + min(t0 + kFlashTokens, a.rows);
     const long long lo = a.window > 0 ? max(0LL, (long long) (a.pos + t0 - a.window + 1)) : 0;
+    // The tile's K and V fetched a row at a time with cp.async: a row's 64 quant bytes and 4 scales, K and V, are
+    // copied into one of two shared slots while the row before is expanded from the other.  The expansion is the
+    // fused q4 read (values j and j+16 share byte j, (nibble - 8) * block scale), so the shared layout and every
+    // product after it are unchanged; the workspace check (CHECK) compares the same two formulas on the staged row.
+    __shared__ __align__(16) uint8_t q4row[2][160];   // K quants 0..63, K scales 64..71; V quants 80..143, V scales 144..151
     const auto fetch = [&](int buf, long long k0) {
-        if (CHECK || a.q4_fused) {   // one thread a 32-value block of a row: the low nibbles then the high, in place
-            for (int i = threadIdx.x; i < KEYS * (DIM / 32); i += THREADS) {
-                const int r = i / (DIM / 32), blk = i % (DIM / 32);
-                const long long key = k0 + r;
-                const bool whole = key >= lo && key < hi;
-                uint4 kw[4], vw[4];
-                for (int j = 0; j < 4; ++j) kw[j] = vw[j] = make_uint4(0, 0, 0, 0);
-                if (whole) {
-                    const long long row = a.ring > 0 ? key % a.ring : key;
-                    if (CHECK) {   // DEBUG: the workspace's 32 halves, kept, and the fused block beside it
-                        for (int j = 0; j < 4; ++j) {
-                            kw[j] = q4_eight(a.keys, row, a.n_kv, DIM, g, blk * 32 + 8 * j);
-                            vw[j] = q4_eight(a.vals, row, a.n_kv, DIM, g, blk * 32 + 8 * j);
-                        }
-                        __half fk[32], fv[32];
-                        q4_block_to(fk, a.keys, row, a.n_kv, DIM, g, blk);
-                        q4_block_to(fv, a.vals, row, a.n_kv, DIM, g, blk);
-                        float mk = 0.0f, mv = 0.0f;
-                        for (int j = 0; j < 32; ++j) {
-                            mk = fmaxf(mk, fabsf(__half2float(fk[j]) - __half2float(((const __half*) kw)[j])));
-                            mv = fmaxf(mv, fabsf(__half2float(fv[j]) - __half2float(((const __half*) vw)[j])));
-                        }
-                        q4_ck_add(a.check, 2, fmaxf(mk, mv), 64);
-                    } else {
-                        q4_block_to(&ks[buf][r][blk * 32], a.keys, row, a.n_kv, DIM, g, blk);
-                        q4_block_to(&vs[buf][r][blk * 32], a.vals, row, a.n_kv, DIM, g, blk);
-                    }
-                }
-                if (CHECK) {
-                    for (int j = 0; j < 4; ++j) {
-                        *reinterpret_cast<uint4*>(&ks[buf][r][blk * 32 + 8 * j]) = kw[j];
-                        *reinterpret_cast<uint4*>(&vs[buf][r][blk * 32 + 8 * j]) = vw[j];
-                    }
-                } else if (!whole) {
-                    for (int j = 0; j < 4; ++j) {
-                        *reinterpret_cast<uint4*>(&ks[buf][r][blk * 32 + 8 * j]) = make_uint4(0, 0, 0, 0);
-                        *reinterpret_cast<uint4*>(&vs[buf][r][blk * 32 + 8 * j]) = make_uint4(0, 0, 0, 0);
-                    }
-                }
+        const int width = a.n_kv * DIM;
+        const auto stage = [&](int slot, long long key, bool whole) {
+            if (!whole) {
+                for (int i = threadIdx.x; i < 160; i += THREADS) q4row[slot][i] = 0;
+                return;
             }
-            return;
-        }
-        for (int i = threadIdx.x; i < KEYS * DIM / 8; i += THREADS) {
-            const int r = i / (DIM / 8), c = 8 * (i % (DIM / 8));
-            const long long key = k0 + r;
-            const bool whole = key >= lo && key < hi;   // the others are zeros, which no weight reads
-            uint4 kh = make_uint4(0, 0, 0, 0), vh = kh;
-            if (whole) {
-                const long long row = a.ring > 0 ? key % a.ring : key;
-                kh = q4_eight(a.keys, row, a.n_kv, DIM, g, c);
-                vh = q4_eight(a.vals, row, a.n_kv, DIM, g, c);
+            const long long row = a.ring > 0 ? key % a.ring : key;
+            const uint8_t* kq = a.keys.quants + (size_t) row * (size_t) (width / 2) + (size_t) g * (DIM / 2);
+            const uint8_t* vq = a.vals.quants + (size_t) row * (size_t) (width / 2) + (size_t) g * (DIM / 2);
+            const uint8_t* ksc =
+                (const uint8_t*) a.keys.scales + (size_t) row * (size_t) (width / 32) * 2 + (size_t) g * (DIM / 32) * 2;
+            const uint8_t* vsc =
+                (const uint8_t*) a.vals.scales + (size_t) row * (size_t) (width / 32) * 2 + (size_t) g * (DIM / 32) * 2;
+            if (threadIdx.x < 4)
+                ink_cp16((__half*) (q4row[slot] + 16 * threadIdx.x), (const __half*) (kq + 16 * threadIdx.x), true);
+            else if (threadIdx.x < 8)
+                ink_cp16((__half*) (q4row[slot] + 80 + 16 * (threadIdx.x - 4)),
+                         (const __half*) (vq + 16 * (threadIdx.x - 4)), true);
+            else if (threadIdx.x == 8) ink_cp8(q4row[slot] + 64, ksc, true);
+            else if (threadIdx.x == 9) ink_cp8(q4row[slot] + 144, vsc, true);
+        };
+        const auto expand = [&](int slot, int r) {
+            if (threadIdx.x >= DIM) return;
+            const int v = threadIdx.x, blk = v >> 5, off = (blk << 4) + (v & 15);
+            const bool hi = (v & 16) != 0;
+            const uint8_t* kq = q4row[slot];
+            const float ksc = __half2float(*reinterpret_cast<const __half*>(kq + 64 + 2 * blk));
+            const uint8_t kb = kq[off];
+            const float kx = (float) ((hi ? (kb >> 4) : (kb & 15)) - 8) * ksc;
+            const uint8_t* vq = q4row[slot] + 80;
+            const float vsc = __half2float(*reinterpret_cast<const __half*>(vq + 64 + 2 * blk));
+            const uint8_t vb = vq[off];
+            const float vx = (float) ((hi ? (vb >> 4) : (vb & 15)) - 8) * vsc;
+            ks[buf][r][v] = __float2half(kx);
+            vs[buf][r][v] = __float2half(vx);
+            if (CHECK) {   // DEBUG: the workspace route's value, from the same staged row
+                const float rk = (float) ((hi ? (kb >> 4) : (kb & 15)) - 8) * ksc;
+                const float rv = (float) ((hi ? (vb >> 4) : (vb & 15)) - 8) * vsc;
+                q4_ck_add(a.check, 2, fabsf(rk - kx) + fabsf(rv - vx), 2);
             }
-            *reinterpret_cast<uint4*>(&ks[buf][r][c]) = kh;
-            *reinterpret_cast<uint4*>(&vs[buf][r][c]) = vh;
+        };
+        const auto in = [&](long long key) { return key >= lo && key < hi; };
+        stage(0, k0, in(k0));
+        ink_cp_commit();
+        for (int r = 0; r < KEYS; ++r) {
+            if (r + 1 < KEYS) {
+                stage((r + 1) & 1, k0 + r + 1, in(k0 + r + 1));
+                ink_cp_commit();
+                ink_cp_wait<1>();   // the row before this one has landed; the next is in flight
+            } else {
+                ink_cp_wait<0>();
+            }
+            __syncthreads();
+            expand((r & 1), r);
+            __syncthreads();
         }
     };
     const long long first = lo / KEYS * KEYS;

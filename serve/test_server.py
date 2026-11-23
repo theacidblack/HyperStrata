@@ -377,8 +377,8 @@ class ImageMarkers(unittest.TestCase):
                     self.assertEqual("<|vision_start|>" in inside, not isinstance(result, str))
                     self.assertEqual("<|vision_start|>" in prompt.split("</tool_response>", 1)[1], bool(extra))
             svc.embeddings.path.unlink(missing_ok=True)
-        # a tool's picture the server cannot read is a note, not a 400 (the client resends it every turn); the user's
-        # own picture still fails
+        # a tool's picture the server cannot read is a note, not a 400 (the client resends it every turn); so is the
+        # user's own picture when the server has no encoder at all (owner order 2026-11-24)
         class Refusing(self.FakeVision):
             def encode(self, source):
                 if "bad" in str(source):
@@ -418,10 +418,13 @@ class ImageMarkers(unittest.TestCase):
                 ids, _, _ = svc.prepare(m, None, {})
             self.assertEqual(ids.count(pad), 0)
             self.assertIn("[image omitted: the image URL could not be read]", tok.decode(ids))
+            # owner order 2026-11-24: a picture sent to a server with no encoder at all is a note in its place, for
+            # every family - a client (pi) that sends one gets an answer, not a 400 it shows as a crash
             svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
             m, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [good]}]})
-            with self.assertRaises(ValueError):
-                svc.prepare(m, None, {})
+            ids, _, _ = svc.prepare(m, None, {})
+            self.assertEqual(ids.count(pad), 0)
+            self.assertIn("[image omitted: this server was started without the vision encoder", tok.decode(ids))
         # a text-only tool result renders exactly as before: one string
         msgs = [{"role": "user", "content": "q"}, call,
                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "r"}]}]}]

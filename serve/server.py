@@ -4580,6 +4580,28 @@ class Service:
         finally:
             self.fifo.release()
 
+    def _note_images_without_encoder(self, messages):
+        """Owner order 2026-11-24: a server started without the vision encoder answers a picture, it never 400s.
+        Every picture becomes a short note in its place, so a client that sends one (and resends the whole
+        conversation every turn) still gets a reply.  A server with an encoder leaves them for the prompt."""
+        if self.vision is not None:
+            return 0
+        left = 0
+        for m in messages:
+            content = m.get("content")
+            if m.get("role") == "tool" or not isinstance(content, list):
+                continue        # a tool's picture has its own note, below
+            for n, item in enumerate(content):
+                if isinstance(item, dict) and item.get("type") == "image":
+                    content[n] = {"type": "text",
+                                  "text": "[image omitted: this server was started without the vision encoder, "
+                                          "so the picture cannot be read]"}
+                    left += 1
+        if left:
+            print(f"[strata] {left} picture{'s' if left != 1 else ''} left out of the prompt: this server was "
+                  f"started without the vision encoder", flush=True)
+        return left
+
     def _note_unreadable_tool_images(self, messages, cancel=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
@@ -4666,6 +4688,7 @@ class Service:
         prompt; with thinking, Service.run writes it once the thinking is over."""
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
+        self._note_images_without_encoder(messages)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         if self.preserve_thinking and kwargs.get("preserve_thinking") is not False:
             messages = self.restore_reasoning(messages)

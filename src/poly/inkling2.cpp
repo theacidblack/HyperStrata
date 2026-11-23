@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -100,6 +101,15 @@ void Inkling2::load_geometry() {
     swa_.assign((size_t) n_layer_, false);
     for (int il = 0; il < n_layer_; ++il) swa_[(size_t) il] = pattern->items[(size_t) il].u != 0;
     if (opt_.window == 0) opt_.window = 1;
+    // DEBUG PATH, off unless INKLING2_SPLIT_READ=1: read() splits a prompt into calls of prompt_batch tokens, so a
+    // call of one token makes eval() take every prompt token on its own.  Same cache, same math, only the batching
+    // changes: it tells a batched-attention or call-boundary store bug apart from the model's numbers.  Unset, this
+    // changes nothing.
+    static const bool split_read = [] {
+        const char* v = std::getenv("INKLING2_SPLIT_READ");
+        return v && v[0] == '1';
+    }();
+    if (split_read) opt_.prompt_batch = 1;
 }
 
 void Inkling2::load_layer(int il) {
@@ -260,7 +270,6 @@ void Inkling2::control(const float* cur, const float* msg, const Ctrl& c, float*
 
 // A layer from its input to its router's copy: the attention, the block's residual, and the experts' input.
 void Inkling2::layer_head(Layer& L, int il, int n) {
-    if (n != 1) throw std::runtime_error("inkling2: a prompt read arrives with the prompt kernels (S3)");
     if (il == lo_) pass_ = 0;   // a call starts at its first layer
     Block& B = blocks_[(size_t) il];
     Slot& S = slots_[(size_t) slot_of(il, pass_of(il))];
@@ -343,9 +352,18 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     ink_head_rms(v_, head_dim_, n_kv_, n, rms_eps_, st_);
     ink_clip(rr_, fp(B.rel_clip), rel_clip_, n_rel_, n_head_, n, pos_, alpha, log_floor_, st_);
     // the caches, q4_0: a row the position, or its place in a window layer's ring
-    const int64_t row = B.swa ? pos_ % ring_ : pos_;
-    store_q4(k_, S.k_quants, S.k_scales, kv, row, n, st_);
-    store_q4(v_, S.v_quants, S.v_scales, kv, row, n, st_);
+    if (B.swa) {
+        const int at = (int) (pos_ % ring_), head = std::min(n, ring_ - at);
+        store_q4(k_, S.k_quants, S.k_scales, kv, at, head, st_);
+        store_q4(v_, S.v_quants, S.v_scales, kv, at, head, st_);
+        if (head < n) {
+            store_q4(k_ + (size_t) head * kv, S.k_quants, S.k_scales, kv, 0, n - head, st_);
+            store_q4(v_ + (size_t) head * kv, S.v_quants, S.v_scales, kv, 0, n - head, st_);
+        }
+    } else {
+        store_q4(k_, S.k_quants, S.k_scales, kv, pos_, n, st_);
+        store_q4(v_, S.v_quants, S.v_scales, kv, pos_, n, st_);
+    }
 
     InkAttn a;
     a.q = q_;
@@ -368,12 +386,26 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     a.window = B.swa ? window_ : 0;
     a.ring = B.swa ? ring_ : 0;
     a.scale = 1.f / std::sqrt((float) head_dim_);
-    ink_attend(a, st_);
+    if (n >= kStageRows && ink_attend_batch(a, st_)) {
+        // the prompt's tokens on the tensor cores, no score written out
+    } else {
+        ink_attend(a, st_);
+    }
     lin(B.wo, att_, aoraw_, n);
     // the first layer of a block starts a new stream from the attention's output; the one it had joins the mixes
     const int mode = il % blk_ != 0 ? 0 : il == core_start_ && looped ? 2 : 1;
-    ink_conv_add(aoraw_, past_a(S), fp(B.a_conv), ao_, r_, mode == 1 ? bl_[il / blk_] : nullptr, 1.f, mode, e, taps_,
-                 st_);
+    if (n == 1) {
+        ink_conv_add(aoraw_, past_a(S), fp(B.a_conv), ao_, r_, mode == 1 ? bl_[il / blk_] : nullptr, 1.f, mode, e,
+                     taps_, st_);
+    } else {
+        ink_conv(aoraw_, past_a(S), fp(B.a_conv), nullptr, ao_, e, 1, taps_, n, st_);
+        if (il % blk_ == 0) {
+            if (!(il == core_start_ && looped)) copy_rows(r_, bl_[il / blk_], n);
+            copy_rows(ao_, r_, n);
+        } else {
+            axpy(ao_, 1.f, r_, n * e, true, st_);
+        }
+    }
     dbg("attn", il, ao_, e);
 
     // the experts' input
@@ -388,7 +420,12 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
 // The experts' sum through its convolution, onto the stream.
 void Inkling2::layer_tail(Layer&, int il, int n) {
     const Slot& S = slots_[(size_t) slot_of(il, pass_of(il))];
-    ink_conv_add(fo_, past_f(S), fp(blocks_[(size_t) il].f_conv), fc_, r_, nullptr, 1.f, 0, n_embd_, taps_, st_);
+    if (n == 1) {
+        ink_conv_add(fo_, past_f(S), fp(blocks_[(size_t) il].f_conv), fc_, r_, nullptr, 1.f, 0, n_embd_, taps_, st_);
+        return;
+    }
+    ink_conv(fo_, past_f(S), fp(blocks_[(size_t) il].f_conv), nullptr, fc_, n_embd_, 1, taps_, n, st_);
+    axpy(fc_, 1.f, r_, n * n_embd_, true, st_);
 }
 
 // The experts' SiTU, on the card.

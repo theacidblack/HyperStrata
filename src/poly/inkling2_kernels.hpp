@@ -81,6 +81,10 @@ struct InkAttn {
     float scale = 1.f;
 };
 void ink_attend(const InkAttn& a, void* stream);
+/// ink_attend() of a prompt batch on the tensor cores, FlashAttention-2's way: heads of 128 values, up to 4 on a key
+/// head, 16 relative values, positions on the host.  True when it launched; false where it does not take them, and
+/// the caller runs ink_attend().
+bool ink_attend_batch(const InkAttn& a, void* stream);
 
 /// The floats of scratch ink_attend() needs for a token that reads up to `keys` keys.
 size_t ink_attend_floats(int n_head, int n_kv, int dim, int64_t keys);

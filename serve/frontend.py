@@ -1168,6 +1168,12 @@ def gemma_model_turn(prompt: str, thinking: bool) -> str:
 
 
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
+# Inkling 2 writes every segment as `<role><|content_X|>payload<|end_message|>`, with the model's role tag
+# `<|message_model|>` before each of its segments (the GGUF's tokenizer.chat_template and the model's
+# response_template).  A reply opens with the pair `<|message_model|><|content_thinking|>`; the answer after it is
+# `<|message_model|><|content_text|>...`; a turn ends at `<|content_model_end_sampling|>`, the GGUF's eos.
+INKLING_ROLE, INKLING_THINK, INKLING_TEXT, INKLING_END = \
+    "<|message_model|>", "<|content_thinking|>", "<|content_text|>", "<|end_message|>"
 
 
 class OutputParser:
@@ -1188,14 +1194,17 @@ class OutputParser:
                                            "dsml": (DSML_INVOKE, DSML_INVOKE_END),
                                            "lfm2": (LFM2_CALL, LFM2_CALL_END)}.get(call_format,
                                                                                    (CALL_START, CALL_END))
-        # tags around the calls that are neither a call nor content (DeepSeek V4's block of calls)
-        self.noise = DSML_BLOCK if call_format == "dsml" else ()
+        # tags around the calls that are neither a call nor content (DeepSeek V4's block of calls); Inkling writes
+        # every segment as `<role><|content_X|>payload<|end_message|>`, so its role and segment tags are not text
+        self.inkling = call_format == "inkling"
+        self.noise = DSML_BLOCK if call_format == "dsml" else \
+            (INKLING_ROLE, INKLING_TEXT, INKLING_END) if self.inkling else ()
         # Gemma opens its reasoning itself, as a channel, and ends it with a token of its own; the others' reasoning
         # is opened by the prompt and ends with </think>.  `opened`: this prompt ended on Gemma's opening (its
         # template writes it after a tool's answer), so the reply starts inside the reasoning.  GLM's calls come
         # with <think> either way: GLM's template opens it in the prompt (`opened`), Flint writes it itself.
         self.think_open, self.think_end = ("<|channel>thought\n", "<channel|>") if call_format == "gemma" \
-            else ("<think>", THINK_END) if call_format == "glm" else ("", THINK_END)
+            else ("<think>", THINK_END) if call_format == "glm" else (INKLING_ROLE + INKLING_THINK, INKLING_END) if self.inkling else ("", THINK_END)
         # #537 tells a quoted </think> by the line break the end has after it.  GLM's and Gemma's answers follow
         # their end tag at once ('say "Paris."</think>Paris'), so there every end tag ends the reasoning
         self.quotes_end = call_format == "function"
@@ -1819,3 +1828,188 @@ class OutputParser:
         self._reset_scan()
         self.state, self.lead = "content", True
         return [Event("tool_call", call=call)]
+
+# ------------------------------------------------------------------------------------------------ Inkling 2's blocks
+# Inkling 2's reply is a list of typed blocks, each a message of the model that ends with <|end_message|>:
+#
+#     <|message_model|><|content_thinking|>...<|end_message|>
+#     <|message_model|><|content_text|>...<|end_message|>
+#     <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
+#
+# (the GGUF's tokenizer.chat_template and the model's response_template).  The tags are control tokens, but the model
+# can write their text with ordinary tokens, so the parser reads text.  Text outside every block is content.
+INK_MSG, INK_END, INK_STOP = "<|message_model|>", "<|end_message|>", "<|content_model_end_sampling|>"
+INK_KINDS = {"<|content_thinking|>": "reasoning", "<|content_text|>": "content",
+             "<|content_invoke_tool_json|>": "call"}
+INK_HEADER_MAX = 512     # a header is the tool's name at most: past this it is not one, and the text goes out as written
+INK_TEXT_OPEN = INK_MSG + "<|content_text|>"     # what a prompt ends with so that the reply is text at once
+
+
+def inkling_forced_call(force: str | None) -> str | None:
+    """forced_call()'s opening of a call, in Inkling 2's spelling: the header and the JSON up to the arguments.  A
+    forced call of no one tool (None here) is left to the model: its header names the tool."""
+    if not force:
+        return None
+    name = force.partition(FUNC_START)[2].partition(">")[0].strip()
+    if not name:
+        return None
+    return INK_MSG + name + '<|content_invoke_tool_json|>{"name":' + json.dumps(name) + ',"args":'
+
+
+def _held_tail(text: str, tags) -> int:
+    """How many characters at the end of `text` may be the start of one of `tags`, and are held until it shows."""
+    for n in range(min(len(text), max(len(t) for t in tags) - 1), 0, -1):
+        if any(t.startswith(text[-n:]) for t in tags):
+            return n
+    return 0
+
+
+def _in_json_string(text: str) -> bool:
+    """Whether JSON text that `text` starts ends inside a string."""
+    in_str = esc = False
+    for c in text:
+        if esc:
+            esc = False
+        elif in_str and c == "\\":
+            esc = True
+        elif c == '"':
+            in_str = not in_str
+    return in_str
+
+
+def _find_all(s: str, tag: str):
+    i = s.find(tag)
+    while i >= 0:
+        yield i
+        i = s.find(tag, i + 1)
+
+
+def _ink_call_end(s: str, final: bool) -> tuple[int, int] | None:
+    """Where a call block's body `s` ends, as (index, length of the tag there): the first <|end_message|> or next
+    message start outside the JSON's strings; None if there is none yet."""
+    ends = sorted([(i, len(INK_END)) for i in _find_all(s, INK_END)] + [(i, 0) for i in _find_all(s, INK_MSG)])
+    for i, n in ends:
+        if not _in_json_string(s[:i]):
+            return i, n
+    return ends[0] if ends and final else None
+
+
+class InklingOutputParser(OutputParser):
+    """The parser for Inkling 2's replies.  A call is a call for a tool the request declared (OutputParser's rule);
+    any other block is returned as the text it was written as."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, call_format: str = "inkling", opened: bool = False):
+        super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
+                         call_format="inkling", opened=False)
+        self.ink = ""            # the text not read yet
+        # between | header | reasoning | content | call.  `opened`: the prompt ended on INK_TEXT_OPEN (a reply that
+        # must not think), so the reply starts inside its text block
+        self.mode = "content" if opened else "between"
+        self.header = ""         # the block's header: a call's tool name
+
+    # The state the server reads (Service._run) for each mode: "reasoning" in a thinking block, "content" between
+    # blocks (a forced call's opening goes there once the thinking is closed), "text" inside a text block
+    STATES = {"between": "content", "header": "header", "reasoning": "reasoning", "content": "text", "call": "call"}
+
+    @property
+    def state(self) -> str:
+        mode = getattr(self, "mode", None)
+        return self.STATES[mode] if mode is not None else self._state
+
+    @state.setter
+    def state(self, value: str):
+        self._state = value          # OutputParser.__init__'s; this parser's state is its mode
+
+    @property
+    def clean(self) -> bool:
+        return not self.ink
+
+    def feed(self, delta: str) -> list[Event]:
+        self.ink += delta
+        return self._read(False)
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        return self._read(True)
+
+    def _call(self, body: str) -> list[Event]:
+        """A call block's body, {"name": NAME, "args": {...}}: the call, or the block as text."""
+        raw = INK_MSG + self.header + "<|content_invoke_tool_json|>" + body
+        try:
+            obj = json.loads(body)
+        except ValueError:
+            obj = None
+        if not isinstance(obj, dict):
+            return [Event("content", raw)]
+        name = obj.get("name") if isinstance(obj.get("name"), str) else self.header.strip()
+        args = obj.get("args", obj.get("arguments", {}))
+        if not isinstance(args, dict) or name not in self.schemas:
+            return [Event("content", raw)]
+        call = ToolCall(name, args)
+        out = []
+        if self.stream_tools:
+            out.append(Event("tool_start", call=call))
+            out.append(Event("tool_args", json.dumps(args, ensure_ascii=False), call=call))
+        out.append(Event("tool_call", call=call))
+        return out
+
+    def _read(self, final: bool) -> list[Event]:
+        out: list[Event] = []
+        while True:
+            s = self.ink
+            if self.mode == "between":
+                if s.startswith(INK_STOP):
+                    self.ink = s[len(INK_STOP):]
+                    continue
+                if s.startswith(INK_MSG):
+                    self.ink, self.mode, self.header = s[len(INK_MSG):], "header", ""
+                    continue
+                at = min((i for i in (s.find(INK_MSG), s.find(INK_STOP)) if i >= 0), default=-1)
+                text = s if at < 0 else s[:at]
+                hold = 0 if final or at >= 0 else _held_tail(text, (INK_MSG, INK_STOP))
+                text = text[:len(text) - hold]
+                if text.strip():                 # written outside a block: the answer's text
+                    out.append(Event("content", text))
+                self.ink = s[len(text):]
+                if at < 0:
+                    if final:
+                        self.ink = ""
+                    return out
+                continue
+            if self.mode == "header":
+                found = [(s.find(tag), tag) for tag in INK_KINDS if s.find(tag) >= 0]
+                if not found:
+                    if final or len(s) > INK_HEADER_MAX:       # no block follows: the text as it was written
+                        out.append(Event("content", INK_MSG + s))
+                        self.ink, self.mode = "", "between"
+                        if final:
+                            return out
+                        continue
+                    return out
+                at, tag = min(found)
+                self.header, self.ink, self.mode = s[:at], s[at + len(tag):], INK_KINDS[tag]
+                continue
+            # inside a block: its text up to <|end_message|> (or the next message's start, where the end was left out)
+            ends = [(i, len(t)) for i, t in ((s.find(INK_END), INK_END), (s.find(INK_MSG), "")) if i >= 0]
+            end = min(ends) if ends else None
+            if self.mode == "call":
+                # a call's JSON can hold the tags' text in a string ("print('<|end_message|>')"): its end is the
+                # first tag outside the JSON's strings.  Where every tag is inside one, the JSON has not closed:
+                # wait for the rest, and at the end of the reply take the first tag (the call is the text it is)
+                end = _ink_call_end(s, final)
+                if end is None and not final:
+                    return out
+                body = s if end is None else s[:end[0]]
+                out += self._call(body.strip())
+            else:
+                text = s if end is None else s[:end[0]]
+                hold = 0 if final or end is not None else _held_tail(text, (INK_END, INK_MSG))
+                text = text[:len(text) - hold]
+                if text:
+                    out.append(Event(self.mode, text))
+                if end is None:
+                    self.ink = "" if final else s[len(text):]
+                    return out
+            self.ink, self.mode = s[end[0] + end[1]:] if end is not None else "", "between"
+            if end is None:
+                return out

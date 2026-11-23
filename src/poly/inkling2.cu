@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::poly {
@@ -878,6 +879,206 @@ __global__ void __launch_bounds__(kFlashTokens / 16 * G * 32, 1) ink_flash_kerne
             }
     }
 }
+
+// The same kernel with the 64-row key tile staged whole: INKLING2_FLASH_V2=1 (off by default, the kernel above runs
+// untouched).  The fetch above takes one row at a time, two shared slots in turn, with cp.async, a wait_group and two
+// __syncthreads for every row of every tile: 128 barriers and 64 exposed global latencies a tile, with the 12 warps
+// waiting on all of them.  Here all 640 copies of a tile (10 a row: K's 4 x 16 B, V's 4 x 16 B, both scales) go into
+// one shared 160-byte-a-row staging tile by all 384 threads as one cp.async group, and the copies of the next tile are
+// in flight while the current one is expanded and computed.  The expansion, the fp16 shared layout, the mma order and
+// the online softmax are the same reads and the same order, so the output is bit-identical; the measured gain on the
+// 12,952-token read's launch pattern (24 heads, 8 key heads, 128 values, 8 full layers, q4_0 KV) is 1357 -> 651 ms,
+// 6.07 -> 12.67 TFLOPS, in RAW/perf/flash_bench.cu.
+template <int G>
+__global__ void __launch_bounds__(kFlashTokens / 16 * G * 32, 1) ink_flash_v2_kernel(InkAttn a) {
+    constexpr int DIM = 128, KEYS = kFlashKeys, ROW = kFlashRow, NR = kFlashRel, THREADS = kFlashTokens / 16 * G * 32;
+    extern __shared__ __align__(16) __half ink_flash_sm[];
+    __half(*ks)[KEYS][ROW] = reinterpret_cast<__half(*)[KEYS][ROW]>(ink_flash_sm);
+    __half(*vs)[KEYS][ROW] = reinterpret_cast<__half(*)[KEYS][ROW]>(ink_flash_sm + 2 * KEYS * ROW);
+    float* rs = reinterpret_cast<float*>(ink_flash_sm + 4 * KEYS * ROW);
+    const int g = blockIdx.y, t0 = blockIdx.x * kFlashTokens, lane = threadIdx.x % 32, w = threadIdx.x / 32;
+    const int gid = lane / 4, tig = lane % 4, hg = w % G, sub = w / G, head = g * G + hg;
+    const int tok[2] = {t0 + 16 * sub + gid, t0 + 16 * sub + gid + 8};
+    for (int i = threadIdx.x; i < kFlashTokens * G * NR; i += THREADS) {
+        const int t = t0 + i / (G * NR);
+        rs[i] = t < a.rows ? a.r[(size_t(t) * a.n_head + g * G + i / NR % G) * NR + i % NR] : 0.0f;
+    }
+    uint32_t qa[8][4];
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int hi = 0; hi < 2; ++hi) {
+                float2 x = make_float2(0.0f, 0.0f);
+                if (tok[i] < a.rows)
+                    x = *reinterpret_cast<const float2*>(a.q + (size_t(tok[i]) * a.n_head + head) * DIM + 16 * k +
+                                                          8 * hi + 2 * tig);
+                qa[k][i + 2 * hi] = ink_h2(x.x, x.y);
+            }
+    float sink[2];
+    for (int i = 0; i < 2; ++i) sink[i] = tok[i] < a.rows ? a.sink[size_t(tok[i]) * a.n_head + head] : 0.0f;
+    float o[16][4], m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+    for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+    const long long hi = a.pos + min(t0 + kFlashTokens, a.rows);
+    const long long lo = a.window > 0 ? max(0LL, (long long) (a.pos + t0 - a.window + 1)) : 0;
+    // A whole key tile of this head, K and V, quants and scales: 64 rows of 160 bytes (K quants 0..63, K scales
+    // 64..71, V quants 80..143, V scales 144..151), the same slots the row pipeline above fills.
+    __shared__ __align__(16) uint8_t q4tile[KEYS][160];
+    const int width = a.n_kv * DIM;
+    // Ten copies a row, by whichever thread holds the slot; a key outside [lo, hi) is zero-filled by the copy itself.
+    const auto issue = [&](long long k0) {
+        for (int t = threadIdx.x; t < KEYS * 10; t += THREADS) {
+            const int r = t / 10, part = t % 10;
+            const long long key = k0 + r;
+            const bool whole = key >= lo && key < hi;
+            const long long row = whole ? (a.ring > 0 ? key % a.ring : key) : 0;
+            uint8_t* dst = q4tile[r];
+            if (part < 4) {
+                const uint8_t* src =
+                    a.keys.quants + (size_t) row * (size_t) (width / 2) + (size_t) g * (DIM / 2) + 16 * part;
+                ink_cp16((__half*) (dst + 16 * part), (const __half*) src, whole);
+            } else if (part < 8) {
+                const uint8_t* src = a.vals.quants + (size_t) row * (size_t) (width / 2) + (size_t) g * (DIM / 2) +
+                                     16 * (part - 4);
+                ink_cp16((__half*) (dst + 80 + 16 * (part - 4)), (const __half*) src, whole);
+            } else if (part == 8) {
+                const uint8_t* src = (const uint8_t*) a.keys.scales + (size_t) row * (size_t) (width / 32) * 2 +
+                                     (size_t) g * (DIM / 32) * 2;
+                ink_cp8(dst + 64, src, whole);
+            } else {
+                const uint8_t* src = (const uint8_t*) a.vals.scales + (size_t) row * (size_t) (width / 32) * 2 +
+                                     (size_t) g * (DIM / 32) * 2;
+                ink_cp8(dst + 144, src, whole);
+            }
+        }
+        ink_cp_commit();
+    };
+    // The same fused q4 read the row pipeline's expand makes, a (row, value) a thread: values j and j + 16 share
+    // byte j of the block, value = (nibble - 8) * the block's scale.
+    const auto expand = [&](int buf) {
+        for (int t = threadIdx.x; t < KEYS * DIM; t += THREADS) {
+            const int r = t / DIM, v = t % DIM, blk = v >> 5, off = (blk << 4) + (v & 15);
+            const bool up = (v & 16) != 0;
+            const uint8_t* kq = q4tile[r];
+            const float ksc = __half2float(*reinterpret_cast<const __half*>(kq + 64 + 2 * blk));
+            const uint8_t kb = kq[off];
+            const float kx = (float) ((up ? (kb >> 4) : (kb & 15)) - 8) * ksc;
+            const uint8_t* vq = kq + 80;
+            const float vsc = __half2float(*reinterpret_cast<const __half*>(vq + 64 + 2 * blk));
+            const uint8_t vb = vq[off];
+            const float vx = (float) ((up ? (vb >> 4) : (vb & 15)) - 8) * vsc;
+            ks[buf][r][v] = __float2half(kx);
+            vs[buf][r][v] = __float2half(vx);
+        }
+    };
+    const auto compute = [&](int buf, long long k0) {
+        float s[8][4];
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; k += 2) {
+                uint32_t b[4];   // keys 8 n.., values 16 k.. and 16 (k + 1)..
+                ink_ldsm4(b, &ks[buf][8 * n + lane % 8][16 * k + 8 * (lane / 8)], false);
+                ink_mma(s[n], qa[k], b);
+                ink_mma(s[n], qa[k + 1], b + 2);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const long long own = a.pos + tok[i];   // the row's token attends positions (own - window, own]
+            float rr[NR];
+            const float* rp = rs + ((16 * sub + gid + 8 * i) * G + hg) * NR;
+#pragma unroll
+            for (int q = 0; q < NR; ++q) rr[q] = rp[q];
+            float mx = -INFINITY;
+#pragma unroll
+            for (int n = 0; n < 8; ++n)
+#pragma unroll
+                for (int j = 2 * i; j < 2 * i + 2; ++j) {
+                    const long long key = k0 + 8 * n + 2 * tig + j % 2;
+                    float v = -INFINITY;
+                    if (tok[i] < a.rows && key <= own && (a.window <= 0 || key > own - a.window)) {
+                        const long long d = own - key;
+                        float add = 0.0f;
+                        if (d < a.extent) {
+                            const float4* col = reinterpret_cast<const float4*>(a.rel_bias + size_t(d) * NR);
+#pragma unroll
+                            for (int q = 0; q < NR / 4; ++q) {
+                                const float4 cc = __ldg(col + q);
+                                add += cc.x * rr[4 * q];
+                                add += cc.y * rr[4 * q + 1];
+                                add += cc.z * rr[4 * q + 2];
+                                add += cc.w * rr[4 * q + 3];
+                            }
+                        }
+                        v = s[n][j] * a.scale;
+                        v += add - sink[i];
+                    }
+                    s[n][j] = v;
+                    mx = fmaxf(mx, v);
+                }
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+            const float now = fmaxf(m[i], mx), base = now == -INFINITY ? 0.0f : now;
+            const float f = expf(m[i] - base);
+            m[i] = now;
+            l[i] *= f;
+#pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                o[n][2 * i] *= f;
+                o[n][2 * i + 1] *= f;
+            }
+#pragma unroll
+            for (int n = 0; n < 8; ++n)
+#pragma unroll
+                for (int j = 2 * i; j < 2 * i + 2; ++j) {
+                    s[n][j] = __half2float(__float2half(expf(s[n][j] - base)));   // the weight the values get
+                    l[i] += s[n][j];
+                }
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {   // keys 16 k..: the weights as an A fragment
+            const uint32_t pa[4] = {ink_h2(s[2 * k][0], s[2 * k][1]), ink_h2(s[2 * k][2], s[2 * k][3]),
+                                    ink_h2(s[2 * k + 1][0], s[2 * k + 1][1]), ink_h2(s[2 * k + 1][2], s[2 * k + 1][3])};
+#pragma unroll
+            for (int n = 0; n < 16; n += 2) {
+                uint32_t b[4];   // keys 16 k.., values 8 n.. and 8 (n + 1)..
+                ink_ldsm4(b, &vs[buf][16 * k + lane % 8 + 8 * (lane / 8 % 2)][8 * n + 8 * (lane / 16)], true);
+                ink_mma(o[n], pa, b);
+                ink_mma(o[n + 1], pa, b + 2);
+            }
+        }
+    };
+    const long long first = lo / KEYS * KEYS;
+    issue(first);
+    int buf = 0;
+    for (long long k0 = first; k0 < hi; k0 += KEYS, buf ^= 1) {
+        ink_cp_wait<0>();
+        __syncthreads();   // every thread's copies have landed; the tile is the whole block's
+        expand(buf);
+        __syncthreads();   // the expansion is in and the staging tile is free for the next one
+        if (k0 + KEYS < hi) issue(k0 + KEYS);   // in flight while this tile is computed
+        compute(buf, k0);
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
+        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
+        if (tok[i] >= a.rows) continue;
+        const float inv = 1.0f / (l[i] + expf(0.0f - m[i]));   // the term of score 0, against the row's top
+        const size_t at = (size_t(tok[i]) * a.n_head + head) * DIM + 2 * tig;
+#pragma unroll
+        for (int n = 0; n < 16; ++n)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                float v = o[n][2 * i + e] * inv;
+                if (a.gate) v *= 1.0f / (1.0f + expf(-a.gate[at + 8 * n + e]));
+                a.out[at + 8 * n + e] = v;
+            }
+    }
+}
 #endif
 
 }  // namespace
@@ -1062,6 +1263,23 @@ bool ink_attend_batch(const InkAttn& a, void* stream) {
         }
         q4_report_site(a.check, "flash fetch", 2, cs(stream));
         checked = true;
+        return true;
+    }
+    // INKLING2_FLASH_V2=1 (off by default): the whole-tile staging kernel below, which does the same reads in the same
+    // order.  Named on stderr once when on, as the other switches are.
+    static const bool v2 = [] {
+        const char* v = std::getenv("INKLING2_FLASH_V2");
+        const bool off = v != nullptr && v[0] == '0';
+        if (off) std::fprintf(stderr, "strata-poly: INKLING2_FLASH_V2=0: flash attention keeps the row-at-a-time fetch\n");
+        return !off;
+    }();
+    if (v2) {
+        switch (per) {
+            case 1: launch(ink_flash_v2_kernel<1>, 1); break;
+            case 2: launch(ink_flash_v2_kernel<2>, 2); break;
+            case 3: launch(ink_flash_v2_kernel<3>, 3); break;
+            default: launch(ink_flash_v2_kernel<4>, 4); break;
+        }
         return true;
     }
     switch (per) {

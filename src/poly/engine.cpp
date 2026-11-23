@@ -4340,7 +4340,9 @@ bool Engine::moe_card(Layer& L, int il, int n) {
 // downs after them.  The two pinned buffers take turns, so the workers fill one while the other uploads.  `alone`:
 // stagers_ fill them, while the workers compute experts.
 void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone) {
-    staged_il_ = -1;   // whatever the buffer held
+    // whatever the buffer (or the read's slice of it) held, it holds other experts now
+    if (stage_set_ >= 0 && stage_set_ < (int) stage_set_il_.size()) stage_set_il_[(size_t) stage_set_] = -1;
+    staged_il_ = -1;
     const size_t step = L.gu_step, down_at = pad((size_t) m * step);
     const int per = (int) (chunk_bytes_ / (step + L.d_bytes));
     for (int j0 = 0; j0 < m; j0 += per) {
@@ -4369,14 +4371,14 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
             else get(h + c * step + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes, L.gu2());
         };
         (alone ? *stagers_ : *workers_).run((int) (3 * c), copy);
-        ck(cudaMemcpyAsync(stage_ + (size_t) j0 * step, h, c * step, cudaMemcpyHostToDevice, cs(stream)),
+        ck(cudaMemcpyAsync(stage_base() + (size_t) j0 * step, h, c * step, cudaMemcpyHostToDevice, cs(stream)),
            "expert staging");
-        ck(cudaMemcpyAsync(stage_ + down_at + (size_t) j0 * L.d_bytes, h + c * step, c * L.d_bytes,
+        ck(cudaMemcpyAsync(stage_base() + down_at + (size_t) j0 * L.d_bytes, h + c * step, c * L.d_bytes,
                            cudaMemcpyHostToDevice, cs(stream)),
            "expert staging");
         ck(cudaEventRecord(left, cs(stream)), "expert staging");
     }
-    ck(cudaMemsetAsync(stage_ + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
+    ck(cudaMemsetAsync(stage_base() + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
 }
 
 // A MoE layer for a prompt batch: the experts on the GPU, by llama.cpp's MMQ.  A row is a token and one
@@ -4432,10 +4434,18 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const int n_ahead = ahead ? (int) L.ahead.size() : 0;
     // Under a freeze the staging decisions are the measured times', and those are the machine's, not the
     // request's: a frozen answer takes the staging as it finds it, which is what the first token saw.
-    const bool mine = ahead && staged_il_ == il &&
-                      (staged_ == L.ahead || (freeze_experts_ ? true : 2 * route_ms_ < ahead_ms_));
+    // A slice of the staging area a grouped read keeps for this physical layer holds its experts from its earlier
+    // application; the single buffer holds them from the call before.  A later round is this call's only if it
+    // routes to the same experts, and waiting to see means nothing is copied ahead meanwhile.
+    const bool set_ok = stage_set_ >= 0 && stage_set_ < (int) stage_set_il_.size();
+    const int held_il = set_ok ? stage_set_il_[(size_t) stage_set_] : staged_il_;
+    const std::vector<int32_t>& held = set_ok ? stage_set_ahead_[(size_t) stage_set_] : staged_;
+    const bool mine = ahead && held_il == il &&
+                      (held == L.ahead || (freeze_experts_ ? true : 2 * route_ms_ < ahead_ms_));
+    if (mine && set_ok) ++stage_kept_;
     const bool early = n_ahead > 0 && !mine;
     if (early) {
+        if (set_ok && stage_set_il_[(size_t) stage_set_] == il) ++stage_recopy_;
         const Clock::time_point t = Clock::now();
         // the buffer is free once the layer before has read it
         ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "expert staging");
@@ -4626,6 +4636,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     stats_.batch_staged += rg - rc;
 
     const float limit = clamp_exp_[(size_t) il];
+    // An NVFP4 expert keeps type 40 here: mmq.cu sends the type's prompt products to the halves tile on sm_86
+    // (INKLING2_NVFP4_HALVES=0 restores the LUT tile, same binary), and to the LUT tile on every other card.
     const int gt = (int) L.gu_type, ut = (int) L.u_type, dt = (int) L.d_type;
     const bool guard = half_sum_guard_ && Mmq::half_sums(dt);   // the down rows keep their sums in halves
     const int64_t ff = n_ff_exp_, ff2 = 2 * ff;
@@ -4708,6 +4720,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             } else if (r == 0 && early) {
                 ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ahead_, 0), "expert staging");
             } else if (rows > 0) {
+                if (set_ok && stage_set_il_[(size_t) stage_set_] == il) ++stage_recopy_;
                 stage(L, group_.data() + g0, m, st_, n_cpu > 0);
                 holds = r;
             }
@@ -4726,8 +4739,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             };
             each_class([&](int k, int top) {
                 const int32_t* b = n_tile == 1 ? d_bounds + g0 : d_tb + (size_t) k * tile_row + (size_t) (g0 - n_cached + r);
-                mmq_->mul(stage_, gt, gu_rows, n_embd_, step, m, mq_, b, iota_, rg, top, gu_, ff2, st_);
-                up_mul(stage_, step, m, b, top);
+                mmq_->mul(stage_base(), gt, gu_rows, n_embd_, step, m, mq_, b, iota_, rg, top, gu_, ff2, st_);
+                up_mul(stage_base(), step, m, b, top);
             });
             ExpertScales er = es;
             if (er.ids) er.ids += r0;
@@ -4737,7 +4750,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             each_class([&](int k, int top) {
                 const int32_t* b = (n_tile == 1 ? d_rel + (g0 - n_cached + r)
                                                 : d_tb + (size_t) (n_tile + k) * tile_row + (size_t) (g0 - n_cached + r));
-                mmq_->mul(stage_ + down_at, dt, n_embd_, ff, L.d_bytes, m, mq2_, b, d_place + r0, rows, top, dx_, n_embd_,
+                mmq_->mul(stage_base() + down_at, dt, n_embd_, ff, L.d_bytes, m, mq2_, b, d_place + r0, rows, top, dx_, n_embd_,
                           st_);
             });
             if (guard) scale_rows(dx_, n_embd_, n_embd_, rows, d_place + r0, hf_ + r0, false, st_);
@@ -4773,7 +4786,13 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
     if (n_cpu > 0) moe_add(n);
     if (ahead && holds >= 0) {
-        staged_.assign(group_.begin() + round_[(size_t) holds], group_.begin() + round_[(size_t) holds + 1]);
+        const std::vector<int32_t> keep(group_.begin() + round_[(size_t) holds],
+                                        group_.begin() + round_[(size_t) holds + 1]);
+        if (set_ok) {
+            stage_set_ahead_[(size_t) stage_set_] = keep;
+            stage_set_il_[(size_t) stage_set_] = il;
+        }
+        staged_ = keep;
         staged_il_ = il;
     }
 }
@@ -5518,6 +5537,82 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         return true;
     }
     widen_stage();
+    // A grouped read of a looped model keeps one staging slice a physical layer, so its second and third applications
+    // find its experts staged (stage_layer()/stage_layers()).  Slice 0 is the buffer widen_stage() grew; the rest are
+    // mapped now, as many as the card has room for, and freed at the read's end.  A family with no keys allocates
+    // nothing and keeps stage_set_ = -1, i.e. the single buffer it had.
+    const size_t stage_held = stage_bytes_;
+    // a slice holds a whole layer's experts: the widened buffer's size, not the narrow one, so its ahead list is all
+    // of the layer's uncached experts and one round serves the layer's three applications
+    const size_t slice = up_to(stage_wide_ + 256 + kTail, pool_on_ ? pg_ : std::max<size_t>(grain_, 4096));
+    const size_t cache_before = arena_.mapped;
+    size_t stage_lent = 0;   // VRAM the expert cache lent the slices, given back at the read's end
+    stage_kept_ = stage_recopy_ = 0;
+    if (stage_layers() > 1 && slice > 0) {
+        size_t free_b = 0, total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        const size_t keep = size_t(std::max(reserve_mib_, 0)) << 20;
+        const int want = stage_layers() - 1;
+        const auto take = [&](size_t freeb) {
+            while ((int) stage_more_.size() < want &&
+                   freeb > keep + slice * ((size_t) stage_more_.size() + 1)) {
+                void* p = nullptr;
+                if (cudaMalloc(&p, slice) != cudaSuccess) {
+                    cudaGetLastError();
+                    return;
+                }
+                stage_more_.push_back((uint8_t*) p);
+            }
+        };
+        take(free_b);
+        if ((int) stage_more_.size() < want && arena_.mapped > 0) {
+            // the expert cache lends the rest, as widen_stage() lends the buffer: its least-used experts go, and at
+            // least a quarter of the cache as it was at the read's start (and 256 MiB) stays resident.
+            const size_t floor = std::max(arena_.mapped / 4, (size_t) 256 << 20);
+            if (arena_.mapped > floor) {
+                const size_t missing = (size_t) (want - (int) stage_more_.size()) * slice;
+                const size_t lend = std::min(missing, arena_.mapped - floor);
+                const size_t had = arena_.mapped;
+                shrink_cache(lend);
+                stage_lent = had - arena_.mapped;
+                if (stage_lent > 0) {
+                    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+                    take(free_b);
+                }
+            }
+        }
+        if (!stage_more_.empty()) {
+            stage_set_il_.assign(stage_more_.size() + 1, -1);
+            stage_set_ahead_.assign(stage_more_.size() + 1, {});
+            staged_il_ = -1;
+        }
+    }
+    const auto stage_restore = [&] {
+        static const bool info = [] {
+            const char* v = std::getenv("INKLING2_STAGE_INFO");
+            return v && v[0] == '1';
+        }();
+        stage_set_ = -1;
+        stage_at_ = nullptr;
+        if (!stage_more_.empty()) {
+            ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
+            for (uint8_t* p : stage_more_) cudaFree(p);
+            stage_more_.clear();
+            stage_bytes_ = stage_held;
+        }
+        if (stage_lent > 0) {   // the cache takes back what it lent; grow_cache() refills it from the most used
+            grow_cache(stage_lent, true);
+            stage_lent = 0;
+        }
+        if (info)
+            std::fprintf(stderr,
+                         "strata-poly: inkling2 stage: slices %d, rounds kept %d, re-copied %d, cache before/after "
+                         "%zu/%zu MiB\n",
+                         (int) (stage_set_il_.empty() ? 1 : stage_set_il_.size()), stage_kept_, stage_recopy_,
+                         cache_before >> 20, arena_.mapped >> 20);
+        stage_set_il_.clear();
+        stage_set_ahead_.clear();
+    };
     turn = share_to(hi_);
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
@@ -5581,8 +5676,16 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 shared_ahead_ = false;
                 r_ = r0;
                 carry_at(nullptr);
+                stage_restore();
                 pos_ = pos0;
                 return false;
+            }
+            // the slice of the staging area this application of its physical layer uses: one a key while the card
+            // has room, never a slice two overlapping layers would need at once
+            if (!stage_more_.empty()) {
+                const int key = stage_layer(il);
+                stage_set_ = key >= 0 && key < (int) stage_set_il_.size() ? key : -1;
+                stage_at_ = stage_set_ > 0 ? stage_more_[(size_t) stage_set_ - 1] : nullptr;
             }
             for (int c = 0; c < n_calls; ++c) {
                 const Call& call = calls_[(size_t) c];
@@ -5636,12 +5739,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         shared_ahead_ = false;
         r_ = r0;
         carry_at(nullptr);
+        stage_restore();
         pos_ = pos0;
         throw;
     }
     shared_ahead_ = false;
     r_ = r0;
     carry_at(nullptr);
+    stage_restore();
     pos_ = pos0;
     if (next_) {
         next_->pass_ = host ? h_res_ : h_pass_;

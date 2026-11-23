@@ -491,6 +491,12 @@ protected:
     virtual void carry_at(float* at) { (void) at; }
     /// What save_layer() writes of layer il that its run under way changes: all of it where a layer runs once a token.
     virtual void save_run(int il, int64_t pos, uint8_t* dst) { save_layer(il, pos, dst); }
+    /// A looped model's applications: the layer key whose staged experts a grouped read may keep resident between the
+    /// applications of that layer.  -1 (the default): no key, so every application stages as it did.  With a key and
+    /// stage_layers() > 1, read() keeps one staging slice a key until that layer's last application.
+    virtual int stage_layer(int il) const { (void) il; return -1; }
+    /// How many stage_layer() keys a read may keep staged at once (1: today's single buffer).
+    virtual int stage_layers() const { return 1; }
     /// The draft block's attention for n tokens from position `pos`.  xn_ and xq_ hold its normed input; ao_ gets
     /// its output, and the tokens leave their rows in its caches.  block_rows() only leaves the rows.
     virtual void block_attend(int64_t pos, int n) { (void) pos, (void) n; }
@@ -893,6 +899,15 @@ protected:
     void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ by draft_input()
     int staged_il_ = -1;                          ///< the layer whose experts the buffer holds for its next call, or -1
     std::vector<int32_t> staged_;                 ///< those experts, in the buffer's order: one round of the layer's
+    /// A grouped read's staging slices for a looped model's repeated layers: slice 0 is the buffer itself, one more
+    /// slice a stage_layer() key, with the application il and the expert list each holds.
+    int stage_set_ = -1;                          ///< the slice the application under way uses (-1: none)
+    uint8_t* stage_at_ = nullptr;                 ///< its base, else stage_ (stage_base())
+    std::vector<uint8_t*> stage_more_;            ///< the extra slices, a read's, freed at its end
+    std::vector<int> stage_set_il_;               ///< per slice: the il whose list it holds, -1 for none
+    std::vector<std::vector<int32_t>> stage_set_ahead_;
+    int stage_kept_ = 0, stage_recopy_ = 0;       ///< INKLING2_STAGE_INFO: a read's retained and re-copied rounds
+    uint8_t* stage_base() const { return stage_at_ ? stage_at_ : stage_; }
     double ahead_ms_ = 0, route_ms_ = 0;          ///< what that layer's copy ahead took, and the card to its routing
     bool shared_ahead_ = false;                   ///< read() runs several calls: each copies ahead, whatever its size
     size_t stage_bytes_ = 0, chunk_bytes_ = 0;

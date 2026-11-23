@@ -56,6 +56,12 @@ protected:
     /// a two-call group.  Without them a group's second call would overwrite the first's before its next run.
     int carry_rows() const override { return kBlocks + 2; }
     void carry_at(float* at) override;
+    /// The core is applied three times: its physical layer is the key whose staged experts the read keeps until the
+    /// last application, one slice a core layer.  A layer outside the core is applied once and stages as before.
+    int stage_layer(int il) const override { return il >= core_start_ && il < core_end_ ? il - core_start_ : -1; }
+    // The per-layer staging slices cost more in lost expert cache than they save on this 8 GB card, so they are
+    // off by default: one slice is the base staging buffer. INKLING2_STAGE_SLICES=1 turns them on for a test.
+    int stage_layers() const override { return std::getenv("INKLING2_STAGE_SLICES") ? core_end_ - core_start_ : 1; }
 
 private:
     static constexpr int kCtrl = 4;     ///< a looped layer's controllers: Q, K, V and the FFN

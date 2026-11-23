@@ -2126,6 +2126,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
     target_compile_definitions(strata_poly_mmq PRIVATE GGML_USE_HIP=1)
     target_link_libraries(strata_poly_mmq PUBLIC ggml-base hip::host)
   else()
+    target_sources(strata_poly_mmq PRIVATE src/poly/mmq_nvfp4_halves.cu)
     target_compile_definitions(strata_poly_mmq PRIVATE STRATA_POLY_NVFP4=1)
     target_link_libraries(strata_poly_mmq PUBLIC ggml-base ${_strata_gpu_runtime_target})
   endif()

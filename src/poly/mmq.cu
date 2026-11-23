@@ -17,6 +17,12 @@ namespace strata::poly {
 void nvfp4_w4a8(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s);
 bool nvfp4_w4a8_fits(int64_t w_rows, int cc, size_t smpbo);
 bool nvfp4_w4a8_stream_k(int64_t w_rows, int cc);
+// mmq_nvfp4_halves.cu: the weights as halves on the FP16 tensor cores (INKLING2_NVFP4_HALVES, on for type 40 on
+// sm_86; elsewhere nvfp4_halves_takes says no and the LUT tiles above keep the type)
+void nvfp4_halves_mul(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                      const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
+                      int64_t ld_dst, void* stream);
+bool nvfp4_halves_takes(int cc, int64_t w_rows, int64_t w_cols);
 #endif
 
 namespace {
@@ -75,8 +81,9 @@ bool Mmq::fits(int type, int64_t w_rows, int64_t w_cols) {
 #if STRATA_POLY_NVFP4
         case GGML_TYPE_NVFP4:
             if (w_cols % QK_NVFP4 != 0) return false;
-            if (!nvfp4_fp4(dev.cc)) return nvfp4_w4a8_fits(w_rows, dev.cc, dev.smpbo);
-            break;
+            if (nvfp4_fp4(dev.cc)) break;
+            if (nvfp4_halves_takes(dev.cc, w_rows, w_cols)) break;
+            return nvfp4_w4a8_fits(w_rows, dev.cc, dev.smpbo);
 #endif
         default: return false;
     }
@@ -170,14 +177,20 @@ void Mmq::mul(const void* w, int type, int64_t w_rows, int64_t w_cols, size_t st
         STRATA_POLY_MMQ_TYPES(X)
 #undef X
 #if STRATA_POLY_NVFP4
-        case GGML_TYPE_NVFP4:
-            if (nvfp4_fp4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        case GGML_TYPE_NVFP4: {
+            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+            if (nvfp4_fp4(cc)) {
                 a.y_scale = fp4_scales(const_cast<void*>(xq), total_rows, w_cols);
                 mul_mat_q_case<GGML_TYPE_NVFP4>(ctx, a, s);
+            } else if (nvfp4_halves_takes(cc, w_rows, w_cols) &&
+                       (int64_t) n * ((max_rows + 255) / 256) <= 65535) {
+                // the halves tile writes dst's rows itself, so the launch checks nothing of the LUT tiles
+                nvfp4_halves_mul(w, w_rows, w_cols, stride, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst, s);
             } else {
                 nvfp4_w4a8(ctx, a, s);
             }
             break;
+        }
 #endif
         default: throw std::runtime_error("mmq: tensor type " + std::to_string(type) + " is not built");
     }

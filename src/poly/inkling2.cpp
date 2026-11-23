@@ -127,6 +127,7 @@ void Inkling2::load_geometry() {
 }
 
 void Inkling2::load_layer(int il) {
+    Layer& L = layers_[(size_t) il];
     Block& B = blocks_[(size_t) il];
     auto f32 = [&](const char* n, int64_t a, int64_t b = 1) { return upload(tensor(il, n), blk(il, n), a, b, kF32); };
     auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
@@ -137,6 +138,9 @@ void Inkling2::load_layer(int il) {
         out_query_ = upload(gg_->find("output_res_query.weight"), "output_res_query.weight", e, 1, kF32);
     }
     B.swa = swa_[(size_t) il];
+    // The launches read the position on the card (at_) when they are recorded: head_key()/tail_key() give each of
+    // the 48 applications its own graph.  The q4 debug check syncs and prints, so it stays on the one-by-one path.
+    L.fixed = !q4_check_;
     B.wq = mat("attn_q.weight", e, hq);
     B.wk = mat("attn_k.weight", e, kv);
     B.wv = mat("attn_v.weight", e, kv);
@@ -359,15 +363,20 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         vd = vdyn_;
     }
     const float alpha = B.swa ? 0.f : log_alpha_;
+    // A recorded launch reads each token's position from the card (Engine::at_) instead of the host's pos_.
+    const long long* at = recording_ ? at_ : nullptr;
     // K and V through their convolutions, then Q, K, V and the relative positions' clip or RMS
     ink_conv(kraw_, past_k(S), fp(B.k_conv), kd, k_, kv, n_kv_, taps_, n, st_);
     ink_conv(vraw_, past_v(S), fp(B.v_conv), vd, v_, kv, n_kv_, taps_, n, st_);
-    ink_clip(q_, fp(B.q_clip), qk_clip_, head_dim_, n_head_, n, pos_, alpha, log_floor_, st_);
-    ink_clip(k_, nullptr, qk_clip_, head_dim_, n_kv_, n, pos_, 0.f, 1.f, st_);
+    ink_clip(q_, fp(B.q_clip), qk_clip_, head_dim_, n_head_, n, pos_, alpha, log_floor_, st_, at);
+    ink_clip(k_, nullptr, qk_clip_, head_dim_, n_kv_, n, pos_, 0.f, 1.f, st_, at);
     ink_head_rms(v_, head_dim_, n_kv_, n, rms_eps_, st_);
-    ink_clip(rr_, fp(B.rel_clip), rel_clip_, n_rel_, n_head_, n, pos_, alpha, log_floor_, st_);
+    ink_clip(rr_, fp(B.rel_clip), rel_clip_, n_rel_, n_head_, n, pos_, alpha, log_floor_, st_, at);
     // the caches, q4_0: a row the position, or its place in a window layer's ring
-    if (B.swa) {
+    if (at) {
+        store_q4_at(k_, S.k_quants, S.k_scales, kv, at, n, B.swa ? ring_ : 0, st_);
+        store_q4_at(v_, S.v_quants, S.v_scales, kv, at, n, B.swa ? ring_ : 0, st_);
+    } else if (B.swa) {
         const int at = (int) (pos_ % ring_), head = std::min(n, ring_ - at);
         store_q4(k_, S.k_quants, S.k_scales, kv, at, head, st_);
         store_q4(v_, S.v_quants, S.v_scales, kv, at, head, st_);
@@ -392,6 +401,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     a.score = score_;
     a.score_n = score_n_;
     a.pos = pos_;
+    a.at = at;
+    a.room = at ? room(n) : 0;
     a.rows = n;
     a.n_head = n_head_;
     a.n_kv = n_kv_;

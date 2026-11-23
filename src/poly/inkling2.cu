@@ -281,11 +281,11 @@ __device__ __forceinline__ void rms_head(float* v, int dim, float eps, float* pa
 }
 
 __global__ void ink_clip_kernel(float* x, const float* __restrict__ scale, float thr, int dim, int heads,
-                                long long pos, float alpha, float floor_, int rows) {
+                                long long pos, float alpha, float floor_, int rows, const long long* __restrict__ at) {
     __shared__ float part[128 / WARP];
     const int row = blockIdx.x / heads, head = blockIdx.x % heads;
     clip_head(x + (size_t(row) * heads + head) * dim, scale ? scale + size_t(head) * dim : nullptr, thr, dim, alpha,
-              floor_, pos + row, part);
+              floor_, at ? at[2 * row] : pos + row, part);
 }
 
 __global__ void ink_head_rms_kernel(float* x, int dim, int heads, float eps) {
@@ -401,7 +401,7 @@ __global__ void ink_score_kernel(InkAttn a, int t0, int nk_max) {
     const int per = a.n_head / a.n_kv, lh = a.dim / 32;
     const int tt = blockIdx.x / a.n_kv, g = blockIdx.x % a.n_kv, t = t0 + tt;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const long long p = a.pos + t;
+    const long long p = a.at ? a.at[2 * t] : a.pos + t;
     const long long lo = a.window > 0 ? (p - a.window + 1 > 0 ? p - a.window + 1 : 0) : 0;
     const int nk = (int) (p - lo + 1);
     if ((int) (blockIdx.y * kScoreWarps * kScoreKeys) >= nk) return;   // (the whole block)
@@ -470,7 +470,7 @@ __global__ void ink_score_kernel(InkAttn a, int t0, int nk_max) {
 __global__ void ink_softmax_kernel(InkAttn a, int t0, int nk_max, float* norm) {
     __shared__ float part[kAttnThreads / WARP];
     const int tt = blockIdx.x / a.n_head, h = blockIdx.x % a.n_head, t = t0 + tt, tid = threadIdx.x;
-    const long long p = a.pos + t;
+    const long long p = a.at ? a.at[2 * t] : a.pos + t;
     const long long lo = a.window > 0 ? (p - a.window + 1 > 0 ? p - a.window + 1 : 0) : 0;
     const int nk = (int) (p - lo + 1);
     float* s = a.score + (size_t(tt) * a.n_head + h) * nk_max;
@@ -497,7 +497,7 @@ __global__ void __launch_bounds__(1024) ink_value_kernel(InkAttn a, int t0, int 
     const int per = a.n_head / a.n_kv, lh = a.dim / 32;
     const int tt = blockIdx.x / a.n_kv, g = blockIdx.x % a.n_kv, t = t0 + tt;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, warps = blockDim.x / 32;
-    const long long p = a.pos + t;
+    const long long p = a.at ? a.at[2 * t] : a.pos + t;
     const long long lo = a.window > 0 ? (p - a.window + 1 > 0 ? p - a.window + 1 : 0) : 0;
     const int nk = (int) (p - lo + 1);
     const int j0 = (blockIdx.y * warps + warp) * kValueKeys, j1 = j0 + kValueKeys < nk ? j0 + kValueKeys : nk;
@@ -911,10 +911,10 @@ void ink_conv_add(const float* x, float* state, const float* w, float* out, floa
 }
 
 void ink_clip(float* x, const float* scale, float thr, int dim, int heads, int rows, int64_t pos, float alpha,
-              float floor, void* stream) {
+              float floor, void* stream, const long long* at) {
     if (rows <= 0) return;
     ink_clip_kernel<<<rows * heads, 128, 0, cs(stream)>>>(x, scale, thr, dim, heads, (long long) pos, alpha, floor,
-                                                            rows);
+                                                            rows, at);
 }
 
 void ink_head_rms(float* x, int dim, int heads, int rows, float eps, void* stream) {
@@ -959,7 +959,8 @@ void ink_attend(const InkAttn& a, void* stream) {
         a.n_rel < 1 || a.n_rel > 32)
         throw std::invalid_argument("ink_attend: heads of 64 or 128 values, up to 4 on a key head, up to 32 relative "
                                     "values");
-    const int64_t last = a.pos + a.rows;
+    const int64_t last = a.at ? a.room : a.pos + a.rows;
+    if (a.at && a.room < 1) throw std::invalid_argument("ink_attend: positions on the card need the rows to size for");
     const int nk_max = (int) (a.window > 0 ? std::min<int64_t>(a.window, last) : last);
     const int group = a.n_head / a.n_kv, warps = value_warps(a.n_head, a.n_kv, a.dim);
     const int n_parts = (nk_max + warps * kValueKeys - 1) / (warps * kValueKeys);

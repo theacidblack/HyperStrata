@@ -43,8 +43,9 @@ void ink_conv_add(const float* x, float* state, const float* w, float* out, floa
 
 /// Each head's `dim` values, times scale (null: none; [dim] a head), brought down to an L2 norm of at most `thr`
 /// (the norm has 1e-6 added), then times tau = 1 + alpha * log(max(1, (pos + row + 1) / floor)) when alpha > 0.
+/// With `at` (a recorded launch), row t's position is what the card holds at at[2 * t] when it runs.
 void ink_clip(float* x, const float* scale, float thr, int dim, int heads, int rows, int64_t pos, float alpha,
-              float floor, void* stream);
+              float floor, void* stream, const long long* at = nullptr);
 
 /// Each head's `dim` values divided by their RMS (eps inside the root, no weight).
 void ink_head_rms(float* x, int dim, int heads, int rows, float eps, void* stream);
@@ -77,6 +78,10 @@ struct InkAttn {
     float* score = nullptr;
     size_t score_n = 0;
     int64_t pos = 0;
+    /// A recorded launch: token t's position is what the card holds at at[2 * t] when the launch runs, and `room`
+    /// is the most rows such a token reads (what the launches are sized for).
+    const long long* at = nullptr;
+    int room = 0;
     int rows = 0, n_head = 0, n_kv = 0, dim = 0, n_rel = 0, extent = 0, window = 0, ring = 0;
     float scale = 1.f;
     /// INKLING2_Q4_FUSED=1: read the q4_0 rows where they lie instead of expanding each into the fp16 workspace.

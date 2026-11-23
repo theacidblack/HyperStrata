@@ -49,7 +49,13 @@ protected:
     int tail_key(int il, int n) const override;
     int next_layer(int il) const override;
     int visits() const override;
-    bool reads_by_layer() const override { return false; }
+    /// A/B switch, default on: INKLING2_GROUP_READ=0 turns the grouped two-call read off, so read() takes each call
+    /// through eval() as it did before the carry port.  Nothing else changes.
+    bool reads_by_layer() const override { return group_read_; }
+    /// The four residual streams and the core's bank, a row a token each: read() carries them between the calls of
+    /// a two-call group.  Without them a group's second call would overwrite the first's before its next run.
+    int carry_rows() const override { return kBlocks + 2; }
+    void carry_at(float* at) override;
 
 private:
     static constexpr int kCtrl = 4;     ///< a looped layer's controllers: Q, K, V and the FFN
@@ -123,11 +129,13 @@ private:
     float qk_clip_ = 0, rel_clip_ = 0, log_alpha_ = 0, log_floor_ = 1, softcap_ = 0;
     float w_scale_ = 0;
     bool q4_fused_ = false;   ///< INKLING2_Q4_FUSED=1: the attention reads the q4_0 rows in place
+    bool group_read_ = true;  ///< INKLING2_GROUP_READ (default 1): the grouped two-call read; 0: eval a call
     bool q4_check_ = false;   ///< INKLING2_Q4_CHECK=1 (debug): compare both reads once a site
     float* ck_ = nullptr;     ///< its scratch: 3 maxima, then 3 unsigned long long counts at + 4 floats
 
     // device scratch, a row a token
     float* bl_[kBlocks] = {};   ///< the residual streams the blocks started from
+    float* home_[kBlocks + 2] = {};   ///< bl_, bank_ and bank_out_ in the arena, where carry_at(nullptr) points them
     float *bank_ = nullptr, *bank_out_ = nullptr;
     float *in_[3] = {}, *xin_[3] = {}, *msg_[kCtrl] = {};
     float *cat_ = nullptr, *ch_ = nullptr, *gain_ = nullptr, *forget_ = nullptr, *mixf_ = nullptr;

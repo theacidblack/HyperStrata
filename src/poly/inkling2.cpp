@@ -117,6 +117,12 @@ void Inkling2::load_geometry() {
         return v && v[0] == '1';
     }();
     q4_fused_ = q4_fused;
+    // A/B switch, default on: INKLING2_GROUP_READ=0 makes reads_by_layer() false, so read() takes each call through
+    // eval() as it did before the grouped path (the base guard is untouched).  Read here, once.
+    group_read_ = [] {
+        const char* v = std::getenv("INKLING2_GROUP_READ");
+        return !(v && v[0] == '0');
+    }();
     // DEBUG, off unless INKLING2_Q4_CHECK=1: the attention computes each checked row by both reads (the fused q4 lane
     // and the fp16 workspace expansion), reports the largest difference once a site, and keeps the workspace's result.
     static const bool q4_check = [] {
@@ -263,6 +269,10 @@ void Inkling2::assign_scratch() {
     score_n_ = ink_attend_floats(n_head_, n_kv_, head_dim_, opt_.max_context);
     score_ = fbuf(score_n_);
     ck_ = fbuf(10);
+    // where carry_at(nullptr) points them: the arena's own six rows (read() moves them to a call's half)
+    std::copy(bl_, bl_ + kBlocks, home_);
+    home_[kBlocks] = bank_;
+    home_[kBlocks + 1] = bank_out_;
 }
 
 // The first `blocks` residual streams and the current one, from float `at` of each.
@@ -275,6 +285,14 @@ InkStates Inkling2::streams_of(int blocks, size_t at) const {
 
 void Inkling2::copy_rows(const float* from, float* to, int n) const {
     ck(cudaMemcpyAsync(to, from, (size_t) n * n_embd_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "rows");
+}
+
+// Points the six carried buffers at `at` (rows_ rows each), or back at the arena's with null.
+void Inkling2::carry_at(float* at) {
+    const auto place = [&](int i) { return at ? at + (size_t) i * rows_ * n_embd_ : home_[i]; };
+    for (int i = 0; i < kBlocks; ++i) bl_[i] = place(i);
+    bank_ = place(kBlocks);
+    bank_out_ = place(kBlocks + 1);
 }
 
 // A loop controller: out = cur - tanh(forget) * cur + tanh(gain) * msg, the two gates from cur and msg.  out may

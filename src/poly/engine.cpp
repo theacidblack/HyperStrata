@@ -3053,8 +3053,11 @@ void Engine::load_drafter() {
 void Engine::shared_scratch() {
     const size_t n = (size_t) rows_, e = n * n_embd_;
     const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
-    // the draft block works in it too (draft_input()); read() keeps two calls' rows in it
-    r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (read_rows_ > rows_ ? 2 : 1) * rows_ * n_embd_);
+    // the draft block works in it too (draft_input()); read() keeps two calls' rows in it; a family that carries
+    // rows between layer runs gets its carry_rows() rows after each call's token rows
+    const size_t per_row = (size_t) std::max(streams(), draft_ ? 3 : 1) * n_embd_ +
+                           (size_t) carry_rows() * n_embd_;
+    r_ = fbuf((size_t) (read_rows_ > rows_ ? 2 : 1) * rows_ * per_row);
     cur_ = fbuf(e);
     xn_ = fbuf(e);
     ao_ = fbuf(e);
@@ -5480,7 +5483,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         share = [&, to](int done, int of) { return (*asked)(lo_ * of + done * (to - lo_), n_layer_ * of); };
         return (const std::function<bool(int, int)>*) &share;
     };
-    if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead || !reads_by_layer()) {
+    // A family that carries rows from one layer run to the next (carry_rows() > 0) takes a group of calls through
+    // each run, but only the two-call group: with three or more a call's half, and its carry, is reused for the call
+    // two on, before that call's next run.  A family without carries, or not read by layer, takes the eval path as
+    // before: reads_by_layer() is true and carry_rows() is 0 for them, so this is exactly today's !reads_by_layer().
+    if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead ||
+        !(reads_by_layer() && (carry_rows() == 0 || (n_calls == 2 && !next_ && !draft_)))) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.
@@ -5517,7 +5525,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     ck(cudaStreamSynchronize(cs(st_)), "read");
     if (n_swap_ > 0) follow(0);
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
-    const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_
+    // a call's rows of r_, then its carry_rows() rows (a family that carries rows between layer runs)
+    const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row +
+                        (size_t) carry_rows() * rows_ * e_row;
     const float scale = embed_scale();
     float* const r0 = r_;
     const int64_t pos0 = pos_;
@@ -5570,12 +5580,15 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 ck(cudaStreamSynchronize(cs(st_)), "read");
                 shared_ahead_ = false;
                 r_ = r0;
+                carry_at(nullptr);
                 pos_ = pos0;
                 return false;
             }
             for (int c = 0; c < n_calls; ++c) {
                 const Call& call = calls_[(size_t) c];
                 r_ = half(c);
+                // the call's carried rows start after its token rows, above any row a token kernel reads
+                if (carry_rows() > 0) carry_at(half(c) + (size_t) rows_ * r_row);
                 pos_ = pos0 + call.at;
                 tok_ = tokens + call.at;
                 if (host) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[c % 2], 0), "read");
@@ -5622,11 +5635,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (host) cudaStreamSynchronize(cs(rs_));
         shared_ahead_ = false;
         r_ = r0;
+        carry_at(nullptr);
         pos_ = pos0;
         throw;
     }
     shared_ahead_ = false;
     r_ = r0;
+    carry_at(nullptr);
     pos_ = pos0;
     if (next_) {
         next_->pass_ = host ? h_res_ : h_pass_;

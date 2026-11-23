@@ -482,6 +482,15 @@ protected:
     /// done with the layer when this is called.  save_state() is this for every layer; read() calls it for a
     /// layer when the layer gets to a checkpoint, which is before the layers after it do.
     virtual void save_layer(int il, int64_t pos, uint8_t* dst) = 0;
+    /// Rows a token keeps of its own from one layer run to the next beside its rows of r_ (Inkling 2's residual
+    /// streams).  Where there are any, read() takes a group of calls through each layer run, in the order next_layer()
+    /// gives, with the group's rows and these on the card.  carry_at() points the architecture's buffers of them at a
+    /// call's: carry_rows() blocks of rows_ rows each from `at`, or back at its own with null.  The default is none,
+    /// and a family without them reads exactly as it did.
+    virtual int carry_rows() const { return 0; }
+    virtual void carry_at(float* at) { (void) at; }
+    /// What save_layer() writes of layer il that its run under way changes: all of it where a layer runs once a token.
+    virtual void save_run(int il, int64_t pos, uint8_t* dst) { save_layer(il, pos, dst); }
     /// The draft block's attention for n tokens from position `pos`.  xn_ and xq_ hold its normed input; ao_ gets
     /// its output, and the tokens leave their rows in its caches.  block_rows() only leaves the rows.
     virtual void block_attend(int64_t pos, int n) { (void) pos, (void) n; }

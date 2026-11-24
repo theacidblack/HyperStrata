@@ -1,0 +1,38 @@
+{
+    "exe": "@ENGINE@",
+    "args": [
+        "--model",
+        "@MODEL@",
+        "--max-context",
+        "@CTX@",
+        "--prompt-batch",
+        "@BATCH@",
+        "--window",
+        "@WINDOW@",
+        "--kv",
+        "q4_0"
+    ],
+    "cwd": "@ROOT@",
+    "tokenizer": "@TOKENIZER@",
+    "model_name": "Qwen3.6-35B-A3B-MTP-UD-Q4_K_M",
+    "display_name": "Qwen3.6-35B-A3B",
+    "port": 8080,
+    "sampling": {
+        "temperature": 0.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0
+    },
+    "reasoning_loop_recovery": "recover",
+    "preserve_thinking": true,
+    "reasoning_budget_tokens": 4096,
+    "arch": "qwen35moe",
+    "vision": {
+        "exe": "@VISION_EXE@",
+        "mmproj": "@MMPROJ@",
+        "model": "@MODEL@",
+        "gpu": false,
+        "elastic": false
+    }
+}

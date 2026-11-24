@@ -654,6 +654,7 @@ Engine::~Engine() {
         follower_.join();
     }
     if (swap_st_) cudaStreamSynchronize(cs(swap_st_));
+    stage_join();
     if (up_) cudaStreamSynchronize(cs(up_));
     if (rs_) cudaStreamSynchronize(cs(rs_));
     if (st_) cudaStreamSynchronize(cs(st_));
@@ -4336,6 +4337,11 @@ bool Engine::moe_card(Layer& L, int il, int n) {
     return true;
 }
 
+// Waits for the thread the ahead staging runs on: its fill, its copies and its bookkeeping are done when it returns.
+void Engine::stage_join() {
+    if (stage_th_.joinable()) stage_th_.join();
+}
+
 // m experts from the mapped file into the staging buffer: gate and up of each back to back from the start, the
 // downs after them.  The two pinned buffers take turns, so the workers fill one while the other uploads.  `alone`:
 // stagers_ fill them, while the workers compute experts.
@@ -4445,6 +4451,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // application; the single buffer holds them from the call before.  A later round is this call's only if it
     // routes to the same experts, and waiting to see means nothing is copied ahead meanwhile.
     const bool set_ok = stage_set_ >= 0 && stage_set_ < (int) stage_set_il_.size();
+    stage_join();   // the layer before's fill is done before its experts are compared or the buffer is reused
     const int held_il = set_ok ? stage_set_il_[(size_t) stage_set_] : staged_il_;
     const std::vector<int32_t>& held = set_ok ? stage_set_ahead_[(size_t) stage_set_] : staged_;
     const bool mine = ahead && held_il == il &&
@@ -4452,18 +4459,19 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (mine && set_ok) ++stage_kept_;
     const bool early = n_ahead > 0 && !mine;
     if (early) {
-        const Clock::time_point t = Clock::now();
-        // the buffer is free once the layer before has read it
-        ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "expert staging");
-        stage(L, L.ahead.data(), n_ahead, up_);
-        ck(cudaEventRecord((cudaEvent_t) ev_ahead_, cs(up_)), "expert staging");
-        if (!freeze_experts_) {   // the measured times are the machine's, not the request's: keep them out of a freeze
-            ahead_ms_ = ms_since(t);
-            // out already: how long before is not known until a call waits for it
-            route_ms_ = cudaEventQuery((cudaEvent_t) ev_) == cudaSuccess ? 0 : ahead_ms_;
-        }
+        // The fill and the copies go to a thread of their own: this one goes on to the cached experts (most of a
+        // prompt's rows) and to the router, and joins before the staged rounds are read, so the card is not idle
+        // while ~3 GB is copied out of the mapping.
+        stage_ids_.assign(L.ahead.begin(), L.ahead.begin() + n_ahead);
+        const int il_now = il;
+        stage_th_ = std::thread([this, il_now] {
+            cudaSetDevice(device_);
+            const Layer& L2 = layers_[(size_t) il_now];
+            ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "expert staging");
+            stage(L2, stage_ids_.data(), (int) stage_ids_.size(), up_);
+            ck(cudaEventRecord((cudaEvent_t) ev_ahead_, cs(up_)), "expert staging");
+        });
     }
-
     const Clock::time_point t0 = Clock::now();
     ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
     if (ahead && !early && !freeze_experts_) route_ms_ = ms_since(t0);
@@ -4716,6 +4724,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
         const int from = mine && kept < 0 ? 1 : 0;
         holds = early ? 0 : kept;
+        // the cached experts above are launched; the staged rounds need this thread's buffer and copies now
+        stage_join();
         for (int turn = 0; turn < n_round; ++turn) {
             const int r = kept < 0 ? (turn + from) % n_round : turn == 0 ? kept : turn - (turn <= kept ? 1 : 0);
             const int g0 = round_[(size_t) r], m = round_[(size_t) r + 1] - g0;

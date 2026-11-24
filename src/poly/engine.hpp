@@ -615,6 +615,8 @@ protected:
     void* record(F&& work);
     void moe_rows(Layer& L, int il, int n);
     void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false);
+    /// Waits for the thread the ahead staging runs on, so its fill, its copies and its bookkeeping are done.
+    void stage_join();
     void mind_memory();
     void follow(int written);
     void follow_loop();
@@ -1006,6 +1008,10 @@ protected:
     std::vector<uint8_t> pool_pin_;     ///< per slot: an upload to the card copies it (follow_loop())
     const uint8_t* pool_has(int il, int e) const;
     std::vector<int32_t> pool_of_;      ///< per (layer, expert): its slot, or -1
+    /// The ahead staging's fill runs on this thread, so the launch thread does not stand behind it: it goes on to the
+    /// cached experts (most of a prompt's rows) and joins here only when the staged rounds are needed.
+    std::thread stage_th_;
+    std::vector<int32_t> stage_ids_;    ///< the experts that thread is staging
     std::vector<int64_t> pool_who_;     ///< per slot: layer * n_expert + expert, or -1
     std::vector<uint64_t> pool_tick_;   ///< per slot: the call that used it last
     std::vector<uint8_t> pool_ref_;     ///< per slot: used since pool_victim()'s hand came by

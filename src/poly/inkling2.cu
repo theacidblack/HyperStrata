@@ -1107,10 +1107,6 @@ __global__ void __launch_bounds__(128) ds_attend_kernel(const float* __restrict_
     const long long lo = window > 0 ? max(0LL, p0 - window) : 0LL;
     const long long hi = p0 + nb;
     const float* qh = q + ((size_t) t * n_head + h) * kDsHead;
-    // this thread's value of a row: its byte, nibble and 32-value block, the same for every key.  Found once a
-    // launch here as q4_val() finds them a key: the arithmetic is that function's, the addresses are not.
-    const int v = g * kDsHead + d, v_byte = (v >> 5) * 16 + (v & 15);
-    const int v_shift = (v & 16) ? 1 : 0, v_block = v >> 5;
     float acc = 0.0f, m = -INFINITY, l = 0.0f;
     for (long long k0 = lo; k0 < hi; k0 += kDsKeys) {
         const int nt = (int) min((long long) kDsKeys, hi - k0);
@@ -1120,29 +1116,7 @@ __global__ void __launch_bounds__(128) ds_attend_kernel(const float* __restrict_
             const bool held = !tags || tags[row] == pos;
             float x = 0.0f;
             if (held) {
-                // the group's 128 values of this key, read 16 bytes at a time (byte j holds values j and j + 16, one
-                // fp16 scale a 32-value block).  The products and their order are q4_val()'s exactly, so the score
-                // is the same; the loads are four to a key instead of one a value.
-                const uint4* kq = (const uint4*) (keys.quants + (size_t) row * (size_t) (width / 2) +
-                                                  (size_t) g * (kDsHead / 2));
-                const __half* ks = (const __half*) keys.scales + (size_t) row * (size_t) (width / 32) + (size_t) g * 4;
-                uint32_t w[4];
-                for (int b = 0; b < 4; ++b) {
-                    const uint4 u = kq[b];
-                    w[0] = u.x;
-                    w[1] = u.y;
-                    w[2] = u.z;
-                    w[3] = u.w;
-                    const float s = __half2float(ks[b]);
-                    for (int j = 0; j < 16; ++j) {
-                        const uint32_t byte = (w[j >> 2] >> (8 * (j & 3))) & 0xffu;
-                        x += qh[b * 32 + j] * (((float) (byte & 15u) - 8.f) * s);
-                    }
-                    for (int j = 0; j < 16; ++j) {   // the block's second 16 values: the same bytes' high nibbles
-                        const uint32_t byte = (w[j >> 2] >> (8 * (j & 3))) & 0xffu;
-                        x += qh[b * 32 + 16 + j] * (((float) (byte >> 4) - 8.f) * s);
-                    }
-                }
+                for (int c = 0; c < kDsHead; ++c) x += qh[c] * q4_val(keys, row, width, g * kDsHead + c);
                 x *= scale;
             }
             sc[i] = held ? x : -INFINITY;
@@ -1162,236 +1136,11 @@ __global__ void __launch_bounds__(128) ds_attend_kernel(const float* __restrict_
         tile = block_sum(tile, red);   // the tile's every weight reaches every thread
         l = l * corr + tile;
         acc *= corr;
-        // the tile's values, a thread one value of every key: the row is counted, not divided, and q4_val()'s
-        // modulo of every key was most of the drafter's cost at a long context
-        long long vr = k0 % cap;
-        for (int i = 0; i < nt; ++i) {
-            const uint8_t byte = vals.quants[(size_t) vr * (size_t) (width / 2) + v_byte];
-            const int nib = v_shift ? (byte >> 4) : (byte & 15);
-            acc += sc[i] * (((float) nib - 8.f) *
-                            __half2float(((const __half*) vals.scales)[(size_t) vr * (size_t) (width / 32) + v_block]));
-            if (++vr == cap) vr = 0;
-        }
+        for (int i = 0; i < nt; ++i)
+            acc += sc[i] * q4_val(vals, (k0 + i) % cap, width, g * kDsHead + d);
         __syncthreads();
     }
     out[((size_t) t * n_head + h) * kDsHead + d] = l > 0.0f ? acc / l : 0.0f;
-}
-
-// The same attention, spread: a block a (key head, slice of the key range) that holds every (row, head) of its key
-// head, so a key row and a value row are read once a layer and not once a (row, head).  The scores of a tile are the
-// key threads', a thread a key and all of the block's pairs over that key's 128 values in ds_attend_kernel()'s order;
-// thread d then accumulates the d-th value of the tile's keys against all the pairs' weights.  The slices' partial
-// online softmaxes join in ds_merge_kernel(), and with one slice the two give ds_attend_kernel()'s answer exactly.
-constexpr int kDsPair = 24;         // (row, head of a group) pairs a block holds: nb * n_head / n_kv, the drafter's
-constexpr int kDsSplit = 8;         // the most slices a key head's range is cut into
-constexpr int kDsPairAll = 192;     // nb * n_head at most on this path: the drafter's 8 rows and 24 heads
-constexpr int kDsSliceKeys = 2048;  // the keys a slice starts with: 64 blocks at a long context, 16 at a short one
-
-// The slices' partial states, a (slice, row * n_head + head) pair each: the accumulator's 128 values, its running max
-// and its sum.  One call's worth, on the module: two drafters on one device at once would share it.
-__device__ float ds_part[kDsSplit * kDsPairAll * kDsHead];
-__device__ float ds_part_m[kDsSplit * kDsPairAll];
-__device__ float ds_part_l[kDsSplit * kDsPairAll];
-
-// Every thread's kDsPair values summed across the block in block_sum()'s order: one __syncthreads for all of them.
-__device__ __forceinline__ void ds_all_sum(float (&x)[kDsPair], float* part) {
-    const int nw = int(blockDim.x) / WARP;
-#pragma unroll
-    for (int p = 0; p < kDsPair; ++p) x[p] = warp_sum(x[p]);
-    if ((threadIdx.x & 31) == 0) {
-#pragma unroll
-        for (int p = 0; p < kDsPair; ++p) part[p * nw + (threadIdx.x >> 5)] = x[p];
-    }
-    __syncthreads();
-#pragma unroll
-    for (int p = 0; p < kDsPair; ++p) {
-        float s = 0.0f;
-        for (int k = 0; k < nw; ++k) s += part[p * nw + k];
-        x[p] = s;
-    }
-}
-
-// The same of block_max()'s: every thread's kDsPair values' maximum across the block.
-__device__ __forceinline__ void ds_all_max(float (&x)[kDsPair], float* part) {
-    const int nw = int(blockDim.x) / WARP;
-#pragma unroll
-    for (int p = 0; p < kDsPair; ++p) x[p] = warp_max(x[p]);
-    if ((threadIdx.x & 31) == 0) {
-#pragma unroll
-        for (int p = 0; p < kDsPair; ++p) part[p * nw + (threadIdx.x >> 5)] = x[p];
-    }
-    __syncthreads();
-#pragma unroll
-    for (int p = 0; p < kDsPair; ++p) {
-        float m = part[p * nw];
-        for (int k = 1; k < nw; ++k) m = fmaxf(m, part[p * nw + k]);
-        x[p] = m;
-    }
-}
-
-// A block a (key head g, slice s of [lo, hi)): the whole key range cut in `splits` runs, its own run in tiles of
-// kDsKeys, and the block's nb * (n_head / n_kv) pairs held in registers, a thread a value of them.
-__global__ void __launch_bounds__(128) ds_attend_split_kernel(const float* __restrict__ q, Kvq4 keys, Kvq4 vals,
-                                                              const long long* __restrict__ tags, long long cap,
-                                                              long long p0, int nb, int window, int n_head, int n_kv,
-                                                              float scale, int splits) {
-    __shared__ __align__(16) float qsh[kDsPair * kDsHead];   // the block's queries, a pair a row
-    __shared__ __align__(16) float sc[kDsKeys * kDsPair];    // a tile's weights, a key a row
-    __shared__ float red_m[kDsPair * 8], red_s[kDsPair * 8];
-    const int tid = threadIdx.x, d = tid;
-    const int g = blockIdx.x / splits, s = blockIdx.x - g * splits;
-    const int per = n_head / n_kv, pb = nb * per;
-    const int width = n_kv * kDsHead, npair = nb * n_head;
-    const long long lo = window > 0 ? max(0LL, p0 - window) : 0LL;
-    const long long hi = p0 + nb;
-    const long long each = (hi - lo + splits - 1) / splits;   // the slice's keys: empty slices hold nothing
-    const long long k0 = lo + (long long) s * each, k1 = min(hi, k0 + each);
-    // the pairs' queries side by side in shared: this thread's value of every pair, its head g * per + hh
-    for (int i = tid; i < pb * kDsHead; i += 128) {
-        const int p = i >> 7, j = i & 127, t = p / per, hh = p - t * per;
-        qsh[i] = q[((size_t) t * n_head + (size_t) (g * per + hh)) * kDsHead + j];
-    }
-    float x[kDsPair], m[kDsPair], corr[kDsPair], l[kDsPair], acc[kDsPair];
-#pragma unroll
-    for (int p = 0; p < kDsPair; ++p) {
-        x[p] = -INFINITY;
-        m[p] = -INFINITY;
-        corr[p] = 0.0f;
-        l[p] = 0.0f;
-        acc[p] = 0.0f;
-    }
-    // this thread's value of a key: its byte, nibble and 32-value block, the same for every key, as q4_val() finds them
-    const int vb = g * (kDsHead / 2) + (d >> 5) * 16 + (d & 15);
-    const int vs = g * (kDsHead / 32) + (d >> 5);
-    const bool vhi = (d & 16) != 0;
-    __syncthreads();
-    for (long long t0 = k0; t0 < k1; t0 += kDsKeys) {
-        const int nt = (int) min((long long) kDsKeys, k1 - t0);
-        // the tile's scores: a thread a key, all of the block's pairs over that key's values in dim order, as the
-        // one-pair-a-block kernel sums them, and the scale last
-#pragma unroll
-        for (int p = 0; p < kDsPair; ++p) x[p] = -INFINITY;
-        if (tid < nt) {
-            const long long pos = t0 + tid, row = pos % cap;
-            if (!tags || tags[row] == pos) {
-                const uint4* kq = (const uint4*) (keys.quants + (size_t) row * (size_t) (width / 2) +
-                                                  (size_t) g * (kDsHead / 2));
-                const __half* ks = (const __half*) keys.scales + (size_t) row * (size_t) (width / 32) +
-                                   (size_t) g * (kDsHead / 32);
-#pragma unroll
-                for (int p = 0; p < kDsPair; ++p) x[p] = 0.0f;
-#pragma unroll 1
-                for (int b = 0; b < kDsHead / 32; ++b) {   // 32 values a block: byte j holds values j and j + 16
-                    const uint4 u = kq[b];
-                    const uint32_t wv[4] = {u.x, u.y, u.z, u.w};
-                    const float sb = __half2float(ks[b]);
-#pragma unroll
-                    for (int h2 = 0; h2 < 2; ++h2) {       // the block's low nibbles, then its high ones
-                        const int sh = h2 ? 4 : 0;
-#pragma unroll
-                        for (int j4 = 0; j4 < 4; ++j4) {   // four values at a time, so a pair's query is a float4
-                            const uint32_t w = wv[j4];
-                            const float v0 = ((float) ((w >> sh) & 15u) - 8.f) * sb;
-                            const float v1 = ((float) ((w >> (sh + 8)) & 15u) - 8.f) * sb;
-                            const float v2 = ((float) ((w >> (sh + 16)) & 15u) - 8.f) * sb;
-                            const float v3 = ((float) ((w >> (sh + 24)) & 15u) - 8.f) * sb;
-                            const int d4 = b * 8 + h2 * 4 + j4;
-#pragma unroll
-                            for (int p = 0; p < kDsPair; ++p) {
-                                const float4 qq = ((const float4*) qsh)[p * (kDsHead / 4) + d4];
-                                x[p] = fmaf(qq.x, v0, x[p]);
-                                x[p] = fmaf(qq.y, v1, x[p]);
-                                x[p] = fmaf(qq.z, v2, x[p]);
-                                x[p] = fmaf(qq.w, v3, x[p]);
-                            }
-                        }
-                    }
-                }
-#pragma unroll
-                for (int p = 0; p < kDsPair; ++p) x[p] *= scale;
-            }
-        }
-        // the tile's max, the running max and its correction, the weights, and every accumulator's scale
-        ds_all_max(x, red_m);
-#pragma unroll
-        for (int p = 0; p < kDsPair; ++p) {
-            const float nm = fmaxf(m[p], x[p]);
-            corr[p] = m[p] == -INFINITY ? 0.0f : expf(m[p] - nm);
-            m[p] = nm;
-            x[p] = x[p] == -INFINITY ? 0.0f : expf(x[p] - nm);
-            acc[p] *= corr[p];
-        }
-        if (tid < nt) {
-#pragma unroll
-            for (int p = 0; p < kDsPair; ++p) sc[tid * kDsPair + p] = x[p];
-        }
-        ds_all_sum(x, red_s);
-#pragma unroll
-        for (int p = 0; p < kDsPair; ++p) l[p] = l[p] * corr[p] + x[p];
-        // the tile's values: thread d the d-th value of every key, the keys in order, the weights from shared
-        long long vr = t0 % cap;
-        for (int i = 0; i < nt; ++i) {
-            const uint8_t byte = vals.quants[(size_t) vr * (size_t) (width / 2) + vb];
-            const int nib = vhi ? (byte >> 4) : (byte & 15);
-            const float vv = ((float) nib - 8.f) *
-                             __half2float(((const __half*) vals.scales)[(size_t) vr * (size_t) (width / 32) + vs]);
-            const float4* wr = (const float4*) (sc + i * kDsPair);
-#pragma unroll
-            for (int q4 = 0; q4 < kDsPair / 4; ++q4) {
-                const float4 w4 = wr[q4];
-                acc[q4 * 4 + 0] = fmaf(w4.x, vv, acc[q4 * 4 + 0]);
-                acc[q4 * 4 + 1] = fmaf(w4.y, vv, acc[q4 * 4 + 1]);
-                acc[q4 * 4 + 2] = fmaf(w4.z, vv, acc[q4 * 4 + 2]);
-                acc[q4 * 4 + 3] = fmaf(w4.w, vv, acc[q4 * 4 + 3]);
-            }
-            if (++vr == cap) vr = 0;
-        }
-    }
-    // this slice's partial state of every pair it holds
-    if (d == 0) {
-#pragma unroll
-        for (int p = 0; p < kDsPair; ++p) {
-            if (p < pb) {
-                const int t = p / per, hh = p - t * per, pair = t * n_head + g * per + hh;
-                ds_part_m[(size_t) s * npair + pair] = m[p];
-                ds_part_l[(size_t) s * npair + pair] = l[p];
-            }
-        }
-    }
-#pragma unroll
-    for (int p = 0; p < kDsPair; ++p) {
-        if (p < pb) {
-            const int t = p / per, hh = p - t * per, pair = t * n_head + g * per + hh;
-            ds_part[((size_t) s * npair + pair) * kDsHead + d] = acc[p];
-        }
-    }
-}
-
-// The slices' states joined in slice order: out = sum_s acc_s * exp(m_s - M) / sum_s l_s * exp(m_s - M), M the
-// largest of the slices' maxima, and 0 where the block has no key it may read.  One slice divides exactly as the
-// single-block kernel does.
-__global__ void ds_merge_kernel(int npair, int splits, float* __restrict__ out) {
-    const int pair = blockIdx.x, d = threadIdx.x;
-    float M = -INFINITY;
-    for (int s = 0; s < splits; ++s) M = fmaxf(M, ds_part_m[(size_t) s * npair + pair]);
-    float acc = 0.0f, l = 0.0f;
-    if (M != -INFINITY) {
-        for (int s = 0; s < splits; ++s) {
-            const float w = expf(ds_part_m[(size_t) s * npair + pair] - M);
-            acc = fmaf(ds_part[((size_t) s * npair + pair) * kDsHead + d], w, acc);
-            l = fmaf(ds_part_l[(size_t) s * npair + pair], w, l);
-        }
-    }
-    out[(size_t) pair * kDsHead + d] = l > 0.0f ? acc / l : 0.0f;
-}
-
-// The slices a call takes: 1 is the single-block kernel's answer exactly, 0 (the default) sizes them to the context.
-int ds_split_count() {
-    static const int v = []() {
-        const char* e = std::getenv("STRATA_DS_SPLITS");
-        return e ? std::atoi(e) : 0;
-    }();
-    return v;
 }
 
 __global__ void ds_block_in_kernel(float* x, const float* __restrict__ mask, int n, int nb, long long p0,
@@ -1668,22 +1417,6 @@ void ds_attend(const float* q, Kvq4 keys, Kvq4 vals, const long long* tags, int6
                int window, int n_head, int n_kv, int dim, float scale, float* out, void* stream) {
     if (nb <= 0) return;
     if (dim != kDsHead) throw std::invalid_argument("ds_attend: a drafter head is 128 values");
-    const int per = n_head / n_kv;
-    const long long npair = (long long) nb * n_head;
-    if (per > 0 && (long long) per * nb <= kDsPair && npair <= kDsPairAll) {
-        // a block a (key head, slice of the key range): keys and values read once a layer, the slices' partial
-        // softmaxes merged after.  The blocks scale with the context, not with the pairs.
-        const long long lo = window > 0 ? (long long) std::max<int64_t>(0, p0 - window) : 0LL;
-        const long long span = (long long) p0 + nb - lo;
-        int splits = (int) std::min<long long>(kDsSplit, (span + kDsSliceKeys - 1) / kDsSliceKeys);
-        splits = std::max(1, std::min<int>(splits, (int) ((span + kDsKeys - 1) / kDsKeys)));
-        const int want = ds_split_count();
-        if (want > 0) splits = std::min(want, kDsSplit);
-        ds_attend_split_kernel<<<dim3((unsigned) (n_kv * splits)), 128, 0, cs(stream)>>>(
-            q, keys, vals, tags, (long long) cap, (long long) p0, nb, window, n_head, n_kv, scale, splits);
-        ds_merge_kernel<<<dim3((unsigned) npair), 128, 0, cs(stream)>>>(nb * n_head, splits, out);
-        return;
-    }
     ds_attend_kernel<<<dim3((unsigned) nb, (unsigned) n_head), 128, 0, cs(stream)>>>(
         q, keys, vals, tags, cap, (long long) p0, nb, window, n_head, n_kv, scale, out);
 }

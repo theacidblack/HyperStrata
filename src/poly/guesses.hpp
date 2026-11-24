@@ -19,7 +19,6 @@
 #include "strata/spec/draft_policy.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 
 namespace strata::poly {
 
@@ -34,13 +33,6 @@ namespace strata::poly {
 // more than a tenth ahead, else every 24th.  The block's first rounds are not counted: its windows are short
 // until the policy has seen some.
 struct Gate {
-    /// A test: STRATA_GUESS_FORCE=N has the block asked every round for N guesses, whatever the rule measures.
-    /// Off unless asked for, and it changes no other path.
-    static int forced() {
-        static const int n = std::getenv("STRATA_GUESS_FORCE") ? std::atoi(std::getenv("STRATA_GUESS_FORCE")) : 0;
-        return n;
-    }
-
     double tokens[2] = {}, ms[2] = {};   // [asked]: sums that forget
     int seen[2] = {};
     long long rounds = 0;
@@ -77,12 +69,11 @@ public:
         asked_ = 0;
         sure_ = tokens_ = 1.0;
         one_ = at_[1] ? ms_[1] : policy.cost_ms(1);   // a token alone is the measure, old or not
-        return blocks && (Gate::forced() > 0 || gate.ask());
+        return blocks && gate.ask();
     }
 
     /// Whether the block is asked for a guess more, the window having n of them.
     bool wants(int n) {
-        if (Gate::forced() > n) return true;   // a test: the guess the rule would pass up
         const int to = n + 2;   // the window's tokens with this guess
         more_ = knows(to) ? std::clamp((ms_[to] - round_ms(to - 1)) / one_, 0.2, 0.8) : kUnmeasured;
         // asking takes time too: not when a guess the block were sure of would not pay for it
@@ -97,10 +88,6 @@ public:
         asked_at_ = round_;
         ++asked_;
         sure_ *= p;
-        if (Gate::forced()) {   // a test: every guess the block offers joins the window
-            tokens_ += sure_;
-            return true;
-        }
         if (sure_ * round_ms(n + 1) <= tokens_ * more_ * one_) return false;
         tokens_ += sure_;
         return true;

@@ -260,11 +260,11 @@ public:
     /// last one.
     void eval(const int32_t* tokens, int n, bool want_logits);
     const float* logits() const { return next_ ? next_->logits() : h_logits_; }
-    /// Feed n rows of a prompt, a picture's rows among them, as eval() without logits would in calls of
-    /// max_rows(): the same tokens a call, and a picture whole where whole() asks it.  With experts outside the
-    /// cache it is faster than those calls, the more the more of them n is; under stage_ahead tokens it makes those
-    /// calls.  The result is the calls' own bit for bit, but for a call of fewer than stage_ahead tokens beside
-    /// others: its experts' sums are split as a larger call's, not as on its own.
+    /// Feed n tokens of a prompt, none of them a picture's row, as eval() without logits would in calls of
+    /// max_rows(): the same tokens a call.  With experts outside the cache it is faster than those calls, the
+    /// more the more of them n is; under stage_ahead tokens it makes those calls.  The result is the calls' own
+    /// bit for bit, but for a call of fewer than stage_ahead tokens beside others: its experts' sums are split as a
+    /// larger call's, not as on its own.
     ///
     /// A mark is a place inside the read where the caller would have stopped between two calls: `at` of the
     /// read's tokens come before it.  The calls end there as they would have, and `state`, when it is not null,
@@ -288,12 +288,12 @@ public:
 
     /// Whether the architecture reads pictures.
     virtual bool sees() const { return false; }
-    /// The pictures of the sequence, in its order, in place of the ones set before.  eval() and read() read a row
-    /// that lies in one from the picture and not from its token, so their rows must stay where they are while
-    /// tokens are read.  A sequence that is come back to must get the pictures it was read with.
+    /// The pictures of the sequence, in its order, in place of the ones set before.  eval() reads a row that lies
+    /// in one from the picture and not from its token, so their rows must stay where they are while tokens are
+    /// read.  A sequence that is come back to must get the pictures it was read with.
     void images(const Image* im, int n);
-    /// Of m rows from row `at`, how many the next eval() or read() call takes.  An architecture whose pictures'
-    /// rows see each other takes a picture in a call of its own, which can be more than m.
+    /// Of m rows from row `at`, how many the next eval() takes.  An architecture whose pictures' rows see each
+    /// other takes a picture in a call of its own, which can be more than m.
     virtual int64_t whole(int64_t at, int64_t m) const { (void) at; return m; }
 
     /// Guessed tokens.  window() feeds t tokens from pos(): the first is the one that is known, each of the others a
@@ -318,7 +318,7 @@ public:
     /// saved (Clover on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
     bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && all_cached()); }
     /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
-    virtual bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
+    bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
     /// Test only: the calls read()'s layer-major path gave the draft block's rows (draft_rows()) on the card that has
     /// the block, since load.  Two or more in one read are back-to-back refills of its pinned input rows.
     int64_t read_draft_calls_for_test() const { return next_ ? next_->read_draft_calls_for_test() : read_draft_calls_; }

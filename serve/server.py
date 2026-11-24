@@ -93,6 +93,101 @@ def popen(what: str, args: list, **kw):
         raise
 
 
+_engine_cpus: list[int] = []      # the model's own CPUs, once it is pinned: the encoder keeps off them
+_engine_pid = 0                   # and its process, so the encoder reads the set the model really holds now
+
+
+def cpu_list_text(cpus: list[int]) -> str:
+    """CPU numbers as Windows shows them: [10, 12, 14] is "10,12,14"."""
+    return ",".join(str(c) for c in cpus)
+
+
+def physical_core_cpus() -> list[list[int]]:
+    """The logical processors of each physical core, one list a core, in CPU order, from Windows itself
+    (GetLogicalProcessorInformationEx, RelationProcessorCore).  Empty when the OS will not say, and then nothing is
+    pinned."""
+    if not hasattr(ctypes, "WinDLL"):                  # Linux and macOS use sched_setaffinity, elsewhere
+        return []
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetLogicalProcessorInformationEx.argtypes = [ctypes.c_uint32, ctypes.c_void_p,
+                                                         ctypes.POINTER(ctypes.c_uint32)]
+        k32.GetLogicalProcessorInformationEx.restype = ctypes.c_int
+        buf = ctypes.create_string_buffer(1 << 16)
+        size = ctypes.c_uint32(len(buf))
+        if not k32.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(size)):   # 0: RelationProcessorCore
+            return []
+        raw, off, cores = buf.raw[:size.value], 0, []
+        while off + 32 <= len(raw):
+            relationship = int.from_bytes(raw[off:off + 4], "little")
+            length = int.from_bytes(raw[off + 4:off + 8], "little")
+            if length <= 0 or off + length > len(raw):
+                break
+            if relationship == 0:                      # a physical core
+                groups = int.from_bytes(raw[off + 30:off + 32], "little")
+                for g in range(groups):
+                    mask = int.from_bytes(raw[off + 32 + g * 16:off + 40 + g * 16], "little")
+                    cores.append([c for c in range(64) if mask >> c & 1])
+            off += length
+        return [c for c in cores if c]
+    except (OSError, ValueError):
+        return []
+
+
+def no_smt(cores: list[list[int]], count: int, last: bool) -> list[int]:
+    """`count` physical cores from the front (or the back), one logical processor each: a thread per core, never a pair.
+    Clamped to the machine, so 2, 4, 6 and 8 all give a valid mask."""
+    if not cores or count <= 0:
+        return []
+    picked = cores[-count:] if last else cores[:count]
+    return [c[0] for c in picked]
+
+
+def pin_cpus(proc, cpus: list[int]) -> list[int]:
+    """Pin a started process to these logical processors and give the set it reports afterwards, or [] when the OS
+    refused.  The readback is what counts: a user's own tool (Process Lasso, a launcher) can pin the same program
+    again, and a line that printed the request instead of the result would be a lie."""
+    pid = getattr(proc, "pid", None)
+    if not cpus or not pid:
+        return []
+    try:
+        import psutil
+        p = psutil.Process(pid)
+        p.cpu_affinity(cpus)
+        return sorted(p.cpu_affinity())
+    except (ImportError, OSError, ValueError):
+        return []
+
+
+def threads_argument(args: list) -> int:
+    """The engine's --threads number, or 0 when the config does not give one."""
+    try:
+        return int(args[list(args).index("--threads") + 1])
+    except (ValueError, IndexError, TypeError):
+        return 0
+
+
+def engine_busy_cpus() -> set[int]:
+    """The logical processors the model holds right now, read from its process: a user's own tool can pin it after
+    the server did, so the live set is the one that counts."""
+    if not _engine_pid:
+        return set()
+    try:
+        import psutil
+        p = psutil.Process(_engine_pid)
+        return set(p.cpu_affinity()) if p.is_running() else set()
+    except (ImportError, OSError, ValueError):
+        return set()
+
+
+def encoder_cpus(count: int) -> list[int]:
+    """One logical processor from each physical core the model does not hold, the last cores first, so an encode never
+    takes a core the model computes on.  Empty when the model holds every core."""
+    busy = engine_busy_cpus()
+    free = [c for c in physical_core_cpus() if not (set(c) & busy)]
+    return no_smt(free, count, last=True)
+
+
 def listen_problem(host: str, port: int, e: OSError) -> str:
     """#769: why the server cannot listen.  Only an address that is taken says "already in use"; anything else (a port
     Windows keeps reserved, an address this PC does not have, no permission) says what the OS said."""
@@ -900,6 +995,19 @@ class StrataEngine:
         self.proc = popen("the PolyStrata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env, **pin)
         contain(self.proc)                               # ends with the server, however it ends (Windows)
+        # The model's own threads, one per physical core and never a pair: a thread that shares a core with another
+        # loses about half its speed to it, and the expert threads are the slowest part of a token.  The image encoder
+        # takes the last cores (see its _start), so the first ones are this model's.  A PC that does not report its
+        # cores is left alone, and the line says so.
+        want = threads_argument(args)
+        plan = no_smt(physical_core_cpus(), want, last=False) if want else []
+        got = pin_cpus(self.proc, plan) if plan else []
+        if got:
+            global _engine_cpus, _engine_pid
+            _engine_cpus, _engine_pid = got, getattr(self.proc, "pid", 0)
+            asked = "" if got == plan else f" (asked for {cpu_list_text(plan)}; another program pins it)"
+            print(f"[strata] the model's threads run on CPU {cpu_list_text(got)}: {len(got)} logical CPUs, one thread "
+                  f"each (no SMT){asked}", flush=True)
         # the READY read has a timeout (#1317): the lines come from a thread, up to READY, so the rest of the stream
         # stays for _pump (one reader at a time)
         ready_q: queue.Queue = queue.Queue()
@@ -2410,8 +2518,11 @@ class Vision:
         args = [absolute(cfg["exe"]), "--mmproj", absolute(cfg["mmproj"]), "--model", absolute(cfg["model"])]
         if cfg.get("gpu"):
             args.append("--gpu")
-        if cfg.get("threads"):
-            args += ["--threads", str(cfg["threads"])]
+        # Six threads on the CPU by default: the encoder runs on the last cores (see _start), and six is the count
+        # every covered model measured with.  A vision section's "threads" still wins.
+        self.threads = int(cfg.get("threads") or (0 if cfg.get("gpu") else 6))
+        if self.threads:
+            args += ["--threads", str(self.threads)]
         if cfg.get("max_tokens"):
             args += ["--max-tokens", str(cfg["max_tokens"])]
         if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)
@@ -2424,6 +2535,7 @@ class Vision:
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int]] = {}
         self.on_cpu = not cfg.get("gpu")
+        self.cpus = None                               # the encoder's CPU list, once it runs (see _start)
         self.elastic = self.elastic_of(cfg)
         self.elastic_mib = int(cfg.get("elastic_mib") or 2048)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
@@ -2437,6 +2549,21 @@ class Vision:
                           stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1, env=env,
                           cwd=self.dir)
         contain(self.proc)
+        # The last cores, one thread each, so an encode never takes the cores the model's own threads hold.  Said
+        # once, plainly, because which CPUs a process got is otherwise invisible.
+        cores = getattr(self, "threads", 6) or 6
+        self.cpus = encoder_cpus(cores) if getattr(self, "on_cpu", True) else []
+        got = pin_cpus(self.proc, self.cpus) if self.cpus else []
+        held = engine_busy_cpus()
+        if got:
+            self.cpus = got
+            also = (f"; the model holds CPU {cpu_list_text(sorted(held))}, and these are not among them"
+                    if held else "")
+            print(f"[strata] images: the image encoder runs on CPU {cpu_list_text(got)}: {len(got)} logical CPUs, one "
+                  f"thread each (no SMT), the last cores the model does not use{also}", flush=True)
+        elif getattr(self, "on_cpu", True):
+            print("[strata] images: the image encoder is not pinned: the model holds every physical core, so Windows "
+                  "places its threads", flush=True)
         try:
             line = self._readline(VISION_READY_S, "the vision encoder did not start")
         except RuntimeError as e:                       # silent for VISION_READY_S: it was ended, and it is not left half-started

@@ -5522,7 +5522,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // without carries, or not read by layer, takes the eval path as before: reads_by_layer() is true and carry_rows()
     // is 0 for them, so this is exactly today's !reads_by_layer().
     if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead ||
-        !(reads_by_layer() && (carry_rows() == 0 || (!next_ && !draft_)))) {
+        !(reads_by_layer() && (carry_rows() == 0 || (!next_ && (!block_layer_ || !draft_))))) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.
@@ -5789,7 +5789,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         stage_group_short = g < std::min(n_calls, cap_fits);
         stage_calls_ = n_calls;
         stage_groups_ = groups;
-        const int runs = visits(), turns = runs + (draft_ ? 1 : 0), steps = groups * turns;
+        const int runs = visits(), turns = runs + (draft_ && block_layer_ ? 1 : 0), steps = groups * turns;
         shared_ahead_ = true;
         try {
             int step = 0;
@@ -5924,7 +5924,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
     // a turn for each layer run, and one for the model's output, which the draft block keeps a row of
     const int runs = visits();
-    const int turns = runs + (draft_ ? 1 : 0);
+    const int turns = runs + (draft_ && block_layer_ ? 1 : 0);
     shared_ahead_ = true;
     try {
         for (int k = 0, il = lo_; k < turns; ++k, il = next_layer(il)) {

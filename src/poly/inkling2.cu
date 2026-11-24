@@ -1401,8 +1401,14 @@ void ds_rope(float* x, int heads, int rows, const float* w, float eps, float the
 
 void ds_store_rows(const float* x, int width, uint8_t* quants, uint16_t* scales, int64_t pos0, int rows, int64_t cap,
                    long long* tags, void* stream) {
-    for (int t = 0; t < rows; ++t)
-        store_q4(x + (size_t) t * width, quants, scales, width, (pos0 + t) % cap, 1, stream);
+    // One store_q4 launch a contiguous stretch of the ring, not one a row: a prompt call is up to 1024 rows and
+    // 6 stores a row (3 layers, K and V) made thousands of launches a call.
+    for (int done = 0; done < rows;) {
+        const int cell = (int) ((pos0 + done) % cap);
+        const int n = (int) std::min<int64_t>(rows - done, cap - cell);
+        store_q4(x + (size_t) done * width, quants, scales, width, cell, n, stream);
+        done += n;
+    }
     if (tags && rows > 0)
         ds_tags_kernel<<<grid((size_t) rows, 128), 128, 0, cs(stream)>>>(tags, cap, (long long) pos0, rows);
 }

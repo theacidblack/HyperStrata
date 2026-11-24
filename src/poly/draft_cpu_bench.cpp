@@ -376,11 +376,12 @@ int main(int argc, char** argv) {
     float sink = 0.f;
     for (int i = 0; i < n_state; ++i) sink += acc[(size_t) i * hd] / (L[(size_t) i] ? L[(size_t) i] : 1.f);
 
-    std::printf("\nwindow: block %.1f + attention %.1f = %.1f ms on %d CPU threads   (card's block: 6.2 ms)\n",
+    std::printf("\nwindow: block %.1f + attention %.1f = %.1f ms on %d CPU threads   (card's block: 5.6 ms)\n",
                 block_ms, att_ms, block_ms + att_ms, mt);
     (void) sink;
     (void) E;
     return 0;
 }
+
 
 

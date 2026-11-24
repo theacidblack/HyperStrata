@@ -2175,6 +2175,18 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   target_link_libraries(poly_expert_parity PRIVATE strata_poly_mmq strata_kernels ggml-cpu ggml-base
                                                   ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                   Threads::Threads)
+  # what a CPU drafter would cost a window: the block's products and its attention, on this CPU's kernels.
+  # Needs the drafter file, so it is run by hand: poly_draft_cpu_bench DRAFTER.gguf [THREADS] [POS]
+  add_executable(poly_draft_cpu_bench src/poly/draft_cpu_bench.cpp src/poly/cpu_experts.cpp)
+  target_include_directories(poly_draft_cpu_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(poly_draft_cpu_bench PRIVATE ggml-cpu ggml-base Threads::Threads)
+  # its attention is plain C++ loops: fast math lets the compiler vectorize them, as a hand-written kernel would be.
+  # A bench, not the engine (the engine's CPU kernels are intrinsics, see src/kernels/cpu/).
+  if(MSVC)
+    set_source_files_properties(src/poly/draft_cpu_bench.cpp PROPERTIES COMPILE_OPTIONS "/fp:fast;/arch:AVX2")
+  else()
+    set_source_files_properties(src/poly/draft_cpu_bench.cpp PROPERTIES COMPILE_OPTIONS "-ffast-math")
+  endif()
   # a read with the draft block repeats bit for bit; needs the model file, so it is run by hand:
   # poly_draft_race_test MODEL.gguf [RUNS] [LAYER_SPLIT]
   add_executable(poly_draft_race_test src/poly/draft_race_test.cpp src/poly/engine.cpp src/poly/glm5next.cpp

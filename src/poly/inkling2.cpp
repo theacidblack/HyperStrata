@@ -409,12 +409,23 @@ void Inkling2::ds_open() {
 void Inkling2::load_drafter() {
     if (!ds_file_ || ds_loaded_) return;
     const Shards& f = *ds_file_;
-    // STRATA_DS_Q4=1 requantizes the block's matrices from the file's Q8_0 to Q4_0 at load, a little over half the
-    // bytes, and the freed VRAM becomes routed experts.  It is NOT the default: measured on this rig at a 4.2k
-    // context, the drafter's guesses fell from 72% accepted (31 of 43) to 23% (5 of 22), so the VRAM is dearer than
-    // the guesses it costs.  The switch stays for an experiment; the default copies the file's bytes as before.
-    const char* q4_env = std::getenv("STRATA_DS_Q4");
-    const bool to_q4 = q4_env && std::strtol(q4_env, nullptr, 10) == 1;
+    // STRATA_DS_W: the type the block's nine matrices a layer are kept in on the card.  Unset, or q8_0, copies the
+    // file's Q8_0 bytes, the path before this switch.  q6_k, q5_0 and q4_0 requantize at load to that type and the
+    // freed VRAM becomes routed experts: about 62, 93 and 125 MiB of the 265 MiB the nine take.  q4_0 is NOT a
+    // default: measured on this rig at a 4.2k context, the guesses fell from 72% accepted (31 of 43) to 23%
+    // (5 of 22).  q5_0 and q6_K are the middle rungs and are the arms to measure.  STRATA_DS_Q4=1 still means q4_0.
+    ggml_type ds_w_type = GGML_TYPE_Q8_0;
+    if (const char* e = std::getenv("STRATA_DS_W")) {
+        const std::string w = e;
+        if (w == "q4_0") ds_w_type = GGML_TYPE_Q4_0;
+        else if (w == "q5_0") ds_w_type = GGML_TYPE_Q5_0;
+        else if (w == "q6_k") ds_w_type = GGML_TYPE_Q6_K;
+        else if (w != "q8_0" && !w.empty())
+            throw std::runtime_error(opt_.draft_model + ": STRATA_DS_W is \"" + w +
+                                     "\", not q8_0, q6_k, q5_0 or q4_0");
+    } else if (const char* q4 = std::getenv("STRATA_DS_Q4")) {
+        if (std::strtol(q4, nullptr, 10) == 1) ds_w_type = GGML_TYPE_Q4_0;   // the switch's first name
+    }
     // STRATA_DS_CAP: the non-windowed layer's ring, in positions.  Unset, or not a positive integer: 8192, which the
     // loader sizes a block more.  At or past the context the layer keeps today's ring and its whole-context attention,
     // so that value is the control arm.  Beyond the context buys nothing and would only cost VRAM.
@@ -441,19 +452,24 @@ void Inkling2::load_drafter() {
         ck(cudaMemcpy(d, f.data(*t), bytes, cudaMemcpyHostToDevice), "the drafter");
         return d;
     };
+    size_t ds_w_bytes = 0;   // the block's nine matrices a layer, in bytes on the card, for the load print
     const auto mat = [&](const std::string& name, uint64_t n_in, uint64_t n_out) {
         const TensorInfo* t = find(name, n_in, n_out);
-        if (!to_q4 || t->type != 8u)   // 8u is ggml's Q8_0; every other type goes as the file has it
+        if (ds_w_type == GGML_TYPE_Q8_0 || t->type != 8u) {   // 8u is ggml's Q8_0; every other type goes as it is
+            ds_w_bytes += f.payload(*t);
             return Dev{to_dev(t), t->type, (int) n_in, (int) n_out};
-        // Q8_0 to Q4_0: the file's rows to floats and back to the type, a few thousand rows at a time, as
-        // upload() does for a guess matrix.  Q4_0 holds a multiple of 32 values a row and these are 2304, 3072 and
-        // 9216 wide, but a file of another shape must say why rather than read blocks that are not there.
-        if ((int64_t) n_in % ggml_blck_size(GGML_TYPE_Q4_0))
+        }
+        // Q8_0 to the wanted type: the file's rows to floats and back, a few thousand rows at a time, as upload()
+        // does for a guess matrix.  Every type wants a row of a multiple of its block: 32 values for Q4_0 and Q5_0,
+        // 256 for Q6_K, and these are 2304, 3072 and 9216 wide.  A file of another shape must say why rather than
+        // read blocks that are not there.
+        if ((int64_t) n_in % ggml_blck_size(ds_w_type))
             throw std::runtime_error(opt_.draft_model + ": " + name + " is " + shape_of(*t) +
-                                     ", a width Q4_0 cannot hold (it needs a multiple of 32)");
+                                     ", a width " + ggml_type_name(ds_w_type) + " cannot hold (it needs a multiple of " +
+                                     std::to_string((int64_t) ggml_blck_size(ds_w_type)) + ")");
         const size_t bytes = f.payload(*t);
         const size_t in_row = bytes / (size_t) n_out;   // Q8_0's row
-        const size_t row = ggml_row_size(GGML_TYPE_Q4_0, (int64_t) n_in), out = row * (size_t) n_out;
+        const size_t row = ggml_row_size(ds_w_type, (int64_t) n_in), out = row * (size_t) n_out;
         const ggml_to_float_t to_float = ggml_get_type_traits((ggml_type) t->type)->to_float;
         if (!to_float) throw std::runtime_error(opt_.draft_model + ": " + name + " is a type this engine cannot read");
         const uint8_t* src = f.data(*t);
@@ -465,13 +481,14 @@ void Inkling2::load_drafter() {
             pool.run((int) ((m + 255) / 256), [&](int k) {
                 const size_t a = (size_t) k * 256, b = std::min(m, a + 256);
                 to_float(src + (r0 + a) * in_row, fl.data() + a * n_in, (int64_t) ((b - a) * n_in));
-                ggml_quantize_chunk(GGML_TYPE_Q4_0, fl.data() + a * n_in, q.data() + (r0 + a) * row, 0,
+                ggml_quantize_chunk(ds_w_type, fl.data() + a * n_in, q.data() + (r0 + a) * row, 0,
                                     (int64_t) (b - a), (int64_t) n_in, nullptr);
             });
         }
+        ds_w_bytes += out;
         void* d = dmalloc(out, "the drafter");
         ck(cudaMemcpy(d, q.data(), out, cudaMemcpyHostToDevice), "the drafter");
-        return Dev{d, 2u, (int) n_in, (int) n_out};   // 2u is ggml's Q4_0, what lin() picks its q4_0 kernel by
+        return Dev{d, (uint32_t) ds_w_type, (int) n_in, (int) n_out};   // the type lin() picks its kernel by
     };
     const auto f32 = [&](const std::string& name, uint64_t n) {
         const TensorInfo* t = find(name, n, 1);
@@ -524,6 +541,9 @@ void Inkling2::load_drafter() {
         std::fprintf(stderr, "strata-poly: the drafter's q4_0 KV cache: %zu bytes a row a layer, %zu MiB at most\n",
                      row, total >> 20);
     }
+    std::fprintf(stderr, "strata-poly: the drafter's block matrices: %s, %zu MiB\n",
+                 ds_w_type == GGML_TYPE_Q8_0 ? "q8_0, as the file has them" : ggml_type_name(ds_w_type),
+                 ds_w_bytes >> 20);
     {   // each mix's weights over the four features, a softmax (in double) of the file's
         const TensorInfo* t = find("dspark_fuse.weight", 4, 4);
         if (t->type != kTypeF32) throw std::runtime_error(opt_.draft_model + ": dspark_fuse.weight is not F32");

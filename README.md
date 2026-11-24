@@ -1,8 +1,48 @@
 # HyperStrata
 
-HyperStrata is a fork of [PolyStrata](https://github.com/VecSzn/PolyStrata) with an additional Q4_0 KV-cache format for reducing VRAM usage during long-context inference.
+HyperStrata is a fork of [PolyStrata](https://github.com/VecSzn/PolyStrata) for **8 GB VRAM cards with 32 GB of
+system RAM**. It adds a Q4_0 KV-cache format (`--kv q4_0`) so a long context fits on that card, and it is tuned
+and measured on models of that size.
 
-The fork is tested with Qwen3.6-35B-A3B and Flint 40B-A2.5B on an NVIDIA RTX 3070 Ti Laptop GPU with 8 GB VRAM.
+The machine this is built for runs a Q4_K_M model whose weights and expert cache fill an 8 GB card, with 32 GB of
+RAM for the experts outside it. Every recommendation on this page follows from that one machine: it is the
+smallest PC that runs the model well, so what works here works on anything larger.
+
+## What to run
+
+- Unsloth GGUF files. Their Q4_K_M builds are the ones measured here.
+- Q4_K_M quantizations. Do not use IQ quants with this engine: the Q4_0 and K-quant kernels are the ones it
+  measures and tunes, and the IQ paths are slower here.
+- Native MTP variants when the model has them. The engine uses the model's own multi-token head; a separate
+  drafter costs VRAM and, on an 8 GB card, measured no gain at long context.
+
+## Tested models
+
+Two tests a file, on the reference machine (one 8 GB NVIDIA card, 32 GB RAM, Windows): a real RTS game build with
+the Pi agent at 131072 tokens, and one long read of a real codebase at 131072 and at 262144.
+
+| model | quant | size | RTS build, 131k | long read, 131k | long read, 262k |
+| --- | --- | --- | --- | --- | --- |
+| Qwen3.6-35B-A3B | UD-Q4_K_M | 21.1 GB | not yet | not yet | not yet |
+| Qwen3.6-35B-A3B | UD-Q5_K_M | 25.2 GB | not yet | not yet | not yet |
+| Qwen3.6-35B-A3B | UD-Q6_K | 27.3 GB | not yet | not yet | not yet |
+| Cyber-Tiel Coder 35B-A3B | MTP-UD-Q4_K_M | 21.0 GB | not yet | not yet | not yet |
+| Cyber-Tiel Coder 35B-A3B | UD-Q5_K_XL | 25.1 GB | not yet | not yet | not yet |
+| Flint 40B-A2.5B | UD-Q4_K_XL | 23.3 GB | not yet | not yet | not yet |
+| Inkling-2-Mini | UD-Q4_K_M | 15.5 GB | not yet | not yet | not yet |
+
+The numbers and the run rows live in [docs/BENCH.md](docs/BENCH.md). The arch, the KV format and the state of each
+family, measured or not, are in [docs/COVERAGE.md](docs/COVERAGE.md).
+
+## Hardware
+
+- NVIDIA, compute capability 7.5 or newer: RTX 20, 30, 40 and 50 series. The floor is checked at build time and at
+  start.
+- Linux and Windows build from source with the same CMake project. Apple Silicon Macs use the Metal build.
+- The CPU runs the experts that do not fit on the card. A release build needs AVX2, FMA and F16C; AVX-512 and
+  AVX-VNNI are used when the CPU has them.
+
+The per-card and per-model state of this support, measured or PENDING, is [docs/COVERAGE.md](docs/COVERAGE.md).
 
 ## Features
 

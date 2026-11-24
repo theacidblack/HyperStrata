@@ -32,7 +32,9 @@ void Inkling2::load_geometry() {
     auto need = [](bool ok, const char* what) {
         if (!ok) throw std::runtime_error(std::string("unsupported model: ") + what);
     };
-    // The file has no block that guesses ahead, and DSpark's drafter is not ported: a token at a time.
+    // Whether a DSpark drafter was asked for.  load_shape() probes the model's own nextn block when opt_.draft is
+    // set; a dflash file is not one, so the probe is off for it and the drafter is opened below.
+    const bool asked_draft = opt_.draft;
     opt_.draft = false;
     need(opt_.batch == 0, "Inkling 2 runs one sequence (--batch is not supported for it yet)");
     need(opt_.layer_split.empty(), "Inkling 2 runs on one card (--layer-split is not supported for it yet)");
@@ -43,6 +45,7 @@ void Inkling2::load_geometry() {
         std::fprintf(stderr, "strata-poly: Inkling 2: --kv not given, using q4_0, the model's only cache format\n");
     }
     load_shape();
+    opt_.draft = asked_draft;
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
     auto first_u = [&](const char* key) {   // a number, or a list's first where every layer has the same
         const MetaValue* v = find(key);
@@ -123,7 +126,16 @@ void Inkling2::load_geometry() {
             slots_[(size_t) slot_of(il, p)].il = il;
     swa_.assign((size_t) n_layer_, false);
     for (int il = 0; il < n_layer_; ++il) swa_[(size_t) il] = pattern->items[(size_t) il].u != 0;
-    if (opt_.window == 0) opt_.window = 1;
+    // The drafter, when --draft-model names one: its own small model (architecture dflash), read here because the
+    // base engine's draft block is the model's own nextn layer.
+    if (asked_draft && !opt_.draft_model.empty()) {
+        ds_open();
+        draft_ = true;        // draft_step() runs the DSpark block; there is no nextn layer in the model
+        block_layer_ = false; // so the base's draft rows are only the output row it copies
+    }
+    // A window of guesses: the drafter's block when one is loaded, otherwise the builder's default 4 would turn
+    // guessing on for every Inkling run; repeats alone are asked for with --window.
+    if (opt_.window == 0) opt_.window = ds_file_ ? ds_block_ : 1;
     // DEBUG PATH, off unless INKLING2_SPLIT_READ=1: read() splits a prompt into calls of prompt_batch tokens, so a
     // call of one token makes eval() take every prompt token on its own.  Same cache, same math, only the batching
     // changes: it tells a batched-attention or call-boundary store bug apart from the model's numbers.  Unset, this
@@ -150,6 +162,12 @@ void Inkling2::load_geometry() {
         return v && v[0] == '1';
     }();
     q4_check_ = q4_check;
+    // DEBUG, off unless INKLING2_DS_TRACE=1: a line a drafter stage and a launch check, to find where a run stops.
+    static const bool ds_trace = [] {
+        const char* v = std::getenv("INKLING2_DS_TRACE");
+        return v && v[0] == '1';
+    }();
+    ds_trace_on_ = ds_trace;
 }
 
 void Inkling2::load_layer(int il) {
@@ -170,8 +188,10 @@ void Inkling2::load_layer(int il) {
     }
     B.swa = swa_[(size_t) il];
     // The launches read the position on the card (at_) when they are recorded: head_key()/tail_key() give each of
-    // the 48 applications its own graph.  The q4 debug check syncs and prints, so it stays on the one-by-one path.
-    L.fixed = !q4_check_;
+    // the 48 applications its own graph.  The q4 debug check syncs and prints, so it stays on the one-by-one path;
+    // with a drafter the last layer's tail commits the drafter's caches from the host's position, so it is not
+    // recorded either.
+    L.fixed = !q4_check_ && !(ds_file_ && il == n_layer_ - 1);
     B.wq = att("attn_q.weight", e, hq);
     B.wk = att("attn_k.weight", e, kv);
     B.wv = att("attn_v.weight", e, kv);
@@ -304,6 +324,319 @@ void Inkling2::assign_scratch() {
     std::copy(bl_, bl_ + kBlocks, home_);
     home_[kBlocks] = bank_;
     home_[kBlocks + 1] = bank_out_;
+    if (ds_loaded_) {   // the DSpark drafter's: a call's features and mixes, and a block's rows
+        const size_t E = (size_t) n_embd_, B = (size_t) kDsRows, kv = (size_t) n_kv_ * head_dim_,
+                     hq = (size_t) n_head_ * head_dim_, V = (size_t) n_vocab_, R = (size_t) ds_rank_;
+        ds_tap_ = fbuf(4 * n * E);
+        ds_mixbuf_ = fbuf(3 * n * E);
+        ds_k_ = fbuf(std::max(n, B) * kv);
+        ds_v_ = fbuf(std::max(n, B) * kv);
+        ds_x_ = fbuf(B * E);
+        ds_y_ = fbuf(B * E);
+        ds_q_ = fbuf(B * hq);
+        ds_att_ = fbuf(B * hq);
+        ds_g_ = fbuf(B * (size_t) ds_ff_);
+        ds_u_ = fbuf(B * (size_t) ds_ff_);
+        ds_h_ = fbuf(B * E);
+        ds_base_ = fbuf(B * V);
+        ds_fy_ = fbuf(V);
+        ds_fold_b_ = fbuf(V);
+        ds_ctxh_ = fbuf(B * 3 * R);
+        ds_ctxf_ = fbuf(3 * R);
+        ds_in_ = fbuf(2 * R);
+        ds_sp_ = fbuf(3 * R);
+        ds_state_ = fbuf(R);
+        ds_lat_ = fbuf(R);
+        ds_ring_ = fbuf((size_t) kDsRing * E);
+        ds_frc_ = fbuf(E);
+    }
+}
+
+// ---- the DSpark drafter: --draft-model, architecture dflash ----
+
+Inkling2::~Inkling2() = default;
+
+// Its shape and the checks that it is this model's drafter, from upstream's ds_open().  The weights are loaded by
+// load_drafter(), which the base calls once the file's tensors have their places.
+void Inkling2::ds_open() {
+    ds_file_ = std::make_unique<Shards>(opt_.draft_model);
+    const auto bad = [&](const std::string& what) {
+        throw std::runtime_error(opt_.draft_model + ": not a DSpark drafter of this model (" + what + ")");
+    };
+    const MetaValue* arch = ds_file_->get("general.architecture");
+    if (!arch || arch->s != "dflash" || !ds_file_->find("markov_w1.weight")) bad("general.architecture dflash, markov_w1");
+    const auto key = [&](const char* k) {
+        const MetaValue* v = ds_file_->get(std::string("dflash.") + k);
+        if (!v) bad(std::string("dflash.") + k);
+        return v;
+    };
+    ds_block_ = (int) key("block_size")->u;
+    ds_window_ = (int) key("attention.sliding_window")->u;
+    ds_ff_ = (int) key("feed_forward_length")->u;
+    ds_rank_ = (int) key("dspark.markov_rank")->u;
+    ds_theta_ = (float) key("rope.freq_base")->num();
+    ds_eps_ = (float) key("attention.layer_norm_rms_epsilon")->num();
+    ds_cap_ = (float) key("final_logit_softcapping")->num();
+    const int layers = (int) key("block_count")->u;
+    const MetaValue* swa = key("attention.sliding_window_pattern");
+    const MetaValue* targets = key("target_layers");
+    const int visits = n_layer_ + (n_pass_ - 1) * (core_end_ - core_start_);
+    const auto same = [&](const char* k, int v) { return (int) key(k)->u == v; };
+    if (!(same("embedding_length", n_embd_) && same("attention.head_count", n_head_) &&
+          same("attention.head_count_kv", n_kv_) && same("attention.key_length", head_dim_) && head_dim_ == 128 &&
+          same("vocab_size", n_vocab_)))
+        bad("the target's width, heads and vocabulary");
+    if (!(ds_block_ >= 2 && ds_block_ <= kDsRows && ds_rank_ % 32 == 0 && ds_rank_ <= 1024 && ds_ff_ > 0 &&
+          ds_window_ > 0 && layers == 3 && n_head_ % n_kv_ == 0 && n_head_ / n_kv_ * ds_block_ <= 24))
+        bad("a block of 2 to 8, three layers (the four features), and 24 query rows a key head at most");
+    if (key("sample_from_anchor")->u || key("attention.causal")->u)
+        bad("drafts from the mask rows, a block's rows seeing each other");
+    if (swa->type != MetaType::ARRAY || (int) swa->items.size() != layers || targets->type != MetaType::ARRAY ||
+        targets->items.size() != 4 || (int) targets->items[3].u != visits)
+        bad("a window pattern a layer, three layer runs and the final state as its features");
+    for (int k = 0; k < 3; ++k) {
+        ds_visit_[k] = (int) targets->items[(size_t) k].u;
+        if (ds_visit_[k] < 0 || ds_visit_[k] >= visits) bad("a feature of a layer run this model does not make");
+    }
+    ds_.assign((size_t) layers, DsLayer{});
+    for (int l = 0; l < layers; ++l) ds_[(size_t) l].swa = swa->items[(size_t) l].u != 0;
+}
+
+// Its weights and q4_0 caches to VRAM, once.  The KV is q4_0 like the target's: nibble bytes and fp16 scales, read in
+// registers by ds_attend(), never expanded to halves.
+void Inkling2::load_drafter() {
+    if (!ds_file_ || ds_loaded_) return;
+    const Shards& f = *ds_file_;
+    const auto find = [&](const std::string& name, uint64_t n_in, uint64_t n_out) -> const TensorInfo* {
+        const TensorInfo* t = f.find(name);
+        const bool ok = t && !t->shape.empty() && t->shape[0] == n_in && t->elements() == n_in * n_out &&
+                        (t->type == kTypeF32 || t->type == kTypeBF16 || t->type == 8u);
+        if (!ok)
+            throw std::runtime_error(opt_.draft_model + ": " + name + (t ? " is " + shape_of(*t) : " is missing"));
+        return t;
+    };
+    const auto to_dev = [&](const TensorInfo* t) {
+        const size_t bytes = f.payload(*t);
+        void* d = dmalloc(bytes, "the drafter");
+        ck(cudaMemcpy(d, f.data(*t), bytes, cudaMemcpyHostToDevice), "the drafter");
+        return d;
+    };
+    const auto mat = [&](const std::string& name, uint64_t n_in, uint64_t n_out) {
+        const TensorInfo* t = find(name, n_in, n_out);
+        return Dev{to_dev(t), t->type, (int) n_in, (int) n_out};
+    };
+    const auto f32 = [&](const std::string& name, uint64_t n) {
+        const TensorInfo* t = find(name, n, 1);
+        if (t->type != kTypeF32) throw std::runtime_error(opt_.draft_model + ": " + name + " is not F32");
+        return Dev{to_dev(t), kTypeF32, (int) n, 1};
+    };
+    const uint64_t E = (uint64_t) n_embd_, hq = (uint64_t) n_head_ * head_dim_, kv = (uint64_t) n_kv_ * head_dim_,
+                   ff = (uint64_t) ds_ff_, R = (uint64_t) ds_rank_, V = (uint64_t) n_vocab_;
+    for (size_t l = 0; l < ds_.size(); ++l) {
+        DsLayer& L = ds_[l];
+        const std::string b = "blk." + std::to_string(l) + ".";
+        L.wq = mat(b + "attn_q.weight", E, hq);
+        L.wk = mat(b + "attn_k.weight", E, kv);
+        L.wv = mat(b + "attn_v.weight", E, kv);
+        L.wo = mat(b + "attn_output.weight", hq, E);
+        L.k_ctx = mat(b + "attn_k_ctx.weight", E, kv);
+        L.v_ctx = mat(b + "attn_v_ctx.weight", E, kv);
+        L.gate = mat(b + "ffn_gate.weight", E, ff);
+        L.up = mat(b + "ffn_up.weight", E, ff);
+        L.down = mat(b + "ffn_down.weight", ff, E);
+        L.attn_norm = f32(b + "attn_norm.weight", E);
+        L.ffn_norm = f32(b + "ffn_norm.weight", E);
+        L.dflare = f32(b + "dflare_norm.weight", E);
+        L.q_norm = f32(b + "attn_q_norm.weight", (uint64_t) head_dim_);
+        L.k_norm = f32(b + "attn_k_norm.weight", (uint64_t) head_dim_);
+        L.k_ctx_norm = f32(b + "attn_k_ctx_norm.weight", (uint64_t) head_dim_);
+        // a window layer's ring holds its window and a block; a full layer every position
+        L.cap = L.swa ? (int64_t) ds_window_ + 64 : (int64_t) opt_.max_context + 64;
+        L.kq = (uint8_t*) dmalloc((size_t) L.cap * (kv / 2), "the drafter's caches");
+        L.ks = (uint16_t*) dmalloc((size_t) L.cap * (kv / 32) * sizeof(uint16_t), "the drafter's caches");
+        L.vq = (uint8_t*) dmalloc((size_t) L.cap * (kv / 2), "the drafter's caches");
+        L.vs = (uint16_t*) dmalloc((size_t) L.cap * (kv / 32) * sizeof(uint16_t), "the drafter's caches");
+        if (L.swa) {   // a conversation taken up again from an earlier place finds later positions in the ring
+            L.tags = (long long*) dmalloc((size_t) L.cap * sizeof(long long), "the drafter's caches");
+            ck(cudaMemset(L.tags, 0xff, (size_t) L.cap * sizeof(long long)), "the drafter's caches");
+        }
+    }
+    {   // each mix's weights over the four features, a softmax (in double) of the file's
+        const TensorInfo* t = find("dspark_fuse.weight", 4, 4);
+        if (t->type != kTypeF32) throw std::runtime_error(opt_.draft_model + ": dspark_fuse.weight is not F32");
+        float al[16];
+        f.payload(*t);
+        const float* raw = (const float*) f.data(*t);
+        for (int j = 0; j < 4; ++j) {
+            double m = raw[j * 4], z = 0;
+            for (int k = 1; k < 4; ++k) m = std::max(m, (double) raw[j * 4 + k]);
+            for (int k = 0; k < 4; ++k) z += std::exp((double) raw[j * 4 + k] - m);
+            for (int k = 0; k < 4; ++k) al[j * 4 + k] = (float) (std::exp((double) raw[j * 4 + k] - m) / z);
+        }
+        ds_alpha_ = (float*) dmalloc(sizeof(al), "the drafter");
+        ck(cudaMemcpy(ds_alpha_, al, sizeof(al), cudaMemcpyHostToDevice), "the drafter");
+    }
+    ds_mask_ = f32("mask_embd.weight", E);
+    ds_norm_ = f32("output_norm.weight", E);
+    ds_mnorm_ = f32("dspark_norm.weight", E);
+    ds_jb_ = f32("joint_proj.bias", 3 * R);
+    ds_ob_ = f32("dspark_hidden_out.bias", E);
+    ds_hout_ = mat("dspark_hidden_out.weight", R, E);
+    {
+        const TensorInfo* t = find("markov_w1.weight", R, V);
+        if (t->type != kTypeBF16) throw std::runtime_error(opt_.draft_model + ": markov_w1.weight is not BF16");
+        ds_w1_ = Dev{to_dev(t), kTypeBF16, (int) R, (int) V};
+    }
+    {   // the recurrence's projection by its inputs: [state ; previous token's row] | hidden | context
+        const uint64_t in = 2 * R + 2 * E;
+        const TensorInfo* t = find("joint_proj.weight", in, 3 * R);
+        if (t->type != kTypeBF16) throw std::runtime_error(opt_.draft_model + ": joint_proj.weight is not BF16");
+        f.payload(*t);
+        const uint16_t* w = (const uint16_t*) f.data(*t);
+        std::vector<uint16_t> sp(3 * R * 2 * R), h(3 * R * E), c(3 * R * E);
+        for (uint64_t o = 0; o < 3 * R; ++o) {
+            std::memcpy(&sp[o * 2 * R], w + o * in, 2 * R * 2);
+            std::memcpy(&h[o * E], w + o * in + 2 * R, E * 2);
+            std::memcpy(&c[o * E], w + o * in + 2 * R + E, E * 2);
+        }
+        const auto up = [&](const std::vector<uint16_t>& v, uint64_t n_in) {
+            void* d = dmalloc(v.size() * 2, "the drafter");
+            ck(cudaMemcpy(d, v.data(), v.size() * 2, cudaMemcpyHostToDevice), "the drafter");
+            return Dev{d, kTypeBF16, (int) n_in, (int) (3 * R)};
+        };
+        ds_wsp_ = up(sp, 2 * R);
+        ds_wh_ = up(h, E);
+        ds_wf_ = up(c, E);
+    }
+    // the block's input row (pinned, for input()) and the Markov head's token: both were missing, and the first
+    // draft() dereferenced the null host row before any prompt line.
+    h_ds_row_ = (float*) hmalloc(E * sizeof(float), "pinned memory");
+    ds_prev_ = (int32_t*) dmalloc(64, "the drafter");
+    ds_loaded_ = true;
+}
+
+void Inkling2::ds_trace(const char* what) const {
+    if (ds_trace_on_) std::fprintf(stderr, "inkling2 ds: %s\n", what);
+}
+
+void Inkling2::ds_check(const char* what) const {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) std::fprintf(stderr, "inkling2 ds: %s: %s\n", what, cudaGetErrorString(e));
+}
+
+// A target call's n tokens' features into the drafter's caches: the four features mixed, each layer's context keys
+// and values, rotated and stored q4_0 at their positions.
+void Inkling2::ds_commit(int n) {
+    if (!ds_loaded_ || n <= 0) return;
+    const size_t E = (size_t) n_embd_, kv = (size_t) n_kv_ * head_dim_;
+    if (ds_trace_on_) std::fprintf(stderr, "inkling2 ds: commit n=%d pos=%lld\n", n, (long long) pos_);
+    ds_trace("commit output_rows");
+    output_rows(0, n, ds_tap_ + 3 * (size_t) rows_ * E);
+    ds_check("commit output_rows");
+    const float* norms[4];
+    for (int l = 0; l < 3; ++l) norms[l] = fp(ds_[(size_t) l].dflare);
+    norms[3] = fp(ds_mnorm_);
+    ds_trace("commit mix");
+    ds_mix(ds_tap_, (size_t) rows_ * E, ds_alpha_, norms, ds_mixbuf_, ds_ring_, kDsRing, pos_, n_embd_, n, ds_eps_,
+           st_);
+    ds_check("commit mix");
+    for (size_t l = 0; l < ds_.size(); ++l) {
+        DsLayer& L = ds_[l];
+        ds_trace("commit layer");
+        lin(L.k_ctx, ds_mixbuf_ + l * (size_t) n * E, ds_k_, n);
+        lin(L.v_ctx, ds_mixbuf_ + l * (size_t) n * E, ds_v_, n);
+        ds_check("commit ctx");
+        ds_rope(ds_k_, n_kv_, n, fp(L.k_ctx_norm), ds_eps_, ds_theta_, pos_, st_);
+        ds_check("commit rope");
+        ds_store_rows(ds_k_, (int) kv, L.kq, L.ks, pos_, n, L.cap, L.tags, st_);
+        ds_store_rows(ds_v_, (int) kv, L.vq, L.vs, pos_, n, L.cap, nullptr, st_);
+        ds_check("commit store");
+    }
+}
+
+// The guess block: the anchor token's row and nb - 1 mask rows through the drafter's layers, over the caches ds_commit
+// filled and the block's own rows, then the head's scores and the Markov head's context for every block row.
+void Inkling2::ds_block(int32_t token, int nb) {
+    const size_t E = (size_t) n_embd_, kv = (size_t) n_kv_ * head_dim_;
+    ds_trace("block input");
+    input(token, pos_, h_ds_row_);
+    ck(cudaMemcpyAsync(ds_y_, h_ds_row_, E * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "the drafter");
+    rms_norm(ds_y_, fp(tok_norm_), ds_x_, n_embd_, 1, rms_eps_, st_);
+    ck(cudaMemcpyAsync(ds_prev_, &token, sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)), "the drafter");
+    ds_block_in(ds_x_, (const float*) ds_mask_.p, n_embd_, nb, pos_, ds_prev_, ds_state_, ds_rank_, ds_prev_, ds_ring_,
+                kDsRing, ds_frc_, st_);
+    ds_check("block_in");
+    const float scale = 1.f / std::sqrt((float) head_dim_);
+    for (DsLayer& L : ds_) {
+        ds_trace("block layer");
+        rms_norm(ds_x_, fp(L.attn_norm), ds_y_, n_embd_, nb, ds_eps_, st_);
+        lin(L.wq, ds_y_, ds_q_, nb);
+        lin(L.wk, ds_y_, ds_k_, nb);
+        lin(L.wv, ds_y_, ds_v_, nb);
+        ds_rope(ds_q_, n_head_, nb, fp(L.q_norm), ds_eps_, ds_theta_, pos_, st_);
+        ds_rope(ds_k_, n_kv_, nb, fp(L.k_norm), ds_eps_, ds_theta_, pos_, st_);
+        ds_check("rope");
+        ds_store_rows(ds_k_, (int) kv, L.kq, L.ks, pos_, nb, L.cap, L.tags, st_);
+        ds_store_rows(ds_v_, (int) kv, L.vq, L.vs, pos_, nb, L.cap, nullptr, st_);
+        ds_check("store");
+        ds_trace("block attend");
+        ds_attend(ds_q_, Kvq4{L.kq, L.ks}, Kvq4{L.vq, L.vs}, L.tags, L.cap, pos_, nb,
+                  L.swa ? ds_window_ : 0, n_head_, n_kv_, head_dim_, scale, ds_att_, st_);
+        ds_check("attend");
+        lin(L.wo, ds_att_, ds_y_, nb);
+        axpy(ds_y_, 1.f, ds_x_, (int) (nb * E), true, st_);
+        rms_norm(ds_x_, fp(L.ffn_norm), ds_y_, n_embd_, nb, ds_eps_, st_);
+        lin(L.gate, ds_y_, ds_g_, nb);
+        lin(L.up, ds_y_, ds_u_, nb);
+        swiglu_clamp(ds_g_, ds_u_, ds_h_, nb * ds_ff_, INFINITY, st_);
+        lin(L.down, ds_h_, ds_y_, nb);
+        axpy(ds_y_, 1.f, ds_x_, (int) (nb * E), true, st_);
+        ds_check("ffn");
+    }
+    ds_trace("block head");
+    // The heads read the mask rows only: row 0 is the anchor, a token the model already has, and a mask row's
+    // hidden predicts the token at its own position.  nd guesses, one after the anchor.
+    const int nd = nb - 1;
+    rms_norm(ds_x_ + E, fp(ds_norm_), ds_h_, n_embd_, nd, ds_eps_, st_);
+    lin(output_, ds_h_, ds_base_, nd);
+    lin(ds_wh_, ds_h_, ds_ctxh_, nd);
+    lin(ds_wf_, ds_frc_, ds_ctxf_, 1);
+    ds_check("head");
+}
+
+// One guess: the Markov head's step i and its scores into logits_, where draft() picks.  i == 0 runs the block first.
+void Inkling2::draft_step(int32_t token, int i) {
+    if (!ds_loaded_) throw std::logic_error("inkling2: no drafter");
+    if (ds_trace_on_) std::fprintf(stderr, "inkling2 ds: draft_step token=%d i=%d pos=%lld\n", token, i, (long long) pos_);
+    const int nb = (int) std::min<int64_t>({(int64_t) ds_block_, (int64_t) opt_.window, opt_.max_context - pos_});
+    if (nb < 2 || pos_ < 1) throw std::logic_error("draft: the drafter has no block to guess");
+    if (i == 0) {
+        ds_block(token, nb);
+        ds_nb_ = nb - 1;
+    }
+    if (i < 0 || i >= ds_nb_) throw std::logic_error("draft: the block's rows are done");
+    if (!ds_fold_done_) {   // output . hidden_out's bias, once: the fold's constant part
+        ds_trace("fold bias");
+        lin(output_, fp(ds_ob_), ds_fold_b_, 1);
+        ds_check("fold bias");
+        ds_fold_done_ = true;
+    }
+    ds_trace("markov");
+    ck(cudaMemcpyAsync(ds_prev_, &token, sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)), "the drafter");
+    ds_markov_in(ds_state_, (const uint16_t*) ds_w1_.p, ds_prev_, ds_in_, ds_rank_, st_);
+    lin(ds_wsp_, ds_in_, ds_sp_, 1);
+    ds_markov_step(ds_ctxh_ + (size_t) i * 3 * ds_rank_, ds_ctxf_, fp(ds_jb_), ds_sp_, ds_state_, ds_lat_, ds_rank_,
+                   st_);
+    ds_check("markov");
+    ds_trace("scores");
+    lin(ds_hout_, ds_lat_, ds_fy_, 1);           // hidden_out . latent
+    lin(output_, ds_fy_, logits_, 1);            // ... through the output matrix
+    axpy(ds_base_ + (size_t) i * n_vocab_, 1.f, logits_, n_vocab_, true, st_);
+    axpy(ds_fold_b_, 1.f, logits_, n_vocab_, true, st_);
+    // The drafter's logits take the target's cap, as ds_pick() does: cap * tanh(sum / cap), then the tail
+    // outside the unpadded vocabulary is -inf so that the pick cannot read it.
+    ink_softcap(logits_, n_unpadded_, n_vocab_, 1, ds_cap_ > 0.f ? ds_cap_ : INFINITY, st_);
+    ds_check("scores");
 }
 
 // The first `blocks` residual streams and the current one, from float `at` of each.
@@ -339,6 +672,11 @@ void Inkling2::control(const float* cur, const float* msg, const Ctrl& c, float*
 // A layer from its input to its router's copy: the attention, the block's residual, and the experts' input.
 void Inkling2::layer_head(Layer& L, int il, int n) {
     if (il == lo_) pass_ = 0;   // a call starts at its first layer
+    if (ds_loaded_) {           // the drafter's features: the inputs of three layer applications
+        const int visit = visit_of(il, pass_of(il));
+        for (int k = 0; k < 3; ++k)
+            if (visit == ds_visit_[k]) copy_rows(r_, ds_tap_ + (size_t) k * rows_ * n_embd_, n);
+    }
     Block& B = blocks_[(size_t) il];
     Slot& S = slots_[(size_t) slot_of(il, pass_of(il))];
     const int e = n_embd_, kv = n_kv_ * head_dim_;
@@ -415,8 +753,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     // A recorded launch reads each token's position from the card (Engine::at_) instead of the host's pos_.
     const long long* at = recording_ ? at_ : nullptr;
     // K and V through their convolutions, then Q, K, V and the relative positions' clip or RMS
-    ink_conv(kraw_, past_k(S), fp(B.k_conv), kd, k_, kv, n_kv_, taps_, n, st_);
-    ink_conv(vraw_, past_v(S), fp(B.v_conv), vd, v_, kv, n_kv_, taps_, n, st_);
+    ink_conv(kraw_, past_k(S), fp(B.k_conv), kd, k_, kv, n_kv_, taps_, n, st_, snap_of(past_k(S)), rec_n_, snap_bits_);
+    ink_conv(vraw_, past_v(S), fp(B.v_conv), vd, v_, kv, n_kv_, taps_, n, st_, snap_of(past_v(S)), rec_n_, snap_bits_);
     ink_clip(q_, fp(B.q_clip), qk_clip_, head_dim_, n_head_, n, pos_, alpha, log_floor_, st_, at);
     ink_clip(k_, nullptr, qk_clip_, head_dim_, n_kv_, n, pos_, 0.f, 1.f, st_, at);
     ink_head_rms(v_, head_dim_, n_kv_, n, rms_eps_, st_);
@@ -475,7 +813,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         ink_conv_add(aoraw_, past_a(S), fp(B.a_conv), ao_, r_, mode == 1 ? bl_[il / blk_] : nullptr, 1.f, mode, e,
                      taps_, st_);
     } else {
-        ink_conv(aoraw_, past_a(S), fp(B.a_conv), nullptr, ao_, e, 1, taps_, n, st_);
+        ink_conv(aoraw_, past_a(S), fp(B.a_conv), nullptr, ao_, e, 1, taps_, n, st_, snap_of(past_a(S)), rec_n_,
+                 snap_bits_);
         if (il % blk_ == 0) {
             if (!(il == core_start_ && looped)) copy_rows(r_, bl_[il / blk_], n);
             copy_rows(ao_, r_, n);
@@ -499,10 +838,12 @@ void Inkling2::layer_tail(Layer&, int il, int n) {
     const Slot& S = slots_[(size_t) slot_of(il, pass_of(il))];
     if (n == 1) {
         ink_conv_add(fo_, past_f(S), fp(blocks_[(size_t) il].f_conv), fc_, r_, nullptr, 1.f, 0, n_embd_, taps_, st_);
-        return;
+    } else {
+        ink_conv(fo_, past_f(S), fp(blocks_[(size_t) il].f_conv), nullptr, fc_, n_embd_, 1, taps_, n, st_,
+                 snap_of(past_f(S)), rec_n_, snap_bits_);
+        axpy(fc_, 1.f, r_, n * n_embd_, true, st_);
     }
-    ink_conv(fo_, past_f(S), fp(blocks_[(size_t) il].f_conv), nullptr, fc_, n_embd_, 1, taps_, n, st_);
-    axpy(fc_, 1.f, r_, n * n_embd_, true, st_);
+    if (ds_loaded_ && il == n_layer_ - 1) ds_commit(n);   // the drafter's features and caches for this call
 }
 
 // The experts' SiTU, on the card.

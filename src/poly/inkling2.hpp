@@ -21,6 +21,7 @@ namespace strata::poly {
 
 class Inkling2 final : public Engine {
 public:
+    ~Inkling2() override;
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
@@ -62,6 +63,9 @@ protected:
     // The per-layer staging slices cost more in lost expert cache than they save on this 8 GB card, so they are
     // off by default: one slice is the base staging buffer. INKLING2_STAGE_SLICES=1 turns them on for a test.
     int stage_layers() const override { return std::getenv("INKLING2_STAGE_SLICES") ? core_end_ - core_start_ : 1; }
+    void load_drafter() override;
+    void draft_step(int32_t token, int i) override;
+    int guess_vocab() const override { return n_unpadded_; }
 
 private:
     static constexpr int kCtrl = 4;     ///< a looped layer's controllers: Q, K, V and the FFN
@@ -113,6 +117,8 @@ private:
     float* past_v(const Slot& s) const { return s.past + (size_t) (taps_ - 1) * n_kv_ * head_dim_; }
     float* past_a(const Slot& s) const { return s.past + (size_t) (taps_ - 1) * 2 * n_kv_ * head_dim_; }
     float* past_f(const Slot& s) const { return past_a(s) + (size_t) (taps_ - 1) * n_embd_; }
+    /// Where a window's first snapshot of the state at `past` goes (snap_at_ at its place in state_), or null.
+    float* snap_of(const float* past) const { return snap_bits_ ? snap_at_ + (past - state_) : nullptr; }
     /// A q4_0 cache row of one side: the nibble bytes and, after them, the scales of a 32-value block.
     size_t quants_row() const { return (size_t) n_kv_ * head_dim_ / 2; }
     size_t scales_row() const { return (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t); }
@@ -123,6 +129,47 @@ private:
     InkStates streams_of(int blocks, size_t at) const;
     void copy_rows(const float* from, float* to, int n) const;
     void control(const float* cur, const float* msg, const Ctrl& c, float* out, int n);
+
+    /// The application number of layer il in pass `pass`, in the order a call runs them (the drafter's taps name
+    /// three of these).
+    int visit_of(int il, int pass) const {
+        const int core = core_end_ - core_start_;
+        return il < core_start_ ? il : il < core_end_ ? core_start_ + pass * core + il - core_start_
+                                                       : il + (n_pass_ - 1) * core;
+    }
+
+    // ---- the DSpark drafter (--draft-model, architecture dflash) ----
+    static constexpr int kDsRing = 16;   ///< positions whose mix-3 context the drafter keeps
+    static constexpr int kDsRows = 8;    ///< a guess block's rows at most
+    struct DsLayer {
+        Dev wq, wk, wv, wo, k_ctx, v_ctx, gate, up, down;
+        Dev attn_norm, ffn_norm, dflare, q_norm, k_norm, k_ctx_norm;
+        bool swa = false;
+        uint8_t *kq = nullptr, *vq = nullptr;   ///< q4_0: width/2 nibble bytes a row
+        uint16_t *ks = nullptr, *vs = nullptr;  ///< and width/32 scales a row
+        long long* tags = nullptr;              ///< a window layer's: the position each cell holds
+        int64_t cap = 0;
+    };
+    void ds_open();
+    void ds_commit(int n);
+    void ds_block(int32_t token, int nb);
+    std::unique_ptr<Shards> ds_file_;
+    std::vector<DsLayer> ds_;
+    Dev ds_wsp_, ds_wh_, ds_wf_, ds_jb_, ds_ob_, ds_mask_, ds_norm_, ds_mnorm_, ds_w1_, ds_hout_;
+    float* ds_alpha_ = nullptr;
+    int ds_block_ = 0, ds_window_ = 0, ds_ff_ = 0, ds_rank_ = 0, ds_visit_[3] = {}, ds_nb_ = 0;
+    float ds_theta_ = 0, ds_eps_ = 0, ds_cap_ = 0;
+    bool ds_loaded_ = false, ds_fold_done_ = false;
+    bool ds_trace_on_ = false;   ///< INKLING2_DS_TRACE=1 (debug): one line a drafter stage, and a launch check
+    void ds_trace(const char* what) const;
+    void ds_check(const char* what) const;
+    float *ds_tap_ = nullptr, *ds_mixbuf_ = nullptr, *ds_k_ = nullptr, *ds_v_ = nullptr, *ds_x_ = nullptr,
+          *ds_y_ = nullptr, *ds_q_ = nullptr, *ds_att_ = nullptr, *ds_g_ = nullptr, *ds_u_ = nullptr,
+          *ds_h_ = nullptr, *ds_base_ = nullptr, *ds_fy_ = nullptr, *ds_fold_b_ = nullptr, *ds_ctxh_ = nullptr,
+          *ds_ctxf_ = nullptr, *ds_in_ = nullptr, *ds_sp_ = nullptr, *ds_state_ = nullptr, *ds_lat_ = nullptr,
+          *ds_ring_ = nullptr, *ds_frc_ = nullptr;
+    int32_t* ds_prev_ = nullptr;
+    float* h_ds_row_ = nullptr;
 
     std::vector<Block> blocks_;   ///< one a layer
     std::vector<Slot> slots_;     ///< one an application of a layer

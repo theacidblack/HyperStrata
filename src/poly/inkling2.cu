@@ -226,6 +226,16 @@ __device__ __forceinline__ void conv_state_at(const float* x, float* state, int 
     }
 }
 
+// The state after the first `rows` tokens, from the state before the call into out, which may be elsewhere.
+__device__ __forceinline__ void conv_state_into(const float* x, const float* state, float* out, int channels, int taps,
+                                                int rows, int c) {
+    const int keep = taps - 1;
+    for (int k = 0; k < keep; ++k) {
+        const int u = rows - keep + k;
+        out[size_t(k) * channels + c] = u >= 0 ? x[size_t(u) * channels + c] : state[size_t(keep + u) * channels + c];
+    }
+}
+
 __global__ void ink_conv_kernel(const float* __restrict__ x, const float* __restrict__ state,
                                 const float* __restrict__ w, const float* __restrict__ dyn, float* __restrict__ out,
                                 int channels, int heads, int taps, int rows, float norm) {
@@ -239,6 +249,17 @@ __global__ void ink_conv_state_kernel(const float* __restrict__ x, float* state,
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     conv_state_at(x, state, channels, taps, rows, c);
+}
+
+// The state after each token of the call that bits names (bit t: after token t), the j-th such state at
+// snap + j * stride.  Before ink_conv_state_kernel, which overwrites the state.
+__global__ void ink_conv_snaps_kernel(const float* x, const float* state, float* snap, size_t stride, unsigned bits,
+                                      int channels, int taps) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    int j = 0;
+    for (unsigned b = bits; b; b &= b - 1, ++j)
+        conv_state_into(x, state, snap + (size_t) j * stride, channels, taps, __ffs(b), c);
 }
 
 __global__ void ink_conv_add_kernel(const float* x, float* state, const float* __restrict__ w,
@@ -1012,6 +1033,146 @@ __global__ void __launch_bounds__(kFlashTokens / 16 * G * 32, 1) ink_flash_v2_ke
 }
 #endif
 
+// ---- the DSpark drafter's kernels ----
+//
+// A q4_0 value of a cache row, read in registers: row = a whole KV row of `width` values, idx the value within it.
+// Same ggml Q4_0 order as q4_lane() (values j and j+16 share byte j), dev's attn_split arithmetic.
+__device__ __forceinline__ float q4_val(const Kvq4& c, long long row, int width, int idx) {
+    const int b = idx >> 5;
+    const uint8_t byte = c.quants[(size_t) row * (size_t) (width / 2) + (size_t) b * 16 + (idx & 15)];
+    const int nib = (idx & 16) ? (byte >> 4) : (byte & 15);
+    return ((float) nib - 8.f) * __half2float(((const __half*) c.scales)[(size_t) row * (size_t) (width / 32) + b]);
+}
+
+constexpr int kDsHead = 128;   // a drafter head's values
+constexpr int kDsKeys = 64;    // keys ds_attend() takes a tile
+
+__global__ void ds_mix_kernel(const float* __restrict__ tap, size_t tap_stride, const float* __restrict__ alpha,
+                              const float* n0, const float* n1, const float* n2, const float* n3, float* out,
+                              float* ring, int ring_rows, long long pos0, int n, int rows, float eps) {
+    __shared__ float part[32];
+    extern __shared__ float v[];
+    const int t = blockIdx.x, j = blockIdx.y;
+    const float* a = alpha + j * 4;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float x = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) x += a[k] * tap[(size_t) k * tap_stride + (size_t) t * n + i];
+        v[i] = x;
+        ss += x * x;
+    }
+    ss = block_sum(ss, part);
+    const float scale = 1.0f / sqrtf(ss / (float) n + eps);
+    const float* w = j == 0 ? n0 : j == 1 ? n1 : j == 2 ? n2 : n3;
+    float* dst = j < 3 ? out + ((size_t) j * rows + t) * n
+                       : ring + (size_t) ((pos0 + t) % ring_rows) * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = v[i] * scale * w[i];
+}
+
+// A row's head: RMS-normed with w, then rotated at its position (NeoX halves, base theta), in place.
+__global__ void ds_rope_kernel(float* x, int heads, const float* __restrict__ w, float eps, float theta,
+                               long long pos0) {
+    __shared__ float part[kDsHead / 32];
+    __shared__ float y[kDsHead];
+    const int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
+    float* row = x + ((size_t) t * heads + h) * kDsHead;
+    const float xi = row[i];
+    const float scale = 1.0f / sqrtf(block_sum(xi * xi, part) / (float) kDsHead + eps);
+    y[i] = xi * scale * w[i];
+    __syncthreads();
+    const long long pos = pos0 + t;
+    const int half = kDsHead / 2, k = i % half;
+    const float freq = powf(theta, -2.0f * (float) k / (float) kDsHead), ang = (float) pos * freq;
+    const float c = cosf(ang), s = sinf(ang);
+    row[i] = i < half ? y[i] * c - y[i + half] * s : y[i - half] * s + y[i] * c;
+}
+
+__global__ void ds_tags_kernel(long long* tags, long long cap, long long pos0, int rows) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < rows) tags[(pos0 + t) % cap] = pos0 + t;
+}
+
+// The block's attention: a query row and head a block, `dim` threads (one value each), the keys in tiles of kDsKeys
+// with an online softmax, each key read straight from the q4_0 caches.
+__global__ void __launch_bounds__(128) ds_attend_kernel(const float* __restrict__ q, Kvq4 keys, Kvq4 vals,
+                                                        const long long* __restrict__ tags, long long cap, long long p0,
+                                                        int nb, int window, int n_head, int n_kv, float scale,
+                                                        float* __restrict__ out) {
+    __shared__ float sc[kDsKeys];
+    __shared__ float red[4];
+    const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    const int per = n_head / n_kv, g = h / per;
+    const int width = n_kv * kDsHead;
+    const long long lo = window > 0 ? max(0LL, p0 - window) : 0LL;
+    const long long hi = p0 + nb;
+    const float* qh = q + ((size_t) t * n_head + h) * kDsHead;
+    float acc = 0.0f, m = -INFINITY, l = 0.0f;
+    for (long long k0 = lo; k0 < hi; k0 += kDsKeys) {
+        const int nt = (int) min((long long) kDsKeys, hi - k0);
+        for (int i = d; i < nt; i += blockDim.x) {
+            const long long pos = k0 + i;
+            const long long row = pos % cap;
+            const bool held = !tags || tags[row] == pos;
+            float x = 0.0f;
+            if (held) {
+                for (int c = 0; c < kDsHead; ++c) x += qh[c] * q4_val(keys, row, width, g * kDsHead + c);
+                x *= scale;
+            }
+            sc[i] = held ? x : -INFINITY;
+        }
+        __syncthreads();
+        float tm = -INFINITY;
+        for (int i = d; i < nt; i += blockDim.x) tm = fmaxf(tm, sc[i]);
+        tm = block_max(tm, red);
+        const float nm = fmaxf(m, tm), corr = m == -INFINITY ? 0.0f : expf(m - nm);
+        m = nm;
+        float tile = 0.0f;
+        for (int i = d; i < nt; i += blockDim.x) {
+            const float w = sc[i] == -INFINITY ? 0.0f : expf(sc[i] - m);
+            sc[i] = w;
+            tile += w;
+        }
+        tile = block_sum(tile, red);   // the tile's every weight reaches every thread
+        l = l * corr + tile;
+        acc *= corr;
+        for (int i = 0; i < nt; ++i)
+            acc += sc[i] * q4_val(vals, (k0 + i) % cap, width, g * kDsHead + d);
+        __syncthreads();
+    }
+    out[((size_t) t * n_head + h) * kDsHead + d] = l > 0.0f ? acc / l : 0.0f;
+}
+
+__global__ void ds_block_in_kernel(float* x, const float* __restrict__ mask, int n, int nb, long long p0,
+                                   const int32_t* __restrict__ token, float* state, int rank, int32_t* prev,
+                                   const float* __restrict__ ring, int ring_rows, float* ctx) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    for (int r = 1; r < nb; ++r) x[(size_t) r * n + i] = mask[i];
+    ctx[i] = ring[(size_t) ((p0 - 1) % ring_rows) * n + i];
+    if (i < rank) state[i] = 0.0f;
+    if (i == 0) *prev = *token;
+}
+
+__global__ void ds_markov_in_kernel(const float* __restrict__ state, const uint16_t* __restrict__ w1,
+                                    const int32_t* __restrict__ prev, float* in, int rank) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rank) return;
+    in[r] = state[r];
+    in[rank + r] = __uint_as_float(uint32_t(w1[(size_t) *prev * rank + r]) << 16);
+}
+
+__global__ void ds_markov_step_kernel(const float* __restrict__ ctx_h, const float* __restrict__ ctx_f,
+                                      const float* __restrict__ bias, const float* __restrict__ sp, float* state,
+                                      float* latent, int rank) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rank) return;
+    const auto raw = [&](int k) { return ctx_h[k] + ctx_f[k] + bias[k] + sp[k]; };
+    const float gate = 1.0f / (1.0f + expf(-raw(r)));
+    state[r] = gate * state[r] + (1.0f - gate) * tanhf(raw(rank + r));
+    latent[r] = tanhf(raw(2 * rank + r));
+}
+
 }  // namespace
 
 // ---- the host side ----
@@ -1050,11 +1211,14 @@ void ink_gate(const float* cur, const float* msg, const float* gain, const float
 }
 
 void ink_conv(const float* x, float* state, const float* w, const float* dyn, float* out, int channels, int heads,
-              int taps, int rows, void* stream) {
+              int taps, int rows, void* stream, float* snap, size_t snap_stride, unsigned snap_bits) {
     if (rows <= 0) return;
     const float norm = 1.0f / sqrtf((dyn ? 2.0f : 1.0f) * (float) taps + 1.0f);
     ink_conv_kernel<<<grid((size_t) rows * channels, 256), 256, 0, cs(stream)>>>(x, state, w, dyn, out, channels,
                                                                                    heads, taps, rows, norm);
+    if (snap && snap_bits)
+        ink_conv_snaps_kernel<<<grid(channels, 256), 256, 0, cs(stream)>>>(x, state, snap, snap_stride, snap_bits,
+                                                                            channels, taps);
     ink_conv_state_kernel<<<grid(channels, 128), 128, 0, cs(stream)>>>(x, state, channels, taps, rows);
 }
 
@@ -1219,6 +1383,51 @@ bool ink_attend_batch(const InkAttn& a, void* stream) {
     (void) a, (void) stream;
     return false;
 #endif
+}
+
+void ds_mix(const float* tap, size_t tap_stride, const float* alpha, const float* const* norm, float* out, float* ring,
+            int ring_rows, int64_t pos0, int n_embd, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    ds_mix_kernel<<<dim3((unsigned) rows, 4), 256, (size_t) n_embd * sizeof(float), cs(stream)>>>(
+        tap, tap_stride, alpha, norm[0], norm[1], norm[2], norm[3], out, ring, ring_rows, (long long) pos0, n_embd,
+        rows, eps);
+}
+
+void ds_rope(float* x, int heads, int rows, const float* w, float eps, float theta, int64_t pos0, void* stream) {
+    if (rows <= 0) return;
+    ds_rope_kernel<<<dim3((unsigned) rows, (unsigned) heads), kDsHead, 0, cs(stream)>>>(x, heads, w, eps, theta,
+                                                                                        (long long) pos0);
+}
+
+void ds_store_rows(const float* x, int width, uint8_t* quants, uint16_t* scales, int64_t pos0, int rows, int64_t cap,
+                   long long* tags, void* stream) {
+    for (int t = 0; t < rows; ++t)
+        store_q4(x + (size_t) t * width, quants, scales, width, (pos0 + t) % cap, 1, stream);
+    if (tags && rows > 0)
+        ds_tags_kernel<<<grid((size_t) rows, 128), 128, 0, cs(stream)>>>(tags, cap, (long long) pos0, rows);
+}
+
+void ds_attend(const float* q, Kvq4 keys, Kvq4 vals, const long long* tags, int64_t cap, int64_t p0, int nb,
+               int window, int n_head, int n_kv, int dim, float scale, float* out, void* stream) {
+    if (nb <= 0) return;
+    if (dim != kDsHead) throw std::invalid_argument("ds_attend: a drafter head is 128 values");
+    ds_attend_kernel<<<dim3((unsigned) nb, (unsigned) n_head), 128, 0, cs(stream)>>>(
+        q, keys, vals, tags, cap, (long long) p0, nb, window, n_head, n_kv, scale, out);
+}
+
+void ds_block_in(float* x, const float* mask, int n, int nb, int64_t p0, const int32_t* token, float* state, int rank,
+                 int32_t* prev, const float* ring, int ring_rows, float* ctx, void* stream) {
+    ds_block_in_kernel<<<grid((size_t) n, 256), 256, 0, cs(stream)>>>(x, mask, n, nb, (long long) p0, token, state,
+                                                                        rank, prev, ring, ring_rows, ctx);
+}
+
+void ds_markov_in(const float* state, const uint16_t* w1, const int32_t* prev, float* in, int rank, void* stream) {
+    ds_markov_in_kernel<<<grid((size_t) rank, 128), 128, 0, cs(stream)>>>(state, w1, prev, in, rank);
+}
+
+void ds_markov_step(const float* ctx_h, const float* ctx_f, const float* bias, const float* sp, float* state,
+                    float* latent, int rank, void* stream) {
+    ds_markov_step_kernel<<<grid((size_t) rank, 128), 128, 0, cs(stream)>>>(ctx_h, ctx_f, bias, sp, state, latent, rank);
 }
 
 }  // namespace strata::poly

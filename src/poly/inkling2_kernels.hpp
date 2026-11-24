@@ -32,9 +32,12 @@ void ink_gate(const float* cur, const float* msg, const float* gain, const float
 /// The causal short convolution with its residual, for `rows` tokens of `channels` values:
 /// out = (x[t] + sum_j x[t - taps + 1 + j] * w[j]) * norm, and each row's `taps - 1` inputs before the next one.
 /// `state` holds the taps - 1 inputs before the first token, oldest first, a row of channels each, and is left
-/// holding the last taps - 1 of this call's.  out is not x.
+/// holding the last taps - 1 of this call's.  out is not x.  With snap, the state after each token t of the call
+/// that snap_bits names (bit t) also goes to snap, the j-th such state at snap + j * snap_stride floats (a window's
+/// snapshots: Engine::snap_at_).
 void ink_conv(const float* x, float* state, const float* w, const float* dyn, float* out, int channels, int heads,
-              int taps, int rows, void* stream);
+              int taps, int rows, void* stream, float* snap = nullptr, size_t snap_stride = 0,
+              unsigned snap_bits = 0);
 
 /// One token's ink_conv() (no dyn, one head) and its state, out written, then the stream acc updated: mode 0
 /// acc = acc + out * a (axpy()), mode 1 keep = acc and then acc = out, mode 2 acc = out.  The same bits.
@@ -97,5 +100,33 @@ bool ink_attend_batch(const InkAttn& a, void* stream);
 
 /// The floats of scratch ink_attend() needs for a token that reads up to `keys` keys.
 size_t ink_attend_floats(int n_head, int n_kv, int dim, int64_t keys);
+
+// ---- the DSpark drafter (Inkling2's guess block) ----
+/// The four features of `rows` rows (tap + k * tap_stride, n values a row) mixed four ways: mix j =
+/// rms(sum_k alpha[j][k] f_k) * norm[j]; mixes 0..2 to out (j * rows + t rows on), mix 3 to the ring row of the
+/// row's position pos0 + t.
+void ds_mix(const float* tap, size_t tap_stride, const float* alpha, const float* const* norm, float* out, float* ring,
+            int ring_rows, int64_t pos0, int n_embd, int rows, float eps, void* stream);
+/// Each head of `dim` values of `rows` rows of x RMS-normed with w and rotated at its row's position (NeoX halves,
+/// base theta), in place.
+void ds_rope(float* x, int heads, int rows, const float* w, float eps, float theta, int64_t pos0, void* stream);
+/// Each of `rows` q4_0 rows of `width` values stored at cell (pos0 + t) % cap, and a window layer's tags there.
+void ds_store_rows(const float* x, int width, uint8_t* quants, uint16_t* scales, int64_t pos0, int rows, int64_t cap,
+                   long long* tags, void* stream);
+/// The block's attention over a q4_0 cache, read in registers: each query row (blockIdx.x) and head (blockIdx.y)
+/// attends the positions [p0 - window, p0 + nb) (all of them with window 0), a cell whose tag holds another
+/// position left out.  Values of a head are `dim` (128) wide; a thread owns one value.
+void ds_attend(const float* q, Kvq4 keys, Kvq4 vals, const long long* tags, int64_t cap, int64_t p0, int nb,
+               int window, int n_head, int n_kv, int dim, float scale, float* out, void* stream);
+/// The block's inputs beside its first row: rows 1 .. nb - 1 of x the mask; the Markov head's state zeros, its
+/// token the anchor, and its context the ring row of the position before the block's.
+void ds_block_in(float* x, const float* mask, int n, int nb, int64_t p0, const int32_t* token, float* state, int rank,
+                 int32_t* prev, const float* ring, int ring_rows, float* ctx, void* stream);
+/// in = [state ; w1's row of the token *prev] (rank values each).
+void ds_markov_in(const float* state, const uint16_t* w1, const int32_t* prev, float* in, int rank, void* stream);
+/// raw = a + b + c + d; gate = sigmoid(raw[0:r]), state = gate * state + (1 - gate) * tanh(raw[r:2r]),
+/// latent = tanh(raw[2r:3r]).
+void ds_markov_step(const float* ctx_h, const float* ctx_f, const float* bias, const float* sp, float* state,
+                    float* latent, int rank, void* stream);
 
 }  // namespace strata::poly

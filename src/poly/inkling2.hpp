@@ -66,6 +66,10 @@ protected:
     void load_drafter() override;
     void draft_step(int32_t token, int i) override;
     int guess_vocab() const override { return n_unpadded_; }
+    /// A picture comes in as rows of this model's width in place of the pad tokens its template writes, and this
+    /// model reads positions one way, so the rows need nothing of their own: they are the tokens' rows, made by the
+    /// encoder.  Nothing of the three feature taps or the drafter touches them.
+    bool sees() const override { return true; }
 
 private:
     static constexpr int kCtrl = 4;     ///< a looped layer's controllers: Q, K, V and the FFN

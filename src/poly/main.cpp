@@ -413,8 +413,9 @@ struct Session {
         // The last token goes in alone, for the logits that come with it.  The tokens before it go in as many at
         // a time as the engine takes.  A stretch of prompt without pictures goes in several calls' worth at once,
         // which the engine reads faster than the calls (read()), and the checkpoints due inside are the engine's
-        // to write.  A stretch with a picture in it goes in eval() calls, a picture whole, up to the checkpoint;
-        // the text before and after that picture is read like a prompt without pictures.
+        // to write.  A stretch with a picture in it is read the same way: read() gives the picture the call whole()
+        // asks for, and the rows beside it the calls eval() would have got, so a picture and its text share one
+        // staged read instead of a slow eval() call each.
         const bool pictures_any = !pictures.at.empty();
         std::vector<std::pair<int64_t, uint8_t*>> due;
         std::vector<Engine::Mark> marks;
@@ -426,8 +427,10 @@ struct Session {
             const bool last = i == n - 1;
             const int64_t most = between ? (int64_t) piece_calls * engine.max_rows() : INT64_MAX;
             // How far the text from i runs: to the next picture's first row, or to the last token, which goes in
-            // alone.  read() takes no row of a picture, so only a run of text can go through it.  A run shorter
-            // than a call keeps to eval(): its pieces are the calls it would take anyway.
+            // alone.  A run of text of a call or more keeps to the text, as it always has.  Anything else - a
+            // picture's row, or a run of text shorter than a call beside a picture - is read too: read() gives a
+            // picture its own call where whole() asks for one, and the rows beside it the calls eval() would
+            // have got.
             int64_t picture_at = n;
             bool in_picture = false;
             for (const auto& im : pictures.at) {
@@ -436,14 +439,27 @@ struct Session {
             }
             const int64_t text_run = in_picture ? 0 : std::min<int64_t>(picture_at, n - 1) - i;
             const bool text = !pictures_any || text_run >= engine.max_rows();
-            const int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
-                                                    text ? engine.max_read() : engine.max_rows(), most});
-            const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+            int64_t m;
+            if (last) {
+                m = 1;
+            } else if (text) {
+                m = std::min<int64_t>({text_run, engine.max_read(), most});
+            } else {
+                // A run with a picture in it: up to the next checkpoint or one read's worth, as whole() lets it
+                // go.  m ends at the checkpoint, so no mark falls inside the read and the picture path takes its
+                // checkpoints where it did before, at the starts of runs.
+                const int64_t room = std::min<int64_t>({n - 1 - i, engine.max_read(), most});
+                m = engine.whole(i, kept.until_checkpoint(i, room));
+            }
             kept.before(i, last);
-            if (text && !last) {
-                kept.inside(i, m, due);
-                marks.clear();
-                for (const auto& d : due) marks.push_back({(int) d.first, d.second});
+            if (!last) {
+                if (text) {
+                    kept.inside(i, m, due);
+                    marks.clear();
+                    for (const auto& d : due) marks.push_back({(int) d.first, d.second});
+                } else {
+                    marks.clear();
+                }
                 // A long prompt is one read.  Between its layers the read says how far it is, and a request that
                 // was stopped gives it up there: the conversation is then at its last checkpoint.
                 const std::function<bool(int, int)> turn = [&](int done, int of) {
@@ -460,8 +476,8 @@ struct Session {
                     break;
                 }
             } else {
-                if (last) engine.end_read();   // the last token, as the answer's, with the whole expert cache
-                engine.eval(ids.data() + i, (int) m, last);
+                engine.end_read();   // the last token, as the answer's, with the whole expert cache
+                engine.eval(ids.data() + i, 1, true);
             }
             kept.read(ids.data() + i, m);
             i += m;
@@ -505,6 +521,9 @@ struct Session {
             return false;
         };
         if (max_new > 0) {
+            // STRATA_ROUND_PROF=1: a line a round, with what the block's guesses took and what the round took.  A
+            // test instrument, off unless asked for: the loop reads a bool once and prints nothing.
+            static const bool round_prof = std::getenv("STRATA_ROUND_PROF") != nullptr;
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             const int block_window = engine.guesses_at_once() ? most : kBlockWindow;
             int32_t t = pick(engine.logits());   // picked, and not shown yet
@@ -526,13 +545,16 @@ struct Session {
                     return guesses.end(in, n, ms_since(round), engine.took_record());
                 };
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
+                double ask_ms = 0.0;   // what the block's guesses took, for STRATA_ROUND_PROF
                 if (ask) {
                     int n_d = 0;
                     for (int32_t from = t; n_d < std::min(most, block_window) - 1 && guesses.wants(n_d); from = d[n_d++]) {
                         float p = 0.f;
                         const Clock::time_point asked_at = Clock::now();
                         d[n_d] = engine.draft(from, n_d, &p);
-                        if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
+                        const double one_ask = ms_since(asked_at);
+                        ask_ms += one_ask;
+                        if (!guesses.takes(n_d, p, one_ask)) break;
                     }
                     use = policy.choose(1 + n_d, k, match);
                 }
@@ -540,7 +562,9 @@ struct Session {
                     engine.eval(&t, 1, true);
                     kept.read(&t, 1);
                     t = pick(engine.logits());
-                    policy.observe(false, 1, 0, 0, count(1, 1));
+                    const double round_ms = count(1, 1);
+                    policy.observe(false, 1, 0, 0, round_ms);
+                    if (round_prof) std::fprintf(stderr, "round: t=1 wrote=1 ask=%.2f ms=%.2f\n", ask_ms, round_ms);
                     continue;
                 }
                 w[0] = t;
@@ -556,7 +580,10 @@ struct Session {
                 kept.read(w, right + 1);
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
-                policy.observe(use.lookup, use.t, right, match, count(use.t, right + 1));
+                const double round_ms = count(use.t, right + 1);
+                policy.observe(use.lookup, use.t, right, match, round_ms);
+                if (round_prof)
+                    std::fprintf(stderr, "round: t=%d wrote=%d ask=%.2f ms=%.2f\n", use.t, right + 1, ask_ms, round_ms);
                 if (!more) break;
             }
         }

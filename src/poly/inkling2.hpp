@@ -65,7 +65,15 @@ protected:
     int stage_layers() const override { return std::getenv("INKLING2_STAGE_SLICES") ? core_end_ - core_start_ : 1; }
     void load_drafter() override;
     void draft_step(int32_t token, int i) override;
+    /// The drafter's block gives the anchor and its mask rows in one pass (ds_block()), so every guess of a window
+    /// is there after the first: asking for one more costs its Markov step and its head, and the window may hold
+    /// the block's rows, not three.
+    bool guesses_at_once() const override { return ds_loaded_ || Engine::guesses_at_once(); }
     int guess_vocab() const override { return n_unpadded_; }
+    /// A picture comes in as rows of this model's width in place of the pad tokens its template writes, and this
+    /// model reads positions one way, so the rows need nothing of their own: they are the tokens' rows, made by the
+    /// encoder.  Nothing of the three feature taps or the drafter touches them.
+    bool sees() const override { return true; }
 
 private:
     static constexpr int kCtrl = 4;     ///< a looped layer's controllers: Q, K, V and the FFN
@@ -147,7 +155,7 @@ private:
         bool swa = false;
         uint8_t *kq = nullptr, *vq = nullptr;   ///< q4_0: width/2 nibble bytes a row
         uint16_t *ks = nullptr, *vs = nullptr;  ///< and width/32 scales a row
-        long long* tags = nullptr;              ///< a window layer's: the position each cell holds
+        long long* tags = nullptr;              ///< a wrapping layer's (a window, or the capped full one): the position each cell holds
         int64_t cap = 0;
     };
     void ds_open();
@@ -158,6 +166,10 @@ private:
     Dev ds_wsp_, ds_wh_, ds_wf_, ds_jb_, ds_ob_, ds_mask_, ds_norm_, ds_mnorm_, ds_w1_, ds_hout_;
     float* ds_alpha_ = nullptr;
     int ds_block_ = 0, ds_window_ = 0, ds_ff_ = 0, ds_rank_ = 0, ds_visit_[3] = {}, ds_nb_ = 0;
+    /// The non-windowed layer's ring, in positions: STRATA_DS_CAP at load (default 8192), read by load_drafter()
+    /// and ds_block().  The ring holds this many positions and a block, its tags tell a wrapped cell's row from the
+    /// position it now holds, and its attention reads at most the ring.  At or past the context it is the old path.
+    int ds_ring_cap_ = 8192;
     float ds_theta_ = 0, ds_eps_ = 0, ds_cap_ = 0;
     bool ds_loaded_ = false, ds_fold_done_ = false;
     bool ds_trace_on_ = false;   ///< INKLING2_DS_TRACE=1 (debug): one line a drafter stage, and a launch check

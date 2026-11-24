@@ -5489,17 +5489,24 @@ void Engine::layer(int il, int n) {
 bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                   const std::function<bool(int, int)>* turn) {
     if (n < 1 || n > read_rows_) throw std::logic_error("read takes 1 to max_read() tokens");
-    for (const Image& im : images_)
-        if (im.at < pos_ + n && im.at + im.n > pos_)
-            throw std::logic_error("read takes no rows of a picture: eval() does, a picture a call");
     for (int k = 0; k < n_marks; ++k)
         if (marks[k].at <= (k ? marks[k - 1].at : 0) || marks[k].at >= n)
             throw std::logic_error("read: the marks rise, above 0 and below the tokens read");
 
-    // the calls: up to max_rows() tokens each, and none across a mark
+    // the calls: up to max_rows() tokens each, none across a mark, and each where whole() asks a picture's rows
+    // to be.  A family whose picture sees its own rows takes a picture in a call of its own, and a call then lies
+    // inside one picture or holds no row of one; without that, whole() is the identity and the calls are the
+    // max_rows() ones eval() would get.  input() gives a picture's row from the picture, its token id being below
+    // zero, so a call may carry one wherever whole() allows it.
     calls_.clear();
     for (int at = 0, k = 0; at < n;) {
-        const int m = std::min(rows_, (k < n_marks ? marks[k].at : n) - at);
+        const int stop = k < n_marks ? marks[k].at : n;
+        const int want = std::min(rows_, stop - at);
+        const int m = (int) whole(pos_ + at, want);
+        if (m > rows_)
+            throw std::runtime_error("a picture of " + std::to_string(m) + " rows is more than a prompt batch (" +
+                                     std::to_string(rows_) + "): raise --prompt-batch or lower the picture's tokens");
+        if (m > want) throw std::logic_error("read: a mark inside a row the model needs whole");
         const bool ends = k < n_marks && at + m == marks[k].at;
         calls_.push_back({at, m, ends ? k : -1});
         at += m;

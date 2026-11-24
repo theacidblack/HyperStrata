@@ -6,6 +6,7 @@
 #include "inkling2.hpp"
 
 #include "runtime.hpp"
+#include "ggml.h"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 namespace strata::poly {
 namespace {
@@ -407,6 +409,24 @@ void Inkling2::ds_open() {
 void Inkling2::load_drafter() {
     if (!ds_file_ || ds_loaded_) return;
     const Shards& f = *ds_file_;
+    // STRATA_DS_Q4=1 requantizes the block's matrices from the file's Q8_0 to Q4_0 at load, a little over half the
+    // bytes, and the freed VRAM becomes routed experts.  It is NOT the default: measured on this rig at a 4.2k
+    // context, the drafter's guesses fell from 72% accepted (31 of 43) to 23% (5 of 22), so the VRAM is dearer than
+    // the guesses it costs.  The switch stays for an experiment; the default copies the file's bytes as before.
+    const char* q4_env = std::getenv("STRATA_DS_Q4");
+    const bool to_q4 = q4_env && std::strtol(q4_env, nullptr, 10) == 1;
+    // STRATA_DS_CAP: the non-windowed layer's ring, in positions.  Unset, or not a positive integer: 8192, which the
+    // loader sizes a block more.  At or past the context the layer keeps today's ring and its whole-context attention,
+    // so that value is the control arm.  Beyond the context buys nothing and would only cost VRAM.
+    ds_ring_cap_ = 8192;
+    if (const char* e = std::getenv("STRATA_DS_CAP")) {
+        char* end = nullptr;
+        const long long v = std::strtoll(e, &end, 10);
+        if (end && end != e && *end == '\0' && v > 0)
+            ds_ring_cap_ = (int) std::min<long long>(v, opt_.max_context);
+    }
+    // the requantize's workers: one pool for every matrix, the engine's own are started later than this
+    Workers pool(std::max(1u, std::thread::hardware_concurrency() / 2));
     const auto find = [&](const std::string& name, uint64_t n_in, uint64_t n_out) -> const TensorInfo* {
         const TensorInfo* t = f.find(name);
         const bool ok = t && !t->shape.empty() && t->shape[0] == n_in && t->elements() == n_in * n_out &&
@@ -423,7 +443,35 @@ void Inkling2::load_drafter() {
     };
     const auto mat = [&](const std::string& name, uint64_t n_in, uint64_t n_out) {
         const TensorInfo* t = find(name, n_in, n_out);
-        return Dev{to_dev(t), t->type, (int) n_in, (int) n_out};
+        if (!to_q4 || t->type != 8u)   // 8u is ggml's Q8_0; every other type goes as the file has it
+            return Dev{to_dev(t), t->type, (int) n_in, (int) n_out};
+        // Q8_0 to Q4_0: the file's rows to floats and back to the type, a few thousand rows at a time, as
+        // upload() does for a guess matrix.  Q4_0 holds a multiple of 32 values a row and these are 2304, 3072 and
+        // 9216 wide, but a file of another shape must say why rather than read blocks that are not there.
+        if ((int64_t) n_in % ggml_blck_size(GGML_TYPE_Q4_0))
+            throw std::runtime_error(opt_.draft_model + ": " + name + " is " + shape_of(*t) +
+                                     ", a width Q4_0 cannot hold (it needs a multiple of 32)");
+        const size_t bytes = f.payload(*t);
+        const size_t in_row = bytes / (size_t) n_out;   // Q8_0's row
+        const size_t row = ggml_row_size(GGML_TYPE_Q4_0, (int64_t) n_in), out = row * (size_t) n_out;
+        const ggml_to_float_t to_float = ggml_get_type_traits((ggml_type) t->type)->to_float;
+        if (!to_float) throw std::runtime_error(opt_.draft_model + ": " + name + " is a type this engine cannot read");
+        const uint8_t* src = f.data(*t);
+        const size_t batch = 4096;
+        std::vector<uint8_t> q(out);
+        std::vector<float> fl(std::min(batch, (size_t) n_out) * (size_t) n_in);
+        for (size_t r0 = 0; r0 < (size_t) n_out; r0 += batch) {
+            const size_t m = std::min(batch, (size_t) n_out - r0);
+            pool.run((int) ((m + 255) / 256), [&](int k) {
+                const size_t a = (size_t) k * 256, b = std::min(m, a + 256);
+                to_float(src + (r0 + a) * in_row, fl.data() + a * n_in, (int64_t) ((b - a) * n_in));
+                ggml_quantize_chunk(GGML_TYPE_Q4_0, fl.data() + a * n_in, q.data() + (r0 + a) * row, 0,
+                                    (int64_t) (b - a), (int64_t) n_in, nullptr);
+            });
+        }
+        void* d = dmalloc(out, "the drafter");
+        ck(cudaMemcpy(d, q.data(), out, cudaMemcpyHostToDevice), "the drafter");
+        return Dev{d, 2u, (int) n_in, (int) n_out};   // 2u is ggml's Q4_0, what lin() picks its q4_0 kernel by
     };
     const auto f32 = [&](const std::string& name, uint64_t n) {
         const TensorInfo* t = find(name, n, 1);
@@ -450,16 +498,31 @@ void Inkling2::load_drafter() {
         L.q_norm = f32(b + "attn_q_norm.weight", (uint64_t) head_dim_);
         L.k_norm = f32(b + "attn_k_norm.weight", (uint64_t) head_dim_);
         L.k_ctx_norm = f32(b + "attn_k_ctx_norm.weight", (uint64_t) head_dim_);
-        // a window layer's ring holds its window and a block; a full layer every position
-        L.cap = L.swa ? (int64_t) ds_window_ + 64 : (int64_t) opt_.max_context + 64;
+        // a window layer's ring holds its window and a block; the full layer every position, unless a cap was asked
+        // for: then it holds that many positions and a block, a ring that wraps at a long context.  Its attention
+        // reads it with tags, so a cell a later position has overwritten is not scored at an earlier one.
+        const bool capped = !L.swa && ds_ring_cap_ < opt_.max_context;
+        L.cap = L.swa ? (int64_t) ds_window_ + 64
+                      : capped ? (int64_t) ds_ring_cap_ + 64 : (int64_t) opt_.max_context + 64;
         L.kq = (uint8_t*) dmalloc((size_t) L.cap * (kv / 2), "the drafter's caches");
         L.ks = (uint16_t*) dmalloc((size_t) L.cap * (kv / 32) * sizeof(uint16_t), "the drafter's caches");
         L.vq = (uint8_t*) dmalloc((size_t) L.cap * (kv / 2), "the drafter's caches");
         L.vs = (uint16_t*) dmalloc((size_t) L.cap * (kv / 32) * sizeof(uint16_t), "the drafter's caches");
-        if (L.swa) {   // a conversation taken up again from an earlier place finds later positions in the ring
+        if (L.swa || capped) {   // a ring's tags: a conversation taken up again from an earlier place finds later
+                                 // positions in the ring, and 0xff marks every cell it has not written yet
             L.tags = (long long*) dmalloc((size_t) L.cap * sizeof(long long), "the drafter's caches");
             ck(cudaMemset(L.tags, 0xff, (size_t) L.cap * sizeof(long long)), "the drafter's caches");
         }
+    }
+    {   // the drafter's caches are q4_0 too, as the target's are: a row's nibbles and its fp16 scales
+        size_t row = 0, total = 0;
+        const size_t kv_row = (size_t) n_kv_ * head_dim_ / 2 + (size_t) n_kv_ * head_dim_ / 32 * sizeof(uint16_t);
+        for (const DsLayer& L : ds_) {
+            row += 2 * kv_row;   // K and V
+            total += 2 * kv_row * (size_t) L.cap;
+        }
+        std::fprintf(stderr, "strata-poly: the drafter's q4_0 KV cache: %zu bytes a row a layer, %zu MiB at most\n",
+                     row, total >> 20);
     }
     {   // each mix's weights over the four features, a softmax (in double) of the file's
         const TensorInfo* t = find("dspark_fuse.weight", 4, 4);
@@ -567,6 +630,9 @@ void Inkling2::ds_block(int32_t token, int nb) {
                 kDsRing, ds_frc_, st_);
     ds_check("block_in");
     const float scale = 1.f / std::sqrt((float) head_dim_);
+    // The capped full layer reads its ring, so its attention stops at the row its tags could still hold; when the
+    // ring is the whole context the window is 0, as it always was, and ds_attend() reads every position.
+    const int full_win = ds_ring_cap_ < opt_.max_context ? ds_ring_cap_ : 0;
     for (DsLayer& L : ds_) {
         ds_trace("block layer");
         rms_norm(ds_x_, fp(L.attn_norm), ds_y_, n_embd_, nb, ds_eps_, st_);
@@ -581,7 +647,7 @@ void Inkling2::ds_block(int32_t token, int nb) {
         ds_check("store");
         ds_trace("block attend");
         ds_attend(ds_q_, Kvq4{L.kq, L.ks}, Kvq4{L.vq, L.vs}, L.tags, L.cap, pos_, nb,
-                  L.swa ? ds_window_ : 0, n_head_, n_kv_, head_dim_, scale, ds_att_, st_);
+                  L.swa ? ds_window_ : full_win, n_head_, n_kv_, head_dim_, scale, ds_att_, st_);
         ds_check("attend");
         lin(L.wo, ds_att_, ds_y_, nb);
         axpy(ds_y_, 1.f, ds_x_, (int) (nb * E), true, st_);
@@ -608,12 +674,17 @@ void Inkling2::ds_block(int32_t token, int nb) {
 void Inkling2::draft_step(int32_t token, int i) {
     if (!ds_loaded_) throw std::logic_error("inkling2: no drafter");
     if (ds_trace_on_) std::fprintf(stderr, "inkling2 ds: draft_step token=%d i=%d pos=%lld\n", token, i, (long long) pos_);
+    // STRATA_ROUND_PROF=1: a guess's time by the block, the Markov fold and the output matrix.  Off unless asked for.
+    static const bool prof = std::getenv("STRATA_ROUND_PROF") != nullptr;
+    const Clock::time_point t_all = Clock::now();
     const int nb = (int) std::min<int64_t>({(int64_t) ds_block_, (int64_t) opt_.window, opt_.max_context - pos_});
     if (nb < 2 || pos_ < 1) throw std::logic_error("draft: the drafter has no block to guess");
     if (i == 0) {
         ds_block(token, nb);
         ds_nb_ = nb - 1;
     }
+    if (prof) ck(cudaStreamSynchronize(cs(st_)), "the drafter");   // the block's true time, not its launches'
+    const double block_ms = ms_since(t_all);
     if (i < 0 || i >= ds_nb_) throw std::logic_error("draft: the block's rows are done");
     if (!ds_fold_done_) {   // output . hidden_out's bias, once: the fold's constant part
         ds_trace("fold bias");
@@ -637,6 +708,10 @@ void Inkling2::draft_step(int32_t token, int i) {
     // outside the unpadded vocabulary is -inf so that the pick cannot read it.
     ink_softcap(logits_, n_unpadded_, n_vocab_, 1, ds_cap_ > 0.f ? ds_cap_ : INFINITY, st_);
     ds_check("scores");
+    if (prof) {
+        ck(cudaStreamSynchronize(cs(st_)), "the drafter");   // the head's true time too
+        std::fprintf(stderr, "ds: i=%d block=%.2f head=%.2f\n", i, block_ms, ms_since(t_all) - block_ms);
+    }
 }
 
 // The first `blocks` residual streams and the current one, from float `at` of each.

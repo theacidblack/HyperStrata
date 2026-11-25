@@ -287,6 +287,12 @@ function Start-CmakeTask([string]$source, [string]$title) {
     $conf += @("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
                "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF",
                "-DCMAKE_CUDA_ARCHITECTURES=$($b.Arch)")
+    # A source tree kept beside the lab means a clean build never downloads the
+    # pinned llama.cpp again.
+    $srcCache = Join-Path $LabHome "src\llama.cpp"
+    if (Test-Path (Join-Path $srcCache "ggml\CMakeLists.txt")) {
+        $conf += "-DFETCHCONTENT_SOURCE_DIR_STRATA_LLAMACPP=$srcCache"
+    }
     $lines += "echo [stage] configure engine"
     $lines += (Join-Args $conf)
     $lines += "if errorlevel 1 exit /b 1"
@@ -313,6 +319,10 @@ function Start-CmakeTask([string]$source, [string]$title) {
         $lines += ":endbuild"
     }
     $lines += "echo [stage] install engine"
+    $depSrc = Join-Path $ba.Dir "_deps\strata_llamacpp-src"
+    if ($srcCache -and $depSrc) {
+        $lines += ('if not exist "' + $srcCache + '\ggml\CMakeLists.txt" if exist "' + $depSrc + '\ggml\CMakeLists.txt" xcopy /E /I /Q /Y "' + $depSrc + '" "' + $srcCache + '" >nul')
+    }
     $lines += "exit /b 0"
     $bat = Join-Path $env:TEMP ("hyper-lab-build-" + $PID + ".bat")
     Set-Content -Path $bat -Value $lines -Encoding ASCII

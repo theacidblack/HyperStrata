@@ -1448,10 +1448,14 @@ if(STRATA_NATIVE_EXPERTS)
     add_subdirectory(${STRATA_GGML_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
   else()
     include(FetchContent)
+    # Source tarball at the pinned commit, not a git clone: 36 MB instead of
+    # 1.0 GB of history, and it needs no git at all. The archive is cached by
+    # CMake per build folder; set FETCHCONTENT_SOURCE_DIR_STRATA_LLAMACPP to an
+    # unpacked tree to skip the download on every clean build.
     FetchContent_Declare(strata_llamacpp
-      GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git
-      GIT_TAG 3cf03257f219afbe7334045ff7c6a06ac68c627d
-      GIT_SHALLOW FALSE)
+      URL https://github.com/ggml-org/llama.cpp/archive/3cf03257f219afbe7334045ff7c6a06ac68c627d.tar.gz
+      URL_HASH SHA256=c076d7534afa0e5d0ec2a0d425b11e791c16f3de0d727221aea071cef156a280
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
     FetchContent_GetProperties(strata_llamacpp)
     if(NOT strata_llamacpp_POPULATED)
       FetchContent_Populate(strata_llamacpp)

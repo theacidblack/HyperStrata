@@ -21,6 +21,18 @@ $LegacyEngine = Join-Path $Root "build-poly\Release\hyper.exe"
 if (-not (Test-Path $Engine) -and (Test-Path $LegacyEngine)) { $Engine = $LegacyEngine }
 $VisionExe   = Join-Path $Root "build\strata-vision.exe"
 
+# truecolor in this console: turn on VT processing (Windows Terminal has it; conhost needs it asked for)
+try {
+    Add-Type -Namespace Lab32 -Name Con -MemberDefinition @"
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr h, out uint m);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr h, uint m);
+"@ -ErrorAction Stop
+    $h = [Lab32.Con]::GetStdHandle(-11)
+    $m = [uint32]0
+    if ([Lab32.Con]::GetConsoleMode($h, [ref]$m)) { [void][Lab32.Con]::SetConsoleMode($h, $m -bor 0x4) }
+} catch { }
+
 function Write-Bar($text) {
     Write-Host ""
     Write-Host ("=" * 78) -ForegroundColor DarkCyan
@@ -459,29 +471,10 @@ function Show-ModelForm($cat, $index) {
     }
 }
 
-function Show-Experts {
-    Clear-Host
-    Write-Bar "Experts heat map"
-    $cat = Get-Catalog
-    $fams = @()
-    foreach ($m in $cat.models) {
-        $f = Join-Path $Packs ($m.family + "\expert-profile.txt")
-        if ((Test-Path $f) -and ($fams -notcontains $m.family)) { $fams += $m.family }
-    }
-    if ($fams.Count -eq 0) {
-        Write-Host "  no expert profile yet. Run a model once; the engine writes it when it exits." -ForegroundColor Yellow
-        Pause-Any; return
-    }
-    Write-Host "  profile:"
-    $i = 0
-    foreach ($f in $fams) { $i++; Write-Host ("  [" + $i + "] " + $f) }
-    $sel = Read-Host "  number"
-    $n = 1
-    [void][int]::TryParse($sel, [ref]$n)
-    if ($n -lt 1 -or $n -gt $fams.Count) { return }
-    $file = Join-Path $Packs ($fams[$n - 1] + "\expert-profile.txt")
+function Get-Heat($file) {
     $counts = @{}
-    $maxLayer = -1
+    $layers = 0
+    $experts = 0
     $total = [long]0
     foreach ($line in Get-Content $file) {
         $p = $line -split '\s+'
@@ -489,67 +482,116 @@ function Show-Experts {
         $l = [int]$p[0]; $e = [int]$p[1]; $c = [long]$p[2]
         if (-not $counts.ContainsKey($l)) { $counts[$l] = @{} }
         $counts[$l][$e] = $c
-        if ($l -gt $maxLayer) { $maxLayer = $l }
+        if ($l + 1 -gt $layers) { $layers = $l + 1 }
+        if ($e + 1 -gt $experts) { $experts = $e + 1 }
         $total += $c
     }
-    $ramp = " .:-=+*#%@"
-    $bins = 24
-    $binMax = [long]1
-    foreach ($l in $counts.Keys) {
-        $b = 0
-        while ($b -lt $bins) {
-            $sum = [long]0
-            foreach ($e in $counts[$l].Keys) { if ([math]::Floor($e * $bins / 256) -eq $b) { $sum += $counts[$l][$e] } }
-            if ($sum -gt $binMax) { $binMax = $sum }
-            $b++
-        }
-    }
-    Write-Host ""
-    Write-Host ("  " + $file) -ForegroundColor DarkGray
-    Write-Host ("  " + $maxLayer + " layers, " + $total + " expert uses, cumulative; rewritten every 10 s while a model serves")
-    Write-Host ""
-    $l = 0
-    while ($l -le $maxLayer) {
-        $row = ""
-        $b = 0
-        while ($b -lt $bins) {
-            $sum = [long]0
-            if ($counts.ContainsKey($l)) { foreach ($e in $counts[$l].Keys) { if ([math]::Floor($e * $bins / 256) -eq $b) { $sum += $counts[$l][$e] } } }
-            $i2 = [int][math]::Floor(($sum / [double]$binMax) * ($ramp.Length - 1))
-            $row += $ramp[$i2]
-            $b++
-        }
-        Write-Host ("  L" + $l.ToString("00") + " |" + $row + "|")
-        $l++
-    }
-    Write-Host ""
-    Write-Host "  darker = more use. Each column is 1/24 of the experts in a layer." -ForegroundColor DarkGray
-    $top = @()
-    foreach ($l in $counts.Keys) { foreach ($e in $counts[$l].Keys) { $top += [pscustomobject]@{ L = $l; E = $e; C = $counts[$l][$e] } } }
-    $top | Sort-Object C -Descending | Select-Object -First 6 | ForEach-Object {
-        Write-Host ("  layer " + $_.L + " expert " + $_.E + "  " + $_.C + " uses")
-    }
+    return @{ Counts = $counts; Layers = $layers; Experts = $experts; Total = $total }
+}
+
+function Get-HeatColor($v) {
+    $p = [math]::Min(1.0, [math]::Max(0.0, $v))
+    if ($p -le 0.35) { $r = [int](180 * ($p / 0.35)); $g = [int](90 * ($p / 0.35)); $b = [int](10 * ($p / 0.35)) }
+    elseif ($p -le 0.7) { $q = ($p - 0.35) / 0.35; $r = [int](180 + 60 * $q); $g = [int](90 + 110 * $q); $b = [int](10 + 20 * $q) }
+    else { $q = ($p - 0.7) / 0.3; $r = [int](240 + 15 * $q); $g = [int](200 + 55 * $q); $b = [int](30 + 150 * $q) }
+    return "$r;$g;$b"
+}
+
+function Get-LiveLine {
     try {
-        $mt = Invoke-RestMethod -Uri "http://127.0.0.1:8080/metrics" -TimeoutSec 2
-        if ($mt.live) {
-            $line = "  live: " + $mt.live.state
-            if ($mt.live.tok_s) { $line += "   decode " + $mt.live.tok_s + " tok/s" }
-            if ($mt.live.prefill_tok_s_mean) { $line += "   prefill " + $mt.live.prefill_tok_s_mean + " tok/s" }
-            if ($mt.live.prompt_read) { $line += "   read " + $mt.live.prompt_read + "/" + $mt.live.prompt_total }
-            Write-Host $line -ForegroundColor Cyan
-        }
+        $mt = Invoke-RestMethod -Uri "http://127.0.0.1:8080/metrics" -TimeoutSec 1
+        $line = "  " + $mt.live.state
+        if ($mt.live.tok_s) { $line += "   decode " + $mt.live.tok_s + " tok/s (avg " + $mt.live.tok_s_mean + ")" }
+        if ($mt.live.prefill_tok_s_mean) { $line += "   prefill " + $mt.live.prefill_tok_s_mean + " tok/s" }
+        if ($mt.live.prompt_read) { $line += "   read " + $mt.live.prompt_read + "/" + $mt.live.prompt_total }
+        if ($mt.engine -and $mt.engine.context) { $line += "   ctx " + $mt.engine.context }
         if ($mt.requests -and @($mt.requests).Count -gt 0) {
             $r0 = @($mt.requests)[0]
-            if ($null -ne $r0.hit_rate) {
-                Write-Host ("  last request: " + [math]::Round(100 * $r0.hit_rate, 1) + "% of experts from the card, drafts " + $r0.drafts_accepted + "/" + $r0.drafts_offered) -ForegroundColor Cyan
-            }
+            if ($null -ne $r0.hit_rate) { $line += "   cache " + [math]::Round(100 * $r0.hit_rate, 1) + "%" }
         }
-    } catch { }
-    Write-Host ""
-    Write-Host "  Per-expert live counters need an engine flag; this map is the profile the engine keeps." -ForegroundColor DarkGray
-    Write-Host "  [R] refresh   any other key   back" -ForegroundColor Yellow
-    $k2 = [Console]::ReadKey($true)
-    if ($k2.Key -eq "R") { return Show-Experts }
+        return $line
+    } catch { return "  no server on 8080" }
+}
+
+function Show-Experts {
+    Clear-Host
+    $cat = Get-Catalog
+    $fams = @()
+    foreach ($m in $cat.models) {
+        $f = Join-Path $Packs ($m.family + "\expert-profile.txt")
+        if ((Test-Path $f) -and ($fams -notcontains $m.family)) { $fams += $m.family }
+    }
+    if ($fams.Count -eq 0) {
+        Write-Bar "Experts"
+        Write-Host "  no expert profile yet." -ForegroundColor Yellow
+        Write-Host ("  the engine writes it in " + (Join-Path $Packs "<family>\expert-profile.txt")) -ForegroundColor DarkGray
+        Pause-Any; return
+    }
+    $fam = $fams[0]
+    if ($fams.Count -gt 1) {
+        Clear-Host; Write-Bar "Experts"
+        $i = 0; foreach ($f in $fams) { $i++; Write-Host ("  [" + $i + "] " + $f) }
+        $sel = Read-Host "  number"
+        $n = 1; [void][int]::TryParse($sel, [ref]$n)
+        if ($n -ge 1 -and $n -le $fams.Count) { $fam = $fams[$n - 1] } else { return }
+    }
+    $file = Join-Path $Packs ($fam + "\expert-profile.txt")
+    $esc = [char]27
+    $selL = 0; $selE = 0; $pan = 0
+    while ($true) {
+        $heat = Get-Heat $file
+        $max = [long]1
+        foreach ($l in $heat.Counts.Keys) { foreach ($e in $heat.Counts[$l].Keys) { if ($heat.Counts[$l][$e] -gt $max) { $max = $heat.Counts[$l][$e] } } }
+        try { $cols = [Console]::WindowWidth - 7 } catch { $cols = 150 }
+        $cols = [math]::Max(30, [math]::Min($heat.Experts, $cols))
+        $panMax = [math]::Max(0, $heat.Experts - $cols)
+        if ($selE -lt $pan) { $pan = $selE }
+        if ($selE -ge $pan + $cols) { $pan = $selE - $cols + 1 }
+        if ($pan -gt $panMax) { $pan = $panMax }
+        Clear-Host
+        Write-Bar ("Experts   " + $fam)
+        Write-Host ("  " + $heat.Layers + " layers x " + $heat.Experts + " experts, " + $heat.Total + " uses.  cols " + ($pan + 1) + "-" + ($pan + $cols)) -ForegroundColor DarkGray
+        Write-Host (Get-LiveLine) -ForegroundColor Cyan
+        $row = ""
+        $l = 0
+        while ($l -lt $heat.Layers) {
+            $line = "  L" + $l.ToString("00") + " "
+            $e = $pan
+            while ($e -lt $pan + $cols) {
+                $c = 0
+                if ($heat.Counts.ContainsKey($l) -and $heat.Counts[$l].ContainsKey($e)) { $c = $heat.Counts[$l][$e] }
+                $v = [double]$c / [double]$max
+                $col = Get-HeatColor $v
+                if ($l -eq $selL -and $e -eq $selE) {
+                    $line += $esc + "[48;2;220;220;220m" + $esc + "[38;2;0;0;0m#"
+                } elseif ($c -eq 0) {
+                    $line += $esc + "[38;2;22;22;22m."
+                } else {
+                    $line += $esc + "[38;2;" + $col + "m#"
+                }
+                $e++
+            }
+            $line += $esc + "[0m"
+            Write-Host $line
+            $l++
+        }
+        $sc = 0
+        if ($heat.Counts.ContainsKey($selL) -and $heat.Counts[$selL].ContainsKey($selE)) { $sc = $heat.Counts[$selL][$selE] }
+        $pct = [math]::Round(100.0 * $sc / [math]::Max(1, $max), 1)
+        Write-Host ""
+        Write-Host ("  L" + $selL + " E" + $selE + "   " + $sc + " uses   " + $pct + "% of peak") -ForegroundColor Yellow
+        Write-Host "  arrows move   [A]/[D] pan   [R] reload   [Esc] back" -ForegroundColor DarkGray
+        $k = [Console]::ReadKey($true)
+        switch ($k.Key) {
+            "Escape" { return }
+            "UpArrow" { if ($selL -gt 0) { $selL-- } }
+            "DownArrow" { if ($selL -lt $heat.Layers - 1) { $selL++ } }
+            "LeftArrow" { if ($selE -gt 0) { $selE-- } }
+            "RightArrow" { if ($selE -lt $heat.Experts - 1) { $selE++ } }
+            "A" { $pan = [math]::Max(0, $pan - $cols); $selE = [math]::Max(0, $selE - $cols) }
+            "D" { $pan = [math]::Min($panMax, $pan + $cols); $selE = [math]::Min($heat.Experts - 1, $selE + $cols) }
+        }
+    }
 }
 
 function Show-Update {

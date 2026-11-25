@@ -76,21 +76,44 @@ function Scan-SetupFolder([string]$dir) {
     [void](Update-SetupMatch)
 }
 
-function Select-FolderDialog {
+function Get-BrowseItems([string]$path) {
+    $out = New-Object System.Collections.ArrayList
+    if (-not $path) {
+        foreach ($d in @([IO.DriveInfo]::GetDrives())) {
+            if (-not $d.IsReady) { continue }
+            [void]$out.Add(@{ Name = $d.Name; Path = $d.Name })
+        }
+        return @($out)
+    }
+    $up = ""
     try {
-        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
-        $d = New-Object System.Windows.Forms.FolderBrowserDialog
-        $d.Description = "Choose the folder that holds your model files"
-        $d.ShowNewFolderButton = $false
-        if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return $d.SelectedPath }
+        $p = (Get-Item -LiteralPath $path -Force -ErrorAction Stop).Parent
+        if ($p) { $up = $p.FullName }
     } catch { }
-    return ""
+    [void]$out.Add(@{ Name = ".."; Path = $up })
+    try {
+        foreach ($d in @(Get-ChildItem -LiteralPath $path -Directory -Force -ErrorAction Stop | Sort-Object Name)) {
+            if ($d.Name -eq "System Volume Information" -or $d.Name -eq '$RECYCLE.BIN') { continue }
+            [void]$out.Add(@{ Name = $d.Name; Path = $d.FullName })
+        }
+    } catch { }
+    return @($out)
+}
+
+function Start-Browse([string]$path) {
+    $s = $script:Setup
+    if (-not $s) { return }
+    if ($path -and -not (Test-Path -LiteralPath $path -PathType Container)) { $path = "" }
+    $s.Stage = "browse"
+    $s.BrowsePath = "$path"
+    $s.BrowseSel = 0
+    $s.BrowseItems = @(Get-BrowseItems "$path")
 }
 
 function Start-Setup {
     $folders = @((Join-Path $LabHome "models")) + @(Get-SearchRoots)
     $folders = @($folders | Select-Object -Unique)
-    $script:Setup = @{ Stage = "folder"; FolderSel = 0; Folders = @($folders); Files = @(); Sel = 0; Scanned = ""; Matched = 0 }
+    $script:Setup = @{ Stage = "folder"; FolderSel = 0; Folders = @($folders); Files = @(); Sel = 0; Scanned = ""; Matched = 0; BrowsePath = ""; BrowseSel = 0; BrowseItems = @() }
     $script:Mode = "setup"
     $script:Focus = "body"
 }
@@ -135,6 +158,31 @@ function Screen-Setup($lay) {
     $s = $script:Setup
     $body = New-Object System.Collections.ArrayList
     [void]$body.Add("")
+    if ($s.Stage -eq "browse") {
+        [void]$body.Add("  " + (C $script:Accent "Choose the folder that holds your model files."))
+        $p = "$($s.BrowsePath)"
+        if (-not $p) { $p = "this PC" }
+        if ($p.Length -gt ($lay.Inner - 4)) { $p = "..." + $p.Substring($p.Length - ($lay.Inner - 7)) }
+        [void]$body.Add("  " + (C $script:Text $p))
+        [void]$body.Add("")
+        $items = @($s.BrowseItems)
+        $room = [Math]::Max(1, $lay.Body - 7)
+        $first = 0
+        if ($s.BrowseSel -ge $room) { $first = $s.BrowseSel - $room + 1 }
+        $i = $first
+        while ($i -lt $items.Count -and $body.Count -lt ($lay.Body - 2)) {
+            if ($i -eq $s.BrowseSel) { [void]$body.Add((Row-Sel ("  > " + [string]$items[$i].Name) $lay.Inner)) }
+            else { [void]$body.Add("    " + (C $script:Text ([string]$items[$i].Name))) }
+            $i++
+        }
+        if ($items.Count -eq 0) { [void]$body.Add("  " + (Mute "No folders here.")) }
+        [void]$body.Add("")
+        [void]$body.Add("  " + (Mute "C uses the folder shown above. Enter opens a folder. D lists drives."))
+        if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
+        while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
+        $hint = (Hints @(@("w/s", "move"), @("enter", "open"), @("c", "use this folder"), @("d", "drives"), @("backspace", "up"), @("esc", "back")))
+        return @{ Body = @($body); Hint = $hint; Title = "First start" }
+    }
     if ($s.Stage -eq "folder") {
         [void]$body.Add("  " + (C $script:Accent "First start.") + (C $script:Text "  Where are your model files?"))
         [void]$body.Add("  " + (Mute "Pick the folder that holds your model files. A model file ends in .gguf and is bigger than 200 MB."))
@@ -158,7 +206,7 @@ function Screen-Setup($lay) {
             $i++
         }
         [void]$body.Add("")
-        [void]$body.Add("  " + (Mute "B opens a folder picker.  M types a folder that is not in the list."))
+        [void]$body.Add("  " + (Mute "B browses this PC for a folder.  M types a folder path directly."))
         if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
         $hint = (Hints @(@("w/s", "select"), @("enter", "scan folder"), @("c", "create"), @("b", "browse"), @("m", "type folder"), @("esc", "skip")))
@@ -214,6 +262,27 @@ function Handle-SetupKey($k) {
     if (-not $s) { $script:Mode = "tab"; return }
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
+
+    if ($s.Stage -eq "browse") {
+        $items = @($s.BrowseItems)
+        if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($s.BrowseSel -gt 0) { $s.BrowseSel-- }; return }
+        if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($s.BrowseSel -lt $items.Count - 1) { $s.BrowseSel++ }; return }
+        if ($kc -eq "D") { Start-Browse ""; return }
+        if ($kc -eq "C" -and $s.BrowsePath) { Scan-SetupFolder $s.BrowsePath; return }
+        if ($kn -eq "Enter" -and $items.Count -gt 0) { Start-Browse ([string]$items[$s.BrowseSel].Path); return }
+        if ($kn -eq "Escape" -or $kn -eq "Backspace" -or $kn -eq "LeftArrow") {
+            if (-not $s.BrowsePath) { $s.Stage = "folder"; return }
+            $up = ""
+            try {
+                $p = (Get-Item -LiteralPath $s.BrowsePath -Force -ErrorAction Stop).Parent
+                if ($p) { $up = $p.FullName }
+            } catch { }
+            Start-Browse $up
+            return
+        }
+        return
+    }
+
     if ($kn -eq "Escape") {
         if ($s.Stage -eq "match") { $s.Stage = "folder"; return }
         Finish-Setup $false
@@ -229,8 +298,10 @@ function Handle-SetupKey($k) {
             return
         }
         if ($kc -eq "B") {
-            $picked = Select-FolderDialog
-            if ($picked) { Scan-SetupFolder $picked }
+            $start = ""
+            if ($folders.Count -gt 0) { $start = "$($folders[$s.FolderSel])" }
+            if ($start -and -not (Test-Path -LiteralPath $start -PathType Container)) { $start = "" }
+            Start-Browse $start
             return
         }
         if ($kc -eq "C") {

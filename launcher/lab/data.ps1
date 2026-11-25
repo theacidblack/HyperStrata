@@ -196,6 +196,30 @@ function Get-RunningLauncher {
     return $null
 }
 
+function Get-EngineFlags {
+    # The engine's own usage text is the list of flags it takes. Cached by exe
+    # mtime, so a launch cannot pass a flag this engine build does not know.
+    $key = ""
+    try {
+        $fi = Get-Item -LiteralPath $script:Engine
+        $key = "$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)"
+    } catch { return @{} }
+    if ($script:EngineFlagCache -and $script:EngineFlagCache.Key -eq $key) { return $script:EngineFlagCache.Flags }
+    $flags = @{}
+    try {
+        $txt = (& $script:Engine --help 2>&1 | Out-String)
+        foreach ($m in [regex]::Matches($txt, '(--[a-z0-9-]+)')) { $flags[$m.Groups[1].Value] = $true }
+    } catch { }
+    $script:EngineFlagCache = @{ Key = $key; Flags = $flags }
+    return $flags
+}
+
+function Get-UnknownEngineArgs($list) {
+    $known = Get-EngineFlags
+    if ($known.Count -eq 0) { return @() }
+    return @(@($list) | Where-Object { "$_".StartsWith('--') -and -not $known.ContainsKey("$_") })
+}
+
 function Reload-Catalog {
     $script:Cat = Get-Catalog
     $script:ReadyAt = [datetime]::MinValue
@@ -621,12 +645,8 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
             presence_penalty = [double]$m.presence
         }
     }
-    # Let the engine persist what its adaptive expert tier learned during the run,
-    # not only on a clean exit, which a stopped server never gets.
-    if ($profile) {
-        $cfg.expert_profile_save = $profile
-        $cfg.expert_profile_save_every = 10
-    }
+    # This engine reads --expert-profile and writes it on a clean exit. It has no
+    # --expert-profile-save flag, so the server must not add one.
     if ($m.arch) { $cfg.arch = $m.arch }
     # The record Qwen build ran the prompt through the chunked GDN MMA path; without
     # this the prefill takes the slower generic kernel. Decode is unchanged.

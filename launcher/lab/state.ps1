@@ -58,6 +58,7 @@ $script:FirstRun = $false
 $script:RunTail = @{ File = ""; Len = [long]0; Rest = ""; Lines = @() }
 $script:RunTailAt = [datetime]::MinValue
 $script:RunTap = $null
+$script:EngineFlagCache = $null
 $script:RunTapAt = [datetime]::MinValue
 $script:LiveReq = $null
 $script:HeatRun = ""

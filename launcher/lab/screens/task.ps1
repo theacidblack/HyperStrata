@@ -81,7 +81,10 @@ function Screen-Task($lay) {
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
 
     if ($t.Done -and -not $t.Ok -and $body.Count -gt 0) {
-        $body[$body.Count - 1] = "  " + (C $script:Bad "The task failed. The last error is above. Enter goes back.")
+        $msg = "The task failed. The last error is above. Enter goes back."
+        $joined = [string]::Join(" ", @($t.Lines))
+        if ($joined -match "usage:\s*hyper") { $msg = "The engine rejected its arguments. The line above names the one it refused. Enter goes back." }
+        $body[$body.Count - 1] = "  " + (C $script:Bad $msg)
     }
     if ($t.Done) {
         $hint = (Hints @(@("w/s", "scroll"), @("tab", "tabs"), @("enter", "return")))

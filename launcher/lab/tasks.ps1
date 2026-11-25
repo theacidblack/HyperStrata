@@ -283,6 +283,17 @@ function Launch-Task($m) {
     $profile = Join-Path $pack "expert-profile.txt"
     $cfgPath = Get-RunConfigPath $m
     New-RunConfig $m $tok $profile $cfgPath
+    # A launch that would die on an unknown flag is stopped here, with the flag
+    # named, instead of leaving a wall of engine usage text in the log.
+    try {
+        $cfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+        $bad = @(Get-UnknownEngineArgs @($cfg.args))
+        if ($bad.Count -gt 0) {
+            Toast ("this engine does not take " + ($bad -join ', ') + ": not started")
+            $script:Tab = "Launchers"
+            return
+        }
+    } catch { }
     $stages = @()
     if (-not (Test-TokenizerPack $tok)) {
         $stages += @{ Kind = "proc"; Name = "tokenizer"; File = "python"; Dir = $Root

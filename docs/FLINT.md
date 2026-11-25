@@ -159,14 +159,9 @@ Q8_0 gives its own tokens 0.861 on average on the workstation and 0.872 on the l
 
 ## Install
 
-```
-./setup.sh --family flint
-```
-
-On Windows, `START-HERE.bat` and pick it from the list. Setup asks for the size, the context and whether to keep
-several conversations in RAM, downloads the file, checks its SHA-256, writes the tokenizer and the run config
-`strata-flint-<size>.json`, and starts the model. `--model UD-Q3_K_XL` (or another size) skips the question, and
-`--gguf-dir <folder>` uses a file you already have, under its name from the repository.
+On Windows, open the lab (`hyper_lab.bat`). Pick Flint on the Models tab, set its GGUF file with `P`,
+and press `R` to run it. The lab builds the tokenizer pack, writes the run config
+`strata-flint-<size>.json`, and starts the server.
 
 ## How it differs from the other models
 

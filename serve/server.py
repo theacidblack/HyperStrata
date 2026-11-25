@@ -532,9 +532,8 @@ _echoing: set[str] = set()      # the logs echo_requests already follows (restar
 
 DRAFT_HEAD_FAIL = "the draft head does not fit"
 DRAFT_HEAD_HINT = ("a smaller draft vocabulary needs less VRAM: --draft-vocab cyrillic (English, code and the Cyrillic "
-                   "script) or --draft-vocab en (English and code, ~215 MiB less than the default). Start once with "
-                   "it - START-HERE.bat --draft-vocab en (Windows) or ./setup.sh --draft-vocab en - and the model "
-                   "keeps it; or a smaller --context in setup.")
+                   "script) or --draft-vocab en (English and code, ~215 MiB less than the default). Add it to the "
+                   "model's extra flags in the lab (hyper_lab.bat) and the model keeps it; or use a smaller context.")
 
 
 def start_failure_hint(log: str | None, offset: int) -> str:
@@ -7249,7 +7248,7 @@ def warn_tight_ram(arena_mib) -> None:
               f"{total / 2**30:.0f} GB, leaving {left:.1f} GB for everything else. "
               + ("Linux may stop the engine in the middle of an answer. " if os.name != "nt" else
                  "Windows will slow down (paging to disk). ")
-              + "Close other programs, or run START-HERE --setup and pick a smaller size (Q2_0 / IQ2_XS).", flush=True)
+              + "Close other programs, or pick a smaller model in the lab (hyper_lab.bat).", flush=True)
 
 
 def warn_budget_over_ram(args) -> str | None:

@@ -985,7 +985,7 @@ def main(argv=None) -> int:
                   f"{names}", file=sys.stderr)
             return 2
         if cfg_path is None or not cfg_path.is_file():
-            print("No PolyStrata model is set up in this folder: run START-HERE.bat (Windows) or ./setup.sh (Linux) first, "
+            print("No model is set up in this folder: start the lab (hyper_lab.bat) first, "
                   "or give --url of a running server.", file=sys.stderr)
             return 2
         cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))

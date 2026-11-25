@@ -840,8 +840,7 @@ class Strata:
                          "older CPU (10-20 minutes), and the CPU's share of the experts runs a few times slower")
         if backend == "hip":
             notes.append("AMD (experimental, Linux): the engine is compiled during setup; no images")
-        cmd = (("START-HERE.bat --setup" if WIN else "./setup.sh --setup") +
-               f" --yes --family {fam} --model {model} --context {ctx}" + (" --backend hip" if backend == "hip" else ""))
+        cmd = "hyper_lab.bat"
         return {"family": fam, "model": model, "title": families[fam]["title"] + " " + model, "context": ctx,
                 "backend": backend, "gpu": {k: best.get(k) for k in ("index", "name", "vram_gb")},
                 "download_gb": models[model]["download_gb"], "why": why, "notes": notes, "setup_command": cmd}
@@ -1384,8 +1383,8 @@ class Tools:
             raise ToolError("the AMD (hip) backend runs on Linux only; on Windows PolyStrata needs an NVIDIA RTX 20 "
                             "series or newer card")
         if sys.version_info < (3, 10) or (WIN and sys.maxsize <= 2**32):
-            raise ToolError("this Python is too old or 32-bit: PolyStrata's setup needs 64-bit Python 3.10+; run "
-                            + ("START-HERE.bat" if WIN else "./setup.sh") + " once instead (it installs Python)")
+            raise ToolError("this Python is too old or 32-bit: PolyStrata's setup needs 64-bit Python 3.10+; "
+                            "install it and run hyper_lab.bat")
         hw = s.hardware()
         rec = s.recommend(hw)
         if model is None and family is None:
@@ -1464,7 +1463,7 @@ class Tools:
                 "context": context, "images": vision or "no", "download_gb": d["download_gb"],
                 "partly_downloaded": partly, "ram": fit, "data_folder": str(target), "disk_free_gb": free,
                 "disk_needed_gb": round(need), "disk_short": short, "already_installed": installed,
-                "setup_command": ("START-HERE.bat " if WIN else "./setup.sh ") + " ".join(args),
+                "setup_command": "hyper_lab.bat",
                 "takes": "about 20-90 minutes, mostly the download; the PC stays usable",
                 "recommended_for_this_pc": rec if rec.get("model") else None}
         if installed:
@@ -1861,8 +1860,8 @@ class McpServer:
 
 # ------------------------------------------------------------------------------------------------ the install job
 def install_job(spec_path: str) -> int:
-    """The background half of strata_install (this file started again with --install-job): make .venv like
-    START-HERE.bat / setup.sh do when it is missing, run setup, record its exit code."""
+    """The background half of strata_install (this file started again with --install-job): make .venv when it is
+    missing, record the exit code."""
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
     root = Path(spec["root"])
     result = Path(spec["result"])

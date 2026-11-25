@@ -852,7 +852,8 @@ class ConvCacheLog:
 
 def poly_engine(cfg: dict) -> bool:
     """The run config starts strata-poly (the engine of the models PolyStrata adds), not the Strata project's."""
-    return Path(str(cfg.get("exe") or "")).stem.lower() in ("strata-poly", "strata-glm")   # its name before 10-05
+    # hyper is the one engine's name now; the other two are what older installs still have
+    return Path(str(cfg.get("exe") or "")).stem.lower() in ("hyper", "strata-poly", "strata-glm")
 
 
 def conversation_slots(engine) -> int | None:
@@ -939,7 +940,7 @@ class StrataEngine:
     def disk_sessions(self) -> bool:
         """SAVE / RESTORE: the Strata project's engine has them.  strata-poly says so in its INFO line (sessions=1);
         one from before that, and strata-glm, answer them with a refusal (issue 114)."""
-        if Path(str(self.spawn[0])).stem.lower() not in ("strata-poly", "strata-glm"):
+        if Path(str(self.spawn[0])).stem.lower() not in ("hyper", "strata-poly", "strata-glm"):
             return True
         return bool((self.info or {}).get("sessions"))
 

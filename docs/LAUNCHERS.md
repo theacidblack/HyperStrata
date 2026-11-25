@@ -32,7 +32,7 @@ Save this as `settings\qwen36-q4.json`. Change every path to your own.
 
 ```json
 {
-  "exe": "C:\\HyperStrata\\build\\Release\\strata-poly.exe",
+  "exe": "C:\\HyperStrata\\build\\Release\\hyper.exe",
   "cwd": "C:\\HyperStrata",
   "tokenizer": "C:\\HyperStrata\\packs\\my-model\\tokenizer",
   "model_name": "Qwen3.6-35B-A3B-MTP-UD-Q4_K_M",

@@ -2,6 +2,14 @@
 
 Status of this fork, on this rig, for the models it ships for. Written 2026-11-25.
 
+## One engine
+
+Qwen3.6 (qwen35moe), Flint (flint) and Inkling-2 (inkling2_loop) are served by **one** binary,
+`build-poly/Release/hyper.exe`. It is compiled from this tree with `STRATA_PORTABLE=OFF`, `GGML_NATIVE=ON`,
+no LTO, and `CMAKE_CUDA_ARCHITECTURES=86-real` on the reference machine. The file used to be called
+`strata-poly.exe`; the server accepts both names, and the engine's own log lines still say `strata-poly:`.
+A second build directory is not needed: every family switch lives in this binary.
+
 The owner's runs are recorded in [BENCH.md](BENCH.md). This file says what is supported and what has a number;
 that file holds the numbers as they arrive.
 

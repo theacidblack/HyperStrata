@@ -1,8 +1,9 @@
 # HyperStrata lab - shared state.
 
-$script:Tabs     = @("Dashboard", "Models", "Build", "Experts", "Logs", "Update")
-$script:TabShort = @("Dash", "Models", "Build", "Expert", "Logs", "Update")
-$script:Tab      = "Dashboard"
+$script:Tabs     = @("Build", "Models", "Launchers", "Server", "Architecture", "Heat Map")
+$script:TabShort = @("Build", "Models", "Launch", "Server", "Arch", "Heat")
+$script:Tab      = "Launchers"
+$script:RateSamples = @()
 $script:Mode     = "tab"
 $script:Focus    = "body"
 $script:Quit     = $false

@@ -78,6 +78,7 @@ try { $Host.UI.RawUI.WindowTitle = "HyperStrata Lab" } catch { }
 # Load the lab. Each file owns one concern.
 # ---------------------------------------------------------------------------
 . (Join-Path $LabCode "theme.ps1")
+. (Join-Path $LabCode "gguf.ps1")
 . (Join-Path $LabCode "state.ps1")
 . (Join-Path $LabCode "frame.ps1")
 . (Join-Path $LabCode "data.ps1")
@@ -91,6 +92,8 @@ try { $Host.UI.RawUI.WindowTitle = "HyperStrata Lab" } catch { }
 . (Join-Path $LabCode "screens\build.ps1")
 . (Join-Path $LabCode "screens\experts.ps1")
 . (Join-Path $LabCode "screens\logs.ps1")
+. (Join-Path $LabCode "screens\server.ps1")
+. (Join-Path $LabCode "screens\arch.ps1")
 . (Join-Path $LabCode "screens\logview.ps1")
 . (Join-Path $LabCode "screens\update.ps1")
 . (Join-Path $LabCode "screens\picker.ps1")

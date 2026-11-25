@@ -197,10 +197,11 @@ function Handle-ConfirmKey($k) {
 
 function Invoke-TabKey($k) {
     switch ($script:Tab) {
-        "Models"  { return (Handle-ModelsKey $k) }
-        "Build"   { return (Handle-BuildKey $k) }
-        "Experts" { return (Handle-ExpertsKey $k) }
-        "Logs"    { return (Handle-LogsKey $k) }
+        "Models"       { return (Handle-ModelsKey $k) }
+        "Build"        { return (Handle-BuildKey $k) }
+        "Server"       { return (Handle-ServerKey $k) }
+        "Architecture" { return (Handle-ArchKey $k) }
+        "Heat Map"     { return (Handle-ExpertsKey $k) }
         "Update"  { return (Handle-UpdateKey $k) }
         default   { return (Handle-DashboardKey $k) }
     }
@@ -232,7 +233,7 @@ function Handle-Key($k) {
         if ($kc -eq "D" -or $kn -eq "RightArrow") { Step-Tab 1; return }
         if ($kc -eq "S" -or $kn -eq "DownArrow" -or $kn -eq "Enter") { $script:Focus = "body"; return }
         if ($kn -eq "Escape") {
-            if ($script:Tab -ne "Dashboard") { $script:Tab = "Dashboard"; $script:Focus = "tabs" }
+            if ($script:Tab -ne "Launchers") { $script:Tab = "Dashboard"; $script:Focus = "tabs" }
         }
         return
     }
@@ -246,7 +247,7 @@ function Handle-Key($k) {
     if ($kn -eq "UpArrow" -or $kc -eq "W") { $script:Focus = "tabs"; return }
     if ($kn -eq "Escape") {
         $script:Focus = "tabs"
-        if ($script:Tab -ne "Dashboard") { $script:Tab = "Dashboard" }
+        if ($script:Tab -ne "Launchers") { $script:Tab = "Dashboard" }
         return
     }
 }

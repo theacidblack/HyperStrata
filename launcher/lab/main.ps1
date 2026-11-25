@@ -34,7 +34,7 @@ function Show-App {
         $script:Tab = "Models"
         $script:Focus = "body"
     } else {
-        $script:Tab = "Dashboard"
+        $script:Tab = "Launchers"
         $script:Focus = "body"
     }
     [Console]::Out.Write("$script:E[?25l")
@@ -102,11 +102,11 @@ function Get-Screen($lay) {
         "setup"   { $view = Screen-Setup $lay }
         default {
             switch ($script:Tab) {
-                "Models"  { $view = Screen-Models $lay }
-                "Build"   { $view = Screen-Build $lay }
-                "Experts" { $view = Screen-Experts $lay }
-                "Logs"    { $view = Screen-Logs $lay }
-                "Update"  { $view = Screen-Update $lay }
+                "Models"       { $view = Screen-Models $lay }
+                "Build"        { $view = Screen-Build $lay }
+                "Server"       { $view = Screen-Server $lay }
+                "Architecture" { $view = Screen-Arch $lay }
+                "Heat Map"     { $view = Screen-Experts $lay }
                 default   { $view = Screen-Dashboard $lay }
             }
         }

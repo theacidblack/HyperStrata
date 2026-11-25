@@ -97,8 +97,7 @@ function Select-FolderDialog([string]$start) {
     try {
         $shell = New-Object -ComObject Shell.Application -ErrorAction Stop
         $hwnd = Get-ForegroundWindow
-        $root = 0
-        if ($start -and (Test-Path -LiteralPath $start -PathType Container)) { $root = $start }
+        $root = 17
         $flags = 0x0001 -bor 0x0040
         $f = $shell.BrowseForFolder([int64]$hwnd, "Choose the folder that holds your model files", $flags, $root)
         if ($f) { return @{ Ok = $true; Path = [string]$f.Self.Path } }
@@ -339,10 +338,7 @@ function Handle-SetupKey($k) {
             return
         }
         if ($kc -eq "A" -or $kc -eq "B") {
-            $start = ""
-            if ($folders.Count -gt 0) { $start = "$($folders[$s.FolderSel])" }
-            if ($start -and -not (Test-Path -LiteralPath $start -PathType Container)) { $start = "" }
-            $pick = Select-FolderDialog $start
+            $pick = Select-FolderDialog ""
             if ($pick.Ok) {
                 if ($pick.Path) {
                     [void](Add-ModelFolder $pick.Path)

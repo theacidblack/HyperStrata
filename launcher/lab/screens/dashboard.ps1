@@ -210,7 +210,7 @@ function Screen-Dashboard($lay) {
     }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
     $hint = (Hints @(@("w/s", "select"), @("enter", "run"), @("x", "stop"), @("n", "new"), @("a/d", "tab"), @("q", "quit")))
-    return @{ Body = @($body); Hint = $hint; Title = "Dashboard" }
+    return @{ Body = @($body); Hint = $hint; Title = "Launchers" }
 }
 
 function Handle-DashboardKey($k) {

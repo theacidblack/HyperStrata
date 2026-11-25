@@ -145,6 +145,7 @@ function Update-Live {
         try { $gpu = [double]$mt.hardware.gpu_util } catch { }
         $script:HistGpu += $gpu
         if ($script:HistGpu.Count -gt 60) { $script:HistGpu = @($script:HistGpu | Select-Object -Last 60) }
+        Add-RateSample
     } catch {
         $script:Live = $null
     }

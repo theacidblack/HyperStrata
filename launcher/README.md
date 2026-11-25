@@ -38,7 +38,7 @@ sampling, MTP and the engine flags. A model with no GGUF path shows `no file`.
 
 ## Screens
 
-The lab is one framed window with a tab bar. It opens with a short boot show; any key skips it.
+The lab is one framed window with a tab bar. It opens with a short boot show. A key during the show skips it. At the end it waits on `PRESS ANY KEY TO START`.
 `Tab` and `Shift+Tab`, `[` and `]`, or `F1`..`F6` switch tabs. `A` and `D` also switch tabs
 where the screen does not use them.
 

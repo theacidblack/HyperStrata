@@ -23,14 +23,13 @@ function Start-Boot {
     [Console]::Out.Write("$script:E[?25l")
     while ($true) {
         $el = ((Get-Date) - $start).TotalMilliseconds
-        if ($el -gt 2000) { break }
         if ([Console]::KeyAvailable) { [void][Console]::ReadKey($true); break }
         $sb = New-Object System.Text.StringBuilder
         [void]$sb.Append("$script:E[H")
         $rows = New-Object System.Collections.ArrayList
         for ($i = 0; $i -lt $H; $i++) { [void]$rows.Add("") }
 
-        if ($W -lt 70 -or $H -lt 20) {
+        if ($W -lt 70 -or $H -lt 24) {
             $name = "HYPERSTRATA"
             $pad = [Math]::Max(0, [int](($W - $name.Length) / 2))
             $line = ""
@@ -72,7 +71,7 @@ function Start-Boot {
             $n = [int](($el - 420) / 15)
             if ($n -gt $tag.Length) { $n = $tag.Length }
             $pad = [Math]::Max(0, [int](($W - $tag.Length) / 2))
-            $rows[[Math]::Min($H - 4, [int]($H / 2) + 7)] = (" " * $pad) + (C $script:Muted $tag.Substring(0, $n))
+            $rows[[Math]::Min($H - 7, [int]($H / 2) + 7)] = (" " * $pad) + (C $script:Muted $tag.Substring(0, $n))
         }
         if ($el -gt 560) {
             $items = @(
@@ -80,7 +79,7 @@ function Start-Boot {
                 @("models", (@(Get-ReadyModels $script:CatalogForBoot).Count -gt 0)),
                 @("data", (Test-Path $LabHome))
             )
-            $base = [Math]::Min($H - 3, [int]($H / 2) + 9)
+            $base = [Math]::Min($H - 6, [int]($H / 2) + 9)
             $k = 0
             foreach ($it in $items) {
                 $at = 560 + $k * 160
@@ -94,7 +93,7 @@ function Start-Boot {
             }
         }
         if ($el -gt 1250 -and ([int]($el / 250) % 2) -eq 0) {
-            $txt = "PRESS ANY KEY"
+            $txt = "PRESS ANY KEY TO START"
             $pad = [Math]::Max(0, [int](($W - $txt.Length) / 2))
             $rows[[Math]::Min($H - 1, $H - 3)] = (" " * $pad) + (CB $script:Accent $txt)
         }
@@ -108,7 +107,7 @@ function Start-Boot {
         }
         [Console]::Out.Write($sb.ToString())
         [Console]::Out.Flush()
-        Start-Sleep -Milliseconds 40
+        if ($el -ge 1600) { Start-Sleep -Milliseconds 100 } else { Start-Sleep -Milliseconds 40 }
     }
     $script:Prev = @()
     $script:PrevW = 0

@@ -19,7 +19,7 @@ function Screen-LogView($lay) {
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
     $pct = 100
     if ($all.Count -gt $view) { $pct = [math]::Round(100 * $end / $all.Count) }
-    return @{ Body = @($body); Hint = (Hints @(@("w/s", "scroll"), @("pgup/pgdn", "page"), @("r", "reload"), @("esc", "back"))); Title = ((Split-Path -Leaf $lv.File) + "   " + $pct + "%") }
+    return @{ Body = @($body); Hint = (Hints @(@("w/s", "scroll"), @("pgup/pgdn", "page"), @("home/end", "ends"), @("r", "reload"), @("esc", "back"))); Title = ((Split-Path -Leaf $lv.File) + "   " + $pct + "%") }
 }
 
 function Handle-LogViewKey($k) {
@@ -27,11 +27,13 @@ function Handle-LogViewKey($k) {
     if (-not $lv) { $script:Mode = "tab"; return }
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
-    $view = [Math]::Max(3, (Get-Layout).Body - 2)
+    $view = [Math]::Max(3, $script:Lay.Body - 2)
     if ($kn -eq "Escape") { $script:Mode = "tab"; $script:Tab = "Logs"; return }
     if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($lv.Off -gt 0) { $lv.Off-- }; return }
     if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($lv.Off -lt ($lv.Lines.Count - $view)) { $lv.Off++ }; return }
     if ($kn -eq "PageUp") { $lv.Off = [Math]::Max(0, $lv.Off - $view); return }
     if ($kn -eq "PageDown") { $lv.Off = [Math]::Min([Math]::Max(0, $lv.Lines.Count - $view), $lv.Off + $view); return }
+    if ($kn -eq "Home") { $lv.Off = 0; return }
+    if ($kn -eq "End") { $lv.Off = [Math]::Max(0, $lv.Lines.Count - $view); return }
     if ($kc -eq "R") { $lv.Lines = @(Get-Content $lv.File -ErrorAction SilentlyContinue); $lv.Off = [Math]::Max(0, $lv.Lines.Count - $view); return }
 }

@@ -46,9 +46,9 @@ arrows also switch tabs, except on Experts where they move the expert cursor.
 | --- | --- |
 | Dashboard | engine, pictures and server state; live rates; the model list |
 | Models | the catalog; `Enter` opens the editor |
-| Build | hardware, CUDA presets, settings, the exact cmake commands; `B` builds |
+| Build | hardware, the resolved generator, the installed engine, CUDA presets, settings; `B` builds |
 | Experts | the expert heat map and the live rate |
-| Logs | one log per model, with a scrolling viewer |
+| Logs | one log per model plus every build log, with a scrolling viewer |
 | Update | rebuild from an `engine-*` source, or roll back a saved binary |
 
 Common keys:
@@ -72,10 +72,29 @@ Models: `N` new, `Delete` removes, `P` picks a GGUF. Editor: `Enter` edits a fie
 `V` toggles pictures, `R` runs, `C` copies, `Delete` removes.
 
 Build: `B` builds, `X` cleans the build folder, `1`..`6` sets a CUDA preset, `C` / `J` / `F`
-edits arch, jobs and folder, `V` toggles the picture encoder.
+edits arch, jobs and folder, `V` toggles the picture encoder. `W` / `S` scroll the page. The page
+shows each build folder's own CMake generator, so a Visual Studio engine and a Ninja picture
+encoder no longer collide.
 
 Update: `Enter` builds the selected source; the current binary is saved to `backup\` first.
 `1`..`9` restores a backup after a `y/n` question.
+
+## Task screen
+
+Builds and model starts run on a task screen. It shows the title, elapsed time, the current stage,
+a sliding bar and the last lines of output.
+
+| key | action |
+| --- | --- |
+| `W` / `S` | scroll the log by one line |
+| `PageUp` / `PageDown` | scroll by one page |
+| `Home` / `End` | first line / follow the tail |
+| `Esc` | cancel after a `y/n` question (work done so far is kept) |
+| `Enter` | return when the task is done |
+
+The log follows new lines until you scroll away. `End` resumes follow. Every build also writes
+`hyper-lab\logs\build-<stamp>.log`, so the full output stays readable from the Logs tab after the
+task closes.
 
 ## Resource use
 

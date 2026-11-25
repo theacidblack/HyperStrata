@@ -26,12 +26,14 @@ $script:UpdSrc   = @()
 $script:UpdBak   = @()
 $script:HeatCache = @{ File = ""; At = [datetime]::MinValue; Data = $null }
 $script:CatalogForBoot = $null
+$script:Lay = $null
 
 $script:DashSel   = 0
 $script:ModelSel  = 0
 $script:PickSel   = 0
 $script:LogSel    = 0
 $script:UpdSel    = 0
+$script:BuildOff  = 0
 $script:Field     = 0
 $script:EditIndex = -1
 $script:ExpL      = 0
@@ -46,6 +48,8 @@ $script:Picker  = $null
 $script:LogView = $null
 $script:Task    = $null
 $script:TaskSeq = 0
+$script:TaskOff = 0
+$script:TaskFollow = $true
 
 $script:T0 = Get-Date
 

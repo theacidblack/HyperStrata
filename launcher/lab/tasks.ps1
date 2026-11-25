@@ -46,8 +46,13 @@ function Read-TaskOut {
     if (-not $t) { return }
     $a = Read-TaskFile $t.OutFile "Out"
     $b = Read-TaskFile $t.ErrFile "Err"
-    foreach ($line in (@($a) + @($b))) { $t.Lines += $line }
-    if ($t.Lines.Count -gt 400) { $t.Lines = @($t.Lines | Select-Object -Last 400) }
+    $new = @(@($a) + @($b))
+    if ($new.Count -eq 0) { return }
+    foreach ($line in $new) { $t.Lines += $line }
+    if ($t.LogFile) {
+        try { Add-Content -LiteralPath $t.LogFile -Value $new -Encoding UTF8 } catch { }
+    }
+    if ($t.Lines.Count -gt 2000) { $t.Lines = @($t.Lines | Select-Object -Last 2000) }
 }
 
 function Start-Stage {
@@ -75,13 +80,16 @@ function Start-Stage {
     }
 }
 
-function Start-Task([string]$title, [object[]]$stages, [scriptblock]$post) {
+function Start-Task([string]$title, [object[]]$stages, [scriptblock]$post, [string]$logFile = "") {
     $script:Task = @{
         Title = $title; Stages = @($stages); Index = 0; Lines = @(); Started = (Get-Date)
         OutPos = 0; ErrPos = 0; OutFile = ""; ErrFile = ""; Proc = $null
         Done = $false; Ok = $false; Cancelled = $false; Post = $post; PostDone = $false
         StageStart = (Get-Date); LastRead = (Get-Date); LastHealth = [datetime]::MinValue
+        LogFile = $logFile
     }
+    $script:TaskOff = 0
+    $script:TaskFollow = $true
     $script:Toast = $null
     $script:Mode = "task"
     Start-Stage
@@ -207,6 +215,13 @@ function Get-CmakeGenerator([string]$dir) {
     return @{ Generator = $gen; Platform = $plat }
 }
 
+function Get-VisionSource {
+    foreach ($c in @((Join-Path $Root "third_party\llama.cpp"), (Join-Path $Root "build-hyper\_deps\strata_llamacpp-src"), (Join-Path $Root "build\_deps\strata_llamacpp-src"))) {
+        if (Test-Path (Join-Path $c "tools\mtmd")) { return $c }
+    }
+    return ""
+}
+
 function Start-CmakeTask([string]$source, [string]$title) {
     $specs = Get-SpecsCached
     $b = Get-BuildCached
@@ -220,8 +235,10 @@ function Start-CmakeTask([string]$source, [string]$title) {
     $conf += @("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
                "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF",
                "-DCMAKE_CUDA_ARCHITECTURES=$($b.Arch)")
+    $lines += "echo [stage] configure engine"
     $lines += (Join-Args $conf)
     $lines += "if errorlevel 1 exit /b 1"
+    $lines += "echo [stage] build engine"
     $lines += (Join-Args @("cmake", "--build", $ba.Dir, "--config", "Release", "--target", "hyper", "--parallel", $b.Jobs))
     $lines += "if errorlevel 1 exit /b 1"
     if ($b.Vision -eq "1") {
@@ -230,13 +247,12 @@ function Start-CmakeTask([string]$source, [string]$title) {
         $vconf = @("cmake", "-S", (Join-Path $Root "tools\vision"), "-B", $vdir, "-G", $vg.Generator)
         if ($vg.Generator -like "Visual Studio*") { $vconf += @("-A", $vg.Platform) }
         $vconf += @("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_PORTABLE=OFF")
-        $ldir = ""
-        foreach ($c in @((Join-Path $Root "third_party\llama.cpp"), (Join-Path $Root "build-hyper\_deps\strata_llamacpp-src"), (Join-Path $Root "build\_deps\strata_llamacpp-src"))) {
-            if (Test-Path (Join-Path $c "tools\mtmd")) { $ldir = $c; break }
-        }
+        $ldir = Get-VisionSource
         if ($ldir) { $vconf += "-DLLAMA_DIR=$ldir" }
+        $lines += "echo [stage] configure pictures"
         $lines += (Join-Args $vconf)
         $lines += "if errorlevel 1 goto novision"
+        $lines += "echo [stage] build pictures"
         $lines += (Join-Args @("cmake", "--build", $vdir, "--config", "Release", "--parallel", $b.Jobs))
         $lines += "if errorlevel 1 goto novision"
         $lines += "goto endbuild"
@@ -244,9 +260,21 @@ function Start-CmakeTask([string]$source, [string]$title) {
         $lines += "echo [WARN] the picture encoder did not build. The engine is still installed."
         $lines += ":endbuild"
     }
+    $lines += "echo [stage] install engine"
     $lines += "exit /b 0"
     $bat = Join-Path $env:TEMP ("hyper-lab-build-" + $PID + ".bat")
     Set-Content -Path $bat -Value $lines -Encoding ASCII
+
+    if (-not (Test-Path $Logs)) { New-Item -ItemType Directory -Path $Logs -Force | Out-Null }
+    $buildLog = Join-Path $Logs ("build-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".log")
+    $head = @(
+        ("HyperStrata build " + (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")),
+        ("source " + $source),
+        ("folder " + $ba.Dir),
+        ("generator " + $eg.Generator + " " + $eg.Platform),
+        ""
+    )
+    Set-Content -LiteralPath $buildLog -Value $head -Encoding UTF8
 
     $started = Get-Date
     $post = {
@@ -271,5 +299,5 @@ function Start-CmakeTask([string]$source, [string]$title) {
             }
         }
     }.GetNewClosure()
-    Start-Task $title @(@{ Kind = "proc"; Name = "cmake"; File = "cmd.exe"; Args = @("/c", $bat); Dir = $Root }) $post
+    Start-Task $title @(@{ Kind = "proc"; Name = "cmake"; File = "cmd.exe"; Args = @("/c", $bat); Dir = $Root }) $post $buildLog
 }

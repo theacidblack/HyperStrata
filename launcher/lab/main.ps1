@@ -6,6 +6,7 @@ function Load-All {
     $script:LogsAt = [datetime]::MinValue
     $script:UpdAt = [datetime]::MinValue
     $script:CatalogForBoot = $script:Cat
+    $script:Lay = Get-Layout
 }
 
 function Show-App {
@@ -23,6 +24,7 @@ function Show-App {
         Update-Live
         Update-Task
         $lay = Get-Layout
+        $script:Lay = $lay
         $view = Get-Screen $lay
         Paint $lay $view
         $budget = 83

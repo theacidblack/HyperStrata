@@ -4,16 +4,55 @@ function Screen-Build($lay) {
     $specs = Get-SpecsCached
     $b = Get-BuildCached
     $blockers = @(Get-BuildBlockers $specs)
+    $ba = Get-BuildArgs $b
+    $eg = Get-CmakeGenerator $ba.Dir
     $body = New-Object System.Collections.ArrayList
     [void]$body.Add("")
     [void]$body.Add("  " + (C $script:Muted "GPU  ") + (C $script:Text $specs.GPU) + (Mute ("   compute " + $specs.CC)))
     [void]$body.Add("  " + (C $script:Muted "CPU  ") + (C $script:Text $specs.CPU) + (Mute ("   " + $specs.Cores + " cores / " + $specs.Threads + " threads   " + $specs.RAM + " GB")))
     if ($blockers.Count -gt 0) {
-        [void]$body.Add("")
         foreach ($x in $blockers) { [void]$body.Add("  " + (C $script:Bad ("[STOP] " + $x))) }
     } else {
         [void]$body.Add("  " + (C $script:Ok "toolchain and NVIDIA card look ready"))
     }
+    [void]$body.Add("")
+    [void]$body.Add("  " + (CB $script:Accent "THIS BUILD"))
+    $cache = Join-Path $ba.Dir "CMakeCache.txt"
+    $cfg = "new folder"
+    if (Test-Path $cache) { $cfg = "configured" }
+    [void]$body.Add("     " + (C $script:Text "engine    ") + (C $script:Warn $b.Dir) + (Mute ("   " + $eg.Generator + " / " + $eg.Platform + "   " + $cfg)))
+    $vision = "off"
+    if ($b.Vision -eq "1") { $vision = "on" }
+    if ($b.Vision -eq "1") {
+        $vdirName = "build-vision"
+        $vg = Get-CmakeGenerator (Join-Path $Root $vdirName)
+        $vsrc = Get-VisionSource
+        $srcTxt = "source ready"
+        $srcCol = $script:Ok
+        if (-not $vsrc) { $srcTxt = "source missing"; $srcCol = $script:Bad }
+        [void]$body.Add("     " + (C $script:Text "pictures  ") + (C $script:Warn $vdirName) + (Mute ("   " + $vg.Generator + "   ")) + (C $script:Ok $vision) + (Mute "   ") + (C $srcCol $srcTxt))
+    } else {
+        [void]$body.Add("     " + (C $script:Text "pictures  ") + (C $script:Muted $vision) + (Mute "   V turns it on"))
+    }
+    if (Test-Path $script:Engine) {
+        $e = Get-Item $script:Engine
+        [void]$body.Add("     " + (C $script:Text "engine exe") + (Mute ("   " + [math]::Round($e.Length / 1MB, 1) + " MB   built " + $e.LastWriteTime.ToString("dd MMM HH:mm"))))
+    } else {
+        [void]$body.Add("     " + (C $script:Text "engine exe") + (C $script:Bad "   not installed"))
+    }
+    $blogs = @(Get-LogFiles | Where-Object { $_.Name -like "build-*.log" })
+    if ($blogs.Count -gt 0) {
+        [void]$body.Add("     " + (C $script:Text "last log  ") + (Mute $blogs[0].Name) + (Mute ("   " + $blogs[0].LastWriteTime.ToString("dd MMM HH:mm"))))
+    } else {
+        [void]$body.Add("     " + (C $script:Text "last log  ") + (Mute "none yet"))
+    }
+    [void]$body.Add("")
+    [void]$body.Add("  " + (C $script:Accent "B starts a build.  The engine installs even when the picture encoder warns."))
+    [void]$body.Add("")
+    $confText = ("cmake " + ($ba.Configure -join " ")).Replace($Root, ".")
+    $buildText = ("cmake " + ($ba.Build -join " ")).Replace($Root, ".")
+    [void]$body.Add("  " + (C $script:Muted "configure  ") + (C $script:Dim $confText))
+    [void]$body.Add("  " + (C $script:Muted "build      ") + (C $script:Dim $buildText))
     [void]$body.Add("")
     [void]$body.Add("  " + (CB $script:Accent "PRESETS"))
     $presets = @(
@@ -31,22 +70,23 @@ function Screen-Build($lay) {
     }
     [void]$body.Add("")
     [void]$body.Add("  " + (CB $script:Accent "SETTINGS"))
-    [void]$body.Add("     " + (C $script:Text "arch      ") + (C $script:Warn $b.Arch) + (Mute "   A change"))
+    [void]$body.Add("     " + (C $script:Text "arch      ") + (C $script:Warn $b.Arch) + (Mute "   C change"))
     [void]$body.Add("     " + (C $script:Text "jobs      ") + (C $script:Warn $b.Jobs) + (Mute "   J change"))
-    [void]$body.Add("     " + (C $script:Text "dir       ") + (C $script:Warn $b.Dir) + (Mute "   D change"))
-    $vision = "off"
-    if ($b.Vision -eq "1") { $vision = "on" }
+    [void]$body.Add("     " + (C $script:Text "dir       ") + (C $script:Warn $b.Dir) + (Mute "   F change"))
     [void]$body.Add("     " + (C $script:Text "pictures  ") + (C $script:Warn $vision) + (Mute "   V toggle"))
     [void]$body.Add("")
-    $ba = Get-BuildArgs $b
-    $confText = ("cmake " + ($ba.Configure -join " ")).Replace($Root, ".")
-    $buildText = ("cmake " + ($ba.Build -join " ")).Replace($Root, ".")
-    [void]$body.Add("  " + (C $script:Muted "configure  ") + (C $script:Dim $confText))
-    [void]$body.Add("  " + (C $script:Muted "build      ") + (C $script:Dim $buildText))
-    [void]$body.Add("")
     [void]$body.Add("  " + (Mute "Native build: GGML_NATIVE=ON, STRATA_PORTABLE=OFF."))
+
+    $lines = @($body)
+    $maxOff = [Math]::Max(0, $lines.Count - $lay.Body)
+    if ($script:BuildOff -gt $maxOff) { $script:BuildOff = $maxOff }
+    if ($script:BuildOff -lt 0) { $script:BuildOff = 0 }
+    if ($script:BuildOff -gt 0) { $lines = @($lines[$script:BuildOff..($lines.Count - 1)]) }
+    if ($lines.Count -gt $lay.Body) { $lines = @($lines[0..($lay.Body - 1)]) }
+    $body = New-Object System.Collections.ArrayList
+    foreach ($l in $lines) { [void]$body.Add($l) }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Hints @(@("b", "build"), @("x", "clean folder"), @("1-6", "preset"), @("c/j/f", "edit"), @("v", "pictures"), @("esc", "back")))
+    $hint = (Hints @(@("b", "build"), @("w/s", "scroll"), @("x", "clean"), @("1-6", "preset"), @("c/j/f", "edit"), @("v", "pictures"), @("esc", "back")))
     return @{ Body = @($body); Hint = $hint; Title = "Build" }
 }
 
@@ -54,6 +94,12 @@ function Handle-BuildKey($k) {
     $kc = Get-KeyChar $k
     $b = Get-BuildCached
     $specs = Get-SpecsCached
+    $kn = $k.Key.ToString()
+    if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:BuildOff -gt 0) { $script:BuildOff-- }; return $true }
+    if ($kn -eq "DownArrow" -or $kc -eq "S") { $script:BuildOff++; return $true }
+    if ($kn -eq "PageUp") { $script:BuildOff = [Math]::Max(0, $script:BuildOff - 8); return $true }
+    if ($kn -eq "PageDown") { $script:BuildOff += 8; return $true }
+    if ($kn -eq "Home") { $script:BuildOff = 0; return $true }
     if ($kc -eq "B") { Request-Build; return $true }
     if ($kc -eq "X") { Request-Clean; return $true }
     if ($kc -eq "V") {

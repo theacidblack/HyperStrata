@@ -55,6 +55,20 @@ function Read-TaskOut {
     if ($t.Lines.Count -gt 2000) { $t.Lines = @($t.Lines | Select-Object -Last 2000) }
 }
 
+function Get-TaskExitCode($t) {
+    if ($t.CodeFile -and (Test-Path -LiteralPath $t.CodeFile)) {
+        for ($i = 0; $i -lt 10; $i++) {
+            $raw = ""
+            try { $raw = (Get-Content -LiteralPath $t.CodeFile -Raw -ErrorAction Stop).Trim() } catch { }
+            $n = 0
+            if ([int]::TryParse($raw, [ref]$n)) { return $n }
+            Start-Sleep -Milliseconds 30
+        }
+    }
+    try { if ($t.Proc) { return [int]$t.Proc.ExitCode } } catch { }
+    return 1
+}
+
 function Start-Stage {
     $t = $script:Task
     if (-not $t) { return }
@@ -64,14 +78,29 @@ function Start-Stage {
     $tag = "$PID-$($script:TaskSeq)"
     $t.OutFile = Join-Path $env:TEMP ("hyper-lab-$tag.out")
     $t.ErrFile = Join-Path $env:TEMP ("hyper-lab-$tag.err")
+    $t.CodeFile = Join-Path $env:TEMP ("hyper-lab-$tag.code")
+    $runBat = Join-Path $env:TEMP ("hyper-lab-$tag.run.bat")
     $t.OutPos = 0
     $t.ErrPos = 0
-    Remove-Item $t.OutFile, $t.ErrFile -ErrorAction SilentlyContinue
-    $argLine = Join-Args $s.Args
+    Remove-Item $t.OutFile, $t.ErrFile, $t.CodeFile, $runBat -ErrorAction SilentlyContinue
+
+    # Start-Process does not give a reliable exit code when output is redirected.
+    # A small batch wrapper runs the stage and writes the code to a file.
+    $exe = "$($s.File)"
+    if ($exe -match '[\s"]') { $exe = '"' + $exe + '"' }
+    $cmdLine = ($exe + " " + (Join-Args $s.Args)).TrimEnd()
+    $batLines = @(
+        "@echo off",
+        ("cd /d `"" + $s.Dir + "`""),
+        $cmdLine,
+        ("echo %errorlevel% > `"" + $t.CodeFile + "`"")
+    )
+    Set-Content -Path $runBat -Value $batLines -Encoding ASCII
+    $argLine = '/c "' + $runBat + '"'
     $t.StageStart = Get-Date
     $t.Proc = $null
     try {
-        $t.Proc = Start-Process -FilePath $s.File -ArgumentList $argLine -WorkingDirectory $s.Dir `
+        $t.Proc = Start-Process -FilePath "cmd.exe" -ArgumentList $argLine -WorkingDirectory $s.Dir `
             -RedirectStandardOutput $t.OutFile -RedirectStandardError $t.ErrFile `
             -WindowStyle Hidden -PassThru
     } catch {
@@ -83,7 +112,7 @@ function Start-Stage {
 function Start-Task([string]$title, [object[]]$stages, [scriptblock]$post, [string]$logFile = "") {
     $script:Task = @{
         Title = $title; Stages = @($stages); Index = 0; Lines = @(); Started = (Get-Date)
-        OutPos = 0; ErrPos = 0; OutFile = ""; ErrFile = ""; Proc = $null
+        OutPos = 0; ErrPos = 0; OutFile = ""; ErrFile = ""; CodeFile = ""; Proc = $null
         Done = $false; Ok = $false; Cancelled = $false; Post = $post; PostDone = $false
         StageStart = (Get-Date); LastRead = (Get-Date); LastHealth = [datetime]::MinValue
         LogFile = $logFile
@@ -128,7 +157,7 @@ function Update-Task {
     if ($t.Proc) {
         if ($t.Proc.HasExited) {
             Read-TaskOut
-            $code = $t.Proc.ExitCode
+            $code = Get-TaskExitCode $t
             $kind = "proc"
             try { $kind = $t.Stages[$t.Index].Kind } catch { }
             if ($kind -eq "server") {

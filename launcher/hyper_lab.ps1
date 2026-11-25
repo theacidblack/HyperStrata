@@ -677,7 +677,9 @@ function Show-Dashboard {
         elseif ($script:DashSel -ge $all.Count) { $script:DashSel = $all.Count - 1 }
         elseif ($script:DashSel -lt 0) { $script:DashSel = 0 }
         $ready = Get-ReadyModels $cat
-        $si = Get-ServerInfo
+        # The header already caches this for two seconds; reuse it so holding an
+        # arrow key does not run a CIM query on every repaint.
+        $si = Get-ServerInfoCached
         $W = Get-FrameWidth; $C = $W - 4
         $body = @("")
 

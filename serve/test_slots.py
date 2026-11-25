@@ -146,9 +146,9 @@ class Slots(unittest.TestCase):
         self.assertFalse(Path(self.dir.name, "x.bin").exists())
 
     def test_a_strata_poly_without_sessions_is_never_sent_a_session_command(self):
-        # issue 114: strata-poly kept no disk sessions, and its answer to SAVE made the server end it
+        # issue 114: hyper kept no disk sessions, and its answer to SAVE made the server end it
         spawn = self.engine.spawn
-        self.engine.spawn = ("/opt/polystrata/engine-poly/strata-poly",) + spawn[1:]
+        self.engine.spawn = ("/opt/polystrata/engine-poly/hyper",) + spawn[1:]
         try:
             Path(self.dir.name, "p.bin").write_bytes(b"x")
             for action in ("save", "restore"):
@@ -161,7 +161,7 @@ class Slots(unittest.TestCase):
 
     def test_a_strata_poly_that_says_it_has_sessions_is_sent_them(self):
         spawn = self.engine.spawn
-        self.engine.spawn = ("/opt/polystrata/engine-poly/strata-poly",) + spawn[1:]
+        self.engine.spawn = ("/opt/polystrata/engine-poly/hyper",) + spawn[1:]
         self.engine.info["sessions"] = 1
         try:
             s, b = self.post("/slots/0?action=save", {"filename": "q.bin"})

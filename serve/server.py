@@ -244,7 +244,7 @@ EFFORT_TEXT = {"low": "Reasoning effort is set to low. Keep your thinking brief 
                         "clarity in the final answer."}
 VISION_START = "<|vision_start|>"
 # The tokens that open a chat turn in each call format's template.  The last one in a prompt begins the reply's
-# turn: strata-poly keeps a checkpoint there (turn_at), which the chat's next request goes on from.  The second one
+# turn: hyper keeps a checkpoint there (turn_at), which the chat's next request goes on from.  The second one
 # ends the first turn: the system prompt with the tools, which "warm_start" keeps.
 TURN_OPENERS = {"function": ("<|im_start|>",), "gemma": ("<|turn>",),
                 "glm": ("<|system|>", "<|developer|>", "<|user|>", "<|assistant|>", "<|observation|>"),
@@ -851,9 +851,9 @@ class ConvCacheLog:
 
 
 def poly_engine(cfg: dict) -> bool:
-    """The run config starts strata-poly (the engine of the models PolyStrata adds), not the Strata project's."""
+    """The run config starts hyper (the engine of the models PolyStrata adds), not the Strata project's."""
     # hyper is the one engine's name now; the other two are what older installs still have
-    return Path(str(cfg.get("exe") or "")).stem.lower() in ("hyper", "strata-poly", "strata-glm")
+    return Path(str(cfg.get("exe") or "")).stem.lower() in ("hyper", "hyper", "strata-glm")
 
 
 def conversation_slots(engine) -> int | None:
@@ -938,9 +938,9 @@ class StrataEngine:
 
     @property
     def disk_sessions(self) -> bool:
-        """SAVE / RESTORE: the Strata project's engine has them.  strata-poly says so in its INFO line (sessions=1);
+        """SAVE / RESTORE: the Strata project's engine has them.  hyper says so in its INFO line (sessions=1);
         one from before that, and strata-glm, answer them with a refusal (issue 114)."""
-        if Path(str(self.spawn[0])).stem.lower() not in ("hyper", "strata-poly", "strata-glm"):
+        if Path(str(self.spawn[0])).stem.lower() not in ("hyper", "hyper", "strata-glm"):
             return True
         return bool((self.info or {}).get("sessions"))
 
@@ -1405,7 +1405,7 @@ class StrataEngine:
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
     def turn_key(self, ids) -> str:
-        """`turn_at=POS`: where the prompt's last turn begins (its last token of turn_ids).  strata-poly keeps a
+        """`turn_at=POS`: where the prompt's last turn begins (its last token of turn_ids).  hyper keeps a
         checkpoint there, which the chat's next request goes on from; the Qwen3.8 engine skips the key and finds the
         place itself."""
         at = next((i for i in range(len(ids) - 1, 0, -1) if ids[i] in self.turn_ids), None)
@@ -2286,7 +2286,7 @@ class StrataEngine:
 
     def session_file(self, action: str, path: str) -> dict:
         """Disk sessions: `SAVE <path>` / `RESTORE <path>` between requests (the caller holds the service FIFO), and
-        strata-poly's `PIN <path>` (action "pin": the file's conversation is kept beside the conversation cache, and a
+        hyper's `PIN <path>` (action "pin": the file's conversation is kept beside the conversation cache, and a
         prompt that starts with it goes on from there; Service.pin_start).
         -> {"tokens", "bytes", "ms"}.  SessionRefused (kind, published) when the engine refused or failed the file and
         is still in step (`SERR <kind> <0|1> <reason>`).  Any line this exchange does not allow - an unknown or
@@ -2918,7 +2918,7 @@ def engine_args(cfg: dict) -> list[str]:
     # #1322: a config with a "vision" section but without --vision in its args (written by an older setup run, or edited by
     # hand) advertised images and then refused every picture ("this engine was started without --vision").  The section
     # says images are wanted: start the engine with them, and keep the encoder's VRAM free as setup does for a GPU encoder
-    # (only when the config has no reserve of its own).  strata-poly has no such option: it reads a prompt's pictures
+    # (only when the config has no reserve of its own).  hyper has no such option: it reads a prompt's pictures
     # whenever a request has them.
     poly = poly_engine(cfg)
     if isinstance(cfg.get("vision"), dict) and "--vision" not in args and not poly:
@@ -2935,7 +2935,7 @@ def engine_args(cfg: dict) -> list[str]:
     if layer_split_of(cfg) and cfg.get("split_skip_if_fits") and "--split-skip-if-fits" not in args:
         args.append("--split-skip-if-fits")
     # #533 (opt-in): "vram_elastic": true - the expert cache in segments, so POST /v1/vram can give VRAM back to other
-    # programs and take it back; "vram_segment_mib" sets the segment size (the engine's default: 512).  strata-poly
+    # programs and take it back; "vram_segment_mib" sets the segment size (the engine's default: 512).  hyper
     # has neither option and ends at one it does not know: its cache is resized by VRAM as it is (vram_elastic=1 in
     # its INFO line)
     if cfg.get("vram_elastic") is True and "--vram-elastic" not in args and not poly:
@@ -3635,7 +3635,7 @@ class Service:
         return path.with_name(f"{path.name}-{hashlib.sha256(json.dumps(self.warm_ids).encode()).hexdigest()[:16]}.bin")
 
     def pin_start(self, make: bool = False) -> bool:
-        """"warm_start" with an engine that pins (strata-poly's INFO pinned_tokens, one conversation at a time): the
+        """"warm_start" with an engine that pins (hyper's INFO pinned_tokens, one conversation at a time): the
         kept start is pinned from its session file, and a chat that begins with it goes on from there whatever the
         engine read in between.  `make`: the engine has just read the kept start (start_warm(): there was no file, or
         the engine refused it - another engine version's, another model file's), and the file is written from that
@@ -3973,11 +3973,11 @@ class Service:
                 waiting = False
                 if not self.loaded():
                     return error(503, "the model is not loaded")
-                # under the FIFO: a model switch replaces the engine there (issue 114: strata-poly got the command and
+                # under the FIFO: a model switch replaces the engine there (issue 114: hyper got the command and
                 # its reply made the server end it)
                 if not getattr(self.engine, "disk_sessions", True):
                     return error(501, "slot save/restore is not available with this model's engine "
-                                      f"({Path(str(self.engine.spawn[0])).stem}); strata-poly has it after "
+                                      f"({Path(str(self.engine.spawn[0])).stem}); hyper has it after "
                                       "0.1.45-poly.9")
                 with self.status_lock:
                     self.status.update(busy=True, phase="saving the session" if action == "save"
@@ -4601,7 +4601,7 @@ class Service:
         busy, ctx = bool(s.get("busy")), self.reported_ctx()
         images = self.vision is not None
         return {
-            "service": "strata", "model": self.model,
+            "service": "hyper", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
                                   "constrained_decoding": False, "stream_buffered": True},
@@ -4908,7 +4908,7 @@ class Service:
             # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
             combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
             self.embeddings.path = combined             # first, so a half-written one is found as well
-            self.embeddings.pad = pad                   # strata-poly finds the images' rows by their token
+            self.embeddings.pad = pad                   # hyper finds the images' rows by their token
             # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
             # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
             # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
@@ -5159,7 +5159,7 @@ class Service:
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
-        if emb:                                         # strata-poly finds the images' rows by their token
+        if emb:                                         # hyper finds the images' rows by their token
             sampling = {**(sampling or {}), "image_pad": self.embeddings.pad}
         self.warm_stop.set()                            # a warm read (start_warm()) gives way
         if self.warm_start and tools and not emb:
@@ -6394,7 +6394,7 @@ def make_handler(svc: Service):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None, "api_monitor": svc.api_monitor,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                                 "loaded": svc.loaded(), "service": "hyper"})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -7768,7 +7768,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "before_load_strict": cfg.get("before_load_strict") is True,
         "memory_debug": bool(os.environ.get("STRATA_MEMORY_DEBUG")) or cfg.get("memory_debug") is True,
         # 0.1.45: the model card's sampling (MODEL_CARD_SAMPLING) for the Strata project's families; the models on
-        # strata-poly have no "arch" and keep their own defaults
+        # hyper have no "arch" and keep their own defaults
         "model_arch": None if poly_engine(cfg) else cfg.get("arch") or "qwen4exp",
         "answer_room": cfg.get("answer_room") is not False,                 # 0.1.45: see ANSWER_ROOM_MIN_CAP
     }
@@ -7807,8 +7807,8 @@ def start_model(cfg: dict, tok, lazy: bool = False):
                 for k, v in cfg["vision"].items()}
         if vcfg.get("elastic") is True and vcfg.get("gpu") and poly_engine(cfg):
             # the turns around the encoder ask for a reserve of 0: the whole cache for the Strata project's engine,
-            # strata-poly's smallest reserve (256 MiB, under the one it started with)
-            print('[hyper] the vision section\'s "elastic" does not start a GPU encoder on demand with strata-poly: '
+            # hyper's smallest reserve (256 MiB, under the one it started with)
+            print('[hyper] the vision section\'s "elastic" does not start a GPU encoder on demand with hyper: '
                   "the encoder starts with the model (an encoder on the CPU starts with the first picture)", flush=True)
             vcfg["elastic"] = False
         elif vcfg.get("elastic") is True and vcfg.get("gpu") and cfg.get("vram_elastic") is not True:

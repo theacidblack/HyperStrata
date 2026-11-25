@@ -14,6 +14,12 @@ function Screen-Models($lay) {
     [void]$body.Add("")
     $nw = [Math]::Max(10, $lay.Inner - 30)
     [void]$body.Add("    " + (Mute ("NAME".PadRight($nw) + "  " + "FAMILY".PadRight(9) + "  FILE")))
+    if ($all.Count -eq 0) {
+        [void]$body.Add("")
+        [void]$body.Add("    " + (C $script:Text "No models yet."))
+        [void]$body.Add("    " + (Mute "O picks the folder that holds your model files."))
+        [void]$body.Add("    " + (Mute "Every runnable file in it appears here, named after the file."))
+    }
     $room = [Math]::Max(1, ($lay.Body - 2) - $body.Count)
     $first = 0
     if ($script:ModelSel -ge $room) { $first = $script:ModelSel - $room + 1 }

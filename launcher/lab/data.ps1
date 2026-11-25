@@ -78,15 +78,26 @@ function Merge-Catalog($defaults, $user) {
 }
 
 function Get-Catalog {
+    # The shipped rows are presets, never models. A fresh lab starts with an
+    # empty list: nothing appears until a file exists for it.
     if (-not (Test-Path $UserCatalog)) {
-        $defaults = Read-JsonArray $CatalogDefaults
-        $seed = [ordered]@{ models = @($defaults) }
-        $seed | ConvertTo-Json -Depth 10 | Set-Content $UserCatalog -Encoding UTF8
+        Set-Content $UserCatalog '{"models":[]}' -Encoding UTF8
         $script:FirstRun = $true
-        return $seed
+        return [ordered]@{ models = @() }
     }
-    # The lab's copy is authoritative once seeded: a model removed in the lab stays removed.
-    return [ordered]@{ models = @(Read-JsonArray $UserCatalog) }
+    $models = @(Read-JsonArray $UserCatalog)
+    # A preset id with no file is a leftover seed from an older build. Drop it,
+    # but keep a row the user made in the editor, which has its own id.
+    $preset = @{}
+    foreach ($t in @(Read-JsonArray $CatalogDefaults)) {
+        if ($t.id) { $preset["$($t.id)".ToLowerInvariant()] = $true }
+    }
+    $keep = @($models | Where-Object { $_.gguf -or -not $preset.ContainsKey("$($_.id)".ToLowerInvariant()) })
+    if ($keep.Count -ne $models.Count) {
+        $tmp = [ordered]@{ models = @($keep) } | ConvertTo-Json -Depth 10
+        Set-Content $UserCatalog $tmp -Encoding UTF8
+    }
+    return [ordered]@{ models = @($keep) }
 }
 
 function Save-Catalog($cat) {

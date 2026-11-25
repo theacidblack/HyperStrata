@@ -519,16 +519,6 @@ function Get-LiveLine {
             return ("  " + [math]::Round([double]$rate) + " tok/s, " + [math]::Round([double]$lv.elapsed_s) + " s")
         }
         return ("  " + $lv.state)
-        }
-        if ($lv.state -eq "generating") {
-            $line = "  generating   " + ("{0:N1}" -f [double]$lv.tok_s) + " tok/s"
-            if ($null -ne $lv.elapsed_s) { $line += ", " + [math]::Round([double]$lv.elapsed_s) + " s" }
-            if ($lv.prompt_tokens) { $line += "   ctx " + ("{0:N0}" -f [int]$lv.prompt_tokens) }
-            return $line
-        }
-        $line = "  " + $lv.state
-        if ($mt.engine -and $mt.engine.context) { $line += "   ctx " + ("{0:N0}" -f [int]$mt.engine.context) }
-        return $line
     } catch { return "  no server on 8080" }
 }
 

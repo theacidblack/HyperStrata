@@ -82,6 +82,11 @@ function Apply-Input($in, [string]$value) {
         Toast ("set " + $in.Key)
         return
     }
+    if ($in.Kind -eq "migrate") {
+        if ($v.Length -eq 0) { return }
+        Request-Migrate $v
+        return
+    }
     if ($in.Kind -eq "picker-path") {
         if ($v.Length -eq 0) { return }
         $m = $in.Model

@@ -18,6 +18,20 @@ function Screen-Update($lay) {
     [void]$body.Add("")
     [void]$body.Add("  " + (Mute "Drop an unpacked engine source beside this folder as engine-<name>, then pick it here."))
     [void]$body.Add("")
+    [void]$body.Add("  " + (CB $script:Accent "MIGRATE FROM AN OLD LAB"))
+    [void]$body.Add("    " + (KC "M") + "  read an old engine folder and apply its model settings and packs")
+    if ($script:MigrateReport) {
+        [void]$body.Add("    " + (C $script:Ok $script:MigrateReport))
+        $shown = 0
+        foreach ($n in @($script:MigrateNotes)) {
+            if ($shown -ge 2) { break }
+            [void]$body.Add("      " + (Mute ("not here: " + $n)))
+            $shown++
+        }
+    } else {
+        [void]$body.Add("    " + (Mute "no migration yet"))
+    }
+    [void]$body.Add("")
     [void]$body.Add("  " + (CB $script:Accent "NEW SOURCES"))
     if ($cands.Count -eq 0) { [void]$body.Add("    " + (Mute "no engine-* folder found")) }
     $i = 0
@@ -40,7 +54,7 @@ function Screen-Update($lay) {
         $j++
     }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Hints @(@("w/s", "select"), @("enter", "build"), @("1-9", "roll back"), @("esc", "back")))
+    $hint = (Hints @(@("w/s", "select"), @("enter", "build"), @("1-9", "roll back"), @("m", "migrate"), @("esc", "back")))
     return @{ Body = @($body); Hint = $hint; Title = "Update" }
 }
 
@@ -52,6 +66,10 @@ function Handle-UpdateKey($k) {
     $backs = @($lists[1])
     if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:UpdSel -gt 0) { $script:UpdSel-- }; return $true }
     if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($script:UpdSel -lt $cands.Count - 1) { $script:UpdSel++ }; return $true }
+    if ($kc -eq "M") {
+        $script:Edit = @{ Prompt = "old engine or lab folder"; Value = (Split-Path -Parent $Root); Kind = "migrate"; Key = ""; Model = $null }
+        return $true
+    }
     if ($kc -match '^[1-9]$') {
         $idx = [int]$kc - 1
         if ($idx -lt $backs.Count) {

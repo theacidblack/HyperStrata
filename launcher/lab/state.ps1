@@ -50,6 +50,9 @@ $script:Task    = $null
 $script:TaskSeq = 0
 $script:TaskOff = 0
 $script:TaskFollow = $true
+$script:MigratePlan = $null
+$script:MigrateReport = ""
+$script:MigrateNotes = @()
 
 $script:T0 = Get-Date
 

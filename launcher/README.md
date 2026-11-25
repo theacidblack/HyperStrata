@@ -71,13 +71,26 @@ directly.
 Models: `N` new, `Delete` removes, `P` picks a GGUF. Editor: `Enter` edits a field, `P` picks a file,
 `V` toggles pictures, `R` runs, `C` copies, `Delete` removes.
 
-Build: `B` builds, `X` cleans the build folder, `1`..`6` sets a CUDA preset, `C` / `J` / `F`
+Build: `B` builds incrementally, `N` deletes the build folder and builds a new engine, `X` cleans the build folder, `1`..`6` sets a CUDA preset, `C` / `J` / `F`
 edits arch, jobs and folder, `V` toggles the picture encoder. `W` / `S` scroll the page. The page
 shows each build folder's own CMake generator, so a Visual Studio engine and a Ninja picture
 encoder no longer collide.
 
 Update: `Enter` builds the selected source; the current binary is saved to `backup\` first.
-`1`..`9` restores a backup after a `y/n` question.
+`1`..`9` restores a backup after a `y/n` question. `M` migrates settings from an old lab.
+
+## Migrate from an old lab
+
+On the Update tab, `M` asks for an old engine or lab folder. It looks for `hyper-lab\models.json`, an old
+data folder, or `launcher\models.json` beside that path.
+
+It matches old models to this catalog by id, name, title, then GGUF file name. For each match it applies
+the old preferences: GGUF and mmproj paths, context, threads, batch, window, tail skip, expert swaps,
+sampling, extra flags, RAM experts, VRAM reserve, port, family and arch. KV is always forced to `q4_0`.
+
+Missing tokenizer packs and expert profiles are copied from the old lab. The current catalog is backed
+up to `hyper-lab\backup\models-<stamp>.json` first. The Update tab shows what was imported and which old
+models are not in this lab.
 
 ## Task screen
 

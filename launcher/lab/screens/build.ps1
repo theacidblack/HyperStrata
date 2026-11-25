@@ -47,7 +47,7 @@ function Screen-Build($lay) {
         [void]$body.Add("     " + (C $script:Text "last log  ") + (Mute "none yet"))
     }
     [void]$body.Add("")
-    [void]$body.Add("  " + (C $script:Accent "B starts a build.  The engine installs even when the picture encoder warns."))
+    [void]$body.Add("  " + (KC "B") + (C $script:Text " incremental build   ") + (KC "N") + (C $script:Text " new engine (clean folder)") + (Mute "   pictures may warn, the engine installs"))
     [void]$body.Add("")
     $confText = ("cmake " + ($ba.Configure -join " ")).Replace($Root, ".")
     $buildText = ("cmake " + ($ba.Build -join " ")).Replace($Root, ".")
@@ -86,7 +86,7 @@ function Screen-Build($lay) {
     $body = New-Object System.Collections.ArrayList
     foreach ($l in $lines) { [void]$body.Add($l) }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Hints @(@("b", "build"), @("w/s", "scroll"), @("x", "clean"), @("1-6", "preset"), @("c/j/f", "edit"), @("v", "pictures"), @("esc", "back")))
+    $hint = (Hints @(@("b", "build"), @("n", "new engine"), @("w/s", "scroll"), @("x", "clean"), @("1-6", "preset"), @("c/j/f", "edit"), @("v", "pictures"), @("esc", "back")))
     return @{ Body = @($body); Hint = $hint; Title = "Build" }
 }
 
@@ -102,6 +102,7 @@ function Handle-BuildKey($k) {
     if ($kn -eq "Home") { $script:BuildOff = 0; return $true }
     if ($kc -eq "B") { Request-Build; return $true }
     if ($kc -eq "X") { Request-Clean; return $true }
+    if ($kc -eq "N") { Request-NewBuild; return $true }
     if ($kc -eq "V") {
         if ($b.Vision -eq "1") { $b.Vision = "0" } else { $b.Vision = "1" }
         Save-BuildConfig $b
@@ -128,6 +129,17 @@ function Handle-BuildKey($k) {
 
 function Request-Build {
     Start-CmakeTask $Root "Building the engine"
+}
+
+function Request-NewBuild {
+    $b = Get-BuildCached
+    $ba = Get-BuildArgs $b
+    $dir = $ba.Dir
+    $act = {
+        if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
+        Start-CmakeTask $Root "Building a new engine"
+    }.GetNewClosure()
+    $script:Confirm = @{ Text = ("build a new engine in " + $dir + "? the folder is deleted first; this is a full rebuild"); Yes = $act }
 }
 
 function Request-Clean {

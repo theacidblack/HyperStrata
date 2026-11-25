@@ -21,8 +21,22 @@ function Show-App {
     foreach ($m in @($script:Cat.models)) { if ($m.gguf -and (Test-Path -LiteralPath $m.gguf)) { $ready++ } }
     if ($ready -eq 0) { $needSetup = $true }
     if (-not $script:FirstRun) { Start-Boot }
-    if (-not (Test-Path $script:Engine)) { $script:Tab = "Build"; Request-TunedBuild }
-    elseif ($needSetup) { Start-Setup }
+    # The engine is the prerequisite; launchers are the destination. Setup is a
+    # step inside that, never the place an installed lab opens on.
+    if (-not (Test-Path $script:Engine)) {
+        $script:Tab = "Build"
+        Request-TunedBuild
+    } elseif ($script:FirstRun -and $needSetup) {
+        Start-Setup
+    } elseif ($needSetup) {
+        # Engine built, nothing runnable yet: the Models tab is where a folder
+        # becomes launchers.
+        $script:Tab = "Models"
+        $script:Focus = "body"
+    } else {
+        $script:Tab = "Dashboard"
+        $script:Focus = "body"
+    }
     [Console]::Out.Write("$script:E[?25l")
     [Console]::Out.Flush()
     $lastPaint = [DateTime]::MinValue

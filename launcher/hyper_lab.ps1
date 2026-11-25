@@ -1,15 +1,20 @@
 
-param([switch]$SelfTest, [switch]$ConfigTest)
+param([switch]$SelfTest, [switch]$ConfigTest, [switch]$HomeTest)
 
 $ErrorActionPreference = "Stop"
 $Root        = Split-Path -Parent $PSScriptRoot
 $CatalogPath = Join-Path $PSScriptRoot "models.json"
-$BuildCfg    = Join-Path $PSScriptRoot "build.json"
-$Launchers   = Join-Path $Root "launchers"
-$Settings    = Join-Path $Root "launchers\settings"
-$Logs        = Join-Path $Root "logs"
-$Packs       = Join-Path $Root "packs"
-$BackupDir   = Join-Path $Root "backup"
+
+# Everything the lab writes at run time lives OUTSIDE the source tree:
+#   <parent of the source>\hyper-lab\{logs,run,packs,backup,build.json}
+# Override with the LAB_HOME environment variable.
+$LabHome = $env:LAB_HOME
+if ([string]::IsNullOrWhiteSpace($LabHome)) { $LabHome = Join-Path (Split-Path -Parent $Root) "hyper-lab" }
+if (-not (Test-Path $LabHome)) { New-Item -ItemType Directory -Path $LabHome -Force | Out-Null }
+$BuildCfg    = Join-Path $LabHome "build.json"
+$Logs        = Join-Path $LabHome "logs"
+$Packs       = Join-Path $LabHome "packs"
+$BackupDir   = Join-Path $LabHome "backup"
 $EngineOut   = Join-Path $Root "build\hyper.exe"
 $Engine      = $EngineOut
 $LegacyEngine = Join-Path $Root "build-poly\Release\hyper.exe"
@@ -41,7 +46,7 @@ function Save-Catalog($cat) {
     $cat | ConvertTo-Json -Depth 6 | Set-Content $CatalogPath -Encoding UTF8
 }
 function Get-RunConfigPath($m) {
-    $dir = Join-Path $PSScriptRoot "run"
+    $dir = Join-Path $LabHome "run"
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     return (Join-Path $dir ($m.id + ".json"))
 }
@@ -92,7 +97,8 @@ function Get-BuildArgs($b) {
     $abs = Join-Path $Root $b.Dir
     return @{
         Configure = @("-S", $Root, "-B", $abs, "-G", "Visual Studio 17 2022", "-A", "x64",
-                      "-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF",
+                      "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
+                      "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF",
                       "-DCMAKE_CUDA_ARCHITECTURES=$($b.Arch)")
         Build = @("--build", $abs, "--config", "Release", "--target", "strata-poly", "--parallel", $b.Jobs)
         Exe = (Join-Path $abs "Release\strata-poly.exe")
@@ -112,26 +118,41 @@ function Show-EngineStatus {
     if (Test-Path $VisionExe) { Write-Host "  pictures: encoder built" -ForegroundColor Green }
 }
 
-function Show-Home {
+function Get-ReadyModels($cat) {
+    return @($cat.models | Where-Object {
+        (-not [string]::IsNullOrWhiteSpace($_.gguf)) -and (Test-Path $_.gguf)
+    })
+}
+
+function Show-Home($cat) {
     Clear-Host
     Write-Bar "HyperStrata"
     $specs = Get-Specs
-    $b = Get-BuildConfig $specs
-    Write-Host ("  GPU:  " + $specs.GPU + "  (compute " + $specs.CC + ", arch " + $specs.Arch + ")")
-    Write-Host ("  CPU:  " + $specs.CPU + "  (" + $specs.Cores + " cores / " + $specs.Threads + " threads)")
-    Write-Host ("  RAM:  " + $specs.RAM + " GB")
-    Write-Host ""
+    Write-Host ("  GPU: " + $specs.GPU + "  (" + $specs.CC + ")    CPU: " + $specs.Cores + " cores    RAM: " + $specs.RAM + " GB") -ForegroundColor DarkGray
     Show-EngineStatus
-    $cat = Get-Catalog
-    $set = @($cat.models | Where-Object { -not [string]::IsNullOrWhiteSpace($_.gguf) -and (Test-Path $_.gguf) }).Count
-    Write-Host ("  models: " + $set + " of " + @($cat.models).Count + " set up") -ForegroundColor DarkGray
+    Write-Host ("  data: " + $LabHome) -ForegroundColor DarkGray
     Write-Host ""
-    if (-not (Test-Path $Engine)) {
-        Write-Key "B" "Build the engine for this PC   <-- start here"
+    $ready = Get-ReadyModels $cat
+    if ($ready.Count -gt 0) {
+        Write-Host "  Launch a model - press its number:" -ForegroundColor Gray
+        $i = 0
+        foreach ($m in $ready) {
+            $i++
+            $tag = ""
+            if ($m.vision) { $tag = "  pics" }
+            Write-Host ("   [" + $i + "] ") -ForegroundColor Yellow -NoNewline
+            Write-Host ($m.title.PadRight(42)) -NoNewline
+            Write-Host (" " + $m.ctx + " ctx, " + $m.kv + $tag) -ForegroundColor DarkGray
+        }
+    } elseif (Test-Path $Engine) {
+        Write-Host "  no model is set up yet." -ForegroundColor Yellow
+        Write-Host "  open Models, pick one, paste the GGUF path, then run it from here." -ForegroundColor DarkGray
     } else {
-        Write-Key "B" "Build / rebuild the engine"
+        Write-Host "  the engine is not built yet." -ForegroundColor Yellow
     }
-    Write-Key "M" "Models: add a GGUF, set its options, run it"
+    Write-Host ""
+    Write-Key "M" "Models: add a GGUF, set context, KV, sampling, vision, flags"
+    if (Test-Path $Engine) { Write-Key "B" "Rebuild the engine" } else { Write-Key "B" "Build the engine for this PC   <-- start here" }
     Write-Key "E" "Experts heat map"
     Write-Key "U" "Update the engine source, roll back"
     Write-Key "Q" "Quit"
@@ -169,6 +190,7 @@ function Show-Build($specs) {
     Write-Host "  This engine never builds portable; other cards are covered by the arch list." -ForegroundColor DarkGray
     Write-Host ""
     Write-Key "B" "Build now (writes build\hyper.exe)"
+    Write-Key "X" "Delete this build folder and start clean"
     Write-Key "Esc" "back"
     Write-Host ""
     $k = [Console]::ReadKey($true).Key
@@ -184,6 +206,23 @@ function Show-Build($specs) {
         "D"  { $b.Dir = Ask "build folder" $b.Dir; Save-BuildConfig $b; return Show-Build $specs }
         "V"  { if ($b.Vision -eq "1") { $b.Vision = "0" } else { $b.Vision = "1" }; Save-BuildConfig $b; return Show-Build $specs }
         "B"  { Invoke-Build $b; Pause-Any; return Show-Home }
+        "X"  {
+            $ba = Get-BuildArgs $b
+            if (-not (Test-Path $ba.Dir)) { Write-Host "  nothing to clean: the folder does not exist." -ForegroundColor Yellow; Pause-Any; return Show-Build $specs }
+            if (-not (Test-Path (Join-Path $ba.Dir "CMakeCache.txt"))) {
+                Write-Host "  that folder is not a cmake build folder; not touching it." -ForegroundColor Red
+                Pause-Any; return Show-Build $specs
+            }
+            $mb = [math]::Round((Get-ChildItem $ba.Dir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1MB, 0)
+            Write-Host ("  " + $ba.Dir + "  (" + $mb + " MB)") -ForegroundColor Yellow
+            $ans = Read-Host "  type yes to delete it"
+            if ($ans -eq "yes") {
+                Remove-Item $ba.Dir -Recurse -Force
+                Write-Host "  removed; the next build starts clean." -ForegroundColor Green
+            }
+            Pause-Any
+            return Show-Build $specs
+        }
         "Escape" { return }
     }
     return Show-Build $specs
@@ -216,7 +255,11 @@ function Invoke-Build($b) {
     if ($b.Vision -eq "1") {
         Write-Host "  building the picture encoder ..." -ForegroundColor Gray
         $vdir = Join-Path $Root "build-vision"
-        & cmake -S (Join-Path $Root "tools\vision") -B $vdir -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
+        $vargs = @("-S", (Join-Path $Root "tools\vision"), "-B", $vdir, "-G", "Visual Studio 17 2022", "-A", "x64",
+                   "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_PORTABLE=OFF")
+        $ldir = Join-Path $Root "third_party\llama.cpp"
+        if (Test-Path $ldir) { $vargs += @("-DLLAMA_DIR=$ldir") }
+        & cmake @vargs
         if ($LASTEXITCODE -eq 0) { & cmake --build $vdir --config Release --parallel $b.Jobs | Out-Null }
         foreach ($c in @((Join-Path $vdir "bin\Release\strata-vision.exe"), (Join-Path $vdir "bin\strata-vision.exe"))) {
             if (Test-Path $c) { Copy-Item $c $VisionExe -Force; break }
@@ -463,7 +506,7 @@ function Show-Experts {
     }
     Write-Host ""
     Write-Host ("  " + $file) -ForegroundColor DarkGray
-    Write-Host ("  " + $maxLayer + " layers, " + $total + " expert uses, cumulative (written when the engine exits)")
+    Write-Host ("  " + $maxLayer + " layers, " + $total + " expert uses, cumulative; rewritten every 10 s while a model serves")
     Write-Host ""
     $l = 0
     while ($l -le $maxLayer) {
@@ -487,12 +530,26 @@ function Show-Experts {
         Write-Host ("  layer " + $_.L + " expert " + $_.E + "  " + $_.C + " uses")
     }
     try {
-        $st = Invoke-RestMethod -Uri "http://127.0.0.1:8080/v1/stats" -TimeoutSec 2
-        if ($st.lookups) { Write-Host ("  live: " + [math]::Round(100 * $st.hits / $st.lookups, 1) + "% of lookups from the card") -ForegroundColor Cyan }
+        $mt = Invoke-RestMethod -Uri "http://127.0.0.1:8080/metrics" -TimeoutSec 2
+        if ($mt.live) {
+            $line = "  live: " + $mt.live.state
+            if ($mt.live.tok_s) { $line += "   decode " + $mt.live.tok_s + " tok/s" }
+            if ($mt.live.prefill_tok_s_mean) { $line += "   prefill " + $mt.live.prefill_tok_s_mean + " tok/s" }
+            if ($mt.live.prompt_read) { $line += "   read " + $mt.live.prompt_read + "/" + $mt.live.prompt_total }
+            Write-Host $line -ForegroundColor Cyan
+        }
+        if ($mt.requests -and @($mt.requests).Count -gt 0) {
+            $r0 = @($mt.requests)[0]
+            if ($null -ne $r0.hit_rate) {
+                Write-Host ("  last request: " + [math]::Round(100 * $r0.hit_rate, 1) + "% of experts from the card, drafts " + $r0.drafts_accepted + "/" + $r0.drafts_offered) -ForegroundColor Cyan
+            }
+        }
     } catch { }
     Write-Host ""
-    Write-Host "  Live per-expert counters need an engine flag; this map is the profile the engine keeps." -ForegroundColor DarkGray
-    Pause-Any
+    Write-Host "  Per-expert live counters need an engine flag; this map is the profile the engine keeps." -ForegroundColor DarkGray
+    Write-Host "  [R] refresh   any other key   back" -ForegroundColor Yellow
+    $k2 = [Console]::ReadKey($true)
+    if ($k2.Key -eq "R") { return Show-Experts }
 }
 
 function Show-Update {
@@ -542,7 +599,8 @@ function Show-Update {
         $b = Get-BuildConfig $specs
         $args = Get-BuildArgs $b
         $args.Configure = @("-S", $src, "-B", $args.Dir, "-G", "Visual Studio 17 2022", "-A", "x64",
-                            "-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF",
+                            "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
+                            "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF",
                             "-DCMAKE_CUDA_ARCHITECTURES=$($b.Arch)")
         Write-Host ("  building " + (Split-Path $src -Leaf) + " ...") -ForegroundColor Gray
         & cmake @($args.Configure)
@@ -569,6 +627,13 @@ function Show-SelfTest {
     Write-Host "engine: $(Test-Path $Engine)"
 }
 
+if ($HomeTest) {
+    $cat = Get-Catalog
+    if ($env:LAB_MODEL) { $cat.models[0].gguf = $env:LAB_MODEL }
+    Show-Home $cat
+    exit 0
+}
+
 if ($ConfigTest) {
     $s = Get-Specs
     $b = Get-BuildConfig $s
@@ -590,12 +655,24 @@ if ($ConfigTest) {
 
 if ($SelfTest) { Show-SelfTest; exit 0 }
 
+if (-not (Test-Path $Engine)) { Show-Build (Get-Specs) }
+
 while ($true) {
-    Show-Home
-    $k = [Console]::ReadKey($true).Key
-    switch ($k) {
+    $cat = Get-Catalog
+    Show-Home $cat
+    $ready = Get-ReadyModels $cat
+    $k = [Console]::ReadKey($true)
+    if ($k.Key -eq "Escape") { continue }
+    $n = 0
+    if ([int]::TryParse([string]$k.KeyChar, [ref]$n)) {
+        if ($n -ge 1 -and $n -le $ready.Count) {
+            if (Test-Model $ready[$n - 1]) { Start-Model $ready[$n - 1]; Pause-Any }
+        }
+        continue
+    }
+    switch ($k.Key) {
         "B" { Show-Build (Get-Specs) }
-        "M" { Show-Models (Get-Catalog) }
+        "M" { Show-Models $cat }
         "E" { Show-Experts }
         "U" { Show-Update }
         "Q" { Clear-Host; exit 0 }

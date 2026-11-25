@@ -34,6 +34,10 @@ model from the same window.
 - **Update** takes a new unpacked engine source dropped beside this folder as `engine-<name>`,
   rebuilds from it, and keeps the previous `hyper.exe` in `backup\` for a one-key rollback.
 
+Logs, run configs, tokenizer packs and engine backups go to a folder beside the source,
+`hyper-lab\` (override with `LAB_HOME`); the source tree holds only `models.json` and the ignored
+`build\` folder.
+
 Linux builds use `setup.sh`; the lab is Windows PowerShell for now.
 
 ## Tested models

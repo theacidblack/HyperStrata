@@ -18,7 +18,7 @@ function Screen-Update($lay) {
     [void]$body.Add("")
     [void]$body.Add("  " + (Mute "Drop an unpacked engine source beside this folder as engine-<name>, then pick it here."))
     [void]$body.Add("")
-    [void]$body.Add("  " + (CB $script:Accent "MIGRATE FROM AN OLD LAB"))
+    [void]$body.Add("  " + (CB $script:Text "MIGRATE FROM AN OLD LAB"))
     [void]$body.Add("    " + (KC "M") + "  read an old engine folder and apply its model settings and packs")
     if ($script:MigrateReport) {
         [void]$body.Add("    " + (C $script:Ok $script:MigrateReport))
@@ -32,7 +32,7 @@ function Screen-Update($lay) {
         [void]$body.Add("    " + (Mute "no migration yet"))
     }
     [void]$body.Add("")
-    [void]$body.Add("  " + (CB $script:Accent "NEW SOURCES"))
+    [void]$body.Add("  " + (CB $script:Text "NEW SOURCES"))
     if ($cands.Count -eq 0) { [void]$body.Add("    " + (Mute "no engine-* folder found")) }
     $i = 0
     foreach ($c in $cands) {
@@ -45,7 +45,7 @@ function Screen-Update($lay) {
         $i++
     }
     [void]$body.Add("")
-    [void]$body.Add("  " + (CB $script:Accent "BACKUPS"))
+    [void]$body.Add("  " + (CB $script:Text "BACKUPS"))
     if ($backs.Count -eq 0) { [void]$body.Add("    " + (Mute "no backup yet")) }
     $j = 0
     foreach ($bk in $backs) {

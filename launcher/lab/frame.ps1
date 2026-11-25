@@ -77,7 +77,7 @@ function Get-Signal {
 
 function Get-Header($lay, [string]$title) {
     $left = (CB $script:Text " HYPERSTRATA")
-    if (-not $lay.Compact) { $left += (C $script:Dim "  /  ") + (C $script:Accent $title) }
+    if (-not $lay.Compact) { $left += (C $script:Dim "  /  ") + (C $script:Muted $title) }
     $right = (Get-Signal) + " " + (Get-StatusPill)
     $gap = $lay.Inner - (Vis $left).Length - (Vis $right).Length
     if ($gap -lt 1) { return (Fit $left $lay.Inner) }
@@ -92,10 +92,11 @@ function Get-TabBar($lay) {
     for ($i = 0; $i -lt $names.Count; $i++) {
         $t = $names[$i]
         if ($script:Tabs[$i] -eq $script:Tab) {
-            $tabBg = $script:Accent
-            if ($script:Focus -eq "tabs") { $tabBg = $script:Accent2 }
-            if ($script:Ansi) { $parts += "$e[1m$e[48;2;${tabBg}m$e[38;2;26;14;4m " + $t + " $e[0m" }
-            else { $parts += "[" + $t + "]" }
+            if ($script:Focus -eq "tabs") {
+                $parts += (BG $script:SelBg (" " + $t + " ") $script:Accent)
+            } else {
+                $parts += (CB $script:Accent (" " + $t + " "))
+            }
         } else {
             $parts += (C $script:Muted (" " + $t + " "))
         }
@@ -108,26 +109,23 @@ function Build-Lines($lay, $view) {
     if ($lay.TooSmall) {
         return @("Window too small: need 54 x 14, now " + $lay.W + " x " + $lay.H)
     }
-    $b = $script:B
-    $v = [string]$b.V
-    $h = [string]$b.H
-    $phase = [int](((Get-Date) - $script:T0).TotalMilliseconds / 120)
+    $h = [string]$script:B.H
     $lines = New-Object System.Collections.ArrayList
-    [void]$lines.Add((Border-Line $lay.W ([string]$b.TL) ([string]$b.TR) $h $phase))
     $title = $view.Title
     if (-not $title) { $title = $script:Tab }
-    [void]$lines.Add($v + (Fit (Get-Header $lay $title) $lay.Inner) + $v)
-    [void]$lines.Add($v + (Get-TabBar $lay) + $v)
-    [void]$lines.Add($v + (C $script:Dim ($h * $lay.Inner)) + $v)
+    [void]$lines.Add((Fit (Get-Header $lay $title) $lay.W))
+    [void]$lines.Add((Fit (Get-TabBar $lay) $lay.W))
+    [void]$lines.Add((C $script:Dim ($h * $lay.W)))
 
     $body = @($view.Body)
     if ($body.Count -gt $lay.Body) { $body = @($body[0..($lay.Body - 1)]) }
     while ($body.Count -lt $lay.Body) { $body += "" }
-    foreach ($line in $body) { [void]$lines.Add($v + (Fit $line $lay.Inner) + $v) }
+    foreach ($line in $body) { [void]$lines.Add((Fit $line $lay.W)) }
 
-    [void]$lines.Add($v + (C $script:Dim ($h * $lay.Inner)) + $v)
-    [void]$lines.Add($v + (Fit $view.Hint $lay.Inner) + $v)
-    [void]$lines.Add((Border-Line $lay.W ([string]$b.BL) ([string]$b.BR) $h $phase))
+    [void]$lines.Add((C $script:Dim ($h * $lay.W)))
+    [void]$lines.Add((Fit $view.Hint $lay.W))
+    while ($lines.Count -lt $lay.H) { [void]$lines.Add((" " * $lay.W)) }
+    if ($lines.Count -gt $lay.H) { $lines.RemoveRange($lay.H, $lines.Count - $lay.H) }
     return @($lines)
 }
 

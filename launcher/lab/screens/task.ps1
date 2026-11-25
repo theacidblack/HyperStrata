@@ -15,7 +15,7 @@ function Get-TaskStage($t) {
 
 function Get-TaskLine($line) {
     $s = "$line"
-    if ($s -match '^\s*\[stage\]') { return (CB $script:Accent $s) }
+    if ($s -match '^\s*\[stage\]') { return (CB $script:Text $s) }
     if ($s -match '^\s*\[WARN\]') { return (C $script:Warn $s) }
     if ($s -match '(?i)\berror\b|fatal error') { return (C $script:Bad $s) }
     return (C $script:Log $s)

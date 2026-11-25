@@ -1,16 +1,16 @@
 # HyperStrata lab - theme, palette and text helpers.
 # Low-key black field, orange and amber, thin edges, no noise.
 
-$script:Accent  = "255;138;30"
-$script:Accent2 = "255;176;64"
-$script:Ok      = "74;222;128"
-$script:Warn    = "255;176;64"
-$script:Bad     = "248;113;113"
+$script:Accent  = "224;164;88"
+$script:Accent2 = "146;138;128"
+$script:Ok      = "106;190;140"
+$script:Warn    = "230;180;90"
+$script:Bad     = "216;120;120"
 $script:Text    = "232;226;216"
-$script:Log     = "200;190;176"
-$script:Muted   = "150;142;130"
-$script:Dim     = "96;82;66"
-$script:SelBg   = "42;26;12"
+$script:Log     = "196;186;172"
+$script:Muted   = "146;138;128"
+$script:Dim     = "78;70;60"
+$script:SelBg   = "40;36;32"
 
 function C([string]$rgb, [string]$text) {
     if (-not $script:Ansi) { return "$text" }

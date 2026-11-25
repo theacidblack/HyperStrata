@@ -16,7 +16,7 @@ function Screen-Build($lay) {
         [void]$body.Add("  " + (C $script:Ok "toolchain and NVIDIA card look ready"))
     }
     [void]$body.Add("")
-    [void]$body.Add("  " + (CB $script:Accent "THIS BUILD"))
+    [void]$body.Add("  " + (CB $script:Text "THIS BUILD"))
     $cache = Join-Path $ba.Dir "CMakeCache.txt"
     $cfg = "new folder"
     if (Test-Path $cache) { $cfg = "configured" }
@@ -48,7 +48,7 @@ function Screen-Build($lay) {
         [void]$body.Add("     " + (C $script:Text "last log  ") + (Mute "none yet"))
     }
     $tuned = Get-TunedBuild $specs
-    [void]$body.Add("  " + (CB $script:Accent "TUNED FOR THIS PC"))
+    [void]$body.Add("  " + (CB $script:Text "TUNED FOR THIS PC"))
     [void]$body.Add("     " + (Mute "arch    ") + (C $script:Ok $tuned.Arch) + (Mute "   " + $specs.GPU))
     [void]$body.Add("     " + (Mute "jobs    ") + (C $script:Ok $tuned.Jobs) + (Mute ("   " + $specs.Cores + " cores, native CPU")))
     [void]$body.Add("     " + (C $script:Text "O builds it") + (Mute "   C, J, F, V change it by hand"))
@@ -63,7 +63,7 @@ function Screen-Build($lay) {
     [void]$body.Add("  " + (C $script:Muted "configure  ") + (C $script:Log $confText))
     [void]$body.Add("  " + (C $script:Muted "build      ") + (C $script:Log $buildText))
     [void]$body.Add("")
-    [void]$body.Add("  " + (CB $script:Accent "PRESETS"))
+    [void]$body.Add("  " + (CB $script:Text "PRESETS"))
     $presets = @(
         @("1", "RTX 20 (Turing)", "arch 75-real"),
         @("2", "RTX 30 (Ampere)", "arch 86-real"),
@@ -78,7 +78,7 @@ function Screen-Build($lay) {
         [void]$body.Add("   " + (KC $p[0]) + $mark + "  " + (C $script:Text $p[1].PadRight(20)) + (Mute $p[2]))
     }
     [void]$body.Add("")
-    [void]$body.Add("  " + (CB $script:Accent "SETTINGS"))
+    [void]$body.Add("  " + (CB $script:Text "SETTINGS"))
     [void]$body.Add("     " + (C $script:Text "arch      ") + (C $script:Warn $b.Arch) + (Mute "   C change"))
     [void]$body.Add("     " + (C $script:Text "jobs      ") + (C $script:Warn $b.Jobs) + (Mute "   J change"))
     [void]$body.Add("     " + (C $script:Text "dir       ") + (C $script:Warn $b.Dir) + (Mute "   F change"))

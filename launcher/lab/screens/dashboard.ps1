@@ -19,7 +19,7 @@ function Screen-Dashboard($lay) {
         $right = New-Object System.Collections.ArrayList
 
         [void]$left.Add("")
-        [void]$left.Add("  " + (CB $script:Accent "MODELS") + (Mute ("   " + $readyCount + " of " + $all.Count + " files ready")))
+        [void]$left.Add("  " + (CB $script:Text "MODELS") + (Mute ("   " + $readyCount + " of " + $all.Count + " files ready")))
         [void]$left.Add("")
         $nw = [Math]::Max(10, $lw - 30)
         [void]$left.Add("    " + (Mute "MODEL".PadRight($nw)) + "  " + (Mute "CTX".PadLeft(7)) + "  " + (Mute "KV".PadRight(5)) + "  " + (Mute "FILE"))
@@ -43,7 +43,7 @@ function Screen-Dashboard($lay) {
             $i++
         }
 
-        [void]$right.Add("  " + (CB $script:Accent "ENGINE"))
+        [void]$right.Add("  " + (CB $script:Text "ENGINE"))
         if (Test-Path $script:Engine) {
             $e = Get-Item $script:Engine
             $rel = $e.FullName
@@ -57,7 +57,7 @@ function Screen-Dashboard($lay) {
         if (Test-Path $script:VisionExe) { $pic = "ready" }
         [void]$right.Add("   " + (Mute "pictures  ") + (C $script:Muted $pic))
         [void]$right.Add("")
-        [void]$right.Add("  " + (CB $script:Accent "SERVER"))
+        [void]$right.Add("  " + (CB $script:Text "SERVER"))
         $si = Get-ServerInfoCached
         if ($si.Running) {
             [void]$right.Add("   " + (C $script:Ok "running") + (C $script:Text ("   " + $si.Model)))
@@ -67,7 +67,7 @@ function Screen-Dashboard($lay) {
             [void]$right.Add("")
         }
         [void]$right.Add("")
-        [void]$right.Add("  " + (CB $script:Accent "LIVE"))
+        [void]$right.Add("  " + (CB $script:Text "LIVE"))
         $lv = $script:Live
         if ($lv) {
             $tok = Fmt (Val $lv "live.tok_s" $null) 1
@@ -94,7 +94,7 @@ function Screen-Dashboard($lay) {
             [void]$right.Add("   " + (Mute "start a model with enter"))
         }
         [void]$right.Add("")
-        [void]$right.Add("  " + (CB $script:Accent "LAB"))
+        [void]$right.Add("  " + (CB $script:Text "LAB"))
         $short = $LabHome
         if ($short.Length -gt ($rw - 8)) { $short = "..." + $short.Substring($short.Length - ($rw - 11)) }
         [void]$right.Add("   " + (Mute "data  ") + (C $script:Muted $short))
@@ -105,7 +105,7 @@ function Screen-Dashboard($lay) {
         $runTitle = "RUN"
         if (-not $siRun.Running -and $runLines.Count -gt 0) { $runTitle = "LAST RUN" }
         [void]$left.Add("")
-        [void]$left.Add("  " + (CB $script:Accent $runTitle))
+        [void]$left.Add("  " + (CB $script:Text $runTitle))
         if ($runLines.Count -eq 0) {
             [void]$left.Add("   " + (Mute "no run output yet"))
             [void]$left.Add("   " + (Mute "start a model with Enter and the engine feed appears here"))
@@ -168,11 +168,11 @@ function Screen-Dashboard($lay) {
             $sum = "$($rs.Phase)"
             if ($rs.Prefill) { $sum += "   " + $rs.Prefill + " prefill" }
             if ($rs.Rate) { $sum += "   " + $rs.Rate + " tok/s" }
-            [void]$body.Add("  " + (CB $script:Accent "RUN") + "  " + (C $pcol $sum))
+            [void]$body.Add("  " + (CB $script:Text "RUN") + "  " + (C $pcol $sum))
             if ($body.Count -lt ($lay.Body - 1)) { [void]$body.Add("   " + (C $script:Log $rs.Last)) }
         }
         [void]$body.Add("")
-        [void]$body.Add("  " + (CB $script:Accent "MODELS") + (Mute ("   " + $readyCount + " of " + $all.Count + " files ready")))
+        [void]$body.Add("  " + (CB $script:Text "MODELS") + (Mute ("   " + $readyCount + " of " + $all.Count + " files ready")))
         $showMeta = -not $lay.Compact
         if ($showMeta) { $nw = [Math]::Max(10, $lay.Inner - 30) } else { $nw = [Math]::Max(10, $lay.Inner - 12) }
         $i = 0

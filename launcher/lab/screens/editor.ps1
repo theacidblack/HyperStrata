@@ -68,7 +68,7 @@ function Screen-Editor($lay) {
     for ($r = $start; $r -lt $rows.Count -and $body.Count -lt ($lay.Body - 1); $r++) {
         $row = $rows[$r]
         if ($row.T -eq "g") {
-            [void]$body.Add("  " + (CB $script:Accent $row.Text))
+            [void]$body.Add("  " + (CB $script:Text $row.Text))
             continue
         }
         $f = $row.F

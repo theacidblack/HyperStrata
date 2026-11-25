@@ -407,7 +407,7 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
             mmproj  = $m.mmproj
             model   = $m.gguf
             gpu     = $false
-            elastic = $false
+            elastic = $true
         }
     }
     $cfg | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $out -Encoding UTF8

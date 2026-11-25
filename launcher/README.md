@@ -16,7 +16,7 @@
 | `lab\boot.ps1` | boot show, any key skips |
 | `lab\input.ps1` | keys, confirm and input overlays, dispatch |
 | `lab\main.ps1` | startup state and the event loop |
-| `lab\screens\` | one file per screen: dashboard, models, editor, build, experts, logs, logview, update, picker, task |
+| `lab\screens\` | one file per screen: dashboard, models, editor, build, experts, logs, logview, update, picker, task, setup |
 | `models.json` | the supported models and their settings. It seeds the lab's copy, which the lab edits afterwards. |
 
 Everything the lab writes at run time lives outside the source tree:
@@ -45,7 +45,7 @@ arrows also switch tabs, except on Experts where they move the expert cursor.
 | tab | what it does |
 | --- | --- |
 | Dashboard | engine, pictures and server state; live rates; the model list |
-| Models | the catalog; `Enter` opens the editor |
+| Models | the catalog; `Enter` opens the editor; `O` scans a model folder |
 | Build | hardware, the resolved generator, the installed engine, CUDA presets, settings; `B` builds |
 | Experts | the expert heat map and the live rate |
 | Logs | one log per model plus every build log, with a scrolling viewer |
@@ -82,6 +82,19 @@ encoder no longer collide.
 
 Update: `Enter` builds the selected source; the current binary is saved to `backup\` first.
 `1`..`9` restores a backup after a `y/n` question. `M` migrates settings from an old lab.
+
+## First start
+
+The first start opens a setup screen. It lists the folders the lab knows, plus your profile folder.
+`M` types any folder. `Enter` scans the selected folder for `.gguf` files, up to three levels deep.
+
+The scan pairs each model with its `mmproj` file, in the same folder or in a folder beside it. It then
+fills the seven covered launchers by family and quant: Qwen Q4/Q5/Q6, Tiel Q4/Q5, Flint Q4 and Inkling
+Q4. A folder with several quants of one model fills several launchers.
+
+`W` / `S` select a launcher, and the line below explains what it is. `P` picks another file, `M` types a
+path, `E` opens the full editor, `F` goes back to the folder list. `Enter` saves all of them. `Esc`
+skips, and the presets stay. On the Models tab, `O` opens the same folder scan later.
 
 ## Migrate from an old lab
 

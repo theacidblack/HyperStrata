@@ -95,6 +95,7 @@ try { $Host.UI.RawUI.WindowTitle = "HyperStrata Lab" } catch { }
 . (Join-Path $LabCode "screens\update.ps1")
 . (Join-Path $LabCode "screens\picker.ps1")
 . (Join-Path $LabCode "screens\task.ps1")
+. (Join-Path $LabCode "screens\setup.ps1")
 . (Join-Path $LabCode "input.ps1")
 . (Join-Path $LabCode "main.ps1")
 

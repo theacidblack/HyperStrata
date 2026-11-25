@@ -18,6 +18,7 @@ function Show-App {
     }
     if (-not (Test-Path $script:Engine)) { $script:Tab = "Build" }
     Start-Boot
+    if ($script:FirstRun) { Start-Setup }
     [Console]::Out.Write("$script:E[?25l")
     [Console]::Out.Flush()
     while (-not $script:Quit) {
@@ -67,6 +68,7 @@ function Get-Screen($lay) {
         "editor"  { $view = Screen-Editor $lay }
         "picker"  { $view = Screen-Picker $lay }
         "logview" { $view = Screen-LogView $lay }
+        "setup"   { $view = Screen-Setup $lay }
         default {
             switch ($script:Tab) {
                 "Models"  { $view = Screen-Models $lay }

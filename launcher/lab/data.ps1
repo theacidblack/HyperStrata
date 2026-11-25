@@ -67,6 +67,7 @@ function Get-Catalog {
         $defaults = Read-JsonArray $CatalogDefaults
         $seed = [ordered]@{ models = @($defaults) }
         $seed | ConvertTo-Json -Depth 10 | Set-Content $UserCatalog -Encoding UTF8
+        $script:FirstRun = $true
         return $seed
     }
     # The lab's copy is authoritative once seeded: a model removed in the lab stays removed.
@@ -294,14 +295,18 @@ function Get-SearchRoots {
 function Get-FamilyGuess($name) {
     if ($name -match '(?i)inkling') { return "inkling2" }
     if ($name -match '(?i)flint') { return "flint" }
-    if ($name -match '(?i)qwen3\.6|qwen36|tiel|kat-coder|kat-agent') { return "qwen36" }
+    if ($name -match '(?i)tiel') { return "tiel36" }
+    if ($name -match '(?i)qwen3\.6|qwen36|kat-coder|kat-agent') { return "qwen36" }
     return ""
 }
 
-function Find-Ggufs {
+function Find-Ggufs([string[]]$Roots) {
+    $scan = @(Get-SearchRoots)
+    if ($Roots -and $Roots.Count -gt 0) { $scan = @($Roots) }
     $found = @()
-    foreach ($r in (Get-SearchRoots)) {
-        $files = Get-ChildItem $r -Recurse -Filter *.gguf -File -ErrorAction SilentlyContinue -Depth 3
+    foreach ($r in $scan) {
+        if (-not $r -or -not (Test-Path -LiteralPath $r)) { continue }
+        $files = Get-ChildItem -LiteralPath $r -Recurse -Filter *.gguf -File -ErrorAction SilentlyContinue -Depth 3
         foreach ($f in $files) { $found += $f }
     }
     return @($found | Sort-Object FullName -Unique)
@@ -316,12 +321,32 @@ function Find-Mmproj($gguf) {
         foreach ($x in $c) { if ($x.Name -match [regex]::Escape($base)) { return $x.FullName } }
         return $c[0].FullName
     }
+    # Unsloth keeps the mmproj beside the model folder, not inside it.
+    $parent = Split-Path -Parent $dir
+    if (-not $parent -or -not (Test-Path -LiteralPath $parent)) { return "" }
+    $pool = @(Get-ChildItem -LiteralPath $parent -Filter "*mmproj*.gguf" -File -ErrorAction SilentlyContinue)
+    foreach ($sub in @(Get-ChildItem -LiteralPath $parent -Directory -ErrorAction SilentlyContinue)) {
+        $pool += @(Get-ChildItem -LiteralPath $sub.FullName -Filter "*mmproj*.gguf" -File -ErrorAction SilentlyContinue)
+    }
+    if ($pool.Count -eq 0) { return "" }
+    $tokens = @((Split-Path -Leaf $gguf).ToLowerInvariant() -split '[^a-z0-9.]+' |
+        Where-Object { $_.Length -ge 3 -and $_ -notmatch '^(gguf|mtp|ud|q[0-9]|of)$' })
+    $best = $null
+    $bestScore = 0
+    foreach ($x in $pool) {
+        $n = $x.Name.ToLowerInvariant()
+        $sc = 0
+        foreach ($t in $tokens) { if ($n.Contains($t)) { $sc++ } }
+        if ($sc -gt $bestScore) { $bestScore = $sc; $best = $x }
+    }
+    if ($best -and $bestScore -gt 0) { return $best.FullName }
+    if ($pool.Count -eq 1) { return $pool[0].FullName }
     return ""
 }
 
-function Get-Discovered {
+function Get-Discovered([string[]]$Roots) {
     $models = @()
-    foreach ($f in (Find-Ggufs)) {
+    foreach ($f in (Find-Ggufs $Roots)) {
         if ($f.Name -match '(?i)dspark|^mmproj|mmproj-') { continue }
         if ($f.Name -match '(?i)-0000[0-9]-of-|\.part$') { continue }
         if ($f.Length -lt 200MB) { continue }

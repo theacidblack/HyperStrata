@@ -32,7 +32,7 @@ function Screen-Models($lay) {
         $i++
     }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Hints @(@("w/s", "select"), @("enter", "edit"), @("n", "new"), @("del", "remove"), @("p", "pick file"), @("esc", "back")))
+    $hint = (Hints @(@("w/s", "select"), @("enter", "edit"), @("n", "new"), @("del", "remove"), @("p", "pick file"), @("o", "folder"), @("esc", "back")))
     return @{ Body = @($body); Hint = $hint; Title = "Models" }
 }
 
@@ -44,6 +44,7 @@ function Handle-ModelsKey($k) {
     if ($kn -eq "DownArrow" -or $kc -eq "S") { Move-Sel ([ref]$script:ModelSel) 1 $all.Count; return $true }
     if ($kn -eq "Enter") { if ($all.Count -gt 0) { Open-Editor $script:ModelSel }; return $true }
     if ($kc -eq "N") { New-Model; return $true }
+    if ($kc -eq "O") { Start-Setup; return $true }
     if ($kc -eq "P" -and $all.Count -gt 0) { Open-Picker $all[$script:ModelSel] "tab" 0; return $true }
     if ($kn -eq "Delete" -and $all.Count -gt 0) {
         $idx = $script:ModelSel

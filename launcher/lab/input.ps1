@@ -105,6 +105,26 @@ function Apply-Input($in, [string]$value) {
         $script:Mode = "editor"
         return
     }
+    if ($in.Kind -eq "setup-folder") {
+        if ($v.Length -eq 0) { return }
+        if (-not (Test-Path -LiteralPath $v -PathType Container)) { Toast "that folder does not exist"; return }
+        Scan-SetupFolder $v
+        return
+    }
+    if ($in.Kind -eq "setup-path") {
+        if ($v.Length -eq 0) { return }
+        $m = $in.Model
+        if ($m) {
+            if (-not (Test-Path -LiteralPath $v)) { Toast "that path does not exist"; return }
+            $m.gguf = $v
+            $fam = Get-FamilyGuess (Split-Path -Leaf $v)
+            if ($fam) { $m.family = $fam }
+            $mm = Find-Mmproj $v
+            if ($mm) { $m.mmproj = $mm }
+            Toast "path set"
+        }
+        return
+    }
     if ($in.Kind -eq "copy") {
         if ($v.Length -eq 0) { return }
         $srcIdx = $script:EditIndex
@@ -173,6 +193,7 @@ function Handle-Key($k) {
         "editor"  { Handle-EditorKey $k; return }
         "picker"  { Handle-PickerKey $k; return }
         "logview" { Handle-LogViewKey $k; return }
+        "setup"   { Handle-SetupKey $k; return }
     }
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()

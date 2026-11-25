@@ -512,11 +512,11 @@ function Get-LiveLine {
     try {
         $mt = Invoke-RestMethod -Uri "http://127.0.0.1:8080/metrics" -TimeoutSec 1
         $lv = $mt.live
-        $rate = $null
-        if ($lv.state -eq "reading") { $rate = $lv.prefill_tok_s_mean }
-        elseif ($lv.state -eq "generating") { $rate = $lv.tok_s }
-        if ($rate -and ($null -ne $lv.elapsed_s)) {
-            return ("  " + [math]::Round([double]$rate) + " tok/s, " + [math]::Round([double]$lv.elapsed_s) + " s")
+        $tag = $null; $rate = $null
+        if ($lv.state -eq "reading") { $tag = "read"; $rate = $lv.prefill_tok_s_mean }
+        elseif ($lv.state -eq "generating") { $tag = "dec"; $rate = $lv.tok_s }
+        if ($tag -and $rate -and ($null -ne $lv.elapsed_s)) {
+            return ("  " + $tag + " " + [math]::Round([double]$rate) + "t/s " + [math]::Round([double]$lv.elapsed_s) + "s")
         }
         return ("  " + $lv.state)
     } catch { return "  no server on 8080" }

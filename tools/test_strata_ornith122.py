@@ -276,7 +276,7 @@ class TestModelRegistryDescribe(unittest.TestCase):
         strata_tokenizer.extract(self.gguf_path, self.pack_dir)
 
         # Generate fake binary executable so describe() marks engine as present
-        self.fake_exe = self.tmp_dir / "strata-poly.exe"
+        self.fake_exe = self.tmp_dir / "hyper.exe"
         self.fake_exe.write_bytes(b"MZ\x90\x00")
 
     def tearDown(self):
@@ -473,7 +473,7 @@ class TestFrontendReasoningAndTools(unittest.TestCase):
 
 
 class TestQwen35LoadGeometryChecks(unittest.TestCase):
-    """Test mathematical and dimension rules from strata-poly's Qwen35::load_geometry() and Engine::load_shape()."""
+    """Test mathematical and dimension rules from hyper's Qwen35::load_geometry() and Engine::load_shape()."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -529,7 +529,7 @@ class TestQwen35LoadGeometryChecks(unittest.TestCase):
         self.assertEqual(d_inner, v_heads * s_dim)
         self.assertEqual(conv_dim, 12288)
 
-        # 5. M-RoPE Sections Check (src/poly/qwen35.cpp:77-80)
+        # 5. M-RoPE Sections Check (src/hyper/qwen35.cpp:77-80)
         sections = self.meta["qwen35moe.rope.dimension_sections"]
         self.assertGreaterEqual(len(sections), 3)
         covered = sum(sections[:4])

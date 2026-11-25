@@ -38,7 +38,7 @@ def run(binary, model, kv, ids, a, follow=None):
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", required=True)
-    ap.add_argument("--bin", default=str(ROOT / "build" / "strata-poly"))
+    ap.add_argument("--bin", default=str(ROOT / "build" / "hyper"))
     ap.add_argument("--ref", default="fp16", help="the arm whose greedy picks are the reference (default fp16)")
     ap.add_argument("--kv", default="q8_0", help="the arm under test (default q8_0)")
     ap.add_argument("--prompts", type=int, default=5)

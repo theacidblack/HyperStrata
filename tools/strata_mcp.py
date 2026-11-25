@@ -109,7 +109,7 @@ FALLBACK_FAMILIES = {
                  "tag": "dsv4-", "engine": "poly", "vision": False, "experimental": True,
                  "models": {"UD-IQ2_XXS": {"about": "2-bit i-quant experts (Unsloth Dynamic), 3-bit and MXFP4 where "
                                                     "they write", "download_gb": 90.9, "ram_gb": 72, "arena_gb": 83.9}}},
-    "lfm25": {"title": "LFM2.5-24B-A2B", "about": "on the strata-poly engine: one NVIDIA card, Linux or Windows; a "
+    "lfm25": {"title": "LFM2.5-24B-A2B", "about": "on the hyper engine: one NVIDIA card, Linux or Windows; a "
                                                    "15 GB file, ~20 GB of RAM beside an 8 GB card; four other sizes "
                                                    "too, no images",
               "tag": "lfm25-", "engine": "poly", "vision": False, "experimental": True,
@@ -123,7 +123,7 @@ FALLBACK_FAMILIES = {
                                         "download_gb": 21.9, "ram_gb": 27, "arena_gb": 20.9},
                          "Q8_0": {"about": "8-bit throughout: the closest to the model as trained",
                                   "download_gb": 25.5, "ram_gb": 31, "arena_gb": 24.4}}},
-    "flint": {"title": "Flint 40B-A2.5B", "about": "on the strata-poly engine: one NVIDIA card, Linux or Windows; a "
+    "flint": {"title": "Flint 40B-A2.5B", "about": "on the hyper engine: one NVIDIA card, Linux or Windows; a "
                                                     "25 GB file, ~29 GB of RAM beside an 8 GB card; three other sizes "
                                                     "too, no images",
               "tag": "flint-", "engine": "poly", "vision": False, "experimental": True,
@@ -136,7 +136,7 @@ FALLBACK_FAMILIES = {
                          "Q8_0": {"about": "8-bit throughout: the closest to the model as trained",
                                   "download_gb": 42.3, "ram_gb": 46, "arena_gb": 40.2}}},
     "kolibri": {"title": "Kolibri 1",
-                "about": "on the strata-poly engine, with the kolibri1 patch: Linux or Windows, one or two NVIDIA cards "
+                "about": "on the hyper engine, with the kolibri1 patch: Linux or Windows, one or two NVIDIA cards "
                          "(run on 32 GB, and on 12 GB under Windows); a 48 GB file, ~52 GB of RAM beside an 8 GB "
                          "card; two other sizes too, no images",
                 "tag": "kolibri1-", "engine": "poly", "vision": False, "experimental": True,
@@ -147,7 +147,7 @@ FALLBACK_FAMILIES = {
                            "Q3_K_M": {"about": "3-bit: the least RAM that still reads well",
                                       "download_gb": 37.5, "ram_gb": 42, "arena_gb": 35.8}}},
     # a family with sizes of its own ("models"): two of these have a size of one name
-    "qwen36": {"title": "Qwen3.6-35B-A3B", "about": "on the strata-poly engine: one NVIDIA card, Linux or Windows; a "
+    "qwen36": {"title": "Qwen3.6-35B-A3B", "about": "on the hyper engine: one NVIDIA card, Linux or Windows; a "
                                                      "17 GB file, ~21 GB of RAM beside an 8 GB card; a smaller and a "
                                                      "larger size too",
                "tag": "qwen36-", "engine": "poly", "vision": True, "experimental": True,
@@ -157,7 +157,7 @@ FALLBACK_FAMILIES = {
                                          "download_gb": 12.6, "ram_gb": 17, "arena_gb": 10.8},
                           "UD-Q4_K_M": {"about": "4-bit experts (Unsloth Dynamic), 5- and 6-bit where they write",
                                         "download_gb": 22.7, "ram_gb": 27, "arena_gb": 20.1}}},
-    "clover": {"title": "Clover-35B-A3B-Preview", "about": "on the strata-poly engine: one NVIDIA card, Linux or "
+    "clover": {"title": "Clover-35B-A3B-Preview", "about": "on the hyper engine: one NVIDIA card, Linux or "
                                                             "Windows; a 17 GB file, ~20 GB of RAM beside an 8 GB card; "
                                                             "a smaller and a larger size too, no images",
                "tag": "clover-", "engine": "poly", "vision": False, "experimental": True,
@@ -177,7 +177,7 @@ FALLBACK_FAMILIES = {
                                           "download_gb": 14.4, "ram_gb": 18, "arena_gb": 12.9},
                           "APEX-I-QUALITY": {"about": "4- to 6-bit experts (APEX)",
                                              "download_gb": 23.7, "ram_gb": 28, "arena_gb": 21.6}}},
-    "gemma4": {"title": "Gemma 4 26B-A4B", "about": "on the strata-poly engine too; a 13 GB file, ~18 GB of RAM beside an 8 GB "
+    "gemma4": {"title": "Gemma 4 26B-A4B", "about": "on the hyper engine too; a 13 GB file, ~18 GB of RAM beside an 8 GB "
                                                      "card; a smaller and a larger size too", "tag": "gemma4-",
                "engine": "poly", "vision": True, "experimental": True,
                "models": {"UD-Q3_K_M": {"about": "3-bit experts (Unsloth Dynamic), and Google's draft model for it",
@@ -209,7 +209,7 @@ FALLBACK_FAMILIES = {
                             "Q6_K": {"about": "6-bit experts (K-quant)",
                                      "download_gb": 28.5, "ram_gb": 31, "arena_gb": 26.4}}},
     "ornith122": {"title": "Ornith 1.5 122B",
-                  "about": "on the strata-poly engine: one NVIDIA card, Linux or Windows; a 60 GB file, ~47 GB of RAM beside a 24 GB card; 5 sizes, images",
+                  "about": "on the hyper engine: one NVIDIA card, Linux or Windows; a 60 GB file, ~47 GB of RAM beside a 24 GB card; 5 sizes, images",
                   "tag": "ornith122-", "engine": "poly", "vision": True, "experimental": True,
                   "models": {"UD-Q3_K_XL": {"about": "3-bit i-quant experts, 4-bit where they write: the daily choice",
                                             "download_gb": 59.8, "ram_gb": 47, "arena_gb": 53.3},

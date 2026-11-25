@@ -16,7 +16,7 @@ class SharedGdnBoundary(unittest.TestCase):
         cmake = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8')
         target = re.search(r'add_executable\(gdn_mma_test\s+([^)]*)\)', cmake)
         self.assertIsNotNone(target, 'missing standalone shared-kernel consumer')
-        self.assertNotIn('src/poly/', target.group(1))
+        self.assertNotIn('src/hyper/', target.group(1))
         link = re.search(r'target_link_libraries\(gdn_mma_test\s+([^)]*)\)', cmake)
         self.assertIsNotNone(link)
         self.assertNotIn('strata_poly', link.group(1))

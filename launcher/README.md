@@ -75,10 +75,12 @@ directly.
 Models: `N` new, `Delete` removes, `P` picks a GGUF. Editor: `Enter` edits a field, `P` picks a file,
 `V` toggles pictures, `R` runs, `C` copies, `Delete` removes.
 
-Build: `B` builds incrementally, `N` deletes the build folder and builds a new engine, `X` cleans the build folder, `1`..`6` sets a CUDA preset, `C` / `J` / `F`
-edits arch, jobs and folder, `V` toggles the picture encoder. `W` / `S` scroll the page. The page
-shows each build folder's own CMake generator, so a Visual Studio engine and a Ninja picture
-encoder no longer collide.
+Build: the page reads this PC's GPU, compute capability, cores and RAM, and shows a tuned build:
+the card's exact architecture with `-real`, and one job per core less one. `O` builds that after a
+`y/n` question. `B` builds incrementally, `N` deletes the build folder and builds a new engine, `X`
+cleans the build folder, `1`..`6` sets a CUDA preset, `C` / `J` / `F` edits arch, jobs and folder,
+`V` toggles the picture encoder. `W` / `S` scroll the page. The page shows each build folder's own
+CMake generator, so a Visual Studio engine and a Ninja picture encoder no longer collide.
 
 Update: `Enter` builds the selected source; the current binary is saved to `backup\` first.
 `1`..`9` restores a backup after a `y/n` question. `M` migrates settings from an old lab.

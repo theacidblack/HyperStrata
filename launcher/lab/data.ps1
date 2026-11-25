@@ -125,8 +125,10 @@ function Get-Specs {
         "8.9" { $arch = "89" } "9.0" { $arch = "90" } "12.0" { $arch = "120" }
     }
     $recThreads = [math]::Max(1, [math]::Floor($cpu.NumberOfCores * 0.75))
+    $archReal = $arch
+    if ($arch) { $archReal = "$arch-real" }
     return [ordered]@{
-        GPU = $gpu; CC = $cc; Arch = $arch; Vendor = $vendor
+        GPU = $gpu; CC = $cc; Arch = $arch; ArchReal = $archReal; Vendor = $vendor
         CPU = $cpu.Name.Trim(); Cores = $cpu.NumberOfCores; Threads = $cpu.NumberOfLogicalProcessors
         RAM = $ram; RecThreads = $recThreads
     }
@@ -144,8 +146,17 @@ function Get-BuildConfig($specs) {
             return [ordered]@{ Arch = "$($c.arch)"; Jobs = "$($c.jobs)"; Dir = "$($c.dir)"; Vision = "$($c.vision)" }
         } catch { }
     }
-    $jobs = [math]::Max(2, [math]::Floor($specs.Cores / 2))
-    return [ordered]@{ Arch = $specs.Arch; Jobs = "$jobs"; Dir = "build-hyper"; Vision = "1" }
+    $jobs = [math]::Max(2, $specs.Cores - 1)
+    $arch = $specs.ArchReal
+    if (-not $arch) { $arch = $specs.Arch }
+    return [ordered]@{ Arch = $arch; Jobs = "$jobs"; Dir = "build-hyper"; Vision = "1" }
+}
+
+function Get-TunedBuild($specs) {
+    $arch = $specs.ArchReal
+    if (-not $arch) { $arch = $specs.Arch }
+    $jobs = [math]::Max(2, $specs.Cores - 1)
+    return @{ Arch = $arch; Jobs = "$jobs" }
 }
 
 function Save-BuildConfig($b) {

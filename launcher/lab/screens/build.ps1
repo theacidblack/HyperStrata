@@ -47,6 +47,11 @@ function Screen-Build($lay) {
     } else {
         [void]$body.Add("     " + (C $script:Text "last log  ") + (Mute "none yet"))
     }
+    $tuned = Get-TunedBuild $specs
+    [void]$body.Add("  " + (CB $script:Accent "TUNED FOR THIS PC"))
+    [void]$body.Add("     " + (Mute "arch    ") + (C $script:Ok $tuned.Arch) + (Mute "   " + $specs.GPU))
+    [void]$body.Add("     " + (Mute "jobs    ") + (C $script:Ok $tuned.Jobs) + (Mute ("   " + $specs.Cores + " cores, native CPU")))
+    [void]$body.Add("     " + (C $script:Text "O builds it") + (Mute "   C, J, F, V change it by hand"))
     [void]$body.Add("")
     [void]$body.Add("  " + (KC "B") + (C $script:Text " incremental build   ") + (KC "N") + (C $script:Text " new engine (clean folder)") + (Mute "   pictures may warn, the engine installs"))
     if (-not (Test-Path (Join-Path (Join-Path $Root $b.Dir) "CMakeCache.txt"))) {
@@ -60,12 +65,12 @@ function Screen-Build($lay) {
     [void]$body.Add("")
     [void]$body.Add("  " + (CB $script:Accent "PRESETS"))
     $presets = @(
-        @("1", "RTX 20 (Turing)", "arch 75"),
-        @("2", "RTX 30 (Ampere)", "arch 86"),
-        @("3", "RTX 40 (Ada)", "arch 89"),
-        @("4", "RTX 50 (Blackwell)", "arch 120"),
+        @("1", "RTX 20 (Turing)", "arch 75-real"),
+        @("2", "RTX 30 (Ampere)", "arch 86-real"),
+        @("3", "RTX 40 (Ada)", "arch 89-real"),
+        @("4", "RTX 50 (Blackwell)", "arch 120-real"),
         @("5", "several cards", "arch 75;86;89;120"),
-        @("6", "this PC's card", ("arch " + $specs.Arch))
+        @("6", "this PC's card", ("arch " + $specs.ArchReal))
     )
     foreach ($p in $presets) {
         $mark = "  "
@@ -90,7 +95,7 @@ function Screen-Build($lay) {
     $body = New-Object System.Collections.ArrayList
     foreach ($l in $lines) { [void]$body.Add($l) }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Hints @(@("b", "build"), @("n", "new engine"), @("w/s", "scroll"), @("x", "clean"), @("1-6", "preset"), @("c/j/f", "edit"), @("v", "pictures"), @("esc", "back")))
+    $hint = (Hints @(@("b", "build"), @("o", "tuned"), @("n", "new engine"), @("w/s", "scroll"), @("x", "clean"), @("1-6", "preset"), @("c/j/f", "edit"), @("v", "pictures"), @("esc", "back")))
     return @{ Body = @($body); Hint = $hint; Title = "Build" }
 }
 
@@ -105,6 +110,7 @@ function Handle-BuildKey($k) {
     if ($kn -eq "PageDown") { $script:BuildOff += 8; return $true }
     if ($kn -eq "Home") { $script:BuildOff = 0; return $true }
     if ($kc -eq "B") { Request-Build; return $true }
+    if ($kc -eq "O") { Request-TunedBuild; return $true }
     if ($kc -eq "X") { Request-Clean; return $true }
     if ($kc -eq "N") { Request-NewBuild; return $true }
     if ($kc -eq "V") {
@@ -117,12 +123,12 @@ function Handle-BuildKey($k) {
     if ($kc -eq "F") { $script:Edit = @{ Prompt = "build folder"; Value = $b.Dir; Kind = "build"; Key = "Dir"; Model = $null }; return $true }
     if ($kc -match '^[1-6]$') {
         switch ($kc) {
-            "1" { $b.Arch = "75" }
-            "2" { $b.Arch = "86" }
-            "3" { $b.Arch = "89" }
-            "4" { $b.Arch = "120" }
+            "1" { $b.Arch = "75-real" }
+            "2" { $b.Arch = "86-real" }
+            "3" { $b.Arch = "89-real" }
+            "4" { $b.Arch = "120-real" }
             "5" { $b.Arch = "75;86;89;120" }
-            "6" { $b.Arch = $specs.Arch }
+            "6" { $b.Arch = $specs.ArchReal }
         }
         Save-BuildConfig $b
         Toast ("arch " + $b.Arch)
@@ -133,6 +139,22 @@ function Handle-BuildKey($k) {
 
 function Request-Build {
     Start-CmakeTask $Root "Building the engine"
+}
+
+function Request-TunedBuild {
+    $specs = Get-SpecsCached
+    $b = Get-BuildCached
+    $t = Get-TunedBuild $specs
+    $bb = $b
+    $tt = $t
+    $act = {
+        $bb.Arch = $tt.Arch
+        $bb.Jobs = $tt.Jobs
+        Save-BuildConfig $bb
+        Toast ("tuned build: arch " + $bb.Arch + ", " + $bb.Jobs + " jobs")
+        Start-CmakeTask $Root "Building a tuned engine"
+    }.GetNewClosure()
+    $script:Confirm = @{ Text = ("build an engine tuned for this PC? arch " + $t.Arch + ", " + $t.Jobs + " jobs"); Yes = $act }
 }
 
 function Request-NewBuild {

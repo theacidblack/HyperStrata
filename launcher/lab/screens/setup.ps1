@@ -53,7 +53,8 @@ function Update-SetupMatch {
         if ($best -and $bestScore -ge 10) {
             $m.gguf = $best.Path
             if ($best.Family) { $m.family = $best.Family }
-            if ($best.Mmproj) { $m.mmproj = $best.Mmproj }
+            if ($best.Mmproj) { $m.mmproj = $best.Mmproj; $m.vision = $true }
+            else { $m.mmproj = ""; $m.vision = $false }
             $used[$best.Path] = $true
             $matched++
         }
@@ -83,6 +84,12 @@ function Start-Setup {
 function Finish-Setup([bool]$save) {
     $s = $script:Setup
     if ($save) {
+        foreach ($m in @($script:Cat.models)) {
+            if ($m.vision -and (-not $m.mmproj -or -not (Test-Path -LiteralPath $m.mmproj))) {
+                $m.vision = $false
+                $m.mmproj = ""
+            }
+        }
         Save-Catalog $script:Cat
         Reload-Catalog
         $total = @($script:Cat.models).Count
@@ -92,11 +99,11 @@ function Finish-Setup([bool]$save) {
     } else {
         Toast "pick model files later: Models tab, O for a folder"
     }
-    if ($s -and $s.Stage -eq "match") { }
     $script:Setup = $null
     $script:Mode = "tab"
     $script:Tab = "Models"
     $script:Focus = "body"
+    if (-not (Test-Path $script:Engine)) { Request-TunedBuild }
 }
 
 function Screen-Setup($lay) {

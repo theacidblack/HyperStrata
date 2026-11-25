@@ -19,6 +19,7 @@ function Show-App {
     if (-not (Test-Path $script:Engine)) { $script:Tab = "Build" }
     Start-Boot
     if ($script:FirstRun) { Start-Setup }
+    elseif (-not (Test-Path $script:Engine)) { Request-TunedBuild }
     [Console]::Out.Write("$script:E[?25l")
     [Console]::Out.Flush()
     while (-not $script:Quit) {

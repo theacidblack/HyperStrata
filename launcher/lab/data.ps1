@@ -288,13 +288,7 @@ function Get-ModelProblem($m) {
 function Get-SearchRoots {
     $roots = @()
     if ($env:HYPER_MODELS) { $roots += ($env:HYPER_MODELS -split ';') }
-    $p1 = Split-Path -Parent $Root
-    $p2 = Split-Path -Parent $p1
-    $p3 = Split-Path -Parent $p2
     $roots += @(
-        (Join-Path $p1 "models"), (Join-Path $p1 "LLM Models"),
-        (Join-Path $p2 "LLM Models"), (Join-Path $p2 "models"),
-        (Join-Path $p3 "LLM Models"), (Join-Path $p3 "models"),
         (Join-Path $Root "models"),
         (Join-Path $env:USERPROFILE "Downloads"),
         (Join-Path $env:USERPROFILE "Desktop"),
@@ -374,7 +368,13 @@ function Get-Discovered([string[]]$Roots) {
 function New-RunConfig($m, $tokenizer, $profile, $out) {
     $dir = Split-Path -Parent $out
     if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    $eargs = @("--model", $m.gguf, "--max-context", "$($m.ctx)", "--threads", "$($m.threads)",
+    # "auto": 70% of the logical CPUs, the same share the old engine chose. The vision
+    # worker keeps about 6 of them, so a fixed 6 starved the expert copies.
+    $threads = "$($m.threads)"
+    if (-not $threads -or $threads -eq "auto") {
+        $threads = "$([Math]::Max(2, [int][Math]::Round([Environment]::ProcessorCount * 0.7)))"
+    }
+    $eargs = @("--model", $m.gguf, "--max-context", "$($m.ctx)", "--threads", $threads,
                "--prompt-batch", "$($m.batch)", "--kv", $m.kv)
     if ($m.window)       { $eargs += @("--window", "$($m.window)") }
     if ($m.tail_skip)    { $eargs += @("--tail-skip", "$($m.tail_skip)") }

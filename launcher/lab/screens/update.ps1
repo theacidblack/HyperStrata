@@ -64,7 +64,7 @@ function Handle-UpdateKey($k) {
     $lists = Get-UpdateLists
     $cands = @($lists[0])
     $backs = @($lists[1])
-    if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:UpdSel -gt 0) { $script:UpdSel-- }; return $true }
+    if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:UpdSel -gt 0) { $script:UpdSel--; return $true }; return $false }
     if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($script:UpdSel -lt $cands.Count - 1) { $script:UpdSel++ }; return $true }
     if ($kc -eq "M") {
         $script:Edit = @{ Prompt = "old engine or lab folder"; Value = (Split-Path -Parent $Root); Kind = "migrate"; Key = ""; Model = $null }

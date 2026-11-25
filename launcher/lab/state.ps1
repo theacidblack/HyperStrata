@@ -4,6 +4,7 @@ $script:Tabs     = @("Dashboard", "Models", "Build", "Experts", "Logs", "Update"
 $script:TabShort = @("Dash", "Models", "Build", "Expert", "Logs", "Update")
 $script:Tab      = "Dashboard"
 $script:Mode     = "tab"
+$script:Focus    = "body"
 $script:Quit     = $false
 $script:Prev     = @()
 $script:PrevW    = 0

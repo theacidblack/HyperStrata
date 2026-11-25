@@ -84,6 +84,9 @@ function Get-Screen($lay) {
         $b[$b.Count - 1] = "  " + (C $script:Warn ("! " + $script:Toast.Text))
         $view.Body = $b
     }
+    if ($script:Mode -eq "tab" -and $script:Focus -eq "tabs") {
+        $view.Hint = (Hints @(@("a/d or left/right", "tab"), @("down", "open"), @("esc", "dashboard"), @("q", "quit")))
+    }
     if ($script:Confirm) {
         $view.Hint = " " + (C $script:Warn "?") + " " + (C $script:Text $script:Confirm.Text) + "  " + (C $script:Warn "[y/N]") + " "
     } elseif ($script:Edit) {

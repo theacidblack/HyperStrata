@@ -40,7 +40,7 @@ function Handle-ModelsKey($k) {
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
     $all = @($script:Cat.models)
-    if ($kn -eq "UpArrow" -or $kc -eq "W") { Move-Sel ([ref]$script:ModelSel) -1 $all.Count; return $true }
+    if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:ModelSel -gt 0) { $script:ModelSel--; return $true }; return $false }
     if ($kn -eq "DownArrow" -or $kc -eq "S") { Move-Sel ([ref]$script:ModelSel) 1 $all.Count; return $true }
     if ($kn -eq "Enter") { if ($all.Count -gt 0) { Open-Editor $script:ModelSel }; return $true }
     if ($kc -eq "N") { New-Model; return $true }

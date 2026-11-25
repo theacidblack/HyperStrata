@@ -92,7 +92,9 @@ function Get-TabBar($lay) {
     for ($i = 0; $i -lt $names.Count; $i++) {
         $t = $names[$i]
         if ($script:Tabs[$i] -eq $script:Tab) {
-            if ($script:Ansi) { $parts += "$e[1m$e[48;2;$($script:Accent)m$e[38;2;8;25;38m " + $t + " $e[0m" }
+            $tabBg = $script:Accent
+            if ($script:Focus -eq "tabs") { $tabBg = $script:Accent2 }
+            if ($script:Ansi) { $parts += "$e[1m$e[48;2;${tabBg}m$e[38;2;8;25;38m " + $t + " $e[0m" }
             else { $parts += "[" + $t + "]" }
         } else {
             $parts += (C $script:Muted (" " + $t + " "))

@@ -107,8 +107,8 @@ function Handle-ExpertsKey($k) {
         return $true
     }
     if ($kn -eq "UpArrow" -or $kc -eq "W") {
-        if ($script:ExpL -gt 0) { $script:ExpL-- }
-        return $true
+        if ($script:ExpL -gt 0) { $script:ExpL--; return $true }
+        return $false
     }
     if ($kn -eq "DownArrow" -or $kc -eq "S") {
         $script:ExpL++

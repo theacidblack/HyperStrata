@@ -45,7 +45,7 @@ function Handle-LogsKey($k) {
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
     $files = @(Get-LogFiles)
-    if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:LogSel -gt 0) { $script:LogSel-- }; return $true }
+    if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:LogSel -gt 0) { $script:LogSel--; return $true }; return $false }
     if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($script:LogSel -lt $files.Count - 1) { $script:LogSel++ }; return $true }
     if ($kn -eq "Enter" -and $files.Count -gt 0) {
         $file = $files[$script:LogSel].FullName

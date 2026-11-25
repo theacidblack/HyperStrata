@@ -62,6 +62,10 @@ Common keys:
 | `F1`..`F6` | jump to a tab |
 | `Q` | quit; asks first if a server is running |
 
+Tab switching puts the focus on the tab bar: `A`/`D`, left/right, `Tab` and `F1`..`F6` only move between
+tabs there. `S` or Down enters the content. In the content, `W` or Up at the first item returns to the
+tab bar. This keeps a tab move from also moving a list.
+
 Destructive acts ask `y/n`: remove a model, stop the server, delete a build folder, roll back
 an engine, or quit with a server running.
 

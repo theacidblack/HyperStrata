@@ -15,6 +15,7 @@ function Step-Tab([int]$d) {
     if ($i -lt 0) { $i = 0 }
     $i = ($i + $d + $script:Tabs.Count) % $script:Tabs.Count
     $script:Tab = $script:Tabs[$i]
+    $script:Focus = "tabs"
     if (-not $script:Cat) { Reload-Catalog }
 }
 
@@ -179,18 +180,31 @@ function Handle-Key($k) {
         if (Is-Shift $k) { Step-Tab -1 } else { Step-Tab 1 }
         return
     }
-    if ($kn -match '^F([1-6])$') { $script:Tab = $script:Tabs[[int]$Matches[1] - 1]; return }
+    if ($kn -match '^F([1-6])$') { $script:Tab = $script:Tabs[[int]$Matches[1] - 1]; $script:Focus = "tabs"; return }
     if ($kc -eq "[") { Step-Tab -1; return }
     if ($kc -eq "]") { Step-Tab 1; return }
     if ($kc -eq "Q") { Request-Quit; return }
+
+    if ($script:Focus -eq "tabs") {
+        if ($kc -eq "A" -or $kn -eq "LeftArrow") { Step-Tab -1; return }
+        if ($kc -eq "D" -or $kn -eq "RightArrow") { Step-Tab 1; return }
+        if ($kc -eq "S" -or $kn -eq "DownArrow" -or $kn -eq "Enter") { $script:Focus = "body"; return }
+        if ($kn -eq "Escape") {
+            if ($script:Tab -ne "Dashboard") { $script:Tab = "Dashboard"; $script:Focus = "tabs" }
+            else { $script:Quit = $true }
+        }
+        return
+    }
+
     if ($kc -eq "A") { Step-Tab -1; return }
     if ($kc -eq "D") { Step-Tab 1; return }
     $handled = Invoke-TabKey $k
     if ($handled) { return }
     if ($kn -eq "LeftArrow") { Step-Tab -1; return }
     if ($kn -eq "RightArrow") { Step-Tab 1; return }
+    if ($kn -eq "UpArrow" -or $kc -eq "W") { $script:Focus = "tabs"; return }
     if ($kn -eq "Escape") {
-        if ($script:Tab -ne "Dashboard") { $script:Tab = "Dashboard" }
+        if ($script:Tab -ne "Dashboard") { $script:Tab = "Dashboard"; $script:Focus = "tabs" }
         else { $script:Quit = $true }
         return
     }

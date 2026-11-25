@@ -95,7 +95,7 @@ function Handle-BuildKey($k) {
     $b = Get-BuildCached
     $specs = Get-SpecsCached
     $kn = $k.Key.ToString()
-    if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:BuildOff -gt 0) { $script:BuildOff-- }; return $true }
+    if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:BuildOff -gt 0) { $script:BuildOff--; return $true }; return $false }
     if ($kn -eq "DownArrow" -or $kc -eq "S") { $script:BuildOff++; return $true }
     if ($kn -eq "PageUp") { $script:BuildOff = [Math]::Max(0, $script:BuildOff - 8); return $true }
     if ($kn -eq "PageDown") { $script:BuildOff += 8; return $true }

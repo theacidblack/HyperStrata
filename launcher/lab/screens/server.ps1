@@ -37,6 +37,59 @@ function Get-WindowAvg([double]$seconds, [string]$field) {
     return ($sum / $n)
 }
 
+function Convert-LogLine($raw) {
+    # One engine line, shaped for reading. Colours stay in the six tokens.
+    $s = "$raw".TrimEnd()
+    $s = $s -replace '^\[hyper\]\s+\d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2}:\d{2})\s+', '$1 '
+    if ($s -match '^(.*?)strata serve: prompt\s+(\d+)\s+tokens\s+=.*?(\d+)\s+read in\s+(\d+)\s+ms\s+\(([\d.]+)\s+tok/s\)[,;]\s+(\d+)\s+generated in\s+(\d+)\s+ms\s+\(([\d.]+)\s+tok/s\)(?:,\s+drafts accepted\s+(\d+)\s+of\s+(\d+))?') {
+        $t = "$($Matches[1])"
+        $pre = ""
+        if ($t -match '^(\d{2}:\d{2}:\d{2})') { $pre = $Matches[1] + " " }
+        $dr = ""
+        if ($Matches[9]) { $dr = ("   drafts " + $Matches[9] + "/" + $Matches[10]) }
+        $text = ("{0}req   prompt {1} ({2} t/s)   out {3} ({4} t/s){5}" -f $pre, $Matches[2], [Math]::Round([double]$Matches[5]), $Matches[6], [Math]::Round([double]$Matches[8]), $dr)
+        return @{ Text = $text; Col = $script:Text }
+    }
+    if ($s -match '^(\d{2}:\d{2}:\d{2})\s+engine started:\s*(.+)$') {
+        $ts = $Matches[1]
+        $cmd = $Matches[2]
+        $exePart = $cmd
+        $cutAt = $cmd.IndexOf(' --')
+        if ($cutAt -gt 0) { $exePart = $cmd.Substring(0, $cutAt) }
+        $exe = [IO.Path]::GetFileName($exePart.Trim().Trim('"'))
+        $model = ""
+        if ($cmd -match '--model\s+"?([^"\s]+)"?') { $model = [IO.Path]::GetFileName($Matches[1]) }
+        $text = $ts + "  engine started   " + $exe
+        if ($model) { $text += "   " + $model }
+        return @{ Text = $text; Col = $script:Muted }
+    }
+    if ($s -match '(?i)\b(error|failed|cannot|fatal|out of memory)\b') {
+        return @{ Text = $s; Col = $script:Bad }
+    }
+    if ($s.StartsWith("hyper: ")) {
+        $rest = $s.Substring(7)
+        if ($rest -match '^loaded in ([\d.]+) s;\s*(\d+) of (\d+) routed experts in VRAM \(([^)]+)\)') {
+            return @{ Text = ("loaded in " + $Matches[1] + " s   " + $Matches[2] + "/" + $Matches[3] + " experts in VRAM (" + $Matches[4] + ")"); Col = $script:Text }
+        }
+        return @{ Text = $rest; Col = $script:Muted }
+    }
+    return @{ Text = $s; Col = $script:Log }
+}
+
+function Split-LogText([string]$t, [int]$w) {
+    # Break at spaces. A single token wider than the row is cut, nothing else.
+    $out = @()
+    $s = "$t"
+    while ($s.Length -gt $w) {
+        $cut = $s.LastIndexOf(' ', [Math]::Min($w, $s.Length - 1))
+        if ($cut -lt [int]($w / 2)) { $cut = $w }
+        $out += $s.Substring(0, $cut).TrimEnd()
+        $s = $s.Substring($cut).TrimStart()
+    }
+    if ($s.Length -gt 0) { $out += $s }
+    return @($out)
+}
+
 function Screen-Server($lay) {
     $body = New-Object System.Collections.ArrayList
     $si = Get-ServerInfoCached
@@ -55,9 +108,18 @@ function Screen-Server($lay) {
     [void]$body.Add("")
     [void]$body.Add("  " + (Mute "DECODE   ") + (C $script:Text (& $fmt $d3)) + (Mute " t/s  3 s   ") + (C $script:Text (& $fmt $d6)) + (Mute " t/s  6 s"))
     [void]$body.Add("  " + (Mute "PREFILL  ") + (C $script:Text (& $fmt $p3)) + (Mute " t/s  3 s   ") + (C $script:Text (& $fmt $p6)) + (Mute " t/s  6 s"))
-    if (@($script:RateSamples).Count -eq 0) {
+    $nowRate = $null
+    if ($script:Live) { try { $nowRate = [double]$script:Live.live.tok_s } catch { } }
+    $nowText = "-"
+    if ($null -ne $nowRate -and $nowRate -gt 0) { $nowText = [string][Math]::Round($nowRate, 1) }
+    [void]$body.Add("  " + (Mute "NOW      ") + (C $script:Accent $nowText) + (Mute " t/s  this second"))
+    if (-not $si.Running) {
         if ($lay.Body - $body.Count - 4 -ge 1) {
-            [void]$body.Add("  " + (Mute "collecting: start a model and the windows fill in a few seconds"))
+            [void]$body.Add("  " + (Mute "no model is running: start one from Launchers"))
+        }
+    } elseif (@($script:RateSamples).Count -eq 0) {
+        if ($lay.Body - $body.Count - 4 -ge 1) {
+            [void]$body.Add("  " + (Mute "ready: the windows fill as soon as a request runs"))
         }
     } elseif ($lay.Body - $body.Count - 4 -ge 1) {
         [void]$body.Add("  " + (Mute ("samples " + @($script:RateSamples).Count + " over the last 12 s")))
@@ -78,18 +140,26 @@ function Screen-Server($lay) {
     if ($lines.Count -eq 0) {
         [void]$body.Add("   " + (Mute "no engine output yet. Start a launcher and it appears here."))
     } else {
+        # Walk the shaped log from the end, keeping whole entries, then paint in
+        # order. A wrapped line keeps a five-cell gutter so it reads as one entry.
+        $avail = [Math]::Max(12, $lay.W - 6)
+        $ready = New-Object System.Collections.ArrayList
         $end = $lines.Count - $script:ServerOff
-        $start = [Math]::Max(0, $end - $room)
-        $avail = [Math]::Max(10, $lay.W - 6)
-        for ($i = $start; $i -lt $end; $i++) {
-            $ln = "$($lines[$i])"
+        $i = $end - 1
+        while ($i -ge 0 -and $ready.Count -lt $room) {
+            $f = Convert-LogLine "$($lines[$i])"
+            $pieces = @(Split-LogText $f.Text $avail)
+            if (($ready.Count + $pieces.Count) -gt $room) { break }
+            $block = @()
+            foreach ($pc in $pieces) { $block += @{ Text = $pc; Col = $f.Col } }
+            [void]$ready.Insert(0, [object]$block)
+            $i--
+        }
+        foreach ($entry in $ready) {
             $first = $true
-            while ($ln.Length -gt 0 -and $body.Count -lt $lay.Body) {
-                $take = [Math]::Min($avail, $ln.Length)
-                $piece = $ln.Substring(0, $take)
-                $ln = $ln.Substring($take)
-                if ($first) { [void]$body.Add("   " + (C $script:Log $piece)); $first = $false }
-                else { [void]$body.Add("     " + (C $script:Log $piece)) }
+            foreach ($pc in $entry) {
+                if ($first) { [void]$body.Add("   " + (C $pc.Col $pc.Text)); $first = $false }
+                else { [void]$body.Add("     " + (C $pc.Col $pc.Text)) }
             }
         }
     }

@@ -1,34 +1,111 @@
 # HyperStrata lab - the model's own header, read without the engine.
+# The tokenizer arrays hold hundreds of thousands of strings. They are skipped by
+# scanning for their NUL terminators in large blocks, never one string at a time:
+# the Qwen header took 21 s that way and takes milliseconds this way.
+
+$script:GgufMetaCache = @{}
+
+if (-not ("GgufScan" -as [type])) {
+    Add-Type -TypeDefinition @"
+public static class GgufScan {
+    // Walk n length-prefixed strings inside one in-memory header block.
+    // Returns the position after them, or -1 when the block ends first.
+    public static long SkipStrings(byte[] b, long pos, long end, long n) {
+        long p = pos;
+        for (long i = 0; i < n; i++) {
+            if (p + 8 > end) return -1;
+            long len = System.BitConverter.ToInt64(b, (int)p);
+            if (len < 0 || p + 8 + len > end) return -1;
+            p += 8 + len;
+        }
+        return p;
+    }
+}
+"@ -ErrorAction Stop
+}
+
+function Get-GgufTypeSize([int]$type) {
+    switch ($type) {
+        0 { return 1 }
+        1 { return 1 }
+        2 { return 2 }
+        3 { return 2 }
+        4 { return 4 }
+        5 { return 4 }
+        6 { return 4 }
+        7 { return 1 }
+        10 { return 8 }
+        11 { return 8 }
+        12 { return 8 }
+        default { return 0 }
+    }
+}
+
+function Skip-GgufStrings($ms, $buf, [int64]$end, [int64]$n) {
+    # Arrays of length-prefixed strings. The walk is one C# call: doing it in
+    # PowerShell cost about 250 ms for a 250k-token vocab.
+    $at = [GgufScan]::SkipStrings($buf, [int64]$ms.Position, $end, $n)
+    if ($at -ge 0) { $ms.Position = $at }
+}
+
+function Skip-GgufArray($ms, $buf, [int64]$end, [int]$type, [int64]$n) {
+    if ($type -eq 8) { Skip-GgufStrings $ms $buf $end $n; return }
+    $size = Get-GgufTypeSize $type
+    if ($size -le 0) { return }
+    $bytes = [int64]$size * $n
+    if ($bytes -gt 0) { $ms.Position = $ms.Position + $bytes }
+}
 
 function Read-GgufMeta([string]$path) {
     $o = [ordered]@{ Arch = ""; Layers = 0; Width = 0; Experts = 0; Used = 0; Context = 0; Vocab = 0; Head = 0; Template = $false; Feed = 0 }
     if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $o }
     try {
-        $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        $fi = Get-Item -LiteralPath $path
+        $key = "$path|$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)"
+        if ($script:GgufMetaCache.ContainsKey($key)) { return $script:GgufMetaCache[$key] }
+    } catch { }
+    try {
+        $fs = New-Object IO.FileStream($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite, 1048576)
         try {
-            $br = New-Object IO.BinaryReader($fs)
+            # The whole metadata block sits at the front of the file (about 11 MB
+            # even for a 250k-token vocab). Read it once and parse in memory: on a
+            # file stream every string skip is a syscall, 500k of them take 6 s.
+            $take = [int][Math]::Min($fs.Length, 33554432)
+            $buf = New-Object byte[] $take
+            $got = 0
+            while ($got -lt $take) {
+                $n = $fs.Read($buf, $got, $take - $got)
+                if ($n -le 0) { break }
+                $got += $n
+            }
+            $ms = New-Object IO.MemoryStream($buf, 0, $got)
+            $br = New-Object IO.BinaryReader($ms)
             if ([Text.Encoding]::ASCII.GetString($br.ReadBytes(4)) -ne "GGUF") { return $o }
             [void]$br.ReadUInt32()
             [void]$br.ReadUInt64()
             $kvs = $br.ReadUInt64()
-            $limit = [int][Math]::Min($kvs, 2000)
+            $limit = [int][Math]::Min($kvs, 4000)
             $arch = ""
             for ($i = 0; $i -lt $limit; $i++) {
                 $klen = [int]$br.ReadUInt64()
-                $key = [Text.Encoding]::UTF8.GetString($br.ReadBytes($klen))
+                $name = [Text.Encoding]::UTF8.GetString($br.ReadBytes($klen))
                 $type = [int]$br.ReadUInt32()
                 if ($type -eq 8) {
                     $l = [int]$br.ReadUInt64()
-                    $s = [Text.Encoding]::UTF8.GetString($br.ReadBytes($l))
-                    if ($key -eq "general.architecture") { $arch = $s; $o.Arch = $s }
-                    if ($key -eq "tokenizer.chat_template") { $o.Template = $true }
+                    if ($name -eq "general.architecture") {
+                        $arch = [Text.Encoding]::UTF8.GetString($br.ReadBytes($l))
+                        $o.Arch = $arch
+                        continue
+                    }
+                    if ($name -eq "tokenizer.chat_template") { $o.Template = $true }
+                    if ($l -gt 0) { [void]$br.BaseStream.Seek($l, [IO.SeekOrigin]::Current) }
                     continue
                 }
                 if ($type -eq 9) {
                     $at = [int]$br.ReadUInt32()
-                    $n = [int]$br.ReadUInt64()
-                    if ($key -eq "tokenizer.ggml.tokens") { $o.Vocab = $n }
-                    for ($j = 0; $j -lt $n; $j++) { Skip-GgufValue $br $at }
+                    $n = [int64]$br.ReadUInt64()
+                    if ($name -eq "tokenizer.ggml.tokens") { $o.Vocab = $n }
+                    Skip-GgufArray $ms $buf $got $at $n
                     continue
                 }
                 $val = $null
@@ -44,10 +121,10 @@ function Read-GgufMeta([string]$path) {
                     10 { $val = $br.ReadUInt64() }
                     11 { $val = $br.ReadInt64() }
                     12 { $val = $br.ReadDouble() }
+                    default { return $o }
                 }
                 $suffix = ""
-                if ($arch -and $key.StartsWith($arch + ".")) { $suffix = $key.Substring($arch.Length + 1) }
-                if ($key -eq "general.architecture") { }
+                if ($arch -and $name.StartsWith($arch + ".")) { $suffix = $name.Substring($arch.Length + 1) }
                 switch ($suffix) {
                     "block_count" { $o.Layers = [int]$val }
                     "embedding_length" { $o.Width = [int]$val }
@@ -58,6 +135,7 @@ function Read-GgufMeta([string]$path) {
                     "feed_forward_length" { $o.Feed = [int]$val }
                 }
             }
+            try { $script:GgufMetaCache[$key] = $o } catch { }
             return $o
         } finally { $fs.Dispose() }
     } catch { return $o }

@@ -21,6 +21,17 @@ function Screen-Arch($lay) {
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
         return @{ Body = @($body); Hint = (Hints @(@("a/d", "tab"), @("q", "quit"))); Title = "Architecture" }
     }
+    # Follow the model that is serving: open the tab while it runs and it shows the run.
+    $run = Get-RunningLauncher
+    if ($run) {
+        $rid = "$($run.id)|$($run.port)"
+        if ($script:ArchRun -ne $rid) {
+            $script:ArchRun = $rid
+            for ($i = 0; $i -lt $all.Count; $i++) {
+                if ("$($all[$i].id)" -eq "$($run.id)") { $script:ArchSel = $i; break }
+            }
+        }
+    } else { $script:ArchRun = "" }
     if ($script:ArchSel -ge $all.Count) { $script:ArchSel = $all.Count - 1 }
     $m = $all[$script:ArchSel]
     $meta = Get-ArcMeta $m
@@ -28,6 +39,7 @@ function Screen-Arch($lay) {
     [void]$body.Add("")
     $name = "$($m.title)"
     [void]$body.Add("  " + (CB $script:Text (Trunc-End $name ([Math]::Max(10, $lay.Inner - 24)))) + (Mute ("   " + $script:ArchSel + "/" + ($all.Count - 1) + "  w/s")))
+    if ($run -and "$($run.id)" -eq "$($m.id)") { [void]$body.Add("  " + (C $script:Accent "running now")) }
     [void]$body.Add("  " + (Mute (Trunc-Path "$($m.gguf)" ([Math]::Max(10, $lay.Inner - 4)))))
     [void]$body.Add("")
 
@@ -67,7 +79,7 @@ function Screen-Arch($lay) {
     $core = 0
     if ($meta.Layers -gt 0) { $core = $meta.Layers }
     [void]$body.Add("   " + (C $script:Log ("tokens -> embed -> " + $meta.Layers + " x [ attn | router( top-k experts ) | ffn ] -> norm -> lm_head")))
-    if ($m.family -eq "flint") {
+    if ($meta.Experts -le 0) {
         [void]$body.Add("   " + (C $script:Log "tokens -> embed -> N x [ attn | mlp ] -> norm -> lm_head   (dense, no router)"))
     }
     if ($meta.Arch -like "inkling2*") {

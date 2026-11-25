@@ -41,6 +41,56 @@ function Read-TaskFile([string]$file, [string]$which) {
     return @($lines | ForEach-Object { Clean-Line $_ })
 }
 
+function Read-TapFile([string]$path, [ref]$pos, [ref]$rest) {
+    if (-not $path -or -not (Test-Path -LiteralPath $path)) { return @() }
+    $fs = $null
+    try {
+        $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        $len = $fs.Length
+        if ($len -lt $pos.Value) { $pos.Value = 0; $rest.Value = "" }
+        if ($len -le $pos.Value) { return @() }
+        [void]$fs.Seek($pos.Value, [IO.SeekOrigin]::Begin)
+        $n = [int]($len - $pos.Value)
+        $buf = New-Object byte[] $n
+        $read = $fs.Read($buf, 0, $n)
+        if ($read -le 0) { return @() }
+        $txt = $rest.Value + [Text.Encoding]::UTF8.GetString($buf, 0, $read)
+        $last = $txt.LastIndexOf("`n")
+        # The offset is always the end of the file: held text is never re-read.
+        $pos.Value = $len
+        if ($last -lt 0) { $rest.Value = $txt; return @() }
+        $use = $txt.Substring(0, $last)
+        $rest.Value = $txt.Substring($last + 1)
+        return @($use -split "`r?`n" | ForEach-Object { Clean-Line $_ } | Where-Object { $_.Trim().Length -gt 0 })
+    } catch {
+        return @()
+    } finally {
+        if ($fs) { $fs.Close() }
+    }
+}
+
+# The run's log outlives the task screen. This tap reads the server's own output
+# every tick and appends it to <id>.log, whether or not the task view is open.
+function Read-RunTap {
+    # At most twice a second: a 30 ms key loop must not open the log every tick.
+    $now = Get-Date
+    if (($now - $script:RunTapAt).TotalMilliseconds -lt 400) { return }
+    $script:RunTapAt = $now
+    $tp = $script:RunTap
+    if (-not $tp -or -not $tp.Log) { return }
+    # A [ref] to a hashtable member does not write back, so keep the offsets in
+    # locals and store them after the read.
+    $op = [long]$tp.OutPos; $ors = [string]$tp.OutRest
+    $ep = [long]$tp.ErrPos; $ers = [string]$tp.ErrRest
+    $a = @(Read-TapFile $tp.Out ([ref]$op) ([ref]$ors))
+    $b = @(Read-TapFile $tp.Err ([ref]$ep) ([ref]$ers))
+    $tp.OutPos = $op; $tp.OutRest = $ors
+    $tp.ErrPos = $ep; $tp.ErrRest = $ers
+    $new = @(@($a) + @($b))
+    if ($new.Count -eq 0) { return }
+    try { Add-Content -LiteralPath $tp.Log -Value $new -Encoding UTF8 } catch { }
+}
+
 function Read-TaskOut {
     $t = $script:Task
     if (-not $t) { return }
@@ -49,9 +99,6 @@ function Read-TaskOut {
     $new = @(@($a) + @($b))
     if ($new.Count -eq 0) { return }
     foreach ($line in $new) { $t.Lines += $line }
-    if ($t.LogFile) {
-        try { Add-Content -LiteralPath $t.LogFile -Value $new -Encoding UTF8 } catch { }
-    }
     if ($t.Lines.Count -gt 2000) { $t.Lines = @($t.Lines | Select-Object -Last 2000) }
 }
 
@@ -78,6 +125,10 @@ function Start-Stage {
     $tag = "$PID-$($script:TaskSeq)"
     $t.OutFile = Join-Path $env:TEMP ("hyper-lab-$tag.out")
     $t.ErrFile = Join-Path $env:TEMP ("hyper-lab-$tag.err")
+    if ($script:RunTap) {
+        $script:RunTap.Out = $t.OutFile; $script:RunTap.OutPos = 0; $script:RunTap.OutRest = ""
+        $script:RunTap.Err = $t.ErrFile; $script:RunTap.ErrPos = 0; $script:RunTap.ErrRest = ""
+    }
     $t.CodeFile = Join-Path $env:TEMP ("hyper-lab-$tag.code")
     $runBat = Join-Path $env:TEMP ("hyper-lab-$tag.run.bat")
     $t.OutPos = 0
@@ -91,7 +142,12 @@ function Start-Stage {
     $cmdLine = ($exe + " " + (Join-Args $s.Args)).TrimEnd()
     $batLines = @(
         "@echo off",
-        ("cd /d `"" + $s.Dir + "`""),
+        ("cd /d `"" + $s.Dir + "`"")
+    )
+    if ($s.Env) {
+        foreach ($k in @($s.Env.Keys)) { $batLines += ("set `"" + $k + "=" + $s.Env[$k] + "`"") }
+    }
+    $batLines += @(
         $cmdLine,
         ("echo %errorlevel% > `"" + $t.CodeFile + "`"")
     )
@@ -113,7 +169,7 @@ function Start-Task([string]$title, [object[]]$stages, [scriptblock]$post, [stri
     $script:Task = @{
         Title = $title; Stages = @($stages); Index = 0; Lines = @(); Started = (Get-Date)
         OutPos = 0; ErrPos = 0; OutFile = ""; ErrFile = ""; CodeFile = ""; Proc = $null
-        Done = $false; Ok = $false; Cancelled = $false; Post = $post; PostDone = $false
+        Done = $false; Ok = $false; Cancelled = $false; Post = $post; PostDone = $false; KeepTail = $false
         StageStart = (Get-Date); LastRead = (Get-Date); LastHealth = [datetime]::MinValue
         LogFile = $logFile
     }
@@ -123,6 +179,7 @@ function Start-Task([string]$title, [object[]]$stages, [scriptblock]$post, [stri
     $script:Mode = "task"
     $script:RunTail = @{ File = ""; Len = [long]0; Rest = ""; Lines = @() }
     $script:RunTailAt = [datetime]::MinValue
+    $script:RunTap = @{ Out = ""; OutPos = 0; OutRest = ""; Err = ""; ErrPos = 0; ErrRest = ""; Log = "$logFile" }
     Start-Stage
 }
 
@@ -140,6 +197,8 @@ function Finish-Task([bool]$ok) {
         try { & $t.Post } catch { $t.Lines += ("post: " + $_.Exception.Message) }
     }
     if ($ok) {
+        # The server stage keeps running after it is ready: tail it from now on.
+        try { if ($t.Stages[$t.Index].Kind -eq "server") { $t.KeepTail = $true } } catch { }
         $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
         $script:ReadyAt = [datetime]::MinValue
     }
@@ -157,7 +216,19 @@ function Kill-Task {
 
 function Update-Task {
     $t = $script:Task
-    if (-not $t -or $t.Done) { return }
+    if (-not $t) { return }
+    if ($t.Done) {
+        # A server keeps writing after it is ready. Keep feeding its log, or the
+        # Server tab freezes at the moment the model became available.
+        if ($t.KeepTail -and $t.Proc -and -not $t.Proc.HasExited) {
+            $now = Get-Date
+            if (($now - $t.LastRead).TotalMilliseconds -gt 500) {
+                $t.LastRead = $now
+                Read-RunTap
+            }
+        }
+        return
+    }
     $now = Get-Date
     if ($t.Proc) {
         if ($t.Proc.HasExited) {
@@ -210,7 +281,6 @@ function Launch-Task($m) {
     if (-not (Test-Path $pack)) { New-Item -ItemType Directory -Path $pack -Force | Out-Null }
     $tok = Join-Path $pack "tokenizer"
     $profile = Join-Path $pack "expert-profile.txt"
-    if (-not (Test-Path $profile)) { New-Item -ItemType File -Path $profile -Force | Out-Null }
     $cfgPath = Get-RunConfigPath $m
     New-RunConfig $m $tok $profile $cfgPath
     $stages = @()
@@ -221,6 +291,7 @@ function Launch-Task($m) {
     $stages += @{ Kind = "server"; Name = "server"; File = "python"; Dir = $Root
                   Args = @("-u", (Join-Path $Root "serve\server.py"), "--engine", "strata",
                            "--config", $cfgPath, "--port", "$($m.port)", "--open")
+                  Env = @{ STRATA_REQUEST_LINES = "1" }
                   Port = [int]$m.port }
     $title = "Starting " + $m.title
     $mm = $m
@@ -228,7 +299,12 @@ function Launch-Task($m) {
         $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
         Toast ("running: " + $mm.title)
     }.GetNewClosure()
-    Start-Task $title $stages $post
+    # The run's own log lives at <id>.log, cleared at launch, so the Server tab
+    # and the log view read this run and nothing older.
+    if (-not (Test-Path -LiteralPath $Logs)) { New-Item -ItemType Directory -Path $Logs -Force | Out-Null }
+    $runLog = Join-Path $Logs ($m.id + ".log")
+    Set-Content -LiteralPath $runLog -Value @() -Encoding UTF8
+    Start-Task $title $stages $post $runLog
 }
 
 function Request-Launch($m) {
@@ -261,7 +337,7 @@ function Get-CmakeGenerator([string]$dir) {
 }
 
 function Get-VisionSource {
-    foreach ($c in @((Join-Path $Root "third_party\llama.cpp"), (Join-Path $Root "build-hyper\_deps\strata_llamacpp-src"), (Join-Path $Root "build\_deps\strata_llamacpp-src"))) {
+    foreach ($c in @((Join-Path $LabHome "src\llama.cpp"), (Join-Path $Root "third_party\llama.cpp"), (Join-Path $Root "build-hyper\_deps\strata_llamacpp-src"), (Join-Path $Root "build\_deps\strata_llamacpp-src"))) {
         if (Test-Path (Join-Path $c "tools\mtmd")) { return $c }
     }
     return ""

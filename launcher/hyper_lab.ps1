@@ -9,6 +9,7 @@ param(
 $ErrorActionPreference = "Stop"
 $Root            = Split-Path -Parent $PSScriptRoot
 $CatalogDefaults = Join-Path $PSScriptRoot "models.json"
+$PresetsDefaults = Join-Path $PSScriptRoot "presets.json"
 $LabCode         = Join-Path $PSScriptRoot "lab"
 
 # Run-time data lives outside the source tree:

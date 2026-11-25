@@ -61,6 +61,9 @@ function Screen-Editor($lay) {
 
     $body = New-Object System.Collections.ArrayList
     [void]$body.Add("  " + (C $script:Text "$($m.title)") + (Mute ("   " + $m.family + " / " + $m.arch)))
+    $presetName = "none: T applies one"
+    if ($m.preset) { $presetName = "$($m.preset)" }
+    [void]$body.Add("  " + (Mute "preset: ") + (C $script:Accent $presetName))
     [void]$body.Add("  " + (Mute ("from " + $m.source)))
     [void]$body.Add("")
     $labelW = 24
@@ -82,7 +85,7 @@ function Screen-Editor($lay) {
         }
     }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Hints @(@("w/s", "field"), @("enter", "edit"), @("p", "file"), @("v", "vision"), @("r", "run"), @("c", "copy"), @("del", "remove"), @("esc", "back")))
+    $hint = (Hints @(@("w/s", "field"), @("enter", "edit"), @("p", "file"), @("t", "presets"), @("v", "vision"), @("r", "run"), @("c", "copy"), @("del", "remove"), @("esc", "back")))
     return @{ Body = @($body); Hint = $hint; Title = "Edit " + $m.title }
 }
 
@@ -100,7 +103,16 @@ function Edit-CurrentField {
         if ($picked) {
             $m.gguf = $picked
             $arch = Read-GgufArch $picked
-            if ($arch) { $m.arch = $arch; $fam = Get-FamilyForArch $arch; if ($fam) { $m.family = $fam } }
+            if ($arch) {
+                $m.arch = $arch
+                $fam = Get-FamilyForArch $arch
+                if ($fam) { $m.family = $fam }
+                # A file with no tuning yet gets its family presets at once.
+                if (-not $m.preset) {
+                    $dp = Get-DefaultPreset "$($m.family)"
+                    if ($dp) { Apply-Preset $m $dp }
+                }
+            }
             $mm = Find-Mmproj $picked
             if ($mm) { $m.mmproj = $mm; $m.vision = $true }
             Save-Catalog $script:Cat
@@ -146,6 +158,7 @@ function Handle-EditorKey($k) {
     if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($script:Field -lt $script:Fields.Count - 1) { $script:Field++ }; return }
     if ($kn -eq "Enter" -or $kn -eq "Spacebar") { Edit-CurrentField; return }
     if ($kc -eq "P") { Open-Picker $m "editor" 0; return }
+    if ($kc -eq "T") { Open-PresetPicker; return }
     if ($kc -eq "V") { $m.vision = -not $m.vision; Save-Catalog $script:Cat; Reload-Catalog; return }
     if ($kc -eq "R") {
         $script:Tab = "Launchers"
@@ -168,6 +181,94 @@ function Handle-EditorKey($k) {
         $script:Confirm = @{ Text = ("remove " + $title + "?"); Yes = $act }
         return
     }
+}
+
+function Screen-Preset($lay) {
+    if (-not $script:Cat) { Reload-Catalog }
+    $all = @($script:Cat.models)
+    if ($script:EditIndex -lt 0 -or $script:EditIndex -ge $all.Count) {
+        $script:Mode = "tab"; $script:Tab = "Models"
+        return @{ Body = @("Model is gone."); Hint = ""; Title = "Presets" }
+    }
+    $m = $all[$script:EditIndex]
+    $list = @(Get-PresetList "$($m.family)")
+    if ($script:PresetSel -ge $list.Count) { $script:PresetSel = [Math]::Max(0, $list.Count - 1) }
+    if ($script:PresetSel -lt 0) { $script:PresetSel = 0 }
+
+    $leaf = "no file picked"
+    if ($m.gguf) { $leaf = Split-Path -Leaf "$($m.gguf)" }
+    $body = New-Object System.Collections.ArrayList
+    [void]$body.Add("")
+    [void]$body.Add("  " + (CB $script:Text "PRESETS") + (Mute ("   " + $m.family + "   " + $leaf)))
+    [void]$body.Add("  " + (Mute "Tuning only: context, sampling, batch, cache. The file, name and port stay as they are."))
+    [void]$body.Add("")
+    if ($list.Count -eq 0) {
+        [void]$body.Add("  " + (Mute ("No preset is defined for " + $m.family + ". Set the fields by hand.")))
+    } else {
+        [void]$body.Add("    " + (Mute ("NAME".PadRight(20) + "  CONTEXT".PadRight(10) + "  NOTE")))
+        $room = [Math]::Max(1, $lay.Body - 8)
+        $first = 0
+        if ($script:PresetSel -ge $room) { $first = $script:PresetSel - $room + 1 }
+        $i = $first
+        while ($i -lt $list.Count -and $body.Count -lt ($lay.Body - 3)) {
+            $p = $list[$i]
+            $ctx = "$($p.fields.ctx)"
+            $note = "$($p.note)"
+            $noteMax = [Math]::Max(6, $lay.Inner - 38)
+            if ($note.Length -gt $noteMax) { $note = $note.Substring(0, [Math]::Max(1, $noteMax - 3)) + "..." }
+            $mark = "  "
+            if ("$($m.preset)" -eq "$($p.name)") { $mark = " *" }
+            if ($i -eq $script:PresetSel) {
+                $plain = "  > " + ("$($p.name)".PadRight(20) + "  " + $ctx.PadRight(10) + "  " + $note)
+                [void]$body.Add((Row-Sel $plain $lay.Inner))
+            } else {
+                [void]$body.Add("  " + (C $script:Accent $mark.TrimEnd().PadRight(1)) + " " + (C $script:Text ("$($p.name)".PadRight(20))) + "  " + (C $script:Muted $ctx.PadRight(10)) + "  " + (C $script:Muted $note))
+            }
+            $i++
+        }
+        [void]$body.Add("")
+        [void]$body.Add("  " + (Mute "* is the preset this launcher carries now."))
+    }
+    while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
+    $hint = (Hints @(@("w/s", "preset"), @("enter", "apply"), @("esc", "back")))
+    return @{ Body = @($body); Hint = $hint; Title = "Presets" }
+}
+
+function Handle-PresetKey($k) {
+    $kc = Get-KeyChar $k
+    $kn = $k.Key.ToString()
+    if (-not $script:Cat) { Reload-Catalog }
+    $all = @($script:Cat.models)
+    if ($script:EditIndex -lt 0 -or $script:EditIndex -ge $all.Count) { $script:Mode = "editor"; return }
+    $m = $all[$script:EditIndex]
+    $list = @(Get-PresetList "$($m.family)")
+    if ($kn -eq "Escape") { $script:Mode = $script:PresetBack; return }
+    if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:PresetSel -gt 0) { $script:PresetSel-- }; return }
+    if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($script:PresetSel -lt $list.Count - 1) { $script:PresetSel++ }; return }
+    if (($kn -eq "Enter" -or $kn -eq "Spacebar") -and $list.Count -gt 0) {
+        $p = $list[$script:PresetSel]
+        Apply-Preset $m $p
+        Save-Catalog $script:Cat
+        Reload-Catalog
+        $script:Mode = $script:PresetBack
+        Toast ("preset " + $p.name + " applied to " + $m.title)
+        return
+    }
+}
+
+function Open-PresetPicker {
+    $script:PresetBack = $script:Mode
+    $script:PresetSel = 0
+    if (-not $script:Cat) { Reload-Catalog }
+    $all = @($script:Cat.models)
+    if ($script:EditIndex -ge 0 -and $script:EditIndex -lt $all.Count) {
+        $m = $all[$script:EditIndex]
+        $list = @(Get-PresetList "$($m.family)")
+        for ($i = 0; $i -lt $list.Count; $i++) {
+            if ("$($list[$i].name)" -eq "$($m.preset)") { $script:PresetSel = $i; break }
+        }
+    }
+    $script:Mode = "preset"
 }
 
 function Open-Editor([int]$idx) {

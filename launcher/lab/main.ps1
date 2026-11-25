@@ -61,8 +61,8 @@ function Show-App {
         if (-not $busy) { $tick = 1000 }
         $need = $keyed -or (($now - $lastPaint).TotalMilliseconds -ge $tick)
         if ($need) {
-            if ($busy -or $keyed) { Update-Live; Update-Task; Update-RunTail }
-            elseif (($now - $lastLive).TotalMilliseconds -ge 1000) { Update-Live; Update-Task; Update-RunTail }
+            if ($busy -or $keyed) { Update-Live; Update-Task; Read-RunTap; Update-RunTail }
+            elseif (($now - $lastLive).TotalMilliseconds -ge 1000) { Update-Live; Update-Task; Read-RunTap; Update-RunTail }
             $lastLive = Get-Date
             $lay = Get-Layout
             $script:Lay = $lay
@@ -97,6 +97,7 @@ function Get-Screen($lay) {
     switch ($script:Mode) {
         "task"    { $view = Screen-Task $lay }
         "editor"  { $view = Screen-Editor $lay }
+        "preset"  { $view = Screen-Preset $lay }
         "picker"  { $view = Screen-Picker $lay }
         "logview" { $view = Screen-LogView $lay }
         "setup"   { $view = Screen-Setup $lay }

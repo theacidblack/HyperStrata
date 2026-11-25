@@ -65,7 +65,16 @@ function Apply-Picker {
         if ($m) {
             $m.gguf = $item.Path
             if ($item.Family) { $m.family = $item.Family }
-            if ($item.Mmproj) { $m.mmproj = $item.Mmproj }
+            if ($item.Arch) {
+                $m.arch = "$($item.Arch)"
+                $fam = Get-FamilyForArch "$($item.Arch)"
+                if ($fam) { $m.family = $fam }
+                if (-not $m.preset) {
+                    $dp = Get-DefaultPreset "$($m.family)"
+                    if ($dp) { Apply-Preset $m $dp }
+                }
+            }
+            if ($item.Mmproj) { $m.mmproj = $item.Mmproj; $m.vision = $true }
             Save-Catalog $script:Cat
             Reload-Catalog
             Toast ("picked " + $item.Name)

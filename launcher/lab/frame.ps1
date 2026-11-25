@@ -94,7 +94,8 @@ function Build-Lines($lay, $view) {
     if ($lay.TooSmall) {
         return @("Window too small: need 54 x 14, now " + $lay.W + " x " + $lay.H)
     }
-    $h = [string]$script:B.H
+    $h = "-"
+    if ($script:B -and $script:B.H) { $h = [string]$script:B.H }
     $lines = New-Object System.Collections.ArrayList
     $title = $view.Title
     if (-not $title) { $title = $script:Tab }

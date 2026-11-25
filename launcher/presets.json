@@ -1,0 +1,254 @@
+[
+    {
+        "family": "qwen36",
+        "name": "Balanced 131k",
+        "note": "full context, the tuning the engine was measured on",
+        "fields": {
+            "ctx": 131072,
+            "temp": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence": 0.0,
+            "batch": 2048,
+            "window": 8,
+            "tail_skip": 6,
+            "swaps": 64,
+            "threads": "auto",
+            "ram_experts": "-1",
+            "vram_reserve": 256,
+            "extra": ""
+        }
+    },
+    {
+        "family": "qwen36",
+        "name": "Fast start 65k",
+        "note": "half the KV, loads sooner and leaves the card room",
+        "fields": {
+            "ctx": 65536,
+            "temp": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence": 0.0,
+            "batch": 2048,
+            "window": 8,
+            "tail_skip": 6,
+            "swaps": 64,
+            "threads": "auto",
+            "ram_experts": "-1",
+            "vram_reserve": 256,
+            "extra": ""
+        }
+    },
+    {
+        "family": "qwen36",
+        "name": "8 GB safe 32k",
+        "note": "smallest KV and batch: use when 65k still does not fit",
+        "fields": {
+            "ctx": 32768,
+            "temp": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence": 0.0,
+            "batch": 1024,
+            "window": 8,
+            "tail_skip": 6,
+            "swaps": 64,
+            "threads": "auto",
+            "ram_experts": "-1",
+            "vram_reserve": 256,
+            "extra": ""
+        }
+    },
+    {
+        "family": "tiel36",
+        "name": "Balanced 131k",
+        "note": "full context, the tuning the engine was measured on",
+        "fields": {
+            "ctx": 131072,
+            "temp": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence": 0.0,
+            "batch": 2048,
+            "window": 8,
+            "tail_skip": 6,
+            "swaps": 64,
+            "threads": "auto",
+            "ram_experts": "-1",
+            "vram_reserve": 256,
+            "extra": ""
+        }
+    },
+    {
+        "family": "tiel36",
+        "name": "Fast start 65k",
+        "note": "half the KV, loads sooner and leaves the card room",
+        "fields": {
+            "ctx": 65536,
+            "temp": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence": 0.0,
+            "batch": 2048,
+            "window": 8,
+            "tail_skip": 6,
+            "swaps": 64,
+            "threads": "auto",
+            "ram_experts": "-1",
+            "vram_reserve": 256,
+            "extra": ""
+        }
+    },
+    {
+        "family": "tiel36",
+        "name": "8 GB safe 32k",
+        "note": "smallest KV and batch: use when 65k still does not fit",
+        "fields": {
+            "ctx": 32768,
+            "temp": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence": 0.0,
+            "batch": 1024,
+            "window": 8,
+            "tail_skip": 6,
+            "swaps": 64,
+            "threads": "auto",
+            "ram_experts": "-1",
+            "vram_reserve": 256,
+            "extra": ""
+        }
+    },
+    {
+        "family": "flint",
+        "name": "Balanced 131k",
+        "note": "full context, dense model, no expert cache",
+        "fields": {
+            "ctx": 131072,
+            "temp": 1.0,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence": 0.0,
+            "batch": 2048,
+            "window": "",
+            "tail_skip": "",
+            "swaps": "",
+            "threads": "auto",
+            "ram_experts": "",
+            "vram_reserve": 256,
+            "extra": ""
+        }
+    },
+    {
+        "family": "flint",
+        "name": "Fast start 65k",
+        "note": "half the KV, loads sooner and leaves the card room",
+        "fields": {
+            "ctx": 65536,
+            "temp": 1.0,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence": 0.0,
+            "batch": 2048,
+            "window": "",
+            "tail_skip": "",
+            "swaps": "",
+            "threads": "auto",
+            "ram_experts": "",
+            "vram_reserve": 256,
+            "extra": ""
+        }
+    },
+    {
+        "family": "flint",
+        "name": "8 GB safe 32k",
+        "note": "smallest KV and batch: use when 65k still does not fit",
+        "fields": {
+            "ctx": 32768,
+            "temp": 1.0,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence": 0.0,
+            "batch": 1024,
+            "window": "",
+            "tail_skip": "",
+            "swaps": "",
+            "threads": "auto",
+            "ram_experts": "",
+            "vram_reserve": 256,
+            "extra": ""
+        }
+    },
+    {
+        "family": "inkling2",
+        "name": "Balanced 131k",
+        "note": "full context, top_k 64 and its own sampling",
+        "fields": {
+            "ctx": 131072,
+            "temp": 1.0,
+            "top_p": 1.0,
+            "top_k": 64,
+            "min_p": 0.0,
+            "presence": 0.0,
+            "batch": 1024,
+            "window": "",
+            "tail_skip": 4,
+            "swaps": "",
+            "threads": "auto",
+            "ram_experts": "",
+            "vram_reserve": 256,
+            "extra": ""
+        }
+    },
+    {
+        "family": "inkling2",
+        "name": "Fast start 65k",
+        "note": "half the KV, loads sooner and leaves the card room",
+        "fields": {
+            "ctx": 65536,
+            "temp": 1.0,
+            "top_p": 1.0,
+            "top_k": 64,
+            "min_p": 0.0,
+            "presence": 0.0,
+            "batch": 1024,
+            "window": "",
+            "tail_skip": 4,
+            "swaps": "",
+            "threads": "auto",
+            "ram_experts": "",
+            "vram_reserve": 256,
+            "extra": ""
+        }
+    },
+    {
+        "family": "inkling2",
+        "name": "8 GB safe 32k",
+        "note": "smallest KV and batch: use when 65k still does not fit",
+        "fields": {
+            "ctx": 32768,
+            "temp": 1.0,
+            "top_p": 1.0,
+            "top_k": 64,
+            "min_p": 0.0,
+            "presence": 0.0,
+            "batch": 512,
+            "window": "",
+            "tail_skip": 4,
+            "swaps": "",
+            "threads": "auto",
+            "ram_experts": "",
+            "vram_reserve": 256,
+            "extra": ""
+        }
+    }
+]

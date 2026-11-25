@@ -19,6 +19,7 @@ function Screen-Models($lay) {
         [void]$body.Add("    " + (C $script:Text "No models yet."))
         [void]$body.Add("    " + (Mute "O picks the folder that holds your model files."))
         [void]$body.Add("    " + (Mute "Every runnable file in it appears here, named after the file."))
+        [void]$body.Add("    " + (Mute "N makes a launcher by hand. T applies a tuning preset to the one selected."))
     }
     $room = [Math]::Max(1, ($lay.Body - 2) - $body.Count)
     $first = 0
@@ -42,7 +43,7 @@ function Screen-Models($lay) {
         $i++
     }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Hints @(@("w/s", "select"), @("enter", "edit"), @("n", "new"), @("del", "remove"), @("p", "pick file"), @("o", "folder"), @("esc", "back")))
+    $hint = (Hints @(@("w/s", "select"), @("enter", "edit"), @("n", "new"), @("t", "preset"), @("p", "file"), @("o", "folder"), @("del", "remove"), @("esc", "back")))
     return @{ Body = @($body); Hint = $hint; Title = "Models" }
 }
 
@@ -56,6 +57,7 @@ function Handle-ModelsKey($k) {
     if ($kc -eq "N") { New-Model; return $true }
     if ($kc -eq "O") { Start-Setup; return $true }
     if ($kc -eq "P" -and $all.Count -gt 0) { Open-Picker $all[$script:ModelSel] "tab" 0; return $true }
+    if ($kc -eq "T" -and $all.Count -gt 0) { $script:EditIndex = $script:ModelSel; Open-PresetPicker; return $true }
     if ($kc -eq "K" -and $all.Count -gt 0) {
         $m = $all[$script:ModelSel]
         $now = 0

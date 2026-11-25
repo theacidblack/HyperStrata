@@ -213,6 +213,7 @@ function Handle-Key($k) {
     switch ($script:Mode) {
         "task"    { Handle-TaskKey $k; return }
         "editor"  { Handle-EditorKey $k; return }
+        "preset"  { Handle-PresetKey $k; return }
         "picker"  { Handle-PickerKey $k; return }
         "logview" { Handle-LogViewKey $k; return }
         "setup"   { Handle-SetupKey $k; return }

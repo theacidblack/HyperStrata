@@ -84,9 +84,9 @@ function Screen-Task($lay) {
         $body[$body.Count - 1] = "  " + (C $script:Bad "The task failed. The last error is above. Enter goes back.")
     }
     if ($t.Done) {
-        $hint = (Hints @(@("w/s", "scroll"), @("pgup/pgdn", "page"), @("home/end", "ends"), @("enter", "return")))
+        $hint = (Hints @(@("w/s", "scroll"), @("tab", "tabs"), @("enter", "return")))
     } else {
-        $hint = (Hints @(@("w/s", "scroll"), @("esc", "leave running"), @("x", "cancel")))
+        $hint = (Hints @(@("w/s", "scroll"), @("tab", "tabs"), @("esc", "leave running"), @("x", "cancel")))
     }
     return @{ Body = @($body); Hint = $hint; Title = $t.Title }
 }
@@ -96,6 +96,14 @@ function Handle-TaskKey($k) {
     if (-not $t) { $script:Mode = "tab"; return }
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
+    # Leaving this view never stops the run. Tabs, F-keys and the bar keys work
+    # from here, so a running model does not trap the whole app.
+    if ($kn -eq "Tab" -or $kn -eq "LeftArrow" -or $kn -eq "RightArrow" -or $kc -eq "[" -or $kc -eq "]" -or $kn -match '^F[1-6]$') {
+        $script:Mode = "tab"
+        $script:Focus = "body"
+        Handle-Key $k
+        return
+    }
     $n = [Math]::Max(2, $script:Lay.Body - 5)
     $maxOff = [Math]::Max(0, $t.Lines.Count - $n)
     if ($kn -eq "UpArrow" -or $kc -eq "W") {

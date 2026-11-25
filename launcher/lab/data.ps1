@@ -143,6 +143,8 @@ function Sync-CatalogFromFiles($files) {
         if ($a -eq "flint") { $m.family = "flint" }
         if ($a -eq "inkling2" -or $a -eq "inkling2_loop") { $m.family = "inkling2" }
         $m.arch = $a
+        $dp = Get-DefaultPreset "$($m.family)"
+        if ($dp) { Apply-Preset $m $dp }
         $m.gguf = $f.Path
         $m.mmproj = ""
         $m.vision = $false
@@ -151,6 +153,47 @@ function Sync-CatalogFromFiles($files) {
         $have[$key] = $true
     }
     return @($models)
+}
+
+# Presets are the tuning half of a launcher: context, sampling, batch, cache.
+# They are read from presets.json and keyed by family, so a new file and a new
+# hand-made row both get the same choices. The file path, name, title, arch and
+# port are never part of a preset.
+function Get-PresetFile {
+    if ($PresetsDefaults) { return $PresetsDefaults }
+    if ($CatalogDefaults) { return (Join-Path (Split-Path -Parent $CatalogDefaults) "presets.json") }
+    return ""
+}
+
+function Get-PresetList([string]$family) {
+    $file = Get-PresetFile
+    if (-not $file) { return @() }
+    $all = @(Read-JsonArray $file)
+    if (-not $family) { return @() }
+    return @($all | Where-Object { "$($_.family)" -eq $family })
+}
+
+function Get-DefaultPreset([string]$family) {
+    $list = @(Get-PresetList $family)
+    if ($list.Count -eq 0) { return $null }
+    return $list[0]
+}
+
+function Apply-Preset($m, $p) {
+    if (-not $m -or -not $p) { return }
+    foreach ($pr in $p.fields.PSObject.Properties) {
+        $m | Add-Member -NotePropertyName $pr.Name -NotePropertyValue $pr.Value -Force
+    }
+    $m | Add-Member -NotePropertyName "preset" -NotePropertyValue "$($p.name)" -Force
+}
+
+function Get-RunningLauncher {
+    $si = Get-ServerInfoCached
+    if (-not $si -or -not $si.Running) { return $null }
+    foreach ($m in @($script:Cat.models)) {
+        if ([int]$m.port -eq [int]$si.Port) { return $m }
+    }
+    return $null
 }
 
 function Reload-Catalog {
@@ -277,16 +320,9 @@ function Get-PortState($port) {
 }
 
 function Get-ServerProcs {
-    return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+    # Only python runs the server. Filtering in WMI beats scanning every process.
+    return @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -and $_.CommandLine -match 'serve[\\/]server\.py' })
-}
-
-function Get-RunningModel($port) {
-    try {
-        $h = Invoke-RestMethod -Uri ("http://127.0.0.1:" + $port + "/health") -TimeoutSec 1
-        if ($h.model) { return "$($h.model)" }
-        return "server up"
-    } catch { return $null }
 }
 
 function Get-ServerInfo {
@@ -295,15 +331,18 @@ function Get-ServerInfo {
     $port = 8080
     $mm = [regex]::Match($procs[0].CommandLine, '--port\s+(\d+)')
     if ($mm.Success) { $port = [int]$mm.Groups[1].Value }
-    $model = Get-RunningModel $port
-    if (-not $model) { $model = "starting" }
+    $model = $null
+    foreach ($m in @($script:Cat.models)) {
+        if ([int]$m.port -eq $port) { $model = "$($m.title)"; break }
+    }
+    if (-not $model) { $model = "server" }
     return @{ Running = $true; Port = $port; Model = $model }
 }
 
 function Get-ServerInfoCached {
-    # A process scan is a CIM query: at most one every 5 s.
+    # A process scan is a CIM query, so it is cached. Start and stop reset it.
     $age = ((Get-Date) - $script:ServerCache.At).TotalSeconds
-    if ($script:ServerCache.Info -and $age -lt 5) { return $script:ServerCache.Info }
+    if ($script:ServerCache.Info -and $age -lt 15) { return $script:ServerCache.Info }
     $info = Get-ServerInfo
     $script:ServerCache = @{ At = (Get-Date); Info = $info }
     return $info
@@ -572,7 +611,7 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
         tokenizer    = $tokenizer
         model_name   = $m.name
         display_name = $m.title
-        log          = (Join-Path $Logs ($m.id + ".log"))
+        log          = (Join-Path $Logs ($m.id + ".engine.log"))
         port         = [int]$m.port
         sampling     = [ordered]@{
             temperature      = [double]$m.temp
@@ -581,6 +620,12 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
             min_p            = [double]$m.min_p
             presence_penalty = [double]$m.presence
         }
+    }
+    # Let the engine persist what its adaptive expert tier learned during the run,
+    # not only on a clean exit, which a stopped server never gets.
+    if ($profile) {
+        $cfg.expert_profile_save = $profile
+        $cfg.expert_profile_save_every = 10
     }
     if ($m.arch) { $cfg.arch = $m.arch }
     # The record Qwen build ran the prompt through the chunked GDN MMA path; without

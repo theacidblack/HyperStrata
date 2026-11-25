@@ -467,6 +467,23 @@ function Screen-Experts($lay) {
     if ($fams.Count -eq 0) {
         return (Get-HeatEmptyView $lay "" "Heat Map" $null "")
     }
+    # Follow the model that is serving. A run changes the family once; after
+    # that the user can still move with F.
+    $run = Get-RunningLauncher
+    if ($run) {
+        $rf = "$($run.family)"
+        $tag = "$($run.id)|$rf"
+        if ($script:HeatRun -ne $tag) {
+            $script:HeatRun = $tag
+            $at = -1
+            for ($i = 0; $i -lt $fams.Count; $i++) { if ($fams[$i] -eq $rf) { $at = $i; break } }
+            if ($at -ge 0) {
+                $script:ExpFam = $at
+                $script:ExpL = 0; $script:ExpE = 0
+                $script:HeatImg = @{ Key = ''; Sel = ''; Base = $null; Out = $null }
+            }
+        }
+    } else { $script:HeatRun = "" }
     if ($script:ExpFam -ge $fams.Count) { $script:ExpFam = 0 }
     if ($script:ExpFam -lt 0) { $script:ExpFam = 0 }
     $fam = $fams[$script:ExpFam]

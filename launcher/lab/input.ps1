@@ -118,12 +118,12 @@ function Apply-Input($in, [string]$value) {
 }
 
 function Handle-InputKey($k) {
-    $in = $script:Input
+    $in = $script:Edit
     if (-not $in) { return }
     $kn = $k.Key.ToString()
-    if ($kn -eq "Escape") { $script:Input = $null; return }
+    if ($kn -eq "Escape") { $script:Edit = $null; return }
     if ($kn -eq "Enter") {
-        $script:Input = $null
+        $script:Edit = $null
         Apply-Input $in $in.Value
         return
     }
@@ -160,7 +160,7 @@ function Invoke-TabKey($k) {
 }
 
 function Handle-Key($k) {
-    if ($script:Input) { Handle-InputKey $k; return }
+    if ($script:Edit) { Handle-InputKey $k; return }
     if ($script:Confirm) { Handle-ConfirmKey $k; return }
     switch ($script:Mode) {
         "task"    { Handle-TaskKey $k; return }

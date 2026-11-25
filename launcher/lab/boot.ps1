@@ -7,11 +7,11 @@ $script:Logo = @(
     "#...#   .#.   #      #      #..#.",
     "#...#   .#.   #      #####  #...#",
     "",
-    ".####  #####   ###.",
-    "#      ..#..  #...#",
-    ".###.  ..#..  #####",
-    "....#  ..#..  #...#",
-    "####.  ..#..  #...#"
+    ".####  #####  ####.  .###.  #####  .###.",
+    "#      ..#..  #...#  #...#  ..#..  #...#",
+    ".###.  ..#..  ####.  #####  ..#..  #####",
+    "....#  ..#..  #..#.  #...#  ..#..  #...#",
+    "####.  ..#..  #...#  #...#  ..#..  #...#"
 )
 
 function Start-Boot {
@@ -43,7 +43,9 @@ function Start-Boot {
             $reveal = [int]([Math]::Floor($el / 30))
             if ($reveal -gt 11) { $reveal = 11 }
             $top = [int](($H - 13) / 2)
-            $left = [int](($W - 35) / 2)
+            $logoW = 0
+            foreach ($row in $script:Logo) { if ($row.Length -gt $logoW) { $logoW = $row.Length } }
+            $left = [Math]::Max(0, [int](($W - $logoW) / 2))
             $shine = [int]($el / 6) - 20
             for ($r = 0; $r -lt $reveal; $r++) {
                 $row = $script:Logo[$r]

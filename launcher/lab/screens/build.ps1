@@ -61,9 +61,9 @@ function Handle-BuildKey($k) {
         Save-BuildConfig $b
         return $true
     }
-    if ($kc -eq "A") { $script:Input = @{ Prompt = "CUDA arch"; Value = $b.Arch; Kind = "build"; Key = "Arch"; Model = $null }; return $true }
-    if ($kc -eq "J") { $script:Input = @{ Prompt = "parallel jobs"; Value = $b.Jobs; Kind = "build"; Key = "Jobs"; Model = $null }; return $true }
-    if ($kc -eq "D") { $script:Input = @{ Prompt = "build folder"; Value = $b.Dir; Kind = "build"; Key = "Dir"; Model = $null }; return $true }
+    if ($kc -eq "A") { $script:Edit = @{ Prompt = "CUDA arch"; Value = $b.Arch; Kind = "build"; Key = "Arch"; Model = $null }; return $true }
+    if ($kc -eq "J") { $script:Edit = @{ Prompt = "parallel jobs"; Value = $b.Jobs; Kind = "build"; Key = "Jobs"; Model = $null }; return $true }
+    if ($kc -eq "D") { $script:Edit = @{ Prompt = "build folder"; Value = $b.Dir; Kind = "build"; Key = "Dir"; Model = $null }; return $true }
     if ($kc -match '^[1-6]$') {
         switch ($kc) {
             "1" { $b.Arch = "75" }

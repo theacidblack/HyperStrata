@@ -98,7 +98,7 @@ function Edit-CurrentField {
     if ($key -eq "gguf") { Open-Picker $m "editor" 0; return }
     $val = Get-FieldValue $m $key
     if ($val -eq "-") { $val = "" }
-    $script:Input = @{ Prompt = $f.label; Value = $val; Kind = "field"; Key = $key; Model = $m }
+    $script:Edit = @{ Prompt = $f.label; Value = $val; Kind = "field"; Key = $key; Model = $m }
 }
 
 function Handle-EditorKey($k) {
@@ -127,7 +127,7 @@ function Handle-EditorKey($k) {
         return
     }
     if ($kc -eq "C") {
-        $script:Input = @{ Prompt = "copy name"; Value = ($m.name + "-copy"); Kind = "copy"; Key = ""; Model = $m }
+        $script:Edit = @{ Prompt = "copy name"; Value = ($m.name + "-copy"); Kind = "copy"; Key = ""; Model = $m }
         return
     }
     if ($kn -eq "Delete" -or $kc -eq "D") {

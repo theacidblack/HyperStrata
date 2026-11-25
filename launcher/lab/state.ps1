@@ -41,7 +41,7 @@ $script:ExpPanL   = 0
 $script:ExpFam    = 0
 
 $script:Confirm = $null
-$script:Input   = $null
+$script:Edit   = $null
 $script:Picker  = $null
 $script:LogView = $null
 $script:Task    = $null

@@ -45,7 +45,7 @@ function Handle-PickerKey($k) {
     if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($p.Sel -lt $count - 1) { $p.Sel++ }; return }
     if ($kn -eq "Enter") { Apply-Picker; return }
     if ($kc -eq "M") {
-        $script:Input = @{ Prompt = "GGUF path"; Value = "$($p.Model.gguf)"; Kind = "picker-path"; Key = ""; Model = $p.Model }
+        $script:Edit = @{ Prompt = "GGUF path"; Value = "$($p.Model.gguf)"; Kind = "picker-path"; Key = ""; Model = $p.Model }
         return
     }
 }

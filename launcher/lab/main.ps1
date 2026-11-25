@@ -84,8 +84,8 @@ function Get-Screen($lay) {
     }
     if ($script:Confirm) {
         $view.Hint = " " + (C $script:Warn "?") + " " + (C $script:Text $script:Confirm.Text) + "  " + (C $script:Warn "[y/N]") + " "
-    } elseif ($script:Input) {
-        $view.Hint = " " + (C $script:Accent ">") + " " + (C $script:Muted $script:Input.Prompt) + (C $script:Text (": " + $script:Input.Value)) + (C $script:Accent "_") + " "
+    } elseif ($script:Edit) {
+        $view.Hint = " " + (C $script:Accent ">") + " " + (C $script:Muted $script:Edit.Prompt) + (C $script:Text (": " + $script:Edit.Value)) + (C $script:Accent "_") + " "
     }
     return $view
 }

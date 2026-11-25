@@ -1,16 +1,17 @@
 # HyperStrata lab - theme, palette and text helpers.
-# Low-key black field, orange and amber, thin edges, no noise.
+# Six tokens on a canvas we own. Amber marks the current thing and nothing else.
 
+$script:Bg      = "24;22;20"
 $script:Accent  = "224;164;88"
-$script:Accent2 = "146;138;128"
-$script:Ok      = "106;190;140"
-$script:Warn    = "230;180;90"
-$script:Bad     = "216;120;120"
-$script:Text    = "232;226;216"
-$script:Log     = "196;186;172"
-$script:Muted   = "146;138;128"
-$script:Dim     = "78;70;60"
-$script:SelBg   = "40;36;32"
+$script:Accent2 = "150;142;130"
+$script:Ok      = "236;231;222"
+$script:Warn    = "236;231;222"
+$script:Bad     = "214;122;110"
+$script:Text    = "236;231;222"
+$script:Log     = "198;190;178"
+$script:Muted   = "150;142;130"
+$script:Dim     = "108;98;86"
+$script:SelBg   = "66;59;51"
 
 function C([string]$rgb, [string]$text) {
     if (-not $script:Ansi) { return "$text" }
@@ -60,11 +61,47 @@ function Row-Sel([string]$plain, [int]$width) {
 }
 
 function Mute([string]$text) { return (C $script:Muted $text) }
-function KC([string]$key) { return (CB $script:Accent2 $key) }
+function KC([string]$key) { return (CB $script:Text $key) }
 function Hints($pairs) {
     $s = ""
     foreach ($p in $pairs) { $s += (KC $p[0]) + (Mute (" " + $p[1] + "  ")) }
     return $s
+}
+
+# Paint the canvas behind one finished line: every reset re-arms the background
+# so fits, truncations and trailing cells all sit on the same field.
+function OnCanvas([string]$line) {
+    if (-not $script:Ansi) { return $line }
+    $bg = "$script:E[48;2;$($script:Bg)m"
+    $rst = "$script:E[0m"
+    return $bg + ($line -replace [regex]::Escape($rst), ($rst + $bg)) + $rst
+}
+
+# Middle ellipsis at a separator, for paths: keeps the drive and the last two
+# segments.
+function Trunc-Path([string]$p, [int]$n) {
+    if (-not $p) { return "" }
+    if ($p.Length -le $n) { return $p }
+    $parts = @($p -split '[\\/]' | Where-Object { $_ -ne "" })
+    if ($parts.Count -ge 3) {
+        $tail = $parts[$parts.Count - 2] + "\" + $parts[$parts.Count - 1]
+        $head = $parts[0] + "\...\"
+        $cand = $head + $tail
+        if ($cand.Length -le $n) { return $cand }
+    }
+    if ($n -lt 8) { return $p.Substring(0, $n) }
+    return $p.Substring(0, 4) + "\..." + $p.Substring($p.Length - ($n - 8))
+}
+
+# Tail ellipsis on a word boundary when one is close, for names and labels.
+function Trunc-End([string]$s, [int]$n) {
+    if (-not $s) { return "" }
+    if ($s.Length -le $n) { return $s }
+    if ($n -lt 4) { return $s.Substring(0, $n) }
+    $cut = $n - 3
+    $sp = $s.LastIndexOf(" ", [Math]::Min($cut, $s.Length - 1))
+    if ($sp -ge ($cut - 6) -and $sp -gt 0) { $cut = $sp }
+    return $s.Substring(0, $cut).TrimEnd() + " ..."
 }
 
 function Hsl([double]$h, [double]$s, [double]$l) {

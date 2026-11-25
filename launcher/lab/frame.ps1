@@ -43,36 +43,21 @@ function Get-StatusPill {
     if ($t -and -not $t.Done) {
         $el = [Math]::Round(((Get-Date) - $t.Started).TotalSeconds)
         $title = "$($t.Title)"
-        if ($title.Length -gt 22) { $title = $title.Substring(0, 21) + "~" }
-        return (BG "122;74;10" " WORKING " "255;240;214") + (C $script:Muted (" " + $title + "  " + $el + " s"))
+        if ($title.Length -gt 22) { $title = Trunc-End $title 22 }
+        return (C $script:Text (" building " + $el + "s ")) + (C $script:Muted ("  " + $title))
     }
     $info = Get-ServerInfoCached
     if ($info.Running) {
-        $el = ((Get-Date) - $script:T0).TotalSeconds
-        $p = [int](83 + 21 * [Math]::Sin($el * 2.5))
-        if ($p -lt 62) { $p = 62 }
-        if ($p -gt 104) { $p = 104 }
-        $bg = "10;$p;62"
         $m = "$($info.Model)"
         if ([string]::IsNullOrWhiteSpace($m)) { $m = "loading" }
-        if ($m.Length -gt 26) { $m = $m.Substring(0, 25) + "~" }
-        return (BG $bg " RUNNING " "236;250;240") + (C $script:Muted (" " + $m + " :" + $info.Port))
+        return (C $script:Text " running ") + (C $script:Muted ($m + "  :" + $info.Port))
     }
-    return (BG "40;38;34" " STANDBY " "176;168;154")
+    return (C $script:Muted " stopped ")
 }
 
 function Get-Signal {
     if (-not (Get-ServerInfoCached).Running) { return "" }
-    $el = ((Get-Date) - $script:T0).TotalSeconds
-    $s = ""
-    for ($i = 0; $i -lt 4; $i++) {
-        $lvl = [int](2 + 2 * (1 + [Math]::Sin($el * 4 + $i * 0.9)))
-        if ($lvl -lt 1) { $lvl = 1 }
-        if ($lvl -gt 4) { $lvl = 4 }
-        $c = $script:SparkChars[$lvl + 3]
-        $s += $c
-    }
-    return (" " + (C $script:Ok $s))
+    return (" " + (C $script:Muted "|"))
 }
 
 function Get-Header($lay, [string]$title) {
@@ -123,6 +108,13 @@ function Build-Lines($lay, $view) {
     foreach ($line in $body) { [void]$lines.Add((Fit $line $lay.W)) }
 
     [void]$lines.Add((C $script:Dim ($h * $lay.W)))
+    $status = ""
+    if ((Toast-Fresh) -and $script:Toast) {
+        $t = "$($script:Toast.Text)"
+        if (($t.Length + 4) -gt $lay.W) { $t = Trunc-End $t ($lay.W - 6) }
+        $status = "  " + (C $script:Muted "! ") + (C $script:Text $t)
+    }
+    [void]$lines.Add((Fit $status $lay.W))
     [void]$lines.Add((Fit $view.Hint $lay.W))
     while ($lines.Count -lt $lay.H) { [void]$lines.Add((" " * $lay.W)) }
     if ($lines.Count -gt $lay.H) { $lines.RemoveRange($lay.H, $lines.Count - $lay.H) }
@@ -138,17 +130,20 @@ function Paint($lay, $view) {
     $e = $script:E
     $sb = New-Object System.Text.StringBuilder
     $force = ($script:Prev.Count -eq 0 -or $script:PrevW -ne $lay.W -or $script:PrevH -ne $lay.H)
-    if ($force) { [void]$sb.Append("$e[2J") }
+    if ($force) {
+        [void]$sb.Append("$e[48;2;$($script:Bg)m$e[H")
+    }
     $changed = $false
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $line = $lines[$i]
         if ($force -or $i -ge $script:Prev.Count -or $script:Prev[$i] -ne $line) {
             [void]$sb.Append("$e[" + ($i + 1) + ";1H")
-            [void]$sb.Append($line)
+            [void]$sb.Append((OnCanvas $line))
             [void]$sb.Append("$e[K")
             $changed = $true
         }
     }
+    if ($force) { [void]$sb.Append("$e[J") }
     if ($changed) {
         [Console]::Out.Write($sb.ToString())
         [Console]::Out.Flush()

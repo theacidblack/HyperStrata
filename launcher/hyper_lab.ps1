@@ -167,17 +167,35 @@ if ($HomeTest) {
 # ---------------------------------------------------------------------------
 # Interactive app
 # ---------------------------------------------------------------------------
-Load-All
+# The window is ours from the first millisecond: size it if it is cramped, take
+# the alternate screen before loading a single module, and restore both on every
+# exit path including an exception during load.
+try {
+    if ([Console]::WindowWidth -lt 100 -or [Console]::WindowHeight -lt 30) {
+        $w = [Math]::Min(120, [Console]::LargestWindowWidth)
+        $h = [Math]::Min(38, [Console]::LargestWindowHeight)
+        if ($w -ge 100 -and $h -ge 30) {
+            if ([Console]::BufferWidth -lt $w) { [Console]::SetBufferSize($w, [Math]::Max($h, [Console]::BufferHeight)) }
+            if ([Console]::BufferHeight -lt $h) { [Console]::SetBufferSize([Math]::Max($w, [Console]::BufferWidth), $h) }
+            [Console]::SetWindowSize($w, $h)
+        }
+    }
+} catch { }
 
+$script:AltOk = $false
 if ($script:Ansi -and -not [Console]::IsInputRedirected) {
-    [Console]::Out.Write("$script:E[?1049h")
-    [Console]::Out.Flush()
+    try {
+        [Console]::Out.Write("$script:E[?1049h$script:E[?25l")
+        [Console]::Out.Flush()
+        $script:AltOk = $true
+    } catch { }
 }
 
 try {
+    Load-All
     Show-App
 } finally {
-    if ($script:Ansi) {
+    if ($script:AltOk) {
         try {
             [Console]::Out.Write("$script:E[?25h$script:E[0m$script:E[?1049l")
             [Console]::Out.Flush()

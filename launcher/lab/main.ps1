@@ -25,24 +25,36 @@ function Show-App {
     elseif ($needSetup) { Start-Setup }
     [Console]::Out.Write("$script:E[?25l")
     [Console]::Out.Flush()
+    $lastPaint = [DateTime]::MinValue
+    $lastLive = [DateTime]::MinValue
     while (-not $script:Quit) {
-        Update-Live
-        Update-Task
-        Update-RunTail
-        $lay = Get-Layout
-        $script:Lay = $lay
-        $view = Get-Screen $lay
-        Paint $lay $view
-        $budget = 83
-        if ($script:Mode -eq "task" -or (Get-ServerInfoCached).Running) { $budget = 41 }
-        $deadline = (Get-Date).AddMilliseconds($budget)
+        $keyed = $false
+        $busy = ($script:Mode -eq "task")
+        if (-not $busy) { $busy = (Get-ServerInfoCached).Running }
+        $wait = 30
+        $deadline = (Get-Date).AddMilliseconds($wait)
         while ((Get-Date) -lt $deadline) {
             if ([Console]::KeyAvailable) {
                 $k = [Console]::ReadKey($true)
                 Handle-Key $k
+                $keyed = $true
                 break
             }
-            Start-Sleep -Milliseconds 8
+            Start-Sleep -Milliseconds 4
+        }
+        $now = Get-Date
+        $tick = 250
+        if (-not $busy) { $tick = 1000 }
+        $need = $keyed -or (($now - $lastPaint).TotalMilliseconds -ge $tick)
+        if ($need) {
+            if ($busy -or $keyed) { Update-Live; Update-Task; Update-RunTail }
+            elseif (($now - $lastLive).TotalMilliseconds -ge 1000) { Update-Live; Update-Task; Update-RunTail }
+            $lastLive = Get-Date
+            $lay = Get-Layout
+            $script:Lay = $lay
+            $view = Get-Screen $lay
+            Paint $lay $view
+            $lastPaint = Get-Date
         }
     }
     [Console]::Out.Write("$script:E[?25h$script:E[0m")
@@ -86,11 +98,6 @@ function Get-Screen($lay) {
         }
     }
     if (-not $view.Hint) { $view.Hint = "" }
-    if ($script:Mode -ne "task" -and (Toast-Fresh) -and @($view.Body).Count -gt 0) {
-        $b = @($view.Body)
-        $b[$b.Count - 1] = "  " + (C $script:Warn ("! " + $script:Toast.Text))
-        $view.Body = $b
-    }
     if ($script:Mode -eq "tab" -and $script:Focus -eq "tabs") {
         $view.Hint = (Hints @(@("a/d or left/right", "tab"), @("down", "open"), @("esc", "dashboard"), @("q", "quit")))
     }

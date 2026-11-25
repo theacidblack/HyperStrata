@@ -95,8 +95,7 @@ function Screen-Dashboard($lay) {
         }
         [void]$right.Add("")
         [void]$right.Add("  " + (CB $script:Text "LAB"))
-        $short = $LabHome
-        if ($short.Length -gt ($rw - 8)) { $short = "..." + $short.Substring($short.Length - ($rw - 11)) }
+        $short = Trunc-Path $LabHome ($rw - 8)
         [void]$right.Add("   " + (Mute "data  ") + (C $script:Muted $short))
         [void]$right.Add("   " + (Mute "port  ") + (C $script:Muted "8080"))
 

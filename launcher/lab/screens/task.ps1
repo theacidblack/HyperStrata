@@ -18,7 +18,7 @@ function Get-TaskLine($line) {
     if ($s -match '^\s*\[stage\]') { return (CB $script:Accent $s) }
     if ($s -match '^\s*\[WARN\]') { return (C $script:Warn $s) }
     if ($s -match '(?i)\berror\b|fatal error') { return (C $script:Bad $s) }
-    return (C $script:Dim $s)
+    return (C $script:Log $s)
 }
 
 function Screen-Task($lay) {

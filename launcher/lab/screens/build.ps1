@@ -27,9 +27,10 @@ function Screen-Build($lay) {
         $vdirName = "build-vision"
         $vg = Get-CmakeGenerator (Join-Path $Root $vdirName)
         $vsrc = Get-VisionSource
-        $srcTxt = "source ready"
-        $srcCol = $script:Ok
-        if (-not $vsrc) { $srcTxt = "source missing"; $srcCol = $script:Bad }
+        $srcTxt = "fetches with the build"
+        $srcCol = $script:Muted
+        if ($vsrc) { $srcTxt = "source ready"; $srcCol = $script:Ok }
+        elseif (Test-Path (Join-Path (Join-Path $Root $vdirName) "CMakeCache.txt")) { $srcTxt = "source missing"; $srcCol = $script:Bad }
         [void]$body.Add("     " + (C $script:Text "pictures  ") + (C $script:Warn $vdirName) + (Mute ("   " + $vg.Generator + "   ")) + (C $script:Ok $vision) + (Mute "   ") + (C $srcCol $srcTxt))
     } else {
         [void]$body.Add("     " + (C $script:Text "pictures  ") + (C $script:Muted $vision) + (Mute "   V turns it on"))
@@ -48,6 +49,9 @@ function Screen-Build($lay) {
     }
     [void]$body.Add("")
     [void]$body.Add("  " + (KC "B") + (C $script:Text " incremental build   ") + (KC "N") + (C $script:Text " new engine (clean folder)") + (Mute "   pictures may warn, the engine installs"))
+    if (-not (Test-Path (Join-Path (Join-Path $Root $b.Dir) "CMakeCache.txt"))) {
+        [void]$body.Add("  " + (Mute "First build: configure downloads the llama.cpp source, about 1 GB. It can wait here for minutes."))
+    }
     [void]$body.Add("")
     $confText = ("cmake " + ($ba.Configure -join " ")).Replace($Root, ".")
     $buildText = ("cmake " + ($ba.Build -join " ")).Replace($Root, ".")

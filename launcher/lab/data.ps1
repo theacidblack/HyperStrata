@@ -26,7 +26,7 @@ function Get-HeatColor($v) {
     $p = [math]::Min(1.0, [math]::Max(0.0, $v))
     if ($p -le 0.35) { $r = [int](180 * ($p / 0.35)); $g = [int](90 * ($p / 0.35)); $b = [int](10 * ($p / 0.35)) }
     elseif ($p -le 0.7) { $q = ($p - 0.35) / 0.35; $r = [int](180 + 60 * $q); $g = [int](90 + 110 * $q); $b = [int](10 + 20 * $q) }
-    else { $q = ($p - 0.7) / 0.3; $r = [int](240 + 15 * $q); $g = [int](200 + 55 * $q); $b = [int](30 + 150 * $q) }
+    else { $q = ($p - 0.7) / 0.3; $r = [int](240 + 15 * $q); $g = [int](200 + 30 * $q); $b = [int](30 + 40 * $q) }
     return "$r;$g;$b"
 }
 

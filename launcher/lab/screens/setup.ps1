@@ -183,7 +183,8 @@ function Screen-Setup($lay) {
         if ($title.Length -gt $nw) { $title = $title.Substring(0, [Math]::Max(1, $nw - 3)) + "..." }
         $file = "not set"
         if ($m.gguf) { $file = Split-Path -Leaf $m.gguf }
-        if ($file.Length -gt 26) { $file = $file.Substring(0, 23) + "..." }
+        if ($m.gguf -and $m.vision) { $file += "  +pics" }
+        if ($file.Length -gt 30) { $file = $file.Substring(0, 27) + "..." }
         if ($i -eq $s.Sel) {
             [void]$body.Add((Row-Sel ("  > " + $title.PadRight($nw) + "  " + $file) $lay.Inner))
         } else {

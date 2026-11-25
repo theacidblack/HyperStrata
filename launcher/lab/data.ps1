@@ -287,7 +287,6 @@ function Get-ModelProblem($m) {
     if ($m.vision) {
         if ([string]::IsNullOrWhiteSpace($m.mmproj)) { return "vision is on, so the mmproj path is needed" }
         if (-not (Test-Path $m.mmproj)) { return ("the mmproj file does not exist: " + $m.mmproj) }
-        if (-not (Test-Path $script:VisionExe)) { return "no picture encoder: build with vision on in the Build tab" }
     }
     return ""
 }

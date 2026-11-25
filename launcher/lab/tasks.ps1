@@ -202,6 +202,7 @@ function Launch-Task($m) {
     if (-not (Test-Path $script:Engine)) { Toast "no engine yet: build it first"; $script:Tab = "Build"; return }
     $problem = Get-ModelProblem $m
     if ($problem) { Toast $problem; return }
+    if ($m.vision -and -not (Test-Path $script:VisionExe)) { Toast "pictures are off: the encoder did not build. running text only" }
     $pack = Join-Path $Packs $m.family
     if (-not (Test-Path $pack)) { New-Item -ItemType Directory -Path $pack -Force | Out-Null }
     $tok = Join-Path $pack "tokenizer"

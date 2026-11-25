@@ -53,7 +53,7 @@ function Start-Boot {
                     $ch = $row.Substring($x, 1)
                     if ($ch -eq "#") {
                         if ($shine -ge 0 -and $shine -le 3 -and ($x % 9) -lt 2) {
-                            $line += (CB "255;255;255" $script:Block)
+                            $line += (CB "255;240;222" $script:Block)
                         } else {
                             $idx = ($x + [int]($el / 50)) % 64
                             $line += (C $script:Pal[$idx] $script:Block)
@@ -98,7 +98,7 @@ function Start-Boot {
             $rows[[Math]::Min($H - 1, $H - 3)] = (" " * $pad) + (CB $script:Accent $txt)
         }
         if ($el -gt 1500 -and $el -lt 1600) {
-            $rows[[int]($H / 2)] = (" " * [Math]::Max(0, [int](($W - 12) / 2))) + (BG "56;189;248" "            " "8;25;38")
+            $rows[[int]($H / 2)] = (" " * [Math]::Max(0, [int](($W - 12) / 2))) + (BG "255;138;30" "            " "26;14;4")
         }
         for ($i = 0; $i -lt $H; $i++) {
             [void]$sb.Append($rows[$i])

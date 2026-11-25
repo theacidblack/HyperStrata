@@ -51,21 +51,21 @@ function Get-StatusPill {
         $el = [Math]::Round(((Get-Date) - $t.Started).TotalSeconds)
         $title = "$($t.Title)"
         if ($title.Length -gt 22) { $title = $title.Substring(0, 21) + "~" }
-        return (BG "120;86;20" " WORKING " "255;242;205") + (C $script:Muted (" " + $title + "  " + $el + " s"))
+        return (BG "122;74;10" " WORKING " "255;240;214") + (C $script:Muted (" " + $title + "  " + $el + " s"))
     }
     $info = Get-ServerInfoCached
     if ($info.Running) {
         $el = ((Get-Date) - $script:T0).TotalSeconds
-        $p = [int](95 + 55 * [Math]::Sin($el * 2.5))
-        if ($p -lt 55) { $p = 55 }
-        if ($p -gt 150) { $p = 150 }
-        $bg = "16;$p;74"
+        $p = [int](83 + 21 * [Math]::Sin($el * 2.5))
+        if ($p -lt 62) { $p = 62 }
+        if ($p -gt 104) { $p = 104 }
+        $bg = "10;$p;62"
         $m = "$($info.Model)"
         if ([string]::IsNullOrWhiteSpace($m)) { $m = "loading" }
         if ($m.Length -gt 26) { $m = $m.Substring(0, 25) + "~" }
-        return (BG $bg " RUNNING " "235;255;240") + (C $script:Muted (" " + $m + " :" + $info.Port))
+        return (BG $bg " RUNNING " "236;250;240") + (C $script:Muted (" " + $m + " :" + $info.Port))
     }
-    return (BG "39;39;42" " STANDBY " "161;161;170")
+    return (BG "40;38;34" " STANDBY " "176;168;154")
 }
 
 function Get-Signal {
@@ -101,7 +101,7 @@ function Get-TabBar($lay) {
         if ($script:Tabs[$i] -eq $script:Tab) {
             $tabBg = $script:Accent
             if ($script:Focus -eq "tabs") { $tabBg = $script:Accent2 }
-            if ($script:Ansi) { $parts += "$e[1m$e[48;2;${tabBg}m$e[38;2;8;25;38m " + $t + " $e[0m" }
+            if ($script:Ansi) { $parts += "$e[1m$e[48;2;${tabBg}m$e[38;2;26;14;4m " + $t + " $e[0m" }
             else { $parts += "[" + $t + "]" }
         } else {
             $parts += (C $script:Muted (" " + $t + " "))

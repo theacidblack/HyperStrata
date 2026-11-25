@@ -1,16 +1,16 @@
 # HyperStrata lab - theme, palette and text helpers.
-# Low-key cyberpunk: dark field, cyan and violet, thin edges, no noise.
+# Low-key black field, orange and amber, thin edges, no noise.
 
-$script:Accent  = "88;196;221"
-$script:Accent2 = "186;134;252"
+$script:Accent  = "255;138;30"
+$script:Accent2 = "255;176;64"
 $script:Ok      = "74;222;128"
-$script:Warn    = "250;204;21"
+$script:Warn    = "255;176;64"
 $script:Bad     = "248;113;113"
-$script:Text    = "214;222;235"
-$script:Log     = "168;180;198"
-$script:Muted   = "122;136;158"
-$script:Dim     = "48;60;78"
-$script:SelBg   = "22;46;78"
+$script:Text    = "232;226;216"
+$script:Log     = "200;190;176"
+$script:Muted   = "150;142;130"
+$script:Dim     = "96;82;66"
+$script:SelBg   = "42;26;12"
 
 function C([string]$rgb, [string]$text) {
     if (-not $script:Ansi) { return "$text" }
@@ -60,7 +60,7 @@ function Row-Sel([string]$plain, [int]$width) {
 }
 
 function Mute([string]$text) { return (C $script:Muted $text) }
-function KC([string]$key) { return (CB "214;170;60" $key) }
+function KC([string]$key) { return (CB $script:Accent2 $key) }
 function Hints($pairs) {
     $s = ""
     foreach ($p in $pairs) { $s += (KC $p[0]) + (Mute (" " + $p[1] + "  ")) }
@@ -88,10 +88,10 @@ function Hsl([double]$h, [double]$s, [double]$l) {
     return "$ri;$gi;$bi"
 }
 
-# Border gradient: muted turquoise to violet. One table per process.
+# Border gradient: deep orange to amber. One table per process.
 $script:Pal = @()
 for ($i = 0; $i -lt 64; $i++) {
     $t = $i / 63.0
-    $hue = 192 + 84 * $t
-    $script:Pal += (Hsl $hue 0.58 (0.38 + 0.10 * $t))
+    $hue = 20 + 22 * $t
+    $script:Pal += (Hsl $hue (0.86 + 0.10 * $t) (0.30 + 0.20 * $t))
 }

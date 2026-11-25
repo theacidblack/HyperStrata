@@ -60,8 +60,8 @@ function Screen-Build($lay) {
     [void]$body.Add("")
     $confText = ("cmake " + ($ba.Configure -join " ")).Replace($Root, ".")
     $buildText = ("cmake " + ($ba.Build -join " ")).Replace($Root, ".")
-    [void]$body.Add("  " + (C $script:Muted "configure  ") + (C $script:Dim $confText))
-    [void]$body.Add("  " + (C $script:Muted "build      ") + (C $script:Dim $buildText))
+    [void]$body.Add("  " + (C $script:Muted "configure  ") + (C $script:Log $confText))
+    [void]$body.Add("  " + (C $script:Muted "build      ") + (C $script:Log $buildText))
     [void]$body.Add("")
     [void]$body.Add("  " + (CB $script:Accent "PRESETS"))
     $presets = @(

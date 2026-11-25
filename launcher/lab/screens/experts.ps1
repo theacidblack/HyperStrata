@@ -76,7 +76,7 @@ function Screen-Experts($lay) {
             if ($l -eq $script:ExpL -and $e -eq $script:ExpE) {
                 $line += "$script:E[48;2;229;231;235m$script:E[38;2;0;0;0m#"
             } elseif ($c -eq 0) {
-                $line += "$script:E[49m$script:E[38;2;55;65;81m."
+                $line += "$script:E[49m$script:E[38;2;$($script:Dim)m."
             } else {
                 $line += "$script:E[49m$script:E[38;2;" + $col + "m#"
             }

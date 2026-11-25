@@ -1,27 +1,35 @@
-
-param([switch]$SelfTest, [switch]$ConfigTest, [switch]$HomeTest, [switch]$HeatTest)
+param(
+    [switch]$SelfTest,
+    [switch]$ConfigTest,
+    [switch]$HomeTest,
+    [switch]$HeatTest,
+    [switch]$DiscoverTest
+)
 
 $ErrorActionPreference = "Stop"
 $Root        = Split-Path -Parent $PSScriptRoot
-$CatalogPath = Join-Path $PSScriptRoot "models.json"
+$CatalogDefaults = Join-Path $PSScriptRoot "models.json"
 
 # Everything the lab writes at run time lives OUTSIDE the source tree:
-#   <parent of the source>\hyper-lab\{logs,run,packs,backup,build.json}
+#   <parent of the source>\hyper-lab\{models,logs,run,packs,backup,build.json}
 # Override with the LAB_HOME environment variable.
 $LabHome = $env:LAB_HOME
 if ([string]::IsNullOrWhiteSpace($LabHome)) { $LabHome = Join-Path (Split-Path -Parent $Root) "hyper-lab" }
 if (-not (Test-Path $LabHome)) { New-Item -ItemType Directory -Path $LabHome -Force | Out-Null }
+$UserCatalog = Join-Path $LabHome "models.json"
 $BuildCfg    = Join-Path $LabHome "build.json"
 $Logs        = Join-Path $LabHome "logs"
 $Packs       = Join-Path $LabHome "packs"
 $BackupDir   = Join-Path $LabHome "backup"
 $EngineOut   = Join-Path $Root "build\hyper.exe"
 $Engine      = $EngineOut
-$LegacyEngine = Join-Path $Root "build-poly\Release\hyper.exe"
+$LegacyEngine = Join-Path $Root "build-hyper\Release\hyper.exe"
 if (-not (Test-Path $Engine) -and (Test-Path $LegacyEngine)) { $Engine = $LegacyEngine }
-$VisionExe   = Join-Path $Root "build\strata-vision.exe"
+$VisionExe   = Join-Path $Root "build\hyper-vision.exe"
+$VisionLegacy = Join-Path $Root "build\strata-vision.exe"
+if (-not (Test-Path $VisionExe) -and (Test-Path $VisionLegacy)) { $VisionExe = $VisionLegacy }
 
-# truecolor in this console: turn on VT processing (Windows Terminal has it; conhost needs it asked for)
+# truecolor in this console: turn on VT processing.
 try {
     Add-Type -Namespace Lab32 -Name Con -MemberDefinition @"
 [DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n);
@@ -39,7 +47,6 @@ function Write-Bar($text) {
     Write-Host ("  " + $text) -ForegroundColor Cyan
     Write-Host ("=" * 78) -ForegroundColor DarkCyan
 }
-function Write-Step($text) { Write-Host ("  " + $text) }
 function Write-Key($key, $text) { Write-Host ("  [" + $key + "] ") -ForegroundColor Yellow -NoNewline; Write-Host $text }
 function Pause-Any { Write-Host ""; Write-Host "  press any key" -ForegroundColor DarkGray; [void][Console]::ReadKey($true) }
 function Ask($prompt, $current) {
@@ -49,13 +56,64 @@ function Ask($prompt, $current) {
     if ([string]::IsNullOrWhiteSpace($v)) { return $current }
     return $v.Trim()
 }
+function AskYes($prompt) {
+    Write-Host ("  " + $prompt + " [y/N]: ") -NoNewline -ForegroundColor Gray
+    $v = Read-Host
+    return ($v -match '^(y|yes)$')
+}
+
+# ---------------------------------------------------------------------------
+# Catalog: launcher\models.json holds the defaults (no local paths).
+# The lab keeps the working copy in <lab home>\models.json, so a GGUF path
+# never lands in the source tree.
+# ---------------------------------------------------------------------------
+function New-EmptyCatalog { return @{ models = @() } }
+
+function Read-JsonArray($path) {
+    if (-not (Test-Path $path)) { return @() }
+    try {
+        $raw = Get-Content $path -Raw
+        if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
+        $j = $raw | ConvertFrom-Json
+        if ($null -eq $j) { return @() }
+        if ($j.PSObject.Properties.Name -contains "models") { return @($j.models) }
+        return @($j)
+    } catch {
+        Write-Host ("  [WARN] could not read " + $path + ": " + $_.Exception.Message) -ForegroundColor Yellow
+        return @()
+    }
+}
+
+function Merge-Catalog($defaults, $user) {
+    $byId = @{}
+    foreach ($m in $defaults) { $byId[$m.id] = $m }
+    foreach ($u in $user) {
+        if ($byId.ContainsKey($u.id)) {
+            $base = $byId[$u.id]
+            foreach ($p in $u.PSObject.Properties) { $base | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value -Force }
+            $byId[$u.id] = $base
+        } else {
+            $byId[$u.id] = $u
+        }
+    }
+    $order = @()
+    foreach ($m in $defaults) { if ($byId.ContainsKey($m.id)) { $order += $byId[$m.id]; [void]$byId.Remove($m.id) } }
+    foreach ($k in $byId.Keys) { $order += $byId[$k] }
+    return [ordered]@{ models = $order }
+}
 
 function Get-Catalog {
-    if (-not (Test-Path $CatalogPath)) { throw "missing launcher\models.json" }
-    return (Get-Content $CatalogPath -Raw | ConvertFrom-Json)
+    $defaults = Read-JsonArray $CatalogDefaults
+    if (-not (Test-Path $UserCatalog)) {
+        $seed = [ordered]@{ models = @($defaults) }
+        $seed | ConvertTo-Json -Depth 10 | Set-Content $UserCatalog -Encoding UTF8
+        return $seed
+    }
+    $user = Read-JsonArray $UserCatalog
+    return (Merge-Catalog $defaults $user)
 }
 function Save-Catalog($cat) {
-    $cat | ConvertTo-Json -Depth 6 | Set-Content $CatalogPath -Encoding UTF8
+    [ordered]@{ models = @($cat.models) } | ConvertTo-Json -Depth 10 | Set-Content $UserCatalog -Encoding UTF8
 }
 function Get-RunConfigPath($m) {
     $dir = Join-Path $LabHome "run"
@@ -63,17 +121,32 @@ function Get-RunConfigPath($m) {
     return (Join-Path $dir ($m.id + ".json"))
 }
 
+# ---------------------------------------------------------------------------
+# Hardware
+# ---------------------------------------------------------------------------
 function Get-Specs {
-    $gpu = $null; $cc = $null
+    $gpu = $null; $cc = $null; $vendor = "none"
     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
         $line = (& nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>$null | Select-Object -First 1)
-        if ($line -and ($line -notmatch "not supported")) { $gpu = ($line -split ",")[0].Trim(); $cc = ($line -split ",")[1].Trim() }
+        if ($line -and ($line -notmatch "not supported")) {
+            $gpu = ($line -split ",")[0].Trim(); $cc = ($line -split ",")[1].Trim(); $vendor = "nvidia"
+        }
         if (-not $gpu) {
             $gpu = (& nvidia-smi --query-gpu=name --format=csv,noheader 2>$null | Select-Object -First 1)
-            if ($gpu) { $gpu = $gpu.Trim() }
+            if ($gpu) { $gpu = $gpu.Trim(); $vendor = "nvidia" }
         }
     }
-    if (-not $cc -and $gpu) {
+    if (-not $gpu) {
+        $vc = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -notmatch 'Basic|Remote|Microsoft' } | Select-Object -First 1
+        if ($vc) {
+            $gpu = $vc.Name
+            if ($gpu -match 'AMD|Radeon') { $vendor = "amd" }
+            elseif ($gpu -match 'Intel|Arc') { $vendor = "intel" }
+            else { $vendor = "other" }
+        }
+    }
+    if (-not $cc -and $gpu -and $vendor -eq "nvidia") {
         if ($gpu -match "RTX\s*50|B[0-9]{3}") { $cc = "12.0" }
         elseif ($gpu -match "RTX\s*40|L4[0-9]|A[0-9]{2}") { $cc = "8.9" }
         elseif ($gpu -match "RTX\s*30|A[0-9]{1,2}") { $cc = "8.6" }
@@ -86,25 +159,39 @@ function Get-Specs {
         "7.5" { $arch = "75" } "8.0" { $arch = "80" } "8.6" { $arch = "86" }
         "8.9" { $arch = "89" } "9.0" { $arch = "90" } "12.0" { $arch = "120" }
     }
+    $recThreads = [math]::Max(1, [math]::Floor($cpu.NumberOfCores * 0.75))
     return [ordered]@{
-        GPU = $gpu; CC = $cc; Arch = $arch
+        GPU = $gpu; CC = $cc; Arch = $arch; Vendor = $vendor
         CPU = $cpu.Name.Trim(); Cores = $cpu.NumberOfCores; Threads = $cpu.NumberOfLogicalProcessors
-        RAM = $ram
+        RAM = $ram; RecThreads = $recThreads
     }
 }
 
 function Get-BuildConfig($specs) {
     if (Test-Path $BuildCfg) {
-        $c = Get-Content $BuildCfg -Raw | ConvertFrom-Json
-        return [ordered]@{ Arch = "$($c.arch)"; Jobs = "$($c.jobs)"; Dir = "$($c.dir)"; Vision = "$($c.vision)" }
+        try {
+            $c = Get-Content $BuildCfg -Raw | ConvertFrom-Json
+            return [ordered]@{ Arch = "$($c.arch)"; Jobs = "$($c.jobs)"; Dir = "$($c.dir)"; Vision = "$($c.vision)" }
+        } catch { }
     }
     $jobs = [math]::Max(2, [math]::Floor($specs.Cores / 2))
-    return [ordered]@{ Arch = $specs.Arch; Jobs = "$jobs"; Dir = "build"; Vision = "1" }
+    return [ordered]@{ Arch = $specs.Arch; Jobs = "$jobs"; Dir = "build-hyper"; Vision = "1" }
 }
 function Save-BuildConfig($b) {
     @{ arch = $b.Arch; jobs = $b.Jobs; dir = $b.Dir; vision = $b.Vision } |
         ConvertTo-Json | Set-Content $BuildCfg -Encoding UTF8
 }
+
+function Get-BuildBlockers($specs) {
+    $missing = @()
+    if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) { $missing += "cmake is not on PATH" }
+    if ($specs.Vendor -ne "nvidia") {
+        $missing += "no NVIDIA GPU: this engine runs CUDA only (found: " + $specs.GPU + ")"
+    }
+    if (-not (Get-Command nvcc -ErrorAction SilentlyContinue)) { $missing += "nvcc is not on PATH (install the CUDA Toolkit)" }
+    return $missing
+}
+
 function Get-BuildArgs($b) {
     $abs = Join-Path $Root $b.Dir
     return @{
@@ -112,13 +199,16 @@ function Get-BuildArgs($b) {
                       "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
                       "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF",
                       "-DCMAKE_CUDA_ARCHITECTURES=$($b.Arch)")
-        Build = @("--build", $abs, "--config", "Release", "--target", "strata-poly", "--parallel", $b.Jobs)
-        Exe = (Join-Path $abs "Release\strata-poly.exe")
-        ExeAlt = (Join-Path $abs "strata-poly.exe")
+        Build = @("--build", $abs, "--config", "Release", "--target", "hyper", "--parallel", $b.Jobs)
+        Exe = (Join-Path $abs "Release\hyper.exe")
+        ExeAlt = (Join-Path $abs "hyper.exe")
         Dir = $abs
     }
 }
 
+# ---------------------------------------------------------------------------
+# Engine and server state
+# ---------------------------------------------------------------------------
 function Show-EngineStatus {
     if (Test-Path $Engine) {
         $e = Get-Item $Engine
@@ -130,12 +220,146 @@ function Show-EngineStatus {
     if (Test-Path $VisionExe) { Write-Host "  pictures: encoder built" -ForegroundColor Green }
 }
 
+function Get-PortState($port) {
+    try {
+        $c = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($c) { return [int]$c.OwningProcess }
+    } catch { }
+    return $null
+}
+
+function Get-ServerProcs {
+    return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine -match 'serve[\\/]server\.py' })
+}
+
+function Get-RunningModel($port) {
+    try {
+        $h = Invoke-RestMethod -Uri ("http://127.0.0.1:" + $port + "/health") -TimeoutSec 1
+        if ($h.model) { return "$($h.model)" }
+        return "server up"
+    } catch { return $null }
+}
+
+function Stop-Server($port) {
+    $killed = 0
+    foreach ($p in (Get-ServerProcs)) {
+        if ($port -and $p.CommandLine -notmatch ("--port\s+" + $port + "(\s|$)")) { continue }
+        & taskkill /PID $p.ProcessId /T /F 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { $killed++ }
+    }
+    if ($killed -eq 0 -and $port) {
+        $pid = Get-PortState $port
+        if ($pid) { & taskkill /PID $pid /T /F 2>$null | Out-Null; $killed++ }
+    }
+    return $killed
+}
+
 function Get-ReadyModels($cat) {
     return @($cat.models | Where-Object {
         (-not [string]::IsNullOrWhiteSpace($_.gguf)) -and (Test-Path $_.gguf)
     })
 }
 
+# ---------------------------------------------------------------------------
+# Model discovery
+# ---------------------------------------------------------------------------
+function Get-SearchRoots {
+    $roots = @()
+    if ($env:HYPER_MODELS) { $roots += ($env:HYPER_MODELS -split ';') }
+    $p1 = Split-Path -Parent $Root
+    $p2 = Split-Path -Parent $p1
+    $p3 = Split-Path -Parent $p2
+    $roots += @(
+        (Join-Path $p1 "models"), (Join-Path $p1 "LLM Models"),
+        (Join-Path $p2 "LLM Models"), (Join-Path $p2 "models"),
+        (Join-Path $p3 "LLM Models"), (Join-Path $p3 "models"),
+        (Join-Path $Root "models"),
+        (Join-Path $env:USERPROFILE "Downloads"),
+        (Join-Path $env:USERPROFILE "Desktop"),
+        (Join-Path $env:USERPROFILE "Documents")
+    )
+    return @($roots | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique)
+}
+
+function Get-FamilyGuess($name) {
+    if ($name -match '(?i)inkling') { return "inkling2" }
+    if ($name -match '(?i)flint') { return "flint" }
+    if ($name -match '(?i)qwen3\.6|qwen36|tiel|kat-coder|kat-agent') { return "qwen36" }
+    return ""
+}
+
+function Find-Ggufs {
+    $found = @()
+    foreach ($r in (Get-SearchRoots)) {
+        $files = Get-ChildItem $r -Recurse -Filter *.gguf -File -ErrorAction SilentlyContinue -Depth 3
+        foreach ($f in $files) { $found += $f }
+    }
+    return @($found | Sort-Object FullName -Unique)
+}
+
+function Find-Mmproj($gguf) {
+    $dir = Split-Path -Parent $gguf
+    $c = @(Get-ChildItem $dir -Filter "*mmproj*.gguf" -File -ErrorAction SilentlyContinue)
+    if ($c.Count -eq 1) { return $c[0].FullName }
+    if ($c.Count -gt 1) {
+        $base = (Split-Path -Leaf $gguf) -replace '(?i)(-UD-|-MTP-|\.gguf).*$', ''
+        foreach ($x in $c) { if ($x.Name -match [regex]::Escape($base)) { return $x.FullName } }
+        return $c[0].FullName
+    }
+    return ""
+}
+
+function Get-Discovered {
+    $models = @()
+    foreach ($f in (Find-Ggufs)) {
+        if ($f.Name -match '(?i)dspark|^mmproj|mmproj-') { continue }
+        if ($f.Name -match '(?i)-0000[0-9]-of-|\.part$') { continue }
+        if ($f.Length -lt 200MB) { continue }
+        $fam = Get-FamilyGuess $f.Name
+        $models += [pscustomobject]@{
+            Path = $f.FullName; Name = $f.Name; Family = $fam
+            GB = [math]::Round($f.Length / 1GB, 2)
+            Mmproj = (Find-Mmproj $f.FullName)
+        }
+    }
+    return @($models | Sort-Object Family, Name)
+}
+
+function Show-PickGguf($m) {
+    $list = Get-Discovered
+    if ($list.Count -eq 0) {
+        Write-Host "  no .gguf found in the usual folders." -ForegroundColor Yellow
+        Write-Host ("  set HYPER_MODELS to your models folder, or type the path below.") -ForegroundColor DarkGray
+        return (Ask "GGUF path" $m.gguf)
+    }
+    Write-Bar "Pick a GGUF"
+    $i = 0
+    foreach ($x in $list) {
+        $i++
+        $tag = "  (" + $x.GB + " GB)"
+        Write-Host ("  [" + $i + "] ") -ForegroundColor Yellow -NoNewline
+        Write-Host ($x.Name.PadRight(62)) -NoNewline
+        Write-Host ($x.Family + $tag) -ForegroundColor DarkGray
+    }
+    Write-Host ""
+    Write-Host "  [number] use it   [M] type a path   [Esc] keep current" -ForegroundColor Yellow
+    $k = [Console]::ReadKey($true)
+    if ($k.Key -eq "Escape") { return $m.gguf }
+    if ($k.Key -eq "M") { return (Ask "GGUF path" $m.gguf) }
+    $n = 0
+    if ([int]::TryParse([string]$k.KeyChar, [ref]$n) -and $n -ge 1 -and $n -le $list.Count) {
+        $pick = $list[$n - 1]
+        if ($pick.Family) { $m.family = $pick.Family }
+        if ($pick.Mmproj) { $m.mmproj = $pick.Mmproj }
+        return $pick.Path
+    }
+    return $m.gguf
+}
+
+# ---------------------------------------------------------------------------
+# Home
+# ---------------------------------------------------------------------------
 function Show-Home($cat) {
     Clear-Host
     Write-Bar "HyperStrata"
@@ -143,6 +367,20 @@ function Show-Home($cat) {
     Write-Host ("  GPU: " + $specs.GPU + "  (" + $specs.CC + ")    CPU: " + $specs.Cores + " cores    RAM: " + $specs.RAM + " GB") -ForegroundColor DarkGray
     Show-EngineStatus
     Write-Host ("  data: " + $LabHome) -ForegroundColor DarkGray
+
+    $running = $null; $rport = $null
+    $procs = Get-ServerProcs
+    if ($procs.Count -gt 0) {
+        $rport = 8080
+        $mm = [regex]::Match($procs[0].CommandLine, '--port\s+(\d+)')
+        if ($mm.Success) { $rport = [int]$mm.Groups[1].Value }
+        $running = Get-RunningModel $rport
+        if (-not $running) { $running = "starting" }
+        Write-Host ("  server: port " + $rport + "  " + $running) -ForegroundColor Green
+    } else {
+        Write-Host "  server: stopped" -ForegroundColor DarkGray
+    }
+
     Write-Host ""
     $ready = Get-ReadyModels $cat
     if ($ready.Count -gt 0) {
@@ -153,39 +391,48 @@ function Show-Home($cat) {
             $tag = ""
             if ($m.vision) { $tag = "  pics" }
             Write-Host ("   [" + $i + "] ") -ForegroundColor Yellow -NoNewline
-            Write-Host ($m.title.PadRight(42)) -NoNewline
+            Write-Host ($m.title.PadRight(44)) -NoNewline
             Write-Host (" " + $m.ctx + " ctx, " + $m.kv + $tag) -ForegroundColor DarkGray
         }
     } elseif (Test-Path $Engine) {
         Write-Host "  no model is set up yet." -ForegroundColor Yellow
-        Write-Host "  open Models, pick one, paste the GGUF path, then run it from here." -ForegroundColor DarkGray
+        Write-Host "  open Models, press P to pick a GGUF from disk, then run it here." -ForegroundColor DarkGray
     } else {
         Write-Host "  the engine is not built yet." -ForegroundColor Yellow
     }
     Write-Host ""
-    Write-Key "M" "Models: add a GGUF, set context, KV, sampling, vision, flags"
+    Write-Key "M" "Models: pick a GGUF, set context, KV, sampling, flags"
     if (Test-Path $Engine) { Write-Key "B" "Rebuild the engine" } else { Write-Key "B" "Build the engine for this PC   <-- start here" }
     Write-Key "E" "Experts heat map"
+    Write-Key "L" "Logs"
+    if ($running) { Write-Key "S" "Stop the server" }
     Write-Key "U" "Update the engine source, roll back"
     Write-Key "Q" "Quit"
     Write-Host ""
 }
 
+# ---------------------------------------------------------------------------
+# Build
+# ---------------------------------------------------------------------------
 function Show-Build($specs) {
     Clear-Host
     Write-Bar "Build the engine"
     $b = Get-BuildConfig $specs
     Write-Host ("  detected GPU: " + $specs.GPU + "  compute " + $specs.CC)
     Write-Host ("  detected CPU: " + $specs.CPU + "  " + $specs.Cores + " cores")
-    Write-Host ("  recommended:  arch " + $specs.Arch + ", " + $b.Jobs + " jobs") -ForegroundColor DarkGray
+    $blockers = Get-BuildBlockers $specs
+    if ($blockers.Count -gt 0) {
+        Write-Host ""
+        foreach ($x in $blockers) { Write-Host ("  [STOP] " + $x) -ForegroundColor Red }
+    }
     Write-Host ""
-    Write-Host "  Presets (RTX series):" -ForegroundColor Gray
-    Write-Host "    1  RTX 20 (Turing)   arch 75"
-    Write-Host "    2  RTX 30 (Ampere)   arch 86"
-    Write-Host "    3  RTX 40 (Ada)      arch 89"
+    Write-Host "  Presets (NVIDIA):" -ForegroundColor Gray
+    Write-Host "    1  RTX 20 (Turing)    arch 75"
+    Write-Host "    2  RTX 30 (Ampere)    arch 86"
+    Write-Host "    3  RTX 40 (Ada)       arch 89"
     Write-Host "    4  RTX 50 (Blackwell) arch 120"
-    Write-Host "    5  several cards     arch 75;86;89;120"
-    Write-Host "    6  this PC's card    arch $($specs.Arch)"
+    Write-Host "    5  several cards      arch 75;86;89;120"
+    Write-Host "    6  this PC's card     arch $($specs.Arch)"
     Write-Host ""
     Write-Host "  Build settings:" -ForegroundColor Gray
     Write-Host ("    arch   " + $b.Arch + "      [A] change")
@@ -193,20 +440,19 @@ function Show-Build($specs) {
     Write-Host ("    dir    " + $b.Dir + "      [D] change")
     Write-Host ("    vision " + $b.Vision + "      [V] toggle the picture encoder")
     Write-Host ""
-    $args = Get-BuildArgs $b
+    $ba = Get-BuildArgs $b
     Write-Host "  It runs these two commands:" -ForegroundColor Gray
-    Write-Host ("    cmake " + ($args.Configure -join " ")) -ForegroundColor DarkGray
-    Write-Host ("    cmake " + ($args.Build -join " ")) -ForegroundColor DarkGray
+    Write-Host ("    cmake " + ($ba.Configure -join " ")) -ForegroundColor DarkGray
+    Write-Host ("    cmake " + ($ba.Build -join " ")) -ForegroundColor DarkGray
     Write-Host ""
-    Write-Host "  The build is native (GGML_NATIVE=ON, STRATA_PORTABLE=OFF)." -ForegroundColor DarkGray
-    Write-Host "  This engine never builds portable; other cards are covered by the arch list." -ForegroundColor DarkGray
+    Write-Host "  Native build (GGML_NATIVE=ON, STRATA_PORTABLE=OFF)." -ForegroundColor DarkGray
     Write-Host ""
     Write-Key "B" "Build now (writes build\hyper.exe)"
     Write-Key "X" "Delete this build folder and start clean"
     Write-Key "Esc" "back"
     Write-Host ""
-    $k = [Console]::ReadKey($true).Key
-    switch ($k) {
+    $k = [Console]::ReadKey($true)
+    switch ($k.Key) {
         "D1" { $b.Arch = "75"; Save-BuildConfig $b; return Show-Build $specs }
         "D2" { $b.Arch = "86"; Save-BuildConfig $b; return Show-Build $specs }
         "D3" { $b.Arch = "89"; Save-BuildConfig $b; return Show-Build $specs }
@@ -217,19 +463,18 @@ function Show-Build($specs) {
         "J"  { $b.Jobs = Ask "parallel jobs" $b.Jobs; Save-BuildConfig $b; return Show-Build $specs }
         "D"  { $b.Dir = Ask "build folder" $b.Dir; Save-BuildConfig $b; return Show-Build $specs }
         "V"  { if ($b.Vision -eq "1") { $b.Vision = "0" } else { $b.Vision = "1" }; Save-BuildConfig $b; return Show-Build $specs }
-        "B"  { Invoke-Build $b; Pause-Any; return Show-Home }
+        "B"  { Invoke-Build $b; Pause-Any; return }
         "X"  {
-            $ba = Get-BuildArgs $b
-            if (-not (Test-Path $ba.Dir)) { Write-Host "  nothing to clean: the folder does not exist." -ForegroundColor Yellow; Pause-Any; return Show-Build $specs }
-            if (-not (Test-Path (Join-Path $ba.Dir "CMakeCache.txt"))) {
+            $ba2 = Get-BuildArgs $b
+            if (-not (Test-Path $ba2.Dir)) { Write-Host "  nothing to clean: the folder does not exist." -ForegroundColor Yellow; Pause-Any; return Show-Build $specs }
+            if (-not (Test-Path (Join-Path $ba2.Dir "CMakeCache.txt"))) {
                 Write-Host "  that folder is not a cmake build folder; not touching it." -ForegroundColor Red
                 Pause-Any; return Show-Build $specs
             }
-            $mb = [math]::Round((Get-ChildItem $ba.Dir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1MB, 0)
-            Write-Host ("  " + $ba.Dir + "  (" + $mb + " MB)") -ForegroundColor Yellow
-            $ans = Read-Host "  type yes to delete it"
-            if ($ans -eq "yes") {
-                Remove-Item $ba.Dir -Recurse -Force
+            $mb = [math]::Round((Get-ChildItem $ba2.Dir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1MB, 0)
+            Write-Host ("  " + $ba2.Dir + "  (" + $mb + " MB)") -ForegroundColor Yellow
+            if (AskYes "delete it") {
+                Remove-Item $ba2.Dir -Recurse -Force
                 Write-Host "  removed; the next build starts clean." -ForegroundColor Green
             }
             Pause-Any
@@ -243,23 +488,25 @@ function Show-Build($specs) {
 function Invoke-Build($b) {
     Clear-Host
     Write-Bar ("Building arch " + $b.Arch)
-    if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
-        Write-Host "  [FAIL] cmake is not on PATH." -ForegroundColor Red; return
+    $specs = Get-Specs
+    $blockers = Get-BuildBlockers $specs
+    if ($blockers.Count -gt 0) {
+        foreach ($x in $blockers) { Write-Host ("  [FAIL] " + $x) -ForegroundColor Red }
+        return
     }
-    if (-not (Get-Command nvcc -ErrorAction SilentlyContinue)) {
-        Write-Host "  [FAIL] nvcc is not on PATH (install the CUDA Toolkit)." -ForegroundColor Red; return
-    }
-    $args = Get-BuildArgs $b
+    if ($env:CL) { Write-Host "  clearing a stray CL environment variable (it breaks nvcc)" -ForegroundColor DarkGray; Remove-Item Env:CL -ErrorAction SilentlyContinue }
+    $ba = Get-BuildArgs $b
     Write-Host "  configure:" -ForegroundColor Gray
-    & cmake @($args.Configure)
+    & cmake @($ba.Configure)
     if ($LASTEXITCODE -ne 0) { Write-Host "  [FAIL] configure failed." -ForegroundColor Red; return }
     Write-Host ""
     Write-Host "  build (this is the long part):" -ForegroundColor Gray
-    & cmake @($args.Build)
+    & cmake @($ba.Build)
     if ($LASTEXITCODE -ne 0) { Write-Host "  [FAIL] build failed." -ForegroundColor Red; return }
     $src = $null
-    if (Test-Path $args.Exe) { $src = $args.Exe } elseif (Test-Path $args.ExeAlt) { $src = $args.ExeAlt }
-    if (-not $src) { Write-Host "  [FAIL] no strata-poly.exe was produced." -ForegroundColor Red; return }
+    if (Test-Path $ba.Exe) { $src = $ba.Exe } elseif (Test-Path $ba.ExeAlt) { $src = $ba.ExeAlt }
+    if (-not $src) { Write-Host "  [FAIL] no hyper.exe was produced." -ForegroundColor Red; return }
+    New-Item -ItemType Directory -Path (Split-Path -Parent $EngineOut) -Force | Out-Null
     Copy-Item $src $EngineOut -Force
     $script:Engine = $EngineOut
     Write-Host ""
@@ -281,6 +528,9 @@ function Invoke-Build($b) {
     }
 }
 
+# ---------------------------------------------------------------------------
+# Run config + start/stop
+# ---------------------------------------------------------------------------
 function New-RunConfig($m, $tokenizer, $profile, $out) {
     $dir = Split-Path -Parent $out
     if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
@@ -311,7 +561,7 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
         }
     }
     if ($m.arch) { $cfg.arch = $m.arch }
-    if ($m.vision) {
+    if ($m.vision -and $m.mmproj -and (Test-Path $VisionExe)) {
         $cfg.vision = [ordered]@{
             exe     = $VisionExe
             mmproj  = $m.mmproj
@@ -324,25 +574,26 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
 }
 
 function Test-Model($m) {
-    if ([string]::IsNullOrWhiteSpace($m.gguf)) {
-        Write-Host "  set the GGUF path first" -ForegroundColor Red; return $false
-    }
-    if (-not (Test-Path $m.gguf)) {
-        Write-Host ("  the model file does not exist: " + $m.gguf) -ForegroundColor Red; return $false
-    }
-    if ($m.vision -and [string]::IsNullOrWhiteSpace($m.mmproj)) {
-        Write-Host "  vision is on, so the mmproj path is needed" -ForegroundColor Red; return $false
-    }
-    if ($m.vision -and -not (Test-Path $m.mmproj)) {
-        Write-Host ("  the mmproj file does not exist: " + $m.mmproj) -ForegroundColor Red; return $false
-    }
-    if ($m.vision -and -not (Test-Path $VisionExe)) {
-        Write-Host "  no picture encoder: build with vision on in the Build screen" -ForegroundColor Red; return $false
+    if ([string]::IsNullOrWhiteSpace($m.gguf)) { Write-Host "  set the GGUF path first (press P)" -ForegroundColor Red; return $false }
+    if (-not (Test-Path $m.gguf)) { Write-Host ("  the model file does not exist: " + $m.gguf) -ForegroundColor Red; return $false }
+    if ([int]$m.top_k -lt 1 -or [int]$m.top_k -gt 64) { Write-Host "  top_k must be 1..64" -ForegroundColor Red; return $false }
+    if ([double]$m.top_p -le 0 -or [double]$m.top_p -gt 1) { Write-Host "  top_p must be above 0 and at most 1" -ForegroundColor Red; return $false }
+    if ($m.family -eq "inkling2" -and $m.kv -ne "q4_0") { Write-Host "  Inkling 2 uses q4_0 KV only" -ForegroundColor Red; return $false }
+    if ($m.vision) {
+        if ([string]::IsNullOrWhiteSpace($m.mmproj)) { Write-Host "  vision is on, so the mmproj path is needed" -ForegroundColor Red; return $false }
+        if (-not (Test-Path $m.mmproj)) { Write-Host ("  the mmproj file does not exist: " + $m.mmproj) -ForegroundColor Red; return $false }
+        if (-not (Test-Path $VisionExe)) { Write-Host "  no picture encoder: build with vision on in the Build screen" -ForegroundColor Red; return $false }
     }
     return $true
 }
 
 function Start-Model($m) {
+    $busy = Get-PortState $m.port
+    if ($busy) {
+        Write-Host ("  port " + $m.port + " is already in use (pid " + $busy + ").") -ForegroundColor Yellow
+        if (AskYes "stop it and start this model") { [void](Stop-Server $m.port); Start-Sleep -Seconds 2 }
+        else { return }
+    }
     $pack = Join-Path $Packs $m.family
     if (-not (Test-Path $pack)) { New-Item -ItemType Directory -Path $pack -Force | Out-Null }
     $tok = Join-Path $pack "tokenizer"
@@ -357,11 +608,26 @@ function Start-Model($m) {
     $cfgPath = Get-RunConfigPath $m
     New-RunConfig $m $tok $profile $cfgPath
     Write-Host ("  starting " + $m.title) -ForegroundColor Green
-    Write-Host "  the server window shows the load and the speeds; close it to stop." -ForegroundColor DarkGray
     $cmd = 'python -u serve\server.py --engine strata --config "' + $cfgPath + '" --port ' + $m.port + ' --open'
     Start-Process -FilePath "cmd.exe" -ArgumentList "/k", $cmd -WorkingDirectory $Root | Out-Null
+    Write-Host "  waiting for the server ..." -ForegroundColor Gray
+    $ok = $false
+    for ($i = 0; $i -lt 90; $i++) {
+        Start-Sleep -Seconds 1
+        try {
+            $h = Invoke-RestMethod -Uri ("http://127.0.0.1:" + $m.port + "/health") -TimeoutSec 1
+            $ok = $true; break
+        } catch { }
+    }
+    if ($ok) { Write-Host ("  server up: http://127.0.0.1:" + $m.port + "/v1") -ForegroundColor Green }
+    else {
+        Write-Host "  the server did not answer in 90 s; read its window or the Logs screen." -ForegroundColor Yellow
+    }
 }
 
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
 function Show-Models($cat) {
     Clear-Host
     Write-Bar "Models"
@@ -371,16 +637,31 @@ function Show-Models($cat) {
         $ready = (-not [string]::IsNullOrWhiteSpace($m.gguf)) -and (Test-Path $m.gguf)
         if ($ready) { $state = "ready"; $color = "Green" } else { $state = "needs a GGUF"; $color = "DarkGray" }
         Write-Host ("  [" + $i + "] ") -ForegroundColor Yellow -NoNewline
-        Write-Host ($m.title.PadRight(44)) -NoNewline
+        Write-Host ($m.title.PadRight(46)) -NoNewline
         Write-Host (" " + $state) -ForegroundColor $color
     }
     Write-Host ""
-    Write-Host "  Pick a model to set it up or change its options. [Esc] back."
+    Write-Host "  [number] open   [N] add a model   [Esc] back"
     $k = [Console]::ReadKey($true)
     if ($k.Key -eq "Escape") { return }
+    if ($k.Key -eq "N") {
+        $nm = [pscustomobject]@{
+            id = "custom-" + (Get-Date -Format "HHmmss"); family = "qwen36"
+            name = "custom"; title = "New model"; source = ""
+            arch = "qwen35moe"; gguf = ""; mmproj = ""; vision = $false
+            ctx = 131072; temp = 0.6; top_p = 0.95; top_k = 20; min_p = 0.0; presence = 0.0
+            batch = 2048; window = 8; tail_skip = 6; swaps = 64; threads = 6
+            kv = "q4_0"; extra = ""; ram_experts = ""; port = 8080; vram_reserve = 256
+        }
+        $cat.models += $nm
+        Save-Catalog $cat
+        Show-ModelForm $cat (@($cat.models).Count - 1)
+        return
+    }
     $n = 0
-    [void][int]::TryParse([string]$k.KeyChar, [ref]$n)
-    if ($n -ge 1 -and $n -le @($cat.models).Count) { Show-ModelForm $cat ($n - 1) }
+    if ([int]::TryParse([string]$k.KeyChar, [ref]$n) -and $n -ge 1 -and $n -le @($cat.models).Count) {
+        Show-ModelForm $cat ($n - 1)
+    }
 }
 
 function Show-ModelForm($cat, $index) {
@@ -391,7 +672,7 @@ function Show-ModelForm($cat, $index) {
         Write-Host ("  from: " + $m.source) -ForegroundColor DarkGray
         Write-Host ""
         $rows = @(
-            @("1", "GGUF path", $m.gguf),
+            @("1", "GGUF path (P = pick)", $m.gguf),
             @("2", "vision", $(if ($m.vision) { "on" } else { "off" })),
             @("3", "mmproj path", $m.mmproj),
             @("4", "context", $m.ctx),
@@ -400,7 +681,7 @@ function Show-ModelForm($cat, $index) {
             @("7", "window", $m.window),
             @("8", "tail skip", $m.tail_skip),
             @("9", "expert swaps", $m.swaps),
-            @("10", "KV cache (q4_0/q8_0/f16)", $m.kv),
+            @("10", "KV cache", $m.kv),
             @("11", "temperature", $m.temp),
             @("12", "top_p", $m.top_p),
             @("13", "top_k", $m.top_k),
@@ -416,13 +697,19 @@ function Show-ModelForm($cat, $index) {
             if ($r[0] -eq "4") { Write-Host ""; Write-Host "  context and memory" -ForegroundColor DarkCyan }
             if ($r[0] -eq "11") { Write-Host ""; Write-Host "  sampling" -ForegroundColor DarkCyan }
             if ($r[0] -eq "16") { Write-Host ""; Write-Host "  advanced" -ForegroundColor DarkCyan }
-            Write-Host ("  " + $r[0].PadLeft(2) + "  " + $r[1].PadRight(28) + " " + $r[2]) -ForegroundColor Gray
+            Write-Host ("  " + $r[0].PadLeft(2) + "  " + $r[1].PadRight(26) + " " + $r[2]) -ForegroundColor Gray
         }
         Write-Host ""
-        Write-Host "  [number] edit   [R] run   [C] copy as a variant   [D] remove from the list   [B] back" -ForegroundColor Yellow
+        Write-Host ("  family " + $m.family + ", arch " + $m.arch) -ForegroundColor DarkGray
+        Write-Host "  [number] edit   [P] pick a GGUF   [R] run   [C] copy   [D] remove   [B] back" -ForegroundColor Yellow
         Write-Host ""
         $line = (Read-Host "  choice").Trim()
         if ($line -eq "") { continue }
+        if ($line -eq "P") {
+            $m.gguf = Show-PickGguf $m
+            Save-Catalog $cat
+            continue
+        }
         $n = 0
         if ([int]::TryParse($line, [ref]$n)) {
             switch ($n) {
@@ -436,11 +723,15 @@ function Show-ModelForm($cat, $index) {
                 8  { $m.tail_skip = Ask "tail skip" $m.tail_skip }
                 9  { $m.swaps = Ask "expert swaps" $m.swaps }
                 10 {
-                    $m.kv = Ask "KV cache: q4_0, q8_0 or fp16" $m.kv
-                    if ($m.kv -eq "f16") { $m.kv = "fp16" }
-                    if ($m.family -eq "inkling2" -and $m.kv -ne "q4_0") {
-                        Write-Host "  Inkling 2's attention caches are q4_0 only; kept q4_0." -ForegroundColor Red
-                        $m.kv = "q4_0"; Pause-Any
+                    if ($m.family -eq "inkling2") {
+                        Write-Host "  Inkling 2's attention caches are q4_0 only." -ForegroundColor Yellow
+                        $m.kv = "q4_0"
+                    } else {
+                        $m.kv = Ask "KV cache: q4_0, q8_0 or fp16" $m.kv
+                        if ($m.kv -eq "f16") { $m.kv = "fp16" }
+                        if (@("q4_0","q8_0","fp16") -notcontains $m.kv) {
+                            Write-Host "  kept q4_0." -ForegroundColor Red; $m.kv = "q4_0"
+                        }
                     }
                 }
                 11 { $m.temp = Ask "temperature" $m.temp }
@@ -471,17 +762,53 @@ function Show-ModelForm($cat, $index) {
                 return
             }
             "D" {
-                $keep = @($cat.models | Where-Object { $_.id -ne $m.id })
-                $cat.models = $keep
-                Save-Catalog $cat
-                Write-Host "  removed from the list" -ForegroundColor Yellow
-                Pause-Any
+                if (AskYes ("remove " + $m.title)) {
+                    $cat.models = @($cat.models | Where-Object { $_.id -ne $m.id })
+                    Save-Catalog $cat
+                    Write-Host "  removed from the list" -ForegroundColor Yellow
+                    Pause-Any
+                }
                 return
             }
         }
     }
 }
 
+# ---------------------------------------------------------------------------
+# Logs
+# ---------------------------------------------------------------------------
+function Show-Logs {
+    Clear-Host
+    Write-Bar "Logs"
+    $files = @(Get-ChildItem $Logs -Filter *.log -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    if ($files.Count -eq 0) { Write-Host "  no log yet." -ForegroundColor Yellow; Pause-Any; return }
+    $i = 0
+    foreach ($f in $files) {
+        $i++
+        Write-Host ("  [" + $i + "] " + $f.Name.PadRight(40) + " " + $f.LastWriteTime + "  " + [math]::Round($f.Length/1KB,0) + " KB")
+    }
+    Write-Host ""
+    Write-Host "  [number] open   [Esc] back"
+    $k = [Console]::ReadKey($true)
+    if ($k.Key -eq "Escape") { return }
+    $n = 0
+    if (-not ([int]::TryParse([string]$k.KeyChar, [ref]$n)) -or $n -lt 1 -or $n -gt $files.Count) { return }
+    $file = $files[$n - 1].FullName
+    while ($true) {
+        Clear-Host
+        Write-Bar (Split-Path -Leaf $file)
+        $tail = @(Get-Content $file -Tail 45 -ErrorAction SilentlyContinue)
+        foreach ($t in $tail) { Write-Host ("  " + $t) }
+        Write-Host ""
+        Write-Host "  [R] refresh   [Esc] back" -ForegroundColor DarkGray
+        $k2 = [Console]::ReadKey($true)
+        if ($k2.Key -eq "Escape") { return }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Experts
+# ---------------------------------------------------------------------------
 function Get-Heat($file) {
     $counts = @{}
     $layers = 0
@@ -508,9 +835,16 @@ function Get-HeatColor($v) {
     return "$r;$g;$b"
 }
 
-function Get-LiveLine {
+function Get-LiveLine($port) {
+    if (-not $port) {
+        $procs = Get-ServerProcs
+        if ($procs.Count -eq 0) { return "  no server" }
+        $port = 8080
+        $mm = [regex]::Match($procs[0].CommandLine, '--port\s+(\d+)')
+        if ($mm.Success) { $port = [int]$mm.Groups[1].Value }
+    }
     try {
-        $mt = Invoke-RestMethod -Uri "http://127.0.0.1:8080/metrics" -TimeoutSec 1
+        $mt = Invoke-RestMethod -Uri ("http://127.0.0.1:" + $port + "/metrics") -TimeoutSec 1
         $lv = $mt.live
         $tag = $null; $rate = $null
         if ($lv.state -eq "reading") { $tag = "read"; $rate = $lv.prefill_tok_s_mean }
@@ -519,7 +853,7 @@ function Get-LiveLine {
             return ("  " + $tag + " " + [math]::Round([double]$rate) + "t/s " + [math]::Round([double]$lv.elapsed_s) + "s")
         }
         return ("  " + $lv.state)
-    } catch { return "  no server on 8080" }
+    } catch { return "  no server on " + $port }
 }
 
 function Show-Experts {
@@ -561,7 +895,6 @@ function Show-Experts {
         Write-Bar ("Experts   " + $fam)
         Write-Host ("  " + $heat.Layers + " layers x " + $heat.Experts + " experts, " + $heat.Total + " uses.  cols " + ($pan + 1) + "-" + ($pan + $cols)) -ForegroundColor DarkGray
         Write-Host (Get-LiveLine) -ForegroundColor Cyan
-        $row = ""
         $l = 0
         while ($l -lt $heat.Layers) {
             $line = "  L" + $l.ToString("00") + " "
@@ -603,6 +936,9 @@ function Show-Experts {
     }
 }
 
+# ---------------------------------------------------------------------------
+# Update / rollback
+# ---------------------------------------------------------------------------
 function Show-Update {
     Clear-Host
     Write-Bar "Update the engine source"
@@ -616,7 +952,7 @@ function Show-Update {
         $mark = Join-Path $c.FullName "VERSION"
         $when = $c.LastWriteTime
         if (Test-Path $mark) { $when = (Get-Item $mark).LastWriteTime }
-        Write-Host ("  [" + $i + "] " + $c.Name + "   " + $when) 
+        Write-Host ("  [" + $i + "] " + $c.Name + "   " + $when)
     }
     Write-Host ""
     $backs = @(Get-ChildItem $BackupDir -Filter "hyper-*.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
@@ -631,7 +967,7 @@ function Show-Update {
     if ($line -match '^b(\d+)$') {
         $idx = [int]$Matches[1] - 1
         if ($idx -ge 0 -and $idx -lt $backs.Count) {
-            New-Item -ItemType Directory -Path (Join-Path $Root "build") -Force | Out-Null
+            New-Item -ItemType Directory -Path (Split-Path -Parent $EngineOut) -Force | Out-Null
             Copy-Item $backs[$idx].FullName $EngineOut -Force; $script:Engine = $EngineOut
             Write-Host ("  restored " + $backs[$idx].Name) -ForegroundColor Green
         }
@@ -648,34 +984,42 @@ function Show-Update {
         }
         $specs = Get-Specs
         $b = Get-BuildConfig $specs
-        $args = Get-BuildArgs $b
-        $args.Configure = @("-S", $src, "-B", $args.Dir, "-G", "Visual Studio 17 2022", "-A", "x64",
-                            "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
-                            "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF",
-                            "-DCMAKE_CUDA_ARCHITECTURES=$($b.Arch)")
+        $ba = Get-BuildArgs $b
+        $ba.Configure = @("-S", $src, "-B", $ba.Dir, "-G", "Visual Studio 17 2022", "-A", "x64",
+                          "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
+                          "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF",
+                          "-DCMAKE_CUDA_ARCHITECTURES=$($b.Arch)")
         Write-Host ("  building " + (Split-Path $src -Leaf) + " ...") -ForegroundColor Gray
-        & cmake @($args.Configure)
-        if ($LASTEXITCODE -eq 0) { & cmake @($args.Build) }
+        & cmake @($ba.Configure)
+        if ($LASTEXITCODE -eq 0) { & cmake @($ba.Build) }
         if ($LASTEXITCODE -ne 0) { Write-Host "  [FAIL] build failed; the old engine is untouched" -ForegroundColor Red; Pause-Any; return }
         $out = $null
-        if (Test-Path $args.Exe) { $out = $args.Exe } elseif (Test-Path $args.ExeAlt) { $out = $args.ExeAlt }
+        if (Test-Path $ba.Exe) { $out = $ba.Exe } elseif (Test-Path $ba.ExeAlt) { $out = $ba.ExeAlt }
         if ($out) { Copy-Item $out $EngineOut -Force; $script:Engine = $EngineOut; Write-Host ("  engine: " + $EngineOut) -ForegroundColor Green }
         Pause-Any
     }
 }
 
+# ---------------------------------------------------------------------------
+# Non-interactive checks
+# ---------------------------------------------------------------------------
 function Show-SelfTest {
     $s = Get-Specs
     Write-Host "GPU:  $($s.GPU)  cc $($s.CC)  arch $($s.Arch)"
-    Write-Host "CPU:  $($s.CPU)  $($s.Cores)c/$($s.Threads)t"
+    Write-Host "CPU:  $($s.CPU)  $($s.Cores)c/$($s.Threads)t  recommended threads $($s.RecThreads)"
     Write-Host "RAM:  $($s.RAM) GB"
     $cat = Get-Catalog
     $set = @($cat.models | Where-Object { -not [string]::IsNullOrWhiteSpace($_.gguf) -and (Test-Path $_.gguf) }).Count
     Write-Host "models: $($set)/$(@($cat.models).Count) configured"
-    foreach ($m in $cat.models) { Write-Host ("  " + $m.id.PadRight(12) + " " + $m.title) }
-    $f = Join-Path $Packs "qwen36\expert-profile.txt"
-    if (Test-Path $f) { Write-Host ("profile: " + [math]::Round((Get-Item $f).Length / 1KB, 1) + " KB") }
-    Write-Host "engine: $(Test-Path $Engine)"
+    foreach ($m in $cat.models) { Write-Host ("  " + $m.id.PadRight(14) + " " + $m.family.PadRight(9) + " " + $m.title) }
+    Write-Host ("engine: " + (Test-Path $Engine))
+}
+
+if ($DiscoverTest) {
+    $d = Get-Discovered
+    Write-Host ("found: " + $d.Count)
+    foreach ($x in $d) { Write-Host ("  " + $x.Family.PadRight(9) + " " + $x.GB.ToString().PadLeft(6) + " GB  " + $x.Path) }
+    exit 0
 }
 
 if ($HeatTest) {
@@ -714,9 +1058,9 @@ if ($HomeTest) {
 if ($ConfigTest) {
     $s = Get-Specs
     $b = Get-BuildConfig $s
-    $args = Get-BuildArgs $b
-    Write-Host ("cmake " + ($args.Configure -join " "))
-    Write-Host ("cmake " + ($args.Build -join " "))
+    $ba = Get-BuildArgs $b
+    Write-Host ("cmake " + ($ba.Configure -join " "))
+    Write-Host ("cmake " + ($ba.Build -join " "))
     $path = $env:LAB_MODEL
     if ($path) {
         $cat = Get-Catalog
@@ -751,7 +1095,20 @@ while ($true) {
         "B" { Show-Build (Get-Specs) }
         "M" { Show-Models $cat }
         "E" { Show-Experts }
+        "L" { Show-Logs }
         "U" { Show-Update }
+        "S" {
+            $procs = Get-ServerProcs
+            if ($procs.Count -eq 0) { Write-Host "  no server is running." -ForegroundColor Yellow }
+            elseif (AskYes "stop the server and its engine") {
+                $rport = 8080
+                $mm = [regex]::Match($procs[0].CommandLine, '--port\s+(\d+)')
+                if ($mm.Success) { $rport = [int]$mm.Groups[1].Value }
+                $n2 = Stop-Server $rport
+                Write-Host ("  stopped " + $n2 + " process tree(s).") -ForegroundColor Green
+            }
+            Pause-Any
+        }
         "Q" { Clear-Host; exit 0 }
     }
 }

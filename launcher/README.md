@@ -28,10 +28,10 @@ MTP and the engine flags. A model with no GGUF path shows `needs a GGUF`.
 The lab builds with:
 
 ```
-cmake -S <root> -B <root>\build -G "Visual Studio 17 2022" -A x64 ^
+cmake -S <root> -B <root>\build-hyper -G "Visual Studio 17 2022" -A x64 ^
   -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DSTRATA_PORTABLE=OFF ^
   -DCMAKE_CUDA_ARCHITECTURES=<arch>
-cmake --build <root>\build --config Release --target strata-poly --parallel <jobs>
+cmake --build <root>\build --config Release --target hyper --parallel <jobs>
 ```
 
 and then copies the result to `build\hyper.exe`. There is no portable build and no second build

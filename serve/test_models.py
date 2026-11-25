@@ -642,8 +642,8 @@ class Start(unittest.TestCase):
             "min_free_vram_mib": 1000, "preserve_thinking": True, "reasoning_budget_tokens": 512,
             "reasoning_close_retry": True, "reasoning_loop_recovery": "recover", "repeat_stop_tokens": 7,
             "sampling_defaults": {"temperature": 0.7}, "tool_call_recovery": True, "warm_start": True})
-        for line in ("[strata] thinking level: low", "[strata] model aliases: a1, a2",
-                     "[strata] thinking budget: 512 tokens", "[strata] the model unloads after 60.0 s"):
+        for line in ("[hyper] thinking level: low", "[hyper] model aliases: a1, a2",
+                     "[hyper] thinking budget: 512 tokens", "[hyper] the model unloads after 60.0 s"):
             self.assertIn(line, out)
 
     def test_the_command_line_wins_and_is_kept_for_a_switch(self):
@@ -664,7 +664,7 @@ class Start(unittest.TestCase):
         for keys, argv in (({"switch_on_request": True}, ()), ({}, ("--switch-on-request",))):
             out, svc = self.start(keys, argv)
             self.assertTrue(svc.switch_on_request)
-            self.assertIn("[strata] switch_on_request: a request naming another installed model loads it (1 in "
+            self.assertIn("[hyper] switch_on_request: a request naming another installed model loads it (1 in "
                           "/v1/models: alpha)", out)
         with self.assertRaisesRegex(SystemExit, '"switch_on_request" must be true or false'):
             self.start({"switch_on_request": "yes"})
@@ -672,7 +672,7 @@ class Start(unittest.TestCase):
     def test_a_bad_value_still_stops_the_start(self):
         for keys, words in (({"repeat_stop_tokens": -1}, '"repeat_stop_tokens" must be a whole number'),
                             ({"idle_unload_s": "abc"}, '"idle_unload_s" must be a number of seconds')):
-            with self.subTest(keys=keys), self.assertRaisesRegex(SystemExit, r"^\[strata\] config " + words):
+            with self.subTest(keys=keys), self.assertRaisesRegex(SystemExit, r"^\[hyper\] config " + words):
                 self.start(keys)
 
 

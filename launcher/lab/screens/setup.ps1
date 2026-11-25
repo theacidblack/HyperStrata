@@ -66,11 +66,25 @@ function Update-SetupMatch {
 function Scan-SetupFolder([string]$dir) {
     $s = $script:Setup
     if (-not $s) { return }
+    $lay = Get-Layout
+    $msg = "  Scanning " + $dir + "  ...  this can take a minute on a large folder."
+    Paint $lay @{ Body = @("", "", $msg, "", "  The lab reads file names only. It opens no model."); Hint = ""; Title = "First start" }
     $s.Scanned = $dir
     $s.Files = @(Get-Discovered @($dir))
     $s.Stage = "match"
     $s.Sel = 0
     [void](Update-SetupMatch)
+}
+
+function Select-FolderDialog {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $d = New-Object System.Windows.Forms.FolderBrowserDialog
+        $d.Description = "Choose the folder that holds your model files"
+        $d.ShowNewFolderButton = $false
+        if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return $d.SelectedPath }
+    } catch { }
+    return ""
 }
 
 function Start-Setup {
@@ -94,14 +108,25 @@ function Finish-Setup([bool]$save) {
         Reload-Catalog
         $total = @($script:Cat.models).Count
         $ready = 0
-        foreach ($m in @($script:Cat.models)) { if ($m.gguf -and (Test-Path -LiteralPath $m.gguf)) { $ready++ } }
+        $firstReady = $null
+        foreach ($m in @($script:Cat.models)) {
+            if ($m.gguf -and (Test-Path -LiteralPath $m.gguf)) {
+                $ready++
+                if (-not $firstReady) { $firstReady = $m }
+            }
+        }
         Toast ("models ready: " + $ready + " of " + $total)
     } else {
         Toast "pick model files later: Models tab, O for a folder"
     }
     $script:Setup = $null
     $script:Mode = "tab"
-    $script:Tab = "Models"
+    if ($save -and $firstReady) {
+        $script:Tab = "Dashboard"
+        Toast ("Ready. Press Enter to start " + $firstReady.title)
+    } else {
+        $script:Tab = "Models"
+    }
     $script:Focus = "body"
     if (-not (Test-Path $script:Engine)) { Request-TunedBuild }
 }
@@ -112,8 +137,9 @@ function Screen-Setup($lay) {
     [void]$body.Add("")
     if ($s.Stage -eq "folder") {
         [void]$body.Add("  " + (C $script:Accent "First start.") + (C $script:Text "  Where are your model files?"))
-        [void]$body.Add("  " + (Mute "Pick a folder. The lab scans it for .gguf files, pairs each mmproj,"))
-        [void]$body.Add("  " + (Mute "and fills the covered models. A folder may hold one model or several quants."))
+        [void]$body.Add("  " + (Mute "Pick the folder that holds your model files. A model file ends in .gguf and is bigger than 200 MB."))
+        [void]$body.Add("  " + (Mute "The lab links each picture file (mmproj) to its model and fills the models it can run."))
+        [void]$body.Add("  " + (Mute "You need at least one model file. If you have none, stop and download one first."))
         [void]$body.Add("")
         [void]$body.Add("  " + (Mute "    FOLDER"))
         $folders = @($s.Folders)
@@ -132,14 +158,18 @@ function Screen-Setup($lay) {
             $i++
         }
         [void]$body.Add("")
-        [void]$body.Add("  " + (Mute "M types a folder that is not in the list."))
+        [void]$body.Add("  " + (Mute "B opens a folder picker.  M types a folder that is not in the list."))
         if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-        $hint = (Hints @(@("w/s", "select"), @("enter", "scan folder"), @("m", "type folder"), @("esc", "skip")))
+        $hint = (Hints @(@("w/s", "select"), @("enter", "scan folder"), @("b", "browse"), @("m", "type folder"), @("esc", "skip")))
         return @{ Body = @($body); Hint = $hint; Title = "First start" }
     }
     [void]$body.Add("  " + (C $script:Accent ("Scanned ")) + (C $script:Text $s.Scanned))
     [void]$body.Add("  " + (Mute ("Found " + @($s.Files).Count + " model files. Matched " + $s.Matched + " of " + @($script:Cat.models).Count + " covered models.")))
+    if (@($s.Files).Count -eq 0) {
+        [void]$body.Add("  " + (C $script:Warn "No usable model files here. The lab needs one .gguf bigger than 200 MB."))
+        [void]$body.Add("  " + (Mute "Split files and picture files do not count. F for another folder, M to type one file."))
+    }
     [void]$body.Add("")
     $nw = [Math]::Max(10, $lay.Inner - 34)
     [void]$body.Add("  " + (Mute ("    " + "LAUNCHER".PadRight($nw) + "  " + "FILE")))
@@ -188,6 +218,11 @@ function Handle-SetupKey($k) {
         if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($s.FolderSel -lt $folders.Count - 1) { $s.FolderSel++ }; return }
         if ($kc -eq "M") {
             $script:Edit = @{ Prompt = "model folder"; Value = ""; Kind = "setup-folder"; Key = ""; Model = $null }
+            return
+        }
+        if ($kc -eq "B") {
+            $picked = Select-FolderDialog
+            if ($picked) { Scan-SetupFolder $picked }
             return
         }
         if ($kn -eq "Enter" -and $folders.Count -gt 0) {

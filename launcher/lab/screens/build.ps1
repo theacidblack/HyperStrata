@@ -154,7 +154,10 @@ function Request-TunedBuild {
         Toast ("tuned build: arch " + $bb.Arch + ", " + $bb.Jobs + " jobs")
         Start-CmakeTask $Root "Building a tuned engine"
     }.GetNewClosure()
-    $script:Confirm = @{ Text = ("build an engine tuned for this PC? arch " + $t.Arch + ", " + $t.Jobs + " jobs"); Yes = $act }
+    $have = Test-Path $script:Engine
+    $ask = "build an engine tuned for this PC now? the first build downloads about 1 GB and compiles CUDA; it is the slow step"
+    if ($have) { $ask = "build a new engine tuned for this PC now? it is the slow step" }
+    $script:Confirm = @{ Text = $ask; Yes = $act }
 }
 
 function Request-NewBuild {

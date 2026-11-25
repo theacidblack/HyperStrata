@@ -37,6 +37,10 @@ function Screen-Task($lay) {
 
     [void]$body.Add("")
     [void]$body.Add("  " + (C $col ([string]$spin[$idx])) + "  " + (CB $script:Text $t.Title) + (Mute ("   " + [Math]::Round($elapsed.TotalSeconds, 1) + " s   " + $status)))
+    $what = ""
+    if ($t.Title -match '(?i)build') { $what = "Compiling the engine for this PC. The first build is the slow one; you can leave this screen." }
+    elseif ($t.Title -match '(?i)start|load|model') { $what = "Reading the model and preparing its tokenizer. Wait for the next stage." }
+    if ($what) { [void]$body.Add("  " + (Mute $what)) }
 
     $n = [Math]::Max(2, $lay.Body - 5)
     $total = $t.Lines.Count
@@ -67,7 +71,7 @@ function Screen-Task($lay) {
     [void]$body.Add("")
 
     if ($total -eq 0) {
-        [void]$body.Add("  " + (Mute "waiting for output ..."))
+        [void]$body.Add("  " + (Mute "Waiting for the engine to report. It is working."))
     } else {
         for ($i = $start; $i -lt $end; $i++) {
             if ($body.Count -ge $lay.Body) { break }
@@ -76,6 +80,9 @@ function Screen-Task($lay) {
     }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
 
+    if ($t.Done -and -not $t.Ok -and $body.Count -gt 0) {
+        $body[$body.Count - 1] = "  " + (C $script:Bad "The task failed. The last error is above. Enter goes back.")
+    }
     if ($t.Done) {
         $hint = (Hints @(@("w/s", "scroll"), @("pgup/pgdn", "page"), @("home/end", "ends"), @("enter", "return")))
     } else {

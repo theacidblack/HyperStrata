@@ -87,8 +87,8 @@ Update: `Enter` builds the selected source; the current binary is saved to `back
 
 ## First start
 
-The first start opens a setup screen. It lists the folders the lab knows, plus your profile folder.
-`M` types any folder. `Enter` scans the selected folder for `.gguf` files, up to three levels deep.
+The first start opens a setup screen. It lists only its own `models` folder, Downloads, Desktop and Documents; it never looks in a parent folder.
+`B` opens a folder picker, `M` types any folder. `Enter` scans the selected folder for `.gguf` files, up to three levels deep.
 
 The scan pairs each model with its `mmproj` file, in the same folder or in a folder beside it. It then
 fills the seven covered launchers by family and quant: Qwen Q4/Q5/Q6, Tiel Q4/Q5, Flint Q4 and Inkling

@@ -66,7 +66,7 @@ function Start-Boot {
             }
         }
 
-        $tag = "ONE ENGINE / THREE FAMILIES / Q4_0"
+        $tag = "PRIVATE MODELS ON THIS PC"
         if ($el -gt 420) {
             $n = [int](($el - 420) / 15)
             if ($n -gt $tag.Length) { $n = $tag.Length }
@@ -85,7 +85,9 @@ function Start-Boot {
                 $at = 560 + $k * 160
                 if ($el -ge $at) {
                     $okAt = $at + 120
-                    if ($el -ge $okAt) { $mark = (C $script:Ok "ok") } else { $mark = (C $script:Warn "..") }
+                    if ($el -ge $okAt) {
+                        if ($it[1]) { $mark = (C $script:Ok "ok") } else { $mark = (C $script:Bad "no") }
+                    } else { $mark = (C $script:Warn "..") }
                     $pad = [Math]::Max(0, [int](($W - 24) / 2))
                     $rows[[Math]::Min($H - 2, $base + $k)] = (" " * $pad) + (Mute ($it[0].PadRight(10))) + "  " + $mark
                 }
@@ -93,7 +95,7 @@ function Start-Boot {
             }
         }
         if ($el -gt 1250 -and ([int]($el / 250) % 2) -eq 0) {
-            $txt = "PRESS ANY KEY TO START"
+            $txt = "PRESS ANY KEY TO CONTINUE"
             $pad = [Math]::Max(0, [int](($W - $txt.Length) / 2))
             $rows[[Math]::Min($H - 1, $H - 3)] = (" " * $pad) + (CB $script:Accent $txt)
         }

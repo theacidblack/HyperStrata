@@ -995,19 +995,6 @@ class StrataEngine:
         self.proc = popen("the PolyStrata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env, **pin)
         contain(self.proc)                               # ends with the server, however it ends (Windows)
-        # The model's own threads, one per physical core and never a pair: a thread that shares a core with another
-        # loses about half its speed to it, and the expert threads are the slowest part of a token.  The image encoder
-        # takes the last cores (see its _start), so the first ones are this model's.  A PC that does not report its
-        # cores is left alone, and the line says so.
-        want = threads_argument(args)
-        plan = no_smt(physical_core_cpus(), want, last=False) if want else []
-        got = pin_cpus(self.proc, plan) if plan else []
-        if got:
-            global _engine_cpus, _engine_pid
-            _engine_cpus, _engine_pid = got, getattr(self.proc, "pid", 0)
-            asked = "" if got == plan else f" (asked for {cpu_list_text(plan)}; another program pins it)"
-            print(f"[strata] the model's threads run on CPU {cpu_list_text(got)}: {len(got)} logical CPUs, one thread "
-                  f"each (no SMT){asked}", flush=True)
         # the READY read has a timeout (#1317): the lines come from a thread, up to READY, so the rest of the stream
         # stays for _pump (one reader at a time)
         ready_q: queue.Queue = queue.Queue()

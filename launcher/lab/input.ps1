@@ -77,6 +77,9 @@ function Apply-Input($in, [string]$value) {
     if ($in.Kind -eq "build") {
         $b = Get-BuildCached
         if ($in.Key -eq "jobs" -and $v -notmatch '^\d+$') { Toast "enter a whole number"; return }
+        if ($in.Key -eq "dir") {
+            if ($v -notmatch '^build-[A-Za-z0-9._-]+$' -or $v -match '\.\.') { Toast "use a folder name like build-hyper"; return }
+        }
         if ($v.Length -eq 0) { return }
         $b.($in.Key) = $v
         Save-BuildConfig $b
@@ -212,7 +215,7 @@ function Handle-Key($k) {
         if ($kc -eq "S" -or $kn -eq "DownArrow" -or $kn -eq "Enter") { $script:Focus = "body"; return }
         if ($kn -eq "Escape") {
             if ($script:Tab -ne "Dashboard") { $script:Tab = "Dashboard"; $script:Focus = "tabs" }
-            else { $script:Quit = $true }
+            else { Request-Quit }
         }
         return
     }
@@ -226,7 +229,7 @@ function Handle-Key($k) {
     if ($kn -eq "UpArrow" -or $kc -eq "W") { $script:Focus = "tabs"; return }
     if ($kn -eq "Escape") {
         if ($script:Tab -ne "Dashboard") { $script:Tab = "Dashboard"; $script:Focus = "tabs" }
-        else { $script:Quit = $true }
+        else { Request-Quit }
         return
     }
 }

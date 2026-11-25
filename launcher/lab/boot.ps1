@@ -24,6 +24,7 @@ function Start-Boot {
     while ($true) {
         $el = ((Get-Date) - $start).TotalMilliseconds
         if ([Console]::KeyAvailable) { [void][Console]::ReadKey($true); break }
+        if ($el -gt 2600) { break }
         $sb = New-Object System.Text.StringBuilder
         [void]$sb.Append("$script:E[H")
         $rows = New-Object System.Collections.ArrayList

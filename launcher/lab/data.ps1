@@ -243,7 +243,13 @@ function Stop-Server($port) {
     }
     if ($killed -eq 0 -and $port) {
         $procId = Get-PortState $port
-        if ($procId) { & taskkill /PID $procId /T /F 2>$null | Out-Null; $killed++ }
+        if ($procId) {
+            $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $procId) -ErrorAction SilentlyContinue
+            if ($p -and $p.CommandLine -match 'serve[\\/]server\.py') {
+                & taskkill /PID $procId /T /F 2>$null | Out-Null
+                $killed++
+            }
+        }
     }
     $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
     return $killed
@@ -272,6 +278,7 @@ function Get-ReadyMap {
 }
 
 function Get-ModelProblem($m) {
+    if (-not (Get-Command python -ErrorAction SilentlyContinue)) { return "Python 3 is not on PATH; the lab needs it to serve a model" }
     if ([string]::IsNullOrWhiteSpace($m.gguf)) { return "set the GGUF path first (Models tab)" }
     if (-not (Test-Path $m.gguf)) { return ("the model file does not exist: " + $m.gguf) }
     if ([int]$m.top_k -lt 1 -or [int]$m.top_k -gt 64) { return "top_k must be 1..64" }

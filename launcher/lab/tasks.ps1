@@ -186,6 +186,16 @@ function Update-Task {
     }
 }
 
+function Test-TokenizerPack([string]$dir) {
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { return $false }
+    foreach ($f in @("vocab.json", "token_type.json", "tokenizer.json")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $dir $f))) { return $false }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $dir "merges.txt")) -and
+        -not (Test-Path -LiteralPath (Join-Path $dir "merges.json"))) { return $false }
+    return $true
+}
+
 function Launch-Task($m) {
     if (-not (Test-Path $script:Engine)) { Toast "no engine yet: build it first"; $script:Tab = "Build"; return }
     $problem = Get-ModelProblem $m
@@ -198,7 +208,7 @@ function Launch-Task($m) {
     $cfgPath = Get-RunConfigPath $m
     New-RunConfig $m $tok $profile $cfgPath
     $stages = @()
-    if (-not (Test-Path (Join-Path $tok "vocab.json"))) {
+    if (-not (Test-TokenizerPack $tok)) {
         $stages += @{ Kind = "proc"; Name = "tokenizer"; File = "python"; Dir = $Root
                       Args = @("-u", (Join-Path $Root "tools\strata_tokenizer.py"), "--gguf", $m.gguf, "--out", $pack) }
     }

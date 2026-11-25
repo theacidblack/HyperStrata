@@ -95,7 +95,33 @@ function Edit-CurrentField {
     $key = $f.k
     if ($key -eq "vision") { $m.vision = -not $m.vision; Save-Catalog $script:Cat; Reload-Catalog; return }
     if ($key -eq "kv") { Toast "KV is q4_0 only"; return }
-    if ($key -eq "gguf") { Open-Picker $m "editor" 0; return }
+    if ($key -eq "gguf") {
+        $picked = Select-FileDialog "$($m.gguf)" "GGUF model (*.gguf)|*.gguf|All files (*.*)|*.*" "Choose the model file"
+        if ($picked) {
+            $m.gguf = $picked
+            $arch = Read-GgufArch $picked
+            if ($arch) { $m.arch = $arch; $fam = Get-FamilyForArch $arch; if ($fam) { $m.family = $fam } }
+            $mm = Find-Mmproj $picked
+            if ($mm) { $m.mmproj = $mm; $m.vision = $true }
+            Save-Catalog $script:Cat
+            Reload-Catalog
+            Toast ("model file: " + (Split-Path -Leaf $picked))
+            return
+        }
+        Open-Picker $m "editor" 0
+        return
+    }
+    if ($key -eq "mmproj") {
+        $picked = Select-FileDialog "$($m.gguf)" "mmproj (*.gguf)|*mmproj*.gguf|GGUF (*.gguf)|*.gguf" "Choose the picture encoder file"
+        if ($picked) {
+            $m.mmproj = $picked
+            $m.vision = $true
+            Save-Catalog $script:Cat
+            Reload-Catalog
+            Toast ("mmproj: " + (Split-Path -Leaf $picked))
+            return
+        }
+    }
     $val = Get-FieldValue $m $key
     if ($val -eq "-") { $val = "" }
     $script:Edit = @{ Prompt = $f.label; Value = $val; Kind = "field"; Key = $key; Model = $m }

@@ -29,23 +29,16 @@ function Move-Sel([ref]$value, [int]$d, [int]$count) {
 
 function Request-Quit {
     $info = Get-ServerInfoCached
-    if ($info.Running) {
-        $act = { $script:Quit = $true }.GetNewClosure()
-        $script:Confirm = @{ Text = "a server is running. stop the lab and leave it up?"; Yes = $act }
-    } else {
-        $script:Quit = $true
-    }
+    $what = "leave the lab?"
+    if ($info.Running) { $what = "leave the lab? the server and its engine keep the card until you stop them" }
+    $script:Confirm = @{ Text = $what; Kind = "quit" }
 }
 
 function Request-Stop {
     $info = Get-ServerInfoCached
     if (-not $info.Running) { Toast "nothing is running"; return }
     $port = $info.Port
-    $act = {
-        $n = Stop-Server $port
-        Toast ("stopped " + $n + " process tree(s)")
-    }.GetNewClosure()
-    $script:Confirm = @{ Text = ("stop the server on port " + $port + " and its engine?"); Yes = $act }
+    $script:Confirm = @{ Text = ("stop the server on port " + $port + " and its engine?"); Kind = "stop"; Port = $port }
 }
 
 function Apply-Input($in, [string]$value) {
@@ -150,6 +143,9 @@ function Handle-InputKey($k) {
     $in = $script:Edit
     if (-not $in) { return }
     $kn = $k.Key.ToString()
+    # A box that opens with a value replaces it on the first keystroke rather
+    # than appending to it.
+    if ($null -eq $in.Fresh) { $in.Fresh = ($in.Value.Length -gt 0) }
     if ($kn -eq "Escape") { $script:Edit = $null; return }
     if ($kn -eq "Enter") {
         $script:Edit = $null
@@ -157,11 +153,15 @@ function Handle-InputKey($k) {
         return
     }
     if ($kn -eq "Backspace") {
+        $in.Fresh = $false
         if ($in.Value.Length -gt 0) { $in.Value = $in.Value.Substring(0, $in.Value.Length - 1) }
         return
     }
     $c = $k.KeyChar
-    if ($c -and [int][char]$c -ge 32) { $in.Value += $c }
+    if ($c -and [int][char]$c -ge 32) {
+        if ($in.Fresh) { $in.Value = "$c"; $in.Fresh = $false }
+        else { $in.Value += $c }
+    }
 }
 
 function Handle-ConfirmKey($k) {
@@ -171,7 +171,25 @@ function Handle-ConfirmKey($k) {
     $kn = $k.Key.ToString()
     if ($kc -eq "Y") {
         $script:Confirm = $null
-        try { & $c.Yes } catch { Toast $_.Exception.Message }
+        switch ("$($c.Kind)") {
+            "quit" {
+                if ($c.Port) { }
+                $script:Quit = $true
+            }
+            "stop" {
+                $n = Stop-Server $c.Port
+                Toast ("stopped " + $n + " process tree(s)")
+            }
+            "build-plain" { Request-Build }
+            "remove-model" { Remove-ModelByIndex $c.Index; Toast ("removed " + $c.Title) }
+            "cancel-task" {
+                if ($script:Task -and -not $script:Task.Done) { Kill-Task; Toast "cancelled" }
+                else { Toast "already finished" }
+            }
+            default {
+                if ($c.Yes) { try { & $c.Yes } catch { Toast $_.Exception.Message } }
+            }
+        }
         return
     }
     if ($kc -eq "N" -or $kn -eq "Escape") { $script:Confirm = $null; return }
@@ -215,7 +233,6 @@ function Handle-Key($k) {
         if ($kc -eq "S" -or $kn -eq "DownArrow" -or $kn -eq "Enter") { $script:Focus = "body"; return }
         if ($kn -eq "Escape") {
             if ($script:Tab -ne "Dashboard") { $script:Tab = "Dashboard"; $script:Focus = "tabs" }
-            else { Request-Quit }
         }
         return
     }
@@ -228,8 +245,8 @@ function Handle-Key($k) {
     if ($kn -eq "RightArrow") { Step-Tab 1; return }
     if ($kn -eq "UpArrow" -or $kc -eq "W") { $script:Focus = "tabs"; return }
     if ($kn -eq "Escape") {
-        if ($script:Tab -ne "Dashboard") { $script:Tab = "Dashboard"; $script:Focus = "tabs" }
-        else { Request-Quit }
+        $script:Focus = "tabs"
+        if ($script:Tab -ne "Dashboard") { $script:Tab = "Dashboard" }
         return
     }
 }

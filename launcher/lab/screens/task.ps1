@@ -86,7 +86,7 @@ function Screen-Task($lay) {
     if ($t.Done) {
         $hint = (Hints @(@("w/s", "scroll"), @("pgup/pgdn", "page"), @("home/end", "ends"), @("enter", "return")))
     } else {
-        $hint = (Hints @(@("w/s", "scroll"), @("pgup/pgdn", "page"), @("home/end", "ends"), @("esc", "cancel")))
+        $hint = (Hints @(@("w/s", "scroll"), @("esc", "leave running"), @("x", "cancel")))
     }
     return @{ Body = @($body); Hint = $hint; Title = $t.Title }
 }
@@ -137,8 +137,13 @@ function Handle-TaskKey($k) {
             Reload-Catalog
             return
         }
-        $act = { if ($script:Task -and -not $script:Task.Done) { Kill-Task; Toast "cancelled" } else { Toast "already finished" } }.GetNewClosure()
-        $script:Confirm = @{ Text = "cancel this task? the work done so far is kept"; Yes = $act }
+        # Leave the screen; the task keeps running. X cancels it.
+        $script:Mode = "tab"
+        Toast "the task keeps running; press B on the Build tab to return"
+        return
+    }
+    if ($kc -eq "X" -and -not $t.Done) {
+        $script:Confirm = @{ Text = "cancel this task? work already done is kept"; Kind = "cancel-task" }
         return
     }
     if ($kn -eq "Enter" -and $t.Done) {

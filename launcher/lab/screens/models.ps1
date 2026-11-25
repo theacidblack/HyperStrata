@@ -10,6 +10,7 @@ function Screen-Models($lay) {
     $body = New-Object System.Collections.ArrayList
     [void]$body.Add("")
     [void]$body.Add("  " + (Mute "Pick a model, then Enter to edit it.  N adds a new one."))
+    [void]$body.Add("  " + (Mute "Tuned for 8 GB VRAM and 32 GB RAM. If a model does not fit: K lowers the context first, then use a lower quant, or both."))
     [void]$body.Add("")
     $nw = [Math]::Max(10, $lay.Inner - 30)
     [void]$body.Add("    " + (Mute ("NAME".PadRight($nw) + "  " + "FAMILY".PadRight(9) + "  FILE")))
@@ -49,11 +50,24 @@ function Handle-ModelsKey($k) {
     if ($kc -eq "N") { New-Model; return $true }
     if ($kc -eq "O") { Start-Setup; return $true }
     if ($kc -eq "P" -and $all.Count -gt 0) { Open-Picker $all[$script:ModelSel] "tab" 0; return $true }
+    if ($kc -eq "K" -and $all.Count -gt 0) {
+        $m = $all[$script:ModelSel]
+        $now = 0
+        [void][int]::TryParse("$($m.ctx)", [ref]$now)
+        $next = 32768
+        if ($now -gt 65536) { $next = 65536 }
+        elseif ($now -gt 32768) { $next = 32768 }
+        elseif ($now -gt 16384) { $next = 16384 }
+        $m.ctx = $next
+        Save-Catalog $script:Cat
+        Reload-Catalog
+        Toast ("context " + $next + " for " + $m.title + ". If it still does not fit, use a lower quant.")
+        return $true
+    }
     if ($kn -eq "Delete" -and $all.Count -gt 0) {
         $idx = $script:ModelSel
         $title = $all[$idx].title
-        $act = { Remove-ModelByIndex $idx; Toast ("removed " + $title) }.GetNewClosure()
-        $script:Confirm = @{ Text = ("remove " + $title + "?"); Yes = $act }
+        $script:Confirm = @{ Text = ("remove " + $title + "?"); Kind = "remove-model"; Index = $idx; Title = $title }
         return $true
     }
     return $false

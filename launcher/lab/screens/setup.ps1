@@ -19,6 +19,7 @@ function Get-MatchScore($m, $file) {
     $mt = Get-QuantTag ("$($m.title) $($m.name)")
     $ft = Get-QuantTag "$($file.Name)"
     if (-not $mt -or -not $ft -or $mt -ne $ft) { return -1 }
+    if ($file.Arch -and -not (Test-ArchFamily $file.Arch $m.family)) { return -1 }
     $score = 0
     if ((Get-FamilyGuess "$($file.Name)") -eq $m.family) { $score += 10 }
     $hay = ("$($m.title) $($m.name)").ToLowerInvariant()
@@ -73,7 +74,41 @@ function Scan-SetupFolder([string]$dir) {
     $s.Files = @(Get-Discovered @($dir))
     $s.Stage = "match"
     $s.Sel = 0
+    $script:Cat.models = @(Sync-CatalogFromFiles $s.Files)
     [void](Update-SetupMatch)
+    $s.Matched = @($script:Cat.models | Where-Object { $_.gguf -and (Test-Path -LiteralPath $_.gguf) }).Count
+}
+
+function Get-ForegroundWindow {
+    try {
+        if (-not ("Lab32.Win" -as [type])) {
+            Add-Type -Namespace Lab32 -Name Win -MemberDefinition @"
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+"@ -ErrorAction Stop
+        }
+        return [Lab32.Win]::GetForegroundWindow()
+    } catch { return [IntPtr]::Zero }
+}
+
+# The real Windows folder chooser, owned by the lab's window so it comes to the
+# front. Ok=false means the dialog could not open at all (no shell, no COM),
+# which is the only case where the built-in browser is offered.
+function Select-FolderDialog([string]$start) {
+    try {
+        $shell = New-Object -ComObject Shell.Application -ErrorAction Stop
+        $hwnd = Get-ForegroundWindow
+        $root = 0
+        if ($start -and (Test-Path -LiteralPath $start -PathType Container)) { $root = $start }
+        $flags = 0x0001 -bor 0x0040
+        $f = $shell.BrowseForFolder([int64]$hwnd, "Choose the folder that holds your model files", $flags, $root)
+        if ($f) { return @{ Ok = $true; Path = [string]$f.Self.Path } }
+        return @{ Ok = $true; Path = "" }
+    } catch { }
+    return @{ Ok = $false; Path = "" }
+}
+
+function Select-GgufFile([string]$start) {
+    return (Select-FileDialog $start "GGUF model (*.gguf)|*.gguf|All files (*.*)|*.*" "Choose the model file")
 }
 
 function Get-BrowseItems([string]$path) {
@@ -111,7 +146,7 @@ function Start-Browse([string]$path) {
 }
 
 function Start-Setup {
-    $folders = @((Join-Path $LabHome "models")) + @(Get-SearchRoots)
+    $folders = @(Get-ModelFolders) + @(Get-SearchRoots)
     $folders = @($folders | Select-Object -Unique)
     $script:Setup = @{ Stage = "folder"; FolderSel = 0; Folders = @($folders); Files = @(); Sel = 0; Scanned = ""; Matched = 0; BrowsePath = ""; BrowseSel = 0; BrowseItems = @() }
     $script:Mode = "setup"
@@ -127,6 +162,8 @@ function Finish-Setup([bool]$save) {
                 $m.mmproj = ""
             }
         }
+        # Only rows whose file is here, and only architectures the engine runs.
+        $script:Cat.models = @($script:Cat.models | Where-Object { $_.gguf -and (Test-Path -LiteralPath $_.gguf) -and ("$($_.arch)" -in @("qwen35moe","clover_moe","flint","inkling2","inkling2_loop")) })
         Save-Catalog $script:Cat
         Reload-Catalog
         $total = @($script:Cat.models).Count
@@ -185,12 +222,16 @@ function Screen-Setup($lay) {
     }
     if ($s.Stage -eq "folder") {
         [void]$body.Add("  " + (C $script:Accent "First start.") + (C $script:Text "  Where are your model files?"))
-        [void]$body.Add("  " + (Mute "Pick the folder that holds your model files. A model file ends in .gguf and is bigger than 200 MB."))
+        [void]$body.Add("  " + (Mute "Add the folders that hold your model files. A model file ends in .gguf and is bigger than 200 MB."))
         [void]$body.Add("  " + (Mute "The lab links each picture file (mmproj) to its model and fills the models it can run."))
         [void]$body.Add("  " + (Mute "You need at least one model file. If you have none, stop and download one first."))
         [void]$body.Add("")
         [void]$body.Add("  " + (Mute "    FOLDER"))
         $folders = @($s.Folders)
+        if ($folders.Count -eq 0) {
+            [void]$body.Add("  " + (Mute "no folders yet: A adds the folder that holds your models."))
+            [void]$body.Add("")
+        }
         $room = [Math]::Max(1, $lay.Body - 8)
         $first = 0
         if ($s.FolderSel -ge $room) { $first = $s.FolderSel - $room + 1 }
@@ -206,10 +247,10 @@ function Screen-Setup($lay) {
             $i++
         }
         [void]$body.Add("")
-        [void]$body.Add("  " + (Mute "B browses this PC for a folder.  M types a folder path directly."))
+        [void]$body.Add("  " + (Mute "A adds a folder, D removes one from the list.  Enter scans the selected folder."))
         if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-        $hint = (Hints @(@("w/s", "select"), @("enter", "scan folder"), @("c", "create"), @("b", "browse"), @("m", "type folder"), @("esc", "skip")))
+        $hint = (Hints @(@("w/s", "select"), @("enter", "scan"), @("a", "add folder"), @("d", "remove"), @("c", "create"), @("esc", "skip")))
         return @{ Body = @($body); Hint = $hint; Title = "First start" }
     }
     [void]$body.Add("  " + (C $script:Accent ("Scanned ")) + (C $script:Text $s.Scanned))
@@ -297,16 +338,37 @@ function Handle-SetupKey($k) {
             $script:Edit = @{ Prompt = "model folder"; Value = ""; Kind = "setup-folder"; Key = ""; Model = $null }
             return
         }
-        if ($kc -eq "B") {
+        if ($kc -eq "A" -or $kc -eq "B") {
             $start = ""
             if ($folders.Count -gt 0) { $start = "$($folders[$s.FolderSel])" }
             if ($start -and -not (Test-Path -LiteralPath $start -PathType Container)) { $start = "" }
+            $pick = Select-FolderDialog $start
+            if ($pick.Ok) {
+                if ($pick.Path) {
+                    [void](Add-ModelFolder $pick.Path)
+                    $s.Folders = @(Get-ModelFolders)
+                    $s.FolderSel = [Math]::Max(0, @($s.Folders).Count - 1)
+                    Scan-SetupFolder $pick.Path
+                }
+                return
+            }
             Start-Browse $start
+            return
+        }
+        if ($kc -eq "D" -and $folders.Count -gt 0) {
+            $gone = "$($folders[$s.FolderSel])"
+            [void](Remove-ModelFolder $gone)
+            $s.Folders = @(Get-ModelFolders)
+            if ($s.FolderSel -ge @($s.Folders).Count) { $s.FolderSel = [Math]::Max(0, @($s.Folders).Count - 1) }
+            Toast ("removed from the list: " + $gone)
             return
         }
         if ($kc -eq "C") {
             $md = Join-Path $LabHome "models"
             if (-not (Test-Path -LiteralPath $md)) { New-Item -ItemType Directory -Path $md -Force | Out-Null }
+            [void](Add-ModelFolder $md)
+            $s.Folders = @(Get-ModelFolders)
+            $s.FolderSel = [Math]::Max(0, @($s.Folders).Count - 1)
             Scan-SetupFolder $md
             Toast ("created " + $md + " - put a .gguf there, then press R")
             return
@@ -332,7 +394,12 @@ function Handle-SetupKey($k) {
         return
     }
     if ($kc -eq "F") { $s.Stage = "folder"; return }
-    if ($kc -eq "P" -and $all.Count -gt 0) { Open-Picker $all[$s.Sel] "setup" 0; return }
+    if ($kc -eq "P" -and $all.Count -gt 0) {
+        $picked = Select-GgufFile "$($all[$s.Sel].gguf)"
+        if ($picked) { $all[$s.Sel].gguf = $picked; [void](Update-SetupMatch); return }
+        Open-Picker $all[$s.Sel] "setup" 0
+        return
+    }
     if ($kc -eq "M" -and $all.Count -gt 0) {
         $script:Edit = @{ Prompt = "GGUF path"; Value = "$($all[$s.Sel].gguf)"; Kind = "setup-path"; Key = ""; Model = $all[$s.Sel] }
         return

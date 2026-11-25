@@ -232,7 +232,7 @@ function Handle-DashboardKey($k) {
     if ($kc -eq "R") { Reload-Catalog; $script:LiveAt = [datetime]::MinValue; Toast "refreshed"; return $true }
     if ($kc -match '^[1-9]$') {
         $idx = [int]$kc - 1
-        if ($idx -lt $all.Count) { $script:DashSel = $idx; Request-Launch $all[$idx] }
+        if ($idx -lt $all.Count) { $script:DashSel = $idx }
         return $true
     }
     return $false

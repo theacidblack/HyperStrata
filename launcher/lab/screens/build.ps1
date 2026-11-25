@@ -109,7 +109,7 @@ function Handle-BuildKey($k) {
     if ($kn -eq "PageUp") { $script:BuildOff = [Math]::Max(0, $script:BuildOff - 8); return $true }
     if ($kn -eq "PageDown") { $script:BuildOff += 8; return $true }
     if ($kn -eq "Home") { $script:BuildOff = 0; return $true }
-    if ($kc -eq "B") { Request-Build; return $true }
+    if ($kc -eq "B") { $script:Confirm = @{ Text = "build the engine now? this compiles CUDA for several minutes"; Kind = "build-plain" }; return $true }
     if ($kc -eq "O") { Request-TunedBuild; return $true }
     if ($kc -eq "X") { Request-Clean; return $true }
     if ($kc -eq "N") { Request-NewBuild; return $true }

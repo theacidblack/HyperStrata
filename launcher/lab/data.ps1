@@ -1,3 +1,19 @@
+function Select-FileDialog([string]$start, [string]$filter, [string]$title) {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $d = New-Object System.Windows.Forms.OpenFileDialog
+        $d.Title = $title
+        $d.Filter = $filter
+        $d.CheckFileExists = $true
+        $d.RestoreDirectory = $true
+        if ($start) {
+            $dir = Split-Path -Parent $start
+            if ($dir -and (Test-Path -LiteralPath $dir)) { $d.InitialDirectory = $dir }
+        }
+        if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return $d.FileName }
+    } catch { }
+    return ""
+}
 # HyperStrata lab - catalog, hardware, build settings, server state and discovery.
 
 function Get-Heat($file) {
@@ -30,8 +46,7 @@ function Get-HeatColor($v) {
     return "$r;$g;$b"
 }
 
-function Read-JsonArray($path) {
-    if (-not (Test-Path $path)) { return @() }
+function Read-JsonArray($path) {    if (-not (Test-Path $path)) { return @() }
     try {
         $raw = Get-Content $path -Raw
         if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
@@ -76,6 +91,55 @@ function Get-Catalog {
 
 function Save-Catalog($cat) {
     [ordered]@{ models = @($cat.models) } | ConvertTo-Json -Depth 10 | Set-Content $UserCatalog -Encoding UTF8
+}
+
+# One row per file the engine can actually run, using the arch from that file's
+# own header. Presets are templates, never rows: nothing is listed until a file
+# exists for it.
+function Sync-CatalogFromFiles($files) {
+    if (-not $script:Cat) { Reload-Catalog }
+    $tpl = @(Read-JsonArray $CatalogDefaults)
+    $byArch = @{}
+    foreach ($t in $tpl) {
+        $a = "$($t.arch)"
+        if ($a -and -not $byArch.ContainsKey($a)) { $byArch[$a] = $t }
+    }
+    # Rows without a file are presets, not models: drop them at scan time.
+    $models = @($script:Cat.models | Where-Object { $_.gguf -and (Test-Path -LiteralPath $_.gguf) })
+    $have = @{}
+    foreach ($m in $models) { if ($m.gguf) { $have["$($m.gguf)".ToLowerInvariant()] = $true } }
+    foreach ($f in @($files)) {
+        $a = "$($f.Arch)"
+        if ($a -notin @("qwen35moe", "clover_moe", "flint", "inkling2", "inkling2_loop")) { continue }
+        $tplm = $null
+        if ($byArch.ContainsKey($a)) { $tplm = $byArch[$a] }
+        else {
+            $famWanted = "qwen36"
+            if ($a -eq "flint") { $famWanted = "flint" }
+            if ($a -like "inkling2*") { $famWanted = "inkling2" }
+            $tplm = @($tpl | Where-Object { $_.family -eq $famWanted })[0]
+            if (-not $tplm) { $tplm = $tpl[0] }
+        }
+        if (-not $tplm) { continue }
+        $key = "$($f.Path)".ToLowerInvariant()
+        if ($have.ContainsKey($key)) { continue }
+        $m = $tplm.PSObject.Copy()
+        $leaf = [IO.Path]::GetFileNameWithoutExtension($f.Name)
+        $m.id = $a + "-" + ([Math]::Abs($leaf.GetHashCode()).ToString("x8"))
+        $m.name = $leaf
+        $m.title = $leaf
+        $m.family = "qwen36"
+        if ($a -eq "flint") { $m.family = "flint" }
+        if ($a -eq "inkling2" -or $a -eq "inkling2_loop") { $m.family = "inkling2" }
+        $m.arch = $a
+        $m.gguf = $f.Path
+        $m.mmproj = ""
+        $m.vision = $false
+        if ($f.Mmproj) { $m.mmproj = $f.Mmproj; $m.vision = $true }
+        $models += $m
+        $have[$key] = $true
+    }
+    return @($models)
 }
 
 function Reload-Catalog {
@@ -291,16 +355,116 @@ function Get-ModelProblem($m) {
     return ""
 }
 
+function Get-ModelFolders {
+    $f = Join-Path $LabHome "folders.txt"
+    if (-not (Test-Path -LiteralPath $f)) { return @() }
+    $out = @()
+    foreach ($l in @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue)) {
+        $t = "$l".Trim()
+        if (-not $t) { continue }
+        $out += $t
+    }
+    return @($out | Select-Object -Unique)
+}
+
+function Save-ModelFolders([string[]]$folders) {
+    $f = Join-Path $LabHome "folders.txt"
+    if (-not (Test-Path $LabHome)) { New-Item -ItemType Directory -Path $LabHome -Force | Out-Null }
+    $lines = @($folders | Where-Object { $_ } | Select-Object -Unique)
+    Set-Content -LiteralPath $f -Value $lines -Encoding UTF8
+    return $lines
+}
+
+function Add-ModelFolder([string]$path) {
+    if (-not $path) { return @(Get-ModelFolders) }
+    $list = @(Get-ModelFolders)
+    if (-not ($list | Where-Object { $_ -eq $path })) { $list += $path }
+    return @(Save-ModelFolders $list)
+}
+
+function Remove-ModelFolder([string]$path) {
+    $list = @(Get-ModelFolders | Where-Object { $_ -ne $path })
+    return @(Save-ModelFolders $list)
+}
+
 function Get-SearchRoots {
+    # Only folders the user pointed at. No guessed locations, ever.
     $roots = @()
     if ($env:HYPER_MODELS) { $roots += ($env:HYPER_MODELS -split ';') }
-    $roots += @(
-        (Join-Path $Root "models"),
-        (Join-Path $env:USERPROFILE "Downloads"),
-        (Join-Path $env:USERPROFILE "Desktop"),
-        (Join-Path $env:USERPROFILE "Documents")
-    )
-    return @($roots | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique)
+    return @($roots | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
+}
+
+function Skip-GgufValue($br, [int]$type) {
+    switch ($type) {
+        0 { [void]$br.ReadByte() }
+        1 { [void]$br.ReadSByte() }
+        2 { [void]$br.ReadUInt16() }
+        3 { [void]$br.ReadInt16() }
+        4 { [void]$br.ReadUInt32() }
+        5 { [void]$br.ReadInt32() }
+        6 { [void]$br.ReadSingle() }
+        7 { [void]$br.ReadByte() }
+        8 { $l = $br.ReadUInt64(); [void]$br.ReadBytes([int]$l) }
+        9 {
+            $at = [int]$br.ReadUInt32()
+            $n = [int]$br.ReadUInt64()
+            for ($j = 0; $j -lt $n; $j++) { Skip-GgufValue $br $at }
+        }
+        10 { [void]$br.ReadUInt64() }
+        11 { [void]$br.ReadInt64() }
+        12 { [void]$br.ReadDouble() }
+    }
+}
+
+# Reads general.architecture from the file's own header. The engine dispatches on
+# this same key, so a fine-tune of a known architecture needs no new launcher; an
+# unknown one is named, never guessed.
+function Read-GgufArch([string]$path) {
+    try {
+        $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            $br = New-Object IO.BinaryReader($fs)
+            if ([Text.Encoding]::ASCII.GetString($br.ReadBytes(4)) -ne "GGUF") { return "" }
+            [void]$br.ReadUInt32()
+            [void]$br.ReadUInt64()
+            $kvs = $br.ReadUInt64()
+            $limit = [int][Math]::Min($kvs, 300)
+            for ($i = 0; $i -lt $limit; $i++) {
+                $klen = [int]$br.ReadUInt64()
+                $key = [Text.Encoding]::UTF8.GetString($br.ReadBytes($klen))
+                $type = [int]$br.ReadUInt32()
+                if ($key -eq "general.architecture") {
+                    if ($type -eq 8) {
+                        $l = [int]$br.ReadUInt64()
+                        return [Text.Encoding]::UTF8.GetString($br.ReadBytes($l))
+                    }
+                    return ""
+                }
+                Skip-GgufValue $br $type
+            }
+            return ""
+        } finally { $fs.Dispose() }
+    } catch { return "" }
+}
+
+function Get-FamilyForArch([string]$arch) {
+    switch ($arch) {
+        "qwen35moe" { return "qwen36" }
+        "clover_moe" { return "qwen36" }
+        "flint" { return "flint" }
+        "inkling2" { return "inkling2" }
+        "inkling2_loop" { return "inkling2" }
+        default { return "" }
+    }
+}
+
+function Test-ArchFamily([string]$arch, [string]$family) {
+    if (-not $arch) { return $true }
+    $fam = Get-FamilyForArch $arch
+    if (-not $fam) { return $false }
+    if ($fam -eq $family) { return $true }
+    if ($fam -eq "qwen36" -and $family -eq "tiel36") { return $true }
+    return $false
 }
 
 function Get-FamilyGuess($name) {
@@ -365,6 +529,7 @@ function Get-Discovered([string[]]$Roots) {
         $models += [pscustomobject]@{
             Path = $f.FullName; Name = $f.Name; Family = $fam
             GB = [math]::Round($f.Length / 1GB, 2)
+            Arch = (Read-GgufArch $f.FullName)
             Mmproj = (Find-Mmproj $f.FullName)
         }
     }

@@ -132,6 +132,9 @@ function Finish-Task([bool]$ok) {
     Read-TaskOut
     $t.Done = $true
     $t.Ok = $ok
+    if (-not $ok -and $t.Proc -and -not $t.Proc.HasExited) {
+        try { & taskkill /PID $t.Proc.Id /T /F 2>$null | Out-Null } catch { }
+    }
     if ($ok -and $t.Post -and -not $t.PostDone) {
         $t.PostDone = $true
         try { & $t.Post } catch { $t.Lines += ("post: " + $_.Exception.Message) }
@@ -265,6 +268,7 @@ function Get-VisionSource {
 }
 
 function Start-CmakeTask([string]$source, [string]$title) {
+    if ($script:Task -and -not $script:Task.Done) { Toast "a task is already running"; return }
     $specs = Get-SpecsCached
     $b = Get-BuildCached
     $blockers = @(Get-BuildBlockers $specs)
@@ -272,6 +276,12 @@ function Start-CmakeTask([string]$source, [string]$title) {
     $ba = Get-BuildArgs $b
     $eg = Get-CmakeGenerator $ba.Dir
     $lines = @("@echo off", "cd /d `"$Root`"", "set `"CL=`"")
+    $dep = Join-Path $ba.Dir "_deps\strata_llamacpp-src"
+    $depDone = Join-Path $dep "CMakeLists.txt"
+    $lines += ('if exist "' + $dep + '" if not exist "' + $depDone + '" (')
+    $lines += ('attrib -r -s -h /s /d "' + $dep + '" >nul 2>&1')
+    $lines += ('rd /s /q "' + $dep + '" >nul 2>&1')
+    $lines += ')'
     $conf = @("cmake", "-S", $source, "-B", $ba.Dir, "-G", $eg.Generator)
     if ($eg.Generator -like "Visual Studio*") { $conf += @("-A", $eg.Platform) }
     $conf += @("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",

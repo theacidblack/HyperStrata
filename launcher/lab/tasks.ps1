@@ -340,5 +340,12 @@ function Start-CmakeTask([string]$source, [string]$title) {
             }
         }
     }.GetNewClosure()
+    $installed = $post
+    $post = {
+        & $installed
+        $ready = 0
+        foreach ($m in @($script:Cat.models)) { if ($m.gguf -and (Test-Path -LiteralPath $m.gguf)) { $ready++ } }
+        if ($ready -eq 0) { Start-Setup }
+    }.GetNewClosure()
     Start-Task $title @(@{ Kind = "proc"; Name = "cmake"; File = "cmd.exe"; Args = @("/c", $bat); Dir = $Root }) $post $buildLog
 }

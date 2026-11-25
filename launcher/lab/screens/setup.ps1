@@ -88,8 +88,8 @@ function Select-FolderDialog {
 }
 
 function Start-Setup {
-    $folders = @(Get-SearchRoots)
-    if ($env:USERPROFILE -and -not ($folders -contains $env:USERPROFILE)) { $folders += $env:USERPROFILE }
+    $folders = @((Join-Path $LabHome "models")) + @(Get-SearchRoots)
+    $folders = @($folders | Select-Object -Unique)
     $script:Setup = @{ Stage = "folder"; FolderSel = 0; Folders = @($folders); Files = @(); Sel = 0; Scanned = ""; Matched = 0 }
     $script:Mode = "setup"
     $script:Focus = "body"
@@ -161,14 +161,17 @@ function Screen-Setup($lay) {
         [void]$body.Add("  " + (Mute "B opens a folder picker.  M types a folder that is not in the list."))
         if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-        $hint = (Hints @(@("w/s", "select"), @("enter", "scan folder"), @("b", "browse"), @("m", "type folder"), @("esc", "skip")))
+        $hint = (Hints @(@("w/s", "select"), @("enter", "scan folder"), @("c", "create"), @("b", "browse"), @("m", "type folder"), @("esc", "skip")))
         return @{ Body = @($body); Hint = $hint; Title = "First start" }
     }
     [void]$body.Add("  " + (C $script:Accent ("Scanned ")) + (C $script:Text $s.Scanned))
     [void]$body.Add("  " + (Mute ("Found " + @($s.Files).Count + " model files. Matched " + $s.Matched + " of " + @($script:Cat.models).Count + " covered models.")))
     if (@($s.Files).Count -eq 0) {
         [void]$body.Add("  " + (C $script:Warn "No usable model files here. The lab needs one .gguf bigger than 200 MB."))
-        [void]$body.Add("  " + (Mute "Split files and picture files do not count. F for another folder, M to type one file."))
+        $where = "$($s.Scanned)"
+        if ($where.Length -gt ($lay.Inner - 30)) { $where = "..." + $where.Substring($where.Length - ($lay.Inner - 33)) }
+        [void]$body.Add("  " + (Mute ("Put one in " + $where + ", then press R.")))
+        [void]$body.Add("  " + (Mute "C creates the lab's own models folder. F picks another folder."))
     }
     [void]$body.Add("")
     $nw = [Math]::Max(10, $lay.Inner - 34)
@@ -201,7 +204,7 @@ function Screen-Setup($lay) {
     [void]$body.Add("  " + (Mute "Enter saves the launchers.  E edits the selected one."))
     if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Hints @(@("w/s", "select"), @("enter", "save"), @("e", "edit"), @("a", "match"), @("p", "pick file"), @("m", "path"), @("f", "folder"), @("esc", "skip")))
+    $hint = (Hints @(@("w/s", "select"), @("enter", "save"), @("r", "rescan"), @("e", "edit"), @("a", "match"), @("p", "pick file"), @("m", "path"), @("f", "folder"), @("esc", "skip")))
     return @{ Body = @($body); Hint = $hint; Title = "First start" }
 }
 
@@ -210,7 +213,11 @@ function Handle-SetupKey($k) {
     if (-not $s) { $script:Mode = "tab"; return }
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
-    if ($kn -eq "Escape") { Finish-Setup $false; return }
+    if ($kn -eq "Escape") {
+        if ($s.Stage -eq "match") { $s.Stage = "folder"; return }
+        Finish-Setup $false
+        return
+    }
 
     if ($s.Stage -eq "folder") {
         $folders = @($s.Folders)
@@ -225,6 +232,13 @@ function Handle-SetupKey($k) {
             if ($picked) { Scan-SetupFolder $picked }
             return
         }
+        if ($kc -eq "C") {
+            $md = Join-Path $LabHome "models"
+            if (-not (Test-Path -LiteralPath $md)) { New-Item -ItemType Directory -Path $md -Force | Out-Null }
+            Scan-SetupFolder $md
+            Toast ("created " + $md + " - put a .gguf there, then press R")
+            return
+        }
         if ($kn -eq "Enter" -and $folders.Count -gt 0) {
             Scan-SetupFolder "$($folders[$s.FolderSel])"
             return
@@ -236,6 +250,7 @@ function Handle-SetupKey($k) {
     if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($s.Sel -gt 0) { $s.Sel-- }; return }
     if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($s.Sel -lt $all.Count - 1) { $s.Sel++ }; return }
     if ($kc -eq "A") { [void](Update-SetupMatch); Toast ("matched " + $s.Matched + " models"); return }
+    if ($kc -eq "R" -and $s.Scanned) { Scan-SetupFolder $s.Scanned; return }
     if ($kc -eq "E" -and $all.Count -gt 0) {
         Save-Catalog $script:Cat
         Reload-Catalog

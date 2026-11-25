@@ -16,12 +16,13 @@ function Show-App {
         Paint $lay (Get-Screen $lay)
         return
     }
-    if (-not (Test-Path $script:Engine)) { $script:Tab = "Build" }
-    if ($script:FirstRun) { Start-Setup }
-    else {
-        Start-Boot
-        if (-not (Test-Path $script:Engine)) { Request-TunedBuild }
-    }
+    $needSetup = $false
+    $ready = 0
+    foreach ($m in @($script:Cat.models)) { if ($m.gguf -and (Test-Path -LiteralPath $m.gguf)) { $ready++ } }
+    if ($ready -eq 0) { $needSetup = $true }
+    if (-not $script:FirstRun) { Start-Boot }
+    if (-not (Test-Path $script:Engine)) { $script:Tab = "Build"; Request-TunedBuild }
+    elseif ($needSetup) { Start-Setup }
     [Console]::Out.Write("$script:E[?25l")
     [Console]::Out.Flush()
     while (-not $script:Quit) {

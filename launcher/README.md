@@ -4,8 +4,7 @@
 
 | file | what it is |
 | --- | --- |
-| `models.json` | the supported models and your settings for them. The lab edits it. |
-| `models.json` | also the only file the lab writes inside the source tree |
+| `models.json` | the supported models and your settings for them. It seeds the lab's copy, which the lab edits afterwards. |
 | `hyper_lab.ps1` | the TUI itself |
 
 Everything the lab writes at run time lives beside the source, not in it:
@@ -23,7 +22,24 @@ Set `LAB_HOME` to move that folder somewhere else. The build itself stays in the
 `build\` folder, which git ignores.
 
 `models.json` is the list. Each entry carries the GGUF path, the mmproj path, context, KV, sampling,
-MTP and the engine flags. A model with no GGUF path shows `needs a GGUF`.
+MTP and the engine flags. A model with no GGUF path shows `no file`.
+
+## Screens
+
+The lab is one window with a tab bar across the top. `Tab` and `Shift+Tab` (or `[` and `]`) switch
+tabs; `F1`..`F6` jump straight to one. The selected tab is filled in the accent color.
+
+| tab | what it does |
+| --- | --- |
+| Dashboard | engine, pictures and server state; the model list from the catalog |
+| Models | the catalog; `Enter` opens the editor for the selected model |
+| Build | CUDA arch presets and the exact cmake commands; `B` builds |
+| Experts | the expert heat map and the live read/decode rate |
+| Logs | one log per model, with scrolling |
+| Update | rebuild from an `engine-*` source, or roll back a saved binary |
+
+Common keys: `up/down` move the selection, `Enter` acts on it, `Esc` goes back to the Dashboard,
+`Q` quits. The footer always shows the keys the current screen accepts.
 
 The lab builds with:
 

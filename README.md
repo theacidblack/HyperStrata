@@ -16,6 +16,26 @@ smallest PC that runs the model well, so what works here works on anything large
 - Native MTP variants when the model has them. The engine uses the model's own multi-token head; a separate
   drafter costs VRAM and, on an 8 GB card, measured no gain at long context.
 
+## Build and run: hyper_lab.bat
+
+Double-click `hyper_lab.bat` in this folder. It is the only entry point. It finds your GPU and CPU,
+shows the exact cmake commands it will run, builds the engine into `build\hyper.exe`, and starts a
+model from the same window.
+
+- **Build** reads the card's compute capability (75, 86, 89 or 120) and the core count, offers the
+  RTX-series presets, and shows every setting and the full command line before it runs. The build is
+  native; there is no portable option.
+- **Models** lists the supported files with the source each one comes from. Pick one, paste the GGUF
+  path (and the mmproj path for pictures), change context, KV (`q4_0`, `q8_0`, `f16`), sampling, MTP
+  and the engine flags, then run it. The server opens in its own window, so the load and the speeds
+  stay visible.
+- **Experts** draws a heat map from the expert profile the engine writes, and the live cache hit when
+  a model is running.
+- **Update** takes a new unpacked engine source dropped beside this folder as `engine-<name>`,
+  rebuilds from it, and keeps the previous `hyper.exe` in `backup\` for a one-key rollback.
+
+Linux builds use `setup.sh`; the lab is Windows PowerShell for now.
+
 ## Tested models
 
 Two tests a file, on the reference machine (one 8 GB NVIDIA card, 32 GB RAM, Windows): a real RTS game build with

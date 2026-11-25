@@ -1,0 +1,599 @@
+
+param([switch]$SelfTest, [switch]$ConfigTest)
+
+$ErrorActionPreference = "Stop"
+$Root        = Split-Path -Parent $PSScriptRoot
+$CatalogPath = Join-Path $PSScriptRoot "models.json"
+$BuildCfg    = Join-Path $PSScriptRoot "build.json"
+$Launchers   = Join-Path $Root "launchers"
+$Settings    = Join-Path $Root "launchers\settings"
+$Logs        = Join-Path $Root "logs"
+$Packs       = Join-Path $Root "packs"
+$BackupDir   = Join-Path $Root "backup"
+$Engine      = Join-Path $Root "build\hyper.exe"
+$VisionExe   = Join-Path $Root "build\strata-vision.exe"
+
+function Write-Bar($text) {
+    Write-Host ""
+    Write-Host ("=" * 78) -ForegroundColor DarkCyan
+    Write-Host ("  " + $text) -ForegroundColor Cyan
+    Write-Host ("=" * 78) -ForegroundColor DarkCyan
+}
+function Write-Step($text) { Write-Host ("  " + $text) }
+function Write-Key($key, $text) { Write-Host ("  [" + $key + "] ") -ForegroundColor Yellow -NoNewline; Write-Host $text }
+function Pause-Any { Write-Host ""; Write-Host "  press any key" -ForegroundColor DarkGray; [void][Console]::ReadKey($true) }
+function Ask($prompt, $current) {
+    if ($null -eq $current) { $current = "" }
+    Write-Host ("  " + $prompt + " [" + $current + "]: ") -NoNewline -ForegroundColor Gray
+    $v = Read-Host
+    if ([string]::IsNullOrWhiteSpace($v)) { return $current }
+    return $v.Trim()
+}
+
+function Get-Catalog {
+    if (-not (Test-Path $CatalogPath)) { throw "missing launcher\models.json" }
+    return (Get-Content $CatalogPath -Raw | ConvertFrom-Json)
+}
+function Save-Catalog($cat) {
+    $cat | ConvertTo-Json -Depth 6 | Set-Content $CatalogPath -Encoding UTF8
+}
+function Get-RunConfigPath($m) {
+    $dir = Join-Path $PSScriptRoot "run"
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    return (Join-Path $dir ($m.id + ".json"))
+}
+
+function Get-Specs {
+    $gpu = $null; $cc = $null
+    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+        $line = (& nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>$null | Select-Object -First 1)
+        if ($line -and ($line -notmatch "not supported")) { $gpu = ($line -split ",")[0].Trim(); $cc = ($line -split ",")[1].Trim() }
+        if (-not $gpu) {
+            $gpu = (& nvidia-smi --query-gpu=name --format=csv,noheader 2>$null | Select-Object -First 1)
+            if ($gpu) { $gpu = $gpu.Trim() }
+        }
+    }
+    if (-not $cc -and $gpu) {
+        if ($gpu -match "RTX\s*50|B[0-9]{3}") { $cc = "12.0" }
+        elseif ($gpu -match "RTX\s*40|L4[0-9]|A[0-9]{2}") { $cc = "8.9" }
+        elseif ($gpu -match "RTX\s*30|A[0-9]{1,2}") { $cc = "8.6" }
+        elseif ($gpu -match "RTX\s*20|T[0-9]{3}") { $cc = "7.5" }
+    }
+    $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+    $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 0)
+    $arch = ""
+    switch ($cc) {
+        "7.5" { $arch = "75" } "8.0" { $arch = "80" } "8.6" { $arch = "86" }
+        "8.9" { $arch = "89" } "9.0" { $arch = "90" } "12.0" { $arch = "120" }
+    }
+    return [ordered]@{
+        GPU = $gpu; CC = $cc; Arch = $arch
+        CPU = $cpu.Name.Trim(); Cores = $cpu.NumberOfCores; Threads = $cpu.NumberOfLogicalProcessors
+        RAM = $ram
+    }
+}
+
+function Get-BuildConfig($specs) {
+    if (Test-Path $BuildCfg) {
+        $c = Get-Content $BuildCfg -Raw | ConvertFrom-Json
+        return [ordered]@{ Arch = "$($c.arch)"; Jobs = "$($c.jobs)"; Dir = "$($c.dir)"; Vision = "$($c.vision)" }
+    }
+    $jobs = [math]::Max(2, [math]::Floor($specs.Cores / 2))
+    return [ordered]@{ Arch = $specs.Arch; Jobs = "$jobs"; Dir = "build"; Vision = "1" }
+}
+function Save-BuildConfig($b) {
+    @{ arch = $b.Arch; jobs = $b.Jobs; dir = $b.Dir; vision = $b.Vision } |
+        ConvertTo-Json | Set-Content $BuildCfg -Encoding UTF8
+}
+function Get-BuildArgs($b) {
+    $abs = Join-Path $Root $b.Dir
+    return @{
+        Configure = @("-S", $Root, "-B", $abs, "-G", "Visual Studio 17 2022", "-A", "x64",
+                      "-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF",
+                      "-DCMAKE_CUDA_ARCHITECTURES=$($b.Arch)")
+        Build = @("--build", $abs, "--config", "Release", "--target", "strata-poly", "--parallel", $b.Jobs)
+        Exe = (Join-Path $abs "Release\strata-poly.exe")
+        ExeAlt = (Join-Path $abs "strata-poly.exe")
+        Dir = $abs
+    }
+}
+
+function Show-EngineStatus {
+    if (Test-Path $Engine) {
+        $e = Get-Item $Engine
+        Write-Host ("  engine: " + $e.FullName) -ForegroundColor Green
+        Write-Host ("          " + [math]::Round($e.Length / 1MB, 1) + " MB, built " + $e.LastWriteTime) -ForegroundColor DarkGray
+    } else {
+        Write-Host "  engine: not built yet" -ForegroundColor Red
+    }
+    if (Test-Path $VisionExe) { Write-Host "  pictures: encoder built" -ForegroundColor Green }
+}
+
+function Show-Home {
+    Clear-Host
+    Write-Bar "HyperStrata"
+    $specs = Get-Specs
+    $b = Get-BuildConfig $specs
+    Write-Host ("  GPU:  " + $specs.GPU + "  (compute " + $specs.CC + ", arch " + $specs.Arch + ")")
+    Write-Host ("  CPU:  " + $specs.CPU + "  (" + $specs.Cores + " cores / " + $specs.Threads + " threads)")
+    Write-Host ("  RAM:  " + $specs.RAM + " GB")
+    Write-Host ""
+    Show-EngineStatus
+    $cat = Get-Catalog
+    $set = @($cat.models | Where-Object { -not [string]::IsNullOrWhiteSpace($_.gguf) -and (Test-Path $_.gguf) }).Count
+    Write-Host ("  models: " + $set + " of " + @($cat.models).Count + " set up") -ForegroundColor DarkGray
+    Write-Host ""
+    if (-not (Test-Path $Engine)) {
+        Write-Key "B" "Build the engine for this PC   <-- start here"
+    } else {
+        Write-Key "B" "Build / rebuild the engine"
+    }
+    Write-Key "M" "Models: add a GGUF, set its options, run it"
+    Write-Key "E" "Experts heat map"
+    Write-Key "U" "Update the engine source, roll back"
+    Write-Key "Q" "Quit"
+    Write-Host ""
+}
+
+function Show-Build($specs) {
+    Clear-Host
+    Write-Bar "Build the engine"
+    $b = Get-BuildConfig $specs
+    Write-Host ("  detected GPU: " + $specs.GPU + "  compute " + $specs.CC)
+    Write-Host ("  detected CPU: " + $specs.CPU + "  " + $specs.Cores + " cores")
+    Write-Host ("  recommended:  arch " + $specs.Arch + ", " + $b.Jobs + " jobs") -ForegroundColor DarkGray
+    Write-Host ""
+    Write-Host "  Presets (RTX series):" -ForegroundColor Gray
+    Write-Host "    1  RTX 20 (Turing)   arch 75"
+    Write-Host "    2  RTX 30 (Ampere)   arch 86"
+    Write-Host "    3  RTX 40 (Ada)      arch 89"
+    Write-Host "    4  RTX 50 (Blackwell) arch 120"
+    Write-Host "    5  several cards     arch 75;86;89;120"
+    Write-Host "    6  this PC's card    arch $($specs.Arch)"
+    Write-Host ""
+    Write-Host "  Build settings:" -ForegroundColor Gray
+    Write-Host ("    arch   " + $b.Arch + "      [A] change")
+    Write-Host ("    jobs   " + $b.Jobs + "      [J] change (half the physical cores is safe)")
+    Write-Host ("    dir    " + $b.Dir + "      [D] change")
+    Write-Host ("    vision " + $b.Vision + "      [V] toggle the picture encoder")
+    Write-Host ""
+    $args = Get-BuildArgs $b
+    Write-Host "  It runs these two commands:" -ForegroundColor Gray
+    Write-Host ("    cmake " + ($args.Configure -join " ")) -ForegroundColor DarkGray
+    Write-Host ("    cmake " + ($args.Build -join " ")) -ForegroundColor DarkGray
+    Write-Host ""
+    Write-Host "  The build is native (GGML_NATIVE=ON, STRATA_PORTABLE=OFF)." -ForegroundColor DarkGray
+    Write-Host "  This engine never builds portable; other cards are covered by the arch list." -ForegroundColor DarkGray
+    Write-Host ""
+    Write-Key "B" "Build now (writes build\hyper.exe)"
+    Write-Key "Esc" "back"
+    Write-Host ""
+    $k = [Console]::ReadKey($true).Key
+    switch ($k) {
+        "D1" { $b.Arch = "75"; Save-BuildConfig $b; return Show-Build $specs }
+        "D2" { $b.Arch = "86"; Save-BuildConfig $b; return Show-Build $specs }
+        "D3" { $b.Arch = "89"; Save-BuildConfig $b; return Show-Build $specs }
+        "D4" { $b.Arch = "120"; Save-BuildConfig $b; return Show-Build $specs }
+        "D5" { $b.Arch = "75;86;89;120"; Save-BuildConfig $b; return Show-Build $specs }
+        "D6" { $b.Arch = $specs.Arch; Save-BuildConfig $b; return Show-Build $specs }
+        "A"  { $b.Arch = Ask "CUDA arch (e.g. 86 or 75;86;89;120)" $b.Arch; Save-BuildConfig $b; return Show-Build $specs }
+        "J"  { $b.Jobs = Ask "parallel jobs" $b.Jobs; Save-BuildConfig $b; return Show-Build $specs }
+        "D"  { $b.Dir = Ask "build folder" $b.Dir; Save-BuildConfig $b; return Show-Build $specs }
+        "V"  { if ($b.Vision -eq "1") { $b.Vision = "0" } else { $b.Vision = "1" }; Save-BuildConfig $b; return Show-Build $specs }
+        "B"  { Invoke-Build $b; Pause-Any; return Show-Home }
+        "Escape" { return }
+    }
+    return Show-Build $specs
+}
+
+function Invoke-Build($b) {
+    Clear-Host
+    Write-Bar ("Building arch " + $b.Arch)
+    if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+        Write-Host "  [FAIL] cmake is not on PATH." -ForegroundColor Red; return
+    }
+    if (-not (Get-Command nvcc -ErrorAction SilentlyContinue)) {
+        Write-Host "  [FAIL] nvcc is not on PATH (install the CUDA Toolkit)." -ForegroundColor Red; return
+    }
+    $args = Get-BuildArgs $b
+    Write-Host "  configure:" -ForegroundColor Gray
+    & cmake @($args.Configure)
+    if ($LASTEXITCODE -ne 0) { Write-Host "  [FAIL] configure failed." -ForegroundColor Red; return }
+    Write-Host ""
+    Write-Host "  build (this is the long part):" -ForegroundColor Gray
+    & cmake @($args.Build)
+    if ($LASTEXITCODE -ne 0) { Write-Host "  [FAIL] build failed." -ForegroundColor Red; return }
+    $src = $null
+    if (Test-Path $args.Exe) { $src = $args.Exe } elseif (Test-Path $args.ExeAlt) { $src = $args.ExeAlt }
+    if (-not $src) { Write-Host "  [FAIL] no strata-poly.exe was produced." -ForegroundColor Red; return }
+    Copy-Item $src $Engine -Force
+    Write-Host ""
+    Write-Host ("  engine: " + $Engine) -ForegroundColor Green
+    if ($b.Vision -eq "1") {
+        Write-Host "  building the picture encoder ..." -ForegroundColor Gray
+        $vdir = Join-Path $Root "build-vision"
+        & cmake -S (Join-Path $Root "tools\vision") -B $vdir -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
+        if ($LASTEXITCODE -eq 0) { & cmake --build $vdir --config Release --parallel $b.Jobs | Out-Null }
+        foreach ($c in @((Join-Path $vdir "bin\Release\strata-vision.exe"), (Join-Path $vdir "bin\strata-vision.exe"))) {
+            if (Test-Path $c) { Copy-Item $c $VisionExe -Force; break }
+        }
+        if (Test-Path $VisionExe) { Write-Host ("  picture encoder: " + $VisionExe) -ForegroundColor Green }
+        else { Write-Host "  [WARN] the picture encoder did not build." -ForegroundColor Yellow }
+    }
+}
+
+function New-RunConfig($m, $tokenizer, $profile, $out) {
+    $dir = Split-Path -Parent $out
+    if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $eargs = @("--model", $m.gguf, "--max-context", "$($m.ctx)", "--threads", "$($m.threads)",
+               "--prompt-batch", "$($m.batch)", "--kv", $m.kv)
+    if ($m.window)       { $eargs += @("--window", "$($m.window)") }
+    if ($m.tail_skip)    { $eargs += @("--tail-skip", "$($m.tail_skip)") }
+    if ($m.swaps)        { $eargs += @("--expert-swaps", "$($m.swaps)") }
+    if ($m.vram_reserve) { $eargs += @("--vram-reserve-mib", "$($m.vram_reserve)") }
+    if ($m.ram_experts)  { $eargs += @("--ram-experts-mib", "$($m.ram_experts)") }
+    if ($profile)        { $eargs += @("--expert-profile", $profile) }
+    if ($m.extra)        { $eargs += ($m.extra.Trim() -split '\s+') }
+    $cfg = [ordered]@{
+        exe          = $Engine
+        args         = $eargs
+        cwd          = $Root
+        tokenizer    = $tokenizer
+        model_name   = $m.name
+        display_name = $m.title
+        log          = (Join-Path $Logs ($m.id + ".log"))
+        port         = [int]$m.port
+        sampling     = [ordered]@{
+            temperature      = [double]$m.temp
+            top_p            = [double]$m.top_p
+            top_k            = [int]$m.top_k
+            min_p            = [double]$m.min_p
+            presence_penalty = [double]$m.presence
+        }
+    }
+    if ($m.arch) { $cfg.arch = $m.arch }
+    if ($m.vision) {
+        $cfg.vision = [ordered]@{
+            exe     = $VisionExe
+            mmproj  = $m.mmproj
+            model   = $m.gguf
+            gpu     = $false
+            elastic = $false
+        }
+    }
+    $cfg | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $out -Encoding UTF8
+}
+
+function Test-Model($m) {
+    if ([string]::IsNullOrWhiteSpace($m.gguf)) {
+        Write-Host "  set the GGUF path first" -ForegroundColor Red; return $false
+    }
+    if (-not (Test-Path $m.gguf)) {
+        Write-Host ("  the model file does not exist: " + $m.gguf) -ForegroundColor Red; return $false
+    }
+    if ($m.vision -and [string]::IsNullOrWhiteSpace($m.mmproj)) {
+        Write-Host "  vision is on, so the mmproj path is needed" -ForegroundColor Red; return $false
+    }
+    if ($m.vision -and -not (Test-Path $m.mmproj)) {
+        Write-Host ("  the mmproj file does not exist: " + $m.mmproj) -ForegroundColor Red; return $false
+    }
+    if ($m.vision -and -not (Test-Path $VisionExe)) {
+        Write-Host "  no picture encoder: build with vision on in the Build screen" -ForegroundColor Red; return $false
+    }
+    return $true
+}
+
+function Start-Model($m) {
+    $pack = Join-Path $Packs $m.family
+    if (-not (Test-Path $pack)) { New-Item -ItemType Directory -Path $pack -Force | Out-Null }
+    $tok = Join-Path $pack "tokenizer"
+    if (-not (Test-Path (Join-Path $tok "vocab.json"))) {
+        Write-Host "  first run for this model: reading its vocabulary from the GGUF" -ForegroundColor Gray
+        & python (Join-Path $Root "tools\strata_tokenizer.py") --gguf $m.gguf --out $pack
+        if ($LASTEXITCODE -ne 0) { Write-Host "  [FAIL] the vocabulary could not be read" -ForegroundColor Red; return }
+    }
+    $profile = Join-Path $pack "expert-profile.txt"
+    if (-not (Test-Path $profile)) { New-Item -ItemType File -Path $profile -Force | Out-Null }
+    if (-not (Test-Path $Logs)) { New-Item -ItemType Directory -Path $Logs -Force | Out-Null }
+    $cfgPath = Get-RunConfigPath $m
+    New-RunConfig $m $tok $profile $cfgPath
+    Write-Host ("  starting " + $m.title) -ForegroundColor Green
+    Write-Host "  the server window shows the load and the speeds; close it to stop." -ForegroundColor DarkGray
+    $cmd = 'python -u serve\server.py --engine strata --config "' + $cfgPath + '" --port ' + $m.port + ' --open'
+    Start-Process -FilePath "cmd.exe" -ArgumentList "/k", $cmd -WorkingDirectory $Root | Out-Null
+}
+
+function Show-Models($cat) {
+    Clear-Host
+    Write-Bar "Models"
+    $i = 0
+    foreach ($m in $cat.models) {
+        $i++
+        $ready = (-not [string]::IsNullOrWhiteSpace($m.gguf)) -and (Test-Path $m.gguf)
+        if ($ready) { $state = "ready"; $color = "Green" } else { $state = "needs a GGUF"; $color = "DarkGray" }
+        Write-Host ("  [" + $i + "] ") -ForegroundColor Yellow -NoNewline
+        Write-Host ($m.title.PadRight(44)) -NoNewline
+        Write-Host (" " + $state) -ForegroundColor $color
+    }
+    Write-Host ""
+    Write-Host "  Pick a model to set it up or change its options. [Esc] back."
+    $k = [Console]::ReadKey($true)
+    if ($k.Key -eq "Escape") { return }
+    $n = 0
+    [void][int]::TryParse([string]$k.KeyChar, [ref]$n)
+    if ($n -ge 1 -and $n -le @($cat.models).Count) { Show-ModelForm $cat ($n - 1) }
+}
+
+function Show-ModelForm($cat, $index) {
+    $m = $cat.models[$index]
+    while ($true) {
+        Clear-Host
+        Write-Bar ($m.title)
+        Write-Host ("  from: " + $m.source) -ForegroundColor DarkGray
+        Write-Host ""
+        $rows = @(
+            @("1", "GGUF path", $m.gguf),
+            @("2", "vision", $(if ($m.vision) { "on" } else { "off" })),
+            @("3", "mmproj path", $m.mmproj),
+            @("4", "context", $m.ctx),
+            @("5", "threads", $m.threads),
+            @("6", "prompt batch", $m.batch),
+            @("7", "window", $m.window),
+            @("8", "tail skip", $m.tail_skip),
+            @("9", "expert swaps", $m.swaps),
+            @("10", "KV cache (q4_0/q8_0/f16)", $m.kv),
+            @("11", "temperature", $m.temp),
+            @("12", "top_p", $m.top_p),
+            @("13", "top_k", $m.top_k),
+            @("14", "min_p", $m.min_p),
+            @("15", "presence", $m.presence),
+            @("16", "extra flags", $m.extra),
+            @("17", "RAM experts (-1 = all)", $m.ram_experts),
+            @("18", "VRAM reserve MiB", $m.vram_reserve),
+            @("19", "port", $m.port)
+        )
+        foreach ($r in $rows) {
+            Write-Host ("  " + $r[0].PadLeft(2) + "  " + $r[1].PadRight(28) + " " + $r[2]) -ForegroundColor Gray
+        }
+        Write-Host ""
+        Write-Host "  [number] edit   [R] run   [C] copy as a variant   [D] remove from the list   [B] back" -ForegroundColor Yellow
+        Write-Host ""
+        $line = (Read-Host "  choice").Trim()
+        if ($line -eq "") { continue }
+        $n = 0
+        if ([int]::TryParse($line, [ref]$n)) {
+            switch ($n) {
+                1  { $m.gguf = Ask "GGUF path" $m.gguf }
+                2  { $m.vision = -not $m.vision }
+                3  { $m.mmproj = Ask "mmproj path" $m.mmproj }
+                4  { $m.ctx = Ask "context tokens" $m.ctx }
+                5  { $m.threads = Ask "threads" $m.threads }
+                6  { $m.batch = Ask "prompt batch" $m.batch }
+                7  { $m.window = Ask "window" $m.window }
+                8  { $m.tail_skip = Ask "tail skip" $m.tail_skip }
+                9  { $m.swaps = Ask "expert swaps" $m.swaps }
+                10 { $m.kv = Ask "KV cache: q4_0, q8_0 or f16" $m.kv }
+                11 { $m.temp = Ask "temperature" $m.temp }
+                12 { $m.top_p = Ask "top_p" $m.top_p }
+                13 { $m.top_k = Ask "top_k" $m.top_k }
+                14 { $m.min_p = Ask "min_p" $m.min_p }
+                15 { $m.presence = Ask "presence penalty" $m.presence }
+                16 { $m.extra = Ask "extra engine flags" $m.extra }
+                17 { $m.ram_experts = Ask "RAM experts (-1 = all)" $m.ram_experts }
+                18 { $m.vram_reserve = Ask "VRAM reserve MiB" $m.vram_reserve }
+                19 { $m.port = Ask "port" $m.port }
+            }
+            Save-Catalog $cat
+            continue
+        }
+        switch ($line.ToUpper()) {
+            "B" { return }
+            "R" { if (Test-Model $m) { Save-Catalog $cat; Start-Model $m; Pause-Any } }
+            "C" {
+                $new = $m.PSObject.Copy()
+                $new.id = $m.id + "-" + (Get-Date -Format "HHmmss")
+                $new.name = Ask "new model name" ($m.name + "-copy")
+                $new.title = Ask "new title" ($m.title + " copy")
+                $cat.models += $new
+                Save-Catalog $cat
+                Write-Host "  variant made; it is in the list" -ForegroundColor Green
+                Pause-Any
+                return
+            }
+            "D" {
+                $keep = @($cat.models | Where-Object { $_.id -ne $m.id })
+                $cat.models = $keep
+                Save-Catalog $cat
+                Write-Host "  removed from the list" -ForegroundColor Yellow
+                Pause-Any
+                return
+            }
+        }
+    }
+}
+
+function Show-Experts {
+    Clear-Host
+    Write-Bar "Experts heat map"
+    $cat = Get-Catalog
+    $fams = @()
+    foreach ($m in $cat.models) {
+        $f = Join-Path $Packs ($m.family + "\expert-profile.txt")
+        if ((Test-Path $f) -and ($fams -notcontains $m.family)) { $fams += $m.family }
+    }
+    if ($fams.Count -eq 0) {
+        Write-Host "  no expert profile yet. Run a model once; the engine writes it when it exits." -ForegroundColor Yellow
+        Pause-Any; return
+    }
+    Write-Host "  profile:"
+    $i = 0
+    foreach ($f in $fams) { $i++; Write-Host ("  [" + $i + "] " + $f) }
+    $sel = Read-Host "  number"
+    $n = 1
+    [void][int]::TryParse($sel, [ref]$n)
+    if ($n -lt 1 -or $n -gt $fams.Count) { return }
+    $file = Join-Path $Packs ($fams[$n - 1] + "\expert-profile.txt")
+    $counts = @{}
+    $maxLayer = -1
+    $total = [long]0
+    foreach ($line in Get-Content $file) {
+        $p = $line -split '\s+'
+        if ($p.Count -lt 3) { continue }
+        $l = [int]$p[0]; $e = [int]$p[1]; $c = [long]$p[2]
+        if (-not $counts.ContainsKey($l)) { $counts[$l] = @{} }
+        $counts[$l][$e] = $c
+        if ($l -gt $maxLayer) { $maxLayer = $l }
+        $total += $c
+    }
+    $ramp = " .:-=+*#%@"
+    $bins = 24
+    $binMax = [long]1
+    foreach ($l in $counts.Keys) {
+        $b = 0
+        while ($b -lt $bins) {
+            $sum = [long]0
+            foreach ($e in $counts[$l].Keys) { if ([math]::Floor($e * $bins / 256) -eq $b) { $sum += $counts[$l][$e] } }
+            if ($sum -gt $binMax) { $binMax = $sum }
+            $b++
+        }
+    }
+    Write-Host ""
+    Write-Host ("  " + $file) -ForegroundColor DarkGray
+    Write-Host ("  " + $maxLayer + " layers, " + $total + " expert uses, cumulative (written when the engine exits)")
+    Write-Host ""
+    $l = 0
+    while ($l -le $maxLayer) {
+        $row = ""
+        $b = 0
+        while ($b -lt $bins) {
+            $sum = [long]0
+            if ($counts.ContainsKey($l)) { foreach ($e in $counts[$l].Keys) { if ([math]::Floor($e * $bins / 256) -eq $b) { $sum += $counts[$l][$e] } } }
+            $i2 = [int][math]::Floor(($sum / [double]$binMax) * ($ramp.Length - 1))
+            $row += $ramp[$i2]
+            $b++
+        }
+        Write-Host ("  L" + $l.ToString("00") + " |" + $row + "|")
+        $l++
+    }
+    Write-Host ""
+    Write-Host "  darker = more use. Each column is 1/24 of the experts in a layer." -ForegroundColor DarkGray
+    $top = @()
+    foreach ($l in $counts.Keys) { foreach ($e in $counts[$l].Keys) { $top += [pscustomobject]@{ L = $l; E = $e; C = $counts[$l][$e] } } }
+    $top | Sort-Object C -Descending | Select-Object -First 6 | ForEach-Object {
+        Write-Host ("  layer " + $_.L + " expert " + $_.E + "  " + $_.C + " uses")
+    }
+    try {
+        $st = Invoke-RestMethod -Uri "http://127.0.0.1:8080/v1/stats" -TimeoutSec 2
+        if ($st.lookups) { Write-Host ("  live: " + [math]::Round(100 * $st.hits / $st.lookups, 1) + "% of lookups from the card") -ForegroundColor Cyan }
+    } catch { }
+    Write-Host ""
+    Write-Host "  Live per-expert counters need an engine flag; this map is the profile the engine keeps." -ForegroundColor DarkGray
+    Pause-Any
+}
+
+function Show-Update {
+    Clear-Host
+    Write-Bar "Update the engine source"
+    $cands = @(Get-ChildItem $Root -Directory | Where-Object { $_.Name -like "engine-*" -and (Test-Path (Join-Path $_.FullName "CMakeLists.txt")) })
+    Write-Host "  Drop a new unpacked engine source beside this folder as engine-<name>, then come back." -ForegroundColor DarkGray
+    Write-Host ""
+    if ($cands.Count -eq 0) { Write-Host "  no engine-* folder found" -ForegroundColor Yellow }
+    $i = 0
+    foreach ($c in $cands) {
+        $i++
+        $mark = Join-Path $c.FullName "VERSION"
+        $when = $c.LastWriteTime
+        if (Test-Path $mark) { $when = (Get-Item $mark).LastWriteTime }
+        Write-Host ("  [" + $i + "] " + $c.Name + "   " + $when) 
+    }
+    Write-Host ""
+    $backs = @(Get-ChildItem $BackupDir -Filter "hyper-*.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    if ($backs.Count -gt 0) {
+        Write-Host "  backups:" -ForegroundColor Gray
+        $j = 0
+        foreach ($bk in $backs) { $j++; Write-Host ("  [b" + $j + "] " + $bk.Name + "   " + $bk.LastWriteTime) }
+    }
+    Write-Host ""
+    Write-Host "  [number] rebuild from that source (old engine saved to backup\)   [bN] roll back   [Esc] back"
+    $line = Read-Host "  choice"
+    if ($line -match '^b(\d+)$') {
+        $idx = [int]$Matches[1] - 1
+        if ($idx -ge 0 -and $idx -lt $backs.Count) {
+            New-Item -ItemType Directory -Path (Join-Path $Root "build") -Force | Out-Null
+            Copy-Item $backs[$idx].FullName $Engine -Force
+            Write-Host ("  restored " + $backs[$idx].Name) -ForegroundColor Green
+        }
+        Pause-Any; return
+    }
+    $n = 0
+    if ([int]::TryParse($line, [ref]$n) -and $n -ge 1 -and $n -le $cands.Count) {
+        $src = $cands[$n - 1].FullName
+        New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
+        if (Test-Path $Engine) {
+            $tag = Get-Date -Format "yyyyMMdd-HHmmss"
+            Copy-Item $Engine (Join-Path $BackupDir ("hyper-" + $tag + ".exe")) -Force
+            Write-Host "  old engine saved to backup\" -ForegroundColor DarkGray
+        }
+        $specs = Get-Specs
+        $b = Get-BuildConfig $specs
+        $args = Get-BuildArgs $b
+        $args.Configure = @("-S", $src, "-B", $args.Dir, "-G", "Visual Studio 17 2022", "-A", "x64",
+                            "-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF",
+                            "-DCMAKE_CUDA_ARCHITECTURES=$($b.Arch)")
+        Write-Host ("  building " + (Split-Path $src -Leaf) + " ...") -ForegroundColor Gray
+        & cmake @($args.Configure)
+        if ($LASTEXITCODE -eq 0) { & cmake @($args.Build) }
+        if ($LASTEXITCODE -ne 0) { Write-Host "  [FAIL] build failed; the old engine is untouched" -ForegroundColor Red; Pause-Any; return }
+        $out = $null
+        if (Test-Path $args.Exe) { $out = $args.Exe } elseif (Test-Path $args.ExeAlt) { $out = $args.ExeAlt }
+        if ($out) { Copy-Item $out $Engine -Force; Write-Host ("  engine: " + $Engine) -ForegroundColor Green }
+        Pause-Any
+    }
+}
+
+function Show-SelfTest {
+    $s = Get-Specs
+    Write-Host "GPU:  $($s.GPU)  cc $($s.CC)  arch $($s.Arch)"
+    Write-Host "CPU:  $($s.CPU)  $($s.Cores)c/$($s.Threads)t"
+    Write-Host "RAM:  $($s.RAM) GB"
+    $cat = Get-Catalog
+    $set = @($cat.models | Where-Object { -not [string]::IsNullOrWhiteSpace($_.gguf) -and (Test-Path $_.gguf) }).Count
+    Write-Host "models: $($set)/$(@($cat.models).Count) configured"
+    foreach ($m in $cat.models) { Write-Host ("  " + $m.id.PadRight(12) + " " + $m.title) }
+    $f = Join-Path $Packs "qwen36\expert-profile.txt"
+    if (Test-Path $f) { Write-Host ("profile: " + [math]::Round((Get-Item $f).Length / 1KB, 1) + " KB") }
+    Write-Host "engine: $(Test-Path $Engine)"
+}
+
+if ($ConfigTest) {
+    $s = Get-Specs
+    $b = Get-BuildConfig $s
+    $args = Get-BuildArgs $b
+    Write-Host ("cmake " + ($args.Configure -join " "))
+    Write-Host ("cmake " + ($args.Build -join " "))
+    $path = $env:LAB_MODEL
+    if ($path) {
+        $cat = Get-Catalog
+        $m = $cat.models[0]
+        $m.gguf = $path
+        $out = Join-Path $PSScriptRoot "run\_test.json"
+        New-RunConfig $m (Join-Path $Packs ($m.family + "\tokenizer")) (Join-Path $Packs ($m.family + "\expert-profile.txt")) $out
+        Get-Content $out -Raw
+        Remove-Item $out -Force
+    }
+    exit 0
+}
+
+if ($SelfTest) { Show-SelfTest; exit 0 }
+
+while ($true) {
+    Show-Home
+    $k = [Console]::ReadKey($true).Key
+    switch ($k) {
+        "B" { Show-Build (Get-Specs) }
+        "M" { Show-Models (Get-Catalog) }
+        "E" { Show-Experts }
+        "U" { Show-Update }
+        "Q" { Clear-Host; exit 0 }
+    }
+}

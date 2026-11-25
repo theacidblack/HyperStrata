@@ -1,3 +1,3 @@
 @echo off
-rem Change settings or install another model (the same as START-HERE.bat --setup).
-call "%~dp0START-HERE.bat" --setup %*
+rem The only entry point: hyper_lab.bat.  Kept so old shortcuts still work.
+call "%~dp0hyper_lab.bat" %*

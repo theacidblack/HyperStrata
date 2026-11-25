@@ -74,3 +74,8 @@ build-vision-cuda12.bat
 
 # local Windows HIP packaging output
 dist-hip/
+
+# lab output: generated run configs, the local build choice, engine backups
+/launcher/run/
+/launcher/build.json
+/backup/

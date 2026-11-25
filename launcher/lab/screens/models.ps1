@@ -32,7 +32,7 @@ function Screen-Models($lay) {
         $i++
     }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Hints @(@("w/s", "select"), @("enter", "edit"), @("n", "new"), @("d", "remove"), @("p", "pick file"), @("esc", "back")))
+    $hint = (Hints @(@("w/s", "select"), @("enter", "edit"), @("n", "new"), @("del", "remove"), @("p", "pick file"), @("esc", "back")))
     return @{ Body = @($body); Hint = $hint; Title = "Models" }
 }
 
@@ -45,7 +45,7 @@ function Handle-ModelsKey($k) {
     if ($kn -eq "Enter") { if ($all.Count -gt 0) { Open-Editor $script:ModelSel }; return $true }
     if ($kc -eq "N") { New-Model; return $true }
     if ($kc -eq "P" -and $all.Count -gt 0) { Open-Picker $all[$script:ModelSel] "tab" 0; return $true }
-    if ($kc -eq "D" -and $all.Count -gt 0) {
+    if ($kn -eq "Delete" -and $all.Count -gt 0) {
         $idx = $script:ModelSel
         $title = $all[$idx].title
         $act = { Remove-ModelByIndex $idx; Toast ("removed " + $title) }.GetNewClosure()

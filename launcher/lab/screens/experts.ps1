@@ -92,7 +92,7 @@ function Screen-Experts($lay) {
     if ($body.Count -lt $lay.Body) { [void]$body.Add("") }
     if ($body.Count -lt $lay.Body) { [void]$body.Add("  " + (C $script:Warn ("L" + $script:ExpL + " E" + $script:ExpE)) + (Mute ("   " + $sc + " uses   " + $pct + "% of peak"))) }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Hints @(@("w/s", "layer"), @("a/d", "pan"), @("left/right", "expert"), @("f", "family"), @("r", "reload"), @("esc", "back")))
+    $hint = (Hints @(@("w/s", "layer"), @("left/right", "expert"), @("f", "family"), @("r", "reload"), @("esc", "back")))
     return @{ Body = @($body); Hint = $hint; Title = ("Experts - " + $fam) }
 }
 
@@ -120,16 +120,6 @@ function Handle-ExpertsKey($k) {
     }
     if ($kn -eq "RightArrow") {
         $script:ExpE++
-        return $true
-    }
-    if ($kc -eq "A") {
-        $script:ExpPan = [Math]::Max(0, $script:ExpPan - 10)
-        $script:ExpE = [Math]::Max(0, $script:ExpE - 10)
-        return $true
-    }
-    if ($kc -eq "D") {
-        $script:ExpPan += 10
-        $script:ExpE += 10
         return $true
     }
     if ($kc -eq "R") { $script:HeatCache.At = [datetime]::MinValue; return $true }

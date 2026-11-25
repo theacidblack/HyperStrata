@@ -46,7 +46,7 @@ function Screen-Build($lay) {
     [void]$body.Add("")
     [void]$body.Add("  " + (Mute "Native build: GGML_NATIVE=ON, STRATA_PORTABLE=OFF."))
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Hints @(@("b", "build"), @("x", "clean folder"), @("1-6", "preset"), @("a/j/d", "edit"), @("v", "pictures"), @("esc", "back")))
+    $hint = (Hints @(@("b", "build"), @("x", "clean folder"), @("1-6", "preset"), @("c/j/f", "edit"), @("v", "pictures"), @("esc", "back")))
     return @{ Body = @($body); Hint = $hint; Title = "Build" }
 }
 
@@ -61,9 +61,9 @@ function Handle-BuildKey($k) {
         Save-BuildConfig $b
         return $true
     }
-    if ($kc -eq "A") { $script:Edit = @{ Prompt = "CUDA arch"; Value = $b.Arch; Kind = "build"; Key = "Arch"; Model = $null }; return $true }
+    if ($kc -eq "C") { $script:Edit = @{ Prompt = "CUDA arch"; Value = $b.Arch; Kind = "build"; Key = "Arch"; Model = $null }; return $true }
     if ($kc -eq "J") { $script:Edit = @{ Prompt = "parallel jobs"; Value = $b.Jobs; Kind = "build"; Key = "Jobs"; Model = $null }; return $true }
-    if ($kc -eq "D") { $script:Edit = @{ Prompt = "build folder"; Value = $b.Dir; Kind = "build"; Key = "Dir"; Model = $null }; return $true }
+    if ($kc -eq "F") { $script:Edit = @{ Prompt = "build folder"; Value = $b.Dir; Kind = "build"; Key = "Dir"; Model = $null }; return $true }
     if ($kc -match '^[1-6]$') {
         switch ($kc) {
             "1" { $b.Arch = "75" }

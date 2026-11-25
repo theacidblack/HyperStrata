@@ -39,8 +39,8 @@ sampling, MTP and the engine flags. A model with no GGUF path shows `no file`.
 ## Screens
 
 The lab is one framed window with a tab bar. It opens with a short boot show. A key during the show skips it. At the end it waits on `PRESS ANY KEY TO START`.
-`Tab` and `Shift+Tab`, `[` and `]`, or `F1`..`F6` switch tabs. `A` and `D` also switch tabs
-where the screen does not use them.
+`Tab` and `Shift+Tab`, `A` and `D`, `[` and `]`, or `F1`..`F6` switch tabs. The left and right
+arrows also switch tabs, except on Experts where they move the expert cursor.
 
 | tab | what it does |
 | --- | --- |
@@ -56,7 +56,7 @@ Common keys:
 | key | action |
 | --- | --- |
 | `W` / `S` | previous / next item (arrows work too) |
-| `A` / `D` | previous / next tab, where the screen does not use them |
+| `A` / `D` | previous / next tab |
 | `Enter` | confirm, open, run |
 | `Esc` | back one level, or Dashboard from a tab |
 | `F1`..`F6` | jump to a tab |
@@ -68,10 +68,10 @@ an engine, or quit with a server running.
 Dashboard: `X` stops the server, `N` adds a model, `R` refreshes. Digits `1`..`9` start a model
 directly.
 
-Models: `N` new, `D` remove, `P` pick a GGUF. Editor: `Enter` edits a field, `P` picks a file,
+Models: `N` new, `Delete` removes, `P` picks a GGUF. Editor: `Enter` edits a field, `P` picks a file,
 `V` toggles pictures, `R` runs, `C` copies, `Delete` removes.
 
-Build: `B` builds, `X` cleans the build folder, `1`..`6` sets a CUDA preset, `A` / `J` / `D`
+Build: `B` builds, `X` cleans the build folder, `1`..`6` sets a CUDA preset, `C` / `J` / `F`
 edits arch, jobs and folder, `V` toggles the picture encoder.
 
 Update: `Enter` builds the selected source; the current binary is saved to `backup\` first.

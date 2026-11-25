@@ -130,7 +130,7 @@ function Handle-EditorKey($k) {
         $script:Edit = @{ Prompt = "copy name"; Value = ($m.name + "-copy"); Kind = "copy"; Key = ""; Model = $m }
         return
     }
-    if ($kn -eq "Delete" -or $kc -eq "D") {
+    if ($kn -eq "Delete") {
         $idx = $script:EditIndex
         $title = $m.title
         $act = {

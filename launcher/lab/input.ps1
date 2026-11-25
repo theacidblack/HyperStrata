@@ -178,10 +178,12 @@ function Handle-Key($k) {
     if ($kc -eq "[") { Step-Tab -1; return }
     if ($kc -eq "]") { Step-Tab 1; return }
     if ($kc -eq "Q") { Request-Quit; return }
-    $handled = Invoke-TabKey $k
-    if ($handled) { return }
     if ($kc -eq "A") { Step-Tab -1; return }
     if ($kc -eq "D") { Step-Tab 1; return }
+    $handled = Invoke-TabKey $k
+    if ($handled) { return }
+    if ($kn -eq "LeftArrow") { Step-Tab -1; return }
+    if ($kn -eq "RightArrow") { Step-Tab 1; return }
     if ($kn -eq "Escape") {
         if ($script:Tab -ne "Dashboard") { $script:Tab = "Dashboard" }
         else { $script:Quit = $true }

@@ -1,5 +1,5 @@
 
-param([switch]$SelfTest, [switch]$ConfigTest, [switch]$HomeTest)
+param([switch]$SelfTest, [switch]$ConfigTest, [switch]$HomeTest, [switch]$HeatTest)
 
 $ErrorActionPreference = "Stop"
 $Root        = Split-Path -Parent $PSScriptRoot
@@ -667,6 +667,32 @@ function Show-SelfTest {
     $f = Join-Path $Packs "qwen36\expert-profile.txt"
     if (Test-Path $f) { Write-Host ("profile: " + [math]::Round((Get-Item $f).Length / 1KB, 1) + " KB") }
     Write-Host "engine: $(Test-Path $Engine)"
+}
+
+if ($HeatTest) {
+    $file = $env:LAB_PROFILE
+    if (-not $file -or -not (Test-Path $file)) { Write-Host "set LAB_PROFILE to an expert-profile.txt"; exit 1 }
+    $heat = Get-Heat $file
+    $max = [long]1
+    foreach ($l in $heat.Counts.Keys) { foreach ($e in $heat.Counts[$l].Keys) { if ($heat.Counts[$l][$e] -gt $max) { $max = $heat.Counts[$l][$e] } } }
+    $esc = [char]27
+    $cols = 64
+    Write-Host ("$($heat.Layers) layers x $($heat.Experts) experts, $($heat.Total) uses, peak $max")
+    $l = 0
+    while ($l -lt [math]::Min($heat.Layers, 41)) {
+        $line = "  L" + $l.ToString("00") + " "
+        $e = 0
+        while ($e -lt [math]::Min($heat.Experts, $cols)) {
+            $c = 0
+            if ($heat.Counts.ContainsKey($l) -and $heat.Counts[$l].ContainsKey($e)) { $c = $heat.Counts[$l][$e] }
+            if ($c -eq 0) { $line += $esc + "[38;2;22;22;22m." }
+            else { $line += $esc + "[38;2;" + (Get-HeatColor ([double]$c / [double]$max)) + "m#" }
+            $e++
+        }
+        Write-Host ($line + $esc + "[0m")
+        $l++
+    }
+    exit 0
 }
 
 if ($HomeTest) {

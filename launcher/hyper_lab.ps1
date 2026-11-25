@@ -169,12 +169,17 @@ if ($HomeTest) {
 # ---------------------------------------------------------------------------
 Load-All
 
+if ($script:Ansi -and -not [Console]::IsInputRedirected) {
+    [Console]::Out.Write("$script:E[?1049h")
+    [Console]::Out.Flush()
+}
+
 try {
     Show-App
 } finally {
     if ($script:Ansi) {
         try {
-            [Console]::Out.Write("$script:E[?25h$script:E[0m")
+            [Console]::Out.Write("$script:E[?25h$script:E[0m$script:E[?1049l")
             [Console]::Out.Flush()
         } catch { }
     }

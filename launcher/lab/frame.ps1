@@ -28,15 +28,8 @@ function Border-Line([int]$w, [string]$left, [string]$right, [string]$fill, [int
     $n = $w - 2
     if ($n -lt 0) { $n = 0 }
     if ($script:Ansi) {
-        $seg = 4
-        $i = 0
-        while ($i -lt $n) {
-            $len = [Math]::Min($seg, $n - $i)
-            $idx = ($i + $phase) % 64
-            [void]$sb.Append("$script:E[38;2;$($script:Pal[$idx])m")
-            [void]$sb.Append($fill * $len)
-            $i += $seg
-        }
+        [void]$sb.Append("$script:E[38;2;$($script:Dim)m")
+        [void]$sb.Append($fill * $n)
         [void]$sb.Append("$script:E[0m")
     } else {
         [void]$sb.Append($fill * $n)

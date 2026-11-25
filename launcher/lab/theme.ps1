@@ -92,6 +92,6 @@ function Hsl([double]$h, [double]$s, [double]$l) {
 $script:Pal = @()
 for ($i = 0; $i -lt 64; $i++) {
     $t = $i / 63.0
-    $hue = 20 + 22 * $t
-    $script:Pal += (Hsl $hue (0.86 + 0.10 * $t) (0.30 + 0.20 * $t))
+    $g = [int](46 + 54 * $t)
+    $script:Pal += ("$g;" + [int]($g * 0.92) + ";" + [int]($g * 0.82))
 }

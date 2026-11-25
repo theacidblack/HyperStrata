@@ -55,7 +55,7 @@ function Screen-Build($lay) {
     [void]$body.Add("")
     [void]$body.Add("  " + (KC "B") + (C $script:Text " incremental build   ") + (KC "N") + (C $script:Text " new engine (clean folder)") + (Mute "   pictures may warn, the engine installs"))
     if (-not (Test-Path (Join-Path (Join-Path $Root $b.Dir) "CMakeCache.txt"))) {
-        [void]$body.Add("  " + (Mute "First build: configure downloads the llama.cpp source, about 1 GB. It can wait here for minutes."))
+        [void]$body.Add("  " + (Mute "First build: fetches 36 MB of llama.cpp source once, then compiles CUDA. It can wait here for minutes."))
     }
     [void]$body.Add("")
     $confText = ("cmake " + ($ba.Configure -join " ")).Replace($Root, ".")
@@ -155,7 +155,7 @@ function Request-TunedBuild {
         Start-CmakeTask $Root "Building a tuned engine"
     }.GetNewClosure()
     $have = Test-Path $script:Engine
-    $ask = "build an engine tuned for this PC now? the first build downloads about 1 GB and compiles CUDA; it is the slow step"
+    $ask = "build an engine tuned for this PC now? the first build fetches 36 MB once and compiles CUDA; it is the slow step"
     if ($have) { $ask = "build a new engine tuned for this PC now? it is the slow step" }
     $script:Confirm = @{ Text = $ask; Yes = $act }
 }

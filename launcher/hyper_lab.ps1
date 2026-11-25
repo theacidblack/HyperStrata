@@ -10,7 +10,10 @@ $Settings    = Join-Path $Root "launchers\settings"
 $Logs        = Join-Path $Root "logs"
 $Packs       = Join-Path $Root "packs"
 $BackupDir   = Join-Path $Root "backup"
-$Engine      = Join-Path $Root "build\hyper.exe"
+$EngineOut   = Join-Path $Root "build\hyper.exe"
+$Engine      = $EngineOut
+$LegacyEngine = Join-Path $Root "build-poly\Release\hyper.exe"
+if (-not (Test-Path $Engine) -and (Test-Path $LegacyEngine)) { $Engine = $LegacyEngine }
 $VisionExe   = Join-Path $Root "build\strata-vision.exe"
 
 function Write-Bar($text) {
@@ -206,9 +209,10 @@ function Invoke-Build($b) {
     $src = $null
     if (Test-Path $args.Exe) { $src = $args.Exe } elseif (Test-Path $args.ExeAlt) { $src = $args.ExeAlt }
     if (-not $src) { Write-Host "  [FAIL] no strata-poly.exe was produced." -ForegroundColor Red; return }
-    Copy-Item $src $Engine -Force
+    Copy-Item $src $EngineOut -Force
+    $script:Engine = $EngineOut
     Write-Host ""
-    Write-Host ("  engine: " + $Engine) -ForegroundColor Green
+    Write-Host ("  engine: " + $EngineOut) -ForegroundColor Green
     if ($b.Vision -eq "1") {
         Write-Host "  building the picture encoder ..." -ForegroundColor Gray
         $vdir = Join-Path $Root "build-vision"
@@ -520,7 +524,7 @@ function Show-Update {
         $idx = [int]$Matches[1] - 1
         if ($idx -ge 0 -and $idx -lt $backs.Count) {
             New-Item -ItemType Directory -Path (Join-Path $Root "build") -Force | Out-Null
-            Copy-Item $backs[$idx].FullName $Engine -Force
+            Copy-Item $backs[$idx].FullName $EngineOut -Force; $script:Engine = $EngineOut
             Write-Host ("  restored " + $backs[$idx].Name) -ForegroundColor Green
         }
         Pause-Any; return
@@ -546,7 +550,7 @@ function Show-Update {
         if ($LASTEXITCODE -ne 0) { Write-Host "  [FAIL] build failed; the old engine is untouched" -ForegroundColor Red; Pause-Any; return }
         $out = $null
         if (Test-Path $args.Exe) { $out = $args.Exe } elseif (Test-Path $args.ExeAlt) { $out = $args.ExeAlt }
-        if ($out) { Copy-Item $out $Engine -Force; Write-Host ("  engine: " + $Engine) -ForegroundColor Green }
+        if ($out) { Copy-Item $out $EngineOut -Force; $script:Engine = $EngineOut; Write-Host ("  engine: " + $EngineOut) -ForegroundColor Green }
         Pause-Any
     }
 }

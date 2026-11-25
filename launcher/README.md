@@ -1,13 +1,25 @@
 # hyper_lab
 
-`..\hyper_lab.bat` is the only entry point. This folder holds its data.
+`..\hyper_lab.bat` is the only entry point. This folder holds the launcher and its data.
+
+## Files
 
 | file | what it is |
 | --- | --- |
-| `models.json` | the supported models and your settings for them. It seeds the lab's copy, which the lab edits afterwards. |
-| `hyper_lab.ps1` | the TUI itself |
+| `hyper_lab.ps1` | entry: paths, console setup, test switches, start |
+| `lab\theme.ps1` | palette, color helpers, text fit |
+| `lab\state.ps1` | shared state, toasts, number format, bars, sparkline |
+| `lab\frame.ps1` | terminal size, frame assembly, header, diff paint |
+| `lab\data.ps1` | catalog, hardware, build settings, server, discovery, heat |
+| `lab\live.ps1` | one `/metrics` poll per second |
+| `lab\tasks.ps1` | build and model start with streamed output |
+| `lab\boot.ps1` | boot show, any key skips |
+| `lab\input.ps1` | keys, confirm and input overlays, dispatch |
+| `lab\main.ps1` | startup state and the event loop |
+| `lab\screens\` | one file per screen: dashboard, models, editor, build, experts, logs, logview, update, picker, task |
+| `models.json` | the supported models and their settings. It seeds the lab's copy, which the lab edits afterwards. |
 
-Everything the lab writes at run time lives beside the source, not in it:
+Everything the lab writes at run time lives outside the source tree:
 
 ```
 <parent of the source>\hyper-lab\
@@ -15,39 +27,71 @@ Everything the lab writes at run time lives beside the source, not in it:
   run\       the run config written before a start
   packs\     tokenizer packs and expert profiles
   backup\    hyper-<timestamp>.exe rollback copies
-  build.json the build choice (arch, jobs, folder, vision)
+  build.json the build choice (arch, jobs, folder, pictures)
 ```
 
-Set `LAB_HOME` to move that folder somewhere else. The build itself stays in the source tree's
-`build\` folder, which git ignores.
+Set `LAB_HOME` to move that folder. The build itself stays in the source tree's `build\`
+folder, which git ignores.
 
-`models.json` is the list. Each entry carries the GGUF path, the mmproj path, context, KV, sampling,
-MTP and the engine flags. A model with no GGUF path shows `no file`.
+`models.json` is the list. Each entry carries the GGUF path, the mmproj path, context, KV,
+sampling, MTP and the engine flags. A model with no GGUF path shows `no file`.
 
 ## Screens
 
-The lab is one window with a tab bar across the top. `Tab` and `Shift+Tab` (or `[` and `]`) switch
-tabs; `F1`..`F6` jump straight to one. The selected tab is filled in the accent color.
+The lab is one framed window with a tab bar. It opens with a short boot show; any key skips it.
+`Tab` and `Shift+Tab`, `[` and `]`, or `F1`..`F6` switch tabs. `A` and `D` also switch tabs
+where the screen does not use them.
 
 | tab | what it does |
 | --- | --- |
-| Dashboard | engine, pictures and server state; the model list from the catalog |
-| Models | the catalog; `Enter` opens the editor for the selected model |
-| Build | CUDA arch presets and the exact cmake commands; `B` builds |
-| Experts | the expert heat map and the live read/decode rate |
-| Logs | one log per model, with scrolling |
+| Dashboard | engine, pictures and server state; live rates; the model list |
+| Models | the catalog; `Enter` opens the editor |
+| Build | hardware, CUDA presets, settings, the exact cmake commands; `B` builds |
+| Experts | the expert heat map and the live rate |
+| Logs | one log per model, with a scrolling viewer |
 | Update | rebuild from an `engine-*` source, or roll back a saved binary |
 
-Common keys: `up/down` move the selection, `Enter` acts on it, `Esc` goes back to the Dashboard,
-`Q` quits. The footer always shows the keys the current screen accepts.
+Common keys:
+
+| key | action |
+| --- | --- |
+| `W` / `S` | previous / next item (arrows work too) |
+| `A` / `D` | previous / next tab, where the screen does not use them |
+| `Enter` | confirm, open, run |
+| `Esc` | back one level, or Dashboard from a tab |
+| `F1`..`F6` | jump to a tab |
+| `Q` | quit; asks first if a server is running |
+
+Destructive acts ask `y/n`: remove a model, stop the server, delete a build folder, roll back
+an engine, or quit with a server running.
+
+Dashboard: `X` stops the server, `N` adds a model, `R` refreshes. Digits `1`..`9` start a model
+directly.
+
+Models: `N` new, `D` remove, `P` pick a GGUF. Editor: `Enter` edits a field, `P` picks a file,
+`V` toggles pictures, `R` runs, `C` copies, `Delete` removes.
+
+Build: `B` builds, `X` cleans the build folder, `1`..`6` sets a CUDA preset, `A` / `J` / `D`
+edits arch, jobs and folder, `V` toggles the picture encoder.
+
+Update: `Enter` builds the selected source; the current binary is saved to `backup\` first.
+`1`..`9` restores a backup after a `y/n` question.
+
+## Resource use
+
+The lab is a terminal program. It does not use CUDA, NVML or VRAM. Live numbers come from the
+server's `/metrics` over HTTP, at most once a second. Idle repaint is 12 frames per second and
+only changed rows are written. The frame rate stops at 24.
+
+## Build
 
 The lab builds with:
 
 ```
 cmake -S <root> -B <root>\build-hyper -G "Visual Studio 17 2022" -A x64 ^
-  -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DSTRATA_PORTABLE=OFF ^
-  -DCMAKE_CUDA_ARCHITECTURES=<arch>
-cmake --build <root>\build --config Release --target hyper --parallel <jobs>
+  -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON ^
+  -DSTRATA_PORTABLE=OFF -DCMAKE_CUDA_ARCHITECTURES=<arch>
+cmake --build <root>\build-hyper --config Release --target hyper --parallel <jobs>
 ```
 
 and then copies the result to `build\hyper.exe`. There is no portable build and no second build
@@ -57,6 +101,13 @@ Non-interactive checks:
 
 ```
 powershell -File launcher\hyper_lab.ps1 -SelfTest
+powershell -File launcher\hyper_lab.ps1 -HomeTest
 set LAB_MODEL=<a .gguf>
 powershell -File launcher\hyper_lab.ps1 -ConfigTest
 ```
+
+## Style rules
+
+- The files are pure ASCII and CRLF. PowerShell 5.1 reads them as ANSI without a BOM.
+- Box characters, blocks and sparklines are built from code points at run time.
+- No absolute paths in code. Paths come from `$PSScriptRoot` and `LAB_HOME`.

@@ -1,0 +1,242 @@
+# HyperStrata lab - long-running work with streamed output and Esc cancel.
+
+function Join-Args($a) {
+    $parts = @()
+    foreach ($x in $a) {
+        $s = "$x"
+        if ($s -match '[\s"]') { $s = '"' + ($s -replace '"', '\"') + '"' }
+        $parts += $s
+    }
+    return ($parts -join ' ')
+}
+
+function Clean-Line([string]$s) {
+    if ($null -eq $s) { return "" }
+    $x = [regex]::Replace($s, "$([char]27)\[[0-9;?]*[A-Za-z]", "")
+    $x = $x.Replace("`t", "    ")
+    return $x.TrimEnd()
+}
+
+function Read-TaskFile([string]$file, [string]$which) {
+    $t = $script:Task
+    if (-not $t -or -not $file -or -not (Test-Path $file)) { return @() }
+    $pos = 0
+    if ($which -eq "Out") { $pos = $t.OutPos } else { $pos = $t.ErrPos }
+    try {
+        $fs = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        if ($fs.Length -le $pos) { $fs.Close(); return @() }
+        [void]$fs.Seek($pos, [IO.SeekOrigin]::Begin)
+        $count = [int]($fs.Length - $pos)
+        $buf = New-Object byte[] $count
+        $n = $fs.Read($buf, 0, $count)
+        $fs.Close()
+    } catch { return @() }
+    $txt = [Text.Encoding]::UTF8.GetString($buf, 0, $n)
+    $last = $txt.LastIndexOf("`n")
+    if ($last -lt 0) { return @() }
+    $use = $txt.Substring(0, $last)
+    $used = [Text.Encoding]::UTF8.GetByteCount($txt.Substring(0, $last + 1))
+    if ($which -eq "Out") { $t.OutPos = $pos + $used } else { $t.ErrPos = $pos + $used }
+    $lines = $use -split "`r?`n"
+    return @($lines | ForEach-Object { Clean-Line $_ })
+}
+
+function Read-TaskOut {
+    $t = $script:Task
+    if (-not $t) { return }
+    $a = Read-TaskFile $t.OutFile "Out"
+    $b = Read-TaskFile $t.ErrFile "Err"
+    foreach ($line in (@($a) + @($b))) { $t.Lines += $line }
+    if ($t.Lines.Count -gt 400) { $t.Lines = @($t.Lines | Select-Object -Last 400) }
+}
+
+function Start-Stage {
+    $t = $script:Task
+    if (-not $t) { return }
+    if ($t.Index -ge $t.Stages.Count) { Finish-Task $true; return }
+    $s = $t.Stages[$t.Index]
+    $script:TaskSeq++
+    $tag = "$PID-$($script:TaskSeq)"
+    $t.OutFile = Join-Path $env:TEMP ("hyper-lab-$tag.out")
+    $t.ErrFile = Join-Path $env:TEMP ("hyper-lab-$tag.err")
+    $t.OutPos = 0
+    $t.ErrPos = 0
+    Remove-Item $t.OutFile, $t.ErrFile -ErrorAction SilentlyContinue
+    $argLine = Join-Args $s.Args
+    $t.StageStart = Get-Date
+    $t.Proc = $null
+    try {
+        $t.Proc = Start-Process -FilePath $s.File -ArgumentList $argLine -WorkingDirectory $s.Dir `
+            -RedirectStandardOutput $t.OutFile -RedirectStandardError $t.ErrFile `
+            -WindowStyle Hidden -PassThru
+    } catch {
+        $t.Lines += ("cannot start " + $s.File + ": " + $_.Exception.Message)
+        Finish-Task $false
+    }
+}
+
+function Start-Task([string]$title, [object[]]$stages, [scriptblock]$post) {
+    $script:Task = @{
+        Title = $title; Stages = @($stages); Index = 0; Lines = @(); Started = (Get-Date)
+        OutPos = 0; ErrPos = 0; OutFile = ""; ErrFile = ""; Proc = $null
+        Done = $false; Ok = $false; Cancelled = $false; Post = $post; PostDone = $false
+        StageStart = (Get-Date); LastRead = (Get-Date); LastHealth = [datetime]::MinValue
+    }
+    $script:Toast = $null
+    $script:Mode = "task"
+    Start-Stage
+}
+
+function Finish-Task([bool]$ok) {
+    $t = $script:Task
+    if (-not $t -or $t.Done) { return }
+    Read-TaskOut
+    $t.Done = $true
+    $t.Ok = $ok
+    if ($ok -and $t.Post -and -not $t.PostDone) {
+        $t.PostDone = $true
+        try { & $t.Post } catch { $t.Lines += ("post: " + $_.Exception.Message) }
+    }
+    if ($ok) {
+        $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
+        $script:ReadyAt = [datetime]::MinValue
+    }
+}
+
+function Kill-Task {
+    $t = $script:Task
+    if (-not $t -or $t.Done) { return }
+    if ($t.Proc -and -not $t.Proc.HasExited) {
+        & taskkill /PID $t.Proc.Id /T /F 2>$null | Out-Null
+    }
+    $t.Cancelled = $true
+    Finish-Task $false
+}
+
+function Update-Task {
+    $t = $script:Task
+    if (-not $t -or $t.Done) { return }
+    $now = Get-Date
+    if ($t.Proc) {
+        if ($t.Proc.HasExited) {
+            Read-TaskOut
+            $code = $t.Proc.ExitCode
+            $kind = "proc"
+            try { $kind = $t.Stages[$t.Index].Kind } catch { }
+            if ($kind -eq "server") {
+                Finish-Task $false
+            } elseif ($code -eq 0) {
+                $t.Index++
+                if ($t.Index -ge $t.Stages.Count) { Finish-Task $true } else { Start-Stage }
+            } else {
+                Finish-Task $false
+            }
+            return
+        }
+    }
+    if (($now - $t.LastRead).TotalMilliseconds -gt 200) {
+        $t.LastRead = $now
+        Read-TaskOut
+    }
+    $stage = $null
+    try { $stage = $t.Stages[$t.Index] } catch { }
+    if ($stage -and $stage.Kind -eq "server" -and ($now - $t.LastHealth).TotalSeconds -ge 1) {
+        $t.LastHealth = $now
+        try {
+            $h = Invoke-RestMethod -Uri ("http://127.0.0.1:" + $stage.Port + "/health") -TimeoutSec 1
+            if ($h) { Finish-Task $true }
+        } catch { }
+    }
+}
+
+function Launch-Task($m) {
+    if (-not (Test-Path $script:Engine)) { Toast "no engine yet: build it first"; $script:Tab = "Build"; return }
+    $problem = Get-ModelProblem $m
+    if ($problem) { Toast $problem; return }
+    $pack = Join-Path $Packs $m.family
+    if (-not (Test-Path $pack)) { New-Item -ItemType Directory -Path $pack -Force | Out-Null }
+    $tok = Join-Path $pack "tokenizer"
+    $profile = Join-Path $pack "expert-profile.txt"
+    if (-not (Test-Path $profile)) { New-Item -ItemType File -Path $profile -Force | Out-Null }
+    $cfgPath = Get-RunConfigPath $m
+    New-RunConfig $m $tok $profile $cfgPath
+    $stages = @()
+    if (-not (Test-Path (Join-Path $tok "vocab.json"))) {
+        $stages += @{ Kind = "proc"; Name = "tokenizer"; File = "python"; Dir = $Root
+                      Args = @("-u", (Join-Path $Root "tools\strata_tokenizer.py"), "--gguf", $m.gguf, "--out", $pack) }
+    }
+    $stages += @{ Kind = "server"; Name = "server"; File = "python"; Dir = $Root
+                  Args = @("-u", (Join-Path $Root "serve\server.py"), "--engine", "strata",
+                           "--config", $cfgPath, "--port", "$($m.port)", "--open")
+                  Port = [int]$m.port }
+    $title = "Starting " + $m.title
+    $mm = $m
+    $post = {
+        $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
+        Toast ("running: " + $mm.title)
+    }.GetNewClosure()
+    Start-Task $title $stages $post
+}
+
+function Request-Launch($m) {
+    $busy = Get-PortState $m.port
+    if ($busy) {
+        $mm = $m
+        $act = {
+            [void](Stop-Server $mm.port)
+            Start-Sleep -Seconds 2
+            Launch-Task $mm
+        }.GetNewClosure()
+        $script:Confirm = @{ Text = ("port " + $m.port + " is in use. stop it and start " + $m.title + "?"); Yes = $act }
+        return
+    }
+    Launch-Task $m
+}
+
+function Start-CmakeTask([string]$source, [string]$title) {
+    $specs = Get-SpecsCached
+    $b = Get-BuildCached
+    $blockers = @(Get-BuildBlockers $specs)
+    if ($blockers.Count -gt 0) { Toast $blockers[0]; return }
+    $ba = Get-BuildArgs $b
+    $lines = @("@echo off", "cd /d `"$Root`"", "set `"CL=`"")
+    $conf = @("cmake", "-S", $source, "-B", $ba.Dir, "-G", "Visual Studio 17 2022", "-A", "x64",
+              "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
+              "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF",
+              "-DCMAKE_CUDA_ARCHITECTURES=$($b.Arch)")
+    $lines += (Join-Args $conf)
+    $lines += "if errorlevel 1 exit /b 1"
+    $lines += (Join-Args @("cmake", "--build", $ba.Dir, "--config", "Release", "--target", "hyper", "--parallel", $b.Jobs))
+    $lines += "if errorlevel 1 exit /b 1"
+    if ($b.Vision -eq "1") {
+        $vdir = Join-Path $Root "build-vision"
+        $vconf = @("cmake", "-S", (Join-Path $Root "tools\vision"), "-B", $vdir, "-G", "Visual Studio 17 2022", "-A", "x64",
+                   "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_PORTABLE=OFF")
+        $ldir = Join-Path $Root "third_party\llama.cpp"
+        if (Test-Path $ldir) { $vconf += "-DLLAMA_DIR=$ldir" }
+        $lines += (Join-Args $vconf)
+        $lines += "if errorlevel 1 exit /b 1"
+        $lines += (Join-Args @("cmake", "--build", $vdir, "--config", "Release", "--parallel", $b.Jobs))
+        $lines += "if errorlevel 1 exit /b 1"
+    }
+    $lines += "exit /b 0"
+    $bat = Join-Path $env:TEMP ("hyper-lab-build-" + $PID + ".bat")
+    Set-Content -Path $bat -Value $lines -Encoding ASCII
+
+    $post = {
+        $src = $null
+        if (Test-Path $ba.Exe) { $src = $ba.Exe } elseif (Test-Path $ba.ExeAlt) { $src = $ba.ExeAlt }
+        if ($src) {
+            New-Item -ItemType Directory -Path (Split-Path -Parent $EngineOut) -Force | Out-Null
+            Copy-Item $src $EngineOut -Force
+            $script:Engine = $EngineOut
+            $script:Toast = @{ Text = ("engine: " + $EngineOut); At = (Get-Date) }
+        }
+        if ($b.Vision -eq "1") {
+            foreach ($c in @((Join-Path $Root "build-vision\bin\Release\strata-vision.exe"), (Join-Path $Root "build-vision\bin\strata-vision.exe"))) {
+                if (Test-Path $c) { Copy-Item $c $VisionExe -Force; $script:VisionExe = $VisionExe; break }
+            }
+        }
+    }.GetNewClosure()
+    Start-Task $title @(@{ Kind = "proc"; Name = "cmake"; File = "cmd.exe"; Args = @("/c", $bat); Dir = $Root }) $post
+}

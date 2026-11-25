@@ -1,0 +1,102 @@
+# HyperStrata lab - shared state.
+
+$script:Tabs     = @("Dashboard", "Models", "Build", "Experts", "Logs", "Update")
+$script:TabShort = @("Dash", "Models", "Build", "Expert", "Logs", "Update")
+$script:Tab      = "Dashboard"
+$script:Mode     = "tab"
+$script:Quit     = $false
+$script:Prev     = @()
+$script:PrevW    = 0
+$script:PrevH    = 0
+$script:Toast    = $null
+$script:Cat      = $null
+$script:Build    = $null
+$script:Specs    = $null
+$script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
+$script:Live     = $null
+$script:LiveAt   = [datetime]::MinValue
+$script:HistTok  = @()
+$script:HistGpu  = @()
+$script:ReadyAt  = [datetime]::MinValue
+$script:ReadyMap = @{}
+$script:LogsAt   = [datetime]::MinValue
+$script:LogFiles = @()
+$script:UpdAt    = [datetime]::MinValue
+$script:UpdSrc   = @()
+$script:UpdBak   = @()
+$script:HeatCache = @{ File = ""; At = [datetime]::MinValue; Data = $null }
+$script:CatalogForBoot = $null
+
+$script:DashSel   = 0
+$script:ModelSel  = 0
+$script:PickSel   = 0
+$script:LogSel    = 0
+$script:UpdSel    = 0
+$script:Field     = 0
+$script:EditIndex = -1
+$script:ExpL      = 0
+$script:ExpE      = 0
+$script:ExpPan    = 0
+$script:ExpPanL   = 0
+$script:ExpFam    = 0
+
+$script:Confirm = $null
+$script:Input   = $null
+$script:Picker  = $null
+$script:LogView = $null
+$script:Task    = $null
+$script:TaskSeq = 0
+
+$script:T0 = Get-Date
+
+function Toast([string]$text) { $script:Toast = @{ Text = $text; At = (Get-Date) } }
+function Toast-Fresh {
+    if (-not $script:Toast) { return $false }
+    return (((Get-Date) - $script:Toast.At).TotalSeconds -lt 8)
+}
+
+function Val($obj, [string]$path, $def) {
+    try {
+        $v = $obj
+        foreach ($p in $path.Split('.')) {
+            if ($null -eq $v) { return $def }
+            $v = $v.$p
+        }
+        if ($null -eq $v) { return $def }
+        return $v
+    } catch { return $def }
+}
+function Fmt($v, [int]$d) {
+    if ($null -eq $v -or "$v" -eq "") { return "-" }
+    try { return ([double]$v).ToString("F" + $d) } catch { return "-" }
+}
+function Bar([double]$frac, [int]$w) {
+    if ($frac -lt 0) { $frac = 0 }
+    if ($frac -gt 1) { $frac = 1 }
+    $n = [int][Math]::Round($frac * $w)
+    if ($n -gt $w) { $n = $w }
+    return ($script:Block * $n) + ("." * ($w - $n))
+}
+function Bar-Color([double]$frac) {
+    if ($frac -ge 0.85) { return $script:Bad }
+    if ($frac -ge 0.6) { return $script:Warn }
+    return $script:Ok
+}
+function Spark($vals, [int]$w) {
+    if ($w -lt 1) { return "" }
+    $src = @()
+    if ($vals) { $src = @($vals) }
+    if ($src.Count -gt $w) { $src = @($src | Select-Object -Last $w) }
+    $max = 1.0
+    foreach ($v in $src) { if ([double]$v -gt $max) { $max = [double]$v } }
+    $s = ""
+    foreach ($v in $src) {
+        $i = [int][Math]::Round(([double]$v / $max) * 7)
+        if ($i -lt 0) { $i = 0 }
+        if ($i -gt 7) { $i = 7 }
+        $s += $script:SparkChars[$i]
+    }
+    if ($s.Length -lt $w) { $s = ("." * ($w - $s.Length)) + $s }
+    if ($s.Length -gt $w) { $s = $s.Substring($s.Length - $w) }
+    return $s
+}

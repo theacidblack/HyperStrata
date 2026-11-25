@@ -401,6 +401,11 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
         }
     }
     if ($m.arch) { $cfg.arch = $m.arch }
+    # The record Qwen build ran the prompt through the chunked GDN MMA path; without
+    # this the prefill takes the slower generic kernel. Decode is unchanged.
+    if ($m.family -eq "qwen36" -or $m.family -eq "tiel36") {
+        $cfg.env = [ordered]@{ STRATA_GDN_MMA = "1" }
+    }
     if ($m.vision -and $m.mmproj -and (Test-Path $script:VisionExe)) {
         $cfg.vision = [ordered]@{
             exe     = $script:VisionExe

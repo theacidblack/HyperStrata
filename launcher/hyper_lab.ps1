@@ -103,14 +103,14 @@ function Merge-Catalog($defaults, $user) {
 }
 
 function Get-Catalog {
-    $defaults = Read-JsonArray $CatalogDefaults
     if (-not (Test-Path $UserCatalog)) {
+        $defaults = Read-JsonArray $CatalogDefaults
         $seed = [ordered]@{ models = @($defaults) }
         $seed | ConvertTo-Json -Depth 10 | Set-Content $UserCatalog -Encoding UTF8
         return $seed
     }
-    $user = Read-JsonArray $UserCatalog
-    return (Merge-Catalog $defaults $user)
+    # The lab's copy is authoritative once seeded: a model removed in the lab stays removed.
+    return [ordered]@{ models = @(Read-JsonArray $UserCatalog) }
 }
 function Save-Catalog($cat) {
     [ordered]@{ models = @($cat.models) } | ConvertTo-Json -Depth 10 | Set-Content $UserCatalog -Encoding UTF8

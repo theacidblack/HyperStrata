@@ -512,11 +512,13 @@ function Get-LiveLine {
     try {
         $mt = Invoke-RestMethod -Uri "http://127.0.0.1:8080/metrics" -TimeoutSec 1
         $lv = $mt.live
-        if ($lv.state -eq "reading") {
-            $line = "  reading   " + ("{0:N0}" -f [int]$lv.prompt_read) + " of " + ("{0:N0}" -f [int]$lv.prompt_total) + " fresh"
-            if ($lv.prefill_tok_s_mean) { $line += "   avg " + ("{0:N1}" -f [double]$lv.prefill_tok_s_mean) + " tok/s" }
-            if ($null -ne $lv.elapsed_s) { $line += "   " + [math]::Round([double]$lv.elapsed_s) + " s" }
-            return $line
+        $rate = $null
+        if ($lv.state -eq "reading") { $rate = $lv.prefill_tok_s_mean }
+        elseif ($lv.state -eq "generating") { $rate = $lv.tok_s }
+        if ($rate -and ($null -ne $lv.elapsed_s)) {
+            return ("  " + [math]::Round([double]$rate) + " tok/s, " + [math]::Round([double]$lv.elapsed_s) + " s")
+        }
+        return ("  " + $lv.state)
         }
         if ($lv.state -eq "generating") {
             $line = "  generating   " + ("{0:N1}" -f [double]$lv.tok_s) + " tok/s"

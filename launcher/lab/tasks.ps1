@@ -193,36 +193,62 @@ function Request-Launch($m) {
     Launch-Task $m
 }
 
+function Get-CmakeGenerator([string]$dir) {
+    $gen = "Visual Studio 17 2022"
+    $plat = "x64"
+    $cache = Join-Path $dir "CMakeCache.txt"
+    if (Test-Path $cache) {
+        foreach ($line in Get-Content $cache) {
+            if ($line -match '^CMAKE_GENERATOR:INTERNAL=(.+)$') { $gen = $Matches[1].Trim() }
+            elseif ($line -match '^CMAKE_GENERATOR_PLATFORM:INTERNAL=(.*)$') { $plat = $Matches[1].Trim() }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($plat)) { $plat = "x64" }
+    return @{ Generator = $gen; Platform = $plat }
+}
+
 function Start-CmakeTask([string]$source, [string]$title) {
     $specs = Get-SpecsCached
     $b = Get-BuildCached
     $blockers = @(Get-BuildBlockers $specs)
     if ($blockers.Count -gt 0) { Toast $blockers[0]; return }
     $ba = Get-BuildArgs $b
+    $eg = Get-CmakeGenerator $ba.Dir
     $lines = @("@echo off", "cd /d `"$Root`"", "set `"CL=`"")
-    $conf = @("cmake", "-S", $source, "-B", $ba.Dir, "-G", "Visual Studio 17 2022", "-A", "x64",
-              "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
-              "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF",
-              "-DCMAKE_CUDA_ARCHITECTURES=$($b.Arch)")
+    $conf = @("cmake", "-S", $source, "-B", $ba.Dir, "-G", $eg.Generator)
+    if ($eg.Generator -like "Visual Studio*") { $conf += @("-A", $eg.Platform) }
+    $conf += @("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
+               "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF",
+               "-DCMAKE_CUDA_ARCHITECTURES=$($b.Arch)")
     $lines += (Join-Args $conf)
     $lines += "if errorlevel 1 exit /b 1"
     $lines += (Join-Args @("cmake", "--build", $ba.Dir, "--config", "Release", "--target", "hyper", "--parallel", $b.Jobs))
     $lines += "if errorlevel 1 exit /b 1"
     if ($b.Vision -eq "1") {
         $vdir = Join-Path $Root "build-vision"
-        $vconf = @("cmake", "-S", (Join-Path $Root "tools\vision"), "-B", $vdir, "-G", "Visual Studio 17 2022", "-A", "x64",
-                   "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_PORTABLE=OFF")
-        $ldir = Join-Path $Root "third_party\llama.cpp"
-        if (Test-Path $ldir) { $vconf += "-DLLAMA_DIR=$ldir" }
+        $vg = Get-CmakeGenerator $vdir
+        $vconf = @("cmake", "-S", (Join-Path $Root "tools\vision"), "-B", $vdir, "-G", $vg.Generator)
+        if ($vg.Generator -like "Visual Studio*") { $vconf += @("-A", $vg.Platform) }
+        $vconf += @("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_PORTABLE=OFF")
+        $ldir = ""
+        foreach ($c in @((Join-Path $Root "third_party\llama.cpp"), (Join-Path $Root "build-hyper\_deps\strata_llamacpp-src"), (Join-Path $Root "build\_deps\strata_llamacpp-src"))) {
+            if (Test-Path (Join-Path $c "tools\mtmd")) { $ldir = $c; break }
+        }
+        if ($ldir) { $vconf += "-DLLAMA_DIR=$ldir" }
         $lines += (Join-Args $vconf)
-        $lines += "if errorlevel 1 exit /b 1"
+        $lines += "if errorlevel 1 goto novision"
         $lines += (Join-Args @("cmake", "--build", $vdir, "--config", "Release", "--parallel", $b.Jobs))
-        $lines += "if errorlevel 1 exit /b 1"
+        $lines += "if errorlevel 1 goto novision"
+        $lines += "goto endbuild"
+        $lines += ":novision"
+        $lines += "echo [WARN] the picture encoder did not build. The engine is still installed."
+        $lines += ":endbuild"
     }
     $lines += "exit /b 0"
     $bat = Join-Path $env:TEMP ("hyper-lab-build-" + $PID + ".bat")
     Set-Content -Path $bat -Value $lines -Encoding ASCII
 
+    $started = Get-Date
     $post = {
         $src = $null
         if (Test-Path $ba.Exe) { $src = $ba.Exe } elseif (Test-Path $ba.ExeAlt) { $src = $ba.ExeAlt }
@@ -234,7 +260,14 @@ function Start-CmakeTask([string]$source, [string]$title) {
         }
         if ($b.Vision -eq "1") {
             foreach ($c in @((Join-Path $Root "build-vision\bin\Release\strata-vision.exe"), (Join-Path $Root "build-vision\bin\strata-vision.exe"))) {
-                if (Test-Path $c) { Copy-Item $c $VisionExe -Force; $script:VisionExe = $VisionExe; break }
+                if (Test-Path $c) {
+                    $fresh = ((Get-Item $c).LastWriteTime -ge $started)
+                    if ($fresh -or -not (Test-Path $VisionExe)) {
+                        Copy-Item $c $VisionExe -Force
+                        $script:VisionExe = $VisionExe
+                    }
+                    break
+                }
             }
         }
     }.GetNewClosure()

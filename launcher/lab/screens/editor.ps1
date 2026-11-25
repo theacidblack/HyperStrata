@@ -148,7 +148,7 @@ function Handle-EditorKey($k) {
     if ($kc -eq "P") { Open-Picker $m "editor" 0; return }
     if ($kc -eq "V") { $m.vision = -not $m.vision; Save-Catalog $script:Cat; Reload-Catalog; return }
     if ($kc -eq "R") {
-        $script:Tab = "Dashboard"
+        $script:Tab = "Launchers"
         Request-Launch $m
         return
     }

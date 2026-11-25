@@ -233,7 +233,7 @@ function Handle-Key($k) {
         if ($kc -eq "D" -or $kn -eq "RightArrow") { Step-Tab 1; return }
         if ($kc -eq "S" -or $kn -eq "DownArrow" -or $kn -eq "Enter") { $script:Focus = "body"; return }
         if ($kn -eq "Escape") {
-            if ($script:Tab -ne "Launchers") { $script:Tab = "Dashboard"; $script:Focus = "tabs" }
+            if ($script:Tab -ne "Launchers") { $script:Tab = "Launchers"; $script:Focus = "tabs" }
         }
         return
     }
@@ -247,7 +247,7 @@ function Handle-Key($k) {
     if ($kn -eq "UpArrow" -or $kc -eq "W") { $script:Focus = "tabs"; return }
     if ($kn -eq "Escape") {
         $script:Focus = "tabs"
-        if ($script:Tab -ne "Launchers") { $script:Tab = "Dashboard" }
+        if ($script:Tab -ne "Launchers") { $script:Tab = "Launchers" }
         return
     }
 }

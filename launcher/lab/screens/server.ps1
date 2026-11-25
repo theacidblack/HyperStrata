@@ -80,7 +80,18 @@ function Screen-Server($lay) {
     } else {
         $end = $lines.Count - $script:ServerOff
         $start = [Math]::Max(0, $end - $room)
-        for ($i = $start; $i -lt $end; $i++) { [void]$body.Add("   " + (C $script:Log $lines[$i])) }
+        $avail = [Math]::Max(10, $lay.W - 6)
+        for ($i = $start; $i -lt $end; $i++) {
+            $ln = "$($lines[$i])"
+            $first = $true
+            while ($ln.Length -gt 0 -and $body.Count -lt $lay.Body) {
+                $take = [Math]::Min($avail, $ln.Length)
+                $piece = $ln.Substring(0, $take)
+                $ln = $ln.Substring($take)
+                if ($first) { [void]$body.Add("   " + (C $script:Log $piece)); $first = $false }
+                else { [void]$body.Add("     " + (C $script:Log $piece)) }
+            }
+        }
     }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
     $hint = (Hints @(@("w/s", "scroll"), @("home", "top"), @("end", "follow"), @("enter", "full log"), @("x", "stop")))

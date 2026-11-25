@@ -113,7 +113,7 @@ function Get-Screen($lay) {
     }
     if (-not $view.Hint) { $view.Hint = "" }
     if ($script:Mode -eq "tab" -and $script:Focus -eq "tabs") {
-        $view.Hint = (Hints @(@("a/d or left/right", "tab"), @("down", "open"), @("esc", "dashboard"), @("q", "quit")))
+        $view.Hint = (Hints @(@("a/d or left/right", "tab"), @("down", "open"), @("esc", "tabs"), @("q", "quit")))
     }
     if ($script:Confirm) {
         $view.Hint = " " + (C $script:Warn "?") + " " + (C $script:Text $script:Confirm.Text) + "  " + (C $script:Warn "[y/N]") + " "

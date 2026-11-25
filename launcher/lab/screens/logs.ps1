@@ -13,7 +13,7 @@ function Screen-Logs($lay) {
     $body = New-Object System.Collections.ArrayList
     [void]$body.Add("")
     if ($files.Count -eq 0) {
-        [void]$body.Add("  " + (C $script:Warn "No log yet.  Start a model from the Dashboard."))
+        [void]$body.Add("  " + (C $script:Warn "No log yet.  Start a launcher from the Launchers tab."))
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
         return @{ Body = @($body); Hint = (Hints @(@("esc", "back"))); Title = "Logs" }
     }

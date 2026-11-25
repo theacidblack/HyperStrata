@@ -167,7 +167,7 @@
       "family": "inkling2",
       "name": "Inkling-2-Mini-UD-Q4_K_M",
       "title": "Inkling 2 Mini UD-Q4_K_M",
-      "source": "unsloth/Inkling-2-Mini-GGUF",
+      "source": "unsloth/Inkling-2-Mini-GGUF (use the inkling2_loop conversion)",
       "arch": "",
       "gguf": "",
       "mmproj": "",

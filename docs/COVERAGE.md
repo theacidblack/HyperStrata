@@ -5,10 +5,8 @@ Status of this fork, on this rig, for the models it ships for. Written 2026-11-2
 ## One engine
 
 Qwen3.6 (qwen35moe), Flint (flint) and Inkling-2 (inkling2_loop) are served by **one** binary,
-`build-poly/Release/hyper.exe`. It is compiled from this tree with `STRATA_PORTABLE=OFF`, `GGML_NATIVE=ON`,
-no LTO, and `CMAKE_CUDA_ARCHITECTURES=86-real` on the reference machine. The file used to be called
-`strata-poly.exe`; the server accepts both names, and the engine's own log lines still say `strata-poly:`.
-A second build directory is not needed: every family switch lives in this binary.
+`build\hyper.exe` (built in `build-hyper\Release\`). It is compiled from this tree with `STRATA_PORTABLE=OFF`, `GGML_NATIVE=ON`,
+no LTO, and `CMAKE_CUDA_ARCHITECTURES=86-real` on the reference machine. A second build directory is not needed: every family switch lives in this binary.
 
 The owner's runs are recorded in [BENCH.md](BENCH.md). This file says what is supported and what has a number;
 that file holds the numbers as they arrive.
@@ -40,7 +38,7 @@ Pictures come from each model's mmproj file: `mmproj-Q8_0` for Qwen and Cyber-Ti
 Flint has no mmproj file here.
 
 `--kv q4_0` is allowed for `qwen35moe`, `clover_moe`, `flint` and `inkling2_loop` only
-(`src/poly/engine.cpp:1670-1674`). Anything else runs, but not inside the 8 GB budget.
+(`src/hyper/engine.cpp:1670-1674`). Anything else runs, but not inside the 8 GB budget.
 
 ## What this fork has measured here
 
@@ -97,8 +95,7 @@ A build with no flags targets sm_120 only. A user on a 20, 30 or 40 series must 
 stops at start with "this engine has no code for <GPU>" (`src/program/generate.cpp:5394-5398`).
 
 CPU: release floor is AVX2 + FMA + F16C (`src/kernels/cpu/expert_layout.cpp:110-142`); AVX-512 and AVX-VNNI are
-used when present. Apple Silicon uses the Metal build in `metal/`; Flint and Inkling are not in its family list,
-and q4_0 KV on Metal is unchecked.
+used when present. Apple Silicon is not covered: this engine builds CUDA only.
 
 ## Pending owner tests
 

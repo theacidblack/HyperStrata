@@ -1,6 +1,6 @@
 # Build the engine
 
-The engine is a single program called `strata-poly`, and you compile it yourself. Here are the
+The engine is a single program called `hyper`, and you compile it yourself. Here are the
 commands for Windows and Linux, and the one setting you can't skip: the graphics card architecture.
 
 ## 1. Check your PC
@@ -42,16 +42,16 @@ The build makes code for the cards you name. A build for one card does not run o
    ```
 3. Configure the build. Change `86` to your value from step 2:
    ```bat
-   cmake -S . -B build -G "Visual Studio 17 2022" -A x64 ^
+   cmake -S . -B build-hyper -G "Visual Studio 17 2022" -A x64 ^
          -DCMAKE_BUILD_TYPE=Release ^
          -DSTRATA_ENABLE_CUDA=ON ^
          -DCMAKE_CUDA_ARCHITECTURES=86
    ```
 4. Build the engine:
    ```bat
-   cmake --build build --config Release --target strata-poly -j 6
+   cmake --build build-hyper --config Release --target hyper -j 6
    ```
-5. The program is `build\Release\strata-poly.exe`.
+5. The program is `build-hyper\Release\hyper.exe`. Copy it to `build\hyper.exe`; that is the path the lab and the server use.
 
 The first configure downloads a pinned copy of the low-level tensor library. It needs network access one time.
 
@@ -59,43 +59,32 @@ The first configure downloads a pinned copy of the low-level tensor library. It 
 
 1. Configure the build. Change `86` to your value from step 2:
    ```sh
-   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+   cmake -S . -B build-hyper -DCMAKE_BUILD_TYPE=Release \
          -DSTRATA_ENABLE_CUDA=ON \
          -DCMAKE_CUDA_ARCHITECTURES=86
    ```
 2. Build the engine:
    ```sh
-   cmake --build build --target strata-poly -j"$(nproc)"
+   cmake --build build-hyper --target hyper -j"$(nproc)"
    ```
-3. The program is `build/strata-poly`.
+3. The program is `build-hyper/hyper`. Copy it to `build/hyper`.
 
-## 5. Make a build for other PCs
+## 5. Never build portable
 
-Add this option when you configure:
+`STRATA_PORTABLE=ON` is not used by this fork. Builds are native, for this PC. Other cards are
+covered by the `CMAKE_CUDA_ARCHITECTURES` list, never by a portable build.
 
-```sh
--DSTRATA_PORTABLE=ON
-```
+## 6. Use the lab instead
 
-This sets the CPU code to the AVX2 baseline and links the Visual C++ runtime into the program.
-Use it when you share the program with another person. Do not use it for your own PC.
-
-## 6. Use the installer instead
-
-`setup.py` can configure, build and install a model in one step:
-
-```bat
-python setup.py --family qwen36 --model UD-Q4_K_M --build --no-start
-```
-
-It downloads the model file too. Use the manual steps above when you already have a GGUF file.
+`hyper_lab.bat` is the only entry point. It detects the card, writes these commands, builds, and
+then starts a model. Use the manual steps above only when you build without the lab.
 
 ## 7. Check the build
 
 1. Run the program with no arguments. It prints its usage and option list.
 2. Load a model with a small context:
    ```bat
-   build\Release\strata-poly.exe --model "path\to\model.gguf" --max-context 4096 --serve
+   build\hyper.exe --model "path\to\model.gguf" --max-context 4096 --serve
    ```
 3. The last lines must say `loaded in ...` and `ready for requests`.
 4. Stop the program with Ctrl+C.
@@ -103,7 +92,7 @@ It downloads the model file too. Use the manual steps above when you already hav
 ## 8. If the build fails
 
 - **`C1004` or a strange library error:** the `CL` variable is set. Clear it and configure again.
-- **`LNK1136` or a broken object file:** delete the `build` folder and configure again.
+- **`LNK1136` or a broken object file:** delete the `build-hyper` folder and configure again.
 - **`no kernel image is available` at run time:** the build has no code for your card.
   Repeat step 2 with the correct value.
 - **The program crashes on a long prompt on an RTX 50 card:** use CUDA 13.0 or newer.

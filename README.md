@@ -38,7 +38,7 @@ Logs, run configs, tokenizer packs and engine backups go to a folder beside the 
 `hyper-lab\` (override with `LAB_HOME`); the source tree holds only `models.json` and the ignored
 `build\` folder.
 
-Linux builds use `setup.sh`; the lab is Windows PowerShell for now.
+The lab is Windows PowerShell. On Linux, build with the cmake commands in [docs/BUILD.md](docs/BUILD.md).
 
 ## Tested models
 

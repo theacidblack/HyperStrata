@@ -9,7 +9,7 @@ function Screen-Picker($lay) {
     [void]$body.Add("  " + (Mute ("Found " + $list.Count + " model files.  Enter picks one.  M types a path.")))
     [void]$body.Add("")
     $tw = [Math]::Max(14, $lay.Inner - 26)
-    [void]$body.Add("  " + (Mute ("    " + "FILE".PadRight($tw) + "  " + "SIZE".PadLeft(7) + "  FAMILY")))
+    [void]$body.Add("    " + (Mute ("FILE".PadRight($tw) + "  " + "SIZE".PadLeft(7) + "  FAMILY")))
     $i = 0
     foreach ($x in $list) {
         if ($body.Count -ge ($lay.Body - 1)) { break }

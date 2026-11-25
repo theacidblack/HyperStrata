@@ -223,7 +223,7 @@ function Screen-Setup($lay) {
     }
     [void]$body.Add("")
     $nw = [Math]::Max(10, $lay.Inner - 34)
-    [void]$body.Add("  " + (Mute ("    " + "LAUNCHER".PadRight($nw) + "  " + "FILE")))
+    [void]$body.Add("    " + (Mute ("LAUNCHER".PadRight($nw) + "  " + "FILE")))
     $i = 0
     foreach ($m in @($script:Cat.models)) {
         if ($body.Count -ge ($lay.Body - 3)) { break }

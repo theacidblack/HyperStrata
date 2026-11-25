@@ -12,10 +12,13 @@ function Screen-Models($lay) {
     [void]$body.Add("  " + (Mute "Pick a model, then Enter to edit it.  N adds a new one."))
     [void]$body.Add("")
     $nw = [Math]::Max(10, $lay.Inner - 30)
-    [void]$body.Add("  " + (Mute ("    " + "NAME".PadRight($nw) + "  " + "FAMILY".PadRight(9) + "  FILE")))
-    $i = 0
-    foreach ($m in $all) {
-        if ($body.Count -ge ($lay.Body - 2)) { break }
+    [void]$body.Add("    " + (Mute ("NAME".PadRight($nw) + "  " + "FAMILY".PadRight(9) + "  FILE")))
+    $room = [Math]::Max(1, ($lay.Body - 2) - $body.Count)
+    $first = 0
+    if ($script:ModelSel -ge $room) { $first = $script:ModelSel - $room + 1 }
+    $i = $first
+    while ($i -lt $all.Count -and $body.Count -lt ($lay.Body - 2)) {
+        $m = $all[$i]
         $ok = [bool]$ready["$($m.id)"]
         $title = "$($m.title)"
         if ($title.Length -gt $nw) { $title = $title.Substring(0, [Math]::Max(1, $nw - 3)) + "..." }
@@ -27,7 +30,7 @@ function Screen-Models($lay) {
         } else {
             $col = $script:Warn
             if ($ok) { $col = $script:Ok }
-            [void]$body.Add("    " + (C $script:Text $title.PadRight($nw)) + "  " + (C $script:Accent2 "$($m.family)".PadRight(9)) + "  " + (C $col $file))
+            [void]$body.Add("    " + (C $script:Text $title.PadRight($nw)) + "  " + (C $script:Muted "$($m.family)".PadRight(9)) + "  " + (C $col $file))
         }
         $i++
     }

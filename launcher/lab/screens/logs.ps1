@@ -22,7 +22,7 @@ function Screen-Logs($lay) {
     $nw = [Math]::Max(16, $lay.Inner - 32)
     [void]$body.Add("  " + (Mute "The engine and server write one log per model."))
     [void]$body.Add("")
-    [void]$body.Add("  " + (Mute ("    " + "FILE".PadRight($nw) + "  " + "SIZE".PadLeft(8) + "  MODIFIED")))
+    [void]$body.Add("    " + (Mute ("FILE".PadRight($nw) + "  " + "SIZE".PadLeft(8) + "  MODIFIED")))
     $i = 0
     foreach ($f in $files) {
         if ($body.Count -ge ($lay.Body - 1)) { break }

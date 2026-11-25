@@ -115,7 +115,9 @@ function Build-Lines($lay, $view) {
         $status = "  " + (C $script:Muted "! ") + (C $script:Text $t)
     }
     [void]$lines.Add((Fit $status $lay.W))
-    [void]$lines.Add((Fit $view.Hint $lay.W))
+    $hint = @(Split-Hint $view.Hint $lay.W)
+    [void]$lines.Add((Fit $hint[0] $lay.W))
+    if ($hint.Count -gt 1) { [void]$lines.Add((Fit $hint[1] $lay.W)) }
     while ($lines.Count -lt $lay.H) { [void]$lines.Add((" " * $lay.W)) }
     if ($lines.Count -gt $lay.H) { $lines.RemoveRange($lay.H, $lines.Count - $lay.H) }
     return @($lines)

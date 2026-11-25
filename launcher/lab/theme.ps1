@@ -68,6 +68,26 @@ function Hints($pairs) {
     return $s
 }
 
+# Wrap one styled hint line into at most two, at a space, without breaking an
+# escape sequence. The caller fits and pads each line to the window width.
+function Split-Hint([string]$s, [int]$w) {
+    if (-not $s) { return @("") }
+    if ((Vis $s).Length -le $w) { return @($s) }
+    $i = 0; $count = 0; $last = -1
+    while ($i -lt $s.Length -and $count -lt $w) {
+        if ($s[$i] -eq $script:E) {
+            $j = $i
+            while ($j -lt $s.Length -and $s[$j] -ne "m") { $j++ }
+            $i = [Math]::Min($j + 1, $s.Length)
+            continue
+        }
+        if ($s[$i] -eq " ") { $last = $i }
+        $i++; $count++
+    }
+    if ($last -lt 1) { return @($s) }
+    return @($s.Substring(0, $last), ("  " + $s.Substring($last + 1)))
+}
+
 # Paint the canvas behind one finished line: every reset re-arms the background
 # so fits, truncations and trailing cells all sit on the same field.
 function OnCanvas([string]$line) {

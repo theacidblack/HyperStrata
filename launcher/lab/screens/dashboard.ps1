@@ -93,11 +93,14 @@ function Screen-Dashboard($lay) {
             [void]$right.Add("   " + (Mute "idle   no server"))
             [void]$right.Add("   " + (Mute "start a model with enter"))
         }
-        [void]$right.Add("")
-        [void]$right.Add("  " + (CB $script:Text "LAB"))
-        $short = Trunc-Path $LabHome ($rw - 8)
-        [void]$right.Add("   " + (Mute "data  ") + (C $script:Muted $short))
-        [void]$right.Add("   " + (Mute "port  ") + (C $script:Muted "8080"))
+        $labBlock = @(
+            ("  " + (CB $script:Text "LAB")),
+            ("   " + (Mute "data  ") + (C $script:Muted (Trunc-Path $LabHome ($rw - 8)))),
+            ("   " + (Mute "port  ") + (C $script:Muted "8080"))
+        )
+        $padR = $lay.Body - $right.Count - $labBlock.Count
+        if ($padR -gt 0) { for ($j = 0; $j -lt $padR; $j++) { [void]$right.Add("") } }
+        foreach ($bl in $labBlock) { [void]$right.Add($bl) }
 
         $runLines = @($script:RunTail.Lines)
         $siRun = Get-ServerInfoCached
@@ -106,6 +109,9 @@ function Screen-Dashboard($lay) {
         [void]$left.Add("")
         [void]$left.Add("  " + (CB $script:Text $runTitle))
         if ($runLines.Count -eq 0) {
+            $free = $lay.Body - $left.Count - 2
+            $pad = [Math]::Max(0, [int]($free / 2))
+            for ($j = 0; $j -lt $pad; $j++) { [void]$left.Add("") }
             [void]$left.Add("   " + (Mute "no run output yet"))
             [void]$left.Add("   " + (Mute "start a model with Enter and the engine feed appears here"))
         } else {
@@ -122,7 +128,7 @@ function Screen-Dashboard($lay) {
             [void]$left.Add($dr)
             [void]$left.Add("")
             $room = $lay.Body - $left.Count - 1
-            if ($room -gt 12) { $room = 12 }
+            if ($room -lt 3) { $room = 3 }
             if ($room -gt 0) {
                 $start = [Math]::Max(0, $runLines.Count - $room)
                 for ($j = $start; $j -lt $runLines.Count; $j++) { [void]$left.Add("   " + (C $script:Log $runLines[$j])) }

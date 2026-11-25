@@ -412,6 +412,10 @@ function Show-ModelForm($cat, $index) {
             @("19", "port", $m.port)
         )
         foreach ($r in $rows) {
+            if ($r[0] -eq "1") { Write-Host ""; Write-Host "  model" -ForegroundColor DarkCyan }
+            if ($r[0] -eq "4") { Write-Host ""; Write-Host "  context and memory" -ForegroundColor DarkCyan }
+            if ($r[0] -eq "11") { Write-Host ""; Write-Host "  sampling" -ForegroundColor DarkCyan }
+            if ($r[0] -eq "16") { Write-Host ""; Write-Host "  advanced" -ForegroundColor DarkCyan }
             Write-Host ("  " + $r[0].PadLeft(2) + "  " + $r[1].PadRight(28) + " " + $r[2]) -ForegroundColor Gray
         }
         Write-Host ""
@@ -431,7 +435,14 @@ function Show-ModelForm($cat, $index) {
                 7  { $m.window = Ask "window" $m.window }
                 8  { $m.tail_skip = Ask "tail skip" $m.tail_skip }
                 9  { $m.swaps = Ask "expert swaps" $m.swaps }
-                10 { $m.kv = Ask "KV cache: q4_0, q8_0 or f16" $m.kv }
+                10 {
+                    $m.kv = Ask "KV cache: q4_0, q8_0 or fp16" $m.kv
+                    if ($m.kv -eq "f16") { $m.kv = "fp16" }
+                    if ($m.family -eq "inkling2" -and $m.kv -ne "q4_0") {
+                        Write-Host "  Inkling 2's attention caches are q4_0 only; kept q4_0." -ForegroundColor Red
+                        $m.kv = "q4_0"; Pause-Any
+                    }
+                }
                 11 { $m.temp = Ask "temperature" $m.temp }
                 12 { $m.top_p = Ask "top_p" $m.top_p }
                 13 { $m.top_k = Ask "top_k" $m.top_k }
@@ -500,15 +511,21 @@ function Get-HeatColor($v) {
 function Get-LiveLine {
     try {
         $mt = Invoke-RestMethod -Uri "http://127.0.0.1:8080/metrics" -TimeoutSec 1
-        $line = "  " + $mt.live.state
-        if ($mt.live.tok_s) { $line += "   decode " + $mt.live.tok_s + " tok/s (avg " + $mt.live.tok_s_mean + ")" }
-        if ($mt.live.prefill_tok_s_mean) { $line += "   prefill " + $mt.live.prefill_tok_s_mean + " tok/s" }
-        if ($mt.live.prompt_read) { $line += "   read " + $mt.live.prompt_read + "/" + $mt.live.prompt_total }
-        if ($mt.engine -and $mt.engine.context) { $line += "   ctx " + $mt.engine.context }
-        if ($mt.requests -and @($mt.requests).Count -gt 0) {
-            $r0 = @($mt.requests)[0]
-            if ($null -ne $r0.hit_rate) { $line += "   cache " + [math]::Round(100 * $r0.hit_rate, 1) + "%" }
+        $lv = $mt.live
+        if ($lv.state -eq "reading") {
+            $line = "  reading   " + ("{0:N0}" -f [int]$lv.prompt_read) + " of " + ("{0:N0}" -f [int]$lv.prompt_total) + " fresh"
+            if ($lv.prefill_tok_s_mean) { $line += "   avg " + ("{0:N1}" -f [double]$lv.prefill_tok_s_mean) + " tok/s" }
+            if ($null -ne $lv.elapsed_s) { $line += "   " + [math]::Round([double]$lv.elapsed_s) + " s" }
+            return $line
         }
+        if ($lv.state -eq "generating") {
+            $line = "  generating   " + ("{0:N1}" -f [double]$lv.tok_s) + " tok/s"
+            if ($null -ne $lv.elapsed_s) { $line += ", " + [math]::Round([double]$lv.elapsed_s) + " s" }
+            if ($lv.prompt_tokens) { $line += "   ctx " + ("{0:N0}" -f [int]$lv.prompt_tokens) }
+            return $line
+        }
+        $line = "  " + $lv.state
+        if ($mt.engine -and $mt.engine.context) { $line += "   ctx " + ("{0:N0}" -f [int]$mt.engine.context) }
         return $line
     } catch { return "  no server on 8080" }
 }

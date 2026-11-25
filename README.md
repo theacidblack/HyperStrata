@@ -92,12 +92,12 @@ This allows models larger than available VRAM to run without loading all weights
 
 ## Benchmarks
 
-<p><sub><em>Reported engine-log measurements · RTX 3070 Ti Laptop · 8 GB VRAM · 32 GB DDR5 · Windows · CUDA 13.3 · 131,072-token context</em></sub></p>
+<p><sub><em>Reported engine-log measurements - RTX 3070 Ti Laptop - 8 GB VRAM - 32 GB DDR5 - Windows - CUDA 13.3 - 131,072-token context</em></sub></p>
 
 | Model | Decode | Prompt processing |
 |---|---:|---:|
-| Qwen3.6-35B-A3B | 98–102 t/s | 1,519–1,769 t/s |
-| Flint 40B-A2.5B | 56–63 t/s | 1,075 t/s |
+| Qwen3.6-35B-A3B | 98-102 t/s | 1,519-1,769 t/s |
+| Flint 40B-A2.5B | 56-63 t/s | 1,075 t/s |
 
 Qwen3.6 typically reaches around 100 t/s decode, with reported long-session throughput around 80 t/s.
 
@@ -157,8 +157,16 @@ For manual setup and platform-specific instructions, see [docs/BUILD.md](docs/BU
 
 ## Credits
 
-HyperStrata is based on [PolyStrata](https://github.com/VecSzn/PolyStrata), which builds on [Strata](https://github.com/Niko1221/Strata) by [Niko1221](https://github.com/Niko1221).
+HyperStrata is a fork of [PolyStrata](https://github.com/VecSzn/PolyStrata), which builds on
+[Strata](https://github.com/Niko1221/Strata) by [Niko1221](https://github.com/Niko1221). Those projects
+provide the inference engine, the server and the model support.
 
-The upstream projects provide the inference engine, server, and model support. HyperStrata adds Q4_0 KV-cache support and accompanying documentation.
+It also builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) and [ggml](https://github.com/ggml-org/ggml)
+by the ggml authors, both under the MIT licence. The build fetches a pinned llama.cpp commit and compiles its
+CUDA kernels; the copied block layouts and codebook grids for the K-quant and Q4_0 formats live in
+`third_party/ggml/`, and the MMQ scheduler our prefill path derives from is llama.cpp's. Those two projects are
+the reason this engine runs at all on a card this small.
 
-See [LICENSE](LICENSE) for licensing terms.
+Model files are not distributed with this project. Their licences come from their publishers.
+
+See [LICENSE](LICENSE) and [NOTICE](NOTICE) for licensing terms and the full list of third-party components.

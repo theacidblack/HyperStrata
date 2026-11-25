@@ -1,0 +1,41 @@
+HyperStrata third-party notices
+
+HyperStrata is MIT licensed; see LICENSE. It contains or builds against the
+components below. Each remains under its own licence, and each licence text
+ships with the component.
+
+1. Strata
+   Copyright (c) 2026 Niko1221 and the Strata contributors
+   MIT licence
+   https://github.com/Niko1221/Strata
+   Upstream engine and server this project descends from.
+
+2. PolyStrata
+   Copyright (c) 2026 VecSzn and the PolyStrata contributors
+   MIT licence
+   https://github.com/VecSzn/PolyStrata
+   Direct parent of this fork.
+
+3. llama.cpp
+   Copyright (c) 2023-2026 The ggml authors
+   MIT licence
+   https://github.com/ggml-org/llama.cpp
+   The build fetches a pinned commit at configure time (build-hyper\_deps\
+   strata_llamacpp-src) and compiles its CUDA kernels into the engine. The
+   pinned commit is set in CMakeLists.txt. The MMQ prompt kernel scheduler used
+   by this project is derived from llama.cpp's.
+
+4. ggml
+   Copyright (c) 2023-2026 The ggml authors
+   MIT licence, full text in third_party\ggml\LICENSE
+   https://github.com/ggml-org/ggml
+   third_party\ggml\ggml-common.h carries the block layouts and codebook grids
+   for the K-quant and Q4_0 formats; third_party\ggml\VERSION.txt records the
+   version it was taken from.
+
+Model files are not part of this project and are not distributed with it.
+Their licences come from their publishers; the engine only reads files the
+user supplies.
+
+If a component above is redistributed with this project, its licence text must
+travel with it.

@@ -46,6 +46,13 @@ function Border-Line([int]$w, [string]$left, [string]$right, [string]$fill, [int
 }
 
 function Get-StatusPill {
+    $t = $script:Task
+    if ($t -and -not $t.Done) {
+        $el = [Math]::Round(((Get-Date) - $t.Started).TotalSeconds)
+        $title = "$($t.Title)"
+        if ($title.Length -gt 22) { $title = $title.Substring(0, 21) + "~" }
+        return (BG "120;86;20" " WORKING " "255;242;205") + (C $script:Muted (" " + $title + "  " + $el + " s"))
+    }
     $info = Get-ServerInfoCached
     if ($info.Running) {
         $el = ((Get-Date) - $script:T0).TotalSeconds
@@ -57,13 +64,6 @@ function Get-StatusPill {
         if ([string]::IsNullOrWhiteSpace($m)) { $m = "loading" }
         if ($m.Length -gt 26) { $m = $m.Substring(0, 25) + "~" }
         return (BG $bg " RUNNING " "235;255;240") + (C $script:Muted (" " + $m + " :" + $info.Port))
-    }
-    $t = $script:Task
-    if ($t -and -not $t.Done) {
-        $el = [Math]::Round(((Get-Date) - $t.Started).TotalSeconds)
-        $title = "$($t.Title)"
-        if ($title.Length -gt 22) { $title = $title.Substring(0, 21) + "~" }
-        return (BG "120;86;20" " WORKING " "255;242;205") + (C $script:Muted (" " + $title + "  " + $el + " s"))
     }
     return (BG "39;39;42" " STANDBY " "161;161;170")
 }

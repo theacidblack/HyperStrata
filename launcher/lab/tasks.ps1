@@ -121,6 +121,8 @@ function Start-Task([string]$title, [object[]]$stages, [scriptblock]$post, [stri
     $script:TaskFollow = $true
     $script:Toast = $null
     $script:Mode = "task"
+    $script:RunTail = @{ File = ""; Len = [long]0; Rest = ""; Lines = @() }
+    $script:RunTailAt = [datetime]::MinValue
     Start-Stage
 }
 

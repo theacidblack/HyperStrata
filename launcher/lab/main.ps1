@@ -24,6 +24,7 @@ function Show-App {
     while (-not $script:Quit) {
         Update-Live
         Update-Task
+        Update-RunTail
         $lay = Get-Layout
         $script:Lay = $lay
         $view = Get-Screen $lay

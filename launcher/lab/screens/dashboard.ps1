@@ -100,6 +100,36 @@ function Screen-Dashboard($lay) {
         [void]$right.Add("   " + (Mute "data  ") + (C $script:Muted $short))
         [void]$right.Add("   " + (Mute "port  ") + (C $script:Muted "8080"))
 
+        $runLines = @($script:RunTail.Lines)
+        $siRun = Get-ServerInfoCached
+        $runTitle = "RUN"
+        if (-not $siRun.Running -and $runLines.Count -gt 0) { $runTitle = "LAST RUN" }
+        [void]$left.Add("")
+        [void]$left.Add("  " + (CB $script:Accent $runTitle))
+        if ($runLines.Count -eq 0) {
+            [void]$left.Add("   " + (Mute "no run output yet"))
+            [void]$left.Add("   " + (Mute "start a model with Enter and the engine feed appears here"))
+        } else {
+            $rs = Get-RunState $runLines
+            $pcol = Get-PhaseColor $rs.Phase
+            $head = "   " + (Mute "phase   ") + (C $pcol $rs.Phase)
+            if ($rs.Rate) { $head += "   " + (C $script:Text ($rs.Rate + " tok/s")) }
+            [void]$left.Add($head)
+            $pf = "   " + (Mute "prefill ") + (C $script:Text $(if ($rs.Prefill) { $rs.Prefill } else { "-" }))
+            if ($rs.Tokens) { $pf += "   " + (Mute "tokens ") + (C $script:Text $rs.Tokens) }
+            [void]$left.Add($pf)
+            $dr = "   " + (Mute "drafts  ") + (C $script:Text $(if ($rs.Drafts) { $rs.Drafts } else { "-" }))
+            if ($rs.Cache) { $dr += "   " + (Mute "cache ") + (C $script:Text $rs.Cache) }
+            [void]$left.Add($dr)
+            [void]$left.Add("")
+            $room = $lay.Body - $left.Count - 1
+            if ($room -gt 12) { $room = 12 }
+            if ($room -gt 0) {
+                $start = [Math]::Max(0, $runLines.Count - $room)
+                for ($j = $start; $j -lt $runLines.Count; $j++) { [void]$left.Add("   " + (C $script:Log $runLines[$j])) }
+            }
+        }
+
         for ($i = 0; $i -lt $lay.Body; $i++) {
             $l = ""
             if ($i -lt $left.Count) { $l = $left[$i] }
@@ -130,6 +160,16 @@ function Screen-Dashboard($lay) {
             [void]$body.Add("  " + (C $script:Muted "GPU     ") + (C (Bar-Color $gf) (Bar $gf 10)) + " " + (C $script:Text ((Fmt $gu 0) + "%")))
         } else {
             [void]$body.Add("  " + (C $script:Muted "LIVE    ") + (Mute "idle   no server"))
+        }
+        $runLines = @($script:RunTail.Lines)
+        if ($runLines.Count -gt 0) {
+            $rs = Get-RunState $runLines
+            $pcol = Get-PhaseColor $rs.Phase
+            $sum = "$($rs.Phase)"
+            if ($rs.Prefill) { $sum += "   " + $rs.Prefill + " prefill" }
+            if ($rs.Rate) { $sum += "   " + $rs.Rate + " tok/s" }
+            [void]$body.Add("  " + (CB $script:Accent "RUN") + "  " + (C $pcol $sum))
+            if ($body.Count -lt ($lay.Body - 1)) { [void]$body.Add("   " + (C $script:Log $rs.Last)) }
         }
         [void]$body.Add("")
         [void]$body.Add("  " + (CB $script:Accent "MODELS") + (Mute ("   " + $readyCount + " of " + $all.Count + " files ready")))

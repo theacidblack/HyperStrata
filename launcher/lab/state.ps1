@@ -53,6 +53,8 @@ $script:TaskOff = 0
 $script:TaskFollow = $true
 $script:Setup = $null
 $script:FirstRun = $false
+$script:RunTail = @{ File = ""; Len = [long]0; Rest = ""; Lines = @() }
+$script:RunTailAt = [datetime]::MinValue
 $script:MigratePlan = $null
 $script:MigrateReport = ""
 $script:MigrateNotes = @()

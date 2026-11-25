@@ -459,13 +459,13 @@ function Get-HeatEmptyView($lay, $fam, $title, $d, $file) {
     $hint = (Hints @(@("f", "family"), @("r", "reload"), @("esc", "back")))
     $vin = "Experts"
     if ($fam) { $vin = "Experts - " + $fam }
-    return @{ Body = @($body); Hint = $hint; Title = $vin; Heat = @{ Layers = 0; Experts = 0; Empty = $true } }
+    return @{ Body = @($body); Hint = $hint; Title = "Heat Map"; Heat = @{ Layers = 0; Experts = 0; Empty = $true } }
 }
 
 function Screen-Experts($lay) {
     $fams = @(Get-HeatFams)
     if ($fams.Count -eq 0) {
-        return (Get-HeatEmptyView $lay "" "Experts" $null "")
+        return (Get-HeatEmptyView $lay "" "Heat Map" $null "")
     }
     if ($script:ExpFam -ge $fams.Count) { $script:ExpFam = 0 }
     if ($script:ExpFam -lt 0) { $script:ExpFam = 0 }
@@ -484,7 +484,7 @@ function Screen-Experts($lay) {
     $key = "$($d.Key)|$($lay.W)|$($lay.H)|$($lay.Body)|$($lay.Inner)|$($script:Ansi)|$fam"
     $sel = "$($script:ExpL)|$($script:ExpE)"
     $hint = (Get-HeatHint)
-    $titleText = "Experts - " + $fam
+    $titleText = "Heat Map"
 
     if ($script:HeatImg.Key -eq $key -and $script:HeatImg.Sel -eq $sel -and $script:HeatImg.Out) {
         return @{ Body = $script:HeatImg.Out; Hint = $hint; Title = $titleText; Heat = $script:HeatImg.Meta }

@@ -1,6 +1,12 @@
 function Select-FileDialog([string]$start, [string]$filter, [string]$title) {
+    # A modal dialog that opens behind the console is indistinguishable from a
+    # hang. Say what is about to happen on the status row, give the dialog a
+    # topmost owner so it comes to the front, then force the next frame.
+    Show-StatusNow "opening the file dialog ..."
+    $owner = $null
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        Add-Type -AssemblyName System.Drawing -ErrorAction Stop
         $d = New-Object System.Windows.Forms.OpenFileDialog
         $d.Title = $title
         $d.Filter = $filter
@@ -10,8 +16,20 @@ function Select-FileDialog([string]$start, [string]$filter, [string]$title) {
             $dir = Split-Path -Parent $start
             if ($dir -and (Test-Path -LiteralPath $dir)) { $d.InitialDirectory = $dir }
         }
-        if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return $d.FileName }
-    } catch { }
+        $owner = New-Object System.Windows.Forms.Form
+        $owner.Text = "HyperStrata"
+        $owner.TopMost = $true
+        $owner.ShowInTaskbar = $false
+        $owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+        $owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+        $owner.ClientSize = New-Object System.Drawing.Size(1, 1)
+        $owner.Show()
+        [void]$owner.Activate()
+        if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { return $d.FileName }
+    } catch { } finally {
+        if ($owner) { try { $owner.Close(); $owner.Dispose() } catch { } }
+        Reset-LabPaint
+    }
     return ""
 }
 # HyperStrata lab - catalog, hardware, build settings, server state and discovery.

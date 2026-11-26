@@ -33,9 +33,25 @@ function Add-LabSlowLog([string]$what, [long]$ms) {
 
 function Invoke-LabTimed([string]$what, [scriptblock]$block) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    $armed = $false
+    if ($script:StatusTimer -and -not (Toast-Fresh)) {
+        # The timer is armed for every timed step; it draws nothing until the
+        # step passes one second. A fresh toast owns the row, so it is skipped.
+        try {
+            $w = 100; $h = 44
+            if ($script:Lay) { $w = [int]$script:Lay.W; $h = [int]$script:Lay.H }
+            $script:WorkStatus = @{ Name = $what; At = (Get-Date) }
+            [Lab32.StatusTimer]::Begin($what, [Diagnostics.Stopwatch]::GetTimestamp(), $w, $h)
+            $armed = $true
+        } catch { $script:WorkStatus = $null }
+    }
     try { return (& $block) }
     finally {
         $sw.Stop()
+        if ($armed) {
+            try { [Lab32.StatusTimer]::End() } catch { }
+            $script:WorkStatus = $null
+        }
         if ($sw.ElapsedMilliseconds -ge 1500) { Add-LabSlowLog $what $sw.ElapsedMilliseconds }
     }
 }
@@ -99,6 +115,7 @@ function Invoke-EventLoop {
     $script:LoopIterations = 0
     if (-not $test) {
         [void](Install-LabCancelHandler)
+        Start-LabStatusTimer
         try { Write-LabRaw "$script:E[?25l" } catch { }
     }
     try {

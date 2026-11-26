@@ -772,6 +772,47 @@ if ($PerfTest) {
     $keyMs = $sw.Elapsed.TotalMilliseconds
     Write-Host ("key dispatch:  {0:N1} ms" -f $keyMs)
     if ($keyMs -gt 50) { $bad += ("key dispatch at " + [Math]::Round($keyMs, 1) + " ms, above 50 ms") }
+    # One full loop iteration in the shape that stalled: a 400-line run tail and
+    # a 2,000-line task, both synthetic. It runs the same update, screen and
+    # paint the event loop does on a busy tick, in the temporary home.
+    $script:Mode = "task"
+    $taskLines = New-Object System.Collections.ArrayList
+    for ($i = 0; $i -lt 2000; $i++) {
+        [void]$taskLines.Add("[build] compiling source file number " + $i + " of the engine")
+    }
+    $script:Task = @{
+        Title = "loading a model"; Stages = @(@{ Kind = "proc"; Name = "load" }); Index = 0
+        Lines = @($taskLines); Started = (Get-Date); Done = $false; Ok = $false
+        LastRead = (Get-Date); OutPos = [long]0; ErrPos = [long]0
+    }
+    $tailLines = New-Object System.Collections.ArrayList
+    for ($i = 0; $i -lt 400; $i++) {
+        $s = "hyper: loaded in 4.5 s; expert cache " + ($i % 100) + "% hit"
+        if ($i % 40 -eq 0) { $s = "reading the prompt: " + (1000 + $i) + " of 13900 tokens, " + (900 + $i) + " tok/s, " + ($i / 40) + " s so far" }
+        if ($i % 80 -eq 0) { $s = "request prompt 13900 cached 0 output 512 prompt_read 1200.0 ms total 1600.0 ms prefill 1158.3 tok/s decode 74.2 tok/s" }
+        [void]$tailLines.Add($s)
+    }
+    $script:RunTail = @{ File = ""; Len = [long]0; Rest = ""; Lines = @($tailLines) }
+    $script:TestCapture = New-Object System.Text.StringBuilder
+    $script:Prev = @()
+    [void](Get-Screen $lay)
+    Paint $lay (Get-Screen $lay)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    for ($i = 0; $i -lt 5; $i++) {
+        $script:Lay = $lay
+        [void](Invoke-LabTimed "Update-Task" { Update-Task })
+        $page = Get-Screen $lay
+        Paint $lay $page
+    }
+    $sw.Stop()
+    $loopMs = $sw.Elapsed.TotalMilliseconds / 5
+    Write-Host ("loop iteration: {0:N1} ms, 400-line tail and 2,000-line task" -f $loopMs)
+    if ($loopMs -gt 50) { $bad += ("loop iteration at " + [Math]::Round($loopMs, 1) + " ms, above 50 ms") }
+    $script:TestCapture = $null
+    $script:Task = $null
+    $script:RunTail = @{ File = ""; Len = [long]0; Rest = ""; Lines = @() }
+    $script:Mode = "tab"
+    $script:Prev = @()
     # The paint cost of one finished Build page: rows and diff only, so the
     # number says what a repaint adds on top of the screen.
     $script:BuildOff = 0
@@ -838,6 +879,13 @@ $loadStep = {
     Load-All
     if ($script:Ansi -and -not [Console]::IsInputRedirected) {
         try {
+            # Repair the window before drawing on it. A previous lab that was
+            # killed instead of quit leaves the console in the alternate screen
+            # with a hidden cursor and no scroll region; these sequences are
+            # harmless on a clean window and fix a damaged one.
+            [Console]::Out.Write("$script:E[?1049l$script:E[?25h$script:E[0m$script:E[r")
+            try { [Console]::ResetColor() } catch { }
+            [Console]::Out.Flush()
             [Console]::Out.Write("$script:E[?1049h$script:E[?25l")
             [Console]::Out.Flush()
             $script:AltOk = $true

@@ -184,6 +184,26 @@ uses a separate build lane.
   lab's registry. Options that only print and exit are excluded from that comparison.
 - 2026-11-26: The Preset, Context, Onboard, Architecture and Setup pages were up to 86% blank at
   120x40. They show the selected item's own values in that space, with no new instruction text.
+- 2026-11-26: The Server page showed a read of 27,536 tok/s when the prompt came from cache, and
+  a second, different read figure from the finished request. A read rate is now only the rate the
+  engine line carries; a cached prompt shows `new N / cached N` and no read rate.
+- 2026-11-26: The engine's progress line now carries the read's own rate, measured from the change
+  since the previous line, so a reused prefix cannot inflate it into a full prompt read.
+- 2026-11-26: The Server page printed the whole event stream: 202 lines and about 230 rows for a
+  35-row pane. Tool-call ticks are now shaped and thinned like thinking ticks, the `done` row that
+  the request summary repeats is dropped, the per-request settings lines are dropped, the block
+  starts at the current request, and the header counts the rows actually painted.
+- 2026-11-26: The lab stalled for 5.4 s inside one tick while a model read a long prompt: the task
+  view copied its 2,000-line array once per line, and the 400-line run tail was parsed twice per
+  tick. Both now append in place and cache their answer against the tail's line count. A call over
+  one second shows `working: <call> <n> s` on the status line instead of freezing.
+- 2026-11-26: A file, folder or update dialog could open behind the lab console and leave the TUI
+  waiting on a window nobody could see. Each dialog now paints a line first, opens owned and
+  topmost, and repaints the page when it closes.
+- 2026-11-26: Closing the lab window left the server and the engine running. A console close
+  handler now kills the run tree in about 117 ms, and `hyper_lab.bat` restores the console after
+  any exit, including a hard kill. The lab also repairs a window left in the alternate screen
+  before its first frame.
 
 ### Docs
 

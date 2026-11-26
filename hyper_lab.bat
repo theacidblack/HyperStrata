@@ -7,5 +7,12 @@ title HyperStrata lab
 setlocal
 cd /d "%~dp0"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0launcher\hyper_lab.ps1"
-if errorlevel 1 pause
+set "LABCODE=%errorlevel%"
+rem Auto restore. The lab restores the console itself on a normal quit, but a
+rem hard kill (Stop-Process, or another program stopping it) skips that path and
+rem leaves this window in the alternate screen with a hidden cursor. This batch
+rem file owns the console and survives that kill, so it always resets it here:
+rem leave the alternate screen, show the cursor, reset colour and scroll region.
+if not defined LAB_NO_RESTORE powershell -NoProfile -ExecutionPolicy Bypass -Command "$e=[char]27; try { [Console]::Write(\"$e[?1049l$e[?25h$e[0m$e[r\") } catch { }; try { [Console]::ResetColor() } catch { }; try { [Console]::Out.Flush() } catch { }" 2>nul
+if %LABCODE% neq 0 pause
 endlocal

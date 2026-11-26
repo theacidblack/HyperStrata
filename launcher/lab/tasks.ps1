@@ -5,6 +5,40 @@
 # remembered here, and one process-exit hook kills it. A finished task clears
 # the id, so a live server (which is meant to survive the lab) is never killed.
 $global:LabTaskTreePid = 0
+# Closing the console window does not run PowerShell.Exiting: Windows tears the
+# console down and the run would keep the card busy with no window to stop it.
+# A console control handler does run on close, logoff and shutdown, and it kills
+# the tree (the wrapper, the server, the engine) before the window goes away.
+if (-not ("LabClose.Con" -as [type])) {
+    Add-Type -Namespace LabClose -Name Con -MemberDefinition @'
+[DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetConsoleCtrlHandler(Handler h, bool add);
+public delegate bool Handler(uint type);
+public static int TreePid = 0;
+static Handler _h;
+public static void Install() {
+    _h = new Handler(OnCtrl);
+    SetConsoleCtrlHandler(_h, true);
+}
+public static void SetPid(int pid) { TreePid = pid; }
+public static void KillTreeNow() {
+    int pid = TreePid;
+    if (pid <= 0) return;
+    try {
+        var psi = new System.Diagnostics.ProcessStartInfo("taskkill.exe", "/PID " + pid + " /T /F");
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        var p = System.Diagnostics.Process.Start(psi);
+        if (p != null) p.WaitForExit(3000);
+    } catch { }
+}
+static bool OnCtrl(uint type) {
+    KillTreeNow();
+    // CTRL_CLOSE_EVENT (2) is handled here; the rest keep their default action.
+    return type == 2;
+}
+'@
+}
+try { [LabClose.Con]::Install() } catch { }
 # The stop runspace is opened once here, at load, so the first X press is a
 # queue and a BeginInvoke instead of a runspace startup.
 $script:StopRunspace = $null
@@ -145,8 +179,14 @@ function Read-TaskOut {
     $b = Read-TaskFile $t.ErrFile "Err"
     $new = @(@($a) + @($b))
     if ($new.Count -eq 0) { return }
-    foreach ($line in $new) { $t.Lines += $line }
-    if ($t.Lines.Count -gt 2000) { $t.Lines = @($t.Lines | Select-Object -Last 2000) }
+    # One copy, not one per line: appending with += to a 2,000-line array copies
+    # the whole array every time, which is what made the task view stall during
+    # a build.
+    $list = New-Object System.Collections.ArrayList
+    foreach ($x in @($t.Lines)) { [void]$list.Add($x) }
+    foreach ($x in $new) { [void]$list.Add($x) }
+    while ($list.Count -gt 2000) { $list.RemoveAt(0) }
+    $t.Lines = @($list.ToArray())
 }
 
 function Get-TaskExitCode($t) {
@@ -207,6 +247,7 @@ function Start-Stage {
             -RedirectStandardOutput $t.OutFile -RedirectStandardError $t.ErrFile `
             -WindowStyle Hidden -PassThru
         $global:LabTaskTreePid = [int]$t.Proc.Id
+    try { [LabClose.Con]::SetPid($global:LabTaskTreePid) } catch { }
         if ("$($s.Kind)" -eq "server") {
             # The wrapper is the tree root: cmd.exe, with python and the engine
             # under it. Stop-Server needs this id to free the card in one kill.
@@ -350,6 +391,7 @@ function Finish-Task([bool]$ok) {
     # nothing to kill. This is what keeps a served model alive when the lab
     # closes: its task finished long before the quit key.
     $global:LabTaskTreePid = 0
+    try { [LabClose.Con]::SetPid(0) } catch { }
     # A build that ends while the user is on another page must not move the
     # page under them. The result is the status line's own sentence.
     if ($t.Build) {
@@ -377,6 +419,7 @@ function Kill-Task {
         try { & taskkill /PID $t.Proc.Id /T /F 2>$null | Out-Null } catch { }
     }
     $global:LabTaskTreePid = 0
+    try { [LabClose.Con]::SetPid(0) } catch { }
     $t.Cancelled = $true
     Finish-Task $false
 }

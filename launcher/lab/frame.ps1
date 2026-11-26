@@ -54,6 +54,97 @@ function Write-LabRaw([string]$s) {
     [Console]::Out.Flush()
 }
 
+# A call that runs longer than a second must not look like a hang. The event
+# loop's timed steps set a work item; one background timer redraws the status
+# row with "working: <call> <n> s" until the call returns. It is muted text on
+# the terminal's own background, the clock stays on the right, and a fresh
+# toast still wins because the timer is never armed while one is showing.
+$script:StatusTimer = $false
+$script:WorkStatus = $null
+
+function Start-LabStatusTimer {
+    if ($script:StatusTimer) { return }
+    try {
+        if (-not ("Lab32.StatusTimer" -as [type])) {
+            Add-Type -Namespace Lab32 -Name StatusTimer -MemberDefinition @"
+private static System.Threading.Timer _t;
+private static volatile bool _active;
+private static string _name = "";
+private static long _start;
+private static int _w = 80;
+private static int _h = 24;
+private static string _muted = "";
+private static string _reset = "";
+private static object _gate = new object();
+public static void Start() {
+    if (_t == null) { _t = new System.Threading.Timer(Tick, null, 150, 150); }
+}
+public static void Begin(string name, long startTicks, int w, int h) {
+    lock (_gate) {
+        _name = name; _start = startTicks; _w = w; _h = h; _active = true;
+    }
+}
+public static void End() {
+    lock (_gate) { _active = false; }
+}
+private static void Tick(object s) {
+    try {
+        string name; long start; int w; int h;
+        lock (_gate) {
+            if (!_active) { return; }
+            name = _name; start = _start; w = _w; h = _h;
+        }
+        long ms = (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000L / System.Diagnostics.Stopwatch.Frequency;
+        if (ms < 1000L) { return; }
+        string text = "  working: " + name + " " + (ms / 1000L) + " s";
+        int room = w - 8;
+        if (room < 8) { return; }
+        if (text.Length > room) { text = text.Substring(0, room); }
+        string clock = System.DateTime.Now.ToString("HH:mm");
+        System.Text.StringBuilder b = new System.Text.StringBuilder();
+        b.Append((char)27); b.Append('['); b.Append(h); b.Append(";1H"); b.Append((char)27); b.Append("[2K");
+        b.Append(_muted); b.Append(text); b.Append(_reset);
+        int gap = w - text.Length - clock.Length - 1;
+        if (gap > 0) { b.Append(' ', gap); }
+        b.Append(clock).Append(' ');
+        System.Console.Out.Write(b.ToString());
+        System.Console.Out.Flush();
+    } catch { }
+}
+"@ -ErrorAction Stop
+        }
+        [Lab32.StatusTimer]::Start()
+        $script:StatusTimer = $true
+    } catch { $script:StatusTimer = $false }
+}
+
+# One status row written before a modal Windows dialog opens. It uses the same
+# shape as Paint's last row, so the dialog never sits on an apparently dead
+# screen. The next Paint sees the row differ from Prev and repaints it.
+function Show-StatusNow([string]$text) {
+    if ($null -ne $script:TestCapture) { return }
+    if (-not $script:Ansi -or -not $script:Lay) { return }
+    try {
+        $lay = $script:Lay
+        $w = [int]$lay.W
+        $h = [int]$lay.H
+        if ($w -lt 20 -or $h -lt 5) { return }
+        $t = "  " + (Mute (One-Readable $text ([Math]::Max(16, $w - 12))))
+        $clock = (Get-Date).ToString("HH:mm")
+        $right = (C $script:Dim $clock) + " "
+        $gap = $w - (Vis $t).Length - (Vis $right).Length
+        if ($gap -lt 1) { $line = (Fit $t $w) } else { $line = $t + (" " * $gap) + $right }
+        Write-LabRaw ("$script:E[" + $h + ";1H" + (OnCanvas $line) + "$script:E[K")
+    } catch { }
+}
+
+# A dialog took the screen; the next frame must be built from scratch.
+function Reset-LabPaint {
+    $script:Prev = @()
+    $script:PrevW = 0
+    $script:PrevH = 0
+}
+
 function Get-Layout {
     $t = Get-Term
     $lay = @{
@@ -320,6 +411,12 @@ function Build-Lines($lay, $view) {
     if ((Toast-Fresh) -and $script:Toast) {
         $t = One-Readable "$($script:Toast.Text)" ([Math]::Max(16, $lay.W - 12))
         $status = "  " + (C $script:Muted "! ") + (C $script:Text $t)
+    } elseif ($script:WorkStatus) {
+        $el = ((Get-Date) - $script:WorkStatus.At).TotalSeconds
+        if ($el -ge 1) {
+            $nm = One-Readable "$($script:WorkStatus.Name)" ([Math]::Max(8, $lay.W - 24))
+            $status = "  " + (Mute ("working: " + $nm + " " + [int][Math]::Floor($el) + " s"))
+        }
     }
     $clock = (Get-Date).ToString("HH:mm")
     $right = (C $script:Dim $clock) + " "

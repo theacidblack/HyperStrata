@@ -298,6 +298,7 @@ function Get-ForegroundWindow {
 # front. Ok=false means the dialog could not open at all (no shell, no COM),
 # which is the only case where the built-in browser is offered.
 function Select-FolderDialog([string]$start) {
+    Show-StatusNow "opening the folder dialog ..."
     try {
         $shell = New-Object -ComObject Shell.Application -ErrorAction Stop
         $hwnd = Get-ForegroundWindow
@@ -306,7 +307,9 @@ function Select-FolderDialog([string]$start) {
         $f = $shell.BrowseForFolder([int64]$hwnd, "Choose the folder that holds your model files", $flags, $root)
         if ($f) { return @{ Ok = $true; Path = [string]$f.Self.Path } }
         return @{ Ok = $true; Path = "" }
-    } catch { }
+    } catch { } finally {
+        Reset-LabPaint
+    }
     return @{ Ok = $false; Path = "" }
 }
 

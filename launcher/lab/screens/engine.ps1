@@ -264,6 +264,7 @@ function Update-EnginePath([string]$path) {
 # Small topmost window: drop a folder or file, or choose one. Returns "" when
 # WinForms cannot load, so the caller can use the plain folder dialog.
 function Select-UpdatePath {
+    Show-StatusNow "opening the update dialog ..."
     $script:UpdatePicked = ""
     $oldTitle = ""
     try {
@@ -330,7 +331,7 @@ function Select-UpdatePath {
             $d = New-Object System.Windows.Forms.FolderBrowserDialog
             $d.Description = "Choose the engine source folder or a built engine folder"
             $d.ShowNewFolderButton = $false
-            if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK -and $d.SelectedPath) {
+            if ($d.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK -and $d.SelectedPath) {
                 $script:UpdatePicked = $d.SelectedPath
                 $form.Close()
             }
@@ -341,7 +342,7 @@ function Select-UpdatePath {
             $d.Filter = "Engine or archive (*.zip;*.exe)|*.zip;*.exe|Zip (*.zip)|*.zip|Engine (hyper.exe)|*.exe|All files (*.*)|*.*"
             $d.CheckFileExists = $true
             $d.RestoreDirectory = $true
-            if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $script:UpdatePicked = $d.FileName; $form.Close() }
+            if ($d.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) { $script:UpdatePicked = $d.FileName; $form.Close() }
         }.GetNewClosure()
         $cancel = { $script:UpdatePicked = ""; $form.Close() }.GetNewClosure()
         $btnFolder.Add_Click($pickFolder)
@@ -356,6 +357,7 @@ function Select-UpdatePath {
     finally {
         try { if ($oldTitle) { $Host.UI.RawUI.WindowTitle = $oldTitle } } catch { }
         try { $Host.UI.RawUI.FlushInputBuffer() } catch { }
+        Reset-LabPaint
     }
     $out = "$script:UpdatePicked"
     $script:UpdatePicked = ""

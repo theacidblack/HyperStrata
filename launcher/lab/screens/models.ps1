@@ -1,63 +1,350 @@
-# HyperStrata lab - Models tab.
+# HyperStrata lab - Models page: the catalog of launchable files.
+
+function Get-ModelState($m, $ready) {
+    if (-not [bool]$ready["$($m.id)"]) { return @{ Text = "no file"; Col = $script:Warn } }
+    $block = Get-RunBlock $m.gguf
+    if ($block) { return @{ Text = "not ready"; Col = $script:Bad } }
+    return @{ Text = "ready"; Col = $script:Ok }
+}
+
+# A pictures row is the second launcher of one model: it has its own id and the
+# vision section. The text row keeps the plain id.
+function Test-ModelIsPictures($m) {
+    if (-not $m) { return $false }
+    if ("$($m.variant)" -eq "vision") { return $true }
+    return ("$($m.id)" -like "*-vision")
+}
+
+# The list order: a text row first, its pictures row right after it. The screen
+# and the key handler both read this, so a selection index means one row.
+function Get-ModelListOrdered {
+    $all = @($script:Cat.models)
+    $byId = @{}
+    foreach ($m in $all) { $byId["$($m.id)"] = $m }
+    $seen = @{}
+    $out = New-Object System.Collections.ArrayList
+    foreach ($m in $all) {
+        $id = "$($m.id)"
+        if ($seen.ContainsKey($id)) { continue }
+        if (Test-ModelIsPictures $m) { continue }
+        [void]$out.Add($m)
+        $seen[$id] = $true
+        $vid = $id + "-vision"
+        if ($byId.ContainsKey($vid) -and -not $seen.ContainsKey($vid)) {
+            [void]$out.Add($byId[$vid])
+            $seen[$vid] = $true
+        }
+    }
+    foreach ($m in $all) {
+        $id = "$($m.id)"
+        if ($seen.ContainsKey($id)) { continue }
+        [void]$out.Add($m)
+        $seen[$id] = $true
+    }
+    return @($out)
+}
+
+# The catalog holds the rows, the screens hold a position in the ordered list.
+function Get-ModelIndex($model) {
+    if (-not $model) { return -1 }
+    $all = @($script:Cat.models)
+    for ($i = 0; $i -lt $all.Count; $i++) {
+        if ([object]::ReferenceEquals($all[$i], $model)) { return $i }
+    }
+    for ($i = 0; $i -lt $all.Count; $i++) {
+        if ("$($all[$i].id)" -eq "$($model.id)") { return $i }
+    }
+    return -1
+}
+
+# Whether New-AutoLaunchers adds a pictures row: the arch has a projector and
+# the model carries an mmproj. Flint never gets one.
+function Test-AutoPictures($m) {
+    if (-not $m) { return $false }
+    if ("$($m.arch)" -notin @("qwen35moe", "clover_moe", "inkling2")) { return $false }
+    return (-not [string]::IsNullOrWhiteSpace("$($m.mmproj)"))
+}
+
+# The pictures row that belongs to a text row, if the catalog still has it.
+function Get-PairedPicturesRow($m) {
+    if (-not $m) { return $null }
+    if (Test-ModelIsPictures $m) { return $null }
+    $vid = "$($m.id)" + "-vision"
+    if (-not $script:Cat) { return $null }
+    foreach ($x in @($script:Cat.models)) {
+        if ("$($x.id)" -eq $vid) { return $x }
+    }
+    return $null
+}
+
+# A running launcher is never removed from under the server. The pair counts:
+# removing either half removes both.
+function Test-ModelRunning($m) {
+    if (-not $m) { return $false }
+    if (-not (Get-Command Get-RunRef -ErrorAction SilentlyContinue)) { return $false }
+    if (-not (Get-Command Test-RunMatch -ErrorAction SilentlyContinue)) { return $false }
+    $runRef = $null
+    try { $runRef = Get-RunRef } catch { $runRef = $null }
+    if (-not $runRef) { return $false }
+    if (Test-RunMatch $m $runRef) { return $true }
+    $v = Get-PairedPicturesRow $m
+    if ($v -and (Test-RunMatch $v $runRef)) { return $true }
+    return $false
+}
+
+# The one sentence a remove confirm shows. The file is not touched, and a text
+# row takes its pictures row with it.
+function Get-RemoveText($m) {
+    $t = "remove launcher " + "$($m.title)"
+    $v = Get-PairedPicturesRow $m
+    if ($v) { $t += " and its pictures launcher " + "$($v.title)" }
+    return ($t + "? the model file stays on disk.")
+}
+
+# The text row a launcher is built from. A scan keeps the mmproj on the
+# pictures row only, so fill it back from the pair; otherwise G and L would
+# build a text-only launcher for a model that has a projector.
+function Get-LauncherSource($m) {
+    if (-not $m) { return $null }
+    if (Test-ModelIsPictures $m) {
+        # Build from the text row so the title does not carry the pictures
+        # suffix into both new rows; keep the projector from the pictures row.
+        $base = "$($m.id)" -replace '-vision$', ''
+        foreach ($x in @($script:Cat.models)) {
+            if ("$($x.id)" -eq $base) {
+                $src = $x.PSObject.Copy()
+                if ("$($m.mmproj)") {
+                    $src | Add-Member -NotePropertyName mmproj -NotePropertyValue "$($m.mmproj)" -Force
+                    $src | Add-Member -NotePropertyName vision -NotePropertyValue $true -Force
+                }
+                return $src
+            }
+        }
+        return $m
+    }
+    if (Test-AutoPictures $m) { return $m }
+    $pair = Get-PairedPicturesRow $m
+    if (-not $pair -or -not (Test-AutoPictures $pair)) { return $m }
+    $src = $m.PSObject.Copy()
+    $src | Add-Member -NotePropertyName mmproj -NotePropertyValue "$($pair.mmproj)" -Force
+    $src | Add-Member -NotePropertyName vision -NotePropertyValue $true -Force
+    return $src
+}
+
+# One save for the whole batch: New-AutoLaunchers replaces a launcher by id, so
+# a second press never makes a duplicate.
+function Complete-AutoLaunchers($rows) {
+    if (-not (Get-Command New-AutoLaunchers -ErrorAction SilentlyContinue)) {
+        Toast "auto launchers are not available in this lab build"
+        return
+    }
+    $made = @()
+    foreach ($m in @($rows)) {
+        if (-not $m) { continue }
+        $made += @(New-AutoLaunchers $m)
+    }
+    Save-Catalog $script:Cat
+    Reload-Catalog
+    $n = @($made).Count
+    if ($n -eq 0) { Toast "no launcher was created"; return }
+    $word = "launchers"
+    if ($n -eq 1) { $word = "launcher" }
+    Toast ("created " + $n + " " + $word)
+}
 
 function Screen-Models($lay) {
     if (-not $script:Cat) { Reload-Catalog }
-    $all = @($script:Cat.models)
+    $all = @(Get-ModelListOrdered)
     if ($all.Count -eq 0) { $script:ModelSel = 0 }
     elseif ($script:ModelSel -ge $all.Count) { $script:ModelSel = $all.Count - 1 }
     elseif ($script:ModelSel -lt 0) { $script:ModelSel = 0 }
     $ready = Get-ReadyMap
+    $readyCount = 0
+    foreach ($m in $all) { if ($ready["$($m.id)"]) { $readyCount++ } }
+
     $body = New-Object System.Collections.ArrayList
-    [void]$body.Add("")
-    [void]$body.Add("  " + (Mute "Pick a model, then Enter to edit it.  N adds a new one."))
-    [void]$body.Add("  " + (Mute "Tuned for 8 GB VRAM and 32 GB RAM. If a model does not fit: K lowers the context first, then use a lower quant, or both."))
-    [void]$body.Add("")
-    $nw = [Math]::Max(10, $lay.Inner - 30)
-    [void]$body.Add("    " + (Mute ("NAME".PadRight($nw) + "  " + "FAMILY".PadRight(9) + "  FILE")))
+    $detailH = 3
+    # A repair line sits under the detail and takes room from the list, never
+    # from the frame. It is the lasting copy of the toast that said it first.
+    $repairs = @($script:RepairNotes | Where-Object { "$_" })
+    $noteH = 0
+    if ($repairs.Count -gt 0) { $noteH = 1 + [Math]::Min(2, $repairs.Count) }
+    $room = [Math]::Max(2, $lay.Body - 2 - $detailH - $noteH)
+    $first = Win-Start $script:ModelSel $room $all.Count
+    $win = Win-Label $first $room $all.Count
+
+    $right = ""
+    if ($all.Count -gt 0) { $right = "$readyCount of $($all.Count) ready" }
+    if ($win) { $right = $win.Trim() }
+    [void]$body.Add((Section "MODELS" $right))
+
     if ($all.Count -eq 0) {
-        [void]$body.Add("")
-        [void]$body.Add("    " + (C $script:Text "No models yet."))
-        [void]$body.Add("    " + (Mute "O picks the folder that holds your model files."))
-        [void]$body.Add("    " + (Mute "Every runnable file in it appears here, named after the file."))
-        [void]$body.Add("    " + (Mute "N makes a launcher by hand. T applies a tuning preset to the one selected."))
-    }
-    $room = [Math]::Max(1, ($lay.Body - 2) - $body.Count)
-    $first = 0
-    if ($script:ModelSel -ge $room) { $first = $script:ModelSel - $room + 1 }
-    $i = $first
-    while ($i -lt $all.Count -and $body.Count -lt ($lay.Body - 2)) {
-        $m = $all[$i]
-        $ok = [bool]$ready["$($m.id)"]
-        $title = "$($m.title)"
-        if ($title.Length -gt $nw) { $title = $title.Substring(0, [Math]::Max(1, $nw - 3)) + "..." }
-        $file = "no file"
-        if ($ok) { $file = "ready" }
-        if ($i -eq $script:ModelSel) {
-            $plain = "  > " + $title.PadRight($nw) + "  " + "$($m.family)".PadRight(9) + "  " + $file
-            [void]$body.Add((Row-Sel $plain $lay.Inner))
-        } else {
-            $col = $script:Warn
-            if ($ok) { $col = $script:Ok }
-            [void]$body.Add("    " + (C $script:Text $title.PadRight($nw)) + "  " + (C $script:Muted "$($m.family)".PadRight(9)) + "  " + (C $col $file))
+        # The hint bar names the keys; the page states the one fact only.
+        [void]$body.Add((Pad (C $script:Text "No models yet.")))
+    } else {
+        $archW = 10
+        $stateW = 9
+        # The cursor, one two-cell gap per column and the two fixed columns are
+        # taken first, so the title column never spills past the layout edge.
+        $nameW = [Math]::Max(10, $lay.Inner - 4 - 2 - $archW - 2 - $stateW)
+
+        $head = "    " + (Mute (PadT "MODEL" $nameW)) + "  " + (Mute (PadT "ARCH" $archW)) + "  " + (Mute (PadT "STATE" $stateW))
+        [void]$body.Add($head)
+
+        $i = $first
+        while ($i -lt $all.Count -and $body.Count -lt (2 + $room)) {
+            $m = $all[$i]
+            $st = Get-ModelState $m $ready
+            $arch = "$($m.arch)"
+            if (-not $arch) { $arch = "$($m.family)" }
+            $title = Trunc-End "$($m.title)" $nameW
+            $isSel = ($i -eq $script:ModelSel)
+            if ($isSel) {
+                # One filled bar is the only strong row on the page.
+                $plain = "  > " + (PadT $title $nameW) + "  " + (PadT $arch $archW) + "  " + (PadT $st.Text $stateW)
+                [void]$body.Add((Row-Sel $plain $lay.Inner))
+            } else {
+                $line = "    " + (C $script:Text (PadT $title $nameW)) + "  " + (C $script:Muted (PadT $arch $archW)) + "  " + (C $st.Col (PadT $st.Text $stateW))
+                [void]$body.Add($line)
+            }
+            $i++
         }
-        $i++
     }
+
+    # Selected model detail: the flag summary, then the reason it is not ready
+    # or the file path. The full value sits here when the row must shorten it.
+    $sel = $null
+    if ($all.Count -gt 0) { $sel = $all[$script:ModelSel] }
+    if ($sel) {
+        $st = Get-ModelState $sel $ready
+        [void]$body.Add((Rule $lay.Inner))
+        $bits = @()
+        if ($sel.preset) { $bits += "preset " + $sel.preset }
+        if (Test-ModelIsPictures $sel) { $bits += "pictures" }
+        elseif ("$($sel.variant)" -eq "text") { $bits += "text" }
+        $bits += "$($sel.ctx) ctx"
+        $bits += "KV " + $(if ($sel.kv) { $sel.kv } else { "q4_0" })
+        $bits += "$($sel.threads) threads"
+        $titleShow = Trunc-End "$($sel.title)" ([Math]::Max(12, $lay.Inner - 34))
+        $bitRoom = [Math]::Max(8, $lay.Inner - $script:Gutter - $titleShow.Length - 3)
+        $bitShow = Trunc-End ($bits -join " | ") $bitRoom
+        [void]$body.Add((Pad ((C $script:Text $titleShow) + (Mute ("   " + $bitShow)))))
+        $noteW = [Math]::Max(8, $lay.Inner - $script:Gutter - $st.Text.Length - 3)
+        if ($st.Text -eq "ready") {
+            $note = "no file"
+            if ($sel.gguf) { $note = Trunc-Path "$($sel.gguf)" $noteW }
+        } else {
+            $note = ""
+            if ($sel.gguf) { $note = "$(Get-RunBlock $sel.gguf)" }
+            if (-not $note) { try { $note = "$(Get-ModelProblem $sel)" } catch { $note = "" } }
+            if (-not $note) { $note = "the file is not ready" }
+            $note = Trunc-End $note $noteW
+        }
+        [void]$body.Add((Pad ((C $st.Col $st.Text) + (Mute ("   " + $note)))))
+    }
+
+    if ($repairs.Count -gt 0) {
+        [void]$body.Add((Rule $lay.Inner))
+        $i = 0
+        foreach ($rn in $repairs) {
+            if ($i -ge 2) { break }
+            $txt = Trunc-End $rn ([Math]::Max(8, $lay.Inner - $script:Gutter - 10))
+            [void]$body.Add((Pad ((C $script:Warn "repaired  ") + (Mute $txt))))
+            $i++
+        }
+    }
+
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Hints @(@("w/s", "select"), @("enter", "edit"), @("n", "new"), @("t", "preset"), @("p", "file"), @("o", "folder"), @("del", "remove"), @("esc", "back")))
+    if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
+    $hint = (Get-ScreenHints "Models" $lay.Inner)
     return @{ Body = @($body); Hint = $hint; Title = "Models" }
 }
 
 function Handle-ModelsKey($k) {
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
-    $all = @($script:Cat.models)
+    $all = @(Get-ModelListOrdered)
     if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:ModelSel -gt 0) { $script:ModelSel--; return $true }; return $false }
     if ($kn -eq "DownArrow" -or $kc -eq "S") { Move-Sel ([ref]$script:ModelSel) 1 $all.Count; return $true }
-    if ($kn -eq "Enter") { if ($all.Count -gt 0) { Open-Editor $script:ModelSel }; return $true }
+    $page = [Math]::Max(1, $script:Lay.Body - 6)
+    if ($kn -eq "PageUp") { $script:ModelSel = [Math]::Max(0, $script:ModelSel - $page); return $true }
+    if ($kn -eq "PageDown") { Move-Sel ([ref]$script:ModelSel) $page $all.Count; return $true }
+    if ($kn -eq "Home") { $script:ModelSel = 0; return $true }
+    if ($kn -eq "End") { $script:ModelSel = [Math]::Max(0, $all.Count - 1); return $true }
+    if ($kn -eq "Enter") {
+        if ($all.Count -gt 0) {
+            $idx = Get-ModelIndex $all[$script:ModelSel]
+            if ($idx -ge 0) { Open-Editor $idx }
+        }
+        return $true
+    }
+    if ($kc -eq "L") {
+        if ($all.Count -eq 0) { Toast "there is no model to make a launcher for"; return $true }
+        $m = $all[$script:ModelSel]
+        if (-not $m.gguf -or -not (Test-Path -LiteralPath $m.gguf)) {
+            Toast (Get-ModelProblem $m)
+            return $true
+        }
+        # Name the real reason before offering the confirm. A missing mmproj or a
+        # window clash used to fail after the yes with no explanation.
+        $p = ""
+        try { $p = "$(Get-ModelProblem $m)" } catch { $p = "" }
+        if ($p) { Toast $p; return $true }
+        $idx = Get-ModelIndex $m
+        if ($idx -lt 0) { return $true }
+        # Capture the row before the closure. $script: inside a GetNewClosure
+        # block is the closure's own scope, not the lab's, so reading the catalog
+        # there would pass $null and create nothing.
+        $row = Get-LauncherSource $m
+        $what = "create 1 launcher for " + $m.title + " (text only, no picture file)?"
+        if (Test-AutoPictures $row) { $what = "create 2 launchers for " + $m.title + ": text and pictures?" }
+        $act = { Complete-AutoLaunchers @($row) }.GetNewClosure()
+        $script:Confirm = @{ Text = $what; Kind = "auto-launchers"; Index = $idx; Yes = $act }
+        return $true
+    }
+    if ($kc -eq "G") {
+        # One pass over text rows only. A pictures row is made by the pass, not
+        # fed into it, or the count and the created ids disagree.
+        $rows = @()
+        $pics = 0
+        $seen = @{}
+        foreach ($m in @($script:Cat.models)) {
+            if (Test-ModelIsPictures $m) { continue }
+            if (-not $m.gguf -or -not (Test-Path -LiteralPath $m.gguf)) { continue }
+            $id = "$($m.id)"
+            if ($seen.ContainsKey($id)) { continue }
+            $seen[$id] = $true
+            $src = Get-LauncherSource $m
+            $rows += $src
+            if (Test-AutoPictures $src) { $pics++ }
+        }
+        if ($rows.Count -eq 0) { Toast "no model file is on this PC yet"; return $true }
+        $total = $rows.Count + $pics
+        $what = "create " + $total + " launchers for " + $rows.Count + " model files"
+        if ($pics -gt 0) { $what += " (" + $pics + " with pictures)" }
+        $what += "?"
+        $batch = @($rows)
+        $act = { Complete-AutoLaunchers @($batch) }.GetNewClosure()
+        $script:Confirm = @{ Text = $what; Kind = "auto-launchers"; Yes = $act }
+        return $true
+    }
     if ($kc -eq "N") { New-Model; return $true }
     if ($kc -eq "O") { Start-Setup; return $true }
     if ($kc -eq "P" -and $all.Count -gt 0) { Open-Picker $all[$script:ModelSel] "tab" 0; return $true }
-    if ($kc -eq "T" -and $all.Count -gt 0) { $script:EditIndex = $script:ModelSel; Open-PresetPicker; return $true }
+    if ($kc -eq "T" -and $all.Count -gt 0) {
+        $idx = Get-ModelIndex $all[$script:ModelSel]
+        if ($idx -ge 0) { $script:EditIndex = $idx; Open-PresetPicker }
+        return $true
+    }
+    if ($kc -eq "C" -and $all.Count -gt 0) {
+        $idx = Get-ModelIndex $all[$script:ModelSel]
+        if ($idx -ge 0) {
+            $script:CtxIndex = $idx
+            $script:CtxBackTab = "Models"
+            Open-Context $idx
+        }
+        return $true
+    }
     if ($kc -eq "K" -and $all.Count -gt 0) {
         $m = $all[$script:ModelSel]
         $now = 0
@@ -66,16 +353,19 @@ function Handle-ModelsKey($k) {
         if ($now -gt 65536) { $next = 65536 }
         elseif ($now -gt 32768) { $next = 32768 }
         elseif ($now -gt 16384) { $next = 16384 }
-        $m.ctx = $next
+        Set-ModelArgValue $m '--max-context' "$next"
         Save-Catalog $script:Cat
         Reload-Catalog
         Toast ("context " + $next + " for " + $m.title + ". If it still does not fit, use a lower quant.")
         return $true
     }
     if ($kn -eq "Delete" -and $all.Count -gt 0) {
-        $idx = $script:ModelSel
-        $title = $all[$idx].title
-        $script:Confirm = @{ Text = ("remove " + $title + "?"); Kind = "remove-model"; Index = $idx; Title = $title }
+        $m = $all[$script:ModelSel]
+        $idx = Get-ModelIndex $m
+        if ($idx -lt 0) { return $true }
+        if (Test-ModelRunning $m) { Toast ("stop " + $m.title + " first: it is running"); return $true }
+        $title = "$($script:Cat.models[$idx].title)"
+        $script:Confirm = @{ Text = (Get-RemoveText $m); Kind = "remove-model"; Index = $idx; Title = $title }
         return $true
     }
     return $false
@@ -83,15 +373,34 @@ function Handle-ModelsKey($k) {
 
 function New-Model {
     if (-not $script:Cat) { Reload-Catalog }
+    # One blank row at a time. A second N means "fill the empty row that is
+    # already there", not another empty row: an unwatched key press must never
+    # bury the real list under identical stubs.
+    $stub = @($script:Cat.models | Where-Object {
+        "$($_.title)" -eq "New model" -and "$($_.gguf)" -eq "" -and "$($_.source)" -eq ""
+    } | Select-Object -First 1)
+    if ($stub.Count -gt 0) {
+        $si = Get-ModelIndex $stub[0]
+        if ($si -ge 0) {
+            $script:ModelSel = $si
+            $script:EditIndex = $si
+            $script:Field = 0
+            $script:Mode = "editor"
+            $script:Tab = "Models"
+            Toast "a blank model is already here: fill it in, or delete it with del"
+            return
+        }
+    }
     $nm = [pscustomobject]@{
         id = "custom-" + (Get-Date -Format "HHmmss"); family = "qwen36"
         name = "custom"; title = "New model"; source = ""
         arch = "qwen35moe"; gguf = ""; mmproj = ""; vision = $false
         ctx = 131072; temp = 0.6; top_p = 0.95; top_k = 20; min_p = 0.0; presence = 0.0
-        batch = 2048; window = 8; tail_skip = 6; swaps = 64; threads = 6
+        batch = 1024; window = 8; tail_skip = 6; swaps = 64; threads = 6
         kv = "q4_0"; extra = ""; ram_experts = ""; port = 8080; vram_reserve = 256
     }
     $script:Cat.models += $nm
+    $nm | Add-Member -NotePropertyName args -NotePropertyValue (New-ModelFlags "$($nm.arch)") -Force
     Save-Catalog $script:Cat
     Reload-Catalog
     $script:EditIndex = @($script:Cat.models).Count - 1
@@ -104,7 +413,12 @@ function Remove-ModelByIndex([int]$idx) {
     $all = @($script:Cat.models)
     if ($idx -lt 0 -or $idx -ge $all.Count) { return }
     $m = $all[$idx]
-    $script:Cat.models = @($script:Cat.models | Where-Object { $_.id -ne $m.id })
+    # Removing a text launcher also removes the pictures launcher made from it;
+    # otherwise the pictures row is left as the only row for that file.
+    $ids = @("$($m.id)")
+    $v = Get-PairedPicturesRow $m
+    if ($v) { $ids += "$($v.id)" }
+    $script:Cat.models = @($script:Cat.models | Where-Object { $ids -notcontains "$($_.id)" })
     Save-Catalog $script:Cat
     Reload-Catalog
     $script:ModelSel = [Math]::Max(0, $script:ModelSel - 1)

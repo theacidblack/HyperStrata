@@ -1,0 +1,411 @@
+# HyperStrata lab - one key registry for every screen.
+#
+# The law: W A S D, all four arrows, PageUp PageDown Home End, Tab Shift+Tab,
+# Enter, Esc, Backspace, Del, ? and y/n in a confirm are reserved. A screen
+# never binds a reserved key to an action. Tab is the only tab key and it is
+# circular. A/D act sideways only where the screen has that axis; elsewhere
+# they do nothing and never change the tab.
+#
+# Every hint line and the help screen come from this table, so one edit here
+# changes one exact place.
+
+# y and n are reserved only while a confirm is open, so a screen may still use
+# them as ordinary letters at any other time.
+$script:ReservedKeys = @(
+    "W", "A", "S", "D", "UP", "DOWN", "LEFT", "RIGHT",
+    "PAGEUP", "PAGEDOWN", "HOME", "END",
+    "TAB", "SHIFT+TAB", "ENTER", "ESC", "BACKSPACE", "DEL", "?"
+)
+
+# Global keys. Scope "always" fires even while typing; "outside" does not.
+$script:KeyGlobal = @(
+    @{ Key = "w/up";      Action = "move-up";     Scope = "outside"; Hint = "w/s";          Label = "move" }
+    @{ Key = "s/down";    Action = "move-down";   Scope = "outside"; Hint = "w/s";          Label = "" }
+    @{ Key = "a/left";    Action = "move-left";   Scope = "outside"; Hint = "a/d";          Label = "change" }
+    @{ Key = "d/right";   Action = "move-right";  Scope = "outside"; Hint = "a/d";          Label = "" }
+    @{ Key = "pgup";      Action = "page-up";     Scope = "outside"; Hint = "pgup/pgdn";    Label = "page" }
+    @{ Key = "pgdn";      Action = "page-down";   Scope = "outside"; Hint = "pgup/pgdn";    Label = "" }
+    @{ Key = "home";      Action = "home";        Scope = "outside"; Hint = "home/end";     Label = "ends" }
+    @{ Key = "end";       Action = "end";         Scope = "outside"; Hint = "home/end";     Label = "" }
+    @{ Key = "tab";       Action = "next-tab";    Scope = "outside"; Hint = "tab";          Label = "tabs" }
+    @{ Key = "shift+tab"; Action = "prev-tab";    Scope = "outside"; Hint = "";             Label = "" }
+    @{ Key = "enter";     Action = "activate";    Scope = "outside"; Hint = "enter";        Label = "open" }
+    @{ Key = "esc";       Action = "back";        Scope = "always";  Hint = "esc";          Label = "back" }
+    @{ Key = "backspace"; Action = "back";        Scope = "outside"; Hint = "";             Label = "" }
+    @{ Key = "del";       Action = "remove";      Scope = "outside"; Hint = "del";          Label = "remove (asks)" }
+    @{ Key = "?";         Action = "help";        Scope = "always";  Hint = "?";            Label = "keys" }
+    @{ Key = "y";         Action = "confirm-yes"; Scope = "confirm"; Hint = "";             Label = "" }
+    @{ Key = "n";         Action = "confirm-no";  Scope = "confirm"; Hint = "";             Label = "" }
+)
+
+# One section per screen. Fields:
+#   Handler    the key handler function, checked to exist
+#   List       the screen has a movable list; adds w/s and page/home hints
+#   Horizontal it has a left/right axis; adds the a/d hint
+#   Nav        the word after w/s in the hint
+#   HNav       the word after a/d in the hint
+#   EnterHint  the word after enter in the hint
+#   EscHint    the word after esc in the hint (empty means no esc hint)
+#   Keys       action rows: Key, Action, HintKey, Hint, Class, NeedsConfirm
+$script:ScreenKeyMap = @{
+    "Launchers" = @{
+        Handler = "Handle-DashboardKey"; List = $true; Horizontal = $false; Nav = "select"; EnterHint = "run"; EscHint = ""; CanRemove = $true
+        Keys = @(
+            @{ Key = "c"; Action = "context"; HintKey = "c"; Hint = "context"; Class = "secondary" }
+            @{ Key = "e"; Action = "edit"; HintKey = "e"; Hint = "edit"; Class = "secondary" }
+            @{ Key = "n"; Action = "new"; HintKey = "n"; Hint = "new"; Class = "secondary" }
+            @{ Key = "r"; Action = "reload"; HintKey = "r"; Hint = "reload"; Class = "secondary" }
+            @{ Key = "x"; Action = "stop"; HintKey = "x"; Hint = "stop"; Class = "secondary" }
+        )
+    }
+    "Models" = @{
+        Handler = "Handle-ModelsKey"; List = $true; Horizontal = $false; Nav = "select"; EnterHint = "edit"; EscHint = ""; CanRemove = $true
+        Keys = @(
+            @{ Key = "l"; Action = "auto-launchers"; HintKey = "l"; Hint = "auto launchers"; Class = "primary" }
+            @{ Key = "g"; Action = "all-models"; HintKey = "g"; Hint = "all models"; Class = "secondary" }
+            @{ Key = "c"; Action = "context"; HintKey = "c"; Hint = "context"; Class = "secondary" }
+            @{ Key = "n"; Action = "new"; HintKey = "n"; Hint = "new"; Class = "secondary" }
+            @{ Key = "o"; Action = "folder"; HintKey = "o"; Hint = "folder"; Class = "secondary" }
+            @{ Key = "p"; Action = "file"; HintKey = "p"; Hint = "file"; Class = "secondary" }
+            @{ Key = "t"; Action = "preset"; HintKey = "t"; Hint = "preset"; Class = "secondary" }
+            @{ Key = "k"; Action = "lower-ctx"; HintKey = "k"; Hint = "lower ctx"; Class = "secondary" }
+        )
+    }
+    "Build" = @{
+        Handler = "Handle-BuildKey"; List = $true; Horizontal = $false; Nav = "scroll"; EnterHint = "next"; EscHint = ""
+        Keys = @(
+            @{ Key = "b"; Action = "build"; HintKey = "b"; Hint = "build"; Class = "primary" }
+            @{ Key = "o"; Action = "tuned"; HintKey = "o"; Hint = "tuned"; Class = "secondary" }
+            @{ Key = "n"; Action = "new-build"; HintKey = "n"; Hint = "new"; Class = "secondary" }
+            @{ Key = "x"; Action = "clean-build"; HintKey = "x"; Hint = "delete build folder (asks)"; Class = "destructive"; NeedsConfirm = $true }
+            @{ Key = "1-6"; Action = "preset"; HintKey = "1-6"; Hint = "preset"; Class = "secondary" }
+            @{ Key = "c"; Action = "cuda-arch"; HintKey = "c"; Hint = "cuda"; Class = "secondary" }
+            @{ Key = "j"; Action = "jobs"; HintKey = "j"; Hint = "jobs"; Class = "secondary" }
+            @{ Key = "f"; Action = "build-folder"; HintKey = "f"; Hint = "folder"; Class = "secondary" }
+            @{ Key = "k"; Action = "toolkit"; HintKey = "k"; Hint = "toolkit"; Class = "secondary" }
+            @{ Key = "g"; Action = "generator"; HintKey = "g"; Hint = "gen"; Class = "secondary" }
+            @{ Key = "v"; Action = "pictures"; HintKey = "v"; Hint = "pictures"; Class = "secondary" }
+            @{ Key = "e"; Action = "extra"; HintKey = "e"; Hint = "extra"; Class = "secondary" }
+            @{ Key = "u"; Action = "update-engine"; HintKey = "u"; Hint = "update engine"; Class = "secondary" }
+            @{ Key = "m"; Action = "pascal"; HintKey = "m"; Hint = "pascal"; Class = "secondary" }
+            @{ Key = "l"; Action = "engine-list"; HintKey = "l"; Hint = "list"; Class = "secondary" }
+        )
+    }
+    "Server" = @{
+        Handler = "Handle-ServerKey"; List = $true; Horizontal = $false; Nav = "scroll"; EnterHint = "full log"; EscHint = ""
+        Keys = @(
+            @{ Key = "r"; Action = "reload"; HintKey = "r"; Hint = "reload"; Class = "secondary" }
+            @{ Key = "x"; Action = "stop"; HintKey = "x"; Hint = "stop"; Class = "secondary" }
+        )
+    }
+    "Architecture" = @{
+        Handler = "Handle-ArchKey"; List = $true; Horizontal = $false; Nav = "model"; EnterHint = "run"; EscHint = ""
+        Keys = @(
+            @{ Key = "e"; Action = "edit"; HintKey = "e"; Hint = "edit"; Class = "secondary" }
+        )
+    }
+    "Heat Map" = @{
+        Handler = "Handle-ExpertsKey"; List = $true; Horizontal = $true; Nav = "layer"; HNav = "expert"; EnterHint = ""; EscHint = ""
+        Keys = @(
+            @{ Key = "f"; Action = "family"; HintKey = "f"; Hint = "family"; Class = "secondary" }
+            @{ Key = "r"; Action = "reload"; HintKey = "r"; Hint = "reload"; Class = "secondary" }
+            @{ Key = "h/l"; Action = "expert-move"; HintKey = "h/l"; Hint = "expert"; Class = "secondary" }
+        )
+    }
+    "Logs" = @{
+        Handler = "Handle-LogsKey"; List = $true; Horizontal = $false; Nav = "select"; EnterHint = "open"; EscHint = ""; CanRemove = $true
+        Keys = @(
+            @{ Key = "r"; Action = "reload"; HintKey = "r"; Hint = "reload"; Class = "secondary" }
+            @{ Key = "c"; Action = "clear-logs"; HintKey = "c"; Hint = "clear logs (asks)"; Class = "destructive"; NeedsConfirm = $true }
+        )
+    }
+    "Settings" = @{
+        Handler = "Handle-SettingsKey"; List = $false; Horizontal = $false; Nav = ""; EnterHint = "cores"; EscHint = ""
+        Keys = @(
+            @{ Key = "r"; Action = "reset-lab"; HintKey = "r"; Hint = "reset lab (asks)"; Class = "destructive"; NeedsConfirm = $true }
+            @{ Key = "u"; Action = "update-engine"; HintKey = "u"; Hint = "update engine"; Class = "secondary" }
+            @{ Key = "f"; Action = "build-source"; HintKey = "f"; Hint = "build source"; Class = "secondary" }
+            @{ Key = "1-5"; Action = "restore"; HintKey = "1-5"; Hint = "restore"; Class = "secondary" }
+            @{ Key = "c"; Action = "cores"; HintKey = "c"; Hint = "cores"; Class = "secondary" }
+            @{ Key = "t"; Action = "refresh"; HintKey = "t"; Hint = "refresh"; Class = "secondary" }
+            @{ Key = "m"; Action = "migrate"; HintKey = "m"; Hint = "migrate"; Class = "secondary" }
+            @{ Key = "o"; Action = "data"; HintKey = "o"; Hint = "data"; Class = "secondary" }
+            @{ Key = "v"; Action = "engine-versions"; HintKey = "v"; Hint = "versions"; Class = "secondary" }
+        )
+    }
+    "Editor" = @{
+        Handler = "Handle-EditorKey"; List = $true; Horizontal = $true; Nav = "field"; HNav = "pane"; EnterHint = "edit"; EscHint = "back"; CanRemove = $true
+        Keys = @(
+            @{ Key = "f"; Action = "pane"; HintKey = "f"; Hint = "pane"; Class = "secondary" }
+            @{ Key = "p"; Action = "file"; HintKey = "p"; Hint = "file"; Class = "secondary" }
+            @{ Key = "t"; Action = "preset"; HintKey = "t"; Hint = "preset"; Class = "secondary" }
+            @{ Key = "g"; Action = "reset-flags"; HintKey = "g"; Hint = "reset flags"; Class = "secondary" }
+            @{ Key = "v"; Action = "pictures"; HintKey = "v"; Hint = "pictures"; Class = "secondary" }
+            @{ Key = "r"; Action = "run"; HintKey = "r"; Hint = "run"; Class = "primary" }
+            @{ Key = "c"; Action = "copy"; HintKey = "c"; Hint = "copy"; Class = "secondary" }
+            @{ Key = "-/_"; Action = "step-down"; HintKey = "-"; Hint = "step down"; Class = "secondary" }
+            @{ Key = "+/="; Action = "step-up"; HintKey = "+"; Hint = "step up"; Class = "secondary" }
+            @{ Key = "h/l"; Action = "step"; HintKey = "h/l"; Hint = "step"; Class = "secondary" }
+            @{ Key = "space"; Action = "activate"; HintKey = "space"; Hint = "edit"; Class = "secondary" }
+        )
+    }
+    "EditorRef" = @{
+        Handler = "Handle-EditorKey"; List = $true; Horizontal = $true; Nav = "flag"; HNav = "pane"; EnterHint = "edit"; EscHint = "back"
+        Keys = @(
+            @{ Key = "f"; Action = "pane"; HintKey = "f"; Hint = "pane"; Class = "secondary" }
+            @{ Key = "g"; Action = "reset-flags"; HintKey = "g"; Hint = "reset"; Class = "secondary" }
+            @{ Key = "x"; Action = "clear-flag"; HintKey = "x"; Hint = "clear"; Class = "destructive" }
+            @{ Key = "-/_"; Action = "step-down"; HintKey = "-"; Hint = "step down"; Class = "secondary" }
+            @{ Key = "+/="; Action = "step-up"; HintKey = "+"; Hint = "step up"; Class = "secondary" }
+            @{ Key = "h/l"; Action = "step"; HintKey = "h/l"; Hint = "step"; Class = "secondary" }
+            @{ Key = "space"; Action = "activate"; HintKey = "space"; Hint = "open"; Class = "secondary" }
+        )
+    }
+    "Preset" = @{
+        Handler = "Handle-PresetKey"; List = $true; Horizontal = $false; Nav = "preset"; EnterHint = "apply"; EscHint = "back"
+        Keys = @(
+            @{ Key = "space"; Action = "apply"; HintKey = "space"; Hint = "apply"; Class = "secondary" }
+        )
+    }
+    "Picker" = @{
+        Handler = "Handle-PickerKey"; List = $true; Horizontal = $false; Nav = "select"; EnterHint = "use"; EscHint = "cancel"
+        Keys = @(
+            @{ Key = "m"; Action = "type-path"; HintKey = "m"; Hint = "type path"; Class = "secondary" }
+        )
+    }
+    "LogView" = @{
+        Handler = "Handle-LogViewKey"; List = $true; Horizontal = $false; Nav = "scroll"; EnterHint = ""; EscHint = "back"
+        Keys = @(
+            @{ Key = "r"; Action = "reload"; HintKey = "r"; Hint = "reload"; Class = "secondary" }
+        )
+    }
+    "Context" = @{
+        Handler = "Handle-ContextKey"; List = $true; Horizontal = $false; Nav = "move"; EnterHint = "apply"; EscHint = "cancel"
+        Keys = @(
+            @{ Key = "1-5"; Action = "pick"; HintKey = "1-5"; Hint = "pick"; Class = "secondary" }
+            @{ Key = "space"; Action = "apply"; HintKey = "space"; Hint = "apply"; Class = "secondary" }
+        )
+    }
+    "EngineList" = @{
+        Handler = "Handle-EngineListKey"; List = $true; Horizontal = $false; Nav = "move"; EnterHint = "activate"; EscHint = "back"; CanRemove = $true
+        Keys = @(
+            @{ Key = "1-9"; Action = "pick"; HintKey = "1-9"; Hint = "activate"; Class = "primary" }
+            @{ Key = "k"; Action = "keep"; HintKey = "k"; Hint = "keep"; Class = "secondary" }
+        )
+    }
+    "SetupBrowse" = @{
+        Handler = "Handle-SetupKey"; List = $true; Horizontal = $false; Nav = "move"; EnterHint = "open"; EscHint = "back"
+        Keys = @(
+            @{ Key = "c"; Action = "use-folder"; HintKey = "c"; Hint = "use this folder"; Class = "primary" }
+            @{ Key = "v"; Action = "volumes"; HintKey = "v"; Hint = "volumes"; Class = "secondary" }
+        )
+    }
+    "SetupFolder" = @{
+        Handler = "Handle-SetupKey"; List = $true; Horizontal = $false; Nav = "select"; EnterHint = "scan"; EscHint = "skip"; CanRemove = $true
+        Keys = @(
+            @{ Key = "i"; Action = "insert-folder"; HintKey = "i"; Hint = "insert folder"; Class = "primary" }
+            @{ Key = "x"; Action = "remove-folder"; HintKey = "x"; Hint = "remove (asks)"; Class = "destructive"; NeedsConfirm = $true }
+            @{ Key = "m"; Action = "type-folder"; HintKey = "m"; Hint = "path"; Class = "secondary" }
+            @{ Key = "c"; Action = "create-folder"; HintKey = "c"; Hint = "create"; Class = "secondary" }
+        )
+    }
+    "SetupMatch" = @{
+        Handler = "Handle-SetupKey"; List = $true; Horizontal = $false; Nav = "select"; EnterHint = "save"; EscHint = "skip"
+        Keys = @(
+            @{ Key = "t"; Action = "try-match"; HintKey = "t"; Hint = "try match"; Class = "primary" }
+            @{ Key = "r"; Action = "rescan"; HintKey = "r"; Hint = "rescan"; Class = "secondary" }
+            @{ Key = "e"; Action = "edit"; HintKey = "e"; Hint = "edit"; Class = "secondary" }
+            @{ Key = "p"; Action = "pick-file"; HintKey = "p"; Hint = "pick file"; Class = "secondary" }
+            @{ Key = "m"; Action = "type-path"; HintKey = "m"; Hint = "path"; Class = "secondary" }
+            @{ Key = "f"; Action = "folder"; HintKey = "f"; Hint = "folder"; Class = "secondary" }
+        )
+    }
+    "Task" = @{
+        Handler = "Handle-TaskKey"; List = $true; Horizontal = $false; Nav = "scroll"; EnterHint = "open"; EscHint = "leave"
+        Keys = @(
+            @{ Key = "x"; Action = "cancel"; HintKey = "x"; Hint = "cancel (asks)"; Class = "destructive"; NeedsConfirm = $true }
+        )
+    }
+    "Onboard" = @{
+        Handler = "Handle-OnboardKey"; List = $false; Horizontal = $false; Nav = ""; EnterHint = "start"; EscHint = "later"
+        Keys = @(
+            @{ Key = "b"; Action = "rebuild"; HintKey = "b"; Hint = "rebuild"; Class = "secondary" }
+            @{ Key = "c"; Action = "cuda-arch"; HintKey = "c"; Hint = "cuda"; Class = "secondary" }
+            @{ Key = "j"; Action = "jobs"; HintKey = "j"; Hint = "jobs"; Class = "secondary" }
+            @{ Key = "v"; Action = "pictures"; HintKey = "v"; Hint = "pictures"; Class = "secondary" }
+            @{ Key = "space"; Action = "start"; HintKey = "space"; Hint = "start"; Class = "secondary" }
+        )
+    }
+    "CorePick" = @{
+        Handler = "Handle-CorePickKey"; List = $true; Horizontal = $false; Nav = "move"; EnterHint = "apply and save"; EscHint = "cancel"
+        Keys = @(
+            @{ Key = "space"; Action = "toggle"; HintKey = "space"; Hint = "toggle"; Class = "primary" }
+            @{ Key = "m"; Action = "mode"; HintKey = "m"; Hint = "mode"; Class = "secondary" }
+            @{ Key = "r"; Action = "reset"; HintKey = "r"; Hint = "reset"; Class = "secondary" }
+        )
+    }
+}
+
+# The screen that owns the keys right now, from the lab's mode and tab.
+function Get-ActiveKeyScreen {
+    switch ($script:Mode) {
+        "editor"  { if ("$($script:EdFocus)" -eq "ref") { return "EditorRef" } else { return "Editor" } }
+        "preset"  { return "Preset" }
+        "picker"  { return "Picker" }
+        "logview" { return "LogView" }
+        "context" { return "Context" }
+        "task"    { return "Task" }
+        "onboard" { return "Onboard" }
+        "setup"   {
+            $stage = ""
+            if ($script:Setup) { $stage = "$($script:Setup.Stage)" }
+            if ($stage -eq "browse") { return "SetupBrowse" }
+            if ($stage -eq "folder") { return "SetupFolder" }
+            return "SetupMatch"
+        }
+    }
+    if ($script:EnginePick) { return "EngineList" }
+    if ($script:CorePick) { return "CorePick" }
+    return "$($script:Tab)"
+}
+
+function Get-ScreenSection([string]$screen) {
+    if ($script:ScreenKeyMap.ContainsKey($screen)) { return $script:ScreenKeyMap[$screen] }
+    return $null
+}
+
+# All rows for one screen: its actions first, then the global law.
+function Get-ScreenKeyMap([string]$screen) {
+    $out = New-Object System.Collections.ArrayList
+    $sec = Get-ScreenSection $screen
+    if ($sec) {
+        foreach ($row in @($sec.Keys)) { [void]$out.Add($row) }
+    }
+    foreach ($row in @($script:KeyGlobal)) { [void]$out.Add($row) }
+    return @($out)
+}
+
+# Violations: reserved key used as an action, a duplicate on one screen, a
+# missing handler, or a row with no hint key. Empty list means clean.
+function Test-KeyLaw {
+    $bad = New-Object System.Collections.ArrayList
+    foreach ($name in @($script:ScreenKeyMap.Keys | Sort-Object)) {
+        $sec = $script:ScreenKeyMap[$name]
+        if (-not (Get-Command $sec.Handler -ErrorAction SilentlyContinue)) {
+            [void]$bad.Add(($name + ": handler " + $sec.Handler + " does not exist"))
+        }
+        $seen = @{}
+        foreach ($row in @($sec.Keys)) {
+            $k = "$($row.Key)".ToUpperInvariant()
+            if ($script:ReservedKeys -contains $k) {
+                [void]$bad.Add(($name + ": action " + $row.Action + " uses reserved key " + $k))
+            }
+            if ($seen.ContainsKey($k)) {
+                [void]$bad.Add(($name + ": key " + $k + " is bound twice"))
+            }
+            $seen[$k] = $true
+            if (-not "$($row.HintKey)") {
+                [void]$bad.Add(($name + ": action " + $row.Action + " has no hint key"))
+            }
+        }
+        if ($sec.List -and -not $sec.Nav) {
+            [void]$bad.Add(($name + ": list screen has no nav label"))
+        }
+        if ($sec.Horizontal -and -not $sec.HNav) {
+            [void]$bad.Add(($name + ": horizontal screen has no a/d label"))
+        }
+    }
+    return @($bad)
+}
+
+function Get-KeyBindingCount {
+    $n = @($script:KeyGlobal).Count
+    foreach ($name in @($script:ScreenKeyMap.Keys)) { $n += @($script:ScreenKeyMap[$name].Keys).Count }
+    return $n
+}
+
+# The hint line for one screen, in the fixed order: navigation, primary,
+# secondary, destructive, escape, help.
+function Get-ScreenHints([string]$screen, [int]$width = 0) {
+    $sec = Get-ScreenSection $screen
+    $pairs = New-Object System.Collections.ArrayList
+    if ($sec) {
+        if ($sec.List) {
+            [void]$pairs.Add(@("w/s", $sec.Nav))
+            if ($sec.Horizontal) { [void]$pairs.Add(@("a/d", $sec.HNav)) }
+            [void]$pairs.Add(@("pgup/pgdn", "page"))
+            [void]$pairs.Add(@("home/end", "ends"))
+        }
+        if ("$($sec.EnterHint)") { [void]$pairs.Add(@("enter", $sec.EnterHint)) }
+        foreach ($class in @("primary", "secondary", "destructive")) {
+            foreach ($row in @($sec.Keys)) {
+                if ("$($row.Class)" -eq $class -and "$($row.HintKey)") {
+                    [void]$pairs.Add(@("$($row.HintKey)", "$($row.Hint)"))
+                }
+            }
+        }
+        if ($sec.CanRemove) { [void]$pairs.Add(@("del", "remove (asks)")) }
+        if ("$($sec.EscHint)") { [void]$pairs.Add(@("esc", $sec.EscHint)) }
+    }
+    [void]$pairs.Add(@("?", "keys"))
+    return (Hints @($pairs) $width)
+}
+
+# Plain rows for the help screen: the global law, then this screen's actions.
+function Get-HelpLines([string]$screen) {
+    $rows = New-Object System.Collections.ArrayList
+    [void]$rows.Add(@("w / s, up / down", "move up and down; scroll a page"))
+    [void]$rows.Add(@("a / d, left / right", "move sideways where the screen has that axis; elsewhere they do nothing"))
+    [void]$rows.Add(@("pgup / pgdn", "move or scroll by one page"))
+    [void]$rows.Add(@("home / end", "first and last item; top and bottom"))
+    [void]$rows.Add(@("enter", "open, run, apply, save or toggle the selected thing"))
+    [void]$rows.Add(@("esc, backspace", "back one level or cancel; backspace edits text while typing"))
+    [void]$rows.Add(@("y / n", "answer a question; n and esc mean no"))
+    [void]$rows.Add(@("del", "remove the selected thing; always asks first"))
+    [void]$rows.Add(@("tab / shift+tab", "next / previous tab; it loops"))
+    [void]$rows.Add(@("? ", "this list"))
+    [void]$rows.Add(@("q", "quit the lab; asks first when a model runs"))
+    [void]$rows.Add(@("editor: f", "switch between the field and flag panes"))
+    $sec = Get-ScreenSection $screen
+    if ($sec) {
+        [void]$rows.Add("")
+        [void]$rows.Add(@("SCREEN", "$screen"))
+        $nav = @()
+        if ($sec.List) { $nav += "w/s " + $sec.Nav }
+        if ($sec.Horizontal) { $nav += "a/d " + $sec.HNav }
+        if ($nav.Count -gt 0) { [void]$rows.Add(@("move", ($nav -join ", "))) }
+        if ("$($sec.EnterHint)") { [void]$rows.Add(@("enter", $sec.EnterHint)) }
+        foreach ($row in @($sec.Keys)) {
+            if ("$($row.HintKey)") { [void]$rows.Add(@("$($row.HintKey)", "$($row.Hint)")) }
+        }
+        if ("$($sec.EscHint)") { [void]$rows.Add(@("esc", $sec.EscHint)) }
+    }
+    return @($rows)
+}
+
+function Show-KeyCheck {
+    $bad = @(Test-KeyLaw)
+    Write-Host ("keys: " + (Get-KeyBindingCount) + " bindings, " + $bad.Count + " violations")
+    foreach ($v in $bad) { Write-Host ("  " + $v) }
+    return ($bad.Count -eq 0)
+}
+
+# Print the per-screen matrix and fail on any duplicate or reserved action.
+function Show-KeyMatrix {
+    $bad = @(Test-KeyLaw)
+    foreach ($name in @($script:ScreenKeyMap.Keys | Sort-Object)) {
+        $sec = $script:ScreenKeyMap[$name]
+        Write-Host ("[" + $name + "]")
+        if ($sec.List) { Write-Host ("  w/s,up/down -> " + $sec.Nav) }
+        if ($sec.Horizontal) { Write-Host ("  a/d,left/right -> " + $sec.HNav) }
+        if ($sec.List) { Write-Host "  pgup/pgdn -> page; home/end -> ends" }
+        if ("$($sec.EnterHint)") { Write-Host ("  enter -> " + $sec.EnterHint) }
+        foreach ($row in @($sec.Keys)) {
+            Write-Host ("  " + $row.Key + " -> " + $row.Action + $(if ($row.NeedsConfirm) { " (asks)" } else { "" }))
+        }
+        if ("$($sec.EscHint)") { Write-Host ("  esc/backspace -> " + $sec.EscHint) }
+    }
+    Write-Host ("keys: " + (Get-KeyBindingCount) + " bindings, " + $bad.Count + " violations")
+    foreach ($v in $bad) { Write-Host ("  " + $v) }
+    return ($bad.Count -eq 0)
+}

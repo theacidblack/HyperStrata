@@ -1,5 +1,31 @@
 # HyperStrata lab - task screen.
 
+# One plain sentence for the common build failures. The raw log stays above it;
+# this line says what to install or press, so a first build does not end on a
+# wall of CMake text.
+function Get-BuildFailHint($t) {
+    $s = [string]::Join(" ", @($t.Lines))
+    if ($s -match 'C1004') {
+        return "The CL variable broke the CUDA compiler. Close the lab, open it again, and build."
+    }
+    if ($s -match 'CMAKE_CUDA_COMPILER|nvcc.*not found|cuda.*not found|CUDA Toolkit') {
+        return "The CUDA compiler is missing. Install the NVIDIA CUDA Toolkit 13.x, then build."
+    }
+    if ($s -match 'CMAKE_CXX_COMPILER|CMAKE_GENERATOR|Visual Studio|vswhere|MSBuild') {
+        return "The C++ compiler is missing. Install Visual Studio 2022 Build Tools with the C++ workload."
+    }
+    if ($s -match 'LNK1136|LNK1107|LNK1181') {
+        return "A build file is broken. On Build, press N to clean, then B to build again."
+    }
+    if ($s -match 'FetchContent|Could not resolve|SSL|download|timed out') {
+        return "The first build could not download llama.cpp. Check the network, then press B."
+    }
+    if ($s -match 'No space left|not enough space|disk is full') {
+        return "The disk is full. Free about 10 GB, then press B to build again."
+    }
+    return "The last line above is the reason. Fix it, then press Enter to build again."
+}
+
 function Get-TaskStage($t) {
     $stage = "-"
     for ($i = $t.Lines.Count - 1; $i -ge 0; $i--) {
@@ -15,7 +41,7 @@ function Get-TaskStage($t) {
 
 function Get-TaskLine($line) {
     $s = "$line"
-    if ($s -match '^\s*\[stage\]') { return (CB $script:Text $s) }
+    if ($s -match '^\s*\[stage\]') { return (C $script:Text $s) }
     if ($s -match '^\s*\[WARN\]') { return (C $script:Warn $s) }
     if ($s -match '(?i)\berror\b|fatal error') { return (C $script:Bad $s) }
     return (C $script:Log $s)
@@ -35,14 +61,36 @@ function Screen-Task($lay) {
     elseif ($t.Done -and $t.Ok) { $status = "done"; $col = $script:Ok }
     elseif ($t.Done) { $status = "failed"; $col = $script:Bad }
 
-    [void]$body.Add("")
     [void]$body.Add("  " + (C $col ([string]$spin[$idx])) + "  " + (CB $script:Text $t.Title) + (Mute ("   " + [Math]::Round($elapsed.TotalSeconds, 1) + " s   " + $status)))
     $what = ""
     if ($t.Title -match '(?i)build') { $what = "Compiling the engine for this PC. The first build is the slow one; you can leave this screen." }
     elseif ($t.Title -match '(?i)start|load|model') { $what = "Reading the model and preparing its tokenizer. Wait for the next stage." }
+    if ($t.Note) { $what = "Nothing was started. The reason is below." }
     if ($what) { [void]$body.Add("  " + (Mute $what)) }
 
-    $n = [Math]::Max(2, $lay.Body - 5)
+    # The sentence comes after the log, never on top of it: the engine's own
+    # reason was the line this used to overwrite.
+    $failMsg = ""
+    if ($t.Done -and -not $t.Ok) {
+        if ($t.Note) { $failMsg = "$($t.Note)" }
+        elseif ("$($t.Title)" -match '(?i)build') { $failMsg = Get-BuildFailHint $t }
+        else {
+            $joined = [string]::Join(" ", @($t.Lines))
+            if ($joined -match "usage:\s*hyper") { $failMsg = "The engine rejected its arguments. The line above names the one it refused. Enter goes back." }
+            else { $failMsg = "The task failed. The last line above is the reason. Enter goes back." }
+        }
+    }
+    $room = $lay.Body
+    if ($failMsg) { $room = [Math]::Max(4, $lay.Body - 2) }
+    # The header above the log is a fixed height: title, the note (when shown),
+    # stage, bar, blank. Counting it exactly matters: one line short dropped the
+    # engine's reason, which is the last line of a failed run.
+    $hdr = 4
+    if ($what) { $hdr = 5 }
+    $n = [Math]::Max(2, $room - $hdr)
+    # The key handler pages by this exact room, so PageDown paints the next
+    # screen and never skips a line.
+    $script:TaskPage = $n
     $total = $t.Lines.Count
     $maxOff = [Math]::Max(0, $total - $n)
     if ($script:TaskFollow) { $script:TaskOff = 0 }
@@ -54,7 +102,7 @@ function Screen-Task($lay) {
     if ($total -gt 0) { $pct = [Math]::Round(100 * $end / $total) }
     $pos = "log  " + $total + " lines"
     if ($script:TaskOff -gt 0) { $pos += "   " + $pct + "%   paused   end to follow" } else { $pos += "   follow" }
-    [void]$body.Add("  " + (Mute "stage  ") + (C $script:Text (Get-TaskStage $t)) + (Mute ("     " + $pos)))
+    [void]$body.Add("  " + (Mute "stage  ") + (CB $script:Text (Get-TaskStage $t)) + (Mute ("     " + $pos)))
 
     $barW = [Math]::Max(10, $lay.Inner - 8)
     if ($t.Done) {
@@ -74,23 +122,17 @@ function Screen-Task($lay) {
         [void]$body.Add("  " + (Mute "Waiting for the engine to report. It is working."))
     } else {
         for ($i = $start; $i -lt $end; $i++) {
-            if ($body.Count -ge $lay.Body) { break }
+            if ($body.Count -ge $room) { break }
             [void]$body.Add("  " + (Get-TaskLine $t.Lines[$i]))
         }
     }
-    while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
+    while ($body.Count -lt $room) { [void]$body.Add("") }
 
-    if ($t.Done -and -not $t.Ok -and $body.Count -gt 0) {
-        $msg = "The task failed. The last error is above. Enter goes back."
-        $joined = [string]::Join(" ", @($t.Lines))
-        if ($joined -match "usage:\s*hyper") { $msg = "The engine rejected its arguments. The line above names the one it refused. Enter goes back." }
-        $body[$body.Count - 1] = "  " + (C $script:Bad $msg)
+    if ($failMsg) {
+        [void]$body.Add("  " + (C $script:Bad $failMsg))
+        while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
     }
-    if ($t.Done) {
-        $hint = (Hints @(@("w/s", "scroll"), @("tab", "tabs"), @("enter", "return")))
-    } else {
-        $hint = (Hints @(@("w/s", "scroll"), @("tab", "tabs"), @("esc", "leave running"), @("x", "cancel")))
-    }
+    $hint = (Get-ScreenHints "Task" $lay.Inner)
     return @{ Body = @($body); Hint = $hint; Title = $t.Title }
 }
 
@@ -99,15 +141,14 @@ function Handle-TaskKey($k) {
     if (-not $t) { $script:Mode = "tab"; return }
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
-    # Leaving this view never stops the run. Tabs, F-keys and the bar keys work
-    # from here, so a running model does not trap the whole app.
-    if ($kn -eq "Tab" -or $kn -eq "LeftArrow" -or $kn -eq "RightArrow" -or $kc -eq "[" -or $kc -eq "]" -or $kn -match '^F[1-6]$') {
-        $script:Mode = "tab"
-        $script:Focus = "body"
-        Handle-Key $k
-        return
-    }
-    $n = [Math]::Max(2, $script:Lay.Body - 5)
+    # Leaving this view never stops the run. Tab is the one tab key and the
+    # dispatcher closes this page before it moves; the function keys are not
+    # bound anywhere in the lab.
+    # One height for the paint and the page: the room the screen stored, so
+    # PageUp/PageDown move by exactly the lines on screen.
+    $n = 0
+    if ($null -ne $script:TaskPage) { $n = [int]$script:TaskPage }
+    if ($n -lt 2) { $n = [Math]::Max(2, $script:Lay.Body - 5) }
     $maxOff = [Math]::Max(0, $t.Lines.Count - $n)
     if ($kn -eq "UpArrow" -or $kc -eq "W") {
         $script:TaskOff++
@@ -141,16 +182,24 @@ function Handle-TaskKey($k) {
         $script:TaskFollow = $true
         return
     }
-    if ($kn -eq "Escape") {
+    if ($kn -eq "Escape" -or $kn -eq "Backspace") {
         if ($t.Done) {
-            $script:Task = $null
+            if (-not $t.Ok -and $script:Onboard) {
+                $script:Mode = "onboard"
+                $script:Onboard.Step = "engine"
+                return
+            }
             $script:Mode = "tab"
+            $kind = ""
+            try { $kind = "$($t.Stages[$t.Index].Kind)" } catch { }
+            if ($t.Ok -and $kind -eq "server") { $script:Tab = "Server" }
+            elseif ($t.Ok) { $script:Tab = "Launchers" }
             Reload-Catalog
             return
         }
         # Leave the screen; the task keeps running. X cancels it.
         $script:Mode = "tab"
-        Toast "the task keeps running; press B on the Build tab to return"
+        Toast "the task keeps running; press B to return"
         return
     }
     if ($kc -eq "X" -and -not $t.Done) {
@@ -158,9 +207,27 @@ function Handle-TaskKey($k) {
         return
     }
     if ($kn -eq "Enter" -and $t.Done) {
-        $script:Task = $null
+        $kind = ""
+        try { $kind = "$($t.Stages[$t.Index].Kind)" } catch { }
+        if (-not $t.Ok -and $script:Onboard) {
+            # Back to the engine step; the error stays on screen until then.
+            $script:Mode = "onboard"
+            $script:Onboard.Step = "engine"
+            return
+        }
         $script:Mode = "tab"
+        if ($t.Ok -and $kind -eq "server") {
+            # The run stays loaded: open its live page, keep the log one key away.
+            $script:Tab = "Server"
+        } elseif ($t.Ok) {
+            $script:Onboard = $null
+            $script:Tab = "Launchers"
+            Toast "engine ready: Enter starts the selected model"
+        } else {
+            $script:Task = $null
+        }
         Reload-Catalog
         return
     }
+    if ($kn -eq "Delete") { Toast "this screen has nothing to remove"; return }
 }

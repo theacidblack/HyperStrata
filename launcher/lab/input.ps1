@@ -1,4 +1,9 @@
 # HyperStrata lab - keyboard, overlays and dispatch.
+#
+# One rule set for every page: W/S move up and down, A/D move sideways only on
+# a page with a sideways axis and do nothing on the others. Tab is the only tab
+# key and it loops. There is no separate tab-bar focus, so a key never changes
+# meaning because of where the cursor was left. The key table lives in keys.ps1.
 
 function Get-KeyChar($k) {
     if ($null -eq $k.KeyChar) { return "" }
@@ -10,12 +15,15 @@ function Get-KeyChar($k) {
 
 function Is-Shift($k) { return (($k.Modifiers -band [ConsoleModifiers]::Shift) -ne 0) }
 
+function Get-AllTabs { return @($script:Tabs) + @($script:TabsRight) }
+
 function Step-Tab([int]$d) {
-    $i = [Array]::IndexOf($script:Tabs, $script:Tab)
+    $all = @(Get-AllTabs)
+    $i = [Array]::IndexOf($all, $script:Tab)
     if ($i -lt 0) { $i = 0 }
-    $i = ($i + $d + $script:Tabs.Count) % $script:Tabs.Count
-    $script:Tab = $script:Tabs[$i]
-    $script:Focus = "tabs"
+    $i = ($i + $d + $all.Count) % $all.Count
+    $script:Tab = $all[$i]
+    $script:Focus = "body"
     if (-not $script:Cat) { Reload-Catalog }
 }
 
@@ -34,11 +42,81 @@ function Request-Quit {
     $script:Confirm = @{ Text = $what; Kind = "quit" }
 }
 
-function Request-Stop {
+# Ctrl+C arrives as a key, so it uses the same question and the same y/n/Esc
+# answers as q. A second Ctrl+C never stacks a second question.
+function Request-CtrlC {
+    if ($script:Confirm) { return }
+    $script:Confirm = @{ Text = "stop the lab?"; Kind = "quit" }
+}
+
+# A modal belongs to the page it opened on. When a task or the setup step takes
+# the screen asynchronously, every question, text box and picker left over from
+# the old page goes with it. Help and the run itself are not modals.
+function Clear-Modal {
+    $script:Confirm = $null
+    $script:Edit = $null
+    $script:FlagEdit = $null
+    $script:Picker = $null
+    $script:EnginePick = $false
+    $script:CorePick = $false
+}
+
+# A remove question keeps the row it was asked about, not a bare position: the
+# catalog can be replaced while the question waits. The id answers when it is
+# carried; otherwise the captured title must still sit at that index.
+function Resolve-ConfirmModelIndex($c) {
+    if (-not $script:Cat) { return -1 }
+    $all = @($script:Cat.models)
+    $id = "$($c.Id)"
+    if ($id) {
+        for ($i = 0; $i -lt $all.Count; $i++) {
+            if ("$($all[$i].id)" -eq $id) { return $i }
+        }
+        return -1
+    }
+    $i = [int]$c.Index
+    if ($i -lt 0 -or $i -ge $all.Count) { return -1 }
+    if ("$($all[$i].title)" -ne "$($c.Title)") { return -1 }
+    return $i
+}
+
+function Get-ServerPortNow {
+    # A run that started a second ago is not in the 15-second cache, and a run
+    # whose process scan misses still holds its port. The port decides, so this
+    # never answers "nothing is running" for a live run.
+    $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
     $info = Get-ServerInfoCached
-    if (-not $info.Running) { Toast "nothing is running"; return }
     $port = $info.Port
-    $script:Confirm = @{ Text = ("stop the server on port " + $port + " and its engine?"); Kind = "stop"; Port = $port }
+    if ($info.Running) {
+        if (-not $port) { $port = 8080 }
+        return [int]$port
+    }
+    if ($port -and (Get-PortState $port)) { return [int]$port }
+    if (Get-PortState 8080) { return 8080 }
+    return $null
+}
+
+function Clear-RunState {
+    # The run's live state goes with the run: its cache, its wrapper id and its
+    # log tail. Called only after Stop-Server reports the port clear.
+    $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
+    $script:RunProcId = $null
+    $script:RunLauncherId = ""
+    $script:RunTail = @{ File = ""; Len = [long]0; Rest = ""; Lines = @() }
+    $script:RunTailAt = [datetime]::MinValue
+    $script:RunTap = $null
+    $script:RunTapAt = [datetime]::MinValue
+}
+
+function Request-Stop {
+    $port = Get-ServerPortNow
+    if (-not $port) { Toast "nothing is running"; return }
+    $holder = Get-PortHolder $port
+    if ($holder -and -not $holder.IsServer) {
+        Toast (Get-ForeignRefusal $port $holder)
+        return
+    }
+    $script:Confirm = @{ Text = "stop the lab's server, unload the model, and free the card?"; Kind = "stop"; Port = [int]$port }
 }
 
 function Apply-Input($in, [string]$value) {
@@ -50,9 +128,28 @@ function Apply-Input($in, [string]$value) {
         if ($script:EditIndex -ge 0 -and $script:EditIndex -lt @($script:Cat.models).Count) { $m = @($script:Cat.models)[$script:EditIndex] }
         if (-not $m) { return }
         $key = $in.Key
-        if ($key -eq "kv") { $m.kv = "q4_0"; Toast "KV stays q4_0"; return }
+        if ($key -eq "kv") {
+            $list = @(Get-KvFormats $m)
+            $pick = ""
+            foreach ($x in $list) { if ("$x" -eq $v.ToLowerInvariant()) { $pick = "$x" } }
+            if (-not $pick) {
+                Toast ("KV must be one of: " + ($list -join ", "))
+                return
+            }
+            $old = $m.kv
+            $m.kv = $pick
+            try { Save-Catalog $script:Cat } catch {
+                $m.kv = $old
+                Toast ("the change was not saved: " + $_.Exception.Message)
+                return
+            }
+            Reload-Catalog
+            Toast ("KV " + $pick)
+            return
+        }
         $intKeys = @("ctx", "threads", "batch", "window", "tail_skip", "swaps", "port", "vram_reserve")
         $fltKeys = @("temp", "top_p", "top_k", "min_p", "presence")
+        $old = $m.$key
         if ($intKeys -contains $key) {
             if ($v -notmatch '^\d+$') { Toast "enter a whole number"; return }
             $m.$key = [int]$v
@@ -62,7 +159,11 @@ function Apply-Input($in, [string]$value) {
         } else {
             $m.$key = $v
         }
-        Save-Catalog $script:Cat
+        try { Save-Catalog $script:Cat } catch {
+            $m.$key = $old
+            Toast ("the change was not saved: " + $_.Exception.Message)
+            return
+        }
         Reload-Catalog
         Toast ("set " + $key)
         return
@@ -74,9 +175,19 @@ function Apply-Input($in, [string]$value) {
             if ($v -notmatch '^build-[A-Za-z0-9._-]+$' -or $v -match '\.\.') { Toast "use a folder name like build-hyper"; return }
         }
         if ($v.Length -eq 0) { return }
+        $old = $b.($in.Key)
         $b.($in.Key) = $v
-        Save-BuildConfig $b
+        try { Save-BuildConfig $b } catch {
+            $b.($in.Key) = $old
+            Toast ("the change was not saved: " + $_.Exception.Message)
+            return
+        }
         Toast ("set " + $in.Key)
+        return
+    }
+    if ($in.Kind -eq "engine-keep") {
+        if ($v.Length -eq 0) { return }
+        Set-EngineKeepFromInput $v
         return
     }
     if ($in.Kind -eq "migrate") {
@@ -84,20 +195,46 @@ function Apply-Input($in, [string]$value) {
         Request-Migrate $v
         return
     }
+    if ($in.Kind -eq "engine-path") {
+        if ($v.Length -eq 0) { return }
+        Request-EngineInstall $v
+        return
+    }
+    if ($in.Kind -eq "source-path") {
+        if ($v.Length -eq 0) { return }
+        Request-EngineBuild $v
+        return
+    }
+    if ($in.Kind -eq "folder-add") {
+        if ($v.Length -eq 0) { return }
+        if (-not (Test-Path -LiteralPath $v -PathType Container)) { Toast "that folder does not exist"; return }
+        try { [void](Add-ModelFolder $v) } catch {
+            Toast ("the change was not saved: " + $_.Exception.Message)
+            return
+        }
+        Toast ("folder added: " + $v)
+        return
+    }
     if ($in.Kind -eq "picker-path") {
         if ($v.Length -eq 0) { return }
         $m = $in.Model
         if ($m) {
             if (-not (Test-Path $v)) { Toast "that path does not exist"; return }
+            $oldG = $m.gguf; $oldF = $m.family; $oldM = $m.mmproj
             $m.gguf = $v
             $fam = Get-FamilyGuess (Split-Path -Leaf $v)
             if ($fam) { $m.family = $fam }
             $mm = Find-Mmproj $v
             if ($mm) { $m.mmproj = $mm }
-            Save-Catalog $script:Cat
+            try { Save-Catalog $script:Cat } catch {
+                $m.gguf = $oldG; $m.family = $oldF; $m.mmproj = $oldM
+                Toast ("the change was not saved: " + $_.Exception.Message)
+                return
+            }
             Reload-Catalog
             Toast "path set"
         }
+        $script:Picker = $null
         $script:Mode = "editor"
         return
     }
@@ -131,7 +268,11 @@ function Apply-Input($in, [string]$value) {
         $new.name = $v
         $new.title = $v
         $script:Cat.models += $new
-        Save-Catalog $script:Cat
+        try { Save-Catalog $script:Cat } catch {
+            $script:Cat.models = @($script:Cat.models | Where-Object { "$($_.id)" -ne "$($new.id)" })
+            Toast ("the change was not saved: " + $_.Exception.Message)
+            return
+        }
         Reload-Catalog
         $script:EditIndex = @($script:Cat.models).Count - 1
         Toast ("copied to " + $v)
@@ -164,6 +305,41 @@ function Handle-InputKey($k) {
     }
 }
 
+function Handle-HelpKey($k) {
+    # Help owns every key. Only Esc, Backspace and ? close it; the navigation
+    # keys scroll the list by one row, one page, or to an end. Any other key is
+    # consumed here, so a stray letter never reaches a page action.
+    $kn = $k.Key.ToString()
+    if ($kn -eq "Escape" -or $kn -eq "Backspace") {
+        $script:HelpOpen = $false
+        $script:HelpOff = 0
+        return
+    }
+    $kc = Get-KeyChar $k
+    if ($kc -eq "?") {
+        $script:HelpOpen = $false
+        $script:HelpOff = 0
+        return
+    }
+    $room = [int]$script:HelpRoom
+    $lay = $script:Lay
+    if (-not $lay) { $lay = Get-Layout }
+    if ($room -lt 1) { $room = [Math]::Max(1, [int]$lay.Body) }
+    $total = [int]$script:HelpTotal
+    if ($total -lt 1) { $total = @(Get-HelpRows $lay).Count }
+    $off = [int]$script:HelpOff
+    $max = [Math]::Max(0, $total - $room)
+    if ($kn -eq "UpArrow" -or $kc -eq "W") { $off-- }
+    elseif ($kn -eq "DownArrow" -or $kc -eq "S") { $off++ }
+    elseif ($kn -eq "PageUp") { $off -= $room }
+    elseif ($kn -eq "PageDown") { $off += $room }
+    elseif ($kn -eq "Home") { $off = 0 }
+    elseif ($kn -eq "End") { $off = $max }
+    if ($off -lt 0) { $off = 0 }
+    if ($off -gt $max) { $off = $max }
+    $script:HelpOff = $off
+}
+
 function Handle-ConfirmKey($k) {
     $c = $script:Confirm
     if (-not $c) { return }
@@ -177,11 +353,38 @@ function Handle-ConfirmKey($k) {
                 $script:Quit = $true
             }
             "stop" {
-                $n = Stop-Server $c.Port
-                Toast ("stopped " + $n + " process tree(s)")
+                $r = Stop-Server $c.Port
+                if ($r -and $r.Ok) {
+                    Clear-RunState
+                    # The server task's only job was this run. Another task (a
+                    # build) is left alone.
+                    if ($script:Task) {
+                        $kind = ""
+                        try { $kind = "$($script:Task.Stages[$script:Task.Index].Kind)" } catch { }
+                        if ($kind -eq "server") {
+                            try { $script:Task.Done = $true; $script:Task.Ok = $false; $script:Task.Cancelled = $true } catch { }
+                            $script:Task = $null
+                        }
+                    }
+                    Toast "stopped; the model is unloaded and the card is free"
+                } elseif ($r -and $r.Refused) {
+                    Toast $r.Message
+                } else {
+                    $left = 0
+                    if ($r) { $left = [int]$r.Remaining }
+                    Toast ("stopped some processes; " + $left + " still running")
+                }
             }
             "build-plain" { Request-Build }
-            "remove-model" { Remove-ModelByIndex $c.Index; Toast ("removed " + $c.Title) }
+            "remove-model" {
+                $at = Resolve-ConfirmModelIndex $c
+                if ($at -lt 0) {
+                    Toast "that model is gone"
+                } else {
+                    Remove-ModelByIndex $at
+                    Toast ("removed " + $c.Title)
+                }
+            }
             "cancel-task" {
                 if ($script:Task -and -not $script:Task.Done) { Kill-Task; Toast "cancelled" }
                 else { Toast "already finished" }
@@ -192,7 +395,7 @@ function Handle-ConfirmKey($k) {
         }
         return
     }
-    if ($kc -eq "N" -or $kn -eq "Escape") { $script:Confirm = $null; return }
+    if ($kc -eq "N" -or $kn -eq "Escape" -or $kn -eq "Backspace") { $script:Confirm = $null; return }
 }
 
 function Invoke-TabKey($k) {
@@ -202,53 +405,96 @@ function Invoke-TabKey($k) {
         "Server"       { return (Handle-ServerKey $k) }
         "Architecture" { return (Handle-ArchKey $k) }
         "Heat Map"     { return (Handle-ExpertsKey $k) }
-        "Update"  { return (Handle-UpdateKey $k) }
-        default   { return (Handle-DashboardKey $k) }
+        "Logs"         { return (Handle-LogsKey $k) }
+        "Settings"     { return (Handle-SettingsKey $k) }
+        default        { return (Handle-DashboardKey $k) }
     }
 }
 
 function Handle-Key($k) {
-    if ($script:Edit) { Handle-InputKey $k; return }
-    if ($script:Confirm) { Handle-ConfirmKey $k; return }
-    switch ($script:Mode) {
-        "task"    { Handle-TaskKey $k; return }
-        "editor"  { Handle-EditorKey $k; return }
-        "preset"  { Handle-PresetKey $k; return }
-        "picker"  { Handle-PickerKey $k; return }
-        "logview" { Handle-LogViewKey $k; return }
-        "setup"   { Handle-SetupKey $k; return }
-    }
-    $kc = Get-KeyChar $k
-    $kn = $k.Key.ToString()
-    if ($kn -eq "Tab") {
-        if (Is-Shift $k) { Step-Tab -1 } else { Step-Tab 1 }
-        return
-    }
-    if ($kn -match '^F([1-6])$') { $script:Tab = $script:Tabs[[int]$Matches[1] - 1]; $script:Focus = "tabs"; return }
-    if ($kc -eq "[") { Step-Tab -1; return }
-    if ($kc -eq "]") { Step-Tab 1; return }
-    if ($kc -eq "Q") { Request-Quit; return }
-
-    if ($script:Focus -eq "tabs") {
-        if ($kc -eq "A" -or $kn -eq "LeftArrow") { Step-Tab -1; return }
-        if ($kc -eq "D" -or $kn -eq "RightArrow") { Step-Tab 1; return }
-        if ($kc -eq "S" -or $kn -eq "DownArrow" -or $kn -eq "Enter") { $script:Focus = "body"; return }
-        if ($kn -eq "Escape") {
-            if ($script:Tab -ne "Launchers") { $script:Tab = "Launchers"; $script:Focus = "tabs" }
+    # Help is a modal list. It takes the key before everything else, including
+    # Tab and Q, so only its own keys act while it is open.
+    if ($script:HelpOpen) { Handle-HelpKey $k; return }
+    # Tab is the one tab key and it always works. Anything open backs out first
+    # by its own Esc path (a text box closes without applying), then the tab
+    # moves. A page never changes under an overlay that is still open.
+    if ($k.Key.ToString() -eq "Tab") {
+        $guard = 0
+        while ($guard -lt 12) {
+            $open = ($script:Edit -or $script:Confirm -or $script:FlagEdit -or
+                     $script:Picker -or $script:EnginePick -or $script:CorePick -or $script:Mode -ne "tab")
+            if (-not $open) { break }
+            $esc = New-Object System.ConsoleKeyInfo([char]27, [ConsoleKey]::Escape, $false, $false, $false)
+            Handle-Key $esc
+            $guard++
+        }
+        if ($script:Mode -eq "tab") {
+            if (Is-Shift $k) { Step-Tab -1 } else { Step-Tab 1 }
         }
         return
     }
-
-    if ($kc -eq "A") { Step-Tab -1; return }
-    if ($kc -eq "D") { Step-Tab 1; return }
-    $handled = Invoke-TabKey $k
-    if ($handled) { return }
-    if ($kn -eq "LeftArrow") { Step-Tab -1; return }
-    if ($kn -eq "RightArrow") { Step-Tab 1; return }
-    if ($kn -eq "UpArrow" -or $kc -eq "W") { $script:Focus = "tabs"; return }
-    if ($kn -eq "Escape") {
-        $script:Focus = "tabs"
-        if ($script:Tab -ne "Launchers") { $script:Tab = "Launchers" }
+    if ($script:Edit) { Handle-InputKey $k; return }
+    if ($script:Confirm) { Handle-ConfirmKey $k; return }
+    $kc = Get-KeyChar $k
+    $kn = $k.Key.ToString()
+    # Q is global outside a text box, a question and help.
+    if ($kc -eq "Q" -and -not $script:FlagEdit) {
+        Request-Quit
         return
     }
+    # Help is one key from everywhere, including inside an edit page, but not
+    # while a flag text box is open. It opens at the top of the list.
+    if ($kc -eq "?" -and -not $script:FlagEdit) { $script:HelpOff = 0; $script:HelpOpen = $true; return }
+    # The page that is drawn owns the keys. A mode wins over a picker flag left
+    # over from the tab page, and the stale flag is cleared, never kept hidden.
+    if ($script:Mode -eq "tab") {
+        # The engine list and the core picker are tab overlays; only a tab page
+        # can hand them a key. The engine list is drawn first, so it wins.
+        if ($script:EnginePick) { [void](Handle-EngineListKey $k); return }
+        if ($script:CorePick) { Handle-CorePickKey $k; return }
+    } else {
+        if ($script:EnginePick -or $script:CorePick) {
+            $script:EnginePick = $false
+            $script:CorePick = $false
+        }
+        switch ($script:Mode) {
+            "task"    { Handle-TaskKey $k; return }
+            "editor"  { Handle-EditorKey $k; return }
+            "preset"  { Handle-PresetKey $k; return }
+            "picker"  { Handle-PickerKey $k; return }
+            "logview" { Handle-LogViewKey $k; return }
+            "setup"   { Handle-SetupKey $k; return }
+            "onboard" { Handle-OnboardKey $k; return }
+            "context" { Handle-ContextKey $k; return }
+        }
+    }
+
+    # Stop works from every page except Build, where X cleans the build folder.
+    if ($kc -eq "X" -and $script:Tab -ne "Build") {
+        # Never trust the 15-second cache here: a run can be a second old.
+        $port = Get-ServerPortNow
+        if ($port) { Request-Stop; return }
+    }
+    # A run that is still going, or one that just finished, is one key away from
+    # every page, Build included. Build's own B is the build question, so it
+    # only runs when no task exists.
+    if ($kc -eq "B" -and $script:Task) {
+        $script:Mode = "task"
+        $script:TaskOff = 0
+        $script:TaskFollow = $true
+        return
+    }
+
+    # The page gets the first look: it owns its sideways axis and its own keys.
+    $handled = Invoke-TabKey $k
+    if ($handled) { return }
+
+    # Not claimed: Backspace and Esc go back one level. A/D and the arrows do
+    # nothing here; they never change the tab. Tab is the only tab key.
+    if ($kn -eq "Backspace" -or $kn -eq "Escape") {
+        if ($script:Tab -ne "Launchers") { $script:Tab = "Launchers"; return }
+        Toast "q quits, ? shows every key"
+        return
+    }
+    if ($kn -eq "Delete") { Toast "this screen has nothing to remove"; return }
 }

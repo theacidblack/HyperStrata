@@ -3,7 +3,15 @@ param(
     [switch]$ConfigTest,
     [switch]$HomeTest,
     [switch]$HeatTest,
-    [switch]$DiscoverTest
+    [switch]$DiscoverTest,
+    [switch]$FrameTest,
+    [switch]$KeyTest,
+    [switch]$LoopTest,
+    [switch]$WindowTest,
+    [switch]$PerfTest,
+    [string]$View = "",
+    [int]$Width = 0,
+    [int]$Height = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,6 +28,7 @@ if ([string]::IsNullOrWhiteSpace($LabHome)) { $LabHome = Join-Path (Split-Path -
 if (-not (Test-Path $LabHome)) { New-Item -ItemType Directory -Path $LabHome -Force | Out-Null }
 $UserCatalog = Join-Path $LabHome "models.json"
 $BuildCfg    = Join-Path $LabHome "build.json"
+$SettingsFile = Join-Path $LabHome "settings.json"
 $Logs        = Join-Path $LabHome "logs"
 $Packs       = Join-Path $LabHome "packs"
 $BackupDir   = Join-Path $LabHome "backup"
@@ -33,6 +42,70 @@ if (-not (Test-Path $VisionExe) -and (Test-Path $VisionLegacy)) { $VisionExe = $
 $script:Engine = $Engine
 $script:VisionExe = $VisionExe
 
+# A failed event loop never shows a stack trace. The user gets one sentence;
+# this file gets the full detail.
+function Write-LabErrorLog($err) {
+    $dir = Join-Path $LabHome "logs"
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $file = $script:LabErrorPath
+    if (-not $file) { $file = Join-Path $dir "lab-error.log" }
+    $rows = @()
+    $rows += ("time: " + (Get-Date).ToString("yyyy-MM-dd HH:mm:ss"))
+    try { $rows += ("message: " + $err.Exception.Message) } catch { }
+    try { $rows += ("type: " + $err.Exception.GetType().FullName) } catch { }
+    try { if ($err.InvocationInfo) { $rows += ("at: " + $err.InvocationInfo.PositionMessage) } } catch { }
+    $rows += "script stack:"
+    $rows += @($err.ScriptStackTrace)
+    $rows += "detail:"
+    $rows += @(($err | Out-String -Width 200) -split "`r?`n")
+    $rows += ""
+    Add-Content -LiteralPath $file -Value $rows -Encoding UTF8
+    return $file
+}
+
+# A test must never read or write the owner's data folder. Each test that loads
+# the lab runs in a temporary home with the owner's files copied in, so a test
+# key press cannot leave a row behind. (It did: -KeyTest pressed N and saved a
+# blank "New model" row into the real catalog.)
+function New-TestHome {
+    $realHome = $LabHome
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("hyper-lab-test-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    foreach ($f in @("models.json", "build.json", "settings.json")) {
+        $src = Join-Path $realHome $f
+        if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $tmp $f) -Force }
+    }
+    $realLogs = Join-Path $realHome "logs"
+    if (Test-Path -LiteralPath $realLogs) { Copy-Item -LiteralPath $realLogs -Destination $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Path (Join-Path $tmp "packs") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $tmp "backup") -Force | Out-Null
+    return @{
+        Home = $tmp
+        Catalog = (Join-Path $tmp "models.json")
+        BuildCfg = (Join-Path $tmp "build.json")
+        Settings = (Join-Path $tmp "settings.json")
+        Logs = (Join-Path $tmp "logs")
+        Packs = (Join-Path $tmp "packs")
+        Backup = (Join-Path $tmp "backup")
+    }
+}
+
+function Use-TestHome($h) {
+    $env:LAB_HOME = $h.Home
+    $script:LabHome = $h.Home
+    $script:UserCatalog = $h.Catalog
+    $script:BuildCfg = $h.BuildCfg
+    $script:SettingsFile = $h.Settings
+    $script:Logs = $h.Logs
+    $script:Packs = $h.Packs
+    $script:BackupDir = $h.Backup
+    $script:Cat = $null
+}
+
+function Remove-TestHome($h) {
+    try { Remove-Item -LiteralPath $h.Home -Recurse -Force -ErrorAction Stop } catch { }
+}
+
 # ---------------------------------------------------------------------------
 # Console: VT sequences for color, UTF-8 for the frame characters.
 # Every glyph is built from a code point so this file stays pure ASCII
@@ -40,6 +113,9 @@ $script:VisionExe = $VisionExe
 # ---------------------------------------------------------------------------
 $script:E = [char]27
 $script:Ansi = -not [Console]::IsOutputRedirected
+$script:ConHandle = $null
+$script:PrevConMode = $null
+$script:ConModeRestoreCalls = 0
 try {
     Add-Type -Namespace Lab32 -Name Con -MemberDefinition @"
 [DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n);
@@ -48,9 +124,311 @@ try {
 "@ -ErrorAction Stop
     $hnd = [Lab32.Con]::GetStdHandle(-11)
     $mode = [uint32]0
-    if ([Lab32.Con]::GetConsoleMode($hnd, [ref]$mode)) { [void][Lab32.Con]::SetConsoleMode($hnd, $mode -bor 0x4) }
+    if ([Lab32.Con]::GetConsoleMode($hnd, [ref]$mode)) {
+        $script:ConHandle = $hnd
+        $script:PrevConMode = $mode
+        [void][Lab32.Con]::SetConsoleMode($hnd, $mode -bor 0x4)
+    }
     if (-not [Console]::IsOutputRedirected) { $script:Ansi = $true }
 } catch { }
+
+# Window placement. Full source because the P/Invoke set needs three structs.
+# Every call is best effort: a host that refuses it changes nothing.
+$script:WinOk = $false
+try {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+namespace Lab32 {
+    public static class Win {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }
+
+        [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+        [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+        [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+        [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+        [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+        [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+    }
+}
+"@ -ErrorAction Stop
+    $script:WinOk = $true
+} catch { }
+
+# Ctrl+C is a key, never an interrupt. TreatControlCAsInput is set before the
+# first paint and put back on every exit path. CancelKeyPress is a backstop for
+# a console host that resets the flag: its handler cancels the event and sets a
+# static flag the loop reads.
+$script:CtrlOk = $false
+try {
+    Add-Type -Namespace Lab32 -Name Ctrl -MemberDefinition @"
+public static volatile bool Requested = false;
+public static void OnCancel(object sender, System.ConsoleCancelEventArgs e) { e.Cancel = true; Requested = true; }
+public static System.ConsoleCancelEventHandler MakeHandler() { return new System.ConsoleCancelEventHandler(OnCancel); }
+"@ -ErrorAction Stop
+    $script:CtrlOk = $true
+} catch { }
+$script:TreatCtrlCHistory = New-Object System.Collections.ArrayList
+$script:TreatCtrlCValue = $null
+$script:TreatCtrlCApplied = $false
+$script:PrevTreatCtrlC = $null
+$script:TreatCtrlCSaved = $false
+$script:CancelHandler = $null
+
+function Set-LabTreatCtrlC([bool]$v) {
+    $script:TreatCtrlCValue = $v
+    $script:TreatCtrlCApplied = $false
+    try { [Console]::TreatControlCAsInput = $v; $script:TreatCtrlCApplied = $true } catch { }
+    [void]$script:TreatCtrlCHistory.Add($v)
+}
+function Get-LabTreatCtrlC {
+    try { return [Console]::TreatControlCAsInput } catch { return $null }
+}
+function Install-LabCancelHandler {
+    if (-not $script:CtrlOk) { return $false }
+    if ($script:CancelHandler) { return $true }
+    try {
+        $script:CancelHandler = [Lab32.Ctrl]::MakeHandler()
+        [Console]::add_CancelKeyPress($script:CancelHandler)
+        return $true
+    } catch {
+        $script:CancelHandler = $null
+        return $false
+    }
+}
+function Remove-LabCancelHandler {
+    if ($script:CancelHandler) {
+        try { [Console]::remove_CancelKeyPress($script:CancelHandler) } catch { }
+        $script:CancelHandler = $null
+    }
+}
+function Test-LabCancelRequested {
+    if (-not $script:CtrlOk) { return $false }
+    try { return [Lab32.Ctrl]::Requested } catch { return $false }
+}
+function Clear-LabCancelRequested {
+    if (-not $script:CtrlOk) { return }
+    try { [Lab32.Ctrl]::Requested = $false } catch { }
+}
+
+# One exit path for the console. It shows the cursor, leaves the alternate
+# screen only if it was entered, restores the saved console mode and puts back
+# the previous TreatControlCAsInput. Safe to call more than once.
+function Restore-LabConsole {
+    $script:ConsoleRestoreCount = 1 + [int]$script:ConsoleRestoreCount
+    try {
+        if (Get-Command Write-LabRaw -ErrorAction SilentlyContinue) {
+            Write-LabRaw "$script:E[?25h$script:E[0m"
+            if ($script:AltOk) {
+                Write-LabRaw "$script:E[?1049l"
+                $script:AltOk = $false
+            }
+        } else {
+            [Console]::Out.Write("$script:E[?25h$script:E[0m")
+            if ($script:AltOk) {
+                [Console]::Out.Write("$script:E[?1049l")
+                $script:AltOk = $false
+            }
+            [Console]::Out.Flush()
+        }
+    } catch { }
+    if ($null -ne $script:PrevConMode) {
+        $script:ConModeRestoreCalls = 1 + [int]$script:ConModeRestoreCalls
+        try { [void][Lab32.Con]::SetConsoleMode([IntPtr]$script:ConHandle, [uint32]$script:PrevConMode); $script:ConModeRestored = $true } catch { }
+    }
+    if ($script:TreatCtrlCSaved) { Set-LabTreatCtrlC ([bool]$script:PrevTreatCtrlC) }
+}
+
+# --- Window grid and placement ---------------------------------------------
+# Pure maths: centre a window in a work area, then clamp so no edge leaves it.
+# A window larger than the work area starts at the work-area left/top.
+function Get-LabCenterPos([int]$WinW, [int]$WinH, [int]$L, [int]$T, [int]$R, [int]$B) {
+    $workW = $R - $L
+    $workH = $B - $T
+    if ($workW -lt 1) { $workW = 1 }
+    if ($workH -lt 1) { $workH = 1 }
+    $x = $L + [int][Math]::Floor(($workW - $WinW) / 2)
+    $y = $T + [int][Math]::Floor(($workH - $WinH) / 2)
+    if ($WinW -ge $workW) {
+        $x = $L
+    } else {
+        if ($x -lt $L) { $x = $L }
+        if (($x + $WinW) -gt $R) { $x = $R - $WinW }
+        if ($x -lt $L) { $x = $L }
+    }
+    if ($WinH -ge $workH) {
+        $y = $T
+    } else {
+        if ($y -lt $T) { $y = $T }
+        if (($y + $WinH) -gt $B) { $y = $B - $WinH }
+        if ($y -lt $T) { $y = $T }
+    }
+    return @{ X = $x; Y = $y }
+}
+
+function Get-LabWindowWorkArea($Handle) {
+    if (-not $script:WinOk) { return $null }
+    $mi = [Lab32.Win+MONITORINFO]::new()
+    $mi.cbSize = [Runtime.InteropServices.Marshal]::SizeOf([type][Lab32.Win+MONITORINFO])
+    $mon = [Lab32.Win]::MonitorFromWindow($Handle, 2)
+    if ($mon -ne [IntPtr]::Zero) {
+        $mi = [Lab32.Win+MONITORINFO]::new()
+        $mi.cbSize = [Runtime.InteropServices.Marshal]::SizeOf([type][Lab32.Win+MONITORINFO])
+        if ([Lab32.Win]::GetMonitorInfo($mon, [ref]$mi)) {
+            return @{ Left = $mi.rcWork.Left; Top = $mi.rcWork.Top; Right = $mi.rcWork.Right; Bottom = $mi.rcWork.Bottom }
+        }
+    }
+    # Fall back to the primary monitor.
+    $mon = [Lab32.Win]::MonitorFromWindow([IntPtr]::Zero, 1)
+    if ($mon -ne [IntPtr]::Zero) {
+        $mi = [Lab32.Win+MONITORINFO]::new()
+        $mi.cbSize = [Runtime.InteropServices.Marshal]::SizeOf([type][Lab32.Win+MONITORINFO])
+        if ([Lab32.Win]::GetMonitorInfo($mon, [ref]$mi)) {
+            return @{ Left = $mi.rcWork.Left; Top = $mi.rcWork.Top; Right = $mi.rcWork.Right; Bottom = $mi.rcWork.Bottom }
+        }
+    }
+    # Last fallback: the screen bounds.
+    $sw = [Lab32.Win]::GetSystemMetrics(0)
+    $sh = [Lab32.Win]::GetSystemMetrics(1)
+    if ($sw -lt 1 -or $sh -lt 1) { return $null }
+    return @{ Left = 0; Top = 0; Right = $sw; Bottom = $sh }
+}
+
+# $null handle means the real console window. IntPtr.Zero is an explicit
+# "there is no window" and returns at once.
+function Center-LabWindow($Handle = $null, [switch]$Redirected) {
+    try {
+        if ($Redirected) { return }
+        try { if ([Console]::IsOutputRedirected) { return } } catch { return }
+        if (-not $script:WinOk) { return }
+        $h = $Handle
+        if ($null -eq $h) { $h = [Lab32.Win]::GetConsoleWindow() }
+        if ($h -eq [IntPtr]::Zero -or $null -eq $h) { return }
+        $r = [Lab32.Win+RECT]::new()
+        if (-not [Lab32.Win]::GetWindowRect($h, [ref]$r)) { return }
+        $ww = [int]($r.Right - $r.Left)
+        $wh = [int]($r.Bottom - $r.Top)
+        if ($ww -lt 1 -or $wh -lt 1) { return }
+        $wa = Get-LabWindowWorkArea $h
+        if ($null -eq $wa) { return }
+        $p = Get-LabCenterPos $ww $wh $wa.Left $wa.Top $wa.Right $wa.Bottom
+        [void][Lab32.Win]::SetWindowPos($h, [IntPtr]::Zero, [int]$p.X, [int]$p.Y, 0, 0, 0x15)
+    } catch { }
+}
+
+# The four grid steps, in order, through callbacks so a test can prove the
+# order without touching the console. Each production callback catches its own
+# failure, so one refused step never stops the rest.
+function Invoke-LabWindowGrid($State, $Grow, $SetWin, $Shrink, $Center) {
+    $w = [int]$State.W
+    $h = [int]$State.H
+    $bw = [int]$State.BufferW
+    $bh = [int]$State.BufferH
+    if ($bw -lt $w -or $bh -lt $h) {
+        & $Grow ([Math]::Max($w, $bw)) ([Math]::Max($h, $bh))
+    }
+    & $SetWin $w $h
+    & $Shrink $w $h
+    & $Center
+}
+
+# The start order, in one place so a test can prove it: size and centre, load,
+# centre again after the host has had its first chance to place the window,
+# then the first frame. Nothing after this moves the window.
+function Invoke-LabStartup($Size, $Load, $Center, $Paint) {
+    & $Size
+    & $Load
+    & $Center
+    & $Paint
+}
+
+function Resize-LabConsoleWindow {
+    $w = 0; $h = 0; $bw = 0; $bh = 0; $maxW = 0; $maxH = 0
+    try {
+        $w = [Console]::WindowWidth
+        $h = [Console]::WindowHeight
+        $bw = [Console]::BufferWidth
+        $bh = [Console]::BufferHeight
+        $maxW = [Console]::LargestWindowWidth
+        $maxH = [Console]::LargestWindowHeight
+    } catch { return }
+    if ($w -lt 1 -or $h -lt 1) { return }
+    # The size rule: a cramped window becomes at least 100x30, at most 120x38,
+    # and never larger than this host allows. A window already larger is left
+    # as the user set it; only its buffer is made to match.
+    if ($w -lt 100 -or $h -lt 30) {
+        $tw = [Math]::Min(120, $maxW)
+        $th = [Math]::Min(38, $maxH)
+        if ($tw -ge 100 -and $th -ge 30) { $w = $tw; $h = $th }
+    }
+    $state = @{ W = $w; H = $h; BufferW = $bw; BufferH = $bh }
+    $grow = { param($gw, $gh) try { [Console]::SetBufferSize([int]$gw, [int]$gh) } catch { } }
+    $setWin = { param($sw, $sh) try { [Console]::SetWindowSize([int]$sw, [int]$sh) } catch { } }
+    $shrink = { param($kw, $kh) try { [Console]::SetBufferSize([int]$kw, [int]$kh) } catch { } }
+    $center = { try { Center-LabWindow } catch { } }
+    Invoke-LabWindowGrid $state $grow $setWin $shrink $center
+}
+
+function Show-WindowTest {
+    $script:WindowBad = 0
+    $script:WindowChecks = 0
+    function CheckW([string]$what, [bool]$ok) {
+        $script:WindowChecks = 1 + [int]$script:WindowChecks
+        if (-not $ok) {
+            Write-Host ("FAIL " + $what)
+            $script:WindowBad = 1 + [int]$script:WindowBad
+        }
+    }
+    $p = Get-LabCenterPos 100 30 0 0 1920 1040
+    CheckW "100x30 in a 1920x1040 work area lands at 910,505" (($p.X -eq 910) -and ($p.Y -eq 505))
+    $p = Get-LabCenterPos 2000 30 0 0 1920 1040
+    CheckW "a window wider than the work area clamps to the left edge" ($p.X -eq 0)
+    $p = Get-LabCenterPos 100 2000 0 0 1920 1040
+    CheckW "a window taller than the work area keeps the work-area top" ($p.Y -eq 0)
+
+    $zeroOk = $true
+    try { Center-LabWindow ([IntPtr]::Zero) } catch { $zeroOk = $false }
+    CheckW "a zero handle is a quiet no-op" $zeroOk
+    $redirOk = $true
+    try { Center-LabWindow -Redirected } catch { $redirOk = $false }
+    CheckW "redirected output is a quiet no-op" $redirOk
+
+    $script:WindowTestCalls = New-Object System.Collections.ArrayList
+    $state = @{ W = 120; H = 40; BufferW = 80; BufferH = 20 }
+    $grow = { param($gw, $gh) [void]$script:WindowTestCalls.Add("grow") }
+    $setWin = { param($sw, $sh) [void]$script:WindowTestCalls.Add("set") }
+    $shrink = { param($kw, $kh) [void]$script:WindowTestCalls.Add("shrink") }
+    $center = { [void]$script:WindowTestCalls.Add("center") }
+    Invoke-LabWindowGrid $state $grow $setWin $shrink $center
+    $seq = (@($script:WindowTestCalls) -join ",")
+    CheckW "the grid grows, sets, shrinks, then centers" ($seq -eq "grow,set,shrink,center")
+
+    # The start order: size+centre, load, centre again, first frame. The second
+    # centre is the one that beats the host placing the window after its first
+    # write, and it still runs before any frame.
+    $script:WindowTestCalls = New-Object System.Collections.ArrayList
+    $size = {
+        [void]$script:WindowTestCalls.Add("size")
+        [void]$script:WindowTestCalls.Add("center")
+    }
+    $load = { [void]$script:WindowTestCalls.Add("load") }
+    $again = { [void]$script:WindowTestCalls.Add("center") }
+    $paint = { [void]$script:WindowTestCalls.Add("paint") }
+    Invoke-LabStartup $size $load $again $paint
+    $seq = (@($script:WindowTestCalls) -join ",")
+    CheckW "size, centre, load, centre, first frame" ($seq -eq "size,center,load,center,paint")
+    $script:WindowTestCalls = $null
+
+    $bad = [int]$script:WindowBad
+    if ($bad -eq 0) { Write-Host ("window ok: " + $script:WindowChecks + " checks") }
+    else { Write-Host ("window failed: " + $bad + " of " + $script:WindowChecks) }
+    return ($bad -eq 0)
+}
 
 $script:Unicode = $false
 try {
@@ -79,8 +457,10 @@ try { $Host.UI.RawUI.WindowTitle = "HyperStrata Lab" } catch { }
 # Load the lab. Each file owns one concern.
 # ---------------------------------------------------------------------------
 . (Join-Path $LabCode "theme.ps1")
+. (Join-Path $LabCode "flags.ps1")
 . (Join-Path $LabCode "gguf.ps1")
 . (Join-Path $LabCode "state.ps1")
+. (Join-Path $LabCode "keys.ps1")
 . (Join-Path $LabCode "frame.ps1")
 . (Join-Path $LabCode "data.ps1")
 . (Join-Path $LabCode "live.ps1")
@@ -96,7 +476,10 @@ try { $Host.UI.RawUI.WindowTitle = "HyperStrata Lab" } catch { }
 . (Join-Path $LabCode "screens\server.ps1")
 . (Join-Path $LabCode "screens\arch.ps1")
 . (Join-Path $LabCode "screens\logview.ps1")
-. (Join-Path $LabCode "screens\update.ps1")
+. (Join-Path $LabCode "screens\engine.ps1")
+. (Join-Path $LabCode "screens\onboard.ps1")
+. (Join-Path $LabCode "screens\context.ps1")
+. (Join-Path $LabCode "screens\settings.ps1")
 . (Join-Path $LabCode "screens\picker.ps1")
 . (Join-Path $LabCode "screens\task.ps1")
 . (Join-Path $LabCode "screens\setup.ps1")
@@ -114,29 +497,34 @@ if ($DiscoverTest) {
 }
 
 if ($HeatTest) {
+    # The fit suite builds synthetic profiles in %TEMP%; no catalog is needed.
+    $ok = Show-HeatFitTest
+    # An optional real profile still renders the older raw dump, so a hand-made
+    # file can be eyeballed without the interactive lab.
     $file = $env:LAB_PROFILE
-    if (-not $file -or -not (Test-Path $file)) { Write-Host "set LAB_PROFILE to an expert-profile.txt"; exit 1 }
-    $heat = Get-Heat $file
-    $max = [long]1
-    foreach ($l in $heat.Counts.Keys) { foreach ($e in $heat.Counts[$l].Keys) { if ($heat.Counts[$l][$e] -gt $max) { $max = $heat.Counts[$l][$e] } } }
-    $esc = [char]27
-    $cols = 64
-    Write-Host ("$($heat.Layers) layers x $($heat.Experts) experts, $($heat.Total) uses, peak $max")
-    $l = 0
-    while ($l -lt [math]::Min($heat.Layers, 41)) {
-        $line = "  L" + $l.ToString("00") + " "
-        $e = 0
-        while ($e -lt [math]::Min($heat.Experts, $cols)) {
-            $c = 0
-            if ($heat.Counts.ContainsKey($l) -and $heat.Counts[$l].ContainsKey($e)) { $c = $heat.Counts[$l][$e] }
-            if ($c -eq 0) { $line += $esc + "[38;2;22;22;22m." }
-            else { $line += $esc + "[38;2;" + (Get-HeatColor ([double]$c / [double]$max)) + "m#" }
-            $e++
+    if ($file -and (Test-Path -LiteralPath $file)) {
+        $heat = Get-Heat $file
+        $max = [long]1
+        foreach ($l in $heat.Counts.Keys) { foreach ($e in $heat.Counts[$l].Keys) { if ($heat.Counts[$l][$e] -gt $max) { $max = $heat.Counts[$l][$e] } } }
+        $esc = [char]27
+        $cols = 64
+        Write-Host ("$($heat.Layers) layers x $($heat.Experts) experts, $($heat.Total) uses, peak $max")
+        $l = 0
+        while ($l -lt [math]::Min($heat.Layers, 41)) {
+            $line = "  L" + $l.ToString("00") + " "
+            $e = 0
+            while ($e -lt [math]::Min($heat.Experts, $cols)) {
+                $c = 0
+                if ($heat.Counts.ContainsKey($l) -and $heat.Counts[$l].ContainsKey($e)) { $c = $heat.Counts[$l][$e] }
+                if ($c -eq 0) { $line += $esc + "[38;2;22;22;22m." }
+                else { $line += $esc + "[38;2;" + (Get-HeatColor ([double]$c / [double]$max)) + "m#" }
+                $e++
+            }
+            Write-Host ($line + $esc + "[0m")
+            $l++
         }
-        Write-Host ($line + $esc + "[0m")
-        $l++
     }
-    exit 0
+    exit $(if ($ok) { 0 } else { 1 })
 }
 
 if ($ConfigTest) {
@@ -158,11 +546,270 @@ if ($ConfigTest) {
     exit 0
 }
 
-if ($SelfTest) { Show-SelfTest; exit 0 }
+if ($SelfTest) {
+    Show-SelfTest
+    $regOk = Show-FlagRegistryCheck
+    $keyOk = Show-KeyCheck
+    exit $(if ($regOk -and $keyOk) { 0 } else { 1 })
+}
+
+if ($KeyTest) {
+    $th = New-TestHome
+    Use-TestHome $th
+    Load-All
+    $ok = Show-KeyMatrix
+    $contract = Show-KeyContractTest
+    Remove-TestHome $th
+    exit $(if ($ok -and $contract) { 0 } else { 1 })
+}
+
+if ($LoopTest) {
+    $th = New-TestHome
+    Use-TestHome $th
+    Load-All
+    $ok = Show-LoopTest
+    Remove-TestHome $th
+    exit $(if ($ok) { 0 } else { 1 })
+}
+
+if ($WindowTest) {
+    $ok = Show-WindowTest
+    exit $(if ($ok) { 0 } else { 1 })
+}
+
+if ($FrameTest) {
+    # Render every page at every supported size and check the exact grid.
+    # Escapes stay on so the check measures what Paint will write.
+    $th = New-TestHome
+    Use-TestHome $th
+    $script:Ansi = $true
+    $wasW = $script:ForceW; $wasH = $script:ForceH
+    $sizes = @(@(54, 14), @(80, 24), @(100, 30), @(118, 32), @(140, 45), @(200, 50), @(40, 10))
+    $bad = 0
+    $checked = 0
+    $script:Confirm = $null
+    Load-All
+    foreach ($sz in $sizes) {
+        $script:ForceW = $sz[0]
+        $script:ForceH = $sz[1]
+        $lay = Get-Layout
+        $modes = New-Object System.Collections.ArrayList
+        foreach ($t in @(Get-AllTabs)) { [void]$modes.Add(@{ M = "tab"; T = $t; N = $t }) }
+        [void]$modes.Add(@{ M = "onboard"; T = "Launchers"; N = "onboard welcome"; O = "welcome" })
+        [void]$modes.Add(@{ M = "onboard"; T = "Launchers"; N = "onboard engine"; O = "engine" })
+        [void]$modes.Add(@{ M = "context"; T = "Launchers"; N = "context" })
+        foreach ($case in $modes) {
+            $script:Mode = $case.M
+            $script:Tab = $case.T
+            $script:Onboard = $null
+            if ($case.M -eq "onboard") { $script:Onboard = @{ Step = $case.O } }
+            if ($case.M -eq "context") { $script:CtxIndex = 0; $script:CtxSel = 2 }
+            $page = Get-Screen $lay
+            $lines = @(Build-Lines $lay $page)
+            $checked++
+            if ($lay.TooSmall) { continue }
+            if ($lines.Count -ne $lay.H) {
+                Write-Host ("FAIL " + $case.N + " " + $lay.W + "x" + $lay.H + ": " + $lines.Count + " rows")
+                $bad++
+                continue
+            }
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+                $vis = Vis $lines[$i]
+                if ($vis.Length -ne $lay.W) {
+                    Write-Host ("FAIL " + $case.N + " " + $lay.W + "x" + $lay.H + " row " + $i + ": " + $vis.Length + " cells")
+                    $bad++
+                    break
+                }
+            }
+        }
+    }
+    # The two longest questions a page can ask. Every word, and [y/N], must be
+    # on the frame at all three sizes; a cut word fails the check.
+    $script:Mode = "tab"
+    $script:Tab = "Launchers"
+    $script:HelpOpen = $false
+    $script:Onboard = $null
+    $asks = @(
+        "delete build folder D:\Models\build-hyper (1234 MB)? it holds build files only; the engine and your settings stay",
+        "delete build folder D:\Models\build-hyper first, then build again from the start? it holds build files only; the engine and your settings stay"
+    )
+    foreach ($sz in @(@(54, 14), @(80, 24), @(120, 40))) {
+        $script:ForceW = $sz[0]
+        $script:ForceH = $sz[1]
+        $lay = Get-Layout
+        foreach ($q in $asks) {
+            $script:Confirm = @{ Text = $q }
+            $checked++
+            $page = Get-Screen $lay
+            $lines = @(Build-Lines $lay $page)
+            if ($lines.Count -ne $lay.H) {
+                Write-Host ("FAIL confirm " + $lay.W + "x" + $lay.H + ": " + $lines.Count + " rows")
+                $bad++
+                continue
+            }
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+                $vis = Vis $lines[$i]
+                if ($vis.Length -ne $lay.W) {
+                    Write-Host ("FAIL confirm " + $lay.W + "x" + $lay.H + " row " + $i + ": " + $vis.Length + " cells")
+                    $bad++
+                    break
+                }
+            }
+            $flat = (($lines | ForEach-Object { Vis $_ }) -join " ")
+            $flat = [regex]::Replace($flat, "\s+", " ")
+            if (-not $flat.Contains("[y/N]")) {
+                Write-Host ("FAIL confirm " + $lay.W + "x" + $lay.H + ": no [y/N]")
+                $bad++
+            }
+            foreach ($word in @($q -split "\s+")) {
+                if (-not $flat.Contains($word)) {
+                    Write-Host ("FAIL confirm " + $lay.W + "x" + $lay.H + ": lost " + $word)
+                    $bad++
+                }
+            }
+        }
+    }
+    # The boot show is a frame too. Every row must be exactly the window width,
+    # or a wide row wraps and desyncs the screen.
+    foreach ($bsz in @(@(54, 14), @(80, 24), @(100, 30), @(120, 40), @(200, 50))) {
+        $script:ForceW = $bsz[0]
+        $script:ForceH = $bsz[1]
+        foreach ($el in @(0, 40, 120, 200, 330, 500, 700, 900, 1200, 1700, 2099)) {
+            $checked++
+            $rows = @(Get-BootLines $el $bsz[0] $bsz[1])
+            if ($rows.Count -ne $bsz[1]) {
+                Write-Host ("FAIL boot " + $bsz[0] + "x" + $bsz[1] + " at " + $el + " ms: " + $rows.Count + " rows")
+                $bad++
+                continue
+            }
+            $frameBad = $false
+            for ($i = 0; $i -lt $rows.Count; $i++) {
+                $cells = (Vis $rows[$i]).Length
+                if ($cells -ne $bsz[0]) {
+                    Write-Host ("FAIL boot " + $bsz[0] + "x" + $bsz[1] + " at " + $el + " ms row " + $i + ": " + $cells + " cells")
+                    $frameBad = $true
+                }
+            }
+            if ($frameBad) { $bad++ }
+        }
+    }
+    $script:Confirm = $null
+    $script:Mode = "tab"
+    $script:Onboard = $null
+    $script:ForceW = $wasW; $script:ForceH = $wasH
+    if ($bad -eq 0) { Write-Host ("frame ok: " + $checked + " page and size combinations") }
+    else { Write-Host ("frame failed: " + $bad + " of " + $checked) }
+    Remove-TestHome $th
+    exit $(if ($bad -eq 0) { 0 } else { 1 })
+}
+
+if ($PerfTest) {
+    # Every page is timed at 120x40, the lab's own window. The run uses a
+    # temporary home: the owner's files are copied in and read, never written.
+    $realHome = $LabHome
+    $tmpHome = Join-Path ([IO.Path]::GetTempPath()) ("hyper-lab-perftest-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmpHome -Force | Out-Null
+    foreach ($f in @("models.json", "build.json", "settings.json")) {
+        $src = Join-Path $realHome $f
+        if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $tmpHome $f) -Force }
+    }
+    # The Logs page reads the log folder, so the copy carries it too. A missing
+    # folder is a cheap page and would hide a slow one.
+    $realLogs = Join-Path $realHome "logs"
+    if (Test-Path -LiteralPath $realLogs) { Copy-Item -LiteralPath $realLogs -Destination $tmpHome -Recurse -Force -ErrorAction SilentlyContinue }
+    $env:LAB_HOME = $tmpHome
+    $LabHome = $tmpHome
+    $UserCatalog = Join-Path $tmpHome "models.json"
+    $BuildCfg = Join-Path $tmpHome "build.json"
+    $SettingsFile = Join-Path $tmpHome "settings.json"
+    $Logs = Join-Path $tmpHome "logs"
+    $Packs = Join-Path $tmpHome "packs"
+    $BackupDir = Join-Path $tmpHome "backup"
+    $script:Specs = $null
+    $script:Build = $null
+    $script:Cat = $null
+    $script:BuildPageState = $null
+    $script:PresetProblemCache = $null
+    $script:BuildHintKey = $null
+    $script:BuildHint = $null
+    Load-All
+    $script:Ansi = $true
+    $script:ForceW = 120
+    $script:ForceH = 40
+    $script:Confirm = $null
+    $script:Edit = $null
+    $script:HelpOpen = $false
+    $script:Mode = "tab"
+    $script:Onboard = $null
+    $script:Prev = @()
+    $lay = Get-Layout
+    $script:Lay = $lay
+    $bad = @()
+    $rows = @()
+    $worstTab = ""
+    $worstMs = 0.0
+    $n = 20
+    foreach ($t in @(Get-AllTabs)) {
+        $script:Tab = $t
+        [void](Get-Screen $lay)
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        for ($i = 0; $i -lt $n; $i++) { [void](Get-Screen $lay) }
+        $sw.Stop()
+        $ms = $sw.Elapsed.TotalMilliseconds / $n
+        $rows += [pscustomobject]@{ Tab = $t; Ms = $ms }
+        if ($ms -gt $worstMs) { $worstMs = $ms; $worstTab = $t }
+        if ($ms -ge 33) { $bad += ("page " + $t + " at " + [Math]::Round($ms, 1) + " ms, at or above 33 ms") }
+    }
+    foreach ($r in $rows) { Write-Host ("{0,-14} {1,7:N1} ms/frame" -f $r.Tab, $r.Ms) }
+    Write-Host ("worst page:    {0} {1:N1} ms" -f $worstTab, $worstMs)
+    # One key dispatch: the cheapest thing a user presses must also be cheap.
+    $script:Tab = "Build"
+    $down = New-ContractKey "DOWN"
+    [void](Handle-Key $down)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    [void](Handle-Key $down)
+    $sw.Stop()
+    $keyMs = $sw.Elapsed.TotalMilliseconds
+    Write-Host ("key dispatch:  {0:N1} ms" -f $keyMs)
+    if ($keyMs -gt 50) { $bad += ("key dispatch at " + [Math]::Round($keyMs, 1) + " ms, above 50 ms") }
+    # The paint cost of one finished Build page: rows and diff only, so the
+    # number says what a repaint adds on top of the screen.
+    $script:BuildOff = 0
+    $page = Get-Screen $lay
+    $script:TestCapture = New-Object System.Text.StringBuilder
+    Paint $lay $page
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    for ($i = 0; $i -lt $n; $i++) { Paint $lay $page }
+    $sw.Stop()
+    $script:TestCapture = $null
+    Write-Host ("paint:         {0:N1} ms, rows and diff only" -f ($sw.Elapsed.TotalMilliseconds / $n))
+    $script:ForceW = 0
+    $script:ForceH = 0
+    try { Remove-Item -LiteralPath $tmpHome -Recurse -Force -ErrorAction Stop } catch { }
+    if ($bad.Count -gt 0) {
+        foreach ($x in $bad) { Write-Host ("perf failed: " + $x) }
+        exit 1
+    }
+    Write-Host ("perf ok: " + $rows.Count + " pages, worst " + $worstTab + " " + [Math]::Round($worstMs, 1) + " ms")
+    exit 0
+}
 
 if ($HomeTest) {
     Load-All
     if ($env:LAB_MODEL) { $script:Cat.models[0].gguf = $env:LAB_MODEL }
+    if ($Width -gt 0 -and $Height -gt 0) { $script:ForceW = $Width; $script:ForceH = $Height }
+    if ($View) {
+        if ($View -like "onboard-*") {
+            $script:Mode = "onboard"
+            $script:Onboard = @{ Step = $View.Substring(8) }
+        } elseif ($View -eq "context") {
+            $script:Mode = "context"
+            $script:CtxIndex = 0
+            $script:CtxSel = 2
+        } else {
+            $script:Tab = $View
+        }
+    }
     $L = Get-Layout
     Paint $L (Get-Screen $L)
     exit 0
@@ -174,35 +821,51 @@ if ($HomeTest) {
 # The window is ours from the first millisecond: size it if it is cramped, take
 # the alternate screen before loading a single module, and restore both on every
 # exit path including an exception during load.
-try {
-    if ([Console]::WindowWidth -lt 100 -or [Console]::WindowHeight -lt 30) {
-        $w = [Math]::Min(120, [Console]::LargestWindowWidth)
-        $h = [Math]::Min(38, [Console]::LargestWindowHeight)
-        if ($w -ge 100 -and $h -ge 30) {
-            if ([Console]::BufferWidth -lt $w) { [Console]::SetBufferSize($w, [Math]::Max($h, [Console]::BufferHeight)) }
-            if ([Console]::BufferHeight -lt $h) { [Console]::SetBufferSize([Math]::Max($w, [Console]::BufferWidth), $h) }
-            [Console]::SetWindowSize($w, $h)
-        }
-    }
-} catch { }
-
+# One grid, then two centres. The buffer is grown, the window is set, and the
+# buffer is shrunk to the same size, so no scrollbar can offset the frame. The
+# first centre moves the window before any output. The second, after the load
+# and its first console write, beats a host that places the window late. After
+# the first frame nothing moves it again.
+# Ctrl+C is input for the whole interactive life of the lab, not just the loop,
+# so a key pressed during module load is queued instead of killing the process.
 $script:AltOk = $false
-if ($script:Ansi -and -not [Console]::IsInputRedirected) {
-    try {
-        [Console]::Out.Write("$script:E[?1049h$script:E[?25l")
-        [Console]::Out.Flush()
-        $script:AltOk = $true
-    } catch { }
+try { $script:PrevTreatCtrlC = [Console]::TreatControlCAsInput; $script:TreatCtrlCSaved = $true } catch { $script:TreatCtrlCSaved = $false }
+if ($script:TreatCtrlCSaved) { Set-LabTreatCtrlC $true }
+
+$fatal = $null
+$sizeStep = { try { Resize-LabConsoleWindow } catch { } }
+$loadStep = {
+    Load-All
+    if ($script:Ansi -and -not [Console]::IsInputRedirected) {
+        try {
+            [Console]::Out.Write("$script:E[?1049h$script:E[?25l")
+            [Console]::Out.Flush()
+            $script:AltOk = $true
+        } catch { }
+    }
+}
+$centerStep = { try { Center-LabWindow } catch { } }
+$paintStep = { Show-App }
+try {
+    Invoke-LabStartup $sizeStep $loadStep $centerStep $paintStep
+} catch {
+    $fatal = $_
 }
 
-try {
-    Load-All
-    Show-App
-} finally {
-    if ($script:AltOk) {
-        try {
-            [Console]::Out.Write("$script:E[?25h$script:E[0m$script:E[?1049l")
-            [Console]::Out.Flush()
-        } catch { }
+# Leave the alternate screen FIRST. The sentence then lands on the normal
+# screen, and the cursor, console mode and Ctrl+C mode are already restored.
+Restore-LabConsole
+if ($fatal) {
+    $err = $fatal
+    $log = ""
+    try { $log = Write-LabErrorLog $err } catch { }
+    $msg = ""
+    try { $msg = One-Line "$($err.Exception.Message)" } catch { }
+    if (-not $msg) { $msg = "unknown error" }
+    $line = "The lab stopped with an error: " + $msg
+    if ($log) { $line += " (full detail: " + $log + ")" }
+    try { Write-Host $line } catch { }
+    if (-not [Console]::IsInputRedirected) {
+        try { [void][Console]::ReadKey($true) } catch { }
     }
 }

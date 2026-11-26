@@ -1,13 +1,13 @@
-# HyperStrata lab - one /metrics poll per second. No GPU calls from the lab.
+# HyperStrata lab - one /metrics poll per tick (1-5 s, Settings). No GPU calls
+# from the lab.
 
 function Get-RunLogPath($info) {
     if (-not $info -or -not $info.Running) { return "" }
-    $id = ""
-    foreach ($m in @($script:Cat.models)) {
-        if ([int]$m.port -eq [int]$info.Port) { $id = "$($m.id)"; break }
-    }
-    if ($id) {
-        $p = Join-Path $Logs ($id + ".log")
+    # The log belongs to the model that config names. A port is shared by every
+    # launcher, so it cannot pick the file: that tailed an empty Flint log while
+    # Qwen was answering, and the Server tab looked frozen.
+    if ($info.Id) {
+        $p = Join-Path $Logs ("$($info.Id)" + ".log")
         if (Test-Path -LiteralPath $p) { return $p }
     }
     $f = Get-ChildItem -LiteralPath $Logs -Filter "*.log" -File -ErrorAction SilentlyContinue |
@@ -93,6 +93,17 @@ function Get-RunState($lines) {
             if (-not $phaseSet) { $st.Phase = "done"; $phaseSet = $true }
             continue
         }
+        if (-not $rateSet -and $l -match 'request prompt (\d+) cached (\d+) output (\d+) .*?prefill ([\d.]+) tok/s decode ([\d.]+) tok/s(?:, drafts accepted (\d+) of (\d+))?') {
+            $st.Prefill = "$($Matches[1]) tok"
+            $st.PrefillRate = "$($Matches[4])"
+            $st.Rate = "$($Matches[5])"
+            $st.Tokens = "$($Matches[3])"
+            if ($Matches[7]) { $st.Drafts = "$($Matches[6])/$($Matches[7])" }
+            $rateSet = $true
+            $prefSet = $true
+            if (-not $phaseSet) { $st.Phase = "done"; $phaseSet = $true }
+            continue
+        }
         if (-not $cacheSet -and $l -match 'done:\s*(\d+) tokens in ([\d.]+) s \(([\d.]+) tok/s\).*expert cache ([\d.]+)% hit, drafts accepted (\d+) of (\d+)') {
             $st.Drafts = "$($Matches[5])/$($Matches[6])"
             $st.Cache = "$($Matches[4])%"
@@ -126,51 +137,167 @@ function Get-RunState($lines) {
     return $st
 }
 
-function Update-Live {
-    $now = Get-Date
-    $info = Get-ServerInfoCached
-    if (-not $info.Running) { $script:Live = $null; $script:LiveReq = $null; return }
-
-    # One request in flight, finished by a later tick. The keyboard is never
-    # blocked waiting for /metrics: a busy engine answers when it can.
-    if ($script:LiveReq) {
-        if (-not $script:LiveReq.IsCompleted) { return }
-        $req = $script:LiveReq
-        $script:LiveReq = $null
-        try {
-            $resp = $req.GetResponse()
-            $sr = New-Object IO.StreamReader($resp.GetResponseStream())
-            $txt = $sr.ReadToEnd()
-            $sr.Close()
-            $resp.Close()
-            $mt = $txt | ConvertFrom-Json
-            $script:Live = $mt
-            $tok = 0.0
-            try { $tok = [double]$mt.live.tok_s } catch { }
-            if ($tok -gt 0) {
-                $script:HistTok += $tok
-                if ($script:HistTok.Count -gt 60) { $script:HistTok = @($script:HistTok | Select-Object -Last 60) }
-            }
-            $gpu = 0.0
-            try { $gpu = [double]$mt.hardware.gpu_util } catch { }
-            $script:HistGpu += $gpu
-            if ($script:HistGpu.Count -gt 60) { $script:HistGpu = @($script:HistGpu | Select-Object -Last 60) }
-            Add-RateSample
-        } catch {
-            $script:Live = $null
-        }
-        return
+function Get-NewestEngineError($lines) {
+    # The last line that names a failure, so a stopped engine shows a reason
+    # instead of only the word stopped.
+    $all = @($lines)
+    for ($i = $all.Count - 1; $i -ge 0; $i--) {
+        $l = "$($all[$i])"
+        if ($l -match '(?i)\bfatal\b|\berror\b|out of memory|failed to|could not load') { return $l.Trim() }
     }
+    return ""
+}
 
-    if (($now - $script:LiveAt).TotalSeconds -lt 1) { return }
-    $script:LiveAt = $now
+# One HTTP GET in flight, finished by a later tick. The request's own Timeout
+# and ReadWriteTimeout are ignored by GetResponseAsync, so the budget is kept
+# here: 1.5 s from the start, then Abort. A reply that arrives after the abort
+# is never read, because the slot is already gone.
+function Start-LabGet([string]$url) {
     try {
-        $req = [Net.HttpWebRequest]::Create("http://127.0.0.1:" + $info.Port + "/metrics")
+        $req = [Net.HttpWebRequest]::Create($url)
         $req.Proxy = $null
         $req.Timeout = 1500
         $req.ReadWriteTimeout = 1500
-        $script:LiveReq = $req.GetResponseAsync()
+        $task = $req.GetResponseAsync()
+        return @{ Req = $req; Task = $task; At = (Get-Date); Text = "" }
+    } catch { return $null }
+}
+
+function Complete-LabGet($slot) {
+    # "waiting": still inside its budget. "ok": Text holds the body.
+    # "failed" or "timeout": the slot is dead and the caller counts one failure.
+    if (-not $slot) { return "failed" }
+    if (-not $slot.Task.IsCompleted) {
+        if (((Get-Date) - $slot.At).TotalSeconds -lt 1.5) { return "waiting" }
+        try { $slot.Req.Abort() } catch { }
+        return "timeout"
+    }
+    $resp = $null
+    try {
+        $resp = $slot.Task.Result
+        $sr = New-Object IO.StreamReader($resp.GetResponseStream())
+        $slot.Text = $sr.ReadToEnd()
+        $sr.Close()
+        return "ok"
     } catch {
-        $script:LiveReq = $null
+        return "failed"
+    } finally {
+        if ($resp) { try { $resp.Close() } catch { } }
     }
 }
+
+function Update-Live {
+    $now = Get-Date
+    $info = Get-ServerInfoCached
+    if (-not $info.Running) {
+        $script:Live = $null
+        $script:LiveReq = $null
+        $script:HealthReq = $null
+        $script:LiveFail = 0
+        $script:LiveWaiting = $false
+        $script:RunError = ""
+        $script:EngineHealthAt = [datetime]::MinValue
+        if ("$($script:RateRingRun)") { $script:RateRing = @(); $script:RateRingRun = "" }
+        return
+    }
+
+    $tick = Get-LabTick
+    # A tick change takes effect on this poll. The poll timer starts again from
+    # now, and the sample ring restarts so one average never mixes two cadences.
+    if ($null -eq $script:RateTick -or [int]$script:RateTick -ne [int]$tick) {
+        $script:RateTick = [int]$tick
+        $script:LiveAt = [datetime]::MinValue
+        $script:RateRing = @()
+    }
+    # A new run owns a new log and a new ring. The key includes the server
+    # process start time, so a second run of the same launcher is a new run and
+    # never inherits old rates or old log lines. The tail starts at offset zero,
+    # so its first read takes the file once and never repeats a line.
+    $key = "$($info.Id)|$($info.Port)|$($info.Model)|$($info.Start)"
+    if ("$($script:RateRingRun)" -ne $key) {
+        $script:RateRingRun = $key
+        $script:RateRing = @()
+        $script:RunTail = @{ File = ""; Len = [long]0; Rest = ""; Lines = @() }
+        $script:LiveFail = 0
+        $script:LiveWaiting = $false
+    }
+
+    # Finish or abandon the request in flight. The keyboard is never blocked
+    # waiting for /metrics: a busy engine answers when it can, and one that
+    # never answers loses its slot after 1.5 s and is tried again next tick.
+    if ($script:LiveReq) {
+        $state = Complete-LabGet $script:LiveReq
+        if ($state -eq "ok") {
+            $slot = $script:LiveReq
+            $script:LiveReq = $null
+            try {
+                $mt = $slot.Text | ConvertFrom-Json
+                $script:Live = $mt
+                $tok = 0.0
+                try { $tok = [double]$mt.live.tok_s } catch { }
+                if ($tok -gt 0) {
+                    $script:HistTok += $tok
+                    if ($script:HistTok.Count -gt 60) { $script:HistTok = @($script:HistTok | Select-Object -Last 60) }
+                }
+                $gpu = 0.0
+                try { $gpu = [double]$mt.hardware.gpu_util } catch { }
+                $script:HistGpu += $gpu
+                if ($script:HistGpu.Count -gt 60) { $script:HistGpu = @($script:HistGpu | Select-Object -Last 60) }
+                $script:LiveFail = 0
+                $script:LiveWaiting = $false
+            } catch {
+                $script:LiveFail = 1 + [int]$script:LiveFail
+                if ($script:LiveFail -ge 3) { $script:LiveWaiting = $true }
+            }
+        } elseif ($state -eq "waiting") {
+            # Still inside its budget. The loop keeps moving.
+        } else {
+            # Timeout or fault: drop the slot and count it. Polling never stops.
+            $script:LiveReq = $null
+            $script:LiveFail = 1 + [int]$script:LiveFail
+            if ($script:LiveFail -ge 3) { $script:LiveWaiting = $true }
+        }
+    }
+
+    if (($now - $script:LiveAt).TotalSeconds -lt $tick) { return }
+    $script:LiveAt = $now
+    # One sample for this tick: the log's own rates and the last live number.
+    # It is recorded whether or not /metrics answered, so a hung request never
+    # freezes the ring.
+    Add-RateSample
+
+    # /health answers the one question the process scan cannot: is the engine
+    # loaded? A live server with a dead engine reads loaded=false.
+    if ($script:HealthReq) {
+        $hs = Complete-LabGet $script:HealthReq
+        if ($hs -eq "ok") {
+            $slot = $script:HealthReq
+            $script:HealthReq = $null
+            try {
+                $h = $slot.Text | ConvertFrom-Json
+                $info.Loaded = [bool]$h.loaded
+            } catch { }
+        } elseif ($hs -eq "waiting") {
+            # keep it
+        } else {
+            $script:HealthReq = $null
+        }
+    }
+    if (-not $script:HealthReq -and ($now - $script:EngineHealthAt).TotalSeconds -ge 2) {
+        $script:EngineHealthAt = $now
+        $script:HealthReq = Start-LabGet ("http://127.0.0.1:" + $info.Port + "/health")
+    }
+
+    # The newest engine error from the run's own log, for the stopped state.
+    $script:RunError = Get-NewestEngineError $script:RunTail.Lines
+
+    if (-not $script:LiveReq) {
+        $script:LiveReq = Start-LabGet ("http://127.0.0.1:" + $info.Port + "/metrics")
+    }
+}
+
+if ($null -eq $script:LiveFail) { $script:LiveFail = 0 }
+if ($null -eq $script:LiveWaiting) { $script:LiveWaiting = $false }
+if ($null -eq $script:RunError) { $script:RunError = "" }
+if ($null -eq $script:EngineHealthAt) { $script:EngineHealthAt = [datetime]::MinValue }
+

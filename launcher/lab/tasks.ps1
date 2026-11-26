@@ -1,10 +1,46 @@
 # HyperStrata lab - long-running work with streamed output and Esc cancel.
 
+# A running task must not outlive the lab: a build compile left behind keeps
+# the disk and the CPU busy with no window to stop it. The tree root is
+# remembered here, and one process-exit hook kills it. A finished task clears
+# the id, so a live server (which is meant to survive the lab) is never killed.
+$global:LabTaskTreePid = 0
+# The stop runspace is opened once here, at load, so the first X press is a
+# queue and a BeginInvoke instead of a runspace startup.
+$script:StopRunspace = $null
+try {
+    $script:StopRunspace = [runspacefactory]::CreateRunspace()
+    $script:StopRunspace.Open()
+} catch { $script:StopRunspace = $null }
+if (-not $global:LabExitHook) {
+    $global:LabExitHook = $true
+    try {
+        Register-EngineEvent -SourceIdentifier PowerShell.Exiting -SupportEvent -Action {
+            $pidToKill = 0
+            try { $pidToKill = [int]$global:LabTaskTreePid } catch { }
+            if ($pidToKill -gt 0) {
+                try { & taskkill /PID $pidToKill /T /F 2>$null | Out-Null } catch { }
+            }
+            # Scan and stop jobs are children too. The lab must not leave them
+            # behind, and none of them owns a server.
+            try {
+                Get-Job -ErrorAction SilentlyContinue | Where-Object { "$($_.Name)" -like "lab-*" } |
+                    Stop-Job -ErrorAction SilentlyContinue | Remove-Job -Force -ErrorAction SilentlyContinue
+            } catch { }
+        } | Out-Null
+    } catch { }
+}
+
+
 function Join-Args($a) {
+    # Quote a value with a space, and a -D value that starts with a dash: a bare
+    # -DFLAG=-allow... is read as two tokens by some shells. The batch is the
+    # only writer, so the lab shows exactly what runs.
     $parts = @()
     foreach ($x in $a) {
         $s = "$x"
         if ($s -match '[\s"]') { $s = '"' + ($s -replace '"', '\"') + '"' }
+        elseif ($s -match '^-D[^=]+=-') { $s = '"' + $s + '"' }
         $parts += $s
     }
     return ($parts -join ' ')
@@ -159,13 +195,107 @@ function Start-Stage {
         $t.Proc = Start-Process -FilePath "cmd.exe" -ArgumentList $argLine -WorkingDirectory $s.Dir `
             -RedirectStandardOutput $t.OutFile -RedirectStandardError $t.ErrFile `
             -WindowStyle Hidden -PassThru
+        $global:LabTaskTreePid = [int]$t.Proc.Id
+        if ("$($s.Kind)" -eq "server") {
+            # The wrapper is the tree root: cmd.exe, with python and the engine
+            # under it. Stop-Server needs this id to free the card in one kill.
+            $script:RunProcId = [int]$t.Proc.Id
+            $script:RunLauncherId = "$($s.Id)"
+        }
     } catch {
         $t.Lines += ("cannot start " + $s.File + ": " + $_.Exception.Message)
         Finish-Task $false
     }
 }
 
+function Start-Blocked($m, [string]$why) {
+    # A launch that cannot work says why on its own screen, in one sentence,
+    # instead of starting a process that dies and prints a stack trace.
+    if (-not (Test-Path -LiteralPath $Logs)) { New-Item -ItemType Directory -Path $Logs -Force | Out-Null }
+    $log = Join-Path $Logs ($m.id + ".log")
+    Set-Content -LiteralPath $log -Value @($why) -Encoding UTF8
+    $script:Task = @{
+        Title = "Starting " + $m.title; Stages = @(@{ Kind = "server"; Name = "server" }); Index = 0
+        Lines = @($why); Started = (Get-Date); OutPos = 0; ErrPos = 0; OutFile = ""; ErrFile = ""
+        Proc = $null; Done = $true; Ok = $false; Cancelled = $false; Post = $null; PostDone = $true
+        KeepTail = $false; StageStart = (Get-Date); LastRead = [datetime]::MinValue
+        LastHealth = [datetime]::MinValue; LogFile = $log
+        Note = "This model cannot run with this engine build. Enter goes back."
+    }
+    $script:TaskOff = 0
+    $script:TaskFollow = $true
+    $script:Toast = $null
+    $script:Mode = "task"
+}
+
+# --- Named writers for lab state --------------------------------------------
+# A .GetNewClosure() block runs in a module of its own, so a $script: write
+# inside it lands in that module and the event loop never sees it. Every
+# closure below calls one of these functions instead.
+
+function Reset-ServerCache {
+    $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
+}
+
+function Start-PendingSwap($model) {
+    $script:Pending = @{ Model = $model; At = (Get-Date); Stopped = $false; LastCheck = [datetime]::MinValue }
+}
+
+function Set-EngineInstalled($path) {
+    $script:Engine = $path
+    $script:Toast = @{ Text = ("engine: " + $path); At = (Get-Date) }
+    $script:EngineRefusal = $null
+}
+
+function Set-VisionInstalled($path) {
+    $script:VisionExe = $path
+}
+
+function Get-ReadyModelCount {
+    $ready = 0
+    if ($script:Cat) {
+        foreach ($m in @($script:Cat.models)) {
+            if ($m.gguf -and (Test-Path -LiteralPath $m.gguf)) { $ready++ }
+        }
+    }
+    return $ready
+}
+
+function Rotate-RunLog([string]$log) {
+    # Keep the run before this one as <id>.previous.log instead of erasing it.
+    # The Logs tab still shows the current file.
+    if (-not $log) { return }
+    if (Test-Path -LiteralPath $log) {
+        $prev = [IO.Path]::ChangeExtension($log, ".previous.log")
+        Move-Item -LiteralPath $log -Destination $prev -Force
+    }
+}
+
+function Backup-InstalledEngine([string]$exe, [string]$logFile) {
+    # Copy the engine a build is about to replace to hyper-<stamp>.exe beside
+    # it. This is the only writer of dated backups. The keep count comes from
+    # engines.json, and the same prune removes the row. A failure is a log line,
+    # never a failed build.
+    if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { return "" }
+    try {
+        $dir = Split-Path -Parent $exe
+        $stamp = (Get-Date).ToString("yyyy-MM-dd-HHmm")
+        $bak = Join-Path $dir ("hyper-" + $stamp + ".exe")
+        Copy-Item -LiteralPath $exe -Destination $bak -Force
+        try { [void](Add-EngineRow $bak "rollback" @() "") } catch { }
+        try { [void](Prune-EngineRows) } catch { }
+        return $bak
+    } catch {
+        if ($logFile) {
+            try { Add-Content -LiteralPath $logFile -Value ("[WARN] engine backup skipped: " + $_.Exception.Message) -Encoding UTF8 } catch { }
+        }
+        return ""
+    }
+}
+
 function Start-Task([string]$title, [object[]]$stages, [scriptblock]$post, [string]$logFile = "") {
+    # A new page owns the keys: no question, box or picker from the old page.
+    Clear-Modal
     $script:Task = @{
         Title = $title; Stages = @($stages); Index = 0; Lines = @(); Started = (Get-Date)
         OutPos = 0; ErrPos = 0; OutFile = ""; ErrFile = ""; CodeFile = ""; Proc = $null
@@ -179,6 +309,9 @@ function Start-Task([string]$title, [object[]]$stages, [scriptblock]$post, [stri
     $script:Mode = "task"
     $script:RunTail = @{ File = ""; Len = [long]0; Rest = ""; Lines = @() }
     $script:RunTailAt = [datetime]::MinValue
+    # A new run owns a new tree. No id from an earlier run survives into it.
+    $script:RunProcId = $null
+    $script:RunLauncherId = ""
     $script:RunTap = @{ Out = ""; OutPos = 0; OutRest = ""; Err = ""; ErrPos = 0; ErrRest = ""; Log = "$logFile" }
     Start-Stage
 }
@@ -202,14 +335,37 @@ function Finish-Task([bool]$ok) {
         $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
         $script:ReadyAt = [datetime]::MinValue
     }
+    # A finished task owns no process tree any more, so the exit hook has
+    # nothing to kill. This is what keeps a served model alive when the lab
+    # closes: its task finished long before the quit key.
+    $global:LabTaskTreePid = 0
+    # A build that ends while the user is on another page must not move the
+    # page under them. The result is the status line's own sentence.
+    if ($t.Build) {
+        $word = "failed"
+        if ($ok) { $word = "ok" }
+        $line = "build finished: " + $word
+        if ($ok -and (Get-ReadyModelCount) -eq 0) { $line += "   no model yet: Models tab, O adds a folder" }
+        Toast $line
+    }
+    # A run that ended owns no process tree. A server that passed its health
+    # check is still live, so its wrapper stays recorded for Stop-Server.
+    $kind = ""
+    try { $kind = "$($t.Stages[$t.Index].Kind)" } catch { }
+    if (-not $ok -or $kind -ne "server") {
+        $script:RunProcId = $null
+        $script:RunLauncherId = ""
+    }
 }
 
 function Kill-Task {
     $t = $script:Task
     if (-not $t -or $t.Done) { return }
     if ($t.Proc -and -not $t.Proc.HasExited) {
-        & taskkill /PID $t.Proc.Id /T /F 2>$null | Out-Null
+        # A partly dead tree makes taskkill report the dead child on stderr.
+        try { & taskkill /PID $t.Proc.Id /T /F 2>$null | Out-Null } catch { }
     }
+    $global:LabTaskTreePid = 0
     $t.Cancelled = $true
     Finish-Task $false
 }
@@ -274,15 +430,46 @@ function Test-TokenizerPack([string]$dir) {
 
 function Launch-Task($m) {
     if (-not (Test-Path $script:Engine)) { Toast "no engine yet: build it first"; $script:Tab = "Build"; return }
+    # An engine whose own metadata says it was built for another card is not
+    # started here. Unknown arch proceeds: the engine itself refuses a wrong
+    # kernel, and a test build without --version must still run.
+    $activeRow = $null
+    foreach ($r in @(Get-EngineRows)) { if ($r.active) { $activeRow = $r; break } }
+    if ($activeRow -and (Test-EngineRunsHere $activeRow) -eq "no") {
+        $arch = (@(Get-RowField $activeRow "arch") -join ", ")
+        $an = Get-CardArchName $arch
+        $specs = Get-SpecsCached
+        $card = "$($specs.Arch)"
+        if (-not $card) { $card = "$($specs.CC)" }
+        $cn = Get-CardArchName $card
+        $text = "this engine is built for arch " + $arch
+        if ($an) { $text += " (" + $an + ")" }
+        $text += "; this card is arch " + $card
+        if ($cn) { $text += " (" + $cn + ")" }
+        $text += "; activate another engine, or build for this card"
+        # The reason stays until the next build or activation, not for one
+        # 8 s toast: a launch that cannot work is not a passing message.
+        $script:EngineRefusal = @{ Text = $text; Engine = "$($script:Engine)" }
+        Toast $text
+        $script:Tab = "Build"
+        return
+    }
     $problem = Get-ModelProblem $m
-    if ($problem) { Toast $problem; return }
+    if ($problem) { Start-Blocked $m $problem; return }
     if ($m.vision -and -not (Test-Path $script:VisionExe)) { Toast "pictures are off: the encoder did not build. running text only" }
     $pack = Join-Path $Packs $m.family
     if (-not (Test-Path $pack)) { New-Item -ItemType Directory -Path $pack -Force | Out-Null }
     $tok = Join-Path $pack "tokenizer"
     $profile = Join-Path $pack "expert-profile.txt"
     $cfgPath = Get-RunConfigPath $m
-    New-RunConfig $m $tok $profile $cfgPath
+    # A failed write must not close the lab: say what went wrong and start
+    # nothing. The model's in-memory fields are unchanged by the config builder.
+    try { New-RunConfig $m $tok $profile $cfgPath }
+    catch {
+        Toast ("the change was not saved: " + $_.Exception.Message)
+        $script:Tab = "Launchers"
+        return
+    }
     # A launch that would die on an unknown flag is stopped here, with the flag
     # named, instead of leaving a wall of engine usage text in the log.
     try {
@@ -301,36 +488,166 @@ function Launch-Task($m) {
     }
     $stages += @{ Kind = "server"; Name = "server"; File = "python"; Dir = $Root
                   Args = @("-u", (Join-Path $Root "serve\server.py"), "--engine", "strata",
-                           "--config", $cfgPath, "--port", "$($m.port)", "--open")
+                           "--config", $cfgPath, "--port", "$($m.port)")
                   Env = @{ STRATA_REQUEST_LINES = "1" }
-                  Port = [int]$m.port }
+                  Port = [int]$m.port; Id = "$($m.id)" }
     $title = "Starting " + $m.title
     $mm = $m
     $post = {
-        $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
+        Reset-ServerCache
         Toast ("running: " + $mm.title)
     }.GetNewClosure()
-    # The run's own log lives at <id>.log, cleared at launch, so the Server tab
-    # and the log view read this run and nothing older.
+    # The run's own log lives at <id>.log, cleared at launch; the run before it
+    # becomes <id>.previous.log, so the Server tab and the log view read this
+    # run and nothing older, while the last run is still on disk.
     if (-not (Test-Path -LiteralPath $Logs)) { New-Item -ItemType Directory -Path $Logs -Force | Out-Null }
     $runLog = Join-Path $Logs ($m.id + ".log")
-    Set-Content -LiteralPath $runLog -Value @() -Encoding UTF8
+    try {
+        Rotate-RunLog $runLog
+        Set-Content -LiteralPath $runLog -Value @() -Encoding UTF8
+    } catch {
+        Toast ("the change was not saved: " + $_.Exception.Message)
+        $script:Tab = "Launchers"
+        return
+    }
     Start-Task $title $stages $post $runLog
 }
 
 function Request-Launch($m) {
     $busy = Get-PortState $m.port
     if ($busy) {
+        $holder = Get-PortHolder $m.port
+        if ($holder -and -not $holder.IsServer) {
+            # Never offer to stop a program the lab did not start.
+            Toast (Get-ForeignRefusal $m.port $holder)
+            return
+        }
         $mm = $m
-        $act = {
-            [void](Stop-Server $mm.port)
-            Start-Sleep -Seconds 2
-            Launch-Task $mm
-        }.GetNewClosure()
-        $script:Confirm = @{ Text = ("port " + $m.port + " is in use. stop it and start " + $m.title + "?"); Yes = $act }
+        $info = Get-ServerInfoCached
+        $who = "the lab's server"
+        if ($info.Running -and $info.Model) { $who = "the lab's server (" + $info.Model + ")" }
+        # The swap runs in the event loop, never in this key handler: the frame
+        # keeps painting while the old server stops and the port clears. The
+        # block only calls a named writer: a $script: write inside a closure
+        # would land in the closure's own scope and the loop would never see it.
+        $act = { Start-PendingSwap $mm }.GetNewClosure()
+        $script:Confirm = @{ Text = ("port " + $m.port + " is held by " + $who + ". stop it and start " + $m.title + "?"); Yes = $act }
         return
     }
     Launch-Task $m
+}
+
+# One launch waiting for a port to clear. Called from the event loop at most
+# twice a second, so the lab never blocks on a socket query in a key handler.
+# The same update path finishes a background scan and a background stop.
+function Update-Pending {
+    Update-SetupScan
+    Update-StopPending
+    Update-EngineRefusal
+    $p = $script:Pending
+    if (-not $p) { return }
+    $now = Get-Date
+    if (($now - $p.LastCheck).TotalMilliseconds -lt 500) { return }
+    $p.LastCheck = $now
+    $model = $p.Model
+    if (-not $p.Stopped) {
+        $p.Stopped = $true
+        if (Test-PortListening $model.port) {
+            $r = Stop-Server $model.port "swap"
+            if ($r -and $r.Refused -and -not $r.Pending) {
+                $script:Pending = $null
+                Toast $r.Message
+                return
+            }
+        }
+        Toast ("stopping the old server, then starting " + $model.title)
+        return
+    }
+    if ($now - $p.At -gt [TimeSpan]::FromSeconds(20)) {
+        $script:Pending = $null
+        Toast "the port did not clear; nothing was started"
+        return
+    }
+    if (-not (Test-PortListening $model.port)) {
+        $script:Pending = $null
+        Launch-Task $model
+    }
+}
+
+# The wrong-card refusal from a launch is a lasting sentence, not an 8 s
+# toast. It goes away when the engine it named is replaced (an activation) or a
+# build starts (which clears it directly).
+function Update-EngineRefusal {
+    $r = $script:EngineRefusal
+    if (-not $r) { return }
+    if ("$($r.Engine)" -ne "$($script:Engine)") { $script:EngineRefusal = $null; return }
+    if (-not $script:Toast -or "$($script:Toast.Text)" -ne "$($r.Text)") {
+        Toast "$($r.Text)"
+    } elseif (-not (Toast-Fresh)) {
+        # Keep the one sentence on the status line without a new toast flash.
+        $script:Toast = @{ Text = "$($r.Text)"; At = (Get-Date) }
+    }
+}
+
+# The stop started in Stop-Server finishes here. The job reports Ok, the
+# number still running and whether the port is still held; the sentence is the
+# one the inline path used, with a retry when it did not finish.
+function Update-StopPending {
+    $sp = $script:StopPending
+    if (-not $sp) { return }
+    if ($sp.Work) {
+        if (-not $sp.Work.Handle.IsCompleted) { return }
+        $res = $null
+        try {
+            $arr = @($sp.Work.PS.EndInvoke($sp.Work.Handle))
+            if ($arr.Count -gt 0) { $res = $arr[$arr.Count - 1] }
+        } catch { }
+        try { $sp.Work.PS.Dispose() } catch { }
+        $sp.Work = $null
+        if ($res) { $sp.Result = $res }
+        else { $sp.Result = @{ Ok = $false; Refused = $false; Killed = 0; Remaining = 1; Pids = @(); Port = $sp.Port; Listener = $true; Message = "" } }
+    }
+    if (-not $sp.Result) { return }
+    $script:StopPending = $null
+    $r = $sp.Result
+    $swap = ("$($sp.Reason)" -eq "swap")
+    # Another program holds the port: nothing was killed, and the sentence is
+    # the refusal the inline path gave at once.
+    if ($r.Refused) {
+        if ($swap -and $script:Pending) { $script:Pending = $null }
+        Toast "$($r.Message)"
+        return
+    }
+    $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
+    $script:ReadyAt = [datetime]::MinValue
+    if ($r.Ok) {
+        if (Get-Command Clear-RunState -ErrorAction SilentlyContinue) { try { Clear-RunState } catch { } }
+        # The server task's only job was this run. Another task (a build) is
+        # left alone.
+        if ($script:Task) {
+            $kind = ""
+            try { $kind = "$($script:Task.Stages[$script:Task.Index].Kind)" } catch { }
+            if ($kind -eq "server") {
+                try { $script:Task.Done = $true; $script:Task.Ok = $false; $script:Task.Cancelled = $true } catch { }
+                $script:Task = $null
+            }
+        }
+        if (-not $swap) { Toast "stopped; the model is unloaded and the card is free" }
+        return
+    }
+    if ($swap) {
+        # The swap path polls the port itself and has its own timeout sentence.
+        return
+    }
+    $left = 0
+    if ($r) { $left = [int]$r.Remaining }
+    if ($left -gt 0) {
+        Toast ("stopped some processes; " + $left + " still running; press X to try again")
+    } elseif ($r -and $r.Listener) {
+        Toast ("the server is gone but port " + $sp.Port + " is still held; press X to try again")
+    } else {
+        Toast "the stop did not finish; press X to try again"
+    }
 }
 
 function Get-CmakeGenerator([string]$dir) {
@@ -356,35 +673,51 @@ function Get-VisionSource {
 
 function Start-CmakeTask([string]$source, [string]$title) {
     if ($script:Task -and -not $script:Task.Done) { Toast "a task is already running"; return }
+    # A build answers any wrong-card refusal on the screen.
+    $script:EngineRefusal = $null
     $specs = Get-SpecsCached
     $b = Get-BuildCached
-    $blockers = @(Get-BuildBlockers $specs)
-    if ($blockers.Count -gt 0) { Toast $blockers[0]; return }
-    $ba = Get-BuildArgs $b
-    $eg = Get-CmakeGenerator $ba.Dir
+    # The plan is the only builder. A plan with a blocker writes no file and
+    # starts no process.
+    $plan = Get-BuildPlan $specs $b
+    if ($plan.Blockers.Count -gt 0) { Toast $plan.Blockers[0]; return }
+    $abs = $plan.Dir
     $lines = @("@echo off", "cd /d `"$Root`"", "set `"CL=`"")
-    $dep = Join-Path $ba.Dir "_deps\strata_llamacpp-src"
+    if ($plan.NeedsVcvars) {
+        # Ninja needs cl.exe and the Windows SDK in this shell. vcvars64 comes
+        # from vswhere, never from a fixed path. The errorlevel is checked before
+        # configure, so a missing environment stops with one readable line.
+        $vcvars = Find-Vcvars64
+        $lines += "echo [stage] C++ environment"
+        $lines += ('call "' + $vcvars + '" >nul')
+        $lines += "if %ERRORLEVEL% NEQ 0 ("
+        $lines += "echo [ERROR] vcvars64.bat failed. Install the Visual Studio 2022 C++ tools, then build again."
+        $lines += "exit /b 1"
+        $lines += ")"
+        # Ninja may sit outside PATH (the Chocolatey folder is not on PATH here),
+        # so its own folder goes in front before the check.
+        if ($plan.Ninja) { $lines += ('set "PATH=' + (Split-Path -Parent $plan.Ninja) + ';%PATH%"') }
+        $lines += "where ninja >nul 2>&1"
+        $lines += "if %ERRORLEVEL% NEQ 0 ("
+        $lines += "echo [ERROR] ninja.exe was not found. Install Ninja (choco install ninja), then build again."
+        $lines += "exit /b 1"
+        $lines += ")"
+    }
+    $dep = Join-Path $abs "_deps\strata_llamacpp-src"
     $depDone = Join-Path $dep "CMakeLists.txt"
     $lines += ('if exist "' + $dep + '" if not exist "' + $depDone + '" (')
     $lines += ('attrib -r -s -h /s /d "' + $dep + '" >nul 2>&1')
     $lines += ('rd /s /q "' + $dep + '" >nul 2>&1')
     $lines += ')'
-    $conf = @("cmake", "-S", $source, "-B", $ba.Dir, "-G", $eg.Generator)
-    if ($eg.Generator -like "Visual Studio*") { $conf += @("-A", $eg.Platform) }
-    $conf += @("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
-               "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF",
-               "-DCMAKE_CUDA_ARCHITECTURES=$($b.Arch)")
-    # A source tree kept beside the lab means a clean build never downloads the
-    # pinned llama.cpp again.
-    $srcCache = Join-Path $LabHome "src\llama.cpp"
-    if (Test-Path (Join-Path $srcCache "ggml\CMakeLists.txt")) {
-        $conf += "-DFETCHCONTENT_SOURCE_DIR_STRATA_LLAMACPP=$srcCache"
-    }
+    # The plan holds the source root; a task started from another source tree
+    # (Settings S) swaps only that argument.
+    $conf = @($plan.Configure)
+    if ($source -ne $Root -and $conf.Count -gt 2 -and $conf[1] -eq "-S") { $conf[2] = $source }
     $lines += "echo [stage] configure engine"
     $lines += (Join-Args $conf)
     $lines += "if errorlevel 1 exit /b 1"
     $lines += "echo [stage] build engine"
-    $lines += (Join-Args @("cmake", "--build", $ba.Dir, "--config", "Release", "--target", "hyper", "--parallel", $b.Jobs))
+    $lines += (Join-Args $plan.Build)
     $lines += "if errorlevel 1 exit /b 1"
     if ($b.Vision -eq "1") {
         $vdir = Join-Path $Root "build-vision"
@@ -394,6 +727,17 @@ function Start-CmakeTask([string]$source, [string]$title) {
         $vconf += @("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_PORTABLE=OFF")
         $ldir = Get-VisionSource
         if ($ldir) { $vconf += "-DLLAMA_DIR=$ldir" }
+        # The pinned llama.cpp has no "inkling2v" projector. Put it in before the
+        # configure; a checkout that already carries it is left alone. A refusal
+        # (a different llama.cpp version) is a warning, not a failed build.
+        if ($ldir) {
+            $applier = Join-Path $Root "tools\vision\Add-Inkling2v.ps1"
+            if (Test-Path $applier) {
+                $lines += "echo [stage] add the Inkling 2 projector"
+                $lines += ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $applier + '" -LlamaDir "' + $ldir +
+                           '" || echo [WARN] the Inkling 2 projector was not added; pictures on Inkling will fail')
+            }
+        }
         $lines += "echo [stage] configure pictures"
         $lines += (Join-Args $vconf)
         $lines += "if errorlevel 1 goto novision"
@@ -406,7 +750,8 @@ function Start-CmakeTask([string]$source, [string]$title) {
         $lines += ":endbuild"
     }
     $lines += "echo [stage] install engine"
-    $depSrc = Join-Path $ba.Dir "_deps\strata_llamacpp-src"
+    $depSrc = Join-Path $abs "_deps\strata_llamacpp-src"
+    $srcCache = Join-Path $LabHome "src\llama.cpp"
     if ($srcCache -and $depSrc) {
         $lines += ('if not exist "' + $srcCache + '\ggml\CMakeLists.txt" if exist "' + $depSrc + '\ggml\CMakeLists.txt" xcopy /E /I /Q /Y "' + $depSrc + '" "' + $srcCache + '" >nul')
     }
@@ -416,11 +761,15 @@ function Start-CmakeTask([string]$source, [string]$title) {
 
     if (-not (Test-Path $Logs)) { New-Item -ItemType Directory -Path $Logs -Force | Out-Null }
     $buildLog = Join-Path $Logs ("build-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".log")
+    $installWhere = "$($plan.InstallPath)"
+    if (@($plan.SideFiles).Count -gt 0) { $installWhere = (@($plan.SideFiles | ForEach-Object { "$($_.Path)" }) -join "; ") }
     $head = @(
         ("HyperStrata build " + (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")),
         ("source " + $source),
-        ("folder " + $ba.Dir),
-        ("generator " + $eg.Generator + " " + $eg.Platform),
+        ("folder " + $abs),
+        ("arch " + $plan.Arch + "  generator " + $plan.Generator + "  SM60 " + $plan.Sm60),
+        ("toolkit " + $(if ($plan.Toolkit) { "CUDA " + $plan.Toolkit.Version + " at " + $plan.Toolkit.Path } else { "none resolved" })),
+        ("install " + $plan.InstallMode + " " + $installWhere),
         ""
     )
     Set-Content -LiteralPath $buildLog -Value $head -Encoding UTF8
@@ -428,12 +777,42 @@ function Start-CmakeTask([string]$source, [string]$title) {
     $started = Get-Date
     $post = {
         $src = $null
-        if (Test-Path $ba.Exe) { $src = $ba.Exe } elseif (Test-Path $ba.ExeAlt) { $src = $ba.ExeAlt }
+        if (Test-Path $plan.Exe) { $src = $plan.Exe } elseif (Test-Path $plan.ExeAlt) { $src = $plan.ExeAlt }
         if ($src) {
-            New-Item -ItemType Directory -Path (Split-Path -Parent $EngineOut) -Force | Out-Null
-            Copy-Item $src $EngineOut -Force
-            $script:Engine = $EngineOut
-            $script:Toast = @{ Text = ("engine: " + $EngineOut); At = (Get-Date) }
+            if ("$($plan.InstallMode)" -eq "for-card") {
+                # A build for another card never replaces this PC's engine.
+                $made = @()
+                $names = @()
+                foreach ($entry in @($plan.SideFiles)) {
+                    $dest = "$($entry.Path)"
+                    $dd = Split-Path -Parent $dest
+                    if ($dd) { New-Item -ItemType Directory -Path $dd -Force | Out-Null }
+                    Copy-Item $src $dest -Force
+                    try { [void](Add-EngineRow $dest "chosen-cards" @("$($entry.Arch)") "") } catch { }
+                    $made += $dest
+                    $an = Get-CardArchName "$($entry.Arch)"
+                    if ($an) { $names += ("arch " + $entry.Arch + " (" + $an + ")") }
+                    else { $names += ("arch " + $entry.Arch) }
+                }
+                if ($made.Count -eq 1) {
+                    $rel = $made[0]
+                    if ($rel.StartsWith($Root)) { $rel = $rel.Substring($Root.Length).TrimStart([char]'\') }
+                    Toast ("engine saved for " + $names[0] + " at " + $rel + "; this PC's engine is unchanged")
+                } elseif ($made.Count -gt 1) {
+                    $plain = @($plan.SideFiles | ForEach-Object { "$($_.Arch)" })
+                    Toast ("engines saved for arch " + ($plain -join ", ") + " at build\; this PC's engine is unchanged")
+                }
+            } else {
+                New-Item -ItemType Directory -Path (Split-Path -Parent $EngineOut) -Force | Out-Null
+                # Keep the engine this build replaces, Get-EngineKeep at most.
+                # A backup that cannot be made is a line in the build log, not a
+                # failed build.
+                [void](Backup-InstalledEngine $EngineOut $buildLog)
+                Copy-Item $src $EngineOut -Force
+                Set-EngineInstalled $EngineOut
+                try { [void](Add-EngineRow $EngineOut "this-pc" @($plan.ArchList) "") } catch { }
+            }
+            try { [void](Prune-EngineRows) } catch { }
         }
         if ($b.Vision -eq "1") {
             foreach ($c in @((Join-Path $Root "build-vision\bin\Release\strata-vision.exe"), (Join-Path $Root "build-vision\bin\strata-vision.exe"))) {
@@ -441,7 +820,7 @@ function Start-CmakeTask([string]$source, [string]$title) {
                     $fresh = ((Get-Item $c).LastWriteTime -ge $started)
                     if ($fresh -or -not (Test-Path $VisionExe)) {
                         Copy-Item $c $VisionExe -Force
-                        $script:VisionExe = $VisionExe
+                        Set-VisionInstalled $VisionExe
                     }
                     break
                 }
@@ -451,9 +830,9 @@ function Start-CmakeTask([string]$source, [string]$title) {
     $installed = $post
     $post = {
         & $installed
-        $ready = 0
-        foreach ($m in @($script:Cat.models)) { if ($m.gguf -and (Test-Path -LiteralPath $m.gguf)) { $ready++ } }
-        if ($ready -eq 0) { Start-Setup }
     }.GetNewClosure()
     Start-Task $title @(@{ Kind = "proc"; Name = "cmake"; File = "cmd.exe"; Args = @("/c", $bat); Dir = $Root }) $post $buildLog
+    # A finished build reports in the status line and leaves the user on the
+    # page they are on. It never moves the page to Setup.
+    if ($script:Task) { $script:Task.Build = $true }
 }

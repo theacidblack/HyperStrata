@@ -1,5 +1,5 @@
-# HyperStrata lab - Architecture tab: the selected launcher's own GGUF header,
-# drawn as a diagram. Every number comes from the file, not from a preset.
+# HyperStrata lab - Architecture page: the selected file's own header, drawn.
+# Every number comes from the GGUF file, not from a preset.
 
 $script:ArchSel = 0
 
@@ -13,15 +13,17 @@ function Get-ArcMeta($m) {
 
 function Screen-Arch($lay) {
     $body = New-Object System.Collections.ArrayList
+    if (-not $script:Cat) { Reload-Catalog }
     $all = @($script:Cat.models)
     if ($all.Count -eq 0) {
+        [void]$body.Add((Section "ARCHITECTURE"))
         [void]$body.Add("")
-        [void]$body.Add("  " + (CB $script:Text "ARCHITECTURE"))
-        [void]$body.Add("  " + (Mute "no launcher yet: add a folder in Models and a launcher appears here"))
+        [void]$body.Add((Pad (C $script:Text "No model yet.")))
+        [void]$body.Add((Pad (Mute "Models, O scans a folder. Every runnable file appears here.")))
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-        return @{ Body = @($body); Hint = (Hints @(@("a/d", "tab"), @("q", "quit"))); Title = "Architecture" }
+        return @{ Body = @($body); Hint = (Hints @(@("esc", "back"), @("tab", "tabs"), @("?", "keys")) $lay.Inner); Title = "Architecture" }
     }
-    # Follow the model that is serving: open the tab while it runs and it shows the run.
+    # Follow the model that is serving.
     $run = Get-RunningLauncher
     if ($run) {
         $rid = "$($run.id)|$($run.port)"
@@ -33,78 +35,113 @@ function Screen-Arch($lay) {
         }
     } else { $script:ArchRun = "" }
     if ($script:ArchSel -ge $all.Count) { $script:ArchSel = $all.Count - 1 }
+    if ($script:ArchSel -lt 0) { $script:ArchSel = 0 }
     $m = $all[$script:ArchSel]
     $meta = Get-ArcMeta $m
 
-    [void]$body.Add("")
     $name = "$($m.title)"
-    [void]$body.Add("  " + (CB $script:Text (Trunc-End $name ([Math]::Max(10, $lay.Inner - 24)))) + (Mute ("   " + $script:ArchSel + "/" + ($all.Count - 1) + "  w/s")))
-    if ($run -and "$($run.id)" -eq "$($m.id)") { [void]$body.Add("  " + (C $script:Accent "running now")) }
-    [void]$body.Add("  " + (Mute (Trunc-Path "$($m.gguf)" ([Math]::Max(10, $lay.Inner - 4)))))
+    $page = ($script:ArchSel + 1).ToString() + " / " + $all.Count
+    # The model is this page's one list: the same filled bar and > marker the
+    # other lists use, with the position count inside it, so w/s has a visible
+    # cursor and the page still says which of N is shown.
+    $nameW = [Math]::Max(8, $lay.Inner - 6 - $page.Length)
+    $plain = "  > " + (PadT (Trunc-End $name $nameW) $nameW) + "  " + $page
+    [void]$body.Add((Row-Sel $plain $lay.Inner))
+    $where = "no file"
+    if ($m.gguf) { $where = $m.gguf }
+    [void]$body.Add((Pad (Mute (Trunc-Path $where ([Math]::Max(10, $lay.Inner - 4))))))
+    if ($run -and "$($run.id)" -eq "$($m.id)") { [void]$body.Add((Pad (C $script:Ok "running now, port " + $run.port))) }
     [void]$body.Add("")
 
+    if (-not $meta) {
+        [void]$body.Add((Pad (C $script:Warn "No file to read. Set the GGUF path on Models.")))
+        while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
+        $hint = (Get-ScreenHints "Architecture" $lay.Inner)
+        return @{ Body = @($body); Hint = $hint; Title = "Architecture" }
+    }
+
     $nz = { param($v) if ($v -and [int]$v -gt 0) { [string]$v } else { "-" } }
+    $kvNow = "$($m.kv)"
+    if (-not $kvNow) { $kvNow = "q4_0" }
+    $kvList = @(Get-KvFormats $m)
+    $expertText = "dense: no expert routing"
+    if ($meta.Experts -gt 0) { $expertText = "$($meta.Experts) per layer, $($meta.Used) active" }
+    $kvText = "$kvNow   q4_0 is the standard"
+    if ($kvList.Count -gt 1) { $kvText = "$kvNow   " + ($kvList -join " / ") }
     $rows = @(
         @("arch", "$($meta.Arch)"),
         @("layers", (& $nz $meta.Layers)),
         @("width", (& $nz $meta.Width)),
-        @("experts", $(if ($meta.Experts -gt 0) { "$($meta.Experts) per layer, $($meta.Used) active" } else { "dense: no expert routing" })),
+        @("experts", $expertText),
         @("ffn", (& $nz $meta.Feed)),
         @("heads", (& $nz $meta.Head)),
         @("native ctx", (& $nz $meta.Context)),
         @("vocab", (& $nz $meta.Vocab)),
         @("template", $(if ($meta.Template) { "in the file (jinja)" } else { "not in the file" })),
-        @("kv", "q4_0   this engine, 131072 ctx"),
-        @("launcher flags", $(if ($m.extra) { "$($m.extra)" } else { "none" }))
+        @("KV cache", $kvText),
+        @("extra flags", $(if ($m.extra) { "$($m.extra)" } else { "none" }))
     )
-    foreach ($r in $rows) {
-        if ($body.Count -ge ($lay.Body - 6)) { break }
-        [void]$body.Add("    " + (Mute ($r[0].PadRight(15))) + (C $script:Text $r[1]))
+
+    [void]$body.Add((Section "FROM THE FILE"))
+    if ($lay.Medium) {
+        # Two label/value columns so the block fits a 24-line window.
+        $half = [int][Math]::Ceiling($rows.Count / 2)
+        for ($r = 0; $r -lt $half; $r++) {
+            $leftRow = $rows[$r]
+            $line = (Pad ((Mute (PadT $leftRow[0] 12)) + (C $script:Text (Trunc-End $leftRow[1] ([Math]::Max(6, [int]($lay.Inner / 2) - 16))))))
+            if (($r + $half) -lt $rows.Count) {
+                $rightRow = $rows[$r + $half]
+                $line = (Fit $line ([int]($lay.Inner / 2))) + (Pad ((Mute (PadT $rightRow[0] 12)) + (C $script:Text (Trunc-End $rightRow[1] ([Math]::Max(6, [int]($lay.Inner / 2) - 16))))))
+            }
+            [void]$body.Add($line)
+        }
+    } else {
+        foreach ($r in $rows) {
+            [void]$body.Add((Pad ((Mute (PadT $r[0] 12)) + (C $script:Text $r[1]))))
+        }
     }
 
     if (($lay.Body - $body.Count) -lt 6) {
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-        return @{ Body = @($body); Hint = (Hints @(@("w/s", "launcher"), @("a/d", "tab"))); Title = "Architecture" }
-    }
-    [void]$body.Add("")
-    [void]$body.Add("  " + (CB $script:Text "DIAGRAM"))
-    $loopStart = 0
-    $loopEnd = 0
-    $loopCount = 1
-    if ($meta.Arch -like "inkling2*") {
-        $loopStart = Val $meta "LoopStart" 0
-        $loopEnd = Val $meta "LoopEnd" 0
-        $loopCount = Val $meta "LoopCount" 0
-    }
-    $core = 0
-    if ($meta.Layers -gt 0) { $core = $meta.Layers }
-    [void]$body.Add("   " + (C $script:Log ("tokens -> embed -> " + $meta.Layers + " x [ attn | router( top-k experts ) | ffn ] -> norm -> lm_head")))
-    if ($meta.Experts -le 0) {
-        [void]$body.Add("   " + (C $script:Log "tokens -> embed -> N x [ attn | mlp ] -> norm -> lm_head   (dense, no router)"))
-    }
-    if ($meta.Arch -like "inkling2*") {
-        [void]$body.Add("   " + (C $script:Log ("core layers 6..18 applied 3 x, then the tail: " + $loopCount + " loops")))
+        $hint = (Get-ScreenHints "Architecture" $lay.Inner)
+        return @{ Body = @($body); Hint = $hint; Title = "Architecture" }
     }
 
-    # One cell per layer, grouped 10s, so the whole depth is visible.
-    $per = 0
-    if ($core -gt 0) { $per = [Math]::Min(10, [Math]::Max(1, [int][Math]::Floor(($lay.Inner - 8) / 2))) }
-    if ($per -gt 0) {
-        for ($base = 0; $base -lt $core; $base += $per) {
-            $line = "    " + ("L{0:D2}" -f $base).PadRight(5)
-            $last = [Math]::Min($core - 1, $base + $per - 1)
-            for ($i = $base; $i -le $last; $i++) {
+    [void]$body.Add("")
+    [void]$body.Add((Section "SHAPE"))
+    $core = 0
+    if ($meta.Layers -gt 0) { $core = $meta.Layers }
+    $archLine = "tokens > embed > " + $meta.Layers + " x [ attn | router top-k experts | ffn ] > norm > lm_head"
+    if ($meta.Experts -le 0) { $archLine = "tokens > embed > " + $meta.Layers + " x [ attn | mlp ] > norm > lm_head   dense, no router" }
+    [void]$body.Add((Pad (C $script:Log (Trunc-End $archLine ([Math]::Max(20, $lay.Inner - 4))))))
+    if ($meta.Arch -like "inkling2*") {
+        $loopCount = Val $meta "LoopCount" 0
+        [void]$body.Add((Pad (C $script:Log ("core layers 6..18 applied 3 x, then the tail: " + $loopCount + " loops"))))
+    }
+
+    # One cell per layer, wrapped by 16s, whole depth visible.
+    $per = 16
+    $perLine = 0
+    if ($core -gt 0) { $perLine = [Math]::Max(1, [int][Math]::Floor(($lay.Inner - 12) / 2)) }
+    if ($core -gt 0) {
+        for ($baseL = 0; $baseL -lt $core; $baseL += $perLine) {
+            if ($body.Count -ge ($lay.Body - 1)) { break }
+            $line = "    " + (Mute (PadT ("L" + $baseL) 5))
+            $last = [Math]::Min($core - 1, $baseL + $perLine - 1)
+            for ($i = $baseL; $i -le $last; $i++) {
                 $glyph = "+"
                 if ($meta.Arch -like "inkling2*" -and $i -ge 6 -and $i -lt 18) { $glyph = "*" }
                 $line += (C $script:Text $glyph) + " "
             }
-            if ($body.Count -ge ($lay.Body - 1)) { break }
-            [void]$body.Add($line.TrimEnd() + "  " + (Mute ("L" + $last)))
+            $line = $line.TrimEnd() + "  " + (Mute ("L" + $last))
+            [void]$body.Add($line)
         }
-        [void]$body.Add("   " + (Mute "+ dense or attention layer    * core layer, applied more than once"))
+        [void]$body.Add((Pad (Mute "+ dense or attention layer    * core layer, applied more than once")))
     }
+
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Hints @(@("w/s", "launcher"), @("e", "edit"), @("enter", "run"), @("a/d", "tab")))
+    if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
+    $hint = (Get-ScreenHints "Architecture" $lay.Inner)
     return @{ Body = @($body); Hint = $hint; Title = "Architecture" }
 }
 
@@ -112,9 +149,15 @@ function Handle-ArchKey($k) {
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
     $all = @($script:Cat.models)
-    if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:ArchSel -gt 0) { $script:ArchSel-- }; return $true }
-    if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($script:ArchSel -lt $all.Count - 1) { $script:ArchSel++ }; return $true }
+    if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:ArchSel -gt 0) { $script:ArchSel--; return $true }; return $false }
+    if ($kn -eq "DownArrow" -or $kc -eq "S") { Move-Sel ([ref]$script:ArchSel) 1 $all.Count; return $true }
+    $page = [Math]::Max(1, $script:Lay.Body - 4)
+    if ($kn -eq "PageUp") { $script:ArchSel = [Math]::Max(0, $script:ArchSel - $page); return $true }
+    if ($kn -eq "PageDown") { Move-Sel ([ref]$script:ArchSel) $page $all.Count; return $true }
+    if ($kn -eq "Home") { $script:ArchSel = 0; return $true }
+    if ($kn -eq "End") { $script:ArchSel = [Math]::Max(0, $all.Count - 1); return $true }
     if ($kn -eq "Enter" -and $all.Count -gt 0) { Request-Launch $all[$script:ArchSel]; return $true }
     if ($kc -eq "E" -and $all.Count -gt 0) { Open-Editor $script:ArchSel; return $true }
+    if ($kn -eq "Delete") { Toast "this screen has nothing to remove"; return $true }
     return $false
 }

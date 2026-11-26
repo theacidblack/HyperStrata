@@ -2,141 +2,186 @@
 
 `..\hyper_lab.bat` is the only entry point. This folder holds the launcher and its data.
 
+The window paints text on the terminal's own background. It never fills the
+screen with a colour, so a theme, a picture or transparency in your terminal
+shows through.
+
+Model families, sizes and status: [../docs/MODELS.md](../docs/MODELS.md). Engine
+options: [../docs/ENGINE.md](../docs/ENGINE.md). Recorded speeds:
+[../docs/BENCH.md](../docs/BENCH.md).
+
 ## Files
 
 | file | what it is |
 | --- | --- |
 | `hyper_lab.ps1` | entry: paths, console setup, test switches, start |
-| `lab\theme.ps1` | palette, color helpers, text fit |
-| `lab\state.ps1` | shared state, toasts, number format, bars, sparkline |
-| `lab\frame.ps1` | terminal size, frame assembly, header, diff paint |
-| `lab\data.ps1` | catalog, hardware, build settings, server, discovery, heat |
+| `lab\theme.ps1` | palette, colour helpers, text fit, heat ramp |
+| `lab\state.ps1` | shared state, toasts, bars, sparkline |
+| `lab\frame.ps1` | size, header, tab bar, run bar, diff paint |
+| `lab\data.ps1` | catalog, hardware, build settings, server, discovery |
 | `lab\live.ps1` | one `/metrics` poll per second |
 | `lab\tasks.ps1` | build and model start with streamed output |
 | `lab\boot.ps1` | boot show, any key skips |
 | `lab\input.ps1` | keys, confirm and input overlays, dispatch |
 | `lab\main.ps1` | startup state and the event loop |
-| `lab\screens\` | one file per screen: dashboard, models, editor, build, experts, logs, logview, update, picker, task, setup |
-| `models.json` | the supported models and their settings. It seeds the lab's copy, which the lab edits afterwards. |
+| `lab\screens\` | one file per page |
 
-Everything the lab writes at run time lives outside the source tree:
+Run-time data lives outside the source tree:
 
 ```
 <parent of the source>\hyper-lab\
   logs\      engine and server logs, one per model
   run\       the run config written before a start
   packs\     tokenizer packs and expert profiles
-  backup\    hyper-<timestamp>.exe rollback copies
+  backup\    hyper-<timestamp>.exe and models-<timestamp>.json
   build.json the build choice (arch, jobs, folder, pictures)
 ```
 
-Set `LAB_HOME` to move that folder. The build itself stays in the source tree's `build\`
-folder, which git ignores.
+Set `LAB_HOME` to move that folder. The engine build stays in the source tree's
+`build\` folder, which git ignores.
 
-`models.json` is the list. Each entry carries the GGUF path, the mmproj path, context, KV,
-sampling, MTP and the engine flags. A model with no GGUF path shows `no file`.
+## Before the first build
 
-## Screens
+Install these once, then close and reopen the window:
 
-The lab is one framed window with a tab bar. It opens with a short boot show. A key during the show skips it. At the end it waits on `PRESS ANY KEY TO START`.
-`Tab` and `Shift+Tab`, `A` and `D`, `[` and `]`, or `F1`..`F6` switch tabs. The left and right
-arrows also switch tabs, except on Experts where they move the expert cursor.
+- NVIDIA driver and the NVIDIA CUDA Toolkit 13.x. A card below compute 7.5
+  (Pascal, GTX 10 series) also needs CUDA 12.4: CUDA 13 cannot compile sm_60 or
+  sm_61. The lab picks the toolkit by itself.
+- CMake 3.24 or newer, with "Add CMake to the system PATH".
+- Visual Studio 2022 Build Tools with the "Desktop development with C++" workload.
+- Ninja, only for a card below compute 7.5: the 12.x build uses the Ninja
+  generator, and the lab calls vcvars64.bat first.
+- Python 3.10 or newer, with "Add python.exe to PATH".
 
-| tab | what it does |
+The engine page names any that are still missing. You type no build commands.
+
+## First start, in order
+
+1. `hyper_lab.bat` opens a short boot show. A key skips it.
+2. The welcome page says what happens next: build the engine, point at the
+   model folder, start a model.
+3. The engine page shows this PC's card, CUDA arch, toolkit, generator, job
+   count and picture encoder. `C`, `J`, `K`, `G` and `V` change them. `Enter`
+   builds. The first build fetches about 36 MB of llama.cpp once, then compiles
+   CUDA for this card only.
+4. When the build succeeds, the model folder page opens by itself. `A` adds a
+   folder, or `M` types a path. `Enter` scans up to three levels.
+5. The scan adds a launcher for each file whose architecture this engine runs.
+   Any other `.gguf` file is counted as skipped and is never listed.
+6. `Enter` saves. The launcher is selected on the Launchers page; `Enter` starts it.
+
+`Esc` skips the steps. They can be redone later: the engine on Build, the
+folders on Models (`O`), the engine binary in Settings.
+
+## Pages
+
+The tab bar carries eight pages, and Settings is pinned to the far right.
+
+| page | what it does |
 | --- | --- |
-| Dashboard | engine, pictures and server state; live rates; the model list |
-| Models | the catalog; `Enter` opens the editor; `O` scans a model folder |
-| Build | hardware, the resolved generator, the installed engine, CUDA presets, settings; `B` builds |
-| Experts | the expert heat map and the live rate |
-| Logs | one log per model plus every build log, with a scrolling viewer |
-| Update | rebuild from an `engine-*` source, or roll back a saved binary |
+| Build | hardware, the build for this PC, CUDA presets, `B` builds |
+| Models | the catalog; pick a file, edit it, remove it |
+| Launchers | the model list, the live run, the system panel |
+| Server | the run in progress, its rates and its engine log |
+| Heat Map | which experts the model used, with a cursor and a detail line |
+| Architecture | the selected file's own header, drawn |
+| Logs | every run and build log, with a preview |
+| Settings | engine file update or source build, backups, CPU cores, lab data |
 
-Common keys:
+Under the tabs, one run bar always states whether a model runs and which one,
+with its port, rate and context use. A running model is also marked `*` in the
+launcher lists and `running` in its row.
 
-| key | action |
+## Keys
+
+One rule on every page:
+
+- `W` / `S` or Up / Down move in the page.
+- `Tab` / `Shift+Tab` change page; it loops.
+- `?` lists every key.
+- `Enter` opens, runs or applies; `Esc` goes back one level.
+- `Q` quits; it asks first when a server runs.
+
+Page keys are letters, listed on the last line of the page. `X` stops the
+server from every page except Build, where `X` cleans the build folder.
+
+Launchers: `Enter` runs, `C` sets the context, `E` edits, `N` adds a model,
+`X` stops. Models: `Enter` edits, `C` sets the context, `N` new, `O` scans a
+folder, `P` picks a file, `T` applies a preset, `K` lowers the context,
+`Delete` removes. Editor: `-` / `+` step a value, `Enter` edits it, `P` picks a
+file, `T` presets, `V` pictures, `R` runs, `C` copies, `Delete` removes.
+
+Build: `B` incremental, `O` tuned, `N` new engine, `X` clean, `V` pictures,
+`1`..`6` a CUDA preset, `C` / `J` / `F` arch, jobs and folder, `K` toolkit,
+`G` generator, `E` extra CMake args (type `-` to clear). `M` sets the
+Pascal/Volta code, and shows only when it matters. `Enter` goes on to Launchers
+when the engine exists.
+
+The toolkit line defaults to `auto`: the newest installed toolkit that can build
+the arch. `K` cycles only the toolkits that can build it. The generator defaults
+to `auto`: Visual Studio on a card at compute 7.5 or above, Ninja with an
+explicit nvcc on a card below it. `G` forces one, and the page says why a forced
+choice cannot build.
+
+Each generator and toolkit pair uses its own folder: a CMake folder keeps the
+generator it was configured with.
+
+| lane | folder |
 | --- | --- |
-| `W` / `S` | previous / next item (arrows work too) |
-| `A` / `D` | previous / next tab |
-| `Enter` | confirm, open, run |
-| `Esc` | back one level, or Dashboard from a tab |
-| `F1`..`F6` | jump to a tab |
-| `Q` | quit; asks first if a server is running |
+| Visual Studio, CUDA 13.x | `build-hyper` |
+| Ninja, CUDA 12.4 | `build-hyper-ninja-12.4` |
+| Ninja, another 12.x | `build-hyper-ninja-<version>` |
+| Ninja, no version resolved | `build-hyper-ninja` |
 
-Tab switching puts the focus on the tab bar: `A`/`D`, left/right, `Tab` and `F1`..`F6` only move between
-tabs there. `S` or Down enters the content. In the content, `W` or Up at the first item returns to the
-tab bar. This keeps a tab move from also moving a list.
+The folder follows the lane. `F` names one by hand, and that name then wins for
+every lane.
 
-Destructive acts ask `y/n`: remove a model, stop the server, delete a build folder, roll back
-an engine, or quit with a server running.
+Heat Map: `W` / `S` layer, `H` / `L` expert, `PageUp` / `PageDown` a layer page,
+`Home` / `End` the first or last expert, `F` family, `R` reload.
 
-Dashboard: `X` stops the server, `N` adds a model, `R` refreshes. Digits `1`..`9` start a model
-directly.
+## Context presets
 
-Models: `N` new, `Delete` removes, `P` picks a GGUF. Editor: `Enter` edits a field, `P` picks a file,
-`V` toggles pictures, `R` runs, `C` copies, `Delete` removes.
+`C` on Launchers or Models opens five choices: 32K, 64K, 128K, 200K, 262K.
+Numbers `1`..`5` pick one at once. The change is saved immediately and applies
+on the next start, never under a running model. 128K is the standard.
 
-Build: the page reads this PC's GPU, compute capability, cores and RAM, and shows a tuned build:
-the card's exact architecture with `-real`, and one job per core less one. `O` builds that after a
-`y/n` question. `B` builds incrementally, `N` deletes the build folder and builds a new engine, `X`
-cleans the build folder, `1`..`6` sets a CUDA preset, `C` / `J` / `F` edits arch, jobs and folder,
-`V` toggles the picture encoder. `W` / `S` scroll the page. The page shows each build folder's own
-CMake generator, so a Visual Studio engine and a Ninja picture encoder no longer collide.
+## Settings
 
-Update: `Enter` builds the selected source; the current binary is saved to `backup\` first.
-`1`..`9` restores a backup after a `y/n` question. `M` migrates settings from an old lab.
-
-## First start
-
-The first start opens a setup screen. It lists only its own `models` folder, Downloads, Desktop and Documents; it never looks in a parent folder.
-`B` opens a folder picker, `M` types any folder. `Enter` scans the selected folder for `.gguf` files, up to three levels deep.
-
-The scan pairs each model with its `mmproj` file, in the same folder or in a folder beside it. It then
-fills the seven covered launchers by family and quant: Qwen Q4/Q5/Q6, Tiel Q4/Q5, Flint Q4 and Inkling
-Q4. A folder with several quants of one model fills several launchers.
-
-`W` / `S` select a launcher, and the line below explains what it is. `P` picks another file, `M` types a
-path, `E` opens the full editor, `F` goes back to the folder list. `Enter` saves all of them. `Esc`
-skips, and the presets stay. On the Models tab, `O` opens the same folder scan later.
-
-## Migrate from an old lab
-
-On the Update tab, `M` asks for an old engine or lab folder. It looks for `hyper-lab\models.json`, an old
-data folder, or `launcher\models.json` beside that path.
-
-It matches old models to this catalog by id, name, title, then GGUF file name. For each match it applies
-the old preferences: GGUF and mmproj paths, context, threads, batch, window, tail skip, expert swaps,
-sampling, extra flags, RAM experts, VRAM reserve, port, family and arch. KV is always forced to `q4_0`.
-
-Missing tokenizer packs and expert profiles are copied from the old lab. The current catalog is backed
-up to `hyper-lab\backup\models-<stamp>.json` first. The Update tab shows what was imported and which old
-models are not in this lab.
+- `U` installs a newer `hyper.exe`. The current engine is copied to `backup\`
+  first. Models, presets, tokenizer packs, expert profiles, logs and
+  `build.json` are not touched.
+- `S` builds an engine from a source folder, after saving the current binary.
+- `1`..`5` restore a saved engine, after saving the current binary.
+- `C` or `Enter` opens the CPU core picker. It writes the list the engine gets.
+- `M` migrates settings from an old lab; `O` opens the lab data folder.
 
 ## Task screen
 
-Builds and model starts run on a task screen. It shows the title, elapsed time, the current stage,
-a sliding bar and the last lines of output.
+Builds, tokenizer packs and model starts run on one task screen with a live log.
 
 | key | action |
 | --- | --- |
-| `W` / `S` | scroll the log by one line |
-| `PageUp` / `PageDown` | scroll by one page |
+| `W` / `S` | scroll one line |
+| `PageUp` / `PageDown` | scroll one page |
 | `Home` / `End` | first line / follow the tail |
-| `Esc` | cancel after a `y/n` question (work done so far is kept) |
-| `Enter` | return when the task is done |
+| `Esc` | leave it running |
+| `X` | cancel after a `y/n` question |
+| `Enter` | when done: open the run, or go to Launchers after a build |
 
-The log follows new lines until you scroll away. `End` resumes follow. Every build also writes
-`hyper-lab\logs\build-<stamp>.log`, so the full output stays readable from the Logs tab after the
-task closes.
+A build that succeeds lands on Launchers, ready to start. A model that starts
+lands on Server with the live log. `B` returns to the task from any page.
 
 ## Resource use
 
-The lab is a terminal program. It does not use CUDA, NVML or VRAM. Live numbers come from the
-server's `/metrics` over HTTP, at most once a second. Idle repaint is 12 frames per second and
-only changed rows are written. The frame rate stops at 24.
+The lab is a terminal program. It does not use CUDA, NVML or VRAM. Live numbers
+come from `/metrics` over HTTP at most once a second. Idle repaint is once a
+second and only changed rows are written. A key repaints at once. A resize is
+detected in the event loop, not at the next idle tick.
 
 ## Build
 
-The lab builds with:
+A card at compute 7.5 or above (RTX 20, 30, 40, 50) uses the Visual Studio
+generator and the installed CUDA 13.x:
 
 ```
 cmake -S <root> -B <root>\build-hyper -G "Visual Studio 17 2022" -A x64 ^
@@ -145,20 +190,49 @@ cmake -S <root> -B <root>\build-hyper -G "Visual Studio 17 2022" -A x64 ^
 cmake --build <root>\build-hyper --config Release --target hyper --parallel <jobs>
 ```
 
-and then copies the result to `build\hyper.exe`. There is no portable build and no second build
-script.
+A card below compute 7.5 (Pascal, GTX 10 series) needs CUDA 12.x and the Ninja
+generator. The compiler is pinned by path, the Visual Studio environment is set
+in the same shell, and the arch is the bare number: that is the form the CUDA
+12.4 build was proven with. The folder is separate from the Visual Studio build.
+
+```
+call "<vs>\VC\Auxiliary\Build\vcvars64.bat"
+if %ERRORLEVEL% NEQ 0 (
+echo [ERROR] vcvars64.bat failed. Install the Visual Studio 2022 C++ tools, then build again.
+exit /b 1
+)
+where ninja >nul 2>&1
+if %ERRORLEVEL% NEQ 0 (
+echo [ERROR] ninja.exe was not found. Install Ninja (choco install ninja), then build again.
+exit /b 1
+)
+cmake -S <root> -B <root>\build-hyper-ninja-12.4 -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON ^
+  -DSTRATA_PORTABLE=OFF -DCMAKE_CUDA_ARCHITECTURES=61 ^
+  -DSTRATA_EXPERIMENTAL_SM60=ON ^
+  -DCMAKE_CUDA_COMPILER="<cuda 12.4>\bin\nvcc.exe" ^
+  "-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler"
+cmake --build <root>\build-hyper-ninja-12.4 --target hyper --parallel <jobs>
+```
+
+The result is copied to `build\hyper.exe`.
 
 Non-interactive checks:
 
 ```
 powershell -File launcher\hyper_lab.ps1 -SelfTest
+powershell -File launcher\hyper_lab.ps1 -FrameTest
 powershell -File launcher\hyper_lab.ps1 -HomeTest
-set LAB_MODEL=<a .gguf>
-powershell -File launcher\hyper_lab.ps1 -ConfigTest
+powershell -File launcher\hyper_lab.ps1 -HomeTest -View "Heat Map" -Width 140 -Height 45
 ```
+
+`-FrameTest` renders every page, the onboarding steps and the context picker at
+54x14, 80x24, 100x30, 118x32, 140x45, 200x50 and 40x10, and fails if any row is
+not exactly the window width.
 
 ## Style rules
 
 - The files are pure ASCII and CRLF. PowerShell 5.1 reads them as ANSI without a BOM.
-- Box characters, blocks and sparklines are built from code points at run time.
+- Box characters, blocks, dots and sparklines are built from code points at run time.
 - No absolute paths in code. Paths come from `$PSScriptRoot` and `LAB_HOME`.
+- No page fills the background. Only a selected row and the active tab carry a fill.

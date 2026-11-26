@@ -68,7 +68,7 @@ function Merge-OldSettings($cat, $oldModels) {
         foreach ($k in $fields) {
             if ($o.PSObject.Properties.Name -contains $k -and $null -ne $o.$k) { $cur.$k = $o.$k }
         }
-        $cur.kv = "q4_0"
+        if (-not $cur.kv) { $cur.kv = "q4_0" }
         $matched++
         if ($cur.family) { $fams["$($cur.family)"] = $true }
     }

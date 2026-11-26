@@ -1,0 +1,273 @@
+# HyperStrata 0.2.0
+
+Release 0.2.0, 2026-11-26. This is a major usability release. The install and first-run path was
+redone, the supported model list was narrowed, and the lab now turns a model folder into complete
+launchers.
+
+This release makes one engine serve three model families from a single CUDA build: Qwen3.6 and
+its distills, Flint, and Inkling 2. The q4_0 KV cache is now the default on every family, so a
+config with no --kv selects q4_0. The picture encoder runs on the CPU in RAM for every family,
+and Inkling 2 pictures now work. The lab turns a folder of model files into complete launchers,
+a text row and, where a projector exists, a picture row for each file, with every engine flag
+written out. Builds cover consumer cards from GTX 10 to RTX 50, and a card below compute 7.5
+uses a separate build lane.
+
+## 0.2.0 - 2026-11-26
+
+### Added
+
+- 2026-11-26: The lab keeps engine versions. Settings `V` and Build `L` open the list. Each
+  row names its version, date, size, hash and the CUDA arch it was built for. Enter activates
+  a stored engine with no compile, Del removes one, and `k` sets how many are kept (1 to 20,
+  default 5). `engines.json` holds the metadata and is written atomically.
+- 2026-11-26: A build for another card is saved as `build\hyper-sm<arch>.exe` and this PC's
+  engine is not touched. A build that runs on this card installs to `build\hyper.exe`. The
+  Build page says which of the two will happen before the build starts.
+- 2026-11-26: The engine states the arch it was built for. `hyper --version` prints `hyper
+  0.2.0` and `cuda arch 86`, the start line names the built arch and the card, and a card the
+  build has no code for is refused with one sentence that names the arch to rebuild with.
+- 2026-11-26: One key contract in the lab. `W`/`S`/arrows move, `A`/`D`/arrows move sideways,
+  `PageUp`/`PageDown` page, `Home`/`End` jump, `Enter` opens, `Esc` and `Backspace` go back,
+  `Del` removes after a confirm, `y`/`n` answer a confirm, and `?` shows the keys. Tab is the
+  only tab key and it loops. Every binding sits in one registry, and the self test fails on a
+  duplicate or a reserved key used as an action.
+- 2026-11-26: The boot show draws HYPERSTRATA as one word in block letters. Any key skips it,
+  and it ends by itself.
+- 2026-11-26: A q4_0 flash-attention kernel for the prompt read. The env flag STRATA_FATTN_Q4
+  selects it, and the default is on; =0 restores the older batch path.
+- 2026-11-26: The Flint 128-wide attention kernel now reads q4_0 and q8_0 KV, under the same
+  env flag.
+- 2026-11-26: The KV banner prints K and V bytes for one attention layer of one token. It reads
+  576 bytes for q4_0 and 1,088 bytes for q8_0.
+- 2026-11-26: `--cpu-cores N|LIST` and `--cpu-threads LIST` keep the process on chosen physical
+  cores or logical processors. Both are Windows only.
+- 2026-11-26: An optional checkpoint at the end of each answer, behind
+  STRATA_CACHE_AFTER_ANSWER=1 and off by default. A later turn can go on from the answer without
+  reading it again.
+- 2026-11-26: An experimental build option for cards below compute 7.5. It compiles Pascal
+  sm_60 and sm_61 and Volta sm_70 with a CUDA 12.x toolkit.
+- 2026-11-26: A text-free picture encoder. It loads only the mmproj through the clip library, so
+  a family that llama.cpp does not know still encodes pictures.
+- 2026-11-26: The Inkling 2 picture projector, as a patch set and an applier that the lab calls
+  before it configures the picture build.
+- 2026-11-26: One lab flag registry of 53 engine flags and 5 environment variables. The self
+  test compares it with the engine's own help text.
+- 2026-11-26: Auto launchers in the lab. A scanned file gets a complete text launcher, and a
+  complete picture launcher when the file has an mmproj and the family has a projector.
+- 2026-11-26: New lab pages for the engine, settings, onboarding and context, plus a build lane
+  for the CUDA 12.x toolchain.
+- 2026-11-26: New pages `docs/ENGINE.md`, `docs/MODELS.md`, `docs/README.md` and
+  `docs/models/inkling2.md`.
+
+### Changed
+
+- 2026-11-26: A launcher is one map of engine flags. The flags the engine receives come from
+  that map, and the older per-field values only follow it. An edit to a flag now survives a
+  save.
+- 2026-11-26: A launcher id comes from the full file path. Two model files with the same name
+  in different folders both appear, and an id stays the same across runs.
+- 2026-11-26: A model file is accepted or dropped by its header, never by its folder name.
+- 2026-11-26: The model catalog, the lab settings and the build config are written to a temp
+  file, then replaced, with the previous copy kept as `.bak`. A damaged file loads the last
+  good copy, and the damaged file is kept aside with a dated name.
+- 2026-11-26: The launcher check reads the effective flags: architecture, KV format, numeric
+  ranges, MTP rules, the two conflicting pairs and unknown flags. It names the flag in the
+  one sentence it reports.
+- 2026-11-26: The engine default KV format is q4_0 for `qwen35moe`, `clover_moe`, `flint` and
+  Inkling 2. q8_0 and fp16 are opt-in for Qwen3.6 and Flint only.
+- 2026-11-26: A run with no `--kv` prints one line that says q4_0 was selected.
+- 2026-11-26: The picture encoder is CPU-only on every family. A vision section that says
+  `"gpu": true` is ignored with one printed line.
+- 2026-11-26: The server pins the encoder to cores the model does not hold, caps its thread
+  count to that pin, and drops it to below-normal priority when no core is free.
+- 2026-11-26: The lab reads a GGUF header before it adds a file. It keeps `qwen35moe`,
+  `clover_moe`, `flint` and `inkling2`, and counts every other file as skipped.
+- 2026-11-26: Generated launchers write every flag the family accepts, in a fixed group order.
+  A blank value means the engine default, but the field is present.
+- 2026-11-26: There is one model preset per family, all at 131072 tokens and q4_0.
+- 2026-11-26: The Flint lab preset uses a prompt batch of 1024 and the automatic RAM budget.
+  The older bat launchers used 2048 and a fixed -1 budget.
+- 2026-11-26: A saved KV row that the family cannot use is corrected on load with one line.
+- 2026-11-26: The prompt-cache size note now gives about 63 MiB per checkpoint for Qwen3.6,
+  in place of the older 150 MB figure.
+- 2026-11-26: The engine, launcher and model pages describe one Qwen3.6 family in place of the
+  older separate names.
+
+### Removed
+
+- 2026-11-26: The HIP backend, its gfx906 compatibility layer, its CMake options, its targets
+  and its eight source files.
+- 2026-11-26: The Metal code path and its build switches.
+- 2026-11-26: The 32K and 64K family model presets. The context picker still offers 32K, 64K,
+  128K, 200K and 262K.
+- 2026-11-26: The lab Update page. Install, source build and backup restore now live in
+  Settings.
+- 2026-11-26: Thirteen obsolete design pages, the translated model pages and the old media
+  files.
+- 2026-11-26: The IQ-only parity fixture and the test registration that depended on it.
+- 2026-11-26: The DSpark drafter from the release path. The measured gain at long context was
+  zero and it costs VRAM.
+
+### Fixed
+
+- 2026-11-26: Ctrl+C ended the lab and left a frozen frame with a hidden cursor. It now opens
+  a quit confirm; `n` or Esc closes it and the lab keeps running. The cursor, the alternate
+  screen and the console mode are restored on every exit path.
+- 2026-11-26: A key handler or a page that throws no longer ends the lab. The error goes to
+  `logs\lab-error.log`, one line is shown, and the loop keeps running. A call that takes 1.5 s
+  or more writes one line to `logs\lab-slow.log`.
+- 2026-11-26: The Models `K` key and the context picker wrote the old `ctx` field, which the
+  next save overwrote from the flags. Both now write `--max-context`.
+- 2026-11-26: An elastic picture encoder could start before the engine's core pin was readable
+  and could then be pinned to the model's own cores. The server now falls back to the pin in
+  the run config.
+- 2026-11-26: The lab no longer starts the engine with a flag the installed engine does not
+  take. It reads the installed engine's help text first.
+- 2026-11-26: Flint rejects a rope width that does not match the file, and refuses the two
+  Inkling-only options with one line.
+- 2026-11-26: A picture request without a running encoder no longer fails. The server replaces
+  each picture with a short text note.
+- 2026-11-26: The lab reads a model header in memory and polls live metrics off the key loop.
+- 2026-11-26: The performance harness prints a failure and no longer treats a normal git
+  warning as fatal.
+- 2026-11-26: A lab test no longer writes into the real data folder. `-KeyTest`, `-LoopTest` and
+  `-FrameTest` run in a temporary copy, so a key press in a test cannot leave a row in the
+  model list. Before this, a test pressed `N` and saved a blank row.
+- 2026-11-26: Activating a stored engine could destroy the file the user chose. The lab moved
+  it into place and checked the saved hash afterwards, then put the old engine back. It now
+  hashes first, copies, verifies, and only then swaps by rename; the chosen file is never
+  moved, changed or deleted.
+- 2026-11-26: A drawn page could stop owning the keys. A task that changed the page under an
+  open engine list or core picker left the invisible overlay receiving every key. A page
+  change now clears every modal overlay, and the key dispatch order matches the draw order.
+- 2026-11-26: Tab did nothing in 17 states (picker, setup, onboarding, context, confirms).
+  Tab now closes whatever is open and then moves one tab; a text box closes without applying
+  its value. Backspace answers a confirm, and `Q` quits from every state but a text box.
+- 2026-11-26: A confirm could act on a stale row after a build replaced the model list. It
+  now resolves the saved model id at answer time and removes nothing when that row is gone.
+- 2026-11-26: Every section separator drew as blank space, and the editor divider was empty.
+  The heat colour table was built with a loop variable named `$b`, which overwrote the shared
+  glyph table `$script:B` at load. Both tables are now built in functions, so they cannot
+  leak, and a rule is exactly as wide as its layout.
+- 2026-11-26: A list label read one row short (`1-3 of 11` with four rows visible).
+- 2026-11-26: The file picker and the Setup match list could not scroll: the selected item
+  past the first screen was never painted. Both now scroll with a `a-b of N` label.
+- 2026-11-26: Help could not scroll and any key closed it; at 54x14 a third of the keys were
+  unreachable. It now scrolls with the page keys and closes on Esc, Backspace or `?` only.
+- 2026-11-26: One hung `/metrics` reply stopped live polling for the rest of the run, because
+  the async call ignored its timeout. A reply is now dropped after 1.5 s, the block says
+  `waiting for the engine`, and polling continues.
+- 2026-11-26: A dead engine under a live server read `running`, and recovery messages were
+  written behind the first frame. The run line now follows `/health` `loaded`, and a repair
+  shows a toast plus one lasting line.
+- 2026-11-26: Stopping a server ran inside the key press for up to ten seconds. The stop is
+  queued (36 ms to return) and finishes in the loop with the same sentences as before.
+- 2026-11-26: The setup folder scan ran inside the key handler, so the window stopped
+  answering with no progress and no Esc. It now runs in the background with a live count and
+  a working cancel.
+- 2026-11-26: The too-small message was cut mid-word at 40x12. It is two short centred rows.
+
+### Docs
+
+- 2026-11-26: `docs/ENGINE.md` now holds the engine options, memory rules and KV table.
+- 2026-11-26: `docs/MODELS.md` now holds every file, its size, its memory need and its status.
+- 2026-11-26: `docs/BUILD.md`, `docs/LAUNCHERS.md`, `docs/BENCH.md` and `docs/models/*.md` are
+  rewritten for the three families and the q4_0 default.
+- 2026-11-26: `README.md`, `AGENTS.md`, `launcher/README.md` and `SECURITY.md` follow the new
+  first start and the new lab pages.
+- 2026-11-26: The monitoring examples and the speed-projection note use the new names.
+
+### Breaking changes and upgrade notes
+
+- The KV default is now q4_0. A saved launcher that has no `--kv` runs q4_0 after this update.
+- q8_0 and fp16 remain selectable for Qwen3.6 and Flint. Inkling 2 accepts q4_0 only.
+- Older prefill numbers were measured on a different cache unless that run passed `--kv`
+  explicitly. Do not compare them with a q4_0 run.
+- The 24-layer Inkling file named Mainline is a different model. The lab does not offer it, and
+  the engine does not list it as a supported file.
+- One Inkling file is offered: the 48-layer Unsloth file with architecture `inkling2`.
+- The lab now writes complete launchers. Every flag carries an explicit value, so a later engine
+  default does not reach an existing launcher. Use the editor's reset to the family template to
+  pick up a new default.
+- Pictures never use the GPU on any family. Remove a `"gpu"` key from a vision section; the
+  server ignores it and says so once.
+- The lab Update page is gone. Use Settings for an engine install, a source build, a backup
+  restore and the CPU core pin.
+
+### Known limits
+
+- A Pascal build compiles, and the binary carries only sm_61 code. Runtime on a real Pascal card
+  is PENDING.
+- The RTX 50 build and the Pascal build need two separate builds. They need different toolkits
+  and different CMake generators.
+- `ple_parity` is red by design. It needs fixtures that are not in the repository, and it is
+  meant to fail loudly.
+- The all-CPU variant build is not supported by the current engine link.
+- The picture encoder costs about 11 s for a 640x640 picture on 8 threads and about 21 s on the
+  two free cores of an 8-core machine.
+- The Inkling 2 flash default still needs a same-binary A/B before any comment or default
+  changes.
+- The Flint bat launchers and the lab preset disagreed on the prompt batch and the RAM budget.
+  The lab now uses 1024 and the automatic budget; the older control run used the bat values.
+- The standard workloads in `docs/BENCH.md` are PENDING for every file.
+- Qwen3.6, Cyber-Tiel and Flint were measured before the engine changes of 2026-11-24. Each
+  needs one run on the current build before its row counts as current.
+- Every card except compute 8.6 is unmeasured here. Flint has no mmproj file, so it has no
+  pictures.
+
+### Trust and scope
+
+- This is an experimental fork with a tight scope: one 8 GB NVIDIA consumer card, 16 to 32 GB of
+  RAM, 131072 context and q4_0 KV.
+- A larger card works. With 16 GB of RAM, run the smaller files only.
+- It is a fork, not an official NVIDIA or Microsoft product.
+- This is a source-only release. Build the engine on this PC. No prebuilt engine is included.
+- Read the source first if you want. The trust model is unsigned source you can inspect, not a
+  binary you must trust.
+- The only downloaded build input is the pinned llama.cpp source archive. Its SHA-256 is checked
+  at configure time.
+- A locally built engine is unsigned, so Windows SmartScreen may warn. That is expected.
+- A signed prebuilt engine may be offered in a later release if the project earns a reputation.
+  It is not in this release.
+- The lab can install an engine file the user built or trusts. That is not the normal path.
+- It is not a sandbox. It binds to 127.0.0.1 by default and needs no API key locally. A
+  non-loopback bind without a key is refused.
+
+### Verification
+
+| check | result | source |
+| --- | --- | --- |
+| Test suite after the HIP targets were removed | 62 of 63 pass | handoff 2026-11-26 |
+| `poly_fattn_test` | all cases pass | handoff 2026-11-26 |
+| `poly_sink_attend_test` | all cases pass | handoff 2026-11-26 |
+| q4 flash prompt read | 1,964.5 t/s against 1,889.0 t/s | handoff 2026-11-26 |
+| q4 flash difference | 3.9 percent, inside the 8.2 percent noise band | handoff 2026-11-26; `docs/BENCH.md` |
+| Attention kernel, 1,024 rows at 30k depth | 14.85 ms against 256.68 ms | handoff 2026-11-26 |
+| Inkling picture encode | `OK 256 16 16`, 2,359,316-byte record, 10.65 s on 8 threads | handoff 2026-11-26 |
+| Inkling text turn after a picture | 38.6 tok/s | handoff 2026-11-26 |
+| Smoke load of the current binary | 9.1 s, `q4_0 KV cache: 576 bytes a row` | handoff 2026-11-26 |
+| Inkling prefill and decode | 932.9 t/s at 13,699 tokens, 41.5 tok/s | `docs/models/inkling2.md` |
+| Picture time on a small machine | about 11 s on 8 threads, about 21 s on 2 free cores | `docs/models/inkling2.md` |
+| Lab flag registry | 53 flags and 5 environment variables, 0 missing, 0 extra | handoff 2026-11-26 |
+| Pascal build | 128 of 128 targets, only sm_61 cubins | handoff 2026-11-26 |
+| Pascal runtime | PENDING | handoff 2026-11-26 |
+| Standard workloads A and B | PENDING | `docs/BENCH.md` |
+| Inkling flash default | PENDING, needs an A/B | handoff 2026-11-26 |
+
+### Commit map
+
+A proposed split for the changed tree. This is a plan, not a commit.
+
+1. `engine: make q4_0 the default cache and add the q4 flash path`
+   Paths: `src/hyper/`, `src/kernels/`, `include/strata/`, `CMakeLists.txt`,
+   `cmake/hip_backend.cmake`.
+2. `serve: keep the picture encoder on the CPU and off the model cores`
+   Paths: `serve/`.
+3. `tools: encode pictures from the projector and add the Inkling projector`
+   Paths: `tools/vision/`.
+4. `lab: build complete text and picture launchers from a folder`
+   Paths: `launcher/`, `hyper_lab.bat`.
+5. `docs: rewrite the pages for one engine and three families`
+   Paths: `README.md`, `AGENTS.md`, `SECURITY.md`, `docs/`, `data/`.
+6. `tools: retire the HIP build path and align the helper scripts`
+   Paths: `tools/hip/`, `tools/qwen35/`.

@@ -1,21 +1,31 @@
 # HyperStrata lab - theme, palette and text helpers.
-# Six tokens on a canvas we own. Amber marks the current thing and nothing else.
+#
+# The lab paints text only. It never fills the screen with an opaque colour, so
+# the terminal keeps its own background: a theme colour, a picture, acrylic or
+# transparency all show through. The one exception is a selected row and an
+# active tab, which need a filled bar to be legible on any background.
+#
+# Seven tokens. Amber marks the current thing and nothing else. Everything else
+# is a neutral grey that reads on a dark terminal.
 
-$script:Bg      = "24;22;20"
-$script:Accent  = "224;164;88"
-$script:Accent2 = "150;142;130"
-$script:Ok      = "236;231;222"
-$script:Warn    = "236;231;222"
-$script:Bad     = "214;122;110"
-$script:Text    = "236;231;222"
-$script:Log     = "198;190;178"
-$script:Muted   = "150;142;130"
-$script:Dim     = "108;98;86"
-$script:SelBg   = "66;59;51"
+$script:Bg      = "0;0;0"
+$script:Accent  = "226;171;90"
+$script:Accent2 = "150;158;166"
+$script:Ok      = "226;226;226"
+$script:Warn    = "224;196;120"
+$script:Bad     = "214;120;110"
+$script:Text    = "226;226;226"
+$script:Log     = "180;184;190"
+$script:Muted   = "138;138;138"
+# Chrome text a user reads (clock, chevrons, counts) is 4.9:1 on black. The
+# old 92 was 3.14:1, below the 4.5:1 floor. Rules keep the quieter tone.
+$script:Dim     = "122;122;122"
+$script:RuleLine = "92;92;92"
+$script:SelBg   = "46;40;32"
 
 function C([string]$rgb, [string]$text) {
     if (-not $script:Ansi) { return "$text" }
-    return "$script:E[38;2;${rgb}m$text$script:E[0m"
+    return "$script:E[38;2;${rgb}m$text$script:E[39m"
 }
 function CB([string]$rgb, [string]$text) {
     if (-not $script:Ansi) { return "$text" }
@@ -28,14 +38,19 @@ function BG([string]$bg, [string]$text, [string]$fg) {
 function Vis([string]$s) { return [regex]::Replace($s, "$([char]27)\[[0-9;]*m", "") }
 
 # Pad or trim to exactly $n visible characters. Escape sequences are preserved.
+# A trimmed line ends in three dots so a hard cut never looks like a bug.
 function Fit([string]$s, [int]$n) {
+    if ($n -lt 0) { $n = 0 }
     if ($null -eq $s) { $s = "" }
     $vis = Vis $s
     if ($vis.Length -eq $n) { return $s }
     if ($vis.Length -lt $n) { return $s + (" " * ($n - $vis.Length)) }
+    $take = $n
+    $tail = ""
+    if ($n -ge 4) { $take = $n - 3; $tail = "..." }
     $sb = New-Object System.Text.StringBuilder
     $count = 0; $i = 0
-    while ($i -lt $s.Length -and $count -lt $n) {
+    while ($i -lt $s.Length -and $count -lt $take) {
         if ($s[$i] -eq $script:E) {
             $j = $i
             while ($j -lt $s.Length -and $s[$j] -ne "m") { [void]$sb.Append($s[$j]); $j++ }
@@ -46,6 +61,7 @@ function Fit([string]$s, [int]$n) {
         }
     }
     [void]$sb.Append("$script:E[0m")
+    [void]$sb.Append($tail)
     return $sb.ToString()
 }
 
@@ -55,21 +71,65 @@ function PadT([string]$s, [int]$n) {
     return $s + (" " * ($n - $s.Length))
 }
 
+# Right-align plain text inside $n cells. Longer text is cut from the left.
+function PadL([string]$s, [int]$n) {
+    if ($null -eq $s) { $s = "" }
+    if ($s.Length -ge $n) { return $s.Substring($s.Length - $n) }
+    return (" " * ($n - $s.Length)) + $s
+}
+
+# A selected row is a full-width filled bar with a marker, so it never relies
+# on colour alone. The fill is explicit because a selection must show on every
+# terminal background.
+# A selected row is the only filled row. One cell of space before the fill and
+# the frame's own padding after it keep the bar off both edges: callers pass the
+# inner width, so the bar reads with one cell of margin on each side.
 function Row-Sel([string]$plain, [int]$width) {
-    if (-not $script:Ansi) { return (PadT $plain $width) }
-    return "$script:E[48;2;$($script:SelBg)m$script:E[38;2;$($script:Text)m" + (PadT $plain $width) + "$script:E[0m"
+    if (-not $script:Ansi) { return (" " + (PadT $plain $width)) }
+    return " $script:E[48;2;$($script:SelBg)m$script:E[38;2;$($script:Text)m" + (PadT $plain $width) + "$script:E[0m"
 }
 
 function Mute([string]$text) { return (C $script:Muted $text) }
 function KC([string]$key) { return (CB $script:Text $key) }
-function Hints($pairs) {
+
+# One left margin and one label column for every screen. A section title, a
+# label and a list row all start at the same cell, so the eye can run straight
+# down the page instead of hunting for each block.
+$script:Gutter = 2
+$script:LabelW = 10
+
+function Pad([string]$text) { return (" " * $script:Gutter) + $text }
+
+function Section([string]$title, [string]$right = "") {
+    $s = (" " * $script:Gutter) + (CB $script:Text $title)
+    if ($right) { $s += (" " * 2) + (Mute $right) }
+    return $s
+}
+
+function Field([string]$label, [string]$value) {
+    return (" " * $script:Gutter) + (Mute (PadT $label $script:LabelW)) + $value
+}
+
+# A key hint line. Pairs that do not fit are dropped, so a narrow window shows
+# a shorter list instead of a cut glyph. The caller pads the row.
+function Hints($pairs, [int]$width = 0) {
     $s = ""
-    foreach ($p in $pairs) { $s += (KC $p[0]) + (Mute (" " + $p[1] + "  ")) }
+    foreach ($p in $pairs) {
+        $piece = (KC $p[0]) + (Mute (" " + $p[1]))
+        $try = $s
+        if ($try) { $try += (Mute "   ") }
+        $try += $piece
+        if ($width -gt 0 -and (Vis $try).Length -gt $width) {
+            if (-not $s) { return (Fit $piece $width) }
+            return $s
+        }
+        $s = $try
+    }
     return $s
 }
 
 # Wrap one styled hint line into at most two, at a space, without breaking an
-# escape sequence. The caller fits and pads each line to the window width.
+# escape sequence. Kept for callers that cannot pass a width.
 function Split-Hint([string]$s, [int]$w) {
     if (-not $s) { return @("") }
     if ((Vis $s).Length -le $w) { return @($s) }
@@ -88,13 +148,10 @@ function Split-Hint([string]$s, [int]$w) {
     return @($s.Substring(0, $last), ("  " + $s.Substring($last + 1)))
 }
 
-# Paint the canvas behind one finished line: every reset re-arms the background
-# so fits, truncations and trailing cells all sit on the same field.
+# Every finished line is written as-is: no background is injected, so the
+# terminal background shows through. A reset ends each colour run.
 function OnCanvas([string]$line) {
-    if (-not $script:Ansi) { return $line }
-    $bg = "$script:E[48;2;$($script:Bg)m"
-    $rst = "$script:E[0m"
-    return $bg + ($line -replace [regex]::Escape($rst), ($rst + $bg)) + $rst
+    return $line
 }
 
 # Middle ellipsis at a separator, for paths: keeps the drive and the last two
@@ -114,11 +171,12 @@ function Trunc-Path([string]$p, [int]$n) {
 }
 
 # Tail ellipsis on a word boundary when one is close, for names and labels.
+# The result never exceeds $n cells.
 function Trunc-End([string]$s, [int]$n) {
     if (-not $s) { return "" }
     if ($s.Length -le $n) { return $s }
     if ($n -lt 4) { return $s.Substring(0, $n) }
-    $cut = $n - 3
+    $cut = $n - 4
     $sp = $s.LastIndexOf(" ", [Math]::Min($cut, $s.Length - 1))
     if ($sp -ge ($cut - 6) -and $sp -gt 0) { $cut = $sp }
     return $s.Substring(0, $cut).TrimEnd() + " ..."
@@ -146,9 +204,76 @@ function Hsl([double]$h, [double]$s, [double]$l) {
 }
 
 # Border gradient: deep orange to amber. One table per process.
-$script:Pal = @()
-for ($i = 0; $i -lt 64; $i++) {
-    $t = $i / 63.0
-    $g = [int](46 + 54 * $t)
-    $script:Pal += ("$g;" + [int]($g * 0.92) + ";" + [int]($g * 0.82))
+# The builders are functions on purpose: a top-level loop variable would land
+# in the dot-source scope and could overwrite a lab global (it did: an
+# unscoped $b in the ramp loop replaced the $script:B glyph table, so every
+# separator drew blank).
+function New-PalTable {
+    $out = @()
+    for ($i = 0; $i -lt 64; $i++) {
+        $t = $i / 63.0
+        $g = [int](46 + 54 * $t)
+        $out += ("$g;" + [int]($g * 0.92) + ";" + [int]($g * 0.82))
+    }
+    return $out
+}
+$script:Pal = @(New-PalTable)
+
+# Heat ramp: ember (low) to amber (mid) to a pale highlight (peak). Built once.
+# Sixteen levels are enough for one cell of a terminal and keep the frame small.
+function New-RampTable {
+    $out = @()
+    for ($i = 0; $i -lt 16; $i++) {
+        $t = $i / 15.0
+        if ($t -le 0.5) {
+            $q = $t / 0.5
+            $r = 76 + (226 - 76) * $q
+            $g = 52 + (171 - 52) * $q
+            $b = 34 + (90 - 34) * $q
+        } else {
+            $q = ($t - 0.5) / 0.5
+            $r = 226 + (255 - 226) * $q
+            $g = 171 + (241 - 171) * $q
+            $b = 90 + (210 - 90) * $q
+        }
+        $out += ("$([int]$r);$([int]$g);$([int]$b)")
+    }
+    return $out
+}
+$script:Ramp = @(New-RampTable)
+
+# A quiet horizontal rule inside the body, so sections read without heavy bars.
+function Rule([int]$width, [int]$indent = 2) {
+    $n = [Math]::Max(0, $width - $indent)
+    if ($n -le 0) { return "" }
+    return (" " * $indent) + (C $script:RuleLine ([string]$script:B.H * $n))
+}
+
+# Scroll window math shared by every list: keep the selected item visible and
+# report the visible slice so the page can print "5-24 of 60" when it scrolls.
+function Win-Start([int]$sel, [int]$room, [int]$total) {
+    if ($room -lt 1) { return 0 }
+    if ($sel -lt $room) { return 0 }
+    $first = $sel - $room + 1
+    $max = [Math]::Max(0, $total - $room)
+    if ($first -gt $max) { $first = $max }
+    return $first
+}
+
+function Win-Label([int]$first, [int]$room, [int]$total) {
+    if ($total -le $room) { return "" }
+    $last = [Math]::Min($total, $first + $room)
+    return (" " + ($first + 1) + "-" + $last + " of " + $total + " ")
+}
+
+# A row marker column keeps the cursor visible without colour.
+function Marker([bool]$on) {
+    if ($on) { return (C $script:Accent "  > ") }
+    return "    "
+}
+
+function Cell([string]$text, [int]$w, [string]$col = "") {
+    $t = PadT $text $w
+    if ($col) { return (C $col $t) }
+    return $t
 }

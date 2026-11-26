@@ -1,7 +1,10 @@
 # HyperStrata lab - shared state.
 
-$script:Tabs     = @("Build", "Models", "Launchers", "Server", "Architecture", "Heat Map")
-$script:TabShort = @("Build", "Models", "Launch", "Server", "Arch", "Heat")
+# Main tabs read left to right. Settings is pinned to the far right of the bar
+# and is not part of this list, so it never moves when a page is added.
+$script:Tabs     = @("Build", "Models", "Launchers", "Server", "Heat Map", "Architecture", "Logs")
+$script:TabsRight = @("Settings")
+$script:TabShort = @("Build", "Models", "Launch", "Server", "Heat", "Arch", "Logs")
 $script:Tab      = "Launchers"
 $script:RateSamples = @()
 $script:PresetSel = 0
@@ -16,6 +19,7 @@ $script:Cat      = $null
 $script:Build    = $null
 $script:Specs    = $null
 $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
+$script:Pending   = $null
 $script:Live     = $null
 $script:LiveAt   = [datetime]::MinValue
 $script:HistTok  = @()
@@ -41,14 +45,35 @@ $script:Field     = 0
 $script:EditIndex = -1
 $script:ExpL      = 0
 $script:ExpE      = 0
-$script:ExpPan    = 0
-$script:ExpPanL   = 0
+$script:ExpTop    = 0
+$script:ExpLeft   = 0
 $script:ExpFam    = 0
+
+$script:SettingsSel  = 0
+$script:SettingsRows = @()
+$script:SettingsHits = @()
+$script:CorePick     = $false
+$script:CoreMode     = "cores"
+$script:CoreSel      = @()
+$script:ThreadSel    = @()
+$script:CoreCursor   = 0
+$script:CoreBackup   = @()
+$script:CoreSource   = "missing"
+$script:CpuTopo      = $null
+$script:PinningAvailable = $true
+$script:PinningReason = ""
+$script:LogPreview   = $null
+$script:HelpOpen     = $false
+$script:ForceW       = 0
+$script:ForceH       = 0
+$script:EngineInfo   = $null
+$script:EngineInfoAt = [datetime]::MinValue
 
 $script:Confirm = $null
 $script:Edit   = $null
 $script:Picker  = $null
 $script:LogView = $null
+$script:LogViewBack = $null
 $script:Task    = $null
 $script:TaskSeq = 0
 $script:TaskOff = 0
@@ -59,6 +84,7 @@ $script:RunTail = @{ File = ""; Len = [long]0; Rest = ""; Lines = @() }
 $script:RunTailAt = [datetime]::MinValue
 $script:RunTap = $null
 $script:EngineFlagCache = $null
+$script:RunBlockCache = @{}
 $script:RunTapAt = [datetime]::MinValue
 $script:LiveReq = $null
 $script:HeatRun = ""

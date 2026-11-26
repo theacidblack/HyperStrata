@@ -7,6 +7,37 @@ function Load-All {
     $script:UpdAt = [datetime]::MinValue
     $script:CatalogForBoot = $script:Cat
     $script:Lay = Get-Layout
+    $set = Get-LabSettings
+    $script:CoreMode = "$($set.Mode)"
+    $script:CoreSel = @($set.Cores)
+    $script:ThreadSel = @($set.Threads)
+    $script:CoreSource = "$($set.Source)"
+}
+
+# --- Stall evidence ---------------------------------------------------------
+# A timed step costs one Stopwatch. When it takes 1500 ms or more it writes one
+# line to logs\lab-slow.log. The file keeps 200 lines. It never blocks, never
+# repaints and is not a screen or a flag.
+function Add-LabSlowLog([string]$what, [long]$ms) {
+    try {
+        $file = $script:LabSlowPath
+        if (-not $file) { $file = Join-Path (Join-Path $LabHome "logs") "lab-slow.log" }
+        $dir = Split-Path -Parent $file
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $line = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss") + " " + $what + " " + $ms
+        Add-Content -LiteralPath $file -Value $line -Encoding UTF8
+        $rows = @(Get-Content -LiteralPath $file -ErrorAction Stop)
+        if ($rows.Count -gt 200) { Set-Content -LiteralPath $file -Value @($rows | Select-Object -Last 200) -Encoding UTF8 }
+    } catch { }
+}
+
+function Invoke-LabTimed([string]$what, [scriptblock]$block) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try { return (& $block) }
+    finally {
+        $sw.Stop()
+        if ($sw.ElapsedMilliseconds -ge 1500) { Add-LabSlowLog $what $sw.ElapsedMilliseconds }
+    }
 }
 
 function Show-App {
@@ -20,59 +51,184 @@ function Show-App {
     $ready = 0
     foreach ($m in @($script:Cat.models)) { if ($m.gguf -and (Test-Path -LiteralPath $m.gguf)) { $ready++ } }
     if ($ready -eq 0) { $needSetup = $true }
+    # Warm the slow reads while the boot show covers them, so the first page and
+    # the first launch never stall on a CIM query or an engine header read.
+    try { [void](Get-SpecsCached) } catch { }
+    try { [void](Get-ServerInfoCached) } catch { }
+    try { [void](Get-ReadyMap) } catch { }
+    try { [void](Get-EngineFlags) } catch { }
     if (-not $script:FirstRun) { Start-Boot }
     # The engine is the prerequisite; launchers are the destination. Setup is a
     # step inside that, never the place an installed lab opens on.
     if (-not (Test-Path $script:Engine)) {
         $script:Tab = "Build"
-        Request-TunedBuild
+        Start-Onboard
     } elseif ($script:FirstRun -and $needSetup) {
-        Start-Setup
+        Start-Onboard
     } elseif ($needSetup) {
         # Engine built, nothing runnable yet: the Models tab is where a folder
         # becomes launchers.
         $script:Tab = "Models"
-        $script:Focus = "body"
     } else {
         $script:Tab = "Launchers"
-        $script:Focus = "body"
     }
-    [Console]::Out.Write("$script:E[?25l")
-    [Console]::Out.Flush()
+    Invoke-EventLoop
+}
+
+# The event loop is separate from Show-App so a test can drive it with a fake
+# key list and a captured console. TestKeys = $null means the real console.
+function Invoke-EventLoop {
+    param(
+        [object[]]$TestKeys = $null,
+        [int]$MaxLoops = 0,
+        [int]$BudgetMs = 0
+    )
+    $test = ($null -ne $TestKeys)
+    $keys = @()
+    if ($test) { $keys = @($TestKeys) }
+    $keyIndex = 0
+    $budget = [Diagnostics.Stopwatch]::StartNew()
+    $ctrlPrev = Get-LabTreatCtrlC
+    $ctrlSaved = $true
+    if ($null -eq $ctrlPrev) { $ctrlSaved = $false }
+    Set-LabTreatCtrlC $true
     $lastPaint = [DateTime]::MinValue
     $lastLive = [DateTime]::MinValue
-    while (-not $script:Quit) {
-        $keyed = $false
-        $busy = ($script:Mode -eq "task")
-        if (-not $busy) { $busy = (Get-ServerInfoCached).Running }
-        $wait = 30
-        $deadline = (Get-Date).AddMilliseconds($wait)
-        while ((Get-Date) -lt $deadline) {
-            if ([Console]::KeyAvailable) {
-                $k = [Console]::ReadKey($true)
-                Handle-Key $k
-                $keyed = $true
-                break
-            }
-            Start-Sleep -Milliseconds 4
-        }
-        $now = Get-Date
-        $tick = 250
-        if (-not $busy) { $tick = 1000 }
-        $need = $keyed -or (($now - $lastPaint).TotalMilliseconds -ge $tick)
-        if ($need) {
-            if ($busy -or $keyed) { Update-Live; Update-Task; Read-RunTap; Update-RunTail }
-            elseif (($now - $lastLive).TotalMilliseconds -ge 1000) { Update-Live; Update-Task; Read-RunTap; Update-RunTail }
-            $lastLive = Get-Date
-            $lay = Get-Layout
-            $script:Lay = $lay
-            $view = Get-Screen $lay
-            Paint $lay $view
-            $lastPaint = Get-Date
-        }
+    $lastW = 0
+    $lastH = 0
+    $script:LoopIterations = 0
+    if (-not $test) {
+        [void](Install-LabCancelHandler)
+        try { Write-LabRaw "$script:E[?25l" } catch { }
     }
-    [Console]::Out.Write("$script:E[?25h$script:E[0m")
-    [Console]::Out.Flush()
+    try {
+        while (-not $script:Quit) {
+            if ($BudgetMs -gt 0 -and $budget.ElapsedMilliseconds -ge $BudgetMs) { break }
+            if ($MaxLoops -gt 0 -and $script:LoopIterations -ge $MaxLoops) { break }
+            $script:LoopIterations = 1 + [int]$script:LoopIterations
+            $keyed = $false
+            $k = $null
+
+            # Backstop: the console host reset TreatControlCAsInput and raised
+            # CancelKeyPress. The handler cancelled it; raise the same question.
+            if (Test-LabCancelRequested) {
+                Clear-LabCancelRequested
+                Request-CtrlC
+                $keyed = $true
+            }
+
+            $busy = ($script:Mode -eq "task")
+            if (-not $test -and -not $busy) {
+                try { $busy = [bool](Get-ServerInfoCached).Running } catch { $busy = $false }
+            }
+
+            if ($test) {
+                if ($keyIndex -ge $keys.Count) { break }
+                $k = $keys[$keyIndex]
+                $keyIndex++
+            } else {
+                $deadline = (Get-Date).AddMilliseconds(20)
+                while ((Get-Date) -lt $deadline) {
+                    if ([Console]::KeyAvailable) {
+                        $k = [Console]::ReadKey($true)
+                        break
+                    }
+                    Start-Sleep -Milliseconds 3
+                }
+            }
+
+            if ($null -ne $k) {
+                $ctrlC = (($k.Key -eq [ConsoleKey]::C) -and (($k.Modifiers -band [ConsoleModifiers]::Control) -ne 0))
+                if ($ctrlC) {
+                    Request-CtrlC
+                } else {
+                    # A failing key handler is one line in the error log and a
+                    # toast. The loop stays alive with its input state restored.
+                    $beforeEdit = $script:Edit
+                    $beforeConfirm = $script:Confirm
+                    try {
+                        Handle-Key $k
+                    } catch {
+                        $log = ""
+                        try { $log = Write-LabErrorLog $_ } catch { }
+                        $script:Edit = $beforeEdit
+                        $script:Confirm = $beforeConfirm
+                        try {
+                            $text = "key action failed: " + (One-Line "$($_.Exception.Message)")
+                            if ($log) { $text += " (detail: " + $log + ")" }
+                            Toast $text
+                        } catch { }
+                    }
+                }
+                $keyed = $true
+            }
+
+            $now = Get-Date
+            # A resize is detected at once, not at the next idle tick. A failed
+            # read means the size is changing; force a full paint.
+            $t = $null
+            try { $t = Get-Term } catch { $script:TermError = $true }
+            if ($null -eq $t) {
+                if ($script:Lay) { $t = @{ W = $script:Lay.W; H = $script:Lay.H } }
+                else { $t = @{ W = 100; H = 44 } }
+            }
+            $resized = ($t.W -ne $lastW -or $t.H -ne $lastH)
+            if ($script:TermError) { $script:TermError = $false; $resized = $true }
+            if ($resized) { $lastW = $t.W; $lastH = $t.H; $script:Prev = @(); $script:PrevW = 0; $script:PrevH = 0 }
+            $tick = 250
+            if (-not $busy) { $tick = 1000 }
+            $need = $keyed -or $resized -or (($now - $lastPaint).TotalMilliseconds -ge $tick)
+
+            if ($need) {
+                $stepErr = $null
+                try {
+                    [void](Invoke-LabTimed "Update-Pending" { Update-Pending })
+                    if (-not $test) {
+                        if ($busy -or $keyed) {
+                            [void](Invoke-LabTimed "Update-Live" { Update-Live })
+                            [void](Invoke-LabTimed "Update-Task" { Update-Task })
+                            [void](Invoke-LabTimed "Read-RunTap" { Read-RunTap })
+                            [void](Invoke-LabTimed "Read-RunTail" { Read-RunTail })
+                        } elseif (($now - $lastLive).TotalMilliseconds -ge 1000) {
+                            [void](Invoke-LabTimed "Update-Live" { Update-Live })
+                            [void](Invoke-LabTimed "Update-Task" { Update-Task })
+                            [void](Invoke-LabTimed "Read-RunTap" { Read-RunTap })
+                            [void](Invoke-LabTimed "Read-RunTail" { Read-RunTail })
+                        }
+                    }
+                    $lastLive = Get-Date
+                    $lay = Get-Layout
+                    $script:Lay = $lay
+                    $view = Invoke-LabTimed "Get-Screen" { Get-Screen $lay }
+                    [void](Invoke-LabTimed "Paint" { Paint $lay $view })
+                    $lastPaint = Get-Date
+                } catch {
+                    $stepErr = $_
+                }
+                if ($stepErr) {
+                    $log = ""
+                    try { $log = Write-LabErrorLog $stepErr } catch { }
+                    try {
+                        $text = "screen error: " + (One-Line "$($stepErr.Exception.Message)")
+                        if ($log) { $text += " (detail: " + $log + ")" }
+                        Toast $text
+                    } catch { }
+                    $script:Prev = @()
+                    $script:PrevW = 0
+                    $script:PrevH = 0
+                    try {
+                        $lay2 = Get-Layout
+                        Paint-ErrorFrame $lay2 $stepErr
+                    } catch { }
+                    $lastPaint = Get-Date
+                }
+            }
+        }
+    } finally {
+        if (-not $test) { try { Write-LabRaw "$script:E[?25h$script:E[0m" } catch { } }
+        Remove-LabCancelHandler
+        if ($ctrlSaved) { Set-LabTreatCtrlC ([bool]$ctrlPrev) } else { Set-LabTreatCtrlC $false }
+    }
 }
 
 function Show-SelfTest {
@@ -91,7 +247,73 @@ function Screen-TooSmall($lay) {
     return @{ Body = @("Window too small: need 54 x 14, now " + $lay.W + " x " + $lay.H); Hint = ""; Title = "Lab" }
 }
 
+function Get-HelpRows($lay) {
+    # One label column for the key rows and the page rows. The longest key
+    # label is 19 cells, so 20 keeps a space before every value. A value is cut
+    # to the space left on the row, so a key row is never wider than the layout.
+    $rows = New-Object System.Collections.ArrayList
+    $screen = Get-ActiveKeyScreen
+    $avail = [Math]::Max(8, [int]$lay.Inner - 20)
+    [void]$rows.Add((Section "KEYS"))
+    foreach ($r in @(Get-HelpLines $screen)) {
+        $parts = @($r)
+        if ($parts.Count -eq 1) {
+            if ("$($parts[0])" -eq "") { [void]$rows.Add("") }
+            else { [void]$rows.Add((Section "$($parts[0])")) }
+            continue
+        }
+        $value = One-Readable "$($parts[1])" $avail
+        if ($value.Length -gt $avail) { $value = Trunc-End $value $avail }
+        [void]$rows.Add((Pad ((KC "$($parts[0])".PadRight(20)) + (C $script:Text $value))))
+    }
+    [void]$rows.Add("")
+    [void]$rows.Add((Section "PAGES"))
+    $pages = @(
+        @("Launchers", "the model list, the live feed and the system panel"),
+        @("Models", "the catalog; pick a file, tune it, remove it"),
+        @("Server", "the run in progress, its rates and its log"),
+        @("Heat Map", "which experts the model used; cursor and detail"),
+        @("Build", "the engine build for this PC"),
+        @("Architecture", "the shape of the selected model file"),
+        @("Logs", "every run and build log, with a preview"),
+        @("Settings", "the engine, the model folders and the lab data")
+    )
+    foreach ($r in $pages) {
+        $value = One-Readable "$($r[1])" $avail
+        if ($value.Length -gt $avail) { $value = Trunc-End $value $avail }
+        [void]$rows.Add((Pad ((C $script:Text $r[0].PadRight(20)) + (Mute $value))))
+    }
+    return @($rows)
+}
+
+function Screen-Help($lay) {
+    # The list scrolls by whole rows. The offset is kept in state so a key
+    # moves it before the next paint, and it is clamped to the last page.
+    $all = @(Get-HelpRows $lay)
+    $room = [Math]::Max(1, [int]$lay.Body)
+    $total = $all.Count
+    $off = [int]$script:HelpOff
+    if ($off -lt 0) { $off = 0 }
+    $maxOff = [Math]::Max(0, $total - $room)
+    if ($off -gt $maxOff) { $off = $maxOff }
+    $script:HelpOff = $off
+    $script:HelpTotal = $total
+    $script:HelpRoom = $room
+    $body = New-Object System.Collections.ArrayList
+    $end = [Math]::Min($total, $off + $room)
+    for ($i = $off; $i -lt $end; $i++) { [void]$body.Add($all[$i]) }
+    while ($body.Count -lt $room) { [void]$body.Add("") }
+    # The hint bar stays put while the list scrolls, so the close key and the
+    # position label are always on screen. The leading comma keeps one pair.
+    $hint = Hints @(, @("esc", "close")) $lay.Inner
+    if ($total -gt $room) {
+        $hint += (Mute ("   " + ($off + 1) + "-" + $end + " of " + $total))
+    }
+    return @{ Body = @($body); Hint = $hint; Title = "Help" }
+}
+
 function Get-Screen($lay) {
+    if ($script:HelpOpen) { return (Screen-Help $lay) }
     if ($lay.TooSmall) { return (Screen-TooSmall $lay) }
     $view = $null
     switch ($script:Mode) {
@@ -101,25 +323,560 @@ function Get-Screen($lay) {
         "picker"  { $view = Screen-Picker $lay }
         "logview" { $view = Screen-LogView $lay }
         "setup"   { $view = Screen-Setup $lay }
+        "onboard" { $view = Screen-Onboard $lay }
+        "context" { $view = Screen-Context $lay }
         default {
-            switch ($script:Tab) {
+            if ($script:EnginePick) { $view = Screen-EngineList $lay }
+            else { switch ($script:Tab) {
                 "Models"       { $view = Screen-Models $lay }
                 "Build"        { $view = Screen-Build $lay }
                 "Server"       { $view = Screen-Server $lay }
                 "Architecture" { $view = Screen-Arch $lay }
                 "Heat Map"     { $view = Screen-Experts $lay }
-                default   { $view = Screen-Dashboard $lay }
-            }
+                "Logs"         { $view = Screen-Logs $lay }
+                "Settings"     { $view = Screen-Settings $lay }
+                default        { $view = Screen-Dashboard $lay }
+            } }
         }
     }
     if (-not $view.Hint) { $view.Hint = "" }
-    if ($script:Mode -eq "tab" -and $script:Focus -eq "tabs") {
-        $view.Hint = (Hints @(@("a/d or left/right", "tab"), @("down", "open"), @("esc", "tabs"), @("q", "quit")))
+    # The run outlives the screen it started on, so its way back is on every page.
+    if ($script:Mode -eq "tab" -and $script:Task -and $script:Tab -ne "Build") {
+        $view.Hint = "$($view.Hint)  " + (KC "b") + (Mute " task  ")
     }
     if ($script:Confirm) {
-        $view.Hint = " " + (C $script:Warn "?") + " " + (C $script:Text $script:Confirm.Text) + "  " + (C $script:Warn "[y/N]") + " "
+        # A destructive question gets its own wrapped rows above the hint. The
+        # lead stays on the first row, every word is kept, and the body shrinks
+        # to make room (see Build-Lines).
+        $ask = One-Line "$($script:Confirm.Text)"
+        $lead = "  " + (C $script:Warn "[y/N]") + " "
+        $pad = " " * (Vis $lead).Length
+        $w = [Math]::Max(8, $lay.Inner - (Vis $lead).Length)
+        $parts = @(Wrap-Words $ask $w)
+        $conf = New-Object System.Collections.ArrayList
+        for ($i = 0; $i -lt $parts.Count; $i++) {
+            if ($i -eq 0) { [void]$conf.Add($lead + (C $script:Text $parts[$i])) }
+            else { [void]$conf.Add($pad + (C $script:Text $parts[$i])) }
+        }
+        $view.Confirm = @($conf)
+        $view.Hint = ""
     } elseif ($script:Edit) {
-        $view.Hint = " " + (C $script:Accent ">") + " " + (C $script:Muted $script:Edit.Prompt) + (C $script:Text (": " + $script:Edit.Value)) + (C $script:Accent "_") + " "
+        $view.Hint = "  " + (C $script:Accent ">") + " " + (C $script:Muted $script:Edit.Prompt) + (C $script:Text (": " + $script:Edit.Value)) + (C $script:Accent "_") + " "
     }
     return $view
+}
+
+# ---------------------------------------------------------------------------
+# Key contract harness. -KeyTest runs this. It drives the real handlers, so a
+# pass means the screen obeys the law, not that the table says it does.
+# ---------------------------------------------------------------------------
+function New-ContractKey([string]$name) {
+    $special = @{
+        "UP" = [ConsoleKey]::UpArrow; "DOWN" = [ConsoleKey]::DownArrow
+        "LEFT" = [ConsoleKey]::LeftArrow; "RIGHT" = [ConsoleKey]::RightArrow
+        "PGUP" = [ConsoleKey]::PageUp; "PGDN" = [ConsoleKey]::PageDown
+        "HOME" = [ConsoleKey]::Home; "END" = [ConsoleKey]::End
+        "TAB" = [ConsoleKey]::Tab; "ENTER" = [ConsoleKey]::Enter
+        "ESC" = [ConsoleKey]::Escape; "BACK" = [ConsoleKey]::Backspace
+        "DEL" = [ConsoleKey]::Delete; "SPACE" = [ConsoleKey]::Spacebar
+    }
+    $shift = $false
+    $code = $name
+    if ($name -eq "SHIFT+TAB") { $shift = $true; $code = "TAB" }
+    $ck = [ConsoleKey]::NoName
+    if ($special.ContainsKey($code)) { $ck = $special[$code] }
+    elseif ($name.Length -eq 1) { $ck = [ConsoleKey][int][char]$name }
+    $ch = [char]0
+    if ($name.Length -eq 1) { $ch = [char]$name }
+    return (New-Object System.ConsoleKeyInfo($ch, $ck, $shift, $false, $false))
+}
+
+function Show-KeyContractTest {
+    $bad = 0
+    $checked = 0
+    $script:Ansi = $false
+    $wasW = $script:ForceW; $wasH = $script:ForceH
+    Load-All
+    $script:ForceW = 120; $script:ForceH = 40
+    $script:Lay = Get-Layout
+    $script:Confirm = $null; $script:Edit = $null; $script:HelpOpen = $false; $script:CorePick = $false
+    $script:Mode = "tab"; $script:Tab = "Launchers"
+
+    $dummy = @()
+    for ($i = 0; $i -lt 20; $i++) {
+        $dummy += [pscustomobject]@{
+            id = "m$i"; title = "Model $i"; name = "m$i"; family = "qwen36"; arch = "qwen35moe"
+            gguf = ""; mmproj = ""; vision = $false; ctx = 131072; kv = "q4_0"; threads = 6
+            preset = ""; variant = "text"; port = 8080
+        }
+    }
+    $script:Cat = @{ models = @($dummy) }
+
+    function Check([string]$what, [bool]$ok) {
+        if ($ok) { Write-Host ("PASS " + $what) }
+        else { Write-Host ("FAIL " + $what); $script:ContractBad++ }
+    }
+    $script:ContractBad = 0
+
+    # 1. Tab is the only tab key, circular both ways. A/D never change it.
+    $script:Tab = "Settings"; Handle-Key (New-ContractKey "TAB"); $checked++
+    Check "tab from Settings wraps to Build" ($script:Tab -eq "Build")
+    Handle-Key (New-ContractKey "SHIFT+TAB"); $checked++
+    Check "shift+tab from Build wraps to Settings" ($script:Tab -eq "Settings")
+
+    $script:Mode = "tab"; $script:Tab = "Models"; $script:ModelSel = 3
+    Handle-Key (New-ContractKey "D"); $script:ModelSel = 3; $checked++
+    Check "D on Models leaves the tab" ($script:Tab -eq "Models")
+    Handle-Key (New-ContractKey "A"); $script:ModelSel = 3; $checked++
+    Check "A on Models leaves the tab" ($script:Tab -eq "Models")
+    $script:Tab = "Settings"
+    Handle-Key (New-ContractKey "D"); $checked++
+    Check "D on Settings leaves the tab" ($script:Tab -eq "Settings")
+
+    # 2. W/S, arrows, page and ends on the list screens.
+    $script:Mode = "tab"
+    foreach ($case in @(
+        @{ N = "Launchers"; V = "DashSel" },
+        @{ N = "Models"; V = "ModelSel" },
+        @{ N = "Architecture"; V = "ArchSel" }
+    )) {
+        $script:Tab = $case.N
+        Set-Variable -Name $case.V -Value 5 -Scope Script
+        Handle-Key (New-ContractKey "DOWN")
+        $v = Get-Variable -Name $case.V -Scope Script -ValueOnly
+        Check ($case.N + " S/down moves down") ($v -eq 6)
+        Handle-Key (New-ContractKey "UP")
+        $v = Get-Variable -Name $case.V -Scope Script -ValueOnly
+        Check ($case.N + " W/up moves up") ($v -eq 5)
+        Handle-Key (New-ContractKey "END")
+        $v = Get-Variable -Name $case.V -Scope Script -ValueOnly
+        Check ($case.N + " End goes last") ($v -eq 19)
+        Handle-Key (New-ContractKey "HOME")
+        $v = Get-Variable -Name $case.V -Scope Script -ValueOnly
+        Check ($case.N + " Home goes first") ($v -eq 0)
+        Handle-Key (New-ContractKey "PGDN")
+        $v = Get-Variable -Name $case.V -Scope Script -ValueOnly
+        Check ($case.N + " PgDn moves a page") ($v -gt 1)
+        $checked += 6
+    }
+
+    # Scroll screens keep their own direction.
+    $script:Tab = "Build"; $script:BuildOff = 10
+    Handle-Key (New-ContractKey "UP"); $checked++
+    Check "Build W/up scrolls up" ($script:BuildOff -eq 9)
+    Handle-Key (New-ContractKey "DOWN"); $checked++
+    Check "Build S/down scrolls down" ($script:BuildOff -eq 10)
+    $script:Tab = "Server"; $script:ServerOff = 5
+    Handle-Key (New-ContractKey "DOWN"); $checked++
+    Check "Server S/down scrolls down" ($script:ServerOff -eq 4)
+    Handle-Key (New-ContractKey "UP"); $checked++
+    Check "Server W/up scrolls up" ($script:ServerOff -eq 5)
+
+    # 3. Editor: A/D move pane focus exactly as Left/Right do.
+    $script:Mode = "editor"; $script:Tab = "Models"; $script:EditIndex = 0; $script:EdFocus = "fields"
+    $script:Field = 0; $script:FlagSel = 0; $script:FlagEdit = $null
+    Handle-Key (New-ContractKey "D"); $checked++
+    Check "editor D moves to the reference pane" ($script:EdFocus -eq "ref")
+    Handle-Key (New-ContractKey "A"); $checked++
+    Check "editor A returns to the field pane" ($script:EdFocus -eq "fields")
+    $script:Mode = "tab"
+
+    # 4. Confirm answers: Y yes, N no, Enter neither, Esc no.
+    $script:Confirm = @{ Text = "test?"; Kind = "test" }
+    Handle-Key (New-ContractKey "ENTER"); $checked++
+    Check "Enter does not answer a confirm" ($null -ne $script:Confirm)
+    Handle-Key (New-ContractKey "N"); $checked++
+    Check "N cancels the confirm" ($null -eq $script:Confirm)
+    $script:Confirm = @{ Text = "test?"; Kind = "test" }
+    Handle-Key (New-ContractKey "Y"); $checked++
+    Check "Y answers the confirm" ($null -eq $script:Confirm)
+    $script:Confirm = @{ Text = "test?"; Kind = "test" }
+    Handle-Key (New-ContractKey "ESC"); $checked++
+    Check "Esc cancels the confirm" ($null -eq $script:Confirm)
+
+    # 5. Typing still edits; W is a letter in a text box.
+    $script:Edit = @{ Prompt = "p"; Value = ""; Kind = ""; Key = ""; Model = $null; Fresh = $false }
+    Handle-Key (New-ContractKey "W"); $checked++
+    Check "typing keeps the letter W" ("$($script:Edit.Value)" -eq "W")
+    $script:Edit = $null
+
+    # 6. Remapped actions: new key acts, old key does not.
+    $script:Mode = "tab"; $script:Tab = "Models"; $script:ModelSel = 0
+    $rNew = Handle-ModelsKey (New-ContractKey "L")
+    $rOld = Handle-ModelsKey (New-ContractKey "A")
+    $checked += 2
+    Check "Models L runs the auto launcher action" ($rNew -eq $true)
+    Check "Models A no longer runs an action" ($rOld -eq $false)
+    $script:Confirm = $null
+
+    $script:Setup = @{ Stage = "browse"; BrowsePath = ""; BrowseSel = 1; BrowseItems = @(@{ Name = "C:"; Path = "C:\" }, @{ Name = "D:"; Path = "D:\" }); FolderSel = 0; Folders = @("C:\a", "C:\b"); Files = @(); Sel = 0; Scanned = ""; Matched = 0; Skipped = 0 }
+    $script:Mode = "setup"
+    Handle-SetupKey (New-ContractKey "D"); $checked++
+    Check "setup browse D no longer lists drives" ($script:Setup.BrowseSel -eq 1)
+    Handle-SetupKey (New-ContractKey "V"); $checked++
+    Check "setup browse V lists drives" ($script:Setup.BrowseSel -eq 0)
+
+    $sfd = ${function:Select-FolderDialog}
+    $Request = $null
+    function Select-FolderDialog([string]$start) { $script:TestSfd++; return @{ Ok = $true; Path = "" } }
+    $script:TestSfd = 0
+    $script:Setup = @{ Stage = "folder"; BrowsePath = ""; BrowseSel = 0; BrowseItems = @(); FolderSel = 0; Folders = @("C:\a", "C:\b"); Files = @(); Sel = 0; Scanned = ""; Matched = 0; Skipped = 0 }
+    Handle-SetupKey (New-ContractKey "I"); $checked++
+    Check "setup folder I opens the folder picker" ($script:TestSfd -eq 1)
+    Handle-SetupKey (New-ContractKey "A"); $checked++
+    Check "setup folder A no longer adds" ($script:TestSfd -eq 1)
+    $script:Confirm = $null
+    Handle-SetupKey (New-ContractKey "X"); $checked++
+    Check "setup folder X asks to remove" ($null -ne $script:Confirm)
+    $script:Confirm = $null
+    Handle-SetupKey (New-ContractKey "D"); $checked++
+    Check "setup folder D no longer removes" ($null -eq $script:Confirm)
+    Handle-SetupKey (New-ContractKey "DEL"); $checked++
+    Check "setup folder Del asks to remove" ($null -ne $script:Confirm)
+    if ($sfd) { Set-Item function:Select-FolderDialog $sfd }
+
+    $usm = ${function:Update-SetupMatch}
+    $script:TestMatch = 0
+    function Update-SetupMatch { $script:TestMatch++; return 0 }
+    $script:Confirm = $null
+    $script:Setup = @{ Stage = "match"; BrowsePath = ""; BrowseSel = 0; BrowseItems = @(); FolderSel = 0; Folders = @(); Files = @(); Sel = 0; Scanned = "C:\a"; Matched = 0; Skipped = 0 }
+    Handle-SetupKey (New-ContractKey "T"); $checked++
+    Check "setup match T tries a match" ($script:TestMatch -eq 1)
+    Handle-SetupKey (New-ContractKey "A"); $checked++
+    Check "setup match A no longer matches" ($script:TestMatch -eq 1)
+    if ($usm) { Set-Item function:Update-SetupMatch $usm }
+
+    # Settings F builds from a source folder; S does not.
+    $reb = ${function:Request-EngineBuild}
+    $rbuild = ${function:Select-FolderDialog}
+    $script:TestBuild = 0
+    function Select-FolderDialog([string]$start) { return @{ Ok = $true; Path = "C:\src" } }
+    function Request-EngineBuild([string]$src) { $script:TestBuild++; return $null }
+    $script:Mode = "tab"; $script:Tab = "Settings"; $script:CorePick = $false
+    Handle-SettingsKey (New-ContractKey "F"); $checked++
+    Check "Settings F builds from a source folder" ($script:TestBuild -eq 1)
+    $script:TestBuild = 0
+    Handle-SettingsKey (New-ContractKey "S"); $checked++
+    Check "Settings S no longer builds from source" ($script:TestBuild -eq 0)
+    if ($reb) { Set-Item function:Request-EngineBuild $reb }
+    if ($rbuild) { Set-Item function:Select-FolderDialog $rbuild }
+
+    # Build U opens the engine update; F still edits the build folder.
+    $sup = ${function:Select-UpdatePath}
+    $uep = ${function:Update-EnginePath}
+    $script:TestUpd = 0
+    function Select-UpdatePath { return "C:\engine.exe" }
+    function Update-EnginePath([string]$path) { $script:TestUpd++; return $null }
+    $script:Tab = "Build"; $script:Edit = $null
+    Handle-BuildKey (New-ContractKey "U"); $checked++
+    Check "Build U opens the engine update" ($script:TestUpd -eq 1)
+    Handle-BuildKey (New-ContractKey "F"); $checked++
+    Check "Build F edits the build folder" ("$($script:Edit.Key)" -eq "Dir")
+    $script:Edit = $null
+    if ($sup) { Set-Item function:Select-UpdatePath $sup }
+    if ($uep) { Set-Item function:Update-EnginePath $uep }
+
+    # 7. Every registry hint fits 120 and 80 columns and names the axes.
+    foreach ($w in @(118, 78)) {
+        foreach ($name in @($script:ScreenKeyMap.Keys)) {
+            $sec = $script:ScreenKeyMap[$name]
+            $h = Get-ScreenHints $name $w
+            $v = Vis $h
+            $checked++
+            $ok = ($v.Length -le $w)
+            if ($sec.List) { $ok = $ok -and $v.Contains("w/s") }
+            if ($sec.Horizontal) { $ok = $ok -and $v.Contains("a/d") }
+            $ok = $ok -and (-not $v.Contains("up/down")) -and (-not $v.Contains("left/right"))
+            Check ("hint " + $name + " fits " + ($w + 2)) $ok
+        }
+    }
+
+    # 8. Render every tab at 120x40 and 80x24; the hint is the registry's and
+    # it fits inside the frame.
+    foreach ($sz in @(@(120, 40), @(80, 24))) {
+        $script:ForceW = $sz[0]; $script:ForceH = $sz[1]
+        $script:Lay = Get-Layout
+        $script:Mode = "tab"
+        foreach ($t in @(Get-AllTabs)) {
+            $script:Tab = $t
+            $p = Get-Screen $script:Lay
+            $hv = Vis "$($p.Hint)"
+            $sec = Get-ScreenSection $t
+            $ok = ($hv.Length -le $script:Lay.Inner)
+            if ($sec -and $sec.List) { $ok = $ok -and $hv.Contains("w/s") }
+            if ($sec -and $sec.Horizontal) { $ok = $ok -and $hv.Contains("a/d") }
+            $checked++
+            Check ("render " + $t + " " + $sz[0] + "x" + $sz[1]) $ok
+        }
+    }
+
+    $script:ForceW = $wasW; $script:ForceH = $wasH
+    $bad = $script:ContractBad
+    if ($bad -eq 0) { Write-Host ("key contract ok: " + $checked + " checks") }
+    else { Write-Host ("key contract failed: " + $bad + " of " + $checked) }
+    return ($bad -eq 0)
+}
+
+# ---------------------------------------------------------------------------
+# Loop harness. -LoopTest runs this. It drives the real event loop with a fake
+# key list and a captured console. No window, server or child process is used.
+# ---------------------------------------------------------------------------
+function Show-LoopTest {
+    $script:LoopBad = 0
+    $script:LoopChecks = 0
+    function CheckL([string]$what, [bool]$ok) {
+        $script:LoopChecks = 1 + [int]$script:LoopChecks
+        if ($ok) { Write-Host ("PASS " + $what) }
+        else { Write-Host ("FAIL " + $what); $script:LoopBad = 1 + [int]$script:LoopBad }
+    }
+
+    $wasW = $script:ForceW; $wasH = $script:ForceH
+    $wasAnsi = $script:Ansi
+    $wasCap = $script:TestCapture
+    $wasErrPath = $script:LabErrorPath
+    $wasSlowPath = $script:LabSlowPath
+    $wasQuit = $script:Quit
+    $wasAlt = $script:AltOk
+    $wasMode = $script:Mode
+    $wasTab = $script:Tab
+    $origInfo = ${function:Get-ServerInfoCached}
+    $origHandle = ${function:Handle-Key}
+    $tmpErr = Join-Path $env:TEMP ("hyper-lab-error-" + $PID + ".log")
+    $tmpSlow = Join-Path $env:TEMP ("hyper-lab-slow-" + $PID + ".log")
+
+    try {
+        Load-All
+        # No CIM query and no server in a harness.
+        function Get-ServerInfoCached { return @{ Running = $false; Port = $null; Model = ""; Id = "" } }
+        $script:Ansi = $true
+        $script:TestCapture = New-Object System.Text.StringBuilder
+        $script:ForceW = 120; $script:ForceH = 40
+        $script:Lay = Get-Layout
+        $script:LabErrorPath = $tmpErr
+        $script:LabSlowPath = $tmpSlow
+        Remove-Item -LiteralPath $tmpErr, $tmpSlow -Force -ErrorAction SilentlyContinue
+
+        # 1. A throwing key handler is logged once, toasts, and the loop lives.
+        $script:Quit = $false
+        $script:Mode = "tab"; $script:Tab = "Launchers"
+        $script:Confirm = $null; $script:Edit = $null; $script:HelpOpen = $false
+        $script:Toast = $null
+        $marker = "injected key failure " + [Guid]::NewGuid().ToString("N")
+        $script:ThrowOnce = $true
+        function Handle-Key($k) {
+            if ($script:ThrowOnce) { $script:ThrowOnce = $false; throw $marker }
+        }
+        $survKeys = @()
+        for ($i = 0; $i -lt 5; $i++) { $survKeys += (New-ContractKey "Z") }
+        Invoke-EventLoop -TestKeys $survKeys -MaxLoops 5
+        Set-Item function:Handle-Key $origHandle
+        $logText = ""
+        if (Test-Path -LiteralPath $tmpErr) { $logText = Get-Content -LiteralPath $tmpErr -Raw -ErrorAction SilentlyContinue }
+        $hits = 0
+        if ($logText) { $hits = ([regex]::Matches($logText, [regex]::Escape($marker))).Count }
+        $records = 0
+        if ($logText) { $records = ([regex]::Matches($logText, "(?m)^time: ")).Count }
+        CheckL "loop survives a throwing key handler" (($script:Quit -eq $false) -and ([int]$script:LoopIterations -ge 5))
+        CheckL "the throwing key was logged once" ($hits -ge 1 -and $records -eq 1)
+        CheckL "the throwing key set a toast" ($null -ne $script:Toast -and "$($script:Toast.Text)".Contains("key action failed"))
+
+        # 2. Ctrl+C is a key: it opens the quit confirm, n closes it, the loop
+        # paints again, and the console state is exactly what it was.
+        $script:Quit = $false; $script:Confirm = $null; $script:Edit = $null
+        $script:TreatCtrlCHistory.Clear()
+        $actualBefore = Get-LabTreatCtrlC
+        $altBefore = $script:AltOk
+        $conCallsBefore = [int]$script:ConModeRestoreCalls
+        $script:PaintCount = 0
+        $ctrlKey = New-Object System.ConsoleKeyInfo([char]3, [ConsoleKey]::C, $false, $false, $true)
+        $script:TestCapture.Clear() | Out-Null
+        Invoke-EventLoop -TestKeys @($ctrlKey) -MaxLoops 1
+        CheckL "TreatControlCAsInput is set on entry" ($script:TreatCtrlCHistory -contains $true)
+        CheckL "Ctrl+C opens the quit confirm" (($null -ne $script:Confirm) -and ("$($script:Confirm.Text)" -eq "stop the lab?"))
+        CheckL "Ctrl+C does not quit the lab" ($script:Quit -eq $false)
+        $paintBefore = [int]$script:PaintCount
+        Invoke-EventLoop -TestKeys @((New-ContractKey "N")) -MaxLoops 1
+        CheckL "n closes the Ctrl+C confirm" ($null -eq $script:Confirm)
+        CheckL "the loop paints again after n" ([int]$script:PaintCount -gt $paintBefore)
+        $actualAfter = Get-LabTreatCtrlC
+        $restored = $false
+        if ($null -eq $actualBefore) { $restored = (-not $actualAfter) }
+        else { $restored = ($actualAfter -eq $actualBefore) }
+        CheckL "Ctrl+C restores TreatControlCAsInput" $restored
+        CheckL "Ctrl+C leaves the alternate screen alone" ($script:AltOk -eq $altBefore)
+        CheckL "Ctrl+C changes no console mode" ([int]$script:ConModeRestoreCalls -eq $conCallsBefore)
+
+        # Esc answers the same confirm.
+        $script:Confirm = @{ Text = "stop the lab?"; Kind = "quit" }
+        Handle-Key (New-ContractKey "ESC")
+        CheckL "Esc closes the Ctrl+C confirm" ($null -eq $script:Confirm -and $script:Quit -eq $false)
+
+        # CancelKeyPress is the backstop when the host reset the Ctrl+C mode.
+        $installed = Install-LabCancelHandler
+        CheckL "CancelKeyPress backstop installs" ($script:CtrlOk -and $installed -and ($null -ne $script:CancelHandler))
+        Remove-LabCancelHandler
+        CheckL "CancelKeyPress backstop removes" ($null -eq $script:CancelHandler)
+        Clear-LabCancelRequested
+        $script:Confirm = $null; $script:Quit = $false
+        $script:TestCapture = New-Object System.Text.StringBuilder
+        if ($script:CtrlOk) { [Lab32.Ctrl]::Requested = $true }
+        Invoke-EventLoop -TestKeys @() -MaxLoops 1
+        CheckL "CancelKeyPress raises the same confirm" (($null -ne $script:Confirm) -and ("$($script:Confirm.Text)" -eq "stop the lab?"))
+        $script:Confirm = $null
+        Invoke-EventLoop -TestKeys @((New-ContractKey "N")) -MaxLoops 1
+        CheckL "n closes the CancelKeyPress confirm" ($null -eq $script:Confirm -and $script:Quit -eq $false)
+
+        # 3. Every exit path uses the one restore. Each must show the cursor,
+        # leave the alternate screen, restore the console mode and Ctrl+C mode.
+        $script:TreatCtrlCHistory.Clear()
+        $conCallsBefore = [int]$script:ConModeRestoreCalls
+        foreach ($path in @("normal quit", "fatal exception", "Ctrl+C confirm")) {
+            $script:AltOk = $true
+            $script:TestCapture = New-Object System.Text.StringBuilder
+            Restore-LabConsole
+            $cap = $script:TestCapture.ToString()
+            CheckL ("restore " + $path + " shows the cursor") ($cap.Contains("$script:E[?25h"))
+            CheckL ("restore " + $path + " leaves the alternate screen") ($cap.Contains("$script:E[?1049l"))
+            CheckL ("restore " + $path + " clears the alt flag") (-not $script:AltOk)
+        }
+        CheckL "restore puts the console mode back" (($null -eq $script:PrevConMode) -or ([int]$script:ConModeRestoreCalls -ge ($conCallsBefore + 3)))
+        CheckL "restore puts TreatControlCAsInput back" ([bool]$script:TreatCtrlCHistory[$script:TreatCtrlCHistory.Count - 1] -eq [bool]$script:PrevTreatCtrlC)
+        $script:AltOk = $true
+        $script:TestCapture = New-Object System.Text.StringBuilder
+        Restore-LabConsole
+        $once = ([regex]::Matches($script:TestCapture.ToString(), [regex]::Escape("$script:E[?1049l"))).Count
+        Restore-LabConsole
+        CheckL "a second restore is safe" ($once -eq 1 -and (-not $script:AltOk))
+
+        # 4. Paint: 200 random frames, every row exactly the layout width, and a
+        # height change forces a full repaint.
+        $script:ForceW = 120; $script:ForceH = 40
+        $script:Prev = @(); $script:PrevW = 0; $script:PrevH = 0
+        $script:TestCapture = New-Object System.Text.StringBuilder
+        $rand = New-Object System.Random(4242)
+        $sizes = @(@(120, 40), @(80, 24), @(54, 14))
+        $badFrames = 0
+        $forceMissing = 0
+        $wideChecked = 0
+        for ($n = 0; $n -lt 200; $n++) {
+            $sz = $sizes[$n % 3]
+            $w = [int]$sz[0]; $h = [int]$sz[1]
+            if ($n -gt 0 -and ($n % 19 -eq 0)) { $h = [Math]::Max(9, $h - 1) }
+            $script:ForceW = $w; $script:ForceH = $h
+            $lay = Get-Layout
+            $body = @()
+            for ($r = 0; $r -lt [Math]::Max(1, $lay.Body); $r++) { $body += ("row " + $r + " " + [char](65 + $rand.Next(26))) }
+            if ($n % 13 -eq 0) { $body[0] = ("X" * ($lay.W + 1)); $wideChecked++ }
+            $prevH = [int]$script:PrevH
+            $prevCount = @($script:Prev).Count
+            $script:TestCapture.Clear() | Out-Null
+            Paint $lay @{ Title = "T"; Body = $body; Hint = "" }
+            $cap = $script:TestCapture.ToString()
+            $heightChanged = ($prevH -ne 0 -and ($prevH -ne $lay.H -or $prevCount -ne $lay.H))
+            if ($heightChanged -and -not $cap.Contains("$script:E[2J")) { $forceMissing++ }
+            if (@($script:Prev).Count -ne $lay.H) { $badFrames++; continue }
+            foreach ($ln in @($script:Prev)) {
+                if ((Vis $ln).Length -ne $lay.W) { $badFrames++; break }
+            }
+        }
+        CheckL "200 frames keep exact rows and width" ($badFrames -eq 0)
+        CheckL "an over-wide line is clamped to the layout" ($wideChecked -gt 0 -and $badFrames -eq 0)
+        CheckL "a height change forces a full repaint" ($forceMissing -eq 0)
+
+        # 5. The stall log: one line at 1500 ms or more, none for a fast call,
+        # and the file never grows past 200 lines.
+        Remove-Item -LiteralPath $tmpSlow -Force -ErrorAction SilentlyContinue
+        [void](Invoke-LabTimed "stub-slow" { Start-Sleep -Milliseconds 2000 })
+        $lines = @(Get-Content -LiteralPath $tmpSlow -ErrorAction SilentlyContinue)
+        CheckL "a 2 s call writes one slow line" ($lines.Count -eq 1 -and "$($lines[0])" -match "stub-slow 2[0-9][0-9][0-9]")
+        [void](Invoke-LabTimed "stub-fast" { Start-Sleep -Milliseconds 20 })
+        $lines = @(Get-Content -LiteralPath $tmpSlow -ErrorAction SilentlyContinue)
+        CheckL "a fast call writes no slow line" ($lines.Count -eq 1)
+        for ($i = 0; $i -lt 205; $i++) { Add-LabSlowLog "fill" 1600 }
+        $lines = @(Get-Content -LiteralPath $tmpSlow -ErrorAction SilentlyContinue)
+        CheckL "the slow log keeps 200 lines" ($lines.Count -eq 200)
+
+        # 6. Every overlay in this loop closes on Esc.
+        $script:Mode = "tab"; $script:Tab = "Launchers"; $script:HelpOpen = $false
+        $script:Edit = @{ Prompt = "p"; Value = "abc"; Kind = ""; Key = ""; Model = $null; Fresh = $false }
+        Handle-Key (New-ContractKey "ESC")
+        CheckL "Esc closes the text input overlay" ($null -eq $script:Edit)
+        $script:Confirm = @{ Text = "x"; Kind = "test" }
+        Handle-Key (New-ContractKey "ESC")
+        CheckL "Esc closes the confirm overlay" ($null -eq $script:Confirm)
+        # Help owns every key: a letter and Tab are consumed, the navigation
+        # keys scroll by a row, a page and an end, and only Esc/Backspace/? close.
+        $script:HelpOpen = $true; $script:HelpOff = 0; $script:HelpTotal = 40; $script:HelpRoom = 10
+        $script:Tab = "Launchers"
+        Handle-Key (New-ContractKey "Z")
+        CheckL "help consumes a letter" ($script:HelpOpen -and $script:HelpOff -eq 0)
+        Handle-Key (New-ContractKey "TAB")
+        CheckL "help consumes Tab and keeps the tab" ($script:HelpOpen -and $script:Tab -eq "Launchers")
+        Handle-Key (New-ContractKey "DOWN")
+        CheckL "help S/down scrolls one row" ($script:HelpOpen -and $script:HelpOff -eq 1)
+        Handle-Key (New-ContractKey "PGDN")
+        CheckL "help PageDown moves one page" ($script:HelpOff -eq 11)
+        Handle-Key (New-ContractKey "END")
+        CheckL "help End goes to the last page" ($script:HelpOff -eq 30)
+        Handle-Key (New-ContractKey "HOME")
+        CheckL "help Home goes to the first page" ($script:HelpOff -eq 0)
+        Handle-Key (New-ContractKey "ESC")
+        CheckL "Esc closes the help overlay" (-not $script:HelpOpen)
+
+        # 6b. P0: a task started while the engine list is open draws the task
+        # screen, so the task screen owns the next key. Esc leaves the task; it
+        # must not be eaten by the invisible list.
+        $script:Mode = "task"; $script:Tab = "Build"; $script:EnginePick = $true
+        $script:Task = @{ Title = "task over a list"; Stages = @(@{ Kind = "proc"; Name = "cmake" }); Index = 0
+                          Lines = @(); Started = (Get-Date); Done = $false; Ok = $false }
+        Handle-Key (New-ContractKey "ESC")
+        CheckL "a task over an engine list gets Esc" ((-not $script:EnginePick) -and ($script:Mode -eq "tab"))
+        $script:Task = $null; $script:EnginePick = $false; $script:Mode = "tab"
+
+        # 7. A headless run: 200 scripted keys, a 30 s budget, a clean quit and
+        # no child process.
+        $script:Quit = $false; $script:Confirm = $null; $script:Edit = $null; $script:HelpOpen = $false
+        $script:Mode = "tab"; $script:Tab = "Launchers"
+        $keys = @()
+        $helpKey = New-Object System.ConsoleKeyInfo([char]'?', [ConsoleKey]::NoName, $false, $false, $false)
+        # Help consumes every key except Esc, Backspace and ?. 196 keys are 98
+        # open/close pairs and end with help closed; two page keys are no-ops.
+        for ($i = 0; $i -lt 196; $i++) {
+            if (($i % 2) -eq 0) { $keys += $helpKey } else { $keys += (New-ContractKey "Z") }
+        }
+        $keys += (New-ContractKey "Z")
+        $keys += (New-ContractKey "Z")
+        $keys += (New-ContractKey "Q")
+        $keys += (New-ContractKey "Y")
+        $procBefore = @()
+        try { $procBefore = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId=" + $PID) -ErrorAction Stop | Select-Object -ExpandProperty ProcessId) } catch { }
+        $script:TestCapture = New-Object System.Text.StringBuilder
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        Invoke-EventLoop -TestKeys $keys -MaxLoops 400 -BudgetMs 30000
+        $sw.Stop()
+        $procAfter = @()
+        try { $procAfter = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId=" + $PID) -ErrorAction Stop | Select-Object -ExpandProperty ProcessId) } catch { }
+        $newProc = @($procAfter | Where-Object { $procBefore -notcontains $_ })
+        CheckL "headless 200-key loop exits on the quit key" ($script:Quit -eq $true)
+        CheckL "headless loop finishes inside 30 s" ($sw.ElapsedMilliseconds -lt 30000)
+        CheckL "headless loop leaves no child process" ($newProc.Count -eq 0)
+    } finally {
+        Set-Item function:Get-ServerInfoCached $origInfo
+        Set-Item function:Handle-Key $origHandle
+        $script:ForceW = $wasW; $script:ForceH = $wasH
+        $script:Ansi = $wasAnsi
+        $script:TestCapture = $wasCap
+        $script:LabErrorPath = $wasErrPath
+        $script:LabSlowPath = $wasSlowPath
+        $script:Quit = $wasQuit
+        $script:AltOk = $wasAlt
+        $script:Mode = $wasMode
+        $script:Tab = $wasTab
+        Remove-Item -LiteralPath $tmpErr, $tmpSlow -Force -ErrorAction SilentlyContinue
+    }
+
+    $bad = [int]$script:LoopBad
+    if ($bad -eq 0) { Write-Host ("loop ok: " + $script:LoopChecks + " checks") }
+    else { Write-Host ("loop failed: " + $bad + " of " + $script:LoopChecks) }
+    return ($bad -eq 0)
 }

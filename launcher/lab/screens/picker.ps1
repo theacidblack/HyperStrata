@@ -5,14 +5,24 @@ function Screen-Picker($lay) {
     $list = @($p.Items)
     if ($p.Sel -ge $list.Count) { $p.Sel = [Math]::Max(0, $list.Count - 1) }
     $body = New-Object System.Collections.ArrayList
-    [void]$body.Add("")
-    [void]$body.Add("  " + (Mute ("Found " + $list.Count + " model files.  Enter picks one.  M types a path.")))
-    [void]$body.Add("")
     $tw = [Math]::Max(14, $lay.Inner - 26)
+    # The list starts at body row 0 like the tabs: found line, blank, column
+    # header, then the window. The window is the real room left, so a page key
+    # moves by exactly what is painted.
+    $room = [Math]::Max(1, $lay.Body - 3)
+    $first = Win-Start $p.Sel $room $list.Count
+    $label = Win-Label $first $room $list.Count
+    $p.Room = $room
+    $found = "Found " + $list.Count + " model files."
+    if ($label) { $found += "   " + $label.Trim() }
+    $tail = "   Enter picks one.  M types a path."
+    if ((2 + $found.Length + $tail.Length) -le $lay.Inner) { $found += $tail }
+    [void]$body.Add("  " + (Mute $found))
+    [void]$body.Add("")
     [void]$body.Add("    " + (Mute ("FILE".PadRight($tw) + "  " + "SIZE".PadLeft(7) + "  FAMILY")))
-    $i = 0
-    foreach ($x in $list) {
-        if ($body.Count -ge ($lay.Body - 1)) { break }
+    $i = $first
+    while ($i -lt $list.Count -and $body.Count -lt $lay.Body) {
+        $x = $list[$i]
         $name = "$($x.Name)"
         if ($name.Length -gt $tw) { $name = $name.Substring(0, [Math]::Max(1, $tw - 3)) + "..." }
         $fam = "$($x.Family)"
@@ -26,7 +36,7 @@ function Screen-Picker($lay) {
         $i++
     }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Hints @(@("w/s", "select"), @("enter", "use"), @("m", "type path"), @("esc", "cancel")))
+    $hint = (Get-ScreenHints "Picker" $lay.Inner)
     return @{ Body = @($body); Hint = $hint; Title = "Pick a GGUF" }
 }
 
@@ -36,13 +46,24 @@ function Handle-PickerKey($k) {
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
     $count = @($p.Items).Count
-    if ($kn -eq "Escape") {
-        $script:Mode = $p.Back
-        if ($p.Back -eq "tab") { $script:Tab = "Models" }
+    if ($kn -eq "Escape" -or $kn -eq "Backspace") {
+        $back = "$($p.Back)"
+        $script:Picker = $null
+        $script:Mode = $back
+        if ($back -eq "tab") { $script:Tab = "Models" }
         return
     }
     if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($p.Sel -gt 0) { $p.Sel-- }; return }
     if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($p.Sel -lt $count - 1) { $p.Sel++ }; return }
+    # The page step is the room the screen painted, not a guess from the window.
+    $page = 0
+    if ($null -ne $p.Room) { $page = [int]$p.Room }
+    if ($page -lt 1) { $page = [Math]::Max(1, $script:Lay.Body - 3) }
+    if ($kn -eq "PageUp") { $p.Sel = [Math]::Max(0, $p.Sel - $page); return }
+    if ($kn -eq "PageDown") { $p.Sel = [Math]::Min([Math]::Max(0, $count - 1), $p.Sel + $page); return }
+    if ($kn -eq "Home") { $p.Sel = 0; return }
+    if ($kn -eq "End") { $p.Sel = [Math]::Max(0, $count - 1); return }
+    if ($kn -eq "Delete") { Toast "this screen has nothing to remove"; return }
     if ($kn -eq "Enter") { Apply-Picker; return }
     if ($kc -eq "M") {
         $script:Edit = @{ Prompt = "GGUF path"; Value = "$($p.Model.gguf)"; Kind = "picker-path"; Key = ""; Model = $p.Model }
@@ -82,6 +103,7 @@ function Apply-Picker {
     }
     $back = "tab"
     if ($p) { $back = $p.Back }
+    $script:Picker = $null
     $script:Mode = $back
     if ($back -eq "tab") { $script:Tab = "Models" }
 }

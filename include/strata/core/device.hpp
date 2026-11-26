@@ -32,10 +32,29 @@ struct DeviceInfo {
 // HIP builds: whether GPU `ordinal` can run this binary - its architecture must be one the binary was COMPILED
 // for (STRATA_HIP_ARCHS, set by the HIP build) and it must run wave32.  "" when it can (or when there
 // is no such device: the caller's own device errors apply), else the reason in a sentence.  A binary carried to
-// another card would otherwise fail later with "invalid device function".  CUDA builds: always "".
+// another card would otherwise fail later with "invalid device function".  CUDA builds: the same question against
+// the SASS and PTX lists the build recorded (cuda_arch_problem()); "" when the card can run it or the build did
+// not record its architectures.
 std::string gpu_arch_problem(int ordinal);
 
-// The GPU architectures this binary was compiled for ("gfx1100,gfx1201"); "" on CUDA builds.
+// CUDA: whether a card of capability `card` (86 = 8.6) can run code compiled for `sass` and/or `ptx` (both in the
+// same form, 86).  SASS runs on the same major with an equal or newer minor - CUDA's compatibility rule: 86 code
+// runs on 86 and 89, never on 75.  PTX runs on a card at least as new, because the driver JITs it.  Both lists empty
+// answers false; the caller must read that as "unknown", never as "no".
+inline bool cuda_arch_runs(int card, const std::vector<int>& sass, const std::vector<int>& ptx) {
+    for (const int s : sass)
+        if (card / 10 == s / 10 && card % 10 >= s % 10) return true;
+    for (const int p : ptx)
+        if (card >= p) return true;
+    return false;
+}
+
+// CUDA: "" when GPU `ordinal` can run this binary, or when the build did not record its architectures (unknown),
+// else one sentence naming the built list, the card's capability and the value to rebuild with.  HIP: "".
+std::string cuda_arch_problem(int ordinal);
+
+// The GPU architectures this binary was compiled for, SASS list first ("86" or "75, 89"; HIP: "gfx1100,gfx1201");
+// "" when the build did not record them.
 const char* compiled_gpu_archs();
 
 // How many devices the runtime enumerates, numbered as HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES number them; 0 when

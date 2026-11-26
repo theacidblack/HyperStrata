@@ -70,6 +70,8 @@ int main(int argc, char** argv) {
                     strata::core::compiled_gpu_archs());
 #else
         std::printf("  compute capability  %d.%d   (sm_%d%d)\n", d.cc_major, d.cc_minor, d.cc_major, d.cc_minor);
+        if (const char* built = strata::core::compiled_gpu_archs(); built[0] != '\0')
+            std::printf("  built for           sm_%s\n", built);
 #endif
         std::printf("  multiprocessors     %d\n", d.multi_processor_count);
         std::printf("  VRAM total / free   %s / %s\n", human(d.total_bytes).c_str(), human(d.free_bytes).c_str());

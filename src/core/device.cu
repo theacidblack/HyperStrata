@@ -1,6 +1,8 @@
 // src/core/device.cu - P2.S1: the CUDA side of the runtime core.
 #include "strata/core/device.hpp"
 
+#include "strata_build_arch.h"
+
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -70,8 +72,43 @@ std::string arch_problem(const cudaDeviceProp& p, int ordinal) {
 const char* compiled_gpu_archs() {
 #if defined(STRATA_USE_HIP)
     return STRATA_HIP_ARCHS;
+#elif STRATA_CUDA_BUILD
+    // a virtual-only build carries PTX but no SASS; name that list rather than nothing
+    return STRATA_CUDA_SASS_TEXT[0] != '\0' ? STRATA_CUDA_SASS_TEXT : STRATA_CUDA_PTX_TEXT;
 #else
     return "";
+#endif
+}
+
+std::string cuda_arch_problem(int ordinal) {
+#if defined(STRATA_USE_HIP)
+    (void) ordinal;
+    return "";   // HIP's own check is arch_problem(), against STRATA_HIP_ARCHS
+#else
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || ordinal < 0 || ordinal >= count) {
+        cudaGetLastError();
+        return "";
+    }
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, ordinal) != cudaSuccess) {
+        cudaGetLastError();
+        return "";
+    }
+    static const std::vector<int> sass = STRATA_CUDA_SASS_ARCHS;
+    static const std::vector<int> ptx = STRATA_CUDA_PTX_ARCHS;
+    if (sass.empty() && ptx.empty()) return "";   // native/all/all-major: the build did not record a list
+    const int card = p.major * 10 + p.minor;
+    if (cuda_arch_runs(card, sass, ptx)) return "";
+    // name what the binary carries; a virtual-only build has PTX and no SASS
+    const std::vector<int>& built = sass.empty() ? ptx : sass;
+    std::string built_text;
+    for (const int a : built) {
+        if (!built_text.empty()) built_text += ", ";
+        built_text += "sm_" + std::to_string(a);
+    }
+    return "this engine was built for " + built_text + "; the card is sm_" + std::to_string(card) +
+           ", which this build has no code for; rebuild with arch " + std::to_string(card);
 #endif
 }
 
@@ -235,8 +272,7 @@ std::string gpu_arch_problem(int ordinal) {
     }
     return arch_problem(p, ordinal);
 #else
-    (void) ordinal;
-    return "";
+    return cuda_arch_problem(ordinal);
 #endif
 }
 
@@ -260,7 +296,9 @@ DeviceInfo device_info(int ordinal) {
 #if defined(STRATA_USE_HIP)
         throw CudaError(std::string("no HIP device is present; this engine was compiled for ") + STRATA_HIP_ARCHS, -1);
 #else
-        throw CudaError("no CUDA device is present; Strata needs an NVIDIA GPU (RTX 20 series or newer)", -1);
+        throw CudaError("no CUDA device is present; Strata needs an NVIDIA GPU (GTX 10 series or newer, "
+                        "compute capability 6.1)",
+                        -1);
 #endif
     }
     if (ordinal < 0 || ordinal >= count) {

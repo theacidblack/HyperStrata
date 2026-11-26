@@ -10,6 +10,7 @@
 #include "guesses.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/device.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
@@ -870,10 +871,11 @@ int serve(Session& ss) {
                  ss.flags.after_answer ? "on" : "off");
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d sessions=1 pinned_tokens=%lld engine=" STRATA_VERSION "\n",
+                "batch_slots=%d sessions=1 pinned_tokens=%lld engine=" STRATA_VERSION " arch=%s\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
-                (long long) engine.vram_free_mib(), (int) slots.size(), (long long) ss.kept.pinned_tokens());
+                (long long) engine.vram_free_mib(), (int) slots.size(), (long long) ss.kept.pinned_tokens(),
+                strata::core::compiled_gpu_archs());
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
 
@@ -1407,6 +1409,7 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
 void usage() {
     std::fprintf(stderr,
                  "usage: hyper --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
+                 "  --version              print hyper's version and the CUDA architectures it was built for, then exit\n"
                  "  --max-context N        tokens the attention caches hold (default 8192)\n"
                  "  --threads N            CPU threads for the experts that are not in VRAM (default: 70%% of the usable\n"
                  "                         CPUs; all of them in a container with a CPU quota)\n"
@@ -1755,6 +1758,10 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
+        if (a == "--version" || a == "-V") {
+            std::printf("hyper %s\ncuda arch %s\n", STRATA_VERSION, strata::core::compiled_gpu_archs());
+            return 0;
+        }
         if (a == "--model") o.model = val();
         else if (a == "--serve") want_serve = true;
         else if (a == "--max-context") o.max_context = std::atoi(val());
@@ -1867,6 +1874,25 @@ int main(int argc, char** argv) {
 
     std::unique_ptr<Engine> loaded;
     try {
+        // What this binary carries against the card in front of it, in one line: the version, the architectures the
+        // build recorded, and the card's own capability.  gpu_arch_problem() is the one refusal sentence below; it
+        // answers "" when the card can run this binary or the build recorded no list (native / all).
+        const strata::core::DeviceInfo dev = strata::core::device_info(0);
+        const char* built = strata::core::compiled_gpu_archs();
+        const int card = dev.cc_major * 10 + dev.cc_minor;
+#if defined(STRATA_USE_HIP)
+        std::fprintf(stderr, "hyper %s, built for %s; this card is %s (%s)\n", STRATA_VERSION,
+                     built[0] != '\0' ? built : "an unrecorded architecture", dev.arch.c_str(), dev.name.c_str());
+#else
+        if (built[0] != '\0')
+            std::fprintf(stderr, "hyper %s, built for sm_%s; this card is sm_%d (%s)\n", STRATA_VERSION, built, card,
+                         dev.name.c_str());
+        else
+            std::fprintf(stderr, "hyper %s, built for an unrecorded architecture; this card is sm_%d (%s)\n",
+                         STRATA_VERSION, card, dev.name.c_str());
+#endif
+        if (const std::string why = strata::core::gpu_arch_problem(0); !why.empty())
+            throw std::runtime_error(why);
         const Clock::time_point t0 = Clock::now();
         loaded = Engine::open(o);
         Engine& engine = *loaded;

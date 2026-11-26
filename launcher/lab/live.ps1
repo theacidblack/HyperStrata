@@ -67,10 +67,19 @@ function Get-PhaseColor($p) {
 }
 
 function Get-RunState($lines) {
-    $st = @{ Phase = "starting"; Prefill = ""; PrefillRate = ""; Rate = ""; Tokens = ""; Drafts = ""; Cache = ""; Last = "" }
+    # The tail is append-only and trimmed to 400 lines, so a line count plus the
+    # last line identifies its content. The run bar, the task page, the daemon
+    # and every rate sample ask the same question on one tick; they share one
+    # answer instead of each walking all 400 lines backwards.
     $all = @($lines)
-    if ($all.Count -eq 0) { $st.Phase = "idle"; return $st }
-    $st.Last = "$($all[$all.Count - 1])"
+    $last = ""
+    if ($all.Count -gt 0) { $last = "$($all[$all.Count - 1])" }
+    $key = "$($all.Count)|$last"
+    $hit = $script:RunStateCache
+    if ($hit -and $hit.Key -eq $key) { return $hit.Value }
+    $st = @{ Phase = "starting"; Prefill = ""; PrefillRate = ""; Rate = ""; Tokens = ""; Drafts = ""; Cache = ""; Last = "" }
+    if ($all.Count -eq 0) { $st.Phase = "idle"; $script:RunStateCache = @{ Key = $key; Value = $st }; return $st }
+    $st.Last = $last
     $phaseSet = $false
     $rateSet = $false
     $prefSet = $false
@@ -95,7 +104,9 @@ function Get-RunState($lines) {
         }
         if (-not $rateSet -and $l -match 'request prompt (\d+) cached (\d+) output (\d+) .*?prefill ([\d.]+) tok/s decode ([\d.]+) tok/s(?:, drafts accepted (\d+) of (\d+))?') {
             $st.Prefill = "$($Matches[1]) tok"
-            $st.PrefillRate = "$($Matches[4])"
+            # The prefill number of a cached request covers its new tokens only.
+            # It is not a prompt read rate, so the read row stays empty.
+            if ([int]$Matches[2] -eq 0) { $st.PrefillRate = "$($Matches[4])" }
             $st.Rate = "$($Matches[5])"
             $st.Tokens = "$($Matches[3])"
             if ($Matches[7]) { $st.Drafts = "$($Matches[6])/$($Matches[7])" }
@@ -123,8 +134,9 @@ function Get-RunState($lines) {
             if (-not $phaseSet) { $st.Phase = $Matches[1]; $phaseSet = $true }
             continue
         }
-        if (-not $prefSet -and $l -match 'reading the prompt:\s*([\d,]+) of ([\d,]+) tokens') {
+        if (-not $prefSet -and $l -match 'reading the prompt:\s*([\d,]+) of ([\d,]+) tokens(?:,\s*([\d,.]+) tok/s)?') {
             $st.Prefill = (($Matches[1] -replace ',', '') + " / " + ($Matches[2] -replace ',', ''))
+            if ("$($Matches[3])") { $st.PrefillRate = ("$($Matches[3])" -replace ',', '') }
             $prefSet = $true
             if (-not $phaseSet) { $st.Phase = "prefill"; $phaseSet = $true }
             continue
@@ -134,6 +146,7 @@ function Get-RunState($lines) {
         if (-not $phaseSet -and $l -match '^\[hyper\] done:') { $st.Phase = "done"; $phaseSet = $true; continue }
         if (-not $phaseSet -and $l -match '(?i)fatal|error:|out of memory') { $st.Phase = "error"; $phaseSet = $true; continue }
     }
+    $script:RunStateCache = @{ Key = $key; Value = $st }
     return $st
 }
 

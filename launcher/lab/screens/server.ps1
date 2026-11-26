@@ -32,7 +32,9 @@ function Add-RateSample {
         if ($null -eq $pre -or $null -eq $dec) {
             $lr = Get-LastRequest $lines
             if ($lr) {
-                if ($null -eq $pre -and [double]$lr.Prefill -gt 0) { $pre = [double]$lr.Prefill }
+                # A cached request's prefill number is the rate of its few new
+                # tokens, not a prompt read. Only a real read supplies a rate.
+                if ($null -eq $pre -and [int]$lr.Cached -eq 0 -and [double]$lr.Prefill -gt 0) { $pre = [double]$lr.Prefill }
                 if ($null -eq $dec -and $null -ne $lr.Decode -and [double]$lr.Decode -gt 0) { $dec = [double]$lr.Decode }
             }
         }
@@ -174,15 +176,19 @@ function Convert-LogLine($raw) {
         if ($name -eq 'reply') { $col = $script:Text }
         return (LogRow $name ("$($Matches[2])/$max") "$($Matches[5])" ("$($Matches[6]) s") "" $col)
     }
-    if ($s -match '^reading the prompt:\s*([\d,]+)(?: of ([\d,]+))? tokens,\s*(\d+) s so far') {
+    if ($s -match '^reading the prompt:\s*([\d,]+)(?: of ([\d,]+))? tokens,\s*(?:([\d,.]+) tok/s,\s*)?(\d+) s so far') {
         $n = "$($Matches[1])" -replace ',', ''
         $m = "$($Matches[2])" -replace ',', ''
-        $sec = [double]"$($Matches[3])"
         $what = "$n"
         if ($m) { $what = "$n/$m" }
+        # The line's own rate is the only read rate. A position divided by its
+        # elapsed time is not a rate, and a cached request read almost nothing.
         $rate = ""
-        if ($sec -gt 0) { $rate = (Fmt-Rate ([double]$n / $sec)) }
-        return (LogRow 'read' $what $rate ("$($Matches[3]) s") "" $script:Text)
+        if ("$($Matches[3])") { $rate = "$($Matches[3])" -replace ',', '' }
+        return (LogRow 'read' $what $rate ("$($Matches[4]) s") "" $script:Text)
+    }
+    if ($s -match '^writing a tool call:\s*([^:]+):\s*(\d+) of max (\d+) tokens,\s*([\d.]+) tok/s,\s*(\d+) s') {
+        return (LogRow 'tool' ("$($Matches[2])/" + "$($Matches[3])") "$($Matches[4])" ("$($Matches[5]) s") ("$($Matches[1])".Trim()) $script:Accent2)
     }
     if ($s -match '^done:\s*(\d+) tokens in ([\d.]+) s \(([\d.]+) tok/s\)') {
         $n = "$($Matches[1])"
@@ -200,9 +206,18 @@ function Convert-LogLine($raw) {
         $sec = ([double]$Matches[4] / 1000.0).ToString("0.0", [Globalization.CultureInfo]::InvariantCulture)
         $new = [int]$Matches[1] - [int]$Matches[2]
         $extra = "out " + $Matches[3] + " (" + $Matches[6] + " t/s)"
-        if ($new -ne [int]$Matches[1]) { $extra = "new $new   " + $extra }
+        $rate = "$($Matches[5])"
+        $what = "$($Matches[1]) tok"
+        if ([int]$Matches[2] -gt 0) {
+            # A cached request barely read the prompt. Its prefill number is the
+            # rate of the new tokens only, so it is not a read rate; show the
+            # split instead of a number that reads as a full prompt speed.
+            $what = "new $new"
+            $rate = ""
+            $extra = "cached " + $Matches[2] + "   " + $extra
+        }
         if ($Matches[7]) { $extra += "   drafts " + $Matches[7] + "/" + $Matches[8] }
-        return (LogRow 'request' ("$($Matches[1]) tok") "$($Matches[5])" ("$sec s") $extra $script:Text)
+        return (LogRow 'request' $what $rate ("$sec s") $extra $script:Text)
     }
     if ($s -match '^(.*?)strata serve: prompt\s+(\d+)\s+tokens\s+=.*?(\d+)\s+read in\s+(\d+)\s+ms\s+\(([\d.]+)\s+tok/s\)[,;]\s+(\d+)\s+generated in\s+(\d+)\s+ms\s+\(([\d.]+)\s+tok/s\)(?:,\s+drafts accepted\s+(\d+)\s+of\s+(\d+))?') {
         $sec = ([double]$Matches[4] / 1000.0).ToString("0.0", [Globalization.CultureInfo]::InvariantCulture)
@@ -246,7 +261,41 @@ function Select-LogTicks($lines) {
     # The engine reports once a second. One tick every three seconds is what a
     # person can read, and it is the same window the DECODE average uses. Every
     # other line (read, done, request, errors) is kept as it comes.
+    #
+    # This page is a dashboard, not a log viewer: the Logs tab holds the whole
+    # file. The block starts with the request in front of you, so a finished
+    # request's summary never sits on top of the next one, and the two settings
+    # lines the server repeats for each request are dropped.
     $all = @($lines)
+    if ($all.Count -eq 0) { return @() }
+    $lastReq = -1
+    for ($i = $all.Count - 1; $i -ge 0; $i--) {
+        if ("$($all[$i])" -match 'request prompt \d+ cached \d+ output \d+') { $lastReq = $i; break }
+    }
+    if ($lastReq -ge 0) {
+        $from = -1
+        for ($i = $lastReq + 1; $i -lt $all.Count; $i++) {
+            $l = "$($all[$i])"
+            if ($l -match 'reading the prompt:' -or $l -match 'sampling defaults from the config' -or $l -match 'thinking limited to \d+ of max_tokens') { $from = $i; break }
+        }
+        if ($from -lt 0) {
+            # No request is running: the page would be blank right after every
+            # answer. Show the one that just finished instead: its read line and
+            # its summary, and nothing from the request before it.
+            $from = $lastReq
+            for ($i = $lastReq - 1; $i -ge 0; $i--) {
+                $l = "$($all[$i])"
+                if ($l -match 'request prompt \d+ cached \d+ output \d+') { break }
+                if ($l -match 'reading the prompt:') { $from = $i; break }
+            }
+        }
+        $all = @($all[$from..($all.Count - 1)])
+    }
+    $all = @($all | Where-Object {
+        $x = "$_"
+        -not ($x -match 'sampling defaults from the config') -and
+        -not ($x -match 'thinking limited to \d+ of max_tokens \d+ so the answer has room')
+    })
     if ($all.Count -eq 0) { return @() }
     $keep = New-Object 'bool[]' $all.Count
     $lastTag = ""
@@ -257,6 +306,8 @@ function Select-LogTicks($lines) {
         $sec = 0
         if ($l -match '(thinking|answering):\s*\d+ of .*?tokens,\s*[\d.]+ tok/s,\s*(\d+) s') {
             $tag = $Matches[1]; $sec = [int]$Matches[2]
+        } elseif ($l -match 'writing a tool call:\s*([^:]+):\s*\d+ of max .*?,\s*[\d.]+ tok/s,\s*(\d+) s') {
+            $tag = "tool " + "$($Matches[1])".Trim(); $sec = [int]$Matches[2]
         } elseif ($l -match 'reading the prompt:.*?,\s*(\d+) s so far') {
             $tag = "read"; $sec = [int]$Matches[1]
         }
@@ -266,6 +317,20 @@ function Select-LogTicks($lines) {
     }
     $out = New-Object System.Collections.ArrayList
     for ($i = 0; $i -lt $all.Count; $i++) { if ($keep[$i]) { [void]$out.Add($all[$i]) } }
+    # A finished request writes both "done:" and its summary. The summary has
+    # the same output count and decode rate, so the done row is a duplicate.
+    $sumAt = -1
+    for ($i = $out.Count - 1; $i -ge 0; $i--) {
+        if ("$($out[$i])" -match 'request prompt \d+ cached \d+ output \d+') { $sumAt = $i; break }
+    }
+    if ($sumAt -gt 0) {
+        $trim = New-Object System.Collections.ArrayList
+        for ($i = 0; $i -lt $out.Count; $i++) {
+            if ($i -lt $sumAt -and "$($out[$i])" -match '^\s*\[hyper\]\s+done:') { continue }
+            [void]$trim.Add($out[$i])
+        }
+        $out = $trim
+    }
     return @($out)
 }
 
@@ -274,31 +339,50 @@ function Get-LastRequest($lines) {
     # numbers. They outlive the 3 s window by design: a prefill lasts a second
     # or two, a decode lasts a minute. Before the first request finishes, the
     # newest read line answers instead.
+    # The tail only grows or is trimmed to 400 lines, so its line count and last
+    # line identify it; a tick asks this twice (Add-RateSample and the Server
+    # page) and must not walk the tail twice.
     $all = @($lines)
+    $last = ""
+    if ($all.Count -gt 0) { $last = "$($all[$all.Count - 1])" }
+    $key = "$($all.Count)|$last"
+    $hit = $script:LastRequestCache
+    if ($hit -and $hit.Key -eq $key) { return $hit.Value }
+    # One backward walk: the newest line wins. A read in progress must not be
+    # answered with the request before it, which is what two separate walks did.
     for ($i = $all.Count - 1; $i -ge 0; $i--) {
-        if ("$($all[$i])" -match 'request prompt (\d+) cached (\d+) output (\d+) prompt_read ([\d.]+) ms(?:\s+total\s+[\d.]+\s+ms)?\s+prefill ([\d.]+) tok/s decode ([\d.]+) tok/s') {
+        $l = "$($all[$i])"
+        if ($l -match 'request prompt (\d+) cached (\d+) output (\d+) prompt_read ([\d.]+) ms(?:\s+total\s+[\d.]+\s+ms)?\s+prefill ([\d.]+) tok/s decode ([\d.]+) tok/s') {
             $p = [int]$Matches[1]
             $c = [int]$Matches[2]
-            return @{
+            $r = @{
+                Kind = 'summary'
                 Prompt = $p
                 New = $p - $c
+                Cached = $c
                 Output = [int]$Matches[3]
                 Ms = [double]$Matches[4]
                 Prefill = [double]$Matches[5]
                 Decode = [double]$Matches[6]
             }
+            $script:LastRequestCache = @{ Key = $key; Value = $r }
+            return $r
         }
-    }
-    for ($i = $all.Count - 1; $i -ge 0; $i--) {
-        if ("$($all[$i])" -match 'reading the prompt:\s*([\d,]+)(?: of ([\d,]+))? tokens,\s*(\d+) s so far') {
+        if ($l -match 'reading the prompt:\s*([\d,]+)(?: of ([\d,]+))? tokens,\s*(?:([\d,.]+) tok/s,\s*)?(\d+) s so far') {
             $n = [int]("$($Matches[1])" -replace ',', '')
             $p = $n
             if ("$($Matches[2])") { $p = [int]("$($Matches[2])" -replace ',', '') }
-            $sec = [double]$Matches[3]
-            if ($sec -le 0) { break }
-            return @{ Prompt = $p; New = $n; Output = 0; Ms = $sec * 1000.0; Prefill = [double]$n / $sec; Decode = $null }
+            $sec = [double]$Matches[4]
+            # Only the rate the line carries is a read rate. A count divided by
+            # its elapsed time says how far the read is, not how fast.
+            $rate = $null
+            if ("$($Matches[3])") { $rate = [double]("$($Matches[3])" -replace ',', '') }
+            $r = @{ Kind = 'read'; Prompt = $p; New = $n; Cached = 0; Output = 0; Ms = $sec * 1000.0; Prefill = $rate; Decode = $null }
+            $script:LastRequestCache = @{ Key = $key; Value = $r }
+            return $r
         }
     }
+    $script:LastRequestCache = @{ Key = $key; Value = $null }
     return $null
 }
 
@@ -374,7 +458,25 @@ function Screen-Server($lay) {
 
     [void]$body.Add("")
     [void]$body.Add((Section "RATE"))
-    [void]$body.Add((Format-RateRow "read" $readNow $readAvg))
+    $lastReq = $null
+    if ($null -eq $readNow) { $lastReq = Get-LastRequest $lines }
+    if ($null -ne $readNow) {
+        [void]$body.Add((Format-RateRow "read" $readNow $readAvg))
+    } elseif ($lastReq -and $lastReq.Kind -eq 'summary' -and [int]$lastReq.Cached -gt 0) {
+        # A cached request has no prompt read speed. Show its split instead of
+        # the rate of the few new tokens, which would read as a full read.
+        [void]$body.Add((Pad ((Mute (PadT "read" 5)) + (C $script:Text ("new " + [int]$lastReq.New)) +
+            (Mute ("   cached " + [int]$lastReq.Cached)) + (Mute "   no read rate"))))
+    } elseif ($lastReq -and $lastReq.Kind -eq 'read') {
+        # A read is running, but its line carries no rate (an older server). Say
+        # how far it is; never divide the position by the seconds.
+        [void]$body.Add((Pad ((Mute (PadT "read" 5)) +
+            (C $script:Text (([int]$lastReq.New).ToString("N0", [Globalization.CultureInfo]::InvariantCulture) + " / " +
+                ([int]$lastReq.Prompt).ToString("N0", [Globalization.CultureInfo]::InvariantCulture))) +
+            (Mute ("   " + ([Math]::Round($lastReq.Ms / 1000.0)).ToString("0", [Globalization.CultureInfo]::InvariantCulture) + " s   no rate")))))
+    } else {
+        [void]$body.Add((Format-RateRow "read" $readNow $readAvg))
+    }
     [void]$body.Add((Format-RateRow "write" $writeNow $writeAvg))
     # The sparkline is the decode series of the same ring. Shorter windows show
     # fewer cells; a narrow screen drops it rather than cut a row.
@@ -404,16 +506,13 @@ function Screen-Server($lay) {
     $maxOff = [Math]::Max(0, $ticks.Count - $room)
     if ($script:ServerOff -gt $maxOff) { $script:ServerOff = $maxOff }
     if ($script:ServerOff -lt 0) { $script:ServerOff = 0 }
-    $lbl = "$($ticks.Count) lines"
-    if ($script:ServerOff -gt 0) { $lbl = "$($ticks.Count) lines   paused   end follows" }
-    [void]$body.Add((Section "LOG" $lbl))
-    if ($room -le 0) {
-        # No row left for the log. The frame still fits a full body.
-    } elseif ($ticks.Count -eq 0) {
-        [void]$body.Add((Pad (Mute "No engine output yet. Start a launcher and it appears here.")))
-    } else {
+    # Build the pane first so the header can count the rows actually painted,
+    # not the raw lines behind them. One long line can wrap to more than one
+    # row, and a thinned tick is still one line.
+    $ready = New-Object System.Collections.ArrayList
+    $painted = 0
+    if ($room -gt 0 -and $ticks.Count -gt 0) {
         $avail = [Math]::Max(12, $lay.W - 4 - $script:LogTagW)
-        $ready = New-Object System.Collections.ArrayList
         $end = $ticks.Count - $script:ServerOff
         $i = $end - 1
         while ($i -ge 0 -and $ready.Count -lt $room) {
@@ -423,8 +522,19 @@ function Screen-Server($lay) {
             $block = @()
             foreach ($pc in $pieces) { $block += @{ Text = $pc; Col = $f.Col } }
             [void]$ready.Insert(0, [object]$block)
+            $painted += $pieces.Count
             $i--
         }
+    }
+    $lbl = "$painted row"
+    if ($painted -ne 1) { $lbl = "$painted rows" }
+    if ($script:ServerOff -gt 0) { $lbl += "   paused   end follows" }
+    [void]$body.Add((Section "LOG" $lbl))
+    if ($room -le 0) {
+        # No row left for the log. The frame still fits a full body.
+    } elseif ($ticks.Count -eq 0) {
+        [void]$body.Add((Pad (Mute "No engine output yet. Start a launcher and it appears here.")))
+    } else {
         foreach ($entry in $ready) {
             foreach ($pc in $entry) { [void]$body.Add("  " + (LogPrefix) + (C $pc.Col $pc.Text)) }
         }

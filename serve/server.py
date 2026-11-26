@@ -5189,6 +5189,9 @@ class Service:
             s["generated"] = n
             if s.get("first_token") is None:
                 s["first_token"] = time.time()
+                # The read finished: the next read's rate starts from nothing.
+                s.pop("_read_pos", None)
+                s.pop("_read_t", None)
             (self.rate if rate is None else rate).append((time.time(), n))   # the live rate's window (RATE_WINDOW_S)
             for ev in evs:
                 if ev.kind == "reasoning":
@@ -5211,8 +5214,22 @@ class Service:
         el = now - s.get("started", now)
         if s.get("first_token") is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
+            pos = pr[0] if pr and pr[1] else int(s.get("prompt_tokens", 0) or 0)
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
-            print(f"[hyper] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
+            # The read's own rate, from the change since the last progress line.
+            # The absolute position would inflate it whenever a cached prefix is
+            # reused: a 14k-token prompt with 109 new tokens is not a 14k t/s read.
+            rate_txt = ""
+            with self.status_lock:
+                last_pos = self.status.get("_read_pos")
+                last_t = self.status.get("_read_t")
+                self.status["_read_pos"] = pos
+                self.status["_read_t"] = now
+            if last_pos is not None and last_t is not None and (now - last_t) >= 0.2:
+                r = (pos - last_pos) / (now - last_t)
+                if r > 0:
+                    rate_txt = f"{r:.0f} tok/s, "
+            print(f"[hyper] reading the prompt: {done} tokens, {rate_txt}{el:.0f} s so far", flush=True)
         else:
             rate = s["generated"] / max(1e-6, now - s["first_token"])
             # #984: while a thinking budget applies, the thinking line shows it, not the request's max_tokens

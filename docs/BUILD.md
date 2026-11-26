@@ -1,39 +1,65 @@
 # Build the engine
 
-The engine is a single program called `hyper`, and you compile it yourself. Here are the
-commands for Windows and Linux, and the one setting you can't skip: the graphics card architecture.
+The engine is one program, `hyper`. You build it on a PC that has the right toolkit, and you run
+it on the PC that has the card. The one setting you must not skip is the CUDA architecture of the
+graphics card.
 
-## 1. Check your PC
+The lab runs these commands for you. Use this page when you build without the lab.
 
-| Item | What you need |
+## 1. Check the PC
+
+| item | what you need |
 | --- | --- |
-| System | Windows or Linux, x86-64 |
-| CPU | x86-64 |
-| Graphics card | NVIDIA RTX 20, 30, 40 or 50 series |
-| CUDA toolkit | 13.x (13.0 or newer for RTX 50 cards) |
+| system | Windows 10/11 or Linux, x86-64 |
+| card | NVIDIA GTX 10, GTX 16, RTX 20, 30, 40 or 50 series, compute capability 6.1 or newer; see step 2 |
+| CUDA toolkit | 12.x or 13.x, by card; 13.0 or newer for RTX 50; 12.x for GTX 10 |
 | C++ compiler | Visual Studio 2022 Build Tools with the C++ workload, or GCC/Clang |
 | CMake | 3.24 or newer |
-| Disk | About 10 GB free for the build |
-| Network | One download during the first configure step |
+| Python | 3.10 or newer, for the server and the tokenizer tool |
+| disk | about 10 GB free for the build |
+| network | one download during the first configure step |
 
-## 2. Pick your GPU setting
+## 2. Pick the CUDA architecture
 
-The build makes code for the cards you name. A build for one card does not run on another.
+The build makes code for the cards you name. A build for one card does not run on another card.
+The engine supports these five lanes:
 
-| Card | Value |
-| --- | --- |
-| RTX 20 series | `75` |
-| A100, A-series | `80` |
-| RTX 30 series | `86` |
-| RTX 40 series | `89` |
-| RTX 50 series | `120` |
-| This PC only | `native` |
+| card | compute capability | value | toolkit |
+| --- | --- | --- | --- |
+| GTX 10 series (Pascal) | 6.1 | `61` | CUDA 12.x only; 12.4 is proven |
+| GTX 16 and RTX 20 series (Turing) | 7.5 | `75` | CUDA 12.x or 13.x |
+| RTX 30 series (Ampere) | 8.6 | `86` | CUDA 12.x or 13.x |
+| RTX 40 series (Ada) | 8.9 | `89` | CUDA 13.x |
+| RTX 50 series (Blackwell) | 12.0 | `120` | CUDA 13.0 or newer; 12.8 crashed on long prompts |
 
-- The default is `120`. Set the flag for your card, or the program runs on RTX 50 only.
-- RTX 50 code needs CUDA 13.0 or newer. Older toolkits build code that crashes on long prompts.
-- Cards below compute capability 7.5 do not build.
+- The default is `120`. Set the value for your card, or the program runs on RTX 50 only.
+- A value with `-real` builds only the card's own code and no forward-compatible PTX. The lab
+  uses `86-real` on the reference machine.
+- `native` builds for the card that is in the PC.
+- A list builds for several cards, as `86;89`.
+- RTX 50 code needs CUDA 13.0 or newer. An older toolkit builds code that can fail on long
+  prompts.
+- CUDA 13 removed `sm_60`, `sm_61` and `sm_70`. A GTX 10 build needs a CUDA 12.x toolkit.
+- CMake refuses a value below `60`.
+- 8 GB of VRAM and 16 to 32 GB of RAM are the target, not a requirement of the build.
 
-## 3. Build on Windows
+## 3. Build for a card other than this one
+
+The build runs on any PC with the right toolkit. It does not need the card it is for. The output
+`hyper.exe` holds code only for the value you name. Put that file on the card's PC.
+
+The build and the architecture check are tested for `61` and `86`. No run has been made on 75,
+89 or 120 hardware, so no speed number is known for those cards.
+
+For a GTX 10 (Pascal) card:
+
+- use a CUDA 12.x toolkit;
+- add `-DSTRATA_EXPERIMENTAL_SM60=ON`;
+- write the value as `61`, with no `-real`;
+- set `-DCMAKE_CUDA_COMPILER` to the `nvcc` of that 12.x toolkit, so CMake does not take CUDA 13;
+- use the Ninja generator, as `-G Ninja`.
+
+## 4. Build on Windows
 
 1. Open **x64 Native Tools Command Prompt for VS 2022** in the repository folder.
 2. Clear the `CL` variable. A set `CL` breaks the CUDA compiler:
@@ -45,41 +71,52 @@ The build makes code for the cards you name. A build for one card does not run o
    cmake -S . -B build-hyper -G "Visual Studio 17 2022" -A x64 ^
          -DCMAKE_BUILD_TYPE=Release ^
          -DSTRATA_ENABLE_CUDA=ON ^
+         -DGGML_NATIVE=ON ^
+         -DSTRATA_PORTABLE=OFF ^
          -DCMAKE_CUDA_ARCHITECTURES=86
    ```
 4. Build the engine:
    ```bat
-   cmake --build build-hyper --config Release --target hyper -j 6
+   cmake --build build-hyper --config Release --target hyper --parallel 6
    ```
-5. The program is `build-hyper\Release\hyper.exe`. Copy it to `build\hyper.exe`; that is the path the lab and the server use.
+5. The program is `build-hyper\Release\hyper.exe`. Copy it to `build\hyper.exe`; the lab and the
+   server use that path.
 
-The first configure downloads a pinned copy of the low-level tensor library. It needs network access one time.
-
-## 4. Build on Linux
+## 5. Build on Linux
 
 1. Configure the build. Change `86` to your value from step 2:
    ```sh
    cmake -S . -B build-hyper -DCMAKE_BUILD_TYPE=Release \
          -DSTRATA_ENABLE_CUDA=ON \
+         -DGGML_NATIVE=ON \
+         -DSTRATA_PORTABLE=OFF \
          -DCMAKE_CUDA_ARCHITECTURES=86
    ```
 2. Build the engine:
    ```sh
-   cmake --build build-hyper --target hyper -j"$(nproc)"
+   cmake --build build-hyper --target hyper --parallel "$(nproc)"
    ```
 3. The program is `build-hyper/hyper`. Copy it to `build/hyper`.
 
-## 5. Never build portable
+## 6. Keep the build native
 
-`STRATA_PORTABLE=ON` is not used by this fork. Builds are native, for this PC. Other cards are
-covered by the `CMAKE_CUDA_ARCHITECTURES` list, never by a portable build.
+`STRATA_PORTABLE=ON` is not used by this fork. A build is native to the PC: it uses the CPU
+instructions this PC has and the CUDA architecture you name. Other cards are covered by the
+architecture list, never by a portable build.
 
-## 6. Use the lab instead
+`GGML_NATIVE=ON` lets the compiler use the CPU's own instruction set. It is the setting the lab
+uses.
 
-`hyper_lab.bat` is the only entry point. It detects the card, writes these commands, builds, and
-then starts a model. Use the manual steps above only when you build without the lab.
+## 7. Use the lab instead
 
-## 7. Check the build
+`hyper_lab.bat` is the only entry point. It detects the card and the CPU, writes the same
+commands, builds, and then starts a model. Use the manual steps above only when you build
+without the lab.
+
+The lab also builds the picture encoder when the `pictures` setting is on. That encoder is a
+separate program from `tools/vision`.
+
+## 8. Check the build
 
 1. Run the program with no arguments. It prints its usage and option list.
 2. Load a model with a small context:
@@ -89,11 +126,25 @@ then starts a model. Use the manual steps above only when you build without the 
 3. The last lines must say `loaded in ...` and `ready for requests`.
 4. Stop the program with Ctrl+C.
 
-## 8. If the build fails
+The engine holds 8 GB cards together with the expert cache. A small context makes this check
+fast; it is not a performance test.
+
+## 9. If the build fails
 
 - **`C1004` or a strange library error:** the `CL` variable is set. Clear it and configure again.
 - **`LNK1136` or a broken object file:** delete the `build-hyper` folder and configure again.
-- **`no kernel image is available` at run time:** the build has no code for your card.
-  Repeat step 2 with the correct value.
+- **`no kernel image is available` at run time:** the build has no code for your card. Repeat
+  step 2 with the correct value.
 - **The program crashes on a long prompt on an RTX 50 card:** use CUDA 13.0 or newer.
-- **The linker runs out of memory:** close other programs, or build with fewer jobs (`-j 2`).
+- **CMake rejects the value `61`:** CUDA 13 has no `sm_61`. Install a CUDA 12.x toolkit and point
+  `CMAKE_CUDA_COMPILER` at its `nvcc`.
+- **The linker runs out of memory:** close other programs, or build with fewer jobs (`--parallel
+  2`).
+- **CMake cannot find `nvcc`:** install the CUDA toolkit and open a new terminal. The toolkit
+  must be on `PATH`.
+
+## 10. After the build
+
+- The engine options and memory rules are in [ENGINE.md](ENGINE.md).
+- The models it runs are in [MODELS.md](MODELS.md).
+- A launcher and the server config are in [LAUNCHERS.md](LAUNCHERS.md).

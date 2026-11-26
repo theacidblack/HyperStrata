@@ -1,22 +1,22 @@
-# experimental-speed-projection (EXPERIMENTAL, off by default)
+# experimental-speed-projection (not used by this fork)
 
-`Qwen3.8-Flash-Next-experimental-speed-projection.gguf` is a 480 KB control vector for Qwen3.8-Flash-Next: one unit
-direction of 2,560 values per layer (`direction.1` .. `direction.47`, GGUF `controlvector` format). The JSON beside it
-is the configuration its authors selected and their scores.
+This folder came from upstream PolyStrata. It holds a 480 KB control vector for
+Qwen3.8-Flash-Next and the settings its authors selected.
 
-**What it does.** Turned on, PolyStrata removes each direction from the residual stream after layers 4-44
-(`h -= (h . v) v` on every hyper-connection stream), the same operation as llama.cpp's `--cvec-mode project` in the
-package's patches. The package's own documentation describes the vector as a **refusal-direction projection**: the
-model declines far fewer requests (it reports 1 of 50 vs 50 of 50 on its test set), and removing refusals removes a
-safety behaviour - you are responsible for what the model writes with it on. It also shifts the model's predictions
-slightly on ordinary text (measured here: `bench/results/2026-09-27-esp/`). It is not an optimization in the engine:
-on the same text it costs 0.2-0.4% per token; a chat's speed with it on depends on the text the model writes.
+**This fork does not use it.** The engine `hyper` does not load a control vector and does not take
+the `--experimental-speed-projection` flag. The lab does not pass the flag. No supported model on
+[the model list](../../docs/MODELS.md) uses this file.
 
-**Turning it on.** In the lab (`hyper_lab.bat`) add `--experimental-speed-projection on` to the model's extra
-flags. With it
-loaded, the web app's Sampling drawer and the API field `"experimental_speed_projection": false` switch it off per
-request. See `docs/DETAILS.md`, "Experimental speed projection".
+The file is kept because it came from upstream. Do not add it to a launcher.
 
-**Origin and license.** A local package of the vector (the published original uses filenames containing "refusal";
-the bytes are the same), made from Qwen3.8-Flash-Next activations, so the Qwen Community License 1.0 of the model
-applies to it. Made for the original Qwen3.8-Flash-Next (not Swift 1.5).
+## What the upstream feature did
+
+The upstream engine removed one direction from the residual stream after layers 4 to 44. The
+package describes the vector as a refusal-direction projection: the model declined far fewer
+requests on its test set. Removing refusals removes a safety behaviour, so the output is the
+user's responsibility. It also moved the model's predictions slightly on ordinary text.
+
+## Licence
+
+The vector was made from Qwen3.8-Flash-Next activations, so the Qwen Community License 1.0 of that
+model applies to it. It was made for the original Qwen3.8-Flash-Next, not for another model.

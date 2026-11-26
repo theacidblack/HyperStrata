@@ -1,41 +1,230 @@
-# AGENTS.md
+# Instructions for an agent
 
-HyperStrata is one engine, `hyper`, for three model families on an 8 GB NVIDIA card with 32 GB of RAM:
-Qwen3.6-35B-A3B (and its distills, such as Cyber-Tiel), Flint 40B-A2.5B, and Inkling-2-Mini.
+You are an AI agent. A user asked you to build, set up or run HyperStrata on their own PC. This
+page tells you what to do, in order. Follow it before you change any file.
 
-## What this tree is
+## What you are setting up
 
-- Engine: `src/hyper/` (target `hyper`, binary `build\hyper.exe`, built in `build-hyper\`).
-- Server: `serve/server.py`, OpenAI- and Anthropic-compatible, tag `[hyper]`.
-- Lab: `hyper_lab.bat` -> `launcher/hyper_lab.ps1`. It is the only entry point to build and run.
-- KV is `q4_0` for all three families. Context is 131072.
+HyperStrata is one CUDA engine, `hyper`, for three model families on one PC:
 
-## What this tree is not
+| family | model |
+| --- | --- |
+| Qwen3.6 | Qwen3.6-35B-A3B and its distills, such as Cyber-Tiel Coder |
+| Flint | Flint 40B-A2.5B |
+| Inkling 2 | Inkling-2-Mini |
 
-- No second engine. No GLM, DeepSeek, Gemma, LFM, Kolibri or Ornith code.
-- No Metal, SYCL or HIP backend. CUDA only.
-- No portable build. `STRATA_PORTABLE` stays OFF.
-- No IQ quants. Use Unsloth GGUF files.
+The engine serves GGUF files. A Python server in `serve/` starts it and exposes the OpenAI and
+Anthropic APIs on `127.0.0.1:8080`. The lab, `hyper_lab.bat`, is the normal entry point.
 
-## Build
+The target is an NVIDIA card with 8 GB VRAM and 32 GB of RAM. A larger card works too.
 
+## Rules
+
+- Use `q4_0` for the KV cache. It is the default and the tested format. Do not run a q8_0 or fp16
+  KV experiment unless the user asks for one.
+- Keep the context at 131072 unless the user asks for another value. The lab offers presets up to
+  262144, but 131072 is the working context.
+- Use the GGUF files in [docs/MODELS.md](docs/MODELS.md). Do not add IQ-only files.
+- Do not enable `STRATA_PORTABLE`. The build must be native to this PC.
+- Do not add a Metal, SYCL or HIP backend. This tree is CUDA only.
+- Do not write local paths, model files, logs or build output into the repository.
+- Ask before you start a server on a port that another program uses.
+- Report a measured number only from the engine's own log line.
+
+## Step 1: read the PC
+
+Run these commands and keep the output.
+
+```powershell
+nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv
+nvidia-smi
+Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors
+[math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 0)
+nvcc --version
+cmake --version
+python --version
 ```
+
+Stop and tell the user when one of these is true:
+
+- There is no NVIDIA card.
+- The compute capability is below 6.1. CMake refuses a lower value.
+- `nvcc` is missing. Install the CUDA toolkit first. RTX 50 cards need CUDA 13.0 or newer.
+  GTX 10 cards need CUDA 12.x, because CUDA 13 has no code for them.
+- The x64 Native Tools prompt for VS 2022 is missing. Install Visual Studio 2022 Build Tools with
+  the "Desktop development with C++" workload.
+- CMake is older than 3.24.
+
+## Step 2: choose the CUDA architecture
+
+Use the value from `nvidia-smi`, not the card's marketing name, when it is present.
+
+| compute capability | value |
+| --- | --- |
+| 6.1 | `61` |
+| 7.5 | `75` |
+| 8.0 | `80` |
+| 8.6 | `86` |
+| 8.9 | `89` |
+| 9.0 | `90` |
+| 12.0 | `120` |
+
+If the driver does not report it, map the series: GTX 10 -> 61, GTX 16 or RTX 20 -> 75,
+RTX 30 -> 86, RTX 40 -> 89, RTX 50 -> 120.
+
+The engine supports the five consumer lanes: 6.1, 7.5, 8.6, 8.9 and 12.0. The `80` and `90`
+values configure too. The build and the architecture check are proven here for `61` and `86`.
+No run on 75, 89 or 120 hardware has happened on this rig, so no speed number exists for those
+cards. Do not claim one.
+
+CUDA 13 removed `sm_60`, `sm_61` and `sm_70`. A 6.1 (Pascal) build needs a CUDA 12.x toolkit
+(12.4 is proven), the flag `-DSTRATA_EXPERIMENTAL_SM60=ON`, and the value `61` with no `-real`.
+A 7.5 or 8.6 build takes CUDA 12.x or 13.x. An 8.9 build needs CUDA 13.x. A 12.0 build needs
+CUDA 13.0 or newer; 12.8 crashed on long prompts.
+
+The lab adds `-real` to the value, as `86-real`. `-real` builds only the card's own code.
+
+## Step 3: build
+
+From the repository root, in an x64 Native Tools prompt for VS 2022:
+
+```bat
+set "CL="
 cmake -S . -B build-hyper -G "Visual Studio 17 2022" -A x64 ^
-  -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON ^
-  -DGGML_NATIVE=ON -DSTRATA_PORTABLE=OFF -DCMAKE_CUDA_ARCHITECTURES=86-real
+  -DCMAKE_BUILD_TYPE=Release ^
+  -DSTRATA_ENABLE_CUDA=ON ^
+  -DGGML_NATIVE=ON ^
+  -DSTRATA_PORTABLE=OFF ^
+  -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build build-hyper --config Release --target hyper --parallel 6
+if not exist build mkdir build
+copy /Y build-hyper\Release\hyper.exe build\hyper.exe
 ```
 
-Copy `build-hyper\Release\hyper.exe` to `build\hyper.exe`. Clear a stray `CL` variable before building.
+Change `86` to the value from step 2, and `6` to a sensible job count for the PC. The first
+configure downloads a pinned copy of llama.cpp. It needs network access one time.
 
-## Tests
+A 6.1 (Pascal) build needs a CUDA 12.x toolkit. Use the Ninja generator, set
+`-DCMAKE_CUDA_COMPILER` to that toolkit's `nvcc`, and add `-DSTRATA_EXPERIMENTAL_SM60=ON`.
 
-- Engine: `ctest --test-dir build-hyper -C Release`
-- Server: `python -m pytest serve -q`
-- A speed claim needs a same-binary A/B on the same prompt. Do not claim an unmeasured number.
+On Linux, drop the generator and the `-A x64` argument, and copy `build-hyper/hyper` to
+`build/hyper`.
 
-## Style
+## Step 4: check the build
 
-- Plain words. One fact per sentence.
-- Stage files by name. Never `git add -A`.
-- Keep local paths, model files, logs and builds out of the tree.
+1. `build\hyper.exe --help` must print the usage and the option list.
+2. Load one model with a small context:
+   ```bat
+   build\hyper.exe --model "path\to\model.gguf" --max-context 4096 --serve
+   ```
+3. The last lines must say `loaded in ...` and `ready for requests`.
+4. Stop the process.
+
+A failure here is a build or a model problem, not a setup problem. See
+[docs/BUILD.md](docs/BUILD.md) section 9.
+
+## Step 5: prepare the lab
+
+The lab is the normal path for the user:
+
+1. Run `hyper_lab.bat`.
+2. On the engine page, press `Enter` to build.
+3. To use the `hyper.exe` you built, press `Esc` first, move to Settings (pinned to the far right
+   of the tab bar), and press `U`. `U` updates the engine from a source folder, a built engine
+   file or a zip. `F` builds from a source folder. Both keys are on the Build tab and in Settings.
+   The current engine is saved to `backup\` first.
+
+When the user has no interactive desktop, use the manual config in
+[docs/LAUNCHERS.md](docs/LAUNCHERS.md) instead.
+
+## Step 6: find the models
+
+Ask the user for the folder that holds their GGUF files. Do not scan the whole disk.
+
+The lab can scan it: Models -> `O`, then add the folder. It reads each GGUF header and adds only
+these architectures:
+
+- `qwen35moe`
+- `clover_moe`
+- `flint`
+- `inkling2`
+- `inkling2`  (the 24-layer `inkling2_loop` file is a different model; the lab does not offer it)
+
+A file with another architecture is skipped. Never add a file the engine cannot load.
+
+To check one file without the lab:
+
+```bat
+python -c "import sys; sys.path.insert(0, 'tools'); from gguf_reader import GGUFFile; m = GGUFFile(__import__('pathlib').Path(r'MODEL.gguf')).metadata; print(m.get('general.architecture'))"
+```
+
+The scan reads headers only. It does not load the weights.
+
+## Step 7: make the tokenizer pack
+
+The server needs a tokenizer folder for each model:
+
+```bat
+python tools\strata_tokenizer.py --gguf "path\to\model.gguf" --out "packs\my-model"
+```
+
+The result is `packs\my-model\tokenizer`. The lab does this for you when it starts a model the
+first time.
+
+## Step 8: run and check
+
+Start the server:
+
+```bat
+python serve\server.py --engine strata --config "settings\my-model.json" --port 8080 --open
+```
+
+Then check it:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8080/health
+Invoke-RestMethod http://127.0.0.1:8080/v1/models
+```
+
+Send one short chat request. The answer must arrive, and the server window must show the engine's
+`prompt ... read in ... generated in ...` line.
+
+Stop the server with Ctrl+C, or close its window. One server at a time on port 8080.
+
+## Step 9: report to the user
+
+State these facts:
+
+- The card, its compute capability and the chosen architecture.
+- The engine path and its build time.
+- The model file and its architecture, or that no runnable file was found.
+- The context and KV format used.
+- The engine's own read and decode numbers, or PENDING when no run was made.
+- Any step that failed, with the exact error line.
+
+Do not promise a speed. Do not quote a number you did not see in the log.
+
+## If the user hits a problem
+
+| symptom | cause | action |
+| --- | --- | --- |
+| `C1004` or a library error during build | `CL` is set | `set "CL="` and configure again |
+| `CMAKE_CXX_COMPILER` or no generator | the C++ tools are missing | install VS 2022 Build Tools with the C++ workload |
+| `CMAKE_CUDA_COMPILER` or `nvcc` not found | the CUDA toolkit is missing or not on PATH | install CUDA 13.x, or 12.x for a GTX 10 card, and open a new terminal |
+| `LNK1136` or a broken object | a failed build left a zero-byte object | delete `build-hyper` and rebuild |
+| `no kernel image is available` | the build has no code for this card | rebuild with the correct architecture |
+| the engine stops at start on a 20/30/40 card | the build targeted 120 only | give the card's value |
+| the engine stops at start on a GTX 10 card | the build used CUDA 13, or the value was not `61` | build with CUDA 12.x, `-DSTRATA_EXPERIMENTAL_SM60=ON` and value `61` |
+| port 8080 is in use | an old server is alive | stop it; the port can stay held for about 60 s |
+| a CUDA error during a run | the context is broken | stop the server and start it again |
+| a picture request to Inkling | the projector patch was not applied to the llama.cpp checkout | run `tools\vision\Add-Inkling2v.ps1 -LlamaDir <checkout>`, then rebuild the pictures stage |
+
+## If you change this repository
+
+- Build with `-DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON -DSTRATA_PORTABLE=OFF`.
+- Engine tests: `ctest --test-dir build-hyper -C Release`.
+- Server tests: `python -m pytest serve -q`.
+- Lab checks: `powershell -File launcher\hyper_lab.ps1 -SelfTest` and `-FrameTest`.
+- Keep the source files pure ASCII with CRLF line endings.
+- Keep one change per commit. Do not stage files you did not change.
+- A speed claim needs a same-binary A/B on the same prompt and config.

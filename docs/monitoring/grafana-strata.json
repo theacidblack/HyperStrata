@@ -8,7 +8,7 @@
    "pluginName": "Prometheus"
   }
  ],
- "title": "Strata (and vLLM)",
+ "title": "HyperStrata (and vLLM)",
  "uid": "strata-serving",
  "tags": [
   "strata",
@@ -1031,3 +1031,4 @@
   }
  ]
 }
+

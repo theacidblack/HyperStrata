@@ -1,0 +1,189 @@
+# The engine
+
+The engine is one program, `hyper`. It loads one GGUF file, keeps part of it in VRAM and the rest
+in system RAM, and writes tokens. The server starts it and speaks HTTP. The lab builds it and
+starts the pair.
+
+This page covers the engine's model rules, memory rules and options. For the build, read
+[BUILD.md](BUILD.md). For a launcher and the server config, read [LAUNCHERS.md](LAUNCHERS.md).
+
+## One binary, three families
+
+The engine reads the architecture from the GGUF metadata and selects the model code itself.
+Cyber-Tiel Coder and other distills share the Qwen3.6 family.
+
+| architecture | family | KV formats |
+| --- | --- | --- |
+| `qwen35moe` | Qwen3.6-35B-A3B and its distills, including Cyber-Tiel Coder | `q4_0`, `q8_0`, `fp16` |
+| `clover_moe` | Clover, through the Qwen3.5/3.6 path | `q4_0`, `q8_0`, `fp16` |
+| `flint` | Flint 40B-A2.5B | `q4_0`, `q8_0` |
+| `inkling2` (and `inkling2_loop`, a separate 24-layer file the lab does not offer) | Inkling-2-Mini | `q4_0` only |
+
+You do not pass a family switch. A second binary is not needed.
+
+## Memory placement
+
+A mixture-of-experts model is larger than an 8 GB card. The engine splits it.
+
+- The dense weights and a cache of routed experts live in VRAM.
+- The other routed experts live in system RAM.
+- `--ram-experts-mib N` reserves N MiB of RAM for those experts during answers.
+  `-1` keeps all of them.
+- `--expert-swaps N` moves experts that a token keeps using into VRAM, in place of cached ones
+  it uses less.
+- `--tail-skip N` leaves out an expert that every token of a window ranks below place N. The
+  answer can move a little.
+- `--cache-bias F` adds F to a Qwen router score for each expert already in VRAM. It changes the
+  answer.
+- `--no-gpu-experts` keeps every routed expert on the CPU.
+
+The Qwen Q4 and Flint Q4 presets use `--ram-experts-mib -1`. Q5 and Q6 files keep the budget
+path because their expert set does not fit in 32 GB.
+
+`--vram-reserve-mib N` keeps VRAM free beside the expert cache. The default follows the card and
+the free RAM. `--vram-pool` claims the card's VRAM once at load and moves it between the expert
+cache and the attention caches as the context grows.
+
+## KV cache
+
+`--kv` selects the format of the K and V attention caches.
+
+| value | bytes a row | families | notes |
+| --- | ---: | --- | --- |
+| `q4_0` | 576 | all three | the default, and the format this fork tests and ships |
+| `q8_0` | 1088 | `qwen35moe`, `flint` | opt-in, about half the fp16 VRAM |
+| `fp16` | - | `qwen35moe`, `flint` | opt-in |
+
+- The engine default is `q4_0` for `qwen35moe`, `clover_moe`, `flint` and Inkling-2. `--kv fp16` and
+  `--kv q8_0` are the opt-in exception.
+- `q4_0` is the only format for Inkling-2. The engine refuses any other value for it.
+- A q4_0 row in the engine log reads `q4_0 KV cache: 576 bytes a row`: K and V for one
+  attention layer of one token. Qwen3.6 has 11 attention layers, so one token costs 6,336 bytes.
+
+`--kv-whole` gives the attention caches VRAM for the whole context at load. Without it, the
+caches grow with the conversation and the expert cache holds the VRAM until then.
+
+## Context
+
+`--max-context N` is the number of tokens the attention caches hold. The engine default is 8192.
+Every launcher and every recorded run uses **131072**. The lab offers these presets:
+
+| preset | tokens |
+| --- | ---: |
+| 32K | 32768 |
+| 64K | 65536 |
+| 128K | 131072 |
+| 200K | 204800 |
+| 262K | 262144 |
+
+128K is the working context. 262K is used only when a task needs it, because the KV cache takes
+more VRAM and the expert cache gets less.
+
+## MTP and draft blocks
+
+Qwen3.6 and Cyber-Tiel carry their own multi-token prediction head. The engine uses it to guess
+the next tokens and checks the guesses in the same pass.
+
+| flag | default | effect |
+| --- | ---: | --- |
+| `--window N` | 8 | tokens that go through the model at once while an answer is written |
+| `--lookup N` | 3 | guess from an earlier repeat of the last N tokens |
+| `--no-draft` | off | do not run the block that guesses ahead |
+| `--draft-model FILE` | none | take the block from another file |
+
+Flint has no draft block. Inkling-2 has a DSpark drafter, but this fork ships without it: the
+measured gain was zero at long context and it costs VRAM.
+
+## CPU threads and core pinning
+
+- `--threads N` sets the CPU threads for experts outside VRAM. The default is 70 percent of the
+  usable CPUs.
+- `--cpu-cores N|LIST` keeps the process on physical cores. A count takes cores from the highest
+  number down. A list takes ranges, as `2-7` or `1,3-5`. Windows only.
+- `--cpu-threads LIST` keeps the process on logical processors, SMT siblings included. Windows
+  only. Do not use it with `--cpu-cores`.
+- `--any-node` lets the threads run on any NUMA node. The default is the node that holds most of
+  the experts.
+
+On a laptop, leave 1 or 2 cores for the system. The lab's Settings page writes the list.
+
+## Prompt and conversation cache
+
+| flag | default | effect |
+| --- | ---: | --- |
+| `--prompt-batch N` | 1024 | prompt tokens read at a time |
+| `--prompt-cache N` | 6 | checkpoints kept of a conversation |
+| `--prompt-cache-every N` | 2048 | a checkpoint every N prompt tokens |
+| `--conversation-cache-mib N` | 0 | RAM for parked conversations |
+| `--pinned-session FILE` | none | a session that stays for the whole run |
+
+A checkpoint is about 63 MiB of RAM on Qwen3.6. Raise `--prompt-cache` only when RAM is free.
+
+## Several answers at once
+
+`--batch N` writes N answers together, each with its own sequence and attention rows. The maximum
+is 8. `--batch-mtp` also guesses the next token of each answer in that mode. This is useful for
+agents that send several short requests.
+
+## Pictures
+
+The picture encoder is a separate program, `strata-vision`, built from `tools/vision`. The model
+file needs an mmproj file.
+
+The encoder always runs on the CPU, in RAM, never on the GPU, for every family. The server pins it
+to physical cores the model does not hold, gives it one thread per pinned core, and starts it at
+below-normal priority when no core is free. A vision section's `"gpu"` key is ignored.
+
+- Qwen3.6 and Cyber-Tiel use `mmproj-Q8_0`.
+- Flint has no mmproj file here.
+- Inkling-2 uses `mmproj-BF16`. It needs the `inkling2v` projector, which the pinned llama.cpp
+  does not have: the pictures stage applies `tools/vision/patch-inkling2v/` with
+  `tools/vision/Add-Inkling2v.ps1 -LlamaDir <checkout>` before it configures. The script refuses a
+  llama.cpp version it was not written for. A 640x640 picture makes 256 rows of width 2304.
+- When a server runs without the encoder, it replaces each picture with a short text note. The
+  request does not fail.
+
+The lab builds the encoder when the `pictures` setting is on and the model has an mmproj file.
+
+## Serving
+
+Start one engine as a server:
+
+```bat
+build\hyper.exe --model "path\to\model.gguf" --max-context 131072 --serve
+```
+
+The normal path is the Python server, which starts and holds the engine:
+
+```bat
+python serve\server.py --engine strata --config "settings\model.json" --port 8080 --open
+```
+
+The server speaks the OpenAI and Anthropic APIs on `127.0.0.1:8080`. It is reachable from this PC
+only by default. See [LAUNCHERS.md](LAUNCHERS.md).
+
+## Diagnostics
+
+| flag | output |
+| --- | --- |
+| `--dump-layers` | a checksum of every layer's stages |
+| `--top-probs N` | the N most likely token ids at every step |
+| `--tokens ID,ID,...` | run one fixed prompt without the server |
+
+The engine prints one line per request with the read time, the generated time and the drafts:
+
+```
+prompt N tokens = R reused + K read in X ms (Y tok/s), M generated in Z ms (T tok/s), drafts accepted A of B
+```
+
+That line is the only source for a speed number on this project.
+
+## Limits
+
+- CUDA only. There is no Metal, SYCL or HIP backend in this tree.
+- `STRATA_PORTABLE` stays OFF. A build holds code for the architectures you name.
+- One card by default. `--layer-split` spreads the layers across the CUDA devices the process
+  sees.
+- Core pinning is Windows only.
+- The engine loads one model at a time. The server serialises requests or batches them; it does
+  not hold two models.

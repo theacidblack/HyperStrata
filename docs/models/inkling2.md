@@ -1,0 +1,80 @@
+# Inkling-2-Mini
+
+Back to [MODELS.md](../MODELS.md).
+
+Inkling-2-Mini is a mixture-of-experts model with looped attention: 26.4B parameters in total,
+about 3.4B active, 48 layers. The file is smaller than the Qwen and Flint files, so more of it
+stays in RAM.
+
+The supported file is Unsloth's 48-layer file with architecture `inkling2`. A separate 24-layer
+file with architecture `inkling2_loop` is a different model, and it is not supported here.
+
+## File
+
+| file | size | RAM beside an 8 GB card | state |
+| --- | ---: | --- | --- |
+| UD-Q4_K_M | 15.5 GB | fits | measured on the current build |
+
+Source: Unsloth. The model card holds the current download.
+
+## KV cache and context
+
+- `q4_0` is the only KV format for this family, at 576 bytes a row, K and V for one attention
+  layer of one token. The engine selects it when `--kv` is absent and refuses any other value.
+- Context: 131072. Longer contexts fit the KV budget, but the recorded runs use 131072.
+
+Two engine options apply to Inkling only:
+
+| flag | default | effect |
+| --- | --- | --- |
+| `--attn-requant TYPE` | the file's types | quantize the attention matrices again at load (`q5_0`, `q4_0` or `iq4_nl`) |
+| `--loop-bf16` | off | keep the loop controllers in BF16 instead of F32 |
+
+`--attn-requant` changes the answer a little. The lab sets it to `q5_0`. `--loop-bf16` is a lossy
+path, and the lab leaves it off.
+
+## DSpark drafter
+
+The model has a DSpark drafter. This fork does not ship it:
+
+- Measured on 2026-11-24: 63.2 percent of guesses accepted, decode equal to no-draft, 126 fewer
+  experts in use.
+- The drafter costs VRAM and gives no speed at long context on an 8 GB card.
+
+The release runs without the drafter. `--draft-model` is not used for this family.
+
+## Pictures
+
+Supported. `mmproj-BF16.gguf` is a 23-block vision encoder with the `inkling2v` projector.
+`strata-vision` encodes a 640x640 picture to 256 rows of width 2304, and the engine places
+those rows at the picture's pad tokens.
+
+The pinned llama.cpp has no `inkling2v` projector, so the encoder build applies the files in
+`tools/vision/patch-inkling2v/` to its checkout first (`tools/vision/Add-Inkling2v.ps1`). The
+script is safe to run again and refuses a llama.cpp version it was not written for.
+
+The encoder runs on the CPU, in RAM, on the logical processors the model does not hold. A
+640x640 picture takes about 11 s on 8 threads and about 21 s on the 2 free cores of an 8-core
+machine. The engine's text turns are unchanged: the encoder takes no VRAM, no expert cache and
+none of the model's cores.
+
+## Status
+
+Load, prefill and decode were measured on the 2026-11-24 build:
+
+- 13,699-token prompt read at 932.9 tok/s.
+- 41.5 tok/s decode.
+- 1049 routed experts in VRAM, cache hit 89.4 percent.
+- A picture plus a short question: 282 prompt tokens, then a correct description. Measured
+  2026-11-26 on the q4_0 build.
+
+The standard workloads in [BENCH.md](../BENCH.md) are PENDING.
+
+## Run it
+
+1. Open `hyper_lab.bat`.
+2. On Models, press `O` and scan the folder. The lab adds the file when the architecture is
+   `inkling2`. It does not add the 24-layer `inkling2_loop` file.
+3. On Launchers, select the file and press `Enter`.
+
+Keep the KV format at `q4_0`. The engine rejects any other value for this family.

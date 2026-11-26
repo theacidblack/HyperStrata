@@ -1,0 +1,143 @@
+# Models
+
+One engine, `hyper`, runs the files on this page in three model families. It selects the family
+from the GGUF architecture. All files are Unsloth GGUF files.
+
+## Files
+
+| family | file | size | architecture | KV | MTP | pictures |
+| --- | --- | ---: | --- | --- | --- | --- |
+| Qwen3.6-35B-A3B | UD-Q4_K_M | 21.1 GB | `qwen35moe` | `q4_0` | own nextn head | mmproj-Q8_0 |
+| Qwen3.6-35B-A3B | UD-Q5_K_M | 25.2 GB | `qwen35moe` | `q4_0` | own nextn head | mmproj-Q8_0 |
+| Qwen3.6-35B-A3B | UD-Q6_K | 27.3 GB | `qwen35moe` | `q4_0` | own nextn head | mmproj-Q8_0 |
+| Cyber-Tiel Coder 35B-A3B | MTP-UD-Q4_K_M | 21.0 GB | `qwen35moe` | `q4_0` | own draft block | mmproj-Q8_0 |
+| Cyber-Tiel Coder 35B-A3B | UD-Q5_K_XL | 25.1 GB | `qwen35moe` | `q4_0` | own draft block | mmproj-Q8_0 |
+| Flint 40B-A2.5B | UD-Q4_K_XL | 23.3 GB | `flint` | `q4_0` | none | no file |
+| Inkling-2-Mini | UD-Q4_K_M | 15.5 GB | `inkling2` | `q4_0` only | DSpark, off | mmproj-BF16 |
+
+The supported Inkling 2 file has 48 layers; the `inkling2_loop` file is a different 24-layer
+model and is not supported.
+
+Cyber-Tiel Coder is a Qwen3.6-35B-A3B distill. Other `qwen35moe` distills run through the same
+code path.
+
+The engine also reads `clover_moe` files through the Qwen3.5/3.6 path. No Clover file was tested
+here.
+
+## How the lab adds a file
+
+The lab reads the architecture from each GGUF header and adds a launcher only for these
+architectures:
+
+- `qwen35moe`
+- `clover_moe`
+- `flint`
+- `inkling2`
+
+A file with another architecture is counted as skipped and is not listed. The engine never
+receives a file it cannot load.
+
+The scan reads file names and headers only. It does not open the model weights.
+
+## Status
+
+Two rules:
+
+1. A status is a measurement from this fork on this PC. A number from another tree is a question,
+   not an answer.
+2. A file with no run says PENDING. It does not inherit another file's result.
+
+| file | load | prefill | decode | MTP | pictures |
+| --- | --- | --- | --- | --- | --- |
+| Qwen3.6 UD-Q4_K_M | older tree | older tree | older tree | older tree | measured 2026-11-23 |
+| Qwen3.6 UD-Q5_K_M | runs | PENDING | PENDING | PENDING | PENDING |
+| Qwen3.6 UD-Q6_K | runs | PENDING | PENDING | PENDING | PENDING |
+| Cyber-Tiel MTP-UD-Q4_K_M | older tree | older tree | older tree | older tree | measured 2026-11-23 |
+| Cyber-Tiel UD-Q5_K_XL | runs | PENDING | PENDING | PENDING | PENDING |
+| Flint UD-Q4_K_XL | older tree | older tree | older tree | n/a | n/a, no file |
+| Inkling-2-Mini UD-Q4_K_M | measured | measured | measured | drafter measured, no gain | measured: a picture is described correctly |
+
+"Older tree" means a run before the engine changes of 2026-11-24. Those rows need one run each on
+the current build before they count as current.
+
+The recorded runs and their numbers are in [BENCH.md](BENCH.md).
+
+## Family pages
+
+| family | page | what it is |
+| --- | --- | --- |
+| Qwen3.6-35B-A3B | [models/qwen36.md](models/qwen36.md) | 35B total, 3B active, 256 experts, top-8 |
+| Cyber-Tiel Coder | [models/tiel.md](models/tiel.md) | Qwen3.6 distill for coding agents |
+| Flint 40B-A2.5B | [models/flint.md](models/flint.md) | 39.8B total, about 2.5B active, short attention window |
+| Inkling-2-Mini | [models/inkling2.md](models/inkling2.md) | looped-attention model with its own KV rule |
+
+## Memory on this machine
+
+The reference machine has an 8 GB card and 32 GB of RAM. The files above are larger than the
+card, so the expert cache decides the speed.
+
+| file | fits the card alone | fits RAM beside the card | result |
+| --- | --- | --- | --- |
+| Qwen3.6 UD-Q4_K_M | no | yes, with `--ram-experts-mib -1` | measured |
+| Qwen3.6 UD-Q5_K_M | no | yes, tight | runs |
+| Qwen3.6 UD-Q6_K | no | yes, tight | runs |
+| Cyber-Tiel MTP-UD-Q4_K_M | no | yes, with `--ram-experts-mib -1` | measured |
+| Cyber-Tiel UD-Q5_K_XL | no | yes, tight | runs |
+| Flint UD-Q4_K_XL | no | no, the file is read from disk | measured on the older tree |
+| Inkling-2 UD-Q4_K_M | no | yes | measured on the current build |
+
+"Tight" means the file leaves less than 4 GB of RAM for Windows and other programs. A larger card
+holds more of the model and needs less RAM. The engine's own advice is in
+[ENGINE.md](ENGINE.md#memory-placement).
+
+## Test matrix
+
+One row per file. Temperature 0, the standard read in [BENCH.md](BENCH.md), `--kv q4_0`, context
+131072.
+
+| gate | what passes | how it is read |
+| --- | --- | --- |
+| load | the file loads and the architecture is chosen from the GGUF metadata | the load line names the architecture and the expert count |
+| prefill | first read, no cache | `prompt N tokens ... read in X ms (Y tok/s)` |
+| decode | 200 tokens after the read | `generated in X ms (Y tok/s)` |
+| KV | `q4_0` on every family | the engine log shows the format |
+| MTP | the model's own head, no `--draft-model` | the done line shows drafts accepted |
+| memory | the 8 GB card does not spill | `N of M routed experts in VRAM`, no RAM fallback warning |
+| pictures | only where an mmproj exists | the reply describes a known test picture |
+
+## Pending tests
+
+| file | test |
+| --- | --- |
+| Qwen3.6 UD-Q4_K_M | one run on the current build |
+| Qwen3.6 UD-Q5_K_M | prefill and decode |
+| Qwen3.6 UD-Q6_K | prefill and decode |
+| Cyber-Tiel MTP-UD-Q4_K_M | one run on the current build |
+| Cyber-Tiel UD-Q5_K_XL | prefill and decode |
+| Flint UD-Q4_K_XL | one run on the current build |
+| Inkling-2 UD-Q4_K_M | the standard workloads in [BENCH.md](BENCH.md) |
+
+## Hardware
+
+| architecture | cards | in a build | measured here |
+| --- | --- | --- | --- |
+| sm_75 | RTX 20 | release target, the floor | no |
+| sm_86 | RTX 30 | release target | yes, this PC |
+| sm_89 | RTX 40 | release target | no |
+| sm_120 | RTX 50 | release target, build default | no |
+| sm_80 | A100 | release target | no |
+| sm_90, sm_100, sm_103 | H100, B200 | not targeted | no |
+
+A build with no architecture value targets sm_120 only. A user on a 20, 30 or 40 series card must
+name the card's value, or the engine stops at start with "this engine has no code for <GPU>".
+
+CPU floor: AVX2, FMA and F16C. AVX-512 and AVX-VNNI are used when present.
+
+## Not covered
+
+- No automated test runs a model. Every number comes from a manual run.
+- Qwen3.6, Cyber-Tiel and Flint were measured before the 2026-11-24 engine changes.
+- Q5 and Q6 files run, but no speed is recorded.
+- Flint has no picture file.
+- Every card except sm_86 is unmeasured here.
+- The engine is CUDA only. Linux builds, but this project measured Windows.

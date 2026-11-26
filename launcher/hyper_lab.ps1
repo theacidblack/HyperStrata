@@ -7,6 +7,9 @@ param(
     [switch]$FrameTest,
     [switch]$KeyTest,
     [switch]$LoopTest,
+    [switch]$FuzzTest,
+    [int]$Seeds = 1000,
+    [int]$Steps = 12,
     [switch]$WindowTest,
     [switch]$PerfTest,
     [string]$View = "",
@@ -567,6 +570,18 @@ if ($LoopTest) {
     Use-TestHome $th
     Load-All
     $ok = Show-LoopTest
+    Remove-TestHome $th
+    exit $(if ($ok) { 0 } else { 1 })
+}
+
+if ($FuzzTest) {
+    # 1000 seeded interaction workflows, each frame checked for size, title,
+    # hint and cursor range. The process-facing actions are stubbed inside the
+    # suite: no server, no build, no dialog, no child process.
+    $th = New-TestHome
+    Use-TestHome $th
+    Load-All
+    $ok = Show-FuzzTest -Seeds $Seeds -Steps $Steps
     Remove-TestHome $th
     exit $(if ($ok) { 0 } else { 1 })
 }

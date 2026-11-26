@@ -286,7 +286,11 @@ function Start-Blocked($m, [string]$why) {
     $script:TaskOff = 0
     $script:TaskFollow = $true
     $script:Toast = $null
-    $script:Mode = "task"
+    # A refused launch is a state, not a task page: the Server page owns the
+    # model's log and its reason.
+    $script:Mode = "tab"
+    $script:Tab = "Server"
+    Toast "$why"
 }
 
 # --- Named writers for lab state --------------------------------------------
@@ -617,7 +621,8 @@ function Launch-Task($m) {
     $mm = $m
     $post = {
         Reset-ServerCache
-        Toast ("running: " + $mm.title)
+        # The run bar already names the model and says ready. A toast that
+        # repeats it is noise; a real failure still has its own sentence.
     }.GetNewClosure()
     # The run's own log lives at <id>.log, cleared at launch; the run before it
     # becomes <id>.previous.log, so the Server tab and the log view read this
@@ -633,6 +638,18 @@ function Launch-Task($m) {
         return
     }
     Start-Task $title $stages $post $runLog
+    # The scan that answered "nothing is running" a moment ago is stale now.
+    # Without this reset the Server page stays blank until the 15 s cache ages
+    # out, which reads as a launch that did nothing.
+    Reset-ServerCache
+    $script:ReadyAt = [datetime]::MinValue
+    # A launch is not a page of its own. The Server page is the model's live
+    # page: it shows the phase and the log at once, so the user lands there and
+    # watches the load instead of reading a second, different screen.
+    $script:Mode = "tab"
+    $script:Tab = "Server"
+    $script:TaskFollow = $true
+    $script:TaskOff = 0
 }
 
 function Request-Launch($m) {

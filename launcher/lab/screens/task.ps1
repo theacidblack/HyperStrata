@@ -85,12 +85,12 @@ function Screen-Task($lay) {
     elseif ($t.Done -and $t.Ok) { $status = "done"; $col = $script:Ok }
     elseif ($t.Done) { $status = "failed"; $col = $script:Bad }
 
-    [void]$body.Add("  " + (C $col ([string]$spin[$idx])) + "  " + (CB $script:Text $t.Title) + (Mute ("   " + (Fmt-Duration $elapsed) + "   " + $status)))
+    [void]$body.Add((Pad ((C $col ([string]$spin[$idx])) + "  " + (CB $script:Text $status) + (Mute ("   " + (Fmt-Duration $elapsed))))))
     $what = ""
     if ($t.Title -match '(?i)build') { $what = "Compiling the engine for this PC. The first build is the slow one; you can leave this screen." }
     elseif ($t.Title -match '(?i)start|load|model') { $what = "Reading the model and preparing its tokenizer. Wait for the next stage." }
     if ($t.Note) { $what = "Nothing was started. The reason is below." }
-    if ($what) { [void]$body.Add("  " + (Mute $what)) }
+    if ($what) { [void]$body.Add((Pad (Mute $what))) }
 
     # The sentence comes after the log, never on top of it: the engine's own
     # reason was the line this used to overwrite.
@@ -131,7 +131,7 @@ function Screen-Task($lay) {
     if ($total -gt 0) { $pct = [Math]::Round(100 * $end / $total) }
     $pos = "log  " + $total + " lines"
     if ($script:TaskOff -gt 0) { $pos += "   " + $pct + "%   paused   end to follow" } else { $pos += "   follow" }
-    [void]$body.Add("  " + (Mute "stage  ") + (CB $script:Text (Get-TaskStage $t)) + (Mute ("     " + $pos)))
+    [void]$body.Add((Field "stage" ((CB $script:Text (Get-TaskStage $t)) + (Mute ("     " + $pos)))))
 
     # The stage marks, with the time each one took. Two stages with the same
     # short name are one stage here: the picture encoder appears as a configure
@@ -157,40 +157,40 @@ function Screen-Task($lay) {
             if ($i -eq $short.Count - 1 -and -not $t.Done) { $txt += " ..." }
             $parts += $txt
         }
-        [void]$body.Add("  " + (Mute ("stages  " + ($parts -join "   "))))
+        [void]$body.Add((Field "stages" (Mute ($parts -join "   "))))
     }
 
-    $barW = [Math]::Max(10, $lay.Inner - 8)
+    $barW = [Math]::Max(10, $lay.Inner - 2)
     if ($t.Done) {
         $fill = 0
         if ($t.Ok) { $fill = $barW }
-        [void]$body.Add("  " + (C $col (Bar ($fill / [double]$barW) $barW)))
+        [void]$body.Add((Pad (C $col (Bar ($fill / [double]$barW) $barW))))
     } else {
         $posn = [int](((Get-Date) - $t.Started).TotalMilliseconds / 90) % ($barW + 8)
         $plain = ("." * $barW)
         $head = [Math]::Min($barW - 1, [Math]::Max(0, $posn))
         $plain = $plain.Substring(0, $head) + $script:Block + $plain.Substring([Math]::Min($barW, $head + 1))
-        [void]$body.Add("  " + (C $script:Accent $plain))
+        [void]$body.Add((Pad (C $script:Accent $plain)))
     }
     # A build changes the engine on disk; the running server still holds the old
     # one. One key applies it, and it keeps the model's own config.
     if ($showRestart) {
-        [void]$body.Add("  " + (KC "r") + (C $script:Text " restart the model") + (Mute "   it loads this engine and keeps its config"))
+        [void]$body.Add((Pad ((KC "r") + (C $script:Text " restart the model") + (Mute "   it loads this engine and keeps its config"))))
     }
     [void]$body.Add("")
 
     if ($total -eq 0) {
-        [void]$body.Add("  " + (Mute "Waiting for the engine to report. It is working."))
+        [void]$body.Add((Pad (Mute "Waiting for the engine to report. It is working.")))
     } else {
         for ($i = $start; $i -lt $end; $i++) {
             if ($body.Count -ge $room) { break }
-            [void]$body.Add("  " + (Get-TaskLine $t.Lines[$i]))
+            [void]$body.Add("    " + (Get-TaskLine $t.Lines[$i]))
         }
     }
     while ($body.Count -lt $room) { [void]$body.Add("") }
 
     if ($failMsg) {
-        [void]$body.Add("  " + (C $script:Bad $failMsg))
+        [void]$body.Add((Pad (C $script:Bad $failMsg)))
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
     }
     $hint = (Get-ScreenHints "Task" $lay.Inner)

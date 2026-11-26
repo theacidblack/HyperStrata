@@ -24,6 +24,7 @@ function Step-Tab([int]$d) {
     $i = ($i + $d + $all.Count) % $all.Count
     $script:Tab = $all[$i]
     $script:Focus = "body"
+    if ($script:Tab -eq "Logs" -and (Get-Command Focus-RunLog -ErrorAction SilentlyContinue)) { Focus-RunLog }
     if (-not $script:Cat) { Reload-Catalog }
 }
 
@@ -451,6 +452,15 @@ function Handle-Key($k) {
     # Help is one key from everywhere, including inside an edit page, but not
     # while a flag text box is open. It opens at the top of the list.
     if ($kc -eq "?" -and -not $script:FlagEdit) { $script:HelpOff = 0; $script:HelpOpen = $true; return }
+    # A/D move between tabs on every page, the same as Tab and Shift+Tab. They
+    # are never a page action. A page that has a sideways axis uses h/l, so the
+    # meaning of a key never depends on the page. A text box, an overlay and the
+    # flag editor take their own letters first.
+    if ($script:Mode -eq "tab" -and -not $script:FlagEdit -and -not $script:Edit -and
+        -not $script:EnginePick -and -not $script:CorePick -and -not $script:Picker) {
+        if ($kc -eq "A" -or $kn -eq "LeftArrow") { Step-Tab -1; return }
+        if ($kc -eq "D" -or $kn -eq "RightArrow") { Step-Tab 1; return }
+    }
     # The page that is drawn owns the keys. A mode wins over a picker flag left
     # over from the tab page, and the stale flag is cleared, never kept hidden.
     if ($script:Mode -eq "tab") {

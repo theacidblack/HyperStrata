@@ -134,7 +134,9 @@ function Invoke-EventLoop {
                 $keyed = $true
             }
 
-            $busy = ($script:Mode -eq "task")
+            # A task in the background still owns the log and the phase, so it
+            # keeps the fast tick even when its page is not the one on screen.
+            $busy = ($script:Mode -eq "task") -or ($null -ne $script:Task -and -not $script:Task.Done)
             if (-not $test -and -not $busy) {
                 try { $busy = [bool](Get-ServerInfoCached).Running } catch { $busy = $false }
             }
@@ -194,6 +196,9 @@ function Invoke-EventLoop {
             if ($resized) { $lastW = $t.W; $lastH = $t.H; $script:Prev = @(); $script:PrevW = 0; $script:PrevH = 0 }
             $tick = 250
             if (-not $busy) { $tick = 1000 }
+            # A live task runs its spinner and its elapsed clock at 6 frames a
+            # second. That is smooth and costs one screen build per frame.
+            if ($script:Task -and -not $script:Task.Done) { $tick = 160 }
             $need = $keyed -or $resized -or (($now - $lastPaint).TotalMilliseconds -ge $tick)
 
             if ($need) {
@@ -247,6 +252,174 @@ function Invoke-EventLoop {
         if ($ctrlSaved) { Set-LabTreatCtrlC ([bool]$ctrlPrev) } else { Set-LabTreatCtrlC $false }
     }
 }
+
+# ---------------------------------------------------------------------------
+# Interaction fuzz. -FuzzTest runs this. It drives the real key handlers and
+# the real screens through 1000 seeded workflows and checks every frame. The
+# process-side actions are stubbed: no server, no build, no dialog, no process.
+# Every state the Server page can show is exercised, so the one state model is
+# tested in all of them.
+# ---------------------------------------------------------------------------
+function Show-FuzzTest([int]$Seeds = 1000, [int]$Steps = 12) {
+    $script:Ansi = $true
+    $wasW = $script:ForceW; $wasH = $script:ForceH
+
+    # --- stubs: nothing here may start a process, open a dialog or touch the
+    # owner's folder. Every stub is a script-scope function, so a screen that
+    # calls it by name gets the stub.
+    $script:FuzzServer = @{ Running = $false; Loaded = $null; Model = ""; Port = $null; Id = ""; Start = "" }
+    Set-Item function:script:Get-ServerInfoCached -Value {
+        return $script:FuzzServer
+    }
+    Set-Item function:script:Get-ReadyMap -Value {
+        $m = @{}
+        foreach ($x in @($script:Cat.models)) { if ($x.gguf) { $m["$($x.id)"] = $true } }
+        return $m
+    }
+    Set-Item function:script:Get-PortState -Value { param($p) return $false }
+    Set-Item function:script:Get-PortHolder -Value { param($p) return $null }
+    Set-Item function:script:Stop-Server -Value { param($p) return @{ Ok = $true; Refused = $false; Killed = 1; Remaining = 0 } }
+    Set-Item function:script:Start-Stage -Value { }
+    Set-Item function:script:Request-Build -Value { }
+    Set-Item function:script:Request-CleanBuild -Value { }
+    Set-Item function:script:Update-EnginePath -Value { param($p) return $false }
+    Set-Item function:script:Request-EngineBuild -Value { param($p) return $false }
+    Set-Item function:script:Request-Migrate -Value { param($p) return $false }
+    Set-Item function:script:Select-FileDialog -Value { param($s, $f, $t) return "" }
+    Set-Item function:script:Select-FolderDialog -Value { param($s) return @{ Ok = $false; Path = "" } }
+    Set-Item function:script:Select-UpdatePath -Value { return "" }
+    Set-Item function:script:Start-Process -Value { param([Parameter(ValueFromRemainingArguments = $true)]$a) return $null }
+
+    $sizes = @(@(54, 14), @(60, 18), @(80, 24), @(96, 30), @(120, 40), @(160, 50))
+    $keys = @(
+        "TAB", "SHIFT+TAB", "W", "S", "A", "D", "UP", "DOWN", "LEFT", "RIGHT",
+        "PGUP", "PGDN", "HOME", "END", "ENTER", "ESC", "BACK", "DEL", "?", "Y", "N",
+        "Q", "X", "B", "C", "E", "F", "G", "H", "L", "M", "O", "P", "R", "T", "V",
+        "1", "2", "3", "4", "5"
+    )
+    # Six server states, one per seed, so every state is hit many times.
+    $states = @(
+        @{ Running = $false; Loaded = $null; Model = ""; Port = $null; Id = ""; Start = ""; Live = $null; Phase = "" },
+        @{ Running = $true; Loaded = $null; Model = "Qwen3.6-35B-A3B"; Port = 8080; Id = "qwen35moe"; Start = "1"; Live = @{ live = @{ state = "unloaded" } }; Phase = "loading" },
+        @{ Running = $true; Loaded = $true; Model = "Qwen3.6-35B-A3B"; Port = 8080; Id = "qwen35moe"; Start = "2"; Live = @{ live = @{ state = "idle" } }; Phase = "ready" },
+        @{ Running = $true; Loaded = $true; Model = "Qwen3.6-35B-A3B"; Port = 8080; Id = "qwen35moe"; Start = "3"; Live = @{ live = @{ state = "reading"; phase = $null } }; Phase = "prefill" },
+        @{ Running = $true; Loaded = $true; Model = "Qwen3.6-35B-A3B"; Port = 8080; Id = "qwen35moe"; Start = "4"; Live = @{ live = @{ state = "generating"; phase = "answering" } }; Phase = "answering" },
+        @{ Running = $true; Loaded = $false; Model = "Qwen3.6-35B-A3B"; Port = 8080; Id = "qwen35moe"; Start = "5"; Live = $null; Phase = "error" }
+    )
+    $feed = @(
+        "[hyper] reading the prompt: 24,742 of 25,577 tokens, 1 s so far",
+        "[hyper] reading the prompt: 25,394 of 25,577 tokens, 608 tok/s, 2 s so far",
+        "[hyper] thinking: 43 of budget 12288 (max 16384) tokens, 60.1 tok/s, 3 s",
+        "[hyper] answering: 196 of max 16384 tokens, 70.9 tok/s, 5 s",
+        "[hyper] done: 452 tokens in 9 s (70.2 tok/s) (stop, cancel=False), expert cache 61.9% hit",
+        "[hyper] request prompt 25577 cached 24091 output 452 prompt_read 2437 ms total 8875 ms prefill 609.7 tok/s decode 70.2 tok/s"
+    )
+    $script:FuzzLog = Join-Path $script:Logs "fuzz.log"
+    try { New-Item -ItemType Directory -Path $script:Logs -Force | Out-Null; Set-Content -LiteralPath $script:FuzzLog -Value $feed -Encoding UTF8 } catch { }
+    Set-Item function:script:Get-RunLogPath -Value { param($info) return $script:FuzzLog }
+
+    $rng = New-Object System.Random 8675309
+    $bad = New-Object System.Collections.ArrayList
+    $seen = @{}
+    $frames = 0
+    $actions = 0
+    $stuck = 0
+
+    for ($seed = 1; $seed -le $Seeds; $seed++) {
+        # Reset everything a user can leave behind.
+        $script:Mode = "tab"; $script:Tab = "Launchers"; $script:Confirm = $null; $script:Edit = $null
+        $script:HelpOpen = $false; $script:Task = $null; $script:Picker = $null; $script:EnginePick = $false
+        $script:CorePick = $false; $script:Onboard = $null; $script:Setup = $null; $script:Quit = $false
+        $script:Toast = $null; $script:DashSel = 0; $script:ModelSel = 0; $script:SettingsSel = 0
+        $script:LogSel = 0; $script:EditIndex = -1; $script:Field = 0; $script:ExpL = 0; $script:ExpE = 0
+        $script:StopPending = $null; $script:RunError = ""; $script:RunTail = @{ File = ""; Len = [long]0; Rest = ""; Lines = @() }
+
+        $st = $states[$seed % $states.Count]
+        $script:FuzzServer = @{ Running = [bool]$st.Running; Loaded = $st.Loaded; Model = "$($st.Model)"; Port = $st.Port; Id = "$($st.Id)"; Start = "$($st.Start)" }
+        $script:Live = $st.Live
+        if ("$($st.Phase)" -eq "error") { $script:RunError = "the engine reported an error"; }
+        if ($script:FuzzServer.Running) { $script:RunTail = @{ File = $script:FuzzLog; Len = [long]0; Rest = ""; Lines = @($feed) } }
+
+        $sz = $sizes[$rng.Next(0, $sizes.Count)]
+        $script:ForceW = $sz[0]; $script:ForceH = $sz[1]
+        $history = New-Object System.Collections.ArrayList
+        for ($step = 1; $step -le $Steps; $step++) {
+            $name = $keys[$rng.Next(0, $keys.Count)]
+            [void]$history.Add($name)
+            $err = $null
+            try { Handle-Key (New-ContractKey $name) } catch { $err = $_ }
+            $actions++
+            # A resize in the middle of a workflow is a resize while an overlay
+            # is open: the hardest frame to get right.
+            if ($rng.Next(0, 6) -eq 0) {
+                $sz = $sizes[$rng.Next(0, $sizes.Count)]
+                $script:ForceW = $sz[0]; $script:ForceH = $sz[1]
+            }
+            $lay = $null; $view = $null; $lines = @()
+            try {
+                $lay = Get-Layout
+                $view = Get-Screen $lay
+                $lines = @(Build-Lines $lay $view)
+                $frames++
+            } catch { if (-not $err) { $err = $_ } }
+
+            if ($err) {
+                $msg = "throw: " + (One-Line "$($err.Exception.Message)")
+                if (-not $seen.ContainsKey($msg)) {
+                    $seen[$msg] = $true
+                    [void]$bad.Add("seed $seed [$($history -join ' ')] $msg at $($sz[0])x$($sz[1])")
+                }
+                continue
+            }
+            if ($lay.TooSmall) { continue }
+            if ($lines.Count -ne $lay.H) {
+                $msg = "row count " + $lines.Count + " not " + $lay.H
+                if (-not $seen.ContainsKey($msg)) { $seen[$msg] = $true; [void]$bad.Add("seed $seed [$($history -join ' ')] $msg at $($sz[0])x$($sz[1])") }
+                continue
+            }
+            $widthBad = ""
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+                if ((Vis $lines[$i]).Length -ne $lay.W) { $widthBad = "row $i has " + (Vis $lines[$i]).Length + " cells"; break }
+            }
+            if ($widthBad) {
+                if (-not $seen.ContainsKey($widthBad)) { $seen[$widthBad] = $true; [void]$bad.Add("seed $seed [$($history -join ' ')] $widthBad at $($sz[0])x$($sz[1])") }
+                continue
+            }
+            if (-not "$($view.Title)") {
+                $msg = "empty title"
+                if (-not $seen.ContainsKey($msg)) { $seen[$msg] = $true; [void]$bad.Add("seed $seed [$($history -join ' ')] $msg at $($sz[0])x$($sz[1])") }
+            }
+            if (-not "$($view.Hint)" -and -not $script:HelpOpen -and -not $script:Confirm -and -not $script:Edit) {
+                $msg = "empty hint on " + $script:Tab + " mode=" + $script:Mode
+                if (-not $seen.ContainsKey($msg)) { $seen[$msg] = $true; [void]$bad.Add("seed $seed [$($history -join ' ')] $msg at $($sz[0])x$($sz[1])") }
+            }
+            $n = @($script:Cat.models).Count
+            if ($script:DashSel -lt 0 -or ($n -gt 0 -and $script:DashSel -ge $n)) {
+                $msg = "DashSel " + $script:DashSel + " outside 0.." + ($n - 1)
+                if (-not $seen.ContainsKey($msg)) { $seen[$msg] = $true; [void]$bad.Add("seed $seed [$($history -join ' ')] $msg") }
+            }
+            if ($script:ModelSel -lt 0 -or ($n -gt 0 -and $script:ModelSel -ge $n)) {
+                $msg = "ModelSel " + $script:ModelSel + " outside 0.." + ($n - 1)
+                if (-not $seen.ContainsKey($msg)) { $seen[$msg] = $true; [void]$bad.Add("seed $seed [$($history -join ' ')] $msg") }
+            }
+            if ($script:ExpL -lt 0 -or $script:ExpE -lt 0) {
+                $msg = "heat cursor below zero"
+                if (-not $seen.ContainsKey($msg)) { $seen[$msg] = $true; [void]$bad.Add("seed $seed [$($history -join ' ')] $msg") }
+            }
+            if ($script:Quit) { $script:Quit = $false }
+        }
+    }
+
+    $script:ForceW = $wasW; $script:ForceH = $wasH
+    if ($bad.Count -eq 0) {
+        Write-Host ("fuzz ok: " + $Seeds + " workflows, " + $actions + " keys, " + $frames + " frames")
+    } else {
+        Write-Host ("fuzz failed: " + $bad.Count + " distinct defects in " + $Seeds + " workflows, " + $actions + " keys, " + $frames + " frames")
+        foreach ($b in @($bad | Select-Object -First 20)) { Write-Host ("  " + $b) }
+    }
+    return ($bad.Count -eq 0)
+}
+
 
 function Show-SelfTest {
     $s = Get-Specs
@@ -375,7 +548,9 @@ function Get-Screen($lay) {
             else { [void]$conf.Add($pad + (C $script:Text $parts[$i])) }
         }
         $view.Confirm = @($conf)
-        $view.Hint = ""
+        # A question owns its rows, not the key bar. The bar answers the
+        # question, so it never goes blank and the keys are never a guess.
+        $view.Hint = (Hints @(@("y", "yes"), @("n", "no"), @("esc", "cancel")) $lay.Inner)
     } elseif ($script:Edit) {
         $view.Hint = "  " + (C $script:Accent ">") + " " + (C $script:Muted $script:Edit.Prompt) + (C $script:Text (": " + $script:Edit.Value)) + (C $script:Accent "_") + " "
     }
@@ -401,7 +576,10 @@ function New-ContractKey([string]$name) {
     if ($name -eq "SHIFT+TAB") { $shift = $true; $code = "TAB" }
     $ck = [ConsoleKey]::NoName
     if ($special.ContainsKey($code)) { $ck = $special[$code] }
-    elseif ($name.Length -eq 1) { $ck = [ConsoleKey][int][char]$name }
+    elseif ($name.Length -eq 1) {
+        $n = [int][char]$name
+        if (($n -ge 65 -and $n -le 90) -or ($n -ge 48 -and $n -le 57)) { $ck = [ConsoleKey]$n }
+    }
     $ch = [char]0
     if ($name.Length -eq 1) { $ch = [char]$name }
     return (New-Object System.ConsoleKeyInfo($ch, $ck, $shift, $false, $false))
@@ -434,20 +612,27 @@ function Show-KeyContractTest {
     }
     $script:ContractBad = 0
 
-    # 1. Tab is the only tab key, circular both ways. A/D never change it.
+    # 1. Tab, Shift+Tab and A/D move the tab bar, circular. A/D never move a
+    # page cursor; a page with a sideways axis uses h/l.
     $script:Tab = "Settings"; Handle-Key (New-ContractKey "TAB"); $checked++
     Check "tab from Settings wraps to Build" ($script:Tab -eq "Build")
     Handle-Key (New-ContractKey "SHIFT+TAB"); $checked++
     Check "shift+tab from Build wraps to Settings" ($script:Tab -eq "Settings")
 
     $script:Mode = "tab"; $script:Tab = "Models"; $script:ModelSel = 3
-    Handle-Key (New-ContractKey "D"); $script:ModelSel = 3; $checked++
-    Check "D on Models leaves the tab" ($script:Tab -eq "Models")
-    Handle-Key (New-ContractKey "A"); $script:ModelSel = 3; $checked++
-    Check "A on Models leaves the tab" ($script:Tab -eq "Models")
+    Handle-Key (New-ContractKey "D"); $checked++
+    Check "D on Models moves to the next tab" ($script:Tab -eq "Launchers")
+    Check "D leaves the page cursor alone" ($script:ModelSel -eq 3)
+    Handle-Key (New-ContractKey "A"); $checked++
+    Check "A on Launchers moves to the previous tab" ($script:Tab -eq "Models")
     $script:Tab = "Settings"
     Handle-Key (New-ContractKey "D"); $checked++
-    Check "D on Settings leaves the tab" ($script:Tab -eq "Settings")
+    Check "D on Settings wraps to Build" ($script:Tab -eq "Build")
+    # A text box owns its letters: a/d type, they do not move the tab.
+    $script:Tab = "Models"; $script:Edit = @{ Kind = "build"; Key = "jobs"; Value = "1"; Fresh = $false }
+    Handle-Key (New-ContractKey "D"); $checked++
+    Check "D in a text box types, not tabs" ($script:Tab -eq "Models")
+    $script:Edit = $null
 
     # 2. W/S, arrows, page and ends on the list screens.
     $script:Mode = "tab"

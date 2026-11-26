@@ -100,7 +100,11 @@ $script:T0 = Get-Date
 # reading it; a new toast replaces it, and the clock keeps its cell on the right.
 function Toast([string]$text) { $script:Toast = @{ Text = $text; At = (Get-Date) } }
 function Toast-Fresh {
-    return ($null -ne $script:Toast)
+    # A toast lives six seconds, or until the next key. A message that outlives
+    # its event starts to read as current state, which it is not.
+    if (-not $script:Toast) { return $false }
+    try { if (((Get-Date) - $script:Toast.At).TotalSeconds -gt 6) { return $false } } catch { }
+    return $true
 }
 function Clear-Toast { $script:Toast = $null }
 

@@ -58,12 +58,98 @@ function Update-RunTail {
     if ($path) { Read-RunTail $path }
 }
 
-function Get-PhaseColor($p) {
-    if ($p -eq "done" -or $p -eq "ready") { return $script:Ok }
-    if ($p -eq "error") { return $script:Bad }
-    if ($p -eq "thinking" -or $p -eq "answering" -or $p -eq "tool") { return $script:Accent2 }
-    if ($p -eq "prefill" -or $p -eq "loading") { return $script:Accent }
-    return $script:Muted
+function Get-RunStatus {
+    $si = @{ Running = $false; Port = $null; Model = ""; Loaded = $null }
+    try { $si = Get-ServerInfoCached } catch { }
+    $t = $script:Task
+    $phase = ""
+    $lines = @($script:RunTail.Lines)
+    if ($lines.Count -gt 0) {
+        try { $phase = "$((Get-RunState $lines).Phase)" } catch { }
+    }
+    $r = @{ Kind = "off"; Word = "no model"; Col = $script:Muted; Detail = ""; Info = $si; Phase = $phase; Model = "" }
+    $live = $script:Live
+    $state = ""
+    if ($live) { try { $state = "$($live.live.state)" } catch { } }
+    if ($script:StopPending) {
+        $r.Kind = "stopping"; $r.Word = "stopping"; $r.Col = $script:Warn
+        $r.Detail = "waiting for the port to clear"
+    } elseif ($si -and $si.Running) {
+        $r.Model = "$($si.Model)"
+        if ($state -eq "unloaded") {
+            $r.Kind = "loading"; $r.Word = "loading"; $r.Col = $script:Accent
+            $r.Detail = "reading the model"
+        } elseif ($state -eq "idle") {
+            $r.Kind = "ready"; $r.Word = "ready"; $r.Col = $script:Ok
+            $r.Detail = "http://127.0.0.1:" + $si.Port + "/v1"
+        } elseif ($state -eq "reading") {
+            $r.Kind = "working"; $r.Word = "working"; $r.Col = $script:Accent
+            $r.Detail = "reading the prompt"
+        } elseif ($state -eq "generating") {
+            $r.Kind = "working"; $r.Word = "working"; $r.Col = $script:Accent
+            $d = ""
+            try { $d = "$($live.live.phase)" } catch { }
+            if (-not $d) { $d = "answering" }
+            $r.Detail = $d
+        } elseif ($state -eq "queued") {
+            $r.Kind = "working"; $r.Word = "working"; $r.Col = $script:Accent
+            $r.Detail = "waiting for a slot"
+        } elseif ($phase -eq "error") {
+            $r.Kind = "failed"; $r.Word = "failed"; $r.Col = $script:Bad
+            $r.Detail = "$($script:RunError)"
+        } elseif ($si.Loaded -eq $true -and -not $script:LiveWaiting) {
+            $r.Kind = "ready"; $r.Word = "ready"; $r.Col = $script:Ok
+            $r.Detail = "http://127.0.0.1:" + $si.Port + "/v1"
+        } else {
+            # The process is up and the engine has not answered yet. That is one
+            # thing, and it is called loading.
+            $r.Kind = "loading"; $r.Word = "loading"; $r.Col = $script:Accent
+            $r.Detail = "reading the model"
+        }
+    } elseif ($t -and -not $t.Done) {
+        $kind = ""
+        try { $kind = "$($t.Stages[$t.Index].Kind)" } catch { }
+        if ($t.Build) {
+            $r.Kind = "busy"; $r.Word = "building"; $r.Col = $script:Accent
+            $r.Detail = "$($t.Title)"
+        } elseif ($kind -eq "server") {
+            $r.Kind = "starting"; $r.Word = "starting"; $r.Col = $script:Accent
+            $r.Detail = "waiting for the server"
+        } else {
+            $r.Kind = "starting"; $r.Word = "starting"; $r.Col = $script:Accent
+            $r.Detail = "preparing the tokenizer"
+        }
+    } elseif ("$($script:RunError)") {
+        $r.Kind = "failed"; $r.Word = "failed"; $r.Col = $script:Bad
+        $r.Detail = "$($script:RunError)"
+    }
+    return $r
+}
+
+# A dot that moves only while something is in motion. A still screen looks
+# still: no animation is paid for when nothing is happening.
+function Get-RunDot($r) {
+    $moving = ($r.Kind -in @("starting", "loading", "stopping")) -or
+              ($r.Kind -in @("prefill", "thinking", "answering", "tool"))
+    if ($script:Task -and -not $script:Task.Done) { $moving = $true }
+    if ($moving) {
+        $f = @("|", "/", "-", "\")
+        $i = [int](((Get-Date).Milliseconds) / 120) % 4
+        return $f[$i]
+    }
+    if ($r.Kind -eq "failed") { return "!" }
+    if ($r.Kind -eq "ready") { return "#" }
+    return "o"
+}
+
+# Seconds since the thing started. The launch task owns the clock; a steady
+# server has no clock to show.
+function Get-RunSeconds($r) {
+    $t = $script:Task
+    if ($t -and -not $t.Done -and $t.Started) {
+        return [int](((Get-Date) - $t.Started).TotalSeconds)
+    }
+    return 0
 }
 
 function Get-RunState($lines) {
@@ -218,7 +304,6 @@ function Update-Live {
         $script:LiveWaiting = $false
         $script:RunError = ""
         $script:EngineHealthAt = [datetime]::MinValue
-        if ("$($script:RateRingRun)") { $script:RateRing = @(); $script:RateRingRun = "" }
         return
     }
 
@@ -228,16 +313,14 @@ function Update-Live {
     if ($null -eq $script:RateTick -or [int]$script:RateTick -ne [int]$tick) {
         $script:RateTick = [int]$tick
         $script:LiveAt = [datetime]::MinValue
-        $script:RateRing = @()
     }
-    # A new run owns a new log and a new ring. The key includes the server
-    # process start time, so a second run of the same launcher is a new run and
-    # never inherits old rates or old log lines. The tail starts at offset zero,
-    # so its first read takes the file once and never repeats a line.
+    # A new run owns a new log. The key includes the server process start time,
+    # so a second run of the same launcher is a new run and never inherits old
+    # log lines. The tail starts at offset zero, so its first read takes the
+    # file once and never repeats a line.
     $key = "$($info.Id)|$($info.Port)|$($info.Model)|$($info.Start)"
-    if ("$($script:RateRingRun)" -ne $key) {
-        $script:RateRingRun = $key
-        $script:RateRing = @()
+    if ("$($script:RunKey)" -ne $key) {
+        $script:RunKey = $key
         $script:RunTail = @{ File = ""; Len = [long]0; Rest = ""; Lines = @() }
         $script:LiveFail = 0
         $script:LiveWaiting = $false
@@ -287,10 +370,6 @@ function Update-Live {
 
     if (($now - $script:LiveAt).TotalSeconds -lt $tick) { return }
     $script:LiveAt = $now
-    # One sample for this tick: the log's own rates and the last live number.
-    # It is recorded whether or not /metrics answered, so a hung request never
-    # freezes the ring.
-    Add-RateSample
 
     # /health answers the one question the process scan cannot: is the engine
     # loaded? A live server with a dead engine reads loaded=false.

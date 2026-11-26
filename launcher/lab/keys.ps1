@@ -21,8 +21,8 @@ $script:ReservedKeys = @(
 $script:KeyGlobal = @(
     @{ Key = "w/up";      Action = "move-up";     Scope = "outside"; Hint = "w/s";          Label = "move" }
     @{ Key = "s/down";    Action = "move-down";   Scope = "outside"; Hint = "w/s";          Label = "" }
-    @{ Key = "a/left";    Action = "move-left";   Scope = "outside"; Hint = "a/d";          Label = "change" }
-    @{ Key = "d/right";   Action = "move-right";  Scope = "outside"; Hint = "a/d";          Label = "" }
+    @{ Key = "a/left";    Action = "prev-tab";    Scope = "outside"; Hint = "a/d";          Label = "tab" }
+    @{ Key = "d/right";   Action = "next-tab";    Scope = "outside"; Hint = "a/d";          Label = "" }
     @{ Key = "pgup";      Action = "page-up";     Scope = "outside"; Hint = "pgup/pgdn";    Label = "page" }
     @{ Key = "pgdn";      Action = "page-down";   Scope = "outside"; Hint = "pgup/pgdn";    Label = "" }
     @{ Key = "home";      Action = "home";        Scope = "outside"; Hint = "home/end";     Label = "ends" }
@@ -114,7 +114,7 @@ $script:ScreenKeyMap = @{
         )
     }
     "Logs" = @{
-        Handler = "Handle-LogsKey"; List = $false; Horizontal = $false; Nav = "scroll"; EnterHint = "follow the end"; EscHint = ""; CanRemove = $true
+        Handler = "Handle-LogsKey"; List = $false; Horizontal = $true; Nav = "scroll"; HNav = "file"; EnterHint = "follow the end"; EscHint = ""; CanRemove = $true
         Keys = @(
             @{ Key = "r"; Action = "reload"; HintKey = "r"; Hint = "reload"; Class = "secondary" }
             @{ Key = "c"; Action = "clear-logs"; HintKey = "c"; Hint = "clear logs (asks)"; Class = "destructive"; NeedsConfirm = $true }
@@ -216,10 +216,10 @@ $script:ScreenKeyMap = @{
         )
     }
     "Task" = @{
-        Handler = "Handle-TaskKey"; List = $true; Horizontal = $false; Nav = "scroll"; EnterHint = "open"; EscHint = "leave"
+        Handler = "Handle-TaskKey"; List = $true; Horizontal = $false; Nav = "scroll"; EnterHint = ""; EscHint = "leave"
         Keys = @(
             @{ Key = "x"; Action = "cancel"; HintKey = "x"; Hint = "cancel (asks)"; Class = "destructive"; NeedsConfirm = $true }
-            @{ Key = "r"; Action = "restart-model"; HintKey = "r"; Hint = ""; Class = "secondary" }
+            @{ Key = "r"; Action = "restart-model"; HintKey = "r"; Hint = "restart model"; Class = "secondary" }
         )
     }
     "Onboard" = @{
@@ -327,9 +327,12 @@ function Get-ScreenHints([string]$screen, [int]$width = 0) {
     if ($sec) {
         if ($sec.List) {
             [void]$pairs.Add(@("w/s", $sec.Nav))
-            if ($sec.Horizontal) { [void]$pairs.Add(@("a/d", $sec.HNav)) }
+            [void]$pairs.Add(@("a/d", "tab"))
+            if ($sec.Horizontal) { [void]$pairs.Add(@("h/l", $sec.HNav)) }
             [void]$pairs.Add(@("pgup/pgdn", "page"))
             [void]$pairs.Add(@("home/end", "ends"))
+        } else {
+            [void]$pairs.Add(@("a/d", "tab"))
         }
         if ("$($sec.EnterHint)") { [void]$pairs.Add(@("enter", $sec.EnterHint)) }
         foreach ($class in @("primary", "secondary", "destructive")) {
@@ -350,7 +353,8 @@ function Get-ScreenHints([string]$screen, [int]$width = 0) {
 function Get-HelpLines([string]$screen) {
     $rows = New-Object System.Collections.ArrayList
     [void]$rows.Add(@("w / s, up / down", "move up and down; scroll a page"))
-    [void]$rows.Add(@("a / d, left / right", "move sideways where the screen has that axis; elsewhere they do nothing"))
+    [void]$rows.Add(@("a / d, left / right", "previous tab and next tab"))
+    [void]$rows.Add(@("h / l", "move sideways where the screen has that axis"))
     [void]$rows.Add(@("pgup / pgdn", "move or scroll by one page"))
     [void]$rows.Add(@("home / end", "first and last item; top and bottom"))
     [void]$rows.Add(@("enter", "open, run, apply, save or toggle the selected thing"))

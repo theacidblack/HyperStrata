@@ -149,7 +149,7 @@ function Get-Layout {
     $t = Get-Term
     $lay = @{
         W = $t.W; H = $t.H; Inner = [Math]::Max(1, $t.W - 2)
-        Body = [Math]::Max(1, $t.H - 5)
+        Body = [Math]::Max(1, $t.H - 6)
         TooSmall = (($t.W -lt 54) -or ($t.H -lt 14))
     }
     $lay.Wide = ($t.W -ge 96)
@@ -205,72 +205,38 @@ function Wrap-Words([string]$text, [int]$width) {
     return @($out)
 }
 
-# The run bar is the one place that always answers "is a model running, and
-# which one". It sits under the tabs on every page and never scrolls away.
+# The run bar is the one place that always answers "what is the model doing".
+# One state word, the model, the seconds, and the address or a toast. It reads
+# Get-RunStatus, exactly like the Server page, so the two cannot disagree.
 function Get-RunBar($lay) {
-    $dot = "o"
-    if ($script:Unicode) { $dot = [string][char]0x25CF }
-    $t = $script:Task
-    if ($t -and -not $t.Done) {
-        $el = [Math]::Round(((Get-Date) - $t.Started).TotalSeconds)
-        # A run can continue while a build runs, so the bar must name both. The
-        # task keeps the lead, and the running model is appended when it fits;
-        # the button hints give way to the model name, never the reverse.
-        $info = Get-ServerInfoCached
-        $titleRoom = 42
-        if ($info.Running) { $titleRoom = 28 }
-        $base = (C $script:Accent $dot) + " " + (C $script:Text (Trunc-End "$($t.Title)" $titleRoom)) +
-            (Mute ("   " + $el + " s   working"))
-        $btns = (Mute "   ") + (KC "b") + (Mute " return") + (Mute "   ") + (KC "x") + (Mute " stop")
-        if ($info.Running) {
-            $nm = "$($info.Model)"
-            if ([string]::IsNullOrWhiteSpace($nm)) { $nm = "loading" }
-            $room = $lay.Inner - (Vis ($base + $btns)).Length - 12
-            if ($room -lt 8) { $btns = ""; $room = $lay.Inner - (Vis $base).Length - 12 }
-            if ($room -ge 8) {
-                $nm = Trunc-End $nm $room
-                $base += (Mute "   ") + (C $script:Accent $dot) + " " + (CB $script:Text "running") +
-                    " " + (C $script:Text $nm) + (Mute (" :" + $info.Port))
-            }
-        }
-        return ($base + $btns)
+    $r = Get-RunStatus
+    $dot = Get-RunDot $r
+    if ($r.Kind -eq "off") {
+        $how = "Enter on Launchers loads the selected model"
+        if ($script:Tab -eq "Launchers") { $how = "Enter loads the selected model" }
+        return (C $script:Dim $dot) + " " + (Mute ("no model   " + $how))
     }
-    $info = Get-ServerInfoCached
-    if ($info.Running) {
-        $name = "$($info.Model)"
-        if ([string]::IsNullOrWhiteSpace($name)) { $name = "loading" }
-        $room = [Math]::Max(10, $lay.Inner - 46)
-        $name = Trunc-End $name $room
-        $tail = "   :" + $info.Port
-        if ($script:Live) {
-            $rate = Val $script:Live "live.tok_s" $null
-            if ($null -ne $rate -and [double]$rate -gt 0) { $tail += "   " + (Fmt $rate 1) + " t/s" }
-            $read = Val $script:Live "live.prompt_read" $null
-            $total = Val $script:Live "live.prompt_total" $null
-            $gen = Val $script:Live "live.generated" $null
-            $max = Val $script:Live "live.max_tokens" $null
-            if ($null -ne $read -and [long]$read -gt 0) {
-                $c = ([long]$read).ToString("N0", [Globalization.CultureInfo]::InvariantCulture)
-                if ($null -ne $total -and [long]$total -gt 0) { $c += " / " + ([long]$total).ToString("N0", [Globalization.CultureInfo]::InvariantCulture) }
-                $tail += "   ctx " + $c
-            } elseif ($null -ne $gen -and [long]$gen -gt 0) {
-                $c = ([long]$gen).ToString("N0", [Globalization.CultureInfo]::InvariantCulture)
-                if ($null -ne $max -and [long]$max -gt 0) { $c += " / " + ([long]$max).ToString("N0", [Globalization.CultureInfo]::InvariantCulture) }
-                $tail += "   out " + $c
-            }
-        }
-        $line = (C $script:Accent $dot) + " " + (CB $script:Text "running") + "  " + (C $script:Text $name) + (Mute $tail)
-        if ((Vis $line).Length -lt ($lay.Inner - 8)) {
-            $line += "   " + (KC "x") + (Mute " stop")
-        }
-        return $line
+    $left = (C $r.Col $dot) + " " + (C $r.Col $r.Word)
+    if ($r.Model) {
+        $room = [Math]::Max(10, [int]($lay.Inner * 0.46))
+        $left += (Mute "   ") + (CB $script:Text (Trunc-End $r.Model $room))
     }
-    if (-not (Test-Path $script:Engine)) {
-        return (C $script:Bad $dot) + " " + (C $script:Text "No engine yet") + (Mute "   B builds one for this PC")
+    $secs = Get-RunSeconds $r
+    if ($secs -ge 1 -and $r.Kind -in @("starting", "loading", "stopping", "busy")) {
+        $left += (Mute ("   " + $secs + " s"))
     }
-    $how = "Enter on Launchers starts one"
-    if ($script:Tab -eq "Launchers") { $how = "Enter runs the selected model" }
-    return (C $script:Dim $dot) + " " + (Mute "No model running") + (Mute ("   " + $how))
+    # The right side: a fresh toast wins, then the address, then nothing.
+    $right = ""
+    if ((Toast-Fresh) -and $script:Toast) {
+        $txt = One-Readable "$($script:Toast.Text)" ([Math]::Max(12, [int]($lay.Inner * 0.45)))
+        $right = (C $script:Text ("! " + $txt))
+    } elseif ("$($r.Detail)") {
+        $right = (Mute $r.Detail)
+    }
+    if (-not $right) { return $left }
+    $room = $lay.Inner - (Vis $left).Length - (Vis $right).Length - 2
+    if ($room -lt 8) { return $left }
+    return $left + "  " + $right
 }
 
 # The header and the tab bar change only when the page, the width or the active
@@ -282,12 +248,17 @@ $script:TabBarKey = $null
 $script:TabBarLine = ""
 
 function Get-Header($lay, [string]$title) {
-    $key = "$($lay.Inner)|$($lay.Medium)|$title|$($script:Ansi)"
+    $clock = (Get-Date).ToString("ddd dd MMM   HH:mm", [Globalization.CultureInfo]::InvariantCulture)
+    $key = "$($lay.Inner)|$($lay.Medium)|$title|$($script:Ansi)|$clock"
     if ($script:HeaderKey -eq $key) { return $script:HeaderLine }
     $left = (CB $script:Text "HYPERSTRATA")
     if ($lay.Medium) { $left += (C $script:Dim "  /  ") + (C $script:Muted $title) }
+    $right = (C $script:Dim $clock)
+    $gap = $lay.Inner - (Vis $left).Length - (Vis $right).Length
+    $line = $left
+    if ($gap -ge 2) { $line = $left + (" " * $gap) + $right }
     $script:HeaderKey = $key
-    $script:HeaderLine = (Fit $left $lay.Inner)
+    $script:HeaderLine = (Fit $line $lay.Inner)
     return $script:HeaderLine
 }
 
@@ -299,25 +270,35 @@ function Get-TabBar($lay) {
     $key = "$($lay.W)|$($lay.Inner)|$($lay.NarrowBar)|$active|$($script:Ansi)"
     if ($script:TabBarKey -eq $key) { return $script:TabBarLine }
     if ($lay.NarrowBar) {
-        $name = "$active"
-        $names = $script:TabShort
-        $at = [Array]::IndexOf($script:Tabs, $active)
-        if ($at -ge 0 -and $at -lt $names.Count) { $name = $names[$at] }
-        $i = [Array]::IndexOf($script:Tabs, $active)
-        if ($i -lt 0) { $i = 0 }
-        $left = (C $script:Dim "< ") + (BG $script:SelBg (" " + $name + " ") $script:Accent) + (C $script:Dim " >")
-        $left += (C $script:Muted ("   " + ($i + 1) + "/" + $script:Tabs.Count))
-        $right = (C $script:Dim "settings")
-        # One space on each side, so the compact bar reads with the same two
-        # cells of margin as the full bar at every width.
-        $gap = $lay.Inner - 2 - (Vis $left).Length - (Vis $right).Length
-        if ($gap -lt 1) {
+        # Same tab names at every width, shortened only. A/D and Tab move this
+        # list, so a narrow window never changes the language of the bar.
+        $short = ""
+        for ($i = 0; $i -lt $script:Tabs.Count; $i++) {
+            $n = "$($script:Tabs[$i])"
+            if ($i -lt $script:TabShort.Count) { $n = "$($script:TabShort[$i])" }
+            $piece = " " + $n + " "
+            if ($script:Tabs[$i] -eq $active) { $short += (BG $script:SelBg $piece $script:Accent) }
+            else { $short += (C $script:Muted $piece) }
+        }
+        $right = " Settings "
+        if ($active -eq "Settings") { $right = (BG $script:SelBg $right $script:Accent) }
+        else { $right = (C $script:Muted $right) }
+        $gap = $lay.Inner - 2 - (Vis $short).Length - (Vis $right).Length
+        if ($gap -ge 1) {
             $script:TabBarKey = $key
-            $script:TabBarLine = (Fit (" " + $left) $lay.Inner)
+            $script:TabBarLine = " " + $short + (" " * $gap) + $right + " "
             return $script:TabBarLine
         }
+        # Too tight for every name: one name and its place in the list.
+        $name = "$active"
+        $at = [Array]::IndexOf($script:Tabs, $active)
+        if ($at -lt 0) { $at = [Array]::IndexOf($script:TabsRight, $active); if ($at -ge 0) { $name = "$active"; $at = $script:Tabs.Count } }
+        if ($at -ge 0 -and $at -lt $script:TabShort.Count) { $name = $script:TabShort[$at] }
+        if ($at -lt 0) { $at = 0 }
+        $left = (BG $script:SelBg (" " + $name + " ") $script:Accent)
+        $left += (C $script:Muted ("   " + ($at + 1) + "/" + (@($script:Tabs).Count + @($script:TabsRight).Count)))
         $script:TabBarKey = $key
-        $script:TabBarLine = " " + $left + (" " * $gap) + $right + " "
+        $script:TabBarLine = (Fit (" " + $left) $lay.Inner)
         return $script:TabBarLine
     }
 
@@ -390,6 +371,9 @@ function Build-Lines($lay, $view) {
     # the right.
     [void]$lines.Add(((Fit (" " + (Get-TabBar $lay)) ($lay.W - 1)) + " "))
     [void]$lines.Add((Fit (Get-RunBar $lay) $lay.W))
+    # One hairline between the run state and the page. It is the only full-width
+    # rule, so the eye reads three bands: identity, state, content.
+    [void]$lines.Add((Fit (Rule $lay.W 1) $lay.W))
 
     $body = @($view.Body)
     # A confirm owns its rows above the hint. The body shrinks to make room, so
@@ -407,9 +391,11 @@ function Build-Lines($lay, $view) {
     $hint = "$($view.Hint)"
     [void]$lines.Add((Fit $hint $lay.W))
 
+    # The status row carries a toast or a slow step. The clock lives in the
+    # header, so it is not printed twice.
     $status = ""
     if ((Toast-Fresh) -and $script:Toast) {
-        $t = One-Readable "$($script:Toast.Text)" ([Math]::Max(16, $lay.W - 12))
+        $t = One-Readable "$($script:Toast.Text)" ([Math]::Max(16, $lay.W - 8))
         $status = "  " + (C $script:Muted "! ") + (C $script:Text $t)
     } elseif ($script:WorkStatus) {
         $el = ((Get-Date) - $script:WorkStatus.At).TotalSeconds
@@ -418,14 +404,7 @@ function Build-Lines($lay, $view) {
             $status = "  " + (Mute ("working: " + $nm + " " + [int][Math]::Floor($el) + " s"))
         }
     }
-    $clock = (Get-Date).ToString("HH:mm")
-    $right = (C $script:Dim $clock) + " "
-    $gap = $lay.W - (Vis $status).Length - (Vis $right).Length
-    if ($gap -lt 1) {
-        [void]$lines.Add((Fit $status $lay.W))
-    } else {
-        [void]$lines.Add($status + (" " * $gap) + $right)
-    }
+    [void]$lines.Add((Fit $status $lay.W))
     while ($lines.Count -lt $lay.H) { [void]$lines.Add((" " * $lay.W)) }
     if ($lines.Count -gt $lay.H) { $lines.RemoveRange($lay.H, $lines.Count - $lay.H) }
     return @($lines)

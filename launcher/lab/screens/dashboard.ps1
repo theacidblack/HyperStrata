@@ -191,6 +191,7 @@ function Screen-Dashboard($lay) {
 
     $si = Get-ServerInfoCached
     $runRef = Get-RunRef $si
+    $rs = Get-RunStatus
     $lv = $script:Live
     $rows = @(Get-DashRows $all $ready $runRef)
     $body = New-Object System.Collections.ArrayList
@@ -209,8 +210,9 @@ function Screen-Dashboard($lay) {
         # The run block is a status, not a log: the log has one home, the Logs
         # tab. It shows a phase and the numbers behind it.
         $rawLines = @($script:RunTail.Lines)
+        $rs = Get-RunStatus
         $runH = 0
-        if ($rawLines.Count -gt 0) { $runH = 4 + 2 }
+        if ($rs.Kind -ne "off") { $runH = 4 + 2 }
         $listRoom = [Math]::Max(2, $lay.Body - 2 - $runH)
         $first = Win-Start $script:DashSel $listRoom $all.Count
         $label = Win-Label $first $listRoom $all.Count
@@ -234,14 +236,16 @@ function Screen-Dashboard($lay) {
 
         if ($runH -gt 0) {
             $runTitle = "RUN"
-            if (-not $si.Running) { $runTitle = "LAST RUN" }
+            if ($rs.Kind -eq "off") { $runTitle = "LAST RUN" }
             Add-DashSection $left $runTitle
-            $rs = Get-LiveNow $rawLines
-            $pcol = Get-PhaseColor $rs.Phase
-            $line = (Field "phase" ((C $pcol (Srv-PhaseWord $rs)) + $(if ($rs.Rate) { "   " + (C $script:Text ($rs.Rate + " tok/s")) } else { "" })))
+            $now = Get-LiveNow $rawLines
+            $line = (Field "state" ((C $rs.Col $rs.Word) + $(if ("$($rs.Detail)") { "   " + (Mute $rs.Detail) } else { "" })))
             [void]$left.Add($line)
-            $pf = (Field "tokens" (C $script:Text $(if ($rs.N) { Srv-Tokens $rs } else { "-" })))
-            [void]$left.Add($pf)
+            $chunks = @()
+            if ("$($now.N)") { $chunks += (C $script:Text (Srv-Tokens $now)) }
+            if ("$($now.Rate)") { $chunks += (C $script:Text ($now.Rate + " tok/s")) }
+            if ($chunks.Count -eq 0) { $chunks += (Mute "-") }
+            [void]$left.Add((Field "now" ($chunks -join (Mute "   "))))
         }
 
         # ---- status ----
@@ -259,17 +263,19 @@ function Screen-Dashboard($lay) {
         Add-DashSection $rightCol "SERVER"
         if ($si.Running) {
             $name = Trunc-End "$($si.Model)" ([Math]::Max(6, $rw - 12))
-            [void]$rightCol.Add((Pad ((C $script:Ok "running") + (C $script:Text ("   " + $name)))))
+            [void]$rightCol.Add((Pad ((C $rs.Col $rs.Word) + (C $script:Text ("   " + $name)))))
             [void]$rightCol.Add((Pad (Mute ("http://127.0.0.1:" + $si.Port + "/v1"))))
         } else {
-            [void]$rightCol.Add((Pad (Mute "off")))
+            [void]$rightCol.Add((Pad (Mute "no model loaded")))
         }
 
-        if ($lv) {
+        if ($lv -and $null -ne (Val $lv "live.state" $null)) {
             Add-DashSection $rightCol "LIVE"
             $tok = Fmt (Val $lv "live.tok_s" $null) 1
             $sparkW = [Math]::Max(8, $rw - 18)
-            [void]$rightCol.Add((Pad ((Mute "tok/s ") + (C $script:Text (PadL $tok 5)) + "  " + (C $script:Accent (Spark $script:HistTok $sparkW)))))
+            $sp = ""
+            if ($script:HistTok.Count -ge 2) { $sp = "  " + (C $script:Accent (Spark $script:HistTok $sparkW)) }
+            [void]$rightCol.Add((Pad ((Mute "tok/s ") + (C $script:Text (PadL $tok 5)) + $sp)))
             $gu = Val $lv "hardware.gpu_util" $null
             $gf = 0.0; if ($null -ne $gu) { $gf = [double]$gu / 100.0 }
             $gTxt = "-"; if ($null -ne $gu) { $gTxt = (Fmt $gu 0) + "%" }
@@ -315,13 +321,15 @@ function Screen-Dashboard($lay) {
         Add-DashSection $body "SERVER"
         if ($si.Running) {
             $name = Trunc-End "$($si.Model)" ([Math]::Max(6, $lay.Inner - 22))
-            [void]$body.Add((Pad ((C $script:Ok "running") + (C $script:Text ("   " + $name + "   :" + $si.Port)))))
+            [void]$body.Add((Pad ((C $rs.Col $rs.Word) + (C $script:Text ("   " + $name + "   :" + $si.Port)))))
         } else {
-            [void]$body.Add((Pad (Mute "off")))
+            [void]$body.Add((Pad (Mute "no model loaded")))
         }
         if ($lv) {
             $tok = Fmt (Val $lv "live.tok_s" $null) 1
-            [void]$body.Add((Pad ((Mute "tok/s   ") + (C $script:Text (PadL $tok 5)) + "  " + (C $script:Accent (Spark $script:HistTok ([Math]::Max(6, $lay.Inner - 26)))))))
+            $sp = ""
+            if ($script:HistTok.Count -ge 2) { $sp = "  " + (C $script:Accent (Spark $script:HistTok ([Math]::Max(6, $lay.Inner - 26)))) }
+            [void]$body.Add((Pad ((Mute "tok/s   ") + (C $script:Text (PadL $tok 5)) + $sp)))
         }
         # The blank the section helper will add is counted here, so the window
         # matches the rows the list will paint.

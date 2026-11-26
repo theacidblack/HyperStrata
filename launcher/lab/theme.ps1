@@ -11,7 +11,7 @@
 $script:Bg      = "0;0;0"
 $script:Accent  = "226;171;90"
 $script:Accent2 = "150;158;166"
-$script:Ok      = "226;226;226"
+$script:Ok      = "124;191;124"
 $script:Warn    = "224;196;120"
 $script:Bad     = "214;120;110"
 $script:Text    = "226;226;226"
@@ -121,6 +121,35 @@ function Field([string]$label, [string]$value) {
 # The cells left for a Field value on a row of $inner cells.
 function Field-Room([int]$inner) {
     return [Math]::Max(8, $inner - $script:Gutter - $script:LabelW - 2)
+}
+
+# One log line as screen rows, coloured by kind. The Server tail and the Logs
+# page use the same rule, so one line never looks different in two places.
+function Get-LogLineCol([string]$line) {
+    if ("$line" -match '(?i)\bfatal\b|\berror\b|\bfailed\b|out of memory|cannot ') { return $script:Bad }
+    if ("$line" -match '^\s*\[WARN\]') { return $script:Warn }
+    if ("$line" -match '^\s*\[stage\]') { return $script:Accent }
+    if ("$line" -match '^\s*ready:') { return $script:Ok }
+    return $script:Log
+}
+
+# Break one log line into rows at word boundaries. A continuation starts at the
+# same cell, so a wrapped line reads as one line, not as two. A word longer than
+# the pane is cut, which is the only safe option for a path.
+function Split-LogText([string]$s, [int]$w) {
+    if ($w -lt 4) { $w = 4 }
+    $t = "$s".Replace("`t", "    ").TrimEnd()
+    if ($t.Length -le $w) { return @($t) }
+    $out = New-Object System.Collections.ArrayList
+    $rest = $t
+    while ($rest.Length -gt $w) {
+        $cut = $rest.LastIndexOf(" ", [Math]::Min($w, $rest.Length - 1))
+        if ($cut -lt 1) { $cut = $w }
+        [void]$out.Add($rest.Substring(0, $cut).TrimEnd())
+        $rest = $rest.Substring($cut).TrimStart()
+    }
+    [void]$out.Add($rest)
+    return @($out)
 }
 
 # A key hint line. Pairs that do not fit are dropped, so a narrow window shows

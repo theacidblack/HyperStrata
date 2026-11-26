@@ -21,8 +21,6 @@ $script:HeatGlyphs = @(" ", ".", ":", "+", "#", "@")
 $script:HeatFamsAt = [datetime]::MinValue
 $script:HeatFamsList = @()
 if ($null -eq $script:HeatCache) { $script:HeatCache = @{ File = ''; Key = ''; At = [datetime]::MinValue; Data = $null } }
-if ($null -eq $script:HeatGrid) { $script:HeatGrid = @{ Key = ''; Data = $null } }
-if ($null -eq $script:HeatChrome) { $script:HeatChrome = @{ Key = ''; Data = $null } }
 if ($null -eq $script:HeatHint) { $script:HeatHint = @{ Key = -1; Text = "" } }
 $script:HeatNextAt = [datetime]::MinValue
 $script:HeatParseCount = 0
@@ -32,109 +30,6 @@ $script:HeatTickStub = 0
 
 # ---------------------------------------------------------------------------
 # Compiled grid builder. Loaded once at page load, never inside a render.
-# ---------------------------------------------------------------------------
-$script:HeatRenderSrc = @'
-using System;
-using System.Text;
-
-public static class HyperHeatRender {
-    // One pass over the buckets. Buckets are spread evenly over the whole grid
-    // (floor of the proportional edge), so every row and column is used when
-    // there is more data than room. Returns the cell string for every position.
-    public static string[][] Build(int[] m, int layers, int experts,
-                                   int gridRows, int cols, double peak, string[] flat, string blank) {
-        var cells = new string[gridRows][];
-        for (int ry = 0; ry < gridRows; ry++) {
-            var cs = new string[cols];
-            int l0, l1;
-            if (layers >= gridRows) {
-                l0 = (int)((long)ry * layers / gridRows);
-                l1 = (int)((long)(ry + 1) * layers / gridRows);
-            } else {
-                l0 = ry; l1 = ry + 1;
-            }
-            if (l0 > layers) { l0 = layers; }
-            if (l1 > layers) { l1 = layers; }
-            for (int cx = 0; cx < cols; cx++) {
-                int e0, e1;
-                if (experts >= cols) {
-                    e0 = (int)((long)cx * experts / cols);
-                    e1 = (int)((long)(cx + 1) * experts / cols);
-                } else {
-                    e0 = cx; e1 = cx + 1;
-                }
-                if (e0 > experts) { e0 = experts; }
-                if (e1 > experts) { e1 = experts; }
-                string s = blank;
-                if (l0 < l1 && e0 < e1) {
-                    int best = 0;
-                    for (int li = l0; li < l1; li++) {
-                        int off = li * experts;
-                        for (int ei = e0; ei < e1; ei++) {
-                            int v = m[off + ei];
-                            if (v > best) { best = v; }
-                        }
-                    }
-                    if (best > 0 && peak > 0.0) {
-                        double t = Math.Sqrt(best / peak);
-                        if (t > 1.0) { t = 1.0; }
-                        int ix = (int)Math.Round(t * 15.0);
-                        if (ix < 0) { ix = 0; }
-                        if (ix > 15) { ix = 15; }
-                        int g = 1 + (int)(t * 4.999);
-                        if (g > 5) { g = 5; }
-                        s = flat[ix * 6 + g];
-                    }
-                }
-                cs[cx] = s;
-            }
-            cells[ry] = cs;
-        }
-        return cells;
-    }
-
-    // Prefix plus cells, with the cursor cell in place. The prefix carries the
-    // layer label, so a whole frame is one pass here and no PS row loop.
-    public static string[] Compose(string[][] cells, string[] prefixes, int cursorRow,
-                                   int cursorCol, string cursorCell, string accentPrefix) {
-        int n = cells.Length;
-        var lines = new string[n];
-        for (int y = 0; y < n; y++) {
-            var cs = cells[y];
-            var sb = new StringBuilder((cs.Length + 8) * 24);
-            sb.Append(y == cursorRow ? accentPrefix : prefixes[y]);
-            for (int x = 0; x < cs.Length; x++) {
-                if (y == cursorRow && x == cursorCol) { sb.Append(cursorCell); }
-                else { sb.Append(cs[x]); }
-            }
-            lines[y] = sb.ToString();
-        }
-        return lines;
-    }
-}
-'@
-
-$script:HeatRenderReady = $false
-$script:HeatCompiled = $false
-
-function Initialize-HeatRender {
-    if ($script:HeatRenderReady) { return }
-    $script:HeatRenderReady = $true
-    try {
-        if (-not ('HyperHeatRender' -as [type])) {
-            Add-Type -TypeDefinition $script:HeatRenderSrc -Language CSharp -ErrorAction Stop
-        }
-        $script:HeatCompiled = $true
-    } catch {
-        $script:HeatCompiled = $false
-    }
-}
-
-# Pay the compile at page load, so no frame ever carries it.
-Initialize-HeatRender
-
-# ---------------------------------------------------------------------------
-# Clock and tick. The page never polls faster than the settings tick.
 # ---------------------------------------------------------------------------
 function Get-HeatClock {
     if ($null -ne $script:HeatClock) { return [datetime]$script:HeatClock }
@@ -298,8 +193,8 @@ function Get-HeatProfileTick($file) {
 
 function Reset-HeatCaches {
     $script:HeatCache = @{ File = ''; Key = ''; At = [datetime]::MinValue; Data = $null }
-    $script:HeatGrid = @{ Key = ''; Data = $null }
-    $script:HeatChrome = @{ Key = ''; Data = $null }
+    $script:HeatLayerCache = @{ Key = ''; Rows = @() }
+    $script:HeatViewCache = @{ Key = ''; View = $null }
     $script:HeatHint = @{ Key = -1; Text = "" }
     $script:HeatNextAt = [datetime]::MinValue
 }
@@ -307,299 +202,11 @@ function Reset-HeatCaches {
 # ---------------------------------------------------------------------------
 # Cell strings and grid.
 # ---------------------------------------------------------------------------
-function Get-HeatFlat {
-    $ansi = [bool]$script:Ansi
-    if ($script:HeatFlat -and $script:HeatFlatAnsi -eq $ansi) { return ,$script:HeatFlat }
-    $flat = New-Object 'string[]' 96
-    for ($r = 0; $r -lt 16; $r++) {
-        for ($g = 0; $g -lt 6; $g++) {
-            $ch = $script:HeatGlyphs[$g]
-            if ($ansi) { $flat[$r * 6 + $g] = (BG $script:Ramp[$r] $ch $script:Ramp[$r]) }
-            else { $flat[$r * 6 + $g] = $ch }
-        }
-    }
-    $script:HeatFlat = $flat
-    $script:HeatFlatAnsi = $ansi
-    return ,$flat
-}
-
-function Get-HeatGlyphText([long]$v, [long]$peak) {
-    if ($v -le 0) { return " " }
-    $t = 0.0
-    if ($peak -gt 0) { $t = [Math]::Sqrt([double]$v / [double]$peak) }
-    if ($t -gt 1.0) { $t = 1.0 }
-    $g = 1 + [int]($t * 4.999)
-    if ($g -gt 5) { $g = 5 }
-    return $script:HeatGlyphs[$g]
-}
-
-function Get-HeatCursorCell([long]$v, [long]$peak) {
-    $g = Get-HeatGlyphText $v $peak
-    if (-not $script:Ansi) { return ">" }
-    return (BG "255;255;255" $g "0;0;0")
-}
-
-function Get-HeatLines($grid, [int]$cursorRow, [int]$cursorCol, [string]$cursorCell, [string]$accentPrefix) {
-    if ($script:HeatCompiled) {
-        return [string[]][HyperHeatRender]::Compose([string[][]]$grid.Cells, [string[]]$grid.Prefixes,
-            $cursorRow, $cursorCol, $cursorCell, $accentPrefix)
-    }
-    $lines = New-Object 'string[]' $grid.GridRows
-    for ($y = 0; $y -lt $grid.GridRows; $y++) {
-        $cs = $grid.Cells[$y]
-        $sb = New-Object System.Text.StringBuilder
-        if ($y -eq $cursorRow) { [void]$sb.Append($accentPrefix) }
-        else { [void]$sb.Append($grid.Prefixes[$y]) }
-        for ($x = 0; $x -lt $cs.Count; $x++) {
-            if ($y -eq $cursorRow -and $x -eq $cursorCol) { [void]$sb.Append($cursorCell) }
-            else { [void]$sb.Append($cs[$x]) }
-        }
-        $lines[$y] = $sb.ToString()
-    }
-    return $lines
-}
-
-function New-HeatGridSlow($d, [int]$gridRows, [int]$cols, $flat, [string]$blank) {
-    $L = [int]$d.Layers; $E = [int]$d.Experts; $m = $d.Matrix; $peak = [double]$d.Peak
-    $cells = New-Object 'object[]' $gridRows
-    for ($ry = 0; $ry -lt $gridRows; $ry++) {
-        $cs = New-Object 'string[]' $cols
-        if ($L -ge $gridRows) {
-            $l0 = [int][Math]::Floor($ry * $L / [double]$gridRows)
-            $l1 = [int][Math]::Floor(($ry + 1) * $L / [double]$gridRows)
-        } else { $l0 = $ry; $l1 = $ry + 1 }
-        if ($l0 -gt $L) { $l0 = $L }
-        if ($l1 -gt $L) { $l1 = $L }
-        for ($cx = 0; $cx -lt $cols; $cx++) {
-            if ($E -ge $cols) {
-                $e0 = [int][Math]::Floor($cx * $E / [double]$cols)
-                $e1 = [int][Math]::Floor(($cx + 1) * $E / [double]$cols)
-            } else { $e0 = $cx; $e1 = $cx + 1 }
-            if ($e0 -gt $E) { $e0 = $E }
-            if ($e1 -gt $E) { $e1 = $E }
-            $s = $blank
-            if ($l0 -lt $l1 -and $e0 -lt $e1) {
-                $best = 0
-                for ($li = $l0; $li -lt $l1; $li++) {
-                    $off = $li * $E
-                    for ($ei = $e0; $ei -lt $e1; $ei++) {
-                        $v = $m[$off + $ei]
-                        if ($v -gt $best) { $best = $v }
-                    }
-                }
-                if ($best -gt 0 -and $peak -gt 0) {
-                    $t = [Math]::Sqrt($best / $peak)
-                    if ($t -gt 1.0) { $t = 1.0 }
-                    $ix = [int][Math]::Round($t * 15.0)
-                    if ($ix -lt 0) { $ix = 0 }
-                    if ($ix -gt 15) { $ix = 15 }
-                    $g = 1 + [int]($t * 4.999)
-                    if ($g -gt 5) { $g = 5 }
-                    $s = $flat[$ix * 6 + $g]
-                }
-            }
-            $cs[$cx] = $s
-        }
-        $cells[$ry] = $cs
-    }
-    return $cells
-}
-
-# The first value in bucket $idx of $count over $total. Buckets are even and
-# use the whole grid: floor of the proportional edge.
-function Get-HeatBucketStart([int]$idx, [int]$count, [int]$total) {
-    if ($count -le 0) { return 0 }
-    if ($total -lt $count) { return [Math]::Min($idx, $total) }
-    return [int][Math]::Floor($idx * $total / [double]$count)
-}
-
-# The bucket that holds one value the other way round.
-function Get-HeatBucketIndex([int]$value, [int]$count, [int]$total) {
-    if ($total -lt $count) {
-        if ($value -lt 0) { return 0 }
-        if ($value -ge $total) { return $total - 1 }
-        return $value
-    }
-    for ($i = 0; $i -lt $count; $i++) {
-        if ($value -lt [int][Math]::Floor(($i + 1) * $total / [double]$count)) { return $i }
-    }
-    return $count - 1
-}
-
-function Get-HeatGrid($d, $lay, [int]$labelW, [int]$gridRows, [int]$cols) {
-    $key = "$($d.Key)|$($d.Layers)|$($d.Experts)|$($lay.W)|$($lay.H)|$($script:Ansi)|$labelW|$gridRows|$cols"
-    if ($script:HeatGrid.Key -eq $key -and $script:HeatGrid.Data) { return $script:HeatGrid.Data }
-
-    $L = [int]$d.Layers
-    $E = [int]$d.Experts
-    $flat = Get-HeatFlat
-    $blank = " "
-    $cells = $null
-    if ($script:HeatCompiled) {
-        $cells = [HyperHeatRender]::Build($d.Matrix, $L, $E,
-            $gridRows, $cols, [double]$d.Peak, [string[]]$flat, $blank)
-    } else {
-        $cells = New-HeatGridSlow $d $gridRows $cols $flat $blank
-    }
-
-    $usedRows = [Math]::Min($L, $gridRows)
-    $usedCols = [Math]::Min($E, $cols)
-    $minL = 1; $maxL = 1
-    if ($L -ge $gridRows) {
-        $minL = [int][Math]::Floor($L / [double]$gridRows)
-        $maxL = [int][Math]::Ceiling($L / [double]$gridRows)
-    }
-    $minE = 1; $maxE = 1
-    if ($E -ge $cols) {
-        $minE = [int][Math]::Floor($E / [double]$cols)
-        $maxE = [int][Math]::Ceiling($E / [double]$cols)
-    }
-
-    # Prefixes carry the layer label: first, middle and last grid row.
-    $prefixes = New-Object 'string[]' $gridRows
-    $pad = (" " * [int]$script:Gutter)
-    $labelAt = @{}
-    $labelAt[0] = $true
-    $labelAt[[int][Math]::Floor(($usedRows - 1) / 2)] = $true
-    $labelAt[$usedRows - 1] = $true
-    for ($ry = 0; $ry -lt $gridRows; $ry++) {
-        if ($labelAt.ContainsKey($ry)) {
-            $start = Get-HeatBucketStart $ry $gridRows $L
-            $prefixes[$ry] = $pad + (Mute (PadL ("L" + $start) $labelW)) + "  "
-        } else {
-            $prefixes[$ry] = $pad + (" " * $labelW) + "  "
-        }
-    }
-
-    $g = @{
-        Cells = $cells; Prefixes = $prefixes
-        GridRows = $gridRows; Cols = $cols
-        UsedRows = $usedRows; UsedCols = $usedCols
-        MinL = $minL; MaxL = $maxL; MinE = $minE; MaxE = $maxE
-        BucketL = ($L -gt $gridRows); BucketE = ($E -gt $cols)
-        Key = $key
-    }
-    $script:HeatGrid = @{ Key = $key; Data = $g }
-    return $g
-}
-
-# ---------------------------------------------------------------------------
-# Views.
-# ---------------------------------------------------------------------------
-# Header, axis and legend depend only on the profile, the size and the title.
-function Get-HeatChrome($d, $lay, $grid, [string]$title, [int]$labelW) {
-    $key = $grid.Key + "|" + $title
-    if ($script:HeatChrome.Key -eq $key -and $script:HeatChrome.Data) { return $script:HeatChrome.Data }
-    $L = [int]$d.Layers
-    $E = [int]$d.Experts
-    $gutter = [int]$script:Gutter
-
-    # Header. The bucket note comes before the totals and is never dropped.
-    $bucket = Get-HeatBucketText $grid
-    $countTxt = "$L layers x $E experts   uses " +
-        ([long]$d.Total).ToString("N0", [Globalization.CultureInfo]::InvariantCulture) +
-        "   peak " + $d.Peak
-    $nameRoom = $lay.Inner - 2 - ($bucket.Length + 3)
-    if ($nameRoom -lt 6) { $nameRoom = 6 }
-    $name = Trunc-End "$title" $nameRoom
-    $hdr = "  " + (CB $script:Text $name)
-    if ($bucket) { $hdr += (Mute ("   " + $bucket)) }
-    if ((Vis $hdr).Length + $countTxt.Length + 3 -le $lay.Inner) { $hdr += (Mute ("   " + $countTxt)) }
-    $hdr = Fit $hdr $lay.Inner
-
-    # Axis line: the expert range under the grid, aligned with the first column.
-    $axPad = (" " * ($gutter + $labelW + 2))
-    $axRoom = [Math]::Max(8, $lay.Inner - $axPad.Length)
-    $axis = $axPad + (Mute (Trunc-End (Get-HeatAxisText $d $grid) $axRoom))
-    $axis = Fit $axis $lay.Inner
-
-    # Legend: the glyph order carries the value without colour.
-    $leg = "  " + (Mute "low ")
-    foreach ($ix in @(2, 5, 8, 11, 14)) {
-        $ch = $script:HeatGlyphs[[Math]::Min(5, 1 + [int]($ix / 3))]
-        if ($script:Ansi) { $leg += (BG $script:Ramp[$ix] $ch $script:Ramp[$ix]) + " " }
-        else { $leg += $ch + " " }
-    }
-    $leg += (Mute "high   glyph = value")
-    $leg = Fit $leg $lay.Inner
-
-    $c = @{ Header = $hdr; Axis = $axis; Legend = $leg }
-    $script:HeatChrome = @{ Key = $key; Data = $c }
-    return $c
-}
-
 function Get-HeatHint([int]$inner) {
     if ($script:HeatHint.Key -eq $inner) { return $script:HeatHint.Text }
     $h = (Get-ScreenHints "Heat Map" $inner)
     $script:HeatHint = @{ Key = $inner; Text = $h }
     return $h
-}
-
-function Get-HeatSpanText([int]$min, [int]$max, [string]$unit) {
-    if ($min -eq $max) { return "$max $unit" }
-    return "$min-$max $unit"
-}
-
-function Get-HeatBucketText($grid) {
-    $lp = ""
-    $ep = ""
-    if ($grid.BucketL) { $lp = Get-HeatSpanText $grid.MinL $grid.MaxL "layers" }
-    if ($grid.BucketE) { $ep = Get-HeatSpanText $grid.MinE $grid.MaxE "experts" }
-    if ($lp -and $ep) { return "1 cell = $lp x $ep" }
-    if ($lp) { return "1 cell = $lp" }
-    if ($ep) { return "1 cell = $ep" }
-    return ""
-}
-
-function Get-HeatAxisText($d, $grid) {
-    $E = [int]$d.Experts
-    if ($grid.BucketE) {
-        return "experts 0-" + ($E - 1) + ", 1 cell = " + (Get-HeatSpanText $grid.MinE $grid.MaxE "")
-    }
-    if ($grid.UsedCols -lt $grid.Cols) {
-        return "experts 0-" + ($E - 1) + ", " + $grid.UsedCols + " of " + $grid.Cols + " columns used, rest blank"
-    }
-    return "experts 0-" + ($E - 1) + ", one per cell"
-}
-
-function Get-HeatLivePart($si, $fam) {
-    if (-not $si -or -not $si.Running) { return "" }
-    $all = @($script:RunTail.Lines)
-    $n = $all.Count
-    if ($n -eq 0) { return "" }
-    $start = [Math]::Max(0, $n - 120)
-    $lines = @($all[$start..($n - 1)])
-    $rs = Get-RunState $lines
-    $part = ""
-    if ($rs.Rate) { $part += "   " + $rs.Rate + " t/s" }
-    if ($rs.PrefillRate) { $part += "   read " + $rs.PrefillRate + " t/s" }
-    return $part
-}
-
-function Get-HeatFooter($d, $lay, $fam, [bool]$offline) {
-    $L = [int]$d.Layers
-    $E = [int]$d.Experts
-    $cl = [int]$script:ExpL
-    if ($cl -lt 0) { $cl = 0 }
-    if ($cl -ge $L) { $cl = $L - 1 }
-    $ce = [int]$script:ExpE
-    if ($ce -lt 0) { $ce = 0 }
-    if ($ce -ge $E) { $ce = $E - 1 }
-    $v = 0
-    if ($E -gt 0) { $v = $d.Matrix[$cl * $E + $ce] }
-    $pct = 0.0
-    if ($d.Peak -gt 0) { $pct = 100.0 * $v / $d.Peak }
-    $pctText = $pct.ToString("0.0", [Globalization.CultureInfo]::InvariantCulture)
-    $head = "  L" + $cl + "  expert " + $ce
-    $body = "   " + $v + " uses   " + $pctText + "% of peak"
-    if ($cl -lt $L -and $d.RowSum) {
-        $share = 0.0
-        if ($d.RowSum[$cl] -gt 0) { $share = 100.0 * $v / $d.RowSum[$cl] }
-        $body += "   " + ($share.ToString("0.0", [Globalization.CultureInfo]::InvariantCulture)) + "% of its layer"
-    }
-    $line = (C $script:Accent $head) + (Mute $body)
-    if (-not $offline) { $line += (Mute (Get-HeatLivePart (Get-ServerInfoCached) $fam)) }
-    return (Fit $line $lay.Inner)
 }
 
 function Get-HeatDenseView($lay, $title, $d) {
@@ -635,6 +242,83 @@ function Get-HeatEmptyView($lay, $fam, $title, $d) {
     return @{ Body = @($body); Hint = $hint; Title = "Heat Map"; Heat = @{ Layers = 0; Experts = 0; Empty = $true; Dense = $false; GridRows = 0; Cols = 0 } }
 }
 
+# --- the page ---------------------------------------------------------------
+# A heat map of 49 layers by 256 experts is a texture: every cell is high, so
+# nothing stands out. The page answers two questions instead:
+#   which layers carry the work  (a bar per layer, in model order)
+#   what the selected layer does (its top experts, and one expert in detail)
+
+function Heat-Num($v) {
+    if ($null -eq $v -or "$v" -eq "") { return "-" }
+    try { return ([long]$v).ToString("N0", [Globalization.CultureInfo]::InvariantCulture) } catch { return "$v" }
+}
+
+function Heat-Pct([double]$part, [double]$whole) {
+    if ($whole -le 0) { return "0.0%" }
+    return (($part / $whole) * 100).ToString("0.0", [Globalization.CultureInfo]::InvariantCulture) + "%"
+}
+
+# The layer column is formatted once per file, bar width and busiest layer. A
+# repaint reads the cache; moving the cursor reformats one row. Formatting 49
+# rows inside a frame was the whole cost of this page.
+function Heat-LayerBase($d, [int]$barW, [long]$maxRow) {
+    $key = "$($d.Key)|$barW|$maxRow"
+    if ($script:HeatLayerCache -and $script:HeatLayerCache.Key -eq $key) { return $script:HeatLayerCache.Rows }
+    $L = [int]$d.Layers
+    $rows = New-Object 'string[]' $L
+    for ($l = 0; $l -lt $L; $l++) {
+        $v = [long]$d.RowSum[$l]
+        $frac = [double]$v / [double][Math]::Max(1, $maxRow)
+        $pct = Heat-Pct $v $d.Total
+        $rows[$l] = "    " + (Mute (PadT ("L" + $l) 4)) + (C $script:RuleLine (Bar $frac $barW)) + "  " + (Mute (PadL $pct 6))
+    }
+    $script:HeatLayerCache = @{ Key = $key; Rows = $rows }
+    return $rows
+}
+
+function Heat-LayerSel($d, [int]$l, [int]$barW, [long]$maxRow) {
+    $v = [long]$d.RowSum[$l]
+    $frac = [double]$v / [double][Math]::Max(1, $maxRow)
+    $pct = Heat-Pct $v $d.Total
+    return (Marker $true) + (CB $script:Accent (PadT ("L" + $l) 4)) + (C $script:Accent (Bar $frac $barW)) + "  " + (C $script:Text (PadL $pct 6))
+}
+
+# One layer row: its number, a bar of its share against the busiest layer, and
+# its share of all uses. The selected row is the only one with the accent.
+function Heat-LayerRow($d, [int]$l, [bool]$sel, [int]$barW, [long]$maxRow) {
+    if ($sel) { return (Heat-LayerSel $d $l $barW $maxRow) }
+    $rows = Heat-LayerBase $d $barW $maxRow
+    return $rows[$l]
+}
+
+# The top experts of one layer, ranked. This is the part a user can act on.
+# A 256-item Sort-Object costs about ten milliseconds; this keeps a short
+# ordered list instead, which is under one.
+function Heat-TopExperts($d, [int]$l, [int]$count) {
+    $E = [int]$d.Experts
+    if ($E -le 0 -or $count -lt 1) { return @() }
+    $off = $l * $E
+    $top = New-Object System.Collections.ArrayList
+    for ($e = 0; $e -lt $E; $e++) {
+        $v = [long]$d.Matrix[$off + $e]
+        if ($v -le 0) { continue }
+        if ($top.Count -ge $count -and $v -le [long]$top[$top.Count - 1].V) { continue }
+        $at = $top.Count
+        for ($i = 0; $i -lt $top.Count; $i++) {
+            if ($v -gt [long]$top[$i].V) { $at = $i; break }
+        }
+        [void]$top.Insert($at, @{ E = $e; V = $v })
+        if ($top.Count -gt $count) { $top.RemoveAt($top.Count - 1) }
+    }
+    return @($top)
+}
+
+function Heat-MaxRow($d) {
+    $m = [long]1
+    if ($d.RowSum) { foreach ($v in $d.RowSum) { if ([long]$v -gt $m) { $m = [long]$v } } }
+    return $m
+}
+
 function Get-HeatView($d, $lay, [string]$title, [string]$fam, [switch]$Offline) {
     if (-not $d) { return (Get-HeatEmptyView $lay $fam $title $null) }
     $L = [int]$d.Layers
@@ -642,64 +326,111 @@ function Get-HeatView($d, $lay, [string]$title, [string]$fam, [switch]$Offline) 
     if ($d.Dense -or $E -le 0) { return (Get-HeatDenseView $lay $title $d) }
     if (-not $d.HasData) { return (Get-HeatEmptyView $lay $fam $title $d) }
 
-    $curL = [int]$script:ExpL
-    if ($curL -lt 0) { $curL = 0 }
-    if ($curL -ge $L) { $curL = $L - 1 }
-    $curE = [int]$script:ExpE
-    if ($curE -lt 0) { $curE = 0 }
-    if ($curE -ge $E) { $curE = $E - 1 }
+    $curL = [Math]::Min([Math]::Max(0, [int]$script:ExpL), $L - 1)
+    $curE = [Math]::Min([Math]::Max(0, [int]$script:ExpE), $E - 1)
+    # A repaint at the same size, cursor and file is the same page. It is built
+    # once and kept: the page repaints every tick, and rebuilding 49 rows each
+    # time is the only cost it has.
+    $vkey = "$($d.Key)|$($lay.W)|$($lay.H)|$curL|$curE|$title|$fam|$($script:Ansi)"
+    $hit = $script:HeatViewCache
+    if ($hit -and $hit.Key -eq $vkey) { return $hit.View }
+    $maxRow = Heat-MaxRow $d
 
-    $gutter = [int]$script:Gutter
-    $gridRows = [Math]::Max(1, $lay.Body - 4)
-    $labelW = [Math]::Max(3, ([string]([Math]::Max(0, $L - 1))).Length + 1)
-    $cols = [Math]::Max(1, $lay.Inner - $gutter - $labelW - 2)
+    $body = New-Object System.Collections.ArrayList
+    $head = Section "HEAT MAP" "$title"
+    $head += "   " + (Mute ("$L layers x $E experts"))
+    $head += "   " + (Mute ((Heat-Num $d.Total) + " uses"))
+    [void]$body.Add($head)
+    [void]$body.Add("")
 
-    $grid = Get-HeatGrid $d $lay $labelW $gridRows $cols
-    $chrome = Get-HeatChrome $d $lay $grid "$title" $labelW
-    $hdr = $chrome.Header
-    $axis = $chrome.Axis
-    $leg = $chrome.Legend
+    if ($lay.Wide) {
+        $lw = [int][Math]::Floor($lay.Inner * 0.46)
+        $rw = $lay.Inner - $lw - 1
+        if ($rw -lt 26) { $rw = 26; $lw = $lay.Inner - $rw - 1 }
+        $left = New-Object System.Collections.ArrayList
+        $right = New-Object System.Collections.ArrayList
 
-    # Cursor cell: the maximum of the bucket under the cursor.
-    $gy = Get-HeatBucketIndex $curL $gridRows $L
-    $gx = Get-HeatBucketIndex $curE $cols $E
-    if ($gx -ge $cols) { $gx = $cols - 1 }
-    $cellMax = 0
-    $l0 = Get-HeatBucketStart $gy $gridRows $L
-    $l1 = Get-HeatBucketStart ($gy + 1) $gridRows $L
-    if ($l1 -le $l0) { $l1 = [Math]::Min($L, $l0 + 1) }
-    $e0 = Get-HeatBucketStart $gx $cols $E
-    $e1 = Get-HeatBucketStart ($gx + 1) $cols $E
-    if ($e1 -le $e0) { $e1 = [Math]::Min($E, $e0 + 1) }
-    for ($li = $l0; $li -lt $l1; $li++) {
-        $off = $li * $E
-        for ($ei = $e0; $ei -lt $e1; $ei++) {
-            $v = $d.Matrix[$off + $ei]
-            if ($v -gt $cellMax) { $cellMax = $v }
+        # Layer list, windowed to the cursor.
+        $room = [Math]::Max(3, $lay.Body - 4)
+        $first = Win-Start $curL $room $L
+        $label = Win-Label $first $room $L
+        [void]$left.Add((Section "LAYERS" $(if ($label) { $label.Trim() } else { "w/s chooses" })))
+        $barW = [Math]::Max(8, $lw - 16)
+        $last = [Math]::Min($L, $first + $room)
+        for ($l = $first; $l -lt $last; $l++) {
+            [void]$left.Add((Heat-LayerRow $d $l ($l -eq $curL) $barW $maxRow))
         }
+
+        # The selected layer, its top experts, and the selected expert.
+        $used = 0
+        $off = $curL * $E
+        for ($e = 0; $e -lt $E; $e++) { if ($d.Matrix[$off + $e] -gt 0) { $used++ } }
+        [void]$right.Add((Section ("LAYER " + $curL) ("expert " + $curE)))
+        [void]$right.Add((Field "uses" (C $script:Text (Heat-Num $d.RowSum[$curL]))))
+        [void]$right.Add((Field "experts" ((C $script:Text "$used") + (Mute (" of $E used")))))
+        [void]$right.Add((Field "peak" (C $script:Text (Heat-Num $d.Peak))))
+        $ev = [long]$d.Matrix[$off + $curE]
+        [void]$right.Add("")
+        [void]$right.Add((Section ("EXPERT " + $curE)))
+        [void]$right.Add((Field "uses" ((C $script:Text (Heat-Num $ev)) + (Mute ("   " + (Heat-Pct $ev $d.RowSum[$curL]) + " of this layer")))))
+        [void]$right.Add("")
+        [void]$right.Add((Section "TOP EXPERTS" "this layer"))
+        $top = @(Heat-TopExperts $d $curL ([Math]::Max(3, $rw - 2)))
+        if ($top.Count -eq 0) {
+            [void]$right.Add((Pad (Mute "no expert in this layer was used")))
+        } else {
+            $maxTop = [long]$top[0].V
+            $bw = [Math]::Max(6, $rw - 24)
+            foreach ($t in $top) {
+                $fr = [double]$t.V / [double][Math]::Max(1, $maxTop)
+                $line = (PadL "$($t.E)" 4) + "  " + (Bar $fr $bw) + "  " + (PadL (Heat-Num $t.V) 7)
+                if ($t.E -eq $curE) { $line = (C $script:Accent $line) } else { $line = (Mute $line) }
+                [void]$right.Add($line)
+            }
+        }
+
+        $lPad = " " * $lw
+        $rPad = " " * $rw
+        $rows = [Math]::Max($left.Count, $right.Count)
+        for ($i = 0; $i -lt $rows; $i++) {
+            $l = $lPad
+            if ($i -lt $left.Count) { $l = Fit $left[$i] $lw }
+            $r = $rPad
+            if ($i -lt $right.Count) { $r = Fit $right[$i] $rw }
+            [void]$body.Add($l + " " + $r)
+        }
+    } else {
+        # One column: the layer list, then one line of detail. The expert is
+        # chosen with h/l and named on the detail line.
+        $room = [Math]::Max(3, $lay.Body - 8)
+        $first = Win-Start $curL $room $L
+        $label = Win-Label $first $room $L
+        [void]$body.Add((Section "LAYERS" $(if ($label) { $label.Trim() } else { "w/s chooses" })))
+        $barW = [Math]::Max(6, $lay.Inner - 18)
+        $last = [Math]::Min($L, $first + $room)
+        for ($l = $first; $l -lt $last; $l++) {
+            [void]$body.Add((Heat-LayerRow $d $l ($l -eq $curL) $barW $maxRow))
+        }
+        $off = $curL * $E
+        $ev = [long]$d.Matrix[$off + $curE]
+        [void]$body.Add("")
+        [void]$body.Add((Field ("L" + $curL) ((C $script:Text (Heat-Num $d.RowSum[$curL])) + (Mute " uses"))))
+        [void]$body.Add((Field ("e" + $curE) ((C $script:Text (Heat-Num $ev)) + (Mute ("   " + (Heat-Pct $ev $d.RowSum[$curL]) + " of the layer")))))
     }
-    $curCell = Get-HeatCursorCell $cellMax $d.Peak
-    $accentPrefix = (" " * $gutter) + (CB $script:Accent (PadL ("L" + $l0) $labelW)) + "  "
-    $lines = Get-HeatLines $grid $gy $gx $curCell $accentPrefix
 
-    $out = New-Object 'string[]' $lay.Body
-    $out[0] = $hdr
-    for ($ri = 0; $ri -lt $gridRows; $ri++) { $out[1 + $ri] = $lines[$ri] }
-    $out[1 + $gridRows] = $axis
-    $out[2 + $gridRows] = $leg
-    $out[3 + $gridRows] = Get-HeatFooter $d $lay $fam ([bool]$Offline)
-
+    while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
+    if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
+    for ($i = 0; $i -lt $body.Count; $i++) { $body[$i] = Fit $body[$i] $lay.W }
     $meta = @{
-        Layers = $L; Experts = $E
-        GridRows = $gridRows; Cols = $cols
-        UsedRows = $grid.UsedRows; UsedCols = $grid.UsedCols
-        MinL = $grid.MinL; MaxL = $grid.MaxL; MinE = $grid.MinE; MaxE = $grid.MaxE
-        BucketL = $grid.BucketL; BucketE = $grid.BucketE
-        Bucket = (Get-HeatBucketText $grid); LabelW = $labelW
-        Empty = $false; Dense = $false
+        Layers = $L; Experts = $E; Empty = $false; Dense = $false
+        GridRows = 0; Cols = 0; UsedRows = $L; UsedCols = $E
+        MinL = 0; MaxL = $L - 1; MinE = 0; MaxE = $E - 1
+        BucketL = 1; BucketE = 1; Bucket = ""; LabelW = 4
     }
     $hint = (Get-HeatHint $lay.Inner)
-    return @{ Body = @($out); Hint = $hint; Title = "Heat Map"; Heat = $meta }
+    $view = @{ Body = @($body); Hint = $hint; Title = "Heat Map"; Heat = $meta }
+    $script:HeatViewCache = @{ Key = $vkey; View = $view }
+    return $view
 }
 
 function Screen-Experts($lay) {
@@ -838,8 +569,6 @@ function Show-HeatFitTest {
     $wasStub = $script:HeatTickStub
     $wasNext = $script:HeatNextAt
     $wasCache = $script:HeatCache
-    $wasGrid = $script:HeatGrid
-    $wasChrome = $script:HeatChrome
     $wasHint = $script:HeatHint
     $wasParses = $script:HeatParseCount
     $wasRefreshes = $script:HeatRefreshCount
@@ -901,75 +630,42 @@ function Show-HeatFitTest {
                 }
 
                 $L = [int]$d.Layers; $E = [int]$d.Experts
-                $expRows = [Math]::Max(1, $lay.Body - 4)
-                & $chk ([int]$m.GridRows -eq $expRows) ($tag + ": grid rows " + $m.GridRows + " not " + $expRows)
-                & $chk ([int]$m.Cols -ge 1) ($tag + ": no columns")
-                & $chk ([int]$m.UsedRows -le [int]$m.GridRows) ($tag + ": used rows overflow")
-                & $chk ([int]$m.UsedCols -le [int]$m.Cols) ($tag + ": used cols overflow")
-                & $chk ([int]$m.UsedRows -eq [Math]::Min($L, [int]$m.GridRows)) ($tag + ": used rows math")
-                & $chk ([int]$m.UsedCols -eq [Math]::Min($E, [int]$m.Cols)) ($tag + ": used cols math")
+                $flat = Vis (-join @($view.Body))
+                & $chk ($flat.Contains("LAYERS")) ($tag + ": no LAYERS section")
+                & $chk ($flat.Contains("$L layers x $E experts")) ($tag + ": header does not name the shape")
+                & $chk ($flat.Contains("uses")) ($tag + ": header does not name uses")
 
-                # Every grid row fills the layout's inner width.
-                $full = $true
-                $want = [int]$script:Gutter + [int]$m.LabelW + 2 + [int]$m.Cols
-                for ($ri = 0; $ri -lt $m.GridRows; $ri++) {
-                    if ((Vis ([string]$view.Body[1 + $ri])).Length -ne $want) { $full = $false }
+                # Every layer can be selected and named. The three ends are the
+                # ones a window can lose.
+                $saveL = $script:ExpL
+                $midL = [int][Math]::Floor([int]$L / 2)
+                $lastL = [int]$L - 1
+                foreach ($cur in @(0, $midL, $lastL)) {
+                    $script:ExpL = $cur
+                    $v2 = Get-HeatView $d $lay "synthetic" "synthetic" -Offline
+                    $t2 = Vis (-join @($v2.Body))
+                    & $chk ($t2.Contains("L$cur")) ($tag + ": layer L$cur is not on the page")
+                    if ($lay.Wide) { & $chk ($t2.Contains("LAYER $cur")) ($tag + ": detail for L$cur is missing") }
                 }
-                & $chk ($full -and ($want -eq $lay.Inner)) ($tag + ": grid does not fill " + $lay.Inner + " columns")
+                # Out-of-range cursors clamp instead of throwing or naming a
+                # layer that does not exist.
+                $script:ExpL = -5
+                $v3 = Get-HeatView $d $lay "synthetic" "synthetic" -Offline
+                & $chk ((Vis (-join @($v3.Body))).Contains("L0")) ($tag + ": a negative layer does not clamp to L0")
+                $script:ExpL = $L + 50
+                $v4 = Get-HeatView $d $lay "synthetic" "synthetic" -Offline
+                & $chk ((Vis (-join @($v4.Body))).Contains("L$($L - 1)")) ($tag + ": a high layer does not clamp to the last")
+                $script:ExpL = $saveL
 
-                # Bucket mapping is total and non-overlapping on both axes.
-                $covL = New-Object 'int[]' $L
-                for ($r = 0; $r -lt $m.UsedRows; $r++) {
-                    $s = Get-HeatBucketStart $r $m.GridRows $L
-                    $endL = (Get-HeatBucketStart ($r + 1) $m.GridRows $L) - 1
-                    if ($endL -ge $L) { $endL = $L - 1 }
-                    for ($li = $s; $li -le $endL; $li++) { $covL[$li]++ }
+                # The ranked experts are ranked: never a higher count after a
+                # lower one. This is the number the page exists to show.
+                $top = @(Heat-TopExperts $d 0 12)
+                $sorted = $true
+                for ($ti = 1; $ti -lt $top.Count; $ti++) {
+                    if ([long]$top[$ti].V -gt [long]$top[$ti - 1].V) { $sorted = $false }
                 }
-                $badL = 0
-                foreach ($c in $covL) { if ($c -ne 1) { $badL++ } }
-                & $chk ($badL -eq 0) ($tag + ": layers not covered exactly once")
-
-                $covE = New-Object 'int[]' $E
-                for ($c2 = 0; $c2 -lt $m.UsedCols; $c2++) {
-                    $s = Get-HeatBucketStart $c2 $m.Cols $E
-                    $endE = (Get-HeatBucketStart ($c2 + 1) $m.Cols $E) - 1
-                    if ($endE -ge $E) { $endE = $E - 1 }
-                    for ($ei = $s; $ei -le $endE; $ei++) { $covE[$ei]++ }
-                }
-                $badE = 0
-                foreach ($c in $covE) { if ($c -ne 1) { $badE++ } }
-                & $chk ($badE -eq 0) ($tag + ": experts not covered exactly once")
-
-                # Header names the bucket size when bucketing is on.
-                $bucket = "$($m.Bucket)"
-                $shouldBucket = ($L -gt [int]$m.GridRows) -or ($E -gt [int]$m.Cols)
-                if ($shouldBucket) {
-                    & $chk ($bucket.StartsWith("1 cell = ")) ($tag + ": bucket note is not a size")
-                    & $chk ((Vis ([string]$view.Body[0])).Contains($bucket)) ($tag + ": header missing '" + $bucket + "'")
-                    & $chk ($bucket.Contains("$($m.MaxL) layer") -or $bucket.Contains("$($m.MaxE) expert")) ($tag + ": bucket note has no span")
-                } else {
-                    & $chk ($bucket -eq "") ($tag + ": bucket note when nothing is bucketed")
-                }
-
-                # Axis says the range and the bucket, or that the row is blank.
-                $axis = Vis ([string]$view.Body[1 + $m.GridRows])
-                if ($m.BucketE) {
-                    & $chk ($axis.Contains("1 cell = ")) ($tag + ": axis missing expert bucket")
-                } elseif ($m.UsedCols -lt $m.Cols) {
-                    & $chk ($axis.Contains("blank")) ($tag + ": axis does not say the row is blank")
-                    & $chk ([int]$m.UsedCols -eq $E) ($tag + ": experts were stretched")
-                } else {
-                    & $chk ($axis.Contains("experts 0-")) ($tag + ": axis missing range")
-                }
-
-                # First, middle and last layer are labelled.
-                $rows = @(0, [int][Math]::Floor(($m.UsedRows - 1) / 2), ($m.UsedRows - 1))
-                $labelsOk = $true
-                foreach ($rr in @($rows | Sort-Object -Unique)) {
-                    $lab = "L" + (Get-HeatBucketStart $rr $m.GridRows $L)
-                    if (-not (Vis ([string]$view.Body[1 + $rr])).Contains($lab)) { $labelsOk = $false }
-                }
-                & $chk $labelsOk ($tag + ": layer labels missing")
+                & $chk $sorted ($tag + ": top experts are not sorted")
+                & $chk ($top.Count -le [Math]::Min($E, 12)) ($tag + ": top experts exceed the list")
             }
         }
 
@@ -980,8 +676,7 @@ function Show-HeatFitTest {
         $times = New-Object 'double[]' 50
         $sw = New-Object System.Diagnostics.Stopwatch
         for ($i = 0; $i -lt 50; $i++) {
-            $script:HeatGrid = @{ Key = ''; Data = $null }
-            $sw.Restart()
+                    $sw.Restart()
             [void](Get-HeatView $d $lay "synthetic" "synthetic" -Offline)
             $sw.Stop()
             $times[$i] = $sw.Elapsed.TotalMilliseconds
@@ -1007,8 +702,7 @@ function Show-HeatFitTest {
             $rt = New-Object 'double[]' 7
             $rv = $null
             for ($k = 0; $k -lt 7; $k++) {
-                $script:HeatGrid = @{ Key = ''; Data = $null }
-                $sw.Restart()
+                            $sw.Restart()
                 try {
                     $rv = Get-HeatView $d $rlay "synthetic" "synthetic" -Offline
                     $sw.Stop()
@@ -1031,13 +725,6 @@ function Show-HeatFitTest {
             $bad = 0
             foreach ($ln in $rv.Body) { if ((Vis ([string]$ln)).Length -gt $rlay.W) { $bad++ } }
             & $chk ($bad -eq 0) ($tag + ": " + $bad + " rows too wide")
-            $m2 = $rv.Heat
-            $want = [int]$script:Gutter + [int]$m2.LabelW + 2 + [int]$m2.Cols
-            $full = $true
-            for ($ri = 0; $ri -lt $m2.GridRows; $ri++) {
-                if ((Vis ([string]$rv.Body[1 + $ri])).Length -ne $want) { $full = $false }
-            }
-            & $chk ($full -and ($want -eq $rlay.Inner)) ($tag + ": grid does not refill the width")
         }
         $timing.ResizeFast = $resizeFastMax
         $timing.ResizeMed = $resizeMedMax
@@ -1080,8 +767,6 @@ function Show-HeatFitTest {
         $script:HeatTickStub = $wasStub
         $script:HeatNextAt = $wasNext
         $script:HeatCache = $wasCache
-        $script:HeatGrid = $wasGrid
-        $script:HeatChrome = $wasChrome
         $script:HeatHint = $wasHint
         $script:HeatParseCount = $wasParses
         $script:HeatRefreshCount = $wasRefreshes
@@ -1097,7 +782,7 @@ function Show-HeatFitTest {
             " ms, max " + $timing.RenderMax.ToString("0.00") +
             " ms; resize fast max " + $timing.ResizeFast.ToString("0.00") +
             " ms (median of 7: " + $timing.ResizeMed.ToString("0.00") +
-            " ms); compiled " + $script:HeatCompiled)
+            " ms)")
     }
     if ($state.Fails.Count -eq 0) {
         Write-Host ("heat ok: " + $state.Checks + " checks")

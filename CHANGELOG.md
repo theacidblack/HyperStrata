@@ -1,5 +1,29 @@
 # HyperStrata 0.2.0
 
+## Unreleased
+
+- 2026-11-27: The Server page is the model's page. `Enter` on Launchers starts the model and
+  lands on Server, which shows one state word, the current request, the last request and the
+  run's own log at the same time. A launch no longer opens a second task screen, and the
+  server scan is reset at launch, so the page does not sit on a 15-second-old "nothing is
+  running".
+- 2026-11-27: One state model for the run: no model, starting, loading, ready, working,
+  stopping, failed. The tab bar, the Launchers line and the Server page read one function
+  (`Get-RunStatus`), so they cannot disagree. `A`/`D` move the tab bar on every page; `h`/`l`
+  move sideways where a page has that axis.
+- 2026-11-27: The Heat Map no longer draws 49 layers by 256 experts as a wall of one colour.
+  It lists every layer with a bar of its share, then the selected layer's top experts and one
+  expert's use. The page is cached per size and cursor.
+- 2026-11-27: Server numbers sit in fixed rows with a fixed label column and right-aligned
+  values, so a digit never shifts its neighbour. A cached prompt is named as cached, never
+  shown as a read rate. The page was rebuilt at 120x40 and 80x24 for loading, ready and
+  working states.
+- 2026-11-27: A confirm keeps a key bar that answers it (`y yes   n no   esc cancel`). The
+  narrow tab bar lists every tab instead of one name with arrows.
+- 2026-11-27: `-FuzzTest` sends seeded key workflows through the real handlers and checks
+  every frame: rows, cell width, title, hint and cursor range. 200 workflows and 2,000 keys
+  pass. The process actions are stubbed, so no server, build or dialog is started.
+
 Release 0.2.0, 2026-11-26. This is a major usability release. The install and first-run path was
 redone, the supported model list was narrowed, and the lab now turns a model folder into complete
 launchers.

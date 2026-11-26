@@ -63,22 +63,8 @@ function Get-LogsNote([int]$width) {
     return @(Wrap-Words $t $width)
 }
 
-# Break one log line into rows of exactly `w` cells. Logs are tabular, so a cut
-# is safer than a word wrap: the columns stay where the file put them.
-function Split-WidthRow([string]$s, [int]$w) {
-    if ($w -lt 4) { $w = 4 }
-    $t = "$s".Replace("`t", "    ").TrimEnd()
-    if ($t.Length -eq 0) { return @("") }
-    $out = New-Object System.Collections.ArrayList
-    $i = 0
-    while ($i -lt $t.Length) {
-        $n = [Math]::Min($w, $t.Length - $i)
-        [void]$out.Add($t.Substring($i, $n))
-        $i += $n
-    }
-    return @($out)
-}
-
+# Break one log line into rows at word boundaries; wide rows are never cut
+# mid-word. Kept for callers that still ask by width.
 function Get-LogRows($file, [int]$w) {
     # The preview, wrapped to the pane and coloured by line kind. Cached against
     # the file's stamp and the width, so a repaint costs nothing.
@@ -88,11 +74,8 @@ function Get-LogRows($file, [int]$w) {
     if ($script:LogRowsCache -and $script:LogRowsCache.Key -eq $key) { return $script:LogRowsCache.Rows }
     $rows = New-Object System.Collections.ArrayList
     foreach ($l in @(Get-LogPreview $file)) {
-        $col = $script:Log
-        if ("$l" -match '(?i)\bfatal\b|\berror\b|\bfailed\b|out of memory|cannot ') { $col = $script:Bad }
-        elseif ("$l" -match '^\s*\[WARN\]') { $col = $script:Warn }
-        elseif ("$l" -match '^\s*\[stage\]') { $col = $script:Accent }
-        foreach ($p in @(Split-WidthRow "$l" $w)) { [void]$rows.Add(@{ Text = "$p"; Col = $col }) }
+        $col = Get-LogLineCol "$l"
+        foreach ($p in @(Split-LogText "$l" $w)) { [void]$rows.Add(@{ Text = "$p"; Col = $col }) }
     }
     $script:LogRowsCache = @{ Key = $key; Rows = @($rows) }
     return @($rows)
@@ -190,8 +173,8 @@ function Handle-LogsKey($k) {
     if ($kn -eq "PageDown") { $script:LogRowsOff = [Math]::Max(0, $script:LogRowsOff - $room); return $true }
     if ($kn -eq "Home") { $script:LogRowsOff = 9999; return $true }
     if ($kn -eq "End") { $script:LogRowsOff = 0; return $true }
-    if ($kc -eq "A") { if ($script:LogSel -gt 0) { $script:LogSel--; $script:LogRowsOff = 0 }; return $true }
-    if ($kc -eq "D") { if ($script:LogSel -lt ($files.Count - 1)) { $script:LogSel++; $script:LogRowsOff = 0 }; return $true }
+    if ($kc -eq "H") { if ($script:LogSel -gt 0) { $script:LogSel--; $script:LogRowsOff = 0 }; return $true }
+    if ($kc -eq "L") { if ($script:LogSel -lt ($files.Count - 1)) { $script:LogSel++; $script:LogRowsOff = 0 }; return $true }
     if ($kn -eq "Enter") { $script:LogRowsOff = 0; return $true }
     if ($kc -eq "R") { $script:LogsAt = [datetime]::MinValue; $script:LogPreview = $null; $script:LogRowsCache = $null; Toast "logs reloaded"; return $true }
     if ($kc -eq "C") { Request-ClearLogs; return $true }

@@ -30,6 +30,7 @@ import collections
 import base64
 import hashlib
 import hmac
+import ipaddress
 import codecs
 import ctypes
 import json
@@ -48,13 +49,14 @@ import tempfile
 import threading
 import time
 import types
+import urllib.error
 import urllib.request
 import uuid
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator, Protocol
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -159,6 +161,32 @@ def pin_cpus(proc, cpus: list[int]) -> list[int]:
         return []
 
 
+def below_normal_priority(proc) -> bool:
+    """Windows: drop a started process to below normal so the model's threads win the CPU.  True when it was set, and
+    false when psutil is missing or the OS refused (then the process keeps its class)."""
+    pid = getattr(proc, "pid", None)
+    if not pid:
+        return False
+    try:
+        import psutil
+        p = psutil.Process(pid)
+        p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 10)
+        return True
+    except Exception:                                  # noqa: BLE001 - psutil missing or no permission: not set
+        return False
+
+
+def encoder_args_with_threads(args: list, threads: int) -> list:
+    """The encoder's arguments with --threads capped to the logical CPUs it is pinned to: a pinned count of 2 must run
+    2 threads, not 6.  An existing --threads value is replaced, and 0 (no count) adds nothing."""
+    out = list(args)
+    if "--threads" in out:
+        out[out.index("--threads") + 1] = str(threads)
+    elif threads > 0:
+        out += ["--threads", str(threads)]
+    return out
+
+
 def threads_argument(args: list) -> int:
     """The engine's --threads number, or 0 when the config does not give one."""
     try:
@@ -180,12 +208,53 @@ def engine_busy_cpus() -> set[int]:
         return set()
 
 
-def encoder_cpus(count: int) -> list[int]:
+def encoder_cpus(count: int, busy: set[int] | None = None) -> list[int]:
     """One logical processor from each physical core the model does not hold, the last cores first, so an encode never
-    takes a core the model computes on.  Empty when the model holds every core."""
-    busy = engine_busy_cpus()
+    takes a core the model computes on.  Empty when the model holds every core.  `busy` is the set the model holds;
+    the live process is read when it is None, and the run config's pin is passed when the engine has not reported one
+    yet (an elastic encoder can start before the engine's affinity is visible)."""
+    if busy is None:
+        busy = engine_busy_cpus()
     free = [c for c in physical_core_cpus() if not (set(c) & busy)]
     return no_smt(free, count, last=True)
+
+
+def pin_from_args(args: list) -> set[int]:
+    """The logical processors the run config pins the engine to, read from its own arguments.  Empty when it pins
+    nothing: an unpinned engine can run anywhere, and a caller must treat every core as shared."""
+    out: set[int] = set()
+    try:
+        argv = list(args)
+        if "--cpu-threads" in argv:
+            spec = str(argv[argv.index("--cpu-threads") + 1])
+            for part in spec.split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                if "-" in part:
+                    a, b = part.split("-", 1)
+                    out.update(range(int(a), int(b) + 1))
+                else:
+                    out.add(int(part))
+        elif "--cpu-cores" in argv:
+            spec = str(argv[argv.index("--cpu-cores") + 1])
+            cores = physical_core_cpus()
+            wanted: set[int] = set()
+            for part in spec.split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                if "-" in part:
+                    a, b = part.split("-", 1)
+                    wanted.update(range(int(a), int(b) + 1))
+                else:
+                    wanted.add(int(part))
+            for i, c in enumerate(cores):
+                if i in wanted and c:
+                    out.add(c[0])
+    except (ValueError, IndexError, TypeError):
+        return set()
+    return out
 
 
 def listen_problem(host: str, port: int, e: OSError) -> str:
@@ -339,6 +408,28 @@ def focused_recovery_prompt(tok, ids, generated):
 
 
 LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
+
+
+def loopback_host(host: str) -> bool:
+    """Whether a bind address is this PC only: 127.0.0.0/8, ::1, or a name that resolves only to those.  A name that
+    does not resolve is not taken as loopback: the safe answer is to require an API key."""
+    h = (host or "").strip()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if not h:
+        return False
+    try:
+        return ip_address_of(h).is_loopback
+    except ValueError:
+        pass
+    if h.lower() == "localhost" or h.lower().endswith(".localhost"):
+        return True
+    try:
+        addrs = resolve_host_addresses(h, None)
+    except OSError:
+        return False
+    return bool(addrs) and all(ip_address_of(a).is_loopback for a in addrs)
+
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often (#1619)
 KEEPALIVE_S = 10.0          # a held-back tool argument leaves the stream quiet: ping at least this often
 CTX_SLACK = 8               # `strata --serve` rejects prompt + max_new + 8 > context: keep the same margin here
@@ -373,6 +464,15 @@ def _timeout_env(name: str, default: float) -> float | None:
     except ValueError:
         v = default
     return None if v <= 0 else v
+
+
+def _int_env(name: str, default: int) -> int:
+    """A positive whole number from the environment, or `default` when it is unset or not one."""
+    try:
+        v = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return v if v > 0 else default
 
 
 # #1317 part 2: the quick watchdog for a FROZEN engine.  engine_silence_s (above) is generous on purpose: a slow PC reads a
@@ -2436,6 +2536,58 @@ def network_path(path: str) -> bool:
     return p.startswith("\\\\") or p.startswith("\\??\\")
 
 
+def ip_address_of(raw: str):
+    """The address an answer names, with an IPv4-mapped IPv6 one (::ffff:127.0.0.1) as the IPv4 address it is."""
+    ip = ipaddress.ip_address(raw.split("%", 1)[0])
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def resolve_host_addresses(host: str, port: int | None) -> list[str]:
+    """Every IP address a host resolves to (a name can answer with several, and the request may reach any of them)."""
+    return [info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+
+
+METADATA_ADDRESSES = ("169.254.169.254", "fd00:ec2::254")   # the cloud metadata services (AWS, GCP, Azure, OCI)
+
+
+def check_image_url(url: str) -> None:
+    """Refuse an image URL whose host is this PC, the local network or a cloud metadata service (SSRF).  The name is
+    resolved first and every answer is checked: an address that is not global (loopback, private, link-local,
+    multicast, reserved, unspecified) is refused, and so is a metadata address.  ValueError says which."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        raise ValueError(f"an image URL must start with http:// or https://, not {parts.scheme or 'that'}")
+    host = parts.hostname
+    if not host:
+        raise ValueError("the image URL has no host")
+    try:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        raise ValueError(f"the image URL's port is not a number: {url}") from None
+    try:
+        addrs = resolve_host_addresses(host, port)
+    except OSError as e:
+        raise ValueError(f"the image URL's host {host} could not be resolved ({e})") from None
+    for raw in addrs:
+        try:
+            ip = ip_address_of(raw)
+        except ValueError:
+            raise ValueError(f"the image URL's host {host} resolved to {raw}, which is not an address") from None
+        if (not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+                or ip.is_reserved or ip.is_unspecified or str(ip) in METADATA_ADDRESSES):
+            raise ValueError(f"the image URL points at {ip}, an address on this PC or a private network; "
+                             "use a public image address")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is not followed by urllib: Vision.download follows at most 3 itself, checking each address."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def vision_start_error(line: str, log=None) -> str:
     """The message when the image encoder answered something other than READY.  #1445: a card in the Exclusive_Process
     compute mode (or one another process holds) refuses the encoder's CUDA context with "busy or unavailable"; that
@@ -2493,23 +2645,28 @@ class Vision:
 
     @staticmethod
     def elastic_of(cfg: dict) -> bool:
-        """Whether the encoder starts with the first picture and stops after elastic_idle_s without one.  On the GPU
-        it is opt-in (the vision section's "elastic": true, with the config's "vram_elastic"), and while it runs the
-        engine's expert cache keeps elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down).  On the
-        CPU it is the default ("elastic": false keeps it running): Qwen3.6's encoder holds 1.08 GiB of RAM and starts
-        in 1 to 2 s."""
-        return cfg.get("elastic") is True or ("elastic" not in cfg and not cfg.get("gpu"))
+        """Whether the encoder starts with the first picture and stops after elastic_idle_s without one.  The encoder
+        always runs on the CPU, where this is the default ("elastic": false keeps it running): Qwen3.6's encoder holds
+        1.08 GiB of RAM and starts in 1 to 2 s."""
+        return cfg.get("elastic") is True or "elastic" not in cfg
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
-        absolute = lambda p: os.path.abspath(p) if os.path.dirname(str(p)) else p   # the encoder runs in its own dir (#480)  # noqa: E731
-        args = [absolute(cfg["exe"]), "--mmproj", absolute(cfg["mmproj"]), "--model", absolute(cfg["model"])]
         if cfg.get("gpu"):
-            args.append("--gpu")
+            # Owner rule: the image encoder runs on the CPU, in RAM, never on the GPU, on every model and every arch.
+            # An old config that still says "gpu": true is forced here, and the line says why it was ignored.
+            print('[hyper] images: the vision section\'s "gpu": true is ignored: the image encoder runs on the CPU, in '
+                  "RAM, never on the GPU", flush=True)
+            cfg = {k: v for k, v in cfg.items() if k != "gpu"}
+        absolute = lambda p: os.path.abspath(p) if os.path.dirname(str(p)) else p   # the encoder runs in its own dir (#480)  # noqa: E731
+        args = [absolute(cfg["exe"]), "--mmproj", absolute(cfg["mmproj"])]
+        if cfg.get("model"):                            # the text model is only loaded while the encoder still needs it
+            args += ["--model", absolute(cfg["model"])]
+        if cfg.get("no_model"):                         # the encoder build that needs no text model
+            args.append("--no-model")
         # Six threads on the CPU by default: the encoder runs on the last cores (see _start), and six is the count
-        # every covered model measured with.  A vision section's "threads" still wins.
-        self.threads = int(cfg.get("threads") or (0 if cfg.get("gpu") else 6))
-        if self.threads:
-            args += ["--threads", str(self.threads)]
+        # every covered model measured with.  A vision section's "threads" still wins, and _start caps it to the CPUs
+        # the process is actually pinned to.
+        self.threads = int(cfg.get("threads") or 6)
         if cfg.get("max_tokens"):
             args += ["--max-tokens", str(cfg["max_tokens"])]
         if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)
@@ -2521,8 +2678,9 @@ class Vision:
         self.stopped = True
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int]] = {}
-        self.on_cpu = not cfg.get("gpu")
+        self.on_cpu = True                             # owner rule: the encoder is CPU-only, on every model and arch
         self.cpus = None                               # the encoder's CPU list, once it runs (see _start)
+        self.model_cpus: set[int] = set()              # filled from the run config by start_model: the engine's pin
         self.elastic = self.elastic_of(cfg)
         self.elastic_mib = int(cfg.get("elastic_mib") or 2048)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
@@ -2531,17 +2689,23 @@ class Vision:
 
     def _start(self):
         args, log, env = self.spawn
+        # The last cores, one thread each, so an encode never takes the cores the model's own threads hold.  The CPU
+        # set is picked before the spawn, so --threads is capped to it: 2 free cores means 2 threads, not 6.
+        cores = getattr(self, "threads", 6) or 6
+        # The engine's live affinity first.  Elastic vision can start before that set is readable, so the run config's
+        # own pin is the second source; with neither, every core is treated as shared and the encoder runs below
+        # normal priority instead of claiming a core the model may compute on.
+        held = engine_busy_cpus() or set(getattr(self, "model_cpus", set()))
+        self.cpus = encoder_cpus(cores, held) if getattr(self, "on_cpu", True) else []
+        args = encoder_args_with_threads(args, min(cores, len(self.cpus)) if self.cpus else cores)
         # cwd is the encoder's directory: the ENC lines name the files relative to it (#480: no space in the line)
         self.proc = popen("the image encoder", args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1, env=env,
                           cwd=self.dir)
         contain(self.proc)
-        # The last cores, one thread each, so an encode never takes the cores the model's own threads hold.  Said
-        # once, plainly, because which CPUs a process got is otherwise invisible.
-        cores = getattr(self, "threads", 6) or 6
-        self.cpus = encoder_cpus(cores) if getattr(self, "on_cpu", True) else []
+        # Said once, plainly, because which CPUs a process got is otherwise invisible.
         got = pin_cpus(self.proc, self.cpus) if self.cpus else []
-        held = engine_busy_cpus()
+        held = engine_busy_cpus() or set(getattr(self, "model_cpus", set()))
         if got:
             self.cpus = got
             also = (f"; the model holds CPU {cpu_list_text(sorted(held))}, and these are not among them"
@@ -2549,8 +2713,13 @@ class Vision:
             print(f"[hyper] images: the image encoder runs on CPU {cpu_list_text(got)}: {len(got)} logical CPUs, one "
                   f"thread each (no SMT), the last cores the model does not use{also}", flush=True)
         elif getattr(self, "on_cpu", True):
-            print("[hyper] images: the image encoder is not pinned: the model holds every physical core, so Windows "
-                  "places its threads", flush=True)
+            # No core is free: the encoder is not pinned, so it runs below normal and the model's threads win.
+            self.cpus = []
+            lowered = below_normal_priority(self.proc)
+            print("[hyper] images: the image encoder is not pinned: the model holds every physical core, so it runs at "
+                  + ("below-normal priority and Windows places its threads" if lowered
+                     else "normal priority and Windows places its threads (the priority was not raised: psutil is "
+                          "missing or the OS refused)"), flush=True)
         try:
             line = self._readline(VISION_READY_S, "the vision encoder did not start")
         except RuntimeError as e:                       # silent for VISION_READY_S: it was ended, and it is not left half-started
@@ -2634,16 +2803,32 @@ class Vision:
     @staticmethod
     def download(url: str) -> bytes:
         """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
-        filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
+        filled the memory.  The URL's address, and that of each redirect (at most 3, followed here rather than by
+        urllib), is checked first: this PC, the local network and the cloud metadata services are refused (SSRF).
+        One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
         too_big = f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB"
-        try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
-                size = r.headers.get("Content-Length") or ""
-                if size.isdigit() and int(size) > IMAGE_URL_MAX:
-                    raise ValueError(too_big)
-                data = r.read(IMAGE_URL_MAX + 1)
-        except (OSError, HTTPException) as e:
-            raise ValueError(f"the image URL could not be read: {e}") from None
+        opener = urllib.request.build_opener(_NoRedirect)
+        current, redirects = url, 0
+        while True:
+            check_image_url(current)
+            try:
+                with opener.open(urllib.request.Request(current, headers={"User-Agent": "strata"}), timeout=60) as r:
+                    size = r.headers.get("Content-Length") or ""
+                    if size.isdigit() and int(size) > IMAGE_URL_MAX:
+                        raise ValueError(too_big)
+                    data = r.read(IMAGE_URL_MAX + 1)
+                break
+            except urllib.error.HTTPError as e:
+                location = e.headers.get("Location") if e.headers is not None else None
+                if e.code in (301, 302, 303, 307, 308) and location:
+                    redirects += 1
+                    if redirects > 3:
+                        raise ValueError("the image URL redirected more than 3 times") from None
+                    current = urljoin(current, location)
+                    continue
+                raise ValueError(f"the image URL could not be read: {e}") from None
+            except (OSError, HTTPException) as e:
+                raise ValueError(f"the image URL could not be read: {e}") from None
         if len(data) > IMAGE_URL_MAX:
             raise ValueError(too_big)
         return data
@@ -2916,18 +3101,14 @@ def engine_args(cfg: dict) -> list[str]:
     args = list(cfg["args"])
     # #1322: a config with a "vision" section but without --vision in its args (written by an older setup run, or edited by
     # hand) advertised images and then refused every picture ("this engine was started without --vision").  The section
-    # says images are wanted: start the engine with them, and keep the encoder's VRAM free as setup does for a GPU encoder
-    # (only when the config has no reserve of its own).  hyper has no such option: it reads a prompt's pictures
-    # whenever a request has them.
+    # says images are wanted: start the engine with them.  The encoder runs on the CPU, so it takes no VRAM and the
+    # engine's expert cache is never shrunk for it.  hyper has no such option: it reads a prompt's pictures whenever a
+    # request has them.
     poly = poly_engine(cfg)
     if isinstance(cfg.get("vision"), dict) and "--vision" not in args and not poly:
         args.append("--vision")
-        note = "added --vision"
-        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args:
-            args += ["--vram-reserve-mib", "700"]
-            note += " and --vram-reserve-mib 700"
-        print(f'[hyper] the config has a "vision" section but no --vision in its args: {note} (run setup again with '
-              "--vision to write them)", flush=True)
+        print('[hyper] the config has a "vision" section but no --vision in its args: added --vision (run setup again '
+              "with --vision to write them)", flush=True)
     if layer_split_of(cfg) and "--layer-split" not in args:
         args += ["--layer-split", layer_split_value(cfg)]
     # opt-in: an auto split runs on the first card alone when it holds every profiled expert and the KV
@@ -4077,7 +4258,8 @@ class Service:
         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
         cache first keeps the encoder's elastic_mib of VRAM free on top of the reserve, then the encoder starts (load and
         warm-up, a few seconds).  If the cache cannot shrink (an engine without --vram-elastic, the resident low-RAM mode)
-        the encoder starts anyway, as a non-elastic one would.  An encoder on the CPU takes no VRAM: it just starts."""
+        the encoder starts anyway, as a non-elastic one would.  The encoder always runs on the CPU now, so this only
+        starts it: no VRAM is reserved and the expert cache is never shrunk for it (an old GPU config stays safe here)."""
         v = self.vision
         if not getattr(v, "elastic", False) or v.alive():
             return
@@ -6045,6 +6227,7 @@ class BadBody(Exception):
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
+        timeout = 30                                        # P1-2: a stalled read or write ends after 30 s
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
@@ -6465,6 +6648,13 @@ def make_handler(svc: Service):
                 self._post()
             except BadBody as e:                              # #893: a malformed or oversized chunked body
                 self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
+            except TimeoutError:                              # P1-2: a body that stalled past Handler.timeout
+                self.close_connection = True
+                try:
+                    self._json(408, {"error": {"type": "invalid_request_error",
+                                               "message": "the request body was not sent in time (30 s)"}})
+                except OSError:
+                    pass
 
         def _post(self):
             if not self._authorized():
@@ -7217,6 +7407,34 @@ class Server(ThreadingHTTPServer):
     # first ones (measured on 4 x R9700, also with one request at a time); the requests wait in the server, not the kernel
     # (STRATA_HTTP_BACKLOG overrides it)
     request_queue_size = max(5, int(os.environ.get("STRATA_HTTP_BACKLOG") or 256))
+    # P1-2: a thread per connection with no cap could be exhausted by idle or very slow clients.  At most this many
+    # connections are served at once; one above it gets a 503 and the socket is closed (STRATA_HTTP_MAX_CONNECTIONS
+    # changes it).
+    max_connections = max(4, _int_env("STRATA_HTTP_MAX_CONNECTIONS", 64))
+
+    def __init__(self, *args, **kwargs):
+        self._conns = threading.BoundedSemaphore(self.max_connections)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._conns.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._conns.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conns.release()
 
     def handle_error(self, request, client_address):
         if not isinstance(sys.exc_info()[1], ConnectionError):   # a client that hangs up needs no stack trace
@@ -7804,21 +8022,19 @@ def start_model(cfg: dict, tok, lazy: bool = False):
         vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                     if k in ("exe", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
                 for k, v in cfg["vision"].items()}
-        if vcfg.get("elastic") is True and vcfg.get("gpu") and poly_engine(cfg):
-            # the turns around the encoder ask for a reserve of 0: the whole cache for the Strata project's engine,
-            # hyper's smallest reserve (256 MiB, under the one it started with)
-            print('[hyper] the vision section\'s "elastic" does not start a GPU encoder on demand with hyper: '
-                  "the encoder starts with the model (an encoder on the CPU starts with the first picture)", flush=True)
-            vcfg["elastic"] = False
-        elif vcfg.get("elastic") is True and vcfg.get("gpu") and cfg.get("vram_elastic") is not True:
-            print('[hyper] the vision section\'s "elastic" needs "vram_elastic": true (the expert cache gives the '
-                  "encoder its VRAM): the encoder starts with the model instead", flush=True)
-            vcfg["elastic"] = False
+        if vcfg.get("gpu"):
+            # Owner rule: the encoder runs on the CPU, in RAM, never on the GPU.  An old config is forced here, before
+            # the elastic decision below (on the CPU, elastic is the default).
+            print('[hyper] images: the vision section\'s "gpu": true is ignored: the image encoder runs on the CPU, in '
+                  "RAM, never on the GPU", flush=True)
+            vcfg["gpu"] = False
         print("the vision encoder starts with the first picture (elastic) ..." if Vision.elastic_of(vcfg) else
               "loading the vision encoder ..." if not lazy else
               "vision encoder unloaded; it starts with the model ...", flush=True)
         vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
                         env=vision_env(cfg, env), lazy=lazy)
+        # the engine's pin, as the run config states it: the encoder must never be given one of those cores
+        vision.model_cpus = pin_from_args(list(cfg.get("args") or []))
     print("model unloaded; the first request loads it ..." if lazy else
           "loading the model (the first start takes a minute or two) ...", flush=True)
     warn_budget_over_ram(engine_args(cfg) if "args" in cfg else [])      # #1080
@@ -8041,6 +8257,21 @@ def main() -> int:
         cfg_overrides["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
     cfg = run_config(a.config, cfg_overrides) if a.config else dict(cfg_overrides)
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
+    if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or             any(x == "--api-key" and i + 1 < len(sys.argv) and not sys.argv[i + 1].strip() or x.strip() == "--api-key="
+                for i, x in enumerate(sys.argv)):
+        # #213: an empty key would switch authentication off without a word
+        print("[hyper] an API key was given but it is empty: set a key, or leave --api-key / STRATA_API_KEY out",
+              file=sys.stderr)
+        return 2
+    try:
+        key = api_key_of(a.api_key or cfg.get("api_key", ""))
+    except ValueError as e:
+        print(f'[hyper] {e}: set a key, or leave --api-key / STRATA_API_KEY / "api_key" out', file=sys.stderr)
+        return 2
+    if not loopback_host(a.host) and not key:            # P0-1: reachable from other devices with no key
+        print(f"[hyper] refusing to listen on {a.host} without an API key; use 127.0.0.1, or set an API key",
+              file=sys.stderr, flush=True)
+        return 2
     try:                                                # before the minutes of loading: is the port free?
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
     except OSError as e:
@@ -8099,17 +8330,7 @@ def main() -> int:
               "Chat settings shared with other apps, can set its own)", flush=True)
     if svc.aliases:
         print(f"[hyper] model aliases: {', '.join(svc.aliases)}", flush=True)
-    if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or             any(x == "--api-key" and i + 1 < len(sys.argv) and not sys.argv[i + 1].strip() or x.strip() == "--api-key="
-                for i, x in enumerate(sys.argv)):
-        # #213: an empty key would switch authentication off without a word
-        print("[hyper] an API key was given but it is empty: set a key, or leave --api-key / STRATA_API_KEY out",
-              file=sys.stderr)
-        return 2
-    try:
-        svc.api_key = api_key_of(a.api_key or cfg.get("api_key", ""))
-    except ValueError as e:
-        print(f'[hyper] {e}: set a key, or leave --api-key / STRATA_API_KEY / "api_key" out', file=sys.stderr)
-        return 2
+    svc.api_key = key
     if not svc.api_key and "api_key" in cfg:             # #569: written, but empty: the server has none (a warning, not a stop)
         print("[hyper] the api_key in the config is empty: this server has no API key (anyone who can reach it can "
               "use it); set one, or leave api_key out", file=sys.stderr, flush=True)

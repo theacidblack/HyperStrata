@@ -126,7 +126,7 @@ class Elastic(unittest.TestCase):
                     "elastic_idle_s": 30}, lazy=False)          # elastic: nothing starts with the server
         self.assertTrue(v.elastic and v.elastic_mib == 3000 and v.elastic_idle_s == 30 and not v.alive())
         v = Vision({"exe": "e", "mmproj": "m", "model": "t", "gpu": True}, lazy=True)
-        self.assertFalse(v.elastic)
+        self.assertTrue(v.on_cpu and v.elastic)             # an old GPU config is forced to the CPU (elastic default)
         self.assertEqual((v.elastic_mib, v.elastic_idle_s), (2048, 120.0))
         v = Vision({"exe": "e", "mmproj": "m", "model": "t", "gpu": False}, lazy=False)
         self.assertTrue(v.elastic and v.on_cpu and not v.alive())   # on the CPU by default

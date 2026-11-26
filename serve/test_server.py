@@ -23,7 +23,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from serve.server import (CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
-                          PP_DONE_TAIL, Service, SessionRefused, model_settings,
+                          PP_DONE_TAIL, Service, SessionRefused, body_limit, check_image_url, loopback_host,
+                          make_handler, model_settings,
                           StrataEngine, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
                           prompt_tokens_seen,
                           request_stats, request_timings, serve, start_failure_hint)
@@ -926,6 +927,137 @@ class ConfigApiKey(unittest.TestCase):
         code, key, err = self.run_main({})
         self.assertEqual((code, key), (0, ""))
         self.assertNotIn("is empty", err)
+
+
+class BindWithoutKey(unittest.TestCase):
+    """P0-1: a bind beyond this PC without an API key is refused before anything listens."""
+
+    def run_main(self, cfg):
+        """-> (return code, what serve() was given (host, port, key) or None, stderr)."""
+        import serve.server as S
+        seen = {}
+
+        def fake_serve(svc, host=None, port=None):
+            seen["served"] = (host, port, svc.api_key)
+            raise _Reached
+
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ), \
+                mock.patch.object(S, "serve", fake_serve), mock.patch.object(sys, "stderr", new=err):
+            os.environ.pop("STRATA_API_KEY", None)
+            p = Path(d) / "cfg.json"
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            with mock.patch.object(sys, "argv", ["server.py", "--engine", "mock", "--port", "0",
+                                                 "--config", str(p)]):
+                try:
+                    code = S.main()
+                except _Reached:
+                    code = 0
+        return code, seen.get("served"), err.getvalue()
+
+    def test_a_reachable_bind_without_a_key_is_refused(self):
+        for host in ("0.0.0.0", "::", "192.168.1.10"):
+            with self.subTest(host=host):
+                code, served, err = self.run_main({"host": host})
+                self.assertEqual((code, served), (2, None))
+                self.assertIn(f"refusing to listen on {host} without an API key; use 127.0.0.1, or set an API key",
+                              err)
+
+    def test_loopback_without_a_key_starts(self):
+        code, served, err = self.run_main({})
+        self.assertEqual((code, served), (0, ("127.0.0.1", 0, "")))
+        self.assertNotIn("refusing to listen", err)
+
+    def test_a_reachable_bind_with_a_key_is_allowed(self):
+        code, served, err = self.run_main({"host": "0.0.0.0", "api_key": "k"})
+        self.assertEqual((code, served), (0, ("0.0.0.0", 0, "k")))
+        self.assertNotIn("refusing to listen", err)
+
+    def test_the_loopback_ranges(self):
+        for host in ("127.0.0.1", "127.0.0.2", "127.1.2.3", "::1", "[::1]", "localhost"):
+            with self.subTest(host=host):
+                self.assertTrue(loopback_host(host))
+        for host in ("0.0.0.0", "::", "10.0.0.1", "192.168.1.5", ""):
+            with self.subTest(host=host):
+                self.assertFalse(loopback_host(host))
+
+
+class ImageUrlAddress(unittest.TestCase):
+    """P1-1: an image URL may not point at this PC, the local network or a cloud metadata service."""
+
+    def check(self, url, addrs):
+        import serve.server as S
+        with mock.patch.object(S, "resolve_host_addresses", return_value=addrs):
+            check_image_url(url)
+
+    def test_a_public_host_passes(self):
+        self.check("http://images.example.com/a.png", ["93.184.216.34"])
+        self.check("https://images.example.com/a.png", ["2606:2800:220:1:248:1893:25c8:1946"])
+
+    def test_private_and_metadata_addresses_are_refused(self):
+        for addr in ("127.0.0.1", "10.1.2.3", "192.168.1.5", "169.254.169.254", "::1",
+                     "::ffff:127.0.0.1", "0.0.0.0", "224.0.0.1", "100.64.0.1"):
+            with self.subTest(addr=addr), self.assertRaises(ValueError):
+                self.check("http://images.example.com/a.png", [addr])
+
+    def test_a_redirect_to_loopback_is_refused(self):
+        import serve.server as S
+        calls = []
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                calls.append(req.full_url)
+                raise urllib.error.HTTPError(req.full_url, 302, "Found",
+                                             {"Location": "http://127.0.0.1/secret.png"}, None)
+
+        def resolve(host, port):
+            return ["127.0.0.1"] if host == "127.0.0.1" else ["93.184.216.34"]
+
+        with mock.patch.object(S, "resolve_host_addresses", side_effect=resolve), \
+                mock.patch.object(S.urllib.request, "build_opener", return_value=FakeOpener()):
+            with self.assertRaises(ValueError) as cm:
+                S.Vision.download("http://images.example.com/a.png")
+        self.assertEqual(calls, ["http://images.example.com/a.png"])
+        self.assertIn("127.0.0.1", str(cm.exception))
+
+    def test_a_public_image_is_read(self):
+        import serve.server as S
+
+        class Resp:
+            headers = {"Content-Length": "3"}
+
+            def read(self, n):
+                return b"img"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                return Resp()
+
+        with mock.patch.object(S, "resolve_host_addresses", return_value=["93.184.216.34"]), \
+                mock.patch.object(S.urllib.request, "build_opener", return_value=FakeOpener()):
+            self.assertEqual(S.Vision.download("http://images.example.com/a.png"), b"img")
+
+
+class RequestLimits(unittest.TestCase):
+    """P1-2: a stalled read ends, and the body cap is bounded."""
+
+    def test_the_handler_read_times_out(self):
+        self.assertEqual(make_handler(None).timeout, 30)
+
+    def test_the_body_cap_is_bounded(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("STRATA_MAX_BODY_MIB", None)
+            self.assertEqual(body_limit(), 256 << 20)
+            os.environ["STRATA_MAX_BODY_MIB"] = "8"
+            self.assertEqual(body_limit(), 8 << 20)
+            os.environ["STRATA_MAX_BODY_MIB"] = "no"
+            self.assertEqual(body_limit(), 256 << 20)
 
 
 class ApiKeyForms(unittest.TestCase):
@@ -2515,8 +2647,9 @@ class PeerDevice(unittest.TestCase):
 
     def test_a_vision_section_starts_the_engine_with_images_1322(self):
         args = ["--native", "x"]
+        # the encoder is CPU-only: a vision section never adds --vram-reserve-mib, even with an old "gpu": true
         got = engine_args({"args": list(args), "vision": {"exe": "v", "gpu": True}})
-        self.assertEqual(got, args + ["--vision", "--vram-reserve-mib", "700"])
+        self.assertEqual(got, args + ["--vision"])
         got = engine_args({"args": list(args), "vision": {"exe": "v", "gpu": False}})
         self.assertEqual(got, args + ["--vision"])
         mine = args + ["--vram-reserve-mib", "1500"]
@@ -5569,7 +5702,9 @@ class ImageSources(unittest.TestCase):
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
-            with mock.patch.object(server, "IMAGE_URL_MAX", 1000):
+            # P1-1 refuses this test's own 127.0.0.1 server as an image address: the cap is what this test measures
+            with mock.patch.object(server, "IMAGE_URL_MAX", 1000), \
+                    mock.patch.object(server, "check_image_url", lambda url: None):
                 for q in ("", "?length"):
                     with self.subTest(q=q):
                         self.assertEqual(server.Vision.load(base + "/small" + q), b"x" * 100)
@@ -5950,8 +6085,10 @@ class VisionArgs(unittest.TestCase):
     def test_min_tokens_is_passed_only_when_set(self):
         base = self.args_for({"max_tokens": 300})
         self.assertNotIn("--min-tokens", base)
-        self.assertEqual(self.args_for({"max_tokens": 1024, "min_tokens": 768})[-4:],
-                         ["--max-tokens", "1024", "--min-tokens", "768"])
+        got = self.args_for({"max_tokens": 1024, "min_tokens": 768})
+        at = got.index("--max-tokens")
+        self.assertEqual(got[at:at + 4], ["--max-tokens", "1024", "--min-tokens", "768"])
+        self.assertEqual(got[got.index("--threads") + 1], "6")
 
 
 class VisionCacheEviction(unittest.TestCase):
@@ -6389,3 +6526,74 @@ class PrepareCancelled(unittest.TestCase):
             ids, _, _ = svc.prepare(self.msgs(), None, {}, cancel=threading.Event())
             self.assertEqual(ids.count(ByteTokenizer().encode("<|image_pad|>", parse_special=True)[0]), 6)
             svc.embeddings.path.unlink(missing_ok=True)
+
+
+class VisionCpuPlacement(unittest.TestCase):
+    """Owner rule: the image encoder runs on the CPU, in RAM, never on the GPU, on every model and every arch."""
+
+    def test_gpu_true_is_forced_to_the_cpu(self):
+        import serve.server as server
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            v = server.Vision({"exe": "strata-vision", "mmproj": "m.gguf", "model": "x.gguf", "gpu": True},
+                              lazy=True)
+        try:
+            self.assertTrue(v.on_cpu)
+            self.assertNotIn("--gpu", v.spawn[0])
+            self.assertIn("never on the GPU", out.getvalue())
+        finally:
+            v.dir.rmdir()
+
+    def test_threads_are_capped_to_the_pinned_cpus(self):
+        import serve.server as server
+        base = ["strata-vision", "--mmproj", "m.gguf"]
+        self.assertEqual(server.encoder_args_with_threads(base, 2), base + ["--threads", "2"])
+        self.assertEqual(server.encoder_args_with_threads(["--threads", "6"], 2), ["--threads", "2"])
+        self.assertEqual(server.encoder_args_with_threads(["--threads", "6"], 6), ["--threads", "6"])
+
+    def test_start_pins_last_free_cores_and_caps_threads(self):
+        import serve.server as server
+        v = server.Vision.__new__(server.Vision)
+        v.spawn = (["strata-vision", "--mmproj", "m.gguf"], None, None)
+        v.threads, v.on_cpu, v.dir = 6, True, Path(tempfile.mkdtemp(prefix="strata-vision-test-"))
+        seen = {}
+
+        class Proc:
+            pid = 4321
+
+        def started(what, args, **kw):
+            seen["args"] = args
+            return Proc()
+
+        try:
+            v._readline = lambda timeout, what: "READY\n"
+            with mock.patch.object(server, "encoder_cpus", lambda n, busy=None: [10, 12]), \
+                    mock.patch.object(server, "pin_cpus", lambda proc, cpus: list(cpus)), \
+                    mock.patch.object(server, "popen", started), \
+                    mock.patch.object(server, "contain"):
+                v._start()
+            args = seen["args"]
+            self.assertEqual(args[args.index("--threads") + 1], "2")
+            self.assertEqual(v.cpus, [10, 12])
+        finally:
+            shutil.rmtree(v.dir, ignore_errors=True)
+
+    def test_no_free_core_runs_at_below_normal_priority(self):
+        import serve.server as server
+        v = server.Vision.__new__(server.Vision)
+        v.spawn = (["strata-vision", "--mmproj", "m.gguf"], None, None)
+        v.threads, v.on_cpu, v.dir = 6, True, Path(tempfile.mkdtemp(prefix="strata-vision-test-"))
+        class Proc:
+            pid = 4322
+        try:
+            v._readline = lambda timeout, what: "READY\n"
+            with mock.patch.object(server, "encoder_cpus", lambda n, busy=None: []), \
+                    mock.patch.object(server, "below_normal_priority", mock.Mock(return_value=True)) as low, \
+                    mock.patch.object(server, "popen", lambda *a, **k: Proc()), \
+                    mock.patch.object(server, "contain"), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                v._start()
+            low.assert_called_once()
+            self.assertEqual(v.cpus, [])
+            self.assertIn("below-normal priority", out.getvalue())
+        finally:
+            shutil.rmtree(v.dir, ignore_errors=True)

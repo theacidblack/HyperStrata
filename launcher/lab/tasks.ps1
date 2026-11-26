@@ -387,11 +387,18 @@ function Finish-Task([bool]$ok) {
         $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
         $script:ReadyAt = [datetime]::MinValue
     }
-    # A finished task owns no process tree any more, so the exit hook has
-    # nothing to kill. This is what keeps a served model alive when the lab
-    # closes: its task finished long before the quit key.
-    $global:LabTaskTreePid = 0
-    try { [LabClose.Con]::SetPid(0) } catch { }
+    $kind = ""
+    try { $kind = "$($t.Stages[$t.Index].Kind)" } catch { }
+    if ($ok -and $kind -eq "server") {
+        # The model is still loaded and this lab started that tree, so the tree
+        # id stays armed: quitting the lab or closing its window kills the tree
+        # and frees the card. Stop-Server is the other path to the same end.
+        try { [LabClose.Con]::SetPid([int]$global:LabTaskTreePid) } catch { }
+    } else {
+        # A finished task owns no process tree any more.
+        $global:LabTaskTreePid = 0
+        try { [LabClose.Con]::SetPid(0) } catch { }
+    }
     # A build that ends while the user is on another page must not move the
     # page under them. The result is the status line's own sentence.
     if ($t.Build) {
@@ -403,12 +410,26 @@ function Finish-Task([bool]$ok) {
     }
     # A run that ended owns no process tree. A server that passed its health
     # check is still live, so its wrapper stays recorded for Stop-Server.
-    $kind = ""
-    try { $kind = "$($t.Stages[$t.Index].Kind)" } catch { }
     if (-not $ok -or $kind -ne "server") {
         $script:RunProcId = $null
         $script:RunLauncherId = ""
     }
+}
+
+function Stop-RunTreeNow {
+    # The exit path kills the tree this lab started: the wrapper, the server and
+    # the engine under it. A ready server is still that tree, so a quit or a
+    # closed window unloads the model instead of leaving it holding the card.
+    # It is a no-op when this lab started nothing.
+    $id = 0
+    try { $id = [int]$global:LabTaskTreePid } catch { }
+    if ($id -gt 0) {
+        try { & taskkill /PID $id /T /F 2>$null | Out-Null } catch { }
+    }
+    $global:LabTaskTreePid = 0
+    try { [LabClose.Con]::SetPid(0) } catch { }
+    $script:RunProcId = $null
+    $script:RunLauncherId = ""
 }
 
 function Kill-Task {

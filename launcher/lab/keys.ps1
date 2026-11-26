@@ -364,7 +364,7 @@ function Get-HelpLines([string]$screen) {
     [void]$rows.Add(@("del", "remove the selected thing; always asks first"))
     [void]$rows.Add(@("tab / shift+tab", "next / previous tab; it loops"))
     [void]$rows.Add(@("? ", "this list"))
-    [void]$rows.Add(@("q", "quit the lab; asks first when a model runs"))
+    [void]$rows.Add(@("q", "quit the lab; stops the model it started"))
     [void]$rows.Add(@("editor: f", "switch between the field and flag panes"))
     $sec = Get-ScreenSection $screen
     if ($sec) {

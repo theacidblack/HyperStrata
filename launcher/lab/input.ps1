@@ -38,7 +38,10 @@ function Move-Sel([ref]$value, [int]$d, [int]$count) {
 function Request-Quit {
     $info = Get-ServerInfoCached
     $what = "leave the lab?"
-    if ($info.Running) { $what = "leave the lab? the server and its engine keep the card until you stop them" }
+    if ($info.Running) {
+        if ($script:RunProcId) { $what = "stop the model and leave the lab?" }
+        else { $what = "leave the lab? a server that was already running stays on" }
+    }
     $script:Confirm = @{ Text = $what; Kind = "quit" }
 }
 
@@ -349,7 +352,10 @@ function Handle-ConfirmKey($k) {
         $script:Confirm = $null
         switch ("$($c.Kind)") {
             "quit" {
-                if ($c.Port) { }
+                # Quitting unloads the model this lab started. A server that was
+                # already running before this lab opened has no tree id, so it is
+                # left alone.
+                Stop-RunTreeNow
                 $script:Quit = $true
             }
             "stop" {

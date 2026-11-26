@@ -431,6 +431,9 @@ function Screen-Server($lay) {
         if ($engineDead) { $head += "   " + (C $script:Bad "engine stopped") }
         else { $head += "   " + (C $script:Ok "running") }
         $head += "   " + (Mute ("$($si.Model)   :$($si.Port)"))
+        # A server this lab did not start has no tree id, so quitting will not
+        # stop it. Say so instead of letting it look like this lab's run.
+        if (-not $script:RunProcId) { $head += "   " + (Mute "before this lab") }
     } else {
         $head += "   " + (Mute "stopped")
     }

@@ -204,6 +204,10 @@ uses a separate build lane.
   handler now kills the run tree in about 117 ms, and `hyper_lab.bat` restores the console after
   any exit, including a hard kill. The lab also repairs a window left in the alternate screen
   before its first frame.
+- 2026-11-26: A loaded model outlived the lab even on a normal quit, so the next lab showed a run
+  nobody had started. A ready server is now still this lab's tree: quitting stops it (about 90 ms)
+  and asks `stop the model and leave the lab?`. A server that was already running before the lab
+  opened has no tree id, is left alone, and the Server page marks it `before this lab`.
 
 ### Docs
 

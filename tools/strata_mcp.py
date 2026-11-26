@@ -1159,7 +1159,7 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
                           "description": "where the model files go (default: the PolyStrata-data folder next to the "
                                          "PolyStrata folder). Only the current data folder, a folder inside the PolyStrata "
                                          "folder, or a new absolute path whose last folder is named PolyStrata... "
-                                         "(e.g. D:\\PolyStrata-data) outside system folders"},
+                                         "(for example a folder outside system folders)"},
              "confirm": {"type": "boolean", "description": "true = really start the install (after the user agreed "
                                                            "to the plan and the download size)"},
              "cancel": {"type": "boolean", "description": "true = stop the install in progress"}}},
@@ -1308,7 +1308,7 @@ class Tools:
             raise ToolError("data_dir: network (UNC) paths are not allowed; use a local drive")
         p = Path(os.path.expandvars(raw)).expanduser()
         if not p.is_absolute():
-            raise ToolError("data_dir must be an absolute path (e.g. D:\\PolyStrata-data or /mnt/big/PolyStrata-data)")
+            raise ToolError("data_dir must be an absolute path (for example a folder on a larger drive)")
         if ".." in p.parts:
             raise ToolError("data_dir must not contain '..'")
         n = norm(p)
@@ -1442,7 +1442,7 @@ class Tools:
         short = None
         if free is not None and free < need:
             short = (f"not enough free disk space for {model}: about {need:.0f} GB needed at {target}, "
-                     f"{free:.0f} GB free; free some space or choose data_dir on a bigger drive (e.g. D:\\PolyStrata-data)")
+                     f"{free:.0f} GB free; free some space or choose data_dir on a bigger drive")
         args = ["--yes", "--no-start", "--family", family, "--model", model, "--context", str(context),
                 "--vision", vision or "no"]
         if family in ("qwen", "coder"):

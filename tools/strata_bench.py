@@ -42,13 +42,30 @@ import sys
 import tempfile
 import threading
 import time
+import random
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ab_engine import PROMPTS, long_prompt          # noqa: E402  the same three short questions and word list
+# The short questions and the word-list prompt live here: tools/ab_engine.py was
+# retired, and this bench is the only caller they had.
+PROMPTS = (
+    "Write a Python function that merges two sorted lists into one sorted list, with a docstring and two tests.",
+    "Explain in two paragraphs how a refrigerator moves heat from inside to outside.",
+    "List ten practical tips for learning a new language as an adult, one sentence each.",
+)
+
+
+def long_prompt(words: int) -> str:
+    rng = random.Random(7)
+    vocab = ("river stone market lantern copper winter garden signal harbor needle orbit velvet canyon ember "
+             "ledger quartz meadow anchor violet thunder").split()
+    body = " ".join(rng.choice(vocab) for _ in range(words))
+    return f"Here is a list of words:\n{body}\n\nSummarize what kinds of words appear in the list, in five sentences."
+
+
 from agent_turns_bench import SYSTEM, TOOLS         # noqa: E402  the same agent system prompt and tool list
 import serve_load                                   # noqa: E402  the burst client for --clients
 
@@ -851,7 +868,7 @@ def render_readme(res: dict) -> str:
           f"({'started by the benchmark from the install configuration' if p['started_server'] else 'already running'}); model loading is not "
           f"timed. One warm-up chat and a 1K prompt are discarded first. Every prompt starts with a unique tag, so the conversation "
           f"cache cannot help the fresh-prompt tests.", "",
-          f"- short chat: the three questions of `tools/ab_engine.py`, up to {CHAT_MAX_TOKENS} new tokens, {p['runs']} runs",
+          f"- short chat: the three short questions built into this bench, up to {CHAT_MAX_TOKENS} new tokens, {p['runs']} runs",
           f"- 4K / 16K{' / 32K' if 'prompt' in res['results'] and '32K' in res['results']['prompts'] else ''} prompts: generated word lists sized by a calibration request, "
           f"{LONG_MAX_TOKENS} new tokens, {p['runs']} fresh prompts each",
           f"- agent session: system prompt and four tools, then {AGENT_TURNS} turns that each add about {AGENT_WORDS} words of a project file "

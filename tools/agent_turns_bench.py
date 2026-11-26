@@ -9,7 +9,7 @@ return them.  Every point right after a tool result is one turn the model contin
 tokens with the repository as of 0.1.41, consecutive turns sharing their prefix as in a real session.  Nothing
 personal and nothing downloaded: anyone with this checkout gets the same requests.
 
-Arms are given as ab_engine.py takes them (NAME:key=value,...; `exe` replaces the engine, `xargs` appends
+Arms are given as a list of NAME:key=value pairs (`exe` replaces the engine, `xargs` appends
 ';'-separated engine arguments, any other key goes to the engine's environment).  The rounds mirror the arm order
 (A B, B A, ...), each arm on a fresh server.  Sampling is the agent's (temperature 1, top-p 0.95, top-k 20, a fixed
 seed), 256 new tokens per turn.  The result is the server's own decode tok/s per turn and, per arm, the median of the
@@ -30,7 +30,30 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ab_engine import wait_ready  # noqa: E402
+
+
+def wait_ready(port: int, proc: subprocess.Popen, timeout: float = 1800) -> None:
+    """Wait for the server, then send one warm-up request. tools/ab_engine.py
+    was retired; this is the part of it this bench needs."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if proc.poll() is not None:
+            raise RuntimeError(f"server exited with {proc.returncode}")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=5) as r:
+                if r.status == 200:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/chat/completions",
+                        data=json.dumps({"messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 8,
+                                         "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}).encode(),
+                        headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(req, timeout=1800):
+                        pass
+                    return
+        except Exception:
+            pass
+        time.sleep(3)
+    raise TimeoutError("server not ready")
 
 SYSTEM = ("You are an autonomous coding agent working in the user's repository. You can read files, search the code, "
           "edit files and run commands with the tools below. Work step by step: read the code you need before changing "

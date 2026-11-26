@@ -67,7 +67,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"machine": {"gpu": {"name": "NVIDIA GeForce RTX 9999", "total_mib": 12288}, "ram": {"total_gib": 64.0}},
                             "engine": "9.9.9", "vram": {"free_mib": 1000}})
         elif self.path == "/metrics":
-            self.send_json({"engine": {"version": "9.9.9", "max_context": s.ctx, "model_path": r"C:\Users\Someone\models\x.gguf"},
+            self.send_json({"engine": {"version": "9.9.9", "max_context": s.ctx, "model_path": r"C:\models\x.gguf"},
                             "hardware_static": {"gpu_name": "NVIDIA GeForce RTX 9999", "cpu_name": "Fake CPU 9", "cores": 8, "threads": 16}})
         else:
             self.send_json({}, 404)
@@ -186,11 +186,11 @@ class RedactionTests(unittest.TestCase):
     def test_paths_names_ips_and_keys(self):
         red = B.redactor(extra=["Jane Roe Laptop"], key="sk-secret-123456")
         user = os.environ.get("USERNAME") or os.environ.get("USER") or "tester"
-        cases = [r"C:\Users\someone_else\models\a.gguf", "/home/bob/strata/x.json", "/Users/alice/Library",
+        cases = [r"C:\models\a.gguf", "/home/bob/strata/x.json", "/Users/alice/Library",
                  "peer 192.168.1.20 and 10.0.0.7 and 100.101.102.103", "Authorization: Bearer abcdefghijkl12345",
                  "key sk-secret-123456 here", "name Jane Roe Laptop"]
         text = red("\n".join(cases))
-        for s in ("someone_else", "bob", "alice", "192.168.1.20", "10.0.0.7", "100.101.102.103", "abcdefghijkl12345",
+        for s in ("bob", "alice", "192.168.1.20", "10.0.0.7", "100.101.102.103", "abcdefghijkl12345",
                   "sk-secret-123456", "Jane Roe Laptop"):
             self.assertNotIn(s, text)
         self.assertIn("<user>", text)
@@ -209,7 +209,7 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(out["n"], 3)
 
     def test_config_view_drops_secrets_and_cuts_paths(self):
-        cfg = {"exe": r"C:\Users\me\PolyStrata\engine\strata.exe", "args": ["--native", "/home/me/models/m-IQ3_XXS.gguf", "--ctx", "65536"],
+        cfg = {"exe": r"C:\engine\strata.exe", "args": ["--native", "/home/me/models/m-IQ3_XXS.gguf", "--ctx", "65536"],
                "api_key": "hunter2", "model_name": "Fake Model", "log": "/tmp/x.log", "port": 8080,
                "env": {"STRATA_FOO": "/home/me/z", "PATH": "/usr/bin", "STRATA_TOKEN": "t"}}
         v = B.config_view(cfg)

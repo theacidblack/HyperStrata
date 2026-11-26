@@ -2470,6 +2470,17 @@ function Get-BuildPlan($specs, $b) {
     }
 }
 
+function Test-BuildConfigured($plan) {
+    # True when the build folder was configured with exactly these settings, so a
+    # build compiles only what changed. The marker is written by the build batch
+    # after a configure succeeds; see Start-CmakeTask for why it exists.
+    if (-not $plan -or -not $plan.Dir) { return $false }
+    $marker = Join-Path $plan.Dir "strata-configure.txt"
+    if (-not (Test-Path -LiteralPath $marker)) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $plan.Dir "CMakeCache.txt"))) { return $false }
+    try { return (((Get-Content -LiteralPath $marker -Raw) -as [string]).Trim() -eq ((Join-Args @($plan.Configure)).Trim())) } catch { return $false }
+}
+
 function Get-BuildArgs($b) {
     # The old shape: the caller prints "cmake" itself, so the executable is not
     # part of the list. The plan keeps the full command for the task writer.

@@ -208,6 +208,17 @@ uses a separate build lane.
   nobody had started. A ready server is now still this lab's tree: quitting stops it (about 90 ms)
   and asks `stop the model and leave the lab?`. A server that was already running before the lab
   opened has no tree id, is left alone, and the Server page marks it `before this lab`.
+- 2026-11-26: A build with no settings change took minutes. Every configure rewrote
+  `ggml\src\ggml-version.h`, whose content never changes but whose stamp is new, and every CUDA
+  unit includes it: 29 units recompiled for nothing. The configure now runs only when its command
+  line changed, and `cmake --build` still regenerates by itself when a CMakeLists changes. A build
+  with no source change measured 4.7 s for the engine and 2 s for the picture encoder, against
+  277 s for the same work straight after a configure.
+- 2026-11-26: The Build page described its keys by their internals (`incremental, keeps objects`).
+  Each key now says what it does, and one line says what the next build will cost: seconds when
+  the settings are already configured, about five minutes when the CUDA units must recompile.
+- 2026-11-26: A finished task's clock kept counting, so a 4 min 37 s build read as 20 min on a
+  screen left open. The clock stops when the task ends and reads `4 min 37 s`.
 
 ### Docs
 

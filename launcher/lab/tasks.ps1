@@ -352,7 +352,7 @@ function Start-Task([string]$title, [object[]]$stages, [scriptblock]$post, [stri
         Title = $title; Stages = @($stages); Index = 0; Lines = @(); Started = (Get-Date)
         OutPos = 0; ErrPos = 0; OutFile = ""; ErrFile = ""; CodeFile = ""; Proc = $null
         Done = $false; Ok = $false; Cancelled = $false; Post = $post; PostDone = $false; KeepTail = $false
-        StageStart = (Get-Date); LastRead = (Get-Date); LastHealth = [datetime]::MinValue
+        StageStart = (Get-Date); LastRead = (Get-Date); LastHealth = [datetime]::MinValue; Ended = $null
         LogFile = $logFile
     }
     $script:TaskOff = 0
@@ -373,6 +373,7 @@ function Finish-Task([bool]$ok) {
     if (-not $t -or $t.Done) { return }
     Read-TaskOut
     $t.Done = $true
+    $t.Ended = Get-Date
     $t.Ok = $ok
     if (-not $ok -and $t.Proc -and -not $t.Proc.HasExited) {
         try { & taskkill /PID $t.Proc.Id /T /F 2>$null | Out-Null } catch { }
@@ -788,9 +789,29 @@ function Start-CmakeTask([string]$source, [string]$title) {
     # (Settings S) swaps only that argument.
     $conf = @($plan.Configure)
     if ($source -ne $Root -and $conf.Count -gt 2 -and $conf[1] -eq "-S") { $conf[2] = $source }
-    $lines += "echo [stage] configure engine"
-    $lines += (Join-Args $conf)
-    $lines += "if errorlevel 1 exit /b 1"
+    # Every configure rewrites ggml\src\ggml-version.h: its content is fixed but
+    # the stamp is new, and every CUDA unit includes it. So a configure turns a
+    # build with no change into a 29-unit CUDA rebuild, minutes on this PC. The
+    # configure therefore runs only when its command line differs from the last
+    # one that succeeded; cmake --build still regenerates by itself when a
+    # CMakeLists changes. The marker is written by the batch, after a success.
+    $confLine = (Join-Args $conf)
+    $marker = Join-Path $abs "strata-configure.txt"
+    $sameConf = $false
+    if ((Test-Path -LiteralPath (Join-Path $abs "CMakeCache.txt")) -and (Test-Path -LiteralPath $marker)) {
+        try { $sameConf = (((Get-Content -LiteralPath $marker -Raw) -as [string]).Trim() -eq $confLine.Trim()) } catch { $sameConf = $false }
+    }
+    if ($sameConf) {
+        $lines += "echo [stage] configure engine"
+        $lines += "echo   settings unchanged since the last configure, skipped"
+    } else {
+        $confTmp = Join-Path $env:TEMP ("hyper-lab-conf-" + $PID + ".txt")
+        Set-Content -LiteralPath $confTmp -Value $confLine -Encoding ASCII
+        $lines += "echo [stage] configure engine"
+        $lines += $confLine
+        $lines += "if errorlevel 1 exit /b 1"
+        $lines += ('copy /Y "' + $confTmp + '" "' + $marker + '" >nul')
+    }
     $lines += "echo [stage] build engine"
     $lines += (Join-Args $plan.Build)
     $lines += "if errorlevel 1 exit /b 1"

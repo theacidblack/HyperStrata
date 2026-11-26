@@ -131,7 +131,13 @@ function Screen-Build($lay) {
     [void]$body.Add((Section "ENGINE"))
     $cache = Join-Path $plan.Dir "CMakeCache.txt"
     $cfg = "new folder"
-    if (Test-Path $cache) { $cfg = "configured" }
+    if (Test-Path $cache) {
+        # "Configured" is only meaningful with these settings: a settings change
+        # recompiles every CUDA unit, and the cost line below says so.
+        if (Test-BuildConfigured $plan) { $cfg = "configured" }
+        elseif (Test-Path (Join-Path $plan.Dir "strata-configure.txt")) { $cfg = "configured, other settings" }
+        else { $cfg = "configured earlier" }
+    }
     [void]$body.Add((Field "dir" ((C $script:Warn $plan.DirName) + (Mute ("   " + $cfg)))))
     if (Test-Path $script:Engine) {
         $e = Get-Item $script:Engine
@@ -187,16 +193,22 @@ function Screen-Build($lay) {
     foreach ($n in @($plan.Notes)) { Add-BuildCmd $body "note" $n $lay.Inner }
 
     [void]$body.Add("")
-    [void]$body.Add((Pad ((KC "B") + (C $script:Text " build") + (Mute "   incremental, keeps objects") + "     " + (KC "O") + (C $script:Text " tuned build") + (Mute "   for this PC"))))
-    [void]$body.Add((Pad ((KC "N") + (C $script:Text " new engine") + (Mute "   delete the folder, full rebuild") + "     " + (KC "X") + (C $script:Text " delete build folder") + (Mute "   build files only"))))
+    [void]$body.Add((Pad ((KC "B") + (C $script:Text " build") + (Mute "   compile only what changed") + "     " + (KC "O") + (C $script:Text " tuned build") + (Mute "   tune, then build"))))
+    [void]$body.Add((Pad ((KC "N") + (C $script:Text " new engine") + (Mute "   wipe the folder, then build") + "     " + (KC "X") + (C $script:Text " remove folder") + (Mute "   wipe only"))))
     if (Test-Path $script:Engine) {
         [void]$body.Add((Pad ((KC "Enter") + (C $script:Text " go to Launchers") + (Mute "   pick a model and start it"))))
     } else {
         [void]$body.Add((Pad ((KC "Enter") + (C $script:Text " build now") + (Mute "   tuned for this PC"))))
     }
-    if (-not (Test-Path $cache)) {
-        [void]$body.Add((Pad (Mute "The first build fetches about 36 MB of llama.cpp once, then compiles CUDA. It can take minutes.")))
+    # Say what this build will cost, from the folder's own state: a configure
+    # rewrites a header every CUDA unit includes, so a settings change costs a
+    # full CUDA recompile while an unchanged build costs seconds.
+    $cost = "The first build fetches about 36 MB of llama.cpp once, then compiles every CUDA unit: minutes."
+    if (Test-Path $cache) {
+        if (Test-BuildConfigured $plan) { $cost = "These settings are already configured: a build with no source change takes seconds." }
+        else { $cost = "These settings are new: every CUDA unit recompiles, about five minutes on this PC." }
     }
+    [void]$body.Add((Pad (Mute $cost)))
 
     [void]$body.Add("")
     [void]$body.Add((Section "ONE-KEY PRESETS"))
@@ -393,8 +405,11 @@ function Request-TunedBuild {
         Start-CmakeTask $Root "Building a tuned engine"
     }.GetNewClosure()
     $have = Test-Path $script:Engine
-    $ask = "build an engine tuned for this PC now? the first build fetches 36 MB once and compiles CUDA; it is the slow step"
-    if ($have) { $ask = "build a new engine tuned for this PC now? it is the slow step" }
+    $ask = "build an engine tuned for this PC now? it fetches 36 MB once and compiles every CUDA unit: minutes"
+    if ($have) {
+        $ask = "build an engine tuned for this PC now? it recompiles every CUDA unit: about five minutes here"
+        if (Test-BuildConfigured $pp) { $ask = "build now? these settings are already configured, so only changed files compile" }
+    }
     $script:Confirm = @{ Text = $ask; Yes = $act }
 }
 

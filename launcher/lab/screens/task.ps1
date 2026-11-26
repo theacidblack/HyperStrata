@@ -47,21 +47,35 @@ function Get-TaskLine($line) {
     return (C $script:Log $s)
 }
 
+function Fmt-Duration($span) {
+    # A finished task keeps the time it took. A live clock on a done task read as
+    # a 20-minute build when the build had taken five.
+    if ($null -eq $span) { return "0.0 s" }
+    $s = $span.TotalSeconds
+    if ($s -lt 60) { return (([Math]::Round($s, 1)).ToString("0.0", [Globalization.CultureInfo]::InvariantCulture) + " s") }
+    $m = [int][Math]::Floor($s / 60)
+    $r = [int][Math]::Round($s - ($m * 60))
+    if ($r -ge 60) { $m++; $r -= 60 }
+    return ("$m min $r s")
+}
+
 function Screen-Task($lay) {
     $t = $script:Task
     $body = New-Object System.Collections.ArrayList
     if (-not $t) { [void]$body.Add("No task."); return @{ Body = @($body); Hint = ""; Title = "Task" } }
 
     $spin = "|/-\"
-    $idx = [int](((Get-Date) - $t.Started).TotalMilliseconds / 100) % 4
-    $elapsed = (Get-Date) - $t.Started
+    $span = (Get-Date) - $t.Started
+    if ($t.Done -and $t.Ended) { $span = $t.Ended - $t.Started }
+    $idx = [int]($span.TotalMilliseconds / 100) % 4
+    $elapsed = $span
     $status = "working"
     $col = $script:Accent
     if ($t.Cancelled) { $status = "cancelled"; $col = $script:Warn }
     elseif ($t.Done -and $t.Ok) { $status = "done"; $col = $script:Ok }
     elseif ($t.Done) { $status = "failed"; $col = $script:Bad }
 
-    [void]$body.Add("  " + (C $col ([string]$spin[$idx])) + "  " + (CB $script:Text $t.Title) + (Mute ("   " + [Math]::Round($elapsed.TotalSeconds, 1) + " s   " + $status)))
+    [void]$body.Add("  " + (C $col ([string]$spin[$idx])) + "  " + (CB $script:Text $t.Title) + (Mute ("   " + (Fmt-Duration $elapsed) + "   " + $status)))
     $what = ""
     if ($t.Title -match '(?i)build') { $what = "Compiling the engine for this PC. The first build is the slow one; you can leave this screen." }
     elseif ($t.Title -match '(?i)start|load|model') { $what = "Reading the model and preparing its tokenizer. Wait for the next stage." }

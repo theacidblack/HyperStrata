@@ -61,7 +61,7 @@ function Update-RunTail {
 function Get-PhaseColor($p) {
     if ($p -eq "done" -or $p -eq "ready") { return $script:Ok }
     if ($p -eq "error") { return $script:Bad }
-    if ($p -eq "thinking" -or $p -eq "answering") { return $script:Accent2 }
+    if ($p -eq "thinking" -or $p -eq "answering" -or $p -eq "tool") { return $script:Accent2 }
     if ($p -eq "prefill" -or $p -eq "loading") { return $script:Accent }
     return $script:Muted
 }
@@ -115,6 +115,14 @@ function Get-RunState($lines) {
             if (-not $phaseSet) { $st.Phase = "done"; $phaseSet = $true }
             continue
         }
+        if (-not $phaseSet -and $l -match 'writing a tool call:\s*([^:]+):\s*(\d+) of max (\d+) tokens,\s*([\d.]+) tok/s,\s*(\d+) s') {
+            $st.Phase = "tool"
+            $st.Tokens = "$($Matches[2])"
+            $st.Rate = "$($Matches[4])"
+            $phaseSet = $true
+            $rateSet = $true
+            continue
+        }
         if (-not $cacheSet -and $l -match 'done:\s*(\d+) tokens in ([\d.]+) s \(([\d.]+) tok/s\).*expert cache ([\d.]+)% hit, drafts accepted (\d+) of (\d+)') {
             $st.Drafts = "$($Matches[5])/$($Matches[6])"
             $st.Cache = "$($Matches[4])%"
@@ -127,14 +135,14 @@ function Get-RunState($lines) {
             if (-not $phaseSet) { $st.Phase = "done"; $phaseSet = $true }
             continue
         }
-        if (-not $rateSet -and $l -match '(thinking|answering):\s*(\d+) of .*?tokens,\s*([\d.]+) tok/s') {
-            $st.Rate = "$($Matches[3])"
+        if (-not $rateSet -and $l -match '(thinking|answering):\s*(\d+) of (?:budget \d+ \(max (\d+)\)|max (\d+)) tokens,\s*([\d.]+) tok/s,\s*(\d+) s') {
+            $st.Rate = "$($Matches[5])"
             $st.Tokens = "$($Matches[2])"
             $rateSet = $true
             if (-not $phaseSet) { $st.Phase = $Matches[1]; $phaseSet = $true }
             continue
         }
-        if (-not $prefSet -and $l -match 'reading the prompt:\s*([\d,]+) of ([\d,]+) tokens(?:,\s*([\d,.]+) tok/s)?') {
+        if (-not $prefSet -and $l -match 'reading the prompt:\s*([\d,]+) of ([\d,]+) tokens(?:,\s*([\d,.]+) tok/s,\s*(\d+) s so far|\s*(\d+) s so far)') {
             $st.Prefill = (($Matches[1] -replace ',', '') + " / " + ($Matches[2] -replace ',', ''))
             if ("$($Matches[3])") { $st.PrefillRate = ("$($Matches[3])" -replace ',', '') }
             $prefSet = $true
@@ -233,6 +241,11 @@ function Update-Live {
         $script:RunTail = @{ File = ""; Len = [long]0; Rest = ""; Lines = @() }
         $script:LiveFail = 0
         $script:LiveWaiting = $false
+        # A new run has a new log: the parsed answers must start from nothing.
+        $script:RunStateCache = $null
+        $script:LastRequestCache = $null
+        $script:LastSummaryCache = $null
+        $script:LiveNowCache = $null
     }
 
     # Finish or abandon the request in flight. The keyboard is never blocked

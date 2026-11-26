@@ -206,12 +206,11 @@ function Screen-Dashboard($lay) {
         $rightCol = New-Object System.Collections.ArrayList
 
         # ---- launchers ----
-        # The run tail is shown only when it has output. An empty RUN block was
-        # a second instruction on how to start a model, so it is not built.
+        # The run block is a status, not a log: the log has one home, the Logs
+        # tab. It shows a phase and the numbers behind it.
         $rawLines = @($script:RunTail.Lines)
-        $runLines = @(Select-LogTicks $rawLines)
         $runH = 0
-        if ($runLines.Count -gt 0) { $runH = 4 + [Math]::Min(3, $runLines.Count) }
+        if ($rawLines.Count -gt 0) { $runH = 4 + 2 }
         $listRoom = [Math]::Max(2, $lay.Body - 2 - $runH)
         $first = Win-Start $script:DashSel $listRoom $all.Count
         $label = Win-Label $first $listRoom $all.Count
@@ -237,22 +236,12 @@ function Screen-Dashboard($lay) {
             $runTitle = "RUN"
             if (-not $si.Running) { $runTitle = "LAST RUN" }
             Add-DashSection $left $runTitle
-            $rs = Get-RunState $rawLines
+            $rs = Get-LiveNow $rawLines
             $pcol = Get-PhaseColor $rs.Phase
-            $line = (Field "phase" ((C $pcol $rs.Phase) + $(if ($rs.Rate) { "   " + (C $script:Text ($rs.Rate + " tok/s")) } else { "" })))
+            $line = (Field "phase" ((C $pcol (Srv-PhaseWord $rs)) + $(if ($rs.Rate) { "   " + (C $script:Text ($rs.Rate + " tok/s")) } else { "" })))
             [void]$left.Add($line)
-            $pf = (Field "prefill" (C $script:Text $(if ($rs.Prefill) { $rs.Prefill } else { "-" })))
-            if ($rs.Tokens) { $pf += "   " + (Mute "out ") + (C $script:Text $rs.Tokens) }
-            if ($rs.Cache) { $pf += "   " + (Mute "cache ") + (C $script:Text $rs.Cache) }
+            $pf = (Field "tokens" (C $script:Text $(if ($rs.N) { Srv-Tokens $rs } else { "-" })))
             [void]$left.Add($pf)
-            $tw = $lw - 2 - $script:LogTagW
-            $show = [Math]::Min(3, $runLines.Count)
-            $start = [Math]::Max(0, $runLines.Count - $show)
-            for ($j = $start; $j -lt $runLines.Count; $j++) {
-                $t = (Convert-LogLine $runLines[$j]).Text
-                if ($t.Length -gt $tw) { $t = Trunc-End $t $tw }
-                [void]$left.Add((Pad ((LogPrefix) + (C $script:Log $t))))
-            }
         }
 
         # ---- status ----

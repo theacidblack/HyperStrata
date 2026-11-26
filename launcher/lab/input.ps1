@@ -468,8 +468,7 @@ function Handle-Key($k) {
             "editor"  { Handle-EditorKey $k; return }
             "preset"  { Handle-PresetKey $k; return }
             "picker"  { Handle-PickerKey $k; return }
-            "logview" { Handle-LogViewKey $k; return }
-            "setup"   { Handle-SetupKey $k; return }
+                "setup"   { Handle-SetupKey $k; return }
             "onboard" { Handle-OnboardKey $k; return }
             "context" { Handle-ContextKey $k; return }
         }

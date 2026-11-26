@@ -205,12 +205,12 @@ function Invoke-EventLoop {
                             [void](Invoke-LabTimed "Update-Live" { Update-Live })
                             [void](Invoke-LabTimed "Update-Task" { Update-Task })
                             [void](Invoke-LabTimed "Read-RunTap" { Read-RunTap })
-                            [void](Invoke-LabTimed "Read-RunTail" { Read-RunTail })
+                            [void](Invoke-LabTimed "Update-RunTail" { Update-RunTail })
                         } elseif (($now - $lastLive).TotalMilliseconds -ge 1000) {
                             [void](Invoke-LabTimed "Update-Live" { Update-Live })
                             [void](Invoke-LabTimed "Update-Task" { Update-Task })
                             [void](Invoke-LabTimed "Read-RunTap" { Read-RunTap })
-                            [void](Invoke-LabTimed "Read-RunTail" { Read-RunTail })
+                            [void](Invoke-LabTimed "Update-RunTail" { Update-RunTail })
                         }
                     }
                     $lastLive = Get-Date
@@ -286,13 +286,13 @@ function Get-HelpRows($lay) {
     [void]$rows.Add("")
     [void]$rows.Add((Section "PAGES"))
     $pages = @(
-        @("Launchers", "the model list, the live feed and the system panel"),
+        @("Launchers", "the model list, the run in progress and the system panel"),
         @("Models", "the catalog; pick a file, tune it, remove it"),
-        @("Server", "the run in progress, its rates and its log"),
+        @("Server", "what the model is doing now, and its rates"),
         @("Heat Map", "which experts the model used; cursor and detail"),
         @("Build", "the engine build for this PC"),
         @("Architecture", "the shape of the selected model file"),
-        @("Logs", "every run and build log, with a preview"),
+        @("Logs", "every run and build log, in one viewer"),
         @("Settings", "the engine, the model folders and the lab data")
     )
     foreach ($r in $pages) {
@@ -338,7 +338,6 @@ function Get-Screen($lay) {
         "editor"  { $view = Screen-Editor $lay }
         "preset"  { $view = Screen-Preset $lay }
         "picker"  { $view = Screen-Picker $lay }
-        "logview" { $view = Screen-LogView $lay }
         "setup"   { $view = Screen-Setup $lay }
         "onboard" { $view = Screen-Onboard $lay }
         "context" { $view = Screen-Context $lay }
@@ -483,11 +482,17 @@ function Show-KeyContractTest {
     Check "Build W/up scrolls up" ($script:BuildOff -eq 9)
     Handle-Key (New-ContractKey "DOWN"); $checked++
     Check "Build S/down scrolls down" ($script:BuildOff -eq 10)
-    $script:Tab = "Server"; $script:ServerOff = 5
+    # One log view. It scrolls, End follows the end, and Server Enter goes there.
+    $script:Tab = "Logs"; $script:LogRowsOff = 5; $script:LogRowsShown = 10
     Handle-Key (New-ContractKey "DOWN"); $checked++
-    Check "Server S/down scrolls down" ($script:ServerOff -eq 4)
+    Check "Logs S/down scrolls toward the end" ($script:LogRowsOff -eq 4)
     Handle-Key (New-ContractKey "UP"); $checked++
-    Check "Server W/up scrolls up" ($script:ServerOff -eq 5)
+    Check "Logs W/up scrolls back" ($script:LogRowsOff -eq 5)
+    Handle-Key (New-ContractKey "END"); $checked++
+    Check "Logs End follows the end" ($script:LogRowsOff -eq 0)
+    $script:Tab = "Server"
+    Handle-Key (New-ContractKey "ENTER"); $checked++
+    Check "Server Enter opens the one log view" ($script:Tab -eq "Logs")
 
     # 3. Editor: A/D move pane focus exactly as Left/Right do.
     $script:Mode = "editor"; $script:Tab = "Models"; $script:EditIndex = 0; $script:EdFocus = "fields"

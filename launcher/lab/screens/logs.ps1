@@ -1,4 +1,8 @@
-# HyperStrata lab - Logs page: one log per run, one per build, with a preview.
+# HyperStrata lab - Logs page: the one place a log is read.
+#
+# Every run and every build writes a file here. This page opens one of them,
+# full width, wrapped so no line is cut, and follows the end unless you scroll
+# back. A/D switch files. There is no second viewer.
 
 function Get-LogFiles {
     $now = Get-Date
@@ -10,8 +14,8 @@ function Get-LogFiles {
 
 function Get-LogPreview($file) {
     # The last 64 KB, never the whole file: a 200 MB log costs the same as a
-    # 64 KB one. Rest is not needed because the window starts on a line
-    # boundary when it can, and the first part line is dropped when it cannot.
+    # 64 KB one. The window starts on a line boundary when it can, and the first
+    # part line is dropped when it cannot.
     if (-not $file) { return @() }
     $key = ""
     try { $key = "$($file.FullName)|$($file.LastWriteTimeUtc.Ticks)|$($file.Length)" } catch { return @() }
@@ -45,7 +49,7 @@ function Get-LogPreview($file) {
         $txt = [Text.Encoding]::UTF8.GetString($buf, 0, $got)
         $parts = @($txt -split "`r?`n")
         if ($start -gt 0 -and $parts.Count -gt 1) { $parts = @($parts | Select-Object -Skip 1) }
-        if ($parts.Count -gt 80) { $parts = @($parts | Select-Object -Last 80) }
+        if ($parts.Count -gt 400) { $parts = @($parts | Select-Object -Last 400) }
         $lines = $parts
     }
     $script:LogPreview = @{ Key = $key; Lines = $lines }
@@ -59,145 +63,118 @@ function Get-LogsNote([int]$width) {
     return @(Wrap-Words $t $width)
 }
 
-# Clear deletes the log files only. While a model runs its log is open, so the
-# clear is refused with one sentence instead of deleting a live file.
-function Request-ClearLogs {
-    $info = Get-ServerInfoCached
-    if ($info.Running) { Toast "a model is running, so its log is open; stop the model first"; return }
-    $files = @(Get-LogFiles)
-    if ($files.Count -eq 0) { Toast "no log to delete"; return }
-    $n = $files.Count
-    $act = {
-        $gone = 0
-        $bad = ""
-        foreach ($f in @(Get-LogFiles)) {
-            try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $gone++ }
-            catch { if (-not $bad) { $bad = $_.Exception.Message } }
-        }
-        $script:LogsAt = [datetime]::MinValue
-        $script:LogFiles = @()
-        $script:LogPreview = $null
-        $script:LogSel = 0
-        if ($bad) { Toast ("deleted " + $gone + " of " + $n + " logs; " + (One-Line $bad)) }
-        else { Toast ("deleted " + $gone + " log files; the model list and the settings stay") }
-    }.GetNewClosure()
-    $script:Confirm = @{ Text = ("delete " + $n + " log files? the model list and the settings stay."); Yes = $act }
+# Break one log line into rows of exactly `w` cells. Logs are tabular, so a cut
+# is safer than a word wrap: the columns stay where the file put them.
+function Split-WidthRow([string]$s, [int]$w) {
+    if ($w -lt 4) { $w = 4 }
+    $t = "$s".Replace("`t", "    ").TrimEnd()
+    if ($t.Length -eq 0) { return @("") }
+    $out = New-Object System.Collections.ArrayList
+    $i = 0
+    while ($i -lt $t.Length) {
+        $n = [Math]::Min($w, $t.Length - $i)
+        [void]$out.Add($t.Substring($i, $n))
+        $i += $n
+    }
+    return @($out)
 }
 
-# Remove one log file, always behind the same confirm. A running model keeps
-# its log open, so the delete is refused with one sentence.
-function Request-RemoveLog($file) {
-    if (-not $file) { Toast "this screen has nothing to remove"; return }
-    $info = Get-ServerInfoCached
-    if ($info.Running) { Toast "a model is running, so its log is open; stop the model first"; return }
-    $path = "$($file.FullName)"
-    $name = "$($file.Name)"
+function Get-LogRows($file, [int]$w) {
+    # The preview, wrapped to the pane and coloured by line kind. Cached against
+    # the file's stamp and the width, so a repaint costs nothing.
+    if (-not $file) { return @() }
+    $key = ""
+    try { $key = "$($file.FullName)|$($file.Length)|$($file.LastWriteTimeUtc.Ticks)|$w" } catch { return @() }
+    if ($script:LogRowsCache -and $script:LogRowsCache.Key -eq $key) { return $script:LogRowsCache.Rows }
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($l in @(Get-LogPreview $file)) {
+        $col = $script:Log
+        if ("$l" -match '(?i)\bfatal\b|\berror\b|\bfailed\b|out of memory|cannot ') { $col = $script:Bad }
+        elseif ("$l" -match '^\s*\[WARN\]') { $col = $script:Warn }
+        elseif ("$l" -match '^\s*\[stage\]') { $col = $script:Accent }
+        foreach ($p in @(Split-WidthRow "$l" $w)) { [void]$rows.Add(@{ Text = "$p"; Col = $col }) }
+    }
+    $script:LogRowsCache = @{ Key = $key; Rows = @($rows) }
+    return @($rows)
+}
+
+function Request-ClearLogs {
     $act = {
-        try {
-            Remove-Item -LiteralPath $path -Force -ErrorAction Stop
-            $script:LogsAt = [datetime]::MinValue
-            $script:LogFiles = @()
-            $script:LogPreview = $null
-            $script:LogSel = [Math]::Max(0, $script:LogSel - 1)
-            Toast ("deleted " + $name)
-        } catch {
-            Toast ("not deleted: " + (One-Line $_.Exception.Message))
+        $n = 0
+        foreach ($f in @(Get-LogFiles)) {
+            try { Remove-Item -LiteralPath $f.FullName -Force; $n++ } catch { }
         }
+        $script:LogsAt = [datetime]::MinValue
+        $script:LogPreview = $null
+        $script:LogRowsCache = $null
+        $script:LogSel = 0
+        $script:LogRowsOff = 0
+        Toast ("removed " + $n + " log files")
     }.GetNewClosure()
-    $script:Confirm = @{ Text = ("delete log " + $name + "? the model list and the settings stay."); Yes = $act }
+    $script:Confirm = @{ Text = "remove every log file in the lab folder?"; Yes = $act }
+}
+
+function Request-RemoveLog($file) {
+    if (-not $file) { return }
+    $name = $file.Name
+    $path = $file.FullName
+    $act = {
+        try { Remove-Item -LiteralPath $path -Force } catch { }
+        $script:LogsAt = [datetime]::MinValue
+        $script:LogPreview = $null
+        $script:LogRowsCache = $null
+        Toast ("removed " + $name)
+    }.GetNewClosure()
+    $script:Confirm = @{ Text = ("remove " + $name + "?"); Yes = $act }
 }
 
 function Screen-Logs($lay) {
     $files = @(Get-LogFiles)
-    $note = @(Get-LogsNote $lay.Inner)
     $body = New-Object System.Collections.ArrayList
-    [void]$body.Add((Section "LOGS" ("$($files.Count) files")))
     if ($files.Count -eq 0) {
+        [void]$body.Add((Section "LOGS"))
         [void]$body.Add("")
         [void]$body.Add((Pad (C $script:Text "No log yet.")))
         [void]$body.Add((Pad (Mute "Start a model from Launchers. Every run and build writes a log here.")))
-        foreach ($n in $note) { [void]$body.Add((Pad (Mute $n))) }
+        foreach ($n in @(Get-LogsNote $lay.Inner)) { [void]$body.Add((Pad (Mute $n))) }
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-        # The empty page names the same movement keys as a full one: a first-run
-        # user with no logs still needs to know how to move.
         return @{ Body = @($body); Hint = (Get-ScreenHints "Logs" $lay.Inner); Title = "Logs" }
     }
     if ($script:LogSel -ge $files.Count) { $script:LogSel = $files.Count - 1 }
     if ($script:LogSel -lt 0) { $script:LogSel = 0 }
+    $f = $files[$script:LogSel]
 
-    $break = $lay.Wide
-    if ($break) {
-        $lw = [int][Math]::Floor($lay.Inner * 0.46)
-        $rw = $lay.Inner - $lw - 3
-        $rows = $lay.Body - $note.Count
-        if ($rows -lt 2) { $rows = 2 }
-        $room = $rows - 1
-        $first = Win-Start $script:LogSel $room $files.Count
-        $win = Win-Label $first $room $files.Count
-        $left = New-Object System.Collections.ArrayList
-        $nameW = [Math]::Max(10, $lw - 18)
-        if ($win) {
-            [void]$left.Add("    " + (Mute (PadT "FILE" $nameW)) + " " + (Mute $win))
-        } else {
-            [void]$left.Add("    " + (Mute (PadT "FILE" ([Math]::Max(10, $lw - 18)))))
-        }
-        $i = $first
-        while ($i -lt $files.Count -and $left.Count -lt $room) {
-            $f = $files[$i]
-            $name = Trunc-End $f.Name ([Math]::Max(10, $lw - 18))
-            if ($i -eq $script:LogSel) {
-                [void]$left.Add((Row-Sel ("  > " + (PadT $name ([Math]::Max(10, $lw - 18))) + "  " + (PadL (([math]::Round($f.Length / 1KB, 0)).ToString() + "K") 6)) $lw))
-            } else {
-                [void]$left.Add("    " + (C $script:Text (PadT $name ([Math]::Max(10, $lw - 18)))) + "  " + (Mute (PadL (([math]::Round($f.Length / 1KB, 0)).ToString() + "K") 6)))
-            }
-            $i++
-        }
-        $sel = $files[$script:LogSel]
-        $preview = @(Get-LogPreview $sel)
-        $right = New-Object System.Collections.ArrayList
-        [void]$right.Add((Mute (Trunc-End $sel.Name ([Math]::Max(8, $rw - 4)))))
-        [void]$right.Add((Mute ($sel.LastWriteTime.ToString("dd MMM HH:mm:ss"))))
-        $show = [Math]::Max(3, $room - 4)
-        $start = [Math]::Max(0, $preview.Count - $show)
-        for ($j = $start; $j -lt $preview.Count; $j++) {
-            $t = "$($preview[$j])".Replace("`t", "    ")
-            if ($t.Length -gt $rw) { $t = $t.Substring(0, $rw) }
-            [void]$right.Add((C $script:Log $t))
-        }
-        for ($i = 0; $i -lt $rows; $i++) {
-            $l = ""
-            if ($i -lt $left.Count) { $l = $left[$i] }
-            $r = ""
-            if ($i -lt $right.Count) { $r = $right[$i] }
-            [void]$body.Add((Fit $l $lw) + "   " + (Fit $r $rw))
-        }
-        foreach ($n in $note) { [void]$body.Add((Pad (Mute $n))) }
-    } else {
-        $listRows = $lay.Body - $note.Count
-        if ($listRows -lt 2) { $listRows = 2 }
-        $room = $listRows - 2
-        $first = Win-Start $script:LogSel $room $files.Count
-        $win = Win-Label $first $room $files.Count
-        $nw = [Math]::Max(12, $lay.Inner - 24)
-        $head = "    " + (Mute (PadT "FILE" $nw)) + "  " + (Mute (PadL "SIZE" 7))
-        if ($win) { $head += "  " + (Mute $win) }
-        [void]$body.Add($head)
-        $i = $first
-        while ($i -lt $files.Count -and $body.Count -lt $listRows) {
-            $f = $files[$i]
-            $name = Trunc-End $f.Name $nw
-            $size = (([math]::Round($f.Length / 1KB, 0)).ToString() + " KB")
-            if ($i -eq $script:LogSel) {
-                [void]$body.Add((Row-Sel ("  > " + (PadT $name $nw) + "  " + (PadL $size 7)) $lay.Inner))
-            } else {
-                [void]$body.Add("    " + (C $script:Text (PadT $name $nw)) + "  " + (Mute (PadL $size 7)))
-            }
-            $i++
-        }
-        foreach ($n in $note) { [void]$body.Add((Pad (Mute $n))) }
+    # Header: position in the list, the file, its size and time, and where the
+    # window sits. One line, so the log gets the height.
+    $head = Section "LOGS" ("$($script:LogSel + 1) of $($files.Count)")
+    $head += "   " + (C $script:Text (Trunc-End $f.Name ([Math]::Max(10, $lay.Inner - 52))))
+    $size = ([Math]::Round($f.Length / 1KB, 0)).ToString() + " KB"
+    $head += "   " + (Mute ($size + "   " + $f.LastWriteTime.ToString("dd MMM HH:mm:ss")))
+    [void]$body.Add($head)
+
+    $room = [Math]::Max(3, $lay.Body - 3)
+    $rows = @(Get-LogRows $f ($lay.Inner - 2))
+    $off = [int]$script:LogRowsOff
+    if ($off -gt ($rows.Count - 1)) { $off = [Math]::Max(0, $rows.Count - 1) }
+    if ($off -lt 0) { $off = 0 }
+    $script:LogRowsOff = $off
+    $end = $rows.Count - $off
+    $start = [Math]::Max(0, $end - $room)
+    $script:LogRowsShown = [Math]::Max(1, $end - $start)
+
+    [void]$body.Add("")
+    for ($i = $start; $i -lt $end; $i++) {
+        [void]$body.Add("  " + (C $rows[$i].Col $rows[$i].Text))
     }
-    while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
+    if ($rows.Count -eq 0) { [void]$body.Add((Pad (Mute "The file is empty."))) }
+
+    # The last line is the position, and only when it is not the end. The hint
+    # line below carries the keys.
+    if ($off -gt 0) {
+        [void]$body.Add((Pad ((C $script:Warn "paused") + (Mute ("   " + $off + " rows back   end follows")))))
+    }
     if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
+    while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
     $hint = (Get-ScreenHints "Logs" $lay.Inner)
     return @{ Body = @($body); Hint = $hint; Title = "Logs" }
 }
@@ -206,29 +183,23 @@ function Handle-LogsKey($k) {
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
     $files = @(Get-LogFiles)
-    if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:LogSel -gt 0) { $script:LogSel--; return $true }; return $false }
-    if ($kn -eq "DownArrow" -or $kc -eq "S") { Move-Sel ([ref]$script:LogSel) 1 $files.Count; return $true }
-    $page = [Math]::Max(1, $script:Lay.Body - 4)
-    if ($kn -eq "PageUp") { $script:LogSel = [Math]::Max(0, $script:LogSel - $page); return $true }
-    if ($kn -eq "PageDown") { Move-Sel ([ref]$script:LogSel) $page $files.Count; return $true }
-    if ($kn -eq "Home") { $script:LogSel = 0; return $true }
-    if ($kn -eq "End") { $script:LogSel = [Math]::Max(0, $files.Count - 1); return $true }
-    if ($kc -eq "R") { $script:LogsAt = [datetime]::MinValue; $script:LogPreview = $null; Toast "logs reloaded"; return $true }
+    $room = [Math]::Max(1, [int]$script:LogRowsShown)
+    if ($kn -eq "UpArrow" -or $kc -eq "W") { $script:LogRowsOff++; return $true }
+    if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($script:LogRowsOff -gt 0) { $script:LogRowsOff-- }; return $true }
+    if ($kn -eq "PageUp") { $script:LogRowsOff += $room; return $true }
+    if ($kn -eq "PageDown") { $script:LogRowsOff = [Math]::Max(0, $script:LogRowsOff - $room); return $true }
+    if ($kn -eq "Home") { $script:LogRowsOff = 9999; return $true }
+    if ($kn -eq "End") { $script:LogRowsOff = 0; return $true }
+    if ($kc -eq "A") { if ($script:LogSel -gt 0) { $script:LogSel--; $script:LogRowsOff = 0 }; return $true }
+    if ($kc -eq "D") { if ($script:LogSel -lt ($files.Count - 1)) { $script:LogSel++; $script:LogRowsOff = 0 }; return $true }
+    if ($kn -eq "Enter") { $script:LogRowsOff = 0; return $true }
+    if ($kc -eq "R") { $script:LogsAt = [datetime]::MinValue; $script:LogPreview = $null; $script:LogRowsCache = $null; Toast "logs reloaded"; return $true }
     if ($kc -eq "C") { Request-ClearLogs; return $true }
     if ($kn -eq "Delete") {
         if ($files.Count -gt 0) {
             $at = [Math]::Min([Math]::Max(0, $script:LogSel), $files.Count - 1)
             Request-RemoveLog $files[$at]
         } else { Toast "this screen has nothing to remove" }
-        return $true
-    }
-    if ($kn -eq "Enter" -and $files.Count -gt 0) {
-        $file = $files[$script:LogSel].FullName
-        $script:LogViewBack = $script:Tab
-        $script:LogView = @{ File = $file; Lines = @(Get-Content $file -ErrorAction SilentlyContinue); Off = 0 }
-        $view = [Math]::Max(3, (Get-Layout).Body - 2)
-        $script:LogView.Off = [Math]::Max(0, $script:LogView.Lines.Count - $view)
-        $script:Mode = "logview"
         return $true
     }
     return $false

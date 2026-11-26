@@ -93,7 +93,7 @@ $script:ScreenKeyMap = @{
         )
     }
     "Server" = @{
-        Handler = "Handle-ServerKey"; List = $true; Horizontal = $false; Nav = "scroll"; EnterHint = "full log"; EscHint = ""
+        Handler = "Handle-ServerKey"; List = $false; Horizontal = $false; Nav = ""; EnterHint = "logs"; EscHint = ""
         Keys = @(
             @{ Key = "r"; Action = "reload"; HintKey = "r"; Hint = "reload"; Class = "secondary" }
             @{ Key = "x"; Action = "stop"; HintKey = "x"; Hint = "stop"; Class = "secondary" }
@@ -114,7 +114,7 @@ $script:ScreenKeyMap = @{
         )
     }
     "Logs" = @{
-        Handler = "Handle-LogsKey"; List = $true; Horizontal = $false; Nav = "select"; EnterHint = "open"; EscHint = ""; CanRemove = $true
+        Handler = "Handle-LogsKey"; List = $false; Horizontal = $false; Nav = "scroll"; EnterHint = "follow the end"; EscHint = ""; CanRemove = $true
         Keys = @(
             @{ Key = "r"; Action = "reload"; HintKey = "r"; Hint = "reload"; Class = "secondary" }
             @{ Key = "c"; Action = "clear-logs"; HintKey = "c"; Hint = "clear logs (asks)"; Class = "destructive"; NeedsConfirm = $true }
@@ -172,12 +172,6 @@ $script:ScreenKeyMap = @{
         Handler = "Handle-PickerKey"; List = $true; Horizontal = $false; Nav = "select"; EnterHint = "use"; EscHint = "cancel"
         Keys = @(
             @{ Key = "m"; Action = "type-path"; HintKey = "m"; Hint = "type path"; Class = "secondary" }
-        )
-    }
-    "LogView" = @{
-        Handler = "Handle-LogViewKey"; List = $true; Horizontal = $false; Nav = "scroll"; EnterHint = ""; EscHint = "back"
-        Keys = @(
-            @{ Key = "r"; Action = "reload"; HintKey = "r"; Hint = "reload"; Class = "secondary" }
         )
     }
     "Context" = @{
@@ -254,7 +248,6 @@ function Get-ActiveKeyScreen {
         "editor"  { if ("$($script:EdFocus)" -eq "ref") { return "EditorRef" } else { return "Editor" } }
         "preset"  { return "Preset" }
         "picker"  { return "Picker" }
-        "logview" { return "LogView" }
         "context" { return "Context" }
         "task"    { return "Task" }
         "onboard" { return "Onboard" }

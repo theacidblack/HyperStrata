@@ -475,7 +475,6 @@ try { $Host.UI.RawUI.WindowTitle = "HyperStrata Lab" } catch { }
 . (Join-Path $LabCode "screens\logs.ps1")
 . (Join-Path $LabCode "screens\server.ps1")
 . (Join-Path $LabCode "screens\arch.ps1")
-. (Join-Path $LabCode "screens\logview.ps1")
 . (Join-Path $LabCode "screens\engine.ps1")
 . (Join-Path $LabCode "screens\onboard.ps1")
 . (Join-Path $LabCode "screens\context.ps1")

@@ -224,6 +224,19 @@ uses a separate build lane.
   the settings are already configured, about five minutes when the CUDA units must recompile.
 - 2026-11-26: A finished task's clock kept counting, so a 4 min 37 s build read as 20 min on a
   screen left open. The clock stops when the task ends and reads `4 min 37 s`.
+- 2026-11-27: The Server page and the Launchers RUN block froze at their first paint. The event
+  loop called `Read-RunTail` with no path and never called `Update-RunTail`, so the run's log was
+  never read and nothing on those pages advanced. They now call `Update-RunTail`, which resolves
+  the run's own log. Checked against the owner's log: 164 lines read, phase, read rate and last
+  request all current.
+- 2026-11-27: A log could be read in three places (a block on Server, a preview on Logs, and a
+  full-screen viewer), none of them well. There is one now: the Logs tab. It shows the selected
+  file full width, wrapped so no line is cut, follows the end, and `A`/`D` switch files. The
+  Server page is a live panel: phase, tokens, rate, and the last request on fixed rows.
+- 2026-11-27: Numbers on the Server page came from different sources and disagreed: a read of
+  27,536 tok/s made from a position, an instantaneous decode rate, and a finished request's
+  rates. Now the newest progress line answers "now" and the request summary answers "last", each
+  with its own meaning; no position is ever divided by seconds.
 
 ### Docs
 

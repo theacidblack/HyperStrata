@@ -12,9 +12,6 @@
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
 #endif
-#if defined(STRATA_USE_HIP)
-#include "hip_value_split_policy.hpp"
-#endif
 
 #include <algorithm>
 #include <cmath>
@@ -168,12 +165,16 @@ int Qwen35::widest() const { return std::max(d_inner_, n_head_ * head_dim_); }
 // The attention layers' caches, and each recurrent layer's convolution and delta-rule state in state_.
 void Qwen35::alloc_caches() {
     if (opt_.kv_format == KvFmt::kQ8_0 && !axes_) {
-        const size_t row_bytes = (size_t) n_kv_ * head_dim_ + (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+        // K and V a row, as card_row_bytes() counts them: codes plus a fp16 scale a block, twice.
+        const size_t row_bytes =
+            2 * ((size_t) n_kv_ * head_dim_ + (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t));
         std::fprintf(stderr, "hyper: q8_0 KV cache: %zu bytes a row\n", row_bytes);
     }
     if (opt_.kv_format == KvFmt::kQ4_0 && !axes_) {
-        // A q4_0 row is n/2 packed nibbles plus n/32 fp16 scales: 9/32 of the fp16 row, 9/17 of a q8_0 row.
-        const size_t row_bytes = (size_t) n_kv_ * head_dim_ / 2 + (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+        // A q4_0 row is n/2 packed nibbles plus n/32 fp16 scales, for K and V: 9/32 of the fp16 row, 9/17 of a q8_0
+        // row.
+        const size_t row_bytes =
+            2 * ((size_t) n_kv_ * head_dim_ / 2 + (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t));
         std::fprintf(stderr, "hyper: q4_0 KV cache: %zu bytes a row\n", row_bytes);
     }
     const size_t past_n = size_t(3) * conv_dim_, s_n = size_t(v_heads_) * s_dim_ * s_dim_;
@@ -220,12 +221,7 @@ void Qwen35::assign_scratch() {
     // Recurrent and full-attention layers consume these temporary families in
     // separate phases on the same compute stream. Keep members within a family
     // disjoint, and keep score_/q8w_/persistent state outside this arena.
-    // Metal retains its existing balanced allocation policy.
-#if defined(STRATA_GPU_METAL)
-    constexpr bool scratch_alias = false;
-#else
     constexpr bool scratch_alias = true;
-#endif
     if (scratch_alias) {
         const std::array<size_t, 6> recurrent = {
             n * conv_dim_, n * conv_dim_, n * d_inner_, n * v_heads_, n * v_heads_, n * d_inner_};
@@ -263,9 +259,6 @@ void Qwen35::assign_scratch() {
         v_ = fbuf(kv);
         att_ = fbuf(heads);
     }
-#if defined(STRATA_GPU_METAL)
-    if (!opt_.metal_balanced)
-#endif
     {
         score_ = fbuf((size_t) chunk_ * n_head_ * opt_.max_context);
         if (!scratch_alias && rows_ >= kStageRows) awork_ = fbuf(heads + heads / 2 + 1 + 3 * n * n_head_);   // a prompt batch's attention
@@ -302,6 +295,17 @@ void Qwen35::assign_scratch() {
             std::fprintf(stderr, "hyper: STRATA_FATTN: prompt attention %s\n",
                          fattn_ ? "through llama.cpp's flash-attention kernel (STRATA_FATTN=0 turns it off)"
                                 : "unchanged (no kernel for it on this card, or --prompt-batch too large for the scratch)");
+        // A q4_0 cache, the shipped one, takes the same kernel through fattn_q4(), which reads its rows the way the
+        // decode kernel does (fdec_q4).  On by default: without it the prompt pays attend_batch()'s dequant and
+        // cuBLAS, the path the flash kernel replaced for q8_0.  STRATA_FATTN_Q4=0 keeps that path for an A/B and
+        // for a rollback without a rebuild.  Read here, with the rest, so a call does no lookup.
+        const char* fq = fattn_ ? std::getenv("STRATA_FATTN_Q4") : nullptr;
+        if (fattn_) {
+            fattn_q4_ = !(fq && std::atoi(fq) == 0);
+            std::fprintf(stderr, "hyper: STRATA_FATTN_Q4: a q4_0 prompt batch %s\n",
+                         fattn_q4_ ? "through the flash-attention kernel (STRATA_FATTN_Q4=0 keeps attend_batch())"
+                                   : "through attend_batch() (STRATA_FATTN_Q4=0)");
+        }
     }
     // A few tokens' attention through fdec_q8() / fdec_f16(), in score_ (fattn.hpp), wherever it fits: on unless
     // STRATA_FDEC=0, from 4,096 positions of context, below which its kernel was the slower one (docs/DETAILS.md);
@@ -317,18 +321,6 @@ void Qwen35::assign_scratch() {
                                         "turns it off)"
                                       : "through the tensor-core decode kernel");
     }
-#if defined(STRATA_USE_HIP)
-    // STRATA_HIP_VALUE_SPLIT=1: split the long-context weighted-value reduction in HIP's attend().
-    if (hip_value_split::requested(std::getenv("STRATA_HIP_VALUE_SPLIT")) && !hip_value_split_logged_) {
-        const bool ready = hip_value_split::fits(
-            head_dim_, n_head_, n_kv_, opt_.max_context, chunk_, 0, 0, false,
-            (size_t) chunk_ * n_head_ * opt_.max_context);
-        std::fprintf(stderr, "hyper: STRATA_HIP_VALUE_SPLIT: %s\n",
-                     ready ? "split value reduction on supported decode calls from 12,288 keys"
-                           : "unchanged (unsupported head shape, context or scratch)");
-        hip_value_split_logged_ = true;
-    }
-#endif
     sg_ = fbuf(n);
 }
 
@@ -611,20 +603,27 @@ void Qwen35::attn(Block& B, int64_t pos, int n) {
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
     const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
-    // a prompt batch through cuBLAS; a few tokens with the kernels that give a token the same bits in any company
+    // a prompt batch through the flash-attention kernels (or cuBLAS without one); a few tokens with the kernels that
+    // give a token the same bits in any company
     if (n >= kStageRows) {
         // a prompt batch: the fp16 path passes the caches where they lie (null caches and no workspace under
-        // q8/q4); under q8/q4 each block of K and V the products read is dequantized into q8w_ (kwork then vwork)
+        // q8/q4); under q8/q4 attend_batch() dequantizes each block of K and V the products read into q8w_ (kwork
+        // then vwork), which the flash-attention kernels do not use.  Heads of 128 values in groups of 8 read the
+        // cache in registers there instead (attn_flash128_kernel), so those take neither workspace.
         const uint16_t* kc = (q8 || q4) ? nullptr : B.keys;
         const uint16_t* vc = (q8 || q4) ? nullptr : B.vals;
         uint16_t* kw = (q8 || q4) ? (uint16_t*) q8w_ : nullptr;
         uint16_t* vw = (q8 || q4) ? kw + work_halves_ : nullptr;
         const size_t score_floats = (size_t) chunk_ * n_head_ * opt_.max_context;
-        // fattn_q8() and fattn_f16() are fp16/q8_0 only; a q4 cache falls back to attend_batch()
-        if (q4 || !(fattn_ && (q8 ? fattn_q8(q_, Kvq8{B.k_codes, B.k_scales}, Kvq8{B.v_codes, B.v_scales}, pos, n,
-                                                att_, head_dim_, n_head_, n_kv_, scale, score_, score_floats, st_)
-                                     : fattn_f16(q_, B.keys, B.vals, pos, n, att_, head_dim_, n_head_, n_kv_, scale,
-                                                 score_, score_floats, st_))))
+        // a q4 cache takes fattn_q4(), the q8_0 batch's kernel over the q4 read the decode kernel makes; q8_0 and
+        // fp16 keep theirs.  Without a kernel (fattn_ or fattn_q4_ off) attend_batch() takes the batch.
+        const bool fa = fattn_ && (!q4 || fattn_q4_);
+        if (!(fa && (q4 ? fattn_q4(q_, Kvq4{B.k_quants, B.k_qscales}, Kvq4{B.v_quants, B.v_qscales}, pos, n, att_,
+                                     head_dim_, n_head_, n_kv_, scale, score_, score_floats, st_)
+                        : q8 ? fattn_q8(q_, Kvq8{B.k_codes, B.k_scales}, Kvq8{B.v_codes, B.v_scales}, pos, n,
+                                        att_, head_dim_, n_head_, n_kv_, scale, score_, score_floats, st_)
+                             : fattn_f16(q_, B.keys, B.vals, pos, n, att_, head_dim_, n_head_, n_kv_, scale,
+                                         score_, score_floats, st_))))
             attend_batch(blas_, q_, kc, vc, pos, n, score_, score_floats, awork_, att_, head_dim_, n_head_, n_kv_, scale,
                          st_, 0, 0, false, q8 ? Kvq8{B.k_codes, B.k_scales} : Kvq8{},
                          q8 ? Kvq8{B.v_codes, B.v_scales} : Kvq8{}, kw, vw, (q8 || q4) ? work_halves_ : 0, nullptr,
@@ -641,7 +640,7 @@ void Qwen35::attn(Block& B, int64_t pos, int n) {
         attend(q_, (q8 || q4) ? nullptr : B.keys, (q8 || q4) ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_,
                n_head_, n_kv_, scale, st_, 0, 0, false, at, at ? room(n) : 0, /*score_floats*/ 0,
                q8 ? Kvq8{B.k_codes, B.k_scales} : Kvq8{}, q8 ? Kvq8{B.v_codes, B.v_scales} : Kvq8{}, nullptr,
-               (size_t) chunk_ * n_head_ * opt_.max_context /*part_floats: STRATA_HIP_SPLIT_ATTEND's partial sums*/,
+               (size_t) chunk_ * n_head_ * opt_.max_context /*part_floats: the decode kernel's partial sums*/,
                q4 ? Kvq4{B.k_quants, B.k_qscales} : Kvq4{}, q4 ? Kvq4{B.v_quants, B.v_qscales} : Kvq4{});
     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
     lin(B.wo, att_, ao_, n);

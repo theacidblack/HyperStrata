@@ -28,7 +28,7 @@ __global__ void poison_kernel(float* p, uint64_t n_floats) {
 
 #if defined(STRATA_USE_HIP)
 #if !defined(STRATA_HIP_ARCHS)
-#error "STRATA_HIP_ARCHS (the compiled HIP architectures) is set by cmake/hip_backend.cmake"
+#error "STRATA_HIP_ARCHS (the compiled HIP architectures) is set by the HIP build"
 #endif
 // "gfx1201:sramecc-:xnack-" -> "gfx1201"
 std::string base_arch(const char* gcn_arch_name) {

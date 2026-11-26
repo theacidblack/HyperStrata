@@ -41,19 +41,14 @@ namespace strata::poly {
 class Shards;
 struct Likeliest;
 
-/// The attention caches' storing format, opt-in via --kv.  q8_0 is ggml's blocks (one fp16 scale a 32-value
-/// block of int8 codes) and reads them back element by element; int8 is the same rule with the codes and the
-/// deltas in two arrays, which a reader can take four codes to a load, and int8k keeps only the keys' side
-/// quantized.  q8_0 is qwen35moe's; int8 and int8k are Gemma 4's - the two readers are not the same arithmetic,
-/// so a model has one or the other rather than a choice between them.  Auto is resolved from model
-/// geometry before allocation on Metal; other backends default to fp16.
+/// The attention caches' storing format, selected by --kv, which defaults to q4_0.  q8_0 is ggml's blocks (one
+/// fp16 scale a 32-value block of int8 codes) and reads them back element by element; int8 is the same rule with
+/// the codes and the deltas in two arrays, which a reader can take four codes to a load, and int8k keeps only the
+/// keys' side quantized.  q8_0 is qwen35moe's; int8 and int8k are Gemma 4's - the two readers are not the same
+/// arithmetic, so a model has one or the other rather than a choice between them.  q4_0 is the default.
 enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4 };
 
 struct Options {
-#if defined(STRATA_GPU_METAL)
-    bool metal_optimize = true;
-    bool metal_balanced = true;
-#endif
     std::string model;
     int max_context = 8192;
     int threads = 0;              ///< 0: the CPUs this process may use
@@ -102,11 +97,7 @@ struct Options {
     bool kv_grow = true;          ///< the attention caches get VRAM as the sequence grows, where the card can map it
                                   ///< so; false: for the whole context at load, as the expert cache gets the rest
     bool kv_given = false;        ///< --kv was passed: false means the family's own default, not a choice
-#if defined(STRATA_GPU_METAL)
-    KvFmt kv_format = KvFmt::kAuto;   ///< Q8 for compatible Qwen35MoE geometry, otherwise fp16
-#else
-    KvFmt kv_format = KvFmt::kFp16;   ///< the K and V caches' format; fp16 by default (byte-identical path)
-#endif
+    KvFmt kv_format = KvFmt::kQ4_0;   ///< the K and V caches' format; q4_0 by default (--kv selects fp16 or q8_0)
     int window = 0;               ///< the most tokens window() takes: the known one and guesses after it; 1: none;
                                   ///< 0: 8, or 4 where every guess keeps a copy of the recurrent state
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
@@ -674,21 +665,6 @@ protected:
     int64_t kv_rows_for(int64_t end) const;   ///< the rows cover() maps for `end`
     void held_is_budget();
     void settle_swaps();
-#if defined(STRATA_GPU_METAL)
-    virtual std::optional<uint64_t> metal_host_available() const;
-    size_t metal_host_headroom();
-    void metal_invalidate_graphs();
-    void metal_sync_memory();
-    void metal_cover(int64_t end);
-    virtual void metal_resize_cache(size_t limit);
-    bool metal_mind_memory();
-    size_t metal_cache_limit_ = SIZE_MAX;
-    size_t metal_cache_bytes_ = 0;
-    size_t metal_warm_bytes_ = 0;
-    unsigned metal_growth_samples_ = 0;
-    bool metal_host_warning_ = false;
-#endif
-
     Options opt_;
     std::unique_ptr<Shards> gg_;
     std::unique_ptr<Shards> dg_;      ///< Options::draft_model, while the draft block is read from it
@@ -797,9 +773,6 @@ protected:
         void* p = nullptr;
         size_t bytes = 0;   ///< a kv_alloc() buffer's for every `per` rows; a seq_alloc() one's, all of it
         int per = 0;        ///< 0: seq_alloc()'s
-#if defined(STRATA_GPU_METAL)
-        size_t capacity = 0; ///< allocated bytes, distinct from the logical context's address range
-#endif
     };
     struct Seq {
         int64_t pos = 0, kv_rows = 0, kv_reach = 0, ahead_pos = -1;

@@ -31,6 +31,11 @@ void Flint::begin_pass() { blocks_.assign(layers_.size(), Block{}); }
 
 void Flint::load_geometry() {
     load_shape();
+    // these two are Inkling 2's; this family reads neither, so name the one that was given and stop
+    if (!opt_.attn_requant.empty())
+        throw std::runtime_error("--attn-requant applies to Inkling 2 only; Flint does not read it");
+    if (opt_.loop_bf16)
+        throw std::runtime_error("--loop-bf16 applies to Inkling 2 only; Flint does not read it");
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
     auto need = [](bool ok, const char* what) {
         if (!ok) throw std::runtime_error(std::string("unsupported model: ") + what);
@@ -45,7 +50,10 @@ void Flint::load_geometry() {
     head_dim_ = shape_i("attention.key_length");
     need(n_head_ > 0 && n_kv_ > 0 && n_head_ % n_kv_ == 0 && n_head_ <= 256, "bad attention.head_count(_kv)");
     need(shape_i("attention.value_length") == head_dim_, "the keys and values have different widths");
-    need(head_dim_ % 32 == 0 && head_dim_ <= 256, "bad head size");
+    need(head_dim_ % 4 == 0 && head_dim_ <= 256, "bad head size");
+    // an fp16 cache takes a head of any width a 4-value load fits; a quantized row is blocks of 32 values
+    if (opt_.kv_format == KvFmt::kQ4_0 || opt_.kv_format == KvFmt::kQ8_0)
+        need(head_dim_ % 32 == 0, "a q4_0 or q8_0 KV cache needs head_dim to be a multiple of 32 (ggml QK4_0/QK8_0)");
     window_ = shape_i("attention.sliding_window");
     need(window_ > 0, "bad attention.sliding_window");
     const MetaValue& swa = must("attention.sliding_window_pattern");
@@ -63,7 +71,12 @@ void Flint::load_geometry() {
     w_norm_ = norm ? norm->u != 0 : true;
     const MetaValue* scale = find("expert_weights_scale");
     w_scale_ = scale ? (float) scale->num() : 0.f;
-    theta_scale_ = std::pow(shape_f("rope.freq_base"), -2.f / (float) head_dim_);
+    // A file that names no rope axes of its own gets as many as a head is wide.  A file that names fewer is not
+    // tested with this family's kernels, and the rope would turn only part of each head; refuse it, do not load it.
+    const MetaValue* rot = find("rope.dimension_count");
+    const int n_rot = rot ? (int) rot->u : head_dim_;
+    need(n_rot == head_dim_, "rope.dimension_count differs from attention.key_length");
+    theta_scale_ = std::pow(shape_f("rope.freq_base"), -2.f / (float) n_rot);
 
     // this architecture puts no limit on a SwiGLU's inputs
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
@@ -117,10 +130,13 @@ void Flint::alloc_caches() {
     const size_t row = (size_t) n_kv_ * head_dim_;
     if (q4 && (row % 32 != 0 || head_dim_ % 32 != 0))
         throw std::runtime_error("--kv q4_0 needs n_kv*head_dim AND head_dim to be multiples of 32 (ggml QK4_0)");
+    if (q8 && (row % 32 != 0 || head_dim_ % 32 != 0))
+        throw std::runtime_error("--kv q8_0 needs n_kv*head_dim AND head_dim to be multiples of 32 (ggml QK8_0)");
     const size_t code_row = q4 ? row / 2 : row;                     // a q4 row is two codes a byte
     const size_t scale_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);   // a block's scale
-    if (q8) std::fprintf(stderr, "hyper: q8_0 KV cache: %zu bytes a row\n", row + scale_row);
-    if (q4) std::fprintf(stderr, "hyper: q4_0 KV cache: %zu bytes a row\n", code_row + scale_row);
+    // K and V together, for one attention layer: the count the other families print and the docs state
+    if (q8) std::fprintf(stderr, "hyper: q8_0 KV cache: %zu bytes a row\n", 2 * (row + scale_row));
+    if (q4) std::fprintf(stderr, "hyper: q4_0 KV cache: %zu bytes a row\n", 2 * (code_row + scale_row));
     size_t rings = 0, codes = 0, scales = 0;   // a window layer's rows are a ring, whatever the sequence's length
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         if (!runs(il) || !blocks_[(size_t) il].swa) continue;
@@ -392,7 +408,7 @@ void Flint::store(const float* x, const Block& B, int64_t pos, int n, bool value
 void Flint::attn(Block& B, int64_t pos, int n) {
     if (rows_of_) return attn_rows(B, n);
     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
-    const int n_rot = B.rope ? head_dim_ : 0;
+    const int n_rot = B.rope ? head_dim_ : 0;   // the rope.dimension_count that load_geometry() holds to head_dim
     lin(B.wq, xn_, qraw_, n, xq_);
     head_norm_rope(qraw_, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot, theta_scale_, pos, n, rms_eps_, st_,
                    nullptr, nullptr, 1, at ? at + 1 : nullptr);
@@ -430,7 +446,7 @@ void Flint::attn(Block& B, int64_t pos, int n) {
 // step()'s rows, each of its own sequence: the products for all of them at once, and a row at a time the turn (it
 // takes one position and counts on from it), the stored keys and values and the attention, in the row's sequence.
 void Flint::attn_rows(Block& B, int n) {
-    const int n_rot = B.rope ? head_dim_ : 0;
+    const int n_rot = B.rope ? head_dim_ : 0;   // the rope.dimension_count that load_geometry() holds to head_dim
     lin(B.wq, xn_, qraw_, n, xq_);
     lin(B.wk, xn_, kraw_, n, xq_);
     lin(B.wv, xn_, v_, n, xq_);

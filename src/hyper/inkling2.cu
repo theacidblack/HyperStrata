@@ -355,7 +355,7 @@ constexpr size_t kValueShared = size_t(36) << 10;
 static_assert(kMaxPer * kValueKeys <= 32, "a warp's weights are a lane each");
 
 // The fused read: a lane's `n` values of a q4_0 row's head g, straight from the nibbles.  dev's proven arithmetic
-// (kernels.cu:1667-1678, attn_split_kernel) and block order: ggml Q4_0, values j and j + 16 share byte j as its low
+// (kernels.cu:1756-1767, attn_split_kernel) and block order: ggml Q4_0, values j and j + 16 share byte j as its low
 // and high nibbles; g * dim is a multiple of 32, so the lane's values lie in one 32-value block, byte
 // (off >> 5) * 16 + ((off & 31) & 15), scale scales[(row * n_kv + g) * (dim / 32) + off / 32], and
 // value = (nibble - 8) * scale.  off is the lane's first value within the head.
@@ -832,15 +832,15 @@ __global__ void __launch_bounds__(kFlashTokens / 16 * G * 32, 1) ink_flash_kerne
     }
 }
 
-// The same kernel with the 64-row key tile staged whole: INKLING2_FLASH_V2=1 (off by default, the kernel above runs
-// untouched).  The fetch above takes one row at a time, two shared slots in turn, with cp.async, a wait_group and two
+// The same kernel with the 64-row key tile staged whole: the default (INKLING2_FLASH_V2=0 keeps the kernel above as
+// the control arm).  The fetch above takes one row at a time, two shared slots in turn, with cp.async, a wait_group and
 // __syncthreads for every row of every tile: 128 barriers and 64 exposed global latencies a tile, with the 12 warps
 // waiting on all of them.  Here all 640 copies of a tile (10 a row: K's 4 x 16 B, V's 4 x 16 B, both scales) go into
 // one shared 160-byte-a-row staging tile by all 384 threads as one cp.async group, and the copies of the next tile are
 // in flight while the current one is expanded and computed.  The expansion, the fp16 shared layout, the mma order and
 // the online softmax are the same reads and the same order, so the output is bit-identical; the measured gain on the
 // 12,952-token read's launch pattern (24 heads, 8 key heads, 128 values, 8 full layers, q4_0 KV) is 1357 -> 651 ms,
-// 6.07 -> 12.67 TFLOPS, in RAW/perf/flash_bench.cu.
+// 6.07 -> 12.67 TFLOPS.
 template <int G>
 __global__ void __launch_bounds__(kFlashTokens / 16 * G * 32, 1) ink_flash_v2_kernel(InkAttn a) {
     constexpr int DIM = 128, KEYS = kFlashKeys, ROW = kFlashRow, NR = kFlashRel, THREADS = kFlashTokens / 16 * G * 32;
@@ -1355,13 +1355,21 @@ bool ink_attend_batch(const InkAttn& a, void* stream) {
         checked = true;
         return true;
     }
-    // INKLING2_FLASH_V2=1 (off by default): the whole-tile staging kernel below, which does the same reads in the same
-    // order.  Named on stderr once when on, as the other switches are.
+    // The whole-tile staging kernel below is faster than the row-at-a-time fetch in an isolated micro-bench on
+    // this rig (12.68 vs 6.09 TFLOPS, last chunk bit-identical), but that bench keeps the KV resident in L2, so
+    // its fetch looks cheap.  In a real prompt the KV is not L2-resident, and the whole-tile burst evicts more,
+    // so on the rig the whole-tile read of a long prompt is slower (about 400 t/s) than the row-at-a-time read
+    // (about 950 t/s).  The row-at-a-time fetch is the default here; INKLING2_FLASH_V2=1 keeps the whole-tile
+    // kernel as an opt-in.  Named on stderr once when the variable is set.
     static const bool v2 = [] {
         const char* v = std::getenv("INKLING2_FLASH_V2");
-        const bool off = v != nullptr && v[0] == '0';
-        if (off) std::fprintf(stderr, "hyper: INKLING2_FLASH_V2=0: flash attention keeps the row-at-a-time fetch\n");
-        return !off;
+        if (v != nullptr && v[0] == '1') {
+            std::fprintf(stderr, "hyper: INKLING2_FLASH_V2=1: flash attention uses the whole-tile staging kernel\n");
+            return true;
+        }
+        if (v != nullptr)
+            std::fprintf(stderr, "hyper: INKLING2_FLASH_V2=0: flash attention keeps the row-at-a-time fetch\n");
+        return false;
     }();
     if (v2) {
         switch (per) {

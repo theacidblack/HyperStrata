@@ -1,7 +1,8 @@
 // src/hyper/fattn_test.cu - fattn_q8() (llama.cpp's flash-attention kernel, fattn.hpp) against attend_batch() on the
 // same q8_0 cache, Qwen3.6's shape (heads of 256 values, 16 heads, 2 KV heads), and both against the arithmetic in
 // doubles for three tokens of each batch.  Also with a scratch that holds only a few thousand keys, so that the
-// keys go in many blocks and are merged.  Then the same cases with fattn_f16() on an fp16 cache of the same values.
+// keys go in many blocks and are merged.  Then the same cases with fattn_f16() on an fp16 cache of the same values,
+// and with fattn_q4() on a q4_0 cache of its own (those values, not the q8 ones: q4_0 has 16 levels).
 //
 // llama.cpp's kernel sums the values' products in halves on NVIDIA cards (T_C_VKQ in fattn_mma.cuh, upstream's
 // choice, not one of our changes; attend_batch() sums in floats), so it is the further from the doubles, and by how
@@ -104,8 +105,9 @@ Cache make_q4(std::mt19937& rng, size_t rows) {
     return c;
 }
 
-// kh and vh: the fp16 caches (fattn_f16()), or null for the q8 ones (fattn_q8())
-int check(cublasHandle_t blas, const Cache& K, const Cache& V, Kvq8 kq, Kvq8 vq, const uint16_t* kh,
+// kh and vh: the fp16 caches (fattn_f16()), or null for the q8 ones (fattn_q8()); k4 and v4 the q4_0 ones
+// (fattn_q4()), or null.  Exactly one of the three is given.
+int check(cublasHandle_t blas, const Cache& K, const Cache& V, Kvq8 kq, Kvq8 vq, Kvq4 k4, Kvq4 v4, const uint16_t* kh,
           const uint16_t* vh, const std::vector<float>& q, const float* dq, float* score, float* awork,
           uint16_t* kwork, float* out, long long pos, int n, size_t fattn_floats) {
     const size_t cells = size_t(n) * kHeads * kDim;
@@ -117,6 +119,9 @@ int check(cublasHandle_t blas, const Cache& K, const Cache& V, Kvq8 kq, Kvq8 vq,
     if (kh)
         attend_batch(blas, dq, kh, vh, pos, n, score, kScore, awork, out, kDim, kHeads, kKvHeads, scale, nullptr, 0, 0,
                      false, Kvq8{}, Kvq8{}, nullptr, nullptr, 0);
+    else if (k4.quants)
+        attend_batch(blas, dq, nullptr, nullptr, pos, n, score, kScore, awork, out, kDim, kHeads, kKvHeads, scale,
+                     nullptr, 0, 0, false, Kvq8{}, Kvq8{}, kwork, kwork + halves, halves, nullptr, k4, v4);
     else
         attend_batch(blas, dq, nullptr, nullptr, pos, n, score, kScore, awork, out, kDim, kHeads, kKvHeads, scale,
                      nullptr, 0, 0, false, kq, vq, kwork, kwork + halves, halves);
@@ -124,8 +129,11 @@ int check(cublasHandle_t blas, const Cache& K, const Cache& V, Kvq8 kq, Kvq8 vq,
     const std::vector<float> ref = download(out, cells);
     cudaMemset(out, 0, cells * sizeof(float));
     cudaEventRecord(e2);
-    if (!(kh ? fattn_f16(dq, kh, vh, pos, n, out, kDim, kHeads, kKvHeads, scale, score, fattn_floats, nullptr)
-             : fattn_q8(dq, kq, vq, pos, n, out, kDim, kHeads, kKvHeads, scale, score, fattn_floats, nullptr))) {
+    const bool took =
+        kh ? fattn_f16(dq, kh, vh, pos, n, out, kDim, kHeads, kKvHeads, scale, score, fattn_floats, nullptr)
+        : k4.quants ? fattn_q4(dq, k4, v4, pos, n, out, kDim, kHeads, kKvHeads, scale, score, fattn_floats, nullptr)
+                    : fattn_q8(dq, kq, vq, pos, n, out, kDim, kHeads, kKvHeads, scale, score, fattn_floats, nullptr);
+    if (!took) {
         std::printf("FAIL pos %6lld rows %4d: fattn refused the scratch\n", pos, n);
         return 1;
     }
@@ -176,8 +184,8 @@ int check(cublasHandle_t blas, const Cache& K, const Cache& V, Kvq8 kq, Kvq8 vq,
     const bool ok = most <= kRoomBatch * room && most_fa <= kRoomDoubles * room;
     std::printf("%s %s pos %6lld rows %4d scratch %5.1f MiB: %.2e from attend_batch (mean %.1e, results up to %.2f); "
                 "against doubles: fattn %.2e, attend_batch %.2e; %.2f ms against %.2f\n",
-                ok ? "ok  " : "FAIL", kh ? "f16" : "q8 ", pos, n, fattn_floats * 4.0 / (1 << 20), most, sum / cells, big, most_fa,
-                most_ref, ms_fa, ms_ref);
+                ok ? "ok  " : "FAIL", kh ? "f16" : k4.quants ? "q4 " : "q8 ", pos, n, fattn_floats * 4.0 / (1 << 20),
+                most, sum / cells, big, most_fa, most_ref, ms_fa, ms_ref);
     return ok ? 0 : 1;
 }
 
@@ -397,15 +405,26 @@ int main(int argc, char** argv) {
                           {30000, kBatch, kScore},  {30000, kBatch, few(kBatch, 4096)},
                           {30001, 100, few(100, 160)}, {120000, kBatch, kScore}};
     for (const Case& c : cases)
-        bad += check(blas, K, V, kq, vq, nullptr, nullptr, q, dq, score, awork, kwork, out, c.pos, c.n, c.floats);
+        bad += check(blas, K, V, kq, vq, Kvq4{}, Kvq4{}, nullptr, nullptr, q, dq, score, awork, kwork, out, c.pos,
+                     c.n, c.floats);
     // the fp16 cache in place of the q8 one, which is freed first: the card may be shared with a running server
     cudaFree(kc), cudaFree(vc), cudaFree(ks), cudaFree(vs);
     K.fp16(), V.fp16();
     uint16_t *kh = upload(K.halves), *vh = upload(V.halves);
     for (const Case& c : cases)
-        bad += check(blas, K, V, Kvq8{}, Kvq8{}, kh, vh, q, dq, score, awork, kwork, out, c.pos, c.n, c.floats);
+        bad += check(blas, K, V, Kvq8{}, Kvq8{}, Kvq4{}, Kvq4{}, kh, vh, q, dq, score, awork, kwork, out, c.pos, c.n,
+                     c.floats);
+    // and the q4_0 cache, on values of its own: a q4_0 block holds 16 levels, so the q8 cache is not one
+    cudaFree(kh), cudaFree(vh);
+    const Cache K4 = make_q4(rng, kMaxRows), V4 = make_q4(rng, kMaxRows);
+    uint8_t *kq4 = upload(K4.quants), *vq4 = upload(V4.quants);
+    uint16_t *kq4s = upload(K4.qscales), *vq4s = upload(V4.qscales);
+    for (const Case& c : cases)
+        bad += check(blas, K4, V4, Kvq8{}, Kvq8{}, Kvq4{kq4, kq4s}, Kvq4{vq4, vq4s}, nullptr, nullptr, q, dq, score,
+                     awork, kwork, out, c.pos, c.n, c.floats);
+    cudaFree(kq4), cudaFree(vq4), cudaFree(kq4s), cudaFree(vq4s);
     cublasDestroy(blas);
-    cudaFree(kh), cudaFree(vh), cudaFree(dq), cudaFree(score), cudaFree(awork);
+    cudaFree(dq), cudaFree(score), cudaFree(awork);
     cudaFree(kwork), cudaFree(out);
     std::printf(bad ? "%d failed\n" : "all passed\n", bad);
     return bad ? 1 : 0;

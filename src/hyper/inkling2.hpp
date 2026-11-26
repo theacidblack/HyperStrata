@@ -206,6 +206,7 @@ private:
     mutable int pass_ = 0;
     uint32_t attn_type_ = 0;   ///< --attn-requant's type for the attention's six matrices; 0: the file's types
     bool ctrl_bf16_ = false;   ///< --loop-bf16: the loop controllers' matrices in BF16, not the file's F32
+    bool root_layout_ = false; ///< the official `inkling2` root file: block_count counts slots, names differ
 };
 
 }  // namespace strata::poly

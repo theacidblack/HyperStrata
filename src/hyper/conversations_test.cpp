@@ -474,6 +474,36 @@ void long_read() {
     check(left[1] == six, "which are five of the fifteen inside, beside the one before the prompt's last token");
 }
 
+// A checkpoint at the end of an answer lets the next turn go on from the whole reply when its prompt keeps the
+// reply; without one the parked conversation stops at the checkpoint before the prompt's last token.
+void after_answer_checkpoint() {
+    Chat c(options(64));
+    std::vector<int32_t> a = text(1, 3000);
+    c.ask(a, 5);   // ask() appends the reply to a, as the engine keeps it
+    check(c.kept.after_answer(), "an answer ends with a checkpoint");
+    std::vector<int32_t> other = text(2, 2000);
+    c.ask(other);   // parks the first conversation, now with the reply in it
+    std::vector<int32_t> b = a + text(3, 100);
+    const int64_t before = c.e.read;
+    check(c.ask(b) == (int64_t) a.size(), "the next turn goes on from the end of the reply");
+    check(c.e.read - before == 100 + 3, "and only the new turn and its reply are read");
+
+    Chat d(options(64));
+    std::vector<int32_t> e = text(4, 3000), other2 = text(5, 2000);
+    d.ask(e, 5);
+    d.ask(other2);
+    std::vector<int32_t> f = e + text(6, 100);
+    check(d.ask(f) < (int64_t) e.size(), "without the checkpoint the reply is read again");
+
+    // the host's min-free rule holds for the answer's checkpoint too
+    CacheOptions o = options(0);
+    o.admit = [](size_t) { return false; };
+    Chat g(o);
+    std::vector<int32_t> h = text(7, 100);
+    g.ask(h, 2);
+    check(!g.kept.after_answer(), "no answer checkpoint when the host cannot spare the state");
+}
+
 // What is kept leaves the heap for a temporary file after a release, and reads back the same, before and after its
 // pages leave the process again.  The writer is a thread: the heap goes once it is done and a release follows.
 void spill() {
@@ -506,6 +536,7 @@ int main() {
         last_turn();
         limits();
         any_order();
+        after_answer_checkpoint();
     }
     far = 0;
     session_files();

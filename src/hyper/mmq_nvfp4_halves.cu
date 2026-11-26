@@ -3,7 +3,7 @@
 // quantize() already made, FP32 sums.
 //
 // Why: sm_86 has no FP4 core, so mmq_nvfp4.cu's W4A8 tiles expand every E2M1 weight to int8 and apply a UE4M3
-// scale per 16 values in FP32 after each int8 step (RAW/audit/inkling2/07-quant-gap.md).  This follows the fix
+// scale per 16 values in FP32 after each int8 step.  This follows the fix
 // upstream 0.2.20 ships by default on every card (mmq_own.cu, gemm_iq_f16_grouped): one scale per half, no
 // per-16-value FP32 multiply, one weight decode per tile.
 //

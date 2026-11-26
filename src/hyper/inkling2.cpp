@@ -20,6 +20,8 @@ namespace strata::poly {
 namespace {
 
 const char* const kCtrlName[] = {"q", "k", "v", "ffn"};
+// The official root layout's own controller names, in the same q, k, v, ffn order.
+const char* const kRootCtrlName[] = {"attn", "k", "v", "mlp"};
 
 }  // namespace
 
@@ -36,12 +38,6 @@ void Inkling2::load_geometry() {
     // set; a dflash file is not one, so the probe is off for it and the drafter is opened below.
     const bool asked_draft = opt_.draft;
     opt_.draft = false;
-    {
-        const MetaValue* arch = gg_->get("general.architecture");
-        if (arch && arch->s == "inkling2")
-            throw std::runtime_error("this is the official 'inkling2' file; this engine runs the "
-                                     "'inkling2_loop' conversion of it (the Mainline file)");
-    }
     need(opt_.batch == 0, "Inkling 2 runs one sequence (--batch is not supported for it yet)");
     need(opt_.layer_split.empty(), "Inkling 2 runs on one card (--layer-split is not supported for it yet)");
     need(opt_.kv_format == KvFmt::kQ4_0 || !opt_.kv_given,
@@ -52,6 +48,18 @@ void Inkling2::load_geometry() {
     }
     load_shape();
     opt_.draft = asked_draft;
+    const MetaValue* arch = gg_->get("general.architecture");
+    root_layout_ = arch && arch->s == "inkling2";
+    if (root_layout_) {
+        // The official root file declares block_count as the cache-slot count: 24 physical layers plus the
+        // (n_pass - 1) * (core_end - core_start) extra applications of the loop, 48.  Its weights are blk.0..23,
+        // so the physical count is the highest blk.N present, not block_count.
+        int top = -1;
+        for (int il = 0; il < std::max(n_layer_, 1024); ++il)
+            if (gg_->find(blk(il, "attn_q.weight")) || gg_->find(blk(il, "ffn_norm.weight"))) top = il;
+        if (top < 0) throw std::runtime_error("inkling2: the file has no blk.N tensors to map");
+        n_layer_ = top + 1;
+    }
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
     auto first_u = [&](const char* key) {   // a number, or a list's first where every layer has the same
         const MetaValue* v = find(key);
@@ -107,6 +115,12 @@ void Inkling2::load_geometry() {
              core_end_ <= n_layer_ && core_start_ % blk_ == 0 && core_end_ % blk_ == 0,
          "bad loop");
     need((core_end_ - core_start_) / blk_ - 1 <= 1, "a loop core of more than two blocks is not supported");
+    if (root_layout_) {
+        // The root file may declare either the physical count or the slot count; anything else is malformed.
+        const int declared = shape_i("block_count");
+        need(declared == n_layer_ || declared == n_layer_ + (n_pass_ - 1) * (core_end_ - core_start_),
+             "the root file's block_count does not agree with its layers, loop core and passes");
+    }
     // every expert's scale goes on its joined gate and up product, whatever the experts' type
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
     clamp_shexp_ = clamp_exp_;
@@ -237,7 +251,37 @@ void Inkling2::load_layer(int il) {
     B.ffn_query = f32("ffn_res_query.weight", e);
     B.ffn_norm = f32("ffn_norm.weight", e);
     if (il >= core_start_ && il < core_end_) {
-        B.msg_query = f32("loop_msg_query.weight", e, kCtrl);
+        // The loop layout stores one msg_query [n_embd, 4] a core layer.  The official root layout stores the two
+        // query tables once, [n_embd, 2 x core layers], and core layer core_start + i takes its four rows from
+        // them as q[2i], kv[2i], kv[2i + 1], q[2i + 1] (llama.cpp conversion/inkling2.py:323-329, a name
+        // dictionary for the official layout; the loop path is unchanged).
+        const auto root_msg = [&](int i) -> Dev {
+            const TensorInfo* q = gg_->find("loop_res_query.weight");
+            const TensorInfo* kv = gg_->find("loop_kv_res_query.weight");
+            const int nc = core_end_ - core_start_;
+            if (!q || !kv || q->type != kTypeF32 || kv->type != kTypeF32 || q->shape.size() != 2 ||
+                kv->shape.size() != 2 || (int64_t) q->shape[0] != e || (int64_t) kv->shape[0] != e ||
+                (int64_t) q->shape[1] != 2 * nc || kv->shape[1] != q->shape[1] || i < 0 || i >= nc)
+                throw std::runtime_error("inkling2: loop_res_query.weight and loop_kv_res_query.weight are not F32 "
+                                         "[embedding, 2 x the core layers]");
+            const float* qd = (const float*) gg_->data(*q);
+            const float* kd = (const float*) gg_->data(*kv);
+            const size_t at = (size_t) (2 * i) * (size_t) e;
+            std::vector<float> rows((size_t) kCtrl * (size_t) e);
+            std::memcpy(rows.data(), qd + at, (size_t) e * sizeof(float));
+            std::memcpy(rows.data() + e, kd + at, (size_t) e * sizeof(float));
+            std::memcpy(rows.data() + 2 * e, kd + at + e, (size_t) e * sizeof(float));
+            std::memcpy(rows.data() + 3 * e, qd + at + e, (size_t) e * sizeof(float));
+            const size_t bytes = rows.size() * sizeof(float);
+            Dev d{dense_ ? (void*) (dense_ + dense_at_) : nullptr, kTypeF32, (int) e, kCtrl};
+            dense_at_ += pad(bytes) + kTail;
+            if (!dense_) return d;
+            if (dense_at_ > dense_bytes_)
+                throw std::runtime_error("the dense arena is too small for loop_msg_query.weight");
+            h2d(d.p, rows.data(), bytes);
+            return d;
+        };
+        B.msg_query = root_layout_ ? root_msg(il - core_start_) : f32("loop_msg_query.weight", e, kCtrl);
         // --loop-bf16: a `fix` takes upload() past the file's F32 to the matrices' BF16; the kernels read both
         auto ctl = [&](const std::string& n, int64_t a, int64_t b) {
             return ctrl_bf16_ ? upload(tensor(il, n.c_str()), blk(il, n.c_str()), a, b, kFloatMat,
@@ -245,7 +289,8 @@ void Inkling2::load_layer(int il) {
                               : f32(n.c_str(), a, b);
         };
         for (int c = 0; c < kCtrl; ++c) {
-            const std::string pre = std::string("loop_") + kCtrlName[c] + "_ctrl_";
+            const std::string pre = root_layout_ ? std::string("loop_") + kRootCtrlName[c] + "_"
+                                                 : std::string("loop_") + kCtrlName[c] + "_ctrl_";
             B.ctrl[c].down = ctl(pre + "down.weight", 2 * e, rank_);
             B.ctrl[c].gain = ctl(pre + "gain.weight", rank_, e);
             B.ctrl[c].forget = ctl(pre + "forget.weight", rank_, e);

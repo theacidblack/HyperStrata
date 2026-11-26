@@ -46,26 +46,6 @@ int sum_threads(int n);
 /// y = (x - mean) / sqrt(var + eps) * w + b.
 void layer_norm(const float* x, const float* w, const float* b, float* y, int n, int rows, float eps, void* stream);
 
-/// The hyper-connection read.  r is a token's hc * n_embd residual streams.  Writes cur (n_embd) and hcw: post[hc]
-/// then comb[hc * hc] (comb[dst + hc * src]), which hc_post reads.  `mix` is hc*(2+hc)+1 floats of scratch a token.
-void hc_pre(const float* r, const float* fn, const float* scale, const float* base, float* mix, float* hcw,
-            float* cur, int n_embd, int rows, float norm_eps, float hc_eps, int sinkhorn_iters, void* stream);
-/// The hyper-connection write, in place on r: r[dst] = x * post[dst] + sum_src r[src] * comb[dst, src].
-void hc_post(const float* x, const float* hcw, float* r, int n_embd, int rows, void* stream);
-/// y = mean over the hc streams, token by token.
-void hc_mean(const float* r, float* y, int n_embd, int rows, void* stream);
-/// DeepSeek V4's output read of the streams: y = sum_h r[h] * (sigmoid(fn[h] . r * rs * scale + base[h]) + hc_eps),
-/// rs the flat RMS norm's scale.  fn: hc rows of hc * n_embd.  mix: hc + 1 floats a token of scratch.
-void hc_head(const float* r, const float* fn, const float* scale, const float* base, float* mix, float* y,
-             int n_embd, int rows, float norm_eps, float hc_eps, void* stream);
-
-/// The three causal convolutions of a KDA layer and their SiLU.  proj: the q projections of every row, then the k,
-/// then the v (3 * rows * d_inner); out has the same layout.  state: 3 * d_inner * (d_conv - 1) past inputs, oldest
-/// first per channel, advanced here by `rows` tokens.  w*: (d_conv, d_inner).
-/// With snap, the state as it is after each of the first n_snap tokens is also written there: the one after
-/// token i starts i * stride floats in.  That is what a window of guessed tokens goes back to (kda_step too).
-void kda_conv(const float* proj, float* state, const float* wq, const float* wk, const float* wv, float* out,
-              int d_inner, int rows, void* stream, float* snap = nullptr, size_t stride = 0, int n_snap = 0);
 /// The delta-rule step of every head and the gated output, token after token.  qkv: the conv outputs.  g1:
 /// f_b(f_a(x)) + dt bias (d_inner); it gates the state's decay per key dimension, as in ggml's gated_delta_net op.
 /// a: per head.  beta: per head, before the sigmoid.  s: n_head * head_dim * head_dim, updated.  g2: g_b(g_a(x))
@@ -300,7 +280,9 @@ size_t attend_split_floats(int chunk, int n_head, int max_rows, int dim);
 /// Heads of 64 values in groups of 4 over the whole conversation take one kernel instead, which keeps the scores in
 /// registers, on NVIDIA cards from Turing on; it uses neither blas, score nor work.  So do heads of 128 values in
 /// groups of 8, with a window, a ring and sinks too, from Ampere on; a token's keys go in blocks of 64 counted from
-/// the cache's first row, so its result is the same whatever tokens the call has beside it.
+/// the cache's first row, so its result is the same whatever tokens the call has beside it.  That kernel also reads a
+/// q4_0 or q8_0 cache: each row dequantizes in registers as dequant_q4_kernel()/dequant_q8_kernel() would, so a
+/// quantized batch of those heads skips the workspace and the products (STRATA_FATTN_Q4=0 keeps the old path).
 /// With `kq8` or `vq8` (codes not null) that cache is read as Q8_0 like attend(): before each block of `m` keys
 /// the product reads, its rows are dequantized into the fp16 workspace `kwork` / `vwork`, and the products then
 /// read that exactly as they read an fp16 cache, so the results match attend()'s q8 read.  Each workspace holds

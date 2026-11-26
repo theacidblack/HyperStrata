@@ -62,19 +62,25 @@ void ink_softcap(float* logits, int n_keep, int n_all, int rows, float cap, void
 void situ_rows(const float* gu, float* h, int n_ff, int rows, float beta, float lb, void* stream,
                const ExpertScales* es = nullptr);
 
-/// The attention of `rows` tokens from position pos over the keys and values of a q4_0 cache.  A key at distance
-/// d = the query's position - its own scores scale * q.k + bias(d) - sink, where bias(d) is the dot product of the
-/// query's n_rel values (r) with rel_bias's column d, and 0 from `extent` on; a softmax with one more term of
-/// score 0 weighs the values.  With `window` > 0 only the keys at distances under it are read.  The cache's row
-/// of a position is the position, or its remainder by `ring` when ring > 0.  Head h reads the keys of head
-/// h / (n_head / n_kv).  `score` is scratch of ink_attend_floats() a token.  A q4_0 cache row is read where it
-/// lies: no expansion into a side workspace.
+/// The format of Inkling 2's attention cache (--kv): q4_0 (the default), q8_0, fp16.  The prompt-batch flash
+/// kernels take q4_0 only; the other two read through the decode kernels.
+enum class InkKvFmt : int { kQ4_0 = 0, kQ8_0 = 1, kFp16 = 2 };
+
+/// The attention of `rows` tokens from position pos over the keys and values of a cache in `fmt`.  A key at
+/// distance d = the query's position - its own scores scale * q.k + bias(d) - sink, where bias(d) is the dot
+/// product of the query's n_rel values (r) with rel_bias's column d, and 0 from `extent` on; a softmax with one
+/// more term of score 0 weighs the values.  With `window` > 0 only the keys at distances under it are read.  The
+/// cache's row of a position is the position, or its remainder by `ring` when ring > 0.  Head h reads the keys
+/// of head h / (n_head / n_kv).  `score` is scratch of ink_attend_floats() a token.  A row is read where it lies:
+/// no expansion into a side workspace.  `keys`/`vals` carry the row addresses whatever the format: for q8_0 the
+/// int8 codes in `quants` and their scales in `scales`; for fp16 the halves in `quants`, `scales` null.
 struct InkAttn {
     const float* q = nullptr;        ///< rows * n_head * dim
     const float* r = nullptr;        ///< rows * n_head * n_rel
     const float* sink = nullptr;     ///< rows * n_head
-    Kvq4 keys;                       ///< n_kv * dim values a cache row, in nibbles and scales
+    Kvq4 keys;                       ///< n_kv * dim values a cache row: the format's bytes, and its scales
     Kvq4 vals;
+    InkKvFmt fmt = InkKvFmt::kQ4_0;  ///< how a row of keys and vals is laid out
     const float* rel_bias = nullptr; ///< n_rel values a distance, `extent` distances
     const float* gate = nullptr;     ///< rows * n_head * dim: out times sigmoid(gate); null: none
     float* out = nullptr;            ///< rows * n_head * dim

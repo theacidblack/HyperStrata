@@ -10,11 +10,6 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#if defined(STRATA_USE_HIP)
-#include "hip_prefill_gemm.cuh"
-#include "hip_split_attend.cuh"
-#include "hip_value_split.cuh"
-#endif
 
 #include <algorithm>
 #include <climits>
@@ -28,7 +23,6 @@ namespace strata::poly {
 namespace {
 
 constexpr int WARP = 32;
-constexpr int HC = 4;   // hyper-connection streams; the model's hc_mult, checked at load
 constexpr int KEY_BLOCK = 16;   // cache rows one block of dsa_keys_kernel copies
 // attn_score_kernel: a block's warps, a row and a group each; the values of a key a thread reads at a step; the
 // queries a key's values are kept for; attn_score_reg_kernel's rows a warp
@@ -279,199 +273,6 @@ __global__ void layer_norm_kernel(const float* __restrict__ x, const float* __re
     }
     const float scale = 1.0f / sqrtf(block_sum(v, part) / float(n) + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = (xr[i] - mean) * scale * w[i] + b[i];
-}
-
-// mix[o] = fn row o . r for o < n_mix; mix[n_mix] = sum of r^2 (the flat RMS norm's input)
-__global__ void hc_mix_kernel(const float* __restrict__ r, const float* __restrict__ fn, float* __restrict__ mix,
-                              int n, int n_mix) {
-    __shared__ float part[32];
-    const int o = blockIdx.x;
-    r += size_t(blockIdx.y) * n;
-    mix += size_t(blockIdx.y) * (n_mix + 1);
-    float acc = 0.0f;
-    if (o < n_mix) {
-        const float* fr = fn + size_t(o) * n;
-        for (int i = threadIdx.x; i < n; i += blockDim.x) acc += fr[i] * r[i];
-    } else {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) acc += r[i] * r[i];
-    }
-    acc = block_sum(acc, part);
-    if (threadIdx.x == 0) mix[o] = acc;
-}
-
-__device__ void comb_norm_cols(float* comb, float eps) {
-    for (int dst = 0; dst < HC; ++dst) {
-        float sum = eps;
-        for (int src = 0; src < HC; ++src) sum += comb[dst + HC * src];
-        const float inv = 1.0f / sum;
-        for (int src = 0; src < HC; ++src) comb[dst + HC * src] *= inv;
-    }
-}
-
-__device__ void comb_norm_rows(float* comb, float eps) {
-    for (int src = 0; src < HC; ++src) {
-        float sum = eps;
-        for (int dst = 0; dst < HC; ++dst) sum += comb[dst + HC * src];
-        const float inv = 1.0f / sum;
-        for (int dst = 0; dst < HC; ++dst) comb[dst + HC * src] *= inv;
-    }
-}
-
-__global__ void hc_read_kernel(const float* __restrict__ r, const float* __restrict__ mix,
-                               const float* __restrict__ scale, const float* __restrict__ base,
-                               float* __restrict__ hcw, float* __restrict__ cur, int n_embd, float norm_eps,
-                               float hc_eps, int iters) {
-    __shared__ float pre[HC];
-    r += size_t(blockIdx.y) * HC * n_embd;
-    mix += size_t(blockIdx.y) * (HC * (2 + HC) + 1);
-    hcw += size_t(blockIdx.y) * (HC + HC * HC);
-    cur += size_t(blockIdx.y) * n_embd;
-    if (threadIdx.x == 0) {
-        const float rs = 1.0f / sqrtf(mix[HC * (2 + HC)] / float(HC * n_embd) + norm_eps);
-        for (int h = 0; h < HC; ++h) pre[h] = sigmoid(mix[h] * rs * scale[0] + base[h]) + hc_eps;
-        if (blockIdx.x == 0) {
-            for (int h = 0; h < HC; ++h) hcw[h] = 2.0f * sigmoid(mix[HC + h] * rs * scale[1] + base[HC + h]);
-            float comb[HC * HC];
-            for (int src = 0; src < HC; ++src) {   // softmax over dst
-                float mx = -INFINITY;
-                for (int dst = 0; dst < HC; ++dst) {
-                    const int k = dst + HC * src;
-                    comb[k] = mix[2 * HC + k] * rs * scale[2] + base[2 * HC + k];
-                    mx = fmaxf(mx, comb[k]);
-                }
-                float sum = 0.0f;
-                for (int dst = 0; dst < HC; ++dst) {
-                    const int k = dst + HC * src;
-                    comb[k] = expf(comb[k] - mx);
-                    sum += comb[k];
-                }
-                const float inv = 1.0f / sum;
-                for (int dst = 0; dst < HC; ++dst) comb[dst + HC * src] = comb[dst + HC * src] * inv + hc_eps;
-            }
-            comb_norm_cols(comb, hc_eps);
-            for (int it = 1; it < iters; ++it) {
-                comb_norm_rows(comb, hc_eps);
-                comb_norm_cols(comb, hc_eps);
-            }
-            for (int k = 0; k < HC * HC; ++k) hcw[HC + k] = comb[k];
-        }
-    }
-    __syncthreads();
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_embd) return;
-    float s = 0.0f;
-    for (int h = 0; h < HC; ++h) s += r[size_t(h) * n_embd + i] * pre[h];
-    cur[i] = s;
-}
-
-__global__ void hc_post_kernel(const float* __restrict__ x, const float* __restrict__ hcw, float* r, int n_embd) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_embd) return;
-    x += size_t(blockIdx.y) * n_embd;
-    hcw += size_t(blockIdx.y) * (HC + HC * HC);
-    r += size_t(blockIdx.y) * HC * n_embd;
-    float in[HC], out[HC];
-    for (int s = 0; s < HC; ++s) in[s] = r[size_t(s) * n_embd + i];
-    const float xi = x[i];
-    for (int dst = 0; dst < HC; ++dst) {
-        float v = xi * hcw[dst];
-        for (int src = 0; src < HC; ++src) v += in[src] * hcw[HC + dst + HC * src];
-        out[dst] = v;
-    }
-    for (int s = 0; s < HC; ++s) r[size_t(s) * n_embd + i] = out[s];
-}
-
-// DeepSeek V4's output read: hc weights from mix (hc_mix_kernel's, n_mix = HC), then their sum of the streams.
-__global__ void hc_head_kernel(const float* __restrict__ r, const float* __restrict__ mix,
-                               const float* __restrict__ scale, const float* __restrict__ base, float* __restrict__ y,
-                               int n_embd, float norm_eps, float hc_eps) {
-    __shared__ float pre[HC];
-    r += size_t(blockIdx.y) * HC * n_embd;
-    mix += size_t(blockIdx.y) * (HC + 1);
-    if (threadIdx.x == 0) {
-        const float rs = 1.0f / sqrtf(mix[HC] / float(HC * n_embd) + norm_eps);
-        for (int h = 0; h < HC; ++h) pre[h] = sigmoid(mix[h] * rs * scale[0] + base[h]) + hc_eps;
-    }
-    __syncthreads();
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_embd) return;
-    float s = 0.0f;
-    for (int h = 0; h < HC; ++h) s += r[size_t(h) * n_embd + i] * pre[h];
-    y[size_t(blockIdx.y) * n_embd + i] = s;
-}
-
-__global__ void hc_mean_kernel(const float* __restrict__ r, float* __restrict__ y, int n_embd) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_embd) return;
-    r += size_t(blockIdx.y) * HC * n_embd;
-    float acc = r[i];
-    for (int s = 1; s < HC; ++s) acc += r[size_t(s) * n_embd + i];
-    y[size_t(blockIdx.y) * n_embd + i] = acc * (1.0f / HC);
-}
-
-// d_conv is 4: three past inputs per channel, then the new one.  A thread is a channel and walks the tokens.
-// The state as it is after each of the first n_snap tokens goes to snap, a state `stride` floats after the other.
-__global__ void kda_conv_kernel(const float* __restrict__ proj, float* __restrict__ state,
-                                const float* __restrict__ wq, const float* __restrict__ wk,
-                                const float* __restrict__ wv, float* __restrict__ out, int d_inner, int rows,
-                                float* __restrict__ snap, size_t stride, int n_snap) {
-    const int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= 3 * d_inner) return;
-    const int m = t / d_inner, c = t % d_inner;
-    const float* w = (m == 0 ? wq : m == 1 ? wk : wv) + 4 * size_t(c);
-    float* st = state + size_t(t) * 3;
-    float s0 = st[0], s1 = st[1], s2 = st[2];
-    const size_t first = size_t(m) * rows * d_inner + c;
-    for (int row = 0; row < rows; ++row) {
-        const size_t at = first + size_t(row) * d_inner;
-        const float x = proj[at];
-        const float y = s0 * w[0] + s1 * w[1] + s2 * w[2] + x * w[3];
-        s0 = s1;
-        s1 = s2;
-        s2 = x;
-        out[at] = y * sigmoid(y);
-        if (row < n_snap) {
-            float* m = snap + size_t(row) * stride + size_t(t) * 3;
-            m[0] = s0;
-            m[1] = s1;
-            m[2] = s2;
-        }
-    }
-    st[0] = s0;
-    st[1] = s1;
-    st[2] = s2;
-}
-
-// kda_conv_kernel for a call that leaves no snapshots: a thread a channel of a token, the inputs before the call's
-// first token from the state, the same sum in the same order (conv4_silu_rows_kernel's reason).
-__global__ void kda_conv_rows_kernel(const float* __restrict__ proj, const float* __restrict__ state,
-                                     const float* __restrict__ wq, const float* __restrict__ wk,
-                                     const float* __restrict__ wv, float* __restrict__ out, int d_inner, int rows) {
-    const int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= 3 * d_inner) return;
-    const int m = t / d_inner, c = t % d_inner, row = blockIdx.y;
-    const float* w = (m == 0 ? wq : m == 1 ? wk : wv) + 4 * size_t(c);
-    const float* st = state + size_t(t) * 3;
-    const size_t first = size_t(m) * rows * d_inner + c;
-    auto in = [&](int r) { return r >= 0 ? proj[first + size_t(r) * d_inner] : st[3 + r]; };
-    const float s0 = in(row - 3), s1 = in(row - 2), s2 = in(row - 1), x = proj[first + size_t(row) * d_inner];
-    const float y = s0 * w[0] + s1 * w[1] + s2 * w[2] + x * w[3];
-    out[first + size_t(row) * d_inner] = y * sigmoid(y);
-}
-
-// The state after the call: its last three inputs, the state's own where the call has fewer.
-__global__ void kda_conv_state_kernel(const float* __restrict__ proj, float* __restrict__ state, int d_inner,
-                                      int rows) {
-    const int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= 3 * d_inner) return;
-    const int m = t / d_inner, c = t % d_inner;
-    float* st = state + size_t(t) * 3;
-    const size_t first = size_t(m) * rows * d_inner + c;
-    auto in = [&](int r) { return r >= 0 ? proj[first + size_t(r) * d_inner] : st[3 + r]; };
-    const float a = in(rows - 3), b = in(rows - 2), d = in(rows - 1);
-    st[0] = a;
-    st[1] = b;
-    st[2] = d;
 }
 
 // One block per head, and a column of the state to every `lanes` threads of it: a thread holds every lanes-th
@@ -1629,29 +1430,46 @@ __global__ void attn_value_kernel(const float* __restrict__ score, const half* _
 }
 
 // attend() for a few tokens over the whole conversation, for heads of 64 values in groups of 4 (LFM2's) or of 128
-// in groups of 8 (Flint's): the keys in blocks of SPLIT_KEYS, a launch block each with a group and a token, which
-// scores them (half a warp a row of 64 values, a warp one of 128), takes the softmax's exponentials of its block for
-// each head (a warp a head) and their values; attn_join_kernel adds the blocks up.  For a token of these shapes the
-// score, softmax and value kernels launch 16 to 32 blocks, each walking the whole conversation.  A block's rows are
-// counted from the cache's first, so a token comes out the same whatever tokens the call has beside it.
+// in groups of 8 (Flint's): the keys in blocks of `split` (SPLIT_KEYS unless STRATA_Q4_SPLIT_KEYS says otherwise), a
+// launch block each with a group and a token, which scores them (half a warp a row of 64 values, a warp one of 128),
+// takes the softmax's exponentials of its block for each head (a warp a head) and their values; attn_join_kernel adds
+// the blocks up.  For a token of these shapes the score, softmax and value kernels launch 16 to 32 blocks, each walking
+// the whole conversation.  A block's rows are counted from the cache's first, so a token comes out the same whatever
+// tokens the call has beside it.
 constexpr int SPLIT_KEYS = 64;
+// STRATA_Q4_SPLIT_KEYS: the keys a block takes, 16 to 128.  Unset, a block takes SPLIT_KEYS as it always has.  The
+// array that holds a block's scores is sized for the largest the variable may ask for, so the setting moves only the
+// block size and the number of blocks a launch has, and no kernel works out a different number.
+constexpr int SPLIT_KEYS_MAX = 128;
+
+// The keys a block takes: STRATA_Q4_SPLIT_KEYS clamped to 16..128, or SPLIT_KEYS when it is unset.
+int split_keys() {
+    static const int sk = [] {
+        const char* e = std::getenv("STRATA_Q4_SPLIT_KEYS");
+        if (!e || !*e) return SPLIT_KEYS;
+        const int v = std::atoi(e), c = std::min(SPLIT_KEYS_MAX, std::max(16, v));
+        std::fprintf(stderr, "hyper: STRATA_Q4_SPLIT_KEYS=%d: %d keys a block of the split attention\n", v, c);
+        return c;
+    }();
+    return sk;
+}
 
 template <int DIM, int G>
 __global__ void __launch_bounds__(G * WARP)
 attn_split_kernel(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
                   float* __restrict__ part, int n_head, int kv_heads, long long pos, int first, int tokens, float scale,
-                  int blocks, const long long* __restrict__ at, const uint8_t* __restrict__ kq4 = nullptr,
+                  int blocks, int split, const long long* __restrict__ at, const uint8_t* __restrict__ kq4 = nullptr,
                   const uint16_t* __restrict__ kq4s = nullptr, const uint8_t* __restrict__ vq4 = nullptr,
                   const uint16_t* __restrict__ vq4s = nullptr) {
     constexpr int ROW = DIM / SCORE_VALUES, ROWS = WARP / ROW, WARPS = G, VALS = DIM / WARP;
     static_assert(ROW * ROWS == WARP && ROW % G == 0 && VALS % 2 == 0, "a row is half a warp or a warp, a warp a head");
-    __shared__ float e[G][SPLIT_KEYS];
+    __shared__ float e[G][SPLIT_KEYS_MAX];
     const int g = blockIdx.y, b = blockIdx.x, t = blockIdx.z, lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
     const int side = lane / ROW, rl = lane % ROW;
     const long long p = (at ? *at : pos) + first;
-    const int k0 = b * SPLIT_KEYS, span = int(p) + tokens;   // the call's tokens attend rows [0, span)
+    const int k0 = b * split, span = int(p) + tokens;   // the call's tokens attend rows [0, span)
     if (k0 >= span) return;
-    const int nk = min(SPLIT_KEYS, span - k0);
+    const int nk = min(split, span - k0);
     const int own = int(p) + t + 1;   // the token attends rows [0, own)
     const float* qt = q + ((size_t(first) + t) * n_head + g * G) * DIM + SCORE_VALUES * rl;
     float4 y[G];
@@ -1774,12 +1592,12 @@ constexpr int JOIN_WARPS = 16;
 template <int DIM>
 __global__ void __launch_bounds__(JOIN_WARPS * WARP)
 attn_join_kernel(const float* __restrict__ part, float* __restrict__ out, int n_head, long long pos, int first,
-                 int tokens, int blocks, const long long* __restrict__ at, const float* __restrict__ sinks) {
+                 int tokens, int blocks, int split, const long long* __restrict__ at, const float* __restrict__ sinks) {
     constexpr int VALS = DIM / WARP;
     __shared__ float top[JOIN_WARPS], sl[JOIN_WARPS], so[JOIN_WARPS][DIM];
     const int h = blockIdx.x, t = blockIdx.y, lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
     const long long p = (at ? *at : pos) + first;
-    const int used = int((p + tokens + SPLIT_KEYS - 1) / SPLIT_KEYS);   // the blocks the split kernel wrote
+    const int used = int((p + tokens + split - 1) / split);   // the blocks the split kernel wrote
     const float* pb = part + (size_t(t) * n_head + h) * blocks * (DIM + 2);
     float mx = -INFINITY;
     for (int b = threadIdx.x; b < used; b += JOIN_WARPS * WARP) mx = fmaxf(mx, pb[size_t(b) * (DIM + 2) + DIM]);
@@ -1984,58 +1802,6 @@ __global__ void attn_scale_kernel(float* out, const float* __restrict__ factor, 
     out[size_t(blockIdx.y) * dim + i] *= divide ? 1.0f / f : f;
 }
 
-#if defined(STRATA_USE_HIP)
-// STRATA_HIP_PREFILL_FP32 (attend_batch()): the same products on FP32 inputs.  On gfx1010 hipBLAS's FP32 products
-// run at about 4.5 to 5 TFLOPS where its FP16-input, FP32-sum ones reach 3 to 4 (there is no packed FP16 math with an
-// FP32 sum on the card), so the queries, the dequantized keys and values and the softmax's weights stay FP32.
-__global__ void attn_group_f32_kernel(const float* __restrict__ src, float* __restrict__ dst, int dim, int n_head,
-                                      int kv_heads, int tokens) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= dim) return;
-    dst[attn_by_group(blockIdx.y, n_head, kv_heads, tokens) * dim + i] = src[size_t(blockIdx.y) * dim + i];
-}
-
-__global__ void dequant_q8_f32_kernel(const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
-                                      float* __restrict__ out, int width, long long row) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= width) return;
-    const size_t r = (size_t) (row + blockIdx.y), at = r * width;
-    const float d = __half2float(__ushort_as_half(scales[r * (width >> 5) + (i >> 5)]));
-    out[(size_t) blockIdx.y * width + i] = (float) codes[at + i] * d;
-}
-
-// attn_softmax_block_kernel with the weights as floats, and their sum the sum of those.
-__global__ void attn_softmax_block_f32_kernel(const float* __restrict__ score, float* __restrict__ weight, int n_keys,
-                                              int ld, long long row0, long long pos, int first, int window,
-                                              int tokens, int per, long long last, float* top, float* sum,
-                                              float* shrink, bool fresh) {
-    __shared__ float part[8];
-    const int tok = first + (blockIdx.x % (tokens * per)) / per;
-    long long lo;
-    const int n = attn_rows(pos + tok, window, last, &lo);
-    const long long end = lo + n;
-    const int j0 = lo > row0 ? int(lo - row0) : 0, j1 = end - row0 < n_keys ? int(end - row0) : n_keys;
-    const float* row = score + size_t(blockIdx.x) * ld;   // a row of the block's columns lies `ld` floats on
-    float* w = weight + size_t(blockIdx.x) * ld;
-    float mx = -INFINITY;
-    for (int j = j0 + threadIdx.x; j < j1; j += blockDim.x) mx = fmaxf(mx, row[j]);
-    mx = block_max(mx, part);
-    const float before = fresh ? -INFINITY : top[blockIdx.x], now = fmaxf(before, mx);
-    float s = 0.0f;
-    for (int j = threadIdx.x; j < n_keys; j += blockDim.x) {
-        const float e = j >= j0 && j < j1 ? expf(row[j] - now) : 0.0f;
-        w[j] = e;
-        s += e;
-    }
-    s = block_sum(s, part);
-    if (threadIdx.x != 0) return;
-    const float f = mx == -INFINITY ? 1.0f : expf(before - now);
-    top[blockIdx.x] = now;
-    sum[blockIdx.x] = (fresh ? 0.0f : sum[blockIdx.x] * f) + s;
-    shrink[blockIdx.x] = f;
-}
-#endif
-
 // One m16n8k32 on the int8 tensor cores: A is [16][32] row-major (a query's codes), B is [8][32] (a key's codes,
 // and that is the column-major 32x8 the instruction asks for), C comes back as a 16x8 block of int32 in four
 // registers.  Both caches already lie in exactly these shapes, so nothing has to be shuffled into fragments.
@@ -2236,19 +2002,61 @@ attn_flash64_kernel(const float* __restrict__ q, const half* __restrict__ kcache
 #endif
 }
 
+// The eight values a batch's line of eight reads from a q4_0 cache row, dequantized exactly as dequant_q4_kernel()
+// dequantizes a row into the fp16 workspace: (nibble - 8) * __half2float(scale), the low nibble of byte (col & 15)
+// for a column in the block's first 16 values and the high one for the second (Kvq4's layout).  `row` is a whole KV
+// row of `width` values and `col` a multiple of 8, so eight bytes and one scale cover the line.
+__device__ __forceinline__ uint4 q4_line(const uint8_t* __restrict__ quants, const uint16_t* __restrict__ scales,
+                                         size_t row, int col, int width) {
+    const int blk = col >> 5, p = col & 31;
+    const unsigned long long b = *reinterpret_cast<const unsigned long long*>(
+        quants + row * (size_t) (width >> 1) + (size_t) blk * 16 + (p & 15));
+    const float d = __half2float(__ushort_as_half(scales[row * (size_t) (width >> 5) + blk]));
+    const int sh = p < 16 ? 0 : 4;   // a block's two halves of 16 values differ only in their nibble
+    uint32_t r[4];
+    for (int j = 0; j < 4; ++j) {
+        const int a = (int) ((b >> (8 * (2 * j) + sh)) & 0xF), c = (int) ((b >> (8 * (2 * j + 1) + sh)) & 0xF);
+        const __half2 h = __floats2half2_rn((float) (a - 8) * d, (float) (c - 8) * d);
+        r[j] = *reinterpret_cast<const uint32_t*>(&h);
+    }
+    return make_uint4(r[0], r[1], r[2], r[3]);
+}
+
+// The q8_0 line, as dequant_q8_kernel(): (float) code * __half2float(scale), 32 codes to a block.
+__device__ __forceinline__ uint4 q8_line(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
+                                         size_t row, int col, int width) {
+    const unsigned long long b =
+        *reinterpret_cast<const unsigned long long*>(codes + row * (size_t) width + col);
+    const float d = __half2float(__ushort_as_half(scales[row * (size_t) (width >> 5) + (col >> 5)]));
+    uint32_t r[4];
+    for (int j = 0; j < 4; ++j) {
+        const int a = (int8_t) (b >> (8 * (2 * j))), c = (int8_t) (b >> (8 * (2 * j + 1)));
+        const __half2 h = __floats2half2_rn((float) a * d, (float) c * d);
+        r[j] = *reinterpret_cast<const uint32_t*>(&h);
+    }
+    return make_uint4(r[0], r[1], r[2], r[3]);
+}
+
 // attend_batch() for heads of 128 values in groups of 8 (Flint's), the way attn_flash64_kernel goes, with a window
 // over a ring of rows and a sink a head: a launch block takes FLASH128_TOKENS tokens of a group, 64 rows of queries
 // with a token's 8 heads side by side, a warp two tokens, and walks the keys 64 at a time.  The walk starts at a
 // multiple of 64, so a token's keys go in the same blocks whatever tokens the call has beside it: a block it attends
 // none of changes none of its sums.  The two buffers of keys and values take 68 KiB, past the 48 a block has without
 // asking: the launch asks for them (attend_batch()).
+// QFMT names what the caches hold: 0 the fp16 halves where they lie, 1 a q4_0 row, 2 a q8_0 row.  A quantized row is
+// dequantized in registers into the same shared buffers by the same arithmetic the dequant + cuBLAS path used
+// (dequant_q4_kernel() / dequant_q8_kernel()), so only the read of a row changes: the blocks, window, ring, sink and
+// mask below are one code for every format.
 constexpr int FLASH128_TOKENS = 8, FLASH128_KEYS = 64, FLASH128_ROW = 128 + 8;
 constexpr int FLASH128_SMEM = 2 * 2 * FLASH128_KEYS * FLASH128_ROW * int(sizeof(half));
 
+template <int QFMT>
 __global__ void __launch_bounds__(4 * WARP)
 attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
-                     float* __restrict__ out, int rows, int n_head, int kv_heads, long long pos, float scale_log2,
-                     int window, int ring, const float* __restrict__ sinks) {
+                     const uint8_t* __restrict__ kcodes, const uint16_t* __restrict__ kscales,
+                     const uint8_t* __restrict__ vcodes, const uint16_t* __restrict__ vscales, float* __restrict__ out,
+                     int rows, int n_head, int kv_heads, long long pos, float scale_log2, int window, int ring,
+                     const float* __restrict__ sinks) {
 #if STRATA_POLY_MMA
     constexpr int DIM = 128, G = 8, KEYS = FLASH128_KEYS, ROW = FLASH128_ROW;
     extern __shared__ __align__(16) half flash_sm[];
@@ -2273,13 +2081,39 @@ attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcach
     const long long hi = pos + min(t0 + FLASH128_TOKENS, rows);
     const long long lo = window > 0 ? max(0LL, pos + t0 - window + 1) : 0;
     const auto fetch = [&](int buf, long long k0) {
-        for (int i = threadIdx.x; i < KEYS * DIM / 8; i += 4 * WARP) {
-            const int r = i / (DIM / 8), c = 8 * (i % (DIM / 8));
-            const long long key = k0 + r;
-            const bool whole = key >= lo && key < hi;   // the others are zeros, which no weight reads
-            const size_t at = whole ? (size_t(ring > 0 ? key % ring : key) * kv_heads + g) * DIM + c : 0;
-            flash_copy(&ks[buf][r][c], kcache + at, whole);
-            flash_copy(&vs[buf][r][c], vcache + at, whole);
+        if constexpr (QFMT == 0) {
+            for (int i = threadIdx.x; i < KEYS * DIM / 8; i += 4 * WARP) {
+                const int r = i / (DIM / 8), c = 8 * (i % (DIM / 8));
+                const long long key = k0 + r;
+                const bool whole = key >= lo && key < hi;   // the others are zeros, which no weight reads
+                const size_t at = whole ? (size_t(ring > 0 ? key % ring : key) * kv_heads + g) * DIM + c : 0;
+                flash_copy(&ks[buf][r][c], kcache + at, whole);
+                flash_copy(&vs[buf][r][c], vcache + at, whole);
+            }
+        } else {
+            // A quantized row keeps its own layout, so it is read and dequantized in registers and stored as the
+            // halves the products read: no cp.async.  The row and the column are the fp16 path's `at`, so a value
+            // that path reads is the one read here, and a row the walk excludes is zeros here too.
+            const int width = kv_heads * DIM;   // a cache row's values, which a quantized row's blocks cover
+            for (int i = threadIdx.x; i < KEYS * DIM / 8; i += 4 * WARP) {
+                const int r = i / (DIM / 8), c = 8 * (i % (DIM / 8));
+                const long long key = k0 + r;
+                const bool whole = key >= lo && key < hi;
+                const size_t row = (size_t) (ring > 0 ? key % ring : key);
+                const int col = g * DIM + c;
+                const uint4 zero = make_uint4(0, 0, 0, 0);
+                if constexpr (QFMT == 1) {
+                    *reinterpret_cast<uint4*>(&ks[buf][r][c]) =
+                        whole ? q4_line(kcodes, kscales, row, col, width) : zero;
+                    *reinterpret_cast<uint4*>(&vs[buf][r][c]) =
+                        whole ? q4_line(vcodes, vscales, row, col, width) : zero;
+                } else {
+                    *reinterpret_cast<uint4*>(&ks[buf][r][c]) =
+                        whole ? q8_line(kcodes, kscales, row, col, width) : zero;
+                    *reinterpret_cast<uint4*>(&vs[buf][r][c]) =
+                        whole ? q8_line(vcodes, vscales, row, col, width) : zero;
+                }
+            }
         }
         flash_commit();
     };
@@ -2357,8 +2191,9 @@ attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcach
             *reinterpret_cast<float2*>(y + 8 * n) = make_float2(o[n][2 * i] * f / l[i], o[n][2 * i + 1] * f / l[i]);
     }
 #else
-    (void) q, (void) kcache, (void) vcache, (void) out, (void) rows, (void) n_head, (void) kv_heads, (void) pos,
-        (void) scale_log2, (void) window, (void) ring, (void) sinks;   // never launched without the tensor cores
+    (void) q, (void) kcache, (void) vcache, (void) kcodes, (void) kscales, (void) vcodes, (void) vscales, (void) out,
+        (void) rows, (void) n_head, (void) kv_heads, (void) pos, (void) scale_log2, (void) window, (void) ring,
+        (void) sinks;   // never launched without the tensor cores
 #endif
 }
 
@@ -2918,42 +2753,6 @@ void layer_norm(const float* x, const float* w, const float* b, float* y, int n,
     layer_norm_kernel<<<rows, 128, 0, cs(stream)>>>(x, w, b, y, n, eps);
 }
 
-void hc_pre(const float* r, const float* fn, const float* scale, const float* base, float* mix, float* hcw,
-            float* cur, int n_embd, int rows, float norm_eps, float hc_eps, int sinkhorn_iters, void* stream) {
-    const int n_mix = HC * (2 + HC);
-    hc_mix_kernel<<<dim3(n_mix + 1, rows), sum_threads(HC * n_embd), 0, cs(stream)>>>(r, fn, mix, HC * n_embd, n_mix);
-    hc_read_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(r, mix, scale, base, hcw, cur, n_embd,
-                                                                         norm_eps, hc_eps, sinkhorn_iters);
-}
-
-void hc_post(const float* x, const float* hcw, float* r, int n_embd, int rows, void* stream) {
-    hc_post_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(x, hcw, r, n_embd);
-}
-
-void hc_mean(const float* r, float* y, int n_embd, int rows, void* stream) {
-    hc_mean_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(r, y, n_embd);
-}
-
-void hc_head(const float* r, const float* fn, const float* scale, const float* base, float* mix, float* y,
-             int n_embd, int rows, float norm_eps, float hc_eps, void* stream) {
-    hc_mix_kernel<<<dim3(HC + 1, rows), sum_threads(HC * n_embd), 0, cs(stream)>>>(r, fn, mix, HC * n_embd, HC);
-    hc_head_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(r, mix, scale, base, y, n_embd, norm_eps,
-                                                                         hc_eps);
-}
-
-void kda_conv(const float* proj, float* state, const float* wq, const float* wk, const float* wv, float* out,
-              int d_inner, int rows, void* stream, float* snap, size_t stride, int n_snap) {
-    if (rows <= 0) return;
-    if (rows >= CONV_ROWS && (!snap || n_snap <= 0)) {
-        kda_conv_rows_kernel<<<dim3(grid(3 * d_inner, 256), rows), 256, 0, cs(stream)>>>(proj, state, wq, wk, wv, out,
-                                                                                        d_inner, rows);
-        kda_conv_state_kernel<<<grid(3 * d_inner, 256), 256, 0, cs(stream)>>>(proj, state, d_inner, rows);
-        return;
-    }
-    kda_conv_kernel<<<grid(3 * d_inner, 256), 256, 0, cs(stream)>>>(proj, state, wq, wk, wv, out, d_inner, rows,
-                                                                    snap, stride, n_snap);
-}
-
 void kda_step(float* qkv, float* g1, const float* a, const float* beta, float* s, const float* g2,
               const float* o_norm, float* out, int head_dim, int n_head, int rows, float gate_lower_bound,
               float norm_eps, void* stream, float* snap, size_t stride, int n_snap) {
@@ -3260,28 +3059,11 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     const bool kq = kq8.codes != nullptr, vq = vq8.codes != nullptr;
     const bool k4 = kq4.quants != nullptr, v4 = vq4.quants != nullptr;
     // attn_split_kernel, a launch as many tokens as score has room for every block's sums of at the longest the call
-    // can attend
-    const int most = grid(size_t(at ? room : pos + rows), SPLIT_KEYS);
+    // can attend.  STRATA_Q4_SPLIT_KEYS sets the keys a block takes (16..128; 64 when unset).
+    const int sk = split_keys();
+    const int most = grid(size_t(at ? room : pos + rows), sk);
     const int fit = (int) std::min<size_t>(chunk, score_floats / (size_t(n_head) * most * (dim + 2)));
     const bool split64 = dim == 64 && per == 4, split128 = dim == 128 && per == 8;
-#if defined(STRATA_USE_HIP)
-    // STRATA_HIP_SPLIT_ATTEND=1 (opt-in): up to 4 tokens over a long q8_0 cache, heads of 256 values in groups of 8, in one flash-decoding pass that
-    // reads each key and value once for all the tokens (hip_split_attend.cuh).  `part_floats` of `score` hold its partial sums.
-    if (kq && vq && part_floats > 0 && hip_split_attend::requested(std::getenv("STRATA_HIP_SPLIT_ATTEND"))) {
-        const int all = int(at ? room : pos + rows);
-        if (all >= 4096 && hip_split_attend::fits(dim, n_head, kv_heads, all, std::min(rows, hip_split_attend::kMaxRows), window, ring, whole,
-                                                  sinks != nullptr, part_floats)) {
-            for (int first = 0, c = 0; first < rows; first += c) {
-                c = std::min(rows - first, hip_split_attend::kMaxRows);
-                const int keys = int(at ? room : pos + first + c);
-                hip_split_attend::run(q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, score, out, n_head, kv_heads, (long long) pos, first, c,
-                                      scale, (keys + hip_split_attend::kKeys - 1) / hip_split_attend::kKeys, at, (hipStream_t) cs(stream),
-                                      hip_split_attend::mode(std::getenv("STRATA_HIP_SPLIT_ATTEND")));
-            }
-            return;
-        }
-    }
-#endif
     // a q4 cache takes the blocks of rows where heads are 128 values in groups of 8 (Flint's full layers).
     // STRATA_Q4_SPLIT=0 keeps the plain kernel, the control arm of a same-binary measurement.
     static const bool q4_split = [] {
@@ -3292,20 +3074,20 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
         (!(k4 || v4) || split128)) {
         for (int first = 0, c = 0; first < rows; first += c) {
             c = std::min(fit, rows - first);
-            const int blocks = grid(size_t(at ? room : pos + first + c), SPLIT_KEYS);
+            const int blocks = grid(size_t(at ? room : pos + first + c), sk);
             const dim3 split(blocks, kv_heads, c), join(n_head, c);
             if (split64) {
                 attn_split_kernel<64, 4><<<split, 4 * WARP, 0, cs(stream)>>>(
                     q, (const half*) kcache, (const half*) vcache, score, n_head, kv_heads, (long long) pos, first, c,
-                    scale, blocks, at);
+                    scale, blocks, sk, at);
                 attn_join_kernel<64><<<join, JOIN_WARPS * WARP, 0, cs(stream)>>>(score, out, n_head, (long long) pos,
-                                                                                 first, c, blocks, at, sinks);
+                                                                                 first, c, blocks, sk, at, sinks);
             } else {
                 attn_split_kernel<128, 8><<<split, 8 * WARP, 0, cs(stream)>>>(
                     q, (const half*) kcache, (const half*) vcache, score, n_head, kv_heads, (long long) pos, first, c,
-                    scale, blocks, at, kq4.quants, kq4.scales, vq4.quants, vq4.scales);
+                    scale, blocks, sk, at, kq4.quants, kq4.scales, vq4.quants, vq4.scales);
                 attn_join_kernel<128><<<join, JOIN_WARPS * WARP, 0, cs(stream)>>>(score, out, n_head, (long long) pos,
-                                                                                  first, c, blocks, at, sinks);
+                                                                                  first, c, blocks, sk, at, sinks);
             }
         }
         return;
@@ -3366,14 +3148,6 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
         // slower, for three or four tokens and for Gemma 4's full layers faster.
         // The scores are dead after softmax. Reuse them for the partial sums,
         // leaving the transposed weights behind them intact. Off by default.
-#if defined(STRATA_USE_HIP)
-        if (wt && !k4 && !v4 && hip_value_split::requested(std::getenv("STRATA_HIP_VALUE_SPLIT")) &&
-            hip_value_split::fits(dim, n_head, kv_heads, keys, c, window, ring, whole, size_t(wt - score))) {
-            hip_value_split::run(wt, vcache, vq8.codes, vq8.scales, score, out, keys, n_head, kv_heads, first, c,
-                                 (long long) pos, at, (hipStream_t) stream);
-            continue;
-        }
-#endif
         const int dims = grid(dim, VALUE_DIMS);
         if (wt && blocks > 1 && kv_heads * dims * grid(blocks, 2) >= 32) {
             if (v4)
@@ -3451,7 +3225,7 @@ __global__ void dequant_q4_kernel(const uint8_t* __restrict__ quants, const uint
 }
 
 size_t attend_split_floats(int chunk, int n_head, int max_rows, int dim) {
-    return size_t(chunk) * n_head * grid(size_t(max_rows), SPLIT_KEYS) * (dim + 2);
+    return size_t(chunk) * n_head * grid(size_t(max_rows), split_keys()) * (dim + 2);
 }
 
 // ---------------------------------------------- the int8 attention caches' readers (--kv int8 / int8k)
@@ -4099,9 +3873,8 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
     const int per = n_head / kv_heads, width = kv_heads * dim;
     if ((kq8.codes && kq4.quants) || (vq8.codes && vq4.quants))
         throw std::invalid_argument("attend_batch: a cache is q8 or q4, never both");
-    // The fp16-only dim==64 fast path reads the fp16 caches, which are null under q8 (a q8 cache is load-restricted
-    // to qwen35moe's head_dim 128, so it never reaches here); guard explicitly so it is provably not taken for q8.
-    // A q4 cache is load-restricted the same way, so the path stays fp16-only under q4 too.
+    // The fp16-only dim==64 fast path reads the fp16 caches, which are null under q8 or q4 (a quantized cache is
+    // restricted to a row of whole 32-value blocks); guard explicitly so it is provably not taken for either.
     if (dim == 64 && per == 4 && window == 0 && ring == 0 && !whole && !sinks && kq8.codes == nullptr &&
         vq8.codes == nullptr && kq4.quants == nullptr && vq4.quants == nullptr &&
         tensor_cores()) {
@@ -4110,16 +3883,56 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             scale * 1.44269504f);
         return;
     }
-    if (dim == 128 && per == 8 && !whole && kq8.codes == nullptr && vq8.codes == nullptr &&
-        kq4.quants == nullptr && vq4.quants == nullptr && kernels_ptx() >= 80) {
+    // The dim==128 fast path reads an fp16 cache's halves where they lie, and a q4_0 or q8_0 row dequantized in
+    // registers by dequant_q4_kernel()/dequant_q8_kernel()'s arithmetic, so a quantized prompt batch skips the
+    // workspace and the cuBLAS products.  Flint is the family this is for: 32 heads, 4 KV heads, a 513-row window,
+    // a sink a head.  STRATA_FATTN_Q4=0 keeps a quantized batch on the dequant + cuBLAS path for an A/B and a
+    // rollback without a rebuild; read once here.  It is safe to default on: the kernel's blocks, window, ring, sink
+    // and mask are one code for every format, and q4_line()/q8_line() follow dequant_q4_kernel()/dequant_q8_kernel()
+    // value for value (poly_sink_attend_test compares a q4_0 and a q8_0 batch with attend()'s plain kernels).
+    static const bool flash128_quant = [] {
+        const char* e = std::getenv("STRATA_FATTN_Q4");
+        return !(e && std::atoi(e) == 0);
+    }();
+    const bool f16 = kq8.codes == nullptr && vq8.codes == nullptr && kq4.quants == nullptr && vq4.quants == nullptr;
+    const bool f4 = kq4.quants != nullptr && vq4.quants != nullptr && kq8.codes == nullptr && vq8.codes == nullptr;
+    const bool f8 = kq8.codes != nullptr && vq8.codes != nullptr && kq4.quants == nullptr && vq4.quants == nullptr;
+    if (dim == 128 && per == 8 && !whole && (f4 || f8)) {   // said once, whichever way it goes
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "hyper: STRATA_FATTN_Q4: a q4_0/q8_0 dim-128 prompt batch %s\n",
+                         !flash128_quant ? "through attend_batch() (STRATA_FATTN_Q4=0)"
+                         : kernels_ptx() >= 80
+                             ? "through attn_flash128_kernel (STRATA_FATTN_Q4=0 keeps attend_batch())"
+                             : "through attend_batch() (this card has no kernel for it)");
+        }
+    }
+    if (dim == 128 && per == 8 && !whole && kernels_ptx() >= 80 && (f16 || (flash128_quant && (f4 || f8)))) {
         // the device's own setting: asked on whichever card the call is for
-        const cudaError_t e =
-            cudaFuncSetAttribute(attn_flash128_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH128_SMEM);
-        if (e != cudaSuccess)
-            throw std::runtime_error(std::string("attend_batch: shared memory: ") + cudaGetErrorString(e));
-        attn_flash128_kernel<<<dim3(grid(rows, FLASH128_TOKENS), kv_heads), 4 * WARP, FLASH128_SMEM, cs(stream)>>>(
-            q, (const half*) kcache, (const half*) vcache, out, rows, n_head, kv_heads, (long long) pos,
-            scale * 1.44269504f, window, ring, sinks);
+        const auto ask_smem = [](auto fn) {
+            const cudaError_t e =
+                cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH128_SMEM);
+            if (e != cudaSuccess)
+                throw std::runtime_error(std::string("attend_batch: shared memory: ") + cudaGetErrorString(e));
+        };
+        const dim3 g(grid(rows, FLASH128_TOKENS), kv_heads);
+        if (f16) {
+            ask_smem(attn_flash128_kernel<0>);
+            attn_flash128_kernel<0><<<g, 4 * WARP, FLASH128_SMEM, cs(stream)>>>(
+                q, (const half*) kcache, (const half*) vcache, nullptr, nullptr, nullptr, nullptr, out, rows, n_head,
+                kv_heads, (long long) pos, scale * 1.44269504f, window, ring, sinks);
+        } else if (f4) {
+            ask_smem(attn_flash128_kernel<1>);
+            attn_flash128_kernel<1><<<g, 4 * WARP, FLASH128_SMEM, cs(stream)>>>(
+                q, nullptr, nullptr, kq4.quants, kq4.scales, vq4.quants, vq4.scales, out, rows, n_head, kv_heads,
+                (long long) pos, scale * 1.44269504f, window, ring, sinks);
+        } else {
+            ask_smem(attn_flash128_kernel<2>);
+            attn_flash128_kernel<2><<<g, 4 * WARP, FLASH128_SMEM, cs(stream)>>>(
+                q, nullptr, nullptr, (const uint8_t*) kq8.codes, kq8.scales, (const uint8_t*) vq8.codes, vq8.scales,
+                out, rows, n_head, kv_heads, (long long) pos, scale * 1.44269504f, window, ring, sinks);
+        }
         return;
     }
     const cublasHandle_t h = (cublasHandle_t) blas;
@@ -4140,30 +3953,10 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
     // The products take halves and sum floats, on the tensor cores: the cache's rows as they lie there, the
     // queries and the softmax's weights rounded.  Two thirds of the scratch are for a block's scores, the rest
     // for their weights.
-#if defined(STRATA_USE_HIP)
-    // STRATA_HIP_PREFILL_FP32=1: the products on FP32 inputs (see attn_group_f32_kernel).  Needs a q8 cache whose
-    // workspace holds a block of FP32 rows, and scratch for the grouped queries; the scores and the weights then
-    // take half of what is left each.
-    // =2: our own kernels (hip_prefill_gemm.cuh) read the q8 cache as it lies, with no FP32 copy of it and no workspace.
-    const char* fp32_env = std::getenv("STRATA_HIP_PREFILL_FP32");
-    const int level = fp32_env && !fp32_env[1] && (fp32_env[0] == '1' || fp32_env[0] == '2') ? fp32_env[0] - '0' : 0;
-    const size_t qres = std::max<size_t>(kAttendResults / sizeof(float), size_t(16) * n_head * dim);
-    const int work_rows_f = width > 0 ? (int) std::min<size_t>(work_halves / 2 / (size_t) width, (size_t) INT_MAX) : 0;
-    const size_t chunk_max = std::max<size_t>(16, kAttendResults / (size_t(n_head) * dim * sizeof(float)));
-    const size_t cells_f = ((score_floats > qres ? score_floats - qres : 0) / 2) & ~size_t(3);   // a multiple of 4: the floats are read 4 at a time
-    // level 2: the head's values in whole blocks of 32 for the scales, and a block of at least 64 keys at the largest chunk
-    const bool own = level == 2 && kq && vq && dim % 32 == 0 && width % 32 == 0 && score_floats >= 4 * qres &&
-                     cells_f / n_head >= 64 * chunk_max;
-    const bool f32 = own || (level >= 1 && kq && vq && work_rows_f >= 256 && score_floats >= 4 * qres);
-    const size_t cells = f32 ? cells_f : score_floats / 3 * 2;
-    float* weight32 = score + cells;
-    float* qg32 = score + 2 * cells;   // the grouped queries as floats, in the scratch past the scores and weights
-#else
     const bool own = false;
     const bool f32 = false;
     const int work_rows_f = 0;
     const size_t cells = score_floats / 3 * 2;
-#endif
     half* weight = (half*) (score + cells);
     for (int first = 0, c = 0; first < rows; first += c) {
         // every token left, unless a grid's 65535 rows or the scratch for one row's scores is less, or the results
@@ -4179,12 +3972,6 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
         float* top = og + heads * dim;       // a token and head's largest score so far, the sum of its weights
         float* sum = top + heads;            // against it, and what a block of rows makes the sums before it worth
         float* shrink = sum + heads;
-#if defined(STRATA_USE_HIP)
-        if (f32)
-            attn_group_f32_kernel<<<dim3(grid(dim, 256), c * n_head), 256, 0, cs(stream)>>>(
-                q + size_t(first) * n_head * dim, qg32, dim, n_head, kv_heads, c);
-        else
-#endif
         attn_group_kernel<<<dim3(grid(dim, 256), c * n_head), 256, 0, cs(stream)>>>(q + size_t(first) * n_head * dim,
                                                                                    qg, dim, n_head, kv_heads, c);
         // The rows go a block at a time, as many as have their scores in the scratch, so that a product has the
@@ -4200,53 +3987,6 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             m = (int) std::min<long long>(std::min(block, n_keys - k0), ring > 0 ? ring - row : n_keys);
             if (!own && (kq || vq || k4 || v4) && m > (f32 ? work_rows_f : work_rows))
                 m = f32 ? work_rows_f : work_rows;   // the workspace's rows cap the block
-#if defined(STRATA_USE_HIP)
-            // a product whose leading dimension is a multiple of 1024 runs the values' FP32 product at half its speed
-            if (own) {
-                // our kernels: scores S[n][m] and weights W[n][m] a column apart by mp floats (a multiple of 4), read the q8 cache's rows
-                const int mp = (m + 3) & ~3;
-                hip_prefill_gemm::Args as{};
-                as.codes = kq8.codes; as.scales = kq8.scales; as.row0 = row; as.width = width; as.dim = dim;
-                as.B = qg32; as.b_stride = cols * dim; as.ldb = dim; as.C = score; as.c_stride = cols * mp; as.ldc = mp;
-                as.M = m; as.N = (int) cols; as.K = dim; as.alpha = scale; as.accumulate = 0;
-                hip_prefill_gemm::gemm_q8<true><<<dim3(((int) cols + 127) / 128, (m + 127) / 128, kv_heads), 256, 0,
-                                                  cs(stream)>>>(as);
-                attn_softmax_block_f32_kernel<<<c * n_head, 128, 0, cs(stream)>>>(
-                    score, weight32, m, mp, lo0 + k0, (long long) pos, first, window, c, per, last, top, sum, shrink,
-                    k0 == 0);
-                if (k0 > 0)
-                    attn_scale_kernel<<<dim3(grid(dim, 256), c * n_head), 256, 0, cs(stream)>>>(og, shrink, dim, false);
-                hip_prefill_gemm::Args av{};
-                av.codes = vq8.codes; av.scales = vq8.scales; av.row0 = row; av.width = width; av.dim = dim;
-                av.B = weight32; av.b_stride = cols * mp; av.ldb = mp; av.C = og; av.c_stride = cols * dim; av.ldc = dim;
-                av.M = dim; av.N = (int) cols; av.K = m; av.alpha = 1.0f; av.accumulate = k0 > 0 ? 1 : 0;
-                hip_prefill_gemm::gemm_q8<false><<<dim3(((int) cols + 127) / 128, (dim + 127) / 128, kv_heads), 256, 0,
-                                                   cs(stream)>>>(av);
-                continue;
-            }
-            // a product whose leading dimension is a multiple of 1024 runs the values' FP32 product at half its speed
-            if (f32 && m > 16 && m % 1024 == 0) m -= 16;
-            if (f32) {
-                dequant_q8_f32_kernel<<<dim3(grid(width, 256), m), 256, 0, cs(stream)>>>(kq8.codes, kq8.scales,
-                                                                                       (float*) kwork, width, row);
-                dequant_q8_f32_kernel<<<dim3(grid(width, 256), m), 256, 0, cs(stream)>>>(vq8.codes, vq8.scales,
-                                                                                       (float*) vwork, width, row);
-                blas_ck(cublasSgemmStridedBatched(h, CUBLAS_OP_T, CUBLAS_OP_N, m, (int) cols, dim, &scale,
-                                                  (const float*) kwork, width, dim, qg32, dim, cols * dim, &zero, score,
-                                                  m, cols * m, kv_heads),
-                        "attention scores");
-                attn_softmax_block_f32_kernel<<<c * n_head, 128, 0, cs(stream)>>>(
-                    score, weight32, m, m, lo0 + k0, (long long) pos, first, window, c, per, last, top, sum, shrink,
-                    k0 == 0);
-                if (k0 > 0)
-                    attn_scale_kernel<<<dim3(grid(dim, 256), c * n_head), 256, 0, cs(stream)>>>(og, shrink, dim, false);
-                blas_ck(cublasSgemmStridedBatched(h, CUBLAS_OP_N, CUBLAS_OP_N, dim, (int) cols, m, &one,
-                                                  (const float*) vwork, width, dim, weight32, m, cols * m,
-                                                  k0 > 0 ? &one : &zero, og, dim, cols * dim, kv_heads),
-                        "attention values");
-                continue;
-            }
-#endif
             // a q8/q4 cache's rows are dequantized into the workspace the products read as an fp16 cache
             if (kq)
                 dequant_q8_kernel<<<dim3(grid(width, 256), m), 256, 0, cs(stream)>>>(kq8.codes, kq8.scales,

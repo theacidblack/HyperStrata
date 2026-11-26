@@ -134,6 +134,26 @@ __global__ void dequant_kernel(const int8_t* __restrict__ codes, const uint16_t*
     out[size_t(r) * width + i] = x;
 }
 
+// rows [row, row + valid) of a q4_0 cache as fp16, and zeros on, as dequant_kernel does for q8_0: 16 bytes a block of
+// 32 values, values j and j + 16 in byte j's low and high nibbles, (nibble - 8) * the block's scale.  The read the
+// decode kernel makes in registers (fdec_kernel's q4nib/q4_h2/scale_of) and attend_batch()'s (kernels.cu:3524-3533),
+// so a q4_0 prompt batch and a q4_0 decode see the same values.
+__global__ void dequant_q4_kernel(const uint8_t* __restrict__ quants, const uint16_t* __restrict__ scales,
+                                  half* __restrict__ out, int width, long long row, int valid) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) return;
+    const int r = blockIdx.y;
+    half x = __float2half(0.0f);
+    if (r < valid) {
+        const int blk = i >> 5, p = i & 31;
+        const size_t at = size_t(row + r);
+        const uint8_t byte = quants[at * (size_t) (width / 2) + (size_t) blk * 16 + (size_t) (p & 15)];
+        const float d = __half2float(__ushort_as_half(scales[at * (size_t) (width / 32) + blk]));
+        x = __float2half((float) ((p < 16 ? (byte & 0xF) : (byte >> 4)) - 8) * d);
+    }
+    out[size_t(r) * width + i] = x;
+}
+
 // The last step of keys a tile of tokens reads in the causal block: token j sees the keys up to j + delta.
 template <int Cols1>
 __global__ void kv_max_kernel(int* __restrict__ kv_max, int tiles, int n, long long delta, int keys, int step) {
@@ -158,11 +178,13 @@ __global__ void merge_kernel(float* __restrict__ out, float2* __restrict__ meta,
     if (threadIdx.x == 0) meta[row] = make_float2(top, wa + wb);
 }
 
-// The q8 cache (kq8, vq8) or the fp16 one (keys, vals): an fp16 cache's whole steps before pos are read where they
-// lie, in one block, and only the last block is copied into the scratch.
+// The cache: q8_0 (kq8, vq8), q4_0 (kq4, vq4) or fp16 (keys, vals).  An fp16 cache's whole steps before pos are read
+// where they lie, in one block, and only the last block is copied into the scratch; a q8/q4 block is dequantized into
+// the scratch a row at a time.
 template <int Group>
-bool run(const float* q, Kvq8 kq8, Kvq8 vq8, const half* keys, const half* vals, int64_t pos, int n, float* out,
-         int dim, int n_head, int kv_heads, float scale, float* scratch, size_t scratch_floats, void* stream) {
+bool run(const float* q, Kvq8 kq8, Kvq8 vq8, Kvq4 kq4, Kvq4 vq4, const half* keys, const half* vals, int64_t pos, int n,
+         float* out, int dim, int n_head, int kv_heads, float scale, float* scratch, size_t scratch_floats,
+         void* stream) {
     if (n <= 0 || !fattn_fits(dim, n_head, kv_heads, n, scratch_floats)) return false;
     constexpr int kCols1 = kCols / Group;
     const auto kKernel = flash_attn_ext_f16<kD, kD, kCols1, Group, false, false, false>;
@@ -199,6 +221,9 @@ bool run(const float* q, Kvq8 kq8, Kvq8 vq8, const half* keys, const half* vals,
         const half* vb = vw;
         if (keys && !last) {
             kb = keys, vb = vals;
+        } else if (kq4.quants) {
+            dequant_q4_kernel<<<dim3(grid(width, 256), nk), 256, 0, s>>>(kq4.quants, kq4.scales, kw, width, k0, (int) m);
+            dequant_q4_kernel<<<dim3(grid(width, 256), nk), 256, 0, s>>>(vq4.quants, vq4.scales, vw, width, k0, (int) m);
         } else {
             dequant_kernel<<<dim3(grid(width, 256), nk), 256, 0, s>>>(kq8.codes, kq8.scales, keys, kw, width, k0,
                                                                       (int) m);
@@ -602,20 +627,30 @@ bool fattn_q8(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n, float* out
               float scale, float* scratch, size_t scratch_floats, void* stream) {
     return kq8.codes && vq8.codes &&
            (n_head == 16 * kv_heads
-                ? run<16>(q, kq8, vq8, nullptr, nullptr, pos, n, out, dim, n_head, kv_heads, scale, scratch,
-                          scratch_floats, stream)
-                : run<8>(q, kq8, vq8, nullptr, nullptr, pos, n, out, dim, n_head, kv_heads, scale, scratch,
-                         scratch_floats, stream));
+                ? run<16>(q, kq8, vq8, Kvq4{}, Kvq4{}, nullptr, nullptr, pos, n, out, dim, n_head, kv_heads, scale,
+                          scratch, scratch_floats, stream)
+                : run<8>(q, kq8, vq8, Kvq4{}, Kvq4{}, nullptr, nullptr, pos, n, out, dim, n_head, kv_heads, scale,
+                         scratch, scratch_floats, stream));
+}
+
+bool fattn_q4(const float* q, Kvq4 kq4, Kvq4 vq4, int64_t pos, int n, float* out, int dim, int n_head, int kv_heads,
+              float scale, float* scratch, size_t scratch_floats, void* stream) {
+    return kq4.quants && kq4.scales && vq4.quants && vq4.scales &&
+           (n_head == 16 * kv_heads
+                ? run<16>(q, Kvq8{}, Kvq8{}, kq4, vq4, nullptr, nullptr, pos, n, out, dim, n_head, kv_heads, scale,
+                          scratch, scratch_floats, stream)
+                : run<8>(q, Kvq8{}, Kvq8{}, kq4, vq4, nullptr, nullptr, pos, n, out, dim, n_head, kv_heads, scale,
+                         scratch, scratch_floats, stream));
 }
 
 bool fattn_f16(const float* q, const uint16_t* keys, const uint16_t* vals, int64_t pos, int n, float* out, int dim,
                int n_head, int kv_heads, float scale, float* scratch, size_t scratch_floats, void* stream) {
     return keys && vals &&
            (n_head == 16 * kv_heads
-                ? run<16>(q, Kvq8{}, Kvq8{}, (const half*) keys, (const half*) vals, pos, n, out, dim, n_head,
-                          kv_heads, scale, scratch, scratch_floats, stream)
-                : run<8>(q, Kvq8{}, Kvq8{}, (const half*) keys, (const half*) vals, pos, n, out, dim, n_head,
-                         kv_heads, scale, scratch, scratch_floats, stream));
+                ? run<16>(q, Kvq8{}, Kvq8{}, Kvq4{}, Kvq4{}, (const half*) keys, (const half*) vals, pos, n, out, dim,
+                          n_head, kv_heads, scale, scratch, scratch_floats, stream)
+                : run<8>(q, Kvq8{}, Kvq8{}, Kvq4{}, Kvq4{}, (const half*) keys, (const half*) vals, pos, n, out, dim,
+                         n_head, kv_heads, scale, scratch, scratch_floats, stream));
 }
 
 bool fdec_fits(int dim, int n_head, int kv_heads, int rows, size_t scratch_floats) {
@@ -703,6 +738,10 @@ bool fdec_q4(const float*, Kvq4, Kvq4, int64_t, int, const long long*, int, floa
 }
 
 bool fattn_q8(const float*, Kvq8, Kvq8, int64_t, int, float*, int, int, int, float, float*, size_t, void*) {
+    return false;
+}
+
+bool fattn_q4(const float*, Kvq4, Kvq4, int64_t, int, float*, int, int, int, float, float*, size_t, void*) {
     return false;
 }
 

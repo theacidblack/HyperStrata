@@ -100,6 +100,20 @@ public:
         if (const BlobPtr b = mark(at)) e_.save_state(b->data());
     }
 
+    /// The answer's last read token is in the engine: take a checkpoint at that place, so that a next turn which
+    /// starts with this answer goes on from its end instead of reading the answer again.  It is the same ring as
+    /// before()'s and mark()'s, so the checkpoint count and the drop rule bound it; nothing here parks, evicts or
+    /// touches the pinned conversation.  False: no checkpoint was taken (the ring is off, the engine is at the
+    /// start, one is there already, no memory for the state, or the host cannot spare its bytes).
+    bool after_answer() {
+        if (o_.checkpoints < 1 || len(cur()) < 1) return false;
+        if (o_.admit && !o_.admit(e_.state_bytes())) return false;
+        const BlobPtr b = mark(len(cur()));
+        if (!b) return false;
+        e_.save_state(b->data());
+        return true;
+    }
+
     /// For an engine that reads past checkpoints in one go, of n tokens from `at`: the checkpoints due after the
     /// read's first token.  `out` gets, for each, how many of the read's tokens come before it and where its
     /// state_bytes() go; null where no state is wanted, and the engine still breaks its work there as if one

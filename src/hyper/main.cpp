@@ -335,6 +335,7 @@ struct CacheFlags {
     CacheOptions o;
     long long min_free_mib = 2560;   // parking leaves this much physical RAM free
     bool park_auto = false;          // --conversation-cache-mib auto: park_mib from the RAM free once loaded
+    bool after_answer = false;       // STRATA_CACHE_AFTER_ANSWER=1: a checkpoint at each answer's end
 };
 
 struct Session {
@@ -561,6 +562,14 @@ struct Session {
             }
         }
         r.decode_ms = ms_since(t0);
+        // A checkpoint at the end of the answer, in the same ring the prompt's checkpoints use: a next turn whose
+        // prompt keeps the answer whole goes on from here in place of reading the answer again.  The answer's last
+        // token is shown and never fed (show(), above), so this is the furthest place the engine holds; that token
+        // is the one the next turn reads before its own.  Not after a cancel: what the engine has then is not the
+        // answer the client saw.  after_answer() keeps the ring's count and the host's min-free rule.
+        if (flags.after_answer && r.produced > 0 && std::strcmp(r.finish, "cancel") != 0 &&
+            engine.pos() == (int64_t) kept.seq().size())
+            kept.after_answer();
         return r;
     }
 };
@@ -855,6 +864,10 @@ int serve(Session& ss) {
                          ss.pinned.c_str(), why.c_str());
     }
     engine.trim();
+    // Said once, on or off, so a run's log shows which it was.
+    std::fprintf(stderr, "hyper: conversation cache: a checkpoint at the end of each answer is %s "
+                         "(STRATA_CACHE_AFTER_ANSWER=1 turns it on)\n",
+                 ss.flags.after_answer ? "on" : "off");
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld vram_free_mib=%lld vram_elastic=1 "
                 "batch_slots=%d sessions=1 pinned_tokens=%lld engine=" STRATA_VERSION "\n",
@@ -1392,15 +1405,18 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
 }
 
 void usage() {
-#if defined(STRATA_GPU_METAL)
-    std::fprintf(stderr, "Metal defaults: optimized expert overlap and compact MMQ (disable: --no-metal-optimize), "
-                         "--metal-memory legacy|balanced (default balanced)\n");
-#endif
     std::fprintf(stderr,
                  "usage: hyper --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
                  "  --max-context N        tokens the attention caches hold (default 8192)\n"
                  "  --threads N            CPU threads for the experts that are not in VRAM (default: 70%% of the usable\n"
                  "                         CPUs; all of them in a container with a CPU quota)\n"
+                 "  --cpu-cores N|LIST     keep the process on physical cores, one logical processor each: N is a\n"
+                 "                         count taken from the highest numbered cores up, or a list and ranges of\n"
+                 "                         core numbers, as 0-7 or 2-7 or 1,3-5 (default: absent = off; a bare 0\n"
+                 "                         is core 0; Windows only)\n"
+                 "  --cpu-threads LIST     keep the process on the listed logical processors, SMT siblings\n"
+                 "                         included, as 0-11 or 4,6,8,10,12,14 (default: absent = off; 0 is\n"
+                 "                         logical processor 0; not with --cpu-cores; Windows only)\n"
                  "  --vram-reserve-mib N   VRAM left free beside the expert cache, 256 at least (default: a\n"
                  "                         thirty-second of the card, 256 to 768, or a sixteenth, 512 to 1024,\n"
                  "                         when the PC's free RAM is within 4 GiB of the model's files, and then\n"
@@ -1427,23 +1443,17 @@ void usage() {
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for a file that carries its own draft block\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
-                 "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
+                 "                         131072 for the Qwen3.6 family, all of it for the others; 0 = all)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
                  "                         the conversation grows, the expert cache having the rest until then)\n"
-                 "  --kv fmt               the K and V attention caches' format, opt-in: fp16 (default,\n"
-                 "                         unchanged); q8_0 (ggml Q8_0 blocks: half the KV VRAM, slightly\n"
-                 "                         different answers; qwen35moe's and Flint's); q4_0 (ggml Q4_0\n"
-                 "                         blocks: about a quarter of the fp16 VRAM, slightly different answers;\n"
-                 "                         qwen35moe's, Flint's and Inkling 2's, whose only format it is: an\n"
-                 "                         Inkling 2 file defaults to it when --kv is not given); int8 / int8k\n"
-                 "                         (Gemma 4's: the same Q8_0 rule with the codes and their deltas in two\n"
-                 "                         arrays, so a reader takes four codes to a load; int8k keeps the keys'\n"
-                 "                         side quantized and the values' in fp16)\n"
-#if defined(STRATA_GPU_METAL)
-                 "                         Metal default: q8_0 for a compatible Qwen35MoE geometry, else fp16\n"
-#endif
+                 "  --kv fmt               the K and V attention caches' format: q4_0 (ggml Q4_0 blocks:\n"
+                 "                         about a quarter of the fp16 VRAM, slightly different answers),\n"
+                 "                         q8_0 (ggml Q8_0 blocks: half the fp16 VRAM, slightly different\n"
+                 "                         answers) or fp16.  q4_0 is the default for qwen35moe, clover_moe,\n"
+                 "                         flint and Inkling 2; q8_0 and fp16 are opt-in for qwen35moe and\n"
+                 "                         flint; Inkling 2's only format is q4_0\n"
                  "  --expert-swaps N       while an answer is written, up to N experts it keeps using are on their way\n"
                  "                         into VRAM, in place of cached ones it uses less (default 64, 0 = the cache\n"
                  "                         stays as it was loaded)\n"
@@ -1465,8 +1475,9 @@ void usage() {
                  "                         answer starts (default 2048 with the 128 MiB --stage-mib default; 0 = never)\n"
                  "  --cpu-share F          under that, the share of those experts the CPU computes meanwhile, the\n"
                  "                         ones the fewest tokens chose (default: as the times say; 0 = none)\n"
-                 "  --prompt-cache N       checkpoints kept of a conversation, about 150 MB of RAM each (default 6;\n"
-                 "                         0 = a prompt is read from its start unless it goes on from the last token)\n"
+                 "  --prompt-cache N       checkpoints kept of a conversation, about 63 MiB of RAM each for\n"
+                 "                         Qwen3.6 (default 6; 0 = a prompt is read from its start unless it\n"
+                 "                         goes on from the last token)\n"
                  "  --prompt-cache-every N a checkpoint every N prompt tokens, besides the one at a prompt's end\n"
                  "                         (default 2048, 0 = none)\n"
                  "  --conversation-cache-mib N   RAM for parked conversations, so that several can take turns\n"
@@ -1531,6 +1542,200 @@ void no_power_throttling() {
 #endif
 }
 
+// --cpu-cores and --cpu-threads: keep the process on chosen physical cores, one logical processor each, or on chosen
+// logical processors, so that no two worker threads land on the SMT siblings of one core while another core sits idle.
+// --cpu-cores takes a count, taken from the highest numbered cores up, or a list of core numbers and ranges, as 2-7 or
+// 1,3-5; those indices are physical core numbers in the order the CPU topology names them, sorted by their primary
+// logical processor, never logical processor numbers.  --cpu-threads takes only that list, where every number is a
+// logical processor of the process's group, SMT siblings included.  This runs once, in main, before the engine makes
+// any thread: the process affinity covers every thread made afterwards, so no thread is pinned by hand.
+#if defined(_WIN32)
+bool digits_only(const std::string& s, int& v) {
+    if (s.empty() || s.size() > 9) return false;
+    for (const char ch : s)
+        if (ch < '0' || ch > '9') return false;
+    v = std::atoi(s.c_str());
+    return true;
+}
+
+// "1,3-5" into ascending, unique indices below total.  Every failure prints one sentence and leaves the mask alone.
+bool parse_index_list(const std::string& spec, int total, const char* one, const char* many, std::vector<int>& out) {
+    size_t at = 0;
+    while (at <= spec.size()) {
+        size_t comma = spec.find(',', at);
+        if (comma == std::string::npos) comma = spec.size();
+        const std::string tok = spec.substr(at, comma - at);
+        at = comma + 1;
+        int first = 0, last = 0;
+        const size_t dash = tok.find('-');
+        bool good = false;
+        if (dash == std::string::npos) {
+            good = digits_only(tok, first);
+            last = first;
+        } else {
+            good = digits_only(tok.substr(0, dash), first) && digits_only(tok.substr(dash + 1), last) && last >= first;
+        }
+        if (last >= total) {
+            std::fprintf(stderr, "hyper: CPU affinity: %s %d is not there, the %s are 0 to %d\n", one, last, many,
+                         total - 1);
+            return false;
+        }
+        if (!good) {
+            std::fprintf(stderr, "hyper: CPU affinity: \"%s\" is not a %s number or a range of them (the %s are 0 to "
+                                 "%d)\n", tok.c_str(), one, many, total - 1);
+            return false;
+        }
+        for (int c = first; c <= last; ++c) out.push_back(c);
+        if (comma == spec.size()) break;
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return true;
+}
+#endif
+
+void apply_cpu_affinity(const std::string& cores_spec, const std::string& threads_spec) {
+    const bool want_cores = !cores_spec.empty();
+    const bool want_threads = !threads_spec.empty();
+    if (!want_cores && !want_threads) return;
+    if (want_cores && want_threads) {
+        std::fprintf(stderr,
+                     "hyper: CPU affinity: --cpu-cores and --cpu-threads cannot both be given, left as it is\n");
+        return;
+    }
+#if defined(_WIN32)
+    // One entry a physical core.  Its first group mask lists that core's logical processors; the lowest bit is the
+    // primary processor, and the other bits are its SMT siblings, which stay out of the mask.
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len == 0) {
+        std::fprintf(stderr, "hyper: CPU affinity: the CPU topology cannot be read, left as it is\n");
+        return;
+    }
+    struct Core {
+        WORD group;
+        WORD bit;
+    };
+    std::vector<Core> cores;
+    {
+        std::vector<char> buf(len);
+        if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
+                                              (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
+            std::fprintf(stderr, "hyper: CPU affinity: the CPU topology cannot be read, left as it is\n");
+            return;
+        }
+        for (DWORD off = 0; off < len; ) {
+            const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) (buf.data() + off);
+            if (e->Size == 0) break;
+            if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount > 0) {
+                const GROUP_AFFINITY& ga = e->Processor.GroupMask[0];
+                if (ga.Mask != 0) {
+                    const DWORD_PTR low = ga.Mask & (~ga.Mask + 1);
+                    WORD bit = 0;
+                    while (!((low >> bit) & 1)) ++bit;
+                    cores.push_back(Core{ga.Group, bit});
+                }
+            }
+            off += e->Size;
+        }
+    }
+    if (cores.empty()) {
+        std::fprintf(stderr, "hyper: CPU affinity: the CPU topology names no core, left as it is\n");
+        return;
+    }
+    // A DWORD_PTR holds 64 logical processors of one group, and SetProcessAffinityMask speaks of the process's own
+    // group only.  More than one group is refused rather than guessed.
+    WORD group = 0;
+    {
+        USHORT groups = 0;
+        GetProcessGroupAffinity(GetCurrentProcess(), &groups, nullptr);
+        if (groups == 0) groups = 1;
+        // the API is known to count the WORD array twice, so give it room for both readings
+        std::vector<WORD> list(2 * (size_t) groups);
+        if (!GetProcessGroupAffinity(GetCurrentProcess(), &groups, list.data()) || groups != 1) {
+            std::fprintf(stderr, "hyper: CPU affinity: the process is in several processor groups, left as it is\n");
+            return;
+        }
+        group = list[0];
+    }
+    for (const Core& c : cores) {
+        if (c.group != group) {
+            std::fprintf(stderr, "hyper: CPU affinity: the CPU has several processor groups, left as it is\n");
+            return;
+        }
+    }
+    std::sort(cores.begin(), cores.end(), [](const Core& a, const Core& b) { return a.bit < b.bit; });
+    const int total = (int) cores.size();
+    std::vector<int> chosen;   // the chosen cores, or the chosen logical processors
+    if (want_threads) {
+        // --cpu-threads: every number is a logical processor of this group, and an SMT sibling is a fair choice
+        const int threads = (int) GetActiveProcessorCount(group);
+        if (threads <= 0) {
+            std::fprintf(stderr, "hyper: CPU affinity: the processor group has no logical processor, left as it is\n");
+            return;
+        }
+        if (!parse_index_list(threads_spec, threads, "logical processor", "logical processors", chosen)) return;
+        DWORD_PTR mask = 0;
+        std::string list;
+        for (const int lp : chosen) {
+            mask |= (DWORD_PTR) 1 << lp;
+            if (!list.empty()) list += ",";
+            list += std::to_string(lp);
+        }
+        if (!SetProcessAffinityMask(GetCurrentProcess(), mask)) {
+            std::fprintf(stderr, "hyper: CPU affinity: the system refused the mask, left as it is\n");
+            return;
+        }
+        std::fprintf(stderr, "hyper: CPU affinity: logical %s, %d of %d threads, %d left to the system\n",
+                     list.c_str(), (int) chosen.size(), threads, threads - (int) chosen.size());
+        return;
+    }
+    if (cores_spec.find(',') == std::string::npos && cores_spec.find('-') == std::string::npos) {
+        int n = 0;
+        if (!digits_only(cores_spec, n)) {
+            std::fprintf(stderr, "hyper: CPU affinity: \"%s\" is not a number of cores or a list of them\n",
+                         cores_spec.c_str());
+            return;
+        }
+        if (n <= 0) {
+            // A bare 0 is core 0: the picker can select one core, and it may be the first.
+            chosen.push_back(0);
+        } else {
+            if (n > total) {
+                std::fprintf(stderr,
+                             "hyper: CPU affinity: %d cores asked for, the CPU has %d physical cores: using %d\n",
+                             n, total, total);
+                n = total;
+            }
+            for (int i = total - n; i < total; ++i) chosen.push_back(i);
+        }
+    } else if (!parse_index_list(cores_spec, total, "core", "cores", chosen)) {
+        return;
+    }
+    if (chosen.empty()) {
+        std::fprintf(stderr, "hyper: CPU affinity: no core chosen, left as it is\n");
+        return;
+    }
+    DWORD_PTR mask = 0;
+    std::string core_list, logical;
+    for (const int c : chosen) {
+        mask |= (DWORD_PTR) 1 << cores[c].bit;
+        if (!core_list.empty()) core_list += ",";
+        core_list += std::to_string(c);
+        if (!logical.empty()) logical += ",";
+        logical += std::to_string((int) cores[c].bit);
+    }
+    if (!SetProcessAffinityMask(GetCurrentProcess(), mask)) {
+        std::fprintf(stderr, "hyper: CPU affinity: the system refused the mask, left as it is\n");
+        return;
+    }
+    std::fprintf(stderr, "hyper: CPU affinity: cores %s -> logical %s, %d cores left to the system\n",
+                 core_list.c_str(), logical.c_str(), total - (int) chosen.size());
+#else
+    std::fprintf(stderr, "hyper: CPU affinity: only set on Windows, left as it is\n");
+#endif
+}
+
 int main(int argc, char** argv) {
     no_power_throttling();
     Options o;
@@ -1539,7 +1744,7 @@ int main(int argc, char** argv) {
     bool want_serve = false;
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
-    std::string images, pinned;
+    std::string images, pinned, cpu_cores, cpu_threads;
     std::vector<int32_t> ids, eos, follow;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1552,20 +1757,10 @@ int main(int argc, char** argv) {
         };
         if (a == "--model") o.model = val();
         else if (a == "--serve") want_serve = true;
-#if defined(STRATA_GPU_METAL)
-        else if (a == "--metal-optimize") o.metal_optimize = true;
-        else if (a == "--no-metal-optimize") o.metal_optimize = false;
-        else if (a == "--metal-memory") {
-            const std::string policy = val();
-            if (policy != "legacy" && policy != "balanced") {
-                std::fprintf(stderr, "hyper: --metal-memory requires legacy or balanced\n");
-                return 2;
-            }
-            o.metal_balanced = policy == "balanced";
-        }
-#endif
         else if (a == "--max-context") o.max_context = std::atoi(val());
         else if (a == "--threads") o.threads = std::atoi(val());
+        else if (a == "--cpu-cores") cpu_cores = val();
+        else if (a == "--cpu-threads") cpu_threads = val();
         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
         else if (a == "--vram-pool") o.vram_pool = true;
         else if (a == "--expert-profile") o.profile = val();
@@ -1656,6 +1851,10 @@ int main(int argc, char** argv) {
     if (check > 0) o.kv_grow = false;
     // over --tail-skip, as Strata's engine reads it: =0 turns a model's default off
     if (const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP")) o.tail_skip = std::atoi(v);
+    // Off by default: a checkpoint at an answer's end is one more 63 MiB state of Qwen3.6's in the ring, and a
+    // turn only gains by it when its prompt keeps the answer whole.  =1 turns it on.
+    if (const char* v = std::getenv("STRATA_CACHE_AFTER_ANSWER"); v && std::string(v) == "1")
+        cache.after_answer = true;
     const long long most = 1LL << 24;   // MiB: 16 TiB
     if (cache.o.checkpoints < 0 || cache.o.every < 0 || cache.o.park_mib < 0 || cache.o.park_mib > most ||
         cache.o.park_slots < 0 || cache.o.park_slots > 1024 || cache.o.park_min < 0 || cache.min_free_mib < 0 ||
@@ -1663,6 +1862,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "hyper: a cache option is negative or too large\n");
         return 2;
     }
+
+    apply_cpu_affinity(cpu_cores, cpu_threads);   // before Engine::open: its first thread must be born in the mask
 
     std::unique_ptr<Engine> loaded;
     try {

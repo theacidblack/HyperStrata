@@ -1,0 +1,18 @@
+{
+  "files": {
+    "clip-impl.h": "ca7d87bddc3dda9bdc4246d1715d2c3c9d77ae48bcbd15861f52995d5ffde269",
+    "clip-model.h": "9ee04dda39033bf7f21843aee4ea937ec94c40134231651016fcc16f2de639d9",
+    "models/models.h": "c927004de0a48610166b6716f1adfb0381245a9292d8e4bd54867560718a2178",
+    "models/inkling2v.cpp": "f8b67d0c621d944060b311b52696786dca6a3dcbe944ad708981f2dce66e6835",
+    "CMakeLists.txt": "52cb0c94d477e7b5b2a12b175697bb81f25b01f7b82155404ebccf7b60280b7a",
+    "clip.cpp": "42b7eb5df9e1585efe044798c365eec4f54993cb295765e33d88bcbc4ec00d67",
+    "mtmd-image.h": "c7aee8abccc16bca8684a1ea55e7e5041d9becfe05827e81c7ce30641a48ce7a",
+    "mtmd-image.cpp": "4f82eb06ee4b5fa5facfac31ff8280206a9aa957aa330974b837dfbf49269549",
+    "mtmd.cpp": "6e60d557a4b6b3aaffac044309ab1fe8a72d4d711686556f3b1d53ca19dc8e92"
+  },
+  "base_fingerprint": {
+    "mtmd-helper.cpp": "bf84fc80bf501e5ac00c4372293d8a318e08aa83b0ab64802799b6a982074a4b",
+    "mtmd.h": "b0f1ba884e8688980789f0547147d2b7330d65772ebac8f36c0dbb8ece7cf7d0",
+    "mtmd-internal.h": "b89a15d559fc30d21b8b26f6020d67433ccb857d257ade0c5c33a042a253de9b"
+  }
+}

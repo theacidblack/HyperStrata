@@ -187,6 +187,15 @@ function Read-TaskOut {
     foreach ($x in $new) { [void]$list.Add($x) }
     while ($list.Count -gt 2000) { $list.RemoveAt(0) }
     $t.Lines = @($list.ToArray())
+    # A stage mark is the only progress the batch reports, so its arrival time is
+    # the stage time. The page then says configure 0 s, build 4.7 s, and so on,
+    # instead of a single number for the whole task.
+    foreach ($x in $new) {
+        $s = "$x"
+        if ($s -match '^\[stage\]\s+(\S.*)$') {
+            $t.Marks = @($t.Marks) + @{ Name = $Matches[1].Trim(); At = (Get-Date) }
+        }
+    }
 }
 
 function Get-TaskExitCode($t) {
@@ -293,6 +302,40 @@ function Start-PendingSwap($model) {
     $script:Pending = @{ Model = $model; At = (Get-Date); Stopped = $false; LastCheck = [datetime]::MinValue }
 }
 
+function Get-RunningModel {
+    # The catalog row behind the running server. Its config names the row id, so
+    # the match does not depend on a port or a display name.
+    $info = Get-ServerInfoCached
+    if (-not $info -or -not $info.Running) { return $null }
+    $id = "$($info.Id)"
+    if ($id) {
+        foreach ($m in @($script:Cat.models)) {
+            if ("$($m.id)" -eq $id) { return $m }
+        }
+    }
+    return $null
+}
+
+function Restart-RunningModel {
+    # One key after a build: stop the server and start the same model again, so
+    # the engine that loads is the one just installed. The stop and the start run
+    # in the event loop through the pending swap, never in this key handler.
+    if ($script:Task -and -not $script:Task.Done) { Toast "a task is running; wait for it to finish"; return $false }
+    $m = Get-RunningModel
+    if (-not $m) {
+        if ((Get-ServerInfoCached).Running) {
+            Toast "the running server is not in the catalog; press X to stop it, then start it from Launchers"
+        } else {
+            Toast "no model is running; Enter on Launchers starts the selected one"
+        }
+        return $false
+    }
+    $script:Pending = $null
+    Start-PendingSwap $m
+    Toast ("restarting " + $m.title + " on the installed engine")
+    return $true
+}
+
 function Set-EngineInstalled($path) {
     $script:Engine = $path
     $script:Toast = @{ Text = ("engine: " + $path); At = (Get-Date) }
@@ -352,7 +395,7 @@ function Start-Task([string]$title, [object[]]$stages, [scriptblock]$post, [stri
         Title = $title; Stages = @($stages); Index = 0; Lines = @(); Started = (Get-Date)
         OutPos = 0; ErrPos = 0; OutFile = ""; ErrFile = ""; CodeFile = ""; Proc = $null
         Done = $false; Ok = $false; Cancelled = $false; Post = $post; PostDone = $false; KeepTail = $false
-        StageStart = (Get-Date); LastRead = (Get-Date); LastHealth = [datetime]::MinValue; Ended = $null
+        StageStart = (Get-Date); LastRead = (Get-Date); LastHealth = [datetime]::MinValue; Ended = $null; Marks = @()
         LogFile = $logFile
     }
     $script:TaskOff = 0
@@ -407,6 +450,9 @@ function Finish-Task([bool]$ok) {
         if ($ok) { $word = "ok" }
         $line = "build finished: " + $word
         if ($ok -and (Get-ReadyModelCount) -eq 0) { $line += "   no model yet: Models tab, O adds a folder" }
+        elseif ($ok) {
+            try { if ((Get-ServerInfoCached).Running) { $line += "   R restarts the model on it" } } catch { }
+        }
         Toast $line
     }
     # A run that ended owns no process tree. A server that passed its health

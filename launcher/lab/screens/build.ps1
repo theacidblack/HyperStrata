@@ -200,6 +200,9 @@ function Screen-Build($lay) {
     } else {
         [void]$body.Add((Pad ((KC "Enter") + (C $script:Text " build now") + (Mute "   tuned for this PC"))))
     }
+    if ((Get-ServerInfoCached).Running) {
+        [void]$body.Add((Pad ((KC "R") + (C $script:Text " restart the model") + (Mute "   load the engine installed now, same config"))))
+    }
     # Say what this build will cost, from the folder's own state: a configure
     # rewrites a header every CUDA unit includes, so a settings change costs a
     # full CUDA recompile while an unchanged build costs seconds.
@@ -306,7 +309,15 @@ function Handle-BuildKey($k) {
         }
         return $true
     }
-    if ($kc -eq "B") { $script:Confirm = @{ Text = "build the engine now? this compiles CUDA for several minutes"; Kind = "build-plain" }; return $true }
+    if ($kc -eq "B") {
+        # A running task owns the screen, not a second build.
+        if ($script:Task -and -not $script:Task.Done) { $script:Mode = "task"; return $true }
+        $ask = "build the engine now? only changed files compile"
+        $bp = Get-BuildPlan $specs $b
+        if (-not (Test-BuildConfigured $bp)) { $ask = "build the engine now? these settings are new, so every CUDA unit recompiles: about five minutes here" }
+        $script:Confirm = @{ Text = $ask; Kind = "build-plain" }
+        return $true
+    }
     if ($kc -eq "O") { Request-TunedBuild; return $true }
     if ($kc -eq "X") { Request-Clean; return $true }
     if ($kc -eq "N") { Request-NewBuild; return $true }
@@ -320,6 +331,7 @@ function Handle-BuildKey($k) {
     if ($kc -eq "F") { $script:Edit = @{ Prompt = "build folder"; Value = $b.Dir; Kind = "build"; Key = "Dir"; Model = $null }; return $true }
     if ($kc -eq "E") { $script:Edit = @{ Prompt = "extra CMake args (- clears)"; Value = $b.Extra; Kind = "build"; Key = "Extra"; Model = $null }; return $true }
     if ($kc -eq "U") { Invoke-BuildEngineUpdate; return $true }
+    if ($kc -eq "R") { [void](Restart-RunningModel); return $true }
     if ($kc -eq "L") { Open-EngineList; return $true }
     if ($kc -eq "K") {
         $opts = @(Get-ToolkitOptions $b)

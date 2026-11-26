@@ -59,6 +59,16 @@ function Fmt-Duration($span) {
     return ("$m min $r s")
 }
 
+function Get-StageShort([string]$n) {
+    if ($n -match '^configure engine') { return 'configure' }
+    if ($n -match '^build engine') { return 'build' }
+    if ($n -match '(?i)pictures') { return 'pictures' }
+    if ($n -match '(?i)projector') { return 'projector' }
+    if ($n -match '(?i)install') { return 'install' }
+    if ($n -match '(?i)c\+\+ environment') { return 'tools' }
+    return $n
+}
+
 function Screen-Task($lay) {
     $t = $script:Task
     $body = New-Object System.Collections.ArrayList
@@ -97,10 +107,15 @@ function Screen-Task($lay) {
     $room = $lay.Body
     if ($failMsg) { $room = [Math]::Max(4, $lay.Body - 2) }
     # The header above the log is a fixed height: title, the note (when shown),
-    # stage, bar, blank. Counting it exactly matters: one line short dropped the
-    # engine's reason, which is the last line of a failed run.
+    # stage, the stage times, bar, the restart row, blank. Counting it exactly
+    # matters: one line short dropped the engine's reason, which is the last line
+    # of a failed run.
+    $showStages = ($null -ne $t.Marks -and @($t.Marks).Count -gt 0)
+    $showRestart = ($t.Done -and $t.Ok -and $t.Build -and (Get-ServerInfoCached).Running)
     $hdr = 4
     if ($what) { $hdr = 5 }
+    if ($showStages) { $hdr++ }
+    if ($showRestart) { $hdr++ }
     $n = [Math]::Max(2, $room - $hdr)
     # The key handler pages by this exact room, so PageDown paints the next
     # screen and never skips a line.
@@ -118,6 +133,33 @@ function Screen-Task($lay) {
     if ($script:TaskOff -gt 0) { $pos += "   " + $pct + "%   paused   end to follow" } else { $pos += "   follow" }
     [void]$body.Add("  " + (Mute "stage  ") + (CB $script:Text (Get-TaskStage $t)) + (Mute ("     " + $pos)))
 
+    # The stage marks, with the time each one took. Two stages with the same
+    # short name are one stage here: the picture encoder appears as a configure
+    # and a build, but it is one wait.
+    $marks = @($t.Marks)
+    if ($showStages) {
+        $endT = (Get-Date)
+        if ($t.Done -and $t.Ended) { $endT = $t.Ended }
+        $short = @()
+        foreach ($mk in $marks) {
+            if ($null -eq $mk) { continue }
+            $nm = Get-StageShort "$($mk.Name)"
+            if ($short.Count -gt 0 -and $short[$short.Count - 1].Name -eq $nm) { continue }
+            $short += @{ Name = $nm; At = [datetime]$mk.At }
+        }
+        $parts = @()
+        for ($i = 0; $i -lt $short.Count; $i++) {
+            $to = $endT
+            if ($i + 1 -lt $short.Count) { $to = $short[$i + 1].At }
+            $secs = ($to - $short[$i].At).TotalSeconds
+            if ($secs -lt 0) { $secs = 0 }
+            $txt = $short[$i].Name + " " + (Fmt-Duration ([TimeSpan]::FromSeconds($secs)))
+            if ($i -eq $short.Count - 1 -and -not $t.Done) { $txt += " ..." }
+            $parts += $txt
+        }
+        [void]$body.Add("  " + (Mute ("stages  " + ($parts -join "   "))))
+    }
+
     $barW = [Math]::Max(10, $lay.Inner - 8)
     if ($t.Done) {
         $fill = 0
@@ -129,6 +171,11 @@ function Screen-Task($lay) {
         $head = [Math]::Min($barW - 1, [Math]::Max(0, $posn))
         $plain = $plain.Substring(0, $head) + $script:Block + $plain.Substring([Math]::Min($barW, $head + 1))
         [void]$body.Add("  " + (C $script:Accent $plain))
+    }
+    # A build changes the engine on disk; the running server still holds the old
+    # one. One key applies it, and it keeps the model's own config.
+    if ($showRestart) {
+        [void]$body.Add("  " + (KC "r") + (C $script:Text " restart the model") + (Mute "   it loads this engine and keeps its config"))
     }
     [void]$body.Add("")
 
@@ -213,7 +260,11 @@ function Handle-TaskKey($k) {
         }
         # Leave the screen; the task keeps running. X cancels it.
         $script:Mode = "tab"
-        Toast "the task keeps running; press B to return"
+        Toast "the task keeps running; B returns to it"
+        return
+    }
+    if ($kc -eq "R" -and $t.Done -and $t.Ok -and $t.Build) {
+        [void](Restart-RunningModel)
         return
     }
     if ($kc -eq "X" -and -not $t.Done) {

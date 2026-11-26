@@ -16,6 +16,9 @@ uses a separate build lane.
 
 ### Added
 
+- 2026-11-26: The task screen names each stage and the time it took (`configure 1.0 s   build 4 min 38 s   pictures 4.0 s   install 1.0 s`), so a slow build points at the slow part. A running build can be left with Esc and reopened with B, and its clock stops when it ends.
+- 2026-11-26: `R` restarts the running model on the engine that is installed now, from a finished build or the Build page. It stops the server and starts the same model with its own config, so a build-to-running-model loop is B, then R.
+
 - 2026-11-26: The lab keeps engine versions. Settings `V` and Build `L` open the list. Each
   row names its version, date, size, hash and the CUDA arch it was built for. Enter activates
   a stored engine with no compile, Del removes one, and `k` sets how many are kept (1 to 20,
@@ -211,9 +214,11 @@ uses a separate build lane.
 - 2026-11-26: A build with no settings change took minutes. Every configure rewrote
   `ggml\src\ggml-version.h`, whose content never changes but whose stamp is new, and every CUDA
   unit includes it: 29 units recompiled for nothing. The configure now runs only when its command
-  line changed, and `cmake --build` still regenerates by itself when a CMakeLists changes. A build
-  with no source change measured 4.7 s for the engine and 2 s for the picture encoder, against
-  277 s for the same work straight after a configure.
+  line changed, and `cmake --build` still regenerates by itself when a CMakeLists changes. Measured
+  with the configure skipped: 4.7 s for the engine, 2 s for the picture encoder, 6 s for one
+  edited `.cu` plus the link, against 277 s for the same work straight after a configure.
+- 2026-11-26: The task toast after a build says `R restarts the model on it` when a model runs,
+  so the new engine is one key from serving instead of stop, build, start.
 - 2026-11-26: The Build page described its keys by their internals (`incremental, keeps objects`).
   Each key now says what it does, and one line says what the next build will cost: seconds when
   the settings are already configured, about five minutes when the CUDA units must recompile.

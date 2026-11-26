@@ -87,6 +87,7 @@ $script:ScreenKeyMap = @{
             @{ Key = "v"; Action = "pictures"; HintKey = "v"; Hint = "pictures"; Class = "secondary" }
             @{ Key = "e"; Action = "extra"; HintKey = "e"; Hint = "extra"; Class = "secondary" }
             @{ Key = "u"; Action = "update-engine"; HintKey = "u"; Hint = "update engine"; Class = "secondary" }
+            @{ Key = "r"; Action = "restart-model"; HintKey = "r"; Hint = "restart model"; Class = "secondary" }
             @{ Key = "m"; Action = "pascal"; HintKey = "m"; Hint = "pascal"; Class = "secondary" }
             @{ Key = "l"; Action = "engine-list"; HintKey = "l"; Hint = "list"; Class = "secondary" }
         )
@@ -224,6 +225,7 @@ $script:ScreenKeyMap = @{
         Handler = "Handle-TaskKey"; List = $true; Horizontal = $false; Nav = "scroll"; EnterHint = "open"; EscHint = "leave"
         Keys = @(
             @{ Key = "x"; Action = "cancel"; HintKey = "x"; Hint = "cancel (asks)"; Class = "destructive"; NeedsConfirm = $true }
+            @{ Key = "r"; Action = "restart-model"; HintKey = "r"; Hint = ""; Class = "secondary" }
         )
     }
     "Onboard" = @{

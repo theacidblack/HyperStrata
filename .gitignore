@@ -79,3 +79,30 @@ dist-hip/
 /launcher/run/
 /launcher/build.json
 /backup/
+
+# model weights: regenerate from the source or download again, never commit them
+*.gguf
+!data/experimental-speed-projection/*.gguf
+
+# binary blobs: the small data fixtures above are the only tracked ones
+*.bin
+!data/draft_vocab*.bin
+!data/expert-profile*.bin
+
+# build output and release archives
+*.exe
+*.dll
+*.pdb
+*.obj
+*.lib
+*.zip
+*.7z
+
+# other model formats
+*.safetensors
+*.ckpt
+*.onnx
+
+# workspace-only lab bench files: a copy here must never be committed
+/launcher/lab/bench.ps1
+/launcher/lab/bench.config.json

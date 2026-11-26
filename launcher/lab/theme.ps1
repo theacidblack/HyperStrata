@@ -78,15 +78,21 @@ function PadL([string]$s, [int]$n) {
     return (" " * ($n - $s.Length)) + $s
 }
 
-# A selected row is a full-width filled bar with a marker, so it never relies
-# on colour alone. The fill is explicit because a selection must show on every
-# terminal background.
-# A selected row is the only filled row. One cell of space before the fill and
-# the frame's own padding after it keep the bar off both edges: callers pass the
-# inner width, so the bar reads with one cell of margin on each side.
+# A selected row is the only filled row, so it never relies on colour alone.
+# The fill is explicit because a selection must show on every terminal
+# background.
+#
+# The bar takes the cells it is given, and only those cells:
+#   - a full-width row (the caller passes the layout inner width) is inset one
+#     cell from each frame edge, so its left and right margins are both 1;
+#   - a row inside a column keeps that one-cell inset on both sides, so at
+#     least one empty cell sits between the bar and the divider after it.
+# Get-Layout publishes the inner width, so no caller has to change.
 function Row-Sel([string]$plain, [int]$width) {
-    if (-not $script:Ansi) { return (" " + (PadT $plain $width)) }
-    return " $script:E[48;2;$($script:SelBg)m$script:E[38;2;$($script:Text)m" + (PadT $plain $width) + "$script:E[0m"
+    $fill = $width
+    if ($script:RowInner -gt 0 -and $width -lt $script:RowInner) { $fill = [Math]::Max(1, $width - 2) }
+    if (-not $script:Ansi) { return (" " + (PadT $plain $fill)) }
+    return " $script:E[48;2;$($script:SelBg)m$script:E[38;2;$($script:Text)m" + (PadT $plain $fill) + "$script:E[0m"
 }
 
 function Mute([string]$text) { return (C $script:Muted $text) }
@@ -94,9 +100,11 @@ function KC([string]$key) { return (CB $script:Text $key) }
 
 # One left margin and one label column for every screen. A section title, a
 # label and a list row all start at the same cell, so the eye can run straight
-# down the page instead of hunting for each block.
+# down the page instead of hunting for each block. The label column is 12 cells
+# and a value follows two spaces later, at cell 16: a 10-cell label no longer
+# runs into its value, and a 12-cell label is not cut.
 $script:Gutter = 2
-$script:LabelW = 10
+$script:LabelW = 12
 
 function Pad([string]$text) { return (" " * $script:Gutter) + $text }
 
@@ -107,7 +115,12 @@ function Section([string]$title, [string]$right = "") {
 }
 
 function Field([string]$label, [string]$value) {
-    return (" " * $script:Gutter) + (Mute (PadT $label $script:LabelW)) + $value
+    return (" " * $script:Gutter) + (Mute (PadT $label ($script:LabelW + 2))) + $value
+}
+
+# The cells left for a Field value on a row of $inner cells.
+function Field-Room([int]$inner) {
+    return [Math]::Max(8, $inner - $script:Gutter - $script:LabelW - 2)
 }
 
 # A key hint line. Pairs that do not fit are dropped, so a narrow window shows

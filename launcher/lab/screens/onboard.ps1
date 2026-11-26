@@ -30,6 +30,11 @@ function Screen-Onboard($lay) {
     $engineThere = Test-Path $script:Engine
 
     if ($step -eq "welcome") {
+        $specs = Get-SpecsCached
+        $b = Get-BuildCached
+        $tuned = Get-TunedBuild $specs
+        $blockers = @(Get-BuildBlockers $specs $b)
+        $tks = @(Get-CudaToolkits)
         [void]$body.Add((Section "WELCOME"))
         [void]$body.Add((Pad (C $script:Text "This window builds the engine, finds your model files and starts one.")))
         [void]$body.Add("")
@@ -37,16 +42,43 @@ function Screen-Onboard($lay) {
         [void]$body.Add((Pad ((C $script:Accent "2") + (C $script:Text "  Point at the folder that holds your model files.") + (Mute "   .gguf files"))))
         [void]$body.Add((Pad ((C $script:Accent "3") + (C $script:Text "  Start a model.") + (Mute "   Enter on Launchers"))))
         [void]$body.Add("")
+        # The card and the one next action, read from the same detection the
+        # build page uses. Nothing here is guessed.
+        [void]$body.Add((Section "THIS PC"))
+        $room = (Field-Room $lay.Inner)
+        $gpu = "$($specs.GPU)   compute $($specs.CC)"
+        [void]$body.Add((Field "GPU" (C $script:Text (Trunc-End $gpu $room))))
+        $cpu = "$($specs.Cores) cores / $($specs.Threads) threads   $($specs.RAM) GB RAM"
+        [void]$body.Add((Field "CPU" (C $script:Text (Trunc-End $cpu $room))))
+        if ($blockers.Count -gt 0) {
+            $first = "$($blockers[0])"
+            if ($blockers.Count -gt 1) { $first += " (+" + ($blockers.Count - 1) + " more)" }
+            [void]$body.Add((Field "tools" (C $script:Bad (Trunc-End $first $room))))
+        } else {
+            [void]$body.Add((Field "tools" (C $script:Ok "cmake, nvcc and the C++ tools look ready")))
+        }
+        if ($tks.Count -gt 0) {
+            $tv = (@($tks | ForEach-Object { "$($_.Version)" }) -join ", ")
+            [void]$body.Add((Field "CUDA" (C $script:Ok (Trunc-End ("CUDA " + $tv + " found") $room))))
+        } else {
+            [void]$body.Add((Field "CUDA" (C $script:Bad "no toolkit found; the next page names it")))
+        }
+        $build = "arch $($tuned.Arch), $($tuned.Jobs) jobs, tuned for this card"
+        [void]$body.Add((Field "build" (C $script:Text (Trunc-End $build $room))))
+        if ($engineThere) { [void]$body.Add((Field "engine" (C $script:Ok "built"))) }
+        else { [void]$body.Add((Field "engine" (C $script:Warn "not built yet"))) }
+        $next = "Enter builds the engine for this PC"
+        if ($engineThere) { $next = "Enter goes to the model folder" }
+        elseif ($blockers.Count -gt 0) { $next = "Enter names the first missing tool" }
+        [void]$body.Add((Field "next" (C $script:Accent $next)))
+        [void]$body.Add("")
         [void]$body.Add((Pad (Mute "You need an NVIDIA card, the CUDA Toolkit and CMake.")))
         [void]$body.Add((Pad (Mute "Also the Visual Studio C++ tools and Python 3.10 or newer.")))
         [void]$body.Add((Pad (Mute "The next page stops and names the ones that are missing. You type no commands.")))
         [void]$body.Add("")
         [void]$body.Add((Pad (Mute "The lab adds only files whose architecture this engine can run. Nothing else is listed.")))
         [void]$body.Add((Pad (Mute "Every step can be redone later: Build for the engine, Models for the folders, Settings for the engine file.")))
-        if ($engineThere) {
-            [void]$body.Add("")
-            [void]$body.Add((Pad ((C $script:Ok "The engine is already built.") + (Mute "   Enter skips to the model folder."))))
-        }
+        [void]$body.Add((Pad (Mute "Model files are read by header only; nothing is loaded until you start one.")))
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
         $hint = (Get-ScreenHints "Onboard" $lay.Inner)
         return @{ Body = @($body); Hint = $hint; Title = "First start" }
@@ -56,10 +88,17 @@ function Screen-Onboard($lay) {
     $specs = Get-SpecsCached
     $b = Get-BuildCached
     $tuned = Get-TunedBuild $specs
-    $blockers = @(Get-BuildBlockers $specs)
+    $state = $null
+    if (Get-Command Get-BuildPageState -ErrorAction SilentlyContinue) {
+        $state = Get-BuildPageState $specs $b
+    }
+    $plan = $null
+    if ($state) { $plan = $state.Plan; $blockers = @($state.Blockers) }
+    else { $blockers = @(Get-BuildBlockers $specs $b) }
     [void]$body.Add((Section "STEP 1  BUILD THE ENGINE"))
-    [void]$body.Add((Field "GPU" ((C $script:Text $specs.GPU) + (Mute ("   compute " + $specs.CC)))))
-    [void]$body.Add((Field "CPU" ((C $script:Text ("$($specs.Cores) cores / $($specs.Threads) threads")) + (Mute ("   " + $specs.RAM + " GB RAM")))))
+    $cardRoom = (Field-Room $lay.Inner)
+    [void]$body.Add((Field "GPU" (C $script:Text (Trunc-End ("$($specs.GPU)   compute $($specs.CC)") $cardRoom))))
+    [void]$body.Add((Field "CPU" (C $script:Text (Trunc-End ("$($specs.Cores) cores / $($specs.Threads) threads   $($specs.RAM) GB RAM") $cardRoom))))
     [void]$body.Add("")
     [void]$body.Add((Field "CUDA arch" ((C $script:Text $b.Arch) + (Mute "   C changes it"))))
     [void]$body.Add((Field "jobs" ((C $script:Text $b.Jobs) + (Mute "   J changes it"))))
@@ -67,15 +106,54 @@ function Screen-Onboard($lay) {
     if ($b.Vision -eq "1") { $pic = "on" }
     [void]$body.Add((Field "pictures" ((C $script:Text $pic) + (Mute "   V toggles the picture encoder"))))
     [void]$body.Add((Field "tuned" ((C $script:Ok ($tuned.Arch + ", " + $tuned.Jobs + " jobs")) + (Mute "   one-key choice for this PC"))))
-    [void]$body.Add("")
+    # The action sits above the build details, so it is the first thing a short
+    # window shows after the detected card.
     if ($blockers.Count -gt 0) {
         foreach ($x in $blockers) { [void]$body.Add((Pad (C $script:Bad ("STOP  " + $x)))) }
         [void]$body.Add((Pad (Mute "Fix the item above, then press Enter again.")))
     } elseif ($engineThere) {
         [void]$body.Add((Pad ((C $script:Ok "Engine ready.") + (Mute "   Enter goes to the model folder. B builds again."))))
     } else {
-        [void]$body.Add((Pad (C $script:Text "Enter builds now." )))
-        [void]$body.Add((Pad (Mute "The first build fetches about 36 MB of llama.cpp once, then compiles CUDA for this card only.")))
+        [void]$body.Add((Pad ((C $script:Text "Enter builds now.") + (Mute "   tuned for this PC"))))
+    }
+    [void]$body.Add("")
+    [void]$body.Add((Section "THE BUILD"))
+    $room = (Field-Room $lay.Inner)
+    $tkShow = "not found"
+    if ($plan -and $plan.Toolkit) { $tkShow = "CUDA " + $plan.Toolkit.Version }
+    [void]$body.Add((Field "toolkit" ((C $script:Text $tkShow) + (Mute "   K changes it"))))
+    if ($plan -and $plan.Toolkit) {
+        [void]$body.Add((Field "cuda path" (C $script:Log (Trunc-Path "$($plan.Toolkit.Path)" $room))))
+    }
+    $genShow = "$($b.Generator)"
+    if ($plan) {
+        if ("$($plan.Generator)" -eq "vs") { $genShow = "Visual Studio 17 2022" }
+        else { $genShow = "Ninja" }
+    }
+    [void]$body.Add((Field "generator" ((C $script:Text $genShow) + (Mute "   G changes it"))))
+    $dirShow = "$($b.Dir)"
+    if ($plan) { $dirShow = "$($plan.DirName)" }
+    [void]$body.Add((Field "folder" ((C $script:Text $dirShow) + (Mute "   F changes it"))))
+    if ($engineThere) {
+        $e = Get-Item $script:Engine
+        [void]$body.Add((Field "installed" ((C $script:Ok "build\hyper.exe") + (Mute ("   " + [math]::Round($e.Length / 1MB, 1) + " MB   built " + $e.LastWriteTime.ToString("dd MMM HH:mm"))))))
+    } else {
+        [void]$body.Add((Field "installed" (C $script:Bad "not built yet")))
+    }
+    $srcCache = Join-Path $LabHome "src\llama.cpp"
+    $srcShow = "fetched once on the first build"
+    if (Test-Path (Join-Path $srcCache "ggml\CMakeLists.txt")) { $srcShow = "local copy in src\llama.cpp" }
+    [void]$body.Add((Field "source" (C $script:Text $srcShow)))
+    if ($plan -and "$($plan.InstallNote)") {
+        [void]$body.Add((Field "this build" (C $script:Text (Trunc-End (One-Line "$($plan.InstallNote)") $room))))
+    }
+    if ($plan) {
+        $shown = 0
+        foreach ($n in @($plan.Notes)) {
+            if ($shown -ge 2) { break }
+            [void]$body.Add((Pad (Mute (Trunc-End (One-Line "$n") ([Math]::Max(10, $lay.Inner - 4))))))
+            $shown++
+        }
     }
     $last = $script:Task
     if ($last -and $last.Done -and -not $last.Ok -and "$($last.Title)" -match '(?i)build') {
@@ -86,6 +164,7 @@ function Screen-Onboard($lay) {
     [void]$body.Add("")
     [void]$body.Add((Pad ((Mute "The same parameters stay editable later on the ") + (KC "Build") + (Mute " page."))))
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
+    if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
     $hint = (Get-ScreenHints "Onboard" $lay.Inner)
     return @{ Body = @($body); Hint = $hint; Title = "First start" }
 }

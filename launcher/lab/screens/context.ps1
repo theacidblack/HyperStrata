@@ -24,6 +24,36 @@ function Open-Context([int]$idx) {
     $script:Mode = "context"
 }
 
+# The launcher tuning that a context pick keeps. The page already has the
+# launcher; these are its own fields, so the pick is made with the whole setting
+# in sight instead of only the token count.
+function Get-ContextDetailRows($m, [int]$ctx) {
+    $val = {
+        param($name)
+        if ($m -and $null -ne $m.$name -and "$($m.$name)" -ne "") { return "$($m.$name)" }
+        return "-"
+    }
+    $kv = ""
+    if ($m) { $kv = "$($m.kv)" }
+    if (-not $kv) { $kv = "q4_0" }
+    return @(
+        @("context", ("$ctx tokens after Enter")),
+        @("KV cache", $kv),
+        @("temperature", (& $val "temp")),
+        @("top_p", (& $val "top_p")),
+        @("top_k", (& $val "top_k")),
+        @("min_p", (& $val "min_p")),
+        @("presence", (& $val "presence")),
+        @("prompt batch", (& $val "batch")),
+        @("window", (& $val "window")),
+        @("tail skip", (& $val "tail_skip")),
+        @("expert swaps", (& $val "swaps")),
+        @("threads", (& $val "threads")),
+        @("RAM experts", (& $val "ram_experts")),
+        @("VRAM reserve", (& $val "vram_reserve"))
+    )
+}
+
 function Screen-Context($lay) {
     $all = @($script:Cat.models)
     if ($script:CtxIndex -lt 0 -or $script:CtxIndex -ge $all.Count) {
@@ -54,6 +84,24 @@ function Screen-Context($lay) {
         }
     }
     [void]$body.Add("")
+    # The value block fills the window the list leaves. It is only drawn when
+    # there is room for its header and a few rows; a short window keeps the
+    # list and the note it always had.
+    $cap = $lay.Body - $body.Count - 2
+    if ($cap -ge 3) {
+        $selV = $script:CtxValues[$script:CtxSel]
+        $selL = $script:CtxLabels[$script:CtxSel]
+        [void]$body.Add((Section "THIS PICK KEEPS" ("$selL  $selV tokens")))
+        $rows = @(Get-ContextDetailRows $m $selV)
+        $labelW = 14
+        $valRoom = [Math]::Max(4, $lay.Inner - $labelW - 4)
+        for ($d = 0; $d -lt $rows.Count -and $d -lt ($cap - 1); $d++) {
+            $r = $rows[$d]
+            $line = "  " + (Mute (PadT $r[0] $labelW)) + (C $script:Text (Trunc-End "$($r[1])" $valRoom))
+            [void]$body.Add((Pad $line))
+        }
+        [void]$body.Add("")
+    }
     $running = Get-ServerInfoCached
     if ($running.Running -and (Test-RunMatch $m (Get-RunRef $running))) {
         [void]$body.Add((Pad (C $script:Warn "This model is running. The new context applies the next time it starts.")))

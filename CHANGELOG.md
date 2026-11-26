@@ -166,6 +166,24 @@ uses a separate build lane.
   answering with no progress and no Esc. It now runs in the background with a live count and
   a working cancel.
 - 2026-11-26: The too-small message was cut mid-word at 40x12. It is two short centred rows.
+- 2026-11-26: A selected row inside a column ran one cell into its divider and ended in a
+  clipped `...`; every bar now keeps one cell inside each column edge, and a full-width bar
+  has one cell on each side.
+- 2026-11-26: The tab bar was flush left with a three-cell gap on the right. It is two cells on
+  each side at every size, and the first tab sits on the page gutter.
+- 2026-11-26: Two Build labels collided with their values (`this buildsaves...`, `Pascal/Vol`)
+  because the label column had no separator. One 12-cell label column and a two-space
+  separator now hold every value at one cell.
+- 2026-11-26: The last toast disappeared after eight seconds, so a save or a repair note could
+  be missed. It stays on the status line until the next key, and the clock keeps its place.
+- 2026-11-26: The server log painted 26 rows but paged by 23, because a wrapped log line takes
+  more than one row. The page step is now the number of lines actually painted.
+- 2026-11-26: The first stop of a session spent 45 ms of its budget on the background pipeline
+  itself. That cost is paid once at load, so the first press now takes about 22 ms.
+- 2026-11-26: The flag check counted `--version` (added to the engine help) as missing from the
+  lab's registry. Options that only print and exit are excluded from that comparison.
+- 2026-11-26: The Preset, Context, Onboard, Architecture and Setup pages were up to 86% blank at
+  120x40. They show the selected item's own values in that space, with no new instruction text.
 
 ### Docs
 

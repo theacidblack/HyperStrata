@@ -552,7 +552,11 @@ function Get-EngineOptionNames {
 # The registry check: every option in the engine help has a row, and every row
 # names an option the engine takes. Returns true when the two lists agree.
 function Show-FlagRegistryCheck {
-    $help = @(Get-EngineOptionNames)
+    # The registry lists the options a run config can carry. Two options exist
+    # only to print something and exit, so they are never in a run: --help and
+    # --version. They stay out of the registry and out of this comparison.
+    $infoOnly = @("--help", "--version", "-h", "-V")
+    $help = @(Get-EngineOptionNames | Where-Object { $infoOnly -notcontains $_ })
     if ($help.Count -eq 0) {
         Write-Host "flags: no engine help to read, check skipped"
         return $true

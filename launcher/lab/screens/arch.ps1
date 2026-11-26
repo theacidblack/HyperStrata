@@ -139,6 +139,55 @@ function Screen-Arch($lay) {
         [void]$body.Add((Pad (Mute "+ dense or attention layer    * core layer, applied more than once")))
     }
 
+    # The rest of the file's own facts, then the launcher that carries it. The
+    # block only appears when the window has room for its header and a few rows;
+    # a short window keeps the header and the shape it always had.
+    if (($lay.Body - $body.Count) -ge 4) {
+        $fileSize = "-"
+        $fileMod = "-"
+        if ($m.gguf) {
+            try {
+                $fi = Get-Item -LiteralPath $m.gguf -ErrorAction Stop
+                if ($fi.Length -ge 1GB) { $fileSize = ("{0:N1} GB" -f ($fi.Length / 1GB)) }
+                else { $fileSize = ("{0:N0} MB" -f ($fi.Length / 1MB)) }
+                $fileMod = $fi.LastWriteTime.ToString("dd MMM yyyy HH:mm")
+            } catch { }
+        }
+        $quant = "-"
+        $leaf = ""
+        if ($m.gguf) { $leaf = Split-Path -Leaf "$($m.gguf)" }
+        if ($leaf -match '(?i)(Q[0-9]+_K_[A-Z0-9_]+|Q[0-9]+_[0-9]+|Q[0-9]+_K|F16|BF16)') { $quant = $Matches[1].ToUpperInvariant() }
+        $pic = "off"
+        if ("$($m.mmproj)") { $pic = Split-Path -Leaf "$($m.mmproj)" }
+        elseif ($m.vision) { $pic = "on, no file" }
+        $draft = "off"
+        if ($m.draft -is [bool]) { if ($m.draft) { $draft = "on" } }
+        elseif ("$($m.draft)".Trim().ToLowerInvariant() -in @("on", "true", "1", "yes")) { $draft = "on" }
+        $preset = "$($m.preset)"
+        if (-not $preset) { $preset = "none" }
+        $valRoom = [Math]::Max(8, $lay.Inner - 14)
+        $extra = @()
+        $extra += ""
+        $extra += (Section "FILE")
+        $extra += (Field "size" (C $script:Text $fileSize))
+        $extra += (Field "modified" (C $script:Text $fileMod))
+        $extra += (Field "quant" (C $script:Text $quant))
+        $extra += (Field "pictures" (C $script:Text (Trunc-End $pic $valRoom)))
+        $extra += (Section "LAUNCHER")
+        $extra += (Field "context" (C $script:Text "$($m.ctx)"))
+        $extra += (Field "family" (C $script:Text "$($m.family)"))
+        $extra += (Field "preset" (C $script:Text (Trunc-End $preset $valRoom)))
+        $extra += (Field "draft" (C $script:Text $draft))
+        $extra += (Field "port" (C $script:Text "$($m.port)"))
+        $extra += (Field "batch" (C $script:Text "$($m.batch)"))
+        $extra += (Field "window" (C $script:Text "$($m.window)"))
+        $extra += (Field "swaps" (C $script:Text "$($m.swaps)"))
+        foreach ($line in $extra) {
+            if ($body.Count -ge $lay.Body) { break }
+            [void]$body.Add((Pad $line))
+        }
+    }
+
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
     if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
     $hint = (Get-ScreenHints "Architecture" $lay.Inner)

@@ -65,6 +65,10 @@ function Get-Layout {
     $lay.Medium = ($t.W -ge 80)
     $lay.Compact = ($t.W -lt 80)
     $lay.NarrowBar = ($t.W -lt 94)
+    # Row-Sel reads this: a bar given the inner width is a full-width row and
+    # keeps one cell inside each frame edge; a narrower bar is a column row and
+    # keeps one cell inside each edge of its column.
+    $script:RowInner = $lay.Inner
     return $lay
 }
 
@@ -213,18 +217,26 @@ function Get-TabBar($lay) {
         $left = (C $script:Dim "< ") + (BG $script:SelBg (" " + $name + " ") $script:Accent) + (C $script:Dim " >")
         $left += (C $script:Muted ("   " + ($i + 1) + "/" + $script:Tabs.Count))
         $right = (C $script:Dim "settings")
-        $gap = $lay.Inner - (Vis $left).Length - (Vis $right).Length
+        # One space on each side, so the compact bar reads with the same two
+        # cells of margin as the full bar at every width.
+        $gap = $lay.Inner - 2 - (Vis $left).Length - (Vis $right).Length
         if ($gap -lt 1) {
             $script:TabBarKey = $key
-            $script:TabBarLine = (Fit $left $lay.Inner)
+            $script:TabBarLine = (Fit (" " + $left) $lay.Inner)
             return $script:TabBarLine
         }
         $script:TabBarKey = $key
-        $script:TabBarLine = $left + (" " * $gap) + $right
+        $script:TabBarLine = " " + $left + (" " * $gap) + $right + " "
         return $script:TabBarLine
     }
 
+    # The numbered form puts a number before each tab. One space leads the bar
+    # so the first number sits on the page gutter (cell 2), the same cell the
+    # first tab holds when the numbers are off. The bar is exactly the inner
+    # width and ends with the last tab's padding space, so the two frame cells
+    # after it are the right margin: 2/2 at every width.
     $parts = ""
+    if ($lay.W -ge 112) { $parts = " " }
     $pad = 0
     for ($i = 0; $i -lt $script:Tabs.Count; $i++) {
         $t = $script:Tabs[$i]
@@ -323,6 +335,10 @@ function Build-Lines($lay, $view) {
 }
 
 function Paint($lay, $view) {
+    # The status toast clears on the next key press. The dispatcher is loaded
+    # after state.ps1, so the hook is attached on the first frame, before any
+    # key can arrive.
+    try { Enable-ToastKeyClear } catch { }
     $lines = @(Build-Lines $lay $view)
     # No row may be wider than the layout or the terminal wraps and leaves a
     # stale frame behind. Pad or trim every row to exactly the layout width, and

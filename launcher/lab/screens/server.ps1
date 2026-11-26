@@ -3,6 +3,7 @@
 # one ring, so the rates and the sparkline can never disagree.
 
 $script:ServerOff = 0
+$script:ServerLogShown = 1
 
 # The ring keeps the last 60 ticks. It is cleared by Update-Live when the run
 # changes or the tick changes, so an average never spans two runs or cadences.
@@ -399,6 +400,7 @@ function Screen-Server($lay) {
     [void]$body.Add("")
     $ticks = @(Select-LogTicks $lines)
     $room = Get-ServerLogRoom $lay
+    $script:ServerLogShown = 1
     $maxOff = [Math]::Max(0, $ticks.Count - $room)
     if ($script:ServerOff -gt $maxOff) { $script:ServerOff = $maxOff }
     if ($script:ServerOff -lt 0) { $script:ServerOff = 0 }
@@ -426,6 +428,9 @@ function Screen-Server($lay) {
         foreach ($entry in $ready) {
             foreach ($pc in $entry) { [void]$body.Add("  " + (LogPrefix) + (C $pc.Col $pc.Text)) }
         }
+        # Page by what was actually painted: one long line wraps to more than one
+        # row, so the row count is not the tick count.
+        $script:ServerLogShown = [Math]::Max(1, $ready.Count)
     }
     if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
@@ -439,11 +444,13 @@ function Handle-ServerKey($k) {
     $lines = @($script:RunTail.Lines)
     $ticks = @(Select-LogTicks $lines)
     $room = [Math]::Max(1, (Get-ServerLogRoom $script:Lay))
+    $step = [int]$script:ServerLogShown
+    if ($step -lt 1) { $step = $room }
     if ($kn -eq "UpArrow" -or $kc -eq "W") { $script:ServerOff++; return $true }
     if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($script:ServerOff -gt 0) { $script:ServerOff-- }; return $true }
-    if ($kn -eq "PageUp") { $script:ServerOff += $room; return $true }
-    if ($kn -eq "PageDown") { $script:ServerOff = [Math]::Max(0, $script:ServerOff - $room); return $true }
-    if ($kn -eq "Home") { $script:ServerOff = [Math]::Max(0, $ticks.Count - $room); return $true }
+    if ($kn -eq "PageUp") { $script:ServerOff += $step; return $true }
+    if ($kn -eq "PageDown") { $script:ServerOff = [Math]::Max(0, $script:ServerOff - $step); return $true }
+    if ($kn -eq "Home") { $script:ServerOff = [Math]::Max(0, $ticks.Count - $step); return $true }
     if ($kn -eq "End") { $script:ServerOff = 0; return $true }
     if ($kc -eq "R") { $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }; $script:LiveAt = [datetime]::MinValue; Toast "refreshed"; return $true }
     if ($kn -eq "Enter") {

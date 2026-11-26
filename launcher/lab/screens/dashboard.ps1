@@ -25,8 +25,12 @@ function Test-RunMatch($m, $runRef) {
 # the accent that marks the running model. This keeps the fill and lets the
 # row's own colour runs show through.
 function Row-Sel-Run([string]$rich, [int]$width) {
-    if (-not $script:Ansi) { return (PadT (Vis $rich) $width) }
-    return "$script:E[48;2;$($script:SelBg)m" + (Fit $rich $width) + "$script:E[0m"
+    # Same rule as Row-Sel: a full-width bar is inset one cell from each edge; a
+    # bar inside a column keeps that inset on both sides so the divider stays clear.
+    $fill = $width
+    if ($script:RowInner -gt 0 -and $width -lt $script:RowInner) { $fill = [Math]::Max(1, $width - 2) }
+    if (-not $script:Ansi) { return (" " + (PadT (Vis $rich) $fill)) }
+    return " $script:E[48;2;$($script:SelBg)m" + (Fit $rich $fill) + "$script:E[0m"
 }
 
 # The order and the row text are derived from the catalog, the ready map and the

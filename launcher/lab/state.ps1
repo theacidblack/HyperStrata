@@ -94,10 +94,32 @@ $script:MigrateNotes = @()
 
 $script:T0 = Get-Date
 
+# A toast is the status line's left text. The newest one stays until the next
+# key press, so a save or a repair confirmation is never lost while the user is
+# reading it; a new toast replaces it, and the clock keeps its cell on the right.
 function Toast([string]$text) { $script:Toast = @{ Text = $text; At = (Get-Date) } }
 function Toast-Fresh {
-    if (-not $script:Toast) { return $false }
-    return (((Get-Date) - $script:Toast.At).TotalSeconds -lt 8)
+    return ($null -ne $script:Toast)
+}
+function Clear-Toast { $script:Toast = $null }
+
+# The key dispatcher lives in input.ps1, which is loaded after this file, so the
+# clear is attached to the live Handle-Key once the first frame is painted.
+# The wrapper is installed once; a test that swaps Handle-Key for a local stub
+# keeps its own stub, because a local function shadows the script one.
+$script:ToastKeyOn = $false
+$script:ToastKeyInner = $null
+function Enable-ToastKeyClear {
+    if ($script:ToastKeyOn) { return }
+    $cur = Get-Item function:Handle-Key -ErrorAction SilentlyContinue
+    if (-not $cur) { return }
+    $script:ToastKeyInner = $cur.ScriptBlock
+    $script:ToastKeyOn = $true
+    Set-Item -Path function:script:Handle-Key -Value {
+        param($k)
+        Clear-Toast
+        & $script:ToastKeyInner $k
+    }
 }
 
 function Val($obj, [string]$path, $def) {

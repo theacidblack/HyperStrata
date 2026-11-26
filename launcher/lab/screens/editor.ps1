@@ -648,6 +648,54 @@ function Handle-EditorKey($k) {
     }
 }
 
+# The values a preset writes, in the order a reader checks them. A field the
+# preset leaves empty falls back to the launcher's own value, and KV comes from
+# the launcher because presets never change it.
+function Get-PresetDetailRows($m, $p) {
+    $f = $p.fields
+    $kv = ""
+    if ($f -and $null -ne $f.kv) { $kv = "$($f.kv)" }
+    if (-not $kv -and $m) { $kv = "$($m.kv)" }
+    if (-not $kv) { $kv = "q4_0" }
+    $val = {
+        param($name)
+        if ($f -and $null -ne $f.$name -and "$($f.$name)" -ne "") { return "$($f.$name)" }
+        if ($m -and $null -ne $m.$name -and "$($m.$name)" -ne "") { return "$($m.$name)" }
+        return "-"
+    }
+    return @(
+        @("context", (& $val "ctx")),
+        @("KV cache", $kv),
+        @("temperature", (& $val "temp")),
+        @("top_p", (& $val "top_p")),
+        @("top_k", (& $val "top_k")),
+        @("min_p", (& $val "min_p")),
+        @("presence", (& $val "presence")),
+        @("prompt batch", (& $val "batch")),
+        @("window", (& $val "window")),
+        @("expert swaps", (& $val "swaps")),
+        @("tail skip", (& $val "tail_skip")),
+        @("threads", (& $val "threads")),
+        @("RAM experts", (& $val "ram_experts")),
+        @("VRAM reserve", (& $val "vram_reserve")),
+        @("extra", (& $val "extra"))
+    )
+}
+
+# One layout for the screen and its page key: a list that fits on the page
+# leaves room for the value block; a list that fills the page keeps the whole
+# window and scrolls page by page.
+function Get-PresetLayout($lay, [int]$count) {
+    $body = $lay.Body
+    $room = [Math]::Max(1, $body - 7)
+    $detail = 0
+    if ($count -le $room) {
+        $detail = [Math]::Min(15, [Math]::Max(0, $body - 4 - $count - 3))
+        if ($detail -gt 0) { $room = [Math]::Max(1, $body - 4 - $detail - 3) }
+    }
+    return @{ Room = $room; Detail = $detail }
+}
+
 function Screen-Preset($lay) {
     if (-not $script:Cat) { Reload-Catalog }
     $all = @($script:Cat.models)
@@ -662,35 +710,60 @@ function Screen-Preset($lay) {
     $leaf = "no file picked"
     if ($m.gguf) { $leaf = Split-Path -Leaf "$($m.gguf)" }
     $body = New-Object System.Collections.ArrayList
-    [void]$body.Add((Section "PRESETS" ($m.family + "   " + (Trunc-End $leaf 32))))
+    if ($list.Count -eq 0) {
+        [void]$body.Add((Section "PRESETS" ($m.family + "   " + (Trunc-End $leaf 32))))
+        [void]$body.Add((Pad (Mute "Tuning only: context, sampling, batch, cache. File, name and port stay.")))
+        [void]$body.Add("")
+        [void]$body.Add((Pad (Mute ("No preset is defined for " + $m.family + ". Set the fields by hand."))))
+        while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
+        $hint = (Get-ScreenHints "Preset" $lay.Inner)
+        return @{ Body = @($body); Hint = $hint; Title = "Presets" }
+    }
+
+    $layout = Get-PresetLayout $lay $list.Count
+    $room = [int]$layout.Room
+    $detail = [int]$layout.Detail
+    $first = Win-Start $script:PresetSel $room $list.Count
+    $win = Win-Label $first $room $list.Count
+    $right = "$($m.family)"
+    if ($win) { $right += "   " + $win.Trim() }
+    $leafRoom = [Math]::Max(8, $lay.Inner - 11 - $right.Length - 3)
+    $right += "   " + (Trunc-End $leaf $leafRoom)
+    [void]$body.Add((Section "PRESETS" $right))
     [void]$body.Add((Pad (Mute "Tuning only: context, sampling, batch, cache. File, name and port stay.")))
     [void]$body.Add("")
-    if ($list.Count -eq 0) {
-        [void]$body.Add((Pad (Mute ("No preset is defined for " + $m.family + ". Set the fields by hand."))))
-    } else {
-        [void]$body.Add("    " + (Mute (PadT "NAME" 20)) + "  " + (Mute (PadT "CONTEXT" 10)) + "  " + (Mute "NOTE"))
-        $room = [Math]::Max(1, $lay.Body - 7)
-        $first = Win-Start $script:PresetSel $room $list.Count
-        $i = $first
-        while ($i -lt $list.Count -and $body.Count -lt ($lay.Body - 2)) {
-            $p = $list[$i]
-            $ctx = "$($p.fields.ctx)"
-            $note = "$($p.note)"
-            $noteMax = [Math]::Max(6, $lay.Inner - 38)
-            if ($note.Length -gt $noteMax) { $note = Trunc-End $note $noteMax }
-            $mark = "  "
-            if ("$($m.preset)" -eq "$($p.name)") { $mark = "* " }
-            if ($i -eq $script:PresetSel) {
-                $plain = "  > " + (PadT "$($p.name)" 20) + "  " + (PadT $ctx 10) + "  " + $note
-                [void]$body.Add((Row-Sel $plain $lay.Inner))
-            } else {
-                [void]$body.Add("  " + (C $script:Accent $mark) + (C $script:Text (PadT "$($p.name)" 20)) + "  " + (C $script:Muted (PadT $ctx 10)) + "  " + (C $script:Muted $note))
-            }
-            $i++
+    [void]$body.Add("    " + (Mute (PadT "NAME" 20)) + "  " + (Mute (PadT "CONTEXT" 10)) + "  " + (Mute "NOTE"))
+    $i = $first
+    while ($i -lt $list.Count -and ($i - $first) -lt $room) {
+        $p = $list[$i]
+        $ctx = "$($p.fields.ctx)"
+        $note = "$($p.note)"
+        $noteMax = [Math]::Max(6, $lay.Inner - 38)
+        if ($note.Length -gt $noteMax) { $note = Trunc-End $note $noteMax }
+        $mark = "  "
+        if ("$($m.preset)" -eq "$($p.name)") { $mark = "* " }
+        if ($i -eq $script:PresetSel) {
+            $plain = "  > " + (PadT "$($p.name)" 20) + "  " + (PadT $ctx 10) + "  " + $note
+            [void]$body.Add((Row-Sel $plain $lay.Inner))
+        } else {
+            [void]$body.Add("  " + (C $script:Accent $mark) + (C $script:Text (PadT "$($p.name)" 20)) + "  " + (C $script:Muted (PadT $ctx 10)) + "  " + (C $script:Muted $note))
         }
-        [void]$body.Add("")
-        [void]$body.Add((Pad (Mute "* is the preset this launcher carries now.")))
+        $i++
     }
+    [void]$body.Add("")
+    if ($detail -gt 0 -and $script:PresetSel -ge 0 -and $script:PresetSel -lt $list.Count) {
+        $sel = $list[$script:PresetSel]
+        [void]$body.Add((Section "VALUES" (Trunc-End "$($sel.name)" ([Math]::Max(8, $lay.Inner - 24)))))
+        $rows = @(Get-PresetDetailRows $m $sel)
+        $labelW = 14
+        $valRoom = [Math]::Max(4, $lay.Inner - $labelW - 4)
+        for ($d = 0; $d -lt $detail -and $d -lt $rows.Count; $d++) {
+            $r = $rows[$d]
+            $line = "  " + (Mute (PadT $r[0] $labelW)) + (C $script:Text (Trunc-End "$($r[1])" $valRoom))
+            [void]$body.Add((Pad $line))
+        }
+    }
+    [void]$body.Add((Pad (Mute "* is the preset this launcher carries now.")))
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
     if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
     $hint = (Get-ScreenHints "Preset" $lay.Inner)
@@ -717,7 +790,7 @@ function Handle-PresetKey($k) {
     if ($kn -eq "Escape" -or $kn -eq "Backspace") { $script:Mode = $script:PresetBack; return }
     if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:PresetSel -gt 0) { $script:PresetSel-- }; return }
     if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($script:PresetSel -lt $list.Count - 1) { $script:PresetSel++ }; return }
-    $page = [Math]::Max(1, $script:Lay.Body - 7)
+    $page = [int]((Get-PresetLayout $script:Lay $list.Count).Room)
     if ($kn -eq "PageUp") { $script:PresetSel = [Math]::Max(0, $script:PresetSel - $page); return }
     if ($kn -eq "PageDown") { $script:PresetSel = [Math]::Min([Math]::Max(0, $list.Count - 1), $script:PresetSel + $page); return }
     if ($kn -eq "Home") { $script:PresetSel = 0; return }

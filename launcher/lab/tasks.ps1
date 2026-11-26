@@ -11,6 +11,17 @@ $script:StopRunspace = $null
 try {
     $script:StopRunspace = [runspacefactory]::CreateRunspace()
     $script:StopRunspace.Open()
+    # Pay the first BeginInvoke cost here, at load, where the boot show hides
+    # it. Measured without this: the first X press spent 45 ms of the 50 ms
+    # budget on the pipeline itself rather than on the stop.
+    try {
+        $warm = [powershell]::Create()
+        $warm.Runspace = $script:StopRunspace
+        [void]$warm.AddScript('$null')
+        $wh = $warm.BeginInvoke()
+        if ($wh.AsyncWaitHandle.WaitOne(2000)) { [void]$warm.EndInvoke($wh) }
+        try { $warm.Dispose() } catch { }
+    } catch { }
 } catch { $script:StopRunspace = $null }
 if (-not $global:LabExitHook) {
     $global:LabExitHook = $true

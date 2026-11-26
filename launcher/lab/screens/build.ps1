@@ -2,10 +2,13 @@
 
 function Add-BuildCmd($body, [string]$label, [string]$text, [int]$width) {
     # One cmake command is longer than the frame. Wrap it at spaces under the
-    # label column so no line runs past the edge.
+    # label column so no line runs past the edge. The label column is the same
+    # 12 cells and two spaces that Field uses, so a command starts in the value
+    # column.
     $gut = " " * $script:Gutter
-    $pad = " " * $script:LabelW
-    $avail = [Math]::Max(24, $width - $script:Gutter - $script:LabelW)
+    $lab = $script:LabelW + 2
+    $pad = " " * $lab
+    $avail = [Math]::Max(24, $width - $script:Gutter - $lab)
     $rest = "$text"
     $first = $true
     while ($rest.Length -gt $avail) {
@@ -13,10 +16,10 @@ function Add-BuildCmd($body, [string]$label, [string]$text, [int]$width) {
         if ($cut -lt [int]($avail / 2)) { $cut = $avail }
         $piece = $rest.Substring(0, $cut).TrimEnd()
         $rest = $rest.Substring($cut).TrimStart()
-        if ($first) { [void]$body.Add($gut + (Mute (PadT $label $script:LabelW)) + (C $script:Log $piece)); $first = $false }
+        if ($first) { [void]$body.Add($gut + (Mute (PadT $label $lab)) + (C $script:Log $piece)); $first = $false }
         else { [void]$body.Add($gut + $pad + (C $script:Log $piece)) }
     }
-    if ($first) { [void]$body.Add($gut + (Mute (PadT $label $script:LabelW)) + (C $script:Log $rest)) }
+    if ($first) { [void]$body.Add($gut + (Mute (PadT $label $lab)) + (C $script:Log $rest)) }
     else { [void]$body.Add($gut + $pad + (C $script:Log $rest)) }
 }
 
@@ -149,8 +152,8 @@ function Screen-Build($lay) {
     if ($installNote) {
         $noteCol = $script:Ok
         if ("$($plan.InstallMode)" -eq "save") { $noteCol = $script:Warn }
-        $noteRoom = [Math]::Max(16, $lay.Inner - $script:Gutter - $script:LabelW)
-        [void]$body.Add((Field "this build" (C $noteCol (Trunc-End (One-Line $installNote) $noteRoom))))
+        $noteRoom = [Math]::Max(16, (Field-Room $lay.Inner))
+        [void]$body.Add((Field "install" (C $noteCol (Trunc-End (One-Line $installNote) $noteRoom))))
     }
 
     [void]$body.Add("")
@@ -163,7 +166,7 @@ function Screen-Build($lay) {
     else { $tkTail = (Mute ("   K changes it")) }
     [void]$body.Add((Field "toolkit" ($tkText + $tkTail)))
     if ($plan.Toolkit) {
-        $room = [Math]::Max(24, $lay.Inner - $script:Gutter - $script:LabelW)
+        $room = [Math]::Max(24, (Field-Room $lay.Inner))
         [void]$body.Add((Field "cuda path" (C $script:Log (Trunc-Path $plan.Toolkit.Path $room))))
     }
     $genTail = "   G changes it"
@@ -172,7 +175,7 @@ function Screen-Build($lay) {
     if ($plan.NeedsSm60 -or "$($b.Sm60)" -ne "auto") {
         $smVal = "$($b.Sm60)"
         if ($smVal -eq "auto") { $smVal = "auto (on for this arch)" }
-        [void]$body.Add((Field "Pascal/Volta" ((C $script:Text $smVal) + (Mute "   M changes it"))))
+        [void]$body.Add((Field "sm60" ((C $script:Text $smVal) + (Mute "   M changes it"))))
     }
     [void]$body.Add((Field "jobs" ((C $script:Text $b.Jobs) + (Mute "   J changes it"))))
     $dirTail = "   F changes it"

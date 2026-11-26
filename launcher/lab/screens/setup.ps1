@@ -471,6 +471,8 @@ function Screen-Setup($lay) {
         $items = @($s.BrowseItems)
         $room = [Math]::Max(1, $lay.Body - 7)
         $first = Win-Start $s.BrowseSel $room $items.Count
+        $win = Win-Label $first $room $items.Count
+        if ($win) { $body[0] = (Section "STEP 2  FIND YOUR MODELS" $win) }
         $i = $first
         while ($i -lt $items.Count -and ($i - $first) -lt $room) {
             if ($i -eq $s.BrowseSel) { [void]$body.Add((Row-Sel ("  > " + [string]$items[$i].Name) $lay.Inner)) }
@@ -529,6 +531,20 @@ function Screen-Setup($lay) {
                 [void]$body.Add("    " + (C $script:Text $f))
             }
             $i++
+        }
+        # The scan state belongs to the folder list: a user who scans, comes
+        # back and scans again needs the counts, not a blank window.
+        if (($lay.Body - $body.Count) -ge 7) {
+            [void]$body.Add("")
+            $scanAt = "$($s.Scanned)"
+            if (-not $scanAt) { $scanAt = "no scan yet" }
+            else { $scanAt = Trunc-Path $scanAt ([Math]::Max(10, $lay.Inner - 24)) }
+            [void]$body.Add((Section "SCAN STATE" $scanAt))
+            $found = @($s.Files).Count
+            $labelW = 14
+            [void]$body.Add((Pad ((Mute (PadT "model files" $labelW)) + (C $script:Text "$found"))))
+            [void]$body.Add((Pad ((Mute (PadT "skipped" $labelW)) + (C $script:Warn "$([int]$s.Skipped)"))))
+            [void]$body.Add((Pad ((Mute (PadT "unreadable" $labelW)) + (C $script:Bad "$([int]$s.Unreadable)"))))
         }
         [void]$body.Add("")
         [void]$body.Add("  " + (Mute "I adds a folder, X removes one from the list.  Enter scans the selected folder."))

@@ -135,7 +135,7 @@ function Screen-Settings($lay) {
     if (Test-Path -LiteralPath $script:Engine) {
         $e = Get-Item -LiteralPath $script:Engine
         $size = ([math]::Round($e.Length / 1MB, 1)).ToString() + " MB"
-        [void]$body.Add((Field "path" (C $script:Text (Trunc-Path $script:Engine ($lay.Inner - $script:Gutter - $script:LabelW)))))
+        [void]$body.Add((Field "path" (C $script:Text (Trunc-Path $script:Engine (Field-Room $lay.Inner)))))
         [void]$body.Add((Field "built" (Mute ($e.LastWriteTime.ToString("dd MMM yyyy HH:mm")))))
         [void]$body.Add((Field "size" (Mute $size)))
     } else {
@@ -191,14 +191,14 @@ function Screen-Settings($lay) {
             $logical = (@($script:ThreadSel) -join ",")
         }
         $tail = "   " + (KC "[enter]") + (Mute " change")
-        $budget = $lay.Inner - $script:Gutter - $script:LabelW - $countText.Length - 11 - 17
+        $budget = (Field-Room $lay.Inner) - $countText.Length - 11 - 17
         if ($budget -lt 12) {
             $tail = ""
-            $budget = $lay.Inner - $script:Gutter - $script:LabelW - $countText.Length - 11
+            $budget = (Field-Room $lay.Inner) - $countText.Length - 11
         }
         if ($budget -lt 4) { $budget = 4 }
         $logical = Trunc-End $logical $budget
-        $row = (" " * $script:Gutter) + (Mute (PadT $label $script:LabelW)) +
+        $row = (" " * $script:Gutter) + (Mute (PadT $label ($script:LabelW + 2))) +
                (C $script:Accent $countText) + (Mute ("   logical " + $logical)) + $tail
         [void]$body.Add($row)
         [void]$body.Add((Field "mode" ((C $script:Warn $mode) + (Mute "   M switches mode in the picker"))))

@@ -38,8 +38,8 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
     // Navi 10 (gfx1010) has no native signed dot4 (its target lacks dot1-insts: __builtin_amdgcn_sdot4 does not
     // compile for it); gfx1012 comes here only with -DSTRATA_GFX1012_SDWA_DOT. SDWA selects and sign-extends byte
     // operands directly, avoiding separate shift/mask/sign-extension work.
-    // Adapted from pinned llama.cpp ggml-cuda/common.cuh (MIT; see
-    // third_party/ggml/LICENSE), same modulo-2^32 accumulation contract.
+    // Adapted from pinned llama.cpp ggml-cuda/common.cuh (MIT; see that source tree's
+    // ggml/LICENSE), same modulo-2^32 accumulation contract.
     int lo, hi;
     asm("v_mul_i32_i24 %1, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_0 src1_sel:BYTE_0\n"
         "v_mul_i32_i24 %2, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1\n"

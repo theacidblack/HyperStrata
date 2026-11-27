@@ -48,6 +48,13 @@ struct Likeliest;
 /// arithmetic, so a model has one or the other rather than a choice between them.  q4_0 is the default.
 enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4 };
 
+/// The family names --kv's help prints for `fmt`, from the family table.
+std::string kv_format_help(KvFmt fmt);
+/// The family names --help prints whose only KV cache format is q4_0.
+std::string kv_only_q4_help();
+/// The family names --cache-bias's help prints, from the family table.
+std::string cache_bias_help();
+
 struct Options {
     std::string model;
     int max_context = 8192;
@@ -731,6 +738,7 @@ protected:
     void* ev_in_[2] = {};     ///< marks a call's rows in each half of r_
     void* ev_out_[2] = {};    ///< marks the card done with a call in each half
     float rms_eps_ = 0;
+    const char* family_log_ = "";  ///< the resolved family's canonical arch name, for the stage log
     bool gelu_ = false;       ///< the routed experts' activation: GELU of the gate, else SiLU within the layer's limits
     int visit_ = 0;           ///< which of a call's visits the engine is on: the loops set it before each run
     float expert_situ_b_ = 0.f, expert_situ_lb_ = 0.f;   ///< SiTU's betas, on the gate and on the up values, when set

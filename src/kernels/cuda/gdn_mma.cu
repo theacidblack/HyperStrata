@@ -1,5 +1,5 @@
 // Adapted from ggml-org/llama.cpp 7182ef71e6d5dd0c8ea76486fac134fcd25025d4.
-// Original GDN MMA kernel: PR #29353. MIT; see third_party/ggml/LICENSE.
+// Original GDN MMA kernel: PR #29353. MIT; see the pinned llama.cpp source tree's ggml/LICENSE.
 #include "gdn_mma.cuh"
 #include "strata/kernels/gdn_mma.hpp"
 #include <cmath>

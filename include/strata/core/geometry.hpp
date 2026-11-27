@@ -1,12 +1,12 @@
 // include/strata/core/geometry.hpp - the model's geometry: one struct for the shape a model file declares and
 // the shape the kernels are compiled for.
 //
-// A model file's geometry is read from its own metadata (`strata::read_geometry`, gguf_reader.hpp), and the
-// engine passes that struct everywhere it needs a dimension.  The CUDA/HIP kernels still fix most of these
+// A model file's geometry is read from its own metadata (`strata::core::geometry_from_gguf`, family_layout.hpp),
+// and the engine passes that struct everywhere it needs a dimension.  The CUDA/HIP kernels still fix most of these
 // numbers at compile time (`constexpr int N = 2560` and the like); `kCompiledGeometry` is that shape, written
 // once, and each kernel that pins a number `static_assert`s it against this struct.  So a kernel and this file
 // cannot drift apart without the build failing, and a model file of another shape is refused at load with the
-// metadata key that differs (`strata::geometry_unsupported`) instead of mis-running.
+// metadata key that differs instead of mis-running.
 //
 // Dependency-free on purpose: the kernels include it.
 #pragma once
@@ -18,8 +18,8 @@
 namespace strata::core {
 
 /// Every field is a number a kernel depends on, so a change to the compiled values is a change to a kernel
-/// contract and not a tuning knob.  The defaults are Qwen3.8-Flash-Next's (qwen4exp), the shape the kernels
-/// are compiled for; the GGUF key each field is read from is named beside it.
+/// contract and not a tuning knob.  The defaults are the shape the kernels are compiled for; the GGUF key each
+/// field is read from is named beside it.
 struct ModelGeometry {
     int64_t n_embd = 2560;          ///< embedding_length
     int64_t n_layers = 48;          ///< block_count (the trunk; an in-file MTP block is counted in n_mtp_layers)
@@ -54,9 +54,9 @@ struct ModelGeometry {
     int64_t n_expert_used = 10;     ///< expert_used_count
     int64_t n_ff = 640;             ///< expert_feed_forward_length (= expert_shared_feed_forward_length)
 
-    // appended for the model families (Qwen3.6 = qwen35moe); the defaults keep Flash-Next's values
-    int64_t n_ff_shexp = 640;       ///< the shared expert's FFN width (qwen4exp: equal to n_ff, read_geometry checks)
-    ModelFamily family = ModelFamily::Qwen4Exp;
+    // appended for the model families (Qwen3.6 = qwen35moe); the defaults keep the compiled values
+    int64_t n_ff_shexp = 640;       ///< the shared expert's FFN width (equal to n_ff in the compiled shape)
+    ModelFamily family = ModelFamily::Unknown;
     int64_t n_mtp_layers = 0;       ///< MTP blocks inside the model file, after the trunk (qwen35moe: blk.40)
 
     constexpr bool has_indexer() const { return idx_q_heads > 0; }              ///< false: dense attention only
@@ -71,7 +71,7 @@ struct ModelGeometry {
 inline constexpr ModelGeometry kCompiledGeometry{};
 
 /// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
-/// = 4` and an explicit `attention.compress_ratios` array - and `read_geometry` checks that the two agree.
+/// = 4` and an explicit `attention.compress_ratios` array - and the guard checks that the two agree.
 inline bool is_qsa_layer(const ModelGeometry& g, int64_t layer) {
     return layer % g.qsa_interval == g.qsa_interval - 1;
 }

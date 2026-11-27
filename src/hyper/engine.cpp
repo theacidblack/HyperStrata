@@ -1431,29 +1431,149 @@ void Engine::load_moe(int il, bool shared) {
     ++n_moe_;
 }
 
+namespace {
+
+// The single registration point for a model family.  One row says which arch strings a family's files declare,
+// one descriptor says what that family's caches and router allow.  Engine::open() and Engine::load() read them:
+// a family is added here and nowhere else.
+enum class Family { kQwen36, kFlint, kInkling2 };
+
+struct FamilyDesc {
+    const char* arch;     ///< the canonical arch name: what the checks and logs call the family
+    const char* display;  ///< the name --help prints for the family
+    bool kv_q4_0;         ///< the K and V caches can be q4_0, the default
+    bool kv_q8_0;         ///< ... can be q8_0 (--kv, opt-in)
+    bool kv_fp16;         ///< ... can be fp16 (--kv, opt-in)
+    bool cache_bias;      ///< --cache-bias applies: moe() weighs the picks as a softmax of their scores, which is how
+                          ///< this family's router does
+};
+
+constexpr FamilyDesc kFamilies[] = {
+    /* kQwen36   */ {"qwen35moe", "qwen35moe", true, true, true, true},
+    /* kFlint    */ {"flint", "flint", true, true, true, false},
+    /* kInkling2 */ {"inkling2", "Inkling 2", true, false, false, false},
+};
+
+struct ArchName {
+    const char* arch;
+    Family family;
+    const char* display;  ///< the name --help prints for this arch
+};
+
+// The arch strings the GGUF files declare.  Clover is a qwen35moe model trained to also guess a block of tokens
+// at once (Qwen35); inkling2_loop is the 24-layer file of Inkling 2.
+constexpr ArchName kArchNames[] = {
+    {"qwen35moe", Family::kQwen36, "qwen35moe"},
+    {"clover_moe", Family::kQwen36, "clover_moe"},
+    {"flint", Family::kFlint, "flint"},
+    {"inkling2_loop", Family::kInkling2, "Inkling 2"},
+    {"inkling2", Family::kInkling2, "Inkling 2"},
+};
+
+constexpr const FamilyDesc& family_desc(Family f) { return kFamilies[(int) f]; }
+
+// The family a general.architecture names, or nullptr when this engine does not run it.
+const ArchName* find_arch(const std::string& name) {
+    for (const ArchName& a : kArchNames)
+        if (name == a.arch) return &a;
+    return nullptr;
+}
+
+// "a, b and c": the canonical names of the families that allow `field`, in table order.
+std::string family_list(bool FamilyDesc::*field) {
+    std::string out;
+    int n = 0;
+    for (const FamilyDesc& f : kFamilies) {
+        if (!(f.*field)) continue;
+        out += n == 0 ? "" : n == 1 ? " and " : ", ";
+        out += f.arch;
+        ++n;
+    }
+    return out;
+}
+
+// "a, b and c": a list of names for --help.
+std::string join_names(const std::vector<std::string>& names) {
+    std::string out;
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (i) out += i + 1 == names.size() ? " and " : ", ";
+        out += names[i];
+    }
+    return out;
+}
+
+// The canonical names --help prints for the families that allow `field`, in table order.
+std::string family_help_list(bool FamilyDesc::*field) {
+    std::vector<std::string> names;
+    for (const FamilyDesc& f : kFamilies)
+        if (f.*field) names.push_back(f.display);
+    return join_names(names);
+}
+
+// The arch strings --help prints for the families that allow `field`, each printed name once, in table order.
+std::string arch_help_list(bool FamilyDesc::*field) {
+    std::vector<std::string> names;
+    for (const ArchName& a : kArchNames) {
+        if (!(family_desc(a.family).*field)) continue;
+        if (std::find(names.begin(), names.end(), a.display) == names.end()) names.push_back(a.display);
+    }
+    return join_names(names);
+}
+
+}  // namespace
+
+std::string kv_format_help(KvFmt fmt) {
+    switch (fmt) {
+    case KvFmt::kQ4_0: return arch_help_list(&FamilyDesc::kv_q4_0);
+    case KvFmt::kQ8_0: return family_help_list(&FamilyDesc::kv_q8_0);
+    case KvFmt::kFp16: return family_help_list(&FamilyDesc::kv_fp16);
+    default: break;
+    }
+    return {};
+}
+
+std::string kv_only_q4_help() {
+    std::vector<std::string> names;
+    for (const FamilyDesc& f : kFamilies)
+        if (f.kv_q4_0 && !f.kv_q8_0 && !f.kv_fp16) names.push_back(f.display);
+    return join_names(names);
+}
+
+std::string cache_bias_help() { return family_help_list(&FamilyDesc::cache_bias); }
+
 // The engine for a model file: its general.architecture says which.
 std::unique_ptr<Engine> Engine::open(const Options& o) {
     const Shards file(o.model);
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
-    // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
-    const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
-    if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && name != "flint")
-        throw std::runtime_error("--kv q8_0 is supported for qwen35moe and flint models; this is a '" + name + "' model");
-    // q4_0 is qwen35moe's, Flint's and Inkling 2's: the same Q4_0 blocks, the same readers.  A window layer's ring is
-    // a run of rows.
-    if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && name != "flint" && name != "inkling2_loop" && name != "inkling2")
-        throw std::runtime_error("--kv q4_0 is supported for qwen35moe, flint and inkling2 models; this is "
-                                 "a '" + name + "' model");
+    const ArchName* runner = find_arch(name);
+    // An arch the engine does not run has no capabilities, so the checks below still answer its --kv choice first,
+    // as they did before the table; the factory's own message is kept for when they pass.
+    constexpr FamilyDesc kNoFamily{"", "", false, false, false, false};
+    const FamilyDesc& family = runner ? family_desc(runner->family) : kNoFamily;
+    if (o.kv_format == KvFmt::kQ8_0 && !family.kv_q8_0)
+        throw std::runtime_error("--kv q8_0 is supported for " + family_list(&FamilyDesc::kv_q8_0) +
+                                 " models; this is a '" + name + "' model");
+    // q4_0 is every family's: the same Q4_0 blocks, the same readers.  A window layer's ring is a run of rows.
+    if (o.kv_format == KvFmt::kQ4_0 && !family.kv_q4_0)
+        throw std::runtime_error("--kv q4_0 is supported for " + family_list(&FamilyDesc::kv_q4_0) + " models; this "
+                                 "is a '" + name + "' model");
+    // fp16 is the opt-in format of the families whose readers take it; Inkling 2 narrows its own to q4_0 as well.
+    if (runner && o.kv_format == KvFmt::kFp16 && !family.kv_fp16)
+        throw std::runtime_error("--kv fp16 is supported for " + family_list(&FamilyDesc::kv_fp16) +
+                                 " models; this is a '" + name + "' model");
     if (o.kv_format == KvFmt::kInt8 || o.kv_format == KvFmt::kInt8K)
         throw std::runtime_error("--kv int8 and --kv int8k are not supported by this engine; use q4_0 or q8_0");
-    // moe() weighs the picks as a softmax of their scores, which is how only this architecture's router does
-    if (o.cache_bias > 0.f && !qwen35)
-        throw std::runtime_error("--cache-bias is supported for qwen35moe models; this is a '" + name + "' model");
+    if (o.cache_bias > 0.f && !family.cache_bias)
+        throw std::runtime_error("--cache-bias is supported for " + family_list(&FamilyDesc::cache_bias) +
+                                 " models; this is a '" + name + "' model");
     const auto make = [&]() -> std::unique_ptr<Engine> {
-        if (qwen35) return std::make_unique<Qwen35>();
-        if (name == "flint") return std::make_unique<Flint>();
-        if (name == "inkling2_loop" || name == "inkling2") return std::make_unique<Inkling2>();
+        if (runner)
+            switch (runner->family) {
+                case Family::kQwen36: return std::make_unique<Qwen35>();
+                case Family::kFlint: return std::make_unique<Flint>();
+                case Family::kInkling2: return std::make_unique<Inkling2>();
+            }
         throw std::runtime_error(o.model + " is a '" + name + "' model, which this engine does not run");
     };
     int cards = 1, devices = 1;
@@ -1473,6 +1593,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     }
     if (starts.empty()) {
         std::unique_ptr<Engine> engine = make();
+        engine->family_log_ = family.arch;
         engine->load(o);
         return engine;
     }
@@ -1482,6 +1603,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     Engine* prev = nullptr;
     for (size_t k = 0; k < starts.size(); ++k) {
         std::unique_ptr<Engine> e = make();
+        e->family_log_ = family.arch;
         const bool last = k + 1 == starts.size();
         Options so = o;
         if (!last) {
@@ -2347,7 +2469,8 @@ void Engine::load(const Options& o) {
     if (!opt_.kv_given && opt_.kv_format == KvFmt::kQ4_0) {
         const MetaValue* arch = gg_->get("general.architecture");
         const std::string name = arch ? arch->s : std::string();
-        if (name == "qwen35moe" || name == "clover_moe" || name == "flint")
+        const ArchName* runner = find_arch(name);
+        if (runner && runner->family != Family::kInkling2)
             std::fprintf(stderr, "hyper: --kv not given, using q4_0, the tested cache format\n");
     }
     load_geometry();
@@ -2880,7 +3003,7 @@ void Engine::reset() {
     if (next_) next_->reset();
 }
 
-// STRATA_FREEZE_EXPERTS: the freeze is for the engine's whole run, not one request — a greedy answer
+// STRATA_FREEZE_EXPERTS: the freeze is for the engine's whole run, not one request - a greedy answer
 // has to be a function of the request alone, and with a cache that changes between requests it is
 // not.  The followers' uploads pile up in their slots (kSent) and are claimed by the one call below,
 // which the operator's VRAM resize makes between requests; after it, unfreeze stays off and the
@@ -5247,9 +5370,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             char line[640];
             const int len = std::snprintf(
                 line, sizeof line,
-                "hyper: inkling2 stage: calls %d, groups %d, group size %d, cap %d (%s), lent %zu MiB, "
+                "hyper: %s stage: calls %d, groups %d, group size %d, cap %d (%s), lent %zu MiB, "
                 "slices %d, copies %d, re-copied %d, stage %zu/%zu MiB, layer experts %d x %zu B, picks %zu, "
                 "bytes %zu MiB, cache before/after %zu/%zu MiB%s",
+                family_log_ && *family_log_ ? family_log_ : "engine",
                 stage_calls_, stage_groups_, stage_group_size, stage_group_cap, stage_group_cap_why, lent_total,
                 (int) (stage_set_il_.empty() ? 1 : stage_set_il_.size()), stage_copies_, stage_recopy_,
                 stage_bytes_ >> 20, stage_wide_ >> 20, n_expert_, stage_one_expert,

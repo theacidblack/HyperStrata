@@ -1,0 +1,129 @@
+{
+ "format": 1,
+ "files": {
+  "clip.cpp": {
+   "base_sha256": "f50b204fa1bd4138c53d041663bbaf1472bab3af3407b95a8023429eb14e51ce",
+   "result_sha256": "42b7eb5df9e1585efe044798c365eec4f54993cb295765e33d88bcbc4ec00d67",
+   "hunks": [
+    {
+     "old": "            {\n                builder = std::make_unique<clip_graph_muse_glimmer>(ctx, img);\n            } break;\n        case PROJECTOR_TYPE_STEP3VL:\n            {\n                builder = std::make_unique<clip_graph_step3vl>(ctx, img);",
+     "new": "            {\n                builder = std::make_unique<clip_graph_muse_glimmer>(ctx, img);\n            } break;\n        case PROJECTOR_TYPE_INKLING2V:\n            {\n                builder = std::make_unique<clip_graph_inkling2v>(ctx, img);\n            } break;\n        case PROJECTOR_TYPE_STEP3VL:\n            {\n                builder = std::make_unique<clip_graph_step3vl>(ctx, img);"
+    },
+    {
+     "old": "                        }\n                        // note: the step3vl preprocessor slices based on a fixed window grid, so it does not support custom min/max image tokens\n                        hparams.warmup_image_size = hparams.image_size;\n                    } break;\n                case PROJECTOR_TYPE_YOUTUVL:\n                    {",
+     "new": "                        }\n                        // note: the step3vl preprocessor slices based on a fixed window grid, so it does not support custom min/max image tokens\n                        hparams.warmup_image_size = hparams.image_size;\n                    } break;\n                case PROJECTOR_TYPE_INKLING2V:\n                    {\n                        hparams.ffn_op = FFN_GELU_ERF;\n                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);\n                        hparams.rope_theta = 10000.0f;\n                        hparams.set_limit_image_tokens(1, 4096);\n                        hparams.set_warmup_n_tokens(32*32); // avoid OOM on warmup\n                    } break;\n                case PROJECTOR_TYPE_YOUTUVL:\n                    {"
+    },
+    {
+     "old": "                    model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, \"weight\"));\n                    model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 1, \"weight\"));\n                    model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, \"weight\"));\n                } break;\n            case PROJECTOR_TYPE_STEP3VL:\n                {",
+     "new": "                    model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, \"weight\"));\n                    model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 1, \"weight\"));\n                    model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, \"weight\"));\n                } break;\n            case PROJECTOR_TYPE_INKLING2V:\n                {\n                    // these come from the generic path above, where they are optional\n                    if (!model.class_embedding || !model.position_embeddings || !model.pre_ln_w || !model.pre_ln_b) {\n                        throw std::runtime_error(string_format(\"%s: missing class_embd, position_embd or pre_ln\\n\", __func__));\n                    }\n                    model.class_position_embedding = get_tensor(TN_CLASS_POS_EMBD);\n                    model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 1, \"weight\"));\n                    model.mm_1_b = get_tensor(string_format(TN_LLAVA_PROJ, 1, \"bias\"), false);\n                    model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, \"weight\"));\n                    model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, \"bias\"), false);\n                } break;\n            case PROJECTOR_TYPE_STEP3VL:\n                {"
+    },
+    {
+     "old": "            return (img->nx() / params.patch_size) / 2;\n        case PROJECTOR_TYPE_STEP3VL:\n            return img->nx() / (params.patch_size * params.n_merge);\n        case PROJECTOR_TYPE_DEEPSEEKOCR:\n        case PROJECTOR_TYPE_DEEPSEEKOCR2:\n            return (img->nx() / params.patch_size) / 4;",
+     "new": "            return (img->nx() / params.patch_size) / 2;\n        case PROJECTOR_TYPE_STEP3VL:\n            return img->nx() / (params.patch_size * params.n_merge);\n        case PROJECTOR_TYPE_INKLING2V:\n            return img->nx() / (params.patch_size * params.n_merge);\n        case PROJECTOR_TYPE_DEEPSEEKOCR:\n        case PROJECTOR_TYPE_DEEPSEEKOCR2:\n            return (img->nx() / params.patch_size) / 4;"
+    },
+    {
+     "old": "        case PROJECTOR_TYPE_MUSE_GLIMMER:\n            return (img->ny() / params.patch_size) / 2;\n        case PROJECTOR_TYPE_STEP3VL:\n            return img->ny() / (params.patch_size * params.n_merge);\n        default:\n            break;",
+     "new": "        case PROJECTOR_TYPE_MUSE_GLIMMER:\n            return (img->ny() / params.patch_size) / 2;\n        case PROJECTOR_TYPE_STEP3VL:\n            return img->ny() / (params.patch_size * params.n_merge);\n        case PROJECTOR_TYPE_INKLING2V:\n            return img->ny() / (params.patch_size * params.n_merge);\n        default:\n            break;"
+    },
+    {
+     "old": "                n_patches = x_patch * y_patch;\n            } break;\n        case PROJECTOR_TYPE_STEP3VL:\n            {\n                int x_patch = img->nx() / (params.patch_size * params.n_merge);\n                int y_patch = img->ny() / (params.patch_size * params.n_merge);",
+     "new": "                n_patches = x_patch * y_patch;\n            } break;\n        case PROJECTOR_TYPE_STEP3VL:\n            {\n                int x_patch = img->nx() / (params.patch_size * params.n_merge);\n                int y_patch = img->ny() / (params.patch_size * params.n_merge);\n                n_patches = x_patch * y_patch;\n            } break;\n        case PROJECTOR_TYPE_INKLING2V:\n            {\n                int x_patch = img->nx() / (params.patch_size * params.n_merge);\n                int y_patch = img->ny() / (params.patch_size * params.n_merge);"
+    },
+    {
+     "old": "                    pos_data[i] = i % pos_w;\n                }\n                set_input_i32(\"pos_w\", pos_data);\n            } break;\n        case PROJECTOR_TYPE_PADDLEOCR:\n            {",
+     "new": "                    pos_data[i] = i % pos_w;\n                }\n                set_input_i32(\"pos_w\", pos_data);\n            } break;\n        case PROJECTOR_TYPE_INKLING2V:\n            {\n                // CLS is at position 0, the patches are 1-indexed\n                std::vector<int32_t> positions_w{0};\n                std::vector<int32_t> positions_h{0};\n                for (int y = 0; y < pos_h; ++y) {\n                    for (int x = 0; x < pos_w; ++x) {\n                        positions_w.push_back(x + 1);\n                        positions_h.push_back(y + 1);\n                    }\n                }\n                set_input_i32(\"pos_w\", positions_w);\n                set_input_i32(\"pos_h\", positions_h);\n            } break;\n        case PROJECTOR_TYPE_PADDLEOCR:\n            {"
+    },
+    {
+     "old": "            return ctx->model.mm_merger_fc2_b->ne[0];\n        case PROJECTOR_TYPE_MUSE_GLIMMER:\n            return ctx->model.mm_2_w->ne[1];\n        case PROJECTOR_TYPE_QWEN2VL:\n        case PROJECTOR_TYPE_QWEN25VL:\n        case PROJECTOR_TYPE_EXAONE4_5:",
+     "new": "            return ctx->model.mm_merger_fc2_b->ne[0];\n        case PROJECTOR_TYPE_MUSE_GLIMMER:\n            return ctx->model.mm_2_w->ne[1];\n        case PROJECTOR_TYPE_INKLING2V:\n            return ctx->model.mm_2_w->ne[1];\n        case PROJECTOR_TYPE_QWEN2VL:\n        case PROJECTOR_TYPE_QWEN25VL:\n        case PROJECTOR_TYPE_EXAONE4_5:"
+    }
+   ]
+  },
+  "clip-impl.h": {
+   "base_sha256": "5946bc4c9a575fdfb2b9858b8762edd10d3630fda90c306568b807acb2eed109",
+   "result_sha256": "ca7d87bddc3dda9bdc4246d1715d2c3c9d77ae48bcbd15861f52995d5ffde269",
+   "hunks": [
+    {
+     "old": "\n#define TN_POS_EMBD        \"%s.position_embd.weight\"\n#define TN_CLASS_EMBD      \"v.class_embd\"\n#define TN_PATCH_EMBD      \"v.patch_embd.weight\"  // not rename tensor with \".0\" postfix for backward compat\n#define TN_PATCH_EMBD_1    \"v.patch_embd.weight.1\"\n#define TN_PATCH_BIAS      \"v.patch_embd.bias\"",
+     "new": "\n#define TN_POS_EMBD        \"%s.position_embd.weight\"\n#define TN_CLASS_EMBD      \"v.class_embd\"\n#define TN_CLASS_POS_EMBD  \"v.class_position_embd.weight\"\n#define TN_PATCH_EMBD      \"v.patch_embd.weight\"  // not rename tensor with \".0\" postfix for backward compat\n#define TN_PATCH_EMBD_1    \"v.patch_embd.weight.1\"\n#define TN_PATCH_BIAS      \"v.patch_embd.bias\""
+    },
+    {
+     "old": "    PROJECTOR_TYPE_POCKETTTS_SPKENC,\n    PROJECTOR_TYPE_POCKETTTS_GEN,\n    PROJECTOR_TYPE_MUSE_GLIMMER,\n    PROJECTOR_TYPE_UNKNOWN,\n};\n",
+     "new": "    PROJECTOR_TYPE_POCKETTTS_SPKENC,\n    PROJECTOR_TYPE_POCKETTTS_GEN,\n    PROJECTOR_TYPE_MUSE_GLIMMER,\n    PROJECTOR_TYPE_INKLING2V,\n    PROJECTOR_TYPE_UNKNOWN,\n};\n"
+    },
+    {
+     "old": "    { PROJECTOR_TYPE_POCKETTTS_SPKENC,  \"pockettts_spkenc\"},\n    { PROJECTOR_TYPE_POCKETTTS_GEN,     \"pockettts_gen\"},\n    { PROJECTOR_TYPE_MUSE_GLIMMER,      \"muse-glimmer\"},\n};\n\nstatic projector_type clip_projector_type_from_string(const std::string & str) {",
+     "new": "    { PROJECTOR_TYPE_POCKETTTS_SPKENC,  \"pockettts_spkenc\"},\n    { PROJECTOR_TYPE_POCKETTTS_GEN,     \"pockettts_gen\"},\n    { PROJECTOR_TYPE_MUSE_GLIMMER,      \"muse-glimmer\"},\n    { PROJECTOR_TYPE_INKLING2V,         \"inkling2v\"},\n};\n\nstatic projector_type clip_projector_type_from_string(const std::string & str) {"
+    }
+   ]
+  },
+  "clip-model.h": {
+   "base_sha256": "f4df467f21eb5ac4954010a3be30f26586ebe7fa77f6000e65a943215be011e2",
+   "result_sha256": "9ee04dda39033bf7f21843aee4ea937ec94c40134231651016fcc16f2de639d9",
+   "hunks": [
+    {
+     "old": "\n    // embeddings\n    ggml_tensor * class_embedding = nullptr;\n    ggml_tensor * patch_embeddings_0 = nullptr;\n    ggml_tensor * patch_embeddings_1 = nullptr;  // second Conv2D kernel when we decouple Conv3D along temporal dimension (Qwen2VL)\n    ggml_tensor * patch_bias = nullptr;",
+     "new": "\n    // embeddings\n    ggml_tensor * class_embedding = nullptr;\n    ggml_tensor * class_position_embedding = nullptr;\n    ggml_tensor * patch_embeddings_0 = nullptr;\n    ggml_tensor * patch_embeddings_1 = nullptr;  // second Conv2D kernel when we decouple Conv3D along temporal dimension (Qwen2VL)\n    ggml_tensor * patch_bias = nullptr;"
+    }
+   ]
+  },
+  "mtmd.cpp": {
+   "base_sha256": "b5f5660650d5abd1b8e23b6e4246f33eedc73b79fc904c2ff521796060bd56bb",
+   "result_sha256": "6e60d557a4b6b3aaffac044309ab1fe8a72d4d711686556f3b1d53ca19dc8e92",
+   "hunks": [
+    {
+     "old": "                    tok_row_end_trail = false;\n                    ov_img_first      = false; // patches first, overview last\n                    image_preproc = std::make_unique<mtmd_image_preprocessor_step3vl>(ctx_v);\n                } break;\n            case PROJECTOR_TYPE_INTERNVL:\n                {",
+     "new": "                    tok_row_end_trail = false;\n                    ov_img_first      = false; // patches first, overview last\n                    image_preproc = std::make_unique<mtmd_image_preprocessor_step3vl>(ctx_v);\n                } break;\n            case PROJECTOR_TYPE_INKLING2V:\n                {\n                    // image goes in its own message block (always user role)\n                    img_beg = \"<|end_message|><|message_user|><|content_image|>\";\n                    img_end = \"<|end_message|><|message_user|><|content_text|>\";\n                    image_preproc = std::make_unique<mtmd_image_preprocessor_inkling2v>(ctx_v);\n                } break;\n            case PROJECTOR_TYPE_INTERNVL:\n                {"
+    }
+   ]
+  },
+  "mtmd-image.cpp": {
+   "base_sha256": "7dc760e4f85e38e11d11268ae412c3b6c0a32389c6c584ca34dd7b4a679f950b",
+   "result_sha256": "4f82eb06ee4b5fa5facfac31ff8280206a9aa957aa330974b837dfbf49269549",
+   "hunks": [
+    {
+     "old": "    img_tool::resize(img, resized_image, target_size, hparams.image_resize_algo, PAD_NONE);\n\n    mtmd_image_preproc_out output;\n    output.append(hparams, resized_image, true);\n    return output;\n}\n",
+     "new": "    img_tool::resize(img, resized_image, target_size, hparams.image_resize_algo, PAD_NONE);\n\n    mtmd_image_preproc_out output;\n    output.append(hparams, resized_image, true);\n    return output;\n}\n\n//\n// mtmd_image_preprocessor_inkling2v\n//\n\nmtmd_image_preproc_out mtmd_image_preprocessor_inkling2v::preprocess(const clip_image_u8 & input) const {\n    const int align = hparams.patch_size * hparams.n_merge;\n    auto size = input.get_size();\n    clip_image_u8 resized;\n    const bool too_large = hparams.image_max_pixels > 0 &&\n        int64_t(CLIP_ALIGN(size.width, align)) * CLIP_ALIGN(size.height, align) > hparams.image_max_pixels;\n    if (too_large) {\n        // the reference does not resize; this only bounds the number of image tokens\n        img_tool::calc_size_opt opts;\n        opts.align_size = align;\n        opts.max_pixels = hparams.image_max_pixels;\n        size = img_tool::calc_size_preserved_ratio(size, opts);\n        img_tool::resize(input, resized, size, hparams.image_resize_algo, PAD_NONE);\n    }\n    const clip_image_u8 & img = too_large ? resized : input;\n    const int width  = CLIP_ALIGN(size.width,  align);\n    const int height = CLIP_ALIGN(size.height, align);\n    clip_image_f32 padded;\n    padded.set_size({width, height}, img.is_placeholder(), false);\n    if (!img.is_placeholder()) {\n        std::vector<float> pixels(size_t(width) * height * 3, -1.0f);\n        const auto & src = img.get_ro_buf();\n        for (int y = 0; y < size.height; ++y) {\n            std::copy_n(src.begin() + size_t(y) * size.width * 3, size_t(size.width) * 3, pixels.begin() + size_t(y) * width * 3);\n        }\n        padded.cpy_buf(pixels);\n        // Match the reference's fused rescale and normalization, including negative padding.\n        float mean[3], std[3];\n        for (int c = 0; c < 3; ++c) {\n            mean[c] = hparams.image_mean[c] * 255.0f;\n            std[c] = hparams.image_std[c] * 255.0f;\n        }\n        padded.normalize(mean, std);\n    }\n    mtmd_image_preproc_out result;\n    result.append(hparams, padded, false);\n    return result;\n}\n"
+    }
+   ]
+  },
+  "mtmd-image.h": {
+   "base_sha256": "7605fb3c8f43e1ce9a31c6ff71a56ccc9ef57e3030eef16394f8ae3561734c08",
+   "result_sha256": "c7aee8abccc16bca8684a1ea55e7e5041d9becfe05827e81c7ce30641a48ce7a",
+   "hunks": [
+    {
+     "old": "    mtmd_image_preprocessor_muse_glimmer(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}\n    mtmd_image_preproc_out preprocess(const clip_image_u8 & img) const override;\n};\n",
+     "new": "    mtmd_image_preprocessor_muse_glimmer(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}\n    mtmd_image_preproc_out preprocess(const clip_image_u8 & img) const override;\n};\n\n// pad bottom-right to a multiple of patch_size*n_merge; resize only if the image is above image_max_pixels\nstruct mtmd_image_preprocessor_inkling2v : mtmd_image_preprocessor {\n    mtmd_image_preprocessor_inkling2v(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}\n    mtmd_image_preproc_out preprocess(const clip_image_u8 & img) const override;\n};\n"
+    }
+   ]
+  },
+  "CMakeLists.txt": {
+   "base_sha256": "5a2355350d49b85bbb4207b0c64c38d4b8cc33bad153c140928551748840809c",
+   "result_sha256": "52cb0c94d477e7b5b2a12b175697bb81f25b01f7b82155404ebccf7b60280b7a",
+   "hunks": [
+    {
+     "old": "            models/granite-speech.cpp\n            models/granite4-vision.cpp\n            models/hunyuanvl.cpp\n            models/internvl.cpp\n            models/kimivl.cpp\n            models/kimik25.cpp",
+     "new": "            models/granite-speech.cpp\n            models/granite4-vision.cpp\n            models/hunyuanvl.cpp\n            models/inkling2v.cpp\n            models/internvl.cpp\n            models/kimivl.cpp\n            models/kimik25.cpp"
+    }
+   ]
+  },
+  "models/models.h": {
+   "base_sha256": "d1468dd2543233d6ddd85305363f5bd6f7a960bdeacb428793e804f6fb40c1f5",
+   "result_sha256": "c927004de0a48610166b6716f1adfb0381245a9292d8e4bd54867560718a2178",
+   "hunks": [
+    {
+     "old": "    clip_graph_muse_glimmer(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}\n    ggml_cgraph * build() override;\n};\n",
+     "new": "    clip_graph_muse_glimmer(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}\n    ggml_cgraph * build() override;\n};\n\nstruct clip_graph_inkling2v : clip_graph {\n    clip_graph_inkling2v(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}\n    ggml_cgraph * build() override;\n};\n"
+    }
+   ]
+  }
+ },
+ "new_files": {
+  "models/inkling2v.cpp": "f8b67d0c621d944060b311b52696786dca6a3dcbe944ad708981f2dce66e6835"
+ },
+ "base_fingerprint": {
+  "mtmd-helper.cpp": "bf84fc80bf501e5ac00c4372293d8a318e08aa83b0ab64802799b6a982074a4b",
+  "mtmd.h": "b0f1ba884e8688980789f0547147d2b7330d65772ebac8f36c0dbb8ece7cf7d0",
+  "mtmd-internal.h": "b89a15d559fc30d21b8b26f6020d67433ccb857d257ade0c5c33a042a253de9b"
+ }
+}

@@ -1,11 +1,11 @@
 // tests/core/model_family_test.cpp - the model families (NEW-MODELS-PLAN.md T0) on synthetic GGUFs: no model, no GPU.
 //
-//   * the architecture guard accepts qwen4exp and qwen35moe and refuses anything else; the engine's guard refuses
-//     qwen35moe with "not ... yet" (no engine path for Qwen3.6 before T1);
+//   * the architecture guard accepts qwen35moe and refuses anything else; the engine's guard refuses qwen35moe
+//     with "does not run it yet";
 //   * geometry_from_gguf reads Qwen3.6-35B-A3B's real metadata values (hidden 2048, 40 + 1 MTP layers, 32 GDN V
-//     heads, conv 8192, no hyper-connections, no indexer) and Flash-Next's as exactly the compiled defaults;
-//   * the layout tables, on tiny files of either family: a complete file passes, a wrong shape, a missing tensor
-//     and (qwen35moe) a tensor the table does not name are refused, naming the tensor.
+//     heads, conv 8192, no hyper-connections, no indexer);
+//   * the layout tables, on a tiny qwen35moe file: a complete file passes, a wrong shape, a missing tensor and a
+//     tensor the table does not name are refused, naming the tensor.
 //
 // `model_family_test --real SHARD`: the same view of a real model (headers only): family, geometry, the kernels'
 // verdict and the layout check over every shard.
@@ -49,12 +49,10 @@ struct Dims {
     uint64_t block_count, embd, heads, heads_kv, key_len, experts, used, ff, ff_sh, conv, state, groups, v_heads,
         inner, interval, nextn, hc, hc_lr, idx_heads, idx_key;
 };
-// Qwen3.6-35B-A3B (unsloth/Qwen3.6-35B-A3B-MTP-GGUF, every quant) and Qwen3.8-Flash-Next, as their files say
+// Qwen3.6-35B-A3B (unsloth/Qwen3.6-35B-A3B-MTP-GGUF, every quant), as its files say
 const Dims kQwen36 = {41, 2048, 16, 2, 256, 256, 8, 512, 512, 4, 128, 16, 32, 4096, 4, 1, 0, 0, 0, 0};
-const Dims kFlashNext = {48, 2560, 24, 2, 256, 512, 10, 640, 640, 4, 128, 16, 48, 6144, 4, 0, 4, 320, 4, 128};
-// tiny models of each family for the layout checks (every tensor F32, a few KB)
+// a tiny qwen35moe model for the layout checks (every tensor F32, a few KB)
 const Dims kTiny36 = {5, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 1, 0, 0, 0, 0};
-const Dims kTinyFlash = {8, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 0, 2, 8, 2, 8};
 
 std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
     const std::string p = std::string(arch) + ".";
@@ -115,30 +113,7 @@ std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, u
     strata::core::ModelGeometry g;
     int64_t k = 0;
     std::string err;
-    if (std::string(arch) == "qwen35moe") {
-        if (!geometry_of(meta, g, k, err)) return "geometry: " + err;
-    } else {
-        // the qwen4exp guard pins Flash-Next's own block count and widths, so the tiny model's geometry is set here
-        g.n_layers = (int64_t) d.block_count;
-        g.n_embd = (int64_t) d.embd;
-        g.n_head = (int64_t) d.heads;
-        g.n_head_kv = (int64_t) d.heads_kv;
-        g.head_dim = (int64_t) d.key_len;
-        g.n_expert = (int64_t) d.experts;
-        g.n_ff = (int64_t) d.ff;
-        g.n_ff_shexp = (int64_t) d.ff_sh;
-        g.ssm_d_conv = (int64_t) d.conv;
-        g.ssm_state_size = (int64_t) d.state;
-        g.ssm_k_heads = (int64_t) d.groups;
-        g.ssm_v_heads = (int64_t) d.v_heads;
-        g.ssm_value_dim = (int64_t) d.inner;
-        g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
-        g.hc = (int64_t) d.hc;
-        g.hc_lr = (int64_t) d.hc_lr;
-        g.idx_q_heads = (int64_t) d.idx_heads;
-        g.idx_key_dim = (int64_t) d.idx_key;
-        g.n_vocab = (int64_t) vocab;
-    }
+    if (!geometry_of(meta, g, k, err)) return "geometry: " + err;
     std::vector<Tensor> ts = tensors_of(g);
     if (mutate) mutate(ts);
     const fs::path model = dir / (std::string(arch) + "-tiny.gguf");
@@ -193,22 +168,18 @@ int main(int argc, char** argv) {
     TempDir d;
     {
         // the guards
-        const fs::path q36 = d.path / "q36.gguf", fn = d.path / "fn.gguf", other = d.path / "other.gguf";
+        const fs::path q36 = d.path / "q36.gguf", other = d.path / "other.gguf";
         fixture::write(q36, metadata("qwen35moe", kQwen36, 8), {});
-        fixture::write(fn, metadata("qwen4exp", kFlashNext, 8), {});
         fixture::write(other, {fixture::str("general.architecture", "llama")}, {});
-        const strata::GgufFile a(q36.string()), b(fn.string()), c(other.string());
+        const strata::GgufFile a(q36.string()), c(other.string());
         check(strata::model_family(a) == strata::ModelFamily::Qwen35Moe &&
-                  strata::model_family(b) == strata::ModelFamily::Qwen4Exp &&
                   strata::model_family(c) == strata::ModelFamily::Unknown,
-              "model_family: qwen35moe, qwen4exp, unknown");
+              "model_family: qwen35moe, unknown");
         check(strata::check_architecture(a).empty(), "the architecture guard accepts qwen35moe");
-        check(strata::check_architecture(b).empty(), "the architecture guard accepts qwen4exp");
         check(strata::check_architecture(c).find("'llama'") != std::string::npos, "and refuses llama, naming it");
         const std::string e = strata::check_engine_architecture(a);
         check(e.find("Qwen3.6-35B-A3B") != std::string::npos && e.find("does not run it yet") != std::string::npos,
               "the engine guard refuses Qwen3.6: recognised, not supported yet");
-        check(strata::check_engine_architecture(b).empty(), "the engine guard runs qwen4exp");
         std::vector<Kv> kv = metadata("qwen35moe", kQwen36, 8);
         for (auto it = kv.begin(); it != kv.end(); ++it)
             if (it->key == "qwen35moe.ssm.time_step_rank") { kv.erase(it); break; }
@@ -218,10 +189,9 @@ int main(int argc, char** argv) {
               "a qwen35moe file without ssm.time_step_rank is refused, naming the key");
     }
     {
-        // the geometry of the real models, from their metadata values
-        const fs::path q36 = d.path / "q36g.gguf", fn = d.path / "fng.gguf";
+        // the geometry of the real model, from its metadata values
+        const fs::path q36 = d.path / "q36g.gguf";
         fixture::write(q36, metadata("qwen35moe", kQwen36, 248320), {});
-        fixture::write(fn, metadata("qwen4exp", kFlashNext, 248320), {});
         strata::core::ModelGeometry g;
         int64_t k = 0;
         std::string err;
@@ -239,22 +209,11 @@ int main(int argc, char** argv) {
         check(g.n_expert == 256 && k == 8 && g.n_ff == 512 && g.n_ff_shexp == 512 && g.n_vocab == 248320,
               "Qwen3.6 MoE: 256 experts top-8, FF 512, shared 512; vocab 248320");
         check(!strata::core::compiled_geometry_mismatch(g).empty(), "Qwen3.6 does not match the compiled kernels");
-        strata::core::ModelGeometry f;
-        const bool okf = geometry_of(fn, f, k, err);
-        const strata::core::ModelGeometry c;
-        check(okf && strata::core::compiled_geometry_mismatch(f).empty() && k == 10 && f.n_expert == c.n_expert &&
-                  f.ssm_conv_channels == c.ssm_conv_channels && f.n_vocab == c.n_vocab && f.hc_dim() == c.hc_dim(),
-              "Flash-Next's metadata gives exactly the compiled geometry");
-        Dims coder = kFlashNext;
-        coder.experts = 256;
-        const fs::path cp = d.path / "coder.gguf";
-        fixture::write(cp, metadata("qwen4exp", coder, 8), {});
-        check(geometry_of(cp, f, k, err) && f.n_expert == 256 && strata::core::compiled_geometry_mismatch(f).empty(),
-              "the Coder's 256 experts are a run-time size, not a kernel mismatch");
         Dims wrong = kQwen36;
         wrong.inner = 4000;
         const fs::path wp = d.path / "wrong.gguf";
         fixture::write(wp, metadata("qwen35moe", wrong, 8), {});
+        strata::core::ModelGeometry f;
         check(!geometry_of(wp, f, k, err) && err.find("ssm.inner_size") != std::string::npos,
               "an inconsistent ssm.inner_size is refused");
     }
@@ -262,9 +221,6 @@ int main(int argc, char** argv) {
         // the layout tables
         check(layout_error(d.path, "qwen35moe", kTiny36, 16, nullptr).empty(),
               "a complete qwen35moe file passes its layout (incl. the nextn MTP block)");
-        const std::string ef = layout_error(d.path, "qwen4exp", kTinyFlash, 16, nullptr);
-        check(ef.empty(), "a complete qwen4exp file passes its layout (hyper-connections, indexer)" +
-                              (ef.empty() ? std::string() : ": " + ef));
         std::string e = layout_error(d.path, "qwen35moe", kTiny36, 16, [](std::vector<Tensor>& ts) {
             for (auto& t : ts)
                 if (t.name == "blk.1.ssm_conv1d.weight") t.shape[1] += 1;
@@ -281,11 +237,6 @@ int main(int argc, char** argv) {
         });
         check(e.find("blk.0.hc_attn_norm.weight") != std::string::npos && e.find("not in the") != std::string::npos,
               "a tensor the qwen35moe table does not name is refused");
-        e = layout_error(d.path, "qwen4exp", kTinyFlash, 16, [](std::vector<Tensor>& ts) {
-            for (auto it = ts.begin(); it != ts.end(); ++it)
-                if (it->name == "blk.3.indexer.k_proj.weight") { ts.erase(it); break; }
-        });
-        check(e == "missing blk.3.indexer.k_proj.weight", "Flash-Next: a missing indexer tensor is refused (" + e + ")");
     }
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;

@@ -1,9 +1,9 @@
 // src/kernels/cuda/iq_kernels.cu - see include/strata/kernels/iq_kernels.hpp.
 //
 // The dot products (vec_dot_*_q8_1), the dequantizers and the q8_1 quantizer are transcribed from llama.cpp
-// (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at the commit in third_party/ggml/VERSION.txt;
-// MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
-// included unchanged.
+// (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at the pinned llama.cpp commit in CMakeLists.txt;
+// MIT license, that source tree's ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
+// included unchanged from the same tree.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/kernels/native_mmvq.hpp"

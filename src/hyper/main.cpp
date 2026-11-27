@@ -57,6 +57,9 @@ using strata::poly::Conversations;
 using strata::poly::Engine;
 using strata::poly::Guesses;
 using strata::poly::KvFmt;
+using strata::poly::cache_bias_help;
+using strata::poly::kv_format_help;
+using strata::poly::kv_only_q4_help;
 using strata::poly::Options;
 using Clock = std::chrono::steady_clock;
 
@@ -1454,9 +1457,8 @@ void usage() {
                  "  --kv fmt               the K and V attention caches' format: q4_0 (ggml Q4_0 blocks:\n"
                  "                         about a quarter of the fp16 VRAM, slightly different answers),\n"
                  "                         q8_0 (ggml Q8_0 blocks: half the fp16 VRAM, slightly different\n"
-                 "                         answers) or fp16.  q4_0 is the default for qwen35moe, clover_moe,\n"
-                 "                         flint and Inkling 2; q8_0 and fp16 are opt-in for qwen35moe and\n"
-                 "                         flint; Inkling 2's only format is q4_0\n"
+                 "                         answers) or fp16.  q4_0 is the default for %s;\n"
+                 "                         q8_0 and fp16 are opt-in for %s; %s's only format is q4_0\n"
                  "  --expert-swaps N       while an answer is written, up to N experts it keeps using are on their way\n"
                  "                         into VRAM, in place of cached ones it uses less (default 64, 0 = the cache\n"
                  "                         stays as it was loaded)\n"
@@ -1521,14 +1523,16 @@ void usage() {
                  "                         a token, on a lossy path (default off)\n"
                  "  --skip-weight F        in place of --tail-skip: an expert outside VRAM that every token of a\n"
                  "                         window weighs under F of its experts' weight is left out (default 0 = off)\n"
-                 "  --cache-bias F         qwen35moe: a token's router scores get F added for each expert in VRAM\n"
+                 "  --cache-bias F         %s: a token's router scores get F added for each expert in VRAM\n"
                  "                         before it picks, as it comes a few at a time; the weights stay the\n"
                  "                         router's own: fewer experts on the CPU, and the answers move (default 0\n"
                  "                         = off)\n"
                  "environment: STRATA_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
                  "environment: STRATA_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
                  "                         and the CPU still, so the same request gives the same greedy answer\n"
-                 "                         bit for bit; with guesses on, add --window 1 for a repeat everywhere\n");
+                 "                         bit for bit; with guesses on, add --window 1 for a repeat everywhere\n",
+                 kv_format_help(KvFmt::kQ4_0).c_str(), kv_format_help(KvFmt::kQ8_0).c_str(),
+                 kv_only_q4_help().c_str(), cache_bias_help().c_str());
 }
 
 }  // namespace

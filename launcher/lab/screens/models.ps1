@@ -189,15 +189,18 @@ function Screen-Models($lay) {
         # taken first, so the title column never spills past the layout edge.
         $nameW = [Math]::Max(10, $lay.Inner - 4 - 2 - $archW - 2 - $stateW)
 
-        $head = "    " + (Mute (PadT "MODEL" $nameW)) + "  " + (Mute (PadT "ARCH" $archW)) + "  " + (Mute (PadT "STATE" $stateW))
+        $head = "    " + (Mute (PadT "MODEL" $nameW)) + "  " + (Mute (PadT "FAMILY" $archW)) + "  " + (Mute (PadT "STATE" $stateW))
         [void]$body.Add($head)
 
         $i = $first
         while ($i -lt $all.Count -and $body.Count -lt (2 + $room)) {
             $m = $all[$i]
             $st = Get-ModelState $m $ready
-            $arch = "$($m.arch)"
-            if (-not $arch) { $arch = "$($m.family)" }
+            # The list shows the three families, never the GGUF header string:
+            # qwen35moe, clover_moe and tiel36 are all Qwen3.6.
+            $arch = Get-ArchDisplay "$($m.arch)"
+            if (-not $arch) { $arch = Get-ArchDisplay "$($m.family)" }
+            if (-not $arch) { $arch = "$($m.arch)" }
             $title = Trunc-End "$($m.title)" $nameW
             $isSel = ($i -eq $script:ModelSel)
             if ($isSel) {

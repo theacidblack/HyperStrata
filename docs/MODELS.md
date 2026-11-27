@@ -30,16 +30,21 @@ here.
 
 ## How the lab adds a file
 
-The lab reads the architecture from each GGUF header and adds a launcher only for these
-architectures:
+The engine has three families. The lab reads the GGUF header and adds a launcher for a file
+whose header names one of them:
 
-- `qwen35moe`
-- `clover_moe`
-- `flint`
-- `inkling2`
+| family | header strings |
+| --- | --- |
+| Qwen3.6 (and its distills) | `qwen35moe`, `clover_moe` |
+| Flint | `flint` |
+| Inkling 2 | `inkling2` |
 
-A file with another architecture is counted as skipped and is not listed. The engine never
-receives a file it cannot load.
+`clover_moe` is a Qwen3.5/3.6 file; `qwen35moe` covers Qwen3.6, Cyber-Tiel and the other
+distills. The 24-layer `inkling2_loop` file is a different model and is refused.
+
+A file with another header is counted as skipped and is not listed. The engine never receives a
+file it cannot load. The screens name the family; the Architecture page also shows the raw
+header string as "file arch".
 
 The scan reads file names and headers only. It does not open the model weights.
 

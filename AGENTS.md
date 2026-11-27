@@ -183,15 +183,16 @@ When the user has no interactive desktop, use the manual config in
 Ask the user for the folder that holds their GGUF files. Do not scan the whole disk.
 
 The lab can scan it: Models -> `O`, then add the folder. It reads each GGUF header and adds only
-these architectures:
+the three supported families:
 
-- `qwen35moe`
-- `clover_moe`
-- `flint`
-- `inkling2`
-- `inkling2`  (the 24-layer `inkling2_loop` file is a different model; the lab does not offer it)
+- Qwen3.6: header `qwen35moe` or `clover_moe` (Cyber-Tiel is a `qwen35moe` distill)
+- Flint: header `flint`
+- Inkling 2: header `inkling2`
 
-A file with another architecture is skipped. Never add a file the engine cannot load.
+The 24-layer `inkling2_loop` file is a different model; the lab marks it refused and does not
+offer it. A file with another architecture is skipped. Never add a file the engine cannot load.
+The raw header string is shown on the Architecture page as "file arch"; the list and the screens
+name the family.
 
 To check one file without the lab:
 

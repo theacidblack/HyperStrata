@@ -67,8 +67,11 @@ function Screen-Arch($lay) {
     if ($meta.Experts -gt 0) { $expertText = "$($meta.Experts) per layer, $($meta.Used) active" }
     $kvText = "$kvNow   q4_0 is the standard"
     if ($kvList.Count -gt 1) { $kvText = "$kvNow   " + ($kvList -join " / ") }
+    $family = Get-ArchDisplay "$($meta.Arch)"
+    if (-not $family) { $family = "not supported" }
     $rows = @(
-        @("arch", "$($meta.Arch)"),
+        @("family", $family),
+        @("file arch", "$($meta.Arch)"),
         @("layers", (& $nz $meta.Layers)),
         @("width", (& $nz $meta.Width)),
         @("experts", $expertText),

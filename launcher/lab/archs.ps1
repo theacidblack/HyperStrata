@@ -166,6 +166,13 @@ function Get-ArchFamily([string]$key) {
     return ""
 }
 
+# The display name for any family, GGUF arch, preset family or alias, or "".
+function Get-ArchDisplay([string]$key) {
+    $r = Get-ArchRow $key
+    if ($r) { return "$($r.Name)" }
+    return ""
+}
+
 # True when the string is one of the GGUF arch names the engine runs.
 function Test-KnownArch([string]$arch) {
     if (-not $arch) { return $false }

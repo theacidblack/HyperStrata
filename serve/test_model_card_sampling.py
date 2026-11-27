@@ -1,8 +1,9 @@
 """serve/test_model_card_sampling.py - a request that sends no sampling gets the model card's, not greedy (mock engine).
 
-Qwen's "Best Practices": thinking mode temperature 1.0 / top_p 0.95 / top_k 20, non-thinking 0.7 / 0.8 / 20 with
-presence_penalty 1.5.  The request's own fields win, then the Chat settings shared with apps, then the config's
-`sampling` block, then the card; temperature 0 asked for is still greedy.
+Qwen3.6's card: thinking mode temperature 1.0 / top_p 0.95 / top_k 20 / presence_penalty 1.5, non-thinking
+0.7 / 0.8 / 20 / 1.5.  Flint and Inkling 2 have no recorded card values, so the request/config value wins.  The
+request's own fields win, then the Chat settings shared with apps, then the config's `sampling` block, then the card;
+temperature 0 asked for is still greedy.
 
     python -m unittest serve.test_model_card_sampling -v
 """
@@ -42,7 +43,7 @@ class ModelCardSampling(unittest.TestCase):
         cls.httpd.server_close()
 
     def setUp(self):
-        self.svc.model_arch = "qwen4exp"
+        self.svc.model_arch = "qwen35moe"
         self.svc.sampling_defaults = {}
         self.svc.shared = {}
         self.svc.config_effort = None
@@ -59,10 +60,13 @@ class ModelCardSampling(unittest.TestCase):
         return StrataEngine.sampling_keys(self.engine.sampling)
 
     def test_tables(self):
-        self.assertEqual(model_card_sampling("qwen4exp", True), {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
-        self.assertEqual(model_card_sampling("qwen4exp", False),
+        self.assertEqual(model_card_sampling("qwen35moe", True),
+                         {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5})
+        self.assertEqual(model_card_sampling("clover_moe", False),
                          {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5})
-        self.assertEqual(model_card_sampling("qwen35moe", True)["presence_penalty"], 1.5)
+        self.assertEqual(model_card_sampling("tiel36", True), model_card_sampling("qwen35moe", True))
+        self.assertEqual(model_card_sampling("flint", True), {})
+        self.assertEqual(model_card_sampling("inkling2_loop", True), {})
         self.assertEqual(model_card_sampling(None, True), {})
         self.assertEqual(model_card_sampling("unknown", False), {})
 
@@ -71,13 +75,19 @@ class ModelCardSampling(unittest.TestCase):
         self.assertIn("temperature=1.0", k)
         self.assertIn("top_p=0.95", k)
         self.assertIn("top_k=20", k)
-        self.assertNotIn("penalty_present", k)
+        self.assertIn("penalty_present=1.5", k)
 
     def test_non_thinking_default(self):
         k = self.keys(reasoning_effort="none")
         self.assertIn("temperature=0.7", k)
         self.assertIn("top_p=0.8", k)
         self.assertIn("penalty_present=1.5", k)
+
+    def test_a_family_without_card_values_keeps_the_request_and_config(self):
+        self.svc.model_arch = "flint"
+        self.assertEqual(self.keys(), "")
+        self.svc.sampling_defaults = {"temperature": 0.6}
+        self.assertEqual(self.keys().strip(), "temperature=0.6")
 
     def test_request_wins_and_zero_is_greedy(self):
         k = self.keys(temperature=0)

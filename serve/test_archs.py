@@ -1,0 +1,69 @@
+"""serve/test_archs.py - the server knows exactly three model families, and every alias resolves to one."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from serve.archs import (
+    ALIASES, CALL_FORMATS, FAMILIES, FAMILY_MODEL_NAMES, MODEL_CARD_SAMPLING, allowed_archs, call_format,
+    default_arch, default_model_name, model_card_sampling, resolve,
+)
+
+SERVER = Path(__file__).with_name("server.py")
+
+
+def test_canonical_set():
+    assert set(FAMILIES) == {"qwen36", "flint", "inkling2"}
+
+
+def test_every_alias_resolves_to_a_family():
+    assert set(ALIASES) == set(allowed_archs())
+    for alias in allowed_archs():
+        assert resolve(alias) in FAMILIES
+
+
+def test_unknown_arch_resolves_to_none():
+    assert resolve("llama") is None
+
+
+def test_default_arch():
+    assert default_arch() == "qwen35moe"
+    assert resolve(default_arch()) == "qwen36"
+
+
+def test_call_formats_per_family():
+    assert CALL_FORMATS == {"qwen36": "function", "flint": "glm", "inkling2": "inkling"}
+    assert call_format("qwen35moe") == "function"
+    assert call_format("clover_moe") == "function"
+    assert call_format("flint") == "glm"
+    assert call_format("inkling2_loop") == "inkling"
+    assert call_format("llama") == "function"
+
+
+def test_family_names_are_the_three():
+    assert set(FAMILY_MODEL_NAMES) == set(FAMILIES)
+
+
+def test_qwen_card_sets_unchanged():
+    assert MODEL_CARD_SAMPLING["qwen36"]["thinking"] == {
+        "temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}
+    assert MODEL_CARD_SAMPLING["qwen36"]["instruct"] == {
+        "temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}
+
+
+def test_other_families_have_no_card_values():
+    assert model_card_sampling("inkling2_loop", True) == {}
+    assert model_card_sampling("flint", False) == {}
+    assert model_card_sampling(None, True) == {}
+    assert model_card_sampling("llama", True) == {}
+
+
+def test_default_model_name():
+    assert default_model_name({"arch": "flint"}) == FAMILY_MODEL_NAMES["flint"]
+    assert default_model_name({"arch": "flint"}) != "qwen3.8-flash-next"
+    assert default_model_name({"arch": "qwen35moe"}) == "qwen3.6-35b-a3b"
+    assert default_model_name({"model_name": "mine", "arch": "flint"}) == "mine"
+    assert default_model_name({}) == FAMILY_MODEL_NAMES["qwen36"]
+
+
+def test_server_has_no_old_arch():
+    assert "qwen4exp" not in SERVER.read_text(encoding="utf-8")

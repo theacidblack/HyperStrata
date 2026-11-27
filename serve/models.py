@@ -18,19 +18,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT))
 
-# what an architecture is run by, and what the registry calls it
-BACKENDS = {
-    "glm5-next": "glm5-next", "glm5next": "glm5-next",
-    "qwen35moe": "qwen35moe",
-    "clover_moe": "clover_moe",
-    "gemma4": "gemma4",
-    "deepseek4": "deepseek4",
-    "lfm2moe": "lfm2moe",
-    "flint": "flint",
-    "kolibri1": "kolibri1",
-    "inkling2_loop": "inkling2_loop",
-}
+from serve import archs  # noqa: E402
+
 # a routed expert's tensors: they stay in the file and are held in VRAM as far as it has room
 EXPERT = re.compile(r"\.ffn_(gate|up|down|gate_up)_exps\.weight$")
 _seen: dict = {}   # (path, size, mtime) -> what the file says
@@ -51,6 +42,7 @@ def _gguf(path: Path) -> dict:
     g = GGUFFile(path)
     m = g.metadata
     arch = str(m.get("general.architecture") or "")
+    family = archs.resolve(arch)
     dense = experts = 0
     for t in g.tensors:
         n = t.expected_bytes() or 0
@@ -61,8 +53,8 @@ def _gguf(path: Path) -> dict:
     # a split file's other parts hold most of the experts: the first part's sizes are then a lower bound
     parts = int(m.get("split.count") or 1)
     out = {
-        "backend": BACKENDS.get(arch, arch or "unknown"),
-        "runnable": arch in BACKENDS,
+        "backend": family or arch or "unknown",
+        "runnable": family is not None,
         "display_name": m.get("general.name") or m.get("general.basename"),
         "size_label": m.get("general.size_label"),
         "context_trained": m.get(arch + ".context_length"),
@@ -116,7 +108,8 @@ def describe(config: Path) -> dict | None:
     e = {
         "id": str(cfg.get("model_name") or Path(config).stem.replace("strata-", "", 1)),
         "config": str(config),
-        "display_name": None, "backend": "qwen4exp", "path": str(path) if path else None,
+        "display_name": None, "backend": archs.resolve(cfg.get("arch")) or cfg.get("arch") or "unknown",
+        "path": str(path) if path else None,
         "quantization": None, "params_total": None, "params_active": None,
         "context": int(ctx) if ctx and str(ctx).isdigit() else None,
         "multimodal": bool(cfg.get("vision")),

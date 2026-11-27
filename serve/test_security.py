@@ -44,7 +44,7 @@ class HostNames(unittest.TestCase):
                 allowed_hosts_of(bad)
 
     def test_names_from_the_bind_address(self):
-        with mock.patch("serve.server.lan_addresses", return_value=["192.168.1.20"]):
+        with mock.patch("serve.auth.lan_addresses", return_value=["192.168.1.20"]):
             self.assertEqual(host_names_for("127.0.0.1"), LOCAL)                 # this PC only: nothing else
             self.assertEqual(host_names_for("localhost"), LOCAL)
             names = host_names_for("0.0.0.0")                                    # other devices too

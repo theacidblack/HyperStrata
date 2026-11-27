@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve import engine_service  # noqa: E402
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from serve.server import (CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
                           PP_DONE_TAIL, Service, SessionRefused, body_limit, check_image_url, loopback_host,
@@ -756,7 +757,7 @@ class LiteralControlTokens(unittest.TestCase):
 class EffortAtTheEnd(unittest.TestCase):
     """#458 (opt-in "effort_position": "end"): a non-default effort goes in a system turn right before the answer, so
     a request that changes only the effort keeps the cached conversation.  The engine's checkpoint rule is simulated
-    on the token ids (src/program/generate.cpp: the last <|im_start|>, and with --tail-role-token the one in front
+    on the token ids (the engine: the last <|im_start|>, and with --tail-role-token the one in front
     of a trailing system turn); the default prompt does not change."""
 
     TURN = 256                                       # the byte tokenizer's <|im_start|>
@@ -987,7 +988,8 @@ class ImageUrlAddress(unittest.TestCase):
 
     def check(self, url, addrs):
         import serve.server as S
-        with mock.patch.object(S, "resolve_host_addresses", return_value=addrs):
+        from serve import auth
+        with mock.patch.object(auth, "resolve_host_addresses", return_value=addrs):
             check_image_url(url)
 
     def test_a_public_host_passes(self):
@@ -1013,7 +1015,8 @@ class ImageUrlAddress(unittest.TestCase):
         def resolve(host, port):
             return ["127.0.0.1"] if host == "127.0.0.1" else ["93.184.216.34"]
 
-        with mock.patch.object(S, "resolve_host_addresses", side_effect=resolve), \
+        from serve import auth
+        with mock.patch.object(auth, "resolve_host_addresses", side_effect=resolve), \
                 mock.patch.object(S.urllib.request, "build_opener", return_value=FakeOpener()):
             with self.assertRaises(ValueError) as cm:
                 S.Vision.download("http://images.example.com/a.png")
@@ -1039,7 +1042,8 @@ class ImageUrlAddress(unittest.TestCase):
             def open(self, req, timeout=None):
                 return Resp()
 
-        with mock.patch.object(S, "resolve_host_addresses", return_value=["93.184.216.34"]), \
+        from serve import auth
+        with mock.patch.object(auth, "resolve_host_addresses", return_value=["93.184.216.34"]), \
                 mock.patch.object(S.urllib.request, "build_opener", return_value=FakeOpener()):
             self.assertEqual(S.Vision.download("http://images.example.com/a.png"), b"img")
 
@@ -2994,7 +2998,7 @@ class StartFailureLog(unittest.TestCase):
             real = server.subprocess.Popen
             with mock.patch.object(server.subprocess, "Popen",
                                    lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)), \
-                    mock.patch.object(server, "narrate_start", lambda *a, **k: None):
+                    mock.patch.object(engine_service, "narrate_start", lambda *a, **k: None):
                 with self.assertRaises(RuntimeError) as cm:
                     StrataEngine("strata", [], log=str(log))
             text = str(cm.exception)
@@ -3019,8 +3023,8 @@ class StartCrashReported(unittest.TestCase):
             out = io.StringIO()
             with mock.patch.object(server.subprocess, "Popen",
                                    lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)), \
-                    mock.patch.object(server, "narrate_start", lambda *a, **k: None), \
-                    mock.patch.object(server, "START_RETRIES", retries), \
+                    mock.patch.object(engine_service, "narrate_start", lambda *a, **k: None), \
+                    mock.patch.object(engine_service, "START_RETRIES", retries), \
                     mock.patch.object(server.time, "sleep", lambda s: None), \
                     contextlib.redirect_stdout(out):
                 with self.assertRaises(RuntimeError) as cm:
@@ -5493,7 +5497,7 @@ class SilentEngine(unittest.TestCase):
         engine = self.bare(300.0)
         engine.lines.put("T 5")
         engine._activity = lambda: (12.0, 4096)                  # the same reading every time: no work
-        with mock.patch.object(server, "ENGINE_STALL_S", 1.0):
+        with mock.patch.object(engine_service, "ENGINE_STALL_S", 1.0):
             gen = engine.generate([1], 10, {}, threading.Event())
             self.assertEqual(next(gen), 5)
             t0 = time.monotonic()
@@ -5509,7 +5513,7 @@ class SilentEngine(unittest.TestCase):
         ticks = iter(range(10 ** 6))
         engine._activity = lambda: (float(next(ticks)), 0)       # CPU time advances: it is working
         self.later(engine, 3.0, "T 7", "DONE 1 1 1 1 length")
-        with mock.patch.object(server, "ENGINE_STALL_S", 1.0):
+        with mock.patch.object(engine_service, "ENGINE_STALL_S", 1.0):
             self.assertEqual(list(engine.generate([1], 10, {}, threading.Event())), [7])
         engine.proc.kill.assert_not_called()
 
@@ -5520,7 +5524,7 @@ class SilentEngine(unittest.TestCase):
         engine._activity = lambda: (12.0, 4096)
         engine.gpu_busy = lambda: True
         self.later(engine, 2.5, "T 7", "DONE 1 1 1 1 length")
-        with mock.patch.object(server, "ENGINE_STALL_S", 1.0):
+        with mock.patch.object(engine_service, "ENGINE_STALL_S", 1.0):
             self.assertEqual(list(engine.generate([1], 10, {}, threading.Event())), [7])
         engine.proc.kill.assert_not_called()
 
@@ -5530,7 +5534,7 @@ class SilentEngine(unittest.TestCase):
             engine = self.bare(300.0)
             engine._activity = act
             self.later(engine, 2.5, "T 7", "DONE 1 1 1 1 length")
-            with mock.patch.object(server, "ENGINE_STALL_S", stall):
+            with mock.patch.object(engine_service, "ENGINE_STALL_S", stall):
                 self.assertEqual(list(engine.generate([1], 10, {}, threading.Event())), [7])
             engine.proc.kill.assert_not_called()
 
@@ -6388,8 +6392,8 @@ class UntimedReads(unittest.TestCase):
                 procs.append(real([sys.executable, str(script), *cmd[1:]], **kw))
                 return procs[-1]
             with mock.patch.object(server.subprocess, "Popen", popen), \
-                    mock.patch.object(server, "ENGINE_READY_S", 1.0), \
-                    mock.patch.object(server, "narrate_start", lambda *a, **k: None):
+                    mock.patch.object(engine_service, "ENGINE_READY_S", 1.0), \
+                    mock.patch.object(engine_service, "narrate_start", lambda *a, **k: None):
                 t0 = time.monotonic()
                 with self.assertRaises(RuntimeError) as cm:
                     StrataEngine("strata", [])

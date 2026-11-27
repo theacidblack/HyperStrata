@@ -78,7 +78,7 @@ class Registry(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.root = Path(self.dir.name)
         install(self.root, "qwen36", "qwen35moe", "Qwen3.6-35B-A3B-UD-Q3_K_M.gguf", qwen35moe__nextn_predict_layers=1)
-        install(self.root, "gemma", "gemma4", "gemma-4-26B-A4B-it-UD-Q3_K_M.gguf")
+        install(self.root, "flint", "flint", "flint-4-26B-A4B-it-UD-Q3_K_M.gguf")
         registry._seen.clear()
 
     def tearDown(self):
@@ -86,21 +86,21 @@ class Registry(unittest.TestCase):
 
     def test_a_model_is_what_its_file_says(self):
         q = registry.find(registry.discover(self.root), "qwen36")
-        self.assertEqual((q["backend"], q["mtp"], q["context"], q["status"]), ("qwen35moe", True, 8192, "available"))
+        self.assertEqual((q["backend"], q["mtp"], q["context"], q["status"]), ("qwen36", True, 8192, "available"))
         self.assertEqual((q["params_total"], q["params_active"], q["quantization"]), ("35B", "3B", "UD-Q3_K_M"))
         self.assertEqual(q["display_name"], "Qwen36")
-        g = registry.find(registry.discover(self.root), "gemma")
-        self.assertEqual((g["backend"], g["mtp"]), ("gemma4", False))
+        g = registry.find(registry.discover(self.root), "flint")
+        self.assertEqual((g["backend"], g["mtp"]), ("flint", False))
 
     def test_the_name_setup_gave_comes_before_the_files(self):
-        cfg = self.root / "strata-gemma.json"
-        cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "display_name": "Gemma 4 26B-A4B UD-Q3_K_M"}))
-        g = registry.find(registry.discover(self.root), "gemma")
-        self.assertEqual(g["display_name"], "Gemma 4 26B-A4B UD-Q3_K_M")
+        cfg = self.root / "strata-flint.json"
+        cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "display_name": "Flint 26B-A4B UD-Q3_K_M"}))
+        g = registry.find(registry.discover(self.root), "flint")
+        self.assertEqual(g["display_name"], "Flint 26B-A4B UD-Q3_K_M")
 
     def test_what_cannot_run_says_why(self):
         install(self.root, "other", "llama", "other.gguf")
-        cfg = install(self.root, "gone", "gemma4", "gone.gguf")
+        cfg = install(self.root, "gone", "flint", "gone.gguf")
         (self.root / "gone.gguf").unlink()
         by = {e["id"]: e for e in registry.discover(self.root)}
         self.assertEqual(by["other"]["status"], "unavailable")
@@ -109,25 +109,25 @@ class Registry(unittest.TestCase):
         self.assertEqual(Path(by["gone"]["config"]), cfg)
 
     def test_models_json_adds_and_corrects(self):
-        (self.root / "models.json").write_text(json.dumps({"gemma": {"display_name": "Gemma 4", "status": "x"}}))
-        g = registry.find(registry.discover(self.root), "gemma")
-        self.assertEqual((g["display_name"], g["status"]), ("Gemma 4", "available"))
+        (self.root / "models.json").write_text(json.dumps({"flint": {"display_name": "Flint", "status": "x"}}))
+        g = registry.find(registry.discover(self.root), "flint")
+        self.assertEqual((g["display_name"], g["status"]), ("Flint", "available"))
 
     def test_find_takes_a_name_a_file_or_the_one_match(self):
         models = registry.discover(self.root)
-        self.assertEqual(registry.find(models, "strata-gemma.json")["id"], "gemma")
+        self.assertEqual(registry.find(models, "strata-flint.json")["id"], "flint")
         self.assertEqual(registry.find(models, "QWEN")["id"], "qwen36")
-        self.assertIsNone(registry.find(models, "e"))       # in neither name alone
+        self.assertIsNone(registry.find(models, "zz"))      # in neither name alone
         self.assertIsNone(registry.find(models, "glm"))
 
     def test_resolve_takes_a_whole_name_only(self):
         """#38: the name a request sends: the model's, an alias or a config file's, exactly - never a part of one."""
-        cfg = self.root / "strata-gemma.json"
-        cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "aliases": "g4, local-gemma"}))
+        cfg = self.root / "strata-flint.json"
+        cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "aliases": "g4, local-flint"}))
         models = registry.discover(self.root)
-        self.assertEqual(registry.find(models, "gemma")["aliases"], ["g4", "local-gemma"])
-        for name in ("gemma", "GEMMA", "g4", "Local-Gemma", "strata-gemma.json", "strata-gemma"):
-            self.assertEqual(registry.resolve(models, name)["id"], "gemma", name)
+        self.assertEqual(registry.find(models, "flint")["aliases"], ["g4", "local-flint"])
+        for name in ("flint", "FLINT", "g4", "Local-Flint", "strata-flint.json", "strata-flint"):
+            self.assertEqual(registry.resolve(models, name)["id"], "flint", name)
         for name in ("QWEN", "gem", "g", "", None, 5):
             self.assertIsNone(registry.resolve(models, name), name)
 
@@ -137,7 +137,7 @@ class Switch(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.root = Path(self.dir.name)
         self.a = install(self.root, "alpha", "qwen35moe", "alpha.gguf")
-        self.b = install(self.root, "beta", "gemma4", "beta.gguf")
+        self.b = install(self.root, "beta", "flint", "beta.gguf")
         registry._seen.clear()
         self.tok = ByteTokenizer()
         self.old = Stopped(self.tok)
@@ -362,9 +362,9 @@ class OnRequest(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
         self.root = Path(self.dir.name)
         self.a = install(self.root, "alpha", "qwen35moe", "alpha.gguf")
-        self.b = install(self.root, "beta", "gemma4", "beta.gguf")
+        self.b = install(self.root, "beta", "flint", "beta.gguf")
         self.b.write_text(json.dumps({**json.loads(self.b.read_text()), "aliases": ["b2"]}))
-        install(self.root, "gone", "gemma4", "gone.gguf")
+        install(self.root, "gone", "flint", "gone.gguf")
         (self.root / "gone.gguf").unlink()
         registry._seen.clear()
         self.tok = ByteTokenizer()

@@ -186,24 +186,52 @@ function Handle-OnboardKey($k) {
         if ($kn -eq "Enter" -or $kn -eq "Spacebar") {
             if (Test-Path $script:Engine) { Start-Setup; return }
             $script:Onboard.Step = "engine"
+            return
         }
-        return
+        # The hint bar offers the build keys on this step too, so they act here
+        # by moving to the engine step, where their action lives.
+        if ($kc -notin @("B", "C", "J", "V")) { return }
+        $script:Onboard.Step = "engine"
     }
     # Engine step.
+    $b = Get-BuildCached
     if ($kc -eq "C") {
-        $b = Get-BuildCached
         $script:Edit = @{ Prompt = "CUDA arch"; Value = "$($b.Arch)"; Kind = "build"; Key = "Arch"; Model = $null }
         return
     }
     if ($kc -eq "J") {
-        $b = Get-BuildCached
         $script:Edit = @{ Prompt = "parallel jobs"; Value = "$($b.Jobs)"; Kind = "build"; Key = "Jobs"; Model = $null }
         return
     }
     if ($kc -eq "V") {
-        $b = Get-BuildCached
         if ($b.Vision -eq "1") { $b.Vision = "0" } else { $b.Vision = "1" }
         Save-BuildConfig $b
+        return
+    }
+    if ($kc -eq "K") {
+        $opts = @(Get-ToolkitOptions $b)
+        $cur = "$($b.Cuda)"
+        if (-not $cur) { $cur = "auto" }
+        $i = [Array]::IndexOf($opts, $cur)
+        $b.Cuda = "$($opts[($i + 1) % $opts.Count])"
+        Save-BuildConfig $b
+        if ($opts.Count -le 1) { Toast ("only auto: no installed toolkit can build arch " + $b.Arch) }
+        elseif ($b.Cuda -eq "auto") { Toast "CUDA toolkit auto: the newest one that can build the arch" }
+        else { Toast ("CUDA toolkit " + $b.Cuda) }
+        return
+    }
+    if ($kc -eq "G") {
+        $cycle = @("auto", "vs", "ninja")
+        $cur = "$($b.Generator)"
+        $i = [Array]::IndexOf($cycle, $cur)
+        $b.Generator = "$($cycle[($i + 1) % $cycle.Count])"
+        Save-BuildConfig $b
+        $plan = Get-BuildPlan (Get-SpecsCached) $b
+        if ($plan.Blockers.Count -gt 0) { Toast $plan.Blockers[0] } else { Toast ("generator " + $plan.Generator) }
+        return
+    }
+    if ($kc -eq "F") {
+        $script:Edit = @{ Prompt = "build folder"; Value = "$($b.Dir)"; Kind = "build"; Key = "Dir"; Model = $null }
         return
     }
     if ($kc -eq "B") { Start-OnboardBuild; return }

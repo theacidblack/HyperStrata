@@ -58,15 +58,17 @@ function Screen-Context($lay) {
     $all = @($script:Cat.models)
     if ($script:CtxIndex -lt 0 -or $script:CtxIndex -ge $all.Count) {
         $script:Mode = "tab"; $script:Tab = "Launchers"
-        return @{ Body = @("Model is gone."); Hint = ""; Title = "Context" }
+        return @{ Body = @((Pad (C $script:Text "No model is selected.")), (Pad (Mute "Esc goes back to Launchers."))); Hint = ""; Title = "Context" }
     }
     $m = $all[$script:CtxIndex]
     if ($script:CtxSel -lt 0) { $script:CtxSel = 0 }
     if ($script:CtxSel -ge $script:CtxValues.Count) { $script:CtxSel = $script:CtxValues.Count - 1 }
     $body = New-Object System.Collections.ArrayList
-    [void]$body.Add((Section "CONTEXT" (Trunc-End "$($m.title)" ([Math]::Max(10, $lay.Inner - 16)))))
-    [void]$body.Add((Pad ((Mute "now  ") + (C $script:Text "$($m.ctx)") + (Mute " tokens. Pick one; it saves at once and applies on the next start."))))
+    $titleRoom = [Math]::Max(10, (Field-Room $lay.Inner))
+    [void]$body.Add((Field "model" (C $script:Text (Trunc-End "$($m.title)" $titleRoom))))
+    [void]$body.Add((Field "context" ((C $script:Text "$($m.ctx)") + (Mute " tokens now. Pick one; it saves at once and applies on the next start."))))
     [void]$body.Add("")
+    $labelW = $script:LabelW
     for ($i = 0; $i -lt $script:CtxValues.Count; $i++) {
         $v = $script:CtxValues[$i]
         $label = $script:CtxLabels[$i]
@@ -76,11 +78,12 @@ function Screen-Context($lay) {
         if ($v -eq 32768) { $note = "tokens, the smallest KV memory" }
         $isNow = ($v -eq [int]$m.ctx)
         $mark = "  "
-        if ($isNow) { $mark = (C $script:Ok "* ") }
+        if ($isNow) { $mark = "* " }
         if ($i -eq $script:CtxSel) {
-            [void]$body.Add((Row-Sel ("  > " + (PadT $label 6) + "  " + (PadL "$v" 7) + "   " + $note) $lay.Inner))
+            [void]$body.Add((Row-Sel ("  > " + (PadT $label $labelW) + "$v" + "   " + $note) $lay.Inner))
         } else {
-            [void]$body.Add("  " + $mark + (C $script:Text (PadT $label 6)) + "  " + (C $script:Muted (PadL "$v" 7)) + "   " + (Mute $note))
+            $line = (C $script:Ok $mark) + (Mute (PadT $label $labelW)) + (C $script:Text "$v") + "   " + (Mute $note)
+            [void]$body.Add((( " " * $script:Gutter) + $line))
         }
     }
     [void]$body.Add("")
@@ -93,12 +96,10 @@ function Screen-Context($lay) {
         $selL = $script:CtxLabels[$script:CtxSel]
         [void]$body.Add((Section "THIS PICK KEEPS" ("$selL  $selV tokens")))
         $rows = @(Get-ContextDetailRows $m $selV)
-        $labelW = 14
-        $valRoom = [Math]::Max(4, $lay.Inner - $labelW - 4)
+        $valRoom = [Math]::Max(4, (Field-Room $lay.Inner))
         for ($d = 0; $d -lt $rows.Count -and $d -lt ($cap - 1); $d++) {
             $r = $rows[$d]
-            $line = "  " + (Mute (PadT $r[0] $labelW)) + (C $script:Text (Trunc-End "$($r[1])" $valRoom))
-            [void]$body.Add((Pad $line))
+            [void]$body.Add((Field $r[0] (C $script:Text (Trunc-End "$($r[1])" $valRoom))))
         }
         [void]$body.Add("")
     }

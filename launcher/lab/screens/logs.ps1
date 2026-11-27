@@ -56,13 +56,6 @@ function Get-LogPreview($file) {
     return $lines
 }
 
-# One sentence, wrapped to the page width: what a log holds and what it never
-# holds. It is the only privacy line on the page.
-function Get-LogsNote([int]$width) {
-    $t = "Logs stay on this PC. They hold engine and server lines, model and folder paths, and request counts. They hold no prompts or answers."
-    return @(Wrap-Words $t $width)
-}
-
 # Break one log line into rows at word boundaries; wide rows are never cut
 # mid-word. Kept for callers that still ask by width.
 function Get-LogRows($file, [int]$w) {
@@ -115,11 +108,8 @@ function Screen-Logs($lay) {
     $files = @(Get-LogFiles)
     $body = New-Object System.Collections.ArrayList
     if ($files.Count -eq 0) {
-        [void]$body.Add((Section "LOGS"))
-        [void]$body.Add("")
         [void]$body.Add((Pad (C $script:Text "No log yet.")))
-        [void]$body.Add((Pad (Mute "Start a model from Launchers. Every run and build writes a log here.")))
-        foreach ($n in @(Get-LogsNote $lay.Inner)) { [void]$body.Add((Pad (Mute $n))) }
+        [void]$body.Add((Pad (Mute "Logs stay on this PC; start a model from Launchers.")))
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
         return @{ Body = @($body); Hint = (Get-ScreenHints "Logs" $lay.Inner); Title = "Logs" }
     }
@@ -129,7 +119,7 @@ function Screen-Logs($lay) {
 
     # Header: position in the list, the file, its size and time, and where the
     # window sits. One line, so the log gets the height.
-    $head = Section "LOGS" ("$($script:LogSel + 1) of $($files.Count)")
+    $head = (" " * $script:Gutter) + (C $script:Text "$($script:LogSel + 1) of $($files.Count)")
     $head += "   " + (C $script:Text (Trunc-End $f.Name ([Math]::Max(10, $lay.Inner - 52))))
     $size = ([Math]::Round($f.Length / 1KB, 0)).ToString() + " KB"
     $head += "   " + (Mute ($size + "   " + $f.LastWriteTime.ToString("dd MMM HH:mm:ss")))

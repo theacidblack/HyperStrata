@@ -114,7 +114,7 @@ $script:ScreenKeyMap = @{
         )
     }
     "Logs" = @{
-        Handler = "Handle-LogsKey"; List = $false; Horizontal = $true; Nav = "scroll"; HNav = "file"; EnterHint = "follow the end"; EscHint = ""; CanRemove = $true
+        Handler = "Handle-LogsKey"; List = $true; Horizontal = $true; Nav = "scroll"; HNav = "file"; EnterHint = "follow the end"; EscHint = ""; CanRemove = $true
         Keys = @(
             @{ Key = "r"; Action = "reload"; HintKey = "r"; Hint = "reload"; Class = "secondary" }
             @{ Key = "c"; Action = "clear-logs"; HintKey = "c"; Hint = "clear logs (asks)"; Class = "destructive"; NeedsConfirm = $true }
@@ -346,7 +346,16 @@ function Get-ScreenHints([string]$screen, [int]$width = 0) {
         if ("$($sec.EscHint)") { [void]$pairs.Add(@("esc", $sec.EscHint)) }
     }
     [void]$pairs.Add(@("?", "keys"))
-    return (Hints @($pairs) $width)
+    # The help key is the law. When the bar overflows, drop the pair just before
+    # it and try again, so lower-value hints go before "? keys" ever does.
+    $list = New-Object System.Collections.ArrayList
+    foreach ($p in $pairs) { [void]$list.Add($p) }
+    $line = Hints @($list) $width
+    while ($width -gt 0 -and $list.Count -gt 1 -and -not ((Vis $line).Contains("? keys"))) {
+        $list.RemoveAt($list.Count - 2)
+        $line = Hints @($list) $width
+    }
+    return $line
 }
 
 # Plain rows for the help screen: the global law, then this screen's actions.
@@ -387,6 +396,59 @@ function Show-KeyCheck {
     Write-Host ("keys: " + (Get-KeyBindingCount) + " bindings, " + $bad.Count + " violations")
     foreach ($v in $bad) { Write-Host ("  " + $v) }
     return ($bad.Count -eq 0)
+}
+
+# The arch gate. One table drives every family, so these checks fail when the
+# table, the preset file or the engine's KV list disagree.
+function Show-ArchCheck {
+    $script:ArchChecks = 0
+    $script:ArchBad = 0
+    function CheckA([string]$what, [bool]$ok) {
+        $script:ArchChecks = 1 + [int]$script:ArchChecks
+        if (-not $ok) {
+            Write-Host ("FAIL " + $what)
+            $script:ArchBad = 1 + [int]$script:ArchBad
+        }
+    }
+    $rows = @(Get-ArchTable)
+    $fams = @()
+    foreach ($r in $rows) { $fams += "$($r.Family)" }
+    CheckA "the arch table has exactly three families" ($rows.Count -eq 3)
+    $uniq = @($fams | Sort-Object -Unique)
+    CheckA "every family name is present and unique" (($uniq.Count -eq $rows.Count) -and ($fams -notcontains ""))
+    $seenArch = @()
+    foreach ($r in $rows) {
+        $fam = "$($r.Family)"
+        $aliases = @($r.Archs)
+        CheckA ("family " + $fam + " has a name") ($fam -ne "")
+        CheckA ("family " + $fam + " names at least one GGUF arch") ($aliases.Count -gt 0)
+        foreach ($a in $aliases) {
+            CheckA ("arch " + $a + " is claimed once") ($seenArch -notcontains $a)
+            $seenArch += $a
+            $got = Get-FamilyForArch $a
+            CheckA ("arch " + $a + " maps to " + $fam) ($got -eq $fam)
+            CheckA ("arch " + $a + " maps to a known family") ($fams -contains $got)
+        }
+        $kvs = @($r.KvFormats)
+        CheckA ("family " + $fam + " has q4_0 first") (($kvs.Count -gt 0) -and ($kvs[0] -eq "q4_0"))
+        $accepted = @(Get-ArchKvAccepted)
+        foreach ($kv in $kvs) {
+            CheckA ("KV " + $kv + " for " + $fam + " is one the engine takes") ($accepted -contains $kv)
+        }
+    }
+    $file = Get-PresetFile
+    $presets = @()
+    if ($file) { $presets = @(Read-JsonArray $file) }
+    CheckA "the preset file is readable" ($presets.Count -gt 0)
+    foreach ($pf in @($presets | ForEach-Object { "$($_.family)" } | Sort-Object -Unique)) {
+        $got = Get-ArchFamily $pf
+        CheckA ("preset family " + $pf + " has a registry row") ($got -ne "")
+        CheckA ("preset family " + $pf + " resolves to a known family") ($fams -contains $got)
+    }
+    $ok = ([int]$script:ArchBad -eq 0)
+    if ($ok) { Write-Host ("archs ok: " + [int]$script:ArchChecks + " checks") }
+    else { Write-Host ("archs failed: " + [int]$script:ArchBad + " of " + [int]$script:ArchChecks) }
+    return $ok
 }
 
 # Print the per-screen matrix and fail on any duplicate or reserved action.

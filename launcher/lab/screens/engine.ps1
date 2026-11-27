@@ -411,6 +411,8 @@ function Use-EngineActions($kc) {
                 Toast ("restored " + $label + "; every setting kept")
             }.GetNewClosure()
             $script:Confirm = @{ Text = ("restore " + $label + " as the engine? the current engine is saved first; settings stay"); Yes = $act }
+        } else {
+            Toast "no saved engine to restore"
         }
         return $true
     }
@@ -629,13 +631,12 @@ function Screen-EngineList($lay) {
     $inner = $lay.Inner
     $keepN = Get-EngineKeepValue
     $body = New-Object System.Collections.ArrayList
-    [void]$body.Add((Section "ENGINE VERSIONS"))
     [void]$body.Add((Pad ((C $script:Accent "*") + (Mute " active") + (Mute "   keeps the newest ") +
         (C $script:Text "$keepN") + (Mute "   ") + (KC "k") + (Mute " keep"))))
     [void]$body.Add("")
     if ($n -eq 0) {
-        [void]$body.Add((Pad (Mute "no engines are recorded yet.")))
-        [void]$body.Add((Pad (Mute "a build or an update adds one.")))
+        [void]$body.Add((Pad (C $script:Text "No engine is recorded yet.")))
+        [void]$body.Add((Pad (Mute "Build the engine, or press U to update it.")))
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
         return @{ Body = @($body); Hint = (Get-ScreenHints "EngineList" $inner); Title = "Engine versions" }
     }

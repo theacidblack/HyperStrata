@@ -1,0 +1,283 @@
+# HyperStrata lab - the model families the engine runs.
+#
+# One row per family. Every GGUF arch name, preset family name, display name,
+# KV format and per-arch policy the lab knows lives here, so a fourth family is
+# one row plus its presets. data.ps1, flags.ps1 and the screens read this table.
+#
+# Fields on a row:
+#   Family        the canonical family name the lab stores and shows
+#   Archs         GGUF general.architecture strings; the first is the engine's
+#   ScanNames     the arch strings a model scan may create
+#   Name          the display name
+#   PresetFamily  the family name presets.json uses for this row
+#   PresetAliases other preset family names that resolve to this row
+#   KvFormats     the KV cache formats the engine accepts, q4_0 first
+#   CacheBias     the arch takes --cache-bias
+#   Mtp           the arch runs a draft model (MTP) by default
+#   Vision        the arch takes a picture projector (mmproj)
+#   GdnMma        the arch sets STRATA_GDN_MMA in the run config
+#   RamExperts    default --ram-experts-mib
+#   TailSkip      default --tail-skip
+#   Window        default --window
+#   Lookup        default --lookup
+#   AttnRequant   default --attn-requant, blank when unused
+#   LoopBf16      default --loop-bf16, blank when unused
+#   Refused       known arch strings the engine will not load
+#   RefusedNote   the reason shown for a refused arch
+#   Guess         name patterns -> family for a discovered file
+#   Blurbs        family name -> one-line model description
+#   MatchWords    name words that score a setup match
+#   Flags         flag name -> arch strings that show it
+#   LoopFrom      first core layer of a repeated core, 0 when none
+#   LoopTo        last core layer, exclusive
+#   LoopRuns      times the core is applied
+
+# The KV formats the engine can run. A row may offer a subset, never more.
+$script:ArchKvAccepted = @("q4_0", "q8_0", "fp16")
+
+$script:ArchTable = @(
+    @{
+        Family = "qwen36"
+        Archs = @("qwen35moe", "clover_moe")
+        ScanNames = @("qwen35moe", "clover_moe")
+        Name = "Qwen3.6"
+        PresetFamily = "qwen36"
+        PresetAliases = @("tiel36")
+        KvFormats = @("q4_0", "q8_0", "fp16")
+        CacheBias = $true
+        Mtp = $true
+        Vision = $true
+        GdnMma = $true
+        RamExperts = "-1"
+        TailSkip = "6"
+        Window = "8"
+        Lookup = "3"
+        AttnRequant = ""
+        LoopBf16 = ""
+        Refused = @()
+        RefusedNote = ""
+        Guess = @(
+            @{ Pattern = '(?i)tiel'; Preset = "tiel36" },
+            @{ Pattern = '(?i)qwen3\.6|qwen36|kat-coder|kat-agent'; Preset = "qwen36" }
+        )
+        Blurbs = @{
+            "qwen36" = ": Qwen 3.6 35B A3B, native MTP draft, vision when an mmproj is paired"
+            "tiel36" = ": Cyber-Tiel coder distill of Qwen 3.6, native MTP draft"
+        }
+        MatchWords = @("qwen", "tiel", "kat")
+        Flags = @{
+            "--cache-bias" = @("qwen35moe")
+        }
+        LoopFrom = 0
+        LoopTo = 0
+        LoopRuns = 0
+    },
+    @{
+        Family = "flint"
+        Archs = @("flint")
+        ScanNames = @("flint")
+        Name = "Flint"
+        PresetFamily = "flint"
+        PresetAliases = @()
+        KvFormats = @("q4_0", "q8_0", "fp16")
+        CacheBias = $false
+        Mtp = $false
+        Vision = $false
+        GdnMma = $false
+        RamExperts = ""
+        TailSkip = "0"
+        Window = "1"
+        Lookup = "0"
+        AttnRequant = ""
+        LoopBf16 = ""
+        Refused = @()
+        RefusedNote = ""
+        Guess = @(
+            @{ Pattern = '(?i)flint'; Preset = "flint" }
+        )
+        Blurbs = @{
+            "flint" = ": Flint 40B A2.5B, dense, no draft model, temp 1.0"
+        }
+        MatchWords = @("flint")
+        Flags = @{}
+        LoopFrom = 0
+        LoopTo = 0
+        LoopRuns = 0
+    },
+    @{
+        Family = "inkling2"
+        Archs = @("inkling2", "inkling2_loop")
+        ScanNames = @("inkling2")
+        Name = "Inkling 2"
+        PresetFamily = "inkling2"
+        PresetAliases = @()
+        KvFormats = @("q4_0")
+        CacheBias = $false
+        Mtp = $false
+        Vision = $true
+        GdnMma = $false
+        RamExperts = ""
+        TailSkip = "4"
+        Window = "1"
+        Lookup = "0"
+        AttnRequant = "q5_0"
+        LoopBf16 = "off"
+        Refused = @("inkling2_loop")
+        RefusedNote = "24 layers"
+        Guess = @(
+            @{ Pattern = '(?i)inkling'; Preset = "inkling2" }
+        )
+        Blurbs = @{
+            "inkling2" = ": Inkling 2 Mini, loop layout, KV q4_0 only: the engine refuses q8_0 and fp16 for this family"
+        }
+        MatchWords = @("inkling")
+        Flags = @{
+            "--attn-requant" = @("inkling2", "inkling2_loop")
+            "--loop-bf16" = @("inkling2", "inkling2_loop")
+        }
+        LoopFrom = 6
+        LoopTo = 18
+        LoopRuns = 3
+    }
+)
+
+# The whole table, in order.
+function Get-ArchTable {
+    return $script:ArchTable
+}
+
+# One row for any name: a canonical family, a GGUF arch, a preset family or a
+# preset alias. Unknown names return $null.
+function Get-ArchRow([string]$key) {
+    if (-not $key) { return $null }
+    foreach ($r in @($script:ArchTable)) {
+        if ("$($r.Family)" -eq $key) { return $r }
+        if ("$($r.PresetFamily)" -eq $key) { return $r }
+        if (@($r.Archs) -contains $key) { return $r }
+        if (@($r.PresetAliases) -contains $key) { return $r }
+    }
+    return $null
+}
+
+# The canonical family for any name, or "" when unknown.
+function Get-ArchFamily([string]$key) {
+    $r = Get-ArchRow $key
+    if ($r) { return "$($r.Family)" }
+    return ""
+}
+
+# True when the string is one of the GGUF arch names the engine runs.
+function Test-KnownArch([string]$arch) {
+    if (-not $arch) { return $false }
+    foreach ($r in @($script:ArchTable)) {
+        if (@($r.Archs) -contains $arch) { return $true }
+    }
+    return $false
+}
+
+# The engine arch a flag row is matched against, or "" when unknown.
+function Get-ArchFlagName([string]$key) {
+    $r = Get-ArchRow $key
+    if ($r) { return (@($r.Archs)[0]) }
+    return ""
+}
+
+# The KV formats the engine accepts at all. A row offers a subset.
+function Get-ArchKvAccepted {
+    return @($script:ArchKvAccepted)
+}
+
+# Every arch string a model scan may create, in table order.
+function Get-ArchScanNames {
+    $out = @()
+    foreach ($r in @($script:ArchTable)) {
+        foreach ($a in @($r.ScanNames)) { $out += $a }
+    }
+    return @($out)
+}
+
+# True when a model scan may create a row with this arch.
+function Test-ScanArch([string]$arch) {
+    if (-not $arch) { return $false }
+    return ((Get-ArchScanNames) -contains $arch)
+}
+
+# "a, b or c" from a name list.
+function Get-ArchListText([string[]]$names) {
+    $n = @($names)
+    if ($n.Count -eq 0) { return "" }
+    if ($n.Count -eq 1) { return "$($n[0])" }
+    return ((@($n[0..($n.Count - 2)]) -join ", ") + " or " + "$($n[$n.Count - 1])")
+}
+
+# The scan arch names as one sentence fragment.
+function Get-ArchScanText {
+    return (Get-ArchListText @(Get-ArchScanNames))
+}
+
+# Every preset family name and alias, in table order.
+function Get-ArchFamilyNames {
+    $out = @()
+    foreach ($r in @($script:ArchTable)) {
+        $out += "$($r.PresetFamily)"
+        foreach ($a in @($r.PresetAliases)) { $out += $a }
+    }
+    return @($out)
+}
+
+# The preset family names and aliases as one sentence fragment.
+function Get-ArchFamilyText {
+    return (Get-ArchListText @(Get-ArchFamilyNames))
+}
+
+# True when the arch takes a picture projector.
+function Test-ArchVision([string]$arch) {
+    $r = Get-ArchRow $arch
+    if ($r) { return [bool]$r.Vision }
+    return $false
+}
+
+# True when the engine refuses this known arch.
+function Test-ArchRefused([string]$arch) {
+    if (-not $arch) { return $false }
+    foreach ($r in @($script:ArchTable)) {
+        if (@($r.Refused) -contains $arch) { return $true }
+    }
+    return $false
+}
+
+# The refusal reason for a refused arch, else "".
+function Get-ArchRefusedNote([string]$arch) {
+    foreach ($r in @($script:ArchTable)) {
+        if (@($r.Refused) -contains $arch) { return "$($r.RefusedNote)" }
+    }
+    return ""
+}
+
+# The family a discovered file's name suggests, else "".
+function Get-ArchGuess([string]$name) {
+    if (-not $name) { return "" }
+    foreach ($r in @($script:ArchTable)) {
+        foreach ($g in @($r.Guess)) {
+            if ($name -match "$($g.Pattern)") { return "$($g.Preset)" }
+        }
+    }
+    return ""
+}
+
+# The arch strings that show one flag, else an empty list.
+function Get-ArchFlagArchs([string]$arch, [string]$flag) {
+    $r = Get-ArchRow $arch
+    if (-not $r -or -not $r.Flags) { return @() }
+    if (-not $r.Flags.ContainsKey($flag)) { return @() }
+    return @($r.Flags[$flag])
+}
+
+# Every setup match word, in table order.
+function Get-ArchMatchWords {
+    $out = @()
+    foreach ($r in @($script:ArchTable)) {
+        foreach ($w in @($r.MatchWords)) { $out += $w }
+    }
+    return @($out)
+}

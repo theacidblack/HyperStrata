@@ -1,0 +1,564 @@
+# HyperStrata lab - the per-model args map, launcher rows and MTP policy.
+
+
+function Convert-ArgValue($v) {
+    if ($null -eq $v) { return "" }
+    if ($v -is [bool]) { if ($v) { return "on" } else { return "off" } }
+    return "$v"
+}
+
+
+function Set-ModelArgs($m, $map) {
+    if ($m -is [System.Collections.IDictionary]) { $m["args"] = $map; return }
+    $m | Add-Member -NotePropertyName args -NotePropertyValue $map -Force
+}
+
+
+# A row's args may come from presets (an ordered map) or from a saved catalog
+# (a JSON object). One ordered copy makes both shapes safe to read and write.
+function Convert-ArgsToMap($m) {
+    $raw = $null
+    if ($m -is [System.Collections.IDictionary]) {
+        if ($m.Contains("args")) { $raw = $m["args"] }
+    } else {
+        $raw = $m.args
+    }
+    if ($null -eq $raw) { return $null }
+    $o = [ordered]@{}
+    if ($raw -is [System.Collections.IDictionary]) {
+        foreach ($k in $raw.Keys) { $o["$k"] = Convert-ArgValue $raw[$k] }
+    } else {
+        foreach ($p in $raw.PSObject.Properties) { $o["$($p.Name)"] = Convert-ArgValue $p.Value }
+    }
+    return $o
+}
+
+
+function Get-RowField($r, [string]$name) {
+    if ($null -eq $r) { return $null }
+    if ($r -is [System.Collections.IDictionary]) {
+        if ($r.Contains($name)) { return $r[$name] }
+        return $null
+    }
+    $p = $r.PSObject.Properties[$name]
+    if ($p) { return $p.Value }
+    return $null
+}
+
+
+function Set-RowField($r, [string]$name, $value) {
+    if ($null -eq $r) { return }
+    if ($r -is [System.Collections.IDictionary]) { $r[$name] = $value; return }
+    $r | Add-Member -NotePropertyName $name -NotePropertyValue $value -Force
+}
+
+
+# The legacy display field each engine flag mirrors. args is the value store; a
+# field is refreshed FROM args by Sync-ArgsToModelFields, never the other way,
+# so a stale field can never revert an args edit on save.
+$script:ArgFieldPairs = [ordered]@{
+    "--max-context" = "ctx"; "--kv" = "kv"; "--threads" = "threads"
+    "--prompt-batch" = "batch"; "--window" = "window"; "--tail-skip" = "tail_skip"
+    "--expert-swaps" = "swaps"; "--ram-experts-mib" = "ram_experts"
+    "--vram-reserve-mib" = "vram_reserve"; "--temperature" = "temp"
+    "--top-p" = "top_p"; "--top-k" = "top_k"; "--min-p" = "min_p"
+    "--lookup" = "lookup"; "--draft-vocab" = "draft_vocab"
+    "--draft-model" = "draft_model"; "--batch-mtp" = "batch_mtp"
+    "--stage-mib" = "stage_mib"; "--stage-ahead" = "stage_ahead"
+    "--stage-read-mib" = "stage_read_mib"; "--cpu-share" = "cpu_share"
+}
+
+
+function Get-ModelArgValue($m, $name) {
+    if (-not $name) { return "" }
+    $map = Convert-ArgsToMap $m
+    if ($null -eq $map -or -not $map.Contains($name)) { return "" }
+    return "$($map[$name])"
+}
+
+
+function Sync-ArgsToModelFields($m) {
+    if (-not $m) { return }
+    $map = Convert-ArgsToMap $m
+    if ($null -eq $map) { return }
+    foreach ($k in $script:ArgFieldPairs.Keys) {
+        if (-not $map.Contains($k)) { continue }
+        Set-RowField $m $script:ArgFieldPairs[$k] "$($map[$k])"
+    }
+    if ($map.Contains("--no-draft")) {
+        $nd = "$($map["--no-draft"])"
+        if ($nd -eq "on") { Set-RowField $m "draft" $false }
+        elseif ($nd -eq "off") { Set-RowField $m "draft" $true }
+    }
+}
+
+
+function Set-ModelArgValue($m, $name, $value) {
+    if (-not $m -or -not $name) { return }
+    $map = Convert-ArgsToMap $m
+    if ($null -eq $map) { $map = [ordered]@{} }
+    $map[$name] = "$value"
+    # Turning the draft block off pulls the window to 1 in the same write, or
+    # the MTP rule blocks the run.
+    if ($name -eq "--no-draft" -and "$value" -eq "on") {
+        $map["--window"] = "1"
+        Set-RowField $m "window" "1"
+    }
+    Set-ModelArgs $m $map
+    if ($script:ArgFieldPairs.Contains($name)) { Set-RowField $m $script:ArgFieldPairs[$name] "$value" }
+    if ($name -eq "--no-draft") {
+        if ("$value" -eq "on") { Set-RowField $m "draft" $false }
+        elseif ("$value" -eq "off") { Set-RowField $m "draft" $true }
+    }
+}
+
+
+# Move the registry tokens in a row's free-text extra into its args map. A
+# token the registry does not know, with its value, stays in extra. Returns the
+# text extra should now hold. The map is changed in place.
+function Merge-ExtraToArgs($m, $map) {
+    $extra = "$(Get-RowField $m "extra")"
+    if (-not $extra.Trim()) { return $extra }
+    $tokens = @($extra.Trim() -split '\s+' | Where-Object { $_ })
+    $keepExtra = New-Object System.Collections.ArrayList
+    $i = 0
+    while ($i -lt $tokens.Count) {
+        $t = "$($tokens[$i])"
+        if (-not $t.StartsWith("--")) { [void]$keepExtra.Add($t); $i++; continue }
+        $name = $t
+        $inline = ""
+        if ($t.Contains("=")) {
+            $name = $t.Substring(0, $t.IndexOf("="))
+            $inline = $t.Substring($t.IndexOf("=") + 1)
+        }
+        $row = Get-FlagRowByName $name
+        $known = ($row -and -not ($row.Env -or $row.Test -or $row.Src) -and (Test-FlagArch $row $m))
+        if (-not $known) {
+            [void]$keepExtra.Add($t)
+            $i++
+            if (-not $t.Contains("=") -and $i -lt $tokens.Count -and -not "$($tokens[$i])".StartsWith("--")) {
+                [void]$keepExtra.Add("$($tokens[$i])"); $i++
+            }
+            continue
+        }
+        if ("$($row.Kind)" -eq "switch") {
+            $map[$name] = "on"
+            $i++
+            continue
+        }
+        $val = ""
+        if ($inline -ne "") { $val = $inline; $i++ }
+        elseif (($i + 1) -lt $tokens.Count -and -not "$($tokens[$i + 1])".StartsWith("--")) { $val = "$($tokens[$i + 1])"; $i += 2 }
+        else { $i++ }
+        $map[$name] = $val
+    }
+    return (($keepExtra) -join " ")
+}
+
+
+# Build a complete launcher from an old row: the arch template, then the legacy
+# fields the row already carries, then the registry tokens in its free-text
+# extra. Tokens the registry does not know stay in extra untouched. A row with
+# no runnable arch is left alone and reports not ready, rather than being given
+# a generic flag set. Returns true when args was created.
+function Initialize-ModelArgs($m) {
+    if (-not $m) { return $false }
+    $existing = Convert-ArgsToMap $m
+    if ($null -ne $existing -and $existing.Count -gt 0) { return $false }
+    $arch = "$(Get-RowField $m "arch")"
+    if (-not $arch) { $arch = "$(Get-RowField $m "family")" }
+    if (-not (Test-ScanArch $arch)) { return $false }
+    $map = New-ModelFlags $arch
+    if ($null -eq $map) { return $false }
+    # The old fields are the only values such a row has. A blank field means
+    # "engine default", so it does not blank a template value.
+    foreach ($k in $script:ArgFieldPairs.Keys) {
+        $v = Get-RowField $m $script:ArgFieldPairs[$k]
+        if ($null -eq $v) { continue }
+        if ("$v" -eq "") { continue }
+        $map[$k] = Convert-ArgValue $v
+    }
+    $draft = Get-RowField $m "draft"
+    if ($null -ne $draft) {
+        $isDraft = $false
+        if ($draft -is [bool]) { $isDraft = [bool]$draft }
+        else { $isDraft = ("$draft" -eq "true" -or "$draft" -eq "1" -or "$draft" -eq "on") }
+        if ($isDraft) { $map["--no-draft"] = "off" } else { $map["--no-draft"] = "on" }
+    }
+    # Free-text extra: a registry token moves into args; anything else stays.
+    Set-RowField $m "extra" (Merge-ExtraToArgs $m $map)
+    Set-ModelArgs $m $map
+    return $true
+}
+
+
+# One of each conflicting pair is ever emitted. slots beats batch and
+# skip-weight beats tail-skip because the parser order is not recorded; an
+# MTP-off launcher always has window 1. Returns true when a value changed.
+function Normalize-ModelArgs($m) {
+    if (-not $m) { return $false }
+    $map = Convert-ArgsToMap $m
+    if ($null -eq $map) { return $false }
+    $changed = $false
+    $slots = ""
+    if ($map.Contains("--slots")) { $slots = "$($map["--slots"])" }
+    if ($slots -ne "") {
+        if ($map.Contains("--batch") -and "$($map["--batch"])" -ne "") { $map["--batch"] = ""; $changed = $true }
+    }
+    $sw = ""
+    if ($map.Contains("--skip-weight")) { $sw = "$($map["--skip-weight"])" }
+    if ($sw -ne "") {
+        if ($map.Contains("--tail-skip") -and "$($map["--tail-skip"])" -ne "") { $map["--tail-skip"] = ""; $changed = $true }
+    }
+    $nd = ""
+    if ($map.Contains("--no-draft")) { $nd = "$($map["--no-draft"])" }
+    if ($nd -eq "on") {
+        if (-not $map.Contains("--window") -or "$($map["--window"])" -ne "1") { $map["--window"] = "1"; $changed = $true }
+    }
+    if ($changed) { Set-ModelArgs $m $map }
+    return $changed
+}
+
+
+# Every flag this arch can use, in the registry's own order, with its value.
+# The arch template wins where it names a value; the table is the fallback. A
+# blank value is written to args (so the launcher is complete) but never sent
+# to the engine. --threads stays "auto" here and is resolved at run time.
+function New-ModelFlags([string]$arch) {
+    $orig = "$arch"
+    # The arch table picks the engine arch the flag rows are matched against.
+    $flagArch = Get-ArchFlagName $orig
+    if (-not $flagArch) { $flagArch = $orig }
+    $row = Get-ArchRow $orig
+    $tpl = Get-ArchTemplate $arch
+    $tf = @{}
+    if ($tpl -and $tpl.fields) {
+        foreach ($p in $tpl.fields.PSObject.Properties) { $tf["$($p.Name)"] = $p.Value }
+    }
+    $val = @{
+        "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-whole" = "off"
+        "--threads" = "auto"; "--expert-swaps" = "64"; "--ram-experts-mib" = ""
+        "--lock-experts" = "off"; "--no-gpu-experts" = "off"; "--vram-reserve-mib" = "256"
+        "--vram-pool" = "off"; "--layer-split" = "auto"; "--any-node" = "off"
+        "--prompt-batch" = "1024"; "--stage-mib" = ""; "--stage-ahead" = ""
+        "--stage-read-mib" = ""; "--cpu-share" = ""
+        "--window" = "8"; "--lookup" = "3"; "--no-draft" = "off"
+        "--draft-model" = ""; "--draft-vocab" = "131072"; "--no-graphs" = "off"
+        "--batch" = "0"; "--slots" = ""; "--batch-mtp" = "off"; "--eos-ids" = ""
+        "--prompt-cache" = "6"; "--prompt-cache-every" = "2048"
+        "--conversation-cache-mib" = "0"; "--conversation-cache-slots" = "4"
+        "--conversation-cache-min-tokens" = "1024"; "--conversation-cache-min-free-mib" = "2560"
+        "--pinned-session" = ""; "--tail-skip" = "0"; "--skip-weight" = ""
+        "--cache-bias" = "0"; "--attn-requant" = ""; "--loop-bf16" = "off"
+        "--temperature" = ""; "--top-k" = ""; "--top-p" = ""; "--min-p" = ""
+    }
+    # The per-arch decode defaults are fields on the arch row.
+    if ($row) {
+        $val["--ram-experts-mib"] = "$($row.RamExperts)"
+        $val["--tail-skip"] = "$($row.TailSkip)"
+        $val["--window"] = "$($row.Window)"
+        $val["--lookup"] = "$($row.Lookup)"
+        if ("$($row.AttnRequant)") { $val["--attn-requant"] = "$($row.AttnRequant)" }
+        if ("$($row.LoopBf16)") { $val["--loop-bf16"] = "$($row.LoopBf16)" }
+    }
+    # Cache bias and draft (MTP) are arch facts, so the table owns them.
+    if ($row) {
+        if ($row.CacheBias) { $val["--cache-bias"] = "0" }
+        if ($row.Mtp) {
+            $val["--no-draft"] = "off"
+            $val["--draft-vocab"] = "131072"
+        } else {
+            $val["--no-draft"] = "on"
+            $val["--draft-vocab"] = ""
+        }
+    }
+    # A template field is the preset's field name, not the flag's.
+    $fieldMap = @{
+        ctx = "--max-context"; kv = "--kv"; threads = "--threads"; swaps = "--expert-swaps"
+        ram_experts = "--ram-experts-mib"; vram_reserve = "--vram-reserve-mib"
+        batch = "--prompt-batch"; window = "--window"; tail_skip = "--tail-skip"
+        lookup = "--lookup"; draft_vocab = "--draft-vocab"
+        stage_mib = "--stage-mib"; stage_ahead = "--stage-ahead"
+        stage_read_mib = "--stage-read-mib"; cpu_share = "--cpu-share"
+        temp = "--temperature"; top_k = "--top-k"; top_p = "--top-p"; min_p = "--min-p"
+    }
+    foreach ($fld in $fieldMap.Keys) {
+        if (-not $tf.ContainsKey($fld)) { continue }
+        $v = Convert-ArgValue $tf[$fld]
+        if ($v -eq "") { continue }
+        $val[$fieldMap[$fld]] = $v
+    }
+    if ($tf.ContainsKey("draft")) {
+        $isDraft = $false
+        if ($tf["draft"] -is [bool]) { $isDraft = [bool]$tf["draft"] }
+        else { $isDraft = ("$($tf["draft"])" -eq "true" -or "$($tf["draft"])" -eq "1" -or "$($tf["draft"])" -eq "on") }
+        if ($isDraft) { $val["--no-draft"] = "off" } else { $val["--no-draft"] = "on" }
+    }
+    # The template's extra text carries any flag the fields do not name, such
+    # as Inkling 2's --attn-requant. Only this arch's own rows are accepted.
+    $ex = ""
+    if ($tf.ContainsKey("extra")) { $ex = "$($tf["extra"])" }
+    if ($ex.Trim()) {
+        $tk = @($ex.Trim() -split '\s+' | Where-Object { $_ })
+        $i = 0
+        while ($i -lt $tk.Count) {
+            $t = "$($tk[$i])"
+            if (-not $t.StartsWith("--")) { $i++; continue }
+            $xv = ""
+            if (($i + 1) -lt $tk.Count -and -not "$($tk[$i + 1])".StartsWith("--")) { $xv = "$($tk[$i + 1])"; $i++ }
+            $row = Get-FlagRowByName $t
+            if ($row -and -not ($row.Env -or $row.Test -or $row.Src) -and (Test-FlagArch $row @{ arch = $flagArch })) {
+                if ("$($row.Kind)" -eq "switch") { $val[$t] = "on" }
+                elseif ($xv -ne "") { $val[$t] = $xv }
+            }
+            $i++
+        }
+    }
+    $out = [ordered]@{}
+    foreach ($r in @(Get-FlagAll)) {
+        if ($r.Env -or $r.Test -or $r.Src) { continue }
+        if (-not (Test-FlagArch $r @{ arch = $flagArch })) { continue }
+        $name = "$($r.Name)"
+        $v = ""
+        if ($val.ContainsKey($name)) { $v = "$($val[$name])" }
+        $out[$name] = $v
+    }
+    return $out
+}
+
+
+# Copy the legacy model fields into args. Save-Catalog calls this for every row
+# so the two shapes never diverge. MTP is made explicit here, and a row with no
+# draft block pulls the window to 1 unless the window was set on purpose.
+function Sync-ModelFieldsToArgs($m) {
+    if (-not $m) { return }
+    $map = Convert-ArgsToMap $m
+    if ($null -eq $map) {
+        $a = "$(Get-RowField $m "arch")"
+        if (-not $a) { $a = "$(Get-RowField $m "family")" }
+        $map = New-ModelFlags $a
+    }
+    $pairs = [ordered]@{
+        ctx = "--max-context"; kv = "--kv"; threads = "--threads"; batch = "--prompt-batch"
+        window = "--window"; tail_skip = "--tail-skip"; swaps = "--expert-swaps"
+        ram_experts = "--ram-experts-mib"; vram_reserve = "--vram-reserve-mib"
+        temp = "--temperature"; top_k = "--top-k"; top_p = "--top-p"; min_p = "--min-p"
+        lookup = "--lookup"; draft_vocab = "--draft-vocab"; draft_model = "--draft-model"
+        batch_mtp = "--batch-mtp"; stage_mib = "--stage-mib"; stage_ahead = "--stage-ahead"
+        stage_read_mib = "--stage-read-mib"; cpu_share = "--cpu-share"
+    }
+    foreach ($k in $pairs.Keys) {
+        $v = Get-RowField $m $k
+        if ($null -eq $v) { continue }
+        if ("$v" -eq "") { continue }
+        $map[$pairs[$k]] = Convert-ArgValue $v
+    }
+    $draft = Get-RowField $m "draft"
+    if ($null -ne $draft) {
+        $isDraft = $false
+        if ($draft -is [bool]) { $isDraft = [bool]$draft }
+        else { $isDraft = ("$draft" -eq "true" -or "$draft" -eq "1" -or "$draft" -eq "on") }
+        if ($isDraft) {
+            $map["--no-draft"] = "off"
+        } else {
+            $map["--no-draft"] = "on"
+            $map["--window"] = "1"
+        }
+    }
+    Set-ModelArgs $m $map
+}
+
+
+# The engine arguments a launcher writes, in registry order. A switch is sent
+# only when its value is "on"; a value flag only when its value is not blank.
+# Only one of --batch/--slots and one of --tail-skip/--skip-weight is ever sent,
+# even if a hand-edited map still holds both.
+function Get-ModelEngineArgs($m) {
+    if (-not $m) { return @() }
+    $m0 = Convert-ArgsToMap $m
+    if ($null -eq $m0 -or $m0.Count -eq 0) { [void](Initialize-ModelArgs $m) }
+    $map = Convert-ArgsToMap $m
+    if ($null -eq $map) { return @() }
+    $slotsSet = ($map.Contains("--slots") -and "$($map["--slots"])" -ne "")
+    $skipSet = ($map.Contains("--skip-weight") -and "$($map["--skip-weight"])" -ne "")
+    $out = @()
+    foreach ($r in @(Get-FlagAll)) {
+        if ($r.Env -or $r.Test -or $r.Src) { continue }
+        $name = "$($r.Name)"
+        if (-not $map.Contains($name)) { continue }
+        if ($slotsSet -and $name -eq "--batch") { continue }
+        if ($skipSet -and $name -eq "--tail-skip") { continue }
+        $v = "$($map[$name])"
+        if ("$($r.Kind)" -eq "switch") {
+            if ($v -eq "on") { $out += $name }
+            continue
+        }
+        if ($v -ne "") { $out += $name; $out += $v }
+    }
+    return @($out)
+}
+
+
+# The registry rows this launcher still lacks. The lab SelfTest and
+# Get-ModelProblem both read this.
+function Test-LauncherComplete($m) {
+    $miss = @()
+    $map = Convert-ArgsToMap $m
+    foreach ($r in @(Get-FlagAll)) {
+        if ($r.Env -or $r.Test -or $r.Src) { continue }
+        if (-not (Test-FlagArch $r $m)) { continue }
+        $name = "$($r.Name)"
+        $has = $false
+        if ($null -ne $map -and $map.Contains($name)) { $has = $true }
+        if (-not $has) { $miss += $name }
+    }
+    return @($miss)
+}
+
+
+# One line when MTP and the rest of the decode block disagree, else "". It reads
+# args (the values the engine is sent), never the legacy fields.
+function Test-MtpSetting($m) {
+    if (-not $m) { return "" }
+    $map = Convert-ArgsToMap $m
+    if ($null -eq $map) { return "" }
+    $arch = "$(Get-RowField $m "arch")"
+    if (-not $arch) { $arch = Get-FlagArch $m }
+    $archRow = Get-ArchRow $arch
+    $noDraftArch = ($archRow -and -not $archRow.Mtp)
+    $hasNd = $map.Contains("--no-draft")
+    $noDraft = ""
+    if ($hasNd) { $noDraft = "$($map["--no-draft"])" }
+    # An arch with no draft block must say so; a missing key would silently run
+    # the draft path.
+    if ($noDraftArch -and $noDraft -ne "on" -and $noDraft -ne "off") {
+        return "the launcher must say MTP on or off (--no-draft)"
+    }
+    $win = ""
+    $hasWin = $map.Contains("--window")
+    if ($hasWin) { $win = "$($map["--window"])" }
+    if ($win -ne "") {
+        $w = 0
+        if (-not [int]::TryParse($win, [ref]$w) -or $w -lt 1) { return "window must be 1 or more (--window)" }
+    }
+    if ($noDraft -eq "on") {
+        if ($win -eq "" -or $win -ne "1") { return "MTP is off, so window must be 1 (--window)" }
+    }
+    if ($noDraft -eq "off" -and $noDraftArch) {
+        return "this architecture has no draft block; set MTP off (--no-draft)"
+    }
+    $bmtp = ""
+    if ($map.Contains("--batch-mtp")) { $bmtp = "$($map["--batch-mtp"])" }
+    if ($bmtp -eq "on") {
+        $bv = ""
+        if ($map.Contains("--batch")) { $bv = "$($map["--batch"])" }
+        $b = 0
+        if (-not ($bv -and [int]::TryParse($bv, [ref]$b) -and $b -ge 1)) { return "batch-mtp needs --batch of 1 or more (--batch-mtp)" }
+        if ($noDraft -ne "off") { return "batch-mtp needs a draft block (--batch-mtp)" }
+    }
+    $dm = ""
+    if ($map.Contains("--draft-model")) { $dm = "$($map["--draft-model"])" }
+    if ($dm -and -not (Test-Path -LiteralPath $dm -PathType Leaf)) { return ("the draft model is not a file: " + $dm) }
+    $dv = ""
+    if ($map.Contains("--draft-vocab")) { $dv = "$($map["--draft-vocab"])" }
+    if ($dv -and $noDraft -ne "off") { return "draft-vocab needs a draft block (--draft-vocab)" }
+    return ""
+}
+
+
+function Copy-LauncherRow($m) {
+    if ($m -is [System.Collections.IDictionary]) {
+        $r = [ordered]@{}
+        foreach ($k in $m.Keys) { $r[$k] = $m[$k] }
+    } else {
+        $r = $m.PSObject.Copy()
+    }
+    $map = Convert-ArgsToMap $m
+    if ($null -ne $map) {
+        $copy = [ordered]@{}
+        foreach ($k in $map.Keys) { $copy[$k] = $map[$k] }
+        Set-ModelArgs $r $copy
+    }
+    return $r
+}
+
+
+# One row becomes a text launcher and, when the file has pictures and this arch
+# has a projector, a second row with the vision section. The pair is built from
+# the base row, and a trailing "-vision" / " pictures" is stripped first, so a
+# second call cannot produce "pictures pictures". The text row is always made
+# when it passes the gate; a pictures row is made only from a real GGUF with an
+# existing mmproj. An arch without vision never gets a picture row. The rows actually created are
+# returned.
+function New-AutoLaunchers($m, [switch]$All) {
+    if (-not $m) { return @() }
+    $base = "$(Get-RowField $m "id")"
+    if ($base -match '-vision$') { $base = $base.Substring(0, $base.Length - 7) }
+    if (-not $base) { return @() }
+    $title = "$(Get-RowField $m "title")" -replace ' pictures$', ''
+    $name = "$(Get-RowField $m "name")" -replace ' pictures$', ''
+    $text = Copy-LauncherRow $m
+    Set-RowField $text "id" $base
+    Set-RowField $text "variant" "text"
+    Set-RowField $text "vision" $false
+    Set-RowField $text "mmproj" ""
+    Set-RowField $text "title" $title
+    Set-RowField $text "name" $name
+    $mt = Convert-ArgsToMap $text
+    if ($null -eq $mt -or $mt.Count -eq 0) { [void](Initialize-ModelArgs $text) }
+    $why = Get-ModelProblem $text
+    if ($why) { return @() }
+    $rows = @($text)
+    $arch = "$(Get-RowField $m "arch")"
+    $mmproj = "$(Get-RowField $m "mmproj")"
+    if ($mmproj -and (Test-ArchVision $arch) -and
+        (Test-Path -LiteralPath $mmproj -PathType Leaf) -and
+        (Test-GgufFile "$(Get-RowField $m "gguf")") -and
+        (Test-GgufFile $mmproj)) {
+        $vis = Copy-LauncherRow $m
+        Set-RowField $vis "id" ($base + "-vision")
+        Set-RowField $vis "variant" "vision"
+        Set-RowField $vis "vision" $true
+        Set-RowField $vis "mmproj" $mmproj
+        Set-RowField $vis "title" ($title + " pictures")
+        Set-RowField $vis "name" ($name + " pictures")
+        $vp = Get-ModelProblem $vis
+        if (-not $vp) { $rows += $vis }
+    }
+    if (-not $script:Cat) { $script:Cat = [ordered]@{ models = @() } }
+    foreach ($row in @($rows)) {
+        $id = "$(Get-RowField $row "id")"
+        $list = @($script:Cat.models)
+        $idx = -1
+        for ($i = 0; $i -lt $list.Count; $i++) { if ("$($list[$i].id)" -eq $id) { $idx = $i; break } }
+        if ($idx -ge 0) { $list[$idx] = $row } else { $list += $row }
+        $script:Cat.models = @($list)
+    }
+    return @($rows)
+}
+
+
+function Get-EngineFlags {
+    # The engine's own usage text is the list of flags it takes. Cached by exe
+    # mtime, so a launch cannot pass a flag this engine build does not know.
+    $key = ""
+    try {
+        $fi = Get-Item -LiteralPath $script:Engine
+        $key = "$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)"
+    } catch { return @{} }
+    if ($script:EngineFlagCache -and $script:EngineFlagCache.Key -eq $key) { return $script:EngineFlagCache.Flags }
+    $flags = @{}
+    try {
+        $txt = (& $script:Engine --help 2>&1 | Out-String)
+        foreach ($m in [regex]::Matches($txt, '(--[a-z0-9-]+)')) { $flags[$m.Groups[1].Value] = $true }
+    } catch { }
+    $script:EngineFlagCache = @{ Key = $key; Flags = $flags }
+    return $flags
+}
+
+
+function Get-UnknownEngineArgs($list) {
+    $known = Get-EngineFlags
+    if ($known.Count -eq 0) { return @() }
+    return @(@($list) | Where-Object { "$_".StartsWith('--') -and -not $known.ContainsKey("$_") })
+}

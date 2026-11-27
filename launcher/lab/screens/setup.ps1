@@ -3,10 +3,15 @@
 function Get-ModelBlurb($m) {
     $q = Get-QuantTag ("$($m.title) $($m.name)")
     if (-not $q) { $q = "$($m.title)" }
-    if ($m.family -eq "flint") { return ($q + ": Flint 40B A2.5B, dense, no draft model, temp 1.0") }
-    if ($m.family -eq "inkling2") { return ($q + ": Inkling 2 Mini, loop layout, KV q4_0 only: the engine refuses q8_0 and fp16 for this family") }
-    if ($m.family -eq "tiel36") { return ($q + ": Cyber-Tiel coder distill of Qwen 3.6, native MTP draft") }
-    return ($q + ": Qwen 3.6 35B A3B, native MTP draft, vision when an mmproj is paired")
+    $fam = "$($m.family)"
+    $r = Get-ArchRow $fam
+    if ($r -and $r.Blurbs -and $r.Blurbs.ContainsKey($fam)) { return ($q + "$($r.Blurbs[$fam])") }
+    # An unknown family reads like the first row.
+    $first = @(Get-ArchTable)[0]
+    if ($first -and $first.Blurbs -and $first.Blurbs.ContainsKey("$($first.PresetFamily)")) {
+        return ($q + "$($first.Blurbs["$($first.PresetFamily)"])")
+    }
+    return $q
 }
 
 function Get-QuantTag([string]$s) {
@@ -24,7 +29,7 @@ function Get-MatchScore($m, $file) {
     if ((Get-FamilyGuess "$($file.Name)") -eq $m.family) { $score += 10 }
     $hay = ("$($m.title) $($m.name)").ToLowerInvariant()
     $name = "$($file.Name)".ToLowerInvariant()
-    foreach ($w in @("qwen", "tiel", "flint", "inkling", "kat")) {
+    foreach ($w in @(Get-ArchMatchWords)) {
         if ($hay.Contains($w) -and $name.Contains($w)) { $score += 4 }
     }
     if ($name -match '(?i)mtp' -and $hay -match 'mtp') { $score += 2 }
@@ -200,7 +205,7 @@ function Complete-SetupScan($files) {
     $s.Stage = "match"
     $s.Sel = 0
     $s.ScanNote = ""
-    $runnable = @($s.Files | Where-Object { "$($_.Arch)" -in @("qwen35moe", "clover_moe", "flint", "inkling2") })
+    $runnable = @($s.Files | Where-Object { Test-ScanArch "$($_.Arch)" })
     $unreadable = @($s.Files | Where-Object { "$($_.Problem)" })
     $s.Unreadable = @($unreadable).Count
     $s.Skipped = @($s.Files).Count - @($runnable).Count - @($unreadable).Count
@@ -371,6 +376,7 @@ function Start-Setup {
     # Setup can open from a build post while another page's modal is still up.
     Clear-Modal
     Stop-SetupScanJob
+    $script:Onboard = $null
     $folders = @(Get-ModelFolders) + @(Get-SearchRoots)
     $folders = @($folders | Select-Object -Unique)
     $script:Setup = @{ Stage = "folder"; FolderSel = 0; Folders = @($folders); Files = @(); Sel = 0; Scanned = ""; Matched = 0; Skipped = 0; Unreadable = 0; ScanCount = 0; ScanTotal = 0; ScanNote = ""; BrowsePath = ""; BrowseSel = 0; BrowseItems = @() }
@@ -397,7 +403,7 @@ function Finish-Setup([bool]$save) {
         # Keep every row for an arch the engine runs, whether its file is on
         # this PC right now or not. The Models page shows a missing file as
         # "no file"; dropping the row would silently lose the launcher.
-        $script:Cat.models = @($script:Cat.models | Where-Object { "$($_.arch)" -in @("qwen35moe","clover_moe","flint","inkling2") })
+        $script:Cat.models = @($script:Cat.models | Where-Object { Test-ScanArch "$($_.arch)" })
         Save-Catalog $script:Cat
         Reload-Catalog
         $total = @($script:Cat.models).Count

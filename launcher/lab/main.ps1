@@ -297,14 +297,18 @@ function Show-FuzzTest([int]$Seeds = 1000, [int]$Steps = 12) {
         "Q", "X", "B", "C", "E", "F", "G", "H", "L", "M", "O", "P", "R", "T", "V",
         "1", "2", "3", "4", "5"
     )
-    # Six server states, one per seed, so every state is hit many times.
+    # Six server states, one per seed, so every state is hit many times. The
+    # model and arch labels come from the first arch row.
+    $fz = @(Get-ArchTable)[0]
+    $fzArch = "$(@($fz.Archs)[0])"
+    $fzModel = "$($fz.Name)" + "-35B-A3B"
     $states = @(
         @{ Running = $false; Loaded = $null; Model = ""; Port = $null; Id = ""; Start = ""; Live = $null; Phase = "" },
-        @{ Running = $true; Loaded = $null; Model = "Qwen3.6-35B-A3B"; Port = 8080; Id = "qwen35moe"; Start = "1"; Live = @{ live = @{ state = "unloaded" } }; Phase = "loading" },
-        @{ Running = $true; Loaded = $true; Model = "Qwen3.6-35B-A3B"; Port = 8080; Id = "qwen35moe"; Start = "2"; Live = @{ live = @{ state = "idle" } }; Phase = "ready" },
-        @{ Running = $true; Loaded = $true; Model = "Qwen3.6-35B-A3B"; Port = 8080; Id = "qwen35moe"; Start = "3"; Live = @{ live = @{ state = "reading"; phase = $null } }; Phase = "prefill" },
-        @{ Running = $true; Loaded = $true; Model = "Qwen3.6-35B-A3B"; Port = 8080; Id = "qwen35moe"; Start = "4"; Live = @{ live = @{ state = "generating"; phase = "answering" } }; Phase = "answering" },
-        @{ Running = $true; Loaded = $false; Model = "Qwen3.6-35B-A3B"; Port = 8080; Id = "qwen35moe"; Start = "5"; Live = $null; Phase = "error" }
+        @{ Running = $true; Loaded = $null; Model = $fzModel; Port = 8080; Id = $fzArch; Start = "1"; Live = @{ live = @{ state = "unloaded" } }; Phase = "loading" },
+        @{ Running = $true; Loaded = $true; Model = $fzModel; Port = 8080; Id = $fzArch; Start = "2"; Live = @{ live = @{ state = "idle" } }; Phase = "ready" },
+        @{ Running = $true; Loaded = $true; Model = $fzModel; Port = 8080; Id = $fzArch; Start = "3"; Live = @{ live = @{ state = "reading"; phase = $null } }; Phase = "prefill" },
+        @{ Running = $true; Loaded = $true; Model = $fzModel; Port = 8080; Id = $fzArch; Start = "4"; Live = @{ live = @{ state = "generating"; phase = "answering" } }; Phase = "answering" },
+        @{ Running = $true; Loaded = $false; Model = $fzModel; Port = 8080; Id = $fzArch; Start = "5"; Live = $null; Phase = "error" }
     )
     $feed = @(
         "[hyper] reading the prompt: 24,742 of 25,577 tokens, 1 s so far",
@@ -597,9 +601,10 @@ function Show-KeyContractTest {
     $script:Mode = "tab"; $script:Tab = "Launchers"
 
     $dummy = @()
+    $fd = @(Get-ArchTable)[0]
     for ($i = 0; $i -lt 20; $i++) {
         $dummy += [pscustomobject]@{
-            id = "m$i"; title = "Model $i"; name = "m$i"; family = "qwen36"; arch = "qwen35moe"
+            id = "m$i"; title = "Model $i"; name = "m$i"; family = "$($fd.Family)"; arch = "$(@($fd.Archs)[0])"
             gguf = ""; mmproj = ""; vision = $false; ctx = 131072; kv = "q4_0"; threads = 6
             preset = ""; variant = "text"; port = 8080
         }

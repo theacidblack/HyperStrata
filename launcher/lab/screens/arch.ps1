@@ -16,8 +16,6 @@ function Screen-Arch($lay) {
     if (-not $script:Cat) { Reload-Catalog }
     $all = @($script:Cat.models)
     if ($all.Count -eq 0) {
-        [void]$body.Add((Section "ARCHITECTURE"))
-        [void]$body.Add("")
         [void]$body.Add((Pad (C $script:Text "No model yet.")))
         [void]$body.Add((Pad (Mute "Models, O scans a folder. Every runnable file appears here.")))
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
@@ -54,7 +52,8 @@ function Screen-Arch($lay) {
     [void]$body.Add("")
 
     if (-not $meta) {
-        [void]$body.Add((Pad (C $script:Warn "No file to read. Set the GGUF path on Models.")))
+        [void]$body.Add((Pad (C $script:Text "No file to read.")))
+        [void]$body.Add((Pad (Mute "E opens this launcher; set the GGUF path there.")))
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
         $hint = (Get-ScreenHints "Architecture" $lay.Inner)
         return @{ Body = @($body); Hint = $hint; Title = "Architecture" }
@@ -83,22 +82,9 @@ function Screen-Arch($lay) {
     )
 
     [void]$body.Add((Section "FROM THE FILE"))
-    if ($lay.Medium) {
-        # Two label/value columns so the block fits a 24-line window.
-        $half = [int][Math]::Ceiling($rows.Count / 2)
-        for ($r = 0; $r -lt $half; $r++) {
-            $leftRow = $rows[$r]
-            $line = (Pad ((Mute (PadT $leftRow[0] 12)) + (C $script:Text (Trunc-End $leftRow[1] ([Math]::Max(6, [int]($lay.Inner / 2) - 16))))))
-            if (($r + $half) -lt $rows.Count) {
-                $rightRow = $rows[$r + $half]
-                $line = (Fit $line ([int]($lay.Inner / 2))) + (Pad ((Mute (PadT $rightRow[0] 12)) + (C $script:Text (Trunc-End $rightRow[1] ([Math]::Max(6, [int]($lay.Inner / 2) - 16))))))
-            }
-            [void]$body.Add($line)
-        }
-    } else {
-        foreach ($r in $rows) {
-            [void]$body.Add((Pad ((Mute (PadT $r[0] 12)) + (C $script:Text $r[1]))))
-        }
+    $valRoom = [Math]::Max(6, (Field-Room $lay.Inner))
+    foreach ($r in $rows) {
+        [void]$body.Add((Field $r[0] (C $script:Text (Trunc-End $r[1] $valRoom))))
     }
 
     if (($lay.Body - $body.Count) -lt 6) {
@@ -109,14 +95,23 @@ function Screen-Arch($lay) {
 
     [void]$body.Add("")
     [void]$body.Add((Section "SHAPE"))
+    $mrow = Get-ArchRow "$($meta.Arch)"
+    $loopFrom = 0
+    $loopTo = 0
+    $loopRuns = 0
+    if ($mrow) {
+        $loopFrom = [int]$mrow.LoopFrom
+        $loopTo = [int]$mrow.LoopTo
+        $loopRuns = [int]$mrow.LoopRuns
+    }
     $core = 0
     if ($meta.Layers -gt 0) { $core = $meta.Layers }
     $archLine = "tokens > embed > " + $meta.Layers + " x [ attn | router top-k experts | ffn ] > norm > lm_head"
     if ($meta.Experts -le 0) { $archLine = "tokens > embed > " + $meta.Layers + " x [ attn | mlp ] > norm > lm_head   dense, no router" }
     [void]$body.Add((Pad (C $script:Log (Trunc-End $archLine ([Math]::Max(20, $lay.Inner - 4))))))
-    if ($meta.Arch -like "inkling2*") {
+    if ($loopFrom -gt 0) {
         $loopCount = Val $meta "LoopCount" 0
-        [void]$body.Add((Pad (C $script:Log ("core layers 6..18 applied 3 x, then the tail: " + $loopCount + " loops"))))
+        [void]$body.Add((Pad (C $script:Log ("core layers " + $loopFrom + ".." + $loopTo + " applied " + $loopRuns + " x, then the tail: " + $loopCount + " loops"))))
     }
 
     # One cell per layer, wrapped by 16s, whole depth visible.
@@ -130,7 +125,7 @@ function Screen-Arch($lay) {
             $last = [Math]::Min($core - 1, $baseL + $perLine - 1)
             for ($i = $baseL; $i -le $last; $i++) {
                 $glyph = "+"
-                if ($meta.Arch -like "inkling2*" -and $i -ge 6 -and $i -lt 18) { $glyph = "*" }
+                if ($loopFrom -gt 0 -and $i -ge $loopFrom -and $i -lt $loopTo) { $glyph = "*" }
                 $line += (C $script:Text $glyph) + " "
             }
             $line = $line.TrimEnd() + "  " + (Mute ("L" + $last))
@@ -173,6 +168,7 @@ function Screen-Arch($lay) {
         $extra += (Field "modified" (C $script:Text $fileMod))
         $extra += (Field "quant" (C $script:Text $quant))
         $extra += (Field "pictures" (C $script:Text (Trunc-End $pic $valRoom)))
+        $extra += ""
         $extra += (Section "LAUNCHER")
         $extra += (Field "context" (C $script:Text "$($m.ctx)"))
         $extra += (Field "family" (C $script:Text "$($m.family)"))
@@ -184,7 +180,7 @@ function Screen-Arch($lay) {
         $extra += (Field "swaps" (C $script:Text "$($m.swaps)"))
         foreach ($line in $extra) {
             if ($body.Count -ge $lay.Body) { break }
-            [void]$body.Add((Pad $line))
+            [void]$body.Add($line)
         }
     }
 

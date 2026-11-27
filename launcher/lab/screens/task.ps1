@@ -72,7 +72,11 @@ function Get-StageShort([string]$n) {
 function Screen-Task($lay) {
     $t = $script:Task
     $body = New-Object System.Collections.ArrayList
-    if (-not $t) { [void]$body.Add("No task."); return @{ Body = @($body); Hint = ""; Title = "Task" } }
+    if (-not $t) {
+        [void]$body.Add((Pad (C $script:Text "No task is running.")))
+        [void]$body.Add((Pad (Mute "B on Build starts a build; this screen shows it.")))
+        return @{ Body = @($body); Hint = ""; Title = "Task" }
+    }
 
     $spin = "|/-\"
     $span = (Get-Date) - $t.Started

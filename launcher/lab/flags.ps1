@@ -105,12 +105,12 @@ $script:FlagRegistry = @(
        Help = "leave out experts a window ranks at place N+1 or later" },
     @{ Name = "--skip-weight"; Kind = "number"; Group = "TUNING"; Arches = @(); Default = "0"; Float = $true; Step = 0.05;
        Help = "leave out experts a window weighs under F of their weight" },
-    @{ Name = "--cache-bias"; Kind = "number"; Group = "TUNING"; Arches = @("qwen35moe"); Default = "0"; Float = $true; Step = 0.05;
+    @{ Name = "--cache-bias"; Kind = "number"; Group = "TUNING"; ArchFlags = $true; Default = "0"; Float = $true; Step = 0.05;
        Help = "add F to a router score for each expert that is in VRAM" },
 
-    @{ Name = "--attn-requant"; Kind = "text"; Group = "INKLING"; Arches = @("inkling2", "inkling2_loop"); Default = "the file's";
+    @{ Name = "--attn-requant"; Kind = "text"; Group = "INKLING"; ArchFlags = $true; Default = "the file's";
        Help = "requantize the attention matrices: q5_0, q4_0 or iq4_nl" },
-    @{ Name = "--loop-bf16"; Kind = "switch"; Group = "INKLING"; Arches = @("inkling2", "inkling2_loop"); Default = "off";
+    @{ Name = "--loop-bf16"; Kind = "switch"; Group = "INKLING"; ArchFlags = $true; Default = "off";
        Help = "the loop controllers' matrices in BF16, not F32" },
 
     @{ Name = "--temperature"; Kind = "number"; Group = "SAMPLING"; Arches = @(); Default = "greedy"; Field = "temp"; Float = $true; Step = 0.05;
@@ -172,20 +172,19 @@ function Get-FlagArch($m) {
     if ($m) { $arch = "$($m.arch)" }
     if ($arch) { return $arch }
     if (-not $m) { return "" }
-    switch ("$($m.family)") {
-        "qwen36"   { return "qwen35moe" }
-        "tiel36"   { return "qwen35moe" }
-        "flint"    { return "flint" }
-        "inkling2" { return "inkling2" }
-    }
-    return ""
+    # A row with no arch falls back to its family through the arch table.
+    return (Get-ArchFlagName "$($m.family)")
 }
 
 function Test-FlagArch($row, $m) {
     if (-not $row) { return $false }
+    $mine = Get-FlagArch $m
+    # An arch-only flag names its arch strings in the arch table.
+    if ($row.ArchFlags) {
+        return ((@(Get-ArchFlagArchs $mine "$($row.Name)")) -contains $mine)
+    }
     $arch = @($row.Arches)
     if ($arch.Count -eq 0) { return $true }
-    $mine = Get-FlagArch $m
     return ($arch -contains $mine)
 }
 
@@ -194,8 +193,9 @@ function Test-FlagArch($row, $m) {
 function Get-FlagValues($m, $row) {
     if (-not $row) { return @() }
     if ("$($row.Name)" -eq "--kv") {
-        $arch = Get-FlagArch $m
-        if ($arch -eq "inkling2" -or $arch -eq "inkling2_loop") { return @("q4_0") }
+        # The arch table owns the list, and the full list is the fallback.
+        $r = Get-ArchRow (Get-FlagArch $m)
+        if ($r) { return @($r.KvFormats) }
         return @("q4_0", "q8_0", "fp16")
     }
     return @()

@@ -193,16 +193,6 @@ function Screen-Build($lay) {
     foreach ($n in @($plan.Notes)) { Add-BuildCmd $body "note" $n $lay.Inner }
 
     [void]$body.Add("")
-    [void]$body.Add((Pad ((KC "B") + (C $script:Text " build") + (Mute "   compile only what changed") + "     " + (KC "O") + (C $script:Text " tuned build") + (Mute "   tune, then build"))))
-    [void]$body.Add((Pad ((KC "N") + (C $script:Text " new engine") + (Mute "   wipe the folder, then build") + "     " + (KC "X") + (C $script:Text " remove folder") + (Mute "   wipe only"))))
-    if (Test-Path $script:Engine) {
-        [void]$body.Add((Pad ((KC "Enter") + (C $script:Text " go to Launchers") + (Mute "   pick a model and start it"))))
-    } else {
-        [void]$body.Add((Pad ((KC "Enter") + (C $script:Text " build now") + (Mute "   tuned for this PC"))))
-    }
-    if ((Get-ServerInfoCached).Running) {
-        [void]$body.Add((Pad ((KC "R") + (C $script:Text " restart the model") + (Mute "   load the engine installed now, same config"))))
-    }
     # Say what this build will cost, from the folder's own state: a configure
     # rewrites a header every CUDA unit includes, so a settings change costs a
     # full CUDA recompile while an unchanged build costs seconds.

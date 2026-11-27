@@ -143,8 +143,7 @@ function Screen-Server($lay) {
     $si = $r.Info
     $lines = @($script:RunTail.Lines)
 
-    $head = Section "SERVER"
-    $head += "   " + (C $r.Col $r.Word)
+    $head = (" " * $script:Gutter) + (C $r.Col $r.Word)
     if ($si -and $si.Running -and $si.Port) { $head += "   " + (Mute (":" + $si.Port)) }
     [void]$body.Add($head)
     if ($r.Kind -eq "failed" -and "$($r.Detail)") {

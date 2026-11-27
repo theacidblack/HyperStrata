@@ -213,6 +213,7 @@ function Get-HeatDenseView($lay, $title, $d) {
     $out = New-Object 'string[]' $lay.Body
     for ($i = 0; $i -lt $out.Count; $i++) { $out[$i] = "" }
     $out[0] = "  " + (C $script:Text "dense: no expert routing")
+    if ($out.Count -gt 1) { $out[1] = (Fit (Pad (Mute "Press F for another family; this model has no experts to map.")) $lay.W) }
     $hint = (Hints @(@("w/s", "layer"), @("a/d", "expert"), @("f", "family"), @("r", "reload"), @("esc", "back")) $lay.Inner)
     return @{
         Body = @($out); Hint = $hint; Title = "Heat Map"
@@ -222,11 +223,6 @@ function Get-HeatDenseView($lay, $title, $d) {
 
 function Get-HeatEmptyView($lay, $fam, $title, $d) {
     $body = New-Object System.Collections.ArrayList
-    $name = "$title"
-    if (-not $name) { $name = "$fam" }
-    if (-not $name) { $name = "Heat Map" }
-    [void]$body.Add((Section (Trunc-End $name ([Math]::Max(10, $lay.Inner - 4)))))
-    [void]$body.Add("")
     $say = "No expert profile yet."
     $do = "Run this model once, then press r."
     if ($d -and $d.File -and (Test-Path -LiteralPath $d.File)) {
@@ -234,9 +230,6 @@ function Get-HeatEmptyView($lay, $fam, $title, $d) {
     }
     [void]$body.Add((Pad (C $script:Text $say)))
     [void]$body.Add((Pad (Mute $do)))
-    [void]$body.Add("")
-    [void]$body.Add((Pad (Mute ("family   " + $fam))))
-    if ($d -and $d.File) { [void]$body.Add((Pad (Mute ("file     " + (Trunc-Path $d.File ([Math]::Max(12, $lay.Inner - 12))))))) }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
     $hint = (Hints @(@("w/s", "layer"), @("a/d", "expert"), @("f", "family"), @("r", "reload"), @("esc", "back")) $lay.Inner)
     return @{ Body = @($body); Hint = $hint; Title = "Heat Map"; Heat = @{ Layers = 0; Experts = 0; Empty = $true; Dense = $false; GridRows = 0; Cols = 0 } }
@@ -266,11 +259,11 @@ function Heat-LayerBase($d, [int]$barW, [long]$maxRow) {
     if ($script:HeatLayerCache -and $script:HeatLayerCache.Key -eq $key) { return $script:HeatLayerCache.Rows }
     $L = [int]$d.Layers
     $rows = New-Object 'string[]' $L
-    for ($l = 0; $l -lt $L; $l++) {
-        $v = [long]$d.RowSum[$l]
+    for ($li = 0; $li -lt $L; $li++) {
+        $v = [long]$d.RowSum[$li]
         $frac = [double]$v / [double][Math]::Max(1, $maxRow)
         $pct = Heat-Pct $v $d.Total
-        $rows[$l] = "    " + (Mute (PadT ("L" + $l) 4)) + (C $script:RuleLine (Bar $frac $barW)) + "  " + (Mute (PadL $pct 6))
+        $rows[$li] = "    " + (Mute (PadT ("L" + $li) 4)) + (C $script:RuleLine (Bar $frac $barW)) + "  " + (Mute (PadL $pct 6))
     }
     $script:HeatLayerCache = @{ Key = $key; Rows = $rows }
     return $rows
@@ -299,15 +292,15 @@ function Heat-TopExperts($d, [int]$l, [int]$count) {
     if ($E -le 0 -or $count -lt 1) { return @() }
     $off = $l * $E
     $top = New-Object System.Collections.ArrayList
-    for ($e = 0; $e -lt $E; $e++) {
-        $v = [long]$d.Matrix[$off + $e]
+    for ($ei = 0; $ei -lt $E; $ei++) {
+        $v = [long]$d.Matrix[$off + $ei]
         if ($v -le 0) { continue }
         if ($top.Count -ge $count -and $v -le [long]$top[$top.Count - 1].V) { continue }
         $at = $top.Count
         for ($i = 0; $i -lt $top.Count; $i++) {
             if ($v -gt [long]$top[$i].V) { $at = $i; break }
         }
-        [void]$top.Insert($at, @{ E = $e; V = $v })
+        [void]$top.Insert($at, @{ E = $ei; V = $v })
         if ($top.Count -gt $count) { $top.RemoveAt($top.Count - 1) }
     }
     return @($top)
@@ -337,7 +330,7 @@ function Get-HeatView($d, $lay, [string]$title, [string]$fam, [switch]$Offline) 
     $maxRow = Heat-MaxRow $d
 
     $body = New-Object System.Collections.ArrayList
-    $head = Section "HEAT MAP" "$title"
+    $head = (" " * $script:Gutter) + (C $script:Text (Trunc-End "$title" ([Math]::Max(10, $lay.Inner - 40))))
     $head += "   " + (Mute ("$L layers x $E experts"))
     $head += "   " + (Mute ((Heat-Num $d.Total) + " uses"))
     [void]$body.Add($head)
@@ -357,14 +350,14 @@ function Get-HeatView($d, $lay, [string]$title, [string]$fam, [switch]$Offline) 
         [void]$left.Add((Section "LAYERS" $(if ($label) { $label.Trim() } else { "w/s chooses" })))
         $barW = [Math]::Max(8, $lw - 16)
         $last = [Math]::Min($L, $first + $room)
-        for ($l = $first; $l -lt $last; $l++) {
-            [void]$left.Add((Heat-LayerRow $d $l ($l -eq $curL) $barW $maxRow))
+        for ($li = $first; $li -lt $last; $li++) {
+            [void]$left.Add((Heat-LayerRow $d $li ($li -eq $curL) $barW $maxRow))
         }
 
         # The selected layer, its top experts, and the selected expert.
         $used = 0
         $off = $curL * $E
-        for ($e = 0; $e -lt $E; $e++) { if ($d.Matrix[$off + $e] -gt 0) { $used++ } }
+        for ($ei = 0; $ei -lt $E; $ei++) { if ($d.Matrix[$off + $ei] -gt 0) { $used++ } }
         [void]$right.Add((Section ("LAYER " + $curL) ("expert " + $curE)))
         [void]$right.Add((Field "uses" (C $script:Text (Heat-Num $d.RowSum[$curL]))))
         [void]$right.Add((Field "experts" ((C $script:Text "$used") + (Mute (" of $E used")))))
@@ -393,11 +386,11 @@ function Get-HeatView($d, $lay, [string]$title, [string]$fam, [switch]$Offline) 
         $rPad = " " * $rw
         $rows = [Math]::Max($left.Count, $right.Count)
         for ($i = 0; $i -lt $rows; $i++) {
-            $l = $lPad
-            if ($i -lt $left.Count) { $l = Fit $left[$i] $lw }
+            $rowText = $lPad
+            if ($i -lt $left.Count) { $rowText = Fit $left[$i] $lw }
             $r = $rPad
             if ($i -lt $right.Count) { $r = Fit $right[$i] $rw }
-            [void]$body.Add($l + " " + $r)
+            [void]$body.Add($rowText + " " + $r)
         }
     } else {
         # One column: the layer list, then one line of detail. The expert is
@@ -408,8 +401,8 @@ function Get-HeatView($d, $lay, [string]$title, [string]$fam, [switch]$Offline) 
         [void]$body.Add((Section "LAYERS" $(if ($label) { $label.Trim() } else { "w/s chooses" })))
         $barW = [Math]::Max(6, $lay.Inner - 18)
         $last = [Math]::Min($L, $first + $room)
-        for ($l = $first; $l -lt $last; $l++) {
-            [void]$body.Add((Heat-LayerRow $d $l ($l -eq $curL) $barW $maxRow))
+        for ($li = $first; $li -lt $last; $li++) {
+            [void]$body.Add((Heat-LayerRow $d $li ($li -eq $curL) $barW $maxRow))
         }
         $off = $curL * $E
         $ev = [long]$d.Matrix[$off + $curE]

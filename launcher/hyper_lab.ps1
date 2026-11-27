@@ -461,6 +461,7 @@ try { $Host.UI.RawUI.WindowTitle = "HyperStrata Lab" } catch { }
 # ---------------------------------------------------------------------------
 . (Join-Path $LabCode "theme.ps1")
 . (Join-Path $LabCode "flags.ps1")
+. (Join-Path $LabCode "archs.ps1")
 . (Join-Path $LabCode "gguf.ps1")
 . (Join-Path $LabCode "state.ps1")
 . (Join-Path $LabCode "keys.ps1")
@@ -552,7 +553,8 @@ if ($SelfTest) {
     Show-SelfTest
     $regOk = Show-FlagRegistryCheck
     $keyOk = Show-KeyCheck
-    exit $(if ($regOk -and $keyOk) { 0 } else { 1 })
+    $archOk = Show-ArchCheck
+    exit $(if ($regOk -and $keyOk -and $archOk) { 0 } else { 1 })
 }
 
 if ($KeyTest) {

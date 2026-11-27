@@ -1,0 +1,349 @@
+# HyperStrata lab - the model catalog: models.json, merge, save and repair.
+
+
+# A model list is either a bare array or {"models":[...]}.
+function ConvertFrom-CatalogJson($j) {
+    if ($null -eq $j) { return @() }
+    if ($j -is [System.Array]) { return @($j) }
+    $names = @($j.PSObject.Properties.Name)
+    if ($names -contains "models") { return @($j.models) }
+    return @($j)
+}
+
+
+function Read-JsonArray($path) {    if (-not (Test-Path $path)) { return @() }
+    try {
+        $raw = Get-Content $path -Raw
+        if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
+        $j = $raw | ConvertFrom-Json
+        if ($null -eq $j) { return @() }
+        if ($j.PSObject.Properties.Name -contains "models") { return @($j.models) }
+        return @($j)
+    } catch {
+        return @()
+    }
+}
+
+
+function Merge-Catalog($defaults, $user) {
+    $byId = @{}
+    foreach ($m in $defaults) { $byId[$m.id] = $m }
+    foreach ($u in $user) {
+        if ($byId.ContainsKey($u.id)) {
+            $base = $byId[$u.id]
+            foreach ($p in $u.PSObject.Properties) { $base | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value -Force }
+            $byId[$u.id] = $base
+        } else {
+            $byId[$u.id] = $u
+        }
+    }
+    $order = @()
+    foreach ($m in $defaults) { if ($byId.ContainsKey($m.id)) { $order += $byId[$m.id]; [void]$byId.Remove($m.id) } }
+    foreach ($k in $byId.Keys) { $order += $byId[$k] }
+    return [ordered]@{ models = $order }
+}
+
+
+# A recovery or repair is said twice: one toast when it happens, and one
+# lasting line on the Models page. A Write-Host here vanished behind the first
+# frame, so the user was never told what the lab had changed.
+function Add-RepairNote([string]$text) {
+    if (-not $text) { return }
+    $line = "$text".Replace("`r", " ").Replace("`n", " ").Trim()
+    $line = [regex]::Replace($line, "\s+", " ")
+    if (-not $line) { return }
+    if ($null -eq $script:RepairNotes) { $script:RepairNotes = @() }
+    if ($script:RepairNotes -notcontains $line) {
+        $script:RepairNotes = @($script:RepairNotes) + $line
+        if ($script:RepairNotes.Count -gt 6) { $script:RepairNotes = @($script:RepairNotes | Select-Object -Last 6) }
+    }
+    Toast $line
+}
+
+
+function Get-Catalog {
+    # The shipped rows are presets, never models. A fresh lab starts with an
+    # empty list: nothing appears until a file exists for it.
+    $script:CatalogLoadFailed = $false
+    if (-not (Test-Path $UserCatalog)) {
+        Write-TextFileAtomic $UserCatalog '{"models":[]}'
+        $script:FirstRun = $true
+        return [ordered]@{ models = @() }
+    }
+    $state = Read-JsonFileState $UserCatalog
+    $models = @()
+    if ($state.Ok) {
+        $models = @(ConvertFrom-CatalogJson $state.Json)
+    } else {
+        # Never load a damaged list as empty and then save over it. Keep the
+        # damaged file aside, open the last good copy, and say so once.
+        $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+        $bad = "$UserCatalog.bad-$stamp"
+        try {
+            Move-Item -LiteralPath $UserCatalog -Destination $bad -Force -ErrorAction Stop
+            $note = "the model list was damaged (" + $state.Reason + "); the lab opened the last good copy. The damaged file is kept as " + (Split-Path -Leaf $bad)
+        } catch {
+            $script:CatalogLoadFailed = $true
+            $note = "the model list was damaged (" + $state.Reason + ") and could not be moved aside; the lab will not overwrite it"
+        }
+        Add-RepairNote $note
+        $bak = Read-JsonFileState ($UserCatalog + ".bak")
+        if ($bak.Ok) { $models = @(ConvertFrom-CatalogJson $bak.Json) }
+        else { $models = @() }
+    }
+    # A preset id with no file is a leftover seed from an older build. Drop it,
+    # but keep a row the user made in the editor, which has its own id, and keep
+    # every row with a file even when that drive is offline right now.
+    $preset = @{}
+    foreach ($t in @(Read-JsonArray $CatalogDefaults)) {
+        if ($t.id) { $preset["$($t.id)".ToLowerInvariant()] = $true }
+    }
+    $keep = @($models | Where-Object { $_.gguf -or -not $preset.ContainsKey("$($_.id)".ToLowerInvariant()) })
+    if ($keep.Count -ne $models.Count) {
+        try {
+            Write-TextFileAtomic $UserCatalog ([ordered]@{ models = @($keep) } | ConvertTo-Json -Depth 10)
+        } catch {
+            Add-RepairNote ("the model list could not be saved: " + $_.Exception.Message)
+        }
+    }
+    return [ordered]@{ models = @($keep) }
+}
+
+
+function Save-Catalog($cat) {
+    # args is the launcher's whole configuration. It is written as it stands;
+    # the legacy fields are derived display values and never overwrite it. Only
+    # the two conflicting pairs and the MTP window are normalized, so the file
+    # the engine is sent and the file on disk agree.
+    if ($script:CatalogLoadFailed) { throw "the model list could not be read; the lab will not overwrite it" }
+    foreach ($m in @($cat.models)) {
+        $map = Convert-ArgsToMap $m
+        if ($null -eq $map -or $map.Count -eq 0) { [void](Initialize-ModelArgs $m) }
+        [void](Normalize-ModelArgs $m)
+        Sync-ArgsToModelFields $m
+    }
+    $json = [ordered]@{ models = @($cat.models) } | ConvertTo-Json -Depth 10
+    Write-TextFileAtomic $UserCatalog $json
+}
+
+
+# A launcher id is derived from the file's FULL path, lowercased, so two files
+# with the same leaf name in different folders never share an id. A repeat of
+# the same derived id gets a numeric suffix. The hash is stable across runs and
+# reloads; the caller seeds $script:ModelIdReserved with the ids already taken.
+function Get-UniqueModelId($base, $gguf) {
+    $a = "$base"
+    if (-not $a) { $a = "model" }
+    $p = "$gguf"
+    $h = ""
+    try {
+        $sha = [Security.Cryptography.SHA1]::Create()
+        $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($p.ToLowerInvariant()))
+        $h = (($bytes[0..3] | ForEach-Object { $_.ToString("x2") }) -join "")
+    } catch {
+        $h = ([Math]::Abs(($p.ToLowerInvariant()).GetHashCode())).ToString("x8")
+    }
+    $id = $a + "-" + $h
+    $taken = $script:ModelIdReserved
+    if ($null -eq $taken) {
+        $taken = @{}
+        if ($script:Cat) {
+            foreach ($r in @($script:Cat.models)) { if ("$($r.id)") { $taken["$($r.id)".ToLowerInvariant()] = $true } }
+        }
+    }
+    $try = $id
+    $n = 2
+    while ($taken.ContainsKey($try.ToLowerInvariant())) {
+        $try = $id + "-" + $n
+        $n++
+    }
+    return $try
+}
+
+
+# One row per file the engine can actually run, using the arch from that file's
+# own header. Presets are templates, never rows: nothing is listed until a file
+# exists for it.
+function Sync-CatalogFromFiles($files) {
+    if (-not $script:Cat) { Reload-Catalog }
+    $tpl = @(Read-JsonArray $CatalogDefaults)
+    $byArch = @{}
+    foreach ($t in $tpl) {
+        $a = "$($t.arch)"
+        if ($a -and -not $byArch.ContainsKey($a)) { $byArch[$a] = $t }
+    }
+    # Keep every row the user configured, even when its file is offline right
+    # now: the Models page already shows it as not ready. Drop only a row the
+    # user never configured (no file and a preset id) and an arch this engine
+    # cannot run. The secondary loop file is not an arch the scan offers.
+    $models = @($script:Cat.models | Where-Object {
+        $rw = $_
+        $hasFile = -not [string]::IsNullOrWhiteSpace("$($rw.gguf)")
+        $presetId = $false
+        $tplId = "$($rw.id)"
+        foreach ($t in $tpl) { if ($tplId -and "$($t.id)" -eq $tplId) { $presetId = $true; break } }
+        $archOk = (-not "$($rw.arch)") -or (Test-ScanArch "$($rw.arch)")
+        ($hasFile -or -not $presetId) -and $archOk
+    })
+    $have = @{}
+    $script:ModelIdReserved = @{}
+    foreach ($m in $models) {
+        if ($m.gguf) { $have["$($m.gguf)".ToLowerInvariant()] = $true }
+        if ("$($m.id)") { $script:ModelIdReserved["$($m.id)".ToLowerInvariant()] = $true }
+    }
+    foreach ($f in @($files)) {
+        $a = "$($f.Arch)"
+        if (-not (Test-ScanArch $a)) { continue }
+        $tplm = $null
+        if ($byArch.ContainsKey($a)) { $tplm = $byArch[$a] }
+        else {
+            $famWanted = Get-ArchFamily $a
+            if (-not $famWanted) { $famWanted = "$((@(Get-ArchTable))[0].Family)" }
+            $tplm = @($tpl | Where-Object { $_.family -eq $famWanted })[0]
+            if (-not $tplm) { $tplm = $tpl[0] }
+        }
+        if (-not $tplm) { continue }
+        $key = "$($f.Path)".ToLowerInvariant()
+        if ($have.ContainsKey($key)) { continue }
+        $m = $tplm.PSObject.Copy()
+        $leaf = [IO.Path]::GetFileNameWithoutExtension($f.Name)
+        $m.id = Get-UniqueModelId $a "$($f.Path)"
+        $script:ModelIdReserved["$($m.id)".ToLowerInvariant()] = $true
+        $m.name = $leaf
+        $m.title = $leaf
+        $m.family = Get-ArchFamily $a
+        if (-not "$($m.family)") { $m.family = "$((@(Get-ArchTable))[0].Family)" }
+        $m.arch = $a
+        $dp = Get-DefaultPreset "$($m.family)"
+        if ($dp) { Apply-Preset $m $dp }
+        $m.gguf = $f.Path
+        $m.mmproj = ""
+        $m.vision = $false
+        $m | Add-Member -NotePropertyName variant -NotePropertyValue "text" -Force
+        # A discovered file becomes a complete text launcher: args built from
+        # the arch template, the preset fields laid over it, and any legacy
+        # extra folded in, so the row is runnable without a second pass.
+        if (-not (Initialize-ModelArgs $m)) { Sync-ModelFieldsToArgs $m }
+        $models += $m
+        # A vision-capable file gets both variants here as well. The setup
+        # screen also calls New-AutoLaunchers; this keeps a plain rescan honest.
+        if ($f.Mmproj -and (Test-ArchVision $a)) {
+            $v = $m.PSObject.Copy()
+            $v | Add-Member -NotePropertyName id -NotePropertyValue ("$($m.id)" + "-vision") -Force
+            $v | Add-Member -NotePropertyName title -NotePropertyValue ("$($m.title)" + " pictures") -Force
+            $v | Add-Member -NotePropertyName name -NotePropertyValue ("$($m.name)" + " pictures") -Force
+            $v | Add-Member -NotePropertyName mmproj -NotePropertyValue "$($f.Mmproj)" -Force
+            $v | Add-Member -NotePropertyName vision -NotePropertyValue $true -Force
+            $v | Add-Member -NotePropertyName variant -NotePropertyValue "vision" -Force
+            $vm = Convert-ArgsToMap $m
+            if ($null -ne $vm) {
+                $vc = [ordered]@{}
+                foreach ($k in $vm.Keys) { $vc[$k] = $vm[$k] }
+                Set-ModelArgs $v $vc
+            }
+            $script:ModelIdReserved["$($v.id)".ToLowerInvariant()] = $true
+            $models += $v
+        }
+        $have[$key] = $true
+    }
+    $script:ModelIdReserved = $null
+    return @($models)
+}
+
+
+function Reload-Catalog {
+    $cat = Get-Catalog
+    # One row per launcher id. Two launchers (text and pictures) share a GGUF on
+    # purpose, so the id, not the file path, decides whether a row is a
+    # duplicate. The header, not the stored string, says which architecture it
+    # is: an older scan could leave a refused loop row on the official file.
+    $seen = @{}
+    $warned = @{}
+    $keep = @()
+    $changed = $false
+    $script:ModelIdReserved = @{}
+    foreach ($m in @($cat.models)) {
+        if ("$($m.id)") { $script:ModelIdReserved["$($m.id)".ToLowerInvariant()] = $true }
+    }
+    foreach ($m in @($cat.models)) {
+        $g = "$($m.gguf)"
+        $gl = $g.ToLowerInvariant()
+        $h = ""
+        if ($g -and (Test-Path -LiteralPath $g)) {
+            try { $h = "$((Read-GgufMeta $g).Arch)" } catch { $h = "" }
+        }
+        # Only a file whose own header names a refused arch is dropped. A path
+        # that merely contains a folder named "Mainline" is a normal model.
+        $drop = $false
+        $why = ""
+        if (Test-ArchRefused $h) {
+            $drop = $true
+            $why = "the file's header says " + $h + " (" + (Get-ArchRefusedNote $h) + "), which this engine does not run"
+        } elseif (-not $h -and (Test-ArchRefused "$($m.arch)")) {
+            $drop = $true
+            $why = "the file is not a readable GGUF and the launcher says " + "$($m.arch)" + " (" + (Get-ArchRefusedNote "$($m.arch)") + "), which this engine does not run"
+        }
+        if ($drop) {
+            $changed = $true
+            Add-RepairNote ((Split-Path -Leaf $g) + ": " + $why + "; the row was removed")
+            continue
+        }
+        # Duplicates are never deleted silently. Same id and same file keeps one
+        # row; a different file under the same id gets a fresh unique id.
+        $idk = "$($m.id)".ToLowerInvariant()
+        if (-not $idk -and $g) {
+            $m.id = Get-UniqueModelId "$($m.arch)" $g
+            $script:ModelIdReserved["$($m.id)".ToLowerInvariant()] = $true
+            $idk = "$($m.id)".ToLowerInvariant()
+            $changed = $true
+        }
+        if ($idk -and $seen.ContainsKey($idk)) {
+            if ("$($seen[$idk])" -eq $gl) {
+                if (-not $warned.ContainsKey($idk)) {
+                    $warned[$idk] = $true
+                    Add-RepairNote ("two launchers have the same id " + "$($m.id)" + "; the lab kept one. Remove the other on the Models page.")
+                }
+                $changed = $true
+                continue
+            }
+            $old = "$($m.id)"
+            $m.id = Get-UniqueModelId "$($m.arch)" $g
+            $script:ModelIdReserved["$($m.id)".ToLowerInvariant()] = $true
+            $idk = "$($m.id)".ToLowerInvariant()
+            $changed = $true
+            Add-RepairNote ("two launchers had the same id " + $old + " but different files; the second was renamed " + "$($m.id)" + ". Both were kept.")
+        }
+        if ($idk) { $seen[$idk] = $gl }
+        if ($h -and "$($m.arch)" -ne $h) { $m.arch = $h; $changed = $true }
+        if ($h) {
+            $fam = Get-FamilyForArch $h
+            if ($fam -and "$($m.family)" -ne $fam) { $m.family = $fam; $changed = $true }
+        }
+        # An old row with no args becomes a complete launcher here, once, and
+        # the file is saved once at the end. A row with no runnable arch keeps
+        # no args and is reported not ready by Get-ModelProblem.
+        $map = Convert-ArgsToMap $m
+        if ($null -eq $map -or $map.Count -eq 0) {
+            if (Initialize-ModelArgs $m) { $changed = $true }
+            $map = Convert-ArgsToMap $m
+        }
+        # A saved KV that the engine refuses must not fail at load. Inkling 2 is
+        # q4_0 only: the engine rejects q8_0 and fp16 for this family.
+        $kvs = @(Get-KvFormats $m)
+        $kv = ""
+        if ($null -ne $map -and $map.Contains("--kv")) { $kv = "$($map["--kv"])" }
+        if (-not $kv) { $kv = "$($m.kv)" }
+        if ($kv -and ($kvs -notcontains $kv)) {
+            if ($null -ne $map) { $map["--kv"] = $kvs[0]; Set-ModelArgs $m $map }
+            $m.kv = $kvs[0]
+            $changed = $true
+            Add-RepairNote ($m.title + ": kv " + $kv + " is not supported for " + "$($m.arch)" + "; set to " + $kvs[0])
+        }
+        if (Normalize-ModelArgs $m) { $changed = $true }
+        $keep += $m
+    }
+    $script:ModelIdReserved = $null
+    if ($changed) { $cat.models = @($keep); Save-Catalog $cat }
+    $script:Cat = $cat
+    $script:ReadyAt = [datetime]::MinValue
+}

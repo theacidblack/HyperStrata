@@ -1,0 +1,443 @@
+# HyperStrata lab - server processes, ports, readiness and stop work.
+
+
+function Get-RunningLauncher {
+    $si = Get-ServerInfoCached
+    if (-not $si -or -not $si.Running) { return $null }
+    if ($si.Id) {
+        foreach ($m in @($script:Cat.models)) { if ("$($m.id)" -eq "$($si.Id)") { return $m } }
+    }
+    foreach ($m in @($script:Cat.models)) {
+        if ("$($m.title)" -eq "$($si.Model)") { return $m }
+    }
+    return $null
+}
+
+
+function Get-PortState($port) {
+    try {
+        $c = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($c) { return [int]$c.OwningProcess }
+    } catch { }
+    return $null
+}
+
+
+function Get-ServerProcs {
+    # Only a python-family interpreter runs the server. py.exe is the Windows
+    # launcher, and pythonw.exe runs without a console window. Filtering in WMI
+    # beats scanning every process.
+    $filter = "Name='python.exe' OR Name='pythonw.exe' OR Name='python3.exe' OR Name='py.exe'"
+    return @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine -match 'serve[\\/]server\.py' })
+}
+
+
+function Test-ServerPort($p, $port) {
+    # A run with no port recorded is stopped wherever it listens.
+    if (-not $port) { return $true }
+    return ("$($p.CommandLine)" -match ("--port\s+" + [regex]::Escape("$port") + "(\s|$)"))
+}
+
+
+function Get-RunningServerPids($port) {
+    # A live server is a process on this port or a listener on it. One that the
+    # process scan cannot name still keeps the card busy, so both are counted.
+    $ids = @()
+    foreach ($p in @(Get-ServerProcs)) {
+        if (Test-ServerPort $p $port) { $ids += [int]$p.ProcessId }
+    }
+    if ($port) {
+        $l = Get-PortState $port
+        if ($l) { $ids += [int]$l }
+    }
+    return @($ids | Sort-Object -Unique)
+}
+
+
+function Get-ServersOnPort($port) {
+    return @(Get-ServerProcs | Where-Object { Test-ServerPort $_ $port })
+}
+
+
+function Get-PortHolder($port) {
+    # Who owns the port, and whether it is the lab's server. The lab may stop
+    # only a process whose command line runs serve\server.py.
+    $lpid = Get-PortState $port
+    if (-not $lpid) { return $null }
+    $name = ""
+    $cmd = ""
+    try {
+        $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + [int]$lpid) -ErrorAction SilentlyContinue
+        if ($p) { $name = "$($p.Name)"; $cmd = "$($p.CommandLine)" }
+    } catch { }
+    if (-not $name) { $name = "another program" }
+    return @{ Pid = [int]$lpid; Name = $name; CommandLine = $cmd; IsServer = ($cmd -match 'serve[\\/]server\.py') }
+}
+
+
+function Get-ForeignRefusal($port, $holder) {
+    # One sentence: what holds the port, and that the lab leaves it alone.
+    $name = "another program"
+    $hp = 0
+    if ($holder) {
+        if ($holder.Name) { $name = "$($holder.Name)" }
+        $hp = [int]$holder.Pid
+    }
+    return ("port " + $port + " is held by " + $name + " (pid " + $hp + "); the lab will not stop it")
+}
+
+
+function Test-ServerPidAlive($procId) {
+    $p = $null
+    try { $p = Get-Process -Id ([int]$procId) -ErrorAction SilentlyContinue } catch { }
+    return [bool]($p -and -not $p.HasExited)
+}
+
+
+function Test-PortListening($port) {
+    # A listener check without the CIM query: about 8 ms against about 50 ms
+    # for Get-NetTCPConnection once its module is warm, and about 900 ms on the
+    # first call in a process. The loop polls with this; the pid lookup stays
+    # on the paths that need a name.
+    if (-not $port) { return $false }
+    try {
+        foreach ($ep in [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) {
+            if ([int]$ep.Port -eq [int]$port) { return $true }
+        }
+    } catch { }
+    return $false
+}
+
+
+# The stop work, run in a background runspace so the key handler returns at
+# once. It is self-contained: a runspace has no lab functions. It checks the
+# holder first and kills nothing when the port belongs to another program.
+$script:StopWork = {
+    param($Port, $TreeId)
+    $out = @{ Ok = $false; Refused = $false; Message = ""; Killed = 0; Remaining = 1; Pids = @(); Port = $Port; Listener = $true }
+    $holderPid = 0
+    try {
+        $c = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($c) { $holderPid = [int]$c.OwningProcess }
+    } catch { }
+    if ($holderPid -gt 0) {
+        $name = ""
+        $cmd = ""
+        try {
+            $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $holderPid) -ErrorAction SilentlyContinue
+            if ($p) { $name = "$($p.Name)"; $cmd = "$($p.CommandLine)" }
+        } catch { }
+        if (-not $name) { $name = "another program" }
+        if ($cmd -notmatch 'serve[\\/]server\.py') {
+            $out.Refused = $true
+            $out.Message = "port " + $Port + " is held by " + $name + " (pid " + $holderPid + "); the lab will not stop it"
+            return $out
+        }
+    }
+    $killed = 0
+    $used = @()
+    $serverPids = @()
+    try {
+        $filter = "Name='python.exe' OR Name='pythonw.exe' OR Name='python3.exe' OR Name='py.exe'"
+        $serverPids = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and $_.CommandLine -match 'serve[\\/]server\.py' -and
+                (-not $Port -or ("$($_.CommandLine)" -match ("--port\s+" + [regex]::Escape("$Port") + "(\s|$)"))) } |
+            ForEach-Object { [int]$_.ProcessId })
+    } catch { }
+    if ($Port -and $serverPids.Count -gt 0) {
+        try {
+            [void](Invoke-RestMethod -Uri ("http://127.0.0.1:" + $Port + "/unload?wait=1") -Method Post `
+                -ContentType "application/json" -Body "{}" -TimeoutSec 5 -ErrorAction Stop)
+        } catch { }
+    }
+    $own = $false
+    if ($TreeId -gt 0) {
+        try {
+            $alive = Get-Process -Id $TreeId -ErrorAction SilentlyContinue
+            if ($alive -and $alive.ProcessName -eq "cmd") {
+                $q = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $TreeId) -ErrorAction SilentlyContinue
+                if ($q -and "$($q.CommandLine)" -match 'hyper-lab-[0-9]+-[0-9]+\.run\.bat') { $own = $true }
+            }
+        } catch { }
+    }
+    if ($own) {
+        $used += $TreeId
+        try { & taskkill /PID $TreeId /T /F 2>$null | Out-Null } catch { }
+        if ($LASTEXITCODE -eq 0) { $killed++ }
+    }
+    foreach ($procId in @($serverPids)) {
+        if ($used -contains $procId) { continue }
+        $used += $procId
+        try { & taskkill /PID $procId /T /F 2>$null | Out-Null } catch { }
+        if ($LASTEXITCODE -eq 0) { $killed++ }
+    }
+    $pending = @()
+    $deadline = (Get-Date).AddSeconds(5)
+    while ($true) {
+        $left = @()
+        if ($Port) {
+            try {
+                $c = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($c) { $left = @([int]$c.OwningProcess) }
+            } catch { }
+        }
+        $aliveKilled = @($used | Where-Object {
+            $q = Get-Process -Id $_ -ErrorAction SilentlyContinue
+            [bool]($q -and -not $q.HasExited)
+        })
+        $pending = @(@($left) + @($aliveKilled) | Sort-Object -Unique)
+        if ($pending.Count -eq 0) { break }
+        if ((Get-Date) -ge $deadline) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    $listener = $false
+    if ($Port) {
+        try {
+            $c = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+            $listener = [bool]$c
+        } catch { }
+    }
+    $out.Ok = ($pending.Count -eq 0)
+    $out.Killed = $killed
+    $out.Remaining = $pending.Count
+    $out.Pids = @($pending)
+    $out.Listener = $listener
+    return $out
+}
+
+
+function Start-StopWork($port, $treeId) {
+    # A runspace is opened once at load (tasks.ps1) so this call is a queue and
+    # a BeginInvoke, not a process start.
+    $rs = $script:StopRunspace
+    if (-not $rs) {
+        try {
+            $rs = [runspacefactory]::CreateRunspace()
+            $rs.Open()
+            $script:StopRunspace = $rs
+        } catch { return $null }
+    }
+    try { if ($rs.RunspaceStateInfo.State -ne "Opened") { $rs.Open() } } catch { return $null }
+    try {
+        $ps = [powershell]::Create()
+        $ps.Runspace = $rs
+        [void]$ps.AddScript($script:StopWork.ToString()).AddArgument([int]$port).AddArgument([int]$treeId)
+        $h = $ps.BeginInvoke()
+        return @{ PS = $ps; Handle = $h; At = (Get-Date) }
+    } catch {
+        return $null
+    }
+}
+
+
+function Stop-Server($port, [string]$reason = "user") {
+    # The whole stop runs off the key path: the holder check, /unload, the tree
+    # kill, the server kill and the bounded wait all live in Start-StopWork.
+    # This function only queues it and answers in a few milliseconds.
+    if ($script:StopPending) {
+        return [pscustomobject]@{
+            Ok = $false; Refused = $true; Pending = $true; Killed = 0; Remaining = 1
+            Pids = @(); Port = $port; Listener = $true
+            Message = "already stopping the server ..."
+        }
+    }
+    $treeId = 0
+    if ($script:RunProcId) { $treeId = [int]$script:RunProcId }
+    $work = Start-StopWork $port $treeId
+    if (-not $work) {
+        return [pscustomobject]@{
+            Ok = $false; Refused = $false; Pending = $false; Killed = 0; Remaining = 1
+            Pids = @(); Port = $port; Listener = $true
+            Message = "the stop could not start; press X to try again"
+        }
+    }
+    $script:StopPending = @{ Work = $work; Port = $port; Reason = $reason; At = (Get-Date); Result = $null }
+    return [pscustomobject]@{
+        Ok = $false; Refused = $true; Pending = $true; Killed = 0; Remaining = 1
+        Pids = @(); Port = $port; Listener = $true
+        Message = "stopping the server and unloading the model ..."
+    }
+}
+
+
+function Get-ServerInfo {
+    $procs = @(Get-ServerProcs)
+    if ($procs.Count -eq 0) { return @{ Running = $false; Port = $null; Model = $null; Id = ""; Start = ""; Loaded = $null } }
+    $port = 8080
+    $mm = [regex]::Match($procs[0].CommandLine, '--port\s+(\d+)')
+    if ($mm.Success) { $port = [int]$mm.Groups[1].Value }
+    # Which model is running comes from that server's own config, never from
+    # the port: every launcher uses 8080 in turn, so matching on the port named
+    # the first row in the list while another one was the one loaded.
+    $id = ""
+    $model = ""
+    $cfgPath = ""
+    $cm = [regex]::Match($procs[0].CommandLine, '--config\s+"([^"]+)"')
+    if (-not $cm.Success) { $cm = [regex]::Match($procs[0].CommandLine, '--config\s+(\S+)') }
+    if ($cm.Success) { $cfgPath = $cm.Groups[1].Value }
+    if ($cfgPath -and (Test-Path -LiteralPath $cfgPath)) {
+        try {
+            $c = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+            $id = "$($c.launcher_id)"
+            $model = "$($c.display_name)"
+            if (-not $id -or -not $model) {
+                $want = ""
+                $list = @($c.args)
+                for ($i = 0; $i -lt ($list.Count - 1); $i++) {
+                    if ("$($list[$i])" -eq "--model") { $want = "$($list[$i + 1])"; break }
+                }
+                foreach ($m in @($script:Cat.models)) {
+                    if ($want -and "$($m.gguf)".ToLowerInvariant() -eq $want.ToLowerInvariant()) {
+                        $id = "$($m.id)"; $model = "$($m.title)"; break
+                    }
+                }
+            }
+        } catch { }
+    }
+    if (-not $model) { $model = "server" }
+    # The run's own identity: a second run of the same launcher starts later, so
+    # its process start time (and the ring key that includes it) is new. Without
+    # this, old rates and old log lines survived into the next run.
+    $start = ""
+    try { if ($procs[0].CreationDate) { $start = ([datetime]$procs[0].CreationDate).ToUniversalTime().Ticks.ToString() } } catch { }
+    # Loaded is what /health says, not what the process scan says: a live
+    # server with a dead engine must not read as running. It starts unknown and
+    # Update-Live fills it within a tick.
+    return @{ Running = $true; Port = $port; Model = $model; Id = $id; Start = $start; Loaded = $null }
+}
+
+
+function Get-ServerInfoCached {
+    # A process scan is a CIM query, so it is cached. Start and stop reset it.
+    $age = ((Get-Date) - $script:ServerCache.At).TotalSeconds
+    if ($script:ServerCache.Info -and $age -lt 15) { return $script:ServerCache.Info }
+    $info = Get-ServerInfo
+    $script:ServerCache = @{ At = (Get-Date); Info = $info }
+    return $info
+}
+
+
+function Get-ReadyModels($cat) {
+    return @($cat.models | Where-Object {
+        (-not [string]::IsNullOrWhiteSpace($_.gguf)) -and (Test-Path $_.gguf)
+    })
+}
+
+
+function Get-ReadyMap {
+    $age = ((Get-Date) - $script:ReadyAt).TotalSeconds
+    if ($age -lt 5) { return $script:ReadyMap }
+    $map = @{}
+    if ($script:Cat) {
+        foreach ($m in @($script:Cat.models)) {
+            $ok = $false
+            if ($m.gguf -and (Test-Path "$($m.gguf)")) { $ok = $true }
+            $map["$($m.id)"] = $ok
+        }
+    }
+    $script:ReadyMap = $map
+    $script:ReadyAt = Get-Date
+    return $map
+}
+
+
+function Get-RunBlock([string]$path) {
+    # Whether this engine build runs the file, asked of the file's own header and
+    # the same table the engine dispatches on. A known arch is accepted here; the
+    # load-time checks decide the rest.
+    if (-not $path -or -not (Test-Path -LiteralPath $path)) { return "" }
+    $key = ""
+    try {
+        $fi = Get-Item -LiteralPath $path
+        $key = "$path|$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)"
+    } catch { return "" }
+    if ($script:RunBlockCache.ContainsKey($key)) { return $script:RunBlockCache[$key] }
+    $why = ""
+    $arch = ""
+    try { $arch = "$((Read-GgufMeta $path).Arch)" } catch { }
+    if ($arch -and -not (Test-KnownArch $arch)) {
+        $why = "the engine does not run '" + $arch + "' files"
+    }
+    $script:RunBlockCache[$key] = $why
+    return $why
+}
+
+
+function Get-ModelProblem($m) {
+    if (-not $m) { return "no launcher is selected" }
+    # The gate validates the args map the engine is sent, not the legacy fields.
+    $arch = "$(Get-RowField $m "arch")"
+    if (-not (Test-ScanArch $arch)) {
+        if ($arch) { return ("the launcher's arch '" + $arch + "' is not one this engine runs; use " + (Get-ArchScanText)) }
+        return ("the launcher has no arch; set it to " + (Get-ArchScanText))
+    }
+    $gguf = "$(Get-RowField $m "gguf")"
+    if ([string]::IsNullOrWhiteSpace($gguf)) { return "set the GGUF path first (Models tab)" }
+    if (-not (Test-Path -LiteralPath $gguf)) { return ("the model file does not exist: " + $gguf) }
+    $h = ""
+    try { $h = "$((Read-GgufMeta $gguf).Arch)" } catch { $h = "" }
+    if (-not $h) { return ("the model file is not a readable GGUF: " + $gguf) }
+    if (Test-ArchRefused $h) { return ("the model file's header says " + $h + " (" + (Get-ArchRefusedNote $h) + "), which this engine does not run") }
+    if (-not (Test-ScanArch $h)) { return ("the engine does not run '" + $h + "' files") }
+    $map = Convert-ArgsToMap $m
+    if ($null -eq $map -or $map.Count -eq 0) { return "the launcher has no engine args; open it in the editor and save once to build them" }
+    $get = {
+        param($name, $field)
+        $v = ""
+        if ($map.Contains($name)) { $v = "$($map[$name])" }
+        if ($v -eq "" -and $field) { $v = "$(Get-RowField $m $field)" }
+        return $v
+    }
+    # One of each conflicting pair only.
+    $batch = & $get "--batch" "batch"
+    $slots = & $get "--slots" ""
+    if ($batch -ne "" -and $slots -ne "") { return "the launcher sets both --batch and --slots; keep one" }
+    $tail = & $get "--tail-skip" "tail_skip"
+    $skip = & $get "--skip-weight" ""
+    if ($tail -ne "" -and $skip -ne "") { return "the launcher sets both --tail-skip and --skip-weight; keep one" }
+    # Numeric ranges.
+    $tk = & $get "--top-k" "top_k"
+    if ($tk -ne "") {
+        $n = 0
+        if (-not [int]::TryParse($tk, [ref]$n)) { return ("--top-k must be a whole number") }
+        if ($n -lt 1 -or $n -gt 64) { return ("--top-k must be 1..64") }
+    }
+    $tp = & $get "--top-p" "top_p"
+    if ($tp -ne "") {
+        $d = 0.0
+        if (-not [double]::TryParse($tp, [ref]$d)) { return ("--top-p must be a number") }
+        if ($d -le 0 -or $d -gt 1) { return ("--top-p must be above 0 and at most 1") }
+    }
+    $mp = & $get "--min-p" "min_p"
+    if ($mp -ne "") {
+        $d = 0.0
+        if (-not [double]::TryParse($mp, [ref]$d)) { return ("--min-p must be a number") }
+        if ($d -lt 0) { return ("--min-p must be 0 or more") }
+    }
+    $tmp = & $get "--temperature" "temp"
+    if ($tmp -ne "") {
+        $d = 0.0
+        if (-not [double]::TryParse($tmp, [ref]$d)) { return ("--temperature must be a number") }
+        if ($d -lt 0) { return ("--temperature must be 0 or more") }
+    }
+    # A blank kv is the standard q4_0. Anything else must be on this model's list.
+    $kvs = @(Get-KvFormats $m)
+    $kv = & $get "--kv" "kv"
+    if (-not $kv) { $kv = "q4_0" }
+    if ($kv -notin $kvs) { return ("--kv must be one of: " + ($kvs -join ", ")) }
+    $mtp = Test-MtpSetting $m
+    if ($mtp) { return $mtp }
+    if ($m.vision) {
+        if ([string]::IsNullOrWhiteSpace("$($m.mmproj)")) { return "vision is on, so the mmproj path is needed (--mmproj)" }
+        if (-not (Test-Path -LiteralPath $m.mmproj -PathType Leaf)) { return ("the mmproj file does not exist: " + $m.mmproj) }
+    }
+    $miss = @(Test-LauncherComplete $m)
+    if ($miss.Count -gt 0) {
+        $few = @($miss | Select-Object -First 5) -join ", "
+        return ("launcher is incomplete: " + $few)
+    }
+    $bad = @(Get-UnknownEngineArgs @(Get-ModelEngineArgs $m))
+    if ($bad.Count -gt 0) { return ("this engine does not take " + ($bad -join ", ")) }
+    return ""
+}

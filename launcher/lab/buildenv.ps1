@@ -1,0 +1,883 @@
+# HyperStrata lab - PC specs, CPU topology, lab settings and the build plan.
+
+
+function Get-Specs {
+    $gpu = $null; $cc = $null; $vendor = "none"
+    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+        $line = (& nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>$null | Select-Object -First 1)
+        if ($line -and ($line -notmatch "not supported")) {
+            $gpu = ($line -split ",")[0].Trim(); $cc = ($line -split ",")[1].Trim(); $vendor = "nvidia"
+        }
+        if (-not $gpu) {
+            $gpu = (& nvidia-smi --query-gpu=name --format=csv,noheader 2>$null | Select-Object -First 1)
+            if ($gpu) { $gpu = $gpu.Trim(); $vendor = "nvidia" }
+        }
+    }
+    if (-not $gpu) {
+        $vc = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -notmatch 'Basic|Remote|Microsoft' } | Select-Object -First 1
+        if ($vc) {
+            $gpu = $vc.Name
+            if ($gpu -match 'AMD|Radeon') { $vendor = "amd" }
+            elseif ($gpu -match 'Intel|Arc') { $vendor = "intel" }
+            else { $vendor = "other" }
+        }
+    }
+    if (-not $cc -and $gpu -and $vendor -eq "nvidia") {
+        # The card name is the fallback only when the driver does not report a
+        # compute capability. Pascal (GTX 10, P100/P40) is 6.1 or 6.0 and is
+        # listed first so it never falls into a Turing match.
+        if ($gpu -match "GTX\s*10[0-9]{2}|P100|P40|Titan\s*X|Quadro\s*P") { $cc = "6.1" }
+        elseif ($gpu -match "RTX\s*50|B[0-9]{3}") { $cc = "12.0" }
+        elseif ($gpu -match "RTX\s*40|L4[0-9]|A[0-9]{2}") { $cc = "8.9" }
+        elseif ($gpu -match "RTX\s*30|A[0-9]{1,2}") { $cc = "8.6" }
+        elseif ($gpu -match "RTX\s*20|GTX\s*16|T[0-9]{3}") { $cc = "7.5" }
+    }
+    $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+    $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 0)
+    $arch = ""
+    switch ($cc) {
+        "6.0" { $arch = "60" } "6.1" { $arch = "61" } "7.0" { $arch = "70" } "7.2" { $arch = "72" }
+        "7.5" { $arch = "75" } "8.0" { $arch = "80" } "8.6" { $arch = "86" }
+        "8.9" { $arch = "89" } "9.0" { $arch = "90" } "12.0" { $arch = "120" }
+    }
+    $recThreads = [math]::Max(1, [math]::Floor($cpu.NumberOfCores * 0.75))
+    $archReal = $arch
+    if ($arch) { $archReal = "$arch-real" }
+    return [ordered]@{
+        GPU = $gpu; CC = $cc; Arch = $arch; ArchReal = $archReal; Vendor = $vendor
+        CPU = $cpu.Name.Trim(); Cores = $cpu.NumberOfCores; Threads = $cpu.NumberOfLogicalProcessors
+        RAM = $ram; RecThreads = $recThreads
+    }
+}
+
+
+function Get-SpecsCached {
+    if (-not $script:Specs) { $script:Specs = Get-Specs }
+    return $script:Specs
+}
+
+
+function Get-BuildConfig($specs) {
+    # A file from the old lab holds arch, jobs, dir and vision only. A key this
+    # file does not hold takes its default, so an old file builds as it did.
+    if (Test-Path $BuildCfg) {
+        try {
+            $c = Get-Content $BuildCfg -Raw | ConvertFrom-Json
+            $b = [ordered]@{
+                Arch = "$($c.arch)"; Jobs = "$($c.jobs)"; Dir = "$($c.dir)"; Vision = "$($c.vision)"
+                Cuda = "$($c.cuda)"; Generator = "$($c.generator)"; Sm60 = "$($c.sm60)"; Extra = "$($c.extra)"
+            }
+            if (-not $b.Arch) { $b.Arch = $specs.ArchReal; if (-not $b.Arch) { $b.Arch = $specs.Arch } }
+            if (-not $b.Jobs) { $b.Jobs = "$([math]::Max(2, $specs.Cores - 1))" }
+            if (-not $b.Dir) { $b.Dir = "build-hyper" }
+            if (-not $b.Vision) { $b.Vision = "1" }
+            if (-not $b.Cuda) { $b.Cuda = "auto" }
+            if (-not $b.Generator) { $b.Generator = "auto" }
+            if (-not $b.Sm60) { $b.Sm60 = "auto" }
+            return $b
+        } catch { }
+    }
+    $jobs = [math]::Max(2, $specs.Cores - 1)
+    $arch = $specs.ArchReal
+    if (-not $arch) { $arch = $specs.Arch }
+    return [ordered]@{ Arch = $arch; Jobs = "$jobs"; Dir = "build-hyper"; Vision = "1"
+                       Cuda = "auto"; Generator = "auto"; Sm60 = "auto"; Extra = "" }
+}
+
+
+function Get-TunedBuild($specs) {
+    $arch = $specs.ArchReal
+    if (-not $arch) { $arch = $specs.Arch }
+    $jobs = [math]::Max(2, $specs.Cores - 1)
+    # Toolkit, generator and the Pascal/Volta switch go back to auto: the plan
+    # then picks what this card needs, so an old saved choice cannot break a
+    # tuned build.
+    return @{ Arch = $arch; Jobs = "$jobs"; Cuda = "auto"; Generator = "auto"; Sm60 = "auto" }
+}
+
+
+function Save-BuildConfig($b) {
+    # A single "-" clears the free-text field; it is stored as empty.
+    $extra = "$($b.Extra)"
+    if ($extra.Trim() -eq "-") { $extra = "" }
+    $json = @{ arch = $b.Arch; jobs = $b.Jobs; dir = $b.Dir; vision = $b.Vision
+       cuda = $b.Cuda; generator = $b.Generator; sm60 = $b.Sm60; extra = $extra } | ConvertTo-Json
+    Write-TextFileAtomic $BuildCfg $json
+}
+
+
+function Get-BuildCached {
+    if (-not $script:Build) { $script:Build = Get-BuildConfig (Get-SpecsCached) }
+    return $script:Build
+}
+
+
+# Real topology, never an assumed layout. GetLogicalProcessorInformation returns
+# one entry per physical core and its ProcessorMask says which logical
+# processors belong to it. On this 8c/16t box core 0 owns logical 0 and 1, core
+# 1 owns 2 and 3, and core 2 owns 4 and 5: siblings are adjacent.
+if (-not ("LabCpuTopo" -as [type])) {
+    $labCpuSrc = @'
+using System;
+using System.Runtime.InteropServices;
+public static class LabCpuTopo {
+    [StructLayout(LayoutKind.Sequential)]
+    struct SLPI {
+        public UIntPtr ProcessorMask;
+        public int Relationship;
+        public ulong Reserved1;
+        public ulong Reserved2;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetLogicalProcessorInformation(IntPtr Buffer, ref uint ReturnLength);
+    [DllImport("kernel32.dll")]
+    static extern ushort GetActiveProcessorGroupCount();
+    [DllImport("kernel32.dll")]
+    static extern uint GetActiveProcessorCount(ushort GroupNumber);
+    public static int GroupCount() { return (int)GetActiveProcessorGroupCount(); }
+    public static int TotalLogical() { return (int)GetActiveProcessorCount((ushort)0xFFFF); }
+    public static long[] CoreMasks() {
+        uint len = 0;
+        GetLogicalProcessorInformation(IntPtr.Zero, ref len);
+        if (len == 0) return null;
+        IntPtr buf = Marshal.AllocHGlobal((int)len);
+        try {
+            if (!GetLogicalProcessorInformation(buf, ref len)) return null;
+            int size = Marshal.SizeOf(typeof(SLPI));
+            int n = (int)(len / (uint)size);
+            long[] masks = new long[n];
+            int k = 0;
+            for (int i = 0; i < n; i++) {
+                IntPtr p = new IntPtr(buf.ToInt64() + (long)i * size);
+                SLPI e = (SLPI)Marshal.PtrToStructure(p, typeof(SLPI));
+                if (e.Relationship == 0) masks[k++] = (long)e.ProcessorMask.ToUInt64();
+            }
+            Array.Resize(ref masks, k);
+            return masks;
+        } finally {
+            Marshal.FreeHGlobal(buf);
+        }
+    }
+}
+'@
+    try { Add-Type -TypeDefinition $labCpuSrc -Language CSharp -ErrorAction Stop } catch { }
+}
+
+
+# One entry per physical core: Index, Mask and the logical thread numbers.
+# Cached once per session, like Get-SpecsCached. If the call fails the code
+# falls back to an arithmetic layout and says so on the Settings page.
+function Get-CpuTopology {
+    if ($null -ne $script:CpuTopo) { return $script:CpuTopo }
+    $script:CpuTopo = @()
+    $script:PinningAvailable = $false
+    $script:PinningReason = "topology unreadable"
+    $masks = @()
+    try {
+        # One processor group is the limit of the classic API. A machine with
+        # more than 64 logical processors spans groups and the masks would name
+        # threads the engine cannot pin, so pinning is reported unavailable.
+        if ([LabCpuTopo]::GroupCount() -gt 1 -or [LabCpuTopo]::TotalLogical() -gt 64) {
+            $script:PinningReason = "more than 64 threads"
+            return $script:CpuTopo
+        }
+        $masks = @([LabCpuTopo]::CoreMasks())
+    } catch {
+        return $script:CpuTopo
+    }
+    $out = @()
+    foreach ($m in $masks) {
+        $mask = [long]$m
+        if ($mask -eq 0) { continue }
+        $bits = @()
+        for ($b = 0; $b -lt 64; $b++) {
+            if (($mask -band ([long]1 -shl $b)) -ne 0) { $bits += $b }
+        }
+        if ($bits.Count -eq 0) { continue }
+        $out += @{ Mask = $mask; Low = [int]$bits[0]; Threads = @($bits) }
+    }
+    if ($out.Count -eq 0) { return $script:CpuTopo }
+    $sorted = @($out | Sort-Object { $_.Low })
+    $final = @()
+    $i = 0
+    foreach ($e in $sorted) {
+        $final += @{ Index = $i; Mask = [long]$e.Mask; Threads = @($e.Threads) }
+        $i++
+    }
+    $script:CpuTopo = @($final)
+    $script:PinningAvailable = $true
+    $script:PinningReason = ""
+    return $script:CpuTopo
+}
+
+
+function Get-TopoThreadCount {
+    $n = 0
+    foreach ($c in @(Get-CpuTopology)) { $n += @($c.Threads).Count }
+    return $n
+}
+
+
+function Get-CoreForThread([int]$t) {
+    $i = 0
+    foreach ($c in @(Get-CpuTopology)) {
+        if (@($c.Threads) -contains $t) { return $i }
+        $i++
+    }
+    return -1
+}
+
+
+function Get-PrimaryThread([int]$core) {
+    $topo = @(Get-CpuTopology)
+    if ($core -lt 0 -or $core -ge $topo.Count) { return -1 }
+    return [int](@($topo[$core].Threads)[0])
+}
+
+
+# The engine may use at most 80% of the physical cores and must leave 2 cores
+# (4 threads) to the system. On a machine with fewer than 4 cores the floor of
+# 2 wins, because the owner rule also says the picker must always offer a run.
+function Get-CoreCap($specs) {
+    $cores = [int]$specs.Cores
+    $byShare = [int][Math]::Floor($cores * 0.8)
+    $byReserve = $cores - 2
+    $cap = [Math]::Max(1, [Math]::Min($byShare, $byReserve))
+    if ($cap -gt $cores) { $cap = $cores }
+    if ($cap -lt 1) { $cap = 1 }
+    return $cap
+}
+
+
+function Get-ThreadCap {
+    # Hard rule in threads mode: leave at least 4 logical processors alone.
+    # On a 4-thread machine that would be zero, so always allow one thread.
+    $n = Get-TopoThreadCount
+    $cap = $n - 4
+    if ($cap -lt 1) { $cap = 1 }
+    return $cap
+}
+
+
+# The default skips the first 2 physical cores and takes the primary thread of
+# each remaining core, up to the cap. On this 8-core box: cores 2..7, logical
+# 4,6,8,10,12,14. A 2-core box has nothing left after the skip, so it takes the
+# last core and the reserve cannot be met.
+function Get-DefaultCores($specs) {
+    $topo = @(Get-CpuTopology)
+    $count = $topo.Count
+    if ($count -lt 1) { return @() }
+    $cap = Get-CoreCap $specs
+    $out = @()
+    for ($i = 2; $i -lt $count; $i++) {
+        if ($out.Count -ge $cap) { break }
+        $out += $i
+    }
+    if ($out.Count -lt 1) { $out = @($count - 1) }
+    return @($out)
+}
+
+
+function Get-DefaultThreads($specs) {
+    $out = @()
+    foreach ($c in @(Get-DefaultCores $specs)) { $out += (Get-PrimaryThread ([int]$c)) }
+    return @($out | Where-Object { $_ -ge 0 })
+}
+
+
+# The live poll runs once per tick. The choices are a fixed list, and every
+# read clamps to it, so a hand-edited file cannot set 0 or 99.
+$script:TickChoices = @(1, 2, 3, 4, 5)
+
+
+function Get-LabTickChoice($v) {
+    $n = 0
+    if (-not [int]::TryParse("$v", [ref]$n)) { return 1 }
+    if ($n -lt 1) { return 1 }
+    if ($n -gt 5) { return 5 }
+    return $n
+}
+
+
+function Get-LabTick {
+    # One field in settings.json, read fresh so a tick change applies on the
+    # next poll. A missing file, a damaged file or a missing field is 1.
+    $t = 1
+    if (Test-Path -LiteralPath $SettingsFile) {
+        try {
+            $raw = Get-Content -LiteralPath $SettingsFile -Raw
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                $c = $raw | ConvertFrom-Json
+                if ($c -and $null -ne $c.PSObject.Properties["tick"]) { $t = Get-LabTickChoice $c.tick }
+            }
+        } catch {
+            $t = 1
+        }
+    }
+    return [int]$t
+}
+
+
+function Set-LabTick([int]$n) {
+    $t = Get-LabTickChoice $n
+    Save-LabSettings "$script:CoreMode" @($script:CoreSel) @($script:ThreadSel) $t
+    return $t
+}
+
+
+function Get-LabSettings {
+    # settings.json holds a mode and a selection. "cores" selects whole physical
+    # cores and contributes only their primary thread; "threads" selects
+    # individual logical processors, siblings included. An index this machine
+    # does not have, or a list that breaks the cap, is stale: the default wins.
+    $specs = Get-SpecsCached
+    $topo = @(Get-CpuTopology)
+    $cores = $topo.Count
+    if (-not $script:PinningAvailable) {
+        return @{ Mode = "cores"; Cores = @(); Threads = @(); Source = "unavailable"; Available = $false; Tick = (Get-LabTick) }
+    }
+    $capCores = Get-CoreCap $specs
+    $defCores = @(Get-DefaultCores $specs)
+    $defThreads = @(Get-DefaultThreads $specs)
+    $def = @{ Mode = "cores"; Cores = $defCores; Threads = $defThreads; Source = "missing"; Available = $true; Tick = (Get-LabTick) }
+    if (-not (Test-Path -LiteralPath $SettingsFile)) { return $def }
+    try {
+        $raw = Get-Content -LiteralPath $SettingsFile -Raw
+        if ([string]::IsNullOrWhiteSpace($raw)) { $def.Source = "invalid"; return $def }
+        $c = $raw | ConvertFrom-Json
+        if ($null -eq $c) { $def.Source = "invalid"; return $def }
+        $mode = "$($c.mode)"
+        if ($mode -ne "threads") { $mode = "cores" }
+        if ($mode -eq "cores") {
+            $list = @()
+            foreach ($x in @($c.cores)) {
+                $v = 0
+                if (-not [int]::TryParse("$x", [ref]$v)) { $def.Source = "invalid"; return $def }
+                $list += $v
+            }
+            $list = @($list | Sort-Object -Unique)
+            if ($list.Count -lt 1 -or $list.Count -gt $capCores) { $def.Source = "invalid"; return $def }
+            foreach ($v in $list) {
+                if ($v -lt 0 -or $v -ge $cores) { $def.Source = "invalid"; return $def }
+            }
+            $threads = @()
+            foreach ($v in $list) { $threads += (Get-PrimaryThread ([int]$v)) }
+            return @{ Mode = "cores"; Cores = $list; Threads = @($threads); Source = "saved"; Available = $true; Tick = (Get-LabTick) }
+        }
+        $all = @{}
+        foreach ($tc in $topo) { foreach ($t in @($tc.Threads)) { $all[[int]$t] = $true } }
+        $sel = @()
+        foreach ($x in @($c.threads)) {
+            $v = 0
+            if (-not [int]::TryParse("$x", [ref]$v)) { $def.Source = "invalid"; return $def }
+            if (-not $all.ContainsKey($v)) { $def.Source = "invalid"; return $def }
+            $sel += $v
+        }
+        $sel = @($sel | Sort-Object -Unique)
+        if ($sel.Count -lt 1 -or $sel.Count -gt (Get-ThreadCap)) { $def.Source = "invalid"; return $def }
+        $distinct = @{}
+        foreach ($t in $sel) {
+            $ci = Get-CoreForThread ([int]$t)
+            if ($ci -lt 0) { $def.Source = "invalid"; return $def }
+            $distinct[$ci] = $true
+        }
+        if ($distinct.Count -gt $capCores) { $def.Source = "invalid"; return $def }
+        $coreList = @($distinct.Keys | Sort-Object)
+        return @{ Mode = "threads"; Cores = @($coreList); Threads = $sel; Source = "saved"; Available = $true; Tick = (Get-LabTick) }
+    } catch {
+        $def.Source = "invalid"
+        return $def
+    }
+}
+
+
+function Save-LabSettings([string]$mode, $cores, $threads, $tick = $null) {
+    if ($mode -ne "threads") { $mode = "cores" }
+    # The tick is a fourth field in the same file and the same writer. A caller
+    # that does not name one keeps the tick already saved.
+    $t = Get-LabTick
+    if ($null -ne $tick) { $t = Get-LabTickChoice $tick }
+    $json = [ordered]@{
+        mode    = $mode
+        cores   = @(@($cores) | ForEach-Object { [int]$_ } | Sort-Object -Unique)
+        threads = @(@($threads) | ForEach-Object { [int]$_ } | Sort-Object -Unique)
+        tick    = $t
+    } | ConvertTo-Json
+    Write-TextFileAtomic $SettingsFile $json
+}
+
+
+function Get-BuildBlockers($specs, $b) {
+    # Every line names what to install or which key to press. The plan adds the
+    # arch, toolkit and Ninja lines, so a task never starts on a plan that cannot
+    # succeed.
+    if (-not $b) { $b = Get-BuildCached }
+    $missing = @()
+    if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+        $missing += "CMake is not on PATH; install CMake 3.24+ with Add to PATH"
+    }
+    if ($specs.Vendor -ne "nvidia") {
+        $missing += "no NVIDIA GPU; this engine is CUDA only, so install an NVIDIA card (found: " + $specs.GPU + ")"
+    }
+    if (@(Get-CudaToolkits).Count -eq 0 -and -not (Get-Command nvcc -ErrorAction SilentlyContinue)) {
+        $missing += "no CUDA toolkit found; install CUDA 13.x (or CUDA 12.4 for a card below compute 7.5)"
+    }
+    if (-not (Test-VsCppTools)) {
+        $missing += "Visual Studio C++ tools are missing; install the Desktop development with C++ workload"
+    }
+    $ccn = 0.0
+    if ("$($specs.CC)" -and [double]::TryParse("$($specs.CC)", [ref]$ccn) -and $ccn -lt 6.0) {
+        $missing += ("compute capability " + $specs.CC + " is below 6.0; this engine needs a card at 6.0 or above")
+    }
+    foreach ($x in @((Get-BuildPlan $specs $b).Blockers)) {
+        if ($missing -notcontains $x) { $missing += $x }
+    }
+    return $missing
+}
+
+
+# Visual Studio 2022 Build Tools or the full IDE, with the C++ workload. vswhere
+# ships with every VS 2017+ installer. A missing vswhere means no VS at all.
+# The answer is cached: the build page asks on every repaint, and vswhere is a
+# process start.
+function Test-VsCppTools {
+    if ($null -ne $script:VsCpp) { return [bool]$script:VsCpp }
+    $script:VsCpp = $false
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $req = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+        $path = & $vswhere -latest -products * -requires $req -property installationPath 2>$null
+        if ($path) { $script:VsCpp = $true }
+    }
+    return [bool]$script:VsCpp
+}
+
+
+# ---------------------------------------------------------------------------
+# The build plan. It resolves arch, toolkit, generator and the exact cmake
+# arguments in one place, so the page, the preflight and the task never disagree.
+# CUDA 13.x dropped sm_60, sm_61 and sm_70: a card below compute 7.5 needs a
+# 12.x toolkit. The Visual Studio generator always uses the BuildCustomizations
+# it finds on disk (13.3 here), so a 12.x build goes through Ninja with an
+# explicit nvcc path instead.
+# ---------------------------------------------------------------------------
+
+# One folder per lane. A CMake folder keeps the generator it was configured
+# with, so a Ninja build must never reuse the Visual Studio folder.
+function Get-LaneDir([string]$gen, $tk) {
+    if ($gen -eq "vs") { return "build-hyper" }
+    $v = ""
+    if ($tk) { $v = "$($tk.Version)" }
+    if ($v) { return ("build-hyper-ninja-" + $v) }
+    return "build-hyper-ninja"
+}
+
+
+# A folder name the lab itself suggests, so it may follow the lane. Any other
+# name is the user's own and stays.
+function Test-DefaultBuildDir([string]$dir) {
+    if (-not $dir) { return $true }
+    return ("$dir" -match '^build-hyper(-ninja(-\d+\.\d+)?)?$')
+}
+
+
+# Arch text is a list, "86-real" or "75;86;89;120". The number is what the
+# toolkit and the CMake refusal check compare.
+function Get-ArchBases([string]$arch) {
+    $out = @()
+    foreach ($a in @("$arch" -split ';')) {
+        $t = "$a".Trim()
+        if (-not $t) { continue }
+        $n = 0
+        if ([int]::TryParse(($t -replace '-.*$', ''), [ref]$n)) { $out += $n }
+    }
+    return @($out)
+}
+
+
+function Split-ArgText([string]$text) {
+    # Free text, split like a command line: a double quoted piece stays one arg,
+    # even inside a -D value such as -DFOO="a b".
+    $out = @()
+    if ([string]::IsNullOrWhiteSpace($text)) { return $out }
+    $cur = ""
+    $inQ = $false
+    $has = $false
+    foreach ($ch in $text.ToCharArray()) {
+        if ($ch -eq '"') { $inQ = -not $inQ; $has = $true; continue }
+        if (-not $inQ -and [char]::IsWhiteSpace($ch)) {
+            if ($has) { $out += $cur; $cur = ""; $has = $false }
+            continue
+        }
+        $cur += $ch
+        $has = $true
+    }
+    if ($has) { $out += $cur }
+    return $out
+}
+
+
+# Every toolkit under the NVIDIA install folder plus CUDA_PATH. The arch list is
+# read from that toolkit's own nvcc: a version number is not a promise that an
+# arch is still there. Newest first, cached once per session.
+function Get-CudaToolkits {
+    if ($null -ne $script:CudaToolkits) { return @($script:CudaToolkits) }
+    $script:CudaToolkits = @()
+    $roots = @()
+    $base = Join-Path $env:ProgramFiles "NVIDIA GPU Computing Toolkit\CUDA"
+    if (Test-Path $base) {
+        foreach ($d in @(Get-ChildItem $base -Directory -ErrorAction SilentlyContinue)) { $roots += $d.FullName }
+    }
+    if ($env:CUDA_PATH) { $roots += $env:CUDA_PATH }
+    $seen = @{}
+    $list = @()
+    foreach ($r in $roots) {
+        if (-not $r) { continue }
+        $key = "$r".ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $nv = Join-Path $r "bin\nvcc.exe"
+        if (-not (Test-Path -LiteralPath $nv)) { continue }
+        $seen[$key] = $true
+        $ver = (Split-Path -Leaf $r) -replace '^v', ''
+        if ($ver -notmatch '^\d+\.\d+$') { $ver = "" }
+        $archs = @()
+        try {
+            $txt = (& $nv --list-gpu-arch 2>$null | Out-String)
+            foreach ($m in [regex]::Matches($txt, 'compute_(\d+)')) { $archs += [int]$m.Groups[1].Value }
+        } catch { }
+        $list += @{ Version = $ver; Path = $r; Nvcc = $nv; Arches = @($archs | Sort-Object -Unique) }
+    }
+    $script:CudaToolkits = @($list | Sort-Object { try { [version]$_.Version } catch { [version]"0.0" } } -Descending)
+    return @($script:CudaToolkits)
+}
+
+
+function Test-CudaToolkit($tk, $archs) {
+    if (-not $tk) { return @{ Ok = $false; Reason = "no toolkit" } }
+    if (-not (Test-Path -LiteralPath $tk.Nvcc)) { return @{ Ok = $false; Reason = ("no nvcc in " + $tk.Path) } }
+    if (@($tk.Arches).Count -eq 0) { return @{ Ok = $false; Reason = "nvcc --list-gpu-arch printed no arch" } }
+    foreach ($a in @($archs)) {
+        $b = "$a" -replace '-.*$', ''
+        if (@($tk.Arches) -notcontains [int]$b) { return @{ Ok = $false; Reason = ("its nvcc has no sm_" + $b) } }
+    }
+    return @{ Ok = $true; Reason = "" }
+}
+
+
+# The CUDA BuildCustomizations the installed Visual Studio carries. The VS
+# generator always uses these, so a toolkit whose version is not listed cannot
+# be built with that generator, whatever CUDACXX says.
+function Get-VsCudaTargets {
+    if ($null -ne $script:VsCudaTargets) { return @($script:VsCudaTargets) }
+    $script:VsCudaTargets = @()
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path $vswhere)) { return @() }
+    $req = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+    $seen = @{}
+    foreach ($vs in @(& $vswhere -latest -products * -requires $req -property installationPath 2>$null)) {
+        if (-not $vs) { continue }
+        $vc = Join-Path $vs "MSBuild\Microsoft\VC"
+        if (-not (Test-Path $vc)) { continue }
+        foreach ($v in @(Get-ChildItem $vc -Directory -ErrorAction SilentlyContinue)) {
+            foreach ($f in @(Get-ChildItem (Join-Path $v.FullName "BuildCustomizations") -Filter "CUDA *.targets" -File -ErrorAction SilentlyContinue)) {
+                $ver = "$($f.BaseName)" -replace '^CUDA\s+', ''
+                if ($ver -and -not $seen.ContainsKey($ver)) { $seen[$ver] = $true; $script:VsCudaTargets += $ver }
+            }
+        }
+    }
+    return @($script:VsCudaTargets)
+}
+
+
+# vcvars64.bat is found through vswhere, never through a fixed path: Ninja needs
+# cl.exe and the Windows SDK in the same shell as cmake.
+function Find-Vcvars64 {
+    if ($null -ne $script:Vcvars64) { return "$($script:Vcvars64)" }
+    $script:Vcvars64 = ""
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $req = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+        $vs = & $vswhere -latest -products * -requires $req -property installationPath 2>$null
+        if ($vs) {
+            $c = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+            if (Test-Path -LiteralPath $c) { $script:Vcvars64 = $c }
+        }
+    }
+    return "$($script:Vcvars64)"
+}
+
+
+# Ninja ships with several installers. PATH first, then the Chocolatey default,
+# which is not on PATH on this rig.
+function Find-Ninja {
+    if ($null -ne $script:NinjaExe) { return "$($script:NinjaExe)" }
+    $script:NinjaExe = ""
+    $c = Get-Command ninja -ErrorAction SilentlyContinue
+    if ($c) { $script:NinjaExe = "$($c.Source)"; return "$($script:NinjaExe)" }
+    $cands = @()
+    if ($env:ChocolateyInstall) { $cands += (Join-Path $env:ChocolateyInstall "bin\ninja.exe") }
+    $cands += "C:\ProgramData\chocolatey\bin\ninja.exe"
+    foreach ($x in $cands) {
+        if (Test-Path -LiteralPath $x) { $script:NinjaExe = $x; break }
+    }
+    return "$($script:NinjaExe)"
+}
+
+
+function Get-BuildPlan($specs, $b) {
+    if (-not $b) { $b = Get-BuildCached }
+    if (-not $specs) { $specs = Get-SpecsCached }
+    $notes = @()
+    $blockers = @()
+
+    $archText = "$($b.Arch)"
+    if (-not $archText) { $archText = "$($specs.ArchReal)" }
+    if (-not $archText) { $archText = "$($specs.Arch)" }
+    $bases = @(Get-ArchBases $archText)
+    if ($bases.Count -eq 0) {
+        $blockers += "no CUDA arch is set; press C and type one such as 86-real"
+    }
+
+    # Install decision. A build that runs here replaces build\hyper.exe. A build
+    # for another card is saved beside it as build\hyper-sm<arch>.exe and never
+    # touches the installed engine. A mixed list that includes this card runs
+    # here and keeps the full list as its label.
+    $archList = @($bases | ForEach-Object { "$_" })
+    $runsHere = Test-ArchRunsHere $archList "$($specs.CC)"
+    $installMode = "here"
+    if ($runsHere -eq "no") { $installMode = "for-card" }
+    if ($archList.Count -gt 0 -and -not (ConvertTo-ArchNumber "$($specs.CC)")) {
+        $blockers += "this PC's CUDA capability is unknown, so the lab cannot tell whether a build runs here; read it with nvidia-smi and set the arch by hand"
+    }
+    $installPath = ""
+    $sideFiles = @()
+    $installNote = ""
+    $archNames = @()
+    foreach ($a in $archList) {
+        $n = Get-CardArchName $a
+        if ($n) { $archNames += ("arch " + $a + " (" + $n + ")") } else { $archNames += ("arch " + $a) }
+    }
+    if ($installMode -eq "for-card") {
+        foreach ($a in $archList) {
+            $sideFiles += @{ Arch = "$a"; Path = (Join-Path (Join-Path $Root "build") ("hyper-sm" + $a + ".exe")) }
+        }
+        if ($sideFiles.Count -gt 0) { $installPath = "$($sideFiles[0].Path)" }
+        $names = ""
+        if ($archNames.Count -eq 1) { $names = $archNames[0] }
+        elseif ($archNames.Count -gt 1) { $names = (($archNames[0..($archNames.Count - 2)]) -join ", ") + " and " + $archNames[$archNames.Count - 1] }
+        $installNote = "this build saves for " + $names + " and does not replace this PC's engine"
+    } else {
+        $installPath = Get-EngineOutPath
+        if ($archList.Count -gt 1) {
+            $names = (($archList[0..($archList.Count - 2)]) -join ", ") + " and " + $archList[$archList.Count - 1]
+            $installNote = "this build installs for arch " + $names + " and replaces this PC's engine"
+        } elseif ($archList.Count -eq 1) {
+            $installNote = "this build installs to build\hyper.exe for arch " + $archList[0]
+        }
+    }
+    $needsSm60 = $false
+    foreach ($x in $bases) {
+        if ($x -lt 75) { $needsSm60 = $true }
+        if ($x -lt 60) { $blockers += ("arch " + $archText + " is below compute 6.0; this engine needs a card at 6.0 or above") }
+    }
+
+    $smWant = "$($b.Sm60)"
+    if ($smWant -notin @("auto", "on", "off")) { $smWant = "auto" }
+    $sm60On = $needsSm60
+    if ($smWant -eq "on") { $sm60On = $true }
+    if ($smWant -eq "off") { $sm60On = $false }
+    if ($needsSm60 -and -not $sm60On) {
+        $blockers += ("arch " + $archText + " is below compute 7.5 and needs the Pascal/Volta code; press M and set it to auto or on")
+    } elseif ($sm60On -and -not $needsSm60) {
+        $notes += "the Pascal/Volta code is on for an arch that does not need it; the build only adds that code"
+    }
+
+    # Toolkit: auto takes the newest one that lists every arch in the list.
+    $all = @(Get-CudaToolkits)
+    $pick = $null
+    $cudaWant = "$($b.Cuda)"
+    if (-not $cudaWant) { $cudaWant = "auto" }
+    if ($cudaWant -eq "auto") {
+        foreach ($tk in $all) {
+            if ((Test-CudaToolkit $tk $bases).Ok) { $pick = $tk; break }
+        }
+        if (-not $pick) {
+            if ($bases.Count -gt 0) {
+                if ($needsSm60) {
+                    $blockers += ("no installed CUDA toolkit can build arch " + $archText + "; install CUDA 12.4 (12.x supports sm_60, sm_61 and sm_70)")
+                } else {
+                    $min = ($bases | Measure-Object -Minimum).Minimum
+                    $blockers += ("no installed CUDA toolkit can build arch " + $archText + "; install a CUDA toolkit that lists sm_" + $min)
+                }
+            }
+        }
+    } else {
+        foreach ($tk in $all) {
+            if ("$($tk.Path)".ToLowerInvariant() -eq $cudaWant.ToLowerInvariant()) { $pick = $tk; break }
+            $tver = "$($tk.Version)"
+            if ($tver -and ($cudaWant -eq $tver -or $cudaWant -eq ($tver -split '\.')[0])) { $pick = $tk; break }
+        }
+        if (-not $pick) {
+            if ($cudaWant -match '[\\/]') {
+                $blockers += ("the selected CUDA toolkit does not exist: " + $cudaWant + "; press K to pick an installed one")
+            } else {
+                $vers = @($all | ForEach-Object { $_.Version } | Where-Object { $_ })
+                $name = "none installed"
+                if ($vers.Count -gt 0) { $name = "CUDA " + ($vers -join ", CUDA ") }
+                $blockers += ("CUDA " + $cudaWant + " is not installed (found: " + $name + "); press K to pick one")
+            }
+        } else {
+            $t = Test-CudaToolkit $pick $bases
+            if (-not $t.Ok) {
+                $blockers += ("CUDA " + $pick.Version + " cannot build arch " + $archText + ": " + $t.Reason + "; press K for a toolkit that can")
+            }
+        }
+    }
+
+    # Generator. VS only carries the BuildCustomizations already on disk; a
+    # toolkit it does not carry goes through Ninja, and an explicit "vs" choice
+    # stops here instead of falling back.
+    $vsTargets = @(Get-VsCudaTargets)
+    $genWant = "$($b.Generator)"
+    if ($genWant -notin @("auto", "vs", "ninja")) { $genWant = "auto" }
+    $gen = "vs"
+    if ($genWant -eq "ninja") {
+        $gen = "ninja"
+    } elseif ($genWant -eq "auto") {
+        if ($needsSm60) { $gen = "ninja" }
+        elseif ($vsTargets.Count -eq 0) { $gen = "ninja" }
+        elseif ($pick -and ($vsTargets -notcontains "$($pick.Version)")) { $gen = "ninja" }
+    }
+    if ($gen -eq "vs" -and $pick) {
+        if ($vsTargets.Count -eq 0) {
+            $blockers += "Visual Studio carries no CUDA build customisation; press G for ninja"
+        } elseif ($vsTargets -notcontains "$($pick.Version)") {
+            $blockers += ("Visual Studio carries CUDA " + ($vsTargets -join ", ") + " only, not " + $pick.Version + "; press G for ninja or K for a toolkit Visual Studio carries")
+        }
+    }
+
+    $vcvars = ""
+    $ninjaExe = ""
+    if ($gen -eq "ninja") {
+        $ninjaExe = Find-Ninja
+        if (-not $ninjaExe) {
+            $blockers += "Ninja is missing; install it (choco install ninja) or press G for the Visual Studio generator"
+        }
+        $vcvars = Find-Vcvars64
+        if (-not $vcvars) {
+            $blockers += "vcvars64.bat is missing; install Visual Studio 2022 Build Tools with the C++ workload"
+        }
+        $notes += "Ninja needs the Visual Studio environment, so the task calls vcvars64.bat first."
+    }
+
+    # The folder follows the lane unless the user named one. A CMake folder keeps
+    # its generator, so the Pascal lane must not reuse the Visual Studio folder.
+    $laneDir = Get-LaneDir $gen $pick
+    $dirName = "$($b.Dir)"
+    $dirAuto = Test-DefaultBuildDir $dirName
+    if ($dirAuto) { $dirName = $laneDir }
+    $abs = Join-Path $Root $dirName
+
+    # A folder already configured by the other generator cannot be reused: CMake
+    # stops with "the generator ... does not match". Name it before the build.
+    if (Test-Path (Join-Path $abs "CMakeCache.txt")) {
+        $cached = ""
+        foreach ($cl in @(Get-Content (Join-Path $abs "CMakeCache.txt") -ErrorAction SilentlyContinue)) {
+            if ($cl -match '^CMAKE_GENERATOR:INTERNAL=(.+)$') { $cached = $Matches[1].Trim(); break }
+        }
+        $wasVs = ($cached -like "Visual Studio*")
+        if ($gen -eq "vs" -and $cached -and -not $wasVs) {
+            $blockers += ("folder " + $dirName + " was configured by " + $cached + ", not Visual Studio; press N to build a new folder or F to name another")
+        } elseif ($gen -eq "ninja" -and $cached -and -not ($cached -like "Ninja*")) {
+            $blockers += ("folder " + $dirName + " was configured by " + $cached + ", not Ninja; press N to build a new folder or F to name another")
+        }
+    }
+
+    $conf = @("cmake", "-S", $Root, "-B", $abs)
+    if ($gen -eq "vs") { $conf += @("-G", "Visual Studio 17 2022", "-A", "x64") }
+    else { $conf += @("-G", "Ninja") }
+    $conf += @("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
+               "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF")
+    # The Pascal lane passes the bare number, the exact form the CUDA 12.4 build
+    # was proven with. -real is a CMake suffix (SASS only, no PTX); the other
+    # lanes keep it because their build is shipped and measured.
+    $archOut = $archText
+    if ($needsSm60) {
+        $archOut = (@($archText -split ';' | ForEach-Object { "$_".Trim() -replace '-(real|virtual)$', '' } | Where-Object { $_ }) -join ';')
+        if ($archOut -ne $archText) {
+            $notes += ("the Pascal lane passes arch " + $archOut + ", not " + $archText + ": that is the exact form the CUDA 12.4 build was proven with.")
+        }
+    }
+    if ($archOut) { $conf += "-DCMAKE_CUDA_ARCHITECTURES=$archOut" }
+    if ($sm60On) { $conf += "-DSTRATA_EXPERIMENTAL_SM60=ON" }
+    if ($gen -eq "ninja" -and $pick) {
+        # The compiler is pinned by path, so the toolkit on PATH cannot win, and
+        # the flag lets a toolkit older than the installed MSVC pass its test.
+        $conf += ("-DCMAKE_CUDA_COMPILER=" + $pick.Nvcc)
+        $conf += "-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler"
+    }
+    # A source tree kept beside the lab means a clean build never downloads the
+    # pinned llama.cpp again.
+    $srcCache = Join-Path $LabHome "src\llama.cpp"
+    if (Test-Path (Join-Path $srcCache "ggml\CMakeLists.txt")) {
+        $conf += "-DFETCHCONTENT_SOURCE_DIR_STRATA_LLAMACPP=$srcCache"
+    }
+    # A single "-" clears the free-text field: the shared input handler refuses an
+    # empty value, so the clear arrives as this token.
+    $extraText = "$($b.Extra)"
+    if ($extraText.Trim() -eq "-") { $extraText = "" }
+    foreach ($x in @(Split-ArgText $extraText)) { $conf += $x }
+
+    $build = @("cmake", "--build", $abs)
+    if ($gen -eq "vs") { $build += @("--config", "Release") }
+    $build += @("--target", "hyper", "--parallel", "$($b.Jobs)")
+
+    $exe = Join-Path $abs "hyper.exe"
+    $alt = Join-Path $abs "Release\hyper.exe"
+    if ($gen -eq "vs") { $exe = Join-Path $abs "Release\hyper.exe"; $alt = Join-Path $abs "hyper.exe" }
+
+    if ($pick -and $needsSm60) {
+        $notes += ("sm_" + (($bases | Measure-Object -Minimum).Minimum) + " is below 7.5, so CUDA 13.x cannot compile it: this plan uses CUDA " + $pick.Version + ", the newest toolkit that lists the arch.")
+    }
+    if ($pick -and $gen -eq "ninja") {
+        $notes += ("the CUDA compiler is " + $pick.Nvcc + ".")
+    }
+
+    return @{
+        Arch = $archText; ArchList = @($archList); RunsHere = $runsHere
+        InstallMode = $installMode; InstallPath = $installPath; SideFiles = @($sideFiles); InstallNote = $installNote
+        Cc = "$($specs.CC)"; NeedsSm60 = $needsSm60; Sm60 = $(if ($sm60On) { "on" } else { "off" })
+        Toolkit = $pick; Generator = $gen; Configure = @($conf); Build = @($build)
+        Exe = $exe; ExeAlt = $alt; Dir = $abs; DirName = $dirName; DirAuto = $dirAuto; LaneDir = $laneDir
+        NeedsVcvars = ($gen -eq "ninja"); Vcvars = $vcvars; Ninja = $ninjaExe
+        Notes = @($notes); Blockers = @($blockers)
+    }
+}
+
+
+function Test-BuildConfigured($plan) {
+    # True when the build folder was configured with exactly these settings, so a
+    # build compiles only what changed. The marker is written by the build batch
+    # after a configure succeeds; see Start-CmakeTask for why it exists.
+    if (-not $plan -or -not $plan.Dir) { return $false }
+    $marker = Join-Path $plan.Dir "strata-configure.txt"
+    if (-not (Test-Path -LiteralPath $marker)) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $plan.Dir "CMakeCache.txt"))) { return $false }
+    try { return (((Get-Content -LiteralPath $marker -Raw) -as [string]).Trim() -eq ((Join-Args @($plan.Configure)).Trim())) } catch { return $false }
+}
+
+
+function Get-BuildArgs($b) {
+    # The old shape: the caller prints "cmake" itself, so the executable is not
+    # part of the list. The plan keeps the full command for the task writer.
+    $plan = Get-BuildPlan (Get-SpecsCached) $b
+    $conf = @($plan.Configure)
+    $build = @($plan.Build)
+    if ($conf.Count -gt 1) { $conf = @($conf[1..($conf.Count - 1)]) }
+    if ($build.Count -gt 1) { $build = @($build[1..($build.Count - 1)]) }
+    return @{
+        Configure = @($conf); Build = @($build)
+        Exe = $plan.Exe; ExeAlt = $plan.ExeAlt; Dir = $plan.Dir
+    }
+}

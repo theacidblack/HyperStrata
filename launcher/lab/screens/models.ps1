@@ -58,10 +58,10 @@ function Get-ModelIndex($model) {
 }
 
 # Whether New-AutoLaunchers adds a pictures row: the arch has a projector and
-# the model carries an mmproj. Flint never gets one.
+# the model carries an mmproj. An arch without vision never gets one.
 function Test-AutoPictures($m) {
     if (-not $m) { return $false }
-    if ("$($m.arch)" -notin @("qwen35moe", "clover_moe", "inkling2")) { return $false }
+    if (-not (Test-ArchVision "$($m.arch)")) { return $false }
     return (-not [string]::IsNullOrWhiteSpace("$($m.mmproj)"))
 }
 
@@ -176,12 +176,13 @@ function Screen-Models($lay) {
     $right = ""
     if ($all.Count -gt 0) { $right = "$readyCount of $($all.Count) ready" }
     if ($win) { $right = $win.Trim() }
-    [void]$body.Add((Section "MODELS" $right))
 
     if ($all.Count -eq 0) {
         # The hint bar names the keys; the page states the one fact only.
         [void]$body.Add((Pad (C $script:Text "No models yet.")))
+        [void]$body.Add((Pad (Mute "O scans a folder for model files.")))
     } else {
+        [void]$body.Add(((" " * $script:Gutter) + (C $script:Text $right)))
         $archW = 10
         $stateW = 9
         # The cursor, one two-cell gap per column and the two fixed columns are
@@ -391,10 +392,11 @@ function New-Model {
             return
         }
     }
+    $dm = @(Get-ArchTable)[0]
     $nm = [pscustomobject]@{
-        id = "custom-" + (Get-Date -Format "HHmmss"); family = "qwen36"
+        id = "custom-" + (Get-Date -Format "HHmmss"); family = "$($dm.PresetFamily)"
         name = "custom"; title = "New model"; source = ""
-        arch = "qwen35moe"; gguf = ""; mmproj = ""; vision = $false
+        arch = "$(@($dm.Archs)[0])"; gguf = ""; mmproj = ""; vision = $false
         ctx = 131072; temp = 0.6; top_p = 0.95; top_k = 20; min_p = 0.0; presence = 0.0
         batch = 1024; window = 8; tail_skip = 6; swaps = 64; threads = 6
         kv = "q4_0"; extra = ""; ram_experts = ""; port = 8080; vram_reserve = 256

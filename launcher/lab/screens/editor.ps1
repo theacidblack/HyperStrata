@@ -37,7 +37,7 @@ $script:Fields = @(
 
 $script:FieldHelp = @{
     gguf = "the model file this launcher runs"
-    family = "qwen36, tiel36, flint or inkling2; sets the presets and the packs"
+    family = (Get-ArchFamilyText) + "; sets the presets and the packs"
     vision = "on adds the picture encoder; V toggles it"
     mmproj = "the picture encoder file; needed when pictures are on"
     ctx = "tokens the model can hold; h/l or -/+ steps by 4096"
@@ -164,12 +164,23 @@ function Get-EditorFieldLine($m, $row, [int]$width, [int]$labelW, [bool]$sel, [b
     $maxV = [Math]::Max(4, $width - $labelW - 6)
     if ($val.Length -gt $maxV) { $val = Trunc-End $val $maxV }
     if ($sel -and $bar) {
-        $plain = "  > " + (PadT $f.label $labelW) + "  " + $val
+        $plain = "  > " + (PadT $f.label $labelW) + $val
         return (Row-Sel $plain $width)
     }
     $mark = "    "
     if ($sel) { $mark = (C $script:Accent "  > ") }
-    return $mark + (Mute (PadT $f.label $labelW)) + "  " + (C $script:Text $val)
+    return $mark + (Mute (PadT $f.label $labelW)) + (C $script:Text $val)
+}
+
+# The field rows with one blank line above every group and none below it. The
+# display list keeps the scroll window and the cursor on the same rows.
+function Get-EditorDisplayRows($fRows) {
+    $out = @()
+    foreach ($row in $fRows) {
+        if ($row.T -eq "g" -and $out.Count -gt 0) { $out += @{ T = "b" } }
+        $out += $row
+    }
+    return @($out)
 }
 
 # One line of the reference pane: the flag muted, its value kind, the value the
@@ -204,7 +215,7 @@ function Screen-Editor($lay) {
     if (-not $script:Cat) { Reload-Catalog }
     $all = @($script:Cat.models)
     if ($script:EditIndex -lt 0 -or $script:EditIndex -ge $all.Count) {
-        return @{ Body = @("Model is gone."); Hint = ""; Title = "Editor" }
+        return @{ Body = @((Pad (C $script:Text "No model is selected.")), (Pad (Mute "Esc goes back to Models."))); Hint = ""; Title = "Editor" }
     }
     $m = $all[$script:EditIndex]
     if ($script:Field -lt 0) { $script:Field = 0 }
@@ -224,7 +235,6 @@ function Screen-Editor($lay) {
     $focusRef = ($script:EdFocus -eq "ref")
     $fieldsFocus = -not $focusRef
 
-    $selF = Get-PaneSelRow $fRows "f" $script:Field
     $selR = Get-PaneSelRow $rRows "r" $script:FlagSel
 
     $body = New-Object System.Collections.ArrayList
@@ -257,21 +267,27 @@ function Screen-Editor($lay) {
         $rtitle = (Mute "  ENGINE FLAGS")
         if ($focusRef) { $rtitle = (CB $script:Accent "  ENGINE FLAGS") }
 
+        $disp = @(Get-EditorDisplayRows $fRows)
+        $selFd = 0
+        for ($i = 0; $i -lt $disp.Count; $i++) {
+            if ($disp[$i].T -eq "f" -and $disp[$i].I -eq $script:Field) { $selFd = $i; break }
+        }
         $paneH = [Math]::Max(1, $lay.Body - 4 - $headExtra)
-        $fstart = Win-Start $selF $paneH $fRows.Count
+        $fstart = Win-Start $selFd $paneH $disp.Count
         $rstart = Win-Start $selR $paneH $rRows.Count
         # Both panes say which slice is shown; a split pane has no other
         # position cue.
-        $flabel = Win-Label $fstart $paneH $fRows.Count
+        $flabel = Win-Label $fstart $paneH $disp.Count
         $rlabel = Win-Label $rstart $paneH $rRows.Count
         if ($flabel) { $ltitle += (Mute ("   " + $flabel.Trim())) }
         if ($rlabel) { $rtitle += (Mute ("   " + $rlabel.Trim())) }
         [void]$body.Add((Fit $ltitle $leftW) + $divider + (Fit $rtitle $rightW))
-        $labelW = [Math]::Max(14, [Math]::Min(24, $leftW - 24))
+        $labelW = $script:LabelW + 2
 
         $leftLines = @()
-        for ($r = $fstart; $r -lt $fRows.Count -and $leftLines.Count -lt $paneH; $r++) {
-            $row = $fRows[$r]
+        for ($r = $fstart; $r -lt $disp.Count -and $leftLines.Count -lt $paneH; $r++) {
+            $row = $disp[$r]
+            if ($row.T -eq "b") { $leftLines += ""; continue }
             if ($row.T -eq "g") { $leftLines += (Fit (Section $row.Text) $leftW); continue }
             $leftLines += (Get-EditorFieldLine $m $row $leftW $labelW ($row.I -eq $script:Field) $fieldsFocus)
         }
@@ -306,18 +322,20 @@ function Screen-Editor($lay) {
             $drawn++
         }
     } else {
+        $disp = @(Get-EditorDisplayRows $fRows)
+        $selFd = 0
+        for ($i = 0; $i -lt $disp.Count; $i++) {
+            if ($disp[$i].T -eq "f" -and $disp[$i].I -eq $script:Field) { $selFd = $i; break }
+        }
         $viewRows = [Math]::Max(3, $lay.Body - 4 - $headExtra)
-        $start = Win-Start $selF $viewRows $fRows.Count
-        $win = Win-Label $start $viewRows $fRows.Count
+        $start = Win-Start $selFd $viewRows $disp.Count
+        $win = Win-Label $start $viewRows $disp.Count
         if ($win) { $body[1] = (Pad ($sub + (Mute ("   " + $win)))) }
-        $labelW = 24
-        for ($r = $start; $r -lt $fRows.Count -and $body.Count -lt ($lay.Body - 1); $r++) {
-            $row = $fRows[$r]
-            if ($row.T -eq "g") {
-                if ($body.Count -gt 2) { [void]$body.Add("") }
-                [void]$body.Add((Section $row.Text))
-                continue
-            }
+        $labelW = $script:LabelW + 2
+        for ($r = $start; $r -lt $disp.Count -and $body.Count -lt ($lay.Body - 1); $r++) {
+            $row = $disp[$r]
+            if ($row.T -eq "b") { [void]$body.Add(""); continue }
+            if ($row.T -eq "g") { [void]$body.Add((Section $row.Text)); continue }
             [void]$body.Add((Get-EditorFieldLine $m $row $lay.Inner $labelW ($row.I -eq $script:Field) $true))
         }
     }
@@ -335,6 +353,8 @@ function Screen-Editor($lay) {
 
     if ($focusRef) {
         $hint = (Get-ScreenHints "EditorRef" $lay.Inner)
+    } elseif (-not $split) {
+        $hint = (Get-EditorHintNarrow $lay.Inner)
     } else {
         $hint = (Get-ScreenHints "Editor" $lay.Inner)
     }
@@ -500,6 +520,42 @@ function Handle-FlagEditKey($k) {
     }
 }
 
+# A .GetNewClosure() confirm action runs in its own module, so a $script: write
+# inside it would miss the session. The named writer keeps the state change here.
+function Complete-ModelRemove([int]$idx, [string]$title) {
+    Remove-ModelByIndex $idx
+    $script:Mode = "tab"
+    $script:Tab = "Models"
+    Toast ("removed launcher " + $title + "; the model file stays on disk")
+}
+
+# Below the split the fields pane is the whole width, so the sideways pane key
+# does nothing. The hint keeps every other key and drops that one.
+function Get-EditorHintNarrow([int]$width) {
+    $sec = Get-ScreenSection "Editor"
+    $pairs = New-Object System.Collections.ArrayList
+    if ($sec) {
+        if ($sec.List) {
+            [void]$pairs.Add(@("w/s", $sec.Nav))
+            [void]$pairs.Add(@("a/d", "tab"))
+            [void]$pairs.Add(@("pgup/pgdn", "page"))
+            [void]$pairs.Add(@("home/end", "ends"))
+        } else {
+            [void]$pairs.Add(@("a/d", "tab"))
+        }
+        if ("$($sec.EnterHint)") { [void]$pairs.Add(@("enter", $sec.EnterHint)) }
+        foreach ($class in @("primary", "secondary", "destructive")) {
+            foreach ($row in @($sec.Keys)) {
+                if ("$($row.Class)" -eq $class -and "$($row.HintKey)") { [void]$pairs.Add(@("$($row.HintKey)", "$($row.Hint)")) }
+            }
+        }
+        if ($sec.CanRemove) { [void]$pairs.Add(@("del", "remove (asks)")) }
+        if ("$($sec.EscHint)") { [void]$pairs.Add(@("esc", $sec.EscHint)) }
+    }
+    [void]$pairs.Add(@("?", "keys"))
+    return (Hints @($pairs) $width)
+}
+
 function Handle-EditorKey($k) {
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
@@ -636,10 +692,7 @@ function Handle-EditorKey($k) {
             if (Test-ModelRunning $m) { Toast ("stop " + $title + " first: it is running"); return }
         }
         $act = {
-            Remove-ModelByIndex $idx
-            $script:Mode = "tab"
-            $script:Tab = "Models"
-            Toast ("removed launcher " + $title + "; the model file stays on disk")
+            Complete-ModelRemove $idx $title
         }.GetNewClosure()
         $what = "remove " + $title + "?"
         if (Get-Command Get-RemoveText -ErrorAction SilentlyContinue) { $what = Get-RemoveText $m }
@@ -700,7 +753,7 @@ function Screen-Preset($lay) {
     if (-not $script:Cat) { Reload-Catalog }
     $all = @($script:Cat.models)
     if ($script:EditIndex -lt 0 -or $script:EditIndex -ge $all.Count) {
-        return @{ Body = @("Model is gone."); Hint = ""; Title = "Presets" }
+        return @{ Body = @((Pad (C $script:Text "No model is selected.")), (Pad (Mute "Esc goes back to Models."))); Hint = ""; Title = "Presets" }
     }
     $m = $all[$script:EditIndex]
     $list = @(Get-PresetList "$($m.family)")
@@ -711,10 +764,8 @@ function Screen-Preset($lay) {
     if ($m.gguf) { $leaf = Split-Path -Leaf "$($m.gguf)" }
     $body = New-Object System.Collections.ArrayList
     if ($list.Count -eq 0) {
-        [void]$body.Add((Section "PRESETS" ($m.family + "   " + (Trunc-End $leaf 32))))
-        [void]$body.Add((Pad (Mute "Tuning only: context, sampling, batch, cache. File, name and port stay.")))
-        [void]$body.Add("")
-        [void]$body.Add((Pad (Mute ("No preset is defined for " + $m.family + ". Set the fields by hand."))))
+        [void]$body.Add((Pad (C $script:Text ("No preset is defined for " + $m.family + "."))))
+        [void]$body.Add((Pad (Mute "Esc goes back to the editor; set the fields by hand.")))
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
         $hint = (Get-ScreenHints "Preset" $lay.Inner)
         return @{ Body = @($body); Hint = $hint; Title = "Presets" }
@@ -729,7 +780,7 @@ function Screen-Preset($lay) {
     if ($win) { $right += "   " + $win.Trim() }
     $leafRoom = [Math]::Max(8, $lay.Inner - 11 - $right.Length - 3)
     $right += "   " + (Trunc-End $leaf $leafRoom)
-    [void]$body.Add((Section "PRESETS" $right))
+    [void]$body.Add((Section "TUNING" $right))
     [void]$body.Add((Pad (Mute "Tuning only: context, sampling, batch, cache. File, name and port stay.")))
     [void]$body.Add("")
     [void]$body.Add("    " + (Mute (PadT "NAME" 20)) + "  " + (Mute (PadT "CONTEXT" 10)) + "  " + (Mute "NOTE"))
@@ -755,12 +806,10 @@ function Screen-Preset($lay) {
         $sel = $list[$script:PresetSel]
         [void]$body.Add((Section "VALUES" (Trunc-End "$($sel.name)" ([Math]::Max(8, $lay.Inner - 24)))))
         $rows = @(Get-PresetDetailRows $m $sel)
-        $labelW = 14
-        $valRoom = [Math]::Max(4, $lay.Inner - $labelW - 4)
+        $valRoom = [Math]::Max(4, (Field-Room $lay.Inner))
         for ($d = 0; $d -lt $detail -and $d -lt $rows.Count; $d++) {
             $r = $rows[$d]
-            $line = "  " + (Mute (PadT $r[0] $labelW)) + (C $script:Text (Trunc-End "$($r[1])" $valRoom))
-            [void]$body.Add((Pad $line))
+            [void]$body.Add((Field $r[0] (C $script:Text (Trunc-End "$($r[1])" $valRoom))))
         }
     }
     [void]$body.Add((Pad (Mute "* is the preset this launcher carries now.")))

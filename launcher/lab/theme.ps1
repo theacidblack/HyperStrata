@@ -6,12 +6,13 @@
 # active tab, which need a filled bar to be legible on any background.
 #
 # Seven tokens. Amber marks the current thing and nothing else. Everything else
-# is a neutral grey that reads on a dark terminal.
+# is a neutral grey that reads on a dark terminal. There is no green: a state
+# word carries the meaning, and a positive state is simply brighter text.
 
 $script:Bg      = "0;0;0"
 $script:Accent  = "226;171;90"
 $script:Accent2 = "150;158;166"
-$script:Ok      = "124;191;124"
+$script:Ok      = "198;198;198"
 $script:Warn    = "224;196;120"
 $script:Bad     = "214;120;110"
 $script:Text    = "226;226;226"
@@ -224,32 +225,10 @@ function Trunc-End([string]$s, [int]$n) {
     return $s.Substring(0, $cut).TrimEnd() + " ..."
 }
 
-function Hsl([double]$h, [double]$s, [double]$l) {
-    $c = (1 - [Math]::Abs(2 * $l - 1)) * $s
-    $hp = $h / 60.0
-    $x = $c * (1 - [Math]::Abs(($hp % 2) - 1))
-    $r = 0.0; $g = 0.0; $b = 0.0
-    if ($hp -lt 1) { $r = $c; $g = $x }
-    elseif ($hp -lt 2) { $r = $x; $g = $c }
-    elseif ($hp -lt 3) { $g = $c; $b = $x }
-    elseif ($hp -lt 4) { $g = $x; $b = $c }
-    elseif ($hp -lt 5) { $r = $x; $b = $c }
-    else { $r = $c; $b = $x }
-    $m = $l - $c / 2
-    $ri = [int][Math]::Round(($r + $m) * 255)
-    $gi = [int][Math]::Round(($g + $m) * 255)
-    $bi = [int][Math]::Round(($b + $m) * 255)
-    if ($ri -lt 0) { $ri = 0 }; if ($ri -gt 255) { $ri = 255 }
-    if ($gi -lt 0) { $gi = 0 }; if ($gi -gt 255) { $gi = 255 }
-    if ($bi -lt 0) { $bi = 0 }; if ($bi -gt 255) { $bi = 255 }
-    return "$ri;$gi;$bi"
-}
-
 # Border gradient: deep orange to amber. One table per process.
-# The builders are functions on purpose: a top-level loop variable would land
-# in the dot-source scope and could overwrite a lab global (it did: an
-# unscoped $b in the ramp loop replaced the $script:B glyph table, so every
-# separator drew blank).
+# The builder is a function on purpose: a top-level loop variable would land in
+# the dot-source scope and could overwrite a lab global (an unscoped variable
+# once replaced the $script:B glyph table, so every separator drew blank).
 function New-PalTable {
     $out = @()
     for ($i = 0; $i -lt 64; $i++) {
@@ -260,29 +239,6 @@ function New-PalTable {
     return $out
 }
 $script:Pal = @(New-PalTable)
-
-# Heat ramp: ember (low) to amber (mid) to a pale highlight (peak). Built once.
-# Sixteen levels are enough for one cell of a terminal and keep the frame small.
-function New-RampTable {
-    $out = @()
-    for ($i = 0; $i -lt 16; $i++) {
-        $t = $i / 15.0
-        if ($t -le 0.5) {
-            $q = $t / 0.5
-            $r = 76 + (226 - 76) * $q
-            $g = 52 + (171 - 52) * $q
-            $b = 34 + (90 - 34) * $q
-        } else {
-            $q = ($t - 0.5) / 0.5
-            $r = 226 + (255 - 226) * $q
-            $g = 171 + (241 - 171) * $q
-            $b = 90 + (210 - 90) * $q
-        }
-        $out += ("$([int]$r);$([int]$g);$([int]$b)")
-    }
-    return $out
-}
-$script:Ramp = @(New-RampTable)
 
 # A quiet horizontal rule inside the body, so sections read without heavy bars.
 function Rule([int]$width, [int]$indent = 2) {

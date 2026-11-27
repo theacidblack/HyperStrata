@@ -542,7 +542,8 @@ if ($ConfigTest) {
         $m = $cat.models[0]
         $m.gguf = $path
         $out = Join-Path $PSScriptRoot "run\_test.json"
-        New-RunConfig $m (Join-Path $Packs ($m.family + "\tokenizer")) (Join-Path $Packs ($m.family + "\expert-profile.txt")) $out
+        $pack = Get-ModelPack $m
+        New-RunConfig $m (Join-Path $pack "tokenizer") (Join-Path $pack "expert-profile.txt") $out
         Get-Content $out -Raw
         Remove-Item $out -Force
     }

@@ -161,6 +161,43 @@ function Get-UniqueModelId($base, $gguf) {
 }
 
 
+# The packs root. Model packs live under it, one folder per model.
+function Get-PacksRoot {
+    $root = "$($script:Packs)"
+    if (-not $root) { $root = "$Packs" }
+    return $root
+}
+
+
+# A pack key is per model, not per family: two distills of one family can carry
+# different vocabularies, pre-tokenizers or chat templates, and a replaced file
+# must not reuse the pack built for the old one. The catalog id is sanitized to
+# letters, digits, dash and underscore and stays stable across runs. A missing
+# id falls back to the GGUF file stem, then the family, so a half-built row
+# never crashes the launch path.
+function Get-PackKey($m) {
+    $raw = ""
+    if ($m) { $raw = "$($m.id)" }
+    if (-not $raw -and $m) {
+        try { $raw = [IO.Path]::GetFileNameWithoutExtension("$($m.gguf)") } catch { $raw = "" }
+    }
+    if (-not $raw -and $m) { $raw = "$($m.family)" }
+    if (-not $raw) { $raw = "model" }
+    $key = [regex]::Replace($raw, '[^A-Za-z0-9_-]+', '_')
+    $key = $key.Trim('_')
+    if (-not $key) { $key = "model" }
+    return $key
+}
+
+
+# The model's own pack folder: <packs>\<key>. Empty when no packs root exists.
+function Get-ModelPack($m) {
+    $root = Get-PacksRoot
+    if (-not $root) { return "" }
+    return (Join-Path $root (Get-PackKey $m))
+}
+
+
 # One row per file the engine can actually run, using the arch from that file's
 # own header. Presets are templates, never rows: nothing is listed until a file
 # exists for it.

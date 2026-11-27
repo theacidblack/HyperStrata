@@ -53,7 +53,7 @@ function Get-HeatFams {
     if (-not $script:Cat) { Reload-Catalog }
     $fams = @()
     foreach ($m in @($script:Cat.models)) {
-        $f = "$($m.family)"
+        $f = Get-PackKey $m
         if ($f -and ($fams -notcontains $f)) { $fams += $f }
     }
     if ($fams.Count -eq 0 -and $Packs -and (Test-Path -LiteralPath $Packs)) {
@@ -69,7 +69,7 @@ function Get-HeatFams {
 function Get-HeatTitle($fam) {
     if (-not $script:Cat) { Reload-Catalog }
     foreach ($m in @($script:Cat.models)) {
-        if ("$($m.family)" -eq $fam -and $m.title) { return "$($m.title)" }
+        if ("$((Get-PackKey $m))" -eq "$fam" -and $m.title) { return "$($m.title)" }
     }
     return $fam
 }
@@ -213,8 +213,8 @@ function Get-HeatDenseView($lay, $title, $d) {
     $out = New-Object 'string[]' $lay.Body
     for ($i = 0; $i -lt $out.Count; $i++) { $out[$i] = "" }
     $out[0] = "  " + (C $script:Text "dense: no expert routing")
-    if ($out.Count -gt 1) { $out[1] = (Fit (Pad (Mute "Press F for another family; this model has no experts to map.")) $lay.W) }
-    $hint = (Hints @(@("w/s", "layer"), @("a/d", "expert"), @("f", "family"), @("r", "reload"), @("esc", "back")) $lay.Inner)
+    if ($out.Count -gt 1) { $out[1] = (Fit (Pad (Mute "Press F for another model; this one has no experts to map.")) $lay.W) }
+    $hint = (Hints @(@("w/s", "layer"), @("a/d", "expert"), @("f", "model"), @("r", "reload"), @("esc", "back")) $lay.Inner)
     return @{
         Body = @($out); Hint = $hint; Title = "Heat Map"
         Heat = @{ Layers = 0; Experts = 0; Dense = $true; Empty = $false; GridRows = 0; Cols = 0 }
@@ -231,7 +231,7 @@ function Get-HeatEmptyView($lay, $fam, $title, $d) {
     [void]$body.Add((Pad (C $script:Text $say)))
     [void]$body.Add((Pad (Mute $do)))
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Hints @(@("w/s", "layer"), @("a/d", "expert"), @("f", "family"), @("r", "reload"), @("esc", "back")) $lay.Inner)
+    $hint = (Hints @(@("w/s", "layer"), @("a/d", "expert"), @("f", "model"), @("r", "reload"), @("esc", "back")) $lay.Inner)
     return @{ Body = @($body); Hint = $hint; Title = "Heat Map"; Heat = @{ Layers = 0; Experts = 0; Empty = $true; Dense = $false; GridRows = 0; Cols = 0 } }
 }
 
@@ -439,7 +439,7 @@ function Screen-Experts($lay) {
         $rf = ""
         foreach ($m in @($script:Cat.models)) {
             $hit = ($si.Id -and "$($m.id)" -eq "$($si.Id)") -or ("$($m.title)" -eq "$($si.Model)")
-            if ($hit) { $rf = "$($m.family)"; break }
+            if ($hit) { $rf = Get-PackKey $m; break }
         }
         if ($rf) {
             $tag = "$($si.Id)|$($si.Model)|$rf"

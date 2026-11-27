@@ -322,7 +322,7 @@ function Get-FlagValue($m, $row) {
             return $v
         } catch { return "-" }
     }
-    if ($row.Src -eq "run") { return ("packs\" + "$($m.family)" + "\expert-profile.txt") }
+    if ($row.Src -eq "run") { return ("packs\" + (Get-PackKey $m) + "\expert-profile.txt") }
     if (Test-ModelArg $m "$($row.Name)") {
         $av = Get-ModelArgValue $m "$($row.Name)"
         if ("$($row.Name)" -eq "--kv" -and [string]::IsNullOrWhiteSpace($av)) { return "q4_0" }

@@ -554,6 +554,43 @@ function Test-TokenizerPack([string]$dir) {
     return $true
 }
 
+# The pack is rebuilt when its vocab.json is missing or older than the GGUF it
+# was built from. A replaced model file must never keep the old vocabulary, or
+# a second distill of the same family silently reads another model's tokens.
+function Test-TokenizerStale([string]$tokDir, [string]$gguf) {
+    if (-not $tokDir) { return $false }
+    $vocab = Join-Path $tokDir "vocab.json"
+    if (-not (Test-Path -LiteralPath $vocab)) { return $true }
+    if (-not $gguf -or -not (Test-Path -LiteralPath $gguf)) { return $false }
+    try {
+        $pack = (Get-Item -LiteralPath $vocab -ErrorAction Stop).LastWriteTimeUtc
+        $model = (Get-Item -LiteralPath $gguf -ErrorAction Stop).LastWriteTimeUtc
+        return ($pack -lt $model)
+    } catch { return $false }
+}
+
+# An upgrade must not block a first start. When a model pack does not exist yet,
+# seed it by copying the old family pack once; the family folder is only read,
+# and the model pack owns every write from then on.
+function Copy-FamilyPackFallback($m, [string]$dest) {
+    if (-not $dest -or (Test-Path -LiteralPath $dest)) { return $false }
+    $root = Get-PacksRoot
+    $fam = "$($m.family)"
+    if (-not $root -or -not $fam) { return $false }
+    $src = Join-Path $root $fam
+    if (-not (Test-Path -LiteralPath $src)) { return $false }
+    try { if ([IO.Path]::GetFullPath($src) -eq [IO.Path]::GetFullPath($dest)) { return $false } } catch { }
+    $seeded = $false
+    foreach ($name in @("tokenizer", "expert-profile.txt")) {
+        $s = Join-Path $src $name
+        if (-not (Test-Path -LiteralPath $s)) { continue }
+        if (-not (Test-Path -LiteralPath $dest)) { New-Item -ItemType Directory -Path $dest -Force | Out-Null }
+        Copy-Item -LiteralPath $s -Destination (Join-Path $dest $name) -Recurse -Force
+        $seeded = $true
+    }
+    return $seeded
+}
+
 function Launch-Task($m) {
     if (-not (Test-Path $script:Engine)) { Toast "no engine yet: build it first"; $script:Tab = "Build"; return }
     # An engine whose own metadata says it was built for another card is not
@@ -583,7 +620,10 @@ function Launch-Task($m) {
     $problem = Get-ModelProblem $m
     if ($problem) { Start-Blocked $m $problem; return }
     if ($m.vision -and -not (Test-Path $script:VisionExe)) { Toast "pictures are off: the encoder did not build. running text only" }
-    $pack = Join-Path $Packs $m.family
+    # Packs are per model, not per family: two distills with different
+    # vocabularies or chat templates never share a folder.
+    $pack = Get-ModelPack $m
+    if (-not (Test-Path $pack)) { [void](Copy-FamilyPackFallback $m $pack) }
     if (-not (Test-Path $pack)) { New-Item -ItemType Directory -Path $pack -Force | Out-Null }
     $tok = Join-Path $pack "tokenizer"
     $profile = Join-Path $pack "expert-profile.txt"
@@ -608,7 +648,7 @@ function Launch-Task($m) {
         }
     } catch { }
     $stages = @()
-    if (-not (Test-TokenizerPack $tok)) {
+    if ((-not (Test-TokenizerPack $tok)) -or (Test-TokenizerStale $tok "$($m.gguf)")) {
         $stages += @{ Kind = "proc"; Name = "tokenizer"; File = "python"; Dir = $Root
                       Args = @("-u", (Join-Path $Root "tools\strata_tokenizer.py"), "--gguf", $m.gguf, "--out", $pack) }
     }

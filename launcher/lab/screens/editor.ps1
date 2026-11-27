@@ -37,7 +37,7 @@ $script:Fields = @(
 
 $script:FieldHelp = @{
     gguf = "the model file this launcher runs"
-    family = (Get-ArchFamilyText) + "; sets the presets and the packs"
+    family = (Get-ArchFamilyText) + "; sets the presets. Each model keeps its own pack"
     vision = "on adds the picture encoder; V toggles it"
     mmproj = "the picture encoder file; needed when pictures are on"
     ctx = "tokens the model can hold; h/l or -/+ steps by 4096"

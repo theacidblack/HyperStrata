@@ -75,13 +75,21 @@ function Merge-OldSettings($cat, $oldModels) {
     return @{ Matched = $matched; Notes = $notes; Families = @($fams.Keys) }
 }
 
-function Copy-OldPacks($old, $families) {
+function Copy-OldPacks($old, $families, $cat) {
     $count = 0
     if (-not $old.Packs -or -not (Test-Path -LiteralPath $old.Packs)) { return 0 }
-    foreach ($fam in @($families)) {
-        $src = Join-Path $old.Packs $fam
+    $fams = @($families)
+    $models = @()
+    if ($cat) { $models = @($cat.models) }
+    # An old pack is keyed by family; the lab now keys one pack per model. Seed
+    # each catalog model of a matching family from that family's old pack, and
+    # never overwrite a model pack that already exists.
+    foreach ($m in $models) {
+        if ($fams -notcontains "$($m.family)") { continue }
+        $src = Join-Path $old.Packs "$($m.family)"
         if (-not (Test-Path -LiteralPath $src)) { continue }
-        $dst = Join-Path $Packs $fam
+        $dst = Get-ModelPack $m
+        if (-not $dst) { continue }
         if (-not (Test-Path -LiteralPath $dst)) {
             New-Item -ItemType Directory -Path $dst -Force | Out-Null
             Copy-Item (Join-Path $src "*") $dst -Recurse -Force
@@ -109,7 +117,7 @@ function Apply-Migration {
         Copy-Item $UserCatalog (Join-Path $BackupDir ("models-" + $stamp + ".json")) -Force
     }
     Save-Catalog $p.Cat
-    $packs = Copy-OldPacks $p.Old $p.Packs
+    $packs = Copy-OldPacks $p.Old $p.Packs $p.Cat
     Reload-Catalog
     $msg = "" + $p.Result.Matched + " model settings from " + $p.Old.Dir
     if ($packs -gt 0) { $msg += "; " + $packs + " packs" }

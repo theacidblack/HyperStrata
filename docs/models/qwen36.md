@@ -40,6 +40,16 @@ at 57-62 tok/s (2026-11-23).
 Use `mmproj-Q8_0` from the same repository. The lab builds the picture encoder when `pictures` is
 on. A model page or a chat request with a picture needs the encoder.
 
+The encoder is the Qwen3VL projector. Measured here on 2026-11-27 with `strata-vision`, 8 threads,
+on this PC:
+
+- `mmproj-Qwen3.6-35B-A3B-Q8_0.gguf` loads in 4.0 s and reports an embedding width of 2048.
+- A 1280x720 test picture encodes to 920 image tokens (a 40x23 grid): 48-49 s once warm, 128 s
+  for the first picture after the load.
+
+These are encoder timings, not a full chat turn. The picture conversation in the MTP section was
+measured separately.
+
 ## Status
 
 Load, prefill and decode were measured on the tree before 2026-11-24. One run on the current

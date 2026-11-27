@@ -31,7 +31,14 @@ at 74-77 tok/s (2026-11-23).
 ## Pictures
 
 Use `mmproj-Q8_0` from the same repository. The lab builds the picture encoder when `pictures` is
-on.
+on. It is the Qwen3VL projector, the same one Qwen3.6 uses.
+
+Measured here on 2026-11-27 with `strata-vision`, 8 threads, on this PC:
+
+- `mmproj-Q8_0.gguf` loads in 6.7 s and reports an embedding width of 2048.
+- A 1280x720 test picture encodes to 920 image tokens (a 40x23 grid) in 48.5 s once warm.
+
+These are encoder timings, not a full chat turn.
 
 ## Status
 

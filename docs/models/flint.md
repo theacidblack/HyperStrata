@@ -33,7 +33,11 @@ Flint has no draft block. `--no-draft` is not needed and has no effect on this f
 
 ## Pictures
 
-There is no mmproj file here, so Flint reads text only in this project.
+Flint reads text only. No picture projector exists for its architecture: llama.cpp's mtmd
+projector list has no Flint type, and there is no mmproj file for the model. A chat request that
+carries a picture is refused with a 400 whose message says the model has no picture projector and
+reads text only. A picture a tool returned is replaced with a short note instead, so a client that
+resends its history still gets an answer.
 
 ## Status
 

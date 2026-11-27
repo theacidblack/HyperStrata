@@ -49,7 +49,7 @@ Supported. `mmproj-BF16.gguf` is a 23-block vision encoder with the `inkling2v` 
 `strata-vision` encodes a 640x640 picture to 256 rows of width 2304, and the engine places
 those rows at the picture's pad tokens.
 
-The pinned llama.cpp has no `inkling2v` projector, so the encoder build applies the files in
+The pinned llama.cpp has no `inkling2v` projector, so the encoder build applies the delta in
 `tools/vision/patch-inkling2v/` to its checkout first (`tools/vision/Add-Inkling2v.ps1`). The
 script is safe to run again and refuses a llama.cpp version it was not written for.
 
@@ -57,6 +57,14 @@ The encoder runs on the CPU, in RAM, on the logical processors the model does no
 640x640 picture takes about 11 s on 8 threads and about 21 s on the 2 free cores of an 8-core
 machine. The engine's text turns are unchanged: the encoder takes no VRAM, no expert cache and
 none of the model's cores.
+
+Measured here on 2026-11-27 with `strata-vision`, 8 threads:
+
+- `mmproj-BF16.gguf` loads in 1.0 s and reports an embedding width of 2304.
+- A 1280x720 test picture encodes to 576 rows in a 32x18 grid: 27-36 s. The first picture after
+  the load is slower.
+
+These are encoder timings, not a full chat turn.
 
 ## Status
 

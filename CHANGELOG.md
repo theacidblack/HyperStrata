@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- 2026-11-27: The engine core is documented as experimental in `README.md`, `docs/ARCHITECTURE.md`
+  and `AGENTS.md`. Flags, run-config fields and environment names may change between builds; a
+  speed number belongs to one binary and one arch; three arches are supported and others are
+  refused; "works" means the verification matrix passed for that arch. The lineage from Strata
+  and PolyStrata is stated without calling this a maintained fork of either.
+- 2026-11-27: `docs/ARCHITECTURE.md` maps the shipped path (`hyper` -> `strata_poly_mmq` ->
+  `strata_kernels` -> `strata_core` and `strata_artifact`, plus `strata_spec`, `ggml-cpu` and
+  `ggml-base`), the three architectures with their one registry row per layer, and the legacy
+  targets the lab does not build. The page states the arch isolation law: each arch owns its
+  files and its registry row, shared code branches only through that row, and an optimization is
+  claimed per arch with a same-binary A/B.
+- 2026-11-27: `tools/check_boundary.py` checks that map. A live file may not use a legacy module
+  or name an architecture outside the three, and every source file over 600 lines is listed with
+  its line count and whether it is live. The isolation gate fails on any arch name outside its
+  own unit or a disagreement between the C++, serve and lab registries. The check exits 1 on a
+  violation, 0 when clean, and accepts `--root`.
+
 - 2026-11-27: The Server page is the model's page. `Enter` on Launchers starts the model and
   lands on Server, which shows one state word, the current request, the last request and the
   run's own log at the same time. A launch no longer opens a second task screen, and the

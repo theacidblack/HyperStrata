@@ -1,8 +1,26 @@
 # HyperStrata
 
-HyperStrata is an experimental fork of [PolyStrata](https://github.com/VecSzn/PolyStrata) for one
-machine. It runs one engine, `hyper`, for three model families: Qwen3.6 and its distills, Flint
-and Inkling 2. It is not an official NVIDIA or Microsoft product.
+HyperStrata is an experimental CUDA inference engine for one machine. It runs one engine,
+`hyper`, for three model families: Qwen3.6 and its distills, Flint and Inkling 2. It is not an
+official NVIDIA or Microsoft product.
+
+It descends from the [Strata](https://github.com/Niko1221/Strata) and
+[PolyStrata](https://github.com/VecSzn/PolyStrata) projects (MIT); their engines are not part of
+this tree. It builds on a pinned ggml, carries no vendored upstream source, and keeps small,
+hash-checked deltas where an upstream tool needs a capability it does not have.
+
+## Status: experimental
+
+The engine core is experimental. Treat every build as a candidate, not a product:
+
+- Command-line flags, run-config fields and environment names can change between builds.
+- Performance is per build and per arch. A number is real only for the exact binary and prompt
+  that produced it; everything else is PENDING.
+- Only the three families above are supported. Another GGUF architecture is refused by name.
+- The lab keeps your models and its engine backups, but a saved run config may need to be
+  re-created after an upgrade.
+- "Works" means the verification matrix passes for that arch. It is not a promise about a
+  future build.
 
 This release is source only. You build the engine on your PC. Read the source first if you want.
 No prebuilt engine is included.
@@ -152,6 +170,8 @@ A build with no architecture value targets `120` only. The engine then stops at 
 
 The full procedure, Linux commands and failure cases are in [docs/BUILD.md](docs/BUILD.md).
 The engine options, memory placement and KV rules are in [docs/ENGINE.md](docs/ENGINE.md).
+How the engine and its three arches are organised is in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Features
 
@@ -270,8 +290,8 @@ engine, the server and the model support.
 
 It also builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) and
 [ggml](https://github.com/ggml-org/ggml) by the ggml authors, both under the MIT licence. The build
-fetches a pinned llama.cpp commit and compiles its CUDA kernels. The copied block layouts and
-codebook grids for the K-quant and Q4_0 formats live in `third_party/ggml/`.
+fetches a pinned llama.cpp commit and compiles its CUDA kernels; the block layouts and codebook
+grids for the K-quant and Q4_0 formats are read from that commit's `ggml/src/ggml-common.h`.
 
 Model files are not distributed with this project. Their licences come from their publishers.
 

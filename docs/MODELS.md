@@ -7,13 +7,17 @@ from the GGUF architecture. All files are Unsloth GGUF files.
 
 | family | file | size | architecture | KV | MTP | pictures |
 | --- | --- | ---: | --- | --- | --- | --- |
-| Qwen3.6-35B-A3B | UD-Q4_K_M | 21.1 GB | `qwen35moe` | `q4_0` | own nextn head | mmproj-Q8_0 |
-| Qwen3.6-35B-A3B | UD-Q5_K_M | 25.2 GB | `qwen35moe` | `q4_0` | own nextn head | mmproj-Q8_0 |
-| Qwen3.6-35B-A3B | UD-Q6_K | 27.3 GB | `qwen35moe` | `q4_0` | own nextn head | mmproj-Q8_0 |
-| Cyber-Tiel Coder 35B-A3B | MTP-UD-Q4_K_M | 21.0 GB | `qwen35moe` | `q4_0` | own draft block | mmproj-Q8_0 |
-| Cyber-Tiel Coder 35B-A3B | UD-Q5_K_XL | 25.1 GB | `qwen35moe` | `q4_0` | own draft block | mmproj-Q8_0 |
-| Flint 40B-A2.5B | UD-Q4_K_XL | 23.3 GB | `flint` | `q4_0` | none | no file |
-| Inkling-2-Mini | UD-Q4_K_M | 15.5 GB | `inkling2` | `q4_0` only | DSpark, off | mmproj-BF16 |
+| Qwen3.6-35B-A3B | UD-Q4_K_M | 21.1 GB | `qwen35moe` | `q4_0` | own nextn head | mmproj-Q8_0 (qwen3vl) |
+| Qwen3.6-35B-A3B | UD-Q5_K_M | 25.2 GB | `qwen35moe` | `q4_0` | own nextn head | mmproj-Q8_0 (qwen3vl) |
+| Qwen3.6-35B-A3B | UD-Q6_K | 27.3 GB | `qwen35moe` | `q4_0` | own nextn head | mmproj-Q8_0 (qwen3vl) |
+| Cyber-Tiel Coder 35B-A3B | MTP-UD-Q4_K_M | 21.0 GB | `qwen35moe` | `q4_0` | own draft block | mmproj-Q8_0 (qwen3vl) |
+| Cyber-Tiel Coder 35B-A3B | UD-Q5_K_XL | 25.1 GB | `qwen35moe` | `q4_0` | own draft block | mmproj-Q8_0 (qwen3vl) |
+| Flint 40B-A2.5B | UD-Q4_K_XL | 23.3 GB | `flint` | `q4_0` | none | none, text only |
+| Inkling-2-Mini | UD-Q4_K_M | 15.5 GB | `inkling2` | `q4_0` only | DSpark, off | mmproj-BF16 (inkling2v) |
+
+Flint is text only. No picture projector exists for its architecture: llama.cpp's mtmd has no Flint
+type and there is no mmproj file for it. A request that carries a picture is refused with a 400
+that says so; the server never claims Flint reads pictures.
 
 The supported Inkling 2 file has 48 layers; the `inkling2_loop` file is a different 24-layer
 model and is not supported.
@@ -49,13 +53,13 @@ Two rules:
 
 | file | load | prefill | decode | MTP | pictures |
 | --- | --- | --- | --- | --- | --- |
-| Qwen3.6 UD-Q4_K_M | older tree | older tree | older tree | older tree | measured 2026-11-23 |
+| Qwen3.6 UD-Q4_K_M | older tree | older tree | older tree | older tree | measured 2026-11-23; encoder 2026-11-27 |
 | Qwen3.6 UD-Q5_K_M | runs | PENDING | PENDING | PENDING | PENDING |
 | Qwen3.6 UD-Q6_K | runs | PENDING | PENDING | PENDING | PENDING |
-| Cyber-Tiel MTP-UD-Q4_K_M | older tree | older tree | older tree | older tree | measured 2026-11-23 |
+| Cyber-Tiel MTP-UD-Q4_K_M | older tree | older tree | older tree | older tree | measured 2026-11-23; encoder 2026-11-27 |
 | Cyber-Tiel UD-Q5_K_XL | runs | PENDING | PENDING | PENDING | PENDING |
-| Flint UD-Q4_K_XL | older tree | older tree | older tree | n/a | n/a, no file |
-| Inkling-2-Mini UD-Q4_K_M | measured | measured | measured | drafter measured, no gain | measured: a picture is described correctly |
+| Flint UD-Q4_K_XL | older tree | older tree | older tree | n/a | text only, no projector |
+| Inkling-2-Mini UD-Q4_K_M | measured | measured | measured | drafter measured, no gain | measured; encoder 2026-11-27 |
 
 "Older tree" means a run before the engine changes of 2026-11-24. Those rows need one run each on
 the current build before they count as current.
@@ -103,7 +107,7 @@ One row per file. Temperature 0, the standard read in [BENCH.md](BENCH.md), `--k
 | KV | `q4_0` on every family | the engine log shows the format |
 | MTP | the model's own head, no `--draft-model` | the done line shows drafts accepted |
 | memory | the 8 GB card does not spill | `N of M routed experts in VRAM`, no RAM fallback warning |
-| pictures | only where an mmproj exists | the reply describes a known test picture |
+| pictures | a family with a projector only: Qwen3VL for Qwen3.6/Cyber-Tiel, inkling2v for Inkling 2 | `strata-vision` reports `OK <n_tokens>` for a test picture, and the reply describes it; Flint refuses a picture with a 400 |
 
 ## Pending tests
 
@@ -138,6 +142,6 @@ CPU floor: AVX2, FMA and F16C. AVX-512 and AVX-VNNI are used when present.
 - No automated test runs a model. Every number comes from a manual run.
 - Qwen3.6, Cyber-Tiel and Flint were measured before the 2026-11-24 engine changes.
 - Q5 and Q6 files run, but no speed is recorded.
-- Flint has no picture file.
+- Flint has no picture file and is text only: no projector exists for its architecture.
 - Every card except sm_86 is unmeasured here.
 - The engine is CUDA only. Linux builds, but this project measured Windows.

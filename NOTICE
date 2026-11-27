@@ -27,11 +27,11 @@ ships with the component.
 
 4. ggml
    Copyright (c) 2023-2026 The ggml authors
-   MIT licence, full text in third_party\ggml\LICENSE
+   MIT licence (full text in the fetched llama.cpp source, ggml/LICENSE)
    https://github.com/ggml-org/ggml
-   third_party\ggml\ggml-common.h carries the block layouts and codebook grids
-   for the K-quant and Q4_0 formats; third_party\ggml\VERSION.txt records the
-   version it was taken from.
+   The block layouts and codebook grids for the K-quant and Q4_0 formats
+   come from ggml/src/ggml-common.h in the pinned llama.cpp commit the build
+   fetches; no copy of that header is kept in this repository.
 
 Model files are not part of this project and are not distributed with it.
 Their licences come from their publishers; the engine only reads files the

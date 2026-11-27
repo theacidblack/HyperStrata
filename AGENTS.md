@@ -18,6 +18,12 @@ Anthropic APIs on `127.0.0.1:8080`. The lab, `hyper_lab.bat`, is the normal entr
 
 The target is an NVIDIA card with 8 GB VRAM and 32 GB of RAM. A larger card works too.
 
+The engine core is experimental. Never describe it to the user as stable, finished or
+production-ready. Flags, run-config fields and environment names can change between builds;
+performance belongs to one binary and one arch; only the three families above are supported.
+Say "experimental" when you report status, and keep "works" tied to the verification matrix for
+that arch rather than to a feature you saw once.
+
 ## Rules
 
 - Use `q4_0` for the KV cache. It is the default and the tested format. Do not run a q8_0 or fp16
@@ -30,6 +36,41 @@ The target is an NVIDIA card with 8 GB VRAM and 32 GB of RAM. A larger card work
 - Do not write local paths, model files, logs or build output into the repository.
 - Ask before you start a server on a port that another program uses.
 - Report a measured number only from the engine's own log line.
+
+### Arch isolation
+
+One change belongs to one arch. This is not a style note; it is the support model.
+
+- Each arch owns its files. Today: `src/hyper/qwen35.cpp` (Qwen3.6 and its distills),
+  `src/hyper/flint.cpp`, `src/hyper/inkling2.cpp` and `src/hyper/inkling2.cu`.
+- Each arch has one row in the single registry per layer: the family table in
+  `src/hyper/engine.cpp`, `serve/archs.py`, and `launcher/lab/archs.ps1`.
+- Shared code may branch on an arch only through that table. A second `if (name == "...")` on
+  shared code is a defect, not a shortcut.
+- A change for one arch must pass the other arches' tests without editing those tests, and must
+  not change how they run. Same binary, same prompt, other family: unchanged.
+- Never fix arch A by changing arch B's files, defaults, sampling or tests.
+- Adding or removing an arch touches its own unit and the three registry rows only. If it needs a
+  change inside another arch's unit, the design is wrong.
+- Each arch is Hyper-native, not a portable fallback. It owns its loader, routing, KV default,
+  flags and kernel choices, tuned for this engine. A generic path that serves two arches by
+  slowing one is a defect.
+- An optimization belongs to one arch until proven otherwise. Claim it with a same-binary A/B on
+  that arch, and show the other arches did not drop. A number measured on one arch is never
+  quoted for another. Unmeasured stays PENDING.
+- One binary, three engines. `hyper.exe` is a thin host: CLI, config, the chosen unit, the serve
+  protocol, logging and metrics. Each arch is a self-contained unit under its own directory with
+  its loader, read and decode path, KV rules, drafter policy, tuning constants and tests.
+- The shared layer is primitives only: `src/kernels`, `src/platform`, the GGUF reader, the
+  conversation store and the protocol. If shared code needs to know which arch is running for
+  anything other than the registry lookup, that knowledge belongs in the arch unit.
+- No arch unit includes another arch's headers, and no arch unit calls another's internals. They
+  meet only at the unit interface and the registry.
+- Isolation stops at the primitives. A change inside one arch unit cannot move another arch. A
+  change in a shared primitive (kernels, platform, the GGUF reader, the conversation store, the
+  protocol) can move all three, so it is measured on all three with a same-binary A/B, not just
+  on the one that motivated it. Claim isolation only for the unit; call the shared layer shared
+  risk.
 
 ## Step 1: read the PC
 

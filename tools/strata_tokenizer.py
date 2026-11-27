@@ -153,6 +153,30 @@ IGNORE_MERGES = ("glm4", "glm5", "lfm2", "inkling2")
 RAW = ("gemma4",)                      # vocabularies of UTF-8 pieces
 MODELS = {"gpt2": None, "gemma4": "gemma4"}   # tokenizer.ggml.model -> the pre-tokenizer it implies, if any
 
+# A GGUF that omits tokenizer.ggml.pre still names its architecture.  These are the only
+# architectures this engine runs, so the pre-tokenizer is inferred from the family rather than
+# guessed as Qwen's.  An unknown architecture refuses: inventing a split changes the token ids.
+ARCH_PRE = {"qwen35moe": "qwen35", "clover_moe": "qwen35", "tiel36": "qwen35",
+            "flint": "flint", "inkling2": "inkling2", "inkling2_loop": "inkling2"}
+
+
+def pre_from_metadata(md: dict, model: str) -> str:
+    """The pre-tokenizer name for a GGUF's tokenizer model and architecture, or raise.
+
+    `tokenizer.ggml.pre` wins; a gemma4 tokenizer implies its own; otherwise the architecture
+    decides.  Nothing defaults to Qwen."""
+    implied = MODELS[model]
+    if implied:
+        return implied
+    declared = md.get("tokenizer.ggml.pre")
+    if declared:
+        return str(declared)
+    arch = str(md.get("general.architecture") or "")
+    if arch in ARCH_PRE:
+        return ARCH_PRE[arch]
+    raise ValueError("GGUF names no tokenizer.ggml.pre and its architecture %r is not one this "
+                     "engine runs; cannot choose a pre-tokenizer" % arch)
+
 
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
@@ -237,7 +261,7 @@ class Tokenizer:
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
         return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
                    list(md.get("tokenizer.ggml.token_type") or []) or None,
-                   MODELS[model] or md.get("tokenizer.ggml.pre", "qwen35"), special)
+                   pre_from_metadata(md, model), special)
 
     @classmethod
     def from_dir(cls, path) -> "Tokenizer":

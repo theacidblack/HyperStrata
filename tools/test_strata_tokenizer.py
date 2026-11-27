@@ -391,5 +391,26 @@ class ByteCache(unittest.TestCase):
             self.assertEqual(list(pool.map(decode, texts)), texts)
 
 
+class PreFromMetadata(unittest.TestCase):
+    """The model names its pre-tokenizer; nothing defaults to Qwen."""
+
+    def test_a_declared_pre_wins(self):
+        self.assertEqual(ST.pre_from_metadata({"tokenizer.ggml.pre": "flint"}, "gpt2"), "flint")
+
+    def test_a_gemma_tokenizer_implies_its_pre(self):
+        self.assertEqual(ST.pre_from_metadata({}, "gemma4"), "gemma4")
+
+    def test_the_architecture_decides_when_the_field_is_absent(self):
+        self.assertEqual(ST.pre_from_metadata({"general.architecture": "inkling2"}, "gpt2"), "inkling2")
+        self.assertEqual(ST.pre_from_metadata({"general.architecture": "qwen35moe"}, "gpt2"), "qwen35")
+        self.assertEqual(ST.pre_from_metadata({"general.architecture": "flint"}, "gpt2"), "flint")
+
+    def test_an_unknown_architecture_refuses(self):
+        with self.assertRaises(ValueError):
+            ST.pre_from_metadata({"general.architecture": "llama"}, "gpt2")
+        with self.assertRaises(ValueError):
+            ST.pre_from_metadata({}, "gpt2")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -64,8 +64,8 @@ The engine page names any that are still missing. You type no build commands.
    count and picture encoder. `C`, `J`, `K`, `G` and `V` change them. `Enter`
    builds. The first build fetches about 36 MB of llama.cpp once, then compiles
    CUDA for this card only.
-4. When the build succeeds, the model folder page opens by itself. `A` adds a
-   folder, or `M` types a path. `Enter` scans up to three levels.
+4. When the build succeeds, the model folder step opens by itself. `I` inserts a
+   folder, `M` types a path, and `C` creates one. `Enter` scans up to three levels.
 5. The scan adds a launcher for each file whose architecture this engine runs.
    Any other `.gguf` file is counted as skipped and is never listed.
 6. `Enter` saves. The launcher is selected on the Launchers page; `Enter` starts it.
@@ -108,8 +108,10 @@ server from every page except Build, where `X` cleans the build folder.
 Launchers: `Enter` runs, `C` sets the context, `E` edits, `N` adds a model,
 `X` stops. Models: `Enter` edits, `C` sets the context, `N` new, `O` scans a
 folder, `P` picks a file, `T` applies a preset, `K` lowers the context,
-`Delete` removes. Editor: `-` / `+` step a value, `Enter` edits it, `P` picks a
-file, `T` presets, `V` pictures, `R` runs, `C` copies, `Delete` removes.
+`V` turns pictures on or off for the selected launcher, `Delete` removes.
+One launcher covers one model. The editor: `-` / `+` step a value, `Enter`
+edits it, `P` picks a file, `T` presets, `V` pictures, `R` runs, `C` copies,
+`Delete` removes.
 
 Build: `B` incremental, `O` tuned, `N` new engine, `X` clean, `V` pictures,
 `1`..`6` a CUDA preset, `C` / `J` / `F` arch, jobs and folder, `K` toolkit,
@@ -150,9 +152,10 @@ on the next start, never under a running model. 128K is the standard.
 - `U` installs a newer `hyper.exe`. The current engine is copied to `backup\`
   first. Models, presets, tokenizer packs, expert profiles, logs and
   `build.json` are not touched.
-- `S` builds an engine from a source folder, after saving the current binary.
+- `F` builds an engine from a source folder, after saving the current binary.
 - `1`..`5` restore a saved engine, after saving the current binary.
-- `C` or `Enter` opens the CPU core picker. It writes the list the engine gets.
+- `C` or `Enter` opens the CPU core map. The picked cores are the list the
+  engine gets; the pin is Settings-only and is not a per-model field.
 - `M` migrates settings from an old lab; `O` opens the lab data folder.
 
 ## Task screen

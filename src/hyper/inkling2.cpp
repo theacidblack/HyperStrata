@@ -39,6 +39,11 @@ void Inkling2::load_geometry() {
     const bool asked_draft = opt_.draft;
     opt_.draft = false;
     need(opt_.batch == 0, "Inkling 2 runs one sequence (--batch is not supported for it yet)");
+    // "auto" is the lab's default for every family and means "place the model
+    // automatically", which for this one card is no split at all. Only an
+    // explicit split is refused, and the value is cleared so the shared loader
+    // does not try to cut the layers across devices.
+    if (opt_.layer_split == "auto") opt_.layer_split.clear();
     need(opt_.layer_split.empty(), "Inkling 2 runs on one card (--layer-split is not supported for it yet)");
     need(opt_.kv_format == KvFmt::kQ4_0 || !opt_.kv_given,
          "Inkling 2's attention caches are q4_0: --kv q4_0 (its only format)");
@@ -407,6 +412,8 @@ void Inkling2::assign_scratch() {
         ds_ring_ = fbuf((size_t) kDsRing * E);
         ds_frc_ = fbuf(E);
     }
+    // The attention's three inputs in Q8_1, a slot each: the projections of one input reuse its blocks
+    aq_ = fbuf((3 * n * kernels::native_q8_1_bytes(n_embd_) + sizeof(float) - 1) / sizeof(float));
 }
 
 // ---- the DSpark drafter: --draft-model, architecture dflash ----
@@ -793,16 +800,27 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     }
     dbg("attn_in", il, xin_[0], e);
 
-    lin(B.wq, x[0], q_, n);
-    lin(B.wk, x[1], kraw_, n);
-    lin(B.wv, x[2], vraw_, n);
-    lin(B.rel, x[0], rr_, n);
-    lin(B.gate, x[0], gate_, n);
-    lin(B.sink, x[0], sink_, n);
+    // The projections below quantize the input they read; a distinct input is quantized once here and its blocks are
+    // handed to every one of them.  A prompt batch (n >= kStageRows) has mmq_ make its own, so it gets none of this.
+    const size_t aq_row = kernels::native_q8_1_bytes(n_embd_);
+    void* xq[3] = {nullptr, nullptr, nullptr};
+    if (n < kStageRows) {
+        const int slots = x[0] == x[1] && x[0] == x[2] ? 1 : 3;
+        for (int j = 0; j < slots; ++j)
+            kernels::native_quantize_q8_1(x[j], (uint8_t*) aq_ + (size_t) j * rows_ * aq_row, n_embd_ * n, 1, st_);
+        for (int j = 0; j < 3; ++j) xq[j] = (uint8_t*) aq_ + (size_t) (j < slots ? j : 0) * rows_ * aq_row;
+    }
+
+    lin(B.wq, x[0], q_, n, xq[0]);
+    lin(B.wk, x[1], kraw_, n, xq[1]);
+    lin(B.wv, x[2], vraw_, n, xq[2]);
+    lin(B.rel, x[0], rr_, n, xq[0]);
+    lin(B.gate, x[0], gate_, n, xq[0]);
+    lin(B.sink, x[0], sink_, n, xq[0]);
     const float *kd = nullptr, *vd = nullptr;
     if (!B.swa) {
-        lin(B.k_dyn, x[1], kdyn_, n);
-        lin(B.v_dyn, x[2], vdyn_, n);
+        lin(B.k_dyn, x[1], kdyn_, n, xq[1]);
+        lin(B.v_dyn, x[2], vdyn_, n, xq[2]);
         kd = kdyn_;
         vd = vdyn_;
     }

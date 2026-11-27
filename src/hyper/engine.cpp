@@ -184,20 +184,99 @@ int stay_near(const std::vector<std::pair<const uint8_t*, size_t>>& spans, const
 }
 
 #ifdef _WIN32
-// The spans' bytes read through the file cache, 16 MiB a request, into a buffer that is thrown away.  A span that
-// is not in the model's files (a draft's own file) or a read that fails is left to map_pages()'s faults.
+// A byte of every page of a span of the mapped files, read: its pages come into this process.
+void touch_pages(const uint8_t* p, size_t n);
+
+// One span's bytes, read and then their pages touched, a window at a time: the
+// drive fills the cache while this thread takes the window it just read into its
+// page table, so the read time and the fault time overlap instead of adding.
+// A span is one expert's gate, up and down or a run of experts, never a hole, so
+// one window is inside one file.
+//
+// The handle carries no cache hint on purpose. FILE_FLAG_SEQUENTIAL_SCAN tells
+// the cache manager to discard pages behind the reader, and those pages are the
+// ones the mapping reads while a prompt runs.
+void warm_stream(const std::vector<std::pair<const uint8_t*, size_t>>& spans, const Shards& model,
+                 const std::atomic<bool>& quit, WarmProgress* prog, size_t first, size_t last,
+                 bool prefetch) {
+    constexpr size_t kChunk = size_t(32) << 20;   // one request, and the window touched after it
+    constexpr size_t kBatch = size_t(64) << 20;   // a prefetch range
+#ifdef _WIN32
+    std::vector<HANDLE> files(prefetch ? 0 : model.paths().size(), INVALID_HANDLE_VALUE);
+    std::vector<uint8_t> buf(prefetch ? 0 : kChunk);
+#endif
+    for (size_t si = first; si < last && !quit.load(std::memory_order_relaxed); ++si) {
+        const auto& s = spans[si];
+#ifdef _WIN32
+        if (prefetch) {
+            for (size_t at = 0; at < s.second; at += kBatch) {
+                if (quit.load(std::memory_order_relaxed)) return;
+                const size_t n = std::min(kBatch, s.second - at);
+                WIN32_MEMORY_RANGE_ENTRY e{};
+                e.VirtualAddress = (PVOID) (s.first + at);
+                e.NumberOfBytes = (SIZE_T) n;
+                PrefetchVirtualMemory(GetCurrentProcess(), 1, &e, 0);
+                touch_pages(s.first + at, n);
+                if (prog) prog->add(n);
+            }
+            continue;
+        }
+        const auto [file, off] = model.place(s.first);
+        HANDLE* h = nullptr;
+        if (file >= 0) {
+            h = &files[(size_t) file];
+            if (*h == INVALID_HANDLE_VALUE)
+                *h = CreateFileA(model.paths()[(size_t) file].c_str(), GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (*h == INVALID_HANDLE_VALUE) h = nullptr;
+        }
+        for (size_t at = 0; at < s.second; at += kChunk) {
+            if (quit.load(std::memory_order_relaxed)) goto done;
+            const size_t n = std::min(kChunk, s.second - at);
+            if (h) {
+                OVERLAPPED o{};
+                o.Offset = (DWORD) (off + at);
+                o.OffsetHigh = (DWORD) ((off + at) >> 32);
+                DWORD got = 0;
+                if (!ReadFile(*h, buf.data(), (DWORD) n, &got, &o)) h = nullptr;   // the touch below reads it
+            }
+            touch_pages(s.first + at, n);
+            if (prog) prog->add(n);
+        }
+#else
+        (void) prefetch;
+        constexpr size_t kWindow = size_t(16) << 20;
+        for (size_t at = 0; at < s.second; at += kWindow) {
+            if (quit.load(std::memory_order_relaxed)) return;
+            const size_t n = std::min(kWindow, s.second - at);
+            touch_pages(s.first + at, n);
+            if (prog) prog->add(n);
+        }
+#endif
+    }
+#ifdef _WIN32
+done:
+    for (HANDLE fh : files)
+        if (fh != INVALID_HANDLE_VALUE) CloseHandle(fh);
+#endif
+}
+
+// The bytes that go to the card, read once through the file cache in large
+// requests before the copy: a copy straight from the mapping faults a page at a
+// time (0.36 GiB/s measured on the lab's NVMe).
 void read_cached(const std::vector<std::pair<const uint8_t*, size_t>>& spans, const Shards& model,
-                 const std::atomic<bool>& quit) {
-    constexpr size_t kPiece = size_t(1) << 24;
+                 const std::atomic<bool>& quit, size_t first, size_t last) {
+    constexpr size_t kPiece = size_t(32) << 20;
     std::vector<HANDLE> files(model.paths().size(), INVALID_HANDLE_VALUE);
     std::vector<uint8_t> buf(kPiece);
-    for (const auto& s : spans) {
+    for (size_t si = first; si < last && si < spans.size(); ++si) {
+        const auto& s = spans[si];
         const auto [file, off] = model.place(s.first);
         if (file < 0) continue;
         HANDLE& h = files[(size_t) file];
         if (h == INVALID_HANDLE_VALUE)
-            h = CreateFileA(model.paths()[(size_t) file].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            h = CreateFileA(model.paths()[(size_t) file].c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            nullptr, OPEN_EXISTING, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) continue;
         for (size_t at = 0; at < s.second && !quit.load(std::memory_order_relaxed); at += kPiece) {
             OVERLAPPED o{};
@@ -221,30 +300,61 @@ void touch_pages(const uint8_t* p, size_t n) {
 
 // The mapped file's pages come into this process's page table as they are first read, a fault every few pages,
 // and an expert read through those faults arrives at half the speed: 21.0 against 11.0 ms a token for GLM 5.3
-// Flash's CPU experts on the two-socket Xeon, while every expert a token meets is new to the process.  So one
-// thread reads a byte of every page of the CPU's experts, once, beside whatever the engine is doing: the 100 GiB of a
-// model that the file cache holds take it 4 s.  What the cache does not hold is read from the disk here, not
-// while a token waits.
+// Flash's CPU experts on the two-socket Xeon, while every expert a token meets is new to the process.  So the
+// spans are read once, beside whatever the engine is doing: the 100 GiB of a model that the file cache holds take
+// it 4 s.  What the cache does not hold is read from the disk here, not while a token waits.
 //
 // On Windows a fault reads only a few pages from the disk: 1.3 GB/s from a laptop's SSD, so the 10 GiB of experts
 // the file cache did not hold took 10 s, and an answer asked meanwhile came at half speed.  The same bytes read
 // through the file cache come at 3.2 GB/s (it reads ahead in large requests), and the mapping shares the cache's
-// pages, so a second thread reads the spans from the file (read_cached()) while this one touches them: from an
-// empty cache it runs ahead and the touches find the pages in memory.  When the cache holds them it only copies
-// what it reads, beside the touches.  PrefetchVirtualMemory() returns at once and brings nothing in.
+// pages, so the spans are read from the file and then touched.  Four streams took 16.8 s off a cold 15.9 GiB
+// load on the lab's NVMe: the drive serves several queues better than one, and the touch pass then finds the
+// pages in memory.  PrefetchVirtualMemory() returns at once and brings nothing in.
+void warm_span(const std::pair<const uint8_t*, size_t>& s, const std::atomic<bool>& quit, WarmProgress* prog) {
+    constexpr size_t kLook = size_t(16) << 20;
+    for (size_t at = 0; at < s.second; at += kLook) {
+        if (quit.load(std::memory_order_relaxed)) return;
+        const size_t n = std::min(kLook, s.second - at);
+        touch_pages(s.first + at, n);
+        if (prog) prog->add(n);
+    }
+}
+
 void map_pages(const std::vector<std::pair<const uint8_t*, size_t>>& spans, const Shards& model,
-               const std::atomic<bool>& quit) {
+               const std::atomic<bool>& quit, WarmProgress* prog = nullptr) {
+    if (spans.empty()) return;
+    // A thread per stream, each its own range of spans. One stream leaves the drive idle
+    // between requests; four keep its queues full and halve a cold load.
+    constexpr int kStreams = 4;
+    // STRATA_WARM=prefetch reads the windows with PrefetchVirtualMemory instead of
+    // ReadFile: same pages, one syscall a window. Default: read and touch a window
+    // at a time. STRATA_WARM=twopass keeps the old whole-range read, then touch.
+    static const char* const mode = std::getenv("STRATA_WARM");
+    const bool prefetch = mode && std::strcmp(mode, "prefetch") == 0;
+    const bool twopass = mode && std::strcmp(mode, "twopass") == 0;
+    const int n = (int) std::min<size_t>(kStreams, spans.size());
+    std::vector<std::thread> threads;
+    threads.reserve((size_t) n);
+    for (int t = 0; t < n; ++t) {
+        const size_t first = spans.size() * (size_t) t / (size_t) n;
+        const size_t last = spans.size() * (size_t) (t + 1) / (size_t) n;
+        threads.emplace_back([&, first, last] {
 #ifdef _WIN32
-    std::jthread reader(read_cached, std::cref(spans), std::cref(model), std::cref(quit));
+            if (twopass) {
+                read_cached(spans, model, quit, first, last);
+                for (size_t si = first; si < last && !quit.load(std::memory_order_relaxed); ++si)
+                    warm_span(spans[si], quit, prog);
+                return;
+            }
+            warm_stream(spans, model, quit, prog, first, last, prefetch);
 #else
-    (void) model;
+            (void) model; (void) prefetch; (void) twopass;
+            for (size_t si = first; si < last && !quit.load(std::memory_order_relaxed); ++si)
+                warm_span(spans[si], quit, prog);
 #endif
-    constexpr size_t kLook = size_t(1) << 24;   // `quit` is looked at every 16 MiB
-    for (const auto& s : spans)
-        for (size_t at = 0; at < s.second; at += kLook) {
-            if (quit.load(std::memory_order_relaxed)) return;
-            touch_pages(s.first + at, std::min(kLook, s.second - at));
-        }
+        });
+    }
+    for (std::thread& th : threads) th.join();
 }
 
 // The whole pages of a span of the mapped files leave this process's memory, for what the card has a copy of and
@@ -591,6 +701,16 @@ size_t ram_available() {
 
 }  // namespace
 
+void WarmProgress::add(size_t n) {
+    const size_t d = done.fetch_add(n, std::memory_order_relaxed) + n;
+    if (!total) return;
+    const int pct = (int) std::min<size_t>(100, d * 100 / total);
+    int was = shown.load(std::memory_order_relaxed);
+    const int step = pct / 10 * 10;
+    if (step > was && shown.compare_exchange_strong(was, step))
+        std::fprintf(stderr, "hyper: load: %d%% (warm)\n", step);
+}
+
 // One expert on its way into the cache.  The engine's thread asks, the follower copies and sends, and the engine's
 // thread gives it the slot once the upload has arrived.
 struct Engine::Swap {
@@ -612,7 +732,7 @@ Engine::~Engine() {
     next_.reset();
     OnCard here(device_, split_);
     map_quit_.store(true);
-    if (mapper_.joinable()) mapper_.join();
+    if (warm_thread_.joinable()) warm_thread_.join();
     {
         std::lock_guard<std::mutex> l(pool_m_);
         pool_quit_ = true;
@@ -1292,14 +1412,17 @@ float Engine::shape_f(const char* key) const {
 // One converter gives the block a token table or an output matrix of its own, which this engine does not run.
 void Engine::load_shape() {
     const MetaValue* nextn = meta_in(*gg_, "nextn_predict_layers");
+    if (nextn && nextn->u > 1)
+        throw std::runtime_error(opt_.model + " carries " + std::to_string(nextn->u) +
+                                 " nextn blocks (nextn_predict_layers); this engine guesses with one");
     n_layer_ = shape_i("block_count") - (nextn ? (int) nextn->u : 0);
     if (opt_.draft && opt_.window != 1) {
         const std::string probe = blk(n_layer_, "nextn.eh_proj.weight");
         if (nextn && nextn->u == 1 && gg_->find(probe)) block_ = gg_.get();
         else if (dg_ && dg_->find(probe)) block_ = dg_.get();
         else if (dg_)
-            throw std::runtime_error(opt_.draft_model + " has no block that guesses ahead for this model: no tensor " +
-                                     probe);
+            throw std::runtime_error(opt_.draft_model + " has no block that guesses ahead for " + opt_.model +
+                                     ": no tensor " + probe);
     }
     draft_ = block_ && !tensor(n_layer_, "nextn.embed_tokens.weight") &&
              !tensor(n_layer_, "nextn.shared_head_head.weight");
@@ -1461,12 +1584,11 @@ struct ArchName {
 };
 
 // The arch strings the GGUF files declare.  Clover is a qwen35moe model trained to also guess a block of tokens
-// at once (Qwen35); inkling2_loop is the 24-layer file of Inkling 2.
+// at once (Qwen35).
 constexpr ArchName kArchNames[] = {
     {"qwen35moe", Family::kQwen36, "qwen35moe"},
     {"clover_moe", Family::kQwen36, "clover_moe"},
     {"flint", Family::kFlint, "flint"},
-    {"inkling2_loop", Family::kInkling2, "Inkling 2"},
     {"inkling2", Family::kInkling2, "Inkling 2"},
 };
 
@@ -1754,6 +1876,92 @@ int64_t Engine::vram_free_mib() const {
 //
 // The line was 4 GiB while the two staging chunks held 1 GiB of pinned memory by now; they hold 128 MiB, and
 // the line moved with them, so that the same PC in the same state keeps the reserve it had.
+int Engine::cold_weight(int il) const {
+    // One call, one visit a layer unless the architecture loops a core: Inkling 2 runs its 12 core layers three
+    // times, so its core experts are worth three single-layer experts at a cold start.  Reading the visits the
+    // same way read() walks them keeps the weight right without a second arch branch in shared code.
+    if (visits() == hi_ - lo_) return 1;
+    int n = 0;
+    for (int l = lo_, v = 0; v < visits(); ++v, l = next_layer(l))
+        if (l == il) ++n;
+    return n > 0 ? n : 1;
+}
+
+double Engine::expert_rank(int il, size_t i) const {
+    double used = (prior_.empty() ? 0.0 : (double) prior_[i]) + (use_.empty() ? 0.0 : (double) use_[i]);
+    if (used == 0.0) used = (double) cold_weight(il);   // a cold start has no use yet: order by how often it runs
+    return used;
+}
+
+void Engine::start_warm(bool sync) {
+    warm_spans_.clear();
+    if (!warm_on_load_ || layers_.empty() || cached_ >= total_experts()) return;
+    struct CandW {
+        int il, e;
+        size_t bytes;
+        double value;
+    };
+    std::vector<CandW> out;
+    size_t all = 0;
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe) continue;
+        for (int e = 0; e < n_expert_; ++e) {
+            if (L.slot[(size_t) e]) continue;
+            const size_t bytes = L.gu2() + L.d_bytes;
+            const size_t i = il * (size_t) n_expert_ + (size_t) e;
+            const double used = expert_rank((int) il, i);
+            out.push_back({(int) il, e, bytes, used});
+            all += bytes;
+        }
+    }
+    if (!out.empty()) {
+        // One GiB stays free while the file is read, so the load itself never
+        // pushes the PC into its own paging. The model's own pages are the
+        // only copy: they are the mapped file, not a second buffer.
+        const size_t avail = ram_available();
+        constexpr size_t kReserve = size_t(1) << 30;
+        size_t budget = avail ? (avail > kReserve ? avail - kReserve : 0) : all;
+        if (budget > all) budget = all;
+        std::sort(out.begin(), out.end(), [](const CandW& a, const CandW& b) {
+            return a.value != b.value ? a.value > b.value : (a.il != b.il ? a.il < b.il : a.e < b.e);
+        });
+        std::vector<uint8_t> take(layers_.size() * (size_t) n_expert_, 0);
+        size_t got = 0;
+        for (const CandW& c : out) {
+            if (got >= budget) break;
+            if (c.bytes > budget - got) continue;   // a smaller expert may still fit
+            take[(size_t) c.il * n_expert_ + (size_t) c.e] = 1;
+            got += c.bytes;
+        }
+        std::vector<std::pair<const uint8_t*, size_t>> spans;
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            expert_runs(L, n_expert_,
+                        [&](int e) { return !L.slot[(size_t) e] && take[il * (size_t) n_expert_ + (size_t) e]; },
+                        [&](const uint8_t* p, size_t n) { spans.emplace_back(p, n); });
+        }
+        size_t bytes = 0;
+        for (const auto& s : spans) bytes += s.second;
+        if (bytes) {
+            warm_spans_ = std::move(spans);
+            warm_.done.store(0);
+            warm_.total = bytes;
+            warm_.shown.store(-1);
+            warm_started_ = std::chrono::steady_clock::now();
+            std::fprintf(stderr, "hyper: load: warming %.1f of %.1f GiB of experts into RAM%s\n",
+                         (double) bytes / (1 << 30), (double) all / (1 << 30),
+                         bytes < all ? "; the least used stay in the mapped file" : "");
+            if (sync) {
+                map_pages(warm_spans_, *gg_, map_quit_, &warm_);
+            } else {
+                warm_thread_ = std::thread([this] { map_pages(warm_spans_, *gg_, map_quit_, &warm_); });
+            }
+        }
+    }
+}
+
 void Engine::fill_expert_cache() {
     if (!opt_.gpu_experts || n_moe_ == 0) return;
     size_t free_b = 0, total_b = 0;
@@ -1803,7 +2011,7 @@ void Engine::fill_expert_cache() {
         slot_max_ = std::max(slot_max_, bytes);
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * n_expert_ + e;
-            const double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
+            const double used = expert_rank(il, i);
             cands.push_back({il, e, bytes, used / (double) bytes});
             all += bytes;
         }
@@ -1862,6 +2070,29 @@ void Engine::fill_expert_cache() {
     }
     std::sort(taken.begin(), taken.end(),
               [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
+    // The experts going to the card are read through the file cache in large
+    // requests first. A copy straight from the mapping faults a page at a time
+    // (0.36 GiB/s on the lab's NVMe, 12.6 s for 4.5 GiB); the same bytes read
+    // in 32 MiB requests come several times faster, and the copy then finds
+    // them in RAM. The pages are dropped once the upload has landed.
+    if (warm_on_load_) {
+        std::vector<std::pair<const uint8_t*, size_t>> card_spans;
+        for (const Cand& c : taken) {
+            const Layer& L = layers_[(size_t) c.il];
+            expert_bytes(L, c.e, c.e + 1,
+                         [&](const uint8_t* p, size_t n) { card_spans.emplace_back(p, n); });
+        }
+        size_t card_bytes = 0;
+        for (const auto& s : card_spans) card_bytes += s.second;
+        if (card_bytes > (size_t(64) << 20)) {
+            std::fprintf(stderr, "hyper: load: reading %.1f GiB for the card\n", (double) card_bytes / (1 << 30));
+            map_pages(card_spans, *gg_, map_quit_);
+            for (const auto& s : card_spans) uploaded_.emplace_back(s);
+        }
+    }
+    // The experts that do not go to VRAM are read once now, while the cache is
+    // being uploaded: the NVMe and the PCIe bus work at the same time, and a
+    // request after READY never waits on a cold file.
     for (const Cand& c : taken) {
         Layer& L = layers_[(size_t) c.il];
         uint8_t* s = exp_ + exp_at_;
@@ -1876,6 +2107,7 @@ void Engine::fill_expert_cache() {
         L.slot[e] = s;
         ++cached_;
     }
+    start_warm(false);
     if (full_bytes_ == 0) {
         full_bytes_ = arena;
         full_cached_ = cached_;
@@ -2436,6 +2668,10 @@ void Engine::follow(int written) {
 }
 
 void Engine::load(const Options& o) {
+    const auto t_load = std::chrono::steady_clock::now();
+    const auto since = [&t_load] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count();
+    };
     opt_ = o;
     asked_reserve_mib_ = o.vram_reserve_mib;
     if (opt_.max_context < 16) throw std::runtime_error("the context must be at least 16 tokens");
@@ -2463,6 +2699,12 @@ void Engine::load(const Options& o) {
         std::fprintf(stderr, "hyper: STRATA_POLY_STREAM_STAGE: %s\n",
                      stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
     gg_ = std::make_unique<Shards>(opt_.model);
+    // The engine reads rope.freq_base only: a file that scales its rotary for a longer context is loaded unscaled.
+    const MetaValue* rope_type = meta_in(*gg_, "rope.scaling.type");
+    if ((rope_type && !(rope_type->type == MetaType::STRING && rope_type->s == "none")) ||
+        meta_in(*gg_, "rope.scaling.factor") || meta_in(*gg_, "rope.scaling.original_context_length"))
+        std::fprintf(stderr, "hyper: %s carries rope.scaling.type/factor/original_context_length; this engine ignores "
+                             "rope scaling, so the model may degrade past its trained context\n", opt_.model.c_str());
     if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1) dg_ = std::make_unique<Shards>(opt_.draft_model);
     // q4_0 is the format this fork tests and ships, and no --kv means it for the three families that run it.  Inkling 2
     // sets its own default in load_geometry(), where its own refusal lives.
@@ -2564,8 +2806,13 @@ void Engine::load(const Options& o) {
         n_moe_ = 0;
         dense_at_ = 0;
         begin_pass();
-        for (int il = 0; il < n_all; ++il)
+        for (int il = 0; il < n_all; ++il) {
             if (runs(il)) load_layer(il);
+            // The lab's load screen reads this line. Pass 0 only sizes the
+            // arena, so the weights' own progress is pass 1 over the layers.
+            if (pass == 1 && (il + 1 == n_all || ((il + 1) * 10) / n_all != (il * 10) / n_all))
+                std::fprintf(stderr, "hyper: load: %d%% (weights)\n", ((il + 1) * 10 / n_all) * 10);
+        }
         if (hi_ == n_layer_) {
             const TensorInfo* norm = gg_->find("output_norm.weight");
             if (const Names* a = norm ? nullptr : tensor_alias("output_norm.weight"))
@@ -2584,6 +2831,7 @@ void Engine::load(const Options& o) {
             zero_vram(dense_, dense_bytes_ + 256);   // between the tensors: kTail
         }
     }
+    std::fprintf(stderr, "hyper: load: weights mapped in %.1f s\n", since());
 
     // A guess needs the recurrent layers' state as it was before it.  Where that is a copy in VRAM for every
     // guess of a window, a window is four tokens: the copies come out of what the experts would have.  A model
@@ -2601,8 +2849,11 @@ void Engine::load(const Options& o) {
                    !split_;
     if (block_guess_) std::fprintf(stderr, "hyper: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
     alloc();
+    std::fprintf(stderr, "hyper: load: caches in %.1f s\n", since());
     if (!opt_.profile.empty()) read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
+    warm_on_load_ = true;
     fill_expert_cache();
+    std::fprintf(stderr, "hyper: load: expert cache in %.1f s\n", since());
     ensure_stage();
     // The weights and the expert cache are written on st_ now (h2d(), zero_vram()): the load is not over until
     // those are done, so that everything after it - a read of what the cache holds, the first request's cover()
@@ -2647,7 +2898,7 @@ void Engine::load(const Options& o) {
     mind_memory();
     // the routed experts in the mapped files, and of them the ones the CPU reads through the mapping: those the
     // card does not have, as many as Options::ram_experts_mib keeps
-    std::vector<std::pair<const uint8_t*, size_t>> spans, cpu;
+    std::vector<std::pair<const uint8_t*, size_t>> spans;
     const auto to = [](auto& v) { return [&v](const uint8_t* p, size_t n) { v.emplace_back(p, n); }; };
     outside_bytes_ = 0;
     for (const Layer& L : layers_)
@@ -2659,17 +2910,10 @@ void Engine::load(const Options& o) {
     // mapping, experts that do not fit are read back a fault at a time: on the lab's machine held to 12 GB, Qwen3.6
     // UD-Q3_K_M wrote 51, 73 and 99 tokens/s (a chat, after a 24,000-token prompt, a chat again) with every expert
     // mapped and 61, 88 and 120 with a budget of 6 GiB.
-    if (opt_.ram_experts_mib < -1) {
-        constexpr size_t kRamHeadroom = size_t(4) << 30;
-        const size_t avail = ram_available();
-        opt_.ram_experts_mib = -1;
-        if (avail && !opt_.lock_experts && outside_bytes_ + kRamHeadroom > avail) {
-            opt_.ram_experts_mib = std::max<int64_t>(1024, (int64_t) ((avail > kRamHeadroom ? avail - kRamHeadroom : 0) >> 20));
-            std::fprintf(stderr, "hyper: %.1f GiB of RAM free for %.1f GiB of experts outside VRAM: they do not fit, "
-                                 "so the ones used most stay in RAM (--ram-experts-mib -1 maps them all)\n",
-                         (double) avail / (1 << 30), (double) outside_bytes_ / (1 << 30));
-        }
-    }
+    // The default is the whole file mapped: VRAM takes the experts that fit,
+    // and the CPU reads the rest through the mapping. No second buffer, no
+    // copy of the experts in RAM. --ram-experts-mib still asks for a pool when
+    // the user wants one explicitly.
     if (opt_.ram_experts_mib >= 0) {
         // each size of slot takes the share of the budget its experts outside VRAM have of all of those
         pool_size_of_.assign(layers_.size(), 0);
@@ -2738,8 +2982,6 @@ void Engine::load(const Options& o) {
         const Layer& L = layers_[il];
         if (!L.moe) continue;
         expert_bytes(L, 0, n_expert_, to(spans));
-        const uint8_t* k = keep.data() + il * (size_t) n_expert_;
-        expert_runs(L, n_expert_, [&](int e) { return !L.slot[(size_t) e] && k[e]; }, to(cpu));
     }
     if (!workers_) {   // a later card's engine has the first one's
         if (opt_.stay_near) {   // before any thread that reads the experts is started
@@ -2761,12 +3003,31 @@ void Engine::load(const Options& o) {
                 if (!layers_[il].slot[(size_t) e]) outside.emplace_back((int) il, e);
     }
     // nothing is read from the files when every expert is in VRAM
-    if (!all_cached()) {
-        mapper_ = std::thread([this, cpu = std::move(cpu), outside = std::move(outside)] {
-            map_pages(cpu, *gg_, map_quit_);
-            if (!outside.empty()) lock_outside(outside);
-        });
+    if (warm_thread_.joinable()) {
+        warm_thread_.join();
+        warm_on_load_ = false;
+        const double ws = std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_started_).count();
+        std::fprintf(stderr, "hyper: load: 100%% (warm)\n");
+        std::fprintf(stderr, "hyper: load: %.1f GiB warm in %.1f s\n", (double) warm_.total / (1 << 30), ws);
+        warm_spans_.clear();
+        if (!outside.empty()) lock_outside(outside, " (--lock-experts)");
+        else hold_experts();
+    } else if (!all_cached()) {
+        // No thread ran (the card had no room to fill, or a resize): read the
+        // same chosen set on this thread. One copy, the file's own pages.
+        start_warm(true);
+        if (!warm_spans_.empty()) {
+            std::fprintf(stderr, "hyper: load: 100%% (warm)\n");
+            std::fprintf(stderr, "hyper: load: %.1f GiB warm in %.1f s\n", (double) warm_.total / (1 << 30),
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_started_).count());
+            warm_spans_.clear();
+        }
+        if (!outside.empty()) lock_outside(outside, " (--lock-experts)");
+        else hold_experts();
+    } else {
+        hold_experts();
     }
+    warm_on_load_ = false;
 }
 
 void Engine::load_drafter() {
@@ -3069,10 +3330,10 @@ void Engine::load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t 
 // that half still held LFM2.5's first short chat to 61 tokens/s in place of 67, so it goes then only under the RAM
 // budget: Qwen3.6 held 5.3 GiB after the load with --ram-experts-mib 3072 in place of 7.1.  Under the budget all of
 // the card's experts go: one the cache moves out comes to the CPU through pool_, read from the files.
-// Options::lock_experts, on mapper_ once map_pages() is done: the experts outside VRAM at the load, locked one by
+// Options::lock_experts, on the warm thread once map_pages() is done: the experts outside VRAM at the load, locked one by
 // one so that relock() knows which are.  Windows locks no more pages than the working-set minimum leaves room
 // for, so it is raised once, by those experts and 512 MiB for the rest of the process.  It says what it got.
-void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside) {
+void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside, const char* why) {
     size_t want = 0, got = 0;
     for (const auto& [il, e] : outside)
         expert_bytes(layers_[(size_t) il], e, e + 1, [&](const uint8_t*, size_t n) { want += n; });
@@ -3104,25 +3365,83 @@ void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside) {
     }
     const double gib = 1.0 / (1ull << 30);
     if (!refused) {
-        std::fprintf(stderr, "hyper: %.1f GiB of experts outside VRAM locked in RAM (--lock-experts)\n",
-                     want * gib);
+        std::fprintf(stderr, "hyper: %.1f GiB of experts outside VRAM held in RAM%s\n", want * gib,
+                     why ? why : "");
     } else {
 #ifdef _WIN32
-        char why[64];
-        std::snprintf(why, sizeof why, "VirtualLock refused the rest (error %lu)", GetLastError());
+        char reason[64];
+        std::snprintf(reason, sizeof reason, "VirtualLock refused the rest (error %lu)", GetLastError());
 #else
-        char why[96];
+        char reason[96];
         rlimit r{};
         if (getrlimit(RLIMIT_MEMLOCK, &r) == 0 && r.rlim_cur != RLIM_INFINITY)
-            std::snprintf(why, sizeof why, "mlock refused the rest: ulimit -l is %llu MiB",
+            std::snprintf(reason, sizeof reason, "mlock refused the rest: ulimit -l is %llu MiB",
                           (unsigned long long) (r.rlim_cur >> 20));
         else
-            std::snprintf(why, sizeof why, "mlock refused the rest");
+            std::snprintf(reason, sizeof reason, "mlock refused the rest");
 #endif
-        std::fprintf(stderr, "hyper: --lock-experts locked %.1f of the %.1f GiB of experts outside VRAM; %s, "
-                             "so they stay in the file cache\n", got * gib, want * gib, why);
+        std::fprintf(stderr, "hyper: %.1f of the %.1f GiB of experts outside VRAM held in RAM; %s, "
+                             "so they stay in the file cache\n", got * gib, want * gib, reason);
     }
     locks_ready_.store(true, std::memory_order_release);
+}
+
+// The experts outside VRAM are held in RAM for the whole run. Their pages are
+// the mapped file's own pages, so this is one copy, not a pool: the lock only
+// keeps a page that is already the file's from leaving the working set. Left to
+// the cache, those pages come back a fault at a time while a prompt is read.
+// The set is ordered by use, so when the whole set does not fit, the least used
+// experts are the ones left in the mapping: the slowest tier gets the coldest
+// data. 512 MiB stays free after the load, the owner's floor.
+void Engine::hold_experts() {
+    static const bool off = [] {
+        const char* v = std::getenv("STRATA_HOLD_EXPERTS");
+        return v && v[0] == '0';
+    }();
+    if (off || layers_.empty() || all_cached()) return;
+    if (!locked_.empty()) return;   // --lock-experts already did it, its own way
+    struct Held {
+        int il, e;
+        size_t bytes;
+        double value;
+    };
+    std::vector<Held> cand;
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe) continue;
+        for (int e = 0; e < n_expert_; ++e) {
+            if (L.slot[(size_t) e]) continue;
+            const size_t i = il * (size_t) n_expert_ + (size_t) e;
+            const double used = expert_rank((int) il, i);
+            cand.push_back({(int) il, e, L.gu2() + L.d_bytes, used});
+        }
+    }
+    if (cand.empty()) return;
+    std::sort(cand.begin(), cand.end(), [](const Held& a, const Held& b) {
+        return a.value != b.value ? a.value > b.value : (a.il != b.il ? a.il < b.il : a.e < b.e);
+    });
+    constexpr size_t kFloor = size_t(512) << 20;
+    std::vector<std::pair<int, int>> list;
+    size_t want = 0;
+    int seen = 0;
+    for (const Held& c : cand) {
+        // The pages warm read are already this process's: locking them costs no new memory, so a free-RAM test
+        // would refuse the very set warm just brought in (it left about 1 GiB free).  Sample the floor instead,
+        // and let VirtualLock stop when the PC cannot hold another page.
+        if (((++seen) & 255) == 0) {
+            const size_t free_now = ram_available();
+            if (free_now && free_now < kFloor) break;
+        }
+        list.emplace_back(c.il, c.e);
+        want += c.bytes;
+    }
+    if (list.empty()) {
+        std::fprintf(stderr, "hyper: no RAM free to hold the experts outside VRAM; they stay in the mapped "
+                             "file\n");
+        return;
+    }
+    locked_.assign(layers_.size() * (size_t) n_expert_, 0);
+    lock_outside(list, list.size() == cand.size() ? " (the whole set)" : " (the most used; the rest stay mapped)");
 }
 
 // Options::lock_experts, between requests: the experts the cache took since are unlocked, then the ones it gave

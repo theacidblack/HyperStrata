@@ -35,14 +35,13 @@ Save this as `settings\qwen36-q4.json`. Change every path to your own.
   "exe": "build/hyper.exe",
   "cwd": ".",
   "tokenizer": "packs/my-model/tokenizer",
-  "model_name": "Qwen3.6-35B-A3B-MTP-UD-Q4_K_M",
+  "model_name": "Qwen3.6-35B-A3B-UD-Q4_K_M",
   "log": "logs/qwen36.log",
   "port": 8080,
   "args": [
     "--model", "<models>/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
     "--max-context", "131072",
     "--threads", "6",
-    "--cpu-cores", "2-7",
     "--prompt-batch", "1024",
     "--window", "8",
     "--expert-profile", "packs/my-model/expert-profile.txt",
@@ -70,7 +69,6 @@ Save this as `settings\qwen36-q4.json`. Change every path to your own.
 | `--model` | the GGUF file | yes | yes | yes |
 | `--max-context` | tokens the attention caches hold | 131072 | 131072 | 131072 |
 | `--threads` | CPU threads for the experts outside VRAM | 6 | 6 | 6 |
-| `--cpu-cores` | keep the work on physical cores | `2-7` | `2-7` | `2-7` |
 | `--prompt-batch` | prompt tokens read at a time | 1024 | 1024 | 1024 |
 | `--window` | tokens that go through the model at once during an answer | 8 | default | default |
 | `--kv` | attention cache format | `q4_0` | `q4_0` | `q4_0` only |
@@ -82,11 +80,26 @@ Save this as `settings\qwen36-q4.json`. Change every path to your own.
 | `--attn-requant` | Inkling attention matrices quantized again at load | no | no | optional |
 | `--loop-bf16` | Inkling loop controllers in BF16 | no | no | optional |
 
-- `--kv q4_0` is the change of this fork. It works for all four families and is the only format
+- `--kv q4_0` is the change of this fork. It works for all three families and is the only format
   for Inkling-2.
 - Sampling lives in the JSON `sampling` block, not in engine flags.
-- `--cpu-cores` and `--cpu-threads` are Windows only. Use one or the other.
+- The CPU core pin is Settings only, on the core map. It is not a launcher field; the lab
+  appends it to the run config.
 - The full option list is in [ENGINE.md](ENGINE.md).
+
+### A flag the engine refuses
+
+The engine is the only authority on what it runs. When it stops before `READY` with a message
+that names one option and says the option is unknown or not supported, the server:
+
+- removes that option and its value from the run config;
+- writes the edited config back and leaves one backup copy;
+- writes `<config>.gate.json` beside the config, naming the flags it removed;
+- starts the engine again, up to six times in one start.
+
+An error that names no option stops the start as before. The lab reads the sidecar, drops the
+same flags from the model's launcher, and deletes the sidecar, so the next start does not repeat
+the message.
 
 ### Server settings
 

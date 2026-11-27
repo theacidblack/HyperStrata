@@ -251,6 +251,16 @@ function Heat-Pct([double]$part, [double]$whole) {
     return (($part / $whole) * 100).ToString("0.0", [Globalization.CultureInfo]::InvariantCulture) + "%"
 }
 
+# The heat ramp: dim, the theme's accent, amber, then red. The bar's colour is
+# the layer's or expert's share of the busiest one, so the eye finds the hot
+# rows without reading a number.
+function Heat-Col([double]$f) {
+    if ($f -ge 0.72) { return $script:Bad }
+    if ($f -ge 0.42) { return $script:Warn }
+    if ($f -ge 0.10) { return $script:Accent }
+    return $script:Dim
+}
+
 # The layer column is formatted once per file, bar width and busiest layer. A
 # repaint reads the cache; moving the cursor reformats one row. Formatting 49
 # rows inside a frame was the whole cost of this page.
@@ -263,7 +273,7 @@ function Heat-LayerBase($d, [int]$barW, [long]$maxRow) {
         $v = [long]$d.RowSum[$li]
         $frac = [double]$v / [double][Math]::Max(1, $maxRow)
         $pct = Heat-Pct $v $d.Total
-        $rows[$li] = "    " + (Mute (PadT ("L" + $li) 4)) + (C $script:RuleLine (Bar $frac $barW)) + "  " + (Mute (PadL $pct 6))
+        $rows[$li] = "    " + (Mute (PadT ("L" + $li) 4)) + (C $script:Accent2 (Bar $frac $barW)) + "  " + (Mute (PadL $pct 6))
     }
     $script:HeatLayerCache = @{ Key = $key; Rows = $rows }
     return $rows
@@ -273,7 +283,7 @@ function Heat-LayerSel($d, [int]$l, [int]$barW, [long]$maxRow) {
     $v = [long]$d.RowSum[$l]
     $frac = [double]$v / [double][Math]::Max(1, $maxRow)
     $pct = Heat-Pct $v $d.Total
-    return (Marker $true) + (CB $script:Accent (PadT ("L" + $l) 4)) + (C $script:Accent (Bar $frac $barW)) + "  " + (C $script:Text (PadL $pct 6))
+    return (Marker $true) + (CB $script:Accent (PadT ("L" + $l) 4)) + (C $script:Accent (Bar $frac $barW)) + "  " + (CB $script:Accent (PadL $pct 6))
 }
 
 # One layer row: its number, a bar of its share against the busiest layer, and
@@ -345,7 +355,7 @@ function Get-HeatView($d, $lay, [string]$title, [string]$fam, [switch]$Offline) 
 
         # Layer list, windowed to the cursor.
         $room = [Math]::Max(3, $lay.Body - 4)
-        $first = Win-Start $curL $room $L
+        $first = Win-Start-Mid $curL $room $L
         $label = Win-Label $first $room $L
         [void]$left.Add((Section "LAYERS" $(if ($label) { $label.Trim() } else { "w/s chooses" })))
         $barW = [Math]::Max(8, $lw - 16)
@@ -359,25 +369,27 @@ function Get-HeatView($d, $lay, [string]$title, [string]$fam, [switch]$Offline) 
         $off = $curL * $E
         for ($ei = 0; $ei -lt $E; $ei++) { if ($d.Matrix[$off + $ei] -gt 0) { $used++ } }
         [void]$right.Add((Section ("LAYER " + $curL) ("expert " + $curE)))
-        [void]$right.Add((Field "uses" (C $script:Text (Heat-Num $d.RowSum[$curL]))))
-        [void]$right.Add((Field "experts" ((C $script:Text "$used") + (Mute (" of $E used")))))
-        [void]$right.Add((Field "peak" (C $script:Text (Heat-Num $d.Peak))))
+        [void]$right.Add((Field "uses" ((C $script:Text (Heat-Num $d.RowSum[$curL])) + (Mute ("   " + (Heat-Pct $d.RowSum[$curL] $d.Total) + " of all")))))
+        [void]$right.Add((Field "experts" ((C $script:Text "$used") + (Mute (" of $E used")) + "   " + (Mute "peak ") + (C $script:Text (Heat-Num $d.Peak)))))
         $ev = [long]$d.Matrix[$off + $curE]
         [void]$right.Add("")
         [void]$right.Add((Section ("EXPERT " + $curE)))
         [void]$right.Add((Field "uses" ((C $script:Text (Heat-Num $ev)) + (Mute ("   " + (Heat-Pct $ev $d.RowSum[$curL]) + " of this layer")))))
         [void]$right.Add("")
-        [void]$right.Add((Section "TOP EXPERTS" "this layer"))
-        $top = @(Heat-TopExperts $d $curL ([Math]::Max(3, $rw - 2)))
+        [void]$right.Add((Section "TOP EXPERTS" ("layer " + $curL)))
+        $topCount = [Math]::Max(3, $lay.Body - $right.Count - 1)
+        $top = @(Heat-TopExperts $d $curL $topCount)
         if ($top.Count -eq 0) {
             [void]$right.Add((Pad (Mute "no expert in this layer was used")))
         } else {
             $maxTop = [long]$top[0].V
-            $bw = [Math]::Max(6, $rw - 24)
+            $bw = [Math]::Max(10, [Math]::Min(28, $rw - 26))
             foreach ($t in $top) {
                 $fr = [double]$t.V / [double][Math]::Max(1, $maxTop)
-                $line = (PadL "$($t.E)" 4) + "  " + (Bar $fr $bw) + "  " + (PadL (Heat-Num $t.V) 7)
-                if ($t.E -eq $curE) { $line = (C $script:Accent $line) } else { $line = (Mute $line) }
+                $bar = (C (Heat-Col $fr) (Bar $fr $bw))
+                $mark = "  "
+                if ($t.E -eq $curE) { $mark = (C $script:Accent "> ") }
+                $line = $mark + (C $script:Text (PadL "$($t.E)" 4)) + " " + $bar + " " + (C $script:Text (PadL (Heat-Num $t.V) 9))
                 [void]$right.Add($line)
             }
         }
@@ -459,9 +471,61 @@ function Screen-Experts($lay) {
     }
     if ($script:ExpFam -ge $fams.Count) { $script:ExpFam = 0 }
     if ($script:ExpFam -lt 0) { $script:ExpFam = 0 }
+    # First visit: the family whose profile was written last, which is the model
+    # this PC ran most recently, not whichever row sorts first.
+    if (-not $script:HeatFamInit) {
+        $script:HeatFamInit = $true
+        $best = -1
+        $bestAt = [datetime]::MinValue
+        for ($i = 0; $i -lt $fams.Count; $i++) {
+            $pf = Join-Path $Packs ($fams[$i] + "\expert-profile.txt")
+            try {
+                $fi = New-Object System.IO.FileInfo $pf
+                if ($fi.Exists -and $fi.Length -gt 0 -and $fi.LastWriteTimeUtc -gt $bestAt) {
+                    $bestAt = $fi.LastWriteTimeUtc
+                    $best = $i
+                }
+            } catch { }
+        }
+        # The model this lab started last comes first: its profile is the one
+        # the user just made. The newest file is the fallback.
+        if ($script:LastRunId) {
+            foreach ($m in @($script:Cat.models)) {
+                if ("$($m.id)" -eq "$($script:LastRunId)") {
+                    $lk = Get-PackKey $m
+                    for ($i = 0; $i -lt $fams.Count; $i++) { if ($fams[$i] -eq $lk) { $best = $i; break } }
+                    break
+                }
+            }
+        }
+        # Otherwise the newest profile, which is the model that ran most
+        # recently on this PC; not whichever catalog row sorts first.
+        if (-not $running -and $best -ge 0) {
+            $script:ExpFam = $best
+            $script:ExpL = 0; $script:ExpE = 0
+            Reset-HeatCaches
+        }
+    }
     $fam = $fams[$script:ExpFam]
     $file = Join-Path $Packs ($fam + "\expert-profile.txt")
     $d = Get-HeatProfileTick $file
+    # A new profile opens on the busiest layer, not on L0, which is often unused:
+    # the first view shows the top experts and their bars, not an empty panel.
+    if ($d -and $d.HasData) {
+        $akey = "$($d.Key)|$fam"
+        if ($script:HeatAutoKey -ne $akey) {
+            $script:HeatAutoKey = $akey
+            if ([long]$d.RowSum[0] -eq 0) {
+                $bestL = 0
+                for ($i = 1; $i -lt [int]$d.Layers; $i++) {
+                    if ([long]$d.RowSum[$i] -gt [long]$d.RowSum[$bestL]) { $bestL = $i }
+                }
+                $script:ExpL = $bestL
+            }
+            $topOne = @(Heat-TopExperts $d ([int]$script:ExpL) 1)
+            if ($topOne.Count -gt 0) { $script:ExpE = [int]$topOne[0].E }
+        }
+    }
 
     $title = ""
     if ($running -and "$($si.Model)") { $title = "$($si.Model)" }

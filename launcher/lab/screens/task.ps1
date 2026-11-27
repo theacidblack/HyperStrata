@@ -77,6 +77,7 @@ function Screen-Task($lay) {
         [void]$body.Add((Pad (Mute "B on Build starts a build; this screen shows it.")))
         return @{ Body = @($body); Hint = ""; Title = "Task" }
     }
+    if ($t.Load) { return (Screen-Load $lay) }
 
     $spin = "|/-\"
     $span = (Get-Date) - $t.Started
@@ -197,7 +198,12 @@ function Screen-Task($lay) {
         [void]$body.Add((Pad (C $script:Bad $failMsg)))
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
     }
-    $hint = (Get-ScreenHints "Task" $lay.Inner)
+    # X only exists while the task runs; R only after a successful build that
+    # left a model running. The bar never offers a key that does nothing.
+    $hide = @()
+    if ($t.Done) { $hide += "x" }
+    if (-not ($t.Done -and $t.Ok -and $t.Build)) { $hide += "r" }
+    $hint = (Get-ScreenHints "Task" $lay.Inner @() $hide)
     return @{ Body = @($body); Hint = $hint; Title = $t.Title }
 }
 
@@ -299,4 +305,283 @@ function Handle-TaskKey($k) {
         return
     }
     if ($kn -eq "Delete") { Toast "this screen has nothing to remove"; return }
+}
+
+# --- model load and unload ---------------------------------------------------
+#
+# A model start is not a build log: it is one wait with a beginning, a few
+# phases and an end. The screen names the model, shows the phase it is in, and
+# never fakes a percentage the engine did not report. A new GGUF gets the extra
+# tokenizer-and-template phase, because that is the time it really spends.
+
+function Center-Row([string]$s, [int]$w) {
+    $n = $w - (Vis $s).Length
+    if ($n -le 0) { return (Fit $s $w) }
+    return ((" " * [int][Math]::Floor($n / 2)) + $s)
+}
+
+# A flowing equaliser: two sines, one slow and one fast, in the block ramp.
+# The engine writes its own progress to <id>.engine.log, not to the server's
+# stdout. The load screen tails that file too, so the bar has the engine's own
+# percentage and the one line under it is the engine's, not a copied one.
+function Update-LoadEngineLines($t) {
+    if (-not $t.Load -or -not $t.Load.Id) { return }
+    if ($t.Swap) { $t.LoadLines = @(); return }   # the old run's lines are not this load's
+    $f = Join-Path $Logs ("$($t.Load.Id).engine.log")
+    $st = $script:LoadTail
+    if (-not $st -or "$($st.File)" -ne "$f") {
+        $st = @{ File = "$f"; Len = [long]0; Lines = @(); At = [datetime]::MinValue }
+        $script:LoadTail = $st
+    }
+    $now = Get-Date
+    if (($now - $st.At).TotalSeconds -lt 0.3) { $t.LoadLines = @($st.Lines); return }
+    $st.At = $now
+    if (-not (Test-Path -LiteralPath $f)) { $t.LoadLines = @(); return }
+    $fs = $null
+    try {
+        $fs = [IO.File]::Open($f, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        $len = $fs.Length
+        if ($len -lt $st.Len) { $st.Len = [long]0; $st.Lines = @() }
+        if ($len -gt $st.Len) {
+            [void]$fs.Seek($st.Len, [IO.SeekOrigin]::Begin)
+            $n = [int][Math]::Min([int64]1048576, $len - $st.Len)
+            $buf = New-Object byte[] $n
+            $read = $fs.Read($buf, 0, $n)
+            $st.Len += $read
+            $txt = [Text.Encoding]::UTF8.GetString($buf, 0, $read)
+            $lines = @($st.Lines)
+            foreach ($l in ($txt -split "`n")) {
+                $x = $l.TrimEnd("`r")
+                if ($x.Trim()) { $lines += $x }
+            }
+            if ($lines.Count -gt 300) { $lines = @($lines | Select-Object -Last 300) }
+            $st.Lines = $lines
+        }
+    } catch {
+    } finally {
+        if ($fs) { $fs.Close() }
+    }
+    $t.LoadLines = @($st.Lines)
+}
+
+function Get-LoadWave([int]$w, [double]$t, [double]$speed = 1.0) {
+    $chars = @($script:SparkChars)
+    $s = ""
+    for ($i = 0; $i -lt $w; $i++) {
+        $v = [Math]::Sin(($i - ($t * 16 * $speed)) * 0.23) + ([Math]::Sin(($i * 0.071) + ($t * 2.7)) * 0.8)
+        $k = [int][Math]::Round((($v + 1.8) / 3.6) * 7)
+        if ($k -lt 0) { $k = 0 }
+        if ($k -gt 7) { $k = 7 }
+        $s += $chars[$k]
+    }
+    return $s
+}
+
+function Get-LoadSpinner([double]$t) {
+    if ("$($script:Block)" -eq "#") {
+        $f = @("|", "/", "-", "\")
+        return $f[[int]([Math]::Floor($t * 8)) % 4]
+    }
+    $f = @([char]0x280B, [char]0x2819, [char]0x2839, [char]0x2838,
+           [char]0x283C, [char]0x2834, [char]0x2826, [char]0x2827,
+           [char]0x2807, [char]0x280F)
+    return [string]$f[[int]([Math]::Floor($t * 12)) % 10]
+}
+
+# The percentage the engine last wrote, or -1, and which pass it was.
+function Get-LoadPercent($t) {
+    $all = @($t.Lines) + @($t.LoadLines)
+    for ($i = $all.Count - 1; $i -ge 0 -and $i -ge ($all.Count - 120); $i--) {
+        if ("$($all[$i])" -match 'load:\s*(\d+)%\s*\((\w+)\)') {
+            return @{ Percent = [int]$Matches[1]; Kind = "$($Matches[2])" }
+        }
+    }
+    return @{ Percent = -1; Kind = "" }
+}
+
+function Get-LoadPhase($t) {
+    # A swap has no engine yet: the old one is still going down. Its own screen
+    # keeps the animation moving and names the wait, so the pause is visible work
+    # rather than a frozen page.
+    if ($t.Swap) {
+        return @{ Names = @("stopping the previous model", "weights", "warm", "server"); At = 0
+                  Detail = "stopping the previous model and freeing the card"; Percent = -1 }
+    }
+    $all = @($t.Lines) + @($t.LoadLines)
+    $joined = [string]::Join("`n", @($all | Select-Object -Last 60))
+    $names = @()
+    if ($t.Load -and $t.Load.First) { $names += "tokenizer + template" }
+    $iW = $names.Count; $names += "weights"
+    $iR = $names.Count; $names += "warm"
+    $iS = $names.Count; $names += "server"
+    $at = $iW
+    $detail = "preparing the run"
+    if ($t.Load -and $t.Load.First -and $t.Index -eq 0 -and -not $t.Done) {
+        $at = 0
+        $detail = "reading the GGUF vocabulary and its chat template"
+    } else {
+        $detail = "reading the weights into VRAM and RAM"
+        if ($joined -match 'warming .* into RAM') { $at = $iR; $detail = "warming the experts into RAM" }
+        if ($joined -match 'loaded in') { $at = $iS; $detail = "starting the server" }
+        if ($joined -match 'ready:\s+http') { $detail = "the server is up" }
+    }
+    if ($t.Done -and $t.Ok) { $at = $names.Count; $detail = "ready" }
+    if ($t.Done -and -not $t.Ok) { $detail = "the start failed" }
+    $lp = Get-LoadPercent $t
+    $pct = [int]$lp.Percent
+    if ($pct -ge 0 -and -not ($t.Done -and $t.Ok)) {
+        if ("$($lp.Kind)" -eq "warm") {
+            $detail = "warming the experts in RAM"
+            $at = $iR
+        } else {
+            $detail = "reading the weights into VRAM and RAM"
+            $at = $iW
+        }
+    }
+    return @{ Names = $names; At = $at; Detail = $detail; Percent = $pct }
+}
+
+function Screen-Load($lay) {
+    $t = $script:Task
+    $body = New-Object System.Collections.ArrayList
+    Update-LoadEngineLines $t
+    $info = Get-LoadPhase $t
+    $now = Get-Date
+    $span = $now - $t.Started
+    if ($t.Done -and $t.Ended) { $span = $t.Ended - $t.Started }
+    $secs = $span.TotalSeconds
+    $title = "the model"
+    if ($t.Load) { $title = "$($t.Load.Title)" }
+    $inner = $lay.Inner
+    $waveW = [Math]::Min([Math]::Max(20, $inner - 12), 76)
+    $ok = ($t.Done -and $t.Ok)
+    $bad = ($t.Done -and -not $t.Ok)
+    $col = $script:Accent
+    if ($ok) { $col = $script:Ok }
+    if ($bad) { $col = $script:Bad }
+    if ($t.Cancelled) { $col = $script:Warn }
+
+    $lead = [Math]::Max(1, [int][Math]::Floor(($lay.Body - 15) / 2))
+    for ($i = 0; $i -lt $lead; $i++) { [void]$body.Add("") }
+    [void]$body.Add((Center-Row (C $col (Get-LoadWave $waveW $secs)) $inner))
+    [void]$body.Add((Center-Row (C $script:Muted (Get-LoadWave $waveW ($secs + 1.7) 0.7)) $inner))
+    [void]$body.Add("")
+    [void]$body.Add((Center-Row (CB $script:Text (Trunc-End $title ([Math]::Max(12, $inner - 8)))) $inner))
+    $sub = "Qwen3.6"
+    if ($t.Load) {
+        $sub = "$($t.Load.Family)"
+        if ("$($t.Load.Arch)" -and "$($t.Load.Arch)" -ne "$($t.Load.Family)") { $sub += "   " + "$($t.Load.Arch)" }
+        if ($t.Load.Context) { $sub += "   " + ("{0:N0}" -f [int]$t.Load.Context) + " context" }
+    }
+    [void]$body.Add((Center-Row (Mute $sub) $inner))
+    [void]$body.Add("")
+
+    $spin = Get-LoadSpinner $secs
+    $line = (C $col $spin) + "  " + (C $script:Text $info.Detail)
+    [void]$body.Add((Center-Row $line $inner))
+
+    # The bar: the engine's own percentage when it has written one, else a
+    # sweeping head over a dim track. Never a number the engine did not report.
+    $barW = [Math]::Min([Math]::Max(16, $inner - 16), 62)
+    if ($ok) {
+        $barText = (C $script:Ok (Bar 1.0 $barW)) + (Mute "  100%")
+    } elseif ($bad) {
+        $barText = (C $script:Bad (Bar 1.0 $barW)) + (Mute "  stopped")
+    } elseif ($info.Percent -ge 0) {
+        $barText = (C $script:Accent (Bar ($info.Percent / 100.0) $barW)) + (Mute ("  " + $info.Percent + "%"))
+    } else {
+        $posn = [int](($secs * 1000 / 55) % ($barW * 2))
+        if ($posn -ge $barW) { $posn = ($barW * 2) - 1 - $posn }
+        $plain = ("." * $barW)
+        $head = [Math]::Min($barW - 1, [Math]::Max(0, $posn))
+        $plain = $plain.Substring(0, $head) + $script:Block + $plain.Substring([Math]::Min($barW, $head + 1))
+        $barText = (C $script:Accent $plain)
+    }
+    [void]$body.Add((Center-Row $barText $inner))
+    [void]$body.Add("")
+
+    # The phase list: done, current, waiting.
+    $parts = @()
+    for ($i = 0; $i -lt $info.Names.Count; $i++) {
+        $nm = "$($info.Names[$i])"
+        if ($i -lt $info.At) { $parts += (C $script:Ok ("+" )) + " " + (Mute $nm) }
+        elseif ($i -eq $info.At) { $parts += (C $script:Accent $script:Block) + " " + (C $script:Text $nm) }
+        else { $parts += (Mute ("- " + $nm)) }
+    }
+    $list = $parts -join (Mute "     ")
+    [void]$body.Add((Center-Row $list $inner))
+    [void]$body.Add((Center-Row (Mute ((Fmt-Duration $span) + " elapsed")) $inner))
+
+    # The last engine line, one row, so the screen is honest about the work.
+    $last = ""
+    $all = @($t.Lines) + @($t.LoadLines)
+    for ($i = $all.Count - 1; $i -ge 0; $i--) {
+        $l = "$($all[$i])"
+        if ($l -match '^hyper:') { $last = $l.Trim(); break }
+    }
+    if (-not $last) {
+        for ($i = $all.Count - 1; $i -ge 0; $i--) {
+            $l = "$($all[$i])"
+            if ($l.Trim()) { $last = $l.Trim(); break }
+        }
+    }
+    if ($last) {
+        [void]$body.Add("")
+        $room = [Math]::Max(10, $inner - 6)
+        [void]$body.Add((Center-Row (Mute (Trunc-End $last $room)) $inner))
+    }
+
+    if ($bad) {
+        [void]$body.Add("")
+        $why = "the start failed"
+        if ($t.Note) { $why = "$($t.Note)" }
+        elseif ("$($last)" -match 'hyper:\s*(.+)$') { $why = "$($Matches[1])" }
+        [void]$body.Add((Center-Row (C $script:Bad (Trunc-End $why ([Math]::Max(12, $inner - 8)))) $inner))
+        [void]$body.Add((Center-Row (Mute "enter goes back; the full log is on the Server page and in Logs") $inner))
+    } elseif ($ok) {
+        [void]$body.Add((Center-Row (C $script:Ok "ready: opening the Server page") $inner))
+    }
+
+    while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
+    if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
+    $hintPairs = @()
+    if (-not $t.Done) {
+        $hintPairs += , @("x", "cancel (asks)")
+        $hintPairs += , @("esc", "leave in the background")
+    } else {
+        $hintPairs += , @("enter", "back")
+    }
+    $hintPairs += , @("?", "keys")
+    return @{ Body = @($body); Hint = (Hints @($hintPairs) $lay.Inner); Title = "Loading" }
+}
+
+function Screen-Unloading($lay) {
+    $u = $script:Unloading
+    $body = New-Object System.Collections.ArrayList
+    $span = (Get-Date) - $u.At
+    $secs = $span.TotalSeconds
+    $inner = $lay.Inner
+    $waveW = [Math]::Min([Math]::Max(20, $inner - 12), 76)
+    $name = "$($u.Title)"
+    $lead = [Math]::Max(1, [int][Math]::Floor(($lay.Body - 14) / 2))
+    for ($i = 0; $i -lt $lead; $i++) { [void]$body.Add("") }
+    [void]$body.Add((Center-Row (C $script:Warn (Get-LoadWave $waveW $secs 0.8)) $inner))
+    [void]$body.Add((Center-Row (C $script:Muted (Get-LoadWave $waveW ($secs + 1.3) 1.2)) $inner))
+    [void]$body.Add("")
+    [void]$body.Add((Center-Row (CB $script:Text ("unloading " + $name)) $inner))
+    [void]$body.Add((Center-Row (Mute "closing the engine and giving VRAM and RAM back") $inner))
+    [void]$body.Add("")
+    [void]$body.Add((Center-Row ((C $script:Warn (Get-LoadSpinner $secs)) + "  " + (C $script:Text "stopping the process tree")) $inner))
+    [void]$body.Add("")
+    $barW = [Math]::Min([Math]::Max(16, $inner - 16), 62)
+    $posn = [int](($secs * 1000 / 55) % ($barW * 2))
+    if ($posn -ge $barW) { $posn = ($barW * 2) - 1 - $posn }
+    $plain = ("." * $barW)
+    $head = [Math]::Min($barW - 1, [Math]::Max(0, $posn))
+    $plain = $plain.Substring(0, $head) + $script:Block + $plain.Substring([Math]::Min($barW, $head + 1))
+    [void]$body.Add((Center-Row (C $script:Warn $plain) $inner))
+    [void]$body.Add((Center-Row (Mute ((Fmt-Duration $span) + " elapsed")) $inner))
+    while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
+    if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
+    return @{ Body = @($body); Hint = (Hints @(@("esc", "leave it stopping"), @("?", "keys")) $lay.Inner); Title = "Unloading" }
 }

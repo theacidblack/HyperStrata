@@ -95,7 +95,7 @@ function Apply-Picker {
                     if ($dp) { Apply-Preset $m $dp }
                 }
             }
-            if ($item.Mmproj) { $m.mmproj = $item.Mmproj; $m.vision = $true }
+            if ($item.Mmproj) { $m.mmproj = $item.Mmproj }
             Save-Catalog $script:Cat
             Reload-Catalog
             Toast ("picked " + $item.Name)

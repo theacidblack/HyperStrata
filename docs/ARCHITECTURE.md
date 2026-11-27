@@ -44,14 +44,15 @@ The engine runs three model arches. Each is a unit with its own files.
 | --- | --- | --- | --- |
 | Qwen3.6 | `qwen35moe` | `clover_moe`; family names `qwen36`, `tiel36` | `src/hyper/qwen35.cpp`, `qwen35.hpp` |
 | Flint | `flint` | - | `src/hyper/flint.cpp`, `flint.hpp` |
-| Inkling 2 | `inkling2` | `inkling2_loop` | `src/hyper/inkling2.cpp`, `inkling2.hpp`, `inkling2.cu`, `inkling2_kernels.hpp` |
+| Inkling 2 | `inkling2` | - (the 24-layer `inkling2_loop` file is refused) | `src/hyper/inkling2.cpp`, `inkling2.hpp`, `inkling2.cu`, `inkling2_kernels.hpp` |
 
 `src/hyper` also holds the host: `main.cpp` (CLI, config, serve loop) and `engine.cpp` /
 `engine.hpp` (load, expert cache, KV, staging, decode). The host picks a unit and calls it.
 
 `qwen36` and `tiel36` are family and preset names. The GGUF arch for both is `qwen35moe`.
-`inkling2_loop` is the 24-layer file of Inkling 2; the engine maps it to the Inkling 2 unit, and
-the lab marks it refused and does not offer it.
+`inkling2_loop` is the 24-layer file of Inkling 2. It is a different model: the engine and the
+server do not register it, and the lab marks it refused and does not offer it. One `inkling2`
+string maps to the Inkling 2 unit.
 
 ## The map
 
@@ -143,7 +144,7 @@ other family's special case.
 | engine (C++) | `src/hyper/engine.cpp` | `Family`, `FamilyDesc kFamilies[]`, `ArchName kArchNames[]`, `find_arch` |
 | server (Python) | `serve/archs.py` | `FAMILIES`, `ALIASES`, `resolve()`, `CALL_FORMATS`, `FAMILY_MODEL_NAMES` |
 | lab (PowerShell) | `launcher/lab/archs.ps1` | `$script:ArchTable`, `Get-ArchRow`, `Test-KnownArch` |
-| presets | `launcher/presets.json` | four rows: `qwen36`, `tiel36`, `flint`, `inkling2` |
+| presets | `launcher/presets.json` | three rows: `qwen36`, `flint`, `inkling2` |
 
 A second `if (name == "...")` on an arch in shared code is a defect. The registry is the only
 place shared code learns an arch's name, flags or defaults. The C++ table also carries the KV
@@ -238,7 +239,7 @@ These are PLANNED. None is done. The tree today is the shape above.
    shrink the base and delete dead surface. Each stage is one complete job with a clean rebuild
    and `ctest`. No stage has started: there are no `host/`, `shared/` or `arch/` directories and
    no `ReadPlan`, `Tuning` or `router_weights` in the engine.
-2. **One-name migration.** `docs/RENAME_PLAN.md` does not exist yet; the plan is being written.
+2. **One-name migration.** `docs/RENAME_PLAN.md` holds the plan; no stage of it has started.
    Until it lands, the names are the ones in the registries above.
 3. **Server and lab file splits.** `serve/server.py` (4,672 lines), `serve/engine_service.py`
    (1,978) and `serve/frontend.py` (1,621), and the larger lab files, are over the 600-line

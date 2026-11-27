@@ -58,6 +58,7 @@ endif()
 option(STRATA_ORCA_Q4KS_MMQ "Build the GGML Q5_0 MMQ instance for OrcaRouter Q4_K_S" OFF)
 # CUDA: the pointer-table MMQ behind STRATA_MMQ_DIRECT=1.  Off by default (VRAM and compile time).
 option(STRATA_MMQ_TAB "Build the pointer-table prompt MMQ for STRATA_MMQ_DIRECT=1 (CUDA; ~37 MiB VRAM per GPU)" OFF)
+option(STRATA_ALLOW_OLD_CUDA_RTX50 "Allow an RTX 50 (sm_120) build with CUDA older than 13.0 (12.8 crashed on long prompts)" OFF)
 # The test suite and the micro benchmarks live in tests/ and bench/micro/, which the published source leaves out.
 set(_strata_tests_default OFF)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/bench/micro)
@@ -83,6 +84,10 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
   target_include_directories(conversation_file_test PRIVATE include)
   add_test(NAME conversation_file_test COMMAND conversation_file_test)
+endif()
+
+if(NOT STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+  message(WARNING "No GPU backend is on: the hyper engine target and the GPU tests are not built. Configure with -DSTRATA_ENABLE_CUDA=ON for an NVIDIA card.")
 endif()
 
 # The architectures this binary carries, for src/core/device.cu (compiled_gpu_archs() and cuda_arch_problem()).
@@ -140,8 +145,16 @@ if(STRATA_ENABLE_CUDA)
     endif()
     # #220 / #224: RTX 50 engines built with CUDA 12.8 crashed in the prompt path on Linux (13.0 and newer did not)
     if(_base GREATER_EQUAL 120 AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)
-      message(WARNING "Building for sm_${_base} (RTX 50) with CUDA ${CMAKE_CUDA_COMPILER_VERSION}: engines built with "
-                      "CUDA 12.8 crashed on long prompts on these cards (issues #220, #224). Use CUDA 13.0 or newer.")
+      if(STRATA_ALLOW_OLD_CUDA_RTX50)
+        message(WARNING "Building for sm_${_base} (RTX 50) with CUDA ${CMAKE_CUDA_COMPILER_VERSION}: engines built with "
+                        "CUDA 12.8 crashed on long prompts on these cards (issues #220, #224). STRATA_ALLOW_OLD_CUDA_RTX50 "
+                        "is ON, so the build goes on.")
+      else()
+        message(FATAL_ERROR
+          "sm_${_base} (RTX 50) needs CUDA 13.0 or newer; this toolkit is ${CMAKE_CUDA_COMPILER_VERSION}. CUDA 12.8 built "
+          "engines that crashed on long prompts on these cards (issues #220, #224). Install CUDA 13.x, or configure with "
+          "-DSTRATA_ALLOW_OLD_CUDA_RTX50=ON if you accept that risk.")
+      endif()
     endif()
   endforeach()
   if(STRATA_EXPERIMENTAL_SM60)

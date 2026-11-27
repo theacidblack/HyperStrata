@@ -254,33 +254,16 @@ function Sync-CatalogFromFiles($files) {
         $dp = Get-DefaultPreset "$($m.family)"
         if ($dp) { Apply-Preset $m $dp }
         $m.gguf = $f.Path
-        $m.mmproj = ""
+        $m.mmproj = "$($f.Mmproj)"
         $m.vision = $false
         $m | Add-Member -NotePropertyName variant -NotePropertyValue "text" -Force
         # A discovered file becomes a complete text launcher: args built from
         # the arch template, the preset fields laid over it, and any legacy
         # extra folded in, so the row is runnable without a second pass.
+        # Pictures stay off until the user turns them on; the paired projector
+        # stays on the row, ready for that choice.
         if (-not (Initialize-ModelArgs $m)) { Sync-ModelFieldsToArgs $m }
         $models += $m
-        # A vision-capable file gets both variants here as well. The setup
-        # screen also calls New-AutoLaunchers; this keeps a plain rescan honest.
-        if ($f.Mmproj -and (Test-ArchVision $a)) {
-            $v = $m.PSObject.Copy()
-            $v | Add-Member -NotePropertyName id -NotePropertyValue ("$($m.id)" + "-vision") -Force
-            $v | Add-Member -NotePropertyName title -NotePropertyValue ("$($m.title)" + " pictures") -Force
-            $v | Add-Member -NotePropertyName name -NotePropertyValue ("$($m.name)" + " pictures") -Force
-            $v | Add-Member -NotePropertyName mmproj -NotePropertyValue "$($f.Mmproj)" -Force
-            $v | Add-Member -NotePropertyName vision -NotePropertyValue $true -Force
-            $v | Add-Member -NotePropertyName variant -NotePropertyValue "vision" -Force
-            $vm = Convert-ArgsToMap $m
-            if ($null -ne $vm) {
-                $vc = [ordered]@{}
-                foreach ($k in $vm.Keys) { $vc[$k] = $vm[$k] }
-                Set-ModelArgs $v $vc
-            }
-            $script:ModelIdReserved["$($v.id)".ToLowerInvariant()] = $true
-            $models += $v
-        }
         $have[$key] = $true
     }
     $script:ModelIdReserved = $null
@@ -376,11 +359,128 @@ function Reload-Catalog {
             $changed = $true
             Add-RepairNote ($m.title + ": kv " + $kv + " is not supported for " + "$($m.arch)" + "; set to " + $kvs[0])
         }
+        # A row still on the old shipped preset moves to the new per-arch preset
+        # once. A row the user renamed keeps its own values.
+        if ("$($m.preset)" -eq "Balanced 131k") {
+            $dp = Get-DefaultPreset "$($m.family)"
+            if ($dp -and "$($dp.name)" -ne "$($m.preset)") {
+                Apply-Preset $m $dp
+                $changed = $true
+            }
+        }
         if (Normalize-ModelArgs $m) { $changed = $true }
         $keep += $m
     }
+    # One launcher per model. An older lab made a second "-vision" row; fold it
+    # back here. The projector stays on the row and V turns pictures on and off,
+    # so the user never picks between two launchers of one file.
+    $folded = New-Object System.Collections.ArrayList
+    $baseIds = @{}
+    foreach ($m in @($keep)) {
+        $pics = ("$($m.variant)" -eq "vision") -or ("$($m.id)" -like "*-vision")
+        if ($pics) { continue }
+        $baseIds["$($m.id)".ToLowerInvariant()] = $true
+        [void]$folded.Add($m)
+    }
+    foreach ($m in @($keep)) {
+        $pics = ("$($m.variant)" -eq "vision") -or ("$($m.id)" -like "*-vision")
+        if (-not $pics) { continue }
+        $base = "$($m.id)" -replace '-vision$', ''
+        $bk = $base.ToLowerInvariant()
+        if ($baseIds.ContainsKey($bk)) {
+            foreach ($b in @($folded)) {
+                if ("$($b.id)" -eq $base -and -not "$($b.mmproj)" -and "$($m.mmproj)") {
+                    Set-RowField $b "mmproj" "$($m.mmproj)"
+                }
+            }
+            $changed = $true
+            continue
+        }
+        Set-RowField $m "id" $base
+        Set-RowField $m "variant" "text"
+        Set-RowField $m "vision" $false
+        Set-RowField $m "title" ("$($m.title)" -replace ' pictures$', '')
+        Set-RowField $m "name" ("$($m.name)" -replace ' pictures$', '')
+        $baseIds[$bk] = $true
+        [void]$folded.Add($m)
+        $changed = $true
+    }
+    $keep = @($folded)
     $script:ModelIdReserved = $null
     if ($changed) { $cat.models = @($keep); Save-Catalog $cat }
     $script:Cat = $cat
     $script:ReadyAt = [datetime]::MinValue
+}
+
+# Remove one engine flag from a launcher's args map. The key stays with a blank
+# (or "off" for a switch) so Repair-ModelArgs never fills the rejected value
+# back in. Returns true when the flag was present.
+function Remove-ModelFlag($m, [string]$flag) {
+    if (-not $m -or -not $flag) { return $false }
+    $map = Convert-ArgsToMap $m
+    if ($null -eq $map -or -not $map.Contains($flag)) { return $false }
+    $row = Get-FlagRowByName $flag
+    if ($row -and "$($row.Kind)" -eq "switch") { $map[$flag] = "off" }
+    else { $map[$flag] = "" }
+    Set-ModelArgs $m $map
+    return $true
+}
+
+
+# The server writes <run config>.gate.json when the engine named a flag it will
+# not take. Apply that note to the launcher, save once, and delete the note, so
+# the next start does not carry the flag again. Returns the number of launchers
+# changed.
+function Apply-GateResults {
+    $dir = Join-Path $LabHome "run"
+    if (-not (Test-Path -LiteralPath $dir)) { return 0 }
+    $files = @(Get-ChildItem -LiteralPath $dir -Filter *.gate.json -File -ErrorAction SilentlyContinue)
+    if ($files.Count -eq 0) { return 0 }
+    if (-not $script:Cat) { Reload-Catalog }
+    $changedRows = 0
+    $notes = @()
+    $done = @()
+    foreach ($f in $files) {
+        $data = $null
+        try { $data = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json } catch { $data = $null }
+        $applied = $false
+        if ($data) {
+            $id = "$($data.launcher_id)"
+            if (-not $id) { $id = "$($data.config)" -replace '\.json$', '' }
+            $m = $null
+            foreach ($x in @($script:Cat.models)) { if ("$($x.id)" -eq $id) { $m = $x; break } }
+            if ($m) {
+                $rowChanged = $false
+                foreach ($flag in @($data.removed)) {
+                    if (Remove-ModelFlag $m "$flag") {
+                        $rowChanged = $true
+                        $notes += ("$flag from " + "$($m.title)")
+                    }
+                }
+                if ($rowChanged) {
+                    [void](Normalize-ModelArgs $m)
+                    $changedRows++
+                }
+                $applied = $true
+            }
+        }
+        if ($applied) {
+            $done += $f
+        } else {
+            # A note with no launcher is kept, under a name the next poll does
+            # not pick up: deleting it would lose the removal.
+            $orphan = $f.FullName -replace '\.gate\.json$', '.gate.orphan.json'
+            try {
+                Move-Item -LiteralPath $f.FullName -Destination $orphan -Force -ErrorAction Stop
+                Add-RepairNote ("a flag note for " + [System.IO.Path]::GetFileName($orphan) + " has no launcher; kept")
+            } catch { }
+        }
+    }
+    if ($changedRows -gt 0) {
+        Save-Catalog $script:Cat
+        $uniq = @($notes | Select-Object -Unique)
+        Toast ("the engine rejected " + ($uniq -join '; ') + "; removed from the launcher")
+    }
+    foreach ($f in $done) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
+    return $changedRows
 }

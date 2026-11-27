@@ -29,7 +29,7 @@ The engine supports these five lanes:
 | GTX 10 series (Pascal) | 6.1 | `61` | CUDA 12.x only; 12.4 is proven |
 | GTX 16 and RTX 20 series (Turing) | 7.5 | `75` | CUDA 12.x or 13.x |
 | RTX 30 series (Ampere) | 8.6 | `86` | CUDA 12.x or 13.x |
-| RTX 40 series (Ada) | 8.9 | `89` | CUDA 13.x |
+| RTX 40 series (Ada) | 8.9 | `89` | CUDA 12.x or 13.x; 12.4 lists compute_89 |
 | RTX 50 series (Blackwell) | 12.0 | `120` | CUDA 13.0 or newer; 12.8 crashed on long prompts |
 
 - The default is `120`. Set the value for your card, or the program runs on RTX 50 only.
@@ -40,7 +40,10 @@ The engine supports these five lanes:
 - RTX 50 code needs CUDA 13.0 or newer. An older toolkit builds code that can fail on long
   prompts.
 - CUDA 13 removed `sm_60`, `sm_61` and `sm_70`. A GTX 10 build needs a CUDA 12.x toolkit.
-- CMake refuses a value below `60`.
+- A value below `75` is refused unless `STRATA_EXPERIMENTAL_SM60=ON` is set. A value below `60`
+  is always refused. `61` with the flag is the only lane below the floor.
+- The status per lane: PROVEN on `86` only; SUPPORTED-BY-CONFIG on `75`, `89` and `120`;
+  EXPERIMENTAL on `61`.
 - 8 GB of VRAM and 16 to 32 GB of RAM are the target, not a requirement of the build.
 
 ## 3. Build for a card other than this one
@@ -48,8 +51,8 @@ The engine supports these five lanes:
 The build runs on any PC with the right toolkit. It does not need the card it is for. The output
 `hyper.exe` holds code only for the value you name. Put that file on the card's PC.
 
-The build and the architecture check are tested for `61` and `86`. No run has been made on 75,
-89 or 120 hardware, so no speed number is known for those cards.
+The build and the architecture check are proven for `86`. A `61` build compiles on CUDA 12.x; no
+run has been made on 61, 75, 89 or 120 hardware here, so no speed number is known for those cards.
 
 For a GTX 10 (Pascal) card:
 
@@ -57,6 +60,7 @@ For a GTX 10 (Pascal) card:
 - add `-DSTRATA_EXPERIMENTAL_SM60=ON`;
 - write the value as `61`, with no `-real`;
 - set `-DCMAKE_CUDA_COMPILER` to the `nvcc` of that 12.x toolkit, so CMake does not take CUDA 13;
+- add `-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler`, or nvcc refuses the current MSVC;
 - use the Ninja generator, as `-G Ninja`.
 
 ## 4. Build on Windows
@@ -123,7 +127,7 @@ separate program from `tools/vision`.
    ```bat
    build\hyper.exe --model "path\to\model.gguf" --max-context 4096 --serve
    ```
-3. The last lines must say `loaded in ...` and `ready for requests`.
+3. The last lines must say `hyper: loaded in ... s; ...` and `READY <context> stop`.
 4. Stop the program with Ctrl+C.
 
 The engine holds 8 GB cards together with the expert cache. A small context makes this check

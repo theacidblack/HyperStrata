@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -85,6 +86,18 @@ void Qwen35::load_geometry() {
     // the kernel turns every pair by the position: that is wrong for a pair the sections leave to the spare axis.
     // Clover reads no pictures and its file has no sections: every pair turns by the position, as a text token's do.
     clover_ = gg_->get("general.architecture")->s == "clover_moe";
+    // ssm_a is a decay rate (-exp(A_log), llama.cpp's converter) or A_log itself (Clover).  No metadata key names
+    // the convention, so the arch is only an assumption; STRATA_SSM_A_SIGN (normal / flipped) overrides it.
+    ssm_a_flipped_ = clover_;
+    if (const char* sign = std::getenv("STRATA_SSM_A_SIGN"); sign && *sign) {
+        if (std::strcmp(sign, "flipped") == 0) ssm_a_flipped_ = true;
+        else if (std::strcmp(sign, "normal") == 0) ssm_a_flipped_ = false;
+        else throw std::runtime_error(std::string("STRATA_SSM_A_SIGN is 'normal' or 'flipped', not '") + sign + "'");
+    }
+    std::fprintf(stderr, "hyper: %s: ssm_a is read as %s (assumed from the arch '%s'; no metadata key names the "
+                         "convention, STRATA_SSM_A_SIGN=normal|flipped overrides it)\n", opt_.model.c_str(),
+                 ssm_a_flipped_ ? "A_log, negated and exponentiated at load" : "the decay rate, used as stored",
+                 clover_ ? "clover_moe" : "qwen35moe");
     if (clover_) {
         // the token its block of guesses is filled with, and the share of the block's routing its experts are
         // chosen from
@@ -128,9 +141,9 @@ void Qwen35::load_layer(int il) {
         B.conv = f32("ssm_conv1d.weight", kConv, conv_dim_);
         B.dt = f32("ssm_dt.bias", v_heads_);
         // a decay rate: llama.cpp's converter stores -exp(A_log), Clover's A_log itself
-        B.a = clover_ ? upload(tensor(il, "ssm_a"), blk(il, "ssm_a"), v_heads_, 1, kF32,
-                               [](float a) { return -std::exp(a); })
-                      : f32("ssm_a", v_heads_);
+        B.a = ssm_a_flipped_ ? upload(tensor(il, "ssm_a"), blk(il, "ssm_a"), v_heads_, 1, kF32,
+                                      [](float a) { return -std::exp(a); })
+                             : f32("ssm_a", v_heads_);
         B.alpha = mat("ssm_alpha.weight", n_embd_, v_heads_);
         B.beta = mat("ssm_beta.weight", n_embd_, v_heads_);
         B.o_norm = f32("ssm_norm.weight", s_dim_);

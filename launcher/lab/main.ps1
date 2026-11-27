@@ -136,7 +136,7 @@ function Invoke-EventLoop {
 
             # A task in the background still owns the log and the phase, so it
             # keeps the fast tick even when its page is not the one on screen.
-            $busy = ($script:Mode -eq "task") -or ($null -ne $script:Task -and -not $script:Task.Done)
+            $busy = ($script:Mode -eq "task") -or ($script:Mode -eq "unloading") -or ($null -ne $script:Task -and -not $script:Task.Done)
             if (-not $test -and -not $busy) {
                 try { $busy = [bool](Get-ServerInfoCached).Running } catch { $busy = $false }
             }
@@ -512,6 +512,7 @@ function Get-Screen($lay) {
     $view = $null
     switch ($script:Mode) {
         "task"    { $view = Screen-Task $lay }
+        "unloading" { $view = Screen-Unloading $lay }
         "editor"  { $view = Screen-Editor $lay }
         "preset"  { $view = Screen-Preset $lay }
         "picker"  { $view = Screen-Picker $lay }
@@ -532,11 +533,15 @@ function Get-Screen($lay) {
             } }
         }
     }
+    # A screen may hand back a cached view. Copy it before this frame changes
+    # anything: a cached hint that took a confirm's key bar once would keep it.
+    $copy = @{}
+    foreach ($vk in $view.Keys) { $copy[$vk] = $view[$vk] }
+    $view = $copy
     if (-not $view.Hint) { $view.Hint = "" }
-    # The run outlives the screen it started on, so its way back is on every page.
-    if ($script:Mode -eq "tab" -and $script:Task -and $script:Tab -ne "Build") {
-        $view.Hint = "$($view.Hint)  " + (KC "b") + (Mute " task  ")
-    }
+    # A page's hint names that page's keys. X (stop the model) is the one key
+    # that belongs on every page while a model is live; it is added by
+    # Get-ScreenHints so the width fitting still applies.
     if ($script:Confirm) {
         # A destructive question gets its own wrapped rows above the hint. The
         # lead stays on the first row, every word is kept, and the body shrinks
@@ -643,8 +648,7 @@ function Show-KeyContractTest {
     $script:Mode = "tab"
     foreach ($case in @(
         @{ N = "Launchers"; V = "DashSel" },
-        @{ N = "Models"; V = "ModelSel" },
-        @{ N = "Architecture"; V = "ArchSel" }
+        @{ N = "Models"; V = "ModelSel" }
     )) {
         $script:Tab = $case.N
         Set-Variable -Name $case.V -Value 5 -Scope Script
@@ -665,6 +669,21 @@ function Show-KeyContractTest {
         Check ($case.N + " PgDn moves a page") ($v -gt 1)
         $checked += 6
     }
+
+    # Architecture scrolls its body with the standard keys; h/l keeps the one
+    # model per page reachable now that w/s belongs to the view.
+    $script:Mode = "tab"; $script:Tab = "Architecture"; $script:ArchOff = 5
+    Handle-Key (New-ContractKey "DOWN")
+    Check "Architecture S/down scrolls down" ($script:ArchOff -eq 6)
+    Handle-Key (New-ContractKey "UP")
+    Check "Architecture W/up scrolls up" ($script:ArchOff -eq 5)
+    Handle-Key (New-ContractKey "END")
+    Check "Architecture End goes to the bottom" ($script:ArchOff -gt 5)
+    Handle-Key (New-ContractKey "HOME")
+    Check "Architecture Home goes to the top" ($script:ArchOff -eq 0)
+    Handle-Key (New-ContractKey "PGDN")
+    Check "Architecture PgDn moves a page" ($script:ArchOff -gt 1)
+    $checked += 6
 
     # Scroll screens keep their own direction.
     $script:Tab = "Build"; $script:BuildOff = 10

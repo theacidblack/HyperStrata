@@ -15,6 +15,7 @@
 #   CacheBias     the arch takes --cache-bias
 #   Mtp           the arch runs a draft model (MTP) by default
 #   Vision        the arch takes a picture projector (mmproj)
+#   NoVision      arch strings inside the family that read no pictures
 #   GdnMma        the arch sets STRATA_GDN_MMA in the run config
 #   RamExperts    default --ram-experts-mib
 #   TailSkip      default --tail-skip
@@ -47,6 +48,7 @@ $script:ArchTable = @(
         CacheBias = $true
         Mtp = $true
         Vision = $true
+        NoVision = @("clover_moe")
         GdnMma = $true
         RamExperts = "-1"
         TailSkip = "6"
@@ -67,6 +69,7 @@ $script:ArchTable = @(
         MatchWords = @("qwen", "tiel", "kat")
         Flags = @{
             "--cache-bias" = @("qwen35moe")
+            "--layer-split" = @("qwen35moe", "clover_moe")
         }
         LoopFrom = 0
         LoopTo = 0
@@ -83,6 +86,7 @@ $script:ArchTable = @(
         CacheBias = $false
         Mtp = $false
         Vision = $false
+        NoVision = @()
         GdnMma = $false
         RamExperts = ""
         TailSkip = "0"
@@ -96,17 +100,19 @@ $script:ArchTable = @(
             @{ Pattern = '(?i)flint'; Preset = "flint" }
         )
         Blurbs = @{
-            "flint" = ": Flint 40B A2.5B, dense, no draft model, temp 1.0"
+            "flint" = ": Flint 40B A2.5B MoE, text only, no draft block, temp 0.6"
         }
         MatchWords = @("flint")
-        Flags = @{}
+        Flags = @{
+            "--layer-split" = @("flint")
+        }
         LoopFrom = 0
         LoopTo = 0
         LoopRuns = 0
     },
     @{
         Family = "inkling2"
-        Archs = @("inkling2", "inkling2_loop")
+        Archs = @("inkling2")
         ScanNames = @("inkling2")
         Name = "Inkling 2"
         PresetFamily = "inkling2"
@@ -115,6 +121,7 @@ $script:ArchTable = @(
         CacheBias = $false
         Mtp = $false
         Vision = $true
+        NoVision = @()
         GdnMma = $false
         RamExperts = ""
         TailSkip = "4"
@@ -123,7 +130,7 @@ $script:ArchTable = @(
         AttnRequant = "q5_0"
         LoopBf16 = "off"
         Refused = @("inkling2_loop")
-        RefusedNote = "24 layers"
+        RefusedNote = "Inkling 2 Mini runs the 48-layer official file; the 24-layer loop file is a different model"
         Guess = @(
             @{ Pattern = '(?i)inkling'; Preset = "inkling2" }
         )
@@ -132,8 +139,8 @@ $script:ArchTable = @(
         }
         MatchWords = @("inkling")
         Flags = @{
-            "--attn-requant" = @("inkling2", "inkling2_loop")
-            "--loop-bf16" = @("inkling2", "inkling2_loop")
+            "--attn-requant" = @("inkling2")
+            "--loop-bf16" = @("inkling2")
         }
         LoopFrom = 6
         LoopTo = 18
@@ -240,6 +247,7 @@ function Get-ArchFamilyText {
 # True when the arch takes a picture projector.
 function Test-ArchVision([string]$arch) {
     $r = Get-ArchRow $arch
+    if ($r -and (@($r.NoVision) -contains $arch)) { return $false }
     if ($r) { return [bool]$r.Vision }
     return $false
 }

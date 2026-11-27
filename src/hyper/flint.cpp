@@ -123,6 +123,11 @@ void Flint::load_layer(int il) {
 
 // The caches: a full layer keeps a row a position, a window layer a ring of the rows a call can read.
 void Flint::alloc_caches() {
+    // q4_0 is the default and the tested format; q8_0 and fp16 are opt-in.  A value left as kAuto would otherwise
+    // fall through to the fp16 allocation below at 3.6 times the bytes, so refuse it and name the default.
+    if (opt_.kv_format != KvFmt::kQ4_0 && opt_.kv_format != KvFmt::kQ8_0 && opt_.kv_format != KvFmt::kFp16)
+        throw std::runtime_error("Flint's KV cache is q4_0 by default; --kv q8_0 or --kv fp16 are the only other "
+                                 "formats, and this run asked for neither");
     ring_ = std::min(opt_.max_context, window_ + rows_);
     keep_ = std::min(window_, ring_);
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;

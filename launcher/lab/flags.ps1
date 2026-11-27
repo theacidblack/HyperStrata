@@ -49,7 +49,7 @@ $script:FlagRegistry = @(
        Help = "VRAM left free beside the expert cache, 256 at least" },
     @{ Name = "--vram-pool"; Kind = "switch"; Group = "EXPERTS"; Arches = @(); Default = "off";
        Help = "claim the card's VRAM once at load and move it between caches" },
-    @{ Name = "--layer-split"; Kind = "text"; Group = "EXPERTS"; Arches = @(); Default = "first card";
+    @{ Name = "--layer-split"; Kind = "text"; Group = "EXPERTS"; ArchFlags = $true; Default = "first card";
        Help = "the model's layers across CUDA devices: auto, 20 or 20,30" },
     @{ Name = "--any-node"; Kind = "switch"; Group = "EXPERTS"; Arches = @(); Default = "off";
        Help = "let the CPU threads run on any NUMA node" },
@@ -151,7 +151,11 @@ $script:EnvRegistry = @(
     @{ Name = "STRATA_GDN_MMA"; Kind = "switch"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true; LabSet = "1";
        Help = "Qwen3.6: prefill through chunked GDN MMA; decode unchanged" },
     @{ Name = "STRATA_REQUEST_LINES"; Kind = "switch"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true; LabSet = "1";
-       Help = "the server prints one line per finished request" }
+       Help = "the server prints one line per finished request" },
+    @{ Name = "STRATA_HOLD_EXPERTS"; Kind = "text"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
+       Help = "0 turns off holding the experts outside VRAM in RAM after the load" },
+    @{ Name = "STRATA_WARM"; Kind = "text"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
+       Help = "the load's page warm: prefetch or twopass (unset reads and touches each window)" }
 )
 
 function Get-FlagRegistry { return @($script:FlagRegistry) }
@@ -355,6 +359,8 @@ function Get-FlagValue($m, $row) {
 function Set-FlagRowValue($m, $row, [string]$value) {
     if (-not $m -or -not $row) { return }
     if ($row.Test -or $row.Env -or $row.Src) { return }
+    $av = Get-FlagAvailability $m $row
+    if (-not $av.Ok) { Toast $av.Why; return }
     Initialize-ModelArgs $m
     # A switch is only ever on or off; anything else is read as on.
     if ("$($row.Kind)" -eq "switch" -and $value -ne "on" -and $value -ne "off") { $value = "on" }
@@ -395,6 +401,8 @@ function Set-FlagRowValue($m, $row, [string]$value) {
 function Step-FlagRow($m, $row, [int]$d) {
     if (-not $m -or -not $row) { return $false }
     if ($row.Env -or $row.Test -or $row.Src) { return $false }
+    $av = Get-FlagAvailability $m $row
+    if (-not $av.Ok) { Toast $av.Why; return $false }
     $list = @(Get-FlagValues $m $row)
     if ($list.Count -gt 0) {
         $cur = Get-FlagValue $m $row
@@ -449,28 +457,25 @@ function Reset-ModelToArchTemplate($m) {
     return $true
 }
 
-# One short line about the draft block for the editor. It reads the engine args
-# and nothing else: the window, the lookup, the ids the block guesses, and
-# whether the block is off for this file.
+# One short line about the draft block for the editor. It reads the model file's
+# own nextn block first, then the engine args that tune it.
 function Get-MtpSummary($m) {
     if (-not $m) { return "" }
+    $caps = Get-ModelCaps $m
+    if (-not $caps.Known) { return "MTP: the model file is offline, so nothing is changed" }
+    if (-not $caps.Mtp) { return "no MTP block in this file; window 1, no draft" }
     $win = "-"
     $winRow = Get-FlagRowByName "--window"
     if ($winRow) {
         $win = Get-FlagValue $m $winRow
         if ([string]::IsNullOrWhiteSpace($win) -or $win -eq "-") { $win = "$($winRow.Default)" }
     }
-    $off = ""
-    $ndRow = Get-FlagRowByName "--no-draft"
-    if ($ndRow) { $off = Get-FlagValue $m $ndRow }
-    if ($off -eq "on") { return ("MTP off (no draft block in this file); window " + $win) }
     $lk = ""
     $lkRow = Get-FlagRowByName "--lookup"
     if ($lkRow) {
         $lk = Get-FlagValue $m $lkRow
         if ([string]::IsNullOrWhiteSpace($lk) -or $lk -eq "-") { $lk = "$($lkRow.Default)" }
     }
-    if ([string]::IsNullOrWhiteSpace($lk) -or $lk -eq "0") { return ("MTP on: window " + $win + " (lookup off)") }
     $vocab = ""
     $vRow = Get-FlagRowByName "--draft-vocab"
     if ($vRow) {
@@ -479,17 +484,86 @@ function Get-MtpSummary($m) {
     }
     $ids = "any id"
     if ($vocab -match '^\d+$' -and [long]$vocab -gt 0) { $ids = ("the first " + $vocab + " ids") }
-    return ("MTP on: window " + $win + ", lookup " + $lk + ", guesses " + $ids)
+    $lead = "MTP block (" + $caps.Nextn + " nextn):"
+    return ($lead + " window " + $win + ", lookup " + $lk + ", guesses " + $ids)
+}
+
+
+# Whether a flag can change for this model. The file decides MTP; the family
+# decides pictures. A flag that cannot change is drawn grey and never sent.
+function Get-FlagAvailability($m, $row) {
+    if (-not $row) { return @{ Ok = $true; Why = "" } }
+    $caps = Get-ModelCaps $m
+    switch ("$($row.Name)") {
+        "--no-draft" {
+            if ($caps.Known) {
+                $state = "off"
+                if ($caps.Mtp) { $state = "on" }
+                return @{ Ok = $false; Why = ("set from the model file: MTP is " + $state + " (" + $caps.MtpWhy + ")") }
+            }
+        }
+        "--draft-vocab" {
+            if ($caps.Known -and -not $caps.Mtp) {
+                return @{ Ok = $false; Why = ($caps.MtpWhy + "; there is no draft vocabulary to set") }
+            }
+        }
+        "--batch-mtp" {
+            if ($caps.Known -and -not $caps.Mtp) {
+                return @{ Ok = $false; Why = ($caps.MtpWhy + "; batch MTP needs the block") }
+            }
+        }
+        "--draft-model" {
+            return @{ Ok = $false; Why = "separate draft files are not covered; the model's own MTP block is used" }
+        }
+    }
+    return @{ Ok = $true; Why = "" }
+}
+
+
+# The same rule for the editor's own fields, which are not engine flags.
+function Get-FieldAvailability($m, [string]$key) {
+    $caps = Get-ModelCaps $m
+    if ($key -eq "vision") {
+        if (-not $caps.VisionArch) { return @{ Ok = $false; Why = $caps.VisionWhy } }
+        if (-not $caps.Mmproj) { return @{ Ok = $false; Why = $caps.VisionWhy } }
+        return @{ Ok = $true; Why = "" }
+    }
+    if ($key -eq "mmproj") {
+        if (-not $caps.VisionArch) { return @{ Ok = $false; Why = $caps.VisionWhy } }
+        return @{ Ok = $true; Why = "" }
+    }
+    if ($key -eq "draft") {
+        if ($caps.Known) {
+            $state = "off"
+            if ($caps.Mtp) { $state = "on" }
+            return @{ Ok = $false; Why = ("set from the model file: MTP is " + $state + " (" + $caps.MtpWhy + ")") }
+        }
+    }
+    if ($key -eq "draft_vocab" -or $key -eq "batch_mtp") {
+        if ($caps.Known -and -not $caps.Mtp) { return @{ Ok = $false; Why = $caps.MtpWhy } }
+    }
+    if ($key -eq "draft_model") {
+        return @{ Ok = $false; Why = "separate draft files are not covered; the model's own MTP block is used" }
+    }
+    return @{ Ok = $true; Why = "" }
 }
 
 # The rows the reference pane draws: a group header, then one row per flag. A
-# row for another arch is not in the list, so it is never drawn at all.
+# row for another arch is not in the list, so it is never drawn at all, and an
+# MTP-only row is not drawn for a file with no MTP block.
 function Get-FlagRows($m) {
     $rows = @()
     $group = ""
     $pick = 0
+    $mtpOnly = @("--no-draft", "--draft-vocab", "--draft-model", "--batch-mtp")
     foreach ($r in @(Get-FlagAll)) {
         if (-not (Test-FlagArch $r $m)) { continue }
+        # The CPU pin and the lab-owned paths are Settings, never launcher rows.
+        if ($r.Src) { continue }
+        if ($mtpOnly -contains "$($r.Name)") {
+            $av = Get-FlagAvailability $m $r
+            if (-not $av.Ok) { continue }
+        }
         if ("$($r.Group)" -ne $group) {
             $group = "$($r.Group)"
             $rows += @{ T = "g"; Text = $group }

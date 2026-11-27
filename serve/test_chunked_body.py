@@ -94,6 +94,23 @@ class ChunkedBody(unittest.TestCase):
         finally:
             server.CHUNKED_BODY_MAX = old
 
+    def test_a_chat_body_over_64_mib_is_a_413(self):
+        # the announced size is refused before a byte is read: nothing is allocated
+        status, body = self.chat(b"Content-Length: %d" % (server.CHAT_BODY_MAX + 1) + CRLF, b"")
+        self.assertEqual(status, 413, body)
+        self.assertIn("64 MiB", body["error"]["message"])
+        status, body = self.chat(b"Transfer-Encoding: chunked" + CRLF, b"%x" % (server.CHAT_BODY_MAX + 1) + CRLF)
+        self.assertEqual(status, 413, body)
+        self.assertIn("64 MiB", body["error"]["message"])
+
+    def test_the_chat_cap_does_not_apply_to_other_routes(self):
+        head = b"/settings HTTP/1.1" + CRLF + b"Content-Type: application/json" + CRLF
+        body = json.dumps({"defaults": {"temperature": 0.5}}).encode()
+        self.assertEqual(self.send(head + b"Content-Length: %d" % len(body) + CRLF, body)[0], 200)
+        self.assertIsNone(server.chat_body_cap("/settings", "application/json"))
+        self.assertIsNone(server.chat_body_cap("/v1/chat/completions", "text/plain"))
+        self.assertEqual(server.chat_body_cap("/v1/chat/completions", "application/json"), server.CHAT_BODY_MAX)
+
     def test_a_chunked_settings_body_is_read_too(self):
         body = json.dumps({"defaults": {"temperature": 0.5}}).encode()
         head = (b"/settings HTTP/1.1" + CRLF + b"Content-Type: application/json" + CRLF +

@@ -1,5 +1,5 @@
 // src/hyper/inkling2.hpp - Thinking Machines' Inkling 2 with a looped core (llama.cpp architecture
-// "inkling2_loop"): Inkling 2 Mini.
+// "inkling2"): Inkling 2 Mini.
 //
 // 24 layers of weights make 48 layer applications: the layers before the core run once, the core's run loop.count
 // times, each pass from the output of the layers before it, and the layers after it once.  Every application has
@@ -200,6 +200,7 @@ private:
           *fc_ = nullptr;
     float* score_ = nullptr;
     size_t score_n_ = 0;        ///< the floats of score_
+    void* aq_ = nullptr;        ///< the attention's inputs in Q8_1, a slot each: 3 * rows_ * n_embd_'s blocks
 
     /// The core's pass the call under way is in.  The base advances the loop in a const call (next_layer()), so the
     /// pass changes through a mutable member.

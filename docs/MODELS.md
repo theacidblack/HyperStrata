@@ -9,7 +9,7 @@ from the GGUF architecture. All files are Unsloth GGUF files.
 | --- | --- | ---: | --- | --- | --- | --- |
 | Qwen3.6-35B-A3B | UD-Q4_K_M | 21.1 GB | `qwen35moe` | `q4_0` | own nextn head | mmproj-Q8_0 (qwen3vl) |
 | Qwen3.6-35B-A3B | UD-Q5_K_M | 25.2 GB | `qwen35moe` | `q4_0` | own nextn head | mmproj-Q8_0 (qwen3vl) |
-| Qwen3.6-35B-A3B | UD-Q6_K | 27.3 GB | `qwen35moe` | `q4_0` | own nextn head | mmproj-Q8_0 (qwen3vl) |
+| Qwen3.6-35B-A3B | UD-Q6_K | 27.3 GB | `qwen35moe` | `q4_0` | none | mmproj-Q8_0 (qwen3vl) |
 | Cyber-Tiel Coder 35B-A3B | MTP-UD-Q4_K_M | 21.0 GB | `qwen35moe` | `q4_0` | own draft block | mmproj-Q8_0 (qwen3vl) |
 | Cyber-Tiel Coder 35B-A3B | UD-Q5_K_XL | 25.1 GB | `qwen35moe` | `q4_0` | own draft block | mmproj-Q8_0 (qwen3vl) |
 | Flint 40B-A2.5B | UD-Q4_K_XL | 23.3 GB | `flint` | `q4_0` | none | none, text only |
@@ -24,6 +24,9 @@ model and is not supported.
 
 Cyber-Tiel Coder is a Qwen3.6-35B-A3B distill. Other `qwen35moe` distills run through the same
 code path.
+
+The Q6_K file has no nextn block: 40 blocks and 733 tensors, against 41 blocks and 753 tensors
+for the Q4 and Q5 files. Its row says MTP none, and no draft runs on it.
 
 The engine also reads `clover_moe` files through the Qwen3.5/3.6 path. No Clover file was tested
 here.
@@ -79,7 +82,7 @@ Two rules:
 | --- | --- | --- | --- | --- | --- |
 | Qwen3.6 UD-Q4_K_M | older tree | older tree | older tree | older tree | measured 2026-11-23; encoder 2026-11-27 |
 | Qwen3.6 UD-Q5_K_M | runs | PENDING | PENDING | PENDING | PENDING |
-| Qwen3.6 UD-Q6_K | runs | PENDING | PENDING | PENDING | PENDING |
+| Qwen3.6 UD-Q6_K | runs | PENDING | PENDING | none: no nextn block | PENDING |
 | Cyber-Tiel MTP-UD-Q4_K_M | older tree | older tree | older tree | older tree | measured 2026-11-23; encoder 2026-11-27 |
 | Cyber-Tiel UD-Q5_K_XL | runs | PENDING | PENDING | PENDING | PENDING |
 | Flint UD-Q4_K_XL | older tree | older tree | older tree | n/a | text only, no projector |
@@ -147,14 +150,21 @@ One row per file. Temperature 0, the standard read in [BENCH.md](BENCH.md), `--k
 
 ## Hardware
 
-| architecture | cards | in a build | measured here |
+| architecture | cards | status | measured here |
 | --- | --- | --- | --- |
-| sm_75 | RTX 20 | release target, the floor | no |
-| sm_86 | RTX 30 | release target | yes, this PC |
-| sm_89 | RTX 40 | release target | no |
-| sm_120 | RTX 50 | release target, build default | no |
-| sm_80 | A100 | release target | no |
+| sm_61 | GTX 10 | EXPERIMENTAL: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `61` | no |
+| sm_75 | GTX 16, RTX 20 | SUPPORTED-BY-CONFIG; the normal floor | no |
+| sm_86 | RTX 30 | PROVEN | yes, this PC |
+| sm_89 | RTX 40 | SUPPORTED-BY-CONFIG | no |
+| sm_120 | RTX 50 | SUPPORTED-BY-CONFIG; the build default | no |
+| sm_80 | A100 | configures only, outside the five consumer lanes | no |
 | sm_90, sm_100, sm_103 | H100, B200 | not targeted | no |
+
+Three words carry the status. PROVEN means a build and a run exist here: sm_86 only.
+SUPPORTED-BY-CONFIG means the build gate, the toolkit support and a real code path exist, but no
+build or run was made here: 75, 89 and 120. EXPERIMENTAL means the lane builds only with the
+opt-in flag: 61. A value below 75 is refused unless `STRATA_EXPERIMENTAL_SM60=ON`; a value below
+60 is always refused.
 
 A build with no architecture value targets sm_120 only. A user on a 20, 30 or 40 series card must
 name the card's value, or the engine stops at start with "this engine has no code for <GPU>".

@@ -18,6 +18,7 @@
 #include "strata/hyper/kernels.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -40,6 +41,15 @@ namespace strata::poly {
 
 class Shards;
 struct Likeliest;
+
+/// One warm's byte count, printed a tenth at a time so the lab's load screen
+/// can show the engine's own progress instead of a guessed bar.
+struct WarmProgress {
+    std::atomic<size_t> done{0};
+    size_t total = 0;
+    std::atomic<int> shown{-1};
+    void add(size_t n);
+};
 
 /// The attention caches' storing format, selected by --kv, which defaults to q4_0.  q8_0 is ggml's blocks (one
 /// fp16 scale a 32-value block of int8 codes) and reads them back element by element; int8 is the same rule with
@@ -540,6 +550,14 @@ protected:
     virtual int next_layer(int il) const { return il + 1; }
     /// How many layer runs a call makes: the base's is a run a layer.
     virtual int visits() const { return hi_ - lo_; }
+    /// How many times one call runs physical layer il: one for the base, three for a run of Inkling 2's core.
+    /// It seeds the first expert ranking before any run has recorded use; a profile or a run's own counts
+    /// replace it.  A ratio, not a floor: no layer is forced into the cache or into RAM.
+    int cold_weight(int il) const;
+    /// The ranking value of expert i of layer il: its recorded use, or the layer's cold weight when nothing
+    /// has run yet.  The fill, the warm and the hold all order by this, so a cold load keeps the layers that a
+    /// call visits most rather than the first layers of the file.
+    double expert_rank(int il, size_t i) const;
     /// The buffers that hold a row a token, and pos(), moved `by` rows on (back, when negative): a call for one
     /// token then works in the place of another row of a window (run()).  An architecture adds its own buffers
     /// that a layer's head leaves for the layer's tail.
@@ -589,6 +607,15 @@ protected:
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
     ExpertScales expert_scales(const Layer& L, const int32_t* ids = nullptr) const;
     void fill_expert_cache();
+    /// Reads the experts outside VRAM into the mapped file's pages, most used
+    /// first, up to what RAM can hold; the least used stay on disk. No copy:
+    /// the bytes are the file's own pages. `sync` runs it on this thread.
+    void start_warm(bool sync);
+    /// Holds the experts outside VRAM in RAM for the whole run, most used first.
+    /// Their pages are the mapped file's own pages: one copy, no pool. This is
+    /// what keeps a prompt's expert reads at memory speed instead of a page
+    /// fault each; 512 MiB stays free after the load.
+    void hold_experts();
     void ensure_stage();
     void start_swaps();
     void plan_ahead(Layer& L, int il);
@@ -692,13 +719,20 @@ protected:
     int h_pass_rows_ = 0;
     mutable Stats all_stats_;             ///< stats() of every card's engine together
     double node_share_ = 0;
-    std::thread mapper_;                  ///< reads the experts' pages once after load, so they are mapped
     std::atomic<bool> map_quit_{false};
+    /// The RAM warm that overlaps the card's fill: the experts that do not go
+    /// to VRAM are read once while the cache is uploaded. fill_expert_cache()
+    /// starts it once it knows which experts stay out; load() joins it.
+    std::thread warm_thread_;
+    WarmProgress warm_;
+    std::vector<std::pair<const uint8_t*, size_t>> warm_spans_;
+    std::chrono::steady_clock::time_point warm_started_{};
+    bool warm_on_load_ = false;           ///< fill_expert_cache() warms only during load(), never on a resize
     /// Options::lock_experts: the experts whose pages are locked (layer * n_expert + expert), first by mapper_, then
     /// by relock() between requests once mapper_ is done (locks_ready_)
     std::vector<uint8_t> locked_;
     std::atomic<bool> locks_ready_{false};
-    void lock_outside(const std::vector<std::pair<int, int>>& outside);
+    void lock_outside(const std::vector<std::pair<int, int>>& outside, const char* why = nullptr);
     void relock();
     void* st_ = nullptr;   ///< the stream everything but the staging ahead runs on
     bool freeze_experts_ = false;            ///< STRATA_FREEZE_EXPERTS: the experts' split is frozen

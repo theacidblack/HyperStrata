@@ -26,7 +26,7 @@ class Projectors(unittest.TestCase):
         self.assertEqual(set(VISION), set(FAMILIES))
 
     def test_qwen_and_its_distills_have_the_qwen3vl_projector(self):
-        for arch in ("qwen35moe", "clover_moe", "tiel36", "qwen36"):
+        for arch in ("qwen35moe", "tiel36", "qwen36"):
             with self.subTest(arch=arch):
                 projector, reason = vision_support(arch)
                 self.assertIn("qwen3vl", projector)
@@ -34,12 +34,15 @@ class Projectors(unittest.TestCase):
                 self.assertIsNone(reason)
 
     def test_inkling2_has_the_inkling2v_projector(self):
-        for arch in ("inkling2", "inkling2_loop"):
-            with self.subTest(arch=arch):
-                projector, reason = vision_support(arch)
-                self.assertIn("inkling2v", projector)
-                self.assertIn("mmproj-BF16", projector)
-                self.assertIsNone(reason)
+        projector, reason = vision_support("inkling2")
+        self.assertIn("inkling2v", projector)
+        self.assertIn("mmproj-BF16", projector)
+        self.assertIsNone(reason)
+
+    def test_clover_has_none_and_says_why(self):
+        projector, reason = vision_support("clover_moe")
+        self.assertIsNone(projector)
+        self.assertIn("reads text only", reason)
 
     def test_flint_has_none_and_says_why(self):
         projector, reason = vision_support("flint")

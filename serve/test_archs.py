@@ -35,7 +35,7 @@ def test_call_formats_per_family():
     assert call_format("qwen35moe") == "function"
     assert call_format("clover_moe") == "function"
     assert call_format("flint") == "glm_style"
-    assert call_format("inkling2_loop") == "inkling"
+    assert resolve("inkling2_loop") is None
     assert call_format("llama") == "function"
 
 
@@ -51,7 +51,7 @@ def test_qwen_card_sets_unchanged():
 
 
 def test_other_families_have_no_card_values():
-    assert model_card_sampling("inkling2_loop", True) == {}
+    assert model_card_sampling("inkling2", True) == {}
     assert model_card_sampling("flint", False) == {}
     assert model_card_sampling(None, True) == {}
     assert model_card_sampling("llama", True) == {}

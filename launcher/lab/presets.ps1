@@ -59,6 +59,7 @@ function Apply-Preset($m, $p) {
         if ($isDraft) { $map["--no-draft"] = "off" } else { $map["--no-draft"] = "on" }
     }
     Set-RowField $m "extra" (Merge-ExtraToArgs $m $map)
+    [void](Apply-ModelCaps $m $map)
     Set-ModelArgs $m $map
 }
 

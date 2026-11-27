@@ -41,8 +41,10 @@ may be offered in a later release if the project earns a reputation. It is not i
 
 ### Builds and cards
 
-- Builds target RTX 20, 30, 40 and 50 cards. No architecture value targets RTX 50 only.
-- A card below compute 7.5 uses a separate lane: CUDA 12.x, Ninja and the Pascal option.
+- Builds target RTX 20, 30, 40 and 50 cards. A build with no architecture value targets RTX 50
+  only, so name your card's value.
+- A GTX 10 card (compute 6.1) uses a separate experimental lane: CUDA 12.x, Ninja, the value
+  `61` and the Pascal option.
 
 ### Supported models
 

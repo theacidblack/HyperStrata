@@ -110,6 +110,7 @@ function Clear-RunState {
     $script:RunTailAt = [datetime]::MinValue
     $script:RunTap = $null
     $script:RunTapAt = [datetime]::MinValue
+    $script:SrvOff = 0
 }
 
 function Request-Stop {
@@ -374,6 +375,17 @@ function Handle-ConfirmKey($k) {
                         }
                     }
                     Toast "stopped; the model is unloaded and the card is free"
+                } elseif ($r -and $r.Refused -and $r.Pending) {
+                    # The stop runs in the background; show it rather than a
+                    # frozen page. The name comes from the catalog when it has it.
+                    $nm = "the model"
+                    try {
+                        $rm = Get-RunningModel
+                        if ($rm) { $nm = "$($rm.title)" }
+                    } catch { }
+                    $script:Unloading = @{ Title = $nm; At = (Get-Date) }
+                    $script:Mode = "unloading"
+                    Toast $r.Message
                 } elseif ($r -and $r.Refused) {
                     Toast $r.Message
                 } else {
@@ -475,6 +487,13 @@ function Handle-Key($k) {
         }
         switch ($script:Mode) {
             "task"    { Handle-TaskKey $k; return }
+            "unloading" {
+                if ($k.Key.ToString() -eq "Escape" -or $k.Key.ToString() -eq "Backspace") {
+                    $script:Mode = "tab"
+                    Toast "still stopping; the Server page says when the card is free"
+                }
+                return
+            }
             "editor"  { Handle-EditorKey $k; return }
             "preset"  { Handle-PresetKey $k; return }
             "picker"  { Handle-PickerKey $k; return }
@@ -491,9 +510,9 @@ function Handle-Key($k) {
         if ($port) { Request-Stop; return }
     }
     # A run that is still going, or one that just finished, is one key away from
-    # every page, Build included. Build's own B is the build question, so it
-    # only runs when no task exists.
-    if ($kc -eq "B" -and $script:Task) {
+    # every page. On Build a finished task never wins: B there starts a fresh
+    # build, so the page's own ask is the answer once the task is done.
+    if ($kc -eq "B" -and $script:Task -and -not ($script:Tab -eq "Build" -and $script:Task.Done)) {
         $script:Mode = "task"
         $script:TaskOff = 0
         $script:TaskFollow = $true

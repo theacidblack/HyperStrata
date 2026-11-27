@@ -76,6 +76,16 @@ function Get-PortHolder($port) {
 }
 
 
+function Test-PortHeldByLiveProcess($port) {
+    # A killed server can leave a LISTEN row for a while with a pid that is already
+    # gone. That is not a busy port: nothing is there to answer, so the next start
+    # must not wait for it.
+    $p = Get-PortState $port
+    if (-not $p) { return $false }
+    return (Test-ServerPidAlive $p)
+}
+
+
 function Get-ForeignRefusal($port, $holder) {
     # One sentence: what holds the port, and that the lab leaves it alone.
     $name = "another program"

@@ -16,10 +16,25 @@ Cyber-Tiel Coder and other distills share the Qwen3.6 family.
 | --- | --- | --- |
 | `qwen35moe` | Qwen3.6-35B-A3B and its distills, including Cyber-Tiel Coder | `q4_0`, `q8_0`, `fp16` |
 | `clover_moe` | Clover, through the Qwen3.5/3.6 path | `q4_0`, `q8_0`, `fp16` |
-| `flint` | Flint 40B-A2.5B | `q4_0`, `q8_0` |
-| `inkling2` (and `inkling2_loop`, a separate 24-layer file the lab does not offer) | Inkling-2-Mini | `q4_0` only |
+| `flint` | Flint 40B-A2.5B | `q4_0`, `q8_0`, `fp16` |
+| `inkling2` | Inkling-2-Mini | `q4_0` only |
 
 You do not pass a family switch. A second binary is not needed.
+
+The 24-layer `inkling2_loop` file is a different model. The engine and the server do not
+register it and the lab refuses it, so no layer offers it.
+
+### Load-time warnings
+
+Two checks warn and let the load continue:
+
+- `ssm_a` convention. A Qwen-family file stores `ssm_a` in one of two forms: the Clover form, where
+  the tensor is A_log itself, or the Qwen3.6 form, where the engine applies `-exp(a)`. The form is
+  chosen from the arch string. A file whose tensor does not match its arch's convention gets a
+  warning at load, because the decay rates would be wrong.
+- Rope scaling. A file that carries `rope.scaling.*` metadata gets a warning that the engine does
+  not apply it. The read uses `rope.freq_base` only, so results at long context can differ from
+  what the file was trained for.
 
 ## Memory placement
 
@@ -37,8 +52,8 @@ A mixture-of-experts model is larger than an 8 GB card. The engine splits it.
   answer.
 - `--no-gpu-experts` keeps every routed expert on the CPU.
 
-The Qwen Q4 and Flint Q4 presets use `--ram-experts-mib -1`. Q5 and Q6 files keep the budget
-path because their expert set does not fit in 32 GB.
+The Qwen Q4 preset uses `--ram-experts-mib -1`. The Flint preset leaves the budget to the
+engine. Q5 and Q6 files keep the budget path because their expert set does not fit in 32 GB.
 
 `--vram-reserve-mib N` keeps VRAM free beside the expert cache. The default follows the card and
 the free RAM. `--vram-pool` claims the card's VRAM once at load and moves it between the expert
@@ -89,7 +104,10 @@ the next tokens and checks the guesses in the same pass.
 | `--window N` | 8 | tokens that go through the model at once while an answer is written |
 | `--lookup N` | 3 | guess from an earlier repeat of the last N tokens |
 | `--no-draft` | off | do not run the block that guesses ahead |
-| `--draft-model FILE` | none | take the block from another file |
+| `--draft-model FILE` | none | not offered: the nextn block is in the same GGUF |
+
+A separate draft file is not offered. The model's own nextn block is the drafter, and a Qwen file
+without one runs without guessing.
 
 Flint has no draft block. Inkling-2 has a DSpark drafter, but this fork ships without it: the
 measured gain was zero at long context and it costs VRAM.

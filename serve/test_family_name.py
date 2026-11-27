@@ -22,7 +22,6 @@ class FamilyName(unittest.TestCase):
         self.assertEqual(default_model_name({"arch": "tiel36"}), "qwen3.6-35b-a3b")
         self.assertEqual(default_model_name({"arch": "flint"}), "flint-40b-a2.5b")
         self.assertEqual(default_model_name({"arch": "inkling2"}), "inkling-2-mini")
-        self.assertEqual(default_model_name({"arch": "inkling2_loop"}), "inkling-2-mini")
 
     def test_old_configs(self):
         self.assertEqual(default_model_name({}), "qwen3.6-35b-a3b")

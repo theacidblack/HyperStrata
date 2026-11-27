@@ -6,11 +6,21 @@ Start with the front page: [../README.md](../README.md).
 
 | file | load it when |
 | --- | --- |
+| [QUICKSTART.md](QUICKSTART.md) | you want the one-page path from a bare PC to a running model |
 | [ENGINE.md](ENGINE.md) | you need the engine's options, memory rules or KV format |
+| [REGISTRY.md](REGISTRY.md) | you need the GGUF arch strings, family names or unit files |
 | [MODELS.md](MODELS.md) | you need the model list, the file sizes or the support status |
 | [BENCH.md](BENCH.md) | you need a recorded run or the test rules |
 | [BUILD.md](BUILD.md) | you build the engine by hand |
 | [LAUNCHERS.md](LAUNCHERS.md) | you write a launcher, a tokenizer pack or a server config |
+
+## Design and plan
+
+| file | what it is |
+| --- | --- |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | how the tree is organised and where a change belongs |
+| [ENGINE_UNITS.md](ENGINE_UNITS.md) | the planned unit split, with measured sizes and stages |
+| [RENAME_PLAN.md](RENAME_PLAN.md) | the planned one-name migration |
 
 ## Model pages
 
@@ -45,6 +55,7 @@ These pages describe opt-in engine paths. They are design notes, not setup steps
 
 | file | what it is |
 | --- | --- |
+| [RELEASE-v0.2.0.md](RELEASE-v0.2.0.md) | the current release note |
 | [RELEASE-v0.1.0.md](RELEASE-v0.1.0.md) | the first release note, kept as history |
 | [monitoring/prometheus.yml](monitoring/prometheus.yml) | a scrape example for `/metrics` |
 | [monitoring/grafana-strata.json](monitoring/grafana-strata.json) | a Grafana dashboard for the metrics |

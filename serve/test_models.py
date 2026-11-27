@@ -412,7 +412,9 @@ class OnRequest(unittest.TestCase):
              "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}, "aliases": ["a1"],
              "alias_of": "alpha"}]}
         self.assertEqual(self.call("/v1/models"), (200, loaded))
-        self.assertEqual(self.chat("beta"), (200, ("alpha", "I am alpha.")))
+        self.assertEqual(self.chat("beta"), (200, ("alpha", "I am alpha.")))   # installed: unchanged
+        for name in ("bet", "gpt-4o"):                                        # not installed: the loaded model answers
+            self.assertEqual(self.chat(name)[1][1], "I am alpha.", name)
         self.assertEqual(self.call("/v1/load", {"model": "beta"})[0], 404)
         self.assertEqual(self.started, [])
         self.first.unload()                             # an engine that stopped: listed only when it loads on use
@@ -446,13 +448,41 @@ class OnRequest(unittest.TestCase):
         self.assertEqual(self.chat("alpha"), (200, ("alpha", "I am alpha.")))
         self.assertEqual([m for m, _ in self.started], ["beta", "alpha"])
 
-    def test_aliases_and_file_names_switch_and_other_names_do_not(self):
+    def test_aliases_and_file_names_switch_and_other_names_stay_on_the_loaded_model(self):
         self.svc.switch_on_request = True
         self.assertEqual(self.chat("b2"), (200, ("b2", "I am beta.")))         # answered under the alias (#297)
         self.assertEqual(self.chat("strata-alpha.json")[1][1], "I am alpha.")
-        for name in ("bet", "gpt-4o", "", None):                                # a part of a name, another, none
+        for name in ("bet", "gpt-4o"):                                          # a part of a name, another one
+            self.assertEqual(self.chat(name)[1][1], "I am alpha.", name)
+        for name in ("", None):                                                 # no name: the loaded model
             self.assertEqual(self.chat(name)[1][1], "I am alpha.", name)
         self.assertEqual([m for m, _ in self.started], ["beta", "alpha"])
+
+    def test_an_unknown_model_name_is_served_by_the_loaded_model(self):
+        # A client sends the name it was configured with ("any", a typo, another
+        # app's model id). The port is the address, so the loaded model answers;
+        # the name is a hint, never a 404.
+        names = ("bet", "gpt-4o", "qwen", "any", "default")
+        for switch in (False, True):
+            self.svc.switch_on_request = switch
+            for name in names:
+                with self.subTest(name=name, switch=switch):
+                    code, body = self.call("/v1/chat/completions",
+                                           {"model": name, "messages": [{"role": "user", "content": "hi"}]})
+                    self.assertEqual(code, 200)
+                    self.assertEqual(body["choices"][0]["message"]["content"], "I am alpha.")
+                    self.assertEqual(self.call("/v1/messages", {"model": name, "max_tokens": 8,
+                                                                "messages": [{"role": "user", "content": "hi"}]})[0], 200)
+                    self.assertEqual(self.call("/v1/responses", {"model": name, "input": "hi"})[0], 200)
+        self.assertEqual(self.started, [])                                      # nothing was loaded
+        self.svc.switch_on_request = True
+        self.assertEqual(self.chat("b2")[1][1], "I am beta.")                   # a real installed name still switches
+
+    def test_a_partial_name_does_not_switch_from_the_web_page(self):
+        self.assertEqual(self.call("/api/models/load", {"model": "bet"})[0], 404)
+        self.assertEqual(self.started, [])
+        self.assertEqual(self.call("/api/models/load", {"model": "b2"})[0], 200)   # the same exact/alias rule
+        self.assertEqual([m for m, _ in self.started], ["beta"])
 
     def test_a_model_that_cannot_run_is_a_400_and_one_that_does_not_start_a_503(self):
         self.svc.switch_on_request = True
@@ -674,6 +704,45 @@ class Start(unittest.TestCase):
                             ({"idle_unload_s": "abc"}, '"idle_unload_s" must be a number of seconds')):
             with self.subTest(keys=keys), self.assertRaisesRegex(SystemExit, r"^\[hyper\] config " + words):
                 self.start(keys)
+
+    def test_a_boot_failure_is_one_sentence_and_exit_2(self):
+        """F1: a start that fails at boot says what failed, the engine's last line and the log - no traceback."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = install(Path(d), "alpha", "qwen35moe", "a.gguf")
+            log = Path(d) / "engine.log"
+            cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "log": str(log)}))
+            died = S.EngineDied("the engine exited before it was ready (see " + str(log) + ")\n"
+                                "the engine log's last lines:\n  hyper: --kv q4_0 needs q8_0")
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(sys, "argv", ["server.py", "--engine", "strata", "--config", str(cfg),
+                                                 "--port", "0"]), \
+                    mock.patch.object(S, "load_tokenizer", lambda p: ByteTokenizer()), \
+                    mock.patch.object(S, "start_model", side_effect=died), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(S.main(), 2)
+        text = err.getvalue()
+        self.assertIn("the model did not start", text)
+        self.assertIn("hyper: --kv q4_0 needs q8_0", text)
+        self.assertIn(str(log), text)
+        self.assertNotIn("Traceback", text)
+
+
+class TunedPath(unittest.TestCase):
+    def test_gdn_mma_is_set_for_qwen_only(self):
+        for arch, expected in (("qwen35moe", "1"), ("clover_moe", "1"), ("tiel36", "1"),
+                               ("flint", None), ("inkling2", None), (None, None)):
+            with self.subTest(arch=arch), contextlib.redirect_stdout(io.StringIO()) as out:
+                env = {}
+                S.gdn_mma_env({"arch": arch}, env)
+            self.assertEqual(env.get("STRATA_GDN_MMA"), expected, arch)
+            self.assertEqual("STRATA_GDN_MMA" in out.getvalue(), expected == "1")
+
+    def test_a_caller_choice_wins(self):
+        env = {"STRATA_GDN_MMA": "0"}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            S.gdn_mma_env({"arch": "qwen35moe"}, env)
+        self.assertEqual(env["STRATA_GDN_MMA"], "0")
+        self.assertEqual(out.getvalue(), "")
 
 
 if __name__ == "__main__":

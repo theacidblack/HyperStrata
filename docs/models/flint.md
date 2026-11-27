@@ -23,13 +23,15 @@ slower than the Qwen files.
 
 ## KV cache and context
 
-- KV format: `q4_0`, 576 bytes a row. `q8_0` is also accepted.
+- KV format: `q4_0`, 576 bytes a row. `q8_0` and `fp16` are opt-in alternatives (`--kv q8_0`,
+  `--kv fp16`).
 - Context: 131072. The short attention window keeps the 262144 step small, but 262144 was not
   run on this tree.
 
 ## MTP
 
-Flint has no draft block. `--no-draft` is not needed and has no effect on this family.
+Flint has no draft block. The house launcher always passes `--no-draft`; on this family it is a
+no-op, not a requirement.
 
 ## Pictures
 
@@ -41,8 +43,11 @@ resends its history still gets an answer.
 
 ## Status
 
-Measured on 2026-11-18 on the tree before the 2026-11-24 changes: 56-57 tok/s decode at 131072,
-about 1,500 tok/s read on an 11,437-token prompt. One run on the current build is PENDING.
+Measured on 2026-11-18 on the tree before the 2026-11-24 changes: 56-57 tok/s decode at
+131072, about 1,500 tok/s read on an 11,437-token prompt ([BENCH.md](../BENCH.md), the recorded
+run of that date). [RELEASE-v0.1.0.md](../RELEASE-v0.1.0.md) records 1,075 tok/s read on its own
+tree at 2026-11-23, with the Flint numbers marked preliminary. One run on the current build is
+PENDING.
 
 Numbers: [BENCH.md](../BENCH.md). Status matrix: [MODELS.md](../MODELS.md#status).
 

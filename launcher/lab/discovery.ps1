@@ -170,12 +170,13 @@ function Find-Mmproj($gguf) {
     }
     # Unsloth keeps the mmproj beside the model folder, not inside it.
     $parent = Split-Path -Parent $dir
-    if (-not $parent -or -not (Test-Path -LiteralPath $parent)) { return "" }
-    $pool = @(Get-ChildItem -LiteralPath $parent -Filter "*mmproj*.gguf" -File -ErrorAction SilentlyContinue)
-    foreach ($sub in @(Get-ChildItem -LiteralPath $parent -Directory -ErrorAction SilentlyContinue)) {
-        $pool += @(Get-ChildItem -LiteralPath $sub.FullName -Filter "*mmproj*.gguf" -File -ErrorAction SilentlyContinue)
+    $pool = @()
+    if ($parent -and (Test-Path -LiteralPath $parent)) {
+        $pool = @(Get-ChildItem -LiteralPath $parent -Filter "*mmproj*.gguf" -File -ErrorAction SilentlyContinue)
+        foreach ($sub in @(Get-ChildItem -LiteralPath $parent -Directory -ErrorAction SilentlyContinue)) {
+            $pool += @(Get-ChildItem -LiteralPath $sub.FullName -Filter "*mmproj*.gguf" -File -ErrorAction SilentlyContinue)
+        }
     }
-    if ($pool.Count -eq 0) { return "" }
     $tokens = @((Split-Path -Leaf $gguf).ToLowerInvariant() -split '[^a-z0-9.]+' |
         Where-Object { $_.Length -ge 3 -and $_ -notmatch '^(gguf|mtp|ud|q[0-9]|of)$' })
     $best = $null
@@ -188,6 +189,23 @@ function Find-Mmproj($gguf) {
     }
     if ($best -and $bestScore -gt 0) { return $best.FullName }
     if ($pool.Count -eq 1) { return $pool[0].FullName }
+    # A model stored flat in the scan folder, as models\*.gguf, pairs with a
+    # projector two levels down, as models\mmproj-*\mmproj-*.gguf. Walk only
+    # the model's own folder, never a parent or a wider tree.
+    $own = @(Get-ChildItem -LiteralPath $dir -Filter "*mmproj*.gguf" -File -Recurse -Depth 2 -ErrorAction SilentlyContinue | Sort-Object FullName -Unique)
+    if ($own.Count -eq 0) { return "" }
+    $tokens = @((Split-Path -Leaf $gguf).ToLowerInvariant() -split '[^a-z0-9.]+' |
+        Where-Object { $_.Length -ge 3 -and $_ -notmatch '^(gguf|mtp|ud|q[0-9]|of)$' })
+    $best = $null
+    $bestScore = 0
+    foreach ($x in $own) {
+        $n = $x.Name.ToLowerInvariant()
+        $sc = 0
+        foreach ($t in $tokens) { if ($n.Contains($t)) { $sc++ } }
+        if ($sc -gt $bestScore) { $bestScore = $sc; $best = $x }
+    }
+    if ($best -and $bestScore -gt 0) { return $best.FullName }
+    if ($own.Count -eq 1) { return $own[0].FullName }
     return ""
 }
 

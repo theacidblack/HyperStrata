@@ -304,6 +304,33 @@ function Reset-ServerCache {
 
 function Start-PendingSwap($model) {
     $script:Pending = @{ Model = $model; At = (Get-Date); Stopped = $false; LastCheck = [datetime]::MinValue }
+    Show-SwapScreen $model
+}
+
+# A swap takes several seconds: the old engine has to exit and the port has to
+# clear before the new server can bind. Without this frame the lab stays on the
+# Launchers page for that whole wait, which reads as a frozen program. The load
+# screen appears at once and says what it is waiting for.
+function Show-SwapScreen($model) {
+    $now = Get-Date
+    $script:Task = @{
+        Title = ("Starting " + $model.title); Stages = @(@{ Kind = "swap"; Name = "stopping the previous model" })
+        Index = 0; Lines = @(); LoadLines = @(); Started = $now
+        OutPos = 0; ErrPos = 0; OutFile = ""; ErrFile = ""; CodeFile = ""; Proc = $null
+        Done = $false; Ok = $false; Cancelled = $false; Post = $null; PostDone = $false; KeepTail = $false
+        StageStart = $now; LastRead = $now; LastHealth = [datetime]::MinValue; Ended = $null; Marks = @()
+        LogFile = ""; Swap = $true
+    }
+    $script:Task.Load = @{
+        Title = "$($model.title)"; Id = "$($model.id)"; Arch = (Get-ArchDisplay "$($model.arch)")
+        Family = (Get-ArchDisplay "$($model.family)"); First = $false
+        Context = [int]$model.ctx; Started = $now; Swap = $true
+    }
+    $script:TaskOff = 0
+    $script:TaskFollow = $true
+    $script:LoadTail = $null
+    $script:Mode = "task"
+    $script:Tab = "Server"
 }
 
 function Get-RunningModel {
@@ -408,6 +435,7 @@ function Start-Task([string]$title, [object[]]$stages, [scriptblock]$post, [stri
     $script:Mode = "task"
     $script:RunTail = @{ File = ""; Len = [long]0; Rest = ""; Lines = @() }
     $script:RunTailAt = [datetime]::MinValue
+    $script:LoadTail = $null
     # A new run owns a new tree. No id from an earlier run survives into it.
     $script:RunProcId = $null
     $script:RunLauncherId = ""
@@ -486,6 +514,7 @@ function Stop-RunTreeNow {
 function Kill-Task {
     $t = $script:Task
     if (-not $t -or $t.Done) { return }
+    if ($t.Swap) { $script:Pending = $null }   # the wait is the task: cancelling it cancels the launch
     if ($t.Proc -and -not $t.Proc.HasExited) {
         # A partly dead tree makes taskkill report the dead child on stderr.
         try { & taskkill /PID $t.Proc.Id /T /F 2>$null | Out-Null } catch { }
@@ -499,6 +528,16 @@ function Kill-Task {
 function Update-Task {
     $t = $script:Task
     if (-not $t) { return }
+    # A model that came up holds its ready frame for a beat, then the live page
+    # takes over on its own. Nothing moves if the user already left this screen.
+    if ($t.Done -and $t.Ok -and $t.Load -and $script:Mode -eq "task" -and $t.Ended) {
+        if (((Get-Date) - $t.Ended).TotalSeconds -ge 1.2) {
+            $script:Mode = "tab"
+            $script:Tab = "Server"
+            $script:TaskFollow = $true
+            return
+        }
+    }
     if ($t.Done) {
         # A server keeps writing after it is ready. Keep feeding its log, or the
         # Server tab freezes at the moment the model became available.
@@ -569,28 +608,6 @@ function Test-TokenizerStale([string]$tokDir, [string]$gguf) {
     } catch { return $false }
 }
 
-# An upgrade must not block a first start. When a model pack does not exist yet,
-# seed it by copying the old family pack once; the family folder is only read,
-# and the model pack owns every write from then on.
-function Copy-FamilyPackFallback($m, [string]$dest) {
-    if (-not $dest -or (Test-Path -LiteralPath $dest)) { return $false }
-    $root = Get-PacksRoot
-    $fam = "$($m.family)"
-    if (-not $root -or -not $fam) { return $false }
-    $src = Join-Path $root $fam
-    if (-not (Test-Path -LiteralPath $src)) { return $false }
-    try { if ([IO.Path]::GetFullPath($src) -eq [IO.Path]::GetFullPath($dest)) { return $false } } catch { }
-    $seeded = $false
-    foreach ($name in @("tokenizer", "expert-profile.txt")) {
-        $s = Join-Path $src $name
-        if (-not (Test-Path -LiteralPath $s)) { continue }
-        if (-not (Test-Path -LiteralPath $dest)) { New-Item -ItemType Directory -Path $dest -Force | Out-Null }
-        Copy-Item -LiteralPath $s -Destination (Join-Path $dest $name) -Recurse -Force
-        $seeded = $true
-    }
-    return $seeded
-}
-
 function Launch-Task($m) {
     if (-not (Test-Path $script:Engine)) { Toast "no engine yet: build it first"; $script:Tab = "Build"; return }
     # An engine whose own metadata says it was built for another card is not
@@ -621,9 +638,10 @@ function Launch-Task($m) {
     if ($problem) { Start-Blocked $m $problem; return }
     if ($m.vision -and -not (Test-Path $script:VisionExe)) { Toast "pictures are off: the encoder did not build. running text only" }
     # Packs are per model, not per family: two distills with different
-    # vocabularies or chat templates never share a folder.
+    # vocabularies or chat templates never share a folder, and a pack is built
+    # from this model's own GGUF. The tokenizer stage below does that on the
+    # first start; copying another file's pack could tokenize with its pieces.
     $pack = Get-ModelPack $m
-    if (-not (Test-Path $pack)) { [void](Copy-FamilyPackFallback $m $pack) }
     if (-not (Test-Path $pack)) { New-Item -ItemType Directory -Path $pack -Force | Out-Null }
     $tok = Join-Path $pack "tokenizer"
     $profile = Join-Path $pack "expert-profile.txt"
@@ -648,7 +666,9 @@ function Launch-Task($m) {
         }
     } catch { }
     $stages = @()
+    $firstStart = $false
     if ((-not (Test-TokenizerPack $tok)) -or (Test-TokenizerStale $tok "$($m.gguf)")) {
+        $firstStart = $true
         $stages += @{ Kind = "proc"; Name = "tokenizer"; File = "python"; Dir = $Root
                       Args = @("-u", (Join-Path $Root "tools\strata_tokenizer.py"), "--gguf", $m.gguf, "--out", $pack) }
     }
@@ -678,22 +698,36 @@ function Launch-Task($m) {
         return
     }
     Start-Task $title $stages $post $runLog
+    # The load is its own screen: the model's name, the phase it is in and one
+    # animation. The Server page takes over when the engine is ready.
+    $script:Task.Load = @{
+        Title = "$($m.title)"; Id = "$($m.id)"; Arch = (Get-ArchDisplay "$($m.arch)")
+        Family = (Get-ArchDisplay "$($m.family)"); First = $firstStart
+        Context = [int]$m.ctx; Started = (Get-Date)
+    }
+    $script:LastRunId = "$($m.id)"
+    $script:HeatFamInit = $false
     # The scan that answered "nothing is running" a moment ago is stale now.
     # Without this reset the Server page stays blank until the 15 s cache ages
     # out, which reads as a launch that did nothing.
     Reset-ServerCache
     $script:ReadyAt = [datetime]::MinValue
-    # A launch is not a page of its own. The Server page is the model's live
-    # page: it shows the phase and the log at once, so the user lands there and
-    # watches the load instead of reading a second, different screen.
-    $script:Mode = "tab"
+    # A launch shows its own load screen: the model's name, the phase, and the
+    # animation. The Server page takes over by itself when the engine is ready.
+    # (The old jump straight to Server is why a start looked like 15 s of
+    # nothing: the page was blank because the log had not begun.)
+    $script:Mode = "task"
     $script:Tab = "Server"
     $script:TaskFollow = $true
     $script:TaskOff = 0
+    $script:SrvOff = 0
 }
 
 function Request-Launch($m) {
-    $busy = Get-PortState $m.port
+    # A free port starts at once. A port held by the lab's own server is a swap:
+    # the old model goes down, then the new one goes up, as one action with its
+    # own screen. Only a program the lab did not start is refused.
+    $busy = Test-PortHeldByLiveProcess $m.port
     if ($busy) {
         $holder = Get-PortHolder $m.port
         if ($holder -and -not $holder.IsServer) {
@@ -701,16 +735,7 @@ function Request-Launch($m) {
             Toast (Get-ForeignRefusal $m.port $holder)
             return
         }
-        $mm = $m
-        $info = Get-ServerInfoCached
-        $who = "the lab's server"
-        if ($info.Running -and $info.Model) { $who = "the lab's server (" + $info.Model + ")" }
-        # The swap runs in the event loop, never in this key handler: the frame
-        # keeps painting while the old server stops and the port clears. The
-        # block only calls a named writer: a $script: write inside a closure
-        # would land in the closure's own scope and the loop would never see it.
-        $act = { Start-PendingSwap $mm }.GetNewClosure()
-        $script:Confirm = @{ Text = ("port " + $m.port + " is held by " + $who + ". stop it and start " + $m.title + "?"); Yes = $act }
+        Start-PendingSwap $m
         return
     }
     Launch-Task $m
@@ -719,10 +744,22 @@ function Request-Launch($m) {
 # One launch waiting for a port to clear. Called from the event loop at most
 # twice a second, so the lab never blocks on a socket query in a key handler.
 # The same update path finishes a background scan and a background stop.
+# The server leaves a note when the engine refused a flag and it removed the
+# flag. Apply the note to the launcher, so the same start is clean next time.
+function Update-GateResults {
+    $now = Get-Date
+    if ($script:GateCheckedAt -and ($now - $script:GateCheckedAt).TotalSeconds -lt 2) { return }
+    $script:GateCheckedAt = $now
+    try {
+        if ((Apply-GateResults) -gt 0) { Reload-Catalog }
+    } catch { }
+}
+
 function Update-Pending {
     Update-SetupScan
     Update-StopPending
     Update-EngineRefusal
+    Update-GateResults
     $p = $script:Pending
     if (-not $p) { return }
     $now = Get-Date
@@ -731,10 +768,12 @@ function Update-Pending {
     $model = $p.Model
     if (-not $p.Stopped) {
         $p.Stopped = $true
-        if (Test-PortListening $model.port) {
+        if (Test-PortHeldByLiveProcess $model.port) {
             $r = Stop-Server $model.port "swap"
             if ($r -and $r.Refused -and -not $r.Pending) {
                 $script:Pending = $null
+                $script:Mode = "tab"
+                $script:Tab = "Launchers"
                 Toast $r.Message
                 return
             }
@@ -742,12 +781,19 @@ function Update-Pending {
         Toast ("stopping the old server, then starting " + $model.title)
         return
     }
-    if ($now - $p.At -gt [TimeSpan]::FromSeconds(20)) {
+    if ($now - $p.At -gt [TimeSpan]::FromSeconds(12)) {
         $script:Pending = $null
-        Toast "the port did not clear; nothing was started"
+        $script:Mode = "tab"
+        $script:Tab = "Launchers"
+        $h = Get-PortHolder $model.port
+        $what = "the port"
+        if ($h -and $h.Name) { $what = "$($h.Name) (pid $($h.Pid))" }
+        Toast ("port " + $model.port + " is still held by " + $what + "; nothing was started")
         return
     }
-    if (-not (Test-PortListening $model.port)) {
+    # The old process is gone as soon as its pid dies. A LISTEN row it left behind
+    # is not a reason to wait, so the new load starts on the next check.
+    if (-not (Test-PortHeldByLiveProcess $model.port)) {
         $script:Pending = $null
         Launch-Task $model
     }
@@ -794,12 +840,14 @@ function Update-StopPending {
     # the refusal the inline path gave at once.
     if ($r.Refused) {
         if ($swap -and $script:Pending) { $script:Pending = $null }
+        if ($script:Mode -eq "unloading") { $script:Mode = "tab"; $script:Unloading = $null }
         Toast "$($r.Message)"
         return
     }
     $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
     $script:ReadyAt = [datetime]::MinValue
     if ($r.Ok) {
+        if ($script:Mode -eq "unloading") { $script:Mode = "tab"; $script:Tab = "Server"; $script:Unloading = $null }
         if (Get-Command Clear-RunState -ErrorAction SilentlyContinue) { try { Clear-RunState } catch { } }
         # The server task's only job was this run. Another task (a build) is
         # left alone.
@@ -818,6 +866,7 @@ function Update-StopPending {
         # The swap path polls the port itself and has its own timeout sentence.
         return
     }
+    if ($script:Mode -eq "unloading") { $script:Mode = "tab"; $script:Unloading = $null }
     $left = 0
     if ($r) { $left = [int]$r.Remaining }
     if ($left -gt 0) {

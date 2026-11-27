@@ -3,6 +3,68 @@
 # core indices (cores mode) or logical processor numbers (threads mode) and the
 # engine receives exactly that list.
 
+$script:SettingsOff = 0
+
+
+# The optional `hyperlab` command. The shim lives in the user's own
+# %LOCALAPPDATA%\HyperStrata\bin, never in a system folder. Installing adds one
+# PATH entry; removing deletes the shim, the entry and the empty folder, so the
+# PC is left as it was.
+function Get-HyperlabBinDir { return (Join-Path $env:LOCALAPPDATA "HyperStrata\bin") }
+function Get-HyperlabShim { return (Join-Path (Get-HyperlabBinDir) "hyperlab.cmd") }
+
+function Test-HyperlabOnPath {
+    $bin = Get-HyperlabBinDir
+    $p = "$([Environment]::GetEnvironmentVariable('PATH', 'User'))"
+    foreach ($x in @($p.Split(';'))) {
+        if ($x -and ($x.TrimEnd('\') -eq $bin.TrimEnd('\'))) { return $true }
+    }
+    return $false
+}
+
+function Test-HyperlabInstalled {
+    return ((Test-Path -LiteralPath (Get-HyperlabShim)) -and (Test-HyperlabOnPath))
+}
+
+function Install-HyperlabCommand {
+    $bat = Join-Path $script:Root 'hyper_lab.bat'
+    if (-not (Test-Path -LiteralPath $bat)) { return "hyper_lab.bat is not in this folder" }
+    $bin = Get-HyperlabBinDir
+    New-Item -ItemType Directory -Path $bin -Force | Out-Null
+    $lines = @(
+        "@echo off",
+        "rem HyperStrata lab, started from any folder by the hyperlab command.",
+        ("call `"$bat`" %*")
+    )
+    Set-Content -LiteralPath (Get-HyperlabShim) -Value $lines -Encoding ASCII
+    if (-not (Test-HyperlabOnPath)) {
+        $p = "$([Environment]::GetEnvironmentVariable('PATH', 'User'))"
+        $parts = @($p.Split(';') | Where-Object { $_ })
+        [Environment]::SetEnvironmentVariable('PATH', ((@($parts) + @($bin)) -join ';'), 'User')
+    }
+    return ""
+}
+
+function Remove-HyperlabCommand {
+    $shim = Get-HyperlabShim
+    if (Test-Path -LiteralPath $shim) { Remove-Item -LiteralPath $shim -Force }
+    $bin = Get-HyperlabBinDir
+    $p = "$([Environment]::GetEnvironmentVariable('PATH', 'User'))"
+    $parts = @($p.Split(';') | Where-Object { $_ -and ($_.TrimEnd('\') -ne $bin.TrimEnd('\')) })
+    [Environment]::SetEnvironmentVariable('PATH', ($parts -join ';'), 'User')
+    # The folder was ours and is empty now; remove it and its parent when empty.
+    try {
+        if ((Test-Path -LiteralPath $bin) -and @(Get-ChildItem -LiteralPath $bin -Force).Count -eq 0) {
+            Remove-Item -LiteralPath $bin -Force
+            $up = Split-Path -Parent $bin
+            if ((Test-Path -LiteralPath $up) -and @(Get-ChildItem -LiteralPath $up -Force).Count -eq 0) {
+                Remove-Item -LiteralPath $up -Force
+            }
+        }
+    } catch { }
+    return ""
+}
+
 function Get-CoreThreadListText([int]$core) {
     $topo = @(Get-CpuTopology)
     if ($core -lt 0 -or $core -ge $topo.Count) { return "" }
@@ -54,7 +116,7 @@ function Screen-CorePick($lay) {
     if ($mode -eq "threads") {
         [void]$body.Add((Pad ((C $script:Accent "MODE threads") + (Mute ("   leave at least 4 logical processors to the system")))))
     } else {
-        [void]$body.Add((Pad ((C $script:Accent "MODE cores") + (Mute ("   one primary thread per core; leave 2 cores to the system")))))
+        [void]$body.Add((Pad ((C $script:Accent "MODE cores") + (Mute ("   one primary thread per core; 4-6-8 cores, the last ones, is the target")))))
     }
     if (($coreCount - $capCores) -lt 2) {
         [void]$body.Add((Pad (C $script:Warn "The system reserve cannot be met on this CPU.")))
@@ -155,6 +217,13 @@ function Screen-Settings($lay) {
     [void]$body.Add((Section "LAB"))
     # One lab setting on its own row, in the same label column as the rest.
     [void]$body.Add((Field "refresh" ((C $script:Text "$tick s") + (Mute "   ") + (KC "T") + (Mute " changes"))))
+    $cmdState = "off"
+    $cmdTail = "   " + (KC "P") + (Mute " installs")
+    if (Test-HyperlabInstalled) {
+        $cmdState = "installed"
+        $cmdTail = "   " + (KC "P") + (Mute " removes")
+    }
+    [void]$body.Add((Field "command" ((C $script:Text $cmdState) + $cmdTail)))
 
     [void]$body.Add("")
     [void]$body.Add((Section "MODELS"))
@@ -214,8 +283,7 @@ function Screen-Settings($lay) {
         }
     }
 
-    if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
-    while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
+    $body = Get-ScrolledBody @($body) $lay.Body ([ref]$script:SettingsOff)
     $hint = (Get-ScreenHints "Settings" $lay.Inner)
     return @{ Body = @($body); Hint = $hint; Title = "Settings" }
 }
@@ -441,13 +509,35 @@ function Cycle-LabTick {
     Toast ("refresh every " + $next + " s")
 }
 
+function Request-HyperlabCommand {
+    if (Test-HyperlabInstalled) {
+        $act = {
+            $e = Remove-HyperlabCommand
+            if ($e) { Toast $e } else { Toast "hyperlab removed; its PATH entry is gone too" }
+        }.GetNewClosure()
+        $script:Confirm = @{ Text = "remove the hyperlab command? it deletes the shim and the PATH entry it added. hyper_lab.bat stays."; Yes = $act }
+        return
+    }
+    $e = Install-HyperlabCommand
+    if ($e) { Toast $e; return }
+    Toast "hyperlab installed; open a new terminal to use it"
+}
+
 function Handle-SettingsKey($k) {
     if ($script:CorePick) { Handle-CorePickKey $k; return $true }
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
+    $page = [Math]::Max(1, $script:Lay.Body - 2)
+    if ($kn -eq "UpArrow" -or $kc -eq "W") { $script:SettingsOff = [Math]::Max(0, [int]$script:SettingsOff - 1); return $true }
+    if ($kn -eq "DownArrow" -or $kc -eq "S") { $script:SettingsOff = [int]$script:SettingsOff + 1; return $true }
+    if ($kn -eq "PageUp") { $script:SettingsOff = [Math]::Max(0, [int]$script:SettingsOff - $page); return $true }
+    if ($kn -eq "PageDown") { $script:SettingsOff = [int]$script:SettingsOff + $page; return $true }
+    if ($kn -eq "Home") { $script:SettingsOff = 0; return $true }
+    if ($kn -eq "End") { $script:SettingsOff = 9999; return $true }
     if (Use-EngineActions $kc) { return $true }
     if ($kc -eq "V") { Open-EngineList; return $true }
     if ($kc -eq "T") { Cycle-LabTick; return $true }
+    if ($kc -eq "P") { Request-HyperlabCommand; return $true }
     if ($kn -eq "Enter" -or $kc -eq "C") { Open-CorePick; return $true }
     if ($kc -eq "R") { Request-ResetLab; return $true }
     return $false

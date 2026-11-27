@@ -192,7 +192,10 @@ public:
     size_t payload(const TensorInfo& t) const {
         const GgufFile& g = *where_.at(t.name).file;
         const uint64_t bytes = tensor_payload_bytes(t), room = g.file_size() - g.data_start();
-        if (bytes == 0 || t.offset > room || bytes > room - t.offset)
+        if (bytes == 0)
+            throw std::runtime_error("tensor " + t.name + " has quant type " + t.type_name() + " (" +
+                                     std::to_string(t.type) + "), which this engine cannot size");
+        if (t.offset > room || bytes > room - t.offset)
             throw std::runtime_error("tensor " + t.name + " " + shape_of(t) + " does not fit its file");
         return (size_t) bytes;
     }

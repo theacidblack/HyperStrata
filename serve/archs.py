@@ -13,12 +13,13 @@ ALIASES = {
     "tiel36": "qwen36",
     "flint": "flint",
     "inkling2": "inkling2",
-    "inkling2_loop": "inkling2",
 }
 
 
 def resolve(arch):
-    """The canonical family for a GGUF architecture, or None when it is not one of ours."""
+    """The canonical family for a GGUF architecture or a family name, or None when it is not one of ours."""
+    if arch in FAMILIES:
+        return arch
     return ALIASES.get(arch)
 
 
@@ -47,17 +48,24 @@ VISION = {
     "inkling2": {"projector": "inkling2v", "file": "mmproj-BF16.gguf", "reason": None},
 }
 
+# A GGUF arch inside a family that reads no pictures of its own: the engine's `sees()` is false for it.
+NO_VISION_ARCHS = {
+    "clover_moe": "this model has no picture path; clover_moe reads text only",
+}
+
 
 def vision_support(arch):
     """(the family's picture projector, None) or (None, the reason it has none) for a GGUF architecture.
 
     ("qwen3vl (mmproj-Q8_0.gguf)", None) for Qwen3.6 and its distills, ("inkling2v (mmproj-BF16.gguf)",
-    None) for Inkling 2, and (None, reason) for Flint, which reads text only.  An unknown architecture
+    None) for Inkling 2, (None, reason) for Flint and Clover, which read text only.  An unknown architecture
     gets (None, reason) too: nothing promises it a picture path.
     """
     fam = family(arch)
     if fam is None:
         return None, f"this model's architecture has no picture projector ({arch})"
+    if arch in NO_VISION_ARCHS:
+        return None, NO_VISION_ARCHS[arch]
     projector, file, reason = VISION[fam]["projector"], VISION[fam]["file"], VISION[fam]["reason"]
     return (f"{projector} ({file})", None) if projector else (None, reason)
 
@@ -69,6 +77,23 @@ CALL_FORMATS = {"qwen36": "function", "flint": "glm_style", "inkling2": "inkling
 def call_format(arch):
     """The tool-call format for a GGUF architecture; the plain <function=...> form for an unknown one."""
     return CALL_FORMATS.get(resolve(arch), "function")
+
+
+# Whether a family has no fallback chat template of its own.  The bundled serve/chat_template.jinja is Qwen's,
+# so it may stand in for a Qwen model only.  A family marked True here has no Qwen-style fallback: when neither
+# its GGUF nor its tokenizer pack carries a native template, the start is refused instead of silently rendering
+# the request with another model's turns.
+NATIVE_TEMPLATE = {"qwen36": False, "flint": True, "inkling2": True}
+
+
+def needs_native_template(arch) -> bool:
+    """Whether the family has no Qwen-style fallback template, so a missing native template is an error.
+
+    True for Flint and Inkling 2: their missing template is refused, never replaced with
+    serve/chat_template.jinja.  False for Qwen3.6 and its distills (the bundled template stands in), and
+    False for an unknown architecture, which keeps the old fallback for it.
+    """
+    return NATIVE_TEMPLATE.get(family(arch), False)
 
 
 # the API's model name per family when the config names none

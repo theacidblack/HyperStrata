@@ -4,6 +4,7 @@
 # the Qwen header took 21 s that way and takes milliseconds this way.
 
 $script:GgufMetaCache = @{}
+$script:ModelCapsCache = @{}
 
 if (-not ("GgufScan" -as [type])) {
     Add-Type -TypeDefinition @"
@@ -57,7 +58,7 @@ function Skip-GgufArray($ms, $buf, [int64]$end, [int]$type, [int64]$n) {
 }
 
 function Read-GgufMeta([string]$path) {
-    $o = [ordered]@{ Arch = ""; Layers = 0; Width = 0; Experts = 0; Used = 0; Context = 0; Vocab = 0; Head = 0; Template = $false; Feed = 0 }
+    $o = [ordered]@{ Arch = ""; Layers = 0; Width = 0; Experts = 0; Used = 0; Context = 0; Vocab = 0; Head = 0; Template = $false; Feed = 0; Nextn = 0 }
     if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $o }
     try {
         $fi = Get-Item -LiteralPath $path
@@ -133,10 +134,67 @@ function Read-GgufMeta([string]$path) {
                     "context_length" { $o.Context = [int]$val }
                     "attention.head_count" { $o.Head = [int]$val }
                     "feed_forward_length" { $o.Feed = [int]$val }
+                    "nextn_predict_layers" { $o.Nextn = [int]$val }
                 }
             }
             try { $script:GgufMetaCache[$key] = $o } catch { }
             return $o
         } finally { $fs.Dispose() }
     } catch { return $o }
+}
+
+# What this model file can do, read from the file, not from its family. A row
+# whose file is offline keeps Known = false so a repair never rewrites choices
+# from a header it could not read.
+#   Mtp        the file carries a nextn block the engine can draft with
+#   VisionArch the family has a picture path at all (Flint does not)
+#   Mmproj     a projector file is on disk for this model
+#   Vision     both are true
+function Get-ModelCaps($m) {
+    $o = [ordered]@{ Known = $false; Mtp = $false; Nextn = 0; VisionArch = $false; Mmproj = ""; Vision = $false; MtpWhy = ""; VisionWhy = "" }
+    if (-not $m) { return $o }
+    $gguf = "$(Get-RowField $m "gguf")"
+    $arch = "$(Get-RowField $m "arch")"
+    if (-not $arch) { try { $arch = Get-FlagArch $m } catch { $arch = "" } }
+    $declared = "$(Get-RowField $m "mmproj")"
+    $key = "$gguf|$arch|$declared"
+    try {
+        if ($gguf) {
+            $fi = Get-Item -LiteralPath $gguf -ErrorAction Stop
+            $key = "$key|$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)"
+        }
+    } catch { }
+    if ($script:ModelCapsCache.ContainsKey($key)) { return $script:ModelCapsCache[$key] }
+    if ($gguf -and (Test-Path -LiteralPath $gguf -PathType Leaf)) {
+        $meta = Read-GgufMeta $gguf
+        if ("$($meta.Arch)") {
+            $o.Known = $true
+            $o.Nextn = [int]$meta.Nextn
+            $o.Mtp = ($o.Nextn -gt 0)
+        }
+    }
+    if ($o.Mtp) {
+        $unit = "layers"
+        if ($o.Nextn -eq 1) { $unit = "layer" }
+        $o.MtpWhy = "MTP: the file carries " + $o.Nextn + " nextn " + $unit
+    } else {
+        $o.MtpWhy = "this file carries no MTP block (nextn_predict_layers is absent)"
+    }
+    $o.VisionArch = Test-ArchVision $arch
+    if (-not $o.VisionArch) {
+        $name = Get-ArchDisplay $arch
+        if (-not $name) { $name = "this family" }
+        $o.VisionWhy = "the " + $name + " family runs text only"
+    }
+    $mm = $declared
+    if (-not $mm -and $gguf) {
+        try { $mm = "$(Find-Mmproj $gguf)" } catch { $mm = "" }
+    }
+    if ($mm -and (Test-Path -LiteralPath $mm -PathType Leaf)) { $o.Mmproj = $mm }
+    $o.Vision = ($o.VisionArch -and [bool]$o.Mmproj)
+    if ($o.VisionArch -and -not $o.Mmproj) {
+        $o.VisionWhy = "no picture projector (mmproj) is paired with this file"
+    }
+    try { $script:ModelCapsCache[$key] = $o } catch { }
+    return $o
 }

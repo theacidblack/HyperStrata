@@ -5,13 +5,13 @@
 # change is saved at once and applies on the next start, so no reload happens
 # under a running model.
 
-$script:CtxValues = @(32768, 65536, 131072, 204800, 262144)
-$script:CtxLabels = @("32K", "64K", "128K", "200K", "262K")
+$script:CtxValues = @(131072, 163840, 196608, 262144)
+$script:CtxLabels = @("128K", "160K", "192K", "256K")
 $script:CtxBackTab = "Launchers"
 
 function Open-Context([int]$idx) {
     $script:CtxIndex = $idx
-    $script:CtxSel = 2
+    $script:CtxSel = 0
     if ($script:Mode -eq "tab") { $script:CtxBackTab = $script:Tab }
     $all = @($script:Cat.models)
     if ($idx -ge 0 -and $idx -lt $all.Count) {
@@ -66,7 +66,7 @@ function Screen-Context($lay) {
     $body = New-Object System.Collections.ArrayList
     $titleRoom = [Math]::Max(10, (Field-Room $lay.Inner))
     [void]$body.Add((Field "model" (C $script:Text (Trunc-End "$($m.title)" $titleRoom))))
-    [void]$body.Add((Field "context" ((C $script:Text "$($m.ctx)") + (Mute " tokens now. Pick one; it saves at once and applies on the next start."))))
+    [void]$body.Add((Field "context" ((C $script:Text "$($m.ctx)") + (Mute " tokens now. Pick one, then Enter saves it for the next start."))))
     [void]$body.Add("")
     $labelW = $script:LabelW
     for ($i = 0; $i -lt $script:CtxValues.Count; $i++) {
@@ -75,7 +75,6 @@ function Screen-Context($lay) {
         $note = "tokens"
         if ($v -eq 131072) { $note = "tokens, the standard for this engine" }
         if ($v -eq 262144) { $note = "tokens, the most KV memory" }
-        if ($v -eq 32768) { $note = "tokens, the smallest KV memory" }
         $isNow = ($v -eq [int]$m.ctx)
         $mark = "  "
         if ($isNow) { $mark = "* " }
@@ -107,7 +106,7 @@ function Screen-Context($lay) {
     if ($running.Running -and (Test-RunMatch $m (Get-RunRef $running))) {
         [void]$body.Add((Pad (C $script:Warn "This model is running. The new context applies the next time it starts.")))
     } else {
-        [void]$body.Add((Pad (Mute "Press 1-5 to pick, Enter to apply, Esc to cancel.")))
+        [void]$body.Add((Pad (Mute "Press 1-4 to pick, Enter to save, Esc to cancel.")))
     }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
     if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
@@ -140,6 +139,10 @@ function Handle-ContextKey($k) {
     if ($kn -eq "Home") { $script:CtxSel = 0; return }
     if ($kn -eq "End") { $script:CtxSel = $script:CtxValues.Count - 1; return }
     if ($kn -eq "Delete") { Toast "this screen has nothing to remove"; return }
-    if ($kc -match '^[1-5]$') { Apply-Context ([int]$kc - 1); return }
+    if ($kc -match '^[1-4]$') {
+        $pick = [int]$kc - 1
+        if ($pick -lt $script:CtxValues.Count) { $script:CtxSel = $pick }
+        return
+    }
     if ($kn -eq "Enter" -or $kn -eq "Spacebar") { Apply-Context $script:CtxSel; return }
 }

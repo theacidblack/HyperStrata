@@ -120,7 +120,8 @@ cards. Do not claim one.
 
 CUDA 13 removed `sm_60`, `sm_61` and `sm_70`. A 6.1 (Pascal) build needs a CUDA 12.x toolkit
 (12.4 is proven), the flag `-DSTRATA_EXPERIMENTAL_SM60=ON`, and the value `61` with no `-real`.
-A 7.5 or 8.6 build takes CUDA 12.x or 13.x. An 8.9 build needs CUDA 13.x. A 12.0 build needs
+A 7.5 or 8.6 build takes CUDA 12.x or 13.x. An 8.9 build takes CUDA 12.x or 13.x; 12.4 lists
+compute_89. A 12.0 build needs
 CUDA 13.0 or newer; 12.8 crashed on long prompts.
 
 The lab adds `-real` to the value, as `86-real`. `-real` builds only the card's own code.
@@ -146,7 +147,8 @@ Change `86` to the value from step 2, and `6` to a sensible job count for the PC
 configure downloads a pinned copy of llama.cpp. It needs network access one time.
 
 A 6.1 (Pascal) build needs a CUDA 12.x toolkit. Use the Ninja generator, set
-`-DCMAKE_CUDA_COMPILER` to that toolkit's `nvcc`, and add `-DSTRATA_EXPERIMENTAL_SM60=ON`.
+`-DCMAKE_CUDA_COMPILER` to that toolkit's `nvcc`, add `-DSTRATA_EXPERIMENTAL_SM60=ON` and
+`-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler`.
 
 On Linux, drop the generator and the `-A x64` argument, and copy `build-hyper/hyper` to
 `build/hyper`.
@@ -158,7 +160,7 @@ On Linux, drop the generator and the `-A x64` argument, and copy `build-hyper/hy
    ```bat
    build\hyper.exe --model "path\to\model.gguf" --max-context 4096 --serve
    ```
-3. The last lines must say `loaded in ...` and `ready for requests`.
+3. The last lines must say `hyper: loaded in ... s; ...` and `READY <context> stop`.
 4. Stop the process.
 
 A failure here is a build or a model problem, not a setup problem. See

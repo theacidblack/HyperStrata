@@ -158,7 +158,9 @@ function Split-LogText([string]$s, [int]$w) {
 function Hints($pairs, [int]$width = 0) {
     $s = ""
     foreach ($p in $pairs) {
-        $piece = (KC $p[0]) + (Mute (" " + $p[1]))
+        $key = (KC $p[0])
+        if ($p.Count -ge 3 -and "$($p[2])") { $key = (C $p[2] $p[0]) }
+        $piece = $key + (Mute (" " + $p[1]))
         $try = $s
         if ($try) { $try += (Mute "   ") }
         $try += $piece
@@ -262,6 +264,39 @@ function Win-Label([int]$first, [int]$room, [int]$total) {
     if ($total -le $room) { return "" }
     $last = [Math]::Min($total, $first + $room)
     return (" " + ($first + 1) + "-" + $last + " of " + $total + " ")
+}
+
+# The same window, with the selection in the middle once it passes it: a long
+# list scrolls under a cursor the eye can follow, instead of pinning it to the
+# last row. Used by the editor's two panes.
+function Win-Start-Mid([int]$sel, [int]$room, [int]$total) {
+    if ($room -lt 1) { return 0 }
+    if ($total -le $room) { return 0 }
+    $first = $sel - [int][Math]::Floor($room / 2)
+    $max = $total - $room
+    if ($first -lt 0) { $first = 0 }
+    if ($first -gt $max) { $first = $max }
+    return $first
+}
+
+# A page whose body is longer than the window scrolls with one clamped offset.
+# When it overflows, the last window row carries the visible slice, so the page
+# says where it is without spending a second row on a title.
+function Get-ScrolledBody($rows, [int]$height, [ref]$offset) {
+    $list = @($rows)
+    $total = $list.Count
+    $room = $height
+    if ($total -gt $height -and $height -gt 1) { $room = $height - 1 }
+    $off = [int]$offset.Value
+    $max = [Math]::Max(0, $total - $room)
+    if ($off -gt $max) { $off = $max }
+    if ($off -lt 0) { $off = 0 }
+    $offset.Value = $off
+    $out = New-Object System.Collections.ArrayList
+    for ($i = $off; $i -lt ($off + $room) -and $i -lt $total; $i++) { [void]$out.Add($list[$i]) }
+    if ($total -gt $height) { [void]$out.Add((Pad (Mute (Win-Label $off $room $total)))) }
+    while ($out.Count -lt $height) { [void]$out.Add("") }
+    return @($out)
 }
 
 # A row marker column keeps the cursor visible without colour.

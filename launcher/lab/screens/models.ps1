@@ -224,8 +224,10 @@ function Screen-Models($lay) {
         [void]$body.Add((Rule $lay.Inner))
         $bits = @()
         if ($sel.preset) { $bits += "preset " + $sel.preset }
+        $selCaps = Get-ModelCaps $sel
         if (Test-ModelIsPictures $sel) { $bits += "pictures" }
-        elseif ("$($sel.variant)" -eq "text") { $bits += "text" }
+        elseif ($sel.vision) { $bits += "pictures" }
+        elseif (-not $selCaps.VisionArch) { $bits += "text only" }
         $bits += "$($sel.ctx) ctx"
         $bits += "KV " + $(if ($sel.kv) { $sel.kv } else { "q4_0" })
         $bits += "$($sel.threads) threads"
@@ -260,7 +262,20 @@ function Screen-Models($lay) {
 
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
     if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
-    $hint = (Get-ScreenHints "Models" $lay.Inner)
+    $redHint = @()
+    $hideHint = @()
+    if ($all.Count -gt 0 -and $script:ModelSel -ge 0 -and $script:ModelSel -lt $all.Count) {
+        $selv = $all[$script:ModelSel]
+        $selvCaps = Get-ModelCaps $selv
+        if (-not $selvCaps.VisionArch) {
+            # Never a picture path in this family: no key is offered at all.
+            $hideHint = @("v")
+        } else {
+            $vav = Get-FieldAvailability $selv "vision"
+            if (-not $vav.Ok) { $redHint = @("v") }
+        }
+    }
+    $hint = (Get-ScreenHints "Models" $lay.Inner $redHint $hideHint)
     return @{ Body = @($body); Hint = $hint; Title = "Models" }
 }
 
@@ -270,7 +285,12 @@ function Handle-ModelsKey($k) {
     $all = @(Get-ModelListOrdered)
     if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:ModelSel -gt 0) { $script:ModelSel--; return $true }; return $false }
     if ($kn -eq "DownArrow" -or $kc -eq "S") { Move-Sel ([ref]$script:ModelSel) 1 $all.Count; return $true }
-    $page = [Math]::Max(1, $script:Lay.Body - 6)
+    # One page is the room the list paints: the body less the detail block and
+    # the repair notes, so a page never skips a row the user expected.
+    $noteH = 0
+    $repairs = @($script:RepairNotes | Where-Object { "$_" })
+    if ($repairs.Count -gt 0) { $noteH = 1 + [Math]::Min(2, $repairs.Count) }
+    $page = [Math]::Max(1, $script:Lay.Body - 5 - $noteH)
     if ($kn -eq "PageUp") { $script:ModelSel = [Math]::Max(0, $script:ModelSel - $page); return $true }
     if ($kn -eq "PageDown") { Move-Sel ([ref]$script:ModelSel) $page $all.Count; return $true }
     if ($kn -eq "Home") { $script:ModelSel = 0; return $true }
@@ -300,17 +320,15 @@ function Handle-ModelsKey($k) {
         # block is the closure's own scope, not the lab's, so reading the catalog
         # there would pass $null and create nothing.
         $row = Get-LauncherSource $m
-        $what = "create 1 launcher for " + $m.title + " (text only, no picture file)?"
-        if (Test-AutoPictures $row) { $what = "create 2 launchers for " + $m.title + ": text and pictures?" }
+        $what = "create 1 launcher for " + $m.title + "? pictures stay off until you press V on it"
         $act = { Complete-AutoLaunchers @($row) }.GetNewClosure()
         $script:Confirm = @{ Text = $what; Kind = "auto-launchers"; Index = $idx; Yes = $act }
         return $true
     }
     if ($kc -eq "G") {
-        # One pass over text rows only. A pictures row is made by the pass, not
-        # fed into it, or the count and the created ids disagree.
+        # One launcher per model file. Pictures are a toggle on that launcher,
+        # never a second row.
         $rows = @()
-        $pics = 0
         $seen = @{}
         foreach ($m in @($script:Cat.models)) {
             if (Test-ModelIsPictures $m) { continue }
@@ -318,15 +336,10 @@ function Handle-ModelsKey($k) {
             $id = "$($m.id)"
             if ($seen.ContainsKey($id)) { continue }
             $seen[$id] = $true
-            $src = Get-LauncherSource $m
-            $rows += $src
-            if (Test-AutoPictures $src) { $pics++ }
+            $rows += (Get-LauncherSource $m)
         }
         if ($rows.Count -eq 0) { Toast "no model file is on this PC yet"; return $true }
-        $total = $rows.Count + $pics
-        $what = "create " + $total + " launchers for " + $rows.Count + " model files"
-        if ($pics -gt 0) { $what += " (" + $pics + " with pictures)" }
-        $what += "?"
+        $what = "create " + $rows.Count + " launchers, one per model file? pictures stay off until you press V"
         $batch = @($rows)
         $act = { Complete-AutoLaunchers @($batch) }.GetNewClosure()
         $script:Confirm = @{ Text = $what; Kind = "auto-launchers"; Yes = $act }
@@ -338,6 +351,20 @@ function Handle-ModelsKey($k) {
     if ($kc -eq "T" -and $all.Count -gt 0) {
         $idx = Get-ModelIndex $all[$script:ModelSel]
         if ($idx -ge 0) { $script:EditIndex = $idx; Open-PresetPicker }
+        return $true
+    }
+    if ($kc -eq "V" -and $all.Count -gt 0) {
+        $m = $all[$script:ModelSel]
+        $av = Get-FieldAvailability $m "vision"
+        if (-not $av.Ok) { Toast $av.Why; return $true }
+        $on = -not $m.vision
+        $r = Set-ModelVision $m $on
+        if (-not $r.Ok) { Toast $r.Why; return $true }
+        Save-Catalog $script:Cat
+        Reload-Catalog
+        $word = "off"
+        if ($on) { $word = "on" }
+        Toast ("pictures " + $word + " for " + $m.title)
         return $true
     }
     if ($kc -eq "C" -and $all.Count -gt 0) {
@@ -353,14 +380,15 @@ function Handle-ModelsKey($k) {
         $m = $all[$script:ModelSel]
         $now = 0
         [void][int]::TryParse("$($m.ctx)", [ref]$now)
-        $next = 32768
-        if ($now -gt 65536) { $next = 65536 }
-        elseif ($now -gt 32768) { $next = 32768 }
-        elseif ($now -gt 16384) { $next = 16384 }
+        $vals = @($script:CtxValues)
+        $i = -1
+        for ($x = 0; $x -lt $vals.Count; $x++) { if ([int]$vals[$x] -eq [int]$now) { $i = $x; break } }
+        $next = [int]$vals[0]
+        if ($i -ge 0) { $next = [int]$vals[($i + 1) % $vals.Count] }
         Set-ModelArgValue $m '--max-context' "$next"
         Save-Catalog $script:Cat
         Reload-Catalog
-        Toast ("context " + $next + " for " + $m.title + ". If it still does not fit, use a lower quant.")
+        Toast ("context " + $next + " for " + $m.title + "; applies on the next start")
         return $true
     }
     if ($kn -eq "Delete" -and $all.Count -gt 0) {

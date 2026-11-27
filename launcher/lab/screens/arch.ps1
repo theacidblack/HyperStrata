@@ -2,6 +2,7 @@
 # Every number comes from the GGUF file, not from a preset.
 
 $script:ArchSel = 0
+$script:ArchOff = 0
 
 function Get-ArcMeta($m) {
     if (-not $m) { return $null }
@@ -28,7 +29,7 @@ function Screen-Arch($lay) {
         if ($script:ArchRun -ne $rid) {
             $script:ArchRun = $rid
             for ($i = 0; $i -lt $all.Count; $i++) {
-                if ("$($all[$i].id)" -eq "$($run.id)") { $script:ArchSel = $i; break }
+                if ("$($all[$i].id)" -eq "$($run.id)") { if ($script:ArchSel -ne $i) { $script:ArchOff = 0 }; $script:ArchSel = $i; break }
             }
         }
     } else { $script:ArchRun = "" }
@@ -90,12 +91,6 @@ function Screen-Arch($lay) {
         [void]$body.Add((Field $r[0] (C $script:Text (Trunc-End $r[1] $valRoom))))
     }
 
-    if (($lay.Body - $body.Count) -lt 6) {
-        while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-        $hint = (Get-ScreenHints "Architecture" $lay.Inner)
-        return @{ Body = @($body); Hint = $hint; Title = "Architecture" }
-    }
-
     [void]$body.Add("")
     [void]$body.Add((Section "SHAPE"))
     $mrow = Get-ArchRow "$($meta.Arch)"
@@ -123,7 +118,6 @@ function Screen-Arch($lay) {
     if ($core -gt 0) { $perLine = [Math]::Max(1, [int][Math]::Floor(($lay.Inner - 12) / 2)) }
     if ($core -gt 0) {
         for ($baseL = 0; $baseL -lt $core; $baseL += $perLine) {
-            if ($body.Count -ge ($lay.Body - 1)) { break }
             $line = "    " + (Mute (PadT ("L" + $baseL) 5))
             $last = [Math]::Min($core - 1, $baseL + $perLine - 1)
             for ($i = $baseL; $i -le $last; $i++) {
@@ -138,9 +132,8 @@ function Screen-Arch($lay) {
     }
 
     # The rest of the file's own facts, then the launcher that carries it. The
-    # block only appears when the window has room for its header and a few rows;
-    # a short window keeps the header and the shape it always had.
-    if (($lay.Body - $body.Count) -ge 4) {
+    # whole page is built, then the window shows its slice, so a short window
+    # scrolls to every row instead of losing them.
         $fileSize = "-"
         $fileMod = "-"
         if ($m.gguf) {
@@ -182,13 +175,10 @@ function Screen-Arch($lay) {
         $extra += (Field "window" (C $script:Text "$($m.window)"))
         $extra += (Field "swaps" (C $script:Text "$($m.swaps)"))
         foreach ($line in $extra) {
-            if ($body.Count -ge $lay.Body) { break }
             [void]$body.Add($line)
         }
-    }
 
-    while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
+    $body = Get-ScrolledBody @($body) $lay.Body ([ref]$script:ArchOff)
     $hint = (Get-ScreenHints "Architecture" $lay.Inner)
     return @{ Body = @($body); Hint = $hint; Title = "Architecture" }
 }
@@ -197,13 +187,17 @@ function Handle-ArchKey($k) {
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
     $all = @($script:Cat.models)
-    if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:ArchSel -gt 0) { $script:ArchSel--; return $true }; return $false }
-    if ($kn -eq "DownArrow" -or $kc -eq "S") { Move-Sel ([ref]$script:ArchSel) 1 $all.Count; return $true }
-    $page = [Math]::Max(1, $script:Lay.Body - 4)
-    if ($kn -eq "PageUp") { $script:ArchSel = [Math]::Max(0, $script:ArchSel - $page); return $true }
-    if ($kn -eq "PageDown") { Move-Sel ([ref]$script:ArchSel) $page $all.Count; return $true }
-    if ($kn -eq "Home") { $script:ArchSel = 0; return $true }
-    if ($kn -eq "End") { $script:ArchSel = [Math]::Max(0, $all.Count - 1); return $true }
+    $page = [Math]::Max(1, $script:Lay.Body - 2)
+    if ($kn -eq "UpArrow" -or $kc -eq "W") { $script:ArchOff = [Math]::Max(0, $script:ArchOff - 1); return $true }
+    if ($kn -eq "DownArrow" -or $kc -eq "S") { $script:ArchOff = [int]$script:ArchOff + 1; return $true }
+    if ($kn -eq "PageUp") { $script:ArchOff = [Math]::Max(0, [int]$script:ArchOff - $page); return $true }
+    if ($kn -eq "PageDown") { $script:ArchOff = [int]$script:ArchOff + $page; return $true }
+    if ($kn -eq "Home") { $script:ArchOff = 0; return $true }
+    if ($kn -eq "End") { $script:ArchOff = 9999; return $true }
+    # The model is still this page's one list; with w/s given to the view it
+    # moves sideways on h/l.
+    if ($kc -eq "H") { if ($script:ArchSel -gt 0) { $script:ArchSel--; $script:ArchOff = 0 }; return $true }
+    if ($kc -eq "L") { if ($script:ArchSel -lt $all.Count - 1) { $script:ArchSel++; $script:ArchOff = 0 }; return $true }
     if ($kn -eq "Enter" -and $all.Count -gt 0) { Request-Launch $all[$script:ArchSel]; return $true }
     if ($kc -eq "E" -and $all.Count -gt 0) { Open-Editor $script:ArchSel; return $true }
     if ($kn -eq "Delete") { Toast "this screen has nothing to remove"; return $true }

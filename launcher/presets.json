@@ -1,31 +1,11 @@
 [
     {
         "family":  "qwen36",
-        "name":  "Balanced 131k",
-        "note":  "full context, the tuning the engine was measured on",
+        "name":  "Qwen3.6 131k",
+        "note":  "Qwen3.6 and its distills: q4_0 fused, full context, standard sampling",
         "fields":  {
                        "ctx":  131072,
-                       "temp":  0.6,
-                       "top_p":  0.95,
-                       "top_k":  20,
-                       "min_p":  0.0,
-                       "presence":  0.0,
-                       "batch":  1024,
-                       "window":  8,
-                       "tail_skip":  6,
-                       "swaps":  64,
-                       "threads":  "auto",
-                       "ram_experts":  "-1",
-                       "vram_reserve":  256,
-                       "extra":  ""
-                   }
-    },
-    {
-        "family":  "tiel36",
-        "name":  "Balanced 131k",
-        "note":  "full context, the tuning the engine was measured on",
-        "fields":  {
-                       "ctx":  131072,
+                       "kv":  "q4_0",
                        "temp":  0.6,
                        "top_p":  0.95,
                        "top_k":  20,
@@ -43,11 +23,12 @@
     },
     {
         "family":  "flint",
-        "name":  "Balanced 131k",
-        "note":  "full context, dense model, no expert cache",
+        "name":  "Flint 131k",
+        "note":  "Flint 40B A2.5B: q4_0 fused, full context, standard sampling, no draft",
         "fields":  {
                        "ctx":  131072,
-                       "temp":  1.0,
+                       "kv":  "q4_0",
+                       "temp":  0.6,
                        "top_p":  0.95,
                        "top_k":  20,
                        "min_p":  0.0,
@@ -64,13 +45,14 @@
     },
     {
         "family":  "inkling2",
-        "name":  "Balanced 131k",
-        "note":  "full context, top_k 64 and its own sampling",
+        "name":  "Inkling 2 131k",
+        "note":  "Inkling 2 Mini: q4_0 fused, full context, standard sampling, no draft",
         "fields":  {
                        "ctx":  131072,
-                       "temp":  1.0,
-                       "top_p":  1.0,
-                       "top_k":  64,
+                       "kv":  "q4_0",
+                       "temp":  0.6,
+                       "top_p":  0.95,
+                       "top_k":  20,
                        "min_p":  0.0,
                        "presence":  0.0,
                        "batch":  1024,

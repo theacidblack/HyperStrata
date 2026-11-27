@@ -61,7 +61,14 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
     if ($pin.Count -gt 0) {
         $pflag = "--cpu-cores"
         if ($isThreads) { $pflag = "--cpu-threads" }
-        if (-not $have.ContainsKey($pflag)) { $ea += @($pflag, ($pin -join ",")) }
+        $spec = ($pin -join ",")
+        # A bare number reads as a count to the engine (the last N cores) and as
+        # one index to the server. One core above 0 is written as a range, which
+        # both read as that core.
+        if (-not $isThreads -and $pin.Count -eq 1 -and [int]$pin[0] -gt 0) {
+            $spec = "$($pin[0])-$($pin[0])"
+        }
+        if (-not $have.ContainsKey($pflag)) { $ea += @($pflag, $spec) }
     }
     if ($profile -and -not $have.ContainsKey("--expert-profile")) { $ea += @("--expert-profile", $profile) }
     $eargs = @("--model", $m.gguf) + $ea
@@ -107,7 +114,7 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
     if ($archRow -and $archRow.GdnMma) {
         $cfg.env = [ordered]@{ STRATA_GDN_MMA = "1" }
     }
-    if ($m.vision -and $m.mmproj -and (Test-Path $script:VisionExe)) {
+    if ($m.vision -and $m.mmproj -and (Test-ArchVision "$($m.arch)") -and (Test-Path $script:VisionExe)) {
         # The image encoder always runs on the CPU, in RAM, never on the GPU: no "gpu" key is written.
         $cfg.vision = [ordered]@{
             exe     = $script:VisionExe

@@ -86,6 +86,8 @@ function Get-FieldValue($m, $key) {
 # Left/right steps the selected field. Only the numeric fields step; the rest
 # answer false so the key falls through to tab switching.
 function Adjust-Field($m, [string]$key, [int]$d) {
+    $av = Get-FieldAvailability $m $key
+    if (-not $av.Ok) { Toast $av.Why; return $false }
     # MTP is a switch, not a number: either step flips it through the flags map.
     if ($key -eq "draft" -or $key -eq "batch_mtp") {
         $row = Get-FlagRowForField $key
@@ -161,14 +163,19 @@ function Get-EditorFieldRows {
 function Get-EditorFieldLine($m, $row, [int]$width, [int]$labelW, [bool]$sel, [bool]$bar) {
     $f = $row.F
     $val = Get-FieldValue $m $f.k
-    $maxV = [Math]::Max(4, $width - $labelW - 6)
+    $av = Get-FieldAvailability $m $f.k
+    $maxV = [Math]::Max(4, $width - $labelW - 11)
     if ($val.Length -gt $maxV) { $val = Trunc-End $val $maxV }
     if ($sel -and $bar) {
         $plain = "  > " + (PadT $f.label $labelW) + $val
+        if (-not $av.Ok) { $plain += "  n/a" }
         return (Row-Sel $plain $width)
     }
     $mark = "    "
     if ($sel) { $mark = (C $script:Accent "  > ") }
+    if (-not $av.Ok) {
+        return $mark + (Mute (PadT $f.label $labelW)) + (C $script:Dim $val) + (Mute "  n/a")
+    }
     return $mark + (Mute (PadT $f.label $labelW)) + (C $script:Text $val)
 }
 
@@ -189,6 +196,8 @@ function Get-EditorFlagLine($m, $row, [int]$width, [bool]$sel, [bool]$bar) {
     $nameW = [Math]::Min(34, [Math]::Max(12, $width - 22))
     $kind = "$($row.Kind)"
     if ($row.Env) { $kind = "env" }
+    $av = Get-FlagAvailability $m $row
+    if (-not $av.Ok) { $kind = "n/a" }
     $kindW = 6
     $val = Get-FlagValue $m $row
     $valW = [Math]::Max(3, $width - $nameW - $kindW - 7)
@@ -199,6 +208,9 @@ function Get-EditorFlagLine($m, $row, [int]$width, [bool]$sel, [bool]$bar) {
     }
     $mark = "    "
     if ($sel) { $mark = (C $script:Accent "  > ") }
+    if (-not $av.Ok) {
+        return $mark + (Mute (PadT $row.Name $nameW)) + " " + (Mute (PadT $kind $kindW)) + " " + (C $script:Dim $val)
+    }
     return $mark + (Mute (PadT $row.Name $nameW)) + " " + (Mute (PadT $kind $kindW)) + " " + (C $script:Text $val)
 }
 
@@ -273,8 +285,8 @@ function Screen-Editor($lay) {
             if ($disp[$i].T -eq "f" -and $disp[$i].I -eq $script:Field) { $selFd = $i; break }
         }
         $paneH = [Math]::Max(1, $lay.Body - 4 - $headExtra)
-        $fstart = Win-Start $selFd $paneH $disp.Count
-        $rstart = Win-Start $selR $paneH $rRows.Count
+        $fstart = Win-Start-Mid $selFd $paneH $disp.Count
+        $rstart = Win-Start-Mid $selR $paneH $rRows.Count
         # Both panes say which slice is shown; a split pane has no other
         # position cue.
         $flabel = Win-Label $fstart $paneH $disp.Count
@@ -308,7 +320,7 @@ function Screen-Editor($lay) {
         # The pane fills to the help line, so the room is the rows between the
         # title and that line. The page key uses the same number.
         $paneH = [Math]::Max(1, $lay.Body - 5 - $headExtra)
-        $rstart = Win-Start $selR $paneH $rRows.Count
+        $rstart = Win-Start-Mid $selR $paneH $rRows.Count
         $rtitle = (CB $script:Accent "  ENGINE FLAGS")
         $rlabel = Win-Label $rstart $paneH $rRows.Count
         if ($rlabel) { $rtitle += (Mute ("   " + $rlabel.Trim())) }
@@ -328,7 +340,7 @@ function Screen-Editor($lay) {
             if ($disp[$i].T -eq "f" -and $disp[$i].I -eq $script:Field) { $selFd = $i; break }
         }
         $viewRows = [Math]::Max(3, $lay.Body - 4 - $headExtra)
-        $start = Win-Start $selFd $viewRows $disp.Count
+        $start = Win-Start-Mid $selFd $viewRows $disp.Count
         $win = Win-Label $start $viewRows $disp.Count
         if ($win) { $body[1] = (Pad ($sub + (Mute ("   " + $win)))) }
         $labelW = $script:LabelW + 2
@@ -342,21 +354,28 @@ function Screen-Editor($lay) {
 
     $help = $script:FieldHelp[$script:Fields[$script:Field].k]
     if (-not $help) { $help = "" }
+    $fav = Get-FieldAvailability $m $script:Fields[$script:Field].k
+    if (-not $fav.Ok) { $help = $fav.Why }
     if ($script:FlagEdit) {
         $help = "> " + "$($script:FlagEdit.Prompt)" + ": " + "$($script:FlagEdit.Value)" + "_"
     } elseif ($focusRef -and $script:FlagSel -ge 0 -and $script:FlagSel -lt $pick.Count) {
         $help = Get-FlagHelpLine $pick[$script:FlagSel]
+        $rav = Get-FlagAvailability $m $pick[$script:FlagSel]
+        if (-not $rav.Ok) { $help = $rav.Why }
     }
     while ($body.Count -lt ($lay.Body - 1)) { [void]$body.Add("") }
     if ($body.Count -gt ($lay.Body - 1)) { $body.RemoveRange(($lay.Body - 1), $body.Count - ($lay.Body - 1)) }
     [void]$body.Add((Pad (Mute (Trunc-End $help ([Math]::Max(12, $lay.Inner - 6))))))
 
+    $redHint = @()
+    $vev = Get-FieldAvailability $m "vision"
+    if (-not $vev.Ok) { $redHint = @("v") }
     if ($focusRef) {
-        $hint = (Get-ScreenHints "EditorRef" $lay.Inner)
+        $hint = (Get-ScreenHints "EditorRef" $lay.Inner $redHint)
     } elseif (-not $split) {
         $hint = (Get-EditorHintNarrow $lay.Inner)
     } else {
-        $hint = (Get-ScreenHints "Editor" $lay.Inner)
+        $hint = (Get-ScreenHints "Editor" $lay.Inner $redHint)
     }
     if ($script:FlagEdit) { $hint = (Hints @(@("enter", "ok"), @("esc", "cancel")) $lay.Inner) }
     return @{ Body = @($body); Hint = $hint; Title = "Edit " + $m.title }
@@ -369,8 +388,14 @@ function Edit-CurrentField {
     $m = $all[$script:EditIndex]
     $f = $script:Fields[$script:Field]
     $key = $f.k
+    $av = Get-FieldAvailability $m $key
+    if (-not $av.Ok) { Toast $av.Why; return }
     if ($key -eq "draft" -or $key -eq "batch_mtp") { [void](Adjust-Field $m $key 1); Reload-Catalog; return }
-    if ($key -eq "vision") { $m.vision = -not $m.vision; Save-Catalog $script:Cat; Reload-Catalog; return }
+    if ($key -eq "vision") {
+        $r = Set-ModelVision $m (-not $m.vision)
+        if (-not $r.Ok) { Toast $r.Why; return }
+        Save-Catalog $script:Cat; Reload-Catalog; return
+    }
     if ($key -eq "kv") {
         # The registry owns the lane list, so both panes offer the same values
         # for this arch: Inkling 2 has q4_0 alone.
@@ -407,7 +432,7 @@ function Edit-CurrentField {
                 }
             }
             $mm = Find-Mmproj $picked
-            if ($mm) { $m.mmproj = $mm; $m.vision = $true }
+            if ($mm) { $m.mmproj = $mm }
             Save-Catalog $script:Cat
             Reload-Catalog
             Toast ("model file: " + (Split-Path -Leaf $picked))
@@ -420,7 +445,6 @@ function Edit-CurrentField {
         $picked = Select-FileDialog "$($m.gguf)" "mmproj (*.gguf)|*mmproj*.gguf|GGUF (*.gguf)|*.gguf" "Choose the picture encoder file"
         if ($picked) {
             $m.mmproj = $picked
-            $m.vision = $true
             Save-Catalog $script:Cat
             Reload-Catalog
             Toast ("mmproj: " + (Split-Path -Leaf $picked))
@@ -459,6 +483,8 @@ function Invoke-FlagAction($m, $row) {
     if ($row.Test) { Toast ("test only: never written to a run config"); return }
     if ($row.Src -eq "settings") { Toast ("the core pin lives in Settings"); return }
     if ($row.Src -eq "run") { Toast ("the lab passes the expert profile on every run"); return }
+    $av = Get-FlagAvailability $m $row
+    if (-not $av.Ok) { Toast $av.Why; return }
     $list = @(Get-FlagValues $m $row)
     if ("$($row.Kind)" -eq "switch") {
         $next = "on"
@@ -537,11 +563,8 @@ function Get-EditorHintNarrow([int]$width) {
     if ($sec) {
         if ($sec.List) {
             [void]$pairs.Add(@("w/s", $sec.Nav))
-            [void]$pairs.Add(@("a/d", "tab"))
             [void]$pairs.Add(@("pgup/pgdn", "page"))
             [void]$pairs.Add(@("home/end", "ends"))
-        } else {
-            [void]$pairs.Add(@("a/d", "tab"))
         }
         if ("$($sec.EnterHint)") { [void]$pairs.Add(@("enter", $sec.EnterHint)) }
         foreach ($class in @("primary", "secondary", "destructive")) {
@@ -571,16 +594,6 @@ function Handle-EditorKey($k) {
         Reload-Catalog
         $script:Mode = "tab"
         $script:Tab = "Models"
-        return
-    }
-    if ($kn -eq "Tab") {
-        if ($split) {
-            if ($script:EdFocus -eq "ref") { $script:EdFocus = "fields" } else { $script:EdFocus = "ref" }
-        } else {
-            # Below the split the focused pane is the whole width, so Tab swaps
-            # the page; f does the same and is named in the hint line.
-            if ($script:EdFocus -eq "ref") { $script:EdFocus = "fields" } else { $script:EdFocus = "ref" }
-        }
         return
     }
     if ($kc -eq "F") {
@@ -650,7 +663,13 @@ function Handle-EditorKey($k) {
 
     if ($kc -eq "P") { Open-Picker $m "editor" 0; return }
     if ($kc -eq "T") { Open-PresetPicker; return }
-    if ($kc -eq "V") { $m.vision = -not $m.vision; Save-Catalog $script:Cat; Reload-Catalog; return }
+    if ($kc -eq "V") {
+        $vav = Get-FieldAvailability $m "vision"
+        if (-not $vav.Ok) { Toast $vav.Why; return }
+        $r = Set-ModelVision $m (-not $m.vision)
+        if (-not $r.Ok) { Toast $r.Why; return }
+        Save-Catalog $script:Cat; Reload-Catalog; return
+    }
     # R is the run key here, so the arch template reset sits on G.
     if ($kc -eq "G") {
         if (-not (Get-Command Reset-ModelToArchTemplate -ErrorAction SilentlyContinue)) {

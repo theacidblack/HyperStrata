@@ -1,298 +1,306 @@
 # HyperStrata
 
-HyperStrata is an experimental CUDA inference engine for one machine. It runs one engine,
-`hyper`, for three model families: Qwen3.6 and its distills, Flint and Inkling 2. It is not an
-official NVIDIA or Microsoft product.
+HyperStrata is an experimental local-inference engine for one Windows PC with one NVIDIA card.
+It runs one engine, `hyper`, for three model families: Qwen3.6-35B-A3B and its distills, Flint
+40B-A2.5B, and Inkling-2-Mini. It holds a 131072-token context on an 8 GB card with 32 GB of
+system RAM. It is not a product. Every build is a candidate, and only the workload you measured
+is a fact.
 
-It descends from the [Strata](https://github.com/Niko1221/Strata) and
-[PolyStrata](https://github.com/VecSzn/PolyStrata) projects (MIT); their engines are not part of
-this tree. It builds on a pinned ggml, carries no vendored upstream source, and keeps small,
-hash-checked deltas where an upstream tool needs a capability it does not have.
+![The lab, first start](docs/img/lab-boot.png)
 
-## Status: experimental
+## What this repo is
 
-The engine core is experimental. Treat every build as a candidate, not a product:
+Four parts, one tree.
 
-- Command-line flags, run-config fields and environment names can change between builds.
-- Performance is per build and per arch. A number is real only for the exact binary and prompt
-  that produced it; everything else is PENDING.
-- Only the three families above are supported. Another GGUF architecture is refused by name.
-- The lab keeps your models and its engine backups, but a saved run config may need to be
-  re-created after an upgrade.
-- "Works" means the verification matrix passes for that arch. It is not a promise about a
-  future build.
+| part | what it is |
+| --- | --- |
+| engine | `hyper`, C++ and CUDA, in `src/hyper/`. Reads GGUF files and runs prefill, decode, attention, routed experts and the KV cache with its own kernels. |
+| server | Python, in `serve/`. Starts the engine, applies the chat template, and serves the OpenAI and Anthropic APIs on `127.0.0.1:8080`. |
+| lab | the terminal window, in `launcher/`. The only entry point: it installs, builds, edits models, starts the server and shows speed and heat. |
+| docs | this page and `docs/`. The engine options, the models, the builds and the records. |
 
-This release is source only. You build the engine on your PC. Read the source first if you want.
-No prebuilt engine is included.
+One binary, `hyper.exe`, runs all three families. This tree is CUDA only: there is no Metal, SYCL
+or HIP backend. On CUDA the KV cache is q4_0 by default, context is 131072 and the prompt batch is
+1024.
 
-## Supported setup
+The engine core is experimental. Flags, run-config fields and environment names can change
+between builds. A speed belongs to one binary and one arch; a number from another build is a
+question, not an answer. Only the three families below are supported. Any other GGUF architecture
+is refused by name, before it loads.
 
-- One NVIDIA consumer card with 8 GB of VRAM. A larger card works.
-- 16 to 32 GB of system RAM. With 16 GB, run the smaller files only.
-- 131072-token context and the q4_0 KV cache, which is the default.
-- Windows 10 or 11. Linux builds from the same project, but this project measured Windows.
+## Before you start
 
-## The engine is unsigned
+Install these once. The last column is the check.
 
-The engine you build has no publisher signature and no reputation yet. Windows SmartScreen may
-warn when you run it; that is expected. The trust model is the source you can read and build
-locally, not a binary you must trust.
-
-## First three steps
-
-1. Double-click `hyper_lab.bat`. The lab is the only entry point.
-2. On the engine page, press `Enter` to build for this PC.
-3. When the build succeeds, point the lab at the folder that holds your `.gguf` files.
-
-The lab writes the launchers and starts the model. The sections below explain each step.
-
-## Start here
-
-You do not compile this by hand. One window does it.
-
-### 1. Install these once
-
-| install | why | note |
+| item | where to get it | how to check it |
 | --- | --- | --- |
-| NVIDIA driver | runs the card | already on a gaming PC |
-| [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) 12.x or 13.x | compiles the kernels | 13.0 or newer for RTX 50; 12.x for GTX 10 |
-| [CMake](https://cmake.org/download/) 3.24 or newer | configures the build | tick "Add CMake to the system PATH" |
-| [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) | the C++ compiler | tick "Desktop development with C++" |
-| [Python](https://www.python.org/downloads/windows/) 3.10 or newer | runs the model server | tick "Add python.exe to PATH" |
+| Windows 10 or 11, 64-bit | preinstalled | Settings, System, About: "64-bit operating system" |
+| NVIDIA driver | [nvidia.com](https://www.nvidia.com/Download/index.aspx) or the card maker | `nvidia-smi` prints the card and a driver version |
+| [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) | the installer, then tick "Desktop development with C++" (MSVC v143 and the Windows SDK) | the Start menu lists "x64 Native Tools Command Prompt for VS 2022" |
+| [CMake](https://cmake.org/download/) 3.24 or newer | the installer, tick "Add CMake to the system PATH" | `cmake --version` |
+| [Python](https://www.python.org/downloads/windows/) 3.10 or newer | the installer, tick "Add python.exe to PATH" | `python --version` |
+| [Git](https://git-scm.com/download/win) | the installer, default options | `git --version` |
+| [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) | by card, see the table below | `nvcc --version` |
 
-Keep about 10 GB of disk free. The first build downloads about 36 MB of llama.cpp once.
+Before you double-click `hyper_lab.bat`, install the items above and then open the lab. The Build
+page reads this PC and names every item that is still missing. You type no build commands.
 
-### 2. Get the files
+The build carries code for the card it names, so the CUDA toolkit depends on the card.
 
-Download the repository as a ZIP from
-[github.com/theacidblack/HyperStrata](https://github.com/theacidblack/HyperStrata), or clone it.
-Unzip it to a normal local folder.
+| card | arch value | CUDA toolkit |
+| --- | --- | --- |
+| GTX 10 series (Pascal) | `61` | 12.x only. CUDA 13 has no code for this card. |
+| GTX 16 or RTX 20 series (Turing) | `75` | 12.x or 13.x |
+| RTX 30 series (Ampere) | `86` | 12.x or 13.x |
+| RTX 40 series (Ada) | `89` | 12.x or 13.x; 12.4 lists compute_89 |
+| RTX 50 series (Blackwell) | `120` | 13.0 or newer |
 
-### 3. Double-click hyper_lab.bat
+Only `86` (RTX 30) is proven on this rig: a build exists, a model ran, and the numbers were
+recorded. RTX 20, 40 and 50 build from the same source, but no run was measured here, so no speed
+is known for them. A GTX 10 build is experimental and unmeasured: it needs a CUDA 12.x toolkit and
+`-DSTRATA_EXPERIMENTAL_SM60=ON`, with the value written as `61`.
 
-The window does the rest:
+A card at compute 7.5 or above needs the Visual Studio generator. A card below it needs the Ninja
+generator, the CUDA 12.x compiler pinned by path, and the Visual Studio environment loaded first.
+The lab picks this by itself.
 
-- It reads your card and chooses the CUDA architecture for you.
-- It builds when you press `Enter`. You type no commands.
-- When the build succeeds, it asks for the folder that holds your `.gguf` files.
-- It lists only the files this engine can run.
-- `Enter` on Launchers starts the selected model.
+### Start it from any terminal
 
-If a page says `STOP`, it names the items that are missing. Install them, close the window, and
-open it again.
+By default only `hyper_lab.bat` starts the lab. To also get a `hyperlab` command, open Settings
+and press `P`. The lab writes a small shim in your own `%LOCALAPPDATA%\HyperStrata\bin`, adds that
+one folder to your user PATH, and says so. Open a new terminal, then type `hyperlab` in any folder.
 
-You need at least one model file. The pages in [docs/models](docs/models) name the source for
-every file this engine runs.
+Press `P` again to remove it. The lab deletes the shim, removes the PATH entry and removes the
+empty folder, so nothing it added stays on the PC. The folder is never a system folder, and no
+admin rights are used.
 
-The screen-by-screen guide is in [launcher/README.md](launcher/README.md).
+If you move or rename the tree, press `P` twice after the move, or run this once:
 
-HyperStrata keeps a Q4_0 KV cache and the expert cache inside the card and RAM budget, so a 35B
-or 40B mixture-of-experts model runs at long context on a small card. The engine selects the
-family from the GGUF header.
-
-## Models this engine runs
-
-All files below are Unsloth GGUF files. "Runs" means the engine loads the file and answers on the
-reference machine. A speed is listed only where a run was recorded.
-
-| family | architecture | files used here | MTP | pictures |
-| --- | --- | --- | --- | --- |
-| Qwen3.6-35B-A3B | `qwen35moe` | UD-Q4_K_M (21.1 GB), UD-Q5_K_M (25.2 GB), UD-Q6_K (27.3 GB) | own nextn head | yes |
-| Cyber-Tiel Coder 35B-A3B | `qwen35moe` | MTP-UD-Q4_K_M (21.0 GB), UD-Q5_K_XL (25.1 GB) | own draft block | yes |
-| Flint 40B-A2.5B | `flint` | UD-Q4_K_XL (23.3 GB) | none | no file here |
-| Inkling-2-Mini | `inkling2` | UD-Q4_K_M (15.5 GB) | DSpark, off in this fork | yes |
-
-Cyber-Tiel Coder is a Qwen3.6-35B-A3B distill. Other `qwen35moe` distills run through the same
-code path.
-
-The engine also reads the `clover_moe` architecture through the Qwen3.5/3.6 path. No Clover file
-was tested here.
-
-The full file list, sizes, memory needs and status are in [docs/MODELS.md](docs/MODELS.md).
-Recorded speeds are in [docs/BENCH.md](docs/BENCH.md).
-
-## The first start, in the window
-
-1. **Welcome** lists the three steps.
-2. **Engine** shows this PC's card, CUDA architecture, job count and picture encoder. `Enter`
-   builds. `C`, `J` and `V` change arch, jobs and pictures.
-3. **Build** shows the live log. The first build fetches llama.cpp, then compiles CUDA for this
-   card only.
-4. **Model folder** opens by itself after a successful build. `A` adds a folder, `M` types a path,
-   `Enter` scans. Files whose architecture this engine cannot run are counted as skipped.
-5. **Launchers** starts the selected model with `Enter`. The run bar under the tabs shows whether
-   a model runs and which one.
-
-`Esc` skips a step. Every step can be redone later: the engine on Build, the model folders on
-Models (`O`), the engine file on Settings (`U` updates from a folder, an engine file or a zip, `F`
-builds from a source folder).
-
-The window paints text on the terminal's own background. It does not fill the screen with a
-colour.
-
-## Build
-
-The lab detects the card and runs the correct CMake command. To build by hand:
-
-```bat
-cmake -S . -B build-hyper -G "Visual Studio 17 2022" -A x64 ^
-  -DCMAKE_BUILD_TYPE=Release ^
-  -DSTRATA_ENABLE_CUDA=ON ^
-  -DGGML_NATIVE=ON ^
-  -DSTRATA_PORTABLE=OFF ^
-  -DCMAKE_CUDA_ARCHITECTURES=86-real
-cmake --build build-hyper --config Release --target hyper --parallel 6
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\install-hyperlab.ps1
 ```
 
-Copy `build-hyper\Release\hyper.exe` to `build\hyper.exe`; that is the path the lab and the server
-use. Change `86` to your card's value:
+`-Uninstall` does the same removal from a terminal.
 
-| Card | Value |
+## Build the engine
+
+The lab finds the card, the CPU, the toolkit and the generator, then writes the commands.
+
+![The Build tab](docs/img/lab-build.png)
+
+| row | meaning |
 | --- | --- |
-| GTX 10 series | `61` |
-| GTX 16 / RTX 20 series | `75` |
-| A100 / A-series | `80` |
-| RTX 30 series | `86` |
-| RTX 40 series | `89` |
-| RTX 50 series | `120` |
-| This card only | `native` |
+| arch | the CUDA architecture for this card, as a number or `native`. The lab adds `-real`. |
+| toolkit | which installed CUDA builds it. `auto` takes the newest one that lists the arch. |
+| generator | `auto` is Visual Studio at 7.5 or above, Ninja below it. `G` forces one. |
+| jobs | parallel compiler jobs. 6 is the reference choice. |
+| folder | where the build lands. Each generator and toolkit pair keeps its own folder. |
+| extra | free CMake arguments. Type `-` to clear them. |
 
-The engine supports these five consumer lanes: 6.1, 7.5, 8.6, 8.9 and 12.0.
+The arch is per card because `hyper.exe` holds machine code only for the values it was built for.
+A build for `86` does not run on `120`, and a build with no value at all targets `120` only. If the
+binary has no code for the card it finds, the engine stops at start and says so.
 
-A GTX 10 (Pascal) card needs a CUDA 12.x toolkit. CUDA 13 has no code for it. Add
-`-DSTRATA_EXPERIMENTAL_SM60=ON` and write the value as `61`, with no `-real`.
+These are the exact commands the page writes for a card at 7.5 or above:
 
-The build and the architecture check are proven for `61` and `86`. No run has been made on 75,
-89 or 120 hardware, so no speed number exists for those cards.
+```
+cmake -S <root> -B <root>\build-hyper -G "Visual Studio 17 2022" -A x64 ^
+  -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON ^
+  -DSTRATA_PORTABLE=OFF -DCMAKE_CUDA_ARCHITECTURES=<arch>
+cmake --build <root>\build-hyper --config Release --target hyper --parallel <jobs>
+```
 
-A build with no architecture value targets `120` only. The engine then stops at start with
-"this engine has no code for <GPU>".
+A card below 7.5 gets the Ninja lane instead:
 
-The full procedure, Linux commands and failure cases are in [docs/BUILD.md](docs/BUILD.md).
-The engine options, memory placement and KV rules are in [docs/ENGINE.md](docs/ENGINE.md).
-How the engine and its three arches are organised is in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+```
+call "<vs>\VC\Auxiliary\Build\vcvars64.bat"
+cmake -S <root> -B <root>\build-hyper-ninja-12.4 -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON ^
+  -DSTRATA_PORTABLE=OFF -DCMAKE_CUDA_ARCHITECTURES=61 ^
+  -DSTRATA_EXPERIMENTAL_SM60=ON ^
+  -DCMAKE_CUDA_COMPILER="<cuda 12.4>\bin\nvcc.exe" ^
+  "-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler"
+cmake --build <root>\build-hyper-ninja-12.4 --target hyper --parallel <jobs>
+```
 
-## Features
+The result is copied to `build\hyper.exe`. The first configure downloads a pinned llama.cpp once,
+about 36 MB. Keep about 10 GB of disk free.
 
-### Q4_0 KV cache
+This is not a generic llama.cpp build. The tree fetches a pinned llama.cpp for its kernels, then
+builds its own engine around them: one binary that carries three separate, tuned model units, each
+with its own loader, routing, KV rules, drafter policy and tests. The KV cache defaults to q4_0,
+which keeps the attention caches small enough for a long context. All of it is sized for one 8 GB
+card and 32 GB of RAM, where a 35B or 40B mixture-of-experts model does not fit and its experts
+stream from system RAM.
 
-The fork adds `--kv q4_0` for the K and V attention caches.
+The manual path, the Linux commands and the failure cases are in [docs/BUILD.md](docs/BUILD.md).
 
-- 576 bytes per row, against 1,088 bytes for Q8_0.
-- The attention kernels read the packed values directly.
-- The launchers and the lab set `q4_0` for every family.
-- `q4_0` is the only KV format for Inkling-2. The engine selects it when `--kv` is absent.
+## Models
 
-`q8_0` and `fp16` are available for Qwen3.6 and Flint, as opt-in choices. The engine, the lab
-and every launcher default to `q4_0`, which is the format this fork tests and publishes. Do not
-mix formats within one model family when you compare speeds.
+You bring your own GGUF files. Nothing is distributed with this project. The lab reads each
+file's header, adds a launcher for a file it can run, and counts every other file as skipped.
 
-### Model placement
+![The Models tab](docs/img/lab-models.png)
 
-The engine keeps part of each mixture-of-experts layer in VRAM and the rest in system RAM.
+Unsloth GGUF files are the ones this engine was built and measured with. Start with a Q4_K file:
+the larger quants run, but they leave less RAM for Windows.
 
-- The expert cache in VRAM holds the experts used most.
-- The other experts stay in RAM and move to the card when a token needs them.
-- `--ram-experts-mib -1` keeps every expert in RAM. The Qwen Q4 and Flint Q4 presets use it.
-- `--expert-swaps N` moves experts into VRAM while an answer is written.
+| family | GGUF arch | file example | size |
+| --- | --- | --- | --- |
+| Qwen3.6-35B-A3B | `qwen35moe` | UD-Q4_K_M | 21.1 GB |
+| Cyber-Tiel Coder 35B-A3B (a Qwen3.6 distill) | `qwen35moe` | MTP-UD-Q4_K_M | 21.0 GB |
+| Flint 40B-A2.5B | `flint` | UD-Q4_K_XL | 23.3 GB |
+| Inkling-2-Mini | `inkling2` | UD-Q4_K_M | 15.5 GB |
 
-### MTP and the draft block
+A finetune or distill of one of these arches has a good chance: it keeps the family's architecture
+and the engine runs it through the same path. A file with another architecture is refused, and the
+lab does not list it. `clover_moe` files also run, through the Qwen3.6 path; no Clover file was
+tested here.
 
-Qwen3.6 and Cyber-Tiel carry their own multi-token head. The engine uses that head to guess the
-next tokens and checks the guesses in one pass. A separate draft file is not needed and measured
-no gain at long context on an 8 GB card.
+Pictures need a paired `mmproj` file for the same model. Without one, the launcher is text only.
+Flint has no picture path at all: its architecture has no projector, and a request with a picture
+is refused with a 400 that says so. MTP comes from the model file itself, in Qwen3.6 and
+Cyber-Tiel; there is no separate draft file to download.
 
-`--no-draft` turns the guess block off.
+The full list, the sizes and the status of each file are in [docs/MODELS.md](docs/MODELS.md).
 
-### Pictures
+## Start a model
 
-A model with an mmproj file reads pictures. The lab builds the picture encoder when the `pictures`
-setting is on.
+`Enter` on Launchers starts the selected model and takes the page. The load screen names the
+model, shows the phase it is in, one animation, and a bar fed by the engine's own percentage.
+On a new GGUF the first phase extracts the tokenizer and the chat template; after that the
+weights are read, the experts are warmed into RAM, and the server starts. Nothing on the screen
+is a guessed number.
 
-- Qwen3.6 and Cyber-Tiel use `mmproj-Q8_0`.
-- Flint has no mmproj file here.
-- Inkling-2 uses `mmproj-BF16`. The picture build applies its own projector patch before it
-  configures.
+![The load screen](docs/img/lab-load.png)
 
-### Expert profile
+When the engine answers its health check the Server page opens by itself and the log follows at
+five lines a second. `X` asks to cancel a load. `Esc` leaves the screen; the load keeps going.
 
-`--expert-profile FILE` saves the expert use counts at the end of a run and reads them at the next
-start. The cache becomes better with use. Without the flag, the counts last one run.
+A running model is unloaded the same way: `X`, then yes. A short unload screen shows the name
+and the stop, and the Server page says when the card is free.
 
-### CPU cores
+### The API on 8080
 
-`--cpu-cores N|LIST` keeps the process on chosen physical cores. `--cpu-threads LIST` keeps it on
-chosen logical processors. The lab's Settings page writes the list for you. Leave 1 or 2 cores for
-the system on a laptop.
+The port is the address. A request may name the loaded model, another installed launcher (the
+server switches), or anything else, such as `any` or a harness's own default: the loaded model
+answers it. The server writes one line the first time a name is not installed, so a typo is
+visible without failing the request.
 
-## Measured
+## Every screen
 
-Engine-log numbers on the reference machine: RTX 3070 Ti Laptop, 8 GB VRAM, 32 GB DDR5, Windows,
-CUDA 13.3, 131072-token context, `--kv q4_0`.
+`Tab` and `Shift+Tab` move between pages, and the tab bar loops. `?` opens the key list for the
+page you are on. `Q` quits.
 
-| Model | Decode | Prompt read | Date |
-| --- | ---: | ---: | --- |
-| Qwen3.6-35B-A3B UD-Q4_K_M | 98-102 tok/s | 1,519-1,769 tok/s | 2026-11-23 |
-| Flint 40B-A2.5B UD-Q4_K_XL | 56-63 tok/s | about 1,500 tok/s at 11,437 tokens | 2026-11-18 |
-| Inkling-2-Mini UD-Q4_K_M | 41.5 tok/s | 933 tok/s at 13,699 tokens | 2026-11-24 |
+**Build.** This PC, the build choice, the cost and the exact commands. `B` builds, `O` runs a
+tuned build for this card, `N` starts a new build, `X` deletes the build folder (it asks), `1` to
+`6` pick a CUDA preset, `C` `J` `F` `K` `G` `E` set arch, jobs, folder, toolkit, generator and
+extra arguments. `V` turns pictures on or off, `M` sets the Pascal code, `U` updates the engine,
+`R` restarts the model, `L` lists engine versions.
 
-A speed claim needs a same-binary A/B on the same prompt. Smaller differences are noise.
-The rows, the workloads and the open gaps are in [docs/BENCH.md](docs/BENCH.md).
+**Models.** The catalog: one row per launchable model. `O` scans a folder, `P` picks one file, `N`
+adds a row, `Enter` edits it, `C` opens the context picker (131072 and up; the shipped value is
+never lowered), `T` applies a preset, `V` turns pictures on or off, `K` moves to the next context
+value, `L` writes a launcher, `G` writes one launcher per model, `Delete` removes the row.
 
-## Requirements
+**Launchers.** The model list, the live run and the engine panel. `Enter` starts the selected
+model, `E` edits it, `C` sets the context, `N` adds a model, `X` stops the run (it asks), `R`
+reloads the catalog.
 
-Tested configuration:
+**Server.** The live model page: one state word, the phase, the last request's read and answer
+rates, and the engine log tail. `W`/`S` scroll the log, `PageUp`/`PageDown` a page, `Home`/`End`
+the ends and `End` follows again; `Enter` opens the whole log, `R` refreshes, `X` stops.
 
-- NVIDIA RTX 3070 Ti Laptop GPU, 8 GB VRAM, compute capability 8.6.
-- 32 GB system RAM.
-- Windows 10 or 11.
-- CUDA Toolkit 13.x.
+**Heat Map.** Which experts a run used, layer by layer. Each expert bar is coloured by its share,
+the page opens on the busiest layer of the model this PC started last, and `F` changes family.
+`W` and `S` move by layer, `H` and `L` by expert, `PageUp` and `PageDown` by a layer page,
+`Home` and `End` jump, `R` reloads the profile.
 
-Build dependencies:
+**Architecture.** The selected file's own GGUF header, drawn: family, layers, experts, template,
+KV, shape and file facts. `W` and `S` choose the model, `Enter` runs it, `E` edits the launcher.
 
-- Visual Studio 2022 Build Tools with the C++ workload, or GCC/Clang.
-- CUDA Toolkit 13.x, or 12.x for a GTX 10 card. RTX 50 cards need 13.0 or newer.
-- CMake 3.24 or newer.
-- Python 3.10 or newer for the server and the tokenizer tool.
+**Logs.** Every build and run log, with a preview. `H` and `L` change file, `R` reloads, `Enter`
+follows the end, `C` clears every log (it asks), `Delete` removes one file (it asks).
 
-The CPU floor for a release build is AVX2, FMA and F16C. The engine uses AVX-512 and AVX-VNNI
-when the CPU has them. The engine supports compute capability 6.1 and newer. CMake refuses a
-value below `60`.
+**Settings.** The engine file, its backups, the lab data folder and the CPU core pin.
+`U` updates the engine from a folder, a file or a zip, `F` builds from a source folder, `1` to `5`
+restore a saved engine, `C` or `Enter` opens the core picker, `T` sets the refresh rate, `M`
+migrates an old lab, `O` opens the data folder, `V` lists engine versions, `R` resets the lab
+data (it asks).
 
-## Compatibility
+![The Settings tab](docs/img/lab-settings.png)
 
-- Based on PolyStrata `0.1.45-poly.10`.
-- CUDA only. There is no Metal, SYCL or HIP backend in this tree.
-- Windows is the tested system. Linux builds from the same CMake project.
-- One CUDA architecture per build, or a list of them.
-- `STRATA_PORTABLE` stays OFF. The build is native to the PC.
-- Newer upstream changes are not merged automatically.
+## CPU cores
 
-## Documentation
+The CPU pin is a Settings choice. It is not a launcher field.
 
-| file | what it covers |
+![The core map](docs/img/lab-cores.png)
+
+The picker draws a map of the physical cores. Turn on the ones the model may use. In cores mode a
+count takes cores from the highest number down, so the map fills from the end. Four to six to
+eight of the last cores is the target: the later cores carry the least system work, and one thread
+per chosen physical core is what the engine wants. SMT siblings are never used in cores mode.
+Threads mode selects logical processors instead, and cannot be combined with the core list.
+
+`Enter` applies and saves. The pin applies on the next start, never under a running model. The lab
+writes the list into the run config, and the engine keeps its threads on those cores.
+
+The limit is the point where Windows still has room. The picker caps the choice at 80 percent of
+the physical cores and leaves at least two cores for the system. That is why a laptop with 8 cores
+offers 6. A desktop can still pick fewer. If the map says the pin is unavailable, the CPU does not
+report core topology and the engine runs unpinned.
+
+## Heat
+
+Watch the CPU and GPU temperatures during a long run. A 35B or 40B model at long context keeps
+both busy for minutes at a time.
+
+The owner keeps this machine steady with UXTU and an undervolt, and treats a hot case as a stop
+sign. A laptop throttles before it fails, so a sudden drop in speed is usually heat, not a
+regression. Nothing here changes the engine: lower the jobs on Build, give the model fewer cores
+on Settings, or stop the run and let the machine cool.
+
+## When the engine refuses a flag
+
+An old launcher can carry a flag that a newer engine no longer takes. The engine refuses it at
+start and names it in one line. The server removes exactly that flag from the run config, starts
+the engine again, and leaves a note. The lab reads the note, drops the same flag from the
+launcher, and saves the change, so the next start does not repeat it. The user sees one line, and
+the launcher is already clean. The server never guesses: an error that names no flag stops the
+start as before.
+
+## Stopping
+
+- `X` stops the model. It asks first. Stopping takes the server and the engine down together.
+- `Q` quits the lab. It asks, and it stops the model the lab started.
+- Closing the window without `Q` can leave a server running on port 8080. Stop it with `X` first.
+- The engine is a child of the server. It does not outlive the server.
+- Your files stay: the build, the model folders, the tokenizer packs, the logs and the run
+  history are all on disk when the window closes.
+
+## Notices and origin
+
+This fork descends from [Strata](https://github.com/Niko1221/Strata) and
+[PolyStrata](https://github.com/VecSzn/PolyStrata). It carries one engine patch of its own: the
+q4_0 KV cache. It exists to maintain that engine, port the three arches to it, and tune the result
+for 8 GB of VRAM and 32 GB of RAM. That is why the model list is short. A model is added only when
+it runs well on that hardware, and an unmeasured file stays PENDING.
+
+HyperStrata is released under the MIT licence. It builds on llama.cpp and ggml by the ggml
+authors (MIT), on the NVIDIA CUDA toolkit, and on Python packages that keep their own licences.
+
+See [LICENSE](LICENSE) for the terms and [NOTICE](NOTICE) for the third-party list.
+
+## Where to read next
+
+| page | what it covers |
 | --- | --- |
-| [docs/README.md](docs/README.md) | index of every document |
-| [docs/ENGINE.md](docs/ENGINE.md) | the engine, its options and its memory rules |
-| [docs/MODELS.md](docs/MODELS.md) | every model family and file, and its status |
-| [docs/BENCH.md](docs/BENCH.md) | the test workloads and the recorded runs |
-| [docs/BUILD.md](docs/BUILD.md) | manual build on Windows and Linux |
-| [docs/LAUNCHERS.md](docs/LAUNCHERS.md) | a launcher, a tokenizer pack and the server |
-| [launcher/README.md](launcher/README.md) | the lab window, its pages and its keys |
-| [AGENTS.md](AGENTS.md) | instructions for an agent that builds this engine for a user |
-
-## Credits
-
-HyperStrata is a fork of [PolyStrata](https://github.com/VecSzn/PolyStrata), which builds on
-[Strata](https://github.com/Niko1221/Strata) by Niko1221. Those projects provide the inference
-engine, the server and the model support.
-
-It also builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) and
-[ggml](https://github.com/ggml-org/ggml) by the ggml authors, both under the MIT licence. The build
-fetches a pinned llama.cpp commit and compiles its CUDA kernels; the block layouts and codebook
-grids for the K-quant and Q4_0 formats are read from that commit's `ggml/src/ggml-common.h`.
-
-Model files are not distributed with this project. Their licences come from their publishers.
-
-See [LICENSE](LICENSE) and [NOTICE](NOTICE) for the licence terms and the third-party list.
+| [docs/QUICKSTART.md](docs/QUICKSTART.md) | the one-page path: install, build, add a folder, run, stop |
+| [docs/README.md](docs/README.md) | the index of every document |
+| [docs/ENGINE.md](docs/ENGINE.md) | the engine options, memory placement and KV rules |
+| [docs/MODELS.md](docs/MODELS.md) | every file, its size and its status |
+| [docs/BENCH.md](docs/BENCH.md) | the recorded runs and the test rules |
+| [docs/BUILD.md](docs/BUILD.md) | the manual build on Windows and Linux |
+| [docs/LAUNCHERS.md](docs/LAUNCHERS.md) | a launcher, a tokenizer pack and a server config |
+| [launcher/README.md](launcher/README.md) | the lab window, page by page |
+| [LICENSE](LICENSE) | the MIT terms |

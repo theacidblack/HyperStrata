@@ -157,7 +157,7 @@ MODELS = {"gpt2": None, "gemma4": "gemma4"}   # tokenizer.ggml.model -> the pre-
 # architectures this engine runs, so the pre-tokenizer is inferred from the family rather than
 # guessed as Qwen's.  An unknown architecture refuses: inventing a split changes the token ids.
 ARCH_PRE = {"qwen35moe": "qwen35", "clover_moe": "qwen35", "tiel36": "qwen35",
-            "flint": "flint", "inkling2": "inkling2", "inkling2_loop": "inkling2"}
+            "flint": "flint", "inkling2": "inkling2"}
 
 
 def pre_from_metadata(md: dict, model: str) -> str:

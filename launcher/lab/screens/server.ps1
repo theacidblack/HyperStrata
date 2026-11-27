@@ -210,20 +210,30 @@ function Screen-Server($lay) {
         }
     }
 
-    # The log fills what is left. It always follows the end; Enter opens the
-    # full Logs page for history and scrolling.
+    # The log fills what is left. It follows the end until the user scrolls up;
+    # Enter opens the full Logs page for history and search.
     [void]$body.Add("")
+    $room = [Math]::Max(0, $lay.Body - $body.Count - 1)
+    $rows = @(Get-RunLogRows ($lay.Inner - 2) 4000)
+    $maxOff = [Math]::Max(0, $rows.Count - $room)
+    $off = 0
+    if ($null -ne $script:SrvOff) { $off = [int]$script:SrvOff }
+    if ($off -gt $maxOff) { $off = $maxOff }
+    if ($off -lt 0) { $off = 0 }
+    $script:SrvOff = $off
+    $script:SrvPage = $room
     $meta = "following"
     $file = ""
     if ($si -and $si.Running) { $file = Get-RunLogPath $si }
     if ($file) { $meta = "following   " + (Split-Path -Leaf $file) }
+    if ($off -gt 0) { $meta = "paused " + $off + " from the end   end follows   " + (Split-Path -Leaf $file) }
     [void]$body.Add((Section "LOG" $meta))
-    $room = [Math]::Max(0, $lay.Body - $body.Count)
-    $logRows = @(Get-RunLogRows ($lay.Inner - 2) $room)
-    if ($logRows.Count -eq 0) {
+    if ($rows.Count -eq 0) {
         [void]$body.Add((Pad (Mute "The log appears here while the model starts.")))
     } else {
-        foreach ($row in $logRows) { [void]$body.Add("  " + $row) }
+        $end = $rows.Count - $off
+        $start = [Math]::Max(0, $end - $room)
+        for ($i = $start; $i -lt $end; $i++) { [void]$body.Add("  " + $rows[$i]) }
     }
 
     if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
@@ -270,6 +280,18 @@ function Handle-ServerKey($k) {
     if ($kc -eq "R") { $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }; $script:LiveAt = [datetime]::MinValue; Toast "refreshed"; return $true }
     if ($kn -eq "Enter") { Open-RunLog; return $true }
     if ($kc -eq "X") { Request-Stop; return $true }
+    # The log is this page's one list: scroll it in place, the end follows.
+    $page = 0
+    if ($null -ne $script:SrvPage) { $page = [int]$script:SrvPage }
+    if ($page -lt 1) { $page = [Math]::Max(1, $script:Lay.Body - 8) }
+    $off = 0
+    if ($null -ne $script:SrvOff) { $off = [int]$script:SrvOff }
+    if ($kn -eq "UpArrow" -or $kc -eq "W") { $script:SrvOff = $off + 1; return $true }
+    if ($kn -eq "DownArrow" -or $kc -eq "S") { $script:SrvOff = [Math]::Max(0, $off - 1); return $true }
+    if ($kn -eq "PageUp") { $script:SrvOff = $off + $page; return $true }
+    if ($kn -eq "PageDown") { $script:SrvOff = [Math]::Max(0, $off - $page); return $true }
+    if ($kn -eq "Home") { $script:SrvOff = 1000000000; return $true }
+    if ($kn -eq "End") { $script:SrvOff = 0; return $true }
     if ($kn -eq "Delete") { Toast "this screen has nothing to remove"; return $true }
     return $false
 }

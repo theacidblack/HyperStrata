@@ -13,6 +13,7 @@ param(
     [switch]$WindowTest,
     [switch]$PerfTest,
     [string]$View = "",
+    [string]$Snapshot = "",
     [int]$Width = 0,
     [int]$Height = 0
 )
@@ -849,6 +850,51 @@ if ($PerfTest) {
         exit 1
     }
     Write-Host ("perf ok: " + $rows.Count + " pages, worst " + $worstTab + " " + [Math]::Round($worstMs, 1) + " ms")
+    exit 0
+}
+
+# A documentation snapshot: render one screen with its colours into a text file
+# that tools/make_lab_shots.ps1 turns into a PNG. It reads the lab exactly as the
+# window does and writes nothing else.
+if ($Snapshot) {
+    Load-All
+    if ($Width -gt 0 -and $Height -gt 0) { $script:ForceW = $Width; $script:ForceH = $Height }
+    $script:Ansi = $true
+    if ($View) {
+        if ($View -like "onboard-*") {
+            $script:Mode = "onboard"
+            $script:Tab = "Build"
+            $script:Onboard = @{ Step = $View.Substring(8) }
+        } elseif ($View -eq "context") {
+            $script:Mode = "context"
+            $script:CtxIndex = 0
+            $script:CtxSel = 2
+        } elseif ($View -eq "cores") {
+            $script:Mode = "tab"
+            $script:Tab = "Settings"
+            $script:CorePick = $true
+        } elseif ($View -eq "load") {
+            # A documentation frame of the load screen. No process runs: the
+            # lines and the clock are a sample, the layout is the real one.
+            $script:Mode = "task"
+            $script:Tab = "Server"
+            $script:Task = @{
+                Title = "Starting Inkling 2"; Stages = @(@{ Kind = "server"; Name = "server" }); Index = 0
+                Lines = @("hyper: load: 40% (weights)"); LoadLines = @()
+                Started = (Get-Date).AddSeconds(-14); Done = $false; Ok = $false; Cancelled = $false
+                Ended = $null; Note = ""; Marks = @(); KeepTail = $false
+                Load = @{ Title = "Inkling-2-Mini-UD-Q4_K_M"; Id = "preview"; Arch = "inkling2"
+                          Family = "Inkling 2"; First = $true; Context = 131072; Started = (Get-Date) }
+            }
+            $script:LoadTail = $null
+        } else {
+            $script:Mode = "tab"
+            $script:Tab = $View
+        }
+    }
+    $L = Get-Layout
+    $lines = @(Build-Lines $L (Get-Screen $L))
+    Set-Content -LiteralPath $Snapshot -Value $lines -Encoding UTF8
     exit 0
 }
 

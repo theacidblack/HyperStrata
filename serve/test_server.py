@@ -6601,3 +6601,65 @@ class VisionCpuPlacement(unittest.TestCase):
             self.assertIn("below-normal priority", out.getvalue())
         finally:
             shutil.rmtree(v.dir, ignore_errors=True)
+
+    def test_a_non_elastic_encoder_takes_every_physical_core(self):
+        """A non-elastic encoder runs only while the engine is idle, so it does not subtract the model's held cores."""
+        import serve.server as server
+        from serve import proc
+        v = server.Vision.__new__(server.Vision)
+        v.spawn = (["strata-vision", "--mmproj", "m.gguf"], None, None)
+        v.threads, v.on_cpu, v.dir = 6, True, Path(tempfile.mkdtemp(prefix="strata-vision-test-"))
+        v.elastic, v.model_cpus = False, {0, 2, 4, 6}
+        cores = [[0, 1], [2, 3], [4, 5], [6, 7]]
+        seen = {}
+
+        class Proc:
+            pid = 4323
+
+        def started(what, args, **kw):
+            seen["args"] = args
+            return Proc()
+
+        try:
+            v._readline = lambda timeout, what: "READY\n"
+            with mock.patch.object(proc, "physical_core_cpus", return_value=cores), \
+                    mock.patch.object(server, "engine_busy_cpus", mock.Mock(return_value={0, 2, 4, 6})) as busy, \
+                    mock.patch.object(server, "pin_cpus", lambda p, cpus: list(cpus)), \
+                    mock.patch.object(server, "popen", started), \
+                    mock.patch.object(server, "contain"), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                v._start()
+            busy.assert_not_called()
+            self.assertEqual(v.cpus, [0, 2, 4, 6])            # every physical core, one thread each
+            self.assertEqual(seen["args"][seen["args"].index("--threads") + 1], "4")
+            self.assertIn("every physical core", out.getvalue())
+            self.assertNotIn("the last cores the model does not use", out.getvalue())
+        finally:
+            shutil.rmtree(v.dir, ignore_errors=True)
+
+    def test_an_elastic_encoder_keeps_off_the_models_cores(self):
+        """An elastic encoder can run while the engine serves, so the model's held cores stay out of its list."""
+        import serve.server as server
+        from serve import proc
+        v = server.Vision.__new__(server.Vision)
+        v.spawn = (["strata-vision", "--mmproj", "m.gguf"], None, None)
+        v.threads, v.on_cpu, v.dir = 6, True, Path(tempfile.mkdtemp(prefix="strata-vision-test-"))
+        v.elastic, v.model_cpus = True, set()
+        cores = [[0, 1], [2, 3], [4, 5], [6, 7]]
+
+        class Proc:
+            pid = 4324
+
+        try:
+            v._readline = lambda timeout, what: "READY\n"
+            with mock.patch.object(proc, "physical_core_cpus", return_value=cores), \
+                    mock.patch.object(server, "engine_busy_cpus", mock.Mock(return_value={0, 2})), \
+                    mock.patch.object(server, "pin_cpus", lambda p, cpus: list(cpus)), \
+                    mock.patch.object(server, "popen", lambda *a, **k: Proc()), \
+                    mock.patch.object(server, "contain"), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                v._start()
+            self.assertEqual(v.cpus, [4, 6])                  # only the cores the model does not hold
+            self.assertIn("the last cores the model does not use", out.getvalue())
+        finally:
+            shutil.rmtree(v.dir, ignore_errors=True)

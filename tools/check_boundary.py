@@ -12,9 +12,8 @@ The check has three parts:
    strata_poly_mmq library compiles it for ggml-cuda's host symbols.
 
 2. Unported architectures.  The engine runs three architectures only: qwen35moe (alias
-   clover_moe, tiel36), flint and inkling2 (alias inkling2_loop).  Strings for any other
-   architecture are reported.  A hit in shipping code is a violation.  A hit in a test, a
-   fixture or a comment is a warning.
+   clover_moe, tiel36), flint and inkling2.  Strings for any other architecture are reported.
+   A hit in shipping code is a violation.  A hit in a test, a fixture or a comment is a warning.
 
 3. Isolation.  Each architecture is its own unit.  Its name appears only in its own engine
    files, its one registry row per layer, its tests and the presets.  A name in any other

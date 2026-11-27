@@ -107,6 +107,8 @@ from serve.engine_service import (  # noqa: E402
     experts_loading_words, narrate_start, poly_engine, start_exit_note, start_failure_hint, start_log_marks,
     start_log_tail, transient_start_failure, unload_wait)
 
+from serve import engine_gate as gate  # noqa: E402
+
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
 
@@ -514,9 +516,8 @@ class Vision:
             args += ["--model", absolute(cfg["model"])]
         if cfg.get("no_model"):                         # the encoder build that needs no text model
             args.append("--no-model")
-        # Six threads on the CPU by default: the encoder runs on the last cores (see _start), and six is the count
-        # every covered model measured with.  A vision section's "threads" still wins, and _start caps it to the CPUs
-        # the process is actually pinned to.
+        # Six threads on the CPU by default: six is the count every covered model measured with.  A vision section's
+        # "threads" still wins, and _start caps it to the CPUs the process is actually pinned to.
         self.threads = int(cfg.get("threads") or 6)
         if cfg.get("max_tokens"):
             args += ["--max-tokens", str(cfg["max_tokens"])]
@@ -540,13 +541,17 @@ class Vision:
 
     def _start(self):
         args, log, env = self.spawn
-        # The last cores, one thread each, so an encode never takes the cores the model's own threads hold.  The CPU
-        # set is picked before the spawn, so --threads is capped to it: 2 free cores means 2 threads, not 6.
+        # One thread per core.  The CPU set is picked before the spawn, so --threads is capped to it: 2 cores means
+        # 2 threads, not 6.
         cores = getattr(self, "threads", 6) or 6
-        # The engine's live affinity first.  Elastic vision can start before that set is readable, so the run config's
-        # own pin is the second source; with neither, every core is treated as shared and the encoder runs below
-        # normal priority instead of claiming a core the model may compute on.
-        held = engine_busy_cpus() or set(getattr(self, "model_cpus", set()))
+        # A non-elastic encoder runs only while no request holds the engine (requests are serialized, so the engine
+        # is idle during an encode), and then it takes every physical core.  An elastic encoder can encode while the
+        # engine serves, so it keeps off the cores the model holds: the engine's live affinity first, then the run
+        # config's own pin (an elastic encoder can start before the live set is readable).  With neither, every core
+        # is treated as shared and the encoder runs below normal priority instead of claiming a core the model may
+        # compute on.
+        elastic = getattr(self, "elastic", False)
+        held = (engine_busy_cpus() or set(getattr(self, "model_cpus", set()))) if elastic else set()
         self.cpus = encoder_cpus(cores, held) if getattr(self, "on_cpu", True) else []
         args = encoder_args_with_threads(args, min(cores, len(self.cpus)) if self.cpus else cores)
         # cwd is the encoder's directory: the ENC lines name the files relative to it (#480: no space in the line)
@@ -556,18 +561,21 @@ class Vision:
         contain(self.proc)
         # Said once, plainly, because which CPUs a process got is otherwise invisible.
         got = pin_cpus(self.proc, self.cpus) if self.cpus else []
-        held = engine_busy_cpus() or set(getattr(self, "model_cpus", set()))
+        held = (engine_busy_cpus() or set(getattr(self, "model_cpus", set()))) if elastic else set()
         if got:
             self.cpus = got
             also = (f"; the model holds CPU {cpu_list_text(sorted(held))}, and these are not among them"
                     if held else "")
+            picked = ("the last cores the model does not use" if elastic else
+                      "every physical core, because the engine is idle while a picture is encoded")
             print(f"[hyper] images: the image encoder runs on CPU {cpu_list_text(got)}: {len(got)} logical CPUs, one "
-                  f"thread each (no SMT), the last cores the model does not use{also}", flush=True)
+                  f"thread each (no SMT), {picked}{also}", flush=True)
         elif getattr(self, "on_cpu", True):
-            # No core is free: the encoder is not pinned, so it runs below normal and the model's threads win.
+            # No core to pin: the encoder is not pinned, so it runs below normal and the model's threads win.
             self.cpus = []
             lowered = below_normal_priority(self.proc)
-            print("[hyper] images: the image encoder is not pinned: the model holds every physical core, so it runs at "
+            why = "the model holds every physical core" if elastic else "no physical core could be pinned"
+            print(f"[hyper] images: the image encoder is not pinned: {why}, so it runs at "
                   + ("below-normal priority and Windows places its threads" if lowered
                      else "normal priority and Windows places its threads (the priority was not raised: psutil is "
                           "missing or the OS refused)"), flush=True)
@@ -1338,7 +1346,9 @@ class Service:
         that run have finished (up to switch_wait_s; see _switch_to).  KeyError: no such model; ValueError: it cannot
         be used; ModelBusy: requests still ran after switch_wait_s."""
         models = self.models()
-        target = registry.find(models, name)
+        # the same exact rule a request's `model` gets (registry.resolve): an
+        # admin switch by a part of a name would load a model nobody asked for
+        target = registry.resolve(models, name)
         if target is None:
             raise KeyError(name)
         if target["current"]:
@@ -1371,7 +1381,7 @@ class Service:
             raise ValueError(f"{target['id']} cannot be loaded: its tokenizer is missing ({tpath})")
         if tokenizer_pack_stale(cfg, tpath):
             raise ValueError(f"{target['id']} cannot be loaded: its tokenizer pack is older than the model; "
-                             f'rebuild it with: python tools\\strata_tokenizer.py --gguf "{cfg.get("model")}" '
+                             f'rebuild it with: python tools\\strata_tokenizer.py --gguf "{model_path_of(cfg) or ""}" '
                              f'--out "{tpath.parent}"')
         return cfg, settings, tok, load_chat_template(cfg, tpath)
 
@@ -1397,6 +1407,7 @@ class Service:
                     old.unload()
             freed = self.free_vram_mib() if debug else None
             try:
+                cfg["_config_path"] = target["config"]
                 engine, vision, sampling_defaults, effort_end, groups = start_model(cfg, tok)
             except (Exception, SystemExit) as e:
                 print(f"[hyper] {target['id']} did not start ({e}); starting {old_name} again ...", flush=True)
@@ -1452,9 +1463,8 @@ class Service:
     def requested_model(self, name) -> dict | None:
         """#38 (opt-in, "switch_on_request": true): the installed model a request's `model` names (serve/models.py's
         resolve(): a name, an alias or a config file's name, exactly; the loaded model also by the name it answers
-        with), else None.  ValueError for a model that cannot run.  A strict mode (404 model_not_found for a name no
-        installed model has) could be a later value of the key; today any other name is answered by the loaded
-        model, as before."""
+        with), else None.  ValueError for a model that cannot run.  An empty name or none is the loaded model;
+        a name no model has is answered by the loaded model: the port is the address, the name a hint."""
         if not self.switch_on_request or not isinstance(name, str):
             return None
         models = self.models()
@@ -1464,6 +1474,34 @@ class Service:
         if target is not None and target["status"] == "unavailable" and not target["current"]:
             raise ValueError(f"{target['id']} cannot be loaded: {target['problem']}")
         return target
+
+    def unknown_model(self, name) -> str | None:
+        """Never refuses a name: the loaded model answers.
+
+        Clients configure one base URL and send whatever name they were built
+        with ("any", "default", the folder name).  A name is a routing hint, not
+        a claim about what is installed: the name this server answers with or
+        any installed model is used, and every other name is served by the
+        loaded model.  The first such name is written to the log once, so a
+        genuine typo is visible without breaking the request."""
+        if not isinstance(name, str) or not name.strip():
+            return None
+        if self.config_path is None:
+            return None                      # no run config: no installed list to judge a name against (mock server)
+        low = name.strip().lower()
+        if low in (n.lower() for n in self.model_names()):
+            return None
+        models = self.models()
+        if registry.resolve(models, name) is not None:
+            return None
+        seen = getattr(self, "_loose_names", None)
+        if seen is None:
+            seen = self._loose_names = set()
+        if low not in seen:
+            seen.add(low)
+            print(f"[hyper] model {name.strip()!r} is not installed; the loaded model {self.model!r} answers it",
+                  flush=True)
+        return None
 
     @contextlib.contextmanager
     def use_model(self, name, cancel: threading.Event | None = None):
@@ -3395,6 +3433,19 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 
 # ------------------------------------------------------------------------------------------------ HTTP
 CHUNKED_BODY_MAX = 256 << 20                # #893: the most a Transfer-Encoding: chunked body may hold (read into memory)
+CHAT_BODY_MAX = 64 << 20                    # the most a chat API's JSON body may hold: 64 connections never hold 16 GiB
+CHAT_BODY_PATHS = ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses")
+
+
+def chat_body_cap(path: str, content_type: str) -> int | None:
+    """The limit for a chat API's JSON body (64 MiB), else None.
+
+    The body is held in memory while it is parsed, and up to 64 connections run
+    at once: the 256 MiB general limit would let those hold about 16 GiB.  Only
+    the request is capped; a streamed answer is untouched."""
+    if path not in CHAT_BODY_PATHS or not (content_type or "").lower().startswith("application/json"):
+        return None
+    return CHAT_BODY_MAX
 
 
 def body_limit() -> int:
@@ -3447,10 +3498,12 @@ def make_handler(svc: Service):
             te = self.headers.get("Transfer-Encoding", "") or ""
             return te.split(",")[-1].strip().lower() == "chunked"
 
-        def _read_chunked(self, limit: int, keep: bool = True, deadline: float | None = None) -> bytes:
+        def _read_chunked(self, limit: int, keep: bool = True, deadline: float | None = None,
+                          chat_cap: bool = False) -> bytes:
             """Decode a chunked body: at most `limit` bytes (BadBody 413 beyond it - the size is checked before a chunk
             is read, so a huge announced chunk is never allocated), BadBody 400 for a malformed one.  keep=False reads
-            and drops it (the drain); `deadline` (monotonic) ends the read early."""
+            and drops it (the drain); `deadline` (monotonic) ends the read early; `chat_cap` says the limit is a chat
+            body's own cap, for the sentence."""
             parts, total = [], 0
             while True:
                 if deadline is not None:
@@ -3478,7 +3531,8 @@ def make_handler(svc: Service):
                 total += size
                 if total > limit:
                     self.close_connection = True
-                    raise BadBody(413, f"the request body is larger than {limit >> 20} MiB")
+                    raise BadBody(413, f"a chat request's JSON body is limited to {limit >> 20} MiB" if chat_cap
+                                   else f"the request body is larger than {limit >> 20} MiB")
                 left = size
                 while left > 0:
                     piece = self.rfile.read(min(left, 1 << 20))
@@ -3492,9 +3546,12 @@ def make_handler(svc: Service):
 
         def _body(self) -> bytes:
             self.body_read = True
-            limit = body_limit()
+            full = body_limit()
+            cap = chat_body_cap(self.path.split("?")[0].rstrip("/"), self.headers.get("Content-Type", ""))
+            chat_cap = cap is not None and cap < full
+            limit = cap if chat_cap else full
             if self._chunked():
-                return self._read_chunked(limit)
+                return self._read_chunked(limit, chat_cap=chat_cap)
             try:
                 length = int(self.headers.get("Content-Length", 0))
             except ValueError:
@@ -3503,6 +3560,9 @@ def make_handler(svc: Service):
                 raise BadBody(400, "invalid Content-Length")
             if length > limit:
                 self.close_connection = True               # the body is not read: the connection ends with the answer
+                if chat_cap:
+                    raise BadBody(413, f"a chat request's JSON body is limited to {limit >> 20} MiB; this one is "
+                                       f"{length / (1 << 20):.1f} MiB")
                 raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
                                    "(STRATA_MAX_BODY_MIB raises the limit)")
             return self.rfile.read(length)
@@ -3945,6 +4005,19 @@ def make_handler(svc: Service):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses",
+                            "/v1/messages/count_tokens"):
+                    # a name is a routing hint: the loaded model answers every
+                    # name this server does not have (unknown_model logs it once)
+                    problem = svc.unknown_model(req.get("model"))
+                    if problem:
+                        print(f"[hyper] 404 unknown model: {req.get('model')!r}", flush=True)
+                        if path == "/v1/responses":
+                            self._json(404, responses_error_body(problem, code="model_not_found"))
+                        else:
+                            self._json(404, {"error": {"type": "invalid_request_error", "code": "model_not_found",
+                                                       "message": problem}})
+                        return
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.record = svc.begin_request(path, req)
                     # #38: the request holds its model to its end (no switch comes between its prompt and its answer);
@@ -4801,16 +4874,27 @@ def tokenizer_pack_stale(cfg: dict, tpath: Path) -> bool:
 
 
 def load_chat_template(cfg: dict, tpath: Path) -> ChatTemplate:
-    """The model's own template, read from its GGUF; the pack copy when the GGUF has none; the bundled one last.
+    """The model's own template, read from its GGUF; the pack copy when the GGUF has none.
 
     A fine-tune or distill can change `tokenizer.chat_template` without changing its family or
     tokenizer.  The GGUF is therefore the source, and a pack built before that field was extracted
-    cannot render a request with another model's turns."""
+    cannot render a request with another model's turns.  The bundled template is Qwen's: it may
+    stand in for a Qwen model, never for Flint or Inkling 2 - those are refused when the GGUF and
+    the pack both have none.
+
+    ValueError: a non-Qwen family with no template; the sentence names the family, the missing file
+    and the pack."""
     native = gguf_chat_template(model_path_of(cfg))
     if native:
         return ChatTemplate.from_source(native)
     tpl = tpath / "chat_template.jinja"
-    return ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
+    if tpl.exists():
+        return ChatTemplate(tpl)
+    family = archs.family(cfg.get("arch"))
+    if archs.needs_native_template(cfg.get("arch")):
+        raise ValueError(f"the {family} model has no chat template: {tpl} is missing and its GGUF has none; "
+                         f"rebuild the tokenizer pack ({tpath}) or set tokenizer.chat_template in the model")
+    return ChatTemplate(ROOT / "serve/chat_template.jinja")
 
 
 def load_tokenizer(tpath: Path):
@@ -4824,13 +4908,82 @@ def load_tokenizer(tpath: Path):
 
 
 
+def start_engine_with_gate(cfg: dict, exe: str, effort_end: list[str] | None, lazy: bool,
+                           env: dict) -> StrataEngine:
+    """Start the engine; if it names a flag it will not take, remove that flag and try again.
+
+    The engine's message is the only input.  An error that names no option, or
+    names one this gate keeps, is raised unchanged.  Each removal is written to
+    the run config and to a `.gate.json` note; the lab applies the note to the
+    launcher so the next start is clean.
+    """
+    cfg_path = cfg.get("_config_path")
+    removed: list[str] = []
+    last_reason = ""
+    for attempt in range(gate.GATE_MAX_TRIES):
+        try:
+            engine = StrataEngine(exe, engine_args(cfg) + (effort_end or []), cwd=cfg.get("cwd"),
+                                  log=cfg.get("log"), env=env, lazy=lazy)
+        except EngineDied as e:
+            flag, why = gate.removal_from_error(str(e))
+            if not flag or not gate.remove_flag(cfg, flag):
+                if removed:
+                    gate.write_gate_result(cfg, cfg_path, removed, why or last_reason)
+                raise
+            removed.append(flag)
+            last_reason = why
+            gate.save_config(cfg_path, cfg)
+            gate.write_gate_result(cfg, cfg_path, removed, why)
+            print(f"[hyper] engine gate: the engine rejected {flag} ({why}); removed it from the launcher and "
+                  f"trying again ({min(attempt + 2, gate.GATE_MAX_TRIES)} of {gate.GATE_MAX_TRIES})", flush=True)
+            continue
+        if removed:
+            gate.write_gate_result(cfg, cfg_path, removed, last_reason)
+            print(f"[hyper] engine gate: the model started after removing {', '.join(removed)}; the launcher no "
+                  f"longer carries {'it' if len(removed) == 1 else 'them'}", flush=True)
+        cfg.pop("_config_path", None)
+        return engine
+    gate.write_gate_result(cfg, cfg_path, removed, last_reason)
+    raise EngineDied("the engine still did not start after removing " + ", ".join(removed))
+
+
+def boot_failure_line(err: BaseException, cfg: dict | None = None) -> str:
+    """One sentence for a model that did not start: what failed, the engine's last line, and where its log is.
+
+    start_model()'s EngineDied already carries the engine's log tail, so the sentence is read from it rather
+    than repeating the wall of text."""
+    text = [x.strip() for x in str(err).strip().splitlines() if x.strip()]
+    what = (text[0] if text else type(err).__name__).split(" (see ")[0].rstrip(" .")
+    said = [x for x in text[1:] if not x.startswith("(") and x != "the engine log's last lines:"]
+    log = (cfg or {}).get("log")
+    where = f"the log is {log}" if log else "the run config sets no \"log\" file"
+    last = f"the engine's last line: {said[-1]}; " if said else "the engine wrote nothing to its log; "
+    return f"the model did not start: {what}; {last}{where}"
+
+
+def gdn_mma_env(cfg: dict, env: dict, say: bool = True) -> dict:
+    """The tuned Qwen path's STRATA_GDN_MMA=1, in the engine's environment only.
+
+    The lab used to set it; a run config started by anything else did not get the tuned kernels.  Flint and
+    Inkling 2 keep their own path: they never receive it."""
+    if archs.family(cfg.get("arch")) != "qwen36":
+        return env
+    if str(env.get("STRATA_GDN_MMA", "")).strip():
+        return env                                   # the caller's own choice wins
+    env["STRATA_GDN_MMA"] = "1"
+    if say:
+        print("[hyper] the tuned Qwen path: STRATA_GDN_MMA=1 is set for the engine (it was not in the "
+              "environment)", flush=True)
+    return env
+
+
 def start_model(cfg: dict, tok, lazy: bool = False):
     """A run config's engine, started (with `lazy`: left for the first request to start), and its vision encoder:
     (engine, vision, sampling defaults, the engine's arguments for an effort at the end or None, and the replica
     card groups).  SystemExit for
     a config that cannot be used, RuntimeError for an engine that does not start."""
     vision = None
-    env = child_env(cfg)
+    env = gdn_mma_env(cfg, child_env(cfg))
     sampling_defaults = sampling_defaults_from_config(cfg)
     if sampling_defaults:
         pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
@@ -4882,8 +5035,7 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     if groups:
         engine = start_replicas(cfg, groups, exe, effort_end or [], lazy)
     else:
-        engine = StrataEngine(exe, engine_args(cfg) + (effort_end or []), cwd=cfg.get("cwd"), log=cfg.get("log"),
-                              env=env, lazy=lazy)
+        engine = start_engine_with_gate(cfg, exe, effort_end, lazy, env)
     engine.silence_s = silence                      # an attribute of its own: restart() keeps it
     warn_tight_ram(engine.info.get("arena_mib"))
     note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
@@ -4907,7 +5059,8 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         rc = rp.replica_cfg(cfg, i, groups[i])
         try:
             engines[i] = StrataEngine(exe, engine_args(rc) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                      env=child_env(rc), lazy=lazy, cpus=cpus[i] if cpus else None)
+                                      env=gdn_mma_env(rc, child_env(rc), say=(i == 0)), lazy=lazy,
+                                      cpus=cpus[i] if cpus else None)
         except BaseException as e:        # noqa: BLE001
             errors.append((i, e))
     rc0 = rp.replica_cfg(cfg, 0, groups[0])
@@ -5073,7 +5226,7 @@ def main() -> int:
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if a.engine == "strata" and tokenizer_pack_stale(cfg, tpath):
         ap.error(f"the tokenizer pack is older than the model ({tpath}); rebuild it with: "
-                 f'python tools\\strata_tokenizer.py --gguf "{cfg.get("model")}" --out "{tpath.parent}"')
+                 f'python tools\\strata_tokenizer.py --gguf "{model_path_of(cfg) or ""}" --out "{tpath.parent}"')
     tok = load_tokenizer(tpath) or ByteTokenizer()
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     overrides = {"fit_max_tokens": a.fit_max_tokens or None, "idle_unload_s": a.idle_unload,
@@ -5085,12 +5238,23 @@ def main() -> int:
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
-        engine, vision, sampling_defaults, effort_end, groups = start_model(cfg, tok, a.lazy or cfg.get("lazy_load") is True)
+        cfg["_config_path"] = a.config
+        try:
+            engine, vision, sampling_defaults, effort_end, groups = start_model(
+                cfg, tok, a.lazy or cfg.get("lazy_load") is True)
+        except EngineDied as e:                    # a bad model file, a rejected start, a crash: one sentence, no traceback
+            print(f"[hyper] {boot_failure_line(e, cfg)}", file=sys.stderr, flush=True)
+            return 2
     else:
         effort_end = None
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."]), None, {}
-    svc = Service(engine, tok, load_chat_template(cfg, tpath),
+    try:
+        template = load_chat_template(cfg, tpath)
+    except ValueError as e:
+        print(f"[hyper] {e}", file=sys.stderr, flush=True)
+        return 2
+    svc = Service(engine, tok, template,
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults)
     svc.model_arch = cfg.get("arch") or None

@@ -58,10 +58,30 @@ class ModelFirst(unittest.TestCase):
                 t = S.load_chat_template({"model": "some.gguf"}, pack)
         self.assertEqual(t.render([{"role": "user", "content": "x"}]), "PACK x")
 
-    def test_the_bundled_template_is_last(self):
+    def test_a_flint_pack_without_a_template_is_refused(self):
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(S, "gguf_chat_template", return_value=None):
-            t = S.load_chat_template({}, Path(d))
+            pack = Path(d)
+            with self.assertRaises(ValueError) as e:
+                S.load_chat_template({"arch": "flint", "model": "some.gguf"}, pack)
+        self.assertIn("flint", str(e.exception))
+        self.assertIn("chat_template.jinja", str(e.exception))
+        self.assertIn(str(pack), str(e.exception))
+
+    def test_an_inkling_pack_without_a_template_is_refused(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(S, "gguf_chat_template", return_value=None):
+            pack = Path(d)
+            with self.assertRaises(ValueError) as e:
+                S.load_chat_template({"arch": "inkling2", "model": "some.gguf"}, pack)
+        self.assertIn("inkling2", str(e.exception))
+        self.assertIn("chat_template.jinja", str(e.exception))
+        self.assertIn(str(pack), str(e.exception))
+
+    def test_the_bundled_template_serves_only_qwen(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(S, "gguf_chat_template", return_value=None):
+            t = S.load_chat_template({"arch": "qwen35moe"}, Path(d))
         self.assertEqual(t.source, (S.ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8"))
 
 
@@ -90,6 +110,9 @@ class StalePack(unittest.TestCase):
             pack.mkdir()
             (pack / "vocab.json").write_text("{}", encoding="utf-8")
             model.write_text("x", encoding="utf-8")
+            import os
+            os.utime(model, (1000, 1000))
+            os.utime(pack / "vocab.json", (2000, 2000))
             self.assertFalse(S.tokenizer_pack_stale({"model": str(model)}, pack))
 
     def test_no_model_path_is_not_checked(self):

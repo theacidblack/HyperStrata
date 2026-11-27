@@ -59,7 +59,7 @@ function Update-SetupMatch {
         if ($best -and $bestScore -ge 10) {
             $m.gguf = $best.Path
             if ($best.Family) { $m.family = $best.Family }
-            if ($best.Mmproj) { $m.mmproj = $best.Mmproj; $m.vision = $true }
+            if ($best.Mmproj) { $m.mmproj = $best.Mmproj }
             else { $m.mmproj = ""; $m.vision = $false }
             $used[$best.Path] = $true
             $matched++
@@ -211,16 +211,10 @@ function Complete-SetupScan($files) {
     $s.Skipped = @($s.Files).Count - @($runnable).Count - @($unreadable).Count
     if ($s.Skipped -lt 0) { $s.Skipped = 0 }
     $script:Cat.models = @(Sync-CatalogFromFiles $runnable)
-    # A file with a paired mmproj becomes two launchers: text and pictures.
-    # New-AutoLaunchers replaces by id, so a rescan never doubles a row. A
-    # pictures row is skipped: the text row makes it.
-    if (Get-Command New-AutoLaunchers -ErrorAction SilentlyContinue) {
-        foreach ($m in @($script:Cat.models)) {
-            if (Test-ModelIsPictures $m) { continue }
-            [void](New-AutoLaunchers $m)
-        }
-        Save-Catalog $script:Cat
-    }
+    # Discovery creates one text launcher per runnable file from its arch
+    # preset. Pictures are opt in on that row, so a rescan never adds a second
+    # launcher or resets the user's choice.
+    Save-Catalog $script:Cat
     [void](Update-SetupMatch)
     $s.Matched = @($script:Cat.models | Where-Object { $_.gguf -and (Test-Path -LiteralPath $_.gguf) }).Count
 }

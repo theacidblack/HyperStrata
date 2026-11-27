@@ -1,12 +1,14 @@
 @echo off
 rem HyperStrata lab. Double-click this file.
 rem One window builds the engine and starts a model.
+rem To start the lab from any terminal later, turn on "hyperlab command" in
+rem Settings; until then this file is the launcher.
 rem Before the first build, install the NVIDIA CUDA Toolkit, CMake,
 rem Visual Studio C++ Build Tools and Python. The window names any that are missing.
 title HyperStrata lab
 setlocal
 cd /d "%~dp0"
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0launcher\hyper_lab.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0launcher\hyper_lab.ps1" %*
 set "LABCODE=%errorlevel%"
 rem Auto restore. The lab restores the console itself on a normal quit, but a
 rem hard kill (Stop-Process, or another program stopping it) skips that path and

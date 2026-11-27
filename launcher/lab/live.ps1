@@ -50,7 +50,10 @@ function Read-RunTail([string]$path) {
 
 function Update-RunTail {
     $now = Get-Date
-    if (($now - $script:RunTailAt).TotalSeconds -lt 0.5) { return }
+    # A live model writes a line a few times a second while it answers. The
+    # Server page is the live page, so its file is read at 5 Hz; the metrics
+    # poll keeps the Settings tick (1-5 s).
+    if (($now - $script:RunTailAt).TotalSeconds -lt 0.2) { return }
     $script:RunTailAt = $now
     $info = Get-ServerInfoCached
     if (-not $info.Running) { return }

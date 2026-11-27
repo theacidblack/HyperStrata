@@ -161,6 +161,82 @@ function Merge-ExtraToArgs($m, $map) {
 # extra. Tokens the registry does not know stay in extra untouched. A row with
 # no runnable arch is left alone and reports not ready, rather than being given
 # a generic flag set. Returns true when args was created.
+# One reading for a row field that may be a boolean or the word a JSON round
+# trip leaves behind.
+function Test-RowOn($v) {
+    if ($null -eq $v) { return $false }
+    if ($v -is [bool]) { return $v }
+    $s = "$v".Trim().ToLowerInvariant()
+    return ($s -eq "on" -or $s -eq "true" -or $s -eq "1" -or $s -eq "yes")
+}
+
+
+# The model file decides the draft block and the picture path. A family preset
+# may propose MTP or pictures, but a file without the nextn block has no MTP,
+# and a file with no paired projector has no pictures. Known is false when the
+# file cannot be read; then every choice is left as it is.
+function Apply-ModelCaps($m, $map) {
+    if (-not $m -or $null -eq $map) { return $false }
+    $caps = Get-ModelCaps $m
+    if (-not $caps.Known) { return $false }
+    $changed = $false
+    if ($caps.Mtp) {
+        if ("$($map["--no-draft"])" -ne "off") { $map["--no-draft"] = "off"; $changed = $true }
+        if (-not $map.Contains("--draft-vocab") -or "$($map["--draft-vocab"])" -eq "") {
+            $map["--draft-vocab"] = "131072"; $changed = $true
+        }
+        # Recommended MTP decode. A window, lookup or blank value the row
+        # already carries stays: a blank means the flag was removed on purpose
+        # (the engine refused it), and refilling it would loop.
+        if (-not $map.Contains("--window")) {
+            $map["--window"] = "8"; $changed = $true
+        }
+        if (-not $map.Contains("--lookup")) {
+            $map["--lookup"] = "3"; $changed = $true
+        }
+    } else {
+        if ("$($map["--no-draft"])" -ne "on") { $map["--no-draft"] = "on"; $changed = $true }
+        if (-not $map.Contains("--window")) {
+            $map["--window"] = "1"; $changed = $true
+        }
+        if ($map.Contains("--draft-vocab") -and "$($map["--draft-vocab"])" -ne "") {
+            $map["--draft-vocab"] = ""; $changed = $true
+        }
+        if ($map.Contains("--batch-mtp") -and "$($map["--batch-mtp"])" -ne "off") {
+            $map["--batch-mtp"] = "off"; $changed = $true
+        }
+    }
+    # Separate draft files are not covered. The MTP block lives in the model.
+    if ($map.Contains("--draft-model") -and "$($map["--draft-model"])" -ne "") {
+        $map["--draft-model"] = ""; $changed = $true
+    }
+    # Pictures need both a family path and a projector file on disk.
+    if (-not $caps.VisionArch) {
+        if (Test-RowOn (Get-RowField $m "vision")) { Set-RowField $m "vision" $false; $changed = $true }
+        if ("$(Get-RowField $m "mmproj")") { Set-RowField $m "mmproj" ""; $changed = $true }
+    } elseif ((Test-RowOn (Get-RowField $m "vision")) -and -not $caps.Mmproj) {
+        Set-RowField $m "vision" $false
+        $changed = $true
+    }
+    return $changed
+}
+
+
+# One place that turns pictures on or off. Turning them on stores the projector
+# the discovery found, so the run config can write the vision section.
+function Set-ModelVision($m, [bool]$on) {
+    if (-not $m) { return @{ Ok = $false; Why = "no model" } }
+    $caps = Get-ModelCaps $m
+    if ($on) {
+        if (-not $caps.VisionArch) { return @{ Ok = $false; Why = $caps.VisionWhy } }
+        if (-not $caps.Mmproj) { return @{ Ok = $false; Why = $caps.VisionWhy } }
+        if (-not "$(Get-RowField $m "mmproj")") { Set-RowField $m "mmproj" $caps.Mmproj }
+    }
+    Set-RowField $m "vision" $on
+    return @{ Ok = $true; Why = "" }
+}
+
+
 function Initialize-ModelArgs($m) {
     if (-not $m) { return $false }
     $existing = Convert-ArgsToMap $m
@@ -187,8 +263,43 @@ function Initialize-ModelArgs($m) {
     }
     # Free-text extra: a registry token moves into args; anything else stays.
     Set-RowField $m "extra" (Merge-ExtraToArgs $m $map)
+    [void](Apply-ModelCaps $m $map)
     Set-ModelArgs $m $map
     return $true
+}
+
+
+# A saved launcher can lose flags (an older lab, a partial save) or keep a flag
+# this arch does not take. Fill every flag the arch offers from the arch
+# template, keep every value the row already has, and drop a known flag that
+# does not apply. Returns true when the map changed.
+function Repair-ModelArgs($m) {
+    if (-not $m) { return $false }
+    $map = Convert-ArgsToMap $m
+    if ($null -eq $map) { return $false }
+    $arch = "$(Get-RowField $m "arch")"
+    if (-not $arch) { $arch = Get-FlagArch $m }
+    if (-not $arch -or -not (Test-ScanArch $arch)) { return $false }
+    $base = New-ModelFlags $arch
+    if ($null -eq $base) { return $false }
+    $changed = $false
+    foreach ($k in @($base.Keys)) {
+        if (-not $map.Contains($k)) { $map[$k] = "$($base[$k])"; $changed = $true }
+    }
+    foreach ($r in @(Get-FlagAll)) {
+        if ($r.Env -or $r.Test -or $r.Src) { continue }
+        $name = "$($r.Name)"
+        if (-not $map.Contains($name)) { continue }
+        if (-not (Test-FlagArch $r $m)) { $map.Remove($name); $changed = $true }
+    }
+    # The CPU pin is a Settings choice, never a launcher flag. An older row that
+    # still carries one drops it; New-RunConfig appends the current Settings pin.
+    foreach ($k in @("--cpu-cores", "--cpu-threads")) {
+        if ($map.Contains($k)) { $map.Remove($k); $changed = $true }
+    }
+    if (Apply-ModelCaps $m $map) { $changed = $true }
+    if ($changed) { Set-ModelArgs $m $map }
+    return $changed
 }
 
 
@@ -197,9 +308,9 @@ function Initialize-ModelArgs($m) {
 # MTP-off launcher always has window 1. Returns true when a value changed.
 function Normalize-ModelArgs($m) {
     if (-not $m) { return $false }
+    $changed = Repair-ModelArgs $m
     $map = Convert-ArgsToMap $m
-    if ($null -eq $map) { return $false }
-    $changed = $false
+    if ($null -eq $map) { return $changed }
     $slots = ""
     if ($map.Contains("--slots")) { $slots = "$($map["--slots"])" }
     if ($slots -ne "") {
@@ -212,8 +323,8 @@ function Normalize-ModelArgs($m) {
     }
     $nd = ""
     if ($map.Contains("--no-draft")) { $nd = "$($map["--no-draft"])" }
-    if ($nd -eq "on") {
-        if (-not $map.Contains("--window") -or "$($map["--window"])" -ne "1") { $map["--window"] = "1"; $changed = $true }
+    if ($nd -eq "on" -and -not $map.Contains("--window")) {
+        $map["--window"] = "1"; $changed = $true
     }
     if ($changed) { Set-ModelArgs $m $map }
     return $changed
@@ -417,35 +528,39 @@ function Test-LauncherComplete($m) {
 
 
 # One line when MTP and the rest of the decode block disagree, else "". It reads
-# args (the values the engine is sent), never the legacy fields.
+# args (the values the engine is sent) and the model file's own nextn block, not
+# the family default.
 function Test-MtpSetting($m) {
     if (-not $m) { return "" }
     $map = Convert-ArgsToMap $m
     if ($null -eq $map) { return "" }
-    $arch = "$(Get-RowField $m "arch")"
-    if (-not $arch) { $arch = Get-FlagArch $m }
-    $archRow = Get-ArchRow $arch
-    $noDraftArch = ($archRow -and -not $archRow.Mtp)
-    $hasNd = $map.Contains("--no-draft")
+    $caps = Get-ModelCaps $m
     $noDraft = ""
-    if ($hasNd) { $noDraft = "$($map["--no-draft"])" }
-    # An arch with no draft block must say so; a missing key would silently run
-    # the draft path.
-    if ($noDraftArch -and $noDraft -ne "on" -and $noDraft -ne "off") {
-        return "the launcher must say MTP on or off (--no-draft)"
-    }
+    if ($map.Contains("--no-draft")) { $noDraft = "$($map["--no-draft"])" }
     $win = ""
-    $hasWin = $map.Contains("--window")
-    if ($hasWin) { $win = "$($map["--window"])" }
+    if ($map.Contains("--window")) { $win = "$($map["--window"])" }
     if ($win -ne "") {
         $w = 0
         if (-not [int]::TryParse($win, [ref]$w) -or $w -lt 1) { return "window must be 1 or more (--window)" }
     }
-    if ($noDraft -eq "on") {
-        if ($win -eq "" -or $win -ne "1") { return "MTP is off, so window must be 1 (--window)" }
-    }
-    if ($noDraft -eq "off" -and $noDraftArch) {
-        return "this architecture has no draft block; set MTP off (--no-draft)"
+    if ($caps.Known) {
+        if (-not $caps.Mtp) {
+            if ($noDraft -ne "on") { return ("this file has no MTP block, so MTP must be off (--no-draft on): " + $caps.MtpWhy) }
+            if ($win -ne "" -and $win -ne "1") { return "MTP is off, so window must be 1 (--window)" }
+        } elseif ($noDraft -ne "off") {
+            return ("this file carries an MTP block, so MTP stays on (--no-draft off); " + $caps.MtpWhy)
+        }
+    } else {
+        # The file is offline. Keep the family rule, since its header cannot be read.
+        $arch = "$(Get-RowField $m "arch")"
+        if (-not $arch) { $arch = Get-FlagArch $m }
+        $archRow = Get-ArchRow $arch
+        if ($archRow -and -not $archRow.Mtp -and $noDraft -ne "on" -and $noDraft -ne "off") {
+            return "the launcher must say MTP on or off (--no-draft)"
+        }
+        if ($noDraft -eq "on" -and $win -ne "" -and $win -ne "1") {
+            return "MTP is off, so window must be 1 (--window)"
+        }
     }
     $bmtp = ""
     if ($map.Contains("--batch-mtp")) { $bmtp = "$($map["--batch-mtp"])" }
@@ -454,13 +569,15 @@ function Test-MtpSetting($m) {
         if ($map.Contains("--batch")) { $bv = "$($map["--batch"])" }
         $b = 0
         if (-not ($bv -and [int]::TryParse($bv, [ref]$b) -and $b -ge 1)) { return "batch-mtp needs --batch of 1 or more (--batch-mtp)" }
+        if ($caps.Known -and -not $caps.Mtp) { return "batch-mtp needs an MTP block in the model (--batch-mtp)" }
         if ($noDraft -ne "off") { return "batch-mtp needs a draft block (--batch-mtp)" }
     }
     $dm = ""
     if ($map.Contains("--draft-model")) { $dm = "$($map["--draft-model"])" }
-    if ($dm -and -not (Test-Path -LiteralPath $dm -PathType Leaf)) { return ("the draft model is not a file: " + $dm) }
+    if ($dm) { return ("separate draft files are not covered; this engine uses the model's own MTP block: " + $dm) }
     $dv = ""
     if ($map.Contains("--draft-vocab")) { $dv = "$($map["--draft-vocab"])" }
+    if ($dv -and $caps.Known -and -not $caps.Mtp) { return "draft-vocab needs an MTP block in the model (--draft-vocab)" }
     if ($dv -and $noDraft -ne "off") { return "draft-vocab needs a draft block (--draft-vocab)" }
     return ""
 }
@@ -483,13 +600,8 @@ function Copy-LauncherRow($m) {
 }
 
 
-# One row becomes a text launcher and, when the file has pictures and this arch
-# has a projector, a second row with the vision section. The pair is built from
-# the base row, and a trailing "-vision" / " pictures" is stripped first, so a
-# second call cannot produce "pictures pictures". The text row is always made
-# when it passes the gate; a pictures row is made only from a real GGUF with an
-# existing mmproj. An arch without vision never gets a picture row. The rows actually created are
-# returned.
+# One row becomes a text launcher. Pictures are opt in: the paired projector
+# stays on the row, but vision starts off, and the editor turns it on.
 function New-AutoLaunchers($m, [switch]$All) {
     if (-not $m) { return @() }
     $base = "$(Get-RowField $m "id")"
@@ -501,7 +613,17 @@ function New-AutoLaunchers($m, [switch]$All) {
     Set-RowField $text "id" $base
     Set-RowField $text "variant" "text"
     Set-RowField $text "vision" $false
-    Set-RowField $text "mmproj" ""
+    # Keep a picture choice the user already made on this launcher.
+    $prev = $null
+    if ($script:Cat) {
+        foreach ($x in @($script:Cat.models)) { if ("$($x.id)" -eq $base) { $prev = $x; break } }
+    }
+    if ($prev -and (Test-RowOn (Get-RowField $prev "vision"))) {
+        Set-RowField $text "vision" $true
+        if (-not "$(Get-RowField $text "mmproj")") {
+            Set-RowField $text "mmproj" "$(Get-RowField $prev "mmproj")"
+        }
+    }
     Set-RowField $text "title" $title
     Set-RowField $text "name" $name
     $mt = Convert-ArgsToMap $text
@@ -509,22 +631,6 @@ function New-AutoLaunchers($m, [switch]$All) {
     $why = Get-ModelProblem $text
     if ($why) { return @() }
     $rows = @($text)
-    $arch = "$(Get-RowField $m "arch")"
-    $mmproj = "$(Get-RowField $m "mmproj")"
-    if ($mmproj -and (Test-ArchVision $arch) -and
-        (Test-Path -LiteralPath $mmproj -PathType Leaf) -and
-        (Test-GgufFile "$(Get-RowField $m "gguf")") -and
-        (Test-GgufFile $mmproj)) {
-        $vis = Copy-LauncherRow $m
-        Set-RowField $vis "id" ($base + "-vision")
-        Set-RowField $vis "variant" "vision"
-        Set-RowField $vis "vision" $true
-        Set-RowField $vis "mmproj" $mmproj
-        Set-RowField $vis "title" ($title + " pictures")
-        Set-RowField $vis "name" ($name + " pictures")
-        $vp = Get-ModelProblem $vis
-        if (-not $vp) { $rows += $vis }
-    }
     if (-not $script:Cat) { $script:Cat = [ordered]@{ models = @() } }
     foreach ($row in @($rows)) {
         $id = "$(Get-RowField $row "id")"

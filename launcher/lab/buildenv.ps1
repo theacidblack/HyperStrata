@@ -260,18 +260,20 @@ function Get-ThreadCap {
 }
 
 
-# The default skips the first 2 physical cores and takes the primary thread of
-# each remaining core, up to the cap. On this 8-core box: cores 2..7, logical
-# 4,6,8,10,12,14. A 2-core box has nothing left after the skip, so it takes the
-# last core and the reserve cannot be met.
+# The default leaves the first 2 cores to the system and takes the LAST cores,
+# at most 8, so a 12, 16 or 24-core PC does not pin most of the machine. On
+# this 8-core box: cores 2..7, logical 4,6,8,10,12,14. A 2-core box has nothing
+# left after the skip, so it takes the last core and the reserve cannot be met.
 function Get-DefaultCores($specs) {
     $topo = @(Get-CpuTopology)
     $count = $topo.Count
     if ($count -lt 1) { return @() }
     $cap = Get-CoreCap $specs
+    $want = [Math]::Min($cap, 8)
+    $start = [Math]::Max(2, $count - $want)
     $out = @()
-    for ($i = 2; $i -lt $count; $i++) {
-        if ($out.Count -ge $cap) { break }
+    for ($i = $start; $i -lt $count; $i++) {
+        if ($out.Count -ge $want) { break }
         $out += $i
     }
     if ($out.Count -lt 1) { $out = @($count - 1) }
@@ -384,6 +386,20 @@ function Get-LabSettings {
         }
         if ($distinct.Count -gt $capCores) { $def.Source = "invalid"; return $def }
         $coreList = @($distinct.Keys | Sort-Object)
+        # A saved threads list that is exactly one primary thread per saved core
+        # is the same pin as cores mode, with no SMT sibling. Cores mode is the
+        # clearer record and is the one the engine gets. The file is rewritten on
+        # the next Settings save.
+        $savedCores = @()
+        try { foreach ($x in @($c.cores)) { $v = 0; if ([int]::TryParse("$x", [ref]$v)) { $savedCores += $v } } } catch { $savedCores = @() }
+        $savedCores = @($savedCores | Sort-Object -Unique)
+        if ($savedCores.Count -gt 0 -and (($savedCores -join ",") -eq ($coreList -join ","))) {
+            $prim = @()
+            foreach ($v in $savedCores) { $prim += (Get-PrimaryThread ([int]$v)) }
+            if ((@($prim | Sort-Object -Unique) -join ",") -eq ($sel -join ",")) {
+                return @{ Mode = "cores"; Cores = @($savedCores); Threads = @($prim); Source = "saved"; Available = $true; Tick = (Get-LabTick) }
+            }
+        }
         return @{ Mode = "threads"; Cores = @($coreList); Threads = $sel; Source = "saved"; Available = $true; Tick = (Get-LabTick) }
     } catch {
         $def.Source = "invalid"

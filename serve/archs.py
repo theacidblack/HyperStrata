@@ -63,7 +63,7 @@ def vision_support(arch):
 
 
 # how each family writes a tool call (serve/frontend.py's OutputParser)
-CALL_FORMATS = {"qwen36": "function", "flint": "glm", "inkling2": "inkling"}
+CALL_FORMATS = {"qwen36": "function", "flint": "glm_style", "inkling2": "inkling"}
 
 
 def call_format(arch):

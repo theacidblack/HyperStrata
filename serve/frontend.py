@@ -41,6 +41,16 @@ class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
     def __init__(self, path: str | Path):
+        self._compile(Path(path).read_text(encoding="utf-8"))
+
+    @classmethod
+    def from_source(cls, source: str) -> "ChatTemplate":
+        """The same template from the model's own `tokenizer.chat_template`, without a pack file."""
+        self = cls.__new__(cls)
+        self._compile(source)
+        return self
+
+    def _compile(self, source: str) -> None:
         def raise_exception(message):
             raise TemplateRequestError(message)
 
@@ -51,10 +61,10 @@ class ChatTemplate:
         env.filters["tojson"] = tojson
         env.filters["from_json"] = json.loads           # a template may read a call's arguments with it
         env.globals["raise_exception"] = raise_exception
-        self.source = Path(path).read_text(encoding="utf-8")
+        self.source = source
         # transformers' {% generation %} marks the assistant's text for training; here it is a
         # block that always renders
-        source = re.sub(r"({%-?\s*)endgeneration(\s*-?%})", r"\1endif\2", self.source)
+        source = re.sub(r"({%-?\s*)endgeneration(\s*-?%})", r"\1endif\2", source)
         self.template = env.from_string(re.sub(r"({%-?\s*)generation(\s*-?%})", r"\1if true\2", source))
         self.caps = self._detect_caps()
 
@@ -971,7 +981,7 @@ class OutputParser:
         # complete and its arguments follow whole.  (its name, its end, its parser)
         # What tells a <function=...> call from a quoted one, or recovers one written beside the template's form
         # (a call inside the reasoning, `recover`), reads that form only and is not applied to these.
-        self.whole = {"glm": (glm_call_name, glm_call_end, parse_glm_tool_call)}.get(call_format)
+        self.whole = {"glm_style": (glm_call_name, glm_call_end, parse_glm_tool_call)}.get(call_format)
         self.call_start, self.call_stop = CALL_START, CALL_END
         # tags around the calls that are neither a call nor content.  Inkling writes every segment as
         # `<role><|content_X|>payload<|end_message|>`, so its role and segment tags are not text
@@ -981,7 +991,7 @@ class OutputParser:
         # is opened by the prompt and ends with </think>.  `opened`: this prompt already ended on the opening, so
         # the reply starts inside the reasoning.  Flint's template opens it in the prompt (`opened`) after a tool's
         # answer; otherwise Flint writes it itself.
-        self.think_open, self.think_end = ("<think>", THINK_END) if call_format == "glm" \
+        self.think_open, self.think_end = ("<think>", THINK_END) if call_format == "glm_style" \
             else (INKLING_ROLE + INKLING_THINK, INKLING_END) if self.inkling else ("", THINK_END)
         # #537 tells a quoted </think> by the line break the end has after it.  Flint's answers follow their end
         # tag at once ('say "Paris."</think>Paris'), so there every end tag ends the reasoning

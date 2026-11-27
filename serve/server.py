@@ -61,6 +61,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
+from serve.native_template import gguf_chat_template  # noqa: E402
 from serve.frontend import (THINK_END, INK_TEXT_OPEN, ChatTemplate, Event, InklingOutputParser, OutputParser,  # noqa: E402
                             anthropic_to_messages, forced_call, images_of, inkling_forced_call,
                             literal_tags, mark_think_literals, openai_to_messages, tool_choice_of,
@@ -169,7 +170,7 @@ VISION_START = "<|vision_start|>"
 # turn: hyper keeps a checkpoint there (turn_at), which the chat's next request goes on from.  The second one
 # ends the first turn: the system prompt with the tools, which "warm_start" keeps.
 TURN_OPENERS = {"function": ("<|im_start|>",),
-                "glm": ("<|system|>", "<|developer|>", "<|user|>", "<|assistant|>", "<|observation|>"),
+                "glm_style": ("<|system|>", "<|developer|>", "<|user|>", "<|assistant|>", "<|observation|>"),
                 "inkling": ("<|message_user|>", "<|message_model|>", "<|message_system|>", "<|message_tool|>")}
 WARM_MIN_TOKENS = 2048           # a shorter prompt start is quick to read again: not kept
 
@@ -1156,7 +1157,7 @@ class Service:
             self.parser_cls = InklingOutputParser
             self.text_open_ids = tokenizer.encode(INK_TEXT_OPEN, parse_special=True)
             self._force_text = inkling_forced_call
-        if self.call_format == "glm":
+        if self.call_format == "glm_style":
             self.think_open_ids = tokenizer.encode("<think>", parse_special=True)   # its prompt opens it, or it writes it itself
             # #70: Flint ends its turn with <|user|> and a tool call with <|observation|>, which llama.cpp's converter
             # names eot and eom.  A GGUF can name neither (REAP50-Q3_K_M: eos only), and the reply then runs on.
@@ -1368,8 +1369,11 @@ class Service:
         tok = load_tokenizer(tpath)
         if tok is None:
             raise ValueError(f"{target['id']} cannot be loaded: its tokenizer is missing ({tpath})")
-        tpl = tpath / "chat_template.jinja"
-        return cfg, settings, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
+        if tokenizer_pack_stale(cfg, tpath):
+            raise ValueError(f"{target['id']} cannot be loaded: its tokenizer pack is older than the model; "
+                             f'rebuild it with: python tools\\strata_tokenizer.py --gguf "{cfg.get("model")}" '
+                             f'--out "{tpath.parent}"')
+        return cfg, settings, tok, load_chat_template(cfg, tpath)
 
     def _switch_to(self, target: dict) -> None:
         """The switch, run by the gate (serve/model_gate.py) while no request runs.  One model is in memory at a time:
@@ -1412,6 +1416,7 @@ class Service:
                         pass
             self.engine, self.tok, self.template, self.vision = engine, tok, template, vision
             self.model = cfg.get("model_name", target["id"])
+            self.model_arch = cfg.get("arch") or None
             self.sampling_defaults = dict(sampling_defaults or {})
             self.effort_end = bool(effort_end)
             self._read_tokenizer(tok)
@@ -1492,6 +1497,7 @@ class Service:
         cfg, settings, tok, template = self.model_config(target)
         other = Service(types.SimpleNamespace(max_context=0), tok, template,
                         model_name=cfg.get("model_name", target["id"]))
+        other.model_arch = cfg.get("arch") or None
         other.apply_settings(settings)
         other.read_shared(target["config"])
         try:
@@ -4761,6 +4767,52 @@ def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
 
 
 
+def model_path_of(cfg: dict) -> str | None:
+    """The model file a run config names: its `model` key, else `--model` in its engine args.
+
+    Lab configs carry the path in `args` only, so a reader that looks at `cfg["model"]` alone
+    silently misses the file and falls back to a cache."""
+    model = cfg.get("model")
+    if model:
+        return str(model)
+    args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+    for i, arg in enumerate(args):
+        text = str(arg)
+        if text == "--model" and i + 1 < len(args):
+            return str(args[i + 1])
+        if text.startswith("--model="):
+            return text.split("=", 1)[1]
+    return None
+
+
+def tokenizer_pack_stale(cfg: dict, tpath: Path) -> bool:
+    """True when the pack's vocab was built before the model file it must describe.
+
+    A fine-tune can change its vocabulary, pre-tokenizer or special ids while keeping the family.
+    Serving it with an older pack would tokenize with another model's pieces, so the pack is rebuilt
+    (the lab does it) or the start is refused with the command that fixes it."""
+    model = model_path_of(cfg)
+    if not model:
+        return False
+    try:
+        return (tpath / "vocab.json").stat().st_mtime < Path(model).stat().st_mtime
+    except OSError:
+        return False
+
+
+def load_chat_template(cfg: dict, tpath: Path) -> ChatTemplate:
+    """The model's own template, read from its GGUF; the pack copy when the GGUF has none; the bundled one last.
+
+    A fine-tune or distill can change `tokenizer.chat_template` without changing its family or
+    tokenizer.  The GGUF is therefore the source, and a pack built before that field was extracted
+    cannot render a request with another model's turns."""
+    native = gguf_chat_template(model_path_of(cfg))
+    if native:
+        return ChatTemplate.from_source(native)
+    tpl = tpath / "chat_template.jinja"
+    return ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
+
+
 def load_tokenizer(tpath: Path):
     """The tokenizer of a model's tokenizer directory (tools/strata_tokenizer.py wrote it), or None when the
     directory has none."""
@@ -5019,6 +5071,9 @@ def main() -> int:
     tpath = Path(a.tokenizer)
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
+    if a.engine == "strata" and tokenizer_pack_stale(cfg, tpath):
+        ap.error(f"the tokenizer pack is older than the model ({tpath}); rebuild it with: "
+                 f'python tools\\strata_tokenizer.py --gguf "{cfg.get("model")}" --out "{tpath.parent}"')
     tok = load_tokenizer(tpath) or ByteTokenizer()
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     overrides = {"fit_max_tokens": a.fit_max_tokens or None, "idle_unload_s": a.idle_unload,
@@ -5035,11 +5090,10 @@ def main() -> int:
         effort_end = None
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."]), None, {}
-    # the model's own chat template (exported with its tokenizer), else the original model's
-    tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    svc = Service(engine, tok, load_chat_template(cfg, tpath),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults)
+    svc.model_arch = cfg.get("arch") or None
     svc.overrides, svc.cfg_overrides = overrides, cfg_overrides
     svc.apply_settings(settings)
     if a.engine != "strata":                            # the mock engine: no model card's sampling

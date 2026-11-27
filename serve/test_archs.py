@@ -31,10 +31,10 @@ def test_default_arch():
 
 
 def test_call_formats_per_family():
-    assert CALL_FORMATS == {"qwen36": "function", "flint": "glm", "inkling2": "inkling"}
+    assert CALL_FORMATS == {"qwen36": "function", "flint": "glm_style", "inkling2": "inkling"}
     assert call_format("qwen35moe") == "function"
     assert call_format("clover_moe") == "function"
-    assert call_format("flint") == "glm"
+    assert call_format("flint") == "glm_style"
     assert call_format("inkling2_loop") == "inkling"
     assert call_format("llama") == "function"
 

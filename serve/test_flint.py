@@ -32,7 +32,7 @@ class Reasoning(unittest.TestCase):
 
     def parts(self, thinking, size):
         # Flint's template ends the prompt on <|assistant|>: the reply opens <think> itself (not `opened`)
-        p = OutputParser(thinking=thinking, call_format="glm")
+        p = OutputParser(thinking=thinking, call_format="glm_style")
         evs = [e for i in range(0, len(self.TEXT), size) for e in p.feed(self.TEXT[i:i + size])] + p.finish()
         return ("".join(e.text for e in evs if e.kind == "reasoning"),
                 "".join(e.text for e in evs if e.kind == "content"))
@@ -63,7 +63,7 @@ class ServiceForFlint(unittest.TestCase):
 
     def test_glm_calls_and_a_reply_ends_at_every_turn_opener_llama_cpp_ends_it_at(self):
         # llama.cpp's end-of-generation tokens for Flint: <|end_of_text|>, <|user|>, <|observation|>, <|developer|>
-        self.assertEqual(self.svc.call_format, "glm")
+        self.assertEqual(self.svc.call_format, "glm_style")
         self.assertEqual(self.svc.stop_ids, {256, 258, 260, 261})
         self.assertEqual(self.svc.turn_ids, frozenset({257, 258, 259, 260, 261}))
 

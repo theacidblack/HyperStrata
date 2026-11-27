@@ -118,7 +118,7 @@ class Registry(unittest.TestCase):
         self.assertEqual(registry.find(models, "strata-flint.json")["id"], "flint")
         self.assertEqual(registry.find(models, "QWEN")["id"], "qwen36")
         self.assertIsNone(registry.find(models, "zz"))      # in neither name alone
-        self.assertIsNone(registry.find(models, "glm"))
+        self.assertIsNone(registry.find(models, "gemma4"))
 
     def test_resolve_takes_a_whole_name_only(self):
         """#38: the name a request sends: the model's, an alias or a config file's, exactly - never a part of one."""

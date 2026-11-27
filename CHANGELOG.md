@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- 2026-11-27: A model owns its tokenizer and chat template. The server reads
+  `tokenizer.chat_template` from the GGUF at load and renders that, so a distill or fine-tune with
+  its own turns is not served with the original model's template; the pack copy is a cache, and a
+  pack older than its GGUF is refused with the rebuild command. Each model gets its own tokenizer
+  pack and expert profile instead of sharing one per family.
+- 2026-11-27: The screens name the three families (Qwen3.6, Flint, Inkling 2). The GGUF header
+  strings (`qwen35moe`, `clover_moe`, `flint`, `inkling2`) are shown as "file arch", not as a
+  menu of five arches.
 - 2026-11-27: The engine core is documented as experimental in `README.md`, `docs/ARCHITECTURE.md`
   and `AGENTS.md`. Flags, run-config fields and environment names may change between builds; a
   speed number belongs to one binary and one arch; three arches are supported and others are

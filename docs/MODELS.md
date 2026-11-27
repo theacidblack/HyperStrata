@@ -48,6 +48,25 @@ header string as "file arch".
 
 The scan reads file names and headers only. It does not open the model weights.
 
+## The model owns its tokenizer and template
+
+A distill or fine-tune may keep its family's architecture and change its vocabulary,
+pre-tokenizer, special tokens or chat template. Nothing in the server or the engine assumes the
+original model's values:
+
+- `tools/strata_tokenizer.py` writes the pack from the file's own
+  `tokenizer.ggml.tokens`, `merges`, `token_types`, `tokenizer.ggml.pre` and
+  `tokenizer.chat_template`.
+- The server reads `tokenizer.chat_template` from the GGUF at load and renders that. The pack's
+  `chat_template.jinja` is a cache; a stale copy cannot override the model.
+- A pack older than its GGUF is refused with the exact rebuild command, and the lab rebuilds it
+  before starting the model.
+- Each model gets its own pack directory. Two Qwen3.6 distills no longer share one vocabulary or
+  one expert profile.
+
+The family decides engine behaviour (KV, drafter, router, flags). It never decides the tokenizer
+or the template.
+
 ## Status
 
 Two rules:

@@ -96,12 +96,14 @@ $script:ArchTable = @(
         Mtp = $false
         Vision = $false
         NoVision = @()
-        PreserveThinking = $false
+        PreserveThinking = $true
         GdnMma = $false
         RamExperts = ""
         TailSkip = "2"
         Window = "1"
         Lookup = "0"
+        ThinkingBudget = 4096
+        Temperature = 1.0
         AttnRequant = ""
         LoopBf16 = ""
         Refused = @()
@@ -110,7 +112,7 @@ $script:ArchTable = @(
             @{ Pattern = '(?i)flint'; Preset = "flint" }
         )
         Blurbs = @{
-            "flint" = ": Flint 40B A2.5B MoE, text only, no draft block, temp 0.6"
+            "flint" = ": Flint 40B A2.5B MoE, text only, no draft block, temp 1.0"
         }
         MatchWords = @("flint")
         Flags = @{

@@ -467,7 +467,7 @@ function Show-ScanCheck {
         # so a user builds on the shipped tuning instead of a bare default.
         $canon = @{
             "qwen35moe" = @{ "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-rotate" = "on"; "--prompt-batch" = "1024"; "--window" = "8"; "--lookup" = "2"; "--tail-skip" = "2"; "--expert-swaps" = "64" }
-            "flint"     = @{ "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-rotate" = "on"; "--prompt-batch" = "1024"; "--window" = "1"; "--lookup" = "0"; "--tail-skip" = "2"; "--expert-swaps" = "64" }
+            "flint"     = @{ "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-rotate" = "on"; "--prompt-batch" = "1024"; "--window" = "1"; "--lookup" = "0"; "--tail-skip" = "2"; "--expert-swaps" = "64"; "--temperature" = "1"; "--top-p" = "0.95"; "--top-k" = "20" }
             "inkling2"  = @{ "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-rotate" = "on"; "--prompt-batch" = "1024"; "--window" = "1"; "--lookup" = "2"; "--tail-skip" = "2"; "--expert-swaps" = "64"; "--attn-requant" = "q5_0"; "--loop-bf16" = "on" }
         }
         $drift = @()
@@ -476,7 +476,13 @@ function Show-ScanCheck {
             if (-not $want) { continue }
             $mp = Convert-ArgsToMap $r
             foreach ($k in $want.Keys) {
-                if ("$($mp[$k])" -ne "$($want[$k])") { $drift += "$($r.family) $k=$(if ("$($mp[$k])") { $mp[$k] } else { 'absent' }) want $($want[$k])" }
+                $same = ("$($mp[$k])" -eq "$($want[$k])")
+                # Sampling is stored as a number: 1 and 1.0 are the same value.
+                if (-not $same -and $k -in @("--temperature", "--top-p")) {
+                    $a = 0.0; $b = 0.0
+                    $same = ([double]::TryParse("$($mp[$k])", [ref]$a) -and [double]::TryParse("$($want[$k])", [ref]$b) -and $a -eq $b)
+                }
+                if (-not $same) { $drift += "$($r.family) $k=$(if ("$($mp[$k])") { $mp[$k] } else { 'absent' }) want $($want[$k])" }
             }
             # Qwen3.6's template keeps an earlier turn's thinking: the row ships on.
             if ("$($r.arch)" -eq "qwen35moe" -and -not (Test-RowOn (Get-RowField $r "preserve_thinking"))) {

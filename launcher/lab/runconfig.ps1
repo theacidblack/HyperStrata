@@ -165,14 +165,28 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
     # Only a family whose chat template has the switch can keep an earlier
     # turn's thinking. The server reads "preserve_thinking" from the config and
     # defaults it off, so the key is written only when the launcher asks for it.
-    if ($archRow -and $archRow.PreserveThinking -and (Test-RowOn (Get-RowField $m "preserve_thinking"))) {
-        $cfg.preserve_thinking = $true
+    # Only a family whose chat template has the switch can keep an earlier
+    # turn's thinking. The server reads "preserve_thinking" from the config and
+    # defaults it off, so the key is written when the arch keeps it and the row
+    # has not turned it off. Flint's template replays reasoning_content, and
+    # dropping it costs multi-turn coherence.
+    if ($archRow -and $archRow.PreserveThinking) {
+        $keepThinking = Get-RowField $m "preserve_thinking"
+        if ($null -eq $keepThinking -or (Test-RowOn $keepThinking)) {
+            $cfg.preserve_thinking = $true
+        }
     }
     # A family with a long thinking budget can repeat whole passages until the cap
     # ends it. The server looks for that every 512 tokens, but only when this key
     # is set. "stop" ends the reply there; "recover" would instead splice the
     # low-effort sentence, which only a template that carries it can use.
     $cfg.reasoning_loop_recovery = "stop"
+    # A family that reasons for thousands of tokens before its first tool call
+    # gets a ceiling here. The server reads it from the config; there is no
+    # launcher field for it yet, so the arch row is the one place it is set.
+    if ($archRow -and $archRow.ThinkingBudget) {
+        $cfg.reasoning_budget_tokens = [int]$archRow.ThinkingBudget
+    }
     if ($m.vision -and $m.mmproj -and (Test-ArchVision "$($m.arch)") -and (Test-Path $script:VisionExe)) {
         # The image encoder always runs on the CPU, in RAM, never on the GPU: no "gpu" key is written.
         $cfg.vision = [ordered]@{

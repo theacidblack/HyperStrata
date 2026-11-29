@@ -19,7 +19,7 @@ tuning it carries; the lab's self-test fails if a created launcher drifts off it
 | `--kv-rotate` | on | on | on |
 | `--prompt-batch` | 1024 | 1024 | 1024 |
 | `--window` | 8 | 1 | 1 |
-| `--lookup` | 8 | 0 | 2 |
+| `--lookup` | 2 | 0 | 2 |
 | `--tail-skip` | 2 | 2 | 2 |
 | `--expert-swaps` | 64 | 64 | 64 |
 | `--attn-requant` | - | - | q5_0 |
@@ -28,8 +28,8 @@ tuning it carries; the lab's self-test fails if a created launcher drifts off it
 | sampling | 0.6 / 0.95 / 20 / 0 | 0.6 / 0.95 / 20 / 0 | 0.6 / 0.95 / 20 / 0 |
 
 `--tail-skip 2` is the shipped decode lever for all three. On Qwen3.6, `--window 8` lets the pass
-write up to eight tokens, `--lookup 8` fills longer repeats, and `--tail-skip 2` drops the experts
-the router ranks lowest. On Inkling 2, `--lookup 2` and
+write up to eight tokens, `--lookup 2` fills repeats within that window, and `--tail-skip 2` drops
+the experts the router ranks lowest. On Inkling 2, `--lookup 2` and
 `--loop-bf16` belong to the same arm: without them the same file reads about 450 t/s on prefill
 instead of about 1100. The expert profile is not part of the launcher; the engine fills it.
 
@@ -71,7 +71,7 @@ Save this as `settings\qwen36-q4.json`. Change every path to your own.
     "--threads", "6",
     "--prompt-batch", "1024",
     "--window", "8",
-    "--lookup", "8",
+    "--lookup", "2",
     "--expert-profile", "packs/my-model/expert-profile.txt",
     "--tail-skip", "2",
     "--kv", "q4_0",

@@ -5,8 +5,8 @@ Two readers use this page.
 - The owner: how HyperStrata is organised, and why, without reading the tree.
 - An agent: where a change belongs, and where it must not go.
 
-The law itself is in [AGENTS.md](../AGENTS.md), section "Arch isolation". This page maps it to
-the tree.
+The rules are in the arch registry and in this page; there is no separate policy file. This page
+maps them to the tree.
 
 ## Status: experimental
 
@@ -147,8 +147,7 @@ other family's special case.
 
 A second `if (name == "...")` on an arch in shared code is a defect. The registry is the only
 place shared code learns an arch's name, flags or defaults. The C++ table also carries the KV
-formats each family can read: `qwen35moe` and `flint` allow q4_0, q8_0 and fp16; `inkling2`
-allows q4_0 only.
+formats each family can read: `qwen35moe`, `flint` and `inkling2` allow q4_0, q8_0 and fp16.
 
 The procedure for adding a family, with the row it needs in each registry and the checks that
 must pass, is in [PORTING.md](PORTING.md).
@@ -190,7 +189,7 @@ stated only as the tree supports it.
 | streaming | yes | yes | yes |
 | OpenAI API | yes | yes | yes |
 | Anthropic API | yes | yes | yes |
-| KV cache | q4_0 default; q8_0 and fp16 opt-in | q4_0 default; q8_0 and fp16 opt-in | q4_0 only |
+| KV cache | q4_0 default; q8_0 and fp16 opt-in | q4_0 default; q8_0 and fp16 opt-in | q4_0 default; q8_0 and fp16 opt-in |
 | MTP / drafter | own nextn head (Cyber-Tiel: own draft block), on | none | DSpark present, off in this fork |
 | context | 131072 | 131072 | 131072 |
 | pictures | yes, Qwen3VL projector | no projector, text only | yes, `mmproj-BF16` with the `inkling2v` projector |

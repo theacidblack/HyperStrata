@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- 2026-11-29: The q4_0 attention path reads its halfs correctly again. `q4_h2()` used the wrong
+  byte-perm selectors, so every q4 attention score came from scrambled nibbles and Qwen3.6
+  answered with token soup at full speed. With the fix, an owner run on the window 8, lookup 2
+  arm reached a 125.4 t/s decode average and 139.7 peak at up to 45k context on the 8 GB rig.
+- 2026-11-29: The canonical launchers are Qwen3.6 window 2, lookup 8, tail-skip 2; Flint window 1,
+  lookup 0, tail-skip 2; Inkling 2 window 1, lookup 2, tail-skip 2 with `q5_0` requant and
+  `--loop-bf16`. A launcher created from an arch starts from these.
+- 2026-11-29: The launch RAM warning is removed. A file larger than RAM still starts; experts
+  stream from system RAM, so it is slower rather than blocked.
 - 2026-11-29: A new launcher is auto-tuned. `New-ModelFlags` no longer writes a fixed
   `--vram-reserve-mib 256` or `--phase-swap 0,0`: both stay blank, so the engine sizes the
   reserve and the swap from the card, and a fresh launcher uses the VRAM it has. A blank
@@ -98,7 +107,9 @@
   every frame: rows, cell width, title, hint and cursor range. 200 workflows and 2,000 keys
   pass. The process actions are stubbed, so no server, build or dialog is started.
 
-Release 0.2.0, 2026-11-26. This is a major usability release. The install and first-run path was
+## 0.2.0 - 2026-11-26
+
+This is a major usability release. The install and first-run path was
 redone, the supported model list was narrowed, and the lab now turns a model folder into complete
 launchers.
 

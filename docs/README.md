@@ -15,7 +15,9 @@ Start with the front page: [../README.md](../README.md).
 | [BUILD.md](BUILD.md) | you build the engine by hand |
 | [LAUNCHERS.md](LAUNCHERS.md) | you write a launcher, a tokenizer pack or a server config |
 
-## Design and plan
+## For developers
+
+These pages are for people changing the engine; a user does not need them.
 
 | file | what it is |
 | --- | --- |

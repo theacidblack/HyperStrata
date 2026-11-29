@@ -17,7 +17,7 @@ Cyber-Tiel Coder and other distills share the Qwen3.6 family.
 | `qwen35moe` | Qwen3.6-35B-A3B and its distills, including Cyber-Tiel Coder | `q4_0`, `q8_0`, `fp16` |
 | `clover_moe` | Clover, through the Qwen3.5/3.6 path | `q4_0`, `q8_0`, `fp16` |
 | `flint` | Flint 40B-A2.5B | `q4_0`, `q8_0`, `fp16` |
-| `inkling2` | Inkling-2-Mini | `q4_0` only |
+| `inkling2` | Inkling-2-Mini | `q4_0`, `q8_0`, `fp16` |
 
 You do not pass a family switch. A second binary is not needed.
 

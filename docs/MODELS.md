@@ -31,7 +31,7 @@ confirmation before it starts one.
 | Cyber-Tiel Coder 35B-A3B | MTP-UD-Q4_K_M | 21.0 GB | `qwen35moe` | `q4_0` | own draft block | mmproj-Q8_0 (qwen3vl) |
 | Cyber-Tiel Coder 35B-A3B | UD-Q5_K_XL | 25.1 GB | `qwen35moe` | `q4_0` | own draft block | mmproj-Q8_0 (qwen3vl) |
 | Flint 40B-A2.5B | UD-Q4_K_XL | 23.3 GB | `flint` | `q4_0` | none | none, text only |
-| Inkling-2-Mini | UD-Q4_K_M | 15.5 GB | `inkling2` | `q4_0` only | DSpark, off | mmproj-BF16 (inkling2v) |
+| Inkling-2-Mini | UD-Q4_K_M | 15.5 GB | `inkling2` | `q4_0` default | DSpark, off | mmproj-BF16 (inkling2v) |
 
 Flint is text only. No picture projector exists for its architecture: llama.cpp's mtmd has no Flint
 type and there is no mmproj file for it. A request that carries a picture is refused with a 400

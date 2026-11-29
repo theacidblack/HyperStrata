@@ -33,6 +33,13 @@ ships with the component.
    come from ggml/src/ggml-common.h in the pinned llama.cpp commit the build
    fetches; no copy of that header is kept in this repository.
 
+5. NVIDIA CUDA runtime (cuBLAS, cuBLASLt)
+   Copyright (c) NVIDIA Corporation
+   NVIDIA CUDA Toolkit End User License Agreement
+   https://docs.nvidia.com/cuda/eula/
+   On Windows the build copies cublas64_*.dll and cublasLt64_*.dll beside
+   hyper.exe so the engine starts without CUDA on PATH.
+
 Model files are not part of this project and are not distributed with it.
 Their licences come from their publishers; the engine only reads files the
 user supplies.

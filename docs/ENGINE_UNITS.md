@@ -1,6 +1,6 @@
 # Engine units: the shape of `hyper` today, and the split to three self-contained arches
 
-Read `AGENTS.md` ("Arch isolation") first. This page measures the current engine, names every
+This page measures the current engine, names every
 place shared code learns the arch, and gives a staged migration. It does not propose a rewrite.
 The three family classes already exist (`Qwen35`, `Flint`, `Inkling2`); the job is to grow them
 into complete units and shrink `Engine` to a host plus shared services.

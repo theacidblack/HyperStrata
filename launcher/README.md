@@ -123,9 +123,8 @@ Server, `B` opens the server's own chat page in the browser; the page is also
 at `http://127.0.0.1:8080/`.
 
 A model row shows `missing` when its file has moved or been deleted, and the
-detail line under the list prints the path. Before a model starts, the lab
-compares the file size with the installed RAM and asks once when the file is
-larger than the PC can hold comfortably.
+detail line under the list prints the path. A file larger than RAM still starts;
+experts stream from system RAM, so the answer is slower rather than blocked.
 
 Launchers: `Enter` runs, `C` sets the context, `E` edits, `N` adds a model,
 `Y` copies the selected launcher under a new name (the way to keep one file
@@ -177,8 +176,8 @@ Heat Map: `W` / `S` layer, `H` / `L` expert, `PageUp` / `PageDown` a layer page,
 
 ## Context presets
 
-`C` on Launchers or Models opens five choices: 32K, 64K, 128K, 200K, 262K.
-Numbers `1`..`5` pick one at once. The change is saved immediately and applies
+`C` on Launchers or Models opens four choices: 128K, 160K, 192K, 256K.
+Numbers `1`..`4` pick one at once. The change is saved immediately and applies
 on the next start, never under a running model. 128K is the standard.
 
 ## Settings

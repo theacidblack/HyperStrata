@@ -33,6 +33,19 @@ workload.
 
 This table is the published view. A cell says `PENDING` until its run exists.
 
+### Release run settings, 2026-11-29
+
+The three shipping files are measured with the canonical launchers:
+
+| model | file | window | lookup | tail-skip | other |
+| --- | --- | ---: | ---: | ---: | --- |
+| Qwen3.6-35B-A3B | UD-Q4_K_M | 2 | 8 | 2 | q4_0, rotate, MTP from the file |
+| Flint 40B-A2.5B | UD-Q4_K_XL | 1 | 0 | 2 | q4_0, rotate, no draft |
+| Inkling-2-Mini | UD-Q4_K_M | 1 | 2 | 2 | q4_0, rotate, `attn-requant q5_0`, `loop-bf16` |
+
+The prompt is the archived RTS prompt. The clock is the engine's own per-request
+line. A number is only published once its run is in this file.
+
 | model | file | A, 128K | B, 128K | B, 262K |
 | --- | --- | --- | --- | --- |
 | Qwen3.6-35B-A3B | UD-Q4_K_M | PENDING | PENDING | PENDING |

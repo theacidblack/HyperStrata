@@ -10,7 +10,7 @@ The structure around those rows is in [ARCHITECTURE.md](ARCHITECTURE.md).
 | other accepted strings | `clover_moe` | - | - |
 | family names (server, lab) | `qwen36`; `tiel36` as a preset alias | `flint` | `inkling2` |
 | unit files | `qwen35.cpp`, `qwen35.hpp` | `flint.cpp`, `flint.hpp` | `inkling2.cpp`, `inkling2.hpp`, `inkling2.cu`, `inkling2_kernels.hpp` |
-| KV formats | `q4_0` default, `q8_0` and `fp16` opt-in | `q4_0` default, `q8_0` and `fp16` opt-in | `q4_0` only |
+| KV formats | `q4_0` default, `q8_0` and `fp16` opt-in | `q4_0` default, `q8_0` and `fp16` opt-in | `q4_0` default, `q8_0` and `fp16` opt-in |
 | pictures | yes, Qwen3VL projector (`mmproj-Q8_0`) | no, text only | yes, `inkling2v` projector (`mmproj-BF16`) |
 | MTP source | the file's own nextn block, in the same GGUF | none | DSpark drafter present, not shipped |
 

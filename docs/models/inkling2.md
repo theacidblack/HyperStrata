@@ -19,8 +19,9 @@ Source: Unsloth. The model card holds the current download.
 
 ## KV cache and context
 
-- `q4_0` is the only KV format for this family, at 576 bytes a row, K and V for one attention
-  layer of one token. The engine selects it when `--kv` is absent and refuses any other value.
+- `q4_0` is the default KV format for this family, at 576 bytes a row, K and V for one attention
+  layer of one token. `q8_0` and `fp16` are selectable; the engine selects `q4_0` when `--kv` is
+  absent.
 - Context: 131072. Longer contexts fit the KV budget, but the recorded runs use 131072.
 
 Two engine options apply to Inkling only:
@@ -31,7 +32,7 @@ Two engine options apply to Inkling only:
 | `--loop-bf16` | off | keep the loop controllers in BF16 instead of F32 |
 
 `--attn-requant` changes the answer a little. The lab sets it to `q5_0`. `--loop-bf16` is a lossy
-path, and the lab leaves it off.
+path, and the lab turns it on: without it this family's prefill falls to about 450 t/s.
 
 ## DSpark drafter
 

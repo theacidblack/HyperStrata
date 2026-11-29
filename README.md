@@ -246,6 +246,8 @@ the page opens on the busiest layer of the model this PC started last, and `F` c
 `W` and `S` move by layer, `H` and `L` by expert, `PageUp` and `PageDown` by a layer page,
 `Home` and `End` jump, `R` reloads the profile.
 
+![The Heat Map tab](docs/img/lab-heat.png)
+
 **Architecture.** The selected file's own GGUF header, drawn: family, layers, experts, template,
 KV, shape and file facts. `W` and `S` choose the model, `Enter` runs it, `E` edits the launcher.
 
@@ -307,8 +309,9 @@ start as before.
 - The engine is a child of the server. It does not outlive the server.
 - Your files stay: the build, the model folders, the tokenizer packs, the logs and the run
   history are all on disk when the window closes.
-- The lab keeps its own data in a folder named `hyper-lab` beside the program folder: logs, run
-  configs, tokenizer packs, engine backups and the model catalog. Set `LAB_HOME` to move it.
+- The lab keeps its own data in a folder named `hyper-lab` beside the folder that holds the
+  program: logs, run configs, tokenizer packs, engine backups and the model catalog. Set
+  `LAB_HOME` to move it.
 
 ## Notices and origin
 

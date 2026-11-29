@@ -14,10 +14,10 @@ named and every download linked.
 | system | Windows 10 or 11, 64-bit | Windows 11 |
 | card | NVIDIA, compute 6.1 or newer | RTX 30 with 8 GB |
 | memory | 16 GB RAM | 32 GB RAM |
-| disk | 10 GB for the build, plus 25 GB for a model | 60 GB free |
-| network | one 36 MB download during the build | |
+| disk | 10 GB for the build, plus up to 30 GB for a model (25 GB covers Q4) | 60 GB free |
+| network | one 36 MB source download during the build, plus the pinned Python packages on the first run | |
 
-A PC below 32 GB of RAM still runs. It is slower, and the lab asks once before it starts a model.
+A PC below 32 GB of RAM still runs. Experts stream from system RAM, so it is slower, but no prompt blocks the start.
 
 An AMD or Intel card does not work. This engine is CUDA only.
 
@@ -92,14 +92,14 @@ path.
 
 You do not need Git.
 
-1. Open the project page on GitHub.
+1. Open the project page: https://github.com/theacidblack/HyperStrata
 2. Press the green **Code** button, then **Download ZIP**.
 3. Right-click the downloaded zip, choose **Extract All**, and pick a folder such as
    `D:\HyperStrata`.
 4. Open the folder. It holds `hyper_lab.bat`.
 
-Keep the folder out of `Program Files`. The program writes its data in a folder beside itself, and
-that folder needs write rights.
+Keep the folder out of `Program Files`. The program writes its data in a folder beside the one
+that holds `hyper_lab.bat`, and that folder needs write rights.
 
 ## Step 7. Build the engine
 
@@ -122,7 +122,7 @@ opens the model folder step itself.
 
 ## Step 8. Get a model file
 
-The engine ships with no model. A model is 15 to 25 GB, in GGUF format. It is usually one file; a
+The engine ships with no model. A model is 15 to 28 GB, in GGUF format. It is usually one file; a
 large one can come in parts. The families below are the tested ones.
 
 | family | search this | file to download |
@@ -171,7 +171,8 @@ A file it cannot run is counted as skipped. Nothing breaks.
 The load screen shows the model, the phase and a bar. The first start also writes the tokenizer,
 so it takes longer once. When the model is ready, the Server page opens by itself.
 
-If the PC has less memory than the file needs, the lab asks once. Press **Y** to try anyway.
+If the PC has less memory than the file needs, the model still starts: experts stream from system
+RAM, so the answer is slower rather than blocked.
 
 ## Step 11. Talk to it
 
@@ -201,7 +202,7 @@ background.
 | the engine | `build\hyper.exe` inside that folder |
 | the build folder | `build-hyper` inside that folder |
 | your models | the folder you chose in step 9 |
-| logs, run configs, tokenizer packs, settings | a folder named `hyper-lab` beside the program folder |
+| logs, run configs, tokenizer packs, settings | a folder named `hyper-lab` beside the folder that holds `hyper_lab.bat` |
 
 ## If something goes wrong
 

@@ -4,7 +4,8 @@ The engine is one program, `hyper`. You build it on a PC that has the right tool
 it on the PC that has the card. The one setting you must not skip is the CUDA architecture of the
 graphics card.
 
-The lab runs these commands for you. Use this page when you build without the lab.
+The lab runs these commands for you. Use this page when you build without the lab. For the
+click-by-click install on Windows, use [INSTALL.md](INSTALL.md).
 
 ## 1. Check the PC
 
@@ -44,7 +45,8 @@ The engine supports these five lanes:
   is always refused. `61` with the flag is the only lane below the floor.
 - The status per lane: PROVEN on `86` only; SUPPORTED-BY-CONFIG on `75`, `89` and `120`;
   EXPERIMENTAL on `61`.
-- 8 GB of VRAM and 16 to 32 GB of RAM are the target, not a requirement of the build.
+- 8 GB of VRAM and 32 GB of RAM are the target; 16 GB runs more slowly. This is not a requirement
+  of the build.
 
 ## 3. Build for a card other than this one
 
@@ -88,6 +90,8 @@ For a GTX 10 (Pascal) card:
    when you move it; a machine with only the NVIDIA driver and no CUDA toolkit then still runs it.
 
 ## 5. Build on Linux
+
+Linux is a source build only. The lab and its first-start screens are Windows.
 
 1. Configure the build. Change `86` to your value from step 2:
    ```sh

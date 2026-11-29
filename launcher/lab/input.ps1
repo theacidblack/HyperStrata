@@ -148,6 +148,7 @@ function Apply-Input($in, [string]$value) {
                 Toast ("the change was not saved: " + $_.Exception.Message)
                 return
             }
+            $script:EditorSavedAt = (Get-Date).ToString("HH:mm:ss")
             Reload-Catalog
             Toast ("KV " + $pick)
             return
@@ -169,8 +170,39 @@ function Apply-Input($in, [string]$value) {
             Toast ("the change was not saved: " + $_.Exception.Message)
             return
         }
+        $script:EditorSavedAt = (Get-Date).ToString("HH:mm:ss")
         Reload-Catalog
         Toast ("set " + $key)
+        return
+    }
+    if ($in.Kind -eq "preset-field") {
+        if (-not $script:PEdit) { return }
+        $f = Get-PEditField "$($in.Key)"
+        if (-not $f) { return }
+        if ($f.kind -eq "int" -and $v -notmatch '^\d+$' -and $v -ne "") { Toast "enter a whole number"; return }
+        if ($f.kind -eq "float" -and $v -notmatch '^\d+(\.\d+)?$' -and $v -ne "") { Toast "enter a number"; return }
+        if ($f.kind -eq "kv" -and $v -ne "") {
+            $row = Get-ArchRow "$($script:PEdit.Family)"
+            $list = @("q4_0", "q8_0", "fp16")
+            if ($row) { $list = @($row.KvFormats) }
+            if ($list -notcontains "$($v.ToLowerInvariant())") { Toast ("KV must be one of: " + ($list -join ", ")); return }
+            $v = $v.ToLowerInvariant()
+        }
+        Set-PEditValue "$($f.k)" $v
+        Toast ("set " + $f.label)
+        return
+    }
+    if ($in.Kind -eq "preset-save") {
+        if ([string]::IsNullOrWhiteSpace($v)) { Toast "enter a preset name"; return }
+        $m = $null
+        if ($script:EditIndex -ge 0 -and $script:EditIndex -lt @($script:Cat.models).Count) { $m = @($script:Cat.models)[$script:EditIndex] }
+        if (-not $m) { return }
+        $fields = Get-PresetFieldsFromModel $m
+        if (-not (Save-UserPreset "$($m.family)" $v $fields)) { return }
+        Set-RowField $m "preset" $v
+        if (Save-EditorChange) { Reload-Catalog }
+        $script:Mode = "editor"
+        Toast ("saved preset " + $v)
         return
     }
     if ($in.Kind -eq "build") {
@@ -293,7 +325,7 @@ function Handle-InputKey($k) {
     # than appending to it.
     if ($null -eq $in.Fresh) { $in.Fresh = ($in.Value.Length -gt 0) }
     if ($kn -eq "Escape") { $script:Edit = $null; return }
-    if ($kn -eq "Enter") {
+    if ($kn -eq "Enter" -or ($kn -eq "S" -and (($k.Modifiers -band [ConsoleModifiers]::Control) -ne 0))) {
         $script:Edit = $null
         Apply-Input $in $in.Value
         return
@@ -496,6 +528,7 @@ function Handle-Key($k) {
             }
             "editor"  { Handle-EditorKey $k; return }
             "preset"  { Handle-PresetKey $k; return }
+            "presetedit" { Handle-PresetEditKey $k; return }
             "picker"  { Handle-PickerKey $k; return }
                 "setup"   { Handle-SetupKey $k; return }
             "onboard" { Handle-OnboardKey $k; return }

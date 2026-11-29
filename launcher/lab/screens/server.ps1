@@ -184,6 +184,22 @@ function Get-RunLogRows([int]$w, [int]$max) {
     return @($rows)
 }
 
+# The server serves its own chat page at the root of the same port. The lab never
+# opens a browser on launch, so this key is the one place the page is offered.
+function Open-ChatPage {
+    $r = Get-RunStatus
+    $port = 0
+    if ($r.Info -and $r.Info.Port) { $port = [int]$r.Info.Port }
+    if ($port -lt 1) { Toast "start a model first"; return }
+    $url = "http://127.0.0.1:" + $port + "/"
+    try {
+        Start-Process $url | Out-Null
+        Toast ("opened " + $url + " in your browser")
+    } catch {
+        Toast ("the browser did not open; type " + $url + " yourself")
+    }
+}
+
 function Screen-Server($lay) {
     # Three bands, one label column, one blank line between them: state, this
     # request, the log. The log is the model's own log, so the page that shows
@@ -196,6 +212,10 @@ function Screen-Server($lay) {
     $head = (" " * $script:Gutter) + (C $r.Col $r.Word)
     if ($si -and $si.Running -and $si.Port) { $head += "   " + (Mute (":" + $si.Port)) }
     [void]$body.Add($head)
+    if ($si -and $si.Running -and $si.Port) {
+        $url = "http://127.0.0.1:" + $si.Port + "/"
+        [void]$body.Add((Field "chat" ((C $script:Accent $url) + (Mute "   B opens it"))))
+    }
     if ($r.Kind -eq "failed" -and "$($r.Detail)") {
         [void]$body.Add((Field "reason" (C $script:Bad (Trunc-End $r.Detail (Field-Room $lay.Inner)))))
     }
@@ -328,6 +348,7 @@ function Handle-ServerKey($k) {
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
     if ($kc -eq "R") { $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }; $script:LiveAt = [datetime]::MinValue; Toast "refreshed"; return $true }
+    if ($kc -eq "B") { Open-ChatPage; return $true }
     if ($kn -eq "Enter") { Open-RunLog; return $true }
     if ($kc -eq "X") { Request-Stop; return $true }
     # The log is this page's one list: scroll it in place, the end follows.

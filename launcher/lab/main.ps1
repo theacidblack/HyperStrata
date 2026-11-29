@@ -547,6 +547,7 @@ function Get-Screen($lay) {
         "unloading" { $view = Screen-Unloading $lay }
         "editor"  { $view = Screen-Editor $lay }
         "preset"  { $view = Screen-Preset $lay }
+        "presetedit" { $view = Screen-PresetEdit $lay }
         "picker"  { $view = Screen-Picker $lay }
         "setup"   { $view = Screen-Setup $lay }
         "onboard" { $view = Screen-Onboard $lay }

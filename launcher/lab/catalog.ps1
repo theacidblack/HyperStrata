@@ -435,6 +435,14 @@ function Reload-Catalog {
     $script:ModelIdReserved = $null
     if ($changed) { $cat.models = @($keep); Save-Catalog $cat }
     $script:Cat = $cat
+    $script:CapsFor = $null
+    $script:CapsNow = $null
+    $script:ArgsMapFor = $null
+    $script:ArgsMapNow = $null
+    $script:FlagValFor = $null
+    $script:FlagValNow = @{}
+    $script:FlagAvFor = $null
+    $script:FlagAvNow = @{}
     $script:ReadyAt = [datetime]::MinValue
 }
 

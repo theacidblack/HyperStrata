@@ -3,7 +3,8 @@
 HyperStrata is an experimental local-inference engine for one Windows PC with one NVIDIA card.
 It runs one engine, `hyper`, for three model families: Qwen3.6-35B-A3B and its distills, Flint
 40B-A2.5B, and Inkling-2-Mini. It holds a 131072-token context on an 8 GB card with 32 GB of
-system RAM. It is not a product. Every build is a candidate, and only the workload you measured
+system RAM. A PC with 16 GB of RAM runs it more slowly, and the lab says so before a model
+starts. It is not a product. Every build is a candidate, and only the workload you measured
 is a fact.
 
 ![The lab, first start](docs/img/lab-boot.png)
@@ -30,7 +31,8 @@ is refused by name, before it loads.
 
 ## Before you start
 
-Install these once. The last column is the check.
+Install these once. The last column is the check. The full click-by-click page, with a link for
+every installer, is [docs/INSTALL.md](docs/INSTALL.md).
 
 | item | where to get it | how to check it |
 | --- | --- | --- |
@@ -39,8 +41,10 @@ Install these once. The last column is the check.
 | [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) | the installer, then tick "Desktop development with C++" (MSVC v143 and the Windows SDK) | the Start menu lists "x64 Native Tools Command Prompt for VS 2022" |
 | [CMake](https://cmake.org/download/) 3.24 or newer | the installer, tick "Add CMake to the system PATH" | `cmake --version` |
 | [Python](https://www.python.org/downloads/windows/) 3.11 or newer | the installer, tick "Add python.exe to PATH" | `python --version` |
-| [Git](https://git-scm.com/download/win) | the installer, default options | `git --version` |
 | [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) | by card, see the table below | `nvcc --version` |
+| free disk | 10 GB for the build, plus 25 GB for one model | Explorer, This PC |
+
+Git is not needed. The build fetches one source archive, not a repository.
 
 Before you double-click `hyper_lab.bat`, install the items above and then open the lab. The Build
 page reads this PC and names every item that is still missing. You type no build commands.
@@ -124,7 +128,8 @@ cmake --build <root>\build-hyper-ninja-12.4 --target hyper --parallel <jobs>
 ```
 
 The result is copied to `build\hyper.exe`. The first configure downloads a pinned llama.cpp once,
-about 36 MB. Keep about 10 GB of disk free.
+about 36 MB. Keep about 10 GB of disk free. The compile is the long part: the first build compiles
+the whole engine for your card, and later builds reuse what they can.
 
 This is not a generic llama.cpp build. The tree fetches a pinned llama.cpp for its kernels, then
 builds its own engine around them: one binary that carries three separate, tuned model units, each
@@ -143,6 +148,24 @@ The manual path, the Linux commands and the failure cases are in [docs/BUILD.md]
 
 You bring your own GGUF files. Nothing is distributed with this project. The lab reads each
 file's header, adds a launcher for a file it can run, and counts every other file as skipped.
+
+### Where to get a file
+
+A model is one file of 15 to 25 GB. The tested files are published by **Unsloth** on
+[huggingface.co/unsloth](https://huggingface.co/unsloth). Search the family, open the result whose
+author is `unsloth`, open its **Files** tab, and download one file:
+
+| family | search | file to download | size |
+| --- | --- | --- | --- |
+| Qwen3.6-35B-A3B | [search](https://huggingface.co/models?search=qwen3.6-35b-a3b%20GGUF) | `...UD-Q4_K_M.gguf` | 21.1 GB |
+| Cyber-Tiel Coder | [search](https://huggingface.co/models?search=Cyber-Tiel%20GGUF) | `...MTP-UD-Q4_K_M.gguf` | 21.0 GB |
+| Flint 40B-A2.5B | [search](https://huggingface.co/models?search=Flint-40B%20GGUF) | `...UD-Q4_K_XL.gguf` | 23.3 GB |
+| Inkling-2-Mini | [search](https://huggingface.co/models?search=Inkling-2-Mini%20GGUF) | `...UD-Q4_K_M.gguf` | 15.5 GB |
+
+A large model can come as several files ending `-00001-of-00002.gguf`, `-00002-of-00002.gguf`
+and so on. Download every part into one folder, and start the launcher whose file name ends in
+`-00001-of-...`. Put the file or the parts in a folder of your own, and keep about 25 GB free on
+that drive.
 
 ![The Models tab](docs/img/lab-models.png)
 
@@ -186,10 +209,13 @@ and the stop, and the Server page says when the card is free.
 
 ### The API on 8080
 
-The port is the address. A request may name the loaded model, another installed launcher (the
-server switches), or anything else, such as `any` or a harness's own default: the loaded model
-answers it. The server writes one line the first time a name is not installed, so a typo is
-visible without failing the request.
+The server has a chat page of its own. Press **B** on the Server page and it opens in your
+browser, or type `http://127.0.0.1:8080/` into any browser.
+
+The API is the same port at `http://127.0.0.1:8080/v1`, for any OpenAI or Anthropic program. A
+request may name the loaded model, another installed launcher (the server switches), or anything
+else, such as `any` or a harness's own default: the loaded model answers it. The server writes one
+line the first time a name is not installed, so a typo is visible without failing the request.
 
 ## Every screen
 
@@ -281,6 +307,8 @@ start as before.
 - The engine is a child of the server. It does not outlive the server.
 - Your files stay: the build, the model folders, the tokenizer packs, the logs and the run
   history are all on disk when the window closes.
+- The lab keeps its own data in a folder named `hyper-lab` beside the program folder: logs, run
+  configs, tokenizer packs, engine backups and the model catalog. Set `LAB_HOME` to move it.
 
 ## Notices and origin
 
@@ -299,6 +327,7 @@ See [LICENSE](LICENSE) for the terms and [NOTICE](NOTICE) for the third-party li
 
 | page | what it covers |
 | --- | --- |
+| [docs/INSTALL.md](docs/INSTALL.md) | the click-by-click path for a PC that never built anything |
 | [docs/QUICKSTART.md](docs/QUICKSTART.md) | the one-page path: install, build, add a folder, run, stop |
 | [docs/README.md](docs/README.md) | the index of every document |
 | [docs/ENGINE.md](docs/ENGINE.md) | the engine options, memory placement and KV rules |

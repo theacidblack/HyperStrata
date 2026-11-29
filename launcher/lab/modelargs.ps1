@@ -9,14 +9,27 @@ function Convert-ArgValue($v) {
 
 
 function Set-ModelArgs($m, $map) {
-    if ($m -is [System.Collections.IDictionary]) { $m["args"] = $map; return }
-    $m | Add-Member -NotePropertyName args -NotePropertyValue $map -Force
+    if ($m -is [System.Collections.IDictionary]) { $m["args"] = $map }
+    else { $m | Add-Member -NotePropertyName args -NotePropertyValue $map -Force }
+    # Keep the one-frame map cache pointing at the object the row now holds.
+    if ([object]::ReferenceEquals($script:ArgsMapFor, $m)) { $script:ArgsMapNow = $map }
+    # A write invalidates the render caches for this row.
+    if ([object]::ReferenceEquals($script:FlagValFor, $m)) { $script:FlagValNow = @{} }
+    if ([object]::ReferenceEquals($script:FlagAvFor, $m)) { $script:FlagAvNow = @{} }
 }
+
+# The editor reads the args map once for every flag row, and the map was rebuilt
+# on every read: about 100 ms a frame on the editor screen. One map per model
+# object is enough; Set-ModelArgs keeps it current and a new row object (a
+# reload) misses the reference check and rebuilds.
+$script:ArgsMapFor = $null
+$script:ArgsMapNow = $null
 
 
 # A row's args may come from presets (an ordered map) or from a saved catalog
 # (a JSON object). One ordered copy makes both shapes safe to read and write.
 function Convert-ArgsToMap($m) {
+    if ($null -ne $m -and [object]::ReferenceEquals($script:ArgsMapFor, $m)) { return $script:ArgsMapNow }
     $raw = $null
     if ($m -is [System.Collections.IDictionary]) {
         if ($m.Contains("args")) { $raw = $m["args"] }
@@ -30,6 +43,8 @@ function Convert-ArgsToMap($m) {
     } else {
         foreach ($p in $raw.PSObject.Properties) { $o["$($p.Name)"] = Convert-ArgValue $p.Value }
     }
+    $script:ArgsMapFor = $m
+    $script:ArgsMapNow = $o
     return $o
 }
 
@@ -48,8 +63,10 @@ function Get-RowField($r, [string]$name) {
 
 function Set-RowField($r, [string]$name, $value) {
     if ($null -eq $r) { return }
-    if ($r -is [System.Collections.IDictionary]) { $r[$name] = $value; return }
-    $r | Add-Member -NotePropertyName $name -NotePropertyValue $value -Force
+    if ($r -is [System.Collections.IDictionary]) { $r[$name] = $value }
+    else { $r | Add-Member -NotePropertyName $name -NotePropertyValue $value -Force }
+    if ([object]::ReferenceEquals($script:FlagValFor, $r)) { $script:FlagValNow = @{} }
+    if ([object]::ReferenceEquals($script:FlagAvFor, $r)) { $script:FlagAvNow = @{} }
 }
 
 

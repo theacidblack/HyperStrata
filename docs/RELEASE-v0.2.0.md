@@ -3,7 +3,8 @@
 **2026-11-26**
 
 HyperStrata is a fork of PolyStrata `0.1.45-poly.10` for one machine: an NVIDIA card with 8 GB
-of VRAM and 16 to 32 GB of system RAM. This release serves Qwen3.6 and its distills, Flint and
+of VRAM and 32 GB of system RAM. A PC with 16 GB runs it more slowly; the lab says so before a
+model starts. This release serves Qwen3.6 and its distills, Flint and
 Inkling 2 from one CUDA engine, makes the q4_0 KV cache the default, moves pictures to the CPU,
 and makes the lab the entry point.
 

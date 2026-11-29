@@ -6,6 +6,7 @@ Start with the front page: [../README.md](../README.md).
 
 | file | load it when |
 | --- | --- |
+| [INSTALL.md](INSTALL.md) | you want the click-by-click path on a PC that never built anything |
 | [QUICKSTART.md](QUICKSTART.md) | you want the one-page path from a bare PC to a running model |
 | [ENGINE.md](ENGINE.md) | you need the engine's options, memory rules or KV format |
 | [REGISTRY.md](REGISTRY.md) | you need the GGUF arch strings, family names or unit files |

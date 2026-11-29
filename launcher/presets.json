@@ -2,11 +2,11 @@
     {
         "family":  "qwen36",
         "name":  "Qwen3.6 131k",
-        "note":  "Qwen3.6 and its distills: q4_0 fused, whole-context KV, rotated heads, standard sampling",
+        "note":  "Qwen3.6 and its distills: q4_0 fused, growable KV, rotated heads, standard sampling",
         "fields":  {
                        "ctx":  131072,
                        "kv":  "q4_0",
-                       "kv_whole":  true,
+                       "kv_whole":  false,
                        "kv_rotate":  true,
                        "temp":  0.6,
                        "top_p":  0.95,
@@ -33,7 +33,8 @@
         "fields":  {
                        "ctx":  131072,
                        "kv":  "q4_0",
-                       "kv_rotate":  false,
+                       "kv_whole":  false,
+                       "kv_rotate":  true,
                        "temp":  0.6,
                        "top_p":  0.95,
                        "top_k":  20,
@@ -58,7 +59,8 @@
         "fields":  {
                        "ctx":  131072,
                        "kv":  "q4_0",
-                       "kv_rotate":  false,
+                       "kv_whole":  false,
+                       "kv_rotate":  true,
                        "temp":  0.6,
                        "top_p":  0.95,
                        "top_k":  20,

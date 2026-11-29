@@ -12,6 +12,52 @@ function Get-PresetFile {
 }
 
 
+# A preset the user saves lives beside the catalog, not in the shipped file.
+function Get-UserPresetFile {
+    $home2 = Split-Path -Parent $UserCatalog
+    if (-not $home2) { return "" }
+    return (Join-Path $home2 "presets.json")
+}
+
+# The tuning a launcher carries now, in the same shape presets.json uses.
+function Get-PresetFieldsFromModel($m) {
+    $f = [ordered]@{}
+    foreach ($k in @("ctx", "kv", "kv_whole", "kv_rotate", "temp", "top_p", "top_k", "min_p",
+                     "presence", "preserve_thinking", "batch", "window", "tail_skip", "swaps",
+                     "threads", "ram_experts", "vram_reserve", "phase_prefill", "phase_decode", "extra")) {
+        $v = Get-RowField $m $k
+        if ($null -eq $v) { $v = "" }
+        $f[$k] = $v
+    }
+    return $f
+}
+
+# Save a preset under the launcher's family. The same name is replaced.
+function Save-UserPreset([string]$family, [string]$name, $fields) {
+    $file = Get-UserPresetFile
+    if (-not $file -or [string]::IsNullOrWhiteSpace($name)) { return $false }
+    $all = @(Read-JsonArray $file)
+    $out = @()
+    $done = $false
+    foreach ($p in $all) {
+        if ("$($p.family)" -eq $family -and "$($p.name)" -eq $name) {
+            $out += [ordered]@{ family = $family; name = $name; note = "saved from a launcher"; fields = $fields }
+            $done = $true
+        } else { $out += $p }
+    }
+    if (-not $done) {
+        $out += [ordered]@{ family = $family; name = $name; note = "saved from a launcher"; fields = $fields }
+    }
+    try {
+        Write-TextFileAtomic $file (ConvertTo-Json -InputObject @($out) -Depth 8)
+        return $true
+    } catch {
+        Toast ("the preset was not saved: " + $_.Exception.Message)
+        return $false
+    }
+}
+
+
 function Get-PresetList([string]$family) {
     $file = Get-PresetFile
     if (-not $file) { return @() }
@@ -21,7 +67,19 @@ function Get-PresetList([string]$family) {
     # table to qwen36, so it reads the qwen36 template.
     $fam = Get-ArchFamily "$family"
     if (-not $fam) { $fam = "$family" }
-    return @($all | Where-Object { "$($_.family)" -eq $fam })
+    $user = @()
+    $uf = Get-UserPresetFile
+    if ($uf) { $user = @(Read-JsonArray $uf) }
+    $mine = @($user | Where-Object { "$($_.family)" -eq $fam })
+    $out = @()
+    foreach ($p in @($all | Where-Object { "$($_.family)" -eq $fam })) {
+        $u = @($mine | Where-Object { "$($_.name)" -eq "$($p.name)" })
+        if ($u.Count -gt 0) { $out += $u[0] } else { $out += $p }
+    }
+    foreach ($u in $mine) {
+        if (@($out | Where-Object { "$($_.name)" -eq "$($u.name)" }).Count -eq 0) { $out += $u }
+    }
+    return @($out)
 }
 
 

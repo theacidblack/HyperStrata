@@ -7,6 +7,36 @@ if ($null -eq $script:EdFocus) { $script:EdFocus = "fields" }
 if ($null -eq $script:FlagEdit) { $script:FlagEdit = $null }
 if ($null -eq $script:PresetBack) { $script:PresetBack = "editor" }
 if ($null -eq $script:CtxIndex) { $script:CtxIndex = -1 }
+if ($null -eq $script:EditorSavedAt) { $script:EditorSavedAt = "" }
+# Rendered editor lines are cached per model, width, focus and change count. Only
+# the selected row is rebuilt each frame, so moving the cursor is cheap.
+if ($null -eq $script:EditorRev) { $script:EditorRev = 0 }
+$script:EdCacheFor = $null
+$script:EdCacheKey = ""
+$script:EdCacheLeft = @{}
+$script:EdCacheRight = @{}
+$script:EdRowsFor = $null
+$script:EdRowsRev = -1
+$script:EdRowsF = @()
+$script:EdRowsR = @()
+$script:EdRowsPick = @()
+$script:EdRowsDisp = @()
+
+# Every editor change writes the catalog at once. One helper reports the result,
+# so a failed write is never silent and a good write says when it happened.
+# Ctrl+S and Escape also call it, so a change made with the keyboard alone is
+# on disk before the screen leaves.
+function Save-EditorChange {
+    try {
+        Save-Catalog $script:Cat
+    } catch {
+        Toast ("not saved: " + $_.Exception.Message)
+        return $false
+    }
+    $script:EditorSavedAt = (Get-Date).ToString("HH:mm:ss")
+    $script:EditorRev++
+    return $true
+}
 
 $script:Fields = @(
     @{ k = "gguf";         g = "MODEL";    label = "GGUF file" },
@@ -124,7 +154,7 @@ function Adjust-Field($m, [string]$key, [int]$d) {
         }
         if ($row) { Set-FlagRowValue $m $row $next }
         else { Set-RowField $m $key (-not $on) }
-        Save-Catalog $script:Cat
+        [void](Save-EditorChange)
         return $true
     }
     $steps = @{
@@ -165,7 +195,7 @@ function Adjust-Field($m, [string]$key, [int]$d) {
     } else {
         if ($isInt) { $m.$key = [int]$n } else { $m.$key = $f }
     }
-    Save-Catalog $script:Cat
+    [void](Save-EditorChange)
     return $true
 }
 
@@ -303,9 +333,19 @@ function Screen-Editor($lay) {
     Sync-EditorFieldIndex $m
     if (-not $script:EdFocus) { $script:EdFocus = "fields" }
 
-    $fRows = @(Get-EditorFieldRows $m)
-    $rRows = @(Get-FlagRows $m)
-    $pick = @(Get-FlagPickRows $m)
+    # The row lists depend on the model and its change count, not on the cursor.
+    # Building them every frame was the rest of the editor's cost.
+    if (-not [object]::ReferenceEquals($script:EdRowsFor, $m) -or $script:EdRowsRev -ne $script:EditorRev) {
+        $script:EdRowsFor = $m
+        $script:EdRowsRev = $script:EditorRev
+        $script:EdRowsF = @(Get-EditorFieldRows $m)
+        $script:EdRowsR = @(Get-FlagRows $m)
+        $script:EdRowsPick = @($script:EdRowsR | Where-Object { $_.T -eq "r" } | ForEach-Object { $_.Row })
+        $script:EdRowsDisp = @(Get-EditorDisplayRows $script:EdRowsF)
+    }
+    $fRows = $script:EdRowsF
+    $rRows = $script:EdRowsR
+    $pick = $script:EdRowsPick
     if ($script:FlagSel -lt 0) { $script:FlagSel = 0 }
     if ($script:FlagSel -ge $pick.Count) { $script:FlagSel = [Math]::Max(0, $pick.Count - 1) }
 
@@ -315,6 +355,14 @@ function Screen-Editor($lay) {
     if (-not $split -and $pick.Count -eq 0) { $script:EdFocus = "fields" }
     $focusRef = ($script:EdFocus -eq "ref")
     $fieldsFocus = -not $focusRef
+
+    $cacheKey = "$($script:EditorRev)|$($lay.Inner)|$split|$fieldsFocus"
+    if (-not [object]::ReferenceEquals($script:EdCacheFor, $m) -or "$($script:EdCacheKey)" -ne $cacheKey) {
+        $script:EdCacheFor = $m
+        $script:EdCacheKey = $cacheKey
+        $script:EdCacheLeft = @{}
+        $script:EdCacheRight = @{}
+    }
 
     $selR = Get-PaneSelRow $rRows "r" $script:FlagSel
 
@@ -326,6 +374,7 @@ function Screen-Editor($lay) {
     $presetName = "none, T applies one"
     if ($m.preset) { $presetName = "$($m.preset)" }
     $sub = (Mute "preset ") + (C $script:Accent $presetName) + (Mute "   file ") + (C $st.Col $st.Text)
+    if ($script:EditorSavedAt) { $sub += (Mute "   saved ") + (C $script:Ok $script:EditorSavedAt) }
     [void]$body.Add((Pad $sub))
     # The draft block decides decode speed, so its state is on the page, not
     # only in the fields pane.
@@ -348,7 +397,7 @@ function Screen-Editor($lay) {
         $rtitle = (Mute "  ENGINE FLAGS")
         if ($focusRef) { $rtitle = (CB $script:Accent "  ENGINE FLAGS") }
 
-        $disp = @(Get-EditorDisplayRows $fRows)
+        $disp = $script:EdRowsDisp
         $selFd = 0
         for ($i = 0; $i -lt $disp.Count; $i++) {
             if ($disp[$i].T -eq "f" -and $disp[$i].I -eq $script:Field) { $selFd = $i; break }
@@ -370,13 +419,29 @@ function Screen-Editor($lay) {
             $row = $disp[$r]
             if ($row.T -eq "b") { $leftLines += ""; continue }
             if ($row.T -eq "g") { $leftLines += (Fit (Section $row.Text) $leftW); continue }
-            $leftLines += (Get-EditorFieldLine $m $row $leftW $labelW ($row.I -eq $script:Field) $fieldsFocus)
+            $isSel = ($row.I -eq $script:Field)
+            $ck = "f$($row.I)"
+            if (-not $isSel -and $script:EdCacheLeft.ContainsKey($ck)) {
+                $leftLines += $script:EdCacheLeft[$ck]
+            } else {
+                $line = (Get-EditorFieldLine $m $row $leftW $labelW $isSel $fieldsFocus)
+                if (-not $isSel) { $script:EdCacheLeft[$ck] = $line }
+                $leftLines += $line
+            }
         }
         $rightLines = @()
         for ($r = $rstart; $r -lt $rRows.Count -and $rightLines.Count -lt $paneH; $r++) {
             $row = $rRows[$r]
             if ($row.T -eq "g") { $rightLines += (Fit (Section $row.Text) $rightW); continue }
-            $rightLines += (Get-EditorFlagLine $m $row.Row $rightW ($row.P -eq $script:FlagSel) $focusRef)
+            $isSel = ($row.P -eq $script:FlagSel)
+            $ck = "r$($row.P)"
+            if (-not $isSel -and $script:EdCacheRight.ContainsKey($ck)) {
+                $rightLines += $script:EdCacheRight[$ck]
+            } else {
+                $line = (Get-EditorFlagLine $m $row.Row $rightW $isSel $focusRef)
+                if (-not $isSel) { $script:EdCacheRight[$ck] = $line }
+                $rightLines += $line
+            }
         }
         for ($i = 0; $i -lt $paneH; $i++) {
             $l = ""
@@ -399,11 +464,19 @@ function Screen-Editor($lay) {
         for ($r = $rstart; $r -lt $rRows.Count -and $drawn -lt $paneH; $r++) {
             $row = $rRows[$r]
             if ($row.T -eq "g") { [void]$body.Add((Fit (Section $row.Text) $lay.Inner)); $drawn++; continue }
-            [void]$body.Add((Get-EditorFlagLine $m $row.Row $lay.Inner ($row.P -eq $script:FlagSel) $true))
+            $isSel = ($row.P -eq $script:FlagSel)
+            $ck = "r$($row.P)"
+            if (-not $isSel -and $script:EdCacheRight.ContainsKey($ck)) {
+                [void]$body.Add($script:EdCacheRight[$ck])
+            } else {
+                $line = (Get-EditorFlagLine $m $row.Row $lay.Inner $isSel $true)
+                if (-not $isSel) { $script:EdCacheRight[$ck] = $line }
+                [void]$body.Add($line)
+            }
             $drawn++
         }
     } else {
-        $disp = @(Get-EditorDisplayRows $fRows)
+        $disp = $script:EdRowsDisp
         $selFd = 0
         for ($i = 0; $i -lt $disp.Count; $i++) {
             if ($disp[$i].T -eq "f" -and $disp[$i].I -eq $script:Field) { $selFd = $i; break }
@@ -417,7 +490,15 @@ function Screen-Editor($lay) {
             $row = $disp[$r]
             if ($row.T -eq "b") { [void]$body.Add(""); continue }
             if ($row.T -eq "g") { [void]$body.Add((Section $row.Text)); continue }
-            [void]$body.Add((Get-EditorFieldLine $m $row $lay.Inner $labelW ($row.I -eq $script:Field) $true))
+            $isSel = ($row.I -eq $script:Field)
+            $ck = "f$($row.I)"
+            if (-not $isSel -and $script:EdCacheLeft.ContainsKey($ck)) {
+                [void]$body.Add($script:EdCacheLeft[$ck])
+            } else {
+                $line = (Get-EditorFieldLine $m $row $lay.Inner $labelW $isSel $true)
+                if (-not $isSel) { $script:EdCacheLeft[$ck] = $line }
+                [void]$body.Add($line)
+            }
         }
     }
 
@@ -463,7 +544,7 @@ function Edit-CurrentField {
     if ($key -eq "vision") {
         $r = Set-ModelVision $m (-not $m.vision)
         if (-not $r.Ok) { Toast $r.Why; return }
-        Save-Catalog $script:Cat; Reload-Catalog; return
+        [void](Save-EditorChange); Reload-Catalog; return
     }
     if ($key -eq "kv") {
         # The registry owns the lane list, so both panes offer the same values
@@ -478,7 +559,7 @@ function Edit-CurrentField {
             if ($list[$i] -eq $cur) { $next = $list[($i + 1) % $list.Count]; break }
         }
         if ($kvRow) { Set-FlagRowValue $m $kvRow $next } else { $m.kv = $next }
-        Save-Catalog $script:Cat
+        [void](Save-EditorChange)
         Reload-Catalog
         $why = ": the standard, smallest KV"
         if ($next -eq "q8_0") { $why = ": about twice the q4_0 VRAM, slightly different answers" }
@@ -502,7 +583,7 @@ function Edit-CurrentField {
             }
             $mm = Find-Mmproj $picked
             if ($mm) { $m.mmproj = $mm }
-            Save-Catalog $script:Cat
+            [void](Save-EditorChange)
             Reload-Catalog
             Toast ("model file: " + (Split-Path -Leaf $picked))
             return
@@ -514,7 +595,7 @@ function Edit-CurrentField {
         $picked = Select-FileDialog "$($m.gguf)" "mmproj (*.gguf)|*mmproj*.gguf|GGUF (*.gguf)|*.gguf" "Choose the picture encoder file"
         if ($picked) {
             $m.mmproj = $picked
-            Save-Catalog $script:Cat
+            [void](Save-EditorChange)
             Reload-Catalog
             Toast ("mmproj: " + (Split-Path -Leaf $picked))
             return
@@ -559,7 +640,7 @@ function Invoke-FlagAction($m, $row) {
         $next = "on"
         if ((Get-FlagValue $m $row) -eq "on") { $next = "off" }
         Set-FlagRowValue $m $row $next
-        Save-Catalog $script:Cat
+        [void](Save-EditorChange)
         Reload-Catalog
         Toast ($row.Name + " " + $next)
         return
@@ -570,7 +651,7 @@ function Invoke-FlagAction($m, $row) {
         if ($at -lt 0) { $at = 0 }
         $next = $list[($at + 1) % $list.Count]
         Set-FlagRowValue $m $row $next
-        Save-Catalog $script:Cat
+        [void](Save-EditorChange)
         Reload-Catalog
         Toast ($row.Name + " " + $next)
         return
@@ -591,12 +672,12 @@ function Handle-FlagEditKey($k) {
     if (-not $in) { return }
     $kn = $k.Key.ToString()
     if ($kn -eq "Escape") { $script:FlagEdit = $null; return }
-    if ($kn -eq "Enter") {
+    if ($kn -eq "Enter" -or ($kn -eq "S" -and (($k.Modifiers -band [ConsoleModifiers]::Control) -ne 0))) {
         $script:FlagEdit = $null
         $m = Get-EditorModel
         if ($m) {
             Set-FlagRowValue $m $in.Row "$($in.Value)"
-            Save-Catalog $script:Cat
+            [void](Save-EditorChange)
             Reload-Catalog
             $nv = Get-FlagValue $m $in.Row
             if ($nv -eq "-") { Toast ($in.Row.Name + " uses the engine default") }
@@ -655,11 +736,17 @@ function Handle-EditorKey($k) {
     $m = Get-EditorModel
     if (-not $m) { $script:Mode = "tab"; $script:Tab = "Models"; return }
     if (-not $script:EdFocus) { $script:EdFocus = "fields" }
+    # Ctrl+S writes the launcher now, so a change is on disk even when the
+    # screen stays open. Escape writes too and leaves.
+    if ($kn -eq "S" -and (($k.Modifiers -band [ConsoleModifiers]::Control) -ne 0)) {
+        if (Save-EditorChange) { Toast ("saved " + $m.title) }
+        return
+    }
     $layout = Get-Layout
     $split = ($layout.Inner -ge 110)
 
     if ($kn -eq "Escape" -or $kn -eq "Backspace") {
-        Save-Catalog $script:Cat
+        [void](Save-EditorChange)
         Reload-Catalog
         $script:Mode = "tab"
         $script:Tab = "Models"
@@ -697,11 +784,11 @@ function Handle-EditorKey($k) {
         if ($pick.Count -gt 0) {
             $row = $pick[$script:FlagSel]
             if ($kc -eq "-" -or $kc -eq "_" -or $kc -eq "H") {
-                if (Step-FlagRow $m $row -1) { Save-Catalog $script:Cat; Reload-Catalog } else { Toast "this row has no step" }
+                if (Step-FlagRow $m $row -1) { [void](Save-EditorChange); Reload-Catalog } else { Toast "this row has no step" }
                 return
             }
             if ($kc -eq "+" -or $kc -eq "=" -or $kc -eq "L") {
-                if (Step-FlagRow $m $row 1) { Save-Catalog $script:Cat; Reload-Catalog } else { Toast "this row has no step" }
+                if (Step-FlagRow $m $row 1) { [void](Save-EditorChange); Reload-Catalog } else { Toast "this row has no step" }
                 return
             }
             if ($kn -eq "Enter" -or $kn -eq "Spacebar") { Invoke-FlagAction $m $row; return }
@@ -709,17 +796,17 @@ function Handle-EditorKey($k) {
                 if ($row.Env -or $row.Test -or $row.Src) { Toast "this row is read only"; return }
                 if ("$($row.Kind)" -eq "switch") {
                     Set-FlagRowValue $m $row "off"
-                    Save-Catalog $script:Cat
+                    [void](Save-EditorChange)
                     Reload-Catalog
                     Toast ($row.Name + " off")
                 } elseif ($row.Field) {
                     Set-FlagRowValue $m $row ""
-                    Save-Catalog $script:Cat
+                    [void](Save-EditorChange)
                     Reload-Catalog
                     Toast ($row.Name + " uses the engine default")
                 } else {
                     Set-ModelArgValue $m "$($row.Name)" ""
-                    Save-Catalog $script:Cat
+                    [void](Save-EditorChange)
                     Reload-Catalog
                     Toast ($row.Name + " uses the engine default")
                 }
@@ -737,30 +824,26 @@ function Handle-EditorKey($k) {
         if (-not $vav.Ok) { Toast $vav.Why; return }
         $r = Set-ModelVision $m (-not $m.vision)
         if (-not $r.Ok) { Toast $r.Why; return }
-        Save-Catalog $script:Cat; Reload-Catalog; return
+        [void](Save-EditorChange); Reload-Catalog; return
     }
-    # R is the run key here, so the arch template reset sits on G.
+    # G resets the launcher to the standard tuning for its family: the shipped
+    # preset when there is one, else the arch template. It replaces every tuning
+    # value; the model file, the port and the pictures stay.
     if ($kc -eq "G") {
-        if (-not (Get-Command Reset-ModelToArchTemplate -ErrorAction SilentlyContinue)) {
-            Toast "resetting to the arch template is not available in this lab build"
-            return
-        }
+        $dp = $null
+        if (Get-Command Get-DefaultPreset -ErrorAction SilentlyContinue) { $dp = Get-DefaultPreset "$($m.family)" }
+        if (-not $dp) { Toast ("no standard preset for " + $m.family); return }
         $title = "$($m.title)"
+        $pm = $m
+        $pp = $dp
         $act = {
-            $mm = Get-EditorModel
-            if (-not $mm) { return }
-            if ([string]::IsNullOrWhiteSpace("$($mm.arch)")) {
-                Toast "no architecture is set for this launcher, so there is no template to reset to"
-                return
-            }
-            if (Reset-ModelToArchTemplate $mm) {
+            Apply-Preset $pm $pp
+            if (Save-EditorChange) {
                 Reload-Catalog
-                Toast "reset to the arch template"
-            } else {
-                Toast "the arch template could not be applied; the flags are unchanged"
+                Toast ("reset to the standard " + $pp.name + " settings")
             }
-        }
-        $script:Confirm = @{ Text = ("reset " + $title + " to its arch template? every flag goes back to the default. Y to reset, N to keep"); Yes = $act }
+        }.GetNewClosure()
+        $script:Confirm = @{ Text = ("reset " + $title + " to the standard " + $pp.name + " settings? Y to reset, N to keep"); Yes = $act }
         return
     }
     if ($kc -eq "R") {
@@ -911,10 +994,205 @@ function Screen-Preset($lay) {
     return @{ Body = @($body); Hint = $hint; Title = "Presets" }
 }
 
+# ---- preset editor: change a preset itself, not a launcher -----------------
+# E on a preset opens this screen. Values are the preset's own fields; a blank
+# value means "keep the arch or launcher value". Ctrl+S writes the preset to the
+# user file beside the catalog, so a shipped preset can be overridden by name.
+$script:PEditFields = @(
+    @{ k = "ctx";               label = "context";           kind = "int" }
+    @{ k = "kv";                label = "KV cache";          kind = "kv" }
+    @{ k = "kv_whole";          label = "KV whole";          kind = "switch" }
+    @{ k = "kv_rotate";         label = "KV rotate";         kind = "switch" }
+    @{ k = "batch";             label = "prefill batch";     kind = "int" }
+    @{ k = "window";            label = "window";            kind = "int" }
+    @{ k = "tail_skip";         label = "tail skip";         kind = "int" }
+    @{ k = "swaps";             label = "expert swaps";      kind = "int" }
+    @{ k = "vram_reserve";      label = "VRAM reserve MiB";  kind = "int" }
+    @{ k = "temp";              label = "temperature";       kind = "float" }
+    @{ k = "top_p";             label = "top p";             kind = "float" }
+    @{ k = "top_k";             label = "top k";             kind = "int" }
+    @{ k = "min_p";             label = "min p";             kind = "float" }
+    @{ k = "presence";          label = "presence";          kind = "float" }
+    @{ k = "preserve_thinking"; label = "preserve thinking"; kind = "switch" }
+)
+
+function Get-PEditField([string]$k) {
+    foreach ($f in $script:PEditFields) { if ("$($f.k)" -eq $k) { return $f } }
+    return $null
+}
+
+function Get-PEditShown {
+    $pe = $script:PEdit
+    if (-not $pe) { return @() }
+    $row = Get-ArchRow "$($pe.Family)"
+    $canThink = $false
+    if ($row) { $canThink = [bool]$row.PreserveThinking }
+    return @($script:PEditFields | Where-Object { $_.k -ne "preserve_thinking" -or $canThink })
+}
+
+function Get-PEditValue($f) {
+    $v = "$($script:PEdit.Vals[$($f.k)])"
+    if ($f.kind -eq "switch") { if (Test-RowOn $v) { return "on" } return "off" }
+    if ([string]::IsNullOrWhiteSpace($v)) { return "-" }
+    return $v
+}
+
+function Set-PEditValue([string]$k, [string]$v) {
+    $script:PEdit.Vals[$k] = $v
+    $script:PEditDirty = $true
+}
+
+function Step-PEdit([string]$k, [int]$d) {
+    $f = Get-PEditField $k
+    if (-not $f) { return }
+    $cur = "$($script:PEdit.Vals[$k])"
+    if ($f.kind -eq "switch") {
+        $next = "on"
+        if (Test-RowOn $cur) { $next = "off" }
+        Set-PEditValue $k $next
+        return
+    }
+    if ($f.kind -eq "kv") {
+        $row = Get-ArchRow "$($script:PEdit.Family)"
+        $list = @("q4_0", "q8_0", "fp16")
+        if ($row) { $list = @($row.KvFormats) }
+        if ($list.Count -eq 0) { return }
+        $at = [Array]::IndexOf($list, $cur)
+        if ($at -lt 0) { $at = 0 } else { $at = ($at + $d + $list.Count) % $list.Count }
+        Set-PEditValue $k $list[$at]
+        return
+    }
+    if ($f.kind -eq "int") {
+        $n = 0
+        [void][int]::TryParse($cur, [ref]$n)
+        $step = 1
+        if ($k -eq "ctx") { $step = 4096 }
+        elseif ($k -eq "batch") { $step = 128 }
+        elseif ($k -eq "vram_reserve") { $step = 64 }
+        $n += $step * $d
+        if ($n -lt 0) { $n = 0 }
+        if ($k -eq "ctx" -and $n -lt 1024) { $n = 1024 }
+        Set-PEditValue $k "$n"
+        return
+    }
+    $x = 0.0
+    [void][double]::TryParse($cur, [ref]$x)
+    $x = [Math]::Round($x + (0.05 * $d), 2)
+    if ($x -lt 0) { $x = 0 }
+    if ($k -eq "top_p" -and $x -gt 1) { $x = 1 }
+    Set-PEditValue $k "$x"
+}
+
+function Open-PresetEditor($m, $p) {
+    if (-not $m -or -not $p) { return }
+    $vals = [ordered]@{}
+    foreach ($f in $script:PEditFields) {
+        $v = Get-RowField $p.fields $f.k
+        if ($null -eq $v) { $v = "" }
+        $vals[$f.k] = "$v"
+    }
+    $script:PEdit = @{ Family = "$($m.family)"; Name = "$($p.name)"; Vals = $vals }
+    $script:PEditSel = 0
+    $script:PEditDirty = $false
+    $script:Mode = "presetedit"
+}
+
+function Save-PEdit {
+    $pe = $script:PEdit
+    if (-not $pe) { return $false }
+    $fields = [ordered]@{}
+    foreach ($f in $script:PEditFields) { $fields[$f.k] = $pe.Vals[$f.k] }
+    if (-not (Save-UserPreset $pe.Family $pe.Name $fields)) { return $false }
+    $script:PEditDirty = $false
+    $script:EditorSavedAt = (Get-Date).ToString("HH:mm:ss")
+    Toast ("saved preset " + $pe.Name)
+    return $true
+}
+
+# Put the preset's values back to the shipped standard for its family: the same
+# name when the shipped file has one, else the family's shipped preset. A
+# user-saved preset is reset, not deleted; Ctrl+S is still needed to keep it.
+function Reset-PEdit {
+    $pe = $script:PEdit
+    if (-not $pe) { return }
+    $all = @(Read-JsonArray (Get-PresetFile))
+    $mine = @($all | Where-Object { "$($_.family)" -eq "$($pe.Family)" -and "$($_.name)" -eq "$($pe.Name)" })
+    if ($mine.Count -eq 0) { $mine = @($all | Where-Object { "$($_.family)" -eq "$($pe.Family)" }) }
+    if ($mine.Count -eq 0) { Toast "no standard preset is defined for this family"; return }
+    $src = $mine[0]
+    foreach ($f in $script:PEditFields) {
+        $v = Get-RowField $src.fields $f.k
+        if ($null -eq $v) { $v = "" }
+        $pe.Vals[$f.k] = "$v"
+    }
+    $script:PEditDirty = $true
+    Toast ("reset to the standard " + $src.name + "; ctrl+s saves")
+}
+
+function Screen-PresetEdit($lay) {
+    $pe = $script:PEdit
+    if (-not $pe) { $script:Mode = "preset"; return (Screen-Preset $lay) }
+    $shown = @(Get-PEditShown)
+    if ($script:PEditSel -ge $shown.Count) { $script:PEditSel = [Math]::Max(0, $shown.Count - 1) }
+    if ($script:PEditSel -lt 0) { $script:PEditSel = 0 }
+    $body = New-Object System.Collections.ArrayList
+    $head = (C $script:Text "preset ") + (C $script:Accent "$($pe.Name)") + (Mute ("   " + "$($pe.Family)"))
+    [void]$body.Add((Pad $head))
+    [void]$body.Add((Pad (Mute "blank keeps the arch or launcher value; ctrl+s writes it")))
+    $room = [Math]::Max(3, $lay.Body - 4)
+    $start = Win-Start-Mid $script:PEditSel $room $shown.Count
+    $labelW = 22
+    for ($i = $start; $i -lt $shown.Count -and $body.Count -lt ($lay.Body - 1); $i++) {
+        $f = $shown[$i]
+        $val = Get-PEditValue $f
+        $sel = ($i -eq $script:PEditSel)
+        if ($sel) {
+            $plain = "  > " + (PadT $f.label $labelW) + "  " + $val
+            [void]$body.Add((Row-Sel $plain $lay.Inner))
+        } else {
+            [void]$body.Add("    " + (PadT $f.label $labelW) + "  " + (C $script:Text $val))
+        }
+    }
+    while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
+    if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
+    return @{ Body = @($body); Hint = (Get-ScreenHints "PresetEdit" $lay.Inner); Title = "Edit preset" }
+}
+
+function Handle-PresetEditKey($k) {
+    $kc = Get-KeyChar $k
+    $kn = $k.Key.ToString()
+    $pe = $script:PEdit
+    if (-not $pe) { $script:Mode = "preset"; return }
+    if ($kn -eq "S" -and (($k.Modifiers -band [ConsoleModifiers]::Control) -ne 0)) { [void](Save-PEdit); return }
+    if ($kn -eq "Escape" -or $kn -eq "Backspace") { $script:Mode = "preset"; return }
+    $shown = @(Get-PEditShown)
+    if ($shown.Count -eq 0) { return }
+    if ($script:PEditSel -ge $shown.Count) { $script:PEditSel = $shown.Count - 1 }
+    if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:PEditSel -gt 0) { $script:PEditSel-- }; return }
+    if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($script:PEditSel -lt $shown.Count - 1) { $script:PEditSel++ }; return }
+    if ($kn -eq "Home") { $script:PEditSel = 0; return }
+    if ($kn -eq "End") { $script:PEditSel = $shown.Count - 1; return }
+    if ($kc -eq "G") {
+        $name = "$($pe.Name)"
+        $act = { Reset-PEdit }.GetNewClosure()
+        $script:Confirm = @{ Text = ("reset preset " + $name + " to the standard values for its family? Y to reset, N to keep"); Yes = $act }
+        return
+    }
+    $f = $shown[$script:PEditSel]
+    if ($kc -eq "-" -or $kc -eq "H") { Step-PEdit "$($f.k)" -1; return }
+    if ($kc -eq "+" -or $kc -eq "=" -or $kc -eq "L") { Step-PEdit "$($f.k)" 1; return }
+    if ($kn -eq "Enter" -or $kn -eq "Spacebar") {
+        if ($f.kind -eq "switch" -or $f.kind -eq "kv") { Step-PEdit "$($f.k)" 1; return }
+        $cur = "$($pe.Vals[$($f.k)])"
+        $script:Edit = @{ Prompt = "$($f.label)"; Value = $cur; Kind = "preset-field"; Key = "$($f.k)"; Fresh = $false }
+        return
+    }
+}
+
 function Apply-PresetAndSave($m, $p) {
     if (-not $m -or -not $p) { return }
     Apply-Preset $m $p
-    Save-Catalog $script:Cat
+    if (-not (Save-EditorChange)) { return }
     Reload-Catalog
     $script:Mode = $script:PresetBack
     Toast ("preset " + $p.name + " applied to " + $m.title)
@@ -929,6 +1207,12 @@ function Handle-PresetKey($k) {
     $m = $all[$script:EditIndex]
     $list = @(Get-PresetList "$($m.family)")
     if ($kn -eq "Escape" -or $kn -eq "Backspace") { $script:Mode = $script:PresetBack; return }
+    # N saves the launcher's current tuning as a named preset for its family.
+    # It is stored beside the catalog, so the shipped file is never touched.
+    if ($kc -eq "N") {
+        $script:Edit = @{ Prompt = "new preset name"; Value = ""; Kind = "preset-save"; Key = ""; Fresh = $false }
+        return
+    }
     if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:PresetSel -gt 0) { $script:PresetSel-- }; return }
     if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($script:PresetSel -lt $list.Count - 1) { $script:PresetSel++ }; return }
     $page = [int]((Get-PresetLayout $script:Lay $list.Count).Room)
@@ -937,6 +1221,12 @@ function Handle-PresetKey($k) {
     if ($kn -eq "Home") { $script:PresetSel = 0; return }
     if ($kn -eq "End") { $script:PresetSel = [Math]::Max(0, $list.Count - 1); return }
     if ($kn -eq "Delete") { Toast "this screen has nothing to remove"; return }
+    if ($kc -eq "E" -and $list.Count -gt 0) {
+        if ($script:PresetSel -ge $list.Count) { $script:PresetSel = $list.Count - 1 }
+        if ($script:PresetSel -lt 0) { $script:PresetSel = 0 }
+        Open-PresetEditor $m $list[$script:PresetSel]
+        return
+    }
     if (($kn -eq "Enter" -or $kn -eq "Spacebar") -and $list.Count -gt 0) {
         $p = $list[$script:PresetSel]
         # A preset replaces the whole tuning, so ask first. N keeps it; only Y

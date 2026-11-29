@@ -783,6 +783,66 @@ if ($PerfTest) {
         if ($ms -gt $worstMs) { $worstMs = $ms; $worstTab = $t }
         if ($ms -ge 33) { $bad += ("page " + $t + " at " + [Math]::Round($ms, 1) + " ms, at or above 33 ms") }
     }
+    # The editor and the preset picker are modal, so no tab reaches them. They
+    # are where a user spends the most time, so they are timed the same way: a
+    # laggy edit screen is a laggy lab even when every tab is fast.
+    if ($env:LAB_PROFILE_EDITOR -eq "1" -and @($script:Cat.models).Count -gt 0) {
+        $mm = @($script:Cat.models)[0]
+        $probe = [ordered]@{
+            "field rows" = { [void](Get-EditorFieldRows $mm) }
+            "flag rows"  = { [void](Get-FlagRows $mm) }
+            "display"    = { $fr = @(Get-EditorFieldRows $mm); [void](Get-EditorDisplayRows $fr) }
+            "caps"       = { [void](Get-ModelCaps $mm) }
+            "state"      = { [void](Get-ModelState $mm (Get-ReadyMap)) }
+        }
+        foreach ($k in $probe.Keys) {
+            $sw2 = [Diagnostics.Stopwatch]::StartNew()
+            for ($i = 0; $i -lt 10; $i++) { & $probe[$k] }
+            $sw2.Stop()
+            Write-Host ("  probe {0,-12} {1,7:N1} ms" -f $k, ($sw2.Elapsed.TotalMilliseconds / 10))
+        }
+        $rows2 = @(Get-FlagPickRows $mm)
+        $sw2 = [Diagnostics.Stopwatch]::StartNew()
+        for ($i = 0; $i -lt 10; $i++) { foreach ($r in $rows2) { [void](Get-FlagAvailability $mm $r) } }
+        $sw2.Stop()
+        Write-Host ("  probe avail     {0,7:N1} ms" -f ($sw2.Elapsed.TotalMilliseconds / 10))
+        $sw2 = [Diagnostics.Stopwatch]::StartNew()
+        for ($i = 0; $i -lt 10; $i++) { foreach ($r in $rows2) { [void](Get-FlagValue $mm $r) } }
+        $sw2.Stop()
+        Write-Host ("  probe value     {0,7:N1} ms" -f ($sw2.Elapsed.TotalMilliseconds / 10))
+        $sw2 = [Diagnostics.Stopwatch]::StartNew()
+        for ($i = 0; $i -lt 10; $i++) { foreach ($r in $rows2) { [void](Test-FlagArch $r $mm) } }
+        $sw2.Stop()
+        Write-Host ("  probe arch      {0,7:N1} ms" -f ($sw2.Elapsed.TotalMilliseconds / 10))
+    }
+    if (@($script:Cat.models).Count -gt 0) {
+        $script:Mode = "editor"
+        $script:EditIndex = 0
+        $script:Field = 0
+        $script:EdFocus = "fields"
+        $script:FlagSel = 0
+        [void](Get-Screen $lay)
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        for ($i = 0; $i -lt $n; $i++) { [void](Get-Screen $lay) }
+        $sw.Stop()
+        $ms = $sw.Elapsed.TotalMilliseconds / $n
+        $rows += [pscustomobject]@{ Tab = "Editor"; Ms = $ms }
+        if ($ms -gt $worstMs) { $worstMs = $ms; $worstTab = "Editor" }
+        if ($ms -ge 33) { $bad += ("page Editor at " + [Math]::Round($ms, 1) + " ms, at or above 33 ms") }
+
+        $script:Mode = "preset"
+        $script:PresetSel = 0
+        $script:PresetBack = "editor"
+        [void](Get-Screen $lay)
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        for ($i = 0; $i -lt $n; $i++) { [void](Get-Screen $lay) }
+        $sw.Stop()
+        $ms = $sw.Elapsed.TotalMilliseconds / $n
+        $rows += [pscustomobject]@{ Tab = "Presets"; Ms = $ms }
+        if ($ms -gt $worstMs) { $worstMs = $ms; $worstTab = "Presets" }
+        if ($ms -ge 33) { $bad += ("page Presets at " + [Math]::Round($ms, 1) + " ms, at or above 33 ms") }
+    }
+    $script:Mode = "tab"
     foreach ($r in $rows) { Write-Host ("{0,-14} {1,7:N1} ms/frame" -f $r.Tab, $r.Ms) }
     Write-Host ("worst page:    {0} {1:N1} ms" -f $worstTab, $worstMs)
     # One key dispatch: the cheapest thing a user presses must also be cheap.

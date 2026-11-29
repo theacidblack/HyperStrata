@@ -2,7 +2,7 @@
 
 
 function Get-Specs {
-    $gpu = $null; $cc = $null; $vendor = "none"
+    $gpu = $null; $cc = $null; $vendor = "none"; $noDriver = $false
     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
         $line = (& nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>$null | Select-Object -First 1)
         if ($line -and ($line -notmatch "not supported")) {
@@ -14,13 +14,17 @@ function Get-Specs {
         }
     }
     if (-not $gpu) {
-        $vc = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
-              Where-Object { $_.Name -notmatch 'Basic|Remote|Microsoft' } | Select-Object -First 1
+        $allVc = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
+        $vc = $allVc | Where-Object { $_.Name -notmatch 'Basic|Remote|Microsoft' } | Select-Object -First 1
         if ($vc) {
             $gpu = $vc.Name
             if ($gpu -match 'AMD|Radeon') { $vendor = "amd" }
             elseif ($gpu -match 'Intel|Arc') { $vendor = "intel" }
             else { $vendor = "other" }
+        } elseif (@($allVc | Where-Object { $_.Name -match 'Basic Display|Basic Render' }).Count -gt 0) {
+            # Windows shows a basic adapter when a card has no driver. That is not
+            # the same as no card, and the build page must say which one it is.
+            $noDriver = $true
         }
     }
     if (-not $cc -and $gpu -and $vendor -eq "nvidia") {
@@ -47,7 +51,7 @@ function Get-Specs {
     return [ordered]@{
         GPU = $gpu; CC = $cc; Arch = $arch; ArchReal = $archReal; Vendor = $vendor
         CPU = $cpu.Name.Trim(); Cores = $cpu.NumberOfCores; Threads = $cpu.NumberOfLogicalProcessors
-        RAM = $ram; RecThreads = $recThreads
+        RAM = $ram; RecThreads = $recThreads; NoDriver = $noDriver
     }
 }
 
@@ -434,8 +438,13 @@ function Get-BuildBlockers($specs, $b) {
         $missing += "CMake is not on PATH; install CMake 3.24+ with Add to PATH"
     }
     if ($specs.Vendor -ne "nvidia") {
-        $missing += "no NVIDIA GPU; this engine is CUDA only, so install an NVIDIA card (found: " + $specs.GPU + ")"
+        if ($specs.NoDriver) {
+            $missing += "no NVIDIA driver: Windows sees only a basic display adapter; install the driver from nvidia.com, then open the lab again"
+        } else {
+            $missing += "no NVIDIA GPU; this engine is CUDA only, so install an NVIDIA card (found: " + $specs.GPU + ")"
+        }
     }
+
     if (@(Get-CudaToolkits).Count -eq 0 -and -not (Get-Command nvcc -ErrorAction SilentlyContinue)) {
         $missing += "no CUDA toolkit found; install CUDA 13.x (or CUDA 12.4 for a card below compute 7.5)"
     }

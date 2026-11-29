@@ -3,6 +3,24 @@
 One engine, `hyper`, runs the files on this page in three model families. It selects the family
 from the GGUF architecture. All files are Unsloth GGUF files.
 
+## Where to get a file
+
+Nothing is distributed with this project. Download one file from the model's Hugging Face page.
+The tested files are published by **Unsloth** ([huggingface.co/unsloth](https://huggingface.co/unsloth)).
+
+| family | search | file to download | size |
+| --- | --- | --- | --- |
+| Qwen3.6-35B-A3B | [search](https://huggingface.co/models?search=qwen3.6-35b-a3b%20GGUF) | `...UD-Q4_K_M.gguf` | 21.1 GB |
+| Cyber-Tiel Coder | [search](https://huggingface.co/models?search=Cyber-Tiel%20GGUF) | `...MTP-UD-Q4_K_M.gguf` | 21.0 GB |
+| Flint 40B-A2.5B | [search](https://huggingface.co/models?search=Flint-40B%20GGUF) | `...UD-Q4_K_XL.gguf` | 23.3 GB |
+| Inkling-2-Mini | [search](https://huggingface.co/models?search=Inkling-2-Mini%20GGUF) | `...UD-Q4_K_M.gguf` | 15.5 GB |
+
+A large model can come as several files named `...-00001-of-00002.gguf`, `...-00002-of-00002.gguf`
+and so on. Download every part into one folder, and start the launcher whose file name ends in
+`-00001-of-...`; the engine finds the rest by name. Keep 25 GB free on that drive. A large file
+needs memory too: the 21 GB and 23 GB files want 32 GB of RAM, and a 16 GB PC asks for
+confirmation before it starts one.
+
 ## Files
 
 | family | file | size | architecture | KV | MTP | pictures |

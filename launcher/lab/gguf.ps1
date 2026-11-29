@@ -5,6 +5,10 @@
 
 $script:GgufMetaCache = @{}
 $script:ModelCapsCache = @{}
+# One model's capabilities for the whole frame. Building the key needs a stat of
+# the GGUF, and the editor asks for the same row about thirty times a frame.
+$script:CapsFor = $null
+$script:CapsNow = $null
 
 if (-not ("GgufScan" -as [type])) {
     Add-Type -TypeDefinition @"
@@ -226,7 +230,12 @@ function Get-ModelCaps($m) {
             $key = "$key|$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)"
         }
     } catch { }
-    if ($script:ModelCapsCache.ContainsKey($key)) { return $script:ModelCapsCache[$key] }
+    if ([object]::ReferenceEquals($script:CapsFor, $m) -and $null -ne $script:CapsNow) { return $script:CapsNow }
+    if ($script:ModelCapsCache.ContainsKey($key)) {
+        $script:CapsFor = $m
+        $script:CapsNow = $script:ModelCapsCache[$key]
+        return $script:CapsNow
+    }
     if ($gguf -and (Test-Path -LiteralPath $gguf -PathType Leaf)) {
         $meta = Read-GgufMeta $gguf
         if ("$($meta.Arch)") {
@@ -258,5 +267,7 @@ function Get-ModelCaps($m) {
         $o.VisionWhy = "no picture projector (mmproj) is paired with this file"
     }
     try { $script:ModelCapsCache[$key] = $o } catch { }
+    $script:CapsFor = $m
+    $script:CapsNow = $o
     return $o
 }

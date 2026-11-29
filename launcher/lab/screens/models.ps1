@@ -16,7 +16,12 @@ function Get-ModelSizeText($m) {
 }
 
 function Get-ModelState($m, $ready) {
-    if (-not [bool]$ready["$($m.id)"]) { return @{ Text = "no file"; Col = $script:Warn } }
+    if (-not [bool]$ready["$($m.id)"]) {
+        # A row with a path that no longer resolves is a moved file, not an empty
+        # row. The detail line under the list shows the full path.
+        if ("$($m.gguf)") { return @{ Text = "missing"; Col = $script:Warn } }
+        return @{ Text = "no file"; Col = $script:Warn }
+    }
     $block = Get-RunBlock $m.gguf
     if ($block) { return @{ Text = "not ready"; Col = $script:Bad } }
     return @{ Text = "ready"; Col = $script:Ok }

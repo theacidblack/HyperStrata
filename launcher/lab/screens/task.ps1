@@ -320,7 +320,13 @@ function Handle-TaskKey($k) {
             # The run stays loaded: open its live page, keep the log one key away.
             $script:Tab = "Server"
         } elseif ($t.Ok) {
-            $script:Onboard = $null
+            if ($script:Onboard) {
+                # The first start continues: the build is done, so go to the model
+                # folder instead of dropping the user on an empty Launchers page.
+                $script:Onboard = $null
+                Start-Setup
+                return
+            }
             $script:Tab = "Launchers"
             Toast "engine ready: Enter starts the selected model"
         } else {

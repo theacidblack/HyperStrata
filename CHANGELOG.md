@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- 2026-11-29: A first-time install now has a written path. `docs/INSTALL.md` names every installer
+  with a link, every checkbox that must be ticked, the CUDA toolkit for each card, where to
+  download a model file, and how to send the first message. The front page, the quick start and
+  the model list carry the same download links and drop Git, which the build never uses. The
+  server's chat page at `http://127.0.0.1:8080/` is now named in the docs and opens from the
+  Server page with `B`.
+- 2026-11-29: The lab tells a missing driver apart from a missing card. When Windows shows only a
+  basic display adapter, the build page says to install the NVIDIA driver instead of saying no
+  NVIDIA card is present. It also asks once before it starts a model whose file needs more RAM
+  than the PC has. A successful first build now goes on to the model folder step; before, it
+  dropped the user on an empty Launchers page.
+- 2026-11-29: The launcher editor is 3.6 times faster: 104 ms a frame down to
+  29 ms, measured by `-PerfTest` at 120x40. The args map, the model
+  capabilities, the flag values and availability, the row lists and the rendered
+  lines are each built once per change, not once per use. `-PerfTest` now times
+  the editor and the preset picker, which it never measured before. The preset
+  picker gains `E` and `N`: `E` edits the selected preset on its own screen and
+  `Ctrl+S` writes it, `N` saves the launcher's current tuning as a named preset.
+  Both are stored beside the catalog, and the shipped preset file is not touched.
+- 2026-11-29: The launcher editor shows that a change is saved. The header
+  carries the save time, `Ctrl+S` writes without leaving the screen, and `Esc`
+  writes before it goes back. A failed write says so instead of passing
+  silently. `G` resets the launcher to the standard preset for its family, and
+  the key line shows only the main keys: `Enter`, `Esc`, `Ctrl+S`, `W/S`, `F`,
+  `T`, `G`, `R`, `±` and `?`. Every other key still works; `?` lists them.
 - 2026-11-29: Release stabilization. The engine refuses an unknown KV format instead of silently
   allocating an fp16 cache; the NVFP4 global scale is bounds-checked like every other tensor read,
   so a truncated file fails with a message instead of reading past the mapping. A Windows build

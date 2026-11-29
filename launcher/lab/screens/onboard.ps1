@@ -51,9 +51,17 @@ function Screen-Onboard($lay) {
         $cpu = "$($specs.Cores) cores / $($specs.Threads) threads   $($specs.RAM) GB RAM"
         [void]$body.Add((Field "CPU" (C $script:Text (Trunc-End $cpu $room))))
         if ($blockers.Count -gt 0) {
-            $first = "$($blockers[0])"
-            if ($blockers.Count -gt 1) { $first += " (+" + ($blockers.Count - 1) + " more)" }
-            [void]$body.Add((Field "tools" (C $script:Bad (Trunc-End $first $room))))
+            # Name up to three, then the count. One line understated the work on
+            # a PC that lacks several tools at once.
+            $shown = [Math]::Min(3, $blockers.Count)
+            for ($bi = 0; $bi -lt $shown; $bi++) {
+                $label = ""
+                if ($bi -eq 0) { $label = "tools" }
+                [void]$body.Add((Field $label (C $script:Bad (Trunc-End "$($blockers[$bi])" $room))))
+            }
+            if ($blockers.Count -gt $shown) {
+                [void]$body.Add((Field "" (C $script:Warn ("and " + ($blockers.Count - $shown) + " more; the next page lists every one"))))
+            }
         } else {
             [void]$body.Add((Field "tools" (C $script:Ok "cmake, nvcc and the C++ tools look ready")))
         }

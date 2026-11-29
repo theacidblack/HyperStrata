@@ -118,15 +118,27 @@ One rule on every page:
 - `Q` quits; it asks first when a server runs.
 
 Page keys are letters, listed on the last line of the page. `X` stops the
-server from every page except Build, where `X` cleans the build folder.
+server from every page except Build, where `X` cleans the build folder. On
+Server, `B` opens the server's own chat page in the browser; the page is also
+at `http://127.0.0.1:8080/`.
+
+A model row shows `missing` when its file has moved or been deleted, and the
+detail line under the list prints the path. Before a model starts, the lab
+compares the file size with the installed RAM and asks once when the file is
+larger than the PC can hold comfortably.
 
 Launchers: `Enter` runs, `C` sets the context, `E` edits, `N` adds a model,
 `X` stops. Models: `Enter` edits, `C` sets the context, `N` new, `O` scans a
 folder, `P` picks a file, `T` applies a preset, `K` lowers the context,
 `V` turns pictures on or off for the selected launcher, `Delete` removes.
 One launcher covers one model. The editor: `-` / `+` step a value, `Enter`
-edits it, `P` picks a file, `T` presets, `V` pictures, `R` runs, `C` copies,
-`Delete` removes. A field that only one family has is drawn only for that
+edits it, `Ctrl+S` saves, `Esc` saves and goes back, `G` resets the launcher to
+its standard preset, `P` picks a file, `T` presets, `V` pictures, `R` runs,
+`C` copies, `Delete` removes. In the preset picker (`T`), `E` edits the selected
+preset and `Ctrl+S` saves it, `N` saves the launcher's current tuning as a named
+preset for its family. Both are stored beside the catalog; the shipped preset
+file is not touched. Every change is written at once and the header shows the
+save time. The hint line shows only the main keys; `?` lists every key. A field that only one family has is drawn only for that
 family: `preserve thinking` (keep an earlier turn's thinking in the prompt) is
 a Qwen3.6 launcher row and appears on no Flint or Inkling 2 launcher.
 

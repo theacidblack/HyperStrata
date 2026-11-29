@@ -4,6 +4,14 @@
 # one line. This is the only list of engine flags: the editor's reference pane
 # reads it, and the -SelfTest check compares it with the help text of the
 # engine on this PC, so a flag the build drops or adds is reported at once.
+
+# Render caches: one value and one availability per flag row per model, cleared
+# by every write. The editor asks for a row several times a frame, and each ask
+# was a chain of PowerShell calls.
+$script:FlagValFor = $null
+$script:FlagValNow = @{}
+$script:FlagAvFor = $null
+$script:FlagAvNow = @{}
 #
 # Fields on a row:
 #   Name    the option as the engine spells it, leading dashes included
@@ -313,7 +321,24 @@ function Get-FlagRowForField([string]$key) {
 # Initialize-ModelArgs lives in data.ps1, which loads after this file and owns
 # the args map. A second copy here was dead and is gone.
 
+# A frame asks for the same row several times (pane, hint, header). One value
+# per row per model is enough; every write path clears this cache.
 function Get-FlagValue($m, $row) {
+    $k = ""
+    if ($null -ne $m -and $null -ne $row) {
+        if (-not [object]::ReferenceEquals($script:FlagValFor, $m)) {
+            $script:FlagValFor = $m
+            $script:FlagValNow = @{}
+        }
+        $k = "$($row.Name)"
+        if ($script:FlagValNow.ContainsKey($k)) { return $script:FlagValNow[$k] }
+    }
+    $v = Get-FlagValueCore $m $row
+    if ($k) { $script:FlagValNow[$k] = $v }
+    return $v
+}
+
+function Get-FlagValueCore($m, $row) {
     if (-not $row) { return "-" }
     if ($row.Env) {
         $v = [Environment]::GetEnvironmentVariable("$($row.Name)")
@@ -446,23 +471,6 @@ function Step-FlagRow($m, $row, [int]$d) {
     return $true
 }
 
-# Put a model back on the argument template its arch ships with, then let the
-# legacy fields follow the new map. A model with no arch has no template: it is
-# left alone and the caller is told so.
-function Reset-ModelToArchTemplate($m) {
-    if (-not $m) { return $false }
-    if ([string]::IsNullOrWhiteSpace("$($m.arch)")) { return $false }
-    $map = New-ModelFlags "$($m.arch)"
-    if ($null -eq $map) { return $false }
-    if ($m -is [System.Collections.IDictionary]) { $m["args"] = $map }
-    else { $m | Add-Member -NotePropertyName args -NotePropertyValue $map -Force }
-    # The args map is the source now: refresh the legacy fields from it, never
-    # the other way round, or the old tuning is copied back over the template.
-    Sync-ArgsToModelFields $m
-    Save-Catalog $script:Cat
-    return $true
-}
-
 # One short line about the draft block for the editor. It reads the model file's
 # own nextn block first, then the engine args that tune it.
 function Get-MtpSummary($m) {
@@ -498,6 +506,21 @@ function Get-MtpSummary($m) {
 # Whether a flag can change for this model. The file decides MTP; the family
 # decides pictures. A flag that cannot change is drawn grey and never sent.
 function Get-FlagAvailability($m, $row) {
+    $k = ""
+    if ($null -ne $m -and $null -ne $row) {
+        if (-not [object]::ReferenceEquals($script:FlagAvFor, $m)) {
+            $script:FlagAvFor = $m
+            $script:FlagAvNow = @{}
+        }
+        $k = "$($row.Name)"
+        if ($script:FlagAvNow.ContainsKey($k)) { return $script:FlagAvNow[$k] }
+    }
+    $a = Get-FlagAvailabilityCore $m $row
+    if ($k) { $script:FlagAvNow[$k] = $a }
+    return $a
+}
+
+function Get-FlagAvailabilityCore($m, $row) {
     if (-not $row) { return @{ Ok = $true; Why = "" } }
     $caps = Get-ModelCaps $m
     switch ("$($row.Name)") {

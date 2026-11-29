@@ -96,6 +96,7 @@ $script:ScreenKeyMap = @{
     "Server" = @{
         Handler = "Handle-ServerKey"; List = $true; Horizontal = $false; Nav = "log"; EnterHint = "logs"; EscHint = ""
         Keys = @(
+            @{ Key = "b"; Action = "browser"; HintKey = "b"; Hint = "chat page"; Class = "primary" }
             @{ Key = "r"; Action = "reload"; HintKey = "r"; Hint = "reload"; Class = "secondary" }
             @{ Key = "x"; Action = "stop"; HintKey = "x"; Hint = "stop"; Class = "secondary" }
         )
@@ -137,38 +138,40 @@ $script:ScreenKeyMap = @{
         )
     }
     "Editor" = @{
-        Handler = "Handle-EditorKey"; List = $true; Horizontal = $false; TabHint = $false; Nav = "field"; EnterHint = "edit"; EscHint = "back"; CanRemove = $true
+        Handler = "Handle-EditorKey"; List = $true; Horizontal = $false; TabHint = $false; Nav = "field"; EnterHint = "edit"; EscHint = "save + back"; CanRemove = $true
         Keys = @(
+            @{ Key = "ctrl+s"; Action = "save"; HintKey = "ctrl+s"; Hint = "save"; Class = "primary" }
             @{ Key = "f"; Action = "pane"; HintKey = "f"; Hint = "pane"; Class = "secondary" }
-            @{ Key = "p"; Action = "file"; HintKey = "p"; Hint = "file"; Class = "secondary" }
             @{ Key = "t"; Action = "preset"; HintKey = "t"; Hint = "preset"; Class = "secondary" }
-            @{ Key = "g"; Action = "reset-flags"; HintKey = "g"; Hint = "reset flags"; Class = "secondary" }
-            @{ Key = "v"; Action = "pictures"; HintKey = "v"; Hint = "pictures"; Class = "secondary" }
+            @{ Key = "g"; Action = "reset-flags"; HintKey = "g"; Hint = "standard"; Class = "secondary" }
             @{ Key = "r"; Action = "run"; HintKey = "r"; Hint = "run"; Class = "primary" }
-            @{ Key = "c"; Action = "copy"; HintKey = "c"; Hint = "copy"; Class = "secondary" }
-            @{ Key = "-/_"; Action = "step-down"; HintKey = "-"; Hint = "step down"; Class = "secondary" }
-            @{ Key = "+/="; Action = "step-up"; HintKey = "+"; Hint = "step up"; Class = "secondary" }
-            @{ Key = "h/l"; Action = "step"; HintKey = "h/l"; Hint = "step"; Class = "secondary" }
-            @{ Key = "space"; Action = "activate"; HintKey = "space"; Hint = "edit"; Class = "secondary" }
+            @{ Key = "-/+"; Action = "step"; HintKey = "-/+"; Hint = "step"; Class = "secondary" }
         )
     }
     "EditorRef" = @{
-        Handler = "Handle-EditorKey"; List = $true; Horizontal = $false; TabHint = $false; Nav = "flag"; EnterHint = "edit"; EscHint = "back"
+        Handler = "Handle-EditorKey"; List = $true; Horizontal = $false; TabHint = $false; Nav = "flag"; EnterHint = "edit"; EscHint = "save + back"
         Keys = @(
+            @{ Key = "ctrl+s"; Action = "save"; HintKey = "ctrl+s"; Hint = "save"; Class = "primary" }
             @{ Key = "f"; Action = "pane"; HintKey = "f"; Hint = "pane"; Class = "secondary" }
-            @{ Key = "g"; Action = "reset-flags"; HintKey = "g"; Hint = "reset"; Class = "secondary" }
-            @{ Key = "v"; Action = "pictures"; HintKey = "v"; Hint = "pictures"; Class = "secondary" }
+            @{ Key = "g"; Action = "reset-flags"; HintKey = "g"; Hint = "standard"; Class = "secondary" }
             @{ Key = "x"; Action = "clear-flag"; HintKey = "x"; Hint = "clear"; Class = "destructive" }
-            @{ Key = "-/_"; Action = "step-down"; HintKey = "-"; Hint = "step down"; Class = "secondary" }
-            @{ Key = "+/="; Action = "step-up"; HintKey = "+"; Hint = "step up"; Class = "secondary" }
-            @{ Key = "h/l"; Action = "step"; HintKey = "h/l"; Hint = "step"; Class = "secondary" }
-            @{ Key = "space"; Action = "activate"; HintKey = "space"; Hint = "open"; Class = "secondary" }
+            @{ Key = "-/+"; Action = "step"; HintKey = "-/+"; Hint = "step"; Class = "secondary" }
         )
     }
     "Preset" = @{
         Handler = "Handle-PresetKey"; List = $true; Horizontal = $false; TabHint = $false; Nav = "preset"; EnterHint = "apply"; EscHint = "back"
         Keys = @(
             @{ Key = "space"; Action = "apply"; HintKey = "space"; Hint = "apply"; Class = "secondary" }
+            @{ Key = "e"; Action = "edit-preset"; HintKey = "e"; Hint = "edit"; Class = "primary" }
+            @{ Key = "n"; Action = "new-preset"; HintKey = "n"; Hint = "save current"; Class = "secondary" }
+        )
+    }
+    "PresetEdit" = @{
+        Handler = "Handle-PresetEditKey"; List = $true; Horizontal = $false; TabHint = $false; Nav = "field"; EnterHint = "edit"; EscHint = "back"
+        Keys = @(
+            @{ Key = "ctrl+s"; Action = "save"; HintKey = "ctrl+s"; Hint = "save"; Class = "primary" }
+            @{ Key = "g"; Action = "reset"; HintKey = "g"; Hint = "standard"; Class = "secondary" }
+            @{ Key = "-/+"; Action = "step"; HintKey = "-/+"; Hint = "step"; Class = "secondary" }
         )
     }
     "Picker" = @{
@@ -253,6 +256,7 @@ function Get-ActiveKeyScreen {
     switch ($script:Mode) {
         "editor"  { if ("$($script:EdFocus)" -eq "ref") { return "EditorRef" } else { return "Editor" } }
         "preset"  { return "Preset" }
+        "presetedit" { return "PresetEdit" }
         "picker"  { return "Picker" }
         "context" { return "Context" }
         "task"    { return "Task" }

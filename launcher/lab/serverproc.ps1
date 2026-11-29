@@ -467,6 +467,10 @@ function Get-ModelProblem($m) {
         if ([string]::IsNullOrWhiteSpace("$($m.mmproj)")) { return "vision is on, so the mmproj path is needed (--mmproj)" }
         if (-not (Test-Path -LiteralPath $m.mmproj -PathType Leaf)) { return ("the mmproj file does not exist: " + $m.mmproj) }
     }
+    # A row saved by an older lab can lack flags this build offers. Repair it
+    # here, at the moment of a start, so the answer is about the row as it now
+    # stands rather than the copy that was in memory when the lab opened.
+    [void](Normalize-ModelArgs $m)
     $miss = @(Test-LauncherComplete $m)
     if ($miss.Count -gt 0) {
         $few = @($miss | Select-Object -First 5) -join ", "

@@ -7,6 +7,34 @@ A launcher starts the server and the engine with your settings. One launcher is 
 
 The lab writes both for you. Use this page when you write a launcher by hand or on Linux.
 
+## Canonical launcher per arch
+
+Every launcher the lab creates starts from the shipped launcher for its arch. This is the
+tuning it carries; the lab's self-test fails if a created launcher drifts off it.
+
+| flag | Qwen3.6 | Flint | Inkling 2 |
+| --- | --- | --- | --- |
+| `--max-context` | 131072 | 131072 | 131072 |
+| `--kv` | q4_0 | q4_0 | q4_0 |
+| `--kv-rotate` | on | on | on |
+| `--prompt-batch` | 1024 | 1024 | 1024 |
+| `--window` | 8 | 1 | 1 |
+| `--lookup` | 8 | 0 | 2 |
+| `--tail-skip` | 2 | 2 | 2 |
+| `--expert-swaps` | 64 | 64 | 64 |
+| `--attn-requant` | - | - | q5_0 |
+| `--loop-bf16` | - | - | on |
+| draft | from the file (MTP) | off | off |
+| sampling | 0.6 / 0.95 / 20 / 0 | 0.6 / 0.95 / 20 / 0 | 0.6 / 0.95 / 20 / 0 |
+
+`--tail-skip 2` is the shipped decode lever for all three. On Qwen3.6, `--lookup 8` fills the
+eight-token window with repeat guesses and `--tail-skip 2` drops the experts the router ranks
+lowest; together they give 2,027 t/s prefill and 101-130 t/s decode (owner run 2026-11-29). On
+Inkling 2, `--lookup 2` and
+`--loop-bf16` belong to the same arm: without them the same file reads about 450 t/s on prefill
+instead of about 1100. The expert profile is not part of the launcher; the engine fills it.
+
+
 ## 1. Make the tokenizer pack
 
 The server needs the model's tokenizer as a small folder. Make it from the GGUF file:
@@ -44,8 +72,9 @@ Save this as `settings\qwen36-q4.json`. Change every path to your own.
     "--threads", "6",
     "--prompt-batch", "1024",
     "--window", "8",
+    "--lookup", "8",
     "--expert-profile", "packs/my-model/expert-profile.txt",
-    "--tail-skip", "6",
+    "--tail-skip", "2",
     "--kv", "q4_0",
     "--expert-swaps", "64",
     "--ram-experts-mib", "-1"
@@ -73,7 +102,7 @@ Save this as `settings\qwen36-q4.json`. Change every path to your own.
 | `--window` | tokens that go through the model at once during an answer | 8 | default | default |
 | `--kv` | attention cache format | `q4_0` | `q4_0` | `q4_0` only |
 | `--expert-profile` | file of expert use counts | yes | yes | yes |
-| `--tail-skip` | leave out experts that every token ranks low | 6 | default | default |
+| `--tail-skip` | leave out experts that every token ranks low | 2 | 2 | 2 |
 | `--expert-swaps` | experts moved into VRAM during an answer | 64 | default | default |
 | `--ram-experts-mib` | RAM held for experts outside VRAM; `-1` holds all | `-1` on Q4 files | off | default |
 | `--no-draft` | do not run the guess-ahead block | no | yes | yes |

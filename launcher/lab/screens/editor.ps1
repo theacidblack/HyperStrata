@@ -39,6 +39,9 @@ function Save-EditorChange {
 }
 
 $script:Fields = @(
+    # The launcher's own name in both lists. A copy starts with the copy name,
+    # so a user can keep several launchers of one file and tell them apart.
+    @{ k = "title";        g = "MODEL";    label = "name" },
     @{ k = "gguf";         g = "MODEL";    label = "GGUF file" },
     @{ k = "family";       g = "";         label = "family" },
     @{ k = "vision";       g = "";         label = "pictures" },
@@ -75,6 +78,7 @@ $script:Fields = @(
 )
 
 $script:FieldHelp = @{
+    title = "the launcher's name in both lists; Y copies one, this renames it"
     gguf = "the model file this launcher runs"
     family = (Get-ArchFamilyText) + "; sets the presets. Each model keeps its own pack"
     vision = "on adds the picture encoder; V toggles it"
@@ -746,7 +750,9 @@ function Handle-EditorKey($k) {
     $split = ($layout.Inner -ge 110)
 
     if ($kn -eq "Escape" -or $kn -eq "Backspace") {
-        [void](Save-EditorChange)
+        # Leaving writes the launcher, so the page that comes back says so.
+        $okLeave = Save-EditorChange
+        if ($okLeave) { Toast ("saved " + $m.title) }
         Reload-Catalog
         $script:Mode = "tab"
         $script:Tab = "Models"
@@ -847,6 +853,9 @@ function Handle-EditorKey($k) {
         return
     }
     if ($kc -eq "R") {
+        # Launching from the editor leaves it, so the launcher is written first.
+        [void](Save-EditorChange)
+        Reload-Catalog
         $script:Mode = "tab"
         $script:Tab = "Launchers"
         Request-Launch $m
@@ -1260,6 +1269,8 @@ function Open-Editor([int]$idx) {
     $script:FlagSel = 0
     $script:FlagEdit = $null
     $script:EdFocus = "fields"
+    # "saved 20:12:33" belongs to the launcher that was edited, not to this one.
+    $script:EditorSavedAt = ""
     $script:Mode = "editor"
     $script:Tab = "Models"
 }

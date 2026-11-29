@@ -47,7 +47,10 @@ A mixture-of-experts model is larger than an 8 GB card. The engine splits it.
 - `--expert-swaps N` moves experts that a token keeps using into VRAM, in place of cached ones
   it uses less.
 - `--tail-skip N` leaves out an expert that every token of a window ranks below place N. The
-  answer can move a little.
+  answer can move a little. All three families ship `N = 2` (owner order 2026-11-29): the top two
+  are always computed, and the picks below that are dropped only when they would have to come from
+  the CPU. Measured at a 12k prompt, same binary: Qwen 46.4 to 61.9-65.3, Flint 41-46 to 65-68,
+  Inkling 39.5 to 44.8 t/s, prefill unchanged.
 - `--cache-bias F` adds F to a Qwen router score for each expert already in VRAM. It changes the
   answer.
 - `--no-gpu-experts` keeps every routed expert on the CPU.
@@ -55,9 +58,18 @@ A mixture-of-experts model is larger than an 8 GB card. The engine splits it.
 The Qwen Q4 preset uses `--ram-experts-mib -1`. The Flint preset leaves the budget to the
 engine. Q5 and Q6 files keep the budget path because their expert set does not fit in 32 GB.
 
-`--vram-reserve-mib N` keeps VRAM free beside the expert cache. The default follows the card and
-the free RAM. `--vram-pool` claims the card's VRAM once at load and moves it between the expert
-cache and the attention caches as the context grows.
+`--vram-reserve-mib N` keeps VRAM free beside the expert cache. The shipped value is `auto`: the
+engine takes a sixty-fourth of the card, 128 to 768 MiB, or a thirty-second when the model is close
+to the PC's RAM, 128 to 1024 MiB. A bigger card keeps more and swaps less. An explicit value is
+raised to 128 MiB at least: that is the safe margin, and the cache takes the rest. An 8 GB card
+therefore keeps 128 MiB, which the measured Inkling run holds without paging.
+
+`--phase-swap P,D` is off by default. A prompt read takes its staging buffer out of the expert
+cache only when the card has not the room, and gives it back when the read ends; the answer then
+grows the cache into everything that came free. Nothing is pinned to a card size.
+
+`--vram-pool` claims the card's VRAM once at load and moves it between the expert cache and the
+attention caches as the context grows.
 
 ## KV cache
 

@@ -47,6 +47,34 @@ function Select-FileDialog([string]$start, [string]$filter, [string]$title) {
 
 # HyperStrata lab - catalog, hardware, build settings, server state and discovery.
 
+# Run logs are opt-in. With them on, a run writes <id>.log and <id>.engine.log
+# under the lab's logs folder and the Logs page lists them. With them off, the
+# same two files live in a per-session temp folder so the Server page can show
+# the live log, and they are removed when the run stops. Nothing is kept.
+function Get-RunLogDir {
+    if (Test-RunLogsOn) { return $Logs }
+    return (Join-Path (Join-Path $env:TEMP "HyperStrata") "lab-runs")
+}
+
+function Get-RunLogFile([string]$id) {
+    if (-not $id) { return "" }
+    return (Join-Path (Get-RunLogDir) ($id + ".log"))
+}
+
+function Get-EngineLogFile([string]$id) {
+    if (-not $id) { return "" }
+    return (Join-Path (Get-RunLogDir) ($id + ".engine.log"))
+}
+
+function Clear-RunTempLogs {
+    # Only the temp store is cleared; a kept log is never removed by a stop.
+    if (Test-RunLogsOn) { return }
+    try {
+        $dir = Get-RunLogDir
+        if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+    } catch { }
+}
+
 function Get-Heat($file) {
     $counts = @{}
     $layers = 0

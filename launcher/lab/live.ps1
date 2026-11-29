@@ -7,9 +7,12 @@ function Get-RunLogPath($info) {
     # launcher, so it cannot pick the file: that tailed an empty Flint log while
     # Qwen was answering, and the Server tab looked frozen.
     if ($info.Id) {
-        $p = Join-Path $Logs ("$($info.Id)" + ".log")
+        $p = Get-RunLogFile "$($info.Id)"
         if (Test-Path -LiteralPath $p) { return $p }
     }
+    # A kept log lives in the logs folder. With run logs off there is nothing
+    # there for this run, and the temp file above is the only one.
+    if (-not (Test-RunLogsOn)) { return "" }
     $f = Get-ChildItem -LiteralPath $Logs -Filter "*.log" -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -notlike "build-*" } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($f) { return $f.FullName }

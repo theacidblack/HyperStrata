@@ -332,6 +332,35 @@ function Set-LabTick([int]$n) {
 }
 
 
+# Run logs are opt-in. A user who leaves this off gets a live log on the Server
+# page while a model runs and nothing on disk after it stops; the Logs page is
+# not shown at all. A developer turns it on to keep each run for later reading.
+function Get-LabLogRuns {
+    if (Test-Path -LiteralPath $SettingsFile) {
+        try {
+            $raw = Get-Content -LiteralPath $SettingsFile -Raw
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                $c = $raw | ConvertFrom-Json
+                if ($c -and $null -ne $c.PSObject.Properties["run_logs"]) {
+                    $v = "$($c.run_logs)"
+                    return ($v -eq "True" -or $v -eq "true" -or $v -eq "1" -or $v -eq "on")
+                }
+            }
+        } catch { }
+    }
+    return $false
+}
+
+
+function Test-RunLogsOn { return [bool](Get-LabLogRuns) }
+
+
+function Set-LabLogRuns([bool]$on) {
+    Save-LabSettings "$script:CoreMode" @($script:CoreSel) @($script:ThreadSel) $null $on
+    return [bool]$on
+}
+
+
 function Get-LabSettings {
     # settings.json holds a mode and a selection. "cores" selects whole physical
     # cores and contributes only their primary thread; "threads" selects
@@ -412,17 +441,21 @@ function Get-LabSettings {
 }
 
 
-function Save-LabSettings([string]$mode, $cores, $threads, $tick = $null) {
+function Save-LabSettings([string]$mode, $cores, $threads, $tick = $null, $logRuns = $null) {
     if ($mode -ne "threads") { $mode = "cores" }
     # The tick is a fourth field in the same file and the same writer. A caller
     # that does not name one keeps the tick already saved.
     $t = Get-LabTick
     if ($null -ne $tick) { $t = Get-LabTickChoice $tick }
+    # Run logs are the fifth field, and stay off unless a caller turns them on.
+    $l = Get-LabLogRuns
+    if ($null -ne $logRuns) { $l = [bool]$logRuns }
     $json = [ordered]@{
-        mode    = $mode
-        cores   = @(@($cores) | ForEach-Object { [int]$_ } | Sort-Object -Unique)
-        threads = @(@($threads) | ForEach-Object { [int]$_ } | Sort-Object -Unique)
-        tick    = $t
+        mode     = $mode
+        cores    = @(@($cores) | ForEach-Object { [int]$_ } | Sort-Object -Unique)
+        threads  = @(@($threads) | ForEach-Object { [int]$_ } | Sort-Object -Unique)
+        tick     = $t
+        run_logs = [bool]$l
     } | ConvertTo-Json
     Write-TextFileAtomic $SettingsFile $json
 }

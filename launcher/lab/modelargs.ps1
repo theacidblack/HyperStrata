@@ -220,7 +220,7 @@ function Apply-ModelCaps($m, $map) {
             $map["--window"] = "8"; $changed = $true
         }
         if (-not $map.Contains("--lookup")) {
-            $map["--lookup"] = "3"; $changed = $true
+            $map["--lookup"] = "8"; $changed = $true
         }
     } else {
         if ("$($map["--no-draft"])" -ne "on") { $map["--no-draft"] = "on"; $changed = $true }
@@ -391,11 +391,14 @@ function New-ModelFlags([string]$arch) {
         "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-whole" = "off"
         "--kv-rotate" = "off"
         "--threads" = "auto"; "--expert-swaps" = "64"; "--ram-experts-mib" = ""
-        "--lock-experts" = "off"; "--no-gpu-experts" = "off"; "--vram-reserve-mib" = "256"
+        # No fixed reserve and no fixed swap: a new launcher leaves both to the
+        # engine, which sizes them from the card. A template that names them
+        # overrides these blanks.
+        "--lock-experts" = "off"; "--no-gpu-experts" = "off"; "--vram-reserve-mib" = ""
         "--vram-pool" = "off"; "--layer-split" = "auto"; "--any-node" = "off"
         "--prompt-batch" = "1024"; "--stage-mib" = ""; "--stage-ahead" = ""
-        "--stage-read-mib" = ""; "--cpu-share" = ""; "--phase-swap" = "0,0"
-        "--window" = "8"; "--lookup" = "3"; "--no-draft" = "off"
+        "--stage-read-mib" = ""; "--cpu-share" = ""; "--phase-swap" = ""
+        "--window" = "8"; "--lookup" = "8"; "--no-draft" = "off"
         "--draft-model" = ""; "--draft-vocab" = "131072"; "--no-graphs" = "off"
         "--batch" = "0"; "--slots" = ""; "--batch-mtp" = "off"; "--eos-ids" = ""
         "--prompt-cache" = "6"; "--prompt-cache-every" = "2048"
@@ -511,13 +514,15 @@ function Sync-ModelFieldsToArgs($m) {
     foreach ($k in $pairs.Keys) {
         $v = Get-RowField $m $k
         if ($null -eq $v) { continue }
-        if ("$v" -eq "") { continue }
+        # Blank means the engine decides: drop a fixed value the map still holds.
+        if ("$v" -eq "") { [void]$map.Remove($pairs[$k]); continue }
         $map[$pairs[$k]] = Convert-ArgValue $v
     }
     # --phase-swap takes its two numbers as one argument: the free VRAM a prompt read keeps, then an answer's.
     $pp = Get-RowField $m "phase_prefill"
     $pd = Get-RowField $m "phase_decode"
     if ("$pp" -ne "" -and "$pd" -ne "") { $map["--phase-swap"] = "$pp,$pd" }
+    else { [void]$map.Remove("--phase-swap") }
     $draft = Get-RowField $m "draft"
     if ($null -ne $draft) {
         $isDraft = $false
@@ -556,6 +561,13 @@ function Get-ModelEngineArgs($m) {
     $pp = Get-RowField $m "phase_prefill"
     $pd = Get-RowField $m "phase_decode"
     if ("$pp" -ne "" -and "$pd" -ne "") { $map["--phase-swap"] = "$pp,$pd" }
+    else { [void]$map.Remove("--phase-swap") }
+    # A blank field never sends a fixed value the map still carried from an
+    # older preset: the engine's own default decides.
+    foreach ($k in $script:ArgFieldPairs.Keys) {
+        $f = $script:ArgFieldPairs[$k]
+        if ("$(Get-RowField $m $f)" -eq "") { [void]$map.Remove($k) }
+    }
     $slotsSet = ($map.Contains("--slots") -and "$($map["--slots"])" -ne "")
     $skipSet = ($map.Contains("--skip-weight") -and "$($map["--skip-weight"])" -ne "")
     $out = @()

@@ -272,8 +272,9 @@ function Start-Stage {
 function Start-Blocked($m, [string]$why) {
     # A launch that cannot work says why on its own screen, in one sentence,
     # instead of starting a process that dies and prints a stack trace.
-    if (-not (Test-Path -LiteralPath $Logs)) { New-Item -ItemType Directory -Path $Logs -Force | Out-Null }
-    $log = Join-Path $Logs ($m.id + ".log")
+    $runDir = Get-RunLogDir
+    if (-not (Test-Path -LiteralPath $runDir)) { New-Item -ItemType Directory -Path $runDir -Force | Out-Null }
+    $log = Get-RunLogFile $m.id
     Set-Content -LiteralPath $log -Value @($why) -Encoding UTF8
     $script:Task = @{
         Title = "Starting " + $m.title; Stages = @(@{ Kind = "server"; Name = "server" }); Index = 0
@@ -329,7 +330,7 @@ function Show-SwapScreen($model) {
     $script:TaskOff = 0
     $script:TaskFollow = $true
     $script:LoadTail = $null
-    $script:Mode = "task"
+    $script:Mode = "tab"
     $script:Tab = "Server"
 }
 
@@ -514,6 +515,7 @@ function Stop-RunTreeNow {
 function Kill-Task {
     $t = $script:Task
     if (-not $t -or $t.Done) { return }
+    $script:LaunchPrep = $null
     if ($t.Swap) { $script:Pending = $null }   # the wait is the task: cancelling it cancels the launch
     if ($t.Proc -and -not $t.Proc.HasExited) {
         # A partly dead tree makes taskkill report the dead child on stderr.
@@ -773,13 +775,17 @@ function Launch-Task($m) {
         # The run bar already names the model and says ready. A toast that
         # repeats it is noise; a real failure still has its own sentence.
     }.GetNewClosure()
-    # The run's own log lives at <id>.log, cleared at launch; the run before it
-    # becomes <id>.previous.log, so the Server tab and the log view read this
-    # run and nothing older, while the last run is still on disk.
-    if (-not (Test-Path -LiteralPath $Logs)) { New-Item -ItemType Directory -Path $Logs -Force | Out-Null }
-    $runLog = Join-Path $Logs ($m.id + ".log")
+    # The run's own log lives at <id>.log. With run logs on it is cleared at
+    # launch and the run before it becomes <id>.previous.log, so the Server tab
+    # and the log view read this run while the last one is still on disk. With
+    # run logs off it lives in the temp run folder and is removed when the run
+    # stops; the Server tab still reads it live.
+    $runDir = Get-RunLogDir
+    if (-not (Test-Path -LiteralPath $runDir)) { New-Item -ItemType Directory -Path $runDir -Force | Out-Null }
+    $runLog = Get-RunLogFile $m.id
     try {
-        Rotate-RunLog $runLog
+        if (Test-RunLogsOn) { Rotate-RunLog $runLog }
+        elseif (Test-Path -LiteralPath $runLog) { Remove-Item -LiteralPath $runLog -Force }
         Set-Content -LiteralPath $runLog -Value @() -Encoding UTF8
     } catch {
         Toast ("the change was not saved: " + $_.Exception.Message)
@@ -789,8 +795,8 @@ function Launch-Task($m) {
     Trace-Launch "tokenizer check done; Start-Task now"
     Start-Task $title $stages $post $runLog
     Trace-Launch "Start-Task returned"
-    # The load is its own screen: the model's name, the phase it is in and one
-    # animation. The Server page takes over when the engine is ready.
+    # The Server page is the load view: one plain log, from the first line the
+    # engine writes to the last. There is no separate load panel to wait on.
     $script:Task.Load = @{
         Title = "$($m.title)"; Id = "$($m.id)"; Arch = (Get-ArchDisplay "$($m.arch)")
         Family = (Get-ArchDisplay "$($m.family)"); First = $firstStart
@@ -804,11 +810,10 @@ function Launch-Task($m) {
     # out, which reads as a launch that did nothing.
     Reset-ServerCache
     $script:ReadyAt = [datetime]::MinValue
-    # A launch shows its own load screen: the model's name, the phase, and the
-    # animation. The Server page takes over by itself when the engine is ready.
-    # (The old jump straight to Server is why a start looked like 15 s of
-    # nothing: the page was blank because the log had not begun.)
-    $script:Mode = "task"
+    # A launch opens the Server page at once, in its own log. The task lines
+    # stand in until the server writes its first line, so the page is never
+    # blank and there is no load panel to close.
+    $script:Mode = "tab"
     $script:Tab = "Server"
     $script:TaskFollow = $true
     $script:TaskOff = 0
@@ -837,7 +842,9 @@ function Show-LaunchFrame($m) {
     $script:TaskOff = 0
     $script:TaskFollow = $true
     $script:LoadTail = $null
-    $script:Mode = "task"
+    # A launch is a log, not a panel: the Server page shows it from the first
+    # line, the same as a run that is already up.
+    $script:Mode = "tab"
     $script:Tab = "Server"
 }
 
@@ -892,7 +899,9 @@ function Update-LaunchPrep {
         if (((Get-Date) - $lp.At).TotalSeconds -lt 45) { return }
     }
     $script:LaunchPrep = $null
-    if ($script:Mode -ne "task" -or -not $script:Task -or $script:Task.Done) { return }
+    # The page may be the Server log, a tab or the task view; what matters is
+    # that this launch owns a live task.
+    if (-not $script:Task -or $script:Task.Done) { return }
     Trace-Launch "launch prep start"
     try { Request-LaunchNow $lp.Model }
     catch {

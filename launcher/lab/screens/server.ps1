@@ -30,60 +30,6 @@ function Srv-Tokens($st) {
     return ($a + " tokens")
 }
 
-function Get-LastSummary($lines) {
-    # The newest finished request, whatever is running now. The NOW block reads
-    # the newest progress line; this block answers "how did the last one go".
-    $all = @($lines)
-    $last = ""
-    if ($all.Count -gt 0) { $last = "$($all[$all.Count - 1])" }
-    $key = "$($all.Count)|$last"
-    $hit = $script:LastSummaryCache
-    if ($hit -and $hit.Key -eq $key) { return $hit.Value }
-    $r = $null
-    for ($i = $all.Count - 1; $i -ge 0; $i--) {
-        $l = "$($all[$i])"
-        # The server's own summary: prompt, cache, read time, then the engine's two rates.
-        if ($l -match '^\s*req\s+([\d,]+)\s+([\d,]+)\s+([\d,]+) ms\s+([\d.,]+|-)\s+tok/s\s+([\d.,]+|-)\s+tok/s') {
-            $p = [int](($Matches[1]) -replace ',', '')
-            $c = [int](($Matches[2]) -replace ',', '')
-            $r = @{
-                Prompt = $p
-                New = $p - $c
-                Cached = $c
-                Output = 0
-                Ms = [double](($Matches[3]) -replace ',', '')
-                Prefill = $null
-                Decode = $null
-                Drafts = ""
-                Cache = ""
-            }
-            if ("$($Matches[4])" -and "$($Matches[4])" -ne '-') { $r.Prefill = [double](($Matches[4]) -replace ',', '') }
-            if ("$($Matches[5])" -and "$($Matches[5])" -ne '-') { $r.Decode = [double](($Matches[5]) -replace ',', '') }
-            # The reply's size, the cache hit and the draft rate live on the done line above it.
-            for ($j = $i - 1; $j -ge 0 -and $j -ge ($i - 4); $j--) {
-                if ("$($all[$j])" -match '^\s*done\s+([\d,]+)\s+([\d.]+) s') { $r.Output = [int](($Matches[1]) -replace ',', '') }
-                if ("$($all[$j])" -match 'cache\s+([\d.]+)%') { $r.Cache = "$($Matches[1])%" }
-                if ("$($all[$j])" -match 'drafts\s+(\d+)%') { $r.Drafts = "$($Matches[1])%" }
-            }
-            break
-        }
-        # An older run's machine line, kept so a log from before this change still reads.
-        if ($l -match 'request prompt (\d+) cached (\d+) output (\d+) prompt_read ([\d.]+) ms(?:\s+total\s+[\d.]+\s+ms)?\s+prefill ([\d.]+) tok/s decode ([\d.]+) tok/s(?:, drafts accepted (\d+) of (\d+))?') {
-            $p = [int]$Matches[1]
-            $c = [int]$Matches[2]
-            $r = @{ Prompt = $p; New = $p - $c; Cached = $c; Output = [int]$Matches[3]; Ms = [double]$Matches[4]
-                    Prefill = [double]$Matches[5]; Decode = [double]$Matches[6]; Drafts = ""; Cache = "" }
-            if ("$($Matches[7])") { $r.Drafts = "$($Matches[7])/$($Matches[8])" }
-            for ($j = $i - 1; $j -ge 0 -and $j -ge ($i - 3); $j--) {
-                if ("$($all[$j])" -match 'expert cache ([\d.]+)% hit') { $r.Cache = "$($Matches[1])%"; break }
-            }
-            break
-        }
-    }
-    $script:LastSummaryCache = @{ Key = $key; Value = $r }
-    return $r
-}
-
 function Get-LiveNow($lines) {
     # The newest progress line, and only that line: what the model is doing at
     # this moment. A read, a thinking tick, a tool call or an answer tick, each
@@ -201,89 +147,34 @@ function Open-ChatPage {
 }
 
 function Screen-Server($lay) {
-    # Three bands, one label column, one blank line between them: state, this
-    # request, the log. The log is the model's own log, so the page that shows
-    # the model is also the page that shows what it is doing.
+    # One plain log: the model's own, in order. The first line says the state
+    # and where the page is; everything under it is what the engine and the
+    # server wrote. There is no load panel and no summary block to read twice.
     $body = New-Object System.Collections.ArrayList
     $r = Get-RunStatus
     $si = $r.Info
-    $lines = @($script:RunTail.Lines)
 
     $head = (" " * $script:Gutter) + (C $r.Col $r.Word)
-    if ($si -and $si.Running -and $si.Port) { $head += "   " + (Mute (":" + $si.Port)) }
-    [void]$body.Add($head)
     if ($si -and $si.Running -and $si.Port) {
-        $url = "http://127.0.0.1:" + $si.Port + "/"
-        [void]$body.Add((Field "chat" ((C $script:Accent $url) + (Mute "   B opens it"))))
+        $head += "   " + (Mute (":" + $si.Port))
+        $head += "   " + (C $script:Accent ("http://127.0.0.1:" + $si.Port + "/")) + (Mute "   B opens it")
     }
+    [void]$body.Add($head)
     if ($r.Kind -eq "failed" -and "$($r.Detail)") {
         [void]$body.Add((Field "reason" (C $script:Bad (Trunc-End $r.Detail (Field-Room $lay.Inner)))))
     }
 
-    $now = Get-LiveNow $lines
-    $last = Get-LastSummary $lines
-    $phase = "$($now.Phase)"
     if ($r.Kind -eq "off") {
         [void]$body.Add("")
         [void]$body.Add((Pad (C $script:Text "No model is loaded.")))
         [void]$body.Add((Pad (Mute "Enter on Launchers loads the selected model.")))
-        $hint = (Get-ScreenHints "Server" $lay.Inner)
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-        return @{ Body = @($body); Hint = $hint; Title = "Server" }
+        return @{ Body = @($body); Hint = (Get-ScreenHints "Server" $lay.Inner); Title = "Server" }
     }
 
-    # Fixed label rows, one number per row, right-aligned so a digit never
-    # shifts its neighbour. The header says the broad state; this row says the
-    # detail, once.
-    [void]$body.Add("")
-    if ($phase -eq "prefill") {
-        [void]$body.Add((Field "now" (C $script:Accent "reading the prompt")))
-        $toks = (PadL (Srv-Num $now.N) 7) + (Mute " / ") + (PadL (Srv-Num $now.M) 7)
-        $cell = (C $script:Text $toks) + (Mute " tokens")
-        if ("$($now.Sec)") { $cell += (Mute ("   " + (PadL ("$($now.Sec) s") 6))) }
-        [void]$body.Add((Field "prompt" $cell))
-        if ("$($now.Rate)") { [void]$body.Add((Field "rate" ((C $script:Text (PadL (Fmt-RateNum $now.Rate) 6)) + (Mute " tok/s")))) }
-    } elseif ($phase -in @("thinking", "answering", "tool")) {
-        $what = "$($now.Phase)"
-        if ($what -eq "tool") { $what = "writing a tool call" }
-        [void]$body.Add((Field "now" (C $script:Accent $what)))
-        $toks = (PadL (Srv-Num $now.N) 7) + (Mute " / ") + (PadL (Srv-Num $now.M) 7)
-        $cell = (C $script:Text $toks) + (Mute " tokens")
-        if ("$($now.Sec)") { $cell += (Mute ("   " + (PadL ("$($now.Sec) s") 6))) }
-        [void]$body.Add((Field "tokens" $cell))
-        if ("$($now.Rate)") { [void]$body.Add((Field "rate" ((C $script:Text (PadL (Fmt-RateNum $now.Rate) 6)) + (Mute " tok/s")))) }
-    } elseif ($r.Kind -eq "loading" -or $r.Kind -eq "starting") {
-        $secs = Get-RunSeconds $r
-        $wait = "reading the model"
-        if ($r.Kind -eq "starting") { $wait = "waiting for the server" }
-        $cell = (C $r.Col (Get-RunDot $r)) + " " + (Mute $wait)
-        if ($secs -ge 1) { $cell += (Mute ("   " + (PadL ("$secs s") 6))) }
-        [void]$body.Add((Field "now" $cell))
-    }
-
-    if ($last) {
-        [void]$body.Add("")
-        [void]$body.Add((Section "LAST REQUEST"))
-        $line1 = (C $script:Text (PadL (Srv-Num $last.Prompt) 8)) + (Mute " prompt   ") +
-                 (C $script:Text (PadL (Srv-Num $last.Cached) 8)) + (Mute " cached   ") +
-                 (C $script:Text (PadL (Srv-Num $last.New) 6)) + (Mute " new")
-        [void]$body.Add((Field "tokens" $line1))
-        $line2 = (C $script:Text (PadL (Srv-Num $last.Output) 6)) + (Mute " out   ") +
-                 (C $script:Text (PadL (Fmt-RateNum $last.Decode) 6)) + (Mute " tok/s decode")
-        if ("$($last.Cache)") { $line2 += (Mute "   ") + (C $script:Text $last.Cache) + (Mute " cache") }
-        [void]$body.Add((Field "output" $line2))
-        $secs = ([Math]::Round($last.Ms / 1000.0, 1)).ToString("0.0", [Globalization.CultureInfo]::InvariantCulture)
-        if ([int]$last.Cached -eq 0) {
-            [void]$body.Add((Field "read" ((C $script:Text (PadL (Fmt-RateNum $last.Prefill) 6)) + (Mute (" tok/s   " + $secs + " s")))))
-        } else {
-            [void]$body.Add((Field "read" ((Mute "from cache   ") + (Mute ($secs + " s to append the new tokens")))))
-        }
-    }
-
-    # The log fills what is left. It follows the end until the user scrolls up;
-    # Enter opens the full Logs page for history and search.
-    [void]$body.Add("")
-    $room = [Math]::Max(0, $lay.Body - $body.Count - 1)
+    # The log takes every row left after the one state line. It follows the end
+    # until the user scrolls up; that position is printed on the state line.
+    $room = [Math]::Max(1, $lay.Body - $body.Count)
     $rows = @(Get-RunLogRows ($lay.Inner - 2) 4000)
     $maxOff = [Math]::Max(0, $rows.Count - $room)
     $off = 0
@@ -292,28 +183,28 @@ function Screen-Server($lay) {
     if ($off -lt 0) { $off = 0 }
     $script:SrvOff = $off
     $script:SrvPage = $room
-    $meta = "following"
-    $file = ""
-    if ($si -and $si.Running) { $file = Get-RunLogPath $si }
-    if ($file) { $meta = "following   " + (Split-Path -Leaf $file) }
-    if ($off -gt 0) { $meta = "paused " + $off + " from the end   end follows   " + (Split-Path -Leaf $file) }
-    [void]$body.Add((Section "LOG" $meta))
     if ($rows.Count -eq 0) {
-        [void]$body.Add((Pad (Mute "The log appears here while the model starts.")))
+        [void]$body.Add((Pad (Mute "waiting for the model to write its first line ...")))
     } else {
         $end = $rows.Count - $off
         $start = [Math]::Max(0, $end - $room)
         for ($i = $start; $i -lt $end; $i++) { [void]$body.Add("  " + $rows[$i]) }
     }
+    if ($off -gt 0) {
+        $body[0] = "$($body[0])" + (Mute ("   paused " + $off + " from the end   end follows"))
+    }
 
     if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
     while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
-    $hint = (Get-ScreenHints "Server" $lay.Inner)
-    return @{ Body = @($body); Hint = $hint; Title = "Server" }
+    return @{ Body = @($body); Hint = (Get-ScreenHints "Server" $lay.Inner); Title = "Server" }
 }
 
 function Open-RunLog {
     # The one log view is the Logs tab. Enter here opens it on this run's file.
+    if (-not (Test-RunLogsOn)) {
+        Toast "run logs are off: Settings, L turns them on"
+        return
+    }
     $file = ""
     $si = Get-ServerInfoCached
     if ($si.Running) { $file = Get-RunLogPath $si }
@@ -325,6 +216,7 @@ function Open-RunLog {
     }
     $script:LogSel = $at
     $script:LogRowsOff = 0
+    $script:LogOpen = $true
     $script:Tab = "Logs"
 }
 
@@ -350,7 +242,17 @@ function Handle-ServerKey($k) {
     if ($kc -eq "R") { $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }; $script:LiveAt = [datetime]::MinValue; Toast "refreshed"; return $true }
     if ($kc -eq "B") { Open-ChatPage; return $true }
     if ($kn -eq "Enter") { Open-RunLog; return $true }
-    if ($kc -eq "X") { Request-Stop; return $true }
+    if ($kc -eq "X") {
+        # While a model is starting there is no server to stop yet: X cancels
+        # the start instead of answering "nothing is running".
+        $t = $script:Task
+        if ($t -and -not $t.Done -and -not $t.Build) {
+            $script:Confirm = @{ Text = "cancel this start? work already done is kept"; Kind = "cancel-task" }
+            return $true
+        }
+        Request-Stop
+        return $true
+    }
     # The log is this page's one list: scroll it in place, the end follows.
     $page = 0
     if ($null -ne $script:SrvPage) { $page = [int]$script:SrvPage }

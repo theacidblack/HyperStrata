@@ -98,59 +98,85 @@ function Start-SetupScan([string]$dir) {
     $sb = {
         param($Dir, $LabCode, $ProgressFile, $ResultFile)
         $ErrorActionPreference = "Stop"
-        # The job is a fresh PowerShell: the two readers come from the lab's
-        # own files, so the scan uses the same header reader as the lab.
-        . (Join-Path $LabCode "gguf.ps1")
-        . (Join-Path $LabCode "data.ps1")
-        $found = @()
-        try {
-            # -Depth 3 bounds a loop in a folder junction: the walk returns.
-            foreach ($f in @(Get-ChildItem -LiteralPath $Dir -Recurse -Filter *.gguf -File -ErrorAction SilentlyContinue -Depth 3)) {
-                if ($f.Name -match '(?i)dspark|^mmproj|mmproj-') { continue }
-                if ($f.Name -match '(?i)-0000[0-9]-of-|\.part$') { continue }
-                if ($f.Length -lt 200MB) { continue }
-                $found += $f
-            }
-        } catch { }
-        $total = @($found).Count
-        Set-Content -LiteralPath $ProgressFile -Value ("0/" + $total) -Encoding ASCII
-        $out = @()
-        $n = 0
-        foreach ($f in $found) {
-            # A file another process holds open, a short or damaged header, and
-            # a file that is not a GGUF at all each end as a stated result, not
-            # an exception. They are unreadable, never "wrong architecture".
-            $problem = ""
-            $arch = ""
-            $magic = ""
+        # The job is a fresh PowerShell. archs.ps1 loads first because the family
+        # guess reads its table; when it was left out the job died on its first
+        # file and the screen said only "the scan did not finish".
+        function Write-ScanError($msg) {
             try {
-                $fs = [IO.File]::Open($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-                try {
-                    $buf = New-Object byte[] 4
-                    $got = $fs.Read($buf, 0, 4)
-                    if ($got -eq 4) { $magic = [Text.Encoding]::ASCII.GetString($buf) }
-                } finally { $fs.Dispose() }
-            } catch {
-                $problem = "the file is locked or unreadable"
-            }
-            if (-not $problem) {
-                if ($magic -ne "GGUF") { $problem = "the file is not a GGUF" }
-                else {
-                    try { $arch = "$(Read-GgufArch $f.FullName)" } catch { $arch = "" }
-                    if (-not $arch) { $problem = "the header is truncated or has no architecture" }
-                }
-            }
-            $mm = ""
-            if ($arch) { try { $mm = "$(Find-Mmproj $f.FullName)" } catch { $mm = "" } }
-            $out += [pscustomobject]@{
-                Path = $f.FullName; Name = $f.Name; Family = (Get-FamilyGuess $f.Name)
-                GB = [math]::Round($f.Length / 1GB, 2); Arch = $arch; Mmproj = $mm; Problem = $problem
-            }
-            $n++
-            Set-Content -LiteralPath $ProgressFile -Value ($n.ToString() + "/" + $total) -Encoding ASCII
+                $o = [pscustomobject]@{ Error = "$msg" }
+                Set-Content -LiteralPath $ResultFile -Value (ConvertTo-Json -InputObject $o -Depth 3) -Encoding UTF8
+            } catch { }
         }
-        $json = ConvertTo-Json -InputObject @($out) -Depth 4
-        Set-Content -LiteralPath $ResultFile -Value $json -Encoding UTF8
+        try {
+            . (Join-Path $LabCode "archs.ps1")
+            . (Join-Path $LabCode "gguf.ps1")
+            . (Join-Path $LabCode "data.ps1")
+        } catch {
+            Write-ScanError ("the scan could not load the lab's readers: " + $_.Exception.Message)
+            return
+        }
+        try {
+            $found = @()
+            try {
+                # -Depth 3 bounds a loop in a folder junction: the walk returns.
+                foreach ($f in @(Get-ChildItem -LiteralPath $Dir -Recurse -Filter *.gguf -File -ErrorAction SilentlyContinue -Depth 3)) {
+                    if ($f.Name -match '(?i)dspark|^mmproj|mmproj-') { continue }
+                    if ($f.Name -match '(?i)-0000[0-9]-of-|\.part$') { continue }
+                    if ($f.Length -lt 200MB) { continue }
+                    $found += $f
+                }
+            } catch { }
+            $total = @($found).Count
+            Set-Content -LiteralPath $ProgressFile -Value ("0/" + $total) -Encoding ASCII
+            $out = @()
+            $n = 0
+            foreach ($f in $found) {
+                # A file another process holds open, a short or damaged header, and
+                # a file that is not a GGUF at all each end as a stated result, not
+                # an exception. They are unreadable, never "wrong architecture".
+                $problem = ""
+                $arch = ""
+                $magic = ""
+                $mm = ""
+                $fam = ""
+                try {
+                    try {
+                        $fs = [IO.File]::Open($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+                        try {
+                            $buf = New-Object byte[] 4
+                            $got = $fs.Read($buf, 0, 4)
+                            if ($got -eq 4) { $magic = [Text.Encoding]::ASCII.GetString($buf) }
+                        } finally { $fs.Dispose() }
+                    } catch {
+                        $problem = "the file is locked or unreadable"
+                    }
+                    if (-not $problem) {
+                        if ($magic -ne "GGUF") { $problem = "the file is not a GGUF" }
+                        else {
+                            try { $arch = "$(Read-GgufArch $f.FullName)" } catch { $arch = "" }
+                            if (-not $arch) { $problem = "the header is truncated or has no architecture" }
+                        }
+                    }
+                    if (-not $problem) {
+                        try { $fam = "$(Get-FamilyGuess $f.Name)" } catch { $fam = "" }
+                        if ($arch) { try { $mm = "$(Find-Mmproj $f.FullName)" } catch { $mm = "" } }
+                    }
+                } catch {
+                    if (-not $problem) { $problem = "the file could not be read: " + $_.Exception.Message }
+                }
+                # One unreadable file is a row with a reason, never the end of the scan.
+                $out += [pscustomobject]@{
+                    Path = $f.FullName; Name = $f.Name; Family = $fam
+                    GB = [math]::Round($f.Length / 1GB, 2); Arch = $arch; Mmproj = $mm; Problem = $problem
+                }
+                $n++
+                Set-Content -LiteralPath $ProgressFile -Value ($n.ToString() + "/" + $total) -Encoding ASCII
+            }
+            $json = ConvertTo-Json -InputObject @($out) -Depth 4
+            Set-Content -LiteralPath $ResultFile -Value $json -Encoding UTF8
+        } catch {
+            Write-ScanError ("the scan stopped: " + $_.Exception.Message)
+        }
     }
     try { $job = Start-Job -Name ("lab-scan-" + $PID) -ScriptBlock $sb -ArgumentList $dir, $LabCode, $progress, $result } catch { $job = $null }
     $s.Stage = "scanning"
@@ -210,6 +236,14 @@ function Complete-SetupScan($files) {
     $s.Unreadable = @($unreadable).Count
     $s.Skipped = @($s.Files).Count - @($runnable).Count - @($unreadable).Count
     if ($s.Skipped -lt 0) { $s.Skipped = 0 }
+    # Remember the folder that was just scanned, so the next "O" opens on it and
+    # an empty list can name it instead of asking the owner to find it again.
+    if ("$($s.Scanned)" -and (Test-Path -LiteralPath "$($s.Scanned)")) {
+        try { [void](Add-ModelFolder "$($s.Scanned)") } catch { }
+    }
+    # The scan can finish before the catalog was ever read (a first start whose
+    # catalog file was missing), so the list is loaded here rather than assumed.
+    if (-not $script:Cat) { $script:Cat = Get-Catalog }
     $script:Cat.models = @(Sync-CatalogFromFiles $runnable)
     # Discovery creates one text launcher per runnable file from its arch
     # preset. Pictures are opt in on that row, so a rescan never adds a second
@@ -250,28 +284,52 @@ function Update-SetupScan {
         try {
             foreach ($e in @($job.ChildJobs[0].Error)) { if ("$e") { $err = "$e" } }
         } catch { }
+        # A job that dies of a terminating error records the reason here and
+        # leaves Error empty, so the reason is the only witness left.
+        if (-not $err) {
+            try {
+                $r = $job.ChildJobs[0].JobStateInfo.Reason
+                if ($r) { $err = "$($r.Exception.Message)"; if (-not $err) { $err = "$r" } }
+            } catch { }
+        }
         try { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } catch { }
     }
     $files = @()
     $readErr = ""
-    if (Test-Path -LiteralPath $sn.Result) {
+    $hasResult = Test-Path -LiteralPath $sn.Result
+    if ($hasResult) {
         try {
             $raw = "$(Get-Content -LiteralPath $sn.Result -Raw -ErrorAction Stop)"
             if ($raw.Trim()) {
                 # Windows PowerShell 5.1 hands a JSON array back as one object,
                 # so @() must wrap the parsed value, not the pipeline.
                 $parsed = $raw | ConvertFrom-Json
-                if ($null -ne $parsed) { $files = @($parsed) }
+                # The job writes one object with an Error field when it cannot
+                # finish, so a failed scan arrives with its own reason.
+                $er = ""
+                if ($parsed -and -not ($parsed -is [array])) {
+                    try { $er = "$($parsed.Error)" } catch { $er = "" }
+                }
+                if ($er) { $readErr = $er }
+                elseif ($null -ne $parsed) { $files = @($parsed) }
             }
         } catch { $readErr = $_.Exception.Message }
     }
+    $state = ""
+    if ($job) { $state = "$($job.State)" }
     $script:SetupScan = $null
     foreach ($f in @($sn.Progress, $sn.Result)) {
         try { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } catch { }
     }
     $why = $readErr
-    if (-not $why -and $job -and "$($job.State)" -eq "Failed") { $why = $err }
-    if (-not $why -and $job -and "$($job.State)" -ne "Completed") { $why = "the scan did not finish" }
+    if (-not $why -and $job -and $state -eq "Failed") { $why = $err }
+    # The result file is the job's own last act, so its presence means the scan finished. The job
+    # object's state is not a reliable witness: a stop, a removal or a lost child job has reported
+    # "did not finish" over a scan whose result was already on disk.
+    if (-not $why -and -not $hasResult -and $state -ne "Completed") {
+        if ($err) { $why = $err } elseif ($state) { $why = "the scan did not finish (" + $state.ToLowerInvariant() + ")" }
+        else { $why = "the scan did not finish" }
+    }
     if ($why) {
         $s.Stage = "match"
         $s.Files = @()
@@ -279,7 +337,185 @@ function Update-SetupScan {
         Toast ("scan stopped: " + $why)
         return
     }
-    Complete-SetupScan $files
+    try { Complete-SetupScan $files }
+    catch {
+        # A catalog that cannot be written is one sentence on the setup page,
+        # never a dead event loop.
+        $s.Stage = "match"
+        $s.ScanNote = "the scan finished, but the launchers could not be saved: " + $_.Exception.Message
+        Toast ("could not save launchers: " + $_.Exception.Message)
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Scan check: drives the real job path on a synthetic folder, so a reader the
+# job forgets to load, a filter that stops working, or a scan that dies on one
+# bad file is caught here instead of by the owner.
+# ---------------------------------------------------------------------------
+
+function New-TestGguf([string]$path, [string]$arch, [long]$size = 210MB) {
+    $dir = Split-Path -Parent $path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $fs = [IO.File]::Create($path)
+    try {
+        $bw = New-Object IO.BinaryWriter($fs)
+        $bw.Write([Text.Encoding]::ASCII.GetBytes("GGUF"))
+        $bw.Write([uint32]3)
+        $bw.Write([uint64]0)
+        $bw.Write([uint64]1)
+        $k = [Text.Encoding]::UTF8.GetBytes("general.architecture")
+        $bw.Write([uint64]$k.Length)
+        $bw.Write($k)
+        $bw.Write([uint32]8)
+        $v = [Text.Encoding]::UTF8.GetBytes($arch)
+        $bw.Write([uint64]$v.Length)
+        $bw.Write($v)
+        $bw.Flush()
+        $fs.SetLength($size)
+    } finally { $fs.Dispose() }
+    return $path
+}
+
+function Invoke-TestScan([string]$dir, [int]$TimeoutSec = 180) {
+    $script:Setup = @{
+        Stage = ""; Scanned = ""; Files = @(); Sel = 0; Matched = 0; Skipped = 0; Unreadable = 0
+        ScanCount = 0; ScanTotal = 0; ScanNote = ""; Folders = @(); Step = 0
+    }
+    Start-SetupScan $dir
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ($script:SetupScan -and (Get-Date) -lt $deadline) {
+        Update-SetupScan
+        if ($script:Setup.ScanNote) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if ($script:SetupScan) { Update-SetupScan }
+    return $script:Setup
+}
+
+function Show-ScanCheck {
+    $keep = @{
+        Env = $env:LAB_HOME; Home = $script:LabHome; Cat = $script:UserCatalog; Build = $script:BuildCfg
+        Set = $script:SettingsFile; Logs = $script:Logs; Packs = $script:Packs; Bak = $script:BackupDir
+        Catalog = $script:Cat; Setup = $script:Setup; Scan = $script:SetupScan
+    }
+    $th = New-TestHome
+    Use-TestHome $th
+    # The owner's catalog was copied into the test home; the check needs a known
+    # starting point, so it begins from an empty list.
+    Set-Content -LiteralPath (Join-Path $th.Home "models.json") -Value '{"models":[]}' -Encoding UTF8
+    $script:Cat = Get-Catalog
+    $fails = 0
+    $done = 0
+    $say = {
+        param([bool]$ok, [string]$what, [string]$why)
+        if ($ok) { Write-Host ("  ok   " + $what) }
+        else { Write-Host ("  FAIL " + $what + " - " + $why); $script:ScanCheckFails++ }
+    }
+    $script:ScanCheckFails = 0
+    $root = Join-Path $th.Home "models"
+    $lock = $null
+    try {
+        # One of each case a real folder holds.
+        New-TestGguf (Join-Path $root "good-inkling.gguf") "inkling2" | Out-Null
+        New-TestGguf (Join-Path $root "Qwen3.6-35B-A3B-test.gguf") "qwen35moe" | Out-Null
+        New-TestGguf (Join-Path $root "nested\deep\deeper\nested.gguf") "flint" | Out-Null
+        # A readable GGUF of an arch this engine does not run.
+        New-TestGguf (Join-Path $root "unsupported.gguf") "llama" | Out-Null
+        # Not a GGUF at all.
+        $junk = Join-Path $root "junk.gguf"
+        $fs = [IO.File]::Create($junk); $fs.SetLength(210MB); $fs.Dispose()
+        # Held open with no sharing, so the scan sees a locked file, not a crash.
+        $locked = New-TestGguf (Join-Path $root "locked.gguf") "inkling2"
+        $lock = [IO.File]::Open($locked, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        # A non-ASCII leaf name must survive the job and the JSON file.
+        $uni = Join-Path $root ("mod" + [char]0x00E9 + "le.gguf")
+        New-TestGguf $uni "inkling2" | Out-Null
+        # Filtered: too small, a picture projector, a split part, a temp part.
+        New-TestGguf (Join-Path $root "small.gguf") "inkling2" 10MB | Out-Null
+        New-TestGguf (Join-Path $root "mmproj-inkling.gguf") "clip" | Out-Null
+        New-TestGguf (Join-Path $root "big-00001-of-00002.gguf") "inkling2" | Out-Null
+        $part = Join-Path $root "half.part"; $fs = [IO.File]::Create($part); $fs.SetLength(210MB); $fs.Dispose()
+
+        $s = Invoke-TestScan $root
+        $files = @($s.Files)
+        $by = @{}
+        foreach ($f in $files) { $by["$($f.Name)"] = $f }
+
+        & $say (("$($s.ScanNote)" -eq "")) "the scan finishes with no note" ("note: " + $s.ScanNote)
+        & $say (("$($s.Stage)" -eq "match")) "the scan reaches the match stage" ("stage: " + $s.Stage)
+        & $say (($files.Count -eq 7)) "seven files listed" ("listed " + $files.Count + ": " + (@($files | ForEach-Object { $_.Name }) -join ", "))
+        & $say (($by.ContainsKey("good-inkling.gguf") -and $by["good-inkling.gguf"].Arch -eq "inkling2")) "a GGUF's own architecture is read" ("arch: " + $(if ($by.ContainsKey("good-inkling.gguf")) { $by["good-inkling.gguf"].Arch } else { "missing" }))
+        & $say (($by.ContainsKey("Qwen3.6-35B-A3B-test.gguf") -and $by["Qwen3.6-35B-A3B-test.gguf"].Family -eq "qwen36")) "the family comes from the arch table" ("family: " + $(if ($by.ContainsKey("Qwen3.6-35B-A3B-test.gguf")) { $by["Qwen3.6-35B-A3B-test.gguf"].Family } else { "missing" }))
+        & $say ($by.ContainsKey("nested.gguf")) "a file three folders down is found" "not listed"
+        & $say (($by.ContainsKey("junk.gguf") -and $by["junk.gguf"].Problem -match "not a GGUF")) "a junk file is a stated row" ("problem: " + $(if ($by.ContainsKey("junk.gguf")) { $by["junk.gguf"].Problem } else { "missing" }))
+        & $say (($by.ContainsKey("locked.gguf") -and $by["locked.gguf"].Problem -match "locked")) "a locked file is a stated row" ("problem: " + $(if ($by.ContainsKey("locked.gguf")) { $by["locked.gguf"].Problem } else { "missing" }))
+        & $say ($by.ContainsKey(("mod" + [char]0x00E9 + "le.gguf"))) "a non-ASCII name survives" "not listed"
+        & $say (-not $by.ContainsKey("small.gguf")) "a file under 200 MB is skipped" "it was listed"
+        & $say (-not $by.ContainsKey("mmproj-inkling.gguf")) "a picture projector is skipped" "it was listed"
+        & $say (-not $by.ContainsKey("big-00001-of-00002.gguf")) "a split part is skipped" "it was listed"
+        & $say (-not $by.ContainsKey("half.part")) "a .part file is skipped" "it was listed"
+        & $say (($s.Unreadable -eq 2)) "two unreadable rows counted" ("unreadable: " + $s.Unreadable)
+        & $say (($s.Skipped -eq 1)) "one readable row is not a supported arch" ("skipped: " + $s.Skipped)
+        & $say ((@($script:Cat.models).Count -eq 4)) "the catalog took the four supported files" ("rows: " + @($script:Cat.models).Count)
+        # The shipped decode lever is per arch: Inkling and Flint route two experts
+        # a token, so 2 is free; Qwen routes eight and keeps 6 (2 drops six of
+        # eight and the answer turns to token soup). The canonical check below
+        # pins the exact value for each arch.
+        # Inkling's prefill arm is lookup 2 plus the BF16 loop controllers. A new
+        # launcher built without them reads ~450 t/s instead of ~1100.
+        # The canonical launcher per arch: the flags a created row must carry,
+        # so a user builds on the shipped tuning instead of a bare default.
+        $canon = @{
+            "qwen35moe" = @{ "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-rotate" = "on"; "--prompt-batch" = "1024"; "--window" = "8"; "--lookup" = "8"; "--tail-skip" = "2"; "--expert-swaps" = "64" }
+            "flint"     = @{ "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-rotate" = "on"; "--prompt-batch" = "1024"; "--window" = "1"; "--lookup" = "0"; "--tail-skip" = "2"; "--expert-swaps" = "64" }
+            "inkling2"  = @{ "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-rotate" = "on"; "--prompt-batch" = "1024"; "--window" = "1"; "--lookup" = "2"; "--tail-skip" = "2"; "--expert-swaps" = "64"; "--attn-requant" = "q5_0"; "--loop-bf16" = "on" }
+        }
+        $drift = @()
+        foreach ($r in @($script:Cat.models)) {
+            $want = $canon["$($r.arch)"]
+            if (-not $want) { continue }
+            $mp = Convert-ArgsToMap $r
+            foreach ($k in $want.Keys) {
+                if ("$($mp[$k])" -ne "$($want[$k])") { $drift += "$($r.family) $k=$(if ("$($mp[$k])") { $mp[$k] } else { 'absent' }) want $($want[$k])" }
+            }
+            # Qwen3.6's template keeps an earlier turn's thinking: the row ships on.
+            if ("$($r.arch)" -eq "qwen35moe" -and -not (Test-RowOn (Get-RowField $r "preserve_thinking"))) {
+                $drift += "$($r.family) preserve_thinking off"
+            }
+        }
+        & $say ($drift.Count -eq 0) "a created launcher matches its arch's canonical flags" ($drift -join "; ")
+
+        # A folder that is not there must end as an empty list, not an error.
+        $s = Invoke-TestScan (Join-Path $root "no-such-folder")
+        & $say (("$($s.ScanNote)" -eq "") -and @($s.Files).Count -eq 0) "a missing folder scans to nothing" ("note: " + $s.ScanNote + " files: " + @($s.Files).Count)
+
+        # With the folder list cleared, setup still offers the folder the catalog
+        # rows came from, so "O" can rescan without hunting for it again.
+        Save-ModelFolders @()
+        $mode = $script:Mode
+        Start-Setup
+        $offered = @($script:Setup.Folders)
+        $script:Mode = $mode
+        $script:Setup = $null
+        & $say (($offered.Count -eq 1 -and "$($offered[0])" -eq $root)) "setup offers the folder the models came from" ("offered: " + ($offered -join ", "))
+    } finally {
+        if ($lock) { try { $lock.Dispose() } catch { } }
+    }
+    $fails = $script:ScanCheckFails
+    $script:Cat = $keep.Catalog
+    $script:Setup = $keep.Setup
+    $script:SetupScan = $keep.Scan
+    $env:LAB_HOME = $keep.Env
+    $script:LabHome = $keep.Home
+    $script:UserCatalog = $keep.Cat
+    $script:BuildCfg = $keep.Build
+    $script:SettingsFile = $keep.Set
+    $script:Logs = $keep.Logs
+    $script:Packs = $keep.Packs
+    $script:BackupDir = $keep.Bak
+    Remove-TestHome $th
+    Write-Host ("scan:  19 checks, " + $fails + " failed")
+    return ($fails -eq 0)
 }
 
 function Get-ForegroundWindow {
@@ -373,6 +609,26 @@ function Start-Setup {
     $script:Onboard = $null
     $folders = @(Get-ModelFolders) + @(Get-SearchRoots)
     $folders = @($folders | Select-Object -Unique)
+    # No folder remembered (the list was cleared, or this is a fresh home): the
+    # rows that are already in the catalog know where they came from, so the one
+    # folder that holds all of them is offered instead of an empty screen.
+    if ($folders.Count -eq 0) {
+        if (-not $script:Cat) { $script:Cat = Get-Catalog }
+        $dirs = @()
+        foreach ($m in @($script:Cat.models)) {
+            if ($m.gguf -and (Test-Path -LiteralPath "$($m.gguf)")) { $dirs += (Split-Path -Parent "$($m.gguf)") }
+        }
+        $dirs = @($dirs | Select-Object -Unique)
+        if ($dirs.Count -gt 0) {
+            $common = $dirs[0]
+            foreach ($d in $dirs) {
+                while ($common -and -not $d.StartsWith($common, [StringComparison]::OrdinalIgnoreCase)) {
+                    $common = Split-Path -Parent $common
+                }
+            }
+            if ($common -and (Test-Path -LiteralPath $common)) { $folders = @($common) }
+        }
+    }
     $script:Setup = @{ Stage = "folder"; FolderSel = 0; Folders = @($folders); Files = @(); Sel = 0; Scanned = ""; Matched = 0; Skipped = 0; Unreadable = 0; ScanCount = 0; ScanTotal = 0; ScanNote = ""; BrowsePath = ""; BrowseSel = 0; BrowseItems = @() }
     $script:Mode = "setup"
     $script:Focus = "body"

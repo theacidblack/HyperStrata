@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- 2026-11-29: A new launcher is auto-tuned. `New-ModelFlags` no longer writes a fixed
+  `--vram-reserve-mib 256` or `--phase-swap 0,0`: both stay blank, so the engine sizes the
+  reserve and the swap from the card, and a fresh launcher uses the VRAM it has. A blank
+  field now removes its flag from the args instead of keeping the old value, and applying a
+  standard preset takes a fixed value an older launcher carried out of the args with it.
+- 2026-11-29: Launchers can be renamed and copied from the list. The editor's first field is
+  `name`; `Y` on Launchers or Models copies the selected launcher under a new name, so one
+  model file can carry a 131k and a 262k launcher, or a text and a pictures launcher, each
+  with its own tuning.
 - 2026-11-29: A first-time install now has a written path. `docs/INSTALL.md` names every installer
   with a link, every checkbox that must be ticked, the CUDA toolkit for each card, where to
   download a model file, and how to send the first message. The front page, the quick start and

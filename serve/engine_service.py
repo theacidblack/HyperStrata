@@ -509,6 +509,8 @@ class StrataEngine:
         if lazy:
             return
         self.unloaded = False            # `ended` stays True until READY (below): not alive while starting (#344)
+        if log:                          # a cleaned temp folder must not stop the engine from starting
+            os.makedirs(os.path.dirname(os.path.abspath(log)), exist_ok=True)
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
         loading = threading.Event()                     # set once READY: the narrator below stops
         log_start = os.path.getsize(log) if log else 0  # where this start's lines begin (start_failure_hint)

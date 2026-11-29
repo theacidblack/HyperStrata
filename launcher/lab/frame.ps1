@@ -267,17 +267,20 @@ function Get-Header($lay, [string]$title) {
 function Get-TabBar($lay) {
     $e = $script:E
     $active = $script:Tab
-    $key = "$($lay.W)|$($lay.Inner)|$($lay.NarrowBar)|$active|$($script:Ansi)"
+    $logOn = (Test-RunLogsOn)
+    $tabs = @(Get-VisibleTabs)
+    $shorts = @(Get-VisibleTabShort)
+    $key = "$($lay.W)|$($lay.Inner)|$($lay.NarrowBar)|$active|$($script:Ansi)|$logOn"
     if ($script:TabBarKey -eq $key) { return $script:TabBarLine }
     if ($lay.NarrowBar) {
         # Same tab names at every width, shortened only. A/D and Tab move this
         # list, so a narrow window never changes the language of the bar.
         $short = ""
-        for ($i = 0; $i -lt $script:Tabs.Count; $i++) {
-            $n = "$($script:Tabs[$i])"
-            if ($i -lt $script:TabShort.Count) { $n = "$($script:TabShort[$i])" }
+        for ($i = 0; $i -lt $tabs.Count; $i++) {
+            $n = "$($tabs[$i])"
+            if ($i -lt $shorts.Count) { $n = "$($shorts[$i])" }
             $piece = " " + $n + " "
-            if ($script:Tabs[$i] -eq $active) { $short += (BG $script:SelBg $piece $script:Accent) }
+            if ($tabs[$i] -eq $active) { $short += (BG $script:SelBg $piece $script:Accent) }
             else { $short += (C $script:Muted $piece) }
         }
         $right = " Settings "
@@ -291,12 +294,12 @@ function Get-TabBar($lay) {
         }
         # Too tight for every name: one name and its place in the list.
         $name = "$active"
-        $at = [Array]::IndexOf($script:Tabs, $active)
-        if ($at -lt 0) { $at = [Array]::IndexOf($script:TabsRight, $active); if ($at -ge 0) { $name = "$active"; $at = $script:Tabs.Count } }
-        if ($at -ge 0 -and $at -lt $script:TabShort.Count) { $name = $script:TabShort[$at] }
+        $at = [Array]::IndexOf($tabs, $active)
+        if ($at -lt 0) { $at = [Array]::IndexOf($script:TabsRight, $active); if ($at -ge 0) { $name = "$active"; $at = $tabs.Count } }
+        if ($at -ge 0 -and $at -lt $shorts.Count) { $name = $shorts[$at] }
         if ($at -lt 0) { $at = 0 }
         $left = (BG $script:SelBg (" " + $name + " ") $script:Accent)
-        $left += (C $script:Muted ("   " + ($at + 1) + "/" + (@($script:Tabs).Count + @($script:TabsRight).Count)))
+        $left += (C $script:Muted ("   " + ($at + 1) + "/" + (@($tabs).Count + @($script:TabsRight).Count)))
         $script:TabBarKey = $key
         $script:TabBarLine = (Fit (" " + $left) $lay.Inner)
         return $script:TabBarLine
@@ -310,8 +313,8 @@ function Get-TabBar($lay) {
     $parts = ""
     if ($lay.W -ge 112) { $parts = " " }
     $pad = 0
-    for ($i = 0; $i -lt $script:Tabs.Count; $i++) {
-        $t = $script:Tabs[$i]
+    for ($i = 0; $i -lt $tabs.Count; $i++) {
+        $t = $tabs[$i]
         $num = ""
         if ($lay.W -ge 112) { $num = (C $script:Dim ([string]($i + 1))) + " " }
         if ($t -eq $active) {
@@ -319,7 +322,7 @@ function Get-TabBar($lay) {
         } else {
             $parts += $num + (C $script:Muted (" " + $t + " "))
         }
-        if ($i -lt $script:Tabs.Count - 1) { $parts += " " }
+        if ($i -lt $tabs.Count - 1) { $parts += " " }
         $pad = $i
     }
     $right = ""

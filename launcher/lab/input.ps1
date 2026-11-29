@@ -1,4 +1,4 @@
-# HyperStrata lab - keyboard, overlays and dispatch.
+﻿# HyperStrata lab - keyboard, overlays and dispatch.
 #
 # One rule set for every page: W/S move up and down, A/D move sideways only on
 # a page with a sideways axis and do nothing on the others. Tab is the only tab
@@ -15,7 +15,19 @@ function Get-KeyChar($k) {
 
 function Is-Shift($k) { return (($k.Modifiers -band [ConsoleModifiers]::Shift) -ne 0) }
 
-function Get-AllTabs { return @($script:Tabs) + @($script:TabsRight) }
+# Run logs are opt-in, so the Logs tab exists only when they are on. Every
+# list that walks the tabs reads these, never the raw table.
+function Get-VisibleTabs {
+    if (Test-RunLogsOn) { return @($script:Tabs) }
+    return @(@($script:Tabs) | Where-Object { $_ -ne "Logs" })
+}
+
+function Get-VisibleTabShort {
+    if (Test-RunLogsOn) { return @($script:TabShort) }
+    return @(@($script:TabShort) | Where-Object { $_ -ne "Logs" })
+}
+
+function Get-AllTabs { return @(Get-VisibleTabs) + @($script:TabsRight) }
 
 function Step-Tab([int]$d) {
     $all = @(Get-AllTabs)
@@ -111,6 +123,9 @@ function Clear-RunState {
     $script:RunTap = $null
     $script:RunTapAt = [datetime]::MinValue
     $script:SrvOff = 0
+    # With run logs off the run's files were only for the live view; the run is
+    # over, so they go with it.
+    Clear-RunTempLogs
 }
 
 function Request-Stop {
@@ -143,6 +158,8 @@ function Apply-Input($in, [string]$value) {
             }
             $old = $m.kv
             $m.kv = $pick
+            $kvRow = Get-FlagRowForField "kv"
+            if ($kvRow) { [void](Set-FlagRowValue $m $kvRow $pick) }
             try { Save-Catalog $script:Cat } catch {
                 $m.kv = $old
                 Toast ("the change was not saved: " + $_.Exception.Message)
@@ -165,6 +182,12 @@ function Apply-Input($in, [string]$value) {
         } else {
             $m.$key = $v
         }
+        # A field with an engine flag is written through the flag map as well, or
+        # the run config (built from that map) keeps the old number while the
+        # fields pane shows the new one.
+        $flagRow = $null
+        if (Get-Command Get-FlagRowForField -ErrorAction SilentlyContinue) { $flagRow = Get-FlagRowForField $key }
+        if ($flagRow) { [void](Set-FlagRowValue $m $flagRow "$($m.$key)") }
         try { Save-Catalog $script:Cat } catch {
             $m.$key = $old
             Toast ("the change was not saved: " + $_.Exception.Message)
@@ -325,9 +348,15 @@ function Handle-InputKey($k) {
     # than appending to it.
     if ($null -eq $in.Fresh) { $in.Fresh = ($in.Value.Length -gt 0) }
     if ($kn -eq "Escape") { $script:Edit = $null; return }
-    if ($kn -eq "Enter" -or ($kn -eq "S" -and (($k.Modifiers -band [ConsoleModifiers]::Control) -ne 0))) {
+    $ctrlS = ($kn -eq "S" -and (($k.Modifiers -band [ConsoleModifiers]::Control) -ne 0))
+    if ($kn -eq "Enter" -or $ctrlS) {
         $script:Edit = $null
         Apply-Input $in $in.Value
+        # Ctrl+S means save, not just apply. A preset field is written on the
+        # way out, so the key never leaves the change in memory only.
+        if ($ctrlS -and "$($in.Kind)" -eq "preset-field") {
+            if (Get-Command Save-PEdit -ErrorAction SilentlyContinue) { [void](Save-PEdit) }
+        }
         return
     }
     if ($kn -eq "Backspace") {
@@ -390,6 +419,7 @@ function Handle-ConfirmKey($k) {
                 # already running before this lab opened has no tree id, so it is
                 # left alone.
                 Stop-RunTreeNow
+                Clear-RunTempLogs
                 $script:Quit = $true
             }
             "stop" {
@@ -433,7 +463,14 @@ function Handle-ConfirmKey($k) {
                     Toast "that model is gone"
                 } else {
                     Remove-ModelByIndex $at
-                    Toast ("removed " + $c.Title)
+                    $back = ""
+                    foreach ($df in @(Get-ModelFolders)) { if (-not $back) { $back = "$df" } }
+                    if (@($script:Cat.models).Count -eq 0) {
+                        if ($back) { Toast ("removed " + $c.Title + "; O scans " + $back + " to add it back") }
+                        else { Toast ("removed " + $c.Title + "; O scans a folder to add it back") }
+                    } else {
+                        Toast ("removed " + $c.Title)
+                    }
                 }
             }
             "cancel-task" {

@@ -421,6 +421,16 @@ function Handle-DashboardKey($k) {
     if ($kn -eq "PageDown") { Move-Sel ([ref]$script:DashSel) $page $all.Count; return $true }
     if ($kn -eq "Home") { $script:DashSel = 0; return $true }
     if ($kn -eq "End") { $script:DashSel = [Math]::Max(0, $all.Count - 1); return $true }
+    # Copy the selected launcher under a new name: the way to keep the same file
+    # at two contexts, or one text launcher and one pictures launcher.
+    if ($kc -eq "Y") {
+        if ($all.Count -eq 0) { Toast "there is nothing to copy"; return $true }
+        if ($script:DashSel -lt 0 -or $script:DashSel -ge $all.Count) { Toast "nothing is selected"; return $true }
+        $src = $all[$script:DashSel]
+        $script:EditIndex = Get-ModelIndex $src
+        $script:Edit = @{ Prompt = "copy name"; Value = "$($src.name)-copy"; Kind = "copy"; Key = ""; Model = $src }
+        return $true
+    }
     if ($kn -eq "Enter") {
         if ($all.Count -eq 0) { $script:Tab = "Models"; return $true }
         $m = $all[$script:DashSel]

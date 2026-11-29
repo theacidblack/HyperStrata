@@ -54,6 +54,7 @@ $script:ScreenKeyMap = @{
             @{ Key = "c"; Action = "context"; HintKey = "c"; Hint = "context"; Class = "secondary" }
             @{ Key = "e"; Action = "edit"; HintKey = "e"; Hint = "edit"; Class = "secondary" }
             @{ Key = "n"; Action = "new"; HintKey = "n"; Hint = "new"; Class = "secondary" }
+            @{ Key = "y"; Action = "copy"; HintKey = "y"; Hint = "copy"; Class = "secondary" }
             @{ Key = "r"; Action = "reload"; HintKey = "r"; Hint = "reload"; Class = "secondary" }
             @{ Key = "x"; Action = "stop"; HintKey = "x"; Hint = "stop"; Class = "secondary" }
         )
@@ -62,6 +63,7 @@ $script:ScreenKeyMap = @{
         Handler = "Handle-ModelsKey"; List = $true; Horizontal = $false; Nav = "select"; EnterHint = "edit"; EscHint = ""; CanRemove = $true
         Keys = @(
             @{ Key = "l"; Action = "auto-launchers"; HintKey = "l"; Hint = "auto launchers"; Class = "primary" }
+            @{ Key = "y"; Action = "copy"; HintKey = "y"; Hint = "copy"; Class = "secondary" }
             @{ Key = "g"; Action = "all-models"; HintKey = "g"; Hint = "all models"; Class = "secondary" }
             @{ Key = "v"; Action = "pictures"; HintKey = "v"; Hint = "pictures"; Class = "secondary" }
             @{ Key = "c"; Action = "context"; HintKey = "c"; Hint = "context"; Class = "secondary" }

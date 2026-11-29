@@ -56,7 +56,7 @@ $script:FlagRegistry = @(
     @{ Name = "--expert-profile"; Kind = "text"; Group = "EXPERTS"; Arches = @(); Default = "the pack"; Src = "run";
        Help = "expert use counts: read to choose the cache, written on exit" },
     @{ Name = "--vram-reserve-mib"; Kind = "number"; Group = "EXPERTS"; Arches = @(); Default = "auto"; Field = "vram_reserve"; Step = 64;
-       Help = "VRAM left free beside the expert cache, 256 at least" },
+       Help = "VRAM left free beside the expert cache; auto follows the card, 128 at least" },
     @{ Name = "--vram-pool"; Kind = "switch"; Group = "EXPERTS"; Arches = @(); Default = "off";
        Help = "claim the card's VRAM once at load and move it between caches" },
     @{ Name = "--layer-split"; Kind = "text"; Group = "EXPERTS"; ArchFlags = $true; Default = "first card";
@@ -79,7 +79,7 @@ $script:FlagRegistry = @(
 
     @{ Name = "--window"; Kind = "number"; Group = "DECODE"; Arches = @(); Default = "8"; Field = "window"; Step = 1;
        Help = "the most tokens that go through the model at once" },
-    @{ Name = "--lookup"; Kind = "number"; Group = "DECODE"; Arches = @(); Default = "3"; Step = 1;
+    @{ Name = "--lookup"; Kind = "number"; Group = "DECODE"; Arches = @(); Default = "8"; Step = 1;
        Help = "guess what followed a repeat of the last N or more tokens" },
     @{ Name = "--no-draft"; Kind = "switch"; Group = "DECODE"; Arches = @(); Default = "off";
        Help = "do not run the block that guesses ahead" },

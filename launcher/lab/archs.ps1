@@ -1,4 +1,4 @@
-# HyperStrata lab - the model families the engine runs.
+﻿# HyperStrata lab - the model families the engine runs.
 #
 # One row per family. Every GGUF arch name, preset family name, display name,
 # KV format and per-arch policy the lab knows lives here, so a fourth family is
@@ -18,7 +18,12 @@
 #   NoVision      arch strings inside the family that read no pictures
 #   GdnMma        the arch sets STRATA_GDN_MMA in the run config
 #   RamExperts    default --ram-experts-mib
-#   TailSkip      default --tail-skip
+#   TailSkip      default --tail-skip: an expert outside VRAM that every token ranks at place
+#                 TailSkip + 1 or later is left out.  2 is the standard for all three families
+#                 (owner order 2026-11-29): the top two are always computed, and the fields 3-8
+#                 are dropped only when they would have to come from the CPU.  Measured at a
+#                 12k prompt, 128 tokens, same binary: Qwen 46.4 -> 61.9-65.3, Flint 41-46 ->
+#                 65-68, Inkling 39.5 -> 44.8 t/s, prefill unchanged.
 #   Window        default --window
 #   Lookup        default --lookup
 #   AttnRequant   default --attn-requant, blank when unused
@@ -55,9 +60,9 @@ $script:ArchTable = @(
         PreserveThinking = $true
         GdnMma = $true
         RamExperts = "-1"
-        TailSkip = "6"
+        TailSkip = "2"
         Window = "8"
-        Lookup = "3"
+        Lookup = "8"
         AttnRequant = ""
         LoopBf16 = ""
         Refused = @()
@@ -94,7 +99,7 @@ $script:ArchTable = @(
         PreserveThinking = $false
         GdnMma = $false
         RamExperts = ""
-        TailSkip = "0"
+        TailSkip = "2"
         Window = "1"
         Lookup = "0"
         AttnRequant = ""
@@ -130,11 +135,11 @@ $script:ArchTable = @(
         PreserveThinking = $false
         GdnMma = $false
         RamExperts = ""
-        TailSkip = "4"
+        TailSkip = "2"
         Window = "1"
-        Lookup = "0"
+        Lookup = "2"
         AttnRequant = "q5_0"
-        LoopBf16 = "off"
+        LoopBf16 = "on"
         Refused = @("inkling2_loop")
         RefusedNote = "Inkling 2 Mini runs the 48-layer official file; the 24-layer loop file is a different model"
         Guess = @(

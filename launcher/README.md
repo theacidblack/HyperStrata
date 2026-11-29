@@ -128,13 +128,18 @@ compares the file size with the installed RAM and asks once when the file is
 larger than the PC can hold comfortably.
 
 Launchers: `Enter` runs, `C` sets the context, `E` edits, `N` adds a model,
-`X` stops. Models: `Enter` edits, `C` sets the context, `N` new, `O` scans a
-folder, `P` picks a file, `T` applies a preset, `K` lowers the context,
+`Y` copies the selected launcher under a new name (the way to keep one file
+at two contexts, or a text and a pictures launcher), `X` stops. Models:
+`Enter` edits, `C` sets the context, `N` new, `O` scans a
+folder, `P` picks a file, `Y` copies, `T` applies a preset, `K` lowers the context,
 `V` turns pictures on or off for the selected launcher, `Delete` removes.
-One launcher covers one model. The editor: `-` / `+` step a value, `Enter`
-edits it, `Ctrl+S` saves, `Esc` saves and goes back, `G` resets the launcher to
-its standard preset, `P` picks a file, `T` presets, `V` pictures, `R` runs,
-`C` copies, `Delete` removes. In the preset picker (`T`), `E` edits the selected
+One launcher covers one model. The editor's first field is `name`: rename the
+launcher there so two launchers of one file are easy to tell apart. The editor:
+`-` / `+` step a value, `Enter` edits it, `Ctrl+S` saves, `Esc` saves and goes
+back, `G` resets the launcher to its standard preset, `P` picks a file,
+`T` presets, `V` pictures, `R` runs, `C` copies, `Delete` removes. A new
+launcher leaves the VRAM reserve and the phase swap blank, so the engine sizes
+them from the card. In the preset picker (`T`), `E` edits the selected
 preset and `Ctrl+S` saves it, `N` saves the launcher's current tuning as a named
 preset for its family. Both are stored beside the catalog; the shipped preset
 file is not touched. Every change is written at once and the header shows the

@@ -125,6 +125,12 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
     if ($null -ne $argsMap -and $argsMap.Contains("--top-p") -and "$($argsMap["--top-p"])" -ne "") { $sTopP = "$($argsMap["--top-p"])" }
     $sMinP = "$($m.min_p)"
     if ($null -ne $argsMap -and $argsMap.Contains("--min-p") -and "$($argsMap["--min-p"])" -ne "") { $sMinP = "$($argsMap["--min-p"])" }
+    # The engine log goes wherever this run's logs go: the lab's logs folder
+    # when run logs are on, the temp run folder when they are off.
+    $logDir = Get-RunLogDir
+    if (-not (Test-Path -LiteralPath $logDir)) {
+        try { New-Item -ItemType Directory -Path $logDir -Force -ErrorAction Stop | Out-Null } catch { }
+    }
     $cfg = [ordered]@{
         exe          = $script:Engine
         launcher_id  = $m.id
@@ -133,7 +139,7 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
         tokenizer    = $tokenizer
         model_name   = $m.name
         display_name = $m.title
-        log          = (Join-Path $Logs ($m.id + ".engine.log"))
+        log          = (Get-EngineLogFile $m.id)
         port         = [int]$m.port
         # The lab is the window. A page that opened on every launch covered it.
         # The key also overrides --open from an older launcher (server.py reads
@@ -302,7 +308,7 @@ function Get-ProfileRunState($m) {
     if (-not $m) { return $off }
     $id = "$($m.id)"
     if (-not $id) { return $off }
-    $file = Join-Path $Logs ($id + ".engine.log")
+    $file = Get-EngineLogFile $id
     $len = [long]0
     $key = "missing|$file"
     try {

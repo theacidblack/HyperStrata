@@ -840,14 +840,15 @@ std::vector<int> layer_starts(const std::string& split, const Shards& file, int 
     return starts;
 }
 
-// The reserve when none is asked for: a thirty-second of the card, 256 to 768 MiB.  When the machine's RAM is
-// tight for the model, a sixteenth, 512 to 1,024: on an 8 GB laptop with 32 GB, Ornith's APEX-I-Quality (23 GB)
-// read a 24,000-token prompt at 1,392 and 1,138 tokens/s with 256 MiB kept free and at 1,532 and 1,451 with 512,
-// in turns with the build that kept 512 (1,496 and 1,311); the smaller files read as fast either way.  Under
-// Windows what the card is short of moves to the system's RAM, which the file then has less of.
+// The reserve when none is asked for: a sixty-fourth of the card, 128 to 768 MiB.  An 8 GB card keeps 128 MiB,
+// which is the standard the owner set on 2026-11-29: the expert cache takes every other byte, and the measured
+// runs hold 36-38 t/s decode at 129 MiB free without paging.  When the machine's RAM is tight for the model, a
+// thirty-second, 128 to 1,024: on an 8 GB laptop with 32 GB, Ornith's APEX-I-Quality (23 GB) read a
+// 24,000-token prompt at 1,392 and 1,138 tokens/s with 256 MiB kept free and at 1,532 and 1,451 with 512.
+// Under Windows what the card is short of moves to the system's RAM, which the file then has less of.
 int default_reserve_mib(size_t total_b, bool ram_tight) {
-    if (ram_tight) return (int) std::clamp<size_t>(total_b >> 24, 512, 1024);
-    return (int) std::clamp<size_t>(total_b >> 25, 256, 768);
+    if (ram_tight) return (int) std::clamp<size_t>(total_b >> 25, 128, 1024);
+    return (int) std::clamp<size_t>(total_b >> 26, 128, 768);
 }
 
 #ifdef __linux__
@@ -1829,14 +1830,12 @@ struct FamilyDesc {
 constexpr FamilyDesc kFamilies[] = {
     /* kQwen36   */ {"qwen35moe", "qwen35moe", true, true, true, true, 0, 0, 0},
     /* kFlint    */ {"flint", "flint", true, true, true, false, 0, 0, 0},
-    // 0: the reserve alone decides.  640 was the floor this family needed before --phase-swap existed: an 8 GB card
-    // filled to 177 MiB free at the 256 default, and WDDM then took device pages to system RAM, so a 15,500-token
-    // read came at 464 t/s against ~1000 with 1.4 GiB free.  The swap now frees that room for the read and gives it
-    // back for the answer: P honours the read's headroom, D is what the answer leaves free.  Measured 2026-11-28 on
-    // this family: 256 MiB free gave a 494.7 t/s read and 36.7 t/s answer, 1536 gave 949.4 and 36.4.  With the swap
-    // the read keeps the 1536 it needs and the cache fills back for the answer instead of sitting half empty, which
-    // is where this family's decode goes: 818 experts resident against 1147 at a 256 floor.
-    /* kInkling2 */ {"inkling2", "Inkling 2", true, true, true, false, 1536, 1536, 256},
+    // No fixed floor and no fixed swap: the reserve follows the card's size (default_reserve_mib) and the read takes
+    // its staging buffer out of the cache as it needs it (stage_lend/narrow_stage), then the answer grows the cache
+    // back into what came free (mind_vram).  A bigger card reserves more and swaps less.  Measured 2026-11-28: an
+    // 8 GB card at 177 MiB free took device pages to system RAM and read at 464 t/s against ~1000 with 1.4 GiB free,
+    // which is why the reserve exists at all; the size is the card's, not a constant.
+    /* kInkling2 */ {"inkling2", "Inkling 2", true, true, true, false, 0, 0, 0},
 };
 
 struct ArchName {
@@ -2135,7 +2134,7 @@ int64_t Engine::vram_free_mib() const {
 //
 // The cache takes what is free but for a reserve.  What the engine allocates after it comes out of the reserve:
 // the recorded launches and a library's work space took 180 MiB of an 8 GB card in the first request.  Unless the
-// caller names it, the reserve is a thirty-second of the card, between 256 and 768 MiB (mind_vram() keeps what is
+// caller names it, the reserve is a sixty-fourth of the card, between 128 and 768 MiB (mind_vram() keeps what is
 // free near half of it later), or a sixteenth when the machine's RAM is within 5 GiB of the model's files
 // (default_reserve_mib()).  Under Windows a card that is asked for more than it has does not refuse: memory
 // moves to the system's, and an answer came at 13 tokens/s where it comes at 30.
@@ -2385,8 +2384,10 @@ void Engine::fill_expert_cache() {
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     const size_t ram = ram_available(), files = gg_->bytes() + (dg_ ? dg_->bytes() : 0);
     ram_tight_ = ram > 0 && files + (5ULL << 30) > ram;
-    // 256 MiB at least, whatever was asked: the launches recorded later take theirs out of the reserve (mind_vram())
-    reserve_mib_ = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256) :
+    // 128 MiB at least, whatever was asked: that is the safe margin the system keeps on the card, and the expert
+    // cache takes every other byte the card can spare.  A bigger card reserves more (default_reserve_mib), so it
+    // swaps less; an explicit value is never allowed below the margin.
+    reserve_mib_ = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 128) :
                    default_reserve_mib(total_b, ram_tight_);
     // The family's own floor (kFamilies): a run config that names less than its card work needs still leaves it, so
     // a stale one cannot take a read's speed away without saying so.
@@ -3154,6 +3155,9 @@ void Engine::follow(int written) {
             const Pick& in = in_[k];
             const Pick& out = out_[k];
             if (in.il < 0 || out.il < 0 || in.rating <= 0.0) continue;
+            // A burst of one or two picks does not evict a workhorse: the absolute floor the
+            // admission had before the rating rewrite.  read() calls follow(0), so this cannot move prefill.
+            if (in.recent < kSwapMin) continue;
             // R must beat the resident's R by 1.25x; a workhorse in the top slice of used for its layer needs 1.15x
             // more, so one burst does not evict it.  A re-rank uses the same margin on the same rating.
             double need = kRatingMargin;

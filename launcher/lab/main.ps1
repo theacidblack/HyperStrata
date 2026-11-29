@@ -724,17 +724,23 @@ function Show-KeyContractTest {
     Check "Build W/up scrolls up" ($script:BuildOff -eq 9)
     Handle-Key (New-ContractKey "DOWN"); $checked++
     Check "Build S/down scrolls down" ($script:BuildOff -eq 10)
-    # One log view. It scrolls, End follows the end, and Server Enter goes there.
-    $script:Tab = "Logs"; $script:LogRowsOff = 5; $script:LogRowsShown = 10
+    # One log view. The viewer is the scroll surface; the list is what Enter opens.
+    $script:Tab = "Logs"; $script:LogOpen = $true; $script:LogRowsOff = 5; $script:LogRowsShown = 10
     Handle-Key (New-ContractKey "DOWN"); $checked++
     Check "Logs S/down scrolls toward the end" ($script:LogRowsOff -eq 4)
     Handle-Key (New-ContractKey "UP"); $checked++
     Check "Logs W/up scrolls back" ($script:LogRowsOff -eq 5)
     Handle-Key (New-ContractKey "END"); $checked++
     Check "Logs End follows the end" ($script:LogRowsOff -eq 0)
+    Handle-Key (New-ContractKey "ESC"); $checked++
+    Check "Logs Esc returns to the list" ($script:LogOpen -eq $false)
     $script:Tab = "Server"
+    $wasLogs = [bool](Get-LabLogRuns)
+    [void](Set-LabLogRuns $true)
     Handle-Key (New-ContractKey "ENTER"); $checked++
-    Check "Server Enter opens the one log view" ($script:Tab -eq "Logs")
+    Check "Server Enter opens the one log view" ($script:Tab -eq "Logs" -and $script:LogOpen)
+    [void](Set-LabLogRuns $wasLogs)
+    $script:LogOpen = $false
 
     # 3. Editor: A/D move pane focus exactly as Left/Right do.
     $script:Mode = "editor"; $script:Tab = "Models"; $script:EditIndex = 0; $script:EdFocus = "fields"
@@ -839,6 +845,36 @@ function Show-KeyContractTest {
     $script:Edit = $null
     if ($sup) { Set-Item function:Select-UpdatePath $sup }
     if ($uep) { Set-Item function:Update-EnginePath $uep }
+
+    # 6b. A standard preset leaves the reserve and the phase swap to the engine.
+    # Applying it must take a fixed value an older launcher carried out of the
+    # args, and it must not write one back. This is how a 1536 reserve survived
+    # an "auto" preset before the blank fields were made authoritative.
+    $pm = $script:Cat.models[0]
+    $pm | Add-Member -NotePropertyName vram_reserve -NotePropertyValue "1536" -Force
+    $pm | Add-Member -NotePropertyName phase_prefill -NotePropertyValue "1536" -Force
+    $pm | Add-Member -NotePropertyName phase_decode -NotePropertyValue "128" -Force
+    $std = @(Get-PresetList "$($pm.family)")
+    if ($std.Count -gt 0) {
+        Apply-Preset $pm $std[0]
+        $flat = (@(Get-ModelEngineArgs $pm) -join " ")
+        $checked++
+        Check "a standard preset drops the fixed reserve" (-not $flat.Contains("--vram-reserve-mib"))
+        $checked++
+        Check "a standard preset drops the fixed phase swap" (-not $flat.Contains("--phase-swap"))
+        $checked++
+        Check "the shipped preset writes no fixed reserve" ("$($std[0].fields.vram_reserve)" -eq "")
+    }
+
+    # 6c. Y copies the selected launcher under a new name, from the list itself.
+    $script:Mode = "tab"; $script:Tab = "Launchers"; $script:DashSel = 0
+    $before = @($script:Cat.models).Count
+    Handle-Key (New-ContractKey "Y"); $checked++
+    Check "Y on Launchers asks for a copy name" ($null -ne $script:Edit -and "$($script:Edit.Kind)" -eq "copy")
+    if ($script:Edit) { Handle-InputKey (New-ContractKey "ENTER") }
+    $checked++
+    Check "the copy box adds the launcher" (@($script:Cat.models).Count -eq $before + 1)
+    $script:Edit = $null
 
     # 7. Every registry hint fits 120 and 80 columns and names the axes.
     foreach ($w in @(118, 78)) {

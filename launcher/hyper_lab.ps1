@@ -561,7 +561,8 @@ if ($SelfTest) {
     $keyOk = Show-KeyCheck
     $archOk = Show-ArchCheck
     $profOk = Show-ProfileCheck
-    exit $(if ($regOk -and $keyOk -and $archOk -and $profOk) { 0 } else { 1 })
+    $scanOk = Show-ScanCheck
+    exit $(if ($regOk -and $keyOk -and $archOk -and $profOk -and $scanOk) { 0 } else { 1 })
 }
 
 if ($KeyTest) {

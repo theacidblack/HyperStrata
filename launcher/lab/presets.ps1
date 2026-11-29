@@ -106,9 +106,17 @@ function Apply-Preset($m, $p) {
     foreach ($k in $script:ArgFieldPairs.Keys) {
         $v = Get-RowField $m $script:ArgFieldPairs[$k]
         if ($null -eq $v) { continue }
-        if ("$v" -eq "") { continue }
+        # A blank field means the engine decides, so a fixed value an older
+        # launcher carried must leave the args with it. Keeping the stale key
+        # is how a 1536 reserve survived an "auto" preset.
+        if ("$v" -eq "") { [void]$map.Remove($k); continue }
         $map[$k] = Convert-ArgValue $v
     }
+    # --phase-swap is two fields in one flag; blank both means no flag.
+    $pp = Get-RowField $m "phase_prefill"
+    $pd = Get-RowField $m "phase_decode"
+    if ("$pp" -ne "" -and "$pd" -ne "") { $map["--phase-swap"] = "$pp,$pd" }
+    else { [void]$map.Remove("--phase-swap") }
     $draft = Get-RowField $m "draft"
     if ($null -ne $draft) {
         $isDraft = $false

@@ -200,7 +200,12 @@ function Screen-Models($lay) {
     if ($all.Count -eq 0) {
         # The hint bar names the keys; the page states the one fact only.
         [void]$body.Add((Pad (C $script:Text "No models yet.")))
-        [void]$body.Add((Pad (Mute "O scans a folder for model files.")))
+        $folders = @(Get-ModelFolders)
+        $line = "O scans a folder for model files."
+        if ($folders.Count -gt 0) {
+            $line = "O rescans " + (Trunc-Path "$($folders[0])" ([Math]::Max(12, $lay.Inner - 30))) + " for model files."
+        }
+        [void]$body.Add((Pad (Mute $line)))
     } else {
         [void]$body.Add(((" " * $script:Gutter) + (C $script:Text $right)))
         $archW = 10
@@ -317,6 +322,16 @@ function Handle-ModelsKey($k) {
     if ($kn -eq "PageDown") { Move-Sel ([ref]$script:ModelSel) $page $all.Count; return $true }
     if ($kn -eq "Home") { $script:ModelSel = 0; return $true }
     if ($kn -eq "End") { $script:ModelSel = [Math]::Max(0, $all.Count - 1); return $true }
+    # Copy the selected launcher under a new name, so one file can carry two
+    # tunings. The copy is a full launcher; edit it and save.
+    if ($kc -eq "Y") {
+        if ($all.Count -eq 0) { Toast "there is nothing to copy"; return $true }
+        if ($script:ModelSel -lt 0 -or $script:ModelSel -ge $all.Count) { Toast "nothing is selected"; return $true }
+        $src = $all[$script:ModelSel]
+        $script:EditIndex = Get-ModelIndex $src
+        $script:Edit = @{ Prompt = "copy name"; Value = "$($src.name)-copy"; Kind = "copy"; Key = ""; Model = $src }
+        return $true
+    }
     if ($kn -eq "Enter") {
         if ($all.Count -gt 0) {
             $idx = Get-ModelIndex $all[$script:ModelSel]
@@ -451,8 +466,8 @@ function New-Model {
         name = "custom"; title = "New model"; source = ""
         arch = "$(@($dm.Archs)[0])"; gguf = ""; mmproj = ""; vision = $false
         ctx = 131072; temp = 0.6; top_p = 0.95; top_k = 20; min_p = 0.0; presence = 0.0
-        batch = 1024; window = 8; tail_skip = 6; swaps = 64; threads = 6
-        kv = "q4_0"; extra = ""; ram_experts = ""; port = 8080; vram_reserve = 256
+        batch = 1024; window = 8; tail_skip = "$($dm.TailSkip)"; swaps = 64; threads = 6
+        kv = "q4_0"; extra = ""; ram_experts = ""; port = 8080; vram_reserve = ""
     }
     $script:Cat.models += $nm
     $nm | Add-Member -NotePropertyName args -NotePropertyValue (New-ModelFlags "$($nm.arch)") -Force

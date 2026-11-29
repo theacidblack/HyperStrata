@@ -285,9 +285,14 @@ __device__ __forceinline__ uint32_t q4nib(uint32_t w, bool high) {
 }
 
 // Two nibbles of a 4-nibble word as the half2 the MMA takes: (n - 8) exactly, no float round trip.
+// 0x64NN read as a half is 1024 + NN, so subtracting 1032 gives NN - 8.  The byte perm puts each
+// nibble under a 0x64 byte, the same trick i8pair() uses for int8.
 __device__ __forceinline__ uint32_t q4_h2(uint32_t n, int shift) {
-    const int a = (int) ((n >> shift) & 0xFu) - 8, b = (int) ((n >> (shift + 8)) & 0xFu) - 8;
-    const half2 h = __floats2half2_rn((float) a, (float) b);
+    // bytes 0,1 or 2,3 of n, each beside a 0x64 byte: [n0,0x64,n1,0x64] is the half2
+    // (1024 + n0, 1024 + n1).  The selectors are the same shape i8pair uses.
+    const uint32_t sel = shift ? 0x4342u : 0x4140u;
+    const uint32_t x = __byte_perm(n, 0x64646464u, sel);
+    const half2 h = __hsub2(*reinterpret_cast<const half2*>(&x), __float2half2_rn(1032.0f));
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 

@@ -12,9 +12,6 @@
 - 2026-11-29: BENCH and the README state how the reference rig is tuned: CPU capped at 65 °C with
   UXTU, GPU at 0.775 V and 1680 MHz with stock memory. Both pages say thermal control belongs to
   the user and that prolonged heat can damage a device.
-- 2026-11-30: Flint runs at its card's sampling, temp 1.0, keeps earlier thinking in the prompt,
-  and its run config now carries a 4,096-token thinking cap plus `reasoning_loop_recovery: "stop"`.
-  The loop guard existed but no config ever set it, so a repeated passage ran to the cap.
 - 2026-11-29: Thinking that repeats whole passages now ends the reply instead of burning the rest of
   the thinking budget. The server already looked for it every 512 tokens, but only behind
   `reasoning_loop_recovery`, which no run config carried. The lab writes `"stop"` into every config

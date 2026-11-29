@@ -1,6 +1,7 @@
 // src/hyper/kernels.cu - see the header.  The reference for every formula is llama.cpp's graph of the model and the
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
 #include "strata/hyper/kernels.hpp"
+#include "strata/hyper/fwht.hpp"
 #include "strata/kernels/dp4a.hpp"
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strata::poly {
 namespace {
@@ -986,12 +988,42 @@ __global__ void add_bias_kernel(const float* __restrict__ b, float* __restrict__
 // One block per head and token.  The pairs of the rotation are i and i + n_rot / 2 for i below n_rot / 2.  With
 // axes, a token has a position on each of three axes, and pair j turns by the one on axis (j % sections) % 3.
 // With `at`, the first token's position is what the card holds there when the launch runs.
+// The transform of one head that a whole block holds in shared memory, done by the block's first warp in registers:
+// the head crosses shared once on the way in and once on the way out, and the butterfly turns inside the warp, so a
+// W of 128 costs three barriers here instead of fourteen.  Only warp 0 may call it.
+__device__ __forceinline__ void fwht_head_warp_shared(float* s, int width) {
+    const int lane = (int) (threadIdx.x & 31);
+    if (width == 64) {
+        float v[2];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) v[k] = s[lane + 32 * k];
+        strata::poly::fwht_head_warp<2>(v, 64);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) s[lane + 32 * k] = v[k];
+    } else if (width == 128) {
+        float v[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) v[k] = s[lane + 32 * k];
+        strata::poly::fwht_head_warp<4>(v, 128);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) s[lane + 32 * k] = v[k];
+    } else {
+        float v[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = s[lane + 32 * k];
+        strata::poly::fwht_head_warp<8>(v, 256);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) s[lane + 32 * k] = v[k];
+    }
+}
+
 __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride, const float* __restrict__ w,
                                       float* __restrict__ y, int dim, int heads, int n_rot, float theta_scale,
                                       const float* __restrict__ freq, long long pos, float eps,
                                       const int* __restrict__ axes, int sections,
-                                      const long long* __restrict__ at) {
+                                      const long long* __restrict__ at, bool rotate) {
     __shared__ float part[8];
+    __shared__ float head[256];   // one head, for the fused --kv-rotate transform
     const float* xr = x + size_t(blockIdx.x) * x_stride;
     float* yr = y + size_t(blockIdx.x) * dim;
     float ss = 0.0f;
@@ -1013,6 +1045,16 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
         const float x0 = w ? xr[j] * scale * w[j] : xr[j] * scale;
         const float x1 = w ? xr[j + half] * scale * w[j + half] : xr[j + half] * scale;
         yr[i] = i < half ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
+    }
+    // --kv-rotate, fused: the head is normed and turned in this kernel already, so the rotation is one register pass
+    // by the block's first warp instead of a second kernel reading and writing y again.
+    if (rotate) {
+        __syncthreads();
+        if (threadIdx.x < dim) head[threadIdx.x] = yr[threadIdx.x];
+        __syncthreads();
+        if (threadIdx.x < 32) fwht_head_warp_shared(head, dim);
+        __syncthreads();
+        if (threadIdx.x < dim) yr[threadIdx.x] = head[threadIdx.x];
     }
 }
 
@@ -1454,6 +1496,26 @@ int split_keys() {
     return sk;
 }
 
+bool split_keys_given() {
+    static const bool given = [] {
+        const char* e = std::getenv("STRATA_Q4_SPLIT_KEYS");
+        return e && *e;
+    }();
+    return given;
+}
+
+// Heads of 128 values in groups of 8 (Flint's full layers) take more keys a block as the call grows.  Every block
+// writes its rows of DIM + 2 floats and pays its own launch and both reductions, so a long call's blocks cost
+// bandwidth and scheduling that the keys already spent; a short call keeps 64 so its launch still fills the card.
+// 512 keys leaves 48 KiB of static shared a block, the most a block may take without opting in, and still puts
+// over a thousand blocks in a 131072-row launch.
+int split_keys_128(long long span) {
+    if (span <= 16384) return SPLIT_KEYS;
+    if (span <= 49152) return 128;
+    if (span <= 98304) return 256;
+    return 512;
+}
+
 template <int DIM, int G>
 __global__ void __launch_bounds__(G * WARP)
 attn_split_kernel(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
@@ -1462,8 +1524,19 @@ attn_split_kernel(const float* __restrict__ q, const half* __restrict__ kcache, 
                   const uint16_t* __restrict__ kq4s = nullptr, const uint8_t* __restrict__ vq4 = nullptr,
                   const uint16_t* __restrict__ vq4s = nullptr) {
     constexpr int ROW = DIM / SCORE_VALUES, ROWS = WARP / ROW, WARPS = G, VALS = DIM / WARP;
+    constexpr int MAXKEYS = DIM == 128 ? 512 : SPLIT_KEYS_MAX;
     static_assert(ROW * ROWS == WARP && ROW % G == 0 && VALS % 2 == 0, "a row is half a warp or a warp, a warp a head");
-    __shared__ float e[G][SPLIT_KEYS_MAX];
+    // A block's scores of a head and its values' sums are never live together, so a head of 128 values (Flint's)
+    // keeps them in one buffer, its larger.  That is 32 KiB a block, one more block a multiprocessor.  The scores
+    // are a row MAXKEYS + 1 wide there: eight lanes store eight heads of one key, and 512 floats a head would put
+    // all eight in the same bank.  A head of 64 values keeps the two buffers side by side, as it always has.
+    constexpr int ESTRIDE = DIM == 128 ? MAXKEYS + 1 : MAXKEYS;
+    constexpr int E_FLOATS = G * ESTRIDE, S_FLOATS = WARPS * G * DIM;
+    constexpr int SMEM_FLOATS = DIM == 128 ? (E_FLOATS > S_FLOATS ? E_FLOATS : S_FLOATS) : E_FLOATS + S_FLOATS;
+    __shared__ float smem[SMEM_FLOATS];
+    float(*const e)[ESTRIDE] = reinterpret_cast<float(*)[ESTRIDE]>(smem);
+    float(*const sums)[G][DIM] = DIM == 128 ? reinterpret_cast<float(*)[G][DIM]>(smem)
+                                            : reinterpret_cast<float(*)[G][DIM]>(smem + E_FLOATS);
     const int g = blockIdx.y, b = blockIdx.x, t = blockIdx.z, lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
     const int side = lane / ROW, rl = lane % ROW;
     const long long p = (at ? *at : pos) + first;
@@ -1475,6 +1548,7 @@ attn_split_kernel(const float* __restrict__ q, const half* __restrict__ kcache, 
     float4 y[G];
 #pragma unroll
     for (int i = 0; i < G; ++i) y[i] = *reinterpret_cast<const float4*>(qt + i * DIM);
+#pragma unroll 2
     for (int pair = w; ROWS * pair < nk; pair += WARPS) {   // every lane of the warp goes round alike
         const int r = ROWS * pair + side, key = k0 + r;
         float acc[G];
@@ -1484,16 +1558,24 @@ attn_split_kernel(const float* __restrict__ q, const half* __restrict__ kcache, 
             float x[SCORE_VALUES];
             if (kq4) {
                 // ggml Q4_0: values j and j + 16 share byte j as the low and high nibbles; a lane's SCORE_VALUES
-                // values are that many bytes of one half of a 32-value block
+                // values are that many bytes of one half of a 32-value block.  A lane of four reads its four
+                // bytes as one word.
                 const int off = SCORE_VALUES * rl;
                 const uint8_t* kb =
                     kq4 + (size_t(key) * kv_heads + g) * (DIM / 2) + (off >> 5) * 16 + ((off & 31) & 15);
                 const float sc = __half2float(
                     __ushort_as_half(kq4s[(size_t(key) * kv_heads + g) * (DIM / 32) + off / 32]));
                 const bool hi = (off & 31) >= 16;
+                if constexpr (SCORE_VALUES == 4) {
+                    const uint32_t w = *reinterpret_cast<const uint32_t*>(kb);
 #pragma unroll
-                for (int j = 0; j < SCORE_VALUES; ++j)
-                    x[j] = (float(hi ? (kb[j] >> 4) : (kb[j] & 0xF)) - 8.f) * sc;
+                    for (int j = 0; j < SCORE_VALUES; ++j)
+                        x[j] = (float((w >> (8 * j + (hi ? 4 : 0))) & 0xFu) - 8.f) * sc;
+                } else {
+#pragma unroll
+                    for (int j = 0; j < SCORE_VALUES; ++j)
+                        x[j] = (float(hi ? (kb[j] >> 4) : (kb[j] & 0xF)) - 8.f) * sc;
+                }
             } else {
                 const half* k = kcache + (size_t(key) * kv_heads + g) * DIM + SCORE_VALUES * rl;
                 const unsigned long long bits = *reinterpret_cast<const unsigned long long*>(k);
@@ -1540,28 +1622,39 @@ attn_split_kernel(const float* __restrict__ q, const half* __restrict__ kcache, 
     const int vblk = voff / 32;
     const bool vhi = (voff & 31) >= 16;
     for (int j = w; j < nk; j += WARPS) {
+        float x[VALS];
+        if (vq4) {
+            // a lane's values are back-to-back nibbles of its own bytes: one read of all of them, not one of each pair
+            const size_t rowq = size_t(k0 + j) * kv_heads + g;
+            const float sc = __half2float(__ushort_as_half(vq4s[rowq * (DIM / 32) + vblk]));
+            const uint8_t* pb = vq4 + rowq * (DIM / 2) + vbyte;
+            if constexpr (VALS == 4) {
+                const uint32_t four = *reinterpret_cast<const uint32_t*>(pb);   // vbyte is 4-aligned
 #pragma unroll
-        for (int u = 0; u < VALS; u += 2) {
-            float2 x;
-            if (vq4) {
-                const size_t rowq = size_t(k0 + j) * kv_heads + g;
-                const float sc = __half2float(__ushort_as_half(vq4s[rowq * (DIM / 32) + vblk]));
-                const uint8_t* pb = vq4 + rowq * (DIM / 2) + vbyte;
-                const int n0 = vhi ? (pb[u] >> 4) : (pb[u] & 0xF);
-                const int n1 = vhi ? (pb[u + 1] >> 4) : (pb[u + 1] & 0xF);
-                x.x = (float(n0) - 8.f) * sc;
-                x.y = (float(n1) - 8.f) * sc;
+                for (int u = 0; u < VALS; ++u)
+                    x[u] = (float((four >> (8 * u + (vhi ? 4 : 0))) & 0xFu) - 8.f) * sc;
             } else {
-                x = __half22float2(*reinterpret_cast<const half2*>(v + size_t(j) * kv_heads * DIM + u));
-            }
+                const uint16_t two = *reinterpret_cast<const uint16_t*>(pb);    // a head of 64: two values
 #pragma unroll
-            for (int i = 0; i < G; ++i) {
-                o[i][u] += e[i][j] * x.x;
-                o[i][u + 1] += e[i][j] * x.y;
+                for (int u = 0; u < VALS; ++u)
+                    x[u] = (float((two >> (8 * u + (vhi ? 4 : 0))) & 0xFu) - 8.f) * sc;
+            }
+        } else {
+#pragma unroll
+            for (int u = 0; u < VALS; u += 2) {
+                const float2 v2 = __half22float2(*reinterpret_cast<const half2*>(v + size_t(j) * kv_heads * DIM + u));
+                x[u] = v2.x;
+                x[u + 1] = v2.y;
             }
         }
+#pragma unroll
+        for (int i = 0; i < G; ++i) {
+            const float wgt = e[i][j];
+#pragma unroll
+            for (int u = 0; u < VALS; ++u) o[i][u] += wgt * x[u];
+        }
     }
-    __shared__ float sums[WARPS][G][DIM];
+    if constexpr (DIM == 128) __syncthreads();   // the scores are dead: the sums take their room
 #pragma unroll
     for (int i = 0; i < G; ++i)
 #pragma unroll
@@ -2039,18 +2132,21 @@ __device__ __forceinline__ uint4 q8_line(const uint8_t* __restrict__ codes, cons
 
 // attend_batch() for heads of 128 values in groups of 8 (Flint's), the way attn_flash64_kernel goes, with a window
 // over a ring of rows and a sink a head: a launch block takes FLASH128_TOKENS tokens of a group, 64 rows of queries
-// with a token's 8 heads side by side, a warp two tokens, and walks the keys 64 at a time.  The walk starts at a
-// multiple of 64, so a token's keys go in the same blocks whatever tokens the call has beside it: a block it attends
-// none of changes none of its sums.  The two buffers of keys and values take 68 KiB, past the 48 a block has without
-// asking: the launch asks for them (attend_batch()).
+// with a token's 8 heads side by side, a warp two tokens, and walks the keys KEYS at a time.  The walk starts at a
+// multiple of KEYS, so a token's keys go in the same blocks whatever tokens the call has beside it: a block it
+// attends none of changes none of its sums.  KEYS is 64, 32 or 16: the two buffers of keys and values take
+// 4 * KEYS * FLASH128_ROW bytes, 68 KiB at 64, past the 48 a block has without asking (attend_batch() asks), and
+// 34 KiB at 32, two blocks to a multiprocessor where the card's carveout allows it.
 // QFMT names what the caches hold: 0 the fp16 halves where they lie, 1 a q4_0 row, 2 a q8_0 row.  A quantized row is
 // dequantized in registers into the same shared buffers by the same arithmetic the dequant + cuBLAS path used
 // (dequant_q4_kernel() / dequant_q8_kernel()), so only the read of a row changes: the blocks, window, ring, sink and
 // mask below are one code for every format.
-constexpr int FLASH128_TOKENS = 8, FLASH128_KEYS = 64, FLASH128_ROW = 128 + 8;
-constexpr int FLASH128_SMEM = 2 * 2 * FLASH128_KEYS * FLASH128_ROW * int(sizeof(half));
+constexpr int FLASH128_TOKENS = 8, FLASH128_ROW = 128 + 8;
+constexpr int FLASH128_KEYS_MAX = 64;
+constexpr int flash128_smem(int keys) { return 2 * 2 * keys * FLASH128_ROW * int(sizeof(half)); }
+constexpr int FLASH128_SMEM = flash128_smem(FLASH128_KEYS_MAX);
 
-template <int QFMT>
+template <int QFMT, int KEYS>
 __global__ void __launch_bounds__(4 * WARP)
 attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
                      const uint8_t* __restrict__ kcodes, const uint16_t* __restrict__ kscales,
@@ -2058,7 +2154,7 @@ attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcach
                      int rows, int n_head, int kv_heads, long long pos, float scale_log2, int window, int ring,
                      const float* __restrict__ sinks) {
 #if STRATA_POLY_MMA
-    constexpr int DIM = 128, G = 8, KEYS = FLASH128_KEYS, ROW = FLASH128_ROW;
+    constexpr int DIM = 128, G = 8, ROW = FLASH128_ROW;
     extern __shared__ __align__(16) half flash_sm[];
     half(*ks)[KEYS][ROW] = reinterpret_cast<half(*)[KEYS][ROW]>(flash_sm);
     half(*vs)[KEYS][ROW] = reinterpret_cast<half(*)[KEYS][ROW]>(flash_sm + 2 * KEYS * ROW);
@@ -2129,8 +2225,8 @@ attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcach
             flash_wait<0>();
         }
         __syncthreads();
-        float s[8][4];
-        for (int n = 0; n < 8; ++n) {
+        float s[KEYS / 8][4];
+        for (int n = 0; n < KEYS / 8; ++n) {
             s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
             for (int k = 0; k < 8; k += 2) {
                 uint32_t b[4];   // keys 8 n.., values 16 k.. and 16 (k + 1)..
@@ -2142,7 +2238,7 @@ attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcach
         for (int i = 0; i < 2; ++i) {
             const long long own = pos + tok[i];   // the row's token attends positions (own - window, own]
             float mx = -INFINITY;
-            for (int n = 0; n < 8; ++n)
+            for (int n = 0; n < KEYS / 8; ++n)
                 for (int j = 2 * i; j < 2 * i + 2; ++j) {
                     const long long key = k0 + 8 * n + 2 * tig + j % 2;
                     if (key > own || (window > 0 && key <= own - window)) s[n][j] = -INFINITY;
@@ -2158,13 +2254,13 @@ attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcach
                 o[n][2 * i] *= f;
                 o[n][2 * i + 1] *= f;
             }
-            for (int n = 0; n < 8; ++n)
+            for (int n = 0; n < KEYS / 8; ++n)
                 for (int j = 2 * i; j < 2 * i + 2; ++j) {
                     s[n][j] = exp2f(s[n][j] - base);
                     l[i] += s[n][j];
                 }
         }
-        for (int k = 0; k < 4; ++k) {   // keys 16 k..: the weights as an A fragment
+        for (int k = 0; k < KEYS / 16; ++k) {   // keys 16 k..: the weights as an A fragment
             const uint32_t pa[4] = {half2_bits(s[2 * k][0], s[2 * k][1]), half2_bits(s[2 * k][2], s[2 * k][3]),
                                     half2_bits(s[2 * k + 1][0], s[2 * k + 1][1]),
                                     half2_bits(s[2 * k + 1][2], s[2 * k + 1][3])};
@@ -2230,6 +2326,30 @@ __global__ void mul_sigmoid_kernel(float* __restrict__ acc, const float* __restr
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     acc[size_t(blockIdx.y) * n + i] *= sigmoid(g[size_t(blockIdx.y) * g_stride + (one_gate ? 0 : i)]);
+}
+
+// --kv-rotate, fused into the gate: the un-rotate and the multiply are one pass over acc instead of a transform pass
+// and then a gate pass.  A warp a group (a head), the group in that warp's registers, four warps to a block, no
+// barrier and no shared memory.
+template <int R>
+__global__ void mul_sigmoid_rot_kernel(float* __restrict__ acc, const float* __restrict__ g, int rows, int g_stride,
+                                       bool one_gate) {
+    constexpr int W = 32 * R;
+    const int lane = (int) (threadIdx.x & 31);
+    const int warp = (int) (threadIdx.x >> 5);
+    const int r = (int) (blockIdx.x * (blockDim.x >> 5) + warp);
+    if (r >= rows) return;
+    float* a = acc + (size_t) r * W;
+    const float* gp = g + (size_t) r * g_stride;
+    float v[R];
+#pragma unroll
+    for (int k = 0; k < R; ++k) v[k] = a[lane + 32 * k];
+    strata::poly::fwht_head_warp<R>(v, W);
+#pragma unroll
+    for (int k = 0; k < R; ++k) {
+        const int i = lane + 32 * k;
+        a[i] = v[k] * sigmoid(one_gate ? gp[0] : gp[i]);
+    }
 }
 
 // Where a token leaves the recurrent state as it is after it: `snaps` has a bit for each of a call's tokens that
@@ -2774,12 +2894,115 @@ void kda_step(float* qkv, float* g1, const float* a, const float* beta, float* s
     kda_out_kernel<<<rows * n_head, head_dim, 0, cs(stream)>>>(out, g2, o_norm, norm_eps, group);
 }
 
-void store_f16(const float* x, uint16_t* cache, int n, int64_t pos, int rows, void* stream) {
+// --kv-rotate, fused into the store: a warp a head, the rotation in that warp's registers (fwht_head_warp), the
+// quantise from the same registers, and four warps to a block.  Nothing reads x twice, no separate transform launch
+// exists, and no barrier is taken: a one-warp block would cap the card at 16 warps, so four heads share a block.
+// Each warp is exactly the head's 32-value blocks, so its scale and its signed extreme come from a warp reduction,
+// and the plane layouts are the plain kernels' to the byte: d first in `scales`, the codes back to back, and for
+// q4_0 values j and j + 16 in byte j's nibbles.  `at` non-null reads the row from the card.
+enum { kRotF16 = 0, kRotQ8 = 1, kRotQ4 = 2 };
+
+template <int Fmt, int R>
+__global__ void store_rot_kernel(const float* __restrict__ x, void* __restrict__ c0, void* __restrict__ c1,
+                                 int n, int rows, const long long* __restrict__ at, int ring) {
+    constexpr int W = 32 * R;                  // the head's width: 64, 128 or 256
+    const int lane = (int) (threadIdx.x & 31);
+    const int warp = (int) (threadIdx.x >> 5);
+    const int per = n / W;                     // heads in a row
+    const int hd = (int) (blockIdx.x * (blockDim.x >> 5) + warp);
+    if (hd >= rows * per) return;
+    const int trow = hd / per;
+    const int h = hd - trow * per;
+    const long long row = at ? (ring > 0 ? (*at + trow) % ring : *at + trow) : (long long) trow;
+    const float* src = x + (size_t) trow * n + (size_t) h * W;
+    float v[R];
+#pragma unroll
+    for (int k = 0; k < R; ++k) v[k] = src[lane + 32 * k];
+    strata::poly::fwht_head_warp<R>(v, W);
+    if (Fmt == kRotF16) {
+        half* dst = (half*) c0 + (size_t) row * n + (size_t) h * W;
+#pragma unroll
+        for (int k = 0; k < R; ++k) dst[lane + 32 * k] = __float2half(v[k]);
+        return;
+    }
+    half* sc = (half*) c1 + (size_t) row * (n / 32) + (size_t) h * R;
+#pragma unroll
+    for (int k = 0; k < R; ++k) {
+        // one warp a 32-value block: its largest |v| and the value that has it, as quantize_row_q4_0_ref scans them
+        // (ascending j, first extreme wins); lane order is j order, so this is the block version's reduction
+        float amax = fabsf(v[k]), mx = v[k];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float oa = __shfl_down_sync(0xffffffffu, amax, off);
+            const float om = __shfl_down_sync(0xffffffffu, mx, off);
+            if (oa > amax) { amax = oa; mx = om; }
+        }
+        amax = __shfl_sync(0xffffffffu, amax, 0);
+        mx = __shfl_sync(0xffffffffu, mx, 0);
+        if (Fmt == kRotQ8) {
+            const float d = amax / 127.0f;
+            const float id = d > 0.0f ? 1.0f / d : 0.0f;
+            if (lane == 0) sc[k] = __float2half(d);
+            const float q = rintf(v[k] * id);
+            ((int8_t*) c0)[(size_t) row * n + (size_t) h * W + lane + 32 * k] =
+                (int8_t) fminf(fmaxf(q, -127.0f), 127.0f);
+        } else {
+            const float d = mx / -8;           // ggml-quants.c:132: max keeps its sign, so d may be negative
+            const float id = d ? 1.0f / d : 0.0f;
+            if (lane == 0) sc[k] = __float2half(d);
+            // value j + 16 of this block comes from the lane 16 above, for the byte j's high nibble
+            const float partner = __shfl_down_sync(0xffffffffu, v[k], 16);
+            if (lane < 16) {                   // values j and j + 16 share byte j, as store_q4_kernel's
+                const uint8_t xi0 = min(15, (int) (int8_t) (v[k] * id + 8.5f));
+                const uint8_t xi1 = min(15, (int) (int8_t) (partner * id + 8.5f));
+                uint8_t* qr = (uint8_t*) c0 + (size_t) row * (n / 2) + (size_t) h * (W / 2) + (size_t) k * 16;
+                qr[lane] = (uint8_t) (xi0 | (xi1 << 4));
+            }
+        }
+    }
+}
+
+// Launches the fused store above at the head width, or throws when it is not a KV head width.
+static bool store_rot(int fmt, const float* x, void* c0, void* c1, int n, int rotate_width, int rows,
+                      const long long* at, int ring, void* stream) {
+    if (rotate_width <= 0) return false;
+    if (rotate_width != 64 && rotate_width != 128 && rotate_width != 256)
+        throw std::invalid_argument("store: a rotation head of " + std::to_string(rotate_width) +
+                                    " values; it is 64, 128 or 256");
+    if (n % rotate_width != 0) throw std::invalid_argument("store: n is not a whole number of heads");
+    const cudaStream_t s = cs(stream);
+    // Four warps a block, a warp a head: the rotation turns in that warp's registers and no barrier is taken.  The
+    // width picks the register count and the format the store, both compile-time, so each kernel stays small.
+    constexpr int kWarpHeads = 4;
+    const int heads = rows * (n / rotate_width);
+    const int grid_n = (heads + kWarpHeads - 1) / kWarpHeads;
+    #define STRATA_STORE_ROT(F, R) \
+        store_rot_kernel<F, R><<<grid_n, 32 * kWarpHeads, 0, s>>>(x, c0, c1, n, rows, at, ring)
+    #define STRATA_STORE_ROT_W(F) \
+        do { \
+            if (rotate_width == 64) STRATA_STORE_ROT(F, 2); \
+            else if (rotate_width == 128) STRATA_STORE_ROT(F, 4); \
+            else STRATA_STORE_ROT(F, 8); \
+        } while (0)
+    switch (fmt) {
+        case kRotF16: STRATA_STORE_ROT_W(kRotF16); break;
+        case kRotQ8:  STRATA_STORE_ROT_W(kRotQ8); break;
+        default:      STRATA_STORE_ROT_W(kRotQ4); break;
+    }
+    #undef STRATA_STORE_ROT_W
+    #undef STRATA_STORE_ROT
+    return true;
+}
+
+void store_f16(const float* x, uint16_t* cache, int n, int64_t pos, int rows, void* stream, int rotate_width) {
     const size_t all = size_t(n) * rows;
+    if (store_rot(kRotF16, x, (half*) cache + size_t(pos) * n, nullptr, n, rotate_width, rows, nullptr, 0, stream)) return;
     store_f16_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(x, (half*) cache + size_t(pos) * n, int(all));
 }
 
-void store_f16_at(const float* x, uint16_t* cache, int n, const long long* at, int rows, int ring, void* stream) {
+void store_f16_at(const float* x, uint16_t* cache, int n, const long long* at, int rows, int ring, void* stream,
+                  int rotate_width) {
+    if (store_rot(kRotF16, x, (half*) cache, nullptr, n, rotate_width, rows, at, ring, stream)) return;
     store_f16_at_kernel<<<grid(size_t(n) * rows, 256), 256, 0, cs(stream)>>>(x, (half*) cache, n, rows, at, ring);
 }
 
@@ -2862,39 +3085,49 @@ void store_int8_at(const float* x, int8_t* code, uint16_t* delta, int n_kv, int 
     store_int8_at_kernel<<<grid((size_t) all, 256), 256, 0, cs(stream)>>>(x, code, delta, all, per_row, at, ring);
 }
 
-void store_q8(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, int rows, void* stream) {
+void store_q8(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, int rows, void* stream,
+              int rotate_width) {
     if ((n & 31) != 0) throw std::invalid_argument("store_q8: n is not a multiple of 32");
     const int nb = n >> 5;
     const size_t all = (size_t) nb * rows;
     if (!all) return;
+    if (store_rot(kRotQ8, x, codes + (size_t) pos * n, scales + (size_t) pos * nb, n, rotate_width, rows, nullptr, 0,
+                  stream))
+        return;
     store_q8_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(x, codes + (size_t) pos * n,
                                                             (half*) scales + (size_t) pos * nb, n, rows, nb);
 }
 
 void store_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const long long* at, int rows, int ring,
-                 void* stream) {
+                 void* stream, int rotate_width) {
     if ((n & 31) != 0) throw std::invalid_argument("store_q8_at: n is not a multiple of 32");
     const int nb = n >> 5;
     const size_t all = (size_t) nb * rows;
     if (!all) return;
+    if (store_rot(kRotQ8, x, codes, scales, n, rotate_width, rows, at, ring, stream)) return;
     store_q8_at_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(x, codes, (half*) scales, n, rows, nb, at, ring);
 }
 
-void store_q4(const float* x, uint8_t* quants, uint16_t* scales, int n, int64_t pos, int rows, void* stream) {
+void store_q4(const float* x, uint8_t* quants, uint16_t* scales, int n, int64_t pos, int rows, void* stream,
+              int rotate_width) {
     if ((n & 31) != 0) throw std::invalid_argument("store_q4: n is not a multiple of 32");
     const int nb = n >> 5;
     const size_t all = (size_t) nb * rows;
     if (!all) return;
+    if (store_rot(kRotQ4, x, quants + (size_t) pos * (n / 2), scales + (size_t) pos * nb, n, rotate_width, rows,
+                  nullptr, 0, stream))
+        return;
     store_q4_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(x, quants + (size_t) pos * (n / 2),
                                                             (half*) scales + (size_t) pos * nb, n, rows, nb);
 }
 
 void store_q4_at(const float* x, uint8_t* quants, uint16_t* scales, int n, const long long* at, int rows, int ring,
-                 void* stream) {
+                 void* stream, int rotate_width) {
     if ((n & 31) != 0) throw std::invalid_argument("store_q4_at: n is not a multiple of 32");
     const int nb = n >> 5;
     const size_t all = (size_t) nb * rows;
     if (!all) return;
+    if (store_rot(kRotQ4, x, quants, scales, n, rotate_width, rows, at, ring, stream)) return;
     store_q4_at_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(x, quants, (half*) scales, n, rows, nb, at, ring);
 }
 
@@ -3039,9 +3272,9 @@ void add_bias(const float* b, float* acc, int n, int rows, void* stream) {
 
 void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
                     float theta_scale, int64_t pos, int rows, float eps, void* stream, const float* freq,
-                    const int32_t* axes, int sections, const long long* at) {
+                    const int32_t* axes, int sections, const long long* at, bool rotate) {
     head_norm_rope_kernel<<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
-        x, x_stride, w, y, dim, heads, n_rot, theta_scale, freq, (long long) pos, eps, axes, sections, at);
+        x, x_stride, w, y, dim, heads, n_rot, theta_scale, freq, (long long) pos, eps, axes, sections, at, rotate);
 }
 
 void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows, float* score,
@@ -3059,11 +3292,23 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     const bool kq = kq8.codes != nullptr, vq = vq8.codes != nullptr;
     const bool k4 = kq4.quants != nullptr, v4 = vq4.quants != nullptr;
     // attn_split_kernel, a launch as many tokens as score has room for every block's sums of at the longest the call
-    // can attend.  STRATA_Q4_SPLIT_KEYS sets the keys a block takes (16..128; 64 when unset).
-    const int sk = split_keys();
-    const int most = grid(size_t(at ? room : pos + rows), sk);
-    const int fit = (int) std::min<size_t>(chunk, score_floats / (size_t(n_head) * most * (dim + 2)));
+    // can attend.  Heads of 128 take split_keys_128()'s block (64 up to 16k rows, then 128, 256, 512); heads of 64
+    // take 64.  STRATA_Q4_SPLIT_KEYS, set, fixes the block for both at 16..128.
     const bool split64 = dim == 64 && per == 4, split128 = dim == 128 && per == 8;
+    if (split128) {
+        // The block's scores and sums share 32 KiB, so three fit a multiprocessor's 100 KiB; the driver's default
+        // carveout for a 32 KiB block would keep it at two.  A hint, once: a refusal leaves the launch as it was.
+        static const bool carve = [] {
+            cudaFuncSetAttribute(reinterpret_cast<const void*>(&attn_split_kernel<128, 8>),
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            return true;
+        }();
+        (void) carve;
+    }
+    const long long span = (long long) (at ? room : pos + rows);
+    const int sk = split128 && !split_keys_given() ? split_keys_128(span) : split_keys();
+    const int most = grid(size_t(span), sk);
+    const int fit = (int) std::min<size_t>(chunk, score_floats / (size_t(n_head) * most * (dim + 2)));
     // a q4 cache takes the blocks of rows where heads are 128 values in groups of 8 (Flint's full layers).
     // STRATA_Q4_SPLIT=0 keeps the plain kernel, the control arm of a same-binary measurement.
     static const bool q4_split = [] {
@@ -3909,30 +4154,54 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
         }
     }
     if (dim == 128 && per == 8 && !whole && kernels_ptx() >= 80 && (f16 || (flash128_quant && (f4 || f8)))) {
-        // the device's own setting: asked on whichever card the call is for
-        const auto ask_smem = [](auto fn) {
-            const cudaError_t e =
-                cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH128_SMEM);
+        // The keys a block walks: 32 keeps the two K and V buffers to 34 KiB, two blocks a multiprocessor where 64
+        // takes 68 KiB and one.  STRATA_FATTN_KEYS=64 restores the 64 it always walked; 16 is the third choice.
+        static const int keys = [] {
+            const char* e = std::getenv("STRATA_FATTN_KEYS");
+            if (!e || !*e) return 32;
+            const int v = std::atoi(e);
+            return v == 16 || v == 32 || v == 64 ? v : 32;
+        }();
+        const auto ask_smem = [](auto fn, int bytes) {
+            const cudaError_t e = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
             if (e != cudaSuccess)
                 throw std::runtime_error(std::string("attend_batch: shared memory: ") + cudaGetErrorString(e));
+            // the whole shared memory, so a 32-key block can sit two to a multiprocessor
+            cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
         };
         const dim3 g(grid(rows, FLASH128_TOKENS), kv_heads);
-        if (f16) {
-            ask_smem(attn_flash128_kernel<0>);
-            attn_flash128_kernel<0><<<g, 4 * WARP, FLASH128_SMEM, cs(stream)>>>(
-                q, (const half*) kcache, (const half*) vcache, nullptr, nullptr, nullptr, nullptr, out, rows, n_head,
-                kv_heads, (long long) pos, scale * 1.44269504f, window, ring, sinks);
-        } else if (f4) {
-            ask_smem(attn_flash128_kernel<1>);
-            attn_flash128_kernel<1><<<g, 4 * WARP, FLASH128_SMEM, cs(stream)>>>(
-                q, nullptr, nullptr, kq4.quants, kq4.scales, vq4.quants, vq4.scales, out, rows, n_head, kv_heads,
+        const auto call = [&](auto qf, auto kf) {
+            constexpr int QF = decltype(qf)::value, KN = decltype(kf)::value;
+            const int bytes = flash128_smem(KN);
+            auto fn = attn_flash128_kernel<QF, KN>;
+            ask_smem(fn, bytes);
+            const uint8_t* kc = nullptr;
+            const uint16_t* ksc = nullptr;
+            const uint8_t* vc = nullptr;
+            const uint16_t* vsc = nullptr;
+            if constexpr (QF == 1) {
+                kc = kq4.quants;
+                ksc = kq4.scales;
+                vc = vq4.quants;
+                vsc = vq4.scales;
+            } else if constexpr (QF == 2) {
+                kc = (const uint8_t*) kq8.codes;
+                ksc = kq8.scales;
+                vc = (const uint8_t*) vq8.codes;
+                vsc = vq8.scales;
+            }
+            fn<<<g, 4 * WARP, bytes, cs(stream)>>>(
+                q, (const half*) kcache, (const half*) vcache, kc, ksc, vc, vsc, out, rows, n_head, kv_heads,
                 (long long) pos, scale * 1.44269504f, window, ring, sinks);
-        } else {
-            ask_smem(attn_flash128_kernel<2>);
-            attn_flash128_kernel<2><<<g, 4 * WARP, FLASH128_SMEM, cs(stream)>>>(
-                q, nullptr, nullptr, (const uint8_t*) kq8.codes, kq8.scales, (const uint8_t*) vq8.codes, vq8.scales,
-                out, rows, n_head, kv_heads, (long long) pos, scale * 1.44269504f, window, ring, sinks);
-        }
+        };
+        const auto call3 = [&](auto kf) {
+            if (f16) call(std::integral_constant<int, 0>{}, kf);
+            else if (f4) call(std::integral_constant<int, 1>{}, kf);
+            else call(std::integral_constant<int, 2>{}, kf);
+        };
+        if (keys == 16) call3(std::integral_constant<int, 16>{});
+        else if (keys == 64) call3(std::integral_constant<int, 64>{});
+        else call3(std::integral_constant<int, 32>{});
         return;
     }
     const cublasHandle_t h = (cublasHandle_t) blas;
@@ -4038,7 +4307,23 @@ void likeliest(const float* logits, int n, Likeliest* out, void* stream) {
     likeliest_kernel<<<1, 1024, 0, cs(stream)>>>(logits, n, out);
 }
 
-void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream) {
+void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream,
+                 bool rotate) {
+    if (rotate) {
+        if (n != 64 && n != 128 && n != 256)
+            throw std::invalid_argument("mul_sigmoid: a rotation group of " + std::to_string(n) +
+                                        " values; it is 64, 128 or 256");
+        constexpr int kWarpHeads = 4;
+        const int grid_n = (rows + kWarpHeads - 1) / kWarpHeads;
+        const cudaStream_t s = cs(stream);
+        if (n == 64)
+            mul_sigmoid_rot_kernel<2><<<grid_n, 32 * kWarpHeads, 0, s>>>(acc, g, rows, g_stride, one_gate);
+        else if (n == 128)
+            mul_sigmoid_rot_kernel<4><<<grid_n, 32 * kWarpHeads, 0, s>>>(acc, g, rows, g_stride, one_gate);
+        else
+            mul_sigmoid_rot_kernel<8><<<grid_n, 32 * kWarpHeads, 0, s>>>(acc, g, rows, g_stride, one_gate);
+        return;
+    }
     for (int r = 0; r < rows; r += 65535)   // a grid has at most 65535 rows, and 4,096 tokens have 16 heads each
         mul_sigmoid_kernel<<<dim3(grid(n, 256), std::min(65535, rows - r)), 256, 0, cs(stream)>>>(
             acc + size_t(r) * n, g + size_t(r) * g_stride, n, g_stride, one_gate);

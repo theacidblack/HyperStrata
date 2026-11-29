@@ -56,9 +56,10 @@ void kda_step(float* qkv, float* g1, const float* a, const float* beta, float* s
               float norm_eps, void* stream, float* snap = nullptr, size_t stride = 0, int n_snap = 0);
 
 /// Stores the tokens' MLA latents (n values each) as fp16 from row `pos` of the layer's cache.
-void store_f16(const float* x, uint16_t* cache, int n, int64_t pos, int rows, void* stream);
+void store_f16(const float* x, uint16_t* cache, int n, int64_t pos, int rows, void* stream, int rotate_width = 0);
 /// The same from the row the card holds at `at` when the launch runs; with `ring`, a row is its number % ring.
-void store_f16_at(const float* x, uint16_t* cache, int n, const long long* at, int rows, int ring, void* stream);
+void store_f16_at(const float* x, uint16_t* cache, int n, const long long* at, int rows, int ring, void* stream,
+                  int rotate_width = 0);
 /// --kv int8 (and int8k) keeps an attention cache's K and V as 8-bit codes with a delta a block of
 /// kQ8_0Values values: that is llama.cpp's Q8_0 rule (delta = the block's largest magnitude / 127, code =
 /// roundf(x / delta)) but NOT its block layout.  ggml's block_q8_0 is 34 bytes - a delta then 32 codes - so
@@ -103,16 +104,18 @@ void store_int8_at(const float* x, int8_t* code, uint16_t* delta, int n_kv, int 
 
 /// Stores the tokens' rows as ggml Q8_0 (one fp16 scale a 32-value block of int8 codes) from row `pos`.
 /// codes: n int8 a row; scales: n/32 fp16 a row.  n must be a multiple of 32 (QK8_0).
-void store_q8(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, int rows, void* stream);
+void store_q8(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, int rows, void* stream,
+              int rotate_width = 0);
 /// The same from the row the card holds at `at` when the launch runs; with `ring`, a row is its number % ring.
 void store_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const long long* at, int rows, int ring,
-                 void* stream);
+                 void* stream, int rotate_width = 0);
 /// Stores the tokens' rows as ggml Q4_0 (one fp16 scale a 32-value block; two 4-bit codes a byte) from row `pos`.
 /// quants: n/2 bytes a row; scales: n/32 fp16 a row.  n must be a multiple of 32 (QK4_0).
-void store_q4(const float* x, uint8_t* quants, uint16_t* scales, int n, int64_t pos, int rows, void* stream);
+void store_q4(const float* x, uint8_t* quants, uint16_t* scales, int n, int64_t pos, int rows, void* stream,
+              int rotate_width = 0);
 /// The same from the row the card holds at `at` when the launch runs; with `ring`, a row is its number % ring.
 void store_q4_at(const float* x, uint8_t* quants, uint16_t* scales, int n, const long long* at, int rows, int ring,
-                 void* stream);
+                 void* stream, int rotate_width = 0);
 /// Attention over cached latents for the tokens from position `pos`.  q: n_head * rank absorbed queries a token.
 /// The first dense_rows tokens attend to every cache row up to their own.  The others each have a list in sel
 /// (sel_stride apart): top_rows cache rows, then the rows of the pool their own position is still filling.
@@ -218,7 +221,8 @@ void add_bias(const float* b, float* acc, int n, int rows, void* stream);
 /// launch recorded once can then be replayed for every position (attend() and store_f16_at() take it too).
 void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
                     float theta_scale, int64_t pos, int rows, float eps, void* stream, const float* freq = nullptr,
-                    const int32_t* axes = nullptr, int sections = 1, const long long* at = nullptr);
+                    const int32_t* axes = nullptr, int sections = 1, const long long* at = nullptr,
+                    bool rotate = false);
 /// An attention cache stored as ggml Q8_0: a row is `n` int8 codes and `n / 32` fp16 scales with
 /// `n = kv_heads * dim`, row-major (`codes[row * n + blk * 32 + j]`, `scales[row * (n / 32) + blk]`).
 /// A q8 read is active wherever `codes` is not null.  The value a block holds is
@@ -322,7 +326,8 @@ struct Likeliest {
 void likeliest(const float* logits, int n, Likeliest* out, void* stream);
 /// acc[r][i] *= sigmoid(g[r][i]) for `rows` groups of n values; group r's gates start r * g_stride floats into g.
 /// With one_gate a group has one gate for all its values.
-void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream);
+void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream,
+                 bool rotate = false);
 /// A causal convolution of four taps over each of `channels` channels, and its SiLU.  x and out: `channels` values
 /// a token.  state: 3 past inputs a channel, oldest first, advanced here by `rows` tokens.  w: (4, channels).
 /// With snap, the state as it is after some of the call's tokens is also written there, for a window of guessed

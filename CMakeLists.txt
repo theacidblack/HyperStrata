@@ -273,6 +273,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(gguf_split_test tests/core/gguf_split_test.cpp)
   target_link_libraries(gguf_split_test PRIVATE strata_artifact)
   add_test(NAME gguf_split_test COMMAND gguf_split_test)
+  # the expert hint table (header-only, no GPU): partners, next, decay, bounds, exact size (synthetic)
+  add_executable(expert_hint_test tests/core/expert_hint_test.cpp)
+  target_include_directories(expert_hint_test PRIVATE src)
+  add_test(NAME expert_hint_test COMMAND expert_hint_test)
   # the model families (qwen4exp, qwen35moe): the guards, the geometry from metadata, the layout tables (synthetic)
   add_executable(model_family_test tests/core/model_family_test.cpp)
   target_link_libraries(model_family_test PRIVATE strata_artifact)
@@ -1598,7 +1602,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
     # Optional model/state check; run by hand with an MTP GGUF and frozen prompt IDs.
     add_executable(poly_gdn_mma_state_test src/hyper/gdn_mma_state_test.cpp src/hyper/engine.cpp
                    src/hyper/qwen35.cpp src/hyper/flint.cpp src/hyper/inkling2.cpp src/hyper/inkling2.cu
-                   src/hyper/cpu_experts.cpp src/hyper/kernels.cu
+                   src/hyper/cpu_experts.cpp src/hyper/kernels.cu src/hyper/fwht.cu
                    src/core/conversation_memory.cpp)
     target_include_directories(poly_gdn_mma_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
     target_link_libraries(poly_gdn_mma_state_test PRIVATE strata_poly_mmq strata_kernels strata_spec ggml-cpu ggml-base
@@ -1607,7 +1611,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
 
   add_executable(hyper src/hyper/main.cpp src/hyper/engine.cpp src/hyper/qwen35.cpp
                             src/hyper/flint.cpp src/hyper/inkling2.cpp src/hyper/inkling2.cu
-                            src/hyper/cpu_experts.cpp src/hyper/kernels.cu
+                            src/hyper/cpu_experts.cpp src/hyper/kernels.cu src/hyper/fwht.cu
                             src/hyper/spill.cpp src/core/conversation_memory.cpp src/core/conversation_file.cpp)
   target_include_directories(hyper PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   # the driver's virtual memory calls: the attention caches grow with the conversation; on HIP they are HIP's
@@ -1645,7 +1649,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   add_executable(poly_draft_race_test src/hyper/draft_race_test.cpp src/hyper/engine.cpp
                                       src/hyper/qwen35.cpp src/hyper/flint.cpp src/hyper/inkling2.cpp
                                       src/hyper/inkling2.cu src/hyper/cpu_experts.cpp
-                                      src/hyper/kernels.cu src/core/conversation_memory.cpp)
+                                      src/hyper/kernels.cu src/hyper/fwht.cu src/core/conversation_memory.cpp)
   target_include_directories(poly_draft_race_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${_strata_gpu_include_directories})
   target_link_libraries(poly_draft_race_test PRIVATE strata_poly_mmq strata_kernels strata_spec ggml-cpu ggml-base
@@ -1672,6 +1676,32 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   target_include_directories(poly_attend_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                      ${_strata_gpu_include_directories})
   target_link_libraries(poly_attend_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  # the KV head's Hadamard transform against a host reference, self-inverse, dot product invariant;
+  # needs a card, so it is run by hand
+  add_executable(poly_fwht_test src/hyper/fwht_test.cu src/hyper/fwht.cu)
+  target_include_directories(poly_fwht_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                    ${_strata_gpu_include_directories})
+  target_link_libraries(poly_fwht_test PRIVATE ${_strata_gpu_runtime_target})
+  add_test(NAME poly_fwht_test COMMAND poly_fwht_test)
+  set_tests_properties(poly_fwht_test PROPERTIES SKIP_RETURN_CODE 77)
+  # the fused --kv-rotate paths (store and gate) against fwht_rows() then the plain path; needs a card
+  add_executable(poly_store_rot_test src/hyper/store_rot_test.cu src/hyper/kernels.cu src/hyper/fwht.cu)
+  target_include_directories(poly_store_rot_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                         ${_strata_gpu_include_directories})
+  target_link_libraries(poly_store_rot_test PRIVATE strata_poly_mmq strata_kernels ${_strata_gpu_blas_target}
+                                                  ${_strata_gpu_runtime_target})
+  add_test(NAME poly_store_rot_test COMMAND poly_store_rot_test)
+  set_tests_properties(poly_store_rot_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Inkling 2's attention over the same K/V in q4_0, q8_0 and fp16: each lane against a host reference of its own
+  # cache bytes, then the quantized lanes against the fp16 lane; needs a card, so it is run by hand
+  add_executable(poly_ink_kv_fmt_test src/hyper/ink_kv_fmt_test.cu src/hyper/inkling2.cu src/hyper/kernels.cu
+                                    src/hyper/fwht.cu)
+  target_include_directories(poly_ink_kv_fmt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                          ${_strata_gpu_include_directories})
+  target_link_libraries(poly_ink_kv_fmt_test PRIVATE strata_poly_mmq strata_kernels ${_strata_gpu_blas_target}
+                                                    ${_strata_gpu_runtime_target})
+  add_test(NAME poly_ink_kv_fmt_test COMMAND poly_ink_kv_fmt_test)
+  set_tests_properties(poly_ink_kv_fmt_test PROPERTIES SKIP_RETURN_CODE 77)
   # attend_batch() against attend() with Flint's heads, sinks and window ring; needs a card
   add_executable(poly_sink_attend_test src/hyper/sink_attend_test.cu src/hyper/kernels.cu)
   target_include_directories(poly_sink_attend_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include

@@ -74,12 +74,17 @@ file.
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | Qwen3.6-35B-A3B | UD-Q4_K_M | 1,989 t/s | 128.1 t/s | 90.8% | 47,936 | 43 requests, 24,482 tokens, cache 68-76% |
 | Flint 40B-A2.5B | UD-Q4_K_XL | PENDING | PENDING | PENDING | PENDING | |
-| Inkling-2-Mini | UD-Q4_K_M | PENDING | PENDING | PENDING | PENDING | |
+| Inkling-2-Mini | UD-Q4_K_M | 952 t/s | 36.2 t/s | none | 71,274 | 60 requests, 49,074 tokens, 1,148 of 3,072 experts in VRAM |
 
 The Qwen3.6 row is one agent session on the Pi playground. Its fresh read is the 14,259-token
 open of that session. The rest of the session reused the cache, so its read column is not a
 repeated full read. Decode ranged 62-151 t/s, median 120.3. Heat and power were not recorded for this
 run; the rig settings behind every number on this page are in "How the reference rig is tuned".
+
+The Inkling 2 row is one agent session too, on the same playground. Fresh read 15,840 tokens in
+16,633 ms. Decode ranged 30.2-45.0 t/s, median 37.6, over 60 requests to 71,274 tokens. It ships
+no draft head, so the drafts column is `none` rather than a percentage, and `--window 1` means
+every token is its own pass.
 
 | model | file | A, 128K | B, 128K | B, 262K |
 | --- | --- | --- | --- | --- |
@@ -105,6 +110,7 @@ other unless the prompt and the config match.
 | 2026-11-23 | older | Qwen3.6 UD-Q4_K_M + picture | 85000 | - | - | 57-62 tok/s | 163 of 177 | - | picture in an 85k conversation |
 | 2026-11-23 | older | Cyber-Tiel MTP-UD-Q4_K_M + picture | 48000 | - | - | 74-77 tok/s | 180 of 227 | - | picture in a 48k conversation |
 | 2026-11-18 | older | Flint UD-Q4_K_XL | 131072 | 11,437 | about 1,500 tok/s | 56-57 tok/s | n/a | - | cache hit 47.8 percent |
+| 2026-11-29 | current | Inkling-2-Mini UD-Q4_K_M | 131072 | 15,840 | 952 t/s | 36.2 tok/s | none | 1148 | release session: 60 requests to 71,274 tokens, window 1, lookup 2, tail 2, q5_0 requant, loop-bf16 |
 | 2026-11-24 | current | Inkling-2-Mini UD-Q4_K_M | 131072 | 13,699 | 932.9 tok/s | 41.5 tok/s | none | 1049 | cache hit 89.4 percent |
 | 2026-11-24 | current | Inkling-2-Mini + picture | 131072 | 13,699 | 851.8 tok/s | - | none | - | CPU encoder; not available on the 2026-11-26 build |
 | 2026-11-24 | current | Inkling-2-Mini + DSpark | 131072 | 13,699 | - | equal to no-draft | 63.2 percent accepted | - | 126 fewer experts; not shipped |

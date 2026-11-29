@@ -18,6 +18,8 @@ public:
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool sees() const override { return !clover_; }
+    bool reads_picture_rows() const override { return true; }
+    void read_axes(int64_t pos, int n) override;
 
 protected:
     void load_geometry() override;
@@ -86,6 +88,7 @@ private:
     void attn_block_pass(Block& B, int64_t pos, int n);
     void attn_rows(Block& B, int n);
     void attn_store(Block& B, int64_t pos, int n);
+    void attn_store(Block& B, int64_t pos, int n, const int32_t* axes, int64_t first);
     void turn_of(int64_t row, int32_t* thw) const;
     const int32_t* turns(int64_t pos, int n, int64_t* first);
 
@@ -96,13 +99,19 @@ private:
     float coreset_ = 0.f;         ///< Clover: a block's tokens choose among the experts of this share of its weight
                                   ///< (moe_block_coreset_top_p); 0: among all
     int n_head_ = 0, n_kv_ = 0, head_dim_ = 0, n_rot_ = 0;
+    float attn_scale_ = 0.f;   ///< 1 / sqrt(head_dim_), the attention's scale at every layer
     float theta_scale_ = 0;   ///< a rotary pair turns by position * theta_scale^pair
     int sections_ = 1;        ///< the pairs the rotary embedding's three axes take in turn before they start over
-    int32_t* axes_ = nullptr;         ///< a call's positions on the three axes, when it has a picture's rows
+    int32_t* axes_ = nullptr;         ///< positions on the three axes, when the rows have a picture among them: a
+                                      ///< read's whole window (read_axes()), or else one call's
+    size_t axes_rows_ = 0;            ///< the rows axes_ was sized for
     std::vector<int32_t> h_axes_;
     int64_t axes_pos_ = -1;           ///< the call axes_ holds: its first row, its rows and the pictures it was
     int axes_n_ = 0;                  ///< made for (images_set_)
     uint64_t axes_set_ = 0;
+    int64_t axes_read_pos_ = -1;      ///< the read-wide map in axes_: its first row
+    int axes_read_n_ = 0;             ///< its rows; 0: none
+    uint64_t axes_read_set_ = 0;      ///< the pictures it was made for (images_set_)
     int s_dim_ = 0, k_heads_ = 0, v_heads_ = 0, d_inner_ = 0, conv_dim_ = 0;
     int n_gdn_ = 0, n_attn_ = 0;
     GdnMmaControl gdn_mma_;           ///< captured request and per-engine capability (STRATA_GDN_MMA=1)

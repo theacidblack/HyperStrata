@@ -7,6 +7,7 @@
 #include "fattn.hpp"
 
 #include "runtime.hpp"
+#include "strata/hyper/fwht.hpp"
 #include "strata/hyper/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #ifdef STRATA_POLY_GDN_MMA
@@ -56,6 +57,9 @@ void Qwen35::load_geometry() {
     n_head_ = shape_i("attention.head_count");
     n_kv_ = shape_i("attention.head_count_kv");
     head_dim_ = shape_i("attention.key_length");
+    if (opt_.kv_rotate && head_dim_ != 64 && head_dim_ != 128 && head_dim_ != 256)
+        throw std::runtime_error("--kv-rotate needs an attention key length of 64, 128 or 256 values (fwht_rows); "
+                                 "this model has " + std::to_string(head_dim_));
     if (opt_.kv_format == KvFmt::kQ8_0 && (n_kv_ * head_dim_) % 32 != 0)
         throw std::runtime_error("--kv q8_0 needs n_kv*head_dim to be a multiple of 32 (ggml QK8_0); this model "
                                  "has " + std::to_string(n_kv_ * head_dim_));
@@ -119,6 +123,7 @@ void Qwen35::load_geometry() {
         sections_ = covered;
     }
     theta_scale_ = std::pow(shape_f("rope.freq_base"), -2.f / (float) n_rot_);
+    attn_scale_ = 1.f / std::sqrt((float) head_dim_);
 
     // this architecture puts no limit on a SwiGLU's inputs
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
@@ -223,9 +228,13 @@ void Qwen35::alloc_caches() {
     // a block of guesses attends in one launch (attn_block_pass())
     const size_t fewest = mask_ >= 0 ? std::min(opt_.window, rows_) : 1;
     chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), fewest, (size_t) rows_);
-    if (axes_) return;   // bind(): a call's scratch is every sequence's
-    axes_ = (int32_t*) dmalloc((size_t) rows_ * 3 * sizeof(int32_t), "a call's rotary positions");
-    h_axes_.resize((size_t) rows_ * 3);
+    // the host vector must hold every row of a read, whatever context re-fit sized the device buffer
+    if (h_axes_.size() < (size_t) read_rows_ * 3) h_axes_.resize((size_t) read_rows_ * 3);
+    // a re-fit can grow the rows after bind(): the device buffer grows with them, or read_axes() would write past it
+    if (axes_rows_ < (size_t) read_rows_) {
+        axes_ = (int32_t*) dmalloc((size_t) read_rows_ * 3 * sizeof(int32_t), "a read's rotary positions");
+        axes_rows_ = (size_t) read_rows_;
+    }
 }
 
 // Per-token buffers hold rows_ tokens, row after row.
@@ -537,9 +546,42 @@ void Qwen35::turn_of(int64_t row, int32_t* thw) const {
     thw[0] = thw[1] = thw[2] = (int32_t) (row - skipped);
 }
 
+// A read's rows, pictures among them: every row's position on the three axes, built once and uploaded once, so
+// each call of each layer only points into it.  A read without a picture's row uploads nothing and leaves the
+// call path exactly as it was.
+void Qwen35::read_axes(int64_t pos, int n) {
+    const bool pictures = std::any_of(images_.begin(), images_.end(), [&](const Image& im) {
+        return im.at < pos + n && im.at + im.n > pos;
+    });
+    if (!pictures) return;
+    if (n > read_rows_) throw std::logic_error("read_axes: a read's rotary positions overflow their buffer");
+    for (int t = 0; t < n; ++t) turn_of(pos + t, h_axes_.data() + (size_t) t * 3);
+    // the launches that read the positions of the call before this one have to be through
+    ck(cudaStreamSynchronize(cs(st_)), "rotary positions");
+    // a plain copy: the source is pageable and rewritten by the next call, so no staged async copy of it
+    ck(cudaMemcpy(axes_, h_axes_.data(), (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice), "rotary positions");
+    // the map is also the call cache, so turns() finds the window whole; any rebuild elsewhere moves
+    // axes_pos_/axes_n_ off the window, and a stale axes_ is never taken for it
+    axes_pos_ = pos;
+    axes_n_ = n;
+    axes_set_ = images_set_;
+    axes_read_pos_ = pos;
+    axes_read_n_ = n;
+    axes_read_set_ = images_set_;
+}
+
 // The rotary positions of n rows from row `pos`.  Rows of text alone count up from *first, and the result is
 // null.  With a picture's rows among them the result is the positions of each row on the three axes, on the card.
 const int32_t* Qwen35::turns(int64_t pos, int n, int64_t* first) {
+    // A read primed the whole window (read_axes()): every call of every layer only points into it, with no
+    // rebuild and no synchronise.  The call cache must still hold that map; a later eval() that rebuilt it
+    // leaves axes_pos_ or axes_n_ off the window, and the existing path below builds the call's own.
+    if (axes_read_n_ > 0 && axes_read_set_ == images_set_ && axes_pos_ == axes_read_pos_ &&
+        axes_n_ == axes_read_n_ && pos >= axes_read_pos_ && pos + n <= axes_read_pos_ + axes_read_n_) {
+        const int32_t* a = axes_ + (size_t) (pos - axes_read_pos_) * 3;
+        *first = h_axes_[(size_t) (pos - axes_read_pos_) * 3];
+        return a;
+    }
     int32_t thw[3];
     turn_of(pos, thw);
     *first = thw[0];
@@ -561,42 +603,56 @@ const int32_t* Qwen35::turns(int64_t pos, int n, int64_t* first) {
 }
 
 // The rows n tokens from position `pos` leave in an attention layer's caches: each head group's key, normed and
-// turned by the position, and its value.  xn_ and xq_ hold the layer's input.
+// turned by the position, and its value.  xn_ and xq_ hold the layer's input.  The caller that already holds the
+// rows' rotary positions hands them in; the others ask turns().
 void Qwen35::attn_store(Block& B, int64_t pos, int n) {
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
+    attn_store(B, pos, n, axes, first);
+}
+
+void Qwen35::attn_store(Block& B, int64_t pos, int n, const int32_t* axes, int64_t first) {
     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
     lin(B.wk, xn_, kraw_, n, xq_);
+    // --kv-rotate: K leaves head_norm_rope already in the orthonormal Hadamard basis (its own fused
+    // pass), so the store writes it as it lies.  V is projected plain and the store's fused pass
+    // rotates it on the way into the cache, once, with no pass over v_ of its own.  The stores see
+    // the same floats either way, so q4_0, q8_0 and fp16 all keep their own layout.
+    const int vrot = opt_.kv_rotate ? head_dim_ : 0;
     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
-                   nullptr, axes, sections_, at ? at + 1 : nullptr);
+                   nullptr, axes, sections_, at ? at + 1 : nullptr, opt_.kv_rotate);
     lin(B.wv, xn_, v_, n, xq_);
     if (opt_.kv_format == KvFmt::kQ8_0) {
         if (at) {
             store_q8_at(k_, B.k_codes, B.k_scales, n_kv_ * head_dim_, at, n, 0, st_);
-            store_q8_at(v_, B.v_codes, B.v_scales, n_kv_ * head_dim_, at, n, 0, st_);
+            store_q8_at(v_, B.v_codes, B.v_scales, n_kv_ * head_dim_, at, n, 0, st_, vrot);
         } else {
             store_q8(k_, B.k_codes, B.k_scales, n_kv_ * head_dim_, pos, n, st_);
-            store_q8(v_, B.v_codes, B.v_scales, n_kv_ * head_dim_, pos, n, st_);
+            store_q8(v_, B.v_codes, B.v_scales, n_kv_ * head_dim_, pos, n, st_, vrot);
         }
     } else if (opt_.kv_format == KvFmt::kQ4_0) {
         if (at) {
             store_q4_at(k_, B.k_quants, B.k_qscales, n_kv_ * head_dim_, at, n, 0, st_);
-            store_q4_at(v_, B.v_quants, B.v_qscales, n_kv_ * head_dim_, at, n, 0, st_);
+            store_q4_at(v_, B.v_quants, B.v_qscales, n_kv_ * head_dim_, at, n, 0, st_, vrot);
         } else {
             store_q4(k_, B.k_quants, B.k_qscales, n_kv_ * head_dim_, pos, n, st_);
-            store_q4(v_, B.v_quants, B.v_qscales, n_kv_ * head_dim_, pos, n, st_);
+            store_q4(v_, B.v_quants, B.v_qscales, n_kv_ * head_dim_, pos, n, st_, vrot);
         }
     } else if (at) {
         store_f16_at(k_, B.keys, n_kv_ * head_dim_, at, n, 0, st_);
-        store_f16_at(v_, B.vals, n_kv_ * head_dim_, at, n, 0, st_);
+        store_f16_at(v_, B.vals, n_kv_ * head_dim_, at, n, 0, st_, vrot);
     } else {
         store_f16(k_, B.keys, n_kv_ * head_dim_, pos, n, st_);
-        store_f16(v_, B.vals, n_kv_ * head_dim_, pos, n, st_);
+        store_f16(v_, B.vals, n_kv_ * head_dim_, pos, n, st_, vrot);
     }
 }
 
-// The recordings of an attention layer's head are numbered by the rows they are sized for.
-int Qwen35::head_key(int il, int n) const { return blocks_[(size_t) il].gdn ? 0 : room_key(n); }
+// The recordings of an attention layer's head are numbered by the rows they are sized for.  A request with a
+// picture bakes the axes pointer into its recording, so it gets keys of its own: a later text-only request must
+// never replay a launch that reads positions from a picture's map.
+int Qwen35::head_key(int il, int n) const {
+    return blocks_[(size_t) il].gdn ? 0 : room_key(n) * 2 + (images_.empty() ? 0 : 1);
+}
 
 int64_t Qwen35::turn(int64_t row) const {
     int32_t thw[3];
@@ -611,9 +667,9 @@ void Qwen35::attn(Block& B, int64_t pos, int n) {
     const long long* at = recording_ ? at_ : nullptr;
     lin(B.wq, xn_, qg_, n, xq_);
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
-                   st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
-    attn_store(B, pos, n);
-    const float scale = 1.f / std::sqrt((float) head_dim_);
+                   st_, nullptr, axes, sections_, at ? at + 1 : nullptr, opt_.kv_rotate);
+    attn_store(B, pos, n, axes, first);
+    const float scale = attn_scale_;
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
     const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
     // a prompt batch through the flash-attention kernels (or cuBLAS without one); a few tokens with the kernels that
@@ -655,7 +711,10 @@ void Qwen35::attn(Block& B, int64_t pos, int n) {
                q8 ? Kvq8{B.k_codes, B.k_scales} : Kvq8{}, q8 ? Kvq8{B.v_codes, B.v_scales} : Kvq8{}, nullptr,
                (size_t) chunk_ * n_head_ * opt_.max_context /*part_floats: the decode kernel's partial sums*/,
                q4 ? Kvq4{B.k_quants, B.k_qscales} : Kvq4{}, q4 ? Kvq4{B.v_quants, B.v_qscales} : Kvq4{});
-    mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+    // --kv-rotate: the attention output is a combination of rotated values.  The gate multiplies it
+    // back into the plain basis in the same pass (its fused un-rotate), so no transform of att_
+    // stands between the attention and the output projection.
+    mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_, opt_.kv_rotate);
     lin(B.wo, att_, ao_, n);
 }
 
@@ -667,11 +726,11 @@ void Qwen35::attn_block_pass(Block& B, int64_t pos, int n) {
     const long long* at = recording_ ? at_ : nullptr;
     lin(B.wq, xn_, qg_, n, xq_);
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
-                   st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
-    attn_store(B, pos, n);
+                   st_, nullptr, axes, sections_, at ? at + 1 : nullptr, opt_.kv_rotate);
+    attn_store(B, pos, n, axes, first);
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
     const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
-    const float scale = 1.f / std::sqrt((float) head_dim_);
+    const float scale = attn_scale_;
     // the same decode kernel as attn()'s: a block of guesses is a few tokens, each attending to the rows up to
     // its own, which is what fdec_* does; attend() only where the decode kernel is off or does not fit
     if (!(fdec_ && pos >= fdec_from_ &&
@@ -688,7 +747,8 @@ void Qwen35::attn_block_pass(Block& B, int64_t pos, int n) {
                q8 ? Kvq8{B.k_codes, B.k_scales} : Kvq8{}, q8 ? Kvq8{B.v_codes, B.v_scales} : Kvq8{}, nullptr,
                0,
                q4 ? Kvq4{B.k_quants, B.k_qscales} : Kvq4{}, q4 ? Kvq4{B.v_quants, B.v_qscales} : Kvq4{});
-    mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+    // --kv-rotate: back to the plain basis, as in attn(), in the gate's own pass.
+    mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_, opt_.kv_rotate);
     lin(B.wo, att_, ao_, n);
 }
 
@@ -699,7 +759,7 @@ void Qwen35::attn_rows(Block& B, int n) {
     lin(B.wq, xn_, qg_, n, xq_);
     lin(B.wk, xn_, kraw_, n, xq_);
     lin(B.wv, xn_, v_, n, xq_);
-    const float scale = 1.f / std::sqrt((float) head_dim_);
+    const float scale = attn_scale_;
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
     const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
     const size_t kv = (size_t) n_kv_ * head_dim_, hq = (size_t) n_head_ * head_dim_;
@@ -710,9 +770,12 @@ void Qwen35::attn_rows(Block& B, int n) {
         // turn takes one position and counts on from it, which suits a window's rows only.
         m = i + 1 < n && rows_of_[i + 1].seq == r.seq ? 2 : 1;
         head_norm_rope(qg_ + 2 * i * hq, 2 * head_dim_, fp(B.q_norm), q_ + i * hq, head_dim_, n_head_, n_rot_,
-                       theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+                       theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1, opt_.kv_rotate);
         head_norm_rope(kraw_ + i * kv, head_dim_, fp(B.k_norm), k_ + i * kv, head_dim_, n_kv_, n_rot_, theta_scale_, 0, m,
-                       rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+                       rms_eps_, st_, nullptr, nullptr, sections_, ai + 1, opt_.kv_rotate);
+        // --kv-rotate: Q and K leave head_norm_rope rotated (its fused pass); V is rotated by the stores
+        // below on the way into each sequence's cache, so no transform runs over q_, k_ or v_ here.
+        const int vrot = opt_.kv_rotate ? head_dim_ : 0;
         Kvq8 kq{}, vq{};
         Kvq4 k4{}, v4{};
         uint16_t *kc = nullptr, *vc = nullptr;
@@ -720,17 +783,17 @@ void Qwen35::attn_rows(Block& B, int n) {
             kq = {(int8_t*) seq_buf(r.seq, B.k_codes), (uint16_t*) seq_buf(r.seq, B.k_scales)};
             vq = {(int8_t*) seq_buf(r.seq, B.v_codes), (uint16_t*) seq_buf(r.seq, B.v_scales)};
             store_q8_at(k_ + i * kv, (int8_t*) kq.codes, (uint16_t*) kq.scales, (int) kv, ai, m, 0, st_);
-            store_q8_at(v_ + i * kv, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, ai, m, 0, st_);
+            store_q8_at(v_ + i * kv, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, ai, m, 0, st_, vrot);
         } else if (q4) {
             k4 = {(uint8_t*) seq_buf(r.seq, B.k_quants), (uint16_t*) seq_buf(r.seq, B.k_qscales)};
             v4 = {(uint8_t*) seq_buf(r.seq, B.v_quants), (uint16_t*) seq_buf(r.seq, B.v_qscales)};
             store_q4_at(k_ + i * kv, (uint8_t*) k4.quants, (uint16_t*) k4.scales, (int) kv, ai, m, 0, st_);
-            store_q4_at(v_ + i * kv, (uint8_t*) v4.quants, (uint16_t*) v4.scales, (int) kv, ai, m, 0, st_);
+            store_q4_at(v_ + i * kv, (uint8_t*) v4.quants, (uint16_t*) v4.scales, (int) kv, ai, m, 0, st_, vrot);
         } else {
             kc = (uint16_t*) seq_buf(r.seq, B.keys);
             vc = (uint16_t*) seq_buf(r.seq, B.vals);
             store_f16_at(k_ + i * kv, kc, (int) kv, ai, m, 0, st_);
-            store_f16_at(v_ + i * kv, vc, (int) kv, ai, m, 0, st_);
+            store_f16_at(v_ + i * kv, vc, (int) kv, ai, m, 0, st_, vrot);
         }
         const int64_t keep = pos_;
         pos_ = r.pos;
@@ -745,15 +808,31 @@ void Qwen35::attn_rows(Block& B, int n) {
             attend(q_ + i * hq, kc, vc, r.pos, m, score_, chunk_, att_ + i * hq, head_dim_, n_head_, n_kv_, scale, st_,
                    0, 0, false, ai, sized, 0, kq, vq, nullptr, 0, k4, v4);
     }
-    mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+    // --kv-rotate: the attention output comes back to the plain basis inside the gate's own pass, one read of
+    // every row instead of a transform pass and then a gate pass.  The gate's layout is contiguous over
+    // (token, head), so one call covers the rows of every sequence.
+    mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_, opt_.kv_rotate);
     lin(B.wo, att_, ao_, n);
 }
 
-// A layer from its input to its router's copy.  A prompt batch's MoE (moe_rows) does its own routing.
+// A layer from its input to its router's copy.  A prompt batch's MoE (moe_rows) does its own routing.  A norm and
+// its quantization are one launch, and so are the residual's sum and the next norm (Flint's layer_head has the
+// same pair; the kernel's test holds it to the three launches' bits).
 void Qwen35::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
-    rms_norm(r_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
-    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    const int threads = sum_threads(n_embd_);
+    // The fused norm needs whole 32-value blocks; every file of this family has them, and an odd one keeps the
+    // three launches it always had.
+    const auto norm_q8 = [&](const float* add, const float* w) {
+        if (n_embd_ % 32 == 0) {
+            kernels::native_add_rms_norm_q8_1(r_, add, w, xn_, xq_, n_embd_, n, rms_eps_, threads, st_);
+            return;
+        }
+        if (add) axpy(add, 1.f, r_, n * n_embd_, true, st_);
+        rms_norm(r_, w, xn_, n_embd_, n, rms_eps_, st_);
+        kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    };
+    norm_q8(nullptr, fp(L.attn_norm));
     dbg("attn_in", il, xn_, n_embd_);
     if (block_pass_) {
         if (B.gdn) gdn_block_pass(B, n);
@@ -764,10 +843,7 @@ void Qwen35::layer_head(Layer& L, int il, int n) {
         attn(B, pos_, n);
     }
     dbg("attn", il, ao_, n_embd_);
-    axpy(ao_, 1.f, r_, n * n_embd_, true, st_);
-
-    rms_norm(r_, fp(L.ffn_norm), xn_, n_embd_, n, rms_eps_, st_);
-    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    norm_q8(ao_, fp(L.ffn_norm));
     dbg("ffn_in", il, xn_, n_embd_);
     if (!batched(L, n)) moe_router(L, n);
 }
@@ -779,22 +855,63 @@ void Qwen35::output_rows(int first, int rows, float* h) {
 }
 
 // What ggml's MoE graph does for this model: a softmax over every expert's score, the n_used most likely, and
-// their weights made to sum to one.
+// their weights made to sum to one.  One pass over the scores gives the softmax's sum and the likeliest few: a
+// probability rises with its score, so the scores rank as the probabilities do and tie the same way.  The old
+// form walked every expert again for each place, which the host paid at every layer of every decode call.
 void Qwen35::route(int, const float* logits, int32_t, int* ids, float* w, float* probs) const {
     float mx = logits[0];
     for (int e = 1; e < n_expert_; ++e) mx = std::max(mx, logits[e]);
+    // The general form: every probability in `probs`, then the search repeated for each place.  It also covers a
+    // score that is not finite, where "the largest" no longer orders the experts the way the old search did.
+    const auto general = [&] {
+        double all = 0.0;
+        for (int e = 0; e < n_expert_; ++e) all += probs[e] = std::exp(logits[e] - mx);
+        const float inv = (float) (1.0 / all);
+        float sum = 0.f;
+        for (int k = 0; k < n_used_; ++k) {
+            int best = 0;
+            for (int e = 1; e < n_expert_; ++e)
+                if (probs[e] > probs[best]) best = e;
+            ids[k] = best;
+            w[k] = probs[best] * inv;
+            sum += w[k];
+            probs[best] = -1.f;
+        }
+        const float denom = std::max(sum, kMinWeightSum);
+        for (int k = 0; k < n_used_; ++k) w[k] /= denom;
+    };
+    constexpr int kMost = 16;   // the most experts any of this family's files routes a token to
+    if (n_used_ <= 0 || n_used_ > kMost) {   // no such file today: keep the general form's answer
+        general();
+        return;
+    }
+    float best_p[kMost];
+    int best_i[kMost];
+    int m = 0;
     double all = 0.0;
-    for (int e = 0; e < n_expert_; ++e) all += probs[e] = std::exp(logits[e] - mx);
+    for (int e = 0; e < n_expert_; ++e) {
+        const float p = std::exp(logits[e] - mx);
+        if (!std::isfinite(p)) {   // rare: let the old search decide exactly as it did
+            general();
+            return;
+        }
+        all += p;
+        // equal probabilities keep the lower expert first, as the repeated search did
+        if (m == n_used_ && p <= best_p[n_used_ - 1]) continue;
+        int at = m < n_used_ ? m++ : n_used_ - 1;
+        for (; at > 0 && best_p[at - 1] < p; --at) {
+            best_p[at] = best_p[at - 1];
+            best_i[at] = best_i[at - 1];
+        }
+        best_p[at] = p;
+        best_i[at] = e;
+    }
     const float inv = (float) (1.0 / all);
     float sum = 0.f;
     for (int k = 0; k < n_used_; ++k) {
-        int best = 0;
-        for (int e = 1; e < n_expert_; ++e)
-            if (probs[e] > probs[best]) best = e;
-        ids[k] = best;
-        w[k] = probs[best] * inv;
+        ids[k] = best_i[k];
+        w[k] = best_p[k] * inv;
         sum += w[k];
-        probs[best] = -1.f;
     }
     const float denom = std::max(sum, kMinWeightSum);
     for (int k = 0; k < n_used_; ++k) w[k] /= denom;

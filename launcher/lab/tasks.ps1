@@ -848,35 +848,8 @@ function Show-LaunchFrame($m) {
     $script:Tab = "Server"
 }
 
-# Experts stream from system RAM, so a file larger than RAM can start and then
-# not answer at a usable rate. The check reads the file's real size, not a guess.
-# It asks once per model; the answer is remembered for the session.
-function Get-LaunchFitWarning($m) {
-    if (-not $m) { return "" }
-    $p = "$($m.gguf)"
-    if (-not $p -or -not (Test-Path -LiteralPath $p)) { return "" }
-    $gb = 0.0
-    try { $gb = (New-Object System.IO.FileInfo $p).Length / 1GB } catch { return "" }
-    if ($gb -le 0) { return "" }
-    $ram = 0
-    try { $ram = [int](Get-SpecsCached).RAM } catch { return "" }
-    if ($ram -lt 1) { return "" }
-    $need = [int][Math]::Ceiling($gb + 6)
-    if ($ram -ge $need) { return "" }
-    return ("this file is " + [Math]::Round($gb) + " GB and this PC has " + $ram + " GB of RAM. It wants about " + $need + " GB to run comfortably, so it may load slowly or not answer  Y starts it anyway   N goes back")
-}
-
 function Request-Launch($m) {
     if (-not $m) { return }
-    if ("$($m.id)" -ne "$($script:LaunchFitAck)") {
-        $fit = Get-LaunchFitWarning $m
-        if ($fit) {
-            $id = "$($m.id)"
-            $act = { $script:LaunchFitAck = $id; Request-Launch $m }.GetNewClosure()
-            $script:Confirm = @{ Text = $fit; Yes = $act }
-            return
-        }
-    }
     if ($script:LaunchPrep) { Toast "a model is already starting"; return }
     if ($script:Task -and -not $script:Task.Done -and -not $script:Task.Preparing) { Toast "a task is running; wait for it"; return }
     Reset-LaunchTrace

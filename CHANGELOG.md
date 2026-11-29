@@ -12,10 +12,6 @@
 - 2026-11-29: BENCH and the README state how the reference rig is tuned: CPU capped at 65 °C with
   UXTU, GPU at 0.775 V and 1680 MHz with stock memory. Both pages say thermal control belongs to
   the user and that prolonged heat can damage a device.
-- 2026-11-29: Thinking that repeats whole passages now ends the reply instead of burning the rest of
-  the thinking budget. The server already looked for it every 512 tokens, but only behind
-  `reasoning_loop_recovery`, which no run config carried. The lab writes `"stop"` into every config
-  it generates, and the web Settings view can change it to `recover` or off.
 - 2026-11-29: The launch RAM warning is removed. A file larger than RAM still starts; experts
   stream from system RAM, so it is slower rather than blocked.
 - 2026-11-29: A new launcher is auto-tuned. `New-ModelFlags` no longer writes a fixed

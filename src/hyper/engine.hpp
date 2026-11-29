@@ -15,6 +15,7 @@
 #pragma once
 
 #include "cpu_experts.hpp"
+#include "expert_hint.hpp"
 #include "strata/hyper/kernels.hpp"
 
 #include <atomic>
@@ -60,8 +61,6 @@ enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_
 
 /// The family names --kv's help prints for `fmt`, from the family table.
 std::string kv_format_help(KvFmt fmt);
-/// The family names --help prints whose only KV cache format is q4_0.
-std::string kv_only_q4_help();
 /// The family names --cache-bias's help prints, from the family table.
 std::string cache_bias_help();
 
@@ -70,6 +69,11 @@ struct Options {
     int max_context = 8192;
     int threads = 0;              ///< 0: the CPUs this process may use
     int vram_reserve_mib = -1;    ///< left free after the expert cache is filled; below 0: by the card's size
+    int phase_prefill_mib = -1;   ///< --phase-swap P,D: a prompt read of 2048 tokens or more gives the expert cache
+                                  ///< back to the card until end_read(), leaving P MiB free for the staging buffer and
+                                  ///< the rows' growth; below 0: the cache is left as it is
+    int phase_decode_mib = -1;    ///< --phase-swap P,D: end_read() fills the cache again for the answer, leaving D MiB
+                                  ///< free; below 0: nothing is filled back
     bool vram_pool = false;       ///< one pool of VRAM claimed at load, kept for the whole run: the expert cache and the
                                   ///< attention caches trade pieces of it and nothing is given back to the card; the
                                   ///< reserve above is then the margin left outside it (needs VMM)
@@ -115,6 +119,10 @@ struct Options {
                                   ///< so; false: for the whole context at load, as the expert cache gets the rest
     bool kv_given = false;        ///< --kv was passed: false means the family's own default, not a choice
     KvFmt kv_format = KvFmt::kQ4_0;   ///< the K and V caches' format; q4_0 by default (--kv selects fp16 or q8_0)
+    bool kv_rotate = false;       ///< --kv-rotate: every KV head's values (K, V and the query) are transformed by the
+                                  ///< orthonormal Hadamard matrix before they are stored, and the attention output back.
+                                  ///< The scores are unchanged; a head's outlier channels spread over every dimension, so
+                                  ///< the per-block scale of q4_0 and q8_0 fits the values better.  Off by default.
     int window = 0;               ///< the most tokens window() takes: the known one and guesses after it; 1: none;
                                   ///< 0: 8, or 4 where every guess keeps a copy of the recurrent state
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
@@ -251,6 +259,8 @@ public:
     std::vector<std::pair<const uint8_t*, size_t>> model_views() const;
     /// --kv as load() settled it, as a number: a session file is bound to it.
     int kv_format() const { return (int) opt_.kv_format; }
+    /// --kv-rotate as load() settled it: a session file is bound to it too, because a rotated K is not a plain K.
+    bool kv_rotate() const { return opt_.kv_rotate; }
     /// What --kv asked for, in the two short forms an architecture's code reads: the int8 codes/delta cache
     /// (both sides, or the keys' side alone under int8k).
     bool int8() const { return opt_.kv_format == KvFmt::kInt8 || opt_.kv_format == KvFmt::kInt8K; }
@@ -268,11 +278,11 @@ public:
     /// last one.
     void eval(const int32_t* tokens, int n, bool want_logits);
     const float* logits() const { return next_ ? next_->logits() : h_logits_; }
-    /// Feed n tokens of a prompt, none of them a picture's row, as eval() without logits would in calls of
-    /// max_rows(): the same tokens a call.  With experts outside the cache it is faster than those calls, the
-    /// more the more of them n is; under stage_ahead tokens it makes those calls.  The result is the calls' own
-    /// bit for bit, but for a call of fewer than stage_ahead tokens beside others: its experts' sums are split as a
-    /// larger call's, not as on its own.
+    /// Feed n tokens of a prompt, none of them a picture's row unless reads_picture_rows(), as eval() without
+    /// logits would in calls of max_rows(): the same tokens a call.  With experts outside the cache it is faster
+    /// than those calls, the more the more of them n is; under stage_ahead tokens it makes those calls.  The
+    /// result is the calls' own bit for bit, but for a call of fewer than stage_ahead tokens beside others: its
+    /// experts' sums are split as a larger call's, not as on its own.
     ///
     /// A mark is a place inside the read where the caller would have stopped between two calls: `at` of the
     /// read's tokens come before it.  The calls end there as they would have, and `state`, when it is not null,
@@ -292,6 +302,8 @@ public:
     /// buffer.  window() and step() do it too, if the caller has not.
     void end_read() {
         if (stage_lent_) narrow_stage();
+        if (phase_shrunk_) end_prefill_phase();
+        else grow_after_read();
     }
 
     /// Whether the architecture reads pictures.
@@ -303,6 +315,17 @@ public:
     /// Of m rows from row `at`, how many the next eval() takes.  An architecture whose pictures' rows see each
     /// other takes a picture in a call of its own, which can be more than m.
     virtual int64_t whole(int64_t at, int64_t m) const { (void) at; return m; }
+    /// Whether read() may take rows of a picture.  True only for an architecture that gets every
+    /// row's rotary position from read_axes() (a map of the whole read) and gives a picture's rows
+    /// the same causal attention as text.  Default false: read() refuses a picture's row, as before.
+    virtual bool reads_picture_rows() const { return false; }
+    /// Whether read() takes rows of a picture now: the architecture reads them (reads_picture_rows())
+    /// and the rollback STRATA_READ_PICTURES=0 is not set.  The prompt's read path and read()'s gate
+    /// both ask this one question, so the rollback falls back to eval() instead of throwing.
+    bool takes_picture_rows() const;
+    /// For a read of n rows from `pos`, build and upload every row's position once, for
+    /// reads_picture_rows().  Called after cover() and before the first layer; a no-op otherwise.
+    virtual void read_axes(int64_t pos, int n) { (void) pos, (void) n; }
 
     /// Guessed tokens.  window() feeds t tokens from pos(): the first is the one that is known, each of the others a
     /// guess at what follows the one before it.  logits_of(i) then holds the scores of the token after the i-th, so
@@ -385,6 +408,10 @@ public:
     /// Returns the bytes given back, which mind_vram() hands to the expert cache.
     size_t trim_kv(int64_t end);
     void save_profile() const;
+    /// The live cache, for the lab's Heat Map: one record a (layer, expert) with the hot and lifetime ratings and
+    /// whether the expert is in VRAM now, written beside the profile while an answer is written.  Never throws; a
+    /// card of a split writes nothing (the map is the single-card view).
+    void write_live_heat() const;
 
     /// Options::batch + 1 sequences, each with its own position, recurrent state, attention rows and pictures.  One
     /// is bound at a time, and every call above but step() is the bound one's.  bind(s) leaves the bound one as it
@@ -551,13 +578,35 @@ protected:
     /// How many layer runs a call makes: the base's is a run a layer.
     virtual int visits() const { return hi_ - lo_; }
     /// How many times one call runs physical layer il: one for the base, three for a run of Inkling 2's core.
-    /// It seeds the first expert ranking before any run has recorded use; a profile or a run's own counts
-    /// replace it.  A ratio, not a floor: no layer is forced into the cache or into RAM.
+    /// The routed counters are bumped once per visit, so a core layer's counts are already three times a single-run
+    /// layer's.  cold_weight is used only for the uncounted floor (used_raw()), so a cold start gives the core about
+    /// three times the slot share without weighting the counted traffic a second time.  A ratio, not a floor: no
+    /// layer is forced into the cache or into RAM.
     int cold_weight(int il) const;
-    /// The ranking value of expert i of layer il: its recorded use, or the layer's cold weight when nothing
-    /// has run yet.  The fill, the warm and the hold all order by this, so a cold load keeps the layers that a
-    /// call visits most rather than the first layers of the file.
-    double expert_rank(int il, size_t i) const;
+    /// Fills cold_w_ once the layer table is complete: cold_weight() reads it from then on.
+    void fill_cold_weight();
+    /// The rating of expert i of layer il (EXPERT-RATING.md): hot + kRatingUsed * used + kRatingPartner * partner.
+    /// hot is the decayed routed count of the task window over every layer's total; used is the lifetime profile
+    /// share over every layer's total; partner is the sum of the hot values of the experts most often routed beside
+    /// it, bounded to 1.  hot and used are each in [0, 1], so R is at most 1 + 0.40 + 0.25 = 1.65.  The fill, the
+    /// warm and the swap admission order by this: a cold start with hot zero is the profile order, and the task
+    /// takes over as it runs.
+    double expert_rating(int il, size_t i) const;
+    /// hot(l,e), used(l,e) and B(l,e) of expert_rating(), for the load line and the ordering.
+    double hot_share(int il, size_t i) const;
+    double used_share(int il, size_t i) const;
+    /// prior_[i] + use_[i], or cold_weight(il) when both are zero: the profile term, unnormalized, and the only
+    /// place the layer's visits enter the rating.
+    double used_raw(int il, size_t i) const;
+    /// Recompute hot_all_ and used_all_ (expert_rating()'s all-layer normalizers).  O(experts), at an ordering and
+    /// once per written follow(); never in the GPU stream.
+    void refresh_scores();
+    /// Recompute partner_ and used_thresh_ from the hint, at an ordering and once per re-rank, never per token.
+    void refresh_partners();
+    /// The load line: how many resident slots came from hot and how many from used, and the weights.
+    void report_rating() const;
+    /// A 64-bit FNV-1a of what save_profile() would write, so an unchanged session writes nothing.
+    uint64_t profile_sum() const;
     /// The buffers that hold a row a token, and pos(), moved `by` rows on (back, when negative): a call for one
     /// token then works in the place of another row of a window (run()).  An architecture adds its own buffers
     /// that a layer's head leaves for the layer's tail.
@@ -645,6 +694,11 @@ protected:
     void mind_memory();
     void follow(int written);
     void follow_loop();
+    /// The half-life follows the workload, once a request (trim()): the answer's hit rate over the last requests, a
+    /// long answer, and a new prompt each push it within 128..2048 written tokens.  Prints when it changes.
+    void adapt_half();
+    /// A completed read's routed experts (read_use_) folded into recent_ once, then follow(0) for the arrivals.
+    void fold_read(int64_t n);
     void embed(int32_t token, float* dst) const;
     void dbg(const char* name, int il, const float* dev, int n);
     float* fbuf(size_t n);
@@ -690,6 +744,14 @@ protected:
     size_t kv_step_bytes() const;
     void shrink_cache(size_t bytes);
     int grow_cache(size_t bytes, bool later = false);
+    /// The prefill phase (--phase-swap): read() gives the expert cache back for a long prompt, end_read() fills it
+    /// again for the answer.  The two are a swap, not a loss: the experts leave in their least used order and come
+    /// back in their most used one, from the copy the engine holds in RAM.
+    void begin_prefill_phase(int n);
+    void end_prefill_phase();
+    /// The answer's half of the swap when no swap is asked for: the read's buffers are gone, so the expert cache
+    /// takes the VRAM back, down to the reserve.  Without it a 6.9 GB read left 6.0 GB for the answer and 2 GB idle.
+    void grow_after_read();
     void fill_now();
     void widen_stage();
     void narrow_stage();
@@ -732,6 +794,9 @@ protected:
     /// by relock() between requests once mapper_ is done (locks_ready_)
     std::vector<uint8_t> locked_;
     std::atomic<bool> locks_ready_{false};
+    /// The default hold (hold_experts()) took the outside experts: relock() then keeps locked_ in
+    /// step with the cache, as it does for Options::lock_experts.
+    bool hold_ = false;
     void lock_outside(const std::vector<std::pair<int, int>>& outside, const char* why = nullptr);
     void relock();
     void* st_ = nullptr;   ///< the stream everything but the staging ahead runs on
@@ -773,6 +838,9 @@ protected:
     void* ev_out_[2] = {};    ///< marks the card done with a call in each half
     float rms_eps_ = 0;
     const char* family_log_ = "";  ///< the resolved family's canonical arch name, for the stage log
+    int family_reserve_mib_ = 0;   ///< that family's least free VRAM beside the expert cache (kFamilies)
+    int family_swap_prefill_mib_ = 0;  ///< that family's --phase-swap P when none is named
+    int family_swap_decode_mib_ = 0;   ///< that family's --phase-swap D when none is named
     bool gelu_ = false;       ///< the routed experts' activation: GELU of the gate, else SiLU within the layer's limits
     int visit_ = 0;           ///< which of a call's visits the engine is on: the loops set it before each run
     float expert_situ_b_ = 0.f, expert_situ_lb_ = 0.f;   ///< SiTU's betas, on the gate and on the up values, when set
@@ -849,6 +917,7 @@ protected:
     int reserve_mib_ = 0;        ///< what the cache was sized to leave free
     bool ram_tight_ = false;     ///< the machine's RAM is within 5 GiB of the model's files (fill_expert_cache())
     int minds_ = 0;              ///< mind_vram()'s calls
+    size_t live_at_ = 0;         ///< written tokens since write_live_heat() last wrote the map's feed
     int full_cached_ = 0;        ///< the cache as load() filled it: its experts and their bytes
     size_t full_bytes_ = 0;
     float* scratch_ = nullptr;
@@ -943,8 +1012,21 @@ protected:
     Mapped stage_map_;                            ///< stage_'s VRAM when it can grow for a read (stage_read_mib)
     size_t stage_narrow_ = 0, stage_wide_ = 0;    ///< stage_bytes_ outside a read and inside one
     bool stage_lent_ = false;                     ///< the expert cache has lent the buffer VRAM (widen_stage())
+    bool phase_shrunk_ = false;                   ///< a prompt read's shrink_cache() (--phase-swap) is out
     size_t stage_cut_ = 0;                        ///< what the cache gave up for it, which it takes back
     int stage_turn_ = 0;
+    // STRATA_SPLIT_MOE=1: of the experts outside VRAM that a decode call routes to, this share is copied to VRAM
+    // and computed there beside the CPU's.  Off: the call is what it was (moe()).
+    bool split_moe_ = false;          // set in load() from the env, read once
+    float split_share_ = 0.5f;        // of host[]'s experts, the card's; rounded down, at least 1 when n_host > 1
+    uint8_t* split_stage_ = nullptr;  // VRAM: the lane's experts, gate | up | down, as a pool slot
+    size_t split_bytes_ = 0;          // its size
+    uint8_t* h_split_ = nullptr;      // pinned host: the same bytes on their way to it
+    void* ev_split_ = nullptr;        // marks the lane's upload
+    float* g_split_ = nullptr;        // the lane's gate|up values, kSplitRows * 2 * n_ff_exp_ floats, then the lane's
+                                      // activated values, one n_ff_exp_ row each, kSplitRows * n_ff_exp_ more
+    float* d_split_ = nullptr;        // the lane's down values, kSplitRows * n_embd_ floats
+    void* q8_split_ = nullptr;        // the lane's quantized activation, kSplitRows * native_q8_1_bytes(n_ff_exp_)
     std::vector<int32_t> ids_, count_, first_, group_, round_, round_row_;
     std::vector<int> staged_tiles_;   ///< STRATA_POLY_STAGED_TILES: the rows that end a size class of staged experts
     std::vector<float> route_tmp_;   ///< route()'s scratch, a share for each host thread
@@ -971,6 +1053,7 @@ protected:
         int il = -1, e = 0;
         float recent = 0;
         int64_t prior = 0;
+        double rating = 0;   ///< expert_rating(), the admission order
     };
     std::unique_ptr<Swap[]> swap_;   ///< the experts on their way, opt_.expert_swaps at most
     int n_swap_ = 0, n_trade_ = 0;
@@ -1084,6 +1167,23 @@ protected:
     bool pool_quit_ = false;
     std::vector<std::thread> pool_threads_;
     void pool_ahead(int j, int n, size_t part, int k);
+    // STRATA_PREFETCH=1, with no RAM pool: prefetch_ahead() hands the next MoE layer's likeliest experts to a
+    // thread that reads their bytes through the file cache, so the CPU's read of them finds the pages warm. One
+    // job at a time, and a newer one replaces the one not started. Nothing goes into RAM but that thread's one
+    // read buffer, which it drops; nothing is locked, and no expert keeps a copy anywhere.
+    static bool prefetch_wanted();
+    void prefetch_ahead(int j, int n, size_t part, int k);
+    void prefetch_loop();
+    std::thread pre_thread_;
+    std::mutex pre_m_;
+    std::condition_variable pre_cv_;
+    bool pre_quit_ = false;    ///< the thread stops
+    bool pre_have_ = false;    ///< pre_job_ holds spans the thread has not started
+    bool pre_ready_ = false;   ///< the thread started, so a job may be handed to it
+    std::vector<std::pair<const uint8_t*, size_t>> pre_job_;   ///< the spans it reads next
+    std::vector<size_t> pre_job_warm_;   ///< a job's experts, as (layer * n_expert + expert): what the thread hands back
+    std::vector<size_t> pre_done_;       ///< the jobs the thread has started, for the engine thread to mark
+    std::vector<uint8_t> pre_warmed_;   ///< per (layer, expert): read ahead since the load
     void pool_loop();
     void pool_run(const PoolJob& job);
     bool pool_help();
@@ -1091,8 +1191,30 @@ protected:
     std::condition_variable swap_cv_;
     bool swap_quit_ = false;
     std::string swap_error_;         ///< why the thread stopped; follow() throws it
-    std::vector<float> recent_;      ///< per (layer, expert): its uses by written tokens, halved every kSwapHalf
+    std::vector<float> recent_;      ///< per (layer, expert): its uses by written tokens, halved every swap_half_
     std::vector<uint8_t> coming_;    ///< per (layer, expert): on its way into the cache
+    std::vector<uint16_t> age_;      ///< per (layer, expert) in VRAM: written tokens since it took its slot
+    int swap_half_ = 128;            ///< the decay half-life in written tokens (kSwapHalf): adapted per request
+    int64_t fade_at_ = 0;            ///< written tokens since follow()'s last fade-driven re-rank
+    int64_t answer_written_ = 0;     ///< written tokens since trim(): a long answer raises the half-life
+    float hit_avg_ = -1.f;           ///< the expert cache hit rate over the last requests, an exponential average
+    int64_t hit_seen_gpu_ = 0, hit_seen_cpu_ = 0;   ///< stats() as the last request's hit rate left them
+    bool workload_changed_ = false;  ///< a completed read folded its counts since trim(): adapt faster
+    // A completed read's routed experts (fold_read()): one count per (layer, expert), added to recent_ once at the
+    // read's end, never inside its layer loop.  layers_.size() * n_expert_ uint32: 48 KiB for Flint's 12,032.
+    std::vector<uint32_t> read_use_;
+    bool read_active_ = false;       ///< read()'s layer-major path is counting into read_use_
+    // The rating's terms (expert_rating()).  hot is recent_, used is prior_ + use_; the totals normalize over all
+    // MoE layers together.  partner_ is refreshed from hint_ at a re-rank and at an ordering, never per token.
+    ExpertHint hint_;                ///< partner memory, fed by observe() from the routing the engine computes
+    double hot_all_ = 0.0, used_all_ = 0.0;   ///< the sums over all MoE layers; used_raw() floors at cold_weight
+    std::vector<uint8_t> cold_w_;             ///< per physical layer: its visit count (cold_weight), filled at load
+    std::vector<double> used_thresh_;              ///< per layer: the top-10% used_ threshold, the admission guard
+    std::vector<double> partner_;                  ///< per (layer, expert): B(l,e), from hint_.partners()
+    // The profile (format 2): how it loaded, for the one load line, and the checksum an unchanged session skips.
+    int profile_state_ = 0;          ///< the load line's case: 0 no file, 1 used, 2 another build, 3 unreadable
+    int64_t profile_saved_ = 0;      ///< version 2's wall-clock stamp, unix seconds
+    uint64_t profile_hash_ = 0;      ///< profile_sum() at load: save_profile() skips an unchanged one
     std::vector<Pick> in_, out_;     ///< per trade number: the experts to bring in, and the ones to give up
     std::vector<size_t> trade_at_;   ///< per trade number: how many of its pairs follow() has taken
 

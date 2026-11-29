@@ -14,6 +14,9 @@
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
+#include <cuda.h>
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -59,16 +62,13 @@ using strata::poly::Guesses;
 using strata::poly::KvFmt;
 using strata::poly::cache_bias_help;
 using strata::poly::kv_format_help;
-using strata::poly::kv_only_q4_help;
 using strata::poly::Options;
 using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
-// serve() saves the experts' use after its first answer and then after an answer when the last save is this long
-// ago, and not only when it is told to quit: a server that is ended on Windows takes its engine with it at once.
-// A save is a file of some 40 KB and a rename.
-constexpr double kProfileSaveMs = 10000.0;
+// The expert profile is written once, on unload (the clean exit below).  There is no timer: a running server does
+// not touch the disk for it.
 
 // The most tokens of a window whose guesses are the block's: the token the model has and three guesses, each
 // from the one before.  A repeat of the conversation may fill a longer window (Options::window), and so may a
@@ -243,6 +243,13 @@ std::string take_pictures(const std::string& path, int32_t pad, int n_embd, std:
             err = "bad embeddings file (expected strata-vision records of width " + std::to_string(n_embd) + ")";
             break;
         }
+        constexpr int64_t kMaxPictureValues = int64_t(64) << 20;   // 67,108,864 values (256 MiB of float) a record
+        if ((int64_t) hdr[1] * (int64_t) n_embd > kMaxPictureValues) {
+            err = "bad embeddings file (record " + std::to_string(records.size() + 1) + " has " +
+                  std::to_string((long long) hdr[1]) + " rows x " + std::to_string(n_embd) + " values, over the " +
+                  std::to_string((long long) kMaxPictureValues) + "-value cap)";
+            break;
+        }
         const size_t off = out.rows.size(), count = (size_t) hdr[1] * (size_t) n_embd;
         out.rows.resize(off + count);
         if (std::fread(out.rows.data() + off, sizeof(float), count, f) != count) {
@@ -342,6 +349,98 @@ struct CacheFlags {
     bool after_answer = false;       // STRATA_CACHE_AFTER_ANSWER=1: a checkpoint at each answer's end
 };
 
+// Whether the repeat lookup still pays, over the rounds of one request (Session::generate()).  A lookup round is
+// priced against a token alone: every accepted guess is one model pass the answer did not need, and the round's
+// measured time over that one pass is what the wider window and the proposal cost.  Over the last kWindow lookup
+// rounds (the rounds that verified repeat guesses) the passes saved must cover that extra time; when they do not,
+// or when the whole window takes no guess at all, the repeat is not asked again and the round evaluates one token,
+// as a round with no guesses does.  kCooldown rounds later one proposal is let through, and every request starts
+// fresh, so a workload that changes turns the guesses back on.  The state lives in this process only.
+struct LookupGate {
+    static constexpr int kWindow = 32;     // lookup rounds the verdict is taken over
+    static constexpr int kAtLeast = 8;     // of them before the guesses can be turned off
+    static constexpr int kTimed = 4;       // of them timed before the times can turn them off
+    static constexpr int kCooldown = 64;   // decode rounds with no proposal before one is tried again
+
+    bool on = true;                        // the repeat may be asked this round
+    bool announced = false;                // this run has said which way it is
+    int off_for = 0;                       // decode rounds since the guesses were turned off
+    int head = 0, used = 0;                // the ring's next slot, and the slots in it
+    int offered = 0, accepted = 0;         // the window's guesses, and the accepted ones
+    int timed = 0;                         // its rounds whose time was counted
+    double saved = 0.0, spent = 0.0;       // ms of passes saved, and ms the rounds took over one pass
+    int off_ring_[kWindow] = {}, acc_ring_[kWindow] = {};
+    bool timed_ring_[kWindow] = {};
+    double save_ring_[kWindow] = {}, spend_ring_[kWindow] = {};
+
+    // A request begins: its rounds judge the guesses afresh.
+    void begin_request() {
+        if (!announced || !on) std::fprintf(stderr, "hyper: lookup guesses on\n");
+        announced = true;
+        clear();
+        on = true;
+        off_for = 0;
+    }
+
+    // A decode round is about to guess: whether the repeat is asked for its continuation.
+    bool wants() {
+        if (on) return true;
+        if (++off_for < kCooldown) return false;
+        std::fprintf(stderr, "hyper: lookup guesses on\n");
+        clear();
+        on = true;
+        off_for = 0;
+        return true;
+    }
+
+    // A round that verified `n_offered` repeat guesses, `n_accepted` of them taken, in `round_ms`; `one_ms` is a
+    // token-alone round's measured time.  `timed_round` is false for a round that recorded launches, whose clock
+    // is many rounds'.
+    void saw(int n_offered, int n_accepted, double one_ms, double round_ms, bool timed_round) {
+        offered -= off_ring_[head];
+        accepted -= acc_ring_[head];
+        if (timed_ring_[head]) {
+            --timed;
+            saved -= save_ring_[head];
+            spent -= spend_ring_[head];
+        }
+        const double save = timed_round ? n_accepted * one_ms : 0.0;
+        const double spend = timed_round ? std::max(0.0, round_ms - one_ms) : 0.0;
+        off_ring_[head] = n_offered;
+        acc_ring_[head] = n_accepted;
+        timed_ring_[head] = timed_round;
+        save_ring_[head] = save;
+        spend_ring_[head] = spend;
+        offered += n_offered;
+        accepted += n_accepted;
+        if (timed_round) {
+            ++timed;
+            saved += save;
+            spent += spend;
+        }
+        if (used < kWindow) ++used;
+        head = (head + 1) % kWindow;
+        if (on && used >= kAtLeast && (accepted < 1 || (timed >= kTimed && saved < spent))) {
+            std::fprintf(stderr, "hyper: lookup guesses off: %d accepted of %d in the last %d rounds "
+                                 "(%.1f ms of passes saved, %.1f ms spent)\n",
+                         accepted, offered, used, saved, spent);
+            on = false;
+            off_for = 0;
+        }
+    }
+
+private:
+    void clear() {
+        head = used = offered = accepted = timed = 0;
+        saved = spent = 0.0;
+        for (int i = 0; i < kWindow; ++i) {
+            off_ring_[i] = acc_ring_[i] = 0;
+            timed_ring_[i] = false;
+            save_ring_[i] = spend_ring_[i] = 0.0;
+        }
+    }
+};
+
 struct Session {
     Engine& engine;
     std::vector<int32_t> eos;
@@ -360,6 +459,7 @@ struct Session {
     bool look;                            // guess from repeats
     strata::spec::SuffixDrafter repeats;
     strata::spec::DraftPolicy policy;
+    LookupGate gate;                      // whether the repeat is asked at all: its guesses must pay (LookupGate)
     Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
@@ -400,6 +500,10 @@ struct Session {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
+        // STRATA_READ_TIMING=1: one line with the prompt's phases, so a fixed cost is seen rather than guessed at.
+        // Off by default and no clock is read when it is unset.
+        const bool rt = std::getenv("STRATA_READ_TIMING") != nullptr;
+        double t_setup = 0, t_before = 0, t_read = 0, t_last = 0;
         engine.images(pictures.at.data(), (int) pictures.at.size());
         r.resume = kept.resume(ids);
         if (const size_t freed = engine.trim_kv(n)) {
@@ -414,12 +518,14 @@ struct Session {
         reused += r.resume;
         on_progress(r.resume, n, 0.0, true);
         if (s.seed != 0) rng.seed(s.seed);
+        if (rt) t_setup = ms_since(t0);   // resume, trim_kv, mind_vram, images: the part no token count explains
 
         // The last token goes in alone, for the logits that come with it.  The tokens before it go in as many at
         // a time as the engine takes.  A stretch of prompt without pictures goes in several calls' worth at once,
         // which the engine reads faster than the calls (read()), and the checkpoints due inside are the engine's
-        // to write.  A stretch with a picture in it goes in eval() calls, a picture whole, up to the checkpoint;
-        // the text before and after that picture is read like a prompt without pictures.
+        // to write.  A stretch with a picture goes through read() too, for a family that says it reads picture
+        // rows (reads_picture_rows()): those rows are a normal run in positions, KV rows and routing.  A family
+        // that does not read them keeps a picture in eval() calls, one picture a call, up to the checkpoint.
         const bool pictures_any = !pictures.at.empty();
         std::vector<std::pair<int64_t, uint8_t*>> due;
         std::vector<Engine::Mark> marks;
@@ -431,8 +537,7 @@ struct Session {
             const bool last = i == n - 1;
             const int64_t most = between ? (int64_t) piece_calls * engine.max_rows() : INT64_MAX;
             // How far the text from i runs: to the next picture's first row, or to the last token, which goes in
-            // alone.  read() takes no row of a picture, so only a run of text can go through it.  A run shorter
-            // than a call keeps to eval(): its pieces are the calls it would take anyway.
+            // alone.  A stretch with a picture's row can go through read() only where the family reads them.
             int64_t picture_at = n;
             bool in_picture = false;
             for (const auto& im : pictures.at) {
@@ -441,11 +546,21 @@ struct Session {
             }
             const int64_t text_run = in_picture ? 0 : std::min<int64_t>(picture_at, n - 1) - i;
             const bool text = !pictures_any || text_run >= engine.max_rows();
+            // A text stretch keeps its runs exactly as before; a picture stretch reaches over the pictures only
+            // for a family that reads them, and is one call of at most max_rows() otherwise.
+            const bool read_stretch = !last && (text || engine.takes_picture_rows());
             const int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
-                                                    text ? engine.max_read() : engine.max_rows(), most});
-            const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+                                                    read_stretch ? (int64_t) engine.max_read()
+                                                                 : (int64_t) engine.max_rows(),
+                                                    most});
+            const int64_t m = last ? 1
+                            : read_stretch ? room
+                                           : engine.whole(i, kept.until_checkpoint(i, room));
+            Clock::time_point tp = rt ? Clock::now() : Clock::time_point{};
             kept.before(i, last);
-            if (text && !last) {
+            if (rt) t_before += ms_since(tp);
+            Clock::time_point tp2 = rt ? Clock::now() : Clock::time_point{};
+            if (read_stretch) {
                 kept.inside(i, m, due);
                 marks.clear();
                 for (const auto& d : due) marks.push_back({(int) d.first, d.second});
@@ -468,6 +583,7 @@ struct Session {
                 if (last) engine.end_read();   // the last token, as the answer's, with the whole expert cache
                 engine.eval(ids.data() + i, (int) m, last);
             }
+            if (rt) { if (last) t_last += ms_since(tp2); else t_read += ms_since(tp2); }
             kept.read(ids.data() + i, m);
             i += m;
             r.read += m;
@@ -484,6 +600,12 @@ struct Session {
         engine.end_read();
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
+        if (rt)
+            std::fprintf(stderr,
+                         "hyper: prompt phases: setup %.0f ms, before %.0f ms, read %.0f ms, last %.0f ms, "
+                         "rest %.0f ms, total %.0f ms, %lld fresh\n",
+                         t_setup, t_before, t_read, t_last, r.prompt_ms - t_setup - t_before - t_read - t_last,
+                         r.prompt_ms, (long long) r.read);
         if (std::strcmp(r.finish, "cancel") == 0) return r;
 
         t0 = Clock::now();
@@ -492,6 +614,7 @@ struct Session {
         if (look) {
             repeats.reset();
             repeats.append(history.data(), history.size());
+            gate.begin_request();
         }
         const auto pick = [&](const float* logits) {
             picked_from = logits;
@@ -517,7 +640,8 @@ struct Session {
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
                 const Clock::time_point round = Clock::now();
                 const bool room = engine.pos() + most <= engine.max_context();
-                const int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
+                const bool propose = look && room && gate.wants();
+                const int offered = propose ? repeats.propose(most - 1, w + 1) : 0;
                 const int match = repeats.last_match();
                 const int widest = match >= kCopyMatch ? most : std::min(most, block_window);   // this round's window
                 const int k = std::min(offered, widest - 1);
@@ -561,7 +685,11 @@ struct Session {
                 kept.read(w, right + 1);
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
-                policy.observe(use.lookup, use.t, right, match, count(use.t, right + 1));
+                const double round_ms = count(use.t, right + 1);
+                const double one_ms = policy.cost_ms(1);   // a token alone, as the policy has measured it
+                policy.observe(use.lookup, use.t, right, match, round_ms);
+                // a lookup window's passes saved against the round's time over one pass, for LookupGate
+                if (use.lookup) gate.saw(offered, right, one_ms, round_ms, round_ms > 0.0);
                 if (!more) break;
             }
         }
@@ -650,6 +778,7 @@ uint64_t session_binds(const Engine& engine) {
         b.bytes("tail", data + (size - edge), edge);
     }
     b.i64("kv", engine.kv_format());
+    b.i64("kvrot", engine.kv_rotate() ? 1 : 0);
     b.u64("row", engine.row_bytes());
     b.u64("state", engine.state_bytes());
     return b.digest();
@@ -884,8 +1013,6 @@ int serve(Session& ss) {
 
     static Lines lines;   // its thread may still be in a read when this function returns
     Pictures pictures;    // the engine reads the last request's until the next one's are set
-    // the experts' use (--expert-profile): as if it was last saved long ago, so that the first answer saves it
-    Clock::time_point saved = Clock::now() - std::chrono::milliseconds((long long) kProfileSaveMs);
     const auto writing = [&] {
         return std::any_of(slots.begin(), slots.end(), [](const Slot& sl) { return sl.active; });
     };
@@ -1254,14 +1381,6 @@ int serve(Session& ss) {
             std::printf("BADM %d %d\n", admit, goes_on ? 1 : 0);
             std::fflush(stdout);
         }
-        if (ms_since(saved) >= kProfileSaveMs) {
-            try {
-                engine.save_profile();
-            } catch (const std::exception& e) {   // the next start's cache is the worse for it, this run is not
-                std::fprintf(stderr, "hyper: %s\n", e.what());
-            }
-            saved = Clock::now();
-        }
     }
     std::fprintf(stderr, "hyper: %lld of %lld prompt tokens were not read again (%.1f%%); %zu conversations "
                          "parked in %zu MiB, %zu pushed out; %lld MiB of VRAM free at the end\n",
@@ -1427,6 +1546,10 @@ void usage() {
                  "                         thirty-second of the card, 256 to 768, or a sixteenth, 512 to 1024,\n"
                  "                         when the PC's free RAM is within 4 GiB of the model's files, and then\n"
                  "                         kept whole; else half of it after the first request)\n"
+                 "  --phase-swap P,D       free VRAM the expert cache gives up for a prompt read of 2048 tokens\n"
+                 "                         or more (P MiB) and fills back for the answer (D MiB): the experts leave\n"
+                 "                         least used first and come back most used first, from the copy in RAM\n"
+                 "                         (default: off; the cache keeps what it has for both)\n"
                  "  --vram-pool            claim the card's VRAM once at load (what is free but for the reserve above,\n"
                  "                         which is then the margin left outside), keep it for the whole run and move\n"
                  "                         it between the expert cache and the attention caches as the context grows\n"
@@ -1435,7 +1558,7 @@ void usage() {
                  "                         order: S is auto (by each card's free VRAM) or the first layer of each\n"
                  "                         later card, as 20 or 20,30 (default: the first card alone)\n"
                  "  --expert-profile FILE  expert use counts: read to choose the cached experts, written back on\n"
-                 "                         exit and by --serve after an answer, every 10 s at most\n"
+                 "                         a clean exit only\n"
                  "  --no-gpu-experts       keep every routed expert on the CPU\n"
                  "  --any-node             on a PC with several NUMA nodes, let the CPU threads run on any of them\n"
                  "                         (default: on the node whose memory holds most of the experts)\n"
@@ -1457,8 +1580,12 @@ void usage() {
                  "  --kv fmt               the K and V attention caches' format: q4_0 (ggml Q4_0 blocks:\n"
                  "                         about a quarter of the fp16 VRAM, slightly different answers),\n"
                  "                         q8_0 (ggml Q8_0 blocks: half the fp16 VRAM, slightly different\n"
-                 "                         answers) or fp16.  q4_0 is the default for %s;\n"
-                 "                         q8_0 and fp16 are opt-in for %s; %s's only format is q4_0\n"
+                 "                         answers) or fp16.  q4_0 is the default; q8_0 and fp16 are\n"
+                 "                         opt-in, and every supported family takes all three\n"
+                 "  --kv-rotate            transform every KV head (K, V and the query) by the orthonormal Hadamard\n"
+                 "                         matrix before it is stored, and the attention output back.  The scores are\n"
+                 "                         unchanged; a head's outliers spread over every dimension, so q4_0 and q8_0\n"
+                 "                         keep more of each value.  Off by default; no effect on fp16's exact values\n"
                  "  --expert-swaps N       while an answer is written, up to N experts it keeps using are on their way\n"
                  "                         into VRAM, in place of cached ones it uses less (default 64, 0 = the cache\n"
                  "                         stays as it was loaded)\n"
@@ -1532,7 +1659,7 @@ void usage() {
                  "                         and the CPU still, so the same request gives the same greedy answer\n"
                  "                         bit for bit; with guesses on, add --window 1 for a repeat everywhere\n",
                  kv_format_help(KvFmt::kQ4_0).c_str(), kv_format_help(KvFmt::kQ8_0).c_str(),
-                 kv_only_q4_help().c_str(), cache_bias_help().c_str());
+                 cache_bias_help().c_str());
 }
 
 }  // namespace
@@ -1766,6 +1893,28 @@ int main(int argc, char** argv) {
             std::printf("hyper %s\ncuda arch %s\n", STRATA_VERSION, strata::core::compiled_gpu_archs());
             return 0;
         }
+        // --warm: bring up the CUDA driver, the card's primary context and cuBLAS, then exit.  The lab runs it once at
+        // boot: on a laptop the first CUDA context of a Windows session wakes the discrete card and loads the driver
+        // libraries, which the first model otherwise pays for as a long stall on the load screen.
+        if (a == "--warm") {
+            const auto t0 = Clock::now();
+            const cudaError_t up = cudaFree(0);
+            if (up != cudaSuccess) {
+                std::fprintf(stderr, "hyper: warm: the card did not start (%s)\n", cudaGetErrorString(up));
+                return 1;
+            }
+            cudaStream_t stream = nullptr;
+            if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess || !stream) {
+                std::fprintf(stderr, "hyper: warm: no stream for the card\n");
+                return 1;
+            }
+            void* blas = strata::poly::blas_create(stream);
+            if (blas) strata::poly::blas_destroy(blas);
+            cudaDeviceSynchronize();
+            cudaStreamDestroy(stream);
+            std::fprintf(stderr, "hyper: warm: card and cuBLAS ready in %.1f s\n", ms_since(t0) / 1000.0);
+            return 0;
+        }
         if (a == "--model") o.model = val();
         else if (a == "--serve") want_serve = true;
         else if (a == "--max-context") o.max_context = std::atoi(val());
@@ -1773,6 +1922,16 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-cores") cpu_cores = val();
         else if (a == "--cpu-threads") cpu_threads = val();
         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
+        else if (a == "--phase-swap") {   // P,D: free VRAM a prompt read keeps, and one an answer keeps
+            const std::string v = val();
+            const size_t c = v.find(',');
+            if (c == std::string::npos)
+                throw std::runtime_error("--phase-swap takes P,D: MiB free for a prompt read and for an answer");
+            o.phase_prefill_mib = std::atoi(v.substr(0, c).c_str());
+            o.phase_decode_mib = std::atoi(v.c_str() + c + 1);
+            if (o.phase_prefill_mib < 0 || o.phase_decode_mib < 0)
+                throw std::runtime_error("--phase-swap: both numbers are 0 or more");
+        }
         else if (a == "--vram-pool") o.vram_pool = true;
         else if (a == "--expert-profile") o.profile = val();
         else if (a == "--pinned-session") pinned = val();
@@ -1781,6 +1940,7 @@ int main(int argc, char** argv) {
         else if (a == "--lock-experts") o.lock_experts = true;
         else if (a == "--no-graphs") o.graphs = false;
         else if (a == "--kv-whole") o.kv_grow = false;
+        else if (a == "--kv-rotate") o.kv_rotate = true;
         else if (a == "--kv") {
             const std::string fmt = val();
             o.kv_given = true;
@@ -1857,6 +2017,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && std::string(v) == "1") o.batch_mtp = true;
+    // The KV head's Hadamard rotation, also as a flag: =1 turns it on, =0 leaves it off.
+    if (const char* v = std::getenv("STRATA_KV_ROTATE"); v && std::string(v) == "1") o.kv_rotate = true;
     // --check-batch: K sequences growing together would take VRAM from the expert cache that the single runs had,
     // and an expert moved to the CPU rounds differently (issue 55).  Their attention rows get VRAM at load instead.
     if (check > 0) o.kv_grow = false;

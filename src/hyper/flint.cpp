@@ -3,6 +3,7 @@
 #include "flint.hpp"
 
 #include "runtime.hpp"
+#include "strata/hyper/fwht.hpp"
 #include "strata/hyper/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -54,6 +55,10 @@ void Flint::load_geometry() {
     // an fp16 cache takes a head of any width a 4-value load fits; a quantized row is blocks of 32 values
     if (opt_.kv_format == KvFmt::kQ4_0 || opt_.kv_format == KvFmt::kQ8_0)
         need(head_dim_ % 32 == 0, "a q4_0 or q8_0 KV cache needs head_dim to be a multiple of 32 (ggml QK4_0/QK8_0)");
+    // the rotation is one Hadamard transform a head, and the primitive has a kernel for 64, 128 and 256 only
+    if (opt_.kv_rotate && head_dim_ != 64 && head_dim_ != 128 && head_dim_ != 256)
+        throw std::runtime_error("unsupported model: --kv-rotate needs attention.key_length to be 64, 128 or 256, "
+                                 "but this model's head is " + std::to_string(head_dim_) + " values");
     window_ = shape_i("attention.sliding_window");
     need(window_ > 0, "bad attention.sliding_window");
     const MetaValue& swa = must("attention.sliding_window_pattern");
@@ -380,32 +385,36 @@ int Flint::head_key(int il, int n) const { return blocks_[(size_t) il].swa ? 0 :
 // A side of a layer's cache: a full layer's at the positions, a window layer's at their places in the ring.
 void Flint::store(const float* x, const Block& B, int64_t pos, int n, bool value) {
     const int width = n_kv_ * head_dim_;
+    // --kv-rotate fuses into the store of the value side: its own head-per-block kernel rotates and
+    // quantizes in one pass, so v_ never needs a transform launch or a second read.  Keys leave
+    // head_norm_rope rotated already, so their store stays the plain one.
+    const int rot = value && opt_.kv_rotate ? head_dim_ : 0;
     if (opt_.kv_format == KvFmt::kQ8_0) {
         int8_t* codes = value ? B.v_codes : B.k_codes;
         uint16_t* scales = value ? B.v_scales : B.k_scales;
-        if (recording_) return store_q8_at(x, codes, scales, width, at_, n, B.swa ? ring_ : 0, st_);
-        if (!B.swa) return store_q8(x, codes, scales, width, pos, n, st_);
+        if (recording_) return store_q8_at(x, codes, scales, width, at_, n, B.swa ? ring_ : 0, st_, rot);
+        if (!B.swa) return store_q8(x, codes, scales, width, pos, n, st_, rot);
         const int at = (int) (pos % ring_), head = std::min(n, ring_ - at);
-        store_q8(x, codes, scales, width, at, head, st_);
-        if (head < n) store_q8(x + (size_t) head * width, codes, scales, width, 0, n - head, st_);
+        store_q8(x, codes, scales, width, at, head, st_, rot);
+        if (head < n) store_q8(x + (size_t) head * width, codes, scales, width, 0, n - head, st_, rot);
         return;
     }
     if (opt_.kv_format == KvFmt::kQ4_0) {
         uint8_t* quants = value ? (uint8_t*) B.v_codes : (uint8_t*) B.k_codes;
         uint16_t* scales = value ? B.v_scales : B.k_scales;
-        if (recording_) return store_q4_at(x, quants, scales, width, at_, n, B.swa ? ring_ : 0, st_);
-        if (!B.swa) return store_q4(x, quants, scales, width, pos, n, st_);
+        if (recording_) return store_q4_at(x, quants, scales, width, at_, n, B.swa ? ring_ : 0, st_, rot);
+        if (!B.swa) return store_q4(x, quants, scales, width, pos, n, st_, rot);
         const int at = (int) (pos % ring_), head = std::min(n, ring_ - at);
-        store_q4(x, quants, scales, width, at, head, st_);
-        if (head < n) store_q4(x + (size_t) head * width, quants, scales, width, 0, n - head, st_);
+        store_q4(x, quants, scales, width, at, head, st_, rot);
+        if (head < n) store_q4(x + (size_t) head * width, quants, scales, width, 0, n - head, st_, rot);
         return;
     }
     uint16_t* cache = value ? B.vals : B.keys;
-    if (recording_) return store_f16_at(x, cache, width, at_, n, B.swa ? ring_ : 0, st_);
-    if (!B.swa) return store_f16(x, cache, width, pos, n, st_);
+    if (recording_) return store_f16_at(x, cache, width, at_, n, B.swa ? ring_ : 0, st_, rot);
+    if (!B.swa) return store_f16(x, cache, width, pos, n, st_, rot);
     const int at = (int) (pos % ring_), head = std::min(n, ring_ - at);
-    store_f16(x, cache, width, at, head, st_);
-    if (head < n) store_f16(x + (size_t) head * width, cache, width, 0, n - head, st_);
+    store_f16(x, cache, width, at, head, st_, rot);
+    if (head < n) store_f16(x + (size_t) head * width, cache, width, 0, n - head, st_, rot);
 }
 
 // The attention: queries and keys normed a head, and in a window layer turned by the position; the keys and
@@ -416,11 +425,13 @@ void Flint::attn(Block& B, int64_t pos, int n) {
     const int n_rot = B.rope ? head_dim_ : 0;   // the rope.dimension_count that load_geometry() holds to head_dim
     lin(B.wq, xn_, qraw_, n, xq_);
     head_norm_rope(qraw_, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot, theta_scale_, pos, n, rms_eps_, st_,
-                   nullptr, nullptr, 1, at ? at + 1 : nullptr);
+                   nullptr, nullptr, 1, at ? at + 1 : nullptr, opt_.kv_rotate);
     lin(B.wk, xn_, kraw_, n, xq_);
     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot, theta_scale_, pos, n, rms_eps_, st_,
-                   nullptr, nullptr, 1, at ? at + 1 : nullptr);
+                   nullptr, nullptr, 1, at ? at + 1 : nullptr, opt_.kv_rotate);
     lin(B.wv, xn_, v_, n, xq_);
+    // --kv-rotate: Q and K leave head_norm_rope rotated (its fused pass), and the value store rotates
+    // V on the way into the cache; nothing transforms q_, k_ or v_ here.
     store(k_, B, pos, n, false);
     store(v_, B, pos, n, true);
     const float scale = 1.f / std::sqrt((float) head_dim_);
@@ -445,6 +456,7 @@ void Flint::attn(Block& B, int64_t pos, int n) {
                n_kv_, scale, st_, window, ring, false, at,
                !at ? 0 : B.swa ? std::min(window_ + n - 1, opt_.max_context) : room(n), score_n_, kq, vq, fp(B.sinks),
                0, k4, v4);
+    if (opt_.kv_rotate) fwht_rows(att_, n * n_head_, head_dim_, st_);   // one pass left: the output's basis
     lin(B.wo, att_, ao_, n);
 }
 
@@ -465,9 +477,10 @@ void Flint::attn_rows(Block& B, int n) {
         const Row& r = rows_of_[i];
         const long long* ai = at_ + 2 * i;
         head_norm_rope(qraw_ + i * hq, head_dim_, fp(B.q_norm), q_ + i * hq, head_dim_, n_head_, n_rot, theta_scale_, 0,
-                       1, rms_eps_, st_, nullptr, nullptr, 1, ai + 1);
+                       1, rms_eps_, st_, nullptr, nullptr, 1, ai + 1, opt_.kv_rotate);
         head_norm_rope(kraw_ + i * kv, head_dim_, fp(B.k_norm), k_ + i * kv, head_dim_, n_kv_, n_rot, theta_scale_, 0,
-                       1, rms_eps_, st_, nullptr, nullptr, 1, ai + 1);
+                       1, rms_eps_, st_, nullptr, nullptr, 1, ai + 1, opt_.kv_rotate);
+        // --kv-rotate: Q and K are rotated inside head_norm_rope above; the value store rotates V.
         uint16_t* kch = quant ? nullptr : (uint16_t*) seq_buf(r.seq, B.keys);
         uint16_t* vch = quant ? nullptr : (uint16_t*) seq_buf(r.seq, B.vals);
         const Kvq8 kq = q8 ? Kvq8{(int8_t*) seq_buf(r.seq, B.k_codes), (uint16_t*) seq_buf(r.seq, B.k_scales)}
@@ -478,15 +491,16 @@ void Flint::attn_rows(Block& B, int n) {
                            : Kvq4{};
         const Kvq4 v4 = q4 ? Kvq4{(const uint8_t*) seq_buf(r.seq, B.v_codes), (uint16_t*) seq_buf(r.seq, B.v_scales)}
                            : Kvq4{};
+        const int rot = opt_.kv_rotate ? head_dim_ : 0;
         if (q8) {
             store_q8_at(k_ + i * kv, (int8_t*) kq.codes, (uint16_t*) kq.scales, (int) kv, ai, 1, ring, st_);
-            store_q8_at(v_ + i * kv, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, ai, 1, ring, st_);
+            store_q8_at(v_ + i * kv, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, ai, 1, ring, st_, rot);
         } else if (q4) {
             store_q4_at(k_ + i * kv, (uint8_t*) k4.quants, (uint16_t*) k4.scales, (int) kv, ai, 1, ring, st_);
-            store_q4_at(v_ + i * kv, (uint8_t*) v4.quants, (uint16_t*) v4.scales, (int) kv, ai, 1, ring, st_);
+            store_q4_at(v_ + i * kv, (uint8_t*) v4.quants, (uint16_t*) v4.scales, (int) kv, ai, 1, ring, st_, rot);
         } else {
             store_f16_at(k_ + i * kv, kch, (int) kv, ai, 1, ring, st_);
-            store_f16_at(v_ + i * kv, vch, (int) kv, ai, 1, ring, st_);
+            store_f16_at(v_ + i * kv, vch, (int) kv, ai, 1, ring, st_, rot);
         }
         const int64_t keep = pos_;
         pos_ = r.pos;
@@ -494,6 +508,7 @@ void Flint::attn_rows(Block& B, int n) {
         pos_ = keep;
         attend(q_ + i * hq, kch, vch, r.pos, 1, score_, chunk_, att_ + i * hq, head_dim_, n_head_, n_kv_, scale, st_,
                window, ring, false, ai, sized, score_n_, kq, vq, fp(B.sinks), 0, k4, v4);
+        if (opt_.kv_rotate) fwht_rows(att_ + i * hq, n_head_, head_dim_, st_);   // back to the value's own basis
     }
     lin(B.wo, att_, ao_, n);
 }

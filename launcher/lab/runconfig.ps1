@@ -168,6 +168,11 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
     if ($archRow -and $archRow.PreserveThinking -and (Test-RowOn (Get-RowField $m "preserve_thinking"))) {
         $cfg.preserve_thinking = $true
     }
+    # A family with a long thinking budget can repeat whole passages until the cap
+    # ends it. The server looks for that every 512 tokens, but only when this key
+    # is set. "stop" ends the reply there; "recover" would instead splice the
+    # low-effort sentence, which only a template that carries it can use.
+    $cfg.reasoning_loop_recovery = "stop"
     if ($m.vision -and $m.mmproj -and (Test-ArchVision "$($m.arch)") -and (Test-Path $script:VisionExe)) {
         # The image encoder always runs on the CPU, in RAM, never on the GPU: no "gpu" key is written.
         $cfg.vision = [ordered]@{

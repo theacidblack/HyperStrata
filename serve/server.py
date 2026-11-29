@@ -108,6 +108,8 @@ from serve.engine_service import (  # noqa: E402
     start_log_tail, transient_start_failure, unload_wait)
 
 from serve import engine_gate as gate  # noqa: E402
+from serve.console import (console, done_line, note_line, phase_line, read_line,  # noqa: E402
+                           request_line, status_line, summary_line, install as install_console)
 
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -1019,6 +1021,77 @@ def config_key(path) -> str:
     return str(Path(path).resolve())
 
 
+# The engine's one line at load on the expert profile file: "hyper: expert profile: matched, 2.0 h, 96 hot + 12 used
+# slots of 128, weights hot 0.98 used 0.71 partner 0.42", or "another build, cold start", "cold start, no file",
+# "unreadable, cold start".  The server repeats it once and keeps the facts for /metrics.
+EXPERT_PROFILE_PREFIX = "hyper: expert profile: "
+EXPERT_PROFILE_MATCHED = re.compile(
+    r"^hyper: expert profile: matched, (?P<age>.+?), (?P<hot>\d+(?:\.\d+)?) hot \+ "
+    r"(?P<used>\d+(?:\.\d+)?) used slots of (?P<total>\d+(?:\.\d+)?), weights hot (?P<weight_hot>[0-9.]+) "
+    r"used (?P<weight_used>[0-9.]+) partner (?P<weight_partner>[0-9.]+)\s*$")
+EXPERT_PROFILE_READ_MAX = 1 << 20       # the load's lines are at the log's head for this start
+
+
+def _profile_number(text: str):
+    """A slot count or a weight as the engine wrote it: an integer when it is all digits, else a float."""
+    try:
+        return int(text)
+    except ValueError:
+        return float(text)
+
+
+def expert_profile_line(line: str) -> dict | None:
+    """The engine's expert profile line, parsed into the facts /metrics shows; None for any other line.
+
+    matched:  matched, True, the age in words, the slot counts, and the three weights.
+    The other three lines say why no profile was used: state "mismatch", "cold" (no file) or "unreadable"."""
+    text = line.strip()
+    if not text.startswith(EXPERT_PROFILE_PREFIX):
+        return None
+    found = EXPERT_PROFILE_MATCHED.match(text)
+    if found:
+        return {"state": "matched", "matched": True, "age": found.group("age"),
+                "hot": _profile_number(found.group("hot")), "used": _profile_number(found.group("used")),
+                "total": _profile_number(found.group("total")),
+                "weights": {"hot": _profile_number(found.group("weight_hot")),
+                            "used": _profile_number(found.group("weight_used")),
+                            "partner": _profile_number(found.group("weight_partner"))}}
+    payload = text[len(EXPERT_PROFILE_PREFIX):]
+    state = ("mismatch" if payload.startswith("another build, cold start") else
+             "cold" if payload.startswith("cold start, no file") else
+             "unreadable" if payload.startswith("unreadable, cold start") else None)
+    if state is None:                    # a line of a newer engine's spelling: not guessed at
+        return None
+    return {"state": state, "matched": False, "age": None, "hot": None, "used": None, "total": None, "weights": None}
+
+
+def read_expert_profile(engine) -> dict:
+    """The expert profile this engine's load reported: scan its log from this start's offset for the one line, report
+    it as one designed `load` line, and return the facts for /metrics.  {"state": "absent"} when the line is not there
+    (an older engine)."""
+    log = getattr(engine, "log_path", None)
+    start = int(getattr(engine, "log_start", 0) or 0)
+    text = ""
+    if log:
+        try:
+            with open(log, "rb") as f:
+                f.seek(start)
+                text = f.read(EXPERT_PROFILE_READ_MAX).decode("utf-8", "replace")
+        except (OSError, ValueError):
+            text = ""
+    for line in text.splitlines():
+        view = expert_profile_line(line)
+        if view is not None:
+            hot, used, total, age = (view.get("hot"), view.get("used"), view.get("total"), view.get("age"))
+            if view.get("state") == "matched" and total:
+                text = f"profile matched  {hot:,} hot + {used:,} used of {total:,}"
+                if age:
+                    text += f"   {age}"
+            else:
+                text = f"profile {view.get('state')}  the experts start cold"
+            console.event(status_line("load", text, console.rich()))
+            return view
+    return {"state": "absent"}
 
 
 
@@ -1031,6 +1104,7 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.expert_profile = read_expert_profile(engine)   # the load's expert profile line, for /metrics and /health
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.drop_oldest = False                      # #17 (opt-in): a conversation too long loses its oldest turns
         self.truncate_middle = False                  # opt-in: keep a prompt's beginning and ending when it will not fit
@@ -1453,7 +1527,7 @@ class Service:
             if debug:
                 print(f"[hyper] memory: {before} MiB of VRAM free with {old_name}, {freed} MiB after it stopped, "
                       f"{self.free_vram_mib()} MiB with {self.model}", flush=True)
-            print(f"[hyper] the model is now {self.model} (context {engine.max_context} tokens)", flush=True)
+            console.event(status_line("info", f"model {self.model}   ctx {engine.max_context:,}", console.rich()))
         finally:
             self.fifo.release()
         self.counter = None                               # counter_for()'s other model may be this one now
@@ -1499,8 +1573,8 @@ class Service:
             seen = self._loose_names = set()
         if low not in seen:
             seen.add(low)
-            print(f"[hyper] model {name.strip()!r} is not installed; the loaded model {self.model!r} answers it",
-                  flush=True)
+            console.event(status_line("info", f"model {name.strip()!r} is not installed: {self.model!r} answers it",
+                                      console.rich()))
         return None
 
     @contextlib.contextmanager
@@ -1862,7 +1936,7 @@ class Service:
         if self.loaded():
             return
         if getattr(self.engine, "unloaded", False):
-            print("[hyper] loading the model again (it was unloaded) ...", flush=True)
+            console.event(status_line("load", "reloading the model", console.rich()))
         else:
             code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
             print(f"[hyper] the engine had stopped (exit code {code}); starting it again "
@@ -1874,6 +1948,7 @@ class Service:
                 self.vision.unload()
             raise
         print("[hyper] the engine is running again", flush=True)
+        self.expert_profile = read_expert_profile(self.engine)   # the new start's profile line (also the lazy first one)
         if self.warm_start:                              # the kept prompt start, when its session file is there
             self.pin_start()
         if self.restore_after_load:                      # an image job unloaded it: its conversation comes back
@@ -2185,7 +2260,8 @@ class Service:
                   **dict(getattr(self.engine, "info", {}) or {})}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
-        return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
+        return {"engine": engine, "expert_profile": dict(self.expert_profile), "live": live,
+                "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
@@ -2676,38 +2752,46 @@ class Service:
                 s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
 
     def _progress(self, last_print, every=1.0, st=None):
-        """A progress line in the server window every `every` seconds while a request runs."""
+        """One designed line every `every` seconds while a request runs.
+
+        A terminal rewrites the line in place when one request is live, so the screen holds a
+        single moving row. A log, a second request, or a redirected stream keeps each line: every
+        one has the same columns, so the history still reads as a table."""
         now = time.time()
         if now - last_print < every:
             return last_print
         with self.status_lock:
             s = dict(self.status if st is None else st)
         el = now - s.get("started", now)
+        on = console.rich()
         if s.get("first_token") is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
             pos = pr[0] if pr and pr[1] else int(s.get("prompt_tokens", 0) or 0)
-            done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
-            # The read's own rate, from the change since the last progress line.
-            # The absolute position would inflate it whenever a cached prefix is
-            # reused: a 14k-token prompt with 109 new tokens is not a 14k t/s read.
-            rate_txt = ""
+            # The read's own rate, from the change since the last line. The absolute position
+            # would inflate it whenever a cached prefix is reused: a 14k-token prompt with 109
+            # new tokens is not a 14k t/s read.
             with self.status_lock:
                 last_pos = self.status.get("_read_pos")
                 last_t = self.status.get("_read_t")
                 self.status["_read_pos"] = pos
                 self.status["_read_t"] = now
-            if last_pos is not None and last_t is not None and (now - last_t) >= 0.2:
-                r = (pos - last_pos) / (now - last_t)
-                if r > 0:
-                    rate_txt = f"{r:.0f} tok/s, "
-            print(f"[hyper] reading the prompt: {done} tokens, {rate_txt}{el:.0f} s so far", flush=True)
+            rate = None
+            if last_pos is not None and last_t is not None and (now - last_t) >= 0.2 and pos > last_pos:
+                rate = (pos - last_pos) / (now - last_t)
+            line = read_line(pos, (pr[1] if pr and pr[1] else 0), rate, el, on)
         else:
             rate = s["generated"] / max(1e-6, now - s["first_token"])
-            # #984: while a thinking budget applies, the thinking line shows it, not the request's max_tokens
-            limit = (f"budget {s['thinking_budget']} (max {s.get('max_tokens')})"
-                     if s["phase"] == "thinking" and s.get("thinking_budget") else f"max {s.get('max_tokens')}")
-            print(f"[hyper] {s['phase']}: {s['generated']} of {limit} tokens, {rate:.1f} tok/s, "
-                  f"{el:.0f} s", flush=True)
+            # #984: while a thinking budget applies, the thinking line shows it next to the cap
+            budget = s.get("thinking_budget") if s["phase"] == "thinking" else None
+            shown = int(budget) if budget else int(s.get("max_tokens") or 0)
+            note = f"max {int(s.get('max_tokens') or 0):,}" if budget else ""
+            suffix = s.get("tool") or "" if str(s["phase"]).startswith("writing") else ""
+            line = phase_line(str(s["phase"]), int(s["generated"]), shown, rate, el, on,
+                              note=note, suffix=suffix)
+        if on and len(getattr(self, "live_reqs", {})) <= 1:
+            console.live(line)
+        else:
+            console.event(line)
         return now
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None) -> Iterator[tuple[str, object]]:
@@ -2777,8 +2861,10 @@ class Service:
             # A request with a budget of its own, or one that asked for fewer than ANSWER_ROOM_MIN_CAP tokens, is left
             # as it was.
             budget = max_new - min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
-            if max_new <= 32768: print(f"[hyper] thinking limited to {budget} of max_tokens {max_new} so the answer has room "
-                  "(\"answer_room\": false in the config turns this off)", flush=True)
+            if max_new <= 32768:
+                # Once per process and value: the cap does not change request to request, and a
+                # note repeated under every request is noise.
+                console.note(note_line(f"thinking capped at {budget:,} of {max_new:,}", console.rich()))
         if budget and max_new and max_new > 0:
             # #984: a budget at or near max_tokens never fires before the reply is cut off while still thinking, so
             # it has no answer.  Close the thinking early enough to leave room for one.
@@ -3193,26 +3279,31 @@ class Service:
                             el = now - st.get("started", now)
                             ft = st.get("first_token")
                             rate = n / max(1e-6, now - ft) if ft else 0.0
-                            hit_msg = f", expert cache {hit_rate*100:.1f}% hit" if hit_rate is not None else ""
-                            if hit_msg and pcie_share:
-                                hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
-                            draft_msg = ""
+                            on = console.rich()
+                            da = do = 0
                             if last:
                                 da = last.get("drafts_accepted") or 0
                                 do = last.get("drafts_offered") or 0
-                                if do:
-                                    draft_msg = f", drafts accepted {da} of {do} ({100.0*da/do:.0f}%)"
-                            print(f"[hyper] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
-                                  f"({finish}, cancel={cancel.is_set()}){hit_msg}{draft_msg}", flush=True)
+                            console.event(done_line(int(n), rate, el, str(finish), cancel.is_set(),
+                                                    hit_rate, pcie_share, da, do, on))
+                            # The engine's own clock, one line under it: what it read, how fast, and
+                            # what came back. The server's `done` above counts the reply it sent.
+                            if last and last.get("prompt_ms") is not None:
+                                read_n = int(last.get("prompt_read") or 0)
+                                read_ms = float(last.get("prompt_ms") or 0.0)
+                                prefill = read_n / (read_ms / 1000) if read_n and read_ms > 0 else None
+                                decode = (float(last["generated"]) / (float(last["decode_ms"]) / 1000)
+                                          if last.get("generated") and last.get("decode_ms") else None)
+                                console.event(summary_line(seen, int(last.get("reused") or 0), read_ms,
+                                                           prefill, decode, on))
                             if finish == "length" and parser.state in ("reasoning", "rcall") and by_context:
-                                print(f"[hyper] the reply reached the end of the context while still thinking, so it "
-                                      f"has no answer: only {max_new} tokens were left of the {ctx}. A larger "
-                                      "--max-context in strata-<model>.json, or \"drop_oldest\": true there, leaves "
-                                      "room for the conversation to go on", flush=True)
+                                console.event(status_line(
+                                    "warn", f"no answer: the context ended while thinking, {max_new} tokens left; "
+                                            "raise --max-context or set \"drop_oldest\": true", console.rich()))
                             elif finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
-                                print("[hyper] the reply reached max tokens while still thinking, so it has no "
-                                      "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
-                                      "strata-<model>.json for every request) leaves room to answer", flush=True)
+                                console.event(status_line(
+                                    "warn", "no answer: max tokens ended while thinking; a thinking budget "
+                                            "(reasoning_budget_tokens) leaves room to answer", console.rich()))
                             if os.environ.get("STRATA_DEBUG") and raw_ids:
                                 print(f"[hyper] raw: {self.tok.decode(raw_ids)!r}", flush=True)
                         st["busy"] = False
@@ -3828,6 +3919,7 @@ def make_handler(svc: Service):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None, "api_monitor": svc.api_monitor,
+                                 "expert_profile": svc.expert_profile.get("state", "absent"),
                                  "loaded": svc.loaded(), "service": "hyper"})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
@@ -4986,8 +5078,12 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     env = gdn_mma_env(cfg, child_env(cfg))
     sampling_defaults = sampling_defaults_from_config(cfg)
     if sampling_defaults:
-        pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
-        print(f"[hyper] sampling defaults from the config: {pretty}", flush=True)
+        # The config's sampling on one quiet line: the values, not a sentence about them.
+        short = {"temperature": "temp", "presence_penalty": "presence", "frequency_penalty": "freq",
+                 "repetition_penalty": "repeat", "penalty_last_n": "last_n"}
+        pretty = "  ".join(f"{short.get(k, k)} {v:g}" if isinstance(v, (int, float)) else f"{short.get(k, k)} {v}"
+                           for k, v in sampling_defaults.items())
+        console.event(status_line("info", f"sampling  {pretty}", console.rich()))
     if cfg.get("vision"):
         # relative paths are the config's cwd's, as for the engine below
         vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
@@ -5006,8 +5102,8 @@ def start_model(cfg: dict, tok, lazy: bool = False):
                         env=vision_env(cfg, env), lazy=lazy)
         # the engine's pin, as the run config states it: the encoder must never be given one of those cores
         vision.model_cpus = pin_from_args(list(cfg.get("args") or []))
-    print("model unloaded; the first request loads it ..." if lazy else
-          "loading the model (the first start takes a minute or two) ...", flush=True)
+    console.event(status_line("load", "the first request loads the model" if lazy else
+                              "reading the weights   the first start takes a minute or two", console.rich()))
     warn_budget_over_ram(engine_args(cfg) if "args" in cfg else [])      # #1080
     if layer_split_of(cfg):
         try:
@@ -5143,6 +5239,7 @@ def shutdown(svc: Service, httpd, hub=None) -> None:
 
 
 def main() -> int:
+    install_console()          # one tag column and one wrap width on a terminal; a piped log keeps its bytes
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "strata"], default="mock")
     ap.add_argument("--config", help="strata engine config (JSON: exe, args, cwd, tokenizer, model_name), "
@@ -5359,10 +5456,11 @@ def main() -> int:
     svc.start_idle_unload()
     svc.start_vision_idle()
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
-    print(f"ready: http://{here}:{a.port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
-          f"context {engine.max_context} tokens{', images on' if vision else ''}"
-          f"{', API key required' if svc.api_key else ''})", flush=True)
-    print(f"       open http://{here}:{a.port}/ in a browser to chat; close this window to stop the model", flush=True)
+    on = console.rich()
+    console.event(status_line("ready", f"http://{here}:{a.port}/v1   ctx {engine.max_context:,}"
+                               f"{'   images on' if vision else ''}"
+                               f"{'   API key required' if svc.api_key else ''}", on))
+    console.event(status_line("chat", f"http://{here}:{a.port}/", on))
     if a.host not in ("127.0.0.1", "localhost", "::1"):
         # issue #26: reachable from other devices - say at which address, and what can still block it
         ips = lan_addresses()

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Iterator, Protocol
 
 from serve import logit_bias as bias_api
+from serve.console import console, request_line, status_line
 from serve.proc import _timeout_env, popen
 from serve.winjob import contain
 
@@ -269,12 +270,18 @@ def echo_requests(log_path: str, offset: int) -> None:
             m = ENGINE_REQUEST.search(line)
             if m:
                 read_ms, gen_ms = float(m["read"]), float(m["gen_ms"])
-                drafts = ""
-                if m["drafts_accepted"]:                       # the engine had MTP drafts on this request
-                    drafts = ", drafts accepted %s of %s" % (m["drafts_accepted"], m["drafts_offered"])
-                print("[hyper] request prompt %s cached %s output %s prompt_read %.0f ms total %.0f ms prefill %s "
-                      "tok/s decode %s tok/s%s" % (m["prompt"], m["reused"], m["gen"], read_ms, read_ms + gen_ms, m["pp"],
-                                                 m["tg"], drafts), flush=True)
+                drafts = "" if not m["drafts_accepted"] else ", drafts accepted %s of %s" % (
+                    m["drafts_accepted"], m["drafts_offered"])
+                if console.rich():
+                    prompt, cached = int(m["prompt"]), int(m["reused"])
+                    console.event(request_line(prompt, cached, max(0, prompt - cached), read_ms,
+                                               read_ms + gen_ms, float(m["pp"]), float(m["tg"]),
+                                               int(m["drafts_accepted"] or 0), int(m["drafts_offered"] or 0), True))
+                else:
+                    print("[hyper] request prompt %s cached %s output %s prompt_read %.0f ms total %.0f ms "
+                          "prefill %s tok/s decode %s tok/s%s" % (m["prompt"], m["reused"], m["gen"], read_ms,
+                                                                  read_ms + gen_ms, m["pp"], m["tg"], drafts),
+                          flush=True)
 def experts_loading_words(args: list, size: str) -> str:
     """#505: what the start does with the experts, by the engine's flags (generate.cpp's option parsing): a RAM budget
     copies the hottest N GiB into RAM (--resident-budget-gib), the resident low-RAM mode the ones the GPU does not hold
@@ -316,7 +323,6 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             last = time.time()
             print(text, flush=True)
 
-    say("weights", "[hyper] starting the engine: reading the model's weights ...")
     pos = offset
     while not done.wait(0.5):
         try:
@@ -334,16 +340,16 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
                                  "         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.\n"
                                  "         Please wait and don't close this window; the browser opens when it is ready.")
                 elif " loaded " in line and "GiB at" in line:
-                    say("loaded", "[hyper] experts loaded: " + line.split(" loaded ", 1)[1].strip() +
-                        f" ({time.time() - t0:.0f} s so far)")
+                    say("loaded", status_line("load", "experts loaded: " + line.split(" loaded ", 1)[1].strip()
+                                              + f"   {time.time() - t0:.0f} s", console.rich()))
                 elif "expert cache " in line and " slots, " in line and "auto" not in line:
                     n = line.split("expert cache ", 1)[1].split(";")[0].replace(" slots,", " experts,").strip()
-                    say("cache", f"[hyper] filling the GPU's expert cache ({n}) ...")
+                    say("cache", status_line("load", f"filling the expert cache ({n})", console.rich()))
                 elif "session is up" in line:
-                    say("up", "[hyper] almost ready ...")
+                    say("up", status_line("load", "almost ready", console.rich()))
         if time.time() - last > heartbeat:
             last = time.time()
-            print(f"[hyper] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
+            console.event(status_line("load", f"still starting   {time.time() - t0:.0f} s", console.rich()))
 class ConvCacheLog:
     """#596: the engine's conversation cache as its log tells it (the engine writes "strata serve: conversation
     cache: parked N tokens ...; parked=P bytes=B evictions=E" and "restored N tokens ...; parked=P bytes=B" to stderr,

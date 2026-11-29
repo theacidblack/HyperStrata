@@ -2642,7 +2642,7 @@ class PcieShare(unittest.TestCase):
         rows = list(svc.history)
         self.assertEqual([r["hit_rate"] for r in rows], [0.6, 0.6, 0.6])
         self.assertEqual([r["pcie_share"] for r in rows], [0.2, 0.0, None])
-        self.assertIn("expert cache 60.0% hit (+20.0% of the routed experts over PCIe)", out.getvalue())
+        self.assertIn("cache 60.0% +20.0% pcie", out.getvalue())
 
 
 class PeerDevice(unittest.TestCase):
@@ -4532,7 +4532,7 @@ class ThinkingBudget(unittest.TestCase):
             code, b = self.post("/v1/chat/completions", {"model": "m",
                                                          "messages": [{"role": "user", "content": "2+2?"}]})
         self.assertEqual((code, b["choices"][0]["finish_reason"]), (200, "length"), b)
-        self.assertIn("reached the end of the context while still thinking", out.getvalue())
+        self.assertIn("the context ended while thinking", out.getvalue())
         self.assertIn("--max-context", out.getvalue())
 
     def test_anthropic_thinking_budget_tokens_is_a_budget(self):
@@ -4585,9 +4585,15 @@ class ThinkingBudget(unittest.TestCase):
             self.svc._progress(0, st={**st, "phase": "answering"})
             self.svc._progress(0, st={**st, "thinking_budget": None})
         lines = out.getvalue().splitlines()
-        self.assertIn("thinking: 10 of budget 2048 (max 6400) tokens", lines[0])
-        self.assertIn("answering: 10 of max 6400 tokens", lines[1])
-        self.assertIn("thinking: 10 of max 6400 tokens", lines[2])
+        # The budget is the limit the line counts against, and max_tokens is named beside it.
+        self.assertIn("think", lines[0])
+        self.assertIn("10 /   2,048", lines[0])
+        self.assertIn("max 6,400", lines[0])
+        self.assertIn("answer", lines[1])
+        self.assertIn("10 /   6,400", lines[1])
+        self.assertIn("think", lines[2])
+        self.assertIn("10 /   6,400", lines[2])
+        self.assertNotIn("max 6,400", lines[2])
 
     def test_a_budget_above_max_tokens_is_capped_to_leave_room_for_the_answer(self):
         """#984: max_tokens 300 and a budget of 5000 never fired: the reply ended while still thinking.  The thinking
@@ -4641,7 +4647,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_a_reply_cut_while_thinking_is_named_in_the_log(self):
         """#530: max tokens reached inside the thinking gives an empty answer; the server log says what helps."""
-        hint = "reached max tokens while still thinking"
+        hint = "max tokens ended while thinking"
         for extra, said in (({"max_tokens": 10}, True), ({}, False)):
             with self.subTest(extra=extra):
                 out = io.StringIO()

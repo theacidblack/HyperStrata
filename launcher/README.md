@@ -190,6 +190,10 @@ on the next start, never under a running model. 128K is the standard.
 - `C` or `Enter` opens the CPU core map. The picked cores are the list the
   engine gets; the pin is Settings-only and is not a per-model field.
 - `M` migrates settings from an old lab; `O` opens the lab data folder.
+- `L` turns run logs on or off. Off is the default: a run shows a live log on
+  Server and leaves no file behind. On keeps every run under `logs\`, which is
+  also what makes the Logs page usable. Turn it on before a run you want to read
+  back or measure.
 
 ## Task screen
 

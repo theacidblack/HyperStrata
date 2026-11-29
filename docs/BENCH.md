@@ -7,6 +7,27 @@ Reference machine: RTX 3070 Ti Laptop, 8 GB VRAM, 32 GB DDR5, Windows, CUDA 13.3
 The files and their status are in [MODELS.md](MODELS.md). The flags used to read a number are in
 [ENGINE.md](ENGINE.md).
 
+## How the reference rig is tuned
+
+Every number in this file was read on a rig set up for steady, quiet long runs, not for a peak
+score. These settings belong to the numbers:
+
+| part | setting | what it does |
+| --- | --- | --- |
+| CPU | capped at 65 °C with UXTU | the package holds one temperature instead of boosting to its limit |
+| GPU | 0.775 V at 1680 MHz, memory stock | no overclock; lower volts and clocks for the same work |
+| cooling | the owner's own fan curves and room | not part of this project |
+
+These are power-efficiency choices, not overclocks. An unlocked CPU and a stock-voltage GPU will
+usually read faster and run hotter. They also make the machine louder and push more heat through
+it.
+
+**Thermal control is yours.** This project sets no fan curve, no power limit and no temperature
+cap. A 35B or 40B model at long context keeps the CPU and GPU busy for minutes at a time. Watch
+power draw and both temperatures while you run, especially on a laptop, and stop when the case or
+the vents get hot. Prolonged heat can wear or damage a device. The owner of this project is not
+responsible for how your machine is cooled.
+
 ## Rules
 
 - One row per run. A row carries a date, a file and a context.
@@ -39,12 +60,26 @@ The three shipping files are measured with the canonical launchers:
 
 | model | file | window | lookup | tail-skip | other |
 | --- | --- | ---: | ---: | ---: | --- |
-| Qwen3.6-35B-A3B | UD-Q4_K_M | 8 | 8 | 2 | q4_0, rotate, MTP from the file |
+| Qwen3.6-35B-A3B | UD-Q4_K_M | 8 | 2 | 2 | q4_0, rotate, MTP from the file |
 | Flint 40B-A2.5B | UD-Q4_K_XL | 1 | 0 | 2 | q4_0, rotate, no draft |
 | Inkling-2-Mini | UD-Q4_K_M | 1 | 2 | 2 | q4_0, rotate, `attn-requant q5_0`, `loop-bf16` |
 
-The prompt is the archived RTS prompt. The clock is the engine's own per-request
-line. A number is only published once its run is in this file.
+The clock is the engine's own per-request line. Decode is `sum(output) / sum(decode_ms)` over the
+session; it is never a per-request average. A number is only published once its run is in this
+file.
+
+### Release results, 2026-11-29
+
+| model | file | fresh read | decode | drafts | context | note |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| Qwen3.6-35B-A3B | UD-Q4_K_M | 2,011 t/s | 127.4 t/s | 89.3% | 43,081 | 32 requests, 21,331 tokens, cache 19-76% |
+| Flint 40B-A2.5B | UD-Q4_K_XL | PENDING | PENDING | PENDING | PENDING | |
+| Inkling-2-Mini | UD-Q4_K_M | PENDING | PENDING | PENDING | PENDING | |
+
+The Qwen3.6 row is one agent session on the Pi playground. Its fresh read is the 14,259-token
+open of that session. The rest of the session reused the cache, so its read column is not a
+repeated full read. The card sat at 36 °C and 15-32 W of a 125 W limit; the CPU was capped at
+65 °C.
 
 | model | file | A, 128K | B, 128K | B, 262K |
 | --- | --- | --- | --- | --- |
@@ -63,6 +98,8 @@ other unless the prompt and the config match.
 
 | date | tree | model | ctx | prompt | read | decode | drafts | experts | note |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| 2026-11-29 | current | Qwen3.6 UD-Q4_K_M | 131072 | 14,259 | 2,011 t/s | 127.4 tok/s | 14,767 of 16,539 | 2184 | release session: 32 requests to 43,081 tokens, window 8, lookup 2, tail 2, GPU 36 °C at 15-32 W |
+| 2026-11-29 | current | Qwen3.6 UD-Q4_K_M | 131072 | 14,259 | 2,011 t/s | 73.1 tok/s | 8,553 of 8,926 | 2254 | same launcher, shorter 33k session, decode lower than the release session |
 | 2026-11-23 | current at the time | Qwen3.6 UD-Q4_K_M | 131072 | - | 1,519-1,769 tok/s | 98-102 tok/s | - | - | the published Qwen row |
 | 2026-11-24 | current | Qwen3.6 UD-Q4_K_M | 131072 | 2k and 13k | 604 tok/s at 2k, about 760 at 13k | 39-41 tok/s | - | - | short-prompt run, lower than the row above; cause not recorded |
 | 2026-11-23 | older | Qwen3.6 UD-Q4_K_M + picture | 85000 | - | - | 57-62 tok/s | 163 of 177 | - | picture in an 85k conversation |
@@ -87,9 +124,11 @@ other unless the prompt and the config match.
 
 ## Recording a run
 
-1. Start the model from the lab.
-2. Copy the engine line from the Server page.
-3. Add one row to "Recorded runs" with the date and the tree.
-4. When the run is one of the standard workloads, also replace `PENDING` in "Standard results".
+1. Turn run logs on first: Settings, `L`. Off is the default, and a run with it off leaves no
+   file to read.
+2. Start the model from the lab.
+3. Copy the engine line from the Server page.
+4. Add one row to "Recorded runs" with the date and the tree.
+5. When the run is one of the standard workloads, also replace `PENDING` in "Standard results".
 
 The lab keeps the engine log under its data folder. The line is also in the server window.

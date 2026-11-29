@@ -254,7 +254,8 @@ KV, shape and file facts. `W` and `S` choose the model, `Enter` runs it, `E` edi
 **Logs.** Every build and run log, with a preview. `H` and `L` change file, `R` reloads, `Enter`
 follows the end, `C` clears every log (it asks), `Delete` removes one file (it asks).
 
-**Settings.** The engine file, its backups, the lab data folder and the CPU core pin.
+**Settings.** The engine file, its backups, the lab data folder and the CPU core pin. `L` turns
+run logs on or off; off is the default and keeps no file after a run.
 `U` updates the engine from a folder, a file or a zip, `F` builds from a source folder, `1` to `5`
 restore a saved engine, `C` or `Enter` opens the core picker, `T` sets the refresh rate, `M`
 migrates an old lab, `O` opens the data folder, `V` lists engine versions, `R` resets the lab
@@ -287,10 +288,16 @@ report core topology and the engine runs unpinned.
 Watch the CPU and GPU temperatures during a long run. A 35B or 40B model at long context keeps
 both busy for minutes at a time.
 
-The owner keeps this machine steady with UXTU and an undervolt, and treats a hot case as a stop
-sign. A laptop throttles before it fails, so a sudden drop in speed is usually heat, not a
-regression. Nothing here changes the engine: lower the jobs on Build, give the model fewer cores
-on Settings, or stop the run and let the machine cool.
+The reference machine is tuned for steady, quiet runs: the CPU is capped at 65 °C with UXTU and
+the GPU runs at 0.775 V and 1680 MHz with stock memory, an undervolt rather than an overclock. The
+published speeds in [BENCH.md](docs/BENCH.md) were read on that setup, so a stock or boosted
+machine will read differently, usually faster and hotter.
+
+Thermal control is yours. This project sets no fan curve, no power limit and no temperature cap.
+Watch power draw and both temperatures during a long run, and stop when the case or the vents get
+hot; prolonged heat can damage a device. Nothing here changes the engine: lower the jobs on Build,
+give the model fewer cores on Settings, or stop the run and let the machine cool. A laptop
+throttles before it fails, so a sudden drop in speed is usually heat, not a regression.
 
 ## When the engine refuses a flag
 

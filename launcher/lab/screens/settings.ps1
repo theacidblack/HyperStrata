@@ -224,6 +224,9 @@ function Screen-Settings($lay) {
         $cmdTail = "   " + (KC "P") + (Mute " removes")
     }
     [void]$body.Add((Field "command" ((C $script:Text $cmdState) + $cmdTail)))
+    $logState = "off"
+    if (Test-RunLogsOn) { $logState = "on" }
+    [void]$body.Add((Field "run logs" ((C $script:Text $logState) + (Mute "   ") + (KC "L") + (Mute " toggles; off keeps no file after a run"))))
 
     [void]$body.Add("")
     [void]$body.Add((Section "MODELS"))
@@ -523,6 +526,15 @@ function Request-HyperlabCommand {
     Toast "hyperlab installed; open a new terminal to use it"
 }
 
+function Cycle-RunLogs {
+    # Off by default: a user gets the live log on the Server page and no file on
+    # disk. On keeps each run under the lab's logs folder so it can be read later.
+    $next = -not (Test-RunLogsOn)
+    [void](Set-LabLogRuns $next)
+    if ($next) { Toast "run logs on: each run is kept under the lab's logs folder" }
+    else { Toast "run logs off: no file is kept after a run" }
+}
+
 function Handle-SettingsKey($k) {
     if ($script:CorePick) { Handle-CorePickKey $k; return $true }
     $kc = Get-KeyChar $k
@@ -538,6 +550,7 @@ function Handle-SettingsKey($k) {
     if ($kc -eq "V") { Open-EngineList; return $true }
     if ($kc -eq "T") { Cycle-LabTick; return $true }
     if ($kc -eq "P") { Request-HyperlabCommand; return $true }
+    if ($kc -eq "L") { Cycle-RunLogs; return $true }
     if ($kn -eq "Enter" -or $kc -eq "C") { Open-CorePick; return $true }
     if ($kc -eq "R") { Request-ResetLab; return $true }
     return $false

@@ -137,6 +137,7 @@ $script:ScreenKeyMap = @{
             @{ Key = "m"; Action = "migrate"; HintKey = "m"; Hint = "migrate"; Class = "secondary" }
             @{ Key = "o"; Action = "data"; HintKey = "o"; Hint = "data"; Class = "secondary" }
             @{ Key = "v"; Action = "engine-versions"; HintKey = "v"; Hint = "versions"; Class = "secondary" }
+            @{ Key = "l"; Action = "toggle-run-logs"; HintKey = "l"; Hint = "run logs"; Class = "secondary" }
         )
     }
     "Editor" = @{

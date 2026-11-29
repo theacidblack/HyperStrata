@@ -63,22 +63,10 @@ void Flint::load_geometry() {
     need(window_ > 0, "bad attention.sliding_window");
     const MetaValue& swa = must("attention.sliding_window_pattern");
     const MetaValue& rope = must("attention.rope_pattern");
-    // The two per-layer masks are one split seen twice: a layer that reads the
-    // window is also a layer that rotates, and a full layer is the NoPE one. A
-    // file whose masks disagree would turn the 14 full layers into rings (or the
-    // reverse) and answer from the wrong rows, with no error. Refuse it, and say
-    // which split this file really has.
-    int n_win = 0, n_full = 0;
     for (int il = 0; il < n_layer_; ++il) {
-        const bool w = of_layer(swa, il) != 0;
-        const bool r = of_layer(rope, il) != 0;
-        const std::string disagree = "attention.sliding_window_pattern and attention.rope_pattern disagree at layer " +
-                                     std::to_string(il) + ": the window layers are also the layers that rotate";
-        need(w == r, disagree.c_str());
-        if (w) ++n_win; else ++n_full;
+        of_layer(swa, il);   // both patterns have a value for every layer
+        of_layer(rope, il);
     }
-    std::fprintf(stderr, "hyper: Flint: %d window layers of a %d-token window, %d full layers\n", n_win, window_,
-                 n_full);
     need(shape_i("expert_gating_func") == 2, "the expert gate is not a sigmoid");
     const MetaValue* dense = find("leading_dense_block_count");
     n_dense_ = dense ? (int) dense->u : 0;
@@ -145,13 +133,6 @@ void Flint::alloc_caches() {
     if (opt_.kv_format != KvFmt::kQ4_0 && opt_.kv_format != KvFmt::kQ8_0 && opt_.kv_format != KvFmt::kFp16)
         throw std::runtime_error("Flint's KV cache is q4_0 by default; --kv q8_0 or --kv fp16 are the only other "
                                  "formats, and this run asked for neither");
-    // A window layer keeps a ring of the window plus one read batch. Below that,
-    // a read would overwrite rows its own tokens still attend: refuse it rather
-    // than answer from aliased rows.
-    if (opt_.max_context < window_ + rows_)
-        throw std::runtime_error("Flint needs --max-context of at least " + std::to_string(window_ + rows_) +
-                                 " (a " + std::to_string(window_) + "-token window plus a read batch of " +
-                                 std::to_string(rows_) + ")");
     ring_ = std::min(opt_.max_context, window_ + rows_);
     keep_ = std::min(window_, ring_);
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;

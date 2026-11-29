@@ -4247,7 +4247,7 @@ def make_handler(svc: Service):
                 props["model_path"] = svc.engine.model_path
             version = getattr(svc.engine, "info", {}).get("version")
             if version:
-                props["build_info"] = "PolyStrata " + str(version)
+                props["build_info"] = "HyperStrata " + str(version)
             self._json(200, props)
 
         def _control_body(self) -> bool:

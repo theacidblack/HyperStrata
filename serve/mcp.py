@@ -405,7 +405,7 @@ class McpServer:
         try:
             t.start()
             res = t.request("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
-                                           "clientInfo": {"name": "strata", "title": "PolyStrata", "version": "1"}},
+                                           "clientInfo": {"name": "strata", "title": "HyperStrata", "version": "1"}},
                             timeout)
             t.protocol = str(res.get("protocolVersion") or PROTOCOL)
             self.info = {k: v for k, v in (res.get("serverInfo") or {}).items() if k in ("name", "title", "version")}
@@ -604,7 +604,7 @@ def _check_server(name, cfg, where) -> dict:
     if cfg.get("url"):
         if cfg.get("type") == "sse":
             raise SystemExit(f"[hyper] {where}: MCP server {name!r} uses the old SSE transport (\"type\": \"sse\"); "
-                             "PolyStrata speaks Streamable HTTP - most servers offer it at /mcp")
+                             "HyperStrata speaks Streamable HTTP - most servers offer it at /mcp")
         if not isinstance(cfg.get("headers") or {}, dict):
             raise SystemExit(f"[hyper] {where}: MCP server {name!r}: \"headers\" must be an object")
         return cfg

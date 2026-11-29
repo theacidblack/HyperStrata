@@ -39,19 +39,50 @@ void ink_conv(const float* x, float* state, const float* w, const float* dyn, fl
               int taps, int rows, void* stream, float* snap = nullptr, size_t snap_stride = 0,
               unsigned snap_bits = 0);
 
+/// ink_conv() of both sides of the attention cache in one launch: K (0) and V (1), each with its own input,
+/// state, taps and dynamic taps.  One row only: the conv kernel writes each side's state itself, as ink_conv()
+/// does for one row.  Other row counts fall back to two ink_conv() calls.  The values are ink_conv()'s.
+void ink_conv2(const float* x0, float* state0, const float* w0, const float* dyn0, float* out0, const float* x1,
+               float* state1, const float* w1, const float* dyn1, float* out1, int channels, int heads, int taps,
+               int rows, void* stream, float* snap0 = nullptr, float* snap1 = nullptr, size_t snap_stride = 0,
+               unsigned snap_bits = 0);
+
 /// One token's ink_conv() (no dyn, one head) and its state, out written, then the stream acc updated: mode 0
 /// acc = acc + out * a (axpy()), mode 1 keep = acc and then acc = out, mode 2 acc = out.  The same bits.
 void ink_conv_add(const float* x, float* state, const float* w, float* out, float* acc, float* keep, float a, int mode,
                   int channels, int taps, void* stream);
 
-/// Each head's `dim` values, times scale (null: none; [dim] a head), brought down to an L2 norm of at most `thr`
-/// (the norm has 1e-6 added), then times tau = 1 + alpha * log(max(1, (pos + row + 1) / floor)) when alpha > 0.
-/// With `at` (a recorded launch), row t's position is what the card holds at at[2 * t] when it runs.
-void ink_clip(float* x, const float* scale, float thr, int dim, int heads, int rows, int64_t pos, float alpha,
-              float floor, void* stream, const long long* at = nullptr);
+/// The attention's four post passes in one launch: the query's clip (and its rotation), the key's clip, the
+/// value's head RMS, and the relative values' clip.  A head's values are times its scale (null: none), brought
+/// down to an L2 norm of at most its threshold (the norm has 1e-6 added), then times
+/// tau = 1 + alpha * log(max(1, (pos + row + 1) / floor)) when alpha > 0.  With `at` (a recorded launch), row
+/// t's position is what the card holds at at[2 * t] when it runs.  Every pass keeps the arithmetic and the
+/// one-head-a-block shape this file's clip and head-RMS code has: one launch instead of four.
+struct InkPost {
+    float* q = nullptr;              ///< rows * n_head * dim
+    const float* q_scale = nullptr;  ///< n_head * dim
+    float* k = nullptr;              ///< rows * n_kv * dim
+    float* v = nullptr;              ///< rows * n_kv * dim
+    float* r = nullptr;              ///< rows * n_head * n_rel
+    const float* r_scale = nullptr;  ///< n_head * n_rel
+    int rows = 0, n_head = 0, n_kv = 0, dim = 0, n_rel = 0;
+    int64_t pos = 0;
+    float qk_thr = 0.f, rel_thr = 0.f, alpha = 0.f, floor = 1.f, rms_eps = 0.f;
+    const long long* at = nullptr;   ///< a recorded launch's positions
+    bool rotate = false;             ///< --kv-rotate: the query is rotated after its clip
+};
+void ink_post(const InkPost& p, void* stream);
 
-/// Each head's `dim` values divided by their RMS (eps inside the root, no weight).
-void ink_head_rms(float* x, int dim, int heads, int rows, float eps, void* stream);
+/// Three RMS norms in one launch: one block a row, one input after the other, with rms_norm()'s arithmetic
+/// and block size.  The inputs and outputs are independent; y may be x.
+void ink_norm3(const float* x0, const float* w0, const float* x1, const float* w1, const float* x2,
+               const float* w2, float* y0, float* y1, float* y2, int n, int rows, float eps, void* stream);
+
+/// Both sides of a q4_0 cache row in one launch: K and V, each 32-value block with store_q4()'s math.
+/// A full slot writes at `pos`; a window slot at its place in the ring (`ring` > 0).  `at` is a recorded
+/// launch's position, read on the card.  The caller uses this only without --kv-rotate.
+void ink_store_kv_q4(const float* k, const float* v, uint8_t* kq, uint16_t* ks, uint8_t* vq, uint16_t* vs,
+                     int width, int64_t pos, int rows, int ring, const long long* at, void* stream);
 
 /// logits[i] = cap * tanh(logits[i] / cap) for the first n_keep, -infinity for the rest of n_all, a row each.
 void ink_softcap(float* logits, int n_keep, int n_all, int rows, float cap, void* stream);
@@ -62,8 +93,9 @@ void ink_softcap(float* logits, int n_keep, int n_all, int rows, float cap, void
 void situ_rows(const float* gu, float* h, int n_ff, int rows, float beta, float lb, void* stream,
                const ExpertScales* es = nullptr);
 
-/// The format of Inkling 2's attention cache (--kv): q4_0 (the default), q8_0, fp16.  The prompt-batch flash
-/// kernels take q4_0 only; the other two read through the decode kernels.
+/// The format of Inkling 2's attention cache (--kv): q4_0 (the default), q8_0, fp16.  All three take the
+/// prompt-batch flash kernels: q4_0's bytes are staged and expanded, q8_0's codes and fp16's halves are read
+/// in the expand step.  A row of the cache is read where it lies in every format.
 enum class InkKvFmt : int { kQ4_0 = 0, kQ8_0 = 1, kFp16 = 2 };
 
 /// The attention of `rows` tokens from position pos over the keys and values of a cache in `fmt`.  A key at
@@ -83,6 +115,10 @@ struct InkAttn {
     InkKvFmt fmt = InkKvFmt::kQ4_0;  ///< how a row of keys and vals is laid out
     const float* rel_bias = nullptr; ///< n_rel values a distance, `extent` distances
     const float* gate = nullptr;     ///< rows * n_head * dim: out times sigmoid(gate); null: none
+    /// --kv-rotate: the cache holds K, V and the query in the orthonormal Hadamard basis, so `out` comes out of the
+    /// kernels still rotated and the gate is the caller's to apply after it un-rotates the result (every gate site
+    /// here skips it when this is set).  False: every kernel is exactly as it was.
+    bool rotate = false;
     float* out = nullptr;            ///< rows * n_head * dim
     float* score = nullptr;
     size_t score_n = 0;

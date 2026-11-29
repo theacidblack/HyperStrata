@@ -98,12 +98,13 @@ private:
         std::vector<float> probs_b;
         Dev probs_b_dev;
     };
-    /// What one application of a layer keeps of the sequence: q4_0 keys and values, a row a position, or a window
-    /// layer's ring of rows, and the convolutions' last inputs.
+    /// What one application of a layer keeps of the sequence: keys and values in the run's cache format, a row a
+    /// position, or a window layer's ring of rows, and the convolutions' last inputs.
     struct Slot {
         int il = 0;
-        uint8_t* k_quants = nullptr;   ///< n_kv * head_dim / 2 nibble bytes a row
-        uint16_t* k_scales = nullptr;  ///< n_kv * head_dim / 32 fp16 scales a row
+        uint8_t* k_quants = nullptr;   ///< a row's values: q4_0's n_kv * head_dim / 2 nibble bytes, q8_0's one int8
+                                       ///< code a value, fp16's two bytes a half
+        uint16_t* k_scales = nullptr;  ///< n_kv * head_dim / 32 fp16 scales a row; null in fp16
         uint8_t* v_quants = nullptr;
         uint16_t* v_scales = nullptr;
         float* past = nullptr;         ///< the convolutions' last inputs: K, V, the attention's output, the FFN's
@@ -123,16 +124,36 @@ private:
     float* past_f(const Slot& s) const { return past_a(s) + (size_t) (taps_ - 1) * n_embd_; }
     /// Where a window's first snapshot of the state at `past` goes (snap_at_ at its place in state_), or null.
     float* snap_of(const float* past) const { return snap_bits_ ? snap_at_ + (past - state_) : nullptr; }
-    /// A q4_0 cache row of one side: the nibble bytes and, after them, the scales of a 32-value block.
-    size_t quants_row() const { return (size_t) n_kv_ * head_dim_ / 2; }
-    size_t scales_row() const { return (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t); }
+    /// The cache's format: --kv q8_0 or fp16 (opt-in), else q4_0.
+    InkKvFmt kv_fmt() const {
+        return opt_.kv_format == KvFmt::kQ8_0 ? InkKvFmt::kQ8_0
+             : opt_.kv_format == KvFmt::kFp16 ? InkKvFmt::kFp16
+                                              : InkKvFmt::kQ4_0;
+    }
+    const char* kv_fmt_name() const {
+        return kv_fmt() == InkKvFmt::kQ8_0 ? "q8_0" : kv_fmt() == InkKvFmt::kFp16 ? "fp16" : "q4_0";
+    }
+    /// A cache row of one side: the bytes of its values, then the scales of a 32-value block, which fp16 has none.
+    size_t quants_row() const {
+        const size_t width = (size_t) n_kv_ * head_dim_;
+        return kv_fmt() == InkKvFmt::kQ4_0 ? width / 2 : kv_fmt() == InkKvFmt::kQ8_0 ? width : width * 2;
+    }
+    size_t scales_row() const {
+        return kv_fmt() == InkKvFmt::kFp16 ? 0 : (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+    }
     size_t kv_row() const { return quants_row() + scales_row(); }
     template <class F>
     void window_runs(int64_t pos, F&& f) const;
+    /// A side of a slot's cache in the run's format: a full slot's rows at the positions, a window slot's at their
+    /// places in the ring.  `at` is a recorded launch's positions on the card, or null.  `value` picks V for K.
+    void store_kv(const float* x, const Slot& s, bool value, const long long* at, int n);
     void save_slots(int il, int64_t pos, uint8_t* dst);
     InkStates streams_of(int blocks, size_t at) const;
     void copy_rows(const float* from, float* to, int n) const;
     void control(const float* cur, const float* msg, const Ctrl& c, float* out, int n);
+    /// Two projections of one format and shape in one launch (one row, decode): true when both ran, false
+    /// when the caller must run them itself.  The values are native_mmvq()'s, slot for slot.
+    bool lin2(const Dev& a, const Dev& b, const void* xq_a, const void* xq_b, float* ya, float* yb, int n);
 
     /// The application number of layer il in pass `pass`, in the order a call runs them (the drafter's taps name
     /// three of these).

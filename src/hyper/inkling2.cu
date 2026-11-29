@@ -7,6 +7,7 @@
 // small fp16 workspace in shared memory before that read, so the lane math is the fp16 lane's.
 #include "inkling2_kernels.hpp"
 
+#include "strata/hyper/fwht.hpp"
 #include "strata/hyper/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -238,11 +240,49 @@ __device__ __forceinline__ void conv_state_into(const float* x, const float* sta
 
 __global__ void ink_conv_kernel(const float* __restrict__ x, const float* __restrict__ state,
                                 const float* __restrict__ w, const float* __restrict__ dyn, float* __restrict__ out,
-                                int channels, int heads, int taps, int rows, float norm) {
+                                int channels, int heads, int taps, int rows, float norm, float* __restrict__ snap,
+                                size_t snap_stride, unsigned snap_bits) {
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= size_t(rows) * channels) return;
     const int t = (int) (idx / channels), c = (int) (idx % channels);
     out[idx] = conv_value(x, state, w, dyn, channels, heads, taps, t, c, norm);
+    // One row: the thread that reads this channel's state also writes it, so the state kernel's work is
+    // here.  The snapshot of a window's token comes before the write, as the separate launch ordered it.
+    // Prompt rows keep the state kernel; their snapshots read the state before the call.
+    if (rows == 1 && (snap_bits & ~1u) == 0) {
+        if (snap && (snap_bits & 1u)) conv_state_into(x, state, snap, channels, taps, rows, c);
+        conv_state_at(x, const_cast<float*>(state), channels, taps, rows, c);
+    }
+}
+
+__global__ void ink_conv2_kernel(const float* __restrict__ x0, float* __restrict__ state0,
+                                 const float* __restrict__ w0, const float* __restrict__ dyn0,
+                                 float* __restrict__ out0, const float* __restrict__ x1,
+                                 float* __restrict__ state1, const float* __restrict__ w1,
+                                 const float* __restrict__ dyn1, float* __restrict__ out1, int channels, int heads,
+                                 int taps, int rows, float norm, float* __restrict__ snap0,
+                                 float* __restrict__ snap1, unsigned snap_bits) {
+    const int half = rows * channels;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2 * half) return;
+    const bool second = i >= half;
+    if (second) i -= half;
+    const int t = i / channels, c = i % channels;
+    // One row: the thread that reads a channel's state writes it, and a window's snapshot comes first, as the
+    // separate state launch ordered it.  Other row counts are the caller's two ink_conv() calls.
+    if (!second) {
+        out0[i] = conv_value(x0, state0, w0, dyn0, channels, heads, taps, t, c, norm);
+        if (rows == 1 && (snap_bits & ~1u) == 0) {
+            if (snap0 && (snap_bits & 1u)) conv_state_into(x0, state0, snap0, channels, taps, rows, c);
+            conv_state_at(x0, state0, channels, taps, rows, c);
+        }
+    } else {
+        out1[i] = conv_value(x1, state1, w1, dyn1, channels, heads, taps, t, c, norm);
+        if (rows == 1 && (snap_bits & ~1u) == 0) {
+            if (snap1 && (snap_bits & 1u)) conv_state_into(x1, state1, snap1, channels, taps, rows, c);
+            conv_state_at(x1, state1, channels, taps, rows, c);
+        }
+    }
 }
 
 __global__ void ink_conv_state_kernel(const float* __restrict__ x, float* state, int channels, int taps, int rows) {
@@ -302,24 +342,118 @@ __device__ __forceinline__ void rms_head(float* v, int dim, float eps, float* pa
     for (int i = tid; i < dim; i += blockDim.x) v[i] *= f;
 }
 
-__global__ void ink_clip_kernel(float* x, const float* __restrict__ scale, float thr, int dim, int heads,
-                                long long pos, float alpha, float floor_, int rows, const long long* __restrict__ at) {
-    __shared__ float part[128 / WARP];
-    const int row = blockIdx.x / heads, head = blockIdx.x % heads;
-    clip_head(x + (size_t(row) * heads + head) * dim, scale ? scale + size_t(head) * dim : nullptr, thr, dim, alpha,
-              floor_, at ? at[2 * row] : pos + row, part);
+// Three RMS norms, one input after the other, with rms_norm_kernel's sums and block size: the same values
+// the three separate launches made.  A row a block.
+__global__ void ink_norm3_kernel(const float* __restrict__ x0, const float* __restrict__ w0,
+                                 const float* __restrict__ x1, const float* __restrict__ w1,
+                                 const float* __restrict__ x2, const float* __restrict__ w2, float* __restrict__ y0,
+                                 float* __restrict__ y1, float* __restrict__ y2, int n, float eps) {
+    __shared__ float part[32];
+    const float* xs[3] = {x0, x1, x2};
+    const float* ws[3] = {w0, w1, w2};
+    float* ys[3] = {y0, y1, y2};
+    const size_t at = size_t(blockIdx.x) * n;
+    for (int j = 0; j < 3; ++j) {
+        const float* xr = xs[j] + at;
+        float* yr = ys[j] + at;
+        float ss = 0.0f;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
+        const float scale = 1.0f / sqrtf(block_sum(ss, part) / float(n) + eps);
+        for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = ws[j] ? xr[i] * scale * ws[j][i] : xr[i] * scale;
+    }
 }
 
-__global__ void ink_head_rms_kernel(float* x, int dim, int heads, float eps) {
+// The four post-attention passes, one head a block: the query's clip (and rotation), the key's clip, the
+// value's head RMS and the relative values' clip.  Every block calls clip_head() or rms_head() at the same
+// block size the separate launches did, so every value is the one they made.
+__global__ void ink_post_kernel(InkPost p) {
     __shared__ float part[128 / WARP];
-    rms_head(x + size_t(blockIdx.x) * dim, dim, eps, part);
+    __shared__ float hd[256], sc[256];   // the query's rotation, --kv-rotate
+    const int nq = p.rows * p.n_head, nk = p.rows * p.n_kv;
+    const int b = blockIdx.x;
+    if (b < nq) {
+        const int row = b / p.n_head, head = b % p.n_head;
+        float* base = p.q + (size_t(row) * p.n_head + head) * p.dim;
+        clip_head(base, p.q_scale ? p.q_scale + size_t(head) * p.dim : nullptr, p.qk_thr, p.dim, p.alpha, p.floor,
+                  p.at ? p.at[2 * row] : p.pos + row, part);
+        if (p.rotate) {
+            __syncthreads();
+            for (int i = threadIdx.x; i < p.dim; i += blockDim.x) hd[i] = base[i];
+            __syncthreads();
+            fwht_head_shared(hd, sc, p.dim);
+            for (int i = threadIdx.x; i < p.dim; i += blockDim.x) base[i] = hd[i];
+        }
+        return;
+    }
+    if (b < nq + nk) {
+        const int i = b - nq, row = i / p.n_kv, head = i % p.n_kv;
+        float* base = p.k + (size_t(row) * p.n_kv + head) * p.dim;
+        clip_head(base, nullptr, p.qk_thr, p.dim, 0.0f, 1.0f, p.at ? p.at[2 * row] : p.pos + row, part);
+        return;
+    }
+    if (b < nq + 2 * nk) {
+        const int i = b - nq - nk, row = i / p.n_kv, head = i % p.n_kv;
+        rms_head(p.v + (size_t(row) * p.n_kv + head) * p.dim, p.dim, p.rms_eps, part);
+        return;
+    }
+    const int i = b - nq - 2 * nk, row = i / p.n_head, head = i % p.n_head;
+    clip_head(p.r + (size_t(row) * p.n_head + head) * p.n_rel,
+              p.r_scale ? p.r_scale + size_t(head) * p.n_rel : nullptr, p.rel_thr, p.n_rel, p.alpha, p.floor,
+              p.at ? p.at[2 * row] : p.pos + row, part);
 }
+
 
 __global__ void ink_softcap_kernel(float* logits, int n_keep, int n_all, int rows, float cap) {
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= size_t(rows) * n_all) return;
     logits[idx] = (int) (idx % n_all) < n_keep ? (cap > 0.0f ? cap * tanhf(logits[idx] / cap) : logits[idx])
                                                : -INFINITY;
+}
+
+// ---- the q4_0 cache store, both sides in one launch ----
+
+// The per-block math is store_q4_kernel's (kernels.cu:474-508), which is quantize_row_q4_0_ref's: d = max / -8
+// with the signed extreme (d may be negative, stored as is), truncation with an upper clamp only, and values j
+// and j + 16 in byte j's nibbles.  K and V go out in one grid: a block past the K half writes V, so a layer
+// costs one launch for both sides instead of two.
+__global__ void ink_store_kv_kernel(const float* __restrict__ k, const float* __restrict__ v,
+                                    uint8_t* __restrict__ kq, __half* __restrict__ ks,
+                                    uint8_t* __restrict__ vq, __half* __restrict__ vs,
+                                    int n, int rows, int nb, int ring, long long pos,
+                                    const long long* __restrict__ at) {
+    const int all = nb * rows;
+    const int gb = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gb >= 2 * all) return;
+    const bool is_v = gb >= all;
+    const int g = is_v ? gb - all : gb;
+    const int trow = g / nb, blk = g % nb;
+    const long long row = at ? (ring > 0 ? (*at + trow) % ring : *at + trow)
+                             : (ring > 0 ? (pos + trow) % ring : pos + trow);
+    const float* xr = (is_v ? v : k) + (size_t) trow * n + blk * 32;
+    uint8_t* qr = (is_v ? vq : kq) + (size_t) row * (n / 2) + blk * 16;
+    __half* sr = (is_v ? vs : ks) + (size_t) row * nb + blk;
+    float amax = 0.0f;   // the largest |v|, and the value that has it
+    float max = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const float x = xr[j];
+        if (amax < fabsf(x)) {
+            amax = fabsf(x);
+            max = x;
+        }
+    }
+    const float d = max / -8;
+    const float id = d ? 1.0f / d : 0.0f;
+    *sr = __float2half(d);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const float x0 = xr[j] * id;
+        const float x1 = xr[j + 16] * id;
+        const uint8_t xi0 = min(15, (int) (int8_t) (x0 + 8.5f));
+        const uint8_t xi1 = min(15, (int) (int8_t) (x1 + 8.5f));
+        qr[j] = xi0;
+        qr[j] |= xi1 << 4;
+    }
 }
 
 // ---- SiTU, the routed experts' activation ----
@@ -373,6 +507,25 @@ __device__ __forceinline__ void q4_lane(const Kvq4& c, long long row, int n_kv, 
         out[j] = j < n ? ((float) (hi ? (b[j] >> 4) : (b[j] & 15)) - 8.f) * s : 0.0f;
 }
 
+// The same four values as q4_lane() at DIM 128, read with one 32-bit load: a lane's first value is off = 4 * lane,
+// a multiple of 4, so off & 15 is 0, 4, 8 or 12 and the four bytes of q4_lane() lie in one 16-byte half-block,
+// beginning 4-byte aligned (the row base is a multiple of 64 bytes a head, and the arena at least 256-byte aligned).
+// The model's scale is still one __half a 32-value block; byte j is (w >> (8 * j)) & 0xff on a little-endian card.
+__device__ __forceinline__ void q4_lane32(const Kvq4& c, long long row, int n_kv, int dim, int g, int lane, float* out) {
+    const int width = n_kv * dim;
+    const int off = lane * kLaneHalves;
+    const uint8_t* q = c.quants + (size_t) row * (size_t) (width / 2) + (size_t) g * (dim / 2);
+    const __half* sc = (const __half*) c.scales + (size_t) row * (size_t) (width / 32) + (size_t) g * (dim / 32);
+    const uint32_t w = *reinterpret_cast<const uint32_t*>(q + (off >> 5) * 16 + ((off & 31) & 15));
+    const float s = __half2float(sc[off / 32]);
+    const bool hi = (off & 31) >= 16;
+#pragma unroll
+    for (int j = 0; j < kLaneHalves; ++j) {
+        const unsigned byte = (w >> (8 * j)) & 0xffu;
+        out[j] = ((float) (hi ? (byte >> 4) : (byte & 15u)) - 8.f) * s;
+    }
+}
+
 // The debug check's scalar reference: value `i` of a q4_0 row's head g, one value at a time, its byte and scale
 // looked up from the value's index instead of q4_lane()'s per-lane block arithmetic.  In register: no copy.
 __device__ __forceinline__ float q4_ref(const Kvq4& c, long long row, int n_kv, int dim, int g, int i) {
@@ -382,11 +535,66 @@ __device__ __forceinline__ float q4_ref(const Kvq4& c, long long row, int n_kv, 
     return (float) (((v & 16) ? (byte >> 4) : (byte & 15)) - 8) * s;
 }
 
+// One lane's `n` values of a key or value row's head g, in the cache's format.  q4_0 is the fused nibble read
+// above; q8_0 is a code a value times its 32-value block's scale, and fp16 the half itself.  The layouts are the
+// stores': codes back to back along a row with the scales in their own plane, halves in `quants`.  `n` values a
+// lane never straddle a block boundary at 4 or 8 values (a head starts on one: g * dim is a multiple of 32).
+__device__ __forceinline__ void kv_lane(const Kvq4& c, InkKvFmt fmt, long long row, int n_kv, int dim, int g, int lane,
+                                        int n, float* out) {
+    if (fmt == InkKvFmt::kQ4_0) {
+        q4_lane(c, row, n_kv, dim, g, lane, n, out);
+        return;
+    }
+    const int width = n_kv * dim;
+    const int off = lane * n;
+    const size_t base = (size_t) row * (size_t) width + (size_t) g * dim + (size_t) off;
+    if (fmt == InkKvFmt::kQ8_0) {
+        const int8_t* q = (const int8_t*) c.quants;
+        const __half* sc = (const __half*) c.scales;
+        const size_t sb = (size_t) row * (size_t) (width / 32) + (size_t) (g * dim) / 32;
+#pragma unroll
+        for (int j = 0; j < kLaneHalves; ++j)
+            out[j] = j < n ? (float) q[base + j] * __half2float(sc[sb + (size_t) (off + j) / 32]) : 0.0f;
+        return;
+    }
+    const __half* h = (const __half*) c.quants;
+#pragma unroll
+    for (int j = 0; j < kLaneHalves; ++j) out[j] = j < n ? __half2float(h[base + j]) : 0.0f;
+}
+
+// One value of a key or value row's head g in a cache that is not q4_0, looked up from the value's index: a q8_0
+// code times its 32-value block's scale, or the fp16 half itself.  Exact: a block of 32 values carries the one scale,
+// so the value at i has no other term, and the code plane (a byte a value) and the scale plane (a half a block) are
+// read wherever the row lies.  The value is one float, not a lane: the batch kernel calls this a value at a time.
+// q4_0 keeps its fused nibble read, q4_lane(), and its staged expansion.
+__device__ __forceinline__ float kv_val(const Kvq4& c, InkKvFmt fmt, long long row, int n_kv, int dim, int g, int i) {
+    const int width = n_kv * dim, v = g * dim + i;
+    if (fmt == InkKvFmt::kQ8_0)
+        return (float) ((const int8_t*) c.quants)[(size_t) row * (size_t) width + (size_t) v] *
+               __half2float(((const __half*) c.scales)[(size_t) row * (size_t) (width / 32) + (size_t) (v >> 5)]);
+    return __half2float(((const __half*) c.quants)[(size_t) row * (size_t) width + (size_t) v]);
+}
+
+// The scalar reference for the debug check, in the cache's format (q4_0's is q4_ref(), the others' kv_val()).
+__device__ __forceinline__ float kv_ref(const Kvq4& c, InkKvFmt fmt, long long row, int n_kv, int dim, int g, int i) {
+    if (fmt == InkKvFmt::kQ4_0) return q4_ref(c, row, n_kv, dim, g, i);
+    return kv_val(c, fmt, row, n_kv, dim, g, i);
+}
+
 // The debug check's one site: the largest |diff| and the count of its values, into a.check (the 3 maxima, then the
 // 3 counts at check + 4 as unsigned long long).
 __device__ __forceinline__ void q4_ck_add(float* check, int idx, float diff, unsigned long long count) {
     atomicMax(reinterpret_cast<int*>(&check[idx]), __float_as_int(diff));
     atomicAdd(reinterpret_cast<unsigned long long*>(check + 4) + idx, count);
+}
+
+// The lane read the decode kernels make.  q4_0 is a compile-time choice, so its run keeps exactly the fused nibble
+// lane of q4_lane() and pays nothing for the other two formats: the format test is not in the key loop.
+template <bool Q4>
+__device__ __forceinline__ void kv_lane_q4(const Kvq4& c, InkKvFmt fmt, long long row, int n_kv, int dim, int g,
+                                           int lane, int n, float* out) {
+    if (Q4) q4_lane(c, row, n_kv, dim, g, lane, n, out);
+    else kv_lane(c, fmt, row, n_kv, dim, g, lane, n, out);
 }
 
 // The scores of a token's heads on one key head (blockIdx.x) against a block of keys (blockIdx.y).  A warp has
@@ -395,7 +603,7 @@ __device__ __forceinline__ void q4_ck_add(float* check, int idx, float diff, uns
 // t0 is the launch's first token among the call's, nk_max the scores a head has room for.
 // Q4 rows are read in place by q4_lane().  CHECK (debug, INKLING2_Q4_CHECK=1): the same value from q4_ref() beside
 // the lane, compared and reported; the model keeps the fused lane's.
-template <bool CHECK>
+template <bool CHECK, bool Q4>
 __global__ void ink_score_kernel(InkAttn a, int t0, int nk_max) {
     __shared__ float qs[kMaxPer * 128];
     __shared__ float rs[kMaxPer * 32];
@@ -428,12 +636,12 @@ __global__ void ink_score_kernel(InkAttn a, int t0, int nk_max) {
 #pragma unroll
     for (int u = 0; u < kScoreKeys; ++u) {
         if (j0 + u < j1) {
-            q4_lane(a.keys, row, a.n_kv, a.dim, g, lane, lh, k[u]);
+            kv_lane_q4<Q4>(a.keys, a.fmt, row, a.n_kv, a.dim, g, lane, lh, k[u]);
             if (CHECK) {   // DEBUG: the scalar reference beside the fused lane
                 float m = 0.0f;
 #pragma unroll
                 for (int c = 0; c < kLaneHalves; ++c)
-                    if (c < lh) m = fmaxf(m, fabsf(q4_ref(a.keys, row, a.n_kv, a.dim, g, lane * lh + c) - k[u][c]));
+                    if (c < lh) m = fmaxf(m, fabsf(kv_ref(a.keys, a.fmt, row, a.n_kv, a.dim, g, lane * lh + c) - k[u][c]));
                 m = warp_max(m);
                 if (lane == 0) q4_ck_add(a.check, 0, m, (unsigned long long) (WARP * lh));
             }
@@ -484,7 +692,7 @@ __global__ void ink_softmax_kernel(InkAttn a, int t0, int nk_max, float* norm) {
 // (blockIdx.y), into parts: `dim` values a head and a block.  A warp has kValueKeys values, one at a time, read as
 // the score kernel reads a key; a lane holds one of the warp's weights, a head and a key each.  The warps' sums are
 // added in their order.  Q4 rows are read in place by q4_lane().  CHECK (debug): q4_ref() beside it.
-template <bool CHECK>
+template <bool CHECK, bool Q4>
 __global__ void __launch_bounds__(1024) ink_value_kernel(InkAttn a, int t0, int nk_max, float* parts, int n_parts) {
     extern __shared__ float sums[];   // a warp's, a head of the group: dim
     const int per = a.n_head / a.n_kv, lh = a.dim / 32;
@@ -510,12 +718,12 @@ __global__ void __launch_bounds__(1024) ink_value_kernel(InkAttn a, int t0, int 
 #pragma unroll
     for (int u = 0; u < kValueKeys; ++u) {
         if (j0 + u < j1) {
-            q4_lane(a.vals, row, a.n_kv, a.dim, g, lane, lh, v[u]);
+            kv_lane_q4<Q4>(a.vals, a.fmt, row, a.n_kv, a.dim, g, lane, lh, v[u]);
             if (CHECK) {   // DEBUG: the scalar reference beside the fused lane
                 float m = 0.0f;
 #pragma unroll
                 for (int c = 0; c < kLaneHalves; ++c)
-                    if (c < lh) m = fmaxf(m, fabsf(q4_ref(a.vals, row, a.n_kv, a.dim, g, lane * lh + c) - v[u][c]));
+                    if (c < lh) m = fmaxf(m, fabsf(kv_ref(a.vals, a.fmt, row, a.n_kv, a.dim, g, lane * lh + c) - v[u][c]));
                 m = warp_max(m);
                 if (lane == 0) q4_ck_add(a.check, 1, m, (unsigned long long) (WARP * lh));
             }
@@ -555,14 +763,191 @@ __global__ void ink_join_kernel(InkAttn a, int t0, const float* parts, int n_par
     const int tt = blockIdx.x / a.n_head, h = blockIdx.x % a.n_head, t = t0 + tt;
     const float inv = 1.0f / norm[blockIdx.x];
     const float* pt = parts + size_t(blockIdx.x) * n_parts * a.dim;
+    const bool gate_on = a.gate && !a.rotate;   // a rotated result is un-rotated and gated by the caller
     for (int i = threadIdx.x; i < a.dim; i += blockDim.x) {
         float total = 0.0f;
         for (int k = 0; k < n_parts; ++k) total += pt[size_t(k) * a.dim + i];
         const size_t at = (size_t(t) * a.n_head + h) * a.dim + i;
         float v = total * inv;
-        if (a.gate) v *= 1.0f / (1.0f + expf(-a.gate[at]));
+        if (gate_on) v *= 1.0f / (1.0f + expf(-a.gate[at]));
         a.out[at] = v;
     }
+}
+
+// ---- the split-over-KV decode attention (INKLING2_ATTN_SPLIT=1) ----
+//
+// One block a (split, key head, token): a warp reads its split's keys of one key head once, scores them for the key
+// head's G query heads, and keeps the running max, the weight sum and the value sums of its own online softmax.
+// kSplitS blocks thus read a token's keys in parallel and one merge pass combines them.  The partial sums go to
+// a.score: part[((t * n_head + h) * kSplitS + s) * (dim + 2) + v], t the token's index in the chunk, v the values,
+// then m (the local max score) and l (the local weight sum).  The softmax's extra term of score 0 belongs to the
+// merge, which starts its max at 0.
+constexpr int kSplitS = 8;
+constexpr int kSplitTile = 128;
+
+template <int DIM, int G, bool CHECK>
+__global__ void __launch_bounds__(WARP) ink_attn_split_kernel(InkAttn a, int t0) {
+    constexpr int VPL = DIM / WARP;   // a lane's values: four, the width q4_lane32() reads in one load
+    static_assert(DIM == 128 && VPL == kLaneHalves, "the split path's q4 read is the four-byte lane of 128 values");
+    __shared__ float e[G][kSplitTile];
+    const int s = blockIdx.x, g = blockIdx.y, tt = blockIdx.z, t = t0 + tt, lane = threadIdx.x;
+    const long long p = a.at ? a.at[2 * t] : a.pos + t;
+    const long long lo = a.window > 0 ? (p - a.window + 1 > 0 ? p - a.window + 1 : 0) : 0;
+    const int nk = (int) (p - lo + 1);
+    const long long n0 = lo + (long long) s * nk / kSplitS;             // this split's keys, [n0, n1);
+    const long long n1 = lo + (long long) (s + 1) * nk / kSplitS;       // empty when nk < kSplitS
+    const size_t head0 = size_t(t) * a.n_head + size_t(g) * G;          // the group's heads lie together
+    float qv[G][VPL], rv[G], snk[G];
+#pragma unroll
+    for (int w = 0; w < G; ++w) {
+#pragma unroll
+        for (int j = 0; j < VPL; ++j) qv[w][j] = a.q[(head0 + w) * DIM + lane * VPL + j] * a.scale;
+        rv[w] = lane < a.n_rel ? a.r[(head0 + w) * a.n_rel + lane] : 0.0f;
+        snk[w] = a.sink[head0 + w];
+    }
+    float acc[G][VPL], m[G], l[G], now[G];
+#pragma unroll
+    for (int w = 0; w < G; ++w) {
+#pragma unroll
+        for (int j = 0; j < VPL; ++j) acc[w][j] = 0.0f;
+        m[w] = -INFINITY;
+        l[w] = 0.0f;
+    }
+    for (long long j0 = n0; j0 < n1; j0 += kSplitTile) {
+        const int nt = (int) (n1 - j0 < kSplitTile ? n1 - j0 : kSplitTile);
+        for (int r = 0; r < nt; ++r) {   // the key row read once for all of the group's heads
+            const long long key = j0 + r;   // n0/n1 already carry lo
+            const long long row = a.ring > 0 ? key % a.ring : key;
+            float k[VPL];
+            kv_lane(a.keys, a.fmt, row, a.n_kv, DIM, g, lane, VPL, k);
+            if (CHECK) {   // DEBUG: the scalar reference beside the 32-bit lane read
+                float d = 0.0f;
+#pragma unroll
+                for (int j = 0; j < VPL; ++j)
+                    d = fmaxf(d, fabsf(kv_ref(a.keys, a.fmt, row, a.n_kv, DIM, g, lane * VPL + j) - k[j]));
+                d = warp_max(d);
+                if (lane == 0) q4_ck_add(a.check, 0, d, (unsigned long long) (WARP * VPL));
+            }
+            const long long dist = p - key;
+#pragma unroll
+            for (int w = 0; w < G; ++w) {
+                float d = lane < a.n_rel && dist < a.extent
+                              ? rv[w] * a.rel_bias[(size_t) dist * a.n_rel + lane]
+                              : 0.0f;
+#pragma unroll
+                for (int j = 0; j < VPL; ++j) d += qv[w][j] * k[j];
+                d = warp_sum(d);
+                if (lane == 0) e[w][r] = d - snk[w];
+            }
+        }
+        __syncwarp();
+#pragma unroll
+        for (int w = 0; w < G; ++w) {
+            float mx = -INFINITY;
+            for (int r = lane; r < nt; r += WARP) mx = fmaxf(mx, e[w][r]);
+            mx = warp_max(mx);
+            now[w] = fmaxf(m[w], mx);
+            const float f = expf(m[w] - now[w]);
+            m[w] = now[w];
+            l[w] *= f;
+#pragma unroll
+            for (int j = 0; j < VPL; ++j) acc[w][j] *= f;
+        }
+        for (int r = 0; r < nt; ++r) {   // the value row read once for all of the group's heads
+            const long long key = j0 + r;   // n0/n1 already carry lo
+            const long long row = a.ring > 0 ? key % a.ring : key;
+            float v[VPL];
+            kv_lane(a.vals, a.fmt, row, a.n_kv, DIM, g, lane, VPL, v);
+            if (CHECK) {   // DEBUG: the scalar reference beside the 32-bit lane read
+                float d = 0.0f;
+#pragma unroll
+                for (int j = 0; j < VPL; ++j)
+                    d = fmaxf(d, fabsf(kv_ref(a.vals, a.fmt, row, a.n_kv, DIM, g, lane * VPL + j) - v[j]));
+                d = warp_max(d);
+                if (lane == 0) q4_ck_add(a.check, 1, d, (unsigned long long) (WARP * VPL));
+            }
+#pragma unroll
+            for (int w = 0; w < G; ++w) {
+                const float ew = expf(e[w][r] - now[w]);
+                l[w] += ew;
+#pragma unroll
+                for (int j = 0; j < VPL; ++j) acc[w][j] += ew * v[j];
+            }
+        }
+        __syncwarp();   // every lane has read this tile's scores before the next tile overwrites them
+    }
+    const size_t hb = size_t(tt) * a.n_head + size_t(g) * G;   // the split's place in a token's partials
+#pragma unroll
+    for (int w = 0; w < G; ++w) {
+        float* pb = a.score + ((hb + w) * kSplitS + s) * (DIM + 2);
+#pragma unroll
+        for (int j = 0; j < VPL; ++j) pb[lane * VPL + j] = acc[w][j];
+        if (lane == 0) {
+            pb[DIM] = m[w];
+            pb[DIM + 1] = l[w];
+        }
+    }
+}
+
+// A token's head a block, each lane a quarter of its values: the splits combined in their order (s increasing), over
+// the extra term of score 0.  expf(-inf - mx) is 0, so an empty split adds nothing.
+template <int DIM>
+__global__ void __launch_bounds__(WARP) ink_attn_merge_kernel(InkAttn a, int t0) {
+    constexpr int VPL = DIM / WARP;
+    const int h = blockIdx.x, tt = blockIdx.y, t = t0 + tt, lane = threadIdx.x;
+    const float* pt = a.score + (size_t(tt) * a.n_head + h) * kSplitS * (DIM + 2);
+    float mx = 0.0f;   // the extra term of score 0
+#pragma unroll
+    for (int s = 0; s < kSplitS; ++s) mx = fmaxf(mx, pt[(size_t) s * (DIM + 2) + DIM]);
+    float l = expf(0.0f - mx), acc[VPL];
+#pragma unroll
+    for (int j = 0; j < VPL; ++j) acc[j] = 0.0f;
+    for (int s = 0; s < kSplitS; ++s) {
+        const float* ps = pt + (size_t) s * (DIM + 2);
+        const float f = expf(ps[DIM] - mx);
+        l += f * ps[DIM + 1];
+#pragma unroll
+        for (int j = 0; j < VPL; ++j) acc[j] += f * ps[lane * VPL + j];
+    }
+    const float inv = 1.0f / l;
+    const size_t at = (size_t(t) * a.n_head + h) * DIM + lane * VPL;
+    const bool gate_on = a.gate && !a.rotate;   // a rotated result is un-rotated and gated by the caller
+#pragma unroll
+    for (int j = 0; j < VPL; ++j) {
+        float v = acc[j] * inv;
+        if (gate_on) v *= 1.0f / (1.0f + expf(-a.gate[at + j]));
+        a.out[at + j] = v;
+    }
+}
+
+template <int G>
+void launch_attn_split(const InkAttn& a, int t0, int m, bool check, cudaStream_t s) {
+    const dim3 sg((unsigned) kSplitS, (unsigned) a.n_kv, (unsigned) m);
+    if (check)
+        ink_attn_split_kernel<128, G, true><<<sg, WARP, 0, s>>>(a, t0);
+    else
+        ink_attn_split_kernel<128, G, false><<<sg, WARP, 0, s>>>(a, t0);
+    ink_attn_merge_kernel<128><<<dim3((unsigned) a.n_head, (unsigned) m), WARP, 0, s>>>(a, t0);
+}
+
+// The split path's gate: INKLING2_ATTN_SPLIT=1, read once, and only for the shape the path is proven for - 128-value
+// heads of a q4_0 cache whose four-byte lane read is aligned, and scratch for one token's splits.  False leaves
+// ink_attend()'s launches exactly as they are today, including the flash v2 default.
+bool attn_split_takes(const InkAttn& a) {
+    static const bool on = [] {
+        const char* v = std::getenv("INKLING2_ATTN_SPLIT");
+        const bool set = v != nullptr && v[0] == '1' && v[1] == '\0';
+        if (set) std::fprintf(stderr, "hyper: INKLING2_ATTN_SPLIT=1: decode attention splits its keys %d ways\n",
+                              kSplitS);
+        return set;
+    }();
+    if (!on || a.dim != 128 || a.fmt != InkKvFmt::kQ4_0) return false;
+    const size_t width = (size_t) a.n_kv * (size_t) a.dim;
+    if ((width / 2) % 4 != 0) return false;
+    if ((std::uintptr_t) a.keys.quants % 4 != 0 || (std::uintptr_t) a.vals.quants % 4 != 0) return false;
+    if (a.score_n < (size_t) a.n_head * kSplitS * (128 + 2)) return false;
+    const int group = a.n_kv > 0 && a.n_head % a.n_kv == 0 ? a.n_head / a.n_kv : 0;
+    return group >= 1 && group <= kMaxPer;
 }
 
 // The warps of a block of the value kernel: as many as have their sums in a block's shared memory.
@@ -577,8 +962,10 @@ int value_warps(int n_head, int n_kv, int dim) {
 // softmax kept as it goes, so no score leaves the registers.  A score is what ink_attend() makes of it: the query
 // rounded to halves, its product with the key summed in floats and times the scale, plus the bias by distance (r
 // against rel_bias's column), less the sink.  A weight is rounded to a half for the values' product, and the softmax
-// has one more term of score 0.  The q4_0 bytes are staged a tile of rows at a time and expanded in shared into the
-// mma's fp16 operand layout; nothing expands the cache into a side workspace and reads it back.
+// has one more term of score 0.  q4_0's bytes are staged a tile of rows at a time and expanded in shared into the
+// mma's fp16 operand layout; q8_0's codes and scales and fp16's halves are read from the cache in the expand step,
+// which writes that same layout, so the mma, the softmax and the value math are one path for the three formats.
+// Nothing expands the cache into a side workspace and reads it back.
 #if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
 #define INK_FLASH 0
 #else
@@ -665,10 +1052,13 @@ __global__ void __launch_bounds__(kFlashTokens / 16 * G * 32, 1) ink_flash_kerne
     // copied into one of two shared slots while the row before is expanded from the other.  The expansion is the
     // fused q4 read (values j and j+16 share byte j, (nibble - 8) * block scale), so the shared layout and every
     // product after it are unchanged; the CHECK compares it with q4_ref()'s scalar read of the same cache value.
+    // q8_0 and fp16 have no bytes to stage: their expand reads the cache's own planes, a value a thread, and writes
+    // the same shared halves.  Nothing is copied for them and their loop keeps only the barriers.
     __shared__ __align__(16) uint8_t q4row[2][160];   // K quants 0..63, K scales 64..71; V quants 80..143, V scales 144..151
     const auto fetch = [&](int buf, long long k0) {
         const int width = a.n_kv * DIM;
         const auto stage = [&](int slot, long long key, bool whole) {
+            if (a.fmt != InkKvFmt::kQ4_0) return;   // q8_0's and fp16's rows are read in expand(), not staged
             if (!whole) {
                 for (int i = threadIdx.x; i < 160; i += THREADS) q4row[slot][i] = 0;
                 return;
@@ -690,7 +1080,28 @@ __global__ void __launch_bounds__(kFlashTokens / 16 * G * 32, 1) ink_flash_kerne
         };
         const auto expand = [&](int slot, int r) {
             if (threadIdx.x >= DIM) return;
-            const int v = threadIdx.x, blk = v >> 5, off = (blk << 4) + (v & 15);
+            const int v = threadIdx.x;
+            if (a.fmt != InkKvFmt::kQ4_0) {
+                // q8_0's code and its 32-value block's scale, or fp16's half, a value a thread: both planes lie row
+                // after row, so the 128 threads read one head's 128 bytes (or 256) as one burst and share a scale a
+                // 32 of them.  Only the element's own alignment is assumed (a byte or a half), and a head's 128
+                // values are four whole 32-value blocks, so no lane crosses a block edge.  The shared half is the
+                // float kv_val() makes, rounded to a half exactly as the q4_0 expand rounds its product - the
+                // operand the mma reads is a half either way - and exact for fp16, whose value is already a half.
+                // A key outside [lo, hi) expands to 0, as the zero-filled q4_0 slot does.  No CHECK: the debug
+                // reference reads q4_0 only.
+                const long long key = k0 + r;
+                float kx = 0.0f, vx = 0.0f;
+                if (key >= lo && key < hi) {
+                    const long long row = a.ring > 0 ? key % a.ring : key;
+                    kx = kv_val(a.keys, a.fmt, row, a.n_kv, DIM, g, v);
+                    vx = kv_val(a.vals, a.fmt, row, a.n_kv, DIM, g, v);
+                }
+                ks[buf][r][v] = __float2half(kx);
+                vs[buf][r][v] = __float2half(vx);
+                return;
+            }
+            const int blk = v >> 5, off = (blk << 4) + (v & 15);
             const bool hi = (v & 16) != 0;
             const uint8_t* kq = q4row[slot];
             const float ksc = __half2float(*reinterpret_cast<const __half*>(kq + 64 + 2 * blk));
@@ -821,12 +1232,13 @@ __global__ void __launch_bounds__(kFlashTokens / 16 * G * 32, 1) ink_flash_kerne
         if (tok[i] >= a.rows) continue;
         const float inv = 1.0f / (l[i] + expf(0.0f - m[i]));   // the term of score 0, against the row's top
         const size_t at = (size_t(tok[i]) * a.n_head + head) * DIM + 2 * tig;
+        const bool gate_on = a.gate && !a.rotate;   // a rotated result is un-rotated and gated by the caller
 #pragma unroll
         for (int n = 0; n < 16; ++n)
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 float v = o[n][2 * i + e] * inv;
-                if (a.gate) v *= 1.0f / (1.0f + expf(-a.gate[at + 8 * n + e]));
+                if (gate_on) v *= 1.0f / (1.0f + expf(-a.gate[at + 8 * n + e]));
                 a.out[at + 8 * n + e] = v;
             }
     }
@@ -875,11 +1287,15 @@ __global__ void __launch_bounds__(kFlashTokens / 16 * G * 32, 1) ink_flash_v2_ke
     const long long hi = a.pos + min(t0 + kFlashTokens, a.rows);
     const long long lo = a.window > 0 ? max(0LL, (long long) (a.pos + t0 - a.window + 1)) : 0;
     // A whole key tile of this head, K and V, quants and scales: 64 rows of 160 bytes (K quants 0..63, K scales
-    // 64..71, V quants 80..143, V scales 144..151), the same slots the row pipeline above fills.
+    // 64..71, V quants 80..143, V scales 144..151), the same slots the row pipeline above fills.  q4_0 only: for
+    // q8_0 and fp16 no tile is staged and the expand reads the cache's own planes, so this opt-in kernel takes the
+    // three formats by the same code after the expand.  The tile's 10 KiB of static shared stays reserved for every
+    // format, as the block holds one a card either way.
     __shared__ __align__(16) uint8_t q4tile[KEYS][160];
     const int width = a.n_kv * DIM;
     // Ten copies a row, by whichever thread holds the slot; a key outside [lo, hi) is zero-filled by the copy itself.
     const auto issue = [&](long long k0) {
+        if (a.fmt != InkKvFmt::kQ4_0) return;   // q8_0's and fp16's rows are read in expand(), not staged
         for (int t = threadIdx.x; t < KEYS * 10; t += THREADS) {
             const int r = t / 10, part = t % 10;
             const long long key = k0 + r;
@@ -907,10 +1323,25 @@ __global__ void __launch_bounds__(kFlashTokens / 16 * G * 32, 1) ink_flash_v2_ke
         ink_cp_commit();
     };
     // The same fused q4 read the row pipeline's expand makes, a (row, value) a thread: values j and j + 16 share
-    // byte j of the block, value = (nibble - 8) * the block's scale.
-    const auto expand = [&](int buf) {
+    // byte j of the block, value = (nibble - 8) * the block's scale.  q8_0 and fp16 call kv_val() on the value's
+    // index instead, from the cache's code and scale planes (or halves), and write the same half; a key outside
+    // [lo, hi) writes 0, as the zero-filled staged row does.  One byte or half a value and 32 values a scale block,
+    // so only the element's own alignment is assumed.  The barriers around it keep the staging tile still.
+    const auto expand = [&](int buf, long long k0) {
         for (int t = threadIdx.x; t < KEYS * DIM; t += THREADS) {
             const int r = t / DIM, v = t % DIM, blk = v >> 5, off = (blk << 4) + (v & 15);
+            if (a.fmt != InkKvFmt::kQ4_0) {
+                const long long key = k0 + r;
+                float kx = 0.0f, vx = 0.0f;
+                if (key >= lo && key < hi) {
+                    const long long row = a.ring > 0 ? key % a.ring : key;
+                    kx = kv_val(a.keys, a.fmt, row, a.n_kv, DIM, g, v);
+                    vx = kv_val(a.vals, a.fmt, row, a.n_kv, DIM, g, v);
+                }
+                ks[buf][r][v] = __float2half(kx);
+                vs[buf][r][v] = __float2half(vx);
+                continue;
+            }
             const bool up = (v & 16) != 0;
             const uint8_t* kq = q4tile[r];
             const float ksc = __half2float(*reinterpret_cast<const __half*>(kq + 64 + 2 * blk));
@@ -1009,7 +1440,7 @@ __global__ void __launch_bounds__(kFlashTokens / 16 * G * 32, 1) ink_flash_v2_ke
     for (long long k0 = first; k0 < hi; k0 += KEYS, buf ^= 1) {
         ink_cp_wait<0>();
         __syncthreads();   // every thread's copies have landed; the tile is the whole block's
-        expand(buf);
+        expand(buf, k0);
         __syncthreads();   // the expansion is in and the staging tile is free for the next one
         if (k0 + KEYS < hi) issue(k0 + KEYS);   // in flight while this tile is computed
         compute(buf, k0);
@@ -1021,12 +1452,13 @@ __global__ void __launch_bounds__(kFlashTokens / 16 * G * 32, 1) ink_flash_v2_ke
         if (tok[i] >= a.rows) continue;
         const float inv = 1.0f / (l[i] + expf(0.0f - m[i]));   // the term of score 0, against the row's top
         const size_t at = (size_t(tok[i]) * a.n_head + head) * DIM + 2 * tig;
+        const bool gate_on = a.gate && !a.rotate;   // a rotated result is un-rotated and gated by the caller
 #pragma unroll
         for (int n = 0; n < 16; ++n)
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 float v = o[n][2 * i + e] * inv;
-                if (a.gate) v *= 1.0f / (1.0f + expf(-a.gate[at + 8 * n + e]));
+                if (gate_on) v *= 1.0f / (1.0f + expf(-a.gate[at + 8 * n + e]));
                 a.out[at + 8 * n + e] = v;
             }
     }
@@ -1215,11 +1647,28 @@ void ink_conv(const float* x, float* state, const float* w, const float* dyn, fl
     if (rows <= 0) return;
     const float norm = 1.0f / sqrtf((dyn ? 2.0f : 1.0f) * (float) taps + 1.0f);
     ink_conv_kernel<<<grid((size_t) rows * channels, 256), 256, 0, cs(stream)>>>(x, state, w, dyn, out, channels,
-                                                                                   heads, taps, rows, norm);
+                                                                                   heads, taps, rows, norm, snap,
+                                                                                   snap_stride, snap_bits);
+    if (rows == 1 && (snap_bits & ~1u) == 0) return;   // the conv kernel wrote the state itself
     if (snap && snap_bits)
         ink_conv_snaps_kernel<<<grid(channels, 256), 256, 0, cs(stream)>>>(x, state, snap, snap_stride, snap_bits,
                                                                             channels, taps);
     ink_conv_state_kernel<<<grid(channels, 128), 128, 0, cs(stream)>>>(x, state, channels, taps, rows);
+}
+
+void ink_conv2(const float* x0, float* state0, const float* w0, const float* dyn0, float* out0, const float* x1,
+               float* state1, const float* w1, const float* dyn1, float* out1, int channels, int heads, int taps,
+               int rows, void* stream, float* snap0, float* snap1, size_t snap_stride, unsigned snap_bits) {
+    if (rows <= 0) return;
+    if (rows != 1 || (snap_bits & ~1u) != 0) {   // the fused state is a one-row case only
+        ink_conv(x0, state0, w0, dyn0, out0, channels, heads, taps, rows, stream, snap0, snap_stride, snap_bits);
+        ink_conv(x1, state1, w1, dyn1, out1, channels, heads, taps, rows, stream, snap1, snap_stride, snap_bits);
+        return;
+    }
+    const float norm = 1.0f / sqrtf((dyn0 ? 2.0f : 1.0f) * (float) taps + 1.0f);
+    ink_conv2_kernel<<<grid((size_t) 2 * rows * channels, 256), 256, 0, cs(stream)>>>(
+        x0, state0, w0, dyn0, out0, x1, state1, w1, dyn1, out1, channels, heads, taps, rows, norm, snap0, snap1,
+        snap_bits);
 }
 
 void ink_conv_add(const float* x, float* state, const float* w, float* out, float* acc, float* keep, float a, int mode,
@@ -1229,16 +1678,24 @@ void ink_conv_add(const float* x, float* state, const float* w, float* out, floa
                                                                        taps, norm);
 }
 
-void ink_clip(float* x, const float* scale, float thr, int dim, int heads, int rows, int64_t pos, float alpha,
-              float floor, void* stream, const long long* at) {
+void ink_norm3(const float* x0, const float* w0, const float* x1, const float* w1, const float* x2,
+               const float* w2, float* y0, float* y1, float* y2, int n, int rows, float eps, void* stream) {
     if (rows <= 0) return;
-    ink_clip_kernel<<<rows * heads, 128, 0, cs(stream)>>>(x, scale, thr, dim, heads, (long long) pos, alpha, floor,
-                                                            rows, at);
+    ink_norm3_kernel<<<rows, sum_threads(n), 0, cs(stream)>>>(x0, w0, x1, w1, x2, w2, y0, y1, y2, n, eps);
 }
 
-void ink_head_rms(float* x, int dim, int heads, int rows, float eps, void* stream) {
+void ink_post(const InkPost& p, void* stream) {
+    if (p.rows <= 0) return;
+    ink_post_kernel<<<p.rows * (2 * p.n_head + 2 * p.n_kv), 128, 0, cs(stream)>>>(p);
+}
+
+void ink_store_kv_q4(const float* k, const float* v, uint8_t* kq, uint16_t* ks, uint8_t* vq, uint16_t* vs,
+                     int width, int64_t pos, int rows, int ring, const long long* at, void* stream) {
     if (rows <= 0) return;
-    ink_head_rms_kernel<<<rows * heads, 128, 0, cs(stream)>>>(x, dim, heads, eps);
+    if ((width & 31) != 0) throw std::invalid_argument("ink_store_kv_q4: a row is not a multiple of 32 values");
+    const int nb = width >> 5;
+    ink_store_kv_kernel<<<grid((size_t) 2 * nb * rows, 256), 256, 0, cs(stream)>>>(
+        k, v, kq, (__half*) ks, vq, (__half*) vs, width, rows, nb, ring, (long long) pos, at);
 }
 
 void ink_softcap(float* logits, int n_keep, int n_all, int rows, float cap, void* stream) {
@@ -1295,20 +1752,51 @@ void ink_attend(const InkAttn& a, void* stream) {
     static bool checked = false;
     const bool check = a.q4_check && a.check && !checked;
     if (check) cudaMemsetAsync(a.check, 0, 10 * sizeof(float), s);
+    if (attn_split_takes(a)) {
+        // The split path's own chunk: as many tokens as the scratch holds one token's splits of.  A token is read by
+        // its own blocks, so a different chunk changes the launch count only, never the result.
+        const size_t part = (size_t) a.n_head * kSplitS * (128 + 2);
+        const int rows = (int) std::min<size_t>(a.score_n / part, (size_t) a.rows);
+        for (int t0 = 0; t0 < a.rows; t0 += rows) {
+            const int m = std::min(rows, a.rows - t0);
+            switch (group) {
+                case 1: launch_attn_split<1>(a, t0, m, check, s); break;
+                case 2: launch_attn_split<2>(a, t0, m, check, s); break;
+                case 3: launch_attn_split<3>(a, t0, m, check, s); break;
+                default: launch_attn_split<4>(a, t0, m, check, s); break;
+            }
+        }
+        if (check) {
+            q4_report_site(a.check, "decode score", 0, s);
+            q4_report_site(a.check, "decode value", 1, s);
+            checked = true;
+        }
+        return;
+    }
+    // q4_0's run takes the kernel compiled for it, so the format test is not in the key loop (kv_lane_q4).
+    const bool q4 = a.fmt == InkKvFmt::kQ4_0;
     for (int t0 = 0; t0 < a.rows; t0 += chunk) {
         const int m = std::min(chunk, a.rows - t0);
         if (check) {
-            ink_score_kernel<true><<<dim3(m * a.n_kv, score_blocks), kScoreWarps * 32, 0, s>>>(a, t0, nk_max);
+            if (q4) ink_score_kernel<true, true><<<dim3(m * a.n_kv, score_blocks), kScoreWarps * 32, 0, s>>>(a, t0, nk_max);
+            else ink_score_kernel<true, false><<<dim3(m * a.n_kv, score_blocks), kScoreWarps * 32, 0, s>>>(a, t0, nk_max);
         } else {
-            ink_score_kernel<false><<<dim3(m * a.n_kv, score_blocks), kScoreWarps * 32, 0, s>>>(a, t0, nk_max);
+            if (q4) ink_score_kernel<false, true><<<dim3(m * a.n_kv, score_blocks), kScoreWarps * 32, 0, s>>>(a, t0, nk_max);
+            else ink_score_kernel<false, false><<<dim3(m * a.n_kv, score_blocks), kScoreWarps * 32, 0, s>>>(a, t0, nk_max);
         }
         ink_softmax_kernel<<<dim3(m * a.n_head), kAttnThreads, 0, s>>>(a, t0, nk_max, norm);
         if (check) {
-            ink_value_kernel<true><<<dim3(m * a.n_kv, n_parts), warps * 32,
+            if (q4) ink_value_kernel<true, true><<<dim3(m * a.n_kv, n_parts), warps * 32,
+                                        (size_t) warps * group * a.dim * sizeof(float), s>>>(a, t0, nk_max, parts,
+                                                                                             n_parts);
+            else ink_value_kernel<true, false><<<dim3(m * a.n_kv, n_parts), warps * 32,
                                         (size_t) warps * group * a.dim * sizeof(float), s>>>(a, t0, nk_max, parts,
                                                                                              n_parts);
         } else {
-            ink_value_kernel<false><<<dim3(m * a.n_kv, n_parts), warps * 32,
+            if (q4) ink_value_kernel<false, true><<<dim3(m * a.n_kv, n_parts), warps * 32,
+                                        (size_t) warps * group * a.dim * sizeof(float), s>>>(a, t0, nk_max, parts,
+                                                                                             n_parts);
+            else ink_value_kernel<false, false><<<dim3(m * a.n_kv, n_parts), warps * 32,
                                         (size_t) warps * group * a.dim * sizeof(float), s>>>(a, t0, nk_max, parts,
                                                                                              n_parts);
         }
@@ -1326,6 +1814,11 @@ bool ink_attend_batch(const InkAttn& a, void* stream) {
     if (a.rows <= 0) return true;
     const int per = a.n_kv > 0 && a.n_head % a.n_kv == 0 ? a.n_head / a.n_kv : 0;
     if (per < 1 || per > kMaxPer || a.dim != 128 || a.n_rel != kFlashRel) return false;
+    // The cache's three formats all take the path: q4_0's nibbles are staged and expanded exactly as before, and
+    // q8_0's codes with their block scales and fp16's halves are read from the cache by the same expand step, so
+    // the operands, the mma order, the softmax and the value math are one code.  A value outside the three leaves
+    // the path to ink_attend(), whose lane read is the only one that knows it.
+    if (a.fmt != InkKvFmt::kQ4_0 && a.fmt != InkKvFmt::kQ8_0 && a.fmt != InkKvFmt::kFp16) return false;
     static const int ptx = [] {
         cudaFuncAttributes f{};
         return cudaFuncGetAttributes(&f, ink_flash_kernel<1, false>) == cudaSuccess ? f.ptxVersion : 0;
@@ -1340,9 +1833,10 @@ bool ink_attend_batch(const InkAttn& a, void* stream) {
     };
     // DEBUG (INKLING2_Q4_CHECK=1): the first fetch compares each expanded value with q4_ref()'s scalar read of the
     // same cache value and reports the difference; the shared layout keeps the fused expansion's.  Unset or
-    // reported, nothing is added.
+    // reported, nothing is added.  It is q4_0's check alone: the reference reads the nibbles, so a q8_0 or fp16
+    // launch never takes it and always runs the kernel the model uses.
     static bool checked = false;
-    const bool check = a.q4_check && a.check && !checked;
+    const bool check = a.q4_check && a.check && !checked && a.fmt == InkKvFmt::kQ4_0;
     if (check) cudaMemsetAsync(a.check, 0, 10 * sizeof(float), cs(stream));
     if (check) {
         switch (per) {
@@ -1355,21 +1849,21 @@ bool ink_attend_batch(const InkAttn& a, void* stream) {
         checked = true;
         return true;
     }
-    // The whole-tile staging kernel below is faster than the row-at-a-time fetch in an isolated micro-bench on
-    // this rig (12.68 vs 6.09 TFLOPS, last chunk bit-identical), but that bench keeps the KV resident in L2, so
-    // its fetch looks cheap.  In a real prompt the KV is not L2-resident, and the whole-tile burst evicts more,
-    // so on the rig the whole-tile read of a long prompt is slower (about 400 t/s) than the row-at-a-time read
-    // (about 950 t/s).  The row-at-a-time fetch is the default here; INKLING2_FLASH_V2=1 keeps the whole-tile
-    // kernel as an opt-in.  Named on stderr once when the variable is set.
+    // Whole-tile staging is the default: one cp.async group a tile of rows, the next tile's copies in flight
+    // under the current tile's expansion and mma.  The row-at-a-time fetch waits on one 160-byte row at a time,
+    // so every key costs its memory latency, and on a long prompt that wait is most of the attention: 15,500
+    // tokens on this rig, same binary, 786 t/s with the whole tile against 600 t/s with the row (2026-11-28).
+    // INKLING2_FLASH_V2=0 keeps the row-at-a-time fetch for an A/B.  Named on stderr once when it is set.
     static const bool v2 = [] {
         const char* v = std::getenv("INKLING2_FLASH_V2");
-        if (v != nullptr && v[0] == '1') {
-            std::fprintf(stderr, "hyper: INKLING2_FLASH_V2=1: flash attention uses the whole-tile staging kernel\n");
-            return true;
+        if (v != nullptr && v[0] == '0') {
+            std::fprintf(stderr, "hyper: INKLING2_FLASH_V2=0: flash attention keeps the row-at-a-time fetch\n");
+            return false;
         }
         if (v != nullptr)
-            std::fprintf(stderr, "hyper: INKLING2_FLASH_V2=0: flash attention keeps the row-at-a-time fetch\n");
-        return false;
+            std::fprintf(stderr, "hyper: INKLING2_FLASH_V2=%s: flash attention uses the whole-tile staging kernel\n",
+                         v[0] == '1' ? "1" : v);
+        return true;
     }();
     if (v2) {
         switch (per) {

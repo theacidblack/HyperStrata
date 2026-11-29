@@ -557,6 +557,13 @@ function Get-ModelEngineArgs($m) {
     if ($null -eq $m0 -or $m0.Count -eq 0) { [void](Initialize-ModelArgs $m) }
     $map = Convert-ArgsToMap $m
     if ($null -eq $map) { return @() }
+    # Work on a copy. Convert-ArgsToMap hands out one cached map per row, so a
+    # Remove below would strip the row itself of every blank-valued flag: the
+    # first launch succeeded, the map in memory lost --phase-swap and the four
+    # staging keys, and the next start said the launcher was incomplete.
+    $copy = [ordered]@{}
+    foreach ($k in @($map.Keys)) { $copy[$k] = $map[$k] }
+    $map = $copy
     # --phase-swap takes its two numbers as one argument: the free VRAM a prompt read keeps, then an answer's.
     $pp = Get-RowField $m "phase_prefill"
     $pd = Get-RowField $m "phase_decode"

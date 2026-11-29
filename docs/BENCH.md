@@ -78,8 +78,8 @@ file.
 
 The Qwen3.6 row is one agent session on the Pi playground. Its fresh read is the 14,259-token
 open of that session. The rest of the session reused the cache, so its read column is not a
-repeated full read. Decode ranged 62-151 t/s, median 120.3. The card sat at 36 °C and 15-32 W of a
-125 W limit; the CPU was capped at 65 °C.
+repeated full read. Decode ranged 62-151 t/s, median 120.3. Heat and power were not recorded for this
+run; the rig settings behind every number on this page are in "How the reference rig is tuned".
 
 | model | file | A, 128K | B, 128K | B, 262K |
 | --- | --- | --- | --- | --- |
@@ -98,7 +98,7 @@ other unless the prompt and the config match.
 
 | date | tree | model | ctx | prompt | read | decode | drafts | experts | note |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | --- |
-| 2026-11-29 | current | Qwen3.6 UD-Q4_K_M | 131072 | 14,259 | 1,989 t/s | 128.1 tok/s | 17,570 of 19,354 | 2184 | release session: 43 requests to 47,936 tokens, window 8, lookup 2, tail 2, GPU 36 °C at 15-32 W |
+| 2026-11-29 | current | Qwen3.6 UD-Q4_K_M | 131072 | 14,259 | 1,989 t/s | 128.1 tok/s | 17,570 of 19,354 | 2184 | release session: 43 requests to 47,936 tokens, window 8, lookup 2, tail 2 |
 | 2026-11-29 | current | Qwen3.6 UD-Q4_K_M | 131072 | 14,259 | 2,011 t/s | 73.1 tok/s | 8,553 of 8,926 | 2254 | same launcher, shorter 33k session, decode lower than the release session |
 | 2026-11-23 | current at the time | Qwen3.6 UD-Q4_K_M | 131072 | - | 1,519-1,769 tok/s | 98-102 tok/s | - | - | the published Qwen row |
 | 2026-11-24 | current | Qwen3.6 UD-Q4_K_M | 131072 | 2k and 13k | 604 tok/s at 2k, about 760 at 13k | 39-41 tok/s | - | - | short-prompt run, lower than the row above; cause not recorded |

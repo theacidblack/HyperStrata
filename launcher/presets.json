@@ -2,10 +2,12 @@
     {
         "family":  "qwen36",
         "name":  "Qwen3.6 131k",
-        "note":  "Qwen3.6 and its distills: q4_0 fused, full context, standard sampling",
+        "note":  "Qwen3.6 and its distills: q4_0 fused, whole-context KV, rotated heads, standard sampling",
         "fields":  {
                        "ctx":  131072,
                        "kv":  "q4_0",
+                       "kv_whole":  true,
+                       "kv_rotate":  true,
                        "temp":  0.6,
                        "top_p":  0.95,
                        "top_k":  20,
@@ -18,6 +20,8 @@
                        "threads":  "auto",
                        "ram_experts":  "-1",
                        "vram_reserve":  256,
+                       "phase_prefill":  0,
+                       "phase_decode":  0,
                        "extra":  ""
                    }
     },
@@ -28,6 +32,7 @@
         "fields":  {
                        "ctx":  131072,
                        "kv":  "q4_0",
+                       "kv_rotate":  false,
                        "temp":  0.6,
                        "top_p":  0.95,
                        "top_k":  20,
@@ -38,8 +43,10 @@
                        "tail_skip":  "",
                        "swaps":  "",
                        "threads":  "auto",
-                       "ram_experts":  "",
+                       "ram_experts":  "-1",
                        "vram_reserve":  256,
+                       "phase_prefill":  0,
+                       "phase_decode":  0,
                        "extra":  ""
                    }
     },
@@ -50,6 +57,7 @@
         "fields":  {
                        "ctx":  131072,
                        "kv":  "q4_0",
+                       "kv_rotate":  false,
                        "temp":  0.6,
                        "top_p":  0.95,
                        "top_k":  20,
@@ -61,7 +69,9 @@
                        "swaps":  "",
                        "threads":  "auto",
                        "ram_experts":  "",
-                       "vram_reserve":  256,
+                       "vram_reserve":  1536,
+                       "phase_prefill":  0,
+                       "phase_decode":  0,
                        "extra":  ""
                    }
     }

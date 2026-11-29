@@ -528,6 +528,9 @@ function Kill-Task {
 function Update-Task {
     $t = $script:Task
     if (-not $t) { return }
+    # The starting frame that goes up before the launch's own preparation runs.
+    # It has no process and no stages yet.
+    if ($t.Preparing -and -not $t.Done) { return }
     # A model that came up holds its ready frame for a beat, then the live page
     # takes over on its own. Nothing moves if the user already left this screen.
     if ($t.Done -and $t.Ok -and $t.Load -and $script:Mode -eq "task" -and $t.Ended) {
@@ -608,13 +611,92 @@ function Test-TokenizerStale([string]$tokDir, [string]$gguf) {
     } catch { return $false }
 }
 
+# A launch trace: one line a step, with the time since Enter.  Written to
+# logs\lab-launch-trace.log and cleared at every launch, so a start that spends
+# seconds before its load screen says exactly where they went.
+$script:TraceT0 = [datetime]::Now
+function Get-LaunchTraceFile {
+    # Fixed from this file's own path: dev\launcher\lab\tasks.ps1 -> dev\hyper-lab\logs.  Not $Logs, which is not in
+    # scope here and made the first version of this trace write nothing at all.
+    $dir = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'hyper-lab\logs'
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    return (Join-Path $dir 'lab-launch-trace.log')
+}
+function Reset-LaunchTrace {
+    $script:TraceT0 = [datetime]::Now
+    $script:TraceLast = 0
+    try { Set-Content -LiteralPath (Get-LaunchTraceFile) -Value @() -Encoding UTF8 } catch { }
+}
+function Trace-Launch([string]$step) {
+    try {
+        $ms = ([datetime]::Now - $script:TraceT0).TotalMilliseconds
+        Add-Content -LiteralPath (Get-LaunchTraceFile) -Value ('+{0,8:0.0} ms  {1}' -f $ms, $step) -Encoding UTF8
+        # A launch step that took 1.5 s or more names itself in lab-slow.log too, so a slow first start is one line
+        # with the step that spent the time, not a guess.
+        if ($script:TraceLast -gt 0 -and ($ms - $script:TraceLast) -ge 1500) {
+            Add-LabSlowLog ("launch step: " + $step) ([long]($ms - $script:TraceLast))
+        }
+        $script:TraceLast = $ms
+    } catch { }
+}
+
+# The first model of a Windows session pays for the CUDA driver and cuBLAS loading cold, and for the dGPU waking from
+# its power state.  Nothing about the model explains it and every later load finds it warm, so it is paid here, behind
+# the launcher list, instead of on the first Enter.  One --warm run brings the driver, the card's primary context and
+# cuBLAS up, then exits.
+function Start-EngineWarm {
+    if ($script:EngineWarm) { return }
+    $script:EngineWarm = $true
+    try {
+        if (-not $script:Engine -or -not (Test-Path -LiteralPath $script:Engine)) { return }
+        if (-not (Test-Path -LiteralPath $script:Logs)) { New-Item -ItemType Directory -Path $script:Logs -Force | Out-Null }
+        $out = Join-Path $script:Logs 'engine-warm.log'
+        $script:EngineWarmAt = Get-Date
+        $script:EngineWarmProc = Start-Process -FilePath $script:Engine -ArgumentList '--warm' -NoNewWindow -PassThru `
+             -RedirectStandardOutput $out -RedirectStandardError ($out + '.err')
+    } catch { }
+}
+
+# Whether the boot's warm run is finished.  Tested, never waited on: a blocking wait here stops the load frame from
+# moving.  The launch holds instead (Update-LaunchPrep) and checks again next turn, so the card is woken once and the
+# page keeps animating.  The run's own time lands in lab-slow.log when it matters.
+function Test-EngineWarmDone {
+    $p = $script:EngineWarmProc
+    if (-not $p) { return $true }
+    try { if (-not $p.HasExited) { return $false } } catch { }
+    $script:EngineWarmProc = $null
+    if ($script:EngineWarmAt) {
+        $ms = ([datetime]::Now - $script:EngineWarmAt).TotalMilliseconds
+        if ($ms -ge 1500) { Add-LabSlowLog "engine warm" ([long]$ms) }
+        $script:EngineWarmAt = $null
+    }
+    return $true
+}
+
 function Launch-Task($m) {
-    if (-not (Test-Path $script:Engine)) { Toast "no engine yet: build it first"; $script:Tab = "Build"; return }
+    Trace-Launch "Launch-Task start: $($m.id)"
+    # The load screen comes up before the checks, not after them.  A start that spends seconds on the port, the
+    # engine, the model file or the tokenizer must show the model's name and a moving wave, not a frozen page.
+    # Start-Task replaces this stub with the real task; every early return below puts the tab back.
+    $script:Task = @{
+        Title = ("Starting " + $m.title); Stages = @(); Index = 0; Lines = @(); Started = (Get-Date)
+        OutPos = 0; ErrPos = 0; OutFile = ""; ErrFile = ""; CodeFile = ""; Proc = $null
+        Done = $false; Ok = $false; Cancelled = $false; Post = $null; PostDone = $false; KeepTail = $false
+        StageStart = (Get-Date); LastRead = (Get-Date); LastHealth = [datetime]::MinValue; Ended = $null; Marks = @()
+        LogFile = ""
+    }
+    $script:Task.Load = @{ Title = "$($m.title)"; Id = "$($m.id)"; Arch = (Get-ArchDisplay "$($m.arch)")
+                           Family = (Get-ArchDisplay "$($m.family)"); First = $false; Context = [int]$m.ctx
+                           Started = (Get-Date) }
+    $script:Mode = "task"
+    try { Save-Model $m } catch { }
+    Trace-Launch "Save-Model done"
+    if (-not (Test-Path $script:Engine)) { Toast "no engine yet: build it first"; $script:Tab = "Build"; $script:Mode = "tab"; return }
     # An engine whose own metadata says it was built for another card is not
     # started here. Unknown arch proceeds: the engine itself refuses a wrong
     # kernel, and a test build without --version must still run.
     $activeRow = $null
-    foreach ($r in @(Get-EngineRows)) { if ($r.active) { $activeRow = $r; break } }
+    foreach ($r in @(Get-EngineRows -NoProbe)) { if ($r.active) { $activeRow = $r; break } }
     if ($activeRow -and (Test-EngineRunsHere $activeRow) -eq "no") {
         $arch = (@(Get-RowField $activeRow "arch") -join ", ")
         $an = Get-CardArchName $arch
@@ -632,19 +714,25 @@ function Launch-Task($m) {
         $script:EngineRefusal = @{ Text = $text; Engine = "$($script:Engine)" }
         Toast $text
         $script:Tab = "Build"
+        $script:Mode = "tab"
         return
     }
+    Trace-Launch "engine/row checks done"
     $problem = Get-ModelProblem $m
-    if ($problem) { Start-Blocked $m $problem; return }
+    Trace-Launch "Get-ModelProblem done"
+    if ($problem) { $script:Mode = "tab"; Start-Blocked $m $problem; return }
     if ($m.vision -and -not (Test-Path $script:VisionExe)) { Toast "pictures are off: the encoder did not build. running text only" }
     # Packs are per model, not per family: two distills with different
     # vocabularies or chat templates never share a folder, and a pack is built
     # from this model's own GGUF. The tokenizer stage below does that on the
     # first start; copying another file's pack could tokenize with its pieces.
-    $pack = Get-ModelPack $m
-    if (-not (Test-Path $pack)) { New-Item -ItemType Directory -Path $pack -Force | Out-Null }
-    $tok = Join-Path $pack "tokenizer"
-    $profile = Join-Path $pack "expert-profile.txt"
+    # A missing pack folder or a missing profile file is normal, never a launch
+    # error. The folder is made best effort; the engine creates the profile on
+    # its first save. A read-only tree still starts, with no profile.
+    $pack = Initialize-ModelPack $m
+    $tok = ""
+    if ($pack) { $tok = Join-Path $pack "tokenizer" }
+    $profile = Get-ExpertProfilePath $m
     $cfgPath = Get-RunConfigPath $m
     # A failed write must not close the lab: say what went wrong and start
     # nothing. The model's in-memory fields are unchanged by the config builder.
@@ -662,20 +750,21 @@ function Launch-Task($m) {
         if ($bad.Count -gt 0) {
             Toast ("this engine does not take " + ($bad -join ', ') + ": not started")
             $script:Tab = "Launchers"
+            $script:Mode = "tab"
             return
         }
     } catch { }
+    Trace-Launch "unknown-flag check done"
     $stages = @()
     $firstStart = $false
-    if ((-not (Test-TokenizerPack $tok)) -or (Test-TokenizerStale $tok "$($m.gguf)")) {
+    if ($pack -and ((-not (Test-TokenizerPack $tok)) -or (Test-TokenizerStale $tok "$($m.gguf)"))) {
         $firstStart = $true
-        $stages += @{ Kind = "proc"; Name = "tokenizer"; File = "python"; Dir = $Root
+        $stages += @{ Kind = "proc"; Name = "tokenizer"; File = (Get-LabPython); Dir = $Root
                       Args = @("-u", (Join-Path $Root "tools\strata_tokenizer.py"), "--gguf", $m.gguf, "--out", $pack) }
     }
-    $stages += @{ Kind = "server"; Name = "server"; File = "python"; Dir = $Root
+    $stages += @{ Kind = "server"; Name = "server"; File = (Get-LabPython); Dir = $Root
                   Args = @("-u", (Join-Path $Root "serve\server.py"), "--engine", "strata",
                            "--config", $cfgPath, "--port", "$($m.port)")
-                  Env = @{ STRATA_REQUEST_LINES = "1" }
                   Port = [int]$m.port; Id = "$($m.id)" }
     $title = "Starting " + $m.title
     $mm = $m
@@ -697,7 +786,9 @@ function Launch-Task($m) {
         $script:Tab = "Launchers"
         return
     }
+    Trace-Launch "tokenizer check done; Start-Task now"
     Start-Task $title $stages $post $runLog
+    Trace-Launch "Start-Task returned"
     # The load is its own screen: the model's name, the phase it is in and one
     # animation. The Server page takes over when the engine is ready.
     $script:Task.Load = @{
@@ -705,6 +796,7 @@ function Launch-Task($m) {
         Family = (Get-ArchDisplay "$($m.family)"); First = $firstStart
         Context = [int]$m.ctx; Started = (Get-Date)
     }
+    Trace-Launch "load screen set"
     $script:LastRunId = "$($m.id)"
     $script:HeatFamInit = $false
     # The scan that answered "nothing is running" a moment ago is stale now.
@@ -723,11 +815,73 @@ function Launch-Task($m) {
     $script:SrvOff = 0
 }
 
+# The launcher's preparation (the port check, the model header, the tokenizer
+# check and the run config) can wait on the model file or on Windows itself.
+# The starting frame goes up first; the preparation runs on the next turn of the
+# event loop, so a slow disk never leaves the launchers page looking frozen with
+# nothing on screen.
+function Show-LaunchFrame($m) {
+    Clear-Modal
+    $now = Get-Date
+    $script:Task = @{
+        Title = ("Starting " + $m.title); Stages = @(@{ Kind = "prep"; Name = "checking the model" })
+        Index = 0; Lines = @(); LoadLines = @(); Started = $now
+        OutPos = 0; ErrPos = 0; OutFile = ""; ErrFile = ""; CodeFile = ""; Proc = $null
+        Done = $false; Ok = $false; Cancelled = $false; Post = $null; PostDone = $false; KeepTail = $false
+        StageStart = $now; LastRead = $now; LastHealth = [datetime]::MinValue; Ended = $null; Marks = @()
+        LogFile = ""; Preparing = $true
+    }
+    $script:Task.Load = @{ Title = "$($m.title)"; Id = "$($m.id)"; Arch = (Get-ArchDisplay "$($m.arch)")
+                           Family = (Get-ArchDisplay "$($m.family)"); First = $false; Context = [int]$m.ctx
+                           Started = $now }
+    $script:TaskOff = 0
+    $script:TaskFollow = $true
+    $script:LoadTail = $null
+    $script:Mode = "task"
+    $script:Tab = "Server"
+}
+
 function Request-Launch($m) {
+    if (-not $m) { return }
+    if ($script:LaunchPrep) { Toast "a model is already starting"; return }
+    if ($script:Task -and -not $script:Task.Done -and -not $script:Task.Preparing) { Toast "a task is running; wait for it"; return }
+    Reset-LaunchTrace
+    Trace-Launch "Request-Launch: $($m.id)"
+    Show-LaunchFrame $m
+    $script:LaunchPrep = @{ Model = $m; At = (Get-Date) }
+}
+
+# Called from the event loop, after the starting frame is on screen. The short
+# age guard keeps the preparation out of the same frame as the key press, so the
+# frame is painted first.
+function Update-LaunchPrep {
+    $lp = $script:LaunchPrep
+    if (-not $lp) { return }
+    if (((Get-Date) - $lp.At).TotalMilliseconds -lt 100) { return }
+    # The boot's warm run takes the card first.  Hold the launch until it exits instead of waking the driver twice;
+    # the load wave is already on screen and keeps moving, because this returns and the loop repaints.  A run that
+    # never exits must not hold the model forever, so the hold is bounded.
+    if (-not (Test-EngineWarmDone)) {
+        if (((Get-Date) - $lp.At).TotalSeconds -lt 45) { return }
+    }
+    $script:LaunchPrep = $null
+    if ($script:Mode -ne "task" -or -not $script:Task -or $script:Task.Done) { return }
+    Trace-Launch "launch prep start"
+    try { Request-LaunchNow $lp.Model }
+    catch {
+        $script:Mode = "tab"
+        $script:Task = $null
+        Toast ("the launch could not start: " + (One-Line "$($_.Exception.Message)"))
+    }
+}
+
+function Request-LaunchNow($m) {
     # A free port starts at once. A port held by the lab's own server is a swap:
     # the old model goes down, then the new one goes up, as one action with its
     # own screen. Only a program the lab did not start is refused.
+    Trace-Launch "port check start"
     $busy = Test-PortHeldByLiveProcess $m.port
+    Trace-Launch "port $($m.port) checked: busy=$busy"
     if ($busy) {
         $holder = Get-PortHolder $m.port
         if ($holder -and -not $holder.IsServer) {
@@ -735,9 +889,21 @@ function Request-Launch($m) {
             Toast (Get-ForeignRefusal $m.port $holder)
             return
         }
+        # A swap waits for the old engine to exit before it spawns the new one, and that wait used to show nothing at
+        # all for up to a dozen seconds.  The load screen goes up first, with the swap's own words.
+        $script:Task = @{
+            Title = ("Starting " + $m.title); Stages = @(); Index = 0; Lines = @(); Started = (Get-Date)
+            OutPos = 0; ErrPos = 0; OutFile = ""; ErrFile = ""; CodeFile = ""; Proc = $null
+            Done = $false; Ok = $false; Cancelled = $false; Post = $null; PostDone = $false; KeepTail = $false
+            StageStart = (Get-Date); LastRead = (Get-Date); LastHealth = [datetime]::MinValue; Ended = $null; Marks = @()
+            LogFile = ""; Swap = $true
+        }
+        $script:Task.Load = @{ Title = "$($m.title)"; Id = "$($m.id)"; Arch = (Get-ArchDisplay "$($m.arch)")
+                               Family = (Get-ArchDisplay "$($m.family)"); First = $false; Context = [int]$m.ctx
+                               Started = (Get-Date) }
+        $script:Mode = "task"
         Start-PendingSwap $m
-        return
-    }
+        return    }
     Launch-Task $m
 }
 
@@ -756,6 +922,7 @@ function Update-GateResults {
 }
 
 function Update-Pending {
+    Update-LaunchPrep
     Update-SetupScan
     Update-StopPending
     Update-EngineRefusal
@@ -911,6 +1078,12 @@ function Start-CmakeTask([string]$source, [string]$title) {
     if ($plan.Blockers.Count -gt 0) { Toast $plan.Blockers[0]; return }
     $abs = $plan.Dir
     $lines = @("@echo off", "cd /d `"$Root`"", "set `"CL=`"")
+    # A private Python may carry cmake and ninja from requirements.txt. Its folder
+    # goes at the end of PATH, so a tool the user installed still wins.
+    $venvScripts = Get-VenvScripts
+    if ($venvScripts -and (Test-Path -LiteralPath $venvScripts)) {
+        $lines += ('set "PATH=%PATH%;' + $venvScripts + '"')
+    }
     if ($plan.NeedsVcvars) {
         # Ninja needs cl.exe and the Windows SDK in this shell. vcvars64 comes
         # from vswhere, never from a fixed path. The errorlevel is checked before

@@ -15,6 +15,31 @@ function Get-RunningLauncher {
 
 
 function Get-PortState($port) {
+    if (-not $port) { return $null }
+    # No listener, no owner: the native check answers in about 8 ms, before any Windows provider is loaded.
+    if (-not (Test-PortListening $port)) { return $null }
+    # Who owns it.  netstat is a small native program and answers in tens of milliseconds.  Get-NetTCPConnection
+    # loads the NetTCPIP provider and takes many seconds on its first call in a lab session, which is the moment a
+    # launch asks.  That first-call stall is what made the first model of the day hang on the load screen.
+    try {
+        foreach ($line in @(& "$env:SystemRoot\System32\netstat.exe" -ano 2>$null)) {
+            $t = "$line".Trim()
+            if (-not $t.StartsWith("TCP")) { continue }
+            $f = $t -split '\s+'
+            if ($f.Count -lt 5) { continue }
+            if ($f[3] -ne "LISTENING") { continue }
+            $local = $f[1]
+            $i = $local.LastIndexOf(':')
+            if ($i -lt 1) { continue }
+            $p = 0
+            if (-not [int]::TryParse($local.Substring($i + 1), [ref]$p)) { continue }
+            if ($p -ne [int]$port) { continue }
+            $owner = 0
+            if ([int]::TryParse($f[4], [ref]$owner) -and $owner -gt 0) { return $owner }
+            return $null
+        }
+    } catch { }
+    # netstat unavailable: the old query, slow on its first call but correct.
     try {
         $c = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($c) { return [int]$c.OwningProcess }

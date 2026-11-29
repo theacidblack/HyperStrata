@@ -22,10 +22,13 @@
       "swaps": 64,
       "threads": "auto",
       "kv": "q4_0",
+      "kv_whole": false,
       "extra": "",
       "ram_experts": "-1",
       "port": 8080,
-      "vram_reserve": 256
+      "vram_reserve": 256,
+      "phase_prefill": 0,
+      "phase_decode": 0
     },
     {
       "id": "qwen36-q5",
@@ -49,10 +52,13 @@
       "swaps": 64,
       "threads": "auto",
       "kv": "q4_0",
+      "kv_whole": false,
       "extra": "",
       "ram_experts": "",
       "port": 8080,
-      "vram_reserve": 256
+      "vram_reserve": 256,
+      "phase_prefill": 0,
+      "phase_decode": 0
     },
     {
       "id": "qwen36-q6",
@@ -76,10 +82,13 @@
       "swaps": 64,
       "threads": "auto",
       "kv": "q4_0",
+      "kv_whole": false,
       "extra": "",
       "ram_experts": "",
       "port": 8080,
-      "vram_reserve": 256
+      "vram_reserve": 256,
+      "phase_prefill": 0,
+      "phase_decode": 0
     },
     {
       "id": "tiel-q4",
@@ -103,10 +112,13 @@
       "swaps": 64,
       "threads": "auto",
       "kv": "q4_0",
+      "kv_whole": false,
       "extra": "",
       "ram_experts": "-1",
       "port": 8080,
-      "vram_reserve": 256
+      "vram_reserve": 256,
+      "phase_prefill": 0,
+      "phase_decode": 0
     },
     {
       "id": "tiel-q5",
@@ -130,10 +142,13 @@
       "swaps": 64,
       "threads": "auto",
       "kv": "q4_0",
+      "kv_whole": false,
       "extra": "",
       "ram_experts": "",
       "port": 8080,
-      "vram_reserve": 256
+      "vram_reserve": 256,
+      "phase_prefill": 0,
+      "phase_decode": 0
     },
     {
       "id": "flint-q4",
@@ -157,10 +172,13 @@
       "swaps": "",
       "threads": "auto",
       "kv": "q4_0",
+      "kv_whole": false,
       "extra": "",
-      "ram_experts": "",
+      "ram_experts": "-1",
       "port": 8080,
-      "vram_reserve": 256
+      "vram_reserve": 256,
+      "phase_prefill": 0,
+      "phase_decode": 0
     },
     {
       "id": "inkling-official-q4",
@@ -184,10 +202,13 @@
       "swaps": "",
       "threads": "auto",
       "kv": "q4_0",
+      "kv_whole": false,
       "extra": "--attn-requant q5_0",
       "ram_experts": "",
       "port": 8080,
-      "vram_reserve": 256
+      "vram_reserve": 256,
+      "phase_prefill": 0,
+      "phase_decode": 0
     }
   ]
 }

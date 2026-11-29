@@ -90,6 +90,14 @@ function Sync-ArgsToModelFields($m) {
         if ($nd -eq "on") { Set-RowField $m "draft" $false }
         elseif ($nd -eq "off") { Set-RowField $m "draft" $true }
     }
+    if ($map.Contains("--kv-whole")) {
+        if ("$($map["--kv-whole"])" -eq "on") { Set-RowField $m "kv_whole" $true }
+        else { Set-RowField $m "kv_whole" $false }
+    }
+    if ($map.Contains("--kv-rotate")) {
+        if ("$($map["--kv-rotate"])" -eq "on") { Set-RowField $m "kv_rotate" $true }
+        else { Set-RowField $m "kv_rotate" $false }
+    }
 }
 
 
@@ -98,13 +106,16 @@ function Set-ModelArgValue($m, $name, $value) {
     $map = Convert-ArgsToMap $m
     if ($null -eq $map) { $map = [ordered]@{} }
     $map[$name] = "$value"
-    # Turning the draft block off pulls the window to 1 in the same write, or
-    # the MTP rule blocks the run.
-    if ($name -eq "--no-draft" -and "$value" -eq "on") {
-        $map["--window"] = "1"
-        Set-RowField $m "window" "1"
-    }
     Set-ModelArgs $m $map
+    # A switch keeps its boolean twin in step, so a reload reads the same value.
+    if ($name -eq "--kv-whole") {
+        if ("$value" -eq "on") { Set-RowField $m "kv_whole" $true }
+        else { Set-RowField $m "kv_whole" $false }
+    }
+    if ($name -eq "--kv-rotate") {
+        if ("$value" -eq "on") { Set-RowField $m "kv_rotate" $true }
+        else { Set-RowField $m "kv_rotate" $false }
+    }
     if ($script:ArgFieldPairs.Contains($name)) { Set-RowField $m $script:ArgFieldPairs[$name] "$value" }
     if ($name -eq "--no-draft") {
         if ("$value" -eq "on") { Set-RowField $m "draft" $false }
@@ -196,9 +207,8 @@ function Apply-ModelCaps($m, $map) {
         }
     } else {
         if ("$($map["--no-draft"])" -ne "on") { $map["--no-draft"] = "on"; $changed = $true }
-        if (-not $map.Contains("--window")) {
-            $map["--window"] = "1"; $changed = $true
-        }
+        # Window and lookup stay as the row has them: a file with no draft block
+        # still guesses from repeats, so --window 8 + --lookup 3 is a valid arm.
         if ($map.Contains("--draft-vocab") -and "$($map["--draft-vocab"])" -ne "") {
             $map["--draft-vocab"] = ""; $changed = $true
         }
@@ -261,6 +271,14 @@ function Initialize-ModelArgs($m) {
         else { $isDraft = ("$draft" -eq "true" -or "$draft" -eq "1" -or "$draft" -eq "on") }
         if ($isDraft) { $map["--no-draft"] = "off" } else { $map["--no-draft"] = "on" }
     }
+    $kvWhole = Get-RowField $m "kv_whole"
+    if ($null -ne $kvWhole) {
+        if (Test-RowOn $kvWhole) { $map["--kv-whole"] = "on" } else { $map["--kv-whole"] = "off" }
+    }
+    $kvRotate = Get-RowField $m "kv_rotate"
+    if ($null -ne $kvRotate) {
+        if (Test-RowOn $kvRotate) { $map["--kv-rotate"] = "on" } else { $map["--kv-rotate"] = "off" }
+    }
     # Free-text extra: a registry token moves into args; anything else stays.
     Set-RowField $m "extra" (Merge-ExtraToArgs $m $map)
     [void](Apply-ModelCaps $m $map)
@@ -298,14 +316,25 @@ function Repair-ModelArgs($m) {
         if ($map.Contains($k)) { $map.Remove($k); $changed = $true }
     }
     if (Apply-ModelCaps $m $map) { $changed = $true }
+    # The map is authoritative; refresh the KV-whole display twin on every load
+    # so an older row that only carries the arg still shows the value it runs.
+    if ($map.Contains("--kv-whole")) {
+        if ("$($map["--kv-whole"])" -eq "on") { Set-RowField $m "kv_whole" $true }
+        else { Set-RowField $m "kv_whole" $false }
+    }
+    if ($map.Contains("--kv-rotate")) {
+        if ("$($map["--kv-rotate"])" -eq "on") { Set-RowField $m "kv_rotate" $true }
+        else { Set-RowField $m "kv_rotate" $false }
+    }
     if ($changed) { Set-ModelArgs $m $map }
     return $changed
 }
 
 
 # One of each conflicting pair is ever emitted. slots beats batch and
-# skip-weight beats tail-skip because the parser order is not recorded; an
-# MTP-off launcher always has window 1. Returns true when a value changed.
+# skip-weight beats tail-skip because the parser order is not recorded. The
+# window is the row's own value, with or without a draft block. Returns true
+# when a value changed.
 function Normalize-ModelArgs($m) {
     if (-not $m) { return $false }
     $changed = Repair-ModelArgs $m
@@ -320,11 +349,6 @@ function Normalize-ModelArgs($m) {
     if ($map.Contains("--skip-weight")) { $sw = "$($map["--skip-weight"])" }
     if ($sw -ne "") {
         if ($map.Contains("--tail-skip") -and "$($map["--tail-skip"])" -ne "") { $map["--tail-skip"] = ""; $changed = $true }
-    }
-    $nd = ""
-    if ($map.Contains("--no-draft")) { $nd = "$($map["--no-draft"])" }
-    if ($nd -eq "on" -and -not $map.Contains("--window")) {
-        $map["--window"] = "1"; $changed = $true
     }
     if ($changed) { Set-ModelArgs $m $map }
     return $changed
@@ -348,11 +372,12 @@ function New-ModelFlags([string]$arch) {
     }
     $val = @{
         "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-whole" = "off"
+        "--kv-rotate" = "off"
         "--threads" = "auto"; "--expert-swaps" = "64"; "--ram-experts-mib" = ""
         "--lock-experts" = "off"; "--no-gpu-experts" = "off"; "--vram-reserve-mib" = "256"
         "--vram-pool" = "off"; "--layer-split" = "auto"; "--any-node" = "off"
         "--prompt-batch" = "1024"; "--stage-mib" = ""; "--stage-ahead" = ""
-        "--stage-read-mib" = ""; "--cpu-share" = ""
+        "--stage-read-mib" = ""; "--cpu-share" = ""; "--phase-swap" = "0,0"
         "--window" = "8"; "--lookup" = "3"; "--no-draft" = "off"
         "--draft-model" = ""; "--draft-vocab" = "131072"; "--no-graphs" = "off"
         "--batch" = "0"; "--slots" = ""; "--batch-mtp" = "off"; "--eos-ids" = ""
@@ -387,6 +412,7 @@ function New-ModelFlags([string]$arch) {
     $fieldMap = @{
         ctx = "--max-context"; kv = "--kv"; threads = "--threads"; swaps = "--expert-swaps"
         ram_experts = "--ram-experts-mib"; vram_reserve = "--vram-reserve-mib"
+        kv_whole = "--kv-whole"; kv_rotate = "--kv-rotate"
         batch = "--prompt-batch"; window = "--window"; tail_skip = "--tail-skip"
         lookup = "--lookup"; draft_vocab = "--draft-vocab"
         stage_mib = "--stage-mib"; stage_ahead = "--stage-ahead"
@@ -398,6 +424,13 @@ function New-ModelFlags([string]$arch) {
         $v = Convert-ArgValue $tf[$fld]
         if ($v -eq "") { continue }
         $val[$fieldMap[$fld]] = $v
+    }
+    # --phase-swap is two fields in one flag: the free VRAM a prompt read keeps,
+    # then an answer's. The preset names them separately, so they are joined here.
+    if ($tf.ContainsKey("phase_prefill") -and $tf.ContainsKey("phase_decode")) {
+        $ppv = Convert-ArgValue $tf["phase_prefill"]
+        $pdv = Convert-ArgValue $tf["phase_decode"]
+        if ($ppv -ne "" -and $pdv -ne "") { $val["--phase-swap"] = "$ppv,$pdv" }
     }
     if ($tf.ContainsKey("draft")) {
         $isDraft = $false
@@ -439,8 +472,8 @@ function New-ModelFlags([string]$arch) {
 
 
 # Copy the legacy model fields into args. Save-Catalog calls this for every row
-# so the two shapes never diverge. MTP is made explicit here, and a row with no
-# draft block pulls the window to 1 unless the window was set on purpose.
+# so the two shapes never diverge. MTP is made explicit here; the window is left
+# alone, because lookup guessing works with the draft block off.
 function Sync-ModelFieldsToArgs($m) {
     if (-not $m) { return }
     $map = Convert-ArgsToMap $m
@@ -464,6 +497,10 @@ function Sync-ModelFieldsToArgs($m) {
         if ("$v" -eq "") { continue }
         $map[$pairs[$k]] = Convert-ArgValue $v
     }
+    # --phase-swap takes its two numbers as one argument: the free VRAM a prompt read keeps, then an answer's.
+    $pp = Get-RowField $m "phase_prefill"
+    $pd = Get-RowField $m "phase_decode"
+    if ("$pp" -ne "" -and "$pd" -ne "") { $map["--phase-swap"] = "$pp,$pd" }
     $draft = Get-RowField $m "draft"
     if ($null -ne $draft) {
         $isDraft = $false
@@ -472,9 +509,17 @@ function Sync-ModelFieldsToArgs($m) {
         if ($isDraft) {
             $map["--no-draft"] = "off"
         } else {
+            # Draft off does not pull the window: lookup guessing still needs it.
             $map["--no-draft"] = "on"
-            $map["--window"] = "1"
         }
+    }
+    $kvWhole = Get-RowField $m "kv_whole"
+    if ($null -ne $kvWhole) {
+        if (Test-RowOn $kvWhole) { $map["--kv-whole"] = "on" } else { $map["--kv-whole"] = "off" }
+    }
+    $kvRotate = Get-RowField $m "kv_rotate"
+    if ($null -ne $kvRotate) {
+        if (Test-RowOn $kvRotate) { $map["--kv-rotate"] = "on" } else { $map["--kv-rotate"] = "off" }
     }
     Set-ModelArgs $m $map
 }
@@ -490,6 +535,10 @@ function Get-ModelEngineArgs($m) {
     if ($null -eq $m0 -or $m0.Count -eq 0) { [void](Initialize-ModelArgs $m) }
     $map = Convert-ArgsToMap $m
     if ($null -eq $map) { return @() }
+    # --phase-swap takes its two numbers as one argument: the free VRAM a prompt read keeps, then an answer's.
+    $pp = Get-RowField $m "phase_prefill"
+    $pd = Get-RowField $m "phase_decode"
+    if ("$pp" -ne "" -and "$pd" -ne "") { $map["--phase-swap"] = "$pp,$pd" }
     $slotsSet = ($map.Contains("--slots") -and "$($map["--slots"])" -ne "")
     $skipSet = ($map.Contains("--skip-weight") -and "$($map["--skip-weight"])" -ne "")
     $out = @()
@@ -546,7 +595,6 @@ function Test-MtpSetting($m) {
     if ($caps.Known) {
         if (-not $caps.Mtp) {
             if ($noDraft -ne "on") { return ("this file has no MTP block, so MTP must be off (--no-draft on): " + $caps.MtpWhy) }
-            if ($win -ne "" -and $win -ne "1") { return "MTP is off, so window must be 1 (--window)" }
         } elseif ($noDraft -ne "off") {
             return ("this file carries an MTP block, so MTP stays on (--no-draft off); " + $caps.MtpWhy)
         }
@@ -557,9 +605,6 @@ function Test-MtpSetting($m) {
         $archRow = Get-ArchRow $arch
         if ($archRow -and -not $archRow.Mtp -and $noDraft -ne "on" -and $noDraft -ne "off") {
             return "the launcher must say MTP on or off (--no-draft)"
-        }
-        if ($noDraft -eq "on" -and $win -ne "" -and $win -ne "1") {
-            return "MTP is off, so window must be 1 (--window)"
         }
     }
     $bmtp = ""

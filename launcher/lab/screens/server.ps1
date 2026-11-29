@@ -42,24 +42,40 @@ function Get-LastSummary($lines) {
     $r = $null
     for ($i = $all.Count - 1; $i -ge 0; $i--) {
         $l = "$($all[$i])"
-        if ($l -match 'request prompt (\d+) cached (\d+) output (\d+) prompt_read ([\d.]+) ms(?:\s+total\s+[\d.]+\s+ms)?\s+prefill ([\d.]+) tok/s decode ([\d.]+) tok/s(?:, drafts accepted (\d+) of (\d+))?') {
-            $p = [int]$Matches[1]
-            $c = [int]$Matches[2]
+        # The server's own summary: prompt, cache, read time, then the engine's two rates.
+        if ($l -match '^\s*req\s+([\d,]+)\s+([\d,]+)\s+([\d,]+) ms\s+([\d.,]+|-)\s+tok/s\s+([\d.,]+|-)\s+tok/s') {
+            $p = [int](($Matches[1]) -replace ',', '')
+            $c = [int](($Matches[2]) -replace ',', '')
             $r = @{
                 Prompt = $p
                 New = $p - $c
                 Cached = $c
-                Output = [int]$Matches[3]
-                Ms = [double]$Matches[4]
-                Prefill = [double]$Matches[5]
-                Decode = [double]$Matches[6]
+                Output = 0
+                Ms = [double](($Matches[3]) -replace ',', '')
+                Prefill = $null
+                Decode = $null
                 Drafts = ""
                 Cache = ""
             }
+            if ("$($Matches[4])" -and "$($Matches[4])" -ne '-') { $r.Prefill = [double](($Matches[4]) -replace ',', '') }
+            if ("$($Matches[5])" -and "$($Matches[5])" -ne '-') { $r.Decode = [double](($Matches[5]) -replace ',', '') }
+            # The reply's size, the cache hit and the draft rate live on the done line above it.
+            for ($j = $i - 1; $j -ge 0 -and $j -ge ($i - 4); $j--) {
+                if ("$($all[$j])" -match '^\s*done\s+([\d,]+)\s+([\d.]+) s') { $r.Output = [int](($Matches[1]) -replace ',', '') }
+                if ("$($all[$j])" -match 'cache\s+([\d.]+)%') { $r.Cache = "$($Matches[1])%" }
+                if ("$($all[$j])" -match 'drafts\s+(\d+)%') { $r.Drafts = "$($Matches[1])%" }
+            }
+            break
+        }
+        # An older run's machine line, kept so a log from before this change still reads.
+        if ($l -match 'request prompt (\d+) cached (\d+) output (\d+) prompt_read ([\d.]+) ms(?:\s+total\s+[\d.]+\s+ms)?\s+prefill ([\d.]+) tok/s decode ([\d.]+) tok/s(?:, drafts accepted (\d+) of (\d+))?') {
+            $p = [int]$Matches[1]
+            $c = [int]$Matches[2]
+            $r = @{ Prompt = $p; New = $p - $c; Cached = $c; Output = [int]$Matches[3]; Ms = [double]$Matches[4]
+                    Prefill = [double]$Matches[5]; Decode = [double]$Matches[6]; Drafts = ""; Cache = "" }
             if ("$($Matches[7])") { $r.Drafts = "$($Matches[7])/$($Matches[8])" }
-            # The cache hit lives on the done line just before the summary.
             for ($j = $i - 1; $j -ge 0 -and $j -ge ($i - 3); $j--) {
-                if ("$($all[$j])" -match 'done:.*expert cache ([\d.]+)% hit') { $r.Cache = "$($Matches[1])%"; break }
+                if ("$($all[$j])" -match 'expert cache ([\d.]+)% hit') { $r.Cache = "$($Matches[1])%"; break }
             }
             break
         }
@@ -81,11 +97,42 @@ function Get-LiveNow($lines) {
     $r = @{ Phase = ""; Tool = ""; N = ""; M = ""; Rate = ""; Sec = "" }
     for ($i = $all.Count - 1; $i -ge 0; $i--) {
         $l = "$($all[$i])"
+        # The designed line: tag, then the one grid (count, total, time, rate, note).
+        if ($l -match '^\s*read\s+([\d,]+)\s+/\s+([\d,]+)\s+([\d.]+) s\s+([\d.,]+|-)\s+tok/s') {
+            $r.Phase = "prefill"
+            $r.N = ("$($Matches[1])" -replace ',', '')
+            $r.M = ("$($Matches[2])" -replace ',', '')
+            $r.Sec = "$($Matches[3])"
+            $r.Rate = $(if ("$($Matches[4])" -ne '-') { "$($Matches[4])" -replace ',', '' } else { "" })
+            break
+        }
+        if ($l -match '^\s*write\s+([\d,]+)\s+/\s+([\d,]+)\s+([\d.]+) s\s+([\d.,]+|-)\s+tok/s\s+(\S.*)$') {
+            $r.Phase = "tool"
+            $r.Tool = "$($Matches[5])".Trim()
+            $r.N = "$($Matches[1])" -replace ',', ''
+            $r.M = "$($Matches[2])" -replace ',', ''
+            $r.Sec = "$($Matches[3])"
+            $r.Rate = $(if ("$($Matches[4])" -ne '-') { "$($Matches[4])" -replace ',', '' } else { "" })
+            break
+        }
+        if ($l -match '^\s*(think|answer)\s+([\d,]+)\s+/\s+([\d,]+)\s+([\d.]+) s\s+([\d.,]+|-)\s+tok/s') {
+            $r.Phase = $(if ($Matches[1] -eq 'think') { "thinking" } else { "answering" })
+            $r.N = "$($Matches[2])" -replace ',', ''
+            $r.M = "$($Matches[3])" -replace ',', ''
+            $r.Sec = "$($Matches[4])"
+            $r.Rate = $(if ("$($Matches[5])" -ne '-') { "$($Matches[5])" -replace ',', '' } else { "" })
+            break
+        }
+        if ($l -match '^\s*done\s') { $r.Phase = "done"; break }
+        if ($l -match '^\s*ready\s') { $r.Phase = "ready"; break }
+        if ($l -match '^\s*load\s|loading the model|reading the model') { $r.Phase = "loading"; break }
+        if ($l -match '(?i)fatal|error:|out of memory') { $r.Phase = "error"; break }
+        # A log from before the designed lines.
         if ($l -match 'reading the prompt:\s*([\d,]+) of ([\d,]+) tokens(?:,\s*([\d,.]+) tok/s,\s*(\d+) s so far|\s*(\d+) s so far)') {
             $r.Phase = "prefill"
             $r.N = ("$($Matches[1])" -replace ',', '')
             $r.M = ("$($Matches[2])" -replace ',', '')
-            if ("$($Matches[3])") { $r.Rate = ("$($Matches[3])" -replace ',', '') } else { $r.Rate = "" }
+            if ("$($Matches[3])") { $r.Rate = ("$($Matches[3])" -replace ',', '') }
             if ("$($Matches[4])") { $r.Sec = "$($Matches[4])" } else { $r.Sec = "$($Matches[5])" }
             break
         }
@@ -108,8 +155,6 @@ function Get-LiveNow($lines) {
         }
         if ($l -match '^\[hyper\] done:') { $r.Phase = "done"; break }
         if ($l -match 'ready:\s+http') { $r.Phase = "ready"; break }
-        if ($l -match 'loading the model|reading the model') { $r.Phase = "loading"; break }
-        if ($l -match '(?i)fatal|error:|out of memory') { $r.Phase = "error"; break }
     }
     $script:LiveNowCache = @{ Key = $key; Value = $r }
     return $r
@@ -125,12 +170,17 @@ function Get-RunLogRows([int]$w, [int]$max) {
         if ($t -and @($t.Lines).Count -gt 0) { $src = @($t.Lines) }
     }
     if ($src.Count -eq 0 -or $w -lt 8) { return @() }
+    $lastLine = "$($src[$src.Count - 1])"
+    $key = "$($src.Count)|$w|$lastLine"
+    $hit = $script:SrvRowsCache
+    if ($hit -and $hit.Key -eq $key) { return $hit.Rows }
     $rows = New-Object System.Collections.ArrayList
     foreach ($l in $src) {
         $col = Get-LogLineCol "$l"
-        foreach ($p in @(Split-LogText "$l" $w)) { [void]$rows.Add((C $col $p)) }
+        foreach ($p in @(Split-LogText "$l" $w)) { [void]$rows.Add((Style-LogText $p $col)) }
     }
     if ($rows.Count -gt $max) { $rows = @($rows | Select-Object -Last $max) }
+    $script:SrvRowsCache = @{ Key = $key; Rows = @($rows) }
     return @($rows)
 }
 

@@ -20,6 +20,11 @@ $script:Build    = $null
 $script:Specs    = $null
 $script:ServerCache = @{ At = [datetime]::MinValue; Info = $null }
 $script:Pending   = $null
+$script:LaunchPrep = $null
+$script:EngineWarm = $false
+$script:EngineWarmProc = $null
+$script:EngineWarmAt = $null
+$script:TraceLast = 0
 $script:Live     = $null
 $script:LiveAt   = [datetime]::MinValue
 $script:HistTok  = @()

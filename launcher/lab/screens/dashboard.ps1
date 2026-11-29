@@ -179,6 +179,35 @@ function Add-DashSection($col, [string]$title, [string]$right = "") {
     [void]$col.Add((Section $title $right))
 }
 
+# Read-only profile facts for the chosen model. The engine owns the file: this
+# reads the path, the file's size and time, the binding header and the newest
+# profile line in the engine log. It never writes, truncates or deletes it. A
+# missing file is the normal first run, not a warning.
+function Get-ProfileLines($m, [int]$room) {
+    $out = New-Object System.Collections.ArrayList
+    if (-not $m) {
+        [void]$out.Add((Pad (Mute "no model selected")))
+        return @($out)
+    }
+    $pi = Get-ExpertProfileInfo $m
+    $rel = "packs\" + (Get-PackKey $m) + "\expert-profile.txt"
+    $w = [Math]::Max(12, $room - $script:Gutter - 2)
+    [void]$out.Add((Pad (C $script:Text (Trunc-Path $rel $w))))
+    if (-not $pi.Exists) {
+        [void]$out.Add((Pad (Mute "not created yet: the engine writes it after the first run")))
+    } else {
+        $stamp = $pi.Modified.ToString("dd MMM HH:mm", [Globalization.CultureInfo]::InvariantCulture)
+        $bits = "exists   " + (Format-ProfileSize $pi.Length) + "   " + $stamp + "   " + (Format-ProfileAge $pi.Modified)
+        [void]$out.Add((Pad (Mute (Trunc-End $bits $w))))
+        if ($pi.DifferentModel) {
+            [void]$out.Add((Pad (C $script:Warn "profile is for another build of this model")))
+        }
+    }
+    $run = Get-ProfileRunState $m
+    [void]$out.Add((Pad ((Mute "last run  ") + (C $run.Col $run.Text))))
+    return @($out)
+}
+
 function Screen-Dashboard($lay) {
     if (-not $script:Cat) { Reload-Catalog }
     $all = @(Get-DashOrdered)
@@ -194,6 +223,11 @@ function Screen-Dashboard($lay) {
     $rs = Get-RunStatus
     $lv = $script:Live
     $rows = @(Get-DashRows $all $ready $runRef)
+    $selM = $null
+    if ($all.Count -gt 0) {
+        $selAt = [Math]::Min([Math]::Max(0, [int]$script:DashSel), $all.Count - 1)
+        $selM = $all[$selAt]
+    }
     $body = New-Object System.Collections.ArrayList
     $stateW = 9
     $count = ""
@@ -269,6 +303,11 @@ function Screen-Dashboard($lay) {
             [void]$rightCol.Add((Pad (Mute "no model loaded")))
         }
 
+        # The chosen model's expert profile, read only. The last-run fact comes
+        # from that model's own engine log, never from the row being selected.
+        Add-DashSection $rightCol "PROFILE"
+        foreach ($pl in @(Get-ProfileLines $selM $rw)) { [void]$rightCol.Add($pl) }
+
         if ($lv -and $null -ne (Val $lv "live.state" $null)) {
             Add-DashSection $rightCol "LIVE"
             $tok = Fmt (Val $lv "live.tok_s" $null) 1
@@ -331,6 +370,8 @@ function Screen-Dashboard($lay) {
             if ($script:HistTok.Count -ge 2) { $sp = "  " + (C $script:Accent (Spark $script:HistTok ([Math]::Max(6, $lay.Inner - 26)))) }
             [void]$body.Add((Pad ((Mute "tok/s   ") + (C $script:Text (PadL $tok 5)) + $sp)))
         }
+        Add-DashSection $body "PROFILE"
+        foreach ($pl in @(Get-ProfileLines $selM $lay.Inner)) { [void]$body.Add($pl) }
         # The blank the section helper will add is counted here, so the window
         # matches the rows the list will paint.
         $pre = $body.Count

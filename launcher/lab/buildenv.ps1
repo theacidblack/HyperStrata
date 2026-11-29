@@ -430,7 +430,7 @@ function Get-BuildBlockers($specs, $b) {
     # succeed.
     if (-not $b) { $b = Get-BuildCached }
     $missing = @()
-    if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+    if (-not (Get-Command cmake -ErrorAction SilentlyContinue) -and -not (Get-VenvTool "cmake")) {
         $missing += "CMake is not on PATH; install CMake 3.24+ with Add to PATH"
     }
     if ($specs.Vendor -ne "nvidia") {
@@ -631,6 +631,10 @@ function Find-Ninja {
     $script:NinjaExe = ""
     $c = Get-Command ninja -ErrorAction SilentlyContinue
     if ($c) { $script:NinjaExe = "$($c.Source)"; return "$($script:NinjaExe)" }
+    # The private Python may carry ninja from requirements.txt. It is not on PATH
+    # until the build puts it there, so it is named here.
+    $vt = Get-VenvTool "ninja"
+    if ($vt) { $script:NinjaExe = $vt; return "$($script:NinjaExe)" }
     $cands = @()
     if ($env:ChocolateyInstall) { $cands += (Join-Path $env:ChocolateyInstall "bin\ninja.exe") }
     $cands += "C:\ProgramData\chocolatey\bin\ninja.exe"

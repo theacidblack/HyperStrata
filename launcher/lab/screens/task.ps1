@@ -254,10 +254,30 @@ function Handle-TaskKey($k) {
         return
     }
     if ($kn -eq "Escape" -or $kn -eq "Backspace") {
+        if ($t.Preparing -and -not $t.Done) {
+            # The launch has not started yet: the cancellation is complete.
+            $script:LaunchPrep = $null
+            $script:Task = $null
+            $script:Mode = "tab"
+            $script:Tab = "Launchers"
+            Toast "launch cancelled"
+            return
+        }
         if ($t.Done) {
             if (-not $t.Ok -and $script:Onboard) {
                 $script:Mode = "onboard"
                 $script:Onboard.Step = "engine"
+                return
+            }
+            if ($t.Ok -and $t.Setup -and $script:Onboard) {
+                # The setup task's post already moved the step; the first start
+                # continues where it was.
+                $script:Mode = "onboard"
+                return
+            }
+            if ($t.Ok -and $t.Setup) {
+                $script:Mode = "tab"
+                $script:Tab = "Launchers"
                 return
             }
             $script:Mode = "tab"
@@ -288,6 +308,11 @@ function Handle-TaskKey($k) {
             # Back to the engine step; the error stays on screen until then.
             $script:Mode = "onboard"
             $script:Onboard.Step = "engine"
+            return
+        }
+        if ($t.Ok -and $t.Setup -and $script:Onboard) {
+            # The private Python is ready; the first start continues at the build.
+            $script:Mode = "onboard"
             return
         }
         $script:Mode = "tab"

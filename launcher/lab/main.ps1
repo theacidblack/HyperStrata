@@ -18,6 +18,18 @@ function Load-All {
 # A timed step costs one Stopwatch. When it takes 1500 ms or more it writes one
 # line to logs\lab-slow.log. The file keeps 200 lines. It never blocks, never
 # repaints and is not a screen or a flag.
+#
+# The status row shows the words in this table, not the internal name. A name
+# the table does not hold is shown as it is.
+$script:WorkWords = @{
+    "Update-Pending" = "checking the lab"
+    "Update-Live"    = "reading the server"
+    "Update-Task"    = "reading the task"
+    "Read-RunTap"    = "reading the run"
+    "Update-RunTail" = "reading the log"
+    "Get-Screen"     = "drawing the page"
+    "Paint"          = "drawing the page"
+}
 function Add-LabSlowLog([string]$what, [long]$ms) {
     try {
         $file = $script:LabSlowPath
@@ -41,7 +53,12 @@ function Invoke-LabTimed([string]$what, [scriptblock]$block) {
             $w = 100; $h = 44
             if ($script:Lay) { $w = [int]$script:Lay.W; $h = [int]$script:Lay.H }
             $script:WorkStatus = @{ Name = $what; At = (Get-Date) }
-            [Lab32.StatusTimer]::Begin($what, [Diagnostics.Stopwatch]::GetTimestamp(), $w, $h)
+            # Words on the row, never a function name: the log keeps the real
+            # name, the user reads what the lab is doing. "working: Update-Pending"
+            # read as an update check and meant nothing.
+            $word = "$($script:WorkWords[$what])"
+            if (-not $word) { $word = $what }
+            [Lab32.StatusTimer]::Begin($word, [Diagnostics.Stopwatch]::GetTimestamp(), $w, $h)
             $armed = $true
         } catch { $script:WorkStatus = $null }
     }
@@ -67,18 +84,32 @@ function Show-App {
     $ready = 0
     foreach ($m in @($script:Cat.models)) { if ($m.gguf -and (Test-Path -LiteralPath $m.gguf)) { $ready++ } }
     if ($ready -eq 0) { $needSetup = $true }
-    # Warm the slow reads while the boot show covers them, so the first page and
-    # the first launch never stall on a CIM query or an engine header read.
+    # Warm the CUDA driver and cuBLAS before the boot animation, so the wake runs under it and is done by the time
+    # the launcher list is up.  The first model of a Windows session otherwise pays for it on the first Enter, which
+    # no per-model work explains.
+    if (-not [Console]::IsInputRedirected) { Start-EngineWarm }
+    # The boot show is the first thing on the window: it paints before the slow
+    # reads, so a boot never looks like an empty console. The reads then land
+    # behind it, and the first page and the first launch do not stall on a CIM
+    # query or an engine header read.
+    if (-not $script:FirstRun) { Start-Boot }
     try { [void](Get-SpecsCached) } catch { }
     try { [void](Get-ServerInfoCached) } catch { }
     try { [void](Get-ReadyMap) } catch { }
     try { [void](Get-EngineFlags) } catch { }
-    if (-not $script:FirstRun) { Start-Boot }
+    # The private Python is needed by the server on every page, so it is asked
+    # for once, before anything runs, even in a lab that is already set up.
+    $needVenv = Test-NeedsVenvStep
     # The engine is the prerequisite; launchers are the destination. Setup is a
     # step inside that, never the place an installed lab opens on.
     if (-not (Test-Path $script:Engine)) {
         $script:Tab = "Build"
         Start-Onboard
+        if ($needVenv) { $script:Onboard.Step = "python" }
+    } elseif ($needVenv) {
+        Start-Onboard
+        $script:Onboard.Only = $true
+        $script:Onboard.Step = "python"
     } elseif ($script:FirstRun -and $needSetup) {
         Start-Onboard
     } elseif ($needSetup) {
@@ -311,12 +342,12 @@ function Show-FuzzTest([int]$Seeds = 1000, [int]$Steps = 12) {
         @{ Running = $true; Loaded = $false; Model = $fzModel; Port = 8080; Id = $fzArch; Start = "5"; Live = $null; Phase = "error" }
     )
     $feed = @(
-        "[hyper] reading the prompt: 24,742 of 25,577 tokens, 1 s so far",
-        "[hyper] reading the prompt: 25,394 of 25,577 tokens, 608 tok/s, 2 s so far",
-        "[hyper] thinking: 43 of budget 12288 (max 16384) tokens, 60.1 tok/s, 3 s",
-        "[hyper] answering: 196 of max 16384 tokens, 70.9 tok/s, 5 s",
-        "[hyper] done: 452 tokens in 9 s (70.2 tok/s) (stop, cancel=False), expert cache 61.9% hit",
-        "[hyper] request prompt 25577 cached 24091 output 452 prompt_read 2437 ms total 8875 ms prefill 609.7 tok/s decode 70.2 tok/s"
+        "  read     24,742 /  25,577     1.0 s      - tok/s",
+        "  read     25,394 /  25,577     2.0 s  608.0 tok/s",
+        "  think        43 /  12,288     3.0 s   60.1 tok/s   max 16,384",
+        "  answer      196 /  16,384     5.0 s   70.9 tok/s",
+        "  done        452               9.0 s   70.2 tok/s   cache 61.9%",
+        "  req      25,577    24,091  2,437 ms  609.7 tok/s   70.2 tok/s"
     )
     $script:FuzzLog = Join-Path $script:Logs "fuzz.log"
     try { New-Item -ItemType Directory -Path $script:Logs -Force | Out-Null; Set-Content -LiteralPath $script:FuzzLog -Value $feed -Encoding UTF8 } catch { }
@@ -337,6 +368,7 @@ function Show-FuzzTest([int]$Seeds = 1000, [int]$Steps = 12) {
         $script:Toast = $null; $script:DashSel = 0; $script:ModelSel = 0; $script:SettingsSel = 0
         $script:LogSel = 0; $script:EditIndex = -1; $script:Field = 0; $script:ExpL = 0; $script:ExpE = 0
         $script:StopPending = $null; $script:RunError = ""; $script:RunTail = @{ File = ""; Len = [long]0; Rest = ""; Lines = @() }
+        $script:LaunchPrep = $null
 
         $st = $states[$seed % $states.Count]
         $script:FuzzServer = @{ Running = [bool]$st.Running; Loaded = $st.Loaded; Model = "$($st.Model)"; Port = $st.Port; Id = "$($st.Id)"; Start = "$($st.Start)" }

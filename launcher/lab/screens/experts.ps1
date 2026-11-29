@@ -21,6 +21,7 @@ $script:HeatGlyphs = @(" ", ".", ":", "+", "#", "@")
 $script:HeatFamsAt = [datetime]::MinValue
 $script:HeatFamsList = @()
 if ($null -eq $script:HeatCache) { $script:HeatCache = @{ File = ''; Key = ''; At = [datetime]::MinValue; Data = $null } }
+if ($null -eq $script:HeatLiveCache) { $script:HeatLiveCache = @{ Key = ''; Data = $null } }
 if ($null -eq $script:HeatHint) { $script:HeatHint = @{ Key = -1; Text = "" } }
 $script:HeatNextAt = [datetime]::MinValue
 $script:HeatParseCount = 0
@@ -193,6 +194,7 @@ function Get-HeatProfileTick($file) {
 
 function Reset-HeatCaches {
     $script:HeatCache = @{ File = ''; Key = ''; At = [datetime]::MinValue; Data = $null }
+    $script:HeatLiveCache = @{ Key = ''; Data = $null }
     $script:HeatLayerCache = @{ Key = ''; Rows = @() }
     $script:HeatViewCache = @{ Key = ''; View = $null }
     $script:HeatHint = @{ Key = -1; Text = "" }
@@ -200,8 +202,89 @@ function Reset-HeatCaches {
 }
 
 # ---------------------------------------------------------------------------
-# Cell strings and grid.
+# The live cache: what the engine is holding right now, written every few
+# seconds while a model answers. One record a (layer, expert): the hot and
+# lifetime ratings, whether the expert is in VRAM, and how long it has been
+# idle. This is the map's real subject; the profile file is only the fallback
+# for a model that is not running.
 # ---------------------------------------------------------------------------
+function Get-HeatLiveProfile([string]$file) {
+    if (-not $file -or -not (Test-Path -LiteralPath $file)) { return $null }
+    $fi = New-Object System.IO.FileInfo $file
+    $lkey = "$file|$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)"
+    if ($script:HeatLiveCache -and $script:HeatLiveCache.Key -eq $lkey) { return $script:HeatLiveCache.Data }
+    $hdrL = 0; $hdrE = 0; $cached = 0; $totalE = 0; $hit = 0; $swaps = [long]0
+    $free = 0; $reserve = 0; $stamp = [long]0; $arch = ""; $rows = 0; $bad = 0
+    $rec = New-Object System.Collections.ArrayList
+    foreach ($line in @(Get-Content -LiteralPath $file -ErrorAction SilentlyContinue)) {
+        $t = "$line".Trim()
+        if ($t.Length -eq 0 -or $t[0] -eq '#' -or $t[0] -eq ';') { continue }
+        if ($t.StartsWith("model-layer ")) { [void][int]::TryParse($t.Substring(12), [ref]$hdrL); continue }
+        if ($t.StartsWith("model-expert ")) { [void][int]::TryParse($t.Substring(13), [ref]$hdrE); continue }
+        if ($t.StartsWith("model-arch ")) { $arch = $t.Substring(11).Trim(); continue }
+        if ($t.StartsWith("live-cached ")) { [void][int]::TryParse($t.Substring(12), [ref]$cached); continue }
+        if ($t.StartsWith("live-total ")) { [void][int]::TryParse($t.Substring(11), [ref]$totalE); continue }
+        if ($t.StartsWith("live-hit ")) { [void][int]::TryParse($t.Substring(9), [ref]$hit); continue }
+        if ($t.StartsWith("live-swaps ")) { [void][long]::TryParse($t.Substring(11), [ref]$swaps); continue }
+        if ($t.StartsWith("live-vram-free ")) { [void][int]::TryParse($t.Substring(15), [ref]$free); continue }
+        if ($t.StartsWith("live-reserve ")) { [void][int]::TryParse($t.Substring(13), [ref]$reserve); continue }
+        if ($t.StartsWith("saved ")) { [void][long]::TryParse($t.Substring(6), [ref]$stamp); continue }
+        if ($t.StartsWith("layer expert")) { continue }
+        $p = $t -split ' '
+        if ($p.Count -lt 6) { $bad++; continue }
+        # stored as one packed row per record: keep the raw columns, build the grid below
+        [void]$rec.Add($p)
+        $rows++
+    }
+    if ($hdrL -le 0 -or $hdrE -le 0 -or $rows -eq 0) { return $null }
+    $L = $hdrL; $E = $hdrE
+    $M = New-Object 'int[]' ($L * $E)      # hot, as the engine scales it
+    $U = New-Object 'long[]' ($L * $E)     # lifetime uses
+    $V = New-Object 'byte[]' ($L * $E)     # 1: in VRAM now
+    $A = New-Object 'int[]' ($L * $E)      # tokens idle since it was routed
+    $total = [long]0; $peak = 0; $onCard = 0
+    foreach ($p in $rec) {
+        $rl = 0; $re = 0; $ru = [long]0; $rh = 0; $rv = 0; $ra = 0
+        if (-not [int]::TryParse($p[0], [ref]$rl)) { continue }
+        if (-not [int]::TryParse($p[1], [ref]$re)) { continue }
+        if (-not [long]::TryParse($p[2], [ref]$ru)) { continue }
+        if (-not [int]::TryParse($p[3], [ref]$rh)) { continue }
+        if (-not [int]::TryParse($p[4], [ref]$rv)) { continue }
+        if (-not [int]::TryParse($p[5], [ref]$ra)) { continue }
+        if ($rl -lt 0 -or $rl -ge $L -or $re -lt 0 -or $re -ge $E) { continue }
+        $i = $rl * $E + $re
+        $M[$i] = $rh; $U[$i] = $ru; $V[$i] = [byte]$rv; $A[$i] = $ra
+        $total += $rh
+        if ($rh -gt $peak) { $peak = $rh }
+        if ($rv -eq 1) { $onCard++ }
+    }
+    $rowSum = New-Object 'long[]' $L
+    $colSum = New-Object 'long[]' $E
+    $rowCard = New-Object 'int[]' $L
+    for ($cl = 0; $cl -lt $L; $cl++) {
+        $off = $cl * $E; $rs = [long]0; $rc = 0
+        for ($ce = 0; $ce -lt $E; $ce++) {
+            $h = $M[$off + $ce]
+            if ($h -gt 0) { $rs += $h; $colSum[$ce] += $h }
+            if ($V[$off + $ce] -eq 1) { $rc++ }
+        }
+        $rowSum[$cl] = $rs; $rowCard[$cl] = $rc
+    }
+    $fi = New-Object System.IO.FileInfo $file
+    $out = [pscustomobject]@{
+        File = "$file"; Key = "$file|$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)"
+        Mtime = $fi.LastWriteTimeUtc; Length = [long]$fi.Length
+        Layers = $L; Experts = $E; Total = $total; Peak = $peak
+        Matrix = $M; RowSum = $rowSum; ColSum = $colSum
+        Dense = $false; Rows = $rows; Model = $arch; HasData = $true
+        Live = $true; LiveAt = $stamp; LiveCached = $onCard; LiveTotal = $totalE
+        LiveHit = $hit; LiveSwaps = $swaps; LiveFree = $free; LiveReserve = $reserve
+        Used = $U; Vram = $V; Age = $A; RowCard = $rowCard
+    }
+    $script:HeatLiveCache = @{ Key = $lkey; Data = $out }
+    return $out
+}
+
 function Get-HeatHint([int]$inner) {
     if ($script:HeatHint.Key -eq $inner) { return $script:HeatHint.Text }
     $h = (Get-ScreenHints "Heat Map" $inner)
@@ -320,6 +403,103 @@ function Heat-MaxRow($d) {
     $m = [long]1
     if ($d.RowSum) { foreach ($v in $d.RowSum) { if ([long]$v -gt $m) { $m = [long]$v } } }
     return $m
+}
+
+# The live page: every layer a row, every expert a cell, coloured by how hot it is right now and by where it lives.
+# A hot cell outside the card is the cache getting it wrong; a bright resident is the cache doing its job.  The
+# header states the live cache: how many experts are on the card, the hit rate, the swaps and the VRAM left free.
+function Get-HeatLiveView($d, $lay, [string]$title, [string]$fam) {
+    $L = [int]$d.Layers; $E = [int]$d.Experts
+    if ($L -le 0 -or $E -le 0) { return (Get-HeatEmptyView $lay $fam $title $d) }
+    $curL = [Math]::Min([Math]::Max(0, [int]$script:ExpL), $L - 1)
+    $curE = [Math]::Min([Math]::Max(0, [int]$script:ExpE), $E - 1)
+    $vkey = "live|$($d.Key)|$($lay.W)|$($lay.H)|$curL|$curE|$($script:Ansi)"
+    $hit = $script:HeatViewCache
+    if ($hit -and $hit.Key -eq $vkey) { return $hit.View }
+    $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $age = [Math]::Max(0, [long]$nowSec - [long]$d.LiveAt)
+    $feed = "live now"
+    if ($age -ge 2) { $feed = "live " + $age + "s ago" }
+    if ($age -ge 60) { $feed = "LIVE STALE " + [int][Math]::Floor($age / 60) + "m" }
+
+    $body = New-Object System.Collections.ArrayList
+    $badge = if ($age -ge 60) { C $script:Bad " LIVE " } else { C $script:Ok " LIVE " }
+    $head = " " + (C $script:Text (Trunc-End "$title" 34)) + " " + $badge
+    $head += (Mute ("  $L layers x $E experts"))
+    $head += (Mute ("   " + (Heat-Num $d.LiveCached) + "/" + (Heat-Num $d.LiveTotal) + " on card"))
+    $head += (Mute ("   hit " + [int]$d.LiveHit + "%"))
+    $head += (Mute ("   " + (Heat-Num $d.LiveFree) + " MiB free"))
+    $head += "   " + $feed
+    [void]$body.Add($head)
+    [void]$body.Add((Mute "  bright = on the card    amber = hot but still in RAM    dim = cold    > = cursor"))
+
+    $peak = [Math]::Max(1, [int]$d.Peak)
+    $room = [Math]::Max(1, $lay.Body - 4)
+    $rows = [Math]::Min($L, $room)
+    $bL = [int][Math]::Ceiling($L / [Math]::Max(1, $rows))
+    $cols = [Math]::Max(8, $lay.Inner - 5)
+    $bE = [int][Math]::Ceiling($E / $cols)
+    $glyphs = $script:HeatGlyphs
+    $off = 0
+    while ($off -lt $L) {
+        $last = [Math]::Min($L, $off + $bL)
+        $line = New-Object System.Text.StringBuilder
+        $mark = "  "
+        if ($curL -ge $off -and $curL -lt $last) { $mark = C $script:Accent "> " }
+        [void]$line.Append($mark + (Mute (PadT ("L" + $off) 3)) + " ")
+        $e0 = 0
+        while ($e0 -lt $E) {
+            $e1 = [Math]::Min($E, $e0 + $bE)
+            $hot = 0; $card = 0; $n = 0
+            for ($li = $off; $li -lt $last; $li++) {
+                $base = $li * $E
+                for ($ei = $e0; $ei -lt $e1; $ei++) {
+                    $h = [int]$d.Matrix[$base + $ei]
+                    if ($h -gt $hot) { $hot = $h }
+                    if ($d.Vram[$base + $ei] -eq 1) { $card++ }
+                    $n++
+                }
+            }
+            $frac = [double]$hot / [double]$peak
+            $gi = [int][Math]::Floor($frac * 5.999)
+            if ($gi -lt 0) { $gi = 0 }
+            if ($gi -gt 5) { $gi = 5 }
+            $g = $glyphs[$gi]
+            $col = $script:Dim
+            if ($card -gt ($n / 2)) { $col = Heat-Col $frac }
+            elseif ($frac -ge 0.25) { $col = $script:Warn }
+            $sel = ($curE -ge $e0 -and $curE -lt $e1 -and $curL -ge $off -and $curL -lt $last)
+            if ($sel) { $col = $script:Accent }
+            [void]$line.Append((C $col $g))
+            $e0 = $e1
+        }
+        [void]$body.Add($line.ToString())
+        $off = $last
+    }
+
+    $idx = $curL * $E + $curE
+    $where = "in RAM"
+    if ($d.Vram[$idx] -eq 1) { $where = "in VRAM" }
+    $hotV = [int]$d.Matrix[$idx]
+    $usedV = [long]$d.Used[$idx]
+    $detail = "  " + (C $script:Text ("L$curL e$curE")) + (Mute ("   hot " + (Heat-Num $hotV) + "   used " + (Heat-Num $usedV) + "   ")) +
+              (C ($(if ($d.Vram[$idx] -eq 1) { $script:Ok } else { $script:Warn })) $where) +
+              (Mute ("   idle " + (Heat-Num ([int]$d.Age[$idx])) + " tokens"))
+    [void]$body.Add($detail)
+
+    while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
+    if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
+    for ($i = 0; $i -lt $body.Count; $i++) { $body[$i] = Fit $body[$i] $lay.W }
+    $meta = @{
+        Layers = $L; Experts = $E; Empty = $false; Dense = $false
+        GridRows = $rows; Cols = $cols; UsedRows = $L; UsedCols = $E
+        MinL = 0; MaxL = $L - 1; MinE = 0; MaxE = $E - 1
+        BucketL = $bL; BucketE = $bE; Bucket = "one cell = $bL layer(s) x $bE expert(s)"; LabelW = 4
+    }
+    $hint = (Get-HeatHint $lay.Inner)
+    $view = @{ Body = @($body); Hint = $hint; Title = "Heat Map"; Heat = $meta }
+    $script:HeatViewCache = @{ Key = $vkey; View = $view }
+    return $view
 }
 
 function Get-HeatView($d, $lay, [string]$title, [string]$fam, [switch]$Offline) {
@@ -479,13 +659,16 @@ function Screen-Experts($lay) {
         $bestAt = [datetime]::MinValue
         for ($i = 0; $i -lt $fams.Count; $i++) {
             $pf = Join-Path $Packs ($fams[$i] + "\expert-profile.txt")
-            try {
-                $fi = New-Object System.IO.FileInfo $pf
-                if ($fi.Exists -and $fi.Length -gt 0 -and $fi.LastWriteTimeUtc -gt $bestAt) {
-                    $bestAt = $fi.LastWriteTimeUtc
-                    $best = $i
-                }
-            } catch { }
+            # The live feed counts as newer than the profile: a model that is running now is the one to open on.
+            foreach ($cand in @($pf, "$pf.live")) {
+                try {
+                    $fi = New-Object System.IO.FileInfo $cand
+                    if ($fi.Exists -and $fi.Length -gt 0 -and $fi.LastWriteTimeUtc -gt $bestAt) {
+                        $bestAt = $fi.LastWriteTimeUtc
+                        $best = $i
+                    }
+                } catch { }
+            }
         }
         # The model this lab started last comes first: its profile is the one
         # the user just made. The newest file is the fallback.
@@ -508,7 +691,20 @@ function Screen-Experts($lay) {
     }
     $fam = $fams[$script:ExpFam]
     $file = Join-Path $Packs ($fam + "\expert-profile.txt")
-    $d = Get-HeatProfileTick $file
+    # The live cache while the model runs; the profile it wrote on unload when it does not.  A live file older than
+    # the profile is the previous run's, and the profile has the newer numbers.
+    $d = $null
+    $liveFile = "$file.live"
+    if (Test-Path -LiteralPath $liveFile) {
+        try {
+            $lf = New-Object System.IO.FileInfo $liveFile
+            $pf = New-Object System.IO.FileInfo $file
+            $newer = (-not $pf.Exists) -or ($lf.LastWriteTimeUtc -ge $pf.LastWriteTimeUtc)
+            $fresh = ((Get-Date).ToUniversalTime() - $lf.LastWriteTimeUtc).TotalSeconds -lt 3600
+            if ($newer -and $fresh) { $d = Get-HeatLiveProfile $liveFile }
+        } catch { }
+    }
+    if (-not $d) { $d = Get-HeatProfileTick $file }
     # A new profile opens on the busiest layer, not on L0, which is often unused:
     # the first view shows the top experts and their bars, not an empty panel.
     if ($d -and $d.HasData) {
@@ -532,6 +728,7 @@ function Screen-Experts($lay) {
     if (-not $title) { $title = Get-HeatTitle $fam }
     if (-not $title) { $title = "$fam" }
 
+    if ($d -and $d.Live) { return (Get-HeatLiveView $d $lay $title $fam) }
     return (Get-HeatView $d $lay $title $fam)
 }
 

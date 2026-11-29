@@ -209,7 +209,8 @@ function Set-EngineKeep($n) {
 
 
 # Size, build time and hash prefix for one engine file, cached by path, length
-# and write time. Hashing a 57 MB file on every repaint would be a stall.
+# and write time. Hashing a 57 MB file on every repaint would be a stall, and on
+# every lab start a 0.6 s one; engines-probe.json keeps the answer on disk.
 function Get-EngineFileIdentity([string]$path) {
     if (-not $path) { return $null }
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
@@ -218,6 +219,16 @@ function Get-EngineFileIdentity([string]$path) {
     $key = "$($fi.FullName.ToLowerInvariant())|$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)"
     if ($null -eq $script:EngineFileCache) { $script:EngineFileCache = @{} }
     if ($script:EngineFileCache.ContainsKey($key)) { return $script:EngineFileCache[$key] }
+    $pc = Read-EngineProbeCache
+    if ($pc.ContainsKey($key) -and "$($pc[$key].Sha)") {
+        $v = @{
+            Size = [long]$fi.Length
+            Built = "$($pc[$key].Built)"
+            Sha = "$($pc[$key].Sha)"
+        }
+        $script:EngineFileCache[$key] = $v
+        return $v
+    }
     $sha = ""
     try {
         $h = (Get-FileHash -LiteralPath $fi.FullName -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
@@ -229,12 +240,79 @@ function Get-EngineFileIdentity([string]$path) {
         Sha = $sha
     }
     $script:EngineFileCache[$key] = $v
+    if ($sha) {
+        $e = $pc[$key]
+        if ($null -eq $e) { $e = @{ Version = ""; Arch = @(); Sha = ""; Built = ""; Probed = $false } }
+        $e.Sha = $sha
+        $e.Built = "$($v.Built)"
+        $pc[$key] = $e
+        Save-EngineProbeCache
+    }
     return $v
 }
 
 
 # The engine's own two lines, once per file version. A missing flag, a missing
 # line or a failed process is unknown, never a guess from the file name.
+#
+# The answers are kept in engines-probe.json beside engines.json, keyed by path,
+# length and write time: the hash and the --version lines. Without that file
+# every lab start hashed all 10 engine files and asked each one again; three
+# 11/26 builds never answer --version, so each cost the 5 s timeout and
+# Get-EngineRows took 16.1 s on every launch (measured 2026-11-29), with the load
+# screen behind "working: Update-Pending". With the file it is under 0.3 s. A
+# rebuilt file has a new write time and is read once more; the same bytes can
+# only give the same answer.
+function Get-EngineProbeCachePath {
+    $d = Split-Path -Parent (Get-EnginesFilePath)
+    if (-not $d) { $d = $LabHome }
+    return (Join-Path $d "engines-probe.json")
+}
+
+function Read-EngineProbeCache {
+    if ($null -ne $script:EngineProbeCache) { return $script:EngineProbeCache }
+    $script:EngineProbeCache = @{}
+    $st = Read-JsonFileState (Get-EngineProbeCachePath)
+    if (-not $st.Ok) { return $script:EngineProbeCache }
+    $p = $st.Json.PSObject.Properties["probes"]
+    if (-not $p) { return $script:EngineProbeCache }
+    foreach ($e in @($p.Value)) {
+        if ($null -eq $e) { continue }
+        $k = "$($e.key)"
+        if (-not $k) { continue }
+        $arch = @()
+        foreach ($a in @($e.arch)) { if ("$a") { $arch += "$a" } }
+        # An entry written before the hash was kept has version and arch but no
+        # "probed" flag: it was probed, whatever the flag says.
+        $probed = ($null -ne $e.PSObject.Properties["version"])
+        if ($null -ne $e.PSObject.Properties["probed"]) { $probed = [bool]$e.probed }
+        $script:EngineProbeCache[$k] = @{
+            Version = "$($e.version)"; Arch = @($arch)
+            Sha = "$($e.sha)"; Built = "$($e.built)"; Probed = $probed
+        }
+    }
+    return $script:EngineProbeCache
+}
+
+function Save-EngineProbeCache {
+    $pc = $script:EngineProbeCache
+    if ($null -eq $pc) { return }
+    # A file that changes on every build would grow this without end. The 64
+    # newest keys stay; each is one small object.
+    $keys = @($pc.Keys)
+    if ($keys.Count -gt 64) { $keys = @($keys | Select-Object -Last 64) }
+    $rows = @()
+    foreach ($k in $keys) {
+        $v = $pc[$k]
+        $rows += [ordered]@{
+            key = "$k"; version = "$($v.Version)"; arch = @($v.Arch)
+            sha = "$($v.Sha)"; built = "$($v.Built)"; probed = [bool]$v.Probed
+        }
+    }
+    $json = [ordered]@{ probes = @($rows) } | ConvertTo-Json -Depth 4
+    try { Write-TextFileAtomic (Get-EngineProbeCachePath) $json } catch { }
+}
+
 function Get-EngineVersionInfo([string]$exePath) {
     $out = @{ Version = ""; Arch = @() }
     if (-not $exePath) { return $out }
@@ -244,6 +322,12 @@ function Get-EngineVersionInfo([string]$exePath) {
     $key = "$($fi.FullName.ToLowerInvariant())|$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)"
     if ($null -eq $script:EngineVersionCache) { $script:EngineVersionCache = @{} }
     if ($script:EngineVersionCache.ContainsKey($key)) { return $script:EngineVersionCache[$key] }
+    $pc = Read-EngineProbeCache
+    if ($pc.ContainsKey($key) -and [bool]$pc[$key].Probed) {
+        $known = @{ Version = "$($pc[$key].Version)"; Arch = @($pc[$key].Arch) }
+        $script:EngineVersionCache[$key] = $known
+        return $known
+    }
     $txt = ""
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -254,7 +338,9 @@ function Get-EngineVersionInfo([string]$exePath) {
         $psi.RedirectStandardError = $true
         $psi.CreateNoWindow = $true
         $proc = [System.Diagnostics.Process]::Start($psi)
-        if ($proc.WaitForExit(5000)) {
+        # A working engine answers in about 140 ms. 2 s is generous for a cold
+        # disk and keeps an old build that ignores --version from costing 5 s.
+        if ($proc.WaitForExit(2000)) {
             $txt = $proc.StandardOutput.ReadToEnd()
         } else {
             try { $proc.Kill() } catch { }
@@ -272,6 +358,13 @@ function Get-EngineVersionInfo([string]$exePath) {
         }
     }
     $script:EngineVersionCache[$key] = $out
+    $e = $pc[$key]
+    if ($null -eq $e) { $e = @{ Version = ""; Arch = @(); Sha = ""; Built = ""; Probed = $false } }
+    $e.Version = "$($out.Version)"
+    $e.Arch = @($out.Arch)
+    $e.Probed = $true
+    $pc[$key] = $e
+    Save-EngineProbeCache
     return $out
 }
 
@@ -368,12 +461,23 @@ function Get-EngineFilesOnDisk {
 
 
 # A row for a file that has no metadata yet: what the file itself can say.
-function New-EngineRowFromFile([string]$path) {
+# -NoProbe fills nothing but the path and label: the launch path only needs the
+# active row, and it must not run --version on every backup it discovers.
+function New-EngineRowFromFile([string]$path, [switch]$NoProbe) {
     $row = ConvertTo-EngineRow $null
+    $outPath = Get-EngineOutPath
+    $row.file = "$path"
+    $row.active = ("$path".ToLowerInvariant() -eq $outPath.ToLowerInvariant())
+    if ($NoProbe -and -not $row.active) {
+        $row.label = [IO.Path]::GetFileNameWithoutExtension($path)
+        $leaf0 = $row.label
+        if ($leaf0 -match '^hyper-sm[0-9]+$') { $row.source = "chosen-cards" }
+        elseif ($leaf0 -match '^hyper-[0-9]') { $row.source = "rollback" }
+        return $row
+    }
     $vi = Get-EngineVersionInfo $path
     $idn = Get-EngineFileIdentity $path
     $leaf = [IO.Path]::GetFileNameWithoutExtension($path)
-    $row.file = "$path"
     $row.arch = @($vi.Arch)
     $row.id = New-EngineRowId @($vi.Arch)
     if ($vi.Version) {
@@ -387,8 +491,6 @@ function New-EngineRowFromFile([string]$path) {
         $row.built = "$($idn.Built)"
         $row.sha256 = "$($idn.Sha)"
     }
-    $outPath = Get-EngineOutPath
-    $row.active = ("$path".ToLowerInvariant() -eq $outPath.ToLowerInvariant())
     if ($row.active) { $row.source = "this-pc" }
     elseif ($leaf -match '^hyper-sm[0-9]+$') { $row.source = "chosen-cards" }
     elseif ($leaf -match '^hyper-[0-9]') { $row.source = "rollback" }
@@ -399,7 +501,7 @@ function New-EngineRowFromFile([string]$path) {
 # One row per engine file that exists: the active first, then newest built
 # first. Metadata is used where it exists; the file fills the rest. Damaged
 # rows for missing files are dropped here, because the disk is the truth.
-function Get-EngineRows {
+function Get-EngineRows([switch]$NoProbe) {
     $state = Read-EnginesState
     $outPath = Get-EngineOutPath
     $rows = @()
@@ -416,24 +518,29 @@ function Get-EngineRows {
     foreach ($f in @(Get-EngineFilesOnDisk)) {
         $k = "$f".ToLowerInvariant()
         if ($byFile.ContainsKey($k)) { continue }
-        $nr = New-EngineRowFromFile $f
+        $nr = New-EngineRowFromFile $f -NoProbe:$NoProbe
         $byFile[$k] = $nr
         $rows += $nr
     }
     foreach ($r in $rows) {
-        $idn = Get-EngineFileIdentity "$($r.file)"
-        if ($idn) {
-            if (-not $r.size) { $r.size = [long]$idn.Size }
-            if (-not $r.built) { $r.built = "$($idn.Built)" }
-            if (-not $r.sha256) { $r.sha256 = "$($idn.Sha)" }
+        $r.active = ("$($r.file)".ToLowerInvariant() -eq $outPath.ToLowerInvariant())
+        # A launch needs the active row and nothing else. -NoProbe skips the hash
+        # and the --version run for every backup, so a start never pays for files
+        # it does not run. The Build and Engine pages ask in full.
+        if (-not $NoProbe -or $r.active) {
+            $idn = Get-EngineFileIdentity "$($r.file)"
+            if ($idn) {
+                if (-not $r.size) { $r.size = [long]$idn.Size }
+                if (-not $r.built) { $r.built = "$($idn.Built)" }
+                if (-not $r.sha256) { $r.sha256 = "$($idn.Sha)" }
+            }
+            if (@($r.arch).Count -eq 0) {
+                $vi = Get-EngineVersionInfo "$($r.file)"
+                if (@($vi.Arch).Count -gt 0) { $r.arch = @($vi.Arch) }
+                if (-not $r.version -and $vi.Version) { $r.version = "$($vi.Version)" }
+            }
         }
         if (-not $r.label) { $r.label = [IO.Path]::GetFileNameWithoutExtension("$($r.file)") }
-        if (@($r.arch).Count -eq 0) {
-            $vi = Get-EngineVersionInfo "$($r.file)"
-            if (@($vi.Arch).Count -gt 0) { $r.arch = @($vi.Arch) }
-            if (-not $r.version -and $vi.Version) { $r.version = "$($vi.Version)" }
-        }
-        $r.active = ("$($r.file)".ToLowerInvariant() -eq $outPath.ToLowerInvariant())
     }
     # Stable ids inside one list, even for two files discovered in the same minute.
     $ids = @{}

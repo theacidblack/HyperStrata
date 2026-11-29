@@ -27,6 +27,8 @@ $script:FlagRegistry = @(
        Help = "the K and V cache format: q4_0, q8_0 or fp16" },
     @{ Name = "--kv-whole"; Kind = "switch"; Group = "CONTEXT"; Arches = @(); Default = "off";
        Help = "give the attention caches the whole context at load" },
+    @{ Name = "--kv-rotate"; Kind = "switch"; Group = "CONTEXT"; Arches = @(); Default = "off";
+       Help = "turn each KV head by an orthonormal Hadamard so q4_0 keeps more of it" },
 
     @{ Name = "--threads"; Kind = "number"; Group = "CPU"; Arches = @(); Default = "auto"; Field = "threads"; Step = 1;
        Help = "CPU threads for the experts that are not in VRAM" },
@@ -62,6 +64,8 @@ $script:FlagRegistry = @(
        Help = "from N tokens, a batch copies those experts before it routes" },
     @{ Name = "--stage-read-mib"; Kind = "number"; Group = "PROMPT"; Arches = @(); Default = "2048"; Step = 128;
        Help = "a prompt read of several batches grows the staging buffer to N" },
+    @{ Name = "--phase-swap"; Kind = "text"; Group = "PROMPT"; Arches = @(); Default = "off"; Field = "phase_prefill";
+       Help = "P,D: free VRAM the expert cache gives up for a prompt read (P) and fills back for the answer (D); the experts leave least used first and come back most used first" },
     @{ Name = "--cpu-share"; Kind = "number"; Group = "PROMPT"; Arches = @(); Default = "auto"; Float = $true; Step = 0.05;
        Help = "share of those experts the CPU computes meanwhile (0 = none)" },
 
@@ -150,8 +154,8 @@ $script:EnvRegistry = @(
        Help = "the same as --batch-mtp" },
     @{ Name = "STRATA_GDN_MMA"; Kind = "switch"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true; LabSet = "1";
        Help = "Qwen3.6: prefill through chunked GDN MMA; decode unchanged" },
-    @{ Name = "STRATA_REQUEST_LINES"; Kind = "switch"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true; LabSet = "1";
-       Help = "the server prints one line per finished request" },
+    @{ Name = "STRATA_REQUEST_LINES"; Kind = "switch"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
+       Help = "also print the machine-readable request line a tray or a script parses; the lab reads its own summary without it" },
     @{ Name = "STRATA_HOLD_EXPERTS"; Kind = "text"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
        Help = "0 turns off holding the experts outside VRAM in RAM after the load" },
     @{ Name = "STRATA_WARM"; Kind = "text"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
@@ -297,6 +301,8 @@ $script:FieldFlagMap = @{
     min_p = "--min-p"; lookup = "--lookup"; draft_vocab = "--draft-vocab"
     draft_model = "--draft-model"; batch_mtp = "--batch-mtp"; draft = "--no-draft"
     ram_experts = "--ram-experts-mib"; vram_reserve = "--vram-reserve-mib"
+    stage_read_mib = "--stage-read-mib"; stage_mib = "--stage-mib"
+    phase_prefill = "--phase-swap"; phase_decode = "--phase-swap"
 }
 
 function Get-FlagRowForField([string]$key) {

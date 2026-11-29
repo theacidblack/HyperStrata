@@ -104,6 +104,7 @@ function Use-TestHome($h) {
     $script:Packs = $h.Packs
     $script:BackupDir = $h.Backup
     $script:Cat = $null
+    $script:EngineProbeCache = $null
 }
 
 function Remove-TestHome($h) {
@@ -463,6 +464,7 @@ try { $Host.UI.RawUI.WindowTitle = "HyperStrata Lab" } catch { }
 . (Join-Path $LabCode "theme.ps1")
 . (Join-Path $LabCode "flags.ps1")
 . (Join-Path $LabCode "archs.ps1")
+. (Join-Path $LabCode "python.ps1")
 . (Join-Path $LabCode "gguf.ps1")
 . (Join-Path $LabCode "state.ps1")
 . (Join-Path $LabCode "keys.ps1")
@@ -543,8 +545,10 @@ if ($ConfigTest) {
         $m = $cat.models[0]
         $m.gguf = $path
         $out = Join-Path $PSScriptRoot "run\_test.json"
-        $pack = Get-ModelPack $m
-        New-RunConfig $m (Join-Path $pack "tokenizer") (Join-Path $pack "expert-profile.txt") $out
+        $pack = Initialize-ModelPack $m
+        $tok = ""
+        if ($pack) { $tok = Join-Path $pack "tokenizer" }
+        New-RunConfig $m $tok (Get-ExpertProfilePath $m) $out
         Get-Content $out -Raw
         Remove-Item $out -Force
     }
@@ -556,7 +560,8 @@ if ($SelfTest) {
     $regOk = Show-FlagRegistryCheck
     $keyOk = Show-KeyCheck
     $archOk = Show-ArchCheck
-    exit $(if ($regOk -and $keyOk -and $archOk) { 0 } else { 1 })
+    $profOk = Show-ProfileCheck
+    exit $(if ($regOk -and $keyOk -and $archOk -and $profOk) { 0 } else { 1 })
 }
 
 if ($KeyTest) {

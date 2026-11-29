@@ -137,7 +137,7 @@ function Screen-Logs($lay) {
 
     [void]$body.Add("")
     for ($i = $start; $i -lt $end; $i++) {
-        [void]$body.Add("  " + (C $rows[$i].Col $rows[$i].Text))
+        [void]$body.Add("  " + (Style-LogText $rows[$i].Text $rows[$i].Col))
     }
     if ($rows.Count -eq 0) { [void]$body.Add((Pad (Mute "The file is empty."))) }
 

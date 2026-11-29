@@ -127,11 +127,39 @@ function Field-Room([int]$inner) {
 # One log line as screen rows, coloured by kind. The Server tail and the Logs
 # page use the same rule, so one line never looks different in two places.
 function Get-LogLineCol([string]$line) {
+    # The server's own lines carry a tag in the ten cells after the margin, so the tag, not a
+    # sentence, says what the line is.
     if ("$line" -match '(?i)\bfatal\b|\berror\b|\bfailed\b|out of memory|cannot ') { return $script:Bad }
-    if ("$line" -match '^\s*\[WARN\]') { return $script:Warn }
-    if ("$line" -match '^\s*\[stage\]') { return $script:Accent }
-    if ("$line" -match '^\s*ready:') { return $script:Ok }
+    if ("$line" -match '^\s*err\s') { return $script:Bad }
+    if ("$line" -match '^\s*\[WARN\]|^\s*warn\s') { return $script:Warn }
+    if ("$line" -match '^\s*note\s') { return $script:Muted }
+    if ("$line" -match '^\s*\[stage\]|^\s*(load|info|ready|done)\s') { return $script:Text }
     return $script:Log
+}
+
+# A log line keeps its own colour on the words and gives every number the accent, so a value
+# never hides inside a grey sentence. The rule is the server's: a number, not a digit inside a
+# word or an address (q4_0, v1 and 127.0.0.1 stay plain).
+#
+# The tag, when the line has one, is steel: it is the one word that says what the line is, and
+# it sits at the same cell on every line, so the eye can run down the column.
+function Style-LogText([string]$text, [string]$rgb) {
+    if (-not $script:Ansi -or -not "$text") { return "$text" }
+    $lead = ""
+    if ($text.Length -gt 9 -and $text.StartsWith("  ") -and $text.Substring(2, 6) -match '^[a-z]+ *$') {
+        $lead = C $script:Accent2 $text.Substring(2, 6)
+        $text = $text.Substring(8)
+    }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append($lead)
+    $last = 0
+    foreach ($m in [regex]::Matches("$text", '(?<![\w.:/-])\d[\d,]*(?:\.\d+)?%?(?![\w.:/-])')) {
+        if ($m.Index -gt $last) { [void]$sb.Append((C $rgb $text.Substring($last, $m.Index - $last))) }
+        [void]$sb.Append((C $script:Accent $m.Value))
+        $last = $m.Index + $m.Length
+    }
+    if ($last -lt $text.Length) { [void]$sb.Append((C $rgb $text.Substring($last))) }
+    return $sb.ToString()
 }
 
 # Break one log line into rows at word boundaries. A continuation starts at the

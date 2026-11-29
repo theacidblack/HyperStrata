@@ -57,13 +57,65 @@ function Skip-GgufArray($ms, $buf, [int64]$end, [int]$type, [int64]$n) {
     if ($bytes -gt 0) { $ms.Position = $ms.Position + $bytes }
 }
 
+# The launch path reads a model's header before the load screen goes up, and the
+# header sits in the first 32 MB of a file of tens of gigabytes. On Windows the
+# first time a model file is touched after a boot, the system scans it; that scan
+# is what makes the first launch sit on the launchers page for many seconds with
+# nothing on screen, and why every launch after it is instant. The parsed header
+# is kept as a small file under the lab's data folder, keyed by the model file's
+# size and write time, so a launch opens no model file at all. The engine opens
+# the file once, on the load screen, where its progress is shown.
+function Get-GgufMetaCacheFile([string]$path) {
+    if (-not $LabHome) { return "" }
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($path.ToLowerInvariant())
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $h = $sha.ComputeHash($bytes) } finally { $sha.Dispose() }
+        $id = ([BitConverter]::ToString($h, 0, 8) -replace "-", "").ToLowerInvariant()
+        $dir = Join-Path $LabHome "meta"
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        return (Join-Path $dir ($id + ".json"))
+    } catch { return "" }
+}
+
+# A parsed header from the small file, in the same shape as the read above.
+function ConvertFrom-GgufMetaJson($m) {
+    $o = [ordered]@{ Arch = ""; Layers = 0; Width = 0; Experts = 0; Used = 0; Context = 0; Vocab = 0; Head = 0; Template = $false; Feed = 0; Nextn = 0 }
+    if (-not $m) { return $o }
+    try { $o.Arch = "$($m.Arch)" } catch { }
+    try { $o.Layers = [int]$m.Layers } catch { }
+    try { $o.Width = [int]$m.Width } catch { }
+    try { $o.Experts = [int]$m.Experts } catch { }
+    try { $o.Used = [int]$m.Used } catch { }
+    try { $o.Context = [int]$m.Context } catch { }
+    try { $o.Vocab = [int]$m.Vocab } catch { }
+    try { $o.Head = [int]$m.Head } catch { }
+    try { $o.Template = [bool]$m.Template } catch { }
+    try { $o.Feed = [int]$m.Feed } catch { }
+    try { $o.Nextn = [int]$m.Nextn } catch { }
+    return $o
+}
+
 function Read-GgufMeta([string]$path) {
     $o = [ordered]@{ Arch = ""; Layers = 0; Width = 0; Experts = 0; Used = 0; Context = 0; Vocab = 0; Head = 0; Template = $false; Feed = 0; Nextn = 0 }
     if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $o }
+    $cacheFile = ""
+    $key = ""
     try {
         $fi = Get-Item -LiteralPath $path
         $key = "$path|$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)"
         if ($script:GgufMetaCache.ContainsKey($key)) { return $script:GgufMetaCache[$key] }
+        $cacheFile = Get-GgufMetaCacheFile $path
+        if ($cacheFile -and (Test-Path -LiteralPath $cacheFile)) {
+            try {
+                $j = Get-Content -LiteralPath $cacheFile -Raw -ErrorAction Stop | ConvertFrom-Json
+                if ($j -and "$($j.Key)" -eq $key -and "$($j.Meta.Arch)") {
+                    $o = ConvertFrom-GgufMetaJson $j.Meta
+                    $script:GgufMetaCache[$key] = $o
+                    return $o
+                }
+            } catch { }
+        }
     } catch { }
     try {
         $fs = New-Object IO.FileStream($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite, 1048576)
@@ -137,7 +189,17 @@ function Read-GgufMeta([string]$path) {
                     "nextn_predict_layers" { $o.Nextn = [int]$val }
                 }
             }
-            try { $script:GgufMetaCache[$key] = $o } catch { }
+            try { if ($key) { $script:GgufMetaCache[$key] = $o } } catch { }
+            # A header this read could not fill (no arch) is not saved: the next
+            # launch must read the file again rather than trust an empty answer.
+            if ($cacheFile -and $key -and $o.Arch) {
+                try {
+                    $doc = [ordered]@{ Key = $key; Meta = $o }
+                    $tmp = $cacheFile + ".tmp"
+                    $doc | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmp -Encoding UTF8 -ErrorAction Stop
+                    Move-Item -LiteralPath $tmp -Destination $cacheFile -Force -ErrorAction Stop
+                } catch { }
+            }
             return $o
         } finally { $fs.Dispose() }
     } catch { return $o }

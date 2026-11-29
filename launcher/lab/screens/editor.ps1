@@ -15,11 +15,17 @@ $script:Fields = @(
     @{ k = "mmproj";       g = "";         label = "mmproj file" },
     @{ k = "ctx";          g = "CONTEXT";  label = "context" },
     @{ k = "threads";      g = "";         label = "threads" },
-    @{ k = "batch";        g = "";         label = "prompt batch" },
+    @{ k = "batch";        g = "";         label = "prefill batch (tokens)" },
     @{ k = "window";       g = "";         label = "window" },
     @{ k = "tail_skip";    g = "";         label = "tail skip" },
-    @{ k = "swaps";        g = "";         label = "expert swaps" },
+    @{ k = "swaps";        g = "";         label = "decode expert swaps" },
+    @{ k = "stage_read_mib"; g = "";       label = "prefill stage MiB" },
+    @{ k = "stage_mib";    g = "";         label = "decode stage MiB" },
+    @{ k = "phase_prefill"; g = "";        label = "swap: prefill free MiB" },
+    @{ k = "phase_decode"; g = "";         label = "swap: decode free MiB" },
     @{ k = "kv";           g = "";         label = "KV cache" },
+    @{ k = "kv_whole";     g = "";         label = "KV whole" },
+    @{ k = "kv_rotate";    g = "";         label = "KV rotate" },
     @{ k = "draft";        g = "MTP";      label = "draft (MTP)" },
     @{ k = "lookup";       g = "";         label = "lookup" },
     @{ k = "draft_vocab";  g = "";         label = "draft vocab" },
@@ -42,11 +48,17 @@ $script:FieldHelp = @{
     mmproj = "the picture encoder file; needed when pictures are on"
     ctx = "tokens the model can hold; h/l or -/+ steps by 4096"
     threads = "CPU threads for the expert work; h/l or -/+ steps by one"
-    batch = "prompt batch size; 1024 is the tested value"
+    batch = "prompt batch size; 1024 is the tested value on all three arches"
     window = "the most tokens that go through the model at once"
     tail_skip = "experts a window ranks past N are left out"
     swaps = "experts on their way into VRAM while an answer is written"
+    stage_read_mib = "VRAM a prompt read's expert staging buffer may grow to; 2048 default, 0 never"
+    stage_mib = "VRAM an answer's expert staging buffer holds; 128 default on an NVIDIA card"
+    phase_prefill = "free VRAM the expert cache gives up while a prompt is read; 0 keeps the cache"
+    phase_decode = "free VRAM left when the cache fills back for the answer; 0 fills it all back"
     kv = "q4_0 is the standard, q8_0 and fp16 use more VRAM"
+    kv_whole = "give the attention caches the whole context at load; off grows them as needed"
+    kv_rotate = "turn each KV head by an orthonormal Hadamard so q4_0 keeps more of it; off by default"
     draft = "on runs the block that guesses ahead; enter toggles it"
     lookup = "guess what followed a repeat of the last N tokens; 0 is off"
     draft_vocab = "the block guesses among the first N ids (0 = all)"
@@ -77,6 +89,8 @@ function Get-FieldValue($m, $key) {
         return "off"
     }
     if ($key -eq "vision") { if ($m.vision) { return "on" } else { return "off" } }
+    if ($key -eq "kv_whole") { if (Test-MtpOn $m.kv_whole) { return "on" } else { return "off" } }
+    if ($key -eq "kv_rotate") { if (Test-MtpOn $m.kv_rotate) { return "on" } else { return "off" } }
     if ($key -eq "kv") { $v = "$($m.kv)"; if (-not $v) { $v = "q4_0" }; return $v }
     $v = "$($m.$key)"
     if ([string]::IsNullOrWhiteSpace($v)) { return "-" }
@@ -89,8 +103,11 @@ function Adjust-Field($m, [string]$key, [int]$d) {
     $av = Get-FieldAvailability $m $key
     if (-not $av.Ok) { Toast $av.Why; return $false }
     # MTP is a switch, not a number: either step flips it through the flags map.
-    if ($key -eq "draft" -or $key -eq "batch_mtp") {
-        $row = Get-FlagRowForField $key
+    if ($key -eq "draft" -or $key -eq "batch_mtp" -or $key -eq "kv_whole" -or $key -eq "kv_rotate") {
+        $row = $null
+        if ($key -eq "kv_whole") { $row = Get-FlagRowByName "--kv-whole" }
+        elseif ($key -eq "kv_rotate") { $row = Get-FlagRowByName "--kv-rotate" }
+        else { $row = Get-FlagRowForField $key }
         $on = Test-MtpOn $m.$key
         if ($key -eq "draft") {
             # The field is "draft on", the flag is "--no-draft": they invert.
@@ -109,6 +126,8 @@ function Adjust-Field($m, [string]$key, [int]$d) {
         ctx = 4096; threads = 1; batch = 128; window = 1; tail_skip = 1
         swaps = 8; vram_reserve = 64; port = 1
         lookup = 1; draft_vocab = 4096
+        stage_read_mib = 128; stage_mib = 32
+        phase_prefill = 128; phase_decode = 128
     }
     $flt = @{ temp = 0.05; top_p = 0.05; top_k = 1; min_p = 0.01; presence = 0.1 }
     $isInt = $false
@@ -390,7 +409,7 @@ function Edit-CurrentField {
     $key = $f.k
     $av = Get-FieldAvailability $m $key
     if (-not $av.Ok) { Toast $av.Why; return }
-    if ($key -eq "draft" -or $key -eq "batch_mtp") { [void](Adjust-Field $m $key 1); Reload-Catalog; return }
+    if ($key -eq "draft" -or $key -eq "batch_mtp" -or $key -eq "kv_whole" -or $key -eq "kv_rotate") { [void](Adjust-Field $m $key 1); Reload-Catalog; return }
     if ($key -eq "vision") {
         $r = Set-ModelVision $m (-not $m.vision)
         if (-not $r.Ok) { Toast $r.Why; return }
@@ -735,9 +754,13 @@ function Get-PresetDetailRows($m, $p) {
         if ($m -and $null -ne $m.$name -and "$($m.$name)" -ne "") { return "$($m.$name)" }
         return "-"
     }
+    $rot = "off"
+    if ($f -and $null -ne $f.kv_rotate) { if (Test-RowOn $f.kv_rotate) { $rot = "on" } }
+    elseif ($m -and $null -ne $m.kv_rotate) { if (Test-RowOn $m.kv_rotate) { $rot = "on" } }
     return @(
         @("context", (& $val "ctx")),
         @("KV cache", $kv),
+        @("KV rotate", $rot),
         @("temperature", (& $val "temp")),
         @("top_p", (& $val "top_p")),
         @("top_k", (& $val "top_k")),

@@ -191,6 +191,55 @@ function Get-RunState($lines) {
             if (-not $phaseSet) { $st.Phase = "done"; $phaseSet = $true }
             continue
         }
+        # The designed lines: a tag, then fixed columns. One line per event, so the state
+        # comes from the newest of them.
+        if (-not $prefSet -and $l -match '^\s*read\s+([\d,]+)\s+/\s+([\d,]+)\s+[\d.]+ s\s+([\d.,]+|-)\s+tok/s') {
+            $st.Prefill = (($Matches[1] -replace ',', '') + " / " + ($Matches[2] -replace ',', ''))
+            if ("$($Matches[3])" -ne '-') { $st.PrefillRate = ("$($Matches[3])" -replace ',', '') }
+            $prefSet = $true
+            if (-not $phaseSet) { $st.Phase = "prefill"; $phaseSet = $true }
+            continue
+        }
+        if (-not $phaseSet -and $l -match '^\s*write\s+([\d,]+)\s+/\s+([\d,]+)\s+[\d.]+ s\s+([\d.,]+|-)\s+tok/s') {
+            $st.Phase = "tool"
+            $st.Tokens = "$($Matches[1])" -replace ',', ''
+            if ("$($Matches[3])" -ne '-') { $st.Rate = "$($Matches[3])" -replace ',', '' }
+            $phaseSet = $true
+            $rateSet = $true
+            continue
+        }
+        if (-not $rateSet -and $l -match '^\s*(think|answer)\s+([\d,]+)\s+/\s+([\d,]+)\s+[\d.]+ s\s+([\d.,]+|-)\s+tok/s') {
+            if ("$($Matches[4])" -ne '-') { $st.Rate = "$($Matches[4])" -replace ',', '' }
+            $st.Tokens = "$($Matches[2])" -replace ',', ''
+            $rateSet = $true
+            if (-not $phaseSet) {
+                $st.Phase = $(if ($Matches[1] -eq 'think') { "thinking" } else { "answering" })
+                $phaseSet = $true
+            }
+            continue
+        }
+        if (-not $cacheSet -and $l -match '^\s*done\s+([\d,]+)\s+[\d.]+ s\s+([\d.,]+|-)\s+tok/s(?:.*drafts\s+(\d+)%)?(?:.*cache\s+([\d.]+)%)?') {
+            if ("$($Matches[4])") { $st.Cache = "$($Matches[4])%" }
+            if ("$($Matches[3])") { $st.Drafts = "$($Matches[3])%" }
+            if (-not $rateSet) {
+                $st.Tokens = "$($Matches[1])" -replace ',', ''
+                if ("$($Matches[2])" -ne '-') { $st.Rate = "$($Matches[2])" -replace ',', '' }
+                $rateSet = $true
+            }
+            $cacheSet = $true
+            if (-not $phaseSet) { $st.Phase = "done"; $phaseSet = $true }
+            continue
+        }
+        if (-not $prefSet -and $l -match '^\s*req\s+([\d,]+)\s+([\d,]+)\s+[\d,]+ ms\s+([\d.,]+|-)\s+tok/s\s+([\d.,]+|-)\s+tok/s') {
+            $st.Prefill = "$($Matches[1]) tok"
+            if ("$($Matches[3])" -ne '-') { $st.PrefillRate = "$($Matches[3])" -replace ',', '' }
+            # The done line just above carries the reply's token count, so it sets Rate and
+            # Tokens together; this branch only fills them in when that line is missing.
+            if (-not $rateSet -and "$($Matches[4])" -ne '-') { $st.Rate = "$($Matches[4])" -replace ',', '' }
+            $prefSet = $true
+            if (-not $phaseSet) { $st.Phase = "done"; $phaseSet = $true }
+            continue
+        }
         if (-not $rateSet -and $l -match 'request prompt (\d+) cached (\d+) output (\d+) .*?prefill ([\d.]+) tok/s decode ([\d.]+) tok/s(?:, drafts accepted (\d+) of (\d+))?') {
             $st.Prefill = "$($Matches[1]) tok"
             # The prefill number of a cached request covers its new tokens only.
@@ -238,8 +287,8 @@ function Get-RunState($lines) {
             if (-not $phaseSet) { $st.Phase = "prefill"; $phaseSet = $true }
             continue
         }
-        if (-not $phaseSet -and $l -match 'ready:\s+http') { $st.Phase = "ready"; $phaseSet = $true; continue }
-        if (-not $phaseSet -and $l -match 'loading the model|reading the model') { $st.Phase = "loading"; $phaseSet = $true; continue }
+        if (-not $phaseSet -and $l -match '^\s*ready\s|ready:\s+http') { $st.Phase = "ready"; $phaseSet = $true; continue }
+        if (-not $phaseSet -and $l -match '^\s*load\s|loading the model|reading the model') { $st.Phase = "loading"; $phaseSet = $true; continue }
         if (-not $phaseSet -and $l -match '^\[hyper\] done:') { $st.Phase = "done"; $phaseSet = $true; continue }
         if (-not $phaseSet -and $l -match '(?i)fatal|error:|out of memory') { $st.Phase = "error"; $phaseSet = $true; continue }
     }

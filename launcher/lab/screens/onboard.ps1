@@ -65,6 +65,10 @@ function Screen-Onboard($lay) {
         }
         $build = "arch $($tuned.Arch), $($tuned.Jobs) jobs, tuned for this card"
         [void]$body.Add((Field "build" (C $script:Text (Trunc-End $build $room))))
+        if (Test-LabVenv) { [void]$body.Add((Field "python" (C $script:Ok "private folder ready"))) }
+        elseif (@(Get-SystemMissing).Count -eq 0) { [void]$body.Add((Field "python" (C $script:Ok "your Python has the packages"))) }
+        elseif (Test-NeedsVenvStep) { [void]$body.Add((Field "python" (C $script:Warn "the next step adds the missing packages"))) }
+        else { [void]$body.Add((Field "python" (C $script:Text "uses the Python on this PC"))) }
         if ($engineThere) { [void]$body.Add((Field "engine" (C $script:Ok "built"))) }
         else { [void]$body.Add((Field "engine" (C $script:Warn "not built yet"))) }
         $next = "Enter builds the engine for this PC"
@@ -82,6 +86,39 @@ function Screen-Onboard($lay) {
         while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
         $hint = (Get-ScreenHints "Onboard" $lay.Inner)
         return @{ Body = @($body); Hint = $hint; Title = "First start" }
+    }
+
+    # Step 1: the private Python. It comes before the engine because the server,
+    # the tokenizer tool and their packages are needed to run anything at all.
+    if ($step -eq "python") {
+        [void]$body.Add((Section "STEP 0  A PYTHON FOR THE LAB"))
+        [void]$body.Add((Pad (C $script:Text "The server needs a few Python packages. The lab uses the Python on this PC and adds only what is missing.")))
+        [void]$body.Add("")
+        $room = (Field-Room $lay.Inner)
+        [void]$body.Add((Field "folder" (C $script:Log (Trunc-Path (Get-VenvDir) $room))))
+        $miss = @(Get-SystemMissing)
+        [void]$body.Add((Field "missing" (C $script:Warn (Trunc-End (($miss -join ", ")) $room))))
+        [void]$body.Add((Field "adds" (C $script:Ok "nothing to the Python already on this PC")))
+        [void]$body.Add((Field "size" (C $script:Text "small: only the missing packages, one download")))
+        $py = Get-SystemPython
+        if ($py) { [void]$body.Add((Field "python found" (C $script:Text (Trunc-Path $py $room)))) }
+        else { [void]$body.Add((Field "python found" (C $script:Bad "none; install Python 3.10+ with Add python.exe to PATH"))) }
+        [void]$body.Add("")
+        if ($py) {
+            [void]$body.Add((Pad ((C $script:Accent "Enter installs the missing packages in that folder now."))))
+        } else {
+            [void]$body.Add((Pad ((C $script:Bad "Install Python first, then open the lab again."))))
+        }
+        [void]$body.Add((Pad ((Mute "It runs here, in this window. No console opens. Nothing restarts."))))
+        [void]$body.Add("")
+        [void]$body.Add((Pad (Mute "Esc skips it: the lab then uses your own Python, and the missing packages must be installed there.")))
+        [void]$body.Add((Pad (Mute "To undo it later, delete the folder above. No file outside it is changed.")))
+        while ($body.Count -lt $lay.Body) { [void]$body.Add("") }
+        if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
+        $hint = (Get-ScreenHints "Onboard" $lay.Inner)
+        $title = "First start"
+        if ("$($script:Onboard.Only)" -eq "True") { $title = "Setup" }
+        return @{ Body = @($body); Hint = $hint; Title = $title }
     }
 
     # Step 1: the engine and its exposed parameters.
@@ -174,6 +211,21 @@ function Handle-OnboardKey($k) {
     $kc = Get-KeyChar $k
     $kn = $k.Key.ToString()
     $step = "$($script:Onboard.Step)"
+    if ($step -eq "python") {
+        # Skipping the private Python is a choice, not leaving the first start.
+        if ($kn -eq "Escape" -or $kn -eq "Backspace") {
+            Set-PythonDeclined
+            if ("$($script:Onboard.Only)" -eq "True") { Complete-Onboard; Toast "keeping your own Python: Settings P makes the private folder later"; return }
+            $script:Onboard.Step = "engine"
+            Toast "keeping your own Python: install requirements.txt there if a package is missing"
+            return
+        }
+        if ($kn -eq "Enter" -or $kn -eq "Spacebar") {
+            Start-LabVenvTask
+            return
+        }
+        return
+    }
     if ($kn -eq "Escape" -or $kn -eq "Backspace") {
         Complete-Onboard
         if (-not (Test-Path $script:Engine)) { $script:Tab = "Build" }
@@ -185,6 +237,7 @@ function Handle-OnboardKey($k) {
     if ($step -eq "welcome") {
         if ($kn -eq "Enter" -or $kn -eq "Spacebar") {
             if (Test-Path $script:Engine) { Start-Setup; return }
+            if (Test-NeedsVenvStep) { $script:Onboard.Step = "python"; return }
             $script:Onboard.Step = "engine"
             return
         }

@@ -60,15 +60,25 @@ The engine page names any that are still missing. You type no build commands.
 1. `hyper_lab.bat` opens a short boot show. A key skips it.
 2. The welcome page says what happens next: build the engine, point at the
    model folder, start a model.
-3. The engine page shows this PC's card, CUDA arch, toolkit, generator, job
+3. The private Python step appears only when a package is missing. The lab checks
+   the Python on this PC first, once, in a fraction of a second. If `jinja2`,
+   `regex` and `Pillow` are all there, it uses that Python and asks nothing.
+   Otherwise `Enter` puts the missing packages in a folder inside the lab data,
+   next to the system one, so nothing is added to your own Python; the install
+   runs here, with no console window. `Esc` uses your own Python instead. That
+   folder also carries `cmake` and `ninja` from `requirements.txt`, so the build
+   works when those are not installed separately.
+4. The engine page shows this PC's card, CUDA arch, toolkit, generator, job
    count and picture encoder. `C`, `J`, `K`, `G` and `V` change them. `Enter`
    builds. The first build fetches about 36 MB of llama.cpp once, then compiles
    CUDA for this card only.
-4. When the build succeeds, the model folder step opens by itself. `I` inserts a
+5. When the build succeeds, the model folder step opens by itself. `I` inserts a
    folder, `M` types a path, and `C` creates one. `Enter` scans up to three levels.
-5. The scan adds a launcher for each file whose architecture this engine runs.
+6. The scan adds a launcher for each file whose architecture this engine runs.
    Any other `.gguf` file is counted as skipped and is never listed.
-6. `Enter` saves. The launcher is selected on the Launchers page; `Enter` starts it.
+7. `Enter` saves. The launcher is selected on the Launchers page; `Enter` starts it.
+   The starting screen appears at once and says what it is checking, so a slow
+   disk never leaves the launcher list looking frozen.
 
 `Esc` skips the steps. They can be redone later: the engine on Build, the
 folders on Models (`O`), the engine binary in Settings.
@@ -91,6 +101,11 @@ The tab bar carries eight pages, and Settings is pinned to the far right.
 Under the tabs, one run bar always states whether a model runs and which one,
 with its port, rate and context use. A running model is also marked `*` in the
 launcher lists and `running` in its row.
+
+On Launchers, `PROFILE` reads the selected model's expert profile: its path,
+whether the file exists, its size, its age, and whether the last run's engine
+log says it was used. A missing file is normal; the engine writes it after the
+first run. The lab never writes or deletes it.
 
 ## Keys
 

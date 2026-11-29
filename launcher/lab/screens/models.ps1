@@ -1,5 +1,20 @@
 # HyperStrata lab - Models page: the catalog of launchable files.
 
+# The GGUF file's size, read once a path.  Right-aligned in the list so a column of sizes reads straight down.
+function Get-ModelSizeText($m) {
+    if ($null -eq $script:ModelSizeCache) { $script:ModelSizeCache = @{} }
+    $p = "$($m.gguf)"
+    if (-not $p) { return "-" }
+    if ($script:ModelSizeCache.ContainsKey($p)) { return $script:ModelSizeCache[$p] }
+    $t = "-"
+    try {
+        $fi = New-Object System.IO.FileInfo $p
+        if ($fi.Exists -and $fi.Length -gt 0) { $t = ('{0:0.0} GB' -f ($fi.Length / 1GB)) }
+    } catch { }
+    $script:ModelSizeCache[$p] = $t
+    return $t
+}
+
 function Get-ModelState($m, $ready) {
     if (-not [bool]$ready["$($m.id)"]) { return @{ Text = "no file"; Col = $script:Warn } }
     $block = Get-RunBlock $m.gguf
@@ -185,11 +200,12 @@ function Screen-Models($lay) {
         [void]$body.Add(((" " * $script:Gutter) + (C $script:Text $right)))
         $archW = 10
         $stateW = 9
-        # The cursor, one two-cell gap per column and the two fixed columns are
+        $sizeW = 9
+        # The cursor, one two-cell gap per column and the three fixed columns are
         # taken first, so the title column never spills past the layout edge.
-        $nameW = [Math]::Max(10, $lay.Inner - 4 - 2 - $archW - 2 - $stateW)
+        $nameW = [Math]::Max(10, $lay.Inner - 4 - 2 - $archW - 2 - $sizeW - 2 - $stateW)
 
-        $head = "    " + (Mute (PadT "MODEL" $nameW)) + "  " + (Mute (PadT "FAMILY" $archW)) + "  " + (Mute (PadT "STATE" $stateW))
+        $head = "    " + (Mute (PadT "MODEL" $nameW)) + "  " + (Mute (PadT "FAMILY" $archW)) + "  " + (Mute (PadL "SIZE" $sizeW)) + "  " + (Mute (PadT "STATE" $stateW))
         [void]$body.Add($head)
 
         $i = $first
@@ -202,13 +218,14 @@ function Screen-Models($lay) {
             if (-not $arch) { $arch = Get-ArchDisplay "$($m.family)" }
             if (-not $arch) { $arch = "$($m.arch)" }
             $title = Trunc-End "$($m.title)" $nameW
+            $size = Get-ModelSizeText $m
             $isSel = ($i -eq $script:ModelSel)
             if ($isSel) {
                 # One filled bar is the only strong row on the page.
-                $plain = "  > " + (PadT $title $nameW) + "  " + (PadT $arch $archW) + "  " + (PadT $st.Text $stateW)
+                $plain = "  > " + (PadT $title $nameW) + "  " + (PadT $arch $archW) + "  " + (PadL $size $sizeW) + "  " + (PadT $st.Text $stateW)
                 [void]$body.Add((Row-Sel $plain $lay.Inner))
             } else {
-                $line = "    " + (C $script:Text (PadT $title $nameW)) + "  " + (C $script:Muted (PadT $arch $archW)) + "  " + (C $st.Col (PadT $st.Text $stateW))
+                $line = "    " + (C $script:Text (PadT $title $nameW)) + "  " + (C $script:Muted (PadT $arch $archW)) + "  " + (C $script:Muted (PadL $size $sizeW)) + "  " + (C $st.Col (PadT $st.Text $stateW))
                 [void]$body.Add($line)
             }
             $i++
@@ -455,4 +472,7 @@ function Remove-ModelByIndex([int]$idx) {
     Save-Catalog $script:Cat
     Reload-Catalog
     $script:ModelSel = [Math]::Max(0, $script:ModelSel - 1)
+    # DashSel is a position, not a model: removing the last row leaves it past
+    # the new count, so it clamps here too.
+    $script:DashSel = [Math]::Max(0, [Math]::Min($script:DashSel, @($script:Cat.models).Count - 1))
 }

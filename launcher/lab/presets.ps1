@@ -58,6 +58,14 @@ function Apply-Preset($m, $p) {
         else { $isDraft = ("$draft" -eq "true" -or "$draft" -eq "1" -or "$draft" -eq "on") }
         if ($isDraft) { $map["--no-draft"] = "off" } else { $map["--no-draft"] = "on" }
     }
+    $kvWhole = Get-RowField $m "kv_whole"
+    if ($null -ne $kvWhole) {
+        if (Test-RowOn $kvWhole) { $map["--kv-whole"] = "on" } else { $map["--kv-whole"] = "off" }
+    }
+    $kvRotate = Get-RowField $m "kv_rotate"
+    if ($null -ne $kvRotate) {
+        if (Test-RowOn $kvRotate) { $map["--kv-rotate"] = "on" } else { $map["--kv-rotate"] = "off" }
+    }
     Set-RowField $m "extra" (Merge-ExtraToArgs $m $map)
     [void](Apply-ModelCaps $m $map)
     Set-ModelArgs $m $map

@@ -117,7 +117,7 @@ $script:ArchTable = @(
         Name = "Inkling 2"
         PresetFamily = "inkling2"
         PresetAliases = @()
-        KvFormats = @("q4_0")
+        KvFormats = @("q4_0", "q8_0", "fp16")
         CacheBias = $false
         Mtp = $false
         Vision = $true
@@ -135,7 +135,7 @@ $script:ArchTable = @(
             @{ Pattern = '(?i)inkling'; Preset = "inkling2" }
         )
         Blurbs = @{
-            "inkling2" = ": Inkling 2 Mini, loop layout, KV q4_0 only: the engine refuses q8_0 and fp16 for this family"
+            "inkling2" = ": Inkling 2 Mini, loop layout, KV q4_0, q8_0 or fp16 (q8_0 and fp16 are opt-in)"
         }
         MatchWords = @("inkling")
         Flags = @{

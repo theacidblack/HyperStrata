@@ -198,6 +198,32 @@ function Get-ModelPack($m) {
 }
 
 
+# The profile file a run reads and the engine writes. The file need not exist:
+# a missing profile is a normal first run, and the engine creates it on its
+# first save. Returns "" only when there is no packs root at all, so a run
+# config never names a file in nowhere.
+function Get-ExpertProfilePath($m) {
+    $pack = Get-ModelPack $m
+    if (-not $pack) { return "" }
+    return (Join-Path $pack "expert-profile.txt")
+}
+
+
+# The model's pack folder, created when possible. A folder that cannot be made
+# is not a launch error: the engine writes the profile itself, and a read-only
+# tree still runs the model with no profile. Returns the path either way.
+function Initialize-ModelPack($m) {
+    $pack = Get-ModelPack $m
+    if (-not $pack) { return "" }
+    try {
+        if (-not (Test-Path -LiteralPath $pack)) {
+            New-Item -ItemType Directory -Path $pack -Force -ErrorAction Stop | Out-Null
+        }
+    } catch { }
+    return $pack
+}
+
+
 # One row per file the engine can actually run, using the arch from that file's
 # own header. Presets are templates, never rows: nothing is listed until a file
 # exists for it.
@@ -347,8 +373,8 @@ function Reload-Catalog {
             if (Initialize-ModelArgs $m) { $changed = $true }
             $map = Convert-ArgsToMap $m
         }
-        # A saved KV that the engine refuses must not fail at load. Inkling 2 is
-        # q4_0 only: the engine rejects q8_0 and fp16 for this family.
+        # A saved KV the engine refuses must not fail at load, so the arch table's
+        # list is authoritative for every family.
         $kvs = @(Get-KvFormats $m)
         $kv = ""
         if ($null -ne $map -and $map.Contains("--kv")) { $kv = "$($map["--kv"])" }

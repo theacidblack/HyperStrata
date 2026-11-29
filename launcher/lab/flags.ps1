@@ -79,7 +79,7 @@ $script:FlagRegistry = @(
 
     @{ Name = "--window"; Kind = "number"; Group = "DECODE"; Arches = @(); Default = "8"; Field = "window"; Step = 1;
        Help = "the most tokens that go through the model at once" },
-    @{ Name = "--lookup"; Kind = "number"; Group = "DECODE"; Arches = @(); Default = "2"; Step = 1;
+    @{ Name = "--lookup"; Kind = "number"; Group = "DECODE"; Arches = @(); Default = "8"; Step = 1;
        Help = "guess what followed a repeat of the last N or more tokens" },
     @{ Name = "--no-draft"; Kind = "switch"; Group = "DECODE"; Arches = @(); Default = "off";
        Help = "do not run the block that guesses ahead" },

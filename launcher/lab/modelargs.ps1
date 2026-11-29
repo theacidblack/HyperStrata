@@ -220,7 +220,7 @@ function Apply-ModelCaps($m, $map) {
             $map["--window"] = "8"; $changed = $true
         }
         if (-not $map.Contains("--lookup")) {
-            $map["--lookup"] = "2"; $changed = $true
+            $map["--lookup"] = "8"; $changed = $true
         }
     } else {
         if ("$($map["--no-draft"])" -ne "on") { $map["--no-draft"] = "on"; $changed = $true }
@@ -398,7 +398,7 @@ function New-ModelFlags([string]$arch) {
         "--vram-pool" = "off"; "--layer-split" = "auto"; "--any-node" = "off"
         "--prompt-batch" = "1024"; "--stage-mib" = ""; "--stage-ahead" = ""
         "--stage-read-mib" = ""; "--cpu-share" = ""; "--phase-swap" = ""
-        "--window" = "8"; "--lookup" = "2"; "--no-draft" = "off"
+        "--window" = "8"; "--lookup" = "8"; "--no-draft" = "off"
         "--draft-model" = ""; "--draft-vocab" = "131072"; "--no-graphs" = "off"
         "--batch" = "0"; "--slots" = ""; "--batch-mtp" = "off"; "--eos-ids" = ""
         "--prompt-cache" = "6"; "--prompt-cache-every" = "2048"

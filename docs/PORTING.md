@@ -1,0 +1,177 @@
+# Porting a new arch
+
+This page is the procedure for adding a model family to the engine. It is written so that most of
+the work is copying a row and filling fields, not designing. Read
+[ARCHITECTURE.md](ARCHITECTURE.md) first; this page assumes its rules.
+
+A new arch is a new **unit**. It gets its own files, its own row in each registry, and its own
+tests. It does not get a branch inside another arch's unit, and it does not get a special case in
+shared code. If the port needs either, stop: the design is wrong.
+
+Do one arch per change. A port is finished when the verification matrix at the end passes for
+that arch and the other arches' tests pass without edits.
+
+## 1. Before you touch a file
+
+The engine runs three arches today. Adding a fourth is an owner decision, not an agent's. Confirm:
+
+- The GGUF files exist and their `general.architecture` string is known:
+  `python -c "import sys; sys.path.insert(0, 'tools'); from gguf_reader import GGUFFile; print(GGUFFile(r'FILE.gguf').metadata.get('general.architecture'))"`.
+- The arch has a real workload on the target hardware: 8 GB VRAM and 32 GB RAM. If it cannot run
+  at 131072 context on that machine, it is not a supported arch.
+- The name is settled. The GGUF arch string is the canonical name everywhere; a family name is a
+  second string only when one family owns several GGUF arch strings.
+
+## 2. The engine unit
+
+Create the unit under `src/hyper/`:
+
+| file | holds |
+| --- | --- |
+| `<name>.hpp` | the class, its geometry, its load/read/decode interface |
+| `<name>.cpp` | the loader, the layer map, the read and decode path, this arch's tuning |
+| `<name>.cu` and `<name>_kernels.hpp` | only if this arch needs kernels no other arch uses |
+| `<name>.cuh` | only for kernels that live beside the unit |
+
+The class derives from the engine's unit interface and implements what the host calls: load,
+read (prefill), decode (one token), KV format rules and drafter policy. Copy the closest existing
+unit (`qwen35.cpp` for a Qwen-family MoE, `flint.cpp` for a plain MoE, `inkling2.cpp` for a
+repeated core) and delete what does not apply. Do not leave unused fields.
+
+Rules that are checked, not advice:
+
+- The unit includes no other unit's header.
+- The unit names no other arch in a branch.
+- Shared code learns this arch only through the registries in step 3.
+
+Add the sources to the `hyper` target in `CMakeLists.txt`:
+
+```cmake
+add_executable(hyper src/hyper/main.cpp src/hyper/engine.cpp src/hyper/qwen35.cpp
+                      src/hyper/flint.cpp src/hyper/inkling2.cpp src/hyper/inkling2.cu
+                      src/hyper/<name>.cpp src/hyper/<name>.cu
+                      ...)
+```
+
+## 3. The registries
+
+There is one registry per layer. A new arch adds exactly one row to each, and no other file in
+that layer learns the arch's name.
+
+### Engine, C++: `src/hyper/engine.cpp`
+
+1. Add the family to `enum class Family`.
+2. Add a row to `kFamilies[]`, in the same order as the enum. The fields, in order:
+
+   | field | meaning |
+   | --- | --- |
+   | `arch` | canonical name: what the checks and the log call the family |
+   | `display` | the name `--help` prints |
+   | `kv_q4_0`, `kv_q8_0`, `kv_fp16` | the KV formats this family can read; q4_0 is the default |
+   | `cache_bias` | whether `--cache-bias` applies (the router is a softmax of the picks) |
+   | `reserve_mib` | least VRAM kept free beside the expert cache; 0: the default decides |
+   | `swap_prefill_mib` | `--phase-swap` P when the caller names none; 0: no swap |
+   | `swap_decode_mib` | `--phase-swap` D when the caller names none; 0: no fill-back |
+
+3. Add a row to `kArchNames[]` for every GGUF arch string that maps to the family.
+4. Add the case to the `make()` switch that builds the unit. The switch is exhaustive, so the
+   compiler stops you if a family has no unit.
+
+Nothing else in `engine.cpp` changes. `find_arch`, `family_desc` and the option checks read the
+tables.
+
+### Server, Python: `serve/archs.py`
+
+Add the family to `FAMILIES`, then a row or entry in each of:
+
+- `ALIASES` (GGUF arch string to family; a family that is itself a GGUF arch string also needs it),
+- `VISION` (the projector, its file name, or `None` and the reason it reads text only),
+- `NO_VISION_ARCHS` (a GGUF arch inside the family with no picture path),
+- `CALL_FORMATS` (the tool-call syntax `serve/frontend.py` parses),
+- `NATIVE_TEMPLATE` (`True` when the family has no Qwen-style fallback template),
+- `FAMILY_MODEL_NAMES` (the API's model name when the config names none),
+- `MODEL_CARD_SAMPLING` (`{}` until the model card's values are recorded).
+
+Then add the family's name to any server test that lists the known families
+(`serve/test_archs.py`, `serve/test_family_name.py`).
+
+### Lab, PowerShell: `launcher/lab/archs.ps1`
+
+Add one row to `$script:ArchTable`. Copy the closest row and set every field; the loader reads
+them, so a missing field is a start-time failure, not a default:
+
+`Family`, `Archs`, `ScanNames`, `Name`, `PresetFamily`, `PresetAliases`, `KvFormats`,
+`CacheBias`, `Mtp`, `Vision`, `NoVision`, `GdnMma`, `RamExperts`, `TailSkip`, `Window`, `Lookup`,
+`AttnRequant`, `LoopBf16`, `Refused`, `RefusedNote`, `Guess`, `Blurbs`, `MatchWords`, `Flags`,
+`LoopFrom`, `LoopTo`, `LoopRuns`.
+
+`KvFormats` may be a subset of `$script:ArchKvAccepted`, never more; it must match the engine row.
+
+### Presets: `launcher/presets.json`
+
+Add one preset per family, with the fields the other rows carry. The context is 131072. The KV
+is `q4_0`.
+
+## 4. Reader and geometry
+
+The GGUF reader is shared and reads by name (`<arch>.block_count`, `<arch>.attention.head_count`,
+...). A new arch whose metadata names do not follow its conventions needs its own accessors in
+its unit, not a change to the reader.
+
+Add the refusal for a file this engine does not run (a 24-layer loop file, a variant with a
+different core) to the lab row's `Refused` list and to `serve/archs.py` when the server must
+refuse it too.
+
+## 5. Tests
+
+Each unit owns its tests. Add:
+
+- a kernel parity test per new kernel (`tests/` or `src/kernels`), registered with `add_test` in
+  `CMakeLists.txt`, named `poly_<name>_*`;
+- a server test that resolves the arch, its tool format, its template rule and its pictures;
+- a lab check in `-SelfTest` for the new row (the table checks run already; a row with a bad field
+  fails them).
+
+Then run the shared gates. None of them may be edited to pass:
+
+```powershell
+ctest --test-dir build-hyper -C Release
+python -m pytest serve -q
+powershell -File launcher/hyper_lab.ps1 -SelfTest
+powershell -File launcher/hyper_lab.ps1 -FrameTest
+python tools/check_boundary.py
+```
+
+`check_boundary.py` must report no new isolation finding for the new arch: its name may appear
+only in its unit, in the three registries, in its tests, and in its docs page.
+
+## 6. Docs
+
+Add the model page under `docs/models/`, a row in `docs/MODELS.md`, and a line in the
+per-arch table in `ARCHITECTURE.md`. Leave an unmeasured number as PENDING.
+
+## 7. Verification matrix
+
+A port is done when every row passes. A row that was not run stays PENDING, not "works".
+
+| check | how | pass means |
+| --- | --- | --- |
+| clean configure | `cmake -S . -B build-<name> -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=<arch>` | configure and build with no warning from the new unit |
+| engine tests | `ctest --test-dir build-<name> -C Release` | all pass, including the new `poly_<name>_*` |
+| load | `hyper --model FILE --serve` on the target card | `READY <context> stop` at 131072 |
+| text | one chat request through `serve/server.py` | answer arrives, engine log shows read and decode |
+| tools | one tool-call request | the family's call format parses |
+| pictures | a request with an image, when the family has a projector | answer arrives, or the 400 names the reason |
+| KV | default q4_0 | loads and answers; q8_0 and fp16 only when the engine row allows them |
+| other arches | the same prompts on the other three | unchanged output and speed |
+| speed | same-binary A/B on the archived prompt | a number, or PENDING; never a number from another arch |
+| lab | `-SelfTest`, `-FrameTest` | the new row appears, the model scans, the build plan is right |
+
+## 8. What not to do
+
+- Do not add a fifth `if (arch == "...")` to shared code. Add the row.
+- Do not make the new arch reuse another unit's decode path "for now". That is the generic path
+  the rules forbid.
+- Do not lower the context to fit. 131072 stays.
+- Do not claim a speed from another card or another build. Unmeasured is PENDING.
+- Do not edit another arch's tests to make the new one pass.

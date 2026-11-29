@@ -11,7 +11,7 @@ One page, from a bare PC to a stopped model. The full detail is in [../README.md
 | NVIDIA driver | [nvidia.com](https://www.nvidia.com/Download/index.aspx); check with `nvidia-smi` |
 | [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) | tick "Desktop development with C++" |
 | [CMake](https://cmake.org/download/) 3.24 or newer | tick "Add CMake to the system PATH" |
-| [Python](https://www.python.org/downloads/windows/) 3.10 or newer | tick "Add python.exe to PATH" |
+| [Python](https://www.python.org/downloads/windows/) 3.11 or newer | tick "Add python.exe to PATH" |
 | [Git](https://git-scm.com/download/win) | default options |
 | [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) | by card, see below |
 

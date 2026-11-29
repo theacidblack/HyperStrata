@@ -2045,8 +2045,13 @@ float Engine::global_scale(const TensorInfo& t) const {
         return 1.0f;
     const TensorInfo* s = home(t).find(t.name.substr(0, t.name.size() - w.size()) + ".scale");
     if (!s || s->type != kTypeF32 || s->elements() != 1) return 1.0f;
+    // The one tensor read that is not a row: bounds-check it first, so a truncated file fails with the reader's
+    // "does not fit its file" instead of reading past the mapping.
+    const Shards& sh = home(*s);
+    const size_t bytes = sh.payload(*s);
+    if (bytes < sizeof(float)) return 1.0f;
     float v;
-    std::memcpy(&v, home(*s).data(*s), sizeof v);
+    std::memcpy(&v, sh.data(*s), sizeof v);
     return v;
 }
 

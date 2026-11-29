@@ -114,7 +114,7 @@ the message.
 | `args` | the engine flags, one string per item |
 | `sampling` | default sampling for every request |
 | `reasoning_budget_tokens` | most tokens the model may think |
-| `preserve_thinking` | keep earlier thinking in the prompt |
+| `preserve_thinking` | keep earlier thinking in the prompt; Qwen3.6 only, and the lab shows the switch on that family's launchers |
 
 ### Pictures
 

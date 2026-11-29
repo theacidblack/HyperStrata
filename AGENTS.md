@@ -31,7 +31,8 @@ that arch rather than to a feature you saw once.
 - Keep the context at 131072 unless the user asks for another value. The lab offers presets up to
   262144, but 131072 is the working context.
 - Use the GGUF files in [docs/MODELS.md](docs/MODELS.md). Do not add IQ-only files.
-- Do not enable `STRATA_PORTABLE`. The build must be native to this PC.
+- Never build for another PC. The build is native to this PC, and `STRATA_PORTABLE` is forced off
+  in CMake; passing it has no effect.
 - Do not add a Metal, SYCL or HIP backend. This tree is CUDA only.
 - Do not write local paths, model files, logs or build output into the repository.
 - Ask before you start a server on a port that another program uses.
@@ -89,7 +90,9 @@ python --version
 Stop and tell the user when one of these is true:
 
 - There is no NVIDIA card.
-- The compute capability is below 6.1. CMake refuses a lower value.
+- The compute capability is below 6.1, or below 7.5 without `-DSTRATA_EXPERIMENTAL_SM60=ON`.
+  CMake refuses those values. A 6.1 (Pascal) card is an experimental build and needs a CUDA 12.x
+  toolkit; CUDA 13 has no code for it.
 - `nvcc` is missing. Install the CUDA toolkit first. RTX 50 cards need CUDA 13.0 or newer.
   GTX 10 cards need CUDA 12.x, because CUDA 13 has no code for them.
 - The x64 Native Tools prompt for VS 2022 is missing. Install Visual Studio 2022 Build Tools with
@@ -136,7 +139,6 @@ cmake -S . -B build-hyper -G "Visual Studio 17 2022" -A x64 ^
   -DCMAKE_BUILD_TYPE=Release ^
   -DSTRATA_ENABLE_CUDA=ON ^
   -DGGML_NATIVE=ON ^
-  -DSTRATA_PORTABLE=OFF ^
   -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build build-hyper --config Release --target hyper --parallel 6
 if not exist build mkdir build
@@ -265,8 +267,10 @@ Do not promise a speed. Do not quote a number you did not see in the log.
 
 ## If you change this repository
 
-- Build with `-DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON -DSTRATA_PORTABLE=OFF`.
-- Engine tests: `ctest --test-dir build-hyper -C Release`.
+- Build with `-DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON`.
+- Engine tests: this source tree ships without `tests/` and `bench/micro`, so `ctest` registers
+  nothing here. Check an engine change by loading one model of each family, and by running
+  `hyper --help` against the lab's flag registry.
 - Server tests: `python -m pytest serve -q`.
 - Lab checks: `powershell -File launcher\hyper_lab.ps1 -SelfTest` and `-FrameTest`.
 - Keep the source files pure ASCII with CRLF line endings.

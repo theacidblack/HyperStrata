@@ -51,7 +51,7 @@ Install these once, then close and reopen the window:
 - Visual Studio 2022 Build Tools with the "Desktop development with C++" workload.
 - Ninja, only for a card below compute 7.5: the 12.x build uses the Ninja
   generator, and the lab calls vcvars64.bat first.
-- Python 3.10 or newer, with "Add python.exe to PATH".
+- Python 3.11 or newer, with "Add python.exe to PATH".
 
 The engine page names any that are still missing. You type no build commands.
 
@@ -126,7 +126,9 @@ folder, `P` picks a file, `T` applies a preset, `K` lowers the context,
 `V` turns pictures on or off for the selected launcher, `Delete` removes.
 One launcher covers one model. The editor: `-` / `+` step a value, `Enter`
 edits it, `P` picks a file, `T` presets, `V` pictures, `R` runs, `C` copies,
-`Delete` removes.
+`Delete` removes. A field that only one family has is drawn only for that
+family: `preserve thinking` (keep an earlier turn's thinking in the prompt) is
+a Qwen3.6 launcher row and appears on no Flint or Inkling 2 launcher.
 
 Build: `B` incremental, `O` tuned, `N` new engine, `X` clean, `V` pictures,
 `1`..`6` a CUDA preset, `C` / `J` / `F` arch, jobs and folder, `K` toolkit,
@@ -204,7 +206,7 @@ generator and the installed CUDA 13.x:
 ```
 cmake -S <root> -B <root>\build-hyper -G "Visual Studio 17 2022" -A x64 ^
   -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON ^
-  -DSTRATA_PORTABLE=OFF -DCMAKE_CUDA_ARCHITECTURES=<arch>
+  -DCMAKE_CUDA_ARCHITECTURES=<arch>
 cmake --build <root>\build-hyper --config Release --target hyper --parallel <jobs>
 ```
 
@@ -226,7 +228,7 @@ exit /b 1
 )
 cmake -S <root> -B <root>\build-hyper-ninja-12.4 -G Ninja ^
   -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON ^
-  -DSTRATA_PORTABLE=OFF -DCMAKE_CUDA_ARCHITECTURES=61 ^
+  -DCMAKE_CUDA_ARCHITECTURES=61 ^
   -DSTRATA_EXPERIMENTAL_SM60=ON ^
   -DCMAKE_CUDA_COMPILER="<cuda 12.4>\bin\nvcc.exe" ^
   "-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler"

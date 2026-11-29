@@ -17,10 +17,11 @@ if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
   add_link_options(/DEBUG /OPT:REF /OPT:ICF)
 endif()
 
-# The prebuilt release (setup.py downloads it, so users need no compiler): ggml's CPU backend for any AVX2 CPU
-# instead of this machine's (Strata's own AVX-512 kernels are per-file and chosen at run time either way), and
-# the MSVC runtime linked in, so no Visual C++ redistributable is needed.
-option(STRATA_PORTABLE "build for other PCs: AVX2 baseline, static MSVC runtime" OFF)
+# Every build is native to the PC that runs it: the CPU code takes this machine's instruction set and the engine
+# carries code only for the CUDA architectures it was configured with.  A portable build is never shipped, so this
+# switch is forced OFF: an old script may still pass -DSTRATA_PORTABLE=ON, and it has no effect.
+set(STRATA_PORTABLE OFF CACHE BOOL "always OFF: every build is native to this PC" FORCE)
+mark_as_advanced(STRATA_PORTABLE)
 # EXPERIMENTAL, opt-in: an engine for CPUs without AVX2 (#394, #595, #623), compiled on that PC.  ggml-cpu, which then
 # computes every CPU expert row, is built for this floor instead of AVX2 or the build host: "avx" (Sandy/Ivy Bridge:
 # AVX, no FMA/F16C/AVX2) or "none" (SSE4.2 + POPCNT: Nehalem/Westmere).  Strata's own AVX2/AVX-512 kernels stay in the
@@ -29,12 +30,6 @@ set(STRATA_ISA_FLOOR "" CACHE STRING "experimental older-CPU build: empty (defau
 set_property(CACHE STRATA_ISA_FLOOR PROPERTY STRINGS "" avx none)
 if(NOT STRATA_ISA_FLOOR STREQUAL "" AND NOT STRATA_ISA_FLOOR STREQUAL "avx" AND NOT STRATA_ISA_FLOOR STREQUAL "none")
   message(FATAL_ERROR "STRATA_ISA_FLOOR must be empty, avx or none (got '${STRATA_ISA_FLOOR}')")
-endif()
-if(STRATA_ISA_FLOOR AND STRATA_PORTABLE)
-  message(FATAL_ERROR "STRATA_ISA_FLOOR (an older-CPU build) and STRATA_PORTABLE (the AVX2 release build) exclude each other")
-endif()
-if(STRATA_PORTABLE AND MSVC)
-  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -45,6 +40,14 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(STRATA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
+# HIP is not a lane in this tree.  The name stays a declared option so an old script that passes
+# -DSTRATA_ENABLE_HIP=ON stops at configure with one sentence, instead of failing later on a target that is not here.
+option(STRATA_ENABLE_HIP "AMD ROCm/HIP backend (not supported: this tree is CUDA only)" OFF)
+if(STRATA_ENABLE_HIP)
+  message(FATAL_ERROR
+    "This tree supports CUDA only.  STRATA_ENABLE_HIP is not wired here: no HIP language and no HIP target exist.  "
+    "Configure with -DSTRATA_ENABLE_CUDA=ON for an NVIDIA card, or leave both OFF for the CPU-only targets.")
+endif()
 option(STRATA_PREFILL_MMQ "Build the optional GGML MMQ prefill path" OFF)
 # MMQ prompt kernels for Q4_K / Q5_K / Q5_1 / Q6_K (Unsloth's UD-Q4/Q5/Q6_K_XL experts).
 option(STRATA_MMQ_KQUANTS "Build the MMQ prompt kernels for Q4_K / Q5_K / Q5_1 / Q6_K: the experts of Unsloth's K-quant files, and on HIP the dense GGUF projections (STRATA_DENSE_MMQ)" ON)
@@ -1167,12 +1170,7 @@ if(STRATA_NATIVE_EXPERTS)
   set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
   set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-  if(STRATA_PORTABLE)
-    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
-    foreach(_f GGML_AVX GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)
-      set(${_f} ON CACHE BOOL "" FORCE)
-    endforeach()
-  elseif(STRATA_ISA_FLOOR)
+  if(STRATA_ISA_FLOOR)
     # the experimental older-CPU build (STRATA_ISA_FLOOR above): one ggml-cpu for the floor, ggml's "sandybridge"
     # feature set (SSE4.2 + AVX) or SSE4.2 alone - not the build host's, which may be newer than the PC it runs on.
     # From the Strata_Dirigo fork (rwkeyes).  ggml's defaults turn the rest on when GGML_NATIVE is off: all off here.
@@ -1625,6 +1623,42 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                            ${_strata_poly_driver}
                                            Threads::Threads)
+  # cudart is static, but cuBLAS is a pair of DLLs loaded at startup.  Copy them beside hyper.exe, so the engine
+  # starts without the toolkit's bin on PATH; a machine with only the driver would otherwise fail before the first
+  # token with a missing-DLL dialog.  CUDA 13 puts them in bin\x64, older toolkits in bin, so both are searched.
+  # The install rule carries the same files.
+  if(WIN32 AND STRATA_ENABLE_CUDA)
+    set(_strata_cuda_dirs "")
+    if(CUDAToolkit_BIN_DIR)
+      list(APPEND _strata_cuda_dirs "${CUDAToolkit_BIN_DIR}" "${CUDAToolkit_BIN_DIR}/x64")
+    endif()
+    if(CMAKE_CUDA_COMPILER)
+      get_filename_component(_strata_nvcc_bin "${CMAKE_CUDA_COMPILER}" DIRECTORY)
+      list(APPEND _strata_cuda_dirs "${_strata_nvcc_bin}" "${_strata_nvcc_bin}/x64")
+    endif()
+    list(REMOVE_DUPLICATES _strata_cuda_dirs)
+    set(_strata_cublas_dlls "")
+    foreach(_dir IN LISTS _strata_cuda_dirs)
+      file(GLOB _found "${_dir}/cublas64_*.dll" "${_dir}/cublasLt64_*.dll")
+      if(_found)
+        list(APPEND _strata_cublas_dlls ${_found})
+      endif()
+    endforeach()
+    list(REMOVE_DUPLICATES _strata_cublas_dlls)
+    if(_strata_cublas_dlls)
+      foreach(_dll IN LISTS _strata_cublas_dlls)
+        add_custom_command(TARGET hyper POST_BUILD
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dll}" "$<TARGET_FILE_DIR:hyper>"
+          VERBATIM)
+        install(FILES "${_dll}" DESTINATION .)
+      endforeach()
+      message(STATUS "Strata: copying cuBLAS next to hyper.exe: ${_strata_cublas_dlls}")
+    else()
+      message(WARNING "Strata: no cublas64_*.dll under the CUDA toolkit's bin or bin/x64; hyper.exe will need "
+                      "the toolkit's bin on PATH at run time")
+    endif()
+    install(TARGETS hyper RUNTIME DESTINATION .)
+  endif()
   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
   add_executable(poly_expert_parity src/hyper/expert_parity.cpp src/hyper/cpu_experts.cpp src/hyper/kernels.cu)
   target_include_directories(poly_expert_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include

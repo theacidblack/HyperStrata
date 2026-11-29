@@ -1145,7 +1145,7 @@ function Start-CmakeTask([string]$source, [string]$title) {
         $vg = Get-CmakeGenerator $vdir
         $vconf = @("cmake", "-S", (Join-Path $Root "tools\vision"), "-B", $vdir, "-G", $vg.Generator)
         if ($vg.Generator -like "Visual Studio*") { $vconf += @("-A", $vg.Platform) }
-        $vconf += @("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_PORTABLE=OFF")
+        $vconf += @("-DCMAKE_BUILD_TYPE=Release")
         $ldir = Get-VisionSource
         if ($ldir) { $vconf += "-DLLAMA_DIR=$ldir" }
         # The pinned llama.cpp has no "inkling2v" projector. Put it in before the
@@ -1209,6 +1209,7 @@ function Start-CmakeTask([string]$source, [string]$title) {
                     $dd = Split-Path -Parent $dest
                     if ($dd) { New-Item -ItemType Directory -Path $dd -Force | Out-Null }
                     Copy-Item $src $dest -Force
+                    Copy-EngineSideDlls (Split-Path -Parent $src) $dd
                     try { [void](Add-EngineRow $dest "chosen-cards" @("$($entry.Arch)") "") } catch { }
                     $made += $dest
                     $an = Get-CardArchName "$($entry.Arch)"
@@ -1230,6 +1231,7 @@ function Start-CmakeTask([string]$source, [string]$title) {
                 # failed build.
                 [void](Backup-InstalledEngine $EngineOut $buildLog)
                 Copy-Item $src $EngineOut -Force
+                Copy-EngineSideDlls (Split-Path -Parent $src) (Split-Path -Parent $EngineOut)
                 Set-EngineInstalled $EngineOut
                 try { [void](Add-EngineRow $EngineOut "this-pc" @($plan.ArchList) "") } catch { }
             }

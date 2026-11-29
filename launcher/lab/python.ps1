@@ -163,7 +163,7 @@ function Start-LabVenvTask {
     if ($script:Task -and -not $script:Task.Done) { Toast "a task is already running"; return }
     $sys = Get-SystemPython
     if (-not $sys) {
-        Toast "Python 3.10+ is not on PATH; install it with Add python.exe to PATH, then Enter again"
+        Toast "Python 3.11+ is not on PATH; install it with Add python.exe to PATH, then Enter again"
         return
     }
     $req = Join-Path $Root "requirements.txt"
@@ -194,7 +194,7 @@ function Start-LabVenvTask {
         "exit /b 0",
         ":nopython",
         "echo [ERROR] Python could not make the private environment.",
-        "echo [ERROR] Press Esc to use your own Python, or install Python 3.10+ and try again.",
+        "echo [ERROR] Press Esc to use your own Python, or install Python 3.11+ and try again.",
         "exit /b 1",
         ":nopip",
         "echo [ERROR] The packages did not install. Check the network, then press Enter to try again.",

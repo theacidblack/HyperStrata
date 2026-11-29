@@ -15,7 +15,7 @@ The lab runs these commands for you. Use this page when you build without the la
 | CUDA toolkit | 12.x or 13.x, by card; 13.0 or newer for RTX 50; 12.x for GTX 10 |
 | C++ compiler | Visual Studio 2022 Build Tools with the C++ workload, or GCC/Clang |
 | CMake | 3.24 or newer |
-| Python | 3.10 or newer, for the server and the tokenizer tool |
+| Python | 3.11 or newer, for the server and the tokenizer tool |
 | disk | about 10 GB free for the build |
 | network | one download during the first configure step |
 
@@ -76,7 +76,6 @@ For a GTX 10 (Pascal) card:
          -DCMAKE_BUILD_TYPE=Release ^
          -DSTRATA_ENABLE_CUDA=ON ^
          -DGGML_NATIVE=ON ^
-         -DSTRATA_PORTABLE=OFF ^
          -DCMAKE_CUDA_ARCHITECTURES=86
    ```
 4. Build the engine:
@@ -84,7 +83,9 @@ For a GTX 10 (Pascal) card:
    cmake --build build-hyper --config Release --target hyper --parallel 6
    ```
 5. The program is `build-hyper\Release\hyper.exe`. Copy it to `build\hyper.exe`; the lab and the
-   server use that path.
+   server use that path. The build also copies `cublas64_*.dll` and `cublasLt64_*.dll` from the
+   toolkit beside it, because cuBLAS is loaded at startup. Keep those files next to `hyper.exe`
+   when you move it; a machine with only the NVIDIA driver and no CUDA toolkit then still runs it.
 
 ## 5. Build on Linux
 
@@ -93,20 +94,21 @@ For a GTX 10 (Pascal) card:
    cmake -S . -B build-hyper -DCMAKE_BUILD_TYPE=Release \
          -DSTRATA_ENABLE_CUDA=ON \
          -DGGML_NATIVE=ON \
-         -DSTRATA_PORTABLE=OFF \
          -DCMAKE_CUDA_ARCHITECTURES=86
    ```
 2. Build the engine:
    ```sh
    cmake --build build-hyper --target hyper --parallel "$(nproc)"
    ```
-3. The program is `build-hyper/hyper`. Copy it to `build/hyper`.
+3. The program is `build-hyper/hyper`. Copy it to `build/hyper`. cuBLAS stays a shared library on
+   Linux, so the run needs the toolkit's `lib64` on `LD_LIBRARY_PATH`, or `libcublas.so.*` and
+   `libcublasLt.so.*` copied beside the program.
 
 ## 6. Keep the build native
 
-`STRATA_PORTABLE=ON` is not used by this fork. A build is native to the PC: it uses the CPU
-instructions this PC has and the CUDA architecture you name. Other cards are covered by the
-architecture list, never by a portable build.
+A build is native to the PC: it uses the CPU instructions this PC has and the CUDA architecture
+you name. Other cards are covered by the architecture list, never by a portable build. The
+portable switch is forced off in `CMakeLists.txt`; passing `-DSTRATA_PORTABLE=ON` has no effect.
 
 `GGML_NATIVE=ON` lets the compiler use the CPU's own instruction set. It is the setting the lab
 uses.

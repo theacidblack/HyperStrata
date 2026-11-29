@@ -36,6 +36,9 @@ $script:Fields = @(
     @{ k = "top_k";        g = "";         label = "top_k" },
     @{ k = "min_p";        g = "";         label = "min_p" },
     @{ k = "presence";     g = "";         label = "presence" },
+    # The chat template's own switch, not an engine flag. Only a family whose
+    # template has it draws the row; the arch table says which one.
+    @{ k = "preserve_thinking"; g = "";   label = "preserve thinking"; cap = "PreserveThinking" },
     @{ k = "ram_experts";  g = "";         label = "RAM experts (-1 = all)" },
     @{ k = "vram_reserve"; g = "";         label = "VRAM reserve MiB" },
     @{ k = "port";         g = "";         label = "port" }
@@ -69,6 +72,7 @@ $script:FieldHelp = @{
     top_k = "top-k cut"
     min_p = "minimum probability"
     presence = "presence penalty"
+    preserve_thinking = "keep an earlier turn's thinking in the prompt; Qwen3.6's template has this switch"
     ram_experts = "expert memory to keep in RAM; -1 keeps all"
     vram_reserve = "VRAM left free for the desktop, in MiB"
     port = "the server port; 8080 is the one the lab watches"
@@ -89,6 +93,7 @@ function Get-FieldValue($m, $key) {
         return "off"
     }
     if ($key -eq "vision") { if ($m.vision) { return "on" } else { return "off" } }
+    if ($key -eq "preserve_thinking") { if (Test-RowOn (Get-RowField $m "preserve_thinking")) { return "on" } else { return "off" } }
     if ($key -eq "kv_whole") { if (Test-MtpOn $m.kv_whole) { return "on" } else { return "off" } }
     if ($key -eq "kv_rotate") { if (Test-MtpOn $m.kv_rotate) { return "on" } else { return "off" } }
     if ($key -eq "kv") { $v = "$($m.kv)"; if (-not $v) { $v = "q4_0" }; return $v }
@@ -103,7 +108,7 @@ function Adjust-Field($m, [string]$key, [int]$d) {
     $av = Get-FieldAvailability $m $key
     if (-not $av.Ok) { Toast $av.Why; return $false }
     # MTP is a switch, not a number: either step flips it through the flags map.
-    if ($key -eq "draft" -or $key -eq "batch_mtp" -or $key -eq "kv_whole" -or $key -eq "kv_rotate") {
+    if ($key -eq "draft" -or $key -eq "batch_mtp" -or $key -eq "kv_whole" -or $key -eq "kv_rotate" -or $key -eq "preserve_thinking") {
         $row = $null
         if ($key -eq "kv_whole") { $row = Get-FlagRowByName "--kv-whole" }
         elseif ($key -eq "kv_rotate") { $row = Get-FlagRowByName "--kv-rotate" }
@@ -118,7 +123,7 @@ function Adjust-Field($m, [string]$key, [int]$d) {
             if ($on) { $next = "off" }
         }
         if ($row) { Set-FlagRowValue $m $row $next }
-        else { $m.$key = -not $on }
+        else { Set-RowField $m $key (-not $on) }
         Save-Catalog $script:Cat
         return $true
     }
@@ -164,12 +169,56 @@ function Adjust-Field($m, [string]$key, [int]$d) {
     return $true
 }
 
+# A field that belongs to one family only is drawn for that family alone: the
+# field names the arch-table capability, and the table says which row has it.
+# A field with no capability is drawn for every model.
+function Test-EditorFieldShown($m, $f) {
+    if (-not $f) { return $false }
+    if (-not $f.cap) { return $true }
+    $row = Get-ArchRow (Get-FlagArch $m)
+    if (-not $row) { return $false }
+    return [bool]$row["$($f.cap)"]
+}
+
+# The indexes into $script:Fields that the current model draws, in order.
+function Get-EditorFieldIndexes($m) {
+    $out = @()
+    for ($i = 0; $i -lt $script:Fields.Count; $i++) {
+        if (Test-EditorFieldShown $m $script:Fields[$i]) { $out += $i }
+    }
+    return @($out)
+}
+
+# Keep the cursor on a row this model draws. A family change can hide the row
+# it was on, and no key should land on a row that is not drawn.
+function Sync-EditorFieldIndex($m) {
+    $idx = @(Get-EditorFieldIndexes $m)
+    if ($idx.Count -eq 0) { $script:Field = 0; return }
+    if ($idx -contains [int]$script:Field) { return }
+    $best = $idx[0]
+    foreach ($i in $idx) { if ($i -lt [int]$script:Field) { $best = $i } }
+    $script:Field = $best
+}
+
+# Step to the next or previous drawn field, skipping any the family hides.
+function Step-EditorField($m, [int]$d) {
+    $idx = @(Get-EditorFieldIndexes $m)
+    if ($idx.Count -eq 0) { return }
+    $at = [Array]::IndexOf($idx, [int]$script:Field)
+    if ($at -lt 0) { Sync-EditorFieldIndex $m; return }
+    $at += $d
+    if ($at -lt 0) { $at = 0 }
+    if ($at -gt ($idx.Count - 1)) { $at = $idx.Count - 1 }
+    $script:Field = $idx[$at]
+}
+
 # The field rows of the left pane: one header before each group, then its
 # fields. The selection is an index into $script:Fields.
-function Get-EditorFieldRows {
+function Get-EditorFieldRows($m) {
     $rows = @()
     $fi = 0
     foreach ($f in $script:Fields) {
+        if (-not (Test-EditorFieldShown $m $f)) { $fi++; continue }
         if ($f.g) { $rows += @{ T = "g"; Text = $f.g } }
         $rows += @{ T = "f"; I = $fi; F = $f }
         $fi++
@@ -251,9 +300,10 @@ function Screen-Editor($lay) {
     $m = $all[$script:EditIndex]
     if ($script:Field -lt 0) { $script:Field = 0 }
     if ($script:Field -ge $script:Fields.Count) { $script:Field = $script:Fields.Count - 1 }
+    Sync-EditorFieldIndex $m
     if (-not $script:EdFocus) { $script:EdFocus = "fields" }
 
-    $fRows = @(Get-EditorFieldRows)
+    $fRows = @(Get-EditorFieldRows $m)
     $rRows = @(Get-FlagRows $m)
     $pick = @(Get-FlagPickRows $m)
     if ($script:FlagSel -lt 0) { $script:FlagSel = 0 }
@@ -409,7 +459,7 @@ function Edit-CurrentField {
     $key = $f.k
     $av = Get-FieldAvailability $m $key
     if (-not $av.Ok) { Toast $av.Why; return }
-    if ($key -eq "draft" -or $key -eq "batch_mtp" -or $key -eq "kv_whole" -or $key -eq "kv_rotate") { [void](Adjust-Field $m $key 1); Reload-Catalog; return }
+    if ($key -eq "draft" -or $key -eq "batch_mtp" -or $key -eq "kv_whole" -or $key -eq "kv_rotate" -or $key -eq "preserve_thinking") { [void](Adjust-Field $m $key 1); Reload-Catalog; return }
     if ($key -eq "vision") {
         $r = Set-ModelVision $m (-not $m.vision)
         if (-not $r.Ok) { Toast $r.Why; return }
@@ -623,12 +673,12 @@ function Handle-EditorKey($k) {
     $page = [Math]::Max(1, $layout.Body - 5)
     if ($script:EdFocus -ne "ref") {
         # The fields pane keeps every key it had.
-        if ($kn -eq "UpArrow" -or $kc -eq "W") { if ($script:Field -gt 0) { $script:Field-- }; return }
-        if ($kn -eq "DownArrow" -or $kc -eq "S") { if ($script:Field -lt $script:Fields.Count - 1) { $script:Field++ }; return }
-        if ($kn -eq "PageUp") { $script:Field = [Math]::Max(0, $script:Field - $page); return }
-        if ($kn -eq "PageDown") { $script:Field = [Math]::Min($script:Fields.Count - 1, $script:Field + $page); return }
-        if ($kn -eq "Home") { $script:Field = 0; return }
-        if ($kn -eq "End") { $script:Field = $script:Fields.Count - 1; return }
+        if ($kn -eq "UpArrow" -or $kc -eq "W") { Step-EditorField $m -1; return }
+        if ($kn -eq "DownArrow" -or $kc -eq "S") { Step-EditorField $m 1; return }
+        if ($kn -eq "PageUp") { Step-EditorField $m (-$page); return }
+        if ($kn -eq "PageDown") { Step-EditorField $m $page; return }
+        if ($kn -eq "Home") { Sync-EditorFieldIndex $m; $idx = @(Get-EditorFieldIndexes $m); if ($idx.Count -gt 0) { $script:Field = $idx[0] }; return }
+        if ($kn -eq "End") { Sync-EditorFieldIndex $m; $idx = @(Get-EditorFieldIndexes $m); if ($idx.Count -gt 0) { $script:Field = $idx[$idx.Count - 1] }; return }
         if ($kc -eq "-" -or $kc -eq "_" -or $kc -eq "H") { [void](Adjust-Field $m $script:Fields[$script:Field].k -1); return }
         if ($kc -eq "+" -or $kc -eq "=" -or $kc -eq "L") { [void](Adjust-Field $m $script:Fields[$script:Field].k 1); return }
         if ($kn -eq "Enter" -or $kn -eq "Spacebar") { Edit-CurrentField; return }

@@ -66,12 +66,14 @@ cache and the attention caches as the context grows.
 | value | bytes a row | families | notes |
 | --- | ---: | --- | --- |
 | `q4_0` | 576 | all three | the default, and the format this fork tests and ships |
-| `q8_0` | 1088 | `qwen35moe`, `flint` | opt-in, about half the fp16 VRAM |
-| `fp16` | - | `qwen35moe`, `flint` | opt-in |
+| `q8_0` | 1088 | all three | opt-in, about half the fp16 VRAM |
+| `fp16` | - | all three | opt-in, the largest cache |
 
 - The engine default is `q4_0` for `qwen35moe`, `clover_moe`, `flint` and Inkling-2. `--kv fp16` and
-  `--kv q8_0` are the opt-in exception.
-- `q4_0` is the only format for Inkling-2. The engine refuses any other value for it.
+  `--kv q8_0` are the opt-in exception. The engine refuses a format a family does not have and
+  names the ones it does.
+- Inkling-2 accepts `q8_0` and `fp16`, but no speed or quality number is recorded for those two
+  lanes here (PENDING); `q4_0` is its tested format, and the lab preset uses it.
 - A q4_0 row in the engine log reads `q4_0 KV cache: 576 bytes a row`: K and V for one
   attention layer of one token. Qwen3.6 has 11 attention layers, so one token costs 6,336 bytes.
 
@@ -85,14 +87,13 @@ Every launcher and every recorded run uses **131072**. The lab offers these pres
 
 | preset | tokens |
 | --- | ---: |
-| 32K | 32768 |
-| 64K | 65536 |
 | 128K | 131072 |
-| 200K | 204800 |
-| 262K | 262144 |
+| 160K | 163840 |
+| 192K | 196608 |
+| 256K | 262144 |
 
-128K is the working context. 262K is used only when a task needs it, because the KV cache takes
-more VRAM and the expert cache gets less.
+128K is the working context and the shipped default. The larger presets are used only when a task
+needs them, because the KV cache takes more VRAM and the expert cache gets less.
 
 ## MTP and draft blocks
 
@@ -104,10 +105,11 @@ the next tokens and checks the guesses in the same pass.
 | `--window N` | 8 | tokens that go through the model at once while an answer is written |
 | `--lookup N` | 3 | guess from an earlier repeat of the last N tokens |
 | `--no-draft` | off | do not run the block that guesses ahead |
-| `--draft-model FILE` | none | not offered: the nextn block is in the same GGUF |
+| `--draft-model FILE` | none | take the nextn block from another file of the same model, when `--model` has none |
 
-A separate draft file is not offered. The model's own nextn block is the drafter, and a Qwen file
-without one runs without guessing.
+The model's own nextn block is the drafter. `--draft-model` covers the case where the block lives
+in a separate file of the same model; the lab does not write it. A Qwen file without a block runs
+without guessing.
 
 Flint has no draft block. Inkling-2 has a DSpark drafter, but this fork ships without it: the
 measured gain was zero at long context and it costs VRAM.
@@ -198,8 +200,8 @@ That line is the only source for a speed number on this project.
 
 ## Limits
 
-- CUDA only. There is no Metal, SYCL or HIP backend in this tree.
-- `STRATA_PORTABLE` stays OFF. A build holds code for the architectures you name.
+- Only CUDA is supported and tested. The build is always native: `STRATA_PORTABLE` is forced off,
+  and the binary holds code for the CUDA architectures you name.
 - One card by default. `--layer-split` spreads the layers across the CUDA devices the process
   sees.
 - Core pinning is Windows only.

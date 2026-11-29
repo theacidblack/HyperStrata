@@ -77,7 +77,7 @@ function Screen-Onboard($lay) {
         [void]$body.Add((Field "next" (C $script:Accent $next)))
         [void]$body.Add("")
         [void]$body.Add((Pad (Mute "You need an NVIDIA card, the CUDA Toolkit and CMake.")))
-        [void]$body.Add((Pad (Mute "Also the Visual Studio C++ tools and Python 3.10 or newer.")))
+        [void]$body.Add((Pad (Mute "Also the Visual Studio C++ tools and Python 3.11 or newer.")))
         [void]$body.Add((Pad (Mute "The next page stops and names the ones that are missing. You type no commands.")))
         [void]$body.Add("")
         [void]$body.Add((Pad (Mute "The lab adds only files whose architecture this engine can run. Nothing else is listed.")))
@@ -102,7 +102,7 @@ function Screen-Onboard($lay) {
         [void]$body.Add((Field "size" (C $script:Text "small: only the missing packages, one download")))
         $py = Get-SystemPython
         if ($py) { [void]$body.Add((Field "python found" (C $script:Text (Trunc-Path $py $room)))) }
-        else { [void]$body.Add((Field "python found" (C $script:Bad "none; install Python 3.10+ with Add python.exe to PATH"))) }
+        else { [void]$body.Add((Field "python found" (C $script:Bad "none; install Python 3.11+ with Add python.exe to PATH"))) }
         [void]$body.Add("")
         if ($py) {
             [void]$body.Add((Pad ((C $script:Accent "Enter installs the missing packages in that folder now."))))

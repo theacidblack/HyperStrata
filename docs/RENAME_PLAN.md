@@ -300,11 +300,12 @@ Common configure (fresh directory every step; never reuse `build-hyper`):
 ```powershell
 cmake -S . -B build-rename -G "Visual Studio 17 2022" -A x64 `
   -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON `
-  -DSTRATA_PORTABLE=OFF -DCMAKE_CUDA_ARCHITECTURES=86
+  -DCMAKE_CUDA_ARCHITECTURES=86
 ```
 
-After step 6 the switches become `-DHYPER_ENABLE_CUDA=ON` / `-DHYPER_PORTABLE=OFF`; the old
-spelling must still configure and print one deprecation line.
+After step 6 the switches become `-DHYPER_ENABLE_CUDA=ON`; the old spelling must still configure
+and print one deprecation line. `STRATA_PORTABLE` is not renamed: it is forced off and stays that
+way, so there is nothing to migrate.
 
 | step | gates |
 | --- | --- |

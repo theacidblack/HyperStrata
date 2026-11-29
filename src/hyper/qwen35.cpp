@@ -182,6 +182,12 @@ int Qwen35::widest() const { return std::max(d_inner_, n_head_ * head_dim_); }
 
 // The attention layers' caches, and each recurrent layer's convolution and delta-rule state in state_.
 void Qwen35::alloc_caches() {
+    // q4_0 is the default and the tested format; q8_0 and fp16 are opt-in.  A value the table does not know (kAuto,
+    // int8) must not fall through to the fp16 allocation below at 3.6 times the bytes: refuse it and name the
+    // formats, as Flint does.
+    if (opt_.kv_format != KvFmt::kQ4_0 && opt_.kv_format != KvFmt::kQ8_0 && opt_.kv_format != KvFmt::kFp16)
+        throw std::runtime_error("Qwen3.6's KV cache is q4_0 by default; --kv q8_0 or --kv fp16 are the only other "
+                                 "formats, and this run asked for neither");
     if (opt_.kv_format == KvFmt::kQ8_0 && !axes_) {
         // K and V a row, as card_row_bytes() counts them: codes plus a fp16 scale a block, twice.
         const size_t row_bytes =

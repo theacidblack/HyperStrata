@@ -454,6 +454,7 @@ function Show-ArchCheck {
         }
         $kvs = @($r.KvFormats)
         CheckA ("family " + $fam + " has q4_0 first") (($kvs.Count -gt 0) -and ($kvs[0] -eq "q4_0"))
+        CheckA ("family " + $fam + " says whether its template keeps thinking") (($r.ContainsKey("PreserveThinking")) -and ($r.PreserveThinking -is [bool]))
         $accepted = @(Get-ArchKvAccepted)
         foreach ($kv in $kvs) {
             CheckA ("KV " + $kv + " for " + $fam + " is one the engine takes") ($accepted -contains $kv)

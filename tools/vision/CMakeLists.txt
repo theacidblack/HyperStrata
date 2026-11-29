@@ -1,23 +1,27 @@
-# tools/vision - strata-vision, the image encoder for Strata's multimodal path (optional; setup.py builds it when
-# the vision encoder is chosen).  Uses llama.cpp's mtmd library at the same pinned commit as the engine's ggml.
+# tools/vision - strata-vision, the image encoder for Strata's multimodal path (optional).  Uses llama.cpp's mtmd
+# library at the same pinned commit as the engine's ggml.  There is no llama.cpp copy in this repository, so point
+# LLAMA_DIR at a checkout of the pinned commit:
 #
-#   cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=third_party/llama.cpp
-#         [-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native] [-DSTRATA_PORTABLE=OFF]
+#   cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=<llama.cpp checkout>
+#         [-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native]
 #   cmake --build build-vision --target strata-vision
 #
-# Portable (AVX2 baseline) is the default, so an encoder built without extra flags runs on any AVX2 PC: the 0.1.32
-# release's encoder was built native on an AVX-512 machine and stopped with an illegal instruction elsewhere
-# (#411 #412 #419).  setup.py, which builds for the PC it runs on, passes -DSTRATA_PORTABLE=OFF.  The option is
-# kept in CMakeCache.txt, so a build folder configured before this default still needs the flag (or a fresh folder).
+# The encoder is always native to the PC that builds it.  A portable build is never shipped, so the old
+# STRATA_PORTABLE switch is forced OFF and an old script that still passes it has no effect.
 cmake_minimum_required(VERSION 3.21)
 project(strata_vision C CXX)
 
 set(LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/llama.cpp" CACHE PATH "llama.cpp checkout")
-option(STRATA_VISION_CUDA "run the vision encoder on the GPU (builds ggml-cuda)" OFF)
-option(STRATA_PORTABLE "build for other PCs: AVX2 baseline, static MSVC runtime" OFF)
-if(STRATA_PORTABLE AND MSVC)
-  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+# There is no llama.cpp copy in this repository, so the default lands on nothing.  Say what to pass instead of
+# failing inside add_subdirectory with a path the reader cannot act on.
+if(NOT EXISTS "${LLAMA_DIR}/CMakeLists.txt")
+  message(FATAL_ERROR
+    "strata-vision needs a llama.cpp checkout: configure with -DLLAMA_DIR=<path to llama.cpp> "
+    "(the default '${LLAMA_DIR}' is not in this tree).")
 endif()
+option(STRATA_VISION_CUDA "run the vision encoder on the GPU (builds ggml-cuda)" OFF)
+set(STRATA_PORTABLE OFF CACHE BOOL "always OFF: every build is native to this PC" FORCE)
+mark_as_advanced(STRATA_PORTABLE)
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
@@ -33,27 +37,13 @@ set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
 set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
 set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
-if(STRATA_PORTABLE)
-  set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
-  set(GGML_OPENMP OFF CACHE BOOL "" FORCE)        # no vcomp140.dll / libgomp needed on the user's PC
-  foreach(_f GGML_AVX GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)
-    set(${_f} ON CACHE BOOL "" FORCE)
-  endforeach()
-  # nothing above AVX2 either, even when a -D asks for it (a 9900K or a Zen 3 has neither AVX-512 nor AVX-VNNI)
-  foreach(_f GGML_AVX512 GGML_AVX512_VBMI GGML_AVX512_VNNI GGML_AVX512_BF16 GGML_AVX_VNNI
-             GGML_AMX_TILE GGML_AMX_INT8 GGML_AMX_BF16)
-    set(${_f} OFF CACHE BOOL "" FORCE)
-  endforeach()
-  message(STATUS "strata-vision: portable build (AVX2 baseline, runs on other PCs)")
-else()
-  # this PC's instruction set; a build folder that was portable before gets a fresh native build's settings back
-  set(GGML_NATIVE ON CACHE BOOL "" FORCE)
-  set(GGML_OPENMP ON CACHE BOOL "" FORCE)
-  foreach(_f GGML_AVX GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)
-    set(${_f} OFF CACHE BOOL "" FORCE)
-  endforeach()
-  message(STATUS "strata-vision: native build for this CPU (STRATA_PORTABLE=OFF) - not for other PCs")
-endif()
+# this PC's instruction set; a build folder that was native before gets a fresh native build's settings back
+set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+set(GGML_OPENMP ON CACHE BOOL "" FORCE)
+foreach(_f GGML_AVX GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)
+  set(${_f} OFF CACHE BOOL "" FORCE)
+endforeach()
+message(STATUS "strata-vision: native build for this CPU - not for other PCs")
 set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
 set(GGML_CUDA ${STRATA_VISION_CUDA} CACHE BOOL "" FORCE)
 

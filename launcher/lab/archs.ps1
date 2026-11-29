@@ -49,6 +49,10 @@ $script:ArchTable = @(
         Mtp = $true
         Vision = $true
         NoVision = @("clover_moe")
+        # The Qwen3.6 chat template has a preserve_thinking switch: an earlier
+        # turn may keep its thinking in the prompt. No other family's template
+        # has it, so the lab draws the launcher field for this row alone.
+        PreserveThinking = $true
         GdnMma = $true
         RamExperts = "-1"
         TailSkip = "6"
@@ -87,6 +91,7 @@ $script:ArchTable = @(
         Mtp = $false
         Vision = $false
         NoVision = @()
+        PreserveThinking = $false
         GdnMma = $false
         RamExperts = ""
         TailSkip = "0"
@@ -122,6 +127,7 @@ $script:ArchTable = @(
         Mtp = $false
         Vision = $true
         NoVision = @()
+        PreserveThinking = $false
         GdnMma = $false
         RamExperts = ""
         TailSkip = "4"

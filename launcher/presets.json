@@ -13,6 +13,7 @@
                        "top_k":  20,
                        "min_p":  0.0,
                        "presence":  0.0,
+                       "preserve_thinking":  false,
                        "batch":  1024,
                        "window":  8,
                        "tail_skip":  6,

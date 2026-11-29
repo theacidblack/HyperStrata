@@ -240,7 +240,7 @@ function Screen-Build($lay) {
     Add-BuildCmd $body "configure" $confText $lay.Inner
     Add-BuildCmd $body "build" $buildText $lay.Inner
     Add-BuildCmd $body "exe" $exeText $lay.Inner
-    [void]$body.Add((Pad (Mute "GGML_NATIVE=ON, STRATA_PORTABLE=OFF. The full output streams on the task screen.")))
+    [void]$body.Add((Pad (Mute "GGML_NATIVE=ON, always a native build. The full output streams on the task screen.")))
 
     $lines = @($body)
     $maxOff = [Math]::Max(0, $lines.Count - $lay.Body)

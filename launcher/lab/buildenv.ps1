@@ -818,7 +818,7 @@ function Get-BuildPlan($specs, $b) {
     if ($gen -eq "vs") { $conf += @("-G", "Visual Studio 17 2022", "-A", "x64") }
     else { $conf += @("-G", "Ninja") }
     $conf += @("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
-               "-DGGML_NATIVE=ON", "-DSTRATA_PORTABLE=OFF")
+               "-DGGML_NATIVE=ON")
     # The Pascal lane passes the bare number, the exact form the CUDA 12.4 build
     # was proven with. -real is a CMake suffix (SASS only, no PTX); the other
     # lanes keep it because their build is shipped and measured.
@@ -872,6 +872,19 @@ function Get-BuildPlan($specs, $b) {
         Exe = $exe; ExeAlt = $alt; Dir = $abs; DirName = $dirName; DirAuto = $dirAuto; LaneDir = $laneDir
         NeedsVcvars = ($gen -eq "ninja"); Vcvars = $vcvars; Ninja = $ninjaExe
         Notes = @($notes); Blockers = @($blockers)
+    }
+}
+
+
+# cuBLAS is a DLL pair loaded at startup. The build copies the pair beside the
+# built exe; the lab installs only hyper.exe, so the pair is copied beside the
+# installed engine too. A machine with the driver but not the toolkit's bin on
+# PATH then still starts the engine.
+function Copy-EngineSideDlls([string]$fromDir, [string]$toDir) {
+    if (-not $fromDir -or -not $toDir) { return }
+    if (-not (Test-Path -LiteralPath $toDir)) { return }
+    foreach ($d in @(Get-ChildItem -LiteralPath $fromDir -Filter 'cublas*64_*.dll' -File -ErrorAction SilentlyContinue)) {
+        try { Copy-Item -LiteralPath $d.FullName -Destination $toDir -Force } catch { }
     }
 }
 

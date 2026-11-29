@@ -8,7 +8,7 @@
 // expert (layer 0, expert 0 of a pack's experts.bin) covers the checkpoint's own distribution.
 // Also the down rows (n 640) and gate/up through silu with the blob tail's scales, 1..9 tokens (past one slice).
 // The AVX2 rows follow ggml's AVX2 path step for step, so for them every row must also be bit-equal (ggml-cpu built
-// with AVX2: STRATA_PORTABLE, or a native build). Each kernel is checked when this CPU runs it.
+// with AVX2: the older-CPU floor, or a native build). Each kernel is checked when this CPU runs it.
 // Speed: gate+up rows of one expert for 1..8 tokens, each way, as the CPU pool runs them.
 //
 //     nvfp4_avx512_parity --bw THREADS TOKENS [ggml|avx2]

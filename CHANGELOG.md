@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- 2026-11-29: Release stabilization. The engine refuses an unknown KV format instead of silently
+  allocating an fp16 cache; the NVFP4 global scale is bounds-checked like every other tensor read,
+  so a truncated file fails with a message instead of reading past the mapping. A Windows build
+  copies `cublas64_*.dll` and `cublasLt64_*.dll` beside `hyper.exe` and registers an install rule,
+  so the engine starts without the CUDA `bin` on `PATH`. `-DSTRATA_ENABLE_HIP=ON` now stops at
+  configure with one sentence instead of failing on a target that is not here, and
+  `strata-vision` says which `-DLLAMA_DIR` to pass instead of defaulting to a missing folder.
+  Pillow moves to 13.0.0 (12.3.0 carried reachable decoder advisories), `jsonschema` and its
+  dependencies are pinned for `response_format`, and the Python floor is 3.11. Docs now state that
+  the engine test list is not in this source tree, that Inkling 2 accepts all three KV formats
+  (q4_0 tested), the real context presets, and that `--draft-model` exists.
+- 2026-11-29: A Qwen3.6 launcher can keep an earlier turn's thinking in the prompt. The editor's
+  left field pane shows `preserve thinking` for that family alone and writes `preserve_thinking`
+  into the run config; the arch table decides which family draws it, so Flint and Inkling 2
+  launchers never show the row. The switch is off unless the launcher turns it on.
 - 2026-11-27: A model owns its tokenizer and chat template. The server reads
   `tokenizer.chat_template` from the GGUF at load and renders that, so a distill or fine-tune with
   its own turns is not served with the original model's template; the pack copy is a cache, and a
@@ -147,8 +162,9 @@ uses a separate build lane.
 
 ### Removed
 
-- 2026-11-26: The HIP backend, its gfx906 compatibility layer, its CMake options, its targets
-  and its eight source files.
+- 2026-11-26: HIP is out of the supported path. The lab, the server and the tested build are CUDA
+  only; the ROCm/HIP CMake lane (`Dockerfile.rocm`, `include/strata/*hip_compat`, `tests/hip`)
+  stays in the tree for development and is not supported, tested or measured here.
 - 2026-11-26: The Metal code path and its build switches.
 - 2026-11-26: The 32K and 64K family model presets. The context picker still offers 32K, 64K,
   128K, 200K and 262K.

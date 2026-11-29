@@ -13,9 +13,8 @@ the tree.
 The engine core is experimental. The architecture below is the current shape, not a stable
 interface.
 
-- Flags, run-config fields and environment names may change between builds. One compatibility
-  rule exists and is time-limited: the engine reads the old `STRATA_*` environment name once
-  while new code writes `HYPER_*`.
+- Flags, run-config fields and environment names may change between builds. There is no
+  compatibility guarantee between builds of this experimental engine.
 - Performance belongs to one binary and one arch. It is never carried across a build or another
   family.
 - Three arches are supported and named in one registry per layer. Anything else is refused.
@@ -58,7 +57,7 @@ string maps to the Inkling 2 unit.
 
 | directory | owns | may not | lines (files) |
 | --- | --- | --- | ---: |
-| `src/hyper` | the host and the three arch units | branch on an arch outside the registry; include another unit's header; keep arch policy in `engine.cpp` | 25,299 (50) |
+| `src/hyper` | the host and the three arch units | branch on an arch outside the registry; include another unit's header; keep arch policy in `engine.cpp` | 29,134 (55) |
 | `src/kernels` | CUDA (`cuda/`) and CPU (`cpu/`) primitives | know which arch is running | 58,891 (150) |
 | `src/core` | device, pinned memory, CUDA graph, weights, layout, and the conversation store (`conversation_memory.cpp`, `conversation_file.cpp`) | hold arch policy | 4,706 (13) |
 | `src/spec` | suffix drafter, controller, draft policy | read an arch name | 663 (7) |
@@ -67,11 +66,11 @@ string maps to the Inkling 2 unit.
 | `src/platform` | memory and direct file I/O | know an arch | 684 (3) |
 | `src/plan` | one small tool target (`strata-plan`) | link into `hyper` | 71 (1) |
 | `src/prefill` | one file, `ggml_cuda_host.cu`: the host symbols llama.cpp's MMQ kernels call | hold model logic | 133 (1) |
-| `include` | public headers, including the GGUF reader and kernels | declare arch policy | 15,934 (150) |
-| `serve` | the Python server: APIs, chat template, parsers, engine process, vision process | carry an arch list outside `serve/archs.py` | 28,971 (85) |
-| `launcher` | the lab: pages, keys, build, model scan, run configs | carry an arch list outside `launcher/lab/archs.ps1` and `presets.json` | 15,726 (38) |
-| `tools` | support tools: tokenizer pack, the vision delta, the boundary check | be linked into the engine | 19,360 (103) |
-| `tests` | engine C++ tests not owned by a source folder | run a model | 7,200 (41) |
+| `include` | public headers, including the GGUF reader and kernels | declare arch policy | 15,993 (150) |
+| `serve` | the Python server: APIs, chat template, parsers, engine process, vision process | carry an arch list outside `serve/archs.py` | 30,502 (94) |
+| `launcher` | the lab: pages, keys, build, model scan, run configs | carry an arch list outside `launcher/lab/archs.ps1` and `presets.json` | 18,237 (39) |
+| `tools` | support tools: tokenizer pack, the vision delta, the boundary check | be linked into the engine | 19,600 (105) |
+| `tests` | engine C++ tests not owned by a source folder | run a model | 7,362 (42) |
 | `docs` | these pages | - | - |
 
 Counts measured at write time, source files only, with:
@@ -151,9 +150,13 @@ place shared code learns an arch's name, flags or defaults. The C++ table also c
 formats each family can read: `qwen35moe` and `flint` allow q4_0, q8_0 and fp16; `inkling2`
 allows q4_0 only.
 
-The registration points are mapped, not enforced everywhere. `serve/models.py` still carries an
-old arch map, and `launcher/lab/data.ps1` still carries its own lists. The boundary check names
-them; the unit-split work moves them.
+The procedure for adding a family, with the row it needs in each registry and the checks that
+must pass, is in [PORTING.md](PORTING.md).
+
+The registration points are mapped, not enforced everywhere. The boundary check still reports one
+isolation finding, `launcher/lab/runconfig.ps1:370`, where a sample expert-profile fixture carries
+the literal `model-arch flint`. It is test data, not a live branch, but the check cannot tell the
+two apart; the unit-split work removes it.
 
 **Copies removed.** The engine used to carry copies of upstream code. The llama.cpp `mtmd`
 vision copy, about 13,500 lines, is now a 171-line delta applied by
@@ -210,7 +213,7 @@ Run it before that build. The pictures build in `launcher/lab/tasks.ps1` applies
 | gate | command | what it protects |
 | --- | --- | --- |
 | server | `python -m pytest serve -q` | the template, the parsers, streaming, tools, pictures, the APIs, the engine process, recovery |
-| engine | `ctest --test-dir build-hyper -C Release` | kernel parity per family, KV formats, GGUF reading, the engine tests in the CMake list |
+| engine | `ctest --test-dir build-hyper -C Release` (only with the test tree) | kernel parity per family, KV formats, GGUF reading; this source tree ships without `tests/` and `bench/micro`, so the list is empty here |
 | lab self-check | `powershell -File launcher/hyper_lab.ps1 -SelfTest` | the detected card, CPU and RAM, the model catalog, and that the engine file exists |
 | lab keys | `... -KeyTest` | the real key handlers leave no stray state |
 | lab frames | `... -FrameTest` | 1000 seeded workflows; every frame fits its layout width |
@@ -219,14 +222,17 @@ Run it before that build. The pictures build in `launcher/lab/tasks.ps1` applies
 | lab fuzz | `... -FuzzTest` | 1000 seeded interactions through the real handlers and screens, process actions stubbed |
 | boundary | `python tools/check_boundary.py` | live path and legacy tree apart; the three registries agree; files over 600 lines |
 
-The boundary check, read at write time: no live-path violation, no isolation finding, 35
-warnings off the live path (comments, tests, fixtures), and 67 source files over 600 lines by
-its own counter. Exit 0 is clean; exit 1 is a live-path or isolation violation; exit 2 means
-`--root` is not this repository.
+The boundary check, read at write time: no live-path violation, one isolation finding (the sample
+profile above), 26 warnings off the live path (comments, tests, fixtures), and 71 source files
+over 600 lines by its own counter, so the command exits 1. A clean run exits 0; exit 1 is a
+live-path or isolation violation; exit 2 means `--root` is not this repository.
 
-The engine `ctest` list is the one in `CMakeLists.txt`; there are 138 `add_test` calls. A clean
-build runs them all. An engine change is judged on `ctest`; a speed claim on a same-binary A/B
-on the same prompt and config. This page does not add a gate.
+The engine `ctest` list is the one in `CMakeLists.txt`: there are 142 `add_test` calls.
+`STRATA_BUILD_TESTS` turns that list on only when `tests/CMakeLists.txt` and `bench/micro` are in
+the tree, and this source tree ships without either, so a clean configure here registers none of
+them and `ctest` runs nothing. Until the test tree is back, an engine change is checked by
+loading one model of each family and by `hyper --help` against the lab's flag registry; a speed
+claim still needs a same-binary A/B on the same prompt and config. This page does not add a gate.
 
 ## What is still planned
 
@@ -241,24 +247,24 @@ These are PLANNED. None is done. The tree today is the shape above.
    no `ReadPlan`, `Tuning` or `router_weights` in the engine.
 2. **One-name migration.** `docs/RENAME_PLAN.md` holds the plan; no stage of it has started.
    Until it lands, the names are the ones in the registries above.
-3. **Server and lab file splits.** `serve/server.py` (4,672 lines), `serve/engine_service.py`
-   (1,978) and `serve/frontend.py` (1,621), and the larger lab files, are over the 600-line
+3. **Server and lab file splits.** `serve/server.py` (4,968 lines), `serve/engine_service.py`
+   (1,915) and `serve/frontend.py` (1,629), and the larger lab files, are over the 600-line
    reason line. Splitting them by role is planned; there is no stage list yet.
 
 The measured sizes of the files named here, at write time:
 
 | file | lines |
 | --- | ---: |
-| `src/hyper/engine.cpp` | 5,744 |
-| `src/hyper/engine.hpp` | 1,037 |
-| `src/hyper/qwen35.cpp` | 801 |
-| `src/hyper/flint.cpp` | 537 |
-| `src/hyper/inkling2.cpp` | 1,058 |
-| `src/hyper/inkling2.cu` | 1,357 |
-| `src/hyper/main.cpp` | 1,922 |
-| `serve/server.py` | 4,672 |
-| `serve/frontend.py` | 1,621 |
-| `serve/archs.py` | 51 |
-| `launcher/lab/archs.ps1` | 263 |
+| `src/hyper/engine.cpp` | 7,180 |
+| `src/hyper/engine.hpp` | 1,192 |
+| `src/hyper/qwen35.cpp` | 930 |
+| `src/hyper/flint.cpp` | 557 |
+| `src/hyper/inkling2.cpp` | 1,180 |
+| `src/hyper/inkling2.cu` | 1,835 |
+| `src/hyper/main.cpp` | 2,077 |
+| `serve/server.py` | 4,968 |
+| `serve/frontend.py` | 1,629 |
+| `serve/archs.py` | 95 |
+| `launcher/lab/archs.ps1` | 277 |
 
 Counted with `(Get-Content <file> | Measure-Object -Line).Lines`.

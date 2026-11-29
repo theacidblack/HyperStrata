@@ -19,6 +19,7 @@ Start with the front page: [../README.md](../README.md).
 | file | what it is |
 | --- | --- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | how the tree is organised and where a change belongs |
+| [PORTING.md](PORTING.md) | how to add a model family: the unit, the three registries, the tests, the verification matrix |
 | [ENGINE_UNITS.md](ENGINE_UNITS.md) | the planned unit split, with measured sizes and stages |
 | [RENAME_PLAN.md](RENAME_PLAN.md) | the planned one-name migration |
 

@@ -156,6 +156,12 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
     if ($archRow -and $archRow.GdnMma) {
         $cfg.env = [ordered]@{ STRATA_GDN_MMA = "1" }
     }
+    # Only a family whose chat template has the switch can keep an earlier
+    # turn's thinking. The server reads "preserve_thinking" from the config and
+    # defaults it off, so the key is written only when the launcher asks for it.
+    if ($archRow -and $archRow.PreserveThinking -and (Test-RowOn (Get-RowField $m "preserve_thinking"))) {
+        $cfg.preserve_thinking = $true
+    }
     if ($m.vision -and $m.mmproj -and (Test-ArchVision "$($m.arch)") -and (Test-Path $script:VisionExe)) {
         # The image encoder always runs on the CPU, in RAM, never on the GPU: no "gpu" key is written.
         $cfg.vision = [ordered]@{

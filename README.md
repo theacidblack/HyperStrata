@@ -19,9 +19,9 @@ Four parts, one tree.
 | lab | the terminal window, in `launcher/`. The only entry point: it installs, builds, edits models, starts the server and shows speed and heat. |
 | docs | this page and `docs/`. The engine options, the models, the builds and the records. |
 
-One binary, `hyper.exe`, runs all three families. This tree is CUDA only: there is no Metal, SYCL
-or HIP backend. On CUDA the KV cache is q4_0 by default, context is 131072 and the prompt batch is
-1024.
+One binary, `hyper.exe`, runs all three families. Only CUDA is supported and tested here. On CUDA
+the KV cache is q4_0 by default, the lab sets the context to 131072 and the prompt batch to 1024.
+The engine's own default context is 8192, so a hand-written command must pass `--max-context`.
 
 The engine core is experimental. Flags, run-config fields and environment names can change
 between builds. A speed belongs to one binary and one arch; a number from another build is a
@@ -38,7 +38,7 @@ Install these once. The last column is the check.
 | NVIDIA driver | [nvidia.com](https://www.nvidia.com/Download/index.aspx) or the card maker | `nvidia-smi` prints the card and a driver version |
 | [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) | the installer, then tick "Desktop development with C++" (MSVC v143 and the Windows SDK) | the Start menu lists "x64 Native Tools Command Prompt for VS 2022" |
 | [CMake](https://cmake.org/download/) 3.24 or newer | the installer, tick "Add CMake to the system PATH" | `cmake --version` |
-| [Python](https://www.python.org/downloads/windows/) 3.10 or newer | the installer, tick "Add python.exe to PATH" | `python --version` |
+| [Python](https://www.python.org/downloads/windows/) 3.11 or newer | the installer, tick "Add python.exe to PATH" | `python --version` |
 | [Git](https://git-scm.com/download/win) | the installer, default options | `git --version` |
 | [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) | by card, see the table below | `nvcc --version` |
 
@@ -106,7 +106,7 @@ These are the exact commands the page writes for a card at 7.5 or above:
 ```
 cmake -S <root> -B <root>\build-hyper -G "Visual Studio 17 2022" -A x64 ^
   -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON ^
-  -DSTRATA_PORTABLE=OFF -DCMAKE_CUDA_ARCHITECTURES=<arch>
+  -DCMAKE_CUDA_ARCHITECTURES=<arch>
 cmake --build <root>\build-hyper --config Release --target hyper --parallel <jobs>
 ```
 
@@ -116,7 +116,7 @@ A card below 7.5 gets the Ninja lane instead:
 call "<vs>\VC\Auxiliary\Build\vcvars64.bat"
 cmake -S <root> -B <root>\build-hyper-ninja-12.4 -G Ninja ^
   -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON ^
-  -DSTRATA_PORTABLE=OFF -DCMAKE_CUDA_ARCHITECTURES=61 ^
+  -DCMAKE_CUDA_ARCHITECTURES=61 ^
   -DSTRATA_EXPERIMENTAL_SM60=ON ^
   -DCMAKE_CUDA_COMPILER="<cuda 12.4>\bin\nvcc.exe" ^
   "-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler"
@@ -132,6 +132,10 @@ with its own loader, routing, KV rules, drafter policy and tests. The KV cache d
 which keeps the attention caches small enough for a long context. All of it is sized for one 8 GB
 card and 32 GB of RAM, where a 35B or 40B mixture-of-experts model does not fit and its experts
 stream from system RAM.
+
+Every build is native to the PC that runs it. The CPU code uses this machine's instruction set,
+and the binary holds CUDA code only for the architectures you name. There is no portable build:
+the old `STRATA_PORTABLE` switch is forced off, and passing it does nothing.
 
 The manual path, the Linux commands and the failure cases are in [docs/BUILD.md](docs/BUILD.md).
 

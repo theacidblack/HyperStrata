@@ -106,6 +106,21 @@ function Get-Catalog {
             Add-RepairNote ("the model list could not be saved: " + $_.Exception.Message)
         }
     }
+    # A row saved by an older lab can lack a flag this build offers, and a start
+    # is then refused for a flag the row never had. Fill every row from its arch
+    # template at load, so the in-memory list and the file agree from the first
+    # frame. One write for the whole list, and never over a damaged file.
+    $repaired = $false
+    foreach ($m in @($keep)) {
+        if (Normalize-ModelArgs $m) { $repaired = $true }
+    }
+    if ($repaired -and -not $script:CatalogLoadFailed) {
+        try {
+            Write-TextFileAtomic $UserCatalog ([ordered]@{ models = @($keep) } | ConvertTo-Json -Depth 10)
+        } catch {
+            Add-RepairNote ("the model list could not be saved: " + $_.Exception.Message)
+        }
+    }
     return [ordered]@{ models = @($keep) }
 }
 

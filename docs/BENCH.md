@@ -61,7 +61,7 @@ The three shipping files are measured with the canonical launchers:
 | model | file | window | lookup | tail-skip | other |
 | --- | --- | ---: | ---: | ---: | --- |
 | Qwen3.6-35B-A3B | UD-Q4_K_M | 8 | 2 | 2 | q4_0, rotate, MTP from the file |
-| Flint 40B-A2.5B | UD-Q4_K_XL | 1 | 0 | 2 | q4_0, rotate, no draft |
+| Flint 40B-A2.5B | UD-Q4_K_XL | 1 | 0 | 2 | q4_0, rotate, no draft, temp 1.0, thinking cap 4096 |
 | Inkling-2-Mini | UD-Q4_K_M | 1 | 2 | 2 | q4_0, rotate, `attn-requant q5_0`, `loop-bf16` |
 
 The clock is the engine's own per-request line. Decode is `sum(output) / sum(decode_ms)` over the

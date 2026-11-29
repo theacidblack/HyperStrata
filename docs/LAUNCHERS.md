@@ -25,13 +25,19 @@ tuning it carries; the lab's self-test fails if a created launcher drifts off it
 | `--attn-requant` | - | - | q5_0 |
 | `--loop-bf16` | - | - | on |
 | draft | from the file (MTP) | off | off |
-| sampling | 0.6 / 0.95 / 20 / 0 | 0.6 / 0.95 / 20 / 0 | 0.6 / 0.95 / 20 / 0 |
+| sampling | 0.6 / 0.95 / 20 / 0 | 1.0 / 0.95 / 20 / 0 | 0.6 / 0.95 / 20 / 0 |
 
 `--tail-skip 2` is the shipped decode lever for all three. On Qwen3.6, `--window 8` lets the pass
 write up to eight tokens, `--lookup 2` fills repeats within that window, and `--tail-skip 2` drops
 the experts the router ranks lowest. On Inkling 2, `--lookup 2` and
 `--loop-bf16` belong to the same arm: without them the same file reads about 450 t/s on prefill
 instead of about 1100. The expert profile is not part of the launcher; the engine fills it.
+
+Flint has no draft head and reasons for thousands of tokens before its first tool call, so its run
+config carries two keys the other families do not: `reasoning_budget_tokens: 4096` caps the
+thinking, and `reasoning_loop_recovery: "stop"` ends a reply whose thinking starts repeating whole
+passages. The lab writes both; there is no launcher field for either. `recover` is a Qwen3.6-only
+mode: it needs the effort sentence that Qwen's template carries and Flint's does not.
 
 
 ## 1. Make the tokenizer pack
@@ -142,7 +148,7 @@ the message.
 | `args` | the engine flags, one string per item |
 | `sampling` | default sampling for every request |
 | `reasoning_budget_tokens` | most tokens the model may think |
-| `preserve_thinking` | keep earlier thinking in the prompt; Qwen3.6 only, and the lab shows the switch on that family's launchers |
+| `preserve_thinking` | keep earlier thinking in the prompt; on for Qwen3.6 and for Flint, whose template replays `reasoning_content` |
 
 ### Pictures
 

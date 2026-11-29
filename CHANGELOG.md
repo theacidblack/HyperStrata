@@ -6,7 +6,7 @@
   byte-perm selectors, so every q4 attention score came from scrambled nibbles and Qwen3.6
   answered with token soup at full speed. With the fix, an owner run on the window 8, lookup 2
   arm reached a 125.4 t/s decode average and 139.7 peak at up to 45k context on the 8 GB rig.
-- 2026-11-29: The canonical launchers are Qwen3.6 window 2, lookup 8, tail-skip 2; Flint window 1,
+- 2026-11-29: The canonical launchers are Qwen3.6 window 8, lookup 8, tail-skip 2; Flint window 1,
   lookup 0, tail-skip 2; Inkling 2 window 1, lookup 2, tail-skip 2 with `q5_0` requant and
   `--loop-bf16`. A launcher created from an arch starts from these.
 - 2026-11-29: The launch RAM warning is removed. A file larger than RAM still starts; experts

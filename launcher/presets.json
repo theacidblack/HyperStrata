@@ -15,7 +15,7 @@
                        "presence":  0.0,
                        "preserve_thinking":  true,
                        "batch":  1024,
-                       "window":  2,
+                       "window":  8,
                        "tail_skip":  2,
                        "swaps":  64,
                        "threads":  "auto",

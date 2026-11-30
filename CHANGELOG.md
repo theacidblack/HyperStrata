@@ -2,6 +2,83 @@
 
 ## Unreleased
 
+- 2026-11-30: The engine refuses what it cannot serve before it loads a model. A card whose major
+  version is above every compiled SASS major now stops with a sentence instead of running every
+  kernel from PTX; `STRATA_ALLOW_PTX_JIT=1` allows it with a warning. A driver older than the CUDA
+  runtime the binary was built against stops with both versions printed. Lane 75's resident blocks
+  an SM reads 16 in the engine table, not 32. The MXFP4 image test now accepts only 12.0 and 12.1,
+  so 10.0 and 10.3 send an MXFP4 file to the int8 tiles instead of an unbuilt path. No speed number
+  changed.
+- 2026-11-30: Docs correction, no code change. `docs/GPU_LANES.md` now states the twelve-lane
+  required set in a user's words, that only lane 86 has a run record, the FP4 image rule (12.0 and
+  12.1 have it, 10.0 and 10.3 take the int8 tiles, and decode is integer math on every lane),
+  lane 75's 16 blocks an SM with a note that the lab and build copies may lag until a drift test
+  lands, and lane 121's shared-memory row marked under review against the guide's 99 KiB a block
+  and 100 KiB an SM. `docs/ENGINE.md` now lists three KV formats with `int8`/`int8k` refused, the
+  per-lane cost of `fp16` and `q8_0`, and the four start refusals; `README.md` carries the same
+  refusal list.
+- 2026-11-30: Draft files are usable from the lab. The editor's `draft model` row is now `draft
+  file` and opens a picker that lists the draft GGUFs near the model, best first, as
+  `folder/file.gguf`, marks the one in use with `*`, and ends with the system dialog. A file pairs
+  only when its name carries a draft marker, it is under 200 MB and under a quarter of the model,
+  and its family and vocabulary match; the engine's Qwen loader reads only the block shape, so that
+  gate is what stops a wrong family from attaching. A refused candidate is listed with its reason.
+  Applying a draft raises a window of 1 and a lookup of 0, and clears `--no-draft`; Inkling 2
+  refuses a drafter unless the cache is `q4_0`. Per family: Qwen3.6 has the built-in nextn block
+  and takes a file, Inkling 2 takes a dflash file only, Flint has neither and says so. The old
+  normalization pass that wiped a stored draft path is gone. `-DraftTest`: 10 layouts × 3 families,
+  129 checks.
+- 2026-11-30: Build pickers stop offering combinations that cannot work. An ARM host sees no CPU
+  floor rows (a floor there turned `GGML_NATIVE` off and dropped the build to armv8-a), and a
+  ticked floor on ARM is a blocker. GB10 on an x86 or Windows host is refused at plan time with a
+  sentence, as is an x86 lane on an ARM host. The dead 72/87/88/110 lane mappings are gone from
+  `buildenv.ps1` and `engines.ps1`, a Jetson card is refused from the resolved plan (not the typed
+  "auto"), and the AVX-512 row now names what v4 is (F/CD/BW/DQ/VL) instead of a CPU that lacks
+  VNNI. Lane 60 no longer gets the q8_0 advice, and lane 61's is marked not measured.
+- 2026-11-30: Long values in the lab are no longer cut mid-word. The projector picker sizes its
+  label column to the window and keeps the file name, dropping the folder into a middle ellipsis;
+  its foot is two lines (`in use:` and `enter sets:`) instead of one overwritten path. The model
+  editor wraps a value that does not fit onto the line under it, so the full model name is readable
+  in the split pane, and a path shows its file name and the folder above it rather than
+  `D:\Devel ...`. `-HomeTest -View "editor"` and `-View "mmproj"` render those two frames.
+- 2026-11-30: The picture projector is paired by folder, with a scored fallback for strange
+  trees. The model's own folder wins (1000), then the folder above it (500), then a projector
+  subfolder (300), then a nearby folder under the same parent (100), and each name token shared with
+  the model adds 50; a tie goes to the file name. The old scan adopted a single projector from the
+  model's folder for every file there, walked into any sibling folder and returned the first of
+  several by name order without scoring, so a model could run another model's encoder; the score
+  now makes the model's own folder decisive. New picker: the editor's `mmproj` field lists the
+  files near the model, best first, as `folder/file.gguf`, marks the one in use, and ends with the
+  system dialog. A family that reads text only is refused a projector. `-VisionTest` covers 100
+  cases of the flow on a temp tree (460 checks): several quants in one folder, the Unsloth layout,
+  the holder and its subfolders, sibling folders, a subfolder named after another model, ties, and
+  a stored projector that survives a rescan.
+- 2026-11-30: `tests/` is a suite with a control panel. Eight folders (gpu, isa, arch, quality,
+  speed, overload, edge, prod), sixteen tests, about 30,000 assertions, under four seconds, and none
+  of them needs a GPU, a model, a network or a server. `tests/run/hyper-tests.ps1` and
+  `hyper-tests.sh` list, filter, page and run them; `precommit.ps1`/`.sh` add the repository checks
+  (local paths, binaries, unregistered tests, CRLF diffs) and exit non-zero on anything that would
+  let slop through. New laws: lane occupancy per compute capability (163 KiB and 2048 threads on
+  8.0 against 99 KiB and 1536 on 8.6), the three written copies of the lane table agreeing, the four
+  CPU floors from the CMake switch to the printed string, the three families across engine, server
+  and lab, the KV footprint by format and context, q4_0/q8_0 error bounds on a fixed seed, softmax
+  stability and half overflow at 128K, the capacity matrix and the refusal path, the Windows
+  watchdog budget per lane, corrupt GGUF files, the lab's number parsing under de-DE and fr-FR, the
+  docs staying true to the table, and a guard against a compiled test that CMake never builds.
+  `tests/AGENTS.md` states the rules, `tests/README.md` the catalogue. Five files that predate the
+  registration rule are listed by name so the list can only shrink.
+- 2026-11-30: The engine knows its lanes as data, not as scattered `cc ==` tests. A new table
+  (`include/strata/core/gpu_lane.hpp`, `src/core/gpu_lane.cpp`) holds each lane's own limits and
+  instructions: opt-in shared memory (163 KiB on 8.0, 99 KiB on 8.6 and 12.0, 227 KiB on 9.0/10.0,
+  100 KiB on GB10), resident threads, DP4A, the tensor step, `ldmatrix`, `cp.async`, bf16, fp8 and
+  fp4, and the toolkit window. A start prints the lane and its note, refuses a card with no lane
+  naming every lane it could have been, and judges the memory plan through the table, so GB10 is
+  measured against its shared pool and not against a free figure that under-reports. `strata-device`
+  prints the same lane line. The lab carries the same table: the run warning reads the card's lane
+  instead of the model's GGUF arch (it never matched before), and 6.1 now says that q8_0 is the
+  faster cache there. New `docs/GPU_LANES.md`; `gpu_lane_test` covers 48 laws; the lab's arch
+  self-test covers all twelve lanes (93 checks). The offered lanes are the twelve in that page:
+  Xavier (`72`) and Thor (`110`) are not among them.
 - 2026-11-30: Every NVIDIA lane the kernels can run is a build target: `80` (A100, A30), `90`
   (H100, H200), `100` (B100, B200), `103` (B300, GB300), `110` (Jetson Thor) and `121` (GB10,
   DGX Spark), beside `60`, `61`, `70`, `72`, `75`, `86`, `89` and `120`. A compile-only build is
@@ -12,9 +89,21 @@
   from `nvidia-smi`, CPU and RAM from `/proc`; a stage is a batch on Windows and a `/bin/sh` script
   on Linux; the build and private-Python tasks write that shell's lines; a stop reads `/proc` and
   walks the tree, with `ss` or `lsof` naming the port owner. The one TUI is unchanged.
-- 2026-11-30: The lab reads the CPU's instruction set and lowers the engine's AVX2 floor by itself:
-  `STRATA_ISA_FLOOR=avx` for an AVX-only CPU, `none` for SSE4.2 and POPCNT. An explicit value in
-  the build's extra options wins.
+- 2026-11-30: The CPU instruction floor is a setting with every floor the engine can build for,
+  not a hidden probe: `avx512` (x86-64-v4: Intel Skylake-X 2017+ / AMD Zen 4 2022+), `avx2`
+  (x86-64-v3: Intel Haswell 2013+ / AMD Zen 2017+), `avx` (Intel Sandy Bridge / AMD Bulldozer
+  2011) and `none` (x86-64-v2: Intel Nehalem / AMD Bulldozer, SSE4.2 + POPCNT), beside `auto`.
+  The Build page lists them under the GPU lanes, `I` opens a two-column checklist, `space` ticks,
+  `backspace` unticks, `enter` applies; several ticked floors build for the oldest, so one engine
+  runs on all of them. MSVC now drops ggml's `/arch:SSE4.2` for every floor, not only `none`.
+  Configure and the CPU stack are proven for all four floors on the 6800H; an AVX-512 run has no
+  hardware here, so it is compile-only.
+- 2026-11-30: The GPU picker owns the CUDA choice. `K` cycles auto, then each installed toolkit,
+  newest first; auto resolves the newest toolkit that lists every ticked arch. A pinned toolkit
+  greys every lane it cannot build (`CUDA 13.3 has no sm_60`, `12.4 needs the other version`),
+  refuses the tick, drops a tick the new toolkit cannot carry, and keeps the chosen CUDA when a
+  lane set is applied. The plan enforces the same rule, so `sm_100` and up need CUDA 13.0 even if
+  nvcc lists the arch: a 12.8/12.9 toolkit cannot reach the configure step and fail there.
 - 2026-11-30: The lab builds the Pascal and Volta lanes on both OSes. For `60`, `61` and `70` it
   picks a CUDA 12.x toolkit from that toolkit's own `nvcc`, passes
   `-DSTRATA_EXPERIMENTAL_SM60=ON`, and stops with the reason when only CUDA 13 is installed. On

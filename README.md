@@ -172,6 +172,24 @@ the old `STRATA_PORTABLE` switch is forced off, and passing it does nothing.
 
 The manual path, the Linux commands and the failure cases are in [docs/BUILD.md](docs/BUILD.md).
 
+## When the engine stops at start
+
+A card, a driver or a memory plan the engine cannot serve is refused before a model is touched, with
+one sentence:
+
+- **The card is newer than the build.** Its major version is above every machine code version in
+  the binary. Running the older code from PTX would take fallback paths the launch was not sized
+  for, so the engine stops and names the newest architecture it carries. `STRATA_ALLOW_PTX_JIT=1`
+  overrides this, with a warning.
+- **The driver is older than the build.** It supports an older CUDA than the toolkit the engine was
+  built with. The message prints both versions; update the driver.
+- **The card is not a lane.** Its compute capability is not one of the twelve in
+  [docs/GPU_LANES.md](docs/GPU_LANES.md). The engine lists the lanes and stops; rebuild for the
+  card's own lane.
+- **It does not fit.** The start needs more VRAM than the card has free. On GB10 it needs more than
+  85 percent of the shared pool, because that pool is shared with the CPU. The message prints both
+  figures.
+
 ## Models
 
 You bring your own GGUF files. Nothing is distributed with this project. The lab reads each
@@ -261,6 +279,13 @@ adds a row, `Enter` edits it, `C` opens the context picker (131072 and up; the s
 never lowered), `T` applies a preset, `V` turns pictures on or off, `K` moves to the next context
 value, `L` writes a launcher, `G` writes one launcher per model, `Delete` removes the row.
 
+In the editor, `mmproj` opens the projector picker. It lists the projector files near the model,
+nearest first, as `folder/file.gguf`: the model's own folder, then beside it (the Unsloth layout),
+then a named projector folder. The row the model uses now is marked with `*`, and the last row
+opens the system file dialog for anything else. A projector belongs to the folder the model sits
+in: one projector beside several quants serves them all, and a sibling model's folder is never used.
+Pictures turn on when a projector is picked, except for a family that reads text only.
+
 **Launchers.** The model list, the live run and the engine panel. `Enter` starts the selected
 model, `E` edits it, `C` sets the context, `N` adds a model, `X` stops the run (it asks), `R`
 reloads the catalog.
@@ -291,7 +316,42 @@ data (it asks).
 
 ![The Settings tab](docs/img/lab-settings.png)
 
-## CPU cores
+## Folders and pictures
+
+The lab reads the GGUF headers, so any folder layout works, but it pairs a picture projector by
+folder. This layout gives the least guessing and the fastest scan:
+
+```
+models\
+  Qwen3.6-35B-A3B\
+    Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
+    Qwen3.6-35B-A3B-UD-Q5_K_M.gguf
+    mmproj-F16.gguf
+  Cyber-Tiel-Coder-35B-A3B\
+    Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_M.gguf
+    Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q5_K_XL.gguf
+    mmproj-Q8_0.gguf
+  Inkling-2-Mini\
+    Inkling-2-Mini-UD-Q4_K_M.gguf
+    mmproj-BF16.gguf
+  Flint-40B\
+    flint-UD-Q4_K_XL.gguf
+```
+
+- One model per folder, with its own projector and all of its quants together. A projector in that
+  folder serves every quant in it.
+- A finetune gets its own folder and, when it ships one, its own projector. A finetune of the same
+  base model can borrow the base's projector because the architecture is the same, but the one that
+  came with the finetune is the safer pick.
+- The Unsloth layout also works: the model in its own folder, `mmproj-*.gguf` beside that folder.
+- Anything stranger still resolves: the model's folder first, then the folder above it, then a
+  projector subfolder, then a nearby folder under the same parent, with a name match breaking a tie.
+  The editor's `mmproj` field shows the result as `folder/file.gguf` and lets you change it.
+- Two models with different architectures in one folder is the case to avoid. If one projector is
+  there, it is assigned to both, and the text-only family ignores it; if several are there, the name
+  decides. Either way, check the editor once.
+
+
 
 The CPU pin is a Settings choice. It is not a launcher field.
 
@@ -310,6 +370,32 @@ The limit is the point where Windows still has room. The picker caps the choice 
 the physical cores and leaves at least two cores for the system. That is why a laptop with 8 cores
 offers 6. A desktop can still pick fewer. If the map says the pin is unavailable, the CPU does not
 report core topology and the engine runs unpinned.
+
+## MTP and draft heads
+
+They are two different things, and the lab keeps them apart:
+
+- **MTP** is a block inside the model file. Qwen3.6 and Cyber-Tiel carry it; the engine uses it to
+  guess tokens and checks the guesses in the same pass. The editor's `MTP on` switch and its
+  `lookup`, `draft vocab` and `batch MTP` rows belong to it.
+- **A draft head** is a separate small model that proposes tokens. It is used only when the model
+  file has no MTP block of its own. The editor's `draft file` row picks it; the picker lists the
+  draft GGUFs near the model, best first, and marks the one in use with `*`.
+
+| family | MTP block in the file | separate draft head |
+| --- | --- | --- |
+| Qwen3.6 / Cyber-Tiel | yes | yes, only for a file that has no block |
+| Inkling 2 | no | yes, a dflash file, and only with `q4_0` KV |
+| Flint | no | no |
+
+A draft file is offered only when its name carries a draft marker (`draft`, `mtp`, `dspark`,
+`dflash`), it is under 200 MB and under a quarter of the model file, and its family and vocabulary
+match. That check is the lab's: the Qwen loader reads only the block shape, so a wrong family would
+otherwise attach and produce wrong text. A candidate that fails is still listed, with the reason.
+
+Applying a draft head raises a window of 1 to 8 and a lookup of 0 to 2, because a window of one
+never guesses. Inkling 2 refuses a draft head while the KV cache is `q8_0` or `fp16`; set `q4_0`
+first. Flint says it has no draft instead of showing a dead row.
 
 ## Heat
 
@@ -372,6 +458,8 @@ See [LICENSE](LICENSE) for the terms and [NOTICE](NOTICE) for the third-party li
 | [docs/MODELS.md](docs/MODELS.md) | every file, its size and its status |
 | [docs/BENCH.md](docs/BENCH.md) | the recorded runs and the test rules |
 | [docs/BUILD.md](docs/BUILD.md) | the manual build on Windows and Linux |
+| [docs/GPU_LANES.md](docs/GPU_LANES.md) | every graphics card lane, what it runs and the toolkit it needs |
+| [tests/README.md](tests/README.md) | the test suite: how to run it and what it protects |
 | [docs/LAUNCHERS.md](docs/LAUNCHERS.md) | a launcher, a tokenizer pack and a server config |
 | [launcher/README.md](launcher/README.md) | the lab window, page by page |
 | [LICENSE](LICENSE) | the MIT terms |

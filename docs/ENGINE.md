@@ -73,7 +73,9 @@ attention caches as the context grows.
 
 ## KV cache
 
-`--kv` selects the format of the K and V attention caches.
+`--kv` selects the format of the K and V attention caches. There are three formats: `q4_0`, `q8_0`
+and `fp16`. Nothing else. `--kv int8` and `--kv int8k` stop at load with a sentence naming the
+formats that work; those two belong to Gemma 4 and are not this engine's.
 
 | value | bytes a row | families | notes |
 | --- | ---: | --- | --- |
@@ -84,6 +86,12 @@ attention caches as the context grows.
 - The engine default is `q4_0` for `qwen35moe`, `clover_moe`, `flint` and Inkling-2. `--kv fp16` and
   `--kv q8_0` are the opt-in exception. The engine refuses a format a family does not have and
   names the ones it does.
+- All three formats are accepted on every lane and are expected to agree; only lane 86 has a run
+  record, so agreement on the other lanes is unproven. What differs is the unit the work runs on.
+  `fp16` is correct on 6.0 and 6.1 but slow: 6.1 runs half arithmetic at 1/64 of fp32, so a long
+  context costs far more there. `q8_0` on 6.1 and 7.5 takes the int8 dot-product (DP4A) tier,
+  which is the fast unit on those lanes. The advice that `q8_0` is faster than `q4_0` on 6.1 is a
+  hardware argument, not a measured number on this rig (PENDING).
 - Inkling-2 accepts `q8_0` and `fp16`, but no speed or quality number is recorded for those two
   lanes here (PENDING); `q4_0` is its tested format, and the lab preset uses it.
 - A q4_0 row in the engine log reads `q4_0 KV cache: 576 bytes a row`: K and V for one
@@ -91,6 +99,14 @@ attention caches as the context grows.
 
 `--kv-whole` gives the attention caches VRAM for the whole context at load. Without it, the
 caches grow with the conversation and the expert cache holds the VRAM until then.
+
+## FP4 weights
+
+MXFP4 and NVFP4 are weight formats, not cache formats. Lanes 12.0 and 12.1 are built with the `a`
+target that the FP4 tensor instructions need; 10.0 and 10.3 are not in this build, so an MXFP4 file
+there takes the int8 tiles. Decode from an FP4 file is integer math on every lane, RTX 50
+included: the FP4 tensor cores are used only while a prompt is read, never while tokens are
+written. No FP4 speed on 10.0, 10.3, 12.0 or 12.1 is measured here (PENDING).
 
 ## Context
 
@@ -119,12 +135,18 @@ the next tokens and checks the guesses in the same pass.
 | `--no-draft` | off | do not run the block that guesses ahead |
 | `--draft-model FILE` | none | take the nextn block from another file of the same model, when `--model` has none |
 
-The model's own nextn block is the drafter. `--draft-model` covers the case where the block lives
-in a separate file of the same model; the lab does not write it. A Qwen file without a block runs
-without guessing.
+MTP and a draft head are two different things. MTP is a block inside the model file: Qwen3.6 and
+Cyber-Tiel carry it, and it predicts the next tokens from the same weights. A draft head is a
+separate small model that proposes tokens; the engine uses one only when the model file has no MTP
+block. `--draft-model` names that separate file: for Qwen3.6 the same family and vocabulary, for
+Inkling 2 a dflash file, which also needs `--kv q4_0`. Flint has neither.
 
-Flint has no draft block. Inkling-2 has a DSpark drafter, but this fork ships without it: the
-measured gain was zero at long context and it costs VRAM.
+The lab resolves a drafter the way it resolves a projector: the model's folder first, then a
+subfolder, the folder above, then a nearby folder, with a shared name token breaking a tie. A file
+pairs only when its name carries a draft marker, it is under 200 MB and under a quarter of the
+model, and its family and vocabulary match. The editor's `draft file` row lists the candidates,
+marks the one in use with `*`, and says why a candidate is refused. A drafter with a window of one
+is inert, so applying one raises the window.
 
 ## CPU threads and core pinning
 
@@ -177,6 +199,11 @@ below-normal priority when no core is free. A vision section's `"gpu"` key is ig
 
 The lab builds the encoder when the `pictures` setting is on and the model has an mmproj file.
 
+A projector belongs to the folder the model sits in. One projector beside several quants serves
+them all; a projector in a sibling model's folder is never used. The editor's `mmproj` field opens
+a picker that lists the files near the model, nearest first, as `folder/file.gguf`, so a wrong
+pairing can be seen and corrected. A family with no picture path cannot be given one.
+
 ## Serving
 
 Start one engine as a server:
@@ -220,3 +247,20 @@ That line is the only source for a speed number on this project.
   sibling lists from sysfs and pins the process there.
 - The engine loads one model at a time. The server serialises requests or batches them; it does
   not hold two models.
+
+### When it refuses to start
+
+The engine checks the card, the driver and the memory plan before it loads a model. Each answer is
+one sentence, printed before the model is touched:
+
+- The card's major version is newer than every machine code version in the binary. Running the
+  older code from PTX would take fallback paths the launch was not sized for, so the engine stops
+  and names the newest architecture it carries. `STRATA_ALLOW_PTX_JIT=1` overrides this, with a
+  warning line.
+- The NVIDIA driver supports an older CUDA than the one the engine was built against. The first
+  kernel would fail with an error that names no version, so the engine prints both versions and
+  stops.
+- The card's compute capability is not one of the twelve lanes the engine builds for. The engine
+  lists the lanes and stops; rebuild for the card's own lane.
+- The start needs more memory than the card has free. On GB10 it needs more than 85 percent of the
+  shared pool, because that pool is shared with the CPU. The engine prints both figures and stops.

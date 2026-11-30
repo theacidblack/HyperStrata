@@ -14,7 +14,8 @@
 # must run on the device itself.
 function Get-EngineArchTable {
     return [ordered]@{
-        "61"  = "GTX 10, P100"
+        "60"  = "P100 (experimental)"
+        "61"  = "GTX 10 (experimental)"
         "70"  = "V100 (experimental)"
         "75"  = "GTX 16, RTX 20, T4"
         "80"  = "A100, A30"

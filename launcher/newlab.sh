@@ -1,22 +1,48 @@
 #!/usr/bin/env bash
+# HyperStrata lab - Linux and macOS entry. No PowerShell.
+# Creates a venv outside the repository on first run, then starts the same Textual app.
 set -eu
+
 HERE="$(cd "$(dirname "$0")" && pwd)/newlab"
 VENV="${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv"
+MARKER="$VENV/.hyperstrata-lab-v1"
+
+py_ok() {
+    command -v "$1" >/dev/null 2>&1 &&
+        "$1" -c 'import sys; raise SystemExit(sys.version_info < (3, 11))' >/dev/null 2>&1
+}
+
 PY=""
 for candidate in python3.13 python3.12 python3.11 python3 python; do
-  if command -v "$candidate" >/dev/null 2>&1 &&
-     "$candidate" -c 'import sys; raise SystemExit(sys.version_info < (3, 11))' >/dev/null 2>&1; then
-    PY="$candidate"
-    break
-  fi
+    if py_ok "$candidate"; then PY="$candidate"; break; fi
 done
+
 if [ -z "$PY" ]; then
-  echo "Python 3.11 or newer is required." >&2
-  exit 1
+    echo "hyper lab: Python 3.11 or newer is required." >&2
+    echo "hyper lab: install it with your package manager, for example:" >&2
+    echo "  Debian/Ubuntu: sudo apt install python3 python3-venv" >&2
+    echo "  Fedora:        sudo dnf install python3" >&2
+    echo "  Arch:          sudo pacman -S python" >&2
+    exit 1
 fi
+
 if [ ! -x "$VENV/bin/python" ]; then
-  "$PY" -m venv "$VENV"
-  "$VENV/bin/python" -m pip install -q -r "$HERE/requirements.txt"
+    if ! "$PY" -m venv "$VENV" 2>/dev/null; then
+        echo "hyper lab: python3 -m venv failed. Install the venv module:" >&2
+        echo "  Debian/Ubuntu: sudo apt install python3-venv" >&2
+        exit 1
+    fi
 fi
+
+if [ ! -f "$MARKER" ]; then
+    if ! "$VENV/bin/python" -m pip install --disable-pip-version-check -q \
+        -r "$HERE/requirements.txt"; then
+        echo "hyper lab: could not install the UI packages into $VENV" >&2
+        echo "hyper lab: check the network, or run: $VENV/bin/python -m pip install -r $HERE/requirements.txt" >&2
+        exit 1
+    fi
+    : > "$MARKER"
+fi
+
 cd "$HERE"
 exec "$VENV/bin/python" -m strata_lab "$@"

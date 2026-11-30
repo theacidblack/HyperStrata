@@ -1,6 +1,6 @@
-﻿# Strata Engine - top-level build (P1.S1).
+# Strata Engine - top-level build (P1.S1).
 #
-# Targets (phase-1 Ă‚Â§P1.S1): `strata_artifact` (no CUDA dependency), `tests`.  `strata_plan` and the C++
+# Targets (phase-1 P1.S1): `strata_artifact` (no CUDA dependency), `tests`.  `strata_plan` and the C++
 # `strata-pack` are added when their sources exist - a target with no sources would make the build graph
 # claim something the tree does not have, which is worse than an absent target.
 #
@@ -114,13 +114,24 @@ if(STRATA_ENABLE_CUDA)
   if(MSVC AND STRATA_EXPERIMENTAL_SM60 AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
     set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
   endif()
+  # B1: some CMake versions seed CMAKE_CUDA_ARCHITECTURES in the cache when the language is enabled, which
+  # makes "did the caller pass a value?" unanswerable afterwards.  Record the answer before that seed exists.
+  set(_strata_cuda_archs_arg "${CMAKE_CUDA_ARCHITECTURES}")
   enable_language(CUDA)
   # `enable_language(CUDA)` gives the .cu compile rules but NOT the imported targets, so `CUDA::cudart` has to
   # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
   find_package(CUDAToolkit REQUIRED)
   option(STRATA_EXPERIMENTAL_SM60 "community build for GPUs below compute capability 7.5: Pascal sm_60, Volta sm_70 (#236)" OFF)
-  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  if(NOT _strata_cuda_archs_arg STREQUAL "")
+    # The caller's value wins as it stands: `86`, `86-real` (the lab's form), a list `75;86`, or `native`
+    # for the card in this machine (CMake resolves `native`; the card must be present at configure time).
+    set(CMAKE_CUDA_ARCHITECTURES "${_strata_cuda_archs_arg}" CACHE STRING "CUDA architectures" FORCE)
+  else()
+    # Nothing passed: keep the documented default (RTX 50) rather than the toolkit's own default, so a fresh
+    # configure on Windows or Linux always lands on a value this tree accepts.
     set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures" FORCE)
+    message(STATUS "Strata: no CMAKE_CUDA_ARCHITECTURES given; using 120 (RTX 50). Pass "
+                   "-DCMAKE_CUDA_ARCHITECTURES=<value>, or `native` for the card in this PC, for another card.")
   endif()
   foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
     string(REGEX REPLACE "-.*$" "" _base "${_a}")     # 120-real / 120-virtual are still 120
@@ -1658,6 +1669,27 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                       "the toolkit's bin on PATH at run time")
     endif()
     install(TARGETS hyper RUNTIME DESTINATION .)
+  elseif(UNIX AND STRATA_ENABLE_CUDA)
+    # B2: on Linux cuBLAS stays a shared library.  The install tree carries that pair beside hyper and hyper
+    # finds it through $ORIGIN, so a `cmake --install` prefix runs without LD_LIBRARY_PATH and without the
+    # toolkit on the machine.  Only these two libraries are copied, never the rest of the toolkit.
+    set(_strata_cublas_sos "")
+    if(CUDAToolkit_LIBRARY_DIR)
+      file(GLOB _found "${CUDAToolkit_LIBRARY_DIR}/libcublas.so*" "${CUDAToolkit_LIBRARY_DIR}/libcublasLt.so*")
+      if(_found)
+        list(APPEND _strata_cublas_sos ${_found})
+        list(REMOVE_DUPLICATES _strata_cublas_sos)
+      endif()
+    endif()
+    set_target_properties(hyper PROPERTIES INSTALL_RPATH "\$ORIGIN")
+    install(TARGETS hyper RUNTIME DESTINATION .)
+    if(_strata_cublas_sos)
+      install(FILES ${_strata_cublas_sos} DESTINATION .)
+      message(STATUS "Strata: installing cuBLAS beside hyper: ${_strata_cublas_sos}")
+    else()
+      message(WARNING "Strata: no libcublas under '${CUDAToolkit_LIBRARY_DIR}'; hyper will need the toolkit's "
+                      "lib64 on LD_LIBRARY_PATH at run time")
+    endif()
   endif()
   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
   add_executable(poly_expert_parity src/hyper/expert_parity.cpp src/hyper/cpu_experts.cpp src/hyper/kernels.cu)

@@ -131,11 +131,17 @@ portable switch is forced off in `CMakeLists.txt`; passing `-DSTRATA_PORTABLE=ON
 `GGML_NATIVE=ON` lets the compiler use the CPU's own instruction set. It is the setting the lab
 uses.
 
+The engine's own kernels have an AVX2 floor. A CPU from before AVX2 needs the experimental floor:
+`-DSTRATA_ISA_FLOOR=avx` (Sandy/Ivy Bridge class, AVX without AVX2) or `-DSTRATA_ISA_FLOOR=none`
+(SSE4.2 and POPCNT, Nehalem/Westmere class). The lab reads the CPU and passes the right value by
+itself; a `STRATA_ISA_FLOOR` you type in the build's extra options wins. A CPU with AVX2 needs
+nothing.
+
 ## 7. Use the lab instead
 
-`hyper_lab.bat` is the only entry point. It detects the card and the CPU, writes the same
-commands, builds, and then starts a model. Use the manual steps above only when you build
-without the lab.
+`hyper_lab.bat` is the only entry point on Windows, `hyper_lab.sh` on Linux. It detects the card
+and the CPU, writes the same commands, builds, and then starts a model. Use the manual steps above
+only when you build without the lab.
 
 The lab also builds the picture encoder when the `pictures` setting is on. That encoder is a
 separate program from `tools/vision`.

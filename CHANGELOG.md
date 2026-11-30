@@ -12,6 +12,9 @@
   from `nvidia-smi`, CPU and RAM from `/proc`; a stage is a batch on Windows and a `/bin/sh` script
   on Linux; the build and private-Python tasks write that shell's lines; a stop reads `/proc` and
   walks the tree, with `ss` or `lsof` naming the port owner. The one TUI is unchanged.
+- 2026-11-30: The lab reads the CPU's instruction set and lowers the engine's AVX2 floor by itself:
+  `STRATA_ISA_FLOOR=avx` for an AVX-only CPU, `none` for SSE4.2 and POPCNT. An explicit value in
+  the build's extra options wins.
 - 2026-11-30: The lab builds the Pascal and Volta lanes on both OSes. For `60`, `61` and `70` it
   picks a CUDA 12.x toolkit from that toolkit's own `nvcc`, passes
   `-DSTRATA_EXPERIMENTAL_SM60=ON`, and stops with the reason when only CUDA 13 is installed. On

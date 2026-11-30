@@ -91,7 +91,6 @@ $script:ScreenKeyMap = @{
             @{ Key = "e"; Action = "extra"; HintKey = "e"; Hint = "extra"; Class = "secondary" }
             @{ Key = "u"; Action = "update-engine"; HintKey = "u"; Hint = "update engine"; Class = "secondary" }
             @{ Key = "r"; Action = "restart-model"; HintKey = "r"; Hint = "restart model"; Class = "secondary" }
-            @{ Key = "m"; Action = "pascal"; HintKey = "m"; Hint = "pascal"; Class = "secondary" }
             @{ Key = "l"; Action = "engine-list"; HintKey = "l"; Hint = "list"; Class = "secondary" }
         )
     }

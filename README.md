@@ -76,8 +76,8 @@ on the device and have never been verified, so a card that reports one is refuse
 
 Only `86` (RTX 30) is proven on this rig: a build exists, a model ran, and the numbers were
 recorded. Every other lane builds from the same source; no run was measured here, so no speed
-is known for those cards. The `60`, `61` and `70` builds are experimental: they need a
-CUDA 12.x toolkit and `-DSTRATA_EXPERIMENTAL_SM60=ON`.
+is known for those cards. The `60`, `61` and `70` builds are experimental: they need a CUDA 12.x
+toolkit, and the lab adds `-DSTRATA_EXPERIMENTAL_SM60=ON` by itself when the arch is below 7.5.
 
 On Windows, a card at compute 7.5 or above uses the Visual Studio generator. A card below it
 needs the Ninja generator, the CUDA 12.x compiler pinned by path, and the Visual Studio

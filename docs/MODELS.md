@@ -192,7 +192,7 @@ SUPPORTED-BY-CONFIG means the build gate, the toolkit support and a real code pa
 run was made here. EXPERIMENTAL means the lane builds only with the opt-in flag: 60, 61 and 70.
 The lab does not offer the two aarch64 Jetson modules, Xavier (`72`) and Thor (`110`): they need a
 build on the device, that build has never been made, and a card that reports one is refused.
-A value below 75 is refused unless `STRATA_EXPERIMENTAL_SM60=ON`; a value below 60 is always
+A value below 75 makes the lab add `-DSTRATA_EXPERIMENTAL_SM60=ON` by itself; a value below 60 is always
 refused. A compile-only build is recorded for 60, 61 and 70 on CUDA 12.4, and for 75, 80, 90, 100,
 103 and 121 on CUDA 13.3.
 

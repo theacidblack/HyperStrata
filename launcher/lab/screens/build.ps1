@@ -74,7 +74,6 @@ function Set-BuildArchChoice($choice) {
     # choice cannot leave a 1080 on the Visual Studio generator.
     $b.Cuda = "auto"
     $b.Generator = "auto"
-    $b.Sm60 = "auto"
     Save-BuildConfig $b
     $plan = Get-BuildPlan (Get-SpecsCached) $b
     if ($plan.Blockers.Count -gt 0) { Toast $plan.Blockers[0] } else { Toast (Format-PlanShort $plan) }
@@ -289,10 +288,10 @@ function Screen-Build($lay) {
     $genTail = "   G changes it"
     if ("$($b.Generator)" -eq "auto") { $genTail = (Mute ("   resolves to " + $plan.Generator + "   G changes it")) }
     [void]$body.Add((Field "generator" ((C $script:Text "$($b.Generator)") + $genTail)))
-    if ($plan.NeedsSm60 -or "$($b.Sm60)" -ne "auto") {
-        $smVal = "$($b.Sm60)"
-        if ($smVal -eq "auto") { $smVal = "auto (on for this arch)" }
-        [void]$body.Add((Field "sm60" ((C $script:Text $smVal) + (Mute "   M changes it"))))
+    # The Pascal/Volta code is not a setting: the arch list decides it. A card
+    # below 7.5 always gets it, and the page says so under the lane list.
+    if ($plan.NeedsSm60) {
+        [void]$body.Add((Field "pascal code" ((C $script:Text "on") + (Mute "   added by the arch below 7.5"))))
     }
     [void]$body.Add((Field "jobs" ((C $script:Text $b.Jobs) + (Mute "   J changes it"))))
     $dirTail = "   F changes it"
@@ -464,21 +463,6 @@ function Handle-BuildKey($k) {
         Save-BuildConfig $b
         $plan = Get-BuildPlan $specs $b
         if ($plan.Blockers.Count -gt 0) { Toast $plan.Blockers[0] } else { Toast ("generator " + $plan.Generator) }
-        return $true
-    }
-    if ($kc -eq "M") {
-        $needs = $false
-        foreach ($x in @(Get-ArchBases "$($b.Arch)")) { if ($x -lt 75) { $needs = $true } }
-        if (-not $needs -and "$($b.Sm60)" -eq "auto") {
-            Toast "the Pascal/Volta code only matters below compute 7.5"
-            return $true
-        }
-        $cycle = @("auto", "on", "off")
-        $cur = "$($b.Sm60)"
-        $i = [Array]::IndexOf($cycle, $cur)
-        $b.Sm60 = "$($cycle[($i + 1) % $cycle.Count])"
-        Save-BuildConfig $b
-        Toast ("Pascal/Volta code " + $b.Sm60)
         return $true
     }
     if ($kc -eq "P") { Open-ArchList; return $true }

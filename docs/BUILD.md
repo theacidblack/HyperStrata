@@ -50,7 +50,8 @@ build on the device and have never been verified; a card that reports one is ref
 - RTX 50 code needs CUDA 13.0 or newer. An older toolkit builds code that can fail on long
   prompts.
 - CUDA 13 removed `sm_60`, `sm_61` and `sm_70`. A GTX 10 or V100 build needs a CUDA 12.x toolkit.
-- A value below `75` is refused unless `STRATA_EXPERIMENTAL_SM60=ON` is set. A value below `60`
+- A value below `75` makes the lab add `-DSTRATA_EXPERIMENTAL_SM60=ON` by itself; there is no
+  switch to set. A value below `60`
   is always refused. `60`, `61`, `70` and `72` with the flag are the lanes below the floor.
 - The status per lane: PROVEN on `86` only; SUPPORTED-BY-CONFIG on all the others; EXPERIMENTAL
   on `60`, `61`, `70` and `72`.

@@ -817,17 +817,10 @@ function Get-BuildPlan($specs, $b) {
         if ($x -lt 75) { $needsSm60 = $true }
         if ($x -lt 60) { $blockers += ("arch " + $archText + " is below compute 6.0; this engine needs a card at 6.0 or above") }
     }
-
-    $smWant = "$($b.Sm60)"
-    if ($smWant -notin @("auto", "on", "off")) { $smWant = "auto" }
+    # The experimental Pascal/Volta code is not a user setting: an arch below 7.5
+    # needs it, so the plan adds it. A saved sm60 value from an older build file
+    # is ignored.
     $sm60On = $needsSm60
-    if ($smWant -eq "on") { $sm60On = $true }
-    if ($smWant -eq "off") { $sm60On = $false }
-    if ($needsSm60 -and -not $sm60On) {
-        $blockers += ("arch " + $archText + " is below compute 7.5 and needs the Pascal/Volta code; press M and set it to auto or on")
-    } elseif ($sm60On -and -not $needsSm60) {
-        $notes += "the Pascal/Volta code is on for an arch that does not need it; the build only adds that code"
-    }
 
     # Toolkit: auto takes the newest one that lists every arch in the list.
     $all = @(Get-CudaToolkits)

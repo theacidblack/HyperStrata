@@ -81,7 +81,8 @@ $script:ScreenKeyMap = @{
             @{ Key = "o"; Action = "tuned"; HintKey = "o"; Hint = "tuned"; Class = "secondary" }
             @{ Key = "n"; Action = "new-build"; HintKey = "n"; Hint = "new"; Class = "secondary" }
             @{ Key = "x"; Action = "clean-build"; HintKey = "x"; Hint = "delete build folder (asks)"; Class = "destructive"; NeedsConfirm = $true }
-            @{ Key = "1-6"; Action = "preset"; HintKey = "1-6"; Hint = "preset"; Class = "secondary" }
+            @{ Key = "1-9"; Action = "preset"; HintKey = "1-9"; Hint = "preset"; Class = "secondary" }
+            @{ Key = "p"; Action = "preset-page"; HintKey = "p"; Hint = "preset page"; Class = "secondary" }
             @{ Key = "c"; Action = "cuda-arch"; HintKey = "c"; Hint = "cuda"; Class = "secondary" }
             @{ Key = "j"; Action = "jobs"; HintKey = "j"; Hint = "jobs"; Class = "secondary" }
             @{ Key = "f"; Action = "build-folder"; HintKey = "f"; Hint = "folder"; Class = "secondary" }
@@ -475,6 +476,20 @@ function Show-ArchCheck {
         $got = Get-ArchFamily $pf
         CheckA ("preset family " + $pf + " has a registry row") ($got -ne "")
         CheckA ("preset family " + $pf + " resolves to a known family") ($fams -contains $got)
+    }
+    # Every advertised lane must be one key away on the Build page. The audit
+    # found the TUI offering six presets while the build table offered fourteen.
+    $probe = [pscustomobject]@{ Arch = "86"; ArchReal = "86-real" }
+    $laneKeys = @()
+    foreach ($pg in @(1, 2)) {
+        $pset = @(Get-BuildPresets $probe $pg)
+        CheckA ("preset page " + $pg + " has a key for every entry") (@($pset | Where-Object { -not "$($_[0])" }).Count -eq 0)
+        $pk = @($pset | ForEach-Object { "$($_[0])" })
+        CheckA ("preset page " + $pg + " keys are unique") ((@($pk | Sort-Object -Unique)).Count -eq $pk.Count)
+        foreach ($p in $pset) { $laneKeys += "$($p[2])" }
+    }
+    foreach ($lane in @("60", "61", "70", "72", "75", "80", "86", "89", "90", "100", "103", "110", "120", "121")) {
+        CheckA ("preset covers arch " + $lane) (@($laneKeys | Where-Object { $_ -match ("^" + $lane + "(-|$)") }).Count -gt 0)
     }
     $ok = ([int]$script:ArchBad -eq 0)
     if ($ok) { Write-Host ("archs ok: " + [int]$script:ArchChecks + " checks") }

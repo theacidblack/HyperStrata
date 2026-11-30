@@ -23,9 +23,24 @@ function Add-BuildCmd($body, [string]$label, [string]$text, [int]$width) {
     else { [void]$body.Add($gut + $pad + (C $script:Log $rest)) }
 }
 
-function Get-BuildPresets($specs) {
+function Get-BuildPresets($specs, [int]$page = 1) {
     $card = "$($specs.ArchReal)"
     if (-not $card) { $card = "$($specs.Arch)" }
+    if ($page -eq 2) {
+        # Every lane the engine builds for, not only the six desktop ones. The
+        # second page carries the datacenter and embedded cards.
+        return @(
+            @("1", "P100 Pascal", "60-real"),
+            @("2", "V100 Volta", "70-real"),
+            @("3", "Jetson Xavier", "72-real"),
+            @("4", "A100 Ampere", "80-real"),
+            @("5", "H100 Hopper", "90-real"),
+            @("6", "B100 Blackwell", "100-real"),
+            @("7", "B300 Blackwell", "103-real"),
+            @("8", "Jetson Thor", "110-real"),
+            @("9", "GB10 DGX Spark", "121-real")
+        )
+    }
     return @(
         @("1", "Pascal GTX 10", "61-real"),
         @("2", "RTX 20 Turing", "75-real"),
@@ -207,8 +222,13 @@ function Screen-Build($lay) {
     [void]$body.Add((Pad (Mute $cost)))
 
     [void]$body.Add("")
+    $page = 1
+    if ("$script:BuildPresetPage" -eq "2") { $page = 2 }
+    $pageNote = "page 1 of 2: desktop cards. P shows the datacenter and embedded lanes."
+    if ($page -eq 2) { $pageNote = "page 2 of 2: datacenter and embedded cards. P goes back to the desktop lanes." }
     [void]$body.Add((Section "ONE-KEY PRESETS"))
-    $presets = @(Get-BuildPresets $specs)
+    [void]$body.Add((Pad (Mute $pageNote)))
+    $presets = @(Get-BuildPresets $specs $page)
     $badPresets = @()
     foreach ($p in $presets) {
         $prob = Get-PresetProblem $p[2]
@@ -364,8 +384,15 @@ function Handle-BuildKey($k) {
         Toast ("Pascal/Volta code " + $b.Sm60)
         return $true
     }
-    if ($kc -match '^[1-6]$') {
-        $presets = @(Get-BuildPresets $specs)
+    if ($kc -eq "P") {
+        if ("$script:BuildPresetPage" -eq "2") { $script:BuildPresetPage = 1 } else { $script:BuildPresetPage = 2 }
+        $script:BuildOff = 0
+        return $true
+    }
+    if ($kc -match '^[1-9]$') {
+        $page = 1
+        if ("$script:BuildPresetPage" -eq "2") { $page = 2 }
+        $presets = @(Get-BuildPresets $specs $page)
         $p = @($presets | Where-Object { $_[0] -eq $kc })[0]
         if (-not $p -or -not $p[2]) { Toast "this PC reports no compute capability; press C and set the arch"; return $true }
         # A preset resolves the whole chain again, so a saved generator choice

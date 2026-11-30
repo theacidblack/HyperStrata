@@ -905,6 +905,7 @@ if ($PerfTest) {
     # The paint cost of one finished Build page: rows and diff only, so the
     # number says what a repaint adds on top of the screen.
     $script:BuildOff = 0
+$script:BuildPresetPage = 1
     $page = Get-Screen $lay
     $script:TestCapture = New-Object System.Text.StringBuilder
     Paint $lay $page

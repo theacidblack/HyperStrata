@@ -54,11 +54,13 @@ build on the device and have never been verified; a card that reports one is ref
   switch to set. A value below `60`
   is always refused. `60`, `61`, `70` and `72` with the flag are the lanes below the floor.
 - The status per lane: PROVEN on `86` only; SUPPORTED-BY-CONFIG on all the others; EXPERIMENTAL
-  on `60`, `61`, `70` and `72`.
-- `72`, `110` and `121` are ARM systems on a chip with one memory pool. Build them on the device,
-  not on an x86 PC.
+  on `60`, `61` and `70`.
+- `121` is an ARM system on a chip with one memory pool. Build it on the device, not on an x86 PC.
 - 8 GB of VRAM and 32 GB of RAM are the target; 16 GB runs more slowly. This is not a requirement
   of the build.
+
+What each lane can and cannot do, and why the cache advice differs on Pascal, is in
+[GPU_LANES.md](GPU_LANES.md).
 
 ## 3. Build for a card other than this one
 
@@ -66,7 +68,7 @@ The build runs on any PC with the right toolkit. It does not need the card it is
 `hyper.exe` holds code only for the value you name. Put that file on the card's PC.
 
 The build and the architecture check are proven for `86`. A compile-only build is recorded here
-for `60`, `61`, `70` and `72` on CUDA 12.4, and for `75`, `80`, `90`, `100`, `103`, `110` and `121` on CUDA 13.3. No run has
+for `60`, `61` and `70` on CUDA 12.4, and for `75`, `80`, `90`, `100`, `103` and `121` on CUDA 13.3. No run has
 been made on hardware other than 86, so no speed number is known for those cards.
 
 For a GTX 10 (Pascal) card:
@@ -130,13 +132,32 @@ you name. Other cards are covered by the architecture list, never by a portable 
 portable switch is forced off in `CMakeLists.txt`; passing `-DSTRATA_PORTABLE=ON` has no effect.
 
 `GGML_NATIVE=ON` lets the compiler use the CPU's own instruction set. It is the setting the lab
-uses.
+uses by default (`cpu isa   auto`).
 
-The engine's own kernels have an AVX2 floor. A CPU from before AVX2 needs the experimental floor:
-`-DSTRATA_ISA_FLOOR=avx` (Sandy/Ivy Bridge class, AVX without AVX2) or `-DSTRATA_ISA_FLOOR=none`
-(SSE4.2 and POPCNT, Nehalem/Westmere class). The lab reads the CPU and passes the right value by
-itself; a `STRATA_ISA_FLOOR` you type in the build's extra options wins. A CPU with AVX2 needs
-nothing.
+A build for another PC names a floor with `-DSTRATA_ISA_FLOOR=<floor>`. The floors the engine can
+build for are the standard x86-64 levels, so the same value means the same thing on AMD and Intel:
+
+| floor | level | CPUs |
+| --- | --- | --- |
+| `avx512` | x86-64-v4 | Intel Xeon Skylake-X 2017+ / AMD Zen 4 2022+ |
+| `avx2` | x86-64-v3 | Intel Haswell 2013+ / AMD Zen 2017+ |
+| `avx` | AVX, no AVX2 | Intel Sandy/Ivy Bridge 2011-12 / AMD Bulldozer, Piledriver |
+| `none` | x86-64-v2 | Intel Nehalem 2008+ / AMD Bulldozer 2011+ (SSE4.2 + POPCNT) |
+
+The Build page lists all four, and `I` opens the checklist. Several ticked floors build for the
+oldest, so one engine runs on all of them. An `auto` build uses this PC's own set, which is what
+the lab picks by default; a CPU without AVX2 lowers the floor by itself. A `STRATA_ISA_FLOOR` you
+type in the build's extra options wins.
+
+The GPU picker owns the CUDA choice for the cards. `K` cycles `auto`, then each installed toolkit,
+newest first. `auto` resolves the newest toolkit that lists every ticked arch. A pinned toolkit
+greys every lane it cannot build and refuses the tick; switching to an older toolkit drops the
+ticks it cannot carry. `sm_100` and newer still need CUDA 13.0 even when an older nvcc lists them,
+because that is the support rule the build enforces.
+
+AVX-512 VNNI, VBMI, BF16 and AMX are not build floors: the engine's own kernels use them at run
+time, behind a CPUID check, and ggml's native build picks up what the host has. A floor binary
+therefore runs on that floor's CPUs and newer.
 
 ## 7. Use the lab instead
 

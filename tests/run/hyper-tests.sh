@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# tests/run/hyper-tests.sh - the control panel for tests/, on Linux and macOS.
+#
+#   tests/run/hyper-tests.sh              run the fast suite
+#   tests/run/hyper-tests.sh -l           list the catalogue
+#   tests/run/hyper-tests.sh gpu          run one folder
+#   tests/run/hyper-tests.sh -p           precommit: the suite plus the repository checks
+#
+# Exit 0 when every test passed, 1 when one failed, 2 on a usage error.  No test needs a GPU, a
+# model, a network or a server.
+set -u
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+tests_root="$(dirname "$here")"
+dev_root="$(dirname "$tests_root")"
+folders=(gpu isa arch quality speed overload edge prod)
+compiled=(gpu_lane_test cuda_arch_test lane_occupancy_test kv_footprint_test quant_roundtrip_test numerics_test capacity_guard_test tdr_budget_test)
+search=(build-check build-check/Release build/Release build build-hyper/Release build-hyper)
+
+list=0
+precommit=0
+filter=""
+for arg in "$@"; do
+    case "$arg" in
+        -l|--list) list=1 ;;
+        -p|--precommit) precommit=1 ;;
+        -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+        *) filter="$arg" ;;
+    esac
+done
+
+find_exe() {
+    local name="$1"
+    for dir in "${search[@]}"; do
+        if [ -x "$dev_root/$dir/$name" ]; then echo "$dev_root/$dir/$name"; return 0; fi
+    done
+    return 1
+}
+
+collect() {
+    for folder in "${folders[@]}"; do
+        [ -d "$tests_root/$folder" ] || continue
+        for f in "$tests_root/$folder"/*_test.py; do
+            [ -e "$f" ] || continue
+            echo "$folder/$(basename "$f")|py|$f"
+        done
+        for f in "$tests_root/$folder"/*_test.ps1; do
+            [ -e "$f" ] || continue
+            echo "$folder/$(basename "$f")|ps1|$f"
+        done
+    done
+    for name in "${compiled[@]}"; do
+        home="compiled"
+        for folder in "${folders[@]}"; do
+            if [ -f "$tests_root/$folder/$name.cpp" ]; then home="$folder"; break; fi
+        done
+        if exe=$(find_exe "$name"); then echo "$home/$name|exe|$exe"; else echo "$home/$name|missing|"; fi
+    done
+}
+
+entries=()
+while IFS= read -r line; do entries+=("$line"); done < <(collect)
+
+if [ "$list" = 1 ]; then
+    echo
+    echo "tests/ catalogue"
+    last=""
+    for e in "${entries[@]}"; do
+        name="${e%%|*}"
+        folder="${name%%/*}"
+        if [ "$folder" != "$last" ]; then echo; echo "  [$folder]"; last="$folder"; fi
+        echo "   $name"
+    done
+    echo
+    exit 0
+fi
+
+ran=0; failed=0; skipped=0; total="0.0"; fails=()
+for e in "${entries[@]}"; do
+    name="${e%%|*}"; rest="${e#*|}"; kind="${rest%%|*}"; path="${rest#*|}"
+    if [ -n "$filter" ] && [[ "$name" != *"$filter"* ]]; then continue; fi
+    if [ "$kind" = "missing" ]; then
+        skipped=$((skipped+1)); printf "  %-5s %6s  %-46s %s\n" "SKIP" "-" "$name" "not built"; continue
+    fi
+    start=$(date +%s%N)
+    out=""
+    case "$kind" in
+        py) out=$(python3 "$path" 2>&1) ;;
+        ps1) out=$(pwsh -NoProfile -File "$path" 2>&1) ;;
+        exe) out=$("$path" 2>&1) ;;
+    esac
+    code=$?
+    end=$(date +%s%N)
+    secs=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.2f",(b-a)/1e9}')
+    total=$(awk -v a="$total" -v b="$secs" 'BEGIN{printf "%.2f",a+b}')
+    tail=$(echo "$out" | grep -v '^$' | tail -n 1)
+    ran=$((ran+1))
+    if [ "$code" -eq 0 ]; then
+        printf "  %-5s %6ss  %-46s %s\n" "ok" "$secs" "$name" "$tail"
+    else
+        failed=$((failed+1)); fails+=("$name")
+        printf "  %-5s %6ss  %-46s %s\n" "FAIL" "$secs" "$name" "$tail"
+    fi
+done
+
+if [ "$precommit" = 1 ]; then
+    echo
+    echo "repository checks"
+    if git -C "$dev_root" -c core.whitespace=cr-at-eol diff --check >/dev/null 2>&1; then
+        echo "  ok    git diff --check"
+    else
+        echo "  FAIL  git diff --check"; failed=$((failed+1)); fails+=("git diff --check")
+    fi
+    staged=$(git -C "$dev_root" diff --cached --name-only 2>/dev/null | grep -E '(^|/)build[^/]*/|\.(gguf|exe|dll|so|dylib|o|obj|lib)$' || true)
+    if [ -n "$staged" ]; then
+        echo "  FAIL  build output or a binary is staged"; failed=$((failed+1)); fails+=("staged")
+    else
+        echo "  ok    no build output staged"
+    fi
+fi
+
+echo
+printf "%s ran, %s failed, %s skipped, %ss\n" "$ran" "$failed" "$skipped" "$total"
+if [ "$failed" -gt 0 ]; then
+    echo "FAILED:"
+    for f in "${fails[@]}"; do echo "  $f"; done
+    exit 1
+fi
+exit 0

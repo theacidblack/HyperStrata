@@ -186,7 +186,11 @@ bool cpu_sse42_ok() {
 }
 
 const char* isa_floor_build() {
-#if defined(STRATA_ISA_FLOOR_AVX)
+#if defined(STRATA_ISA_FLOOR_AVX512)
+    return "avx512";
+#elif defined(STRATA_ISA_FLOOR_AVX2)
+    return "avx2";
+#elif defined(STRATA_ISA_FLOOR_AVX)
     return "avx";
 #elif defined(STRATA_ISA_FLOOR_NONE)
     return "sse4.2";

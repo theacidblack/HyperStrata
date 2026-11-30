@@ -22,14 +22,18 @@ endif()
 # switch is forced OFF: an old script may still pass -DSTRATA_PORTABLE=ON, and it has no effect.
 set(STRATA_PORTABLE OFF CACHE BOOL "always OFF: every build is native to this PC" FORCE)
 mark_as_advanced(STRATA_PORTABLE)
-# EXPERIMENTAL, opt-in: an engine for CPUs without AVX2 (#394, #595, #623), compiled on that PC.  ggml-cpu, which then
-# computes every CPU expert row, is built for this floor instead of AVX2 or the build host: "avx" (Sandy/Ivy Bridge:
-# AVX, no FMA/F16C/AVX2) or "none" (SSE4.2 + POPCNT: Nehalem/Westmere).  Strata's own AVX2/AVX-512 kernels stay in the
-# binary behind their CPU checks; the router lookahead gets an AVX1 kernel.  Empty (the default) changes nothing.
-set(STRATA_ISA_FLOOR "" CACHE STRING "experimental older-CPU build: empty (default, AVX2 floor), avx, or none (SSE4.2)")
-set_property(CACHE STRATA_ISA_FLOOR PROPERTY STRINGS "" avx none)
-if(NOT STRATA_ISA_FLOOR STREQUAL "" AND NOT STRATA_ISA_FLOOR STREQUAL "avx" AND NOT STRATA_ISA_FLOOR STREQUAL "none")
-  message(FATAL_ERROR "STRATA_ISA_FLOOR must be empty, avx or none (got '${STRATA_ISA_FLOOR}')")
+# The CPU instruction floor, for a build made for another PC or for a CPU this host's probe reads wrong.  ggml-cpu,
+# which then computes every CPU expert row, is built for this floor instead of the build host's instruction set:
+#   avx512  x86-64-v4: AVX-512F/CD/BW/DQ/VL (Intel Skylake-X 2017+, AMD Zen 4 2022+)
+#   avx2    x86-64-v3: AVX2, FMA, F16C, BMI2 (Intel Haswell 2013+, AMD Excavator 2015+ / Zen 2017+)
+#   avx     AVX without AVX2 (Intel Sandy/Ivy Bridge 2011-12, AMD Bulldozer/Piledriver 2011-12)
+#   none    x86-64-v2: SSE4.2 + POPCNT (Intel Nehalem 2008+, AMD Bulldozer 2011+)
+# Strata's own AVX-512/AVX2/AVX1 kernels stay in every binary behind their CPU checks; the router lookahead gets an
+# AVX1 kernel.  Empty (the default) keeps GGML_NATIVE, the old behaviour: the build host's own instruction set.
+set(STRATA_ISA_FLOOR "" CACHE STRING "CPU instruction floor: empty (native), avx512, avx2, avx, or none (SSE4.2)")
+set_property(CACHE STRATA_ISA_FLOOR PROPERTY STRINGS "" avx512 avx2 avx none)
+if(NOT STRATA_ISA_FLOOR MATCHES "^(|avx512|avx2|avx|none)$")
+  message(FATAL_ERROR "STRATA_ISA_FLOOR must be empty, avx512, avx2, avx or none (got '${STRATA_ISA_FLOOR}')")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -279,6 +283,24 @@ if(STRATA_BUILD_TESTS)
   add_executable(cuda_arch_test src/core/cuda_arch_test.cpp)
   target_include_directories(cuda_arch_test PRIVATE include)
   add_test(NAME cuda_arch_test COMMAND cuda_arch_test)
+  # the compute lanes the engine builds for: one limit per lane, and the memory refusal (no GPU)
+  add_executable(gpu_lane_test src/core/gpu_lane_test.cpp src/core/gpu_lane.cpp)
+  target_include_directories(gpu_lane_test PRIVATE include)
+  add_test(NAME gpu_lane_test COMMAND gpu_lane_test)
+  # tests/ - the suite's own laws: lanes, capacity, quality, watchdog.  No GPU, no model, no network.
+  # Every one of them is a pure host program so it runs on any machine that built the tree.
+  function(strata_add_suite_test name)
+    add_executable(${name} ${ARGN})
+    target_include_directories(${name} PRIVATE include)
+    add_test(NAME ${name} COMMAND ${name})
+    set_tests_properties(${name} PROPERTIES LABELS suite)
+  endfunction()
+  strata_add_suite_test(lane_occupancy_test tests/gpu/lane_occupancy_test.cpp src/core/gpu_lane.cpp)
+  strata_add_suite_test(kv_footprint_test tests/quality/kv_footprint_test.cpp src/core/gpu_lane.cpp)
+  strata_add_suite_test(quant_roundtrip_test tests/quality/quant_roundtrip_test.cpp)
+  strata_add_suite_test(numerics_test tests/quality/numerics_test.cpp)
+  strata_add_suite_test(capacity_guard_test tests/overload/capacity_guard_test.cpp src/core/gpu_lane.cpp)
+  strata_add_suite_test(tdr_budget_test tests/edge/tdr_budget_test.cpp src/core/gpu_lane.cpp)
   # the reader refuses a duplicate tensor name at open, naming it (a synthetic GGUF: no model, no GPU)
   add_executable(gguf_reader_test src/artifact/gguf_reader_test.cpp)
   target_link_libraries(gguf_reader_test PRIVATE strata_artifact)
@@ -354,12 +376,11 @@ if(STRATA_NATIVE_EXPERTS OR STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set(_strata_gg ${strata_llamacpp_SOURCE_DIR}/ggml)
 
     # MSVC has no /arch:SSE4.2 switch, and the pinned ggml asks for it whenever
-    # GGML_SSE42 is on.  That is exactly the STRATA_ISA_FLOOR=none build, so the
-    # one setting meant for a sub-AVX CPU could not configure at all.  x64 has
-    # SSE2 as its baseline and MSVC emits SSE4.2 intrinsics without an /arch
-    # switch, so the flag goes and the GGML_SSE42 define stays.  The patch is
-    # idempotent: it only replaces text that is still there.
-    if(MSVC AND STRATA_ISA_FLOOR STREQUAL "none")
+    # GGML_SSE42 is on — every floor turns it on, including avx/avx2/avx512.
+    # x64 has SSE2 as its baseline and MSVC emits SSE4.2 intrinsics without an
+    # /arch switch, so the flag goes and the GGML_SSE42 define stays.  The patch
+    # is idempotent: it only replaces text that is still there.
+    if(MSVC AND STRATA_ISA_FLOOR)
       set(_strata_ggml_cpu_cmake "${_strata_gg}/src/ggml-cpu/CMakeLists.txt")
       if(EXISTS "${_strata_ggml_cpu_cmake}")
         file(READ "${_strata_ggml_cpu_cmake}" _strata_ggml_cpu_text)
@@ -378,7 +399,7 @@ endif()
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/core/graph.cpp src/core/weights.cpp
-                               src/core/layout.cpp)
+                               src/core/layout.cpp src/core/gpu_lane.cpp)
   target_include_directories(strata_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   if(STRATA_ENABLE_CUDA AND STRATA_EXPERIMENTAL_SM60)
     # the runtime device check (src/core/device.cu) admits the cards this build was made for (#236)
@@ -979,9 +1000,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(ple_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   set(STRATA_PLE_FIXTURE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro" CACHE PATH
       "Directory containing required ple_in.bin and ple_out.bin parity fixtures")
-  add_test(NAME ple_parity COMMAND ple_parity --selftest
-    --in "${STRATA_PLE_FIXTURE_DIR}/ple_in.bin" --out "${STRATA_PLE_FIXTURE_DIR}/ple_out.bin"
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # The comment above is the rule: no fixtures, no test.  A tree without bench/micro must not register a test
+  # that can only fail; say so at configure time instead of printing a red line on every run.
+  if(EXISTS "${STRATA_PLE_FIXTURE_DIR}/ple_in.bin" AND EXISTS "${STRATA_PLE_FIXTURE_DIR}/ple_out.bin")
+    add_test(NAME ple_parity COMMAND ple_parity --selftest
+      --in "${STRATA_PLE_FIXTURE_DIR}/ple_in.bin" --out "${STRATA_PLE_FIXTURE_DIR}/ple_out.bin"
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  else()
+    message(STATUS "Strata: ple_parity not registered: no ple_in.bin/ple_out.bin in ${STRATA_PLE_FIXTURE_DIR}")
+  endif()
 
   # Plan v0.3 P7: INT8 KV storage vs a host reference and vs the FP16 path (GPU, synthetic, no model).
   add_executable(kv_q8_parity src/kernels/kv_q8_parity.cpp)
@@ -1209,21 +1236,29 @@ if(STRATA_NATIVE_EXPERTS)
   set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
   if(STRATA_ISA_FLOOR)
-    # the experimental older-CPU build (STRATA_ISA_FLOOR above): one ggml-cpu for the floor, ggml's "sandybridge"
-    # feature set (SSE4.2 + AVX) or SSE4.2 alone - not the build host's, which may be newer than the PC it runs on.
-    # From the Strata_Dirigo fork (rwkeyes).  ggml's defaults turn the rest on when GGML_NATIVE is off: all off here.
+    # A build for a named floor instead of this host: one ggml-cpu for that floor, never the build host's newer set.
+    # From the Strata_Dirigo fork (rwkeyes).  ggml's defaults turn the rest on when GGML_NATIVE is off: all off here,
+    # then the floor's own features on.  MSVC implies FMA/F16C under AVX2/AVX512 and has no AMX.
     set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
     set(GGML_CPU_ALL_VARIANTS OFF CACHE BOOL "" FORCE)
-    set(GGML_SSE42 ON CACHE BOOL "" FORCE)
-    if(STRATA_ISA_FLOOR STREQUAL "avx")
-      set(GGML_AVX ON CACHE BOOL "" FORCE)
-    else()
-      set(GGML_AVX OFF CACHE BOOL "" FORCE)
-    endif()
-    foreach(_f GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2 GGML_AVX_VNNI GGML_AVX512 GGML_AVX512_VBMI GGML_AVX512_VNNI
-               GGML_AVX512_BF16 GGML_AMX_TILE GGML_AMX_INT8 GGML_AMX_BF16)
+    foreach(_f GGML_SSE42 GGML_AVX GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2 GGML_AVX_VNNI
+               GGML_AVX512 GGML_AVX512_VBMI GGML_AVX512_VNNI GGML_AVX512_BF16
+               GGML_AMX_TILE GGML_AMX_INT8 GGML_AMX_BF16)
       set(${_f} OFF CACHE BOOL "" FORCE)
     endforeach()
+    set(GGML_SSE42 ON CACHE BOOL "" FORCE)
+    if(STRATA_ISA_FLOOR STREQUAL "avx" OR STRATA_ISA_FLOOR STREQUAL "avx2" OR STRATA_ISA_FLOOR STREQUAL "avx512")
+      set(GGML_AVX ON CACHE BOOL "" FORCE)
+    endif()
+    if(STRATA_ISA_FLOOR STREQUAL "avx2" OR STRATA_ISA_FLOOR STREQUAL "avx512")
+      set(GGML_AVX2 ON CACHE BOOL "" FORCE)
+      set(GGML_BMI2 ON CACHE BOOL "" FORCE)
+      set(GGML_FMA ON CACHE BOOL "" FORCE)
+      set(GGML_F16C ON CACHE BOOL "" FORCE)
+    endif()
+    if(STRATA_ISA_FLOOR STREQUAL "avx512")
+      set(GGML_AVX512 ON CACHE BOOL "" FORCE)
+    endif()
   else()
     set(GGML_NATIVE ON CACHE BOOL "" FORCE)
   endif()
@@ -1295,7 +1330,11 @@ if(STRATA_NATIVE_EXPERTS)
                                 "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
   endif()
   set_property(SOURCE src/kernels/cpu/iq_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_strata_avxvnni})
-  if(STRATA_ISA_FLOOR STREQUAL "avx")
+  if(STRATA_ISA_FLOOR STREQUAL "avx512")
+    target_compile_definitions(strata_kernels_cpu PRIVATE STRATA_ISA_FLOOR_AVX512=1)
+  elseif(STRATA_ISA_FLOOR STREQUAL "avx2")
+    target_compile_definitions(strata_kernels_cpu PRIVATE STRATA_ISA_FLOOR_AVX2=1)
+  elseif(STRATA_ISA_FLOOR STREQUAL "avx")
     target_compile_definitions(strata_kernels_cpu PRIVATE STRATA_ISA_FLOOR_AVX=1)
   elseif(STRATA_ISA_FLOOR STREQUAL "none")
     target_compile_definitions(strata_kernels_cpu PRIVATE STRATA_ISA_FLOOR_NONE=1)
@@ -1830,7 +1869,8 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   set_tests_properties(poly_mmq_tiles_test PROPERTIES SKIP_RETURN_CODE 77)
   # the pool of the CPU experts, without a model
   add_executable(poly_workers_test src/hyper/workers_test.cpp src/hyper/cpu_experts.cpp)
-  target_include_directories(poly_workers_test PRIVATE ${_strata_gg}/include)
+  target_include_directories(poly_workers_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper
+                                                        ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gg}/include)
   target_link_libraries(poly_workers_test PRIVATE ggml-cpu ggml-base Threads::Threads)
   add_test(NAME poly_workers_test COMMAND poly_workers_test)
   # the card's MXFP4 product against ggml's dequantizer on random blocks, without a model; needs a card, run by hand

@@ -627,10 +627,13 @@ if ($FrameTest) {
         [void]$modes.Add(@{ M = "onboard"; T = "Launchers"; N = "onboard welcome"; O = "welcome" })
         [void]$modes.Add(@{ M = "onboard"; T = "Launchers"; N = "onboard engine"; O = "engine" })
         [void]$modes.Add(@{ M = "context"; T = "Launchers"; N = "context" })
+        [void]$modes.Add(@{ M = "tab"; T = "Build"; N = "arch picker"; A = $true })
         foreach ($case in $modes) {
             $script:Mode = $case.M
             $script:Tab = $case.T
             $script:Onboard = $null
+            $script:ArchPick = $false
+            if ($case.A) { $script:ArchPick = $true; $script:ArchSel = 0 }
             if ($case.M -eq "onboard") { $script:Onboard = @{ Step = $case.O } }
             if ($case.M -eq "context") { $script:CtxIndex = 0; $script:CtxSel = 2 }
             $page = Get-Screen $lay
@@ -905,7 +908,8 @@ if ($PerfTest) {
     # The paint cost of one finished Build page: rows and diff only, so the
     # number says what a repaint adds on top of the screen.
     $script:BuildOff = 0
-$script:BuildPresetPage = 1
+$script:ArchPick = $false
+$script:ArchSel = 0
     $page = Get-Screen $lay
     $script:TestCapture = New-Object System.Text.StringBuilder
     Paint $lay $page

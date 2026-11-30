@@ -560,12 +560,14 @@ function Handle-Key($k) {
     if ($script:Mode -eq "tab") {
         # The engine list and the core picker are tab overlays; only a tab page
         # can hand them a key. The engine list is drawn first, so it wins.
+        if ($script:ArchPick) { [void](Handle-ArchListKey $k); return }
         if ($script:EnginePick) { [void](Handle-EngineListKey $k); return }
         if ($script:CorePick) { Handle-CorePickKey $k; return }
     } else {
-        if ($script:EnginePick -or $script:CorePick) {
+        if ($script:EnginePick -or $script:CorePick -or $script:ArchPick) {
             $script:EnginePick = $false
             $script:CorePick = $false
+            $script:ArchPick = $false
         }
         switch ($script:Mode) {
             "task"    { Handle-TaskKey $k; return }

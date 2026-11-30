@@ -553,7 +553,8 @@ function Get-Screen($lay) {
         "onboard" { $view = Screen-Onboard $lay }
         "context" { $view = Screen-Context $lay }
         default {
-            if ($script:EnginePick) { $view = Screen-EngineList $lay }
+            if ($script:ArchPick) { $view = Screen-ArchList $lay }
+            elseif ($script:EnginePick) { $view = Screen-EngineList $lay }
             else { switch ($script:Tab) {
                 "Models"       { $view = Screen-Models $lay }
                 "Build"        { $view = Screen-Build $lay }

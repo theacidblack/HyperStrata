@@ -1135,8 +1135,16 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_test(NAME batch_rows_test COMMAND batch_rows_test)
 endif()
 
+set(_strata_x86 OFF)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|i[3-6]86)$")
+  set(_strata_x86 ON)
+endif()
+if(_strata_x86)
 add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp
             src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp)
+else()
+add_library(strata_kernels_cpu STATIC src/kernels/cpu/arm_placeholder.cpp)
+endif()
 target_include_directories(strata_kernels_cpu PUBLIC include)
 # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
@@ -1249,10 +1257,12 @@ if(STRATA_NATIVE_EXPERTS)
   endif()
   # part of strata_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
+  if(_strata_x86)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
                                            src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp
                                            src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp
                                            src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp)
+  endif()
   target_include_directories(strata_kernels_cpu PRIVATE ${_strata_gg}/src)
   if(MSVC)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
@@ -1700,7 +1710,9 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
         list(REMOVE_DUPLICATES _strata_cublas_sos)
       endif()
     endif()
-    set_target_properties(hyper PROPERTIES INSTALL_RPATH "\$ORIGIN")
+    # $ORIGIN on the build tree as well: the lab copies build/hyper to build/,
+    # not the install tree, and a build-only rpath points into the toolkit.
+    set_target_properties(hyper PROPERTIES INSTALL_RPATH "\$ORIGIN" BUILD_RPATH "\$ORIGIN")
     # The build tree needs the same pair: the lab copies build/hyper to build/ and does not
     # walk the toolkit, so the two libraries must sit beside the built engine already.
     if(_strata_cublas_sos)

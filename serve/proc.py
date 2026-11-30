@@ -21,15 +21,32 @@ def popen(what: str, args: list, **kw):
                           "with --vision no (see docs/TROUBLESHOOTING.md)") from e
         raise
 _engine_pid = 0                   # the model's process, so the encoder reads the set it really holds now
+def note_engine(pid: int) -> None:
+    """Remember the engine's process id (0 when it ended), so `engine_busy_cpus` reads the set it really holds."""
+    global _engine_pid
+    try:
+        _engine_pid = int(pid or 0)
+    except (TypeError, ValueError):
+        _engine_pid = 0
 def cpu_list_text(cpus: list[int]) -> str:
     """CPU numbers as Windows shows them: [10, 12, 14] is "10,12,14"."""
     return ",".join(str(c) for c in cpus)
 def physical_core_cpus() -> list[list[int]]:
     """The logical processors of each physical core, one list a core, in CPU order, from Windows itself
-    (GetLogicalProcessorInformationEx, RelationProcessorCore).  Empty when the OS will not say, and then nothing is
-    pinned."""
-    if not hasattr(ctypes, "WinDLL"):                  # Linux and macOS use sched_setaffinity, elsewhere
-        return []
+    (GetLogicalProcessorInformationEx, RelationProcessorCore).  On POSIX, from psutil's counts: Linux numbers a core's
+    siblings apart by the core count (CPU 0 and CPU 8 on a 8-core, 16-thread PC), so they are paired that way.  Empty
+    when the OS will not say, and then nothing is pinned."""
+    if not hasattr(ctypes, "WinDLL"):                  # Linux and macOS: psutil, when it is installed
+        try:
+            import psutil
+            logical = psutil.cpu_count(logical=True) or 0
+            physical = psutil.cpu_count(logical=False) or 0
+        except (ImportError, OSError, ValueError):
+            return []
+        if logical <= 0 or physical <= 0:
+            return []
+        per = max(1, logical // physical)
+        return [[i + k * physical for k in range(per) if i + k * physical < logical] for i in range(physical)]
     try:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.GetLogicalProcessorInformationEx.argtypes = [ctypes.c_uint32, ctypes.c_void_p,

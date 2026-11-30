@@ -17,8 +17,8 @@ from typing import Iterator, Protocol
 
 from serve import logit_bias as bias_api
 from serve.console import console, request_line, status_line
-from serve.proc import _timeout_env, popen
-from serve.winjob import contain
+from serve.proc import _timeout_env, note_engine, popen
+from serve.winjob import child_keys, contain, end_group, kill_group
 
 
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often (#1619)
@@ -45,6 +45,43 @@ def engine_frozen(base: tuple[float, int], now: tuple[float, int]) -> bool:
 VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
 VISION_ENCODE_S = _timeout_env("STRATA_VISION_ENCODE_S", 300.0)
 ENGINE_READY_S = _timeout_env("STRATA_ENGINE_READY_S", 900.0)
+# The spawn thread only starts a process, so this is a guard against a stuck fork, not a slow start.
+SPAWN_WAIT_S = _timeout_env("STRATA_SPAWN_S", 120.0)
+# A POSIX child's parent-death signal (winjob.child_keys) belongs to the thread that forked it, and a lazy start runs
+# in a request thread that ends with its connection.  The engine is therefore started from one long-lived thread, so
+# only the server's own end sends it SIGTERM.
+_SPAWN_Q: queue.Queue = queue.Queue()
+_SPAWN_LOCK = threading.Lock()
+_SPAWN_STARTED = False
+
+
+def _spawn_loop() -> None:
+    while True:
+        fn, box = _SPAWN_Q.get()
+        try:
+            box["proc"] = fn()
+        except BaseException as e:                      # noqa: BLE001 - handed back to the caller that asked
+            box["error"] = e
+        finally:
+            box["done"].set()
+
+
+def spawn_child(fn):
+    """Run a Popen call, `fn`, in the server's long-lived spawn thread on POSIX (and directly on Windows)."""
+    global _SPAWN_STARTED
+    if os.name == "nt":
+        return fn()
+    with _SPAWN_LOCK:
+        if not _SPAWN_STARTED:
+            threading.Thread(target=_spawn_loop, name="strata-spawn", daemon=True).start()
+            _SPAWN_STARTED = True
+    box = {"done": threading.Event()}
+    _SPAWN_Q.put((fn, box))
+    if not box["done"].wait(SPAWN_WAIT_S):
+        raise RuntimeError("the engine's start did not return in %d s: the spawn thread is stuck" % SPAWN_WAIT_S)
+    if "error" in box:
+        raise box["error"]
+    return box["proc"]
 class Engine(Protocol):
     max_context: int
     def generate(self, ids: list[int], max_new: int, sampling: dict, cancel: threading.Event) -> Iterator[int]: ...
@@ -533,10 +570,13 @@ class StrataEngine:
         pin = {}
         if cpus and hasattr(os, "sched_setaffinity"):    # replicas: this engine's own physical cores (serve/replicas.py)
             pin["preexec_fn"] = lambda: os.sched_setaffinity(0, cpus)
+        pin = child_keys(pin.get("preexec_fn"))          # POSIX: its own session, and SIGTERM when the server dies
         spawned_at = time.monotonic()
-        self.proc = popen("the PolyStrata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env, **pin)
+        self.proc = spawn_child(lambda: popen("the PolyStrata engine", [exe, "--serve", *args], cwd=cwd,
+                                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
+                                              text=True, encoding="utf-8", bufsize=1, env=env, **pin))
         contain(self.proc)                               # ends with the server, however it ends (Windows)
+        note_engine(self.proc.pid)                       # the encoder keeps off the cores the model holds
         # the READY read has a timeout (#1317): the lines come from a thread, up to READY, so the rest of the stream
         # stays for _pump (one reader at a time)
         ready_q: queue.Queue = queue.Queue()
@@ -566,10 +606,7 @@ class StrataEngine:
         loading.set()
         if self.max_context <= 0:
             if timed_out:                               # still loading, or hung: end it, so the turn is not held for good
-                try:
-                    self.proc.kill()
-                except OSError:
-                    pass
+                kill_group(self.proc)
             try:                                        # its pipes and our handle on its log (the log stays)
                 self.proc.wait(timeout=5)
                 self.proc.stdin.close()
@@ -578,6 +615,7 @@ class StrataEngine:
                     self.log.close()
             except (OSError, subprocess.TimeoutExpired):
                 pass
+            note_engine(0)
             if not timed_out and _attempt < START_RETRIES and \
                     transient_start_failure(log, log_start, time.monotonic() - spawned_at, self.proc.returncode):
                 wait_s = 2.0 * (2 ** _attempt)              # 2, 4, 8 s: the previous process's GPU queues go away
@@ -1929,7 +1967,8 @@ class StrataEngine:
 
     def close(self):
         """End the engine process: QUIT first (the engine frees its memory itself - unpinning tens of GB can take
-        a while), then terminate, then kill, each given 20 s.  Raises EngineStuck when it still runs after all three."""
+        a while), then terminate (SIGTERM to its process group on POSIX, so what it started ends too), then kill, each
+        given 20 s.  Raises EngineStuck when it still runs after all three."""
         if self.proc is None:
             return
         try:
@@ -1940,10 +1979,10 @@ class StrataEngine:
                     self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
                     self.proc.wait(timeout=20)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
-                    self.proc.terminate()
+                    end_group(self.proc)
                     self.proc.wait(timeout=20)
         except subprocess.TimeoutExpired:
-            self.proc.kill()
+            kill_group(self.proc)
             try:
                 self.proc.wait(timeout=20)
             except subprocess.TimeoutExpired:
@@ -1952,6 +1991,7 @@ class StrataEngine:
             pass
         finally:
             if self.proc.poll() is not None:
+                note_engine(0)
                 if self.pump is not None and self.pump.ident is not None:   # a restart can stop before starting it
                     self.pump.join(timeout=2)
                 try:

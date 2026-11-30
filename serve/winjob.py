@@ -1,16 +1,23 @@
-"""serve/winjob.py - on Windows, tie the processes PolyStrata starts to the server's own lifetime.
+"""serve/winjob.py - tie the processes PolyStrata starts to the server's own lifetime.
 
 Closing the console window, Task Manager or a crash end the server without running its cleanup, and the engine,
 the vision encoder and the MCP servers kept running on their own. `contain(proc)` puts a child in a job object that
 is set to kill everything in it when its last handle closes - and the only handle is this process's, which the OS
 closes however the server ends. Processes the child starts later join the same job. The server itself stays out of
 the job, so a browser that `--open` starts is not tied to it. Each child (and the server) is also opted out of Windows
-power throttling, see `no_throttle` (#691). Elsewhere, and if the job cannot be made, a no-op.
+power throttling, see `no_throttle` (#691).
+
+Where there is no job object (POSIX, or a job that cannot be made) a child started with `child_keys()` runs in its own
+session, so it and everything it starts end together, and the kernel sends it SIGTERM when the server dies; `end_group`
+and `kill_group` end that session. Elsewhere the job object does the same work.
 """
 from __future__ import annotations
 
 import os
+import signal
 import threading
+
+_PR_SET_PDEATHSIG = 1               # Linux prctl: the signal this process gets when its parent thread dies
 
 _job = None
 _lock = threading.Lock()
@@ -94,4 +101,77 @@ def contain(proc) -> bool:
         no_throttle(int(proc._handle))
         return bool(_k32.AssignProcessToJobObject(_job, int(proc._handle)))
     except (AttributeError, OSError, ValueError):
+        return False
+
+
+def child_keys(preexec=None) -> dict:
+    """Popen keywords that keep a child with the server where there is no job object. On POSIX the child opens its own
+    session (so it and what it starts can be ended together) and the kernel sends it SIGTERM when this process dies;
+    `preexec`, when given, still runs in the child first. On Windows this is {} - the job object does the work."""
+    if os.name == "nt":
+        return {}
+
+    def _setup():
+        try:
+            import ctypes
+            ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_PDEATHSIG, int(signal.SIGTERM), 0, 0, 0)
+        except (OSError, AttributeError):
+            pass                                        # no prctl (macOS): the session group still ends the child
+        if preexec is not None:
+            preexec()
+
+    return {"start_new_session": True, "preexec_fn": _setup}
+
+
+def _signal_group(proc, sig) -> bool:
+    """Send `sig` to the child's process group on POSIX, to the child alone on Windows. False if it is gone.
+
+    No poll() before the signal: poll consumes a test double's scripted answers and, on a real process, the
+    signal call already reports a gone child (ESRCH) or raises OSError.  The caller waits afterwards."""
+    if proc is None:
+        return False
+    if os.name == "nt":
+        return False
+    try:
+        os.killpg(proc.pid, sig)                        # start_new_session makes the child its group's leader
+        return True
+    except OSError:
+        return False
+
+
+def end_group(proc) -> bool:
+    """Ask a child and everything it started to stop: SIGTERM to its process group on POSIX, terminate() on Windows."""
+    if proc is None:
+        return False
+    if os.name == "nt":
+        try:
+            proc.terminate()
+            return True
+        except OSError:
+            return False
+    if _signal_group(proc, signal.SIGTERM):
+        return True
+    try:
+        proc.terminate()
+        return True
+    except OSError:
+        return False
+
+
+def kill_group(proc) -> bool:
+    """End a child and everything it started at once: SIGKILL to its process group on POSIX, kill() on Windows."""
+    if proc is None:
+        return False
+    if os.name == "nt":
+        try:
+            proc.kill()
+            return True
+        except OSError:
+            return False
+    if _signal_group(proc, signal.SIGKILL):
+        return True
+    try:
+        proc.kill()
+        return True
+    except OSError:
         return False

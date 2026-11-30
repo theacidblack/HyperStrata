@@ -79,7 +79,7 @@ from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
 from serve.proc import (  # noqa: E402
-    _engine_pid, _int_env, _timeout_env, below_normal_priority, cpu_list_text, encoder_args_with_threads,
+    _int_env, _timeout_env, below_normal_priority, cpu_list_text, encoder_args_with_threads,
     encoder_cpus, engine_busy_cpus, listen_problem, no_smt, physical_core_cpus, pin_cpus, pin_from_args, popen,
     threads_argument, write_temporary)
 from serve.auth import (  # noqa: E402
@@ -483,9 +483,13 @@ class Vision:
         """#480: the directory for the encoder's files.  The engine reads the embeddings file named in a `GENI` line
         and the encoder the output named in an `ENC <image> <out>` line, both split at spaces, so a space in the path
         (a %TEMP% under a user name with a space) broke every image.  The system temp directory is used while its path
-        has no space, then the working directory, then the system drive's root; the plain temp directory is the last
-        resort (the encoder's own files are then named relative to it, see `_start`)."""
-        for parent in (None, Path.cwd(), Path(os.environ.get("SystemDrive", "C:") + os.sep)):
+        has no space, then the working directory, then the system drive's root (POSIX: the temp directory again); the
+        plain temp directory is the last resort (the encoder's own files are then named relative to it, see `_start`)."""
+        if os.name == "nt":
+            last = Path(os.environ.get("SystemDrive", "C:") + os.sep)   # the system drive's root
+        else:
+            last = Path(tempfile.gettempdir())
+        for parent in (None, Path.cwd(), last):
             try:
                 d = Path(tempfile.mkdtemp(prefix="strata-vision-", dir=parent))
             except OSError:
@@ -979,22 +983,26 @@ _WIN_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$", *(f"com{i}" for
 
 def slot_filename_problem(name) -> str | None:
     """/slots/0 {"filename": NAME}: why NAME is not one plain file name inside the slot save path, on Linux and on
-    Windows alike (None when it is).  No separator or drive (`D:x`), no stream (`a:b`), no device (`NUL.txt`), no
-    trailing dot or space (Windows drops them), no control character, no leading dot (temporary files use it)."""
+    Windows alike (None when it is).  No separator (`/`, and on Windows also `\\`), no drive (`D:x`), no stream (`a:b`),
+    no device (`NUL.txt`), no trailing dot or space (Windows drops them), no control character, no leading dot
+    (temporary files use it).  The Windows rules apply only on Windows: elsewhere `:` and `?` are plain characters."""
     if not isinstance(name, str) or not name:
         return "must be a non-empty string"
     if len(name.encode("utf-8", "surrogatepass")) > 200:
         return "is too long (at most 200 bytes)"
     if any(ord(c) < 32 or ord(c) == 127 for c in name):
         return "must not contain control characters"
-    if any(c in name for c in '/\\:*?"<>|'):
-        return "must be a plain file name (no / \\ : * ? \" < > |)"
-    if name.startswith("."):
-        return "must not start with a dot"
-    if name.endswith((".", " ")):
-        return "must not end with a dot or a space"
-    if name.split(".")[0].rstrip(" ").lower() in _WIN_DEVICES:
-        return "names a Windows device"
+    if os.name == "nt":
+        if any(c in name for c in '/\\:*?"<>|'):
+            return "must be a plain file name (no / \\ : * ? \" < > |)"
+        if name.startswith("."):
+            return "must not start with a dot"
+        if name.endswith((".", " ")):
+            return "must not end with a dot or a space"
+        if name.split(".")[0].rstrip(" ").lower() in _WIN_DEVICES:
+            return "names a Windows device"
+    elif "/" in name:
+        return "must be a plain file name (no /)"
     try:
         name.encode("utf-8")
     except UnicodeEncodeError:
@@ -1455,7 +1463,8 @@ class Service:
             raise ValueError(f"{target['id']} cannot be loaded: its tokenizer is missing ({tpath})")
         if tokenizer_pack_stale(cfg, tpath):
             raise ValueError(f"{target['id']} cannot be loaded: its tokenizer pack is older than the model; "
-                             f'rebuild it with: python tools\\strata_tokenizer.py --gguf "{model_path_of(cfg) or ""}" '
+                             f'rebuild it with: python {Path("tools", "strata_tokenizer.py")} '
+                             f'--gguf "{model_path_of(cfg) or ""}" '
                              f'--out "{tpath.parent}"')
         return cfg, settings, tok, load_chat_template(cfg, tpath)
 
@@ -1882,10 +1891,14 @@ class Service:
             print(f"[hyper] before loading: {cmd if isinstance(cmd, str) else ' '.join(map(str, cmd))}", flush=True)
             why = None
             try:
-                r = subprocess.run(cmd, shell=isinstance(cmd, str), timeout=self.before_load_timeout_s,
-                                   stdin=subprocess.DEVNULL)
-                if r.returncode != 0:
-                    why = f"it exited with code {r.returncode}"
+                if os.name != "nt" and isinstance(cmd, str) and cmd.strip().lower().endswith((".bat", ".cmd")):
+                    why = ("it names a Windows batch file (.bat/.cmd), which cannot run here: give a shell command "
+                           "or a list")
+                else:
+                    r = subprocess.run(cmd, shell=isinstance(cmd, str), timeout=self.before_load_timeout_s,
+                                       stdin=subprocess.DEVNULL)
+                    if r.returncode != 0:
+                        why = f"it exited with code {r.returncode}"
             except subprocess.TimeoutExpired:
                 why = f"it did not finish in {self.before_load_timeout_s:g} s (before_load_timeout_s)"
             except (OSError, subprocess.SubprocessError) as e:
@@ -4769,9 +4782,14 @@ class Server(ThreadingHTTPServer):
     # changes it).
     max_connections = max(4, _int_env("STRATA_HTTP_MAX_CONNECTIONS", 64))
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, server_address, *args, **kwargs):
+        # S3: an IPv6 literal (--host ::1) binds the IPv6 address: the family is chosen before the socket is made.
+        # The default host stays 127.0.0.1, so a plain start is IPv4 as it was.
+        host = str(server_address[0]) if server_address else ""
+        if ":" in host:
+            self.address_family = socket.AF_INET6
         self._conns = threading.BoundedSemaphore(self.max_connections)
-        super().__init__(*args, **kwargs)
+        super().__init__(server_address, *args, **kwargs)
 
     def process_request(self, request, client_address):
         if not self._conns.acquire(blocking=False):
@@ -5219,18 +5237,21 @@ def check_request_sampling(req) -> None:
             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
 
 
-def shutdown(svc: Service, httpd, hub=None) -> None:
+def shutdown(svc: Service, httpd=None, hub=None) -> None:
     """Ctrl+C / SIGTERM: stop serving, then end the engine and the vision encoder that run now - after a switch not the
-    ones the server started with (#37) - and the MCP servers PolyStrata started."""
-    engine, vision = svc.engine, svc.vision
-    closers = [httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
-               hub.close if hub is not None else None]
+    ones the server started with (#37) - and the MCP servers PolyStrata started.  `svc`/`httpd` may be None while the
+    server is still starting, so a SIGTERM in that window still ends whatever has started."""
+    engine, vision = (getattr(svc, "engine", None), getattr(svc, "vision", None)) if svc is not None else (None, None)
+    closers = [httpd.shutdown if httpd is not None else None, getattr(engine, "close", None),
+               vision.shutdown if vision else None, hub.close if hub is not None else None]
     for close in filter(None, closers):
         try:
             close()
         except KeyboardInterrupt:                       # a second Ctrl+C: don't wait for the engine to free its memory
             if getattr(engine, "proc", None):
                 engine.proc.kill()
+    if engine is None:
+        return
     try:
         from serve import cache_drop
         cache_drop.drop_after_exit(engine)               # opt-in (STRATA_DROP_CACHE_ON_EXIT=1), default unchanged
@@ -5323,7 +5344,8 @@ def main() -> int:
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if a.engine == "strata" and tokenizer_pack_stale(cfg, tpath):
         ap.error(f"the tokenizer pack is older than the model ({tpath}); rebuild it with: "
-                 f'python tools\\strata_tokenizer.py --gguf "{model_path_of(cfg) or ""}" --out "{tpath.parent}"')
+                 f'python {Path("tools", "strata_tokenizer.py")} --gguf "{model_path_of(cfg) or ""}" '
+                 f'--out "{tpath.parent}"')
     tok = load_tokenizer(tpath) or ByteTokenizer()
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     overrides = {"fit_max_tokens": a.fit_max_tokens or None, "idle_unload_s": a.idle_unload,
@@ -5332,6 +5354,24 @@ def main() -> int:
         settings = model_settings(cfg, overrides)       # #37: the model's own settings, read again at every switch
     except ValueError as e:
         raise SystemExit(f"[hyper] config {e}")
+    # #96 / S2: SIGTERM (docker stop, systemd, a closed session) takes Ctrl+C's path: the engine and the vision encoder
+    # are ended here, wherever the signal arrives - during startup too, when there is not yet a Service to ask.  It is
+    # installed before the engine starts, so a stop during the minutes of loading does not leave it running.
+    # SIGINT keeps Python's own handler, so Ctrl+C and a second Ctrl+C work as before.
+    stopping = {"svc": None, "httpd": None, "hub": hub}
+
+    def on_sigterm(signum, frame):
+        print("\n[hyper] stopping (SIGTERM) ...", flush=True)
+        try:
+            shutdown(stopping["svc"], stopping["httpd"], stopping["hub"])
+        finally:
+            print("[hyper] stopped", flush=True)
+        raise SystemExit(0)                             # no traceback; atexit (the MCP servers) still runs
+
+    try:
+        signal.signal(signal.SIGTERM, on_sigterm)
+    except (ValueError, OSError, AttributeError):         # not the main thread
+        pass
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
@@ -5354,6 +5394,7 @@ def main() -> int:
     svc = Service(engine, tok, template,
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults)
+    stopping["svc"] = svc                               # from here a SIGTERM ends the engine and the vision encoder
     svc.model_arch = cfg.get("arch") or None
     svc.overrides, svc.cfg_overrides = overrides, cfg_overrides
     svc.apply_settings(settings)
@@ -5453,6 +5494,7 @@ def main() -> int:
         atexit.register(hub.close)                      # the servers PolyStrata started end with it
     svc.start_warm()                                    # before serve(): a first request finds its stop event
     httpd = serve(svc, host=a.host, port=a.port)
+    stopping["httpd"] = httpd                           # a SIGTERM now stops serving before it ends the engine
     svc.start_idle_unload()
     svc.start_vision_idle()
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
@@ -5476,18 +5518,12 @@ def main() -> int:
                   "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"PolyStrata " + str(a.port) + "\" "
                   "-Direction Inbound -Protocol TCP -LocalPort " + str(a.port) + " -Action Allow -Profile Private\n"
                   "       (and set this network to Private in Windows' network settings)", flush=True)
+        else:
+            print("       nothing arrives? a firewall on this PC may block TCP port " + str(a.port)
+                  + ": allow that port, or start this one with a different --port", flush=True)
     if a.open and cfg.get("open_browser") is not False:   # #609: the config's "open_browser": false wins (an older
         import webbrowser                                  # run-<model>.bat still passes --open)
         webbrowser.open(f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}/")
-    # #96: docker stop sends SIGTERM, which Python ignores by default, so the container's PID 1 would be killed after
-    # the grace period with the engine still running. SIGTERM takes Ctrl+C's path below (QUIT to the engine).
-    # SIGINT keeps Python's own handler, so Ctrl+C and a second Ctrl+C work as before.
-    def on_sigterm(signum, frame):
-        raise KeyboardInterrupt
-    try:
-        signal.signal(signal.SIGTERM, on_sigterm)
-    except (ValueError, OSError, AttributeError):         # not the main thread
-        pass
     try:
         while True:
             time.sleep(1)                               # Windows never delivers Ctrl+C to an untimed Event.wait()

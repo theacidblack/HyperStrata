@@ -16,4 +16,9 @@ if ! command -v pwsh >/dev/null 2>&1; then
     exit 1
 fi
 
+# Linux pins the experts it holds in RAM. Without the limit they stay in the file
+# cache and get slower, but the run still works. The lab and the engine inherit it.
+ulimit -l unlimited 2>/dev/null ||
+    printf 'hyper_lab: could not raise the locked memory limit, experts stay in the file cache\n' >&2
+
 exec pwsh -NoProfile -File "$here/launcher/hyper_lab.ps1" "$@"

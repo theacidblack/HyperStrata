@@ -1682,6 +1682,16 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
       endif()
     endif()
     set_target_properties(hyper PROPERTIES INSTALL_RPATH "\$ORIGIN")
+    # The build tree needs the same pair: the lab copies build/hyper to build/ and does not
+    # walk the toolkit, so the two libraries must sit beside the built engine already.
+    if(_strata_cublas_sos)
+      foreach(_so IN LISTS _strata_cublas_sos)
+        add_custom_command(TARGET hyper POST_BUILD
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_so}" "$<TARGET_FILE_DIR:hyper>"
+          VERBATIM)
+      endforeach()
+      message(STATUS "Strata: copying cuBLAS next to hyper: ${_strata_cublas_sos}")
+    endif()
     install(TARGETS hyper RUNTIME DESTINATION .)
     if(_strata_cublas_sos)
       install(FILES ${_strata_cublas_sos} DESTINATION .)

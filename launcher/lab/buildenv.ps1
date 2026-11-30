@@ -946,8 +946,12 @@ function Get-BuildPlan($specs, $b) {
 function Copy-EngineSideDlls([string]$fromDir, [string]$toDir) {
     if (-not $fromDir -or -not $toDir) { return }
     if (-not (Test-Path -LiteralPath $toDir)) { return }
-    foreach ($d in @(Get-ChildItem -LiteralPath $fromDir -Filter 'cublas*64_*.dll' -File -ErrorAction SilentlyContinue)) {
-        try { Copy-Item -LiteralPath $d.FullName -Destination $toDir -Force } catch { }
+    $patterns = @('cublas*64_*.dll')
+    if (-not (Test-LabWindows)) { $patterns = @('libcublas.so*', 'libcublasLt.so*') }
+    foreach ($pat in $patterns) {
+        foreach ($d in @(Get-ChildItem -LiteralPath $fromDir -Filter $pat -File -ErrorAction SilentlyContinue)) {
+            try { Copy-Item -LiteralPath $d.FullName -Destination $toDir -Force } catch { }
+        }
     }
 }
 

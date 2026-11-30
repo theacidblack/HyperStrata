@@ -772,17 +772,6 @@ public:
     double file_ms() const { return (double) file_us_.load(std::memory_order_relaxed) / 1000.0; }
     /// Threads `prefetch` reads the GGUF with (STRATA_FETCH_THREADS, default 8).
     void set_fetch_threads(int n) { fetch_threads_ = n < 1 ? 1 : n; }
-    /// #286: read the experts straight from the drive (Windows: FILE_FLAG_NO_BUFFERING, overlapped; Linux: O_DIRECT and
-    /// the kernel's asynchronous reads) instead of
-    /// through the mapped files - the GGUF in place, or a pack's experts.bin - when the file cache could not keep them
-    /// beside `ram_bytes` (the RAM budget), cached now or not (their mapped pages would land in the working set); see
-    /// experts_unbuffered.  The mapped reads' page faults are one small request each, and the pages they bring in
-    /// take the RAM the budget was sized for.  `why` says what decided.
-    /// #577: `ram_bytes` counts up to every expert, and only the experts outside it are what the cache must keep.
-    bool set_unbuffered(uint64_t ram_bytes, std::string& why);
-    /// #577: the same decision once the RAM copy is built (pin_cache_complement), from the RAM it really holds and the
-    /// expert bytes outside it; switches either way (startup only, nothing reading).  Returns whether unbuffered.
-    bool recheck_unbuffered(std::string& why);
     bool unbuffered() const { return !direct_.empty(); }
     /// MODEL-UPDATE round 2 (Linux, opt-in STRATA_PROMPT_DIRECT=1): with the file tier read through the file cache (the
     /// decode's choice: re-routed experts come back from it), the prompt path's batched stager reads (copy_blobs) go

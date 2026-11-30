@@ -148,7 +148,10 @@ function Screen-Build($lay) {
     $pic = "off"
     if ($b.Vision -eq "1") { $pic = "on" }
     $picLine = (C $script:Muted $pic)
-    if ($b.Vision -eq "1") {
+    if (-not (Test-LabWindows)) {
+        # The picture encoder is a Windows program in this tree; the build skips it.
+        $picLine = (C $script:Muted "Windows only")
+    } elseif ($b.Vision -eq "1") {
         if (Test-Path $script:VisionExe) { $picLine = (C $script:Ok "ready") } else { $picLine = (C $script:Warn "builds with the engine") }
     }
     [void]$body.Add((Field "pictures" $picLine))
@@ -312,6 +315,7 @@ function Handle-BuildKey($k) {
     if ($kc -eq "X") { Request-Clean; return $true }
     if ($kc -eq "N") { Request-NewBuild; return $true }
     if ($kc -eq "V") {
+        if (-not (Test-LabWindows)) { Toast "the picture encoder is Windows only; the engine builds without it"; return $true }
         if ($b.Vision -eq "1") { $b.Vision = "0" } else { $b.Vision = "1" }
         Save-BuildConfig $b
         return $true

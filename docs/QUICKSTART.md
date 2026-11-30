@@ -26,12 +26,13 @@ Close and reopen the terminal after installing, so `PATH` is current. Then open 
 
 ## 2. Build
 
-Double-click `hyper_lab.bat`. The lab opens on the first-start screen, reads this PC, picks the
-arch for the card and names any item that is missing. Press `Enter`. If the lab offers to add a
-few Python packages, press `Enter` there too. Press `Enter` again on the build step: the first
-build downloads about 36 MB of llama.cpp once, then compiles for this card only. When it finishes,
-press `Enter` and the lab opens the model folder step. Settings -> `P` optionally adds a `hyperlab`
-command, so later starts work from any terminal.
+Double-click `hyper_lab.bat` (on Linux, run `./hyper_lab.sh` in a terminal). The lab opens on the
+first-start screen, reads this PC, picks the arch for the card and names any item that is missing.
+Press `Enter`. If the lab offers to add a few Python packages, press `Enter` there too. Press
+`Enter` again on the build step: the first build downloads about 36 MB of llama.cpp once, then
+compiles for this card only. When it finishes, press `Enter` and the lab opens the model folder
+step. Settings -> `P` optionally adds a `hyperlab` command on Windows, so later starts work from
+any terminal.
 
 ## 3. Get a model file
 

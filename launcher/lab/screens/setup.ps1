@@ -555,6 +555,14 @@ function Select-GgufFile([string]$start) {
 function Get-BrowseItems([string]$path) {
     $out = New-Object System.Collections.ArrayList
     if (-not $path) {
+        if (-not (Test-LabWindows)) {
+            # Linux has one tree: start at home, with the root beside it.
+            if ("$($env:HOME)" -and (Test-Path -LiteralPath "$($env:HOME)")) {
+                [void]$out.Add(@{ Name = "home"; Path = "$($env:HOME)" })
+            }
+            [void]$out.Add(@{ Name = "/"; Path = "/" })
+            return @($out)
+        }
         foreach ($d in @([IO.DriveInfo]::GetDrives())) {
             if (-not $d.IsReady) { continue }
             [void]$out.Add(@{ Name = $d.Name; Path = $d.Name })

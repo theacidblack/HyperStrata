@@ -265,6 +265,11 @@ function Apply-Input($in, [string]$value) {
         Request-EngineBuild $v
         return
     }
+    if ($in.Kind -eq "update-path") {
+        if ($v.Length -eq 0) { return }
+        Update-EnginePath $v
+        return
+    }
     if ($in.Kind -eq "folder-add") {
         if ($v.Length -eq 0) { return }
         if (-not (Test-Path -LiteralPath $v -PathType Container)) { Toast "that folder does not exist"; return }

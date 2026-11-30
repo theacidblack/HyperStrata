@@ -374,7 +374,7 @@ function Use-EngineActions($kc) {
         } else {
             $pick = Select-FolderDialog $Root
             if ($pick.Ok -and $pick.Path) { Update-EnginePath $pick.Path }
-            elseif (-not $pick.Ok) { Toast "no desktop for the update window: F builds from a source folder" }
+            elseif (-not $pick.Ok) { $script:Edit = @{ Prompt = "engine folder, file or zip"; Value = ""; Kind = "update-path"; Key = ""; Model = $null } }
         }
         return $true
     }

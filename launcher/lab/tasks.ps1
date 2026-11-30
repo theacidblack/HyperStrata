@@ -690,8 +690,10 @@ function Start-EngineWarm {
         if (-not (Test-Path -LiteralPath $script:Logs)) { New-Item -ItemType Directory -Path $script:Logs -Force | Out-Null }
         $out = Join-Path $script:Logs 'engine-warm.log'
         $script:EngineWarmAt = Get-Date
-        $script:EngineWarmProc = Start-Process -FilePath $script:Engine -ArgumentList '--warm' -NoNewWindow -PassThru `
-             -RedirectStandardOutput $out -RedirectStandardError ($out + '.err')
+        $sp = @{ FilePath = $script:Engine; ArgumentList = '--warm'; PassThru = $true
+                 RedirectStandardOutput = $out; RedirectStandardError = ($out + '.err') }
+        if (Test-LabWindows) { $sp.NoNewWindow = $true }
+        $script:EngineWarmProc = Start-Process @sp
     } catch { }
 }
 

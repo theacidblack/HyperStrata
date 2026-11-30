@@ -121,22 +121,22 @@ function Get-BuildConfig($specs) {
             $b = [ordered]@{
                 Arch = "$($c.arch)"; Jobs = "$($c.jobs)"; Dir = "$($c.dir)"; Vision = "$($c.vision)"
                 Cuda = "$($c.cuda)"; Generator = "$($c.generator)"; Sm60 = "$($c.sm60)"; Extra = "$($c.extra)"
+                Isa = "$($c.isa)"
             }
-            if (-not $b.Arch) { $b.Arch = $specs.ArchReal; if (-not $b.Arch) { $b.Arch = $specs.Arch } }
+            if (-not $b.Arch) { $b.Arch = "auto" }
             if (-not $b.Jobs) { $b.Jobs = "$([math]::Max(2, $specs.Cores - 1))" }
             if (-not $b.Dir) { $b.Dir = "build-hyper" }
             if (-not $b.Vision) { $b.Vision = "1" }
             if (-not $b.Cuda) { $b.Cuda = "auto" }
             if (-not $b.Generator) { $b.Generator = "auto" }
             if (-not $b.Sm60) { $b.Sm60 = "auto" }
+            if (-not $b.Isa) { $b.Isa = "auto" }
             return $b
         } catch { }
     }
     $jobs = [math]::Max(2, $specs.Cores - 1)
-    $arch = $specs.ArchReal
-    if (-not $arch) { $arch = $specs.Arch }
-    return [ordered]@{ Arch = $arch; Jobs = "$jobs"; Dir = "build-hyper"; Vision = "1"
-                       Cuda = "auto"; Generator = "auto"; Sm60 = "auto"; Extra = "" }
+    return [ordered]@{ Arch = "auto"; Jobs = "$jobs"; Dir = "build-hyper"; Vision = "1"
+                       Cuda = "auto"; Generator = "auto"; Sm60 = "auto"; Extra = ""; Isa = "auto" }
 }
 
 
@@ -147,7 +147,7 @@ function Get-TunedBuild($specs) {
     # Toolkit, generator and the Pascal/Volta switch go back to auto: the plan
     # then picks what this card needs, so an old saved choice cannot break a
     # tuned build.
-    return @{ Arch = $arch; Jobs = "$jobs"; Cuda = "auto"; Generator = "auto"; Sm60 = "auto" }
+    return @{ Arch = "auto"; Jobs = "$jobs"; Cuda = "auto"; Generator = "auto"; Sm60 = "auto"; Isa = "auto" }
 }
 
 
@@ -156,7 +156,7 @@ function Save-BuildConfig($b) {
     $extra = "$($b.Extra)"
     if ($extra.Trim() -eq "-") { $extra = "" }
     $json = @{ arch = $b.Arch; jobs = $b.Jobs; dir = $b.Dir; vision = $b.Vision
-       cuda = $b.Cuda; generator = $b.Generator; sm60 = $b.Sm60; extra = $extra } | ConvertTo-Json
+       cuda = $b.Cuda; generator = $b.Generator; sm60 = $b.Sm60; extra = $extra; isa = $b.Isa } | ConvertTo-Json
     Write-TextFileAtomic $BuildCfg $json
 }
 
@@ -768,7 +768,7 @@ function Get-BuildPlan($specs, $b) {
     $blockers = @()
 
     $archText = "$($b.Arch)"
-    if (-not $archText) { $archText = "$($specs.ArchReal)" }
+    if (-not $archText -or $archText -eq "auto") { $archText = "$($specs.ArchReal)" }
     if (-not $archText) { $archText = "$($specs.Arch)" }
     $bases = @(Get-ArchBases $archText)
     if ($bases.Count -eq 0) {
@@ -960,14 +960,19 @@ function Get-BuildPlan($specs, $b) {
     # empty value, so the clear arrives as this token.
     $extraText = "$($b.Extra)"
     if ($extraText.Trim() -eq "-") { $extraText = "" }
-    # The engine's own kernels have an AVX2 floor unless the build lowers it.
-    # The floor follows this CPU, so an AVX-only or SSE4.2 machine gets a build
-    # that can run; an explicit STRATA_ISA_FLOOR in Extra always wins.
+    # The CPU instruction floor: auto follows this CPU, or the user names one to
+    # build for another machine. avx2 is the normal build and adds no flag; avx
+    # and none are the older floors. An explicit STRATA_ISA_FLOOR in Extra wins.
+    $isaWant = "$($b.Isa)"
+    if ($isaWant -notin @("auto", "avx2", "avx", "none")) { $isaWant = "auto" }
+    $isa = $isaWant
+    if ($isa -eq "auto") { $isa = Get-LabCpuIsa }
     if ($extraText -notmatch 'STRATA_ISA_FLOOR') {
-        $isa = Get-LabCpuIsa
         if ($isa -ne "avx2") {
             $conf += ("-DSTRATA_ISA_FLOOR=" + $isa)
-            $notes += ("this CPU has no AVX2, so the build uses STRATA_ISA_FLOOR=" + $isa + " (experimental older-CPU floor).")
+            $why = "this CPU"
+            if ($isaWant -ne "auto") { $why = "the chosen setting" }
+            $notes += ($why + " needs the older floor, so the build uses STRATA_ISA_FLOOR=" + $isa + ".")
         }
     }
     foreach ($x in @(Split-ArgText $extraText)) { $conf += $x }
@@ -991,6 +996,7 @@ function Get-BuildPlan($specs, $b) {
         Arch = $archText; ArchList = @($archList); RunsHere = $runsHere
         InstallMode = $installMode; InstallPath = $installPath; SideFiles = @($sideFiles); InstallNote = $installNote
         Cc = "$($specs.CC)"; NeedsSm60 = $needsSm60; Sm60 = $(if ($sm60On) { "on" } else { "off" })
+        Isa = $isa; IsaWant = $isaWant
         Toolkit = $pick; Generator = $gen; Configure = @($conf); Build = @($build)
         Exe = $exe; ExeAlt = $alt; Dir = $abs; DirName = $dirName; DirAuto = $dirAuto; LaneDir = $laneDir
         NeedsVcvars = ($gen -eq "ninja" -and (Test-LabWindows)); Vcvars = $vcvars; Ninja = $ninjaExe

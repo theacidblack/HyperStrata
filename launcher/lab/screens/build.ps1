@@ -23,54 +23,88 @@ function Add-BuildCmd($body, [string]$label, [string]$text, [int]$width) {
     else { [void]$body.Add($gut + $pad + (C $script:Log $rest)) }
 }
 
-# Every lane the engine builds for, in one list. Entry 1 is always this card and
-# resolves its own arch, so the common case is two key presses: p, Enter.
+# Every lane the engine builds for, in one list. The first entry is this card and
+# resolves its own arch. No digit keys: the list is walked and ticked.
 function Get-ArchChoices($specs) {
     $card = "$($specs.ArchReal)"
     if (-not $card) { $card = "$($specs.Arch)" }
     $me = "Current GPU (auto)"
-    if ("$($specs.GPU)") { $meNote = "this card: $($specs.GPU)" }
     $meNote = "this card"
     if ($card) { $meNote = "this card, arch $card" }
     return @(
-        @("1", $me, $card, $meNote),
-        @("2", "Pascal P100", "60-real", "CUDA 12.x only"),
-        @("3", "Pascal GTX 10", "61-real", "CUDA 12.x only"),
-        @("4", "Volta V100", "70-real", "CUDA 12.x only"),
-        @("5", "Turing GTX 16 / RTX 20", "75-real", ""),
-        @("6", "Ampere A100 / A30", "80-real", ""),
-        @("7", "Ampere RTX 30 / A10 / A40", "86-real", ""),
-        @("8", "Ada RTX 40 / L4 / L40", "89-real", ""),
-        @("9", "Hopper H100 / H200", "90-real", ""),
-        @("10", "Blackwell B100 / B200", "100-real", "CUDA 13"),
-        @("11", "Blackwell B300 / GB300", "103-real", "CUDA 13"),
-        @("12", "Blackwell RTX 50", "120-real", "CUDA 13"),
-        @("13", "GB10 / DGX Spark", "121-real", "aarch64, build on the device")
+        @($me, $card, $meNote, $true),
+        @("Pascal P100", "60-real", "CUDA 12.x only", $false),
+        @("Pascal GTX 10", "61-real", "CUDA 12.x only", $false),
+        @("Volta V100", "70-real", "CUDA 12.x only", $false),
+        @("Turing GTX 16 / RTX 20", "75-real", "", $false),
+        @("Ampere A100 / A30", "80-real", "", $false),
+        @("Ampere RTX 30 / A10 / A40", "86-real", "", $false),
+        @("Ada RTX 40 / L4 / L40", "89-real", "", $false),
+        @("Hopper H100 / H200", "90-real", "", $false),
+        @("Blackwell B100 / B200", "100-real", "CUDA 13", $false),
+        @("Blackwell B300 / GB300", "103-real", "CUDA 13", $false),
+        @("Blackwell RTX 50", "120-real", "CUDA 13", $false),
+        @("GB10 / DGX Spark", "121-real", "aarch64, build on the device", $false)
     )
 }
 
 function Open-ArchList {
-    $specs = Get-SpecsCached
     $b = Get-BuildCached
-    $choices = @(Get-ArchChoices $specs)
+    $choices = @(Get-ArchChoices (Get-SpecsCached))
+    $cur = "$($b.Arch)"
+    $script:ArchAuto = (-not $cur -or $cur -eq "auto")
+    $script:ArchPicked = @()
+    if (-not $script:ArchAuto) {
+        $script:ArchPicked = @(($cur -split ';') | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    }
     $script:ArchSel = 0
-    for ($i = 0; $i -lt $choices.Count; $i++) {
-        if ("$($choices[$i][2])" -eq "$($b.Arch)") { $script:ArchSel = $i }
+    if (-not $script:ArchAuto -and $script:ArchPicked.Count -gt 0) {
+        $firstBase = (@(Get-ArchBases $script:ArchPicked[0]))[0]
+        for ($i = 0; $i -lt $choices.Count; $i++) {
+            if ((@(Get-ArchBases "$($choices[$i][1])"))[0] -eq $firstBase) { $script:ArchSel = $i }
+        }
     }
     $script:ArchPick = $true
 }
 
 function Close-ArchList { $script:ArchPick = $false }
 
-# One place applies a lane, whether it came from a digit or from the picker.
-function Set-BuildArchChoice($choice) {
-    if (-not $choice -or -not "$($choice[2])") {
-        Toast "this card reports no compute capability; press C and type an arch"
+# The picker is a checklist: one lane, several lanes, or auto. Auto is its own
+# entry and never mixes with a ticked lane.
+function Test-ArchPicked($choice) {
+    if ([bool]$choice[3]) { return [bool]$script:ArchAuto }
+    $base = (@(Get-ArchBases "$($choice[1])"))[0]
+    foreach ($p in @($script:ArchPicked)) {
+        if ((@(Get-ArchBases "$p"))[0] -eq $base) { return $true }
+    }
+    return $false
+}
+
+function Toggle-ArchPick($choice) {
+    if ($null -eq $script:ArchPicked) { $script:ArchPicked = @() }
+    if ([bool]$choice[3]) {
+        $script:ArchAuto = -not $script:ArchAuto
+        if ($script:ArchAuto) { $script:ArchPicked = @() }
         return
     }
+    $arch = "$($choice[1])"
+    if (-not $arch) { return }
+    $base = (@(Get-ArchBases $arch))[0]
+    $kept = @()
+    $had = $false
+    foreach ($p in @($script:ArchPicked)) {
+        if ((@(Get-ArchBases "$p"))[0] -eq $base) { $had = $true } else { $kept += $p }
+    }
+    $script:ArchAuto = $false
+    if (-not $had) { $kept += $arch }
+    if ($kept.Count -eq 0) { $script:ArchAuto = $true }
+    $script:ArchPicked = @($kept)
+}
+
+function Apply-BuildArch([string]$archText) {
     $b = Get-BuildCached
-    $b.Arch = "$($choice[2])"
-    # A lane resolves the whole chain again, so a saved generator or toolkit
+    $b.Arch = $archText
+    # A new lane resolves the whole chain again, so a saved generator or toolkit
     # choice cannot leave a 1080 on the Visual Studio generator.
     $b.Cuda = "auto"
     $b.Generator = "auto"
@@ -81,24 +115,27 @@ function Set-BuildArchChoice($choice) {
 
 function Screen-ArchList($lay) {
     $specs = Get-SpecsCached
-    $b = Get-BuildCached
     $choices = @(Get-ArchChoices $specs)
+    if ($null -eq $script:ArchPicked) { $script:ArchPicked = @() }
+    if ($null -eq $script:ArchAuto) { $script:ArchAuto = $true }
     $n = $choices.Count
     if ($script:ArchSel -ge $n) { $script:ArchSel = $n - 1 }
     if ($script:ArchSel -lt 0) { $script:ArchSel = 0 }
+    $selection = "auto"
+    if (-not $script:ArchAuto -and @($script:ArchPicked).Count -gt 0) { $selection = (@($script:ArchPicked) -join ";") }
     $body = New-Object System.Collections.ArrayList
-    [void]$body.Add((Pad ((C $script:Accent "*") + (Mute " builds for this card now: ") +
-        (C $script:Text "$($b.Arch)") + (Mute "   ") + (KC "enter") + (Mute " select"))))
+    [void]$body.Add((Pad ((C $script:Accent "*") + (Mute " build for: ") + (C $script:Text $selection) +
+        (Mute "   ") + (KC "space") + (Mute " ticks   ") + (KC "enter") + (Mute " applies"))))
     [void]$body.Add("")
     $room = [Math]::Max(1, $lay.Body - 4)
     $first = Win-Start $script:ArchSel $room $n
     $last = [Math]::Min($n, $first + $room)
     for ($i = $first; $i -lt $last; $i++) {
         $c = $choices[$i]
-        $cur = "  "
-        if ("$($c[2])" -eq "$($b.Arch)") { $cur = "* " }
-        $plain = "  " + $cur + (PadT "$($c[0])" 2) + " " + (PadT "$($c[1])" 28) +
-                 (PadT "$($c[2])" 11) + " " + "$($c[3])"
+        $box = "[ ]"
+        if (Test-ArchPicked $c) { $box = "[x]" }
+        $plain = "  " + $box + " " + (PadT "$($c[0])" 28) +
+                 (PadT "$($c[1])" 11) + " " + "$($c[2])"
         $plain = Trunc-End $plain ([Math]::Max(20, $lay.Inner - 2))
         if ($i -eq $script:ArchSel) {
             [void]$body.Add((Row-Sel $plain $lay.Inner))
@@ -109,8 +146,8 @@ function Screen-ArchList($lay) {
     if ($n -gt $room) { [void]$body.Add((Pad (Mute (Win-Label $first $room $n)))) }
     while ($body.Count -lt ($lay.Body - 1)) { [void]$body.Add("") }
     $c = $choices[$script:ArchSel]
-    $note = "$($c[1])  $($c[2])"
-    if ("$($c[3])") { $note += "  $($c[3])" }
+    $note = "$($c[0])  $($c[1])"
+    if ("$($c[2])") { $note += "  $($c[2])" }
     [void]$body.Add((Pad (C $script:Dim (Trunc-End (One-Line $note) ($lay.Inner - $script:Gutter)))))
     if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
     return @{ Body = @($body); Hint = (Get-ScreenHints "ArchList" $lay.Inner); Title = "GPU architecture" }
@@ -121,6 +158,8 @@ function Handle-ArchListKey($k) {
     $kc = Get-KeyChar $k
     $choices = @(Get-ArchChoices (Get-SpecsCached))
     $n = $choices.Count
+    if ($null -eq $script:ArchPicked) { $script:ArchPicked = @() }
+    if ($null -eq $script:ArchAuto) { $script:ArchAuto = $true }
     if ($script:ArchSel -ge $n) { $script:ArchSel = $n - 1 }
     if ($script:ArchSel -lt 0) { $script:ArchSel = 0 }
     if ($kn -eq "Escape" -or $kn -eq "Backspace") { Close-ArchList; return $true }
@@ -131,15 +170,16 @@ function Handle-ArchListKey($k) {
     if ($kn -eq "PageDown") { $script:ArchSel = [Math]::Min($n - 1, $script:ArchSel + $page); return $true }
     if ($kn -eq "Home") { $script:ArchSel = 0; return $true }
     if ($kn -eq "End") { $script:ArchSel = $n - 1; return $true }
+    if ($kn -eq "Spacebar") { Toggle-ArchPick $choices[$script:ArchSel]; return $true }
     if ($kn -eq "Enter") {
-        $pick = $choices[$script:ArchSel]
+        $arch = "auto"
+        if (-not $script:ArchAuto -and @($script:ArchPicked).Count -gt 0) { $arch = (@($script:ArchPicked) -join ';') }
         $script:ArchPick = $false
-        Set-BuildArchChoice $pick
+        Apply-BuildArch $arch
         $script:Tab = "Build"
         $script:Mode = "tab"
         return $true
     }
-    if ($kc -match '^[1-9]$') { $i = [int]$kc - 1; if ($i -lt $n) { $script:ArchSel = $i }; return $true }
     return $false
 }
 
@@ -274,7 +314,12 @@ function Screen-Build($lay) {
 
     [void]$body.Add("")
     [void]$body.Add((Section "BUILD SETTINGS"))
-    [void]$body.Add((Field "CUDA arch" ((C $script:Text $b.Arch) + (Mute "   C changes it"))))
+    # One line. The system resolves the card; the picker is for a wrong guess or
+    # another PC. A manual list, as 86;89, still works through C.
+    $archLabel = "$($b.Arch)"
+    if (-not $archLabel -or $archLabel -eq "auto") { $archLabel = "auto (" + $plan.Arch + ")" }
+    else { $archLabel = "manual (" + $archLabel + ")" }
+    [void]$body.Add((Field "gpu" ((C $script:Text $archLabel) + (Mute "   P picks, C types"))))
     $tkText = C $script:Text "$($b.Cuda)"
     $tkTail = "   K changes it"
     if (-not $plan.Toolkit) { $tkText = (C $script:Bad "$($b.Cuda)") }
@@ -314,42 +359,16 @@ function Screen-Build($lay) {
     [void]$body.Add((Pad (Mute $cost)))
 
     [void]$body.Add("")
-    [void]$body.Add((Section "GPU ARCHITECTURE"))
-    # The key is on the page, not only in the bottom bar: a selector with no
-    # visible way in is a dead end.
-    [void]$body.Add((Pad ((KC "p") + "  pick from the full list" + (Mute "   or press 1-9"))))
-    $choices = @(Get-ArchChoices $specs)
-    $badPresets = @()
-    foreach ($p in $choices) {
-        $prob = Get-PresetProblem $p[2]
-        if ($prob -and $p[2]) { $badPresets += ("arch " + $p[2] + " (" + $p[1] + "): " + $prob) }
-    }
-    # Two columns from 80 cells up (a standard and a full-screen window), one
-    # column in a tight window. The label column follows the space, so a name is
-    # never cut on a normal width.
-    $half = [int][Math]::Ceiling($choices.Count / 2)
-    $colW = [int][Math]::Floor($lay.Inner / 2)
-    $labW = [Math]::Max(12, $colW - 18)
-    if ($lay.Medium) {
-        for ($r = 0; $r -lt $half; $r++) {
-            $line = ""
-            foreach ($p in @($choices[$r], $(if ($r + $half -lt $choices.Count) { $choices[$r + $half] } else { $null }))) {
-                if (-not $p) { continue }
-                $mark = "  "
-                if ($b.Arch -eq $p[2]) { $mark = (C $script:Ok "* ") }
-                $line += $mark + (C $script:Text (PadT "$($p[0])" 3)) + (C $script:Text (PadT $p[1] $labW)) +
-                         " " + (Mute (PadT $p[2] 10)) + "  "
-            }
-            [void]$body.Add((Pad $line.TrimEnd()))
-        }
-    } else {
-        foreach ($p in $choices) {
-            $mark = "  "
-            if ($b.Arch -eq $p[2]) { $mark = (C $script:Ok "* ") }
-            [void]$body.Add((Pad ($mark + (C $script:Text (PadT "$($p[0])" 3)) + (C $script:Text (PadT $p[1] 24)) + " " + (Mute $p[2]))))
-        }
-    }
-    foreach ($x in $badPresets) { Add-BuildCmd $body "note" $x $lay.Inner }
+    # The CPU instruction floor. Auto follows this PC; a named floor builds for
+    # another machine, or for a CPU this probe reads wrong.
+    $isaText = "$($b.Isa)"
+    if (-not $isaText) { $isaText = "auto" }
+    $isaVal = $isaText
+    if ($isaText -eq "auto") { $isaVal = "auto (" + $plan.Isa + ")" }
+    if ($isaText -eq "avx2") { $isaVal = "avx2 (the normal build)" }
+    if ($isaText -eq "avx") { $isaVal = "avx (older CPUs, no AVX2)" }
+    if ($isaText -eq "none") { $isaVal = "none (SSE4.2 floor)" }
+    [void]$body.Add((Field "cpu isa" ((C $script:Text $isaVal) + (Mute "   I changes it"))))
 
     [void]$body.Add("")
     [void]$body.Add((Section "EXACT COMMANDS"))
@@ -387,8 +406,7 @@ function Screen-Build($lay) {
 }
 
 # The engine page owns the update flow and is loaded after this file, so the
-# call resolves at run time. Only U is wired here; the engine page's restore
-# digits 1-9 would collide with this page's presets.
+# call resolves at run time. Only U is wired here.
 function Invoke-BuildEngineUpdate {
     if (Get-Command Use-EngineActions -ErrorAction SilentlyContinue) {
         [void](Use-EngineActions "U")
@@ -465,13 +483,19 @@ function Handle-BuildKey($k) {
         if ($plan.Blockers.Count -gt 0) { Toast $plan.Blockers[0] } else { Toast ("generator " + $plan.Generator) }
         return $true
     }
-    if ($kc -eq "P") { Open-ArchList; return $true }
-    if ($kc -match '^[1-9]$') {
-        $choices = @(Get-ArchChoices $specs)
-        $i = [int]$kc - 1
-        if ($i -lt $choices.Count) { Set-BuildArchChoice $choices[$i] }
+    if ($kc -eq "I") {
+        $cycle = @("auto", "avx2", "avx", "none")
+        $cur = "$($b.Isa)"
+        if (-not $cur) { $cur = "auto" }
+        $i = [Array]::IndexOf($cycle, $cur)
+        if ($i -lt 0) { $i = 0 }
+        $b.Isa = "$($cycle[($i + 1) % $cycle.Count])"
+        Save-BuildConfig $b
+        $plan = Get-BuildPlan $specs $b
+        Toast ("CPU instruction floor " + $b.Isa + ": the build uses " + $plan.Isa)
         return $true
     }
+    if ($kc -eq "P") { Open-ArchList; return $true }
     return $false
 }
 

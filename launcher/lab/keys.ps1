@@ -81,7 +81,8 @@ $script:ScreenKeyMap = @{
             @{ Key = "o"; Action = "tuned"; HintKey = "o"; Hint = "tuned"; Class = "secondary" }
             @{ Key = "n"; Action = "new-build"; HintKey = "n"; Hint = "new"; Class = "secondary" }
             @{ Key = "x"; Action = "clean-build"; HintKey = "x"; Hint = "delete build folder (asks)"; Class = "destructive"; NeedsConfirm = $true }
-            @{ Key = "p"; Action = "pick-arch"; HintKey = "p"; Hint = "pick arch"; Class = "primary" }
+            @{ Key = "p"; Action = "pick-arch"; HintKey = "p"; Hint = "pick gpu"; Class = "primary" }
+            @{ Key = "i"; Action = "cpu-isa"; HintKey = "i"; Hint = "cpu isa"; Class = "secondary" }
             @{ Key = "c"; Action = "cuda-arch"; HintKey = "c"; Hint = "cuda"; Class = "secondary" }
             @{ Key = "j"; Action = "jobs"; HintKey = "j"; Hint = "jobs"; Class = "secondary" }
             @{ Key = "f"; Action = "build-folder"; HintKey = "f"; Hint = "folder"; Class = "secondary" }
@@ -197,9 +198,9 @@ $script:ScreenKeyMap = @{
         )
     }
     "ArchList" = @{
-        Handler = "Handle-ArchListKey"; List = $true; Horizontal = $false; TabHint = $false; Nav = "move"; EnterHint = "select"; EscHint = "back"
+        Handler = "Handle-ArchListKey"; List = $true; Horizontal = $false; TabHint = $false; Nav = "move"; EnterHint = "apply"; EscHint = "back"
         Keys = @(
-            @{ Key = "1-9"; Action = "jump"; HintKey = "1-9"; Hint = "jump"; Class = "secondary" }
+            @{ Key = "space"; Action = "toggle"; HintKey = "space"; Hint = "tick"; Class = "primary" }
         )
     }
     "SetupBrowse" = @{
@@ -486,9 +487,8 @@ function Show-ArchCheck {
     # supported card is two keys from a build: p, Enter.
     $probe = [pscustomobject]@{ Arch = "86"; ArchReal = "86-real"; GPU = "RTX 3070" }
     $choices = @(Get-ArchChoices $probe)
-    CheckA "arch list starts with this card" ("$($choices[0][2])" -eq "86-real")
-    CheckA "arch list keys are their list positions" (@(for ($i = 0; $i -lt $choices.Count; $i++) { if ("$($choices[$i][0])" -ne "$($i + 1)") { $false } }).Count -eq 0)
-    $laneKeys = @($choices | Select-Object -Skip 1 | ForEach-Object { "$($_[2])" })
+    CheckA "arch list starts with this card" ("$($choices[0][1])" -eq "86-real")
+    $laneKeys = @($choices | Select-Object -Skip 1 | ForEach-Object { "$($_[1])" })
     CheckA "arch list names no lane twice" ((@($laneKeys | Sort-Object -Unique)).Count -eq $laneKeys.Count)
     foreach ($lane in @("60", "61", "70", "75", "80", "86", "89", "90", "100", "103", "120", "121")) {
         CheckA ("arch list covers " + $lane) (@($laneKeys | Where-Object { $_ -match ("^" + $lane + "(-|$)") }).Count -gt 0)

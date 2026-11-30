@@ -1287,6 +1287,7 @@ function Start-CmakeTask([string]$source, [string]$title) {
                     $dd = Split-Path -Parent $dest
                     if ($dd) { New-Item -ItemType Directory -Path $dd -Force | Out-Null }
                     Copy-Item $src $dest -Force
+                    Set-LabExecutable $dest
                     Copy-EngineSideDlls (Split-Path -Parent $src) $dd
                     try { [void](Add-EngineRow $dest "chosen-cards" @("$($entry.Arch)") "") } catch { }
                     $made += $dest
@@ -1309,6 +1310,7 @@ function Start-CmakeTask([string]$source, [string]$title) {
                 # failed build.
                 [void](Backup-InstalledEngine $EngineOut $buildLog)
                 Copy-Item $src $EngineOut -Force
+                Set-LabExecutable $EngineOut
                 Copy-EngineSideDlls (Split-Path -Parent $src) (Split-Path -Parent $EngineOut)
                 Set-EngineInstalled $EngineOut
                 try { [void](Add-EngineRow $EngineOut "this-pc" @($plan.ArchList) "") } catch { }

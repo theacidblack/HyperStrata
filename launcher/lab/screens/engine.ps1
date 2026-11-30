@@ -108,10 +108,11 @@ function Install-EngineFile([string]$src, $info) {
     $dir = Split-Path -Parent $EngineOut
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     Copy-Item -LiteralPath $src -Destination $EngineOut -Force
+    Set-LabExecutable $EngineOut
     $after = ""
     try { $after = (Get-FileHash -LiteralPath $EngineOut -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() } catch { }
     if ($info.Full -and $after -ne $info.Full) {
-        if ($saved) { Copy-Item -LiteralPath $saved -Destination $EngineOut -Force }
+        if ($saved) { Copy-Item -LiteralPath $saved -Destination $EngineOut -Force; Set-LabExecutable $EngineOut }
         Toast "the copied engine does not match its hash; the old engine was put back"
         Write-EngineInstallNote ("install refused: copy of " + $name + " did not match SHA-256 " + $info.Full)
         return
@@ -404,6 +405,7 @@ function Use-EngineActions($kc) {
             $act = {
                 [void](Save-CurrentEngine)
                 Copy-Item -LiteralPath $path -Destination $EngineOut -Force
+                Set-LabExecutable $EngineOut
                 $script:Engine = $EngineOut
                 $script:EngineFlagCache = $null
                 $script:EngineInfoAt = [datetime]::MinValue
@@ -749,7 +751,7 @@ function Copy-EngineToInstalled([string]$src, [string]$out, [string]$want) {
             return $res
         }
     }
-    try { Move-Item -LiteralPath $tmp -Destination $out -ErrorAction Stop }
+    try { Move-Item -LiteralPath $tmp -Destination $out -ErrorAction Stop; Set-LabExecutable $out }
     catch {
         if ($bak) { try { Move-Item -LiteralPath $bak -Destination $out -Force -ErrorAction Stop } catch { } }
         $bak = ""

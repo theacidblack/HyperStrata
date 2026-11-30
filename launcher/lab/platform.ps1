@@ -98,6 +98,14 @@ function Get-LabCpuIsa {
     return "$script:LabIsa"
 }
 
+# A copied engine must still run. Windows has no mode bit; on Linux a copy that
+# lost its execute bit is started by the server and fails with a permission error.
+function Set-LabExecutable([string]$Path) {
+    if (Test-LabWindows) { return }
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return }
+    try { & chmod +x $Path 2>$null } catch { }
+}
+
 # A folder for the lab's own small files. Windows sets TEMP; a Linux shell may
 # set TMPDIR and nothing else, and .NET answers for both.
 function Get-LabTemp {

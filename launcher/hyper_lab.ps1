@@ -12,6 +12,8 @@ param(
     [int]$Steps = 12,
     [switch]$WindowTest,
     [switch]$PerfTest,
+    [switch]$VisionTest,
+    [switch]$DraftTest,
     [string]$View = "",
     [string]$Snapshot = "",
     [int]$Width = 0,
@@ -492,8 +494,12 @@ try { $Host.UI.RawUI.WindowTitle = "HyperStrata Lab" } catch { }
 . (Join-Path $LabCode "screens/context.ps1")
 . (Join-Path $LabCode "screens/settings.ps1")
 . (Join-Path $LabCode "screens/picker.ps1")
+. (Join-Path $LabCode "screens/mmproj.ps1")
+. (Join-Path $LabCode "screens/draft.ps1")
 . (Join-Path $LabCode "screens/task.ps1")
 . (Join-Path $LabCode "screens/setup.ps1")
+. (Join-Path $LabCode "visionflow.ps1")
+. (Join-Path $LabCode "draftflow.ps1")
 . (Join-Path $LabCode "input.ps1")
 . (Join-Path $LabCode "main.ps1")
 
@@ -570,6 +576,28 @@ if ($SelfTest) {
     exit $(if ($regOk -and $keyOk -and $archOk -and $profOk -and $scanOk) { 0 } else { 1 })
 }
 
+if ($VisionTest) {
+    # 100 cases of the pictures flow: folder pairing, what a file can do, and
+    # whether pictures may be turned on. No model load, no server, temp tree only.
+    $th = New-TestHome
+    Use-TestHome $th
+    Load-All
+    $ok = Show-VisionFlowCheck
+    Remove-TestHome $th
+    exit $(if ($ok) { 0 } else { 1 })
+}
+
+if ($DraftTest) {
+    # The separate-draft flow: which file pairs with which model, which family
+    # takes one at all, and what applying it changes. Temp tree only.
+    $th = New-TestHome
+    Use-TestHome $th
+    Load-All
+    $ok = Show-DraftFlowCheck
+    Remove-TestHome $th
+    exit $(if ($ok) { 0 } else { 1 })
+}
+
 if ($KeyTest) {
     $th = New-TestHome
     Use-TestHome $th
@@ -628,12 +656,15 @@ if ($FrameTest) {
         [void]$modes.Add(@{ M = "onboard"; T = "Launchers"; N = "onboard engine"; O = "engine" })
         [void]$modes.Add(@{ M = "context"; T = "Launchers"; N = "context" })
         [void]$modes.Add(@{ M = "tab"; T = "Build"; N = "arch picker"; A = $true })
+        [void]$modes.Add(@{ M = "tab"; T = "Build"; N = "cpu picker"; I = $true })
         foreach ($case in $modes) {
             $script:Mode = $case.M
             $script:Tab = $case.T
             $script:Onboard = $null
             $script:ArchPick = $false
+            $script:IsaPick = $false
             if ($case.A) { $script:ArchPick = $true; $script:ArchSel = 0 }
+            if ($case.I) { $script:IsaPick = $true; $script:IsaSel = 0 }
             if ($case.M -eq "onboard") { $script:Onboard = @{ Step = $case.O } }
             if ($case.M -eq "context") { $script:CtxIndex = 0; $script:CtxSel = 2 }
             $page = Get-Screen $lay
@@ -949,6 +980,20 @@ if ($Snapshot) {
             $script:Mode = "tab"
             $script:Tab = "Settings"
             $script:CorePick = $true
+        } elseif ($View -eq "editor") {
+            # A documentation frame of the model editor, first model, first field.
+            $script:Mode = "editor"
+            $script:Tab = "Models"
+            $script:EditIndex = 0
+            $script:EdFocus = "fields"
+            $script:Field = 0
+        } elseif ($View -eq "mmproj") {
+            # A documentation frame of the picture-projector picker.
+            $script:Mode = "editor"
+            $script:Tab = "Models"
+            $script:EditIndex = 0
+            $script:EdFocus = "fields"
+            Open-MmprojList (@($script:Cat.models)[0])
         } elseif ($View -eq "load") {
             # A documentation frame of the load screen. No process runs: the
             # lines and the clock are a sample, the layout is the real one.
@@ -986,6 +1031,18 @@ if ($HomeTest) {
             $script:Mode = "context"
             $script:CtxIndex = 0
             $script:CtxSel = 2
+        } elseif ($View -eq "editor") {
+            $script:Mode = "editor"
+            $script:Tab = "Models"
+            $script:EditIndex = 0
+            $script:EdFocus = "fields"
+            $script:Field = 0
+        } elseif ($View -eq "mmproj") {
+            $script:Mode = "editor"
+            $script:Tab = "Models"
+            $script:EditIndex = 0
+            $script:EdFocus = "fields"
+            Open-MmprojList (@($script:Cat.models)[0])
         } else {
             $script:Tab = $View
         }

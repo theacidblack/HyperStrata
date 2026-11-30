@@ -38,6 +38,34 @@ function Save-EditorChange {
     return $true
 }
 
+# The card this launcher would run on, and what its lane says.  One line on the
+# editor and the preset editor; the KV row adds the cache advice for the format
+# and context the launcher carries.  A PC with no lane (no card, or one the
+# engine does not build for) shows nothing.
+function Get-EditorLaneText($m, [string]$kv = "", $ctx = $null) {
+    $specs = $null
+    try { $specs = Get-SpecsCached } catch { return "" }
+    $cc = "$($specs.Arch)"
+    if (-not $cc) { return "" }
+    if ($null -eq $ctx) { $ctx = 0; try { $ctx = [int]"$($m.ctx)" } catch { } }
+    if (-not $kv) { try { $kv = Get-FieldValue $m "kv" } catch { $kv = "" } }
+    if (-not $kv) { $kv = "q4_0" }
+    return (Get-GpuLaneHint $cc "$kv" ([int]$ctx))
+}
+
+function Get-EditorLaneKvNote($m) {
+    $specs = $null
+    try { $specs = Get-SpecsCached } catch { return "" }
+    $cc = "$($specs.Arch)"
+    if (-not $cc) { return "" }
+    $kv = ""
+    try { $kv = Get-FieldValue $m "kv" } catch { }
+    if (-not $kv) { $kv = "q4_0" }
+    $ctx = 0
+    try { $ctx = [int]"$($m.ctx)" } catch { }
+    return (Get-GpuLaneKvNote $cc "$kv" $ctx)
+}
+
 $script:Fields = @(
     # The launcher's own name in both lists. A copy starts with the copy name,
     # so a user can keep several launchers of one file and tell them apart.
@@ -59,10 +87,10 @@ $script:Fields = @(
     @{ k = "kv";           g = "";         label = "KV cache" },
     @{ k = "kv_whole";     g = "";         label = "KV whole" },
     @{ k = "kv_rotate";    g = "";         label = "KV rotate" },
-    @{ k = "draft";        g = "MTP";      label = "draft (MTP)" },
+    @{ k = "draft";        g = "MTP";      label = "MTP on" },
     @{ k = "lookup";       g = "";         label = "lookup" },
     @{ k = "draft_vocab";  g = "";         label = "draft vocab" },
-    @{ k = "draft_model";  g = "";         label = "draft model" },
+    @{ k = "draft_model";  g = "DRAFT HEAD"; label = "draft file" },
     @{ k = "batch_mtp";    g = "";         label = "batch MTP" },
     @{ k = "temp";         g = "SAMPLING"; label = "temperature" },
     @{ k = "top_p";        g = "";         label = "top_p" },
@@ -96,10 +124,10 @@ $script:FieldHelp = @{
     kv = "q4_0 is the standard, q8_0 and fp16 use more VRAM"
     kv_whole = "give the attention caches the whole context at load; off grows them as needed"
     kv_rotate = "turn each KV head by an orthonormal Hadamard so q4_0 keeps more of it; off by default"
-    draft = "on runs the block that guesses ahead; enter toggles it"
+    draft = "the model's own MTP block, the next tokens it guesses; enter toggles it"
     lookup = "guess what followed a repeat of the last N tokens; 0 is off"
     draft_vocab = "the block guesses among the first N ids (0 = all)"
-    draft_model = "a file of the same model to take the draft block from"
+    draft_model = "a separate small model that proposes tokens (a draft head); needed when the file has no MTP block"
     batch_mtp = "with a batch: each answer checks its own guess; enter toggles it"
     temp = "sampling temperature"
     top_p = "nucleus cut"
@@ -265,10 +293,15 @@ function Get-EditorFieldRows($m) {
 # filled bar; unfocused, it keeps the marker in the accent colour.
 function Get-EditorFieldLine($m, $row, [int]$width, [int]$labelW, [bool]$sel, [bool]$bar) {
     $f = $row.F
-    $val = Get-FieldValue $m $f.k
+    $val = ""
+    if ($null -ne $row.Parts -and $row.Parts.Count -gt 0) {
+        $val = "$($row.Parts[0])"
+    } else {
+        $val = Get-FieldValue $m $f.k
+        $maxV = [Math]::Max(4, $width - $labelW - 11)
+        if ($val.Length -gt $maxV) { $val = Trunc-End $val $maxV }
+    }
     $av = Get-FieldAvailability $m $f.k
-    $maxV = [Math]::Max(4, $width - $labelW - 11)
-    if ($val.Length -gt $maxV) { $val = Trunc-End $val $maxV }
     if ($sel -and $bar) {
         $plain = "  > " + (PadT $f.label $labelW) + $val
         if (-not $av.Ok) { $plain += "  n/a" }
@@ -291,6 +324,59 @@ function Get-EditorDisplayRows($fRows) {
         $out += $row
     }
     return @($out)
+}
+
+# A value wider than its column is split at a separator, not cut: "Cyber-Tiel-
+# Coder-3 ..." named no file.  The first chunk keeps the column width, and the
+# rest is drawn on the line under it.  At most two chunks, so a deep path does
+# not push the pane around.
+function Split-EditorValue([string]$v, [int]$n) {
+    if (-not $v) { return @("") }
+    if ($v.Length -le $n) { return @($v) }
+    $chunk = $v.Substring(0, $n)
+    $cut = $n
+    $i = $chunk.LastIndexOfAny([char[]]@(" ", "\", "/", "_", "-"))
+    if ($i -ge [int]($n / 2)) { $cut = $i + 1 }
+    $a = $v.Substring(0, $cut).TrimEnd()
+    $b = $v.Substring($cut).TrimStart()
+    return @($a, $b)
+}
+
+# The display rows with every overlong value wrapped onto a row of its own.  The
+# row list a pane pages through is therefore the list it draws, which keeps the
+# window and the cursor on the same lines.
+function Expand-EditorRows($m, $rows, [int]$width, [int]$labelW) {
+    $maxV = [Math]::Max(4, $width - $labelW - 11)
+    $out = @()
+    foreach ($row in $rows) {
+        if ($row.T -ne "f") { $out += $row; continue }
+        $val = "$(Get-FieldValue $m $row.F.k)"
+        $parts = @()
+        if (($val.Length -gt $maxV) -and ($val -match '[\\/]')) {
+            # A path is read from its end. The file name is the point, so a long
+            # path keeps it whole, then the folder above it, then the tail.
+            $parts = @(Get-EditorPathLabel $val $maxV)
+        } else {
+            $parts = @(Split-EditorValue $val $maxV)
+        }
+        $out += @{ T = "f"; I = $row.I; F = $row.F; Parts = $parts }
+        if ($parts.Count -gt 1) {
+            $out += @{ T = "c"; I = $row.I; Text = (Trunc-End $parts[1] $maxV) }
+        }
+    }
+    return @($out)
+}
+
+# The readable part of a path that does not fit: "folder\file.gguf", else the
+# file name, else the end of the file name, where the quant suffix lives.
+function Get-EditorPathLabel([string]$p, [int]$n) {
+    $leaf = Split-Path -Leaf $p
+    $par = Split-Path -Leaf (Split-Path -Parent $p)
+    $both = "$par\$leaf"
+    if ($par -and $both.Length -le $n) { return $both }
+    if ($leaf.Length -le $n) { return $leaf }
+    if ($n -lt 8) { return $leaf.Substring(0, $n) }
+    return "..." + $leaf.Substring($leaf.Length - ($n - 3))
 }
 
 # One line of the reference pane: the flag muted, its value kind, the value the
@@ -392,6 +478,14 @@ function Screen-Editor($lay) {
         [void]$body.Add((Pad ((Mute "mtp ") + (C $script:Text (Trunc-End $mtp ([Math]::Max(10, $lay.Inner - 8)))))))
         $headExtra = 1
     }
+    # The card's lane, in words, for as long as this launcher is open.  It used
+    # to be one toast after the memory note, which the next message covered.
+    $laneText = ""
+    try { $laneText = Get-EditorLaneText $m } catch { $laneText = "" }
+    if ($laneText) {
+        [void]$body.Add((Pad ((Mute "lane ") + (C $script:Text (Trunc-End $laneText ([Math]::Max(10, $lay.Inner - 8)))))))
+        $headExtra++
+    }
 
     if ($split) {
         $leftW = [Math]::Max(30, [int][Math]::Floor($lay.Inner * 0.4))
@@ -402,7 +496,8 @@ function Screen-Editor($lay) {
         $rtitle = (Mute "  ENGINE FLAGS")
         if ($focusRef) { $rtitle = (CB $script:Accent "  ENGINE FLAGS") }
 
-        $disp = $script:EdRowsDisp
+        $labelW = $script:LabelW + 2
+        $disp = @(Expand-EditorRows $m $script:EdRowsDisp $leftW $labelW)
         $selFd = 0
         for ($i = 0; $i -lt $disp.Count; $i++) {
             if ($disp[$i].T -eq "f" -and $disp[$i].I -eq $script:Field) { $selFd = $i; break }
@@ -417,13 +512,16 @@ function Screen-Editor($lay) {
         if ($flabel) { $ltitle += (Mute ("   " + $flabel.Trim())) }
         if ($rlabel) { $rtitle += (Mute ("   " + $rlabel.Trim())) }
         [void]$body.Add((Fit $ltitle $leftW) + $divider + (Fit $rtitle $rightW))
-        $labelW = $script:LabelW + 2
 
         $leftLines = @()
         for ($r = $fstart; $r -lt $disp.Count -and $leftLines.Count -lt $paneH; $r++) {
             $row = $disp[$r]
             if ($row.T -eq "b") { $leftLines += ""; continue }
             if ($row.T -eq "g") { $leftLines += (Fit (Section $row.Text) $leftW); continue }
+            if ($row.T -eq "c") {
+                $leftLines += (Fit ((" " * 4) + (" " * $labelW) + (C $script:Dim "$($row.Text)")) $leftW)
+                continue
+            }
             $isSel = ($row.I -eq $script:Field)
             $ck = "f$($row.I)"
             if (-not $isSel -and $script:EdCacheLeft.ContainsKey($ck)) {
@@ -481,7 +579,8 @@ function Screen-Editor($lay) {
             $drawn++
         }
     } else {
-        $disp = $script:EdRowsDisp
+        $labelW = $script:LabelW + 2
+        $disp = @(Expand-EditorRows $m $script:EdRowsDisp $lay.Inner $labelW)
         $selFd = 0
         for ($i = 0; $i -lt $disp.Count; $i++) {
             if ($disp[$i].T -eq "f" -and $disp[$i].I -eq $script:Field) { $selFd = $i; break }
@@ -490,11 +589,14 @@ function Screen-Editor($lay) {
         $start = Win-Start-Mid $selFd $viewRows $disp.Count
         $win = Win-Label $start $viewRows $disp.Count
         if ($win) { $body[1] = (Pad ($sub + (Mute ("   " + $win)))) }
-        $labelW = $script:LabelW + 2
         for ($r = $start; $r -lt $disp.Count -and $body.Count -lt ($lay.Body - 1); $r++) {
             $row = $disp[$r]
             if ($row.T -eq "b") { [void]$body.Add(""); continue }
             if ($row.T -eq "g") { [void]$body.Add((Section $row.Text)); continue }
+            if ($row.T -eq "c") {
+                [void]$body.Add((Fit ((" " * 4) + (" " * $labelW) + (C $script:Dim "$($row.Text)")) $lay.Inner))
+                continue
+            }
             $isSel = ($row.I -eq $script:Field)
             $ck = "f$($row.I)"
             if (-not $isSel -and $script:EdCacheLeft.ContainsKey($ck)) {
@@ -509,6 +611,11 @@ function Screen-Editor($lay) {
 
     $help = $script:FieldHelp[$script:Fields[$script:Field].k]
     if (-not $help) { $help = "" }
+    if ("$($script:Fields[$script:Field].k)" -eq "kv") {
+        $kvNote = ""
+        try { $kvNote = Get-EditorLaneKvNote $m } catch { $kvNote = "" }
+        if ($kvNote) { $help = "$help - $kvNote" }
+    }
     $fav = Get-FieldAvailability $m $script:Fields[$script:Field].k
     if (-not $fav.Ok) { $help = $fav.Why }
     if ($script:FlagEdit) {
@@ -517,6 +624,11 @@ function Screen-Editor($lay) {
         $help = Get-FlagHelpLine $pick[$script:FlagSel]
         $rav = Get-FlagAvailability $m $pick[$script:FlagSel]
         if (-not $rav.Ok) { $help = $rav.Why }
+        elseif ("$($pick[$script:FlagSel].Name)" -eq "--kv") {
+            $kvNote = ""
+            try { $kvNote = Get-EditorLaneKvNote $m } catch { $kvNote = "" }
+            if ($kvNote) { $help = "$help - $kvNote" }
+        }
     }
     while ($body.Count -lt ($lay.Body - 1)) { [void]$body.Add("") }
     if ($body.Count -gt ($lay.Body - 1)) { $body.RemoveRange(($lay.Body - 1), $body.Count - ($lay.Body - 1)) }
@@ -569,6 +681,12 @@ function Edit-CurrentField {
         $why = ": the standard, smallest KV"
         if ($next -eq "q8_0") { $why = ": about twice the q4_0 VRAM, slightly different answers" }
         if ($next -eq "fp16") { $why = ": full precision KV, the most VRAM" }
+        $laneKv = ""
+        try {
+            $specs = Get-SpecsCached
+            $laneKv = Get-GpuLaneKvNote "$($specs.Arch)" "$next" ([int]"$($m.ctx)")
+        } catch { }
+        if ($laneKv) { $why = $why + " - " + $laneKv }
         Toast ("KV " + $next + $why)
         return
     }
@@ -597,18 +715,20 @@ function Edit-CurrentField {
         return
     }
     if ($key -eq "mmproj") {
-        $picked = Select-FileDialog "$($m.gguf)" "mmproj (*.gguf)|*mmproj*.gguf|GGUF (*.gguf)|*.gguf" "Choose the picture encoder file"
-        if ($picked) {
-            $m.mmproj = $picked
-            [void](Save-EditorChange)
-            Reload-Catalog
-            Toast ("mmproj: " + (Split-Path -Leaf $picked))
-            return
-        }
+        # The list first: the folder's projector, the ones beside it, and a file
+        # dialog as the last row. The dialog alone hid a wrong pairing.
+        Open-MmprojList $m
+        return
+    }
+    if ($key -eq "draft_model") {
+        # Same shape for a drafter: the files near the model, best first, with a
+        # family and vocabulary gate. A wrong draft is wrong text, silently.
+        Open-DraftList $m
+        return
     }
     # The MTP values that live in args get the same flag box the reference pane
     # uses, so the edit reaches the args map and its legacy twin.
-    if ($key -eq "lookup" -or $key -eq "draft_vocab" -or $key -eq "draft_model") {
+    if ($key -eq "lookup" -or $key -eq "draft_vocab") {
         $mtpRow = Get-FlagRowForField $key
         if ($mtpRow) {
             $cur = Get-FlagValue $m $mtpRow
@@ -1150,7 +1270,21 @@ function Screen-PresetEdit($lay) {
     $head = (C $script:Text "preset ") + (C $script:Accent "$($pe.Name)") + (Mute ("   " + "$($pe.Family)"))
     [void]$body.Add((Pad $head))
     [void]$body.Add((Pad (Mute "blank keeps the arch or launcher value; ctrl+s writes it")))
+    # The card's lane, so a preset editor shows what the selected KV means here.
+    $laneText = ""
+    try {
+        $specs = Get-SpecsCached
+        $kv = "$($pe.Vals["kv"])"
+        if (-not $kv) { $kv = "q4_0" }
+        $ctx = 0
+        [void][int]::TryParse("$($pe.Vals["ctx"])", [ref]$ctx)
+        $laneText = Get-GpuLaneHint "$($specs.Arch)" "$kv" $ctx
+    } catch { $laneText = "" }
+    if ($laneText) {
+        [void]$body.Add((Pad ((Mute "lane ") + (C $script:Text (Trunc-End $laneText ([Math]::Max(10, $lay.Inner - 7)))))))
+    }
     $room = [Math]::Max(3, $lay.Body - 4)
+    if ($laneText) { $room = [Math]::Max(3, $lay.Body - 5) }
     $start = Win-Start-Mid $script:PEditSel $room $shown.Count
     $labelW = 22
     for ($i = $start; $i -lt $shown.Count -and $body.Count -lt ($lay.Body - 1); $i++) {

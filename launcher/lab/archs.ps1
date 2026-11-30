@@ -14,6 +14,7 @@
 #   KvFormats     the KV cache formats the engine accepts, q4_0 first
 #   CacheBias     the arch takes --cache-bias
 #   Mtp           the arch runs a draft model (MTP) by default
+#   Batch         the engine takes --batch and --slots for this arch (Inkling 2 does not)
 #   Vision        the arch takes a picture projector (mmproj)
 #   NoVision      arch strings inside the family that read no pictures
 #   GdnMma        the arch sets STRATA_GDN_MMA in the run config
@@ -52,6 +53,8 @@ $script:ArchTable = @(
         KvFormats = @("q4_0", "q8_0", "fp16")
         CacheBias = $true
         Mtp = $true
+        Batch = $true
+        Draft = @("mtp", "file")
         Vision = $true
         NoVision = @("clover_moe")
         # The Qwen3.6 chat template has a preserve_thinking switch: an earlier
@@ -94,6 +97,8 @@ $script:ArchTable = @(
         KvFormats = @("q4_0", "q8_0", "fp16")
         CacheBias = $false
         Mtp = $false
+        Batch = $true
+        Draft = @()
         Vision = $false
         NoVision = @()
         PreserveThinking = $false
@@ -130,6 +135,8 @@ $script:ArchTable = @(
         KvFormats = @("q4_0", "q8_0", "fp16")
         CacheBias = $false
         Mtp = $false
+        Batch = $false
+        Draft = @("file")
         Vision = $true
         NoVision = @()
         PreserveThinking = $false
@@ -263,9 +270,38 @@ function Test-ArchVision([string]$arch) {
     return $false
 }
 
+# The draft kinds a family runs: "mtp" for a block inside the model file, "file"
+# for a separate drafter, both, or none. Flint has neither, and the picker says
+# so instead of showing a dead row.
+function Get-ArchDraftKinds([string]$arch) {
+    $r = Get-ArchRow $arch
+    if ($r -and $null -ne $r.Draft) { return @($r.Draft) }
+    return @()
+}
+
+function Test-ArchDraftFile([string]$arch) {
+    return (@(Get-ArchDraftKinds $arch) -contains "file")
+}
+
+function Test-ArchDraftMtp([string]$arch) {
+    return (@(Get-ArchDraftKinds $arch) -contains "mtp")
+}
+
+# The sentence a family without a draft gets.
+function Get-ArchDraftWhy([string]$arch) {
+    $r = Get-ArchRow $arch
+    if (-not $r) { return "this file's family is unknown, so no drafter is offered" }
+    if (@(Get-ArchDraftKinds $arch).Count -eq 0) {
+        return ("this family has no draft: " + $r.Name + " has no MTP block and the engine runs no separate drafter for it")
+    }
+    if (-not (Test-ArchDraftFile $arch)) {
+        return ("this family drafts only from its own MTP block; a separate file is not used")
+    }
+    return ""
+}
+
 # True when the engine refuses this known arch.
-function Test-ArchRefused([string]$arch) {
-    if (-not $arch) { return $false }
+function Test-ArchRefused([string]$arch) {    if (-not $arch) { return $false }
     foreach ($r in @($script:ArchTable)) {
         if (@($r.Refused) -contains $arch) { return $true }
     }

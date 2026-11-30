@@ -763,13 +763,19 @@ function Launch-Task($m) {
     if ($problem) { $script:Mode = "tab"; Start-Blocked $m $problem; return }
     $memNote = Get-ModelMemoryNote $m
     if ($memNote) { Toast $memNote }
-    # Attention on these lanes has no tensor-core kernel in this engine: decode
-    # attention runs the scalar path and prompt attention falls back to dequant
-    # plus cuBLAS. The lanes work; the 8 GB Ampere speed targets do not apply.
-    $lane = (@(Get-RowField $activeRow "arch") -join ";")
-    if ($lane -match '(^|;)(60|61|70|72|75)(;|$)') {
-        Toast ("arch " + $lane + " has no tensor-core attention path: decode attention runs on the fallback")
-    }
+    # The card's own lane says what a run will do.  The model row's "arch" is the
+    # GGUF arch (qwen35moe), never a compute capability, so this reads the specs.
+    # The sentence goes into this run's log (and so the Server page) once, below,
+    # instead of a toast the next message covered.
+    $laneCc = ""
+    try { $laneCc = "$((Get-SpecsCached).Arch)" } catch { }
+    $laneNote = Get-GpuLaneNote $laneCc
+    $kvNow = ""
+    if (Test-ModelArg $m "--kv") { $kvNow = Get-ModelArgValue $m "--kv" }
+    if (-not $kvNow) { $kvNow = "$($m.kv)" }
+    if (-not $kvNow) { $kvNow = "q4_0" }
+    $laneKv = Get-GpuLaneKvNote $laneCc $kvNow ([int]$m.ctx)
+    $laneKvWarn = Test-GpuLaneKvWarn $laneCc $kvNow ([int]$m.ctx)
     if ($m.vision -and -not (Test-Path $script:VisionExe)) { Toast "pictures are off: the encoder did not build. running text only" }
     # Packs are per model, not per family: two distills with different
     # vocabularies or chat templates never share a folder, and a pack is built
@@ -840,6 +846,18 @@ function Launch-Task($m) {
         return
     }
     Trace-Launch "tokenizer check done; Start-Task now"
+    # The lane sentence, once, with the run: the Server page shows this file, so
+    # the warning stays in front of the user instead of passing as a toast.
+    $laneLines = @()
+    if ($laneNote) { $laneLines += ("  note  sm_" + $laneCc + " " + $laneNote) }
+    if ($laneKv) {
+        $tag = "  note  "
+        if ($laneKvWarn) { $tag = "  warn  " }
+        $laneLines += ($tag + $laneKv)
+    }
+    if ($laneLines.Count -gt 0) {
+        try { Add-Content -LiteralPath $runLog -Value $laneLines -Encoding UTF8 } catch { }
+    }
     Start-Task $title $stages $post $runLog
     Trace-Launch "Start-Task returned"
     # The Server page is the load view: one plain log, from the first line the

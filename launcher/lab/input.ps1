@@ -551,23 +551,30 @@ function Handle-Key($k) {
     # meaning of a key never depends on the page. A text box, an overlay and the
     # flag editor take their own letters first.
     if ($script:Mode -eq "tab" -and -not $script:FlagEdit -and -not $script:Edit -and
-        -not $script:EnginePick -and -not $script:CorePick -and -not $script:Picker) {
+        -not $script:EnginePick -and -not $script:CorePick -and -not $script:Picker -and
+        -not $script:ArchPick -and -not $script:IsaPick) {
         if ($kc -eq "A" -or $kn -eq "LeftArrow") { Step-Tab -1; return }
         if ($kc -eq "D" -or $kn -eq "RightArrow") { Step-Tab 1; return }
     }
+    # The projector picker is modal and can sit above the editor, so it takes the
+    # keyboard before the page that opened it.
+    if ($script:MmprojPick) { [void](Handle-MmprojListKey $k); return }
+    if ($script:DraftPick) { [void](Handle-DraftListKey $k); return }
     # The page that is drawn owns the keys. A mode wins over a picker flag left
     # over from the tab page, and the stale flag is cleared, never kept hidden.
     if ($script:Mode -eq "tab") {
         # The engine list and the core picker are tab overlays; only a tab page
         # can hand them a key. The engine list is drawn first, so it wins.
         if ($script:ArchPick) { [void](Handle-ArchListKey $k); return }
+        if ($script:IsaPick) { [void](Handle-IsaListKey $k); return }
         if ($script:EnginePick) { [void](Handle-EngineListKey $k); return }
         if ($script:CorePick) { Handle-CorePickKey $k; return }
     } else {
-        if ($script:EnginePick -or $script:CorePick -or $script:ArchPick) {
+        if ($script:EnginePick -or $script:CorePick -or $script:ArchPick -or $script:IsaPick) {
             $script:EnginePick = $false
             $script:CorePick = $false
             $script:ArchPick = $false
+            $script:IsaPick = $false
         }
         switch ($script:Mode) {
             "task"    { Handle-TaskKey $k; return }

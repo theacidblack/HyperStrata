@@ -217,11 +217,14 @@ function Read-GgufMeta([string]$path) {
 #   Mmproj     a projector file is on disk for this model
 #   Vision     both are true
 function Get-ModelCaps($m) {
-    $o = [ordered]@{ Known = $false; Mtp = $false; Nextn = 0; VisionArch = $false; Mmproj = ""; Vision = $false; MtpWhy = ""; VisionWhy = "" }
+    $o = [ordered]@{ Known = $false; Mtp = $false; Nextn = 0; VisionArch = $false; Mmproj = ""; Vision = $false; MtpWhy = ""; VisionWhy = ""; Arch = ""; DraftFile = $false; DraftWhy = "" }
     if (-not $m) { return $o }
     $gguf = "$(Get-RowField $m "gguf")"
     $arch = "$(Get-RowField $m "arch")"
     if (-not $arch) { try { $arch = Get-FlagArch $m } catch { $arch = "" } }
+    $o.Arch = "$arch"
+    $o.DraftFile = (Test-ArchDraftFile $arch)
+    if (-not $o.DraftFile) { $o.DraftWhy = (Get-ArchDraftWhy $arch) }
     $declared = "$(Get-RowField $m "mmproj")"
     $key = "$gguf|$arch|$declared"
     try {

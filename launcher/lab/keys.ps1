@@ -82,7 +82,7 @@ $script:ScreenKeyMap = @{
             @{ Key = "n"; Action = "new-build"; HintKey = "n"; Hint = "new"; Class = "secondary" }
             @{ Key = "x"; Action = "clean-build"; HintKey = "x"; Hint = "delete build folder (asks)"; Class = "destructive"; NeedsConfirm = $true }
             @{ Key = "p"; Action = "pick-arch"; HintKey = "p"; Hint = "pick gpu"; Class = "primary" }
-            @{ Key = "i"; Action = "cpu-isa"; HintKey = "i"; Hint = "cpu isa"; Class = "secondary" }
+            @{ Key = "i"; Action = "pick-cpu"; HintKey = "i"; Hint = "pick cpu"; Class = "primary" }
             @{ Key = "c"; Action = "cuda-arch"; HintKey = "c"; Hint = "cuda"; Class = "secondary" }
             @{ Key = "j"; Action = "jobs"; HintKey = "j"; Hint = "jobs"; Class = "secondary" }
             @{ Key = "f"; Action = "build-folder"; HintKey = "f"; Hint = "folder"; Class = "secondary" }
@@ -201,7 +201,22 @@ $script:ScreenKeyMap = @{
         Handler = "Handle-ArchListKey"; List = $true; Horizontal = $false; TabHint = $false; Nav = "move"; EnterHint = "apply"; EscHint = "back"
         Keys = @(
             @{ Key = "space"; Action = "toggle"; HintKey = "space"; Hint = "tick"; Class = "primary" }
+            @{ Key = "k"; Action = "toolkit"; HintKey = "k"; Hint = "cuda"; Class = "secondary" }
         )
+    }
+    "IsaList" = @{
+        Handler = "Handle-IsaListKey"; List = $true; Horizontal = $false; TabHint = $false; Nav = "move"; EnterHint = "apply"; EscHint = "back"
+        Keys = @(
+            @{ Key = "space"; Action = "toggle"; HintKey = "space"; Hint = "tick"; Class = "primary" }
+        )
+    }
+    "MmprojList" = @{
+        Handler = "Handle-MmprojListKey"; List = $true; Horizontal = $false; TabHint = $false; Nav = "move"; EnterHint = "use"; EscHint = "back"
+        Keys = @()
+    }
+    "DraftList" = @{
+        Handler = "Handle-DraftListKey"; List = $true; Horizontal = $false; TabHint = $false; Nav = "move"; EnterHint = "use"; EscHint = "back"
+        Keys = @()
     }
     "SetupBrowse" = @{
         Handler = "Handle-SetupKey"; List = $true; Horizontal = $false; TabHint = $false; Nav = "move"; EnterHint = "open"; EscHint = "back"
@@ -279,6 +294,7 @@ function Get-ActiveKeyScreen {
         }
     }
     if ($script:ArchPick) { return "ArchList" }
+    if ($script:IsaPick) { return "IsaList" }
     if ($script:EnginePick) { return "EngineList" }
     if ($script:CorePick) { return "CorePick" }
     return "$($script:Tab)"
@@ -496,6 +512,56 @@ function Show-ArchCheck {
     foreach ($lane in @("72", "110")) {
         CheckA ("arch list drops " + $lane) (@($laneKeys | Where-Object { $_ -match ("^" + $lane + "(-|$)") }).Count -eq 0)
     }
+    # One build, one CUDA toolkit: a Pascal/Volta lane and a Blackwell/RTX 50
+    # lane can never share it. The middle lanes work on either.
+    CheckA "a pascal lane conflicts with a blackwell lane" ("$(Get-ArchPickConflict '60-real' @('120-real'))" -ne "")
+    CheckA "a pascal lane conflicts with a b100 lane" ("$(Get-ArchPickConflict '60-real' @('100-real'))" -ne "")
+    CheckA "a middle lane joins cuda 12" ("$(Get-ArchPickConflict '86-real' @('60-real'))" -eq "")
+    CheckA "a middle lane joins cuda 13" ("$(Get-ArchPickConflict '86-real' @('120-real'))" -eq "")
+    CheckA "gb10 is picked alone" ("$(Get-ArchPickConflict '121-real' @('120-real'))" -ne "")
+    CheckA "gb10 alone is accepted" ("$(Get-ArchPickConflict '121-real' @())" -eq "")
+    CheckA "a cuda 12 set is accepted" ("$(Get-ArchSetConflict @('60-real', '70-real', '86-real'))" -eq "")
+    CheckA "a cross-toolkit set is refused" ("$(Get-ArchSetConflict @('60-real', '120-real'))" -ne "")
+    # The CPU list: every floor the engine can build for, plus auto, with both
+    # vendors named so nobody has to guess which AMD or Intel part runs it.
+    $isaChoices = @(Get-IsaChoices $null)
+    CheckA "cpu list starts with auto" ("$($isaChoices[0][1])" -eq "auto")
+    $isaVals = @($isaChoices | Select-Object -Skip 1 | ForEach-Object { "$($_[1])" })
+    foreach ($f in @("avx512", "avx2", "avx", "none")) {
+        CheckA ("cpu list covers " + $f) ($isaVals -contains $f)
+    }
+    CheckA "cpu list names no floor twice" ((@($isaVals | Sort-Object -Unique)).Count -eq $isaVals.Count)
+    $isaNotes = @($isaChoices | Select-Object -Skip 1 | ForEach-Object { "$($_[2])" }) -join " "
+    CheckA "cpu list names Intel and AMD" (($isaNotes -match "Intel") -and ($isaNotes -match "AMD"))
+    # Every lane the engine builds for has a row in the lab's lane table, and the
+    # three CUDA 12-only lanes say so. The run warning and the build advice both
+    # read that table, so a lane without a row would start with no advice at all.
+    foreach ($lane in @("60", "61", "70", "75", "80", "86", "89", "90", "100", "103", "120", "121")) {
+        CheckA ("lane table covers " + $lane) ($null -ne (Get-GpuLane $lane))
+    }
+    foreach ($lane in @("60", "61", "70")) {
+        CheckA ("lane " + $lane + " stops at CUDA 12.9") ((Get-GpuLaneCuda $lane) -eq "12.9")
+    }
+    CheckA "lane 86 is still current" ((Get-GpuLaneCuda "86") -eq "current")
+    CheckA "lane 61 prefers q8_0" ("$(Get-GpuLaneKvNote '61' 'q4_0')" -ne "")
+    CheckA "lane 86 gives no kv advice" ("$(Get-GpuLaneKvNote '86' 'q4_0')" -eq "")
+    CheckA "lane 61 advice is marked not measured" ("$(Get-GpuLaneKvNote '61' 'q4_0')" -match "not measured")
+    CheckA "lane 60 warns on q8_0 at 131072" ("$(Get-GpuLaneKvNote '60' 'q8_0' 131072)" -ne "")
+    CheckA "lane 60 warns on fp16 at 131072" ("$(Get-GpuLaneKvNote '60' 'fp16' 131072)" -ne "")
+    CheckA "lane 60 q8_0 warning is a warning" (Test-GpuLaneKvWarn "60" "q8_0" 131072)
+    CheckA "lane 61 advice is not a warning" (-not (Test-GpuLaneKvWarn "61" "q4_0" 0))
+    CheckA "lane 100 names the a/f target" ("$(Get-GpuLaneNote '100')" -match "a/f")
+    CheckA "lane 100 shows the engine toolkit floor" ("$(Get-GpuLaneToolkitDrift '100')" -ne "")
+    CheckA "lane 86 shows no toolkit drift" ("$(Get-GpuLaneToolkitDrift '86')" -eq "")
+    CheckA "inkling 2 refuses batch and slots" (-not [bool](Get-ArchRow "inkling2").Batch)
+    CheckA "qwen 3.6 takes batch and slots" ([bool](Get-ArchRow "qwen35moe").Batch)
+    $im = [pscustomobject]@{ arch = "inkling2"; family = "inkling2" }
+    $bav = Get-FlagAvailabilityCore $im (Get-FlagRowByName "--batch")
+    CheckA "the batch row says why on inkling 2" ((@($bav.Ok) -contains $false) -and ("$($bav.Why)" -ne ""))
+    $qm = [pscustomobject]@{ arch = "qwen35moe"; family = "qwen36" }
+    CheckA "the batch row is usable on qwen 3.6" ([bool](Get-FlagAvailabilityCore $qm (Get-FlagRowByName "--batch")).Ok)
+    CheckA "lane 72 has no row" ($null -eq (Get-GpuLane "72"))
+    CheckA "lane 86-real is lane 86" ((Get-GpuLane "86-real").Cc -eq "86")
     $ok = ([int]$script:ArchBad -eq 0)
     if ($ok) { Write-Host ("archs ok: " + [int]$script:ArchChecks + " checks") }
     else { Write-Host ("archs failed: " + [int]$script:ArchBad + " of " + [int]$script:ArchChecks) }

@@ -63,25 +63,43 @@ function Get-LabPosixCoreMasks {
     return @($masks)
 }
 
-# The CPU's highest instruction set the engine has a build floor for. The
-# default build is AVX2; a CPU without it needs the experimental lower floor or
-# the binary stops on its first vector instruction (#394, #595, #623).
-# Windows: the kernel answers for AVX (39) and AVX2 (40), Windows 8.1 and newer.
-# Linux: /proc/cpuinfo flags. If the probe fails, the answer is "avx", not
-# "avx2": an AVX2 binary on an AVX-only CPU stops with an illegal instruction,
-# and the AVX floor runs on both.
+# The CPU's highest instruction set the engine has a build floor for, as one of
+# "avx512", "avx2", "avx" or "none" (SSE4.2). The normal build is this host's
+# own set; a named floor is for another PC or for a probe that reads wrong.
+# Windows: the kernel answers for AVX (39), AVX2 (40) and AVX-512F (41), on
+# Windows 10 2004 and newer. Linux: /proc/cpuinfo flags. If the probe fails, the
+# answer is "avx", not "avx2": an AVX2 binary on an AVX-only CPU stops with an
+# illegal instruction, and the AVX floor runs on both.
 $script:LabIsa = $null
+# The owner-facing name of a CPU build floor. "none" is the SSE4.2 baseline, and
+# a bare "none" in a note reads as "nothing chosen", so it is always spelled out.
+function Get-IsaFloorLabel([string]$f) {
+    switch ("$f") {
+        "avx512" { return "AVX-512" }
+        "avx2" { return "AVX2" }
+        "avx" { return "AVX" }
+        "none" { return "SSE4.2" }
+    }
+    if (-not $f) { return "native" }
+    return "$f"
+}
+
+# Whether the build host is x86-64. A CPU instruction floor is an x86 setting:
+# on an ARM host there is no second CPU to target, and a floor would turn
+# GGML_NATIVE off and drop the build to generic armv8-a.
+function Test-LabX86Host {
+    if ("$env:PROCESSOR_ARCHITECTURE" -match 'ARM') { return $false }
+    if (-not (Test-LabWindows)) {
+        try { if ((& uname -m 2>$null) -notmatch 'x86_64|i[3-6]86') { return $false } } catch { }
+    }
+    return $true
+}
+
 function Get-LabCpuIsa {
     if ($null -ne $script:LabIsa) { return "$script:LabIsa" }
     $script:LabIsa = "avx"
-    # The floor is an x86 setting. On ARM the lab asks for no floor at all, so
-    # ggml keeps the native ARM build it was configured for.
-    $x86 = $true
-    if ("$env:PROCESSOR_ARCHITECTURE" -match 'ARM') { $x86 = $false }
-    if (-not (Test-LabWindows)) {
-        try { if ((& uname -m 2>$null) -notmatch 'x86_64|i[3-6]86') { $x86 = $false } } catch { }
-    }
-    if (-not $x86) { $script:LabIsa = "avx2"; return "$script:LabIsa" }
+    # On ARM the answer is "native": no floor exists and none must be offered.
+    if (-not (Test-LabX86Host)) { $script:LabIsa = "native"; return "$script:LabIsa" }
     if (Test-LabWindows) {
         try {
             if (-not ("LabFeature.F" -as [type])) {
@@ -89,7 +107,8 @@ function Get-LabCpuIsa {
 [DllImport("kernel32.dll")] public static extern bool IsProcessorFeaturePresent(uint feature);
 '@ -ErrorAction Stop
             }
-            if ([LabFeature.F]::IsProcessorFeaturePresent(40)) { $script:LabIsa = "avx2" }
+            if ([LabFeature.F]::IsProcessorFeaturePresent(41)) { $script:LabIsa = "avx512" }
+            elseif ([LabFeature.F]::IsProcessorFeaturePresent(40)) { $script:LabIsa = "avx2" }
             elseif ([LabFeature.F]::IsProcessorFeaturePresent(39)) { $script:LabIsa = "avx" }
             else { $script:LabIsa = "none" }
         } catch { }
@@ -99,7 +118,8 @@ function Get-LabCpuIsa {
         foreach ($line in @(Get-Content -LiteralPath "/proc/cpuinfo" -ErrorAction Stop)) {
             if ($line -notmatch '^flags\s*:\s*(.+)$') { continue }
             $flags = " " + $Matches[1].Trim() + " "
-            if ($flags -match ' avx2 ') { $script:LabIsa = "avx2" }
+            if ($flags -match ' avx512f ' -and $flags -match ' avx512bw ' -and $flags -match ' avx512vl ' -and $flags -match ' avx512dq ') { $script:LabIsa = "avx512" }
+            elseif ($flags -match ' avx2 ') { $script:LabIsa = "avx2" }
             elseif ($flags -match ' avx ') { $script:LabIsa = "avx" }
             else { $script:LabIsa = "none" }
             break
@@ -276,3 +296,136 @@ function Set-LabTitle([string]$Text) {
 # on Linux. A screen calls this and gets "" when no native dialog exists; it
 # then offers the built-in browser, which reads the path from the keyboard.
 function Test-LabNativeDialog { return (Test-LabWindows) }
+
+# The compute lanes the engine builds for, and the one fact a run needs from
+# each.  The engine prints the same sentence at startup
+# (include/strata/core/gpu_lane.hpp); this copy exists because the lab must warn
+# BEFORE a start, not after one, and it must not guess from a card's name.
+# Cuda is the last toolkit that compiles the lane; "current" means none has
+# dropped it.  EngineCuda is the first toolkit the engine table allows, and it
+# is set only where the lab's build rule (CUDA 13.0 and newer) is later than the
+# engine's own window; the arch picker shows the drift and the build rule stays.
+# The numbers behind each row are in RAW/audit/gpu-hw-2026-11-30/.
+$script:GpuLaneTable = @(
+    @{ Cc = "60"; Family = "Pascal (GP100)"; Cuda = "12.9"
+       Note = "GP100 has no DP4A and no mma.sync: attention and the int8 cache run the portable fallback, and half arithmetic is the only fast unit here" }
+    @{ Cc = "61"; Family = "Pascal (GP10x)"; Cuda = "12.9"
+       Note = "this lane has no tensor cores and half arithmetic runs at 1/64, so q8_0 (DP4A) is expected to be the faster cache here, not q4_0 (not measured)" }
+    @{ Cc = "70"; Family = "Volta"; Cuda = "12.9"
+       Note = "Volta has no ldmatrix, no cp.async and no int8 tensor cores: attention runs the Pascal fallback" }
+    @{ Cc = "75"; Family = "Turing"; Cuda = "current"
+       Note = "Turing has no cp.async and no m16n8k16/k32 int8 mma; it has IMMA m8n8k16, which this engine does not use" }
+    @{ Cc = "80"; Family = "Ampere (data centre)"; Cuda = "current"
+       Note = "8.0 holds 2048 threads an SM and 163 KiB of shared memory, unlike 8.6" }
+    @{ Cc = "86"; Family = "Ampere (consumer)"; Cuda = "current"
+       Note = "" }
+    @{ Cc = "89"; Family = "Ada Lovelace"; Cuda = "current"
+       Note = "8.9 holds 1536 threads an SM; GeForce Ada runs FP32-accumulate tensor math at half rate" }
+    @{ Cc = "90"; Family = "Hopper"; Cuda = "current"
+       Note = "Hopper offers 227 KiB of shared memory, but the engine uses mma.sync rather than wgmma" }
+    @{ Cc = "100"; Family = "Blackwell (data centre)"; Cuda = "current"; EngineCuda = "12.8"
+       Note = "a plain sm_100 build has no tcgen05; mma.sync is native here. FP4 weights need the a/f target, which this build does not produce; MXFP4 files run the int8 tiles" }
+    @{ Cc = "103"; Family = "Blackwell Ultra"; Cuda = "current"; EngineCuda = "12.9"
+       Note = "10.3 runs the int8 tensor path at a fraction of 10.0's rate: correct, but not the fast arm" }
+    @{ Cc = "120"; Family = "Blackwell (consumer)"; Cuda = "current"; EngineCuda = "12.8"
+       Note = "12.0 holds 1536 threads an SM and 99 KiB of shared memory, not Hopper's 227 KiB" }
+    @{ Cc = "121"; Family = "Grace-Blackwell (GB10)"; Cuda = "current"; EngineCuda = "12.9"
+       Note = "GB10 shares one memory pool with the CPU: the free-VRAM figure under-reports, and an overcommit freezes the machine" }
+)
+
+# One lane row for a compute capability as the lab stores it ("86" or "86-real").
+function Get-GpuLane([string]$cc) {
+    $v = "$cc"
+    if ($v -match '^(\d+)') { $v = $Matches[1] }
+    if (-not $v) { return $null }
+    foreach ($l in @($script:GpuLaneTable)) { if ($l.Cc -eq $v) { return $l } }
+    return $null
+}
+
+# The sentence a start should show for this card, or "" when the lane has
+# nothing to say.  $cc is a compute capability, not a card name.
+function Get-GpuLaneNote([string]$cc) {
+    $l = Get-GpuLane $cc
+    if (-not $l) { return "" }
+    return "$($l.Note)"
+}
+
+# The cache advice for a lane, for a chosen format at a chosen context.  The
+# lab offers every format the engine takes; this text is what the run screen and
+# the KV row add to it.  Nothing here refuses a start: the engine can run every
+# format on every lane.
+#
+# Lane 61: the fast unit is the int8 dot, not half arithmetic.  The claim that
+# q8_0 beats q4_0 has no measurement on this rig, so it says so.
+# Lane 60: there is no DP4A, so q8_0 runs the portable int8 path; that works,
+# it is just not fast.  fp16 at 131072 is about 3.6 times the q4_0 bytes and
+# usually runs out of memory on these cards.  Both stay selectable.
+function Get-GpuLaneKvNote([string]$cc, [string]$kv, [int]$ctx = 0) {
+    $l = Get-GpuLane $cc
+    if (-not $l) { return "" }
+    $v = "$kv"
+    if ($l.Cc -eq "61") {
+        if ($v -eq "q4_0") {
+            return ("this lane has DP4A and only 1/64-rate half arithmetic, so q8_0 is expected to beat q4_0 here (not measured)")
+        }
+        if ($v -eq "q8_0") {
+            return ("q8_0 is the expected fast cache on this lane (not measured); q4_0 is the default")
+        }
+    }
+    if ($l.Cc -eq "60") {
+        if ($v -eq "q8_0") {
+            return ("GP100 has no DP4A, so q8_0 runs the portable int8 path here: the engine can run it, but it is not the fast arm")
+        }
+        if ($v -eq "fp16" -and $ctx -ge 131072) {
+            return ("fp16 KV takes about 3.6 times the q4_0 bytes, and at 131072 it usually runs out of memory on this lane; q4_0 is the safe choice")
+        }
+    }
+    return ""
+}
+
+# Whether that advice is a warning for this run (lane 60 at 131072), so the run
+# log can colour it as a warning.  Everything else is a note.
+function Test-GpuLaneKvWarn([string]$cc, [string]$kv, [int]$ctx = 0) {
+    $l = Get-GpuLane $cc
+    if (-not $l -or $l.Cc -ne "60") { return $false }
+    if ("$kv" -eq "q8_0") { return $true }
+    if ("$kv" -eq "fp16" -and $ctx -ge 131072) { return $true }
+    return $false
+}
+
+# One line for the editor: the card's lane, its own sentence, and the cache
+# advice for the format and context this launcher now carries.  The editor and
+# the preset editor both draw it, so the lane is never only a passing toast.
+function Get-GpuLaneHint([string]$cc, [string]$kv, [int]$ctx = 0) {
+    $l = Get-GpuLane $cc
+    if (-not $l) { return "" }
+    $t = "lane sm_" + $l.Cc + " " + $l.Family
+    $note = "$($l.Note)"
+    if ($note) { $t += ": " + $note }
+    $kvNote = Get-GpuLaneKvNote $cc $kv $ctx
+    if ($kvNote) { $t += "   KV " + "$kv" + ": " + $kvNote }
+    return $t
+}
+
+# The last toolkit that compiles the lane, for the build page's advice.
+function Get-GpuLaneCuda([string]$cc) {
+    $l = Get-GpuLane $cc
+    if (-not $l) { return "" }
+    return "$($l.Cuda)"
+}
+
+# The first toolkit the engine's own lane table allows, when it is known.
+function Get-GpuLaneEngineCuda([string]$cc) {
+    $l = Get-GpuLane $cc
+    if (-not $l) { return "" }
+    return "$($l.EngineCuda)"
+}
+
+# Where the lab's build rule and the engine's table disagree about the first
+# toolkit, one sentence for the lane detail.  The rule is not changed here; the
+# drift is made visible so an owner can decide.
+function Get-GpuLaneToolkitDrift([string]$cc) {
+    $l = Get-GpuLane $cc
+    if (-not $l -or -not "$($l.EngineCuda)") { return "" }
+    return ("the engine table builds this lane from CUDA " + $l.EngineCuda + " to current; the lab's build page needs CUDA 13.0 or newer, and that rule is unchanged")
+}

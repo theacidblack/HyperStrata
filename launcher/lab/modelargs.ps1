@@ -208,9 +208,11 @@ function Apply-ModelCaps($m, $map) {
     $caps = Get-ModelCaps $m
     if (-not $caps.Known) { return $false }
     $changed = $false
-    if ($caps.Mtp) {
+    $dm = ""
+    if ($map.Contains("--draft-model")) { $dm = "$($map["--draft-model"])" }
+    if ($caps.Mtp -or $dm) {
         if ("$($map["--no-draft"])" -ne "off") { $map["--no-draft"] = "off"; $changed = $true }
-        if (-not $map.Contains("--draft-vocab") -or "$($map["--draft-vocab"])" -eq "") {
+        if (-not $dm -and (-not $map.Contains("--draft-vocab") -or "$($map["--draft-vocab"])" -eq "")) {
             $map["--draft-vocab"] = "131072"; $changed = $true
         }
         # Recommended MTP decode. A window, lookup or blank value the row
@@ -233,9 +235,10 @@ function Apply-ModelCaps($m, $map) {
             $map["--batch-mtp"] = "off"; $changed = $true
         }
     }
-    # Separate draft files are not covered. The MTP block lives in the model.
+    # MTP and a draft head are separate: a model with its own nextn block keeps
+    # it, and a separate draft head is only for a model with no block of its own.
     if ($map.Contains("--draft-model") -and "$($map["--draft-model"])" -ne "") {
-        $map["--draft-model"] = ""; $changed = $true
+        if ($caps.Mtp -or -not $caps.DraftFile) { $map["--draft-model"] = ""; $changed = $true }
     }
     # Pictures need both a family path and a projector file on disk.
     if (-not $caps.VisionArch) {
@@ -655,10 +658,14 @@ function Test-MtpSetting($m) {
     }
     $dm = ""
     if ($map.Contains("--draft-model")) { $dm = "$($map["--draft-model"])" }
-    if ($dm) { return ("separate draft files are not covered; this engine uses the model's own MTP block: " + $dm) }
+    if ($dm) {
+        if (-not $caps.DraftFile) { return ($caps.DraftWhy + " (--draft-model)") }
+        $why = Get-DraftProblem "$(Get-RowField $m "gguf")" $dm
+        if ($why) { return ("draft file: " + $why + " (--draft-model)") }
+    }
     $dv = ""
     if ($map.Contains("--draft-vocab")) { $dv = "$($map["--draft-vocab"])" }
-    if ($dv -and $caps.Known -and -not $caps.Mtp) { return "draft-vocab needs an MTP block in the model (--draft-vocab)" }
+    if ($dv -and $caps.Known -and -not $caps.Mtp -and -not $dm) { return "draft-vocab needs an MTP block or a draft file (--draft-vocab)" }
     if ($dv -and $noDraft -ne "off") { return "draft-vocab needs a draft block (--draft-vocab)" }
     return ""
 }

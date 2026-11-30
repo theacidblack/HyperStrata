@@ -261,10 +261,26 @@ Non-interactive checks:
 
 ```
 powershell -File launcher\hyper_lab.ps1 -SelfTest
+powershell -File launcher\hyper_lab.ps1 -VisionTest
+powershell -File launcher\hyper_lab.ps1 -DraftTest
 powershell -File launcher\hyper_lab.ps1 -FrameTest
 powershell -File launcher\hyper_lab.ps1 -HomeTest
 powershell -File launcher\hyper_lab.ps1 -HomeTest -View "Heat Map" -Width 140 -Height 45
+powershell -File launcher\hyper_lab.ps1 -HomeTest -View "editor" -Width 140 -Height 45
+powershell -File launcher\hyper_lab.ps1 -HomeTest -View "mmproj" -Width 140 -Height 45
 ```
+
+`-VisionTest` runs 100 cases of the pictures flow on a temp tree: which projector
+pairs with a model, what the file can do, and whether pictures may be turned on.
+It covers the folder's own projector, several quants in one folder, the Unsloth
+layout beside the folder, a sibling model's projector (never adopted), an
+ambiguous folder, and a stored projector that is kept. No model is loaded.
+
+`-DraftTest` runs 10 layouts × 3 families of the draft-file flow: pairing by
+folder, the name marker, the 200 MB and quarter-of-the-model gate, a full-size
+quant rejected as a drafter, a wrong-family drafter listed but refused, the
+family that takes no drafter at all, and the apply path (window raised, q4_0 for
+Inkling). No model is loaded.
 
 `-FrameTest` renders every page, the onboarding steps and the context picker at
 54x14, 80x24, 100x30, 118x32, 140x45, 200x50 and 40x10, and fails if any row is

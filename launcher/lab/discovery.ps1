@@ -159,57 +159,211 @@ function Find-Ggufs([string[]]$Roots) {
 }
 
 
-function Find-Mmproj($gguf) {
+# Every projector a model could logically use, with the score that decides.
+# The scope is the model's folder, the holder folder above it, and the holder's
+# immediate subfolders: a real tree can nest a model two deep, keep the encoder
+# in a shared folder, or put it beside the model folder (the Unsloth layout).
+# Never above the holder, so a scan root with twenty models is not a pairing rule.
+#
+#   Score  1000 same folder, 500 the holder, 300 a subfolder of the model's
+#          folder, 100 a nearby folder, plus 50 for each name token shared with
+#          the model.  A tie goes to the shorter path, then the name order.
+#
+# A wrong encoder is not a cosmetic bug: it reads the picture at its own size and
+# patch grid, so the CPU encode makes a different number of image tokens and the
+# vision prefill moves.  The rule therefore prefers the model's own folder above
+# everything, and the picker shows where each candidate came from so a misfire on
+# a strange tree can be corrected.
+function Get-MmprojCandidates($gguf) {
+    $out = New-Object System.Collections.ArrayList
+    if (-not $gguf) { return @() }
     $dir = Split-Path -Parent $gguf
-    $c = @(Get-ChildItem $dir -Filter "*mmproj*.gguf" -File -ErrorAction SilentlyContinue)
-    if ($c.Count -eq 1) { return $c[0].FullName }
-    if ($c.Count -gt 1) {
-        $base = (Split-Path -Leaf $gguf) -replace '(?i)(-UD-|-MTP-|\.gguf).*$', ''
-        foreach ($x in $c) { if ($x.Name -match [regex]::Escape($base)) { return $x.FullName } }
-        return $c[0].FullName
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { return @() }
+    $tokens = @((Split-Path -Leaf $gguf).ToLowerInvariant() -split '[^a-z0-9.]+' |
+        Where-Object { $_.Length -ge 3 -and $_ -notmatch '^(gguf|mtp|ud|q[0-9]|of)$' })
+    $holder = Split-Path -Parent $dir
+    $seen = @{}
+    $add = {
+        param($file, [int]$base, [string]$where)
+        $p = "$($file.FullName)"
+        $k = $p.ToLowerInvariant()
+        if ($seen.ContainsKey($k)) { return }
+        $seen[$k] = $true
+        $n = $file.Name.ToLowerInvariant()
+        $sc = $base
+        foreach ($t in $tokens) { if ($n.Contains($t)) { $sc += 50 } }
+        [void]$out.Add([pscustomobject]@{ Path = $p; Name = $file.Name; Where = $where; Score = $sc })
     }
-    # Unsloth keeps the mmproj beside the model folder, not inside it.
-    $parent = Split-Path -Parent $dir
-    $pool = @()
-    if ($parent -and (Test-Path -LiteralPath $parent)) {
-        $pool = @(Get-ChildItem -LiteralPath $parent -Filter "*mmproj*.gguf" -File -ErrorAction SilentlyContinue)
-        foreach ($sub in @(Get-ChildItem -LiteralPath $parent -Directory -ErrorAction SilentlyContinue)) {
-            $pool += @(Get-ChildItem -LiteralPath $sub.FullName -Filter "*mmproj*.gguf" -File -ErrorAction SilentlyContinue)
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter "*mmproj*.gguf" -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        & $add $f 1000 "same folder"
+    }
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter "*mmproj*.gguf" -File -Recurse -Depth 2 -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Unique)) {
+        if ((Split-Path -Parent $f.FullName) -ne $dir) { & $add $f 300 "in a subfolder" }
+    }
+    if ($holder -and (Test-Path -LiteralPath $holder)) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $holder -Filter "*mmproj*.gguf" -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            & $add $f 500 "beside the model"
+        }
+        foreach ($sub in @(Get-ChildItem -LiteralPath $holder -Directory -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            if ($sub.FullName -eq $dir) { continue }
+            foreach ($f in @(Get-ChildItem -LiteralPath $sub.FullName -Filter "*mmproj*.gguf" -File -Recurse -Depth 2 -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Unique)) {
+                & $add $f 100 "in a nearby folder"
+            }
         }
     }
-    $tokens = @((Split-Path -Leaf $gguf).ToLowerInvariant() -split '[^a-z0-9.]+' |
-        Where-Object { $_.Length -ge 3 -and $_ -notmatch '^(gguf|mtp|ud|q[0-9]|of)$' })
-    $best = $null
-    $bestScore = 0
-    foreach ($x in $pool) {
-        $n = $x.Name.ToLowerInvariant()
-        $sc = 0
-        foreach ($t in $tokens) { if ($n.Contains($t)) { $sc++ } }
-        if ($sc -gt $bestScore) { $bestScore = $sc; $best = $x }
-    }
-    if ($best -and $bestScore -gt 0) { return $best.FullName }
-    if ($pool.Count -eq 1) { return $pool[0].FullName }
-    # A model stored flat in the scan folder, as models\*.gguf, pairs with a
-    # projector two levels down, as models\mmproj-*\mmproj-*.gguf. Walk only
-    # the model's own folder, never a parent or a wider tree.
-    $own = @(Get-ChildItem -LiteralPath $dir -Filter "*mmproj*.gguf" -File -Recurse -Depth 2 -ErrorAction SilentlyContinue | Sort-Object FullName -Unique)
-    if ($own.Count -eq 0) { return "" }
-    $tokens = @((Split-Path -Leaf $gguf).ToLowerInvariant() -split '[^a-z0-9.]+' |
-        Where-Object { $_.Length -ge 3 -and $_ -notmatch '^(gguf|mtp|ud|q[0-9]|of)$' })
-    $best = $null
-    $bestScore = 0
-    foreach ($x in $own) {
-        $n = $x.Name.ToLowerInvariant()
-        $sc = 0
-        foreach ($t in $tokens) { if ($n.Contains($t)) { $sc++ } }
-        if ($sc -gt $bestScore) { $bestScore = $sc; $best = $x }
-    }
-    if ($best -and $bestScore -gt 0) { return $best.FullName }
-    if ($own.Count -eq 1) { return $own[0].FullName }
-    return ""
+    # One composite key keeps the order stable in Windows PowerShell 5.1: score
+    # high first, then the file name, and no second sort key to inherit a direction.
+    return @($out | Sort-Object { ("{0:D8}" -f (99999999 - [int]$_.Score)) + "|" + $_.Name })
+}
+
+# The one projector a model gets: the highest score, or "" when the scope holds
+# none.  Always assign the best candidate rather than nothing: a strange tree is
+# still a tree, and the picker is the correction.
+function Find-Mmproj($gguf) {
+    $c = @(Get-MmprojCandidates $gguf)
+    if ($c.Count -eq 0) { return "" }
+    return "$($c[0].Path)"
 }
 
 
+# The projector files a model could use, best first. The picker shows these so a
+# wrong pairing can be corrected without a file dialog, and so a strange tree is a
+# choice rather than a failure.
+#   Path   the full path the run config will carry
+#   Label  "folder/file.gguf", which is what the user recognises
+#   Where  "same folder", "beside the model", "in a subfolder" or "in a nearby folder"
+function Get-MmprojChoices($gguf) {
+    $out = New-Object System.Collections.ArrayList
+    foreach ($c in @(Get-MmprojCandidates $gguf)) {
+        $folder = Split-Path -Leaf (Split-Path -Parent $c.Path)
+        [void]$out.Add([pscustomobject]@{ Path = $c.Path; Label = ($folder + "/" + $c.Name); Where = $c.Where })
+    }
+    return @($out)
+}
+
+# A separate draft file is a small model the engine runs ahead of the real one.
+# It is not a second copy of the model, so the gate rejects a full model, the
+# model's own file, and any file the catalog already launches. A name marker is
+# required: a folder can hold several quants of the same model, and only the
+# marker says which one is a drafter.
+$script:DraftMaxBytes = 200MB
+$script:DraftMaxShare = 0.25
+
+function Test-DraftName([string]$name) {
+    return ("$name" -match '(?i)(^|[^a-z])(mtp|draft|dspark|dflash)([^a-z]|$)')
+}
+
+# Why a draft file cannot be used with this model, else "". The engine's own
+# checks are thin on purpose (Qwen reads only the router shape), so this is the
+# gate that stops a wrong family or a wrong vocabulary from being attached.
+function Get-DraftProblem($gguf, [string]$draft) {
+    if (-not $draft) { return "no file" }
+    if (-not (Test-Path -LiteralPath $draft -PathType Leaf)) { return "that file is gone: $draft" }
+    $mm = Read-GgufMeta $gguf
+    $md = Read-GgufMeta $draft
+    if (-not "$($md.Arch)") { return "the drafter has no readable GGUF header" }
+    $ma = "$($mm.Arch)"
+    $da = "$($md.Arch)"
+    if ($da -match '(?i)dflash') {
+        if ($ma -ne "inkling2") { return "a dflash drafter belongs to Inkling 2, not to this model" }
+    } elseif ($da -ne $ma) {
+        return ("the drafter is " + $da + ", not " + $ma + ": a drafter must be the same model family")
+    }
+    if ([int]$md.Vocab -gt 0 -and [int]$mm.Vocab -gt 0 -and [int]$md.Vocab -ne [int]$mm.Vocab) {
+        return ("the drafter's vocabulary is " + $md.Vocab + " tokens, the model's is " + $mm.Vocab)
+    }
+    return ""
+}
+
+# Every draft file a model could use, best first. Same scope and score as the
+# projector: the model's folder, a subfolder, the holder, a nearby folder, with
+# a shared name token breaking a tie. The gate above is applied on top.
+function Get-DraftCandidates($gguf) {
+    $out = New-Object System.Collections.ArrayList
+    if (-not $gguf) { return @() }
+    # A family that runs no separate drafter has no candidates at all; the
+    # picker is not offered for it either.
+    $arch = "$((Read-GgufMeta $gguf).Arch)"
+    if (-not (Test-ArchDraftFile $arch)) { return @() }
+    $dir = Split-Path -Parent $gguf
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { return @() }
+    $modelSize = 0
+    try { $modelSize = [long](Get-Item -LiteralPath $gguf).Length } catch { }
+    $tokens = @((Split-Path -Leaf $gguf).ToLowerInvariant() -split '[^a-z0-9.]+' |
+        Where-Object { $_.Length -ge 3 -and $_ -notmatch '^(gguf|mtp|ud|q[0-9]|of|draft|dflash|dspark)$' })
+    $catalog = @{}
+    if ($script:Cat -and $script:Cat.models) {
+        foreach ($r in @($script:Cat.models)) { if ("$($r.gguf)") { $catalog["$($r.gguf)".ToLowerInvariant()] = $true } }
+    }
+    $holder = Split-Path -Parent $dir
+    $seen = @{}
+    $add = {
+        param($file, [int]$base, [string]$where)
+        $p = "$($file.FullName)"
+        $k = $p.ToLowerInvariant()
+        if ($seen.ContainsKey($k)) { return }
+        $seen[$k] = $true
+        if ($k -eq "$gguf".ToLowerInvariant()) { return }
+        if ($catalog.ContainsKey($k)) { return }
+        if (-not (Test-DraftName $file.Name)) { return }
+        $len = 0
+        try { $len = [long]$file.Length } catch { }
+        if ($len -le 0) { return }
+        if ($len -gt $script:DraftMaxBytes) { return }
+        if ($modelSize -gt 0 -and $len -gt ($modelSize * $script:DraftMaxShare)) { return }
+        $n = $file.Name.ToLowerInvariant()
+        $sc = $base
+        foreach ($t in $tokens) { if ($n.Contains($t)) { $sc += 50 } }
+        [void]$out.Add([pscustomobject]@{ Path = $p; Name = $file.Name; Where = $where; Score = $sc })
+    }
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter "*.gguf" -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        & $add $f 1000 "same folder"
+    }
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter "*.gguf" -File -Recurse -Depth 2 -ErrorAction SilentlyContinue | Sort-Object FullName -Unique)) {
+        if ((Split-Path -Parent $f.FullName) -ne $dir) { & $add $f 300 "in a subfolder" }
+    }
+    if ($holder -and (Test-Path -LiteralPath $holder)) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $holder -Filter "*.gguf" -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            & $add $f 500 "beside the model"
+        }
+        foreach ($sub in @(Get-ChildItem -LiteralPath $holder -Directory -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            if ($sub.FullName -eq $dir) { continue }
+            foreach ($f in @(Get-ChildItem -LiteralPath $sub.FullName -Filter "*.gguf" -File -Recurse -Depth 2 -ErrorAction SilentlyContinue | Sort-Object FullName -Unique)) {
+                & $add $f 100 "in a nearby folder"
+            }
+        }
+    }
+    return @($out | Sort-Object { ("{0:D8}" -f (99999999 - [int]$_.Score)) + "|" + $_.Name })
+}
+
+# The one draft file a model gets: the best candidate whose family and vocabulary
+# fit.  A candidate that fails the check is kept out of the default, and the
+# picker still shows it with the reason so the user is not left guessing.
+function Find-Draft($gguf) {
+    foreach ($c in @(Get-DraftCandidates $gguf)) {
+        if (-not (Get-DraftProblem $gguf $c.Path)) { return "$($c.Path)" }
+    }
+    return ""
+}
+
+# The picker's rows: every candidate, with a refusal sentence when it does not
+# fit, plus the dialog row.  Empty Path means "ask the OS for a file".
+function Get-DraftChoices($gguf) {
+    $out = New-Object System.Collections.ArrayList
+    foreach ($c in @(Get-DraftCandidates $gguf)) {
+        $why = Get-DraftProblem $gguf $c.Path
+        $folder = Split-Path -Leaf (Split-Path -Parent $c.Path)
+        [void]$out.Add([pscustomobject]@{ Path = $c.Path; Label = ($folder + "/" + $c.Name); Where = $c.Where; Why = $why })
+    }
+    return @($out)
+}
+
+
+
+# Every GGUF under the scan roots that is a model the engine runs, with the
+# projector its own folder gives it.
 function Get-Discovered([string[]]$Roots) {
     $models = @()
     foreach ($f in (Find-Ggufs $Roots)) {

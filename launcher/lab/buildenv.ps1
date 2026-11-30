@@ -58,11 +58,14 @@ function Get-Specs {
         elseif ($gpu -match "GTX\s*10[0-9]{2}|P40|Titan\s*X|Quadro\s*P") { $cc = "6.1" }
     }
     $arch = ""
+    # Only the 12 offered lanes resolve to a build arch. Xavier (7.2), Orin (8.7)
+    # and Thor (11.0) are not lanes here: they must not build a plan the engine
+    # then refuses at start, so they stay empty and the missing-list speaks.
     switch ($cc) {
-        "6.0" { $arch = "60" } "6.1" { $arch = "61" } "7.0" { $arch = "70" } "7.2" { $arch = "72" }
-        "7.5" { $arch = "75" } "8.0" { $arch = "80" } "8.6" { $arch = "86" } "8.7" { $arch = "87" }
-        "8.8" { $arch = "88" } "8.9" { $arch = "89" } "9.0" { $arch = "90" } "10.0" { $arch = "100" }
-        "10.3" { $arch = "103" } "11.0" { $arch = "110" } "12.0" { $arch = "120" } "12.1" { $arch = "121" }
+        "6.0" { $arch = "60" } "6.1" { $arch = "61" } "7.0" { $arch = "70" }
+        "7.5" { $arch = "75" } "8.0" { $arch = "80" } "8.6" { $arch = "86" }
+        "8.9" { $arch = "89" } "9.0" { $arch = "90" } "10.0" { $arch = "100" }
+        "10.3" { $arch = "103" } "12.0" { $arch = "120" } "12.1" { $arch = "121" }
     }
     $cpuName = ""; $cores = 0; $threads = 0; $ram = 0
     if (Test-LabWindows) {
@@ -545,12 +548,30 @@ function Get-BuildBlockers($specs, $b) {
     }
     # The two Jetson modules need a build on the device and have never been run.
     # The owner removed them from the offered list on 2026-11-30, so a card that
-    # reports one of these arches gets a sentence, not a build.
-    foreach ($lane in @(Get-ArchBases "$($b.Arch)")) {
+    # reports one of these arches gets a sentence, not a build. The typed arch is
+    # resolved first: "auto" on a card reporting 7.2 must still hit this, not slip
+    # through because the loop reads the word "auto".
+    $archTry = "$($b.Arch)"
+    if (-not $archTry -or $archTry -eq "auto") { $archTry = "$($specs.ArchReal)" }
+    if (-not $archTry) { $archTry = "$($specs.Arch)" }
+    foreach ($lane in @(Get-ArchBases $archTry)) {
         if ($lane -eq "72" -or $lane -eq "110") {
             $what = "Jetson Xavier"
             if ($lane -eq "110") { $what = "Jetson Thor" }
             $missing += ($what + " is not offered by this release; the build must run on the device and it has not been verified. Use a desktop or datacenter NVIDIA card")
+        } elseif ($lane -and -not (Get-GpuLane $lane)) {
+            $missing += ("compute capability " + $specs.CC + " is not one of the 12 lanes this engine builds; use a supported NVIDIA card")
+        }
+        # The host architecture must match the lane's device class. An x86 lab
+        # cannot make a program for GB10, and an ARM lab cannot make one for an
+        # x86-64 card; the wrong pair builds and then cannot start.
+        if ($lane -eq "121" -and (Test-LabWindows)) {
+            $missing += "GB10 (sm_121) runs DGX OS on aarch64, not Windows; build and run it on that machine."
+        } elseif ($lane -eq "121" -and (Test-LabX86Host)) {
+            $missing += "GB10 (sm_121) is an aarch64 device; build and run the lab on that machine, not on this x86 host."
+        }
+        if (-not (Test-LabX86Host) -and ($lane -in @("60", "61", "70", "75", "80", "86", "89", "120"))) {
+            $missing += ("this ARM host cannot build sm_" + $lane + ": the host program would be ARM and that card takes x86-64. Use sm_90 (GH200) or sm_121 (GB10).")
         }
     }
     foreach ($x in @((Get-BuildPlan $specs $b).Blockers)) {
@@ -696,6 +717,23 @@ function Test-CudaToolkit($tk, $archs) {
 }
 
 
+# The support rule on top of nvcc's arch list. The lab docs and CMake say the
+# Blackwell lanes need CUDA 13.0 or newer: 100/103 are only proven there, and
+# 120/121 are refused by CMake below 13.0 because a 12.8 engine crashed on long
+# prompts. Checking it here stops the configure before it can fail.
+function Get-ArchToolkitRule([string]$version, $bases) {
+    $v = $null
+    try { if ($version) { $v = [version]$version } } catch { }
+    if (-not $v) { return "the toolkit version is unknown" }
+    foreach ($b in @($bases)) {
+        if ($b -ge 100 -and $v -lt [version]"13.0") {
+            return ("sm_" + $b + " needs CUDA 13.0 or newer; this toolkit is " + $version)
+        }
+    }
+    return ""
+}
+
+
 # The CUDA BuildCustomizations the installed Visual Studio carries. The VS
 # generator always uses these, so a toolkit whose version is not listed cannot
 # be built with that generator, whatever CUDACXX says.
@@ -774,6 +812,16 @@ function Get-BuildPlan($specs, $b) {
     if ($bases.Count -eq 0) {
         $blockers += "no CUDA arch is set; press C and type one such as 86-real"
     }
+    # One build has one CUDA toolkit. sm_60/61/70 need CUDA 12.x; sm_100 and
+    # newer need CUDA 13. The middle lanes build on either. A typed list that
+    # crosses the two ends can never configure, so the plan stops before it.
+    if (@($bases | Where-Object { $_ -ge 60 -and $_ -lt 75 }).Count -gt 0 -and
+        @($bases | Where-Object { $_ -ge 100 }).Count -gt 0) {
+        $blockers += "Pascal and Volta (sm_60, 61, 70) need CUDA 12.x and Blackwell/RTX 50 (sm_100+) need CUDA 13: one build has one toolkit, so build those cards separately"
+    }
+    if (($bases -contains 121) -and $bases.Count -gt 1) {
+        $blockers += "GB10 (sm_121) is an aarch64 device: build it alone on that device, never with another card in one binary"
+    }
 
     # Install decision. A build that runs here replaces build\hyper.exe. A build
     # for another card is saved beside it as build\hyper-sm<arch>.exe and never
@@ -828,13 +876,24 @@ function Get-BuildPlan($specs, $b) {
     $cudaWant = "$($b.Cuda)"
     if (-not $cudaWant) { $cudaWant = "auto" }
     if ($cudaWant -eq "auto") {
+        $ruleReason = ""
         foreach ($tk in $all) {
-            if ((Test-CudaToolkit $tk $bases).Ok) { $pick = $tk; break }
+            $fit = Test-CudaToolkit $tk $bases
+            if (-not $fit.Ok) { continue }
+            $rule = Get-ArchToolkitRule $tk.Version $bases
+            if ($rule) { $ruleReason = $rule; continue }
+            $pick = $tk; break
         }
         if (-not $pick) {
             if ($bases.Count -gt 0) {
-                if ($needsSm60) {
-                    $blockers += ("no installed CUDA toolkit can build arch " + $archText + "; install CUDA 12.4 (12.x supports sm_60, sm_61 and sm_70)")
+                $high = @($bases | Where-Object { $_ -ge 100 }).Count -gt 0
+                if ($ruleReason) {
+                    $vers = @($all | ForEach-Object { $_.Version } | Where-Object { $_ })
+                    $name = "none installed"
+                    if ($vers.Count -gt 0) { $name = "CUDA " + ($vers -join ", CUDA ") }
+                    $blockers += ("arch " + $archText + " needs CUDA 13.0 or newer (" + $ruleReason + "); found " + $name + ". Install CUDA 13.x, or tick a lane a 12.x toolkit can build.")
+                } elseif ($needsSm60) {
+                    $blockers += ("no installed CUDA toolkit can build arch " + $archText + "; install CUDA 12.9, the last 12.x that lists sm_60, sm_61 and sm_70")
                 } else {
                     $min = ($bases | Measure-Object -Minimum).Minimum
                     $blockers += ("no installed CUDA toolkit can build arch " + $archText + "; install a CUDA toolkit that lists sm_" + $min)
@@ -860,6 +919,11 @@ function Get-BuildPlan($specs, $b) {
             $t = Test-CudaToolkit $pick $bases
             if (-not $t.Ok) {
                 $blockers += ("CUDA " + $pick.Version + " cannot build arch " + $archText + ": " + $t.Reason + "; press K for a toolkit that can")
+            } else {
+                $rule = Get-ArchToolkitRule $pick.Version $bases
+                if ($rule) {
+                    $blockers += ("CUDA " + $pick.Version + " cannot build arch " + $archText + ": " + $rule + "; press K for another toolkit")
+                }
             }
         }
     }
@@ -930,8 +994,7 @@ function Get-BuildPlan($specs, $b) {
     $conf = @("cmake", "-S", $Root, "-B", $abs)
     if ($gen -eq "vs") { $conf += @("-G", "Visual Studio 17 2022", "-A", "x64") }
     else { $conf += @("-G", "Ninja") }
-    $conf += @("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
-               "-DGGML_NATIVE=ON")
+    $conf += @("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON")
     # The Pascal lane passes the bare number, the exact form the CUDA 12.4 build
     # was proven with. -real is a CMake suffix (SASS only, no PTX); the other
     # lanes keep it because their build is shipped and measured.
@@ -960,22 +1023,74 @@ function Get-BuildPlan($specs, $b) {
     # empty value, so the clear arrives as this token.
     $extraText = "$($b.Extra)"
     if ($extraText.Trim() -eq "-") { $extraText = "" }
-    # The CPU instruction floor: auto follows this CPU, or the user names one to
-    # build for another machine. avx2 is the normal build and adds no flag; avx
-    # and none are the older floors. An explicit STRATA_ISA_FLOOR in Extra wins.
+    # The CPU instruction floor. auto follows this CPU: a host at AVX2 or newer
+    # needs no flag (its build is native), an AVX-only or SSE4.2 host gets the
+    # lower floor. A ticked list is a build for other PCs: the engine is built
+    # for the oldest ticked floor, so one binary runs on all of them. An
+    # explicit STRATA_ISA_FLOOR in Extra always wins.
     $isaWant = "$($b.Isa)"
-    if ($isaWant -notin @("auto", "avx2", "avx", "none")) { $isaWant = "auto" }
-    $isa = $isaWant
-    if ($isa -eq "auto") { $isa = Get-LabCpuIsa }
+    if (-not $isaWant) { $isaWant = "auto" }
+    $rank = @{ none = 0; avx = 1; avx2 = 2; avx512 = 3 }
+    $isaAuto = $false
+    $isaPicked = @()
+    foreach ($p in @($isaWant -split ';')) {
+        $q = "$p".Trim().ToLowerInvariant()
+        if (-not $q) { continue }
+        if ($q -eq "auto") { $isaAuto = $true; continue }
+        if ($q -eq "sse42") { $q = "none" }
+        if ($rank.ContainsKey($q) -and ($isaPicked -notcontains $q)) { $isaPicked += $q }
+    }
+    if ($isaPicked.Count -eq 0) { $isaAuto = $true }
+    if (-not (Test-LabX86Host)) {
+        # An ARM host has one CPU to target: itself. A floor here is not just
+        # useless, it turns GGML_NATIVE off and drops the build to armv8-a.
+        $isaAuto = $true
+        $isa = "native"
+        $floor = ""
+        if ($isaPicked.Count -gt 0) {
+            $blockers += "a CPU instruction floor is an x86 setting; this is an ARM host, so the build is ARM-native. Clear the CPU picker."
+        }
+    } elseif ($isaAuto) {
+        $isa = Get-LabCpuIsa
+        $floor = ""
+        if ($isa -notin @("avx2", "avx512")) { $floor = $isa }
+    } else {
+        $isa = @($isaPicked | Sort-Object { $rank[$_] })[0]
+        $floor = $isa
+        # A built binary runs on the PC that built it, so its floor can never be
+        # above this host's own set: it would stop with an illegal instruction at
+        # load (GGML_NATIVE is off, so nothing lowers it later).  Refuse the plan
+        # with the reason instead of building a binary that cannot start here.
+        $hostIsa = Get-LabCpuIsa
+        if ($rank.ContainsKey("$hostIsa") -and $rank.ContainsKey("$floor") -and ($rank[$floor] -gt $rank[$hostIsa])) {
+            $blockers += ("the CPU floor " + (Get-IsaFloorLabel $floor) + " is above this PC's own " + (Get-IsaFloorLabel $hostIsa) + ": a binary built that way stops with an illegal instruction on this PC. Pick " + (Get-IsaFloorLabel $hostIsa) + " or auto.")
+        }
+    }
+    # ggml follows the same choice: with a floor CMake turns native off and
+    # enables exactly that level, without one the build is native.  The printed
+    # command says which, instead of always claiming -DGGML_NATIVE=ON.
     if ($extraText -notmatch 'STRATA_ISA_FLOOR') {
-        if ($isa -ne "avx2") {
-            $conf += ("-DSTRATA_ISA_FLOOR=" + $isa)
-            $why = "this CPU"
-            if ($isaWant -ne "auto") { $why = "the chosen setting" }
-            $notes += ($why + " needs the older floor, so the build uses STRATA_ISA_FLOOR=" + $isa + ".")
+        if ($floor) { $conf += "-DGGML_NATIVE=OFF" } else { $conf += "-DGGML_NATIVE=ON" }
+    }
+    if ($floor -and $extraText -notmatch 'STRATA_ISA_FLOOR') {
+        $conf += ("-DSTRATA_ISA_FLOOR=" + $floor)
+        $fl = Get-IsaFloorLabel $floor
+        if ($isaAuto) {
+            $notes += ("this CPU has no AVX2, so the build targets " + $fl + " (STRATA_ISA_FLOOR=" + $floor + ").")
+        } elseif ($isaPicked.Count -gt 1) {
+            $names = @(@($isaPicked) | Sort-Object { $rank[$_] } | ForEach-Object { Get-IsaFloorLabel "$_" }) -join " and "
+            $notes += ($names + " are ticked; the build targets the oldest, " + $fl + " (STRATA_ISA_FLOOR=" + $floor + "), so one engine runs on all of them.")
+        } else {
+            $notes += ("the build floor is " + $fl + " (STRATA_ISA_FLOOR=" + $floor + ").")
         }
     }
     foreach ($x in @(Split-ArgText $extraText)) { $conf += $x }
+    if ($extraText -match 'STRATA_ISA_FLOOR') {
+        $notes += "the Extra field sets STRATA_ISA_FLOOR, so the CPU picker does not describe this build."
+    }
+    if ($extraText -match 'STRATA_ALLOW_OLD_CUDA_RTX50') {
+        $notes += "the Extra field overrides the RTX 50 CUDA guard, so the lane advice does not describe this build."
+    }
 
     $build = @("cmake", "--build", $abs)
     if ($gen -eq "vs") { $build += @("--config", "Release") }
@@ -996,7 +1111,7 @@ function Get-BuildPlan($specs, $b) {
         Arch = $archText; ArchList = @($archList); RunsHere = $runsHere
         InstallMode = $installMode; InstallPath = $installPath; SideFiles = @($sideFiles); InstallNote = $installNote
         Cc = "$($specs.CC)"; NeedsSm60 = $needsSm60; Sm60 = $(if ($sm60On) { "on" } else { "off" })
-        Isa = $isa; IsaWant = $isaWant
+        Isa = $isa; IsaWant = $isaWant; IsaAuto = $isaAuto; IsaPicked = @($isaPicked); IsaFloor = $floor
         Toolkit = $pick; Generator = $gen; Configure = @($conf); Build = @($build)
         Exe = $exe; ExeAlt = $alt; Dir = $abs; DirName = $dirName; DirAuto = $dirAuto; LaneDir = $laneDir
         NeedsVcvars = ($gen -eq "ninja" -and (Test-LabWindows)); Vcvars = $vcvars; Ninja = $ninjaExe

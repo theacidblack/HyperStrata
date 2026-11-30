@@ -541,6 +541,9 @@ function Screen-Help($lay) {
 function Get-Screen($lay) {
     if ($script:HelpOpen) { return (Screen-Help $lay) }
     if ($lay.TooSmall) { return (Screen-TooSmall $lay) }
+    # The projector picker is a modal: it wins over the editor or the page behind it.
+    if ($script:MmprojPick) { return (Screen-MmprojList $lay) }
+    if ($script:DraftPick) { return (Screen-DraftList $lay) }
     $view = $null
     switch ($script:Mode) {
         "task"    { $view = Screen-Task $lay }
@@ -554,6 +557,7 @@ function Get-Screen($lay) {
         "context" { $view = Screen-Context $lay }
         default {
             if ($script:ArchPick) { $view = Screen-ArchList $lay }
+            elseif ($script:IsaPick) { $view = Screen-IsaList $lay }
             elseif ($script:EnginePick) { $view = Screen-EngineList $lay }
             else { switch ($script:Tab) {
                 "Models"       { $view = Screen-Models $lay }

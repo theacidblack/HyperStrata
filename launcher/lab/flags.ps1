@@ -542,7 +542,22 @@ function Get-FlagAvailabilityCore($m, $row) {
             }
         }
         "--draft-model" {
-            return @{ Ok = $false; Why = "separate draft files are not covered; the model's own MTP block is used" }
+            if (-not $caps.DraftFile) { return @{ Ok = $false; Why = $caps.DraftWhy } }
+            if (-not "$(Get-RowField $m "draft_model")") { return @{ Ok = $false; Why = "no draft file is set; pick one in the editor's draft file row" } }
+        }
+        "--batch" {
+            $ar = $null
+            if ("$($caps.Arch)") { $ar = Get-ArchRow "$($caps.Arch)" }
+            if ($ar -and -not (Get-RowField $ar "Batch")) {
+                return @{ Ok = $false; Why = ("the " + "$($ar.Name)" + " engine refuses --batch and --slots: it writes one answer at a time") }
+            }
+        }
+        "--slots" {
+            $ar = $null
+            if ("$($caps.Arch)") { $ar = Get-ArchRow "$($caps.Arch)" }
+            if ($ar -and -not (Get-RowField $ar "Batch")) {
+                return @{ Ok = $false; Why = ("the " + "$($ar.Name)" + " engine refuses --batch and --slots: it writes one answer at a time") }
+            }
         }
     }
     return @{ Ok = $true; Why = "" }
@@ -562,17 +577,20 @@ function Get-FieldAvailability($m, [string]$key) {
         return @{ Ok = $true; Why = "" }
     }
     if ($key -eq "draft") {
-        if ($caps.Known) {
-            $state = "off"
-            if ($caps.Mtp) { $state = "on" }
-            return @{ Ok = $false; Why = ("set from the model file: MTP is " + $state + " (" + $caps.MtpWhy + ")") }
+        if ($caps.Mtp -or $caps.DraftFile) {
+            return @{ Ok = $true; Why = "" }
         }
-    }
-    if ($key -eq "draft_vocab" -or $key -eq "batch_mtp") {
-        if ($caps.Known -and -not $caps.Mtp) { return @{ Ok = $false; Why = $caps.MtpWhy } }
+        return @{ Ok = $false; Why = $caps.DraftWhy }
     }
     if ($key -eq "draft_model") {
-        return @{ Ok = $false; Why = "separate draft files are not covered; the model's own MTP block is used" }
+        if (-not $caps.DraftFile) { return @{ Ok = $false; Why = $caps.DraftWhy } }
+        if ($caps.Mtp) {
+            return @{ Ok = $false; Why = "this model has its own MTP block. The engine uses a separate draft head only when the model has none, so this row is off here." }
+        }
+        return @{ Ok = $true; Why = "" }
+    }
+    if ($key -eq "draft_vocab" -or $key -eq "batch_mtp") {
+        if ($caps.Known -and -not $caps.Mtp -and -not "$(Get-RowField $m "draft_model")") { return @{ Ok = $false; Why = $caps.MtpWhy } }
     }
     return @{ Ok = $true; Why = "" }
 }

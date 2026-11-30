@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import argparse
 
+from . import brand
 from .app import PAGE_NAMES, StrataLab
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="strata_lab", description="HyperStrata lab")
+    parser = argparse.ArgumentParser(prog="strata_lab", description=f"{brand.FAMILY} lab")
     parser.add_argument(
         "--check",
         action="store_true",

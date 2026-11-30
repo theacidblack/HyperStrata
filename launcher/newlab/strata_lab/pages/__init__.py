@@ -1,4 +1,4 @@
-"""One module per lab page."""
+﻿"""One package per lab page. Panels live inside their page."""
 
 from .engine import EnginePage
 from .heat import HeatPage

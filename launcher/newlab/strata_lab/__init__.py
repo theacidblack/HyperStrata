@@ -1,4 +1,4 @@
-"""HyperStrata lab, new Textual front end."""
+"""The lab's new Textual front end."""
 
 from .app import PAGE_NAMES, StrataLab
 

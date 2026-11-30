@@ -81,6 +81,11 @@ class ModelInfo:
     gguf: str
     context: str
     kv: str
+    state: str = ""
+    reason: str = ""
+    nextn: int = 0
+    mmproj: str = ""
+    vision: bool = False
 
 
 _QUANT_RE = re.compile(
@@ -160,9 +165,46 @@ def load_models(path: LabPaths | None = None) -> tuple[list[ModelInfo], str]:
                 gguf=gguf,
                 context=str(row.get("ctx") or ""),
                 kv=str(row.get("kv") or ""),
+                nextn=int(row.get("nextn") or 0),
+                mmproj=str(row.get("mmproj") or ""),
+                vision=bool(row.get("vision")),
             )
         )
     return models, f"{len(models)} model(s) from {source.name}"
+
+
+# --------------------------------------------------------------------------
+# Model writes.  Every write lands in the lab data folder.
+# --------------------------------------------------------------------------
+def save_models(rows: Iterable[dict[str, Any]], lab: LabPaths | None = None) -> Path:
+    """Replace the runtime models.json; keep the old file as .bak."""
+    from .services import models as models_service
+
+    return models_service.save_rows(lab or paths(), rows)
+
+
+def save_model(row: dict[str, Any], lab: LabPaths | None = None) -> Path:
+    from .services import models as models_service
+
+    return models_service.store_row(lab or paths(), row)
+
+
+def scan_models(folder: str, add: bool = True, lab: LabPaths | None = None):
+    from .services import models as models_service
+
+    return models_service.scan_folder(lab or paths(), folder, add=add)
+
+
+def new_model(family: str = "qwen36", lab: LabPaths | None = None) -> dict[str, Any]:
+    from .services import models as models_service
+
+    return models_service.new_row(lab or paths(), family)
+
+
+def remove_model(model_id: str, lab: LabPaths | None = None) -> bool:
+    from .services import models as models_service
+
+    return models_service.remove_row(lab or paths(), model_id)
 
 
 # --------------------------------------------------------------------------

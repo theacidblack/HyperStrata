@@ -126,6 +126,11 @@ class Host:
     vs_cuda_targets: tuple[str, ...] = ()
     has_ninja: bool = True
     has_vcvars: bool = True
+    has_cmake: bool = True
+    # Build-page facts.  Zero means the probe did not answer, never a guess.
+    cores: int = 0
+    threads: int = 0
+    ram_gib: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -591,6 +596,93 @@ def _detect_has_vcvars(os_name: str) -> bool:
         return False
 
 
+def _detect_cores() -> int:
+    """Physical core count: /proc/cpuinfo on Linux, Win32_Processor on Windows."""
+    if platform.system() == "Windows":
+        text = _run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance Win32_Processor).NumberOfCores",
+            ],
+            timeout=8.0,
+        )
+        for line in text.splitlines():
+            value = line.strip()
+            if value.isdigit():
+                return int(value)
+        logical = os.cpu_count() or 0
+        return max(1, logical // 2) if logical else 0
+    try:
+        cores = set()
+        physical = 0
+        per_core = 0
+        for line in Path("/proc/cpuinfo").read_text(
+            encoding="utf-8", errors="replace"
+        ).splitlines():
+            if line.startswith("physical id") and ":" in line:
+                physical = int(line.split(":", 1)[1])
+            elif line.startswith("cpu cores") and ":" in line:
+                per_core = int(line.split(":", 1)[1])
+            elif not line.strip() and per_core:
+                cores.add((physical, per_core))
+                per_core = 0
+        return len(cores) * max((item[1] for item in cores), default=0) or (
+            os.cpu_count() or 0
+        )
+    except Exception:  # noqa: BLE001
+        return os.cpu_count() or 0
+
+
+def _detect_threads() -> int:
+    try:
+        return os.cpu_count() or 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _detect_ram_gib() -> float:
+    if platform.system() == "Windows":
+        try:
+            class _MemoryStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatus()
+            status.dwLength = ctypes.sizeof(_MemoryStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return status.ullTotalPhys / (1024 ** 3)
+        except Exception:  # noqa: BLE001
+            return 0.0
+        return 0.0
+    try:
+        for line in Path("/proc/meminfo").read_text(
+            encoding="utf-8", errors="replace"
+        ).splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) / (1024 ** 2)
+    except Exception:  # noqa: BLE001
+        pass
+    return 0.0
+
+
+def _detect_has_cmake() -> bool:
+    try:
+        return shutil.which("cmake") is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def detect_host() -> Host:
     """Read this PC.  Every probe is optional; a failure leaves a blank field."""
     os_name = _detect_os()
@@ -627,6 +719,10 @@ def detect_host() -> Host:
         vs_cuda_targets=_detect_vs_cuda_targets(os_name),
         has_ninja=_detect_has_ninja(),
         has_vcvars=_detect_has_vcvars(os_name),
+        has_cmake=_detect_has_cmake(),
+        cores=_detect_cores(),
+        threads=_detect_threads(),
+        ram_gib=_detect_ram_gib(),
     )
 
 
@@ -977,6 +1073,12 @@ def plan(request: BuildRequest, host: Host) -> Plan:
     blockers: list[str] = []
     os_name = _host_os(host, request.os)
     windows = _is_windows(os_name)
+
+    if not host.has_cmake:
+        blockers.append(
+            "CMake is missing; install CMake 3.24 or newer so the build can "
+            "configure"
+        )
 
     # Free text may arrive as a string or an already-split list.
     extra_tokens = _extra_tokens(request.extra)

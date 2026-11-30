@@ -19,13 +19,15 @@ function Get-VenvDir {
 function Get-VenvPython {
     $d = Get-VenvDir
     if (-not $d) { return "" }
-    return (Join-Path $d "Scripts\python.exe")
+    if (Test-LabWindows) { return (Join-Path $d "Scripts\python.exe") }
+    return (Join-Path $d "bin/python")
 }
 
 function Get-VenvScripts {
     $d = Get-VenvDir
     if (-not $d) { return "" }
-    return (Join-Path $d "Scripts")
+    if (Test-LabWindows) { return (Join-Path $d "Scripts") }
+    return (Join-Path $d "bin")
 }
 
 function Get-VenvStampFile {

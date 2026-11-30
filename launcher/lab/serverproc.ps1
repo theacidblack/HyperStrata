@@ -18,6 +18,19 @@ function Get-PortState($port) {
     if (-not $port) { return $null }
     # No listener, no owner: the native check answers in about 8 ms, before any Windows provider is loaded.
     if (-not (Test-PortListening $port)) { return $null }
+    if (-not (Test-LabWindows)) {
+        # Linux: ss names the listener and its pid. lsof answers when ss is absent.
+        try {
+            $txt = (& ss -ltnpH "sport = :$port" 2>$null | Out-String)
+            $m = [regex]::Match($txt, 'pid=(\d+)')
+            if ($m.Success) { return [int]$m.Groups[1].Value }
+        } catch { }
+        try {
+            $txt = (& lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>$null | Out-String).Trim()
+            if ($txt) { return [int]($txt -split "`n")[0] }
+        } catch { }
+        return $null
+    }
     # Who owns it.  netstat is a small native program and answers in tens of milliseconds.  Get-NetTCPConnection
     # loads the NetTCPIP provider and takes many seconds on its first call in a lab session, which is the moment a
     # launch asks.  That first-call stall is what made the first model of the day hang on the load screen.
@@ -52,6 +65,22 @@ function Get-ServerProcs {
     # Only a python-family interpreter runs the server. py.exe is the Windows
     # launcher, and pythonw.exe runs without a console window. Filtering in WMI
     # beats scanning every process.
+    if (-not (Test-LabWindows)) {
+        # Linux has no WMI: the command line of a process is /proc/<pid>/cmdline.
+        $out = @()
+        foreach ($d in @(Get-ChildItem -Path "/proc" -Directory -ErrorAction SilentlyContinue)) {
+            if ($d.Name -notmatch '^\d+$') { continue }
+            $line = ""
+            try {
+                $line = ((Get-Content -LiteralPath (Join-Path $d.FullName "cmdline") -Raw -ErrorAction Stop) -replace "`0", " ").Trim()
+            } catch { continue }
+            if (-not $line) { continue }
+            if ($line -match 'serve[\\/]server\.py') {
+                $out += [pscustomobject]@{ ProcessId = [int]$d.Name; CommandLine = $line }
+            }
+        }
+        return $out
+    }
     $filter = "Name='python.exe' OR Name='pythonw.exe' OR Name='python3.exe' OR Name='py.exe'"
     return @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -and $_.CommandLine -match 'serve[\\/]server\.py' })

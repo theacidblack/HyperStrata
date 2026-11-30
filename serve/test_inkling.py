@@ -88,9 +88,53 @@ class Blocks(unittest.TestCase):
 
     def test_a_call_of_a_tool_nobody_declared_is_the_text_it_was_written_as(self):
         other = CALL.replace("get_weather", "rm")
-        evs = read(other, 5, tools=SCHEMA)
-        self.assertEqual([e.kind for e in evs if e.kind == "tool_call"], [])
-        self.assertEqual(said(evs, "content"), other[:-len(END)])
+        for stream in (False, True):
+            with self.subTest(stream_tools=stream):
+                evs = read(other, 5, tools=SCHEMA, stream_tools=stream)
+                self.assertEqual([e.kind for e in evs if e.kind == "tool_call"], [])
+                self.assertEqual(said(evs, "content"), other[:-len(END)])
+
+    def test_a_calls_arguments_stream_while_the_model_writes_them(self):
+        tools = [{"name": "python", "parameters": {"properties": {"code": {"type": "string"}}}}]
+        code = "print('x')\n" * 200
+        call = ('<|message_model|>python<|content_invoke_tool_json|>'
+                + json.dumps({"name": "python", "args": {"code": code}}, ensure_ascii=False) + END)
+        head = call[:call.index(END)]                   # the call's body, before the block's end
+        p = InklingOutputParser(tools=tools, stream_tools=True)
+        evs = []
+        for i in range(0, len(head), 7):
+            evs += p.feed(head[i:i + 7])
+        self.assertEqual([e for e in evs if e.kind == "tool_call"], [])   # the block has not ended yet
+        pieces = [e for e in evs if e.kind == "tool_args"]
+        self.assertGreater(len(pieces), 10)             # a piece per feed, not one at the end
+        self.assertEqual(json.loads("".join(e.text for e in pieces)), {"code": code})   # the pieces are its JSON
+        evs += p.feed(call[len(head):]) + p.finish()
+        starts = [e for e in evs if e.kind == "tool_start"]
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual([(c.name, c.arguments) for c in calls], [("python", {"code": code})])
+        self.assertEqual([e.call.id for e in starts], [c.id for c in calls])   # one call, one id
+
+    def test_a_streamed_call_finishes_the_same_however_it_arrives(self):
+        for step in (1, 7, 10_000):
+            with self.subTest(step=step):
+                evs = read(THINK + CALL + STOP, step, tools=SCHEMA, stream_tools=True)
+                self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                                 [("get_weather", {"city": "Rome"})])
+                self.assertEqual(said(evs, "content"), "")
+                self.assertEqual(len([e for e in evs if e.kind == "tool_start"]), 1)
+
+    def test_a_call_cut_inside_its_arguments_is_not_a_call(self):
+        tools = [{"name": "python", "parameters": {"properties": {"code": {"type": "string"}}}}]
+        broken = ('<|message_model|>python<|content_invoke_tool_json|>'
+                  '{"name":"python","args":{"code":"x')       # no close, no block end
+        evs = read(broken, 3, tools=tools, stream_tools=True)
+        self.assertEqual([e for e in evs if e.kind == "tool_call"], [])
+
+    def test_a_closed_arguments_object_wins_over_text_after_it(self):
+        reply = ('<|message_model|>get_weather<|content_invoke_tool_json|>'
+                 '{"name":"get_weather","args":{"city":"Rome"}} and some words' + END)
+        evs = read(reply, 4, tools=SCHEMA, stream_tools=True)
+        self.assertEqual([e.call.arguments for e in evs if e.kind == "tool_call"], [{"city": "Rome"}])
 
     def test_a_call_that_is_not_json_is_text(self):
         broken = "<|message_model|>get_weather<|content_invoke_tool_json|>{city: Rome" + END

@@ -1631,6 +1631,13 @@ INK_KINDS = {"<|content_thinking|>": "reasoning", "<|content_text|>": "content",
 INK_HEADER_MAX = 512     # a header is the tool's name at most: past this it is not one, and the text goes out as written
 INK_TEXT_OPEN = INK_MSG + "<|content_text|>"     # what a prompt ends with so that the reply is text at once
 
+# A call's JSON opens {"name": NAME, "args": {...}}.  The arguments stream while the model writes them, so a client
+# shows a file as it is written instead of when the block closes.  The two keys are short: past this many characters
+# the body is not this shape, and the call is read whole at the end (the path every other call took before).
+INK_CALL_KEY_MAX = 64
+_INK_CALL_NAME = re.compile(r'\s*\{\s*"name"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_INK_CALL_ARGS = re.compile(r'"\s*(?:args|arguments)\s*"\s*:\s*\{')
+
 
 def inkling_forced_call(force: str | None) -> str | None:
     """forced_call()'s opening of a call, in Inkling 2's spelling: the header and the JSON up to the arguments.  A
@@ -1694,6 +1701,8 @@ class InklingOutputParser(OutputParser):
         # must not think), so the reply starts inside its text block
         self.mode = "content" if opened else "between"
         self.header = ""         # the block's header: a call's tool name
+        self.cstream = None      # while a call's arguments stream: its call, the scan cursor and the JSON depth
+        self.cstream_off = False  # this call block cannot stream: read it whole, as before
 
     # The state the server reads (Service._run) for each mode: "reasoning" in a thinking block, "content" between
     # blocks (a forced call's opening goes there once the thinking is closed), "text" inside a text block
@@ -1740,6 +1749,98 @@ class InklingOutputParser(OutputParser):
         out.append(Event("tool_call", call=call))
         return out
 
+    def _call_stream(self, body: str) -> list[Event]:
+        """The arguments of a call still being written: a tool_start when its name and the args object are known, then
+        a piece of the arguments' JSON per feed.  The pieces join to the arguments exactly, so a client shows a file
+        as it arrives instead of at the end of the block."""
+        if not self.stream_tools or self.cstream_off:
+            return []
+        if self.cstream is None and not self._call_open(body):
+            return []
+        if self.cstream["closed"]:
+            return []
+        return self._call_pieces(body)
+
+    def _call_open(self, body: str) -> bool:
+        """Start streaming this body, when it opens with a declared tool's name and the args object.  False while the
+        body is still too short to tell; the block then goes out whole from _call at its end."""
+        m = _INK_CALL_NAME.match(body)
+        if m is None:
+            # the name key must be at the front: a body that has grown past it without matching is another shape
+            if len(body) > INK_CALL_KEY_MAX or body.lstrip()[:1] not in ("", "{"):
+                self.cstream_off = True
+            return False
+        try:
+            name = json.loads('"' + m.group(1) + '"')
+        except ValueError:
+            self.cstream_off = True
+            return False
+        if name not in self.schemas:
+            self.cstream_off = True
+            return False
+        a = _INK_CALL_ARGS.search(body, m.end(), m.end() + INK_CALL_KEY_MAX)
+        if a is None:
+            if len(body) > m.end() + INK_CALL_KEY_MAX:
+                self.cstream_off = True
+            return False
+        # the `{` of the args object is the last character the search matched, and is sent as the first piece
+        self.cstream = {"call": ToolCall(name, {}), "pos": a.end(), "depth": 1, "str": False, "esc": False,
+                        "closed": False, "out": False}
+        return True
+
+    def _call_pieces(self, body: str) -> list[Event]:
+        """The arguments' JSON from the scan cursor to the newest text, one event a piece.  Stops at the `}` that
+        closes the args object: anything after it is not part of the arguments."""
+        st, call, out = self.cstream, self.cstream["call"], []
+        if not st["out"]:
+            st["out"] = True
+            out.append(Event("tool_start", call=call))
+            out.append(Event("tool_args", "{", call=call))
+        i, n, start = st["pos"], len(body), st["pos"]
+        while i < n:
+            c = body[i]
+            if st["esc"]:
+                st["esc"] = False
+            elif st["str"]:
+                if c == "\\":
+                    st["esc"] = True
+                elif c == '"':
+                    st["str"] = False
+            elif c == '"':
+                st["str"] = True
+            elif c in "{[":
+                st["depth"] += 1
+            elif c in "}]":
+                st["depth"] -= 1
+                if st["depth"] == 0:
+                    if i + 1 > start:
+                        out.append(Event("tool_args", body[start:i + 1], call=call))
+                    st["pos"], st["closed"] = i + 1, True
+                    return out
+            i += 1
+        if n > start:
+            out.append(Event("tool_args", body[start:n], call=call))
+        st["pos"] = n
+        return out
+
+    def _call_done(self, body: str) -> list[Event]:
+        """The block's end: the finished call, or the whole block as text.  A call whose pieces already went out only
+        sends its tool_call, so the client's fragments finish against the same call id."""
+        if self.cstream is None:
+            return self._call(body.strip())
+        st, self.cstream = self.cstream, None
+        call = st["call"]
+        try:
+            obj, _end = json.JSONDecoder().raw_decode(body.lstrip())   # text after the closed object is not the call
+        except ValueError:                     # the output ended inside the call: its pieces stay unfinished
+            return []
+        name = obj.get("name") if isinstance(obj, dict) and isinstance(obj.get("name"), str) else None
+        args = obj.get("args", obj.get("arguments")) if isinstance(obj, dict) else None
+        if name != call.name or not isinstance(args, dict):
+            return []
+        call.arguments = args
+        return [Event("tool_call", call=call)]
+
     def _read(self, final: bool) -> list[Event]:
         out: list[Event] = []
         while True:
@@ -1775,6 +1876,8 @@ class InklingOutputParser(OutputParser):
                     return out
                 at, tag = min(found)
                 self.header, self.ink, self.mode = s[:at], s[at + len(tag):], INK_KINDS[tag]
+                if self.mode == "call":
+                    self.cstream, self.cstream_off = None, False
                 continue
             # inside a block: its text up to <|end_message|> (or the next message's start, where the end was left out)
             ends = [(i, len(t)) for i, t in ((s.find(INK_END), INK_END), (s.find(INK_MSG), "")) if i >= 0]
@@ -1784,10 +1887,11 @@ class InklingOutputParser(OutputParser):
                 # first tag outside the JSON's strings.  Where every tag is inside one, the JSON has not closed:
                 # wait for the rest, and at the end of the reply take the first tag (the call is the text it is)
                 end = _ink_call_end(s, final)
+                body = s if end is None else s[:end[0]]
+                out += self._call_stream(body)
                 if end is None and not final:
                     return out
-                body = s if end is None else s[:end[0]]
-                out += self._call(body.strip())
+                out += self._call_done(body)
             else:
                 text = s if end is None else s[:end[0]]
                 hold = 0 if final or end is not None else _held_tail(text, (INK_END, INK_MSG))

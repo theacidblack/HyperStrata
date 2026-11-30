@@ -49,7 +49,7 @@ One change belongs to one arch. This is not a style note; it is the support mode
 - Each arch owns its files. Today: `src/hyper/qwen35.cpp` (Qwen3.6 and its distills),
   `src/hyper/flint.cpp`, `src/hyper/inkling2.cpp` and `src/hyper/inkling2.cu`.
 - Each arch has one row in the single registry per layer: the family table in
-  `src/hyper/engine.cpp`, `serve/archs.py`, and `launcher/lab/archs.ps1`.
+  `src/hyper/engine.cpp`, `serve/archs.py`, and `launcher/legacy/lab/archs.ps1`.
 - Shared code may branch on an arch only through that table. A second `if (name == "...")` on
   shared code is a defect, not a shortcut.
 - A change for one arch must pass the other arches' tests without editing those tests, and must
@@ -287,7 +287,7 @@ Do not promise a speed. Do not quote a number you did not see in the log.
   switches: `-SelfTest`, `-FrameTest`, `-KeyTest`, `-VisionTest`, `-DraftTest` and the rest on
   `hyper_lab.ps1`.
 - Server tests: `python -m pytest serve -q`.
-- Lab checks: `powershell -File launcher\hyper_lab.ps1 -SelfTest` and `-FrameTest`.
+- Lab checks: `powershell -File launcher\legacy\hyper_lab.ps1 -SelfTest` and `-FrameTest`.
 - Keep the source files pure ASCII with CRLF line endings.
 - Keep one change per commit. Do not stage files you did not change.
 - A speed claim needs a same-binary A/B on the same prompt and config.

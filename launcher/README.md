@@ -281,14 +281,14 @@ The result is copied to `build\hyper.exe`.
 Non-interactive checks:
 
 ```
-powershell -File launcher\hyper_lab.ps1 -SelfTest
-powershell -File launcher\hyper_lab.ps1 -VisionTest
-powershell -File launcher\hyper_lab.ps1 -DraftTest
-powershell -File launcher\hyper_lab.ps1 -FrameTest
-powershell -File launcher\hyper_lab.ps1 -HomeTest
-powershell -File launcher\hyper_lab.ps1 -HomeTest -View "Heat Map" -Width 140 -Height 45
-powershell -File launcher\hyper_lab.ps1 -HomeTest -View "editor" -Width 140 -Height 45
-powershell -File launcher\hyper_lab.ps1 -HomeTest -View "mmproj" -Width 140 -Height 45
+powershell -File launcher\legacy\hyper_lab.ps1 -SelfTest
+powershell -File launcher\legacy\hyper_lab.ps1 -VisionTest
+powershell -File launcher\legacy\hyper_lab.ps1 -DraftTest
+powershell -File launcher\legacy\hyper_lab.ps1 -FrameTest
+powershell -File launcher\legacy\hyper_lab.ps1 -HomeTest
+powershell -File launcher\legacy\hyper_lab.ps1 -HomeTest -View "Heat Map" -Width 140 -Height 45
+powershell -File launcher\legacy\hyper_lab.ps1 -HomeTest -View "editor" -Width 140 -Height 45
+powershell -File launcher\legacy\hyper_lab.ps1 -HomeTest -View "mmproj" -Width 140 -Height 45
 ```
 
 `-VisionTest` runs 100 cases of the pictures flow on a temp tree: which projector

@@ -1,7 +1,7 @@
 # Model registry
 
 One engine, three families. Each layer holds one row per family: the engine in
-`src/hyper/engine.cpp`, the server in `serve/archs.py`, the lab in `launcher/lab/archs.ps1`.
+`src/hyper/engine.cpp`, the server in `serve/archs.py`, the lab in `launcher/legacy/lab/archs.ps1`.
 The structure around those rows is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 | | Qwen3.6 | Flint | Inkling 2 |

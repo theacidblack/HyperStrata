@@ -107,7 +107,7 @@ powershell -ExecutionPolicy Bypass -File tools\install-hyperlab.ps1
 
 ### Linux: `hyper_lab.sh`
 
-Linux starts the same lab. `hyper_lab.sh` runs `launcher/hyper_lab.ps1` through PowerShell 7, so
+Linux starts the same lab. `hyper_lab.sh` runs `launcher/legacy/hyper_lab.ps1` through PowerShell 7, so
 the screens, the keys and the build path are the ones `hyper_lab.bat` opens. PowerShell 7 is the
 one extra item on Linux:
 

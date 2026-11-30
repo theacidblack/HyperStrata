@@ -6,7 +6,7 @@
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $PSCommandPath
 $dev = Split-Path -Parent (Split-Path -Parent $here)
-. (Join-Path $dev "launcher\lab\platform.ps1")
+. (Join-Path $dev "launcher\legacy\lab\platform.ps1")
 
 $checks = 0
 $failed = 0

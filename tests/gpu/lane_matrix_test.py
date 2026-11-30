@@ -35,7 +35,7 @@ def engine_rows() -> dict[str, dict]:
 
 
 def lab_rows() -> dict[str, dict]:
-    text = (DEV / "launcher/lab/platform.ps1").read_text(encoding="utf-8")
+    text = (DEV / "launcher/legacy/lab/platform.ps1").read_text(encoding="utf-8")
     pat = re.compile(r'Cc = "(\d+)";\s*Family = "([^"]+)";\s*Cuda = "([^"]+)"')
     return {m.group(1): {"family": m.group(2), "cuda": m.group(3)} for m in pat.finditer(text)}
 

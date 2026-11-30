@@ -45,7 +45,7 @@ Use the weakest one that can see the fact.
   `device.hpp`).  Link only what the law needs; `src/core/gpu_lane.cpp` is enough for a lane test.
 - **Python** when the fact lives in more than one file or is text (registry parity, docs contract,
   a CMake switch, a corrupted GGUF).
-- **PowerShell** only for the lab's own functions, dot-sourced from `launcher/lab/`.
+- **PowerShell** only for the lab's own functions, dot-sourced from `launcher/legacy/lab/`.
 
 ## Simulating a card
 

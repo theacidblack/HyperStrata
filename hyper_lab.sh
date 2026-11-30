@@ -21,4 +21,4 @@ fi
 ulimit -l unlimited 2>/dev/null ||
     printf 'hyper_lab: could not raise the locked memory limit, experts stay in the file cache\n' >&2
 
-exec pwsh -NoProfile -File "$here/launcher/hyper_lab.ps1" "$@"
+exec pwsh -NoProfile -File "$here/launcher/legacy/hyper_lab.ps1" "$@"

@@ -8,7 +8,7 @@ rem Visual Studio C++ Build Tools and Python. The window names any that are miss
 title HyperStrata lab
 setlocal
 cd /d "%~dp0"
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0launcher\hyper_lab.ps1" %*
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0launcher\legacy\hyper_lab.ps1" %*
 set "LABCODE=%errorlevel%"
 rem Auto restore. The lab restores the console itself on a normal quit, but a
 rem hard kill (Stop-Process, or another program stopping it) skips that path and

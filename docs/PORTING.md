@@ -95,7 +95,7 @@ Add the family to `FAMILIES`, then a row or entry in each of:
 Then add the family's name to any server test that lists the known families
 (`serve/test_archs.py`, `serve/test_family_name.py`).
 
-### Lab, PowerShell: `launcher/lab/archs.ps1`
+### Lab, PowerShell: `launcher/legacy/lab/archs.ps1`
 
 Add one row to `$script:ArchTable`. Copy the closest row and set every field; the loader reads
 them, so a missing field is a start-time failure, not a default:
@@ -137,8 +137,8 @@ Then run the shared gates. None of them may be edited to pass:
 ```powershell
 ctest --test-dir build-hyper -C Release
 python -m pytest serve -q
-powershell -File launcher/hyper_lab.ps1 -SelfTest
-powershell -File launcher/hyper_lab.ps1 -FrameTest
+powershell -File launcher/legacy/hyper_lab.ps1 -SelfTest
+powershell -File launcher/legacy/hyper_lab.ps1 -FrameTest
 python tools/check_boundary.py
 ```
 

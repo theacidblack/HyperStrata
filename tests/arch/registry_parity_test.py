@@ -1,7 +1,7 @@
 """tests/arch/registry_parity_test.py - one family table per layer, and they must say the same thing.
 
 Three arches, three layers: the engine (src/hyper/engine.cpp), the server (serve/archs.py) and the
-lab (launcher/lab/archs.ps1).  Each layer owns a row.  This test reads all three and compares them,
+lab (launcher/legacy/lab/archs.ps1).  Each layer owns a row.  This test reads all three and compares them,
 because a family added to one layer and half-added to another is how a model loads and then answers
 with the wrong template, or is offered in the lab and refused by the engine.
 """
@@ -36,7 +36,7 @@ def engine_kv() -> dict[str, tuple[bool, bool, bool]]:
 
 
 def lab_rows() -> dict[str, dict]:
-    text = (DEV / "launcher/lab/archs.ps1").read_text(encoding="utf-8")
+    text = (DEV / "launcher/legacy/lab/archs.ps1").read_text(encoding="utf-8")
     pat = re.compile(
         r'Family = "(\w+)".*?Archs = @\(([^)]*)\).*?KvFormats = @\(([^)]*)\).*?Vision = \$(true|false)'
         r'(?:.*?NoVision = @\(([^)]*)\))?',

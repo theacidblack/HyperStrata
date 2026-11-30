@@ -187,9 +187,9 @@ Justification:
 - The owner's saved run configs hold 808 `STRATA_*` lines under `HyperStrata/hyper-lab/`,
   outside this repository. They cannot be rewritten by a commit. A hard rename (c) silently
   turns every saved tuning flag off.
-- The lab's flag registry (`launcher/lab/flags.ps1`) names 5 flags, and the run-config writer
-  emits `STRATA_GDN_MMA` (`launcher/lab/runconfig.ps1`, `launcher/lab/data.ps1`,
-  `launcher/lab/tasks.ps1`). Configs written before the rename keep the old key; `runconfig.py`
+- The lab's flag registry (`launcher/legacy/lab/flags.ps1`) names 5 flags, and the run-config writer
+  emits `STRATA_GDN_MMA` (`launcher/legacy/lab/runconfig.ps1`, `launcher/legacy/lab/data.ps1`,
+  `launcher/legacy/lab/tasks.ps1`). Configs written before the rename keep the old key; `runconfig.py`
   copies an unknown `env` block verbatim, so the old key survives a Settings save.
 - Keeping the names forever (a) leaves `strata` as the documented developer surface after the
   product, the engine, the include root and every target say `hyper`. The goal is one name.
@@ -236,8 +236,8 @@ One commit, because a partial target rename breaks `target_link_libraries` and t
 - 10 `strata_*` libraries -> `hyper_*`; 4 `strata-*` executables -> `hyper-*`;
   `strata-pack` in the comment -> `hyper-pack`; `_strata_*` variables -> `_hyper_*`.
 - `tools/vision/strata_vision.cpp` output `strata-vision` -> `hyper-vision`.
-- Same commit: `launcher/lab/engines.ps1:291` (`project\s*\(\s*strata\s+VERSION` becomes
-  `hyper`), `:341` (accept only `hyper-vision.exe`), `launcher/hyper_lab.ps1:43`
+- Same commit: `launcher/legacy/lab/engines.ps1:291` (`project\s*\(\s*strata\s+VERSION` becomes
+  `hyper`), `:341` (accept only `hyper-vision.exe`), `launcher/legacy/hyper_lab.ps1:43`
   (`build\hyper-vision.exe`), and `tools/check_boundary.py` `LEGACY_TARGETS` /
   `LEGACY_MODULES` (see risk 7).
 - Reconfigure from scratch. Old build trees keep stale target graphs and `STRATA_*` cache
@@ -260,7 +260,7 @@ One commit, because engine, server, launcher and tests parse each other's text:
 - `serve/engine_service.py:111` `ENGINE_REQUEST`, the `strata mtp:` reader in
   `serve/server.py`, `serve/server.py` `choices=["mock", "strata"]` and the
   `"--engine strata needs --config"` message.
-- `launcher/lab/live.ps1:175` heat-row regex; `launcher/lab/tasks.ps1:616` `--engine strata`.
+- `launcher/legacy/lab/live.ps1:175` heat-row regex; `launcher/legacy/lab/tasks.ps1:616` `--engine strata`.
 - Tests that hard-code the prefix: `serve/test_server.py`, `serve/test_monitor.py`,
   `serve/test_vram.py`, `tools/test_conversation_cache_disabled.py`,
   `tools/batch_interleave_test.py`, `tools/batch_groups_cache_test.py`.
@@ -276,8 +276,8 @@ One commit:
 - `serve/proc.py:176`, `serve/runconfig.py:1,7` text.
 - Temp prefixes `strata-images-`, `strata-vision-`, `strata-prefix-end`, and the
   `("hyper", "hyper", "strata-glm")` stem check in `serve/engine_service.py` -> `hyper-*`.
-- `launcher/lab/migrate.ps1` keeps reading the old `PolyStrata-data` / `Strata-data` folders;
-  `launcher/lab/runconfig.ps1` and `data.ps1` write `hyper-<model>.json` files.
+- `launcher/legacy/lab/migrate.ps1` keeps reading the old `PolyStrata-data` / `Strata-data` folders;
+  `launcher/legacy/lab/runconfig.ps1` and `data.ps1` write `hyper-<model>.json` files.
 
 ### Step 6 - runtime flags (one commit, with the fallback)
 
@@ -290,7 +290,7 @@ the same commit, because the lab and docs build with `-DSTRATA_*`.
 `tools/strata_bench.py`, `strata_mcp.py`, `strata_pack.py`, `strata_tokenizer.py`,
 `tools/vision/strata_vision.cpp`, `tools/polystrata_names.py` and their `test_*` files.
 Update every import and the launcher's `tools\strata_tokenizer.py` call
-(`launcher/lab/tasks.ps1:613`). Then sweep docs and `CHANGELOG.md` for the new names, leaving
+(`launcher/legacy/lab/tasks.ps1:613`). Then sweep docs and `CHANGELOG.md` for the new names, leaving
 historical release notes as written.
 
 ## 3. Verification recipe
@@ -309,7 +309,7 @@ way, so there is nothing to migrate.
 
 | step | gates |
 | --- | --- |
-| 0 | baseline build, `ctest --test-dir build-hyper -C Release`, `python -m pytest serve -q`, `python tools\check_boundary.py`, `powershell -File launcher\hyper_lab.ps1 -SelfTest`, `-FrameTest` |
+| 0 | baseline build, `ctest --test-dir build-hyper -C Release`, `python -m pytest serve -q`, `python tools\check_boundary.py`, `powershell -File launcher\legacy\hyper_lab.ps1 -SelfTest`, `-FrameTest` |
 | 1 | configure + `cmake --build build-rename --config Release --target hyper --parallel 6`; full `ctest`; `pytest serve -q`; `check_boundary`; lab `-SelfTest`; residue: `rg -n '\bstrata::' --glob '!build*'` = 0 and `rg -n '\x22strata/' --glob '!build*'` = 0 |
 | 2 | fresh configure (the old cache is invalid); build `hyper`, `hyper-gguf`, `hyper-dequant`, `hyper-plan`, `hyper-device`, `hyper-vision`; `ctest`; `check_boundary`; `pytest serve -q`; lab `-SelfTest`; build the engine from the lab once (it invokes `--target hyper`) |
 | 3 | `ctest -N` before/after: every `poly_*` name gone, same test count; full `ctest` |
@@ -332,7 +332,7 @@ true if its legacy labels were updated in that commit.
 | target named `hyper` | exists (`add_executable(hyper ...)`, `CMakeLists.txt:1595`) | keep; the new names are all `hyper_*`/`hyper-*`, so no clash |
 | `hyper::` qualified use | 0 (`rg -n '\bhyper::[A-Za-z_]' --glob '!build*'`) | free |
 | `hyper_*` identifiers | 3: `hyper_connection`, `hyper_connection_mixer`, `hyper_lab` | none is a target or namespace; no clash |
-| `HYPER_*` environment | 1: `HYPER_MODELS` (`launcher/lab/data.ps1`) | no `HYPER_<suffix>` matches any `STRATA_<suffix>`; free |
+| `HYPER_*` environment | 1: `HYPER_MODELS` (`launcher/legacy/lab/data.ps1`) | no `HYPER_<suffix>` matches any `STRATA_<suffix>`; free |
 | `HyperStrata` string | 65 occurrences | target of the rename; substitution must be `PolyStrata` only to avoid `HyperHyperStrata` |
 | folded `strata::poly` names vs existing `hyper` root | 29 symbols; `rg -n '\b(struct\|class\|enum class)\s+(Stats\|Options\|Dev\|Layer\|Names\|Image\|Engine\|Mmq\|Shards\|Likeliest\|Workers\|Conversations\|Guesses\|Spill\|ExpertScales\|KvFmt\|Rope\|ScaledRows\|Kvq4\|Kvq8)\b' include/strata/artifact include/strata/core` finds none of them | 0 same-scope collisions |
 | `poly::attend` vs `kernels::attend` | both exist, different namespaces | after fold: `hyper::attend` vs `hyper::kernels::attend`; no clash |
@@ -355,18 +355,18 @@ No blocking collision found. Two naming warts to decide outside this plan:
 3. **String literals tests assert.** `serve/test_server.py:2106-2108` asserts
    `STRATA_GDN_MMA`; `serve/test_monitor.py`, `serve/test_vram.py`,
    `serve/test_conversation_cache_disabled.py` and two `tools/batch_*` tests assert
-   `strata serve:`; `launcher/lab/live.ps1:175` parses that prefix. Rename the prefix without
+   `strata serve:`; `launcher/legacy/lab/live.ps1:175` parses that prefix. Rename the prefix without
    these and about 30 tests fail or the lab's heat row goes blank.
 4. **Docs that name `strata`.** 25 Markdown files, 178 occurrences, 78 `STRATA_*`
    (`rg -l -i 'strata' --glob '*.md'`). `CHANGELOG.md`, `docs/RELEASE-v0.1.0.md`,
    `docs/RELEASE-v0.2.0.md` are history: leave them.
-5. **The launcher's engine-row parsing.** `launcher/lab/engines.ps1:291` reads the version
+5. **The launcher's engine-row parsing.** `launcher/legacy/lab/engines.ps1:291` reads the version
    from `project(strata VERSION ...)`; `:341` accepts `hyper-vision.exe` or `strata-vision.exe`;
-   `launcher/hyper_lab.ps1:43` still points at `build\strata-vision.exe`. All three are in
+   `launcher/legacy/hyper_lab.ps1:43` still points at `build\strata-vision.exe`. All three are in
    step 2/4, not in the mechanical sed.
-6. **Anything that writes `STRATA_` into a saved config.** `launcher/lab/runconfig.ps1` (the
-   `$cfg.env = @{ STRATA_GDN_MMA = "1" }` default), `launcher/lab/data.ps1` (build and run
-   config), `launcher/lab/tasks.ps1:618` (`Env = @{ STRATA_REQUEST_LINES = "1" }`), and
+6. **Anything that writes `STRATA_` into a saved config.** `launcher/legacy/lab/runconfig.ps1` (the
+   `$cfg.env = @{ STRATA_GDN_MMA = "1" }` default), `launcher/legacy/lab/data.ps1` (build and run
+   config), `launcher/legacy/lab/tasks.ps1:618` (`Env = @{ STRATA_REQUEST_LINES = "1" }`), and
    `serve/runconfig.py:save()` which copies an unknown `env` block verbatim. This is why the
    fallback in step 6 is not optional.
 7. **`check_boundary.py` uses "strata" to mean "legacy".** `LEGACY_MODULES` and
@@ -396,7 +396,7 @@ No blocking collision found. Two naming warts to decide outside this plan:
 | --- | --- |
 | `PolyStrata` in `LICENSE:4` and `NOTICE:13-16` | copyright holder and project URL; legal text, not product branding |
 | `strata`/`PolyStrata` in `CHANGELOG.md`, `docs/RELEASE-v0.1.0.md`, `docs/RELEASE-v0.2.0.md` | historical record of past releases |
-| `hyper_lab.bat`, `launcher/hyper_lab.ps1`, `HYPER_MODELS` | already correct |
+| `hyper_lab.bat`, `launcher/legacy/hyper_lab.ps1`, `HYPER_MODELS` | already correct |
 | model architecture names (`qwen35moe`, `flint`, `inkling2`) and the three registry rows | they name model families, not the product |
 | `src/hyper/` | already `hyper` |
 | the `poly` infix in `hyper_poly_mmq`, `hyper_poly_mmq_mxfp4` | names the vendored llama.cpp poly-MMQ kernel family; dropping it would misdescribe what the library compiles |
@@ -515,8 +515,8 @@ Mechanical rename of the read/write name, no logic change:
 - Python (7 modules): `serve/config.py`, `serve/server.py`, `serve/proc.py`,
   `serve/cache_drop.py`, `serve/frontend.py`, `serve/mcp.py`, `serve/images.py`,
   `serve/telemetry.py`.
-- Launcher (5): `launcher/lab/flags.ps1`, `launcher/lab/runconfig.ps1`,
-  `launcher/lab/data.ps1`, `launcher/lab/tasks.ps1`, `launcher/lab/archs.ps1` (comment).
+- Launcher (5): `launcher/legacy/lab/flags.ps1`, `launcher/legacy/lab/runconfig.ps1`,
+  `launcher/legacy/lab/data.ps1`, `launcher/legacy/lab/tasks.ps1`, `launcher/legacy/lab/archs.ps1` (comment).
 - Tests: `serve/test_server.py` (asserts `STRATA_GDN_MMA`), `serve/test_parallel.py`,
   `serve/test_mcp.py`, `serve/test_images.py`, `serve/test_frontend.py`,
   `serve/test_detok.py`, `serve/test_inkling.py`, `serve/test_request_hardening.py`,
@@ -539,5 +539,5 @@ option(HYPER_ENABLE_CUDA "..." OFF)
 
 The fallback is deleted in the next release: remove `mirror_legacy()` and its call, the
 `setdefault` loop in `child_env`, the `env()` old-name branch, the CMake `if(DEFINED STRATA_*)`
-blocks, and the `STRATA_*` rows in `launcher/lab/flags.ps1`. The deletion is a one-commit
+blocks, and the `STRATA_*` rows in `launcher/legacy/lab/flags.ps1`. The deletion is a one-commit
 change with no data migration left to do.

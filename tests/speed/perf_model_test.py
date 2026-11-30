@@ -63,7 +63,7 @@ def main() -> int:
 
     # The cache-advice rows in the lab agree with the hardware: 6.x consumer has DP4A and slow half
     # arithmetic, so its note must say q8_0 rather than q4_0.
-    platform = (DEV / "launcher/lab/platform.ps1").read_text(encoding="utf-8")
+    platform = (DEV / "launcher/legacy/lab/platform.ps1").read_text(encoding="utf-8")
     # Only the Pascal consumer lane: GP100 has full-rate half arithmetic, so q4_0 is right there.
     row61 = platform.split('Cc = "61"', 1)[1].split("}", 1)[0]
     s.has(row61, "q8_0", "lane 61 advises q8_0")

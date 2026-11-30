@@ -22,8 +22,8 @@ def main() -> int:
     cmake = (DEV / "CMakeLists.txt").read_text(encoding="utf-8")
     probe = (DEV / "src/kernels/cpu/expert_layout.cpp").read_text(encoding="utf-8")
     header = (DEV / "include/strata/kernels/cpu/expert_layout.hpp").read_text(encoding="utf-8")
-    lab = (DEV / "launcher/lab/buildenv.ps1").read_text(encoding="utf-8")
-    lab_screens = (DEV / "launcher/lab/screens/build.ps1").read_text(encoding="utf-8")
+    lab = (DEV / "launcher/legacy/lab/buildenv.ps1").read_text(encoding="utf-8")
+    lab_screens = (DEV / "launcher/legacy/lab/screens/build.ps1").read_text(encoding="utf-8")
 
     # The cache variable accepts exactly the four floors and empty (native).
     s.has(cmake, 'set(STRATA_ISA_FLOOR "" CACHE STRING', "the floor is a cache variable")

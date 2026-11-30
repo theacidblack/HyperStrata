@@ -21,9 +21,16 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Root            = Split-Path -Parent $PSScriptRoot
-$CatalogDefaults = Join-Path $PSScriptRoot "models.json"
-$PresetsDefaults = Join-Path $PSScriptRoot "presets.json"
+# This file lived in launcher/ and now lives in launcher/legacy/; keep the source root and the two data files
+# correct wherever it sits, so an archive move cannot change a path.
+$LauncherDir = $PSScriptRoot
+$Root        = Split-Path -Parent $PSScriptRoot
+if ((Split-Path -Leaf $PSScriptRoot) -eq "legacy") {
+    $LauncherDir = Split-Path -Parent $PSScriptRoot
+    $Root        = Split-Path -Parent $LauncherDir
+}
+$CatalogDefaults = Join-Path $LauncherDir "models.json"
+$PresetsDefaults = Join-Path $LauncherDir "presets.json"
 $LabCode         = Join-Path $PSScriptRoot "lab"
 # The one file that knows the OS. Everything after this asks it.
 . (Join-Path $LabCode "platform.ps1")

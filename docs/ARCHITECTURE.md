@@ -27,7 +27,7 @@ interface.
 Three programs, one entry point.
 
 - The lab. `hyper_lab.bat` on Windows and `hyper_lab.sh` on Linux both start
-  `launcher/hyper_lab.ps1`, which loads `launcher/lab/*.ps1`. One set of screens, one build path.
+  `launcher/legacy/hyper_lab.ps1`, which loads `launcher/legacy/lab/*.ps1`. One set of screens, one build path.
   It is a PowerShell terminal UI: it reads the card, builds the engine, scans models, writes run
   configs, starts the server and shows speed and heat.
 - The server. `serve/server.py` is one Python process. It lets a client speak the OpenAI API or
@@ -35,7 +35,7 @@ Three programs, one entry point.
 - The engine. `src/hyper` builds one C++/CUDA binary, `hyper.exe`. It reads a GGUF file and runs
   prefill, decode, attention, routed experts and the KV cache with its own kernels.
 
-The lab builds one target: `cmake --build ... --target hyper` (`launcher/lab/buildenv.ps1`).
+The lab builds one target: `cmake --build ... --target hyper` (`launcher/legacy/lab/buildenv.ps1`).
 Nothing else is built for a user.
 
 The engine runs three model arches. Each is a unit with its own files.
@@ -69,7 +69,7 @@ string maps to the Inkling 2 unit.
 | `src/prefill` | one file, `ggml_cuda_host.cu`: the host symbols llama.cpp's MMQ kernels call | hold model logic | 133 (1) |
 | `include` | public headers, including the GGUF reader and kernels | declare arch policy | 15,993 (150) |
 | `serve` | the Python server: APIs, chat template, parsers, engine process, vision process | carry an arch list outside `serve/archs.py` | 30,502 (94) |
-| `launcher` | the lab: pages, keys, build, model scan, run configs | carry an arch list outside `launcher/lab/archs.ps1` and `presets.json` | 18,237 (39) |
+| `launcher` | the lab: pages, keys, build, model scan, run configs | carry an arch list outside `launcher/legacy/lab/archs.ps1` and `presets.json` | 18,237 (39) |
 | `tools` | support tools: tokenizer pack, the vision delta, the boundary check | be linked into the engine | 19,600 (105) |
 | `tests` | engine C++ tests not owned by a source folder | run a model | 7,362 (42) |
 | `docs` | these pages | - | - |
@@ -96,10 +96,10 @@ The engine's declared sources are in `CMakeLists.txt` under `add_executable(hype
 
 A keypress in the lab to a token on the wire.
 
-1. `launcher/hyper_lab.ps1` runs the UI in `launcher/lab/`. A key is read and dispatched by
-   `Handle-Key` in `launcher/lab/input.ps1`.
-2. `Enter` on the Launchers page calls the start task in `launcher/lab/tasks.ps1`.
-3. `launcher/lab/runconfig.ps1` writes one run config: engine path, args, cwd, tokenizer pack,
+1. `launcher/legacy/hyper_lab.ps1` runs the UI in `launcher/legacy/lab/`. A key is read and dispatched by
+   `Handle-Key` in `launcher/legacy/lab/input.ps1`.
+2. `Enter` on the Launchers page calls the start task in `launcher/legacy/lab/tasks.ps1`.
+3. `launcher/legacy/lab/runconfig.ps1` writes one run config: engine path, args, cwd, tokenizer pack,
    model, mmproj, arch.
 4. If the model has no tokenizer pack, `tools/strata_tokenizer.py` reads the GGUF and writes one.
 5. The task starts `python serve/server.py --engine strata --config <run config> --port <port>`.
@@ -143,7 +143,7 @@ other family's special case.
 | --- | --- | --- |
 | engine (C++) | `src/hyper/engine.cpp` | `Family`, `FamilyDesc kFamilies[]`, `ArchName kArchNames[]`, `find_arch` |
 | server (Python) | `serve/archs.py` | `FAMILIES`, `ALIASES`, `resolve()`, `CALL_FORMATS`, `FAMILY_MODEL_NAMES` |
-| lab (PowerShell) | `launcher/lab/archs.ps1` | `$script:ArchTable`, `Get-ArchRow`, `Test-KnownArch` |
+| lab (PowerShell) | `launcher/legacy/lab/archs.ps1` | `$script:ArchTable`, `Get-ArchRow`, `Test-KnownArch` |
 | presets | `launcher/presets.json` | three rows: `qwen36`, `flint`, `inkling2` |
 
 A second `if (name == "...")` on an arch in shared code is a defect. The registry is the only
@@ -154,7 +154,7 @@ The procedure for adding a family, with the row it needs in each registry and th
 must pass, is in [PORTING.md](PORTING.md).
 
 The registration points are mapped, not enforced everywhere. The boundary check still reports one
-isolation finding, `launcher/lab/runconfig.ps1:370`, where a sample expert-profile fixture carries
+isolation finding, `launcher/legacy/lab/runconfig.ps1:370`, where a sample expert-profile fixture carries
 the literal `model-arch flint`. It is test data, not a live branch, but the check cannot tell the
 two apart; the unit-split work removes it.
 
@@ -197,7 +197,7 @@ stated only as the tree supports it.
 
 The tool-call formats are in `serve/archs.py` (`CALL_FORMATS`) and parsed in `serve/frontend.py`.
 The KV formats are in the C++ registry. The MTP state is in the C++ unit and the lab row
-(`launcher/lab/archs.ps1`, field `Mtp`). Pictures: the server starts `strata-vision` only when
+(`launcher/legacy/lab/archs.ps1`, field `Mtp`). Pictures: the server starts `strata-vision` only when
 the run config names an mmproj; Flint's config has none.
 
 Inkling 2 pictures need the projector patched into the llama.cpp checkout first:
@@ -206,7 +206,7 @@ Inkling 2 pictures need the projector patched into the llama.cpp checkout first:
 tools/vision/Add-Inkling2v.ps1 -LlamaDir <checkout>
 ```
 
-Run it before that build. The pictures build in `launcher/lab/tasks.ps1` applies it.
+Run it before that build. The pictures build in `launcher/legacy/lab/tasks.ps1` applies it.
 
 ## What is checked
 
@@ -214,7 +214,7 @@ Run it before that build. The pictures build in `launcher/lab/tasks.ps1` applies
 | --- | --- | --- |
 | server | `python -m pytest serve -q` | the template, the parsers, streaming, tools, pictures, the APIs, the engine process, recovery |
 | engine | `ctest --test-dir build-hyper -C Release` (only with the test tree) | kernel parity per family, KV formats, GGUF reading; this source tree ships without `tests/` and `bench/micro`, so the list is empty here |
-| lab self-check | `powershell -File launcher/hyper_lab.ps1 -SelfTest` | the detected card, CPU and RAM, the model catalog, and that the engine file exists |
+| lab self-check | `powershell -File launcher/legacy/hyper_lab.ps1 -SelfTest` | the detected card, CPU and RAM, the model catalog, and that the engine file exists |
 | lab keys | `... -KeyTest` | the real key handlers leave no stray state |
 | lab frames | `... -FrameTest` | 1000 seeded workflows; every frame fits its layout width |
 | lab loop | `... -LoopTest` | the real event loop, with a fake key list and a captured console |
@@ -265,6 +265,6 @@ The measured sizes of the files named here, at write time:
 | `serve/server.py` | 4,968 |
 | `serve/frontend.py` | 1,629 |
 | `serve/archs.py` | 95 |
-| `launcher/lab/archs.ps1` | 277 |
+| `launcher/legacy/lab/archs.ps1` | 277 |
 
 Counted with `(Get-Content <file> | Measure-Object -Line).Lines`.

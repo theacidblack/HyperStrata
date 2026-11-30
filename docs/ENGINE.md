@@ -151,15 +151,22 @@ is inert, so applying one raises the window.
 ## CPU threads and core pinning
 
 - `--threads N` sets the CPU threads for experts outside VRAM. The default is 70 percent of the
-  usable CPUs.
+  CPUs the process may use. On Linux a cgroup CPU quota caps the usable count, and inside the
+  quota the default takes every CPU it allows.
 - `--cpu-cores N|LIST` keeps the process on physical cores. A count takes cores from the highest
-  number down. A list takes ranges, as `2-7` or `1,3-5`. Windows only.
+  number down. A list takes ranges, as `2-7` or `1,3-5`. Windows and Linux.
 - `--cpu-threads LIST` keeps the process on logical processors, SMT siblings included. Windows
-  only. Do not use it with `--cpu-cores`.
+  and Linux. Do not use it with `--cpu-cores`.
 - `--any-node` lets the threads run on any NUMA node. The default is the node that holds most of
   the experts.
 
-On a laptop, leave 1 or 2 cores for the system. The lab's Settings page writes the list.
+On Windows the pin is limited to one processor group, which holds 64 logical processors. A
+process in several groups, or a CPU with more than one group, is left unpinned with a sentence.
+On Linux the cores mode folds SMT siblings: each physical core is pinned by its first allowed
+logical processor, and a list names cores rather than logical processors.
+
+The worker threads are not pinned unless `--cpu-cores` or `--cpu-threads` is given. On a laptop,
+leave 1 or 2 cores for the system. The lab's Settings page writes the list.
 
 ## Prompt and conversation cache
 

@@ -134,7 +134,8 @@ portable switch is forced off in `CMakeLists.txt`; passing `-DSTRATA_PORTABLE=ON
 `GGML_NATIVE=ON` lets the compiler use the CPU's own instruction set. It is the setting the lab
 uses by default (`cpu isa   auto`).
 
-A build for another PC names a floor with `-DSTRATA_ISA_FLOOR=<floor>`. The floors the engine can
+A build for another PC names a floor with `-DSTRATA_ISA_FLOOR=<floor>`. An empty value is native:
+it keeps `GGML_NATIVE` and the build host's own instruction set. The floors the engine can
 build for are the standard x86-64 levels, so the same value means the same thing on AMD and Intel:
 
 | floor | level | CPUs |

@@ -32,12 +32,15 @@ that arch rather than to a feature you saw once.
 - Keep the context at 131072 unless the user asks for another value. The lab offers presets up to
   262144, but 131072 is the working context.
 - Use the GGUF files in [docs/MODELS.md](docs/MODELS.md). Do not add IQ-only files.
-- Never build for another PC. The build is native to this PC, and `STRATA_PORTABLE` is forced off
-  in CMake; passing it has no effect.
+- The default build is native to this PC, and `STRATA_PORTABLE` is forced off in CMake; passing it
+  has no effect. A CPU floor names a different CPU, and that binary must not be run on this PC if
+  the floor is above it.
 - Do not add a Metal, SYCL or HIP backend. This tree is CUDA only.
 - Do not write local paths, model files, logs or build output into the repository.
 - Ask before you start a server on a port that another program uses.
 - Report a measured number only from the engine's own log line.
+- The engine refuses a card whose major is above every compiled SASS major, and a driver older than
+  the CUDA runtime the build was made with. `STRATA_ALLOW_PTX_JIT=1` allows the card with a warning.
 
 ### Arch isolation
 
@@ -278,9 +281,11 @@ Do not promise a speed. Do not quote a number you did not see in the log.
 ## If you change this repository
 
 - Build with `-DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON`.
-- Engine tests: this source tree ships without `tests/` and `bench/micro`, so `ctest` registers
-  nothing here. Check an engine change by loading one model of each family, and by running
-  `hyper --help` against the lab's flag registry.
+- Engine tests: `tests/` is part of the tree and `ctest` registers 126 tests. From the build tree,
+  run `ctest --output-on-failure`. Without a build, run `tests/run/hyper-tests.ps1` for the fast
+  suite or `tests/run/precommit.ps1` for the suite plus the repository checks. The lab has its own
+  switches: `-SelfTest`, `-FrameTest`, `-KeyTest`, `-VisionTest`, `-DraftTest` and the rest on
+  `hyper_lab.ps1`.
 - Server tests: `python -m pytest serve -q`.
 - Lab checks: `powershell -File launcher\hyper_lab.ps1 -SelfTest` and `-FrameTest`.
 - Keep the source files pure ASCII with CRLF line endings.

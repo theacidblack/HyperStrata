@@ -187,13 +187,34 @@ on the next start, never under a running model. 128K is the standard.
   `build.json` are not touched.
 - `F` builds an engine from a source folder, after saving the current binary.
 - `1`..`5` restore a saved engine, after saving the current binary.
-- `C` or `Enter` opens the CPU core map. The picked cores are the list the
-  engine gets; the pin is Settings-only and is not a per-model field.
+- `C` or `Enter` opens the CPU core map. The map is read from the CPU topology;
+  the default leaves the first two cores to the system and takes the last cores
+  (at most eight), the picker caps the choice at 80 percent of the physical
+  cores, and threads mode leaves at least four logical processors. On Windows a
+  machine above 64 logical processors is reported unavailable. The picked cores
+  are the list the engine gets; the pin is Settings-only and is not a per-model
+  field.
 - `M` migrates settings from an old lab; `O` opens the lab data folder.
 - `L` turns run logs on or off. Off is the default: a run shows a live log on
   Server and leaves no file behind. On keeps every run under `logs\`, which is
   also what makes the Logs page usable. Turn it on before a run you want to read
   back or measure.
+
+## Editor pickers and the lane note
+
+`mmproj` and `draft file` open pickers of the same shape. Each lists the files
+near the model, nearest or best first, as `folder/file.gguf`; the row in use is
+marked `*`, and the last row opens the system file dialog. A draft file must
+also carry a draft marker, stay under 200 MB and under a quarter of the model,
+and match the family and vocabulary; a refused candidate stays in the list with
+its reason. A projector pairs by folder and a sibling model's folder is never
+used.
+
+The card's lane is a line in the editor and the preset editor, and the same
+sentence goes into the run log and so the Server page when a model starts. It is
+not a passing toast. It names the lane, its limit and the KV advice for the
+chosen format and context; lane 60 warns at 131072 for `q8_0` and `fp16`, lane
+61 prefers `q8_0`, and the advice is marked not measured.
 
 ## Task screen
 

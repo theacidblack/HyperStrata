@@ -23,7 +23,9 @@ Four parts, one tree.
 
 One binary, `hyper.exe`, runs all three families. Only CUDA is supported and tested here: there is
 no CPU-only engine, and a PC with no NVIDIA card is refused at start. On CUDA the KV cache is q4_0
-by default, the lab sets the context to 131072 and the prompt batch to 1024.
+by default, the lab sets the context to 131072 and the prompt batch to 1024. The cache takes three
+formats only: `q4_0`, `q8_0` and `fp16`. `q8_0` and `fp16` are opt-in; `int8` and `int8k` stop at
+load with a sentence.
 The engine's own default context is 8192, so a hand-written command must pass `--max-context`.
 
 The engine core is experimental. Flags, run-config fields and environment names can change
@@ -75,9 +77,11 @@ The lab does not offer the two aarch64 Jetson modules (Xavier `72`, Thor `110`).
 on the device and have never been verified, so a card that reports one is refused with a sentence.
 
 Only `86` (RTX 30) is proven on this rig: a build exists, a model ran, and the numbers were
-recorded. Every other lane builds from the same source; no run was measured here, so no speed
-is known for those cards. The `60`, `61` and `70` builds are experimental: they need a CUDA 12.x
-toolkit, and the lab adds `-DSTRATA_EXPERIMENTAL_SM60=ON` by itself when the arch is below 7.5.
+recorded. The twelve-lane table, with the toolkit each lane needs, is
+[docs/GPU_LANES.md](docs/GPU_LANES.md); every other lane builds from the same source, but no run
+was measured here, so no speed is known for those cards. The `60`, `61` and `70` builds are
+experimental: they need a CUDA 12.x toolkit, and the lab adds `-DSTRATA_EXPERIMENTAL_SM60=ON` by
+itself when the arch is below 7.5.
 
 On Windows, a card at compute 7.5 or above uses the Visual Studio generator. A card below it
 needs the Ninja generator, the CUDA 12.x compiler pinned by path, and the Visual Studio
@@ -169,6 +173,12 @@ stream from system RAM.
 Every build is native to the PC that runs it. The CPU code uses this machine's instruction set,
 and the binary holds CUDA code only for the architectures you name. There is no portable build:
 the old `STRATA_PORTABLE` switch is forced off, and passing it does nothing.
+
+The Build page also carries four CPU floors: `avx512`, `avx2`, `avx` and `none`. The default is
+auto, which is native to this PC. A floor names a different CPU, and the build targets the oldest
+ticked floor so one engine runs on all of them. A floor above this PC's own set is refused: a
+binary built that way stops with an illegal instruction here. The empty value is native. The full
+table is in [docs/BUILD.md](docs/BUILD.md).
 
 The manual path, the Linux commands and the failure cases are in [docs/BUILD.md](docs/BUILD.md).
 
@@ -357,19 +367,22 @@ The CPU pin is a Settings choice. It is not a launcher field.
 
 ![The core map](docs/img/lab-cores.png)
 
-The picker draws a map of the physical cores. Turn on the ones the model may use. In cores mode a
-count takes cores from the highest number down, so the map fills from the end. Four to six to
-eight of the last cores is the target: the later cores carry the least system work, and one thread
-per chosen physical core is what the engine wants. SMT siblings are never used in cores mode.
-Threads mode selects logical processors instead, and cannot be combined with the core list.
+The picker draws a map of the physical cores, read from the CPU topology. Turn on the ones the
+model may use. In cores mode a count takes cores from the highest number down, so the map fills
+from the end. The default picks a small set of later cores: it leaves the first two cores to the
+system and takes the last cores, at most eight, so an 8-core PC starts with cores 2 to 7. SMT
+siblings are never used in cores mode. Threads mode selects logical processors instead, and cannot
+be combined with the core list.
 
 `Enter` applies and saves. The pin applies on the next start, never under a running model. The lab
 writes the list into the run config, and the engine keeps its threads on those cores.
 
-The limit is the point where Windows still has room. The picker caps the choice at 80 percent of
-the physical cores and leaves at least two cores for the system. That is why a laptop with 8 cores
-offers 6. A desktop can still pick fewer. If the map says the pin is unavailable, the CPU does not
-report core topology and the engine runs unpinned.
+The picker caps the choice at 80 percent of the physical cores and leaves at least two cores for
+the system. That is why a laptop with 8 cores offers 6. In threads mode it leaves at least four
+logical processors alone. A desktop can still pick fewer. On Windows the map has one processor
+group, which holds 64 logical processors: a PC above that is reported as unavailable, and the
+engine runs unpinned. The map also says the pin is unavailable when the CPU topology cannot be
+read.
 
 ## MTP and draft heads
 
@@ -379,8 +392,9 @@ They are two different things, and the lab keeps them apart:
   guess tokens and checks the guesses in the same pass. The editor's `MTP on` switch and its
   `lookup`, `draft vocab` and `batch MTP` rows belong to it.
 - **A draft head** is a separate small model that proposes tokens. It is used only when the model
-  file has no MTP block of its own. The editor's `draft file` row picks it; the picker lists the
-  draft GGUFs near the model, best first, and marks the one in use with `*`.
+  file has no MTP block of its own. The editor's `draft file` row picks it; the picker works like
+  the projector picker: it lists the draft GGUFs near the model, best first, as `folder/file.gguf`,
+  marks the one in use with `*`, and ends with the system file dialog.
 
 | family | MTP block in the file | separate draft head |
 | --- | --- | --- |

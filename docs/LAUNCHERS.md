@@ -102,7 +102,7 @@ works: use forward slashes, and write the engine as `build/hyper` with no `.exe`
 | `--threads` | CPU threads for the experts outside VRAM | 6 | 6 | 6 |
 | `--prompt-batch` | prompt tokens read at a time | 1024 | 1024 | 1024 |
 | `--window` | tokens that go through the model at once during an answer | 8 | default | default |
-| `--kv` | attention cache format | `q4_0` | `q4_0` | `q4_0` only |
+| `--kv` | attention cache format | `q4_0` | `q4_0` | `q4_0` default; `q8_0`/`fp16` opt-in |
 | `--expert-profile` | file of expert use counts | yes | yes | yes |
 | `--tail-skip` | leave out experts that every token ranks low | 2 | 2 | 2 |
 | `--expert-swaps` | experts moved into VRAM during an answer | 64 | default | default |
@@ -111,11 +111,14 @@ works: use forward slashes, and write the engine as `build/hyper` with no `.exe`
 | `--attn-requant` | Inkling attention matrices quantized again at load | no | no | optional |
 | `--loop-bf16` | Inkling loop controllers in BF16 | no | no | optional |
 
-- `--kv q4_0` is the change of this fork. It works for all three families and is the only format
-  for Inkling-2.
+- `--kv q4_0` is the change of this fork. It works for all three families. The engine takes three
+  formats: `q4_0`, `q8_0` and `fp16`; `q8_0` and `fp16` are opt-in, and `int8`/`int8k` are refused.
 - Sampling lives in the JSON `sampling` block, not in engine flags.
-- The CPU core pin is Settings only, on the core map. It is not a launcher field; the lab
-  appends it to the run config.
+- The CPU core pin is Settings only, on the core map. It is not a launcher field; the lab appends
+  it to the run config. The lab reads the CPU topology and defaults to a small set of later cores:
+  it leaves the first two cores to the system and takes the last cores, at most eight. The picker
+  caps the choice at 80 percent of the physical cores, leaves at least four logical processors in
+  threads mode, and reports the pin unavailable on Windows above 64 logical processors.
 - The full option list is in [ENGINE.md](ENGINE.md).
 
 ### A flag the engine refuses

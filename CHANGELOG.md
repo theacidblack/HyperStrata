@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- 2026-11-30: The lab is lane-aware. A model's start writes the card's lane sentence into the run
+  log, so the Server page keeps it instead of a toast that the next message covered; the editor and
+  the preset editor draw the same line. The line carries the lane's limit and the cache advice for
+  the chosen format and context: lane 60 warns at 131072 for `q8_0` and `fp16`, lane 61 prefers
+  `q8_0`, and both are marked not measured. Lane 100 names the a/f target and the engine's toolkit
+  floor. The editor's `batch MTP` row reads `n/a` for Inkling 2, which has no MTP block. A CPU floor
+  ticked above this PC's own set is a blocker at plan time, because a binary built that way stops
+  with an illegal instruction here. No speed number changed.
 - 2026-11-30: The engine refuses what it cannot serve before it loads a model. A card whose major
   version is above every compiled SASS major now stops with a sentence instead of running every
   kernel from PTX; `STRATA_ALLOW_PTX_JIT=1` allows it with a warning. A driver older than the CUDA

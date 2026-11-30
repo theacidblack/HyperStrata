@@ -17,7 +17,7 @@ Four parts, one tree.
 | --- | --- |
 | engine | `hyper`, C++ and CUDA, in `src/hyper/`. Reads GGUF files and runs prefill, decode, attention, routed experts and the KV cache with its own kernels. |
 | server | Python, in `serve/`. Starts the engine, applies the chat template, and serves the OpenAI and Anthropic APIs on `127.0.0.1:8080`. |
-| lab | the Windows terminal window, in `launcher/`. `hyper_lab.bat` is the entry: it installs, builds, edits models, starts the server and shows speed and heat. Linux uses `hyper_lab.sh`, which builds and starts a run config. |
+| lab | the terminal window, in `launcher/`. `hyper_lab.bat` on Windows and `hyper_lab.sh` on Linux start the same screens: it builds, edits models, starts the server and shows speed and heat. |
 | docs | this page and `docs/`. The engine options, the models, the builds and the records. |
 
 One binary, `hyper.exe`, runs all three families. Only CUDA is supported and tested here. On CUDA
@@ -46,6 +46,10 @@ every installer, is [docs/INSTALL.md](docs/INSTALL.md).
 
 Git is not needed. The build fetches one source archive, not a repository.
 
+On Linux the same lab needs the NVIDIA driver, the CUDA toolkit, CMake 3.24 or newer, Ninja,
+Python 3.11 or newer and PowerShell 7. `hyper_lab.sh` names PowerShell 7 if it is missing, and the
+Build page names any other tool that is still missing.
+
 Before you double-click `hyper_lab.bat`, install the items above and then open the lab. The Build
 page reads this PC and names every item that is still missing. You type no build commands.
 
@@ -69,12 +73,12 @@ The build carries code for the card it names, so the CUDA toolkit depends on the
 
 Only `86` (RTX 30) is proven on this rig: a build exists, a model ran, and the numbers were
 recorded. Every other lane builds from the same source; no run was measured here, so no speed
-is known for those cards. The `61` and `70` builds are experimental: they need a CUDA 12.x
-toolkit and `-DSTRATA_EXPERIMENTAL_SM60=ON`.
+is known for those cards. The `60`, `61`, `70` and `72` builds are experimental: they need a
+CUDA 12.x toolkit and `-DSTRATA_EXPERIMENTAL_SM60=ON`.
 
-A card at compute 7.5 or above needs the Visual Studio generator. A card below it needs the Ninja
-generator, the CUDA 12.x compiler pinned by path, and the Visual Studio environment loaded first.
-The lab picks this by itself.
+On Windows, a card at compute 7.5 or above uses the Visual Studio generator. A card below it
+needs the Ninja generator, the CUDA 12.x compiler pinned by path, and the Visual Studio
+environment loaded first. Linux always uses Ninja. The lab picks this by itself.
 
 ### Start it from any terminal
 

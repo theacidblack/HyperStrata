@@ -4,9 +4,10 @@
 
 - 2026-11-30: Every NVIDIA lane the kernels can run is a build target: `80` (A100, A30), `90`
   (H100, H200), `100` (B100, B200), `103` (B300, GB300), `110` (Jetson Thor) and `121` (GB10,
-  DGX Spark), beside `60`, `61`, `70`, `75`, `86`, `89` and `120`. A compile-only build is
+  DGX Spark), beside `60`, `61`, `70`, `72`, `75`, `86`, `89` and `120`. A compile-only build is
   recorded for `75`, `80`, `90`, `100`, `103`, `110` and `121` on CUDA 13.3. The lab's Build page
-  names the cards for each number. `110` and `121` are aarch64 devices: build them on the device.
+  names the cards for each number. `72`, `110` and `121` are aarch64 devices: build them on the
+  device. Orin (`87`) is not advertised.
 - 2026-11-30: The lab reads the PC, stages, stops and engine names in the shape of its OS. Card
   from `nvidia-smi`, CPU and RAM from `/proc`; a stage is a batch on Windows and a `/bin/sh` script
   on Linux; the build and private-Python tasks write that shell's lines; a stop reads `/proc` and

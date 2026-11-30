@@ -270,6 +270,13 @@ function Apply-Input($in, [string]$value) {
         Update-EnginePath $v
         return
     }
+    if ($in.Kind -eq "export-dir") {
+        if ($v.Length -eq 0) { return }
+        $p = ""
+        if ($in.Model) { $p = "$($in.Model.Path)" }
+        Export-LogTo $p $v
+        return
+    }
     if ($in.Kind -eq "folder-add") {
         if ($v.Length -eq 0) { return }
         if (-not (Test-Path -LiteralPath $v -PathType Container)) { Toast "that folder does not exist"; return }

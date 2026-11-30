@@ -239,25 +239,34 @@ function Copy-LogToClipboard($file) {
 }
 
 # Export writes the log where the user picks, never into the lab's own folder.
-function Export-LogFile($file) {
-    if (-not $file) { Toast "nothing is selected"; return }
-    $r = Select-FolderDialog (Split-Path -Parent $file.FullName)
-    if (-not $r -or -not $r.Ok) { Toast "export cancelled"; return }
-    $dir = "$($r.Path)"
+function Export-LogTo([string]$path, [string]$dir) {
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { Toast "that log is gone"; return }
     if (-not $dir -or -not (Test-Path -LiteralPath $dir -PathType Container)) { Toast "no folder chosen"; return }
-    $dest = Join-Path $dir $file.Name
+    $name = Split-Path -Leaf $path
+    $dest = Join-Path $dir $name
     if (Test-Path -LiteralPath $dest) {
-        $base = [IO.Path]::GetFileNameWithoutExtension($file.Name)
-        $ext = [IO.Path]::GetExtension($file.Name)
+        $base = [IO.Path]::GetFileNameWithoutExtension($name)
+        $ext = [IO.Path]::GetExtension($name)
         $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
         $dest = Join-Path $dir ($base + "-" + $stamp + $ext)
     }
     try {
-        Copy-Item -LiteralPath $file.FullName -Destination $dest -Force
+        Copy-Item -LiteralPath $path -Destination $dest -Force
         Toast ("exported to " + $dest)
     } catch {
         Toast ("the export failed: " + (One-Line $_.Exception.Message))
     }
+}
+
+function Export-LogFile($file) {
+    if (-not $file) { Toast "nothing is selected"; return }
+    $r = Select-FolderDialog (Split-Path -Parent $file.FullName)
+    if (-not $r -or -not $r.Ok) {
+        # No desktop dialog: the folder is typed, as on the other path prompts.
+        $script:Edit = @{ Prompt = "folder to export into"; Value = ""; Kind = "export-dir"; Key = ""; Model = @{ Path = "$($file.FullName)" } }
+        return
+    }
+    Export-LogTo "$($file.FullName)" "$($r.Path)"
 }
 
 function Fmt-Peak($v) {

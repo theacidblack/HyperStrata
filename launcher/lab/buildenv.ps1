@@ -946,6 +946,16 @@ function Get-BuildPlan($specs, $b) {
     # empty value, so the clear arrives as this token.
     $extraText = "$($b.Extra)"
     if ($extraText.Trim() -eq "-") { $extraText = "" }
+    # The engine's own kernels have an AVX2 floor unless the build lowers it.
+    # The floor follows this CPU, so an AVX-only or SSE4.2 machine gets a build
+    # that can run; an explicit STRATA_ISA_FLOOR in Extra always wins.
+    if ($extraText -notmatch 'STRATA_ISA_FLOOR') {
+        $isa = Get-LabCpuIsa
+        if ($isa -ne "avx2") {
+            $conf += ("-DSTRATA_ISA_FLOOR=" + $isa)
+            $notes += ("this CPU has no AVX2, so the build uses STRATA_ISA_FLOOR=" + $isa + " (experimental older-CPU floor).")
+        }
+    }
     foreach ($x in @(Split-ArgText $extraText)) { $conf += $x }
 
     $build = @("cmake", "--build", $abs)

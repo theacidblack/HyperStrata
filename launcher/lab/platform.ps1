@@ -63,6 +63,41 @@ function Get-LabPosixCoreMasks {
     return @($masks)
 }
 
+# The CPU's highest instruction set the engine has a build floor for. The
+# default build is AVX2; a CPU without it needs the experimental lower floor or
+# the binary stops on its first vector instruction (#394, #595, #623).
+# Windows: the kernel answers for AVX (39) and AVX2 (40), Windows 8.1 and newer.
+# Linux: /proc/cpuinfo flags. Unknown answers "avx2", the default build.
+$script:LabIsa = $null
+function Get-LabCpuIsa {
+    if ($null -ne $script:LabIsa) { return "$script:LabIsa" }
+    $script:LabIsa = "avx2"
+    if (Test-LabWindows) {
+        try {
+            if (-not ("LabFeature.F" -as [type])) {
+                Add-Type -Namespace LabFeature -Name F -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern bool IsProcessorFeaturePresent(uint feature);
+'@ -ErrorAction Stop
+            }
+            if ([LabFeature.F]::IsProcessorFeaturePresent(40)) { $script:LabIsa = "avx2" }
+            elseif ([LabFeature.F]::IsProcessorFeaturePresent(39)) { $script:LabIsa = "avx" }
+            else { $script:LabIsa = "none" }
+        } catch { }
+        return "$script:LabIsa"
+    }
+    try {
+        foreach ($line in @(Get-Content -LiteralPath "/proc/cpuinfo" -ErrorAction Stop)) {
+            if ($line -notmatch '^flags\s*:\s*(.+)$') { continue }
+            $flags = " " + $Matches[1].Trim() + " "
+            if ($flags -match ' avx2 ') { $script:LabIsa = "avx2" }
+            elseif ($flags -match ' avx ') { $script:LabIsa = "avx" }
+            else { $script:LabIsa = "none" }
+            break
+        }
+    } catch { }
+    return "$script:LabIsa"
+}
+
 # A folder for the lab's own small files. Windows sets TEMP; a Linux shell may
 # set TMPDIR and nothing else, and .NET answers for both.
 function Get-LabTemp {

@@ -189,7 +189,7 @@ Three words carry the status. PROVEN means a build and a run exist here: sm_86 o
 SUPPORTED-BY-CONFIG means the build gate, the toolkit support and a real code path exist, but no
 run was made here. EXPERIMENTAL means the lane builds only with the opt-in flag: 60, 61, 70 and 72 (Jetson Xavier, aarch64).
 A value below 75 is refused unless `STRATA_EXPERIMENTAL_SM60=ON`; a value below 60 is always
-refused. A compile-only build is recorded for 75, 80, 90, 100, 103, 110 and 121 on CUDA 13.3.
+refused. A compile-only build is recorded for 60, 61 and 70 on CUDA 12.4, and for 75, 80, 90, 100, 103, 110 and 121 on CUDA 13.3.
 
 A build with no architecture value targets sm_120 only. A user on a 20, 30 or 40 series card must
 name the card's value, or the engine stops at start with "this engine has no code for <GPU>".

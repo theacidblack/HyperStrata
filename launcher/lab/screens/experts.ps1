@@ -658,7 +658,7 @@ function Screen-Experts($lay) {
         $best = -1
         $bestAt = [datetime]::MinValue
         for ($i = 0; $i -lt $fams.Count; $i++) {
-            $pf = Join-Path $Packs ($fams[$i] + "\expert-profile.txt")
+            $pf = Join-Path $Packs ($fams[$i] + "/expert-profile.txt")
             # The live feed counts as newer than the profile: a model that is running now is the one to open on.
             foreach ($cand in @($pf, "$pf.live")) {
                 try {
@@ -690,7 +690,7 @@ function Screen-Experts($lay) {
         }
     }
     $fam = $fams[$script:ExpFam]
-    $file = Join-Path $Packs ($fam + "\expert-profile.txt")
+    $file = Join-Path $Packs ($fam + "/expert-profile.txt")
     # The live cache while the model runs; the profile it wrote on unload when it does not.  A live file older than
     # the profile is the previous run's, and the profile has the newer numbers.
     $d = $null
@@ -750,7 +750,7 @@ function Handle-ExpertsKey($k) {
     $d = $null
     if ($fams.Count -gt 0) {
         $fam = $fams[[Math]::Min($script:ExpFam, $fams.Count - 1)]
-        $d = Get-HeatProfile (Join-Path $Packs ($fam + "\expert-profile.txt"))
+        $d = Get-HeatProfile (Join-Path $Packs ($fam + "/expert-profile.txt"))
     }
     $maxL = 0; $maxE = 0
     if ($d -and $d.HasData) { $maxL = $d.Layers; $maxE = $d.Experts }

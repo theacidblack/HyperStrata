@@ -656,7 +656,7 @@ $script:TraceT0 = [datetime]::Now
 function Get-LaunchTraceFile {
     # Fixed from this file's own path: dev\launcher\lab\tasks.ps1 -> dev\hyper-lab\logs.  Not $Logs, which is not in
     # scope here and made the first version of this trace write nothing at all.
-    $dir = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'hyper-lab\logs'
+    $dir = Join-Path (Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'hyper-lab') 'logs'
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     return (Join-Path $dir 'lab-launch-trace.log')
 }

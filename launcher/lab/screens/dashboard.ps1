@@ -190,7 +190,7 @@ function Get-ProfileLines($m, [int]$room) {
         return @($out)
     }
     $pi = Get-ExpertProfileInfo $m
-    $rel = "packs\" + (Get-PackKey $m) + "\expert-profile.txt"
+    $rel = Join-Path (Join-Path "packs" (Get-PackKey $m)) "expert-profile.txt"
     $w = [Math]::Max(12, $room - $script:Gutter - 2)
     [void]$out.Add((Pad (C $script:Text (Trunc-Path $rel $w))))
     if (-not $pi.Exists) {

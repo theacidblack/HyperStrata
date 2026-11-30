@@ -13,10 +13,12 @@ function Test-LabWindows { return [bool]$script:LabOnWindows }
 # the .exe and the Visual Studio Release folder; Linux has neither.
 if (Test-LabWindows) {
     $script:ExeName = "hyper.exe"
+    $script:ExeSuffix = ".exe"
     $script:EngineRel = "build\hyper.exe"
     $script:LegacyEngineRel = "build-hyper\Release\hyper.exe"
 } else {
     $script:ExeName = "hyper"
+    $script:ExeSuffix = ""
     $script:EngineRel = "build/hyper"
     $script:LegacyEngineRel = "build-hyper/hyper"
 }
@@ -61,8 +63,64 @@ function Get-LabPosixCoreMasks {
     return @($masks)
 }
 
-# Kill a process and its children. Windows uses taskkill; POSIX signals the
-# process group first, then the single process.
+# A folder for the lab's own small files. Windows sets TEMP; a Linux shell may
+# set TMPDIR and nothing else, and .NET answers for both.
+function Get-LabTemp {
+    try { return ([IO.Path]::GetTempPath()).TrimEnd('/', '\') } catch { return "." }
+}
+
+# Direct children of a process, the shape both OSes need. Windows asks WMI;
+# Linux reads the parent field of /proc/<pid>/stat.
+function Get-LabChildProcessIds([int]$ParentId) {
+    $out = @()
+    if ($ParentId -le 0) { return $out }
+    if (Test-LabWindows) {
+        try {
+            $out = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId=" + $ParentId) -ErrorAction SilentlyContinue |
+                ForEach-Object { [int]$_.ProcessId })
+        } catch { }
+        return @($out)
+    }
+    foreach ($d in @(Get-ChildItem -LiteralPath "/proc" -Directory -ErrorAction SilentlyContinue)) {
+        $id = 0
+        if (-not [int]::TryParse($d.Name, [ref]$id)) { continue }
+        try { $txt = [IO.File]::ReadAllText((Join-Path $d.FullName "stat")) } catch { continue }
+        # The command name may hold spaces and parentheses: the fields after the
+        # last ')' are "state ppid ..." in both cases.
+        $i = $txt.LastIndexOf(")")
+        if ($i -lt 0) { continue }
+        $f = $txt.Substring($i + 1).Trim().Split(" ")
+        if ($f.Count -lt 2) { continue }
+        $pp = 0
+        if ([int]::TryParse($f[1], [ref]$pp) -and $pp -eq $ParentId) { $out += $id }
+    }
+    return @($out)
+}
+
+# A process and every descendant, children first so a signal reaches the leaves
+# before their parent. The stop paths use it on Linux, where there is no
+# taskkill and a child may not share the lab's process group.
+function Get-LabProcessTreeIds([int]$ProcessId) {
+    $out = New-Object System.Collections.ArrayList
+    if ($ProcessId -le 0) { return @() }
+    $queue = New-Object System.Collections.Queue
+    $queue.Enqueue($ProcessId)
+    $seen = @{}; $seen[$ProcessId] = $true
+    while ($queue.Count -gt 0) {
+        $cur = [int]$queue.Dequeue()
+        foreach ($k in @(Get-LabChildProcessIds $cur)) {
+            if ($seen.ContainsKey($k)) { continue }
+            $seen[$k] = $true
+            [void]$out.Add($k)
+            $queue.Enqueue($k)
+        }
+    }
+    [void]$out.Add($ProcessId)
+    return @($out)
+}
+
+# Kill a process and its children. Windows uses taskkill; POSIX walks the tree,
+# sends TERM, then KILL to what is left.
 function Stop-LabProcessTree([int]$ProcessId) {
     if ($ProcessId -le 0) { return }
     if (Test-LabWindows) {
@@ -72,9 +130,10 @@ function Stop-LabProcessTree([int]$ProcessId) {
         } catch { }
         return
     }
-    try { & /bin/kill -TERM ("-" + $ProcessId) 2>$null } catch { }
-    Start-Sleep -Milliseconds 300
-    try { & /bin/kill -KILL ("-" + $ProcessId) 2>$null } catch { }
+    $ids = @(Get-LabProcessTreeIds $ProcessId)
+    foreach ($i in $ids) { try { & /bin/kill -TERM $i 2>$null } catch { } }
+    Start-Sleep -Milliseconds 500
+    foreach ($i in $ids) { try { & /bin/kill -KILL $i 2>$null } catch { } }
 }
 
 # The terminal's own limits. A Windows console reports a maximum; a Unix
@@ -84,6 +143,33 @@ function Get-LabTermMax {
     try {
         return @{ W = [int][Console]::LargestWindowWidth; H = [int][Console]::LargestWindowHeight }
     } catch { return @{ W = 0; H = 0 } }
+}
+
+# Shell quoting for a /bin/sh command line. A bare token needs nothing; anything
+# else is single-quoted, and a quote inside becomes the four-character escape.
+function Format-LabShellArg([string]$Value) {
+    $v = "$Value"
+    if ($v -eq "") { return "''" }
+    if ($v -match '^[A-Za-z0-9_@%+=:,./-]+$') { return $v }
+    return ("'" + ($v -replace "'", "'\''") + "'")
+}
+
+# Open a folder or a link in the desktop's own program. Windows uses the shell
+# association; Linux asks xdg-open, which every desktop provides.
+function Open-LabFolder([string]$Path) {
+    if (-not $Path) { return }
+    try {
+        if (Test-LabWindows) { Start-Process explorer.exe -ArgumentList $Path | Out-Null }
+        else { Start-Process xdg-open -ArgumentList $Path | Out-Null }
+    } catch { }
+}
+
+function Open-LabUrl([string]$Url) {
+    if (-not $Url) { return }
+    try {
+        if (Test-LabWindows) { Start-Process $Url | Out-Null }
+        else { Start-Process xdg-open -ArgumentList $Url | Out-Null }
+    } catch { }
 }
 
 # A window title. Linux terminals take it through the same host property when

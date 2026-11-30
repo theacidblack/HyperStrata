@@ -13,7 +13,10 @@ function Get-Specs {
             if ($gpu) { $gpu = $gpu.Trim(); $vendor = "nvidia" }
         }
     }
-    if (-not $gpu) {
+    if (-not $gpu -and (Test-LabWindows)) {
+        # Windows only: WMI names the adapter even when the driver is missing.
+        # Linux has no equivalent that is worth a dependency; nvidia-smi above
+        # answers for every card this engine can use.
         $allVc = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
         $vc = $allVc | Where-Object { $_.Name -notmatch 'Basic|Remote|Microsoft' } | Select-Object -First 1
         if ($vc) {
@@ -45,8 +48,6 @@ function Get-Specs {
         elseif ($gpu -match "V100|Titan\s*V") { $cc = "7.0" }
         elseif ($gpu -match "GTX\s*10[0-9]{2}|P100|P40|Titan\s*X|Quadro\s*P") { $cc = "6.1" }
     }
-    $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
-    $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 0)
     $arch = ""
     switch ($cc) {
         "6.0" { $arch = "60" } "6.1" { $arch = "61" } "7.0" { $arch = "70" } "7.2" { $arch = "72" }
@@ -54,12 +55,43 @@ function Get-Specs {
         "8.8" { $arch = "88" } "8.9" { $arch = "89" } "9.0" { $arch = "90" } "10.0" { $arch = "100" }
         "10.3" { $arch = "103" } "11.0" { $arch = "110" } "12.0" { $arch = "120" } "12.1" { $arch = "121" }
     }
-    $recThreads = [math]::Max(1, [math]::Floor($cpu.NumberOfCores * 0.75))
+    $cpuName = ""; $cores = 0; $threads = 0; $ram = 0
+    if (Test-LabWindows) {
+        $cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cpu) {
+            $cpuName = "$($cpu.Name)".Trim()
+            $cores = [int]$cpu.NumberOfCores
+            $threads = [int]$cpu.NumberOfLogicalProcessors
+        }
+        $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+        if ($cs) { $ram = [math]::Round($cs.TotalPhysicalMemory / 1GB, 0) }
+    } else {
+        # Linux: the kernel's own files. A socket reports "cpu cores" once, so
+        # sum those per physical id; without them fall back to the thread count.
+        $byPkg = @{}; $pkg = $null
+        try {
+            foreach ($line in @(Get-Content -LiteralPath "/proc/cpuinfo" -ErrorAction Stop)) {
+                if ($line -match '^processor\s*:') { $threads++ }
+                elseif ($line -match '^model name\s*:\s*(.+)$') { if (-not $cpuName) { $cpuName = $Matches[1].Trim() } }
+                elseif ($line -match '^physical id\s*:\s*(\d+)') { $pkg = $Matches[1] }
+                elseif ($line -match '^cpu cores\s*:\s*(\d+)') { if ($null -ne $pkg) { $byPkg[$pkg] = [int]$Matches[1] } }
+            }
+        } catch { }
+        foreach ($v in $byPkg.Values) { $cores += $v }
+        if ($cores -le 0) { $cores = $threads }
+        if ($threads -le 0) { $threads = $cores }
+        try {
+            foreach ($line in @(Get-Content -LiteralPath "/proc/meminfo" -ErrorAction Stop)) {
+                if ($line -match '^MemTotal:\s*(\d+)\s*kB') { $ram = [math]::Round([double]$Matches[1] / 1048576, 0); break }
+            }
+        } catch { }
+    }
+    $recThreads = [math]::Max(1, [math]::Floor($cores * 0.75))
     $archReal = $arch
     if ($arch) { $archReal = "$arch-real" }
     return [ordered]@{
         GPU = $gpu; CC = $cc; Arch = $arch; ArchReal = $archReal; Vendor = $vendor
-        CPU = $cpu.Name.Trim(); Cores = $cpu.NumberOfCores; Threads = $cpu.NumberOfLogicalProcessors
+        CPU = $cpuName; Cores = $cores; Threads = $threads
         RAM = $ram; RecThreads = $recThreads; NoDriver = $noDriver
     }
 }
@@ -656,7 +688,7 @@ function Get-VsCudaTargets {
     $seen = @{}
     foreach ($vs in @(& $vswhere -latest -products * -requires $req -property installationPath 2>$null)) {
         if (-not $vs) { continue }
-        $vc = Join-Path $vs "MSBuild\Microsoft\VC"
+        $vc = Join-Path $vs "MSBuild/Microsoft/VC"
         if (-not (Test-Path $vc)) { continue }
         foreach ($v in @(Get-ChildItem $vc -Directory -ErrorAction SilentlyContinue)) {
             foreach ($f in @(Get-ChildItem (Join-Path $v.FullName "BuildCustomizations") -Filter "CUDA *.targets" -File -ErrorAction SilentlyContinue)) {
@@ -679,7 +711,7 @@ function Find-Vcvars64 {
         $req = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
         $vs = & $vswhere -latest -products * -requires $req -property installationPath 2>$null
         if ($vs) {
-            $c = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+            $c = Join-Path $vs "VC/Auxiliary/Build/vcvars64.bat"
             if (Test-Path -LiteralPath $c) { $script:Vcvars64 = $c }
         }
     }
@@ -699,7 +731,7 @@ function Find-Ninja {
     $vt = Get-VenvTool "ninja"
     if ($vt) { $script:NinjaExe = $vt; return "$($script:NinjaExe)" }
     $cands = @()
-    if ($env:ChocolateyInstall) { $cands += (Join-Path $env:ChocolateyInstall "bin\ninja.exe") }
+    if ($env:ChocolateyInstall) { $cands += (Join-Path $env:ChocolateyInstall "bin/ninja.exe") }
     $cands += "C:\ProgramData\chocolatey\bin\ninja.exe"
     foreach ($x in $cands) {
         if (Test-Path -LiteralPath $x) { $script:NinjaExe = $x; break }
@@ -743,7 +775,7 @@ function Get-BuildPlan($specs, $b) {
     }
     if ($installMode -eq "for-card") {
         foreach ($a in $archList) {
-            $sideFiles += @{ Arch = "$a"; Path = (Join-Path (Join-Path $Root "build") ("hyper-sm" + $a + ".exe")) }
+            $sideFiles += @{ Arch = "$a"; Path = (Join-Path (Join-Path $Root "build") ("hyper-sm" + $a + $script:ExeSuffix)) }
         }
         if ($sideFiles.Count -gt 0) { $installPath = "$($sideFiles[0].Path)" }
         $names = ""
@@ -842,16 +874,20 @@ function Get-BuildPlan($specs, $b) {
 
     $vcvars = ""
     $ninjaExe = ""
+    if (-not (Test-LabWindows)) { $gen = "ninja" }
     if ($gen -eq "ninja") {
         $ninjaExe = Find-Ninja
         if (-not $ninjaExe) {
-            $blockers += "Ninja is missing; install it (choco install ninja) or press G for the Visual Studio generator"
+            $how = if (Test-LabWindows) { "choco install ninja" } else { "your package manager, for example sudo apt install ninja-build" }
+            $blockers += ("Ninja is missing; install it (" + $how + ") or press G for the Visual Studio generator")
         }
-        $vcvars = Find-Vcvars64
-        if (-not $vcvars) {
-            $blockers += "vcvars64.bat is missing; install Visual Studio 2022 Build Tools with the C++ workload"
+        if (Test-LabWindows) {
+            $vcvars = Find-Vcvars64
+            if (-not $vcvars) {
+                $blockers += "vcvars64.bat is missing; install Visual Studio 2022 Build Tools with the C++ workload"
+            }
+            $notes += "Ninja needs the Visual Studio environment, so the task calls vcvars64.bat first."
         }
-        $notes += "Ninja needs the Visual Studio environment, so the task calls vcvars64.bat first."
     }
 
     # The folder follows the lane unless the user named one. A CMake folder keeps
@@ -902,8 +938,8 @@ function Get-BuildPlan($specs, $b) {
     }
     # A source tree kept beside the lab means a clean build never downloads the
     # pinned llama.cpp again.
-    $srcCache = Join-Path $LabHome "src\llama.cpp"
-    if (Test-Path (Join-Path $srcCache "ggml\CMakeLists.txt")) {
+    $srcCache = Join-Path $LabHome "src/llama.cpp"
+    if (Test-Path (Join-Path $srcCache "ggml/CMakeLists.txt")) {
         $conf += "-DFETCHCONTENT_SOURCE_DIR_STRATA_LLAMACPP=$srcCache"
     }
     # A single "-" clears the free-text field: the shared input handler refuses an
@@ -933,7 +969,7 @@ function Get-BuildPlan($specs, $b) {
         Cc = "$($specs.CC)"; NeedsSm60 = $needsSm60; Sm60 = $(if ($sm60On) { "on" } else { "off" })
         Toolkit = $pick; Generator = $gen; Configure = @($conf); Build = @($build)
         Exe = $exe; ExeAlt = $alt; Dir = $abs; DirName = $dirName; DirAuto = $dirAuto; LaneDir = $laneDir
-        NeedsVcvars = ($gen -eq "ninja"); Vcvars = $vcvars; Ninja = $ninjaExe
+        NeedsVcvars = ($gen -eq "ninja" -and (Test-LabWindows)); Vcvars = $vcvars; Ninja = $ninjaExe
         Notes = @($notes); Blockers = @($blockers)
     }
 }

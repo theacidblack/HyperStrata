@@ -5,7 +5,7 @@ A launcher starts the server and the engine with your settings. One launcher is 
 - a **JSON config** with the engine flags and the sampling settings;
 - a **batch file** (Windows) or shell script (Linux) that starts the server.
 
-The lab writes both for you on Windows. On Linux, `hyper_lab.sh` starts a config you write by hand:
+The lab writes both for you on Windows and on Linux. A config written by hand:
 it is the same entry, with the same name and a `.sh` ending. Use this page when you write a
 launcher by hand or on Linux.
 
@@ -57,7 +57,8 @@ writes it at the stop, so the file becomes better with use.
 
 ## 3. Write the config
 
-Save this as `settings\qwen36-q4.json`. Change every path to your own.
+Save this as `settings\qwen36-q4.json`. Change every path to your own. On Linux the same file
+works: use forward slashes, and write the engine as `build/hyper` with no `.exe`.
 
 ```json
 {

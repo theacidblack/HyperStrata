@@ -2,9 +2,23 @@
 
 ## Unreleased
 
-- 2026-11-30: Linux gets an entry point. `hyper_lab.sh` builds the engine and the server on the
-  first run, then starts the only run config in `settings/` or `run/`, or the one you name. It is
-  the Linux counterpart of `hyper_lab.bat`; the tabbed lab screen stays Windows only.
+- 2026-11-30: Every NVIDIA lane the kernels can run is a build target: `80` (A100, A30), `90`
+  (H100, H200), `100` (B100, B200), `103` (B300, GB300), `110` (Jetson Thor) and `121` (GB10,
+  DGX Spark), beside `60`, `61`, `70`, `75`, `86`, `89` and `120`. A compile-only build is
+  recorded for `75`, `80`, `90`, `100`, `103`, `110` and `121` on CUDA 13.3. The lab's Build page
+  names the cards for each number. `110` and `121` are aarch64 devices: build them on the device.
+- 2026-11-30: The lab reads the PC, stages, stops and engine names in the shape of its OS. Card
+  from `nvidia-smi`, CPU and RAM from `/proc`; a stage is a batch on Windows and a `/bin/sh` script
+  on Linux; the build and private-Python tasks write that shell's lines; a stop reads `/proc` and
+  walks the tree, with `ss` or `lsof` naming the port owner. The one TUI is unchanged.
+- 2026-11-30: The lab builds the Pascal and Volta lanes on both OSes. For `60`, `61` and `70` it
+  picks a CUDA 12.x toolkit from that toolkit's own `nvcc`, passes
+  `-DSTRATA_EXPERIMENTAL_SM60=ON`, and stops with the reason when only CUDA 13 is installed. On
+  Linux it reads the toolkits under `/usr/local/cuda*`.
+
+- 2026-11-30: Linux gets the same lab. `hyper_lab.sh` starts the one TUI through PowerShell 7, so
+  both OSes see the same screens, keys and build path. PowerShell 7 is the one extra requirement
+  on Linux.
 
 - 2026-11-29: The q4_0 attention path reads its halfs correctly again. `q4_h2()` used the wrong
   byte-perm selectors, so every q4 attention score came from scrambled nibbles and Qwen3.6

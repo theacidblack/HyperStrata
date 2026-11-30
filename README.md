@@ -53,16 +53,23 @@ The build carries code for the card it names, so the CUDA toolkit depends on the
 
 | card | arch value | CUDA toolkit |
 | --- | --- | --- |
-| GTX 10 series (Pascal) | `61` | 12.x only. CUDA 13 has no code for this card. |
-| GTX 16 or RTX 20 series (Turing) | `75` | 12.x or 13.x |
-| RTX 30 series (Ampere) | `86` | 12.x or 13.x |
-| RTX 40 series (Ada) | `89` | 12.x or 13.x; 12.4 lists compute_89 |
-| RTX 50 series (Blackwell) | `120` | 13.0 or newer |
+| GTX 10 series (Pascal), P100 | `61`, `60` | 12.x only. CUDA 13 has no code for this card. |
+| V100 (Volta) | `70` | 12.x only; experimental |
+| GTX 16 or RTX 20 series (Turing), T4 | `75` | 12.x or 13.x |
+| A100, A30 | `80` | 12.x or 13.x |
+| RTX 30 series (Ampere), A10, A40 | `86` | 12.x or 13.x |
+| RTX 40 series (Ada), L4, L40 | `89` | 12.x or 13.x; 12.4 lists compute_89 |
+| H100, H200 | `90` | 12.x or 13.x |
+| B100, B200, GB200 | `100` | 13.x |
+| B300, GB300 | `103` | 13.x |
+| RTX 50 series (Blackwell), RTX PRO Blackwell | `120` | 13.0 or newer |
+| Jetson Thor | `110` | 13.x, and the build runs on that device |
+| GB10 (DGX Spark) | `121` | 13.x, and the build runs on that device |
 
 Only `86` (RTX 30) is proven on this rig: a build exists, a model ran, and the numbers were
-recorded. RTX 20, 40 and 50 build from the same source, but no run was measured here, so no speed
-is known for them. A GTX 10 build is experimental and unmeasured: it needs a CUDA 12.x toolkit and
-`-DSTRATA_EXPERIMENTAL_SM60=ON`, with the value written as `61`.
+recorded. Every other lane builds from the same source; no run was measured here, so no speed
+is known for those cards. The `61` and `70` builds are experimental: they need a CUDA 12.x
+toolkit and `-DSTRATA_EXPERIMENTAL_SM60=ON`.
 
 A card at compute 7.5 or above needs the Visual Studio generator. A card below it needs the Ninja
 generator, the CUDA 12.x compiler pinned by path, and the Visual Studio environment loaded first.
@@ -88,24 +95,16 @@ powershell -ExecutionPolicy Bypass -File tools\install-hyperlab.ps1
 
 ### Linux: `hyper_lab.sh`
 
-Linux uses the same entry with a `.sh` ending. It is not the tabbed screen; that screen is Windows
-only. Open a terminal in this folder and run:
+Linux starts the same lab. `hyper_lab.sh` runs `launcher/hyper_lab.ps1` through PowerShell 7, so
+the screens, the keys and the build path are the ones `hyper_lab.bat` opens. PowerShell 7 is the
+one extra item on Linux:
 
 ```sh
 ./hyper_lab.sh
 ```
 
-The first run builds the engine, makes `.venv`, and installs the server packages. Later runs start
-the server. It starts the only run config in `settings/` or `run/`, or asks which one when there are
-more. Name one to start it directly:
-
-```sh
-./hyper_lab.sh settings/inkling-q4.json
-```
-
-A run config is the JSON in [docs/LAUNCHERS.md](docs/LAUNCHERS.md). Set `exe` to this folder's
-`build/hyper` and `tokenizer` to a pack from `tools/strata_tokenizer.py`. With no config, the script
-names that step and stops. The chat page opens at `http://127.0.0.1:8080`.
+The lab reads the card, builds the engine, makes `.venv`, scans a model folder and starts a
+model. The chat page opens at `http://127.0.0.1:8080`.
 
 ## Build the engine
 

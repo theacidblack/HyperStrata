@@ -40,7 +40,7 @@ COPY . .
 # docker build has no GPU, so `native` cannot be resolved here: the architectures are
 # named explicitly and the runtime picks the matching cubin. CMake refuses anything
 # below 75. The first configure downloads the pinned llama.cpp tarball (no git needed).
-ARG CUDA_ARCHITECTURES=75;80;86;89;120
+ARG CUDA_ARCHITECTURES=75;80;86;89;90;100;103;120
 
 RUN cmake -S . -B build-hyper \
         -DCMAKE_BUILD_TYPE=Release \

@@ -23,15 +23,22 @@ click-by-click install on Windows, use [INSTALL.md](INSTALL.md).
 ## 2. Pick the CUDA architecture
 
 The build makes code for the cards you name. A build for one card does not run on another card.
-The engine supports these five lanes:
+The engine supports these lanes:
 
 | card | compute capability | value | toolkit |
 | --- | --- | --- | --- |
-| GTX 10 series (Pascal) | 6.1 | `61` | CUDA 12.x only; 12.4 is proven |
-| GTX 16 and RTX 20 series (Turing) | 7.5 | `75` | CUDA 12.x or 13.x |
-| RTX 30 series (Ampere) | 8.6 | `86` | CUDA 12.x or 13.x |
-| RTX 40 series (Ada) | 8.9 | `89` | CUDA 12.x or 13.x; 12.4 lists compute_89 |
-| RTX 50 series (Blackwell) | 12.0 | `120` | CUDA 13.0 or newer; 12.8 crashed on long prompts |
+| GTX 10 series (Pascal), P100 | 6.0, 6.1 | `60`, `61` | CUDA 12.x only; 12.4 is proven |
+| V100 (Volta) | 7.0 | `70` | CUDA 12.x only |
+| GTX 16 and RTX 20 series (Turing), T4 | 7.5 | `75` | CUDA 12.x or 13.x |
+| A100, A30 | 8.0 | `80` | CUDA 12.x or 13.x |
+| RTX 30 series (Ampere), A10, A40 | 8.6 | `86` | CUDA 12.x or 13.x |
+| RTX 40 series (Ada), L4, L40 | 8.9 | `89` | CUDA 12.x or 13.x; 12.4 lists compute_89 |
+| H100, H200, H800 | 9.0 | `90` | CUDA 12.x or 13.x |
+| B100, B200, GB200 | 10.0 | `100` | CUDA 13.x |
+| B300, GB300 | 10.3 | `103` | CUDA 13.x |
+| RTX 50 series (Blackwell), RTX PRO Blackwell | 12.0 | `120` | CUDA 13.0 or newer; 12.8 crashed on long prompts |
+| Jetson Thor | 11.0 | `110` | CUDA 13.x; build on the device (aarch64) |
+| GB10 (DGX Spark) | 12.1 | `121` | CUDA 13.x; build on the device (aarch64) |
 
 - The default is `120`. Set the value for your card, or the program runs on RTX 50 only.
 - A value with `-real` builds only the card's own code and no forward-compatible PTX. The lab
@@ -40,11 +47,13 @@ The engine supports these five lanes:
 - A list builds for several cards, as `86;89`.
 - RTX 50 code needs CUDA 13.0 or newer. An older toolkit builds code that can fail on long
   prompts.
-- CUDA 13 removed `sm_60`, `sm_61` and `sm_70`. A GTX 10 build needs a CUDA 12.x toolkit.
+- CUDA 13 removed `sm_60`, `sm_61` and `sm_70`. A GTX 10 or V100 build needs a CUDA 12.x toolkit.
 - A value below `75` is refused unless `STRATA_EXPERIMENTAL_SM60=ON` is set. A value below `60`
-  is always refused. `61` with the flag is the only lane below the floor.
-- The status per lane: PROVEN on `86` only; SUPPORTED-BY-CONFIG on `75`, `89` and `120`;
-  EXPERIMENTAL on `61`.
+  is always refused. `60`, `61` and `70` with the flag are the lanes below the floor.
+- The status per lane: PROVEN on `86` only; SUPPORTED-BY-CONFIG on all the others; EXPERIMENTAL
+  on `60`, `61` and `70`.
+- `110` and `121` are ARM systems on a chip with one memory pool. Build them on the device, not
+  on an x86 PC.
 - 8 GB of VRAM and 32 GB of RAM are the target; 16 GB runs more slowly. This is not a requirement
   of the build.
 
@@ -53,8 +62,9 @@ The engine supports these five lanes:
 The build runs on any PC with the right toolkit. It does not need the card it is for. The output
 `hyper.exe` holds code only for the value you name. Put that file on the card's PC.
 
-The build and the architecture check are proven for `86`. A `61` build compiles on CUDA 12.x; no
-run has been made on 61, 75, 89 or 120 hardware here, so no speed number is known for those cards.
+The build and the architecture check are proven for `86`. A compile-only build is recorded here
+for `75`, `80`, `90`, `100`, `103`, `110` and `121` on CUDA 13.3, and for `61` on CUDA 12.x. No run has
+been made on hardware other than 86, so no speed number is known for those cards.
 
 For a GTX 10 (Pascal) card:
 
@@ -91,8 +101,9 @@ For a GTX 10 (Pascal) card:
 
 ## 5. Build on Linux
 
-`hyper_lab.sh` is the Linux entry. It builds the engine, makes `.venv`, and then starts a model.
-The tabbed lab screen is Windows only. To build by hand:
+`hyper_lab.sh` is the Linux entry, and it opens the same lab: it runs
+`launcher/hyper_lab.ps1` through PowerShell 7, so the build comes from the lab on both OSes.
+To build by hand:
 
 1. Configure the build. Change `86` to your value from step 2:
    ```sh

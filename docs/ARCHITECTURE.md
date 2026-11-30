@@ -26,7 +26,8 @@ interface.
 
 Three programs, one entry point.
 
-- The lab. `hyper_lab.bat` starts `launcher/hyper_lab.ps1`, which loads `launcher/lab/*.ps1`.
+- The lab. `hyper_lab.bat` on Windows and `hyper_lab.sh` on Linux both start
+  `launcher/hyper_lab.ps1`, which loads `launcher/lab/*.ps1`. One set of screens, one build path.
   It is a PowerShell terminal UI: it reads the card, builds the engine, scans models, writes run
   configs, starts the server and shows speed and heat.
 - The server. `serve/server.py` is one Python process. It lets a client speak the OpenAI API or

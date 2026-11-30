@@ -40,15 +40,15 @@ jobs:
           cmake --version
           nproc
 
-      # 86 is the proven lane and needs no GPU to name. Change it here, or pass `native`
-      # on a machine that has the card, to build for another architecture.
+      # Four lanes in one image: Ampere, Hopper and both Blackwell families. A push that breaks
+      # any of them fails here. Change the list, or pass `native` on a machine with the card.
       - name: configure
         run: >
           cmake -S . -B build-hyper
           -DCMAKE_BUILD_TYPE=Release
           -DSTRATA_ENABLE_CUDA=ON
           -DGGML_NATIVE=ON
-          -DCMAKE_CUDA_ARCHITECTURES=86
+          -DCMAKE_CUDA_ARCHITECTURES="86;90;100;120"
 
       - name: build hyper
         run: cmake --build build-hyper --target hyper --parallel "$(nproc)"

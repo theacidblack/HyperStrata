@@ -72,10 +72,14 @@ The version depends on the card. Pick one row.
 
 | your card | CUDA Toolkit to install |
 | --- | --- |
-| GTX 10 series | 12.4 only. CUDA 13 has no code for this card. |
-| GTX 16 or RTX 20 | 12.4 or 13.x |
-| RTX 30 | 12.4 or 13.x |
-| RTX 40 | 12.4 or 13.x |
+| GTX 10 series, P100 | 12.4 only. CUDA 13 has no code for this card. |
+| V100 | 12.4 only. |
+| GTX 16 or RTX 20, T4 | 12.4 or 13.x |
+| A100, A30 | 12.4 or 13.x |
+| RTX 30, A10, A40 | 12.4 or 13.x |
+| RTX 40, L4, L40 | 12.4 or 13.x |
+| H100, H200 | 12.4 or 13.x |
+| B100, B200, GB200, B300, GB300 | 13.x |
 | RTX 50 | 13.0 or newer |
 
 1. Open [developer.nvidia.com/cuda-downloads](https://developer.nvidia.com/cuda-downloads).

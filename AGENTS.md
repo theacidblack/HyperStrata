@@ -14,7 +14,8 @@ HyperStrata is one CUDA engine, `hyper`, for three model families on one PC:
 | Inkling 2 | Inkling-2-Mini |
 
 The engine serves GGUF files. A Python server in `serve/` starts it and exposes the OpenAI and
-Anthropic APIs on `127.0.0.1:8080`. The lab, `hyper_lab.bat`, is the normal entry point.
+Anthropic APIs on `127.0.0.1:8080`. The lab is the normal entry point: `hyper_lab.bat` on Windows, `hyper_lab.sh` on Linux. It runs
+the engine and the server in one window.
 
 The target is an NVIDIA card with 8 GB VRAM and 32 GB of RAM. A larger card works too.
 
@@ -105,27 +106,34 @@ Use the value from `nvidia-smi`, not the card's marketing name, when it is prese
 
 | compute capability | value |
 | --- | --- |
+| 6.0 | `60` |
 | 6.1 | `61` |
+| 7.0 | `70` |
 | 7.5 | `75` |
 | 8.0 | `80` |
 | 8.6 | `86` |
 | 8.9 | `89` |
 | 9.0 | `90` |
+| 10.0 | `100` |
+| 10.3 | `103` |
+| 11.0 | `110` |
 | 12.0 | `120` |
+| 12.1 | `121` |
 
-If the driver does not report it, map the series: GTX 10 -> 61, GTX 16 or RTX 20 -> 75,
-RTX 30 -> 86, RTX 40 -> 89, RTX 50 -> 120.
+If the driver does not report it, map the card's name: P100 -> 60; GTX 10 -> 61; V100 -> 70;
+GTX 16, RTX 20, T4 -> 75; A100, A30 -> 80; RTX 30, A10, A40 -> 86; RTX 40, L4, L40 -> 89;
+H100, H200 -> 90; B100, B200, GB200 -> 100; B300, GB300 -> 103; Jetson Thor -> 110;
+RTX 50, RTX PRO Blackwell -> 120; GB10, DGX Spark -> 121.
 
-The engine supports the five consumer lanes: 6.1, 7.5, 8.6, 8.9 and 12.0. The `80` and `90`
-values configure too. The build and the architecture check are proven here for `61` and `86`.
-No run on 75, 89 or 120 hardware has happened on this rig, so no speed number exists for those
-cards. Do not claim one.
+The engine builds for every value in the table. The build and the architecture check are proven
+here for `61` and `86`. No run on other hardware has happened on this rig, so no speed number
+exists for those cards. Do not claim one.
 
-CUDA 13 removed `sm_60`, `sm_61` and `sm_70`. A 6.1 (Pascal) build needs a CUDA 12.x toolkit
-(12.4 is proven), the flag `-DSTRATA_EXPERIMENTAL_SM60=ON`, and the value `61` with no `-real`.
-A 7.5 or 8.6 build takes CUDA 12.x or 13.x. An 8.9 build takes CUDA 12.x or 13.x; 12.4 lists
-compute_89. A 12.0 build needs
-CUDA 13.0 or newer; 12.8 crashed on long prompts.
+CUDA 13 removed `sm_60`, `sm_61` and `sm_70`. A Pascal or Volta build needs a CUDA 12.x toolkit
+(12.4 is proven), the flag `-DSTRATA_EXPERIMENTAL_SM60=ON`, and the value with no `-real`.
+Every other lane takes CUDA 12.x or 13.x; `100`, `103`, `110` and `121` need CUDA 13.x. A 12.0
+build needs CUDA 13.0 or newer; 12.8 crashed on long prompts. `110` and `121` are aarch64
+devices, so the build runs on the device itself.
 
 The lab adds `-real` to the value, as `86-real`. `-real` builds only the card's own code.
 

@@ -1,0 +1,57 @@
+# Compile check on a fresh Ubuntu 24.04 with the CUDA 13.0 toolkit.
+#
+# No GPU: this job only configures and compiles the engine, then asks it for its version.
+# It proves the Linux configure path, the arch handling and the CUDA sources still build.
+# It is not a run test and says nothing about speed.
+#
+# Windows is not in this matrix: a Windows build needs the CUDA toolkit, the Visual Studio
+# C++ workload and the matching generator on a GitHub-hosted runner. That path was not
+# verified from here, so it is left out rather than added untested.
+name: linux
+
+on:
+  push:
+    branches: [dev, preview, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: configure + build hyper (ubuntu 24.04, CUDA 13.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: CUDA 13.0 toolkit from the NVIDIA apt repo
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-toolkit-13-0
+          echo "/usr/local/cuda-13.0/bin" >> "$GITHUB_PATH"
+
+      - name: tools
+        run: |
+          nvcc --version
+          cmake --version
+          nproc
+
+      # 86 is the proven lane and needs no GPU to name. Change it here, or pass `native`
+      # on a machine that has the card, to build for another architecture.
+      - name: configure
+        run: >
+          cmake -S . -B build-hyper
+          -DCMAKE_BUILD_TYPE=Release
+          -DSTRATA_ENABLE_CUDA=ON
+          -DGGML_NATIVE=ON
+          -DCMAKE_CUDA_ARCHITECTURES=86
+
+      - name: build hyper
+        run: cmake --build build-hyper --target hyper --parallel "$(nproc)"
+
+      - name: hyper --version
+        run: ./build-hyper/hyper --version

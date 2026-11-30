@@ -67,11 +67,21 @@ function Get-LabPosixCoreMasks {
 # default build is AVX2; a CPU without it needs the experimental lower floor or
 # the binary stops on its first vector instruction (#394, #595, #623).
 # Windows: the kernel answers for AVX (39) and AVX2 (40), Windows 8.1 and newer.
-# Linux: /proc/cpuinfo flags. Unknown answers "avx2", the default build.
+# Linux: /proc/cpuinfo flags. If the probe fails, the answer is "avx", not
+# "avx2": an AVX2 binary on an AVX-only CPU stops with an illegal instruction,
+# and the AVX floor runs on both.
 $script:LabIsa = $null
 function Get-LabCpuIsa {
     if ($null -ne $script:LabIsa) { return "$script:LabIsa" }
-    $script:LabIsa = "avx2"
+    $script:LabIsa = "avx"
+    # The floor is an x86 setting. On ARM the lab asks for no floor at all, so
+    # ggml keeps the native ARM build it was configured for.
+    $x86 = $true
+    if ("$env:PROCESSOR_ARCHITECTURE" -match 'ARM') { $x86 = $false }
+    if (-not (Test-LabWindows)) {
+        try { if ((& uname -m 2>$null) -notmatch 'x86_64|i[3-6]86') { $x86 = $false } } catch { }
+    }
+    if (-not $x86) { $script:LabIsa = "avx2"; return "$script:LabIsa" }
     if (Test-LabWindows) {
         try {
             if (-not ("LabFeature.F" -as [type])) {
@@ -110,6 +120,47 @@ function Set-LabExecutable([string]$Path) {
 # set TMPDIR and nothing else, and .NET answers for both.
 function Get-LabTemp {
     try { return ([IO.Path]::GetTempPath()).TrimEnd('/', '\') } catch { return "." }
+}
+
+# Files the lab writes must carry the user's real path characters.
+#
+# Windows PowerShell's `Set-Content -Encoding utf8` adds a byte order mark, and
+# cmd.exe reads that mark as part of the first command. `-Encoding ASCII`
+# replaces every non-ASCII character with '?', so a folder named with `ö` or a
+# user name with `é` produced a launcher that pointed at nothing. Every file
+# here is UTF-8 without a mark.
+function Write-LabText([string]$Path, $Lines) {
+    $text = if ($Lines -is [string]) { $Lines } else { (($Lines -join "`r`n") + "`r`n") }
+    [IO.File]::WriteAllText($Path, $text, (New-Object Text.UTF8Encoding $false))
+}
+
+# A batch file needs one more line: cmd.exe decodes the file in the console code
+# page. The switch is second, after `@echo off`, so every later line may carry a
+# non-ASCII path.
+function Write-LabBatch([string]$Path, $Lines) {
+    $all = @($Lines)
+    if ($all.Count -gt 0 -and $all[0] -match '^@echo off') {
+        $all = @($all[0], "chcp 65001 >nul") + @($all | Select-Object -Skip 1)
+    } else {
+        $all = @("chcp 65001 >nul") + $all
+    }
+    [IO.File]::WriteAllText($Path, (($all -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding $false))
+}
+
+# A number typed or read from a config. The machine's culture must not decide
+# what `0.95` means: on de-DE the decimal point is a thousands separator, so the
+# preset's top_p read as 95 and every start was refused.
+function ConvertTo-LabDouble([string]$Text) {
+    $v = 0.0
+    $ok = [double]::TryParse(("$Text").Trim(), [Globalization.NumberStyles]::Float,
+        [Globalization.CultureInfo]::InvariantCulture, [ref]$v)
+    if (-not $ok) { return $null }
+    return $v
+}
+
+# A number written where another program reads it: always with a dot.
+function Format-LabDouble([double]$Value) {
+    return $Value.ToString("0.################", [Globalization.CultureInfo]::InvariantCulture)
 }
 
 # Direct children of a process, the shape both OSes need. Windows asks WMI;

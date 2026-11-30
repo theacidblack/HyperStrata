@@ -146,11 +146,11 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
         # it), so no run can open a browser by accident.
         open_browser = $false
         sampling     = [ordered]@{
-            temperature      = [double]$sTemp
-            top_p            = [double]$sTopP
+            temperature      = $(if ($null -ne ($v = ConvertTo-LabDouble $sTemp)) { $v } else { 0.0 })
+            top_p            = $(if ($null -ne ($v = ConvertTo-LabDouble $sTopP)) { $v } else { 1.0 })
             top_k            = [int]$sTopK
-            min_p            = [double]$sMinP
-            presence_penalty = [double]$m.presence
+            min_p            = $(if ($null -ne ($v = ConvertTo-LabDouble $sMinP)) { $v } else { 0.0 })
+            presence_penalty = $(if ($null -ne ($v = ConvertTo-LabDouble "$($m.presence)")) { $v } else { 0.0 })
         }
     }
     # This engine reads --expert-profile and writes it on a clean exit. It has no

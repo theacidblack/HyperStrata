@@ -409,9 +409,9 @@ function Set-FlagRowValue($m, $row, [string]$value) {
     }
     if ("$($row.Kind)" -eq "number") {
         if ($row.Float) {
-            $f = 0.0
-            if (-not [double]::TryParse("$value", [ref]$f)) { Toast "enter a number"; return }
-            Set-ModelArgValue $m "$($row.Name)" "$f"
+            $f = ConvertTo-LabDouble "$value"
+            if ($null -eq $f) { Toast "enter a number"; return }
+            Set-ModelArgValue $m "$($row.Name)" (Format-LabDouble $f)
         } else {
             $n = 0
             if (-not [int]::TryParse("$value", [ref]$n)) { Toast "enter a whole number"; return }

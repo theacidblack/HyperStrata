@@ -207,7 +207,7 @@ function Start-LabVenvTask {
             "echo [ERROR] Press Esc to use your own Python and install requirements.txt there instead.",
             "exit /b 1"
         )
-        try { Set-Content -Path $bat -Value $lines -Encoding ASCII -ErrorAction Stop }
+        try { Write-LabBatch $bat $lines }
         catch { Toast ("could not write the setup script: " + $_.Exception.Message); return }
         $stage = @{ Kind = "proc"; Name = "python"; File = "cmd.exe"; Args = @("/c", $bat); Dir = $Root }
     } else {

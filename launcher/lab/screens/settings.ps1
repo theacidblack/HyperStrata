@@ -36,7 +36,7 @@ function Install-HyperlabCommand {
         "rem HyperStrata lab, started from any folder by the hyperlab command.",
         ("call `"$bat`" %*")
     )
-    Set-Content -LiteralPath (Get-HyperlabShim) -Value $lines -Encoding ASCII
+    Write-LabBatch (Get-HyperlabShim) $lines
     if (-not (Test-HyperlabOnPath)) {
         $p = "$([Environment]::GetEnvironmentVariable('PATH', 'User'))"
         $parts = @($p.Split(';') | Where-Object { $_ })

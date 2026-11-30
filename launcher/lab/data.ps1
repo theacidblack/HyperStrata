@@ -116,7 +116,7 @@ function Write-TextFileAtomic([string]$path, [string]$text) {
     $dir = Split-Path -Parent $path
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $tmp = $path + ".tmp"
-    Set-Content -LiteralPath $tmp -Value $text -Encoding UTF8 -ErrorAction Stop
+    Write-LabText $tmp "$text"
     if (Test-Path -LiteralPath $path) {
         Copy-Item -LiteralPath $path -Destination ($path + ".bak") -Force -ErrorAction Stop
     }

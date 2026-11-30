@@ -554,20 +554,20 @@ function Get-ModelProblem($m) {
     }
     $tp = & $get "--top-p" "top_p"
     if ($tp -ne "") {
-        $d = 0.0
-        if (-not [double]::TryParse($tp, [ref]$d)) { return ("--top-p must be a number") }
+        $d = ConvertTo-LabDouble $tp
+        if ($null -eq $d) { return ("--top-p must be a number") }
         if ($d -le 0 -or $d -gt 1) { return ("--top-p must be above 0 and at most 1") }
     }
     $mp = & $get "--min-p" "min_p"
     if ($mp -ne "") {
-        $d = 0.0
-        if (-not [double]::TryParse($mp, [ref]$d)) { return ("--min-p must be a number") }
+        $d = ConvertTo-LabDouble $mp
+        if ($null -eq $d) { return ("--min-p must be a number") }
         if ($d -lt 0) { return ("--min-p must be 0 or more") }
     }
     $tmp = & $get "--temperature" "temp"
     if ($tmp -ne "") {
-        $d = 0.0
-        if (-not [double]::TryParse($tmp, [ref]$d)) { return ("--temperature must be a number") }
+        $d = ConvertTo-LabDouble $tmp
+        if ($null -eq $d) { return ("--temperature must be a number") }
         if ($d -lt 0) { return ("--temperature must be 0 or more") }
     }
     # A blank kv is the standard q4_0. Anything else must be on this model's list.
@@ -592,5 +592,25 @@ function Get-ModelProblem($m) {
     }
     $bad = @(Get-UnknownEngineArgs @(Get-ModelEngineArgs $m))
     if ($bad.Count -gt 0) { return ("this engine does not take " + ($bad -join ", ")) }
+    # The smallest supported file is 15.5 GB and the 35B/40B files are 21-23 GB.
+    # A 4 GB card cannot hold the dense weights, the q4_0 KV cache at 131072 and
+    # the scratch (about 3.7 GiB before an expert is placed), so it would load and
+    # then fail or crawl. Refuse here with the number, not an engine error later.
+    $vram = 0
+    try { $vram = [int](Get-SpecsCached).Vram } catch { }
+    if ($vram -gt 0 -and $vram -lt 5000) {
+        return ("this card reports " + $vram + " MiB of VRAM; a supported file at 131072 needs about " +
+                "3.7 GiB free before its weights, so it cannot run here. Use a card with 6 GiB or more")
+    }
     return ""
+}
+
+# A card that can load the model but holds few experts. The start proceeds; the
+# user is told what to expect, once, instead of reading a slow number later.
+function Get-ModelMemoryNote($m) {
+    $vram = 0
+    try { $vram = [int](Get-SpecsCached).Vram } catch { }
+    if ($vram -le 0 -or $vram -ge 8192) { return "" }
+    if ($vram -lt 5000) { return "" }
+    return ("this card has " + $vram + " MiB of VRAM; 8 GiB is the target, so only a small share of the experts stays on the card")
 }

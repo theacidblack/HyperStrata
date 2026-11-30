@@ -2,12 +2,18 @@
 
 
 function Get-Specs {
-    $gpu = $null; $cc = $null; $vendor = "none"; $noDriver = $false
+    $gpu = $null; $cc = $null; $vendor = "none"; $noDriver = $false; $vram = 0
     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
         $line = (& nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>$null | Select-Object -First 1)
         if ($line -and ($line -notmatch "not supported")) {
             $gpu = ($line -split ",")[0].Trim(); $cc = ($line -split ",")[1].Trim(); $vendor = "nvidia"
         }
+        # Total VRAM in MiB. A separate query keeps the name parse above unchanged
+        # on a driver that does not answer memory.total.
+        try {
+            $mem = (& nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
+            if ("$mem" -match '^\s*(\d+)') { $vram = [int]$Matches[1] }
+        } catch { }
         if (-not $gpu) {
             $gpu = (& nvidia-smi --query-gpu=name --format=csv,noheader 2>$null | Select-Object -First 1)
             if ($gpu) { $gpu = $gpu.Trim(); $vendor = "nvidia" }
@@ -95,7 +101,7 @@ function Get-Specs {
     return [ordered]@{
         GPU = $gpu; CC = $cc; Arch = $arch; ArchReal = $archReal; Vendor = $vendor
         CPU = $cpuName; Cores = $cores; Threads = $threads
-        RAM = $ram; RecThreads = $recThreads; NoDriver = $noDriver
+        RAM = $ram; RecThreads = $recThreads; NoDriver = $noDriver; Vram = $vram
     }
 }
 
@@ -533,8 +539,8 @@ function Get-BuildBlockers($specs, $b) {
     if ((Test-LabWindows) -and (-not (Test-VsCppTools))) {
         $missing += "Visual Studio C++ tools are missing; install the Desktop development with C++ workload"
     }
-    $ccn = 0.0
-    if ("$($specs.CC)" -and [double]::TryParse("$($specs.CC)", [ref]$ccn) -and $ccn -lt 6.0) {
+    $ccn = ConvertTo-LabDouble "$($specs.CC)"
+    if ($null -ne $ccn -and $ccn -lt 6.0) {
         $missing += ("compute capability " + $specs.CC + " is below 6.0; this engine needs a card at 6.0 or above")
     }
     foreach ($x in @((Get-BuildPlan $specs $b).Blockers)) {

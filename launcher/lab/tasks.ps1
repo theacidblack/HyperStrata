@@ -261,7 +261,7 @@ function Start-Stage {
             $cmdLine,
             ("echo %errorlevel% > `"" + $t.CodeFile + "`"")
         )
-        Set-Content -Path $runFile -Value $lines -Encoding ASCII
+        Write-LabBatch $runFile $lines
         $filePath = "cmd.exe"
         $argList = '/c "' + $runFile + '"'
     } else {
@@ -761,6 +761,15 @@ function Launch-Task($m) {
     $problem = Get-ModelProblem $m
     Trace-Launch "Get-ModelProblem done"
     if ($problem) { $script:Mode = "tab"; Start-Blocked $m $problem; return }
+    $memNote = Get-ModelMemoryNote $m
+    if ($memNote) { Toast $memNote }
+    # Attention on these lanes has no tensor-core kernel in this engine: decode
+    # attention runs the scalar path and prompt attention falls back to dequant
+    # plus cuBLAS. The lanes work; the 8 GB Ampere speed targets do not apply.
+    $lane = (@(Get-RowField $activeRow "arch") -join ";")
+    if ($lane -match '(^|;)(60|61|70|72|75)(;|$)') {
+        Toast ("arch " + $lane + " has no tensor-core attention path: decode attention runs on the fallback")
+    }
     if ($m.vision -and -not (Test-Path $script:VisionExe)) { Toast "pictures are off: the encoder did not build. running text only" }
     # Packs are per model, not per family: two distills with different
     # vocabularies or chat templates never share a folder, and a pack is built
@@ -1194,7 +1203,7 @@ function Start-CmakeTask([string]$source, [string]$title) {
         $lines += "echo   settings unchanged since the last configure, skipped"
     } else {
         $confTmp = Join-Path (Get-LabTemp) ("hyper-lab-conf-" + $PID + ".txt")
-        Set-Content -LiteralPath $confTmp -Value $confLine -Encoding ASCII
+        Write-LabText $confTmp "$confLine"
         $lines += "echo [stage] configure engine"
         $lines += $confLine
         if ($win) {
@@ -1255,7 +1264,7 @@ function Start-CmakeTask([string]$source, [string]$title) {
     }
     if ($win) { $lines += "exit /b 0" } else { $lines += "exit 0" }
     $bat = Join-Path (Get-LabTemp) ("hyper-lab-build-" + $PID + $(if ($win) { ".bat" } else { ".sh" }))
-    if ($win) { Set-Content -Path $bat -Value $lines -Encoding ASCII }
+    if ($win) { Write-LabBatch $bat $lines }
     else { [IO.File]::WriteAllText($bat, (($lines -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false)) }
 
     if (-not (Test-Path $Logs)) { New-Item -ItemType Directory -Path $Logs -Force | Out-Null }

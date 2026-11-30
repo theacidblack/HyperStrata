@@ -184,7 +184,8 @@ function Adjust-Field($m, [string]$key, [int]$d) {
         elseif ($n -lt 0) { $n = 0 }
         $isInt = $true
     } elseif ($flt.ContainsKey($key)) {
-        [void][double]::TryParse("$($m.$key)", [ref]$f)
+        $parsed = ConvertTo-LabDouble "$($m.$key)"
+        if ($null -ne $parsed) { $f = $parsed }
         $f = [Math]::Round($f + ($flt[$key] * $d), 2)
         if ($f -lt 0) { $f = 0 }
         if ($key -eq "top_p" -and $f -gt 1) { $f = 1 }
@@ -195,7 +196,7 @@ function Adjust-Field($m, [string]$key, [int]$d) {
     # the legacy field change together. Port and presence have no engine flag.
     $row = Get-FlagRowForField $key
     if ($row) {
-        if ($isInt) { Set-FlagRowValue $m $row "$n" } else { Set-FlagRowValue $m $row "$f" }
+        if ($isInt) { Set-FlagRowValue $m $row "$n" } else { Set-FlagRowValue $m $row (Format-LabDouble $f) }
     } else {
         if ($isInt) { $m.$key = [int]$n } else { $m.$key = $f }
     }
@@ -1085,11 +1086,12 @@ function Step-PEdit([string]$k, [int]$d) {
         return
     }
     $x = 0.0
-    [void][double]::TryParse($cur, [ref]$x)
+    $parsed = ConvertTo-LabDouble $cur
+    if ($null -ne $parsed) { $x = $parsed }
     $x = [Math]::Round($x + (0.05 * $d), 2)
     if ($x -lt 0) { $x = 0 }
     if ($k -eq "top_p" -and $x -gt 1) { $x = 1 }
-    Set-PEditValue $k "$x"
+    Set-PEditValue $k (Format-LabDouble $x)
 }
 
 function Open-PresetEditor($m, $p) {

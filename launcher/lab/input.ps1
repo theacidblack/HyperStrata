@@ -177,8 +177,9 @@ function Apply-Input($in, [string]$value) {
             if ($v -notmatch '^\d+$') { Toast "enter a whole number"; return }
             $m.$key = [int]$v
         } elseif ($fltKeys -contains $key) {
-            if ($v -notmatch '^\d+(\.\d+)?$') { Toast "enter a number"; return }
-            $m.$key = [double]$v
+            $f = ConvertTo-LabDouble $v
+            if ($null -eq $f) { Toast "enter a number"; return }
+            $m.$key = $f
         } else {
             $m.$key = $v
         }

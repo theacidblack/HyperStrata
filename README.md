@@ -17,7 +17,7 @@ Four parts, one tree.
 | --- | --- |
 | engine | `hyper`, C++ and CUDA, in `src/hyper/`. Reads GGUF files and runs prefill, decode, attention, routed experts and the KV cache with its own kernels. |
 | server | Python, in `serve/`. Starts the engine, applies the chat template, and serves the OpenAI and Anthropic APIs on `127.0.0.1:8080`. |
-| lab | the terminal window, in `launcher/`. The only entry point: it installs, builds, edits models, starts the server and shows speed and heat. |
+| lab | the Windows terminal window, in `launcher/`. `hyper_lab.bat` is the entry: it installs, builds, edits models, starts the server and shows speed and heat. Linux uses `hyper_lab.sh`, which builds and starts a run config. |
 | docs | this page and `docs/`. The engine options, the models, the builds and the records. |
 
 One binary, `hyper.exe`, runs all three families. Only CUDA is supported and tested here. On CUDA
@@ -85,6 +85,27 @@ powershell -ExecutionPolicy Bypass -File tools\install-hyperlab.ps1
 ```
 
 `-Uninstall` does the same removal from a terminal.
+
+### Linux: `hyper_lab.sh`
+
+Linux uses the same entry with a `.sh` ending. It is not the tabbed screen; that screen is Windows
+only. Open a terminal in this folder and run:
+
+```sh
+./hyper_lab.sh
+```
+
+The first run builds the engine, makes `.venv`, and installs the server packages. Later runs start
+the server. It starts the only run config in `settings/` or `run/`, or asks which one when there are
+more. Name one to start it directly:
+
+```sh
+./hyper_lab.sh settings/inkling-q4.json
+```
+
+A run config is the JSON in [docs/LAUNCHERS.md](docs/LAUNCHERS.md). Set `exe` to this folder's
+`build/hyper` and `tokenizer` to a pack from `tools/strata_tokenizer.py`. With no config, the script
+names that step and stops. The chat page opens at `http://127.0.0.1:8080`.
 
 ## Build the engine
 

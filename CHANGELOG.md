@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- 2026-11-30: Linux gets an entry point. `hyper_lab.sh` builds the engine and the server on the
+  first run, then starts the only run config in `settings/` or `run/`, or the one you name. It is
+  the Linux counterpart of `hyper_lab.bat`; the tabbed lab screen stays Windows only.
+
 - 2026-11-29: The q4_0 attention path reads its halfs correctly again. `q4_h2()` used the wrong
   byte-perm selectors, so every q4 attention score came from scrambled nibbles and Qwen3.6
   answered with token soup at full speed. With the fix, an owner run on the window 8, lookup 2

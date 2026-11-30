@@ -5,7 +5,9 @@ A launcher starts the server and the engine with your settings. One launcher is 
 - a **JSON config** with the engine flags and the sampling settings;
 - a **batch file** (Windows) or shell script (Linux) that starts the server.
 
-The lab writes both for you. Use this page when you write a launcher by hand or on Linux.
+The lab writes both for you on Windows. On Linux, `hyper_lab.sh` starts a config you write by hand:
+it is the same entry, with the same name and a `.sh` ending. Use this page when you write a
+launcher by hand or on Linux.
 
 ## Canonical launcher per arch
 

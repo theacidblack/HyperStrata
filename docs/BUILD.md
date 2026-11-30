@@ -91,7 +91,8 @@ For a GTX 10 (Pascal) card:
 
 ## 5. Build on Linux
 
-Linux is a source build only. The lab and its first-start screens are Windows.
+`hyper_lab.sh` is the Linux entry. It builds the engine, makes `.venv`, and then starts a model.
+The tabbed lab screen is Windows only. To build by hand:
 
 1. Configure the build. Change `86` to your value from step 2:
    ```sh

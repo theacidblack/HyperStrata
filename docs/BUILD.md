@@ -65,7 +65,7 @@ The build runs on any PC with the right toolkit. It does not need the card it is
 `hyper.exe` holds code only for the value you name. Put that file on the card's PC.
 
 The build and the architecture check are proven for `86`. A compile-only build is recorded here
-for `60`, `61` and `70` on CUDA 12.4, and for `75`, `80`, `90`, `100`, `103`, `110` and `121` on CUDA 13.3. No run has
+for `60`, `61`, `70` and `72` on CUDA 12.4, and for `75`, `80`, `90`, `100`, `103`, `110` and `121` on CUDA 13.3. No run has
 been made on hardware other than 86, so no speed number is known for those cards.
 
 For a GTX 10 (Pascal) card:

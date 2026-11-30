@@ -40,13 +40,16 @@ function Get-Specs {
         elseif ($gpu -match "GB300|B300") { $cc = "10.3" }
         elseif ($gpu -match "GB200|B200|B100") { $cc = "10.0" }
         elseif ($gpu -match "Jetson\s*(T[0-9]{4}|Thor)") { $cc = "11.0" }
+        elseif ($gpu -match "Orin") { $cc = "8.7" }
+        elseif ($gpu -match "Xavier") { $cc = "7.2" }
         elseif ($gpu -match "H100|H200|H800|H20") { $cc = "9.0" }
         elseif ($gpu -match "RTX\s*40|L40|L4") { $cc = "8.9" }
         elseif ($gpu -match "A100|A30") { $cc = "8.0" }
         elseif ($gpu -match "RTX\s*30|A4000|A5000|A6000|A40|A10|A16") { $cc = "8.6" }
         elseif ($gpu -match "GTX\s*16|RTX\s*20|T4") { $cc = "7.5" }
         elseif ($gpu -match "V100|Titan\s*V") { $cc = "7.0" }
-        elseif ($gpu -match "GTX\s*10[0-9]{2}|P100|P40|Titan\s*X|Quadro\s*P") { $cc = "6.1" }
+        elseif ($gpu -match "P100") { $cc = "6.0" }
+        elseif ($gpu -match "GTX\s*10[0-9]{2}|P40|Titan\s*X|Quadro\s*P") { $cc = "6.1" }
     }
     $arch = ""
     switch ($cc) {

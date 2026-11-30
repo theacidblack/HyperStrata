@@ -17,6 +17,7 @@ function Get-EngineArchTable {
         "60"  = "P100 (experimental)"
         "61"  = "GTX 10 (experimental)"
         "70"  = "V100 (experimental)"
+        "72"  = "Jetson Xavier (aarch64, experimental)"
         "75"  = "GTX 16, RTX 20, T4"
         "80"  = "A100, A30"
         "86"  = "RTX 30, A10, A40"

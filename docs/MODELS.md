@@ -173,6 +173,7 @@ One row per file. Temperature 0, the standard read in [BENCH.md](BENCH.md), `--k
 | sm_60 | P100 | EXPERIMENTAL: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `60` | no |
 | sm_61 | GTX 10 | EXPERIMENTAL: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `61` | no |
 | sm_70 | V100 | EXPERIMENTAL: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `70` | no |
+| sm_72 | Jetson Xavier | EXPERIMENTAL: CUDA 12.x, the flag, aarch64, built on the device | no |
 | sm_75 | GTX 16, RTX 20, T4 | SUPPORTED-BY-CONFIG; the normal floor | no |
 | sm_80 | A100, A30 | SUPPORTED-BY-CONFIG | no |
 | sm_86 | RTX 30, A10, A40 | PROVEN | yes, this PC |
@@ -186,7 +187,7 @@ One row per file. Temperature 0, the standard read in [BENCH.md](BENCH.md), `--k
 
 Three words carry the status. PROVEN means a build and a run exist here: sm_86 only.
 SUPPORTED-BY-CONFIG means the build gate, the toolkit support and a real code path exist, but no
-run was made here. EXPERIMENTAL means the lane builds only with the opt-in flag: 60, 61 and 70.
+run was made here. EXPERIMENTAL means the lane builds only with the opt-in flag: 60, 61, 70 and 72 (Jetson Xavier, aarch64).
 A value below 75 is refused unless `STRATA_EXPERIMENTAL_SM60=ON`; a value below 60 is always
 refused. A compile-only build is recorded for 75, 80, 90, 100, 103, 110 and 121 on CUDA 13.3.
 

@@ -55,6 +55,7 @@ The build carries code for the card it names, so the CUDA toolkit depends on the
 | --- | --- | --- |
 | GTX 10 series (Pascal), P100 | `61`, `60` | 12.x only. CUDA 13 has no code for this card. |
 | V100 (Volta) | `70` | 12.x only; experimental |
+| Jetson Xavier | `72` | 12.x only; aarch64, built on the device; experimental |
 | GTX 16 or RTX 20 series (Turing), T4 | `75` | 12.x or 13.x |
 | A100, A30 | `80` | 12.x or 13.x |
 | RTX 30 series (Ampere), A10, A40 | `86` | 12.x or 13.x |

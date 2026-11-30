@@ -85,7 +85,11 @@ function Screen-Onboard($lay) {
         [void]$body.Add((Field "next" (C $script:Accent $next)))
         [void]$body.Add("")
         [void]$body.Add((Pad (Mute "You need an NVIDIA card, the CUDA Toolkit and CMake.")))
-        [void]$body.Add((Pad (Mute "Also the Visual Studio C++ tools and Python 3.11 or newer.")))
+        if (Test-LabWindows) {
+            [void]$body.Add((Pad (Mute "Also the Visual Studio C++ tools and Python 3.11 or newer.")))
+        } else {
+            [void]$body.Add((Pad (Mute "Also Ninja and Python 3.11 or newer.")))
+        }
         [void]$body.Add((Pad (Mute "The next page stops and names the ones that are missing. You type no commands.")))
         [void]$body.Add("")
         [void]$body.Add((Pad (Mute "The lab adds only files whose architecture this engine can run. Nothing else is listed.")))

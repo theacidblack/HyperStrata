@@ -530,7 +530,7 @@ function Get-BuildBlockers($specs, $b) {
     if (@(Get-CudaToolkits).Count -eq 0 -and -not (Get-Command nvcc -ErrorAction SilentlyContinue)) {
         $missing += "no CUDA toolkit found; install CUDA 13.x (or CUDA 12.4 for a card below compute 7.5)"
     }
-    if (-not (Test-VsCppTools)) {
+    if ((Test-LabWindows) -and (-not (Test-VsCppTools))) {
         $missing += "Visual Studio C++ tools are missing; install the Desktop development with C++ workload"
     }
     $ccn = 0.0
@@ -551,6 +551,7 @@ function Get-BuildBlockers($specs, $b) {
 function Test-VsCppTools {
     if ($null -ne $script:VsCpp) { return [bool]$script:VsCpp }
     $script:VsCpp = $false
+    if (-not (Test-LabWindows)) { return $false }
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path $vswhere) {
         $req = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
@@ -685,6 +686,7 @@ function Test-CudaToolkit($tk, $archs) {
 function Get-VsCudaTargets {
     if ($null -ne $script:VsCudaTargets) { return @($script:VsCudaTargets) }
     $script:VsCudaTargets = @()
+    if (-not (Test-LabWindows)) { return @() }
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     if (-not (Test-Path $vswhere)) { return @() }
     $req = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"

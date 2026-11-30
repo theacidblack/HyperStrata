@@ -53,9 +53,9 @@ The engine supports these lanes:
 - A value below `75` is refused unless `STRATA_EXPERIMENTAL_SM60=ON` is set. A value below `60`
   is always refused. `60`, `61`, `70` and `72` with the flag are the lanes below the floor.
 - The status per lane: PROVEN on `86` only; SUPPORTED-BY-CONFIG on all the others; EXPERIMENTAL
-  on `60`, `61` and `70`.
-- `110` and `121` are ARM systems on a chip with one memory pool. Build them on the device, not
-  on an x86 PC.
+  on `60`, `61`, `70` and `72`.
+- `72`, `110` and `121` are ARM systems on a chip with one memory pool. Build them on the device,
+  not on an x86 PC.
 - 8 GB of VRAM and 32 GB of RAM are the target; 16 GB runs more slowly. This is not a requirement
   of the build.
 

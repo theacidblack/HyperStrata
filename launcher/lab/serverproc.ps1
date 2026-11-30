@@ -121,10 +121,15 @@ function Get-PortHolder($port) {
     if (-not $lpid) { return $null }
     $name = ""
     $cmd = ""
-    try {
-        $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + [int]$lpid) -ErrorAction SilentlyContinue
-        if ($p) { $name = "$($p.Name)"; $cmd = "$($p.CommandLine)" }
-    } catch { }
+    if (Test-LabWindows) {
+        try {
+            $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + [int]$lpid) -ErrorAction SilentlyContinue
+            if ($p) { $name = "$($p.Name)"; $cmd = "$($p.CommandLine)" }
+        } catch { }
+    } else {
+        try { $cmd = ((Get-Content -LiteralPath ("/proc/" + [int]$lpid + "/cmdline") -Raw -ErrorAction Stop) -replace "`0", " ").Trim() } catch { }
+        try { $name = (Get-Content -LiteralPath ("/proc/" + [int]$lpid + "/comm") -ErrorAction Stop).Trim() } catch { }
+    }
     if (-not $name) { $name = "another program" }
     return @{ Pid = [int]$lpid; Name = $name; CommandLine = $cmd; IsServer = ($cmd -match 'serve[\\/]server\.py') }
 }
@@ -180,20 +185,102 @@ function Test-PortListening($port) {
 $script:StopWork = {
     param($Port, $TreeId)
     $out = @{ Ok = $false; Refused = $false; Message = ""; Killed = 0; Remaining = 1; Pids = @(); Port = $Port; Listener = $true }
-    $holderPid = 0
-    try {
-        $c = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($c) { $holderPid = [int]$c.OwningProcess }
-    } catch { }
-    if ($holderPid -gt 0) {
-        $name = ""
-        $cmd = ""
+    # This runspace has no lab functions, so the four facts it needs are read
+    # here, for the OS it runs on. Windows uses WMI, netstat and taskkill;
+    # Linux reads /proc and asks ss or lsof for the port.
+    $win = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+    $procInfo = {
+        param($procId)
+        if ($win) {
+            try {
+                $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + [int]$procId) -ErrorAction SilentlyContinue
+                if ($p) { return @{ Name = "$($p.Name)"; Cmd = "$($p.CommandLine)" } }
+            } catch { }
+            return @{ Name = ""; Cmd = "" }
+        }
+        $cmd = ""; $nm = ""
+        try { $cmd = ((Get-Content -LiteralPath ("/proc/" + [int]$procId + "/cmdline") -Raw -ErrorAction Stop) -replace "`0", " ").Trim() } catch { }
+        try { $nm = (Get-Content -LiteralPath ("/proc/" + [int]$procId + "/comm") -ErrorAction Stop).Trim() } catch { }
+        return @{ Name = $nm; Cmd = $cmd }
+    }
+    $portPid = {
+        param($p)
+        if ($win) {
+            try {
+                foreach ($line in @(& "$env:SystemRoot\System32\netstat.exe" -ano 2>$null)) {
+                    $t = "$line".Trim()
+                    if (-not $t.StartsWith("TCP")) { continue }
+                    $f = $t -split '\s+'
+                    if ($f.Count -lt 5 -or $f[3] -ne "LISTENING") { continue }
+                    $i = $f[1].LastIndexOf(':')
+                    if ($i -lt 1) { continue }
+                    $n = 0
+                    if ([int]::TryParse($f[1].Substring($i + 1), [ref]$n) -and $n -eq [int]$p) {
+                        $o = 0
+                        if ([int]::TryParse($f[4], [ref]$o)) { return $o }
+                    }
+                }
+            } catch { }
+            try {
+                $c = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($c) { return [int]$c.OwningProcess }
+            } catch { }
+            return 0
+        }
         try {
-            $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $holderPid) -ErrorAction SilentlyContinue
-            if ($p) { $name = "$($p.Name)"; $cmd = "$($p.CommandLine)" }
+            $txt = (& ss -ltnpH ("sport = :" + [int]$p) 2>$null | Out-String)
+            $m = [regex]::Match($txt, 'pid=(\d+)')
+            if ($m.Success) { return [int]$m.Groups[1].Value }
         } catch { }
-        if (-not $name) { $name = "another program" }
-        if ($cmd -notmatch 'serve[\\/]server\.py') {
+        try {
+            $txt = (& lsof -nP -iTCP:$p -sTCP:LISTEN -t 2>$null | Out-String).Trim()
+            if ($txt) { return [int](($txt -split "`n")[0]) }
+        } catch { }
+        return 0
+    }
+    $treeIds = {
+        param($root)
+        if ($win) { return @([int]$root) }
+        $parent = @{}
+        foreach ($d in @(Get-ChildItem -LiteralPath "/proc" -Directory -ErrorAction SilentlyContinue)) {
+            $id = 0
+            if (-not [int]::TryParse($d.Name, [ref]$id)) { continue }
+            try { $txt = [IO.File]::ReadAllText((Join-Path $d.FullName "stat")) } catch { continue }
+            $i = $txt.LastIndexOf(")")
+            if ($i -lt 0) { continue }
+            $f = $txt.Substring($i + 1).Trim().Split(" ")
+            if ($f.Count -lt 2) { continue }
+            $pp = 0
+            if ([int]::TryParse($f[1], [ref]$pp)) { $parent[$id] = $pp }
+        }
+        $list = @()
+        $queue = New-Object System.Collections.Queue
+        $queue.Enqueue([int]$root)
+        $seen = @{}; $seen[[int]$root] = $true
+        while ($queue.Count -gt 0) {
+            $cur = [int]$queue.Dequeue()
+            foreach ($k in @($parent.Keys)) {
+                if ($parent[$k] -eq $cur -and -not $seen.ContainsKey($k)) { $seen[$k] = $true; $list += $k; $queue.Enqueue($k) }
+            }
+        }
+        $list += [int]$root
+        return @($list)
+    }
+    $killOne = {
+        param($procId)
+        if ($win) {
+            try { & taskkill /PID $procId /T /F 2>$null | Out-Null } catch { }
+            return ($LASTEXITCODE -eq 0)
+        }
+        foreach ($i in @(& $treeIds $procId)) { try { & /bin/kill -KILL $i 2>$null } catch { } }
+        return $true
+    }
+    $holderPid = 0
+    if ($Port) { $holderPid = [int](& $portPid $Port) }
+    if ($holderPid -gt 0) {
+        $info = & $procInfo $holderPid
+        if ("$($info.Cmd)" -notmatch 'serve[\\/]server\.py') {
+            $name = "$($info.Name)"; if (-not $name) { $name = "another program" }
             $out.Refused = $true
             $out.Message = "port " + $Port + " is held by " + $name + " (pid " + $holderPid + "); the lab will not stop it"
             return $out
@@ -202,13 +289,25 @@ $script:StopWork = {
     $killed = 0
     $used = @()
     $serverPids = @()
-    try {
-        $filter = "Name='python.exe' OR Name='pythonw.exe' OR Name='python3.exe' OR Name='py.exe'"
-        $serverPids = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -and $_.CommandLine -match 'serve[\\/]server\.py' -and
-                (-not $Port -or ("$($_.CommandLine)" -match ("--port\s+" + [regex]::Escape("$Port") + "(\s|$)"))) } |
-            ForEach-Object { [int]$_.ProcessId })
-    } catch { }
+    if ($win) {
+        try {
+            $filter = "Name='python.exe' OR Name='pythonw.exe' OR Name='python3.exe' OR Name='py.exe'"
+            $serverPids = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -and $_.CommandLine -match 'serve[\\/]server\.py' -and
+                    (-not $Port -or ("$($_.CommandLine)" -match ("--port\s+" + [regex]::Escape("$Port") + "(\s|$)"))) } |
+                ForEach-Object { [int]$_.ProcessId })
+        } catch { }
+    } else {
+        foreach ($d in @(Get-ChildItem -LiteralPath "/proc" -Directory -ErrorAction SilentlyContinue)) {
+            $id = 0
+            if (-not [int]::TryParse($d.Name, [ref]$id)) { continue }
+            $cmd = ""
+            try { $cmd = ((Get-Content -LiteralPath ("/proc/" + $id + "/cmdline") -Raw -ErrorAction Stop) -replace "`0", " ").Trim() } catch { continue }
+            if (-not $cmd -or $cmd -notmatch 'serve[\\/]server\.py') { continue }
+            if ($Port -and $cmd -notmatch ("--port\s+" + [regex]::Escape("$Port") + "(\s|$)")) { continue }
+            $serverPids += $id
+        }
+    }
     if ($Port -and $serverPids.Count -gt 0) {
         try {
             [void](Invoke-RestMethod -Uri ("http://127.0.0.1:" + $Port + "/unload?wait=1") -Method Post `
@@ -217,34 +316,25 @@ $script:StopWork = {
     }
     $own = $false
     if ($TreeId -gt 0) {
-        try {
-            $alive = Get-Process -Id $TreeId -ErrorAction SilentlyContinue
-            if ($alive -and $alive.ProcessName -eq "cmd") {
-                $q = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $TreeId) -ErrorAction SilentlyContinue
-                if ($q -and "$($q.CommandLine)" -match 'hyper-lab-[0-9]+-[0-9]+\.run\.bat') { $own = $true }
-            }
-        } catch { }
+        $info = & $procInfo $TreeId
+        if ("$($info.Cmd)" -match 'hyper-lab-[0-9]+-[0-9]+\.run\.(bat|sh)') { $own = $true }
     }
     if ($own) {
         $used += $TreeId
-        try { & taskkill /PID $TreeId /T /F 2>$null | Out-Null } catch { }
-        if ($LASTEXITCODE -eq 0) { $killed++ }
+        if (& $killOne $TreeId) { $killed++ }
     }
     foreach ($procId in @($serverPids)) {
         if ($used -contains $procId) { continue }
         $used += $procId
-        try { & taskkill /PID $procId /T /F 2>$null | Out-Null } catch { }
-        if ($LASTEXITCODE -eq 0) { $killed++ }
+        if (& $killOne $procId) { $killed++ }
     }
     $pending = @()
     $deadline = (Get-Date).AddSeconds(5)
     while ($true) {
         $left = @()
         if ($Port) {
-            try {
-                $c = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-                if ($c) { $left = @([int]$c.OwningProcess) }
-            } catch { }
+            $lp = [int](& $portPid $Port)
+            if ($lp -gt 0) { $left = @($lp) }
         }
         $aliveKilled = @($used | Where-Object {
             $q = Get-Process -Id $_ -ErrorAction SilentlyContinue
@@ -256,12 +346,7 @@ $script:StopWork = {
         Start-Sleep -Milliseconds 250
     }
     $listener = $false
-    if ($Port) {
-        try {
-            $c = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-            $listener = [bool]$c
-        } catch { }
-    }
+    if ($Port) { $listener = ([int](& $portPid $Port) -gt 0) }
     $out.Ok = ($pending.Count -eq 0)
     $out.Killed = $killed
     $out.Remaining = $pending.Count

@@ -941,8 +941,8 @@ function Show-LoopTest {
     $wasTab = $script:Tab
     $origInfo = ${function:Get-ServerInfoCached}
     $origHandle = ${function:Handle-Key}
-    $tmpErr = Join-Path $env:TEMP ("hyper-lab-error-" + $PID + ".log")
-    $tmpSlow = Join-Path $env:TEMP ("hyper-lab-slow-" + $PID + ".log")
+    $tmpErr = Join-Path (Get-LabTemp) ("hyper-lab-error-" + $PID + ".log")
+    $tmpSlow = Join-Path (Get-LabTemp) ("hyper-lab-slow-" + $PID + ".log")
 
     try {
         Load-All
@@ -1148,14 +1148,12 @@ function Show-LoopTest {
         $keys += (New-ContractKey "Z")
         $keys += (New-ContractKey "Q")
         $keys += (New-ContractKey "Y")
-        $procBefore = @()
-        try { $procBefore = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId=" + $PID) -ErrorAction Stop | Select-Object -ExpandProperty ProcessId) } catch { }
+        $procBefore = @(Get-LabChildProcessIds $PID)
         $script:TestCapture = New-Object System.Text.StringBuilder
         $sw = [Diagnostics.Stopwatch]::StartNew()
         Invoke-EventLoop -TestKeys $keys -MaxLoops 400 -BudgetMs 30000
         $sw.Stop()
-        $procAfter = @()
-        try { $procAfter = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId=" + $PID) -ErrorAction Stop | Select-Object -ExpandProperty ProcessId) } catch { }
+        $procAfter = @(Get-LabChildProcessIds $PID)
         $newProc = @($procAfter | Where-Object { $procBefore -notcontains $_ })
         CheckL "headless 200-key loop exits on the quit key" ($script:Quit -eq $true)
         CheckL "headless loop finishes inside 30 s" ($sw.ElapsedMilliseconds -lt 30000)

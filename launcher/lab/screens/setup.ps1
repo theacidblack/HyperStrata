@@ -92,8 +92,8 @@ function Start-SetupScan([string]$dir) {
     if (-not $s) { return }
     Stop-SetupScanJob
     $tag = "$PID-" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
-    $progress = Join-Path $env:TEMP ("hyper-lab-scan-" + $tag + ".count")
-    $result = Join-Path $env:TEMP ("hyper-lab-scan-" + $tag + ".json")
+    $progress = Join-Path (Get-LabTemp) ("hyper-lab-scan-" + $tag + ".count")
+    $result = Join-Path (Get-LabTemp) ("hyper-lab-scan-" + $tag + ".json")
     $job = $null
     $sb = {
         param($Dir, $LabCode, $ProgressFile, $ResultFile)
@@ -418,7 +418,7 @@ function Show-ScanCheck {
         # One of each case a real folder holds.
         New-TestGguf (Join-Path $root "good-inkling.gguf") "inkling2" | Out-Null
         New-TestGguf (Join-Path $root "Qwen3.6-35B-A3B-test.gguf") "qwen35moe" | Out-Null
-        New-TestGguf (Join-Path $root "nested\deep\deeper\nested.gguf") "flint" | Out-Null
+        New-TestGguf (Join-Path $root "nested/deep/deeper/nested.gguf") "flint" | Out-Null
         # A readable GGUF of an arch this engine does not run.
         New-TestGguf (Join-Path $root "unsupported.gguf") "llama" | Out-Null
         # Not a GGUF at all.

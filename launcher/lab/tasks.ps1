@@ -69,7 +69,11 @@ if (-not $global:LabExitHook) {
             $pidToKill = 0
             try { $pidToKill = [int]$global:LabTaskTreePid } catch { }
             if ($pidToKill -gt 0) {
-                try { & taskkill /PID $pidToKill /T /F 2>$null | Out-Null } catch { }
+                $done = $false
+                try { Stop-LabProcessTree $pidToKill; $done = $true } catch { }
+                if (-not $done) {
+                    try { & taskkill /PID $pidToKill /T /F 2>$null | Out-Null } catch { }
+                }
             }
             # Scan and stop jobs are children too. The lab must not leave them
             # behind, and none of them owns a server.
@@ -224,47 +228,74 @@ function Start-Stage {
     $s = $t.Stages[$t.Index]
     $script:TaskSeq++
     $tag = "$PID-$($script:TaskSeq)"
-    $t.OutFile = Join-Path $env:TEMP ("hyper-lab-$tag.out")
-    $t.ErrFile = Join-Path $env:TEMP ("hyper-lab-$tag.err")
+    $tmp = Get-LabTemp
+    $win = Test-LabWindows
+    $t.OutFile = Join-Path $tmp ("hyper-lab-$tag.out")
+    $t.ErrFile = Join-Path $tmp ("hyper-lab-$tag.err")
     if ($script:RunTap) {
         $script:RunTap.Out = $t.OutFile; $script:RunTap.OutPos = 0; $script:RunTap.OutRest = ""
         $script:RunTap.Err = $t.ErrFile; $script:RunTap.ErrPos = 0; $script:RunTap.ErrRest = ""
     }
-    $t.CodeFile = Join-Path $env:TEMP ("hyper-lab-$tag.code")
-    $runBat = Join-Path $env:TEMP ("hyper-lab-$tag.run.bat")
+    $t.CodeFile = Join-Path $tmp ("hyper-lab-$tag.code")
+    $runFile = Join-Path $tmp ("hyper-lab-$tag.run" + $(if ($win) { ".bat" } else { ".sh" }))
     $t.OutPos = 0
     $t.ErrPos = 0
-    Remove-Item $t.OutFile, $t.ErrFile, $t.CodeFile, $runBat -ErrorAction SilentlyContinue
+    Remove-Item $t.OutFile, $t.ErrFile, $t.CodeFile, $runFile -ErrorAction SilentlyContinue
 
     # Start-Process does not give a reliable exit code when output is redirected.
-    # A small batch wrapper runs the stage and writes the code to a file.
-    $exe = "$($s.File)"
-    if ($exe -match '[\s"]') { $exe = '"' + $exe + '"' }
-    $cmdLine = ($exe + " " + (Join-Args $s.Args)).TrimEnd()
-    $batLines = @(
-        "@echo off",
-        ("cd /d `"" + $s.Dir + "`"")
-    )
-    if ($s.Env) {
-        foreach ($k in @($s.Env.Keys)) { $batLines += ("set `"" + $k + "=" + $s.Env[$k] + "`"") }
+    # A small wrapper script runs the stage and writes the code to a file. On
+    # Windows the wrapper is a batch, run by cmd.exe; on Linux it is /bin/sh,
+    # written with Unix line endings.
+    if ($win) {
+        $exe = "$($s.File)"
+        if ($exe -match '[\s"]') { $exe = '"' + $exe + '"' }
+        $cmdLine = ($exe + " " + (Join-Args $s.Args)).TrimEnd()
+        $lines = @(
+            "@echo off",
+            ("cd /d `"" + $s.Dir + "`"")
+        )
+        if ($s.Env) {
+            foreach ($k in @($s.Env.Keys)) { $lines += ("set `"" + $k + "=" + $s.Env[$k] + "`"") }
+        }
+        $lines += @(
+            $cmdLine,
+            ("echo %errorlevel% > `"" + $t.CodeFile + "`"")
+        )
+        Set-Content -Path $runFile -Value $lines -Encoding ASCII
+        $filePath = "cmd.exe"
+        $argList = '/c "' + $runFile + '"'
+    } else {
+        $cmdLine = ((Format-LabShellArg "$($s.File)") + " " +
+                    ((@($s.Args) | ForEach-Object { Format-LabShellArg "$_" }) -join " ")).TrimEnd()
+        $lines = @("#!/bin/sh")
+        if ("$($s.Dir)") { $lines += ("cd " + (Format-LabShellArg "$($s.Dir)") + " || exit 1") }
+        if ($s.Env) {
+            foreach ($k in @($s.Env.Keys)) { $lines += ("export " + $k + "=" + (Format-LabShellArg "$($s.Env[$k])")) }
+        }
+        $lines += @(
+            $cmdLine,
+            ("printf '%s' `$? > " + (Format-LabShellArg "$($t.CodeFile)"))
+        )
+        [IO.File]::WriteAllText($runFile, (($lines -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
+        $filePath = "/bin/sh"
+        $argList = @($runFile)
     }
-    $batLines += @(
-        $cmdLine,
-        ("echo %errorlevel% > `"" + $t.CodeFile + "`"")
-    )
-    Set-Content -Path $runBat -Value $batLines -Encoding ASCII
-    $argLine = '/c "' + $runBat + '"'
     $t.StageStart = Get-Date
     $t.Proc = $null
+    $sp = @{
+        FilePath = $filePath; ArgumentList = $argList; WorkingDirectory = $s.Dir
+        RedirectStandardOutput = $t.OutFile; RedirectStandardError = $t.ErrFile; PassThru = $true
+    }
+    if ($win) { $sp.WindowStyle = "Hidden" }
+    if ("$($s.Dir)") { $sp.WorkingDirectory = $s.Dir } else { $sp.Remove("WorkingDirectory") }
     try {
-        $t.Proc = Start-Process -FilePath "cmd.exe" -ArgumentList $argLine -WorkingDirectory $s.Dir `
-            -RedirectStandardOutput $t.OutFile -RedirectStandardError $t.ErrFile `
-            -WindowStyle Hidden -PassThru
+        $t.Proc = Start-Process @sp
         $global:LabTaskTreePid = [int]$t.Proc.Id
     try { [LabClose.Con]::SetPid($global:LabTaskTreePid) } catch { }
         if ("$($s.Kind)" -eq "server") {
-            # The wrapper is the tree root: cmd.exe, with python and the engine
-            # under it. Stop-Server needs this id to free the card in one kill.
+            # The wrapper is the tree root: cmd.exe or /bin/sh, with python and
+            # the engine under it. Stop-Server needs this id to free the card in
+            # one kill.
             $script:RunProcId = [int]$t.Proc.Id
             $script:RunLauncherId = "$($s.Id)"
         }
@@ -412,7 +443,7 @@ function Backup-InstalledEngine([string]$exe, [string]$logFile) {
     try {
         $dir = Split-Path -Parent $exe
         $stamp = (Get-Date).ToString("yyyy-MM-dd-HHmm")
-        $bak = Join-Path $dir ("hyper-" + $stamp + ".exe")
+        $bak = Join-Path $dir ("hyper-" + $stamp + $script:ExeSuffix)
         Copy-Item -LiteralPath $exe -Destination $bak -Force
         try { [void](Add-EngineRow $bak "rollback" @() "") } catch { }
         try { [void](Prune-EngineRows) } catch { }
@@ -457,7 +488,7 @@ function Finish-Task([bool]$ok) {
     $t.Ended = Get-Date
     $t.Ok = $ok
     if (-not $ok -and $t.Proc -and -not $t.Proc.HasExited) {
-        try { & taskkill /PID $t.Proc.Id /T /F 2>$null | Out-Null } catch { }
+        Stop-LabProcessTree ([int]$t.Proc.Id)
     }
     if ($ok -and $t.Post -and -not $t.PostDone) {
         $t.PostDone = $true
@@ -509,7 +540,7 @@ function Stop-RunTreeNow {
     $id = 0
     try { $id = [int]$global:LabTaskTreePid } catch { }
     if ($id -gt 0) {
-        try { & taskkill /PID $id /T /F 2>$null | Out-Null } catch { }
+        Stop-LabProcessTree $id
     }
     $global:LabTaskTreePid = 0
     try { [LabClose.Con]::SetPid(0) } catch { }
@@ -523,8 +554,8 @@ function Kill-Task {
     $script:LaunchPrep = $null
     if ($t.Swap) { $script:Pending = $null }   # the wait is the task: cancelling it cancels the launch
     if ($t.Proc -and -not $t.Proc.HasExited) {
-        # A partly dead tree makes taskkill report the dead child on stderr.
-        try { & taskkill /PID $t.Proc.Id /T /F 2>$null | Out-Null } catch { }
+        # A partly dead tree must not stop the rest of the stop.
+        Stop-LabProcessTree ([int]$t.Proc.Id)
     }
     $global:LabTaskTreePid = 0
     try { [LabClose.Con]::SetPid(0) } catch { }
@@ -767,10 +798,10 @@ function Launch-Task($m) {
     if ($pack -and ((-not (Test-TokenizerPack $tok)) -or (Test-TokenizerStale $tok "$($m.gguf)"))) {
         $firstStart = $true
         $stages += @{ Kind = "proc"; Name = "tokenizer"; File = (Get-LabPython); Dir = $Root
-                      Args = @("-u", (Join-Path $Root "tools\strata_tokenizer.py"), "--gguf", $m.gguf, "--out", $pack) }
+                      Args = @("-u", (Join-Path $Root "tools/strata_tokenizer.py"), "--gguf", $m.gguf, "--out", $pack) }
     }
     $stages += @{ Kind = "server"; Name = "server"; File = (Get-LabPython); Dir = $Root
-                  Args = @("-u", (Join-Path $Root "serve\server.py"), "--engine", "strata",
+                  Args = @("-u", (Join-Path $Root "serve/server.py"), "--engine", "strata",
                            "--config", $cfgPath, "--port", "$($m.port)")
                   Port = [int]$m.port; Id = "$($m.id)" }
     $title = "Starting " + $m.title
@@ -1074,8 +1105,8 @@ function Get-CmakeGenerator([string]$dir) {
 }
 
 function Get-VisionSource {
-    foreach ($c in @((Join-Path $LabHome "src\llama.cpp"), (Join-Path $Root "third_party\llama.cpp"), (Join-Path $Root "build-hyper\_deps\strata_llamacpp-src"), (Join-Path $Root "build\_deps\strata_llamacpp-src"))) {
-        if (Test-Path (Join-Path $c "tools\mtmd")) { return $c }
+    foreach ($c in @((Join-Path $LabHome "src/llama.cpp"), (Join-Path $Root "third_party/llama.cpp"), (Join-Path $Root "build-hyper/_deps/strata_llamacpp-src"), (Join-Path $Root "build/_deps/strata_llamacpp-src"))) {
+        if (Test-Path (Join-Path $c "tools/mtmd")) { return $c }
     }
     return ""
 }
@@ -1091,12 +1122,23 @@ function Start-CmakeTask([string]$source, [string]$title) {
     $plan = Get-BuildPlan $specs $b
     if ($plan.Blockers.Count -gt 0) { Toast $plan.Blockers[0]; return }
     $abs = $plan.Dir
-    $lines = @("@echo off", "cd /d `"$Root`"", "set `"CL=`"")
+    $win = Test-LabWindows
+    # One builder, two shells. The lines below are written in the shell of the
+    # OS this lab runs on; the commands inside them are the same.
+    $cmdText = {
+        param($arr)
+        if ($win) { return (Join-Args $arr) }
+        return ((@($arr) | ForEach-Object { Format-LabShellArg "$_" }) -join " ")
+    }
+    $lines = @()
+    if ($win) { $lines += @("@echo off", "cd /d `"$Root`"", "set `"CL=`"") }
+    else { $lines += @("#!/bin/sh", ("cd " + (Format-LabShellArg $Root) + " || exit 1"), "unset CL") }
     # A private Python may carry cmake and ninja from requirements.txt. Its folder
     # goes at the end of PATH, so a tool the user installed still wins.
     $venvScripts = Get-VenvScripts
     if ($venvScripts -and (Test-Path -LiteralPath $venvScripts)) {
-        $lines += ('set "PATH=%PATH%;' + $venvScripts + '"')
+        if ($win) { $lines += ('set "PATH=%PATH%;' + $venvScripts + '"') }
+        else { $lines += ('export PATH="$PATH:' + $venvScripts + '"') }
     }
     if ($plan.NeedsVcvars) {
         # Ninja needs cl.exe and the Windows SDK in this shell. vcvars64 comes
@@ -1118,12 +1160,17 @@ function Start-CmakeTask([string]$source, [string]$title) {
         $lines += "exit /b 1"
         $lines += ")"
     }
-    $dep = Join-Path $abs "_deps\strata_llamacpp-src"
+    $dep = Join-Path $abs "_deps/strata_llamacpp-src"
     $depDone = Join-Path $dep "CMakeLists.txt"
-    $lines += ('if exist "' + $dep + '" if not exist "' + $depDone + '" (')
-    $lines += ('attrib -r -s -h /s /d "' + $dep + '" >nul 2>&1')
-    $lines += ('rd /s /q "' + $dep + '" >nul 2>&1')
-    $lines += ')'
+    if ($win) {
+        $lines += ('if exist "' + $dep + '" if not exist "' + $depDone + '" (')
+        $lines += ('attrib -r -s -h /s /d "' + $dep + '" >nul 2>&1')
+        $lines += ('rd /s /q "' + $dep + '" >nul 2>&1')
+        $lines += ')'
+    } else {
+        $lines += ('if [ -d ' + (Format-LabShellArg $dep) + ' ] && [ ! -f ' + (Format-LabShellArg $depDone) +
+                   ' ]; then rm -rf ' + (Format-LabShellArg $dep) + '; fi')
+    }
     # The plan holds the source root; a task started from another source tree
     # (Settings S) swaps only that argument.
     $conf = @($plan.Configure)
@@ -1134,7 +1181,7 @@ function Start-CmakeTask([string]$source, [string]$title) {
     # configure therefore runs only when its command line differs from the last
     # one that succeeded; cmake --build still regenerates by itself when a
     # CMakeLists changes. The marker is written by the batch, after a success.
-    $confLine = (Join-Args $conf)
+    $confLine = (& $cmdText $conf)
     $marker = Join-Path $abs "strata-configure.txt"
     $sameConf = $false
     if ((Test-Path -LiteralPath (Join-Path $abs "CMakeCache.txt")) -and (Test-Path -LiteralPath $marker)) {
@@ -1144,20 +1191,26 @@ function Start-CmakeTask([string]$source, [string]$title) {
         $lines += "echo [stage] configure engine"
         $lines += "echo   settings unchanged since the last configure, skipped"
     } else {
-        $confTmp = Join-Path $env:TEMP ("hyper-lab-conf-" + $PID + ".txt")
+        $confTmp = Join-Path (Get-LabTemp) ("hyper-lab-conf-" + $PID + ".txt")
         Set-Content -LiteralPath $confTmp -Value $confLine -Encoding ASCII
         $lines += "echo [stage] configure engine"
         $lines += $confLine
-        $lines += "if errorlevel 1 exit /b 1"
-        $lines += ('copy /Y "' + $confTmp + '" "' + $marker + '" >nul')
+        if ($win) {
+            $lines += "if errorlevel 1 exit /b 1"
+            $lines += ('copy /Y "' + $confTmp + '" "' + $marker + '" >nul')
+        } else {
+            $lines += "if [ `$? -ne 0 ]; then exit 1; fi"
+            $lines += ("cp -f " + (Format-LabShellArg $confTmp) + " " + (Format-LabShellArg $marker))
+        }
     }
     $lines += "echo [stage] build engine"
-    $lines += (Join-Args $plan.Build)
-    $lines += "if errorlevel 1 exit /b 1"
-    if ($b.Vision -eq "1") {
+    $lines += (& $cmdText $plan.Build)
+    if ($win) { $lines += "if errorlevel 1 exit /b 1" }
+    else { $lines += "if [ `$? -ne 0 ]; then exit 1; fi" }
+    if ($b.Vision -eq "1" -and $win) {
         $vdir = Join-Path $Root "build-vision"
         $vg = Get-CmakeGenerator $vdir
-        $vconf = @("cmake", "-S", (Join-Path $Root "tools\vision"), "-B", $vdir, "-G", $vg.Generator)
+        $vconf = @("cmake", "-S", (Join-Path $Root "tools/vision"), "-B", $vdir, "-G", $vg.Generator)
         if ($vg.Generator -like "Visual Studio*") { $vconf += @("-A", $vg.Platform) }
         $vconf += @("-DCMAKE_BUILD_TYPE=Release")
         $ldir = Get-VisionSource
@@ -1166,7 +1219,7 @@ function Start-CmakeTask([string]$source, [string]$title) {
         # configure; a checkout that already carries it is left alone. A refusal
         # (a different llama.cpp version) is a warning, not a failed build.
         if ($ldir) {
-            $applier = Join-Path $Root "tools\vision\Add-Inkling2v.ps1"
+            $applier = Join-Path $Root "tools/vision/Add-Inkling2v.ps1"
             if (Test-Path $applier) {
                 $lines += "echo [stage] add the Inkling 2 projector"
                 $lines += ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $applier + '" -LlamaDir "' + $ldir +
@@ -1185,14 +1238,23 @@ function Start-CmakeTask([string]$source, [string]$title) {
         $lines += ":endbuild"
     }
     $lines += "echo [stage] install engine"
-    $depSrc = Join-Path $abs "_deps\strata_llamacpp-src"
-    $srcCache = Join-Path $LabHome "src\llama.cpp"
+    $depSrc = Join-Path $abs "_deps/strata_llamacpp-src"
+    $srcCache = Join-Path $LabHome "src/llama.cpp"
     if ($srcCache -and $depSrc) {
-        $lines += ('if not exist "' + $srcCache + '\ggml\CMakeLists.txt" if exist "' + $depSrc + '\ggml\CMakeLists.txt" xcopy /E /I /Q /Y "' + $depSrc + '" "' + $srcCache + '" >nul')
+        if ($win) {
+            $lines += ('if not exist "' + $srcCache + '\ggml\CMakeLists.txt" if exist "' + $depSrc + '\ggml\CMakeLists.txt" xcopy /E /I /Q /Y "' + $depSrc + '" "' + $srcCache + '" >nul')
+        } else {
+            $ggmlSrc = Join-Path $srcCache "ggml/CMakeLists.txt"
+            $ggmlDep = Join-Path $depSrc "ggml/CMakeLists.txt"
+            $lines += ('if [ ! -f ' + (Format-LabShellArg $ggmlSrc) + ' ] && [ -f ' + (Format-LabShellArg $ggmlDep) +
+                       ' ]; then mkdir -p ' + (Format-LabShellArg $srcCache) + ' && cp -R ' +
+                       (Format-LabShellArg $depSrc) + '/. ' + (Format-LabShellArg $srcCache) + '/; fi')
+        }
     }
-    $lines += "exit /b 0"
-    $bat = Join-Path $env:TEMP ("hyper-lab-build-" + $PID + ".bat")
-    Set-Content -Path $bat -Value $lines -Encoding ASCII
+    if ($win) { $lines += "exit /b 0" } else { $lines += "exit 0" }
+    $bat = Join-Path (Get-LabTemp) ("hyper-lab-build-" + $PID + $(if ($win) { ".bat" } else { ".sh" }))
+    if ($win) { Set-Content -Path $bat -Value $lines -Encoding ASCII }
+    else { [IO.File]::WriteAllText($bat, (($lines -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false)) }
 
     if (-not (Test-Path $Logs)) { New-Item -ItemType Directory -Path $Logs -Force | Out-Null }
     $buildLog = Join-Path $Logs ("build-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".log")
@@ -1251,8 +1313,8 @@ function Start-CmakeTask([string]$source, [string]$title) {
             }
             try { [void](Prune-EngineRows) } catch { }
         }
-        if ($b.Vision -eq "1") {
-            foreach ($c in @((Join-Path $Root "build-vision\bin\Release\strata-vision.exe"), (Join-Path $Root "build-vision\bin\strata-vision.exe"))) {
+        if ($b.Vision -eq "1" -and (Test-LabWindows)) {
+            foreach ($c in @((Join-Path $Root "build-vision/bin/Release/strata-vision.exe"), (Join-Path $Root "build-vision/bin/strata-vision.exe"))) {
                 if (Test-Path $c) {
                     $fresh = ((Get-Item $c).LastWriteTime -ge $started)
                     if ($fresh -or -not (Test-Path $VisionExe)) {
@@ -1268,7 +1330,8 @@ function Start-CmakeTask([string]$source, [string]$title) {
     $post = {
         & $installed
     }.GetNewClosure()
-    Start-Task $title @(@{ Kind = "proc"; Name = "cmake"; File = "cmd.exe"; Args = @("/c", $bat); Dir = $Root }) $post $buildLog
+    Start-Task $title @(@{ Kind = "proc"; Name = "cmake"; File = $(if ($win) { "cmd.exe" } else { "/bin/sh" });
+        Args = $(if ($win) { @("/c", $bat) } else { @($bat) }); Dir = $Root }) $post $buildLog
     # A finished build reports in the status line and leaves the user on the
     # page they are on. It never moves the page to Setup.
     if ($script:Task) { $script:Task.Build = $true }

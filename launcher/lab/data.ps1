@@ -53,7 +53,7 @@ function Select-FileDialog([string]$start, [string]$filter, [string]$title) {
 # the live log, and they are removed when the run stops. Nothing is kept.
 function Get-RunLogDir {
     if (Test-RunLogsOn) { return $Logs }
-    return (Join-Path (Join-Path $env:TEMP "HyperStrata") "lab-runs")
+    return (Join-Path (Join-Path (Get-LabTemp) "HyperStrata") "lab-runs")
 }
 
 function Get-RunLogFile([string]$id) {

@@ -72,10 +72,12 @@ function Get-VenvTool([string]$name) {
 # The Python on this PC, or "" when there is none. The Microsoft Store stub in
 # WindowsApps opens the Store instead of running Python, so it never counts.
 function Get-SystemPython {
-    $c = Get-Command python -ErrorAction SilentlyContinue
-    if ($c -and "$($c.Source)" -and "$($c.Source)" -notmatch 'WindowsApps') { return "$($c.Source)" }
-    $c = Get-Command py -ErrorAction SilentlyContinue
-    if ($c -and "$($c.Source)" -and "$($c.Source)" -notmatch 'WindowsApps') { return "$($c.Source)" }
+    $names = @("python", "py")
+    if (-not (Test-LabWindows)) { $names = @("python3", "python") }
+    foreach ($n in $names) {
+        $c = Get-Command $n -ErrorAction SilentlyContinue
+        if ($c -and "$($c.Source)" -and "$($c.Source)" -notmatch 'WindowsApps') { return "$($c.Source)" }
+    }
     return ""
 }
 
@@ -174,37 +176,74 @@ function Start-LabVenvTask {
     $venvPy = Get-VenvPython
     $dir = Join-Path $LabHome "setup"
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    $bat = Join-Path $dir "python.bat"
-    $lines = @(
-        "@echo off",
-        ('cd /d "' + $Root + '"'),
-        "echo [stage] private Python for the lab",
-        "echo the packages go into the lab folder, not into the Python on this PC",
-        ('if exist "' + $venvPy + '" goto :packages'),
-        ('"' + $sys + '" -m venv --system-site-packages "' + $venv + '"'),
-        "if errorlevel 1 goto :nopython",
-        "echo [stage] installing the packages",
-        ":packages",
-        ('"' + $venvPy + '" -m pip install --disable-pip-version-check --no-input --upgrade pip'),
-        ('"' + $venvPy + '" -m pip install --disable-pip-version-check --no-input -r "' + $req + '"'),
-        "if errorlevel 1 goto :nopip",
-        ('"' + $venvPy + '" -c "import jinja2, regex"'),
-        "if errorlevel 1 goto :nopip",
-        "echo [stage] private Python ready"
-    )
-    $lines += @(
-        "exit /b 0",
-        ":nopython",
-        "echo [ERROR] Python could not make the private environment.",
-        "echo [ERROR] Press Esc to use your own Python, or install Python 3.11+ and try again.",
-        "exit /b 1",
-        ":nopip",
-        "echo [ERROR] The packages did not install. Check the network, then press Enter to try again.",
-        "echo [ERROR] Press Esc to use your own Python and install requirements.txt there instead.",
-        "exit /b 1"
-    )
-    try { Set-Content -Path $bat -Value $lines -Encoding ASCII -ErrorAction Stop }
-    catch { Toast ("could not write the setup script: " + $_.Exception.Message); return }
+    $win = Test-LabWindows
+    $bat = Join-Path $dir $(if ($win) { "python.bat" } else { "python.sh" })
+    if ($win) {
+        $lines = @(
+            "@echo off",
+            ('cd /d "' + $Root + '"'),
+            "echo [stage] private Python for the lab",
+            "echo the packages go into the lab folder, not into the Python on this PC",
+            ('if exist "' + $venvPy + '" goto :packages'),
+            ('"' + $sys + '" -m venv --system-site-packages "' + $venv + '"'),
+            "if errorlevel 1 goto :nopython",
+            "echo [stage] installing the packages",
+            ":packages",
+            ('"' + $venvPy + '" -m pip install --disable-pip-version-check --no-input --upgrade pip'),
+            ('"' + $venvPy + '" -m pip install --disable-pip-version-check --no-input -r "' + $req + '"'),
+            "if errorlevel 1 goto :nopip",
+            ('"' + $venvPy + '" -c "import jinja2, regex"'),
+            "if errorlevel 1 goto :nopip",
+            "echo [stage] private Python ready"
+        )
+        $lines += @(
+            "exit /b 0",
+            ":nopython",
+            "echo [ERROR] Python could not make the private environment.",
+            "echo [ERROR] Press Esc to use your own Python, or install Python 3.11+ and try again.",
+            "exit /b 1",
+            ":nopip",
+            "echo [ERROR] The packages did not install. Check the network, then press Enter to try again.",
+            "echo [ERROR] Press Esc to use your own Python and install requirements.txt there instead.",
+            "exit /b 1"
+        )
+        try { Set-Content -Path $bat -Value $lines -Encoding ASCII -ErrorAction Stop }
+        catch { Toast ("could not write the setup script: " + $_.Exception.Message); return }
+        $stage = @{ Kind = "proc"; Name = "python"; File = "cmd.exe"; Args = @("/c", $bat); Dir = $Root }
+    } else {
+        # The same steps in /bin/sh: make the venv only when it is missing, then
+        # install the packages and prove the imports.
+        $q = { param($v) Format-LabShellArg "$v" }
+        $lines = @(
+            "#!/bin/sh",
+            ("cd " + (& $q $Root) + " || exit 1"),
+            "echo [stage] private Python for the lab",
+            "echo the packages go into the lab folder, not into the Python on this PC",
+            ("if [ ! -x " + (& $q $venvPy) + " ]; then"),
+            ("  " + (& $q $sys) + " -m venv --system-site-packages " + (& $q $venv) + " || {"),
+            "    echo [ERROR] Python could not make the private environment.",
+            "    echo [ERROR] Press Esc to use your own Python, or install Python 3.11+ and try again.",
+            "    exit 1",
+            "  }",
+            "fi",
+            "echo [stage] installing the packages",
+            ((& $q $venvPy) + " -m pip install --disable-pip-version-check --no-input --upgrade pip"),
+            ((& $q $venvPy) + " -m pip install --disable-pip-version-check --no-input -r " + (& $q $req) + " || {"),
+            "  echo [ERROR] The packages did not install. Check the network, then press Enter to try again.",
+            "  echo [ERROR] Press Esc to use your own Python and install requirements.txt there instead.",
+            "  exit 1",
+            "}",
+            ((& $q $venvPy) + " -c 'import jinja2, regex' || {"),
+            "  echo [ERROR] The packages did not install. Check the network, then press Enter to try again.",
+            "  echo [ERROR] Press Esc to use your own Python and install requirements.txt there instead.",
+            "  exit 1",
+            "}",
+            "echo [stage] private Python ready"
+        )
+        try { [IO.File]::WriteAllText($bat, (($lines -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false)) }
+        catch { Toast ("could not write the setup script: " + $_.Exception.Message); return }
+        $stage = @{ Kind = "proc"; Name = "python"; File = "/bin/sh"; Args = @($bat); Dir = $Root }
+    }
     $post = {
         $stamp = Get-VenvStampFile
         if ($stamp) {
@@ -225,8 +264,6 @@ function Start-LabVenvTask {
         }
         Toast "private Python ready: nothing was added to your own Python"
     }.GetNewClosure()
-    Start-Task "Making a private Python for the lab" @(
-        @{ Kind = "proc"; Name = "python"; File = "cmd.exe"; Args = @("/c", $bat); Dir = $Root }
-    ) $post
+    Start-Task "Making a private Python for the lab" @($stage) $post
     if ($script:Task) { $script:Task.Setup = $true }
 }

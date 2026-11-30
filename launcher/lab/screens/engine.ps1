@@ -98,7 +98,7 @@ function Write-EngineInstallNote([string]$what) {
 
 function Install-EngineFile([string]$src, $info) {
     if (-not $src -or -not (Test-Path -LiteralPath $src -PathType Leaf)) { Toast "that file does not exist"; return }
-    if ([IO.Path]::GetExtension($src).ToLowerInvariant() -ne ".exe") { Toast "point to hyper.exe, not a folder"; return }
+    if ((Split-Path -Leaf $src) -ne $script:ExeName) { Toast ("point to " + $script:ExeName + ", not a folder"); return }
     $same = $false
     try { $same = ((Resolve-Path -LiteralPath $src).Path -eq (Resolve-Path -LiteralPath $EngineOut).Path) } catch { }
     if ($same) { Toast "that is the installed engine already"; return }
@@ -159,13 +159,13 @@ function Request-EngineBuild([string]$src) {
 # One update flow: a dropped folder, exe or zip. Nothing here writes the model
 # catalog, the settings file, presets, packs, launchers or logs.
 function Get-EngineExeInFolder([string]$dir) {
-    foreach ($rel in @("hyper.exe", "build\hyper.exe", "build-hyper\Release\hyper.exe", "bin\Release\hyper.exe")) {
+    foreach ($rel in @($script:ExeName, $script:EngineRel, $script:LegacyEngineRel, "bin/Release/" + $script:ExeName)) {
         $p = Join-Path $dir $rel
         if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
     }
     $dist = Join-Path $dir "dist"
     if (Test-Path -LiteralPath $dist -PathType Container) {
-        $hit = @(Get-ChildItem -LiteralPath $dist -Filter "hyper.exe" -File -Recurse -ErrorAction SilentlyContinue |
+        $hit = @(Get-ChildItem -LiteralPath $dist -Filter $script:ExeName -File -Recurse -ErrorAction SilentlyContinue |
                  Sort-Object { $_.FullName.Length } | Select-Object -First 1)
         if ($hit.Count -gt 0) { return $hit[0].FullName }
     }
@@ -176,7 +176,7 @@ function Get-EngineExeInFolder([string]$dir) {
 # both builds the source, because an unzipped source tree usually carries an
 # old build\hyper.exe; the exe is named in the confirm.
 function Find-EngineUpdateTarget([string]$path) {
-    $none = @{ Kind = "none"; Path = ""; Reason = "that folder has no CMakeLists.txt and no hyper.exe: pick an engine source, hyper.exe or a .zip" }
+    $none = @{ Kind = "none"; Path = ""; Reason = ("that folder has no CMakeLists.txt and no " + $script:ExeName + ": pick an engine source, the engine file or a .zip") }
     if (-not $path) { $none.Reason = "no path was given"; return $none }
     $p = $path
     if (Test-Path -LiteralPath $p) {
@@ -185,10 +185,10 @@ function Find-EngineUpdateTarget([string]$path) {
     if (-not (Test-Path -LiteralPath $p)) { $none.Reason = "that path does not exist: " + $p; return $none }
     $item = Get-Item -LiteralPath $p -Force
     if (-not $item.PSIsContainer) {
-        if ([IO.Path]::GetExtension($p).ToLowerInvariant() -eq ".exe") {
+        if ((Split-Path -Leaf $p) -eq $script:ExeName) {
             return @{ Kind = "exe"; Path = $item.FullName; Reason = "" }
         }
-        $none.Reason = "point to an engine folder, hyper.exe, or a .zip"
+        $none.Reason = "point to an engine folder, " + $script:ExeName + ", or a .zip"
         return $none
     }
     $dir = $item.FullName

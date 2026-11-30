@@ -16,6 +16,8 @@ public delegate bool Handler(uint type);
 public static int TreePid = 0;
 static Handler _h;
 public static void Install() {
+    // A Unix process has no console control handler; its signals end the lab.
+    if (Environment.OSVersion.Platform == PlatformID.Unix) return;
     _h = new Handler(OnCtrl);
     SetConsoleCtrlHandler(_h, true);
 }
@@ -24,7 +26,10 @@ public static void KillTreeNow() {
     int pid = TreePid;
     if (pid <= 0) return;
     try {
-        var psi = new System.Diagnostics.ProcessStartInfo("taskkill.exe", "/PID " + pid + " /T /F");
+        // Windows: the whole tree. POSIX: the process group first.
+        var psi = Environment.OSVersion.Platform == PlatformID.Unix
+            ? new System.Diagnostics.ProcessStartInfo("/bin/kill", "-TERM -" + pid)
+            : new System.Diagnostics.ProcessStartInfo("taskkill.exe", "/PID " + pid + " /T /F");
         psi.UseShellExecute = false;
         psi.CreateNoWindow = true;
         var p = System.Diagnostics.Process.Start(psi);

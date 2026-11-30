@@ -23,6 +23,8 @@ $Root            = Split-Path -Parent $PSScriptRoot
 $CatalogDefaults = Join-Path $PSScriptRoot "models.json"
 $PresetsDefaults = Join-Path $PSScriptRoot "presets.json"
 $LabCode         = Join-Path $PSScriptRoot "lab"
+# The one file that knows the OS. Everything after this asks it.
+. (Join-Path $LabCode "platform.ps1")
 
 # Run-time data lives outside the source tree:
 #   <parent of the source>\hyper-lab\{models,logs,run,packs,backup,build.json}
@@ -36,9 +38,9 @@ $SettingsFile = Join-Path $LabHome "settings.json"
 $Logs        = Join-Path $LabHome "logs"
 $Packs       = Join-Path $LabHome "packs"
 $BackupDir   = Join-Path $LabHome "backup"
-$EngineOut   = Join-Path $Root "build\hyper.exe"
+$EngineOut   = Join-Path $Root $script:EngineRel
 $Engine      = $EngineOut
-$LegacyEngine = Join-Path $Root "build-hyper\Release\hyper.exe"
+$LegacyEngine = Join-Path $Root $script:LegacyEngineRel
 if (-not (Test-Path $Engine) -and (Test-Path $LegacyEngine)) { $Engine = $LegacyEngine }
 $VisionExe   = Join-Path $Root "build\hyper-vision.exe"
 $VisionLegacy = Join-Path $Root "build\strata-vision.exe"
@@ -162,7 +164,7 @@ namespace Lab32 {
     }
 }
 "@ -ErrorAction Stop
-    $script:WinOk = $true
+    $script:WinOk = Test-LabWindows
 } catch { }
 
 # Ctrl+C is a key, never an interrupt. TreatControlCAsInput is set before the
@@ -359,16 +361,19 @@ function Resize-LabConsoleWindow {
         $h = [Console]::WindowHeight
         $bw = [Console]::BufferWidth
         $bh = [Console]::BufferHeight
-        $maxW = [Console]::LargestWindowWidth
-        $maxH = [Console]::LargestWindowHeight
+        $m = Get-LabTermMax
+        $maxW = [int]$m.W
+        $maxH = [int]$m.H
     } catch { return }
     if ($w -lt 1 -or $h -lt 1) { return }
     # The size rule: a cramped window becomes at least 100x30, at most 120x38,
     # and never larger than this host allows. A window already larger is left
     # as the user set it; only its buffer is made to match.
     if ($w -lt 100 -or $h -lt 30) {
-        $tw = [Math]::Min(120, $maxW)
-        $th = [Math]::Min(38, $maxH)
+        $tw = 120
+        $th = 38
+        if ($maxW -gt 0) { $tw = [Math]::Min(120, $maxW) }
+        if ($maxH -gt 0) { $th = [Math]::Min(38, $maxH) }
         if ($tw -ge 100 -and $th -ge 30) { $w = $tw; $h = $th }
     }
     $state = @{ W = $w; H = $h; BufferW = $bw; BufferH = $bh }

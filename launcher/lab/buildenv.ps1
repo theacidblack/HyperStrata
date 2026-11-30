@@ -29,21 +29,30 @@ function Get-Specs {
     }
     if (-not $cc -and $gpu -and $vendor -eq "nvidia") {
         # The card name is the fallback only when the driver does not report a
-        # compute capability. Pascal (GTX 10, P100/P40) is 6.1 or 6.0 and is
-        # listed first so it never falls into a Turing match.
-        if ($gpu -match "GTX\s*10[0-9]{2}|P100|P40|Titan\s*X|Quadro\s*P") { $cc = "6.1" }
-        elseif ($gpu -match "RTX\s*50|B[0-9]{3}") { $cc = "12.0" }
-        elseif ($gpu -match "RTX\s*40|L4[0-9]|A[0-9]{2}") { $cc = "8.9" }
-        elseif ($gpu -match "RTX\s*30|A[0-9]{1,2}") { $cc = "8.6" }
-        elseif ($gpu -match "RTX\s*20|GTX\s*16|T[0-9]{3}") { $cc = "7.5" }
+        # compute capability. The long names come first where one contains
+        # another: A100 before A10, L40 before L4, B200 before B20. A card
+        # outside every pattern keeps an empty cc, and the lab asks for one.
+        if ($gpu -match "GB10|DGX\s*Spark") { $cc = "12.1" }
+        elseif ($gpu -match "RTX\s*PRO|RTX\s*50[0-9]{2}") { $cc = "12.0" }
+        elseif ($gpu -match "GB300|B300") { $cc = "10.3" }
+        elseif ($gpu -match "GB200|B200|B100") { $cc = "10.0" }
+        elseif ($gpu -match "Jetson\s*(T[0-9]{4}|Thor)") { $cc = "11.0" }
+        elseif ($gpu -match "H100|H200|H800|H20") { $cc = "9.0" }
+        elseif ($gpu -match "RTX\s*40|L40|L4") { $cc = "8.9" }
+        elseif ($gpu -match "A100|A30") { $cc = "8.0" }
+        elseif ($gpu -match "RTX\s*30|A4000|A5000|A6000|A40|A10|A16") { $cc = "8.6" }
+        elseif ($gpu -match "GTX\s*16|RTX\s*20|T4") { $cc = "7.5" }
+        elseif ($gpu -match "V100|Titan\s*V") { $cc = "7.0" }
+        elseif ($gpu -match "GTX\s*10[0-9]{2}|P100|P40|Titan\s*X|Quadro\s*P") { $cc = "6.1" }
     }
     $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
     $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 0)
     $arch = ""
     switch ($cc) {
         "6.0" { $arch = "60" } "6.1" { $arch = "61" } "7.0" { $arch = "70" } "7.2" { $arch = "72" }
-        "7.5" { $arch = "75" } "8.0" { $arch = "80" } "8.6" { $arch = "86" }
-        "8.9" { $arch = "89" } "9.0" { $arch = "90" } "12.0" { $arch = "120" }
+        "7.5" { $arch = "75" } "8.0" { $arch = "80" } "8.6" { $arch = "86" } "8.7" { $arch = "87" }
+        "8.8" { $arch = "88" } "8.9" { $arch = "89" } "9.0" { $arch = "90" } "10.0" { $arch = "100" }
+        "10.3" { $arch = "103" } "11.0" { $arch = "110" } "12.0" { $arch = "120" } "12.1" { $arch = "121" }
     }
     $recThreads = [math]::Max(1, [math]::Floor($cpu.NumberOfCores * 0.75))
     $archReal = $arch
@@ -182,11 +191,16 @@ function Get-CpuTopology {
         # One processor group is the limit of the classic API. A machine with
         # more than 64 logical processors spans groups and the masks would name
         # threads the engine cannot pin, so pinning is reported unavailable.
-        if ([LabCpuTopo]::GroupCount() -gt 1 -or [LabCpuTopo]::TotalLogical() -gt 64) {
-            $script:PinningReason = "more than 64 threads"
-            return $script:CpuTopo
+        if (Test-LabWindows) {
+            if ([LabCpuTopo]::GroupCount() -gt 1 -or [LabCpuTopo]::TotalLogical() -gt 64) {
+                $script:PinningReason = "more than 64 threads"
+                return $script:CpuTopo
+            }
+            $masks = @([LabCpuTopo]::CoreMasks())
+        } else {
+            $masks = @(Get-LabPosixCoreMasks)
+            if ($masks.Count -eq 0) { $script:PinningReason = "topology unreadable"; return $script:CpuTopo }
         }
-        $masks = @([LabCpuTopo]::CoreMasks())
     } catch {
         return $script:CpuTopo
     }
@@ -583,9 +597,15 @@ function Get-CudaToolkits {
     if ($null -ne $script:CudaToolkits) { return @($script:CudaToolkits) }
     $script:CudaToolkits = @()
     $roots = @()
-    $base = Join-Path $env:ProgramFiles "NVIDIA GPU Computing Toolkit\CUDA"
-    if (Test-Path $base) {
-        foreach ($d in @(Get-ChildItem $base -Directory -ErrorAction SilentlyContinue)) { $roots += $d.FullName }
+    if (Test-LabWindows) {
+        $base = Join-Path $env:ProgramFiles "NVIDIA GPU Computing Toolkit\CUDA"
+        if (Test-Path $base) {
+            foreach ($d in @(Get-ChildItem $base -Directory -ErrorAction SilentlyContinue)) { $roots += $d.FullName }
+        }
+    } else {
+        # Linux keeps each toolkit in /usr/local/cuda-X.Y, with /usr/local/cuda as a link.
+        foreach ($d in @(Get-ChildItem -Path "/usr/local" -Directory -ErrorAction SilentlyContinue |
+                         Where-Object { $_.Name -like "cuda*" })) { $roots += $d.FullName }
     }
     if ($env:CUDA_PATH) { $roots += $env:CUDA_PATH }
     $seen = @{}
@@ -594,7 +614,8 @@ function Get-CudaToolkits {
         if (-not $r) { continue }
         $key = "$r".ToLowerInvariant()
         if ($seen.ContainsKey($key)) { continue }
-        $nv = Join-Path $r "bin\nvcc.exe"
+        if (Test-LabWindows) { $nv = Join-Path (Join-Path $r "bin") "nvcc.exe" }
+        else { $nv = Join-Path (Join-Path $r "bin") "nvcc" }
         if (-not (Test-Path -LiteralPath $nv)) { continue }
         $seen[$key] = $true
         $ver = (Split-Path -Leaf $r) -replace '^v', ''
@@ -735,7 +756,7 @@ function Get-BuildPlan($specs, $b) {
             $names = (($archList[0..($archList.Count - 2)]) -join ", ") + " and " + $archList[$archList.Count - 1]
             $installNote = "this build installs for arch " + $names + " and replaces this PC's engine"
         } elseif ($archList.Count -eq 1) {
-            $installNote = "this build installs to build\hyper.exe for arch " + $archList[0]
+            $installNote = "this build installs to " + $script:EngineRel + " for arch " + $archList[0]
         }
     }
     $needsSm60 = $false
@@ -895,9 +916,9 @@ function Get-BuildPlan($specs, $b) {
     if ($gen -eq "vs") { $build += @("--config", "Release") }
     $build += @("--target", "hyper", "--parallel", "$($b.Jobs)")
 
-    $exe = Join-Path $abs "hyper.exe"
-    $alt = Join-Path $abs "Release\hyper.exe"
-    if ($gen -eq "vs") { $exe = Join-Path $abs "Release\hyper.exe"; $alt = Join-Path $abs "hyper.exe" }
+    $exe = Join-Path $abs $script:ExeName
+    $alt = Join-Path (Join-Path $abs "Release") $script:ExeName
+    if ($gen -eq "vs") { $exe = Join-Path (Join-Path $abs "Release") $script:ExeName; $alt = Join-Path $abs $script:ExeName }
 
     if ($pick -and $needsSm60) {
         $notes += ("sm_" + (($bases | Measure-Object -Minimum).Minimum) + " is below 7.5, so CUDA 13.x cannot compile it: this plan uses CUDA " + $pick.Version + ", the newest toolkit that lists the arch.")

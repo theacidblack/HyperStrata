@@ -141,7 +141,7 @@ function Screen-Build($lay) {
     [void]$body.Add((Field "dir" ((C $script:Warn $plan.DirName) + (Mute ("   " + $cfg)))))
     if (Test-Path $script:Engine) {
         $e = Get-Item $script:Engine
-        [void]$body.Add((Field "installed" ((C $script:Ok "build\hyper.exe") + (Mute ("   " + [math]::Round($e.Length / 1MB, 1) + " MB   built " + $e.LastWriteTime.ToString("dd MMM HH:mm"))))))
+        [void]$body.Add((Field "installed" ((C $script:Ok $script:EngineRel) + (Mute ("   " + [math]::Round($e.Length / 1MB, 1) + " MB   built " + $e.LastWriteTime.ToString("dd MMM HH:mm"))))))
     } else {
         [void]$body.Add((Field "installed" (C $script:Bad "not built yet")))
     }

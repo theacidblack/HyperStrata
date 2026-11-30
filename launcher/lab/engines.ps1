@@ -7,14 +7,25 @@
 # screens, the build plan and the launch guard never disagree.
 # ---------------------------------------------------------------------------
 
-# The consumer card lanes this engine supports. One table for the lab.
+# The card lanes this engine can build for. One table for the lab.
+# The lane is the CUDA architecture number; the name is what the card is called.
+# 61 and 70 need CUDA 12.x and STRATA_EXPERIMENTAL_SM60. 75 and newer build on
+# CUDA 13. 110 and 121 are aarch64 devices (Jetson Thor, DGX Spark): the build
+# must run on the device itself.
 function Get-EngineArchTable {
     return [ordered]@{
-        "61"  = "GTX 10"
-        "75"  = "GTX 16, RTX 20"
-        "86"  = "RTX 30"
-        "89"  = "RTX 40"
+        "61"  = "GTX 10, P100"
+        "70"  = "V100 (experimental)"
+        "75"  = "GTX 16, RTX 20, T4"
+        "80"  = "A100, A30"
+        "86"  = "RTX 30, A10, A40"
+        "89"  = "RTX 40, L4, L40"
+        "90"  = "H100, H200"
+        "100" = "B100, B200"
+        "103" = "B300, GB300"
+        "110" = "Jetson Thor (aarch64)"
         "120" = "RTX 50"
+        "121" = "GB10, DGX Spark (aarch64)"
     }
 }
 
@@ -85,7 +96,7 @@ function Get-EnginesFilePath {
 function Get-EngineOutPath {
     $p = "$EngineOut"
     if (-not $p) { $p = "$script:Engine" }
-    if (-not $p) { $p = Join-Path $Root "build\hyper.exe" }
+    if (-not $p) { $p = Join-Path $Root $script:EngineRel }
     return $p
 }
 

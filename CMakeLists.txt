@@ -90,7 +90,7 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
 endif()
 
 if(NOT STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
-  message(WARNING "No GPU backend is on: the hyper engine target and the GPU tests are not built. Configure with -DSTRATA_ENABLE_CUDA=ON for an NVIDIA card.")
+  message(WARNING "No GPU backend is on. The hyper engine is CUDA only and is not built here; only the CPU helper targets are. Configure with -DSTRATA_ENABLE_CUDA=ON for an NVIDIA card.")
 endif()
 
 # The architectures this binary carries, for src/core/device.cu (compiled_gpu_archs() and cuda_arch_problem()).
@@ -352,6 +352,25 @@ if(STRATA_NATIVE_EXPERTS OR STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       FetchContent_Populate(strata_llamacpp)
     endif()
     set(_strata_gg ${strata_llamacpp_SOURCE_DIR}/ggml)
+
+    # MSVC has no /arch:SSE4.2 switch, and the pinned ggml asks for it whenever
+    # GGML_SSE42 is on.  That is exactly the STRATA_ISA_FLOOR=none build, so the
+    # one setting meant for a sub-AVX CPU could not configure at all.  x64 has
+    # SSE2 as its baseline and MSVC emits SSE4.2 intrinsics without an /arch
+    # switch, so the flag goes and the GGML_SSE42 define stays.  The patch is
+    # idempotent: it only replaces text that is still there.
+    if(MSVC AND STRATA_ISA_FLOOR STREQUAL "none")
+      set(_strata_ggml_cpu_cmake "${_strata_gg}/src/ggml-cpu/CMakeLists.txt")
+      if(EXISTS "${_strata_ggml_cpu_cmake}")
+        file(READ "${_strata_ggml_cpu_cmake}" _strata_ggml_cpu_text)
+        string(REPLACE "list(APPEND ARCH_FLAGS /arch:SSE4.2)"
+          "# MSVC has no /arch:SSE4.2: the SSE4.2 intrinsics use the x64 baseline"
+          _strata_ggml_cpu_patched "${_strata_ggml_cpu_text}")
+        if(NOT _strata_ggml_cpu_patched STREQUAL _strata_ggml_cpu_text)
+          file(WRITE "${_strata_ggml_cpu_cmake}" "${_strata_ggml_cpu_patched}")
+        endif()
+      endif()
+    endif()
   endif()
 endif()
 

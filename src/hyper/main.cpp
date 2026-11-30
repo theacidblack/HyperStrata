@@ -11,7 +11,6 @@
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/device.hpp"
-#include "strata/kernels/cpu/pool.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
@@ -1730,6 +1729,34 @@ bool parse_index_list(const std::string& spec, int total, const char* one, const
     return true;
 }
 
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+// One representative logical processor per physical core, read from sysfs.  An
+// SMT pair shares thread_siblings_list, so the lowest allowed member stands for
+// the pair.  The CPU expert library has a richer reader, but the engine does not
+// link that library; this is the one list it needs.
+std::vector<int> linux_physical_cores(const cpu_set_t& allowed) {
+    std::vector<int> cores;
+    std::vector<int> seen;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed)) continue;
+        const std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
+                                 "/topology/thread_siblings_list";
+        int sibling = cpu;
+        if (FILE* f = std::fopen(path.c_str(), "r")) {
+            if (std::fscanf(f, "%d", &sibling) != 1) sibling = cpu;
+            std::fclose(f);
+        }
+        bool duplicate = false;
+        for (const int s : seen)
+            if (s == sibling) duplicate = true;
+        if (duplicate) continue;
+        seen.push_back(sibling);
+        cores.push_back(cpu);
+    }
+    return cores;
+}
+#endif
+
 void apply_cpu_affinity(const std::string& cores_spec, const std::string& threads_spec) {
     const bool want_cores = !cores_spec.empty();
     const bool want_threads = !threads_spec.empty();
@@ -1905,8 +1932,13 @@ void apply_cpu_affinity(const std::string& cores_spec, const std::string& thread
                      (int) allowed.size() - (int) chosen.size());
         return;
     }
-    const std::vector<int> cores =
-        strata::kernels::cpu::physical_cores(false, strata::kernels::cpu::PoolAffinity::All);
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+    // x86: physical cores, each with its first allowed logical processor.
+    const std::vector<int> cores = linux_physical_cores(allowed_set);
+#else
+    // ARM has no SMT pair to fold here: every allowed logical processor is a core.
+    const std::vector<int> cores = allowed;
+#endif
     const int total = (int) cores.size();
     if (cores.empty()) {
         std::fprintf(stderr, "hyper: CPU affinity: the CPU topology names no core, left as it is\n");

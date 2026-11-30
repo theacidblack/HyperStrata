@@ -28,7 +28,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
-#include <immintrin.h>
+#include <strata/platform/cpu_relax.hpp>
 #include <mutex>
 #include <new>
 #include <numeric>
@@ -5062,7 +5062,7 @@ void Engine::pool_loop() {
     for (;;) {
         const Clock::time_point t0 = Clock::now();
         while (pool_n_.load(std::memory_order_acquire) == 0 && Clock::now() - t0 < std::chrono::milliseconds(2))
-            _mm_pause();
+            strata::platform::cpu_relax();
         PoolJob job;
         {
             std::unique_lock<std::mutex> l(pool_m_);

@@ -29,7 +29,6 @@ The engine supports these lanes:
 | --- | --- | --- | --- |
 | GTX 10 series (Pascal), P100 | 6.0, 6.1 | `60`, `61` | CUDA 12.x only; 12.4 is proven |
 | V100 (Volta) | 7.0 | `70` | CUDA 12.x only |
-| Jetson Xavier | 7.2 | `72` | CUDA 12.x only; build on the device (aarch64) |
 | GTX 16 and RTX 20 series (Turing), T4 | 7.5 | `75` | CUDA 12.x or 13.x |
 | A100, A30 | 8.0 | `80` | CUDA 12.x or 13.x |
 | RTX 30 series (Ampere), A10, A40 | 8.6 | `86` | CUDA 12.x or 13.x |
@@ -38,8 +37,10 @@ The engine supports these lanes:
 | B100, B200, GB200 | 10.0 | `100` | CUDA 13.x |
 | B300, GB300 | 10.3 | `103` | CUDA 13.x |
 | RTX 50 series (Blackwell), RTX PRO Blackwell | 12.0 | `120` | CUDA 13.0 or newer; 12.8 crashed on long prompts |
-| Jetson Thor | 11.0 | `110` | CUDA 13.x; build on the device (aarch64) |
 | GB10 (DGX Spark) | 12.1 | `121` | CUDA 13.x; build on the device (aarch64) |
+
+The lab does not offer the two aarch64 Jetson modules, Xavier (`72`) and Thor (`110`). They need a
+build on the device and have never been verified; a card that reports one is refused.
 
 - The default is `120`. Set the value for your card, or the program runs on RTX 50 only.
 - A value with `-real` builds only the card's own code and no forward-compatible PTX. The lab
@@ -48,8 +49,7 @@ The engine supports these lanes:
 - A list builds for several cards, as `86;89`.
 - RTX 50 code needs CUDA 13.0 or newer. An older toolkit builds code that can fail on long
   prompts.
-- CUDA 13 removed `sm_60`, `sm_61`, `sm_70` and `sm_72`. A GTX 10, V100 or Xavier build needs a
-  CUDA 12.x toolkit.
+- CUDA 13 removed `sm_60`, `sm_61` and `sm_70`. A GTX 10 or V100 build needs a CUDA 12.x toolkit.
 - A value below `75` is refused unless `STRATA_EXPERIMENTAL_SM60=ON` is set. A value below `60`
   is always refused. `60`, `61`, `70` and `72` with the flag are the lanes below the floor.
 - The status per lane: PROVEN on `86` only; SUPPORTED-BY-CONFIG on all the others; EXPERIMENTAL

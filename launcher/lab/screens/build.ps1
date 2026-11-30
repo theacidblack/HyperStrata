@@ -28,8 +28,8 @@ function Add-BuildCmd($body, [string]$label, [string]$text, [int]$width) {
 function Get-ArchChoices($specs) {
     $card = "$($specs.ArchReal)"
     if (-not $card) { $card = "$($specs.Arch)" }
-    $me = "Current GPU (auto resolve)"
-    if ("$($specs.GPU)") { $me = "Current GPU: $($specs.GPU)" }
+    $me = "Current GPU (auto)"
+    if ("$($specs.GPU)") { $meNote = "this card: $($specs.GPU)" }
     $meNote = "this card"
     if ($card) { $meNote = "this card, arch $card" }
     return @(
@@ -37,17 +37,15 @@ function Get-ArchChoices($specs) {
         @("2", "Pascal P100", "60-real", "CUDA 12.x only"),
         @("3", "Pascal GTX 10", "61-real", "CUDA 12.x only"),
         @("4", "Volta V100", "70-real", "CUDA 12.x only"),
-        @("5", "Jetson Xavier", "72-real", "aarch64, build on the device"),
-        @("6", "Turing GTX 16 / RTX 20", "75-real", ""),
-        @("7", "Ampere A100 / A30", "80-real", ""),
-        @("8", "Ampere RTX 30 / A10 / A40", "86-real", ""),
-        @("9", "Ada RTX 40 / L4 / L40", "89-real", ""),
-        @("10", "Hopper H100 / H200", "90-real", ""),
-        @("11", "Blackwell B100 / B200", "100-real", "CUDA 13"),
-        @("12", "Blackwell B300 / GB300", "103-real", "CUDA 13"),
-        @("13", "Jetson Thor", "110-real", "aarch64, build on the device"),
-        @("14", "Blackwell RTX 50", "120-real", "CUDA 13"),
-        @("15", "GB10 / DGX Spark", "121-real", "aarch64, build on the device")
+        @("5", "Turing GTX 16 / RTX 20", "75-real", ""),
+        @("6", "Ampere A100 / A30", "80-real", ""),
+        @("7", "Ampere RTX 30 / A10 / A40", "86-real", ""),
+        @("8", "Ada RTX 40 / L4 / L40", "89-real", ""),
+        @("9", "Hopper H100 / H200", "90-real", ""),
+        @("10", "Blackwell B100 / B200", "100-real", "CUDA 13"),
+        @("11", "Blackwell B300 / GB300", "103-real", "CUDA 13"),
+        @("12", "Blackwell RTX 50", "120-real", "CUDA 13"),
+        @("13", "GB10 / DGX Spark", "121-real", "aarch64, build on the device")
     )
 }
 
@@ -318,7 +316,9 @@ function Screen-Build($lay) {
 
     [void]$body.Add("")
     [void]$body.Add((Section "GPU ARCHITECTURE"))
-    [void]$body.Add((Pad (Mute "1 is this card. 1-9 pick, p opens the full list with W/S and Enter.")))
+    # The key is on the page, not only in the bottom bar: a selector with no
+    # visible way in is a dead end.
+    [void]$body.Add((Pad ((KC "p") + "  pick from the full list" + (Mute "   or press 1-9"))))
     $choices = @(Get-ArchChoices $specs)
     $badPresets = @()
     foreach ($p in $choices) {
@@ -330,7 +330,7 @@ function Screen-Build($lay) {
     # never cut on a normal width.
     $half = [int][Math]::Ceiling($choices.Count / 2)
     $colW = [int][Math]::Floor($lay.Inner / 2)
-    $labW = [Math]::Max(12, $colW - 17)
+    $labW = [Math]::Max(12, $colW - 18)
     if ($lay.Medium) {
         for ($r = 0; $r -lt $half; $r++) {
             $line = ""
@@ -339,7 +339,7 @@ function Screen-Build($lay) {
                 $mark = "  "
                 if ($b.Arch -eq $p[2]) { $mark = (C $script:Ok "* ") }
                 $line += $mark + (C $script:Text (PadT "$($p[0])" 3)) + (C $script:Text (PadT $p[1] $labW)) +
-                         (Mute (PadT $p[2] 10)) + "  "
+                         " " + (Mute (PadT $p[2] 10)) + "  "
             }
             [void]$body.Add((Pad $line.TrimEnd()))
         }
@@ -347,7 +347,7 @@ function Screen-Build($lay) {
         foreach ($p in $choices) {
             $mark = "  "
             if ($b.Arch -eq $p[2]) { $mark = (C $script:Ok "* ") }
-            [void]$body.Add((Pad ($mark + (C $script:Text (PadT "$($p[0])" 3)) + (C $script:Text (PadT $p[1] 26)) + (Mute $p[2]))))
+            [void]$body.Add((Pad ($mark + (C $script:Text (PadT "$($p[0])" 3)) + (C $script:Text (PadT $p[1] 24)) + " " + (Mute $p[2]))))
         }
     }
     foreach ($x in $badPresets) { Add-BuildCmd $body "note" $x $lay.Inner }

@@ -61,7 +61,6 @@ The build carries code for the card it names, so the CUDA toolkit depends on the
 | --- | --- | --- |
 | GTX 10 series (Pascal), P100 | `61`, `60` | 12.x only. CUDA 13 has no code for this card. |
 | V100 (Volta) | `70` | 12.x only; experimental |
-| Jetson Xavier | `72` | 12.x only; aarch64, built on the device; experimental |
 | GTX 16 or RTX 20 series (Turing), T4 | `75` | 12.x or 13.x |
 | A100, A30 | `80` | 12.x or 13.x |
 | RTX 30 series (Ampere), A10, A40 | `86` | 12.x or 13.x |
@@ -70,12 +69,14 @@ The build carries code for the card it names, so the CUDA toolkit depends on the
 | B100, B200, GB200 | `100` | 13.x |
 | B300, GB300 | `103` | 13.x |
 | RTX 50 series (Blackwell), RTX PRO Blackwell | `120` | 13.0 or newer |
-| Jetson Thor | `110` | 13.x, and the build runs on that device |
 | GB10 (DGX Spark) | `121` | 13.x, and the build runs on that device |
+
+The lab does not offer the two aarch64 Jetson modules (Xavier `72`, Thor `110`). They need a build
+on the device and have never been verified, so a card that reports one is refused with a sentence.
 
 Only `86` (RTX 30) is proven on this rig: a build exists, a model ran, and the numbers were
 recorded. Every other lane builds from the same source; no run was measured here, so no speed
-is known for those cards. The `60`, `61`, `70` and `72` builds are experimental: they need a
+is known for those cards. The `60`, `61` and `70` builds are experimental: they need a
 CUDA 12.x toolkit and `-DSTRATA_EXPERIMENTAL_SM60=ON`.
 
 On Windows, a card at compute 7.5 or above uses the Visual Studio generator. A card below it

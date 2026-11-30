@@ -122,8 +122,11 @@ Use the value from `nvidia-smi`, not the card's marketing name, when it is prese
 
 If the driver does not report it, map the card's name: P100 -> 60; GTX 10 -> 61; V100 -> 70;
 GTX 16, RTX 20, T4 -> 75; A100, A30 -> 80; RTX 30, A10, A40 -> 86; RTX 40, L4, L40 -> 89;
-H100, H200 -> 90; B100, B200, GB200 -> 100; B300, GB300 -> 103; Jetson Thor -> 110;
+H100, H200 -> 90; B100, B200, GB200 -> 100; B300, GB300 -> 103;
 RTX 50, RTX PRO Blackwell -> 120; GB10, DGX Spark -> 121.
+
+Do not offer the two aarch64 Jetson modules, Xavier (`72`) and Thor (`110`). They need a build on
+the device, that build has never been made, and the lab refuses a card that reports one.
 
 The engine builds for every value in the table. The build and a run are proven here for `86`. Every
 other value is compile-only on this rig: no run and no speed number exists for it. Do not claim one.

@@ -81,8 +81,7 @@ $script:ScreenKeyMap = @{
             @{ Key = "o"; Action = "tuned"; HintKey = "o"; Hint = "tuned"; Class = "secondary" }
             @{ Key = "n"; Action = "new-build"; HintKey = "n"; Hint = "new"; Class = "secondary" }
             @{ Key = "x"; Action = "clean-build"; HintKey = "x"; Hint = "delete build folder (asks)"; Class = "destructive"; NeedsConfirm = $true }
-            @{ Key = "1-9"; Action = "preset"; HintKey = "1-9"; Hint = "preset"; Class = "secondary" }
-            @{ Key = "p"; Action = "pick-arch"; HintKey = "p"; Hint = "pick arch"; Class = "secondary" }
+            @{ Key = "p"; Action = "pick-arch"; HintKey = "p"; Hint = "pick arch"; Class = "primary" }
             @{ Key = "c"; Action = "cuda-arch"; HintKey = "c"; Hint = "cuda"; Class = "secondary" }
             @{ Key = "j"; Action = "jobs"; HintKey = "j"; Hint = "jobs"; Class = "secondary" }
             @{ Key = "f"; Action = "build-folder"; HintKey = "f"; Hint = "folder"; Class = "secondary" }
@@ -492,8 +491,11 @@ function Show-ArchCheck {
     CheckA "arch list keys are their list positions" (@(for ($i = 0; $i -lt $choices.Count; $i++) { if ("$($choices[$i][0])" -ne "$($i + 1)") { $false } }).Count -eq 0)
     $laneKeys = @($choices | Select-Object -Skip 1 | ForEach-Object { "$($_[2])" })
     CheckA "arch list names no lane twice" ((@($laneKeys | Sort-Object -Unique)).Count -eq $laneKeys.Count)
-    foreach ($lane in @("60", "61", "70", "72", "75", "80", "86", "89", "90", "100", "103", "110", "120", "121")) {
+    foreach ($lane in @("60", "61", "70", "75", "80", "86", "89", "90", "100", "103", "120", "121")) {
         CheckA ("arch list covers " + $lane) (@($laneKeys | Where-Object { $_ -match ("^" + $lane + "(-|$)") }).Count -gt 0)
+    }
+    foreach ($lane in @("72", "110")) {
+        CheckA ("arch list drops " + $lane) (@($laneKeys | Where-Object { $_ -match ("^" + $lane + "(-|$)") }).Count -eq 0)
     }
     $ok = ([int]$script:ArchBad -eq 0)
     if ($ok) { Write-Host ("archs ok: " + [int]$script:ArchChecks + " checks") }

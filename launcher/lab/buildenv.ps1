@@ -543,6 +543,16 @@ function Get-BuildBlockers($specs, $b) {
     if ($null -ne $ccn -and $ccn -lt 6.0) {
         $missing += ("compute capability " + $specs.CC + " is below 6.0; this engine needs a card at 6.0 or above")
     }
+    # The two Jetson modules need a build on the device and have never been run.
+    # The owner removed them from the offered list on 2026-11-30, so a card that
+    # reports one of these arches gets a sentence, not a build.
+    foreach ($lane in @(Get-ArchBases "$($b.Arch)")) {
+        if ($lane -eq "72" -or $lane -eq "110") {
+            $what = "Jetson Xavier"
+            if ($lane -eq "110") { $what = "Jetson Thor" }
+            $missing += ($what + " is not offered by this release; the build must run on the device and it has not been verified. Use a desktop or datacenter NVIDIA card")
+        }
+    }
     foreach ($x in @((Get-BuildPlan $specs $b).Blockers)) {
         if ($missing -notcontains $x) { $missing += $x }
     }

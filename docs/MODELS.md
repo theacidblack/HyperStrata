@@ -177,7 +177,6 @@ One row per file. Temperature 0, the standard read in [BENCH.md](BENCH.md), `--k
 | sm_60 | P100 | EXPERIMENTAL: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `60` | no |
 | sm_61 | GTX 10 | EXPERIMENTAL: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `61` | no |
 | sm_70 | V100 | EXPERIMENTAL: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `70` | no |
-| sm_72 | Jetson Xavier | EXPERIMENTAL: CUDA 12.x, the flag, aarch64, built on the device | no |
 | sm_75 | GTX 16, RTX 20, T4 | SUPPORTED-BY-CONFIG; the normal floor | no |
 | sm_80 | A100, A30 | SUPPORTED-BY-CONFIG | no |
 | sm_86 | RTX 30, A10, A40 | PROVEN | yes, this PC |
@@ -185,15 +184,17 @@ One row per file. Temperature 0, the standard read in [BENCH.md](BENCH.md), `--k
 | sm_90 | H100, H200, H800 | SUPPORTED-BY-CONFIG | no |
 | sm_100 | B100, B200, GB200 | SUPPORTED-BY-CONFIG; CUDA 13 | no |
 | sm_103 | B300, GB300 | SUPPORTED-BY-CONFIG; CUDA 13 | no |
-| sm_110 | Jetson Thor | SUPPORTED-BY-CONFIG; aarch64, built on the device | no |
 | sm_120 | RTX 50, RTX PRO Blackwell | SUPPORTED-BY-CONFIG; the build default | no |
 | sm_121 | GB10 (DGX Spark) | SUPPORTED-BY-CONFIG; aarch64, built on the device | no |
 
 Three words carry the status. PROVEN means a build and a run exist here: sm_86 only.
 SUPPORTED-BY-CONFIG means the build gate, the toolkit support and a real code path exist, but no
-run was made here. EXPERIMENTAL means the lane builds only with the opt-in flag: 60, 61, 70 and 72 (Jetson Xavier, aarch64).
+run was made here. EXPERIMENTAL means the lane builds only with the opt-in flag: 60, 61 and 70.
+The lab does not offer the two aarch64 Jetson modules, Xavier (`72`) and Thor (`110`): they need a
+build on the device, that build has never been made, and a card that reports one is refused.
 A value below 75 is refused unless `STRATA_EXPERIMENTAL_SM60=ON`; a value below 60 is always
-refused. A compile-only build is recorded for 60, 61, 70 and 72 on CUDA 12.4, and for 75, 80, 90, 100, 103, 110 and 121 on CUDA 13.3.
+refused. A compile-only build is recorded for 60, 61 and 70 on CUDA 12.4, and for 75, 80, 90, 100,
+103 and 121 on CUDA 13.3.
 
 A build with no architecture value targets sm_120 only. A user on a 20, 30 or 40 series card must
 name the card's value, or the engine stops at start with "this engine has no code for <GPU>".

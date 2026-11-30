@@ -32,14 +32,14 @@ function Get-EngineInfoCached {
 }
 
 function Get-EngineBackups {
-    return @(Get-ChildItem $BackupDir -Filter "hyper-*.exe" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    return @(Get-ChildItem $BackupDir -Filter ("hyper-*" + $script:ExeSuffix) -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
 }
 
 function Save-CurrentEngine {
     if (-not (Test-Path -LiteralPath $EngineOut)) { return "" }
     if (-not (Test-Path -LiteralPath $BackupDir)) { New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null }
     $tag = Get-Date -Format "yyyyMMdd-HHmmss"
-    $dest = Join-Path $BackupDir ("hyper-" + $tag + ".exe")
+    $dest = Join-Path $BackupDir ("hyper-" + $tag + $script:ExeSuffix)
     Copy-Item -LiteralPath $EngineOut -Destination $dest -Force
     return $dest
 }
@@ -386,7 +386,7 @@ function Use-EngineActions($kc) {
         return $true
     }
     if ($kc -eq "O") {
-        try { Start-Process explorer.exe -ArgumentList $LabHome } catch { }
+        Open-LabFolder $LabHome
         Toast ("opened " + $LabHome)
         return $true
     }
@@ -737,10 +737,10 @@ function Copy-EngineToInstalled([string]$src, [string]$out, [string]$want) {
     if (Test-Path -LiteralPath $out -PathType Leaf) {
         $at = Get-Date
         for ($i = 0; $i -lt 60; $i++) {
-            $cand = Join-Path $dir ("hyper-" + $at.AddMinutes($i).ToString("yyyy-MM-dd-HHmm") + ".exe")
+            $cand = Join-Path $dir ("hyper-" + $at.AddMinutes($i).ToString("yyyy-MM-dd-HHmm") + $script:ExeSuffix)
             if (-not (Test-Path -LiteralPath $cand)) { $bak = $cand; break }
         }
-        if (-not $bak) { $bak = Join-Path $dir ("hyper-" + $at.ToString("yyyy-MM-dd-HHmm") + ".exe") }
+        if (-not $bak) { $bak = Join-Path $dir ("hyper-" + $at.ToString("yyyy-MM-dd-HHmm") + $script:ExeSuffix) }
         try { Move-Item -LiteralPath $out -Destination $bak -ErrorAction Stop }
         catch {
             $bak = ""

@@ -139,7 +139,7 @@ function Open-ChatPage {
     if ($port -lt 1) { Toast "start a model first"; return }
     $url = "http://127.0.0.1:" + $port + "/"
     try {
-        Start-Process $url | Out-Null
+        Open-LabUrl $url
         Toast ("opened " + $url + " in your browser")
     } catch {
         Toast ("the browser did not open; type " + $url + " yourself")

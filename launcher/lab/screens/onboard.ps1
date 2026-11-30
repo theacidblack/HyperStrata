@@ -185,9 +185,9 @@ function Screen-Onboard($lay) {
     } else {
         [void]$body.Add((Field "installed" (C $script:Bad "not built yet")))
     }
-    $srcCache = Join-Path $LabHome "src\llama.cpp"
+    $srcCache = Join-Path $LabHome "src/llama.cpp"
     $srcShow = "fetched once on the first build"
-    if (Test-Path (Join-Path $srcCache "ggml\CMakeLists.txt")) { $srcShow = "local copy in src\llama.cpp" }
+    if (Test-Path (Join-Path $srcCache "ggml/CMakeLists.txt")) { $srcShow = "local copy in src\llama.cpp" }
     [void]$body.Add((Field "source" (C $script:Text $srcShow)))
     if ($plan -and "$($plan.InstallNote)") {
         [void]$body.Add((Field "this build" (C $script:Text (Trunc-End (One-Line "$($plan.InstallNote)") $room))))

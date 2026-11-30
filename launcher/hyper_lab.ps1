@@ -42,8 +42,8 @@ $EngineOut   = Join-Path $Root $script:EngineRel
 $Engine      = $EngineOut
 $LegacyEngine = Join-Path $Root $script:LegacyEngineRel
 if (-not (Test-Path $Engine) -and (Test-Path $LegacyEngine)) { $Engine = $LegacyEngine }
-$VisionExe   = Join-Path $Root "build\hyper-vision.exe"
-$VisionLegacy = Join-Path $Root "build\strata-vision.exe"
+$VisionExe   = Join-Path $Root "build/hyper-vision.exe"
+$VisionLegacy = Join-Path $Root "build/strata-vision.exe"
 if (-not (Test-Path $VisionExe) -and (Test-Path $VisionLegacy)) { $VisionExe = $VisionLegacy }
 $script:Engine = $Engine
 $script:VisionExe = $VisionExe
@@ -479,21 +479,21 @@ try { $Host.UI.RawUI.WindowTitle = "HyperStrata Lab" } catch { }
 . (Join-Path $LabCode "tasks.ps1")
 . (Join-Path $LabCode "migrate.ps1")
 . (Join-Path $LabCode "boot.ps1")
-. (Join-Path $LabCode "screens\dashboard.ps1")
-. (Join-Path $LabCode "screens\models.ps1")
-. (Join-Path $LabCode "screens\editor.ps1")
-. (Join-Path $LabCode "screens\build.ps1")
-. (Join-Path $LabCode "screens\experts.ps1")
-. (Join-Path $LabCode "screens\logs.ps1")
-. (Join-Path $LabCode "screens\server.ps1")
-. (Join-Path $LabCode "screens\arch.ps1")
-. (Join-Path $LabCode "screens\engine.ps1")
-. (Join-Path $LabCode "screens\onboard.ps1")
-. (Join-Path $LabCode "screens\context.ps1")
-. (Join-Path $LabCode "screens\settings.ps1")
-. (Join-Path $LabCode "screens\picker.ps1")
-. (Join-Path $LabCode "screens\task.ps1")
-. (Join-Path $LabCode "screens\setup.ps1")
+. (Join-Path $LabCode "screens/dashboard.ps1")
+. (Join-Path $LabCode "screens/models.ps1")
+. (Join-Path $LabCode "screens/editor.ps1")
+. (Join-Path $LabCode "screens/build.ps1")
+. (Join-Path $LabCode "screens/experts.ps1")
+. (Join-Path $LabCode "screens/logs.ps1")
+. (Join-Path $LabCode "screens/server.ps1")
+. (Join-Path $LabCode "screens/arch.ps1")
+. (Join-Path $LabCode "screens/engine.ps1")
+. (Join-Path $LabCode "screens/onboard.ps1")
+. (Join-Path $LabCode "screens/context.ps1")
+. (Join-Path $LabCode "screens/settings.ps1")
+. (Join-Path $LabCode "screens/picker.ps1")
+. (Join-Path $LabCode "screens/task.ps1")
+. (Join-Path $LabCode "screens/setup.ps1")
 . (Join-Path $LabCode "input.ps1")
 . (Join-Path $LabCode "main.ps1")
 
@@ -549,7 +549,7 @@ if ($ConfigTest) {
         $cat = Get-Catalog
         $m = $cat.models[0]
         $m.gguf = $path
-        $out = Join-Path $PSScriptRoot "run\_test.json"
+        $out = Join-Path $PSScriptRoot "run/_test.json"
         $pack = Initialize-ModelPack $m
         $tok = ""
         if ($pack) { $tok = Join-Path $pack "tokenizer" }

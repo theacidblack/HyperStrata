@@ -217,13 +217,15 @@ function Screen-Settings($lay) {
     [void]$body.Add((Section "LAB"))
     # One lab setting on its own row, in the same label column as the rest.
     [void]$body.Add((Field "refresh" ((C $script:Text "$tick s") + (Mute "   ") + (KC "T") + (Mute " changes"))))
-    $cmdState = "off"
-    $cmdTail = "   " + (KC "P") + (Mute " installs")
-    if (Test-HyperlabInstalled) {
-        $cmdState = "installed"
-        $cmdTail = "   " + (KC "P") + (Mute " removes")
+    if (Test-LabWindows) {
+        $cmdState = "off"
+        $cmdTail = "   " + (KC "P") + (Mute " installs")
+        if (Test-HyperlabInstalled) {
+            $cmdState = "installed"
+            $cmdTail = "   " + (KC "P") + (Mute " removes")
+        }
+        [void]$body.Add((Field "command" ((C $script:Text $cmdState) + $cmdTail)))
     }
-    [void]$body.Add((Field "command" ((C $script:Text $cmdState) + $cmdTail)))
     $logState = "off"
     if (Test-RunLogsOn) { $logState = "on" }
     [void]$body.Add((Field "run logs" ((C $script:Text $logState) + (Mute "   ") + (KC "L") + (Mute " toggles; off keeps no file after a run"))))
@@ -513,6 +515,7 @@ function Cycle-LabTick {
 }
 
 function Request-HyperlabCommand {
+    if (-not (Test-LabWindows)) { return }
     if (Test-HyperlabInstalled) {
         $act = {
             $e = Remove-HyperlabCommand
@@ -549,7 +552,7 @@ function Handle-SettingsKey($k) {
     if (Use-EngineActions $kc) { return $true }
     if ($kc -eq "V") { Open-EngineList; return $true }
     if ($kc -eq "T") { Cycle-LabTick; return $true }
-    if ($kc -eq "P") { Request-HyperlabCommand; return $true }
+    if ($kc -eq "P" -and (Test-LabWindows)) { Request-HyperlabCommand; return $true }
     if ($kc -eq "L") { Cycle-RunLogs; return $true }
     if ($kn -eq "Enter" -or $kc -eq "C") { Open-CorePick; return $true }
     if ($kc -eq "R") { Request-ResetLab; return $true }

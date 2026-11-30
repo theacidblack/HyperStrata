@@ -67,6 +67,11 @@ int device_count();
 // the runtime cannot describe it.
 bool device_summary(int ordinal, std::string& name, std::string& detail);
 
+// The card's compute capability as an int (86 for 8.6), or -1 when there is no such device or the runtime
+// cannot describe it.  Unlike device_info() this never throws for a card the binary has no code for, so a
+// listing can name the lane of every card on the machine.
+int device_cc(int ordinal);
+
 // STRATA_PRIMARY_DEVICE (generate.cpp): the ordinal the engine's own session runs on; 0 = the runtime's first
 // visible device (upstream's behavior).  The Windows HIP runtime enumerates the cards in a fixed order no
 // HIP_VISIBLE_DEVICES list can change (it only filters), so a PC whose faster card comes second could not run

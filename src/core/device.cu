@@ -5,7 +5,9 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::core {
@@ -99,6 +101,23 @@ std::string cuda_arch_problem(int ordinal) {
     static const std::vector<int> ptx = STRATA_CUDA_PTX_ARCHS;
     if (sass.empty() && ptx.empty()) return "";   // native/all/all-major: the build did not record a list
     const int card = p.major * 10 + p.minor;
+    // A binary that carries machine code for a lower major only would have every kernel JIT-compiled from PTX on
+    // this card.  The kernels' feature gates read the compiled arch while the launch parameters are chosen from
+    // the card's, so the fast paths would fall back or trap.  Refuse, unless the user asks for the JIT by name.
+    if (!sass.empty()) {
+        int best_major = -1;
+        for (const int a : sass) best_major = std::max(best_major, a / 10);
+        if (card / 10 > best_major) {
+            const char* allow = std::getenv("STRATA_ALLOW_PTX_JIT");
+            if (allow == nullptr || *allow == '\0' || *allow == '0') {
+                return "this engine carries machine code only for sm_" + std::to_string(best_major) +
+                       "x; the card is sm_" + std::to_string(card) +
+                       ", so every kernel would be compiled from PTX at load time and the fast paths would not "
+                       "match the code. Rebuild with arch " + std::to_string(card) +
+                       " (STRATA_ALLOW_PTX_JIT=1 overrides this refusal)";
+            }
+        }
+    }
     if (cuda_arch_runs(card, sass, ptx)) return "";
     // name what the binary carries; a virtual-only build has PTX and no SASS
     const std::vector<int>& built = sass.empty() ? ptx : sass;
@@ -145,6 +164,19 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
     name = p.name;
     detail = buf;
     return true;
+}
+
+int device_cc(int ordinal) {
+    cudaDeviceProp p{};
+    if (ordinal < 0 || ordinal >= device_count() || cudaGetDeviceProperties(&p, ordinal) != cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+#if defined(STRATA_USE_HIP)
+    return -1;   // HIP reports gfx targets, not a compute capability
+#else
+    return p.major * 10 + p.minor;
+#endif
 }
 
 }  // namespace strata::core

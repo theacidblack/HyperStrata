@@ -11,6 +11,7 @@
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/device.hpp"
+#include "strata/core/gpu_lane.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
@@ -2181,8 +2182,34 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "hyper %s, built for an unrecorded architecture; this card is sm_%d (%s)\n",
                          STRATA_VERSION, card, dev.name.c_str());
 #endif
+#if !defined(STRATA_USE_HIP)
+        // The driver must understand the CUDA version this binary was built against; below it, the first kernel
+        // launch fails with a runtime error that names no version.  Say both numbers before loading a model.
+        {
+            int driver = 0, runtime = 0;
+            if (cudaDriverGetVersion(&driver) == cudaSuccess && cudaRuntimeGetVersion(&runtime) == cudaSuccess &&
+                driver < runtime) {
+                throw std::runtime_error(
+                    "the NVIDIA driver supports CUDA " + std::to_string(driver / 1000) + "." +
+                    std::to_string(driver % 1000 / 10) + ", but this engine was built against CUDA " +
+                    std::to_string(runtime / 1000) + "." + std::to_string(runtime % 1000 / 10) +
+                    "; update the driver for this card");
+            }
+        }
+#endif
         if (const std::string why = strata::core::gpu_arch_problem(0); !why.empty())
             throw std::runtime_error(why);
+        // The lane says what this card can do, so a slow or a fallback run is explained before it starts
+        // rather than after the first token.  A card the engine has no lane for cannot be trusted with the
+        // rest of the startup, even when the build carried PTX for it.
+        {
+            const std::string lane = strata::core::gpu_lane_line(card);
+            if (!lane.empty()) std::fprintf(stderr, "hyper: lane: %s\n", lane.c_str());
+            const std::string note = strata::core::gpu_lane_note(card);
+            if (!note.empty()) std::fprintf(stderr, "hyper: sm_%d: %s\n", card, note.c_str());
+            const std::string stop = strata::core::gpu_start_problem({card, 0, dev.free_bytes, dev.total_bytes});
+            if (!stop.empty()) throw std::runtime_error(stop);
+        }
         const Clock::time_point t0 = Clock::now();
         loaded = Engine::open(o);
         Engine& engine = *loaded;

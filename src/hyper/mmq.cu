@@ -89,8 +89,9 @@ bool Mmq::fits(int type, int64_t w_rows, int64_t w_cols) {
     }
     if (w_cols % ggml_blck_size(t) != 0) return false;
     const bool fallback = w_rows % 128 != 0;
-    // MXFP4's instance is built for 12.0a on Blackwell (CMakeLists.txt): another Blackwell has no image of it
-    if (t == GGML_TYPE_MXFP4 && dev.cc >= GGML_CUDA_CC_BLACKWELL && dev.cc != GGML_CUDA_CC_BLACKWELL) return false;
+    // MXFP4's tiles are built only for the Blackwell targets that get an `a` image: CMakeLists.txt rewrites
+    // 12.0 and 12.1 to 12.0a and 12.1a.  10.x has no image in this build, so those files take the int8 tiles.
+    if (t == GGML_TYPE_MXFP4 && dev.cc != GGML_CUDA_CC_BLACKWELL && dev.cc != 1210) return false;
     for (int J = 8; J <= 128; J += 8) {
         const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config(t, J, fallback, dev.cc);
         if (c.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(c, dev.cc) <= dev.smpbo) return true;

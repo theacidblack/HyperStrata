@@ -4,6 +4,7 @@
 // without the model.  It is also the run-time half of the sm_120 policy: CMake refuses to COMPILE for another
 // architecture, and this refuses to RUN on one.
 #include "strata/core/device.hpp"
+#include "strata/core/gpu_lane.hpp"
 #include "strata/plan/plan.hpp"
 
 #include <cstdio>
@@ -58,6 +59,15 @@ int main(int argc, char** argv) {
             std::printf("device %d: %s\n  %s\n", ordinal, name.c_str(), detail.c_str());
             if (const std::string why = strata::core::gpu_arch_problem(ordinal); !why.empty())
                 std::printf("  cannot run: %s\n", why.c_str());
+#if !defined(STRATA_USE_HIP)
+            // The lane and its toolkit window, so the listing answers "can I build for this card".
+            const int cc = strata::core::device_cc(ordinal);
+            if (cc > 0) {
+                const std::string lane = strata::core::gpu_lane_line(cc);
+                std::printf("  lane: %s\n",
+                            lane.empty() ? strata::core::gpu_unknown_lane_text(cc).c_str() : lane.c_str());
+            }
+#endif
         }
         return 0;
     }
@@ -76,6 +86,19 @@ int main(int argc, char** argv) {
         std::printf("  multiprocessors     %d\n", d.multi_processor_count);
         std::printf("  VRAM total / free   %s / %s\n", human(d.total_bytes).c_str(), human(d.free_bytes).c_str());
         std::printf("  driver / runtime    %d / %d\n", d.driver_version, d.runtime_version);
+#if !defined(STRATA_USE_HIP)
+        // The lane this card falls in, with its own limits and the toolkit window that compiles it.
+        {
+            const int card_cc = d.cc_major * 10 + d.cc_minor;
+            const std::string lane = strata::core::gpu_lane_line(card_cc);
+            if (lane.empty())
+                std::printf("  lane                %s\n", strata::core::gpu_unknown_lane_text(card_cc).c_str());
+            else
+                std::printf("  lane                %s\n", lane.c_str());
+            const std::string note = strata::core::gpu_lane_note(card_cc);
+            if (!note.empty()) std::printf("  lane note           %s\n", note.c_str());
+        }
+#endif
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         // #468 #461: which HIP runtime this process loaded - the one beside the exe, or an AMD driver's System32 copy
         if (HMODULE h = GetModuleHandleA("amdhip64_7.dll")) {
@@ -91,6 +114,14 @@ int main(int argc, char** argv) {
         std::printf("  card free           %s\n", human(d.free_bytes).c_str());
         std::printf("  plan + KV vs free   %s\n",
                     plan.vram_budget <= d.free_bytes ? "FITS" : "*** DOES NOT FIT ***");
+#if !defined(STRATA_USE_HIP)
+        // The same question through the lane table, so the answer is a sentence with the numbers, and a
+        // GB10 is judged against its shared pool rather than the runtime's free figure.
+        if (const std::string why = strata::core::gpu_lane_memory_problem(
+                d.cc_major * 10 + d.cc_minor, plan.vram_budget, d.free_bytes, d.total_bytes);
+            !why.empty())
+            std::printf("  %s\n", why.c_str());
+#endif
 
         if (selftest) {
             // Exercise the arena for real: allocate, write from the host, read back, and check the poison

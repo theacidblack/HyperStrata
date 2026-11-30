@@ -2,7 +2,8 @@
 
 This page is for a PC that has never built a program and has never run a language model.
 You do not type commands. You install five things, download one model file, and press keys in
-one window.
+one window. On Linux the same lab starts from `hyper_lab.sh`; the steps are in
+[BUILD.md](BUILD.md) section 5.
 
 The short path is [QUICKSTART.md](QUICKSTART.md). This page is the same path with every click
 named and every download linked.
@@ -12,7 +13,7 @@ named and every download linked.
 | item | minimum | the target |
 | --- | --- | --- |
 | system | Windows 10 or 11, 64-bit | Windows 11 |
-| card | NVIDIA, compute 6.1 or newer | RTX 30 with 8 GB |
+| card | NVIDIA, compute 6.0 or newer (6.0, 6.1, 7.0 and 7.2 are experimental) | RTX 30 with 8 GB |
 | memory | 16 GB RAM | 32 GB RAM |
 | disk | 10 GB for the build, plus up to 30 GB for a model (25 GB covers Q4) | 60 GB free |
 | network | one 36 MB source download during the build, plus the pinned Python packages on the first run | |

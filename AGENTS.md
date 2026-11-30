@@ -125,9 +125,8 @@ GTX 16, RTX 20, T4 -> 75; A100, A30 -> 80; RTX 30, A10, A40 -> 86; RTX 40, L4, L
 H100, H200 -> 90; B100, B200, GB200 -> 100; B300, GB300 -> 103; Jetson Thor -> 110;
 RTX 50, RTX PRO Blackwell -> 120; GB10, DGX Spark -> 121.
 
-The engine builds for every value in the table. The build and the architecture check are proven
-here for `61` and `86`. No run on other hardware has happened on this rig, so no speed number
-exists for those cards. Do not claim one.
+The engine builds for every value in the table. The build and a run are proven here for `86`. Every
+other value is compile-only on this rig: no run and no speed number exists for it. Do not claim one.
 
 CUDA 13 removed `sm_60`, `sm_61` and `sm_70`. A Pascal or Volta build needs a CUDA 12.x toolkit
 (12.4 is proven), the flag `-DSTRATA_EXPERIMENTAL_SM60=ON`, and the value with no `-real`.

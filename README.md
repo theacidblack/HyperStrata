@@ -1,6 +1,7 @@
 # HyperStrata
 
-HyperStrata is an experimental local-inference engine for one Windows PC with one NVIDIA card.
+HyperStrata is an experimental local-inference engine for one PC, Windows or Linux, with one NVIDIA
+card.
 It runs one engine, `hyper`, for three model families: Qwen3.6-35B-A3B and its distills, Flint
 40B-A2.5B, and Inkling-2-Mini. It holds a 131072-token context on an 8 GB card with 32 GB of
 system RAM. A PC with 16 GB of RAM runs it more slowly, and the lab says so before a model
@@ -20,8 +21,9 @@ Four parts, one tree.
 | lab | the terminal window, in `launcher/`. `hyper_lab.bat` on Windows and `hyper_lab.sh` on Linux start the same screens: it builds, edits models, starts the server and shows speed and heat. |
 | docs | this page and `docs/`. The engine options, the models, the builds and the records. |
 
-One binary, `hyper.exe`, runs all three families. Only CUDA is supported and tested here. On CUDA
-the KV cache is q4_0 by default, the lab sets the context to 131072 and the prompt batch to 1024.
+One binary, `hyper.exe`, runs all three families. Only CUDA is supported and tested here: there is
+no CPU-only engine, and a PC with no NVIDIA card is refused at start. On CUDA the KV cache is q4_0
+by default, the lab sets the context to 131072 and the prompt batch to 1024.
 The engine's own default context is 8192, so a hand-written command must pass `--max-context`.
 
 The engine core is experimental. Flags, run-config fields and environment names can change

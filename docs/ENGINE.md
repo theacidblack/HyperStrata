@@ -216,6 +216,7 @@ That line is the only source for a speed number on this project.
   and the binary holds code for the CUDA architectures you name.
 - One card by default. `--layer-split` spreads the layers across the CUDA devices the process
   sees.
-- Core pinning is Windows only.
+- Core pinning works on Windows and Linux. On Linux the engine reads the NUMA node and the
+  sibling lists from sysfs and pins the process there.
 - The engine loads one model at a time. The server serialises requests or batches them; it does
   not hold two models.

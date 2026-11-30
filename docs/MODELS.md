@@ -139,6 +139,10 @@ card, so the expert cache decides the speed.
 holds more of the model and needs less RAM. The engine's own advice is in
 [ENGINE.md](ENGINE.md#memory-placement).
 
+A card below 5 GiB is refused at start, before the engine loads: the dense weights, the `q4_0` KV
+cache at 131072 and the scratch need about 3.7 GiB before one expert is placed. A 6 GiB card loads
+and holds about a tenth of the experts, and the lab says so once at start. 8 GiB is the target.
+
 ## Test matrix
 
 One row per file. Temperature 0, the standard read in [BENCH.md](BENCH.md), `--kv q4_0`, context

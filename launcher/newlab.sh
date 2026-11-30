@@ -7,6 +7,15 @@ HERE="$(cd "$(dirname "$0")" && pwd)/newlab"
 VENV="${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv"
 MARKER="$VENV/.hyperstrata-lab-v1"
 
+# Windows shells (Git Bash, MSYS, Cygwin) are not the Linux path: the venv layout differs and the
+# batch file is the right entry there. Point at it instead of building a broken environment.
+case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*)
+        echo "hyper lab: this is the Linux/macOS launcher. On Windows, run newlab.bat." >&2
+        exit 1
+        ;;
+esac
+
 py_ok() {
     command -v "$1" >/dev/null 2>&1 &&
         "$1" -c 'import sys; raise SystemExit(sys.version_info < (3, 11))' >/dev/null 2>&1

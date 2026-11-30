@@ -224,7 +224,6 @@ int stay_near(const std::vector<std::pair<const uint8_t*, size_t>>& spans, const
 #endif
 }
 
-#ifdef _WIN32
 // A byte of every page of a span of the mapped files, read: its pages come into this process.
 void touch_pages(const uint8_t* p, size_t n);
 
@@ -245,6 +244,25 @@ void warm_stream(const std::vector<std::pair<const uint8_t*, size_t>>& spans, co
 #ifdef _WIN32
     std::vector<HANDLE> files(prefetch ? 0 : model.paths().size(), INVALID_HANDLE_VALUE);
     std::vector<uint8_t> buf(prefetch ? 0 : kChunk);
+#elif defined(__linux__)
+    // Linux reads every window with pread before it touches the pages, so the buffer is
+    // always made: the prefetch branch below uses madvise and never fills it.
+    std::vector<int> files(prefetch ? 0 : model.paths().size(), -1);
+    std::vector<uint8_t> buf(kChunk);
+    struct FdCloser {
+        std::vector<int>& fds;
+        ~FdCloser() { for (int fd : fds) if (fd >= 0) ::close(fd); }
+    } closer{files};
+#else
+    // No read-ahead on this system: touch the pages the mapping will read.
+    (void) prefetch;
+    (void) model;
+    for (size_t si = first; si < last && !quit.load(std::memory_order_relaxed); ++si) {
+        const auto& s = spans[si];
+        touch_pages(s.first, s.second);
+        if (prog) prog->add(s.second);
+    }
+    return;
 #endif
     for (size_t si = first; si < last && !quit.load(std::memory_order_relaxed); ++si) {
         const auto& s = spans[si];
@@ -284,12 +302,43 @@ void warm_stream(const std::vector<std::pair<const uint8_t*, size_t>>& spans, co
             touch_pages(s.first + at, n);
             if (prog) prog->add(n);
         }
-#else
-        (void) prefetch;
-        constexpr size_t kWindow = size_t(16) << 20;
-        for (size_t at = 0; at < s.second; at += kWindow) {
+#elif defined(__linux__)
+        if (prefetch) {
+            // madvise wants a page boundary; the span's first page is mapped already.
+            static const size_t page = (size_t) ::sysconf(_SC_PAGESIZE);
+            for (size_t at = 0; at < s.second; at += kBatch) {
+                if (quit.load(std::memory_order_relaxed)) return;
+                const size_t n = std::min(kBatch, s.second - at);
+                const size_t p = (size_t) (s.first + at);
+                const size_t base = p & ~(page - 1);
+                ::madvise((void*) base, (p - base) + n, MADV_WILLNEED);
+                touch_pages(s.first + at, n);
+                if (prog) prog->add(n);
+            }
+            continue;
+        }
+        // The Windows read-then-touch, through pread: the drive fills the cache while this thread
+        // takes the window it just read into its page table.  A span stays inside one file.
+        const auto [file, off] = model.place(s.first);
+        int* fd = nullptr;
+        if (file >= 0) {
+            fd = &files[(size_t) file];
+            if (*fd < 0) *fd = ::open(model.paths()[(size_t) file].c_str(), O_RDONLY | O_CLOEXEC);
+            if (*fd < 0) fd = nullptr;
+        }
+        for (size_t at = 0; at < s.second; at += kChunk) {
             if (quit.load(std::memory_order_relaxed)) return;
-            const size_t n = std::min(kWindow, s.second - at);
+            const size_t n = std::min(kChunk, s.second - at);
+            if (fd != nullptr) {
+                if (::pread(*fd, buf.data(), n, (off_t) (off + at)) < 0) fd = nullptr;   // the touch below reads it
+            }
+            touch_pages(s.first + at, n);
+            if (prog) prog->add(n);
+        }
+#else
+        for (size_t at = 0; at < s.second; at += kChunk) {
+            if (quit.load(std::memory_order_relaxed)) return;
+            const size_t n = std::min(kChunk, s.second - at);
             touch_pages(s.first + at, n);
             if (prog) prog->add(n);
         }
@@ -305,6 +354,7 @@ done:
 // The bytes that go to the card, read once through the file cache in large
 // requests before the copy: a copy straight from the mapping faults a page at a
 // time (0.36 GiB/s measured on the lab's NVMe).
+#ifdef _WIN32
 void read_cached(const std::vector<std::pair<const uint8_t*, size_t>>& spans, const Shards& model,
                  const std::atomic<bool>& quit, size_t first, size_t last) {
     constexpr size_t kPiece = size_t(32) << 20;
@@ -389,9 +439,13 @@ void map_pages(const std::vector<std::pair<const uint8_t*, size_t>>& spans, cons
             }
             warm_stream(spans, model, quit, prog, first, last, prefetch);
 #else
-            (void) model; (void) prefetch; (void) twopass;
-            for (size_t si = first; si < last && !quit.load(std::memory_order_relaxed); ++si)
-                warm_span(spans[si], quit, prog);
+            (void) twopass;
+            if (prefetch) {
+                for (size_t si = first; si < last && !quit.load(std::memory_order_relaxed); ++si)
+                    warm_span(spans[si], quit, prog);
+                return;
+            }
+            warm_stream(spans, model, quit, prog, first, last, false);
 #endif
         });
     }

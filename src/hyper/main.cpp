@@ -11,6 +11,7 @@
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/device.hpp"
+#include "strata/kernels/cpu/pool.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
@@ -38,6 +39,9 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -1538,10 +1542,10 @@ void usage() {
                  "  --cpu-cores N|LIST     keep the process on physical cores, one logical processor each: N is a\n"
                  "                         count taken from the highest numbered cores up, or a list and ranges of\n"
                  "                         core numbers, as 0-7 or 2-7 or 1,3-5 (default: absent = off; a bare 0\n"
-                 "                         is core 0; Windows only)\n"
+                 "                         is core 0; Windows and Linux)\n"
                  "  --cpu-threads LIST     keep the process on the listed logical processors, SMT siblings\n"
                  "                         included, as 0-11 or 4,6,8,10,12,14 (default: absent = off; 0 is\n"
-                 "                         logical processor 0; not with --cpu-cores; Windows only)\n"
+                 "                         logical processor 0; not with --cpu-cores; Windows and Linux)\n"
                  "  --vram-reserve-mib N   VRAM left free beside the expert cache, 128 at least (default: a\n"
                  "                         sixty-fourth of the card, 128 to 768, or a thirty-second, 128 to 1024,\n"
                  "                         when the PC's free RAM is within 5 GiB of the model's files, and then\n"
@@ -1683,7 +1687,6 @@ void no_power_throttling() {
 // logical processor, never logical processor numbers.  --cpu-threads takes only that list, where every number is a
 // logical processor of the process's group, SMT siblings included.  This runs once, in main, before the engine makes
 // any thread: the process affinity covers every thread made afterwards, so no thread is pinned by hand.
-#if defined(_WIN32)
 bool digits_only(const std::string& s, int& v) {
     if (s.empty() || s.size() > 9) return false;
     for (const char ch : s)
@@ -1726,7 +1729,6 @@ bool parse_index_list(const std::string& spec, int total, const char* one, const
     out.erase(std::unique(out.begin(), out.end()), out.end());
     return true;
 }
-#endif
 
 void apply_cpu_affinity(const std::string& cores_spec, const std::string& threads_spec) {
     const bool want_cores = !cores_spec.empty();
@@ -1865,8 +1867,98 @@ void apply_cpu_affinity(const std::string& cores_spec, const std::string& thread
     }
     std::fprintf(stderr, "hyper: CPU affinity: cores %s -> logical %s, %d cores left to the system\n",
                  core_list.c_str(), logical.c_str(), total - (int) chosen.size());
+#elif defined(__linux__)
+    // Linux carries the same two meanings: --cpu-threads names allowed logical processors, --cpu-cores names
+    // physical cores, each represented by its first allowed logical processor.  The mask set here is inherited
+    // by every thread made afterwards, so the pool, the stagers and the host loop all follow it.
+    cpu_set_t allowed_set;
+    CPU_ZERO(&allowed_set);
+    if (sched_getaffinity(0, sizeof allowed_set, &allowed_set) != 0) {
+        std::fprintf(stderr, "hyper: CPU affinity: the CPU topology cannot be read, left as it is\n");
+        return;
+    }
+    std::vector<int> allowed;
+    for (int c = 0; c < CPU_SETSIZE; ++c)
+        if (CPU_ISSET(c, &allowed_set)) allowed.push_back(c);
+    if (allowed.empty()) {
+        std::fprintf(stderr, "hyper: CPU affinity: the CPU topology names no core, left as it is\n");
+        return;
+    }
+    std::vector<int> chosen;
+    if (want_threads) {
+        if (!parse_index_list(threads_spec, (int) allowed.size(), "logical processor", "logical processors", chosen))
+            return;
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        std::string list;
+        for (const int lp : chosen) {
+            CPU_SET(allowed[(size_t) lp], &mask);
+            if (!list.empty()) list += ",";
+            list += std::to_string(lp);
+        }
+        if (sched_setaffinity(0, sizeof mask, &mask) != 0) {
+            std::fprintf(stderr, "hyper: CPU affinity: the system refused the mask, left as it is\n");
+            return;
+        }
+        std::fprintf(stderr, "hyper: CPU affinity: logical %s, %d of %d threads, %d left to the system\n",
+                     list.c_str(), (int) chosen.size(), (int) allowed.size(),
+                     (int) allowed.size() - (int) chosen.size());
+        return;
+    }
+    const std::vector<int> cores =
+        strata::kernels::cpu::physical_cores(false, strata::kernels::cpu::PoolAffinity::All);
+    const int total = (int) cores.size();
+    if (cores.empty()) {
+        std::fprintf(stderr, "hyper: CPU affinity: the CPU topology names no core, left as it is\n");
+        return;
+    }
+    if (cores_spec.find(',') == std::string::npos && cores_spec.find('-') == std::string::npos) {
+        int n = 0;
+        if (!digits_only(cores_spec, n)) {
+            std::fprintf(stderr, "hyper: CPU affinity: \"%s\" is not a number of cores or a list of them\n",
+                         cores_spec.c_str());
+            return;
+        }
+        if (n <= 0) {
+            // A bare 0 is core 0, as on Windows.
+            chosen.push_back(0);
+        } else {
+            if (n > total) {
+                std::fprintf(stderr,
+                             "hyper: CPU affinity: %d cores asked for, the CPU has %d physical cores: using %d\n",
+                             n, total, total);
+                n = total;
+            }
+            for (int i = total - n; i < total; ++i) chosen.push_back(i);
+        }
+    } else if (!parse_index_list(cores_spec, total, "core", "cores", chosen)) {
+        return;
+    }
+    if (chosen.empty()) {
+        std::fprintf(stderr, "hyper: CPU affinity: no core chosen, left as it is\n");
+        return;
+    }
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    std::string core_list, logical;
+    for (const int c : chosen) {
+        CPU_SET(cores[(size_t) c], &mask);
+        if (!core_list.empty()) core_list += ",";
+        core_list += std::to_string(c);
+        if (!logical.empty()) logical += ",";
+        logical += std::to_string(cores[(size_t) c]);
+    }
+    if (sched_setaffinity(0, sizeof mask, &mask) != 0) {
+        std::fprintf(stderr, "hyper: CPU affinity: the system refused the mask, left as it is\n");
+        return;
+    }
+    std::fprintf(stderr, "hyper: CPU affinity: cores %s -> logical %s, %d cores left to the system\n",
+                 core_list.c_str(), logical.c_str(), total - (int) chosen.size());
 #else
-    std::fprintf(stderr, "hyper: CPU affinity: only set on Windows, left as it is\n");
+    // Not Windows, not Linux: no pin is offered here.
+    (void) cores_spec;
+    (void) threads_spec;
+    std::fprintf(stderr, "hyper: CPU affinity: no pin on this system, left as it is\n");
 #endif
 }
 

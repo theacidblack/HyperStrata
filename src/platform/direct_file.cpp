@@ -3,6 +3,7 @@
 #include "strata/platform/aux_cpus.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -311,6 +312,11 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     if (impl_->fd >= 0 && fcntl(impl_->fd, F_NOCACHE, 1) != 0) { ::close(impl_->fd); impl_->fd = -1; }
 #else
     impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+    if (impl_->fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
+        // A filesystem that refuses O_DIRECT (tmpfs, some network mounts) still serves the read through the
+        // page cache.  submit() keeps its alignment requirement either way, so the fallback is safe.
+        impl_->fd = ::open(path.c_str(), O_RDONLY);
+    }
 #endif
     if (impl_->fd < 0) { err = "DirectFile: cannot open " + path; return false; }
     struct stat st;
@@ -334,6 +340,10 @@ bool DirectFile::is_open() const { return impl_->fd >= 0; }
 uint64_t DirectFile::size() const { return impl_->size; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+    if (!is_open()) {
+        err = "DirectFile: not open";
+        return false;
+    }
     if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
         err = "DirectFile: unaligned request";
         return false;

@@ -46,8 +46,8 @@ ISA_ROWS = (
 )
 
 LANE_NOTE = (
-    "Click a lane to tick it, or press P: space ticks, backspace unticks, "
-    "enter applies."
+    "Click a lane to tick it, or press P: enter or space ticks and unticks, "
+    "backspace returns to the page."
 )
 ISA_NOTE = (
     "Click a floor to tick it, or press I: tick several to build for the "

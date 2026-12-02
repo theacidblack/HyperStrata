@@ -8,7 +8,10 @@ Units are terminal cells. There are no pixels, no font sizes and no images.
 
 ## 1. Colour tokens
 
-Colour is a role, never a value in a screen. Three themes use the same role names.
+Colour is a role, never a value in a screen. The four presets and their values live in
+`hyperlab/tokens/palette.py`; the role table below describes the roles they fill. Only the accent
+differs between presets (Space Sand, Acid Green, Blue Violet, Orange); text levels, rules and status
+roles are shared.
 
 ### hyper-dark (default)
 
@@ -172,13 +175,13 @@ marketing. A refusal names the value, the limit and the fix.
 
 ## 9. Testing
 
-1. Every page renders at 80x24, 100x30, 120x36, 160x50, 240x70, 320x90.
+1. Every page renders at 80x24, 100x30, 120x36, 160x48, 200x50 (`tokens/breakpoints.SIZES`).
 2. Every state above has a render test: empty, loading, error, disabled.
 3. No hex colour or spacing number outside `tokens/`; a test fails on one.
 4. Every key is listed in the help dialog and asserted by a test.
 
 ## 10. Current status
 
-The system is defined. The screens are partially ported: layout and read-only data exist, actions
-are not wired. `PARITY.md` holds the per-screen gap list; a screen is "ported" only when every row
-for it is closed.
+The system is defined and enforced by tests: tokens, components, breakpoints, one key map and the
+177-row help list. A screen is still being ported wherever its actions are incomplete; the UX audit
+of 2026-12-02 lists what is left in the workspace backlog.

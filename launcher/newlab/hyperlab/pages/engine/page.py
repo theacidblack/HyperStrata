@@ -149,6 +149,8 @@ class InlineEdit(Vertical):
     }
     InlineEdit #inline-input {
         height: 1;
+        border: none;
+        background: $surface-container;
     }
     """
 
@@ -173,6 +175,9 @@ class InlineEdit(Vertical):
         self.query_one("#inline-label", Static).update(f"{label}: {value}")
         field = self.query_one("#inline-input", Input)
         field.value = str(value)
+        # The value is being changed, not replaced: put the cursor after it
+        # instead of selecting it all, so one keypress cannot wipe the path.
+        field.cursor_position = len(str(value))
         self.display = True
         field.focus()
 

@@ -15,6 +15,11 @@ if str(NEWLAB_DIR) not in sys.path:
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from textual.app import App  # noqa: E402
+
+from hyperlab.tokens import palette  # noqa: E402
+from hyperlab.tokens.theme import build_themes  # noqa: E402
+
 from hyperlab.app import HyperLab  # noqa: E402
 from hyperlab import plan  # noqa: E402
 from hyperlab.pages.engine.panels.facts.panel import (  # noqa: E402
@@ -796,3 +801,59 @@ def test_start_does_not_wait_for_the_tokenizer_stage(tmp_path: Path) -> None:
             assert page.last_message == "started the model", page.last_message
 
     run(check())
+
+class _OneWidgetApp(App):
+    """Mount one widget with the lab themes, so a size can be measured."""
+
+    def __init__(self, widget) -> None:
+        super().__init__()
+        self.widget = widget
+        for theme in build_themes():
+            self.register_theme(theme)
+        self.theme = palette.DEFAULT_THEME
+
+    def compose(self):
+        yield self.widget
+
+
+def test_the_inline_editor_shows_the_value_it_edits() -> None:
+    """The editor drew an empty box: the value was invisible and selected."""
+    from textual.widgets import Input
+
+    from hyperlab.pages.engine.page import InlineEdit
+
+    async def check() -> None:
+        editor = InlineEdit()
+        app = _OneWidgetApp(editor)
+        async with app.run_test(size=(80, 10)) as pilot:
+            await pilot.pause()
+            editor.begin("folder", "build-hyper", lambda value: None, lambda: None)
+            await pilot.pause()
+            field = editor.query_one("#inline-input", Input)
+            assert field.value == "build-hyper"
+            assert field.size.height >= 1, "the input has no room for its own text"
+            assert field.cursor_position == len("build-hyper"), "the value must not be selected"
+            assert editor.styles.display != "none"
+
+    asyncio.run(check())
+
+
+def test_the_log_marker_reads_end_at_the_bottom() -> None:
+    """It said 0% down while the view was at the last line."""
+    from hyperlab.pages.engine.panels.build_log.panel import BuildLogPanel
+
+    async def check() -> None:
+        panel = BuildLogPanel()
+        app = _OneWidgetApp(panel)
+        async with app.run_test(size=(80, 12)) as pilot:
+            await pilot.pause()
+            for index in range(120):
+                panel.append(f"line {index}")
+            await pilot.pause()
+            await pilot.pause()
+            assert panel.marker() == "end"
+            panel.scroll_home()
+            await pilot.pause()
+            assert panel.marker().endswith("% down")
+
+    asyncio.run(check())

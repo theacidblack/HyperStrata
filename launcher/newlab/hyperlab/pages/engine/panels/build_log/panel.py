@@ -52,6 +52,11 @@ class BuildLogPanel(Panel):
         return max(0, min(100, round(100 * offset / maximum)))
 
     def marker(self) -> str:
+        log = self._log()
+        # At the end of the log the percent is 100 even before the next frame
+        # settles, so a scroll to the bottom never reads "0% down".
+        if getattr(log, "is_vertical_scroll_end", False):
+            return "end"
         return f"{self.percent_down()}% down"
 
     def _show_percent(self) -> None:

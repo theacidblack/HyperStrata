@@ -175,15 +175,27 @@ def _parse_set_output(lines: Sequence[str]) -> dict[str, str]:
     return result
 
 
+# The vcvars path goes in the child environment and is quoted there.  A quote
+# written in an argv element is escaped by subprocess.list2cmdline as \" (an
+# older call did exactly that), and cmd.exe does not understand the backslash,
+# so the call exited 1 with no environment.  cmd expands %NAME% while it parses,
+# after the quotes are already part of the value, so the path survives.
+_VCVARS_VAR = "HYPERLAB_VCVARS_BAT"
+
+
 def capture_vcvars(runner, vcvars: str) -> dict[str, str]:
     """Call vcvars64.bat in cmd and read the environment it leaves behind."""
     collected: list[str] = []
-    command = ["cmd", "/c", f'call "{vcvars}" >nul && set']
+    shell_env = dict(os.environ)
+    shell_env[_VCVARS_VAR] = f'"{vcvars}"'
+    command = ["cmd", "/c", f"call %{_VCVARS_VAR}% >nul && set"]
     try:
-        runner.run(command, collected.append, cwd=None, env=None)
+        runner.run(command, collected.append, cwd=None, env=shell_env)
     except Exception:  # noqa: BLE001 - a shell problem is a build problem
         return {}
-    return _parse_set_output(collected)
+    captured = _parse_set_output(collected)
+    captured.pop(_VCVARS_VAR, None)
+    return captured
 
 
 def environment(

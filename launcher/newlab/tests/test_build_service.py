@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -21,6 +23,7 @@ from hyperlab import catalog, plan  # noqa: E402
 from hyperlab.app import HyperLab  # noqa: E402
 from hyperlab.components import ActionChip, Dialog  # noqa: E402
 from hyperlab.pages.engine.panels.build_log.panel import BuildLogPanel  # noqa: E402
+from hyperlab.pages.engine.panels.build_progress.panel import STAGES  # noqa: E402
 from hyperlab.pages.engine.panels.build_settings.panel import (  # noqa: E402
     BuildSettingsPanel,
 )
@@ -32,6 +35,7 @@ TK133 = plan.Toolkit(
 )
 TK129 = plan.Toolkit("12.9", "/cuda/12.9", "/cuda/12.9/bin/nvcc", plan.LANES)
 VCVARS = "C:/VS/2022/VC/Auxiliary/Build/vcvars64.bat"
+VCVARS_VAR = "HYPERLAB_VCVARS_BAT"
 NINJA = "C:/tools/ninja/ninja.exe"
 
 
@@ -113,7 +117,7 @@ class RecordingRunner(FakeRunner):
 
 
 def vcvars_key() -> str:
-    return f'cmd /c call "{VCVARS}" >nul && set'
+    return f"cmd /c call %{VCVARS_VAR}% >nul && set"
 
 
 def windows_plan(settings: build_config.BuildSettings) -> plan.Plan:
@@ -294,8 +298,40 @@ def test_environment_clears_cl_and_captures_vcvars(tmp_path: Path) -> None:
     assert result.env["INCLUDE"] == "C:\\VS\\include"
     assert result.env["PATH"].startswith("C:\\VS\\bin")
     assert str(venv) in result.env["PATH"]
-    assert runner.calls and "vcvars64.bat" in " ".join(runner.calls[0][0])
+    assert runner.calls and runner.calls[0][0][0] == "cmd"
+    assert f'"{VCVARS}"' in runner.envs[0].values()
     assert result.blocked == ""
+
+
+def test_the_vcvars_call_is_a_command_line_cmd_can_parse() -> None:
+    """The bat path must not carry a quote that list2cmdline escapes.
+
+    Owner report 2026-12-02: the lab passed ``call "C:\\...bat"`` as one argv
+    element, list2cmdline wrote ``\\"``, and cmd.exe answered
+    '"C:\\...bat"' is not recognized': rc 1, no environment, a build with no
+    cl.exe.
+    """
+    runner = RecordingRunner({vcvars_key(): (["CL=", "PATH=C:\\VS"], 0)})
+    captured = build.capture_vcvars(runner, VCVARS)
+    command, _cwd = runner.calls[0]
+    calls = [part for part in command if part.startswith("call ")]
+    assert len(calls) == 1
+    assert f'"{VCVARS}"' in runner.envs[0].values()
+    assert runner.envs[0][VCVARS_VAR] == f'"{VCVARS}"'
+    # Exactly the escaping cmd.exe cannot read must not appear in the argv.
+    assert '\\"' not in subprocess.list2cmdline(list(command))
+    assert captured.get("CL") == ""
+    assert captured.get("PATH") == "C:\\VS"
+
+    # A capture that still yields nothing must name the path that failed.
+    settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3")
+    result = build.environment(
+        windows_plan(settings), fake_host(), RecordingRunner(), base_env={}
+    )
+    assert any(
+        "printed no environment" in line and VCVARS in line
+        for line in result.lines
+    ), result.lines
 
 
 def test_environment_puts_ninja_on_path(tmp_path: Path) -> None:
@@ -585,7 +621,7 @@ def test_execute_build_uses_the_fake_runner_and_copies_dlls(tmp_path: Path) -> N
         tuple(current.command),
         tuple(current.build),
     ]
-    for env in runner.envs:
+    for env in runner.envs[1:]:
         assert "CL" not in env
     assert "INCLUDE" in runner.envs[-1]
 
@@ -952,6 +988,42 @@ def test_the_progress_panel_names_the_stage_the_clock_and_the_bar() -> None:
     assert failed.stage == "stopped" and failed.failed and failed.fraction < 1.0
 
 
+def test_the_progress_detail_moves_without_inventing_a_fraction() -> None:
+    """A long compile changes the caption; only a stage or a count moves the bar."""
+    from hyperlab.pages.engine.panels.build_progress.panel import BuildProgress
+
+    panel = BuildProgress()
+    panel.begin(now=0.0)
+    panel.feed("[stage] configure engine (86)")
+    assert panel.fraction == pytest.approx(0.05)
+    panel.feed("[stage] build engine (86)")
+    assert panel.fraction == pytest.approx(0.20)
+    panel.feed("Building CXX object CMakeFiles/hyper.dir/main.cpp.obj")
+    assert panel.fraction == pytest.approx(0.20)
+    for index in range(50):
+        panel.feed(f"Building CXX object CMakeFiles/hyper.dir/file{index}.cpp.obj")
+        assert panel.fraction == pytest.approx(0.20)
+    assert panel.detail == "Building CXX object CMakeFiles/hyper.dir/file49.cpp.obj"
+    assert len(panel.detail) <= 100
+    long_line = "cl.exe " + "x" * 200
+    panel.feed(long_line)
+    assert len(panel.detail) == 100
+    assert panel.fraction == pytest.approx(0.20)
+
+    # Every stage the panel names is one the build prints, and it moves the bar.
+    for stage, fraction in (
+        ("configure engine", 0.05),
+        ("build engine", 0.20),
+        ("configure pictures", 0.70),
+        ("build pictures", 0.79),
+    ):
+        fresh = BuildProgress()
+        fresh.begin(now=0.0)
+        fresh.feed(f"[stage] {stage} (86)")
+        assert fresh.fraction == pytest.approx(fraction)
+    assert [fraction for _stage, fraction in STAGES] == [0.05, 0.20, 0.70, 0.79]
+
+
 def test_the_reader_returns_when_a_grandchild_holds_the_pipe() -> None:
     """MSBuild's reused nodes keep the pipe open after the build is done.
 
@@ -1087,3 +1159,143 @@ def test_the_pictures_stage_installs_over_an_existing_vision_binary(
     backups = list(paths.engine_file.parent.glob("hyper-vision-*.exe"))
     assert len(backups) == 1, backups
     assert backups[0].read_bytes() == b"old vision"
+
+
+class _BlockingRunner(FakeRunner):
+    """FakeRunner whose configure waits on a gate, so a second B races it."""
+
+    def __init__(self, gate: threading.Event, reached: threading.Event) -> None:
+        super().__init__()
+        self.gate = gate
+        self.reached = reached
+
+    def run(self, command, on_line=None, cwd=None, env=None) -> int:
+        if command and str(command[0]) == "cmake" and "-S" in command:
+            self.reached.set()
+            self.gate.wait(10)
+        return super().run(command, on_line, cwd=cwd, env=env)
+
+
+def test_a_second_build_is_refused_while_one_is_running(tmp_path: Path) -> None:
+    """Owner report 2026-12-02: two cmake runs shared one folder and build.log.
+
+    ``exclusive=True`` only sets a flag on a thread worker, so the first build
+    kept running.  The screen now owns one guard.
+    """
+    async def check() -> None:
+        app = HyperLab(lab_paths=make_paths(tmp_path))
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            page = app.query_one("#page-engine")
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page.host = fake_host()
+            page.settings = build_config.BuildSettings(
+                lanes=(86,), toolkit="13.3", generator="vs", jobs="6", vision="0"
+            )
+            gate = threading.Event()
+            reached = threading.Event()
+            page.runner = _BlockingRunner(gate, reached)
+            page.reload()
+            page.open_build()
+            await pilot.pause()
+            screen = app.screen
+            screen.action_build()
+            for _ in range(100):
+                if reached.is_set():
+                    break
+                await pilot.pause(0.02)
+            assert reached.is_set(), "the first build never reached configure"
+            screen.action_build()
+            await pilot.pause()
+            assert any(
+                "a build is already running" in line for line in page.build_lines
+            )
+            gate.set()
+            for _ in range(100):
+                if not screen.building:
+                    break
+                await pilot.pause(0.02)
+            assert screen.building is False
+            configure = [
+                call
+                for call, _cwd in page.runner.calls
+                if call and str(call[0]) == "cmake" and "-S" in call
+            ]
+            assert len(configure) == 1, configure
+
+    run(check())
+
+
+def test_a_reopened_build_screen_replays_the_progress(tmp_path: Path) -> None:
+    """A screen opened during a live build must not read "ready" and 0%."""
+    async def check() -> None:
+        app = HyperLab(lab_paths=make_paths(tmp_path))
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            page = app.query_one("#page-engine")
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page.host = fake_host()
+            page.settings = build_config.BuildSettings(
+                lanes=(86,), toolkit="13.3", generator="vs", vision="0"
+            )
+            page.reload()
+            page.build_lines.clear()
+            page.build_lines.extend(
+                [
+                    "[stage] build engine (86)",
+                    "[3/10] Building CXX object CMakeFiles/hyper.dir/a.cpp.obj",
+                    "Building CXX object CMakeFiles/hyper.dir/b.cpp.obj",
+                ]
+            )
+            page.open_build()
+            await pilot.pause()
+            screen = app.screen
+            assert screen.progress.stage == "build engine"
+            assert screen.progress.fraction > 0.20
+            assert "b.cpp.obj" in screen.progress.detail
+
+    run(check())
+
+
+def test_a_failed_build_note_names_the_real_last_error(tmp_path: Path) -> None:
+    """The owner must see the tool's last line without scrolling the log."""
+    async def check() -> None:
+        app = HyperLab(lab_paths=make_paths(tmp_path))
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            page = app.query_one("#page-engine")
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page.host = fake_host()
+            settings = build_config.BuildSettings(
+                lanes=(86,), toolkit="13.3", generator="vs", vision="0", jobs="6"
+            )
+            page.settings = settings
+            page.reload()
+            current = plan.plan(build_config.to_request(settings), fake_host())
+            page.runner = RecordingRunner(
+                {
+                    vcvars_key(): (["PATH=C:\\VS"], 0),
+                    tuple(current.command): (
+                        ["CMake Error at CMakeLists.txt:12 (find_package):"],
+                        2,
+                    ),
+                }
+            )
+            page.open_build()
+            await pilot.pause()
+            app.screen.action_build()
+            for _ in range(100):
+                if page._build_state == "failed":
+                    break
+                await pilot.pause(0.02)
+            assert page._build_state == "failed"
+            failure = page._build_failure
+            assert "Configure failed with exit code 2" in failure, failure
+            assert "CMake Error at CMakeLists.txt:12" in failure, failure
+            assert len(failure) <= 160, failure
+
+    run(check())
+

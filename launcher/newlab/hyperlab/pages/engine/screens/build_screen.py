@@ -72,6 +72,7 @@ class BuildScreen(Screen[None]):
         super().__init__()
         self.page = page
         self.auto_start = start
+        self.building = False
         self.settings_panel = BuildSettingsPanel()
         self.commands_panel = CommandsPanel()
         self.progress = BuildProgress()
@@ -94,6 +95,8 @@ class BuildScreen(Screen[None]):
         self.refresh_from_page()
         for line in self.page.build_lines:
             self.log_panel.append(line)
+            self.progress.feed(line)
+        self.progress.tick()
         if self.auto_start:
             self.call_after_refresh(self.start_now)
 
@@ -272,11 +275,18 @@ class BuildScreen(Screen[None]):
         *,
         fresh: bool,
     ) -> None:
+        if self.building:
+            # A second B or Enter cannot start a second cmake in the same
+            # folder: the first worker keeps running and reopens build.log.
+            self._log("[STOP] a build is already running; this request was refused.")
+            return
+        self.building = True
         lab = self._lab()
         if fresh:
             ok, message = build.remove_folder(lab, current)
             self._log(f"[fresh] {message}")
             if not ok:
+                self.building = False
                 return
             current = self._plan_for(settings)
         self.page.apply_settings(settings)
@@ -301,40 +311,57 @@ class BuildScreen(Screen[None]):
             except Exception:  # noqa: BLE001 - the screen may already be gone
                 pass
 
+    def _last_error_line(self) -> str:
+        """The last thing the tool said, without the lab's own [ERROR] summary."""
+        for line in reversed(self.page.build_lines):
+            text = str(line).strip()
+            if text and not text.startswith("[ERROR]"):
+                return text
+        return ""
+
     def _work(
         self, settings: build_config.BuildSettings, current: plan.Plan
     ) -> None:
-        lab = self._lab()
-        outcome = build.execute_build(
-            current,
-            settings,
-            lab,
-            self._host(),
-            self.page.runner,
-            self._log,
-            venv_scripts=build.venv_tools(),
-        )
-        if not outcome.ok:
-            self._ui(self.progress.finish, False)
-            message = (
-                f"{outcome.stage} failed with exit code {outcome.code}"
-                f"{build.explain_code(outcome.code)}."
+        try:
+            lab = self._lab()
+            outcome = build.execute_build(
+                current,
+                settings,
+                lab,
+                self._host(),
+                self.page.runner,
+                self._log,
+                venv_scripts=build.venv_tools(),
             )
-            self._ui(self.page.note_build_failed, message)
-            return
-        self._ui(self.progress.finish, True)
-        if not current.bundle:
-            build_config.record_success(lab, settings, current)
-        if outcome.installed:
-            self._note(
-                f"Build finished: {build.plan_sentence(current, settings)}; "
-                f"installed {build.shown_path(outcome.installed, lab)}."
-            )
-        elif outcome.warning:
-            self._note(outcome.warning)
-        else:
-            self._note("Build finished; no new engine was written.")
-        self._finish()
+            if not outcome.ok:
+                self._ui(self.progress.finish, False)
+                message = (
+                    f"{outcome.stage} failed with exit code {outcome.code}"
+                    f"{build.explain_code(outcome.code)}."
+                )
+                last = self._last_error_line()
+                if last:
+                    message = f"{message} {last}"
+                # The page adds a full stop, so stay one under 160 for it.
+                if len(message) > 158:
+                    message = message[:155] + "..."
+                self._ui(self.page.note_build_failed, message)
+                return
+            self._ui(self.progress.finish, True)
+            if not current.bundle:
+                build_config.record_success(lab, settings, current)
+            if outcome.installed:
+                self._note(
+                    f"Build finished: {build.plan_sentence(current, settings)}; "
+                    f"installed {build.shown_path(outcome.installed, lab)}."
+                )
+            elif outcome.warning:
+                self._note(outcome.warning)
+            else:
+                self._note("Build finished; no new engine was written.")
+            self._finish()
+        finally:
+            self.building = False
 
     def _finish(self) -> None:
         self._ui(self.page.note_build_finished)

@@ -31,9 +31,9 @@ MARKER_WIDTH = 4
 # The body rows above the first launcher: the CAPS line and the column head.
 LEAD_ROWS = 2
 STATE_WORDS = {
-    "ready": "ready",
-    "stopped": "ready",
-    "failed": "ready",
+    "ready": "file ok",
+    "stopped": "file ok",
+    "failed": "file ok",
     "missing file": "no file",
     "not ready": "not ready",
     "loading": "running",
@@ -150,7 +150,7 @@ class LauncherListPanel(Vertical):
         row = self.current()
         if row is None:
             return False
-        return _display_state(row) != "ready"
+        return _display_state(row) not in ("file ok", "running")
 
     # --- painting ------------------------------------------------------
     def _longest_title(self) -> int:
@@ -165,9 +165,14 @@ class LauncherListPanel(Vertical):
         wanted = max(8, min(self._longest_title(), screen_half))
         return min(room, wanted)
 
-    def _section_line(self, width: int) -> str:
+    def _section_line(self, width: int, window: str = "") -> str:
         note = f"  {self.note}" if self.note else ""
         line = "  MODELS" + note
+        if window:
+            trial = f"{line}  {window}"
+            if len(trial) <= width:
+                return trial
+            line = f"  MODELS  {window}"
         return line[:width]
 
     def _header(self, width: int) -> str:
@@ -242,8 +247,13 @@ class LauncherListPanel(Vertical):
         room = max(1, body - 3 - footer)
         start = self.window_start(room)
         shown = self.rows[start : start + room]
+        window = (
+            f"rows {start + 1}-{start + len(shown)} of {len(self.rows)}"
+            if self.rows and len(shown) < len(self.rows)
+            else ""
+        )
 
-        lines = [self._section_line(width), self._header(width)]
+        lines = [self._section_line(width, window), self._header(width)]
         for offset, row in enumerate(shown):
             index = start + offset
             lines.append(self._row_text(row, width, index == self.selected))

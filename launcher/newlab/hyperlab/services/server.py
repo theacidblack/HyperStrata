@@ -124,6 +124,38 @@ class Health:
         return f"{age:.0f} s ago"
 
 
+# One word per state, shared by the run bar, the Server page and the load view.
+# A phase word is never a state word; the engine's own stage stays a stage.
+STATE_WORD_ALIASES = {
+    "starting": "loading",
+    "loading": "loading",
+    "resolve": "loading",
+    "preparing": "loading",
+    "reading": "working",
+    "generating": "working",
+    "queued": "working",
+    "prefill": "working",
+    "answering": "working",
+    "done": "ready",
+    "ready": "ready",
+    "stopping": "unloading",
+    "unloading": "unloading",
+    "failed": "failed",
+    "error": "failed",
+    "stopped": "stopped",
+    "": "stopped",
+}
+
+# How long the run feed may stay silent before the screen says "stalled".
+LINE_STALL_SECONDS = 10.0
+
+
+def state_word(state: str) -> str:
+    """The shared word for one service state; unknown words pass through."""
+    word = str(state or "").strip().lower()
+    return STATE_WORD_ALIASES.get(word, word or "stopped")
+
+
 @dataclass(frozen=True)
 class Snapshot:
     state: str
@@ -137,6 +169,7 @@ class Snapshot:
     log_path: Path | None
     holder: PortHolder | None = None
     phase: str = ""
+    exit_code: int | None = None
 
     @property
     def alive(self) -> bool:
@@ -422,6 +455,7 @@ class ServerService:
         self.task_stage = ""
         self._phase_key: tuple[str, int, int] | None = None
         self._phase_word = ""
+        self._exit_code: int | None = None
 
     # --- paths ---------------------------------------------------------
     def update_paths(self, lab: catalog.LabPaths) -> bool:
@@ -598,6 +632,7 @@ class ServerService:
         code = self._process.poll()
         if code is None:
             return True
+        self._exit_code = int(code)
         self._last_error = self._crash_line(code)
         self._health = Health("failed", self._last_error)
         self._process = None
@@ -688,6 +723,7 @@ class ServerService:
             # overlay waits out its 180 s give-up after the start already failed.
             message = f"the server did not start: {exc}"
             self._last_error = message
+            self._exit_code = None
             self._health = Health("failed", message, checked_at=self._clock())
             return ActionResult(False, message)
         self._process = process
@@ -695,6 +731,7 @@ class ServerService:
         self._run_file = run_file
         self._started_at = self._clock()
         self._last_error = ""
+        self._exit_code = None
         self._holder_seen = None
         self._unloading = False
         self._unload_at = None
@@ -822,6 +859,7 @@ class ServerService:
         if self.is_alive():
             return ActionResult(False, "a server is running; stop it first")
         self._last_error = ""
+        self._exit_code = None
         self._holder_seen = None
         self._unloading = False
         self._unload_at = None
@@ -965,6 +1003,7 @@ class ServerService:
             log_path=self.log_path(),
             holder=self._holder_seen,
             phase=self.phase(),
+            exit_code=self._exit_code,
         )
 
     def running_model_id(self) -> str:
@@ -1075,6 +1114,8 @@ __all__ = [
     "PortHolder",
     "ServerService",
     "Snapshot",
+    "STATE_WORD_ALIASES",
+    "LINE_STALL_SECONDS",
     "UNLOAD_TIMEOUT_S",
     "get_service",
     "http_get",
@@ -1086,4 +1127,5 @@ __all__ = [
     "port_is_open",
     "reset_service",
     "run_stage",
+    "state_word",
 ]

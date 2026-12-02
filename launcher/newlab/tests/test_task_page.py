@@ -161,7 +161,8 @@ def test_engine_percentage_comes_only_from_the_engine_line() -> None:
     model = running_model()
     state = load_state(model, {"title": "Qwen", "family": "Qwen3.6", "context": 131072})
     assert state.percent is None
-    assert state.progress == "stage: venv"
+    assert state.progress == "", "a lab stage name is never invented as a stage"
+    assert state.phase == "loading"
     stated = load_state(model, lines=["load: 55% (weights)"])
     assert stated.percent == 55 and "55%" in stated.progress
     assert stated.progress.startswith("[") and "###" in stated.progress
@@ -371,5 +372,107 @@ def test_the_load_view_shows_a_real_elapsed_time() -> None:
             minutes, seconds = elapsed.split(":")
             assert minutes == "0" and 0 <= int(seconds) < 60, elapsed
             assert screen.query_one("#load-elapsed") is not None
+
+    asyncio.run(check())
+
+
+# --------------------------------------------------------------------------
+# Repair wave: the load view keeps a footer, ignores Enter, obeys 80x24
+# and says when the engine has gone quiet
+# --------------------------------------------------------------------------
+def test_the_load_view_names_its_working_keys_and_has_no_enter_binding() -> None:
+    state = {"state": "loading", "lines": ["load: 5% (weights)"]}
+    screen = LoadScreen.for_launch(_web(state), {"title": "Qwen"}, "Qwen")
+
+    async def check() -> None:
+        async with Host(screen).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.2)
+            footer = str(screen.query_one("#load-footer").render())
+            assert "esc" in footer and "cancel the load" in footer
+            assert "1-9" in footer
+            keys = {binding.key for binding in LoadScreen.BINDINGS}
+            assert "enter" not in keys, keys
+
+    asyncio.run(check())
+
+
+def test_a_second_enter_never_closes_the_load_view() -> None:
+    from textual.widgets import Static
+
+    from hyperlab.pages.onboarding.host import PageScreen
+
+    state = {"state": "loading", "lines": ["load: 5% (weights)"]}
+    screen = LoadScreen.for_launch(_web(state), {"title": "Qwen"}, "Qwen")
+
+    async def check() -> None:
+        async with Host(Static("")).run_test(size=(80, 24)) as pilot:
+            pushed = PageScreen(screen, screen_key="load")
+            pilot.app.push_screen(pushed)
+            await pilot.pause(0.2)
+            await pilot.press("enter")
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            assert pilot.app.screen is pushed, "Enter must not leave the load"
+
+    asyncio.run(check())
+
+
+def test_the_load_view_obeys_the_minimum_size_and_never_hard_cuts_a_name() -> None:
+    from textual.widgets import Static
+
+    title = "Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_M-EXTRA-LONG-NAME-2026"
+    screen = LoadScreen.for_launch(_web({"state": "loading"}), {"title": title}, title)
+
+    async def check() -> None:
+        async with Host(screen).run_test(size=(60, 20)) as pilot:
+            await pilot.pause(0.2)
+            screen.reload()
+            await pilot.pause()
+            notice = screen.query_one("#load-too-small", Static)
+            assert notice.display
+            assert "80x24" in str(notice.render())
+            assert not screen.load_panel.display
+            assert not screen.query_one("#load-footer").display
+
+    asyncio.run(check())
+
+    panel_screen = LoadScreen.for_launch(
+        _web({"state": "loading"}), {"title": title}, title
+    )
+
+    async def narrow() -> None:
+        async with Host(panel_screen).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.2)
+            panel_screen.reload()
+            await pilot.pause()
+            value = str(panel_screen.query_one("#load-model").render())
+            assert value.endswith("\u2026"), value
+
+    asyncio.run(narrow())
+
+
+def test_a_quiet_engine_shows_the_line_age_and_a_stall_word() -> None:
+    now = {"t": 100.0}
+    state = {"state": "loading", "lines": ["hyper: reading layer 12 of 48"]}
+    screen = LoadScreen.for_launch(
+        _web(state), {"title": "Qwen"}, "Qwen", clock=lambda: now["t"]
+    )
+
+    async def check() -> None:
+        async with Host(screen).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.2)
+            screen.reload()
+            assert screen.state.line_age_text == "last engine line 0 s ago"
+            assert not screen.state.stalled
+            now["t"] = 113.0
+            screen.reload()
+            assert screen.state.line_age_text == "last engine line 13 s ago"
+            assert screen.state.stalled
+            age_row = str(screen.query_one("#load-line-age").render())
+            assert "last engine line 13 s ago" in age_row
+            assert "STALLED" in age_row
+            # One word per state: no invented stage name with no engine line.
+            assert screen.state.phase == "loading"
+            assert screen.state.progress == ""
 
     asyncio.run(check())

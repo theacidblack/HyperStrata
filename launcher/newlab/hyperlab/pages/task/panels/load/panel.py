@@ -21,9 +21,18 @@ ROWS = (
     ("PROGRESS", "load-progress"),
     ("ELAPSED", "load-elapsed"),
     ("DETAIL", "load-detail"),
+    ("LAST LINE", "load-line-age"),
 )
 
 _CHIP = {"loading": "warn", "ready": "ok", "failed": "error"}
+
+
+def _fit_end(text: str, width: int) -> str:
+    """Cut once, with an ellipsis, so a name never ends in a hard cut."""
+    text = str(text)
+    if width <= 0 or len(text) <= width:
+        return text
+    return text[: max(0, width - 1)] + "\u2026"
 
 
 class LoadPanel(Panel):
@@ -51,17 +60,23 @@ class LoadPanel(Panel):
             self.query_one("#load-chip", StatusChip).set_text(
                 state.word.upper(), _CHIP.get(state.word, "neutral")
             )
-            self.query_one("#load-model", Static).update(state.title)
+            self.query_one("#load-model", Static).update(
+                _fit_end(state.title, max(4, (self.size.width or 80) - 26))
+            )
         except Exception:  # noqa: BLE001 - not mounted yet
             return
         self.query_one("#load-family", Static).update(state.family or "--")
         self.query_one("#load-stage", Static).update(state.phase)
-        progress = state.progress
+        progress = state.progress or state.word
         if state.busy:
             progress = f"{progress}  {state.busy}"
         self.query_one("#load-progress", Static).update(progress)
         self.query_one("#load-elapsed", Static).update(state.elapsed or "--")
         self.query_one("#load-detail", Static).update(state.detail)
+        age = state.line_age_text or "--"
+        if state.stalled:
+            age = f"{age}   STALLED"
+        self.query_one("#load-line-age", Static).update(age)
         for index in range(LOAD_LINE_ROWS):
             value = state.engine_lines[index] if index < len(state.engine_lines) else ""
             self.query_one(f"#load-line-{index}", Static).update(value)

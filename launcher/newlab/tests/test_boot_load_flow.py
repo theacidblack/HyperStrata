@@ -404,6 +404,31 @@ def test_run_bar_drops_whole_parts_and_never_clips_a_word(tmp_path: Path) -> Non
     run(check())
 
 
+def test_the_run_bar_never_invents_a_stage_name(tmp_path: Path) -> None:
+    """The bar and the load view share one word; a stage comes only from the engine."""
+    lab = make_lab(tmp_path)
+    server = FakeServer(
+        state="loading",
+        lines=["server: serve/server.py --engine strata --port 8080"],
+        model="Fake model",
+        started_at=time.monotonic() - 3,
+    )
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        app.server = server
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app._update_chrome()
+            bar = str(app.query_one("#run-bar").render().plain)
+            assert "loading" in bar, bar
+            assert "preparing the run" not in bar, bar
+            assert "stage:" not in bar, bar
+            assert "stage: resolve" not in bar, bar
+
+    run(check())
+
+
 def test_clicking_the_run_bar_asks_the_unload_question(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
 

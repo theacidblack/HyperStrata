@@ -25,6 +25,7 @@ from textual.timer import Timer
 from textual.widgets import Static
 
 from hyperlab.pages.base import LabPage
+from hyperlab.services.server import LINE_STALL_SECONDS
 from .model import TaskModel
 
 # How often the view reads the run feed and asks the server how it is doing.
@@ -71,6 +72,8 @@ class LoadState:
     note: str = ""
     last_line: str = ""
     elapsed: str = ""
+    line_age: float | None = None
+    warning: str = ""
 
     @property
     def word(self) -> str:
@@ -79,6 +82,16 @@ class LoadState:
         if self.ok:
             return "ready"
         return "loading"
+
+    @property
+    def line_age_text(self) -> str:
+        if self.line_age is None:
+            return ""
+        return f"last engine line {int(self.line_age)} s ago"
+
+    @property
+    def stalled(self) -> bool:
+        return self.warning == "stalled"
 
 
 @dataclass(frozen=True)
@@ -120,11 +133,11 @@ def load_state(
     lines: Iterable[str] | None = None,
     elapsed: str = "",
     tick: int = 0,
+    line_age: float | None = None,
 ) -> LoadState:
     spec = spec or (model.load if model is not None else None) or {}
     body = list(lines if lines is not None else (model.lines if model is not None else []))
     found = engine_percent(body)
-    current = model.current.name if model is not None and model.current else ""
     joined = "\n".join(body[-60:])
     if found is not None:
         percent, kind = found
@@ -139,7 +152,6 @@ def load_state(
         busy = ""
     else:
         percent = None
-        phase = current or "preparing the run"
         if "warming" in joined:
             phase, detail = "warm", _PHASE_WARM
         elif "loaded in" in joined:
@@ -147,8 +159,10 @@ def load_state(
         elif "ready:" in joined:
             phase, detail = "ready", "the server is up"
         else:
-            detail = "reading the weights into VRAM and RAM" if phase == "weights" else "waiting for the engine to report"
-        progress = f"stage: {phase}"
+            # No engine stage: the state word only.  A stage name is never
+            # invented here, so the run bar and this view agree on one word.
+            phase, detail = "loading", "waiting for the engine to report"
+        progress = f"stage: {phase}" if phase != "loading" else ""
         busy = busy_frame(tick)
     ok = bool(model is not None and model.done and model.ok)
     failed = bool(model is not None and model.done and not model.ok)
@@ -160,6 +174,14 @@ def load_state(
         progress = "stopped"
         detail = model.note or "the start failed"
         busy = ""
+    warning = (
+        "stalled"
+        if line_age is not None
+        and line_age >= LINE_STALL_SECONDS
+        and not ok
+        and not failed
+        else ""
+    )
     engine_lines = tuple(
         line.strip() for line in body[-LOAD_LINE_ROWS:] if str(line).strip()
     )
@@ -179,6 +201,8 @@ def load_state(
         note=str(spec.get("note") or ""),
         last_line=(model.last_line() if model is not None else ""),
         elapsed=str(elapsed or ""),
+        line_age=line_age,
+        warning=warning,
     )
 
 
@@ -225,7 +249,6 @@ class LoadScreen(LabPage):
     # a digit closes this view (the load keeps running) and opens that tab.
     BINDINGS = [
         Binding("x", "cancel", "Cancel the load", show=False),
-        Binding("enter", "back", "Back", show=False),
     ]
     DEFAULT_CSS = """
     LoadScreen .page-head .title {
@@ -238,6 +261,14 @@ class LoadScreen(LabPage):
     }
     LoadScreen LoadPanel {
         height: 1fr;
+    }
+    LoadScreen #load-footer {
+        height: 1;
+        color: $on-surface-variant;
+    }
+    LoadScreen #load-too-small {
+        height: auto;
+        color: $on-surface-variant;
     }
     """
 
@@ -265,6 +296,7 @@ class LoadScreen(LabPage):
         self.closed = False
         self.dismissed = ""
         self._seen: list[str] = []
+        self._last_line_at: float | None = None
         self._timer: Timer | None = None
         self._frame = 0
         self._probing = False
@@ -313,6 +345,14 @@ class LoadScreen(LabPage):
             yield Static("Loading", classes="title")
             yield Static("", id="load-note", classes="subtitle")
         yield self.load_panel
+        yield Static(
+            "esc leave (the load keeps running)   x cancel the load   "
+            "tab / 1-9 other tabs",
+            id="load-footer",
+        )
+        yield Static(
+            "This view needs at least 80x24.", id="load-too-small"
+        )
 
     # --- data ----------------------------------------------------------
     def _observe(self) -> None:
@@ -326,15 +366,25 @@ class LoadScreen(LabPage):
             self._seen = []
             if self.model is not None:
                 self.model.lines = []
+        before = len(self.model.lines) if self.model is not None else 0
         for line in lines[len(self._seen) :]:
             if self.model is not None:
                 self.model.add_line(line)
+        if self.model is not None and len(self.model.lines) > before:
+            self._last_line_at = self._clock()
         self._seen = list(lines)
 
     @property
     def state(self) -> LoadState:
+        age: float | None = None
+        if self._last_line_at is not None:
+            age = max(0.0, self._clock() - self._last_line_at)
         return load_state(
-            self.model, self.spec, elapsed=self.elapsed_text(), tick=self._frame
+            self.model,
+            self.spec,
+            elapsed=self.elapsed_text(),
+            tick=self._frame,
+            line_age=age,
         )
 
     def elapsed_text(self) -> str:
@@ -352,12 +402,37 @@ class LoadScreen(LabPage):
 
     def reload(self) -> None:
         self._observe()
+        self._apply_size()
         state = self.state
         self.load_panel.set_state(state)
         try:
             self.query_one("#load-note", Static).update(state.detail)
         except Exception:  # noqa: BLE001 - not mounted yet
             pass
+
+    def _apply_size(self) -> None:
+        """The same 80x24 rule as the shell, applied to this pushed view."""
+        from hyperlab.tokens import breakpoints
+
+        try:
+            width = int(self.app.size.width)
+            height = int(self.app.size.height)
+        except Exception:  # noqa: BLE001 - no screen yet
+            return
+        small = not breakpoints.is_supported(width, height)
+        for selector in (".page-head", "#load-footer"):
+            try:
+                self.query_one(selector).display = not small
+            except Exception:  # noqa: BLE001 - not composed yet
+                pass
+        self.load_panel.display = not small
+        try:
+            self.query_one("#load-too-small", Static).display = small
+        except Exception:  # noqa: BLE001 - not composed yet
+            pass
+
+    def on_resize(self, event) -> None:  # noqa: ANN001 - Textual event
+        self._apply_size()
 
     # --- the wait ------------------------------------------------------
     def on_mount(self) -> None:

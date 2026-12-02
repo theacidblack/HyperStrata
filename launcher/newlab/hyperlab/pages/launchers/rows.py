@@ -47,6 +47,7 @@ class LauncherRow:
     reason: str
     running: bool
     model: dict[str, Any]
+    file_ok: bool = True
 
 
 def _title(model: dict[str, Any]) -> str:
@@ -77,6 +78,7 @@ def build_rows(service: Any, models: list[dict[str, Any]] | None = None) -> list
         title = _title(model)
         running = bool(ident) and ident == running_id
         reason = ""
+        file_ok = True
         if running:
             state = RUNNING_STATES.get(phase, "ready")
             reason = _running_reason(state)
@@ -95,6 +97,7 @@ def build_rows(service: Any, models: list[dict[str, Any]] | None = None) -> list
                         reason = "the last run stopped; Enter starts it again"
             elif word in ("missing", "no file"):
                 state_word = "missing file"
+                file_ok = False
                 reason = state.reason or "the model file is not there"
             else:
                 state_word = "not ready"
@@ -108,6 +111,7 @@ def build_rows(service: Any, models: list[dict[str, Any]] | None = None) -> list
                 reason=reason or "no reason recorded",
                 running=running,
                 model=dict(model),
+                file_ok=file_ok,
             )
         )
     return out

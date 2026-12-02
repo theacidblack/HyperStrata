@@ -216,7 +216,19 @@ class LaunchersPage(LabPage):
         self._paint()
 
     def _paint(self) -> None:
-        self.rows = build_rows(self.service)
+        try:
+            rows = build_rows(self.service)
+        except Exception as exc:  # noqa: BLE001 - a list read never blanks the page
+            note = f"the launcher list could not be read: {exc}"
+            self.rows = []
+            self.selected_index = 0
+            try:
+                self.list_panel.set_rows([], 0, note)
+                self.query_one("#launchers-note", Static).update(note)
+            except Exception:  # noqa: BLE001 - not mounted yet
+                pass
+            return
+        self.rows = rows
         if not self.rows:
             self.selected_index = 0
         else:
@@ -315,8 +327,8 @@ class LaunchersPage(LabPage):
             return ""
         if self.last_message:
             return self.last_message
-        ready = sum(1 for row in self.rows if row.state == "ready")
-        return f"{ready} of {len(self.rows)} ready"
+        ok = sum(1 for row in self.rows if row.file_ok)
+        return f"{ok} of {len(self.rows)} files ok"
 
     def _message(self, ok: bool, message: str) -> ActionResult:
         self.last_message = message

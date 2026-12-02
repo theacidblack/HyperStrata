@@ -511,3 +511,31 @@ def test_start_refuses_a_model_the_engine_cannot_load(tmp_path: Path) -> None:
     assert "Inkling" in refused.message
     assert refused_calls == []
 
+
+def test_one_shared_word_per_state() -> None:
+    """The bar, the page and the load view name a state the same way."""
+    assert server_module.state_word("starting") == "loading"
+    assert server_module.state_word("loading") == "loading"
+    assert server_module.state_word("resolve") == "loading"
+    assert server_module.state_word("prefill") == "working"
+    assert server_module.state_word("answering") == "working"
+    assert server_module.state_word("done") == "ready"
+    assert server_module.state_word("stopping") == "unloading"
+    assert server_module.state_word("failed") == "failed"
+    assert server_module.state_word("stopped") == "stopped"
+
+
+def test_a_crashed_run_keeps_its_exit_code_in_the_snapshot(tmp_path: Path) -> None:
+    svc, _events, _calls = service(tmp_path, lambda url, timeout: (200, "{}"))
+    assert svc.start().ok
+    (tmp_path / "lab" / "logs" / "qwen-test.log").write_text(
+        "hyper: unknown option --foo\n", encoding="utf-8"
+    )
+    svc._process.code = 7  # noqa: SLF001 - the fake child exited
+    snap = svc.snapshot()
+    assert snap.state == "failed"
+    assert snap.exit_code == 7, snap.exit_code
+    assert "exit" in snap.detail.lower() or "--foo" in snap.detail
+    assert svc.clear_failure().ok
+    assert svc.snapshot().exit_code is None
+

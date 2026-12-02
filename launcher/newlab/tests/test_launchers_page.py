@@ -607,7 +607,7 @@ def test_full_model_name_fits_and_the_right_block_has_three_sections(tmp_path: P
             assert "\u2026" not in "\n".join(lines), lines
             # The legacy section head names the ready count on the same line.
             assert lines[0].strip().startswith("MODELS"), lines
-            assert "1 of 1 ready" in lines[0], lines
+            assert "1 of 1 files ok" in lines[0], lines
             assert lines[1].startswith("    MODEL")
             # A ready selection does not repeat its reason under the list.
             assert not any(line.startswith("reason") for line in lines)
@@ -621,8 +621,11 @@ def test_full_model_name_fits_and_the_right_block_has_three_sections(tmp_path: P
             from hyperlab import keymap
 
             hints = keymap.hint("launchers", 120)
-            assert "enter run" in hints and "x stop" in hints and "b task" in hints
-            assert "e edit" in hints, hints
+            assert "enter run" in hints and "o refresh" in hints and "e edit" in hints
+            # x and b are app keys, so the footer names the two page verbs;
+            # the full key list still carries them in the ? help.
+            help_text = "\n".join(keymap.help_lines("launchers", 120))
+            assert "x" in help_text and "b" in help_text
 
     run(check())
 
@@ -1435,5 +1438,151 @@ def test_delete_on_the_launcher_row_asks_through_the_shell_key(tmp_path: Path) -
                 assert any(row.title == title for row in page.rows)
         finally:
             _srv._SERVICE = None
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# Repair wave: file-state words, a row count and a list that never blanks
+# --------------------------------------------------------------------------
+def test_the_list_says_files_ok_and_names_the_rows_it_shows(tmp_path: Path) -> None:
+    good = str(tmp_path / "model.gguf")
+    write_gguf(tmp_path / "model.gguf", "qwen35moe")
+    rows = [_row(f"m{index}", good, f"Model {index}") for index in range(8)]
+    lab = make_lab(tmp_path, rows)
+    svc, _events, _calls = service(lab)
+    page = page_for(svc)
+
+    async def check() -> None:
+        async with mount(page, (80, 24)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            lines = page.list_panel.build_lines(60, 6)
+            head = lines[0]
+            assert head.strip().startswith("MODELS"), head
+            assert "8 of 8 files ok" in head, head
+            assert "rows 1-3 of 8" in head, head
+            assert "file ok" in "\n".join(lines), lines
+            assert "ready" not in "\n".join(lines), lines
+
+    run(check())
+
+
+def test_the_count_names_a_missing_model_file(tmp_path: Path) -> None:
+    good = str(tmp_path / "model.gguf")
+    write_gguf(tmp_path / "model.gguf", "qwen35moe")
+    rows = [
+        _row("present", good, "Present"),
+        _row("gone", str(tmp_path / "gone.gguf"), "Gone"),
+    ]
+    lab = make_lab(tmp_path, rows)
+    svc, _events, _calls = service(lab)
+    page = page_for(svc)
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            lines = page.list_panel.build_lines(80, 12)
+            assert "1 of 2 files ok" in lines[0], lines[0]
+            assert "no file" in "\n".join(lines), lines
+
+    run(check())
+
+
+def test_a_running_row_is_marked_in_the_list(tmp_path: Path) -> None:
+    good = str(tmp_path / "model.gguf")
+    write_gguf(tmp_path / "model.gguf", "qwen35moe")
+    rows = [_row("m0", good, "Model 0"), _row("m1", good, "Model 1")]
+    lab = make_lab(tmp_path, rows)
+    svc, _events, _calls = service(lab)
+    assert svc.start().ok
+    svc.log_path().write_text(READ + "\n", encoding="utf-8")
+    page = page_for(svc)
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.selected_index = 1
+            page.reload()
+            await pilot.pause()
+            lines = page.list_panel.build_lines(80, 12)
+            running = [line for line in lines if "Model 0" in line]
+            assert running, lines
+            assert "running" in running[0], running
+            assert running[0].lstrip().startswith("*"), running
+
+    run(check())
+
+
+def test_launchers_draw_the_list_and_the_summary_at_tab_level(tmp_path: Path) -> None:
+    lab, svc = _five(tmp_path)
+    from hyperlab.app import HyperLab
+    from hyperlab.services import server as server_module
+
+    old = getattr(server_module, "_SERVICE", None)
+    server_module._SERVICE = svc
+    app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+
+    async def check() -> None:
+        try:
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.press("3")
+                await pilot.pause(0.4)
+                assert app.focus_level == "nav"
+                text = "\n".join(
+                    strip.text.rstrip() for strip in app.screen._compositor.render_strips()
+                )
+                assert "MODELS" in text, text
+                assert "Model 0" in text, text
+                assert "SERVER" in text, text
+        finally:
+            server_module._SERVICE = old
+
+    run(check())
+
+
+def test_a_list_that_cannot_be_read_says_so_instead_of_blanking(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    class BrokenService:
+        lab = SimpleNamespace(logs_dir=tmp_path, engine_file=None)
+
+        def models(self):
+            raise RuntimeError("the launcher file is unreadable")
+
+        def feed_lines(self, *args, **kwargs):
+            return []
+
+        def snapshot(self):
+            return SimpleNamespace(
+                alive=False,
+                state="stopped",
+                detail="",
+                pid=None,
+                port=0,
+                model="",
+                run_file=None,
+                started_at=None,
+                health=None,
+                phase="",
+            )
+
+    page = LaunchersPage(
+        BrokenService(), sampler=fake_sampler(), id="page-launchers", classes="page"
+    )
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            assert page.rows == []
+            state = page.query_one("#launcher-empty-state", EmptyState)
+            text = str(state.render())
+            assert "could not be read" in text, text
+            assert "unreadable" in text, text
 
     run(check())

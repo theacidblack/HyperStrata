@@ -313,7 +313,8 @@ def test_the_feed_scroll_is_honest_and_keeps_the_error_in_reach(tmp_path: Path) 
             await pilot.pause()
             assert str(page.query_one("#server-state").render()) == "stopped"
             assert str(page.query_one("#server-empty").render()) == "The model is not running."
-            assert "S starts" in str(page.query_one("#server-empty-note").render())
+            assert "S starts" not in str(page.query_one("#server-empty-note").render())
+            assert "Retry" in str(page.query_one("#server-empty-note").render())
 
     run(check())
 
@@ -431,11 +432,11 @@ def test_the_facts_health_and_missing_run_log_say_where_things_are(
                     break
                 await pilot.pause(0.05)
             health = str(narrow.query_one("#server-health").render())
-            assert health.startswith("ok"), health
+            assert health.startswith("ready"), health
             narrow.reload()
             await pilot.pause()
             # The answer survives a tick instead of vanishing with a toast.
-            assert str(narrow.query_one("#server-health").render()).startswith("ok")
+            assert str(narrow.query_one("#server-health").render()).startswith("ready")
 
             log = svc.log_path()
             log.unlink(missing_ok=True)
@@ -675,7 +676,7 @@ def test_start_returns_at_once_while_the_tokenizer_stage_runs(tmp_path: Path) ->
             # key dispatch, so a blocked start would be far above both.
             assert elapsed < 0.35, elapsed
             assert page.busy_note, page.busy_note
-            assert "starting" in str(page.query_one("#server-state").render())
+            assert "loading" in str(page.query_one("#server-state").render())
             for _ in range(60):
                 if not page.busy_note:
                     break
@@ -764,7 +765,7 @@ def test_a_stopped_server_tick_does_not_wait_for_the_port_probe(tmp_path: Path) 
             page.reload()
             elapsed = time.perf_counter() - started
             assert elapsed < 0.05, elapsed
-            assert str(page.query_one("#server-state").render()) == "stopping"
+            assert str(page.query_one("#server-state").render()) == "unloading"
 
     run(check())
 
@@ -817,4 +818,92 @@ def test_a_dead_or_refused_server_shows_the_reason_not_no_model(tmp_path: Path) 
             assert str(refused_page.query_one("#server-state").render()) == "failed"
 
     run(refused())
+
+
+# --------------------------------------------------------------------------
+# Repair wave: visible recovery, one shared word, a line-age signal
+# --------------------------------------------------------------------------
+def test_a_failed_start_shows_retry_clear_exit_code_and_the_last_line(
+    tmp_path: Path,
+) -> None:
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    (tmp_path / "lab" / "logs" / "qwen-test.log").write_text(
+        "hyper: unknown option --foo\n", encoding="utf-8"
+    )
+    svc._process.code = 7  # noqa: SLF001 - the fake child exited
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            empty = str(page.query_one("#server-empty").render())
+            note = str(page.query_one("#server-empty-note").render())
+            actions = page.query_one("#server-actions")
+            assert empty == "The model is not running."
+            assert "exit code 7" in note, note
+            assert "last log line" in note and "--foo" in note, note
+            assert "Retry" in note and "Clear run" in note, note
+            assert "S starts the selected model again" not in note, note
+            assert actions.display
+            assert "Retry" in str(actions.render())
+
+    run(check())
+
+
+def test_the_server_state_and_health_use_the_one_shared_word(tmp_path: Path) -> None:
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            state = str(page.query_one("#server-state").render())
+            assert "loading" in state, state
+            assert "starting" not in state, state
+            health = str(page.query_one("#server-health").render())
+            assert health == "loading", health
+
+    run(check())
+
+
+def test_a_quiet_run_shows_the_age_of_the_last_engine_line(tmp_path: Path) -> None:
+    now = {"t": 100.0}
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    svc.task_lines = ["server: serve/server.py --engine strata --port 8080"]
+    page = ServerPage(svc, clock=lambda: now["t"], id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            plain = str(page.query_one("#server-state").render())
+            assert "last engine line 0 s ago" in plain, plain
+            assert "stalled" not in plain, plain
+            now["t"] = 116.0
+            page.reload()
+            await pilot.pause()
+            plain = str(page.query_one("#server-state").render())
+            assert "last engine line 16 s ago" in plain, plain
+            assert "stalled" in plain, plain
+            # A new engine line resets the age.
+            svc.task_lines = [
+                "server: serve/server.py --engine strata --port 8080",
+                "hyper: loading weights: 12%",
+            ]
+            now["t"] = 118.0
+            page.reload()
+            await pilot.pause()
+            plain = str(page.query_one("#server-state").render())
+            assert "last engine line 0 s ago" in plain, plain
+            assert "stalled" not in plain, plain
+
+    run(check())
 

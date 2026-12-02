@@ -15,6 +15,7 @@ from __future__ import annotations
 import time
 import webbrowser
 from pathlib import Path
+from typing import Callable
 
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -35,7 +36,12 @@ from hyperlab.services.sensors import (
     SAMPLE_SECONDS,
     get_sampler,
 )
-from hyperlab.services.server import ServerService, get_service
+from hyperlab.services.server import (
+    LINE_STALL_SECONDS,
+    ServerService,
+    get_service,
+    state_word,
+)
 from hyperlab.tokens import palette
 from .panels.feed.panel import FeedPanel
 from .summary import (
@@ -77,6 +83,11 @@ class ServerPage(LabPage):
         height: auto;
         width: 1fr;
     }
+    ServerPage #server-actions {
+        display: none;
+        height: auto;
+        width: 1fr;
+    }
     ServerPage #server-health {
         display: none;
         height: 1;
@@ -90,6 +101,7 @@ class ServerPage(LabPage):
         service: ServerService | None = None,
         sampler: HeatSampler | None = None,
         feed: LiveFeed | None = None,
+        clock: Callable[[], float] = time.monotonic,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -97,6 +109,7 @@ class ServerPage(LabPage):
         self.feed_panel = FeedPanel(self.service)
         self.feed = feed or LiveFeed()
         self.sampler = sampler
+        self._clock = clock
         self.last_message = ""
         self.busy_note = ""
         self.checking = False
@@ -106,6 +119,8 @@ class ServerPage(LabPage):
         self._heat_busy = False
         self._heat_at = 0.0
         self._unload_probed_at = 0.0
+        self._last_line = ""
+        self._last_line_at: float | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="server-body"):
@@ -114,13 +129,30 @@ class ServerPage(LabPage):
             yield Static("", id="server-health")
             yield Static("", id="server-empty")
             yield Static("", id="server-empty-note")
+            yield Static("", id="server-actions")
             yield Static("", id="server-activity")
             yield self.feed_panel
 
     # --- status --------------------------------------------------------
     @property
     def status(self) -> str:
-        return f"SERVER {self.service.status_word()}"
+        return f"SERVER {state_word(self.service.status_word()).upper()}"
+
+    def _track_line(self, lines: list[str]) -> None:
+        """Remember when the newest engine line arrived, not when it was read."""
+        newest = lines[-1].strip() if lines else ""
+        if newest and newest != self._last_line:
+            self._last_line = newest
+            self._last_line_at = self._clock()
+
+    def _line_age_text(self) -> str:
+        if self._last_line_at is None:
+            return ""
+        age = max(0.0, self._clock() - self._last_line_at)
+        text = f"last engine line {int(age)} s ago"
+        if age >= LINE_STALL_SECONDS:
+            text += "   stalled"
+        return text
 
     def reload(self) -> None:
         snap = self.service.snapshot()
@@ -132,17 +164,22 @@ class ServerPage(LabPage):
         empty = self.query_one("#server-empty", Static)
         empty_note = self.query_one("#server-empty-note", Static)
         activity = self.query_one("#server-activity", Static)
+        actions = self.query_one("#server-actions", Static)
         theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
         note = _CHECKING if self.checking else self.busy_note
         if alive:
             failed = phase in ("failed", "error") or snap.state == "failed"
-            word = note or phase or "stopped"
+            word = state_word(note or phase or "stopped")
             lines = self.feed_panel.lines()
+            self._track_line(lines)
             reading = self.feed.observe(lines, sample=True)
             heat = self._heat()
             width = self._room()
             compact = (self.size.height or 30) < 30
             newest = reading.last or (lines[-1] if lines else "n/a")
+            age = self._line_age_text()
+            if age:
+                newest = f"{newest}   {age}"
             rows = fact_rows(
                 state=word,
                 model=model_file_text(snap.run_file, snap.model),
@@ -161,6 +198,7 @@ class ServerPage(LabPage):
             reason.display = bool(failed and snap.detail)
             empty.display = False
             empty_note.display = False
+            actions.display = False
             activity.update(
                 self._reading_text(theme)
                 if heat is None
@@ -184,7 +222,7 @@ class ServerPage(LabPage):
             except Exception:  # noqa: BLE001 - a missing log is not a state
                 has_log = False
             if snap.state == "unloading":
-                word = "stopping"
+                word = "unloading"
             elif (snap.state == "failed" and snap.detail) or self.last_error:
                 word = "failed"
             elif snap.state == "stopped" and has_log:
@@ -204,13 +242,38 @@ class ServerPage(LabPage):
             empty_note.display = True
             if failed:
                 empty.update("The model is not running.")
-                empty_note.update("S starts the selected model again; the reason is above.")
+                code = getattr(snap, "exit_code", None)
+                last = ""
+                try:
+                    last = (self.feed_panel.lines() or [""])[-1].strip()
+                except Exception:  # noqa: BLE001 - a missing log is not a state
+                    last = ""
+                facts: list[str] = []
+                if code is not None:
+                    facts.append(f"exit code {code}")
+                if last:
+                    facts.append(f"last log line: {last}")
+                empty_note.update(
+                    ("   ".join(facts) + "\n" if facts else "")
+                    + "Retry: press Enter to open this page, then S.   "
+                    "Clear run: X."
+                )
+                actions.update(
+                    "Retry  S (after Enter)          Clear run  X"
+                )
+                actions.display = True
             elif stopped:
                 empty.update("The model is not running.")
-                empty_note.update("S starts the selected model again.")
+                empty_note.update(
+                    "Retry: press Enter to open this page, then S.   "
+                    "Clear run: X."
+                )
+                actions.update("Retry  S (after Enter)          Clear run  X")
+                actions.display = True
             else:
                 empty.update("No model is loaded.")
                 empty_note.update("Enter on Launchers loads the selected model.")
+                actions.display = False
             health_line.update("")
             health_line.display = False
             activity.update("")
@@ -239,18 +302,18 @@ class ServerPage(LabPage):
         return "n/a" if text in ("", "--") else text
 
     def _health_text(self, snap) -> str:  # noqa: ANN001 - a Snapshot
-        """The last /health answer, kept on screen until the next check."""
+        """The last /health answer, in the one shared state word."""
         if self.last_health:
             return self.last_health
         health = getattr(snap, "health", None)
         if health is None or getattr(health, "checked_at", None) is None:
             return ""
         detail = str(getattr(health, "detail", "") or "").strip()
-        if getattr(health, "ok", False):
-            word = "ok"
-        else:
-            word = str(getattr(health, "state", "") or "failed")
-        return f"{word}  {detail}" if detail else word
+        word = state_word(
+            "ready" if getattr(health, "ok", False) else getattr(health, "state", "")
+        )
+        # A failed answer keeps its reason; every other state is one word.
+        return f"{word}  {detail}" if detail and word == "failed" else word
 
     def _heat(self) -> HeatSnapshot | None:
         """The last sensor reading, or None while the first one is in flight.
@@ -399,7 +462,7 @@ class ServerPage(LabPage):
             paused = ""
         row_line = f"row: {row}" if row else ""
         if alive:
-            phase = str(getattr(snap, "phase", "") or state or "running")
+            phase = state_word(str(getattr(snap, "phase", "") or state or "running"))
             head = f"{phase}: {model}" + (f" on :{port}" if port else "")
             lines = [head, row_line, paused]
             return "\n".join(line for line in lines if line)
@@ -504,7 +567,7 @@ class ServerPage(LabPage):
             return result
         self.last_health = ""
         return self._background(
-            "starting the model ...", lambda: self._start_work(model), "server-start"
+            "loading the model ...", lambda: self._start_work(model), "server-start"
         )
 
     def _start_work(self, model) -> None:  # noqa: ANN001 - the page's model row
@@ -629,11 +692,11 @@ class ServerPage(LabPage):
             self._record(ActionResult(False, message))
             return
         if getattr(health, "ok", False):
-            word = "ok"
+            word = "ready"
         else:
-            word = str(getattr(health, "state", "") or "failed")
+            word = state_word(getattr(health, "state", "") or "failed")
         detail = str(getattr(health, "detail", "") or "").strip()
-        self.last_health = f"{word}  {detail}" if detail else word
+        self.last_health = f"{word}  {detail}" if detail and word == "failed" else word
         self._record(ActionResult(health.ok, health.detail, data=health))
 
     def open_endpoint(self) -> ActionResult:

@@ -16,8 +16,11 @@ LABEL_WIDTH = 12
 
 
 class KvRow(Horizontal):
-    """One label and its value; the value wraps and keeps its whole text.
+    """One label, its value, and a separate note column.
 
+    The value is the setting alone, so it reads without a key name in the
+    sentence.  The note holds what is true about it (its shipped default,
+    where it is stored, whether it changed since load) in its own column.
     A row is reachable with the mouse and with the cursor: one click selects
     it, a double click acts on it, and Enter acts on the selected row.
     """
@@ -55,11 +58,18 @@ class KvRow(Horizontal):
         color: $on-surface;
         text-wrap: wrap;
     }
+    KvRow .hint {
+        width: 1fr;
+        height: auto;
+        color: $on-surface-variant;
+        text-wrap: wrap;
+    }
     KvRow.-selected {
         background: $primary-container;
     }
     KvRow.-selected .label,
-    KvRow.-selected .value {
+    KvRow.-selected .value,
+    KvRow.-selected .hint {
         color: $on-primary-container;
     }
     """
@@ -71,12 +81,14 @@ class KvRow(Horizontal):
         value_id: str | None = None,
         classes: str = "",
         action: str = "",
+        note: object = "",
         **kwargs,
     ) -> None:
         super().__init__(classes=("kv " + classes).strip(), **kwargs)
         self.label = label
         self._value = value
         self._value_id = value_id
+        self._note = note
         self.row_action = action
 
     # --- mouse and cursor ----------------------------------------------
@@ -110,17 +122,46 @@ class KvRow(Horizontal):
         yield Static(self.label, classes="label", markup=False)
         # A value is literal text: a path with square brackets is not markup.
         yield Static(self._value, classes="value", id=self._value_id, markup=False)
+        hint = Static(self._note, classes="hint", markup=False)
+        hint.display = bool(str(self._note or "").strip())
+        yield hint
 
-    def set_value(self, value: object) -> None:
+    def set_value(self, value: object, note: object | None = None) -> None:
         self._value = value
+        if note is not None:
+            self._note = note
         try:
             self.query_one(".value", Static).update(value)
         except Exception:  # noqa: BLE001 - not mounted yet
             pass
+        try:
+            hint = self.query_one(".hint", Static)
+        except Exception:  # noqa: BLE001 - not mounted yet
+            return
+        if note is None:
+            return
+        text = str(note or "")
+        hint.update(text)
+        hint.display = bool(text.strip())
+
+    def set_note(self, note: object) -> None:
+        """The note column alone: defaults, where it is stored, changed since load."""
+        self._note = note
+        try:
+            hint = self.query_one(".hint", Static)
+        except Exception:  # noqa: BLE001 - not mounted yet
+            return
+        text = str(note or "")
+        hint.update(text)
+        hint.display = bool(text.strip())
 
     @property
     def value(self) -> object:
         return self._value
+
+    @property
+    def note(self) -> object:
+        return self._note
 
 
 class Section(Vertical):

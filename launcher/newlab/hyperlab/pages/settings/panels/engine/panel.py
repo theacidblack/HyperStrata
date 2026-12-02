@@ -62,13 +62,18 @@ class EnginePanel(Section):
             "settings-engine-path": path_text,
             "settings-engine-built": built,
             "settings-engine-size": size,
-            "settings-engine-kept": f"{keep}   V versions",
         }
         for row_id, value in values.items():
             try:
                 self.query_one(f"#{row_id}", Static).update(value)
             except Exception:  # noqa: BLE001 - not mounted yet
                 continue
+        try:
+            row = self.query_one("#settings-engine-kept", Static).parent
+        except Exception:  # noqa: BLE001 - not mounted yet
+            row = None
+        if isinstance(row, KvRow):
+            row.set_value(str(keep), "older copies kept in backup")
         try:
             self.query_one("#settings-engine-note", Static).update(
                 self.message or self._probe_note()

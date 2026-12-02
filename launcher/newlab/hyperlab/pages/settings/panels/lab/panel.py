@@ -10,6 +10,18 @@ from ...report import KvRow, Section
 from ...store import SettingsStore
 from . import ops
 
+# The row's setting key(s) in the store, so a row can say it changed since
+# load.  The command row is the shim on PATH, not a setting in the file.
+CHANGED_KEYS = {
+    "settings-lab-tick": ("tick",),
+    "settings-lab-theme": ("theme",),
+    "settings-lab-paths": ("lab_home", "models_file", "build_file", "engine_file", "logs_dir", "run_dir", "backup_dir"),
+    "settings-lab-logs": ("run_logs",),
+    "settings-lab-boot": ("boot_anim",),
+    "settings-lab-keep": ("keep_running",),
+    "settings-lab-defaults": ("tick", "theme", "run_logs", "boot_anim", "keep_running"),
+}
+
 
 class LabPanel(Section):
     def __init__(
@@ -40,64 +52,100 @@ class LabPanel(Section):
         return ops.shim_state(self.bin_dir, self.path_value)
 
     def command_text(self) -> str:
-        state = self.shim()
-        word = state.word
-        tail = "P installs" if not state.installed else "P removes"
-        return f"{word}   {tail}"
+        return self.shim().word
 
-    def reload(self) -> None:
+    def changed_mark(self, row_id: str) -> str:
+        keys = CHANGED_KEYS.get(row_id, ())
+        return "changed, not saved" if keys and self.store.is_changed(*keys) else ""
+
+    def _note(self, row_id: str, *parts: str) -> str:
+        """A row note: the changed marker first, then the facts about it."""
+        words = [self.changed_mark(row_id), *parts]
+        return " - ".join(part for part in words if part)
+
+    def row_texts(self) -> dict[str, tuple[str, str]]:
+        """Every row as ``value, note``: the value alone, the facts beside it.
+
+        The file name lives once, on the section's own note line, so no row
+        repeats it and every value column stays short enough to read alone.
+        """
         values = self.store.values
         defaults = self.store.defaults()
         state = self.shim()
-        rows = {
+        return {
             "settings-lab-tick": (
-                f"{values.tick} s   T changes   default {defaults.tick} s"
-                f"   saved in {self.store.config_file.name}"
+                f"{values.tick} s",
+                self._note("settings-lab-tick", f"default {defaults.tick} s"),
             ),
             "settings-lab-theme": (
-                f"{values.theme}  ({palette.ACCENT_NAMES.get(values.theme, '')})"
-                f"   enter to pick, {len(palette.THEME_ORDER)} themes"
-                f"   default {defaults.theme}"
-                f"   saved in {self.store.config_file.name}"
+                f"{values.theme} ({palette.ACCENT_NAMES.get(values.theme, '')})",
+                self._note(
+                    "settings-lab-theme",
+                    f"default {defaults.theme}",
+                    f"{len(palette.THEME_ORDER)} themes",
+                ),
             ),
             "settings-lab-paths": (
-                f"7 paths   E edits   saved in {self.store.config_file.name}"
-                "   restart the server to use new paths"
+                "7 paths",
+                self._note(
+                    "settings-lab-paths",
+                    "restart the server to use new paths",
+                ),
             ),
-            "settings-lab-command": f"{state.word}   P {'removes' if state.installed else 'installs'}",
+            "settings-lab-command": (
+                state.word,
+                "on PATH" if state.installed else (state.reason or ""),
+            ),
             "settings-lab-logs": (
-                f"{'on' if values.run_logs else 'off'}"
-                f"   L toggles; off keeps no file after a run   default "
-                f"{'on' if defaults.run_logs else 'off'}"
-                f"   saved in {self.store.config_file.name}"
+                "on" if values.run_logs else "off",
+                self._note(
+                    "settings-lab-logs",
+                    f"default {'on' if defaults.run_logs else 'off'}",
+                    "off keeps no file after a run",
+                ),
             ),
             "settings-lab-boot": (
-                f"{'on' if values.boot_anim else 'off'}"
-                f"   enter toggles; on shows the boot card at start   default "
-                f"{'on' if defaults.boot_anim else 'off'}"
-                f"   applied at next start"
+                "on" if values.boot_anim else "off",
+                self._note(
+                    "settings-lab-boot",
+                    f"default {'on' if defaults.boot_anim else 'off'}",
+                    "applied at next start",
+                ),
             ),
             "settings-lab-keep": (
-                f"{'on' if values.keep_running else 'off'}"
-                f"   enter toggles; on leaves the engine running after the lab closes"
-                f"   default {'on' if defaults.keep_running else 'off'}"
-                f"   applied when the lab closes"
+                "on" if values.keep_running else "off",
+                self._note(
+                    "settings-lab-keep",
+                    f"default {'on' if defaults.keep_running else 'off'}",
+                    "applied when the lab closes",
+                ),
             ),
             "settings-lab-defaults": (
-                "Z restores   settings and build choices, backup first"
-                "   keeps models, launchers and logs"
+                "shipped defaults",
+                "backup first - keeps models, launchers and logs",
             ),
         }
-        for row_id, value in rows.items():
+
+    def section_note(self) -> str:
+        """One line under the rows: where they are stored, and any refusal."""
+        state = self.shim()
+        parts = [f"stored in {self.store.config_file.name}"]
+        if not state.installed and state.reason:
+            parts.append(state.reason)
+        return " - ".join(parts)
+
+    def reload(self) -> None:
+        for row_id, (value, note) in self.row_texts().items():
             try:
-                self.query_one(f"#{row_id}", Static).update(value)
+                row = self.query_one(f"#{row_id}", Static).parent
             except Exception:  # noqa: BLE001 - not mounted yet
                 continue
-        note = state.reason if not state.installed and state.reason else ""
+            if isinstance(row, KvRow):
+                row.set_value(value, note)
         try:
-            self.query_one("#settings-lab-note", Static).update(note)
+            self.query_one("#settings-lab-note", Static).update(self.section_note())
         except Exception:  # noqa: BLE001 - not mounted yet
             pass
 
 
-__all__ = ["LabPanel"]
+__all__ = ["CHANGED_KEYS", "LabPanel"]

@@ -128,6 +128,10 @@ class SettingsStore:
         self.base = base or catalog.paths()
         self.config_file = self.base.settings_file
         self._values = self._load()
+        # What the file held when this store was read: the page marks a row
+        # changed only when its value differs from this, never from the last
+        # painted frame.
+        self._loaded = self._values
         self._dirty = False
 
     # --- read ----------------------------------------------------------
@@ -182,6 +186,22 @@ class SettingsStore:
     @property
     def dirty(self) -> bool:
         return self._dirty
+
+    # --- changed since load --------------------------------------------
+    def changed_keys(self) -> tuple[str, ...]:
+        """Every setting whose value differs from the file this store read."""
+        loaded = self._loaded.as_dict()
+        current = self._values.as_dict()
+        order = ("lab_home",) + PATH_KEYS + SCALAR_KEYS
+        return tuple(key for key in order if current.get(key) != loaded.get(key))
+
+    def is_changed(self, *keys: str) -> bool:
+        """True when any of ``keys`` differs from load, for one row's marker."""
+        changed = set(self.changed_keys())
+        return any(key in changed for key in keys)
+
+    def loaded_file_name(self) -> str:
+        return self.config_file.name
 
     def paths(self) -> catalog.LabPaths:
         """The lab paths the other wired pages use, with the saved overrides."""
@@ -315,6 +335,7 @@ class SettingsStore:
         # The caller that owns the app follows the new home; the next launch
         # reads the same value from settings.json.
         self._dirty = False
+        self._loaded = self._values
         return ""
 
     def reset(self) -> None:

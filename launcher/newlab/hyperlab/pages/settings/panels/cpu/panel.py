@@ -12,13 +12,6 @@ from hyperlab.services import cpu_topology as topo
 from ...store import SettingsStore
 from .picker import CpuPicker
 
-ROWS = (
-    ("CPU cores", "settings-cpu-use"),
-    ("mode", "settings-cpu-mode"),
-    ("limit", "settings-cpu-limit"),
-    ("source", "settings-cpu-source"),
-)
-
 
 class CpuPanel(Section):
     """Reads the topology once, then follows the saved choice."""
@@ -155,11 +148,14 @@ class CpuPanel(Section):
     # --- paint ----------------------------------------------------------
     def compose(self) -> ComposeResult:
         yield from self.header()
-        for label, row_id in ROWS:
-            yield KvRow(label, "-", value_id=row_id)
+        yield KvRow("CPU cores", "-", value_id="settings-cpu-use")
+        yield KvRow("mode", "-", value_id="settings-cpu-mode")
+        yield KvRow("limit", "-", value_id="settings-cpu-limit")
+        yield KvRow("source", "-", value_id="settings-cpu-source")
         yield Static("", id="settings-cpu-note", classes="cpu-note")
 
-    def reload(self) -> None:
+    def row_texts(self) -> dict[str, tuple[str, str]]:
+        """Every row as ``value, note``: the choice alone, the facts beside it."""
         selection = self.selection()
         total = (
             self.topology.thread_count
@@ -170,26 +166,39 @@ class CpuPanel(Section):
         logical = self.logical_text(selection)
         cap = topo.core_cap(self.topology)
         defaults = self.store.defaults()
-        values = {
-            "settings-cpu-use": (
-                f"{count} of {total}   logical {logical}   enter changes it"
-                if logical
-                else f"{count} of {total}   enter changes it"
-            ),
-            "settings-cpu-mode": (
-                f"{selection.mode}   M in the picker switches mode   "
-                f"default {defaults.mode}   saved in {self.store.config_file.name}"
-            ),
+        changed = (
+            "changed, not saved"
+            if self.store.is_changed("mode", "cores", "threads")
+            else ""
+        )
+        use = f"{count} of {total}" + (f" (logical {logical})" if logical else "")
+        mode_note = " - ".join(
+            part
+            for part in (
+                changed,
+                f"default {defaults.mode}",
+                f"saved in {self.store.config_file.name}",
+            )
+            if part
+        )
+        return {
+            "settings-cpu-use": (use, ""),
+            "settings-cpu-mode": (selection.mode, mode_note),
             "settings-cpu-limit": (
-                f"{cap} cores max   80% of cores, 2 cores left for the system"
+                f"{cap} cores max",
+                "80% of cores, 2 cores left for the system",
             ),
-            "settings-cpu-source": self.source_text(),
+            "settings-cpu-source": (self.source_text(), ""),
         }
-        for row_id, value in values.items():
+
+    def reload(self) -> None:
+        for row_id, (value, note) in self.row_texts().items():
             try:
-                self.query_one(f"#{row_id}", Static).update(value)
+                row = self.query_one(f"#{row_id}", Static).parent
             except Exception:  # noqa: BLE001 - not mounted yet
                 continue
+            if isinstance(row, KvRow):
+                row.set_value(value, note)
         try:
             self.query_one("#settings-cpu-note", Static).update(self.note_text())
         except Exception:  # noqa: BLE001 - not mounted yet

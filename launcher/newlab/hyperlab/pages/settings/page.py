@@ -32,11 +32,12 @@ class SettingsPage(LabPage):
     can_focus = True
     DEFAULT_CSS = """
     SettingsPage {
-        overflow-y: auto;
+        overflow-y: hidden;
     }
     SettingsPage .settings-body {
-        height: auto;
+        height: 1fr;
         width: 1fr;
+        overflow-y: auto;
     }
     SettingsPage .section-note {
         height: 1;
@@ -46,6 +47,11 @@ class SettingsPage(LabPage):
     }
     SettingsPage .note {
         height: auto;
+        color: $on-surface-variant;
+    }
+    SettingsPage .scroll-line {
+        height: 1;
+        padding-left: $space-2;
         color: $on-surface-variant;
     }
     """
@@ -95,6 +101,7 @@ class SettingsPage(LabPage):
             yield self.lab_panel
             yield self.models_panel
             yield self.cpu_panel
+        yield Static("", id="settings-scroll", classes="scroll-line")
 
     @property
     def status(self) -> str:
@@ -108,6 +115,14 @@ class SettingsPage(LabPage):
             f"{folders} folder{'s' if folders != 1 else ''}"
         )
         return f"unsaved changes - {sentence}" if self.store.dirty else sentence
+
+    def on_mount(self) -> None:
+        # base.tcss gives every page one scroll context.  This page scrolls its
+        # body instead, so the head and the "rows below" line stay put; an
+        # inline style beats the shared sheet without touching it.
+        self.styles.overflow_y = "hidden"
+        self.styles.overflow_x = "hidden"
+        self._repaint_scroll()
 
     def reload(self) -> None:
         super().reload()
@@ -125,6 +140,60 @@ class SettingsPage(LabPage):
             self.query_one("#settings-note", Static).update(self.last_message)
         except Exception:  # noqa: BLE001 - not mounted yet
             pass
+        self._paint_scroll()
+
+    # --- scroll ---------------------------------------------------------
+    def body_scroller(self) -> Vertical | None:
+        """The one scroll context: the section stack, not the whole page.
+
+        The head and the scroll line stay put; only the rows move.  That is
+        what lets the page say how many rows are left at any size.
+        """
+        try:
+            return self.query_one(".settings-body", Vertical)
+        except Exception:  # noqa: BLE001 - not mounted yet
+            return None
+
+    def scroll_hint(self) -> str:
+        """'3 rows below - w/s moves' while the rows do not all fit."""
+        body = self.body_scroller()
+        if body is None:
+            return ""
+        try:
+            top = int(body.scroll_offset.y)
+            height = int(body.size.height)
+            total = int(body.virtual_size.height)
+        except Exception:  # noqa: BLE001 - before the first layout
+            return ""
+        below = max(0, total - top - height)
+        above = max(0, top)
+        if below <= 0 and above <= 0:
+            return ""
+        parts = []
+        if above:
+            parts.append(f"{above} row{'s' if above != 1 else ''} above")
+        if below:
+            parts.append(f"{below} row{'s' if below != 1 else ''} below")
+        return ", ".join(parts) + " - w/s moves"
+
+    def _paint_scroll(self) -> None:
+        try:
+            widget = self.query_one("#settings-scroll", Static)
+        except Exception:  # noqa: BLE001 - not mounted yet
+            return
+        text = self.scroll_hint()
+        widget.update(text)
+        widget.display = bool(text)
+
+    def _repaint_scroll(self) -> None:
+        """Paint after the next layout, when the scroll sizes are settled."""
+        try:
+            self.call_after_refresh(self._paint_scroll)
+        except Exception:  # noqa: BLE001 - an unmounted page has no frame
+            self._paint_scroll()
+
+    def on_resize(self, event) -> None:  # noqa: ANN001 - Textual resize event
+        self._repaint_scroll()
 
     def _record(self, result: ActionResult) -> ActionResult:
         """Keep the sentence, repaint and put it on the one status line."""
@@ -154,6 +223,7 @@ class SettingsPage(LabPage):
             self.scroll_to_widget(row, animate=False)
         except Exception:  # noqa: BLE001 - before the first frame
             pass
+        self._repaint_scroll()
         try:
             setter = getattr(self.app, "set_selection_hint", None)
         except Exception:  # noqa: BLE001 - a page built without an app
@@ -222,8 +292,18 @@ class SettingsPage(LabPage):
         self.selected_row = self.row_id(message.row)
 
     def on_kv_row_activated(self, message: KvRow.Activated) -> None:
+        """A double click: act a frame later, never inside the click handler.
+
+        A row's action may open a screen.  Opening it from the message that
+        the click posted leaves the shell waiting on a screen change and the
+        keys with nowhere to go; one frame later the row is stable.
+        """
         self.selected_row = self.row_id(message.row)
-        self.activate_row(self.selected_row)
+        row_id = self.selected_row
+        try:
+            self.call_after_refresh(self.activate_row, row_id)
+        except Exception:  # noqa: BLE001 - an unmounted page has no frame
+            self.activate_row(row_id)
 
     # --- cursor hooks (K03) ---------------------------------------------
     def move_cursor(self, delta: int) -> bool:
@@ -251,8 +331,12 @@ class SettingsPage(LabPage):
         rows = self.rows()
         if rows:
             return self.select_row(rows[0])
+        body = self.body_scroller()
         try:
-            self.scroll_home(animate=False)
+            if body is not None:
+                body.scroll_home(animate=False)
+            else:
+                self.scroll_home(animate=False)
             return True
         except Exception:  # noqa: BLE001 - a page without scroll accepts the key
             return False
@@ -261,8 +345,12 @@ class SettingsPage(LabPage):
         rows = self.rows()
         if rows:
             return self.select_row(rows[-1])
+        body = self.body_scroller()
         try:
-            self.scroll_end(animate=False)
+            if body is not None:
+                body.scroll_end(animate=False)
+            else:
+                self.scroll_end(animate=False)
             return True
         except Exception:  # noqa: BLE001
             return False
@@ -284,15 +372,28 @@ class SettingsPage(LabPage):
         return ""
 
     def _scroll(self, delta: int) -> bool:
+        body = self.body_scroller()
         try:
-            self.scroll_relative(y=int(delta), animate=False)
-            return True
+            if body is not None:
+                body.scroll_relative(y=int(delta), animate=False)
+            else:
+                self.scroll_relative(y=int(delta), animate=False)
         except Exception:  # noqa: BLE001 - not mounted yet
             return False
+        self._repaint_scroll()
+        return True
 
     # --- paths ---------------------------------------------------------
+    def _push_later(self, screen, callback) -> None:  # noqa: ANN001 - Textual screen
+        """Open a screen one frame later, never inside a key or row handler."""
+        try:
+            self.call_after_refresh(self.app.push_screen, screen, callback)
+        except Exception:  # noqa: BLE001 - an unmounted page has no frame
+            self.app.push_screen(screen, callback)
+
     def action_edit_paths(self) -> None:
-        self.app.push_screen(PathsEditor(self.store.values), self._paths_answer)
+        self._push_later(PathsEditor(self.store.values), self._paths_answer)
+
 
     def _paths_answer(self, values: dict[str, str] | None) -> None:
         if values is None:
@@ -300,7 +401,8 @@ class SettingsPage(LabPage):
         self.edit_paths(values)
 
     def action_save(self) -> None:
-        self.save()
+        """Ctrl+S: always says whether the file was written, in one sentence."""
+        self._record(self.save())
 
     def _path_problem(self, values: dict[str, str]) -> str:
         """Refuse a path that cannot be a folder or a file before anything moves."""
@@ -341,10 +443,12 @@ class SettingsPage(LabPage):
 
     def save(self) -> ActionResult:
         reason = self.store.save()
+        if reason == "no change to save":
+            return self._record(
+                ActionResult(True, f"nothing to save; {self.store.config_file.name} is current")
+            )
         if reason:
-            if reason == "no change to save":
-                return ActionResult(True, reason)
-            return ActionResult(False, reason)
+            return self._record(ActionResult(False, f"settings not saved: {reason}"))
         lab = self.store.paths()
         self.updater.lab = lab
         try:
@@ -356,7 +460,13 @@ class SettingsPage(LabPage):
                 feed(lab)
             except Exception:  # noqa: BLE001 - a page that cannot reload yet
                 pass
-        applied = get_service().update_paths(lab)
+        # The service is a live object that may not answer (or may be a
+        # stand-in without this method).  A save never fails the key path for
+        # that: the file is written, and the sentence says what stayed behind.
+        try:
+            applied = bool(get_service().update_paths(lab))
+        except Exception:  # noqa: BLE001 - a service that cannot follow the save
+            applied = False
         message = f"settings saved to {self.store.config_file.name}"
         if not applied:
             message += "; the running server keeps the old paths until it stops"
@@ -418,7 +528,7 @@ class SettingsPage(LabPage):
         return self._announce(ActionResult(True, probe.label or probe.version or "engine answered"))
 
     def action_update_engine(self) -> None:
-        self.app.push_screen(SourcePrompt(), self._source_answer)
+        self._push_later(SourcePrompt(), self._source_answer)
 
     def _source_answer(self, value: str | None) -> None:
         if value:
@@ -578,7 +688,7 @@ class SettingsPage(LabPage):
         from .panels.lab.picker import ThemePicker
 
         current = str(getattr(self.app, "theme", palette.DEFAULT_THEME))
-        self.app.push_screen(ThemePicker(current), self._theme_answer)
+        self._push_later(ThemePicker(current), self._theme_answer)
 
     def _theme_answer(self, name: str | None) -> None:
         if not name:
@@ -604,11 +714,40 @@ class SettingsPage(LabPage):
 
     # --- rows and keys --------------------------------------------------
     def action_enter(self) -> None:
-        """Enter acts on the selected row; with none, it opens the picker."""
-        if self.selected_row:
-            self.activate_row(self.selected_row)
+        """The page has two levels, like every other page.
+
+        At the tab row the shell has already put the cursor on the first row,
+        so the row is focused and this binding receives Enter.  That first
+        Enter only opens the page: without it, one key would jump straight
+        into a row (the paths editor) from the tab row.  The next Enter
+        changes the selected row.
+        """
+        level = str(getattr(self.app, "focus_level", "page"))
+        if level != "page":
+            self.open_page()
             return
-        self.action_cpu_picker()
+        if not self.selected_row:
+            self.action_cpu_picker()
+            return
+        self.activate_row(self.selected_row)
+
+    def open_page(self) -> ActionResult:
+        """Engage the page at the shell's page level; no row action runs."""
+        self._announce(
+            ActionResult(
+                True,
+                "settings open; w/s moves rows, enter changes the selected one",
+            )
+        )
+        setter = getattr(self.app, "set_level", None)
+        if callable(setter):
+            try:
+                setter("page")
+            except Exception:  # noqa: BLE001 - a page built without a shell
+                pass
+        if not self.selected_row:
+            self.cursor_home()
+        return ActionResult(True, self.last_message)
 
     def _apply_run_logs(self, on: bool) -> None:
         hook = getattr(self.app, "set_run_logs", None)
@@ -620,7 +759,7 @@ class SettingsPage(LabPage):
 
     def action_hyperlab(self) -> None:
         if self.shim().installed:
-            self.app.push_screen(
+            self._push_later(
                 Dialog(
                     "Remove the hyperlab command?",
                     "It deletes the shim only. The lab folder and PATH stay as they were.",
@@ -655,7 +794,7 @@ class SettingsPage(LabPage):
         )
 
     def action_reset_lab(self) -> None:
-        self.app.push_screen(
+        self._push_later(
             Dialog(
                 "Reset lab data?",
                 self.reset_text() + " Type reset to confirm.",
@@ -691,7 +830,7 @@ class SettingsPage(LabPage):
         )
 
     def action_restore_defaults(self) -> None:
-        self.app.push_screen(
+        self._push_later(
             Dialog(
                 "Restore the shipped defaults?",
                 self.defaults_text(),
@@ -771,7 +910,10 @@ class SettingsPage(LabPage):
         return self._record(ActionResult(True, f"CPU mode {mode}"))
 
     def action_cpu_picker(self) -> None:
-        self.cpu_panel.open_picker(self.app, on_save=self.set_cpu)
+        try:
+            self.call_after_refresh(self.cpu_panel.open_picker, self.app, self.set_cpu)
+        except Exception:  # noqa: BLE001 - an unmounted page has no frame
+            self.cpu_panel.open_picker(self.app, on_save=self.set_cpu)
 
     def set_cpu(self, mode: str, cores, threads) -> ActionResult:  # noqa: ANN001
         self.cpu_panel.save_selection(mode, cores, threads)

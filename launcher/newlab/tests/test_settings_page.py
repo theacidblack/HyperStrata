@@ -89,6 +89,12 @@ def text(page: SettingsPage, row_id: str) -> str:
     return str(page.query_one(f"#{row_id}", Static).render())
 
 
+def row_note(page: SettingsPage, row_id: str) -> str:
+    """The note column of one row: defaults, storage and the changed marker."""
+    row = page.query_one(f"#{row_id}", Static).parent
+    return str(row.query_one(".hint", Static).render())
+
+
 def rendered_lines(app: HyperLab) -> list[str]:
     update = app.screen._compositor.render_full_update()
     lines: list[str] = []
@@ -121,27 +127,27 @@ def test_every_settings_block_renders(lab: catalog.LabPaths) -> None:
             assert text(page, "settings-engine-path").endswith("saved in settings.json")
             assert text(page, "settings-engine-built")
             assert text(page, "settings-engine-size")
-            assert text(page, "settings-engine-kept") == "5   V versions"
-            assert text(page, "settings-lab-tick") == (
-                "2 s   T changes   default 1 s   saved in settings.json"
+            assert text(page, "settings-engine-kept") == "5"
+            assert row_note(page, "settings-engine-kept") == "older copies kept in backup"
+            # A value carries no key name and no sentence: it reads alone.
+            assert text(page, "settings-lab-tick") == "2 s"
+            assert row_note(page, "settings-lab-tick") == "default 1 s"
+            assert text(page, "settings-lab-theme") == "sand (Space Sand)"
+            assert row_note(page, "settings-lab-theme") == "default sand - 4 themes"
+            assert text(page, "settings-lab-paths") == "7 paths"
+            assert text(page, "settings-lab-defaults") == "shipped defaults"
+            assert "keeps models, launchers and logs" in row_note(
+                page, "settings-lab-defaults"
             )
-            assert text(page, "settings-lab-theme") == (
-                "sand  (Space Sand)   enter to pick, 4 themes   default sand"
-                "   saved in settings.json"
-            )
-            assert "7 paths" in text(page, "settings-lab-paths")
-            assert "Z restores" in text(page, "settings-lab-defaults")
-            assert "on" in text(page, "settings-lab-logs")
-            assert "off keeps no file after a run" in text(page, "settings-lab-logs")
-            assert text(page, "settings-lab-command").split()[0] in {"installed", "off"}
+            assert text(page, "settings-lab-logs") == "on"
+            assert "off keeps no file after a run" in row_note(page, "settings-lab-logs")
+            assert text(page, "settings-lab-command") in {"installed", "off"}
             assert text(page, "settings-models-folders") == "2 model folder(s)"
             assert text(page, "settings-models-ready") == "0 of 2 models"
-            assert text(page, "settings-cpu-mode").startswith("cores")
-            assert "M in the picker switches mode" in text(page, "settings-cpu-mode")
-            assert "logical" in text(page, "settings-cpu-use")
-            assert text(page, "settings-cpu-limit").endswith(
-                "80% of cores, 2 cores left for the system"
-            )
+            assert text(page, "settings-cpu-mode") == "cores"
+            assert text(page, "settings-cpu-use").startswith("2 of 4")
+            assert text(page, "settings-cpu-limit").endswith("cores max")
+            assert row_note(page, "settings-cpu-limit").startswith("80% of cores")
             assert text(page, "settings-cpu-source") in {
                 "saved choice",
                 "default, no settings file",
@@ -174,7 +180,7 @@ def test_settings_engine_rows_show_saved_keep_and_restore(lab: catalog.LabPaths)
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             kept = text(page, "settings-engine-kept")
-            assert kept == "20   V versions"
+            assert kept == "20"
 
     run(check())
 
@@ -195,6 +201,11 @@ def panel_text(panel: LabPanel, row_id: str) -> str:
     return str(panel.query_one(f"#{row_id}", Static).render())
 
 
+def panel_note(panel: LabPanel, row_id: str) -> str:
+    row = panel.query_one(f"#{row_id}", Static).parent
+    return str(row.query_one(".hint", Static).render())
+
+
 def test_lab_panel_rows_and_the_shim_state(
     tmp_path: Path, lab: catalog.LabPaths
 ) -> None:
@@ -211,12 +222,11 @@ def test_lab_panel_rows_and_the_shim_state(
         async with PanelHarness(panel).run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             panel.reload()
-            assert panel_text(panel, "settings-lab-tick") == (
-                "3 s   T changes   default 1 s   saved in settings.json"
-            )
-            assert panel_text(panel, "settings-lab-logs") == (
-                "off   L toggles; off keeps no file after a run   default on"
-                "   saved in settings.json"
+            assert panel_text(panel, "settings-lab-tick") == "3 s"
+            assert panel_note(panel, "settings-lab-tick") == "default 1 s"
+            assert panel_text(panel, "settings-lab-logs") == "off"
+            assert panel_note(panel, "settings-lab-logs") == (
+                "default on - off keeps no file after a run"
             )
             assert panel.command_text().startswith("off")
             assert not panel.shim().installed
@@ -516,7 +526,10 @@ def test_settings_fits_and_scrolls_at_both_sizes(
             await pilot.press("s")  # 0 opens the tab at nav; S engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
-            assert page.styles.overflow_y == "auto"
+            # One scroll context: the table of rows scrolls, the head and the
+            # scroll line stay put, so the "rows below" line is always visible.
+            assert page.styles.overflow_y == "hidden"
+            assert page.query_one(".settings-body").styles.overflow_y == "auto"
             for line in rendered_lines(app):
                 assert len(line) <= columns, (columns, len(line), line[: columns + 10])
             for widget in page.query("*"):
@@ -657,6 +670,7 @@ def test_the_theme_key_cycles_paints_and_survives_a_restart(
             await pilot.pause()
             await pilot.press("s")  # 0 opens the tab at nav; S engages it
             await pilot.pause()
+            page = app.query_one("#page-settings", SettingsPage)
             assert app.theme == "sand"
             await pilot.press("y")
             await pilot.pause()
@@ -665,10 +679,8 @@ def test_the_theme_key_cycles_paints_and_survives_a_restart(
             saved = json.loads(lab.settings_file.read_text(encoding="utf-8"))
             assert saved["theme"] == "acid"
             page = app.query_one("#page-settings", SettingsPage)
-            assert str(page.query_one("#settings-lab-theme", Static).render()) == (
-                "acid  (Acid Green)   enter to pick, 4 themes   default sand"
-                "   saved in settings.json"
-            )
+            assert text(page, "settings-lab-theme") == "acid (Acid Green)"
+            assert row_note(page, "settings-lab-theme") == "default sand - 4 themes"
 
     run(check())
 
@@ -939,9 +951,9 @@ def test_paths_validate_before_save_and_rows_say_where_they_are_stored(
         async with PanelHarness(panel).run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             panel.reload()
-            assert "settings.json" in panel_text(panel, "settings-lab-tick")
-            assert "restart the server" in panel_text(panel, "settings-lab-paths")
-            assert "launchers" in panel_text(panel, "settings-lab-defaults")
+            assert "settings.json" in panel_text(panel, "settings-lab-note")
+            assert "restart the server" in panel_note(panel, "settings-lab-paths")
+            assert "launchers" in panel_note(panel, "settings-lab-defaults")
 
     run(check())
 
@@ -981,5 +993,165 @@ def test_the_keep_running_row_saves_and_reaches_the_shell(
             assert page.store.values.keep_running is False
             assert app.keep_running is False
             assert "unloads the model and stops the server" in result.message
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# Repair round 2: two levels, save feedback, changed rows, columns, 80x24
+# --------------------------------------------------------------------------
+def test_tab_level_enter_opens_the_page_and_never_runs_a_row(
+    lab: catalog.LabPaths,
+) -> None:
+    """One Enter at the tab row opens Settings; it does not open a dialog.
+
+    The first row's action is the paths editor.  Enter at the tab row used to
+    push it from inside the shell's key handler, which left the event loop
+    waiting for a screen that never settled (probe_1e_s5).  The page has the
+    same two levels as every other page: Enter opens, the next Enter acts.
+    """
+    write_settings(lab)
+    write_models(lab)
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press(str(app.page_number("settings")))
+            await pilot.pause()
+            assert app.focus_level == "nav"
+            await pilot.press("enter")
+            await pilot.pause()
+            page = app.query_one("#page-settings", SettingsPage)
+            # Nothing was pushed over the page and the screens settled.
+            assert type(app.screen).__name__ == "Screen"
+            assert app.focus_level == "page"
+            assert page.selected_row == page.row_id(page.rows()[0])
+            assert "settings open" in app.toast_text()
+
+            # The second Enter is the one that acts on the selected row.
+            await pilot.press("enter")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "PathsEditor"
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # Every row action returns and the page still takes a key: the
+            # tick action used to freeze the loop on the refresh row.
+            await pilot.press("t")
+            await pilot.pause()
+            assert "refresh every" in app.toast_text()
+            chosen = page.selected_row
+            await pilot.press("s")
+            await pilot.pause()
+            assert page.selected_row != chosen
+            assert type(app.screen).__name__ == "Screen"
+
+    run(check())
+
+
+def test_ctrl_s_always_reports_whether_the_file_was_written(
+    lab: catalog.LabPaths,
+) -> None:
+    write_settings(lab, tick=2)
+    page = SettingsPage(
+        store_module.SettingsStore(lab),
+        topology=four_core_topology(),
+        is_running=lambda: False,
+    )
+    page.store.set_tick(4)
+    saved = page.save()
+    assert saved.ok, saved.message
+    assert "settings saved to settings.json" in saved.message
+    assert page.last_message == saved.message
+
+    # A second Ctrl+S with nothing changed still answers; it never goes quiet.
+    page.action_save()
+    assert "nothing to save" in page.last_message
+    assert "settings.json" in page.last_message
+
+
+def test_rows_mark_what_changed_since_load_and_clear_after_save(
+    tmp_path: Path, lab: catalog.LabPaths
+) -> None:
+    write_settings(lab, tick=2)
+    store = store_module.SettingsStore(lab)
+    panel = LabPanel(store, path_value="", bin_dir=str(tmp_path / "bin"))
+
+    before = panel.row_texts()
+    assert not [row for row, (_v, note) in before.items() if "changed" in note]
+
+    store.set_tick(4)
+    after = panel.row_texts()
+    assert after["settings-lab-tick"][0] == "4 s"
+    changed = [row for row, (_v, note) in after.items() if "changed" in note]
+    assert changed == ["settings-lab-tick"]
+    assert after["settings-lab-tick"][1].startswith("changed, not saved")
+    assert store.is_changed("tick") and not store.is_changed("theme")
+    assert store.changed_keys() == ("tick",)
+
+    # Saving clears the marker and the store remembers the new baseline.
+    assert store.save() == ""
+    assert store.changed_keys() == ()
+    assert not [row for row, (_v, note) in panel.row_texts().items() if "changed" in note]
+
+
+def test_a_row_value_reads_alone_and_names_no_key(
+    tmp_path: Path, lab: catalog.LabPaths
+) -> None:
+    from hyperlab.pages.settings.panels.cpu.panel import CpuPanel
+
+    write_settings(lab, tick=3, run_logs=False)
+    store = store_module.SettingsStore(lab)
+    texts = {
+        **LabPanel(store, path_value="", bin_dir=str(tmp_path / "bin")).row_texts(),
+        **CpuPanel(store, four_core_topology()).row_texts(),
+    }
+    assert texts["settings-lab-tick"][0] == "3 s"
+    assert texts["settings-lab-command"][0] in {"off", "installed"}
+    assert texts["settings-lab-defaults"][0] == "shipped defaults"
+    assert texts["settings-cpu-mode"][0] == "cores"
+    # Notes carry defaults and storage, never a key letter that the bindings
+    # do not have (the page used to say "T changes", "V versions", "Z restores").
+    for row_id, (value, note) in texts.items():
+        words = f"{value} {note}"
+        assert not re.search(r"(?<!\w)[A-Z](?!\w)", words), (row_id, words)
+        for stale in ("T changes", "V versions", "Z restores", "P installs", "P removes"):
+            assert stale not in words, (row_id, words)
+
+
+def test_80x24_says_how_many_rows_are_hidden_and_scrolls_by_key(
+    lab: catalog.LabPaths,
+) -> None:
+    write_settings(lab)
+    write_models(lab)
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await pilot.press(str(app.page_number("settings")))
+            await pilot.pause()
+            await pilot.press("s")
+            await pilot.pause()
+            page = app.query_one("#page-settings", SettingsPage)
+            body = page.query_one(".settings-body")
+            first = page.scroll_hint()
+            assert "below" in first and "w/s moves" in first
+            assert body.scroll_offset.y == 0
+
+            # PgDn moves the rows, and the line says rows are now above.
+            await pilot.press("pagedown")
+            await pilot.pause()
+            assert body.scroll_offset.y > 0
+            assert "above" in page.scroll_hint()
+
+            # s keeps moving the cursor through the hidden rows.
+            before = page.selected_row
+            for _ in range(3):
+                await pilot.press("s")
+                await pilot.pause()
+            assert page.selected_row != before
+            assert type(app.screen).__name__ == "Screen"
 
     run(check())

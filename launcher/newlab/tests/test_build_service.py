@@ -1299,3 +1299,56 @@ def test_a_failed_build_note_names_the_real_last_error(tmp_path: Path) -> None:
 
     run(check())
 
+
+def test_the_build_log_lands_where_the_logs_page_reads(tmp_path: Path) -> None:
+    """M3: the log went to lab_home/logs while the Logs page reads logs_dir."""
+    from dataclasses import replace
+
+    paths = make_paths(tmp_path)
+    moved = replace(paths, logs_dir=tmp_path / "somewhere-else")
+    assert build.build_log_path(moved) == tmp_path / "somewhere-else" / "build.log"
+    assert build.build_log_path(paths) == paths.logs_dir / "build.log"
+
+
+def test_the_previous_build_log_is_kept_beside_the_new_one(tmp_path: Path) -> None:
+    """M3: every build truncated build.log, so the failure was gone on retry."""
+    paths = make_paths(tmp_path)
+    log = build.build_log_path(paths)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("error: the first build failed\n", encoding="utf-8")
+
+    kept = build.keep_previous_log(log)
+    assert kept is not None and kept.is_file()
+    assert "the first build failed" in kept.read_text(encoding="utf-8")
+    assert not log.exists(), "the live log is written fresh by the next build"
+
+    # An empty or missing log moves nothing, so a retry cannot pile up copies.
+    assert build.keep_previous_log(log) is None
+    assert kept is not None
+
+
+def test_a_build_log_that_cannot_be_written_is_reported(tmp_path: Path) -> None:
+    """L3: a failed open was silent; the owner looked for a log that never was."""
+    from dataclasses import replace
+
+    paths = make_paths(tmp_path)
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a folder", encoding="utf-8")
+    paths = replace(paths, logs_dir=blocked)
+    settings = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", generator="vs", vision="0"
+    )
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    runner = RecordingRunner(
+        {
+            vcvars_key(): (["PATH=C:\\VS"], 0),
+            tuple(current.command): (["CMake Error: disk full"], 2),
+        }
+    )
+    lines: list[str] = []
+    outcome = build.execute_build(
+        current, settings, paths, fake_host(), runner, lines.append, base_env={}
+    )
+    assert any(line.startswith("[lab] the build log could not be written") for line in lines)
+    assert "could not be written" in outcome.warning
+    assert not outcome.ok, "the build itself still runs and still reports the failure"

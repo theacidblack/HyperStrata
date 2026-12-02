@@ -28,6 +28,7 @@ import shutil
 import sys
 import time
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
@@ -620,8 +621,33 @@ def _vision_stage(
 
 
 def build_log_path(lab) -> Path:
-    """The build log kept beside the other lab logs, not only in the window."""
-    return Path(lab.lab_home) / "logs" / "build.log"
+    """The build log in the folder the Logs page reads.
+
+    ``lab.logs_dir`` follows Settings and ``LAB_HOME``; ``lab_home/logs`` does
+    not, so a build log written there was invisible on the Logs page.
+    """
+    logs = getattr(lab, "logs_dir", None)
+    if logs is None:
+        logs = Path(lab.lab_home) / "logs"
+    return Path(logs) / "build.log"
+
+
+def keep_previous_log(path: Path) -> Path | None:
+    """Move an earlier build log aside before this build truncates it.
+
+    One build per ``build.log`` is what the Logs page shows live.  The log of
+    the build before it is kept as ``build-<stamp>.log`` so a failure can still
+    be read after a retry.  An empty or missing file moves nothing.
+    """
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return None
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        kept = path.with_name(f"build-{stamp}.log")
+        path.replace(kept)
+        return kept
+    except OSError:
+        return None
 
 
 def execute_build(
@@ -638,12 +664,19 @@ def execute_build(
     """Run one build and keep its lines in the lab data folder as well."""
     sink: LineCallback = on_line or (lambda _line: None)
     handle = None
+    path = build_log_path(lab)
+    log_note = ""
     try:
-        path = build_log_path(lab)
         path.parent.mkdir(parents=True, exist_ok=True)
+        keep_previous_log(path)
         handle = path.open("w", encoding="utf-8")
-    except OSError:
+    except OSError as exc:
         handle = None
+        reason = exc.strerror or str(exc)
+        log_note = f"the build log could not be written to {path}: {reason}"
+        # L3: a failed open used to be silent, so the owner looked in a folder
+        # for a log that was never written.  Say it in the window instead.
+        sink(f"[lab] {log_note}; the lines stay in this window")
 
     def log(line: str) -> None:
         if handle is not None:
@@ -655,7 +688,7 @@ def execute_build(
         sink(line)
 
     try:
-        return _run_build(
+        outcome = _run_build(
             current,
             settings,
             lab,
@@ -665,6 +698,10 @@ def execute_build(
             base_env=base_env,
             venv_scripts=venv_scripts,
         )
+        if log_note:
+            warning = f"{outcome.warning}; {log_note}" if outcome.warning else log_note
+            outcome = replace(outcome, warning=warning)
+        return outcome
     finally:
         if handle is not None:
             handle.close()

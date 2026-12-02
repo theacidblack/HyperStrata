@@ -114,6 +114,7 @@ def test_missing_files_do_not_raise(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     run(check())
 
 
+@pytest.mark.real_lab_home
 def test_models_and_lanes_read_real_files() -> None:
     models, _ = catalog.load_models()
     lanes, status = catalog.load_lanes()

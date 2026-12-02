@@ -4,6 +4,7 @@ run config, gates and engines.  Temp folders only; no engine is started."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -549,6 +550,7 @@ def test_probe_version_is_cached_by_path_size_and_mtime(
     assert engines.probe_version(exe).version == ""
 
 
+@pytest.mark.real_lab_home
 def test_run_logs_live_in_the_repo_unless_lab_home_is_set(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -562,3 +564,16 @@ def test_run_logs_live_in_the_repo_unless_lab_home_is_set(
     monkeypatch.setenv("LAB_HOME", str(home))
     lab = catalog.paths()
     assert lab.logs_dir == home / "logs"
+
+def test_no_test_writes_the_owners_lab_folder() -> None:
+    """2026-12-02: a mounting test saved an empty catalog over 8 real models.
+
+    conftest points LAB_HOME at a temporary folder for every test.  A test that
+    needs the real default paths opts out with the ``real_lab_home`` marker.
+    """
+    import tempfile
+
+    home = os.environ.get("LAB_HOME", "")
+    assert home, "the suite must isolate LAB_HOME"
+    assert Path(home).is_relative_to(Path(tempfile.gettempdir())), home
+    assert catalog.paths().lab_home == Path(home)

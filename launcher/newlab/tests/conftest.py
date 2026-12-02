@@ -37,3 +37,21 @@ def no_hardware(monkeypatch: pytest.MonkeyPatch):
     yield
     sensors.reset_sampler()
     server.reset_service()
+
+
+@pytest.fixture(autouse=True)
+def isolated_lab_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+):
+    """No test may read or write the owner's real lab folder.
+
+    On 2026-12-02 a mounting test repaired the catalog and saved an empty list
+    over the owner's 8 models.  LAB_HOME now points at a temporary folder for
+    every test.  A test that inspects the real default paths on purpose says so
+    with the ``real_lab_home`` marker.
+    """
+    if request.node.get_closest_marker("real_lab_home"):
+        yield
+        return
+    monkeypatch.setenv("LAB_HOME", str(tmp_path / "lab-home"))
+    yield

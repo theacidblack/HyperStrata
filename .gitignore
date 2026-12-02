@@ -9,10 +9,10 @@ bench/micro/*.bin
 bench/micro/*.dll
 bench/micro/*.txt
 *.log
-build*/
-pack/
+/build*/
+/pack/
 # Run logs live in dev/logs (ignored by git); the lab creates the folder on demand.
-logs/
+/logs/
 __pycache__/
 .pytest_cache/
 *.pyc

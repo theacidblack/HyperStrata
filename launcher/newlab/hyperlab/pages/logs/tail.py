@@ -1,0 +1,442 @@
+"""Log files, levels, search and a follow window. No widget knowledge.
+
+A log name is ``<id>.log`` (the server), ``<id>.engine.log`` (the engine's own
+output) or ``<id>.previous.log`` (the run before).  Files are listed newest
+first.  The window is 400 lines; follow keeps its end, and scrolling turns
+follow off and prints how many rows back the view sits.  Legacy ``[hyper]``
+lines carry no tag, so a line is classified by keyword at read time.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from hyperlab import catalog
+
+WINDOW_LINES = 400
+FOLLOW_SECONDS = 0.2
+PEAK_BYTES = 8 * 1024 * 1024
+
+_PEAK_REQ = re.compile(
+    r"^\s*req\s+[\d,]+\s+[\d,]+\s+[\d,]+ ms\s+([\d.,]+|-)\s+tok/s\s+([\d.,]+|-)\s+tok/s"
+)
+_PEAK_PAIR = re.compile(r"prefill ([\d.]+) tok/s decode ([\d.]+) tok/s")
+_PEAK_READ = re.compile(
+    r"^\s*read\s+[\d,]+\s+/\s+[\d,]+\s+[\d.]+ s\s+([\d.,]+|-)\s+tok/s"
+)
+_PEAK_DECODE = re.compile(
+    r"^\s*(?:think|answer|write)\s+[\d,]+\s+/\s+[\d,]+\s+[\d.]+ s\s+([\d.,]+|-)\s+tok/s"
+)
+_PEAK_CACHE: dict[tuple[str, int, float], tuple[float | None, float | None]] = {}
+
+LEVELS = ("all", "warn+err", "load+ready", "request")
+LEVEL_LABELS = {
+    "all": "all",
+    "warn+err": "warn+err",
+    "load+ready": "load+ready",
+    "request": "request",
+}
+
+_ERROR_WORDS = (
+    "error",
+    "failed",
+    "failure",
+    "critical",
+    "traceback",
+    "rejected",
+    "refused",
+    "did not",
+    "cannot",
+    " err ",
+)
+_WARN_WORDS = ("warn", "warning", "stall", "slow", "timeout", "timed out")
+_LOAD_WORDS = (" load ", " ready ", " chat ", " engine ", "load   ", "ready  ")
+_REQUEST_WORDS = (" read ", " think ", " answer ", " done ", " req ")
+
+
+@dataclass(frozen=True)
+class LogFile:
+    path: Path
+    name: str
+    log_id: str
+    kind: str  # server | engine | previous
+    size: int
+    modified: float
+
+    def size_text(self) -> str:
+        size = float(self.size)
+        for unit in ("B", "KB", "MB", "GB"):
+            if size < 1024 or unit == "GB":
+                return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+            size /= 1024
+        return f"{self.size} B"
+
+    def stamp_text(self) -> str:
+        try:
+            return datetime.fromtimestamp(self.modified).strftime("%d %b %H:%M:%S")
+        except (OSError, ValueError):
+            return "--"
+
+
+@dataclass(frozen=True)
+class LogView:
+    path: Path | None
+    lines: tuple[str, ...]
+    window: tuple[str, ...]
+    level: str
+    search: str
+    matches: tuple[int, ...]
+    match_index: int
+    follow: bool
+    rows_back: int
+    file: LogFile | None
+
+    @property
+    def match_count(self) -> int:
+        return len(self.matches)
+
+    @property
+    def paused_text(self) -> str:
+        if self.follow:
+            return "end follows"
+        return f"paused {self.rows_back} rows back; f resumes"
+
+    def header(self) -> str:
+        if self.file is not None:
+            name = f"{self.file.name}   {self.file.size_text()}   {self.file.stamp_text()}"
+        elif self.path is not None:
+            name = self.path.name
+        else:
+            name = "no log file"
+        level = f"LEVEL {self.level} (L)"
+        search = ""
+        if self.search:
+            where = (
+                f" (line {self.matches[self.match_index]})"
+                if self.matches and self.match_index < len(self.matches)
+                else ""
+            )
+            search = f'   SEARCH "{self.search}" ({self.match_count}){where}'
+        return f"{name}   {level}{search}"
+
+
+def classify(line: str) -> set[str]:
+    """The level buckets one line belongs to; keyword-based, tag-aware."""
+    text = f" {line.strip().lower()} "
+    buckets: set[str] = set()
+    if any(word in text for word in _ERROR_WORDS) or any(
+        word in text for word in _WARN_WORDS
+    ):
+        buckets.add("warn+err")
+    if any(word in text for word in _LOAD_WORDS):
+        buckets.add("load+ready")
+    if any(word in text for word in _REQUEST_WORDS):
+        buckets.add("request")
+    return buckets
+
+
+def matches_level(line: str, level: str) -> bool:
+    if level == "all":
+        return True
+    return level in classify(line)
+
+
+def list_logs(logs_dir: Path) -> list[LogFile]:
+    try:
+        files = [item for item in logs_dir.iterdir() if item.is_file() and item.name.endswith(".log")]
+    except OSError:
+        return []
+    found: list[LogFile] = []
+    for item in files:
+        try:
+            stat = item.stat()
+        except OSError:
+            continue
+        name = item.name
+        if name.endswith(".engine.log"):
+            log_id, kind = name[: -len(".engine.log")], "engine"
+        elif name.endswith(".previous.log"):
+            log_id, kind = name[: -len(".previous.log")], "previous"
+        else:
+            log_id, kind = name[: -len(".log")], "server"
+        found.append(LogFile(item, name, log_id, kind, stat.st_size, stat.st_mtime))
+    return sorted(found, key=lambda entry: entry.modified, reverse=True)
+
+
+def _peak_number(text: str) -> float | None:
+    if not text or text == "-":
+        return None
+    try:
+        return float(text.replace(",", ""))
+    except ValueError:
+        return None
+
+
+def format_peak(value: float | None) -> str:
+    if value is None:
+        return "-"
+    if value >= 1000:
+        return f"{round(value):,}"
+    return f"{value:.1f}"
+
+
+def _peak_text(path: Path) -> str:
+    """The head and the tail of a file, never the whole of a big one."""
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+        if size <= PEAK_BYTES * 2:
+            data = handle.read()
+        else:
+            head = handle.read(PEAK_BYTES)
+            handle.seek(size - PEAK_BYTES)
+            data = head + b"\n" + handle.read(PEAK_BYTES)
+    return data.decode("utf-8", errors="replace")
+
+
+def log_peaks(path: Path | None) -> tuple[float | None, float | None]:
+    """Best prefill and decode a file wrote, read from the same lines as legacy."""
+    if path is None:
+        return None, None
+    try:
+        stat = path.stat()
+    except OSError:
+        return None, None
+    key = (str(path), stat.st_size, stat.st_mtime)
+    if key in _PEAK_CACHE:
+        return _PEAK_CACHE[key]
+    prefill: float | None = None
+    decode: float | None = None
+    try:
+        text = _peak_text(path)
+    except OSError:
+        return None, None
+    for line in text.splitlines():
+        p: float | None = None
+        d: float | None = None
+        match = _PEAK_REQ.match(line)
+        if match:
+            p, d = _peak_number(match.group(1)), _peak_number(match.group(2))
+        else:
+            match = _PEAK_PAIR.search(line)
+            if match:
+                p, d = _peak_number(match.group(1)), _peak_number(match.group(2))
+            else:
+                match = _PEAK_READ.match(line)
+                if match:
+                    p = _peak_number(match.group(1))
+                else:
+                    match = _PEAK_DECODE.match(line)
+                    if match:
+                        d = _peak_number(match.group(1))
+        if p is not None and (prefill is None or p > prefill):
+            prefill = p
+        if d is not None and (decode is None or d > decode):
+            decode = d
+    _PEAK_CACHE[key] = (prefill, decode)
+    return prefill, decode
+
+
+def cached_peaks(path: Path | None) -> tuple[float | None, float | None] | None:
+    """The peaks already read for this exact file, or None. Never reads bytes."""
+    if path is None:
+        return None
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return _PEAK_CACHE.get((str(path), stat.st_size, stat.st_mtime))
+
+
+class LogFollower:
+    """The selected file plus follow, level, search and a 400-line window."""
+
+    def __init__(
+        self,
+        logs_dir: Path,
+        *,
+        window: int = WINDOW_LINES,
+        reader=catalog.tail_text,
+    ) -> None:
+        self.logs_dir = logs_dir
+        self.window = window
+        self._reader = reader
+        self.path: Path | None = None
+        self.follow = True
+        self.rows_back = 0
+        self.level = "all"
+        self.search = ""
+        self._match_index = 0
+        self._files: list[LogFile] = []
+        self._auto = True
+
+    # --- files ---------------------------------------------------------
+    def files(self, refresh: bool = True) -> list[LogFile]:
+        if refresh or not self._files:
+            self._files = list_logs(self.logs_dir)
+        return self._files
+
+    def current_file(self) -> LogFile | None:
+        if self.path is None:
+            return None
+        for entry in self.files(refresh=False):
+            if entry.path == self.path:
+                return entry
+        return None
+
+    def current_index(self) -> int:
+        """The position of the selected file, or 0 when none is selected."""
+        if self.path is None:
+            return 0
+        for index, entry in enumerate(self.files(refresh=False)):
+            if entry.path == self.path:
+                return index
+        return 0
+
+    def select(self, name: str | Path | None = None, *, auto_newest: bool = False) -> None:
+        self._auto = auto_newest or name is None
+        if name is None:
+            entries = self.files()
+            self.path = entries[0].path if entries else None
+        else:
+            self.path = Path(name) if Path(name).is_absolute() else self.logs_dir / str(name)
+        self.follow = True
+        self.rows_back = 0
+        self._match_index = 0
+
+    def step(self, delta: int) -> None:
+        entries = self.files()
+        if not entries:
+            self.path = None
+            return
+        names = [entry.path for entry in entries]
+        if self.path in names:
+            index = names.index(self.path) + delta
+        else:
+            index = 0
+        index = max(0, min(len(names) - 1, index))
+        self.select(names[index])
+        self._auto = False
+
+    def index(self) -> int:
+        entries = self.files(refresh=False)
+        for position, entry in enumerate(entries):
+            if entry.path == self.path:
+                return position
+        return -1
+
+    def select_at(self, position: int) -> None:
+        entries = self.files()
+        if not entries:
+            self.path = None
+            return
+        position = max(0, min(len(entries) - 1, position))
+        self.select(entries[position].path)
+        self._auto = False
+
+    # --- controls ------------------------------------------------------
+    def set_follow(self, on: bool) -> None:
+        self.follow = bool(on)
+        if self.follow:
+            self.rows_back = 0
+
+    def toggle_follow(self) -> bool:
+        self.set_follow(not self.follow)
+        return self.follow
+
+    def scroll(self, delta: int) -> None:
+        """Positive rows_back means older lines; scrolling stops follow."""
+        if delta == 0:
+            return
+        self.follow = False
+        self.rows_back = max(0, min(self.window, self.rows_back + delta))
+
+    def scroll_to_top(self) -> None:
+        """Put the view on the first line of the window, follow off."""
+        self.follow = False
+        self.rows_back = max(0, len(self.load().lines) - 1)
+
+    def scroll_to_end(self) -> None:
+        self.set_follow(True)
+        self.rows_back = 0
+
+    def cycle_level(self) -> str:
+        index = LEVELS.index(self.level) if self.level in LEVELS else 0
+        self.level = LEVELS[(index + 1) % len(LEVELS)]
+        self._match_index = 0
+        return self.level
+
+    def set_level(self, level: str) -> str:
+        self.level = level if level in LEVELS else "all"
+        self._match_index = 0
+        return self.level
+
+    def set_search(self, text: str) -> None:
+        self.search = text.strip()
+        self._match_index = 0
+
+    def next_match(self, delta: int = 1) -> int:
+        view = self.load()
+        if not view.matches:
+            return -1
+        self._match_index = (self._match_index + delta) % len(view.matches)
+        return view.matches[self._match_index]
+
+    # --- read ----------------------------------------------------------
+    def load(self) -> LogView:
+        entries = self.files()
+        if self._auto:
+            newest = entries[0].path if entries else None
+            if newest != self.path:
+                self.path = newest
+                self.rows_back = 0
+        elif self.path is None and entries:
+            self.path = entries[0].path
+        text = self._reader(self.path, max_lines=self.window) if self.path else ""
+        window = tuple(text.splitlines()[-self.window:])
+        lines = tuple(line for line in window if matches_level(line, self.level))
+        needle = self.search.lower()
+        matches = tuple(
+            index + 1 for index, line in enumerate(lines) if needle and needle in line.lower()
+        )
+        if matches:
+            self._match_index %= len(matches)
+        else:
+            self._match_index = 0
+        if self.rows_back and lines:
+            end = max(0, len(lines) - self.rows_back)
+            shown = lines[:end] if end else lines[:1]
+        else:
+            shown = lines
+        return LogView(
+            path=self.path,
+            lines=lines,
+            window=shown,
+            level=self.level,
+            search=self.search,
+            matches=matches,
+            match_index=self._match_index,
+            follow=self.follow,
+            rows_back=self.rows_back,
+            file=self.current_file(),
+        )
+
+
+__all__ = [
+    "FOLLOW_SECONDS",
+    "LEVELS",
+    "LEVEL_LABELS",
+    "PEAK_BYTES",
+    "WINDOW_LINES",
+    "LogFile",
+    "LogFollower",
+    "LogView",
+    "classify",
+    "cached_peaks",
+    "format_peak",
+    "list_logs",
+    "log_peaks",
+    "matches_level",
+]

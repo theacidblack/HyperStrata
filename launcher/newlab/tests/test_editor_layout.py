@@ -1,4 +1,4 @@
-﻿"""The editor's two-category layout and the arch matrix that fills it.
+"""The editor's two-category layout and the arch matrix that fills it.
 
 Fails on revert: side-by-side at 120+, stacked at 80, no overlap, the right
 flag groups, the drafter paths per family, an engine-missing flag, and the
@@ -448,5 +448,40 @@ def test_pictures_row_renders_off_with_its_sentence(tmp_path: Path, monkeypatch)
             assert vision.value == "off"
             assert vision.ok is False
             assert "vision" in panel.keys
+
+    asyncio.run(check())
+
+def test_a_shortened_value_is_readable_in_full(tmp_path: Path) -> None:
+    """The path was cut mid-word with no way to read it (`D:\\Developing ...`)."""
+    from textual.widgets import Static
+
+    async def check() -> None:
+        lab, _row = seed(tmp_path)
+        async with HyperLab(lab_paths=lab).run_test(size=(80, 24)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            open_editor(pilot, lab)
+            for _ in range(60):
+                if pilot.app.query(EditorFieldsPanel):
+                    break
+                await pilot.pause(0.05)
+            panel = pilot.app.query_one(EditorFieldsPanel)
+            for _ in range(60):
+                if panel.rows:
+                    break
+                await pilot.pause(0.05)
+            assert panel.rows, "the editor pane has no rows"
+            path = next(
+                item for item in panel.rows if item.key == "gguf" and item.value
+            )
+            panel.select_key(path.key or "")
+            await pilot.pause()
+            shown = str(
+                pilot.app.query_one("#editor-value-full", Static).render()
+            )
+            assert str(path.value) in shown, "the full path must be readable"
+            # The narrow pane drops the third header instead of printing "S T A".
+            table = pilot.app.query_one("#editor-fields", DataTable)
+            assert len(table.columns) == 3, "the state column stays, with room for its header"
 
     asyncio.run(check())

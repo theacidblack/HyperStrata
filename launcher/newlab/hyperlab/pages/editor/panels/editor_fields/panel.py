@@ -8,7 +8,7 @@ the right, in the advanced pane.
 from __future__ import annotations
 
 from textual.app import ComposeResult
-from textual.widgets import DataTable
+from textual.widgets import DataTable, Static
 from rich.text import Text
 
 from hyperlab import catalog
@@ -109,6 +109,9 @@ class EditorFieldsPanel(Panel):
     def compose(self) -> ComposeResult:
         yield from self.header()
         yield DataTable(id="editor-fields", zebra_stripes=False, cursor_type="row")
+        # A value too long for its column is shortened there; this line keeps
+        # the full text readable where the path or flag matters.
+        yield Static("", id="editor-value-full", classes="caption")
 
     def _lab(self):
         return getattr(self.app, "lab_paths", None)
@@ -116,12 +119,18 @@ class EditorFieldsPanel(Panel):
     def _vision(self, row: dict):
         return vision_state(row, self._lab())
 
+    def _state_width(self) -> int:
+        """The tracked STATE header needs more cells than the 5 it used."""
+        return max(STATE_WIDTH, len(tracked("STATE")))
+
     def _widths(self) -> tuple[int, int]:
         table = self.query_one("#editor-fields", DataTable)
         width = table.size.width or max(20, (self.size.width or 60) - 2)
+        state = self._state_width()
         label = self._label_width or label_width(width)
-        label = min(label, max(10, width - STATE_WIDTH - 2))
-        return label, value_width(width, label)
+        label = min(label, max(10, width - state - 2))
+        value = max(8, int(width) - int(label) - state - 6)
+        return label, value
 
     def reload(self) -> None:
         page = self.app.query_one("#page-editor")
@@ -129,22 +138,34 @@ class EditorFieldsPanel(Panel):
         table = self.query_one("#editor-fields", DataTable)
         keep = self.current_key()
         label, value = self._widths()
+        width = table.size.width or max(20, (self.size.width or 60) - 2)
         self._value_width = value
         table.clear(columns=True)
         table.add_column(tracked("FIELD"), width=label)
         table.add_column(tracked("VALUE"), width=value)
-        table.add_column(tracked("STATE"), width=STATE_WIDTH)
+        # The tracked header is wider than STATE_WIDTH, so a 5-cell column
+        # clipped it to "S T A" over the value.
+        self._show_state = True
+        table.add_column(tracked("STATE"), width=self._state_width())
         self.rows = left_rows(row or {}, self._lab()) if row else []
         self.notes = left_notes(row or {}, self._lab()) if row else {}
         self.keys = []
         for item in self.rows:
             if item.group:
-                table.add_row(
-                    Text(item.group, style="bold"),
-                    Text(self.notes.get(item.group, ""), style="dim"),
-                    "",
-                    key=None,
-                )
+                group_note = self.notes.get(item.group, "")
+                if self._show_state:
+                    table.add_row(
+                        Text(item.group, style="bold"),
+                        Text(group_note, style="dim"),
+                        "",
+                        key=None,
+                    )
+                else:
+                    table.add_row(
+                        Text(item.group, style="bold"),
+                        Text(group_note, style="dim"),
+                        key=None,
+                    )
                 self.keys.append(None)
             if item.key == "kv" and item.ok:
                 cell = kv_cell(row or {}, self._lab(), value)
@@ -152,16 +173,56 @@ class EditorFieldsPanel(Panel):
                 cell = self._vision(row or {}).value
             else:
                 cell = item.value
-            table.add_row(
-                catalog.shorten_middle(item.label, label),
-                catalog.shorten_middle(cell, value),
-                "" if item.ok else "n/a",
-                key=item.key,
-            )
+            state_text = "" if item.ok else "n/a"
+            shown = cell if self._show_state or item.ok else f"{cell} (n/a)"
+            if self._show_state:
+                table.add_row(
+                    catalog.shorten_middle(item.label, label),
+                    catalog.shorten_middle(shown, value),
+                    state_text,
+                    key=item.key,
+                )
+            else:
+                table.add_row(
+                    catalog.shorten_middle(item.label, label),
+                    catalog.shorten_middle(shown, value),
+                    key=item.key,
+                )
             # An n/a row still keeps its key, so the cursor stays on it, the
             # help line says why, and Enter can refuse with that sentence.
             self.keys.append(item.key)
         self._restore(keep)
+        self._show_full()
+
+    def _full_text(self) -> str:
+        item = self.current_row()
+        if item is None:
+            return ""
+        row = getattr(self.app.query_one("#page-editor"), "model_row", None) or {}
+        if item.key == "kv" and item.ok:
+            return f"{item.label}: {row.get('kv') or ''} {kv_note_text(row, self._lab())}".strip()
+        return f"{item.label}: {item.value}".strip()
+
+    def _show_full(self) -> None:
+        try:
+            widget = self.query_one("#editor-value-full", Static)
+        except Exception:  # noqa: BLE001 - first frame before mount
+            return
+        label, value = self._widths()
+        item = self.current_row()
+        if item is None:
+            widget.update("")
+            return
+        full = (item.value if item.key != "kv" else self._full_text().partition(": ")[2])
+        # Only a shortened value needs the extra line.
+        if len(str(full)) <= max(4, value) and item.ok:
+            widget.update("")
+        else:
+            widget.update(self._full_text())
+
+    def on_data_table_row_highlighted(self, event) -> None:  # noqa: ANN001 - Textual event
+        if event.data_table.id == "editor-fields":
+            self._show_full()
 
     def _restore(self, keep: str | None) -> None:
         """Keep the cursor on the row being edited, else the first real field."""

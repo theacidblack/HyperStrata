@@ -73,6 +73,13 @@ class CpuPanel(Section):
     def note_text(self) -> str:
         if not self.topology.pinning_available:
             return self.topology.pinning_reason or topo.UNAVAILABLE_WORD
+        values = self.store.values
+        chosen = values.threads if topo.normalize_mode(values.mode) == "threads" else values.cores
+        if topo.takes_system_core(self.topology, values.mode, chosen):
+            return (
+                "This choice takes a core the system keeps; a run uses the last cores "
+                "instead, as the recorded fast run did."
+            )
         if self.store.values.mode == "threads":
             return "Logical processors are pinned as chosen; SMT siblings are allowed in this mode."
         return "One thread per chosen physical core; SMT siblings are never used."

@@ -20,7 +20,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from . import archs, args, catalog_store, gates
+from . import archs, args, catalog_store, cpu_topology, gates
 from .. import platform
 
 PROBE_TIMEOUT_SECONDS = 5
@@ -144,7 +144,12 @@ def _whole(value: Any, default: int) -> int:
 
 
 def _pin(base: Any) -> tuple[list[int], bool]:
-    """The Settings pin list, and whether it is in threads mode."""
+    """The Settings pin list, and whether it is in threads mode.
+
+    A pin that takes one of the two lowest cores is replaced by the default
+    cores here, on the way into the engine's command line, because those cores
+    carry the OS, the driver and the lab itself (``cpu_topology.repair_pin``).
+    """
     settings = _settings(base)
     if settings.get("available") is False:
         return [], False
@@ -159,7 +164,12 @@ def _pin(base: Any) -> tuple[list[int], bool]:
             values.append(int(item))
         except (TypeError, ValueError):
             continue
-    return sorted(values), mode == "threads"
+    try:
+        topology = cpu_topology.read_topology()
+    except Exception:  # noqa: BLE001 - a pin the lab cannot read stays as saved
+        return sorted(values), mode == "threads"
+    chosen, chosen_mode = cpu_topology.repair_pin(topology, mode, values)
+    return list(chosen), chosen_mode == "threads"
 
 
 def model_stem(row: Any) -> str:

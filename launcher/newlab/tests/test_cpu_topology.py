@@ -163,3 +163,37 @@ def test_parse_cpu_list_reads_ranges() -> None:
 def test_unknown_mode_falls_back_to_auto() -> None:
     assert topo.normalize_mode("nonsense") == "auto"
     assert topo.resolve_selection(windows_4c8t(), "nonsense").mode == "auto"
+
+
+def eight_cores_16_threads() -> topo.Topology:
+    return topo.parse_windows(
+        [{"efficiency": 1, "threads": [index * 2, index * 2 + 1]} for index in range(8)],
+        groups=1,
+        logical=16,
+    )
+
+
+def test_a_pin_on_a_system_core_is_replaced_by_the_last_cores() -> None:
+    topology = eight_cores_16_threads()
+    # The saved choice tonight: the first six cores, core 0 among them.
+    assert topo.repair_pin(topology, "cores", (0, 1, 2, 3, 4, 5)) == ((2, 3, 4, 5, 6, 7), "cores")
+    # The same cores named as logical processors, which is what the run config held.
+    assert topo.repair_pin(topology, "threads", (0, 2, 4, 6, 8, 10)) == ((2, 3, 4, 5, 6, 7), "cores")
+
+
+def test_a_pin_clear_of_the_system_cores_is_kept_as_it_is() -> None:
+    topology = eight_cores_16_threads()
+    assert topo.repair_pin(topology, "cores", (2, 3)) == ((2, 3), "cores")
+    assert topo.repair_pin(topology, "threads", (4, 6)) == ((4, 6), "threads")
+    assert topo.repair_pin(topology, "auto", ()) == ((), "auto")
+
+
+def test_a_two_core_cpu_has_no_core_to_reserve() -> None:
+    topology = topo.parse_windows(
+        [{"efficiency": 1, "threads": [0, 1]}, {"efficiency": 1, "threads": [2, 3]}],
+        groups=1,
+        logical=4,
+    )
+    assert topo.system_cores(topology) == 0
+    assert topo.repair_pin(topology, "cores", (0, 1)) == ((0, 1), "cores")
+

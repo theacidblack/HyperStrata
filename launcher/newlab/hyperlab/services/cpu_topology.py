@@ -163,6 +163,40 @@ def default_threads(topology: Topology) -> tuple[int, ...]:
     return topology.threads_of(default_cores(topology))
 
 
+def system_cores(topology: Topology) -> int:
+    """How many of the lowest cores stay with the system: two, on a CPU of three or more."""
+    return 2 if topology.core_count > 2 else 0
+
+
+def takes_system_core(topology: Topology, mode: Any, values: Sequence[int]) -> bool:
+    """Whether a saved pin asks for one of the cores the system keeps."""
+    chosen = _clean_ints(values)
+    reserve = system_cores(topology)
+    if not chosen or reserve == 0 or not topology.pinning_available:
+        return False
+    if normalize_mode(mode) == "threads":
+        taken = {topology.core_for_thread(thread) for thread in chosen}
+    else:
+        taken = set(chosen)
+    return any(0 <= core < reserve for core in taken)
+
+
+def repair_pin(topology: Topology, mode: Any, values: Sequence[int]) -> tuple[tuple[int, ...], str]:
+    """A saved pin that takes a system core is replaced by the default cores.
+
+    The lowest cores carry the operating system, the display driver and the
+    lab's own window.  An engine pinned there competes with all of it, every
+    round measures slower, the guess window closes early and the answer rate
+    falls.  The recorded fast run pinned the last six cores with ``--cpu-cores``
+    and nothing else.
+    """
+    chosen_mode = normalize_mode(mode)
+    chosen = _clean_ints(values)
+    if not takes_system_core(topology, chosen_mode, chosen):
+        return chosen, chosen_mode
+    return default_cores(topology), "cores"
+
+
 def normalize_mode(mode: Any) -> str:
     text = str(mode or "").strip().lower()
     return text if text in MODES else "auto"

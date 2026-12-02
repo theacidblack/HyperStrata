@@ -141,6 +141,23 @@ Cases cases() {
 #ifndef GUESSES_TEST_NO_MAIN
 int main() {
     const Cases c = cases<Guesses>();
+#if defined(_MSC_VER)
+    _putenv_s("STRATA_SPEC_TRACE", "1");
+#else
+    setenv("STRATA_SPEC_TRACE", "1", 1);
+#endif
+    const Cases traced = cases<Guesses>();
+#if defined(_MSC_VER)
+    _putenv_s("STRATA_SPEC_TRACE", "");
+#else
+    unsetenv("STRATA_SPEC_TRACE");
+#endif
+    // The probe is a line a round, not a term in the decision: the same machine and seed, the same numbers.
+    check(traced.steady == c.steady && traced.steady_rate == c.steady_rate &&
+              traced.after_stretch == c.after_stretch && traced.after_round == c.after_round &&
+              traced.after_ask == c.after_ask && traced.after_cold == c.after_cold &&
+              traced.dear_rate == c.dear_rate,
+          "STRATA_SPEC_TRACE changes no decision", traced.steady);
     const double alone = 1000.0 / Machine().one;   // tokens a second without a guess
     check(c.steady > 0.8, "on a machine as it is, most rounds have a guess", c.steady);
     check(c.steady_rate > 1.05 * alone, "and the answer is written faster for them", c.steady_rate / alone);

@@ -19,6 +19,8 @@
 #include "strata/spec/draft_policy.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 
 namespace strata::poly {
 
@@ -67,6 +69,7 @@ public:
         ++round_;
         blocks_ = blocks;
         asked_ = 0;
+        np_ = 0;
         sure_ = tokens_ = 1.0;
         one_ = at_[1] ? ms_[1] : policy.cost_ms(1);   // a token alone is the measure, old or not
         return blocks && gate.ask();
@@ -87,6 +90,7 @@ public:
         ask_ms_ = fresh(asked_at_) ? ask_ms_ + 0.1 * (std::min(ms, 2.0 * ask_ms_) - ask_ms_) : ms;
         asked_at_ = round_;
         ++asked_;
+        if (np_ < spec::DraftPolicy::kMaxT) p_[np_++] = p;
         sure_ *= p;
         if (sure_ * round_ms(n + 1) <= tokens_ * more_ * one_) return false;
         tokens_ += sure_;
@@ -103,6 +107,13 @@ public:
         at_[t] = round_;
         measured_ = true;
         if (blocks_) gate.saw(asked_ > 0, wrote, ms);
+        if (trace_) {
+            std::fprintf(stderr, "spectrace round %lld t %d wrote %d asked %d ms %.2f one %.2f more %.2f ask %.2f "
+                                 "sure %.3f tokens %.3f p", round_, t, wrote, asked_, ms, one_, more_, ask_ms_, sure_,
+                         tokens_);
+            for (int i = 0; i < np_; ++i) std::fprintf(stderr, " %.3f", p_[i]);
+            std::fprintf(stderr, "\n");
+        }
         return ms;
     }
 
@@ -118,6 +129,10 @@ private:
     double ask_ms_ = 0.0;                            // what one guess of the block takes
     long long asked_at_ = 0;
     bool measured_ = false;                          // some round's time is known: asking can be weighed against it
+    // STRATA_SPEC_TRACE=1: one line a round with what the gate weighed.  Off by default; a probe, not a clock.
+    const bool trace_ = std::getenv("STRATA_SPEC_TRACE") != nullptr;
+    double p_[spec::DraftPolicy::kMaxT] = {};        // this round's per-guess confidence, for that line
+    int np_ = 0;
     // of the round
     bool blocks_ = false;
     int asked_ = 0;

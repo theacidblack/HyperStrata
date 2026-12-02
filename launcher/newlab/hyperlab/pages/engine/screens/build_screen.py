@@ -316,7 +316,10 @@ class BuildScreen(Screen[None]):
         )
         if not outcome.ok:
             self._ui(self.progress.finish, False)
-            message = f"{outcome.stage} failed with exit code {outcome.code}."
+            message = (
+                f"{outcome.stage} failed with exit code {outcome.code}"
+                f"{build.explain_code(outcome.code)}."
+            )
             self._ui(self.page.note_build_failed, message)
             return
         self._ui(self.progress.finish, True)

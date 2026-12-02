@@ -26,6 +26,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
@@ -560,7 +561,10 @@ def _vision_stage(
     configure.append("-DCMAKE_BUILD_TYPE=Release")
     code = runner.run(configure, on_line, cwd=str(root), env=dict(env))
     if code != 0:
-        on_line(f"[ERROR] pictures: configure failed with exit code {code}.")
+        on_line(
+            f"[ERROR] pictures: configure failed with exit code {code}"
+            f"{explain_code(code)}."
+        )
         return False
     on_line("[stage] build pictures")
     build = ["cmake", "--build", str(folder), "--target", "strata-vision"]
@@ -569,7 +573,10 @@ def _vision_stage(
     build += ["--parallel", str(settings.jobs or 2)]
     code = runner.run(build, on_line, cwd=str(root), env=dict(env))
     if code != 0:
-        on_line(f"[ERROR] pictures: build failed with exit code {code}.")
+        on_line(
+            f"[ERROR] pictures: build failed with exit code {code}"
+            f"{explain_code(code)}."
+        )
         return False
     built = None
     for candidate in (
@@ -651,6 +658,20 @@ def execute_build(
             handle.close()
 
 
+# Exit codes the owner must not have to look up.  Windows reports a stopped
+# process as a huge negative number; a bare number reads as a lab fault.
+_EXIT_WORDS: dict[int, str] = {
+    3221225786: " (stopped by Ctrl+C in this window)",
+    3221225477: " (the compiler crashed)",
+    1: " (the tool refused the command)",
+}
+
+
+def explain_code(code: int) -> str:
+    """A short plain-words note for a known exit code, else nothing."""
+    return _EXIT_WORDS.get(int(code), "")
+
+
 def _run_build(
     current: plan.Plan,
     settings: build_config.BuildSettings,
@@ -685,14 +706,14 @@ def _run_build(
         log(f"[stage] configure engine ({label})")
         code = runner.run(part.command, log, cwd=root, env=env_result.env)
         if code != 0:
-            log(f"[ERROR] configure failed with exit code {code}.")
+            log(f"[ERROR] configure failed with exit code {code}{explain_code(code)}.")
             return BuildOutcome(
                 False, "Configure", code, env_lines=env_result.lines
             )
         log(f"[stage] build engine ({label})")
         code = runner.run(part.build, log, cwd=root, env=env_result.env)
         if code != 0:
-            log(f"[ERROR] build failed with exit code {code}.")
+            log(f"[ERROR] build failed with exit code {code}{explain_code(code)}.")
             return BuildOutcome(False, "Build", code, env_lines=env_result.lines)
 
     warning = ""

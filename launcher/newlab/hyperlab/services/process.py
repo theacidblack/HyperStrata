@@ -113,7 +113,13 @@ class Runner:
         cwd: str | os.PathLike[str] | None = None,
         env: Mapping[str, str] | None = None,
     ) -> int:
-        """Run to completion, stream every line, and return the exit code."""
+        """Run to completion, stream every line, and return the exit code.
+
+        The child gets its own process group, as a started server does.  Without
+        it a build shares the lab's console group, and one Ctrl+C in that window
+        kills cmake or MSBuild halfway: the 2026-12-02 build died at configure
+        with 3221225786 (STATUS_CONTROL_C_EXIT) for exactly that reason.
+        """
         process = subprocess.Popen(
             [str(part) for part in command],
             cwd=str(cwd) if cwd is not None else None,
@@ -124,6 +130,7 @@ class Runner:
             encoding=self.encoding,
             errors="replace",
             bufsize=1,
+            **platform.process_group_kwargs(),
         )
         _drain(process, on_line)
         return process.wait()

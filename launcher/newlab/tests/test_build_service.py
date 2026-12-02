@@ -992,3 +992,98 @@ def test_the_reader_returns_when_a_grandchild_holds_the_pipe() -> None:
     assert seen == ["strata-vision.vcxproj -> bin\\Release\\strata-vision.exe"]
     # Generous ceiling: the point is that it returns at all, not the timing.
     assert time.monotonic() - started < 5.0
+
+
+def test_the_build_child_gets_its_own_process_group(monkeypatch) -> None:
+    """Ctrl+C in the lab console must not reach a 20-minute build.
+
+    Owner report 2026-12-02: the build died at configure with 3221225786
+    (STATUS_CONTROL_C_EXIT).  Runner.run shared the lab's console group.
+    """
+    from hyperlab.services import process as process_module
+
+    captured: dict[str, object] = {}
+
+    class FakePopen:
+        def __init__(self, argv, **kwargs) -> None:
+            captured.update(kwargs)
+            self.stdout = iter(["line one\n"])
+
+        @staticmethod
+        def poll():
+            return 0
+
+        @staticmethod
+        def wait():
+            return 0
+
+    monkeypatch.setattr(process_module.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(
+        process_module.platform, "process_group_kwargs", lambda: {"creationflags": 512}
+    )
+    seen: list[str] = []
+    code = process_module.Runner().run(["cmake", "--version"], seen.append)
+    assert code == 0
+    assert seen == ["line one"]
+    assert captured.get("creationflags") == 512
+
+
+def test_a_stopped_build_names_ctrl_c_instead_of_a_bare_number(
+    tmp_path: Path,
+) -> None:
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", generator="vs", vision="0"
+    )
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    runner = RecordingRunner(
+        {
+            vcvars_key(): (["PATH=C:\\VS"], 0),
+            tuple(current.command): (["-- Configuring done (3.1s)"], 3221225786),
+        }
+    )
+    lines: list[str] = []
+    outcome = build.execute_build(
+        current, settings, paths, fake_host(), runner, lines.append, base_env={}
+    )
+    assert not outcome.ok
+    assert build.explain_code(3221225786) == " (stopped by Ctrl+C in this window)"
+    joined = "\n".join(lines)
+    assert "3221225786" in joined
+    assert "Ctrl+C" in joined
+
+
+def test_the_pictures_stage_installs_over_an_existing_vision_binary(
+    tmp_path: Path,
+) -> None:
+    """The install step stamps a backup of the old encoder with the clock.
+
+    Owner report 2026-12-02: the build reached "build pictures" and never
+    finished.  ``_vision_stage`` called ``time.strftime`` without importing
+    ``time``, so the worker raised NameError after the compiler was done and
+    the screen stayed at 79% with no error.
+    """
+    paths = make_paths(tmp_path)
+    tools = paths.dev_root / "tools" / "vision"
+    tools.mkdir(parents=True)
+    llama = paths.lab_home / "src" / "llama.cpp"
+    llama.mkdir(parents=True)
+    (llama / "CMakeLists.txt").write_text("", encoding="utf-8")
+    built = paths.dev_root / "build-vision" / "bin" / "Release"
+    built.mkdir(parents=True)
+    (built / "strata-vision.exe").write_bytes(b"new vision")
+    paths.engine_file.parent.mkdir(parents=True)
+    target = paths.engine_file.parent / "hyper-vision.exe"
+    target.write_bytes(b"old vision")
+
+    settings = build_config.BuildSettings(lanes=(86,), generator="vs", jobs="4")
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    lines: list[str] = []
+    ok = build._vision_stage(
+        current, settings, paths, FakeRunner(), {}, lines.append
+    )
+    assert ok is True, lines
+    assert target.read_bytes() == b"new vision"
+    backups = list(paths.engine_file.parent.glob("hyper-vision-*.exe"))
+    assert len(backups) == 1, backups
+    assert backups[0].read_bytes() == b"old vision"

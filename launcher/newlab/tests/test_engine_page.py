@@ -493,7 +493,10 @@ def test_the_cursor_walks_every_row_and_acts(tmp_path: Path) -> None:
             page.settings = build_config.BuildSettings(lanes=(), toolkit="13.3", jobs="6")
             page.reload()
             await pilot.pause()
-            page.focus()
+            # Enter the page the way a user does: the shell owns the level, and
+            # a page that grabbed focus on its own would not move the cursor.
+            app.set_level("page")
+            await pilot.pause()
             first = page.current_row
             await pilot.press("s")
             await pilot.pause()

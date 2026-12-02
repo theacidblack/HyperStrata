@@ -28,6 +28,7 @@ from hyperlab import catalog, keymap
 from hyperlab.actions import ActionResult
 from hyperlab.components import Dialog
 from hyperlab.pages.base import LabPage
+from hyperlab.tokens import breakpoints
 from .export import FolderPrompt
 from .panels.log_list.panel import LogListPanel
 from .panels.log_stream.panel import LogStreamPanel
@@ -61,7 +62,10 @@ class LogsPage(LabPage):
         height: 1fr;
     }
     """
-    BINDINGS = keymap.page_bindings("logs")
+    BINDINGS = [
+        *keymap.page_bindings("logs"),
+        Binding("W", "wrap", "wrap", show=False),
+    ]
 
     def __init__(
         self,
@@ -69,6 +73,7 @@ class LogsPage(LabPage):
         *,
         clipboard: Callable[[str], None] | None = None,
         running_ids: Callable[[], set[str]] | None = None,
+        failed_ids: Callable[[], set[str]] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -79,8 +84,11 @@ class LogsPage(LabPage):
         self.panel = LogStreamPanel(self.follower)
         self._clipboard = clipboard
         self._running_ids = running_ids
+        self._failed_ids = failed_ids
+        self.list_panel.failed_ids = self.failed_ids
         self.open_viewer = False
         self._timer: Timer | None = None
+        self._small: bool | None = None
 
     def compose(self) -> ComposeResult:
         from hyperlab.components.report import Report
@@ -106,6 +114,39 @@ class LogsPage(LabPage):
             return set()
         return {model_id} if model_id else set()
 
+    def failed_ids(self) -> set[str]:
+        """The log id of a run that ended in failure, from the one service."""
+        if self._failed_ids is not None:
+            return set(self._failed_ids())
+        try:
+            from hyperlab.services import server as server_service
+
+            snapshot = server_service.get_service().snapshot()
+        except Exception:  # noqa: BLE001 - no service is no failed run
+            return set()
+        if str(getattr(snapshot, "state", "")) != "failed":
+            return set()
+        log_path = getattr(snapshot, "log_path", None)
+        if log_path is None:
+            return set()
+        name = Path(log_path).name
+        for suffix in (".engine.log", ".previous.log", ".log"):
+            if name.endswith(suffix):
+                return {name[: -len(suffix)]}
+        return set()
+
+    def _too_small(self) -> bool:
+        try:
+            if self.size.width and self.size.height:
+                if not breakpoints.is_supported(self.size.width, self.size.height):
+                    return True
+        except Exception:  # noqa: BLE001 - before the first layout
+            pass
+        try:
+            return bool(self.screen and self.screen.has_class("-too-small"))
+        except Exception:  # noqa: BLE001 - a page built without a screen
+            return False
+
     def reload(self) -> None:
         try:
             paths = getattr(self.app, "lab_paths", None)
@@ -113,6 +154,15 @@ class LogsPage(LabPage):
                 self.follower.logs_dir = paths.logs_dir
         except Exception:  # noqa: BLE001 - no app while the page is built
             pass
+        if self._too_small():
+            # The shell paints one size notice over this page; leave it alone.
+            self.panel.enabled = False
+            try:
+                self.list_panel.display = False
+                self.panel.display = False
+            except Exception:  # noqa: BLE001 - not mounted yet
+                pass
+            return
         self.panel.enabled = self.open_viewer
         try:
             self.list_panel.display = not self.open_viewer
@@ -280,6 +330,18 @@ class LogsPage(LabPage):
     def on_hide(self, event: events.Hide) -> None:
         self._stop_timer()
 
+    def on_resize(self, event) -> None:  # noqa: ANN001 - Textual event
+        """A shrink or a grow past 80x24 repaints at once; the shell skips
+        page reloads while the window is too small, so the page answers it."""
+        try:
+            small = self._too_small()
+            if small == self._small:
+                return
+            self._small = small
+            self.reload()
+        except Exception:  # noqa: BLE001 - the first resize may precede compose
+            pass
+
     def _start_timer(self) -> None:
         if not self.is_page_visible():
             self._stop_timer()
@@ -333,6 +395,14 @@ class LogsPage(LabPage):
 
     def action_search(self) -> None:
         self.app.push_screen(SearchPrompt(self.follower.search), self._search_answer)
+
+    def action_wrap(self) -> None:
+        if not self.open_viewer:
+            return
+        on = self.panel.toggle_wrap()
+        self._announce(
+            ActionResult(True, "wrap on; long lines read in full" if on else "wrap off; long lines are cut")
+        )
 
     def _search_answer(self, value: str | None) -> None:
         if value is not None:
@@ -436,13 +506,23 @@ class LogsPage(LabPage):
         self.follower.set_search(text)
         self.reload()
         view = self.follower.load()
-        if text.strip() and not view.matches:
+        if not self.follower.search:
+            return ActionResult(True, "search cleared")
+        if not view.matches:
             return ActionResult(False, f'no line matches "{self.follower.search}"')
-        return ActionResult(True, f'search "{self.follower.search}" ({view.match_count})')
+        line = view.matches[view.match_index] if view.matches else 0
+        word = "match" if view.match_count == 1 else "matches"
+        return ActionResult(
+            True,
+            f'search "{self.follower.search}" ({view.match_count} {word}, line {line})',
+        )
 
     def step_match(self, delta: int = 1) -> ActionResult:
         line = self.follower.next_match(delta)
         self.reload()
+        if self.open_viewer:
+            # The search text did not change; the window did, so repaint it.
+            self.panel.poll(force=True)
         if line < 0:
             return ActionResult(False, "no line matches the search")
         return ActionResult(True, f"match at line {line}")

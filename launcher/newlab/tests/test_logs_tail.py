@@ -10,6 +10,7 @@ if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
 from hyperlab.pages.logs.tail import (  # noqa: E402
+    SEARCH_CONTEXT,
     WINDOW_LINES,
     LogFollower,
     classify,
@@ -130,3 +131,59 @@ def test_step_between_files(tmp_path: Path) -> None:
     assert follower.path is not None and follower.path.name != "m2.log"
     follower.step(1)
     assert follower.path is not None
+
+
+def test_a_search_shows_hits_with_context_and_jumps_to_the_first(
+    tmp_path: Path,
+) -> None:
+    write_logs(tmp_path)
+    lines = [f"hyper: step {index} of 120" for index in range(120)]
+    lines[89] = "ERROR: RuntimeError while reading the weights"
+    lines[109] = "ERROR: Fatal second failure"
+    (tmp_path / "many.log").write_text("\n".join(lines), encoding="utf-8")
+    follower = LogFollower(tmp_path)
+    follower.select("many.log")
+
+    follower.set_search("RuntimeError")
+    view = follower.load()
+    assert view.match_count == 1
+    assert view.follow is False
+    assert 0 < len(view.window) <= 2 * SEARCH_CONTEXT + 1, view.window
+    assert any("RuntimeError" in line for line in view.window)
+    assert not any("step 119" in line for line in view.window)
+    assert "line 90" in view.header()
+    assert "NO MATCH" not in view.header()
+
+    follower.set_search("no-such-word")
+    empty = follower.load()
+    assert empty.match_count == 0
+    assert empty.window == ()
+    assert "NO MATCH" in empty.header()
+
+    follower.set_search("ERROR")
+    first = follower.load()
+    assert first.match_count == 2
+    assert any("RuntimeError" in line for line in first.window)
+    assert follower.next_match(1) == 110
+    second = follower.load()
+    assert any("Fatal second failure" in line for line in second.window)
+    assert not any("RuntimeError" in line for line in second.window)
+
+
+def test_a_file_change_clears_the_search_and_the_level(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    follower = LogFollower(tmp_path)
+    follower.select("m1.log")
+    follower.set_search("tok/s")
+    follower.set_level("request")
+    assert follower.search and follower.level == "request"
+
+    follower.step(1)
+    assert follower.search == ""
+    assert follower.level == "all"
+
+    follower.set_search("tok/s")
+    follower.select("m2.log")
+    assert follower.search == ""
+    assert follower.level == "all"
+

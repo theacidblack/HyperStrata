@@ -19,6 +19,8 @@ from hyperlab import catalog
 WINDOW_LINES = 400
 FOLLOW_SECONDS = 0.2
 PEAK_BYTES = 8 * 1024 * 1024
+# Rows shown either side of a search hit when the view is filtered.
+SEARCH_CONTEXT = 2
 
 _PEAK_REQ = re.compile(
     r"^\s*req\s+[\d,]+\s+[\d,]+\s+[\d,]+ ms\s+([\d.,]+|-)\s+tok/s\s+([\d.,]+|-)\s+tok/s"
@@ -93,6 +95,7 @@ class LogView:
     follow: bool
     rows_back: int
     file: LogFile | None
+    total_lines: int = 0
 
     @property
     def match_count(self) -> int:
@@ -114,12 +117,12 @@ class LogView:
         level = f"LEVEL {self.level} (L)"
         search = ""
         if self.search:
-            where = (
-                f" (line {self.matches[self.match_index]})"
-                if self.matches and self.match_index < len(self.matches)
-                else ""
-            )
-            search = f'   SEARCH "{self.search}" ({self.match_count}){where}'
+            if not self.matches:
+                search = f'   SEARCH "{self.search}" NO MATCH'
+            else:
+                line = self.matches[self.match_index] if self.match_index < len(self.matches) else self.matches[0]
+                word = "match" if self.match_count == 1 else "matches"
+                search = f'   SEARCH "{self.search}" ({self.match_count} {word}, line {line})'
         return f"{name}   {level}{search}"
 
 
@@ -304,6 +307,13 @@ class LogFollower:
             self.path = Path(name) if Path(name).is_absolute() else self.logs_dir / str(name)
         self.follow = True
         self.rows_back = 0
+        # A search and a level belong to the file they were typed on; opening
+        # another one starts clean instead of showing "(0)" or "0 of 0 lines".
+        self._clear_filters()
+
+    def _clear_filters(self) -> None:
+        self.search = ""
+        self.level = "all"
         self._match_index = 0
 
     def step(self, delta: int) -> None:
@@ -376,13 +386,51 @@ class LogFollower:
     def set_search(self, text: str) -> None:
         self.search = text.strip()
         self._match_index = 0
+        if self.search:
+            self._jump_to_match()
 
     def next_match(self, delta: int = 1) -> int:
         view = self.load()
         if not view.matches:
             return -1
         self._match_index = (self._match_index + delta) % len(view.matches)
+        self._jump_to_match()
         return view.matches[self._match_index]
+
+    def _search_rows(
+        self,
+        lines: tuple[str, ...],
+        matches: tuple[int, ...],
+        index: int = 0,
+    ) -> tuple[list[int], tuple[str, ...]]:
+        """The rows the filtered view shows: the current hit plus its context."""
+        if not self.search:
+            return list(range(len(lines))), lines
+        if not matches:
+            return [], ()
+        line = matches[index % len(matches)]
+        start = max(0, line - 1 - SEARCH_CONTEXT)
+        stop = min(len(lines), line + SEARCH_CONTEXT)
+        indices = list(range(start, stop))
+        return indices, tuple(lines[position] for position in indices)
+
+    def _jump_to_match(self) -> None:
+        """Put the current hit in view; a search never follows the end."""
+        view = self.load()
+        if not view.matches:
+            self.follow = False
+            self.rows_back = 0
+            return
+        indices, visible = self._search_rows(
+            view.lines, view.matches, self._match_index
+        )
+        target = view.matches[self._match_index % len(view.matches)]
+        try:
+            position = indices.index(target - 1)
+        except ValueError:
+            position = 0
+        self.follow = False
+        self.rows_back = max(0, len(visible) - (position + 1 + SEARCH_CONTEXT))
 
     # --- read ----------------------------------------------------------
     def load(self) -> LogView:
@@ -392,6 +440,8 @@ class LogFollower:
             if newest != self.path:
                 self.path = newest
                 self.rows_back = 0
+                # A new run is a new file: its log is not the old one's filter.
+                self._clear_filters()
         elif self.path is None and entries:
             self.path = entries[0].path
         text = self._reader(self.path, max_lines=self.window) if self.path else ""
@@ -405,11 +455,12 @@ class LogFollower:
             self._match_index %= len(matches)
         else:
             self._match_index = 0
-        if self.rows_back and lines:
-            end = max(0, len(lines) - self.rows_back)
-            shown = lines[:end] if end else lines[:1]
+        _indices, visible = self._search_rows(lines, matches, self._match_index)
+        if self.rows_back and visible:
+            end = max(0, len(visible) - self.rows_back)
+            shown = visible[:end] if end else visible[:1]
         else:
-            shown = lines
+            shown = visible
         return LogView(
             path=self.path,
             lines=lines,
@@ -421,6 +472,7 @@ class LogFollower:
             follow=self.follow,
             rows_back=self.rows_back,
             file=self.current_file(),
+            total_lines=len(window),
         )
 
 
@@ -429,6 +481,7 @@ __all__ = [
     "LEVELS",
     "LEVEL_LABELS",
     "PEAK_BYTES",
+    "SEARCH_CONTEXT",
     "WINDOW_LINES",
     "LogFile",
     "LogFollower",

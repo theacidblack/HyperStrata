@@ -79,6 +79,7 @@ def row_text(
     title: str,
     width: int = 96,
     peaks: tuple[float | None, float | None] | None = None,
+    failed: bool = False,
 ) -> str:
     """One row of plain columns, without the selection marker."""
     name = _name_width(width)
@@ -93,6 +94,8 @@ def row_text(
         kind = "previous"
     elif entry.name.startswith("build-"):
         kind = "build"
+    if failed and kind == "run":
+        kind = "failed"
     when = entry.stamp_text()
     try:
         from datetime import datetime
@@ -132,6 +135,11 @@ class LogListPanel(Vertical):
         width: 1fr;
         background: transparent;
     }
+    LogListPanel #log-list-count {
+        height: 1;
+        width: 1fr;
+        color: $on-surface-variant;
+    }
     LogListPanel #log-list-head {
         height: 1;
         width: 1fr;
@@ -164,9 +172,12 @@ class LogListPanel(Vertical):
         self.rows: list[str] = []
         self.titles: dict[str, str] = {}
         self.on_open = None
+        self.failed_ids = None  # a callable returning the failed run's ids
         self._signature: tuple | None = None
+        self._last_width = 96
 
     def compose(self) -> ComposeResult:
+        yield Static("", id="log-list-count")
         yield Static(list_header(), id="log-list-head")
         body = LogListLog(
             id="logs-list",
@@ -187,7 +198,11 @@ class LogListPanel(Vertical):
     def _width(self) -> int:
         width = self.content_size.width or self.size.width
         if width <= 0:
-            width = 96
+            # A hidden panel has no size; keep the width it last painted at,
+            # so showing it again never repaints every row at the fallback.
+            width = self._last_width
+        else:
+            self._last_width = width
         return max(40, width)
 
     def _visible_rows(self) -> int:
@@ -207,15 +222,25 @@ class LogListPanel(Vertical):
             return
         self.reload()
 
+    def _failed_set(self) -> set[str]:
+        if self.failed_ids is None:
+            return set()
+        try:
+            return set(self.failed_ids() or ())
+        except Exception:  # noqa: BLE001 - a missing service is not a failure
+            return set()
+
     def reload(self) -> None:
         if not self.display:
             return
         entries = self.follower.files()
         selected = self.follower.index()
         width = self._width()
+        failed = self._failed_set()
         signature = (
             width,
             selected,
+            tuple(sorted(failed)),
             tuple((entry.path, entry.size, entry.modified) for entry in entries),
         )
         if signature == self._signature:
@@ -229,11 +254,13 @@ class LogListPanel(Vertical):
             f"{palette.colour(theme, 'primary-container')}"
         )
         head = self.query_one("#log-list-head", Static)
+        count = self.query_one("#log-list-count", Static)
         body = self.query_one("#logs-list", RichLog)
         empty = self.query_one("#logs-empty", Static)
         empty_note = self.query_one("#logs-empty-note", Static)
         note = self.query_one("#log-list-note", Static)
         if not entries:
+            count.display = False
             head.display = False
             body.display = False
             note.display = False
@@ -243,17 +270,21 @@ class LogListPanel(Vertical):
             self.rows = []
             body.clear()
             return
+        count.display = True
         head.display = True
         body.display = True
         empty.display = False
         empty_note.display = False
+        word = "log" if len(entries) == 1 else "logs"
+        count.update(f"{len(entries)} {word}, newest first")
         head.update(list_header(width))
         self.rows = []
         body.clear()
         for position, entry in enumerate(entries):
             title, _kind = title_for(entry, self.titles)
             peaks = cached_peaks(entry.path)
-            text = row_text(entry, title, width, peaks=peaks or (None, None))
+            is_failed = entry.kind == "server" and entry.log_id in failed
+            text = row_text(entry, title, width, peaks=peaks or (None, None), failed=is_failed)
             self.rows.append(text)
             line = f"{'  > ' if position == selected else '    '}{text}"
             if position == selected:

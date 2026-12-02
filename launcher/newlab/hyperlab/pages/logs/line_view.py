@@ -51,6 +51,7 @@ _CHAT_RE = re.compile(
     r"^\s*(read|think|answer|write|done|req|chat)\b"
     r"|reading the prompt|generated in|prompt \d+ tokens"
 )
+_TRACEBACK_START_RE = re.compile(r"traceback \(most recent call last\)", re.IGNORECASE)
 
 
 def clip(text: object, width: int) -> str:
@@ -88,20 +89,41 @@ def split_stamp(line: str) -> tuple[str, str]:
     return match.group(1), text[match.end():]
 
 
+def traceback_rows(
+    lines, active: bool = False
+) -> tuple[list[bool], bool]:
+    """Which rows continue a traceback, and whether one is still open.
+
+    A traceback runs from its ``Traceback (most recent call last):`` line to
+    the next blank line; every row between is part of the error chain, so it
+    is painted as error even when the row itself carries no keyword.
+    """
+    mask: list[bool] = []
+    for line in lines:
+        text = str(line or "")
+        if _TRACEBACK_START_RE.search(text):
+            active = True
+        elif active and not text.strip():
+            active = False
+        mask.append(active)
+    return mask, active
+
+
 def line_text(
     line: str,
     theme: str = palette.DEFAULT_THEME,
     *,
     newest: bool = False,
     width: int | None = None,
+    kind: str | None = None,
 ) -> Text:
     """One row: gutter, clock, kind word, message.  Stable widths throughout."""
     stamp, rest = split_stamp(line)
-    kind = kind_of(rest)
+    resolved = kind if kind in KIND_ROLE else kind_of(rest)
     body_source = rest.lstrip()
     gutter = "> " if newest else " " * GUTTER_WIDTH
     clock = f"{stamp:>{STAMP_WIDTH}} "
-    marker = f"{kind:<{KIND_WIDTH}} "
+    marker = f"{resolved:<{KIND_WIDTH}} "
     prefix = gutter + clock + marker
     body = clip(body_source, width - len(prefix)) if width is not None else body_source
 
@@ -111,7 +133,7 @@ def line_text(
     else:
         text.append(gutter)
     text.append(clock, style=palette.colour(theme, "dim"))
-    text.append(f"{kind:<{KIND_WIDTH}}", style=palette.colour(theme, KIND_ROLE[kind]))
+    text.append(f"{resolved:<{KIND_WIDTH}}", style=palette.colour(theme, KIND_ROLE[resolved]))
     text.append(" ")
     text.append(body, style=palette.colour(theme, "log"))
     return text
@@ -151,4 +173,5 @@ __all__ = [
     "line_text",
     "newest_note",
     "split_stamp",
+    "traceback_rows",
 ]

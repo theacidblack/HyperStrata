@@ -18,7 +18,7 @@ from textual.widgets import RichLog, Static
 
 from hyperlab.tokens import palette
 
-from ...line_view import clip, line_text, newest_note
+from ...line_view import clip, line_text, newest_note, traceback_rows
 from ...tail import LogFollower
 
 MAX_LINES = 4000
@@ -75,13 +75,16 @@ class LogStreamPanel(Vertical):
         self.status_line = ""
         self.view = None
         self.enabled = False
+        self.wrap = False
+        self.cut = False
         self._painted: list[str] | None = None
         self._total = -1
-        self._key: tuple[str, str, str] | None = None
+        self._key: tuple[str, str, str, bool] | None = None
         self._head = ""
         self._status_line = ""
         self._source_last = ""
         self._empty_key: tuple | None = None
+        self._traceback_open = False
 
     def compose(self) -> ComposeResult:
         yield Static("", id="log-file-line")
@@ -125,11 +128,14 @@ class LogStreamPanel(Vertical):
         if view.path is None:
             self._repaint_once(["no log file in the log folder"], None, 0)
             return
+        if view.search and not view.matches:
+            self._repaint_once([self._empty_note(view)], None, 0)
+            return
         if not view.lines:
             self._repaint_once([self._empty_note(view)], None, 0)
             return
         lines = list(view.lines)
-        key = (str(view.path), view.level, view.search)
+        key = (str(view.path), view.level, view.search, self.wrap)
         following = view.follow and view.rows_back == 0
         if not force and self._painted is not None and key == self._key:
             total = len(lines)
@@ -140,7 +146,7 @@ class LogStreamPanel(Vertical):
                 self._total = total
                 self._source_last = lines[-1]
                 return
-        self._repaint(list(view.window) or lines, key, len(lines), lines[-1])
+        self._repaint(list(view.window), key, len(lines), lines[-1] if lines else "")
 
     def _head_text(self, view) -> str:  # noqa: ANN001 - a LogView
         files = self.follower.files(refresh=False)
@@ -169,6 +175,8 @@ class LogStreamPanel(Vertical):
                 self.query_one("#log-status", Static).update(status)
             else:
                 detail = f"{len(view.window)} of {len(view.lines)} lines"
+                if self.cut and not self.wrap:
+                    detail += "   W wraps"
                 note = newest_note(
                     view.follow and view.rows_back == 0,
                     view.paused_text,
@@ -184,7 +192,8 @@ class LogStreamPanel(Vertical):
             return "no log file in the log folder"
         if self._gone(view):
             return "the log is gone; it was removed or rotated"
-        return f"{len(view.window)} of {len(view.lines)} lines   {view.paused_text}"
+        hint = "   W wraps" if self.cut and not self.wrap else ""
+        return f"{len(view.window)} of {len(view.lines)} lines   {view.paused_text}{hint}"
 
     def _repaint_once(self, lines, key, total: int) -> None:  # noqa: ANN001
         """Paint an empty or missing log once, not on every tick."""
@@ -204,9 +213,15 @@ class LogStreamPanel(Vertical):
             gone = False
         if gone:
             return "the log is gone; it was removed or rotated"
-        if view.level != "all":
+        if view.search:
             return (
-                f"no line at this level ({view.level}); 0 lines matched.  "
+                f'no line matches "{view.search}" in {len(view.lines)} lines.  '
+                "/ changes the search."
+            )
+        if view.level != "all":
+            hidden = max(0, view.total_lines - len(view.lines))
+            return (
+                f"no line at this level ({view.level}); {hidden} lines hidden.  "
                 "v cycles the filter."
             )
         return "The file is empty."
@@ -222,10 +237,25 @@ class LogStreamPanel(Vertical):
         if body is None:
             return
         theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
-        room = self._room()
-        for line in lines[-MAX_LINES:]:
-            body.write(line_text(line, theme, width=room))
+        room = None if self.wrap else self._room()
+        mask, self._traceback_open = traceback_rows(lines, self._traceback_open)
+        self._set_wrap(body)
+        for line, continuation in zip(lines[-MAX_LINES:], mask[-MAX_LINES:]):
+            body.write(
+                line_text(
+                    line,
+                    theme,
+                    width=room,
+                    kind="error" if continuation else None,
+                )
+            )
         self._painted = ((self._painted or []) + list(lines))[-MAX_LINES:]
+
+    def _set_wrap(self, body: RichLog) -> None:
+        try:
+            body.wrap = self.wrap
+        except Exception:  # noqa: BLE001 - an old RichLog may not take it
+            pass
 
     def _room(self) -> int | None:
         """The log's own width, or None before the first layout."""
@@ -242,15 +272,35 @@ class LogStreamPanel(Vertical):
         if body is None:
             return
         theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
-        room = self._room()
+        room = None if self.wrap else self._room()
+        self._set_wrap(body)
         body.clear()
-        for line in list(lines)[-MAX_LINES:]:
-            body.write(line_text(line, theme, width=room))
-        self._painted = list(lines)[-MAX_LINES:]
+        shown = list(lines)[-MAX_LINES:]
+        mask, self._traceback_open = traceback_rows(shown, False)
+        cut = False
+        for line, continuation in zip(shown, mask):
+            body.write(
+                line_text(
+                    line,
+                    theme,
+                    width=room,
+                    kind="error" if continuation else None,
+                )
+            )
+            if not self.wrap and room is not None and len(line) > room:
+                cut = True
+        self.cut = cut
+        self._painted = shown
         self._total = total
         self._key = key
         self._source_last = source_last
         self._empty_key = None
+
+    def toggle_wrap(self) -> bool:
+        self.wrap = not self.wrap
+        if self.enabled:
+            self.poll(force=True)
+        return self.wrap
 
     def reload(self) -> None:
         self.poll()

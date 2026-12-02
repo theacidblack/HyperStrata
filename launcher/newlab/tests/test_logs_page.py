@@ -16,6 +16,7 @@ if str(NEWLAB_DIR) not in sys.path:
 from hyperlab.pages.logs.page import LogsPage, export_name  # noqa: E402
 from hyperlab.pages.logs.panels.log_list.panel import row_text  # noqa: E402
 from hyperlab.pages.logs.tail import (  # noqa: E402
+    SEARCH_CONTEXT,
     LogFollower,
     format_peak,
     log_peaks,
@@ -298,6 +299,7 @@ def test_no_log_files_prints_the_old_sentence_not_a_table(tmp_path: Path) -> Non
             await pilot.pause()
             assert not page.query_one("#log-list-head").display
             assert page.query_one("#logs-empty").display
+            assert not page.query_one("#log-list-count").display
             assert str(page.query_one("#logs-empty").render()) == "No log yet."
             assert "Start a model from Launchers" in str(
                 page.query_one("#logs-empty-note").render()
@@ -502,6 +504,7 @@ def test_a_level_with_no_line_says_so_instead_of_empty(tmp_path: Path) -> None:
                 strip.text for strip in pilot.app.screen._compositor.render_strips()
             )
             assert "no line at this level" in text, text
+            assert "lines hidden" in text, text
             assert "The file is empty." not in text, text
 
     run(check())
@@ -568,6 +571,12 @@ def test_a_tick_appends_only_and_keeps_scroll_focus_and_navigation(
             page.action_close()
             await pilot.app.workers.wait_for_complete()
             await pilot.pause(0.2)
+            # A peak peek may post its own repaint from a thread; let the last
+            # one land so the two counted reloads below start from a clean state.
+            for _ in range(20):
+                if page.list_panel._signature is not None:  # noqa: SLF001
+                    break
+                await pilot.pause(0.05)
             listing = page.query_one("#logs-list")
             writes = {"n": 0}
             real_list_write = listing.write
@@ -611,3 +620,254 @@ def test_a_vanished_log_says_gone_and_never_follows(tmp_path: Path) -> None:
             assert "gone" in body, body
 
     run(check())
+
+
+# --------------------------------------------------------------------------
+# Owner UX pass 1d: search filters, filters clear, traceback, wrap, list facts
+# --------------------------------------------------------------------------
+def ui_log(folder: Path) -> Path:
+    """120 lines with one error at 100 and three long lines."""
+    lines = [f"hyper: step {index} of 120" for index in range(120)]
+    lines[99] = "ERROR: RuntimeError while reading the weights"
+    lines[40] = "answer " + "z" * 500 + " END-OF-LONG-LINE"
+    path = folder / "ui.log"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
+def test_search_filters_the_view_to_hits_with_context(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    path = ui_log(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            page.open_file(path)
+            await pilot.pause(0.2)
+
+            result = page.search("RuntimeError")
+            await pilot.pause(0.2)
+            assert result.ok
+            view = page.follower.load()
+            assert view.match_count == 1
+            assert view.follow is False
+            assert 0 < len(view.window) <= 2 * SEARCH_CONTEXT + 1, view.window
+            assert any("RuntimeError" in line for line in view.window)
+            head = str(page.query_one("#log-file-line").render())
+            assert "SEARCH" in head and "line 100" in head, head
+
+            body = page.query_one("#logs-view")
+            shown = "\n".join(strip.text for strip in body.lines)
+            assert "RuntimeError" in shown, shown
+            assert "step 1 of 120" not in shown, shown
+
+    run(check())
+
+
+def test_a_search_with_no_line_says_no_match_on_screen(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    path = ui_log(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            page.open_file(path)
+            await pilot.pause(0.2)
+
+            result = page.search("nothing-here-at-all")
+            await pilot.pause(0.2)
+            assert result.ok is False
+            head = str(page.query_one("#log-file-line").render())
+            assert "NO MATCH" in head, head
+            body = page.query_one("#logs-view")
+            shown = "\n".join(strip.text for strip in body.lines)
+            assert "no line matches" in shown, shown
+            assert "step 1 of 120" not in shown, shown
+
+    run(check())
+
+
+def test_next_match_moves_the_view_to_the_next_hit(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    lines = [f"hyper: step {index} of 120" for index in range(120)]
+    lines[9] = "ERROR at the first place"
+    lines[109] = "ERROR at the second place"
+    path = tmp_path / "hits.log"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            page.open_file(path)
+            await pilot.pause(0.2)
+            assert page.search("ERROR").ok
+            await pilot.pause(0.2)
+            body = page.query_one("#logs-view")
+            shown = "\n".join(strip.text for strip in body.lines)
+            assert "first place" in shown and "second place" not in shown, shown
+
+            assert page.step_match(1).ok
+            await pilot.pause(0.2)
+            shown = "\n".join(strip.text for strip in body.lines)
+            assert "second place" in shown and "first place" not in shown, shown
+
+    run(check())
+
+
+def test_search_and_level_belong_to_the_file_they_were_set_on(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            page.open_file(tmp_path / "m1.log")
+            await pilot.pause(0.2)
+            page.search("tok/s")
+            page.set_level("request")
+            await pilot.pause(0.2)
+            assert page.follower.search == "tok/s"
+            assert page.follower.level == "request"
+
+            page.step_file(1)
+            await pilot.pause(0.2)
+            assert page.follower.search == ""
+            assert page.follower.level == "all"
+            head = str(page.query_one("#log-file-line").render())
+            assert "SEARCH" not in head, head
+            assert "LEVEL all" in head, head
+
+    run(check())
+
+
+def test_traceback_rows_stay_error_until_the_blank_line(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    path = tmp_path / "trace.log"
+    path.write_text(
+        "\n".join(
+            [
+                "ERROR: model architecture refused (inkling2_loop)",
+                "Traceback (most recent call last):",
+                '  File "serve/server.py", line 812, in <module>',
+                "    raise SystemExit(start_engine(cfg))",
+                "RuntimeError: engine exited with code 1",
+                "",
+                "ordinary line after it",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            page.open_file(path)
+            await pilot.pause(0.2)
+            body = page.query_one("#logs-view")
+            shown = "\n".join(strip.text for strip in body.lines)
+            assert "error File" in shown, shown
+            assert "error raise" in shown, shown
+            assert "error RuntimeError" in shown, shown
+            assert "info  ordinary line after it" in shown, shown
+
+    run(check())
+
+
+def test_a_long_line_can_be_wrapped_and_its_end_read(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    path = ui_log(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page, (80, 24)) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            page.open_file(path)
+            await pilot.pause(0.2)
+            body = page.query_one("#logs-view")
+            assert body.wrap is False
+            shown = "\n".join(strip.text for strip in body.lines)
+            assert "END-OF-LONG-LINE" not in shown, shown
+
+            page.action_wrap()
+            await pilot.pause(0.3)
+            assert body.wrap is True
+            shown = "\n".join(strip.text for strip in body.lines)
+            assert "END-OF-LONG-LINE" in shown, shown
+
+            await pilot.press("W")
+            await pilot.pause(0.2)
+            assert body.wrap is False
+
+    run(check())
+
+
+def test_the_list_says_how_many_and_marks_the_failed_run(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path, failed_ids=lambda: {"m2"})
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause(0.2)
+            count = page.query_one("#log-list-count")
+            assert count.display
+            assert str(count.render()) == "4 logs, newest first"
+            rows = page.list_panel.rows
+            m2 = [row for row in rows if row.startswith("m2")]
+            assert m2 and "failed" in m2[0], rows
+            others = [row for row in rows if not row.startswith("m2")]
+            assert all("failed" not in row for row in others), rows
+
+    run(check())
+
+
+def test_a_too_small_window_hides_the_page_body(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.screen.add_class("-too-small")
+            page.reload()
+            await pilot.pause(0.1)
+            assert not page.list_panel.display
+            assert not page.panel.display
+
+            page.screen.remove_class("-too-small")
+            page.reload()
+            await pilot.pause(0.1)
+            assert page.list_panel.display
+            assert not page.panel.display
+
+    run(check())
+
+
+def test_a_60x20_window_hides_the_page_body_on_its_own(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page, (60, 20)) as pilot:
+            await pilot.pause(0.3)
+            assert not page.list_panel.display
+            assert not page.panel.display
+            text = "\n".join(
+                strip.text for strip in pilot.app.screen._compositor.render_strips()
+            )
+            assert "MODEL" not in text, text
+            assert "PREFILL" not in text, text
+
+    run(check())
+

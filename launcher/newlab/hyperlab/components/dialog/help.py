@@ -2,7 +2,8 @@
 
 The list scrolls by whole rows.  Esc, Backspace and ? close it; W/S and the
 arrows move one row, PgUp/PgDn one page, Home/End to an end.  Every key is
-listed here because the rows come from ``hyperlab.keymap``.
+listed once here because the rows come from ``hyperlab.keymap``; the digit
+rows are built from the real tab bar, so they can never disagree with it.
 """
 
 from __future__ import annotations
@@ -61,9 +62,15 @@ class HelpScreen(ModalScreen[None]):
         Binding("end", "go_end", "Bottom", show=False),
     ]
 
-    def __init__(self, screens: list[str] | None = None, **kwargs) -> None:
+    def __init__(
+        self,
+        screens: list[str] | None = None,
+        tabs: list[tuple[int, str]] | None = None,
+        **kwargs,
+    ) -> None:
         super().__init__(**kwargs)
         self._lab_screens = list(screens or [])
+        self._lab_tabs = list(tabs or [])
         self._lab_lines: list[str] = []
         self._lab_top = 0
         self._lab_width = 0
@@ -113,7 +120,10 @@ class HelpScreen(ModalScreen[None]):
             return
         self._lab_width = width
         self._lab_lines = keymap.help_lines(
-            self._lab_screens, width, first=self._active_screen()
+            self._lab_screens,
+            width,
+            first=self._active_screen(),
+            tabs=self._lab_tabs,
         )
 
     def room(self) -> int:
@@ -144,7 +154,8 @@ class HelpScreen(ModalScreen[None]):
         try:
             self.query_one("#help-body", Static).update("\n".join(self.visible_lines()))
             self.query_one("#help-hint", Static).update(
-                f"esc close   {self._lab_top + 1}-{end} of {len(self._lab_lines)}"
+                "esc close   ? close   w/s scroll   "
+                f"{self._lab_top + 1}-{end} of {len(self._lab_lines)}"
             )
         except Exception:  # noqa: BLE001 - not mounted yet
             pass

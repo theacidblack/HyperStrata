@@ -34,6 +34,9 @@ class KeyRow:
     action: str
     kind: str = "secondary"  # primary | secondary | destructive | hidden
     hint: bool = True
+    # A list whose first visible row is the thing to open: Enter on the tab
+    # row engages the page and runs this verb, so one key opens the item.
+    eager: bool = False
 
 
 # App keys.  A page binding must never equal one of these.
@@ -117,7 +120,6 @@ GLOBAL_ROWS: tuple[tuple[str, str], ...] = (
     ("pgup / pgdn", "move or scroll by one page"),
     ("home / end", "first and last item, top and bottom"),
     ("tab / shift+tab", "next and previous tab; it loops"),
-    ("1-9", "open a tab by number, in bar order"),
     ("enter", "open, apply, run or save the selected thing"),
     ("space", "tick or toggle the selected thing"),
     ("esc / backspace", "back one level; closes a question or a screen"),
@@ -259,8 +261,8 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
     ),
     "server": (
         KeyRow("S", "S", "start", "start", "primary"),
-        KeyRow("o", "o", "open", "open_endpoint"),
         KeyRow("h", "h", "health", "check_health"),
+        KeyRow("o", "o", "open", "open_endpoint"),
         KeyRow("r", "r", "refresh", "refresh"),
         KeyRow("R", "R", "restart", "restart"),
         KeyRow("enter", "enter", "run log", "open_run_log"),
@@ -293,7 +295,7 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
     "load": (),
     "unload": (),
     "logs": (
-        KeyRow("enter", "enter", "open", "open", "primary"),
+        KeyRow("enter", "enter", "open", "open", "primary", eager=True),
         KeyRow("f", "f", "follow", "follow"),
         KeyRow("v", "v", "level", "level"),
         KeyRow("slash", "/", "search", "search"),
@@ -305,6 +307,7 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
         KeyRow("y", "y", "copy", "copy"),
         KeyRow("e", "e", "export", "export"),
         KeyRow("c", "c", "clear (asks)", "clear", "destructive"),
+        KeyRow("W", "W", "wrap", "wrap"),
     ),
     "settings": (
         KeyRow("enter", "enter", "change", "enter", "primary"),
@@ -401,36 +404,66 @@ def tab_pairs() -> list[tuple[str, str]]:
     return list(TAB_PAIRS)
 
 
-def hint_pairs(screen: str, width: int = 0) -> list[tuple[str, str]]:
-    """The page's own control keys, with ``? keys`` last.
+# Keys the footer never repeats as a page verb: movement and the base legend
+# already own them.
+_FOOTER_BASE_KEYS = frozenset(
+    {"w", "s", "a", "d", "up", "down", "left", "right", "enter", "space",
+     "escape", "backspace", "home", "end", "pageup", "pagedown"}
+)
 
-    The footer belongs to the page (owner order 2026-12-02): each page names
-    its verbs, so Enter on Launchers is run and Enter on the editor is edit.
-    Every page also names movement and the way back, because those keys work
-    everywhere.  The shell wraps the list into as many rows as the width
-    needs, so no key is ever dropped because a window is small.
+
+def page_verbs(screen: str, limit: int = 2) -> list[tuple[str, str]]:
+    """At most ``limit`` letter verbs that really work on this page now.
+
+    A verb already named by Enter, or one that shadows a shell key, is not a
+    page verb in the footer; the ``?`` help still lists it in full.
+    """
+    enter_what = next(
+        (row.what for row in screen_keys(screen) if row.key == "enter"),
+        "",
+    )
+    verbs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for row in screen_keys(screen):
+        key = str(row.key)
+        if not row.hint or key in _FOOTER_BASE_KEYS:
+            continue
+        if key in RESERVED_APP_KEYS:
+            continue
+        if row.what == enter_what or row.what in seen:
+            continue
+        seen.add(row.what)
+        verbs.append((row.label, row.what))
+        if len(verbs) >= limit:
+            break
+    return verbs
+
+
+def hint_pairs(
+    screen: str, width: int = 0, *, has_items: bool = True
+) -> list[tuple[str, str]]:
+    """One legend on every page: movement, enter, back, help, two verbs.
+
+    The footer is a legend, not the whole key map (owner order 2026-12-02).
+    It names what works at the current level and no more: W/S, Enter (with the
+    page's own word), Esc, ``?`` and at most two letter verbs.  Everything
+    else lives in ``?``.  ``width`` is kept so a caller may fit the list.
+
+    A page with nothing to act on says so in one pair instead of offering
+    verbs that cannot run.
     """
     if screen == TAB_SCREEN:
         return tab_pairs()
-    pairs: list[tuple[str, str]] = []
-    seen: set[str] = set()
-
-    def add(key: str, what: str) -> None:
-        if key in seen:
-            return
-        seen.add(key)
-        pairs.append((key, what))
-
-    add("w/s", "move")
-    for key, what in screen_hints(screen):
-        # One quiet twin: Backspace is folded into the page's Esc row.
-        if key == "backspace":
-            continue
-        add(key, what)
-    if not any(row.key == "space" for row in screen_keys(screen)):
-        add("space", "actions")
-    add("esc", "back")
-    add("?", "keys")
+    if not has_items:
+        return [("no items", "nothing to open here yet"), ("?", "keys")]
+    rows = screen_keys(screen)
+    enter = next((row for row in rows if row.key == "enter"), None)
+    pairs: list[tuple[str, str]] = [("w/s", "move")]
+    if enter is not None:
+        pairs.append(("enter", enter.what))
+    pairs.append(("esc", "back"))
+    pairs.append(("?", "keys"))
+    pairs[1:1] = page_verbs(screen)
     return pairs
 
 
@@ -468,14 +501,41 @@ def hint(screen: str, width: int = 0) -> str:
     return "   ".join(f"{key} {what}" for key, what in pairs)
 
 
+def _dedupe_rows(rows: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """One row per key family: no ``d`` after ``a/d`` and no ``K`` after ``k``.
+
+    A label may name a pair (``a/d``, ``w/s``); a later row whose own key is
+    already inside such a label is the same instruction and is dropped.  A
+    shifted twin with the same words (``k``/``K`` toolkit) collapses too.
+    """
+    kept: list[tuple[str, str]] = []
+    covered: set[str] = set()
+    seen: set[tuple[str, str]] = set()
+    for label, what in rows:
+        key = str(label).lower()
+        twin = (key, str(what).lower())
+        if twin in seen:
+            continue
+        if key not in ("", "keys") and key in covered:
+            continue
+        seen.add(twin)
+        kept.append((label, what))
+        for token in str(label).replace("/", " ").split():
+            covered.add(token.lower())
+    return kept
+
+
 def help_sections(
-    screens: list[str], first: str | None = None
+    screens: list[str],
+    first: str | None = None,
+    tabs: list[tuple[int, str]] | None = None,
 ) -> list[tuple[str, list[tuple[str, str]]]]:
     """The help body: the open page first, then the global law and the rest.
 
     ``first`` is the screen the reader is looking at (the app's active screen
     key).  Its section leads the list, because that is the question the reader
-    opened ``?`` to ask; the global law follows it.
+    opened ``?`` to ask; the global law follows it.  ``tabs`` is the real bar
+    list as ``(number, name)`` so the digit rows can never drift from it.
     """
     order = list(screens)
     if first and first in order:
@@ -485,14 +545,20 @@ def help_sections(
     pages: list[tuple[str, list[tuple[str, str]]]] = []
     for screen in order:
         # Every key that works is listed here, including the ones the hint bar
-        # has no room for (control law 6).
-        rows = [(row.label, row.what) for row in screen_keys(screen)]
+        # has no room for (control law 6).  A key is written once.
+        rows = _dedupe_rows([(row.label, row.what) for row in screen_keys(screen)])
         title = SCREEN_TITLES.get(screen, screen.title())
         if not rows:
             rows = [("keys", "on this screen; ? closes this list")]
         pages.append((title.upper(), rows))
 
-    global_section = [("GLOBAL", list(GLOBAL_ROWS))]
+    global_rows = list(GLOBAL_ROWS)
+    if tabs:
+        digits = [(str(number), name) for number, name in tabs]
+        if any(name == "Settings" for _number, name in tabs):
+            digits.append(("0", "Settings (alias for its tab number)"))
+        global_rows = [*digits, *global_rows]
+    global_section = [("GLOBAL", global_rows)]
     if first and first in screens and pages:
         return [pages[0], *global_section, *pages[1:]]
     return [*global_section, *pages]
@@ -520,7 +586,10 @@ HELP_KEY_COLUMN = 20
 
 
 def help_lines(
-    screens: list[str], width: int = 0, first: str | None = None
+    screens: list[str],
+    width: int = 0,
+    first: str | None = None,
+    tabs: list[tuple[int, str]] | None = None,
 ) -> list[str]:
     """The help body as rows.
 
@@ -531,7 +600,7 @@ def help_lines(
     from rich.cells import cell_len
 
     lines: list[str] = []
-    for title, rows in help_sections(screens, first):
+    for title, rows in help_sections(screens, first, tabs):
         if lines:
             lines.append("")
         lines.append(title)
@@ -578,6 +647,7 @@ __all__ = [
     "hint",
     "hint_pairs",
     "page_bindings",
+    "page_verbs",
     "screen_hints",
     "screen_keys",
     "tab_pairs",

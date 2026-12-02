@@ -84,14 +84,14 @@ def test_digits_follow_the_visible_bar_order() -> None:
     async def check() -> None:
         async with HyperLab().run_test(size=(120, 36)) as pilot:
             await pilot.pause()
-            pages = [page for page in pilot.app.visible_pages() if page != "settings"]
+            # Every visible page has its bar-order digit, Settings included.
+            pages = pilot.app.visible_pages()
             for number, page in enumerate(pages, start=1):
+                assert pilot.app.page_number(page) == number, page
                 await pilot.press(str(number))
                 await pilot.pause()
                 assert pilot.app.current_page == page
-            await pilot.press(str(len(pages) + 1))
-            await pilot.pause()
-            assert pilot.app.current_page == pages[-1]
+            assert pilot.app.page_number("settings") == pages.index("settings") + 1
             await pilot.press("0")
             await pilot.pause()
             assert pilot.app.current_page == "settings"
@@ -1079,3 +1079,89 @@ def test_a_ready_model_still_reads_ready() -> None:
     kind, word, _role, _model, url = app._run_state()
     assert (kind, word) == ("ready", "ready")
     assert url == "http://127.0.0.1:8080"
+
+
+# --------------------------------------------------------------------------
+# Focus after a view closes, and page keys under a pushed view
+# --------------------------------------------------------------------------
+def test_closing_a_dialog_returns_the_keys_to_the_shown_page() -> None:
+    """X then Esc must not hand S and B to the hidden Build page."""
+    async def check() -> None:
+        server = FakeServer(alive=False)
+        app = app_with(server)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app.action_show_page("server")
+            await pilot.pause()
+            calls: list[str] = []
+            server_page = app.query_one("#page-server")
+            engine_page = app.query_one("#page-engine")
+            server_page.action_start = lambda: calls.append("server")
+            engine_page.action_start = lambda: calls.append("engine")
+
+            await pilot.press("x")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "Dialog"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.focus_level == "page"
+
+            await pilot.press("S")
+            await pilot.pause()
+            assert calls == ["server"], calls
+
+    run(check())
+
+
+def test_page_switch_keys_do_nothing_under_a_pushed_screen() -> None:
+    """Tab, a digit, a/d and the arrows keep the page the shell covers."""
+    from textual.widgets import Static
+
+    from hyperlab.pages.onboarding.host import PageScreen
+
+    async def check() -> None:
+        app = HyperLab()
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app.action_show_page("models")
+            await pilot.pause()
+            app.push_screen(PageScreen(Static("pushed"), screen_key="build"))
+            await pilot.pause()
+            before = app.current_page
+            assert app.active_screen_key() == "build"
+            for key in ("2", "tab", "a", "d", "right"):
+                await pilot.press(key)
+                await pilot.pause()
+                assert app.current_page == before, key
+                assert app.active_screen_key() == "build", key
+            app.pop_screen()
+            await pilot.pause()
+            assert app.current_page == before
+
+    run(check())
+
+
+def test_first_enter_on_the_shown_logs_page_opens_the_log(tmp_path: Path) -> None:
+    """The page arrives with a visible selection, so one Enter opens it."""
+    import sys as _sys
+
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_engine_wiring import make_paths
+
+    lab = make_paths(tmp_path)
+    lab.logs_dir.mkdir(parents=True, exist_ok=True)
+    (lab.logs_dir / "a.log").write_text("info  hello\n", encoding="utf-8")
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press(str(app.page_number("logs")))
+            await pilot.pause()
+            page = app.query_one("#page-logs")
+            assert page.selection_hint(), "the shown list must mark a row"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert page.open_viewer is True
+
+    run(check())

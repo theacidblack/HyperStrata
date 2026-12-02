@@ -124,10 +124,11 @@ def test_the_tab_bar_has_every_legacy_name_and_settings_at_the_right() -> None:
                 start=1,
             ):
                 assert f" {number} {name} " in bar, (number, name, bar)
-            assert " Settings " in bar
+            # Settings is a numbered page like the rest, pinned at the right.
+            assert " 7 Settings " in bar
             assert " Engine " not in bar
             assert " Heat Map " not in bar
-            assert bar.index(" Settings ") > bar.index(" 6 Logs ")
+            assert bar.index(" 7 Settings ") > bar.index(" 6 Logs ")
 
     run(check())
 
@@ -145,7 +146,7 @@ def test_the_current_tab_is_marked_with_the_selected_fill() -> None:
                 assert tab_is_marked(app, number, name), (page, bar_text(app))
             app.action_show_settings()
             await pilot.pause()
-            assert tab_is_marked(app, None, "Settings")
+            assert tab_is_marked(app, 7, "Settings")
 
     run(check())
 
@@ -156,6 +157,9 @@ def test_the_run_bar_starts_with_no_model() -> None:
             await pilot.pause()
             line = str(pilot.app.query_one("#run-bar").render().plain)
             assert "no engine loaded" in line
+            # A state is a word; the old leading `o` read as the page key.
+            assert line.startswith("idle"), line
+            assert "o idle" not in line
             # X is written on the bar itself: the unload key is never hidden.
             assert "x unload" in line
             pilot.app.action_show_page("launchers")
@@ -211,9 +215,17 @@ def test_every_screen_shows_its_own_keys_and_the_help_last() -> None:
             assert row, screen
     assert seen["launchers"] != seen["engine"]
     launcher_keys = [key for key, _what in seen["launchers"]]
-    assert "enter" in launcher_keys and "e" in launcher_keys and "x" in launcher_keys
+    assert "enter" in launcher_keys and "e" in launcher_keys
+    assert len(seen["launchers"]) <= 6, seen["launchers"]
     engine_keys = [key for key, _what in seen["engine"]]
     assert "B" in engine_keys and "S" in engine_keys
+    # Every footer is the same legend plus at most two page verbs.
+    for screen, pairs in seen.items():
+        keys = [key for key, _what in pairs]
+        assert keys[0] == "w/s" and "esc" in keys and keys[-1] == "?", screen
+        verbs = [key for key in keys if key not in
+                 ("w/s", "enter", "esc", "?")]
+        assert len(verbs) <= 2, (screen, verbs)
 
 
 def test_letter_accelerators_live_only_in_the_help() -> None:

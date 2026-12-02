@@ -273,15 +273,11 @@ class HyperLab(App):
         return [key for key, _glyph, _name in self._tabs()]
 
     def _numbered_pages(self) -> list[str]:
-        """The numbered tabs, in bar order, following what is visible."""
-        return [key for key in self.visible_pages() if key != "settings"]
+        """Every visible tab, in bar order, Settings included."""
+        return list(self.visible_pages())
 
     def page_number(self, page: str) -> int:
-        """The digit that opens ``page``; Settings is pinned and unnumbered.
-
-        """
-        if page == "settings":
-            return 0
+        """The digit that opens ``page``, in bar order; 0 when it is hidden."""
         order = self._numbered_pages()
         return order.index(page) + 1 if page in order else 0
 
@@ -393,10 +389,14 @@ class HyperLab(App):
 
     # --- chrome: header, tab bar, run bar, rule, hint, status -------------
     def _tab_names(self) -> list[tuple[int, str, str]]:
-        """Visible main tabs as (number, page key, name); Settings is separate."""
+        """Visible main tabs as (number, page key, name); Settings is separate.
+
+        The number is the tab's place in the real bar, so adding or hiding a
+        tab renumbers every later one and the footer/help never drift.
+        """
         return [
-            (number, key, keymap.SCREEN_TITLES.get(key, key.title()))
-            for number, key in enumerate(self.visible_pages(), start=1)
+            (self.page_number(key), key, keymap.SCREEN_TITLES.get(key, key.title()))
+            for key in self.visible_pages()
             if key != "settings"
         ]
 
@@ -471,7 +471,7 @@ class HyperLab(App):
         for key in pages:
             if key == "settings":
                 continue
-            label = f" {SHORT_NAMES.get(key, key.title())} "
+            label = f" {self.page_number(key)} {SHORT_NAMES.get(key, key.title())} "
             if cell_len(body.plain):
                 body.append(" ")
             body.append_text(
@@ -480,7 +480,7 @@ class HyperLab(App):
         right = Text()
         if "settings" in pages:
             right = Text(
-                " Settings ",
+                f" {self.page_number('settings')} Settings ",
                 style=active_style if current == "settings" else muted,
             )
         gap = width - cell_len(body.plain) - cell_len(right.plain)
@@ -510,7 +510,11 @@ class HyperLab(App):
             return Text(label, style=active_style if key == current else muted)
 
         parts = [piece(number, name, key) for number, key, name in main]
-        right = piece(None, settings, "settings") if settings else Text()
+        right = (
+            piece(self.page_number("settings"), settings, "settings")
+            if settings
+            else Text()
+        )
         sep = Text(" ", style=muted)
         if width < NARROW_BAR_COLUMNS:
             return self._short_tab_bar(width)
@@ -563,13 +567,13 @@ class HyperLab(App):
             for key in pages:
                 if key == "settings":
                     continue
-                label = f" {SHORT_NAMES.get(key, key.title())} "
+                label = f" {self.page_number(key)} {SHORT_NAMES.get(key, key.title())} "
                 if x:
                     x += 1
                 out.append((x, x + len(label), key))
                 x += len(label)
             if "settings" in pages:
-                label = " Settings "
+                label = f" {self.page_number('settings')} Settings "
                 start = max(0, width - len(label))
                 out.append((start, start + len(label), "settings"))
             return out
@@ -582,7 +586,7 @@ class HyperLab(App):
             out.append((x, x + len(label), key))
             x += len(label)
         if "settings" in self.visible_pages():
-            label = " Settings "
+            label = f" {self.page_number('settings')} Settings "
             start = max(0, width - len(label))
             out.append((start, start + len(label), "settings"))
         return out
@@ -733,10 +737,10 @@ class HyperLab(App):
         muted = self._role("muted")
         dim = self._role("dim")
         text_col = self._role("text")
-        dot = "o" if kind == "off" else ("!" if kind == "failed" else ("#" if kind == "ready" else "|"))
+        # A state is a word, never a letter: `o` in the bar read as the page
+        # key `o` (refresh/open) and taught the wrong key.
         line = Text()
-        line.append(dot, style=self._role(colour))
-        line.append(" " + word, style=self._role(colour))
+        line.append(word, style=self._role(colour))
         gap = " " * spacing.SPACE_3
         if kind == "off":
             line.append(gap + "no engine loaded", style=muted)
@@ -909,7 +913,33 @@ class HyperLab(App):
         """
         if self.focus_level == "nav" and self.active_screen_key() == self.shown_page_key():
             return keymap.tab_pairs()
-        return keymap.hint_pairs(self.active_screen_key(), width)
+        screen = self.active_screen_key()
+        has_items = True
+        if screen == self.shown_page_key():
+            has_items = self._page_has_items()
+        return keymap.hint_pairs(screen, width, has_items=has_items)
+
+    def _page_has_items(self, page: str | None = None) -> bool:
+        """Does the shown page have something its keys can act on?
+
+        A page may answer directly with ``has_items()``.  Pages that predate
+        that hook are read through the interface they already expose: an
+        empty selection hint means nothing is under the cursor.
+        """
+        widget = self._page_widget(page)
+        probe = getattr(widget, "has_items", None)
+        if callable(probe):
+            try:
+                return bool(probe())
+            except Exception:  # noqa: BLE001 - an unknown page keeps its keys
+                return True
+        hint = getattr(widget, "selection_hint", None)
+        if callable(hint):
+            try:
+                return bool(str(hint() or "").strip())
+            except Exception:  # noqa: BLE001 - an unknown page keeps its keys
+                return True
+        return True
 
     def hint_text(self) -> str:
         """The page's whole footer legend on one line (the shell wraps it)."""
@@ -963,9 +993,23 @@ class HyperLab(App):
         except Exception:  # noqa: BLE001 - the host may not be mounted yet
             pass
         self._reload_page(page)
+        if self.focus_level == "nav":
+            # A page that is already on screen shows the row the next key
+            # would act on; no page arrives with an invisible cursor.
+            self._prime_page_selection(page)
         self._update_chip()
         self._update_chrome()
         self._apply_level()
+
+    def _prime_page_selection(self, page: str) -> None:
+        widget = self._page_widget(page)
+        home = getattr(widget, "cursor_home", None)
+        if not callable(home):
+            return
+        try:
+            home()
+        except Exception:  # noqa: BLE001 - an empty page has nothing to select
+            pass
 
     # --- gearbox: nav or page ------------------------------------------
     def _apply_level(self, level: str | None = None) -> None:
@@ -1020,7 +1064,23 @@ class HyperLab(App):
             node = getattr(node, "parent", None)
         return False
 
+    def _allow_page_switch(self) -> bool:
+        """True when the page under the chrome may change.
+
+        A modal or a pushed screen owns the keys.  The load view is the one
+        documented exception: Tab and a digit leave it, so a long load never
+        holds the bar hostage.
+        """
+        if self._modal_open():
+            return False
+        if self._pushed("load") is not None:
+            self._load_dismissed = "load"
+            self._dismiss_pushed("load")
+        return len(self.screen_stack) <= 1
+
     def _select_tab(self, delta: int) -> None:
+        if not self._allow_page_switch():
+            return
         tabs = self.visible_pages()
         if not tabs:
             return
@@ -1044,7 +1104,7 @@ class HyperLab(App):
         # owner is never stuck on one page with only the highlight moving.
         self._apply_page(key)
 
-    def _open_selected(self, *, engage: bool) -> None:
+    def _open_selected(self, *, engage: bool, act: bool = False) -> None:
         page = self.selected_tab if self.selected_tab in self.visible_pages() else self.current_page
         if page == "logs" and not self.run_logs:
             self.notify("run logs are off; turn them on in Settings with L")
@@ -1053,8 +1113,30 @@ class HyperLab(App):
         if engage:
             self._apply_level("page")
             self._focus_first_row()
+            if act:
+                self._activate_page_enter()
         else:
             self._apply_level("nav")
+
+    def _activate_page_enter(self) -> None:
+        """Run the shown page's own Enter action while keeping focus on it."""
+        page = self._page_widget()
+        if page is None:
+            return
+        row = next(
+            (item for item in keymap.screen_keys(self.shown_page_key())
+             if item.key == "enter" and item.action),
+            None,
+        )
+        if row is None or not getattr(row, "eager", False):
+            return
+        action = getattr(page, f"action_{row.action}", None)
+        if not callable(action):
+            return
+        try:
+            action()
+        except Exception as exc:  # noqa: BLE001 - one sentence, no traceback
+            self.show_toast(f"the action did not run: {exc}", error=True)
 
     def _focus_page(self, page: str | None = None) -> None:
         """Put focus on the page, so its own keys and the shell keys both work."""
@@ -1094,7 +1176,7 @@ class HyperLab(App):
         return self._modal_open() or len(self.screen_stack) > 1
 
     def action_show_index(self, number: int) -> None:
-        if self._modal_open():
+        if not self._allow_page_switch():
             return
         tabs = self._numbered_pages()
         if 1 <= int(number) <= len(tabs):
@@ -1107,7 +1189,7 @@ class HyperLab(App):
             self._apply_level("nav")
 
     def action_show_settings(self) -> None:
-        if self._modal_open():
+        if not self._allow_page_switch():
             return
         if "settings" in self.visible_pages():
             self._apply_page("settings")
@@ -1115,7 +1197,7 @@ class HyperLab(App):
 
     def action_show_page(self, page: str) -> None:
         """A hotkey opens the page engaged, with its first row focused."""
-        if self._modal_open():
+        if self._view_on_top():
             return
         if page == "logs" and not self.run_logs:
             self.notify("run logs are off; turn them on in Settings with L")
@@ -1136,14 +1218,14 @@ class HyperLab(App):
 
     # --- tabs -----------------------------------------------------------
     def _cycle_tabs(self, delta: int) -> None:
-        """Tab/Shift+Tab change the page (a page reached this way is 'nav')."""
-        if self._modal_open():
+        """Tab/Shift+Tab change the page (a page reached this way is 'nav').
+
+        Tab is a priority binding, so it reaches the shell even under a pushed
+        screen.  A load view is the one screen it may leave; any other pushed
+        screen keeps the page it covers.
+        """
+        if not self._allow_page_switch():
             return
-        # Tab keys are priority bindings, so they reach the shell even while a
-        # pushed view is up.  A load view never keeps the tab bar hostage.
-        if self._pushed("load") is not None:
-            self._load_dismissed = "load"
-            self._dismiss_pushed("load")
         tabs = self.visible_pages()
         if not tabs:
             return
@@ -1162,6 +1244,8 @@ class HyperLab(App):
 
     def action_tab_next(self) -> None:
         """Right: select the next tab at the tab row, change a value inside."""
+        if self._view_on_top():
+            return
         if self.focus_level == "nav":
             self._select_tab(1)
             return
@@ -1169,6 +1253,8 @@ class HyperLab(App):
             self._select_tab(1)
 
     def action_tab_previous(self) -> None:
+        if self._view_on_top():
+            return
         if self.focus_level == "nav":
             self._select_tab(-1)
             return
@@ -1199,7 +1285,10 @@ class HyperLab(App):
         verb a letter reaches also has a visible row and Enter.
         """
         if self.focus_level == "nav":
-            self._open_selected(engage=True)
+            # The page is already on screen; Enter engages it and runs its own
+            # Enter verb, so a shown page costs one key, not two.  Down/S is
+            # still the key that only enters the page to browse.
+            self._open_selected(engage=True, act=True)
             return
         self._open_page_actions()
 
@@ -1337,10 +1426,46 @@ class HyperLab(App):
 
     # --- running model --------------------------------------------------
     def pop_screen(self) -> AwaitComplete:
-        """Never pop the base screen; a stale screen or timer cannot crash."""
+        """Never pop the base screen; a stale screen or timer cannot crash.
+
+        Closing a modal or a pushed screen must not hand the keys back to a
+        page that is hidden under the host.  Once the stack is back to the
+        shell, focus is put on the shown page (page level) or cleared (tab
+        row), never left on an invisible page.
+        """
         if len(self.screen_stack) <= 1:
             return AwaitComplete.nothing()
-        return super().pop_screen()
+        result = super().pop_screen()
+        try:
+            self.call_after_refresh(self._restore_focus_after_view)
+        except Exception:  # noqa: BLE001 - no loop before the first frame
+            pass
+        return result
+
+    def _restore_focus_after_view(self) -> None:
+        if len(self.screen_stack) > 1:
+            return
+        if self.focus_level == "nav":
+            try:
+                self.screen.set_focus(None)
+            except Exception:  # noqa: BLE001 - nothing to blur
+                pass
+        else:
+            focused = self.focused
+            if focused is None or not self._widget_on_shown_page(focused):
+                self._focus_page(self.shown_page_key())
+        self._sync_selection_hint()
+        self._update_chrome()
+        self._update_hint()
+
+    def _widget_on_shown_page(self, widget) -> bool:  # noqa: ANN001 - a Textual widget
+        target = f"page-{self.shown_page_key()}"
+        node = widget
+        while node is not None:
+            if str(getattr(node, "id", "") or "") == target:
+                return True
+            node = getattr(node, "parent", None)
+        return False
 
     def _modal_open(self) -> bool:
         return any(
@@ -1908,15 +2033,19 @@ class HyperLab(App):
             self._refresh_timer = None
 
     def _key_help(self) -> str:
-        """Tab numbers and the screen's own keys, as one plain block."""
-        pages = [key for key in self.visible_pages() if key != "settings"]
+        """Tab numbers and the screen's own keys, as one plain block.
+
+        The digits come from the real visible bar, Settings included, so the
+        block can never name a tab number that does not open that tab.
+        """
         lines = [
-            f"{number}  {keymap.SCREEN_TITLES.get(page, page.title())}"
-            for number, page in enumerate(pages, start=1)
+            f"{self.page_number(page)}  {keymap.SCREEN_TITLES.get(page, page.title())}"
+            for page in self.visible_pages()
         ]
+        if "settings" in self.visible_pages():
+            lines.append("0  Settings (same as its tab number)")
         lines.extend(
             [
-                "0  Settings",
                 "?  this help",
                 "esc / backspace  back one level",
                 "q  quit with a confirm",
@@ -1992,7 +2121,11 @@ class HyperLab(App):
         active = self.active_screen_key()
         if active and active not in screens:
             screens.append(active)
-        self.push_screen(module.HelpScreen(screens))
+        tabs = [
+            (self.page_number(page), keymap.SCREEN_TITLES.get(page, page.title()))
+            for page in self.visible_pages()
+        ]
+        self.push_screen(module.HelpScreen(screens, tabs=tabs))
 
 
 __all__ = ["PAGE_NAMES", "HyperLab"]

@@ -155,29 +155,45 @@ def test_hint_bar_and_help_read_the_same_key_map() -> None:
                 await pilot.pause()
                 hint = pilot.app.hint_text()
                 # The footer is the page's own keys, help last.
-                for key, what in keymap.hint_pairs(page, 240):
+                for key, what in keymap.hint_pairs(
+                    page, 240, has_items=pilot.app._page_has_items(page)
+                ):
                     assert f"{key} {what}" in hint, (page, key, hint)
                 assert "? keys" in hint
             await pilot.press("question_mark")
             await pilot.pause()
             body = "\n".join(pilot.app.screen._lab_lines)
             for page in pilot.app.visible_pages():
-                for row in keymap.screen_keys(page):
-                    assert f"  {row.label}" in body, (page, row.label)
+                # The help is deduplicated: one row per key family, and a key
+                # already named by a pair label (d in a/d) is not repeated.
+                for label, _what in keymap._dedupe_rows([
+                    (row.label, row.what) for row in keymap.screen_keys(page)
+                ]):
+                    assert f"  {label}" in body, (page, label)
 
     run(check())
 
 
-def test_hint_bar_names_the_page_own_keys() -> None:
+def test_hint_bar_names_the_page_own_keys(tmp_path: Path) -> None:
+    import sys as _sys
+
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_engine_wiring import make_paths
+
+    lab = make_paths(tmp_path)
+    lab.logs_dir.mkdir(parents=True, exist_ok=True)
+    (lab.logs_dir / "a.log").write_text("info  hello\n", encoding="utf-8")
+
     async def check() -> None:
-        async with HyperLab().run_test(size=(120, 36)) as pilot:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
-            pilot.app.action_show_page("engine")
+            app.action_show_page("engine")
             await pilot.pause()
-            engine_hint = pilot.app.hint_text()
-            pilot.app.action_show_page("logs")
+            engine_hint = app.hint_text()
+            app.action_show_page("logs")
             await pilot.pause()
-            logs_hint = pilot.app.hint_text()
+            logs_hint = app.hint_text()
             assert engine_hint != logs_hint
             assert engine_hint == keymap.hint("engine", 120)
             assert "build" in engine_hint and "follow" in logs_hint
@@ -221,8 +237,10 @@ def test_hint_bar_names_the_open_screen_not_the_page_beneath() -> None:
             await pilot.pause()
             assert pilot.app.active_screen_key() == "setup"
             hint = pilot.app.hint_text()
-            # The footer now belongs to the open screen: Setup names its keys.
-            assert "scan" in hint and "save" in hint
+            # The footer now belongs to the open screen: Setup names its keys,
+            # with Enter carrying its own word and no more than two verbs.
+            assert "scan" in hint
+            assert hint.count("   ") <= 5, hint
             await pilot.press("question_mark")
             await pilot.pause()
             body = "\n".join(pilot.app.screen._lab_lines)
@@ -234,5 +252,64 @@ def test_hint_bar_names_the_open_screen_not_the_page_beneath() -> None:
             await pilot.pause()
             assert pilot.app.active_screen_key() == "models"
             assert "scan" not in pilot.app.hint_text()
+
+    run(check())
+
+
+def test_help_footer_names_every_close_and_scroll_key() -> None:
+    """The box tells the reader how to close and scroll, and uses real digits."""
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press("question_mark")
+            await pilot.pause()
+            help_screen = pilot.app.screen
+            hint = str(help_screen.query_one("#help-hint").render().plain)
+            assert "esc close" in hint
+            assert "? close" in hint
+            assert "w/s scroll" in hint
+            body = "\n".join(help_screen._lab_lines)
+            # The digit rows come from the bar, Settings included, so the old
+            # blanket "1-9" rule is gone.
+            assert "1-9" not in body
+            for number, page in enumerate(pilot.app.visible_pages(), start=1):
+                name = keymap.SCREEN_TITLES[page]
+                assert f"  {number}" in body, (number, name)
+                assert name in body, (number, name)
+
+    run(check())
+
+
+def test_help_lists_each_key_family_once() -> None:
+    """d is not repeated after a/d, and K is not repeated after k."""
+    rows = keymap._dedupe_rows([
+        (row.label, row.what) for row in keymap.screen_keys("engine")
+    ])
+    labels = [label for label, _what in rows]
+    assert "d" not in labels, labels
+    assert "K" not in labels, labels
+    assert "a/d" in labels and "k" in labels
+
+
+def test_an_empty_page_drops_its_verbs_for_one_sentence(tmp_path: Path) -> None:
+    """No log file: the footer must not offer open, follow or search."""
+    import sys as _sys
+
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_engine_wiring import make_paths
+
+    lab = make_paths(tmp_path)
+    lab.logs_dir.mkdir(parents=True, exist_ok=True)
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app.action_show_page("logs")
+            await pilot.pause()
+            hint = app.hint_text()
+            assert "no items" in hint
+            for verb in ("enter open", "f follow", "/ search"):
+                assert verb not in hint, (verb, hint)
 
     run(check())

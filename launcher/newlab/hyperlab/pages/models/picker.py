@@ -43,7 +43,7 @@ class GgufPickerScreen(ModalScreen[str | None]):
     }
     GgufPickerScreen .picker-note {
         color: $on-surface-variant;
-        height: 1;
+        height: auto;
     }
     GgufPickerScreen #gguf-table {
         height: 1fr;
@@ -70,17 +70,26 @@ class GgufPickerScreen(ModalScreen[str | None]):
     def __init__(
         self,
         files: list[service.GgufFile],
+        *,
+        title: str = "Pick a GGUF",
+        note: str = "",
+        verb: str = "adds",
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self.files = list(files)
         self.filter_key = ""
         self.shown: list[service.GgufFile] = list(files)
+        self.title_text = str(title)
+        self.note_text = str(note)
+        self.verb = str(verb)
 
     # --- composition ---------------------------------------------------
     def compose(self) -> ComposeResult:
         with Vertical(classes="picker-shell"):
-            yield Static("Pick a GGUF", classes="picker-title")
+            yield Static(self.title_text, classes="picker-title")
+            if self.note_text:
+                yield Static(self.note_text, id="gguf-note", classes="picker-note")
             yield Static("", id="gguf-count", classes="picker-note")
             yield DataTable(id="gguf-table", zebra_stripes=False, cursor_type="row")
             yield Static("", id="gguf-foot", classes="picker-foot")
@@ -121,13 +130,13 @@ class GgufPickerScreen(ModalScreen[str | None]):
             )
         count = self.query_one("#gguf-count", Static)
         text = (
-            f"Found {len(self.shown)} model files. Enter picks one. "
+            f"Found {len(self.shown)} model files. Enter {self.verb} the file. "
             f"M types a path. {self.filter_label}"
         )
         if self.files and len(self.shown) != len(self.files):
             text = (
                 f"Found {len(self.shown)} of {len(self.files)} model files. "
-                f"Enter picks one. {self.filter_label}."
+                f"Enter {self.verb} the file. {self.filter_label}."
             )
         count.update(text)
         if self.shown:
@@ -183,7 +192,7 @@ class GgufPickerScreen(ModalScreen[str | None]):
             return
         item = self.shown[index]
         if item.ok:
-            self._foot(f"enter adds {item.path}")
+            self._foot(f"enter {self.verb} {item.path}")
         else:
             self._foot(f"refused: {item.reason}")
 

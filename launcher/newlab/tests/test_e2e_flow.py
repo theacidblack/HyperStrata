@@ -1,4 +1,4 @@
-﻿"""End-to-end product flow, headless, in a temporary LAB_HOME.
+"""End-to-end product flow, headless, in a temporary LAB_HOME.
 
 One test per stage plus one test that walks the stages in order as a single
 user session.  No engine, server, cmake, nvidia-smi or browser is started:
@@ -416,7 +416,7 @@ def test_stage_models_scan_edit_save_and_run_config(tmp_path: Path, monkeypatch)
             assert models.model_state(row).word == "ready"
             cells = " ".join(str(cell) for cell in table.get_row_at(0))
             assert "Qwen3.6" in cells and "Q4_K_M" in cells
-            assert "ready" in cells and "GB" in cells
+            assert "file ok" in cells and "GB" in cells
 
             page.open_editor(str(row["id"]))
             await pilot.pause(0.2)

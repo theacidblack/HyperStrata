@@ -182,6 +182,9 @@ def test_models_page_pictures_key_state_and_refusal(tmp_path: Path) -> None:
             page.query_one("#models-table").focus()
             await pilot.press("v")
             await pilot.pause()
+            # Pictures now ask first; the safe answer is focused.
+            await pilot.press("y")
+            await pilot.pause()
             saved = models.find_row(lab, rows["qwen36"]["id"])
             assert saved["vision"] is False
             page.select(rows["qwen36"]["id"])
@@ -191,11 +194,15 @@ def test_models_page_pictures_key_state_and_refusal(tmp_path: Path) -> None:
             page.select(rows["qwen36"]["id"])
             page.action_pictures()
             await pilot.pause()
+            await pilot.press("y")
+            await pilot.pause()
             saved = models.find_row(lab, rows["qwen36"]["id"])
             assert saved["vision"] is True and saved["mmproj"].endswith("mmproj-Q8_0.gguf")
 
             page.select(rows["flint"]["id"])
             page.action_pictures()
+            await pilot.pause()
+            await pilot.press("y")
             await pilot.pause()
             saved = models.find_row(lab, rows["flint"]["id"])
             assert saved["vision"] is False

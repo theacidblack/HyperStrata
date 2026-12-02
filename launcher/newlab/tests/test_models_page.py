@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -20,6 +21,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 from gguf_stub import write_gguf  # noqa: E402
 from hyperlab import catalog  # noqa: E402
+from hyperlab.actions import ActionResult  # noqa: E402
 from hyperlab.app import HyperLab  # noqa: E402
 from hyperlab.pages.models.panels.model_detail.panel import DetailPanel  # noqa: E402
 from hyperlab.pages.models.panels.model_table.panel import ModelTablePanel  # noqa: E402
@@ -57,6 +59,24 @@ def seed(tmp: Path) -> catalog.LabPaths:
     return lab
 
 
+def write_catalog(lab: catalog.LabPaths, rows: list[dict]) -> None:
+    """A catalog built by hand, with no scan and no service write."""
+    lab.runtime_models_file.parent.mkdir(parents=True, exist_ok=True)
+    lab.runtime_models_file.write_text(json.dumps({"models": rows}), encoding="utf-8")
+
+
+class FakeServer:
+    """Only the one call the Models page makes to start a model."""
+
+    def __init__(self, result: ActionResult | None = None) -> None:
+        self.calls: list[dict] = []
+        self.result = result or ActionResult(True, "starting the model")
+
+    def start(self, model: dict, **_kwargs) -> ActionResult:
+        self.calls.append(dict(model))
+        return self.result
+
+
 def run(coro):
     return asyncio.run(coro)
 
@@ -78,7 +98,7 @@ def test_detail_sits_under_the_table_and_the_table_takes_the_slack(tmp_path: Pat
             assert page.region.right <= 120
             labels = [column.label.plain for column in table.columns.values()]
             assert labels == ["MODEL", "FAMILY", "SIZE", "STATE"]
-            assert str(page.query_one("#models-ready").render()) == "2 of 2 ready"
+            assert str(page.query_one("#models-ready").render()) == "2 of 2 file(s) ok"
 
     run(check())
 
@@ -323,7 +343,8 @@ def test_a_scan_counts_every_file_and_says_why_one_was_refused(tmp_path: Path) -
             assert "Qwen" in summary
             assert "ctx" in summary
             assert "131072" in summary
-            assert "ready" in detail
+            assert "file ok" in detail
+            assert "ready" not in detail
 
     run(check())
 
@@ -392,3 +413,326 @@ def test_the_editor_declares_its_own_key_rows() -> None:
     assert {"edit", "save", "save_back", "toggle_focus", "standard", "presets"} <= actions
     assert keymap.screen_hints("editor")
     assert {str(binding.key) for binding in EditorPage.BINDINGS} == {row.key for row in rows}
+
+
+# --------------------------------------------------------------------------
+# Repair round 2: file-state words, one-key run, next steps, long values
+# --------------------------------------------------------------------------
+def test_rows_say_file_state_and_reserve_ready_for_the_running_engine(
+    tmp_path: Path,
+) -> None:
+    lab = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            table = page.query_one("#models-table")
+            words = [table.get_row_at(index)[3].plain for index in range(table.row_count)]
+            assert set(words) == {"file ok"}
+            ready_line = str(page.query_one("#models-ready").render())
+            assert "ready" not in ready_line
+            assert "2 of 2 file(s) ok" == ready_line
+            assert "FILES OK" in page.status
+            detail = str(page.query_one("#models-detail").render())
+            assert detail.startswith("file ok")
+            assert "ready" not in detail
+            actions = str(page.query_one("#models-actions").render())
+            assert "r run" in actions
+
+    run(check())
+
+
+def test_r_runs_the_selected_model_in_one_key(tmp_path: Path) -> None:
+    lab = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            table = page.query_one("#models-table")
+            table.focus()
+            fake = FakeServer()
+            page._service = fake
+            selected = page.query_one(ModelTablePanel).current_row()
+            assert selected is not None
+
+            await pilot.press("r")
+            for _ in range(100):
+                await pilot.pause(0.02)
+                if fake.calls:
+                    break
+            assert len(fake.calls) == 1
+            assert str(fake.calls[0].get("id")) == str(selected.get("id"))
+
+    run(check())
+
+
+def test_a_missing_file_says_what_to_do_and_r_will_not_start_it(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    write_catalog(
+        lab,
+        [
+            {
+                "id": "gone",
+                "name": "Gone",
+                "title": "Gone",
+                "family": "qwen36",
+                "gguf": str(tmp_path / "not-there.gguf"),
+                "ctx": models.CTX_MIN,
+            }
+        ],
+    )
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            table = page.query_one("#models-table")
+            assert table.get_row_at(0)[3].plain == "missing"
+            detail = str(page.query_one("#models-detail").render())
+            assert detail.startswith("missing:")
+            assert "press p" in detail
+            assert "pictures" not in str(page.query_one("#models-summary").render())
+            fake = FakeServer()
+            page._service = fake
+            table.focus()
+            await pilot.press("r")
+            await pilot.pause(0.2)
+            assert fake.calls == []
+
+    run(check())
+
+
+def test_a_refused_arch_says_why_and_the_next_key(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    loop = write_gguf(tmp_path / "Inkling-2-Mini-24L.gguf", "inkling2_loop")
+    write_catalog(
+        lab,
+        [
+            {
+                "id": "loop",
+                "name": "Inkling 2 Mini 24L",
+                "title": "Inkling 2 Mini 24L",
+                "family": "inkling2",
+                "arch": "inkling2_loop",
+                "gguf": str(loop),
+                "ctx": models.CTX_MIN,
+            }
+        ],
+    )
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            table = page.query_one("#models-table")
+            assert table.get_row_at(0)[3].plain == "refused"
+            detail = str(page.query_one("#models-detail").render())
+            assert detail.startswith("refused:")
+            assert "press p" in detail and "d to remove" in detail
+
+    run(check())
+
+
+def test_a_broken_catalog_is_not_rendered_as_an_empty_one(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    lab.runtime_models_file.parent.mkdir(parents=True, exist_ok=True)
+    lab.runtime_models_file.write_text('{"models": [', encoding="utf-8")
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            title = str(page.query_one("#models-empty").render())
+            note = str(page.query_one("#models-empty-note").render())
+            assert "No models yet" not in title
+            assert "models.json" in title
+            assert "damaged" in title or "could not be read" in title
+            assert "O" in note and "scan" in note
+
+    run(check())
+
+
+def test_an_empty_catalog_hides_the_detail_and_its_orphan_label(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            detail = page.query_one(DetailPanel)
+            assert detail.display is False
+            assert str(page.query_one("#models-path").render()) == ""
+            assert "ready" not in str(page.query_one("#models-empty").render())
+
+    run(check())
+
+
+def test_the_file_picker_names_the_target_and_says_it_replaces(tmp_path: Path) -> None:
+    lab = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            row = models.load_rows(lab).rows[0]
+            page.select(str(row["id"]))
+            await pilot.pause()
+            page.action_pick_file()
+            await pilot.pause()
+            screen = pilot.app.screen
+            assert screen.__class__.__name__ == "GgufPickerScreen"
+            assert screen.title_text.startswith("Point ")
+            assert str(row.get("name")) in screen.title_text
+            assert screen.verb == "replaces"
+            foot = str(screen.query_one("#gguf-foot").render())
+            assert foot.startswith("enter replaces")
+            count = str(screen.query_one("#gguf-count").render())
+            assert "Enter replaces the file" in count
+
+    run(check())
+
+
+def test_a_150_character_path_is_reachable_at_80x24(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    deep = tmp_path / "models" / ("n" * 40) / ("d" * 40) / ("e" * 40)
+    name = "Qwen3.6-35B-A3B-UD-Q4_K_M-" + "x" * 40 + ".gguf"
+    path = write_gguf(deep / name, "qwen35moe", nextn=1)
+    assert len(str(path)) >= 150
+    models.scan_folder(lab, str(tmp_path / "models"))
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(80, 24)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            table = page.query_one("#models-table")
+            cell = table.get_row_at(0)[0].plain
+            assert "\u2026" in cell
+            shown = str(page.query_one("#models-path").render())
+            assert shown == str(path)
+            path_widget = page.query_one("#models-path")
+            assert path_widget.size.height >= 2
+            assert path_widget.region.right <= 80
+            summary = str(page.query_one("#models-summary").render())
+            assert "x" * 40 in summary
+
+    run(check())
+
+
+def test_40_rows_at_80x24_says_how_many_rows_exist(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "models"
+    for index in range(40):
+        write_gguf(folder / f"Qwen3.6-{index:02d}-Q4.gguf", "qwen35moe", nextn=1)
+    models.scan_folder(lab, str(folder))
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(80, 24)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            table = page.query_one("#models-table")
+            assert table.row_count == 40
+            line = str(page.query_one("#models-ready").render())
+            match = re.search(r"showing (\d+) of 40 rows", line)
+            assert match, line
+            assert int(match.group(1)) < 40
+
+    run(check())
+
+
+def test_k_asks_before_it_writes_the_next_context(tmp_path: Path) -> None:
+    lab = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            table = page.query_one("#models-table")
+            table.focus()
+            before = lab.runtime_models_file.read_text(encoding="utf-8")
+            row = models.load_rows(lab).rows[0]
+            wanted = models.next_context(row.get("ctx"))
+
+            await pilot.press("k")
+            await pilot.pause()
+            assert pilot.app.screen.__class__.__name__ == "Dialog"
+            assert lab.runtime_models_file.read_text(encoding="utf-8") == before
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert lab.runtime_models_file.read_text(encoding="utf-8") == before
+
+            table.focus()
+            await pilot.press("k")
+            await pilot.pause()
+            assert pilot.app.screen.__class__.__name__ == "Dialog"
+            await pilot.press("y")
+            await pilot.pause(0.3)
+            assert pilot.app.screen.__class__.__name__ != "Dialog"
+            saved = next(
+                item for item in models.load_rows(lab).rows if item.get("id") == row.get("id")
+            )
+            assert int(saved.get("ctx")) == wanted
+
+    run(check())
+
+
+def test_v_asks_before_it_writes_the_pictures_switch(tmp_path: Path) -> None:
+    lab = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            table = page.query_one("#models-table")
+            rows = models.load_rows(lab).rows
+            index = next(
+                i for i, row in enumerate(rows) if models.is_on(row, "vision")
+            )
+            page.select(str(rows[index]["id"]))
+            await pilot.pause()
+            before = lab.runtime_models_file.read_text(encoding="utf-8")
+
+            table.focus()
+            await pilot.press("v")
+            await pilot.pause()
+            assert pilot.app.screen.__class__.__name__ == "Dialog"
+            assert lab.runtime_models_file.read_text(encoding="utf-8") == before
+            await pilot.press("escape")
+            await pilot.pause()
+            assert lab.runtime_models_file.read_text(encoding="utf-8") == before
+
+    run(check())
+
+
+def test_the_page_explains_pictures_and_mtp_once(tmp_path: Path) -> None:
+    lab = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            table = page.query_one("#models-table")
+            names = [table.get_row_at(index)[0].plain for index in range(table.row_count)]
+            assert any(name.endswith("+pictures") for name in names)
+            assert all("+pics" not in name for name in names)
+            legend = str(page.query_one("#models-legend").render())
+            assert "pictures" in legend and "MTP" in legend
+            summary = str(page.query_one("#models-summary").render())
+            assert "MTP on" in summary
+
+    run(check())
+

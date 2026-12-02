@@ -7,6 +7,8 @@ full path.  No panel border, no section title.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
@@ -18,6 +20,7 @@ from hyperlab.services import models as service
 from hyperlab.tokens import breakpoints, palette
 
 from hyperlab.components.report import dash_rule
+from ...state import file_word
 from ..model_detail.panel import DetailPanel
 
 FAMILY_WIDTH = 10
@@ -109,8 +112,8 @@ class ModelTablePanel(Vertical):
             lab = getattr(self.app, "lab_paths", None)
             loaded = service.load_rows(lab)
         if loaded.notes:
-            self.notes = loaded.notes
-        elif not (loaded.first_run and self.notes):
+            self.notes = list(loaded.notes)
+        elif not loaded.first_run:
             self.notes = []
         self.rows = loaded.rows
         table = self.query_one("#models-table", DataTable)
@@ -133,19 +136,33 @@ class ModelTablePanel(Vertical):
         if not self.rows:
             table.display = False
             rule.display = False
-            detail.display = True
             ready.display = False
             empty.display = True
             empty_note.display = True
+            broken = bool((loaded.load_failed or self.notes) and not self.empty_reason)
+            if broken:
+                name = Path(str(getattr(loaded, "path", "") or "")).name or "models.json"
+                trouble = "could not be read" if loaded.load_failed else "is damaged"
+                empty.update(f"the model list {name} {trouble}")
+                first = self.notes[0] if self.notes else "the lab could not read it"
+                empty_note.update(
+                    f"{first}\n"
+                    "Fix or move that file aside in the lab folder, then press O to scan a folder."
+                )
+                detail.display = False
+                detail.clear()
+                self._render_static(ready, "", theme)
+                return
+            detail.display = False
+            detail.clear()
             folders = self._folders()
             note = "N adds a launcher; O scans a folder for model files."
             if folders:
                 note = f"N adds a launcher; O rescans {folders[0]} for model files."
             if self.empty_reason:
                 note = f"{self.empty_reason}\nN adds a launcher by hand; O scans another folder."
+            empty.update("No models yet.")
             empty_note.update(note)
-            detail.clear()
-            detail.set_notes(self.notes)
             self._render_static(ready, "", theme)
             return
 
@@ -155,16 +172,7 @@ class ModelTablePanel(Vertical):
         ready.display = True
         empty.display = False
         empty_note.display = False
-        ready_count = sum(
-            1
-            for row in self.rows
-            if service.model_state(row).word == "ready"
-        )
-        self._render_static(
-            ready,
-            self.scan_line or f"{ready_count} of {len(self.rows)} ready",
-            theme,
-        )
+        self._render_static(ready, self.scan_line or self._count_line(), theme)
         table.styles.max_height = MAX_TABLE_ROWS
         table.styles.height = self._table_height(len(self.rows))
         name_width = self._name_width()
@@ -176,10 +184,10 @@ class ModelTablePanel(Vertical):
         self.order = []
         muted = palette.colour(theme, "on-surface-variant")
         state_color = {
-            "ready": palette.colour(theme, "primary"),
+            "file ok": palette.colour(theme, "primary"),
             "missing": palette.colour(theme, "warning"),
             "no file": palette.colour(theme, "warning"),
-            "not ready": palette.colour(theme, "error"),
+            "refused": palette.colour(theme, "error"),
         }
         for row in self.rows:
             header = service.header_for(str(row.get("gguf") or ""))
@@ -189,13 +197,14 @@ class ModelTablePanel(Vertical):
             self.order.append(model_id)
             title = str(row.get("name") or row.get("title") or model_id or "--")
             if self._takes_pictures(row):
-                title += " +pics"
+                title += " +pictures"
             family = service.family_display(str(row.get("family") or "")) or ""
+            word = file_word(state)
             cells = [
                 Text(catalog.shorten_middle(title, name_width), no_wrap=True),
                 Text(family[:FAMILY_WIDTH], style=muted),
                 Text(service.size_text(row), justify="right", style=muted),
-                Text(state.word, style=state_color.get(state.word, muted)),
+                Text(word, style=state_color.get(word, muted)),
             ]
             table.add_row(*cells, key=model_id or None)
         index = self.order.index(selected_id) if selected_id in self.order else 0
@@ -209,6 +218,29 @@ class ModelTablePanel(Vertical):
     def _render_static(self, widget: Static, text: str, theme) -> None:
         widget.update(text)
 
+    def _count_line(self) -> str:
+        """The file count, and how many rows are on screen when not all are."""
+        total = len(self.rows)
+        ok = sum(
+            1 for row in self.rows if file_word(service.model_state(row)) == "file ok"
+        )
+        line = f"{ok} of {total} file(s) ok"
+        visible = self._visible_rows()
+        if visible and visible < total:
+            line = f"{line}; showing {visible} of {total} rows"
+        return line
+
+    def _visible_rows(self) -> int:
+        """The rows the table can paint now, header excluded."""
+        try:
+            table = self.query_one("#models-table", DataTable)
+        except Exception:  # noqa: BLE001 - not mounted yet
+            return 0
+        height = int(table.size.height or 0)
+        if height <= 1:
+            height = self._table_height(len(self.rows))
+        return max(0, height - 1)
+
     def _table_height(self, count: int) -> int:
         """The table scrolls inside the page; the detail below never leaves it."""
         try:
@@ -220,9 +252,10 @@ class ModelTablePanel(Vertical):
         # the first frame can measure the page before the host clamps it.
         host = max(10, int(self.app.size.height or 24) - 6)
         available = min(available or host, host)
-        # ready 1, rule 1, the detail's margin, then the detail: at a narrow
-        # terminal its summary and path each wrap to two lines.
-        detail = 5
+        # ready 1, rule 1, the detail's margin, then the detail: the state
+        # sentence, the path (which wraps at a narrow terminal), the action
+        # keys and the one legend line.
+        detail = 7
         extra = 1 if self.scan_summary else 0
         room = max(3, available - (3 + detail + extra))
         return max(3, min(count + 1, room, MAX_TABLE_ROWS))
@@ -238,6 +271,12 @@ class ModelTablePanel(Vertical):
     def on_resize(self, event: events.Resize) -> None:
         try:
             self._render_rule(self.query_one("#models-rule", Static))
+            if self.rows and not self.scan_line:
+                self._render_static(
+                    self.query_one("#models-ready", Static),
+                    self._count_line(),
+                    getattr(self.app, "theme", palette.DEFAULT_THEME),
+                )
         except Exception:  # noqa: BLE001 - first frame
             pass
 
@@ -304,7 +343,7 @@ class ModelTablePanel(Vertical):
             return
         lines = [f"selected: {row.get('title') or row.get('name') or row.get('id') or 'model'}"]
         facts = []
-        word = str(getattr(state, "word", "") or "")
+        word = file_word(state)
         if word:
             facts.append(word)
         for label, key in (("quant", "quant"), ("size", "size"), ("ctx", "context")):

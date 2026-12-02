@@ -9,6 +9,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.timer import Timer
 from textual.widgets import ContentSwitcher, DataTable, Static
+from textual.worker import WorkerState
 
 from hyperlab import keymap
 from hyperlab.actions import ActionResult
@@ -20,6 +21,7 @@ from .panels.model_table.panel import ModelTablePanel
 from .picker import GgufPickerScreen
 from .presets import ContextScreen, PresetPickerScreen
 from .screens import PromptScreen
+from .state import file_word
 
 
 def running_model_id(lab) -> str:
@@ -104,6 +106,7 @@ class ModelsPage(LabPage):
         self._empty_reason = ""
         self._last_size: tuple[int, int] | None = None
         self._scanning = False
+        self._service = None
 
     def compose(self) -> ComposeResult:
         from hyperlab.components.report import Report
@@ -133,18 +136,18 @@ class ModelsPage(LabPage):
         if self._scanning:
             return "MODELS SCANNING (LIST STAYS USABLE)"
         loaded = service.load_rows(getattr(self.app, "lab_paths", None))
-        ready = 0
+        ok = 0
         for row in loaded.rows:
-            if service.model_state(row).word == "ready":
-                ready += 1
-        return f"MODELS {ready}/{len(loaded.rows)} READY"
+            if file_word(service.model_state(row)) == "file ok":
+                ok += 1
+        return f"MODELS {ok}/{len(loaded.rows)} FILES OK"
 
     def reload(self) -> None:
         self._fit_width()
         loaded = service.load_rows(getattr(self.app, "lab_paths", None))
         if loaded.notes:
             self._notes = list(loaded.notes)
-        elif loaded.rows:
+        elif not loaded.first_run:
             self._notes = []
         try:
             panel = self.query_one(ModelTablePanel)
@@ -184,7 +187,7 @@ class ModelsPage(LabPage):
             return ""
         title = row.get("title") or row.get("name") or row.get("id") or "model"
         state = panel.states.get(str(row.get("id") or "")) or service.model_state(row)
-        lines = [f"selected: {title}   {getattr(state, 'word', '') or ''}".rstrip()]
+        lines = [f"selected: {title}   {file_word(state)}".rstrip()]
         facts: list[str] = []
         for label, key in (("quant", "quant"), ("size", "size"), ("ctx", "context")):
             value = str(row.get(key) or "").strip()
@@ -228,6 +231,83 @@ class ModelsPage(LabPage):
         return True
 
     # --- actions -------------------------------------------------------
+    RUN_KEY = "r"
+
+    def on_key(self, event) -> None:  # noqa: ANN001 - Textual key event
+        """R runs the selected model; the page owns the key, not a sub-menu."""
+        if str(getattr(event, "key", "")) == self.RUN_KEY:
+            event.stop()
+            self.action_run()
+
+    def action_run(self) -> None:
+        self.run_selected()
+
+    def run_selected(self) -> ActionResult:
+        """Start the selected model with the one server service call."""
+        panel = self._panel()
+        row = panel.current_row() if panel is not None else None
+        if row is None:
+            message = "no model is selected"
+            self.notify(message)
+            return ActionResult(False, message)
+        state = (panel.states.get(str(row.get("id") or "")) if panel else None) or (
+            service.model_state(row)
+        )
+        if state.word != "ready":
+            message = f"this model cannot start: {state.reason or state.word}"
+            self.notify(message)
+            return ActionResult(False, message)
+        return self._start_model(row)
+
+    def _server(self):
+        if self._service is None:
+            from hyperlab.services import server as server_service
+
+            self._service = server_service.get_service(self._lab())
+        return self._service
+
+    def _start_model(self, row: dict) -> ActionResult:
+        def call():
+            try:
+                return self._server().start(dict(row))
+            except Exception as exc:  # noqa: BLE001 - one sentence, no traceback
+                return ActionResult(False, f"the start did not run: {exc}")
+
+        try:
+            self.run_worker(
+                call,
+                thread=True,
+                name="models-run",
+                group="launch",
+                exclusive=True,
+                exit_on_error=False,
+            )
+        except Exception:  # noqa: BLE001 - no loop, no worker: start here
+            return self._started(call())
+        return ActionResult(True, f"starting {row.get('name') or row.get('id')}")
+
+    def on_worker_state_changed(self, event) -> None:  # noqa: ANN001 - Textual event
+        if str(getattr(event.worker, "name", "")) != "models-run":
+            return
+        if event.state is WorkerState.SUCCESS and event.worker.result is not None:
+            self._started(event.worker.result)
+        elif event.state is WorkerState.ERROR:
+            self._started(
+                ActionResult(False, f"the start did not run: {event.worker.error}")
+            )
+
+    def _started(self, result: ActionResult) -> ActionResult:
+        self.notify(str(result.message))
+        self.reload()
+        if result.ok:
+            land = getattr(self.app, "land_on_page", None)
+            if callable(land):
+                try:
+                    land("server")
+                except Exception:  # noqa: BLE001 - the shell may be a stub
+                    pass
+        return result
+
     def action_scan(self) -> None:
         """O opens Setup as a screen: folders, the scan and Save (X03)."""
         from hyperlab.pages.onboarding import PageScreen
@@ -511,8 +591,17 @@ class ModelsPage(LabPage):
         if row is None:
             self.notify("no model is selected")
             return
+        name = str(row.get("name") or row.get("id") or "this model")
         self.app.push_screen(
-            GgufPickerScreen(service.discovered_files(self._lab())),
+            GgufPickerScreen(
+                service.discovered_files(self._lab()),
+                title=f"Point {name} at a file",
+                note=(
+                    "Enter replaces this launcher's file and context. "
+                    "The file on disk is not moved."
+                ),
+                verb="replaces",
+            ),
             self._pick_answer,
         )
 
@@ -568,24 +657,49 @@ class ModelsPage(LabPage):
             else:
                 self.notify("pictures n/a: the clover_moe architecture runs text only")
             return
-        if service.is_on(row, "vision"):
-            ok, reason = service.use_projector(row, "")
-            word = "off"
-        else:
+        turning_off = service.is_on(row, "vision")
+        projector = ""
+        if not turning_off:
             projector = service.find_projector(str(row.get("gguf") or ""))
             if not projector:
                 self.notify("no picture projector (mmproj) is paired with this file")
                 return
+        word = "off" if turning_off else "on"
+        self.app.push_screen(
+            Dialog(
+                f"Turn pictures {word} for {row.get('name')}?",
+                "The launcher is saved when you confirm. The model file does not change.",
+                confirm=f"Turn {word}",
+                cancel="Keep",
+            ),
+            lambda answer: self._pictures_answer(row, turning_off, projector, answer),
+        )
+
+    def _pictures_answer(
+        self, row: dict, turning_off: bool, projector: str, answer: bool | None
+    ) -> None:
+        if not answer:
+            return
+        result = self.set_pictures(row, turning_off, projector)
+        self.notify(result.message)
+
+    def set_pictures(
+        self, row: dict, turning_off: bool, projector: str = ""
+    ) -> ActionResult:
+        """Apply one pictures answer that the question already confirmed."""
+        if turning_off:
+            ok, reason = service.use_projector(row, "")
+            word = "off"
+        else:
             ok, reason = service.use_projector(row, projector)
             word = "on"
         if not ok:
-            self.notify(reason)
-            return
+            return ActionResult(False, reason)
         if not self._store_or_notify(row):
             self.reload()
-            return
+            return ActionResult(False, "the pictures setting was not saved")
         self.reload()
-        self.notify(f"pictures {word} for {row.get('name')}")
+        return ActionResult(True, f"pictures {word} for {row.get('name')}")
 
     # --- M09: presets, next context, context picker --------------------
     def action_presets(self) -> None:
@@ -631,9 +745,22 @@ class ModelsPage(LabPage):
             self.notify("no model is selected")
             return
         value = service.next_context(row.get("ctx"))
+        self.app.push_screen(
+            Dialog(
+                f"Change the context of {row.get('name')} to {value}?",
+                "The launcher is saved when you confirm. The change applies on the next start.",
+                confirm="Change",
+                cancel="Keep",
+            ),
+            lambda answer: self._next_context_answer(value, answer),
+        )
+
+    def _next_context_answer(self, value: int, answer: bool | None) -> None:
+        if not answer:
+            return
         result = self.set_context(value)
         if result.ok:
-            self.notify(f"context {value} for {row.get('name')}; applies on the next start")
+            self.notify(f"context {value} for the selected model; applies on the next start")
 
     def set_context(self, value: int) -> ActionResult:
         row = self._selected()

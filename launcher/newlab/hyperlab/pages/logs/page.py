@@ -136,9 +136,19 @@ class LogsPage(LabPage):
         return set()
 
     def _too_small(self) -> bool:
+        """The terminal's size, not this widget's inner size.
+
+        The page is smaller than the terminal because the shell owns the
+        header, the run bar and the footer, so measuring the page hid the list
+        at a supported 80x24.
+        """
         try:
-            if self.size.width and self.size.height:
-                if not breakpoints.is_supported(self.size.width, self.size.height):
+            size = self.app.size
+        except Exception:  # noqa: BLE001 - no app while the page is built
+            size = self.size
+        try:
+            if size.width and size.height:
+                if not breakpoints.is_supported(size.width, size.height):
                     return True
         except Exception:  # noqa: BLE001 - before the first layout
             pass

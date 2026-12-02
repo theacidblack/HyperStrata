@@ -256,6 +256,11 @@ def environment(
     if venv_scripts and Path(venv_scripts).is_dir():
         env["PATH"] = _append_path(env.get("PATH", ""), venv_scripts)
 
+    # MSBuild's reused nodes outlive the build and hold the log pipe open, so
+    # the Build screen waited minutes after the compiler was done.  One build
+    # per lab run does not need node reuse.
+    env["MSBUILDDISABLENODEREUSE"] = "1"
+
     return EnvResult(env, tuple(lines))
 
 

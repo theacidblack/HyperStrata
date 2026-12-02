@@ -950,3 +950,45 @@ def test_the_progress_panel_names_the_stage_the_clock_and_the_bar() -> None:
     failed.begin(now=0.0)
     failed.finish(False)
     assert failed.stage == "stopped" and failed.failed and failed.fraction < 1.0
+
+
+def test_the_reader_returns_when_a_grandchild_holds_the_pipe() -> None:
+    """MSBuild's reused nodes keep the pipe open after the build is done.
+
+    Owner report 2026-12-02: the Build screen sat at 79% for 22 minutes with
+    the compiler already finished.  The exit code must end the read, not EOF.
+    """
+    import time
+    from hyperlab.services.process import _drain
+
+    class StuckStream:
+        def __init__(self) -> None:
+            self.done = False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if not self.done:
+                self.done = True
+                return "strata-vision.vcxproj -> bin\\Release\\strata-vision.exe\n"
+            time.sleep(60)  # a grandchild holding the write end of the pipe
+            raise StopIteration
+
+    class ExitedProcess:
+        stdout = StuckStream()
+
+        @staticmethod
+        def poll():
+            return 0
+
+        @staticmethod
+        def wait():
+            return 0
+
+    seen: list[str] = []
+    started = time.monotonic()
+    _drain(ExitedProcess(), seen.append, grace=0.05)
+    assert seen == ["strata-vision.vcxproj -> bin\\Release\\strata-vision.exe"]
+    # Generous ceiling: the point is that it returns at all, not the timing.
+    assert time.monotonic() - started < 5.0

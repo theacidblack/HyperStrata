@@ -12,14 +12,22 @@ into stdout so the log reads in the order the compiler printed it.
 from __future__ import annotations
 
 import os
+import queue
 import subprocess
 import threading
+import time
 from typing import Callable, Mapping, Sequence
 
 from .. import platform
 
 LineCallback = Callable[[str], None]
 Command = Sequence[str]
+
+# After the child exits, keep reading for this long before deciding that a
+# grandchild still holds the pipe.  Long enough to flush a slow compiler line;
+# far shorter than the minutes MSBuild's reused nodes hold it.
+PIPE_GRACE_SECONDS = 1.0
+_POLL_SECONDS = 0.1
 
 
 def _key(command: Command | str) -> str:
@@ -43,6 +51,50 @@ def _split_response(value: object) -> tuple[list[str], int]:
     if isinstance(value, int):
         return [], value
     return [str(value)], 0
+
+
+def _drain(process, on_line: LineCallback | None, grace: float = PIPE_GRACE_SECONDS) -> None:
+    """Stream stdout line by line, and stop soon after the process exits.
+
+    A grandchild can inherit the pipe and keep it open long after the job is
+    done: MSBuild's node reuse left the Build screen at 79% for 22 minutes
+    (owner report 2026-12-02).  So the exit code, not the EOF, decides.  Once
+    the process has exited, keep reading until the pipe goes quiet for
+    ``grace`` seconds and then leave the reader thread to wind down.
+    """
+    stream = process.stdout
+    if stream is None:
+        return
+    lines: queue.Queue[str | None] = queue.Queue()
+
+    def pump() -> None:
+        try:
+            for line in stream:
+                lines.put(line)
+        except (OSError, ValueError):  # a closed pipe at shutdown is not a crash
+            pass
+        finally:
+            lines.put(None)
+
+    threading.Thread(target=pump, daemon=True, name="pipe-reader").start()
+    quiet_since: float | None = None
+    while True:
+        if quiet_since is None and process.poll() is not None:
+            quiet_since = time.monotonic()
+        wait = _POLL_SECONDS if quiet_since is None else grace
+        try:
+            line = lines.get(timeout=wait)
+        except queue.Empty:
+            if quiet_since is not None and time.monotonic() - quiet_since >= grace:
+                return
+            if quiet_since is None and process.poll() is not None:
+                quiet_since = time.monotonic()
+            continue
+        if line is None:
+            return
+        quiet_since = None
+        if on_line is not None:
+            on_line(line.rstrip("\r\n"))
 
 
 class Runner:
@@ -73,10 +125,7 @@ class Runner:
             errors="replace",
             bufsize=1,
         )
-        assert process.stdout is not None
-        for line in process.stdout:
-            if on_line is not None:
-                on_line(line.rstrip("\r\n"))
+        _drain(process, on_line)
         return process.wait()
 
     def start(

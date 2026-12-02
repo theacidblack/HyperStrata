@@ -621,12 +621,16 @@ class ServerService:
             return ActionResult(False, f"the server script is missing: {server}")
         log = self.lab.logs_dir / f"{stem}.log"
         self._rotate_run_log(log, stem)
-        self._note_task(f"server: serve/server.py --engine strata --config {run_file.name}")
+        self._note_task(
+            f"server: serve/server.py --engine strata --port {port} --config {run_file.name}"
+        )
         argv = [
             self._python,
             str(Path("serve") / "server.py"),
             "--engine",
             "strata",
+            "--port",
+            str(port),
             "--config",
             str(run_file),
         ]
@@ -870,7 +874,6 @@ class ServerService:
     def snapshot(self) -> Snapshot:
         self._poll_unload()
         alive = self.is_alive()
-        state = self._health.state
         if not alive:
             if self._last_error:
                 state = "failed"
@@ -878,6 +881,13 @@ class ServerService:
                 state = "unloading"
             else:
                 state = "stopped"
+        else:
+            # A live process is loading or ready, and the run feed says which.
+            # The health probe only runs on demand, so its last word can be
+            # "stopped" while the model is already reading its weights.
+            state = self.phase() or self._health.state
+            if self._unloading:
+                state = "unloading"
         return Snapshot(
             state=state,
             detail=self._health.detail or self._last_error,
@@ -898,7 +908,8 @@ class ServerService:
         return str((self._model or {}).get("id") or "")
 
     def status_word(self) -> str:
-        return self.snapshot().state.upper()
+        snap = self.snapshot()
+        return str(snap.phase or snap.state).upper()
 
     def health_age_text(self) -> str:
         checked = self._health.checked_at

@@ -128,8 +128,11 @@ def test_start_writes_config_uses_serve_and_stops_by_pid(tmp_path: Path) -> None
     assert started.message.startswith("started Qwen test on port 8099")
     argv, cwd, log = calls[0]
     assert argv[1] == str(Path("serve") / "server.py")
-    assert argv[2:5] == ["--engine", "strata", "--config"]
-    run_file = Path(argv[5])
+    assert argv[2:5] == ["--engine", "strata", "--port"]
+    # The port the run file and the page name is the port the server binds.
+    assert argv[5] == "8099"
+    assert argv[6] == "--config"
+    run_file = Path(argv[7])
     assert run_file.is_file()
     config = json.loads(run_file.read_text(encoding="utf-8"))
     assert config["args"][:2] == ["--model", str(tmp_path / "model.gguf")]
@@ -313,7 +316,7 @@ def test_a_started_model_gets_its_launcher_arguments_and_no_unlisted_image_flag(
     )
     started = svc.start(row)
     assert started.ok, started.message
-    config = json.loads(Path(calls[0][0][5]).read_text(encoding="utf-8"))
+    config = json.loads(Path(calls[0][0][7]).read_text(encoding="utf-8"))
     args = config["args"]
     assert args[:2] == ["--model", str(tmp_path / "model.gguf")]
     assert '--kv-rotate' in args, args
@@ -347,3 +350,17 @@ def test_the_run_feed_carries_the_engine_percentage_then_the_server(
     lines = svc.feed_lines()
     assert any("42%" in line for line in lines), lines
     assert any("chat http" in line for line in lines), lines
+
+
+def test_a_started_server_reads_loading_before_any_health_probe(tmp_path: Path) -> None:
+    """A live process is loading or ready; a stale probe must not say stopped.
+
+    The load view and the chip read this word, so a "stopped" here meant no
+    load animation and a failed-looking launch (owner report 2026-12-02).
+    """
+    svc, _events, calls = service(tmp_path, lambda url, timeout: (200, '{"loaded": true}'))
+    started = svc.start()
+    assert started.ok, started.message
+    assert calls, "the server process was started"
+    assert svc.snapshot().state == "loading"
+    assert svc.status_word() == "LOADING"

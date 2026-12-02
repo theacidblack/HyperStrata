@@ -998,3 +998,84 @@ def test_every_page_key_is_named_in_the_one_key_map() -> None:
             if key not in documented:
                 missing.append(f"{page_key}:{key}")
     assert missing == []
+
+
+# --------------------------------------------------------------------------
+# K11 the ladder from inside the Engine page (owner report 2026-12-02)
+# --------------------------------------------------------------------------
+def test_w_at_the_first_engine_row_returns_to_the_tab_row() -> None:
+    """w inside the Engine page climbs out; it never clamps forever."""
+
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app = pilot.app
+            app._apply_page("engine")
+            app._apply_level("page")
+            app._focus_first_row()
+            await pilot.pause()
+            assert app.focus_level == "page"
+            page = app._page_widget()
+            page.cursor_home()
+            await pilot.press("w")
+            await pilot.pause()
+            assert app.focus_level == "nav"
+            assert app.current_page == "engine"
+
+    run(check())
+
+
+def test_d_inside_a_page_without_sideways_moves_shows_the_next_tab() -> None:
+    """a/d inside a page never leaves the highlight moving on a dead page."""
+
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app = pilot.app
+            app._apply_page("architecture")
+            app._apply_level("page")
+            await pilot.pause()
+            assert app.focus_level == "page"
+            before = app.current_page
+            await pilot.press("d")
+            await pilot.pause()
+            assert app.current_page != before
+            assert app.focus_level == "page"
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# K12 the load view reads the run phase, not the last health probe
+# --------------------------------------------------------------------------
+def test_a_loading_model_reads_as_loading_not_stopped() -> None:
+    """Owner report 2026-12-02: a launching model looked idle, no load view."""
+    from types import SimpleNamespace
+
+    app = HyperLab()
+    snap = SimpleNamespace(
+        state="stopped", phase="loading", alive=True, pid=9, model="M",
+        port=8080, detail="", holder=None,
+    )
+    app.server = SimpleNamespace(
+        snapshot=lambda: snap,
+        is_alive=lambda: True,
+        model_name="M",
+    )
+    assert app._server_state() == "loading"
+    kind, word, _role, _model, _detail = app._run_state()
+    assert (kind, word) == ("loading", "loading")
+
+
+def test_a_ready_model_still_reads_ready() -> None:
+    from types import SimpleNamespace
+
+    app = HyperLab()
+    snap = SimpleNamespace(
+        state="ready", phase="ready", alive=True, pid=9, model="M",
+        port=8080, detail="", holder=None,
+    )
+    app.server = SimpleNamespace(snapshot=lambda: snap, is_alive=lambda: True, model_name="M")
+    kind, word, _role, _model, url = app._run_state()
+    assert (kind, word) == ("ready", "ready")
+    assert url == "http://127.0.0.1:8080"

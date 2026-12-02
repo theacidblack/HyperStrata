@@ -135,3 +135,18 @@ def test_closing_unloads_unless_keep_running_was_on_at_close() -> None:
     app._stop_running = HyperLab._stop_running.__get__(app)
     app._stop_running()
     assert app.server.stopped
+
+
+def test_turning_on_run_logs_makes_their_folder(tmp_path: Path) -> None:
+    """Owner rule: enabling logs creates the folder, so a run can write there."""
+    from dataclasses import replace
+
+    from hyperlab import catalog
+
+    lab = replace(catalog.paths(), logs_dir=tmp_path / "logs")
+    app = HyperLab(lab_paths=lab)
+    assert not lab.logs_dir.exists()
+    app.set_run_logs(True)
+    assert lab.logs_dir.is_dir()
+    app.set_run_logs(False)
+    assert lab.logs_dir.is_dir(), "turning logs off keeps the files that exist"

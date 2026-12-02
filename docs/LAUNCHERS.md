@@ -18,8 +18,9 @@ it is CUDA only. Then:
 3. On the Build page, press `S` to start. The lab builds the tokenizer pack if it is missing, writes
    the run config, then starts `serve/server.py --engine strata`.
 
-The lab writes its run config into its data folder, `hyper-lab/run/`, and its logs into
-`hyper-lab/logs/`. It never writes a launcher into the repository. Accept the confirmed values
+The lab writes its run config into its data folder, `hyper-lab/run/`, and its logs into `logs/`
+at the top of the repository, which git ignores. The lab creates the folder the first time run
+logs are turned on. It never writes a launcher into the repository. Accept the confirmed values
 unless you have a reason to change them: context 131072 and KV `q4_0` are the tested defaults.
 
 The rest of this page is the no-UI path. It is for a PC with no interactive desktop, a script, or

@@ -55,6 +55,18 @@ def default_lab_home() -> Path:
     return _WORKSPACE_ROOT / "hyper-lab"
 
 
+def default_logs_dir(home: Path) -> Path:
+    """Run logs live in the repository, ignored by git, unless LAB_HOME is set.
+
+    ``dev/logs`` is easy to find next to the code and is covered by the
+    repository's ``logs/`` ignore rule.  An explicit LAB_HOME (tests, a
+    portable install) keeps its own folder under that home.
+    """
+    if os.environ.get("LAB_HOME", "").strip():
+        return home / "logs"
+    return _DEV_ROOT / "logs"
+
+
 def paths() -> LabPaths:
     home = default_lab_home()
     return LabPaths(
@@ -67,7 +79,7 @@ def paths() -> LabPaths:
         engine_file=platform.engine_path(_DEV_ROOT),
         engines_file=home / "engines.json",
         gpu_lanes_file=_DEV_ROOT / "docs" / "GPU_LANES.md",
-        logs_dir=home / "logs",
+        logs_dir=default_logs_dir(home),
         run_dir=home / "run",
         packs_dir=home / "packs",
         presets_file=_LAUNCHER_DIR / "presets.json",

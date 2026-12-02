@@ -419,44 +419,59 @@ class EnginePage(LabPage):
                 return prefix
         return ident
 
-    def _move_section(self, delta: int) -> None:
+    def _move_section(self, delta: int) -> bool:
+        """Move the cursor to the next section; False when there is no move."""
         groups: list[str] = []
         for ident in self._rows:
             group = self._section_of(ident)
             if group not in groups:
                 groups.append(group)
         if not groups:
-            return
+            return False
         here = self._section_of(self.current_row)
         try:
             index = groups.index(here)
         except ValueError:
             index = 0
-        target = groups[max(0, min(len(groups) - 1, index + int(delta)))]
+        target_index = max(0, min(len(groups) - 1, index + int(delta)))
+        if target_index == index:
+            return False
+        target = groups[target_index]
         for position, ident in enumerate(self._rows):
             if self._section_of(ident) == target:
                 self.cursor = position
                 break
         self._paint_cursor(scroll=True)
+        return True
 
     # --- row actions ----------------------------------------------------
     def action_change_row(self) -> None:
         self._act_on(self.current_row)
 
     def action_row_up(self) -> None:
+        # The shell owns the ladder: Up at the first row returns to the tab
+        # row, one level down, never a silent clamp inside the page.
+        up = getattr(self.app, "action_cursor_up", None)
+        if callable(up):
+            up()
+            return
         self.move_cursor(-1)
 
     def action_row_down(self) -> None:
+        down = getattr(self.app, "action_cursor_down", None)
+        if callable(down):
+            down()
+            return
         self.move_cursor(1)
 
     def action_toggle_row(self) -> None:
         self._act_on(self.current_row, toggle=True)
 
-    def action_side_left(self) -> None:
-        self._move_section(-1)
+    def action_side_left(self) -> bool:
+        return self._move_section(-1)
 
-    def action_side_right(self) -> None:
-        self._move_section(1)
+    def action_side_right(self) -> bool:
+        return self._move_section(1)
 
     def action_back_level(self) -> None:
         editor = self._editor()

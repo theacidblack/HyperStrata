@@ -547,3 +547,18 @@ def test_probe_version_is_cached_by_path_size_and_mtime(
     monkeypatch.setattr(engines.subprocess, "run", dead_run)
     exe.write_bytes(b"fake-two")
     assert engines.probe_version(exe).version == ""
+
+
+def test_run_logs_live_in_the_repo_unless_lab_home_is_set(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """The default log folder is dev/logs, ignored by git; LAB_HOME keeps its own."""
+    monkeypatch.delenv("LAB_HOME", raising=False)
+    lab = catalog.paths()
+    assert lab.logs_dir == lab.dev_root / "logs"
+    assert not str(lab.logs_dir).startswith(str(lab.lab_home))
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("LAB_HOME", str(home))
+    lab = catalog.paths()
+    assert lab.logs_dir == home / "logs"

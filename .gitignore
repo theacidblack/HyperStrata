@@ -11,6 +11,7 @@ bench/micro/*.txt
 *.log
 build*/
 pack/
+# Run logs live in dev/logs (ignored by git); the lab creates the folder on demand.
 logs/
 __pycache__/
 .pytest_cache/

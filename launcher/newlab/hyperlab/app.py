@@ -681,7 +681,7 @@ class HyperLab(App):
         """(kind, word, colour role, model, detail) from the live service."""
         try:
             snapshot = self.server.snapshot()
-            state = str(getattr(snapshot, "state", "") or "").lower()
+            state = self._live_state(snapshot)
             alive = bool(getattr(snapshot, "alive", False)) or state not in (
                 "stopped",
                 "",
@@ -705,7 +705,7 @@ class HyperLab(App):
             return ("stopping", "unloading", "warn", model, "")
         if state in ("starting", "loading"):
             return ("loading", "loading", "text-soft", model, "")
-        if state in ("reading", "generating", "queued"):
+        if state in ("reading", "generating", "queued", "prefill", "answering"):
             return ("working", "working", "text-soft", model, "")
         return ("ready", "ready", "ok", model, f"http://127.0.0.1:{port}")
 
@@ -1033,6 +1033,10 @@ class HyperLab(App):
             return
         self.selected_tab = key
         self._update_chrome()
+        # Inside a page, a/d (and Tab) reach here when the page had no
+        # sideways move of its own.  Show the tab it lands on at once, so the
+        # owner is never stuck on one page with only the highlight moving.
+        self._apply_page(key)
 
     def _open_selected(self, *, engage: bool) -> None:
         page = self.selected_tab if self.selected_tab in self.visible_pages() else self.current_page
@@ -1545,9 +1549,24 @@ class HyperLab(App):
 
     def _server_state(self) -> str:
         try:
-            return str(self.server.snapshot().state or "")
+            return self._live_state(self.server.snapshot())
         except Exception:  # noqa: BLE001 - a fake service has no snapshot
             return ""
+
+    @staticmethod
+    def _live_state(snapshot) -> str:  # noqa: ANN001 - a service Snapshot
+        """What the engine is doing now: its run phase, not the last probe.
+
+        The health probe only runs when a page asks for it, so ``state`` can
+        still say ``stopped`` while the model loads.  The phase is read from
+        the run feed on every tick, so it is the honest word for the chip and
+        for the load view.
+        """
+        state = str(getattr(snapshot, "state", "") or "").lower()
+        phase = str(getattr(snapshot, "phase", "") or "").lower()
+        if phase and state not in ("failed", "unloading"):
+            return phase
+        return state
 
     def _sync_server_screen(self) -> None:
         """Keep the pushed views in step with the service, without a wait wall.
@@ -1793,8 +1812,14 @@ class HyperLab(App):
 
     # --- settings hooks -------------------------------------------------
     def set_run_logs(self, on: bool) -> None:
-        """Show or hide the Logs tab; the page stays mounted in the host."""
+        """Show or hide the Logs tab; the page stays mounted in the host.
+
+        Turning logs on also makes their folder, so the first run has a home
+        for its log file instead of failing to write one.
+        """
         self.run_logs = bool(on)
+        if self.run_logs:
+            self._make_logs_dir()
         try:
             self.query_one("#nav-logs").display = self.run_logs
         except Exception:  # noqa: BLE001 - before the first frame
@@ -1802,6 +1827,15 @@ class HyperLab(App):
         if not self.run_logs and self.current_page == "logs":
             self._apply_page("engine")
         self._update_chrome()
+
+    def _make_logs_dir(self) -> None:
+        """Create the run-log folder on demand; a failed mkdir never blocks."""
+        try:
+            logs = getattr(self.lab_paths, "logs_dir", None)
+            if logs is not None:
+                logs.mkdir(parents=True, exist_ok=True)
+        except Exception:  # noqa: BLE001 - no folder is a missing log, not a crash
+            pass
 
     def apply_refresh_tick(self, seconds: float) -> None:
         """Restart the visible refresh from the saved tick, never below 1 s."""

@@ -276,8 +276,9 @@ def test_enter_starts_the_server_with_the_run_config_in_one_action(
             argv = calls[0][0]
             assert Path(argv[1]).name == "server.py"
             assert argv[2:4] == ["--engine", "strata"]
-            assert argv[4] == "--config"
-            assert Path(argv[5]).name == "qwen-test.json"
+            assert argv[4] == "--port" and argv[5].isdigit()
+            assert argv[6] == "--config"
+            assert Path(argv[7]).name == "qwen-test.json"
             assert "started" in page.last_message
             # The sentence names the run config the lab chose for the user.
             assert "run config qwen-test.json" in page.last_message

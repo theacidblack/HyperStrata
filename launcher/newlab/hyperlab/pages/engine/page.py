@@ -251,6 +251,10 @@ class EnginePage(LabPage):
         self.last_message = ""
         self._build_state = "ready"  # ready | running | failed
         self._build_failure = ""
+        # One build per page, not one per screen: a reopened screen is a new
+        # object and used to allow a second cmake in the same folder.
+        self.build_running = False
+        self.build_started: float | None = None
         self.cursor = 0
         self._rows: list[str] = []
         self._linux_key: tuple[str, str] | None = None
@@ -822,18 +826,29 @@ class EnginePage(LabPage):
         """A build just left the UI thread: the page says so until it ends."""
         self._build_state = "running"
         self._build_failure = ""
+        self.build_running = True
+        self.build_started = time.monotonic()
         self.reload()
+
+    def note_build_ended(self) -> None:
+        """The worker is gone, whatever the outcome was."""
+        self.build_running = False
+        self.build_started = None
 
     def note_build_failed(self, message: str) -> None:
         """Keep a failure on the page after the toast has faded."""
         self._build_state = "failed"
         self._build_failure = _sentence(message)
+        self.build_running = False
+        self.build_started = None
         self._set_note(message)
         self.reload()
 
     def note_build_finished(self) -> None:
         self._build_state = "ready"
         self._build_failure = ""
+        self.build_running = False
+        self.build_started = None
         self.reload()
 
     def _set_lane_banner(self, host: plan.Host, build: catalog.BuildInfo) -> None:

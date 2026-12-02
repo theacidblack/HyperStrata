@@ -117,13 +117,15 @@ class BuildProgress(Section):
                 return
         self.detail = text[:100]
 
-    def finish(self, ok: bool = True) -> None:
+    def finish(self, ok: bool = True, detail: str = "") -> None:
         self.finished = True
         self.failed = not ok
         self.stage = "finished" if ok else "stopped"
         if ok:
             self.fraction = 1.0
-        self.detail = ""
+        # A failed build keeps the reason on the panel; the user is looking
+        # at this screen, not at the page behind it.
+        self.detail = detail if not ok else ""
         self._stop_timer()
         self._paint()
 

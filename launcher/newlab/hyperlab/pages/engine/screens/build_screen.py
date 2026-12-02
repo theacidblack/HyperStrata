@@ -7,6 +7,7 @@ vertical scroll, so the page never overflows the terminal.
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import replace
 from typing import Any
 
@@ -16,7 +17,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import Static
 
-from ..panels.build_log.panel import BuildLogPanel
+from ..panels.build_log.panel import BuildLogPanel, PAGE_LINES
 from ..panels.build_progress.panel import BuildProgress
 from ..panels.build_settings.panel import BuildSettingsPanel
 from ..panels.commands.panel import CommandsPanel
@@ -57,15 +58,21 @@ class BuildScreen(Screen[None]):
 
     BINDINGS = [
         *keymap.page_bindings("build"),
-        Binding("enter", "tuned", "Tuned build", show=False),
+        Binding("b", "build", "Build", show=True),
+        Binding("B", "build", "Build", show=False),
+        Binding("t", "tuned", "Tuned build", show=True),
+        Binding("T", "tuned", "Tuned build", show=False),
         Binding("escape", "close", "Close", show=False),
         Binding("backspace", "close", "Close", show=False),
-        Binding("up", "log_up", "Log up", show=False),
-        Binding("down", "log_down", "Log down", show=False),
-        Binding("pageup", "log_page_up", "Log page up", show=False),
-        Binding("pagedown", "log_page_down", "Log page down", show=False),
-        Binding("home", "log_home", "Log home", show=False),
-        Binding("end", "log_end", "Log end", show=False),
+        Binding("enter", "close", "Back", show=False),
+        Binding("tab", "cycle_focus", "Next pane", show=True),
+        Binding("shift+tab", "cycle_focus_back", "Previous pane", show=False),
+        Binding("up", "log_up", "Up", show=False),
+        Binding("down", "log_down", "Down", show=False),
+        Binding("pageup", "log_page_up", "Page up", show=False),
+        Binding("pagedown", "log_page_down", "Page down", show=False),
+        Binding("home", "log_home", "Home", show=False),
+        Binding("end", "log_end", "End", show=False),
     ]
 
     def __init__(self, page: Any, *, start: bool = False) -> None:
@@ -96,6 +103,13 @@ class BuildScreen(Screen[None]):
         for line in self.page.build_lines:
             self.log_panel.append(line)
             self.progress.feed(line)
+        # A build that is still running belongs to the page, not to this
+        # screen.  Re-entry must show its clock and stage, not a fresh 0%.
+        if self.page.build_running:
+            self.building = True
+            self.progress.begin(now=self.page.build_started or None)
+            for line in self.page.build_lines:
+                self.progress.feed(line)
         self.progress.tick()
         if self.auto_start:
             self.call_after_refresh(self.start_now)
@@ -249,22 +263,73 @@ class BuildScreen(Screen[None]):
         self.refresh_from_page()
 
     # --- scrolling ------------------------------------------------------
+    def _detail(self) -> VerticalScroll | None:
+        try:
+            return self.query_one("#build-screen-detail", VerticalScroll)
+        except Exception:  # noqa: BLE001 - first frame before mount
+            return None
+
+    def _detail_has_focus(self) -> bool:
+        detail = self._detail()
+        node = self.app.focused
+        while node is not None and detail is not None:
+            if node is detail:
+                return True
+            node = getattr(node, "parent", None)
+        return False
+
+    def action_cycle_focus(self) -> None:
+        """Tab moves the keyboard between the log and the settings below it."""
+        detail = self._detail()
+        if detail is None:
+            return
+        if self._detail_has_focus():
+            self.log_panel.focus_log()
+        else:
+            detail.focus()
+
+    def action_cycle_focus_back(self) -> None:
+        self.action_cycle_focus()
+
+    def _scroll(self, delta: int, page: bool = False) -> None:
+        """Scroll whichever pane has the keyboard, never only the log."""
+        detail = self._detail()
+        if detail is not None and self._detail_has_focus():
+            if page:
+                step = max(1, (detail.size.height or PAGE_LINES) - 1)
+                detail.scroll_relative(y=delta * step, animate=False)
+            else:
+                detail.scroll_relative(y=delta, animate=False)
+            return
+        if page:
+            self.log_panel.scroll_page(delta)
+        else:
+            self.log_panel.scroll_by(delta)
+
     def action_log_up(self) -> None:
-        self.log_panel.scroll_by(-1)
+        self._scroll(-1)
 
     def action_log_down(self) -> None:
-        self.log_panel.scroll_by(1)
+        self._scroll(1)
 
     def action_log_page_up(self) -> None:
-        self.log_panel.scroll_page(-1)
+        self._scroll(-1, page=True)
 
     def action_log_page_down(self) -> None:
-        self.log_panel.scroll_page(1)
+        self._scroll(1, page=True)
 
     def action_log_home(self) -> None:
+        detail = self._detail()
+        if detail is not None and self._detail_has_focus():
+            detail.scroll_to(y=0, animate=False)
+            return
         self.log_panel.scroll_home()
 
     def action_log_end(self) -> None:
+        detail = self._detail()
+        if detail is not None and self._detail_has_focus():
+            detail.scroll_end(animate=False)
+            return
         self.log_panel.scroll_end()
 
     # --- run ------------------------------------------------------------
@@ -275,18 +340,23 @@ class BuildScreen(Screen[None]):
         *,
         fresh: bool,
     ) -> None:
-        if self.building:
-            # A second B or Enter cannot start a second cmake in the same
-            # folder: the first worker keeps running and reopens build.log.
+        if self.building or getattr(self.page, "build_running", False):
+            # A second B, or a build started from a reopened screen, cannot
+            # start a second cmake in the same folder.  The flag lives on the
+            # page, because a new screen is a new object.
             self._log("[STOP] a build is already running; this request was refused.")
+            self._note("A build is already running; this request was refused.")
             return
         self.building = True
+        self.page.build_running = True
+        self.page.build_started = time.monotonic()
         lab = self._lab()
         if fresh:
             ok, message = build.remove_folder(lab, current)
             self._log(f"[fresh] {message}")
             if not ok:
                 self.building = False
+                self.page.build_running = False
                 return
             current = self._plan_for(settings)
         self.page.apply_settings(settings)
@@ -334,7 +404,6 @@ class BuildScreen(Screen[None]):
                 venv_scripts=build.venv_tools(),
             )
             if not outcome.ok:
-                self._ui(self.progress.finish, False)
                 message = (
                     f"{outcome.stage} failed with exit code {outcome.code}"
                     f"{build.explain_code(outcome.code)}."
@@ -345,6 +414,10 @@ class BuildScreen(Screen[None]):
                 # The page adds a full stop, so stay one under 160 for it.
                 if len(message) > 158:
                     message = message[:155] + "..."
+                # The failure must be readable on the screen the user is
+                # looking at, not only on the page behind it.
+                self._ui(self.append_log, f"[ERROR] {message}")
+                self._ui(self.progress.finish, False, message)
                 self._ui(self.page.note_build_failed, message)
                 return
             self._ui(self.progress.finish, True)
@@ -361,7 +434,14 @@ class BuildScreen(Screen[None]):
                 self._note("Build finished; no new engine was written.")
             self._finish()
         finally:
-            self.building = False
+            self._ui(self._clear_running)
+
+    def _clear_running(self) -> None:
+        self.building = False
+        try:
+            self.page.note_build_ended()
+        except Exception:  # noqa: BLE001 - the page may already be gone
+            pass
 
     def _finish(self) -> None:
         self._ui(self.page.note_build_finished)

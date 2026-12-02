@@ -80,5 +80,9 @@ class BuildLogPanel(Panel):
         log.scroll_to(y=maximum, animate=False)
         self._show_percent()
 
+    def focus_log(self) -> None:
+        """Put the keyboard on the log, so its scroll keys are the page's."""
+        self._log().focus()
+
 
 __all__ = ["BuildLogPanel", "PAGE_LINES"]

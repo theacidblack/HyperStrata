@@ -577,3 +577,48 @@ def test_no_test_writes_the_owners_lab_folder() -> None:
     assert home, "the suite must isolate LAB_HOME"
     assert Path(home).is_relative_to(Path(tempfile.gettempdir())), home
     assert catalog.paths().lab_home == Path(home)
+
+def test_an_unreadable_catalog_is_left_alone_and_never_overwritten(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A read error is not damage. 2026-12-02: the repair moved a good list.
+
+    The repair path moved the file aside on any unreadable state, then saved an
+    empty list.  A refused read reproduces that here.
+    """
+    from hyperlab.services import catalog_store
+
+    home = tmp_path / "lab"
+    home.mkdir()
+    target = home / "models.json"
+    target.write_text('{"models": [{"id": "keep"}]}', encoding="utf-8")
+    real_read = Path.read_text
+
+    def refuse(self, *args, **kwargs):
+        if self == target:
+            raise PermissionError(13, "the file is in use")
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", refuse)
+
+    lab = catalog.LabPaths(
+        dev_root=tmp_path,
+        lab_home=home,
+        models_file=home / "models.repo.json",
+        runtime_models_file=target,
+        build_file=home / "build.json",
+        settings_file=home / "settings.json",
+        engine_file=tmp_path / "build" / "hyper.exe",
+        engines_file=home / "engines.json",
+        gpu_lanes_file=tmp_path / "GPU_LANES.md",
+        logs_dir=home / "logs",
+        run_dir=home / "run",
+    )
+    state = catalog_store.load_catalog(lab)
+    assert state.rows == []
+    assert state.load_failed is True
+    assert any("could not be read" in note for note in state.notes), state.notes
+    monkeypatch.undo()
+    assert target.is_file(), "the unreadable path must not be moved"
+    assert "keep" in target.read_text(encoding="utf-8")
+    assert not list(home.glob("models.json.bad-*")), "nothing was quarantined"

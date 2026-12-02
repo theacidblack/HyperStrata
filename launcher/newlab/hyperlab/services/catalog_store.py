@@ -33,6 +33,9 @@ class JsonState:
     ok: bool = False
     json: Any = None
     reason: str = ""
+    # True when the file could not be read at all.  That is not damage: the
+    # file is left where it is, because moving it aside can lose a good list.
+    read_error: bool = False
 
 
 @dataclass(frozen=True)
@@ -121,7 +124,9 @@ def read_json_state(path: str | Path) -> JsonState:
     try:
         raw = target.read_text(encoding="utf-8-sig")
     except OSError:
-        return JsonState(exists=True, reason="the file cannot be read")
+        return JsonState(
+            exists=True, reason="the file cannot be read", read_error=True
+        )
     if not raw.strip():
         return JsonState(exists=True, reason="the file is empty")
     try:
@@ -239,6 +244,17 @@ def load_catalog(lab: Any) -> CatalogState:
         if not state.exists:
             # vanishes between stat and read: treat as a first run
             first_run = True
+        elif state.read_error:
+            # A read error is not damage.  Never move the file: the next read
+            # can succeed, and moving it aside is how a good list is lost.
+            load_failed = True
+            add_repair_note(
+                notes,
+                "the model list could not be read this time; it was left "
+                "where it is and will not be overwritten",
+            )
+            backup = read_json_state(path.with_name(path.name + ".bak"))
+            rows = rows_of(backup.json) if backup.ok else []
         else:
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             bad = path.with_name(path.name + f".bad-{stamp}")

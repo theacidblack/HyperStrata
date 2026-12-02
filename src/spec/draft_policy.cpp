@@ -21,6 +21,11 @@ constexpr int kProbes = 3;       // a lookup window size is tried this often bef
 // A size not measured for this many rounds is tried again when a confident lookup could use it: its cost was set in
 // one stretch (a prompt's cache refill, say) and, priced high, it would never be measured again (#1252)
 constexpr double kStaleRounds = 300.0;
+// A match length's acceptance rate not tried for this many rounds is probed again, even under the confidence a probe
+// otherwise needs: its rate was set by the first windows that used it, and a bucket never tried again can never learn
+// that the text changed -- prose to a file being rewritten, which is where a wide window pays.  A rate probe is one
+// token wider than the block's window, so it costs about one token a look.
+constexpr double kStaleRate = 96.0;
 
 }  // namespace
 
@@ -51,6 +56,8 @@ double DraftPolicy::cost_ms(int t) const {
 }
 
 bool DraftPolicy::stale(int t) const { return cost_n_[t] > 0 && rounds_ - last_[t] > kStaleRounds; }
+
+bool DraftPolicy::cold(int match) const { return rounds_ - tried_[bucket(match)] > kStaleRate; }
 
 double DraftPolicy::mtp_tokens(int t) const {
     if (mtp_n_[t] > 0) return mtp_tok_[t];
@@ -84,6 +91,15 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     if (t_full > p.t && (cost_n_[t_full] < kProbes || stale(t_full)) && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
+        return p;
+    }
+    // The rate itself has the same trap, and without a size's excuse: it is learned from this bucket's windows, and a
+    // bucket whose first windows missed never gets another look, so a run that began on prose keeps the wide window
+    // shut when the text turns to a file being rewritten.  One token wider than the block's window tells the rate
+    // again for about one token's time; a confident lookup keeps the path above.
+    if (t_full > p.t && q < 0.85 && cold(match)) {
+        p.lookup = true;
+        p.t = p.t + 1;
     }
     return p;
 }
@@ -98,6 +114,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     rounds_ += 1.0;
     if (lookup) {
         const int b = bucket(match);
+        tried_[b] = rounds_;
         ok_[b] = kDecay * ok_[b] + accepted;
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
     } else {

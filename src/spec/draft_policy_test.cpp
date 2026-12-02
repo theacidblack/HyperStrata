@@ -74,6 +74,28 @@ int main() {
         check(saw6, "a stale wide size is tried again within a few hundred rounds");
     }
     {
+        // The rate has the same trap as the size, and a longer one: a bucket whose first windows missed is shut for
+        // the whole run, so a session that began on prose never opens the wide window when the text turns into a file
+        // being rewritten.  One token wider than the block's window is probed after a long silence.
+        DraftPolicy p(8);
+        for (int i = 0; i < 50; ++i) p.observe(false, 4, 2, 0, cost(4));
+        for (int i = 0; i < 40; ++i) p.observe(true, 6, 0, 4, cost(6));       // short matches, every draft rejected
+        check(p.lookup_rate(4) < 0.15, "a knocked-down rate falls under the probe bar");
+        check(!p.choose(4, 5, 4).lookup, "a knocked-down rate: the wide window is shut");
+        bool saw = false;
+        int probe_t = 0;
+        for (int i = 0; i < 400 && !saw; ++i) {
+            const DraftPolicy::Pick k = p.choose(4, 5, 4);
+            if (k.lookup) {
+                saw = true;
+                probe_t = k.t;
+            }
+            p.observe(k.lookup, k.lookup ? k.t : 4, (k.lookup ? k.t : 4) - 1, 4, cost(4));
+        }
+        check(saw, "a knocked-down rate is probed again, not shut for the run");
+        check(saw && probe_t == 5, "the rate probe is one token wider than the block's window");
+    }
+    {
         // --lookup-chain: rows cheap (UMA-like) and the chain always accepted -> chained; rows dear or the chain
         // always rejected -> not
         auto cheap = [](int t) { return 40.0 + 2.0 * (t - 1); };

@@ -50,6 +50,7 @@ private:
     static int bucket(int match);
     double mtp_tokens(int t) const;
     bool stale(int t) const;               // a size not measured for a long stretch of rounds
+    bool cold(int match) const;            // a match length's rate not tried for a long stretch of rounds
 
     int max_t_;
     double margin_;
@@ -59,6 +60,7 @@ private:
     std::array<double, kBuckets> cok_{}, cbad_{};          // chained lookup drafts, the same (reached rounds only)
     double rounds_ = 0;                                    // rounds observed so far
     std::array<double, kMaxT + 1> last_{};                 // the round at which each size was last measured
+    std::array<double, kBuckets> tried_{};                 // the round at which each match length last had a look
 };
 
 }  // namespace strata::spec

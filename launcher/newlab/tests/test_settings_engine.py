@@ -11,9 +11,9 @@ NEWLAB_DIR = Path(__file__).resolve().parents[1]
 if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
-from strata_lab import catalog  # noqa: E402
-from strata_lab.pages.settings.install import EngineUpdater  # noqa: E402
-from strata_lab.pages.settings.store import SettingsStore  # noqa: E402
+from hyperlab import catalog  # noqa: E402
+from hyperlab.pages.settings.install import EngineUpdater  # noqa: E402
+from hyperlab.pages.settings.store import SettingsStore  # noqa: E402
 
 
 def base_lab(tmp_path: Path) -> catalog.LabPaths:
@@ -120,3 +120,47 @@ def test_update_refuses_a_running_engine_and_a_source_tree(tmp_path: Path) -> No
     assert ok.ok, ok.message
     assert "built" in ok.message
     assert lab.engine_file.read_bytes() == b"built"
+
+
+def test_update_refuses_a_zip_and_an_unknown_file(tmp_path: Path) -> None:
+    lab = base_lab(tmp_path)
+    lab.engine_file.parent.mkdir(parents=True)
+    lab.engine_file.write_bytes(b"old-engine")
+    updater = EngineUpdater(lab, runner=lambda argv, t: (0, "hyper 1\n", ""))
+
+    pack = tmp_path / "build.zip"
+    pack.write_bytes(b"PK\x03\x04not really a zip")
+    refused = updater.update(pack)
+    assert refused.ok is False
+    assert "a .zip is not an engine" in refused.message
+    assert "unpack it and pick the hyper.exe inside" in refused.message
+    assert lab.engine_file.read_bytes() == b"old-engine"
+
+    notes = tmp_path / "notes.txt"
+    notes.write_text("not an engine", encoding="utf-8")
+    unknown = updater.update(notes)
+    assert unknown.ok is False
+    assert "notes.txt is not an engine" in unknown.message
+    assert lab.engine_file.read_bytes() == b"old-engine"
+
+
+def test_a_failed_probe_restores_the_old_engine_byte_for_byte(tmp_path: Path) -> None:
+    lab = base_lab(tmp_path)
+    lab.engine_file.parent.mkdir(parents=True)
+    lab.engine_file.write_bytes(b"old-engine")
+    source = tmp_path / "download" / "hyper.exe"
+    source.parent.mkdir()
+    source.write_bytes(b"not-an-engine")
+
+    def runner(argv, timeout):
+        return 1, "", "boom: this file is not an engine\n"
+
+    updater = EngineUpdater(lab, runner=runner, clock=lambda: 1_700_000_000)
+    result = updater.update(source)
+    assert result.ok is False
+    assert "not an engine" in result.message
+    assert "the previous engine was restored" in result.message
+    assert lab.engine_file.read_bytes() == b"old-engine"
+    assert result.backup is not None
+    assert result.backup.read_bytes() == b"old-engine"
+    assert not list((lab.lab_home / "backup").glob("install-*.json"))

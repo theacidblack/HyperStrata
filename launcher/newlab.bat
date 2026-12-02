@@ -6,7 +6,8 @@ chcp 65001 >nul 2>&1
 set "PYTHONUTF8=1"
 set "HERE=%~dp0newlab"
 set "VENV=%LOCALAPPDATA%\HyperStrata\venv"
-set "MARKER=%VENV%\.hyperstrata-lab-v1"
+rem v2 adds the server requirements: the lab runs serve/server.py with this venv.
+set "MARKER=%VENV%\.hyperstrata-lab-v2"
 set "PY="
 
 py -3 -c "import sys; raise SystemExit(sys.version_info < (3, 11))" >nul 2>&1
@@ -35,6 +36,14 @@ if not exist "%VENV%\Scripts\python.exe" (
 )
 
 if not exist "%MARKER%" (
+  "%VENV%\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r "%~dp0..\requirements.txt"
+  if errorlevel 1 (
+    echo hyper lab: could not install the server packages into "%VENV%".
+    echo hyper lab: check the network, then run:
+    echo   "%VENV%\Scripts\python.exe" -m pip install -r "%~dp0..\requirements.txt"
+    if not defined LAB_NO_PAUSE pause
+    exit /b 1
+  )
   "%VENV%\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r "%HERE%\requirements.txt"
   if errorlevel 1 (
     echo hyper lab: could not install the UI packages into "%VENV%".
@@ -47,7 +56,7 @@ if not exist "%MARKER%" (
 )
 
 pushd "%HERE%"
-"%VENV%\Scripts\python.exe" -m strata_lab %*
+"%VENV%\Scripts\python.exe" -m hyperlab %*
 set "LABCODE=%ERRORLEVEL%"
 popd
 endlocal & exit /b %LABCODE%

@@ -9,19 +9,29 @@ NEWLAB_DIR = Path(__file__).resolve().parents[1]
 if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
-from strata_lab import PAGE_NAMES  # noqa: E402
+from hyperlab import PAGE_NAMES  # noqa: E402
 
-LAB = NEWLAB_DIR / "strata_lab"
+LAB = NEWLAB_DIR / "hyperlab"
 PAGES = LAB / "pages"
 COMPONENTS = LAB / "components"
 
-PAGE_KEYS = ("engine", "models", "server", "heat", "logs", "settings")
+PAGE_KEYS = (
+    "engine",
+    "models",
+    "launchers",
+    "server",
+    "architecture",
+    "logs",
+    "settings",
+)
 COMPONENT_NAMES = (
     "nav_item",
     "status_chip",
     "stat",
     "card",
     "panel",
+    "section",
+    "kv_row",
     "section_label",
     "action_chip",
     "meter",
@@ -31,6 +41,7 @@ COMPONENT_NAMES = (
     "dialog",
     "log_line",
     "toolbar",
+    "toast",
 )
 
 
@@ -78,10 +89,10 @@ def test_no_page_imports_another_page() -> None:
                 if other == key:
                     continue
                 forbidden = (
-                    f"from strata_lab.pages.{other}",
+                    f"from hyperlab.pages.{other}",
                     f"from ..{other}",
                     f"from ...{other}",
-                    f"import strata_lab.pages.{other}",
+                    f"import hyperlab.pages.{other}",
                 )
                 for needle in forbidden:
                     assert needle not in text, f"{path} imports page {other}"

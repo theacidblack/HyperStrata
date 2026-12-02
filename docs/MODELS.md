@@ -18,8 +18,8 @@ The tested files are published by **Unsloth** ([huggingface.co/unsloth](https://
 A large model can come as several files named `...-00001-of-00002.gguf`, `...-00002-of-00002.gguf`
 and so on. Download every part into one folder, and start the launcher whose file name ends in
 `-00001-of-...`; the engine finds the rest by name. Keep 25 GB free on that drive. A large file
-needs memory too: the 21 GB and 23 GB files want 32 GB of RAM, and a 16 GB PC asks for
-confirmation before it starts one.
+needs memory too: the 21 GB and 23 GB files want 32 GB of RAM, and the lab asks for confirmation
+before it starts a model on a PC with less RAM than the file.
 
 ## Files
 
@@ -135,8 +135,8 @@ card, so the expert cache decides the speed.
 | Flint UD-Q4_K_XL | no | no, the file is read from disk | measured on the older tree |
 | Inkling-2 UD-Q4_K_M | no | yes | measured on the current build |
 
-"Tight" means the file leaves less than 4 GB of RAM for Windows and other programs. A larger card
-holds more of the model and needs less RAM. The engine's own advice is in
+"Tight" means the file leaves less than 4 GB of RAM for Windows or your desktop and other programs.
+A larger card holds more of the model and needs less RAM. The engine's own advice is in
 [ENGINE.md](ENGINE.md#memory-placement).
 
 A card below 5 GiB is refused at start, before the engine loads: the dense weights, the `q4_0` KV

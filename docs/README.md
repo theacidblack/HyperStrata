@@ -6,14 +6,19 @@ Start with the front page: [../README.md](../README.md).
 
 | file | load it when |
 | --- | --- |
-| [INSTALL.md](INSTALL.md) | you want the click-by-click path on a PC that never built anything |
+| [INSTALL.md](INSTALL.md) | you want the click-by-click path on Windows for a PC that never built anything |
+| [INSTALL-LINUX.md](INSTALL-LINUX.md) | you want the click-by-click path on Linux: driver, CUDA apt repo, packages, first run |
 | [QUICKSTART.md](QUICKSTART.md) | you want the one-page path from a bare PC to a running model |
+| [BUILD-WAYS.md](BUILD-WAYS.md) | you need the three build routes, each with a Windows and a Linux page |
+| [GPU_LANES.md](GPU_LANES.md) | you need the card lanes, the status of each, or the one CUDA toolkit table |
 | [ENGINE.md](ENGINE.md) | you need the engine's options, memory rules or KV format |
 | [REGISTRY.md](REGISTRY.md) | you need the GGUF arch strings, family names or unit files |
 | [MODELS.md](MODELS.md) | you need the model list, the file sizes or the support status |
 | [BENCH.md](BENCH.md) | you need a recorded run or the test rules |
 | [BUILD.md](BUILD.md) | you build the engine by hand |
 | [LAUNCHERS.md](LAUNCHERS.md) | you write a launcher, a tokenizer pack or a server config |
+| [MAINTENANCE.md](MAINTENANCE.md) | you update the engine, move the install, run two copies, or uninstall |
+| [SUPPORT.md](SUPPORT.md) | you need to report a bug, with the right diagnostics |
 
 ## For developers
 

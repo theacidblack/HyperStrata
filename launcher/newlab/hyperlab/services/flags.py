@@ -1,0 +1,587 @@
+"""The engine flag registry and the environment registry.
+
+Ported from ``legacy/lab/flags.ps1``.  One row per option in ``hyper --help``,
+in the engine's own words, shortened to one line.  This is the lab's only list
+of engine flags: the editor's reference pane reads it, and every launcher's
+``args`` map is written from it.
+
+A row's ``kind`` is the engine's own word: ``switch``, ``number``, ``text`` or
+``list``.  ``editor_kind`` maps that to the editor's controls: ``switch``,
+``step`` (a number with a step), ``field`` (a number or text stored in a model
+field) or ``text``.
+
+Pure data plus small readers.  No file or process is touched here; the caps
+lookups go through :mod:`hyperlab.services.discovery` lazily.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import archs
+
+PHASE_SWAP = "--phase-swap"
+PHASE_SWAP_FIELDS: tuple[str, str] = ("phase_prefill", "phase_decode")
+NO_DRAFT = "--no-draft"
+KV_WHOLE = "--kv-whole"
+KV_ROTATE = "--kv-rotate"
+
+SWITCH_TWINS: dict[str, str] = {
+    KV_WHOLE: "kv_whole",
+    KV_ROTATE: "kv_rotate",
+    NO_DRAFT: "draft",
+}
+"""Switch flag -> the boolean row field that mirrors it (``draft`` is inverted)."""
+
+BOOLEAN_FLAGS: frozenset[str] = frozenset(
+    {
+        NO_DRAFT,
+        KV_WHOLE,
+        KV_ROTATE,
+        "--lock-experts",
+        "--no-gpu-experts",
+        "--vram-pool",
+        "--any-node",
+        "--no-graphs",
+        "--batch-mtp",
+        "--dump-layers",
+        "--follow",
+        "--images",
+    }
+)
+
+
+@dataclass(frozen=True)
+class Flag:
+    """One option, or one environment variable when ``env`` is true."""
+
+    name: str
+    kind: str
+    group: str
+    arches: tuple[str, ...] = ()
+    default: str = ""
+    field: str = ""
+    step: float = 0
+    float_: bool = False
+    src: str = ""
+    src_mode: str = ""
+    test: bool = False
+    env: bool = False
+    lab_set: str = ""
+    arch_flags: bool = False
+    help: str = ""
+    minimum: float | None = None
+    maximum: float | None = None
+
+    @property
+    def editor_kind(self) -> str:
+        if self.env or self.test:
+            return "text"
+        if self.kind == "switch":
+            return "switch"
+        if self.kind == "number":
+            return "step" if not self.field else "field"
+        return "text"
+
+
+def _f(name: str, kind: str, group: str, **kwargs: Any) -> Flag:
+    return Flag(name=name, kind=kind, group=group, **kwargs)
+
+
+FLAG_REGISTRY: tuple[Flag, ...] = (
+    _f("--max-context", "number", "CONTEXT", default="8192", field="ctx", step=4096,
+       help="tokens the attention caches hold"),
+    _f("--kv", "text", "CONTEXT", default="q4_0", field="kv",
+       help="the K and V cache format: q4_0, q8_0 or fp16"),
+    _f(KV_WHOLE, "switch", "CONTEXT", default="off",
+       help="give the attention caches the whole context at load"),
+    _f(KV_ROTATE, "switch", "CONTEXT", default="off",
+       help="turn each KV head by an orthonormal Hadamard so q4_0 keeps more of it"),
+
+    _f("--threads", "number", "CPU", default="auto", field="threads", step=1,
+       help="CPU threads for the experts that are not in VRAM"),
+    _f("--cpu-cores", "text", "CPU", default="off", src="settings", src_mode="cores",
+       help="keep the process on whole physical cores: 0-7 or 1,3-5"),
+    _f("--cpu-threads", "text", "CPU", default="off", src="settings", src_mode="threads",
+       help="keep the process on these logical processors: 0-11"),
+
+    _f("--expert-swaps", "number", "EXPERTS", default="64", field="swaps", step=8,
+       help="experts on their way into VRAM while an answer is written"),
+    _f("--ram-experts-mib", "number", "EXPERTS", default="auto", field="ram_experts", step=256,
+       help="RAM held for the experts outside VRAM (-1 = all)"),
+    _f("--lock-experts", "switch", "EXPERTS", default="off",
+       help="lock the experts outside VRAM in RAM so nothing drops them"),
+    _f("--no-gpu-experts", "switch", "EXPERTS", default="off",
+       help="keep every routed expert on the CPU"),
+    _f("--expert-profile", "text", "EXPERTS", default="the pack", src="run",
+       help="expert use counts: read to choose the cache, written on exit"),
+    _f("--vram-reserve-mib", "number", "EXPERTS", default="auto", field="vram_reserve", step=64,
+       help="VRAM left free beside the expert cache; auto follows the card, 128 at least"),
+    _f("--vram-pool", "switch", "EXPERTS", default="off",
+       help="claim the card's VRAM once at load and move it between caches"),
+    _f("--layer-split", "text", "EXPERTS", arch_flags=True, default="first card",
+       help="the model's layers across CUDA devices: auto, 20 or 20,30"),
+    _f("--any-node", "switch", "EXPERTS", default="off",
+       help="let the CPU threads run on any NUMA node"),
+
+    _f("--prompt-batch", "number", "PROMPT", default="1024", field="batch", step=128,
+       help="prompt tokens read at a time; about 1.4 MiB of VRAM each"),
+    _f("--stage-mib", "number", "PROMPT", default="128 / 2048", step=128,
+       help="VRAM the experts outside the cache pass through in a batch"),
+    _f("--stage-ahead", "number", "PROMPT", default="1024", step=128,
+       help="from N tokens, a batch copies those experts before it routes"),
+    _f("--stage-read-mib", "number", "PROMPT", default="2048", step=128,
+       help="a prompt read of several batches grows the staging buffer to N"),
+    _f(PHASE_SWAP, "text", "PROMPT", default="off", field="phase_prefill",
+       help="P,D: free VRAM the expert cache gives up for a prompt read (P) and fills back for the answer (D); the experts leave least used first and come back most used first"),
+    _f("--cpu-share", "number", "PROMPT", default="auto", float_=True, step=0.05,
+       help="share of those experts the CPU computes meanwhile (0 = none)"),
+
+    _f("--window", "number", "DECODE", default="8", field="window", step=1,
+       help="the most tokens that go through the model at once"),
+    _f("--lookup", "number", "DECODE", default="8", step=1,
+       help="guess what followed a repeat of the last N or more tokens"),
+    _f(NO_DRAFT, "switch", "DECODE", default="off",
+       help="do not run the block that guesses ahead"),
+    _f("--draft-model", "text", "DECODE", default="in the model",
+       help="a file of the same model to take that block from"),
+    _f("--draft-vocab", "number", "DECODE", default="131072", step=4096,
+       help="the block guesses among the vocabulary's first N (0 = all)"),
+    _f("--no-graphs", "switch", "DECODE", default="off",
+       help="launch a token's kernels one by one instead of a CUDA graph"),
+    _f("--batch", "number", "DECODE", default="0", step=1,
+       help="N answers written together, each with its own state"),
+    _f("--slots", "number", "DECODE", default="0", step=1,
+       help="the same as --batch: N answers written together"),
+    _f("--batch-mtp", "switch", "DECODE", default="off",
+       help="with --batch and a draft block: each answer checks its guess"),
+    _f("--eos-ids", "list", "DECODE", default="the file's",
+       help="tokens that end a reply"),
+
+    _f("--prompt-cache", "number", "CACHE", default="6", step=1,
+       help="checkpoints kept of a conversation, about 63 MiB each on Qwen3.6"),
+    _f("--prompt-cache-every", "number", "CACHE", default="2048", step=256,
+       help="a checkpoint every N prompt tokens (0 = none)"),
+    _f("--conversation-cache-mib", "number", "CACHE", default="0", step=256,
+       help="RAM for parked conversations, so several can take turns"),
+    _f("--conversation-cache-slots", "number", "CACHE", default="4", step=1,
+       help="parked conversations at most"),
+    _f("--conversation-cache-min-tokens", "number", "CACHE", default="1024", step=256,
+       help="a conversation shorter than this is not parked"),
+    _f("--conversation-cache-min-free-mib", "number", "CACHE", default="2560", step=256,
+       help="park only while this much physical RAM stays free"),
+    _f("--pinned-session", "text", "CACHE", default="none",
+       help="a session file whose conversation stays for the whole run"),
+
+    _f("--tail-skip", "number", "TUNING", default="0", field="tail_skip", step=1,
+       help="leave out experts a window ranks at place N+1 or later"),
+    _f("--skip-weight", "number", "TUNING", default="0", float_=True, step=0.05,
+       help="leave out experts a window weighs under F of their weight"),
+    _f("--cache-bias", "number", "TUNING", arch_flags=True, default="0", float_=True, step=0.05,
+       help="add F to a router score for each expert that is in VRAM"),
+
+    _f("--attn-requant", "text", "INKLING", arch_flags=True, default="the file's",
+       help="requantize the attention matrices: q5_0, q4_0 or iq4_nl"),
+    _f("--loop-bf16", "switch", "INKLING", arch_flags=True, default="off",
+       help="the loop controllers' matrices in BF16, not F32"),
+
+    _f("--temperature", "number", "SAMPLING", default="greedy", field="temp", float_=True, step=0.05,
+       help="sampling temperature for --tokens"),
+    _f("--top-k", "number", "SAMPLING", default="0", field="top_k", step=1,
+       help="top-k cut for --tokens"),
+    _f("--top-p", "number", "SAMPLING", default="1", field="top_p", float_=True, step=0.05,
+       help="nucleus cut for --tokens"),
+    _f("--min-p", "number", "SAMPLING", default="0", field="min_p", float_=True, step=0.01,
+       help="minimum probability for --tokens"),
+
+    _f("--images", "text", "TEST ONLY", default="none", test=True,
+       help="with --tokens: the prompt's pictures"),
+    _f("--image-pad", "number", "TEST ONLY", default="none", test=True, step=1,
+       help="the token whose runs in --tokens are the pictures' places"),
+    _f("--dump-layers", "switch", "TEST ONLY", default="off", test=True,
+       help="print a checksum of every layer's stages to stderr"),
+    _f("--top-probs", "number", "TEST ONLY", default="none", test=True, step=1,
+       help="with --tokens: print the N most likely ids of every step"),
+    _f("--follow", "list", "TEST ONLY", default="none", test=True,
+       help="with --tokens: write these tokens in place of the ones picked"),
+    _f("--check-batch", "number", "TEST ONLY", default="none", test=True, step=1,
+       help="answer K prompts alone and then together, compared"),
+    _f("--seed", "number", "TEST ONLY", default="greedy", test=True, step=1,
+       help="sampling seed for --tokens"),
+)
+
+
+ENV_REGISTRY: tuple[Flag, ...] = (
+    _f("STRATA_ROUTE_TAIL_SKIP", "text", "ENVIRONMENT", default="unset", env=True,
+       help="in place of --tail-skip (0 turns it off)"),
+    _f("STRATA_FREEZE_EXPERTS", "switch", "ENVIRONMENT", default="unset", env=True,
+       help="hold the expert split still, so a repeat answer is bit for bit"),
+    _f("STRATA_BATCH_MTP", "switch", "ENVIRONMENT", default="unset", env=True,
+       help="the same as --batch-mtp"),
+    _f("STRATA_GDN_MMA", "switch", "ENVIRONMENT", default="unset", env=True, lab_set="1",
+       help="Qwen3.6: prefill through chunked GDN MMA; decode unchanged"),
+    _f("STRATA_REQUEST_LINES", "switch", "ENVIRONMENT", default="unset", env=True,
+       help="also print the machine-readable request line a tray or a script parses; the lab reads its own summary without it"),
+    _f("STRATA_HOLD_EXPERTS", "text", "ENVIRONMENT", default="unset", env=True,
+       help="0 turns off holding the experts outside VRAM in RAM after the load"),
+    _f("STRATA_WARM", "text", "ENVIRONMENT", default="unset", env=True,
+       help="the load's page warm: prefetch or twopass (unset reads and touches each window)"),
+)
+
+
+FIELD_FLAG_MAP: dict[str, str] = {
+    "ctx": "--max-context",
+    "threads": "--threads",
+    "batch": "--prompt-batch",
+    "window": "--window",
+    "tail_skip": "--tail-skip",
+    "swaps": "--expert-swaps",
+    "kv": "--kv",
+    "temp": "--temperature",
+    "top_k": "--top-k",
+    "top_p": "--top-p",
+    "min_p": "--min-p",
+    "lookup": "--lookup",
+    "draft_vocab": "--draft-vocab",
+    "draft_model": "--draft-model",
+    "batch_mtp": "--batch-mtp",
+    "draft": "--no-draft",
+    "ram_experts": "--ram-experts-mib",
+    "vram_reserve": "--vram-reserve-mib",
+    "stage_read_mib": "--stage-read-mib",
+    "stage_mib": "--stage-mib",
+    "phase_prefill": PHASE_SWAP,
+    "phase_decode": PHASE_SWAP,
+}
+
+MTP_ONLY: tuple[str, ...] = (NO_DRAFT, "--draft-vocab", "--draft-model", "--batch-mtp")
+
+
+def flag_registry() -> tuple[Flag, ...]:
+    return FLAG_REGISTRY
+
+
+def env_registry() -> tuple[Flag, ...]:
+    return ENV_REGISTRY
+
+
+def all_rows() -> tuple[Flag, ...]:
+    """Every row the pane can draw, flags first, the environment table last."""
+    return FLAG_REGISTRY + ENV_REGISTRY
+
+
+def flag(name: str) -> Flag | None:
+    for row in all_rows():
+        if row.name == name:
+            return row
+    return None
+
+
+def flag_for_field(key: str) -> Flag | None:
+    name = FIELD_FLAG_MAP.get((key or "").strip())
+    return flag(name) if name else None
+
+
+def arch_for_row(row: dict[str, Any] | None) -> str:
+    """The engine arch a flag row is matched against."""
+    if not row:
+        return ""
+    arch = str(row.get("arch") or "")
+    if arch:
+        return arch
+    return archs.arch_flag_name(str(row.get("family") or ""))
+
+
+def test_flag_arch(flag_row: Flag, arch: str) -> bool:
+    """Whether the reference pane shows one flag for this engine arch."""
+    if flag_row.arch_flags:
+        return arch in archs.flag_archs(arch, flag_row.name)
+    if not flag_row.arches:
+        return True
+    return arch in flag_row.arches
+
+
+def flag_values(arch: str, flag_row: Flag) -> tuple[str, ...]:
+    """The values a row accepts when the set is closed.  Only --kv is closed."""
+    if flag_row.name == "--kv":
+        return archs.kv_formats(arch)
+    return ()
+
+
+def extra_flag(extra: str, name: str, kind: str) -> tuple[bool, str]:
+    """Read one canonical ``--name value`` pair out of a row's free text."""
+    tokens = (extra or "").split()
+    for index, token in enumerate(tokens):
+        if token == name:
+            if kind != "switch" and index + 1 < len(tokens):
+                value = tokens[index + 1]
+                if not value.startswith("--"):
+                    return True, value
+            return True, ""
+        if token.startswith(name + "="):
+            return True, token[len(name) + 1:]
+    return False, ""
+
+
+def set_extra_flag(extra: str, name: str, value: str, remove: bool) -> str:
+    """Add, change or remove one flag in free text; a flag appears once."""
+    tokens = (extra or "").split()
+    out: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == name:
+            index += 1
+            if index < len(tokens) and not tokens[index].startswith("--"):
+                index += 1
+            continue
+        if token.startswith(name + "="):
+            index += 1
+            continue
+        out.append(token)
+        index += 1
+    if not remove:
+        out.append(name)
+        if value and value.strip():
+            out.append(value)
+    return " ".join(out)
+
+
+def flag_value(row: dict[str, Any] | None, flag_row: Flag) -> str:
+    """The value the editor shows for one flag, or "-" when unset."""
+    from . import args as args_service
+
+    if flag_row is None:
+        return "-"
+    if flag_row.env:
+        return f"{flag_row.lab_set} (lab)" if flag_row.lab_set else "-"
+    if flag_row.test or flag_row.src:
+        return "-"
+    if row is None:
+        return "-"
+    if args_service.test_model_arg(row, flag_row.name):
+        value = args_service.get_model_arg_value(row, flag_row.name)
+        if flag_row.name == "--kv" and not value:
+            return "q4_0"
+        if flag_row.kind == "switch":
+            if value in ("on", "off"):
+                return value
+            return "-" if not value else "on"
+        return value or "-"
+    if flag_row.field:
+        if flag_row.field == "kv":
+            return str(row.get("kv") or "q4_0")
+        value = row.get(flag_row.field)
+        return "-" if value in (None, "") else str(value)
+    present, text = extra_flag(str(row.get("extra") or ""), flag_row.name, flag_row.kind)
+    if not present:
+        return "-"
+    if flag_row.kind == "switch":
+        return "on"
+    return text or "-"
+
+
+def availability(row: dict[str, Any], flag_row: Flag) -> tuple[bool, str]:
+    """Whether a flag can change for this model, else the reason."""
+    from . import discovery
+
+    caps = discovery.model_caps(row)
+    name = flag_row.name
+    if name == NO_DRAFT and caps.known:
+        state = "on" if caps.mtp else "off"
+        return False, f"set from the model file: MTP is {state} ({caps.mtp_why})"
+    if name == "--draft-vocab" and caps.known and not caps.mtp:
+        return False, f"{caps.mtp_why}; there is no draft vocabulary to set"
+    if name == "--batch-mtp" and caps.known and not caps.mtp:
+        return False, f"{caps.mtp_why}; batch MTP needs the block"
+    if name == "--draft-model":
+        if not caps.draft_file:
+            return False, caps.draft_why
+        if not str(row.get("draft_model") or ""):
+            return False, "no draft file is set; pick one in the editor's draft file row"
+    if name in ("--batch", "--slots"):
+        family = archs.arch_row(caps.arch or str(row.get("family") or ""))
+        if family is not None and not family.batch:
+            return (
+                False,
+                f"the {family.name} engine refuses --batch and --slots: "
+                "it writes one answer at a time",
+            )
+    return True, ""
+
+
+def set_flag_value(row: dict[str, Any], flag_row: Flag, value: str) -> tuple[bool, str]:
+    """Write one flag into the row's args map; never writes env/test/src rows."""
+    from . import args as args_service
+
+    if flag_row is None or row is None:
+        return False, "no flag"
+    if flag_row.test or flag_row.env or flag_row.src:
+        return False, "this row belongs to Settings or to a test"
+    ok, why = availability(row, flag_row)
+    if not ok:
+        return False, why
+    args_service.initialize(row)
+    if flag_row.kind == "switch" and value not in ("on", "off"):
+        value = "on"
+    if not value and flag_row.kind != "switch":
+        args_service.set_model_arg_value(row, flag_row.name, "")
+        return True, ""
+    if flag_row.field == "kv":
+        allowed = flag_values(arch_for_row(row), flag_row)
+        pick = value.lower()
+        if pick not in allowed:
+            return False, "KV must be one of: " + ", ".join(allowed)
+        args_service.set_model_arg_value(row, flag_row.name, pick)
+        return True, ""
+    if flag_row.kind == "number":
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return False, "enter a number"
+        if not flag_row.float_:
+            if number != int(number):
+                return False, "enter a whole number"
+            number = int(number)
+        args_service.set_model_arg_value(row, flag_row.name, f"{number:g}")
+        return True, ""
+    if flag_row.name == NO_DRAFT and value == "on":
+        args_service.set_model_arg_value(row, "--window", "1")
+    args_service.set_model_arg_value(row, flag_row.name, value)
+    return True, ""
+
+
+def step_flag(row: dict[str, Any], flag_row: Flag, delta: int) -> bool:
+    """Step one flag by delta: closed set, switch or number."""
+    from . import args as args_service
+
+    if row is None or flag_row is None or flag_row.env or flag_row.test or flag_row.src:
+        return False
+    ok, _why = availability(row, flag_row)
+    if not ok:
+        return False
+    values = flag_values(arch_for_row(row), flag_row)
+    if values:
+        current = flag_value(row, flag_row)
+        try:
+            at = values.index(current)
+        except ValueError:
+            at = 0
+        nxt = values[(at + delta) % len(values)]
+        return set_flag_value(row, flag_row, nxt)[0]
+    if flag_row.kind == "switch":
+        current = flag_value(row, flag_row)
+        return set_flag_value(row, flag_row, "off" if current == "on" else "on")[0]
+    if flag_row.kind != "number":
+        return False
+    step = flag_row.step or 1
+    current = flag_value(row, flag_row)
+    try:
+        number = float(current) if current != "-" else 0.0
+    except ValueError:
+        number = 0.0
+    if flag_row.float_:
+        result: float | int = round(max(0.0, number + step * delta), 2)
+    else:
+        result = max(0, int(number + int(step) * delta))
+    return set_flag_value(row, flag_row, f"{result:g}")[0]
+
+
+def mtp_summary(row: dict[str, Any] | None) -> str:
+    """One short line about the draft block for the editor."""
+    from . import discovery
+
+    if not row:
+        return ""
+    caps = discovery.model_caps(row)
+    if not caps.known:
+        return "MTP: the model file is offline, so nothing is changed"
+    if not caps.mtp:
+        return "no MTP block in this file; window 1, no draft"
+    win_row = flag("--window")
+    win = flag_value(row, win_row) if win_row else "-"
+    if win in ("", "-"):
+        win = win_row.default if win_row else "-"
+    lookup_row = flag("--lookup")
+    lookup = flag_value(row, lookup_row) if lookup_row else "-"
+    if lookup in ("", "-"):
+        lookup = lookup_row.default if lookup_row else "-"
+    vocab_row = flag("--draft-vocab")
+    vocab = flag_value(row, vocab_row) if vocab_row else "-"
+    if vocab in ("", "-"):
+        vocab = vocab_row.default if vocab_row else "-"
+    ids = "any id"
+    if vocab.isdigit() and int(vocab) > 0:
+        ids = f"the first {vocab} ids"
+    return (
+        f"MTP block ({caps.nextn} nextn): window {win}, lookup {lookup}, "
+        f"guesses {ids}"
+    )
+
+
+def visible_flags(arch: str) -> tuple[Flag, ...]:
+    """Every launcher row this arch shows, in registry order."""
+    out: list[Flag] = []
+    for row in all_rows():
+        if row.env or row.test or row.src:
+            continue
+        if not test_flag_arch(row, arch if arch else ""):
+            continue
+        out.append(row)
+    return tuple(out)
+
+
+def help_line(flag_row: Flag | None) -> str:
+    """One line: kind, default, where it is stored, then the meaning."""
+    if flag_row is None:
+        return ""
+    if flag_row.env:
+        where = "the environment"
+        kind = "env, not a flag"
+    else:
+        kind = flag_row.kind
+        if flag_row.field:
+            where = f"field {flag_row.field}"
+        elif flag_row.src == "settings":
+            where = "Settings"
+        elif flag_row.src == "run":
+            where = "the run config"
+        elif flag_row.test:
+            where = "test only, not written"
+        else:
+            where = "the launcher's flags"
+    return f"{kind}, default {flag_row.default or '-'}, {where}: {flag_row.help}"
+
+
+__all__ = [
+    "BOOLEAN_FLAGS",
+    "ENV_REGISTRY",
+    "FIELD_FLAG_MAP",
+    "FLAG_REGISTRY",
+    "Flag",
+    "KV_ROTATE",
+    "KV_WHOLE",
+    "MTP_ONLY",
+    "NO_DRAFT",
+    "PHASE_SWAP",
+    "PHASE_SWAP_FIELDS",
+    "SWITCH_TWINS",
+    "all_rows",
+    "arch_for_row",
+    "availability",
+    "env_registry",
+    "extra_flag",
+    "flag",
+    "flag_for_field",
+    "flag_registry",
+    "flag_value",
+    "flag_values",
+    "help_line",
+    "mtp_summary",
+    "set_extra_flag",
+    "set_flag_value",
+    "step_flag",
+    "test_flag_arch",
+    "visible_flags",
+]

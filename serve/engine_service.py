@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import Iterator, Protocol
 
 from serve import logit_bias as bias_api
+from serve.lab_entry import lab_entry
 from serve.console import console, request_line, status_line
-from serve.proc import _timeout_env, note_engine, popen
+from serve.proc import _timeout_env, cpu_list_text, note_engine, pin_cpus, popen
 from serve.winjob import child_keys, contain, end_group, kill_group
 
 
@@ -156,7 +157,7 @@ _echoing: set[str] = set()      # the logs echo_requests already follows (restar
 DRAFT_HEAD_FAIL = "the draft head does not fit"
 DRAFT_HEAD_HINT = ("a smaller draft vocabulary needs less VRAM: --draft-vocab cyrillic (English, code and the Cyrillic "
                    "script) or --draft-vocab en (English and code, ~215 MiB less than the default). Add it to the "
-                   "model's extra flags in the lab (hyper_lab.bat) and the model keeps it; or use a smaller context.")
+                   f"model's extra flags in the lab ({lab_entry()}) and the model keeps it; or use a smaller context.")
 def start_failure_hint(log: str | None, offset: int) -> str:
     """#474: what to change when the engine stopped at the start because the MTP draft head did not fit the VRAM
     left: the engine's own `strata mtp:` lines after that failure (0.1.36+: what it needs, what is free, the smaller
@@ -540,7 +541,7 @@ class StrataEngine:
         self.silent_note = None
         self.last_err = None
         try:                            # a ready-made engine's BUILD.json says its version
-            self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
+            self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text(encoding="utf-8")).get("version")
         except (OSError, ValueError):
             self.info["version"] = None
         if lazy:
@@ -567,15 +568,18 @@ class StrataEngine:
             except OSError:
                 pass
         self.max_context = 0                             # before the new process is visible: never its predecessor's
-        pin = {}
-        if cpus and hasattr(os, "sched_setaffinity"):    # replicas: this engine's own physical cores (serve/replicas.py)
-            pin["preexec_fn"] = lambda: os.sched_setaffinity(0, cpus)
-        pin = child_keys(pin.get("preexec_fn"))          # POSIX: its own session, and SIGTERM when the server dies
+        pin = child_keys()                               # POSIX: its own session, and SIGTERM when the server dies
         spawned_at = time.monotonic()
         self.proc = spawn_child(lambda: popen("the PolyStrata engine", [exe, "--serve", *args], cwd=cwd,
                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
                                               text=True, encoding="utf-8", bufsize=1, env=env, **pin))
         contain(self.proc)                               # ends with the server, however it ends (Windows)
+        if cpus:                                         # replicas: this engine's own physical cores (serve/replicas.py).
+            got = pin_cpus(self.proc, cpus)              # Pinned after the start, not in preexec_fn: that runs after
+            if got != sorted(cpus):                      # the fork of a threaded server.  A refusal is reported, not
+                print(f"[hyper] the engine asked for CPU {cpu_list_text(sorted(cpus))} but runs on "
+                      f"{cpu_list_text(got) if got else 'no reported set (the OS refused, or psutil is missing)'}: "
+                      "continuing without the pin", flush=True)
         note_engine(self.proc.pid)                       # the encoder keeps off the cores the model holds
         # the READY read has a timeout (#1317): the lines come from a thread, up to READY, so the rest of the stream
         # stays for _pump (one reader at a time)
@@ -899,6 +903,32 @@ class StrataEngine:
                 return out
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
+
+    def encode_image(self, image: str, out: str, timeout: float = 300.0) -> int:
+        """#vision-in-engine: `ENC <image> <out>` to the engine's own encoder.  Returns the image token count;
+        raises ValueError with the engine's reason, EngineDied when it ended.  The caller holds the service's FIFO
+        and the engine is not writing a batch slot, so this response is the next line on the shared stream."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        try:
+            self.proc.stdin.write(f"ENC {image} {out}\n")
+            self.proc.stdin.flush()
+        except OSError:
+            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                raise EngineDied("the engine did not answer the ENC command") from None
+            if line is None:
+                raise EngineDied("the engine ended while encoding a picture")
+            line = line.strip()
+            if line.startswith("OK "):
+                return int(line.split()[1])
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or "the engine could not encode the picture")
+            # INFO/WARN log lines may interleave; they are not the answer.
 
     @staticmethod
     def sampling_keys(sampling: dict) -> str:

@@ -1,0 +1,327 @@
+"""The launcher list: CAPS header, one row per model, the selected bar.
+
+The list keeps its own window.  The page owns the keys; this panel only paints
+the rows it was given, so a resize or a new set of states never moves the
+cursor by itself.  The name column takes the slack so a model name is never
+cut at 120 columns.
+"""
+
+from __future__ import annotations
+
+from textual.app import ComposeResult
+from textual.containers import Vertical
+from textual.message import Message
+from textual.widgets import Static
+from rich.text import Text
+
+from hyperlab.components import EmptyState
+from hyperlab.tokens import palette
+
+from ...rows import LauncherRow
+
+NO_ROWS = (
+    "no launcher yet\n"
+    "press n to make one from a model on the Models page\n"
+    "or press o to refresh, then R on a row to restore a shipped default"
+)
+
+STATE_WIDTH = 9
+PICS_WIDTH = 4
+MARKER_WIDTH = 4
+# The body rows above the first launcher: the CAPS line and the column head.
+LEAD_ROWS = 2
+STATE_WORDS = {
+    "ready": "ready",
+    "stopped": "ready",
+    "failed": "ready",
+    "missing file": "no file",
+    "not ready": "not ready",
+    "loading": "running",
+    "prefill": "running",
+    "answering": "running",
+}
+
+
+def _display_state(row: LauncherRow) -> str:
+    if row.running:
+        return "running"
+    return STATE_WORDS.get(row.state, "not ready")
+
+
+def _display_title(row: LauncherRow) -> str:
+    """The model's own name; pictures are named in their own column."""
+    return row.title
+
+
+def _vision_word(row: LauncherRow) -> str:
+    """Pictures on, off, or -- when no projector is paired at all."""
+    model = row.model or {}
+    mmproj = str(model.get("mmproj") or "")
+    if not mmproj:
+        return "--"
+    on = model.get("vision")
+    if isinstance(on, str):
+        on = on.strip().lower() in ("on", "true", "1", "yes")
+    return "on" if on else "off"
+
+
+def _fit_end(text: str, width: int) -> str:
+    text = str(text)
+    if len(text) <= width:
+        return text
+    return text[: max(0, width - 1)] + "\u2026"
+
+
+class LauncherListPanel(Vertical):
+    """One list.  A click selects a row; a double click is Enter."""
+
+    class RowPicked(Message):
+        """A row was clicked. ``activated`` is true for a double click."""
+
+        def __init__(self, index: int, activated: bool = False) -> None:
+            super().__init__()
+            self.index = int(index)
+            self.activated = bool(activated)
+
+    DEFAULT_CSS = """
+    LauncherListPanel {
+        height: 1fr;
+        min-height: 0;
+        width: 1fr;
+    }
+    LauncherListPanel #launcher-table {
+        height: auto;
+        width: 1fr;
+    }
+    LauncherListPanel #launcher-empty {
+        height: 1fr;
+        min-height: 3;
+    }
+    LauncherListPanel EmptyState {
+        width: 1fr;
+        height: auto;
+        min-height: 3;
+    }
+    """
+
+    def __init__(self) -> None:
+        super().__init__(classes="launcher-list")
+        self.rows: list[LauncherRow] = []
+        self.selected = 0
+        self.note = ""
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="empty-wrap", id="launcher-empty"):
+            yield EmptyState(NO_ROWS, id="launcher-empty-state")
+        yield Static("", id="launcher-table")
+
+    # --- data ----------------------------------------------------------
+    def set_rows(
+        self, rows: list[LauncherRow], selected: int = 0, note: str = ""
+    ) -> None:
+        self.rows = list(rows)
+        self.selected = max(0, min(int(selected), max(0, len(self.rows) - 1)))
+        self.note = str(note or "")
+        self.refresh_view()
+
+    def current(self) -> LauncherRow | None:
+        if not self.rows or not 0 <= self.selected < len(self.rows):
+            return None
+        return self.rows[self.selected]
+
+    # --- geometry ------------------------------------------------------
+    def geometry(self) -> tuple[int, int]:
+        """Content width and the body rows the panel can paint."""
+        width = self.size.width or 40
+        height = self.size.height or 9
+        return max(20, width), max(1, height - 1)
+
+    @property
+    def page_size(self) -> int:
+        _width, body = self.geometry()
+        footer = self._footer_rows(body) if self._needs_reason() else 0
+        return max(1, body - 3 - footer)
+
+    def _footer_rows(self, body: int) -> int:
+        return 2 if body >= 13 else 1
+
+    def _needs_reason(self) -> bool:
+        """The footer only speaks when the selected row cannot run as it is."""
+        row = self.current()
+        if row is None:
+            return False
+        return _display_state(row) != "ready"
+
+    # --- painting ------------------------------------------------------
+    def _longest_title(self) -> int:
+        return max((len(_display_title(row)) for row in self.rows), default=0)
+
+    def _title_width(self, width: int) -> int:
+        room = max(8, width - MARKER_WIDTH - 2 - PICS_WIDTH - 2 - STATE_WIDTH)
+        try:
+            screen_half = max(8, self.app.size.width // 2)
+        except Exception:  # noqa: BLE001 - a detached panel has no screen
+            screen_half = room
+        wanted = max(8, min(self._longest_title(), screen_half))
+        return min(room, wanted)
+
+    def _section_line(self, width: int) -> str:
+        note = f"  {self.note}" if self.note else ""
+        line = "  MODELS" + note
+        return line[:width]
+
+    def _header(self, width: int) -> str:
+        title_width = self._title_width(width)
+        return (
+            "    "
+            + "MODEL".ljust(title_width)
+            + "  "
+            + "PICS".ljust(PICS_WIDTH)
+            + "  "
+            + "STATE".ljust(STATE_WIDTH)
+        )
+
+    def _row_text(self, row: LauncherRow, width: int, selected: bool = False) -> str:
+        title_width = self._title_width(width)
+        title = _fit_end(_display_title(row), title_width)
+        pics = _vision_word(row).ljust(PICS_WIDTH)
+        state = _fit_end(_display_state(row), STATE_WIDTH)
+        if selected:
+            marker = "  > "
+        elif row.running:
+            # Legacy: a running row keeps its star when the cursor is elsewhere.
+            marker = "  * "
+        else:
+            marker = "    "
+        return (
+            marker
+            + title.ljust(title_width)
+            + "  "
+            + pics
+            + "  "
+            + state.ljust(STATE_WIDTH)
+        )
+
+    # --- the mouse -----------------------------------------------------
+    def index_at(self, local_y: int) -> int | None:
+        """The launcher row at one panel-local line, or None above the list."""
+        if not self.rows:
+            return None
+        _width, body = self.geometry()
+        footer = self._footer_rows(body) if self._needs_reason() else 0
+        room = max(1, body - 3 - footer)
+        start = self.window_start(room)
+        offset = int(local_y) - LEAD_ROWS
+        if offset < 0 or offset >= room:
+            return None
+        index = start + offset
+        if 0 <= index < len(self.rows):
+            return index
+        return None
+
+    def on_click(self, event) -> None:  # noqa: ANN001 - Textual mouse event
+        index = self.index_at(int(event.y))
+        if index is None:
+            return
+        chain = int(getattr(event, "chain", 1) or 1)
+        self.post_message(self.RowPicked(index, chain >= 2))
+        event.stop()
+
+    def build_lines(self, width: int | None = None, body: int | None = None) -> list[str]:
+        if width is None or body is None:
+            measured_width, measured_body = self.geometry()
+            width = width or measured_width
+            body = body or measured_body
+        width = max(20, width)
+        body = max(1, body)
+
+        if not self.rows:
+            return ["No models yet."][:body]
+
+        footer = self._footer_rows(body) if self._needs_reason() else 0
+        room = max(1, body - 3 - footer)
+        start = self.window_start(room)
+        shown = self.rows[start : start + room]
+
+        lines = [self._section_line(width), self._header(width)]
+        for offset, row in enumerate(shown):
+            index = start + offset
+            lines.append(self._row_text(row, width, index == self.selected))
+        reason_lines = self.reason_lines(self.current(), width, footer) if footer else []
+        while len(lines) < body - len(reason_lines):
+            lines.append("")
+        lines.extend(reason_lines[:body])
+        return lines[:body]
+
+    def window_start(self, room: int) -> int:
+        if not self.rows:
+            return 0
+        count = len(self.rows)
+        start = max(0, min(self.selected, count - 1))
+        if start >= room:
+            start = start - room + 1
+        start = max(0, min(start, max(0, count - room)))
+        return start
+
+    def reason_lines(self, row: LauncherRow | None, width: int, count: int) -> list[str]:
+        if row is None:
+            return ["reason  no launcher is selected"]
+        text = f"reason  {_display_state(row)}: {row.reason}"
+        lines = [_fit_end(text, width)]
+        while len(lines) < count:
+            lines.append("")
+        return lines
+
+    def build_rich(self, width: int | None = None, body: int | None = None) -> list[Text]:
+        """The same rows, with the selected one as a full-width accent bar."""
+        if width is None or body is None:
+            measured_width, measured_body = self.geometry()
+            width = width or measured_width
+            body = body or measured_body
+        width = max(20, width)
+        body = max(1, body)
+        lines = self.build_lines(width, body)
+        rich: list[Text] = []
+        footer = self._footer_rows(body) if self._needs_reason() else 0
+        room = max(1, body - 3 - footer)
+        selected_line = 2 + (self.selected - self.window_start(room))
+        theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
+        accented = (
+            f"bold {palette.colour(theme, 'accent')} "
+            f"on {palette.colour(theme, 'sel-bg')}"
+        )
+        for index, line in enumerate(lines):
+            text = Text(line.ljust(width) if index < body else line)
+            if self.rows and index == selected_line and 2 <= index < len(lines):
+                text = Text(line.ljust(width), style=accented)
+            rich.append(text)
+        return rich
+
+    def refresh_view(self) -> None:
+        if not self.is_mounted:
+            return
+        try:
+            table = self.query_one("#launcher-table", Static)
+            empty = self.query_one("#launcher-empty", Vertical)
+        except Exception:  # noqa: BLE001 - not composed yet
+            return
+        has_rows = bool(self.rows)
+        if empty.display != (not has_rows):
+            empty.display = not has_rows
+        if table.display != has_rows:
+            table.display = has_rows
+        if has_rows:
+            width, body = self.geometry()
+            table.update(Text("\n").join(self.build_rich(width, body)))
+            return
+        try:
+            state = self.query_one("#launcher-empty-state", EmptyState)
+            state.set_text(self.note or NO_ROWS)
+        except Exception:  # noqa: BLE001 - not composed yet
+            pass
+
+    def on_resize(self, event) -> None:  # noqa: ANN001 - Textual event
+        self.refresh_view()
+
+
+__all__ = ["LauncherListPanel"]

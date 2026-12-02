@@ -5,11 +5,16 @@
 // include/strata/kernels/cpu/expert.hpp.  Read that header first; it says why each piece is shaped this way.
 #include "strata/kernels/cpu/expert.hpp"
 
+// This file is x86-64 AVX2 / AVX-512 only.  Every other host gets the same symbols below as a
+// refusal that says why, so compiling this file on an ARM build links instead of failing on a
+// missing intrinsic header.
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #if defined(_MSC_VER)
 #include <intrin.h>
 #else
 #include <cpuid.h>
+#endif
 #endif
 
 #include <cmath>
@@ -17,6 +22,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#if defined(__x86_64__) || defined(_M_X64)
 
 namespace strata::kernels::cpu {
 namespace {
@@ -631,3 +638,37 @@ void s2_expert_scalar(const uint8_t* blob, const float* x_in, float* out, bool q
 }
 
 }  // namespace strata::kernels::cpu
+
+#else   // !x86-64
+
+// No kernel exists on this architecture.  The symbols stay defined so shared code links; the
+// first call reports the reason instead of failing on an undefined reference at link time.
+namespace strata::kernels::cpu {
+namespace {
+[[noreturn]] void no_cpu_expert_kernels() {
+    std::fprintf(stderr, "strata: no CPU expert kernels on this architecture\n");
+    std::abort();
+}
+}  // namespace
+
+void act_quant_q8_1(const float*, int, ActQ&) { no_cpu_expert_kernels(); }
+void s2_expert_vnni(const uint8_t*, const float*, float*, ExpertScratch&) { no_cpu_expert_kernels(); }
+void s2_expert_vnni_q(const uint8_t*, const ActQ&, float*, ExpertScratch&) { no_cpu_expert_kernels(); }
+void s2_expert_gu_rows(const uint8_t*, const ActQ&, float*, int, int) { no_cpu_expert_kernels(); }
+void s2_expert_down_rows(const uint8_t*, const ActQ&, float*, int, int) { no_cpu_expert_kernels(); }
+void s2_expert_gu_rows_multi(const uint8_t*, const ActQ* const*, int, float* const*, int, int) {
+    no_cpu_expert_kernels();
+}
+void s2_expert_down_rows_multi(const uint8_t*, const ActQ* const*, int, float* const*, int, int) {
+    no_cpu_expert_kernels();
+}
+void q2_0_gguf_rows_multi(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {
+    no_cpu_expert_kernels();
+}
+void s2_expert_vnni_multi(const uint8_t*, const ActQ* const*, int, float* const*, ExpertScratchMulti&) {
+    no_cpu_expert_kernels();
+}
+void s2_expert_scalar(const uint8_t*, const float*, float*, bool) { no_cpu_expert_kernels(); }
+}  // namespace strata::kernels::cpu
+
+#endif   // defined(__x86_64__) || defined(_M_X64)

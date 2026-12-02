@@ -1,4 +1,4 @@
-# Strata Engine - top-level build (P1.S1).
+﻿# Strata Engine - top-level build (P1.S1).
 #
 # Targets (phase-1 P1.S1): `strata_artifact` (no CUDA dependency), `tests`.  `strata_plan` and the C++
 # `strata-pack` are added when their sources exist - a target with no sources would make the build graph
@@ -11,10 +11,11 @@ cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.2.0 LANGUAGES CXX)
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
-# be read back to the exact source line
-if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
-  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
-  add_link_options(/DEBUG /OPT:REF /OPT:ICF)
+# be read back to the exact source line.  `$<CONFIG:Release>`, not CMAKE_BUILD_TYPE: that variable is empty under the
+# Visual Studio multi-config generator, which is the documented Windows path, so the old test never applied there.
+if(MSVC)
+  add_compile_options($<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Zi>)
+  add_link_options($<$<CONFIG:Release>:/DEBUG> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
 endif()
 
 # Every build is native to the PC that runs it: the CPU code takes this machine's instruction set and the engine
@@ -41,6 +42,18 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+
+# ---- the CPU expert kernels' host requirement -------------------------------
+# src/kernels/cpu/ is x86 only: its kernel files include <immintrin.h> and implement AVX / AVX-512 code, and there is
+# no NEON path.  A non-x86 host is refused HERE, before the pinned llama.cpp download and before any target exists, so
+# an aarch64 configure stops with this sentence instead of linking an engine with no CPU expert path (the old empty
+# placeholder unit let the build look complete).
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|i[3-6]86)$")
+  message(FATAL_ERROR
+    "aarch64 needs NEON CPU kernels; none exist yet.  Every file in src/kernels/cpu/ is x86 AVX / AVX-512 intrinsics, "
+    "so a build on '${CMAKE_SYSTEM_PROCESSOR}' would link an engine with no CPU expert path.  Build on x86-64 "
+    "(AMD64 / x86_64), or add the NEON kernels before porting this tree.")
 endif()
 
 option(STRATA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
@@ -73,6 +86,10 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt AND EXISTS ${CMAKE_CU
 endif()
 option(STRATA_BUILD_TESTS "Build the test suite" ${_strata_tests_default})
 option(STRATA_BUILD_CONVERSATION_TESTS "Build standalone conversation cache tests" OFF)
+# Link llama.cpp's mtmd/clip encoder into hyper.exe, so --mmproj is served in-process (one binary, no
+# hyper-vision.exe at run time).  The encoder is always CPU-only.  Needs the same llama.cpp source the
+# ggml build uses; with STRATA_ENABLE_VISION=ON that source is added whole (llama + mtmd + ggml).
+option(STRATA_ENABLE_VISION "Link the image encoder (mtmd/clip) into hyper for --mmproj (always on)" ON)
 option(STRATA_WERROR "Treat compiler warnings as errors" OFF)
 # #2027: defined here, before the GPU section reads it to register the native-expert tests (it was defined at the
 # native-experts section far below, so a first configure registered four tests fewer than the second)
@@ -91,6 +108,12 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
   target_include_directories(conversation_file_test PRIVATE include)
   add_test(NAME conversation_file_test COMMAND conversation_file_test)
+  # fixes-engine-runtime item 3: a session is republished while another handle still reads it; the publish must
+  # succeed and the reader must keep the bytes it opened.  Windows needs FILE_SHARE_DELETE on the reader and
+  # ReplaceFileW (not MoveFileExW) in the publish; POSIX rename already replaces an open name.
+  add_executable(conversation_share_test src/core/conversation_share_test.cpp src/core/conversation_file.cpp)
+  target_include_directories(conversation_share_test PRIVATE include)
+  add_test(NAME conversation_share_test COMMAND conversation_share_test)
 endif()
 
 if(NOT STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
@@ -111,8 +134,9 @@ set(_strata_cuda_sass_text "")
 set(_strata_cuda_ptx_text "")
 
 if(STRATA_ENABLE_CUDA)
-  # #585: CMake links CUDA code with the STATIC runtime by default, and the targets below also link CUDA::cudart (the
-  # DLL's import library).  MSVC with a CUDA 12.x toolkit - the experimental Pascal/Volta build - then fails with
+  # #585: CMake links CUDA code with the STATIC runtime by default, and the host-side targets below also name a runtime
+  # of their own (the selection after the arch rules; on MSVC it is CUDA::cudart, the DLL's import library).  MSVC with
+  # a CUDA 12.x toolkit - the experimental Pascal/Volta build - then fails with
   # LNK1169 (every cudart symbol defined twice); GNU ld lets it pass.  That build links the shared runtime alone.  The
   # ready-made engine (CUDA 13, no STRATA_EXPERIMENTAL_SM60) is unchanged; -DCMAKE_CUDA_RUNTIME_LIBRARY overrides.
   if(MSVC AND STRATA_EXPERIMENTAL_SM60 AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
@@ -121,10 +145,21 @@ if(STRATA_ENABLE_CUDA)
   # B1: some CMake versions seed CMAKE_CUDA_ARCHITECTURES in the cache when the language is enabled, which
   # makes "did the caller pass a value?" unanswerable afterwards.  Record the answer before that seed exists.
   set(_strata_cuda_archs_arg "${CMAKE_CUDA_ARCHITECTURES}")
-  enable_language(CUDA)
-  # `enable_language(CUDA)` gives the .cu compile rules but NOT the imported targets, so `CUDA::cudart` has to
-  # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
+  # The architecture rules below run BEFORE enable_language(CUDA).  CUDA's compiler test compiles for every arch in
+  # the list, so a 60/61/70 lane on CUDA 13 dies inside nvcc with "Unsupported gpu architecture" before this file can
+  # say what is wrong.  FindCUDAToolkit needs no language and reports the toolkit version those rules test; an explicit
+  # CMAKE_CUDA_COMPILER names its own toolkit, so the version tested is the one nvcc will be.  It also brings in the
+  # imported targets (`CUDA::cudart`, `CUDA::cudart_static`), which `enable_language(CUDA)` does not: the host-side
+  # tests call cudaMalloc themselves.
+  if(CMAKE_CUDA_COMPILER AND NOT CUDAToolkit_ROOT)
+    get_filename_component(_strata_nvcc_dir "${CMAKE_CUDA_COMPILER}" DIRECTORY)
+    get_filename_component(_strata_nvcc_root "${_strata_nvcc_dir}" DIRECTORY)
+    if(EXISTS "${_strata_nvcc_root}/include/cuda_runtime.h")
+      set(CUDAToolkit_ROOT "${_strata_nvcc_root}")
+    endif()
+  endif()
   find_package(CUDAToolkit REQUIRED)
+  set(_strata_cuda_toolkit_version "${CUDAToolkit_VERSION}")
   option(STRATA_EXPERIMENTAL_SM60 "community build for GPUs below compute capability 7.5: Pascal sm_60, Volta sm_70 (#236)" OFF)
   if(NOT _strata_cuda_archs_arg STREQUAL "")
     # The caller's value wins as it stands: `86`, `86-real` (the lab's form), a list `75;86`, or `native`
@@ -134,8 +169,11 @@ if(STRATA_ENABLE_CUDA)
     # Nothing passed: keep the documented default (RTX 50) rather than the toolkit's own default, so a fresh
     # configure on Windows or Linux always lands on a value this tree accepts.
     set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures" FORCE)
-    message(STATUS "Strata: no CMAKE_CUDA_ARCHITECTURES given; using 120 (RTX 50). Pass "
-                   "-DCMAKE_CUDA_ARCHITECTURES=<value>, or `native` for the card in this PC, for another card.")
+    message(WARNING
+      "Strata: no CMAKE_CUDA_ARCHITECTURES given; using 120 (RTX 50, compute capability 12.0).  The engine carries code "
+      "for that card alone, so every GPU below compute capability 12.0 refuses to run it at start (RTX 20/30/40 cards "
+      "included).  Pass -DCMAKE_CUDA_ARCHITECTURES=<value> for the card in this PC, such as 75 (RTX 20), 86 (RTX 30), "
+      "89 (RTX 40), or `native` for the card in this machine.")
   endif()
   foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
     string(REGEX REPLACE "-.*$" "" _base "${_a}")     # 120-real / 120-virtual are still 120
@@ -150,7 +188,8 @@ if(STRATA_ENABLE_CUDA)
     # their arch - `__dp4a` (6.1+) and `__nanosleep` (7.0+) - in include/strata/kernels/dp4a.hpp, which is
     # bit-exact for the first and merely a shorter pause for the second (sm_70 has both).  Community-tested,
     # not in the ready-made engine; RTX 20/30/40/50 cards must use the release engine instead.  It needs a CUDA
-    # 12.x toolkit: CUDA 13 dropped sm_60 and sm_70 (nvcc fails CMake's compiler test with "compute_70").
+    # 12.x toolkit: CUDA 13 dropped sm_60 and sm_70, and its nvcc would fail the compiler test with "compute_70" -
+    # which is why the toolkit version below is checked here, before enable_language(CUDA).
     if(_base LESS 75 AND NOT STRATA_EXPERIMENTAL_SM60)
       message(FATAL_ERROR
         "Strata needs an NVIDIA GPU of compute capability 7.5 or newer (RTX 20 / 30 / 40 / 50 series), but "
@@ -161,20 +200,36 @@ if(STRATA_ENABLE_CUDA)
       message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES '${CMAKE_CUDA_ARCHITECTURES}': even the experimental build "
                           "needs compute capability 6.0 (sm_60) or newer")
     endif()
-    # #220 / #224: RTX 50 engines built with CUDA 12.8 crashed in the prompt path on Linux (13.0 and newer did not)
-    if(_base GREATER_EQUAL 120 AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)
-      if(STRATA_ALLOW_OLD_CUDA_RTX50)
-        message(WARNING "Building for sm_${_base} (RTX 50) with CUDA ${CMAKE_CUDA_COMPILER_VERSION}: engines built with "
+    # CUDA 13 also dropped sm_60/61/70, so an experimental Pascal/Volta build needs a 12.x toolkit: say that here,
+    # rather than let nvcc refuse the arch during the compiler test below.
+    if(_base LESS 75 AND _strata_cuda_toolkit_version VERSION_GREATER_EQUAL 13.0)
+      message(FATAL_ERROR
+        "sm_${_base} (Pascal / Volta) needs a CUDA 12.x toolkit: CUDA 13 removed sm_60, sm_61 and sm_70 and cannot "
+        "build them.  This toolkit is ${_strata_cuda_toolkit_version}.  Install CUDA 12.x (12.4 is proven) and "
+        "configure with -DCMAKE_CUDA_COMPILER=<that toolkit>/bin/nvcc -DSTRATA_EXPERIMENTAL_SM60=ON.")
+    endif()
+    # Every lane of compute capability 10.0 and above (100, 103, 110, 120, 121) exists only in CUDA 13.0 and newer, so
+    # a CUDA 12 toolkit is refused at configure time for all of them, not just for RTX 50 (sm_120).  #220 / #224: RTX 50
+    # engines built with CUDA 12.8 crashed in the prompt path on Linux (13.0 and newer did not).
+    if(_base GREATER_EQUAL 100 AND _strata_cuda_toolkit_version VERSION_LESS 13.0)
+      if(_base EQUAL 120 AND STRATA_ALLOW_OLD_CUDA_RTX50)
+        message(WARNING "Building for sm_${_base} (RTX 50) with CUDA ${_strata_cuda_toolkit_version}: engines built with "
                         "CUDA 12.8 crashed on long prompts on these cards (issues #220, #224). STRATA_ALLOW_OLD_CUDA_RTX50 "
                         "is ON, so the build goes on.")
-      else()
+      elseif(_base EQUAL 120)
         message(FATAL_ERROR
-          "sm_${_base} (RTX 50) needs CUDA 13.0 or newer; this toolkit is ${CMAKE_CUDA_COMPILER_VERSION}. CUDA 12.8 built "
+          "sm_${_base} (RTX 50) needs CUDA 13.0 or newer; this toolkit is ${_strata_cuda_toolkit_version}. CUDA 12.8 built "
           "engines that crashed on long prompts on these cards (issues #220, #224). Install CUDA 13.x, or configure with "
           "-DSTRATA_ALLOW_OLD_CUDA_RTX50=ON if you accept that risk.")
+      else()
+        message(FATAL_ERROR
+          "sm_${_base} needs CUDA 13.0 or newer; this toolkit is ${_strata_cuda_toolkit_version}.  Compute capability 10.0 "
+          "and above (100, 103, 110, 120, 121) has no code in a CUDA 12 toolkit.  Install CUDA 13.x, or configure with "
+          "the value of the card in this PC.")
       endif()
     endif()
   endforeach()
+  enable_language(CUDA)
   if(STRATA_EXPERIMENTAL_SM60)
     # every target sees it: the Pascal / Volta code paths (the Volta prompt attention, PR #600) are compiled into this
     # build only, so the ready-made engine (sm_75+) keeps exactly the code it had
@@ -214,7 +269,17 @@ if(STRATA_ENABLE_CUDA)
   set(_strata_cuda_sass_text "${_strata_cuda_sass_init}")
   set(_strata_cuda_ptx_text "${_strata_cuda_ptx_init}")
   message(STATUS "Strata: CUDA enabled, arch ${CMAKE_CUDA_ARCHITECTURES}")
-  set(_strata_gpu_runtime_target CUDA::cudart)
+  # One cudart for the whole build.  CUDA's language rules default to the STATIC runtime, so the host-side targets that
+  # name a runtime explicitly take CUDA::cudart_static as well where the toolkit ships it: on Linux, CUDA::cudart was
+  # the shared library, and an engine that also contained the static runtime still needed the toolkit's lib64 on
+  # LD_LIBRARY_PATH (or a copy of libcudart.so* beside it).  MSVC keeps the shared import: cudart_static.lib is built
+  # with /MT and cannot be mixed into this /MD engine without a default-library conflict, and the ready-made Windows
+  # engine links as it always has (#585 keeps the CUDA 12 experimental build on the shared runtime alone).
+  if(NOT MSVC AND TARGET CUDA::cudart_static)
+    set(_strata_gpu_runtime_target CUDA::cudart_static)
+  else()
+    set(_strata_gpu_runtime_target CUDA::cudart)
+  endif()
   set(_strata_gpu_blas_target CUDA::cublas)
   set(_strata_gpu_include_directories ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 endif()
@@ -251,6 +316,10 @@ target_compile_options(strata_warnings INTERFACE
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Wall>
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Wextra>
   $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/W4>
+  # the twin of -Xcompiler=/W4: nvcc's host pass on GCC / Clang gets the same warning set as the C++ files, so a
+  # Linux-only warning in a .cu file cannot pass silently.  Not -Werror unless STRATA_WERROR is on, as for C++.
+  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Xcompiler=-Wall>
+  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Xcompiler=-Wextra>
   $<$<COMPILE_LANGUAGE:HIP>:-Wall>
   $<$<COMPILE_LANGUAGE:HIP>:-Wextra>)
 if(STRATA_WERROR)
@@ -321,6 +390,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)
   add_test(NAME batch_read_test COMMAND batch_read_test)
+  # the per-arch picture table: which arches accept --mmproj, and that no projector changes nothing
+  add_executable(vision_registry_test tests/arch/vision_registry_test.cpp)
+  target_include_directories(vision_registry_test PRIVATE src tests)
+  add_test(NAME vision_registry_test COMMAND vision_registry_test)
   # the model's geometry from its metadata, and the check against the kernels' compiled shape (synthetic)
   add_executable(gguf_geometry_test tests/core/gguf_geometry_test.cpp)
   target_link_libraries(gguf_geometry_test PRIVATE strata_artifact)
@@ -340,6 +413,44 @@ if(STRATA_BUILD_TESTS)
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)
   add_test(NAME host_limits_test COMMAND host_limits_test)
+
+  # a model path that is UTF-8 and past MAX_PATH opens through the reader's own helper (Windows CreateFileW
+  # with the extended-length prefix; plain open() elsewhere): a temp tree, no model, no GPU
+  add_executable(utf8_model_path_test src/core/utf8_model_path_test.cpp)
+  target_include_directories(utf8_model_path_test PRIVATE include)
+  add_test(NAME utf8_model_path_test COMMAND utf8_model_path_test)
+
+  # fixes-engine-runtime item 2: a region larger than RLIMIT_MEMLOCK keeps and reports the bytes it
+  # did lock.  Linux only; elsewhere the program prints the reason and exits 0.  No GPU.
+  add_executable(platform_memory_partial_test src/platform/memory_partial_test.cpp src/platform/memory.cpp)
+  target_include_directories(platform_memory_partial_test PRIVATE include)
+  add_test(NAME platform_memory_partial_test COMMAND platform_memory_partial_test)
+
+  # fixes-engine-runtime item 4: a path with non-ASCII UTF-8 bytes opens, writes and reads back
+  # through fopen_utf8.  Windows and Linux, no GPU.
+  add_executable(utf8_path_test src/platform/utf8_path_test.cpp)
+  target_include_directories(utf8_path_test PRIVATE include)
+  add_test(NAME utf8_path_test COMMAND utf8_path_test)
+
+  # fixes-engine-runtime item 3: a session is republished while another handle reads it (Windows
+  # needs FILE_SHARE_DELETE and ReplaceFileW in the publish).  Host-only, no GPU.  Registered next
+  # to the other conversation tests (STRATA_BUILD_CONVERSATION_TESTS) as conversation_share_test.
+endif()
+
+# fixes-build items 1-2: an unsupported CUDA architecture is refused by the configure itself, with
+# its own sentence.  The script skips with a printed reason when no CUDA toolkit is present.
+# (fixes-engine-runtime item 3's test, conversation_share_test, is registered above with the other
+# conversation tests.)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/run/configure_arch_gate.py")
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME configure_arch_gate
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/run/configure_arch_gate.py
+              --cmake ${CMAKE_COMMAND} --source ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(configure_arch_gate PROPERTIES TIMEOUT 300 LABELS suite)
+  else()
+    message(STATUS "Strata tests: no Python3 interpreter found; configure_arch_gate is not registered")
+  endif()
 endif()
 
 # ---- strata_plan ----------------------------------------------------------
@@ -359,6 +470,7 @@ set(STRATA_GGML_DIR "" CACHE PATH "llama.cpp checkout to take ggml from (empty: 
 if(STRATA_NATIVE_EXPERTS OR STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_GGML_DIR)
     set(_strata_gg ${STRATA_GGML_DIR}/ggml)
+    set(_strata_llama_root ${STRATA_GGML_DIR})
   else()
     include(FetchContent)
     # Source tarball at the pinned commit, not a git clone: 36 MB instead of
@@ -374,9 +486,10 @@ if(STRATA_NATIVE_EXPERTS OR STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       FetchContent_Populate(strata_llamacpp)
     endif()
     set(_strata_gg ${strata_llamacpp_SOURCE_DIR}/ggml)
+    set(_strata_llama_root ${strata_llamacpp_SOURCE_DIR})
 
     # MSVC has no /arch:SSE4.2 switch, and the pinned ggml asks for it whenever
-    # GGML_SSE42 is on — every floor turns it on, including avx/avx2/avx512.
+    # GGML_SSE42 is on â€” every floor turns it on, including avx/avx2/avx512.
     # x64 has SSE2 as its baseline and MSVC emits SSE4.2 intrinsics without an
     # /arch switch, so the flag goes and the GGML_SSE42 define stays.  The patch
     # is idempotent: it only replaces text that is still there.
@@ -485,21 +598,21 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if((STRATA_BUILD_TESTS OR STRATA_PARITY_PROMPT_ATTN) AND STRATA_ENABLE_CUDA)
     add_executable(qsa_prompt_attn_parity src/kernels/qsa_prompt_attn_parity.cpp)
     target_include_directories(qsa_prompt_attn_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_kernels CUDA::cudart)
+    target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   endif()
   # #512: the top-k's active-block bound (Turing's dispatch, forced on any card by STRATA_TOPK_ACTIVE_ANY) against
   # the capacity rule, selected ids bitwise
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
     add_executable(qsa_topk_active_parity src/kernels/qsa_topk_active_parity.cpp)
     target_include_directories(qsa_topk_active_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(qsa_topk_active_parity PRIVATE strata_kernels CUDA::cudart)
+    target_link_libraries(qsa_topk_active_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME qsa_topk_active_parity COMMAND qsa_topk_active_parity)
     set_tests_properties(qsa_topk_active_parity PROPERTIES SKIP_RETURN_CODE 77)
     # STRATA_QSA_SLOTS: a batch window's scores, top-k and attention as one launch over rows of different slots
     # against one call per row, bitwise (synthetic, no model)
     add_executable(qsa_slots_parity src/kernels/qsa_slots_parity.cpp)
     target_include_directories(qsa_slots_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(qsa_slots_parity PRIVATE strata_kernels CUDA::cudart)
+    target_link_libraries(qsa_slots_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME qsa_slots_parity COMMAND qsa_slots_parity)
     add_test(NAME qsa_slots_parity_lanecell COMMAND qsa_slots_parity)
     set_tests_properties(qsa_slots_parity qsa_slots_parity_lanecell PROPERTIES SKIP_RETURN_CODE 77)
@@ -508,7 +621,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # merge) against upstream's kernels, bitwise; the production entries checked with the variable off and on
     add_executable(qsa_merge_daily_parity src/kernels/qsa_merge_daily_parity.cpp)
     target_include_directories(qsa_merge_daily_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(qsa_merge_daily_parity PRIVATE strata_kernels CUDA::cudart)
+    target_link_libraries(qsa_merge_daily_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME qsa_merge_daily_parity_default COMMAND qsa_merge_daily_parity)
     add_test(NAME qsa_merge_daily_parity_daily COMMAND qsa_merge_daily_parity)
     set_tests_properties(qsa_merge_daily_parity_default PROPERTIES ENVIRONMENT "STRATA_ATTN_DAILY=0"
@@ -518,7 +631,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # the prompt path's block scores on the thread-per-head kernel (Turing) against the warp kernel, bitwise
     add_executable(qsa_scores_parity src/kernels/qsa_scores_parity.cpp)
     target_include_directories(qsa_scores_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(qsa_scores_parity PRIVATE strata_kernels CUDA::cudart)
+    target_link_libraries(qsa_scores_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME qsa_scores_parity COMMAND qsa_scores_parity)
     set_tests_properties(qsa_scores_parity PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_SCORES_THREAD=1")
   endif()
@@ -528,7 +641,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_ENABLE_CUDA)
     add_executable(qsa_rows_bench EXCLUDE_FROM_ALL src/kernels/qsa_rows_bench.cpp)
     target_include_directories(qsa_rows_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(qsa_rows_bench PRIVATE strata_kernels CUDA::cudart)
+    target_link_libraries(qsa_rows_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   endif()
   # the QSA selection (block scores on the warp kernel and the tensor-core one, top-k): a GPU bench with a
   # scorer-vs-scorer comparison and an FP64 accuracy gate (synthetic, no model); the ctest runs a 32K context under a
@@ -547,7 +660,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
     add_executable(qsa_select_bench src/kernels/qsa_select_bench.cpp)
     target_include_directories(qsa_select_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(qsa_select_bench PRIVATE strata_kernels CUDA::cudart)
+    target_link_libraries(qsa_select_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME qsa_select_bench COMMAND qsa_select_bench 32768 256 3 262144)
     add_test(NAME qsa_select_bench_fp32_tiled COMMAND qsa_select_bench 131072 256 3 262144)
     set_tests_properties(qsa_select_bench_fp32_tiled PROPERTIES ENVIRONMENT "STRATA_QSA_WARP=1;STRATA_SELECT_SIMT=1")
@@ -555,7 +668,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)   # the prompt attention on a recorded selection (STRATA_QSA_DUMP)
     add_executable(pa_bench tests/cuda/pa_bench.cpp)
     target_include_directories(pa_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(pa_bench PRIVATE strata_kernels CUDA::cudart)
+    target_link_libraries(pa_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   endif()
   # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, from the pinned
   # ggml source tree)
@@ -611,7 +724,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     add_executable(host_graph_launch_test tests/core/host_graph_launch_test.cu)
     target_include_directories(host_graph_launch_test PRIVATE include)
-    target_link_libraries(host_graph_launch_test PRIVATE CUDA::cudart Threads::Threads)
+    target_link_libraries(host_graph_launch_test PRIVATE ${_strata_gpu_runtime_target} Threads::Threads)
     add_test(NAME host_graph_launch_test COMMAND host_graph_launch_test)
     set_tests_properties(host_graph_launch_test PROPERTIES TIMEOUT 30)
   endif()
@@ -1162,16 +1275,11 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_test(NAME batch_rows_test COMMAND batch_rows_test)
 endif()
 
-set(_strata_x86 OFF)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|i[3-6]86)$")
-  set(_strata_x86 ON)
-endif()
-if(_strata_x86)
+# The host is x86-64: the guard near the top of this file already refused anything else, so there is one source list.
+# (The old arm_placeholder.cpp branch let an aarch64 configure link an engine with no CPU expert path; there are no
+# NEON kernels to put there.)
 add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp
             src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp)
-else()
-add_library(strata_kernels_cpu STATIC src/kernels/cpu/arm_placeholder.cpp)
-endif()
 target_include_directories(strata_kernels_cpu PUBLIC include)
 # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
@@ -1210,6 +1318,9 @@ if(STRATA_HAVE_AVXVNNI_INTRINSICS)
   set(_strata_avxvnni STRATA_AVXVNNI=1)
 else()
   set(_strata_avxvnni STRATA_AVXVNNI=0)
+  message(STATUS "Strata: this compiler has no AVX-VNNI intrinsics (_mm256_dpbusd_avx_epi32); q2_avx2.cpp and "
+                 "iq_avx2.cpp are built without their vpdpbusd / vpdpwssd copies (GCC < 11, Clang < 12), so this "
+                 "build has fewer CPU expert copies than an MSVC build.  The result is the same; only speed differs.")
 endif()
 set_property(SOURCE src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_strata_avxvnni})
 find_package(Threads REQUIRED)
@@ -1262,7 +1373,28 @@ if(STRATA_NATIVE_EXPERTS)
   else()
     set(GGML_NATIVE ON CACHE BOOL "" FORCE)
   endif()
-  if(STRATA_GGML_DIR)
+  if(STRATA_ENABLE_VISION)
+    # --mmproj in this binary: add the whole llama.cpp tree once (ggml, llama and mtmd), because mtmd needs
+    # llama.  Adding ggml alone first and llama beside it would define ggml twice.  Tools, tests, examples,
+    # the server and the HTTP client stay out; only the three libraries the encoder needs are built.
+    set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+    set(LLAMA_SUBPROCESS OFF CACHE BOOL "" FORCE)
+    set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)   # pictures only: no ffmpeg, no video fallback
+    set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+    set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
+    # llama.cpp's own library is C++17 source (its LU8 macro is C++20-aware, but the pinned tree is built as
+    # C++17).  The engine above stays C++20: this scope is the subdirectory's alone.
+    set(_strata_cxx_standard "${CMAKE_CXX_STANDARD}")
+    set(CMAKE_CXX_STANDARD 17)
+    add_subdirectory(${_strata_llama_root} ${CMAKE_BINARY_DIR}/llama EXCLUDE_FROM_ALL)
+    set(CMAKE_CXX_STANDARD "${_strata_cxx_standard}")
+  elseif(STRATA_GGML_DIR)
     add_subdirectory(${STRATA_GGML_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
   else()
     add_subdirectory(${_strata_gg} ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
@@ -1292,12 +1424,10 @@ if(STRATA_NATIVE_EXPERTS)
   endif()
   # part of strata_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
-  if(_strata_x86)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
                                            src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp
                                            src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp
                                            src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp)
-  endif()
   target_include_directories(strata_kernels_cpu PRIVATE ${_strata_gg}/src)
   if(MSVC)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
@@ -1396,10 +1526,10 @@ if(STRATA_NATIVE_EXPERTS)
   set_tests_properties(nvfp4_cpu_parity PROPERTIES TIMEOUT 120)
   if(STRATA_ENABLE_CUDA)   # the NVFP4 decode kernels vs ggml's reference
     add_executable(nvfp4_expert_gpu_parity src/kernels/nvfp4_expert_gpu_parity.cpp)
-    target_link_libraries(nvfp4_expert_gpu_parity PRIVATE strata_kernels ggml-base CUDA::cudart)
+    target_link_libraries(nvfp4_expert_gpu_parity PRIVATE strata_kernels ggml-base ${_strata_gpu_runtime_target})
     # the decode experts' weight bandwidth on random blobs of a format pair, and an output hash (bit-for-bit checks)
     add_executable(nvfp4_decode_bench src/kernels/nvfp4_decode_bench.cpp)
-    target_link_libraries(nvfp4_decode_bench PRIVATE strata_kernels CUDA::cudart)
+    target_link_libraries(nvfp4_decode_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   endif()
   if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
@@ -1633,7 +1763,27 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   else()
     list(APPEND _strata_poly_mxfp4 ${_strata_mmq}/template-instances/mmq-instance-nvfp4.cu)
     list(APPEND _strata_poly_mmq_instances src/hyper/mmq_nvfp4.cu)
-    set(_strata_poly_fp4_archs ${CMAKE_CUDA_ARCHITECTURES})
+    # `native`, `all` and `all-major` are resolved by CMake only after enable_language(CUDA), into
+    # CMAKE_CUDA_ARCHITECTURES_NATIVE / _ALL / _ALL_MAJOR, so rewriting this list as given would silently drop the FP4
+    # `a` suffix.  Resolve those three inputs first, then add the suffix to every 12.x entry.
+    set(_strata_poly_fp4_archs "")
+    foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
+      if(_a STREQUAL "native")
+        list(APPEND _strata_poly_fp4_archs ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
+      elseif(_a STREQUAL "all")
+        list(APPEND _strata_poly_fp4_archs ${CMAKE_CUDA_ARCHITECTURES_ALL})
+      elseif(_a STREQUAL "all-major")
+        list(APPEND _strata_poly_fp4_archs ${CMAKE_CUDA_ARCHITECTURES_ALL_MAJOR})
+      else()
+        list(APPEND _strata_poly_fp4_archs "${_a}")
+      endif()
+    endforeach()
+    if(_strata_poly_fp4_archs STREQUAL "")
+      message(FATAL_ERROR
+        "CMAKE_CUDA_ARCHITECTURES '${CMAKE_CUDA_ARCHITECTURES}' could not be resolved to a numeric list (CMake's own "
+        "native detection found no card), so the FP4 '12xa' target cannot be written.  Pass the card's value, such as "
+        "-DCMAKE_CUDA_ARCHITECTURES=120.")
+    endif()
     list(TRANSFORM _strata_poly_fp4_archs REPLACE "^(12[0-9])$" "\\1a")
     list(TRANSFORM _strata_poly_fp4_archs REPLACE "^(12[0-9])-(real|virtual)$" "\\1a-\\2")
     add_library(strata_poly_mmq_mxfp4 OBJECT ${_strata_poly_mxfp4})
@@ -1689,7 +1839,8 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   add_executable(hyper src/hyper/main.cpp src/hyper/engine.cpp src/hyper/qwen35.cpp
                             src/hyper/flint.cpp src/hyper/inkling2.cpp src/hyper/inkling2.cu
                             src/hyper/cpu_experts.cpp src/hyper/kernels.cu src/hyper/fwht.cu
-                            src/hyper/spill.cpp src/core/conversation_memory.cpp src/core/conversation_file.cpp)
+                            src/hyper/spill.cpp src/hyper/vision.cpp
+                            src/core/conversation_memory.cpp src/core/conversation_file.cpp)
   target_include_directories(hyper PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   # the driver's virtual memory calls: the attention caches grow with the conversation; on HIP they are HIP's
   # memory management calls, which the HIP runtime itself provides (hip_compat/cuda.h)
@@ -1702,6 +1853,11 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                            ${_strata_poly_driver}
                                            Threads::Threads)
+  if(STRATA_ENABLE_VISION)
+    # The encoder's translation unit calls mtmd/clip; the rest of the engine never sees these headers.
+    target_compile_definitions(hyper PRIVATE STRATA_ENABLE_VISION=1)
+    target_link_libraries(hyper PRIVATE mtmd llama)
+  endif()
   # cudart is static, but cuBLAS is a pair of DLLs loaded at startup.  Copy them beside hyper.exe, so the engine
   # starts without the toolkit's bin on PATH; a machine with only the driver would otherwise fail before the first
   # token with a missing-DLL dialog.  CUDA 13 puts them in bin\x64, older toolkits in bin, so both are searched.
@@ -1749,6 +1905,17 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
         list(REMOVE_DUPLICATES _strata_cublas_sos)
       endif()
     endif()
+    # cudart is the STATIC runtime here (CUDA::cudart_static above), so there is normally no libcudart.so to carry.  A
+    # toolkit without the static import falls back to CUDA::cudart (the shared library): copy it too, or the engine
+    # needs the toolkit's lib64 on LD_LIBRARY_PATH even in an install tree.
+    set(_strata_cudart_sos "")
+    if(_strata_gpu_runtime_target STREQUAL "CUDA::cudart" AND CUDAToolkit_LIBRARY_DIR)
+      file(GLOB _found_runtime "${CUDAToolkit_LIBRARY_DIR}/libcudart.so*")
+      if(_found_runtime)
+        list(APPEND _strata_cudart_sos ${_found_runtime})
+        list(REMOVE_DUPLICATES _strata_cudart_sos)
+      endif()
+    endif()
     # $ORIGIN on the build tree as well: the lab copies build/hyper to build/,
     # not the install tree, and a build-only rpath points into the toolkit.
     set_target_properties(hyper PROPERTIES INSTALL_RPATH "\$ORIGIN" BUILD_RPATH "\$ORIGIN")
@@ -1762,6 +1929,14 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
       endforeach()
       message(STATUS "Strata: copying cuBLAS next to hyper: ${_strata_cublas_sos}")
     endif()
+    if(_strata_cudart_sos)
+      foreach(_so IN LISTS _strata_cudart_sos)
+        add_custom_command(TARGET hyper POST_BUILD
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_so}" "$<TARGET_FILE_DIR:hyper>"
+          VERBATIM)
+      endforeach()
+      message(STATUS "Strata: no static cudart in this toolkit; copying the shared one next to hyper: ${_strata_cudart_sos}")
+    endif()
     install(TARGETS hyper RUNTIME DESTINATION .)
     if(_strata_cublas_sos)
       install(FILES ${_strata_cublas_sos} DESTINATION .)
@@ -1769,6 +1944,9 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
     else()
       message(WARNING "Strata: no libcublas under '${CUDAToolkit_LIBRARY_DIR}'; hyper will need the toolkit's "
                       "lib64 on LD_LIBRARY_PATH at run time")
+    endif()
+    if(_strata_cudart_sos)
+      install(FILES ${_strata_cudart_sos} DESTINATION .)
     endif()
   endif()
   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
@@ -1889,11 +2067,12 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   endif()
 endif()
 
-if(STRATA_BUILD_TESTS)
-  enable_testing()
-  # Model-level checks may be absent from source distributions.
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
-    add_subdirectory(tests)
-  endif()
+# `enable_testing()` is unconditional and outside the option: STRATA_BUILD_TESTS builds the test binaries, it does not
+# decide whether a build tree has a test list.  Gated on it, a default configure wrote no CTestTestfile.cmake and
+# `ctest` reported "No tests were found" even though this file registers many (host-only and suite) tests above.
+enable_testing()
+# Model-level checks may be absent from source distributions.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+  add_subdirectory(tests)
 endif()
 

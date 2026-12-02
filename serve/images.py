@@ -37,6 +37,8 @@ import threading
 import time
 from pathlib import Path
 
+from serve.winjob import child_keys
+
 # Qwen-Image-2.1-Turbo's own schedule (model_index.json "sample_sigmas") plus the terminal 0, as Unsloth's card passes
 # it to sd-cli; it is an 8-step schedule, so another step count leaves the schedule to sd.cpp
 TURBO_SIGMAS = "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0"
@@ -232,7 +234,8 @@ class ImageGen:
                 try:
                     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                             stdin=subprocess.DEVNULL, env=image_env(self.cfg),
-                                            cwd=str(work), text=True, errors="replace", bufsize=1)
+                                            cwd=str(work), text=True, errors="replace", bufsize=1,
+                                            **child_keys())   # POSIX: its own session, ended when the server dies
                 except OSError as e:
                     raise ImageJobFailed(f"sd-cli did not start ({cmd[0]}): {e}") from e
                 try:

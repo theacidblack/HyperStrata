@@ -1,0 +1,605 @@
+"""Server page: one state line, then the model's own log.
+
+With nothing loaded the page is the old page's four lines and nothing else:
+``no model``, a blank line, ``No model is loaded.`` and the Launchers sentence.
+A running model shows the state line and address, then its log, which takes
+every remaining row.
+
+Nothing on this page runs a probe, an HTTP GET or a stage on the UI thread:
+the health check, a start, a stop and the port probe after a stop all run on a
+worker and report back with one sentence.
+"""
+
+from __future__ import annotations
+
+import time
+import webbrowser
+from pathlib import Path
+
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Vertical
+from textual.widgets import Static
+
+from hyperlab import keymap
+from hyperlab.actions import ActionResult
+from hyperlab.components import Dialog
+from hyperlab.pages.base import LabPage
+from hyperlab.services.live import LiveFeed
+from hyperlab.services.sensors import (
+    CpuInfo,
+    GpuInfo,
+    HeatSampler,
+    HeatSnapshot,
+    get_sampler,
+)
+from hyperlab.services.server import ServerService, get_service
+from hyperlab.tokens import palette
+from .panels.feed.panel import FeedPanel
+from .summary import (
+    context_text,
+    fact_rows,
+    model_file_text,
+    render_activity,
+    render_facts,
+    requests_seen,
+)
+
+_CHECKING = "checking /health ..."
+_UNLOAD_PROBE_SECONDS = 0.5
+
+
+class ServerPage(LabPage):
+    PAGE_NAME = "Server"
+    DEFAULT_CSS = """
+    ServerPage {
+        overflow-y: auto;
+    }
+    ServerPage #server-body {
+        height: 1fr;
+        width: 1fr;
+        padding-left: 2;
+    }
+    ServerPage #server-state,
+    ServerPage #server-reason,
+    ServerPage #server-empty,
+    ServerPage #server-empty-note {
+        height: auto;
+        width: 1fr;
+    }
+    ServerPage #server-empty-note {
+        color: $on-surface-variant;
+    }
+    ServerPage #server-activity {
+        display: none;
+        height: auto;
+        width: 1fr;
+    }
+    ServerPage #server-health {
+        display: none;
+        height: 1;
+        width: 1fr;
+    }
+    """
+    BINDINGS = keymap.page_bindings("server")
+
+    def __init__(
+        self,
+        service: ServerService | None = None,
+        sampler: HeatSampler | None = None,
+        feed: LiveFeed | None = None,
+        **kwargs,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.service = service or get_service()
+        self.feed_panel = FeedPanel(self.service)
+        self.feed = feed or LiveFeed()
+        self.sampler = sampler
+        self.last_message = ""
+        self.busy_note = ""
+        self.checking = False
+        self.last_error = ""
+        self.last_health = ""
+        self._unload_probed_at = 0.0
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="server-body"):
+            yield Static("", id="server-state")
+            yield Static("", id="server-reason")
+            yield Static("", id="server-health")
+            yield Static("", id="server-empty")
+            yield Static("", id="server-empty-note")
+            yield Static("", id="server-activity")
+            yield self.feed_panel
+
+    # --- status --------------------------------------------------------
+    @property
+    def status(self) -> str:
+        return f"SERVER {self.service.status_word()}"
+
+    def reload(self) -> None:
+        snap = self.service.snapshot()
+        alive = snap.pid is not None
+        phase = snap.phase or snap.state
+        state = self.query_one("#server-state", Static)
+        reason = self.query_one("#server-reason", Static)
+        health_line = self.query_one("#server-health", Static)
+        empty = self.query_one("#server-empty", Static)
+        empty_note = self.query_one("#server-empty-note", Static)
+        activity = self.query_one("#server-activity", Static)
+        theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
+        note = _CHECKING if self.checking else self.busy_note
+        if alive:
+            failed = phase in ("failed", "error") or snap.state == "failed"
+            word = note or phase or "stopped"
+            lines = self.feed_panel.lines()
+            reading = self.feed.observe(lines, sample=True)
+            heat = self._heat()
+            width = self._room()
+            compact = (self.size.height or 30) < 30
+            newest = reading.last or (lines[-1] if lines else "n/a")
+            rows = fact_rows(
+                state=word,
+                model=model_file_text(snap.run_file, snap.model),
+                port=snap.port,
+                context=context_text(snap.health.ctx, snap.run_file),
+                elapsed=self._elapsed(),
+                endpoint=f"http://127.0.0.1:{snap.port}/" if snap.port else "n/a",
+                newest=newest,
+                compact=compact,
+            )
+            state.update(render_facts(rows, theme, width))
+            health_text = self._health_text(snap)
+            health_line.update(health_text)
+            health_line.display = bool(health_text)
+            reason.update(snap.detail if failed else "")
+            reason.display = bool(failed and snap.detail)
+            empty.display = False
+            empty_note.display = False
+            activity.update(
+                render_activity(
+                    reading,
+                    heat,
+                    requests_seen(lines),
+                    self.feed.samples("decode"),
+                    theme,
+                    width,
+                    compact=compact,
+                )
+            )
+            activity.display = True
+            self.feed_panel.display = True
+            self.feed_panel.render_feed(lines=lines)
+        else:
+            has_log = False
+            try:
+                has_log = bool(self.feed_panel.lines())
+            except Exception:  # noqa: BLE001 - a missing log is not a state
+                has_log = False
+            if snap.state == "unloading":
+                word = "stopping"
+            elif (snap.state == "failed" and snap.detail) or self.last_error:
+                word = "failed"
+            elif snap.state == "stopped" and has_log:
+                word = "stopped"
+            else:
+                word = "no model"
+            if note:
+                state.update(note)
+            else:
+                state.update(word)
+            failed = word == "failed"
+            stopped = word == "stopped"
+            detail = snap.detail if snap.state == "failed" else self.last_error
+            reason.update(detail if failed else "")
+            reason.display = bool(failed and detail)
+            empty.display = True
+            empty_note.display = True
+            if failed:
+                empty.update("The model is not running.")
+                empty_note.update("S starts the selected model again; the reason is above.")
+            elif stopped:
+                empty.update("The model is not running.")
+                empty_note.update("S starts the selected model again.")
+            else:
+                empty.update("No model is loaded.")
+                empty_note.update("Enter on Launchers loads the selected model.")
+            health_line.update("")
+            health_line.display = False
+            activity.update("")
+            activity.display = False
+            self.feed_panel.display = False
+        if snap.state == "unloading" and not alive:
+            self._probe_unload()
+
+    def _room(self) -> int | None:
+        """The width a fact block may use, or None before the first layout."""
+        try:
+            width = int(self.size.width)
+        except Exception:  # noqa: BLE001 - not laid out yet
+            return None
+        return max(20, width - 3) if width > 0 else None
+
+    def _elapsed(self) -> str:
+        """The run's own clock from the service; n/a when it never started."""
+        started = getattr(self.service, "started_text", None)
+        if not callable(started):
+            return "n/a"
+        try:
+            text = str(started() or "")
+        except Exception:  # noqa: BLE001 - a clock is never worth a crash
+            return "n/a"
+        return "n/a" if text in ("", "--") else text
+
+    def _health_text(self, snap) -> str:  # noqa: ANN001 - a Snapshot
+        """The last /health answer, kept on screen until the next check."""
+        if self.last_health:
+            return self.last_health
+        health = getattr(snap, "health", None)
+        if health is None or getattr(health, "checked_at", None) is None:
+            return ""
+        detail = str(getattr(health, "detail", "") or "").strip()
+        if getattr(health, "ok", False):
+            word = "ok"
+        else:
+            word = str(getattr(health, "state", "") or "failed")
+        return f"{word}  {detail}" if detail else word
+
+    def _heat(self) -> HeatSnapshot:
+        """The shared sampler, read only on a real screen and only when shown."""
+        try:
+            if self.sampler is None:
+                if getattr(self.app, "is_headless", True):
+                    return HeatSnapshot(0.0, GpuInfo(), CpuInfo())
+                self.sampler = get_sampler()
+            return self.sampler.sample()
+        except Exception:  # noqa: BLE001 - a missing sensor row is not a crash
+            return HeatSnapshot(0.0, GpuInfo(), CpuInfo())
+
+    def _probe_unload(self) -> None:
+        """Probe the port on a worker; the tick never waits for a socket."""
+        now = time.monotonic()
+        if now - self._unload_probed_at < _UNLOAD_PROBE_SECONDS:
+            return
+        self._unload_probed_at = now
+        self.run_worker(
+            self._unload_work, thread=True, name="server-unload", group="server-unload"
+        )
+
+    def _unload_work(self) -> None:
+        try:
+            self.service.check_unload()
+        except Exception:  # noqa: BLE001 - a failed probe leaves the state alone
+            return
+        try:
+            self.app.call_from_thread(self.reload)
+        except Exception:  # noqa: BLE001 - the app may be closing
+            pass
+
+    def _record(self, result: ActionResult) -> ActionResult:
+        self.last_message = result.message
+        self.busy_note = ""
+        self.checking = False
+        self.last_error = "" if result.ok else result.message
+        self.reload()
+        self._show(result.message, error=not result.ok)
+        return result
+
+    def _show(self, message: str, *, error: bool = False) -> None:
+        if not message:
+            return
+        show = getattr(self.app, "show_toast", None)
+        try:
+            if callable(show):
+                show(message, error=error)
+                return
+            notify = getattr(self.app, "notify", None)
+            if callable(notify):
+                notify(message)
+        except Exception:  # noqa: BLE001 - a toast never fails an action
+            pass
+
+    def _background(self, note: str, work, name: str) -> ActionResult:
+        self.busy_note = note
+        self.last_message = note
+        self.reload()
+        self._show(note)
+        self.run_worker(work, thread=True, name=name, group=name, exclusive=True)
+        return ActionResult(True, note)
+
+    # --- cursor hooks (K03) ---------------------------------------------
+    def move_cursor(self, delta: int) -> bool:
+        return self.feed_panel.scroll(-int(delta))
+
+    def page_move(self, direction: int) -> bool:
+        return self.feed_panel.page(-int(direction))
+
+    def cursor_home(self) -> bool:
+        return self.feed_panel.home()
+
+    def cursor_end(self) -> bool:
+        return self.feed_panel.end()
+
+    def at_first_row(self) -> bool:
+        """Up leaves this page only when the oldest page is already shown."""
+        return self.feed_panel.at_first_row()
+
+    def selection_hint(self) -> str:
+        """The state line plus the log row the cursor is on."""
+        try:
+            snap = self.service.snapshot()
+        except Exception:  # noqa: BLE001 - a fake service has no snapshot
+            return ""
+        alive = getattr(snap, "pid", None) is not None
+        state = str(getattr(snap, "state", "") or "").lower()
+        model = str(getattr(snap, "model", "") or "the model")
+        port = int(getattr(snap, "port", 0) or 0)
+        row = ""
+        try:
+            view = self.feed_panel.window()
+            row = str(view[-1]).strip() if view else ""
+        except Exception:  # noqa: BLE001 - the feed may not be mounted
+            row = ""
+        paused = ""
+        try:
+            paused = self.feed_panel.paused_text()
+        except Exception:  # noqa: BLE001 - the feed may not be mounted
+            paused = ""
+        row_line = f"row: {row}" if row else ""
+        if alive:
+            phase = str(getattr(snap, "phase", "") or state or "running")
+            head = f"{phase}: {model}" + (f" on :{port}" if port else "")
+            lines = [head, row_line, paused]
+            return "\n".join(line for line in lines if line)
+        if state == "unloading":
+            return f"stopping {model}; the card is being freed"
+        if state == "failed" or self.last_error:
+            reason = str(getattr(snap, "detail", "") or self.last_error or "").strip()
+            head = f"failed: {model}"
+            lines = [head + (f"\n{reason}" if reason else ""), row_line]
+            return "\n".join(line for line in lines if line)
+        return "no model is loaded; Enter on Launchers starts the selected one"
+
+    def on_key(self, event) -> None:  # noqa: ANN001 - Textual key event
+        """X stops the model even when this page is mounted on its own."""
+        if event.key == "x":
+            event.stop()
+            self.action_stop()
+
+    # --- actions -------------------------------------------------------
+    def action_start(self) -> None:
+        note = getattr(self.app, "note_task", None)
+        if callable(note):
+            note("server")
+        self.start()
+
+    def action_stop(self) -> None:
+        self.app.push_screen(
+            Dialog(
+                "Stop the server?",
+                "The engine and the server on this PC stop. The model stays on disk.",
+                confirm="Stop",
+                cancel="Cancel",
+            ),
+            self._stop_answer,
+        )
+
+    def _stop_answer(self, answer: bool | None) -> None:
+        if answer:
+            self.stop()
+
+    def action_restart(self) -> None:
+        self.app.push_screen(
+            Dialog(
+                "Restart the model?",
+                "The server stops and starts again with the same run config.",
+                confirm="Restart",
+                cancel="Keep",
+            ),
+            self._restart_answer,
+        )
+
+    def _restart_answer(self, answer: bool | None) -> None:
+        if answer:
+            self.restart()
+
+    def action_refresh(self) -> None:
+        self.refresh_now()
+
+    def action_check_health(self) -> None:
+        self.check_health()
+
+    def action_open_endpoint(self) -> None:
+        self.open_endpoint()
+
+    def action_open_logs(self) -> None:
+        show = getattr(self.app, "action_show_page", None)
+        if callable(show):
+            show("logs")
+
+    def action_open_run_log(self) -> None:
+        self.open_run_log()
+
+    def action_follow_feed(self) -> None:
+        self.feed_panel.toggle_follow()
+        self.feed_panel.render_feed(force=True)
+        self.reload()
+
+    def action_feed_up(self) -> None:
+        self.feed_panel.scroll(1)
+
+    def action_feed_down(self) -> None:
+        self.feed_panel.scroll(-1)
+
+    def action_feed_page_up(self) -> None:
+        self.feed_panel.page(1)
+
+    def action_feed_page_down(self) -> None:
+        self.feed_panel.page(-1)
+
+    def action_feed_home(self) -> None:
+        self.feed_panel.home()
+
+    def action_feed_end(self) -> None:
+        self.feed_panel.end()
+
+    # --- work -----------------------------------------------------------
+    def start(self, model=None) -> ActionResult:
+        if self.busy_note:
+            result = ActionResult(False, "a start is already running")
+            self.last_message = result.message
+            self._show(result.message, error=True)
+            return result
+        self.last_health = ""
+        return self._background(
+            "starting the model ...", lambda: self._start_work(model), "server-start"
+        )
+
+    def _start_work(self, model) -> None:  # noqa: ANN001 - the page's model row
+        try:
+            result = self.service.start(model, on_line=self._stage_line_thread)
+        except Exception as exc:  # noqa: BLE001 - report, never raise into a key
+            result = ActionResult(False, f"the start failed: {exc}")
+        try:
+            self.app.call_from_thread(self._record, result)
+        except Exception:  # noqa: BLE001 - the app may be closing
+            pass
+
+    def _stage_line_thread(self, line: str) -> None:
+        try:
+            self.app.call_from_thread(self._stage_line, line)
+        except Exception:  # noqa: BLE001 - a line must never stop the stage
+            pass
+
+    def _stage_line(self, line: str) -> None:
+        try:
+            self.feed_panel.render_feed()
+        except Exception:  # noqa: BLE001 - a line must never stop the stage
+            pass
+
+    def refresh_now(self) -> ActionResult:
+        self.last_message = "refreshed"
+        self.reload()
+        return ActionResult(True, "refreshed")
+
+    def open_run_log(self) -> ActionResult:
+        run_logs = getattr(self.app, "run_logs", True)
+        if not run_logs:
+            message = "run logs are off; turn them on in Settings with L"
+            self.last_message = message
+            self._show(message, error=True)
+            return ActionResult(False, message)
+        log = self.service.log_path()
+        missing = log is None or not Path(log).is_file()
+        if missing:
+            if log is not None:
+                where = str(log)
+            else:
+                lab = getattr(self.service, "lab", None)
+                where = str(getattr(lab, "logs_dir", "the lab's logs folder"))
+            message = f"the run log appears at {where} once the model starts"
+            self.last_message = message
+            self.reload()
+            self._show(message, error=True)
+            return ActionResult(False, message)
+        show = getattr(self.app, "action_show_page", None)
+        if callable(show):
+            show("logs")
+        try:
+            page = self.app.query_one("#page-logs")
+            opener = getattr(page, "open_file", None)
+            if callable(opener):
+                opener(log)
+        except Exception:  # noqa: BLE001 - the page may not be mounted yet
+            pass
+        self.last_message = f"opened {log.name}"
+        return ActionResult(True, f"opened {log.name}")
+
+    def stop(self) -> ActionResult:
+        return self._background("stopping the model ...", self._stop_work, "server-stop")
+
+    def _stop_work(self) -> None:
+        try:
+            result = self.service.stop()
+        except Exception as exc:  # noqa: BLE001 - report, never raise into a key
+            result = ActionResult(False, f"the stop failed: {exc}")
+        try:
+            self.app.call_from_thread(self._record, result)
+        except Exception:  # noqa: BLE001 - the app may be closing
+            pass
+
+    def restart(self) -> ActionResult:
+        return self._background(
+            "restarting the model ...", self._restart_work, "server-restart"
+        )
+
+    def _restart_work(self) -> None:
+        try:
+            result = self.service.restart()
+        except Exception as exc:  # noqa: BLE001 - report, never raise into a key
+            result = ActionResult(False, f"the restart failed: {exc}")
+        try:
+            self.app.call_from_thread(self._record, result)
+        except Exception:  # noqa: BLE001 - the app may be closing
+            pass
+
+    def check_health(self) -> ActionResult:
+        if self.checking:
+            result = ActionResult(False, "the health check is already running")
+            self.last_message = result.message
+            return result
+        self.checking = True
+        self.last_message = _CHECKING
+        self.reload()
+        self._show(_CHECKING)
+        self.run_worker(
+            self._health_work, thread=True, name="server-health", group="server-health"
+        )
+        return ActionResult(True, _CHECKING)
+
+    def _health_work(self) -> None:
+        health = None
+        try:
+            health = self.service.check_health()
+        except Exception:  # noqa: BLE001 - a refused socket is a state, not a crash
+            health = None
+        try:
+            self.app.call_from_thread(self._health_answer, health)
+        except Exception:  # noqa: BLE001 - the app may be closing
+            pass
+
+    def _health_answer(self, health) -> None:  # noqa: ANN001 - a Health or None
+        if health is None:
+            port = int(getattr(self.service, "port", 0) or 0)
+            where = f"127.0.0.1:{port}/health" if port else "/health"
+            message = f"/health did not answer at {where}"
+            self.last_health = f"failed  {message}"
+            self._record(ActionResult(False, message))
+            return
+        if getattr(health, "ok", False):
+            word = "ok"
+        else:
+            word = str(getattr(health, "state", "") or "failed")
+        detail = str(getattr(health, "detail", "") or "").strip()
+        self.last_health = f"{word}  {detail}" if detail else word
+        self._record(ActionResult(health.ok, health.detail, data=health))
+
+    def open_endpoint(self) -> ActionResult:
+        if not self.service.is_alive():
+            message = "start a model first"
+            self.last_message = message
+            self._show(message, error=True)
+            return ActionResult(False, message)
+        url = f"http://127.0.0.1:{self.service.port}/"
+        try:
+            opened = webbrowser.open(url)
+        except Exception as exc:  # noqa: BLE001
+            message = f"the browser did not open: {exc}"
+            self._show(message, error=True)
+            return ActionResult(False, message)
+        if not opened:
+            message = f"no browser answered for {url}"
+            self._show(message, error=True)
+            return ActionResult(False, message)
+        self._show(f"opened {url}")
+        return ActionResult(True, f"opened {url}")

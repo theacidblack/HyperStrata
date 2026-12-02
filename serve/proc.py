@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import subprocess
 from pathlib import Path
@@ -10,7 +11,7 @@ from pathlib import Path
 def popen(what: str, args: list, **kw):
     """#735: subprocess.Popen, but Windows' refusal to start a program (WinError 4551, or 1260 when a policy blocks it:
     Smart App Control on a clean Windows 11 blocks an exe that is not signed) is said in words instead of a bare
-    OSError."""
+    OSError.  On POSIX the two common refusals are said the same way."""
     try:
         return subprocess.Popen(args, **kw)
     except OSError as e:
@@ -19,6 +20,10 @@ def popen(what: str, args: list, **kw):
                           "not let a program that is not signed run. Turn Smart App Control off (Windows Security > App "
                           "& browser control > Smart App Control settings), or - for the image encoder only - run setup "
                           "with --vision no (see docs/TROUBLESHOOTING.md)") from e
+        if os.name != "nt" and e.errno == errno.EACCES:
+            raise OSError(f"cannot run {what} ({args[0]}): not executable: chmod +x") from e
+        if os.name != "nt" and e.errno == errno.ENOEXEC:
+            raise OSError(f"cannot run {what} ({args[0]}): wrong binary format for this system") from e
         raise
 _engine_pid = 0                   # the model's process, so the encoder reads the set it really holds now
 def note_engine(pid: int) -> None:

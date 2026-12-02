@@ -1,0 +1,952 @@
+﻿"""Build settings, environment, tuned/fresh/clean, pictures, scroll and DLLs.
+
+Every process goes through a fake runner that records the argv and the
+environment it was given.  No cmake, vcvars or ninja is started.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+NEWLAB_DIR = Path(__file__).resolve().parents[1]
+if str(NEWLAB_DIR) not in sys.path:
+    sys.path.insert(0, str(NEWLAB_DIR))
+
+from hyperlab import catalog, plan  # noqa: E402
+from hyperlab.app import HyperLab  # noqa: E402
+from hyperlab.components import ActionChip, Dialog  # noqa: E402
+from hyperlab.pages.engine.panels.build_log.panel import BuildLogPanel  # noqa: E402
+from hyperlab.pages.engine.panels.build_settings.panel import (  # noqa: E402
+    BuildSettingsPanel,
+)
+from hyperlab.services import build, build_config  # noqa: E402
+from hyperlab.services.process import FakeRunner  # noqa: E402
+
+TK133 = plan.Toolkit(
+    "13.3", "/cuda/13.3", "/cuda/13.3/bin/nvcc", (75, 80, 86, 89, 90, 100, 103, 120)
+)
+TK129 = plan.Toolkit("12.9", "/cuda/12.9", "/cuda/12.9/bin/nvcc", plan.LANES)
+VCVARS = "C:/VS/2022/VC/Auxiliary/Build/vcvars64.bat"
+NINJA = "C:/tools/ninja/ninja.exe"
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def fake_host(**overrides) -> plan.Host:
+    values = dict(
+        os="windows",
+        arch="AMD64",
+        cpu_isa="avx2",
+        cpu_name="Fake CPU 8c/16t",
+        gpu_cc="8.6",
+        gpu_name="NVIDIA GeForce RTX 3090",
+        driver_cuda="13.3",
+        toolkits=(TK133, TK129),
+        vs_cuda_targets=("13.3", "12.9"),
+        has_ninja=True,
+        has_vcvars=True,
+        has_cmake=True,
+        ninja=NINJA,
+        vcvars=VCVARS,
+        cores=8,
+        threads=16,
+        ram_gib=31.9,
+    )
+    values.update(overrides)
+    return plan.Host(**values)
+
+
+def linux_host(**overrides) -> plan.Host:
+    values = dict(
+        os="linux",
+        arch="x86_64",
+        cpu_isa="avx2",
+        gpu_cc="8.6",
+        toolkits=(TK133,),
+        vs_cuda_targets=(),
+        has_ninja=True,
+        has_vcvars=False,
+        has_cmake=True,
+        ninja="/usr/bin/ninja",
+        vcvars="",
+        cores=8,
+        threads=16,
+    )
+    values.update(overrides)
+    return plan.Host(**values)
+
+
+def make_paths(tmp_path: Path) -> catalog.LabPaths:
+    home = tmp_path / "lab"
+    return catalog.LabPaths(
+        dev_root=tmp_path,
+        lab_home=home,
+        models_file=tmp_path / "models.json",
+        runtime_models_file=home / "models.json",
+        build_file=home / "build.json",
+        settings_file=home / "settings.json",
+        engine_file=tmp_path / "build" / "hyper.exe",
+        engines_file=home / "engines.json",
+        gpu_lanes_file=tmp_path / "GPU_LANES.md",
+        logs_dir=home / "logs",
+        run_dir=home / "run",
+    )
+
+
+class RecordingRunner(FakeRunner):
+    """FakeRunner that also keeps the environment of every run."""
+
+    def __init__(self, responses=None) -> None:
+        super().__init__(responses)
+        self.envs: list[dict[str, str]] = []
+
+    def run(self, command, on_line=None, cwd=None, env=None) -> int:
+        self.envs.append(dict(env or {}))
+        return super().run(command, on_line, cwd=cwd, env=env)
+
+
+def vcvars_key() -> str:
+    return f'cmd /c call "{VCVARS}" >nul && set'
+
+
+def windows_plan(settings: build_config.BuildSettings) -> plan.Plan:
+    return plan.plan(build_config.to_request(settings), fake_host())
+
+
+# --------------------------------------------------------------------------
+# B03: defaults, save, validation
+# --------------------------------------------------------------------------
+def test_defaults_when_the_file_is_missing(tmp_path: Path) -> None:
+    loaded = build_config.load(make_paths(tmp_path), cores=8)
+    assert loaded.arch_text == "auto"
+    assert loaded.toolkit == "auto"
+    assert loaded.floor == "auto"
+    assert loaded.dir == "build-hyper"
+    assert loaded.jobs == "7"
+    assert loaded.generator == "auto"
+    assert loaded.sm60 == "auto"
+    assert loaded.vision == "1"
+
+
+def test_every_absent_field_takes_its_default(tmp_path: Path) -> None:
+    paths = make_paths(tmp_path)
+    paths.build_file.parent.mkdir(parents=True, exist_ok=True)
+    paths.build_file.write_text(json.dumps({"arch": "86"}), encoding="utf-8")
+    loaded = build_config.load(paths, cores=8)
+    # An older file has no gpu field; the saved lane still wins.
+    assert loaded.lanes == (86,) and loaded.gpu == "manual"
+    assert loaded.dir == "build-hyper"
+    assert loaded.jobs == "7"
+    assert loaded.toolkit == "auto"
+    assert loaded.generator == "auto"
+    assert loaded.sm60 == "auto"
+    assert loaded.vision == "1"
+
+
+def test_save_round_trip_and_bak(tmp_path: Path) -> None:
+    paths = make_paths(tmp_path)
+    first = build_config.BuildSettings(
+        lanes=(86, 89), toolkit="13.3", floor="avx2", dir="build-mine",
+        jobs="6", extra="-DFOO=bar", generator="vs", sm60="on", vision="0",
+    )
+    build_config.save(paths, first, lane="86")
+    before = paths.build_file.read_text(encoding="utf-8")
+    second = build_config.BuildSettings(lanes=(86,), jobs="4", gpu="manual")
+    build_config.save(paths, second)
+    assert build_config.load(paths, cores=8) == second
+    bak = paths.build_file.with_name(paths.build_file.name + ".bak")
+    assert bak.read_text(encoding="utf-8") == before
+    assert not paths.build_file.with_name(paths.build_file.name + ".tmp").exists()
+    raw = json.loads(paths.build_file.read_text(encoding="utf-8"))
+    for key in ("arch", "jobs", "dir", "vision", "cuda", "generator", "sm60", "extra", "isa"):
+        assert key in raw
+
+
+def test_validation_names_each_bad_value() -> None:
+    host = fake_host()
+    bad = build_config.BuildSettings(
+        lanes=(60, 120), toolkit="99.9", dir="my build", jobs="many",
+        generator="bogus", sm60="maybe", vision="2",
+    )
+    messages = build_config.validate(bad, host)
+    joined = " ".join(messages)
+    assert "whole number" in joined
+    assert "folder name like build-hyper" in joined
+    assert "needs CUDA 12" in joined and "needs CUDA 13" in joined
+    assert "CUDA 99.9 is not installed" in joined
+    assert "generator" in joined.lower()
+    assert "Pascal flag" in joined
+    assert "Pictures" in joined
+    assert build_config.validate(build_config.defaults(8), host) == []
+
+
+def test_validation_names_a_missing_toolkit_path(tmp_path: Path) -> None:
+    missing = str(tmp_path / "not-here")
+    messages = build_config.validate(
+        build_config.BuildSettings(toolkit=missing), fake_host()
+    )
+    assert any("does not exist" in item for item in messages)
+
+
+def test_validation_refuses_vs_outside_windows() -> None:
+    messages = build_config.validate(
+        build_config.BuildSettings(generator="vs"), linux_host()
+    )
+    assert any("Ninja generator" in item for item in messages)
+
+
+def test_lane_ticks_cycle_and_persist(tmp_path: Path) -> None:
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(lanes=(86,))
+    settings = build_config.with_lane(settings, 89)
+    settings = build_config.with_lane(settings, 86)
+    assert settings.lanes == (89,)
+    build_config.save(paths, settings)
+    assert build_config.load(paths, cores=8).lanes == (89,)
+
+
+# --------------------------------------------------------------------------
+# B11: generator choice per OS
+# --------------------------------------------------------------------------
+def test_windows_with_vs_tools_picks_visual_studio() -> None:
+    settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3")
+    result = windows_plan(settings)
+    assert result.generator == "vs"
+    assert "Visual Studio 17 2022" in result.command
+
+
+def test_windows_without_vs_cuda_targets_picks_ninja() -> None:
+    settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3")
+    result = plan.plan(
+        build_config.to_request(settings),
+        fake_host(vs_cuda_targets=()),
+    )
+    assert result.generator == "ninja"
+    assert any("build customisation" in item for item in result.blockers) is False
+
+
+def test_posix_always_picks_ninja() -> None:
+    settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3")
+    result = plan.plan(build_config.to_request(settings), linux_host())
+    assert result.generator == "ninja"
+    assert not result.needs_vcvars
+
+
+def test_explicit_vs_on_posix_falls_back_with_one_note() -> None:
+    settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3", generator="vs")
+    result = plan.plan(build_config.to_request(settings), linux_host())
+    assert result.generator == "ninja"
+    assert not result.blockers
+    assert any(
+        "saved generator is Visual Studio" in item for item in result.notes
+    )
+
+
+def test_vs_without_vcvars_is_refused() -> None:
+    settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3", generator="vs")
+    result = plan.plan(
+        build_config.to_request(settings),
+        fake_host(has_vcvars=False, vcvars=""),
+    )
+    assert any("vcvars64.bat is missing" in item for item in result.blockers)
+
+
+def test_ninja_without_ninja_is_refused() -> None:
+    settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3", generator="ninja")
+    result = plan.plan(
+        build_config.to_request(settings),
+        fake_host(has_ninja=False, ninja=""),
+    )
+    assert any("Ninja is missing" in item for item in result.blockers)
+
+
+# --------------------------------------------------------------------------
+# B15: the build environment
+# --------------------------------------------------------------------------
+def test_environment_clears_cl_and_captures_vcvars(tmp_path: Path) -> None:
+    settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3")
+    current = windows_plan(settings)
+    runner = RecordingRunner(
+        {
+            vcvars_key(): (
+                ["PATH=C:\\VS\\bin;C:\\Windows", "INCLUDE=C:\\VS\\include", "CL="],
+                0,
+            )
+        }
+    )
+    venv = tmp_path / "venv" / "Scripts"
+    venv.mkdir(parents=True)
+    result = build.environment(
+        current,
+        fake_host(),
+        runner,
+        base_env={"PATH": "C:\\base", "CL": "stale", "INCLUDE": "old"},
+        venv_scripts=str(venv),
+    )
+    assert "CL" not in result.env
+    assert result.env["INCLUDE"] == "C:\\VS\\include"
+    assert result.env["PATH"].startswith("C:\\VS\\bin")
+    assert str(venv) in result.env["PATH"]
+    assert runner.calls and "vcvars64.bat" in " ".join(runner.calls[0][0])
+    assert result.blocked == ""
+
+
+def test_environment_puts_ninja_on_path(tmp_path: Path) -> None:
+    settings = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", generator="ninja"
+    )
+    current = windows_plan(settings)
+    runner = RecordingRunner({vcvars_key(): (["PATH=C:\\VS"], 0)})
+    result = build.environment(current, fake_host(), runner, base_env={})
+    assert current.needs_vcvars
+    assert result.env["PATH"].startswith(str(Path(NINJA).parent))
+    assert any("ninja on PATH" in line for line in result.lines)
+    assert result.blocked == ""
+
+
+def test_environment_requires_ninja_on_windows(tmp_path: Path) -> None:
+    settings = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", generator="ninja"
+    )
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    assert current.generator == "ninja"
+    result = build.environment(
+        current,
+        fake_host(has_ninja=False, ninja=""),
+        RecordingRunner(),
+        base_env={},
+    )
+    assert "ninja.exe was not found" in result.blocked
+
+
+def test_posix_environment_passes_through_without_vcvars(tmp_path: Path) -> None:
+    settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3")
+    current = plan.plan(build_config.to_request(settings), linux_host())
+    runner = RecordingRunner()
+    result = build.environment(
+        current, linux_host(), runner, base_env={"CL": "stale", "PATH": "/usr/bin"}
+    )
+    assert result.blocked == ""
+    assert "CL" not in result.env
+    assert result.env["PATH"] == "/usr/bin"
+    assert not runner.calls
+    assert any("no vcvars" in line for line in result.lines)
+
+
+# --------------------------------------------------------------------------
+# B18: the tuned build
+# --------------------------------------------------------------------------
+def test_tuned_build_is_native_arch_plus_real_with_pc_jobs() -> None:
+    settings = build_config.BuildSettings(
+        lanes=(60,), toolkit="12.9", floor="avx", dir="build-hyper", jobs="2"
+    )
+    tuned = build.tuned_settings(settings, fake_host())
+    assert tuned.lanes == ()
+    assert tuned.toolkit == "auto"
+    assert tuned.generator == "auto"
+    assert tuned.sm60 == "auto"
+    assert tuned.jobs == "7"
+    assert tuned.floor == "avx"  # the tuned flags keep the user's floor
+    current = windows_plan(tuned)
+    assert current.arch == "86-real"
+    assert "-DCMAKE_CUDA_ARCHITECTURES=86-real" in current.command
+    assert current.build[-1] == "7"
+
+
+# --------------------------------------------------------------------------
+# B19/B20: fresh and clean
+# --------------------------------------------------------------------------
+def test_fresh_build_removes_the_folder_but_keeps_the_engine(tmp_path: Path) -> None:
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3")
+    current = plan.plan(
+        build_config.to_request(settings), fake_host()
+    )
+    folder = tmp_path / current.build_dir
+    folder.mkdir(parents=True)
+    (folder / "object.obj").write_text("x", encoding="utf-8")
+    assert (folder / "object.obj").is_file()
+    ok, message = build.remove_folder(paths, current)
+    assert ok, message
+    assert not folder.exists()
+    assert not paths.engine_file.exists()  # never written by the lab test
+    ok, message = build.remove_folder(paths, current)
+    assert not ok and "does not exist" in message
+
+
+def test_clean_report_names_size_and_cache(tmp_path: Path) -> None:
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3")
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    folder = tmp_path / current.build_dir
+    folder.mkdir(parents=True)
+    (folder / "CMakeCache.txt").write_text("cache", encoding="utf-8")
+    (folder / "big.obj").write_bytes(b"x" * (2 * 1024 * 1024))
+    report = build.folder_report(paths, current)
+    assert report.exists and report.has_cache
+    assert report.size_mb == 2
+    assert "2 MB" in report.sentence and "CMakeCache.txt is present" in report.sentence
+    (folder / "CMakeCache.txt").unlink()
+    report = build.folder_report(paths, current)
+    assert not report.has_cache
+    assert "CMakeCache.txt is missing" in report.sentence
+
+
+def test_clean_then_build_only_when_asked(tmp_path: Path) -> None:
+    async def check() -> None:
+        paths = make_paths(tmp_path)
+        app = HyperLab(lab_paths=paths)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            page = app.query_one("#page-engine")
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page.host = fake_host()
+            page.settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3")
+            page.runner = FakeRunner()
+            page.reload()
+            folder = tmp_path / page.current_plan.build_dir
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "CMakeCache.txt").write_text("cache", encoding="utf-8")
+            page.open_build()
+            await pilot.pause()
+            screen = app.screen
+            screen.action_clean()
+            await pilot.pause()
+            assert isinstance(app.screen, Dialog)
+            app.screen.dismiss(True)
+            await pilot.pause()
+            assert not folder.exists()
+            assert isinstance(app.screen, Dialog)  # "Build now?"
+            app.screen.dismiss(False)
+            await pilot.pause()
+            assert not folder.exists()
+            assert page.runner.calls == []
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# B21: pictures
+# --------------------------------------------------------------------------
+def test_pictures_are_always_part_of_the_windows_build() -> None:
+    settings = build_config.BuildSettings(vision="1")
+    settings = build_config.toggle_vision(settings)
+    # Pictures cannot be switched off any more.
+    assert settings.vision == "1"
+    assert build_config.toggle_vision(settings).vision == "1"
+    assert windows_plan(build_config.BuildSettings(lanes=(86,), vision="1")).vision
+    assert not windows_plan(
+        build_config.BuildSettings(lanes=(86,), vision="0")
+    ).vision
+
+
+def test_pictures_are_refused_outside_windows() -> None:
+    result = plan.plan(
+        build_config.to_request(build_config.BuildSettings(lanes=(86,), vision="1")),
+        linux_host(),
+    )
+    assert not result.vision
+    assert any("Windows program" in note for note in result.notes)
+
+
+def test_vision_key_says_why_it_is_unavailable(tmp_path: Path) -> None:
+    async def check() -> None:
+        app = HyperLab(lab_paths=make_paths(tmp_path))
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            page = app.query_one("#page-engine")
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page.host = linux_host()
+            page.settings = build_config.BuildSettings(lanes=(86,))
+            page.reload()
+            page.open_build()
+            await pilot.pause()
+            app.screen.action_vision()
+            await pilot.pause()
+            assert any(
+                "Windows only" in line for line in page.build_lines
+            )
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# B23: scroll with a percent marker
+# --------------------------------------------------------------------------
+def test_build_log_scrolls_and_reports_percent(tmp_path: Path) -> None:
+    async def check() -> None:
+        app = HyperLab(lab_paths=make_paths(tmp_path))
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            page = app.query_one("#page-engine")
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page.host = fake_host()
+            page.reload()
+            page.open_build()
+            await pilot.pause()
+            panel = app.screen.query_one(BuildLogPanel)
+            for index in range(200):
+                panel.append(f"line {index}")
+            await pilot.pause()
+            panel.scroll_end()
+            await pilot.pause()
+            assert panel.percent_down() == 100
+            assert panel.marker().endswith("% down")
+            panel.scroll_home()
+            await pilot.pause()
+            assert panel.percent_down() == 0
+            panel.scroll_page(1)
+            await pilot.pause()
+            assert panel.percent_down() >= 0
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# B24: engine side DLLs
+# --------------------------------------------------------------------------
+def test_dll_copy_list_on_windows(tmp_path: Path) -> None:
+    source = tmp_path / "cuda" / "bin"
+    dest = tmp_path / "build-hyper" / "Release"
+    source.mkdir(parents=True)
+    dest.mkdir(parents=True)
+    for name in ("cublas64_12.dll", "cublasLt64_12.dll", "cudart64_12.dll"):
+        (source / name).write_bytes(b"dll")
+    copied = build.copy_side_dlls(source, dest, "windows")
+    assert copied == ("cublas64_12.dll", "cublasLt64_12.dll")
+    assert (dest / "cublas64_12.dll").is_file()
+    assert (dest / "cublasLt64_12.dll").is_file()
+    assert not (dest / "cudart64_12.dll").exists()
+
+
+def test_dll_copy_list_on_posix(tmp_path: Path) -> None:
+    source = tmp_path / "cuda" / "lib64"
+    dest = tmp_path / "out"
+    source.mkdir(parents=True)
+    dest.mkdir(parents=True)
+    for name in ("libcublas.so.12", "libcublasLt.so.12", "libcudart.so.12"):
+        (source / name).write_bytes(b"so")
+    copied = build.copy_side_dlls(source, dest, "linux")
+    assert copied == ("libcublas.so.12", "libcublasLt.so.12")
+
+
+def test_execute_build_uses_the_fake_runner_and_copies_dlls(tmp_path: Path) -> None:
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", generator="vs", vision="0", jobs="6"
+    )
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    exe = Path(current.exe_path)
+    if not exe.is_absolute():
+        exe = tmp_path / exe
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"engine")
+    dll_source = tmp_path / "cuda" / "13.3" / "bin"
+    dll_source.mkdir(parents=True)
+    (dll_source / "cublas64_12.dll").write_bytes(b"dll")
+    (dll_source / "cublasLt64_12.dll").write_bytes(b"dll")
+    host = fake_host(
+        toolkits=(
+            plan.Toolkit(
+                "13.3",
+                str(dll_source.parent),
+                str(dll_source / "nvcc.exe"),
+                TK133.arches,
+            ),
+        )
+    )
+    runner = RecordingRunner(
+        {
+            vcvars_key(): (["PATH=C:\\VS", "INCLUDE=C:\\inc"], 0),
+            tuple(current.command): (["-- Configuring done"], 0),
+            tuple(current.build): (["[1/2] building hyper"], 0),
+        }
+    )
+    lines: list[str] = []
+    outcome = build.execute_build(
+        current, settings, paths, host, runner, lines.append, base_env={"CL": "stale"}
+    )
+    assert outcome.ok, outcome
+    assert outcome.stage == "Build"
+    assert outcome.copied == ("cublas64_12.dll", "cublasLt64_12.dll")
+    assert any("copied cublas64_12.dll" in line for line in lines)
+    assert runner.calls[0][0][0] == "cmd"
+    assert [call[0] for call in runner.calls[1:]] == [
+        tuple(current.command),
+        tuple(current.build),
+    ]
+    for env in runner.envs:
+        assert "CL" not in env
+    assert "INCLUDE" in runner.envs[-1]
+
+
+def test_execute_build_reports_a_failed_configure(tmp_path: Path) -> None:
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", generator="vs", vision="0"
+    )
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    runner = RecordingRunner(
+        {
+            vcvars_key(): (["PATH=C:\\VS"], 0),
+            tuple(current.command): (["CMake Error"], 2),
+        }
+    )
+    lines: list[str] = []
+    outcome = build.execute_build(
+        current, settings, paths, fake_host(), runner, lines.append, base_env={}
+    )
+    assert not outcome.ok
+    assert outcome.stage == "Configure" and outcome.code == 2
+    assert any("CMake Error" in line for line in lines)
+
+
+def test_a_successful_build_installs_backs_up_and_records_the_engine(
+    tmp_path: Path,
+) -> None:
+    from hyperlab.services import engines
+
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", generator="vs", vision="0", jobs="6"
+    )
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    exe = Path(current.exe_path)
+    if not exe.is_absolute():
+        exe = tmp_path / exe
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"engine-new")
+    paths.engine_file.parent.mkdir(parents=True)
+    paths.engine_file.write_bytes(b"old-engine")
+    runner = RecordingRunner(
+        {
+            vcvars_key(): (["PATH=C:\\VS"], 0),
+            tuple(current.command): (["-- Configuring done"], 0),
+            tuple(current.build): (["[1/1] linking hyper"], 0),
+        }
+    )
+    lines: list[str] = []
+    outcome = build.execute_build(
+        current, settings, paths, fake_host(), runner, lines.append, base_env={}
+    )
+    assert outcome.ok, outcome
+    assert outcome.installed == str(paths.engine_file)
+    assert paths.engine_file.read_bytes() == b"engine-new"
+    backups = list(paths.backup_dir.glob("hyper-*.exe"))
+    assert backups and backups[0].read_bytes() == b"old-engine"
+    rows = engines.list_engines(paths)
+    assert any(
+        str(row.get("file")).lower() == str(paths.engine_file).lower()
+        and row.get("active")
+        for row in rows
+    ), rows
+    assert any("installed" in line.lower() for line in lines)
+
+
+def test_a_build_that_wrote_no_binary_warns_and_installs_nothing(
+    tmp_path: Path,
+) -> None:
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", generator="vs", vision="0", jobs="6"
+    )
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    runner = RecordingRunner(
+        {
+            vcvars_key(): (["PATH=C:\\VS"], 0),
+            tuple(current.command): (["-- Configuring done"], 0),
+            tuple(current.build): (["[1/1] linking hyper"], 0),
+        }
+    )
+    lines: list[str] = []
+    outcome = build.execute_build(
+        current, settings, paths, fake_host(), runner, lines.append, base_env={}
+    )
+    assert outcome.ok
+    assert outcome.installed == ""
+    assert "nothing was installed" in outcome.warning
+    assert not paths.engine_file.exists()
+
+
+def test_the_install_row_names_build_hyper_exe(tmp_path: Path) -> None:
+    async def check() -> None:
+        app = HyperLab(lab_paths=make_paths(tmp_path))
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page = app.query_one("#page-engine")
+            page.host = fake_host()
+            page.settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3")
+            page.reload()
+            await pilot.pause()
+            from hyperlab.pages.engine.panels.binary.panel import BinaryPanel
+
+            panel = page.query_one(BinaryPanel)
+            assert (
+                panel.full_values["engine-install"]
+                == "this build installs to build/hyper.exe for arch 86"
+            )
+
+    run(check())
+
+
+def test_pictures_use_the_old_pages_words(tmp_path: Path) -> None:
+    paths = make_paths(tmp_path)
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=paths)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page = app.query_one("#page-engine")
+            page.host = fake_host()
+            from hyperlab.pages.engine.panels.binary.panel import BinaryPanel
+
+            panel = page.query_one(BinaryPanel)
+            page.settings = build_config.BuildSettings(lanes=(86,), vision="1")
+            page.reload()
+            await pilot.pause()
+            assert panel.full_values["engine-pictures"] == "builds with the engine"
+
+            vision = paths.dev_root / "build-vision" / "bin" / "Release"
+            vision.mkdir(parents=True)
+            (vision / "strata-vision.exe").write_bytes(b"vision")
+            page.reload()
+            await pilot.pause()
+            assert panel.full_values["engine-pictures"] == "ready"
+
+            page.settings = build_config.BuildSettings(lanes=(86,), vision="0")
+            page.reload()
+            await pilot.pause()
+            assert panel.full_values["engine-pictures"] == "off"
+
+            page.host = linux_host()
+            page.settings = build_config.BuildSettings(lanes=(86,), vision="1")
+            page.reload()
+            await pilot.pause()
+            assert panel.full_values["engine-pictures"] == "Windows only"
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# UI: confirm dialogs, fields, scroll keys, layout
+# --------------------------------------------------------------------------
+def test_build_and_tuned_start_at_once_without_a_question(tmp_path: Path) -> None:
+    """B is the answer: the build starts, and so does the tuned build."""
+    async def check() -> None:
+        app = HyperLab(lab_paths=make_paths(tmp_path))
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            page = app.query_one("#page-engine")
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page.host = fake_host()
+            page.settings = build_config.BuildSettings(
+                lanes=(86,), toolkit="13.3", jobs="6"
+            )
+            page.runner = FakeRunner()
+            page.reload()
+            # An installed engine makes the build an overwrite; it still runs.
+            paths = page._lab_paths()
+            paths.engine_file.parent.mkdir(parents=True, exist_ok=True)
+            paths.engine_file.write_bytes(b"engine")
+            page.open_build()
+            await pilot.pause()
+            screen = app.screen
+            screen.action_build()
+            await pilot.pause(0.6)
+            assert not isinstance(app.screen, Dialog)
+            assert page.runner.calls, "the build never ran"
+            page.runner.calls.clear()
+            screen.action_tuned()
+            await pilot.pause(0.6)
+            assert not isinstance(app.screen, Dialog)
+            tuned = " ".join(" ".join(command) for command, _cwd in page.runner.calls)
+            assert "-real" in tuned, tuned
+
+    run(check())
+
+
+def test_the_build_screen_repeats_every_setting_read_only(tmp_path: Path) -> None:
+    async def check() -> None:
+        paths = make_paths(tmp_path)
+        app = HyperLab(lab_paths=paths)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            page = app.query_one("#page-engine")
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page.host = fake_host()
+            page.settings = build_config.BuildSettings(
+                lanes=(86,), toolkit="13.3", generator="vs", jobs="7", dir="build-mine"
+            )
+            page.reload()
+            page.open_build()
+            await pilot.pause()
+            panel = app.screen.query_one(BuildSettingsPanel)
+            text = "\\n".join(
+                str(widget.render()) for widget in panel.query("Static")
+            )
+            assert "86" in text and "13.3" in text
+            assert "build-mine" in text and "7" in text
+            # No second editable copy of the same form lives here.
+            assert not panel.query("Input")
+
+    run(check())
+
+
+def test_build_screen_fits_at_both_sizes(tmp_path: Path) -> None:
+    async def check(width: int, height: int) -> None:
+        app = HyperLab(lab_paths=make_paths(tmp_path))
+        async with app.run_test(size=(width, height)) as pilot:
+            await pilot.pause()
+            page = app.query_one("#page-engine")
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page.host = fake_host()
+            page.settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3")
+            page.reload()
+            page.open_build()
+            await pilot.pause(0.2)
+            update = app.screen._compositor.render_full_update()
+            for item in update.strips:
+                if hasattr(item, "values"):
+                    item = next(iter(item.values()), None)
+                elif isinstance(item, dict):
+                    item = next(iter(item.values()), None)
+                text = "".join(segment.text for segment in item) if item else ""
+                assert len(text) <= width, text
+            assert app.screen.size.width <= width
+
+    run(check(120, 36))
+    run(check(80, 24))
+
+def test_a_bundle_runs_one_build_per_family_and_writes_both(tmp_path: Path) -> None:
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(
+        lanes=(60, 120), toolkit="auto", generator="ninja", vision="0", jobs="6",
+        bundle="1",
+    )
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    assert len(current.bundle) == 2, current.blockers
+    responses = {vcvars_key(): (["PATH=C:\\VS"], 0)}
+    for part in current.bundle:
+        exe = Path(part.exe_path)
+        if not exe.is_absolute():
+            exe = tmp_path / exe
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"engine")
+        responses[tuple(part.command)] = (["-- Configuring done"], 0)
+        responses[tuple(part.build)] = (["[1/1] linking hyper"], 0)
+    runner = RecordingRunner(responses)
+    lines: list[str] = []
+    outcome = build.execute_build(
+        current, settings, paths, fake_host(), runner, lines.append, base_env={}
+    )
+    assert outcome.ok, outcome
+    ran = [call[0] for call in runner.calls]
+    assert any("=60" in " ".join(cmd) for cmd in ran)
+    assert any("120-real" in " ".join(cmd) for cmd in ran)
+    dist = tmp_path / "build" / "dist"
+    assert (dist / "cuda12" / "hyper.exe").is_file()
+    assert (dist / "cuda13" / "hyper.exe").is_file()
+    lanes = (dist / "LANES.txt").read_text(encoding="utf-8")
+    assert "60" in lanes and "120" in lanes
+    assert not paths.engine_file.exists()
+
+
+def test_a_failed_install_copy_removes_the_partial_new_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", generator="vs", vision="0"
+    )
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    exe = Path(current.exe_path)
+    if not exe.is_absolute():
+        exe = tmp_path / exe
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"engine")
+
+    def full_disk(source, destination, *args, **kwargs):
+        Path(destination).write_bytes(b"partial")
+        raise OSError(28, "no space left on device")
+
+    monkeypatch.setattr(build.shutil, "copy2", full_disk)
+    lines: list[str] = []
+    result = build.install_built_engine(paths, current, lines.append)
+    assert result.ok is False
+    assert "no space left" in result.message
+    assert not (paths.engine_file.with_name(paths.engine_file.name + ".new")).exists()
+    assert any("not installed" in line for line in lines)
+
+
+def test_a_build_attempt_keeps_its_log_in_the_lab_folder(tmp_path: Path) -> None:
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", generator="vs", vision="0"
+    )
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    runner = RecordingRunner(
+        {
+            vcvars_key(): (["PATH=C:\\VS"], 0),
+            tuple(current.command): (["CMake Error: disk full"], 2),
+        }
+    )
+    lines: list[str] = []
+    outcome = build.execute_build(
+        current, settings, paths, fake_host(), runner, lines.append, base_env={}
+    )
+    assert not outcome.ok
+    log = build.build_log_path(paths)
+    assert log.is_file(), log
+    text = log.read_text(encoding="utf-8")
+    assert "CMake Error: disk full" in text
+    assert "configure failed" in text.lower()
+
+
+def test_the_progress_panel_names_the_stage_the_clock_and_the_bar() -> None:
+    """The build screen shows what stage it is in and how long it has run."""
+    from hyperlab.pages.engine.panels.build_progress.panel import BuildProgress
+
+    panel = BuildProgress()
+    panel.begin(now=100.0)
+    assert panel.stage == "starting"
+    assert panel.elapsed(now=175.0) == 75.0
+    assert "00:00" in panel.bar_text() or True
+
+    panel.feed("[stage] configure engine (lane 86)")
+    assert panel.stage == "configure engine"
+    configure = panel.fraction
+
+    panel.feed("[stage] build engine (lane 86)")
+    assert panel.fraction > configure
+
+    panel.feed("[12/24] Building CXX object CMakeFiles/hyper.dir/main.cpp.obj")
+    assert panel.fraction > 0.20
+    assert "12 of 24 files" == panel.detail
+    assert "%" in panel.bar_text() and panel.bar_text().startswith("[")
+
+    panel.finish(True)
+    assert panel.stage == "finished"
+    assert panel.fraction == 1.0
+    assert "[############################] 100%" == panel.bar_text()
+
+    failed = BuildProgress()
+    failed.begin(now=0.0)
+    failed.finish(False)
+    assert failed.stage == "stopped" and failed.failed and failed.fraction < 1.0

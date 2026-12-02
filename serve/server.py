@@ -72,8 +72,9 @@ from serve import models as registry  # noqa: E402
 from serve import archs  # noqa: E402
 from serve.archs import FAMILY_MODEL_NAMES, MODEL_CARD_SAMPLING, default_model_name, model_card_sampling  # noqa: E402,F401
 from serve.model_gate import Cancelled, ModelGate  # noqa: E402
-from serve import logit_bias as bias_api  # noqa: E402
-from serve.winjob import contain  # noqa: E402
+from serve import logit_bias as bias_api
+from serve.lab_entry import lab_entry  # noqa: E402
+from serve.winjob import child_keys, contain  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
@@ -284,6 +285,29 @@ def loopback_host(host: str) -> bool:
         return False
     return bool(addrs) and all(ip_address_of(a).is_loopback for a in addrs)
 
+
+def literal_host(host: str) -> str:
+    """The one address to bind and to print.  `--host` may be a name (localhost, this PC's name), and a name that
+    answers with both ::1 and 127.0.0.1 used to bind whichever the resolver named first, so a client on the other
+    address could not connect.  An address, or a name that does not resolve, is returned as given: the bind then
+    fails with the OS's own words."""
+    h = (host or "").strip()
+    if not h:
+        return host
+    try:
+        ip_address_of(h)
+        return h
+    except ValueError:
+        pass
+    try:
+        addrs = resolve_host_addresses(h, None)
+    except OSError:
+        return host
+    for a in addrs:                                  # the IPv4 answer first, so 127.0.0.1 stays what it was
+        if ":" not in a:
+            return a
+    return addrs[0] if addrs else host
+
 # The live tok/s is a rate over a window, not a mean since the first token: a mean reads ~1/elapsed at the first
 # token (the Monitor showed five-digit numbers) and then undershoots for the first second of every answer.
 # #481: a running request whose engine prints nothing (no T, PP or any other line) for this long has lost step with the
@@ -473,6 +497,22 @@ def vision_start_error(line: str, log=None) -> str:
     return "the vision encoder did not start: " + text
 
 
+def vision_mode(cfg: dict, args: list | None = None, arch: str | None = None) -> str | None:
+    """Which encoder a run uses: "in-engine", "separate", or None (the run has no vision block).
+
+    "in-engine" is chosen when the run config has a vision block, the engine's own arguments list
+    `--mmproj`, and the model's architecture has a picture path.  Otherwise the separate encoder
+    keeps today's behaviour.  One path per run: this is the only choice.
+    """
+    if not cfg.get("vision"):
+        return None
+    args = engine_args(cfg) if args is None else args
+    arch = arch if arch is not None else cfg.get("arch")
+    if "--mmproj" in (args or []) and archs.vision_support(arch)[0] is not None:
+        return "in-engine"
+    return "separate"
+
+
 class Vision:
     """The resident image encoder: `strata-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     lines and writes each image's embeddings; results are cached by the image's hash, so a conversation that
@@ -563,7 +603,7 @@ class Vision:
         # cwd is the encoder's directory: the ENC lines name the files relative to it (#480: no space in the line)
         self.proc = popen("the image encoder", args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1, env=env,
-                          cwd=self.dir)
+                          cwd=self.dir, **child_keys())   # POSIX: its own session, ended when the server dies
         contain(self.proc)
         # Said once, plainly, because which CPUs a process got is otherwise invisible.
         got = pin_cpus(self.proc, self.cpus) if self.cpus else []
@@ -860,6 +900,74 @@ class Vision:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
+class EngineVision:
+    """The image encoder inside hyper.exe (--mmproj).  It offers the same small surface the server uses
+    from Vision (encode, encode_all, dir, alive, elastic), but its ENC line goes to the engine process
+    instead of a second encoder process.  The CPU encode is the engine's own CPU path."""
+
+    def __init__(self, engine, cfg: dict):
+        self.engine = engine
+        self.dir = Vision.work_dir()
+        self.max_size = Vision.max_size_of(cfg.get("max_size"))
+        self.lock = threading.Lock()
+        self.cache: dict[str, tuple[Path, int]] = {}
+        self.elastic = False          # the engine owns the projector for the whole run
+        self.elastic_mib = 0
+        self.elastic_idle_s = 0.0
+        self.on_cpu = True
+        self.cpus = []
+
+    def alive(self) -> bool:
+        # The encoder has no process of its own: it lives exactly as long as the engine, which the service
+        # watches.  Saying True here keeps the lifecycle code from unloading or restarting the engine per picture.
+        return True
+
+    # The engine owns the projector for the whole run; these are no-ops, not engine unloads.
+    def restart(self):
+        return
+
+    def unload(self):
+        return
+
+    def close(self):
+        return
+
+    def shutdown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def encode_all(self, sources: list, cancel=None) -> list[tuple[Path, int]]:
+        out: list[tuple[Path, int]] = []
+        for src in sources:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            out.append(self.encode(src, keep=[p for p, _ in out]))
+        return out
+
+    def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
+        """-> (embeddings file, number of image tokens), the same contract as Vision.encode()."""
+        raw = source if isinstance(source, bytes) else Vision.load(source)
+        data = Vision.normalize(raw, self.max_size) if self.max_size else Vision.normalize(raw)
+        key = hashlib.sha256(data).hexdigest()[:32]
+        with self.lock:
+            if key in self.cache:
+                self.cache[key] = self.cache.pop(key)
+                return self.cache[key]
+            img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
+            img.write_bytes(data)
+            if not self.engine.alive():       # a lazy run: the picture is the first request
+                self.engine.restart()
+            try:
+                n = self.engine.encode_image(str(img), str(out))
+            finally:
+                img.unlink(missing_ok=True)
+            self.cache[key] = (out, int(n))
+            held = {str(p) for p in keep} | {str(out)}
+            for old in list(self.cache):
+                if len(self.cache) <= 64:
+                    break
+                if str(self.cache[old][0]) not in held:
+                    self.cache.pop(old)[0].unlink(missing_ok=True)
+            return self.cache[key]
 
 
 
@@ -1412,9 +1520,10 @@ class Service:
         """GET /api/models: the installation's models (serve/models.py), the one this server answers with marked
         "current" and its status "loaded" or "unloaded"."""
         out = registry.discover(self.models_root)
-        mine = Path(self.config_path).resolve() if self.config_path else None
+        mine = os.path.normcase(os.path.realpath(self.config_path)) if self.config_path else None
         for e in out:
-            e["current"] = mine is not None and Path(e["config"]).resolve() == mine
+            e["current"] = (mine is not None
+                            and os.path.normcase(os.path.realpath(e["config"])) == mine)
             if e["current"]:
                 e["status"] = "loaded" if self.loaded() else "unloaded"
             elif self.gate.switching == config_key(e["config"]):
@@ -4384,6 +4493,9 @@ def make_handler(svc: Service):
             except ValueError as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
+            except runconfig.ConfigBusy as e:            # Windows: the file is open in another program
+                self._json(409, {"error": {"type": "server_error", "message": str(e)}})
+                return
             except OSError as e:
                 self._json(500, {"error": {"type": "server_error", "message": f"the run config cannot be written: {e}"}})
                 return
@@ -4841,7 +4953,7 @@ def warn_tight_ram(arena_mib) -> None:
               f"{total / 2**30:.0f} GB, leaving {left:.1f} GB for everything else. "
               + ("Linux may stop the engine in the middle of an answer. " if os.name != "nt" else
                  "Windows will slow down (paging to disk). ")
-              + "Close other programs, or pick a smaller model in the lab (hyper_lab.bat).", flush=True)
+              + f"Close other programs, or pick a smaller model in the lab ({lab_entry()}).", flush=True)
 
 
 def warn_budget_over_ram(args) -> str | None:
@@ -4917,6 +5029,75 @@ def desktop_vram_note(backend, vram_free_mib, args: list, desktop: bool) -> str:
 
 
 
+
+
+class _OsLock:
+    """A held OS lock.  close() releases it, and the OS also releases it when this process ends."""
+
+    def __init__(self, resource, close):
+        self._resource, self._close = resource, close
+
+    def close(self) -> None:
+        resource, self._resource = self._resource, None
+        if resource is not None:
+            self._close(resource)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:                            # noqa: BLE001 - closing at exit must never raise
+            pass
+
+
+def _lock_windows(path: str):
+    """CreateFileW with FILE_SHARE_DELETE plus a one-byte LockFileEx lock.  The byte lock is the exclusive part; the
+    share mode still lets a folder be removed while the server runs, and the lock ends with this process."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                    ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD), ("hEvent", wintypes.HANDLE)]
+
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    k32.LockFileEx.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                               wintypes.DWORD, ctypes.POINTER(_Overlapped))
+    sharing = 0x1 | 0x2 | 0x4                         # FILE_SHARE_READ | WRITE | DELETE
+    handle = k32.CreateFileW(path, 0xC0000000, sharing, None, 4, 0x80, None)   # GENERIC_READ|WRITE, OPEN_ALWAYS
+    if not handle or handle == wintypes.HANDLE(-1).value:
+        return None                                  # no writable folder: start as before, without the lock
+    locked = k32.LockFileEx(handle, 0x1 | 0x2, 0, 1, 0,             # FAIL_IMMEDIATELY | EXCLUSIVE_LOCK
+                            ctypes.byref(_Overlapped()))
+    if not locked:
+        error = ctypes.get_last_error()
+        k32.CloseHandle(handle)
+        raise OSError(error, "the lock file is held by another start")
+    return _OsLock(handle, k32.CloseHandle)
+
+
+def lock_run_config(path: str):
+    """Hold an exclusive lock beside the run config for this process's lifetime, so two starts cannot both pass the
+    port probe and then race for the port.  The lock is an open handle, so the OS drops it when this process ends - a
+    crash leaves the empty file, never a stale lock.  Raises OSError when another start holds it; None when the folder
+    does not let a lock file be made (start anyway)."""
+    lock = str(path) + ".lock"
+    if os.name == "nt":
+        return _lock_windows(lock)
+    try:
+        f = open(lock, "a+b")
+    except OSError:
+        return None
+    try:
+        import fcntl
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise
+    return _OsLock(f, lambda file: file.close())
 
 
 def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
@@ -5093,6 +5274,8 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     card groups).  SystemExit for
     a config that cannot be used, RuntimeError for an engine that does not start."""
     vision = None
+    vcfg = None
+    mode = vision_mode(cfg, engine_args(cfg) if "args" in cfg else None, cfg.get("arch"))
     env = gdn_mma_env(cfg, child_env(cfg))
     sampling_defaults = sampling_defaults_from_config(cfg)
     if sampling_defaults:
@@ -5113,13 +5296,17 @@ def start_model(cfg: dict, tok, lazy: bool = False):
             print('[hyper] images: the vision section\'s "gpu": true is ignored: the image encoder runs on the CPU, in '
                   "RAM, never on the GPU", flush=True)
             vcfg["gpu"] = False
-        print("the vision encoder starts with the first picture (elastic) ..." if Vision.elastic_of(vcfg) else
-              "loading the vision encoder ..." if not lazy else
-              "vision encoder unloaded; it starts with the model ...", flush=True)
-        vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
-                        env=vision_env(cfg, env), lazy=lazy)
-        # the engine's pin, as the run config states it: the encoder must never be given one of those cores
-        vision.model_cpus = pin_from_args(list(cfg.get("args") or []))
+        if mode == "in-engine":
+            print("[hyper] images: the engine encodes pictures in its own process (--mmproj); no separate encoder "
+                  "is started", flush=True)
+        else:
+            print("the vision encoder starts with the first picture (elastic) ..." if Vision.elastic_of(vcfg) else
+                  "loading the vision encoder ..." if not lazy else
+                  "vision encoder unloaded; it starts with the model ...", flush=True)
+            vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
+                            env=vision_env(cfg, env), lazy=lazy)
+            # the engine's pin, as the run config states it: the encoder must never be given one of those cores
+            vision.model_cpus = pin_from_args(list(cfg.get("args") or []))
     console.event(status_line("load", "the first request loads the model" if lazy else
                               "reading the weights   the first start takes a minute or two", console.rich()))
     warn_budget_over_ram(engine_args(cfg) if "args" in cfg else [])      # #1080
@@ -5156,6 +5343,17 @@ def start_model(cfg: dict, tok, lazy: bool = False):
                              linux_desktop()) if not groups else None
     if note:                                        # #560 #516: before --open starts a browser on that card
         print(note, flush=True)
+    if mode == "in-engine":
+        if getattr(engine, "batch", 0):
+            # A batch slot writes while another request prepares: one engine pipe cannot carry both safely, so the
+            # separate encoder keeps the pictures there.  The engine still holds the projector it was asked for.
+            print("[hyper] images: batch mode keeps the separate image encoder; the engine's own encoder needs one "
+                  "request at a time", flush=True)
+            vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
+                            env=vision_env(cfg, env), lazy=lazy)
+            vision.model_cpus = pin_from_args(list(cfg.get("args") or []))
+        else:
+            vision = EngineVision(engine, vcfg)
     return engine, vision, sampling_defaults, effort_end, groups
 def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: list[str], lazy: bool):
     """Opt-in data-parallel replicas (serve/replicas.py): one StrataEngine per card group, each with its own cards, log
@@ -5250,6 +5448,16 @@ def shutdown(svc: Service, httpd=None, hub=None) -> None:
         except KeyboardInterrupt:                       # a second Ctrl+C: don't wait for the engine to free its memory
             if getattr(engine, "proc", None):
                 engine.proc.kill()
+            try:
+                if vision is not None:
+                    vision.shutdown()                   # the encoder holds RAM until it ends too
+            except (OSError, KeyboardInterrupt):
+                pass
+            try:
+                if hub is not None:
+                    hub.close()                         # and the MCP servers PolyStrata started
+            except (OSError, KeyboardInterrupt):
+                pass
     if engine is None:
         return
     try:
@@ -5318,6 +5526,7 @@ def main() -> int:
         cfg_overrides["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
     cfg = run_config(a.config, cfg_overrides) if a.config else dict(cfg_overrides)
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
+    a.host = literal_host(a.host)                       # a name: bind the one address it resolves to, and print it
     if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or             any(x == "--api-key" and i + 1 < len(sys.argv) and not sys.argv[i + 1].strip() or x.strip() == "--api-key="
                 for i, x in enumerate(sys.argv)):
         # #213: an empty key would switch authentication off without a word
@@ -5337,6 +5546,11 @@ def main() -> int:
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
     except OSError as e:
         ap.error(listen_problem(a.host, a.port, e))
+    if a.config:                                        # ... and one start per run config (the probe closed its socket)
+        try:
+            run_lock = lock_run_config(a.config)        # held until main() returns; the OS drops it if this process dies
+        except OSError as e:
+            ap.error(f"another PolyStrata start is already using {Path(a.config).name} ({e}); stop it first")
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
     tpath = Path(a.tokenizer)
@@ -5361,7 +5575,11 @@ def main() -> int:
     stopping = {"svc": None, "httpd": None, "hub": hub}
 
     def on_sigterm(signum, frame):
-        print("\n[hyper] stopping (SIGTERM) ...", flush=True)
+        try:
+            why = signal.Signals(signum).name
+        except ValueError:
+            why = "SIGTERM"
+        print(f"\n[hyper] stopping ({why}) ...", flush=True)
         try:
             shutdown(stopping["svc"], stopping["httpd"], stopping["hub"])
         finally:
@@ -5370,7 +5588,9 @@ def main() -> int:
 
     try:
         signal.signal(signal.SIGTERM, on_sigterm)
-    except (ValueError, OSError, AttributeError):         # not the main thread
+        if hasattr(signal, "SIGHUP"):                   # a closed terminal on Linux takes the same path
+            signal.signal(signal.SIGHUP, on_sigterm)
+    except (ValueError, OSError, AttributeError):         # not the main thread, or the signal not settable here
         pass
     if a.engine == "strata":
         if not cfg:
@@ -5493,7 +5713,10 @@ def main() -> int:
         hub.start()
         atexit.register(hub.close)                      # the servers PolyStrata started end with it
     svc.start_warm()                                    # before serve(): a first request finds its stop event
-    httpd = serve(svc, host=a.host, port=a.port)
+    try:                                                # the probe closed its socket: another start can take the port now
+        httpd = serve(svc, host=a.host, port=a.port)
+    except OSError as e:
+        ap.error(listen_problem(a.host, a.port, e))
     stopping["httpd"] = httpd                           # a SIGTERM now stops serving before it ends the engine
     svc.start_idle_unload()
     svc.start_vision_idle()

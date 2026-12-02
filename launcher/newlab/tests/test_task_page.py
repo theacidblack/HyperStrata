@@ -1,0 +1,375 @@
+"""X05/X06: task stages, live lines, X cancel, R restart, Esc, load and unload."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+
+from textual.app import App, ComposeResult
+
+NEWLAB_DIR = Path(__file__).resolve().parents[1]
+if str(NEWLAB_DIR) not in sys.path:
+    sys.path.insert(0, str(NEWLAB_DIR))
+
+from hyperlab.pages.task.load import (  # noqa: E402
+    LoadScreen,
+    UnloadScreen,
+    engine_percent,
+    load_state,
+    unload_state,
+)
+from hyperlab.pages.task.model import TaskModel  # noqa: E402
+from hyperlab.pages.task.page import TaskPage  # noqa: E402
+from hyperlab.tokens import palette  # noqa: E402
+from hyperlab.tokens.theme import build_themes  # noqa: E402
+
+
+class Host(App):
+    CSS = """
+    .page { width: 1fr; height: 1fr; }
+    .page-head { height: 1; }
+    .rows-one { height: auto; }
+    """
+    BINDINGS: list = []
+
+    def __init__(self, widget) -> None:
+        super().__init__()
+        self.widget = widget
+        for theme in build_themes():
+            self.register_theme(theme)
+        self.theme = palette.DEFAULT_THEME
+
+    def compose(self) -> ComposeResult:
+        yield self.widget
+
+
+def render_lines(app) -> list[str]:  # noqa: ANN001
+    return [strip.text.rstrip() for strip in app.screen._compositor.render_strips()]
+
+
+def check_geometry(app, columns: int, rows: int) -> None:  # noqa: ANN001
+    for widget in app.screen.walk_children():
+        if not widget.display:
+            continue
+        region = widget.region
+        if region.width == 0 and region.height == 0:
+            continue
+        assert region.x >= 0 and region.y >= 0, widget
+        assert region.right <= columns, widget
+        assert region.bottom <= rows, widget
+    for line in render_lines(app):
+        assert len(line) <= columns, line
+
+
+def running_model() -> TaskModel:
+    model = TaskModel.for_stages("Making a private Python for the lab", ("venv", "pip", "imports"))
+    model.add_line("[stage] private Python for the lab")
+    model.add_line("Collecting textual")
+    return model
+
+
+def test_the_model_marks_running_done_and_failed() -> None:
+    model = running_model()
+    assert model.stage_text().startswith("> venv")
+    model.advance()
+    assert model.stages[0].state == "done"
+    assert model.stages[1].state == "running"
+    model.fail("the packages did not install", "ERROR: no network")
+    assert model.status_word == "failed"
+    assert model.last_line() == "ERROR: no network"
+    assert model.stages[1].state == "failed"
+
+
+def test_restart_last_stage_and_cancel() -> None:
+    model = running_model()
+    model.finish(False, "failed")
+    assert model.restart_last_stage()
+    assert model.stages[-1].state == "running"
+    assert model.state == "running"
+    model.cancel()
+    assert model.cancelled and model.status_word == "cancelled"
+
+
+def test_page_cancel_asks_first_then_cancels() -> None:
+    model = running_model()
+    page = TaskPage(model, id="page-task", classes="page")
+
+    async def check() -> None:
+        async with Host(page).run_test(size=(120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            await pilot.press("x")
+            await pilot.pause()
+            assert page.app.screen.__class__.__name__ == "Dialog"
+            await pilot.press("n")
+            await pilot.pause()
+            assert model.cancelled is False
+            await pilot.press("x")
+            await pilot.pause()
+            await pilot.press("y")
+            await pilot.pause()
+            assert model.cancelled is True
+            assert page.status.endswith("CANCELLED")
+
+    asyncio.run(check())
+
+
+def test_R_restarts_last_stage_and_escape_leaves() -> None:
+    model = running_model()
+    page = TaskPage(model, id="page-task", classes="page")
+
+    async def check() -> None:
+        async with Host(page).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            await pilot.press("R")
+            await pilot.pause()
+            assert model.stages[-1].state == "running"
+            assert model.state == "running"
+            # Esc never stops the job; it asks before leaving a running task.
+            await pilot.press("escape")
+            await pilot.pause()
+            assert page.left is False
+            assert page.app.screen.__class__.__name__ == "Dialog"
+            await pilot.press("y")
+            await pilot.pause()
+            assert page.left is True
+
+    asyncio.run(check())
+
+
+def test_task_page_renders_at_both_sizes() -> None:
+    async def check(size: tuple[int, int]) -> None:
+        page = TaskPage(running_model(), id="page-task", classes="page")
+        async with Host(page).run_test(size=size) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            check_geometry(pilot.app, *size)
+            text = "\n".join(render_lines(pilot.app))
+            assert "venv" in text and "Stages" in text
+
+    asyncio.run(check((120, 36)))
+    asyncio.run(check((80, 24)))
+
+
+def test_engine_percentage_comes_only_from_the_engine_line() -> None:
+    assert engine_percent(["load: 42% (warm)"]) == (42, "warm")
+    assert engine_percent(["load: 7% (weights)"]) == (7, "weights")
+    assert engine_percent(["reading the weights", "still working"]) is None
+    model = running_model()
+    state = load_state(model, {"title": "Qwen", "family": "Qwen3.6", "context": 131072})
+    assert state.percent is None
+    assert state.progress == "stage: venv"
+    stated = load_state(model, lines=["load: 55% (weights)"])
+    assert stated.percent == 55 and "55%" in stated.progress
+    assert stated.progress.startswith("[") and "###" in stated.progress
+    assert "weights" in stated.detail
+
+
+def test_load_screen_renders_its_own_percentage() -> None:
+    model = TaskModel.for_server("Starting Qwen", {"title": "Qwen", "family": "Qwen3.6", "context": 131072})
+    model.add_line("load: 61% (weights)")
+    screen = LoadScreen(model, id="page-load", classes="page")
+
+    async def check() -> None:
+        async with Host(screen).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.3)
+            screen.reload()
+            await pilot.pause()
+            check_geometry(pilot.app, 80, 24)
+            assert "61%" in "\n".join(render_lines(pilot.app))
+
+    asyncio.run(check())
+
+
+def test_unload_holds_until_the_port_is_free() -> None:
+    free = {"value": False}
+    screen = UnloadScreen(
+        "Qwen", port=8099, probe=lambda port: not free["value"], clock=lambda: 1.0
+    )
+    assert screen.state.word == "unloading"
+    assert screen.state.free is False
+    free["value"] = True
+    assert screen.state.word == "unloaded"
+    assert unload_state("Qwen", 8099, False, 1.2).detail.endswith("8099 to be free")
+    assert unload_state("Qwen", 8099, True, 1.2).word == "unloaded"
+
+
+def test_unload_screen_renders_the_unloading_state() -> None:
+    screen = UnloadScreen("Qwen", port=8099, probe=lambda port: True, id="page-unload", classes="page")
+
+    async def check() -> None:
+        async with Host(screen).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.3)
+            screen.reload()
+            await pilot.pause()
+            check_geometry(pilot.app, 80, 24)
+            assert "UNLOADING" in "\n".join(render_lines(pilot.app))
+
+    asyncio.run(check())
+
+
+# --------------------------------------------------------------------------
+# Repair round 1: the load view reaches an end by itself
+# --------------------------------------------------------------------------
+def _web(state: dict, calls: list | None = None, port: int = 8099):
+    """A tiny stand-in for the server service the load view reads."""
+    from types import SimpleNamespace
+
+    def stop():
+        if calls is not None:
+            calls.append("stop")
+        from hyperlab.actions import ActionResult
+
+        return ActionResult(True, "stopped the server (pid 4242)")
+
+    return SimpleNamespace(
+        feed_lines=lambda limit=200: list(state.get("lines", [])),
+        snapshot=lambda: SimpleNamespace(
+            state=state.get("state", "starting"),
+            detail=state.get("detail", ""),
+            port=port,
+        ),
+        check_health=lambda: SimpleNamespace(
+            state=state.get("state", "starting"), detail=state.get("detail", "")
+        ),
+        stop=stop,
+    )
+
+
+def test_the_load_view_follows_the_feed_and_closes_when_ready() -> None:
+    state = {"state": "starting", "lines": ["load: 20% (weights)"]}
+    screen = LoadScreen.for_launch(_web(state), {"title": "Qwen"}, "Qwen")
+
+    async def check() -> None:
+        async with Host(screen).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.7)
+            assert screen.state.percent == 20
+            state["lines"] = ["load: 20% (weights)", "load: 55% (weights)"]
+            await pilot.pause(0.7)
+            assert screen.state.percent == 55
+            state["state"] = "ready"
+            await pilot.pause(0.8)
+            assert screen.closed is True
+            assert screen.last_message == "Qwen is ready on port 8099"
+            assert screen.state.word == "ready"
+
+    asyncio.run(check())
+
+
+def test_the_load_view_closes_with_one_sentence_when_the_start_fails() -> None:
+    state = {"state": "starting", "lines": ["load: 8% (weights)"]}
+    screen = LoadScreen.for_launch(_web(state), {"title": "Qwen"}, "Qwen")
+
+    async def check() -> None:
+        async with Host(screen).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.2)
+            state["state"] = "failed"
+            state["detail"] = "the engine exited (code 1)"
+            await pilot.pause(0.8)
+            assert screen.closed is True
+            assert screen.last_message == (
+                "the start failed: the engine exited (code 1)"
+            )
+
+    asyncio.run(check())
+
+
+def test_a_tab_digit_closes_the_load_view_and_opens_that_tab() -> None:
+    from textual.widgets import Static
+
+    from hyperlab.components import Dialog  # noqa: F401 - imported for parity
+    from hyperlab.pages.onboarding.host import PageScreen
+
+    class TabHost(Host):
+        def __init__(self, widget) -> None:
+            super().__init__(widget)
+            self.tabs: list[int] = []
+            self.sentences: list[str] = []
+
+        def action_show_index(self, number: int) -> None:
+            self.tabs.append(int(number))
+
+        def show_toast(self, message: object, *, error: bool = False) -> str:
+            self.sentences.append(str(message))
+            return str(message)
+
+        def _focus_page(self, *args, **kwargs) -> None:  # noqa: ANN002, ANN003
+            return None
+
+    state = {"state": "starting", "lines": []}
+    screen = LoadScreen.for_launch(_web(state), {"title": "Qwen"}, "Qwen")
+    app = TabHost(Static(""))
+
+    async def check() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            pushed = PageScreen(screen, screen_key="load")
+            app.push_screen(pushed)
+            await pilot.pause(0.3)
+            assert app.screen is pushed
+            await pilot.press("3")
+            await pilot.pause(0.2)
+            assert app.tabs == [3]
+            assert app.screen is not pushed
+
+    asyncio.run(check())
+
+
+def test_cancel_on_the_load_view_stops_the_server() -> None:
+    calls: list = []
+    state = {"state": "starting", "lines": ["load: 3% (weights)"]}
+    screen = LoadScreen.for_launch(_web(state, calls), {"title": "Qwen"}, "Qwen")
+
+    async def check() -> None:
+        async with Host(screen).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.2)
+            screen.action_cancel()
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ == "Dialog"
+            await pilot.press("y")
+            await pilot.pause(0.2)
+            assert calls == ["stop"]
+            assert screen.closed is True
+            assert "stopped the server" in screen.last_message
+            assert screen.model.cancelled is True
+
+    asyncio.run(check())
+
+
+def test_backspace_leaves_the_task_and_a_digit_is_refused_out_loud() -> None:
+    model = running_model()
+    page = TaskPage(model, id="page-task", classes="page")
+
+    async def check() -> None:
+        async with Host(page).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            await pilot.press("3")
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ != "Dialog"
+            assert "tab bar returns" in page.last_message
+            await pilot.press("backspace")
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ == "Dialog"
+            await pilot.press("n")
+            await pilot.pause()
+            assert page.left is False
+
+    asyncio.run(check())
+
+def test_the_load_view_shows_a_real_elapsed_time() -> None:
+    """One monotonic start; never a wall-clock number dressed as a duration."""
+    screen = LoadScreen.for_launch(_web({"state": "starting"}), {"title": "Qwen"}, "Qwen")
+
+    async def check() -> None:
+        async with Host(screen).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.7)
+            elapsed = screen.state.elapsed
+            assert elapsed.count(":") == 1, elapsed
+            minutes, seconds = elapsed.split(":")
+            assert minutes == "0" and 0 <= int(seconds) < 60, elapsed
+            assert screen.query_one("#load-elapsed") is not None
+
+    asyncio.run(check())

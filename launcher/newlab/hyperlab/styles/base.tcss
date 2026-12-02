@@ -1,0 +1,446 @@
+/* Resets and global rules only. Values come from theme variables. */
+
+Screen {
+    background: $surface;
+    color: $on-surface;
+    scrollbar-size: 0 0;
+    /* The window never scrolls: the chrome rows stay fixed. */
+    overflow: hidden;
+}
+
+/* The terminal already draws the one scrollbar.  No widget paints a second
+   one, at the screen or the container level, with no page-local exception. */
+Screen * {
+    scrollbar-size: 0 0;
+}
+
+#root {
+    height: 1fr;
+    background: transparent;
+}
+
+/* --- exact chrome rows -------------------------------------------------- */
+#header-line,
+#tab-bar,
+#run-bar {
+    height: 1;
+    padding: 0;
+    background: transparent;
+}
+
+#header-rule {
+    height: 1;
+    padding: 0;
+    color: $rule-line;
+    background: transparent;
+}
+
+#bottom-line {
+    height: 1;
+    padding: 0;
+    background: transparent;
+}
+
+/* --- page host --------------------------------------------------------- */
+/* One scroll context per page: the host never scrolls, the page does.  That
+   is what stops the second, nested scrollbar the owner saw. */
+#page-host {
+    width: 1fr;
+    height: 1fr;
+    padding: 0;
+    overflow: hidden;
+    scrollbar-size: 0 0;
+    background: transparent;
+}
+
+.page {
+    width: 1fr;
+    height: 1fr;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-size: 0 0;
+    background: transparent;
+}
+
+/* The report body: two cells of gutter, then the 12-cell label grid.  This
+   lives here because a bare class selector in a widget's DEFAULT_CSS is not
+   matched against the widget itself. */
+.report {
+    height: auto;
+    width: 1fr;
+    padding-left: $space-2;
+}
+
+.report .kv .label {
+    width: 12;
+    margin-right: $space-2;
+}
+
+.report .kv .value {
+    width: 1fr;
+    text-wrap: wrap;
+}
+
+.report .section-head {
+    margin-bottom: 0;
+}
+
+/* The shell owns the page title, the status line and the rule.  Pushed
+   screens keep their own head; a page in the host does not repeat it. */
+#page-host .page-head {
+    display: none;
+}
+
+.page-head {
+    height: 1;
+    margin-bottom: $space-1;
+}
+
+.page-head .title {
+    width: auto;
+    margin-right: $space-2;
+    text-style: bold;
+    color: $on-surface;
+}
+
+.page-head .subtitle {
+    width: 1fr;
+    content-align: left middle;
+    color: $on-surface-variant;
+}
+
+.title {
+    text-style: bold;
+    color: $on-surface;
+}
+
+.subtitle {
+    color: $on-surface-variant;
+}
+
+.caption {
+    color: $on-surface-variant;
+}
+
+.note {
+    color: $on-surface-variant;
+}
+
+/* --- the one type scale ------------------------------------------------ */
+/* One class per role in tokens/type.py.  A page picks a role; it never
+   re-invents the weight or the colour beside it. */
+.type-display {
+    text-style: bold;
+    color: $on-surface;
+}
+
+.type-stat {
+    text-style: bold;
+    color: $primary;
+}
+
+.type-title {
+    text-style: bold;
+    color: $on-surface;
+}
+
+.type-subtitle {
+    color: $on-surface-variant;
+}
+
+.type-body {
+    color: $on-surface;
+}
+
+.type-caption {
+    text-style: dim;
+    color: $on-surface-variant;
+}
+
+.type-label {
+    color: $on-surface-variant;
+}
+
+/* A name that is too long ends in one ellipsis, never a second line. */
+.ellipsis {
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    overflow: hidden;
+}
+
+/* --- the text report: sections, key/value rows, rules ------------------ */
+.section {
+    height: auto;
+    width: 1fr;
+    margin-top: $space-1;
+    background: transparent;
+}
+
+.section .section-head {
+    height: 1;
+    width: 1fr;
+    margin-bottom: $space-1;
+    color: $on-surface;
+    text-style: bold;
+}
+
+.kv {
+    height: auto;
+    width: 1fr;
+}
+
+.kv .label {
+    width: 12;
+    height: auto;
+    margin-right: $space-2;
+    color: $on-surface-variant;
+}
+
+.kv .value {
+    width: 1fr;
+    height: auto;
+    color: $on-surface;
+    text-wrap: wrap;
+}
+
+.kv .note {
+    color: $on-surface-variant;
+}
+
+.rule {
+    height: 1;
+    width: 1fr;
+    color: $outline-variant;
+}
+
+/* --- generic page grids (pages that still use a grid of blocks) -------- */
+.panel-grid {
+    layout: grid;
+    grid-size: 2;
+    grid-columns: 1fr 1fr;
+    grid-gutter: $space-1 $space-2;
+    height: auto;
+    width: 1fr;
+}
+
+.stat-grid {
+    layout: grid;
+    grid-size: 2;
+    grid-gutter: $space-1 $space-2;
+    height: auto;
+    width: 1fr;
+}
+
+.form {
+    height: auto;
+}
+
+.rows-one {
+    height: auto;
+}
+
+.empty-wrap {
+    height: 1fr;
+    align: center middle;
+}
+
+/* --- width classes: panels per row ------------------------------------ */
+Screen.-compact .panel-grid {
+    grid-size: 1;
+    grid-columns: 1fr;
+    grid-gutter: $space-1;
+}
+
+Screen.-regular .panel-grid {
+    grid-size: 2;
+    grid-columns: 1fr 1fr;
+}
+
+Screen.-wide .panel-grid {
+    grid-size: 3;
+    grid-columns: 1fr 1fr 1fr;
+}
+
+Screen.-ultra .panel-grid {
+    grid-size: 4;
+    grid-columns: 1fr 1fr 1fr 1fr;
+    grid-gutter: $space-2 $space-3;
+}
+
+/* --- height classes ---------------------------------------------------- */
+Screen.-short .panel-subtitle {
+    display: none;
+}
+
+Screen.-tall Panel.-secondary {
+    display: block;
+}
+
+/* --- below the supported minimum --------------------------------------- */
+#too-small {
+    display: none;
+    width: 1fr;
+    height: 1fr;
+    content-align: center middle;
+    color: $on-surface;
+}
+
+Screen.-too-small #header-line,
+Screen.-too-small #tab-bar,
+Screen.-too-small #run-bar,
+Screen.-too-small #header-rule,
+Screen.-too-small #page-host,
+Screen.-too-small #toast-line,
+Screen.-too-small #hint-row,
+Screen.-too-small #bottom-line {
+    display: none;
+}
+
+Screen.-too-small #too-small {
+    display: block;
+}
+
+/* The page's own keys stay visible in every view: they are the only map of
+   what Enter does here. */
+
+/* --- lists: the accent marks the cursor, never paints a solid bar ------ */
+DataTable {
+    height: auto;
+    max-height: 20;
+    width: 1fr;
+    background: transparent;
+    scrollbar-size: 0 0;
+}
+
+DataTable > .datatable--header {
+    background: transparent;
+    color: $on-surface-variant;
+    text-style: bold;
+}
+
+DataTable > .datatable--cursor {
+    background: $primary-container;
+    color: $on-primary-container;
+    text-style: bold;
+}
+
+ListRow.-selected {
+    background: $primary-container;
+    color: $on-primary-container;
+}
+
+/* --- the five states, each a word plus a token colour ----------------- */
+/* ready, running, loading, blocked and failed.  No new hue: every rule
+   names a palette role, so all four themes keep the same meaning. */
+.state-ready {
+    color: $ok;
+}
+
+.state-running,
+.state-loading {
+    color: $warning;
+}
+
+.state-blocked {
+    color: $text-disabled;
+}
+
+.state-failed {
+    color: $error;
+}
+
+/* The cursor row is the selected row: one accent fill, the same on every
+   page that owns a cursor. */
+.sel-row.cursor-row,
+.sel-row.-cursor {
+    background: $primary-container;
+    transition: background $motion-highlight;
+}
+
+.sel-row.cursor-row .label,
+.sel-row.cursor-row .value,
+.sel-row.cursor-row .note,
+.sel-row.-cursor .label,
+.sel-row.-cursor .value,
+.sel-row.-cursor .note {
+    color: $on-primary-container;
+}
+
+RichLog {
+    height: 1fr;
+    min-height: 8;
+    background: transparent;
+    padding: 0;
+    scrollbar-size: 0 0;
+}
+
+DataTable:focus,
+RichLog:focus {
+    border: none;
+}
+
+/* A focused control is marked with the accent border, never a new colour. */
+Input:focus {
+    border: $shape-soft $primary;
+}
+
+Input.-invalid {
+    border: $shape-soft $error;
+}
+
+.-disabled,
+.state-blocked {
+    color: $text-disabled;
+}
+
+/* --- breakpoint hooks -------------------------------------------------- */
+/* A block that only has room on a wide terminal says so with one class. */
+.only-wide {
+    display: none;
+}
+
+Screen.-wide .only-wide,
+Screen.-ultra .only-wide {
+    display: block;
+}
+
+/* Short terminals keep every value, and drop the one-line subtitles that
+   would otherwise push a value off the bottom row. */
+Screen.-short .optional-caption {
+    display: none;
+}
+
+/* The two actions an owner must always see.  They sit above the page scroll,
+   so no scroll position and no window size can hide them. */
+.action-bar {
+    height: 1;
+    padding: 0 $space-1;
+    background: transparent;
+    color: $on-surface;
+}
+
+.action-bar.-cursor {
+    background: $primary-container;
+    color: $on-primary-container;
+}
+
+/* The build action is the page's first category and the first row. */
+#engine-actions {
+    height: auto;
+    background: transparent;
+}
+
+#engine-actions .section-head {
+    text-style: bold;
+    color: $on-surface;
+}
+
+#engine-actions #row-build-run .value {
+    text-style: bold;
+    color: $primary;
+}
+
+#engine-actions #row-build-run .label {
+    text-style: bold;
+    color: $on-surface;
+}

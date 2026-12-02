@@ -9,9 +9,9 @@ NEWLAB_DIR = Path(__file__).resolve().parents[1]
 if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
-from strata_lab import brand  # noqa: E402
+from hyperlab import brand  # noqa: E402
 
-LAB = NEWLAB_DIR / "strata_lab"
+LAB = NEWLAB_DIR / "hyperlab"
 FORBIDDEN = ("HYPERSTRATA", "HyperStrata")
 
 

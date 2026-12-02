@@ -13,14 +13,14 @@ NEWLAB_DIR = Path(__file__).resolve().parents[1]
 if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
-from strata_lab.actions import ActionResult  # noqa: E402
-from strata_lab.app import StrataLab  # noqa: E402
+from hyperlab.actions import ActionResult  # noqa: E402
+from hyperlab.app import HyperLab  # noqa: E402
+from hyperlab.tokens import palette  # noqa: E402
 
 ACTIONS = {
     "engine": ("build", "start", "stop"),
     "models": ("scan", "select", "remove"),
     "server": ("start", "stop", "check_health"),
-    "heat": (),
     "logs": ("follow",),
     "settings": ("save", "update_from"),
 }
@@ -39,7 +39,7 @@ def run(coro):
 @pytest.mark.parametrize("page", ACTIONS)
 def test_page_exposes_reload_and_actions(page: str) -> None:
     async def check() -> None:
-        app = StrataLab()
+        app = HyperLab()
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             await pilot.press(KEYS[page])
@@ -68,19 +68,70 @@ def test_page_exposes_reload_and_actions(page: str) -> None:
     run(check())
 
 
-def test_theme_cycle_is_exactly_three_names() -> None:
+def test_the_theme_cycles_through_four_names_and_wraps() -> None:
     async def check() -> None:
-        app = StrataLab()
+        app = HyperLab()
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
-            seen = [app.theme]
-            for _ in range(2):
+            seen = [str(app.theme)]
+            for _ in range(4):
                 await pilot.press("t")
                 await pilot.pause()
-                seen.append(app.theme)
-            await pilot.press("t")
-            await pilot.pause()
-            assert tuple(seen) == ("hyper-dark", "hyper-light", "hyper-contrast")
-            assert app.theme == "hyper-dark"
+                seen.append(str(app.theme))
+            # T is a page key, not a shell key (owner order: the footer names
+            # only the showing page's keys), so the shell leaves it alone.
+            assert len(set(seen)) == 1
+            assert app.apply_theme(palette.next_theme(str(app.theme)), save=False) in palette.THEME_ORDER
+            seen = [str(app.theme)]
+            for _ in range(3):
+                seen.append(app.apply_theme(palette.next_theme(str(app.theme)), save=False))
+            assert set(seen) == set(palette.THEME_ORDER)
+            assert len(seen) == 4
+            assert app.apply_theme(palette.next_theme(str(app.theme)), save=False) == seen[0]
 
     run(check())
+
+
+class _FakeServer:
+    """The least a closing lab touches: is_alive and stop."""
+
+    def __init__(self) -> None:
+        self.alive = True
+        self.stopped = False
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+    def stop(self):
+        self.stopped = True
+        self.alive = False
+        return ActionResult(True, "stopped")
+
+
+def test_closing_unloads_unless_keep_running_was_on_at_close() -> None:
+    """The setting is read at close time, so toggling it mid-session works."""
+    app = HyperLab()
+    app.keep_running = False
+    app._leave_engine_running = False
+    app.server = _FakeServer()
+    app._stop_on_exit()
+    assert app.server.stopped, "a normal close must stop the server"
+
+    app.keep_running = True
+    app.server = _FakeServer()
+    app._stop_on_exit()
+    assert not app.server.stopped, "keep-running on must leave it alone"
+
+    # Quitting with the setting off must never leave an engine holding the card,
+    # even if the dialog offered the keep-running choice.
+    app.keep_running = False
+    stopped: list[bool] = []
+    app._stop_running = lambda: stopped.append(True)
+    app.exit = lambda *args, **kwargs: None
+    app._quit_answer("quit_leave")
+    assert stopped == [True]
+    # And the real stop path frees the server.
+    app.server = _FakeServer()
+    app._stop_running = HyperLab._stop_running.__get__(app)
+    app._stop_running()
+    assert app.server.stopped

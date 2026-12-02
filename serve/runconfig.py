@@ -14,6 +14,11 @@ import os
 import shutil
 from pathlib import Path
 
+
+class ConfigBusy(OSError):
+    """The config could not be replaced: on Windows another program holds the file open (the answer is HTTP 409)."""
+
+
 # (key, kind, help).  kind: "bool", "int>=0", "num>=0", ("enum", values), "names", or ("sampling", check) for a key
 # of the "sampling" block, ("arg", flag) for an engine option kept in "args".
 EDITABLE = [
@@ -175,7 +180,14 @@ def save(path: str | Path, cfg: dict) -> Path:
     shutil.copyfile(path, bak)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        os.replace(tmp, path)
+    except OSError as error:                            # Windows: the file is open in another program (no sharing)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise ConfigBusy("the config file is open in another program") from error
     return bak
 
 

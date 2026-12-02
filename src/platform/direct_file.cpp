@@ -3,6 +3,7 @@
 #include "strata/platform/aux_cpus.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -81,6 +82,12 @@ struct Req {
 
 struct DirectFile::Impl {
     HANDLE file = INVALID_HANDLE_VALUE;
+    // The same file reopened without FILE_FLAG_NO_BUFFERING, for a volume that refuses it (a sector size above
+    // 4096, or a filter driver): the buffered twin of `file`, and the POSIX EINVAL/EOPNOTSUPP fallback's match.
+    HANDLE buffered_file = INVALID_HANDLE_VALUE;
+    std::atomic<bool> use_buffered{false};
+    std::mutex reopen_mu;               // guards the switch to buffered_file
+    std::wstring wpath;
     HANDLE port = nullptr;
     uint64_t size = 0;
     std::mutex mu;                      // everything below
@@ -103,25 +110,46 @@ struct DirectFile::Impl {
         return r;
     }
 
+    /// The volume refused an unbuffered read: open the same file once more without FILE_FLAG_NO_BUFFERING and
+    /// use it from here on.  The alignment contract is unchanged; only the cache flag differs.  False when the
+    /// reopened handle cannot be made, in which case the read's own error is reported.
+    bool ensure_buffered() {
+        std::lock_guard<std::mutex> rl(reopen_mu);
+        if (use_buffered.load(std::memory_order_relaxed)) return true;
+        HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        if (CreateIoCompletionPort(h, port, 0, 1) == nullptr) { CloseHandle(h); return false; }
+        buffered_file = h;
+        use_buffered.store(true, std::memory_order_release);   // the handle above is published by this store
+        return true;
+    }
+
     void issue(const Pending& p) {
         Req* r;
         {
             std::lock_guard<std::mutex> lk(mu);
             r = take();
         }
-        std::memset(&r->ov, 0, sizeof r->ov);
-        r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
-        r->ov.OffsetHigh = (DWORD) (p.offset >> 32);
-        r->tag = p.tag;
-        if (!ReadFile(file, p.buffer, p.length, nullptr, &r->ov)) {
+        bool retried = false;
+        for (;;) {
+            HANDLE h = use_buffered.load(std::memory_order_acquire) ? buffered_file : file;
+            std::memset(&r->ov, 0, sizeof r->ov);
+            r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
+            r->ov.OffsetHigh = (DWORD) (p.offset >> 32);
+            r->tag = p.tag;
+            if (ReadFile(h, p.buffer, p.length, nullptr, &r->ov)) return;
             const DWORD e = GetLastError();
-            if (e != ERROR_IO_PENDING) {
-                std::lock_guard<std::mutex> lk(mu);
-                free_reqs.push_back(r);
-                // at or past end of file: a zero-byte completion; anything else: a failed one
-                immediate.push_back(Completion{p.tag, 0, e == ERROR_HANDLE_EOF});
-                PostQueuedCompletionStatus(port, 0, 0, nullptr);   // wake a waiter to collect it
-            }
+            if (e == ERROR_IO_PENDING) return;
+            // ERROR_INVALID_PARAMETER: this volume will not take NO_BUFFERING.  Reopen once, buffered, and retry;
+            // a second refusal is a real error.
+            if (e == ERROR_INVALID_PARAMETER && !retried && ensure_buffered()) { retried = true; continue; }
+            std::lock_guard<std::mutex> lk(mu);
+            free_reqs.push_back(r);
+            // at or past end of file: a zero-byte completion; anything else: a failed one
+            immediate.push_back(Completion{p.tag, 0, e == ERROR_HANDLE_EOF});
+            PostQueuedCompletionStatus(port, 0, 0, nullptr);   // wake a waiter to collect it
+            return;
         }
     }
 
@@ -177,6 +205,7 @@ bool DirectFile::open(const std::string& path, std::string& err) {
         return false;
     }
     impl_->size = (uint64_t) sz.QuadPart;
+    impl_->wpath = wpath;   // kept for the buffered reopen a volume may need
     impl_->port = CreateIoCompletionPort(impl_->file, nullptr, 0, 1);
     if (impl_->port == nullptr) {
         err = "DirectFile: CreateIoCompletionPort failed (error " + std::to_string(GetLastError()) + ")";
@@ -194,8 +223,12 @@ void DirectFile::close() {
     impl_->stop_pool();
     if (impl_->port != nullptr) CloseHandle(impl_->port);
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
+    if (impl_->buffered_file != INVALID_HANDLE_VALUE) CloseHandle(impl_->buffered_file);
     impl_->port = nullptr;
     impl_->file = INVALID_HANDLE_VALUE;
+    impl_->buffered_file = INVALID_HANDLE_VALUE;
+    impl_->use_buffered.store(false, std::memory_order_relaxed);
+    impl_->wpath.clear();
     impl_->size = 0;
     impl_->immediate.clear();
     impl_->queue.clear();

@@ -3,6 +3,7 @@ bench/prompts/** -text
 
 # launchers keep their platform line endings wherever the repository is cloned
 *.sh text eol=lf
+*.command text eol=lf
 *.bat text eol=crlf
 
 # Byte-checked upstream GDN copy and its imported helpers.

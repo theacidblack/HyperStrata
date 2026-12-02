@@ -1,0 +1,377 @@
+"""The model family table.  Pure data; no file is read here.
+
+One row per family.  Every GGUF arch name, preset family name, display name,
+KV format and per-arch policy the lab knows lives in :data:`ARCH_TABLE`, so a
+fourth family is one row plus its presets.
+
+Ported from the archived PowerShell lab (``legacy/lab/archs.ps1``).  The KV
+list for Inkling 2 is narrowed to ``q4_0`` here: the workspace rule says its
+q8_0 and fp16 lanes have not landed yet, and the editor refuses the others.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+ARCH_KV_ACCEPTED: tuple[str, ...] = ("q4_0", "q8_0", "fp16")
+"""The KV formats the engine accepts at all.  A row may offer a subset."""
+
+
+@dataclass(frozen=True)
+class ArchRow:
+    """One family, in the shape the legacy table used."""
+
+    family: str
+    name: str
+    archs: tuple[str, ...]
+    scan_names: tuple[str, ...]
+    preset_family: str
+    preset_aliases: tuple[str, ...] = ()
+    kv_formats: tuple[str, ...] = ARCH_KV_ACCEPTED
+    cache_bias: bool = False
+    mtp: bool = False
+    batch: bool = True
+    draft: tuple[str, ...] = ()
+    vision: bool = False
+    no_vision: tuple[str, ...] = ()
+    preserve_thinking: bool = False
+    gdn_mma: bool = False
+    ram_experts: str = ""
+    tail_skip: str = "2"
+    window: str = "1"
+    lookup: str = "0"
+    attn_requant: str = ""
+    loop_bf16: str = ""
+    refused: tuple[str, ...] = ()
+    refused_note: str = ""
+    guess: tuple[tuple[str, str], ...] = ()
+    blurbs: dict[str, str] = field(default_factory=dict)
+    match_words: tuple[str, ...] = ()
+    flags: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    loop_from: int = 0
+    loop_to: int = 0
+    loop_runs: int = 0
+
+
+ARCH_TABLE: tuple[ArchRow, ...] = (
+    ArchRow(
+        family="qwen36",
+        name="Qwen3.6",
+        archs=("qwen35moe", "clover_moe"),
+        scan_names=("qwen35moe", "clover_moe"),
+        preset_family="qwen36",
+        preset_aliases=("tiel36",),
+        kv_formats=("q4_0", "q8_0", "fp16"),
+        cache_bias=True,
+        mtp=True,
+        batch=True,
+        draft=("mtp", "file"),
+        vision=True,
+        no_vision=("clover_moe",),
+        preserve_thinking=True,
+        gdn_mma=True,
+        ram_experts="-1",
+        tail_skip="2",
+        window="8",
+        lookup="2",
+        attn_requant="",
+        loop_bf16="",
+        guess=(
+            (r"(?i)tiel", "tiel36"),
+            (r"(?i)qwen3\.6|qwen36|kat-coder|kat-agent", "qwen36"),
+        ),
+        blurbs={
+            "qwen36": ": Qwen 3.6 35B A3B, native MTP draft, vision when an mmproj is paired",
+            "tiel36": ": Cyber-Tiel coder distill of Qwen 3.6, native MTP draft",
+        },
+        match_words=("qwen", "tiel", "kat"),
+        flags={
+            "--cache-bias": ("qwen35moe",),
+            "--layer-split": ("qwen35moe", "clover_moe"),
+        },
+    ),
+    ArchRow(
+        family="flint",
+        name="Flint",
+        archs=("flint",),
+        scan_names=("flint",),
+        preset_family="flint",
+        kv_formats=("q4_0", "q8_0", "fp16"),
+        cache_bias=False,
+        mtp=False,
+        batch=True,
+        draft=(),
+        vision=False,
+        no_vision=(),
+        preserve_thinking=False,
+        gdn_mma=False,
+        ram_experts="",
+        tail_skip="2",
+        window="1",
+        lookup="0",
+        attn_requant="",
+        loop_bf16="",
+        guess=((r"(?i)flint", "flint"),),
+        blurbs={
+            "flint": ": Flint 40B A2.5B MoE, text only, no draft block, temp 0.6",
+        },
+        match_words=("flint",),
+        flags={
+            "--layer-split": ("flint",),
+        },
+    ),
+    ArchRow(
+        family="inkling2",
+        name="Inkling 2",
+        archs=("inkling2",),
+        scan_names=("inkling2",),
+        preset_family="inkling2",
+        kv_formats=("q4_0",),
+        cache_bias=False,
+        mtp=False,
+        batch=False,
+        draft=("file",),
+        vision=True,
+        no_vision=(),
+        preserve_thinking=False,
+        gdn_mma=False,
+        ram_experts="",
+        tail_skip="2",
+        window="1",
+        lookup="2",
+        attn_requant="q5_0",
+        loop_bf16="on",
+        refused=("inkling2_loop",),
+        refused_note=(
+            "Inkling 2 Mini runs the 48-layer official file; "
+            "the 24-layer loop file is a different model"
+        ),
+        guess=((r"(?i)inkling", "inkling2"),),
+        blurbs={
+            "inkling2": (
+                ": Inkling 2 Mini, loop layout, KV q4_0, q8_0 or fp16 "
+                "(q8_0 and fp16 are opt-in)"
+            )
+        },
+        match_words=("inkling",),
+        flags={
+            "--attn-requant": ("inkling2",),
+            "--loop-bf16": ("inkling2",),
+        },
+        loop_from=6,
+        loop_to=18,
+        loop_runs=3,
+    ),
+)
+
+FAMILY_NAMES: tuple[str, ...] = tuple(row.family for row in ARCH_TABLE)
+
+
+def arch_table() -> tuple[ArchRow, ...]:
+    """Every row, in table order."""
+    return ARCH_TABLE
+
+
+def arch_row(key: str) -> ArchRow | None:
+    """One row for any name: family, GGUF arch, preset family or alias."""
+    if not key:
+        return None
+    probe = str(key).strip()
+    for row in ARCH_TABLE:
+        if probe == row.family or probe == row.preset_family:
+            return row
+        if probe in row.archs or probe in row.preset_aliases:
+            return row
+    return None
+
+
+def family_for_arch(arch: str) -> str:
+    """The canonical family for a GGUF arch name, or "" when unknown."""
+    if not arch:
+        return ""
+    for row in ARCH_TABLE:
+        if arch in row.archs:
+            return row.family
+    return ""
+
+
+def family_names() -> tuple[str, ...]:
+    """Every preset family name and alias, in table order."""
+    out: list[str] = []
+    for row in ARCH_TABLE:
+        out.append(row.preset_family)
+        out.extend(row.preset_aliases)
+    return tuple(out)
+
+
+def display_name(key: str) -> str:
+    """The display name for a family, arch, preset family or alias."""
+    row = arch_row(key)
+    return row.name if row else ""
+
+
+def is_known_arch(arch: str) -> bool:
+    return bool(arch) and any(arch in row.archs for row in ARCH_TABLE)
+
+
+def scan_names() -> tuple[str, ...]:
+    """Every arch string a model scan may create, in table order."""
+    out: list[str] = []
+    for row in ARCH_TABLE:
+        out.extend(row.scan_names)
+    return tuple(out)
+
+
+def test_scan_arch(arch: str) -> bool:
+    return bool(arch) and arch in scan_names()
+
+
+def arch_flag_name(key: str) -> str:
+    """The engine arch a flag row is matched against, or ""."""
+    row = arch_row(key)
+    return row.archs[0] if row else ""
+
+
+def kv_formats(key: str) -> tuple[str, ...]:
+    """The KV formats a family offers, q4_0 first; q4_0 when unknown."""
+    row = arch_row(key)
+    return row.kv_formats if row else ("q4_0",)
+
+
+def test_vision(arch: str) -> bool:
+    """True when this arch takes a picture projector."""
+    row = arch_row(arch)
+    if row is None:
+        return False
+    if arch in row.no_vision:
+        return False
+    return row.vision
+
+
+def draft_kinds(arch: str) -> tuple[str, ...]:
+    """The draft kinds a family runs: "mtp", "file", both, or none."""
+    row = arch_row(arch)
+    return row.draft if row else ()
+
+
+def test_draft_file(arch: str) -> bool:
+    return "file" in draft_kinds(arch)
+
+
+def test_draft_mtp(arch: str) -> bool:
+    return "mtp" in draft_kinds(arch)
+
+
+def draft_why(arch: str) -> str:
+    """The sentence a family without a separate drafter gets."""
+    row = arch_row(arch)
+    if row is None:
+        return "this file's family is unknown, so no drafter is offered"
+    if not row.draft:
+        return (
+            "this family has no draft: "
+            + row.name
+            + " has no MTP block and the engine runs no separate drafter for it"
+        )
+    if "file" not in row.draft:
+        return "this family drafts only from its own MTP block; a separate file is not used"
+    return ""
+
+
+def is_refused(arch: str) -> bool:
+    if not arch:
+        return False
+    return any(arch in row.refused for row in ARCH_TABLE)
+
+
+def refused_note(arch: str) -> str:
+    for row in ARCH_TABLE:
+        if arch in row.refused:
+            return row.refused_note
+    return ""
+
+
+def guess_family(name: str) -> str:
+    """The preset family a discovered file's name suggests, else ""."""
+    if not name:
+        return ""
+    for row in ARCH_TABLE:
+        for pattern, preset in row.guess:
+            if re.search(pattern, name):
+                return preset
+    return ""
+
+
+def flag_archs(arch: str, flag: str) -> tuple[str, ...]:
+    """The arch strings that show one flag, else ()."""
+    row = arch_row(arch)
+    if row is None or not flag:
+        return ()
+    return row.flags.get(flag, ())
+
+
+def match_words() -> tuple[str, ...]:
+    out: list[str] = []
+    for row in ARCH_TABLE:
+        out.extend(row.match_words)
+    return tuple(out)
+
+
+def blurb(key: str) -> str:
+    row = arch_row(key)
+    if row is None:
+        return ""
+    if key in row.blurbs:
+        return row.blurbs[key]
+    return row.blurbs.get(row.preset_family, "")
+
+
+def list_text(names: tuple[str, ...] | list[str]) -> str:
+    """'a, b or c' from a name list, as the legacy lab wrote it."""
+    values = list(names)
+    if not values:
+        return ""
+    if len(values) == 1:
+        return values[0]
+    return ", ".join(values[:-1]) + " or " + values[-1]
+
+
+def scan_text() -> str:
+    return list_text(list(scan_names()))
+
+
+def family_text() -> str:
+    return list_text(list(family_names()))
+
+
+__all__ = [
+    "ARCH_KV_ACCEPTED",
+    "ARCH_TABLE",
+    "ArchRow",
+    "FAMILY_NAMES",
+    "arch_flag_name",
+    "arch_row",
+    "arch_table",
+    "blurb",
+    "display_name",
+    "draft_kinds",
+    "draft_why",
+    "family_for_arch",
+    "family_names",
+    "family_text",
+    "flag_archs",
+    "guess_family",
+    "is_known_arch",
+    "is_refused",
+    "kv_formats",
+    "list_text",
+    "match_words",
+    "refused_note",
+    "scan_names",
+    "scan_text",
+    "test_draft_file",
+    "test_draft_mtp",
+    "test_scan_arch",
+    "test_vision",
+]

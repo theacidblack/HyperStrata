@@ -1,0 +1,232 @@
+"""Presets: the shipped ``presets.json`` and the user's own beside the catalog.
+
+Ported from ``legacy/lab/presets.ps1``.  A preset is the tuning half of a
+launcher (context, sampling, batch, cache); the file path, name, title, arch and
+port are never part of it.  The shipped file is read, never edited.  A preset
+the user saves lives beside the runtime catalog, in the lab's own folder.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from . import archs, args, catalog_store
+
+_PRESET_FIELDS: tuple[str, ...] = (
+    "ctx",
+    "kv",
+    "kv_whole",
+    "kv_rotate",
+    "temp",
+    "top_p",
+    "top_k",
+    "min_p",
+    "presence",
+    "preserve_thinking",
+    "batch",
+    "window",
+    "tail_skip",
+    "swaps",
+    "threads",
+    "ram_experts",
+    "vram_reserve",
+    "phase_prefill",
+    "phase_decode",
+    "extra",
+)
+
+
+def _lab(lab: Any = None) -> Any:
+    if lab is not None:
+        return lab
+    from hyperlab import catalog
+
+    return catalog.paths()
+
+
+def preset_file(lab: Any = None) -> Path:
+    """The shipped presets file (read only)."""
+    base = _lab(lab)
+    path = getattr(base, "presets_file", None)
+    if path:
+        return Path(path)
+    return Path(base.models_file).parent / "presets.json"
+
+
+def user_preset_file(lab: Any = None) -> Path:
+    """A preset the user saves lives beside the catalog."""
+    base = _lab(lab)
+    path = getattr(base, "user_presets_file", None)
+    if path:
+        return Path(path)
+    return Path(base.runtime_models_file).parent / "presets.json"
+
+
+def read_presets(path: str | Path) -> tuple[list[dict[str, Any]], str]:
+    """Read one preset array; a missing or damaged file is an empty list."""
+    state = catalog_store.read_json_state(path)
+    if not state.exists:
+        return [], f"missing: {Path(path).name}"
+    if not state.ok:
+        return [], f"unreadable: {Path(path).name} ({state.reason})"
+    raw = state.json
+    if isinstance(raw, dict):
+        raw = raw.get("presets", [])
+    if not isinstance(raw, list):
+        return [], f"unreadable: {Path(path).name} (not a list)"
+    rows = [row for row in raw if isinstance(row, dict)]
+    return rows, f"{len(rows)} preset(s) from {Path(path).name}"
+
+
+def _family(key: str) -> str:
+    row = archs.arch_row(key)
+    return row.family if row else str(key or "")
+
+
+def list_presets(lab: Any = None, family: str = "") -> list[dict[str, Any]]:
+    """The presets for one family: the shipped list, user rows winning by name."""
+    if not family:
+        return []
+    base = _lab(lab)
+    shipped, _ = read_presets(preset_file(base))
+    user, _ = read_presets(user_preset_file(base))
+    fam = _family(family)
+    mine = [row for row in user if str(row.get("family") or "") == fam]
+    out: list[dict[str, Any]] = []
+    for preset in shipped:
+        if str(preset.get("family") or "") != fam:
+            continue
+        replace = next(
+            (row for row in mine if str(row.get("name") or "") == str(preset.get("name") or "")),
+            None,
+        )
+        out.append(replace or preset)
+    for preset in mine:
+        name = str(preset.get("name") or "")
+        if not any(str(row.get("name") or "") == name for row in out):
+            out.append(preset)
+    return out
+
+
+def default_preset(lab: Any = None, family: str = "") -> dict[str, Any] | None:
+    presets = list_presets(lab, family)
+    return presets[0] if presets else None
+
+
+def arch_template(lab: Any = None, arch: str = "") -> dict[str, Any] | None:
+    """The preset for an engine arch.  An alias resolves through the table."""
+    base = _lab(lab)
+    rows, _ = read_presets(preset_file(base))
+    flag_arch = archs.arch_flag_name(arch) or arch
+    if flag_arch:
+        for preset in rows:
+            if str(preset.get("arch") or "") == flag_arch:
+                return preset
+    fam = archs.family_for_arch(arch)
+    if not fam:
+        fam = _family(arch)
+    if not fam:
+        return None
+    for preset in rows:
+        if str(preset.get("family") or "") == fam:
+            return preset
+    return None
+
+
+def preset_fields_from_model(row: dict[str, Any]) -> dict[str, Any]:
+    """The tuning a launcher carries now, in the same shape presets.json uses."""
+    return {key: row.get(key, "") for key in _PRESET_FIELDS}
+
+
+def apply_preset(row: dict[str, Any], preset: dict[str, Any] | None) -> None:
+    """Lay a preset over a row and write the same values into its args map."""
+    if not row or not preset:
+        return
+    fields = preset.get("fields")
+    if not isinstance(fields, dict):
+        fields = {}
+    for key, value in fields.items():
+        row[key] = value
+    row["preset"] = str(preset.get("name") or "")
+    arch = str(row.get("arch") or "")
+    if not archs.is_known_arch(arch):
+        return
+    mapping = args.convert_args_to_map(row)
+    if not mapping:
+        mapping = args.new_model_flags(arch)
+    if mapping is None:
+        return
+    for name, field in args.ARG_FIELD_PAIRS.items():
+        if field not in row:
+            continue
+        value = args.arg_value(row.get(field))
+        if value == "":
+            mapping.pop(name, None)
+            continue
+        mapping[name] = value
+    prefill = args.arg_value(row.get("phase_prefill"))
+    decode = args.arg_value(row.get("phase_decode"))
+    if prefill and decode:
+        mapping["--phase-swap"] = f"{prefill},{decode}"
+    else:
+        mapping.pop("--phase-swap", None)
+    if "draft" in row:
+        mapping["--no-draft"] = "off" if args.row_on(row.get("draft")) else "on"
+    for name, field in (("--kv-whole", "kv_whole"), ("--kv-rotate", "kv_rotate")):
+        if row.get(field) is not None:
+            mapping[name] = "on" if args.row_on(row.get(field)) else "off"
+    row["extra"] = args.merge_extra_to_args(row, mapping)
+    args.apply_caps(row, mapping)
+    args.set_model_args(row, mapping)
+
+
+def save_user_preset(
+    lab: Any,
+    family: str,
+    name: str,
+    fields: dict[str, Any],
+    note: str = "saved from a launcher",
+) -> bool | catalog_store.WriteFailure:
+    """Save a preset under the launcher's family; the same name is replaced."""
+    if not name or not str(name).strip():
+        return False
+    base = _lab(lab)
+    path = user_preset_file(base)
+    existing, _ = read_presets(path)
+    fam = _family(family)
+    entry = {
+        "family": fam,
+        "name": str(name),
+        "note": note,
+        "fields": dict(fields),
+    }
+    out: list[dict[str, Any]] = []
+    replaced = False
+    for preset in existing:
+        if str(preset.get("family") or "") == fam and str(preset.get("name") or "") == entry["name"]:
+            out.append(entry)
+            replaced = True
+        else:
+            out.append(preset)
+    if not replaced:
+        out.append(entry)
+    try:
+        catalog_store.atomic_write(path, json.dumps(out, indent=2) + "\n")
+    except OSError as exc:
+        return catalog_store.write_failure(path, "the preset list", exc)
+    return True
+
+
+__all__ = [
+    "apply_preset",
+    "arch_template",
+    "default_preset",
+    "list_presets",
+    "preset_fields_from_model",
+    "preset_file",
+    "read_presets",
+    "save_user_preset",
+    "user_preset_file",
+]

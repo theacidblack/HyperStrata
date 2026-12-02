@@ -28,7 +28,8 @@ $folders = @("gpu", "isa", "arch", "quality", "speed", "overload", "edge", "prod
 # developer who built in a different one only has to pass -Full or copy the exe.
 $compiled = @(
     "gpu_lane_test", "cuda_arch_test", "lane_occupancy_test", "kv_footprint_test",
-    "quant_roundtrip_test", "numerics_test", "capacity_guard_test", "tdr_budget_test"
+    "quant_roundtrip_test", "numerics_test", "capacity_guard_test", "tdr_budget_test",
+    "vision_registry_test"
 )
 $exeNames = @("$compiled.exe", $compiled)
 $searchDirs = @(

@@ -1,6 +1,7 @@
 // src/core/pinned.cu - P2.S1: the pinned host arena and the parallel expert load.
 #include "strata/core/pinned.hpp"
 #include "strata/platform/memory.hpp"
+#include "strata/platform/utf8_path.hpp"
 
 #include <cuda_runtime.h>
 
@@ -692,7 +693,8 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
         // `fread` sees a request bigger than the stream buffer and passes it to `_read()`/
         // `ReadFile()` unchanged, so the chunk size reaches the disk.  Buffered, not `FILE_FLAG_NO_BUFFERING`:
         // the cache should still hold what it can.
-        FILE* f = std::fopen(path.c_str(), "rb");
+        // the pack path arrives as UTF-8; fopen_utf8 widens it on Windows and is std::fopen elsewhere
+        FILE* f = strata::platform::fopen_utf8(path.c_str(), "rb");
         if (f == nullptr) {
             std::lock_guard<std::mutex> g(err_mu);
             err = "cannot open " + path;

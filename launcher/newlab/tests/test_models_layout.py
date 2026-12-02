@@ -15,12 +15,12 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from gguf_stub import write_gguf  # noqa: E402
-from strata_lab import catalog  # noqa: E402
-from strata_lab.app import StrataLab  # noqa: E402
-from strata_lab.pages.models.panels.model_detail.panel import DetailPanel  # noqa: E402
-from strata_lab.services import models  # noqa: E402
+from hyperlab import catalog  # noqa: E402
+from hyperlab.app import HyperLab  # noqa: E402
+from hyperlab.pages.models.panels.model_detail.panel import DetailPanel  # noqa: E402
+from hyperlab.services import models  # noqa: E402
 
-HEADERS = ["NAME", "FAMILY", "QUANT", "SIZE", "STATE"]
+HEADERS = ["MODEL", "FAMILY", "SIZE", "STATE"]
 
 
 def make_lab(tmp: Path) -> catalog.LabPaths:
@@ -88,7 +88,7 @@ def test_models_page_fits_120x36_and_shows_five_headers(tmp_path: Path) -> None:
     lab = seed(tmp_path)
 
     async def check() -> None:
-        async with StrataLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
             await pilot.press("2")
             await pilot.pause(0.3)
             columns, rows = 120, 36
@@ -98,8 +98,10 @@ def test_models_page_fits_120x36_and_shows_five_headers(tmp_path: Path) -> None:
             labels = [column.label.plain for column in table.columns.values()]
             assert labels == HEADERS
             assert table.virtual_size.width <= table.size.width
-            header_lines = [line for line in render_lines(pilot.app) if "NAME" in line]
-            assert any(all(word in line for word in HEADERS) for line in header_lines)
+            header_lines = [
+                line for line in render_lines(pilot.app) if all(word in line for word in HEADERS)
+            ]
+            assert header_lines
 
             detail = pilot.app.query_one(DetailPanel)
             assert detail.region.bottom <= rows
@@ -112,19 +114,19 @@ def test_models_page_fits_80x24_and_drops_family_and_quant(tmp_path: Path) -> No
     lab = seed(tmp_path)
 
     async def check() -> None:
-        async with StrataLab(lab_paths=lab).run_test(size=(80, 24)) as pilot:
+        async with HyperLab(lab_paths=lab).run_test(size=(80, 24)) as pilot:
             await pilot.press("2")
             await pilot.pause(0.3)
             check_geometry(pilot.app, 80, 24)
 
             table = pilot.app.query_one("#models-table", DataTable)
             labels = [column.label.plain for column in table.columns.values()]
-            assert labels == ["NAME", "SIZE", "STATE"]
+            assert labels == ["MODEL", "FAMILY", "SIZE", "STATE"]
             assert table.virtual_size.width <= table.size.width
 
-            detail = pilot.app.query_one("#models-detail")
+            detail = pilot.app.query_one("#models-summary")
             text = str(detail.render())
-            assert "family" in text and "quant" in text
+            assert "ctx" in text
             assert detail.region.right <= 80
 
     asyncio.run(check())

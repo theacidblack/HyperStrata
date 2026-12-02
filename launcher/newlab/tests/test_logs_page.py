@@ -1,0 +1,613 @@
+"""Logs page: list peaks, open/close, copy, export, clear and remove."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+from pathlib import Path
+
+from textual.app import App, ComposeResult
+
+NEWLAB_DIR = Path(__file__).resolve().parents[1]
+if str(NEWLAB_DIR) not in sys.path:
+    sys.path.insert(0, str(NEWLAB_DIR))
+
+from hyperlab.pages.logs.page import LogsPage, export_name  # noqa: E402
+from hyperlab.pages.logs.panels.log_list.panel import row_text  # noqa: E402
+from hyperlab.pages.logs.tail import (  # noqa: E402
+    LogFollower,
+    format_peak,
+    log_peaks,
+)
+from hyperlab.tokens import palette  # noqa: E402
+from hyperlab.tokens.theme import build_themes  # noqa: E402
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+SERVER = "\n".join(
+    [
+        " load   experts loaded: in 8.4 s",
+        " ready  http://127.0.0.1:8080/v1",
+        " read      8,192 /   8,192     12.4 s     661 tok/s",
+        " answer      41 /     512      0.5 s    81.3 tok/s",
+        " req  8,192 0 12,410 ms 733 tok/s 94.5 tok/s",
+    ]
+)
+
+
+def write_logs(folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "m1.log").write_text(SERVER, encoding="utf-8")
+    (folder / "m1.engine.log").write_text("hyper: loaded in 8.4 s\n", encoding="utf-8")
+    (folder / "m1.previous.log").write_text("old run\n", encoding="utf-8")
+    (folder / "m2.log").write_text("second model\n", encoding="utf-8")
+    stamps = {"m1.log": 5000, "m1.engine.log": 6000, "m1.previous.log": 4000, "m2.log": 3000}
+    for name, stamp in stamps.items():
+        os.utime(folder / name, (stamp, stamp))
+
+
+class LogsApp(App):
+    CSS = """
+    .page { width: 1fr; height: 1fr; }
+    """
+    BINDINGS: list = []
+
+    def __init__(self, page: LogsPage) -> None:
+        super().__init__()
+        self.logs_page = page
+        self.current_page = "logs"
+        for theme in build_themes():
+            self.register_theme(theme)
+        self.theme = palette.DEFAULT_THEME
+
+    def compose(self) -> ComposeResult:
+        yield self.logs_page
+
+
+def mount(page: LogsPage, size: tuple[int, int] = (120, 36)):
+    return LogsApp(page).run_test(size=size)
+
+
+def page_for(folder: Path, **kwargs) -> LogsPage:
+    follower = LogFollower(folder)
+    follower.select()
+    return LogsPage(follower, id="page-logs", classes="page", **kwargs)
+
+
+# --------------------------------------------------------------------------
+# Peaks and the list
+# --------------------------------------------------------------------------
+def test_peaks_read_the_same_four_line_shapes(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    prefill, decode = log_peaks(tmp_path / "m1.log")
+    assert prefill == 733
+    assert decode == 94.5
+    assert format_peak(prefill) == "733.0"
+    assert format_peak(decode) == "94.5"
+    assert format_peak(None) == "-"
+
+    pair = tmp_path / "pair.log"
+    pair.write_text("request prompt 10 cached 0 output 5 prefill 900.0 tok/s decode 120.0 tok/s\n")
+    assert log_peaks(pair) == (900.0, 120.0)
+
+
+def test_log_list_rows_name_kind_model_size_and_both_peaks(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    follower = LogFollower(tmp_path)
+    entries = follower.files()
+    assert [entry.name for entry in entries][0] == "m1.engine.log"
+    text = row_text(entries[1], "Qwen test", 90)
+    assert "Qwen test" in text
+    assert "run" in text and "733" in text and "94.5" in text
+    engine = row_text(entries[0], "Qwen test", 90)
+    assert "engine" in engine
+
+
+# --------------------------------------------------------------------------
+# Copy / export
+# --------------------------------------------------------------------------
+def test_copy_sends_the_whole_file_through_the_clipboard(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    copied: list[str] = []
+    page = page_for(tmp_path, clipboard=copied.append)
+    result = page.copy_selected()
+    assert result.ok
+    assert copied and copied[0] == (tmp_path / "m1.engine.log").read_text(encoding="utf-8")
+
+
+def test_export_adds_numbered_suffixes_on_a_clash(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    page = page_for(tmp_path)
+    first = page.export_selected(str(out))
+    second = page.export_selected(str(out))
+    third = page.export_selected(str(out))
+    assert first.ok and second.ok and third.ok
+    assert (out / "m1.engine.log").is_file()
+    assert (out / "m1.engine-2.log").is_file()
+    assert (out / "m1.engine-3.log").is_file()
+    assert export_name(tmp_path / "m1.engine.log", out).name == "m1.engine-4.log"
+
+
+# --------------------------------------------------------------------------
+# Clear / remove and the running refusal
+# --------------------------------------------------------------------------
+def test_clear_and_remove_refuse_while_that_model_runs(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path, running_ids=lambda: {"m1"})
+    page.follower.select("m1.log")
+    assert page.remove_now().ok is False
+    assert (tmp_path / "m1.log").is_file()
+    assert page.clear_logs().ok is False
+    assert len(list(tmp_path.glob("*.log"))) == 4
+
+
+def test_remove_then_clear_delete_the_files(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path, running_ids=lambda: set())
+    page.follower.select("m2.log")
+    assert page.remove_now().ok
+    assert not (tmp_path / "m2.log").exists()
+    assert page.clear_logs().ok
+    assert list(tmp_path.glob("*.log")) == []
+
+
+def test_c_and_delete_ask_first(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path, running_ids=lambda: set())
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            await pilot.press("c")
+            await pilot.pause()
+            assert type(page.app.screen).__name__ == "Dialog"
+            await pilot.press("n")
+            await pilot.pause()
+            assert len(list(tmp_path.glob("*.log"))) == 4
+
+            await pilot.press("delete")
+            await pilot.pause()
+            assert type(page.app.screen).__name__ == "Dialog"
+            await pilot.press("y")
+            await pilot.pause()
+            assert len(list(tmp_path.glob("*.log"))) == 3
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# Viewer open / close, per-file h l and layout
+# --------------------------------------------------------------------------
+def test_enter_opens_escape_closes_and_h_l_step_files(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            assert page.open_viewer is False
+            await pilot.press("enter")
+            await pilot.pause()
+            assert page.open_viewer is True
+            first = page.follower.path
+            await pilot.press("l")
+            await pilot.pause()
+            assert page.follower.path != first
+            await pilot.press("h")
+            await pilot.pause()
+            assert page.follower.path == first
+            await pilot.press("escape")
+            await pilot.pause()
+            assert page.open_viewer is False
+
+    run(check())
+
+
+def test_a_hidden_logs_page_stops_the_follow_timer(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.2)
+            assert page._timer is not None  # noqa: SLF001
+            page.display = False
+            await pilot.pause(0.2)
+            assert page._timer is None  # noqa: SLF001
+            page.display = True
+            await pilot.pause(0.2)
+            assert page._timer is not None  # noqa: SLF001
+
+    run(check())
+
+
+def test_logs_page_renders_at_120x36_and_80x24(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+
+    async def check(size: tuple[int, int]) -> None:
+        page = page_for(tmp_path)
+        async with mount(page, size) as pilot:
+            await pilot.pause(0.3)
+            page.open_file(tmp_path / "m1.log")
+            await pilot.pause()
+            body = page.query_one("#logs-view")
+            assert body.region.right <= size[0]
+            assert body.virtual_size.width <= body.size.width
+            page.action_close()
+            await pilot.pause()
+            head = page.query_one("#log-list-head")
+            assert head.region.right <= size[0]
+
+    run(check((120, 36)))
+    run(check((80, 24)))
+
+
+def test_the_list_header_has_no_empty_column(tmp_path: Path) -> None:
+    """PREFILL and DECODE carry a value or a dash, never nothing, at both widths."""
+    from hyperlab.pages.logs.panels.log_list.panel import _name_width, list_header
+
+    write_logs(tmp_path)
+
+    async def check(size: tuple[int, int]) -> None:
+        page = page_for(tmp_path)
+        async with mount(page, size) as pilot:
+            await pilot.pause(0.2)
+            page.reload()
+            await pilot.pause(0.1)
+            width = page.list_panel._width()
+            header = str(page.query_one("#log-list-head").render())
+            for word in ("MODEL", "KIND", "PREFILL", "DECODE", "WHEN"):
+                assert word in header, (size, word, header)
+            assert "SIZE" not in header
+            assert header == list_header(width), (size, header, list_header(width))
+
+            name = _name_width(width)
+            prefill_at = name + 1 + 8 + 1
+            decode_at = prefill_at + 8 + 1
+            assert page.list_panel.rows, size
+            for text in page.list_panel.rows:
+                assert text[prefill_at:prefill_at + 8].strip(), (size, text)
+                assert text[decode_at:decode_at + 8].strip(), (size, text)
+            body = "\n".join(
+                strip.text for strip in pilot.app.screen._compositor.render_strips()
+            )
+            assert "PREFILL" in body, size
+            assert "DECODE" in body, size
+
+    run(check((120, 36)))
+    run(check((80, 24)))
+
+
+def test_no_log_files_prints_the_old_sentence_not_a_table(tmp_path: Path) -> None:
+    empty = tmp_path / "logs"
+    empty.mkdir()
+    page = page_for(empty)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            assert not page.query_one("#log-list-head").display
+            assert page.query_one("#logs-empty").display
+            assert str(page.query_one("#logs-empty").render()) == "No log yet."
+            assert "Start a model from Launchers" in str(
+                page.query_one("#logs-empty-note").render()
+            )
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# Repair round: the viewer scrolls, the poll keeps the offset, focus survives
+# --------------------------------------------------------------------------
+def big_log(folder: Path, lines: int = 600) -> Path:
+    path = folder / "big.log"
+    path.write_text(
+        "\n".join(f"line {index} answer 41 / 512 0.5 s 81.3 tok/s" for index in range(lines)),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_the_viewer_scrolls_with_the_keys_and_the_poll_keeps_the_offset(
+    tmp_path: Path,
+) -> None:
+    write_logs(tmp_path)
+    path = big_log(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            page.open_file(path)
+            await pilot.pause(0.3)
+            follower = page.follower
+            assert follower.rows_back == 0
+
+            assert page.move_cursor(-1) is True
+            await pilot.pause()
+            assert follower.rows_back == 1
+            assert follower.path == path
+
+            assert page.move_cursor(1) is True
+            await pilot.pause()
+            assert follower.rows_back == 0
+
+            assert page.page_move(-1) is True
+            await pilot.pause()
+            rows = page.panel.page_rows()
+            assert follower.rows_back == rows
+
+            assert page.cursor_home() is True
+            await pilot.pause()
+            assert follower.rows_back == len(follower.load().lines) - 1
+            offset = follower.rows_back
+            page.panel.poll()
+            await pilot.pause(0.3)
+            assert follower.rows_back == offset, "a poll reset the offset"
+
+            assert page.cursor_end() is True
+            await pilot.pause()
+            assert follower.rows_back == 0 and follower.follow is True
+
+    run(check())
+
+
+def test_a_click_keeps_the_page_focus_so_its_keys_still_work(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            await pilot.click("#logs-list", offset=(3, 3))
+            await pilot.pause(0.2)
+            assert page.has_focus
+            selected = page.follower.index()
+            assert selected == 3, "the click did not select the row under it"
+
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            assert page.open_viewer is True
+            assert page.has_focus
+
+            before = page.follower.follow
+            await pilot.press("f")
+            await pilot.pause(0.2)
+            assert page.follower.follow is not before
+
+            await pilot.press("escape")
+            await pilot.pause(0.3)
+            assert page.open_viewer is False
+            assert page.has_focus
+
+    run(check())
+
+
+def test_delete_after_a_click_asks_before_it_unlinks(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path, running_ids=lambda: set())
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            await pilot.click("#logs-list", offset=(3, 1))
+            await pilot.pause(0.2)
+            before = sorted(item.name for item in tmp_path.glob("*.log"))
+            await pilot.press("delete")
+            await pilot.pause(0.2)
+            assert type(page.app.screen).__name__ == "Dialog"
+            await pilot.press("n")
+            await pilot.pause(0.2)
+            assert sorted(item.name for item in tmp_path.glob("*.log")) == before
+
+    run(check())
+
+
+def test_opening_the_list_reads_peaks_only_for_the_rows_on_screen(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import hyperlab.pages.logs.panels.log_list.panel as list_panel
+
+    calls: list[Path] = []
+    original = list_panel.log_peaks
+
+    def counted(path):
+        calls.append(path)
+        return original(path)
+
+    monkeypatch.setattr(list_panel, "log_peaks", counted)
+    for index in range(60):
+        (tmp_path / f"run-{index}.log").write_text(
+            f" req 1 0 1 ms 661 tok/s 81.3 tok/s\nline {index}\n", encoding="utf-8"
+        )
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page, (120, 24)) as pilot:
+            await pilot.pause(0.2)
+            page.reload()
+            for _ in range(60):
+                if calls:
+                    break
+                await pilot.pause(0.05)
+            await pilot.pause(0.3)
+            assert calls, "no peak was read at all"
+            assert len(set(calls)) < 60, len(set(calls))
+            assert len(calls) <= 40, len(calls)
+
+    run(check())
+
+
+def test_level_search_and_follow_are_visible_on_screen(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            page.open_file(tmp_path / "m1.log")
+            await pilot.pause(0.2)
+            page.search("tok/s")
+            await pilot.pause(0.2)
+            head = str(page.query_one("#log-file-line").render())
+            assert "SEARCH" in head and "tok/s" in head, head
+            assert "LEVEL" in head, head
+            page.cycle_level()
+            await pilot.pause(0.2)
+            head = str(page.query_one("#log-file-line").render())
+            assert "LEVEL warn+err" in head, head
+
+            page.set_level("request")
+            page.follow(False)
+            await pilot.pause(0.2)
+            status = str(page.query_one("#log-status").render())
+            assert "paused" in status, status
+
+            page.action_close()
+            await pilot.pause(0.2)
+            note = page.query_one("#log-list-note")
+            text = str(note.render())
+            assert note.display
+            assert "level" in text and "search" in text and "follow" in text, text
+
+    run(check())
+
+
+def test_a_level_with_no_line_says_so_instead_of_empty(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            page.open_file(tmp_path / "m2.log")
+            page.set_level("warn+err")
+            await pilot.pause(0.2)
+            text = "\n".join(
+                strip.text for strip in pilot.app.screen._compositor.render_strips()
+            )
+            assert "no line at this level" in text, text
+            assert "The file is empty." not in text, text
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# Owner bug: the timer must not blink the page or reset navigation
+# --------------------------------------------------------------------------
+def test_a_tick_appends_only_and_keeps_scroll_focus_and_navigation(
+    tmp_path: Path,
+) -> None:
+    write_logs(tmp_path)
+    path = tmp_path / "huge.log"
+    path.write_text("\n".join("x" * 1000 for _ in range(4200)), encoding="utf-8")
+    assert path.stat().st_size > 4 * 1024 * 1024
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            page.open_file(path)
+            await pilot.pause(0.3)
+            body = page.query_one("#logs-view")
+
+            assert page.move_cursor(-1) is True
+            await pilot.pause(0.2)
+            offset = page.follower.rows_back
+            assert offset == 1
+
+            calls = {"write": 0, "clear": 0}
+            real_write, real_clear = body.write, body.clear
+
+            def counted_write(*args, **kwargs):
+                calls["write"] += 1
+                return real_write(*args, **kwargs)
+
+            def counted_clear(*args, **kwargs):
+                calls["clear"] += 1
+                return real_clear(*args, **kwargs)
+
+            body.write = counted_write  # type: ignore[method-assign]
+            body.clear = counted_clear  # type: ignore[method-assign]
+
+            page.panel.poll()
+
+            for _ in range(4):
+                page.panel.poll()
+                await pilot.pause(0.1)
+            assert calls == {"write": 0, "clear": 0}, calls
+            assert page.follower.rows_back == offset
+            assert page.has_focus
+            assert "paused" in str(page.query_one("#log-status").render())
+
+            # Navigation keeps working while the timer runs.
+            assert page.move_cursor(-1) is True
+            await pilot.pause(0.4)
+            assert page.follower.rows_back == offset + 1
+            assert page.has_focus
+
+            # The list is not rewritten either when nothing changed.  Any peek
+            # worker from the open file must finish first, or its own reload
+            # lands between the two counted ones.
+            page.action_close()
+            await pilot.app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+            listing = page.query_one("#logs-list")
+            writes = {"n": 0}
+            real_list_write = listing.write
+
+            def list_write(*args, **kwargs):
+                writes["n"] += 1
+                return real_list_write(*args, **kwargs)
+
+            listing.write = list_write  # type: ignore[method-assign]
+            page.list_panel.reload()
+            page.list_panel.reload()
+            assert writes["n"] == 0, writes
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# A file that vanishes mid-view is not a live log
+# --------------------------------------------------------------------------
+def test_a_vanished_log_says_gone_and_never_follows(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            page.open_file(tmp_path / "m1.log")
+            await pilot.pause(0.3)
+            (tmp_path / "m1.log").unlink()
+            page.panel.poll(force=True)
+            await pilot.pause(0.2)
+
+            status = str(page.query_one("#log-status").render())
+            assert "gone" in status, status
+            assert "following" not in status, status
+
+            body = "\n".join(
+                strip.text for strip in pilot.app.screen._compositor.render_strips()
+            )
+            assert "gone" in body, body
+
+    run(check())

@@ -1,0 +1,240 @@
+"""GGUF picker: one row per file, a family filter and a typed path.
+
+Every row carries the family gate.  A refused file says why and Enter does
+nothing, so a launcher can never point at a file the engine will not load.
+"""
+
+from __future__ import annotations
+
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Vertical
+from textual.screen import ModalScreen
+from textual.widgets import DataTable, Static
+
+from hyperlab import catalog
+from hyperlab.services import models as service
+
+from .screens import PromptScreen
+
+FILTERS: tuple[tuple[str, str], ...] = (
+    ("", "all families"),
+    ("qwen36", "Qwen3.6"),
+    ("flint", "Flint"),
+    ("inkling2", "Inkling 2"),
+)
+
+
+class GgufPickerScreen(ModalScreen[str | None]):
+    DEFAULT_CSS = """
+    GgufPickerScreen {
+        background: $surface;
+    }
+    GgufPickerScreen .picker-shell {
+        width: 100%;
+        height: 100%;
+        padding: $space-2 $space-3;
+        background: $surface-container-high;
+    }
+    GgufPickerScreen .picker-title {
+        color: $on-surface;
+        text-style: bold;
+        height: 1;
+    }
+    GgufPickerScreen .picker-note {
+        color: $on-surface-variant;
+        height: 1;
+    }
+    GgufPickerScreen #gguf-table {
+        height: 1fr;
+        min-height: 0;
+    }
+    GgufPickerScreen .picker-foot {
+        color: $on-surface-variant;
+        height: 1;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Back"),
+        Binding("backspace", "cancel", "Back"),
+        Binding("enter", "use", "Add"),
+        Binding("m", "typed", "Type a path"),
+        Binding("f", "filter", "Family"),
+        Binding("w", "cursor_up_local", "Up", show=False),
+        Binding("s", "cursor_down_local", "Down", show=False),
+        Binding("home", "cursor_first", "First", show=False, priority=True),
+        Binding("end", "cursor_last", "Last", show=False, priority=True),
+    ]
+
+    def __init__(
+        self,
+        files: list[service.GgufFile],
+        **kwargs,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.files = list(files)
+        self.filter_key = ""
+        self.shown: list[service.GgufFile] = list(files)
+
+    # --- composition ---------------------------------------------------
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="picker-shell"):
+            yield Static("Pick a GGUF", classes="picker-title")
+            yield Static("", id="gguf-count", classes="picker-note")
+            yield DataTable(id="gguf-table", zebra_stripes=False, cursor_type="row")
+            yield Static("", id="gguf-foot", classes="picker-foot")
+
+    def on_mount(self) -> None:
+        table = self.query_one("#gguf-table", DataTable)
+        table.add_column("FILE", width=34)
+        table.add_column("SIZE", width=9)
+        table.add_column("FAMILY", width=10)
+        table.add_column("ARCH", width=14)
+        table.focus()
+        self._apply_filter()
+
+    # --- filtering -----------------------------------------------------
+    @property
+    def filter_label(self) -> str:
+        for key, label in FILTERS:
+            if key == self.filter_key:
+                return label
+        return "all families"
+
+    def _apply_filter(self) -> None:
+        self.shown = [
+            item for item in self.files if not self.filter_key or item.family == self.filter_key
+        ]
+        table = self.query_one("#gguf-table", DataTable)
+        table.clear()
+        width = max(16, min(34, (self.size.width or 80) - 42))
+        for index, item in enumerate(self.shown):
+            name = catalog.shorten_middle(item.name, width) if item.ok else item.name
+            family_text = item.family_text if item.ok else "refused"
+            table.add_row(
+                name,
+                item.size_text,
+                family_text,
+                catalog.shorten_middle(item.arch or "--", 14),
+                key=str(index),
+            )
+        count = self.query_one("#gguf-count", Static)
+        text = (
+            f"Found {len(self.shown)} model files. Enter picks one. "
+            f"M types a path. {self.filter_label}"
+        )
+        if self.files and len(self.shown) != len(self.files):
+            text = (
+                f"Found {len(self.shown)} of {len(self.files)} model files. "
+                f"Enter picks one. {self.filter_label}."
+            )
+        count.update(text)
+        if self.shown:
+            table.move_cursor(row=0)
+            self._show(0)
+        else:
+            self._foot("no GGUF file in this family")
+        self._focus_row()
+
+    def _focus_row(self) -> None:
+        table = self.query_one("#gguf-table", DataTable)
+        if self.shown and table.row_count:
+            table.focus()
+
+    def action_filter(self) -> None:
+        keys = [key for key, _label in FILTERS]
+        at = keys.index(self.filter_key) if self.filter_key in keys else 0
+        self.filter_key = keys[(at + 1) % len(keys)]
+        self._apply_filter()
+
+    # --- cursor --------------------------------------------------------
+    def _move(self, delta: int) -> None:
+        table = self.query_one("#gguf-table", DataTable)
+        if table.row_count <= 0:
+            return
+        row = max(0, min(table.cursor_row + int(delta), table.row_count - 1))
+        table.move_cursor(row=row)
+        self._show(row)
+
+    def action_cursor_up_local(self) -> None:
+        self._move(-1)
+
+    def action_cursor_down_local(self) -> None:
+        self._move(1)
+
+    def action_cursor_first(self) -> None:
+        table = self.query_one("#gguf-table", DataTable)
+        if table.row_count:
+            table.move_cursor(row=0)
+            self._show(0)
+
+    def action_cursor_last(self) -> None:
+        table = self.query_one("#gguf-table", DataTable)
+        if table.row_count:
+            row = table.row_count - 1
+            table.move_cursor(row=row)
+            self._show(row)
+
+    # --- selection -----------------------------------------------------
+    def _show(self, index: int) -> None:
+        if index < 0 or index >= len(self.shown):
+            self._foot("")
+            return
+        item = self.shown[index]
+        if item.ok:
+            self._foot(f"enter adds {item.path}")
+        else:
+            self._foot(f"refused: {item.reason}")
+
+    def _foot(self, text: str) -> None:
+        width = max(20, (self.size.width or 80) - 6)
+        self.query_one("#gguf-foot", Static).update(catalog.shorten_middle(text, width))
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.data_table.id == "gguf-table":
+            self._show(event.cursor_row)
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        self.action_use()
+
+    def current(self) -> service.GgufFile | None:
+        table = self.query_one("#gguf-table", DataTable)
+        if not self.shown or table.cursor_row < 0 or table.cursor_row >= len(self.shown):
+            return None
+        return self.shown[table.cursor_row]
+
+    def action_use(self) -> None:
+        item = self.current()
+        if item is None:
+            self._foot("no file is selected")
+            return
+        if not item.ok:
+            self._foot(f"refused: {item.reason}")
+            return
+        self.dismiss(item.path)
+
+    def action_typed(self) -> None:
+        self.app.push_screen(
+            PromptScreen(
+                "GGUF path",
+                "",
+                "Type one model file. Only the three families may be added.",
+            ),
+            self._typed_answer,
+        )
+
+    def _typed_answer(self, path: str | None) -> None:
+        if not path:
+            return
+        item = service.gguf_file(path)
+        if item is None:
+            self._foot("that file is not there")
+            return
+        if not item.ok:
+            self._foot(f"refused: {item.reason}")
+            return
+        self.dismiss(item.path)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)

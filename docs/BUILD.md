@@ -5,7 +5,23 @@ it on the PC that has the card. The one setting you must not skip is the CUDA ar
 graphics card.
 
 The lab runs these commands for you. Use this page when you build without the lab. For the
-click-by-click install on Windows, use [INSTALL.md](INSTALL.md).
+click-by-click install on Windows, use [INSTALL.md](INSTALL.md). On Linux, use
+[INSTALL-LINUX.md](INSTALL-LINUX.md) for the driver, the CUDA apt repo and the packages.
+
+There are three ways to get a built engine. The order matters.
+
+1. **Open the lab and press build.** This is the normal path. The lab checks the PC, resolves the
+   card's lane, runs the build and installs the engine. `hyper_lab.bat` on Windows,
+   `hyper_lab.sh` on Linux.
+2. **Ask an agent to build it.** The agent reads the repository instructions, runs the same checks
+   and reports the engine path, the lane and the build line.
+3. **Build it yourself** with the commands on this page. Use this when the lab cannot run, or when
+   you want to see every step.
+
+Each way has a Windows page and a Linux page in [BUILD-WAYS.md](BUILD-WAYS.md).
+
+On Windows the lab can also build the Linux engine. Select the other system in the `target` row; it
+builds inside WSL and copies the Linux binary back. That is a real Linux build, not a conversion.
 
 ## 1. Check the PC
 
@@ -13,7 +29,7 @@ click-by-click install on Windows, use [INSTALL.md](INSTALL.md).
 | --- | --- |
 | system | Windows 10/11 or Linux, x86-64 |
 | card | NVIDIA GTX 10, GTX 16, RTX 20, 30, 40 or 50 series, compute capability 6.1 or newer; see step 2 |
-| CUDA toolkit | 12.x or 13.x, by card; 13.0 or newer for RTX 50; 12.x for GTX 10 |
+| CUDA toolkit | by card; lanes below `75` need 12.x, lanes `100` and up need 13.0 or newer; the one table is [GPU_LANES.md](GPU_LANES.md) |
 | C++ compiler | Visual Studio 2022 Build Tools with the C++ workload, or GCC/Clang |
 | CMake | 3.24 or newer |
 | Python | 3.11 or newer, for the server and the tokenizer tool |
@@ -23,21 +39,23 @@ click-by-click install on Windows, use [INSTALL.md](INSTALL.md).
 ## 2. Pick the CUDA architecture
 
 The build makes code for the cards you name. A build for one card does not run on another card.
-The engine supports these lanes:
+The engine supports these lanes. The CUDA toolkit for each lane is in one table, in
+[GPU_LANES.md](GPU_LANES.md); in short, lanes below `75` need CUDA 12.x, lanes `75` to `90` take
+CUDA 12.x or 13.x, and lanes `100` and up need CUDA 13.0 or newer.
 
-| card | compute capability | value | toolkit |
-| --- | --- | --- | --- |
-| GTX 10 series (Pascal), P100 | 6.0, 6.1 | `60`, `61` | CUDA 12.x only; 12.4 is proven |
-| V100 (Volta) | 7.0 | `70` | CUDA 12.x only |
-| GTX 16 and RTX 20 series (Turing), T4 | 7.5 | `75` | CUDA 12.x or 13.x |
-| A100, A30 | 8.0 | `80` | CUDA 12.x or 13.x |
-| RTX 30 series (Ampere), A10, A40 | 8.6 | `86` | CUDA 12.x or 13.x |
-| RTX 40 series (Ada), L4, L40 | 8.9 | `89` | CUDA 12.x or 13.x; 12.4 lists compute_89 |
-| H100, H200, H800 | 9.0 | `90` | CUDA 12.x or 13.x |
-| B100, B200, GB200 | 10.0 | `100` | CUDA 13.x |
-| B300, GB300 | 10.3 | `103` | CUDA 13.x |
-| RTX 50 series (Blackwell), RTX PRO Blackwell | 12.0 | `120` | CUDA 13.0 or newer; 12.8 crashed on long prompts |
-| GB10 (DGX Spark) | 12.1 | `121` | CUDA 13.x; build on the device (aarch64) |
+| card | compute capability | value |
+| --- | --- | --- |
+| GTX 10 series (Pascal), P100 | 6.0, 6.1 | `60`, `61` |
+| V100 (Volta) | 7.0 | `70` |
+| GTX 16 and RTX 20 series (Turing), T4 | 7.5 | `75` |
+| A100, A30 | 8.0 | `80` |
+| RTX 30 series (Ampere), A10, A40 | 8.6 | `86` |
+| RTX 40 series (Ada), L4, L40 | 8.9 | `89` |
+| H100, H200, H800 | 9.0 | `90` |
+| B100, B200, GB200 | 10.0 | `100` |
+| B300, GB300 | 10.3 | `103` |
+| RTX 50 series (Blackwell), RTX PRO Blackwell | 12.0 | `120` |
+| GB10 (DGX Spark) | 12.1 | `121` |
 
 The lab does not offer the two aarch64 Jetson modules, Xavier (`72`) and Thor (`110`). They need a
 build on the device and have never been verified; a card that reports one is refused.
@@ -52,7 +70,7 @@ build on the device and have never been verified; a card that reports one is ref
 - CUDA 13 removed `sm_60`, `sm_61` and `sm_70`. A GTX 10 or V100 build needs a CUDA 12.x toolkit.
 - A value below `75` makes the lab add `-DSTRATA_EXPERIMENTAL_SM60=ON` by itself; there is no
   switch to set. A value below `60`
-  is always refused. `60`, `61`, `70` and `72` with the flag are the lanes below the floor.
+  is always refused. `60`, `61` and `70` with the flag are the lanes below the floor.
 - The status per lane: PROVEN on `86` only; SUPPORTED-BY-CONFIG on all the others; EXPERIMENTAL
   on `60`, `61` and `70`.
 - `121` is an ARM system on a chip with one memory pool. Build it on the device, not on an x86 PC.
@@ -65,7 +83,8 @@ What each lane can and cannot do, and why the cache advice differs on Pascal, is
 ## 3. Build for a card other than this one
 
 The build runs on any PC with the right toolkit. It does not need the card it is for. The output
-`hyper.exe` holds code only for the value you name. Put that file on the card's PC.
+holds code only for the value you name; on Windows it is `hyper.exe`, on Linux `hyper`. Put that
+file on the card's PC.
 
 The build and the architecture check are proven for `86`. A compile-only build is recorded here
 for `60`, `61` and `70` on CUDA 12.4, and for `75`, `80`, `90`, `100`, `103` and `121` on CUDA 13.3. No run has
@@ -106,8 +125,12 @@ For a GTX 10 (Pascal) card:
 
 ## 5. Build on Linux
 
-`hyper_lab.sh` is the Linux entry, and it opens the same lab: it runs
-`launcher/hyper_lab.ps1` through PowerShell 7, so the build comes from the lab on both OSes.
+`hyper_lab.sh` is the Linux entry, and it opens the same lab as Windows. Both hand over to the
+Python lab in `launcher/newlab/`, and the build uses the same code on both systems.
+
+macOS opens the lab through `hyper_lab.command`, but it cannot build or run the engine: the engine
+is CUDA only, and a Mac has no NVIDIA card. The Linux steps below do not apply to macOS.
+
 To build by hand:
 
 1. Configure the build. Change `86` to your value from step 2:
@@ -121,9 +144,19 @@ To build by hand:
    ```sh
    cmake --build build-hyper --target hyper --parallel "$(nproc)"
    ```
-3. The program is `build-hyper/hyper`. Copy it to `build/hyper`. cuBLAS stays a shared library on
-   Linux, so the run needs the toolkit's `lib64` on `LD_LIBRARY_PATH`, or `libcublas.so.*` and
-   `libcublasLt.so.*` copied beside the program.
+3. The program is `build-hyper/hyper`. Copy it to `build/hyper`. cuBLAS is a shared library on
+   Linux, so the build copies `libcublas.so*` and `libcublasLt.so*` beside `build-hyper/hyper` and
+   sets the runtime path to `$ORIGIN`. A manual copy of the program alone leaves those libraries
+   behind; copy them beside `build/hyper` too, or keep the toolkit registered with `ldconfig` and
+   leave the runtime path to find it there. The CUDA runtime is linked statically. Check with
+   `ldd build/hyper`; if any library reads `not found`, set `LD_LIBRARY_PATH` to the toolkit's
+   `lib64` for that run and report the missing name.
+
+4. aarch64 is refused. The CPU expert kernels are x86 only, so configure stops with a sentence
+   that names the reason. Lane 121 waits for NEON kernels.
+
+5. Always name the lane. Without `CMAKE_CUDA_ARCHITECTURES` the build targets `sm_120`, and every
+   card below 12.0 refuses the binary at start.
 
 ## 6. Keep the build native
 
@@ -162,19 +195,27 @@ therefore runs on that floor's CPUs and newer.
 
 ## 7. Use the lab instead
 
-`hyper_lab.bat` is the only entry point on Windows, `hyper_lab.sh` on Linux. It detects the card
-and the CPU, writes the same commands, builds, and then starts a model. Use the manual steps above
-only when you build without the lab.
+`hyper_lab.bat` is the Windows entry and `hyper_lab.sh` the Linux entry. Each one starts the Python
+lab in `launcher/newlab/`. The lab detects the card and the CPU, writes the same commands, builds,
+and then starts a model. Use the manual steps above only when you build without the lab.
+
+macOS opens the same lab with `hyper_lab.command`, but the engine is CUDA only, so a Mac cannot
+build or run it. The lab stops on the Build page with a missing-toolkit sentence.
 
 The lab also builds the picture encoder when the `pictures` setting is on. That encoder is a
 separate program from `tools/vision`.
 
 ## 8. Check the build
 
-1. Run the program with no arguments. It prints its usage and option list.
+1. Run `build\hyper.exe --version` on Windows, or `build/hyper --version` on Linux. It prints the
+   engine version and the CUDA architectures it was built for.
 2. Load a model with a small context:
    ```bat
    build\hyper.exe --model "path\to\model.gguf" --max-context 4096 --serve
+   ```
+   On Linux:
+   ```sh
+   build/hyper --model "path/to/model.gguf" --max-context 4096 --serve
    ```
 3. The last lines must say `hyper: loaded in ... s; ...` and `READY <context> stop`.
 4. Stop the program with Ctrl+C.
@@ -201,3 +242,5 @@ fast; it is not a performance test.
 - The engine options and memory rules are in [ENGINE.md](ENGINE.md).
 - The models it runs are in [MODELS.md](MODELS.md).
 - A launcher and the server config are in [LAUNCHERS.md](LAUNCHERS.md).
+- The Linux install steps are in [INSTALL-LINUX.md](INSTALL-LINUX.md).
+- Updating, moving and removing the install are in [MAINTENANCE.md](MAINTENANCE.md).

@@ -1,0 +1,256 @@
+"""Architecture page: the selected model file's own facts (legacy Arch tab).
+
+Read-only.  The report scrolls in its own container: ``w``/``s``, the arrows,
+PgUp/PgDn, Home/End and the wheel move it, as the old page did.  ``h``/``l``
+step to the previous and next model, which is where the old page kept the
+model list.
+"""
+
+from __future__ import annotations
+
+from textual.app import ComposeResult
+from textual.containers import Horizontal, VerticalScroll
+from textual.widgets import Static
+
+from hyperlab import catalog
+from hyperlab.pages.base import LabPage
+from .facts import Architecture, build_architecture
+from .panels.facts.panel import ArchFactsPanel
+
+
+class ArchitecturePage(LabPage):
+    PAGE_NAME = "Architecture"
+    DEFAULT_CSS = """
+    ArchitecturePage .page-head .title {
+        width: auto;
+        margin-right: $space-2;
+        text-style: bold;
+    }
+    ArchitecturePage .page-head .subtitle {
+        width: 1fr;
+    }
+    ArchitecturePage #arch-scroll {
+        height: 1fr;
+        width: 1fr;
+        overflow-y: auto;
+        overflow-x: hidden;
+    }
+    ArchitecturePage ArchFactsPanel {
+        height: auto;
+        width: 1fr;
+    }
+    """
+
+    def __init__(self, lab: catalog.LabPaths | None = None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.lab = lab or catalog.paths()
+        self.models: list[catalog.ModelInfo] = []
+        self.selected = 0
+        self.panel = ArchFactsPanel(id="arch-facts")
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(classes="page-head"):
+            yield Static("Architecture", classes="title")
+            yield Static("read-only", id="arch-subtitle", classes="subtitle")
+        with VerticalScroll(id="arch-scroll"):
+            yield self.panel
+
+    # --- state ---------------------------------------------------------
+    def reload(self) -> None:
+        current_id = ""
+        if self.models and 0 <= self.selected < len(self.models):
+            current_id = self.models[self.selected].id
+        loaded, _status = catalog.load_models(self.lab)
+        self.models = loaded
+        if current_id:
+            for index, model in enumerate(self.models):
+                if model.id == current_id:
+                    self.selected = index
+                    break
+        if self.models:
+            self.selected = max(0, min(self.selected, len(self.models) - 1))
+        else:
+            self.selected = 0
+        self.panel.set_architecture(
+            self.architecture(),
+            f"{self.selected + 1} / {len(self.models)}" if self.models else "",
+        )
+        length = len(self.models)
+        text = f"{self.selected + 1} / {length}" if length else "no model yet"
+        try:
+            self.query_one("#arch-subtitle", Static).update(text)
+        except Exception:  # noqa: BLE001 - not mounted yet
+            pass
+        try:
+            setter = getattr(self.app, "set_selection_hint", None)
+        except Exception:  # noqa: BLE001 - a page built without an app
+            setter = None
+        if callable(setter):
+            try:
+                setter(self.selection_hint())
+            except Exception:  # noqa: BLE001 - a hint never stops a reload
+                pass
+
+    def selected_model(self) -> catalog.ModelInfo | None:
+        if not self.models:
+            return None
+        return self.models[max(0, min(self.selected, len(self.models) - 1))]
+
+    def architecture(self) -> Architecture:
+        return build_architecture(self.lab, self.selected_model())
+
+    def facts(self) -> dict[str, str]:
+        return {row.label: row.value for row in self.architecture().rows}
+
+    @property
+    def status(self) -> str:
+        rows = self.architecture().rows
+        return f"ARCH {rows[0].value if rows else 'NO MODEL'}"
+
+    # --- scrolling ------------------------------------------------------
+    def _scroll(self) -> VerticalScroll | None:
+        try:
+            return self.query_one("#arch-scroll", VerticalScroll)
+        except Exception:  # noqa: BLE001 - not mounted yet
+            return None
+
+    def _report_height(self) -> int:
+        """The report's true height in rows.
+
+        ``max_scroll_y`` is only right after a layout pass, so a report that
+        grew in the same tick (h/l to a longer model) would still report the
+        old limit.  The built text is current, so measure that instead.
+        """
+        try:
+            width = int(self.panel.content_size.width)
+        except Exception:  # noqa: BLE001 - not mounted yet
+            return 0
+        if width <= 0:
+            return 0
+        try:
+            lines = len(self.panel.build_text(width).plain.splitlines())
+            margin = int(self.panel.styles.margin.bottom)
+        except Exception:  # noqa: BLE001 - a report that cannot build
+            return 0
+        return lines + margin if lines else 0
+
+    def scroll_rows(self) -> int:
+        """How far the report can move, in rows."""
+        body = self._scroll()
+        if body is None:
+            return 0
+        settled = int(getattr(body, "max_scroll_y", 0) or 0)
+        height = int(getattr(body.size, "height", 0) or 0)
+        reported = self._report_height()
+        if height > 0 and reported > 0:
+            return max(settled, reported - height)
+        return settled
+
+    def _scroll_to(self, target: int) -> bool:
+        """Move the report to ``target`` even before the next layout pass."""
+        body = self._scroll()
+        if body is None:
+            return False
+        target = max(0, min(self.scroll_rows(), int(target)))
+        try:
+            body.scroll_to(y=target, animate=False, force=True)
+        except TypeError:  # noqa: BLE001 - an older Textual has no force
+            body.scroll_to(y=target, animate=False)
+            body.scroll_y = target
+        return True
+
+    def _scroll_by(self, delta: int) -> bool:
+        body = self._scroll()
+        if body is None:
+            return False
+        top = self.scroll_rows()
+        if top <= 0:
+            return False
+        return self._scroll_to(int(body.scroll_y) + int(delta))
+
+    def selection_row(self) -> int:
+        """The report line that carries the ``>`` mark of the selected model."""
+        try:
+            lines = self.panel.build_text().plain.splitlines()
+        except Exception:  # noqa: BLE001 - not mounted yet
+            return 0
+        for index, line in enumerate(lines):
+            if line.startswith("  > "):
+                return index
+        return 0
+
+    def _reveal_selection(self) -> bool:
+        """Bring the selected row into view with the least scroll."""
+        body = self._scroll()
+        if body is None:
+            return False
+        height = int(getattr(body.size, "height", 0) or 0)
+        if height <= 0:
+            return False
+        row = self.selection_row()
+        top = int(body.scroll_y)
+        if top <= row < top + height:
+            return False
+        target = row if row < top else row - height + 1
+        return self._scroll_to(target)
+
+    # --- cursor hooks --------------------------------------------------
+    def move_cursor(self, delta: int) -> bool:
+        return self._scroll_by(int(delta))
+
+    def page_move(self, direction: int) -> bool:
+        body = self._scroll()
+        if body is None:
+            return False
+        rows = max(1, int(body.size.height or 20) - 2)
+        return self._scroll_by(int(direction) * rows)
+
+    def cursor_home(self) -> bool:
+        if self._scroll() is None or self.scroll_rows() <= 0:
+            return False
+        return self._scroll_to(0)
+
+    def cursor_end(self) -> bool:
+        if self._scroll() is None or self.scroll_rows() <= 0:
+            return False
+        return self._scroll_to(self.scroll_rows())
+
+    def selection_hint(self) -> str:
+        """The model whose architecture is on show, and how to change it."""
+        model = self.selected_model()
+        if model is None:
+            return "no model yet"
+        facts = "   ".join(
+            part
+            for part in (
+                str(getattr(model, "family", "") or ""),
+                str(getattr(model, "size", "") or ""),
+                f"ctx {model.context}" if getattr(model, "context", "") else "",
+            )
+            if part
+        )
+        title = str(getattr(model, "title", "") or getattr(model, "id", "") or "model")
+        tail = f"{facts}   h/l switches model" if facts else "h/l switches model"
+        return f"{title}\n{tail}"
+
+    # --- model list (legacy h/l) ----------------------------------------
+    def step_model(self, delta: int) -> bool:
+        if not self.models:
+            return False
+        before = self.selected
+        self.selected = max(0, min(len(self.models) - 1, self.selected + int(delta)))
+        if self.selected == before:
+            return False
+        self.reload()
+        # Keep the report where it was, and only move far enough to show
+        # the selected row.  The model list never recentres the page.
+        self._reveal_selection()
+        return True
+
+    def on_key(self, event) -> None:  # noqa: ANN001 - Textual key event
+        if event.key in ("h", "l"):
+            event.stop()
+            self.step_model(-1 if event.key == "h" else 1)
+
+
+__all__ = ["ArchitecturePage"]

@@ -1,9 +1,9 @@
-# Install it, step by step
+# Install it on Windows, step by step
 
-This page is for a PC that has never built a program and has never run a language model.
-You do not type commands. You install five things, download one model file, and press keys in
-one window. On Linux the same lab starts from `hyper_lab.sh`; the steps are in
-[BUILD.md](BUILD.md) section 5.
+This page is for a Windows PC that has never built a program and has never run a language model.
+You install five things, download one model file, and press keys in one window. The four check
+commands are optional; the lab probes the same tools. On Linux use
+[INSTALL-LINUX.md](INSTALL-LINUX.md); the screens and keys are the same.
 
 The short path is [QUICKSTART.md](QUICKSTART.md). This page is the same path with every click
 named and every download linked.
@@ -13,12 +13,14 @@ named and every download linked.
 | item | minimum | the target |
 | --- | --- | --- |
 | system | Windows 10 or 11, 64-bit | Windows 11 |
-| card | NVIDIA, compute 6.0 or newer (6.0, 6.1, 7.0 and 7.2 are experimental) | RTX 30 with 8 GB |
+| card | NVIDIA, compute 6.0 or newer (lanes `60`, `61` and `70` are experimental and need CUDA 12.x; see [GPU_LANES.md](GPU_LANES.md)) | RTX 30 with 8 GB |
 | memory | 16 GB RAM | 32 GB RAM |
-| disk | 10 GB for the build, plus up to 30 GB for a model (25 GB covers Q4) | 60 GB free |
+| disk | 10 GB for the build, plus about 25 GB for a model | about 40 GB free |
 | network | one 36 MB source download during the build, plus the pinned Python packages on the first run | |
 
-A PC below 32 GB of RAM still runs. Experts stream from system RAM, so it is slower, but no prompt blocks the start.
+A PC below 32 GB of RAM still runs, more slowly: the model pages to disk. The lab compares the
+model size with the PC's RAM before a start and asks before it continues on a PC with less RAM than
+the model.
 
 An AMD or Intel card does not work. This engine is CUDA only.
 
@@ -69,19 +71,14 @@ Check: open a new terminal and type `python --version`.
 
 ## Step 5. Install the CUDA Toolkit
 
-The version depends on the card. Pick one row.
+The version depends on the card. There is one full table, in [GPU_LANES.md](GPU_LANES.md). In
+short:
 
-| your card | CUDA Toolkit to install |
-| --- | --- |
-| GTX 10 series, P100 | 12.4 only. CUDA 13 has no code for this card. |
-| V100 | 12.4 only. |
-| GTX 16 or RTX 20, T4 | 12.4 or 13.x |
-| A100, A30 | 12.4 or 13.x |
-| RTX 30, A10, A40 | 12.4 or 13.x |
-| RTX 40, L4, L40 | 12.4 or 13.x |
-| H100, H200 | 12.4 or 13.x |
-| B100, B200, GB200, B300, GB300 | 13.x |
-| RTX 50 | 13.0 or newer |
+- GTX 10 and P100 (`60`, `61`) and V100 (`70`) need CUDA 12.x. CUDA 13 has no code for these
+  lanes; 12.9 is the last release that lists them, and 12.4 is the proven one.
+- GTX 16, RTX 20 and T4 (`75`) through H100 and H200 (`90`) take CUDA 12.x or 13.x.
+- B100, B200 and GB200 (`100`), B300 and GB300 (`103`), RTX 50 (`120`) and GB10 (`121`) need
+  CUDA 13.0 or newer.
 
 1. Open [developer.nvidia.com/cuda-downloads](https://developer.nvidia.com/cuda-downloads).
 2. Choose **Windows**, **x86_64**, your Windows version, then **exe (local)**.
@@ -95,35 +92,41 @@ path.
 
 ## Step 6. Get the program
 
-You do not need Git.
+The tree that holds the lab is the development branch, `dev`. The public repository's default
+branch is `main`, and the green **Code** button downloads that branch: an older program with no
+`hyper_lab.bat`, no `launcher/` and a different server. Following this page from that ZIP will not
+work.
 
-1. Open the project page: https://github.com/theacidblack/HyperStrata
-2. Press the green **Code** button, then **Download ZIP**.
-3. Right-click the downloaded zip, choose **Extract All**, and pick a folder such as
-   `D:\HyperStrata`.
-4. Open the folder. It holds `hyper_lab.bat`.
+Until the development branch is published, there is no public download of the program this page
+describes. A collaborator with access checks out `dev` and works from that tree. A shallow clone is
+enough: the build fetches one pinned source archive, and nothing in the lab reads git history.
 
-Keep the folder out of `Program Files`. The program writes its data in a folder beside the one
-that holds `hyper_lab.bat`, and that folder needs write rights.
+When you have the tree, put it in a folder of your own, for example `D:\HyperStrata`. Keep it out of
+`Program Files`. The program writes its data in a folder named `hyper-lab` beside the tree, and both
+folders need write rights.
 
 ## Step 7. Build the engine
 
 1. Double-click `hyper_lab.bat`.
 2. If Windows shows a blue "Windows protected your PC", press **More info**, then **Run anyway**.
    This is normal for a downloaded script.
-3. A full-window terminal opens. The first screen reads the PC and prints the card, the CPU, the
-   memory, and every tool that is missing.
-4. If a tool is missing, the screen names it. Install it, close the window, and open the lab again.
-5. Press **Enter**.
-6. If the lab shows a step that adds a few Python packages, press **Enter** there too. It uses its
-   own private folder and changes nothing else.
-7. The build step appears. Press **Enter** and the build starts.
+3. The first run creates a private Python environment before the window opens. It is about 210 MB,
+   in `%LOCALAPPDATA%\HyperStrata\venv`. It downloads about 35 pinned packages, so it needs network
+   once and usually takes a few minutes. The console prints nothing while it works. Later starts
+   skip this step.
+4. A full-window terminal opens on a short first-start checklist. Its keys are on screen:
+   `s` Setup, `e` Build page, `b` build now, `t` a second private Python, `esc` close. `Enter`
+   only closes the card.
+5. Press `b` to build. The first build compiles the whole engine for your card and downloads one
+   36 MB source archive. It is the slow part; later builds reuse what they can.
+6. If a tool is missing, the Build page names it. Install it, close the window, and open the lab
+   again.
 
-The first build compiles the whole engine for your card and downloads one 36 MB source archive.
-It is the slow part; later builds reuse what they can. Nothing is typed.
-
-When the build succeeds, the task screen says so. Press **Enter**. On the first start the lab then
+When the build succeeds, the page says the engine is installed. On the first start the lab then
 opens the model folder step itself.
+
+The `t` key is not needed for the normal path. It creates a second Python under `hyper-lab\venv`,
+which the server does not use.
 
 ## Step 8. Get a model file
 
@@ -161,11 +164,14 @@ Q4 is the right start. Q5 and Q6 run, but they take more memory and leave less f
 ## Step 9. Add the folder
 
 1. Press **Tab** in the lab until the **Models** page is on screen.
-2. Press **O**, then **i**, and choose `D:\Models`.
-3. Press **Enter**. The lab reads each file header and lists the files it can run.
-4. Press **Enter** again to save.
+2. Press `o` to open Setup.
+3. Press `a` to add a folder, or `t` to type a path, and choose `D:\Models`. `b` opens a folder
+   browser if you prefer to click.
+4. Press **Enter** to scan. The lab reads each file header and lists the files it can run.
+5. Press `s` to save.
 
-A file it cannot run is counted as skipped. Nothing breaks.
+A file it cannot run is counted as skipped. Nothing breaks. To add a second folder for another
+family, press `o` again and repeat steps 3 to 5.
 
 ## Step 10. Start the model
 
@@ -183,7 +189,7 @@ RAM, so the answer is slower rather than blocked.
 
 The server has a chat page of its own.
 
-- On the **Server** page, press **B**. The page opens in your browser.
+- On the **Server** page, press `o`. The page opens in your browser.
 - Or type this address in any browser: `http://127.0.0.1:8080/`
 
 Type in the box and press send.
@@ -203,11 +209,12 @@ background.
 
 | what | where |
 | --- | --- |
-| the program | the folder you extracted |
+| the program | the folder that holds `hyper_lab.bat` |
 | the engine | `build\hyper.exe` inside that folder |
-| the build folder | `build-hyper` inside that folder |
+| the build folders | `build-hyper*` inside that folder |
 | your models | the folder you chose in step 9 |
-| logs, run configs, tokenizer packs, settings | a folder named `hyper-lab` beside the folder that holds `hyper_lab.bat` |
+| the private Python | `%LOCALAPPDATA%\HyperStrata\venv`, about 210 MB |
+| logs, run configs, tokenizer packs, settings, engine backups | a folder named `hyper-lab` beside the folder that holds `hyper_lab.bat` |
 
 ## If something goes wrong
 
@@ -218,14 +225,18 @@ background.
 | "CMake is not on PATH" | step 3 was installed without the PATH option | run the CMake installer again and choose the PATH option |
 | "no CUDA toolkit found" | step 5 was skipped or not finished | install it, then open the lab again |
 | the build stops with `C1004` | an environment variable named `CL` is set | close the window, open the lab, and build again |
-| "no kernel image is available" when a model starts | the build was made for another card | Build page, new build, run **O** (tuned build for this card) |
-| a model row says "missing" | the file was moved or deleted | Models, **O**, point at the new folder |
+| the run log says "Windows blocked the engine ... does not let a program that is not signed run" | Smart App Control or an application-control policy blocked the unsigned engine binary | allow this file in Windows Security > App & browser control, then start again; do not turn the feature off for the whole PC |
+| "no kernel image is available" when a model starts | the build was made for another card | Build page, `o` runs a tuned build for this card |
+| a model row says "missing" | the file was moved or deleted | Models, `o`, point at the new folder |
 | a request with a picture is refused | that family has no picture path | use a text-only model for pictures, or another family |
 | port 8080 is in use | an old server is still alive | close its window, or wait about a minute |
 
 ## Next
 
+- [INSTALL-LINUX.md](INSTALL-LINUX.md): the Linux install, step by step.
 - [QUICKSTART.md](QUICKSTART.md): the one-page path.
 - [../README.md](../README.md): every screen and every key.
 - [MODELS.md](MODELS.md): every tested file.
 - [BUILD.md](BUILD.md): a build by terminal, when the lab is not used.
+- [MAINTENANCE.md](MAINTENANCE.md): update, move, run two copies, uninstall.
+- [SUPPORT.md](SUPPORT.md): where to report a bug.

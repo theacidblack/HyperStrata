@@ -1,0 +1,77 @@
+"""Run config files the lab is willing to call a run.
+
+A run config is a real ``*.json`` in the run folder.  A ``.bak``, a ``.tmp``, a
+``.gate.json`` note or a hidden file is not a run, so the newest-file scan must
+never land on one.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+SKIP_SUFFIXES = (".bak", ".tmp", ".gate.json", ".log", ".old")
+
+
+def is_run_config(path: Path | None) -> bool:
+    """True only for a real run config the user could load."""
+    if path is None:
+        return False
+    name = path.name
+    if not name or name.startswith("."):
+        return False
+    lower = name.lower()
+    if lower.endswith(SKIP_SUFFIXES):
+        return False
+    return path.suffix.lower() == ".json"
+
+
+def newest_run_config(lab) -> Path | None:
+    """The newest real run config in the run folder, or None."""
+    try:
+        folder = Path(lab.run_dir)
+        items = [
+            item
+            for item in folder.iterdir()
+            if item.is_file() and is_run_config(item)
+        ]
+    except OSError:
+        return None
+    if not items:
+        return None
+
+    def when(item: Path) -> float:
+        try:
+            return item.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    return max(items, key=when)
+
+
+def shown_run_file(lab, snap) -> Path | None:
+    """The run the page shows: the service's own, else the newest real one."""
+    path = getattr(snap, "run_file", None)
+    if is_run_config(path):
+        return path
+    return newest_run_config(lab)
+
+
+def run_log_path(lab, run: Path | None, snap) -> Path | None:
+    """The log that belongs to the shown run, when it exists."""
+    if snap is not None:
+        log = getattr(snap, "log_path", None)
+        if log is not None and Path(log).is_file():
+            return Path(log)
+    if run is None:
+        return None
+    candidate = Path(lab.logs_dir) / f"{run.stem}.log"
+    return candidate if candidate.is_file() else None
+
+
+__all__ = [
+    "SKIP_SUFFIXES",
+    "is_run_config",
+    "newest_run_config",
+    "run_log_path",
+    "shown_run_file",
+]

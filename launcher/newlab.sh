@@ -5,7 +5,8 @@ set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)/newlab"
 VENV="${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv"
-MARKER="$VENV/.hyperstrata-lab-v1"
+# v2 adds the server requirements: the lab runs serve/server.py with this venv.
+MARKER="$VENV/.hyperstrata-lab-v2"
 
 # Windows shells (Git Bash, MSYS, Cygwin) are not the Linux path: the venv layout differs and the
 # batch file is the right entry there. Point at it instead of building a broken environment.
@@ -45,6 +46,12 @@ fi
 
 if [ ! -f "$MARKER" ]; then
     if ! "$VENV/bin/python" -m pip install --disable-pip-version-check -q \
+        -r "$HERE/../../requirements.txt"; then
+        echo "hyper lab: could not install the server packages into $VENV" >&2
+        echo "hyper lab: check the network, or run: $VENV/bin/python -m pip install -r $HERE/../../requirements.txt" >&2
+        exit 1
+    fi
+    if ! "$VENV/bin/python" -m pip install --disable-pip-version-check -q \
         -r "$HERE/requirements.txt"; then
         echo "hyper lab: could not install the UI packages into $VENV" >&2
         echo "hyper lab: check the network, or run: $VENV/bin/python -m pip install -r $HERE/requirements.txt" >&2
@@ -54,4 +61,4 @@ if [ ! -f "$MARKER" ]; then
 fi
 
 cd "$HERE"
-exec "$VENV/bin/python" -m strata_lab "$@"
+exec "$VENV/bin/python" -m hyperlab "$@"

@@ -1,0 +1,1000 @@
+"""K01-K10: tab order, navigation, questions, and the no-shadow law.
+
+Every test mounts the real shell with a fake server service, so no engine and
+no HTTP call is ever started.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+
+NEWLAB_DIR = Path(__file__).resolve().parents[1]
+if str(NEWLAB_DIR) not in sys.path:
+    sys.path.insert(0, str(NEWLAB_DIR))
+
+from hyperlab import keymap  # noqa: E402
+from hyperlab.actions import ActionResult  # noqa: E402
+from hyperlab.app import HyperLab  # noqa: E402
+from hyperlab.components import ActionChip, Dialog  # noqa: E402
+from hyperlab.components.dialog.text_dialog import TextDialog  # noqa: E402
+from hyperlab.pages.base import LabPage  # noqa: E402
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+class FakeServer:
+    """Only what the shell asks: is it alive, what runs, stop it."""
+
+    def __init__(self, alive: bool = False, name: str = "Qwen3.6-35B-A3B") -> None:
+        self.alive = alive
+        self.model_name = name if alive else ""
+        self.stopped = 0
+        self.port = 8080
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+    def stop(self) -> ActionResult:
+        self.stopped += 1
+        self.alive = False
+        return ActionResult(True, "stopped; the model is unloaded")
+
+
+def app_with(server: FakeServer) -> HyperLab:
+    app = HyperLab()
+    app.server = server
+    return app
+
+
+def screen_lines(app) -> list[str]:
+    return [strip.text.rstrip() for strip in app.screen._compositor.render_strips()]
+
+
+def dialog_text(app) -> str:
+    from textual.widgets import Static
+
+    return "\n".join(str(widget.render()) for widget in app.screen.query(Static))
+
+
+# --------------------------------------------------------------------------
+# K01 tab bar
+# --------------------------------------------------------------------------
+def test_tab_order_puts_engine_first_and_settings_last() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            pages = pilot.app.visible_pages()
+            assert pages[0] == "engine"
+            assert pages[1] == "models"
+            assert pages[-1] == "settings"
+            assert pages.index("models") < pages.index("server") < pages.index("logs")
+            if "launchers" in pages:
+                assert pages.index("launchers") < pages.index("server")
+            if "architecture" in pages:
+                assert pages.index("architecture") < pages.index("logs")
+
+    run(check())
+
+
+def test_digits_follow_the_visible_bar_order() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            pages = [page for page in pilot.app.visible_pages() if page != "settings"]
+            for number, page in enumerate(pages, start=1):
+                await pilot.press(str(number))
+                await pilot.pause()
+                assert pilot.app.current_page == page
+            await pilot.press(str(len(pages) + 1))
+            await pilot.pause()
+            assert pilot.app.current_page == pages[-1]
+            await pilot.press("0")
+            await pilot.pause()
+            assert pilot.app.current_page == "settings"
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# K02 tab keys and escape order
+# --------------------------------------------------------------------------
+def test_tab_and_shift_tab_cycle_the_tabs() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            pages = pilot.app.visible_pages()
+            for step in range(1, len(pages) + 1):
+                await pilot.press("tab")
+                await pilot.pause()
+                assert pilot.app.current_page == pages[step % len(pages)]
+            await pilot.press("shift+tab")
+            await pilot.pause()
+            assert pilot.app.current_page == pages[len(pages) - 1]
+
+    run(check())
+
+
+def test_a_and_d_select_a_tab_and_enter_opens_it() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app = pilot.app
+            pages = app.visible_pages()
+            assert app.focus_level == "nav"
+            await pilot.press("d")
+            await pilot.pause()
+            assert app.selected_tab == pages[1]
+            # A tab switch shows the page at once but keeps the key on the tab
+            # row, so the owner can keep flipping tabs with the same key.
+            assert app.current_page == pages[1]
+            assert app.focus_level == "nav"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.current_page == pages[1]
+            # Enter engages the page, exactly like s/Down: the tab row is a
+            # visible control and one key must not need a second undocumented
+            # key to reach the page body.
+            assert app.focus_level == "page"
+            await pilot.press("up")
+            await pilot.pause()
+            assert app.focus_level == "nav"
+            await pilot.press("a")
+            await pilot.pause()
+            # On the tab row A/D flip the shown page and Enter opens it.
+            assert app.selected_tab == pages[0]
+            assert app.current_page == pages[0]
+            assert app.focus_level == "nav"
+
+    run(check())
+
+
+def test_escape_closes_a_question_before_it_leaves_a_screen() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press("q")
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ == "Dialog"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ != "Dialog"
+            assert pilot.app.current_page == "engine"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert pilot.app.current_page == "engine"
+
+            pages = pilot.app.visible_pages()
+            await pilot.press(str(pages.index("logs") + 1))
+            await pilot.pause()
+            assert pilot.app.current_page == "logs"
+            await pilot.press("escape")
+            await pilot.pause()
+            # Back stays on the tab it was on; it never jumps to the Build page.
+            assert pilot.app.current_page == "logs"
+            assert pilot.app.focus_level == "nav"
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# K03 movement inside every page
+# --------------------------------------------------------------------------
+def test_w_s_arrows_paging_and_ends_reach_the_page_hooks() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            calls: list[tuple] = []
+            for page_key in pilot.app.visible_pages():
+                if page_key in keymap.OPTIONAL_SCREENS:
+                    continue
+                if page_key in ("launchers",):
+                    # Heat and Launchers dispatch their own list keys; test
+                    # their pages drive the cursor directly.
+                    page = pilot.app.query_one(f"#page-{page_key}")
+                    assert getattr(page, "move_cursor", lambda _d: False)(0) in (True, False)
+                    continue
+                pilot.app.action_show_page(page_key)
+                await pilot.pause()
+                page = pilot.app.query_one(f"#page-{page_key}")
+                original = (
+                    page.move_cursor,
+                    page.page_move,
+                    page.cursor_home,
+                    page.cursor_end,
+                    getattr(page, "at_first_row", None),
+                )
+
+                def move(delta, _key=page_key, _calls=calls):
+                    _calls.append((_key, "move", delta))
+                    return True
+
+                def page_move(direction, _key=page_key, _calls=calls):
+                    _calls.append((_key, "page", direction))
+                    return True
+
+                def home(_key=page_key, _calls=calls):
+                    _calls.append((_key, "home"))
+                    return True
+
+                def end(_key=page_key, _calls=calls):
+                    _calls.append((_key, "end"))
+                    return True
+
+                page.move_cursor = move
+                page.page_move = page_move
+                page.cursor_home = home
+                page.cursor_end = end
+                page.at_first_row = lambda: False
+                try:
+                    await pilot.press("s")
+                    await pilot.press("down")
+                    await pilot.press("w")
+                    await pilot.press("up")
+                    await pilot.press("pagedown")
+                    await pilot.press("pageup")
+                    await pilot.press("home")
+                    await pilot.press("end")
+                    await pilot.pause()
+                finally:
+                    (
+                        page.move_cursor,
+                        page.page_move,
+                        page.cursor_home,
+                        page.cursor_end,
+                        first,
+                    ) = original
+                    if first is not None:
+                        page.at_first_row = first
+                mine = [call for call in calls if call[0] == page_key]
+                assert mine == [
+                    (page_key, "move", 1),
+                    (page_key, "move", 1),
+                    (page_key, "move", -1),
+                    (page_key, "move", -1),
+                    (page_key, "page", 1),
+                    (page_key, "page", -1),
+                    (page_key, "home"),
+                    (page_key, "end"),
+                ], page_key
+
+    run(check())
+
+
+def test_a_page_without_a_cursor_accepts_the_key_and_does_nothing() -> None:
+    class BarePage(LabPage):
+        PAGE_NAME = "Bare"
+
+    page = BarePage()
+    assert page.move_cursor(1) is False
+    assert page.page_move(1) is False
+    assert page.cursor_home() is False
+    assert page.cursor_end() is False
+    assert page.back() is False
+
+
+# --------------------------------------------------------------------------
+# K04/K07 no-shadow law
+# --------------------------------------------------------------------------
+def test_no_page_binding_equals_an_app_binding() -> None:
+    app = HyperLab()
+    classes = app._pages()
+    offenders = []
+    for page_key, cls in classes.items():
+        if page_key in keymap.OPTIONAL_SCREENS:
+            continue
+        allowed = set(keymap.SOFT_SHADOWS.get(page_key, {}))
+        for binding in getattr(cls, "BINDINGS", ()):
+            key = str(binding.key)
+            if key in keymap.RESERVED_APP_KEYS and key not in allowed:
+                offenders.append(f"{page_key}:{key}")
+    assert offenders == []
+
+
+def test_the_soft_shadows_are_documented_and_real() -> None:
+    app = HyperLab()
+    classes = app._pages()
+    for page_key, shadows in keymap.SOFT_SHADOWS.items():
+        if page_key in classes:
+            keys = {str(binding.key) for binding in classes[page_key].BINDINGS}
+        else:
+            # A pushed screen: its keys come from the one map, and the shell
+            # never mounts it as a tab.
+            assert page_key in keymap.SCREEN_KEYS, page_key
+            keys = {row.key for row in keymap.screen_keys(page_key)}
+        assert set(shadows) <= keys, page_key
+
+
+def test_pushed_screens_take_their_keys_from_the_one_map() -> None:
+    from hyperlab.pages.setup.page import SetupPage
+    from hyperlab.pages.task.page import TaskPage
+
+    for page_key, cls in (("setup", SetupPage), ("task", TaskPage)):
+        bindings = {str(binding.key): binding.action for binding in cls.BINDINGS}
+        wanted = {row.key: row.action for row in keymap.screen_keys(page_key)}
+        assert bindings == wanted, page_key
+        assert cls.SCREEN_KEY == page_key
+
+
+def test_architecture_is_on_the_bar_and_has_a_hint_row() -> None:
+    app = HyperLab()
+    assert "architecture" in app.visible_pages()
+    rows = keymap.screen_keys("architecture")
+    assert rows
+    assert "architecture" not in keymap.OPTIONAL_SCREENS
+    assert keymap.hint("architecture", 80).startswith("w/s")
+
+
+def test_engine_lost_its_digit_keys_and_versions_kept_them() -> None:
+    from hyperlab.pages.engine.page import EnginePage
+    from hyperlab.pages.engine.screens.versions import VersionsScreen
+
+    engine_keys = {str(binding.key) for binding in EnginePage.BINDINGS}
+    assert engine_keys.isdisjoint(set("123456789"))
+    versions_keys = {str(binding.key) for binding in VersionsScreen.BINDINGS}
+    assert set("123456789") <= versions_keys
+
+
+def test_quit_with_nothing_running_is_the_simple_confirm() -> None:
+    async def check() -> None:
+        server = FakeServer(alive=False)
+        app = app_with(server)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press("q")
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ == "Dialog"
+            text = dialog_text(pilot.app)
+            assert "Nothing is running" in text
+            await pilot.press("n")
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ != "Dialog"
+            assert server.stopped == 0
+
+    run(check())
+
+
+def test_quit_while_running_offers_three_answers() -> None:
+    async def check() -> None:
+        server = FakeServer(alive=True, name="Cyber-Tiel")
+        app = app_with(server)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press("q")
+            await pilot.pause()
+            dialog = pilot.app.screen
+            assert type(dialog).__name__ == "Dialog"
+            labels = [value for _label, value in dialog._choices]
+            assert labels == ["stop_quit", "cancel"]
+            text = dialog_text(pilot.app)
+            assert "Cyber-Tiel" in text
+            await pilot.press("n")
+            await pilot.pause()
+            assert server.stopped == 0
+
+            await pilot.press("q")
+            await pilot.pause()
+            await pilot.press("y")
+            await pilot.pause()
+            assert server.stopped == 1
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# K07 confirms: y/n/Esc and a typed word
+# --------------------------------------------------------------------------
+def test_confirm_answers_yes_no_and_escape() -> None:
+    async def check() -> None:
+        app = HyperLab()
+        answers: list[object] = []
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            for key, expected in (("y", True), ("n", False), ("escape", False)):
+                app.push_screen(
+                    Dialog("Do it?", "One question.", confirm="Do", cancel="Keep"),
+                    lambda answer, _expected=expected: answers.append(answer),
+                )
+                await pilot.pause()
+                await pilot.press(key)
+                await pilot.pause()
+                assert answers[-1] is expected
+            assert len(answers) == 3
+
+    run(check())
+
+
+def test_a_typed_word_is_required_for_a_destructive_question() -> None:
+    async def check() -> None:
+        app = HyperLab()
+        answers: list[object] = []
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app.push_screen(
+                Dialog(
+                    "Delete everything?",
+                    "This cannot be undone.",
+                    confirm="Delete",
+                    cancel="Keep",
+                    word="delete",
+                ),
+                answers.append,
+            )
+            await pilot.pause()
+            dialog = pilot.app.screen
+            await pilot.press("y")
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ == "Dialog"
+            assert dialog.typed() in ("", "y")
+            dialog.query_one("#dialog-word").value = "del"
+            dialog.action_confirm()
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ == "Dialog"
+            dialog.query_one("#dialog-word").value = "delete"
+            dialog.action_confirm()
+            await pilot.pause()
+            assert answers == [True]
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# K08 Ctrl+C
+# --------------------------------------------------------------------------
+def test_ctrl_c_stops_a_running_model_and_keeps_the_lab() -> None:
+    async def check() -> None:
+        server = FakeServer(alive=True, name="Flint")
+        app = app_with(server)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ == "Dialog"
+            assert "Flint" in dialog_text(pilot.app)
+            await pilot.press("y")
+            await pilot.pause()
+            assert server.stopped == 1
+            assert pilot.app.is_running
+            assert type(pilot.app.screen).__name__ != "Dialog"
+
+    run(check())
+
+
+def test_ctrl_c_with_nothing_running_asks_to_quit() -> None:
+    async def check() -> None:
+        server = FakeServer(alive=False)
+        app = app_with(server)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ == "Dialog"
+            assert "Quit" in dialog_text(pilot.app)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ != "Dialog"
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# K09 global X, B, Del
+# --------------------------------------------------------------------------
+def test_global_x_asks_then_stops() -> None:
+    async def check() -> None:
+        server = FakeServer(alive=True, name="Inkling")
+        app = app_with(server)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press("x")
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ == "Dialog"
+            await pilot.press("n")
+            await pilot.pause()
+            assert server.stopped == 0
+            await pilot.press("x")
+            await pilot.pause()
+            await pilot.press("y")
+            await pilot.pause()
+            assert server.stopped == 1
+
+    run(check())
+
+
+def test_x_with_nothing_running_still_asks_first() -> None:
+    async def check() -> None:
+        server = FakeServer(alive=False)
+        app = app_with(server)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press("x")
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ == "Dialog"
+            await pilot.press("n")
+            await pilot.pause()
+            assert server.stopped == 0
+
+    run(check())
+
+
+def test_x_on_the_logs_page_unloads_and_never_exports() -> None:
+    """X is the unload key on every page; E is Logs' export key."""
+    async def check() -> None:
+        server = FakeServer(alive=True, name="Inkling")
+        app = app_with(server)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app.action_show_page("logs")
+            await pilot.pause()
+            page = app.query_one("#page-logs")
+            exported: list[int] = []
+            page.action_export = lambda: (exported.append(1), None)[1]
+            app.action_stop_model()
+            await pilot.pause()
+            assert exported == []
+            assert type(app.screen).__name__ == "Dialog"
+            await pilot.press("n")
+            await pilot.pause()
+            assert server.stopped == 0
+
+    run(check())
+
+
+def test_space_opens_the_page_action_list_and_enter_runs_a_verb() -> None:
+    """Every letter verb is also a visible row reachable with W/S + Enter."""
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app = pilot.app
+            app.action_show_page("launchers")
+            await pilot.pause()
+            await pilot.press("space")
+            await pilot.pause()
+            menu = app.screen
+            assert type(menu).__name__ == "MenuScreen"
+            rows = menu.rows()
+            actions = [value for _label, _key, value in rows]
+            assert "refresh" in actions and "run" in actions
+            # A letter verb is on a visible row: move to it and press Enter.
+            target = actions.index("refresh")
+            for _ in range(target):
+                await pilot.press("down")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert type(app.screen).__name__ != "MenuScreen"
+            page = app.query_one("#page-launchers")
+            assert page.last_message == "refreshed"
+
+            # Esc closes the list without running anything.
+            await pilot.press("space")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "MenuScreen"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert type(app.screen).__name__ != "MenuScreen"
+
+    run(check())
+
+
+def test_b_opens_the_task_view_from_the_launchers_screen() -> None:
+    """B is a Launchers key: per-screen keys never act from another page."""
+    async def check() -> None:
+        app = HyperLab()
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app.note_task("server")
+            pilot.app.action_show_page("launchers")
+            await pilot.pause()
+            page = pilot.app.query_one("#page-launchers")
+            calls: list[int] = []
+            page.action_task_view = lambda: (calls.append(1), None)[1]
+            await pilot.press("b")
+            await pilot.pause()
+            assert calls == [1]
+
+    run(check())
+
+
+def test_delete_reaches_the_page_remove_hook() -> None:
+    async def check() -> None:
+        app = HyperLab()
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            pilot.app.action_show_page("models")
+            await pilot.pause()
+            page = pilot.app.query_one("#page-models")
+            calls: list[int] = []
+            page.action_remove = lambda: (calls.append(1), True)[1]
+            await pilot.press("d")
+            await pilot.pause()
+            assert calls == [1]
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# K10 text input behaviour
+# --------------------------------------------------------------------------
+def test_text_dialog_applies_with_enter_and_ctrl_s() -> None:
+    async def check() -> None:
+        app = HyperLab()
+        results: list[object] = []
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            for key in ("enter", "ctrl+s"):
+                app.push_screen(TextDialog("Name", "old", "One value."), results.append)
+                await pilot.pause()
+                await pilot.press("n")
+                await pilot.press("e")
+                await pilot.press("w")
+                await pilot.press(key)
+                await pilot.pause()
+                assert results[-1] == "new"
+
+    run(check())
+
+
+def test_text_dialog_first_key_replaces_backspace_edits_and_escape_cancels() -> None:
+    async def check() -> None:
+        app = HyperLab()
+        results: list[object] = []
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app.push_screen(TextDialog("Name", "old"), results.append)
+            await pilot.pause()
+            await pilot.press("a")
+            await pilot.pause()
+            field = pilot.app.screen.query_one("#text-dialog-input")
+            assert field.value == "a"  # replaced, not appended
+            await pilot.press("b")
+            await pilot.press("backspace")
+            await pilot.pause()
+            assert field.value == "a"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert results == [None]
+
+    run(check())
+
+# --------------------------------------------------------------------------
+# Repair round 1: Ctrl+C copies, Backspace is back, never a fight
+# --------------------------------------------------------------------------
+def test_ctrl_c_copies_the_selection_and_stays() -> None:
+    async def check() -> None:
+        server = FakeServer(alive=True, name="Flint")
+        app = app_with(server)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            screen = pilot.app.screen
+            screen._select_all_in_widget(pilot.app.query_one("#run-bar"))
+            await pilot.pause()
+            selected = screen.get_selected_text() or ""
+            assert selected, "the driver must build a real selection"
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert pilot.app._clipboard == selected
+            assert type(pilot.app.screen).__name__ != "Dialog"
+            assert server.stopped == 0
+            assert pilot.app.is_running
+
+    run(check())
+
+
+def test_ctrl_c_with_no_selection_still_stops_or_quits() -> None:
+    async def check() -> None:
+        server = FakeServer(alive=False)
+        app = app_with(server)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            assert pilot.app.selected_text() == ""
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ == "Dialog"
+            await pilot.press("escape")
+            await pilot.pause()
+
+    run(check())
+
+
+def test_escape_goes_back_one_level_and_never_quits() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            the_app = pilot.app
+            for page in the_app.visible_pages():
+                if page == "engine":
+                    continue
+                the_app.action_show_page(page)
+                await pilot.pause()
+                assert the_app.focus_level == "page", page
+                await pilot.press("escape")
+                await pilot.pause()
+                assert the_app.focus_level == "nav", page
+                assert the_app.current_page == page, page
+                assert the_app.is_running
+                await pilot.press("escape")
+                await pilot.pause()
+                assert the_app.current_page == page, page
+                assert the_app.focus_level == "nav", page
+                assert the_app.is_running
+
+    run(check())
+
+
+def test_escape_climbs_the_same_ladder_as_backspace() -> None:
+    """Esc never traps the owner on a page, Launchers included."""
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            the_app = pilot.app
+            pages = the_app.visible_pages()
+            for page in pages:
+                if page == "engine":
+                    continue
+                the_app.action_show_page(page)
+                await pilot.pause()
+                assert the_app.focus_level == "page", page
+                await pilot.press("escape")
+                await pilot.pause()
+                assert the_app.focus_level == "nav", page
+                assert the_app.current_page == page, page
+                await pilot.press("escape")
+                await pilot.pause()
+                # The tab row is the top level: back never switches page.
+                assert the_app.current_page == page, page
+                assert the_app.focus_level == "nav", page
+                assert the_app.is_running
+
+    run(check())
+
+# --------------------------------------------------------------------------
+# Gearbox: one cursor, two levels
+# --------------------------------------------------------------------------
+def test_s_enters_the_page_and_w_returns_to_the_nav() -> None:
+    async def check() -> None:
+        server = FakeServer(alive=False)
+        app = app_with(server)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            assert app.focus_level == "nav"
+            await pilot.press("0")  # Settings is pinned at the right
+            await pilot.pause()
+            assert app.focus_level == "nav"
+            assert app.current_page == "settings"
+            await pilot.press("s")
+            await pilot.pause()
+            assert app.focus_level == "page"
+            assert app.current_page == "settings"
+            page = app.query_one("#page-settings")
+            assert page.selected_row == page.row_id(page.rows()[0])
+            await pilot.press("w")
+            await pilot.pause()
+            assert app.focus_level == "nav"
+            assert app.current_page == "settings"
+
+    run(check())
+
+
+def test_a_d_in_nav_never_touches_the_page_rows() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            the_app = pilot.app
+            page = the_app.query_one("#page-engine")
+            calls: list[int] = []
+            page.move_cursor = lambda delta: (calls.append(delta), True)[1]
+            await pilot.press("d")
+            await pilot.press("a")
+            await pilot.press("w")
+            await pilot.press("pagedown")
+            await pilot.pause()
+            assert calls == []
+            assert the_app.focus_level == "nav"
+
+    run(check())
+
+
+def test_a_click_on_the_tab_bar_stays_in_nav_and_a_click_in_the_body_engages() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            the_app = pilot.app
+            start, _end = next(
+                (s, e) for s, e, key in the_app.tab_positions() if key == "models"
+            )
+            await pilot.click("#tab-bar", offset=(start + 1, 0))
+            await pilot.pause()
+            assert the_app.current_page == "models"
+            assert the_app.focus_level == "nav"
+
+            # A click inside the body engages the page and selects the row.
+            await pilot.press("0")
+            await pilot.pause()
+            assert the_app.current_page == "settings"
+            assert the_app.focus_level == "nav"
+            await pilot.click("#settings-lab-tick")
+            await pilot.pause()
+            assert the_app.focus_level == "page"
+            assert the_app.query_one("#page-settings").selected_row == "settings-lab-tick"
+
+    run(check())
+
+
+def test_a_dialog_button_is_reachable_with_the_arrow_keys() -> None:
+    """The owner called the buttons unreachable: arrows move, Enter runs."""
+    async def check() -> None:
+        app = HyperLab()
+        answers: list[object] = []
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app.push_screen(
+                Dialog("Build the engine?", "One question.", confirm="Build", cancel="Cancel"),
+                answers.append,
+            )
+            await pilot.pause()
+            dialog = app.screen
+            chips = list(dialog.query(ActionChip))
+            assert len(chips) == 2
+            assert chips[1].has_focus, "the safe answer must be marked"
+
+            await pilot.press("left")
+            await pilot.pause()
+            assert chips[0].has_focus, "left goes to Build"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert answers[-1] is True
+
+            app.push_screen(
+                Dialog("Build the engine?", "One question.", confirm="Build", cancel="Cancel"),
+                answers.append,
+            )
+            await pilot.pause()
+            dialog = app.screen
+            await pilot.press("enter")
+            await pilot.pause()
+            assert answers[-1] is False, "Enter alone must not confirm"
+
+    run(check())
+
+
+def test_back_keys_never_jump_to_the_build_page() -> None:
+    """Esc and Backspace climb levels; they must not open Build and run it."""
+    async def check() -> None:
+        app = HyperLab()
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press("3")
+            await pilot.pause()
+            assert app.current_page == "launchers"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.current_page == "launchers"
+            assert app.focus_level == "nav"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.current_page == "launchers"
+            await pilot.press("backspace")
+            await pilot.pause()
+            assert app.current_page == "launchers"
+            assert app.focus_level == "nav"
+
+    run(check())
+
+
+def test_x_on_the_logs_page_still_unloads_the_model() -> None:
+    """X is pinned to the unload question on every page; E exports a log."""
+    async def check() -> None:
+        app = HyperLab()
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press("6")  # Logs
+            await pilot.pause()
+            assert app.current_page == "logs"
+            await pilot.press("x")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "Dialog"
+            await pilot.press("n")
+            await pilot.pause()
+            # E is the export key now; it never unloads anything.
+            await pilot.press("e")
+            await pilot.pause()
+            assert "Dialog" not in type(app.screen).__name__
+
+    run(check())
+
+
+def test_up_at_the_first_row_returns_to_the_tab_row() -> None:
+    """The gearbox: content -> tabs on Up, from every page with a cursor."""
+    async def check() -> None:
+        app = HyperLab()
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            for page in app.visible_pages():
+                app.action_show_page(page)
+                await pilot.pause()
+                assert app.focus_level == "page", page
+                widget = app.query_one(f"#page-{page}")
+                reset = getattr(widget, "cursor_home", None)
+                if callable(reset):
+                    reset()
+                await pilot.press("up")
+                await pilot.pause()
+                assert app.focus_level == "nav", page
+                assert app.current_page == page, page
+
+    run(check())
+
+
+def test_switching_tabs_shows_the_page_and_down_opens_it() -> None:
+    """Owner flow: tab row flips pages; Down is the one key that opens one."""
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app = pilot.app
+            pages = app.visible_pages()
+            assert app.focus_level == "nav"
+            assert app.focused is None
+            for key in ("right", "right", "left"):
+                before = pages.index(app.current_page)
+                await pilot.press(key)
+                await pilot.pause()
+                delta = 1 if key == "right" else -1
+                assert app.current_page == pages[(before + delta) % len(pages)]
+                assert app.selected_tab == app.current_page
+                # The tab row keeps the keys: no page may steal focus on show.
+                assert app.focus_level == "nav"
+                assert app.focused is None
+            await pilot.press("down")
+            await pilot.pause()
+            assert app.focus_level == "page"
+            assert app.focused is not None
+            await pilot.press("up")
+            await pilot.pause()
+            assert app.focus_level == "nav"
+            assert app.focused is None
+
+    run(check())
+
+
+def test_the_tab_row_names_its_own_keys_and_the_page_it_can_open() -> None:
+    """While the keys are on the tab row the footer must not lie."""
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app = pilot.app
+            assert app.focus_level == "nav"
+            nav = app.hint_text()
+            assert "tabs" in nav and "open" in nav
+            assert "B build" not in nav and "S start" not in nav
+            assert "enter opens it" in app.selection_hint
+            await pilot.press("down")
+            await pilot.pause()
+            page = app.hint_text()
+            assert page != nav
+            assert "enter opens it" not in app.selection_hint
+
+    run(check())
+
+
+def test_every_page_key_is_named_in_the_one_key_map() -> None:
+    """A verb the page binds must be findable in ? and the footer source.
+
+    Pages that build their bindings from keymap are consistent by
+    construction; this guards the hand-written ones (Launchers today) from
+    growing a key nobody can discover.
+    """
+    app = HyperLab()
+    pages = app._pages()
+    missing: list[str] = []
+    for page_key, cls in pages.items():
+        documented = {str(row.key) for row in keymap.screen_keys(page_key)}
+        for binding in getattr(cls, "BINDINGS", ()):
+            key = str(binding.key)
+            if key in keymap.RESERVED_APP_KEYS:
+                continue
+            if key not in documented:
+                missing.append(f"{page_key}:{key}")
+    assert missing == []

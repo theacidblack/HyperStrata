@@ -3,10 +3,12 @@
 HyperStrata is an experimental local-inference engine for one PC, Windows or Linux, with one NVIDIA
 card.
 It runs one engine, `hyper`, for three model families: Qwen3.6-35B-A3B and its distills, Flint
-40B-A2.5B, and Inkling-2-Mini. It holds a 131072-token context on an 8 GB card with 32 GB of
-system RAM. A PC with 16 GB of RAM runs it more slowly, and the lab says so before a model
-starts. It is not a product. Every build is a candidate, and only the workload you measured
-is a fact.
+40B-A2.5B, and Inkling-2-Mini. The shipped context setting is 131072 tokens, and the KV cache is
+sized for it. A full 128K working set is unproven: the longest recorded session here reached
+71,274 tokens, and every 128K cell in [BENCH.md](docs/BENCH.md) is PENDING. A PC with 16 GB of RAM
+runs it more slowly because the model pages to disk. Before a start, the lab compares the model
+size with the PC's RAM and asks before it continues on a PC with less RAM than the model. It is not
+a product. Every build is a candidate, and only the workload you measured is a fact.
 
 ![The lab, first start](docs/img/lab-boot.png)
 
@@ -18,14 +20,14 @@ Four parts, one tree.
 | --- | --- |
 | engine | `hyper`, C++ and CUDA, in `src/hyper/`. Reads GGUF files and runs prefill, decode, attention, routed experts and the KV cache with its own kernels. |
 | server | Python, in `serve/`. Starts the engine, applies the chat template, and serves the OpenAI and Anthropic APIs on `127.0.0.1:8080`. |
-| lab | the terminal window, in `launcher/`. `hyper_lab.bat` on Windows and `hyper_lab.sh` on Linux start the same screens: it builds, edits models, starts the server and shows speed and heat. |
+| lab | the terminal window, in `launcher/newlab/`. `hyper_lab.bat` on Windows and `hyper_lab.sh` on Linux start the same Python lab: it builds the engine, edits models, starts the server and shows speed and heat. `hyper_lab.command` opens the same lab on macOS, but a Mac cannot build or run the engine: it is CUDA only. |
 | docs | this page and `docs/`. The engine options, the models, the builds and the records. |
 
-One binary, `hyper.exe`, runs all three families. Only CUDA is supported and tested here: there is
-no CPU-only engine, and a PC with no NVIDIA card is refused at start. On CUDA the KV cache is q4_0
-by default, the lab sets the context to 131072 and the prompt batch to 1024. The cache takes three
-formats only: `q4_0`, `q8_0` and `fp16`. `q8_0` and `fp16` are opt-in; `int8` and `int8k` stop at
-load with a sentence.
+One engine, `hyper.exe` on Windows and `hyper` on Linux, runs all three families. Only CUDA is
+supported and tested here: there is no CPU-only engine, and a PC with no NVIDIA card is refused at
+start. On CUDA the KV cache is q4_0 by default, the lab sets the context to 131072 and the prompt
+batch to 1024. The cache takes three formats only: `q4_0`, `q8_0` and `fp16`. `q8_0` and `fp16` are
+opt-in; `int8` and `int8k` stop at load with a sentence.
 The engine's own default context is 8192, so a hand-written command must pass `--max-context`.
 
 The engine core is experimental. Flags, run-config fields and environment names can change
@@ -33,45 +35,72 @@ between builds. A speed belongs to one binary and one arch; a number from anothe
 question, not an answer. Only the three families below are supported. Any other GGUF architecture
 is refused by name, before it loads.
 
-## Before you start
+## What you need first
 
-Install these once. The last column is the check. The full click-by-click page, with a link for
-every installer, is [docs/INSTALL.md](docs/INSTALL.md).
+Install these before anything else. The lab checks every one of them and names whatever is
+missing. Installer links are in [docs/INSTALL.md](docs/INSTALL.md) for Windows and
+[docs/INSTALL-LINUX.md](docs/INSTALL-LINUX.md) for Linux.
 
-| item | where to get it | how to check it |
+| item | Windows | Linux |
 | --- | --- | --- |
-| Windows 10 or 11, 64-bit | preinstalled | Settings, System, About: "64-bit operating system" |
-| NVIDIA driver | [nvidia.com](https://www.nvidia.com/Download/index.aspx) or the card maker | `nvidia-smi` prints the card and a driver version |
-| [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) | the installer, then tick "Desktop development with C++" (MSVC v143 and the Windows SDK) | the Start menu lists "x64 Native Tools Command Prompt for VS 2022" |
-| [CMake](https://cmake.org/download/) 3.24 or newer | the installer, tick "Add CMake to the system PATH" | `cmake --version` |
-| [Python](https://www.python.org/downloads/windows/) 3.11 or newer | the installer, tick "Add python.exe to PATH" | `python --version` |
-| [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) | by card, see the table below | `nvcc --version` |
-| free disk | 10 GB for the build, plus 25 GB for one model | Explorer, This PC |
+| NVIDIA card | one card from the table below | same |
+| NVIDIA driver | from [nvidia.com](https://www.nvidia.com/Download/index.aspx) | the distribution driver package |
+| CUDA toolkit | **required to build**; version by card, the one table is [docs/GPU_LANES.md](docs/GPU_LANES.md) | same |
+| C++ toolchain | [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with "Desktop development with C++" (MSVC v143 and the Windows SDK) | `build-essential` (GCC) |
+| CMake | [3.24 or newer](https://cmake.org/download/), on PATH | `cmake`, 3.24 or newer |
+| Ninja | only for cards below compute 7.5 | `ninja-build`, always |
+| Python | [3.11 or newer](https://www.python.org/downloads/windows/), on PATH | `python3` and `python3-venv`, 3.11 or newer |
+| memory | 32 GB RAM, 8 GB VRAM; 16 GB runs, more slowly | same |
+| disk | 10 GB for the build, 25 GB per model | same |
+| network | once, for the pinned source archive | same |
 
-Git is not needed. The build fetches one source archive, not a repository.
+Checks: `nvidia-smi`, `nvcc --version`, `cmake --version`, `python --version`. On Windows the C++
+tools also appear as the Start menu entry "x64 Native Tools Command Prompt for VS 2022". On Linux,
+`gcc --version` and `ninja --version` confirm the toolchain.
 
-On Linux the same lab needs the NVIDIA driver, the CUDA toolkit, CMake 3.24 or newer, Ninja,
-Python 3.11 or newer and PowerShell 7. `hyper_lab.sh` names PowerShell 7 if it is missing, and the
-Build page names any other tool that is still missing.
+Git is not needed after the tree is on disk.
 
-Before you double-click `hyper_lab.bat`, install the items above and then open the lab. The Build
-page reads this PC and names every item that is still missing. You type no build commands.
+## Where the code comes from
 
-The build carries code for the card it names, so the CUDA toolkit depends on the card.
+The tree that holds the lab is the development branch, `dev`. The public repository's default
+branch is `main`, and its Download ZIP gives an older program with no lab: no `hyper_lab.bat`, no
+`launcher/`, and a different server. Until the development branch is published, there is no public
+download of the program this page describes. A collaborator with access checks out `dev`.
 
-| card | arch value | CUDA toolkit |
-| --- | --- | --- |
-| GTX 10 series (Pascal), P100 | `61`, `60` | 12.x only. CUDA 13 has no code for this card. |
-| V100 (Volta) | `70` | 12.x only; experimental |
-| GTX 16 or RTX 20 series (Turing), T4 | `75` | 12.x or 13.x |
-| A100, A30 | `80` | 12.x or 13.x |
-| RTX 30 series (Ampere), A10, A40 | `86` | 12.x or 13.x |
-| RTX 40 series (Ada), L4, L40 | `89` | 12.x or 13.x; 12.4 lists compute_89 |
-| H100, H200 | `90` | 12.x or 13.x |
-| B100, B200, GB200 | `100` | 13.x |
-| B300, GB300 | `103` | 13.x |
-| RTX 50 series (Blackwell), RTX PRO Blackwell | `120` | 13.0 or newer |
-| GB10 (DGX Spark) | `121` | 13.x, and the build runs on that device |
+A shallow clone is enough. The build fetches one pinned source archive, and nothing in the lab reads
+git history.
+
+## Install, build, run
+
+1. **Install** the items above. A card with no CUDA toolkit can run nothing; the toolkit is not
+   optional.
+2. **Build** the engine. There are three ways, each with a Windows and a Linux page:
+   open the lab and press build, ask an agent, or run the commands by hand. Start with
+   [docs/BUILD-WAYS.md](docs/BUILD-WAYS.md). For the agent way, hand it the repository: `AGENTS.md`
+   is written for that agent. It installs the missing tools, builds, runs the lab once to prove it
+   opens, and reports what it installed. You end up using the lab, not a shell.
+3. **Pick a model and start it.** Files are named in [docs/MODELS.md](docs/MODELS.md); the start
+   is in [Start a model](#start-a-model) below. The lab does the tokenizer pack and the run
+   config for you.
+
+The build carries code for the card it names, so the CUDA toolkit depends on the card. The one
+toolkit table is [docs/GPU_LANES.md](docs/GPU_LANES.md). In short: lanes `60`, `61` and `70` need
+CUDA 12.x, lanes `75` to `90` take CUDA 12.x or 13.x, and lanes `100` and up need CUDA 13.0 or
+newer.
+
+| card | arch value |
+| --- | --- |
+| GTX 10 series (Pascal), P100 | `61`, `60` |
+| V100 (Volta) | `70` |
+| GTX 16 or RTX 20 series (Turing), T4 | `75` |
+| A100, A30 | `80` |
+| RTX 30 series (Ampere), A10, A40 | `86` |
+| RTX 40 series (Ada), L4, L40 | `89` |
+| H100, H200 | `90` |
+| B100, B200, GB200 | `100` |
+| B300, GB300 | `103` |
+| RTX 50 series (Blackwell), RTX PRO Blackwell | `120` |
+| GB10 (DGX Spark) | `121` |
 
 The lab does not offer the two aarch64 Jetson modules (Xavier `72`, Thor `110`). They need a build
 on the device and have never been verified, so a card that reports one is refused with a sentence.
@@ -87,15 +116,27 @@ On Windows, a card at compute 7.5 or above uses the Visual Studio generator. A c
 needs the Ninja generator, the CUDA 12.x compiler pinned by path, and the Visual Studio
 environment loaded first. Linux always uses Ninja. The lab picks this by itself.
 
-### Start it from any terminal
+### First run
+
+The first `hyper_lab.bat` or `./hyper_lab.sh` creates a private Python environment before the lab
+window appears. It is about 210 MB, at `%LOCALAPPDATA%\HyperStrata\venv` on Windows and at
+`${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv` on Linux. It installs about 35 pinned
+packages, so it needs network once and usually takes a few minutes. The console prints nothing
+while it works; on Windows the window can look frozen. Later starts skip this step.
+
+The first screen is a short checklist with its own keys: `b` opens Build and starts a build, `e`
+opens Build without starting, `s` opens Setup, `t` creates a second Python under `hyper-lab`, and
+`esc` closes. `Enter` closes the card without doing anything. The normal path does not need `t`.
+
+### Start it from any terminal on Windows
 
 By default only `hyper_lab.bat` starts the lab. To also get a `hyperlab` command, open Settings
-and press `P`. The lab writes a small shim in your own `%LOCALAPPDATA%\HyperStrata\bin`, adds that
-one folder to your user PATH, and says so. Open a new terminal, then type `hyperlab` in any folder.
+and press `P`. The lab writes a small shim in your own `%LOCALAPPDATA%\HyperStrata\bin`. It does
+not edit PATH: the command works in a new terminal when that folder is already on PATH, and the lab
+says so when it is not.
 
-Press `P` again to remove it. The lab deletes the shim, removes the PATH entry and removes the
-empty folder, so nothing it added stays on the PC. The folder is never a system folder, and no
-admin rights are used.
+Press `P` again to remove it. The lab deletes the shim and leaves the folder and PATH as they were.
+No admin rights are used.
 
 If you move or rename the tree, press `P` twice after the move, or run this once:
 
@@ -103,22 +144,36 @@ If you move or rename the tree, press `P` twice after the move, or run this once
 powershell -ExecutionPolicy Bypass -File tools\install-hyperlab.ps1
 ```
 
-`-Uninstall` does the same removal from a terminal.
+`-Uninstall` removes the shim and the PATH entry that the PowerShell script added. The in-app key
+never edits PATH.
 
 ### Linux: `hyper_lab.sh`
 
-Linux starts the same lab. `hyper_lab.sh` runs `launcher/legacy/hyper_lab.ps1` through PowerShell 7, so
-the screens, the keys and the build path are the ones `hyper_lab.bat` opens. PowerShell 7 is the
-one extra item on Linux:
+Linux starts the same lab. `hyper_lab.sh` runs `launcher/newlab.sh`, the Python lab, so the
+screens, the keys and the build path are the ones `hyper_lab.bat` opens. The lab needs Python
+3.11 or newer and makes its own environment on the first run:
 
 ```sh
+chmod +x hyper_lab.sh
 ./hyper_lab.sh
 ```
 
-The lab reads the card, builds the engine, makes `.venv`, scans a model folder and starts a
-model. The chat page opens at `http://127.0.0.1:8080`.
+If the executable bit was lost in a copy, the `chmod` line is the fix. The `hyperlab` command is
+available from Settings `P` on Linux too; it writes `~/.local/bin/hyperlab` and does not edit PATH.
+
+macOS uses `hyper_lab.command`, which opens the same lab through `launcher/newlab.command`. It
+cannot build or run the engine: the engine is CUDA only, and a Mac has no NVIDIA card. The Build
+page stops with a missing-toolkit sentence on a Mac.
+
+The lab reads the card, builds the engine, scans a model folder and starts a model. The chat page
+opens at `http://127.0.0.1:8080`. The Linux install steps are in
+[docs/INSTALL-LINUX.md](docs/INSTALL-LINUX.md).
 
 ## Build the engine
+
+There are three ways, each with a Windows page and a Linux page: open the lab, ask an agent, or run
+the commands by hand. The order matters, and the detail is in
+[BUILD-WAYS.md](docs/BUILD-WAYS.md).
 
 The lab finds the card, the CPU, the toolkit and the generator, then writes the commands.
 
@@ -133,11 +188,11 @@ The lab finds the card, the CPU, the toolkit and the generator, then writes the 
 | folder | where the build lands. Each generator and toolkit pair keeps its own folder. |
 | extra | free CMake arguments. Type `-` to clear them. |
 
-The arch is per card because `hyper.exe` holds machine code only for the values it was built for.
+The arch is per card because the engine holds machine code only for the values it was built for.
 A build for `86` does not run on `120`, and a build with no value at all targets `120` only. If the
 binary has no code for the card it finds, the engine stops at start and says so.
 
-These are the exact commands the page writes for a card at 7.5 or above:
+On Windows, these are the exact commands the page writes for a card at 7.5 or above:
 
 ```
 cmake -S <root> -B <root>\build-hyper -G "Visual Studio 17 2022" -A x64 ^
@@ -159,9 +214,13 @@ cmake -S <root> -B <root>\build-hyper-ninja-12.4 -G Ninja ^
 cmake --build <root>\build-hyper-ninja-12.4 --target hyper --parallel <jobs>
 ```
 
-The result is copied to `build\hyper.exe`. The first configure downloads a pinned llama.cpp once,
-about 36 MB. Keep about 10 GB of disk free. The compile is the long part: the first build compiles
-the whole engine for your card, and later builds reuse what they can.
+On Linux the lab writes the same choices with the Ninja generator and forwards slashes; the manual
+commands are in [docs/BUILD.md](docs/BUILD.md) section 5.
+
+On Windows the result is copied to `build\hyper.exe`; on Linux it is copied to `build/hyper`. The
+first configure downloads a pinned llama.cpp once, about 36 MB. Keep about 10 GB of disk free. The
+compile is the long part: the first build compiles the whole engine for your card, and later builds
+reuse what they can.
 
 This is not a generic llama.cpp build. The tree fetches a pinned llama.cpp for its kernels, then
 builds its own engine around them: one binary that carries three separate, tuned model units, each
@@ -226,7 +285,7 @@ that drive.
 ![The Models tab](docs/img/lab-models.png)
 
 Unsloth GGUF files are the ones this engine was built and measured with. Start with a Q4_K file:
-the larger quants run, but they leave less RAM for Windows.
+the larger quants run, but they leave less RAM for Windows or your desktop.
 
 | family | GGUF arch | file example | size |
 | --- | --- | --- | --- |
@@ -253,7 +312,8 @@ The full list, the sizes and the status of each file are in [docs/MODELS.md](doc
 model, shows the phase it is in, one animation, and a bar fed by the engine's own percentage.
 On a new GGUF the first phase extracts the tokenizer and the chat template; after that the
 weights are read, the experts are warmed into RAM, and the server starts. Nothing on the screen
-is a guessed number.
+is a guessed number. Load time is PENDING: no measured load time is published, because it depends
+on the file, the disk and the RAM.
 
 ![The load screen](docs/img/lab-load.png)
 
@@ -265,29 +325,42 @@ and the stop, and the Server page says when the card is free.
 
 ### The API on 8080
 
-The server has a chat page of its own. Press **B** on the Server page and it opens in your
+The server has a chat page of its own. Press **`o`** on the Server page and it opens in your
 browser, or type `http://127.0.0.1:8080/` into any browser.
 
 The API is the same port at `http://127.0.0.1:8080/v1`, for any OpenAI or Anthropic program. A
-request may name the loaded model, another installed launcher (the server switches), or anything
-else, such as `any` or a harness's own default: the loaded model answers it. The server writes one
-line the first time a name is not installed, so a typo is visible without failing the request.
+request may name the loaded model, another installed launcher, or anything else, such as `any` or a
+harness's own default: the loaded model answers it. The server does not switch models on a request
+unless `switch_on_request` is set in the server config, and the lab never sets it. The server writes
+one line the first time a name is not installed, so a typo is visible without failing the request.
 
 ## Every screen
 
-`Tab` and `Shift+Tab` move between pages, and the tab bar loops. `?` opens the key list for the
-page you are on. `Q` quits.
+`Tab` and `Shift+Tab` move between pages, and the tab bar loops. `a`/`d` and the left/right arrows
+also move it, and digits `1` to `9` open a page by number in bar order. `?` opens the key list for
+the page you are on. `Q` quits. `X` stops the running model (it asks). `Enter` opens, applies or runs
+the selected thing; `Space` ticks or toggles it; `Esc` or `Backspace` goes back one level; and
+`Delete` removes the selected row (it asks).
 
-**Build.** This PC, the build choice, the cost and the exact commands. `B` builds, `O` runs a
-tuned build for this card, `N` starts a new build, `X` deletes the build folder (it asks), `1` to
-`6` pick a CUDA preset, `C` `J` `F` `K` `G` `E` set arch, jobs, folder, toolkit, generator and
-extra arguments. `V` turns pictures on or off, `M` sets the Pascal code, `U` updates the engine,
-`R` restarts the model, `L` lists engine versions.
+**Build.** This PC, the build choice, the cost and the exact commands. `B` builds, `S` starts the
+selected model, `o` runs a tuned build for this card, `t` picks the build target, `p` picks GPU
+lanes, `i` picks CPU floors, `c` or `C` sets the CUDA architecture, `k` or `K` cycles the toolkit,
+`g` cycles the generator, `j` sets jobs, `e` edits extra arguments, `f` sets the build folder, `F`
+builds from a source folder, `v` turns pictures on or off (Windows only), `u` updates the engine,
+`l` lists engine versions, `m` migrates an old lab, and `r` restarts the model. `Enter` changes the
+selected row. The build setup screen adds `n` for a new build and `x` to clean the build folder (it
+asks).
 
-**Models.** The catalog: one row per launchable model. `O` scans a folder, `P` picks one file, `N`
-adds a row, `Enter` edits it, `C` opens the context picker (131072 and up; the shipped value is
-never lowered), `T` applies a preset, `V` turns pictures on or off, `K` moves to the next context
-value, `L` writes a launcher, `G` writes one launcher per model, `Delete` removes the row.
+**Models.** The catalog: one row per launchable model. `o` scans a folder, `n` adds a row, `y`
+copies the selected row and asks for a name, `p` picks one file, `Enter` edits it, `c` opens the
+context picker (131072 and up; the shipped value is never lowered), `k` moves to the next context
+value, `t` applies a preset, `v` turns pictures on or off, `g` adds the missing launcher row for
+every model file in the folder, `l` adds one for the selected model, and `Delete` removes the row.
+
+To keep two settings for one file, press `y` on its row, type a name, press `Enter`, then edit the
+copy. The context floor is still 131072, so the difference is in the tuning fields, not a smaller
+context. The editor also shows a prefill batch field; 1024 is the shipped value and the lab writes
+it unless you change it.
 
 In the editor, `mmproj` opens the projector picker. It lists the projector files near the model,
 nearest first, as `folder/file.gguf`: the model's own folder, then beside it (the Unsloth layout),
@@ -296,33 +369,35 @@ opens the system file dialog for anything else. A projector belongs to the folde
 in: one projector beside several quants serves them all, and a sibling model's folder is never used.
 Pictures turn on when a projector is picked, except for a family that reads text only.
 
+The editor keys: `Ctrl+S` saves, `Esc` or `Backspace` saves and goes back, `f` opens the flag pane,
+`x` clears the selected flag, `l` and `h` step a value up and down, `v` turns pictures on or off,
+`g` writes the standard tuning, `t` opens presets, `c` copies the row, `r` saves and runs it, and
+`Delete` removes it.
+
 **Launchers.** The model list, the live run and the engine panel. `Enter` starts the selected
-model, `E` edits it, `C` sets the context, `N` adds a model, `X` stops the run (it asks), `R`
-reloads the catalog.
+model, `e` edits it, `c` sets the context, `y` copies it, `n` adds a model, `o` refreshes the list,
+and `X` stops the run (it asks).
 
 **Server.** The live model page: one state word, the phase, the last request's read and answer
-rates, and the engine log tail. `W`/`S` scroll the log, `PageUp`/`PageDown` a page, `Home`/`End`
-the ends and `End` follows again; `Enter` opens the whole log, `R` refreshes, `X` stops.
-
-**Heat Map.** Which experts a run used, layer by layer. Each expert bar is coloured by its share,
-the page opens on the busiest layer of the model this PC started last, and `F` changes family.
-`W` and `S` move by layer, `H` and `L` by expert, `PageUp` and `PageDown` by a layer page,
-`Home` and `End` jump, `R` reloads the profile.
-
-![The Heat Map tab](docs/img/lab-heat.png)
+rates, and the engine log tail. `o` opens the chat page in your browser, `h` checks health, `r`
+refreshes, `R` restarts, `Enter` opens the run log, `f` follows the log, `l` opens Logs, and `S`
+starts the selected model.
 
 **Architecture.** The selected file's own GGUF header, drawn: family, layers, experts, template,
-KV, shape and file facts. `W` and `S` choose the model, `Enter` runs it, `E` edits the launcher.
+KV, shape and file facts. `h` and `l` move the model list, and `w`/`s` scroll the report.
 
-**Logs.** Every build and run log, with a preview. `H` and `L` change file, `R` reloads, `Enter`
-follows the end, `C` clears every log (it asks), `Delete` removes one file (it asks).
+**Logs.** Every build and run log, with a preview. `Enter` opens the selected log, `f` follows the
+end, `v` cycles the level, `/` searches, `n` and `p` move to the next and previous match, `h` and
+`l` change file, `r` reloads, `y` copies, `e` exports, and `c` clears every log (it asks).
+`Delete` removes one file (it asks).
 
-**Settings.** The engine file, its backups, the lab data folder and the CPU core pin. `L` turns
-run logs on or off; off is the default and keeps no file after a run.
-`U` updates the engine from a folder, a file or a zip, `F` builds from a source folder, `1` to `5`
-restore a saved engine, `C` or `Enter` opens the core picker, `T` sets the refresh rate, `M`
-migrates an old lab, `O` opens the data folder, `V` lists engine versions, `R` resets the lab
-data (it asks).
+**Settings.** The engine file, its backups, the lab data folder and the CPU core pin. `u` updates
+the engine, `v` lists engine versions, `B` restores a backup, `i` probes the engine file, `f`
+builds from a source folder, `r` resets the lab data (it asks), `z` restores defaults, `e` edits
+paths, `Space` turns run logs on or off (off is the default and keeps no file after a run), `l`
+opens Logs, `t` and `+`/`-` set the refresh rate, `y` picks the theme, `p` installs or removes the
+`hyperlab` command, `m` picks cores or threads mode, `c` opens the core picker, `Enter` changes the
+selected row, and `Ctrl+S` saves.
 
 ![The Settings tab](docs/img/lab-settings.png)
 
@@ -347,6 +422,8 @@ models\
   Flint-40B\
     flint-UD-Q4_K_XL.gguf
 ```
+
+On Linux the same layout works with forward slashes, for example `/models/Qwen3.6-35B-A3B/`.
 
 - One model per folder, with its own projector and all of its quants together. A projector in that
   folder serves every quant in it.
@@ -465,14 +542,18 @@ See [LICENSE](LICENSE) for the terms and [NOTICE](NOTICE) for the third-party li
 
 | page | what it covers |
 | --- | --- |
-| [docs/INSTALL.md](docs/INSTALL.md) | the click-by-click path for a PC that never built anything |
+| [docs/INSTALL.md](docs/INSTALL.md) | the click-by-click path on Windows for a PC that never built anything |
+| [docs/INSTALL-LINUX.md](docs/INSTALL-LINUX.md) | the same path on Linux: driver, CUDA apt repo, packages, first run |
 | [docs/QUICKSTART.md](docs/QUICKSTART.md) | the one-page path: install, build, add a folder, run, stop |
+| [docs/BUILD-WAYS.md](docs/BUILD-WAYS.md) | the three build routes, each with a Windows and a Linux page |
 | [docs/README.md](docs/README.md) | the index of every document |
 | [docs/ENGINE.md](docs/ENGINE.md) | the engine options, memory placement and KV rules |
 | [docs/MODELS.md](docs/MODELS.md) | every file, its size and its status |
 | [docs/BENCH.md](docs/BENCH.md) | the recorded runs and the test rules |
 | [docs/BUILD.md](docs/BUILD.md) | the manual build on Windows and Linux |
-| [docs/GPU_LANES.md](docs/GPU_LANES.md) | every graphics card lane, what it runs and the toolkit it needs |
+| [docs/GPU_LANES.md](docs/GPU_LANES.md) | every graphics card lane, what it runs and the one CUDA toolkit table |
+| [docs/MAINTENANCE.md](docs/MAINTENANCE.md) | update, move, run two copies, uninstall and clean up |
+| [docs/SUPPORT.md](docs/SUPPORT.md) | where to report a bug, and the diagnostics to include |
 | [tests/README.md](tests/README.md) | the test suite: how to run it and what it protects |
 | [docs/LAUNCHERS.md](docs/LAUNCHERS.md) | a launcher, a tokenizer pack and a server config |
 | [launcher/README.md](launcher/README.md) | the lab window, page by page |

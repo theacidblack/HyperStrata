@@ -6,22 +6,27 @@ only where NVIDIA allows it and the engine lists the pair: 70 runs on 75, 80 on 
 103, 120 on 121. 60 and 61 are different chips and do not cross. Any other card gets a sentence
 naming both.
 
-The lab picks the lane from the card. The cards below are the ones a lane covers.
+The lab picks the lane from the card. The cards below are the ones a lane covers. This is the one
+table for the CUDA toolkit; every other page points here.
 
-| lane | compute | cards | builds with |
+| lane | compute | cards | CUDA toolkit |
 | --- | --- | --- | --- |
-| 60 | 6.0 | Tesla P100, Quadro GP100 | CUDA 12.9 or older |
-| 61 | 6.1 | GTX 10-series, Titan Xp, P40/P4/P6, Quadro P* | CUDA 12.9 or older |
-| 70 | 7.0 | V100, Titan V, Quadro GV100 | CUDA 12.9 or older |
-| 75 | 7.5 | RTX 20-series, GTX 16-series, T4, Quadro RTX | CUDA 10 or newer |
-| 80 | 8.0 | A100, A30, A800 | CUDA 11 or newer |
-| 86 | 8.6 | RTX 30-series, A10/A40, RTX A*, RTX 2050 | CUDA 11.1 or newer |
-| 89 | 8.9 | RTX 40-series, L4/L40, RTX 4000-6000 Ada | CUDA 11.8 or newer |
-| 90 | 9.0 | H100, H200, GH200 | CUDA 11.8 or newer |
-| 100 | 10.0 | B100, B200, GB200 | first 12.8; shipped floor 13.0 |
-| 103 | 10.3 | B300, GB300 | first 12.9; shipped floor 13.0 |
-| 120 | 12.0 | RTX 50-series, RTX PRO Blackwell | first 12.8; shipped floor 13.0 |
-| 121 | 12.1 | DGX Spark, GB10 | first 12.9; shipped floor 13.0, on the device |
+| 60 | 6.0 | Tesla P100, Quadro GP100 | 12.x, 12.9 or older; 12.4 proven |
+| 61 | 6.1 | GTX 10-series, Titan Xp, P40/P4/P6, Quadro P* | 12.x, 12.9 or older; 12.4 proven |
+| 70 | 7.0 | V100, Titan V, Quadro GV100 | 12.x, 12.9 or older |
+| 75 | 7.5 | RTX 20-series, GTX 16-series, T4, Quadro RTX | 12.x or 13.x |
+| 80 | 8.0 | A100, A30, A800 | 12.x or 13.x |
+| 86 | 8.6 | RTX 30-series, A10/A40, RTX A*, RTX 2050 | 12.x or 13.x |
+| 89 | 8.9 | RTX 40-series, L4/L40, RTX 4000-6000 Ada | 12.x or 13.x; 12.4 lists compute_89 |
+| 90 | 9.0 | H100, H200, GH200 | 12.x or 13.x |
+| 100 | 10.0 | B100, B200, GB200 | 13.0 or newer |
+| 103 | 10.3 | B300, GB300 | 13.0 or newer |
+| 120 | 12.0 | RTX 50-series, RTX PRO Blackwell | 13.0 or newer; 12.8 crashed on long prompts |
+| 121 | 12.1 | DGX Spark, GB10 | 13.0 or newer; build on the device (aarch64) |
+
+The engine's own lane table names an earlier compile floor for some lanes: 12.8 for 100 and 120,
+12.9 for 103 and 121. That is the first toolkit that compiles the lane, not the supported build
+floor. The shipped floor is CUDA 13.0 for every lane `100` and up.
 
 CUDA 13 dropped the three lanes below 7.5. A Pascal or Volta build needs a CUDA 12.x toolkit and
 `-DSTRATA_EXPERIMENTAL_SM60=ON`; the lab does this for you. An RTX 50 card needs CUDA 13.0 or newer:
@@ -121,7 +126,8 @@ VRAM; the routed experts do not have to, because they are paged from system RAM.
 | 131072, fp16 | 3136 B a row | about 4.3 GiB |
 
 The lab refuses a start below 5 GiB of VRAM and warns below 8 GiB. It never lowers the context to
-make a card fit.
+make a card fit. The table gives the attention cache only. The total VRAM one family needs at
+131072 is PENDING: no measured total is recorded here.
 
 ## Windows
 
@@ -133,8 +139,11 @@ the engine on Linux or in TCC mode on a Tesla card.
 ## Checking a card
 
 ```bat
-strata-device --list-devices
+build-hyper\Release\strata-device --list-devices
 ```
 
-prints the card, its compute capability, the lane it falls in and the toolkit window that compiles
-it. A card with no lane row is one the engine has no code for.
+On Linux the same program is `build-hyper/strata-device`. The lab builds it beside the engine, not
+on PATH.
+
+It prints the card, its compute capability, the lane it falls in and the toolkit window that
+compiles it. A card with no lane row is one the engine has no code for.

@@ -5,6 +5,7 @@
 
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/platform/memory.hpp"
+#include "strata/platform/utf8_path.hpp"
 
 #include <cinttypes>
 #include <cuda_runtime.h>
@@ -75,9 +76,8 @@ const char* file_name(int id) {
     }
 }
 
-/// UTF-16 path for CreateFile-free portability: the loader uses `std::fopen`, which on Windows takes an ANSI
-/// path.  The pack lives beside the executable in practice, but a pack under a user directory with a
-/// non-ASCII name would silently fail to open, so the caller gets the errno rather than a null pointer.
+/// Seek and read a range of an open pack file.  The FILE* comes from fopen_utf8, so a pack path is the UTF-8 the
+/// caller built on both OSes; the caller still gets the errno rather than a null pointer.
 bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, const char* what) {
 #if defined(_WIN32)
     if (_fseeki64(f, (long long) off, SEEK_SET) != 0) { err = std::string(what) + ": seek failed"; return false; }
@@ -93,7 +93,7 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
 bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::string& err,
                              const std::set<std::string>* skip) {
     const std::string path = pack_dir + "/index.txt";
-    std::FILE* f = std::fopen(path.c_str(), "rb");
+    std::FILE* f = strata::platform::fopen_utf8(path.c_str(), "rb");
     if (!f) { err = "cannot open " + path; return false; }
     char line[1024];
     out = 0;
@@ -125,7 +125,7 @@ bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::st
 bool WeightTable::index_code_bits(const std::string& pack_dir, const std::string& name, int& code_bits,
                                   std::string& err) {
     const std::string path = pack_dir + "/index.txt";
-    std::FILE* f = std::fopen(path.c_str(), "rb");
+    std::FILE* f = strata::platform::fopen_utf8(path.c_str(), "rb");
     if (!f) { err = "cannot open " + path; return false; }
     char line[1024];
     code_bits = -1;
@@ -154,7 +154,7 @@ bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>&
     const uint64_t elems = (uint64_t) r.elements;
     const bool raw16 = r.src_bytes == elems * 2;
     if (!raw16 && r.src_bytes != elems * 4) { err = name + ": unexpected source size"; return false; }
-    std::FILE* f = std::fopen((pack_dir_ + "/" + fn).c_str(), "rb");
+    std::FILE* f = strata::platform::fopen_utf8((pack_dir_ + "/" + fn).c_str(), "rb");
     if (!f) { err = "cannot open " + pack_dir_ + "/" + fn; return false; }
     out.resize((size_t) elems);
     bool ok = true;
@@ -176,7 +176,7 @@ bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>&
 bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
                        const std::set<std::string>* skip) {
     const std::string path = pack_dir + "/index.txt";
-    std::FILE* idx = std::fopen(path.c_str(), "rb");
+    std::FILE* idx = strata::platform::fopen_utf8(path.c_str(), "rb");
     if (!idx) { err = "cannot open " + path + " (run tools/pack_index.py)"; return false; }
 
     uint64_t pool = 0;
@@ -309,7 +309,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             if (cur) std::fclose(cur);
             const char* fn = file_name(r.file);
             const std::string p = pack_dir + "/" + (fn ? fn : "?");
-            cur = std::fopen(p.c_str(), "rb");
+            cur = strata::platform::fopen_utf8(p.c_str(), "rb");
             if (!cur) { err = "cannot open " + p; cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
             cur_file = r.file;
 #if !defined(_WIN32)
@@ -550,7 +550,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     for (WeightRef* w : todo) {
         const char* fn = file_name(w->file_id);
         const std::string path = pack_dir + "/" + (fn ? fn : "?");
-        std::FILE* f = std::fopen(path.c_str(), "rb");
+        std::FILE* f = strata::platform::fopen_utf8(path.c_str(), "rb");
         if (!f) { err = "STRATA_HC_REQ8: cannot open " + path; return false; }
         src.resize((size_t) w->elements);
         const bool raw16 = w->src_bytes == (uint64_t) w->elements * 2;

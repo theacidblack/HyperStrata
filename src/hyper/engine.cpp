@@ -5,12 +5,14 @@
 
 #include "flint.hpp"
 #include "inkling2.hpp"
+#include "vision_registry.hpp"
 #include "mmq.hpp"
 #include "qwen35.hpp"
 #include "runtime.hpp"
 #include "strata/hyper/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
+#include "strata/platform/utf8_path.hpp"
 
 #include "ggml.h"
 
@@ -1977,6 +1979,10 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
     const ArchName* runner = find_arch(name);
+    // The picture path is per arch (vision_registry.hpp).  An arch without one refuses --mmproj here, before
+    // any projector is allocated, so its text path is exactly what it was.
+    if (const std::string why = mmproj_refusal(name, o.mmproj); !why.empty())
+        throw std::runtime_error(why);
     // An arch the engine does not run has no capabilities, so the checks below still answer its --kv choice first,
     // as they did before the table; the factory's own message is kept for when they pass.
     constexpr FamilyDesc kNoFamily{"", "", false, false, false, false, 0, 0, 0};
@@ -2024,6 +2030,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     if (starts.empty()) {
         std::unique_ptr<Engine> engine = make();
         engine->family_log_ = family.arch;
+        engine->arch_log_ = runner->arch;
         engine->family_reserve_mib_ = family.reserve_mib;
         engine->family_swap_prefill_mib_ = family.swap_prefill_mib;
         engine->family_swap_decode_mib_ = family.swap_decode_mib;
@@ -2037,6 +2044,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     for (size_t k = 0; k < starts.size(); ++k) {
         std::unique_ptr<Engine> e = make();
         e->family_log_ = family.arch;
+        e->arch_log_ = runner->arch;
         e->family_reserve_mib_ = family.reserve_mib;
         e->family_swap_prefill_mib_ = family.swap_prefill_mib;
         e->family_swap_decode_mib_ = family.swap_decode_mib;
@@ -4039,7 +4047,7 @@ void Engine::save_profile() const {
 #else
     const std::string tmp = opt_.profile + "." + std::to_string((unsigned long) getpid()) + ".tmp";
 #endif
-    FILE* f = std::fopen(tmp.c_str(), "w");
+    FILE* f = strata::platform::fopen_utf8(tmp.c_str(), "w");
     if (!f) throw std::runtime_error("cannot write " + tmp);
     const int64_t stamp = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -4070,7 +4078,21 @@ void Engine::save_profile() const {
     std::fflush(f);
     const bool closed = std::fclose(f) == 0;
 #ifdef _WIN32
-    const bool moved = closed && MoveFileExA(tmp.c_str(), opt_.profile.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    bool moved = false;
+    if (closed) {
+        std::wstring wtmp, wfinal;
+        if (strata::platform::widen_utf8(tmp, wtmp) && strata::platform::widen_utf8(opt_.profile, wfinal)) {
+            if (MoveFileExW(wtmp.c_str(), wfinal.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                moved = true;
+            } else if (GetLastError() == ERROR_SHARING_VIOLATION) {
+                // the lab or a viewer still holds the old profile: keep it rather than fail the unload
+                std::fprintf(stderr, "strata: the expert profile is open elsewhere; kept the previous one (%s)\n",
+                             opt_.profile.c_str());
+                (void) DeleteFileW(wtmp.c_str());
+                return;
+            }
+        }
+    }
 #else
     const bool moved = closed && std::rename(tmp.c_str(), opt_.profile.c_str()) == 0;
 #endif
@@ -4084,7 +4106,7 @@ void Engine::write_live_heat() const {
     if (opt_.profile.empty() || next_ || split_ || recent_.empty()) return;
     const std::string path = opt_.profile + ".live";
     const std::string tmp = path + ".tmp";
-    FILE* f = std::fopen(tmp.c_str(), "w");
+    FILE* f = strata::platform::fopen_utf8(tmp.c_str(), "w");
     if (!f) return;
     const size_t n = recent_.size();
     int cached = 0;
@@ -4121,7 +4143,11 @@ void Engine::write_live_heat() const {
     std::fflush(f);
     const bool closed = std::fclose(f) == 0;
 #ifdef _WIN32
-    if (closed) MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (closed) {
+        std::wstring wtmp, wfinal;
+        if (strata::platform::widen_utf8(tmp, wtmp) && strata::platform::widen_utf8(path, wfinal))
+            (void) MoveFileExW(wtmp.c_str(), wfinal.c_str(), MOVEFILE_REPLACE_EXISTING);   // best effort
+    }
 #else
     if (closed) std::rename(tmp.c_str(), path.c_str());
 #endif

@@ -339,6 +339,10 @@ class UnifiedOut:
 
 
 def install() -> None:
+    try:                                     # a redirected stdout on Windows would drop a line a non-ASCII name is in
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
     if isinstance(sys.stdout, UnifiedOut) or not console.rich():
         return
     sys.stdout = UnifiedOut(sys.stdout)

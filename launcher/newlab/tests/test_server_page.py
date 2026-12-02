@@ -1,0 +1,738 @@
+"""Server page and service: phase words, inline feed, keys, stages, stop."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import time
+from dataclasses import replace
+from pathlib import Path
+
+from textual.app import App, ComposeResult
+from textual.widgets import RichLog
+
+NEWLAB_DIR = Path(__file__).resolve().parents[1]
+if str(NEWLAB_DIR) not in sys.path:
+    sys.path.insert(0, str(NEWLAB_DIR))
+
+from hyperlab import catalog  # noqa: E402
+from hyperlab.pages.server.page import ServerPage  # noqa: E402
+from hyperlab.pages.server.panels.feed.panel import FeedPanel, PAGE_ROWS  # noqa: E402
+from hyperlab.services.server import (  # noqa: E402
+    PortHolder,
+    ServerService,
+    phase_of,
+)
+from hyperlab.tokens import palette  # noqa: E402
+from hyperlab.tokens.theme import build_themes  # noqa: E402
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+class FakeProcess:
+    def __init__(self, events: list, pid: int = 4242) -> None:
+        self.events = events
+        self.pid = pid
+        self.code: int | None = None
+
+    def poll(self) -> int | None:
+        return self.code
+
+    def terminate(self) -> None:
+        self.events.append("terminate")
+        self.code = 0
+
+    def wait(self, timeout: float | None = None) -> int | None:
+        self.events.append("wait")
+        return self.code
+
+    def kill(self) -> None:
+        self.events.append("kill")
+        self.code = 1
+
+
+def make_lab(tmp_path: Path, *, gguf: bool = False) -> catalog.LabPaths:
+    dev = tmp_path / "dev"
+    (dev / "serve").mkdir(parents=True, exist_ok=True)
+    (dev / "serve" / "server.py").write_text("print('fake')", encoding="utf-8")
+    (dev / "tools").mkdir(parents=True, exist_ok=True)
+    home = tmp_path / "lab"
+    (home / "logs").mkdir(parents=True, exist_ok=True)
+    (home / "run").mkdir(parents=True, exist_ok=True)
+    engine = dev / "build" / "hyper.exe"
+    engine.parent.mkdir(parents=True, exist_ok=True)
+    engine.write_bytes(b"engine")
+    model_file = tmp_path / "model.gguf"
+    if gguf:
+        model_file.write_bytes(b"GGUF")
+    models = home / "models.json"
+    models.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "id": "qwen-test",
+                        "name": "Qwen test",
+                        "title": "Qwen test",
+                        "gguf": str(model_file),
+                        "port": 8099,
+                        "ctx": "131072",
+                        "kv": "q4_0",
+                        "threads": "6",
+                        "batch": "1024",
+                        "draft": False,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    return replace(
+        catalog.paths(),
+        dev_root=dev,
+        lab_home=home,
+        runtime_models_file=models,
+        models_file=home / "models.repo.json",
+        build_file=home / "build.json",
+        settings_file=home / "settings.json",
+        engine_file=engine,
+        logs_dir=home / "logs",
+        run_dir=home / "run",
+    )
+
+
+def service(tmp_path: Path, **kwargs) -> tuple[ServerService, list, list]:
+    events: list = []
+    calls: list = []
+    lab = make_lab(tmp_path, gguf=kwargs.pop("gguf", False))
+
+    def factory(argv, cwd, log):
+        calls.append((argv, cwd, log))
+        return FakeProcess(events)
+
+    options = dict(
+        process_factory=factory,
+        http=lambda url, timeout: (200, '{"loaded": true}'),
+        probe=lambda port: False,
+        holder=lambda port: None,
+        clock=lambda: 1000.0,
+    )
+    options.update(kwargs)
+    return ServerService(lab, **options), events, calls
+
+
+class ServerApp(App):
+    CSS = """
+    .page { width: 1fr; height: 1fr; }
+    """
+    BINDINGS: list = []
+
+    def __init__(self, page: ServerPage) -> None:
+        super().__init__()
+        self.server_page = page
+        self.shown: list[str] = []
+        for theme in build_themes():
+            self.register_theme(theme)
+        self.theme = palette.DEFAULT_THEME
+
+    def compose(self) -> ComposeResult:
+        yield self.server_page
+
+    def action_show_page(self, page: str) -> None:
+        self.shown.append(page)
+
+
+def mount(page: ServerPage, size: tuple[int, int] = (120, 36)):
+    return ServerApp(page).run_test(size=size)
+
+
+# --------------------------------------------------------------------------
+# Phase words
+# --------------------------------------------------------------------------
+def test_phase_words_come_from_the_newest_feed_line() -> None:
+    assert phase_of([" load  experts loaded: in 8.4 s"]) == "loading"
+    assert phase_of([" ready  http://127.0.0.1:8080/v1"]) == "ready"
+    assert phase_of([" read      8,192 /   8,192     12.4 s     661 tok/s"]) == "prefill"
+    assert phase_of([" answer      41 /     512      0.5 s    81.3 tok/s"]) == "answering"
+    assert phase_of([" done      41      0.5 s    81.3 tok/s"]) == "done"
+    assert phase_of(["fatal: out of memory"]) == "failed"
+    assert phase_of(["an ordinary line"]) == ""
+    # The newest line wins over an older, different state.
+    assert phase_of([" ready  http://x/v1", " answer 41 / 512 0.5 s 81.3 tok/s"]) == "answering"
+
+
+def test_service_phase_reads_the_run_log_and_ends_stopped(tmp_path: Path) -> None:
+    svc, events, _calls = service(tmp_path)
+    assert svc.start().ok
+    log = tmp_path / "lab" / "logs" / "qwen-test.log"
+    log.write_text(" load  experts loaded\n", encoding="utf-8")
+    assert svc.phase() == "loading"
+    log.write_text(" read 8,192 / 8,192 12.4 s 661 tok/s\n", encoding="utf-8")
+    assert svc.phase() == "prefill"
+    log.write_text(" answer 41 / 512 0.5 s 81.3 tok/s\n", encoding="utf-8")
+    assert svc.phase() == "answering"
+    log.write_text(" done 41 0.5 s 81.3 tok/s\n", encoding="utf-8")
+    assert svc.phase() == "done"
+    log.write_text(" error: the engine stopped\n", encoding="utf-8")
+    assert svc.phase() == "failed"
+    svc.stop()
+    assert "terminate" in events
+    assert svc.phase() == "stopped"
+
+
+# --------------------------------------------------------------------------
+# Inline feed
+# --------------------------------------------------------------------------
+def test_inline_feed_follows_pauses_and_pages(tmp_path: Path) -> None:
+    svc, _events, _calls = service(tmp_path)
+    svc.task_lines = [f"line {index}" for index in range(40)]
+    panel = FeedPanel(svc)
+    assert panel.paused_text() == ""
+    assert panel.window()[-1] == "line 39"
+
+    panel.scroll(5)
+    assert panel.paused_text() == "paused 5 from the end   f follows the newest line"
+    assert panel.window()[-1] == "line 34"
+
+    panel.page(1)
+    assert panel.rows_back == 5 + PAGE_ROWS
+    panel.end()
+    assert panel.rows_back == 0 and panel.window()[-1] == "line 39"
+
+    panel.home()
+    assert panel.rows_back == 40 - PAGE_ROWS
+    assert panel.window()[0] == "line 0"
+    panel.toggle_follow()
+    assert panel.rows_back == 0
+
+
+def test_the_empty_server_page_is_the_old_four_lines(tmp_path: Path) -> None:
+    svc, _events, _calls = service(tmp_path)
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check(size: tuple[int, int]) -> None:
+        async with mount(page, size) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            assert str(page.query_one("#server-state").render()) == "no model"
+            assert str(page.query_one("#server-empty").render()) == "No model is loaded."
+            assert (
+                str(page.query_one("#server-empty-note").render())
+                == "Enter on Launchers loads the selected model."
+            )
+            assert not page.query_one("#server-empty").display is False
+            assert not page.feed_panel.display
+            for line in page.app.screen._compositor.render_strips():
+                assert len(line.text.rstrip()) <= size[0]
+
+    run(check((120, 36)))
+
+
+def test_a_running_server_shows_the_state_line_and_the_log(tmp_path: Path) -> None:
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    svc.task_lines = [" ready  http://127.0.0.1:8099/v1"]
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            state = str(page.query_one("#server-state").render())
+            assert "ready" in state and "127.0.0.1:8099" in state
+            assert not page.query_one("#server-empty").display
+            assert page.feed_panel.display
+            assert page.feed_panel.window()
+
+    run(check())
+
+
+def test_the_feed_scroll_is_honest_and_keeps_the_error_in_reach(tmp_path: Path) -> None:
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    lines = [f"line {index} answer 41 / 512 0.5 s 81.3 tok/s" for index in range(40)]
+    lines[20] = "error: the engine refused --foo"
+    svc.task_lines = lines
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            # Following the end: Up scrolls into the log, it does not leave.
+            assert page.at_first_row() is False
+            assert "line 39" in page.selection_hint()
+            assert page.move_cursor(-1) is True
+            assert page.feed_panel.rows_back == 1
+            assert "line 38" in page.selection_hint()
+            # The paused strip names the key that resumes the follow.
+            assert "paused" in page.feed_panel.paused_text()
+            assert "f follows" in page.feed_panel.paused_text()
+
+            # The oldest page shows no error line, yet the strip still carries it.
+            assert page.cursor_home() is True
+            assert page.at_first_row() is True
+            assert "--foo" not in "\n".join(page.feed_panel.window())
+            note = str(page.query_one("#server-feed-note").render())
+            assert "refused --foo" in note, note
+            assert "f follows" in note, note
+
+            # A clean stop after a run is "stopped", not the never-started page.
+            svc._process = None  # noqa: SLF001 - the fake child is gone
+            page.reload()
+            await pilot.pause()
+            assert str(page.query_one("#server-state").render()) == "stopped"
+            assert str(page.query_one("#server-empty").render()) == "The model is not running."
+            assert "S starts" in str(page.query_one("#server-empty-note").render())
+
+    run(check())
+
+
+def test_the_run_helper_skips_bak_tmp_and_hidden_files(tmp_path: Path) -> None:
+    from hyperlab.pages.server.runfiles import newest_run_config, is_run_config
+
+    folder = tmp_path / "run"
+    folder.mkdir()
+    real = folder / "real-run.json"
+    older = folder / "older-run.json"
+    backup = folder / "self-test.json.bak"
+    leftover = folder / "half-written.json.tmp"
+    hidden = folder / ".hidden.json"
+    note = folder / "real-run.json.gate.json"
+    for path in (real, older, backup, leftover, hidden, note):
+        path.write_text("{}", encoding="utf-8")
+    os.utime(older, (7000, 7000))
+    os.utime(real, (8000, 8000))
+    os.utime(backup, (9000, 9000))
+    os.utime(leftover, (9500, 9500))
+    os.utime(hidden, (9600, 9600))
+    os.utime(note, (9700, 9700))
+
+    class Lab:
+        run_dir = folder
+
+    assert not is_run_config(backup)
+    assert not is_run_config(leftover)
+    assert not is_run_config(hidden)
+    assert not is_run_config(note)
+    assert newest_run_config(Lab()) == real
+
+
+# --------------------------------------------------------------------------
+# Keys
+# --------------------------------------------------------------------------
+def test_enter_r_and_x_drive_the_page(tmp_path: Path) -> None:
+    svc, events, _calls = service(tmp_path)
+    svc.start()
+    log = tmp_path / "lab" / "logs" / "qwen-test.log"
+    log.write_text(" ready  http://127.0.0.1:8099/v1\n", encoding="utf-8")
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert page.app.shown == ["logs"]
+            assert "opened" in page.last_message
+
+            page.last_message = ""
+            await pilot.press("r")
+            await pilot.pause()
+            assert page.last_message == "refreshed"
+
+            await pilot.press("x")
+            await pilot.pause()
+            assert type(page.app.screen).__name__ == "Dialog"
+            await pilot.press("y")
+            await pilot.pause()
+            assert "terminate" in events
+            assert svc.snapshot().pid is None
+
+    run(check())
+
+
+def test_page_bindings_keep_o_and_l_and_do_not_take_the_global_keys() -> None:
+    bindings = {binding.key: binding.action for binding in ServerPage.BINDINGS}
+    assert bindings["o"] == "open_endpoint"
+    assert bindings["l"] == "open_logs"
+    assert bindings["enter"] == "open_run_log"
+    assert bindings["r"] == "refresh"
+    assert bindings["R"] == "restart"
+    assert bindings["S"] == "start"
+    assert {"1", "2", "3", "4", "5", "6", "t", "q", "x", "b", "s", "delete"} .isdisjoint(bindings)
+
+
+def test_the_facts_health_and_missing_run_log_say_where_things_are(
+    tmp_path: Path,
+) -> None:
+    svc, _events, _calls = service(
+        tmp_path, http=lambda url, timeout: (200, '{"loaded": true, "max_context": 131072}')
+    )
+    assert svc.start().ok
+    svc.task_lines = [" ready  http://127.0.0.1:8099/v1"]
+
+    async def check() -> None:
+        wide = ServerPage(svc, id="page-server", classes="page")
+        async with mount(wide, (160, 48)) as pilot:
+            await pilot.pause(0.3)
+            wide.reload()
+            await pilot.pause()
+            plain = str(wide.query_one("#server-state").render())
+            assert "model.gguf" in plain, plain
+            assert "131,072" in plain, plain
+            assert "http://127.0.0.1:8099/" in plain, plain
+
+        narrow = ServerPage(svc, id="page-server", classes="page")
+        async with mount(narrow, (80, 24)) as pilot:
+            await pilot.pause(0.3)
+            narrow.reload()
+            await pilot.pause()
+            # A short window still names the address a client pastes.
+            plain = str(narrow.query_one("#server-state").render())
+            assert "Endpoint" in plain, plain
+            assert "http://127.0.0.1:8099/" in plain, plain
+
+            narrow.focus()
+            await pilot.press("h")
+            for _ in range(80):
+                if narrow.checking is False:
+                    break
+                await pilot.pause(0.05)
+            health = str(narrow.query_one("#server-health").render())
+            assert health.startswith("ok"), health
+            narrow.reload()
+            await pilot.pause()
+            # The answer survives a tick instead of vanishing with a toast.
+            assert str(narrow.query_one("#server-health").render()).startswith("ok")
+
+            log = svc.log_path()
+            log.unlink(missing_ok=True)
+            result = narrow.open_run_log()
+            assert result.ok is False
+            assert str(log) in result.message, result.message
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# Launch pipeline and stop
+# --------------------------------------------------------------------------
+def test_tokenizer_stage_runs_first_then_the_server(tmp_path: Path) -> None:
+    stages: list[list[str]] = []
+    calls: list = []
+    events: list = []
+    lab = make_lab(tmp_path, gguf=True)
+
+    def stage(argv, on_line, cwd):
+        stages.append(list(argv))
+        pack = Path(argv[argv.index("--out") + 1]) / "tokenizer"
+        pack.mkdir(parents=True, exist_ok=True)
+        for name in ("vocab.json", "token_type.json", "tokenizer.json", "merges.txt"):
+            (pack / name).write_text("{}", encoding="utf-8")
+        if on_line:
+            on_line("tokenizer: wrote the pack")
+        return 0
+
+    def factory(argv, cwd, log):
+        calls.append(argv)
+        return FakeProcess(events)
+
+    svc = ServerService(
+        lab,
+        process_factory=factory,
+        http=lambda url, timeout: (200, "{}"),
+        probe=lambda port: False,
+        stage_runner=stage,
+        clock=lambda: 5.0,
+    )
+    result = svc.start()
+    assert result.ok, result.message
+    assert len(stages) == 1
+    assert stages[0][1] == "-u"
+    assert stages[0][2].endswith("strata_tokenizer.py")
+    assert stages[0][stages[0].index("--gguf") + 1].endswith("model.gguf")
+    assert svc.task_stage == "server"
+    run_file = Path(calls[0][calls[0].index("--config") + 1])
+    config = json.loads(run_file.read_text(encoding="utf-8"))
+    assert config["tokenizer"].endswith("tokenizer")
+
+    # A ready pack skips the stage on the next start.
+    svc.stop()
+    calls.clear()
+    assert svc.start().ok
+    assert stages == [stages[0]]
+
+
+def test_stop_kills_the_tree_and_unloads_until_the_port_is_free(tmp_path: Path) -> None:
+    state = {"open": True}
+    events: list = []
+    lab = make_lab(tmp_path)
+
+    svc = ServerService(
+        lab,
+        process_factory=lambda argv, cwd, log: FakeProcess(events),
+        http=lambda url, timeout: (200, "{}"),
+        probe=lambda port: state["open"],
+        holder=lambda port: PortHolder(port, "python.exe", 4242, "python serve/server.py"),
+        clock=lambda: 100.0,
+    )
+    assert not svc.start().ok  # the probe says the port is busy
+    state["open"] = False
+    assert svc.start().ok
+    state["open"] = True
+    stopped = svc.stop()
+    assert stopped.ok
+    assert "terminate" in events
+    assert svc.snapshot().state == "unloading"
+    state["open"] = False
+    svc.check_unload()
+    assert svc.snapshot().state == "stopped"
+
+
+def test_a_foreign_listener_is_refused_and_never_stopped(tmp_path: Path) -> None:
+    events: list = []
+    lab = make_lab(tmp_path)
+    svc = ServerService(
+        lab,
+        process_factory=lambda argv, cwd, log: FakeProcess(events),
+        http=lambda url, timeout: (200, "{}"),
+        probe=lambda port: False,
+        clock=lambda: 1.0,
+    )
+    assert svc.start().ok
+    svc._probe = lambda port: True  # noqa: SLF001 - the listener appeared after start
+    svc._holder = lambda port: PortHolder(port, "chrome.exe", 777, "chrome.exe")  # noqa: SLF001
+    refused = svc.stop()
+    assert refused.ok is False
+    assert "chrome.exe" in refused.message and "777" in refused.message
+    assert "terminate" not in events
+    assert svc.is_alive()
+
+
+def test_start_refuses_a_foreign_listener_with_name_and_pid(tmp_path: Path) -> None:
+    calls: list = []
+    lab = make_lab(tmp_path)
+    svc = ServerService(
+        lab,
+        process_factory=lambda argv, cwd, log: calls.append(argv),
+        http=lambda url, timeout: (200, "{}"),
+        probe=lambda port: True,
+        holder=lambda port: PortHolder(port, "python.exe", 7777, "foreign"),
+        clock=lambda: 1.0,
+    )
+    result = svc.start()
+    assert result.ok is False
+    assert "python.exe" in result.message and "7777" in result.message
+    assert calls == []
+
+
+# --------------------------------------------------------------------------
+# Repair round: the tick, health, start and the unload probe on workers
+# --------------------------------------------------------------------------
+def test_a_full_log_tick_appends_and_keeps_the_paused_view(tmp_path: Path) -> None:
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    log = tmp_path / "lab" / "logs" / "qwen-test.log"
+    log.write_text(
+        "".join(f"line {index} answer 41 / 512 0.5 s 81.3 tok/s\n" for index in range(4100)),
+        encoding="utf-8",
+    )
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause(0.4)
+            body = page.query_one("#server-feed", RichLog)
+            assert len(body.lines) == 4000
+
+            written: list = []
+            real_write = body.write
+            body.write = lambda *args, **kwargs: (  # type: ignore[method-assign]
+                written.append(args[0]),
+                real_write(*args, **kwargs),
+            )[1]
+            with log.open("a", encoding="utf-8") as handle:
+                handle.write("a brand new line\n")
+            page.reload()
+            # Incremental: one appended line, never a full 4,000-row repaint.
+            assert len(written) == 1
+            assert "a brand new line" in written[0].plain
+
+            # A paused view keeps its scroll position across a tick.
+            page.action_feed_up()
+            await pilot.pause(0.2)
+            scroll = body.scroll_y
+            rows_back = page.feed_panel.rows_back
+            with log.open("a", encoding="utf-8") as handle:
+                handle.write("while paused\n")
+            page.reload()
+            # The paused view did not move.
+            assert body.scroll_y == scroll
+            assert page.feed_panel.rows_back > rows_back
+
+    run(check())
+
+
+def test_health_runs_on_a_worker_and_shows_checking_first(tmp_path: Path) -> None:
+    def slow_http(url: str, timeout: float):
+        # Long enough that a blocking call would be obvious, short enough to keep the test quick.
+        time.sleep(2.0)
+        return 200, '{"loaded": true, "max_context": 131072}'
+
+    svc, _events, _calls = service(tmp_path, http=slow_http)
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            svc._process = FakeProcess([])  # noqa: SLF001 - a live child, no start cost
+            started = time.perf_counter()
+            await pilot.press("h")
+            elapsed = time.perf_counter() - started
+            # The bound proves the request left the UI thread, not the machine's speed:
+            # it must return well before the 2.0 s fake request can finish.
+            assert elapsed < 0.8, elapsed
+            state = str(page.query_one("#server-state").render())
+            assert "checking" in state, state
+            for _ in range(120):
+                if page.checking is False and "health" in page.last_message:
+                    break
+                await pilot.pause(0.05)
+            assert page.last_message.startswith("/health"), page.last_message
+            assert "checking" not in str(page.query_one("#server-state").render())
+
+    run(check())
+
+
+def test_start_returns_at_once_while_the_tokenizer_stage_runs(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path, gguf=True)
+    stages: list = []
+
+    def slow_stage(argv, on_line, cwd):
+        stages.append(argv)
+        time.sleep(0.4)
+        pack = Path(argv[argv.index("--out") + 1]) / "tokenizer"
+        pack.mkdir(parents=True, exist_ok=True)
+        for name in ("vocab.json", "token_type.json", "tokenizer.json", "merges.txt"):
+            (pack / name).write_text("{}", encoding="utf-8")
+        if on_line:
+            on_line("tokenizer: pack ready")
+        return 0
+
+    svc = ServerService(
+        lab,
+        process_factory=lambda argv, cwd, log: FakeProcess([]),
+        http=lambda url, timeout: (200, "{}"),
+        probe=lambda port: False,
+        stage_runner=slow_stage,
+        clock=lambda: 5.0,
+    )
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            started = time.perf_counter()
+            await pilot.press("S")
+            elapsed = time.perf_counter() - started
+            # The stage sleeps 0.4 s; half of it is the gate, and the rest is
+            # key dispatch, so a blocked start would be far above both.
+            assert elapsed < 0.35, elapsed
+            assert page.busy_note, page.busy_note
+            assert "starting" in str(page.query_one("#server-state").render())
+            for _ in range(60):
+                if not page.busy_note:
+                    break
+                await pilot.pause(0.05)
+            assert stages, "the tokenizer stage never ran"
+            assert page.last_message.startswith("started"), page.last_message
+
+    run(check())
+
+
+def test_a_stopped_server_tick_does_not_wait_for_the_port_probe(tmp_path: Path) -> None:
+    def slow_probe(port: int) -> bool:
+        time.sleep(0.4)
+        return state["open"]
+
+    state = {"open": False}
+    svc, _events, _calls = service(tmp_path, probe=slow_probe)
+    assert svc.start().ok
+    state["open"] = True
+    assert svc.stop().ok  # this stop may probe; the tick must not
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            started = time.perf_counter()
+            page.reload()
+            elapsed = time.perf_counter() - started
+            assert elapsed < 0.05, elapsed
+            assert str(page.query_one("#server-state").render()) == "stopping"
+
+    run(check())
+
+
+def test_a_dead_or_refused_server_shows_the_reason_not_no_model(tmp_path: Path) -> None:
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    log = tmp_path / "lab" / "logs" / "qwen-test.log"
+    log.write_text("hyper: unknown option --foo\n", encoding="utf-8")
+    svc._process.code = 7  # noqa: SLF001 - the fake child exited
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def dead() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            state = str(page.query_one("#server-state").render())
+            assert state == "failed", state
+            reason = page.query_one("#server-reason")
+            assert reason.display
+            assert "--foo" in str(reason.render())
+            assert str(page.query_one("#server-empty").render()) != "No model is loaded."
+
+    run(dead())
+
+    refused_svc = ServerService(
+        make_lab(tmp_path),
+        process_factory=lambda argv, cwd, log: FakeProcess([]),
+        http=lambda url, timeout: (200, "{}"),
+        probe=lambda port: True,
+        holder=lambda port: PortHolder(port, "chrome.exe", 777, "chrome.exe"),
+        clock=lambda: 1.0,
+    )
+    refused_page = ServerPage(refused_svc, id="page-server", classes="page")
+
+    async def refused() -> None:
+        async with mount(refused_page) as pilot:
+            await pilot.pause(0.3)
+            refused_page.focus()
+            await pilot.press("S")
+            for _ in range(40):
+                if not refused_page.busy_note:
+                    break
+                await pilot.pause(0.05)
+            assert "chrome.exe" in refused_page.last_message, refused_page.last_message
+            reason = refused_page.query_one("#server-reason")
+            assert reason.display
+            assert "chrome.exe" in str(reason.render())
+            assert str(refused_page.query_one("#server-state").render()) == "failed"
+
+    run(refused())
+

@@ -1,0 +1,433 @@
+"""The exact shell: header, tab bar, run bar, rule, hints, bottom row."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import sys
+from pathlib import Path
+
+from rich.cells import cell_len
+from rich.color import Color
+
+NEWLAB_DIR = Path(__file__).resolve().parents[1]
+if str(NEWLAB_DIR) not in sys.path:
+    sys.path.insert(0, str(NEWLAB_DIR))
+
+from hyperlab import keymap  # noqa: E402
+from hyperlab.app import HyperLab  # noqa: E402
+from hyperlab.tokens import palette  # noqa: E402
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def screen_lines(app) -> list[str]:
+    return [strip.text.rstrip() for strip in app.screen._compositor.render_strips()]
+
+
+def rgb(hex_colour: str) -> str:
+    triplet = Color.parse(hex_colour).get_truecolor()
+    return f"rgb({triplet.red},{triplet.green},{triplet.blue})"
+
+
+def bar_text(app) -> str:
+    return str(app.query_one("#tab-bar").render().plain)
+
+
+def tab_is_marked(app, number: int | None, name: str) -> bool:
+    wanted = f" {number} {name} " if number is not None else f" {name} "
+    theme = str(getattr(app, "theme", palette.DEFAULT_THEME) or palette.DEFAULT_THEME)
+    accent = rgb(palette.colour(theme, "accent")).lower()
+    fill = rgb(palette.colour(theme, "sel-bg")).lower()
+    text = app.query_one("#tab-bar").render()
+    start = 0
+    while True:
+        index = text.plain.find(wanted, start)
+        if index < 0:
+            return False
+        end = index + len(wanted)
+        for span in text.spans:
+            if span.start <= index and span.end >= end:
+                style = str(span.style).lower()
+                if accent in style and fill in style:
+                    return True
+        start = index + 1
+
+
+def test_the_chrome_rows_are_exact() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app = pilot.app
+            assert app.query_one("#header-line").region.y == 0
+            assert app.query_one("#tab-bar").region.y == 1
+            assert app.query_one("#run-bar").region.y == 2
+            assert app.query_one("#header-rule").region.y == 3
+            assert app.query_one("#page-host").region.y == 4
+            assert app.query_one("#hint-bar").region.y == 35
+            # The clock row is gone: no second footer row, nothing at the bottom.
+            assert len(app.query("#bottom-line")) == 0
+
+    run(check())
+
+
+def test_the_sidebar_and_status_sentence_are_gone() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app = pilot.app
+            assert len(app.query("#nav")) == 0
+            assert len(app.query("#status-line")) == 0
+            header = str(app.query_one("#header-line").render().plain)
+            assert header.startswith("HYPERSTRATA  /  ")
+            assert "Build" not in header
+
+    run(check())
+
+
+def test_the_header_shows_the_version_and_no_clock(tmp_path: Path) -> None:
+    """The owner asked for the build version up there, and no date or time."""
+    import json
+
+    from test_engine_wiring import make_paths
+
+    async def check() -> None:
+        lab = make_paths(tmp_path)
+        lab.lab_home.mkdir(parents=True, exist_ok=True)
+        lab.build_file.write_text(
+            json.dumps({"version": "0.2.0", "lane": "86"}), encoding="utf-8"
+        )
+        app = HyperLab(lab_paths=lab)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            header = str(app.query_one("#header-line").render().plain)
+            assert "0.2.0 experimental" in header, header
+            # Nothing shaped like a weekday or a time survives in the chrome.
+            for widget in app.query("#header-line, #hint-bar"):
+                text = str(widget.render().plain)
+                for stamp in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"):
+                    assert stamp not in text, text
+                assert not re.search(r"\b\d{1,2}:\d{2}\b", text), text
+
+    run(check())
+
+
+def test_the_tab_bar_has_every_legacy_name_and_settings_at_the_right() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            bar = bar_text(pilot.app)
+            for number, name in enumerate(
+                ("Build", "Models", "Launchers", "Server", "Architecture", "Logs"),
+                start=1,
+            ):
+                assert f" {number} {name} " in bar, (number, name, bar)
+            assert " Settings " in bar
+            assert " Engine " not in bar
+            assert " Heat Map " not in bar
+            assert bar.index(" Settings ") > bar.index(" 6 Logs ")
+
+    run(check())
+
+
+def test_the_current_tab_is_marked_with_the_selected_fill() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app = pilot.app
+            main = [page for page in app.visible_pages() if page != "settings"]
+            for number, page in enumerate(main, start=1):
+                app.action_show_page(page)
+                await pilot.pause()
+                name = keymap.SCREEN_TITLES[page]
+                assert tab_is_marked(app, number, name), (page, bar_text(app))
+            app.action_show_settings()
+            await pilot.pause()
+            assert tab_is_marked(app, None, "Settings")
+
+    run(check())
+
+
+def test_the_run_bar_starts_with_no_model() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            line = str(pilot.app.query_one("#run-bar").render().plain)
+            assert "no engine loaded" in line
+            # X is written on the bar itself: the unload key is never hidden.
+            assert "x unload" in line
+            pilot.app.action_show_page("launchers")
+            await pilot.pause()
+            line = str(pilot.app.query_one("#run-bar").render().plain)
+            assert "x unload" in line
+            assert "Enter on Launchers" not in line
+
+    run(check())
+
+
+def test_hint_bar_fits_at_80x24_and_120x36() -> None:
+    async def check() -> None:
+        for columns, rows in ((80, 24), (120, 36)):
+            async with HyperLab().run_test(size=(columns, rows)) as pilot:
+                await pilot.pause()
+                app = pilot.app
+                pairs = keymap.hint_pairs("engine", columns)
+                assert pairs[-1] == ("?", "keys")
+                # Every rendered footer row fits; a page key is never clipped.
+                wrapped = keymap.wrap_pairs(pairs, columns)
+                for row in wrapped:
+                    line = "   ".join(f"{key} {what}" for key, what in row)
+                    assert cell_len(line) <= columns, (columns, line)
+                for line in screen_lines(app):
+                    assert cell_len(line) <= columns, (columns, line)
+
+    run(check())
+
+
+def test_hint_wraps_whole_pairs_instead_of_dropping_them() -> None:
+    pairs = keymap.hint_pairs("engine")
+    rows = keymap.wrap_pairs(pairs, 60, max_rows=3)
+    assert rows and rows[-1][-1] == ("?", "keys")
+    assert sum(len(row) for row in rows) == len(pairs)
+    line = keymap.hint("engine", 60)
+    assert line.endswith("? keys")
+    assert keymap.hint_pairs("engine")[-1] == ("?", "keys")
+
+
+def test_every_screen_shows_its_own_keys_and_the_help_last() -> None:
+    """The footer belongs to the page (owner order 2026-12-02)."""
+    seen = {}
+    for screen in ('engine', 'models', 'launchers', 'server',
+                   'architecture', 'logs', 'settings'):
+        pairs = keymap.hint_pairs(screen, 120)
+        assert pairs[-1] == ("?", "keys"), screen
+        seen[screen] = tuple(pairs)
+        # Every pair is whole; the shell wraps rather than cutting one.
+        rows = keymap.wrap_pairs(pairs, 60, max_rows=3)
+        assert rows, screen
+        for row in rows:
+            assert row, screen
+    assert seen["launchers"] != seen["engine"]
+    launcher_keys = [key for key, _what in seen["launchers"]]
+    assert "enter" in launcher_keys and "e" in launcher_keys and "x" in launcher_keys
+    engine_keys = [key for key, _what in seen["engine"]]
+    assert "B" in engine_keys and "S" in engine_keys
+
+
+def test_letter_accelerators_live_only_in_the_help() -> None:
+    for screen in ("models", "launchers", "logs"):
+        footer_keys = [key for key, _what in keymap.hint_pairs(screen, 120)]
+        assert "B" not in footer_keys
+        assert "S" not in footer_keys
+    # The Build page owns B and S; they are its primary verbs.
+    engine_keys = [key for key, _what in keymap.hint_pairs("engine", 120)]
+    assert "B" in engine_keys and "S" in engine_keys
+    help_text = "\n".join(keymap.help_lines(["engine"]))
+    assert "B" in help_text and "build" in help_text.lower()
+
+
+def test_no_stray_text_outside_the_content_rectangle() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app = pilot.app
+            for page in app.visible_pages():
+                app.action_show_page(page)
+                await pilot.pause()
+                host = app.query_one("#page-host")
+                assert host.styles.overflow_x == "hidden", page
+                assert host.styles.scrollbar_size_vertical == 0, page
+                assert host.styles.scrollbar_size_horizontal == 0, page
+                assert host.virtual_size.width <= host.size.width, (page, host.virtual_size)
+                for widget in app.screen.walk_children():
+                    if not widget.display:
+                        continue
+                    region = widget.region
+                    if region.width == 0 and region.height == 0:
+                        continue
+                    assert region.right <= app.size.width, (page, type(widget).__name__, region)
+                for line in screen_lines(app):
+                    assert cell_len(line) <= app.size.width, (page, line)
+
+    run(check())
+
+
+def test_an_empty_stack_pop_is_silent() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app = pilot.app
+            app.pop_screen()
+            await pilot.pause()
+            assert len(app.screen_stack) == 1
+            assert "Can't pop screen" not in app.toast_text()
+
+    run(check())
+
+
+def test_splash_screen_is_pushed_on_start_and_a_key_closes_it() -> None:
+    async def check() -> None:
+        app = HyperLab(splash=True)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.1)
+            assert app.screen.__class__.__name__ == "BootScreen"
+            await pilot.press("z")
+            await pilot.pause(1.2)
+            assert app.screen.__class__.__name__ == "Screen"
+            assert app.current_page == "engine"
+            assert app.focus_level == "nav"
+
+    run(check())
+
+def test_hint_bar_wraps_and_stays_complete_at_every_width() -> None:
+    """Every page key stays visible: the footer wraps, it never drops one."""
+    for width in (60, 80, 100, 120):
+        for screen in ("engine", "models", "logs", "settings"):
+            pairs = keymap.hint_pairs(screen, width)
+            assert pairs[-1] == ("?", "keys"), (screen, width)
+            rows = keymap.wrap_pairs(pairs, width, max_rows=3)
+            assert sum(len(row) for row in rows) == len(pairs), (screen, width)
+            for row in rows:
+                line = "   ".join(f"{key} {what}" for key, what in row)
+                assert cell_len(line) <= width, (screen, width, line)
+    first = keymap.hint_pairs("engine", 40)[0]
+    assert first == ("w/s", "move")
+
+def test_the_selection_hint_follows_the_page_and_clears_when_empty(
+    tmp_path: Path,
+) -> None:
+    """A hint belongs to the page under it; a switch never leaves it behind."""
+    import sys as _sys
+
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_engine_wiring import make_paths
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=make_paths(tmp_path), splash=False, onboarding=False)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app.action_show_page("settings")
+            await pilot.pause()
+            on_settings = app.selection_hint
+            assert on_settings, "Settings names the selected row"
+
+            app.action_show_page("models")
+            await pilot.pause()
+            # No model exists in this lab: nothing is selected, so the row is
+            # cleared instead of keeping the Settings sentence.
+            assert app.selection_hint == ""
+            assert not app.query_one("#hint-row").display
+
+            app.action_show_page("settings")
+            await pilot.pause()
+            assert app.selection_hint, "the hint comes back with the page"
+            assert app.query_one("#hint-row").display
+
+    run(check())
+
+
+def test_the_small_window_footer_wraps_every_pair_instead_of_clipping_it() -> None:
+    """A long page map grows rows; the last pair is still on screen."""
+    async def check() -> None:
+        async with HyperLab().run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app = pilot.app
+            app.action_show_page("settings")
+            await pilot.pause()
+            pairs = keymap.hint_pairs("settings", 80)
+            wrapped = keymap.wrap_pairs(pairs, 80)
+            rendered = str(app.query_one("#hint-bar").render().plain)
+            lines = rendered.splitlines()
+            assert len(lines) == len(wrapped), (len(lines), len(wrapped), rendered)
+            assert ("?" + " keys") in lines[-1]
+            # The bar keeps its whole height: the widget is tall enough for
+            # every wrapped row, so nothing is hidden behind a max-height.
+            assert app.query_one("#hint-bar").region.height >= len(wrapped)
+            for line in lines:
+                assert cell_len(line) <= 80, line
+
+    run(check())
+
+
+def test_a_click_on_a_tab_label_opens_that_tab() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            spots = {key: (start, end) for start, end, key in pilot.app.tab_positions()}
+            assert "server" in spots and "settings" in spots
+            start, _end = spots["server"]
+            await pilot.click("#tab-bar", offset=(start + 1, 0))
+            await pilot.pause()
+            assert pilot.app.current_page == "server"
+            start, _end = spots["settings"]
+            await pilot.click("#tab-bar", offset=(start + 1, 0))
+            await pilot.pause()
+            assert pilot.app.current_page == "settings"
+
+    run(check())
+
+
+def test_the_narrow_bar_keeps_every_tab_with_short_names() -> None:
+    async def check() -> None:
+        async with HyperLab().run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            bar = bar_text(pilot.app)
+            for name in ("Build", "Models", "Launch", "Server", "Arch", "Logs", "Settings"):
+                assert f" {name} " in bar, (name, bar)
+            assert len(pilot.app.visible_pages()) == 7
+
+    run(check())
+
+def test_the_hint_bar_names_the_keys_that_actually_work() -> None:
+    """Tab row: tab keys. Page: page keys. A level never shows the other's."""
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app = pilot.app
+            assert app.focus_level == "nav"
+            assert app.hint_text() == keymap.hint("tab-row", 120)
+            assert "open" in app.hint_text() and "build" not in app.hint_text()
+            await pilot.press("0")  # Settings, still at the nav level
+            await pilot.pause()
+            assert app.focus_level == "nav"
+            assert app.hint_text() == keymap.hint("tab-row", 120)
+            await pilot.press("s")
+            await pilot.pause()
+            assert app.focus_level == "page"
+            assert app.hint_text() == keymap.hint("settings", 120)
+            await pilot.press("w")
+            await pilot.pause()
+            assert app.focus_level == "nav"
+            assert app.hint_text() == keymap.hint("tab-row", 120)
+
+    run(check())
+
+
+def test_the_chrome_stays_fixed_when_the_body_scrolls() -> None:
+    async def check() -> None:
+        for size, page_key in (((120, 36), "engine"),):
+            async with HyperLab().run_test(size=size) as pilot:
+                await pilot.pause(0.4)
+                app = pilot.app
+                app.action_show_page(page_key)
+                await pilot.pause()
+                before = {
+                    name: app.query_one(f"#{name}").region
+                    for name in ("header-line", "tab-bar", "run-bar", "hint-bar")
+                }
+                body = app.query_one(f"#page-{page_key}")
+                start = body.scroll_offset.y
+                body.scroll_relative(y=6, animate=False)
+                await pilot.pause()
+                assert body.scroll_offset.y >= start, page_key
+                after = {
+                    name: app.query_one(f"#{name}").region
+                    for name in ("header-line", "tab-bar", "run-bar", "hint-bar")
+                }
+                assert after == before, page_key
+                assert app.screen.styles.overflow_y == "hidden"
+                assert app.query_one("#page-host").styles.overflow_y == "hidden"
+
+    run(check())

@@ -15,11 +15,26 @@ NEWLAB_DIR = Path(__file__).resolve().parents[1]
 if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
-from strata_lab import PAGE_NAMES  # noqa: E402
-from strata_lab import catalog  # noqa: E402
-from strata_lab.app import StrataLab  # noqa: E402
+from hyperlab import PAGE_NAMES  # noqa: E402
+from hyperlab import catalog  # noqa: E402
+from hyperlab.app import HyperLab  # noqa: E402
 
-KEYS = {"1": "engine", "2": "models", "3": "server", "4": "heat", "5": "logs", "6": "settings"}
+KEYS = {"1": "engine", "2": "models", "3": "server", "5": "logs", "6": "settings"}
+
+
+def key_map(app) -> dict[str, str]:
+    """Tab number to page key, from the app's own bar order.
+
+    Settings is pinned at the right and carries no number; ``0`` opens it.
+    """
+    keys = {
+        str(number): page
+        for number, page in enumerate(app.visible_pages(), start=1)
+        if page != "settings"
+    }
+    if "settings" in app.visible_pages():
+        keys["0"] = "settings"
+    return keys
 
 
 def run(coro):
@@ -28,10 +43,10 @@ def run(coro):
 
 def test_app_starts_and_all_pages_mount() -> None:
     async def check() -> None:
-        async with StrataLab().run_test(size=(120, 36)) as pilot:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             assert pilot.app.is_running
-            for page in KEYS.values():
+            for page in key_map(pilot.app).values():
                 assert pilot.app.query_one(f"#page-{page}") is not None
 
     run(check())
@@ -39,10 +54,10 @@ def test_app_starts_and_all_pages_mount() -> None:
 
 def test_each_key_switches_page() -> None:
     async def check() -> None:
-        async with StrataLab().run_test(size=(120, 36)) as pilot:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             switcher = pilot.app.query_one("#page-host", ContentSwitcher)
-            for key, page in KEYS.items():
+            for key, page in key_map(pilot.app).items():
                 await pilot.press(key)
                 await pilot.pause()
                 assert pilot.app.current_page == page
@@ -53,14 +68,14 @@ def test_each_key_switches_page() -> None:
 
 def test_check_flag_exits_zero() -> None:
     result = subprocess.run(
-        [sys.executable, "-m", "strata_lab", "--check"],
+        [sys.executable, "-m", "hyperlab", "--check"],
         cwd=str(NEWLAB_DIR),
         capture_output=True,
         text=True,
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.split() == PAGE_NAMES
+    assert result.stdout.splitlines() == PAGE_NAMES
 
 
 def test_missing_files_do_not_raise(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -85,7 +100,7 @@ def test_missing_files_do_not_raise(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     assert catalog.read_heat() == {"gpu": None, "vram": None, "cpu": None}
 
     async def check() -> None:
-        app = StrataLab()
+        app = HyperLab()
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             assert "NO BUILD" in str(app.query_one("#engine-file", Static).render())
@@ -109,7 +124,7 @@ def test_models_and_lanes_read_real_files() -> None:
 
 
 def test_log_timestamp_and_level_are_coloured() -> None:
-    from strata_lab.pages.logs import colour_line
+    from hyperlab.pages.logs import colour_line
 
     line = colour_line("2026-11-30 12:00:01 ERROR engine stopped")
     assert line.plain == "2026-11-30 12:00:01 ERROR engine stopped"

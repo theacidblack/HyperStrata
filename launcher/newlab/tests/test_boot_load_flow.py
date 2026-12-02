@@ -1,0 +1,419 @@
+"""Owner order 2026-12-02: boot, load and unload as three calm screens.
+
+Every test drives the widget's own tick or the shell's sync; nothing sleeps for
+real progress.  The fakes are stand-ins for the server service, never a live
+engine or server.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+from rich.cells import cell_len
+from textual.app import App, ComposeResult
+
+NEWLAB_DIR = Path(__file__).resolve().parents[1]
+if str(NEWLAB_DIR) not in sys.path:
+    sys.path.insert(0, str(NEWLAB_DIR))
+
+from hyperlab import catalog  # noqa: E402
+from hyperlab.app import HyperLab  # noqa: E402
+from hyperlab.pages.onboarding import BootScreen  # noqa: E402
+from hyperlab.pages.task.load import LoadScreen  # noqa: E402
+from hyperlab.tokens import palette  # noqa: E402
+from hyperlab.tokens.theme import build_themes  # noqa: E402
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def make_lab(tmp: Path) -> catalog.LabPaths:
+    dev = tmp / "dev"
+    home = tmp / "lab"
+    for path in (dev, home, home / "logs", home / "run", home / "packs"):
+        path.mkdir(parents=True, exist_ok=True)
+    return catalog.LabPaths(
+        dev_root=dev,
+        lab_home=home,
+        models_file=tmp / "repo-models.json",
+        runtime_models_file=home / "models.json",
+        build_file=home / "build.json",
+        settings_file=home / "settings.json",
+        engine_file=dev / "build" / "hyper.exe",
+        engines_file=home / "engines.json",
+        gpu_lanes_file=dev / "docs" / "GPU_LANES.md",
+        logs_dir=home / "logs",
+        run_dir=home / "run",
+        packs_dir=home / "packs",
+        presets_file=tmp / "presets.json",
+        user_presets_file=home / "presets.json",
+        backup_dir=home / "backup",
+    )
+
+
+class FakeServer:
+    """The four things the shell and the load view read, and nothing else."""
+
+    def __init__(
+        self,
+        state: str = "loading",
+        lines: list[str] | None = None,
+        model: str = "Qwen3.6-35B-A3B",
+        started_at: float | None = None,
+        port: int = 8080,
+    ) -> None:
+        self.state = state
+        self.lines = list(lines or [])
+        self.model_name = model
+        self.started_at = started_at
+        self.port = port
+
+    def snapshot(self):  # noqa: ANN201 - a tiny stand-in with the same fields
+        return SimpleNamespace(
+            state=self.state,
+            model=self.model_name,
+            port=self.port,
+            started_at=self.started_at,
+            detail="",
+        )
+
+    def feed_lines(self, _limit: int = 80) -> list[str]:
+        return list(self.lines)
+
+
+class Host(App):
+    """One widget at one size, with the lab themes registered."""
+
+    CSS = """
+    .page { width: 1fr; height: 1fr; }
+    .page-head { height: 1; }
+    """
+    BINDINGS: list = []
+
+    def __init__(self, widget) -> None:
+        super().__init__()
+        self.widget = widget
+        for theme in build_themes():
+            self.register_theme(theme)
+        self.theme = palette.DEFAULT_THEME
+
+    def compose(self) -> ComposeResult:
+        yield self.widget
+
+
+def screen_lines(app) -> list[str]:  # noqa: ANN001
+    return [strip.text.rstrip() for strip in app.screen._compositor.render_strips()]
+
+
+# --------------------------------------------------------------------------
+# Boot: HYPERSTRATA, the bar, the version below it.  Nothing else.
+# --------------------------------------------------------------------------
+def test_boot_shows_only_the_word_the_bar_and_the_version(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=True, onboarding=False)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.05)
+            assert isinstance(app.screen, BootScreen)
+            body = str(app.screen.query_one("#boot-canvas").render().plain)
+            rows = body.splitlines()
+            used = [row for row in rows if row.strip()]
+            assert len(used) == 3, used
+            assert used[0].strip() == "HYPERSTRATA"
+            assert used[1].strip().startswith("[") or "\u2588" in used[1] or "\u2591" in used[1]
+            assert used[2].strip() == app.version_text()
+            # The old boot script is gone: no engine checks, no words.
+            for word in ("core", "storage", "link", "loopback", "load"):
+                assert word not in body.lower(), word
+            # One calm column: all three elements start on the same cell.
+            starts = {len(row) - len(row.lstrip()) for row in used}
+            assert len(starts) == 1, used
+
+    run(check())
+
+
+def test_boot_still_ends_by_itself_and_on_a_key(tmp_path: Path) -> None:
+    from hyperlab.pages.onboarding.boot import AUTO_SECONDS, TICK_SECONDS
+
+    lab = make_lab(tmp_path)
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=True, onboarding=False)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.05)
+            boot = app.screen
+            assert isinstance(boot, BootScreen)
+            for _ in range(int(AUTO_SECONDS / TICK_SECONDS) + 1):
+                boot._tick()  # noqa: SLF001 - drive the clock, never sleep
+            await pilot.pause()
+            assert type(app.screen).__name__ == "Screen"
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# Load: name, one honest indicator, the engine's own lines; closes on ready.
+# --------------------------------------------------------------------------
+def test_load_shows_the_name_percent_and_every_engine_line_at_80x24() -> None:
+    lines = [
+        "load: 42% (weights)",
+        "engine: reading layer 12 of 48",
+        "engine: expert cache warm",
+    ]
+    screen = LoadScreen.for_launch(FakeServer(lines=lines), {"title": "Qwen"}, "Qwen")
+
+    async def check() -> None:
+        async with Host(screen).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.1)
+            screen.reload()
+            await pilot.pause()
+            text = "\n".join(screen_lines(pilot.app))
+            assert "Qwen" in text
+            assert "42%" in text
+            for line in lines:
+                assert line in text, line
+            # The engine lines share one fixed value column.
+            starts = set()
+            for index in range(3):
+                value = screen.query_one(f"#load-line-{index}")
+                starts.add(value.region.x)
+            assert len(starts) == 1, starts
+            assert cell_len(max(screen_lines(pilot.app), key=cell_len)) <= 80
+
+    run(check())
+
+
+def test_the_busy_indicator_moves_but_never_invents_a_percentage() -> None:
+    screen = LoadScreen.for_launch(
+        FakeServer(lines=["warming the experts"]), {"title": "Qwen"}, "Qwen"
+    )
+
+    async def check() -> None:
+        async with Host(screen).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.1)
+            first = screen.state
+            assert first.percent is None
+            assert "%" not in first.progress
+            assert "warm" in first.progress
+            assert first.busy
+            screen._tick()  # noqa: SLF001 - one frame, no sleep
+            await pilot.pause()
+            second = screen.state
+            assert second.busy != first.busy
+
+            # A real engine percentage wins, and the busy frame disappears.
+            screen.model.lines = ["load: 61% (weights)"]
+            pointed = screen.state
+            assert pointed.percent == 61
+            assert "61%" in pointed.progress
+            assert pointed.busy == ""
+
+    run(check())
+
+
+def test_load_closes_itself_when_ready_or_failed() -> None:
+    async def check() -> None:
+        state = FakeServer(state="starting", lines=["load: 10% (weights)"])
+        closed_ok = LoadScreen.for_launch(state, {"title": "Qwen"}, "Qwen")
+        async with Host(closed_ok).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.05)
+            state.state = "ready"
+            closed_ok._tick()  # noqa: SLF001
+            await pilot.pause()
+            assert closed_ok.closed is True
+            assert closed_ok.last_message.startswith("Qwen is ready")
+
+    async def check_bad() -> None:
+        state = FakeServer(state="starting", lines=["load: 10% (weights)"])
+        closed_bad = LoadScreen.for_launch(state, {"title": "Qwen"}, "Qwen")
+        async with Host(closed_bad).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.05)
+            state.state = "failed"
+            state.detail = "the engine exited (code 1)"
+            closed_bad._tick()  # noqa: SLF001
+            await pilot.pause()
+            assert closed_bad.closed is True
+            assert "the start failed" in closed_bad.last_message
+
+    run(check())
+    run(check_bad())
+
+
+# --------------------------------------------------------------------------
+# Leaving the load view: the lab stays usable and never re-pushes it.
+# --------------------------------------------------------------------------
+def test_escape_leaves_the_load_and_the_lab_keeps_working(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    server = FakeServer(state="loading", lines=["load: 5% (weights)"])
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        app.server = server
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._sync_server_screen()
+            await pilot.pause()
+            assert app.active_screen_key() == "load"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "Screen"
+            # Still loading: the view is not pushed back at the user.
+            app._sync_server_screen()
+            await pilot.pause()
+            assert app._pushed("load") is None
+            # And the lab answers a tab key again.
+            await pilot.press("2")
+            await pilot.pause()
+            assert app.current_page == "models"
+
+    run(check())
+
+
+def test_a_tab_key_leaves_the_load_and_switches_tabs(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    server = FakeServer(state="loading", lines=["load: 5% (weights)"])
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        app.server = server
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.action_show_page("launchers")
+            await pilot.pause()
+            app._sync_server_screen()
+            await pilot.pause()
+            assert app.active_screen_key() == "load"
+            before = app.current_page
+            await pilot.press("tab")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "Screen"
+            assert app.current_page != before
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# Unload: never a screen; the run bar tells the story.
+# --------------------------------------------------------------------------
+def test_unload_never_pushes_a_screen(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    server = FakeServer(state="unloading", lines=[], model="Qwen")
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        app.server = server
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._sync_server_screen()
+            await pilot.pause()
+            assert type(app.screen).__name__ == "Screen"
+            assert app._pushed("unload") is None
+            app._update_chrome()
+            bar = str(app.query_one("#run-bar").render().plain)
+            assert "unloading" in bar
+            assert "x unload" in bar
+
+            server.state = "stopped"
+            app._sync_server_screen()
+            await pilot.pause()
+            assert type(app.screen).__name__ == "Screen"
+            app._update_chrome()
+            bar = str(app.query_one("#run-bar").render().plain)
+            assert "no engine loaded" in bar
+            assert "x unload" in bar
+
+            # The view exists only when the user explicitly asks for it.
+            app.open_unload_view()
+            await pilot.pause()
+            assert app.active_screen_key() == "unload"
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# Run bar: model, word, percent or stage, elapsed, x unload; click asks.
+# --------------------------------------------------------------------------
+def test_run_bar_at_a_glance_says_model_percent_and_elapsed(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    server = FakeServer(
+        state="loading",
+        lines=["load: 42% (weights)"],
+        model="Qwen3.6-35B-A3B",
+        started_at=time.time() - 5,
+    )
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        app.server = server
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._update_chrome()
+            bar = str(app.query_one("#run-bar").render().plain)
+            assert "loading" in bar
+            assert "Qwen3.6-35B-A3B" in bar
+            assert "42%" in bar
+            elapsed = [part for part in bar.split() if part.isdigit()]
+            assert elapsed and int(elapsed[-1]) >= 5
+            assert " s" in bar
+            assert "x unload" in bar
+            assert cell_len(bar) <= 80
+
+            server.lines = ["warming the experts"]
+            app._update_chrome()
+            bar = str(app.query_one("#run-bar").render().plain)
+            assert "42%" not in bar
+            assert "stage: warm" in bar
+
+            server.state = "stopped"
+            app._update_chrome()
+            bar = str(app.query_one("#run-bar").render().plain)
+            assert "no engine loaded" in bar
+            assert "x unload" in bar
+
+    run(check())
+
+
+def test_run_bar_drops_whole_parts_and_never_clips_a_word(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    server = FakeServer(
+        state="loading",
+        lines=["load: 12% (weights)"],
+        model="Qwen3.6-35B-A3B-Cyber-Tiel-Coder-Extra-Long-Name",
+        started_at=time.time() - 12,
+    )
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        app.server = server
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            line = app._run_bar_line(80)
+            assert cell_len(line.plain) <= 80
+            assert "x unload" in line.plain
+            assert not line.plain.endswith("\u2026")
+            assert "loading" in line.plain
+
+    run(check())
+
+
+def test_clicking_the_run_bar_asks_the_unload_question(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await pilot.click("#run-bar")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "Dialog"
+            await pilot.press("n")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "Screen"
+
+    run(check())

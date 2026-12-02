@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -151,6 +153,71 @@ inline bool parse_spec(const std::string& spec, Config& cfg, std::string& err) {
 
 namespace detail {
 
+// A CPU mask sized with CPU_ALLOC, not a fixed cpu_set_t.  A kernel with more than CPU_SETSIZE CPUs refuses a
+// smaller mask with EINVAL, so the count doubles and the call is retried: the same retry the pool's affinity
+// code uses (src/kernels/cpu/pool_affinity_linux.hpp).
+class CpuMask {
+public:
+    explicit CpuMask(int cpus = CPU_SETSIZE) { resize(cpus); }
+    ~CpuMask() { CPU_FREE(set_); }
+    CpuMask(const CpuMask&) = delete;
+    CpuMask& operator=(const CpuMask&) = delete;
+
+    bool resize(int cpus) {
+        CPU_FREE(set_);
+        count_ = cpus > 0 ? cpus : CPU_SETSIZE;
+        bytes_ = CPU_ALLOC_SIZE(count_);
+        set_ = CPU_ALLOC(count_);
+        if (set_ != nullptr) CPU_ZERO_S(bytes_, set_);
+        return set_ != nullptr;
+    }
+    void clear() { if (set_ != nullptr) CPU_ZERO_S(bytes_, set_); }
+    void add(int cpu) { CPU_SET_S(cpu, bytes_, set_); }
+    bool has(int cpu) const { return set_ != nullptr && CPU_ISSET_S(cpu, bytes_, set_); }
+    int count() const { return set_ != nullptr ? CPU_COUNT_S(bytes_, set_) : 0; }
+    int capacity() const { return count_; }
+    cpu_set_t* set() const { return set_; }
+    size_t bytes() const { return bytes_; }
+
+    /// Reads thread `tid`'s mask into this set, doubling the buffer while the kernel says EINVAL.
+    bool get(int tid) {
+        for (;;) {
+            if (set_ != nullptr && sched_getaffinity(tid, bytes_, set_) == 0) return true;
+            if (errno != EINVAL || count_ > INT_MAX / 2 || !resize(count_ * 2)) return false;
+        }
+    }
+    bool apply(int tid) const { return set_ != nullptr && sched_setaffinity(tid, bytes_, set_) == 0; }
+    bool equal(const CpuMask& o) const {
+        if (set_ == nullptr || o.set_ == nullptr) return false;
+        // Two masks can differ in allocated size (a smaller one that was never refused): compare the CPUs both
+        // can name, and no bit above either.
+        const int n = count_ < o.count_ ? count_ : o.count_;
+        for (int c = 0; c < n; ++c)
+            if (has(c) != o.has(c)) return false;
+        return true;
+    }
+
+private:
+    int count_ = 0;
+    size_t bytes_ = 0;
+    cpu_set_t* set_ = nullptr;
+};
+
+/// The mask's words, for the map of a thread's original placement (a plain copyable value).
+inline std::vector<unsigned long> mask_words(const CpuMask& m) {
+    std::vector<unsigned long> w(m.bytes() / sizeof(unsigned long));
+    if (m.set() != nullptr) std::memcpy(w.data(), m.set(), m.bytes());
+    return w;
+}
+
+inline bool apply_words(int tid, const std::vector<unsigned long>& w) {
+    if (w.empty()) return false;
+    CpuMask m((int) (w.size() * sizeof(unsigned long) * CHAR_BIT));
+    if (m.set() == nullptr) return false;
+    std::memcpy(m.set(), w.data(), w.size() * sizeof(unsigned long));
+    return m.apply(tid);
+}
+
 struct State {
     std::mutex mu;
     Config cfg;
@@ -160,10 +227,9 @@ struct State {
     std::vector<int> plan;                        ///< the aux CPUs (empty: nothing to do)
     std::vector<int> workers;                     ///< the pool's CPUs: their threads are never touched
     int host_cpu = -1;                            ///< the CPU the host thread is pinned to (-1: unknown)
-    cpu_set_t target;
+    CpuMask target{CPU_SETSIZE};
     std::set<int> owned;                          ///< tids of pool workers and host threads
-    std::map<int, cpu_set_t> original;            ///< tid -> the mask it had before this module moved it
-    State() { CPU_ZERO(&target); }
+    std::map<int, std::vector<unsigned long>> original;   ///< tid -> the mask it had before this module moved it
 };
 
 inline State& state() {
@@ -173,20 +239,17 @@ inline State& state() {
 
 inline int self_tid() { return (int) syscall(SYS_gettid); }
 
-inline bool same_mask(const cpu_set_t& a, const cpu_set_t& b) { return CPU_EQUAL(&a, &b) != 0; }
-
 /// Moves `tid` to the aux set.  Caller holds `mu`.  Returns true if the thread's mask changed.
 inline bool move_locked(State& s, int tid) {
-    cpu_set_t now;
-    CPU_ZERO(&now);
-    if (sched_getaffinity(tid, sizeof now, &now) != 0) return false;
-    if (same_mask(now, s.target)) return false;
-    if (CPU_COUNT(&now) == 1) {                    // pinned to one CPU of a worker by somebody: not ours
+    CpuMask now;
+    if (!now.get(tid)) return false;
+    if (now.equal(s.target)) return false;
+    if (now.count() == 1) {                       // pinned to one CPU of a worker by somebody: not ours
         for (int w : s.workers)
-            if (CPU_ISSET(w, &now)) return false;
+            if (now.has(w)) return false;
     }
-    if (sched_setaffinity(tid, sizeof s.target, &s.target) != 0) return false;
-    s.original.emplace(tid, now);                 // the first mask only: a second move keeps the real original
+    if (!s.target.apply(tid)) return false;
+    s.original.emplace(tid, mask_words(now));     // the first mask only: a second move keeps the real original
     return true;
 }
 
@@ -223,11 +286,10 @@ inline bool configure(const std::string& spec, std::string& err) {
     std::lock_guard<std::mutex> lk(s.mu);
     s.cfg = cfg;
     s.allowed.clear();
-    cpu_set_t now;
-    CPU_ZERO(&now);
-    if (sched_getaffinity(0, sizeof now, &now) == 0)
-        for (int c = 0; c < CPU_SETSIZE; ++c)
-            if (CPU_ISSET(c, &now)) s.allowed.push_back(c);
+    detail::CpuMask now;
+    if (now.get(0))
+        for (int c = 0; c < now.capacity(); ++c)
+            if (now.has(c)) s.allowed.push_back(c);
     s.owned.insert(detail::self_tid());
     return true;
 }
@@ -267,7 +329,7 @@ inline int restore() {
     std::lock_guard<std::mutex> lk(s.mu);
     int n = 0;
     for (const auto& [tid, mask] : s.original)
-        if (detail::alive(tid) && sched_setaffinity(tid, sizeof mask, &mask) == 0) ++n;
+        if (detail::alive(tid) && detail::apply_words(tid, mask)) ++n;
     s.original.clear();
     return n;
 }
@@ -291,22 +353,25 @@ namespace detail {
 /// The CPUs a thread that must not share the host's core runs on: every CPU the process may use but the host's and
 /// the pool workers' (on an SMT machine with the default pool, the idle sibling threads); without such CPUs, every CPU
 /// but the host's; failing that, every CPU.  Caller holds `mu`.  False when `configure` saw no CPUs.
-inline bool off_host_target_locked(const State& s, cpu_set_t& out) {
+inline bool off_host_target_locked(const State& s, CpuMask& out) {
     if (s.allowed.empty()) return false;
+    int ncpu = CPU_SETSIZE;
+    for (int c : s.allowed) ncpu = (std::max)(ncpu, c + 1);
+    if (out.capacity() < ncpu && !out.resize(ncpu)) return false;
     auto build = [&](bool skip_workers) {
-        CPU_ZERO(&out);
+        out.clear();
         int n = 0;
         for (int c : s.allowed) {
             if (c == s.host_cpu) continue;
             if (skip_workers && std::find(s.workers.begin(), s.workers.end(), c) != s.workers.end()) continue;
-            CPU_SET(c, &out);
+            out.add(c);
             ++n;
         }
         return n;
     };
     if (build(true) > 0 || build(false) > 0) return true;
-    CPU_ZERO(&out);
-    for (int c : s.allowed) CPU_SET(c, &out);
+    out.clear();
+    for (int c : s.allowed) out.add(c);
     return true;
 }
 }  // namespace detail
@@ -317,9 +382,9 @@ inline bool off_host_target_locked(const State& s, cpu_set_t& out) {
 inline bool place_off_host() {
     detail::State& s = detail::state();
     std::lock_guard<std::mutex> lk(s.mu);
-    cpu_set_t to;
+    detail::CpuMask to;
     if (!detail::off_host_target_locked(s, to)) return false;
-    return sched_setaffinity(0, sizeof to, &to) == 0;
+    return to.apply(0);
 }
 
 /// Called on the host thread: every other thread that runs on exactly the host's CPUs (it inherited them: the prefill
@@ -328,21 +393,21 @@ inline bool place_off_host() {
 inline int release_host_inheritors() {
     detail::State& s = detail::state();
     std::lock_guard<std::mutex> lk(s.mu);
-    cpu_set_t host, all, to;
-    CPU_ZERO(&host);
-    CPU_ZERO(&all);
-    if (!detail::off_host_target_locked(s, to) || sched_getaffinity(0, sizeof host, &host) != 0) return 0;
-    for (int c : s.allowed) CPU_SET(c, &all);
-    if (detail::same_mask(host, all)) return 0;   // the host is not pinned: nothing inherited a single core
+    detail::CpuMask host, all, to;
+    if (!detail::off_host_target_locked(s, to) || !host.get(0)) return 0;
+    int ncpu = CPU_SETSIZE;
+    for (int c : s.allowed) ncpu = (std::max)(ncpu, c + 1);
+    if (!all.resize(ncpu)) return 0;
+    for (int c : s.allowed) all.add(c);
+    if (host.equal(all)) return 0;   // the host is not pinned: nothing inherited a single core
     detail::purge_locked(s);
     const int self = detail::self_tid();
     int n = 0;
     for (int tid : detail::task_ids()) {
         if (tid == self || s.owned.find(tid) != s.owned.end()) continue;
-        cpu_set_t m;
-        CPU_ZERO(&m);
-        if (sched_getaffinity(tid, sizeof m, &m) != 0 || !detail::same_mask(m, host)) continue;
-        if (sched_setaffinity(tid, sizeof to, &to) == 0) ++n;
+        detail::CpuMask m;
+        if (!m.get(tid) || !m.equal(host)) continue;
+        if (to.apply(tid)) ++n;
     }
     return n;
 }
@@ -386,8 +451,11 @@ inline std::string set_topology(int host_cpu, const std::vector<int>& worker_cpu
         s.plan = plan;
         s.workers = worker_cpus;
         s.host_cpu = host_cpu;
-        CPU_ZERO(&s.target);
-        for (int c : plan) CPU_SET(c, &s.target);
+        int ncpu = CPU_SETSIZE;
+        for (int c : s.allowed) ncpu = (std::max)(ncpu, c + 1);
+        for (int c : plan) ncpu = (std::max)(ncpu, c + 1);
+        s.target.resize(ncpu);
+        for (int c : plan) s.target.add(c);
         s.have_plan.store(!plan.empty(), std::memory_order_release);
         for (size_t i = 0; i < plan.size(); ++i) note += (i ? "," : "") + std::to_string(plan[i]);
     }

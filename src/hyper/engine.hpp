@@ -66,6 +66,8 @@ std::string cache_bias_help();
 
 struct Options {
     std::string model;
+    std::string mmproj;           ///< --mmproj: the model's picture projector, loaded into this process when the
+                                  ///< architecture reads pictures.  Empty: text only, exactly as before.
     int max_context = 8192;
     int threads = 0;              ///< 0: the CPUs this process may use
     int vram_reserve_mib = -1;    ///< left free after the expert cache is filled; below 0: by the card's size
@@ -240,6 +242,8 @@ public:
     void load(const Options& o);
 
     int n_vocab() const { return n_vocab_; }
+    /// The GGUF architecture this engine runs ("qwen35moe", "clover_moe", "flint", "inkling2").
+    const char* arch_name() const { return arch_log_ ? arch_log_ : ""; }
     /// The rows of the output a guess is picked from.  A guess that is never right costs a window's place and no
     /// token, so the rare tokens may be left out, where the vocabulary has the common ones first.
     int draft_rows() const {
@@ -838,6 +842,7 @@ protected:
     void* ev_out_[2] = {};    ///< marks the card done with a call in each half
     float rms_eps_ = 0;
     const char* family_log_ = "";  ///< the resolved family's canonical arch name, for the stage log
+    const char* arch_log_ = "";    ///< the GGUF arch string (clover_moe is not qwen35moe here)
     int family_reserve_mib_ = 0;   ///< that family's least free VRAM beside the expert cache (kFamilies)
     int family_swap_prefill_mib_ = 0;  ///< that family's --phase-swap P when none is named
     int family_swap_decode_mib_ = 0;   ///< that family's --phase-swap D when none is named

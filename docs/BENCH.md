@@ -54,6 +54,10 @@ workload.
 
 This table is the published view. A cell says `PENDING` until its run exists.
 
+The shipped context setting is 131072 tokens, but no standard 128K workload has been recorded
+here. The longest recorded session in this file reached 71,274 tokens. A 128K cell below is
+PENDING until its own run exists; the setting is not a measured capability.
+
 ### Release run settings, 2026-11-29
 
 The three shipping files are measured with the canonical launchers:

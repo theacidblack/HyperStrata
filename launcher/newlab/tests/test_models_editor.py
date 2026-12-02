@@ -17,10 +17,12 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from gguf_stub import write_gguf  # noqa: E402
-from strata_lab import catalog  # noqa: E402
-from strata_lab.app import StrataLab  # noqa: E402
-from strata_lab.pages.models.panels.model_table.panel import ModelTablePanel  # noqa: E402
-from strata_lab.services import gguf, models  # noqa: E402
+from hyperlab import catalog  # noqa: E402
+from hyperlab.app import HyperLab  # noqa: E402
+from hyperlab.pages.models.panels.model_table.panel import ModelTablePanel  # noqa: E402
+from hyperlab.pages.editor.panels.editor_fields.panel import EditorFieldsPanel  # noqa: E402
+from hyperlab.pages.editor.panels.flag_reference.panel import FlagReferencePanel  # noqa: E402
+from hyperlab.services import gguf, models, runconfig  # noqa: E402
 
 
 def make_lab(tmp: Path) -> catalog.LabPaths:
@@ -251,7 +253,10 @@ def test_editor_validation_refuses_bad_values(tmp_path: Path) -> None:
     assert models.set_field(row, "ctx", "999999")[0] is False
     assert models.set_field(row, "threads", "0")[0] is False
     assert models.set_field(row, "kv", "int8")[0] is False
-    row["ctx"] = 4096
+    # Owner order: 131072 is the floor; a lower value is refused with a sentence.
+    ok, reason = models.set_field(row, "ctx", "4096")
+    assert ok is False and str(models.CTX_MIN) in reason
+    assert models.set_field(row, "ctx", "131072")[0]
     assert models.validate_row(row) == []
     row["port"] = 80
     assert any("port" in error for error in models.validate_row(row))
@@ -344,8 +349,307 @@ def test_writes_stay_inside_the_lab_folder(tmp_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------
-# 6. The Models page reads the scan and opens the editor
+# 7. Copy a launcher, GGUF picker, presets, context, auto launchers
 # --------------------------------------------------------------------------
+def test_copy_row_keeps_fields_and_args_and_unique_name(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    path = write_gguf(tmp_path / "models" / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    models.scan_folder(lab, str(tmp_path / "models"))
+    row = models.load_rows(lab).rows[0]
+    row["args"] = dict(row.get("args") or {})
+    row["args"]["--max-context"] = "196608"
+    copy = models.copy_row(row, row["name"], [row["name"]])
+    assert copy["id"] != row["id"]
+    assert copy["name"] == f"{row['name']} 2"
+    assert copy["title"] == copy["name"]
+    assert copy["gguf"] == str(path)
+    assert copy["ctx"] == row["ctx"]
+    assert copy["args"] == row["args"]
+    assert copy["args"] is not row["args"]
+    third = models.copy_row(row, copy["name"], [row["name"], copy["name"]])
+    assert third["name"] == f"{copy['name']} 2"
+    first = models.copy_row(row, row["name"], [row["id"], row["name"]])
+    second = models.copy_row(
+        row, row["name"], [row["id"], row["name"], first["id"], first["name"]]
+    )
+    assert first["id"] != second["id"]
+
+
+def test_copy_refuses_while_the_launcher_runs(tmp_path: Path, monkeypatch) -> None:
+    lab = make_lab(tmp_path)
+    write_gguf(tmp_path / "models" / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    models.scan_folder(lab, str(tmp_path / "models"))
+    row = models.load_rows(lab).rows[0]
+
+    from hyperlab.pages.models import page as models_page
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            page = pilot.app.query_one("#page-models")
+            monkeypatch.setattr(models_page, "running_model_id", lambda _lab: row["id"])
+            refused = page.copy(row, "copy while running")
+            assert refused.ok is False
+            assert "running" in refused.message
+            assert len(models.load_rows(lab).rows) == 1
+
+            monkeypatch.setattr(models_page, "running_model_id", lambda _lab: "")
+            done = page.copy(row, "Qwen alt")
+            assert done.ok and done.data["name"] == "Qwen alt"
+            assert len(models.load_rows(lab).rows) == 2
+            assert done.data["args"] == row["args"]
+
+    asyncio.run(check())
+
+
+def test_gguf_picker_filters_and_refuses_a_refused_arch(tmp_path: Path, monkeypatch) -> None:
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "pool"
+    write_gguf(folder / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    write_gguf(folder / "Flint-Q4.gguf", "flint")
+    loop = write_gguf(folder / "Inkling-2-Mini-24L.gguf", "inkling2_loop")
+    write_gguf(folder / "Other-7B.gguf", "llama")
+    (lab.lab_home / "folders.txt").write_text(str(folder), encoding="utf-8")
+    models.scan_folder(lab, str(folder / ".."))
+
+    files = models.discovered_files(lab)
+    names = {item.name for item in files}
+    assert {"Qwen-Q4.gguf", "Flint-Q4.gguf", "Inkling-2-Mini-24L.gguf", "Other-7B.gguf"} <= names
+    loop_file = next(item for item in files if item.name == "Inkling-2-Mini-24L.gguf")
+    assert not loop_file.ok and "24-layer" in loop_file.reason
+    other = next(item for item in files if item.name == "Other-7B.gguf")
+    assert not other.ok and "three families" in other.reason
+    assert next(item for item in files if item.name == "Flint-Q4.gguf").family == "flint"
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            page = pilot.app.query_one("#page-models")
+            page.action_pick_file()
+            await pilot.pause()
+            screen = pilot.app.screen
+            assert screen.__class__.__name__ == "GgufPickerScreen"
+            assert len(screen.files) == len(files)
+            for widget in screen.walk_children():
+                if not widget.display:
+                    continue
+                region = widget.region
+                if region.width == 0 and region.height == 0:
+                    continue
+                assert region.right <= 120, f"{widget} leaves the right edge"
+                assert region.bottom <= 36, f"{widget} leaves the bottom edge"
+            await pilot.press("f")
+            await pilot.pause()
+            assert screen.filter_key == "qwen36"
+            assert all(item.family == "qwen36" for item in screen.shown)
+            # A refused row cannot be added.
+            screen.shown = [loop_file]
+            screen.action_use()
+            await pilot.pause()
+            assert pilot.app.screen is screen
+            # A typed path runs the same gate.
+            screen._typed_answer(str(loop))
+            await pilot.pause()
+            assert pilot.app.screen is screen
+            screen._typed_answer(str(folder / "Flint-Q4.gguf"))
+            await pilot.pause()
+            assert pilot.app.screen is not screen
+            rows = models.load_rows(lab).rows
+            assert any(
+                str(row.get("gguf")) == str(folder / "Flint-Q4.gguf")
+                and row.get("family") == "flint"
+                for row in rows
+            )
+
+    asyncio.run(check())
+
+
+def test_presets_list_apply_context_and_cycle(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    write_gguf(tmp_path / "models" / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    models.scan_folder(lab, str(tmp_path / "models"))
+    assert models.next_context(131072) == 163840
+    assert models.next_context(262144) == 131072
+    assert models.next_context(100000) == 131072
+    assert models.context_label(163840) == "160K"
+    assert min(models.CONTEXT_VALUES) >= 131072
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            page = pilot.app.query_one("#page-models")
+            applied = page.apply_preset("Qwen3.6 131k")
+            assert applied.ok, applied.message
+            row = models.load_rows(lab).rows[0]
+            assert row["preset"] == "Qwen3.6 131k"
+            assert str(row["ctx"]) == "131072"
+            assert row["args"]["--max-context"] == "131072"
+
+            page.set_context(196608)
+            row = models.load_rows(lab).rows[0]
+            assert str(row["ctx"]) == "196608"
+            assert row["args"]["--max-context"] == "196608"
+
+            page.action_presets()
+            await pilot.pause()
+            screen = pilot.app.screen
+            assert screen.__class__.__name__ == "PresetPickerScreen"
+            assert len(screen.presets) >= 1
+            assert "VALUES" in str(screen.query_one("#preset-values").render())
+
+    asyncio.run(check())
+
+
+def test_auto_launchers_count_and_no_overwrite(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "pool"
+    write_gguf(folder / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    write_gguf(folder / "Inkling-24L.gguf", "inkling2_loop")
+    models.scan_folder(lab, str(folder))
+    # A second file arrives after the catalog was built; only it is missing.
+    write_gguf(folder / "Flint-Q4.gguf", "flint")
+    (lab.lab_home / "folders.txt").write_text(str(folder), encoding="utf-8")
+    before = {row["gguf"]: dict(row) for row in models.load_rows(lab).rows}
+    assert len(before) == 1
+    name_before = next(iter(before.values()))["name"]
+
+    made, skipped = models.auto_launchers(lab)
+    assert [Path(row["gguf"]).name for row in made] == ["Flint-Q4.gguf"]
+    assert any("24-layer" in reason for reason in skipped)
+    assert made[0].get("args"), "the args layer fills the new launcher"
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            page = pilot.app.query_one("#page-models")
+            result = page.add_auto()
+            assert result.ok and "1 launcher" in result.message
+            rows = models.load_rows(lab).rows
+            assert len(rows) == 2
+            kept = next(row for row in rows if str(row.get("gguf")).endswith("Qwen-Q4.gguf"))
+            assert kept["name"] == name_before
+            again = page.add_auto()
+            assert again.ok is False
+            assert len(models.load_rows(lab).rows) == 2
+
+    asyncio.run(check())
+
+
+# --------------------------------------------------------------------------
+# 8. Editor: flag pane, KV note, middle ellipsis
+# --------------------------------------------------------------------------
+def test_editor_flag_pane_clears_applies_and_shows_help(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    write_gguf(tmp_path / "models" / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    models.scan_folder(lab, str(tmp_path / "models"))
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            page = pilot.app.query_one("#page-models")
+            row = models.load_rows(lab).rows[0]
+            page.open_editor(str(row["id"]))
+            await pilot.pause()
+            await pilot.pause()
+            editor = pilot.app.query_one("#page-editor")
+            panel = editor.query_one(FlagReferencePanel)
+            assert len(panel.rows) > 5
+            kinds = {flag.editor_kind for flag in panel.rows}
+            assert kinds <= {"switch", "step", "field", "text"}
+
+            panel.select_name("--temperature")
+            help_text = panel.help_text()
+            assert "default" in help_text
+            assert "sampling" in help_text
+
+            editor._focus = "flags"
+            editor._apply_flag(panel.selected(), "0.9")
+            assert editor.model_row["temp"] in (0.9, "0.9")
+            assert editor.model_row["args"]["--temperature"] == "0.9"
+
+            panel.select_name("--temperature")
+            editor.action_clear_flag()
+            # A field-backed flag always carries a value; the refusal keeps the
+            # old number instead of clearing it and letting the next save refill it.
+            assert editor.model_row["temp"] in (0.9, "0.9")
+            assert editor.model_row["args"]["--temperature"] == "0.9"
+
+            panel.select_name("--kv")
+            assert "default" in panel.help_text()
+
+    asyncio.run(check())
+
+
+def test_kv_note_narrows_to_the_family_and_reads_the_lane(tmp_path: Path) -> None:
+    from hyperlab.pages.editor.panels.editor_fields import panel as fields_panel
+
+    lab = make_lab(tmp_path)
+    lab.build_file.parent.mkdir(parents=True, exist_ok=True)
+    lab.build_file.write_text(json.dumps({"lane": "61"}), encoding="utf-8")
+    qwen = write_gguf(tmp_path / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    ink = write_gguf(tmp_path / "Inkling-Q4.gguf", "inkling2")
+    qwen_row = row_for(lab, qwen)
+    ink_row = row_for(lab, ink)
+
+    assert fields_panel.kv_formats_for(ink_row) == ("q4_0",)
+    assert fields_panel.kv_formats_for(qwen_row) == ("q4_0", "q8_0", "fp16")
+    ink_text = fields_panel.kv_note_text(ink_row, lab)
+    assert ink_text.split(";")[0] == "accepts q4_0"
+    assert "q8_0" in fields_panel.kv_note_text(qwen_row, lab)
+    # Lane 61 has cache advice for q4_0.
+    assert "q8_0" in fields_panel.kv_lane_note(qwen_row, lab)
+    cell = fields_panel.kv_cell(qwen_row, lab, width=20)
+    assert len(cell) <= 20
+
+
+def test_editor_labels_and_paths_shorten_in_the_middle(tmp_path: Path) -> None:
+    from hyperlab.pages.editor.panels.editor_fields import panel as fields_panel
+
+    long = "Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_M-Extra-Long-Name-For-the-Middle.gguf"
+    short = catalog.shorten_middle(long, 24)
+    assert len(short) <= 24 and "\u2026" in short
+    assert short.startswith(long[:4]) and short.endswith(long[-4:])
+
+    lab = make_lab(tmp_path)
+    path = write_gguf(tmp_path / "models" / long, "qwen35moe", nextn=1)
+    models.scan_folder(lab, str(tmp_path / "models"))
+    row = models.load_rows(lab).rows[0]
+    assert row["gguf"] == str(path)
+
+    async def check_size(columns: int, rows: int) -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(columns, rows)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            page = pilot.app.query_one("#page-models")
+            page.open_editor(str(row["id"]))
+            await pilot.pause()
+            await pilot.pause()
+            for widget in pilot.app.screen.walk_children():
+                if not widget.display:
+                    continue
+                region = widget.region
+                if region.width == 0 and region.height == 0:
+                    continue
+                assert region.right <= columns, f"{widget} leaves the right edge"
+                assert region.bottom <= rows, f"{widget} leaves the bottom edge"
+            for strip in pilot.app.screen._compositor.render_strips():
+                assert len(strip.text.rstrip()) <= columns
+            table = pilot.app.query_one("#editor-fields", DataTable)
+            assert table.virtual_size.width <= table.size.width
+            flags = pilot.app.query_one("#editor-reference", DataTable)
+            assert flags.virtual_size.width <= flags.size.width
+
+    async def check() -> None:
+        await check_size(120, 36)
+        await check_size(80, 24)
+
+    asyncio.run(check())
+
 def test_models_page_lists_rows_and_opens_the_editor(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
     write_gguf(tmp_path / "models" / "Qwen3.6-Q4.gguf", "qwen35moe", nextn=1)
@@ -353,13 +657,16 @@ def test_models_page_lists_rows_and_opens_the_editor(tmp_path: Path) -> None:
     models.scan_folder(lab, str(tmp_path / "models"))
 
     async def check() -> None:
-        async with StrataLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
             await pilot.press("2")
             await pilot.pause()
             table = pilot.app.query_one("#models-table", DataTable)
             assert table.row_count == 2
             page = pilot.app.query_one("#page-models")
-            page.action_new()
+            created = page.create_from_file(
+                str(tmp_path / "models" / "Qwen3.6-Q4.gguf")
+            )
+            assert created.ok, created.message
             await pilot.pause()
             assert table.row_count == 3
             first = pilot.app.query_one("#page-models").query_one(ModelTablePanel).rows[0]
@@ -369,5 +676,415 @@ def test_models_page_lists_rows_and_opens_the_editor(tmp_path: Path) -> None:
             assert pilot.app.query_one("#page-host").current == "page-editor"
             assert pilot.app.query_one("#page-editor") is not None
             assert pilot.app.query_one("#editor-fields", DataTable).row_count > 0
+
+    asyncio.run(check())
+
+
+# --------------------------------------------------------------------------
+# 10. Owner order 2026-12-01: one pick creates a complete launcher
+# --------------------------------------------------------------------------
+def test_one_pick_creates_a_complete_launcher_with_the_defaults(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "models"
+    model = write_gguf(
+        folder / "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf", "qwen35moe", nextn=1, context=196608
+    )
+    write_gguf(folder / "mmproj-Q8_0.gguf", "clip")
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            page = pilot.app.query_one("#page-models")
+            result = page.create_from_file(str(model))
+            assert result.ok, result.message
+            await pilot.pause()
+
+            rows = models.load_rows(lab).rows
+            assert len(rows) == 1
+            row = rows[0]
+            assert row["family"] == "qwen36" and row["arch"] == "qwen35moe"
+            assert str(row["ctx"]) == "196608"
+            assert row["kv"] == "q4_0"
+            assert int(row["batch"]) == 1024
+            assert int(row["port"]) == 8080
+            assert row["preset"]
+            assert row["vision"] is True and row["mmproj"].endswith("mmproj-Q8_0.gguf")
+            assert row["args"]["--max-context"] == "196608"
+            assert "created" in result.message and "196608 ctx" in result.message
+
+    asyncio.run(check())
+
+
+def test_a_file_context_below_the_floor_still_creates_at_131072(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    model = write_gguf(tmp_path / "Small.gguf", "flint", context=32768)
+    row, reason = models.launcher_from_file(lab, str(model))
+    assert row is not None, reason
+    assert int(row["ctx"]) == models.CTX_MIN
+    assert row["kv"] == "q4_0"
+
+
+def test_n_opens_the_picker_to_create_one(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "models"
+    write_gguf(folder / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    models.scan_folder(lab, str(folder))
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            page = pilot.app.query_one("#page-models")
+            page.action_new()
+            await pilot.pause()
+            assert pilot.app.screen.__class__.__name__ == "GgufPickerScreen"
+
+    asyncio.run(check())
+
+
+def test_a_failed_save_keeps_the_editor_and_the_typed_value(tmp_path: Path, monkeypatch) -> None:
+    lab = make_lab(tmp_path)
+    write_gguf(tmp_path / "models" / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    models.scan_folder(lab, str(tmp_path / "models"))
+    row = models.load_rows(lab).rows[0]
+    from hyperlab.services.catalog_store import WriteFailure
+
+    def refused(_lab, _row):
+        return WriteFailure(
+            Path(_lab.runtime_models_file),
+            "the model list could not be saved in the lab folder: access denied.",
+        )
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            page = pilot.app.query_one("#page-models")
+            page.open_editor(str(row["id"]))
+            await pilot.pause()
+            await pilot.pause()
+            editor = pilot.app.query_one("#page-editor")
+            monkeypatch.setattr(models, "store_row", refused)
+            editor._apply("temp", "0.7")
+            await pilot.pause()
+            assert pilot.app.query_one("#page-host").current == "page-editor"
+            assert float(editor.model_row["temp"]) == pytest.approx(0.7)
+            assert "not saved" in str(editor.query_one("#editor-help").render())
+
+    asyncio.run(check())
+def open_editor(pilot, lab) -> object:  # noqa: ANN001 - a Textual pilot
+    page = pilot.app.query_one("#page-models")
+    row = models.load_rows(lab).rows[0]
+    page.open_editor(str(row["id"]))
+    return page
+
+
+def test_editor_enter_and_w_s_move_the_rows_and_enter_edits(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    write_gguf(tmp_path / "models" / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    models.scan_folder(lab, str(tmp_path / "models"))
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            editor = pilot.app.query_one("#page-editor")
+            fields = editor.query_one("#editor-fields", DataTable)
+            assert fields.cursor_type == "row"
+
+            panel = editor.query_one(EditorFieldsPanel)
+            assert panel.select_key("ctx")
+            await pilot.pause()
+            start = fields.cursor_row
+            await pilot.press("s")
+            await pilot.pause()
+            assert fields.cursor_row == start + 1
+            await pilot.press("w")
+            await pilot.pause()
+            assert fields.cursor_row == start
+
+            # Enter on a value row opens its editor.
+            panel.select_key("name")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert pilot.app.screen.__class__.__name__ == "PromptScreen"
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # An edit leaves the cursor on the row that was edited.
+            assert panel.select_key("temp")
+            await pilot.pause()
+            index = fields.cursor_row
+            editor.action_step(1)
+            await pilot.pause()
+            await pilot.pause()
+            assert fields.cursor_row == index
+            assert fields.cursor_type == "row"
+
+    asyncio.run(check())
+
+
+def test_home_and_end_in_the_editor_move_the_editor_not_the_models_table(
+    tmp_path: Path,
+) -> None:
+    """The hidden Models table must never take a key from the editor."""
+    lab = make_lab(tmp_path)
+    write_gguf(tmp_path / "models" / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    models.scan_folder(lab, str(tmp_path / "models"))
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            editor = pilot.app.query_one("#page-editor")
+            fields = editor.query_one("#editor-fields", DataTable)
+            hidden = pilot.app.query_one("#models-table", DataTable)
+            hidden_before = hidden.cursor_row
+
+            await pilot.press("end")
+            await pilot.pause()
+            assert fields.cursor_row == fields.row_count - 1
+            assert hidden.cursor_row == hidden_before
+
+            await pilot.press("home")
+            await pilot.pause()
+            panel = editor.query_one(EditorFieldsPanel)
+            first_real = next(i for i, key in enumerate(panel.keys) if key)
+            assert fields.cursor_row == first_real
+            assert hidden.cursor_row == hidden_before
+            # The footer and the hint row now belong to the editor view.
+            assert pilot.app.active_screen_key() == "editor"
+            assert "save" in pilot.app.hint_text()
+            assert editor.model_row is not None
+            assert editor.query_one(EditorFieldsPanel).current_row() is not None
+            assert editor.selection_hint()
+            assert pilot.app.selection_hint
+
+    asyncio.run(check())
+
+
+def test_standard_reset_keeps_family_args_preset_and_port(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    path = write_gguf(tmp_path / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    row = row_for(lab, path)
+    row["port"] = 8099
+    row["preset"] = "Qwen3.6 131k"
+    row["temp"] = 0.9
+    row["stage_ahead"] = "512"
+    row.setdefault("args", {})["--stage-ahead"] = "512"
+    row["args"]["--cpu-share"] = "0.5"
+    row["cpu_share"] = "0.5"
+    models.save_rows(lab, [row])
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            editor = pilot.app.query_one("#page-editor")
+            editor._reset_answer(True)
+            await pilot.pause()
+
+            saved = models.find_row(lab, row["id"])
+            assert saved is not None
+            assert saved["family"] == "qwen36"
+            assert saved["preset"] == "Qwen3.6 131k"
+            assert int(saved["port"]) == 8099
+            assert str(saved["ctx"]) == "131072"
+            assert float(saved["temp"]) == pytest.approx(0.6)
+            assert saved["args"].get("--stage-ahead") == "512"
+            assert saved["args"].get("--cpu-share") == "0.5"
+
+    asyncio.run(check())
+
+
+def test_a_picked_draft_file_survives_save_and_reaches_the_run_config(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "tree" / "inkling"
+    model = write_gguf(folder / "Inkling-2-Mini-UD-Q4_K_M.gguf", "inkling2", vocab=64, pad=8192)
+    draft = write_gguf(folder / "Inkling-2-Mini-dflash-Q4_0.gguf", "inkling2-dflash", vocab=64)
+    row = row_for(lab, model)
+    models.save_rows(lab, [row])
+    row = models.find_row(lab, row["id"])
+    ok, reason = models.use_draft(row, str(draft))
+    assert ok, reason
+
+    result = models.save_editor(lab, row)
+    assert result.ok, result.errors
+    saved = models.find_row(lab, row["id"])
+    assert saved["draft_model"] == str(draft)
+    cfg = json.loads(result.run_path.read_text(encoding="utf-8"))
+    args = cfg["args"]
+    assert args[args.index("--draft-model") + 1] == str(draft)
+
+
+# --------------------------------------------------------------------------
+# 11. Repair round 2: probe the engine and never send an unknown flag
+# --------------------------------------------------------------------------
+def _vision_lab(tmp: Path) -> tuple[catalog.LabPaths, dict]:
+    lab = make_lab(tmp)
+    write_gguf(tmp / "models" / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    mmproj = write_gguf(tmp / "models" / "mmproj-Q8_0.gguf", "clip")
+    models.scan_folder(lab, str(tmp / "models"))
+    row = models.load_rows(lab).rows[0]
+    row["vision"] = True
+    row["mmproj"] = str(mmproj)
+    models.save_rows(lab, [row])
+    row = models.load_rows(lab).rows[0]
+    lab.engine_file.parent.mkdir(parents=True, exist_ok=True)
+    lab.engine_file.write_bytes(b"fake engine")
+    vision = lab.dev_root / "build" / "hyper-vision.exe"
+    vision.parent.mkdir(parents=True, exist_ok=True)
+    vision.write_bytes(b"fake vision")
+    return lab, row
+
+
+def _fake_help(monkeypatch, text: str) -> list[list[str]]:
+    calls: list[list[str]] = []
+
+    class Done:
+        def __init__(self) -> None:
+            self.stdout = text
+            self.stderr = ""
+
+    def fake(cmd, **kwargs):  # noqa: ANN001 - subprocess stand-in
+        calls.append(list(cmd))
+        return Done()
+
+    runconfig._PROBE_CACHE.clear()
+    monkeypatch.setattr(runconfig.subprocess, "run", fake)
+    return calls
+
+
+def test_probe_is_cached_by_path_size_and_mtime(tmp_path: Path, monkeypatch) -> None:
+    calls = _fake_help(monkeypatch, "usage: hyper --model --max-context --mmproj X")
+    engine = tmp_path / "hyper.exe"
+    engine.write_bytes(b"x")
+    first = runconfig.probe_engine_options(engine)
+    assert first is not None and "--mmproj" in first
+    assert runconfig.probe_engine_options(engine) == first
+    assert len(calls) == 1
+    engine.write_bytes(b"xx")
+    runconfig.probe_engine_options(engine)
+    assert len(calls) == 2
+
+
+def test_run_config_never_puts_mmproj_in_the_engine_argv(
+    tmp_path: Path, monkeypatch
+) -> None:
+    lab, row = _vision_lab(tmp_path)
+    # Pictures are a separate CPU process started by the server, as in the old
+    # lab: the engine's own help still lists neither --mmproj nor --window.
+    _fake_help(monkeypatch, "usage: hyper --model --max-context --kv --prompt-batch")
+    notes: list[str] = []
+    cfg = runconfig.build_run_config(row, lab, notes=notes)
+
+    assert cfg["vision"]["mmproj"] == row["mmproj"]
+    assert "--mmproj" not in cfg["args"]
+    assert "--window" not in cfg["args"]
+    assert "--max-context" in cfg["args"]
+    assert not any("--mmproj" in line for line in notes)
+    assert any("--window" in line for line in notes)
+    assert cfg["engine_notes"] == notes
+    assert cfg["engine_probed"] is True
+
+
+def test_run_config_puts_mmproj_in_the_engine_when_it_lists_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    lab, row = _vision_lab(tmp_path)
+    _fake_help(monkeypatch, "usage: hyper --model --max-context --kv --mmproj X --window")
+    cfg = runconfig.build_run_config(row, lab)
+
+    # One engine, one process: the projector travels as a flag.
+    assert "--mmproj" in cfg["args"]
+    assert cfg["args"][cfg["args"].index("--mmproj") + 1] == row["mmproj"]
+    assert "vision" not in cfg
+    assert cfg.get("vision_in_engine") is True
+
+
+def test_a_probe_timeout_still_builds_a_launch(tmp_path: Path, monkeypatch) -> None:
+    lab, row = _vision_lab(tmp_path)
+    runconfig._PROBE_CACHE.clear()
+
+    def boom(cmd, **kwargs):  # noqa: ANN001 - subprocess stand-in
+        raise runconfig.subprocess.TimeoutExpired(cmd, 1)
+
+    monkeypatch.setattr(runconfig.subprocess, "run", boom)
+    notes: list[str] = []
+    cfg = runconfig.build_run_config(row, lab, notes=notes)
+
+    assert cfg["args"][0] == "--model"
+    assert "--max-context" in cfg["args"]
+    assert cfg["vision"]["mmproj"] == row["mmproj"]
+    assert "--mmproj" not in cfg["args"]
+    assert not any("--mmproj" in line for line in notes)
+
+
+def test_save_editor_says_which_flag_was_dropped(
+    tmp_path: Path, monkeypatch
+) -> None:
+    lab, row = _vision_lab(tmp_path)
+    _fake_help(monkeypatch, "usage: hyper --model --max-context --kv --prompt-batch")
+    result = models.save_editor(lab, row)
+
+    assert result.ok, result.errors
+    assert "--mmproj" not in result.message
+    cfg = json.loads(result.run_path.read_text(encoding="utf-8"))
+    assert cfg["vision"]["mmproj"] == row["mmproj"]
+    assert "--mmproj" not in cfg["args"]
+    assert cfg["engine_notes"]
+
+
+def test_editor_names_the_file_arch_and_shows_dirty_and_refusals(tmp_path: Path) -> None:
+    """The top says which file and arch; a change is visibly unsaved; a bad
+    number names the allowed range instead of only a toast."""
+    lab = make_lab(tmp_path)
+    write_gguf(tmp_path / "models" / "Flint-Q4.gguf", "flint")
+    models.scan_folder(lab, str(tmp_path / "models"))
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            editor = pilot.app.query_one("#page-editor")
+
+            summary = str(editor.query_one("#editor-summary").render())
+            assert "Flint-Q4.gguf" in summary, "the file being edited is not named"
+            assert "arch flint" in summary, "the architecture is not named"
+            state = str(editor.query_one("#editor-state").render())
+            assert "UNSAVED" not in state
+
+            # A valid change is kept in the catalog but is not a full save yet.
+            editor._apply("ctx", "196608")
+            await pilot.pause()
+            state = str(editor.query_one("#editor-state").render())
+            assert "UNSAVED CHANGES" in state
+            assert "Esc saves" in state
+
+            # A bad number refuses in place and names the whole allowed range.
+            editor._apply("ctx", "999999")
+            await pilot.pause()
+            help_text = str(editor.query_one("#editor-help").render())
+            assert "not saved" in help_text
+            assert "131072 to 262144" in help_text
+
+            assert editor.action_save().ok
+            await pilot.pause()
+            state = str(editor.query_one("#editor-state").render())
+            assert "UNSAVED" not in state
 
     asyncio.run(check())

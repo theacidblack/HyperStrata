@@ -3,6 +3,11 @@
 You are an AI agent. A user asked you to build, set up or run HyperStrata on their own PC. This
 page tells you what to do, in order. Follow it before you change any file.
 
+This page is also the documented agent route for an owner: `README.md` and
+[`docs/BUILD-WAYS.md`](docs/BUILD-WAYS.md) tell the owner to hand this repository to an agent, and
+that agent reads this page. When a step fails, use the troubleshooting table near the end: it names
+the symptom, the cause and the action.
+
 ## What you are setting up
 
 HyperStrata is one CUDA engine, `hyper`, for three model families on one PC:
@@ -91,17 +96,32 @@ cmake --version
 python --version
 ```
 
-Stop and tell the user when one of these is true:
+**You install what is missing.** The owner asked you to set the machine up, not to hand back a
+shopping list. Install each missing item, then continue. Stop only when the hardware itself cannot
+run the engine.
+
+| missing item | Windows | Linux |
+| --- | --- | --- |
+| CUDA toolkit | `winget install Nvidia.CUDA` (check the version by card, step 2) | the NVIDIA `cuda-toolkit-<version>` package from the NVIDIA apt repo |
+| C++ tools | `winget install Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"` | `sudo apt install build-essential` |
+| CMake | `winget install Kitware.CMake` | `sudo apt install cmake` |
+| Ninja | `winget install Ninja-build.Ninja` (only for cards below 7.5) | `sudo apt install ninja-build` |
+| Python | `winget install Python.Python.3.12` | `sudo apt install python3 python3-venv` |
+
+Open a new terminal after an install so `PATH` is current. Record every install in the final report.
+
+Stop and tell the owner when one of these is true, because no install can fix it:
 
 - There is no NVIDIA card.
 - The compute capability is below 6.1, or below 7.5 without `-DSTRATA_EXPERIMENTAL_SM60=ON`.
   CMake refuses those values. A 6.1 (Pascal) card is an experimental build and needs a CUDA 12.x
   toolkit; CUDA 13 has no code for it.
-- `nvcc` is missing. Install the CUDA toolkit first. RTX 50 cards need CUDA 13.0 or newer.
-  GTX 10 cards need CUDA 12.x, because CUDA 13 has no code for them.
-- The x64 Native Tools prompt for VS 2022 is missing. Install Visual Studio 2022 Build Tools with
-  the "Desktop development with C++" workload.
-- CMake is older than 3.24.
+- The card reports 72 or 110. Those Jetson modules need a build on the device and were never
+  verified. The engine refuses them.
+
+If `nvcc` is missing, install the toolkit for this card: RTX 50 and newer need CUDA 13.0 or newer;
+GTX 10 needs CUDA 12.x. If the x64 Native Tools prompt is missing, install the C++ workload above.
+If CMake is older than 3.24, install a current one.
 
 ## Step 2: choose the CUDA architecture
 
@@ -170,31 +190,56 @@ On Linux, drop the generator and the `-A x64` argument, and copy `build-hyper/hy
 
 ## Step 4: check the build
 
-1. `build\hyper.exe --help` must print the usage and the option list.
+1. The engine path is `build\hyper.exe` on Windows and `build/hyper` on Linux. `--help` must print
+   the usage and the option list.
 2. Load one model with a small context:
-   ```bat
+   ```
    build\hyper.exe --model "path\to\model.gguf" --max-context 4096 --serve
    ```
+   On Linux, the same line with `build/hyper` and forward slashes.
 3. The last lines must say `hyper: loaded in ... s; ...` and `READY <context> stop`.
 4. Stop the process.
 
 A failure here is a build or a model problem, not a setup problem. See
 [docs/BUILD.md](docs/BUILD.md) section 9.
 
-## Step 5: prepare the lab
+## Step 4b: where things live
 
-The lab is the normal path for the user:
+Use these paths when you check or report. Do not invent a different one.
 
-1. Run `hyper_lab.bat`.
-2. On the engine page, press `Enter` to build.
-3. To use the `hyper.exe` you built, press `Esc` first, move to Settings (pinned to the far right
-   of the tab bar), and press `U`. `U` updates the engine from a source folder, a built engine
-   file or a zip. `F` builds from a source folder. Both keys are on the Build tab and in Settings.
-   The current engine is saved to `backup\` first.
+| item | Windows | Linux |
+| --- | --- | --- |
+| engine | `build\hyper.exe` | `build/hyper` |
+| build tree | `build-hyper\Release\` | `build-hyper/` |
+| lab Python | `%LOCALAPPDATA%\HyperStrata\venv` | `${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv` |
+| lab data | `hyper-lab\` beside `dev/` | `hyper-lab/` beside `dev/` |
+| lab override | `LAB_HOME` environment variable | same |
+| tokenizer packs | `hyper-lab\packs\<name>\tokenizer` | `hyper-lab/packs/<name>/tokenizer` |
+| build log | `hyper-lab\logs\build.log` | `hyper-lab/logs/build.log` |
+| backups | `hyper-lab\backup\` | `hyper-lab/backup/` |
+| run configs | `hyper-lab\run\*.json` | `hyper-lab/run/*.json` |
+
+`LAB_HOME` wins over the default data folder on both systems. The venv is never inside the
+repository.
+
+## Step 5: prepare the lab, and leave it working
+
+The lab is how the owner will use the engine. Your job is that it opens and works, with the owner
+typing no command.
+
+1. Run it once yourself: `hyper_lab.bat` on Windows, `./hyper_lab.sh` on Linux.
+2. On the Build page, press `Enter` to build.
+3. Confirm the facts line names the card, the lane and the toolkit, and that the engine row says
+   the engine is installed.
+4. Close it. The owner will double-click the same entry later.
+
+To use a `hyper.exe` you built elsewhere, press `Esc` first, move to Settings (pinned to the far
+right of the tab bar), and press `U`. `U` updates the engine from a source folder, a built engine
+file or a zip. `F` builds from a source folder. Both keys are on the Build tab and in Settings.
+The current engine is saved to `backup\` first.
 
 When the user has no interactive desktop, use the manual config in
 [docs/LAUNCHERS.md](docs/LAUNCHERS.md) instead.
-
 ## Step 6: find the models
 
 Ask the user for the folder that holds their GGUF files. Do not scan the whole disk.
@@ -221,31 +266,32 @@ The scan reads headers only. It does not load the weights.
 
 ## Step 7: make the tokenizer pack
 
-The server needs a tokenizer folder for each model:
+The server needs a tokenizer folder for each model. The lab builds it on the first start, so do
+this only when you run the server by hand:
 
-```bat
-python tools\strata_tokenizer.py --gguf "path\to\model.gguf" --out "packs\my-model"
+```
+python tools/strata_tokenizer.py --gguf "path/to/model.gguf" --out "hyper-lab/packs/my-model"
 ```
 
-The result is `packs\my-model\tokenizer`. The lab does this for you when it starts a model the
-first time.
+On Windows the separators are `\`, on Linux `/`; the tree and the result are the same. The result is
+`hyper-lab/packs/my-model/tokenizer`.
 
 ## Step 8: run and check
 
-Start the server:
+Start the server. Use the config the lab wrote under `hyper-lab/run/`:
 
-```bat
-python serve\server.py --engine strata --config "settings\my-model.json" --port 8080 --open
+```
+python serve/server.py --engine strata --config "hyper-lab/run/<name>.json" --port 8080
 ```
 
-Then check it:
+Then check it from either system:
 
-```powershell
-Invoke-RestMethod http://127.0.0.1:8080/health
-Invoke-RestMethod http://127.0.0.1:8080/v1/models
+```
+curl -s http://127.0.0.1:8080/health
+curl -s http://127.0.0.1:8080/v1/models
 ```
 
-Send one short chat request. The answer must arrive, and the server window must show the engine's
+Send one short chat request. The answer must arrive, and the server must show the engine's
 `prompt ... read in ... generated in ...` line.
 
 Stop the server with Ctrl+C, or close its window. One server at a time on port 8080.
@@ -254,12 +300,17 @@ Stop the server with Ctrl+C, or close its window. One server at a time on port 8
 
 State these facts:
 
+- What you installed, and the version of each: toolkit, C++ tools, CMake, Python.
 - The card, its compute capability and the chosen architecture.
 - The engine path and its build time.
+- The lab entry the owner should open, and that it opens on their PC.
 - The model file and its architecture, or that no runnable file was found.
 - The context and KV format used.
 - The engine's own read and decode numbers, or PENDING when no run was made.
 - Any step that failed, with the exact error line.
+
+The owner must be able to open the lab and press build and start without a shell. If that is not
+true, the setup is not finished.
 
 Do not promise a speed. Do not quote a number you did not see in the log.
 
@@ -289,5 +340,16 @@ Do not promise a speed. Do not quote a number you did not see in the log.
 - Server tests: `python -m pytest serve -q`.
 - Lab checks: `powershell -File launcher\legacy\hyper_lab.ps1 -SelfTest` and `-FrameTest`.
 - Keep the source files pure ASCII with CRLF line endings.
+- Every change ships a test that fails without it, added to the battery: `ctest` for C++,
+  `python -m pytest serve` for the server, the lab suite for the lab. No test, no commit.
+- The battery has a fast lane and a full lane. Fast lane: no app mounts, no card, budget 180 s.
+  Full lane: everything, parallel, budget 480 s. A test that needs a card, a signal or a real
+  timeout is marked and never runs in the fast lane. No test sleeps for real time.
+- Test cost is part of the test. Baseline 2026-12-02: the lab suite is 744 tests, 380 s under
+  `-n 8`. A test that mounts one widget mounts that page, not the whole shell. It fakes the host,
+  the sensor and the service. It waits on a condition, not a fixed pause, and never asserts
+  wall-clock time. A test that drives the whole shell or a real subprocess is marked `slow`.
+  A change that adds more than 2 s to the full lane names the cost in its commit body, or is
+  marked, split or fixed in the same change.
 - Keep one change per commit. Do not stage files you did not change.
 - A speed claim needs a same-binary A/B on the same prompt and config.

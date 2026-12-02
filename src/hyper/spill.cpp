@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cwchar>
 #include <deque>
@@ -76,6 +77,14 @@ intptr_t make_file() {
     static std::atomic<unsigned> count{0};
     wchar_t dir[MAX_PATH + 1], path[MAX_PATH + 64];
     if (!GetTempPathW(MAX_PATH, dir)) return -1;
+    // A RAM disk doubles the RAM the spill exists to relieve; Linux refuses tmpfs/ramfs and tries the next directory.
+    // Windows has only the one temp directory, so warn once and keep working rather than refuse a working setup.
+    if (GetDriveTypeW(dir) == DRIVE_RAMDISK) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true))
+            std::fprintf(stderr, "strata: the spill directory %ls is a RAM disk; spilled experts take RAM twice "
+                                 "(point TEMP at a disk folder)\n", dir);
+    }
     for (int tries = 0; tries < 16; ++tries) {
         swprintf(path, MAX_PATH + 64, L"%lshyper-%lu-%u.tmp", dir, GetCurrentProcessId(), count++);
         const HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,

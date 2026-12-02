@@ -48,6 +48,9 @@ def main() -> int:
     parser.add_argument("instances", type=int)
     parser.add_argument("--exclude-pid", type=int, action="append", default=[])
     options = parser.parse_args()
+    if not hasattr(os, "sched_getaffinity"):            # Windows has no CPU sets: this helper is Linux only
+        print("CPU affinity: Linux only", file=sys.stderr)
+        return 1
     try:
         reserved: set[int] = set()
         for pid in options.exclude_pid:
@@ -56,7 +59,7 @@ def main() -> int:
             except ProcessLookupError:
                 continue
         groups = partition_cpu_sets(options.instances, os.sched_getaffinity(0), reserved)
-    except (OSError, ValueError) as error:
+    except (AttributeError, OSError, ValueError) as error:
         print(f"CPU affinity: {error}", file=sys.stderr)
         return 1
     for group in groups:

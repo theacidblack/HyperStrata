@@ -1,0 +1,422 @@
+"""The Architecture page: file arch, family, engine arch list, lane and refusal."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from textual.app import App, ComposeResult
+
+NEWLAB_DIR = Path(__file__).resolve().parents[1]
+if str(NEWLAB_DIR) not in sys.path:
+    sys.path.insert(0, str(NEWLAB_DIR))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from gguf_stub import write_gguf  # noqa: E402
+from hyperlab import catalog  # noqa: E402
+from hyperlab.pages.architecture.page import ArchitecturePage  # noqa: E402
+from hyperlab.tokens import palette  # noqa: E402
+from hyperlab.tokens.theme import build_themes  # noqa: E402
+
+
+def make_lab(tmp: Path) -> catalog.LabPaths:
+    dev = tmp / "dev"
+    home = tmp / "lab"
+    for path in (dev / "build", home / "logs", home / "run", home / "packs"):
+        path.mkdir(parents=True, exist_ok=True)
+    engine = dev / "build" / "hyper.exe"
+    engine.write_bytes(b"engine")
+    (dev / "docs").mkdir(parents=True, exist_ok=True)
+    (dev / "docs" / "GPU_LANES.md").write_text(
+        "| 86 | 8.6 | RTX 30 | CUDA 12.4, 13.x |\n"
+        "| 89 | 8.9 | RTX 40, L4 | CUDA 12.4, 13.x |\n",
+        encoding="utf-8",
+    )
+    (home / "build.json").write_text(json.dumps({"lane": "86"}), encoding="utf-8")
+    (home / "engines.json").write_text(
+        json.dumps(
+            {
+                "keep": 5,
+                "engines": [
+                    {
+                        "id": "this-pc",
+                        "file": str(engine),
+                        "version": "0.2.0",
+                        "arch": ["86", "89"],
+                        "active": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return catalog.LabPaths(
+        dev_root=dev,
+        lab_home=home,
+        models_file=tmp / "repo-models.json",
+        runtime_models_file=home / "models.json",
+        build_file=home / "build.json",
+        settings_file=home / "settings.json",
+        engine_file=engine,
+        engines_file=home / "engines.json",
+        gpu_lanes_file=dev / "docs" / "GPU_LANES.md",
+        logs_dir=home / "logs",
+        run_dir=home / "run",
+        packs_dir=home / "packs",
+        presets_file=tmp / "presets.json",
+        user_presets_file=home / "presets.json",
+        backup_dir=home / "backup",
+    )
+
+
+def seed(lab: catalog.LabPaths, tmp: Path, arch: str = "qwen35moe", name: str = "Qwen3.6") -> Path:
+    gguf = write_gguf(tmp / "models" / f"{name}.gguf", arch, name=name, context=131072, vocab=64)
+    row = {
+        "id": "arch-test",
+        "name": name,
+        "title": name,
+        "family": "qwen36" if arch != "inkling2_loop" else "inkling2",
+        "arch": arch,
+        "gguf": str(gguf),
+        "ctx": 131072,
+        "kv": "q4_0",
+    }
+    lab.runtime_models_file.parent.mkdir(parents=True, exist_ok=True)
+    lab.runtime_models_file.write_text(json.dumps({"models": [row]}), encoding="utf-8")
+    return gguf
+
+
+def test_the_file_arch_family_and_old_field_order(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path)
+    page = ArchitecturePage(lab)
+    page.reload()
+    facts = page.facts()
+    assert facts["file arch"] == "qwen35moe"
+    assert facts["family"] == "Qwen3.6"
+    assert facts["layers"] == "24"
+    assert facts["native ctx"] == "131,072"
+    assert "KV cache" in facts and "extra flags" in facts
+    # The old page's fact order, and no invented field.
+    labels = [row.label for row in page.architecture().rows]
+    assert labels[:4] == ["family", "file arch", "layers", "width"]
+    for invented in ("model", "engine arch", "gpu lane", "refused arch", "quant"):
+        assert invented not in labels
+    architecture = page.architecture()
+    assert [row.label for row in architecture.file_rows] == [
+        "size",
+        "modified",
+        "quant",
+        "pictures",
+    ]
+    assert [row.label for row in architecture.launcher_rows][:3] == [
+        "context",
+        "family",
+        "preset",
+    ]
+
+
+def test_a_flint_file_has_no_refusal_note(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path, arch="flint", name="Flint")
+    page = ArchitecturePage(lab)
+    page.reload()
+    facts = page.facts()
+    assert facts["file arch"] == "flint"
+    assert facts["family"] == "Flint"
+    architecture = page.architecture()
+    assert architecture.refused_note == ""
+    assert architecture.refused_action == ""
+    text = page.panel.build_text(120).plain
+    assert "Inkling" not in text
+    assert "not supported" not in text
+    # The legend names every status word; a refusal card is still absent.
+    assert architecture.refused_action == ""
+
+
+def test_a_refused_arch_keeps_its_note(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path, arch="inkling2_loop", name="Inkling loop")
+    page = ArchitecturePage(lab)
+    page.reload()
+    facts = page.facts()
+    assert facts["file arch"] == "inkling2_loop"
+    assert facts["family"] == "not supported"
+    assert "24-layer" in page.architecture().refused_note
+
+
+def test_the_legacy_sections_are_in_order(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path)
+    page = ArchitecturePage(lab)
+    page.reload()
+    lines = [line.strip() for line in page.panel.build_text(120).plain.splitlines()]
+    positions = [lines.index(name) for name in ("FROM THE FILE", "SHAPE", "FILE", "LAUNCHER")]
+    assert positions == sorted(positions)
+
+
+def test_the_top_says_what_this_pc_and_this_build_can_run(tmp_path: Path) -> None:
+    """The plain lines come before any table: PC, build, lane verdict, legend."""
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path)
+    page = ArchitecturePage(lab)
+    page.reload()
+    architecture = page.architecture()
+    labels = [row.label for row in architecture.context_rows]
+    assert labels == ["this pc", "this build", "this lane"]
+    values = {row.label: row.value for row in architecture.context_rows}
+    assert "Windows" in values["this pc"] or "Linux" in values["this pc"]
+    assert "0.2.0" in values["this build"]
+    # Lane 86 is the proven lane; the line says so and carries the reason.
+    assert "PROVEN" in values["this lane"]
+    assert "sm_86" in values["this lane"]
+    assert architecture.legend.count("PROVEN") == 1
+    for word in ("COMPILE-VERIFIED", "PENDING", "REFUSED"):
+        assert word in architecture.legend
+
+    text = page.panel.build_text(120).plain
+    lines = [line.strip() for line in text.splitlines()]
+    head = lines.index("FROM THE FILE")
+    for label in ("this pc", "this build", "this lane"):
+        position = next(i for i, line in enumerate(lines) if line.startswith(label))
+        assert position < head, label
+    assert any("PROVEN = a run was recorded here" in line for line in lines[:head])
+
+
+def test_a_pending_build_lane_is_named_not_hidden(tmp_path: Path) -> None:
+    """A lane with no run record says PENDING and does not claim PROVEN."""
+    lab = make_lab(tmp_path)
+    (lab.lab_home / "build.json").write_text(json.dumps({"lane": "89"}), encoding="utf-8")
+    (lab.engines_file).write_text(
+        json.dumps({"keep": 5, "engines": [{"id": "e", "file": str(lab.engine_file)}]}),
+        encoding="utf-8",
+    )
+    seed(lab, tmp_path)
+    page = ArchitecturePage(lab)
+    page.reload()
+    lane = {row.label: row.value for row in page.architecture().context_rows}["this lane"]
+    digits = "89"
+    assert digits in lane
+    assert "PROVEN" not in lane
+    assert "COMPILE-VERIFIED" in lane or "PENDING" in lane
+
+
+def test_a_refused_file_says_why_and_what_to_do(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path, arch="inkling2_loop", name="Inkling loop")
+    page = ArchitecturePage(lab)
+    page.reload()
+    architecture = page.architecture()
+    assert architecture.refused_note
+    assert architecture.refused_action
+    text = page.panel.build_text(120).plain
+    assert architecture.refused_action in text
+
+
+def test_no_model_is_a_sentence_not_an_empty_panel(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    page = ArchitecturePage(lab)
+    page.reload()
+    architecture = page.architecture()
+    assert architecture.rows == ()
+    assert "No model yet" in architecture.empty_reason
+
+
+def test_selection_moves_and_stays_in_range(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    first = write_gguf(tmp_path / "models" / "A.gguf", "qwen35moe", name="A")
+    second = write_gguf(tmp_path / "models" / "B.gguf", "flint", name="B")
+    rows = [
+        {"id": "a", "name": "A", "title": "A", "family": "qwen36", "arch": "qwen35moe", "gguf": str(first)},
+        {"id": "b", "name": "B", "title": "B", "family": "flint", "arch": "flint", "gguf": str(second)},
+    ]
+    lab.runtime_models_file.write_text(json.dumps({"models": rows}), encoding="utf-8")
+    page = ArchitecturePage(lab)
+    page.reload()
+    assert page.facts()["family"] == "Qwen3.6"
+    assert page.step_model(1) is True
+    assert page.facts()["family"] == "Flint"
+    assert page.step_model(1) is False
+    assert page.step_model(-1) is True
+    assert page.facts()["family"] == "Qwen3.6"
+
+
+def test_a_flint_page_renders_without_a_refused_row(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path, arch="flint", name="Flint")
+
+    async def check() -> None:
+        page = ArchitecturePage(lab, id="page-arch", classes="page")
+        async with Host(page).run_test(size=(120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            screen = "\n".join(render_lines(pilot.app))
+            assert "Inkling" not in screen
+            assert "not supported" not in screen
+            assert "flint" in screen
+
+    asyncio.run(check())
+
+
+class Host(App):
+    CSS = """
+    .page { width: 1fr; height: 1fr; }
+    .page-head { height: 1; }
+    """
+    BINDINGS: list = []
+
+    def __init__(self, widget) -> None:
+        super().__init__()
+        self.widget = widget
+        for theme in build_themes():
+            self.register_theme(theme)
+        self.theme = palette.DEFAULT_THEME
+
+    def compose(self) -> ComposeResult:
+        yield self.widget
+
+
+def render_lines(app) -> list[str]:  # noqa: ANN001
+    return [strip.text.rstrip() for strip in app.screen._compositor.render_strips()]
+
+
+def _inside_scroll(widget) -> bool:  # noqa: ANN001 - a Textual widget
+    parent = widget.parent
+    while parent is not None:
+        styles = getattr(parent, "styles", None)
+        if styles is not None and str(styles.overflow_y) in ("auto", "scroll"):
+            return True
+        parent = parent.parent
+    return False
+
+
+def test_architecture_report_scrolls_at_both_sizes(tmp_path: Path) -> None:
+    """The report is taller than the page; the keys and End reach LAUNCHER."""
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path, arch="flint", name="Flint")
+
+    async def check(size: tuple[int, int]) -> None:
+        page = ArchitecturePage(lab, id="page-arch", classes="page")
+        async with Host(page).run_test(size=size) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            text = "\n".join(render_lines(pilot.app))
+            if page.scroll_rows() <= 0:
+                # The report fits at this size; the block must already be on screen.
+                assert "LAUNCHER" in text, (size, text)
+                return
+            body = page.query_one("#arch-scroll")
+            assert page.cursor_end() is True
+            await pilot.pause()
+            assert body.scroll_y == body.max_scroll_y, size
+            text = "\n".join(render_lines(pilot.app))
+            assert "LAUNCHER" in text, (size, text)
+            assert page.cursor_home() is True
+            await pilot.pause()
+            assert body.scroll_y == 0, size
+
+    asyncio.run(check((120, 36)))
+    asyncio.run(check((80, 24)))
+
+
+def test_h_l_keeps_the_report_and_the_selected_row_in_view(tmp_path: Path) -> None:
+    """h/l changes the model, not the scroll; End uses the report's real end.
+
+    Six models at 80x24: the selection is a ``>`` line inside the report, so
+    the page may only move it into view, never recentre the text.  A switch
+    that makes the report longer must not leave End short of the last line.
+    """
+    lab = make_lab(tmp_path)
+    rows = []
+    for index in range(5):
+        gguf = write_gguf(
+            tmp_path / "models" / f"M{index}.gguf", "flint", name=f"M{index}"
+        )
+        rows.append(
+            {
+                "id": f"m{index}",
+                "name": f"M{index}",
+                "title": f"M{index}",
+                "family": "flint",
+                "arch": "flint",
+                "gguf": str(gguf),
+            }
+        )
+    refused = write_gguf(
+        tmp_path / "models" / "Inkling loop.gguf", "inkling2_loop", name="Inkling loop"
+    )
+    rows.append(
+        {
+            "id": "refused",
+            "name": "Inkling loop",
+            "title": "Inkling loop",
+            "family": "inkling2",
+            "arch": "inkling2_loop",
+            "gguf": str(refused),
+        }
+    )
+    lab.runtime_models_file.write_text(json.dumps({"models": rows}), encoding="utf-8")
+
+    async def check() -> None:
+        page = ArchitecturePage(lab, id="page-arch", classes="page")
+        async with Host(page).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            hint = page.selection_hint()
+            assert "M0" in hint and "h/l" in hint, hint
+            body = page.query_one("#arch-scroll")
+            assert page.move_cursor(3) is True
+            await pilot.pause()
+            assert body.scroll_y == 3
+            assert page.step_model(1) is True
+            await pilot.pause()
+            assert body.scroll_y == 3, "the report jumped when the model changed"
+            row = page.selection_row()
+            assert body.scroll_y <= row < body.scroll_y + body.size.height
+            # Step to the refused file, which makes the report longer, then
+            # ask for the end before the new layout has settled.
+            while page.selected < len(page.models) - 1:
+                assert page.step_model(1) is True
+            assert page.cursor_end() is True
+            await pilot.pause()
+            assert body.scroll_y == body.max_scroll_y
+            assert page.step_model(-1) is True
+            await pilot.pause()
+            row = page.selection_row()
+            assert body.scroll_y <= row < body.scroll_y + body.size.height
+
+    asyncio.run(check())
+
+
+def test_architecture_page_renders_at_both_sizes(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path)
+
+    async def check(size: tuple[int, int]) -> None:
+        page = ArchitecturePage(lab, id="page-arch", classes="page")
+        async with Host(page).run_test(size=size) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            for widget in pilot.app.screen.walk_children():
+                if not widget.display:
+                    continue
+                region = widget.region
+                if region.width == 0 and region.height == 0:
+                    continue
+                assert region.right <= size[0], widget
+                if not _inside_scroll(widget):
+                    assert region.bottom <= size[1], widget
+            for line in render_lines(pilot.app):
+                assert len(line) <= size[0], line
+            text = "\n".join(render_lines(pilot.app))
+            assert "qwen35moe" in text and "FROM THE FILE" in text
+
+    asyncio.run(check((120, 36)))
+    asyncio.run(check((80, 24)))

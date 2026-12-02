@@ -1,0 +1,584 @@
+"""One key map for the lab: app keys, per-screen keys, hints and help.
+
+This module is the single source.  A page takes its bindings from
+:func:`page_bindings`; the hint bar and the help screen read the same rows, so
+one edit here changes one place only (legacy ``lab/keys.ps1``).
+
+The law, inherited from the PowerShell lab:
+
+* ``w``/``s``, the up/down arrows, PgUp/PgDn and Home/End move inside the
+  current screen.  A screen without a cursor accepts the key and does nothing.
+* ``tab``/``shift+tab`` cycle the tabs; ``a``/``d`` and the left/right arrows
+  move the tab bar as well.  Digits select a tab, so no page may claim one.
+* ``esc`` backs out of a modal first, then leaves a screen.
+* ``q``, ``ctrl+c``, ``x``, ``b`` and ``del`` belong to the shell.
+* A page never binds an app key.  The two soft shadows that remain (``r``
+  reload and ``t`` theme) are listed in :data:`SOFT_SHADOWS` and are scoped to
+  the page while its focus is inside it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from textual.binding import Binding
+
+
+@dataclass(frozen=True)
+class KeyRow:
+    """One page action, as a binding, a hint pair and a help row."""
+
+    key: str
+    label: str
+    what: str
+    action: str
+    kind: str = "secondary"  # primary | secondary | destructive | hidden
+    hint: bool = True
+
+
+# App keys.  A page binding must never equal one of these.
+APP_DIGITS = tuple(str(number) for number in range(1, 10))
+RESERVED_APP_KEYS = frozenset(
+    {
+        *APP_DIGITS,
+        "0",
+        "q",
+        "question_mark",
+        "ctrl+c",
+        "tab",
+        "shift+tab",
+        "a",
+        "d",
+        "left",
+        "right",
+        "w",
+        "s",
+        "up",
+        "down",
+        "pageup",
+        "pagedown",
+        "home",
+        "end",
+        "escape",
+        "backspace",
+        "delete",
+        "x",
+        "b",
+    }
+)
+
+# Documented exceptions: an app key that a page also uses, and why.
+SOFT_SHADOWS = {
+    "engine": {
+        "w": "cursor up while the page is engaged (shell cursor key)",
+        "s": "cursor down while the page is engaged (shell cursor key)",
+        "a": "sideways while the page is engaged (shell tab key)",
+        "d": "sideways while the page is engaged (shell tab key)",
+        "backspace": "leave a sub-level (shell back key)",
+    },
+    "models": {"t": "presets screen (the theme lives in Settings, not on T)",
+               "d": "delete the selected model (app d is the next tab)"},
+    "launchers": {
+        "x": "stop the selected launcher (app x stops the model)",
+        "b": "open the task view (app b returns to the task)",
+        "up": "move the launcher cursor up (shell cursor key)",
+        "down": "move the launcher cursor down (shell cursor key)",
+        "home": "first launcher (shell home key)",
+        "end": "last launcher (shell end key)",
+        "pageup": "page the launcher list up (shell page key)",
+        "pagedown": "page the launcher list down (shell page key)",
+    },
+    "settings": {
+        "t": "refresh tick (the theme is picked on its own row)",
+    },
+    "setup": {
+        "a": "add a folder (app a is the previous tab)",
+        "b": "browse a folder (app b is back to the task)",
+        "s": "save the scan (app s is cursor down)",
+        "x": "remove a folder (app x stops the model)",
+    },
+    "task": {
+        "x": "cancel the task (app x stops the model)",
+        "escape": "leave the task (app esc goes back one page)",
+    },
+}
+
+# The neutral level: the tab row owns the keys, the page takes none.
+NAV_HINTS: tuple[tuple[str, str], ...] = (
+    ("a/d", "tab"),
+    ("s", "enter"),
+    ("enter", "open"),
+    ("?", "keys"),
+)
+
+GLOBAL_ROWS: tuple[tuple[str, str], ...] = (
+    ("w / s, up / down", "move inside this screen"),
+    ("a / d, left / right", "previous and next tab"),
+    ("pgup / pgdn", "move or scroll by one page"),
+    ("home / end", "first and last item, top and bottom"),
+    ("tab / shift+tab", "next and previous tab; it loops"),
+    ("1-9", "open a tab by number, in bar order"),
+    ("enter", "open, apply, run or save the selected thing"),
+    ("space", "tick or toggle the selected thing"),
+    ("esc / backspace", "back one level; closes a question or a screen"),
+    ("del", "remove the selected row; always asks first"),
+    ("x", "stop the running model; asks first"),
+    ("b", "back to the page that started the task"),
+    ("q", "quit; offers stop-and-quit when a model runs"),
+    ("ctrl+c", "copy the selected text; with nothing selected it stops or quits"),
+    ("?", "this list"),
+)
+
+# Required pages, in the legacy bar order.  Settings is pinned last by the app.
+CORE_SCREENS: tuple[str, ...] = (
+    "engine",
+    "models",
+    "launchers",
+    "server",
+    "architecture",
+    "logs",
+)
+OPTIONAL_SCREENS: tuple[str, ...] = ()
+# Screens the shell pushes over a page: Setup, the one task screen and the two
+# load views.  Their hints and help rows come from this same map.
+PUSHED_SCREENS: tuple[str, ...] = ("setup", "task", "load", "unload")
+
+SCREEN_TITLES = {
+    "engine": "Build",
+    "models": "Models",
+    "launchers": "Launchers",
+    "server": "Server",
+    "architecture": "Architecture",
+    "logs": "Logs",
+    "settings": "Settings",
+    "editor": "Model editor",
+    "setup": "Setup",
+    "build": "Build setup",
+    "task": "Task",
+    "load": "Loading",
+    "unload": "Unloading",
+    "onboarding": "First start",
+}
+
+# --- per-screen keys -------------------------------------------------------
+SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
+    # The Build page is cursor-driven (owner order 2026-12-01): the footer
+    # shows only the movement keys, Enter, Backspace, Build and Start.  Every
+    # letter key below is an accelerator, listed in the ? help, never the only
+    # path to a value.
+    "engine": (
+        KeyRow("w", "w", "move", "row_up", kind="hidden", hint=False),
+        KeyRow("s", "s", "move", "row_down", kind="hidden", hint=False),
+        KeyRow("a", "a/d", "sideways", "side_left", kind="hidden"),
+        KeyRow("d", "d", "sideways", "side_right", kind="hidden", hint=False),
+        KeyRow("enter", "enter", "change", "change_row", "primary"),
+        KeyRow("space", "space", "toggle", "toggle_row", kind="hidden", hint=False),
+        KeyRow("backspace", "backspace", "back", "back_level", kind="hidden"),
+        KeyRow("B", "B", "build", "build", "primary"),
+        KeyRow("S", "S", "start", "start", "primary"),
+        KeyRow("o", "o", "tuned", "tuned", kind="hidden", hint=False),
+        KeyRow("t", "t", "target", "target", kind="hidden", hint=False),
+        KeyRow("p", "p", "pick gpu", "pick_lanes", kind="hidden", hint=False),
+        KeyRow("i", "i", "pick cpu", "pick_cpu", kind="hidden", hint=False),
+        KeyRow("c", "c", "cuda", "cuda_arch", kind="hidden", hint=False),
+        KeyRow("C", "C", "cuda arch", "cuda_arch", kind="hidden", hint=False),
+        KeyRow("k", "k", "toolkit", "toolkit", kind="hidden", hint=False),
+        KeyRow("K", "K", "toolkit", "toolkit", kind="hidden", hint=False),
+        KeyRow("g", "g", "gen", "generator", kind="hidden", hint=False),
+        KeyRow("j", "j", "jobs", "jobs", kind="hidden", hint=False),
+        KeyRow("e", "e", "extra", "extra", kind="hidden", hint=False),
+        KeyRow("f", "f", "folder", "folder", kind="hidden", hint=False),
+        KeyRow("F", "F", "source", "source_build", kind="hidden", hint=False),
+        KeyRow("v", "v", "pictures", "pictures", kind="hidden", hint=False),
+        KeyRow("u", "u", "update", "update", kind="hidden", hint=False),
+        KeyRow("l", "l", "versions", "versions", kind="hidden", hint=False),
+        KeyRow("m", "m", "migrate", "migrate", kind="hidden", hint=False),
+        KeyRow("r", "r", "restart", "restart", kind="hidden", hint=False),
+    ),
+    # The setup screen the Setup chip opens: the same build choices, with the
+    # exact commands and the live log.  B is the old lab's build key there too.
+    "build": (
+        KeyRow("B", "B", "build", "build", "primary"),
+        KeyRow("b", "b", "build", "build", kind="hidden"),
+        KeyRow("o", "o", "tuned", "tuned"),
+        KeyRow("n", "n", "new", "fresh"),
+        KeyRow("x", "x", "clean (asks)", "clean", "destructive"),
+        KeyRow("v", "v", "pictures", "vision"),
+    ),
+    "models": (
+        KeyRow("enter", "enter", "edit", "edit", "primary"),
+        KeyRow("d", "d", "delete", "remove", "destructive"),
+        KeyRow("e", "e", "edit", "edit"),
+        KeyRow("o", "o", "folder", "scan"),
+        KeyRow("n", "n", "new", "new"),
+        KeyRow("y", "y", "copy", "copy"),
+        KeyRow("p", "p", "file", "pick_file"),
+        KeyRow("t", "t", "preset", "presets"),
+        KeyRow("k", "k", "next ctx", "next_context"),
+        KeyRow("c", "c", "context", "context"),
+        KeyRow("g", "g", "all models", "auto_all"),
+        KeyRow("l", "l", "one model", "auto_one"),
+        KeyRow("v", "v", "pictures", "pictures"),
+    ),
+    # The model editor is a second view of the Models tab, not a tab of its
+    # own.  Its keys live here so the shell can name and hint it truthfully.
+    "editor": (
+        KeyRow("enter", "enter", "edit", "edit", "primary"),
+        KeyRow("ctrl+s", "ctrl+s", "save", "save", "primary"),
+        KeyRow("escape", "esc", "save and back", "save_back"),
+        KeyRow("backspace", "backspace", "back and save", "save_back", kind="hidden"),
+        KeyRow("w", "w/s", "move", "cursor_up_local", kind="hidden", hint=False),
+        KeyRow("s", "w/s", "move", "cursor_down_local", kind="hidden", hint=False),
+        KeyRow("up", "up", "up", "cursor_up_local", kind="hidden", hint=False),
+        KeyRow("down", "down", "down", "cursor_down_local", kind="hidden", hint=False),
+        KeyRow("f", "f", "flag pane", "toggle_focus"),
+        KeyRow("x", "x", "clear flag", "clear_flag"),
+        KeyRow("l", "l", "step up", "step(1)"),
+        KeyRow("h", "h", "step down", "step(-1)", kind="hidden"),
+        KeyRow("minus", "-", "step down", "step(-1)", kind="hidden"),
+        KeyRow("plus", "+", "step up", "step(1)", kind="hidden"),
+        KeyRow("v", "v", "pictures", "pictures"),
+        KeyRow("g", "g", "standard", "standard"),
+        KeyRow("t", "t", "presets", "presets"),
+        KeyRow("c", "c", "copy", "copy"),
+        KeyRow("r", "r", "run", "save_run"),
+        KeyRow("delete", "del", "remove", "remove", kind="destructive"),
+    ),
+    "launchers": (
+        KeyRow("enter", "enter", "run", "run", "primary"),
+        KeyRow("x", "x", "stop", "stop"),
+        KeyRow("b", "b", "task view", "task_view"),
+        KeyRow("o", "o", "refresh", "refresh"),
+        KeyRow("e", "e", "edit", "edit"),
+        KeyRow("c", "c", "context", "context"),
+        KeyRow("y", "y", "copy", "copy"),
+        KeyRow("R", "R", "rename", "rename"),
+        KeyRow("n", "n", "new", "new"),
+        KeyRow("ctrl+r", "ctrl+r", "restore", "restore"),
+        KeyRow("delete", "del", "remove", "remove", kind="destructive"),
+    ),
+    "server": (
+        KeyRow("S", "S", "start", "start", "primary"),
+        KeyRow("o", "o", "open", "open_endpoint"),
+        KeyRow("h", "h", "health", "check_health"),
+        KeyRow("r", "r", "refresh", "refresh"),
+        KeyRow("R", "R", "restart", "restart"),
+        KeyRow("enter", "enter", "run log", "open_run_log"),
+        KeyRow("f", "f", "follow", "follow_feed"),
+        KeyRow("l", "l", "logs", "open_logs"),
+    ),
+    "architecture": (
+        # The shell's cursor keys scroll the report; h/l move the model list.
+        KeyRow("w", "w/s", "scroll report", "cursor_up", kind="hidden"),
+        KeyRow("h", "h", "previous model", "previous_model"),
+        KeyRow("l", "l", "next model", "next_model"),
+    ),
+    "setup": (
+        KeyRow("enter", "enter", "scan", "scan_selected", "primary"),
+        KeyRow("a", "a", "add folder", "add_folder"),
+        KeyRow("i", "i", "add folder", "add_folder"),
+        KeyRow("t", "t", "type path", "type_folder"),
+        KeyRow("m", "m", "type path", "type_folder"),
+        KeyRow("b", "b", "browse", "browse"),
+        KeyRow("s", "s", "save", "save"),
+        KeyRow("x", "x", "remove folder", "remove_folder", "destructive"),
+        KeyRow("r", "r", "rescan", "rescan"),
+    ),
+    "task": (
+        KeyRow("x", "x", "cancel (asks)", "cancel", "destructive"),
+        KeyRow("R", "R", "restart stage", "restart"),
+        KeyRow("escape", "esc", "leave (keeps running)", "leave_ask"),
+        KeyRow("backspace", "backspace", "leave (keeps running)", "leave_ask"),
+    ),
+    "load": (),
+    "unload": (),
+    "logs": (
+        KeyRow("enter", "enter", "open", "open", "primary"),
+        KeyRow("f", "f", "follow", "follow"),
+        KeyRow("v", "v", "level", "level"),
+        KeyRow("slash", "/", "search", "search"),
+        KeyRow("n", "n", "next", "next_match"),
+        KeyRow("p", "p", "previous", "previous_match"),
+        KeyRow("h", "h", "prev file", "previous_file"),
+        KeyRow("l", "l", "next file", "next_file"),
+        KeyRow("r", "r", "reload", "reload_log"),
+        KeyRow("y", "y", "copy", "copy"),
+        KeyRow("e", "e", "export", "export"),
+        KeyRow("c", "c", "clear (asks)", "clear", "destructive"),
+    ),
+    "settings": (
+        KeyRow("enter", "enter", "change", "enter", "primary"),
+        KeyRow("e", "e", "edit paths", "edit_paths"),
+        KeyRow("ctrl+s", "ctrl+s", "save", "save"),
+        KeyRow("space", "space", "toggle", "toggle_run_logs"),
+        KeyRow("plus", "+", "tick up", "tick_up"),
+        KeyRow("minus", "-", "tick down", "tick_down"),
+        KeyRow("u", "u", "update", "update_engine"),
+        KeyRow("v", "v", "versions", "versions"),
+        KeyRow("i", "i", "probe", "probe_engine"),
+        KeyRow("t", "t", "tick", "tick"),
+        KeyRow("l", "l", "logs", "run_logs"),
+        KeyRow("y", "y", "theme", "theme"),
+        KeyRow("p", "p", "command", "hyperlab"),
+        KeyRow("r", "r", "reset", "reset_lab", "destructive"),
+        KeyRow("m", "m", "mode", "cpu_mode"),
+        KeyRow("c", "c", "cores", "cpu_picker"),
+        KeyRow("f", "f", "build", "source_build"),
+        KeyRow("B", "B", "restore", "restore_engine"),
+        KeyRow("z", "z", "defaults", "restore_defaults"),
+    ),
+}
+
+
+def screen_keys(screen: str) -> tuple[KeyRow, ...]:
+    return SCREEN_KEYS.get(screen, ())
+
+
+def page_bindings(screen: str) -> list[Binding]:
+    """The bindings one page declares.  Never an app key."""
+    return [
+        Binding(
+            row.key,
+            row.action,
+            row.what,
+            show=row.kind != "hidden",
+        )
+        for row in screen_keys(screen)
+        if row.action
+    ]
+
+
+def screen_hints(screen: str) -> list[tuple[str, str]]:
+    return [(row.label, row.what) for row in screen_keys(screen) if row.hint]
+
+
+# The footer is one legend on every page (owner order 2026-12-01): only the
+# movement and global keys.  Every letter accelerator lives in the ? help.
+FOOTER_PAIRS: tuple[tuple[str, str], ...] = (
+    ("w/s", "move"),
+    ("a/d", "sideways"),
+    ("enter", "open"),
+    ("backspace", "back"),
+    ("?", "keys"),
+)
+
+
+def fit_pairs(
+    pairs: list[tuple[str, str]] | tuple[tuple[str, str], ...], width: int = 0
+) -> list[tuple[str, str]]:
+    """Keep whole pairs from the start while they fit the width."""
+    from rich.cells import cell_len
+
+    items = list(pairs)
+    if width <= 0:
+        return items
+
+    def line(chosen: list[tuple[str, str]]) -> str:
+        return "   ".join(f"{key} {what}" for key, what in chosen)
+
+    kept: list[tuple[str, str]] = []
+    for pair in items:
+        trial = kept + [pair]
+        if cell_len(line(trial)) <= width:
+            kept = trial
+        else:
+            break
+    return kept or items[:1]
+
+
+TAB_SCREEN = "tab-row"
+
+TAB_PAIRS: tuple[tuple[str, str], ...] = (
+    ("a/d", "tabs"),
+    ("enter", "open"),
+    ("1-9", "tab"),
+    ("?", "keys"),
+)
+
+
+def tab_pairs() -> list[tuple[str, str]]:
+    """The tab row's own keys, used while the shell is at the nav level."""
+    return list(TAB_PAIRS)
+
+
+def hint_pairs(screen: str, width: int = 0) -> list[tuple[str, str]]:
+    """The page's own control keys, with ``? keys`` last.
+
+    The footer belongs to the page (owner order 2026-12-02): each page names
+    its verbs, so Enter on Launchers is run and Enter on the editor is edit.
+    Every page also names movement and the way back, because those keys work
+    everywhere.  The shell wraps the list into as many rows as the width
+    needs, so no key is ever dropped because a window is small.
+    """
+    if screen == TAB_SCREEN:
+        return tab_pairs()
+    pairs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(key: str, what: str) -> None:
+        if key in seen:
+            return
+        seen.add(key)
+        pairs.append((key, what))
+
+    add("w/s", "move")
+    for key, what in screen_hints(screen):
+        # One quiet twin: Backspace is folded into the page's Esc row.
+        if key == "backspace":
+            continue
+        add(key, what)
+    if not any(row.key == "space" for row in screen_keys(screen)):
+        add("space", "actions")
+    add("esc", "back")
+    add("?", "keys")
+    return pairs
+
+
+def wrap_pairs(
+    pairs: list[tuple[str, str]] | tuple[tuple[str, str], ...],
+    width: int = 0,
+    max_rows: int = 3,
+) -> list[list[tuple[str, str]]]:
+    """Pack whole pairs into rows that fit ``width``; never split a pair."""
+    from rich.cells import cell_len
+
+    items = list(pairs)
+    if not items:
+        return []
+    if width <= 0:
+        return [items]
+    rows: list[list[tuple[str, str]]] = [[]]
+    used = 0
+    for pair in items:
+        cost = cell_len(pair[0]) + 1 + cell_len(pair[1])
+        extra = 3 if rows[-1] else 0
+        if rows[-1] and used + extra + cost > width:
+            # Wrap, never drop: a narrow window gets more rows, not fewer keys.
+            rows.append([pair])
+            used = cost
+            continue
+        rows[-1].append(pair)
+        used += extra + cost
+    return rows
+
+
+def hint(screen: str, width: int = 0) -> str:
+    """Every pair for one screen on one plain line (the shell wraps it)."""
+    pairs = hint_pairs(screen)
+    return "   ".join(f"{key} {what}" for key, what in pairs)
+
+
+def help_sections(
+    screens: list[str], first: str | None = None
+) -> list[tuple[str, list[tuple[str, str]]]]:
+    """The help body: the open page first, then the global law and the rest.
+
+    ``first`` is the screen the reader is looking at (the app's active screen
+    key).  Its section leads the list, because that is the question the reader
+    opened ``?`` to ask; the global law follows it.
+    """
+    order = list(screens)
+    if first and first in order:
+        order.remove(first)
+        order.insert(0, first)
+
+    pages: list[tuple[str, list[tuple[str, str]]]] = []
+    for screen in order:
+        # Every key that works is listed here, including the ones the hint bar
+        # has no room for (control law 6).
+        rows = [(row.label, row.what) for row in screen_keys(screen)]
+        title = SCREEN_TITLES.get(screen, screen.title())
+        if not rows:
+            rows = [("keys", "on this screen; ? closes this list")]
+        pages.append((title.upper(), rows))
+
+    global_section = [("GLOBAL", list(GLOBAL_ROWS))]
+    if first and first in screens and pages:
+        return [pages[0], *global_section, *pages[1:]]
+    return [*global_section, *pages]
+
+
+def _wrap_words(text: str, width: int) -> list[str]:
+    """Greedy word wrap that never splits a word or a row."""
+    from rich.cells import cell_len
+
+    words = text.split()
+    if not words:
+        return [""]
+    if width <= 0:
+        return [text]
+    parts = [words[0]]
+    for word in words[1:]:
+        if cell_len(parts[-1]) + 1 + cell_len(word) <= width:
+            parts[-1] = f"{parts[-1]} {word}"
+        else:
+            parts.append(word)
+    return parts
+
+
+HELP_KEY_COLUMN = 20
+
+
+def help_lines(
+    screens: list[str], width: int = 0, first: str | None = None
+) -> list[str]:
+    """The help body as rows.
+
+    With ``width`` the description wraps under its own column, so a long row
+    grows taller instead of pushing the key column sideways or running off the
+    box.  Without it every row stays on one line (the historical shape).
+    """
+    from rich.cells import cell_len
+
+    lines: list[str] = []
+    for title, rows in help_sections(screens, first):
+        if lines:
+            lines.append("")
+        lines.append(title)
+        for key, what in rows:
+            key_width = cell_len(key)
+            if width <= 0:
+                lines.append(f"  {key:<{HELP_KEY_COLUMN}} {what}")
+                continue
+            if key_width < HELP_KEY_COLUMN:
+                head = f"  {key:<{HELP_KEY_COLUMN}} "
+            else:
+                head = f"  {key} "
+            indent = " " * cell_len(head)
+            room = width - cell_len(head)
+            if room < 8:
+                # A very narrow box: the key keeps its own row, the words wrap
+                # under the two-space margin rather than under the key.
+                lines.append(f"  {key}")
+                head = ""
+                indent = "  "
+                room = max(8, width - 2)
+            parts = _wrap_words(what, room)
+            lines.append(head + parts[0])
+            for part in parts[1:]:
+                lines.append(indent + part)
+    return lines
+
+
+__all__ = [
+    "APP_DIGITS",
+    "CORE_SCREENS",
+    "GLOBAL_ROWS",
+    "KeyRow",
+    "OPTIONAL_SCREENS",
+    "PUSHED_SCREENS",
+    "RESERVED_APP_KEYS",
+    "SCREEN_KEYS",
+    "SCREEN_TITLES",
+    "SOFT_SHADOWS",
+    "TAB_PAIRS",
+    "TAB_SCREEN",
+    "help_lines",
+    "help_sections",
+    "hint",
+    "hint_pairs",
+    "page_bindings",
+    "screen_hints",
+    "screen_keys",
+    "tab_pairs",
+]

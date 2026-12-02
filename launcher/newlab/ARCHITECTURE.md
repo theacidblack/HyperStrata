@@ -6,7 +6,7 @@ reusable element is a component folder. No file holds two concerns.
 ## Tree
 
 ```
-strata_lab/
+hyperlab/
   app.py                     shell only: rail, top bar, page host, keys
   tokens/
     palette.py              M3 colour roles, dark and light

@@ -141,7 +141,28 @@ bool wide(const std::string& s, std::wstring& w) {
     const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int) s.size(), nullptr, 0);
     if (n <= 0) return false;
     w.assign((size_t) n, L'\0');
-    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int) s.size(), w.data(), n) == n;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int) s.size(), w.data(), n) != n) return false;
+    // A path at or past MAX_PATH needs the \\?\ form on Windows.  Only an absolute path can take it, and the form
+    // reaches the API verbatim (no '.'/'..' parts, backslashes only), so anything else is left as it came.
+    if (w.size() >= (size_t) MAX_PATH) {
+        std::wstring p = w;
+        for (wchar_t& c : p) if (c == L'/') c = L'\\';
+        bool absolute = p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\';
+        if (!absolute && p.size() >= 3 && p[1] == L':' && p[2] == L'\\') absolute = true;
+        bool plain = true;
+        for (size_t at = 0; at < p.size() && plain;) {
+            const size_t next = p.find(L'\\', at);
+            const size_t end = next == std::wstring::npos ? p.size() : next;
+            const std::wstring part = p.substr(at, end - at);
+            if (part == L"." || part == L"..") plain = false;
+            at = end + 1;
+        }
+        const bool already = p.rfind(L"\\\\?\\", 0) == 0 || p.rfind(L"\\\\.\\", 0) == 0;
+        if (absolute && plain && !already) {
+            w = p[0] == L'\\' ? L"\\\\?\\UNC\\" + p.substr(2) : L"\\\\?\\" + p;
+        }
+    }
+    return true;
 }
 
 SessionError win_kind(DWORD code) {
@@ -176,7 +197,7 @@ public:
     bool open_session(const std::string& path, uint64_t& size) {
         std::wstring w;
         if (!wide(path, w)) { refused_ = true; error_ = "the path is not valid UTF-8"; return false; }
-        h_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        h_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                          FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (h_ == INVALID_HANDLE_VALUE) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
         BY_HANDLE_FILE_INFORMATION info{};
@@ -195,8 +216,8 @@ public:
     bool open_model(const std::string& path, uint64_t& size) {
         std::wstring w;
         if (!wide(path, w)) { refused_ = true; error_ = "the path is not valid UTF-8"; return false; }
-        h_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                         nullptr);
+        h_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h_ == INVALID_HANDLE_VALUE) {
             const DWORD code = GetLastError();
             missing_ = code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND;
@@ -271,18 +292,21 @@ private:
     std::string error_;
 };
 
-// Where the file is published.  MoveFileExW replaces an existing destination (std::rename does not on Windows); the
-// replacement is a rename on one volume, but Windows promises no transaction on every filesystem.  A directory cannot
-// be flushed on Windows: the file's data was flushed (FlushFileBuffers) before the move, and the move is write-through.
+// Where the file is published.  ReplaceFileW replaces an existing destination whose handles allow delete; MoveFileExW
+// (std::rename is the same call on Windows) refuses even those with ERROR_ACCESS_DENIED, so it is only the first-write
+// and the last-resort path.  One volume, and Windows promises no transaction on every filesystem.  A directory cannot
+// be flushed on Windows: the file's data was flushed (FlushFileBuffers) before the replace, and the replace is
+// write-through.
 class Publisher {
 public:
     bool open(const std::string& path, std::string& error) {
         std::string dir, leaf;
         if (!split_path(path, dir, leaf, error)) return false;
-        std::wstring wdir, wleaf;
-        if (!wide(dir, wdir) || !wide(leaf, wleaf)) { error = "session file: the path is not valid UTF-8"; return false; }
-        prefix_ = wdir.empty() ? std::wstring() : (wdir.back() == L'\\' || wdir.back() == L'/' ? wdir : wdir + L"\\");
-        final_ = prefix_ + wleaf;
+        std::wstring wfull;   // widened whole, so a path at MAX_PATH takes the \\?\ form before the split
+        if (!wide(path, wfull)) { error = "session file: the path is not valid UTF-8"; return false; }
+        const size_t cut = wfull.find_last_of(L"/\\");
+        prefix_ = cut == std::wstring::npos ? std::wstring() : wfull.substr(0, cut + 1);
+        final_ = wfull;
         leaf_ = leaf;
         return true;
     }
@@ -299,21 +323,38 @@ public:
     }
     bool publish(std::string& error, bool, SessionStatus& st, const std::function<int(const char*)>* fault) {
         if (const int e = injected(fault, "rename")) { error = std::strerror(e); st.error = errno_kind(e); return false; }
-        if (MoveFileExW(temp_.c_str(), final_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        // ReplaceFileW keeps the destination's name and attributes and works over an open handle that allows delete;
+        // MoveFileExW(REPLACE_EXISTING) answers ERROR_ACCESS_DENIED to any open target even with FILE_SHARE_DELETE.
+        DWORD c = 0;
+        if (ReplaceFileW(final_.c_str(), temp_.c_str(), nullptr, REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
             own_ = false;
-            st.published = true;
-            // Windows has no folder flush; a test can still make this step fail after the move
-            if (const int e = injected(fault, "dir_flush")) {
-                error = std::string("flushing the directory: ") + std::strerror(e);
-                st.error = errno_kind(e);
+        } else {
+            c = GetLastError();
+            // a first save has no destination to replace: plain move.  A destination that cannot be replaced in
+            // place (a filesystem or a folder that refuses the replace) gets one delete-then-rename attempt; a move
+            // that fails keeps the replace's own error.
+            bool moved = false;
+            if (c == ERROR_FILE_NOT_FOUND || c == ERROR_PATH_NOT_FOUND) {
+                moved = MoveFileExW(temp_.c_str(), final_.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+            } else if (c == ERROR_UNABLE_TO_REMOVE_REPLACED || c == ERROR_UNABLE_TO_MOVE_REPLACEMENT) {
+                DeleteFileW(final_.c_str());   // a missing destination needs no delete; the move decides
+                moved = MoveFileExW(temp_.c_str(), final_.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+            }
+            if (!moved) {
+                st.error = win_kind(c);
+                error = last_error(c);
                 return false;
             }
-            return true;
+            own_ = false;
         }
-        const DWORD c = GetLastError();
-        st.error = win_kind(c);
-        error = last_error(c);
-        return false;
+        st.published = true;
+        // Windows has no folder flush; a test can still make this step fail after the move
+        if (const int e = injected(fault, "dir_flush")) {
+            error = std::string("flushing the directory: ") + std::strerror(e);
+            st.error = errno_kind(e);
+            return false;
+        }
+        return true;
     }
     SessionError kind() const { return SessionError::io; }
     ~Publisher() { if (own_) DeleteFileW(temp_.c_str()); }   // only the temporary file this call created

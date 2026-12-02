@@ -1,0 +1,160 @@
+"""The Server feed's own row: the same shape as the Logs viewer's row.
+
+Pages never import another page, so this module is the Server page's copy of
+``pages/logs/line_view.py``.  A parity test in ``tests/test_server_logs_design.py``
+pins both copies to the same kind and the same plain text, so the two streaming
+surfaces cannot drift apart.
+
+One streaming log row: a quiet clock, a fixed kind word, then the message.
+Five kinds cover every line the engine and the server write:
+``info``, ``load``, ``ready``, ``chat`` and ``error``.  Each kind owns one
+palette role, so the marker reads the same in every theme and colour is never
+used as decoration.  The clock is always eight cells wide and the marker is
+always five, so a row never shifts sideways as the log grows.
+
+The body keeps its own width: a long line is cut once, with one ellipsis, at
+the caller's width.  Nothing wraps into a second row.
+"""
+
+from __future__ import annotations
+
+import re
+
+from rich.text import Text
+
+from ...tokens import palette
+
+KINDS: tuple[str, ...] = ("info", "load", "ready", "chat", "error")
+KIND_WIDTH = 5
+STAMP_WIDTH = 8
+GUTTER_WIDTH = 2
+ELLIPSIS = "\u2026"
+
+# A kind is data, not decoration.  Every role here is a theme token.
+KIND_ROLE = {
+    "info": "text-soft",
+    "load": "accent2",
+    "ready": "ok",
+    "chat": "text",
+    "error": "bad",
+}
+
+_TS_RE = re.compile(
+    r"^\s*\[?(?:\d{4}-\d{2}-\d{2}[ T])?(\d{2}:\d{2}:\d{2})(?:[.,]\d+)?\]?\s*"
+)
+_ERROR_RE = re.compile(
+    r"\b(error|critical|fatal|fail|failed|failure|traceback|refused|rejected)\b"
+    r"|out of memory|could not|did not|cannot"
+)
+_READY_RE = re.compile(
+    r"^\s*ready\b|ready:\s+http|server is up|listening on|READY\s"
+)
+_LOAD_RE = re.compile(
+    r"^\s*load\b|loading the model|reading the model|reading the weights"
+    r"|loaded in|\bwarm(ing|ed)?\b|\b\d+%\s*\("
+)
+_CHAT_RE = re.compile(
+    r"^\s*(read|think|answer|write|done|req|chat)\b"
+    r"|reading the prompt|generated in|prompt \d+ tokens"
+)
+
+
+def clip(text: object, width: int) -> str:
+    """One line at most ``width`` cells, cut once with an ellipsis."""
+    value = str(text or "")
+    if width <= 0:
+        return ""
+    if len(value) <= width:
+        return value
+    if width == 1:
+        return ELLIPSIS
+    return value[: width - 1] + ELLIPSIS
+
+
+def kind_of(line: str) -> str:
+    """The one kind word a line carries; error wins, info is the fallback."""
+    text = str(line or "")
+    if _ERROR_RE.search(text.lower()):
+        return "error"
+    if _READY_RE.search(text):
+        return "ready"
+    if _LOAD_RE.search(text):
+        return "load"
+    if _CHAT_RE.search(text):
+        return "chat"
+    return "info"
+
+
+def split_stamp(line: str) -> tuple[str, str]:
+    """``HH:MM:SS`` and the rest, or an empty clock and the whole line."""
+    text = str(line or "")
+    match = _TS_RE.match(text)
+    if not match:
+        return "", text
+    return match.group(1), text[match.end():]
+
+
+def line_text(
+    line: str,
+    theme: str = palette.DEFAULT_THEME,
+    *,
+    newest: bool = False,
+    width: int | None = None,
+) -> Text:
+    """One row: gutter, clock, kind word, message.  Stable widths throughout."""
+    stamp, rest = split_stamp(line)
+    kind = kind_of(rest)
+    body_source = rest.lstrip()
+    gutter = "> " if newest else " " * GUTTER_WIDTH
+    clock = f"{stamp:>{STAMP_WIDTH}} "
+    marker = f"{kind:<{KIND_WIDTH}} "
+    prefix = gutter + clock + marker
+    body = clip(body_source, width - len(prefix)) if width is not None else body_source
+
+    text = Text()
+    if newest:
+        text.append(gutter, style=palette.colour(theme, "accent"))
+    else:
+        text.append(gutter)
+    text.append(clock, style=palette.colour(theme, "dim"))
+    text.append(f"{kind:<{KIND_WIDTH}}", style=palette.colour(theme, KIND_ROLE[kind]))
+    text.append(" ")
+    text.append(body, style=palette.colour(theme, "log"))
+    return text
+
+
+def newest_note(
+    following: bool,
+    paused_text: str = "",
+    theme: str = palette.DEFAULT_THEME,
+    detail: str = "",
+) -> Text:
+    """The bottom strip: the newest line is here, and follow is easy to read."""
+    text = Text()
+    if following:
+        text.append("> ", style=palette.colour(theme, "accent"))
+        text.append("newest", style=palette.colour(theme, "accent"))
+        if detail:
+            text.append("   " + detail, style=palette.colour(theme, "dim"))
+        text.append("   following the end", style=palette.colour(theme, "dim"))
+    else:
+        note = paused_text or "paused   end follows"
+        if detail:
+            note = detail + "   " + note
+        text.append(note, style=palette.colour(theme, "dim"))
+    return text
+
+
+__all__ = [
+    "ELLIPSIS",
+    "GUTTER_WIDTH",
+    "KINDS",
+    "KIND_ROLE",
+    "KIND_WIDTH",
+    "STAMP_WIDTH",
+    "clip",
+    "kind_of",
+    "line_text",
+    "newest_note",
+    "split_stamp",
+]

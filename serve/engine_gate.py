@@ -137,10 +137,11 @@ def config_path_of(cfg: dict) -> str | None:
     return str(p) if p else None
 
 
-def save_config(path: str | None, cfg: dict) -> None:
-    """Write the edited config atomically, after one backup copy."""
+def save_config(path: str | None, cfg: dict) -> bool:
+    """Write the edited config atomically, after one backup copy.  False when it was not written (an OSError: on
+    Windows another program can hold the file open), so the caller knows the file still carries the old text."""
     if not path:
-        return
+        return False
     p = Path(path)
     try:
         if p.exists() and not p.with_suffix(p.suffix + ".gate.bak").exists():
@@ -158,8 +159,11 @@ def save_config(path: str | None, cfg: dict) -> None:
             except OSError:
                 pass
             raise
-    except OSError:
-        pass
+    except OSError as error:
+        print(f"[hyper] engine gate: the run config {p} was not written ({error}); the flag was removed for this "
+              "start only", flush=True)
+        return False
+    return True
 
 
 def gate_sidecar(path: str | None) -> Path | None:

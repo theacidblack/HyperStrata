@@ -1,4 +1,4 @@
-"""Table-driven tests for the build-plan port.
+﻿"""Table-driven tests for the build-plan port.
 
 No hardware and no subprocess: every test builds a fake Host.  The expected
 lane/toolkit matrix, floor rules and Configure argv are the legacy lab's rules
@@ -16,7 +16,7 @@ NEWLAB_DIR = Path(__file__).resolve().parents[1]
 if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
-from strata_lab import plan  # noqa: E402
+from hyperlab import plan  # noqa: E402
 
 ALL_LANES = plan.LANES
 TK133_ARCHES = (75, 80, 86, 89, 90, 100, 103, 120, 121)
@@ -238,6 +238,7 @@ def test_configure_vs_windows_86() -> None:
         "x64",
         "-DCMAKE_BUILD_TYPE=Release",
         "-DSTRATA_ENABLE_CUDA=ON",
+        "-DSTRATA_ENABLE_VISION=ON",
         "-DCMAKE_CUDA_ARCHITECTURES=86-real",
         "-DGGML_NATIVE=ON",
     ]
@@ -284,6 +285,7 @@ def test_configure_ninja_linux_86() -> None:
         "Ninja",
         "-DCMAKE_BUILD_TYPE=Release",
         "-DSTRATA_ENABLE_CUDA=ON",
+        "-DSTRATA_ENABLE_VISION=ON",
         "-DCMAKE_CUDA_ARCHITECTURES=86-real",
         f"-DCMAKE_CUDA_COMPILER={TK133.nvcc}",
         "-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler",
@@ -324,6 +326,7 @@ def test_configure_vs_windows_60_sm60_no_real() -> None:
         "x64",
         "-DCMAKE_BUILD_TYPE=Release",
         "-DSTRATA_ENABLE_CUDA=ON",
+        "-DSTRATA_ENABLE_VISION=ON",
         "-DCMAKE_CUDA_ARCHITECTURES=60",
         "-DSTRATA_EXPERIMENTAL_SM60=ON",
         "-DGGML_NATIVE=ON",
@@ -410,7 +413,58 @@ def test_run_config_no_draft() -> None:
 
 @pytest.mark.parametrize(
     ("os_name", "expected"),
-    (("windows", "build\\hyper.exe"), ("linux", "build/hyper")),
+    (("windows", "build/hyper.exe"), ("linux", "build/hyper")),
 )
 def test_engine_path(os_name: str, expected: str) -> None:
     assert plan.engine_path(host(os_name=os_name)) == expected
+
+# --- lane families and the bundle (owner order 2026-12-01) ------------------
+def test_auto_is_one_lane_for_this_card() -> None:
+    result = plan.plan(plan.BuildRequest(arch="auto"), host(cc="8.6"))
+    assert result.arch == "86-real"
+    assert plan.arch_bases(result.arch) == [86]
+
+
+def test_lanes_from_one_family_pass() -> None:
+    result = plan.plan(plan.BuildRequest(arch="86;89"), host(toolkits=(TK133,)))
+    assert not result.blockers, result.blockers
+    assert plan.arch_bases(result.arch) == [86, 89]
+
+
+def test_mixed_families_are_refused_with_the_split_sentence() -> None:
+    result = plan.plan(plan.BuildRequest(arch="60;86"), host())
+    text = " ".join(result.blockers)
+    assert "60 needs CUDA 12" in text
+    mixed = plan.plan(plan.BuildRequest(arch="60;120"), host())
+    text = " ".join(mixed.blockers)
+    assert "60 needs CUDA 12; 120 needs CUDA 13" in text
+    assert "bundle" in text
+
+
+def test_bundle_builds_one_binary_per_family() -> None:
+    result = plan.plan(plan.BuildRequest(arch="60;120", bundle=True), host())
+    assert not result.blockers, result.blockers
+    assert len(result.bundle) == 2
+    toolkits = {part.toolkit for part in result.bundle}
+    assert toolkits == {"12.9", "13.3"}, toolkits
+    assert "12" in " ".join(result.bundle[0].command) or "12.9" in " ".join(
+        result.bundle[0].command
+    )
+    assert any("-DCMAKE_CUDA_ARCHITECTURES=120-real" in part.command for part in result.bundle)
+    assert any("-DCMAKE_CUDA_ARCHITECTURES=60" in part.command for part in result.bundle)
+
+
+def test_a_blackwell_lane_alone_uses_cuda_13() -> None:
+    result = plan.plan(plan.BuildRequest(arch="120"), host(toolkits=(TK133,)))
+    assert not result.blockers, result.blockers
+    assert result.toolkit == "13.3"
+
+
+def test_a_cuda_12_lane_on_a_cuda_13_toolkit_names_both_sides() -> None:
+    result = plan.plan(plan.BuildRequest(arch="61"), host(toolkits=(TK133,)))
+    text = " ".join(result.blockers)
+    assert "sm_61 needs CUDA 12.x" in text
+    assert "this toolkit is 13.3" in text
+    assert "Found CUDA 13.3" in text
+    assert "newer" not in text
+    assert "tick a lane" not in text

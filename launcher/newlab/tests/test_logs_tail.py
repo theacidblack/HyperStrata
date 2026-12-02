@@ -9,7 +9,7 @@ NEWLAB_DIR = Path(__file__).resolve().parents[1]
 if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
-from strata_lab.pages.logs.tail import (  # noqa: E402
+from hyperlab.pages.logs.tail import (  # noqa: E402
     WINDOW_LINES,
     LogFollower,
     classify,

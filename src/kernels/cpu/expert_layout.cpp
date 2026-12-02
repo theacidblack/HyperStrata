@@ -6,11 +6,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#if defined(__x86_64__) || defined(_M_X64)
 #if defined(_MSC_VER)
 #include <intrin.h>
 #include <immintrin.h>
 #else
 #include <cpuid.h>
+#endif
 #endif
 #include <fstream>
 #include <sstream>
@@ -38,6 +40,7 @@ int cpu_isa_cap() {
     return cap;
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
 bool cpu_avx512_ok() {
     static const bool ok = [] {
         if (const char* f = std::getenv("STRATA_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
@@ -184,6 +187,14 @@ bool cpu_sse42_ok() {
     }();
     return ok;
 }
+#else
+// No CPUID outside x86-64, so every probe answers no and the engine stays on the GPU path.
+bool cpu_avx512_ok() { return false; }
+bool cpu_avx512bw_ok() { return false; }
+bool cpu_avx2_ok() { return false; }
+bool cpu_avx1_ok() { return false; }
+bool cpu_sse42_ok() { return false; }
+#endif
 
 const char* isa_floor_build() {
 #if defined(STRATA_ISA_FLOOR_AVX512)
@@ -201,7 +212,11 @@ const char* isa_floor_build() {
 
 namespace {
 void cpuid_regs(unsigned leaf, unsigned sub, unsigned r[4]) {
-#if defined(_MSC_VER)
+#if !defined(__x86_64__) && !defined(_M_X64)
+    (void) leaf;
+    (void) sub;
+    r[0] = r[1] = r[2] = r[3] = 0;   // no CPUID outside x86-64
+#elif defined(_MSC_VER)
     int x[4];
     __cpuidex(x, (int) leaf, (int) sub);
     for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
@@ -277,21 +292,11 @@ bool cpu_avxvnni_ok() {
 }
 
 std::string cpu_name() {
+    unsigned first[4] = {};
+    cpuid_regs(0x80000000u, 0, first);
+    if (first[0] < 0x80000004u) return "unknown";
     unsigned r[12] = {};
-#if defined(_MSC_VER)
-    int x[4];
-    __cpuid(x, (int) 0x80000000u);
-    if ((unsigned) x[0] < 0x80000004u) return "unknown";
-    for (unsigned i = 0; i < 3; ++i) {
-        __cpuid(x, (int) (0x80000002u + i));
-        for (int j = 0; j < 4; ++j) r[i * 4 + j] = (unsigned) x[j];
-    }
-#else
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    __cpuid(0x80000000u, a, b, c, d);
-    if (a < 0x80000004u) return "unknown";
-    for (unsigned i = 0; i < 3; ++i) __cpuid(0x80000002u + i, r[i * 4], r[i * 4 + 1], r[i * 4 + 2], r[i * 4 + 3]);
-#endif
+    for (unsigned i = 0; i < 3; ++i) cpuid_regs(0x80000002u + i, 0, r + i * 4);
     char s[49] = {};
     std::memcpy(s, r, 48);
     std::string name(s);
@@ -314,6 +319,9 @@ bool expert_oracle_q8_0_enabled() { return g_oracle_q8_0.load(std::memory_order_
 
 const char* CpuFeatures::reason() const {
     if (usable()) return "ok";
+#if !defined(__x86_64__) && !defined(_M_X64)
+    return "no CPU expert kernels on this architecture";
+#endif
     // Named individually: "AVX-512 not supported" sends a user looking for a new CPU when the machine may have
     // AVX-512F and be missing only VNNI, which is a much narrower and more explicable gap.
     static char buf[160];
@@ -325,19 +333,11 @@ const char* CpuFeatures::reason() const {
 
 CpuFeatures cpu_features() {
     CpuFeatures f;
-    int reg[4] = {0, 0, 0, 0};
-#if defined(_MSC_VER)
-    __cpuid(reg, 0);
+    unsigned reg[4] = {0, 0, 0, 0};
+    cpuid_regs(0, 0, reg);
     if (reg[0] < 7) return f;
-    __cpuidex(reg, 7, 0);
-#else
-    unsigned r[4] = {0, 0, 0, 0};
-    __cpuid_count(0, 0, r[0], r[1], r[2], r[3]);
-    if (r[0] < 7) return f;
-    __cpuid_count(7, 0, r[0], r[1], r[2], r[3]);
-    for (int i = 0; i < 4; ++i) reg[i] = (int) r[i];
-#endif
-    const unsigned ebx = (unsigned) reg[1], ecx = (unsigned) reg[2];
+    cpuid_regs(7, 0, reg);
+    const unsigned ebx = reg[1], ecx = reg[2];
     f.avx512f = (ebx >> 16) & 1u;
     f.avx512bw = (ebx >> 30) & 1u;
     f.avx512vl = (ebx >> 31) & 1u;

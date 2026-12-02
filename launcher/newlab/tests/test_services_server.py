@@ -15,8 +15,9 @@ NEWLAB_DIR = Path(__file__).resolve().parents[1]
 if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
-from strata_lab import catalog  # noqa: E402
-from strata_lab.services.server import (  # noqa: E402
+from hyperlab import catalog  # noqa: E402
+from hyperlab.services import server as server_module  # noqa: E402
+from hyperlab.services.server import (  # noqa: E402
     HEALTH_BUDGET_S,
     PortHolder,
     ServerService,
@@ -215,6 +216,53 @@ def test_restart_stops_the_first_process_and_starts_a_second(tmp_path: Path) -> 
     assert svc.snapshot().pid == 22
 
 
+def test_start_warns_once_when_the_model_needs_more_ram(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(server_module, "model_need_gib", lambda model: 21.0)
+
+    def make(ram_gib: float, where: Path):
+        (where / "model.gguf").parent.mkdir(parents=True, exist_ok=True)
+        (where / "model.gguf").write_bytes(b"gguf")
+        lab = make_lab(where)
+        events: list = []
+        calls: list = []
+
+        def factory(argv, cwd, log):
+            calls.append(argv)
+            return FakeProcess(events)
+
+        svc = ServerService(
+            lab,
+            process_factory=factory,
+            http=lambda url, timeout: (200, '{"loaded": true}'),
+            probe=lambda port: False,
+            holder=lambda port: None,
+            clock=lambda: 1000.0,
+            stage_runner=lambda argv, on_line, cwd: 0,
+            ram_gib=ram_gib,
+        )
+        return svc, calls, events
+
+    enough, calls, _events = make(64.0, tmp_path / "enough")
+    started = enough.start()
+    assert started.ok, started.message
+    assert started.message.startswith("started")
+    assert calls
+
+    low, low_calls, low_events = make(16.0, tmp_path / "low")
+    refused = low.start()
+    assert refused.ok is False
+    assert "21 GB" in refused.message and "16 GB" in refused.message
+    assert "page to disk" in refused.message
+    assert low_calls == []
+    assert "terminate" not in low_events
+
+    confirmed = low.start(confirm=True)
+    assert confirmed.ok, confirmed.message
+    assert len(low_calls) == 1
+
+
 def test_a_dead_process_reads_failed_with_its_last_log_line(tmp_path: Path) -> None:
     svc, _events, _calls = service(tmp_path, lambda url, timeout: (200, '{"loaded": true}'))
     svc.start()
@@ -225,3 +273,77 @@ def test_a_dead_process_reads_failed_with_its_last_log_line(tmp_path: Path) -> N
     snap = svc.snapshot()
     assert snap.state == "failed"
     assert "--foo" in snap.detail
+
+
+def test_a_started_model_gets_its_launcher_arguments_and_no_unlisted_image_flag(
+    tmp_path: Path,
+) -> None:
+    """The run config is the row's own argv, not a bare base plus --mmproj."""
+    row = {
+        "id": "qwen-test",
+        "name": "Qwen test",
+        "title": "Qwen test",
+        "family": "qwen36",
+        "arch": "qwen35moe",
+        "gguf": str(tmp_path / "model.gguf"),
+        "mmproj": str(tmp_path / "mmproj.gguf"),
+        "vision": True,
+        "port": 8099,
+        "batch": "1024",
+        "draft": True,
+        "kv_rotate": True,
+        "temp": "0.6",
+        "lookup": "2",
+        "tail_skip": "2",
+        "args": {
+            "--max-context": "131072",
+            "--kv": "q4_0",
+            "--kv-rotate": "on",
+            "--prompt-batch": "1024",
+            "--batch": "0",
+            "--tail-skip": "2",
+            "--temperature": "0.6",
+        },
+    }
+    svc, _events, calls = service(
+        tmp_path, lambda url, timeout: (200, '{"loaded": true}')
+    )
+    svc.lab.runtime_models_file.write_text(
+        json.dumps({"models": [row]}), encoding="utf-8"
+    )
+    started = svc.start(row)
+    assert started.ok, started.message
+    config = json.loads(Path(calls[0][0][5]).read_text(encoding="utf-8"))
+    args = config["args"]
+    assert args[:2] == ["--model", str(tmp_path / "model.gguf")]
+    assert '--kv-rotate' in args, args
+    for flag, value in (
+        ("--tail-skip", "2"),
+        ("--temperature", "0.6"),
+        ("--batch", "0"),
+        ("--max-context", "131072"),
+    ):
+        assert flag in args, args
+        assert args[args.index(flag) + 1] == value, args
+    # This engine's --help does not list --mmproj, so no run may send it.
+    assert "--mmproj" not in args, args
+    assert "vision" not in config, config
+
+
+def test_the_run_feed_carries_the_engine_percentage_then_the_server(
+    tmp_path: Path,
+) -> None:
+    """The load view must see the engine's own "load: 42%" while the server starts."""
+    svc, _events, _calls = service(tmp_path, lambda url, timeout: (200, "{}"))
+    svc._model = {"id": "qwen-test"}  # noqa: SLF001 - the service's own row
+    logs = svc.lab.logs_dir
+    logs.mkdir(parents=True, exist_ok=True)
+    (logs / "qwen-test.engine.log").write_text(
+        "hyper: load: 42% (weights)\n", encoding="utf-8"
+    )
+    (logs / "qwen-test.log").write_text(
+        "chat http://127.0.0.1:8099/\n", encoding="utf-8"
+    )
+    lines = svc.feed_lines()
+    assert any("42%" in line for line in lines), lines
+    assert any("chat http" in line for line in lines), lines

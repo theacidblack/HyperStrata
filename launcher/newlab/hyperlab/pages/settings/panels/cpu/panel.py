@@ -1,0 +1,202 @@
+"""PERFORMANCE section: the core choice the old Settings page prints."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from textual.app import ComposeResult
+from textual.widgets import Static
+
+from ...report import KvRow, Section
+from hyperlab.services import cpu_topology as topo
+from ...store import SettingsStore
+from .picker import CpuPicker
+
+ROWS = (
+    ("CPU cores", "settings-cpu-use"),
+    ("mode", "settings-cpu-mode"),
+    ("limit", "settings-cpu-limit"),
+    ("source", "settings-cpu-source"),
+)
+
+
+class CpuPanel(Section):
+    """Reads the topology once, then follows the saved choice."""
+
+    DEFAULT_CSS = """
+    CpuPanel .cpu-note {
+        color: $on-surface-variant;
+        height: auto;
+        padding-left: $space-2;
+    }
+    """
+
+    def __init__(self, store: SettingsStore, topology: topo.Topology | None = None) -> None:
+        super().__init__("Performance")
+        self.store = store
+        self.topology = topology or topo.read_topology()
+
+    # --- data ----------------------------------------------------------
+    def selection(self) -> topo.Selection:
+        values = self.store.values
+        return topo.resolve_selection(self.topology, values.mode, values.cores, values.threads)
+
+    def summary(self) -> str:
+        selection = self.selection()
+        return f"{selection.mode}: {selection.flag_text or 'no pin'}"
+
+    def map_lines(self) -> list[str]:
+        if self.topology.core_count < 1:
+            return [self.topology.pinning_reason or topo.UNAVAILABLE_WORD]
+        cells = [
+            f"{core.kind}{core.index:02d}  {','.join(str(item) for item in core.threads)}"
+            for core in self.topology.cores
+        ]
+        return ["   ".join(cells)]
+
+    def logical_text(self, selection: topo.Selection) -> str:
+        if selection.mode == "threads":
+            return ",".join(str(item) for item in selection.threads)
+        threads = []
+        for index in selection.cores:
+            for core in self.topology.cores:
+                if core.index == index:
+                    threads.append(str(core.primary))
+                    break
+        return ",".join(threads)
+
+    def source_text(self) -> str:
+        try:
+            exists = Path(self.store.base.settings_file).is_file()
+        except Exception:  # noqa: BLE001 - a status read never fails the page
+            exists = False
+        return (
+            "saved choice"
+            if exists
+            else f"detected on this PC: {self.topology.core_count} cores, "
+            f"{self.topology.thread_count} threads"
+        )
+
+    def note_text(self) -> str:
+        if not self.topology.pinning_available:
+            return self.topology.pinning_reason or topo.UNAVAILABLE_WORD
+        if self.store.values.mode == "threads":
+            return "Logical processors are pinned as chosen; SMT siblings are allowed in this mode."
+        return "One thread per chosen physical core; SMT siblings are never used."
+
+    # --- edit ----------------------------------------------------------
+    def save_selection(self, mode: str, cores, threads) -> None:
+        selection = topo.resolve_selection(self.topology, mode, cores, threads)
+        self.store.set_selection(selection.mode, selection.cores, selection.threads)
+        self.reload()
+
+    def cycle_mode(self) -> str:
+        values = self.store.values
+        current = topo.normalize_mode(values.mode)
+        index = topo.MODES.index(current)
+        mode = topo.MODES[(index + 1) % len(topo.MODES)]
+        selection = topo.resolve_selection(self.topology, mode, values.cores, values.threads)
+        self.store.set_selection(mode, selection.cores, selection.threads)
+        self.reload()
+        return mode
+
+    def set_mode(self, mode: str) -> str:
+        values = self.store.values
+        selection = topo.resolve_selection(self.topology, mode, values.cores, values.threads)
+        self.store.set_selection(selection.mode, selection.cores, selection.threads)
+        self.reload()
+        return selection.mode
+
+    def reset_default(self) -> None:
+        self.save_selection("auto", (), ())
+
+    def toggle_core(self, index: int) -> None:
+        selection = self.selection()
+        if selection.mode not in ("cores", "auto", "all"):
+            selection = topo.resolve_selection(self.topology, "cores", selection.cores, ())
+        chosen = set(selection.cores)
+        if index in chosen:
+            chosen.discard(index)
+        elif len(chosen) < topo.core_cap(self.topology):
+            chosen.add(index)
+        self.save_selection("cores", tuple(sorted(chosen)), ())
+
+    def toggle_thread(self, thread: int) -> None:
+        selection = self.selection()
+        chosen = set(selection.threads) if selection.mode == "threads" else set()
+        if thread in chosen:
+            chosen.discard(thread)
+        else:
+            chosen.add(thread)
+        self.save_selection("threads", (), tuple(sorted(chosen)))
+
+    def open_picker(self, app, on_save=None) -> None:  # noqa: ANN001 - Textual app
+        """Open the picker; ``on_save`` writes the answer, never this panel.
+
+        The panel only holds the topology.  Saving is the page's job, because
+        the page owns the file the run reads (settings.json).
+        """
+        selection = self.selection()
+        app.push_screen(
+            CpuPicker(self.topology, selection),
+            lambda answer: self._picked(answer, on_save),
+        )
+
+    def _picked(self, answer, on_save=None) -> None:  # noqa: ANN001
+        if answer is None:
+            return
+        mode, cores, threads = answer
+        if callable(on_save):
+            on_save(mode, list(cores), list(threads))
+            return
+        self.store.set_selection(mode, cores, threads)
+        self.reload()
+
+    # --- paint ----------------------------------------------------------
+    def compose(self) -> ComposeResult:
+        yield from self.header()
+        for label, row_id in ROWS:
+            yield KvRow(label, "-", value_id=row_id)
+        yield Static("", id="settings-cpu-note", classes="cpu-note")
+
+    def reload(self) -> None:
+        selection = self.selection()
+        total = (
+            self.topology.thread_count
+            if selection.mode == "threads"
+            else self.topology.core_count
+        )
+        count = len(selection.threads) if selection.mode == "threads" else len(selection.cores)
+        logical = self.logical_text(selection)
+        cap = topo.core_cap(self.topology)
+        defaults = self.store.defaults()
+        values = {
+            "settings-cpu-use": (
+                f"{count} of {total}   logical {logical}   enter changes it"
+                if logical
+                else f"{count} of {total}   enter changes it"
+            ),
+            "settings-cpu-mode": (
+                f"{selection.mode}   M in the picker switches mode   "
+                f"default {defaults.mode}   saved in {self.store.config_file.name}"
+            ),
+            "settings-cpu-limit": (
+                f"{cap} cores max   80% of cores, 2 cores left for the system"
+            ),
+            "settings-cpu-source": self.source_text(),
+        }
+        for row_id, value in values.items():
+            try:
+                self.query_one(f"#{row_id}", Static).update(value)
+            except Exception:  # noqa: BLE001 - not mounted yet
+                continue
+        try:
+            self.query_one("#settings-cpu-note", Static).update(self.note_text())
+        except Exception:  # noqa: BLE001 - not mounted yet
+            pass
+
+    def on_resize(self, event) -> None:  # noqa: ANN001 - Textual event
+        self.reload()
+
+
+__all__ = ["CpuPanel"]

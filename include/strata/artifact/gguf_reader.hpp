@@ -36,6 +36,7 @@
 #include "strata/artifact/gguf_split.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/artifact/model_family.hpp"
+#include "strata/platform/utf8_path.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -356,6 +357,79 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
     return v;
 }
 
+// One file opened read-only and mapped into the process.  This is the reader's only path to the file
+// system, so a test can prove a UTF-8 name or a 260+ character path opens without carrying a model.
+// Windows: the UTF-8 path is widened and given the extended-length prefix, then CreateFileW - the ANSI
+// call reads the active code page and stops at MAX_PATH, which is the bug portability batch fixed
+// elsewhere in the tree.  POSIX: plain open(), because there a path is bytes with PATH_MAX of 4096.
+struct MappedFile {
+    const uint8_t* base = nullptr;
+    uint64_t size = 0;
+#ifdef _WIN32
+    void* file = nullptr;
+    void* map = nullptr;
+#else
+    int fd = -1;
+#endif
+};
+
+/// Open `path` (UTF-8) read-only and map all of it.  Throws with the same sentences the reader always used.
+inline MappedFile map_file_readonly(const std::string& path) {
+    MappedFile f;
+#ifdef _WIN32
+    std::wstring w;
+    if (!platform::path_wide_utf8(path, w))
+        throw std::runtime_error("cannot open " + path);
+    HANDLE h = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path);
+    LARGE_INTEGER li{};
+    GetFileSizeEx(h, &li);
+    f.size = (uint64_t)li.QuadPart;
+    HANDLE m = CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!m) {
+        CloseHandle(h);
+        throw std::runtime_error("CreateFileMapping failed");
+    }
+    f.base = (const uint8_t*)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    if (!f.base) {
+        CloseHandle(m);
+        CloseHandle(h);
+        throw std::runtime_error("MapViewOfFile failed");
+    }
+    f.map = m;
+    f.file = h;
+#else
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("cannot open " + path);
+    f.fd = fd;
+    struct stat st{};
+    if (fstat(fd, &st) != 0) throw std::runtime_error("fstat failed");
+    f.size = (uint64_t)st.st_size;
+#if defined(__APPLE__)
+    void* p = mmap(nullptr, f.size, PROT_READ, MAP_SHARED, fd, 0);
+#else
+    void* p = mmap(nullptr, f.size, PROT_READ, MAP_PRIVATE, fd, 0);
+#endif
+    if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
+    f.base = (const uint8_t*)p;
+#endif
+    return f;
+}
+
+/// Release one mapped file, in the order the mapping needs.
+inline void unmap_file(MappedFile& f) {
+#ifdef _WIN32
+    if (f.base) UnmapViewOfFile(f.base);
+    if (f.map) CloseHandle((HANDLE)f.map);
+    if (f.file) CloseHandle((HANDLE)f.file);
+#else
+    if (f.base) munmap((void*)f.base, f.size);
+    if (f.fd >= 0) ::close(f.fd);
+#endif
+    f = MappedFile{};
+}
+
 class GgufFile {
 public:
     explicit GgufFile(const std::string& path) : path_(path) {
@@ -370,7 +444,7 @@ public:
     const std::map<std::string, MetaValue>& metadata() const { return meta_; }
     uint32_t version() const { return version_; }
     uint64_t data_start() const { return data_start_; }
-    uint64_t file_size() const { return size_; }
+    uint64_t file_size() const { return mapped_.size; }
     uint64_t alignment() const { return alignment_; }
     const std::string& path() const { return path_; }
 
@@ -389,60 +463,17 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
-    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    const uint8_t* tensor_data(const TensorInfo& t) const { return mapped_.base + data_start_ + t.offset; }
 
 private:
     void open() {
-#ifdef _WIN32
-        HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path_);
-        LARGE_INTEGER li{};
-        GetFileSizeEx(h, &li);
-        size_ = (uint64_t)li.QuadPart;
-        HANDLE m = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (!m) {
-            CloseHandle(h);
-            throw std::runtime_error("CreateFileMapping failed");
-        }
-        base_ = (const uint8_t*)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
-        if (!base_) {
-            CloseHandle(m);
-            CloseHandle(h);
-            throw std::runtime_error("MapViewOfFile failed");
-        }
-        map_ = m;
-        file_ = h;
-#else
-        int fd = ::open(path_.c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("cannot open " + path_);
-        fd_ = fd;
-        struct stat st{};
-        if (fstat(fd, &st) != 0) throw std::runtime_error("fstat failed");
-        size_ = (uint64_t)st.st_size;
-#if defined(__APPLE__)
-        void* p = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd, 0);
-#else
-        void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
-#endif
-        if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
-        base_ = (const uint8_t*)p;
-#endif
+        mapped_ = map_file_readonly(path_);
         parse();
     }
-    void close() {
-#ifdef _WIN32
-        if (base_) UnmapViewOfFile(base_);
-        if (map_) CloseHandle((HANDLE)map_);
-        if (file_) CloseHandle((HANDLE)file_);
-#else
-        if (base_) munmap((void*)base_, size_);
-        if (fd_ >= 0) ::close(fd_);
-#endif
-    }
+    void close() { unmap_file(mapped_); }
 
     void parse() {
-        Cursor c(base_, size_);
+        Cursor c(mapped_.base, (size_t)mapped_.size);
         const uint32_t magic = c.read<uint32_t>();
         if (magic != 0x46554747u) throw std::runtime_error("not a GGUF file (bad magic)");
         version_ = c.read<uint32_t>();
@@ -478,26 +509,20 @@ private:
             if (a->u) align = a->u;
         alignment_ = align;
         data_start_ = (c.pos() + align - 1) / align * align;
-        if (data_start_ > size_) {
+        if (data_start_ > mapped_.size) {
             // A file with tensors needs its data section.  One without (a split model's metadata-only first
             // shard) may end at its header, before the aligned start - unsloth's UD-Q5_K_XL shard 1 ends 6 bytes
             // short, and llama.cpp's gguf-py reads it.  Nothing is read there; the clamp keeps
             // `file_size() - data_start()` (the payload checks downstream) at 0 instead of wrapping.
             if (n_tensors != 0) throw std::runtime_error("GGUF: data section starts past EOF");
-            data_start_ = size_;
+            data_start_ = mapped_.size;
         }
     }
 
     std::string path_;
-    const uint8_t* base_ = nullptr;
-    uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
+    MappedFile mapped_;
+    uint64_t data_start_ = 0, alignment_ = 32;
     uint32_t version_ = 0;
-#ifdef _WIN32
-    void* file_ = nullptr;
-    void* map_ = nullptr;
-#else
-    int fd_ = -1;
-#endif
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
 };

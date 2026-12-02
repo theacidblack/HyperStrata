@@ -8,6 +8,8 @@
 #include "conversations.hpp"
 #include "engine.hpp"
 #include "guesses.hpp"
+#include "vision.hpp"
+#include "vision_registry.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/device.hpp"
@@ -23,6 +25,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -67,9 +70,44 @@ using strata::poly::KvFmt;
 using strata::poly::cache_bias_help;
 using strata::poly::kv_format_help;
 using strata::poly::Options;
+using strata::poly::VisionEncoder;
 using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+// A stop request from the OS: Ctrl+C (or a console close) on Windows, SIGINT/SIGTERM elsewhere.  The handler only
+// sets this flag; the serve loop checks it between requests and leaves by the QUIT path, so save_profile() still
+// runs.  Nothing here touches the protocol.
+std::atomic<bool> g_stop_requested{false};
+
+#ifdef _WIN32
+BOOL WINAPI console_ctrl_handler(DWORD type) {
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT || type == CTRL_SHUTDOWN_EVENT) {
+        g_stop_requested.store(true, std::memory_order_relaxed);
+        return TRUE;
+    }
+    return FALSE;
+}
+#else
+extern "C" void stop_signal_handler(int) {
+    // async-signal-safe: one atomic store, and the loop wakes and leaves as QUIT does
+    g_stop_requested.store(true, std::memory_order_relaxed);
+}
+#endif
+
+void install_stop_handlers() {
+#ifdef _WIN32
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+#else
+    std::signal(SIGPIPE, SIG_IGN);   // a closed stdout pipe fails the write instead of killing the engine
+    struct sigaction sa {};
+    sa.sa_handler = stop_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;                 // no SA_RESTART: a blocked read returns EINTR and the loop sees the flag
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+#endif
+}
 
 // The expert profile is written once, on unload (the clean exit below).  There is no timer: a running server does
 // not touch the disk for it.
@@ -294,7 +332,10 @@ public:
 
     std::string pop() {
         std::unique_lock<std::mutex> l(m_);
-        cv_.wait(l, [this] { return !q_.empty(); });
+        while (q_.empty()) {
+            if (g_stop_requested.load(std::memory_order_relaxed)) return "QUIT";   // leave as a QUIT line does
+            cv_.wait_for(l, std::chrono::milliseconds(100));                      // wakes to see a stop request
+        }
         std::string s = std::move(q_.front());
         q_.pop_front();
         return s;
@@ -989,7 +1030,7 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
     return true;
 }
 
-int serve(Session& ss) {
+int serve(Session& ss, VisionEncoder* vision) {
     Engine& engine = ss.engine;
     std::vector<Slot> slots((size_t) engine.sequences() - 1);
     if (!ss.pinned.empty()) {
@@ -1156,6 +1197,24 @@ int serve(Session& ss) {
         }
         if (line == "QUIT") break;
         if (line.empty()) continue;
+        // ENC <image> <out>: the in-engine encoder (--mmproj), the same line the separate strata-vision tool reads.
+        // Paths are split at the last space, as the tool splits them, so an image path may contain spaces.
+        if (line.rfind("ENC ", 0) == 0) {
+            const std::string rest = line.substr(4);
+            const size_t sp = rest.rfind(' ');
+            if (!vision) {
+                std::printf("ERR this engine was started without --mmproj\n");
+            } else if (sp == std::string::npos || sp == 0 || sp + 1 >= rest.size()) {
+                std::printf("ERR expected: ENC <image> <output>\n");
+            } else {
+                VisionEncoder::Result r;
+                const std::string err = vision->encode(rest.substr(0, sp), rest.substr(sp + 1), r);
+                if (err.empty()) std::printf("OK %d %d %d %.0f\n", r.n_tokens, r.nx, r.ny, r.ms);
+                else std::printf("ERR %s\n", err.c_str());
+            }
+            std::fflush(stdout);
+            continue;
+        }
         // BSTOP <slot>: the slot ends with its next token.  BYIELD: a long read gives way to a shorter one in the
         // other engine only; this one reads it to its end.
         if (line.rfind("BSTOP ", 0) == 0) {
@@ -1546,6 +1605,9 @@ void usage() {
                  "  --cpu-threads LIST     keep the process on the listed logical processors, SMT siblings\n"
                  "                         included, as 0-11 or 4,6,8,10,12,14 (default: absent = off; 0 is\n"
                  "                         logical processor 0; not with --cpu-cores; Windows and Linux)\n"
+                 "  --aux-cpus LIST|auto|off\n"
+                 "                         the CPUs for threads that are neither pool workers nor the host:\n"
+                 "                         off, auto or a list as 24,26 or 24-27 (Linux only; default: off)\n"
                  "  --vram-reserve-mib N   VRAM left free beside the expert cache, 128 at least (default: a\n"
                  "                         sixty-fourth of the card, 128 to 768, or a thirty-second, 128 to 1024,\n"
                  "                         when the PC's free RAM is within 5 GiB of the model's files, and then\n"
@@ -1637,6 +1699,8 @@ void usage() {
                  "                         cache stays as it is)\n"
                  "  --eos-ids ID,ID,...    tokens that end a reply (default: the GGUF's eos, eot and eom)\n"
                  "  --temperature F --top-k N --top-p F --min-p F --seed N   sampling for --tokens (default greedy)\n"
+                 "  --mmproj FILE          the model's picture projector, encoded in this process on the CPU (only the\n"
+                 "                         architectures with a picture path accept it; --help names them)\n"
                  "  --images FILE          with --tokens: the prompt's pictures, as strata-vision writes them\n"
                  "  --image-pad ID         the token whose runs in --tokens are the pictures' places, a token a row\n"
                  "  --dump-layers          print a checksum of every layer's stages to stderr\n"
@@ -1996,6 +2060,7 @@ void apply_cpu_affinity(const std::string& cores_spec, const std::string& thread
 }
 
 int main(int argc, char** argv) {
+    install_stop_handlers();
     no_power_throttling();
     Options o;
     CacheFlags cache;
@@ -2041,6 +2106,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (a == "--model") o.model = val();
+        else if (a == "--mmproj") o.mmproj = val();
         else if (a == "--serve") want_serve = true;
         else if (a == "--max-context") o.max_context = std::atoi(val());
         else if (a == "--threads") o.threads = std::atoi(val());
@@ -2164,6 +2230,7 @@ int main(int argc, char** argv) {
     apply_cpu_affinity(cpu_cores, cpu_threads);   // before Engine::open: its first thread must be born in the mask
 
     std::unique_ptr<Engine> loaded;
+    std::unique_ptr<VisionEncoder> vision;
     try {
         // What this binary carries against the card in front of it, in one line: the version, the architectures the
         // build recorded, and the card's own capability.  gpu_arch_problem() is the one refusal sentence below; it
@@ -2213,6 +2280,14 @@ int main(int argc, char** argv) {
         const Clock::time_point t0 = Clock::now();
         loaded = Engine::open(o);
         Engine& engine = *loaded;
+        if (!o.mmproj.empty()) {
+            const Clock::time_point vt0 = Clock::now();
+            const std::string projector = strata::poly::vision_projector(engine.arch_name());
+            vision = std::make_unique<VisionEncoder>(o.mmproj, engine.arch_name(), projector, engine.n_embd(),
+                                                     engine.threads());
+            std::fprintf(stderr, "hyper: pictures ready: %s projector, %d values a token, on the CPU, in %.1f s\n",
+                         vision->projector().c_str(), vision->n_embd(), ms_since(vt0) / 1000.0);
+        }
         std::fprintf(stderr, "hyper: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",
                      ms_since(t0) / 1000.0, engine.cached_experts(), engine.total_experts(), engine.cached_gib(),
                      engine.threads());
@@ -2269,7 +2344,7 @@ int main(int argc, char** argv) {
         ss.pinned = pinned;
         int rc = 0;
         if (want_serve) {
-            rc = serve(ss);
+            rc = serve(ss, vision.get());
         } else if ((long long) ids.size() + max_new > engine.max_context()) {
             throw std::runtime_error("the prompt and --max-new together exceed --max-context");
         } else if (check > 0) {

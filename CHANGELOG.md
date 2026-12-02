@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- 2026-12-01: Linux is proven end to end on one target, and only that target is claimed. On an
+  RTX 3070 Ti Laptop (sm_86) under WSL2 with Ubuntu 24.04 and CUDA 13.0, the same source built
+  with Ninja, `ldd` reported no missing library, Inkling-2-Mini loaded with `READY 4096` in 99.8 s,
+  the server answered `/health` and one chat request (`OK`, 50 tokens, 27.9 tok/s decode), and both
+  processes stopped on SIGTERM. The lab's page tests passed there (71). This is not bare metal, it
+  is one lane, one model, and it says nothing about lanes 60 to 121 or about speed. Every other
+  Linux row stays unproven until a run exists.
+- 2026-12-01: Portability fixes, engine and build. Arch validation now runs before CUDA is enabled,
+  so a Pascal or Volta lane on CUDA 13 fails with its own sentence instead of nvcc's. Every lane
+  from 100 up requires CUDA 13.0 at configure time. An aarch64 host is refused with a reason
+  instead of linking a placeholder with no CPU kernels. CUDA runtime linking is one choice per
+  compiler family, the FP4 `12Xa` rewrite resolves `native`/`all` instead of dropping tiles
+  silently, and a configure with no lane warns that the binary refuses every card below 12.0.
+  `enable_testing()` is unconditional, so `ctest` is no longer empty by default. The engine locks
+  host memory in 1 GiB chunks on Linux and reports partial progress, opens session files with
+  delete sharing on Windows, reads pack paths as UTF-8 on both, ignores SIGPIPE and stops on the
+  console control event with the profile still saved, falls back to a buffered read when a volume
+  rejects unbuffered IO, and sizes CPU affinity masks above 1024 CPUs.
+- 2026-12-01: Portability fixes, server. The Linux-only affinity helper no longer crashes on
+  Windows. The engine is pinned after start instead of in a `preexec_fn`. The vision encoder and
+  `sd-cli` get the same parent-death containment as the engine, so neither survives a killed
+  server. SIGHUP shuts down like SIGTERM. A second Ctrl+C also closes the encoder and the MCP hub.
+  A lost port race answers with a sentence instead of a traceback. A config write that an open
+  program blocks now says so instead of being swallowed, and answers 409 over HTTP. Stdout is
+  UTF-8 on a redirected pipe. Model identity compares with `normcase(realpath)`. A `<config>.lock`
+  makes one server per port hold through the probe race.
+- 2026-12-01: `docs/BUILD.md` section 5 now matches the build. cuBLAS and cuBLASLt are copied
+  beside `hyper` with a `$ORIGIN` runtime path, the CUDA runtime is static, and `ldd` is the check.
+  The section states that aarch64 is refused and that an omitted lane means `sm_120`.
+
 - 2026-11-30: The lab is lane-aware. A model's start writes the card's lane sentence into the run
   log, so the Server page keeps it instead of a toast that the next message covered; the editor and
   the preset editor draw the same line. The line carries the lane's limit and the cache advice for

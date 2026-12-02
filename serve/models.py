@@ -12,6 +12,7 @@ Nothing here starts or stops an engine: that is the server's (Service.switch_mod
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -172,9 +173,11 @@ def discover(root: Path = ROOT) -> list[dict]:
 def find(models: list[dict], name: str) -> dict | None:
     """A model by its name, by a config file's name, or by the one name that contains what was typed."""
     name = name.strip()
-    low = name.lower()
+    low = name.lower()                          # a model name is matched case aside
+    exact = os.path.normcase(name)              # a config file's name is not: on Linux two cases are two files
     for e in models:
-        if low in (e["id"].lower(), Path(e["config"]).name.lower(), Path(e["config"]).stem.lower()):
+        config = Path(e["config"])
+        if low == e["id"].lower() or exact in (os.path.normcase(config.name), os.path.normcase(config.stem)):
             return e
     close = [e for e in models if low and low in e["id"].lower()]
     return close[0] if len(close) == 1 else None

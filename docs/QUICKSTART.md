@@ -1,38 +1,49 @@
 # Quick start
 
-One page, from a bare PC to a stopped model. The click-by-click version, with a link and a
-checkbox for every installer, is [INSTALL.md](INSTALL.md). The full detail is in
-[../README.md](../README.md).
+One page, from a bare PC to a stopped model. The click-by-click Windows version is
+[INSTALL.md](INSTALL.md); the Linux version is [INSTALL-LINUX.md](INSTALL-LINUX.md). The full
+detail is in [../README.md](../README.md).
 
 ![The lab, first start](img/lab-boot.png)
 
 ## 1. Install these once
 
-| item | note |
-| --- | --- |
-| NVIDIA driver | [nvidia.com](https://www.nvidia.com/Download/index.aspx); check with `nvidia-smi` |
-| [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) | tick "Desktop development with C++" |
-| [CMake](https://cmake.org/download/) 3.24 or newer | tick "Add CMake to the system PATH" |
-| [Python](https://www.python.org/downloads/windows/) 3.11 or newer | tick "Add python.exe to PATH" |
-| [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) | by card, see below |
+| item | Windows | Linux |
+| --- | --- | --- |
+| NVIDIA driver | [nvidia.com](https://www.nvidia.com/Download/index.aspx); check with `nvidia-smi` | the distribution driver package |
+| C++ tools | [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/), tick "Desktop development with C++" | `sudo apt install build-essential` |
+| [CMake](https://cmake.org/download/) 3.24 or newer | tick "Add CMake to the system PATH" | `sudo apt install cmake` |
+| [Python](https://www.python.org/downloads/) 3.11 or newer | tick "Add python.exe to PATH" | `sudo apt install python3 python3-venv` |
+| Ninja | only for cards below compute 7.5 | `sudo apt install ninja-build` |
+| [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) | version by card, the one table is [GPU_LANES.md](GPU_LANES.md) | the NVIDIA apt repo, see [INSTALL-LINUX.md](INSTALL-LINUX.md) |
 
-Git is not needed. Keep about 10 GB of disk free for the build, and 25 GB more for a model.
+Keep about 10 GB of disk free for the build, and 25 GB more for a model. The CUDA toolkit depends on
+the card. RTX 30 is `86`, RTX 40 is `89`, RTX 50 is `120` with CUDA 13.0 or newer. RTX 20 is `75`.
+GTX 10 is `61` and needs CUDA 12.x only, because CUDA 13 has no code for it. Lanes `100` and up
+need CUDA 13.0 or newer.
 
-The CUDA toolkit depends on the card. RTX 30 is `86`, RTX 40 is `89`, RTX 50 is `120` with CUDA
-13.0 or newer. RTX 20 is `75`. GTX 10 is `61` and needs CUDA 12.x only, because CUDA 13 has no code
-for it.
+The tree that holds the lab is the development branch, `dev`. The public repository's default branch
+is `main`, and its Download ZIP gives an older program with no lab. Until `dev` is published, there
+is no public download of this program. A shallow clone is enough.
 
 Close and reopen the terminal after installing, so `PATH` is current. Then open the lab.
 
 ## 2. Build
 
-Double-click `hyper_lab.bat` (on Linux, run `./hyper_lab.sh` in a terminal). The lab opens on the
-first-start screen, reads this PC, picks the arch for the card and names any item that is missing.
-Press `Enter`. If the lab offers to add a few Python packages, press `Enter` there too. Press
-`Enter` again on the build step: the first build downloads about 36 MB of llama.cpp once, then
-compiles for this card only. When it finishes, press `Enter` and the lab opens the model folder
-step. Settings -> `P` optionally adds a `hyperlab` command on Windows, so later starts work from
-any terminal.
+From the `dev` tree, double-click `hyper_lab.bat`. On Linux run `chmod +x hyper_lab.sh` once if the
+executable bit was lost, then `./hyper_lab.sh`. The first run creates a private Python environment
+before the window appears: about 210 MB, at `%LOCALAPPDATA%\HyperStrata\venv` on Windows and at
+`${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv` on Linux. It needs network once and usually
+takes a few minutes; the console prints nothing while it works.
+
+The lab opens on a short first-start checklist with its own keys: press `b` to build, `e` for the
+Build page, `s` for Setup, or `esc` to close. `Enter` only closes the card. On the Build page, `B`
+builds and `S` starts the selected model. The first build downloads about 36 MB of llama.cpp once,
+then compiles for this card only. When it finishes, the lab opens the model folder step. Settings
+`P` optionally adds a `hyperlab` command; the lab does not edit PATH.
+
+On Linux the CUDA toolkit comes from the NVIDIA apt repo, and `python3-venv` is required. The exact
+steps are in [INSTALL-LINUX.md](INSTALL-LINUX.md).
 
 ## 3. Get a model file
 
@@ -54,19 +65,20 @@ or the parts in a folder of its own.
 ## 4. Add the folder
 
 1. `Tab` to Models.
-2. Press `O` to open the folder setup.
-3. Press `i` to add a folder, or `m` to type a path.
+2. Press `o` to open Setup.
+3. Press `a` to add a folder, `t` to type a path, or `b` to browse.
 4. `Enter` scans it. Files the engine cannot run are counted as skipped.
-5. `Enter` saves.
+5. `s` saves. Press `o` again to add a second folder.
 
 ## 5. Run
 
 `Tab` to Launchers, pick the model, press `Enter`. The first start writes the tokenizer pack and
-takes a little longer. The Server page then shows the load.
+takes a little longer. The Server page then shows the load. The shipped context setting is 131072
+tokens; the longest session measured here reached 71,274 tokens, and a full 128K run is unproven.
 
 ## 6. Talk to it
 
-Press `B` on the Server page. The chat page opens in your browser. Or type
+Press `o` on the Server page. The chat page opens in your browser. Or type
 `http://127.0.0.1:8080/` yourself.
 
 Any OpenAI or Anthropic client uses the same server at `http://127.0.0.1:8080/v1`.
@@ -77,16 +89,19 @@ Any OpenAI or Anthropic client uses the same server at `http://127.0.0.1:8080/v1
 - `Q` quits the lab. It asks, and it stops the model the lab started.
 - Closing the window without `Q` can leave a server on port 8080. Stop it with `X` first.
 
-The build, the model folders, the logs and the settings stay on disk.
+The build, the model folders, the logs and the settings stay on disk. The lab data folder is
+`hyper-lab`, beside the folder that holds the lab; `LAB_HOME` moves it.
 
 ## If something is wrong
 
 - The Build page says `STOP` and names a missing tool: install it, close the window, open it again.
 - The engine stops with "no code for" this card: the build arch does not match the card. Rebuild
   on Build with the card's value.
-- A model row says `missing`: the file moved. Models -> `O`, point at the new folder.
+- A model row says `missing`: the file moved. Models, `o`, point at the new folder.
 - An old launcher carries a flag the engine no longer takes: the server removes it, retries, and
   the lab drops it from the launcher. You see one line and the launcher is saved clean.
 
-Next: [INSTALL.md](INSTALL.md) for every click, [../README.md](../README.md) for every screen,
-[MODELS.md](MODELS.md) for the files and [BUILD.md](BUILD.md) for a manual build.
+Next: [INSTALL.md](INSTALL.md) for every Windows click, [INSTALL-LINUX.md](INSTALL-LINUX.md) for
+Linux, [../README.md](../README.md) for every screen, [MODELS.md](MODELS.md) for the files,
+[BUILD.md](BUILD.md) for a manual build, and [MAINTENANCE.md](MAINTENANCE.md) for update, move and
+uninstall.

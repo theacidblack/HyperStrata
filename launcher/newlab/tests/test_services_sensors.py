@@ -9,7 +9,7 @@ NEWLAB_DIR = Path(__file__).resolve().parents[1]
 if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
-from strata_lab.services import sensors  # noqa: E402
+from hyperlab.services import sensors  # noqa: E402
 
 ROW = "NVIDIA RTX 3060, 566.03, 52, 9600, 12288, 118.0, 170.0, 61\n"
 
@@ -56,7 +56,8 @@ def test_cpu_and_ram_come_from_injected_readers() -> None:
     assert round(cpu.ram_percent or 0) == 82
     assert cpu.cores_text() == "12 cores, 24 threads"
     assert cpu.temp_c is None
-    assert cpu.temp_reason == "not available from OS counters"
+    assert "not available" in cpu.temp_reason
+    assert "OS counters" not in cpu.temp_reason
 
 
 def test_missing_cpu_counters_keep_cpu_rows_na_with_reasons() -> None:

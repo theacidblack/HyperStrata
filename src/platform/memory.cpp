@@ -9,11 +9,13 @@
 #include <cstring>
 #else
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -170,25 +172,69 @@ bool read_ahead_enabled() { return false; }
 void advise_willneed(const void*, uint64_t) {}
 void advise_willneed(int, uint64_t, uint64_t) {}
 #else
+namespace {
+// The Linux default soft limit (ulimit -l, 8 MiB) is far below the arena, and mlock() is all-or-nothing per call.
+// Lift the soft limit to the hard one once, before the first lock; the hard limit still applies and nothing is
+// restored, so the raised soft limit is what the rest of the process inherits.
+void raise_memlock_limit_once() {
+    static const bool once = [] {
+        struct rlimit rl {};
+        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < rl.rlim_max) {
+            rl.rlim_cur = rl.rlim_max;
+            (void) setrlimit(RLIMIT_MEMLOCK, &rl);
+        }
+        return true;
+    }();
+    (void) once;
+}
+}  // namespace
+
 LockResult lock_resident(void* p, uint64_t bytes) {
     LockResult r;
     if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
-    if (mlock(p, bytes) != 0) { r.note = "mlock failed (raise ulimit -l)"; return r; }
+    raise_memlock_limit_once();
+    const uint64_t chunk = 1ull << 30;
+    uint8_t* base = (uint8_t*) p;
+    for (uint64_t off = 0; off < bytes; off += chunk) {
+        const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
+        if (mlock(base + off, (size_t) n) != 0) {
+            r.note = "mlock stopped at " + std::to_string((unsigned long long) (off >> 20)) + " of " +
+                     std::to_string((unsigned long long) (bytes >> 20)) + " MiB (error " +
+                     std::to_string(errno) + "; raise ulimit -l)";
+            r.ok = off > 0;
+            return r;
+        }
+        r.locked_bytes = off + n;
+    }
     r.ok = true;
-    r.locked_bytes = bytes;
-    r.note = "mlock";
+    r.note = "locked " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB via mlock";
     return r;
 }
 
 LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& regions) {
     LockResult r;
+    uint64_t total = 0;
+    for (const auto& g : regions) total += g.second;
+    if (total == 0) { r.note = "nothing to lock"; return r; }
+    raise_memlock_limit_once();
+    const uint64_t chunk = 1ull << 30;
     for (const auto& g : regions) {
-        if (g.first == nullptr || g.second == 0) continue;
-        if (mlock(g.first, g.second) != 0) { r.note = "mlock failed (raise ulimit -l)"; r.ok = r.locked_bytes > 0; return r; }
-        r.locked_bytes += g.second;
+        uint8_t* base = (uint8_t*) g.first;
+        for (uint64_t off = 0; off < g.second; off += chunk) {
+            const uint64_t n = g.second - off < chunk ? g.second - off : chunk;
+            if (mlock(base + off, (size_t) n) != 0) {
+                r.note = "mlock stopped after " + std::to_string((unsigned long long) (r.locked_bytes >> 20)) +
+                         " of " + std::to_string((unsigned long long) (total >> 20)) + " MiB (error " +
+                         std::to_string(errno) + "; raise ulimit -l)";
+                r.ok = r.locked_bytes > 0;
+                return r;
+            }
+            r.locked_bytes += n;
+        }
     }
-    r.ok = r.locked_bytes > 0;
-    r.note = r.ok ? "mlock of " + std::to_string(regions.size()) + " regions" : "nothing to lock";
+    r.ok = true;
+    r.note = "locked " + std::to_string((unsigned long long) (total >> 20)) + " MiB in " +
+             std::to_string(regions.size()) + " regions via mlock";
     return r;
 }
 

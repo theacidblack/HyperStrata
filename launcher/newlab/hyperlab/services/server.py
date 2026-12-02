@@ -1,0 +1,1013 @@
+"""Server lifecycle: start, stop, restart, health, port holders.
+
+The page never runs a shell command by hand.  Every process comes from the
+injected ``process_factory``; the default one starts ``serve/server.py`` with
+the run config written for the selected model.  Tests pass a fake factory, a
+fake HTTP getter and a fake port probe, so no engine and no server ever start.
+
+Nothing in this module touches a process another program owns: a port held by
+a foreign process is refused with its name and pid, never stopped.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+from .. import catalog, plan, platform
+from ..actions import ActionResult
+from . import catalog_store, gates, lane_advice, runconfig
+
+HEALTH_BUDGET_S = 1.5
+STARTUP_GRACE_S = 45.0
+HTTP_TIMEOUT_S = HEALTH_BUDGET_S
+UNLOAD_TIMEOUT_S = 20.0
+FEED_LINES = 400
+# Physical RAM kept back for Windows and the other programs on the PC.
+RAM_RESERVE_GIB = 2.0
+
+PortProbe = Callable[[int], bool]
+HolderLookup = Callable[[int], "PortHolder | None"]
+HttpGet = Callable[[str, float], tuple[int, str]]
+StageRunner = Callable[[list[str], Callable[[str], None] | None, str | None], int]
+
+
+# --------------------------------------------------------------------------
+# Small value types
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class PortHolder:
+    port: int
+    name: str
+    pid: int
+    command: str = ""
+
+    @property
+    def is_server(self) -> bool:
+        return bool(re.search(r"serve[\\/]server\.py", self.command))
+
+    def sentence(self) -> str:
+        name = self.name or "another program"
+        return f"port {self.port} is held by {name} (pid {self.pid}); the lab will not stop it"
+
+
+# The engine's own lines, read newest first.  The words a page may show come
+# from the run feed only; nothing here is guessed from the clock.
+_PHASE_PREFILL = re.compile(
+    r"^\s*read\s+([\d,]+)\s+/\s+([\d,]+)\s+[\d.]+ s\s+([\d.,]+|-)\s+tok/s"
+)
+_PHASE_ANSWER = re.compile(
+    r"^\s*(?:think|answer)\s+([\d,]+)\s+/\s+([\d,]+)\s+[\d.]+ s\s+([\d.,]+|-)\s+tok/s"
+)
+_PHASE_WRITE = re.compile(
+    r"^\s*write\s+([\d,]+)\s+/\s+([\d,]+)\s+[\d.]+ s\s+([\d.,]+|-)\s+tok/s"
+)
+_PHASE_DONE = re.compile(r"^\s*done\s|^\[hyper\] done:")
+_PHASE_READY = re.compile(r"^\s*ready\s|ready:\s+http")
+_PHASE_LOAD = re.compile(r"^\s*load\s|loading the model|reading the model")
+_PHASE_FAILED = re.compile(r"(?i)\bfatal\b|error:|out of memory|failed to|could not load")
+_PHASE_LEGACY_PREFILL = re.compile(
+    r"reading the prompt:\s*([\d,]+) of ([\d,]+) tokens"
+)
+_PHASE_LEGACY_ANSWER = re.compile(r"(thinking|answering):\s*(\d+) of ")
+
+
+def phase_of(lines: Any) -> str:
+    """One word for what the newest engine line says, or "" when it says none."""
+    newest = list(lines)[-FEED_LINES:]
+    for line in reversed(newest):
+        if _PHASE_PREFILL.search(line) or _PHASE_LEGACY_PREFILL.search(line):
+            return "prefill"
+        if (
+            _PHASE_ANSWER.search(line)
+            or _PHASE_WRITE.search(line)
+            or _PHASE_LEGACY_ANSWER.search(line)
+        ):
+            return "answering"
+        if _PHASE_DONE.search(line):
+            return "done"
+        if _PHASE_READY.search(line):
+            return "ready"
+        if _PHASE_LOAD.search(line):
+            return "loading"
+        if _PHASE_FAILED.search(line):
+            return "failed"
+    return ""
+
+
+@dataclass(frozen=True)
+class Health:
+    state: str  # ready | loading | failed | stopped | starting
+    detail: str
+    ok: bool = False
+    status_code: int | None = None
+    loaded: bool | None = None
+    ctx: int | None = None
+    model: str = ""
+    checked_at: float | None = None
+
+    def age_text(self, now: float | None = None) -> str:
+        if self.checked_at is None:
+            return "not checked"
+        age = max(0.0, (now if now is not None else time.monotonic()) - self.checked_at)
+        return f"{age:.0f} s ago"
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    state: str
+    detail: str
+    pid: int | None
+    port: int
+    model: str
+    run_file: Path | None
+    started_at: float | None
+    health: Health
+    log_path: Path | None
+    holder: PortHolder | None = None
+    phase: str = ""
+
+    @property
+    def alive(self) -> bool:
+        return self.pid is not None
+
+
+class ProcessHandle(Protocol):
+    """The four calls the lab needs from a child process."""
+
+    pid: int
+
+    def poll(self) -> int | None: ...
+
+    def terminate(self) -> None: ...
+
+    def wait(self, timeout: float | None = None) -> int | None: ...
+
+    def kill(self) -> None: ...
+
+
+# --------------------------------------------------------------------------
+# The real process and the real probes
+# --------------------------------------------------------------------------
+class SubprocessProcess:
+    """A ``subprocess.Popen`` child, in its own process group."""
+
+    def __init__(self, argv: list[str], cwd: str | None, log_path: Path | None) -> None:
+        self._log = None
+        kwargs: dict[str, Any] = {"cwd": cwd}
+        if log_path is not None:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._log = log_path.open("ab")
+            kwargs["stdout"] = self._log
+            kwargs["stderr"] = subprocess.STDOUT
+        kwargs.update(platform.process_group_kwargs())
+        kwargs["env"] = platform.child_env()
+        try:
+            self._popen = subprocess.Popen(argv, **kwargs)
+        except Exception:
+            if self._log is not None:
+                self._log.close()
+            raise
+        self.pid = int(self._popen.pid)
+
+    def poll(self) -> int | None:
+        return self._popen.poll()
+
+    def terminate(self) -> None:
+        platform.end_process_tree(self._popen)
+
+    def wait(self, timeout: float | None = None) -> int | None:
+        try:
+            return self._popen.wait(timeout=timeout)
+        finally:
+            if self._log is not None and self._popen.poll() is not None:
+                self._log.close()
+
+    def kill(self) -> None:
+        platform.end_process_tree(self._popen, force=True)
+        if self._log is not None:
+            try:
+                self._log.close()
+            except OSError:
+                pass
+
+
+def port_is_open(port: int, host: str = "127.0.0.1", timeout: float = 0.25) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            return sock.connect_ex((host, port)) == 0
+    except OSError:
+        return False
+
+
+def port_holder(port: int) -> PortHolder | None:
+    """Name the process listening on a port. Windows first, then POSIX."""
+    try:
+        if platform.is_windows():
+            return _holder_windows(port)
+        return _holder_posix(port)
+    except Exception:  # noqa: BLE001 - a missing tool must not hide the refusal
+        return PortHolder(port, "another program", 0)
+
+
+def _holder_windows(port: int) -> PortHolder | None:
+    out = _run_text(["netstat", "-ano", "-p", "tcp"])
+    pid = 0
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0].upper() != "TCP":
+            continue
+        local = parts[1]
+        if not local.endswith(f":{port}"):
+            continue
+        if parts[3].upper() != "LISTENING":
+            continue
+        try:
+            pid = int(parts[4])
+        except ValueError:
+            continue
+        break
+    if not pid:
+        return PortHolder(port, "another program", 0)
+    name = ""
+    command = ""
+    task = _run_text(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"])
+    for line in task.splitlines():
+        cells = [cell.strip('"') for cell in line.split('","')]
+        if len(cells) >= 2 and cells[1].isdigit():
+            name = cells[0]
+            break
+    return PortHolder(port, name or f"pid {pid}", pid, command)
+
+
+def _holder_posix(port: int) -> PortHolder | None:
+    out = _run_text(["ss", "-lptn", f"sport = :{port}"])
+    pattern = re.compile(r'users:\(\("([^"]*)",pid=(\d+)')
+    for line in out.splitlines():
+        match = pattern.search(line)
+        if not match:
+            continue
+        name = match.group(1)
+        pid = int(match.group(2))
+        return PortHolder(port, name or f"pid {pid}", pid)
+    return PortHolder(port, "another program", 0)
+
+
+def _run_text(argv: list[str]) -> str:
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=4, check=False)
+    except Exception:  # noqa: BLE001 - the holder is unknown, not fatal
+        return ""
+    return result.stdout or ""
+
+
+def run_stage(
+    argv: list[str],
+    on_line: Callable[[str], None] | None,
+    cwd: str | None,
+) -> int:
+    """Run one bounded stage (the tokenizer) and stream its own output."""
+    process = subprocess.Popen(
+        [str(part) for part in argv],
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        env=platform.child_env(),
+    )
+    assert process.stdout is not None
+    for line in process.stdout:
+        if on_line is not None:
+            on_line(line.rstrip("\r\n"))
+    return process.wait()
+
+
+def http_get(url: str, timeout: float = HTTP_TIMEOUT_S) -> tuple[int, str]:
+    """One GET with a whole-request budget. No redirects, no retries."""
+    request = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read(1 << 20).decode("utf-8", errors="replace")
+            return int(getattr(response, "status", 200)), body
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read(1 << 20).decode("utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            body = ""
+        return int(exc.code), body
+
+
+def model_need_gib(model: dict[str, Any]) -> float:
+    """The GGUF bytes a model needs, every shard counted, in GiB."""
+    path = Path(str(model.get("gguf") or ""))
+    if not path.is_file():
+        return 0.0
+    files = [path]
+    match = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", path.name, re.IGNORECASE)
+    if match:
+        prefix = path.name[: match.start()]
+        try:
+            shards = sorted(path.parent.glob(f"{prefix}-*-of-{match.group(2)}.gguf"))
+            files = shards or [path]
+        except OSError:
+            files = [path]
+    total = 0
+    for item in files:
+        try:
+            total += item.stat().st_size
+        except OSError:
+            pass
+    return total / (1024 ** 3)
+
+
+def memory_note(model: dict[str, Any], ram_gib: float) -> str:
+    """One sentence when the model will not fit in physical RAM, else ""."""
+    need = model_need_gib(model)
+    if ram_gib <= 0 or need <= 0:
+        return ""
+    if need <= ram_gib - RAM_RESERVE_GIB:
+        return ""
+    return (
+        f"this model needs {need:.0f} GB and this PC has {ram_gib:.0f} GB of RAM; "
+        "it will page to disk and be very slow"
+    )
+
+
+# --------------------------------------------------------------------------
+# The service
+# --------------------------------------------------------------------------
+class ServerService:
+    """One lab server at a time, with the run config and the log beside it."""
+
+    def __init__(
+        self,
+        lab: catalog.LabPaths | None = None,
+        *,
+        process_factory: Callable[[list[str], str | None, Path | None], ProcessHandle] | None = None,
+        http: HttpGet | None = None,
+        probe: PortProbe | None = None,
+        holder: HolderLookup | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        python: str | None = None,
+        stage_runner: StageRunner | None = None,
+        ram_gib: float | None = None,
+    ) -> None:
+        self.lab = lab or catalog.paths()
+        self._factory = process_factory or SubprocessProcess
+        self._http = http or http_get
+        self._probe = probe or port_is_open
+        self._holder = holder or port_holder
+        self._clock = clock
+        self._python = python or sys.executable
+        self._stage = stage_runner or run_stage
+        self._ram_gib = ram_gib
+        self._process: ProcessHandle | None = None
+        self._model: dict[str, Any] | None = None
+        self._run_file: Path | None = None
+        self._started_at: float | None = None
+        self._health = Health("stopped", "no server is running")
+        self._last_error = ""
+        self._holder_seen: PortHolder | None = None
+        self._unloading = False
+        self._unload_at: float | None = None
+        self.task_lines: list[str] = []
+        self.task_stage = ""
+        self._phase_key: tuple[str, int, int] | None = None
+        self._phase_word = ""
+
+    # --- paths ---------------------------------------------------------
+    def update_paths(self, lab: catalog.LabPaths) -> bool:
+        """Follow a Settings save, unless this service owns a live process."""
+        if self.is_alive():
+            return False
+        self.lab = lab
+        return True
+
+    @property
+    def port(self) -> int:
+        return int((self._model or {}).get("port") or 8080)
+
+    @property
+    def model_name(self) -> str:
+        model = self._model or {}
+        return str(model.get("title") or model.get("name") or model.get("id") or "")
+
+    @property
+    def run_file(self) -> Path | None:
+        return self._run_file
+
+    def log_path(self) -> Path | None:
+        if self._run_file is not None:
+            return self.lab.logs_dir / f"{self._run_file.stem}.log"
+        if not str((self._model or {}).get("id") or ""):
+            return None
+        return self.lab.logs_dir / f"{runconfig.model_stem(self._model or {})}.log"
+
+    # --- tokenizer pack -------------------------------------------------
+    def packs_root(self) -> Path:
+        return self.lab.lab_home / "packs"
+
+    def pack_key(self, model: dict[str, Any]) -> str:
+        raw = str(model.get("id") or "")
+        if not raw:
+            raw = Path(str(model.get("gguf") or "")).stem
+        if not raw:
+            raw = str(model.get("family") or "")
+        key = re.sub(r"[^A-Za-z0-9_-]+", "_", raw).strip("_")
+        return key or "model"
+
+    def pack_dir(self, model: dict[str, Any]) -> Path:
+        return self.packs_root() / self.pack_key(model)
+
+    def tokenizer_dir(self, model: dict[str, Any]) -> Path:
+        return self.pack_dir(model) / "tokenizer"
+
+    def pack_ready(self, model: dict[str, Any]) -> bool:
+        folder = self.tokenizer_dir(model)
+        if not folder.is_dir():
+            return False
+        names = {item.name.lower() for item in folder.iterdir()}
+        needed = {"vocab.json", "token_type.json", "tokenizer.json"}
+        if not needed <= names:
+            return False
+        return "merges.txt" in names or "merges.json" in names
+
+    def pack_stale(self, model: dict[str, Any]) -> bool:
+        vocab = self.tokenizer_dir(model) / "vocab.json"
+        gguf = Path(str(model.get("gguf") or ""))
+        try:
+            if not vocab.is_file():
+                return True
+            if not gguf.is_file():
+                return False
+            return vocab.stat().st_mtime < gguf.stat().st_mtime
+        except OSError:
+            return False
+
+    # --- the run feed ---------------------------------------------------
+    def engine_log_path(self) -> Path | None:
+        model_id = str((self._model or {}).get("id") or "")
+        if not model_id:
+            return None
+        return self.lab.logs_dir / f"{runconfig.model_stem(self._model or {})}.engine.log"
+
+    def feed_lines(self, max_lines: int = FEED_LINES) -> list[str]:
+        """The run's own logs: the engine's lines first, then the server's.
+
+        The engine log is the one that carries ``load: 42% (weights)``; the
+        server log is the one that says the port answered.  Both are read so a
+        load view can show the engine's percentage while the server starts.
+        """
+        lines: list[str] = []
+        for path in (self.engine_log_path(), self.log_path()):
+            text = catalog.tail_text(path, max_lines=max_lines)
+            lines.extend(line for line in text.splitlines() if line.strip())
+        if lines:
+            return lines[-max_lines:]
+        return [line for line in self.task_lines if line.strip()][-max_lines:]
+
+    def phase(self) -> str:
+        """loading, ready, prefill, answering, done, failed or stopped."""
+        if not self.is_alive():
+            if self._unloading:
+                self._poll_unload()
+            if self._last_error:
+                return "failed"
+            return "stopped"
+        word = self._cached_phase()
+        if word:
+            return word
+        if self._health.state == "ready":
+            return "ready"
+        return "loading"
+
+    def _cached_phase(self) -> str:
+        """phase_of over the run feed, once per file write, not once per tick."""
+        path = self.log_path()
+        key: tuple[str, int, int] | None = None
+        if path is not None:
+            try:
+                stat = path.stat()
+                key = (str(path), stat.st_size, stat.st_mtime_ns)
+            except OSError:
+                key = None
+        if key is not None and key == self._phase_key:
+            return self._phase_word
+        word = phase_of(self.feed_lines())
+        if key is not None:
+            self._phase_key = key
+            self._phase_word = word
+        return word
+
+    # --- models --------------------------------------------------------
+    def models(self) -> list[dict[str, Any]]:
+        for path in (self.lab.runtime_models_file, self.lab.models_file):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            except Exception:  # noqa: BLE001 - a missing file is an empty list
+                continue
+            rows = raw.get("models") if isinstance(raw, dict) else None
+            if isinstance(rows, list):
+                return [row for row in rows if isinstance(row, dict)]
+        return []
+
+    def host_ram_gib(self) -> float:
+        """Physical RAM: the injected number in tests, else this PC's."""
+        if self._ram_gib is not None:
+            return float(self._ram_gib)
+        try:
+            return float(plan._detect_ram_gib())  # noqa: SLF001 - one host probe
+        except Exception:  # noqa: BLE001 - an unknown RAM is no warning
+            return 0.0
+
+    def memory_note(self, model: dict[str, Any]) -> str:
+        """The pre-start RAM sentence for this model, or "" when it fits."""
+        return memory_note(model, self.host_ram_gib())
+
+    def select_model(self, model_id: str | None = None) -> dict[str, Any] | None:
+        """The running one, else the newest run's model, else the first row."""
+        rows = self.models()
+        if not rows:
+            return None
+        if model_id:
+            for row in rows:
+                if str(row.get("id")) == model_id:
+                    return row
+            return None
+        newest = catalog.newest_run(self.lab)
+        if newest is not None:
+            stem = newest.stem
+            for row in rows:
+                if str(row.get("id")) == stem:
+                    self._run_file = newest
+                    return row
+        return rows[0]
+
+    # --- lifecycle -----------------------------------------------------
+    def is_alive(self) -> bool:
+        if self._process is None:
+            return False
+        code = self._process.poll()
+        if code is None:
+            return True
+        self._last_error = self._crash_line(code)
+        self._health = Health("failed", self._last_error)
+        self._process = None
+        return False
+
+    def _crash_line(self, code: int | None) -> str:
+        log = self.log_path()
+        if log is not None:
+            for line in reversed(catalog.tail_text(log, max_lines=40).splitlines()):
+                if line.strip():
+                    return f"the server exited (code {code}); last line: {line.strip()}"
+        return f"the server exited (code {code})"
+
+    def start(
+        self,
+        model: dict[str, Any] | None = None,
+        *,
+        on_line: Callable[[str], None] | None = None,
+        confirm: bool = False,
+    ) -> ActionResult:
+        if self.is_alive():
+            return ActionResult(False, f"a server is already running (pid {self._process.pid})")
+        if model is None:
+            model = self.select_model()
+        if not model:
+            return ActionResult(False, "no model is selected; add one on the Models page first")
+        model = dict(model)
+        # One precondition before any process starts: a model larger than this
+        # PC's RAM pages to disk.  The sentence is the question; the caller
+        # passes confirm=True once the user has answered it.
+        note = self.memory_note(model)
+        if note and not confirm:
+            self._last_error = note
+            self._health = Health("failed", note)
+            return ActionResult(False, note)
+        model_id = str(model.get("id") or model.get("name") or "model")
+        port = int(model.get("port") or 8080)
+        if self._probe(port):
+            holder = self._holder(port)
+            self._holder_seen = holder
+            self._health = Health("failed", holder.sentence() if holder else
+                                  f"port {port} is in use; the lab will not stop it")
+            return ActionResult(False, self._health.detail, data=holder)
+        self.task_lines = []
+        self._note_lane_advice(model)
+        tokenizer = self._run_tokenizer_stage(model, on_line)
+        if isinstance(tokenizer, ActionResult):
+            return tokenizer
+        self.task_stage = "server"
+        run_file = self._write_run_config(model, model_id, tokenizer)
+        stem = run_file.stem
+        server = self.lab.dev_root / "serve" / "server.py"
+        if not server.is_file():
+            return ActionResult(False, f"the server script is missing: {server}")
+        log = self.lab.logs_dir / f"{stem}.log"
+        self._rotate_run_log(log, stem)
+        self._note_task(f"server: serve/server.py --engine strata --config {run_file.name}")
+        argv = [
+            self._python,
+            str(Path("serve") / "server.py"),
+            "--engine",
+            "strata",
+            "--config",
+            str(run_file),
+        ]
+        try:
+            process = self._factory(argv, str(self.lab.dev_root), log)
+        except Exception as exc:  # noqa: BLE001 - report, never raise into a key
+            return ActionResult(False, f"the server did not start: {exc}")
+        self._process = process
+        self._model = model
+        self._run_file = run_file
+        self._started_at = self._clock()
+        self._last_error = ""
+        self._holder_seen = None
+        self._unloading = False
+        self._unload_at = None
+        self._health = Health(
+            "starting", "waiting for the server", checked_at=self._clock()
+        )
+        return ActionResult(
+            True,
+            f"started {self.model_name or model_id} on port {port} (pid {process.pid})",
+            data=Snapshot(
+                "starting",
+                "waiting for the server",
+                process.pid,
+                port,
+                self.model_name,
+                run_file,
+                self._started_at,
+                self._health,
+                log,
+            ),
+        )
+
+    def _run_tokenizer_stage(
+        self,
+        model: dict[str, Any],
+        on_line: Callable[[str], None] | None,
+    ) -> Path | None | ActionResult:
+        """Build the model's tokenizer pack when it is missing or stale."""
+        if self.pack_ready(model) and not self.pack_stale(model):
+            return self.tokenizer_dir(model)
+        gguf = Path(str(model.get("gguf") or ""))
+        if not gguf.is_file():
+            self._note_task("tokenizer: skipped, the model file is missing")
+            return None
+        self.task_stage = "tokenizer"
+        pack = self.pack_dir(model)
+        tokenizer = self.tokenizer_dir(model)
+        self._note_task(f"tokenizer: python tools/strata_tokenizer.py --gguf {gguf.name}")
+        argv = [
+            self._python,
+            "-u",
+            str(Path("tools") / "strata_tokenizer.py"),
+            "--gguf",
+            str(gguf),
+            "--out",
+            str(pack),
+        ]
+
+        def relay(line: str) -> None:
+            self._note_task(line)
+            if on_line is not None:
+                on_line(line)
+
+        try:
+            code = self._stage(argv, relay, str(self.lab.dev_root))
+        except Exception as exc:  # noqa: BLE001 - report, never raise into a key
+            message = f"the tokenizer stage did not run: {exc}"
+            self._note_task(message)
+            return ActionResult(False, message)
+        if code != 0:
+            message = f"the tokenizer stage exited (code {code})"
+            self._last_error = message
+            self._note_task(message)
+            return ActionResult(False, message)
+        self._note_task("tokenizer: pack ready")
+        return tokenizer
+
+    def _note_task(self, line: str) -> None:
+        self.task_lines.append(line)
+        if len(self.task_lines) > FEED_LINES:
+            self.task_lines = self.task_lines[-FEED_LINES:]
+
+    def _note_lane_advice(self, model: dict[str, Any]) -> None:
+        """H05: the lane's cache advice reaches the run feed as note or warn."""
+        build = catalog.load_build(self.lab)
+        try:
+            ctx = int(float(str(model.get("ctx") or 0)))
+        except (TypeError, ValueError):
+            ctx = 0
+        advice = lane_advice.lane_advice(build.lane, model.get("kv") or "q4_0", ctx)
+        if advice.kv_note:
+            tag = "warn" if advice.warn else "note"
+            self._note_task(f"{tag}  {advice.kv_note}")
+
+    def _rotate_run_log(self, log: Path, model_id: str) -> None:
+        """Keep the last run as <id>.previous.log; the new run starts empty."""
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            runconfig.rotate_run_log(log)
+            log.write_text("", encoding="utf-8")
+        except OSError:
+            pass
+
+    def stop(self) -> ActionResult:
+        if not self.is_alive():
+            self._process = None
+            self._health = Health("stopped", "no server is running")
+            return ActionResult(False, "no server is running")
+        process = self._process
+        assert process is not None
+        pid = process.pid
+        holder = self._holder(self.port) if self._probe(self.port) else None
+        if holder is not None and holder.pid and holder.pid != pid and not holder.is_server:
+            self._holder_seen = holder
+            self._last_error = holder.sentence()
+            self._health = Health("failed", self._last_error)
+            return ActionResult(False, self._last_error, data=holder)
+        try:
+            process.terminate()
+            process.wait(timeout=10)
+        except Exception as exc:  # noqa: BLE001 - a stubborn child is killed
+            try:
+                process.kill()
+                process.wait(timeout=5)
+            except Exception:  # noqa: BLE001 - the child is gone or cannot be reaped
+                return ActionResult(False, f"the server (pid {pid}) did not stop: {exc}")
+        self._process = None
+        self._unloading = True
+        self._unload_at = self._clock()
+        self._health = Health("unloading", "waiting for the port to clear")
+        return ActionResult(True, f"stopped the server (pid {pid})")
+
+    def _poll_unload(self, allow_probe: bool = False) -> None:
+        """Finish the unload on the clock, and only probe when the caller allows.
+
+        A poll from the screen tick passes no probe: a port check is a socket
+        call and can take as long as the program holding the port makes it
+        take, so it belongs on a worker.  ``check_unload`` is that worker.
+        """
+        if not self._unloading:
+            return
+        elapsed = self._clock() - (self._unload_at or self._clock())
+        if elapsed >= UNLOAD_TIMEOUT_S:
+            self._finish_unload()
+            return
+        if not allow_probe:
+            return
+        try:
+            open_port = bool(self._probe(self.port))
+        except Exception:  # noqa: BLE001 - an unreachable probe is a free port
+            open_port = False
+        if not open_port:
+            self._finish_unload()
+
+    def _finish_unload(self) -> None:
+        self._unloading = False
+        self._unload_at = None
+        self._health = Health("stopped", "the server was stopped")
+
+    def check_unload(self) -> Snapshot:
+        """Probe the port once, on a worker, and report the new state."""
+        self._poll_unload(allow_probe=True)
+        return self.snapshot()
+
+    def restart(self) -> ActionResult:
+        model = self._model or self.select_model()
+        if self.is_alive():
+            stopped = self.stop()
+            if not stopped.ok:
+                return stopped
+        if model is None:
+            return ActionResult(False, "no model is selected; add one on the Models page first")
+        return self.start(model)
+
+    # --- health --------------------------------------------------------
+    def check_health(self) -> Health:
+        now = self._clock()
+        if not self.is_alive():
+            if self._unloading:
+                self._poll_unload(allow_probe=True)
+            elif not self._last_error:
+                self._health = Health("stopped", "no server is running", checked_at=now)
+            return self._health
+        url = f"http://127.0.0.1:{self.port}/health"
+        try:
+            code, body = self._http(url, HEALTH_BUDGET_S)
+        except Exception as exc:  # noqa: BLE001 - a refused socket is a state, not a crash
+            elapsed = now - (self._started_at or now)
+            if elapsed < STARTUP_GRACE_S:
+                state, detail = "starting", "waiting for the server"
+            else:
+                state, detail = "failed", f"/health did not answer ({type(exc).__name__})"
+            self._health = Health(state, detail, checked_at=now)
+            return self._health
+        payload: dict[str, Any] = {}
+        try:
+            parsed = json.loads(body)
+            payload = parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            payload = {}
+        loaded = payload.get("loaded")
+        ctx = payload.get("max_context")
+        model = str(payload.get("model") or self.model_name)
+        if code == 200 and loaded is True:
+            self._health = Health(
+                "ready",
+                f"/health 200  {self.model_name or model}",
+                True,
+                code,
+                True,
+                int(ctx) if isinstance(ctx, int) else None,
+                model,
+                now,
+            )
+        elif code == 200:
+            self._health = Health(
+                "loading",
+                "/health 200  loaded false",
+                True,
+                code,
+                False,
+                int(ctx) if isinstance(ctx, int) else None,
+                model,
+                now,
+            )
+        else:
+            self._health = Health(
+                "failed",
+                f"/health {code}",
+                False,
+                code,
+                bool(loaded) if loaded is not None else None,
+                int(ctx) if isinstance(ctx, int) else None,
+                model,
+                now,
+            )
+        return self._health
+
+    def snapshot(self) -> Snapshot:
+        self._poll_unload()
+        alive = self.is_alive()
+        state = self._health.state
+        if not alive:
+            if self._last_error:
+                state = "failed"
+            elif self._unloading:
+                state = "unloading"
+            else:
+                state = "stopped"
+        return Snapshot(
+            state=state,
+            detail=self._health.detail or self._last_error,
+            pid=self._process.pid if self._process is not None else None,
+            port=self.port,
+            model=self.model_name,
+            run_file=self._run_file or catalog.newest_run(self.lab),
+            started_at=self._started_at,
+            health=self._health,
+            log_path=self.log_path(),
+            holder=self._holder_seen,
+            phase=self.phase(),
+        )
+
+    def running_model_id(self) -> str:
+        if not self.is_alive():
+            return ""
+        return str((self._model or {}).get("id") or "")
+
+    def status_word(self) -> str:
+        return self.snapshot().state.upper()
+
+    def health_age_text(self) -> str:
+        checked = self._health.checked_at
+        if checked is None:
+            return "not checked"
+        return f"{max(0.0, self._clock() - checked):.0f} s ago"
+
+    # --- run config ----------------------------------------------------
+    def _write_run_config(
+        self,
+        model: dict[str, Any],
+        model_id: str,
+        tokenizer: Path | None = None,
+    ) -> Path:
+        model = dict(model)
+        model.setdefault("id", model_id)
+        # C13: apply the engine's gate notes before this config is written.
+        try:
+            rows = catalog_store.load_catalog(self.lab).rows
+            gates.apply_gate_results(self.lab, rows=rows)
+            for item in rows:
+                if str(item.get("id") or "") == str(model.get("id") or ""):
+                    model = dict(item)
+                    model.setdefault("id", model_id)
+                    break
+        except Exception:  # noqa: BLE001 - a bad note never stops a start
+            pass
+        notes: list[str] = []
+        config = runconfig.build_run_config(
+            model,
+            self.lab,
+            preset=str(model.get("preset") or ""),
+            notes=notes,
+        )
+        for note in notes:
+            self._note_task(note)
+        if tokenizer is not None:
+            config["tokenizer"] = str(tokenizer)
+        stem = runconfig.model_stem(model)
+        config["log"] = str(self.lab.logs_dir / f"{stem}.engine.log")
+        config.setdefault("exe", str(self.lab.engine_file))
+        config.setdefault("cwd", str(self.lab.dev_root))
+        self.lab.run_dir.mkdir(parents=True, exist_ok=True)
+        path = runconfig.run_config_path(self.lab, model)
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        os.replace(temp, path)
+        return path
+
+    # --- display helpers ----------------------------------------------
+    def started_text(self) -> str:
+        if self._started_at is None:
+            return "--"
+        now = self._clock()
+        seconds = max(0, int(now - self._started_at))
+        hours, rest = divmod(seconds, 3600)
+        minutes, secs = divmod(rest, 60)
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+
+    def last_run_text(self) -> str:
+        run = self._run_file or catalog.newest_run(self.lab)
+        if run is None:
+            return "--"
+        try:
+            stamp = datetime.fromtimestamp(run.stat().st_mtime).strftime("%d %b %H:%M:%S")
+        except OSError:
+            stamp = ""
+        return f"{run.name}  {stamp}".strip()
+
+
+# --------------------------------------------------------------------------
+# One service for the live app (the shell mounts pages without arguments)
+# --------------------------------------------------------------------------
+_SERVICE: ServerService | None = None
+
+
+def get_service(lab: catalog.LabPaths | None = None) -> ServerService:
+    global _SERVICE
+    if _SERVICE is None:
+        _SERVICE = ServerService(lab)
+    return _SERVICE
+
+
+def install_service(service: ServerService | None) -> None:
+    """Replace the shared service; ``None`` builds a fresh one on next use."""
+    global _SERVICE
+    _SERVICE = service
+
+
+def reset_service() -> None:
+    install_service(None)
+
+
+__all__ = [
+    "FEED_LINES",
+    "HEALTH_BUDGET_S",
+    "Health",
+    "PortHolder",
+    "ServerService",
+    "Snapshot",
+    "UNLOAD_TIMEOUT_S",
+    "get_service",
+    "http_get",
+    "install_service",
+    "memory_note",
+    "model_need_gib",
+    "phase_of",
+    "port_holder",
+    "port_is_open",
+    "reset_service",
+    "run_stage",
+]

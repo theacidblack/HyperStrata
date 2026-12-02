@@ -1,13 +1,39 @@
 # Make a launcher
 
-A launcher starts the server and the engine with your settings. One launcher is two files:
+A launcher starts the server and the engine with your settings. On the no-UI path it is two files:
 
 - a **JSON config** with the engine flags and the sampling settings;
 - a **batch file** (Windows) or shell script (Linux) that starts the server.
 
-The lab writes both for you on Windows and on Linux. A hand-written launcher is the same pair;
-on Linux the script keeps its name and ends in `.sh`. Use this page when you write a launcher by
-hand.
+## Use the lab
+
+The lab is the normal path on every OS. It keeps the same settings, writes the run config itself
+and starts the server for you. Start it with `hyper_lab.bat` on Windows, `hyper_lab.sh` on Linux
+or `hyper_lab.command` on macOS. On macOS the lab opens, but the engine cannot be built or run:
+it is CUDA only. Then:
+
+1. On Models, press `o` and scan the folder that holds your GGUF files. The scan reads headers
+   only and adds a row for each supported family.
+2. Press `Enter` to edit the selected row: context, KV format, sampling and the other fields.
+3. On the Build page, press `S` to start. The lab builds the tokenizer pack if it is missing, writes
+   the run config, then starts `serve/server.py --engine strata`.
+
+The lab writes its run config into its data folder, `hyper-lab/run/`, and its logs into
+`hyper-lab/logs/`. It never writes a launcher into the repository. Accept the confirmed values
+unless you have a reason to change them: context 131072 and KV `q4_0` are the tested defaults.
+
+The rest of this page is the no-UI path. It is for a PC with no interactive desktop, a script, or
+a launcher you want to keep by hand. It writes the same JSON and starts the same server.
+
+The lab has no export command. `hyper-lab/models.json` and `hyper-lab/run/<id>.json` hold absolute
+paths for this PC: the model, the engine, the tokenizer and the log. Copying either file to another
+PC needs every one of those paths edited there. The hand-written JSON and start script below are
+the portable route.
+
+## The no-UI path
+
+A hand-written launcher is the same pair: a JSON config and a start script. On Linux the script
+keeps its name and ends in `.sh`. Use the sections below when you write one by hand.
 
 ## Canonical launcher per arch
 
@@ -44,7 +70,8 @@ The server needs the model's tokenizer as a small folder. Make it from the GGUF 
 python tools\strata_tokenizer.py --gguf "path\to\model.gguf" --out "packs\my-model"
 ```
 
-The result is `packs\my-model\tokenizer`. Point the config at that folder.
+On Linux use `python3 tools/strata_tokenizer.py --gguf "path/to/model.gguf" --out "packs/my-model"`.
+The result is `packs/my-model/tokenizer`. Point the config at that folder.
 
 ## 2. Make the expert profile (optional)
 
@@ -153,7 +180,9 @@ the message.
 ### Pictures
 
 For a model with an mmproj file, add a `vision` block. The encoder always runs on the CPU, in RAM,
-never on the GPU, for every family, so there is no `"gpu"` key to set.
+never on the GPU, for every family, so there is no `"gpu"` key to set. The lab builds the picture
+encoder on Windows only; on Linux the engine builds without it, so the no-UI path below is the way
+to use pictures there.
 
 ```json
 "vision": {
@@ -178,6 +207,8 @@ never on the GPU, for every family, so there is no `"gpu"` key to set.
 ```bat
 python serve\server.py --engine strata --config "settings\qwen36-q4.json" --port 8080
 ```
+
+On Linux use `python3 serve/server.py --engine strata --config "settings/qwen36-q4.json" --port 8080`.
 
 Watch the window. The last lines must say `loaded in ...` and `ready: http://127.0.0.1:8080/v1`.
 The model loads and the page is available at http://127.0.0.1:8080/, but it does not open by itself.
@@ -207,6 +238,25 @@ exit /b 0
 - Close that window to stop both.
 - If port 8080 is busy, stop the other server first. The server reads `127.0.0.1` only by
   default.
+
+On Linux, save the same start as `run-qwen36.sh` and make it executable:
+
+```sh
+#!/bin/sh
+set -eu
+GGUF="<models>/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
+CFG="$(dirname "$0")/settings/qwen36-q4.json"
+[ -f "$GGUF" ] || { echo "[FAIL] missing model: $GGUF"; exit 1; }
+[ -f "$CFG" ] || { echo "[FAIL] missing config: $CFG"; exit 1; }
+cd "$(dirname "$0")"
+exec python3 -u serve/server.py --engine strata --config "$CFG" --port 8080
+```
+
+`chmod +x run-qwen36.sh`, then run `./run-qwen36.sh`. Close the terminal or press Ctrl+C to stop
+the server and the engine together.
+
+The config block above uses a Windows engine path. On Linux it must say `"exe": "build/hyper"` with
+no `.exe`, as noted in section 3.
 
 ## 6. Use the API
 

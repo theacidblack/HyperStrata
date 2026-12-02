@@ -286,6 +286,43 @@ def test_enter_starts_the_server_with_the_run_config_in_one_action(
     run(check())
 
 
+def test_the_ram_answer_starts_the_model_with_the_confirmation(
+    tmp_path: Path,
+) -> None:
+    """C2: the RAM question's Start must reach start(confirm=True)."""
+    lab = make_lab(tmp_path)
+    svc, _events, calls = service(lab)
+    svc.memory_note = lambda model: (
+        "this model needs 21 GB and this PC has 16 GB of RAM"
+    )
+    seen: list = []
+    real_start = svc.start
+
+    def spy_start(model=None, **kwargs):
+        seen.append(bool(kwargs.get("confirm")))
+        return real_start(model, **kwargs)
+
+    svc.start = spy_start
+    page = page_for(svc)
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert type(page.app.screen).__name__ == "Dialog"
+            assert "21 GB" in str(page.app.screen.query_one(".dialog-body").render())
+            assert calls == []
+            await pilot.press("y")
+            await pilot.pause(0.4)
+            assert seen == [True]
+            assert len(calls) == 1, calls
+            assert page.last_message.startswith("started")
+
+    run(check())
+
+
 def test_x_stops_the_server_only_after_the_confirm(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
     svc, events, _calls = service(lab)
@@ -997,7 +1034,8 @@ def test_a_failed_launch_says_one_sentence_and_the_page_is_ready_to_retry(
             await pilot.pause(0.4)
             assert type(page.app.screen).__name__ == "Screen"
             assert page.last_message == "the server did not start: no python here"
-            assert page.rows and page.rows[0].state in ("ready", "stopped")
+            # C3: a factory that raises leaves a failed row, not a stuck load.
+            assert page.rows and page.rows[0].state == "failed", page.rows
             # The page is not stuck: the next Enter tries again.
             await pilot.press("enter")
             await pilot.pause(0.3)

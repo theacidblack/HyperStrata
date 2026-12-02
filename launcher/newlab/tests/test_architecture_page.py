@@ -394,6 +394,36 @@ def test_h_l_keeps_the_report_and_the_selected_row_in_view(tmp_path: Path) -> No
     asyncio.run(check())
 
 
+def test_the_keys_it_names_are_the_keys_it_binds(tmp_path: Path) -> None:
+    """Help, hint and footer agree: no advertised key without a handler."""
+    from hyperlab import keymap
+    from hyperlab.app import HyperLab
+
+    bindings = {str(row.key): row.action for row in ArchitecturePage.BINDINGS}
+    named = {
+        row.key: row.action
+        for row in keymap.screen_keys("architecture")
+        if row.key not in keymap.RESERVED_APP_KEYS
+    }
+    assert bindings == named
+    assert bindings == {"h": "previous_model", "l": "next_model"}
+    # Every binding the page shows has a handler behind it.
+    for action in bindings.values():
+        assert callable(getattr(ArchitecturePage, f"action_{action}", None)), action
+    # The page never takes a shell key; the footer's keys stay the shell's.
+    assert set(bindings).isdisjoint(keymap.RESERVED_APP_KEYS)
+    shell = {str(row.key) for row in HyperLab.BINDINGS}
+    for key in ("w", "s", "a", "d", "enter", "backspace"):
+        assert key in shell, key
+    assert "question_mark" in shell
+    # The selection hint names the keys the page binds.
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path)
+    page = ArchitecturePage(lab)
+    page.reload()
+    assert "h/l" in page.selection_hint()
+
+
 def test_architecture_page_renders_at_both_sizes(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
     seed(lab, tmp_path)

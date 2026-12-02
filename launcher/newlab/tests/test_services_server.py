@@ -7,6 +7,7 @@ and the holder lookup are all injected.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -14,7 +15,11 @@ from pathlib import Path
 NEWLAB_DIR = Path(__file__).resolve().parents[1]
 if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
 
+from gguf_stub import write_gguf  # noqa: E402
 from hyperlab import catalog  # noqa: E402
 from hyperlab.services import server as server_module  # noqa: E402
 from hyperlab.services.server import (  # noqa: E402
@@ -58,6 +63,12 @@ def make_lab(tmp_path: Path) -> catalog.LabPaths:
     engine = dev / "build" / "hyper.exe"
     engine.parent.mkdir(parents=True, exist_ok=True)
     engine.write_bytes(b"engine")
+    write_gguf(tmp_path / "model.gguf", "qwen35moe")
+    # A ready tokenizer pack, so a start goes straight to the process.
+    pack = home / "packs" / "qwen-test" / "tokenizer"
+    pack.mkdir(parents=True, exist_ok=True)
+    for name in ("vocab.json", "token_type.json", "tokenizer.json", "merges.txt"):
+        (pack / name).write_text("{}", encoding="utf-8")
     models = home / "models.json"
     models.write_text(
         json.dumps(
@@ -225,8 +236,6 @@ def test_start_warns_once_when_the_model_needs_more_ram(
     monkeypatch.setattr(server_module, "model_need_gib", lambda model: 21.0)
 
     def make(ram_gib: float, where: Path):
-        (where / "model.gguf").parent.mkdir(parents=True, exist_ok=True)
-        (where / "model.gguf").write_bytes(b"gguf")
         lab = make_lab(where)
         events: list = []
         calls: list = []
@@ -364,3 +373,141 @@ def test_a_started_server_reads_loading_before_any_health_probe(tmp_path: Path) 
     assert calls, "the server process was started"
     assert svc.snapshot().state == "loading"
     assert svc.status_word() == "LOADING"
+
+
+# --------------------------------------------------------------------------
+# The start path's own refusals and the failed-run clear
+# --------------------------------------------------------------------------
+def test_a_factory_that_raises_leaves_a_failed_state_with_a_detail(
+    tmp_path: Path,
+) -> None:
+    """C3: an app-pushed load view must finish at once, not after 180 s."""
+
+    def boom(argv, cwd, log):
+        raise OSError("no python here")
+
+    svc, _events, _calls = service(
+        tmp_path, lambda url, timeout: (200, "{}"), factory=boom
+    )
+    result = svc.start()
+    assert result.ok is False
+    assert "no python here" in result.message
+    snap = svc.snapshot()
+    assert snap.state == "failed"
+    assert snap.detail
+    assert "no python here" in snap.detail
+
+
+def test_a_retry_clears_the_previous_failure_before_the_tokenizer_runs(
+    tmp_path: Path,
+) -> None:
+    """C4: the load view is pushed before start, so the old error goes first."""
+    svc, _events, _calls = service(tmp_path, lambda url, timeout: (200, "{}"))
+    svc._last_error = "the server did not start: old news"  # noqa: SLF001
+    svc._health = server_module.Health("failed", svc._last_error)  # noqa: SLF001
+    seen: list = []
+
+    def stage(argv, on_line, cwd):
+        seen.append(svc.snapshot().state)
+        return 0
+
+    svc._stage = stage  # noqa: SLF001 - the tokenizer stage stand-in
+    # A stale pack forces the stage, which then reads the state a load view sees.
+    vocab = tmp_path / "lab" / "packs" / "qwen-test" / "tokenizer" / "vocab.json"
+    vocab.write_text("{}", encoding="utf-8")
+    gguf = tmp_path / "model.gguf"
+    os.utime(vocab, (gguf.stat().st_atime, gguf.stat().st_mtime - 10))
+    started = svc.start()
+    assert started.ok, started.message
+    assert seen == ["stopped"], seen
+    assert svc.snapshot().state == "loading"
+
+
+def test_a_failed_run_can_be_cleared_without_a_start(tmp_path: Path) -> None:
+    """H2: the clear drops the error, the health word and the phase cache."""
+    svc, _events, _calls = service(tmp_path, lambda url, timeout: (200, "{}"))
+    svc._last_error = "the server exited (code 1)"  # noqa: SLF001
+    svc._health = server_module.Health("failed", svc._last_error)  # noqa: SLF001
+    svc._phase_word = "failed"  # noqa: SLF001
+    assert svc.snapshot().state == "failed"
+
+    cleared = svc.clear_failure()
+    assert cleared.ok, cleared.message
+    snap = svc.snapshot()
+    assert snap.state == "stopped"
+    assert snap.detail == "no server is running"
+    assert svc.status_word() == "STOPPED"
+
+
+def test_the_port_holder_carries_the_command_so_an_own_server_is_known(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """H3: a stale serve/server.py on the port is recognised, not refused."""
+    netstat = "  TCP    127.0.0.1:8099    0.0.0.0:0    LISTENING    4321\n"
+    tasklist = '"python.exe","4321","Console","1","10,000 K"\n'
+    command = "python.exe serve/server.py --engine strata --port 8099\n"
+
+    def fake_run(argv):
+        name = Path(argv[0]).name.lower()
+        if name == "netstat":
+            return netstat
+        if name == "tasklist":
+            return tasklist
+        if name == "powershell":
+            return command
+        return ""
+
+    monkeypatch.setattr(server_module, "_run_text", fake_run)
+    monkeypatch.setattr(server_module.platform, "is_windows", lambda: True)
+    holder = server_module.port_holder(8099)
+    assert holder is not None
+    assert holder.pid == 4321
+    assert holder.command.strip() == command.strip()
+    assert holder.is_server is True
+
+    # A failed read keeps the old fallback: no command, a foreign refusal.
+    monkeypatch.setattr(server_module, "_run_text", lambda argv: "")
+    fallback = server_module.port_holder(8099)
+    assert fallback is not None
+    assert fallback.command == ""
+    assert fallback.is_server is False
+
+    # POSIX reads the same command through /proc.
+    monkeypatch.setattr(
+        server_module,
+        "_command_posix",
+        lambda pid: "/usr/bin/python serve/server.py --port 8099",
+    )
+    monkeypatch.setattr(
+        server_module,
+        "_run_text",
+        lambda argv: 'users:(("python",pid=4321,fd=3))\n',
+    )
+    monkeypatch.setattr(server_module.platform, "is_windows", lambda: False)
+    posix = server_module.port_holder(8099)
+    assert posix is not None
+    assert posix.is_server is True
+
+
+def test_start_refuses_a_model_the_engine_cannot_load(tmp_path: Path) -> None:
+    """H9: the gate names the reason and no process is spawned."""
+    svc, _events, calls = service(tmp_path, lambda url, timeout: (200, "{}"))
+    (tmp_path / "model.gguf").unlink()
+    missing = svc.start()
+    assert missing.ok is False
+    assert "cannot start" in missing.message
+    assert "not there" in missing.message
+    assert calls == []
+    assert svc.snapshot().state == "failed"
+
+    write_gguf(tmp_path / "model.gguf", "inkling2_loop")
+    refused_svc, _e2, refused_calls = service(
+        tmp_path, lambda url, timeout: (200, "{}")
+    )
+    write_gguf(tmp_path / "model.gguf", "inkling2_loop")
+    refused = refused_svc.start()
+    assert refused.ok is False
+    assert "cannot start" in refused.message
+    assert "Inkling" in refused.message
+    assert refused_calls == []
+

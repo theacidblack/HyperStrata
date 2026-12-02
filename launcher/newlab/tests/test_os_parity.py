@@ -19,6 +19,7 @@ NEWLAB_DIR = Path(__file__).resolve().parents[1]
 if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
+from gguf_stub import write_gguf  # noqa: E402
 from hyperlab import platform  # noqa: E402
 from hyperlab.services import process as process_module  # noqa: E402
 from hyperlab.services import runconfig  # noqa: E402
@@ -255,11 +256,12 @@ def test_a_model_id_with_spaces_or_a_colon_gives_one_ascii_file_name(
     tmp_path: Path,
 ) -> None:
     service, _events, calls = _service(tmp_path)
+    gguf = write_gguf(tmp_path / "model.gguf", "qwen35moe", nextn=1)
     row = model_row(
         id="Qwen Test: v2",
         name="Qwen Test",
         title="Qwen Test",
-        gguf=str(tmp_path / "missing.gguf"),
+        gguf=str(gguf),
     )
     write_json(service.lab.runtime_models_file, {"models": [row]})
     started = service.start(row)
@@ -289,7 +291,9 @@ def test_a_stubborn_server_is_killed_and_waited_for(tmp_path: Path) -> None:
             return 0
 
     service._factory = lambda argv, cwd, log: Stubborn(events)  # noqa: SLF001
-    row = model_row(id="stubborn", gguf=str(tmp_path / "missing.gguf"))
+    row = model_row(
+        id="stubborn", gguf=str(write_gguf(tmp_path / "stubborn.gguf", "qwen35moe"))
+    )
     assert service.start(row).ok
     result = service.stop()
     assert result.ok, result.message

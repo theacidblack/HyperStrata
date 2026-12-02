@@ -5,9 +5,9 @@ With nothing loaded the page is the old page's four lines and nothing else:
 A running model shows the state line and address, then its log, which takes
 every remaining row.
 
-Nothing on this page runs a probe, an HTTP GET or a stage on the UI thread:
-the health check, a start, a stop and the port probe after a stop all run on a
-worker and report back with one sentence.
+Nothing on this page runs a probe, an HTTP GET, a sensor read or a stage on the
+UI thread: the health check, a start, a stop and the port probe after a stop all
+run on a worker and report back with one sentence.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
 from textual.widgets import Static
+from rich.text import Text
 
 from hyperlab import keymap
 from hyperlab.actions import ActionResult
@@ -31,6 +32,7 @@ from hyperlab.services.sensors import (
     GpuInfo,
     HeatSampler,
     HeatSnapshot,
+    SAMPLE_SECONDS,
     get_sampler,
 )
 from hyperlab.services.server import ServerService, get_service
@@ -100,6 +102,9 @@ class ServerPage(LabPage):
         self.checking = False
         self.last_error = ""
         self.last_health = ""
+        self.last_heat: HeatSnapshot | None = None
+        self._heat_busy = False
+        self._heat_at = 0.0
         self._unload_probed_at = 0.0
 
     def compose(self) -> ComposeResult:
@@ -157,7 +162,9 @@ class ServerPage(LabPage):
             empty.display = False
             empty_note.display = False
             activity.update(
-                render_activity(
+                self._reading_text(theme)
+                if heat is None
+                else render_activity(
                     reading,
                     heat,
                     requests_seen(lines),
@@ -245,16 +252,61 @@ class ServerPage(LabPage):
             word = str(getattr(health, "state", "") or "failed")
         return f"{word}  {detail}" if detail else word
 
-    def _heat(self) -> HeatSnapshot:
-        """The shared sampler, read only on a real screen and only when shown."""
+    def _heat(self) -> HeatSnapshot | None:
+        """The last sensor reading, or None while the first one is in flight.
+
+        The read runs on a worker: ``nvidia-smi`` must never hold the tick.
+        """
         try:
             if self.sampler is None:
                 if getattr(self.app, "is_headless", True):
                     return HeatSnapshot(0.0, GpuInfo(), CpuInfo())
                 self.sampler = get_sampler()
-            return self.sampler.sample()
+            self._sample_heat()
+            return self.last_heat
         except Exception:  # noqa: BLE001 - a missing sensor row is not a crash
-            return HeatSnapshot(0.0, GpuInfo(), CpuInfo())
+            return self.last_heat
+
+    def _sample_heat(self) -> None:
+        """Kick one sensor read on a worker, at most once per sample period."""
+        if self._heat_busy or self.sampler is None:
+            return
+        now = time.monotonic()
+        if self.last_heat is not None and now - self._heat_at < SAMPLE_SECONDS:
+            return
+        self._heat_at = now
+        self._heat_busy = True
+        try:
+            self.run_worker(
+                self._heat_work, thread=True, name="server-heat", group="server-heat"
+            )
+        except Exception:  # noqa: BLE001 - no running app: keep the last value
+            self._heat_busy = False
+
+    def _heat_work(self) -> None:
+        try:
+            heat = self.sampler.sample()
+        except Exception:  # noqa: BLE001 - a missing sensor row is not a crash
+            heat = None
+        try:
+            self.app.call_from_thread(self._heat_answer, heat)
+        except Exception:  # noqa: BLE001 - the app may be closing
+            self._heat_busy = False
+
+    def _heat_answer(self, heat: HeatSnapshot | None) -> None:
+        self._heat_busy = False
+        if heat is None:
+            return
+        self.last_heat = heat
+        self.reload()
+
+    def _reading_text(self, theme: str) -> Text:
+        """The activity block before the first sensor answer has landed."""
+        text = Text()
+        text.append("Activity", style=palette.colour(theme, "text-soft"))
+        text.append("\n  ")
+        text.append("reading the sensors ...", style=palette.colour(theme, "dim"))
+        return text
 
     def _probe_unload(self) -> None:
         """Probe the port on a worker; the tick never waits for a socket."""

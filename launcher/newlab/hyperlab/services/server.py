@@ -27,7 +27,7 @@ from typing import Any, Callable, Protocol
 
 from .. import catalog, plan, platform
 from ..actions import ActionResult
-from . import catalog_store, gates, lane_advice, runconfig
+from . import catalog_store, gates, lane_advice, models, runconfig
 
 HEALTH_BUDGET_S = 1.5
 STARTUP_GRACE_S = 45.0
@@ -249,7 +249,36 @@ def _holder_windows(port: int) -> PortHolder | None:
         if len(cells) >= 2 and cells[1].isdigit():
             name = cells[0]
             break
+    try:
+        command = _command_windows(pid)
+    except Exception:  # noqa: BLE001 - an unreadable command keeps the refusal
+        command = ""
     return PortHolder(port, name or f"pid {pid}", pid, command)
+
+
+def _command_windows(pid: int) -> str:
+    """The process command line, or "" when the read fails."""
+    out = _run_text(
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine",
+        ]
+    )
+    for line in out.splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def _command_posix(pid: int) -> str:
+    """The process command line from /proc, or "" when the read fails."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return ""
+    return raw.replace(b"\0", b" ").decode("utf-8", errors="replace").strip()
 
 
 def _holder_posix(port: int) -> PortHolder | None:
@@ -261,7 +290,11 @@ def _holder_posix(port: int) -> PortHolder | None:
             continue
         name = match.group(1)
         pid = int(match.group(2))
-        return PortHolder(port, name or f"pid {pid}", pid)
+        try:
+            command = _command_posix(pid)
+        except Exception:  # noqa: BLE001 - an unreadable command keeps the refusal
+            command = ""
+        return PortHolder(port, name or f"pid {pid}", pid, command)
     return PortHolder(port, "another program", 0)
 
 
@@ -587,11 +620,25 @@ class ServerService:
     ) -> ActionResult:
         if self.is_alive():
             return ActionResult(False, f"a server is already running (pid {self._process.pid})")
+        # C4: the load view is pushed before this call, so a retry must not
+        # read the previous run's failure.  The error state goes first, before
+        # the tokenizer stage and the run config write.
+        self._last_error = ""
+        self._health = Health("stopped", "no server is running")
         if model is None:
             model = self.select_model()
         if not model:
             return ActionResult(False, "no model is selected; add one on the Models page first")
         model = dict(model)
+        # H9: one readiness gate before any process starts.  The same helper
+        # the Models page uses says whether the file is there and whether this
+        # engine can load its architecture.
+        state = models.model_state(model)
+        if state.word != "ready":
+            message = f"this model cannot start: {state.reason or state.word}"
+            self._last_error = message
+            self._health = Health("failed", message)
+            return ActionResult(False, message)
         # One precondition before any process starts: a model larger than this
         # PC's RAM pages to disk.  The sentence is the question; the caller
         # passes confirm=True once the user has answered it.
@@ -637,7 +684,12 @@ class ServerService:
         try:
             process = self._factory(argv, str(self.lab.dev_root), log)
         except Exception as exc:  # noqa: BLE001 - report, never raise into a key
-            return ActionResult(False, f"the server did not start: {exc}")
+            # C3: an app-pushed load view watches this state; without it the
+            # overlay waits out its 180 s give-up after the start already failed.
+            message = f"the server did not start: {exc}"
+            self._last_error = message
+            self._health = Health("failed", message, checked_at=self._clock())
+            return ActionResult(False, message)
         self._process = process
         self._model = model
         self._run_file = run_file
@@ -764,6 +816,19 @@ class ServerService:
         self._unload_at = self._clock()
         self._health = Health("unloading", "waiting for the port to clear")
         return ActionResult(True, f"stopped the server (pid {pid})")
+
+    def clear_failure(self) -> ActionResult:
+        """H2: drop a failed run's state without starting anything."""
+        if self.is_alive():
+            return ActionResult(False, "a server is running; stop it first")
+        self._last_error = ""
+        self._holder_seen = None
+        self._unloading = False
+        self._unload_at = None
+        self._health = Health("stopped", "no server is running")
+        self._phase_key = None
+        self._phase_word = ""
+        return ActionResult(True, "cleared the failed run")
 
     def _poll_unload(self, allow_probe: bool = False) -> None:
         """Finish the unload on the clock, and only probe when the caller allows.

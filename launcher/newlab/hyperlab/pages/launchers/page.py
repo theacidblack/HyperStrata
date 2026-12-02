@@ -525,7 +525,7 @@ class LaunchersPage(LabPage):
                 self._replace_answer,
             )
             return ActionResult(True, f"confirm starting {row.title}")
-        self._start_row(row)
+        self._start_row(row, confirm=memory_ok)
         return ActionResult(True, f"starting {row.title}")
 
     def _memory_answer(self, answer: bool | None) -> None:

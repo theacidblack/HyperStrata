@@ -1226,7 +1226,7 @@ class EnginePage(LabPage):
     def _start_answer(self, answer: bool | None) -> None:
         if not answer:
             return
-        result = self.start(confirm=True)
+        result = self.start(confirm=True, background=True)
         if not result.ok:
             self._set_note(_sentence(result.message))
 
@@ -1292,10 +1292,26 @@ class EnginePage(LabPage):
             return ActionResult(True, "Build started.", data=current)
         return self._build_job()
 
-    def start(self, confirm: bool = False) -> ActionResult:
-        """Start the product: tokenizer stage, then serve/server.py."""
+    def start(self, confirm: bool = False, background: bool = False) -> ActionResult:
+        """Start the product: tokenizer stage, then serve/server.py.
+
+        ``background`` runs that path on a worker so the page keeps painting.
+        """
         if not confirm:
             return ActionResult(False, "Start needs confirmation.")
+        if not background:
+            return self._start_now()
+        # The tokenizer stage is a real subprocess: run it off the UI thread.
+        self._set_note("starting the model ...")
+        try:
+            self.run_worker(
+                self._start_work, thread=True, exclusive=True, name="engine-start"
+            )
+        except Exception:  # noqa: BLE001 - no running app: do it here
+            return self._start_now()
+        return ActionResult(True, "starting the model ...")
+
+    def _start_now(self) -> ActionResult:
         self._use_page_lab()
         if self._server_alive():
             message = "a server is already running; stop it first"
@@ -1304,10 +1320,16 @@ class EnginePage(LabPage):
         result = self.server.start(on_line=self._log_line)
         if result.ok:
             self._set_note(result.message)
-            self.reload()
+            self._ui(self.reload)
         else:
             self._set_note(_sentence(result.message))
         return result
+
+    def _start_work(self) -> None:
+        try:
+            self._start_now()
+        except Exception as exc:  # noqa: BLE001 - report, never raise into a key
+            self._ui(self._set_note, _sentence(f"the start failed: {exc}"))
 
     def stop(self) -> ActionResult:
         if not self._server_alive():

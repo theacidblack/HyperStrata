@@ -12,6 +12,7 @@ not there yet is skipped instead of stopping the lab.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import time
 from typing import Any
@@ -25,8 +26,10 @@ from textual.containers import Vertical
 from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import ContentSwitcher, Static
+from textual.worker import WorkerState
 
 from . import brand, catalog, crashlog, keymap
+from .actions import ActionResult
 from .components import Dialog, MenuScreen, RunBar, StatusChip, Toast, one_line
 from .pages import EnginePage, LogsPage, ModelsPage, ServerPage, SettingsPage
 from .pages.onboarding import (
@@ -770,7 +773,10 @@ class HyperLab(App):
             started = float(getattr(snapshot, "started_at", 0) or 0)
             state = str(getattr(snapshot, "state", "") or "").lower()
             if started and state in ("starting", "loading", "stopping", "unloading"):
-                return max(0, int(time.time() - started))
+                # H1: the service sets started_at from its clock, which defaults
+                # to time.monotonic() (server.py:644, passed through at :898),
+                # so both ends must read the monotonic clock.
+                return max(0, int(time.monotonic() - started))
         except Exception:  # noqa: BLE001 - a fake service has no clock
             pass
         return 0
@@ -1075,10 +1081,17 @@ class HyperLab(App):
         self._update_chrome()
         if self.screen.has_class("-too-small"):
             return
-        self._reload_page(self.current_page)
+        # H8: a modal or a pushed screen covers the pages, so a blocked dialog
+        # must not pay for the page's own file IO on every tick.
+        if not self._view_on_top():
+            self._reload_page(self.current_page)
         self._update_chip()
         self._sync_selection_hint()
         self._update_chrome()
+
+    def _view_on_top(self) -> bool:
+        """True while a dialog or a pushed screen covers the pages."""
+        return self._modal_open() or len(self.screen_stack) > 1
 
     def action_show_index(self, number: int) -> None:
         if self._modal_open():
@@ -1670,18 +1683,58 @@ class HyperLab(App):
 
     def _stop_answer(self, answer: object) -> None:
         if answer:
-            self._stop_running()
+            self._stop_in_background()
+
+    def _stop_in_background(self) -> None:
+        # H11: the probe and the terminate/wait can take up to ~15 s, so the
+        # X and Ctrl+C paths run the blocking half on a thread worker and the
+        # page updates when it finishes.  Quit stays synchronous: the app is
+        # closing, and _stop_on_exit frees the server at exit.
+        try:
+            asyncio.get_running_loop()
+            self.run_worker(
+                self._stop_call,
+                thread=True,
+                name="stop",
+                group="stop",
+                exclusive=True,
+                exit_on_error=False,
+            )
+            return
+        except Exception:  # noqa: BLE001 - no worker loop: stop here
+            pass
+        self._stop_running()
 
     def _stop_running(self) -> None:
+        """Stop now, on this thread: the quit path must finish before exit."""
+        self._stopped(self._stop_call())
+
+    def _stop_call(self) -> ActionResult:
+        """The blocking half: a live stop, else H2's clear of a failed run."""
+        running, _name = self._model_state()
         try:
-            result = self.server.stop()
-            message = str(getattr(result, "message", "") or "stopped")
+            if not running:
+                clear = getattr(self.server, "clear_failure", None)
+                if callable(clear):
+                    return clear()
+            return self.server.stop()
         except Exception as exc:  # noqa: BLE001 - one sentence, no traceback
-            message = f"the stop failed: {exc}"
+            return ActionResult(False, f"the stop failed: {exc}")
+
+    def _stopped(self, result: ActionResult) -> None:
+        message = str(getattr(result, "message", "") or "stopped")
         self.show_toast(message)
         self._sync_server_screen()
         self._reload_page(self.current_page)
         self._update_chip()
+
+    def on_worker_state_changed(self, event) -> None:  # noqa: ANN001 - Textual event
+        if str(getattr(event.worker, "name", "")) != "stop":
+            return
+        if event.state is WorkerState.SUCCESS and event.worker.result is not None:
+            self._stopped(event.worker.result)
+        elif event.state is WorkerState.ERROR:
+            self._stopped(ActionResult(False, f"the stop failed: {event.worker.error}"))
 
     def action_back_to_task(self) -> None:
         if self._modal_open():

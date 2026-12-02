@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
 from hyperlab import catalog  # noqa: E402
+from hyperlab.actions import ActionResult  # noqa: E402
 from hyperlab.app import HyperLab  # noqa: E402
 from hyperlab.pages.onboarding import BootScreen  # noqa: E402
 from hyperlab.pages.task.load import LoadScreen  # noqa: E402
@@ -345,7 +347,7 @@ def test_run_bar_at_a_glance_says_model_percent_and_elapsed(tmp_path: Path) -> N
         state="loading",
         lines=["load: 42% (weights)"],
         model="Qwen3.6-35B-A3B",
-        started_at=time.time() - 5,
+        started_at=time.monotonic() - 5,
     )
 
     async def check() -> None:
@@ -385,7 +387,7 @@ def test_run_bar_drops_whole_parts_and_never_clips_a_word(tmp_path: Path) -> Non
         state="loading",
         lines=["load: 12% (weights)"],
         model="Qwen3.6-35B-A3B-Cyber-Tiel-Coder-Extra-Long-Name",
-        started_at=time.time() - 12,
+        started_at=time.monotonic() - 12,
     )
 
     async def check() -> None:
@@ -417,3 +419,151 @@ def test_clicking_the_run_bar_asks_the_unload_question(tmp_path: Path) -> None:
             assert type(app.screen).__name__ == "Screen"
 
     run(check())
+
+
+# --------------------------------------------------------------------------
+# Repairs from the 2026-12-02 audit: clock, clear, workers, blocked dialogs.
+# --------------------------------------------------------------------------
+def test_the_run_bar_elapsed_uses_the_services_own_clock(tmp_path: Path) -> None:
+    """H1: started_at is monotonic (server.py), so the bar must be too."""
+    lab = make_lab(tmp_path)
+    server = FakeServer(state="loading", lines=["load: 42% (weights)"])
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        app.server = server
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            # The clock starts where the measurement starts: mounting the app
+            # is not part of the run, and a fixed ceiling would measure the PC.
+            server.started_at = time.monotonic() - 5
+            seconds = app._run_seconds()
+            assert 5 <= seconds < 6, seconds
+
+    run(check())
+
+
+class FailedServer(FakeServer):
+    """A server that failed at launch and can be cleared."""
+
+    def __init__(self) -> None:
+        super().__init__(state="failed")
+        self.cleared = 0
+
+    def is_alive(self) -> bool:
+        return False
+
+    def clear_failure(self):  # noqa: ANN201 - ActionResult from the service
+        self.cleared += 1
+        self.state = "stopped"
+        return ActionResult(True, "cleared the failed run")
+
+
+def test_clearing_a_failed_run_reaches_the_service(tmp_path: Path) -> None:
+    """H2: the X dialog's Clear really drops the failure state."""
+    lab = make_lab(tmp_path)
+    server = FailedServer()
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        app.server = server
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await pilot.press("x")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "Dialog"
+            assert "Clear the failed run?" in str(
+                app.screen.query_one(".dialog-title").render()
+            )
+            await pilot.press("y")
+            for _ in range(100):
+                await pilot.pause()
+                if server.cleared and "cleared the failed run" in app._toast_text():
+                    break
+            assert server.cleared == 1
+            assert server.state == "stopped"
+            assert type(app.screen).__name__ == "Screen"
+            assert "cleared the failed run" in app._toast_text()
+
+    run(check())
+
+
+class SlowStopServer(FakeServer):
+    """A stop that holds the caller until the test releases it."""
+
+    def __init__(self) -> None:
+        super().__init__(state="ready")
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.finished = threading.Event()
+
+    def is_alive(self) -> bool:
+        return True
+
+    def stop(self):  # noqa: ANN201 - ActionResult from the service
+        self.entered.set()
+        self.release.wait(timeout=5)
+        self.finished.set()
+        self.state = "stopped"
+        return ActionResult(True, "stopped the server (pid 1)")
+
+
+def test_stopping_never_blocks_the_ui_thread(tmp_path: Path) -> None:
+    """H11: stop runs on a worker; the UI returns before the call finishes."""
+    lab = make_lab(tmp_path)
+    server = SlowStopServer()
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        app.server = server
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._stop_answer(True)
+            assert not server.finished.is_set()
+            for _ in range(200):
+                if server.entered.is_set():
+                    break
+                await pilot.pause()
+            assert server.entered.is_set()
+            # The UI thread came back while the service call is still running.
+            assert not server.finished.is_set()
+            assert "stopped the server" not in app._toast_text()
+            server.release.set()
+            for _ in range(200):
+                await pilot.pause()
+                if server.finished.is_set() and app._toast_text():
+                    break
+            assert server.finished.is_set()
+            assert "stopped the server" in app._toast_text()
+
+    run(check())
+
+
+def test_a_blocked_dialog_skips_the_page_reload(tmp_path: Path) -> None:
+    """H8: the refresh tick does no page IO while a modal is on top."""
+    lab = make_lab(tmp_path)
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        app.server = FakeServer(state="stopped")
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            # Only the test drives the tick here, so the count is exact.
+            app._refresh_timer.stop()
+            page = app._page_widget(app.current_page)
+            reloads: list = []
+            page.reload = lambda: reloads.append(1)
+            app._refresh_visible()
+            assert len(reloads) == 1
+            await pilot.press("x")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "Dialog"
+            app._refresh_visible()
+            assert len(reloads) == 1
+            await pilot.press("n")
+            await pilot.pause()
+            app._refresh_visible()
+            assert len(reloads) == 2
+
+    run(check())
+

@@ -20,6 +20,7 @@ if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
 from hyperlab import catalog, plan  # noqa: E402
+from gguf_stub import write_gguf  # noqa: E402
 from hyperlab.actions import ActionResult  # noqa: E402
 from hyperlab.app import HyperLab  # noqa: E402
 from hyperlab.pages.engine.page import EnginePage  # noqa: E402
@@ -359,8 +360,7 @@ def test_restart_stops_waits_for_the_port_then_starts(tmp_path: Path) -> None:
 
 def test_start_goes_through_the_tokenizer_then_the_server(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
-    gguf = tmp_path / "model.gguf"
-    gguf.write_bytes(b"GGUF")
+    gguf = write_gguf(tmp_path / "model.gguf", "qwen35moe", nextn=1)
     lab.runtime_models_file.write_text(
         json.dumps(
             {

@@ -449,8 +449,7 @@ def test_stage_server_start_health_ready_stop_and_foreign_port(
     tmp_path: Path, monkeypatch
 ) -> None:
     lab = make_lab(tmp_path)
-    gguf = tmp_path / "model.gguf"
-    gguf.write_bytes(b"GGUF")
+    gguf = write_gguf(tmp_path / "model.gguf", "qwen35moe", nextn=1)
     row = write_model_row(lab, gguf)
     kit = fake_service(lab)
     monkeypatch.setattr(server, "_SERVICE", kit.service)

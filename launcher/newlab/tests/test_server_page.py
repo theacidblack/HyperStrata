@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import sys
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -18,8 +19,14 @@ if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
 from hyperlab import catalog  # noqa: E402
+from gguf_stub import write_gguf  # noqa: E402
 from hyperlab.pages.server.page import ServerPage  # noqa: E402
 from hyperlab.pages.server.panels.feed.panel import FeedPanel, PAGE_ROWS  # noqa: E402
+from hyperlab.services.sensors import (  # noqa: E402
+    CpuInfo,
+    GpuInfo,
+    HeatSnapshot,
+)
 from hyperlab.services.server import (  # noqa: E402
     PortHolder,
     ServerService,
@@ -55,7 +62,9 @@ class FakeProcess:
         self.code = 1
 
 
-def make_lab(tmp_path: Path, *, gguf: bool = False) -> catalog.LabPaths:
+def make_lab(
+    tmp_path: Path, *, gguf: bool = True, pack: bool = True
+) -> catalog.LabPaths:
     dev = tmp_path / "dev"
     (dev / "serve").mkdir(parents=True, exist_ok=True)
     (dev / "serve" / "server.py").write_text("print('fake')", encoding="utf-8")
@@ -68,7 +77,9 @@ def make_lab(tmp_path: Path, *, gguf: bool = False) -> catalog.LabPaths:
     engine.write_bytes(b"engine")
     model_file = tmp_path / "model.gguf"
     if gguf:
-        model_file.write_bytes(b"GGUF")
+        # A real header: the start gate reads the file's architecture, so a
+        # four-byte placeholder is refused as "the header cannot be read".
+        write_gguf(model_file, "qwen35moe", nextn=1)
     models = home / "models.json"
     models.write_text(
         json.dumps(
@@ -91,6 +102,18 @@ def make_lab(tmp_path: Path, *, gguf: bool = False) -> catalog.LabPaths:
         ),
         encoding="utf-8",
     )
+    # A ready tokenizer pack, so start() does not run strata_tokenizer.py.
+    # The two stage tests ask for no pack: the stage is what they test.
+    if pack:
+        tokenizer = home / "packs" / "qwen-test" / "tokenizer"
+        tokenizer.mkdir(parents=True, exist_ok=True)
+        for pack_name in (
+            "vocab.json",
+            "token_type.json",
+            "tokenizer.json",
+            "merges.txt",
+        ):
+            (tokenizer / pack_name).write_text("{}", encoding="utf-8")
     return replace(
         catalog.paths(),
         dev_root=dev,
@@ -108,7 +131,7 @@ def make_lab(tmp_path: Path, *, gguf: bool = False) -> catalog.LabPaths:
 def service(tmp_path: Path, **kwargs) -> tuple[ServerService, list, list]:
     events: list = []
     calls: list = []
-    lab = make_lab(tmp_path, gguf=kwargs.pop("gguf", False))
+    lab = make_lab(tmp_path, gguf=kwargs.pop("gguf", True))
 
     def factory(argv, cwd, log):
         calls.append((argv, cwd, log))
@@ -430,7 +453,7 @@ def test_tokenizer_stage_runs_first_then_the_server(tmp_path: Path) -> None:
     stages: list[list[str]] = []
     calls: list = []
     events: list = []
-    lab = make_lab(tmp_path, gguf=True)
+    lab = make_lab(tmp_path, pack=False)
 
     def stage(argv, on_line, cwd):
         stages.append(list(argv))
@@ -617,7 +640,7 @@ def test_health_runs_on_a_worker_and_shows_checking_first(tmp_path: Path) -> Non
 
 
 def test_start_returns_at_once_while_the_tokenizer_stage_runs(tmp_path: Path) -> None:
-    lab = make_lab(tmp_path, gguf=True)
+    lab = make_lab(tmp_path, pack=False)
     stages: list = []
 
     def slow_stage(argv, on_line, cwd):
@@ -659,6 +682,65 @@ def test_start_returns_at_once_while_the_tokenizer_stage_runs(tmp_path: Path) ->
                 await pilot.pause(0.05)
             assert stages, "the tokenizer stage never ran"
             assert page.last_message.startswith("started"), page.last_message
+
+    run(check())
+
+
+def test_the_sensor_row_reads_on_a_worker_and_keeps_the_last_value(
+    tmp_path: Path,
+) -> None:
+    """The tick never runs nvidia-smi: the row says reading, then the value."""
+
+    class SlowSampler:
+        def __init__(self) -> None:
+            self.release = threading.Event()
+            self.calls = 0
+
+        def sample(self) -> HeatSnapshot:
+            self.calls += 1
+            self.release.wait(5.0)
+            return HeatSnapshot(1.0, GpuInfo(busy=42.0), CpuInfo(percent=10.0), (), "")
+
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    svc.task_lines = [" ready  http://127.0.0.1:8099/v1"]
+    sampler = SlowSampler()
+    page = ServerPage(svc, sampler=sampler, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            try:
+                started = time.perf_counter()
+                page.reload()
+                elapsed = time.perf_counter() - started
+                # The fake sensor is still inside sample(); a blocking read
+                # would be here until it is released.
+                assert elapsed < 0.5, elapsed
+                activity = str(page.query_one("#server-activity").render())
+                assert "reading the sensors" in activity, activity
+                assert "42%" not in activity
+                for _ in range(100):
+                    if sampler.calls:
+                        break
+                    await pilot.pause(0.02)
+                assert sampler.calls == 1, sampler.calls
+            finally:
+                sampler.release.set()
+            for _ in range(100):
+                if page.last_heat is not None:
+                    break
+                await pilot.pause(0.02)
+            assert page.last_heat is not None
+            await pilot.pause()
+            activity = str(page.query_one("#server-activity").render())
+            assert "42%" in activity, activity
+
+            # A later tick never falls back to "reading": the last value stays.
+            page.reload()
+            activity = str(page.query_one("#server-activity").render())
+            assert "reading the sensors" not in activity, activity
+            assert "42%" in activity, activity
 
     run(check())
 

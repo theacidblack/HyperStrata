@@ -9,10 +9,11 @@ model list.
 from __future__ import annotations
 
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Static
 
-from hyperlab import catalog
+from hyperlab import catalog, keymap
 from hyperlab.pages.base import LabPage
 from .facts import Architecture, build_architecture
 from .panels.facts.panel import ArchFactsPanel
@@ -40,6 +41,13 @@ class ArchitecturePage(LabPage):
         width: 1fr;
     }
     """
+    # h/l come from the one key map.  w/s stay the shell's cursor keys, so the
+    # reserved ones are left off the page.
+    BINDINGS = [
+        Binding(row.key, row.action, row.what, show=row.kind != "hidden")
+        for row in keymap.screen_keys("architecture")
+        if row.key not in keymap.RESERVED_APP_KEYS
+    ]
 
     def __init__(self, lab: catalog.LabPaths | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -234,6 +242,12 @@ class ArchitecturePage(LabPage):
         return f"{title}\n{tail}"
 
     # --- model list (legacy h/l) ----------------------------------------
+    def action_previous_model(self) -> None:
+        self.step_model(-1)
+
+    def action_next_model(self) -> None:
+        self.step_model(1)
+
     def step_model(self, delta: int) -> bool:
         if not self.models:
             return False
@@ -246,11 +260,6 @@ class ArchitecturePage(LabPage):
         # the selected row.  The model list never recentres the page.
         self._reveal_selection()
         return True
-
-    def on_key(self, event) -> None:  # noqa: ANN001 - Textual key event
-        if event.key in ("h", "l"):
-            event.stop()
-            self.step_model(-1 if event.key == "h" else 1)
 
 
 __all__ = ["ArchitecturePage"]

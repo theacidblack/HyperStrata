@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -727,5 +729,70 @@ def test_each_build_state_is_named_on_the_page_and_keeps_its_failure(
             assert page.status.startswith("WRONG LANE"), page.status
             assert "Wrong lane" in str(line.render())
             assert "Enter rebuilds" in str(line.render())
+
+    run(check())
+
+
+def test_start_does_not_wait_for_the_tokenizer_stage(tmp_path: Path) -> None:
+    """S on Build hands the start to a worker; the page keeps painting."""
+    from hyperlab.actions import ActionResult
+
+    release = threading.Event()
+    entered = threading.Event()
+
+    class SlowServer:
+        model_name = ""
+
+        def update_paths(self, lab) -> bool:  # noqa: ANN001 - the page's lab
+            return True
+
+        def is_alive(self) -> bool:
+            return False
+
+        def start(self, model=None, on_line=None):  # noqa: ANN001 - the page's hooks
+            entered.set()
+            release.wait(5.0)
+            return ActionResult(True, "started the model")
+
+        def stop(self):
+            return ActionResult(True, "stopped")
+
+    async def check() -> None:
+        app = _open_app(tmp_path)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page = app.query_one("#page-engine")
+            page.server = SlowServer()
+            page.host = fake_host()
+            page.reload()
+            await pilot.pause()
+            try:
+                started = time.perf_counter()
+                result = page.start(confirm=True, background=True)
+                elapsed = time.perf_counter() - started
+                # The stage is still inside start(); a blocking call would be
+                # here until the fake is released.
+                assert result.ok, result.message
+                assert elapsed < 0.5, elapsed
+                assert "starting" in page.last_message
+                for _ in range(100):
+                    if entered.is_set():
+                        break
+                    await pilot.pause(0.02)
+                assert entered.is_set(), "the start never reached the service"
+                assert release.is_set() is False
+                # The tick still runs while the worker is inside the stage.
+                page.reload()
+                await pilot.pause()
+                assert "starting" in page.last_message
+            finally:
+                release.set()
+            for _ in range(100):
+                if page.last_message == "started the model":
+                    break
+                await pilot.pause(0.02)
+            assert page.last_message == "started the model", page.last_message
 
     run(check())

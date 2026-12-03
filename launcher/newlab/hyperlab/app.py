@@ -140,7 +140,7 @@ class HyperLab(App):
     }
     #hint-row {
         height: auto;
-        max-height: 3;
+        max-height: 1;
         padding: 0;
         background: transparent;
     }
@@ -200,6 +200,7 @@ class HyperLab(App):
         self._refresh_timer: Timer | None = None
         self._toast_timer: Timer | None = None
         self._page_classes: dict[str, type] | None = None
+        self._chrome_cache: dict[str, str] = {}
         self.server = server_service.get_service()
         self.task_origin: str | None = None
         # The first-run checklist is opt-in in a headless run.  The boot card
@@ -797,7 +798,7 @@ class HyperLab(App):
 
     def _hint_line(self, width: int) -> Text:
         text_col = self._role("text")
-        dim = self._role("dim")
+        muted = self._role("muted")
         rows = keymap.wrap_pairs(self.hint_pairs_now(width), width)
         line = Text()
         for index, row in enumerate(rows):
@@ -805,38 +806,107 @@ class HyperLab(App):
                 line.append("\n")
             for position, (key, what) in enumerate(row):
                 if position:
-                    line.append("   ", style=dim)
+                    line.append("   ", style=muted)
                 line.append(key, style=f"bold {text_col}")
-                line.append(" " + what, style=dim)
+                line.append(" " + what, style=muted)
         return line
 
     def set_selection_hint(self, text: object) -> None:
-        """One to three rows about the selected thing, above the footer.
+        """One row about the selected thing, above the footer.
 
+        Pages keep calling this after a reload or a cursor move.  The shell
+        shows the first line only; a page that has nothing extra to say
+        returns an empty string and the row falls back to the scroll status.
         While the keys are on the tab row the highlighted thing is a tab, so
         a page timer must not paint its own row sentence over the shell's.
-        The shell uses :meth:`_paint_hint_text` and is unaffected.
         """
         if self.focus_level == "nav":
             return
         self._paint_hint_text(text)
 
+    def _first_line(self, text: object) -> str:
+        """The first non-empty line, cut to the window width with one ellipsis."""
+        lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+        if not lines:
+            return ""
+        line = lines[0]
+        width = max(1, int(self.size.width or 80))
+        if cell_len(line) <= width:
+            return line
+        kept: list[str] = []
+        used = 0
+        for char in line:
+            size = cell_len(char)
+            if used + size > width - 1:
+                break
+            kept.append(char)
+            used += size
+        return "".join(kept) + "\u2026"
+
+    def _scroll_box(self, page):  # noqa: ANN001 - a Textual widget
+        """The page's one scrolling box, or None when it all fits."""
+        nodes = [page, *page.walk_children()]
+        for node in nodes:
+            try:
+                if node.display and int(node.max_scroll_y or 0) > 0:
+                    return node
+            except Exception:  # noqa: BLE001 - a widget still building
+                continue
+        return None
+
+    def _scroll_status(self) -> str:
+        """'3 rows below - PgUp/PgDn' while the shown page does not all fit."""
+        if self.focus_level != "page":
+            return ""
+        page = self._page_widget()
+        if page is None:
+            return ""
+        # A page with a body that scrolls instead of the page itself knows its
+        # own numbers; ask it first so one rule paints this row everywhere.
+        known = getattr(page, "scroll_hint", None)
+        if callable(known):
+            try:
+                text = str(known() or "").strip()
+            except Exception:  # noqa: BLE001 - a scroll hint never fails a frame
+                text = ""
+            if text:
+                return text
+        box = self._scroll_box(page)
+        if box is None:
+            return ""
+        try:
+            top = int(box.scroll_offset.y)
+            height = int(box.size.height)
+            total = int(box.virtual_size.height)
+        except Exception:  # noqa: BLE001 - before the first layout
+            return ""
+        below = max(0, total - top - height)
+        above = max(0, top)
+        if below <= 0 and above <= 0:
+            return ""
+        parts: list[str] = []
+        if above:
+            parts.append(f"{above} row{'s' if above != 1 else ''} above")
+        if below:
+            parts.append(f"{below} row{'s' if below != 1 else ''} below")
+        return ", ".join(parts) + " - PgUp/PgDn"
+
     def _paint_hint_text(self, text: object) -> None:
-        self.selection_hint = str(text or "").strip()
+        line = self._first_line(text) or self._scroll_status()
+        self.selection_hint = line
         try:
             widget = self.query_one("#hint-row", Static)
-            widget.update(self.selection_hint)
-            widget.display = bool(self.selection_hint)
+            stamp = f"{self.theme}|{line}"
+            if self._chrome_cache.get("#hint-row") != stamp:
+                self._chrome_cache["#hint-row"] = stamp
+                widget.update(line)
+            widget.display = bool(line)
         except Exception:  # noqa: BLE001 - before the first frame
             pass
 
     def _paint_selection_hint(self) -> None:
-        try:
-            widget = self.query_one("#hint-row", Static)
-            widget.update(self.selection_hint)
-            widget.display = bool(self.selection_hint)
-        except Exception:  # noqa: BLE001 - before the first frame
-            pass
+        """Repaint the one row from the showing page, then the scroll state."""
+        self._sync_selection_hint()
 
     def _sync_selection_hint(self) -> None:
         """Ask the showing view what its cursor is on; clear when it has none.
@@ -865,17 +935,35 @@ class HyperLab(App):
         self.set_selection_hint(text)
 
     def _update_chrome(self) -> None:
-        """Paint the header, tabs, run bar, rule, hint and bottom row."""
+        """Paint the header, tabs, run bar, rule, hint and bottom row.
+
+        A one-second tick repaints this chrome even when nothing changed, so
+        each row is compared by its rendered text first.  A theme change
+        changes the key, so the same words are still repainted in the new
+        colours.
+        """
         width = max(1, int(self.size.width or 80))
         try:
-            self.query_one("#header-line", Static).update(self._header_line(width))
-            self.query_one("#tab-bar", Static).update(self._tab_bar(width))
-            self.query_one("#run-bar", Static).update(self._run_bar_line(width))
-            self.query_one("#header-rule", Static).update("-" * width)
-            self.query_one("#hint-bar", Static).update(self._hint_line(width))
+            self._paint_chrome("#header-line", self._header_line(width))
+            self._paint_chrome("#tab-bar", self._tab_bar(width))
+            self._paint_chrome("#run-bar", self._run_bar_line(width))
+            self._paint_chrome("#header-rule", Text("-" * width))
+            self._paint_chrome("#hint-bar", self._hint_line(width))
             self._paint_selection_hint()
         except Exception:  # noqa: BLE001 - the frame may precede the widgets
             pass
+
+    def _paint_chrome(self, selector: str, value: Text) -> None:
+        """Update a chrome row only when its text or theme changed."""
+        try:
+            widget = self.query_one(selector, Static)
+        except Exception:  # noqa: BLE001 - before the first frame
+            return
+        stamp = f"{self.theme}|{value.plain}|{value.spans!r}"
+        if self._chrome_cache.get(selector) == stamp:
+            return
+        self._chrome_cache[selector] = stamp
+        widget.update(value)
 
     # --- hint bar -------------------------------------------------------
     def shown_page_key(self) -> str:
@@ -950,7 +1038,7 @@ class HyperLab(App):
     def _update_hint(self) -> None:
         try:
             width = max(1, int(self.size.width or 80))
-            self.query_one("#hint-bar", Static).update(self._hint_line(width))
+            self._paint_chrome("#hint-bar", self._hint_line(width))
             self._paint_selection_hint()
         except Exception:  # noqa: BLE001 - the frame may precede the widget
             pass
@@ -1206,6 +1294,10 @@ class HyperLab(App):
         self._apply_level("page")
         self._focus_first_row()
         self._sync_selection_hint()
+        self._update_hint()
+        # The scroll sizes settle one frame after the switch; ask again then so
+        # a long page reports its rows below instead of a blank row.
+        self.call_after_refresh(self._update_hint)
 
     def land_on_page(self, page: str) -> None:
         """Move to a page at the tab row without resetting its cursor or feed.

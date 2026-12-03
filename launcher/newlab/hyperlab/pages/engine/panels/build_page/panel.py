@@ -70,7 +70,7 @@ class PageSettingsPanel(Section):
         ("folder", "build-folder"),
         ("extra", "build-extra"),
         ("bundle", "build-bundle"),
-        ("note", "build-note"),
+        ("notes", "build-note"),
     )
 
     def __init__(self) -> None:
@@ -150,6 +150,8 @@ class PageSettingsPanel(Section):
         for row_id, row in self._rows.items():
             row.set_value(values[row_id], notes[row_id])
         self._rows["build-cuda-path"].display = bool(cuda_path)
+        # No plan notes: an empty selectable row is not a control.
+        self._rows["build-note"].display = bool(current.notes)
 
 
 class LanesPanel(Section):

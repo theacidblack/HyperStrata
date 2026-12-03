@@ -1375,7 +1375,7 @@ def test_create_and_restore_leave_the_cursor_on_the_previewed_row(
             await pilot.press("enter")
             await pilot.pause(0.3)
             assert page.selected_row().title == "A fresh copy"
-            assert page.selection_hint().startswith("A fresh copy")
+            assert page.list_panel.current().title == "A fresh copy"
             assert page.list_panel.selected == page.selected_index
 
             page.move_cursor(-2)
@@ -1386,7 +1386,7 @@ def test_create_and_restore_leave_the_cursor_on_the_previewed_row(
             await pilot.press("y")
             await pilot.pause(0.3)
             assert page.selected_row().title == "Shipped"
-            assert page.selection_hint().startswith("Shipped")
+            assert page.list_panel.current().title == "Shipped"
             assert page.list_panel.selected == page.selected_index
 
     run(check())
@@ -1483,7 +1483,7 @@ def test_the_list_says_files_ok_and_names_the_rows_it_shows(tmp_path: Path) -> N
             head = lines[0]
             assert head.strip().startswith("MODELS"), head
             assert "8 of 8 files ok" in head, head
-            assert "rows 1-3 of 8" in head, head
+            assert "rows 1-4 of 8" in head, head
             assert "file ok" in "\n".join(lines), lines
             assert "ready" not in "\n".join(lines), lines
 
@@ -1605,5 +1605,183 @@ def test_a_list_that_cannot_be_read_says_so_instead_of_blanking(tmp_path: Path) 
             text = str(state.render())
             assert "could not be read" in text, text
             assert "unreadable" in text, text
+
+    run(check())
+
+# --------------------------------------------------------------------------
+# Design contract 2026-12-03: honest footer, short reason, real layout
+# --------------------------------------------------------------------------
+def test_a_blocked_row_keeps_its_reason_under_the_rows_and_never_clips_it(
+    tmp_path: Path,
+) -> None:
+    lab = make_lab(
+        tmp_path, [_row("gone", str(tmp_path / "gone.gguf"), "Gone model")]
+    )
+    svc, _events, _calls = service(lab)
+
+    async def check(size: tuple[int, int]) -> None:
+        page = page_for(svc)
+        async with mount(page, size) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            width, body = page.list_panel.geometry()
+            lines = page.list_panel.build_lines(width, body)
+            assert lines[2].lstrip().startswith(">"), lines[:4]
+            # Directly under the single blocked row, not pinned to the bottom.
+            assert lines[3].startswith("reason"), lines[:6]
+            reason = " ".join(line.strip() for line in lines[3:] if line.strip())
+            assert "press enter to open the editor" in reason, reason
+            assert "the file is not there" in reason, reason
+            assert "\u2026" not in "\n".join(lines), lines
+
+    run(check((80, 24)))
+    run(check((100, 30)))
+    run(check((120, 36)))
+    run(check((160, 48)))
+
+
+def test_a_blocked_selection_does_not_promise_that_enter_will_run(
+    tmp_path: Path,
+) -> None:
+    from hyperlab import keymap
+
+    ready = str(tmp_path / "model.gguf")
+    write_gguf(tmp_path / "model.gguf", "qwen35moe")
+    lab = make_lab(
+        tmp_path,
+        [
+            _row("gone", str(tmp_path / "gone.gguf"), "Gone model"),
+            _row("ready", ready, "Ready model"),
+        ],
+    )
+    svc, _events, _calls = service(lab)
+    page = page_for(svc)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            page.selected_index = 0
+            assert page.has_items() is False
+            blocked = keymap.hint_pairs("launchers", 120, has_items=page.has_items())
+            text = "   ".join(f"{key} {what}" for key, what in blocked)
+            assert "enter run" not in text, text
+            assert "e edit" in text, text
+
+            page.selected_index = 1
+            assert page.has_items() is True
+            ready_hint = keymap.hint_pairs(
+                "launchers", 120, has_items=page.has_items()
+            )
+            assert ("enter", "run") in ready_hint, ready_hint
+
+    run(check())
+
+
+def test_the_launcher_grid_keeps_two_panels_at_160_columns(tmp_path: Path) -> None:
+    """The shared breakpoint grid once gave the two panels a third column."""
+    lab, svc = _five(tmp_path)
+    page = page_for(svc)
+
+    async def check() -> None:
+        async with mount(page, (160, 48)) as pilot:
+            await pilot.pause(0.3)
+            grid = page.query_one(".launcher-grid")
+            assert grid.styles.grid_size_columns == 2
+            assert page.list_panel.region.width > 70, page.list_panel.region
+            assert page.live_panel.region.width > 50, page.live_panel.region
+            assert page.list_panel.region.right <= page.live_panel.region.x
+            assert page.live_panel.region.right <= 160
+
+    run(check())
+
+
+def test_arrow_movement_keeps_the_list_count_and_the_run_facts(tmp_path: Path) -> None:
+    lab, svc = _five(tmp_path)
+    page = page_for(svc)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            page.reload()
+            await pilot.pause()
+            note_before = str(page.query_one("#launchers-note", Static).render())
+            assert "5 of 5 files ok" in note_before, note_before
+            await pilot.press("down")
+            await pilot.pause()
+            assert page.selected_index == 1
+            note_after = str(page.query_one("#launchers-note", Static).render())
+            assert "5 of 5 files ok" in note_after, note_after
+            assert "ctx 128k" in page.selection_hint()
+
+    run(check())
+
+
+def test_the_live_panel_wraps_its_notes_and_names_the_rate_once(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    svc, _events, _calls = service(lab)
+    assert svc.start().ok
+    (lab.logs_dir / "qwen-test.log").write_text(DONE + "\n", encoding="utf-8")
+    page = page_for(svc)
+
+    async def check() -> None:
+        async with mount(page, (100, 30)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            width, body = page.live_panel.geometry()
+            lines = page.live_panel.build_lines(width, body)
+            text = "\n".join(lines)
+            assert "\u2026" not in text, text
+            assert "not created yet; written after a run" in text, text
+            assert "tok/s 81.3" in text, text
+            assert "81.3 tok/s" not in text, text
+            assert all(len(line) <= width for line in lines), lines
+
+    run(check())
+
+def test_the_launcher_page_has_no_nested_scroll_at_80x24(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    svc, _events, _calls = service(lab)
+    page = page_for(svc)
+
+    async def check() -> None:
+        async with mount(page, (80, 24)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            assert page.max_scroll_y == 0
+            for child in page.walk_children():
+                if not (child.visible and child.is_on_screen):
+                    continue
+                assert int(child.max_scroll_y or 0) == 0, (
+                    type(child).__name__,
+                    child.max_scroll_y,
+                )
+
+    run(check())
+
+def test_a_failed_row_keeps_the_failed_word_and_its_reason(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    svc, _events, _calls = service(lab)
+    assert svc.start().ok
+    svc._process.code = 1  # noqa: SLF001 - the fake server exits
+    page = page_for(svc)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            width, body = page.list_panel.geometry()
+            lines = page.list_panel.build_lines(width, body)
+            row = next(line for line in lines if "qwen-test" in line.lower())
+            assert "failed" in row, lines
+            reason = " ".join(line.strip() for line in lines[3:] if line.strip())
+            assert reason.startswith("reason"), lines
+            assert "exited" in reason, reason
 
     run(check())

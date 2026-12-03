@@ -79,8 +79,21 @@ class PageScreen(Screen[Any]):
 
     def on_key(self, event) -> None:  # noqa: ANN001 - Textual key event
         key = str(event.key)
-        if key in self._SWALLOW or (len(key) == 1 and key.isdigit()):
+        if key in self._SWALLOW:
             event.stop()
+            return
+        if len(key) == 1 and key.isdigit():
+            event.stop()
+            # A swallowed digit with no answer looks broken.  Say the one step
+            # that leaves this screen; post it after this key, because every
+            # key clears the toast first.
+            try:
+                self.app.call_after_refresh(
+                    self.app.notify,
+                    "Esc closes this screen; then the digit opens a tab",
+                )
+            except Exception:  # noqa: BLE001 - a notice never fails a page
+                pass
 
     @property
     def status(self) -> str:

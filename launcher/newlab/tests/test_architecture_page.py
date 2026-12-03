@@ -17,6 +17,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 from gguf_stub import write_gguf  # noqa: E402
 from hyperlab import catalog  # noqa: E402
+from hyperlab.pages.architecture.facts import ArchFact, Architecture  # noqa: E402
 from hyperlab.pages.architecture.page import ArchitecturePage  # noqa: E402
 from hyperlab.tokens import palette  # noqa: E402
 from hyperlab.tokens.theme import build_themes  # noqa: E402
@@ -313,11 +314,19 @@ def test_architecture_report_scrolls_at_both_sizes(tmp_path: Path) -> None:
             body = page.query_one("#arch-scroll")
             assert page.cursor_end() is True
             await pilot.pause()
+            for _ in range(20):
+                if body.scroll_y == body.max_scroll_y:
+                    break
+                await pilot.pause(0.05)
             assert body.scroll_y == body.max_scroll_y, size
             text = "\n".join(render_lines(pilot.app))
             assert "LAUNCHER" in text, (size, text)
             assert page.cursor_home() is True
             await pilot.pause()
+            for _ in range(20):
+                if body.scroll_y == 0:
+                    break
+                await pilot.pause(0.05)
             assert body.scroll_y == 0, size
 
     asyncio.run(check((120, 36)))
@@ -369,10 +378,17 @@ def test_h_l_keeps_the_report_and_the_selected_row_in_view(tmp_path: Path) -> No
             page.reload()
             await pilot.pause()
             hint = page.selection_hint()
-            assert "M0" in hint and "h/l" in hint, hint
+            # The report scrolls at 80x24, so the row is left to the shell's
+            # own "N rows below" line; the body already names the model.
+            assert hint == "", hint
+            assert "M0" not in hint, "the body already names the model"
             body = page.query_one("#arch-scroll")
             assert page.move_cursor(3) is True
             await pilot.pause()
+            for _ in range(20):
+                if body.scroll_y == 3:
+                    break
+                await pilot.pause(0.05)
             assert body.scroll_y == 3
             assert page.step_model(1) is True
             await pilot.pause()
@@ -385,6 +401,10 @@ def test_h_l_keeps_the_report_and_the_selected_row_in_view(tmp_path: Path) -> No
                 assert page.step_model(1) is True
             assert page.cursor_end() is True
             await pilot.pause()
+            for _ in range(20):
+                if body.scroll_y == body.max_scroll_y:
+                    break
+                await pilot.pause(0.05)
             assert body.scroll_y == body.max_scroll_y
             assert page.step_model(-1) is True
             await pilot.pause()
@@ -450,3 +470,126 @@ def test_architecture_page_renders_at_both_sizes(tmp_path: Path) -> None:
 
     asyncio.run(check((120, 36)))
     asyncio.run(check((80, 24)))
+    asyncio.run(check((100, 30)))
+    asyncio.run(check((160, 48)))
+
+
+# --------------------------------------------------------------------------
+# The design contract: head spacing, no fake row, no line over the width
+# --------------------------------------------------------------------------
+def test_a_section_head_is_followed_directly_by_its_first_row(
+    tmp_path: Path,
+) -> None:
+    """One blank line above a head, none below it."""
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path, arch="flint", name="Flint")
+    page = ArchitecturePage(lab)
+    page.reload()
+    lines = page.panel.build_text(120).plain.splitlines()
+    for head in ("FROM THE FILE", "SHAPE", "FILE", "LAUNCHER"):
+        index = lines.index(f"  {head}")
+        assert lines[index + 1].strip(), (head, lines[index + 1])
+        assert index == 0 or not lines[index - 1].strip(), head
+
+
+def test_no_model_is_one_sentence_and_no_fake_selectable_row(
+    tmp_path: Path,
+) -> None:
+    lab = make_lab(tmp_path)
+    page = ArchitecturePage(lab)
+    page.reload()
+    text = page.panel.build_text(120).plain
+    assert "No model yet." in text
+    assert "scans a folder" in text
+    assert "> no model" not in text
+    assert "no file" not in text
+    assert page.selection_hint() == ""
+
+
+def test_a_file_with_no_readable_header_keeps_its_row_and_says_why(
+    tmp_path: Path,
+) -> None:
+    lab = make_lab(tmp_path)
+    gguf = seed(lab, tmp_path, arch="flint", name="Flint")
+    gguf.unlink()
+    page = ArchitecturePage(lab)
+    page.reload()
+    architecture = page.architecture()
+    assert "no readable GGUF header" in architecture.empty_reason
+    text = page.panel.build_text(120).plain
+    assert "> Flint" in text
+    assert "no readable GGUF header" in text
+
+
+def test_a_long_value_or_reason_never_runs_past_the_width() -> None:
+    """A single unbroken token is cut at the column, never pushed over."""
+    token = "z" * 400
+    architecture = Architecture(
+        title="M" * 200,
+        path="C:/models/" + "p" * 300 + ".gguf",
+        rows=(
+            ArchFact("family", token),
+            ArchFact("file arch", "ok"),
+        ),
+        empty_reason="",
+        shape=(token,),
+        file_rows=(ArchFact("size", token),),
+        launcher_rows=(ArchFact("context", token),),
+        context_rows=(
+            ArchFact("this pc", "Windows " + token),
+            ArchFact("this build", token),
+            ArchFact("this lane", token),
+        ),
+        legend="PROVEN = " + token,
+    )
+    page = ArchitecturePage()
+    page.panel.set_architecture(architecture, "1 / 1")
+    for width in (40, 78, 80, 100, 120, 160):
+        for line in page.panel.build_text(width).plain.splitlines():
+            assert len(line) <= width, (width, len(line), line)
+
+
+def test_an_unreadable_header_reason_wraps_instead_of_running_over() -> None:
+    architecture = Architecture(
+        title="Flint",
+        path="C:/models/Flint.gguf",
+        rows=(),
+        empty_reason="The file has no readable GGUF header: " + "d" * 400,
+        context_rows=(),
+        legend="",
+    )
+    page = ArchitecturePage()
+    page.panel.set_architecture(architecture, "1 / 1")
+    for width in (78, 80, 118):
+        for line in page.panel.build_text(width).plain.splitlines():
+            assert len(line) <= width, (width, len(line), line)
+
+
+def test_the_status_row_carries_the_switch_only_while_the_report_fits(
+    tmp_path: Path,
+) -> None:
+    """A clipped report hands the row to the shell's scroll position."""
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path, arch="flint", name="Flint")
+
+    async def check(scrolls: tuple[int, int], fits: tuple[int, int]) -> None:
+        scrolling = ArchitecturePage(lab, id="page-arch", classes="page")
+        async with Host(scrolling).run_test(size=scrolls) as pilot:
+            await pilot.pause(0.3)
+            scrolling.reload()
+            await pilot.pause(0.2)
+            assert scrolling.scroll_rows() > 0
+            assert scrolling.selection_hint() == "", "the scroll fact is missing"
+            assert scrolling.cursor_end() is True
+            await pilot.pause(0.2)
+            assert scrolling.selection_hint() == ""
+
+        fitting = ArchitecturePage(lab, id="page-arch2", classes="page")
+        async with Host(fitting).run_test(size=fits) as pilot:
+            await pilot.pause(0.3)
+            fitting.reload()
+            await pilot.pause(0.2)
+            assert fitting.scroll_rows() == 0
+            assert fitting.selection_hint() == "h/l switches model"
+
+    asyncio.run(check((80, 24), (160, 48)))

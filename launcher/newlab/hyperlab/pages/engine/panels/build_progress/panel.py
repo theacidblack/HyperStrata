@@ -72,8 +72,20 @@ class BuildProgress(Section):
         return max(0.0, (now if now is not None else time.monotonic()) - self.started_at)
 
     def bar_text(self) -> str:
+        """A bar and a word, never a percent the build did not report.
+
+        The bar is a stage picture.  The word beside it is the tool's own file
+        count when it printed one, else the stage name.  A percentage made from
+        stage weights would be a number nobody measured.
+        """
         filled = int(round(max(0.0, min(1.0, self.fraction)) * BAR_WIDTH))
-        return "[" + "#" * filled + "-" * (BAR_WIDTH - filled) + f"] {int(round(self.fraction * 100)):3d}%"
+        if self.finished:
+            label = "stopped" if self.failed else "done"
+        elif self.detail.endswith(" files"):
+            label = self.detail
+        else:
+            label = self.stage
+        return "[" + "#" * filled + "-" * (BAR_WIDTH - filled) + f"] {label}"
 
     # --- state ----------------------------------------------------------
     def begin(self, now: float | None = None) -> None:

@@ -81,7 +81,7 @@ class LaunchersPage(LabPage):
         height: 1;
         margin-bottom: $space-1;
     }
-    LaunchersPage .panel-grid {
+    LaunchersPage .launcher-grid {
         layout: grid;
         height: 1fr;
         grid-size: 2 1;
@@ -89,7 +89,7 @@ class LaunchersPage(LabPage):
         grid-rows: 1fr;
         grid-gutter: $space-1 $space-2;
     }
-    LaunchersPage.-narrow .panel-grid {
+    LaunchersPage.-narrow .launcher-grid {
         grid-size: 1 2;
         grid-columns: 1fr;
         grid-rows: 1fr 1fr;
@@ -150,7 +150,7 @@ class LaunchersPage(LabPage):
         with Horizontal(classes="page-head"):
             yield Static("Launchers", classes="title")
             yield Static("", id="launchers-note", classes="subtitle")
-        with Grid(classes="panel-grid"):
+        with Grid(classes="launcher-grid"):
             yield self.list_panel
             yield self.live_panel
 
@@ -252,15 +252,13 @@ class LaunchersPage(LabPage):
         self._tell_hint()
 
     def selection_hint(self) -> str:
-        """A short story about the launcher under the cursor: what it is,
-        how it runs, and what it can see."""
+        """One line of run facts the list cannot show: context, KV, pictures,
+        drafter and tuning.  The row itself already names the model and state,
+        and the list panel already prints the reason when there is one."""
         if not self.rows:
             return ""
         row = self.rows[self.selected_index]
         model = row.model
-        lines = [f"{row.title}   {row.state.upper()}"]
-        if row.reason:
-            lines.append(row.reason)
         facts: list[str] = []
         ctx = str(model.get("ctx") or "").strip()
         if ctx:
@@ -281,9 +279,6 @@ class LaunchersPage(LabPage):
         preset = str(model.get("preset") or "").strip()
         if preset:
             facts.append(f"preset {preset}")
-        if facts:
-            lines.append("   ".join(facts))
-        tune: list[str] = []
         for label, key in (
             ("batch", "batch"),
             ("window", "window"),
@@ -293,10 +288,19 @@ class LaunchersPage(LabPage):
         ):
             value = str(model.get(key) or "").strip()
             if value:
-                tune.append(f"{label} {value}")
-        if tune:
-            lines.append("   ".join(tune))
-        return "\n".join(lines[:3])
+                facts.append(f"{label} {value}")
+        return "   ".join(facts)
+
+    def has_items(self) -> bool:
+        """True while Enter can run the selected row.
+
+        A row the engine cannot load is not a run: Enter opens its editor
+        instead.  The footer must not promise ``run`` for that row, so the
+        blocked selection reports no runnable item and the legend names the
+        editor key instead.  The reason under the row still says Enter edits.
+        """
+        row = self.selected_row()
+        return bool(row) and row.state not in BLOCKED_STATES
 
     def _tell_hint(self) -> None:
         setter = getattr(self.app, "set_selection_hint", None)
@@ -372,7 +376,7 @@ class LaunchersPage(LabPage):
         self.selected_index = max(
             0, min(self.selected_index + int(delta), len(self.rows) - 1)
         )
-        self.list_panel.set_rows(self.rows, self.selected_index)
+        self.list_panel.set_rows(self.rows, self.selected_index, self._note())
         return ActionResult(True, self.rows[self.selected_index].title)
 
     def _page(self) -> int:
@@ -449,10 +453,10 @@ class LaunchersPage(LabPage):
             if callable(back):
                 back()
                 return
-        self._move(-1)
+        self.move_cursor(-1)
 
     def action_cursor_down(self) -> None:
-        self._move(1)
+        self.move_cursor(1)
 
     def action_first(self) -> None:
         self.cursor_home()
@@ -461,10 +465,10 @@ class LaunchersPage(LabPage):
         self.cursor_end()
 
     def action_page_up(self) -> None:
-        self._move(-self._page())
+        self.page_move(-1)
 
     def action_page_down(self) -> None:
-        self._move(self._page())
+        self.page_move(1)
 
     # --- mouse ---------------------------------------------------------
     def on_launcher_list_panel_row_picked(
@@ -474,7 +478,7 @@ class LaunchersPage(LabPage):
         if not 0 <= int(message.index) < len(self.rows):
             return
         self.selected_index = int(message.index)
-        self.list_panel.set_rows(self.rows, self.selected_index)
+        self.list_panel.set_rows(self.rows, self.selected_index, self._note())
         self._paint()
         if message.activated:
             self.run_selected()

@@ -241,6 +241,25 @@ class LogListPanel(Vertical):
         except Exception:  # noqa: BLE001 - a missing service is not a failure
             return set()
 
+    def on_resize(self, event) -> None:  # noqa: ANN001 - Textual resize event
+        """A narrower window repaints the columns at the new width.
+
+        The header width was read once at load, so a resize left the old
+        PREFILL/DECODE/WHEN columns past the right edge.  A shorter window
+        also needs the selection scrolled back into view.
+        """
+        if self.display:
+            self.call_after_refresh(self._after_resize)
+
+    def _after_resize(self) -> None:
+        self.reload()
+        try:
+            body = self.query_one("#logs-list", RichLog)
+        except Exception:  # noqa: BLE001 - not mounted yet
+            return
+        entries = self.follower.files(refresh=False)
+        self._scroll_to_selected(body, self.follower.index(), len(entries))
+
     def reload(self) -> None:
         if not self.display:
             return

@@ -89,6 +89,10 @@ class ArchitecturePage(LabPage):
             self.query_one("#arch-subtitle", Static).update(text)
         except Exception:  # noqa: BLE001 - not mounted yet
             pass
+        self._publish_hint()
+
+    def _publish_hint(self) -> None:
+        """Hand the shell the one line it may show above the keys."""
         try:
             setter = getattr(self.app, "set_selection_hint", None)
         except Exception:  # noqa: BLE001 - a page built without an app
@@ -224,24 +228,28 @@ class ArchitecturePage(LabPage):
         return self._scroll_to(self.scroll_rows())
 
     def selection_hint(self) -> str:
-        """The model whose architecture is on show, and how to change it."""
-        model = self.selected_model()
-        if model is None:
-            return "no model yet"
-        facts = "   ".join(
-            part
-            for part in (
-                str(getattr(model, "family", "") or ""),
-                str(getattr(model, "size", "") or ""),
-                f"ctx {model.context}" if getattr(model, "context", "") else "",
-            )
-            if part
-        )
-        title = str(getattr(model, "title", "") or getattr(model, "id", "") or "model")
-        tail = f"{facts}   h/l switches model" if facts else "h/l switches model"
-        return f"{title}\n{tail}"
+        """The page body already names the model and its facts.
+
+        While the report fits, the one fact the page cannot show is how the
+        model is switched, so the status row says only that.  While it
+        scrolls, the row is left empty on purpose: the shell then says how
+        many rows are above and below, so the legend and the report are never
+        clipped without a word about it.
+        """
+        if self.selected_model() is None:
+            return ""
+        if self.scroll_rows() > 0:
+            return ""
+        return "h/l switches model"
 
     # --- model list (legacy h/l) ----------------------------------------
+    def has_items(self) -> bool:
+        """True while the model list has a row to show."""
+        try:
+            return bool(self.models)
+        except Exception:  # noqa: BLE001 - not loaded yet
+            return False
+
     def action_previous_model(self) -> None:
         self.step_model(-1)
 
@@ -259,6 +267,9 @@ class ArchitecturePage(LabPage):
         # Keep the report where it was, and only move far enough to show
         # the selected row.  The model list never recentres the page.
         self._reveal_selection()
+        # The report may have grown past the page: say so at once instead of
+        # leaving the old line up until the next shell tick.
+        self._publish_hint()
         return True
 
 

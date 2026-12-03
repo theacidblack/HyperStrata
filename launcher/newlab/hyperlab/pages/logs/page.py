@@ -64,14 +64,12 @@ class LogsPage(LabPage):
     """
     # Esc, Backspace and Del stay the shell's keys; the page handles them in
     # on_key so they can leave a viewer without leaving the page.  They are
-    # named in the key map but not bound here.
+    # named in the key map but not bound here.  W (wrap) is a page key in the
+    # one key map, so it is bound there once, never twice.
     BINDINGS = [
-        *[
-            Binding(row.key, row.action, row.what, show=row.kind != "hidden")
-            for row in keymap.screen_keys("logs")
-            if row.key not in keymap.RESERVED_APP_KEYS
-        ],
-        Binding("W", "wrap", "wrap", show=False),
+        Binding(row.key, row.action, row.what, show=row.kind != "hidden")
+        for row in keymap.screen_keys("logs")
+        if row.key not in keymap.RESERVED_APP_KEYS
     ]
 
     def __init__(
@@ -225,6 +223,13 @@ class LogsPage(LabPage):
         self.panel.enabled = True
         self.panel.poll(force=True)
 
+    def has_items(self) -> bool:
+        """True while a log file exists, so Enter has something to open."""
+        try:
+            return bool(self.follower.files())
+        except Exception:  # noqa: BLE001 - no log folder is not an error
+            return False
+
     def at_first_row(self) -> bool:
         if self.open_viewer:
             try:
@@ -284,28 +289,22 @@ class LogsPage(LabPage):
         return True
 
     def selection_hint(self) -> str:
-        """The open log file, or the file under the list cursor."""
-        entry = None
+        """The open viewer's file; the list row already shows the rest.
+
+        The list has model, kind, size and time in its own columns, so a row
+        sentence would repeat them.  While reading a file the one line names
+        it; the viewer's own status line already says whether the tail is
+        paused, so this line never repeats that.
+        """
+        if not self.open_viewer:
+            return ""
         try:
             entry = self.follower.current_file()
         except Exception:  # noqa: BLE001 - no log folder is not a crash
             entry = None
         if entry is None:
             return ""
-        if self.open_viewer:
-            line = f"reading {entry.name}"
-            try:
-                paused = self.panel.paused_text()
-            except Exception:  # noqa: BLE001 - the viewer may not be mounted
-                paused = ""
-            return f"{line}\n{paused}" if paused else line
-        try:
-            facts = "   ".join(
-                part for part in (entry.kind, entry.size_text(), entry.stamp_text()) if part
-            )
-        except Exception:  # noqa: BLE001 - an older LogFile has no such help
-            facts = ""
-        return f"{entry.name}   {facts}".rstrip()
+        return f"reading {entry.name}"
 
     def back(self) -> bool:
         if self.open_viewer:

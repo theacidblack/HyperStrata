@@ -126,7 +126,7 @@ class LogStreamPanel(Vertical):
             self.status_line = status
             self._paint_static(head, status, view)
         if view.path is None:
-            self._repaint_once(["no log file in the log folder"], None, 0)
+            self._repaint_once([self._empty_note(view)], None, 0)
             return
         if view.search and not view.matches:
             self._repaint_once([self._empty_note(view)], None, 0)
@@ -150,8 +150,12 @@ class LogStreamPanel(Vertical):
 
     def _head_text(self, view) -> str:  # noqa: ANN001 - a LogView
         files = self.follower.files(refresh=False)
-        position = self.follower.index() + 1
-        head = f"{position} of {len(files)}   {view.header()}"
+        if not files or view.path is None:
+            # No list to take a position from: "1 of 0" would invent one.
+            head = view.header()
+        else:
+            position = self.follower.index() + 1
+            head = f"{position} of {len(files)}   {view.header()}"
         room = self._room()
         return clip(head, room) if room is not None else head
 
@@ -167,11 +171,10 @@ class LogStreamPanel(Vertical):
         try:
             theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
             self.query_one("#log-file-line", Static).update(head)
-            if view is not None and self._gone(view):
-                self.query_one("#log-status", Static).update(
-                    "the log is gone; it was removed or rotated"
-                )
-            elif view is None:
+            if view is None or self._gone(view) or view.path is None or view.error:
+                # One of the four states: no file, gone, unreadable, or no view.
+                # The status text already names it; never overwrite it with
+                # the line count of a file that was not read.
                 self.query_one("#log-status", Static).update(status)
             else:
                 detail = f"{len(view.window)} of {len(view.lines)} lines"
@@ -192,6 +195,8 @@ class LogStreamPanel(Vertical):
             return "no log file in the log folder"
         if self._gone(view):
             return "the log is gone; it was removed or rotated"
+        if view.error:
+            return f"the log cannot be read: {view.error}"
         hint = "   W wraps" if self.cut and not self.wrap else ""
         return f"{len(view.window)} of {len(view.lines)} lines   {view.paused_text}{hint}"
 
@@ -206,13 +211,21 @@ class LogStreamPanel(Vertical):
     def _empty_note(self, view) -> str:  # noqa: ANN001 - a LogView
         path = view.path
         if path is None:
-            return "no log file in the log folder"
+            return (
+                "No log file in the log folder.  "
+                "Start a model from Launchers; a run writes <id>.log."
+            )
         try:
             gone = not path.exists()
         except OSError:
             gone = False
         if gone:
             return "the log is gone; it was removed or rotated"
+        if view.error:
+            return (
+                f"The log cannot be read: {view.error}.  "
+                "Close the program that holds it, then press r."
+            )
         if view.search:
             return (
                 f'no line matches "{view.search}" in {len(view.lines)} lines.  '

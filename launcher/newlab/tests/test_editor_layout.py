@@ -1,4 +1,4 @@
-﻿"""The editor's one full-width list and the arch matrix that fills it.
+"""The editor's one full-width list and the arch matrix that fills it.
 
 Fails on revert: one list, three columns, one context line, no summary or help
 line, the fixed group order, every flag drawn once, the reasons on refused
@@ -109,6 +109,9 @@ def test_the_editor_draws_one_full_width_list(tmp_path: Path, size) -> None:
             table = editor.query_one("#editor-flags", DataTable)
             assert table.region.width > 0
             assert table.region.width >= (size[0] - 8)
+            # The value column carries the row's state; it stays at 80 too.
+            assert len(table.columns) == 3
+            assert str(table.get_row_at(1)[1]).strip(), "the VALUE column is empty"
             assert_on_screen(pilot.app, *size)
 
     asyncio.run(check())
@@ -214,6 +217,22 @@ def test_groups_follow_the_reading_order_and_have_one_spacer(tmp_path: Path) -> 
             ]
             assert labels.count("ADVANCED") == 1
             assert not any("----------" in label for label in labels)
+            # The purpose sentence lives in the wide column, whole.  A head
+            # that puts it in VALUE is cut at 120 ("what the model reads and h").
+            for group, index in zip(seen, group_starts):
+                assert str(table.get_row_at(index)[2]) == layout.GROUP_PURPOSE[group]
+            # A capability note is drawn under the rows it explains and is
+            # not selectable.
+            note_rows = [
+                index for index, kind in enumerate(panel.kinds) if kind == "note"
+            ]
+            assert note_rows, "the DRAFTER note is computed and never drawn"
+            assert any(
+                "draft file" in str(table.get_row_at(index)[2])
+                for index in note_rows
+            )
+            for index in note_rows:
+                assert panel.keys[index] is None
 
     asyncio.run(check())
 
@@ -259,6 +278,83 @@ def test_cursor_skips_headers_spacers_and_the_divider(tmp_path: Path) -> None:
     asyncio.run(check())
 
 
+def test_arrow_keys_never_rest_on_a_header_spacer_or_note(tmp_path: Path) -> None:
+    """Down and Up must skip the group head, the spacer and the note row.
+
+    The table's own cursor keys land on every line; a blank line under the
+    cursor has no value, no sentence and no action, so the panel redirects it
+    to the next real row in the direction of travel.
+    """
+    lab, _row = seed(tmp_path, "qwen35moe", nextn=1)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            panel = editor_panel(pilot)
+            table = pilot.app.query_one("#editor-flags", DataTable)
+            table.focus()
+            for _ in range(14):
+                await pilot.press("down")
+                await pilot.pause()
+                index = table.cursor_row
+                assert panel.kinds[index] == "row", (index, panel.kinds[index])
+                assert panel.keys[index], f"blank row {index} holds the cursor"
+                assert panel.current_entry() is not None
+            for _ in range(14):
+                await pilot.press("up")
+                await pilot.pause()
+                index = table.cursor_row
+                assert panel.kinds[index] == "row", (index, panel.kinds[index])
+                assert panel.keys[index], f"blank row {index} holds the cursor"
+            await pilot.press("end")
+            await pilot.pause()
+            assert panel.kinds[table.cursor_row] == "row"
+            await pilot.press("home")
+            await pilot.pause()
+            assert panel.kinds[table.cursor_row] == "row"
+
+    asyncio.run(check())
+
+
+def test_candidate_picker_fits_80_columns(tmp_path: Path) -> None:
+    """The draft and projector list must fit the supported minimum."""
+    from hyperlab.pages.editor.picker import CandidateScreen
+    from hyperlab.services.models import Candidate
+
+    lab, _row = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(80, 24)) as pilot:
+            screen = CandidateScreen(
+                "draft",
+                [
+                    Candidate(
+                        path=str(tmp_path / "draft.gguf"),
+                        label="draft.gguf",
+                        where="same folder",
+                        score=1,
+                    )
+                ],
+            )
+            pilot.app.push_screen(screen)
+            await pilot.pause()
+            table = screen.query_one("#picker-table", DataTable)
+            assert table.virtual_size.width <= table.size.width
+            for widget in pilot.app.screen.walk_children():
+                if not widget.display:
+                    continue
+                if widget.region.width == 0 and widget.region.height == 0:
+                    continue
+                assert widget.region.right <= 80, f"{widget} leaves the right edge"
+                assert widget.region.bottom <= 24, f"{widget} leaves the bottom edge"
+
+    asyncio.run(check())
+
+
 def test_description_column_is_the_widest_at_120_columns(tmp_path: Path) -> None:
     lab, _row = seed(tmp_path)
 
@@ -299,6 +395,24 @@ def test_status_line_shows_the_selected_full_sentence(tmp_path: Path) -> None:
             status = str(editor.query_one("#editor-status").render())
             assert item is not None
             assert item.description in status
+
+            # A row whose value and sentence both fit is not repeated in the
+            # status row; the shell keeps the scroll position instead.
+            assert panel.select_key("family")
+            await pilot.pause()
+            family = panel.current_entry()
+            assert family is not None
+            assert family.description not in str(
+                editor.query_one("#editor-status").render()
+            )
+            assert editor.selection_hint() == ""
+
+            # A cut value is the fact this page cannot show anywhere else.
+            assert panel.select_key("gguf")
+            await pilot.pause()
+            hint = editor.selection_hint()
+            assert hint.startswith("model file: ")
+            assert str(models.load_rows(lab).rows[0]["gguf"]) in hint
 
     asyncio.run(check())
 
@@ -442,7 +556,7 @@ def test_flint_has_no_arch_group_and_qwen_does(tmp_path: Path) -> None:
     asyncio.run(check())
 
 
-
+def test_inkling_batch_and_slots_are_refused_in_advanced(tmp_path: Path) -> None:
     lab, _row = seed(tmp_path, "inkling2")
 
     async def check() -> None:

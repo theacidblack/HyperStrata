@@ -1153,7 +1153,7 @@ def test_80x24_says_how_many_rows_are_hidden_and_scrolls_by_key(
             page = app.query_one("#page-settings", SettingsPage)
             body = page.query_one(".settings-body")
             first = page.scroll_hint()
-            assert "below" in first and "w/s moves" in first
+            assert "below" in first and "PgUp/PgDn" in first
             assert body.scroll_offset.y == 0
 
             # PgDn moves the rows, and the line says rows are now above.

@@ -179,28 +179,19 @@ class ModelsPage(LabPage):
         return True
 
     def selection_hint(self) -> str:
-        """One to three rows about the model under the cursor."""
+        """The detail panel already names the model, its state and its file.
+
+        Nothing is repeated here, so the shell can use the row for the scroll
+        position on a short window.
+        """
+        return ""
+
+    def has_items(self) -> bool:
+        """True when the table has a row the Enter key can act on."""
         try:
-            panel = self.query_one(ModelTablePanel)
+            return self.query_one(ModelTablePanel).current_row() is not None
         except Exception:  # noqa: BLE001 - not mounted yet
-            return ""
-        row = panel.current_row()
-        if row is None:
-            return ""
-        title = row.get("title") or row.get("name") or row.get("id") or "model"
-        state = panel.states.get(str(row.get("id") or "")) or service.model_state(row)
-        lines = [f"selected: {title}   {file_word(state)}".rstrip()]
-        facts: list[str] = []
-        for label, key in (("quant", "quant"), ("size", "size"), ("ctx", "context")):
-            value = str(row.get(key) or "").strip()
-            if value:
-                facts.append(f"{label} {value}")
-        if facts:
-            lines.append("   ".join(facts))
-        reason = str(getattr(state, "reason", "") or "").strip()
-        if reason:
-            lines.append(reason)
-        return "\n".join(lines[:3])
+            return False
 
     def at_first_row(self) -> bool:
         table = self._table()

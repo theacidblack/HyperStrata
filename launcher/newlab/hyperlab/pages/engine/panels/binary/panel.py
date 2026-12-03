@@ -164,6 +164,8 @@ class BinaryPanel(Section):
         self.rendered_values = dict(values)
         for row_id, row in self._rows.items():
             row.set_value(values[row_id], notes[row_id])
+        # No build folder yet: an empty row is not a control, so hide it.
+        self._rows["engine-dir"].display = bool(values["engine-dir"])
         if not build.engine_exists:
             self._rows["engine-file"].set_value("NO BUILD")
 

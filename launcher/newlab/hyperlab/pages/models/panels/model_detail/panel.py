@@ -1,9 +1,9 @@
 """The selected model's block, under the table, as the old page prints it.
 
-One line of preset facts, then the file state in one sentence, the full path on
-its own wrapping row, the action keys, and one legend for the two words the
-list uses.  A refused file states the reason and the next key instead of the
-path.  Nothing is truncated.
+One line of facts that fits 120 columns, then the file state in one sentence,
+the full path on its own wrapping row, the action keys, and one legend for the
+two words the list uses.  A refused file states the reason and the next key
+instead of the path.  Nothing is truncated.
 """
 
 from __future__ import annotations
@@ -78,14 +78,12 @@ class DetailPanel(Vertical):
         state = state or service.model_state(row)
         theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
         title = str(row.get("name") or row.get("title") or row.get("id") or "")
-        if str(row.get("variant") or "") == "vision" or str(row.get("id") or "").endswith("-vision"):
-            title += " +pictures"
         family = service.family_of_row(row)
         family_text = service.family_display(str(row.get("family") or "")) or ""
-        preset = str(row.get("preset") or "").strip()
+        # The row above the detail already names the model.  The preset is the
+        # one fact this line used to repeat at the cost of a wrapped line at
+        # 120 columns; the preset picker marks the current preset instead.
         bits: list[str] = [family_text or "family unknown"]
-        if preset:
-            bits.append(f"preset {preset}")
         if state.word == "ready":
             # A missing file has no pictures answer; the state sentence is the
             # only true fact about it.

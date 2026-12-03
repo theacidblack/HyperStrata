@@ -210,16 +210,23 @@ class EditorPage(LabPage):
         return self._panel().cursor_end()
 
     def selection_hint(self) -> str:
-        """The field or flag under the cursor, as a short label and value."""
+        """The field or flag under the cursor, only when its value is cut.
+
+        A value the VALUE cell already shows whole is not repeated in the
+        shell's status row; the row then keeps the scroll position, which the
+        page cannot show anywhere else.
+        """
         if self.model_row is None:
             return ""
         try:
-            item = self._panel().current_entry()
+            panel = self._panel()
+            item = panel.current_entry()
+            cut = panel.current_value_cut()
         except Exception:  # noqa: BLE001 - not composed yet
             return ""
-        if item is None:
+        if item is None or not cut:
             return ""
-        value = str(item.value or "").strip()
+        value = str(item.detail or item.value or "").strip()
         return f"{item.label}: {value}" if value else str(item.label)
 
     def action_cursor_up_local(self) -> None:

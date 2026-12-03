@@ -100,13 +100,13 @@ def build_rows(service: Any, models: list[dict[str, Any]] | None = None) -> list
                 file_ok = False
                 reason = (
                     f"{state.reason or 'the model file is not there'}; "
-                    "press enter to open its editor"
+                    "press enter to open the editor"
                 )
             else:
                 state_word = "not ready"
                 reason = (
                     f"{state.reason or 'this engine cannot load the file'}; "
-                    "press enter to open its editor"
+                    "press enter to open the editor"
                 )
             state = state_word
         out.append(

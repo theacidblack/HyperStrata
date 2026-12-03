@@ -8,6 +8,8 @@ cut at 120 columns.
 
 from __future__ import annotations
 
+import textwrap
+
 from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.message import Message
@@ -33,7 +35,7 @@ LEAD_ROWS = 2
 STATE_WORDS = {
     "ready": "file ok",
     "stopped": "file ok",
-    "failed": "file ok",
+    "failed": "failed",
     "missing file": "no file",
     "not ready": "not ready",
     "loading": "running",
@@ -70,6 +72,16 @@ def _fit_end(text: str, width: int) -> str:
     if len(text) <= width:
         return text
     return text[: max(0, width - 1)] + "\u2026"
+
+
+def _wrap(text: str, width: int) -> list[str]:
+    """Wrap one sentence at a cell width; never returns an empty list."""
+    return textwrap.wrap(
+        str(text),
+        width=max(1, int(width)),
+        break_long_words=True,
+        break_on_hyphens=False,
+    ) or [""]
 
 
 class LauncherListPanel(Vertical):
@@ -138,12 +150,8 @@ class LauncherListPanel(Vertical):
 
     @property
     def page_size(self) -> int:
-        _width, body = self.geometry()
-        footer = self._footer_rows(body) if self._needs_reason() else 0
-        return max(1, body - 3 - footer)
-
-    def _footer_rows(self, body: int) -> int:
-        return 2 if body >= 13 else 1
+        width, body = self.geometry()
+        return self._layout(width, body)[0]
 
     def _needs_reason(self) -> bool:
         """The footer only speaks when the selected row cannot run as it is."""
@@ -151,6 +159,19 @@ class LauncherListPanel(Vertical):
         if row is None:
             return False
         return _display_state(row) not in ("file ok", "running")
+
+    def _layout(self, width: int, body: int) -> tuple[int, list[str]]:
+        """Rows the list can show, and the wrapped reason under them.
+
+        The reason sits directly below the last row and wraps instead of being
+        cut, so the one sentence that explains a blocked row is never hidden at
+        the bottom of a tall panel or clipped at a narrow one.
+        """
+        reason = self.reason_lines(self.current(), width) if self._needs_reason() else []
+        # Keep at least one launcher row; the two head rows are fixed.
+        room_for_reason = max(0, body - 3)
+        reason = reason[:room_for_reason]
+        return max(1, body - 2 - len(reason)), reason
 
     # --- painting ------------------------------------------------------
     def _longest_title(self) -> int:
@@ -212,9 +233,8 @@ class LauncherListPanel(Vertical):
         """The launcher row at one panel-local line, or None above the list."""
         if not self.rows:
             return None
-        _width, body = self.geometry()
-        footer = self._footer_rows(body) if self._needs_reason() else 0
-        room = max(1, body - 3 - footer)
+        width, body = self.geometry()
+        room = self._layout(width, body)[0]
         start = self.window_start(room)
         offset = int(local_y) - LEAD_ROWS
         if offset < 0 or offset >= room:
@@ -243,8 +263,7 @@ class LauncherListPanel(Vertical):
         if not self.rows:
             return ["No models yet."][:body]
 
-        footer = self._footer_rows(body) if self._needs_reason() else 0
-        room = max(1, body - 3 - footer)
+        room, reason_lines = self._layout(width, body)
         start = self.window_start(room)
         shown = self.rows[start : start + room]
         window = (
@@ -257,10 +276,9 @@ class LauncherListPanel(Vertical):
         for offset, row in enumerate(shown):
             index = start + offset
             lines.append(self._row_text(row, width, index == self.selected))
-        reason_lines = self.reason_lines(self.current(), width, footer) if footer else []
-        while len(lines) < body - len(reason_lines):
+        lines.extend(reason_lines)
+        while len(lines) < body:
             lines.append("")
-        lines.extend(reason_lines[:body])
         return lines[:body]
 
     def window_start(self, room: int) -> int:
@@ -273,14 +291,18 @@ class LauncherListPanel(Vertical):
         start = max(0, min(start, max(0, count - room)))
         return start
 
-    def reason_lines(self, row: LauncherRow | None, width: int, count: int) -> list[str]:
+    def reason_lines(self, row: LauncherRow | None, width: int) -> list[str]:
+        """The selected row's reason, wrapped whole under the list.
+
+        The state word is already in the row, so the note carries only the
+        sentence behind it and the key that changes it.  It is wrapped, never
+        cut: the reason is the one line a blocked row cannot do without.
+        """
         if row is None:
-            return ["reason  no launcher is selected"]
-        text = f"reason  {_display_state(row)}: {row.reason}"
-        lines = [_fit_end(text, width)]
-        while len(lines) < count:
-            lines.append("")
-        return lines
+            text = "reason  no launcher is selected"
+        else:
+            text = f"reason  {row.reason}"
+        return _wrap(text, width) or [""]
 
     def build_rich(self, width: int | None = None, body: int | None = None) -> list[Text]:
         """The same rows, with the selected one as a full-width accent bar."""
@@ -292,8 +314,7 @@ class LauncherListPanel(Vertical):
         body = max(1, body)
         lines = self.build_lines(width, body)
         rich: list[Text] = []
-        footer = self._footer_rows(body) if self._needs_reason() else 0
-        room = max(1, body - 3 - footer)
+        room = self._layout(width, body)[0]
         selected_line = 2 + (self.selected - self.window_start(room))
         theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
         accented = (

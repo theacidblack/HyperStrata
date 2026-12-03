@@ -1,4 +1,4 @@
-﻿"""Build settings, environment, tuned/fresh/clean, pictures, scroll and DLLs.
+"""Build settings, environment, tuned/fresh/clean, pictures, scroll and DLLs.
 
 Every process goes through a fake runner that records the argv and the
 environment it was given.  No cmake, vcvars or ninja is started.
@@ -978,12 +978,13 @@ def test_the_progress_panel_names_the_stage_the_clock_and_the_bar() -> None:
     panel.feed("[12/24] Building CXX object CMakeFiles/hyper.dir/main.cpp.obj")
     assert panel.fraction > 0.20
     assert "12 of 24 files" == panel.detail
-    assert "%" in panel.bar_text() and panel.bar_text().startswith("[")
+    assert panel.bar_text().startswith("[") and "12 of 24 files" in panel.bar_text()
+    assert "%" not in panel.bar_text(), "no percentage the build did not print"
 
     panel.finish(True)
     assert panel.stage == "finished"
     assert panel.fraction == 1.0
-    assert "[############################] 100%" == panel.bar_text()
+    assert "[############################] done" == panel.bar_text()
 
     failed = BuildProgress()
     failed.begin(now=0.0)

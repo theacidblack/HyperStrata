@@ -1143,7 +1143,12 @@ def test_page_switch_keys_do_nothing_under_a_pushed_screen() -> None:
             await pilot.pause()
             before = app.current_page
             assert app.active_screen_key() == "build"
-            for key in ("2", "tab", "a", "d", "right"):
+            await pilot.press("2")
+            await pilot.pause()
+            # A swallowed digit answers with the one step that leaves the
+            # screen; a key with no answer looks broken.
+            assert "Esc closes this screen" in app.toast_text(), app.toast_text()
+            for key in ("tab", "a", "d", "right"):
                 await pilot.press(key)
                 await pilot.pause()
                 assert app.current_page == before, key
@@ -1214,7 +1219,7 @@ def test_first_enter_on_the_shown_logs_page_opens_the_log(tmp_path: Path) -> Non
             await pilot.press(str(app.page_number("logs")))
             await pilot.pause()
             page = app.query_one("#page-logs")
-            assert page.selection_hint(), "the shown list must mark a row"
+            assert page.has_items(), "the list must hold the log file"
             await pilot.press("enter")
             await pilot.pause()
             assert page.open_viewer is True

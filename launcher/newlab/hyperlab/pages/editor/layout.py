@@ -48,14 +48,14 @@ LIST_GROUP_TITLES: dict[str, str] = {name: name for name in LIST_GROUP_ORDER}
 
 #: One short purpose line for the header of each group.
 GROUP_PURPOSE: dict[str, str] = {
-    "MODEL": "the launcher and the file it runs",
-    "CONTEXT": "what the model reads and how it is stored",
-    "DRAFTER": "how the next tokens are guessed",
+    "MODEL": "the launcher and its file",
+    "CONTEXT": "what the model reads",
+    "DRAFTER": "how tokens are guessed",
     "SAMPLING": "how a token is picked",
-    "EXPERTS": "the expert cache, threads and VRAM reserve",
+    "EXPERTS": "the expert cache and threads",
     "ARCH": "flags for this model family",
-    "SERVER": "the server port and conversation cache",
-    "ADVANCED": "tuning and multi-request settings",
+    "SERVER": "the port and chat cache",
+    "ADVANCED": "tuning and multi-request",
     "EXPERIMENTAL": "unmeasured knobs",
 }
 
@@ -430,14 +430,14 @@ def left_notes(row: dict[str, Any], lab: Any = None) -> dict[str, str]:
     if family is not None and not family.preserve_thinking:
         notes["CONTEXT"] = "preserve thinking is Qwen3.6 only"
     if family is None:
-        notes["DRAFTER"] = "this file's family is unknown, so no drafter is offered"
+        notes["DRAFTER"] = "family unknown; no drafter is offered"
     elif not family.draft:
         notes["DRAFTER"] = f"no draft: {family.display} runs no drafter"
     elif "mtp" in family.draft and not has_mtp_block(row):
-        notes["DRAFTER"] = "no MTP block in this file; a draft file is the only draft path"
+        notes["DRAFTER"] = "no MTP block; a draft file is the only path"
     elif "mtp" in family.draft and service.is_on(row, "draft"):
         notes["DRAFTER"] = (
-            "no separate draft file: the file's own MTP block is the drafter"
+            "no draft file: the MTP block is the drafter"
         )
     elif family.key == "inkling2":
         notes["DRAFTER"] = "no MTP: Inkling 2 drafts from a separate file"

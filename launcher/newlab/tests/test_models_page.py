@@ -98,7 +98,7 @@ def test_detail_sits_under_the_table_and_the_table_takes_the_slack(tmp_path: Pat
             assert page.region.right <= 120
             labels = [column.label.plain for column in table.columns.values()]
             assert labels == ["MODEL", "FAMILY", "SIZE", "STATE"]
-            assert str(page.query_one("#models-ready").render()) == "2 of 2 file(s) ok"
+            assert str(page.query_one("#models-ready").render()) == "2 of 2 files ok"
 
     run(check())
 
@@ -200,12 +200,13 @@ def test_the_picker_enters_and_closes_with_backspace(tmp_path: Path) -> None:
     assert files
 
     async def check() -> None:
-        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+        async with HyperLab(lab_paths=lab).run_test(size=(80, 24)) as pilot:
             picker = GgufPickerScreen(files)
             pilot.app.push_screen(picker)
             await pilot.pause()
             table = picker.query_one("#gguf-table")
             assert table.cursor_type == "row"
+            assert table.virtual_size.width <= table.size.width
             await pilot.press("end")
             await pilot.pause()
             assert table.cursor_row == table.row_count - 1
@@ -376,6 +377,9 @@ def test_a_scan_while_one_runs_says_the_list_is_usable(tmp_path: Path) -> None:
             page.end_scan()
             await pilot.pause()
             assert page.status.startswith("MODELS ")
+            # The scan word must come off the list at once, or the page keeps
+            # saying a scan is running after it has ended.
+            assert str(page.query_one("#models-ready").render()) == "2 of 2 files ok"
 
     run(check())
 
@@ -433,7 +437,7 @@ def test_rows_say_file_state_and_reserve_ready_for_the_running_engine(
             assert set(words) == {"file ok"}
             ready_line = str(page.query_one("#models-ready").render())
             assert "ready" not in ready_line
-            assert "2 of 2 file(s) ok" == ready_line
+            assert "2 of 2 files ok" == ready_line
             assert "FILES OK" in page.status
             detail = str(page.query_one("#models-detail").render())
             assert detail.startswith("file ok")

@@ -169,10 +169,14 @@ class PresetScreen(ModalScreen[bool]):
 
     def on_mount(self) -> None:
         table = self.query_one("#preset-list", DataTable)
+        inner = max(40, int(self.app.size.width or 80) - 6)
+        room = max(28, inner - 8)
+        self._name_width = min(24, max(16, room - 2 - 9 - 20))
+        self._note_width = max(10, room - 2 - self._name_width - 9)
         table.add_column("", width=2)
-        table.add_column("NAME", width=24)
+        table.add_column("NAME", width=self._name_width)
         table.add_column("CONTEXT", width=9)
-        table.add_column("NOTE", width=34)
+        table.add_column("NOTE", width=self._note_width)
         table.focus()
         self.refresh_presets()
 
@@ -180,16 +184,21 @@ class PresetScreen(ModalScreen[bool]):
         self.presets = preset_service.list_presets(self.lab, self.family_key)
         table = self.query_one("#preset-list", DataTable)
         table.clear()
-        note_width = max(10, min(34, (self.size.width or 80) - 44))
         current = str(self.row.get("preset") or "")
         for index, preset in enumerate(self.presets):
             fields = preset.get("fields") or {}
             ctx = fields.get("ctx") if isinstance(fields, dict) else ""
             table.add_row(
                 "*" if str(preset.get("name") or "") == current else "",
-                catalog.shorten_middle(str(preset.get("name") or "--"), 24),
+                catalog.shorten_middle(
+                    str(preset.get("name") or "--"),
+                    getattr(self, "_name_width", 24),
+                ),
                 str(ctx or "--"),
-                catalog.shorten_middle(str(preset.get("note") or ""), note_width),
+                catalog.shorten_middle(
+                    str(preset.get("note") or ""),
+                    getattr(self, "_note_width", 34),
+                ),
                 key=str(index),
             )
         self.query_one("#preset-note", Static).update(
@@ -224,10 +233,24 @@ class PresetScreen(ModalScreen[bool]):
             body.update("")
             return
         preset = self.presets[index]
+        entries = preset_detail(self.row, preset)
+        width = max(40, int(self.app.size.width or 80) - 6)
+        label_width = max((len(label) for label, _value in entries), default=8)
+        col_width = label_width + 2 + 8
+        gap = 2
+        columns = max(1, (width + gap) // (col_width + gap))
+        rows = (len(entries) + columns - 1) // columns
         lines = ["VALUES"]
-        width = max(16, min(40, (self.size.width or 80) - 26))
-        for label, value in preset_detail(self.row, preset):
-            lines.append(f"{label}  {catalog.shorten_middle(value, width)}")
+        for row in range(rows):
+            cells: list[str] = []
+            for column in range(columns):
+                at = column * rows + row
+                if at >= len(entries):
+                    continue
+                label, value = entries[at]
+                cell = f"{label:<{label_width}}  {catalog.shorten_middle(value, 8)}"
+                cells.append(f"{cell:<{col_width}}")
+            lines.append(f"{' ' * gap}".join(cells).rstrip())
         body.update("\n".join(lines))
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:

@@ -97,21 +97,27 @@ class ArchFactsPanel(Section):
         out.append(Text(""))
 
         # The one list: the selected model, filled, then its path.
-        page = f"  {self.position}" if self.position else ""
-        name_room = max(8, room - 6 - len(page))
-        line = Text("  > " + _fit(arch.title, name_room).ljust(name_room))
-        line.append(page)
-        out.append(_fill(line, room, self._theme_name()))
-        out.append(Text("  " + _fit_tail(arch.path or "no file", room - 2), style="dim"))
-        if arch.running:
-            out.append(Text("  " + arch.running))
-        out.append(Text(""))
+        no_model = (
+            not arch.rows
+            and not arch.file_rows
+            and str(arch.path or "").strip() in ("", "-", "no file")
+        )
+        if not no_model:
+            page = f"  {self.position}" if self.position else ""
+            name_room = max(8, room - 6 - len(page))
+            line = Text("  > " + _fit(arch.title, name_room).ljust(name_room))
+            line.append(page)
+            out.append(_fill(line, room, self._theme_name()))
+            out.append(Text("  " + _fit_tail(arch.path or "no file", room - 2), style="dim"))
+            if arch.running:
+                out.extend(_paragraph("  ", arch.running, room))
+            out.append(Text(""))
         if arch.empty_reason:
-            out.append(Text("  " + arch.empty_reason))
+            out.extend(_paragraph("  ", arch.empty_reason, room))
             return Text("\n").join(out)
 
+        # One blank line above a section head, none below it.
         out.append(Text("  FROM THE FILE", style="bold"))
-        out.append(Text(""))
         for fact in arch.rows:
             out.extend(_field(fact.label, fact.value, room))
         if arch.refused_note:
@@ -135,19 +141,16 @@ class ArchFactsPanel(Section):
         if arch.shape:
             out.append(Text(""))
             out.append(Text("  SHAPE", style="bold"))
-            out.append(Text(""))
             for shaped in arch.shape:
                 out.extend(_wrap("  ", shaped, room))
         if arch.file_rows:
             out.append(Text(""))
             out.append(Text("  FILE", style="bold"))
-            out.append(Text(""))
             for fact in arch.file_rows:
                 out.extend(_field(fact.label, fact.value, room))
         if arch.launcher_rows:
             out.append(Text(""))
             out.append(Text("  LAUNCHER", style="bold"))
-            out.append(Text(""))
             for fact in arch.launcher_rows:
                 out.extend(_field(fact.label, fact.value, room))
         return Text("\n").join(out)
@@ -184,13 +187,20 @@ def _fit_tail(text: str, width: int) -> str:
     return "\u2026" + text[-(width - 1):]
 
 
-def _paragraph(prefix: str, value: str, width: int, style: str = "") -> list[Text]:
-    """Wrap a sentence under its first word, with no value-column indent."""
-    room = max(4, width - len(prefix))
-    words = str(value).split(" ")
+def _pack(value: str, room: int) -> list[str]:
+    """Greedy word wrap; a word longer than the column is cut, never run over."""
+    room = max(1, int(room))
     lines: list[str] = []
     current = ""
-    for word in words:
+    for word in str(value).split(" "):
+        if not word:
+            continue
+        while len(word) > room:
+            if current:
+                lines.append(current)
+                current = ""
+            lines.append(word[:room])
+            word = word[room:]
         candidate = word if not current else current + " " + word
         if len(candidate) <= room:
             current = candidate
@@ -199,8 +209,14 @@ def _paragraph(prefix: str, value: str, width: int, style: str = "") -> list[Tex
                 lines.append(current)
             current = word
     lines.append(current)
+    return lines
+
+
+def _paragraph(prefix: str, value: str, width: int, style: str = "") -> list[Text]:
+    """Wrap a sentence under its first word, with no value-column indent."""
+    room = max(1, width - len(prefix))
     out: list[Text] = []
-    for index, part in enumerate(lines):
+    for index, part in enumerate(_pack(value, room)):
         line = Text(prefix if index == 0 else " " * len(prefix))
         line.append(part.rstrip(), style=style or None)
         out.append(line)
@@ -208,28 +224,19 @@ def _paragraph(prefix: str, value: str, width: int, style: str = "") -> list[Tex
 
 
 def _field(label: str, value: str, width: int) -> list[Text]:
+    if not str(value or "").strip():
+        # A row with no value and no note is hidden, never a blank line.
+        return []
     prefix = "  " + _fit(label, LABEL_WIDTH).ljust(LABEL_WIDTH) + "  "
     return _wrap(prefix, value, width)
 
 
 def _wrap(prefix: str, value: str, width: int, style: str = "") -> list[Text]:
-    """Wrap a value at the value column; nothing is cut."""
+    """Wrap a value at the value column; nothing is cut and nothing runs over."""
     indent = " " * VALUE_COLUMN
-    room = max(4, width - VALUE_COLUMN)
-    words = str(value).split(" ")
-    lines: list[str] = []
-    current = ""
-    for word in words:
-        candidate = word if not current else current + " " + word
-        if len(candidate) <= room:
-            current = candidate
-        else:
-            if current:
-                lines.append(current)
-            current = word
-    lines.append(current)
+    room = max(1, width - VALUE_COLUMN)
     out: list[Text] = []
-    for index, part in enumerate(lines):
+    for index, part in enumerate(_pack(value, room)):
         line = Text(prefix if index == 0 else indent)
         line.append(part, style=style or None)
         out.append(line)

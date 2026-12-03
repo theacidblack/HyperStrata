@@ -1042,7 +1042,7 @@ def test_launch_unload_on_server_and_b_back_to_the_task(
             app._sync_selection_hint()
             hint = app.selection_hint.lower()
             footer = app.hint_text().lower()
-            assert title.lower() in hint and "ready" in hint
+            assert "ready" in hint
             assert "follow" in footer and "health" in footer
             state = str(server_page.query_one("#server-state", Static).render())
             assert "ready" in state.lower()

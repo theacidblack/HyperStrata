@@ -67,22 +67,22 @@ into the build folder. It does not write into the repository's tracked files.
 
 ## Tabs
 
-The bar carries eight tabs. Settings is pinned to the far right. Launchers and Architecture are
+The bar carries seven tabs. Settings is pinned to the far right. Launchers and Architecture are
 optional pages: a page that is not present is skipped, not shown broken.
 
 | tab | what it does |
 | --- | --- |
-| Engine | the card, the CUDA lane, the installed engine and the build, start and update keys |
+| Build | the card, the CUDA lane, the installed engine and the build, start and update keys |
 | Models | the model list; scan a folder, pick a file, edit it, remove it |
 | Launchers | the model list with the live run and the system panel |
 | Server | the endpoint, its health, the last run and the live log |
-| Heat | which experts the model used, with a cursor and a detail line |
 | Architecture | the selected file's own GGUF header, drawn |
 | Logs | every run and build log, with a search and a preview |
 | Settings | paths, engine update and backups, lab keys, CPU choice, run logs |
 
-The top bar shows the product name and one state word for the page. The hint bar under the page
-names that page's main keys.
+The top bar shows the product name and one state word for the page. The status row above the keys
+names the scroll position when a page is taller than the window; the hint bar under it names that
+page's main keys.
 
 ## Keys
 
@@ -93,7 +93,7 @@ Global keys:
 | key | what it does |
 | --- | --- |
 | `w` / `s`, up / down | move inside this screen |
-| `a` / `d`, left / right | previous and next tab |
+| `a` / `d`, left / right | previous and next tab; at the tab row they move the highlight |
 | `PgUp` / `PgDn` | move or scroll by one page |
 | `Home` / `End` | first and last item, top and bottom |
 | `Tab` / `Shift+Tab` | next and previous tab; it loops |
@@ -104,16 +104,16 @@ Global keys:
 | `x` | stop the running model; asks first |
 | `b` | back to the page that started the task |
 | `q` | quit; offers stop-and-quit when a model runs |
-| `Ctrl+C` | stop the model or quit; never a crash |
+| `Ctrl+C` | copy a selection; with none, stop the model or quit |
 | `?` | the key list |
 
-`r` reloads the page and `t` cycles the theme. Five pages also use one of those letters for their
-own action while their focus is inside the page: Engine `r` restarts the model, Models `t` opens
-the presets, Server `r` refreshes, Logs `r` reloads the log file, and Settings `t` and `r` set the
-refresh tick and reset the lab data.
+`r` and `t` are page keys, not global ones: each page that uses one names it in the footer and in
+`?`. Five pages use one of those letters for their own action: Engine `r` restarts the model,
+Models `t` opens the presets, Server `r` refreshes, Logs `r` reloads the log file, and Settings
+`t` sets the refresh tick.
 
-Engine: `B` build, `S` start, `c` setup, `u` update, `f` source folder, `l` versions, `o` lab
-folder, `m` migrate, `r` restart.
+Engine (Build): `B` build, `S` start, `c` setup, `u` update, `f` source folder, `l` versions,
+`o` lab folder, `m` migrate, `r` restart.
 
 Models: `Enter` edit, `o` scan a folder, `n` new, `y` copy, `p` pick a file, `t` presets,
 `k` next context, `c` context, `g` all models, `l` one model, `v` pictures.
@@ -121,19 +121,20 @@ Models: `Enter` edit, `o` scan a folder, `n` new, `y` copy, `p` pick a file, `t`
 Server: `S` start, `o` open the endpoint, `h` health check, `r` refresh, `R` restart,
 `Enter` open the run log, `f` follow the feed, `l` open Logs.
 
-Heat: `f` model family, `h` expert left, `l` expert right, `R` reload the map.
+Architecture: `h` previous model, `l` next model.
 
 Logs: `Enter` open, `f` follow, `v` level, `/` search, `n` next match, `p` previous match,
-`h` previous file, `l` next file, `r` reload, `y` copy, `e` export, `c` clear (asks).
+`h` previous file, `l` next file, `r` reload, `y` copy, `e` export, `c` clear (asks), `W` wrap.
 
-Settings: `e` edit paths, `Ctrl+S` save, `u` update the engine, `v` probe the engine, `t` refresh
-tick, `l` run logs, `p` the `hyperlab` command, `r` reset the lab data (asks), `m` CPU mode,
-`c` CPU picker, `B` restore the newest engine.
+Settings: `e` edit paths, `Ctrl+S` save, `u` update the engine, `v` versions, `i` probe the
+engine, `t` refresh tick, `l` run logs, `p` the `hyperlab` command, `r` reset the lab data (asks),
+`m` CPU mode, `c` CPU picker, `B` restore the newest engine, `z` defaults.
 
 ## Themes
 
-`t` cycles three themes: `hyper-dark` (the default), `hyper-light` and `hyper-contrast`. They use
-the same colour roles, so a changed theme never changes what a state word means. Colour never
+`y` on Settings opens the theme picker. Four presets share the same colour roles: `sand`
+(Space Sand, the default), `acid` (Acid Green), `violet` (Blue Violet) and `orange`. They use the
+same colour roles, so a changed theme never changes what a state word means. Colour never
 carries meaning alone: a state also has a word such as `READY`, `FAILED` or `NOT MEASURED`.
 
 ## Setup scan

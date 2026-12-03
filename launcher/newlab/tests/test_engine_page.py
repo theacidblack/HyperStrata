@@ -679,7 +679,7 @@ def test_rebuild_starts_without_a_question_and_shows_progress(tmp_path: Path) ->
             assert screen.progress.started_at is not None
             assert screen.progress.stage != "ready"
             bar = str(screen.query_one("#build-progress-bar").render().plain)
-            assert "%" in bar and "[" in bar, bar
+            assert bar.startswith("[") and "%" not in bar, bar
 
     run(check())
 

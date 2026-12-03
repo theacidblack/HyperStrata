@@ -350,6 +350,10 @@ class EnginePage(LabPage):
             except Exception:  # noqa: BLE001 - a hint never stops a move
                 pass
 
+    def has_items(self) -> bool:
+        """True while a Build row exists under the cursor."""
+        return bool(getattr(self, "_rows", ()))
+
     @property
     def current_row(self) -> str:
         if not self._rows:
@@ -401,26 +405,12 @@ class EnginePage(LabPage):
         return True
 
     def selection_hint(self) -> str:
-        """The Build row under the cursor: its label and current value."""
-        ident = self.current_row
-        if not ident:
-            return ""
-        try:
-            row = self.query_one(f"#{ident}")
-        except Exception:  # noqa: BLE001 - the row may be gone after a rebuild
-            return ""
-        label = str(getattr(row, "label", "") or "").strip()
-        value = ""
-        try:
-            value = str(row.query_one(".value", Static).render().plain).strip()
-        except Exception:  # noqa: BLE001 - lane and ISA rows are plain text
-            try:
-                value = str(row.render().plain).strip()
-            except Exception:  # noqa: BLE001 - a row that cannot render
-                value = ""
-        if label and value:
-            return f"{label}: {value}"
-        return label or value
+        """The Build page repeats nothing: every row is already on the page.
+
+        The shell then uses the one row for the scroll position, which is the
+        only fact a row-by-row report cannot show.
+        """
+        return ""
 
     def _section_of(self, ident: str) -> str:
         for prefix in ("fact-", "row-engine-", "row-build-", "lane-row-", "isa-row-"):

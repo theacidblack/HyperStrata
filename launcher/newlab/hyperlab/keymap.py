@@ -298,8 +298,8 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
     "unload": (),
     "logs": (
         KeyRow("enter", "enter", "open", "open", "primary", eager=True),
-        KeyRow("escape", "esc", "back to the list", "close"),
-        KeyRow("backspace", "backspace", "back to the list", "close", kind="hidden"),
+        KeyRow("escape", "esc", "back", "close"),
+        KeyRow("backspace", "backspace", "back", "close", kind="hidden"),
         KeyRow("f", "f", "follow", "follow"),
         KeyRow("slash", "/", "search", "search"),
         KeyRow("v", "v", "level", "level"),
@@ -497,9 +497,17 @@ def hint_pairs(
         return tab_pairs()
     if screen == "editor":
         return [*EDITOR_FOOTER_PAIRS, ("?", "keys")]
-    if not has_items:
-        return [("no items", "nothing to open here yet"), ("?", "keys")]
     rows = screen_keys(screen)
+    if not has_items:
+        # Nothing under the cursor: keep the verbs that still work (scan,
+        # add, refresh) and leave out Enter, which needs a row.
+        pairs = list(page_verbs(screen, limit=3))
+        esc = next((row for row in rows if row.key == "escape"), None)
+        if esc is None:
+            esc = next((row for row in rows if row.key == "backspace"), None)
+        pairs.append(("esc", esc.what if esc is not None else "back"))
+        pairs.append(("?", "keys"))
+        return pairs
     # A screen with no keys and no cursor names only the two keys the shell
     # really gives it: back and the key list.
     if not rows:

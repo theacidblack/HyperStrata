@@ -232,10 +232,10 @@ class ServerPage(LabPage):
             detail = snap.detail if snap.state == "failed" else self.last_error
             reason.update(detail if failed else "")
             reason.display = bool(failed and detail)
-            empty.display = True
-            empty_note.display = True
             if failed:
+                empty.display = True
                 empty.update("The model is not running.")
+                empty_note.display = True
                 code = getattr(snap, "exit_code", None)
                 last = ""
                 try:
@@ -254,13 +254,24 @@ class ServerPage(LabPage):
                 actions.update("Retry  S          Clear run  X")
                 actions.display = True
             elif stopped:
+                empty.display = True
                 empty.update("The model is not running.")
+                empty_note.display = True
                 empty_note.update(self._retry_note(clear=False))
                 actions.update("Retry  S")
                 actions.display = True
+            elif word == "no model" and not note:
+                # Nothing has run: one state line and one next step.
+                state.update("No model is running.")
+                empty.display = False
+                empty_note.display = True
+                empty_note.update("Choose a model on Launchers, then press S.")
+                actions.display = False
             else:
-                empty.update("No model is loaded.")
-                empty_note.update("Enter on Launchers loads the selected model.")
+                # Loading, unloading or another busy sentence keeps the line
+                # the reload painted above.
+                empty.display = False
+                empty_note.display = False
                 actions.display = False
             health_line.update("")
             health_line.display = False
@@ -444,7 +455,13 @@ class ServerPage(LabPage):
         return self.feed_panel.at_first_row()
 
     def selection_hint(self) -> str:
-        """The state line plus the log row the cursor is on."""
+        """One line the page does not already show: the newest feed row.
+
+        The state row above the feed already names the phase, model, address
+        and age, so a second copy there is noise.  A failure keeps its reason
+        on one line, and the empty state repeats nothing because the page
+        already says it.
+        """
         try:
             snap = self.service.snapshot()
         except Exception:  # noqa: BLE001 - a fake service has no snapshot
@@ -452,32 +469,25 @@ class ServerPage(LabPage):
         alive = getattr(snap, "pid", None) is not None
         state = str(getattr(snap, "state", "") or "").lower()
         model = str(getattr(snap, "model", "") or "the model")
-        port = int(getattr(snap, "port", 0) or 0)
         row = ""
         try:
             view = self.feed_panel.window()
             row = str(view[-1]).strip() if view else ""
         except Exception:  # noqa: BLE001 - the feed may not be mounted
             row = ""
-        paused = ""
-        try:
-            paused = self.feed_panel.paused_text()
-        except Exception:  # noqa: BLE001 - the feed may not be mounted
-            paused = ""
-        row_line = f"row: {row}" if row else ""
         if alive:
-            phase = state_word(str(getattr(snap, "phase", "") or state or "running"))
-            head = f"{phase}: {model}" + (f" on :{port}" if port else "")
-            lines = [head, row_line, paused]
-            return "\n".join(line for line in lines if line)
+            parts = [f"last line: {row}" if row else ""]
+            try:
+                parts.append(self.feed_panel.paused_text())
+            except Exception:  # noqa: BLE001 - the feed may not be mounted
+                pass
+            return "   ".join(part for part in parts if part)
         if state == "unloading":
             return f"stopping {model}; the card is being freed"
         if state == "failed" or self.last_error:
             reason = str(getattr(snap, "detail", "") or self.last_error or "").strip()
-            head = f"failed: {model}"
-            lines = [head + (f"\n{reason}" if reason else ""), row_line]
-            return "\n".join(line for line in lines if line)
-        return "no model is loaded; Enter on Launchers starts the selected one"
+            return f"failed: {reason}" if reason else f"failed: {model}"
+        return ""
 
     def on_key(self, event) -> None:  # noqa: ANN001 - Textual key event
         """X stops a live model, and clears a failed run when it is stopped."""
@@ -552,6 +562,11 @@ class ServerPage(LabPage):
         self.open_run_log()
 
     def action_follow_feed(self) -> None:
+        if not self.feed_panel.display:
+            message = "nothing is streaming yet; press S to start the model"
+            self.last_message = message
+            self._show(message)
+            return
         self.feed_panel.toggle_follow()
         self.feed_panel.render_feed(force=True)
         self.reload()
@@ -578,6 +593,13 @@ class ServerPage(LabPage):
     def start(self, model=None) -> ActionResult:
         if self.busy_note:
             result = ActionResult(False, "a start is already running")
+            self.last_message = result.message
+            self._show(result.message, error=True)
+            return result
+        if self.service.is_alive():
+            result = ActionResult(
+                False, "the model is already running; press X to stop it first"
+            )
             self.last_message = result.message
             self._show(result.message, error=True)
             return result

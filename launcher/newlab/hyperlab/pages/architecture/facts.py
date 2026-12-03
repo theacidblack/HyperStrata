@@ -139,7 +139,9 @@ def context_rows(
         ArchFact("this build", f"{version}, built {built}"),
         ArchFact(
             "this lane",
-            f"{lane_text or 'no lane'} -- {word}: {why}".strip(),
+            f"{lane_text} -- {word}: {why}".strip()
+            if lane_text
+            else "PENDING: no lane recorded yet; the Build page picks one from this card.",
         ),
     )
 
@@ -195,7 +197,7 @@ def build_architecture(
             "no model",
             "-",
             (),
-            "No model yet.",
+            "No model yet. Models, O scans a folder; every runnable file appears here.",
             "",
             context_rows=context,
             legend=LEGEND,

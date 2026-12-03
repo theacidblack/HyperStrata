@@ -98,7 +98,10 @@ class _FlagListPanelBase(Panel):
     DEFAULT_CSS = ""
 
     def __init__(self) -> None:
-        super().__init__("Model settings", "Enter edits, X clears, F finds a flag.")
+        # The head names the list.  The footer already names every key, so a
+        # subtitle here would repeat it (and used to describe F as a finder,
+        # which it is not).
+        super().__init__("Model settings")
         self.rows: list[ListRow] = []
         self.keys: list[str | None] = []
         self.kinds: list[str] = []
@@ -109,6 +112,7 @@ class _FlagListPanelBase(Panel):
         self._what_width = 40
         self._with_value = True
         self._width_used = 0
+        self._last_selectable = 0
 
     def compose(self) -> ComposeResult:
         yield from self.header()
@@ -135,7 +139,9 @@ class _FlagListPanelBase(Panel):
         flag = max(min(24, max(12, int(width) // 5)), wanted)
         value = min(26, max(10, int(width) // 4))
         what = int(width) - flag - value - 6
-        with_value = what >= 34
+        # At 80 columns the value is the row's state: keep it unless the
+        # description would be squeezed below one short sentence.
+        with_value = what >= 30
         if not with_value:
             value = 0
             flag = max(min(24, max(10, int(width) // 3)), wanted)
@@ -191,12 +197,18 @@ class _FlagListPanelBase(Panel):
                 self._add_spacer()
             # The ADVANCED header already says ADVANCED; a divider row would
             # print the same word twice, one line apart.
-            self._add_header(group, notes.get(group, ""))
+            self._add_header(group)
             for item in group_rows:
                 self._add_row(item)
+            note = str(notes.get(group) or "").strip()
+            if note and not any(str(item.reason or "") == note for item in group_rows):
+                # A capability the family or file cannot offer; only drawn
+                # when a row does not already carry the same sentence.
+                self._add_note(note)
             first = False
         self._restore(keep)
         self._paint_marker()
+        self._last_selectable = table.cursor_row
         self._width_used = table.size.width or self._width_used
 
     def _rows_for_group(
@@ -284,16 +296,38 @@ class _FlagListPanelBase(Panel):
             detail=self._shown_value(entry.value, name, ""),
         )
 
-    def _add_header(self, group: str, note: str) -> None:
+    def _add_header(self, group: str) -> None:
         table = self.query_one("#editor-flags", DataTable)
-        purpose = GROUP_PURPOSE.get(group, note)
+        purpose = GROUP_PURPOSE.get(group, "")
+        # The purpose is a sentence: it belongs in the wide column, where it
+        # cannot be cut.  The value column stays empty on a head row.
         if self._with_value:
-            cells = (Text(LIST_GROUP_TITLES[group], style="bold"), Text(purpose, style="dim"), "")
+            cells = (
+                Text(LIST_GROUP_TITLES[group], style="bold"),
+                "",
+                Text(purpose, style="dim"),
+            )
         else:
-            cells = (Text(LIST_GROUP_TITLES[group], style="bold"), Text(purpose, style="dim"))
+            cells = (
+                Text(LIST_GROUP_TITLES[group], style="bold"),
+                Text(purpose, style="dim"),
+            )
         table.add_row(*cells, key=None)
         self.keys.append(None)
         self.kinds.append("header")
+        self._entries.append(None)
+
+    def _add_note(self, text: str) -> None:
+        """One muted line under the rows it explains; never selectable."""
+        table = self.query_one("#editor-flags", DataTable)
+        shown = clip_words(str(text), self._what_width)
+        if self._with_value:
+            cells = ("", "", Text(shown, style="dim"))
+        else:
+            cells = ("", Text(shown, style="dim"))
+        table.add_row(*cells, key=None)
+        self.keys.append(None)
+        self.kinds.append("note")
         self._entries.append(None)
 
     def _add_spacer(self) -> None:
@@ -335,26 +369,63 @@ class _FlagListPanelBase(Panel):
             )
 
     def on_data_table_row_highlighted(self, event: events.Event) -> None:
-        if getattr(event.data_table, "id", "") == "editor-flags":
+        if getattr(event.data_table, "id", "") != "editor-flags":
+            return
+        table = self.query_one("#editor-flags", DataTable)
+        row = int(table.cursor_row)
+        if 0 <= row < len(self.keys) and self.keys[row]:
+            self._last_selectable = row
             self._paint_marker()
+            return
+        # A group head, a spacer or a note is not an item.  Arrow keys and the
+        # table's own Home/End move onto them; put the cursor on the nearest
+        # real row in the direction of travel, so no key ever rests on a blank.
+        rows = self._selectable()
+        if not rows:
+            return
+        anchor = int(getattr(self, "_last_selectable", rows[0]))
+        after = [index for index in rows if index > row]
+        before = [index for index in rows if index < row]
+        if row > anchor and after:
+            target = after[0]
+        elif before:
+            target = before[-1]
+        else:
+            target = after[0] if after else rows[0]
+        if target != row:
+            table.move_cursor(row=target)
+
+    def current_value_cut(self) -> bool:
+        """True when the row holds a value the VALUE cell cannot show whole."""
+        item = self.current_entry()
+        if item is None:
+            return False
+        value = str(item.detail or item.value or "")
+        if not value or value == "-":
+            return False
+        return not self._with_value or len(value) > self._value_width
 
     def status_text(self) -> str:
-        """The selected row's full sentence, plus a cut value.
+        """Only what the visible row does not already say.
 
-        This line is the place the whole path or the whole value lives when
-        the VALUE cell had to shorten it.
+        The description cell and the value cell are one line; this line is
+        where the whole path or the whole sentence lives when a cell had to
+        shorten it.  When both already read whole, the line stays empty and
+        the shell spends its status row on the scroll position instead.
         """
         item = self.current_entry()
         if item is None:
             return ""
         text = str(item.description or "")
-        value = str(item.detail or item.value or "")
-        cut = bool(value) and value != "-" and (
-            not self._with_value or len(value) > self._value_width
-        )
-        if cut:
-            return f"{item.label}: {value} - {text}"
-        return text
+        if not item.ok and item.reason:
+            text = f"{text} Not available: {item.reason}."
+        parts: list[str] = []
+        if self.current_value_cut():
+            value = str(item.detail or item.value or "")
+            parts.append(f"{item.label}: {value}")
+        if clip_words(text, self._what_width) != text:
+            parts.append(text)
+        return " - ".join(parts)
 
     def _restore(self, keep: str | None) -> None:
         table = self.query_one("#editor-flags", DataTable)

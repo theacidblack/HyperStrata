@@ -22,6 +22,7 @@ from hyperlab.pages.editor.presets import (  # noqa: E402
     PresetScreen,
     shipped_values,
 )
+from hyperlab.pages.models.presets import PresetPickerScreen  # noqa: E402
 from hyperlab.services import models, presets  # noqa: E402
 
 
@@ -162,6 +163,29 @@ def test_preset_screen_lists_values_applies_and_saves_current(tmp_path: Path) ->
 
     asyncio.run(check())
     assert shipped.read_bytes() == before
+
+
+def test_the_preset_values_fit_80x24(tmp_path: Path) -> None:
+    """Every tuning value is reachable at the supported minimum.
+
+    The list is 16 rows; one column under the table would run past the footer
+    with no scroll and no status line, so it is packed into columns.
+    """
+    lab, row = seed_row(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(80, 24)) as pilot:
+            screen = PresetPickerScreen(row, lab)
+            pilot.app.push_screen(screen)
+            await pilot.pause()
+            table = screen.query_one("#preset-table")
+            assert table.virtual_size.width <= table.size.width
+            values = screen.query_one("#preset-values")
+            text = str(values.render())
+            assert "VRAM reserve" in text and "extra" in text
+            assert len(text.splitlines()) <= values.size.height
+
+    asyncio.run(check())
 
 
 def test_preset_screen_edit_opens_the_editor(tmp_path: Path) -> None:

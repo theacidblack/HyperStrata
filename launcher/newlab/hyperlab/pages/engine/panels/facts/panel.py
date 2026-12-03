@@ -113,7 +113,9 @@ class FactsPanel(Section):
             from rich.text import Text
 
             stops = [Text(f"STOP  {item}", style=bad) for item in current.blockers]
-            self.query_one("#fact-stops", Static).update(Text("\n").join(stops) if stops else "")
+            stop_line = self.query_one("#fact-stops", Static)
+            stop_line.update(Text("\n").join(stops) if stops else "")
+            stop_line.display = bool(stops)
             self._rows["fact-toolkit"].display = not current.blockers
         except Exception:  # noqa: BLE001 - first frame may precede the widgets
             pass

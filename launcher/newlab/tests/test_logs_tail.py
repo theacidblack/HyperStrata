@@ -187,3 +187,29 @@ def test_a_file_change_clears_the_search_and_the_level(tmp_path: Path) -> None:
     assert follower.search == ""
     assert follower.level == "all"
 
+
+def test_an_unreadable_log_is_an_error_not_an_empty_one(tmp_path: Path) -> None:
+    """A read that fails says why; it never passes for a zero-line file."""
+    write_logs(tmp_path)
+
+    def denied(path, max_lines=400):
+        raise PermissionError(13, "Permission denied")
+
+    follower = LogFollower(tmp_path, reader=denied)
+    follower.select("m1.log")
+    view = follower.load()
+    assert view.lines == ()
+    assert view.error == "Permission denied"
+
+
+def test_a_really_empty_log_has_no_error(tmp_path: Path) -> None:
+    """An empty file opens, so it stays the empty state, not an error."""
+    write_logs(tmp_path)
+    (tmp_path / "empty.log").write_text("", encoding="utf-8")
+    follower = LogFollower(tmp_path)
+    follower.select("empty.log")
+    view = follower.load()
+    assert view.lines == ()
+    assert view.error == ""
+
+

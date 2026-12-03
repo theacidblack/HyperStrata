@@ -291,8 +291,10 @@ def test_help_lists_each_key_family_once() -> None:
     assert "a/d" in labels and "k" in labels
 
 
-def test_an_empty_page_drops_its_verbs_for_one_sentence(tmp_path: Path) -> None:
-    """No log file: the footer must not offer open, follow or search."""
+def test_an_empty_page_drops_enter_and_keeps_the_verbs_that_work(
+    tmp_path: Path,
+) -> None:
+    """No log file: Enter is gone, follow and search still work."""
     import sys as _sys
 
     _sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -308,8 +310,9 @@ def test_an_empty_page_drops_its_verbs_for_one_sentence(tmp_path: Path) -> None:
             app.action_show_page("logs")
             await pilot.pause()
             hint = app.hint_text()
-            assert "no items" in hint
-            for verb in ("enter open", "f follow", "/ search"):
-                assert verb not in hint, (verb, hint)
+            assert "no items" not in hint
+            assert "enter open" not in hint, hint
+            for verb in ("f follow", "/ search"):
+                assert verb in hint, (verb, hint)
 
     run(check())

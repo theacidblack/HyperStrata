@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import textwrap
 from datetime import datetime
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from textual.widgets import Static
 
 from hyperlab import catalog, platform
 from hyperlab.services import heat_profile
-from hyperlab.services.live import LiveReading, spark
+from hyperlab.services.live import LiveReading, rate_text, spark
 from hyperlab.services.sensors import CpuInfo, GpuInfo, HeatSnapshot
 from hyperlab.tokens import palette
 
@@ -31,10 +32,13 @@ class LivePanel(Vertical):
         height: 1fr;
         min-height: 0;
         width: 1fr;
+        overflow: hidden;
     }
     LivePanel #live-body {
-        height: auto;
+        height: 1fr;
+        min-height: 0;
         width: 1fr;
+        overflow: hidden;
     }
     LivePanel .section {
         height: 1;
@@ -135,31 +139,41 @@ class LivePanel(Vertical):
             return [Text("  no model selected", style="dim")]
         path = heat_profile.profile_path(model)
         info = heat_profile.binding(path, self._gguf_bytes(model)) if path else None
-        lines: list[Text] = [Text("  " + profile_rel_text(model))]
+        lines: list[Text] = [
+            Text("  " + part)
+            for part in _wrap(profile_rel_text(model), max(1, room - 2))
+        ]
         if info is None or not info.exists:
-            lines.append(
-                Text(
-                    "  not created yet: the engine writes it after the first run",
-                    style="dim",
+            lines.extend(
+                _note_lines(
+                    "not created yet; written after a run", room, "dim"
                 )
             )
         else:
             stamp = datetime.fromtimestamp(info.mtime).strftime("%d %b %H:%M")
             bits = (
-                f"  exists   {_size(info.length)}   {stamp}   "
+                f"exists   {_size(info.length)}   {stamp}   "
                 f"{heat_profile.age_text(max(0.0, _age(info.mtime)))}"
             )
-            lines.append(Text(bits, style="dim"))
+            lines.extend(_note_lines(bits, room, "dim"))
             if info.different_model:
-                lines.append(
-                    Text(
-                        "  profile is for another build of this model",
-                        style=palette.colour(self._theme(), "warn"),
+                lines.extend(
+                    _note_lines(
+                        "profile is for another build of this model",
+                        room,
+                        palette.colour(self._theme(), "warn"),
                     )
                 )
-        lines.append(_pair("  ", "last run  ", self._last_run_text(model)))
-        for line in lines:
-            line.truncate(room)
+        label = "last run  "
+        parts = _wrap(label + self._last_run_text(model), max(1, room - 2))
+        for index, part in enumerate(parts):
+            line = Text("  ")
+            if index == 0 and part.startswith(label):
+                line.append(label, style="dim")
+                line.append(part[len(label):])
+            else:
+                line.append(part)
+            lines.append(line)
         return lines
 
     def _last_run_text(self, model: dict) -> str:
@@ -169,10 +183,10 @@ class LivePanel(Vertical):
             try:
                 folder = Path(catalog.paths().logs_dir)
             except Exception:  # noqa: BLE001 - no lab folder in a bare test
-                return "no run log for this model yet"
+                return "no run log yet"
         ident = str(model.get("id") or "")
         if not ident:
-            return "no run log for this model yet"
+            return "no run log yet"
         for name in (f"{ident}.engine.log", f"{ident}.log"):
             path = folder / name
             if not path.is_file():
@@ -181,7 +195,7 @@ class LivePanel(Vertical):
             for line in reversed(text.splitlines()):
                 if line.strip() and "profile" in line.lower():
                     return line.strip()
-        return "no profile line in this model's run log"
+        return "no profile line yet"
 
     @staticmethod
     def _gguf_bytes(model: dict) -> int | None:
@@ -195,17 +209,18 @@ class LivePanel(Vertical):
         if not engine.is_file():
             return [Text("  not built", style=palette.colour(self._theme(), "disabled"))]
         stat = engine.stat()
-        rel = self._relative(engine)
         built = datetime.fromtimestamp(stat.st_mtime).strftime("%d %b %H:%M")
-        first = Text("  " + rel)
-        first.truncate(room)
-        return [
-            first,
+        lines = [
+            Text("  " + part)
+            for part in _wrap(self._relative(engine), max(1, room - 2))
+        ]
+        lines.append(
             Text(
                 f"  {stat.st_size / (1024 * 1024):.1f} MB   built {built}",
                 style="dim",
-            ),
-        ]
+            )
+        )
+        return lines
 
     def _server_lines(self, room: int) -> list[Text]:
         snapshot = self.snapshot
@@ -214,15 +229,12 @@ class LivePanel(Vertical):
             return [Text("  no model loaded", style="dim")]
         name = str(getattr(snapshot, "model", "") or "")
         port = getattr(snapshot, "port", "") or ""
-        lines = [
-            Text("  " + self.state_word() + ("   " + name if name else "")),
-            Text(f"  http://127.0.0.1:{port}/v1", style="dim"),
-        ]
+        head = self.state_word() + ("   " + name if name else "")
+        lines = [Text("  " + part) for part in _wrap(head, max(1, room - 2))]
+        lines.append(Text(f"  http://127.0.0.1:{port}/v1", style="dim"))
         if self.elapsed:
             # The run's own clock, from the service; never a guessed time.
             lines.append(Text(f"  started {self.elapsed} ago", style="dim"))
-        for line in lines:
-            line.truncate(room)
         return lines
 
     def _live_lines(self, room: int) -> list[Text]:
@@ -239,11 +251,12 @@ class LivePanel(Vertical):
         ):
             return []
         lines: list[Text] = []
-        tok = reading.text("decode")
+        value = reading.value("decode")
+        tok = "n/a" if value is None else rate_text(float(value))
         spark_text = ""
         if len(self.history) >= 2:
             spark_text = "  " + spark(self.history, max(8, room - 18))
-        lines.append(Text("  tok/s " + f"{tok:>5}" + spark_text))
+        lines.append(Text("  tok/s " + tok + spark_text))
         lines.append(_bar_line("  GPU  ", gpu.busy, room))
         lines.append(_bar_line("  VRAM ", gpu.vram_percent, room))
         lines.append(_bar_line("  CPU  ", cpu.percent, room))
@@ -300,11 +313,22 @@ def _bar_line(label: str, percent: float | None, room: int) -> Text:
     return Text(f"{label}{bar} {percent:>4.0f}%")
 
 
-def _pair(prefix: str, label: str, value: str) -> Text:
-    line = Text(prefix)
-    line.append(label, style="dim")
-    line.append(value)
-    return line
+def _wrap(text: str, width: int) -> list[str]:
+    """Wrap one fact at a cell width; never returns an empty list."""
+    return textwrap.wrap(
+        str(text),
+        width=max(1, int(width)),
+        break_long_words=True,
+        break_on_hyphens=False,
+    ) or [""]
+
+
+def _note_lines(text: str, room: int, style: str = "") -> list[Text]:
+    """Two-space gutter, then a wrapped note; no row is ever cut."""
+    return [
+        Text("  " + part, style=style)
+        for part in _wrap(text, max(1, room - 2))
+    ]
 
 
 def _size(length: int) -> str:

@@ -26,7 +26,7 @@ class Section(Vertical):
     Section .section-head {
         height: 1;
         width: 1fr;
-        margin-bottom: $space-1;
+        margin-bottom: 0;
         color: $on-surface;
         text-style: bold;
     }

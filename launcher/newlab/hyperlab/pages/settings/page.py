@@ -42,16 +42,12 @@ class SettingsPage(LabPage):
     SettingsPage .section-note {
         height: 1;
         margin-top: $space-1;
+        padding-left: 16;
         color: $on-surface-variant;
-        text-style: bold;
     }
     SettingsPage .note {
         height: auto;
-        color: $on-surface-variant;
-    }
-    SettingsPage .scroll-line {
-        height: 1;
-        padding-left: $space-2;
+        padding-left: 16;
         color: $on-surface-variant;
     }
     """
@@ -101,7 +97,6 @@ class SettingsPage(LabPage):
             yield self.lab_panel
             yield self.models_panel
             yield self.cpu_panel
-        yield Static("", id="settings-scroll", classes="scroll-line")
 
     @property
     def status(self) -> str:
@@ -118,11 +113,10 @@ class SettingsPage(LabPage):
 
     def on_mount(self) -> None:
         # base.tcss gives every page one scroll context.  This page scrolls its
-        # body instead, so the head and the "rows below" line stay put; an
-        # inline style beats the shared sheet without touching it.
+        # body instead, so the head stays put; the shell paints the scroll
+        # state in its one status row.
         self.styles.overflow_y = "hidden"
         self.styles.overflow_x = "hidden"
-        self._repaint_scroll()
 
     def reload(self) -> None:
         super().reload()
@@ -140,7 +134,6 @@ class SettingsPage(LabPage):
             self.query_one("#settings-note", Static).update(self.last_message)
         except Exception:  # noqa: BLE001 - not mounted yet
             pass
-        self._paint_scroll()
 
     # --- scroll ---------------------------------------------------------
     def body_scroller(self) -> Vertical | None:
@@ -174,26 +167,7 @@ class SettingsPage(LabPage):
             parts.append(f"{above} row{'s' if above != 1 else ''} above")
         if below:
             parts.append(f"{below} row{'s' if below != 1 else ''} below")
-        return ", ".join(parts) + " - w/s moves"
-
-    def _paint_scroll(self) -> None:
-        try:
-            widget = self.query_one("#settings-scroll", Static)
-        except Exception:  # noqa: BLE001 - not mounted yet
-            return
-        text = self.scroll_hint()
-        widget.update(text)
-        widget.display = bool(text)
-
-    def _repaint_scroll(self) -> None:
-        """Paint after the next layout, when the scroll sizes are settled."""
-        try:
-            self.call_after_refresh(self._paint_scroll)
-        except Exception:  # noqa: BLE001 - an unmounted page has no frame
-            self._paint_scroll()
-
-    def on_resize(self, event) -> None:  # noqa: ANN001 - Textual resize event
-        self._repaint_scroll()
+        return ", ".join(parts) + " - PgUp/PgDn"
 
     def _record(self, result: ActionResult) -> ActionResult:
         """Keep the sentence, repaint and put it on the one status line."""
@@ -223,7 +197,6 @@ class SettingsPage(LabPage):
             self.scroll_to_widget(row, animate=False)
         except Exception:  # noqa: BLE001 - before the first frame
             pass
-        self._repaint_scroll()
         try:
             setter = getattr(self.app, "set_selection_hint", None)
         except Exception:  # noqa: BLE001 - a page built without an app
@@ -356,20 +329,16 @@ class SettingsPage(LabPage):
             return False
 
     def selection_hint(self) -> str:
-        """The setting row under the cursor, with its current value."""
-        if not self.selected_row:
-            return ""
-        for row in self.rows():
-            if self.row_id(row) != self.selected_row:
-                continue
-            label = str(getattr(row, "label", "") or "").strip()
-            value = ""
-            try:
-                value = str(row.query_one(".value", Static).render().plain).strip()
-            except Exception:  # noqa: BLE001 - a row without a value widget
-                value = ""
-            return f"{label}: {value}" if label and value else (label or value)
+        """Every setting row already shows its value and its note.
+
+        The shell uses the one row for the scroll position, which is the fact
+        this page cannot show in a row.
+        """
         return ""
+
+    def has_items(self) -> bool:
+        """True when a setting row is under the cursor."""
+        return bool(self.rows())
 
     def _scroll(self, delta: int) -> bool:
         body = self.body_scroller()
@@ -380,7 +349,6 @@ class SettingsPage(LabPage):
                 self.scroll_relative(y=int(delta), animate=False)
         except Exception:  # noqa: BLE001 - not mounted yet
             return False
-        self._repaint_scroll()
         return True
 
     # --- paths ---------------------------------------------------------

@@ -275,9 +275,13 @@ def test_logs_page_renders_at_120x36_and_80x24(tmp_path: Path) -> None:
             await pilot.pause()
             head = page.query_one("#log-list-head")
             assert head.region.right <= size[0]
+            for strip in pilot.app.screen._compositor.render_strips():
+                assert len(strip.text.rstrip()) <= size[0], strip.text
 
     run(check((120, 36)))
     run(check((80, 24)))
+    run(check((100, 30)))
+    run(check((160, 48)))
 
 
 def test_the_list_header_has_no_empty_column(tmp_path: Path) -> None:
@@ -939,4 +943,255 @@ def test_each_run_row_names_its_context_and_a_dash_without_one(
 
     run(check((120, 36)))
     run(check((80, 24)))
+
+
+# --------------------------------------------------------------------------
+# Resize: the header repaints at the new width and the selection stays seen
+# --------------------------------------------------------------------------
+def test_a_resize_repaints_every_column_at_the_new_width(tmp_path: Path) -> None:
+    """Wide -> narrow: PREFILL, DECODE, WHEN and CTX stay on the header."""
+    from hyperlab.pages.logs.panels.log_list.panel import (
+        _name_width,
+        list_header,
+    )
+
+    write_logs(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause(0.2)
+            await pilot.resize_terminal(80, 24)
+            await pilot.pause(0.4)
+            width = page.list_panel._width()
+            header = str(page.query_one("#log-list-head").render())
+            assert header == list_header(width), (header, list_header(width))
+            for word in ("MODEL", "KIND", "PREFILL", "DECODE", "WHEN", "CTX"):
+                assert word in header, (word, header)
+            assert len(header.rstrip()) <= 80, header
+            name = _name_width(width)
+            prefill_at = name + 1 + 8 + 1
+            decode_at = prefill_at + 8 + 1
+            for text in page.list_panel.rows:
+                assert text[prefill_at:prefill_at + 8].strip(), text
+                assert text[decode_at:decode_at + 8].strip(), text
+            body = "\n".join(
+                strip.text for strip in pilot.app.screen._compositor.render_strips()
+            )
+            assert "PREFILL" in body and "DECODE" in body, body
+
+    run(check())
+
+
+def test_a_shorter_window_keeps_the_selected_row_on_screen(
+    tmp_path: Path,
+) -> None:
+    """A height-only resize rescrolls the list; the cursor is never lost."""
+    for index in range(30):
+        path = tmp_path / f"run-{index:02d}.log"
+        path.write_text("answer 41 / 512 0.5 s 81.3 tok/s\n", encoding="utf-8")
+        os.utime(path, (1000 + index, 1000 + index))
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.4)
+            page.reload()
+            await pilot.pause(0.2)
+            page.cursor_end()
+            await pilot.pause(0.2)
+            selected = page.follower.index()
+            assert selected == 29
+            await pilot.resize_terminal(120, 24)
+            await pilot.pause(0.4)
+            body = page.query_one("#logs-list")
+            top = int(body.scroll_offset.y)
+            assert top <= selected < top + int(body.size.height), (
+                top,
+                body.size.height,
+                selected,
+            )
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# Viewer states: no file, unreadable, and the one status line
+# --------------------------------------------------------------------------
+def test_an_empty_log_folder_opens_on_its_next_action_not_1_of_0(
+    tmp_path: Path,
+) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.action_open()
+            await pilot.pause(0.2)
+            assert page.open_viewer is True
+            for entry in tmp_path.glob("*.log"):
+                entry.unlink()
+            page.panel.poll(force=True)
+            await pilot.pause(0.2)
+            head = str(page.query_one("#log-file-line").render())
+            assert "1 of 0" not in head, head
+            body = "\n".join(
+                strip.text for strip in pilot.app.screen._compositor.render_strips()
+            )
+            assert "No log file in the log folder" in body, body
+            assert "Start a model from Launchers" in body, body
+
+    run(check())
+
+
+def test_a_log_that_cannot_be_read_says_so_on_screen(tmp_path: Path) -> None:
+    """A failed read is the error state, never the empty-file sentence."""
+    write_logs(tmp_path)
+
+    def denied(path, max_lines=400):
+        raise PermissionError(13, "Permission denied")
+
+    follower = LogFollower(tmp_path, reader=denied)
+    follower.select("m1.log")
+    page = LogsPage(follower, id="page-logs", classes="page")
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.open_file(tmp_path / "m1.log")
+            await pilot.pause(0.2)
+            status = str(page.query_one("#log-status").render())
+            assert "cannot be read" in status, status
+            assert "Permission denied" in status, status
+            body = "\n".join(
+                strip.text for strip in pilot.app.screen._compositor.render_strips()
+            )
+            assert "The log cannot be read" in body, body
+            assert "The file is empty." not in body, body
+
+    run(check())
+
+
+def test_the_viewer_status_names_the_file_once_without_the_pause(
+    tmp_path: Path,
+) -> None:
+    """The pause is on the viewer's own line; the shell row must not repeat it."""
+    write_logs(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.open_file(tmp_path / "m1.log")
+            await pilot.pause(0.2)
+            page.move_cursor(-1)
+            await pilot.pause(0.2)
+            hint = page.selection_hint()
+            assert hint == "reading m1.log", hint
+            assert "paused" not in hint.lower(), hint
+            assert "paused" in str(page.query_one("#log-status").render())
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# Every key on the map is a real action on this page, and only once
+# --------------------------------------------------------------------------
+def test_the_logs_keys_it_names_are_the_keys_it_binds() -> None:
+    from hyperlab import keymap
+    from hyperlab.pages.logs.page import LogsPage as Page
+
+    bindings = {str(row.key): row.action for row in Page.BINDINGS}
+    named = {
+        row.key: row.action
+        for row in keymap.screen_keys("logs")
+        if row.key not in keymap.RESERVED_APP_KEYS
+    }
+    assert bindings == named
+    assert [str(row.key) for row in Page.BINDINGS].count("W") == 1
+    # x stops the model and Del belongs to the shell; neither is a Logs verb.
+    assert "x" not in bindings
+    for action in bindings.values():
+        assert callable(getattr(Page, f"action_{action}", None)), action
+    assert set(bindings).isdisjoint(keymap.RESERVED_APP_KEYS)
+
+
+def test_slash_and_e_open_their_prompt_on_the_keys(tmp_path: Path) -> None:
+    write_logs(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            await pilot.press("slash")
+            await pilot.pause(0.2)
+            assert type(page.app.screen).__name__ == "SearchPrompt"
+            await pilot.press("escape")
+            await pilot.pause(0.2)
+            await pilot.press("e")
+            await pilot.pause(0.2)
+            assert type(page.app.screen).__name__ == "FolderPrompt"
+            await pilot.press("escape")
+            await pilot.pause(0.2)
+
+    run(check())
+
+
+def test_the_letter_verbs_fire_on_their_own_keys(tmp_path: Path) -> None:
+    """v, n, p, r and y are real keys, not just callable methods."""
+    write_logs(tmp_path)
+    copied: list[str] = []
+    page = page_for(tmp_path, clipboard=copied.append)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            before = page.follower.level
+            await pilot.press("v")
+            await pilot.pause(0.2)
+            assert page.follower.level != before
+
+            notes: list[str] = []
+            page.notify = lambda message, **kwargs: notes.append(str(message))  # type: ignore[method-assign]
+            await pilot.press("n")
+            await pilot.pause(0.2)
+            assert any("match" in note for note in notes), notes
+            await pilot.press("p")
+            await pilot.pause(0.2)
+            assert len(notes) >= 2, notes
+
+            reloads: list[bool] = []
+            real_reload = page.reload
+
+            def counted_reload() -> None:
+                reloads.append(True)
+                real_reload()
+
+            page.reload = counted_reload  # type: ignore[method-assign]
+            await pilot.press("r")
+            await pilot.pause(0.2)
+            assert reloads, "r did not reload the page"
+
+            await pilot.press("y")
+            await pilot.pause(0.2)
+            assert copied, "y did not copy the selected log"
+
+    run(check())
+
+
+def test_the_list_header_keeps_every_column_at_the_real_inner_width() -> None:
+    """The page body has a two-cell gutter, so 80 columns leaves 78 cells."""
+    from hyperlab.pages.logs.panels.log_list.panel import list_header
+
+    for width in (78, 80, 96, 98, 118, 158):
+        header = list_header(width)
+        for word in ("MODEL", "KIND", "PREFILL", "DECODE", "WHEN", "CTX"):
+            assert word in header, (width, word, header)
+        assert len(header) <= width, (width, header)
+
 

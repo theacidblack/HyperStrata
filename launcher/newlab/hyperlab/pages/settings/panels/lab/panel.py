@@ -43,8 +43,8 @@ class LabPanel(Section):
         yield KvRow("paths", "-", value_id="settings-lab-paths")
         yield KvRow("command", "-", value_id="settings-lab-command")
         yield KvRow("run logs", "-", value_id="settings-lab-logs")
-        yield KvRow("boot animation", "-", value_id="settings-lab-boot")
-        yield KvRow("keep running on close", "-", value_id="settings-lab-keep")
+        yield KvRow("boot screen", "-", value_id="settings-lab-boot")
+        yield KvRow("keep running", "-", value_id="settings-lab-keep")
         yield KvRow("defaults", "-", value_id="settings-lab-defaults")
         yield Static("", id="settings-lab-note", classes="note")
 
@@ -122,7 +122,7 @@ class LabPanel(Section):
             ),
             "settings-lab-defaults": (
                 "shipped defaults",
-                "backup first - keeps models, launchers and logs",
+                "keeps models, launchers and logs",
             ),
         }
 

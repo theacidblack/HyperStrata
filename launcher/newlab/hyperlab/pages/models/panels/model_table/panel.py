@@ -229,7 +229,7 @@ class ModelTablePanel(Vertical):
         ok = sum(
             1 for row in self.rows if file_word(service.model_state(row)) == "file ok"
         )
-        line = f"{ok} of {total} file(s) ok"
+        line = f"{ok} of {total} files ok"
         visible = self._visible_rows()
         if visible and visible < total:
             line = f"{line}; showing {visible} of {total} rows"
@@ -289,6 +289,21 @@ class ModelTablePanel(Vertical):
         """Paint the ready line while a scan runs; '' restores the count."""
         self.scan_line = str(text or "")
         if not self.scan_line:
+            # A scan that ended must not leave its own word on screen.  The
+            # count is a fact the page owns, so it comes back at once.
+            try:
+                if self.rows:
+                    ready = self.query_one("#models-ready", Static)
+                    ready.display = True
+                    self._render_static(
+                        ready,
+                        self._count_line(),
+                        getattr(self.app, "theme", palette.DEFAULT_THEME),
+                    )
+                else:
+                    self.reload()
+            except Exception:  # noqa: BLE001 - not mounted yet
+                pass
             return
         try:
             ready = self.query_one("#models-ready", Static)
@@ -340,27 +355,14 @@ class ModelTablePanel(Vertical):
         self._tell_hint(row, state)
 
     def _tell_hint(self, row, state) -> None:  # noqa: ANN001 - a row and its state
+        """The detail panel below the table already shows the same facts.
+
+        The status row is left to the shell, which uses it for the scroll
+        position when the table is taller than the window.
+        """
         setter = getattr(self.app, "set_selection_hint", None)
-        if not callable(setter):
-            return
-        if row is None:
+        if callable(setter):
             setter("")
-            return
-        lines = [f"selected: {row.get('title') or row.get('name') or row.get('id') or 'model'}"]
-        facts = []
-        word = file_word(state)
-        if word:
-            facts.append(word)
-        for label, key in (("quant", "quant"), ("size", "size"), ("ctx", "context")):
-            value = str(row.get(key) or "").strip()
-            if value:
-                facts.append(f"{label} {value}")
-        if facts:
-            lines.append("   ".join(facts))
-        reason = str(getattr(state, "reason", "") or "").strip()
-        if reason:
-            lines.append(reason)
-        setter("\n".join(lines[:3]))
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         if event.data_table.id != "models-table":

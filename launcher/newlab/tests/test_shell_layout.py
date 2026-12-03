@@ -318,12 +318,12 @@ def test_the_selection_hint_follows_the_page_and_clears_when_empty(
 
     async def check() -> None:
         app = HyperLab(lab_paths=make_paths(tmp_path), splash=False, onboarding=False)
-        async with app.run_test(size=(120, 36)) as pilot:
+        async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             app.action_show_page("settings")
             await pilot.pause()
             on_settings = app.selection_hint
-            assert on_settings, "Settings names the selected row"
+            assert "below" in on_settings, "Settings reports the rows below"
 
             app.action_show_page("models")
             await pilot.pause()
@@ -334,7 +334,7 @@ def test_the_selection_hint_follows_the_page_and_clears_when_empty(
 
             app.action_show_page("settings")
             await pilot.pause()
-            assert app.selection_hint, "the hint comes back with the page"
+            assert "below" in app.selection_hint, "the hint comes back with the page"
             assert app.query_one("#hint-row").display
 
     run(check())

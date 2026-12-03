@@ -1,4 +1,4 @@
-﻿"""Header reader, scan, catalog, editor and pickers against temp GGUF stubs."""
+"""Header reader, scan, catalog, editor and pickers against temp GGUF stubs."""
 
 from __future__ import annotations
 
@@ -872,6 +872,11 @@ def test_home_and_end_in_the_editor_move_the_editor_not_the_models_table(
             assert pilot.app.active_screen_key() == "editor"
             assert editor.model_row is not None
             assert panel.current_entry() is not None
+            # A short value is already whole in its cell, so the page repeats
+            # nothing; a cut path is the fact only the status row can hold.
+            assert editor.selection_hint() == ""
+            assert panel.select_key("gguf")
+            await pilot.pause()
             assert editor.selection_hint()
             assert pilot.app.selection_hint
 

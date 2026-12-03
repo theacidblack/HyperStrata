@@ -96,7 +96,9 @@ class GgufPickerScreen(ModalScreen[str | None]):
 
     def on_mount(self) -> None:
         table = self.query_one("#gguf-table", DataTable)
-        table.add_column("FILE", width=34)
+        # The shell padding is six cells; a cell pads one cell on each side.
+        self._file_width = max(18, min(34, int(self.app.size.width or 80) - 47))
+        table.add_column("FILE", width=self._file_width)
         table.add_column("SIZE", width=9)
         table.add_column("FAMILY", width=10)
         table.add_column("ARCH", width=14)
@@ -117,7 +119,7 @@ class GgufPickerScreen(ModalScreen[str | None]):
         ]
         table = self.query_one("#gguf-table", DataTable)
         table.clear()
-        width = max(16, min(34, (self.size.width or 80) - 42))
+        width = getattr(self, "_file_width", 34)
         for index, item in enumerate(self.shown):
             name = catalog.shorten_middle(item.name, width) if item.ok else item.name
             family_text = item.family_text if item.ok else "refused"

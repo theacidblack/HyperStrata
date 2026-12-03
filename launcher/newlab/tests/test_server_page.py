@@ -237,7 +237,7 @@ def test_inline_feed_follows_pauses_and_pages(tmp_path: Path) -> None:
     assert panel.rows_back == 0
 
 
-def test_the_empty_server_page_is_the_old_four_lines(tmp_path: Path) -> None:
+def test_the_empty_server_page_is_one_state_and_one_next_step(tmp_path: Path) -> None:
     svc, _events, _calls = service(tmp_path)
     page = ServerPage(svc, id="page-server", classes="page")
 
@@ -246,13 +246,12 @@ def test_the_empty_server_page_is_the_old_four_lines(tmp_path: Path) -> None:
             await pilot.pause(0.3)
             page.reload()
             await pilot.pause()
-            assert str(page.query_one("#server-state").render()) == "no model"
-            assert str(page.query_one("#server-empty").render()) == "No model is loaded."
+            assert str(page.query_one("#server-state").render()) == "No model is running."
             assert (
                 str(page.query_one("#server-empty-note").render())
-                == "Enter on Launchers loads the selected model."
+                == "Choose a model on Launchers, then press S."
             )
-            assert not page.query_one("#server-empty").display is False
+            assert page.query_one("#server-empty").display is False
             assert not page.feed_panel.display
             for line in page.app.screen._compositor.render_strips():
                 assert len(line.text.rstrip()) <= size[0]
@@ -334,7 +333,7 @@ def test_a_stopped_server_shows_no_log_panel(tmp_path: Path) -> None:
             page.reload()
             await pilot.pause()
             assert not page.feed_panel.display
-            assert page.query_one("#server-empty").display
+            assert page.query_one("#server-empty").display is False
             assert page.query_one("#server-empty-note").display
 
     run(check())
@@ -854,7 +853,7 @@ def test_a_dead_or_refused_server_shows_the_reason_not_no_model(tmp_path: Path) 
             reason = page.query_one("#server-reason")
             assert reason.display
             assert "--foo" in str(reason.render())
-            assert str(page.query_one("#server-empty").render()) != "No model is loaded."
+            assert str(page.query_one("#server-state").render()) != "No model is running."
 
     run(dead())
 
@@ -1099,3 +1098,75 @@ def test_x_clears_a_failed_run_instead_of_asking_to_stop_nothing(
 
     run(check())
 
+
+# --------------------------------------------------------------------------
+# Design contract 2026-12-03: an empty state and an honest follow key
+# --------------------------------------------------------------------------
+def test_the_empty_state_is_one_state_and_one_next_step_at_the_small_sizes(
+    tmp_path: Path,
+) -> None:
+    svc, _events, _calls = service(tmp_path)
+
+    async def at(size: tuple[int, int]) -> None:
+        page = ServerPage(svc, id="page-server", classes="page")
+        async with mount(page, size) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            assert str(page.query_one("#server-state").render()) == "No model is running."
+            assert (
+                str(page.query_one("#server-empty-note").render())
+                == "Choose a model on Launchers, then press S."
+            )
+            assert not page.query_one("#server-empty").display
+            assert not page.query_one("#server-reason").display
+            assert not page.query_one("#server-actions").display
+            assert not page.feed_panel.display
+            for strip in pilot.app.screen._compositor.render_strips():
+                assert len(strip.text.rstrip()) <= size[0], (size, strip.text)
+
+    for size in ((80, 24), (100, 30), (160, 48)):
+        run(at(size))
+
+
+def test_follow_says_why_there_is_nothing_to_follow(tmp_path: Path) -> None:
+    svc, _events, _calls = service(tmp_path)
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page, (100, 30)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            page.focus()
+            await pilot.press("f")
+            await pilot.pause()
+            assert "nothing is streaming" in page.last_message, page.last_message
+            assert "press S" in page.last_message, page.last_message
+            assert page.feed_panel.rows_back == 0
+
+    run(check())
+
+
+def test_s_while_running_does_not_leave_a_failed_state_behind(tmp_path: Path) -> None:
+    svc, events, calls = service(tmp_path)
+    assert svc.start().ok
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            await pilot.press("S")
+            await pilot.pause(0.3)
+            assert "already running" in page.last_message, page.last_message
+            assert page.last_error == ""
+            assert len(calls) == 1
+            assert "terminate" not in events
+
+            svc.stop()
+            page.reload()
+            await pilot.pause()
+            assert str(page.query_one("#server-state").render()) == "stopped"
+
+    run(check())

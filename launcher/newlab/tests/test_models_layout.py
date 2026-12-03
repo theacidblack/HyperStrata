@@ -107,6 +107,10 @@ def test_models_page_fits_120x36_and_shows_five_headers(tmp_path: Path) -> None:
             assert detail.region.bottom <= rows
             assert detail.region.y > table.region.bottom
 
+            # The facts line is one line at 120: a wrapped value is a defect.
+            summary = pilot.app.query_one("#models-summary")
+            assert summary.region.height == 1
+
     asyncio.run(check())
 
 

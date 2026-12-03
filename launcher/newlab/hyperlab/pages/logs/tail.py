@@ -98,6 +98,8 @@ class LogView:
     rows_back: int
     file: LogFile | None
     total_lines: int = 0
+    #: Why the file could not be read, or "" when it was read (even if empty).
+    error: str = ""
 
     @property
     def match_count(self) -> int:
@@ -291,6 +293,11 @@ def run_context_text(logs_dir: Path, log_id: str) -> str:
     return value
 
 
+def _os_reason(exc: OSError) -> str:
+    """The system's one-line reason for a failed read, never a traceback."""
+    return str(getattr(exc, "strerror", "") or exc or "the file cannot be read")
+
+
 class LogFollower:
     """The selected file plus follow, level, search and a 400-line window."""
 
@@ -471,6 +478,26 @@ class LogFollower:
         self.rows_back = max(0, len(visible) - (position + 1 + SEARCH_CONTEXT))
 
     # --- read ----------------------------------------------------------
+    def _read(self, path: Path) -> tuple[str, str]:
+        """The tail text and the read error, as a word, or ("", "").
+
+        ``catalog.tail_text`` reports an unreadable file as an empty one, so
+        an empty result is checked against the file itself: an empty file
+        opens, a locked or unreadable one says why.
+        """
+        try:
+            text = self._reader(path, max_lines=self.window)
+        except OSError as exc:
+            return "", _os_reason(exc)
+        if text:
+            return text, ""
+        try:
+            with path.open("rb"):
+                pass
+        except OSError as exc:
+            return "", _os_reason(exc)
+        return text, ""
+
     def load(self) -> LogView:
         entries = self.files()
         if self._auto:
@@ -482,7 +509,7 @@ class LogFollower:
                 self._clear_filters()
         elif self.path is None and entries:
             self.path = entries[0].path
-        text = self._reader(self.path, max_lines=self.window) if self.path else ""
+        text, error = self._read(self.path) if self.path else ("", "")
         window = tuple(text.splitlines()[-self.window:])
         lines = tuple(line for line in window if matches_level(line, self.level))
         needle = self.search.lower()
@@ -511,6 +538,7 @@ class LogFollower:
             rows_back=self.rows_back,
             file=self.current_file(),
             total_lines=len(window),
+            error=error,
         )
 
 

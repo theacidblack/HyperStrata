@@ -8,6 +8,7 @@ from textual.containers import Vertical
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Static
 
+from hyperlab import catalog
 from hyperlab.services.models import Candidate
 from .prompt import PromptScreen
 
@@ -25,6 +26,7 @@ class CandidateScreen(ModalScreen[str | None]):
     }
     CandidateScreen .picker {
         width: 92;
+        max-width: 100%;
         height: 70%;
         background: $surface-container-high;
         border: $shape-hard $outline;
@@ -68,14 +70,26 @@ class CandidateScreen(ModalScreen[str | None]):
 
     def on_mount(self) -> None:
         table = self.query_one("#picker-table", DataTable)
+        # The picker is at most 92 wide, and its border and three-cell
+        # padding sit outside the table.
+        inner = max(40, min(92, int(self.app.size.width or 80)) - 8)
+        room = max(24, inner - 8)
+        file_width = max(16, room - 2 - 17 - 22)
+        self._file_width = file_width
         table.add_column("", width=2)
-        table.add_column("FILE", width=52)
+        table.add_column("FILE", width=file_width)
         table.add_column("WHERE", width=17)
         table.add_column("NOTE", width=22)
         for index, item in enumerate(self.candidates):
             mark = "*" if item.in_use else ""
             note = "" if item.ok else item.reason
-            table.add_row(mark, item.label, item.where, note, key=str(index))
+            table.add_row(
+                mark,
+                catalog.shorten_middle(item.label, file_width),
+                catalog.shorten_middle(item.where, 17),
+                catalog.shorten_middle(note, 22),
+                key=str(index),
+            )
         table.add_row("", "Browse for a file...", "", "", key="browse")
         if self.candidates:
             table.move_cursor(row=0)

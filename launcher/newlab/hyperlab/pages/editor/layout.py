@@ -29,7 +29,9 @@ from hyperlab.services import models as service
 LIST_GROUP_ORDER: tuple[str, ...] = (
     "MODEL",
     "CONTEXT",
-    "DRAFTER",
+    "DRAFT",
+    "MTP",
+    "NGRAM",
     "SAMPLING",
     "EXPERTS",
     "ARCH",
@@ -39,7 +41,7 @@ LIST_GROUP_ORDER: tuple[str, ...] = (
 )
 
 #: Groups above the divider are enough to run a model.
-BASIC_GROUPS: tuple[str, ...] = LIST_GROUP_ORDER[:7]
+BASIC_GROUPS: tuple[str, ...] = LIST_GROUP_ORDER[:9]
 
 #: The divider row sits after this group and before ADVANCED.
 DIVIDER_AFTER = "SERVER"
@@ -50,30 +52,38 @@ LIST_GROUP_TITLES: dict[str, str] = {name: name for name in LIST_GROUP_ORDER}
 GROUP_PURPOSE: dict[str, str] = {
     "MODEL": "the launcher and its file",
     "CONTEXT": "what the model reads",
-    "DRAFTER": "how tokens are guessed",
+    "DRAFT": "a separate draft head file",
+    "MTP": "the model's own nextn block",
+    "NGRAM": "the suffix lookup drafter",
     "SAMPLING": "how a token is picked",
     "EXPERTS": "the expert cache and threads",
-    "ARCH": "flags for this model family",
+    "ARCH": "only this family's flags",
     "SERVER": "the port and chat cache",
     "ADVANCED": "tuning and multi-request",
-    "EXPERIMENTAL": "unmeasured knobs",
+    "EXPERIMENTAL": "unlocated flags",
 }
 
 GROUP_ITEMS: dict[str, tuple[str, ...]] = {
     "MODEL": ("name", "gguf", "family", "vision", "mmproj"),
     "CONTEXT": ("ctx", "kv", "kv_whole", "kv_rotate"),
-    "DRAFTER": (
-        "draft",
-        "draft_model",
-        "draft_vocab",
-        "batch_mtp",
-        "window",
-        "lookup",
-        "tail_skip",
-    ),
+    "DRAFT": ("draft", "window", "draft_model"),
+    "MTP": ("mtp", "mtp_guesses", "draft_vocab"),
+    "NGRAM": ("ngram", "ngram_guesses", "ngram_match"),
     "SAMPLING": ("temp", "top_p", "top_k", "min_p"),
-    "EXPERTS": ("ram_experts", "swaps", "threads", "--cpu-cores", "vram_reserve"),
-    "ARCH": ("preserve_thinking", "--cache-bias"),
+    "EXPERTS": (
+        "ram_experts",
+        "swaps",
+        "--expert-policy",
+        "--expert-stage-mib",
+        "threads",
+        "--cpu-cores",
+        "vram_reserve",
+    ),
+    # ARCH is the family's own row: each flag is drawn only for the arch that
+    # accepts it, so Qwen shows thinking and router bias while Inkling shows
+    # its attention format and its BF16 loop.  A family with no flag of its
+    # own draws no ARCH group at all.
+    "ARCH": ("preserve_thinking", "--cache-bias", "--attn-requant", "--loop-bf16"),
     "SERVER": (
         "port",
         "--prompt-cache",
@@ -101,10 +111,12 @@ GROUP_ITEMS: dict[str, tuple[str, ...]] = {
         "--vram-pool",
         "--no-graphs",
         "--skip-weight",
+        "--batch-mtp",
+        "tail_skip",
     ),
-    # The two Inkling 2 knobs the registry and the docs both call
-    # experimental: they are drawn last, and never mixed into the ARCH row.
-    "EXPERIMENTAL": ("--attn-requant", "--loop-bf16"),
+    # The tail exists only for a registry flag this list has not placed yet;
+    # the two Inkling 2 knobs above are that arch's own row, not strays.
+    "EXPERIMENTAL": (),
 }
 
 #: Field controls that stand in front of a registry flag.
@@ -181,12 +193,16 @@ FIELD_LABELS: dict[str, str] = {
     "kv": "KV cache",
     "kv_whole": "whole KV at load",
     "kv_rotate": "rotate KV heads",
-    "draft": "draft block",
+    "draft": "draft head",
     "draft_model": "draft file",
     "draft_vocab": "draft vocabulary",
     "batch_mtp": "batch MTP",
     "window": "window",
-    "lookup": "lookup",
+    "mtp": "MTP block",
+    "mtp_guesses": "MTP guesses",
+    "ngram": "n-gram drafter",
+    "ngram_guesses": "n-gram guesses",
+    "ngram_match": "n-gram match",
     "tail_skip": "expert window",
     "temp": "temperature",
     "top_p": "top p",
@@ -215,7 +231,12 @@ FLAG_LABELS: dict[str, str] = {
     "--cache-bias": "VRAM router bias",
     "--batch": "answers at once",
     "--slots": "answers alias",
-    "--no-draft": "draft off",
+    "--draft": "draft head",
+    "--mtp": "MTP block",
+    "--mtp-guesses": "MTP guesses",
+    "--ngram": "n-gram drafter",
+    "--ngram-guesses": "n-gram guesses",
+    "--ngram-match": "n-gram match",
     "--draft-model": "draft file",
     "--draft-vocab": "draft vocabulary",
     "--batch-mtp": "batch MTP",
@@ -229,6 +250,8 @@ FLAG_LABELS: dict[str, str] = {
     "--vram-pool": "VRAM pool",
     "--no-graphs": "no CUDA graphs",
     "--skip-weight": "skip by weight",
+    "--expert-policy": "expert policy",
+    "--expert-stage-mib": "expert stage MiB",
     "--cpu-cores": "cpu cores (Settings)",
     "--attn-requant": "attention format",
     "--loop-bf16": "loop BF16",
@@ -256,7 +279,8 @@ VALUE_WORDS: dict[str, dict[str, str]] = {
     "--cpu-share": {"-": "off"},
     "--phase-swap": {"-": "off"},
     "--skip-weight": {"-": "off"},
-    "--lookup": {"0": "off"},
+    "--expert-stage-mib": {"0": "off"},
+    "--ngram-match": {"0": "off (never)"},
     "--stage-ahead": {"-": "engine default"},
     "--pinned-session": {"-": "none"},
     "--eos-ids": {"-": "the file's"},
@@ -266,7 +290,7 @@ VALUE_WORDS: dict[str, dict[str, str]] = {
     "ram_experts": {"-1": "all of RAM", "-": "auto (the engine)"},
     "vram_reserve": {"-": "auto (the card)"},
     "threads": {"auto": "auto (every core)", "-": "auto (every core)"},
-    "tail_skip": {"0": "off"},
+    "tail_skip": {"0": "off", "auto": "auto (leaves experts out)"},
     "min_p": {"0": "off"},
     "mmproj": {"-": "none"},
     "draft_model": {"-": "none"},
@@ -310,12 +334,7 @@ def mtp_supported(row: dict[str, Any]) -> bool:
 def draft_file_allowed(row: dict[str, Any]) -> bool:
     """A separate draft file is offered only when it is the remaining path."""
     family = service.family_of_row(row)
-    if family is None or "file" not in family.draft:
-        return False
-    # Qwen3.6 carries its own block; the file path opens when MTP is off.
-    if has_mtp_block(row) and service.is_on(row, "draft"):
-        return False
-    return True
+    return bool(family is not None and "file" in family.draft)
 
 
 def vision_note_for(row: dict[str, Any], lab: Any = None) -> str:
@@ -369,8 +388,6 @@ def vision_state(row: dict[str, Any], lab: Any = None) -> VisionState:
 
 # --- left rows: the field controls ---------------------------------------
 def _draft_row_label(row: dict[str, Any], label: str) -> str:
-    if not mtp_supported(row):
-        return "draft on"
     return label
 
 
@@ -384,8 +401,6 @@ def _field_allowed(row: dict[str, Any], key: str, family: Any, vision: VisionSta
     if key == "draft_vocab" and not (mtp_supported(row) or draft_file_allowed(row)):
         return False
     if key == "batch_mtp" and not mtp_supported(row):
-        return False
-    if key == "draft" and family is not None and "mtp" not in family.draft:
         return False
     return True
 
@@ -418,6 +433,27 @@ def left_rows(row: dict[str, Any], lab: Any = None) -> list[service.EditorRow]:
     return out
 
 
+def family_flag_tokens(row: dict[str, Any]) -> tuple[str, ...]:
+    """The ARCH tokens this row's family really has.
+
+    A family flag is drawn only for the arch that owns it: Qwen keeps thinking
+    text and router bias, Inkling 2 has its attention format and BF16 loop,
+    Flint has none.  This is the one reader, so the group and its note agree.
+    """
+    family = service.family_of_row(row)
+    arch = flag_service.arch_for_row(row)
+    out: list[str] = []
+    for token in GROUP_ITEMS["ARCH"]:
+        if token.startswith("--"):
+            flag_row = flag_service.flag(token)
+            if flag_row is not None and flag_service.test_flag_arch(flag_row, arch):
+                out.append(token)
+        elif token == "preserve_thinking":
+            if family is not None and family.preserve_thinking:
+                out.append(token)
+    return tuple(out)
+
+
 def left_notes(row: dict[str, Any], lab: Any = None) -> dict[str, str]:
     """One short line per capability the family or file cannot offer."""
     family = service.family_of_row(row)
@@ -427,20 +463,17 @@ def left_notes(row: dict[str, Any], lab: Any = None) -> dict[str, str]:
         notes["MODEL"] = vision.note
     elif not vision.available and "hyper-vision" in vision.note:
         notes["MODEL"] = vision.note
-    if family is not None and not family.preserve_thinking:
-        notes["CONTEXT"] = "preserve thinking is Qwen3.6 only"
     if family is None:
-        notes["DRAFTER"] = "family unknown; no drafter is offered"
-    elif not family.draft:
-        notes["DRAFTER"] = f"no draft: {family.display} runs no drafter"
-    elif "mtp" in family.draft and not has_mtp_block(row):
-        notes["DRAFTER"] = "no MTP block; a draft file is the only path"
-    elif "mtp" in family.draft and service.is_on(row, "draft"):
-        notes["DRAFTER"] = (
-            "no draft file: the MTP block is the drafter"
-        )
-    elif family.key == "inkling2":
-        notes["DRAFTER"] = "no MTP: Inkling 2 drafts from a separate file"
+        notes["DRAFT"] = "family unknown; no drafter is offered"
+    elif "file" not in family.draft:
+        notes["DRAFT"] = f"no draft head: {family.display} has none"
+    elif not str(row.get("draft_model") or ""):
+        notes["DRAFT"] = "no draft file chosen; the draft head stays off"
+    if family is not None:
+        if "mtp" not in family.draft:
+            notes["MTP"] = f"no MTP block: {family.display} has none"
+        elif not has_mtp_block(row):
+            notes["MTP"] = "no MTP block in this file"
     return notes
 
 
@@ -625,6 +658,7 @@ __all__ = [
     "cpu_pin",
     "draft_file_allowed",
     "engine_missing",
+    "family_flag_tokens",
     "field_label",
     "flag_group",
     "flag_label",

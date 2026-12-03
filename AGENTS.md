@@ -249,7 +249,7 @@ the three supported families:
 
 - Qwen3.6: header `qwen35moe` or `clover_moe` (Cyber-Tiel is a `qwen35moe` distill)
 - Flint: header `flint`
-- Inkling 2: header `inkling2`
+- Inkling 2: header `inkling2` or `inkling2_loop`
 
 The 24-layer `inkling2_loop` file is a different model; the lab marks it refused and does not
 offer it. A file with another architecture is skipped. Never add a file the engine cannot load.

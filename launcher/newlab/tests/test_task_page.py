@@ -99,13 +99,13 @@ def test_page_cancel_asks_first_then_cancels() -> None:
         async with Host(page).run_test(size=(120, 36)) as pilot:
             await pilot.pause(0.3)
             page.focus()
-            await pilot.press("x")
+            await pilot.press("c")
             await pilot.pause()
             assert page.app.screen.__class__.__name__ == "Dialog"
             await pilot.press("n")
             await pilot.pause()
             assert model.cancelled is False
-            await pilot.press("x")
+            await pilot.press("c")
             await pilot.pause()
             await pilot.press("y")
             await pilot.pause()

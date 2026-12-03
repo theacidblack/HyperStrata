@@ -3,11 +3,14 @@
 Back to [MODELS.md](../MODELS.md).
 
 Inkling-2-Mini is a mixture-of-experts model with looped attention: 26.4B parameters in total,
-about 3.4B active, 48 layers. The file is smaller than the Qwen and Flint files, so more of it
-stays in RAM.
+about 3.4B active, 24 physical layers in 48 cache slots. The file is smaller than the Qwen and
+Flint files, so more of it stays in RAM.
 
-The supported file is Unsloth's 48-layer file with architecture `inkling2`. A separate 24-layer
-file with architecture `inkling2_loop` is a different model, and it is not supported here.
+Two GGUF layouts carry the same model and both load. Architecture `inkling2` declares
+`block_count` as the cache-slot count (48) and keeps the physical weights at `blk.0..23`.
+Architecture `inkling2_loop` declares the physical count (24) and puts the core, the pass count and
+the gate rank in the `loop.*` keys. A fine-tune of either layout loads as long as it keeps the
+family's tensors and hyper-parameters.
 
 ## File
 

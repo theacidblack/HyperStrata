@@ -75,7 +75,9 @@ def test_arch_table_has_three_families_and_helpers() -> None:
     assert archs.draft_kinds("qwen36") == ("mtp", "file")
     assert archs.draft_kinds("flint") == ()
     assert archs.draft_kinds("inkling2") == ("file",)
-    assert archs.is_refused("inkling2_loop") and "24-layer" in archs.refused_note("inkling2_loop")
+    assert archs.is_refused("inkling2_loop") is False
+    assert archs.family_for_arch("inkling2_loop") == "inkling2"
+    assert archs.is_refused("llama") and "not one of the supported families" in archs.refused_note("llama")
     assert archs.is_refused("qwen35moe") is False
     assert archs.guess_family("Cyber-Tiel-Q4.gguf") == "tiel36"
     assert archs.guess_family("Qwen3.6-35B.gguf") == "qwen36"
@@ -92,7 +94,8 @@ def test_arch_table_has_three_families_and_helpers() -> None:
 # --------------------------------------------------------------------------
 def test_flag_registry_and_extra_round_trip() -> None:
     names = {row.name for row in flags.flag_registry()}
-    assert {"--max-context", "--kv", "--phase-swap", "--no-draft", "--kv-whole"} <= names
+    assert {"--max-context", "--kv", "--phase-swap", "--draft", "--mtp", "--ngram"} <= names
+    assert "--no-draft" not in names and "--lookup" not in names
     assert {row.name for row in flags.all_rows() if row.env} >= {"STRATA_GDN_MMA"}
     assert flags.flag("--kv").field == "kv"
     assert flags.flag_for_field("phase_decode").name == flags.PHASE_SWAP
@@ -134,10 +137,12 @@ def test_new_model_flags_is_per_arch() -> None:
     assert flint["--window"] == "1"
     assert inkling["--attn-requant"] == "q5_0"
     assert inkling["--loop-bf16"] == "on"
-    assert inkling["--lookup"] == "2"
+    assert inkling["--ngram"] == "on"
+    assert inkling["--ngram-match"] == "2"
     assert "--attn-requant" in inkling and "--attn-requant" not in qwen
-    assert qwen[flags.NO_DRAFT] == "off"
-    assert flint[flags.NO_DRAFT] == "on"
+    assert qwen["--draft"] == "off" and qwen["--mtp"] == "on"
+    assert flint["--draft"] == "off" and flint["--mtp"] == "off"
+    assert flint["--ngram"] == "on" and qwen["--ngram"] == "on"
 
 
 def test_args_round_trip_repair_and_normalize() -> None:
@@ -189,19 +194,21 @@ def test_apply_caps_follows_the_file(tmp_path: Path) -> None:
     mapping = args.new_model_flags("qwen35moe")
     mapping["--draft-vocab"] = "131072"
     assert args.apply_caps(row, mapping) is True
-    assert mapping[flags.NO_DRAFT] == "on"
+    assert mapping["--draft"] == "off"
+    assert mapping["--mtp"] == "off"
     assert mapping["--draft-vocab"] == ""
 
     with_mtp = write_gguf(tmp_path / "Qwen-MTP.gguf", "qwen35moe", nextn=1)
     row = {"arch": "qwen35moe", "family": "qwen36", "gguf": str(with_mtp)}
-    mapping = {"--no-draft": "on", "--draft-vocab": ""}
+    mapping = {"--mtp": "off", "--draft": "on", "--draft-vocab": ""}
     assert args.apply_caps(row, mapping) is True
-    assert mapping["--no-draft"] == "off"
+    assert mapping["--mtp"] == "on"
+    assert mapping["--draft"] == "off"
     assert mapping["--draft-vocab"] == "131072"
 
     vision = write_gguf(tmp_path / "Clover.gguf", "clover_moe", nextn=0)
     row = {"arch": "clover_moe", "family": "qwen36", "gguf": str(vision), "vision": True}
-    mapping = {"--no-draft": "on"}
+    mapping = {"--mtp": "on"}
     assert args.apply_caps(row, mapping) is True
     assert row["vision"] is False
 
@@ -210,17 +217,18 @@ def test_mtp_setting_rules(tmp_path: Path) -> None:
     no_mtp = write_gguf(tmp_path / "Qwen.gguf", "qwen35moe", nextn=0)
     row = {"arch": "qwen35moe", "family": "qwen36", "gguf": str(no_mtp), "args": {}}
     args.initialize(row)
-    args.set_model_arg_value(row, flags.NO_DRAFT, "off")
+    args.set_model_arg_value(row, "--mtp", "on")
     assert "no MTP block" in args.mtp_setting(row)
-    args.set_model_arg_value(row, flags.NO_DRAFT, "on")
+    args.set_model_arg_value(row, "--mtp", "off")
     assert args.mtp_setting(row) == ""
 
     mtp = write_gguf(tmp_path / "Qwen-MTP.gguf", "qwen35moe", nextn=1)
     row = {"arch": "qwen35moe", "family": "qwen36", "gguf": str(mtp), "args": {}}
     args.initialize(row)
-    args.set_model_arg_value(row, flags.NO_DRAFT, "on")
-    assert "stays on" in args.mtp_setting(row)
-    args.set_model_arg_value(row, flags.NO_DRAFT, "off")
+    args.set_model_arg_value(row, "--mtp", "on")
+    assert args.mtp_setting(row) == ""
+    args.set_model_arg_value(row, "--draft", "on")
+    args.set_model_arg_value(row, "--mtp", "on")
     args.set_model_arg_value(row, "--batch-mtp", "on")
     args.set_model_arg_value(row, "--batch", "0")
     assert "batch of 1 or more" in args.mtp_setting(row)
@@ -440,7 +448,9 @@ def test_run_config_fields_and_phase_pair(tmp_path: Path) -> None:
     assert argv[argv.index("--expert-profile") + 1] == str(
         lab.packs_dir / "qwen-test" / "expert-profile.txt"
     )
-    assert "--no-draft" not in argv  # MTP is on for this file
+    assert argv[argv.index("--mtp") + 1] == "on"
+    assert argv[argv.index("--draft") + 1] == "off"
+    assert "--no-draft" not in argv and "--lookup" not in argv
 
 
 def test_rotate_run_log_keeps_the_previous_one(tmp_path: Path) -> None:

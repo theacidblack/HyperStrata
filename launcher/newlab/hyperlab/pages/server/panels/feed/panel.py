@@ -1,11 +1,15 @@
-"""The run log: the run's own lines, wrapped inside the width.
+"""The run log: the run's own lines, cleaned and wrapped inside the width.
 
 No section header: the old Server page is one state line and then the log.  The
 log follows the end until the user scrolls up; that position is printed on the
 state line, so nothing sits above the log.
 
-The tick appends only the lines that are new.  A full clear-and-rewrite of the
-4000-line window took about a second on a full run, so the panel keeps the end
+The panel reads the raw lines, then ``run_lines.clean_lines`` turns them into
+short rows: the tag is not written twice, a progress run is one row, and the
+engine's option list is one row instead of a hundred and thirty.
+
+The tick appends only the rows that are new.  A full clear-and-rewrite of the
+4000-row window took about a second on a full run, so the panel keeps the end
 it painted and writes from there; a paused view is not repainted at all until
 the user moves it.
 """
@@ -17,7 +21,8 @@ from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.widgets import RichLog, Static
 
-from hyperlab.pages.server.line_view import clip, kind_of, line_text, newest_note
+from hyperlab.pages.server.line_view import RunRow, clip, kind_of, line_text, newest_note
+from hyperlab.pages.server.run_lines import clean_lines
 from hyperlab.tokens import palette
 
 WINDOW = 4000
@@ -69,9 +74,11 @@ class FeedPanel(Vertical):
         super().__init__()
         self.service = service
         self.rows_back = 0
-        self._rendered: list[str] | None = None
-        self._seen: list[str] | None = None
+        self._rendered: list[RunRow] | None = None
+        self._seen: list[RunRow] | None = None
         self._error = ""
+        self._clean_key: tuple[int, str, str] | None = None
+        self._clean_rows: list[RunRow] = []
 
     def compose(self) -> ComposeResult:
         yield FeedLog(
@@ -87,8 +94,17 @@ class FeedPanel(Vertical):
     def lines(self) -> list[str]:
         return self.service.feed_lines(max_lines=WINDOW)
 
-    def window(self, lines: list[str] | None = None) -> list[str]:
-        source = self.lines() if lines is None else lines
+    def rows(self, lines: list[str] | None = None) -> list[RunRow]:
+        """The raw lines as short rows; cleaned once per new tail."""
+        raw = self.lines() if lines is None else list(lines)
+        key = (len(raw), raw[0] if raw else "", raw[-1] if raw else "")
+        if key != self._clean_key:
+            self._clean_key = key
+            self._clean_rows = clean_lines(raw)
+        return self._clean_rows
+
+    def window(self, rows: list[RunRow] | None = None) -> list[RunRow]:
+        source = self.rows() if rows is None else list(rows)
         if self.rows_back <= 0:
             return source[-WINDOW:]
         end = max(0, len(source) - self.rows_back)
@@ -101,32 +117,44 @@ class FeedPanel(Vertical):
 
     def at_first_row(self) -> bool:
         """True at the oldest page; False while newer rows can be reached."""
-        total = len(self.lines())
+        total = len(self.rows())
         if total <= 0:
             return True
         return self.rows_back >= max(0, total - PAGE_ROWS)
 
-    def error_line(self, lines: list[str] | None = None) -> str:
-        """The newest error line still in the tail, or "" when there is none."""
-        source = self._seen if lines is None else lines
-        for line in reversed(source or []):
-            if kind_of(line) == "error":
-                return line
+    def error_line(self, rows: list[RunRow] | None = None) -> str:
+        """The newest error in the current run, or "" when there is none.
+
+        The engine log keeps every run, so an error from a run that has since
+        stopped must not sit under a healthy one.  The newest ``engine started``
+        row starts the current run.
+        """
+        source = list(self._seen if rows is None else rows)
+        for index in range(len(source) - 1, -1, -1):
+            if str(source[index]).startswith("engine started"):
+                source = source[index:]
+                break
+        for row in reversed(source):
+            kind = getattr(row, "kind", "") or kind_of(row)
+            if kind == "error":
+                return str(row)
         return ""
 
-    def _note_error(self, new_lines: list[str]) -> None:
-        """Fold new tail lines into the pinned error; an old error stays."""
-        for line in reversed(new_lines):
-            if kind_of(line) == "error":
-                self._error = line
-                return
+    def _note_error(self, new_rows: list[RunRow]) -> None:
+        """Fold new tail rows into the pinned error; a new run clears it."""
+        for row in new_rows:
+            if str(row).startswith("engine started"):
+                self._error = ""
+            kind = getattr(row, "kind", "") or kind_of(row)
+            if kind == "error":
+                self._error = str(row)
 
     # --- controls -------------------------------------------------------
     def scroll(self, delta: int) -> bool:
         """Move the view; True only when ``rows_back`` actually changed."""
-        lines = self.lines()
+        rows = self.rows()
         before = self.rows_back
-        self.rows_back = max(0, min(len(lines), self.rows_back + delta))
+        self.rows_back = max(0, min(len(rows), self.rows_back + delta))
         if self.rows_back == before:
             return False
         self.render_feed(force=True)
@@ -136,7 +164,7 @@ class FeedPanel(Vertical):
         return self.scroll(direction * PAGE_ROWS)
 
     def home(self) -> bool:
-        total = len(self.lines())
+        total = len(self.rows())
         before = self.rows_back
         self.rows_back = max(0, total - PAGE_ROWS)
         if self.rows_back == before:
@@ -156,7 +184,7 @@ class FeedPanel(Vertical):
         if self.rows_back:
             self.rows_back = 0
         else:
-            self.rows_back = max(1, len(self.lines()) - PAGE_ROWS)
+            self.rows_back = max(1, len(self.rows()) - PAGE_ROWS)
         return self.rows_back == 0
 
     # --- render ---------------------------------------------------------
@@ -168,27 +196,27 @@ class FeedPanel(Vertical):
             body = self.query_one("#server-feed", RichLog)
         except Exception:  # noqa: BLE001 - first frame may precede the widgets
             return
-        lines = self.lines() if lines is None else list(lines)
-        total = len(lines)
+        rows = self.rows(lines)
+        total = len(rows)
         if self.rows_back > total:
             self.rows_back = max(0, total - PAGE_ROWS)
         following = self.rows_back <= 0
-        appended = None if force else self._appended(lines)
+        appended = None if force else self._appended(rows)
         if appended is not None:
             if following:
                 if appended:
                     theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
                     room = self._room()
-                    for line in lines[total - appended:]:
-                        body.write(line_text(line, theme, width=room))
-                    self._rendered = ((self._rendered or []) + lines[total - appended:])[-WINDOW:]
-                    self._note_error(lines[total - appended:])
+                    for row in rows[total - appended:]:
+                        body.write(line_text(row, theme, width=room))
+                    self._rendered = ((self._rendered or []) + rows[total - appended:])[-WINDOW:]
+                    self._note_error(rows[total - appended:])
             else:
-                # The user is reading an older page; new lines never move it.
+                # The user is reading an older page; new rows never move it.
                 self.rows_back = min(total, self.rows_back + appended)
                 if appended:
-                    self._note_error(lines[total - appended:])
-            self._seen = lines
+                    self._note_error(rows[total - appended:])
+            self._seen = rows
             self._paint_note()
             return
         theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
@@ -203,49 +231,49 @@ class FeedPanel(Vertical):
             self._error = ""
             self._paint_note()
             return
-        self._paint(body, self.window(lines), theme, lines)
+        self._paint(body, self.window(rows), theme, rows)
 
-    def _appended(self, lines: list[str]) -> int | None:
-        """How many lines at the end are new, or None when the frame moved.
+    def _appended(self, rows: list[RunRow]) -> int | None:
+        """How many rows at the end are new, or None when the frame moved.
 
         ``feed_lines`` caps its answer at ``WINDOW``, so a full log shifts one
-        line out of the front for every line added to the end.  The overlap is
+        row out of the front for every row added to the end.  The overlap is
         matched rather than assumed, and a rewritten log returns None so the
         window is painted again.
         """
         old = self._seen
         if not old or old == [WAITING]:
             return None
-        if len(lines) < len(old):
+        if len(rows) < len(old):
             return None
-        if len(lines) == len(old):
-            if lines == old:
+        if len(rows) == len(old):
+            if rows == old:
                 return 0
             if len(old) < WINDOW:
                 return None
-            return self._overlap(old, lines)
+            return self._overlap(old, rows)
         if len(old) < WINDOW:
-            return len(lines) - len(old) if lines[: len(old)] == old else None
-        return self._overlap(old, lines)
+            return len(rows) - len(old) if rows[: len(old)] == old else None
+        return self._overlap(old, rows)
 
     @staticmethod
-    def _overlap(old: list[str], lines: list[str]) -> int | None:
-        """How many lines the tail gained; None when the head moved too."""
-        count = len(lines)
+    def _overlap(old: list[RunRow], rows: list[RunRow]) -> int | None:
+        """How many rows the tail gained; None when the head moved too."""
+        count = len(rows)
         for new in range(1, count):
-            if lines[count - new - 1] != old[-1]:
+            if rows[count - new - 1] != old[-1]:
                 continue
             shift = count - new
             if shift <= 0 or new >= len(old):
                 continue
-            if lines[0] != old[new]:
+            if rows[0] != old[new]:
                 continue
             # Append-only: the ends and a spread of samples prove the shift.
             ok = True
             for probe in (shift // 4, shift // 2, shift - 1):
                 if probe < 0 or new + probe >= len(old):
                     continue
-                if lines[probe] != old[new + probe]:
+                if rows[probe] != old[new + probe]:
                     ok = False
                     break
             if ok:
@@ -253,17 +281,17 @@ class FeedPanel(Vertical):
         return None
 
     def _paint(
-        self, body: RichLog, view: list[str], theme: str, lines: list[str]
+        self, body: RichLog, view: list[RunRow], theme: str, rows: list[RunRow]
     ) -> None:
         room = self._room()
         body.clear()
         if not view:
             body.write(line_text(WAITING, theme, width=room))
-        for line in view:
-            body.write(line_text(line, theme, width=room))
+        for row in view:
+            body.write(line_text(row, theme, width=room))
         self._rendered = list(view)[-WINDOW:]
-        self._seen = list(lines)
-        self._error = self.error_line(lines)
+        self._seen = list(rows)
+        self._error = self.error_line(rows)
         self._paint_note()
 
     def _room(self) -> int | None:

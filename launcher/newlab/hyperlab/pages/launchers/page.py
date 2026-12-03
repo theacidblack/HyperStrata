@@ -107,7 +107,7 @@ class LaunchersPage(LabPage):
     """
     BINDINGS = [
         Binding("enter", "run", "Run"),
-        Binding("x", "stop", "Stop"),
+        Binding("k", "stop", "Stop"),
         Binding("b", "task_view", "Task view"),
         Binding("o", "refresh", "Refresh"),
         Binding("e", "edit", "Edit"),
@@ -283,7 +283,7 @@ class LaunchersPage(LabPage):
             ("batch", "batch"),
             ("window", "window"),
             ("tail skip", "tail_skip"),
-            ("lookup", "lookup"),
+            ("ngram match", "ngram_match"),
             ("temp", "temp"),
         ):
             value = str(model.get(key) or "").strip()

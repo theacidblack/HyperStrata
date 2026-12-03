@@ -23,6 +23,8 @@ ARG_FIELD_PAIRS: dict[str, str] = {
     "--prompt-batch": "batch",
     "--window": "window",
     "--tail-skip": "tail_skip",
+    "--expert-policy": "expert_policy",
+    "--expert-stage-mib": "expert_stage_mib",
     "--expert-swaps": "swaps",
     "--ram-experts-mib": "ram_experts",
     "--vram-reserve-mib": "vram_reserve",
@@ -30,7 +32,9 @@ ARG_FIELD_PAIRS: dict[str, str] = {
     "--top-p": "top_p",
     "--top-k": "top_k",
     "--min-p": "min_p",
-    "--lookup": "lookup",
+    "--mtp-guesses": "mtp_guesses",
+    "--ngram-guesses": "ngram_guesses",
+    "--ngram-match": "ngram_match",
     "--draft-vocab": "draft_vocab",
     "--draft-model": "draft_model",
     "--batch-mtp": "batch_mtp",
@@ -53,7 +57,14 @@ _TEMPLATE_FIELDS: dict[str, str] = {
     "batch": "--prompt-batch",
     "window": "--window",
     "tail_skip": "--tail-skip",
-    "lookup": "--lookup",
+    "expert_policy": "--expert-policy",
+    "expert_stage_mib": "--expert-stage-mib",
+    "draft": "--draft",
+    "mtp": "--mtp",
+    "ngram": "--ngram",
+    "mtp_guesses": "--mtp-guesses",
+    "ngram_guesses": "--ngram-guesses",
+    "ngram_match": "--ngram-match",
     "draft_vocab": "--draft-vocab",
     "draft_model": "--draft-model",
     "batch_mtp": "--batch-mtp",
@@ -123,16 +134,24 @@ def set_model_arg_value(row: dict[str, Any], name: str, value: Any) -> None:
         return
     mapping = convert_args_to_map(row) or {}
     mapping[name] = arg_value(value)
+    if name == "--mtp" and arg_value(value) == "on":
+        mapping["--draft"] = "off"
+        row["draft"] = False
+    if name == "--draft" and arg_value(value) == "on":
+        mapping["--mtp"] = "off"
+        row["mtp"] = False
     set_model_args(row, mapping)
     if name == "--kv-whole":
         row["kv_whole"] = str(arg_value(value)) == "on"
     if name == "--kv-rotate":
         row["kv_rotate"] = str(arg_value(value)) == "on"
-    if name == "--no-draft":
-        if arg_value(value) == "on":
-            row["draft"] = False
-        elif arg_value(value) == "off":
-            row["draft"] = True
+    for switch_name, field_name in (
+        ("--draft", "draft"),
+        ("--mtp", "mtp"),
+        ("--ngram", "ngram"),
+    ):
+        if name == switch_name:
+            row[field_name] = arg_value(value) == "on"
     field = ARG_FIELD_PAIRS.get(name)
     if field:
         row[field] = arg_value(value)
@@ -146,12 +165,15 @@ def sync_args_to_fields(row: dict[str, Any]) -> None:
     for name, field in ARG_FIELD_PAIRS.items():
         if name in mapping:
             row[field] = mapping[name]
-    if "--no-draft" in mapping:
-        value = mapping["--no-draft"]
-        if value == "on":
-            row["draft"] = False
-        elif value == "off":
-            row["draft"] = True
+    for name, field in (
+        ("--draft", "draft"),
+        ("--mtp", "mtp"),
+        ("--ngram", "ngram"),
+    ):
+        if name in mapping:
+            row[field] = mapping[name] == "on"
+    if row.get("draft") and row.get("mtp"):
+        row["mtp"] = False
     for name, field in (("--kv-whole", "kv_whole"), ("--kv-rotate", "kv_rotate")):
         if name in mapping:
             row[field] = mapping[name] == "on"
@@ -184,8 +206,15 @@ def sync_fields_to_args(row: dict[str, Any]) -> None:
         mapping[flags.PHASE_SWAP] = f"{arg_value(prefill)},{arg_value(decode)}"
     else:
         mapping.pop(flags.PHASE_SWAP, None)
-    if "draft" in row:
-        mapping[flags.NO_DRAFT] = "off" if row_on(row.get("draft")) else "on"
+    if row_on(row.get("draft")) and row_on(row.get("mtp")):
+        row["mtp"] = False
+    for switch_name, field_name in (
+        ("--draft", "draft"),
+        ("--mtp", "mtp"),
+        ("--ngram", "ngram"),
+    ):
+        if field_name in row:
+            mapping[switch_name] = "on" if row_on(row.get(field_name)) else "off"
     for name, field in (("--kv-whole", "kv_whole"), ("--kv-rotate", "kv_rotate")):
         if field in row:
             mapping[name] = "on" if row_on(row.get(field)) else "off"
@@ -253,7 +282,7 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
         try:
             from . import presets as presets_service
 
-            template = presets_service.arch_template(arch)
+            template = presets_service.arch_template(None, arch)
         except Exception:  # noqa: BLE001 - a missing presets.json is no template
             template = None
     flag_arch = archs.arch_flag_name(arch) or arch
@@ -265,7 +294,7 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
         "--max-context": "131072",
         "--kv": "q4_0",
         "--kv-whole": "off",
-        "--kv-rotate": "off",
+        "--kv-rotate": "on",
         "--threads": "auto",
         "--expert-swaps": "64",
         "--ram-experts-mib": "",
@@ -282,10 +311,14 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
         "--cpu-share": "",
         flags.PHASE_SWAP: "",
         "--window": "8",
-        "--lookup": "8",
-        flags.NO_DRAFT: "off",
+        "--draft": "on",
+        "--mtp": "on",
+        "--mtp-guesses": "3",
         "--draft-model": "",
         "--draft-vocab": "131072",
+        "--ngram": "on",
+        "--ngram-guesses": "7",
+        "--ngram-match": "3",
         "--no-graphs": "off",
         "--batch": "0",
         "--slots": "",
@@ -299,6 +332,8 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
         "--conversation-cache-min-free-mib": "2560",
         "--pinned-session": "",
         "--tail-skip": "0",
+        "--expert-policy": "adaptive",
+        "--expert-stage-mib": "0",
         "--skip-weight": "",
         "--cache-bias": "0",
         "--attn-requant": "",
@@ -310,21 +345,26 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
     }
     if row is not None:
         values["--ram-experts-mib"] = str(row.ram_experts)
+        values["--vram-reserve-mib"] = str(row.vram_reserve)
         values["--tail-skip"] = str(row.tail_skip)
+        values["--expert-policy"] = str(row.expert_policy)
+        values["--expert-stage-mib"] = (
+            str(row.expert_stage_mib) if row.expert_stage_mib > 0 else ""
+        )
         values["--window"] = str(row.window)
-        values["--lookup"] = str(row.lookup)
+        values["--draft"] = "on" if row.draft_on else "off"
+        values["--mtp"] = "on" if row.mtp else "off"
+        values["--mtp-guesses"] = str(row.mtp_guesses)
+        values["--ngram"] = "on" if row.ngram else "off"
+        values["--ngram-guesses"] = str(row.ngram_guesses)
+        values["--ngram-match"] = str(row.ngram_match)
+        values["--draft-vocab"] = "131072" if row.mtp else ""
         if row.attn_requant:
             values["--attn-requant"] = row.attn_requant
         if row.loop_bf16:
             values["--loop-bf16"] = row.loop_bf16
         if row.cache_bias:
             values["--cache-bias"] = "0"
-        if row.mtp:
-            values[flags.NO_DRAFT] = "off"
-            values["--draft-vocab"] = "131072"
-        else:
-            values[flags.NO_DRAFT] = "on"
-            values["--draft-vocab"] = ""
     for field, name in _TEMPLATE_FIELDS.items():
         if field not in fields:
             continue
@@ -336,8 +376,6 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
     decode = arg_value(fields.get("phase_decode"))
     if prefill and decode:
         values[flags.PHASE_SWAP] = f"{prefill},{decode}"
-    if "draft" in fields:
-        values[flags.NO_DRAFT] = "off" if row_on(fields.get("draft")) else "on"
     extra = str(fields.get("extra") or "").strip()
     if extra:
         tokens = extra.split()
@@ -384,32 +422,36 @@ def apply_caps(row: dict[str, Any], mapping: dict[str, str]) -> bool:
         return False
     changed = False
     draft_model = str(mapping.get("--draft-model", ""))
-    if caps.mtp or draft_model:
-        if mapping.get(flags.NO_DRAFT) != "off":
-            mapping[flags.NO_DRAFT] = "off"
-            changed = True
-        if not draft_model and not mapping.get("--draft-vocab", ""):
-            mapping["--draft-vocab"] = "131072"
-            changed = True
-        if "--window" not in mapping:
-            mapping["--window"] = "8"
-            changed = True
-        if "--lookup" not in mapping:
-            mapping["--lookup"] = "8"
-            changed = True
+    if draft_model and not caps.draft_file:
+        mapping["--draft-model"] = ""
+        draft_model = ""
+        changed = True
+    if draft_model:
+        want_draft, want_mtp = "on", "off"
+    elif caps.mtp:
+        want_draft, want_mtp = "off", "on"
     else:
-        if mapping.get(flags.NO_DRAFT) != "on":
-            mapping[flags.NO_DRAFT] = "on"
-            changed = True
-        if mapping.get("--draft-vocab", ""):
-            mapping["--draft-vocab"] = ""
-            changed = True
-        if mapping.get("--batch-mtp", "") != "off" and "--batch-mtp" in mapping:
+        want_draft, want_mtp = "off", "off"
+    if mapping.get("--draft") != want_draft:
+        mapping["--draft"] = want_draft
+        changed = True
+    if mapping.get("--mtp") != want_mtp:
+        mapping["--mtp"] = want_mtp
+        changed = True
+    row["draft"] = want_draft == "on"
+    row["mtp"] = want_mtp == "on"
+    if (want_mtp == "on" or draft_model) and not mapping.get("--draft-vocab", ""):
+        mapping["--draft-vocab"] = "131072"
+        changed = True
+    if want_mtp == "off" and not draft_model and mapping.get("--draft-vocab", ""):
+        mapping["--draft-vocab"] = ""
+        changed = True
+    if "--window" not in mapping:
+        mapping["--window"] = "8"
+        changed = True
+    if want_mtp == "off" and not draft_model:
+        if mapping.get("--batch-mtp", "") == "on":
             mapping["--batch-mtp"] = "off"
-            changed = True
-    if mapping.get("--draft-model", ""):
-        if caps.mtp or not caps.draft_file:
-            mapping["--draft-model"] = ""
             changed = True
     if not caps.vision_arch:
         if row_on(row.get("vision")):
@@ -432,7 +474,7 @@ def mtp_setting(row: dict[str, Any]) -> str:
     if mapping is None:
         return ""
     caps = discovery.model_caps(row)
-    no_draft = mapping.get(flags.NO_DRAFT, "")
+    mtp = mapping.get("--mtp", "")
     window = mapping.get("--window", "")
     if window:
         try:
@@ -441,23 +483,16 @@ def mtp_setting(row: dict[str, Any]) -> str:
             return "window must be 1 or more (--window)"
         if number < 1:
             return "window must be 1 or more (--window)"
-    if caps.known:
-        if not caps.mtp:
-            if no_draft != "on":
-                return (
-                    "this file has no MTP block, so MTP must be off "
-                    f"(--no-draft on): {caps.mtp_why}"
-                )
-        elif no_draft != "off":
-            return (
-                "this file carries an MTP block, so MTP stays on "
-                f"(--no-draft off); {caps.mtp_why}"
-            )
-    else:
+    if caps.known and not caps.mtp and mtp != "off":
+        return (
+            "this file has no MTP block, so MTP must be off "
+            f"(--mtp off): {caps.mtp_why}"
+        )
+    if not caps.known:
         arch = str(row.get("arch") or flags.arch_for_row(row))
         arch_row = archs.arch_row(arch)
-        if arch_row and not arch_row.mtp and no_draft not in ("on", "off"):
-            return "the launcher must say MTP on or off (--no-draft)"
+        if arch_row and not arch_row.mtp and mtp not in ("on", "off"):
+            return "the launcher must say MTP on or off (--mtp)"
     if mapping.get("--batch-mtp") == "on":
         batch = mapping.get("--batch", "")
         try:
@@ -468,7 +503,7 @@ def mtp_setting(row: dict[str, Any]) -> str:
             return "batch-mtp needs --batch of 1 or more (--batch-mtp)"
         if caps.known and not caps.mtp:
             return "batch-mtp needs an MTP block in the model (--batch-mtp)"
-        if no_draft != "off":
+        if mtp != "on" and not mapping.get("--draft-model", ""):
             return "batch-mtp needs a draft block (--batch-mtp)"
     draft_model = mapping.get("--draft-model", "")
     if draft_model:
@@ -480,7 +515,7 @@ def mtp_setting(row: dict[str, Any]) -> str:
     vocab = mapping.get("--draft-vocab", "")
     if vocab and caps.known and not caps.mtp and not draft_model:
         return "draft-vocab needs an MTP block or a draft file (--draft-vocab)"
-    if vocab and no_draft != "off":
+    if vocab and mtp != "on" and not draft_model:
         return "draft-vocab needs a draft block (--draft-vocab)"
     return ""
 
@@ -506,8 +541,16 @@ def initialize(row: dict[str, Any]) -> bool:
         if value in (None, ""):
             continue
         mapping[name] = arg_value(value)
-    if "draft" in row:
-        mapping[flags.NO_DRAFT] = "off" if row_on(row.get("draft")) else "on"
+    for switch_name, field_name in (
+        ("--draft", "draft"),
+        ("--mtp", "mtp"),
+        ("--ngram", "ngram"),
+    ):
+        if field_name in row:
+            mapping[switch_name] = "on" if row_on(row.get(field_name)) else "off"
+    if mapping.get("--draft") == "on" and mapping.get("--mtp") == "on":
+        mapping["--mtp"] = "off"
+        row["mtp"] = False
     if row.get("kv_whole") is not None:
         mapping["--kv-whole"] = "on" if row_on(row.get("kv_whole")) else "off"
     if row.get("kv_rotate") is not None:
@@ -528,7 +571,7 @@ def repair(row: dict[str, Any]) -> bool:
     arch = str(row.get("arch") or flags.arch_for_row(row))
     if not arch or not archs.test_scan_arch(arch):
         return False
-    base = new_model_flags(arch)
+    base = new_model_flags(arch, {})
     if base is None:
         return False
     changed = False
@@ -605,6 +648,13 @@ def model_engine_args(row: dict[str, Any]) -> list[str]:
             work.pop(name, None)
     slots_set = bool(work.get("--slots", ""))
     skip_set = bool(work.get("--skip-weight", ""))
+    stage = str(work.get("--expert-stage-mib", ""))
+    stage_off = False
+    if stage:
+        try:
+            stage_off = int(float(stage)) <= 0
+        except ValueError:
+            stage_off = False
     out: list[str] = []
     for flag_row in flags.all_rows():
         if flag_row.env or flag_row.test or flag_row.src:
@@ -616,9 +666,13 @@ def model_engine_args(row: dict[str, Any]) -> list[str]:
             continue
         if skip_set and name == "--tail-skip":
             continue
+        if stage_off and name == "--expert-stage-mib":
+            continue
         value = str(work[name])
         if flag_row.kind == "switch":
-            if value == "on":
+            if name in ("--draft", "--mtp", "--ngram"):
+                out.extend([name, value or "off"])
+            elif value == "on":
                 out.append(name)
             continue
         if value:

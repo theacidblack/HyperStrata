@@ -345,8 +345,10 @@ def test_build_screen_refuses_with_every_tool_missing(tmp_path: Path, monkeypatc
         await pilot.pause()
         screen = app.screen
         assert isinstance(screen, BuildScreen)
-        note = str(screen.query_one("#build-settings-note", Static).render()).lower()
-        assert "blocked" in note and "cmake" in note
+        # The screen no longer repeats settings; the blocker is on the page
+        # facts, and the screen still opens with its state row.
+        assert page.query_one("FactsPanel").rendered_values["fact-blocker"]
+        assert screen.query_one("#build-progress-state", Static) is not None
         screen.action_build()
         await pilot.pause(0.05)
         assert app.screen is screen, "the Build screen must refuse, not start"

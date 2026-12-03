@@ -1,8 +1,9 @@
-"""Modal question.  Two shapes: y/n/Esc, or a typed word.
+"""Modal question.  Always y/n, plus Esc; a typed word is an extra guard.
 
-A destructive action defaults to Cancel.  When ``word`` is given the question
-can only be answered by typing that word and pressing Enter (or Ctrl+S); ``y``
-does nothing.  ``choices`` makes a three-way question: ``y`` takes the first,
+``y`` or ``s`` confirms and ``n``/Esc cancels on every question, including a
+word question.  When ``word`` is given the question also accepts Enter or
+Ctrl+S after that word is typed exactly, so a slower path exists for a
+destructive action.  ``choices`` makes a three-way question: ``y`` takes the first,
 ``n``/Esc the cancel value, and each chip takes its own value.
 """
 
@@ -15,6 +16,27 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, Static
 
 from ..action_chip import ActionChip
+
+
+class _WordInput(Input):
+    """The typed-word box where y and n still answer the question.
+
+    A focused Input would otherwise type the letter.  The owner's rule is
+    classic y/n on every question, so this box passes those two keys to the
+    dialog and keeps every other key for the word.
+    """
+
+    async def _on_key(self, event) -> None:  # noqa: ANN001 - Textual key event
+        if getattr(event, "key", "") in ("y", "n"):
+            event.stop()
+            event.prevent_default()
+            screen = self.screen
+            if event.key == "y":
+                screen.action_yes()
+            else:
+                screen.action_cancel()
+            return
+        await super()._on_key(event)
 
 
 class Dialog(ModalScreen[object]):
@@ -61,11 +83,14 @@ class Dialog(ModalScreen[object]):
     """
 
     BINDINGS = [
-        Binding("y", "confirm", "Confirm"),
+        Binding("y", "yes", "Yes", priority=True),
+        # S is the second yes key the owner asks for.  It is not priority, so
+        # a typed-word question still types the letter into its box.
+        Binding("s", "yes", "Yes", show=False),
         # Enter never confirms by itself: it presses whichever chip is
         # focused, and the safe answer is focused when the question opens.
         Binding("enter", "enter_default", "Run the marked answer"),
-        Binding("n", "cancel", "Cancel"),
+        Binding("n", "cancel", "No", priority=True),
         Binding("escape", "cancel", "Cancel"),
         Binding("backspace", "cancel", "Cancel", show=False),
         Binding("ctrl+s", "confirm", "Confirm", show=False),
@@ -117,6 +142,20 @@ class Dialog(ModalScreen[object]):
         return self.typed().lower() == self._word.lower()
 
     # --- view -----------------------------------------------------------
+    def hint_text(self) -> str:
+        """One line that always names the classic y/n answer."""
+        if self._word:
+            return (
+                f"y confirms - or type {self._word} and press Enter - "
+                "n or Esc cancels"
+            )
+        if self._choices:
+            first = self._choices[0][0]
+            return (
+                f"y or s takes {first} - n or Esc cancels - arrows then Enter choose"
+            )
+        return f"y or s confirms ({self._confirm}) - n or Esc cancels"
+
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
             yield Static(self._title, classes="dialog-title")
@@ -124,10 +163,10 @@ class Dialog(ModalScreen[object]):
                 with VerticalScroll(classes="dialog-body-scroll"):
                     yield Static(self._body, classes="dialog-body")
             if self._word:
-                yield Static(
-                    f"Type {self._word} to confirm.", classes="dialog-hint"
+                yield _WordInput(
+                    placeholder=self._word, id="dialog-word", classes="dialog-word"
                 )
-                yield Input(placeholder=self._word, id="dialog-word", classes="dialog-word")
+            yield Static(self.hint_text(), classes="dialog-hint")
             with Horizontal(classes="dialog-actions"):
                 if self._choices:
                     for index, (label, _value) in enumerate(self._choices):
@@ -201,12 +240,12 @@ class Dialog(ModalScreen[object]):
     def _refresh_hint(self) -> None:
         try:
             hint = self.query_one(".dialog-hint", Static)
-        except Exception:  # noqa: BLE001 - a choice question has no hint line
+        except Exception:  # noqa: BLE001 - before the first frame
             return
         if self._wrong_word:
-            hint.update(f"That is not {self._word}. Type it exactly.")
+            hint.update(f"That is not {self._word}. Type it exactly, or press y.")
         else:
-            hint.update(f"Type {self._word} to confirm.")
+            hint.update(self.hint_text())
 
     # --- answers --------------------------------------------------------
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -223,6 +262,10 @@ class Dialog(ModalScreen[object]):
             self.action_confirm()
         else:
             self.action_cancel()
+
+    def action_yes(self) -> None:
+        """The classic yes: confirm on every question, word guard or not."""
+        self.dismiss(self.confirm_value)
 
     def action_confirm(self) -> None:
         if not self.word_matches():

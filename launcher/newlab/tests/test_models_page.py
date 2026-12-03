@@ -145,7 +145,7 @@ def test_n_with_no_discovered_file_opens_setup_and_makes_no_blank_row(
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.press("3")
             await pilot.pause(0.2)
-            await pilot.press("s")  # engage Launchers
+            await pilot.press("enter")  # engage Launchers
             await pilot.pause()
             await pilot.press("n")
             await pilot.pause(0.3)
@@ -162,6 +162,8 @@ def test_enter_on_the_focused_table_opens_the_editor(tmp_path: Path) -> None:
         async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
             await pilot.press("2")
             await pilot.pause(0.4)
+            await pilot.press("enter")
+            await pilot.pause(0.2)
             table = pilot.app.query_one("#models-table")
             assert table.cursor_type == "row"
             table.focus()
@@ -284,6 +286,8 @@ def test_the_list_keeps_the_cursor_on_screen_to_the_last_row(tmp_path: Path) -> 
         async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
             await pilot.press("2")
             await pilot.pause(0.4)
+            await pilot.press("enter")  # engage; movement keys need the page level
+            await pilot.pause(0.2)
             table = pilot.app.query_one("#models-table")
             await pilot.press("down")
             await pilot.pause(0.2)

@@ -16,6 +16,7 @@
 
 #include "cpu_experts.hpp"
 #include "expert_hint.hpp"
+#include "strata/core/expert_policy.hpp"
 #include "strata/hyper/kernels.hpp"
 
 #include <atomic>
@@ -103,6 +104,10 @@ struct Options {
                                   ///< below 0: as the two took the time between them; 0: none
     int expert_swaps = 64;        ///< experts on their way into the cache at a time while an answer is written, each
                                   ///< to the slot of one the answer uses less; 0: the cache stays as it was loaded
+    int expert_policy = 1;        ///< --expert-policy adaptive: the residency margin follows the session's own
+                                  ///< reuse rhythm and tiers (strata/core/expert_policy.hpp); 0: the fixed margin
+    int expert_stage_mib = 0;     ///< --expert-stage-mib: the VRAM an adaptive policy may spend on predicted
+                                  ///< experts, in MiB; 0: no staging
     // Inkling 2 only: models of other families read neither, and ignore the two flags as they did before they existed.
     std::string attn_requant;     ///< --attn-requant: its attention's six matrices quantized again to this type at
                                   ///< load, fewer bytes a token than the file's own; empty: the file's types
@@ -135,6 +140,8 @@ struct Options {
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
                                   ///< further (the router's first choice is 0) is left out (--tail-skip,
                                   ///< STRATA_ROUTE_TAIL_SKIP); 0: none is
+    bool tail_skip_auto = false;  ///< --tail-skip auto: drop only in a decode call, only place 2 and later, and only
+                                  ///< under a small weight share (strata/core/tail_policy.hpp); 0 does the same
     float skip_weight = 0;        ///< in place of tail_skip: a routed expert outside VRAM whose router weight is under
                                   ///< this share of its token's experts' weight, for every token of the call, is left
                                   ///< out (--skip-weight); 0: tail_skip decides
@@ -660,6 +667,8 @@ protected:
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
     ExpertScales expert_scales(const Layer& L, const int32_t* ids = nullptr) const;
     void fill_expert_cache();
+    /// --expert-policy adaptive: build the policy's table once, from the profile and the rating's terms.
+    void init_policy();
     /// Reads the experts outside VRAM into the mapped file's pages, most used
     /// first, up to what RAM can hold; the least used stay on disk. No copy:
     /// the bytes are the file's own pages. `sync` runs it on this thread.
@@ -703,6 +712,8 @@ protected:
     void adapt_half();
     /// A completed read's routed experts (read_use_) folded into recent_ once, then follow(0) for the arrivals.
     void fold_read(int64_t n);
+    /// The card's routing copied back by moe_card(), folded into the policy once (STRATA_CARD_ROUTING).
+    void fold_card_ids();
     void embed(int32_t token, float* dst) const;
     void dbg(const char* name, int il, const float* dev, int n);
     float* fbuf(size_t n);
@@ -1197,6 +1208,28 @@ protected:
     bool swap_quit_ = false;
     std::string swap_error_;         ///< why the thread stopped; follow() throws it
     std::vector<float> recent_;      ///< per (layer, expert): its uses by written tokens, halved every swap_half_
+    /// --expert-policy adaptive: the adaptive residency policy.  It mirrors recent_ and adds the reuse rhythm, the
+    /// tiers, the cost of a copy and the thrash damper.  Null with the fixed margin, which is the default.
+    std::unique_ptr<strata::core::ExpertPolicy> policy_;   ///< the adaptive policy's own table, same shape as recent_
+    // A window's or a step's guesses must not teach the policy: a rejected row is not a written token.  moe() captures
+    // the routed experts while the guesses run, spec_hold_ keeps the clock still, and keep()/keep_step() feed exactly
+    // the kept rows once.  spec_ids_ is [layer][row][place], -1 where no layer wrote it.
+    bool spec_hold_ = false;         ///< suppress the policy's observation and clock advance
+    bool spec_capture_ = false;      ///< record the routed experts instead of observing them
+    bool spec_valid_ = false;        ///< a capture is waiting for keep()/keep_step()
+    int spec_rows_ = 0;              ///< rows in the capture
+    std::vector<int32_t> spec_ids_;  ///< [layer][row][place] -> expert, sized on first use
+    // STRATA_CARD_ROUTING=1: every 128 card-routed calls, the routing is copied back and folded into the policy once,
+    // at the next run()/step(), after its stream sync.
+    bool card_route_learn_ = false;  ///< the env is on
+    int card_seen_ = 0;              ///< card-routed calls since the load
+    int32_t* h_card_ids_ = nullptr;  ///< pinned: every layer's routed experts, back from the card
+    int card_pending_ = 0;           ///< rows waiting to be folded at the next run()/step()
+    bool card_learn_now_ = false;    ///< this card-routed call's routing is copied back
+    std::vector<float> best_il_;     ///< per layer, the policy's top value this re-rank (follow()'s tier gradient)
+    double copy_ms_per_byte_ = 0;    ///< one timed host-to-device expert copy, ms per byte; 0: not measured
+    double cost_cpu_ms_seen_ = 0;    ///< stats_.cpu_ms as the last request's cost sample left it
+    int64_t cost_cpu_n_seen_ = 0;    ///< stats_.cpu_experts as the last request's cost sample left it
     std::vector<uint8_t> coming_;    ///< per (layer, expert): on its way into the cache
     std::vector<uint16_t> age_;      ///< per (layer, expert) in VRAM: written tokens since it took its slot
     int swap_half_ = 128;            ///< the decay half-life in written tokens (kSwapHalf): adapted per request

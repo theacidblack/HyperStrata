@@ -56,12 +56,12 @@ class BuildProgress(Section):
         self.started_at: float | None = None
         self.finished = False
         self.failed = False
+        self.cancelled = False
         self._timer = None
 
     def compose(self) -> ComposeResult:
         yield from super().compose()
-        yield KvRow("stage", "", value_id="build-progress-stage")
-        yield KvRow("elapsed", "", value_id="build-progress-elapsed")
+        yield KvRow("state", "", value_id="build-progress-state")
         yield KvRow("progress", "", value_id="build-progress-bar", classes="bar")
         yield Static("", id="build-progress-detail", classes="caption")
 
@@ -80,12 +80,33 @@ class BuildProgress(Section):
         """
         filled = int(round(max(0.0, min(1.0, self.fraction)) * BAR_WIDTH))
         if self.finished:
-            label = "stopped" if self.failed else "done"
+            if self.cancelled:
+                label = "cancelled"
+            else:
+                label = "stopped" if self.failed else "done"
         elif self.detail.endswith(" files"):
             label = self.detail
         else:
             label = self.stage
         return "[" + "#" * filled + "-" * (BAR_WIDTH - filled) + f"] {label}"
+
+    def state_text(self) -> str:
+        """One row that says what the build is doing right now, and for how long."""
+        if self.started_at is None:
+            return self.stage
+        clock = _clock(self.elapsed())
+        if self.finished:
+            if self.cancelled:
+                word = "cancelled"
+            elif self.failed:
+                word = "failed"
+            else:
+                word = "done"
+        elif self.stage in ("ready", "starting"):
+            word = "starting"
+        else:
+            word = f"building {self.stage}"
+        return f"{word} · {clock}"
 
     # --- state ----------------------------------------------------------
     def begin(self, now: float | None = None) -> None:
@@ -94,6 +115,7 @@ class BuildProgress(Section):
         self.detail = ""
         self.finished = False
         self.failed = False
+        self.cancelled = False
         self.started_at = now if now is not None else time.monotonic()
         self._paint()
         self._start_timer()
@@ -129,10 +151,14 @@ class BuildProgress(Section):
                 return
         self.detail = text[:100]
 
-    def finish(self, ok: bool = True, detail: str = "") -> None:
+    def finish(self, ok: bool = True, detail: str = "", *, cancelled: bool = False) -> None:
         self.finished = True
-        self.failed = not ok
-        self.stage = "finished" if ok else "stopped"
+        self.failed = not ok and not cancelled
+        self.cancelled = cancelled
+        if cancelled:
+            self.stage = "cancelled"
+        else:
+            self.stage = "finished" if ok else "stopped"
         if ok:
             self.fraction = 1.0
         # A failed build keeps the reason on the panel; the user is looking
@@ -165,8 +191,7 @@ class BuildProgress(Section):
 
     def _paint(self, now: float | None = None) -> None:
         try:
-            self.query_one("#build-progress-stage", Static).update(self.stage)
-            self.query_one("#build-progress-elapsed", Static).update(_clock(self.elapsed(now)))
+            self.query_one("#build-progress-state", Static).update(self.state_text())
             self.query_one("#build-progress-bar", Static).update(Text(self.bar_text()))
             self.query_one("#build-progress-detail", Static).update(self.detail)
         except Exception:  # noqa: BLE001 - first frame before mount

@@ -55,20 +55,35 @@ tuning it carries; the lab's self-test fails if a created launcher drifts off it
 | `--kv-rotate` | on | on | on |
 | `--prompt-batch` | 1024 | 1024 | 1024 |
 | `--window` | 8 | 1 | 1 |
-| `--lookup` | 2 | 0 | 2 |
 | `--tail-skip` | 2 | 2 | 2 |
 | `--expert-swaps` | 64 | 64 | 64 |
+| `--expert-policy` | adaptive | adaptive | adaptive |
+| `--vram-reserve-mib` | auto | auto | 1536 |
+| `--threads` | auto | auto | auto |
 | `--attn-requant` | - | - | q5_0 |
 | `--loop-bf16` | - | - | on |
-| draft | from the file (MTP) | off | off |
+| `--draft` | off | off | off |
+| `--mtp` | on | off | off |
+| `--mtp-guesses` | 3 | - | - |
+| `--ngram` | on | on | on |
+| `--ngram-guesses` | 7 | 7 | 7 |
+| `--ngram-match` | 2 | 0 | 2 |
 | sampling | 0.6 / 0.95 / 20 / 0 | 0.6 / 0.95 / 20 / 0 | 0.6 / 0.95 / 20 / 0 |
 
 `--tail-skip 2` is the shipped decode lever for all three. On Qwen3.6, `--window 8` lets the pass
-write up to eight tokens, `--lookup 2` fills repeats within that window, and `--tail-skip 2` drops
-the experts the router ranks lowest. On Inkling 2, `--lookup 2` and
-`--loop-bf16` ship together as one arm. No A/B of that arm is recorded here; the recorded Inkling
-prefill is 952 t/s with these flags and `--attn-requant q5_0` (`BENCH.md`). The expert profile is
-not part of the launcher; the engine fills it.
+write up to eight tokens, `--mtp` guesses up to three of them from the model's own block, `--ngram`
+fills a longer copy from an earlier repeat, and `--tail-skip 2` drops the experts the router ranks
+lowest. The three drafters have separate switches and separate depths. `DRAFT` is a separate draft
+head file and is mutually exclusive with `MTP`; `NGRAM` runs with either or with neither, which is
+why all three families ship it on. A window of one leaves every drafter inert, so Flint and Inkling
+ship the block sources off and turn one on only when a block and a window are chosen. The recorded
+Inkling prefill is 952 t/s with these flags and `--attn-requant q5_0` (`BENCH.md`). The expert
+profile is not part of the launcher; the engine fills it.
+
+Inkling 2 keeps 1536 MiB free beside the cache: at 17,011 tokens that took a prompt read from
+494.7 to 949.4 tok/s and left decode unchanged (36.7 against 36.4). `--threads auto` is the
+engine's own rule, about 70% of the CPUs it may use; the lab no longer turns it into 80% of the
+physical cores (6 here), which was the slowest point measured for a prompt read.
 
 
 ## 1. Make the tokenizer pack
@@ -107,7 +122,7 @@ works: use forward slashes, and write the engine as `build/hyper` with no `.exe`
   "args": [
     "--model", "<models>/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
     "--max-context", "131072",
-    "--threads", "6",
+    "--threads", "auto",
     "--prompt-batch", "1024",
     "--window", "8",
     "--lookup", "2",
@@ -135,15 +150,17 @@ works: use forward slashes, and write the engine as `build/hyper` with no `.exe`
 | --- | --- | --- | --- | --- |
 | `--model` | the GGUF file | yes | yes | yes |
 | `--max-context` | tokens the attention caches hold | 131072 | 131072 | 131072 |
-| `--threads` | CPU threads for the experts outside VRAM | 6 | 6 | 6 |
+| `--threads` | CPU threads for the experts outside VRAM | auto | auto | auto |
 | `--prompt-batch` | prompt tokens read at a time | 1024 | 1024 | 1024 |
 | `--window` | tokens that go through the model at once during an answer | 8 | default | default |
 | `--kv` | attention cache format | `q4_0` | `q4_0` | `q4_0` default; `q8_0`/`fp16` opt-in |
 | `--expert-profile` | file of expert use counts | yes | yes | yes |
 | `--tail-skip` | leave out experts that every token ranks low | 2 | 2 | 2 |
 | `--expert-swaps` | experts moved into VRAM during an answer | 64 | default | default |
-| `--ram-experts-mib` | RAM held for experts outside VRAM; `-1` holds all | `-1` on Q4 files | off | default |
-| `--no-draft` | do not run the guess-ahead block | no | yes | yes |
+| `--ram-experts-mib` | RAM held for experts outside VRAM; `-1` holds all | `-1` on Q4 files | `-1` | default |
+| `--draft` | a separate draft head from `--draft-model` | off | off | off |
+| `--mtp` | the model's own guess-ahead block | on | off | off |
+| `--ngram` | the suffix lookup, independent of the block | on | on | on |
 | `--attn-requant` | Inkling attention matrices quantized again at load | no | no | optional |
 | `--loop-bf16` | Inkling loop controllers in BF16 | no | no | optional |
 

@@ -497,6 +497,7 @@ class ServerService:
         self._holder_seen: PortHolder | None = None
         self._unloading = False
         self._unload_at: float | None = None
+        self._starting: float | None = None
         self.task_lines: list[str] = []
         self.task_stage = ""
         self._phase_key: tuple[str, int, int] | None = None
@@ -585,7 +586,10 @@ class ServerService:
         The engine log is the one that carries ``load: 42% (weights)``; the
         server log is the one that says the port answered.  Both are read so a
         load view can show the engine's percentage while the server starts.
+        Before the engine exists, the start's own notes are the only true lines.
         """
+        if self._starting is not None:
+            return [line for line in self.task_lines if line.strip()][-max_lines:]
         lines: list[str] = []
         for path in (self.engine_log_path(), self.log_path()):
             text = catalog.tail_text(path, max_lines=max_lines)
@@ -601,6 +605,8 @@ class ServerService:
                 self._poll_unload()
             if self._last_error:
                 return "failed"
+            if self._starting is not None:
+                return "starting"
             return "stopped"
         word = self._cached_phase()
         if word:
@@ -715,6 +721,7 @@ class ServerService:
         # read the previous run's failure.  The error state goes first, before
         # the tokenizer stage and the run config write.
         self._last_error = ""
+        self._starting = None
         self._health = Health("stopped", "no server is running")
         if model is None:
             model = self.select_model()
@@ -796,14 +803,21 @@ class ServerService:
             self._last_error = message
             self._health = Health("failed", message)
             return ActionResult(False, message)
+        self._starting = self._clock()
+        self.task_stage = "tokenizer"
+        self._health = Health("starting", "preparing the start")
         tokenizer = self._run_tokenizer_stage(model, on_line)
         if isinstance(tokenizer, ActionResult):
+            self._starting = None
             return tokenizer
         self.task_stage = "server"
         run_file = self._write_run_config(model, model_id, tokenizer)
         stem = run_file.stem
         log = self.lab.logs_dir / f"{stem}.log"
         self._rotate_run_log(log, stem)
+        # The engine log keeps the run before this one, so the feed and the load
+        # view never read a percentage from a run that already ended.
+        self._rotate_engine_log(stem)
         self._note_task(
             f"server: serve/server.py --engine strata --port {port} --config {run_file.name}"
         )
@@ -825,9 +839,11 @@ class ServerService:
             message = f"the server did not start: {exc}"
             self._last_error = message
             self._exit_code = None
+            self._starting = None
             self._health = Health("failed", message, checked_at=self._clock())
             return ActionResult(False, message)
         self._process = process
+        self._starting = None
         self._model = model
         self._run_file = run_file
         self._started_at = self._clock()
@@ -862,6 +878,8 @@ class ServerService:
     ) -> Path | None | ActionResult:
         """Build the model's tokenizer pack when it is missing or stale."""
         if self.pack_ready(model) and not self.pack_stale(model):
+            self._note_task("tokenizer: pack ready")
+            self._note_task(self._template_note(model))
             return self.tokenizer_dir(model)
         gguf = Path(str(model.get("gguf") or ""))
         if not gguf.is_file():
@@ -905,12 +923,45 @@ class ServerService:
             self._note_task(message)
             return ActionResult(False, message)
         self._note_task("tokenizer: pack ready")
+        self._note_task(self._template_note(model))
         return tokenizer
 
     def _note_task(self, line: str) -> None:
         self.task_lines.append(line)
         if len(self.task_lines) > FEED_LINES:
             self.task_lines = self.task_lines[-FEED_LINES:]
+
+    def _template_note(self, model: dict[str, Any]) -> str:
+        """The chat template the server will read, said from the pack itself."""
+        folder = self.tokenizer_dir(model)
+        if (folder / "chat_template.jinja").is_file():
+            return "tokenizer: chat template ready"
+        return "tokenizer: no chat template in the pack"
+
+    # --- the start's own steps -----------------------------------------
+    def preparing(self) -> bool:
+        """True from the first gate until the server process exists."""
+        return self._starting is not None
+
+    def load_steps(self) -> list[tuple[str, bool]]:
+        """The four jobs a start does and whether each one is done.
+
+        Every answer comes from this run's own notes or its own process; a
+        step is never marked done by a guess.
+        """
+        notes = "\n".join(self.task_lines).lower()
+        tokenizer = "tokenizer: pack ready" in notes or "tokenizer: skipped" in notes
+        template = (
+            "chat template ready" in notes or "no chat template" in notes
+        )
+        server = self._process is not None
+        engine = server and self.phase() in ("ready", "prefill", "answering", "done")
+        return [
+            ("tokenizer", tokenizer),
+            ("chat template", template),
+            ("server", server),
+            ("engine", engine),
+        ]
 
     def _note_lane_advice(self, model: dict[str, Any]) -> None:
         """H05: the lane's cache advice reaches the run feed as note or warn."""
@@ -930,6 +981,18 @@ class ServerService:
             log.parent.mkdir(parents=True, exist_ok=True)
             runconfig.rotate_run_log(log)
             log.write_text("", encoding="utf-8")
+        except OSError:
+            pass
+
+    def _rotate_engine_log(self, stem: str) -> None:
+        """Keep the last run's engine log as <stem>.engine.previous.log.
+
+        The engine appends to its log across runs, so without this the feed and
+        the load view read the previous run's percentage before this one has
+        written a line.
+        """
+        try:
+            runconfig.rotate_run_log(self.lab.logs_dir / f"{stem}.engine.log")
         except OSError:
             pass
 
@@ -957,6 +1020,7 @@ class ServerService:
             except Exception:  # noqa: BLE001 - the child is gone or cannot be reaped
                 return ActionResult(False, f"the server (pid {pid}) did not stop: {exc}")
         self._process = None
+        self._starting = None
         self._unloading = True
         self._unload_at = self._clock()
         self._health = Health("unloading", "waiting for the port to clear")
@@ -969,6 +1033,7 @@ class ServerService:
         self._last_error = ""
         self._exit_code = None
         self._holder_seen = None
+        self._starting = None
         self._unloading = False
         self._unload_at = None
         self._health = Health("stopped", "no server is running")
@@ -1094,6 +1159,8 @@ class ServerService:
                 state = "failed"
             elif self._unloading:
                 state = "unloading"
+            elif self._starting is not None:
+                state = "starting"
             else:
                 state = "stopped"
         else:
@@ -1184,6 +1251,21 @@ class ServerService:
         hours, rest = divmod(seconds, 3600)
         minutes, secs = divmod(rest, 60)
         return f"{hours}:{minutes:02d}:{secs:02d}"
+
+    def busy_elapsed_text(self) -> str:
+        """How long the current start or stop has run, from its own clock."""
+        start = self._starting
+        if start is None and self._unloading:
+            start = self._unload_at
+        if start is None:
+            start = self._started_at
+        if start is None:
+            return ""
+        seconds = max(0, int(self._clock() - start))
+        if seconds < 60:
+            return f"{seconds} s"
+        minutes, secs = divmod(seconds, 60)
+        return f"{minutes}:{secs:02d}"
 
     def last_run_text(self) -> str:
         run = self._run_file or catalog.newest_run(self.lab)

@@ -1,6 +1,8 @@
-"""Settings editors: the lab paths form and a one-line source prompt."""
+"""Settings editors: the lab paths form, a search prompt and a source prompt."""
 
 from __future__ import annotations
+
+from typing import Callable
 
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -22,6 +24,20 @@ FIELDS = (
     ("backup_dir", "BACKUP FOLDER"),
 )
 
+#: The one-line purpose shown beside each field label.
+ROLES = {
+    "lab_home": "settings, logs, runs and backups",
+    "models_file": "the model list the lab reads",
+    "build_file": "the saved build choices",
+    "engine_file": "the engine the server starts",
+    "logs_dir": "one log for each run",
+    "run_dir": "one run config for each model",
+    "backup_dir": "engine, reset and defaults copies",
+}
+
+#: A validator returns ``(key, sentence)``; an empty key means accepted.
+Validator = Callable[[dict[str, str]], "tuple[str, str]"]
+
 _INPUT_CSS = """
     .settings-form {
         width: 84;
@@ -41,8 +57,12 @@ _INPUT_CSS = """
         margin-top: $space-1;
     }
     .settings-hint {
-        color: $dim;
+        color: $on-surface-variant;
         margin-top: $space-2;
+    }
+    .settings-error {
+        color: $error;
+        height: auto;
     }
     Input {
         background: $surface-container;
@@ -52,7 +72,11 @@ _INPUT_CSS = """
 
 
 class PathsEditor(ModalScreen[dict[str, str] | None]):
-    """Seven inputs, one Save. Escape cancels and changes nothing."""
+    """Seven inputs, one Save.  Escape cancels and changes nothing.
+
+    The form validates before it closes.  A refused value keeps every field on
+    screen, says why in one sentence and puts the cursor on the field to fix.
+    """
 
     DEFAULT_CSS = f"PathsEditor {{ align: center middle; background: $surface 80%; }}{_INPUT_CSS}"
     BINDINGS = [
@@ -60,20 +84,36 @@ class PathsEditor(ModalScreen[dict[str, str] | None]):
         Binding("escape", "cancel", "Cancel"),
     ]
 
-    def __init__(self, values: SettingsValues, **kwargs) -> None:
+    def __init__(
+        self,
+        values: SettingsValues,
+        validate: Validator | None = None,
+        focus_key: str = "lab_home",
+        **kwargs,
+    ) -> None:
         super().__init__(**kwargs)
         self.values = values
+        self.validate = validate
+        self.focus_key = focus_key if focus_key in dict(FIELDS) else "lab_home"
+        self.message = ""
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="settings-form"):
             yield Static("Lab paths", classes="settings-title")
             for key, label in FIELDS:
-                yield Static(label, classes="settings-label")
+                yield Static(
+                    f"{label}  {ROLES.get(key, '')}", classes="settings-label"
+                )
                 yield Input(value=self.values.as_dict()[key], id=f"field-{key}")
-            yield Static("Ctrl+S saves   Esc cancels", classes="settings-hint")
+            yield Static("", id="paths-error", classes="settings-error")
+            yield Static(
+                "Ctrl+S saves - Esc cancels - a full path is required",
+                classes="settings-hint",
+            )
 
     def on_mount(self) -> None:
-        self.query_one("#field-lab_home", Input).focus()
+        self._show_error("")
+        self.query_one(f"#field-{self.focus_key}", Input).focus()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         self.action_save()
@@ -81,8 +121,67 @@ class PathsEditor(ModalScreen[dict[str, str] | None]):
     def _values(self) -> dict[str, str]:
         return {key: self.query_one(f"#field-{key}", Input).value for key, _label in FIELDS}
 
+    def _show_error(self, message: str) -> None:
+        self.message = message
+        try:
+            widget = self.query_one("#paths-error", Static)
+        except Exception:  # noqa: BLE001 - before mount
+            return
+        widget.update(message)
+        widget.display = bool(message)
+
     def action_save(self) -> None:
-        self.dismiss(self._values())
+        values = self._values()
+        if callable(self.validate):
+            key, message = self.validate(values)
+            if key or message:
+                self._show_error(message or f"{key} is not valid")
+                if key:
+                    try:
+                        self.query_one(f"#field-{key}", Input).focus()
+                    except Exception:  # noqa: BLE001 - a key with no field
+                        pass
+                return
+        self.dismiss(values)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class SearchPrompt(ModalScreen[str | None]):
+    """One line that filters the settings below it."""
+
+    DEFAULT_CSS = f"SearchPrompt {{ align: center middle; background: $surface 80%; }}{_INPUT_CSS}"
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, current: str = "", **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.current = current
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="settings-form"):
+            yield Static("Find a setting", classes="settings-title")
+            yield Static(
+                "Matches a label, its value or its note, in every group.",
+                classes="settings-label",
+            )
+            yield Input(
+                value=self.current,
+                placeholder="type words, for example theme or backup",
+                id="search-input",
+            )
+            yield Static(
+                "Enter filters   Esc cancels   an empty line shows every setting",
+                classes="settings-hint",
+            )
+
+    def on_mount(self) -> None:
+        field = self.query_one("#search-input", Input)
+        field.focus()
+        field.cursor_position = len(field.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value)
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -121,4 +220,4 @@ class SourcePrompt(ModalScreen[str]):
         self.dismiss(None)
 
 
-__all__ = ["FIELDS", "PathsEditor", "SourcePrompt"]
+__all__ = ["FIELDS", "PathsEditor", "ROLES", "SearchPrompt", "SourcePrompt", "Validator"]

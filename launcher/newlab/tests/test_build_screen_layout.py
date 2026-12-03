@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -77,24 +78,15 @@ def _mount(lab, width: int, height: int):
             log = screen.query_one("#build-log-screen")
             assert log.region.height >= 3, (width, height, log.region)
 
-            # The log is the largest visible pane; settings and commands sit
-            # below it in one scrollable summary.
-            detail = screen.query_one("#build-screen-detail")
-            assert log.region.y < detail.region.y
-            assert screen.log_panel.region.height > detail.region.height
-            assert detail.styles.overflow_y == "auto"
+            # One state row above it, then nothing but the log: no settings
+            # form and no command dump on this screen any more.
+            state = screen.query_one("#build-progress-state", Static)
+            assert state.region.y < log.region.y
+            assert str(state.render()).strip()
+            assert screen.query_one("#build-progress-bar", Static) is not None
 
-            # Settings are a read-only report with the real lane and jobs.
+            # A build screen has no editable field.
             assert not list(screen.query(Input))
-            assert "86" in str(screen.query_one("#build-lanes", Static).render())
-            assert "6" in str(screen.query_one("#build-jobs", Static).render())
-
-            # Commands stay real text inside the scrollable summary.
-            configure = str(screen.query_one("#engine-configure", Static).render())
-            assert configure.splitlines()[0] == "cmake"
-            assert "--target" in str(
-                screen.query_one("#engine-build-cmd", Static).render()
-            )
 
             # The header fits the width; nothing leaves the terminal unless it
             # lives inside a scroll container.
@@ -267,8 +259,11 @@ def test_a_failed_build_puts_its_reason_on_the_screen(fake_world) -> None:
     asyncio.run(check())
 
 
-def test_tab_puts_the_keyboard_on_the_settings_below_the_log(fake_world) -> None:
-    """At 80x24 the settings were unreachable: every key scrolled the log."""
+def test_the_state_row_names_the_stage_and_the_clock(fake_world) -> None:
+    """The old screen had a stage row, an elapsed row and a command dump.
+
+    It is one state row now: what the build is doing and for how long.
+    """
 
     async def check() -> None:
         page = EnginePage(server=None, id="page-engine", classes="page")
@@ -284,13 +279,97 @@ def test_tab_puts_the_keyboard_on_the_settings_below_the_log(fake_world) -> None
             page.open_build()
             await pilot.pause()
             screen = app.screen
-            detail = screen.query_one("#build-screen-detail")
-            assert detail.max_scroll_y > 0, "the settings must overflow at 80x24"
+            screen.progress.begin(now=time.monotonic() - 12)
+            screen.progress.feed("[stage] build pictures")
+            screen.progress.tick()
+            await pilot.pause()
+            state = str(screen.query_one("#build-progress-state", Static).render())
+            assert "building build pictures" in state, state
+            assert "00:12" in state, state
+
+    asyncio.run(check())
+
+
+def test_c_stops_a_running_build_and_the_page_says_cancelled(fake_world) -> None:
+    """Owner report 2026-12-03: a build had no stop key at all."""
+
+    gate = threading.Event()
+    runner = _GateRunner(gate)
+
+    async def check() -> None:
+        page = EnginePage(server=None, id="page-engine", classes="page")
+        app = PageApp(page, fake_world)
+        app.current_page = "engine"
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            page.host = fake_host()
+            page.settings = build_config.BuildSettings(
+                lanes=(86,), toolkit="13.3", floor="auto", dir="build-hyper", jobs="6"
+            )
+            page.runner = runner
+            page.reload()
+            page.open_build()
+            await pilot.pause()
+            screen = app.screen
+            screen.action_build()
+            for _ in range(200):
+                if runner.configure_calls:
+                    break
+                await pilot.pause(0.01)
+            assert runner.configure_calls == 1
+            screen.action_cancel()
+            assert runner.cancelled is True
+            gate.set()
+            for _ in range(200):
+                if page._build_state == "cancelled":
+                    break
+                await pilot.pause(0.01)
+            assert page._build_state == "cancelled"
+            assert page.build_running is False
+            assert screen.progress.cancelled is True
+            assert "cancelled" in str(
+                screen.query_one("#build-progress-state", Static).render()
+            )
+            assert runner.calls, "the build must have been started"
+
+    asyncio.run(check())
+
+
+@pytest.mark.slow
+def test_a_tab_key_leaves_the_build_screen_and_keeps_the_build(fake_world) -> None:
+    """Navigation is never blocked by the build screen (owner order 2026-12-03)."""
+    from hyperlab.app import HyperLab
+
+    gate = threading.Event()
+    runner = _GateRunner(gate)
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=fake_world, splash=False, onboarding=False)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            app.action_show_page("engine")
+            await pilot.pause()
+            page = app.query_one(EnginePage)
+            page.host = fake_host()
+            page.settings = build_config.BuildSettings(
+                lanes=(86,), toolkit="13.3", floor="auto", dir="build-hyper", jobs="6"
+            )
+            page.runner = runner
+            page.reload()
+            page.open_build()
+            await pilot.pause()
+            assert app.active_screen_key() == "build"
+            page.open_build().action_build()
+            for _ in range(200):
+                if runner.configure_calls:
+                    break
+                await pilot.pause(0.01)
+            assert runner.configure_calls == 1
             await pilot.press("tab")
             await pilot.pause()
-            assert screen._detail_has_focus() is True
-            screen.action_log_page_down()
-            await pilot.pause()
-            assert detail.scroll_offset.y > 0
+            assert app.active_screen_key() != "build"
+            assert type(app.screen).__name__ == "Screen"
+            assert page.build_running is True, "closing the screen must not stop the build"
+            gate.set()
 
     asyncio.run(check())

@@ -41,6 +41,9 @@ KEEP_ON_RESET = (
 
 class EditorPage(LabPage):
     PAGE_NAME = "Editor"
+    #: The flag table scrolls itself and draws its own scrollbar, so the
+    #: shell's "N rows below" row would only repeat it and cover one flag.
+    hides_scroll_hint = True
     # The shell owns w/s as movement on every page.  The editor's own key table
     # still lists s as save, which would shadow that; Ctrl+S and Esc are the
     # save keys here, so s stays Down like the footer says.
@@ -75,7 +78,6 @@ class EditorPage(LabPage):
         try:
             panel = self.query_one(FlagListPanel)
             table = panel.query_one("#editor-flags")
-            status = self.query_one("#editor-status", Static)
             body = self.query_one("#editor-body", Vertical)
         except Exception:  # noqa: BLE001 - not composed yet
             return
@@ -87,8 +89,22 @@ class EditorPage(LabPage):
         table.styles.height = "1fr"
         table.styles.min_height = 0
         table.styles.max_height = "100%"
-        status.styles.height = 1
-        status.styles.max_height = 1
+
+    def _show_status(self, text: str) -> None:
+        """The bottom line appears only to carry a message.
+
+        Every row already names itself in the table, so a spare line here
+        only pushed a flag off the screen.  An error or a refused save keeps
+        it; an ordinary cursor move hides it and the table gets the row back.
+        """
+        try:
+            status = self.query_one("#editor-status", Static)
+        except Exception:  # noqa: BLE001 - not composed yet
+            return
+        status.update(text)
+        status.display = bool(text)
+        status.styles.height = 1 if text else 0
+        status.styles.max_height = 1 if text else 0
 
     def on_resize(self, event) -> None:  # noqa: ANN001 - Textual event
         self._fit()
@@ -134,11 +150,10 @@ class EditorPage(LabPage):
         row = self.model_row
         self._status_error = ""
         state = self.query_one("#editor-state", Static)
-        status = self.query_one("#editor-status", Static)
         panel = self.query_one(FlagListPanel)
         if row is None:
             state.update("no model")
-            status.update("Open a row from the Models page.")
+            self._show_status("Open a row from the Models page.")
             panel.show(None)
             return
         if self._dirty():
@@ -156,15 +171,8 @@ class EditorPage(LabPage):
             self._update_hint()
 
     def _update_status(self) -> None:
-        """The one bottom line: a pending message, else the selected sentence."""
-        try:
-            text = self._status_error or self._panel().status_text()
-        except Exception:  # noqa: BLE001 - not composed yet
-            text = ""
-        try:
-            self.query_one("#editor-status", Static).update(text)
-        except Exception:  # noqa: BLE001 - the first frame may be missing
-            pass
+        """The bottom line holds a pending error; the table carries the rest."""
+        self._show_status(self._status_error)
 
     def on_data_table_row_selected(self, event) -> None:  # noqa: ANN001
         """Enter edits the selected field or flag; a header does nothing."""
@@ -210,11 +218,10 @@ class EditorPage(LabPage):
         return self._panel().cursor_end()
 
     def selection_hint(self) -> str:
-        """The field or flag under the cursor, only when its value is cut.
+        """The field or flag under the cursor, only when its line is cut.
 
-        A value the VALUE cell already shows whole is not repeated in the
-        shell's status row; the row then keeps the scroll position, which the
-        page cannot show anywhere else.
+        A value or a refusal the row already shows whole is not repeated in
+        the shell's status row.
         """
         if self.model_row is None:
             return ""
@@ -224,10 +231,15 @@ class EditorPage(LabPage):
             cut = panel.current_value_cut()
         except Exception:  # noqa: BLE001 - not composed yet
             return ""
-        if item is None or not cut:
+        if item is None:
             return ""
-        value = str(item.detail or item.value or "").strip()
-        return f"{item.label}: {value}" if value else str(item.label)
+        parts: list[str] = []
+        if cut:
+            value = str(item.detail or item.value or "").strip()
+            parts.append(f"{item.label}: {value}" if value else str(item.label))
+        if not item.ok and item.reason:
+            parts.append(f"{item.label}: {item.reason}")
+        return " - ".join(parts)
 
     def action_cursor_up_local(self) -> None:
         self.move_cursor(-1)
@@ -278,10 +290,7 @@ class EditorPage(LabPage):
         text = "not saved: " + message
         self._status_error = text
         self.notify(message)
-        try:
-            self.query_one("#editor-status", Static).update(text)
-        except Exception:  # noqa: BLE001 - the first frame may not be there
-            pass
+        self._show_status(text)
 
     @staticmethod
     def _range_note(key: str) -> str:
@@ -484,7 +493,11 @@ class EditorPage(LabPage):
             return
         from hyperlab.services import args as args_service
 
-        if flag_row.name in args_service.ARG_FIELD_PAIRS or flag_row.name == flag_service.NO_DRAFT:
+        if flag_row.name in args_service.ARG_FIELD_PAIRS or flag_row.name in (
+            "--draft",
+            "--mtp",
+            "--ngram",
+        ):
             self.notify(
                 f"{flag_row.name} always carries a value; Enter sets a new one"
             )
@@ -618,9 +631,7 @@ class EditorPage(LabPage):
         result = service.save_editor(self._lab(), self.model_row)
         if not result.ok:
             self.notify(result.errors[0])
-            self.query_one("#editor-status", Static).update(
-                "not saved: " + "; ".join(result.errors[:3])
-            )
+            self._show_status("not saved: " + "; ".join(result.errors[:3]))
             return False
         self.model_row = service.find_row(self._lab(), str(self.model_row.get("id") or ""))
         self._saved_fp = self._fingerprint(self.model_row)

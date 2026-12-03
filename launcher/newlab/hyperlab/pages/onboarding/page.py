@@ -114,7 +114,7 @@ class OnboardingScreen(Screen[None]):
     def keys_text(self) -> str:
         """The keys that really work here, named in one plain line."""
         return (
-            "Keys: 1-9 open a tab   e engine   s setup   b build now   "
+            "Keys: 1-9 open a tab   e engine   o setup   B build now   "
             "t Python   esc close"
         )
 
@@ -129,7 +129,7 @@ class OnboardingScreen(Screen[None]):
             # and do not promise a reason: point at the list and the folder key.
             return (
                 "Setup is done, but no model can run yet: press 2 to check the "
-                "list, or press s to add a folder."
+                "list, or press o to open Setup and add a folder."
             )
         return "A model is ready: press 2 to open Models, then run it from Launchers."
 
@@ -187,7 +187,7 @@ class OnboardingScreen(Screen[None]):
             key in _DIGITS
             or key in _NEXT
             or key in _PREVIOUS
-            or key in ("s", "e", "b", "t", "escape", "backspace")
+            or key in ("o", "e", "B", "t", "escape", "backspace")
         )
         if not handled:
             return
@@ -203,13 +203,13 @@ class OnboardingScreen(Screen[None]):
         if key in _PREVIOUS:
             self._later("action_previous_tab")
             return
-        if key == "s":
+        if key == "o":
             self._later("open_setup")
             return
         if key == "e":
             self._later("action_show_page", "engine")
             return
-        if key == "b":
+        if key == "B":
             self._later("action_show_page", "engine")
             self._later("_onboarding_build")
             return

@@ -11,6 +11,7 @@
 #include "runtime.hpp"
 #include "strata/hyper/kernels.hpp"
 #include "strata/core/batch_rows.hpp"
+#include "strata/core/tail_policy.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/platform/utf8_path.hpp"
@@ -1646,10 +1647,12 @@ void Engine::shrink_cache(size_t bytes) {
         if (k < l.size() && more(x, l[k])) {
             uint8_t*& to = layers_[(size_t) l[k].il].slot[(size_t) l[k].e];
             ck(cudaMemcpyAsync(to, from, L.slot_bytes, cudaMemcpyDeviceToDevice, cs(st_)), "the expert cache");
+            if (policy_) policy_->note_evicted((size_t) l[k].il * ne + (size_t) l[k].e);
             from = to;
             to = nullptr;
             ++k;
         } else {
+            if (policy_) policy_->note_evicted((size_t) x.il * ne + (size_t) x.e);
             from = nullptr;
         }
         --cached_;
@@ -1902,12 +1905,15 @@ struct ArchName {
 };
 
 // The arch strings the GGUF files declare.  Clover is a qwen35moe model trained to also guess a block of tokens
-// at once (Qwen35).
+// at once (Qwen35).  inkling2_loop is the same Inkling 2 architecture with the standard looped-core layout: its
+// block_count is the physical count (24) and the loop keys give the core, the passes and the gate rank.  The
+// inkling2 root file declares block_count as the cache-slot count instead; inkling2.cpp reads both layouts.
 constexpr ArchName kArchNames[] = {
     {"qwen35moe", Family::kQwen36, "qwen35moe"},
     {"clover_moe", Family::kQwen36, "clover_moe"},
     {"flint", Family::kFlint, "flint"},
     {"inkling2", Family::kInkling2, "Inkling 2"},
+    {"inkling2_loop", Family::kInkling2, "Inkling 2"},
 };
 
 constexpr const FamilyDesc& family_desc(Family f) { return kFamilies[(int) f]; }
@@ -2240,6 +2246,10 @@ double Engine::used_raw(int il, size_t i) const {
 // is routed three times a token already holds three times the traffic of a single-run layer; no second weight.
 double Engine::hot_share(int il, size_t i) const {
     (void) il;
+    if (policy_) {   // the policy's own decay; the same counts, the same clock, a per-expert half-life
+        const float t = policy_->total();
+        return t > 0.f ? std::clamp((double) policy_->frequency(i) / (double) t, 0.0, 1.0) : 0.0;
+    }
     if (hot_all_ <= 0.0 || recent_.empty() || i >= recent_.size()) return 0.0;
     return std::clamp((double) recent_[i] / hot_all_, 0.0, 1.0);
 }
@@ -2254,6 +2264,8 @@ double Engine::used_share(int il, size_t i) const {
 // used is the lifetime profile share, normalized per layer; partner is the sum of the hot values of the experts most
 // often routed beside it, already bounded to 1 (refresh_partners()).  With hot zero everywhere R is the profile order.
 double Engine::expert_rating(int il, size_t i) const {
+    (void) il;
+    if (policy_) return (double) policy_->value(i);   // hot + 0.40 used + 0.25 partner, tiered
     const double b = (partner_.empty() || i >= partner_.size()) ? 0.0 : partner_[i];
     return hot_share(il, i) + kRatingUsed * used_share(il, i) + kRatingPartner * b;
 }
@@ -2276,6 +2288,7 @@ void Engine::refresh_scores() {
         hot_all_ += hot;
         used_all_ += used;
     }
+    if (policy_) policy_->refresh();   // the policy's own totals, after the same clock move
 }
 
 // The partner bonus B(l,e) = sum over partners p of hot(l,p) * (count(e,p) / the largest count), bounded to 1.  The
@@ -2311,6 +2324,10 @@ void Engine::refresh_partners() {
                 b += w * hot_share((int) il, (size_t) il * n_expert_ + (size_t) p[k]);
             }
             partner_[i] = std::min(1.0, b);
+            if (policy_) {   // the policy's two history terms, refreshed at the same deep cadence
+                policy_->set_prediction(i, (float) partner_[i]);
+                policy_->set_lifetime(i, (float) used_share((int) il, i));
+            }
         }
     }
 }
@@ -2469,6 +2486,7 @@ void Engine::fill_expert_cache() {
     if (!claim_later && free_b <= reserve) return;
     refresh_scores();
     refresh_partners();
+    init_policy();
 
     struct Cand {
         int il, e;
@@ -2618,6 +2636,74 @@ void Engine::ensure_stage() {
     for (int b = 0; b < 2; ++b) h_stage_[b] = (uint8_t*) hmalloc(chunk_bytes_, "pinned memory");
 }
 
+// --expert-policy adaptive: build the policy's table once, from the profile's hot counts and the terms
+// refresh_scores()/refresh_partners() just computed.  It keeps its own clock and per-expert decay; recent_ stays as
+// it is for the profile file and the heat map, so a run with the fixed margin is bit-for-bit what it was.
+void Engine::init_policy() {
+    if (opt_.expert_policy == 0 || policy_) return;
+    const size_t ne_all = layers_.size() * (size_t) n_expert_;
+    if (ne_all == 0) return;
+    policy_ = std::make_unique<strata::core::ExpertPolicy>();
+    policy_->resize(ne_all, (size_t) n_expert_);
+    policy_->set_half_life((float) swap_half_);
+    policy_->set_stage_budget((float) opt_.expert_stage_mib * 1024.f * 1024.f);
+    for (size_t i = 0; i < ne_all; ++i)
+        if (i < recent_.size() && recent_[i] > 0.f) policy_->seed(i, recent_[i]);
+    policy_->refresh();
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        if (!layers_[il].moe) continue;
+        for (int e = 0; e < n_expert_; ++e) {
+            const size_t i = il * (size_t) n_expert_ + (size_t) e;
+            policy_->set_lifetime(i, (float) used_share((int) il, i));
+            if (i < partner_.size()) policy_->set_prediction(i, (float) partner_[i]);
+        }
+    }
+    // One host-to-device copy of one expert, timed once: the policy's copy term.  The source is the follower's own
+    // pinned buffer when it is up and large enough, on the follower's stream, so the sample is the copy the follower
+    // actually makes and not a pageable one; a zeroed host buffer and stream 0 stand in while the pin is not there.
+    // Any step that fails leaves the term at 0, the neutral default.
+    size_t bytes = 0;
+    for (const Layer& L : layers_) {
+        if (!L.moe) continue;
+        const size_t b = L.gu2() + L.d_bytes;   // what the follower copies (follow_loop())
+        bytes = b ? b : L.slot_bytes;
+        break;
+    }
+    if (bytes == 0) return;
+    const bool pinned = swap_pin_[0] != nullptr && slot_max_ >= bytes;
+    cudaStream_t stream = pinned ? cs(swap_st_) : nullptr;
+    void* scratch = nullptr;
+    std::vector<uint8_t> host;
+    const void* src = nullptr;
+    cudaEvent_t a = nullptr, b = nullptr;
+    try {
+        ck(cudaMalloc(&scratch, bytes), "policy copy sample");
+        ck(cudaEventCreate(&a), "policy copy sample");
+        ck(cudaEventCreate(&b), "policy copy sample");
+        if (pinned) {
+            src = swap_pin_[0];
+            ck(cudaEventSynchronize((cudaEvent_t) swap_pin_ev_[0]), "policy copy sample");   // its last upload has left it
+        } else {
+            host.assign(bytes, 0);
+            src = host.data();
+            ck(cudaDeviceSynchronize(), "policy copy sample");
+        }
+        ck(cudaEventRecord(a, stream), "policy copy sample");
+        ck(cudaMemcpyAsync(scratch, src, bytes, cudaMemcpyHostToDevice, stream), "policy copy sample");
+        ck(cudaEventRecord(b, stream), "policy copy sample");
+        ck(cudaEventSynchronize(b), "policy copy sample");
+        ck(cudaStreamSynchronize(stream), "policy copy sample");
+        float ms = 0.f;
+        ck(cudaEventElapsedTime(&ms, a, b), "policy copy sample");
+        if (ms > 0.f) copy_ms_per_byte_ = (double) ms / (double) bytes;
+    } catch (const std::exception&) {
+        copy_ms_per_byte_ = 0.0;
+    }
+    if (a) cudaEventDestroy(a);
+    if (b) cudaEventDestroy(b);
+    if (scratch) cudaFree(scratch);
+}
+
 // The thread and the stream that bring experts into the cache while an answer is written (follow()).
 void Engine::start_swaps() {
     if (swap_ || cached_ == 0 || opt_.expert_swaps == 0) return;
@@ -2637,6 +2723,7 @@ void Engine::start_swaps() {
     if (recent_.size() != ne_all) recent_.assign(ne_all, 0.f);   // keep the hot the profile seeded at load
     coming_.assign(ne_all, 0);
     age_.assign(ne_all, 0);
+    init_policy();
     fade_at_ = 0;
     follower_ = std::thread([this] { follow_loop(); });
 }
@@ -3080,6 +3167,7 @@ void Engine::follow(int written) {
             layers_[(size_t) s.il].slot[(size_t) s.e] = s.slot;
             if (!age_.empty()) age_[(size_t) s.il * ne + (size_t) s.e] = 0;
             coming_[(size_t) s.il * ne + (size_t) s.e] = 0;
+            if (policy_) policy_->note_admitted((size_t) s.il * ne + (size_t) s.e);
             if (s.from >= 0) {   // the card has it now: its pool_ slot is free for another
                 const size_t v = (size_t) s.from;
                 --pool_pin_[v];
@@ -3111,6 +3199,7 @@ void Engine::follow(int written) {
     if (written <= 0) {
         return;
     }
+    if (policy_ && !spec_hold_) policy_->advance(written);   // its own clock; every decay is measured against it
     const float keep = std::exp2(-(float) written / (float) swap_half_);
     for (float& r : recent_) r *= keep;
     hint_.decay(written);   // the partner table ages with the same stream, or a saturated pair would lead forever
@@ -3124,6 +3213,8 @@ void Engine::follow(int written) {
     const bool rerank = fade_at_ >= every;
     const bool deep = fade_at_ >= swap_half_;
     if (rerank) fade_at_ = 0;
+    // A staged expert that has gone unused past its window was a wrong prediction: drop the probation cheaply.
+    if (rerank && policy_) policy_->expire_staged();
     refresh_scores();          // the per-layer hot and used normalizers, after the decay
     if (deep) refresh_partners();   // the partner bonus, once a half-life, never per token
     live_at_ += (size_t) written;
@@ -3184,6 +3275,7 @@ void Engine::follow(int written) {
     const auto less = [](const Pick& a, const Pick& b) {
         return a.rating != b.rating ? a.rating < b.rating : (a.recent != b.recent ? a.recent < b.recent : a.prior < b.prior);
     };
+    if (policy_) best_il_.assign(layers_.size(), 0.f);   // the adaptive policy's per-layer top value, for its tier gradient
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
         if (L.trade < 0) continue;
@@ -3193,14 +3285,16 @@ void Engine::follow(int written) {
             const size_t i = (size_t) il * ne + (size_t) e;
             const float r = recent_[i];
             const int64_t p = prior_.empty() ? 0 : prior_[i];
+            const double rv = expert_rating(il, i);
+            if (policy_) best_il_[(size_t) il] = std::max(best_il_[(size_t) il], (float) rv);
             if (L.slot[(size_t) e]) {
                 if (!age_.empty() && age_[i] < kAgeCap)
                     age_[i] = (uint16_t) std::min<int>(kAgeCap, (int) age_[i] + written);
                 // a re-rank leaves a slot alone until it has been idle for one cadence, so a swap does not bounce
                 if (!rerank || age_.empty() || age_[i] >= every)
-                    put(out, {il, e, r, p, expert_rating(il, i)}, less);
+                    put(out, {il, e, r, p, rv}, less);
             } else if ((rerank ? r > 0.f : r >= kSwapMin) && !coming_[i]) {
-                put(in, {il, e, r, p, expert_rating(il, i)}, more);
+                put(in, {il, e, r, p, rv}, more);
             }
         }
     }
@@ -3213,6 +3307,7 @@ void Engine::follow(int written) {
     for (; n_free > 0 && taken < cap; --n_free) {
         int best = -1;
         double gain = 0.0;
+        bool best_probation = false;
         for (int c = 0; c < n_trade_; ++c) {
             const size_t k = (size_t) c * most + trade_at_[(size_t) c];
             const Pick& in = in_[k];
@@ -3221,18 +3316,38 @@ void Engine::follow(int written) {
             // A burst of one or two picks does not evict a workhorse: the absolute floor the
             // admission had before the rating rewrite.  read() calls follow(0), so this cannot move prefill.
             if (in.recent < kSwapMin) continue;
-            // R must beat the resident's R by 1.25x; a workhorse in the top slice of used for its layer needs 1.15x
-            // more, so one burst does not evict it.  A re-rank uses the same margin on the same rating.
-            double need = kRatingMargin;
             const size_t oi = (size_t) out.il * ne + (size_t) out.e;
-            // Strictly above the layer's 90th percentile: at a cold start every count is equal, so a tie protects
-            // nobody and the base margin stands.
-            if ((size_t) out.il < used_thresh_.size() && used_raw(out.il, oi) > used_thresh_[(size_t) out.il])
-                need *= kRatingGuard;
-            if (in.rating < need * out.rating) continue;
+            bool probation = false;
+            if (policy_) {
+                // The adaptive rule: value per byte, the resident's tier, the cost of the copy and the thrash
+                // damper.  A predicted expert that would not recur inside the half-life is not moved at all.
+                const size_t xi = (size_t) in.il * ne + (size_t) in.e;
+                const float xi_bytes = (float) layers_[(size_t) in.il].slot_bytes;
+                const float oi_bytes = (float) layers_[(size_t) out.il].slot_bytes;
+                if (!policy_->swap_wins(xi, xi_bytes, oi, oi_bytes, best_il_[(size_t) out.il])) {
+                    // STAGE: an expert the partner table predicts may take a COLD resident's slot below the
+                    // ordinary margin, on probation.  A use promotes it; an unused one goes at the stage grace
+                    // and expires on the re-rank cadence.  Off unless --expert-stage-mib sets a budget.
+                    if (!policy_->stage_candidate(xi, xi_bytes)) continue;
+                    if (policy_->is_protected(oi)) continue;
+                    // A probation slot targets a resident the gradient already puts below the warm line.
+                    if (policy_->warmth(oi, best_il_[(size_t) out.il]) > 0.f) continue;
+                    probation = true;
+                }
+            } else {
+                // R must beat the resident's R by 1.25x; a workhorse in the top slice of used for its layer needs
+                // 1.15x more, so one burst does not evict it.  A re-rank uses the same margin on the same rating.
+                double need = kRatingMargin;
+                // Strictly above the layer's 90th percentile: at a cold start every count is equal, so a tie
+                // protects nobody and the base margin stands.
+                if ((size_t) out.il < used_thresh_.size() && used_raw(out.il, oi) > used_thresh_[(size_t) out.il])
+                    need *= kRatingGuard;
+                if (in.rating < need * out.rating) continue;
+            }
             if (best < 0 || in.rating - out.rating > gain) {
                 best = c;
                 gain = in.rating - out.rating;
+                best_probation = probation;
             }
         }
         if (best < 0) break;
@@ -3240,6 +3355,9 @@ void Engine::follow(int written) {
 
         const size_t k = (size_t) best * most + trade_at_[(size_t) best]++;
         const Pick in = in_[k], out = out_[k];
+        if (best_probation)   // it went in on a prediction: probation, not evidence
+            policy_->note_staged((size_t) in.il * ne + (size_t) in.e,
+                                 (float) layers_[(size_t) in.il].slot_bytes);
         Swap* s = nullptr;
         for (int j = 0; j < n_swap_ && !s; ++j)
             if (swap_[(size_t) j].at.load() == Swap::kFree) s = &swap_[(size_t) j];
@@ -3257,6 +3375,7 @@ void Engine::follow(int written) {
         // the cache gave up was read from the files by the call that met it: the first answer after the load missed
         // 194 experts with every other one in RAM.
         const size_t xi = (size_t) in.il * ne + (size_t) in.e, xo = (size_t) out.il * ne + (size_t) out.e;
+        if (policy_) policy_->note_evicted(xo);
         s->mapped = !pool_ || kept_[xi];
         s->takes = -1;
         s->gets = -1;
@@ -3281,19 +3400,47 @@ void Engine::follow(int written) {
 // Phase 2: a completed read's routed experts, folded as if its n tokens had been written.  recent_ decays over the
 // read first, then the counts go on top; then follow(0) takes the arrivals the read's own uploads left.  Never called
 // while the read runs, so no slot moves inside its layer loop (the 3% the old note measured).
+// The grouped read feeds the policy here, once; the non-grouped branch feeds it through moe()/moe_card(), so no read is counted twice.
 void Engine::fold_read(int64_t n) {
     read_active_ = false;
     if (!read_use_.empty()) {
+        if (policy_) policy_->advance(n);
         const float keep = std::exp2(-(float) n / (float) swap_half_);
         const size_t m = std::min(read_use_.size(), recent_.size());
         for (size_t i = 0; i < m; ++i) {
-            recent_[i] = recent_[i] * keep + (float) read_use_[i];
+            const uint32_t c = read_use_[i];
+            recent_[i] = recent_[i] * keep + (float) c;
             read_use_[i] = 0;
+            if (policy_ && c) policy_->observe(i, (int) c);
         }
         if (read_use_.size() > m) std::fill(read_use_.begin(), read_use_.end(), 0u);
     }
-    if (n >= 1024) workload_changed_ = true;   // a prompt of a batch or more: the workload is new
+    if (n >= 1024) {                 // a prompt of a batch or more: the workload is new
+        workload_changed_ = true;
+        if (policy_) policy_->note_workload_shift();
+    }
     if (n_swap_ > 0) follow(0);
+}
+
+// STRATA_CARD_ROUTING: the routed experts moe_card() copied back, folded at the call boundary once.  The stream sync
+// at the top of run()/step() has already ordered every copy, so nothing waits here.  One observe per (layer, place,
+// row).  The call that produced the copy already moved the clock through follow(n); moving it again here would count
+// the same tokens twice.
+void Engine::fold_card_ids() {
+    if (!policy_ || card_pending_ <= 0 || !h_card_ids_) return;
+    const int rows = card_pending_;
+    card_pending_ = 0;
+    const size_t cap = (size_t) kStageRows * (size_t) n_used_;
+    const size_t nl = std::min(layers_.size(), (size_t) n_layer_);
+    for (size_t il = 0; il < nl; ++il) {
+        if (!layers_[il].moe) continue;
+        for (int row = 0; row < rows; ++row)
+            for (int k = 0; k < n_used_; ++k) {
+                const int32_t e = h_card_ids_[il * cap + (size_t) row * (size_t) n_used_ + (size_t) k];
+                if (e < 0 || e >= n_expert_) continue;
+                policy_->observe(il * (size_t) n_expert_ + (size_t) e);
+            }
+    }
 }
 
 void Engine::load(const Options& o) {
@@ -3325,6 +3472,11 @@ void Engine::load(const Options& o) {
         ahead_dev_ = nullptr;   // the old buffer stays in dev_allocs_ and is freed at destruction
     }
     opt_ = o;
+    if (const char* v = std::getenv("STRATA_CARD_ROUTING")) card_route_learn_ = std::atoi(v) == 1;
+    card_seen_ = 0;        // a second load's card counters start over
+    card_pending_ = 0;
+    if (card_route_learn_)
+        std::fprintf(stderr, "hyper: card routing is reported to the expert policy every 128 tokens\n");
     // Each family ships the swap its card work needs (kFamilies); --phase-swap overrides it, and 0,0 turns it off.
     if (opt_.phase_prefill_mib < 0) opt_.phase_prefill_mib = family_swap_prefill_mib_;
     if (opt_.phase_decode_mib < 0) opt_.phase_decode_mib = family_swap_decode_mib_;
@@ -3528,6 +3680,15 @@ void Engine::load(const Options& o) {
         const int nl = std::min<int>((int) layers_.size(), ExpertHint::kMaxLayers);
         for (int l = 0; l < nl; ++l) counts[l] = layers_[(size_t) l].moe ? (uint16_t) n_expert_ : 0;
         hint_.init(nl, counts);
+        // A model above the table's cap leaves it empty: no partner share, so the policy's prediction term is zero
+        // and --expert-stage-mib has no candidate.  Say so once, rather than let a stage arm look inert.
+        int hint_total = 0;
+        for (int l = 0; l < nl; ++l) hint_total += (int) counts[l];
+        if (hint_.layers() == 0 && hint_total > 0)
+            std::fprintf(stderr,
+                         "hyper: partner table: %d experts in %d layers is above the %d it holds; co-activation "
+                         "prediction and expert staging are off for this model\n",
+                         hint_total, nl, ExpertHint::kMaxExpertsTotal);
     }
     // The profile: format 2 carries the task rating (hot) and the lifetime rating (used); version 1 carries the counts
     // only and loads as used with hot 0.  A format 2 file whose identity is another model is refused, cold start.
@@ -3935,6 +4096,9 @@ void Engine::alloc() {
         d_ids_ = (int32_t*) dmalloc(rr * sizeof(int32_t), "scratch");
         d_wts_ = (float*) dmalloc(rr * sizeof(float), "scratch");
         h_ids_ = (int32_t*) hmalloc(rr * sizeof(int32_t), "pinned memory");
+        // STRATA_CARD_ROUTING: every layer's routed experts, one copy back per card-routed call.  n_layer_ is every
+        // MoE layer card_moe()/moe_card() ever reports (il < hi_ <= n_layer_); the draft block's layer is never one.
+        h_card_ids_ = (int32_t*) hmalloc((size_t) n_layer_ * kStageRows * n_used_ * sizeof(int32_t), "pinned memory");
         d_slots_ = (void**) dmalloc((size_t) n_layer_ * n_expert_ * sizeof(void*), "scratch");
         tab_ = (int32_t*) dmalloc(tab, "scratch");
         h_tab_ = (int32_t*) hmalloc(tab, "pinned memory");
@@ -4035,7 +4199,8 @@ void Engine::save_profile() const {
         if (all_used.size() < e->use_.size()) all_used.resize(e->use_.size(), 0);
         for (size_t i = 0; i < e->use_.size(); ++i) all_used[i] += e->use_[i];
         if (all_hot.size() < e->recent_.size()) all_hot.resize(e->recent_.size(), 0.f);
-        for (size_t i = 0; i < e->recent_.size(); ++i) all_hot[i] += e->recent_[i];
+        for (size_t i = 0; i < e->recent_.size(); ++i)
+            all_hot[i] += e->policy_ ? e->policy_->frequency(i) : e->recent_[i];
     }
     // Nothing changed since the load (the counts are the profile's own): no write.
     uint64_t sum = 1469598103934665603ull;
@@ -4137,7 +4302,8 @@ void Engine::write_live_heat() const {
     for (size_t i = 0; i < n; ++i) {
         const int il = (int) (i / (size_t) n_expert_), e = (int) (i % (size_t) n_expert_);
         const int64_t used = (prior_.size() > i ? prior_[i] : 0) + (use_.size() > i ? use_[i] : 0);
-        const long hot = std::lround(std::max(0.0, (double) recent_[i]) * kHotScale);
+        const long hot = std::lround(std::max(0.0, policy_ ? (double) policy_->frequency(i) : (double) recent_[i]) *
+                                     kHotScale);
         const int vram = layers_[(size_t) il].slot.size() == (size_t) n_expert_ &&
                                  layers_[(size_t) il].slot[(size_t) e] ? 1 : 0;
         const int age = age_.size() > i ? (int) age_[i] : 0;
@@ -4412,6 +4578,77 @@ void Engine::relock() {
 // (keep the set longer), a warm cache or a new prompt halves it (follow the workload faster).  Clamped to 128..2048
 // written tokens.  It prints only when it changes, never per token.
 void Engine::adapt_half() {
+    if (policy_) {
+        // The cost model: one request's CPU expert time per expert, beside the copy's own ms per expert.  stats_ is
+        // cumulative over the run, so the request's own delta is what is measured; note_cost smooths it.  The first
+        // moe layer's real slot size, times the timed copy rate, is what a copy of one expert costs.  A smaller
+        // total than the last one seen is a reset, not a request: it is taken as no sample and both seen values
+        // resync to it.
+        const double dms = stats_.cpu_ms - cost_cpu_ms_seen_;
+        const int64_t dn = stats_.cpu_experts - cost_cpu_n_seen_;
+        cost_cpu_ms_seen_ = stats_.cpu_ms;
+        cost_cpu_n_seen_ = stats_.cpu_experts;
+        if (copy_ms_per_byte_ > 0.0 && dn > 0 && dms >= 0.0) {
+            size_t bytes = 0;
+            for (const Layer& L : layers_) {
+                if (!L.moe) continue;
+                const size_t b = L.gu2() + L.d_bytes;
+                bytes = b ? b : L.slot_bytes;
+                break;
+            }
+            if (bytes)
+                policy_->note_cost((float) (dms / (double) dn), (float) ((double) bytes * copy_ms_per_byte_));
+        }
+        // The continuous rule: the policy takes one bounded step toward the session's own reuse rhythm.  The hit
+        // rate is still averaged here, for the heat map and the one line below; it no longer sets the half-life.
+        policy_->end_request();
+        policy_->adapt_half_life();
+        const Stats& now = stats();
+        const int64_t hits = now.gpu_experts - hit_seen_gpu_;
+        const int64_t misses = now.cpu_experts - hit_seen_cpu_;
+        hit_seen_gpu_ = now.gpu_experts;
+        hit_seen_cpu_ = now.cpu_experts;
+        if (hits + misses > 0) {
+            const float hit = (float) hits / (float) (hits + misses);
+            hit_avg_ = hit_avg_ < 0.f ? hit : hit_avg_ * 0.75f + hit * 0.25f;
+        }
+        answer_written_ = 0;
+        workload_changed_ = false;
+        const int want = (int) std::lround(policy_->half_life());
+        if (want != swap_half_) {
+            swap_half_ = want;
+            std::fprintf(stderr, "hyper: expert half-life %d tokens (adaptive, card %d, hit %d%%)\n", swap_half_, lo_,
+                         (int) std::lround(hit_avg_ * 100.f));
+        }
+        // STRATA_POLICY_STATS: one line a request, from counters that already exist.  No timer is added to the decode
+        // path; the policy's own cost is what the classic-against-adaptive A/B measures.
+        static const bool policy_stats = [] {
+            const char* v = std::getenv("STRATA_POLICY_STATS");
+            return v && v[0] == '1';
+        }();
+        if (policy_stats) {
+            size_t expert_bytes = 0;
+            for (const Layer& L : layers_) {
+                if (!L.moe) continue;
+                const size_t b = L.gu2() + L.d_bytes;
+                expert_bytes = b ? b : L.slot_bytes;
+                break;
+            }
+            const int64_t tok = std::max<int64_t>(stats_.tokens, 1);
+            const double swapped = (double) stats_.swapped_experts;
+            std::fprintf(stderr,
+                         "hyper: policy card %d: hit %.1f%%, half-life %d, damper %.2f, cost cpu %.2f / copy %.2f ms, "
+                         "stage %zu B (hit %.0f%%, conf %.2f), swaps %lld (%.3f/token), moved %.0f B/token, cache "
+                         "%zu MiB, thrash %.1f, cpu experts %lld\n",
+                         lo_, hit_avg_ >= 0.f ? 100.0 * (double) hit_avg_ : 0.0, swap_half_,
+                         (double) policy_->damper(), (double) policy_->cpu_ms(), (double) policy_->copy_ms(),
+                         (size_t) policy_->staged_bytes(), 100.0 * (double) policy_->stage_precision(),
+                         (double) policy_->stage_conf(), (long long) stats_.swapped_experts, swapped / (double) tok,
+                         swapped * (double) expert_bytes / (double) tok, arena_.mapped >> 20,
+                         (double) policy_->thrash(), (long long) now.cpu_experts);
+        }
+        return;
+    }
     const Stats& now = stats();
     const int64_t hits = now.gpu_experts - hit_seen_gpu_;
     const int64_t misses = now.cpu_experts - hit_seen_cpu_;
@@ -4438,7 +4675,7 @@ void Engine::adapt_half() {
 }
 
 void Engine::trim() {
-    if (lo_ == 0) adapt_half();   // once, by the first card, with every card's stats
+    adapt_half();                 // every card, with its own stats: a split's cards each tune their own policy
     hint_.reset();                // a request boundary: the partner ring does not cross requests
     relock();   // first: under Linux the pages dropped below must not be locked
     struct Held {
@@ -5277,6 +5514,17 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 if (!block_pass_) {
                     ++use_[(size_t) il * n_expert_ + e];
                     if (n_swap_ > 0) recent_[(size_t) il * n_expert_ + e] += 1.f;
+                    if (policy_) {
+                        if (spec_capture_) {   // a guess's row: kept in a capture, observed only if keep() keeps it
+                            const size_t si = ((size_t) il * (size_t) spec_rows_ + (size_t) (at + t)) * (size_t) n_used_ +
+                                              (size_t) k;
+                            if (si < spec_ids_.size()) spec_ids_[si] = (int32_t) e;
+                            spec_valid_ = true;
+                        } else if (!spec_hold_) {
+                            policy_->observe((size_t) il * n_expert_ + e);
+                            policy_->mark_pass((size_t) il * n_expert_ + e);
+                        }
+                    }
                 }
                 // NVFP4's down scale goes on the weight (ExpertScales)
                 const float we = L.h_s_down.empty() ? w[k] : w[k] * L.h_s_down[e];
@@ -5296,6 +5544,14 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // weight, for every token here.  It keeps an expert the router weighs high at any place, and leaves out one it
         // weighs low at any place, so for the same change of the answers it leaves out more (docs/BACKENDS.md).
         const bool split_sel = split_moe_ && !block_pass_ && !pool_ && split_stage_ != nullptr;
+        // A dropped expert is not a zero-weight expert: leaving it out shortens the token's sum, and every layer
+        // then hands the next one a residual a little smaller than the one it was trained on.  Keep the scale the
+        // router set by giving the kept weights the share the dropped ones held.
+        float row_all[kCpuRows] = {};
+        for (int i = 0; i < n_cached; ++i)
+            row_all[cached[i].row - at] += cached[i].w;
+        for (int i = 0; i < n_host; ++i) row_all[host[i].row] += host[i].weight;
+        const int n_host_before = n_host;
         if (opt_.skip_weight > 0.f) {
             int kept = 0;
             int keep_i[kCpuRows * kMaxUsed];
@@ -5315,12 +5571,21 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                     host_rel[q] = host_rel[keep_i[q]];
                 }
             n_host = kept;
-        } else if (opt_.tail_skip > 0) {
+        } else if (opt_.tail_skip > 0 || opt_.tail_skip_auto) {
             int kept = 0;
             int keep_i[kCpuRows * kMaxUsed];
+            strata::core::TailDrop probe;
+            probe.auto_mode = opt_.tail_skip_auto;
+            probe.rows = n;
+            probe.requested = opt_.tail_skip;
             for (int i = 0; i < n_host; ++i) {
                 bool low = true;
-                for (int j = 0; j < n_host && low; ++j) low = host_e[j] != host_e[i] || host_k[j] >= opt_.tail_skip;
+                for (int j = 0; j < n_host && low; ++j) {
+                    if (host_e[j] != host_e[i]) continue;   // another expert's entry for another token
+                    probe.place = host_k[j];
+                    probe.share = host_rel[j];
+                    low = strata::core::tail_drops(probe);
+                }
                 if (low) ++stats_.tail_experts;
                 else {
                     keep_i[kept] = i;   // STRATA_SPLIT_MOE: the lane orders host[] by the router's place
@@ -5334,6 +5599,17 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                     host_rel[q] = host_rel[keep_i[q]];
                 }
             n_host = kept;
+        }
+        if (n_host < n_host_before) {
+            float row_kept[kCpuRows] = {};
+            for (int i = 0; i < n_cached; ++i)
+                row_kept[cached[i].row - at] += cached[i].w;
+            for (int i = 0; i < n_host; ++i) row_kept[host[i].row] += host[i].weight;
+            for (int i = 0; i < n_host; ++i) {
+                const int r = host[i].row;
+                if (r >= 0 && r < kCpuRows && row_kept[r] > 0.f && row_all[r] > 0.f)
+                    host[i].weight *= row_all[r] / row_kept[r];
+            }
         }
         if (pool_) pool_take(L, il, host, n_host);
         // STRATA_SPLIT_MOE: the lane takes the entries the router placed highest, up to kSplitRows, and the CPU
@@ -5549,6 +5825,15 @@ void Engine::moe_add(int n) { axpy(h_cpu_, 1.f, fo_, n * n_embd_, true, st_); }
 // (moe_card()), so a layer never waits for the host.  The cache's slots go to the card again when they changed.
 bool Engine::card_moe(int n) {
     if (!all_cached() || !d_slots_ || n * n_used_ > card_rows() || opt_.dump) return false;
+    // STRATA_CARD_ROUTING: one call in 128 copies its routing back; fold_card_ids() feeds it to the policy once,
+    // at the next run() or step(), after the sync that has already ordered the copies.  -1 marks the slots no layer
+    // wrote, so a layer that routes on the host this call is not fed a stale expert.
+    card_learn_now_ = false;
+    if (policy_ && card_route_learn_ && !spec_hold_ && !block_pass_) {
+        card_learn_now_ = (++card_seen_ % 128) == 0;
+        if (card_learn_now_ && h_card_ids_)
+            std::fill(h_card_ids_, h_card_ids_ + (size_t) n_layer_ * kStageRows * n_used_, (int32_t) -1);
+    }
     bool same = !h_slots_.empty();
     for (int il = lo_; il < hi_ && same; ++il) {
         const Layer& L = layers_[(size_t) il];
@@ -5596,6 +5881,14 @@ bool Engine::moe_card(Layer& L, int il, int n) {
                                 (size_t) n_embd_};
     kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
     moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
+    // The routing back for the policy: never while a graph is being recorded, or the copy would be replayed.
+    if (card_learn_now_ && h_card_ids_ && !recording_) {
+        const size_t cap = (size_t) kStageRows * (size_t) n_used_;
+        ck(cudaMemcpyAsync(h_card_ids_ + (size_t) il * cap, d_ids_, (size_t) rr * sizeof(int32_t),
+                           cudaMemcpyDeviceToHost, cs(st_)),
+           "card routing");
+        card_pending_ = n;
+    }
     return true;
 }
 
@@ -6122,6 +6415,7 @@ void Engine::run(const int32_t* tokens, int n) {
 
     // h_r_ and h_cpu_ may still be the source of the previous call's copies
     ck(cudaStreamSynchronize(cs(st_)), "eval");
+    fold_card_ids();   // the card's routing a call before, its copies ordered by the sync just made
     // Greedy answers have to be a function of the request alone: which experts take the GPU path and which the
     // CPU one decides a layer's sums to the last bit (the two paths add in different orders), so the cache's
     // state at the first layer may not depend on whether an upload happened to have finished.  Every expert on
@@ -6134,6 +6428,9 @@ void Engine::run(const int32_t* tokens, int n) {
         settle_swaps();
         follow(n < kStageRows ? n : 0);
     }
+    // One pass per call: the experts this call routes are never a swap victim while it is in flight (Least-Stale).
+    // follow() above used the pass before this one; begin_pass() starts the pass whose routing follows.
+    if (policy_) policy_->begin_pass();
     tok_ = tokens;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
     const float scale = embed_scale();
@@ -6284,14 +6581,27 @@ void Engine::run(const int32_t* tokens, int n) {
     const auto on_card = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
         if (!card) return false;
-        if (replay && L.card == 1) replayed(L.card_moe, rec, [&] { moe_card(L, il, m); });
-        else if (!moe_card(L, il, m)) return false;
+        if (replay && L.card == 1) {
+            replayed(L.card_moe, rec, [&] { moe_card(L, il, m); });
+            // A replayed graph cannot be given a copy of its own routing: issue it after the launch, on the same
+            // stream, where the graph's route_card() has already written d_ids_.
+            if (card_learn_now_ && h_card_ids_) {
+                const size_t cap = (size_t) kStageRows * (size_t) n_used_;
+                ck(cudaMemcpyAsync(h_card_ids_ + (size_t) il * cap, d_ids_, (size_t) (m * n_used_) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "card routing");
+                card_pending_ = m;
+            }
+        } else if (!moe_card(L, il, m)) {
+            return false;
+        }
         stats_.gpu_experts += m * n_used_;
         return true;
     };
     // Once every layer has shown that, a call's layers are one recording: on an RTX 5090 the card waited 2 to 4
-    // microseconds from one layer's recording to the next, four of them a layer.
-    bool whole = card && replay && !looped;
+    // microseconds from one layer's recording to the next, four of them a layer.  A call that copies its routing
+    // back takes the per-layer path, so each layer's copy follows its own launch.
+    bool whole = card && replay && !looped && !card_learn_now_;
     for (int il = lo_; il < hi_ && whole; ++il) {
         const Layer& L = layers_[(size_t) il];
         whole = L.fixed && (!L.moe || L.card == 1);
@@ -6374,7 +6684,37 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     if (R > rows_) throw std::logic_error("step: more rows than a call takes");
 
     ck(cudaStreamSynchronize(cs(st_)), "step");
+    fold_card_ids();   // the card's routing a call before, its copies ordered by the sync just made
+    // step()'s guesses are not written tokens: the policy captures the routing and keeps its clock still, and
+    // keep_step() feeds the rows each sequence keeps, once.
+    struct SpecEnd {
+        bool& hold;
+        bool& capture;
+        bool on;
+        ~SpecEnd() {
+            if (on) {
+                hold = false;
+                capture = false;
+            }
+        }
+    } spec_end{spec_hold_, spec_capture_, guesses != nullptr};
+    if (guesses) {
+        spec_hold_ = true;
+        spec_capture_ = policy_ != nullptr && n_swap_ > 0;
+        spec_rows_ = R;
+        spec_valid_ = false;
+        if (spec_capture_) {
+            const size_t need = layers_.size() * (size_t) R * (size_t) n_used_;
+            if (spec_ids_.size() < need) spec_ids_.assign(need, -1);
+            else std::fill(spec_ids_.begin(), spec_ids_.begin() + (ptrdiff_t) need, -1);
+        }
+    }
     if (n_swap_ > 0) follow(R);
+    // One pass per step: the experts these rows route are never a swap victim while the step is in flight
+    // (Least-Stale), as run() does once a call.  follow() above used the pass before this one.  step() runs its
+    // own layer loop and never calls run(), and a later card's engine has its own policy, so this is once per
+    // token of a sequence.
+    if (policy_) policy_->begin_pass();
     tok_ = rtok.data();
     windowed_ = false;
     snap_bits_ = 0;
@@ -6455,6 +6795,13 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             else moe_shared(L, il, R);
             if (card && L.card == 1 && replay) {
                 replayed(L.card_moe, rec, [&] { moe_card(L, il, R); });
+                if (card_learn_now_ && h_card_ids_) {
+                    const size_t cap = (size_t) kStageRows * (size_t) n_used_;
+                    ck(cudaMemcpyAsync(h_card_ids_ + (size_t) il * cap, d_ids_, (size_t) (R * n_used_) * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, cs(st_)),
+                       "card routing");
+                    card_pending_ = R;
+                }
                 stats_.gpu_experts += R * n_used_;
             } else if (card && moe_card(L, il, R)) {
                 stats_.gpu_experts += R * n_used_;
@@ -6550,6 +6897,37 @@ void Engine::keep_step(const int* kept) {
         ahead_pos_ = -1;
         stats_.tokens += k;
     }
+    // The rows each sequence kept, exactly once, then the accepted count.  A row is `base` + its place in the
+    // sequence's rows, base the prefix sum of step_rows_: the rejected guesses are left out.  The clock moves by the
+    // kept count even when no capture was made (a batched or card-routed step), or the step would hold it still.
+    if (policy_ && spec_rows_ > 0) {
+        int64_t accepted = 0;
+        for (size_t i = 0; i < step_seqs_.size(); ++i) accepted += kept[i];
+        if (spec_valid_) {
+            size_t base = 0;
+            for (size_t i = 0; i < step_seqs_.size(); ++i) {
+                const int k = kept[i], m = step_rows_[i];
+                for (size_t il = 0; il < layers_.size(); ++il) {
+                    if (!layers_[il].moe) continue;
+                    for (int r = 0; r < k; ++r)
+                        for (int p = 0; p < n_used_; ++p) {
+                            const size_t si = ((il * (size_t) spec_rows_ + base + (size_t) r) * (size_t) n_used_) +
+                                              (size_t) p;
+                            if (si >= spec_ids_.size()) continue;
+                            const int32_t e = spec_ids_[si];
+                            if (e < 0 || e >= n_expert_) continue;
+                            const size_t x = il * (size_t) n_expert_ + (size_t) e;
+                            policy_->observe(x);
+                            policy_->mark_pass(x);
+                        }
+                }
+                base += (size_t) m;
+            }
+        }
+        policy_->advance((std::int64_t) accepted);
+    }
+    spec_valid_ = false;
+    spec_rows_ = 0;
     step_seqs_.clear();
     hold(home);
 }
@@ -7327,14 +7705,32 @@ void Engine::window(const int32_t* tokens, int t) {
     windowed_ = true;
     snap_bits_ = snap_tokens(t);
     snap_at_ = snap_;
+    // The guesses after the first token are not written tokens: the policy must see none of them, and the clock must
+    // not move for them.  moe() captures the routing instead, and keep() feeds the rows it keeps, once.
+    if (t >= 2 && policy_) {
+        spec_hold_ = true;
+        spec_capture_ = n_swap_ > 0;
+        // The halves path shifts the rows so each half starts at row 0 again: moe() would record one half over the
+        // other.  That path keeps its guesses unseen instead of mis-recording them.
+        if (t > 1 && !all_cached() && halves_ && visits() == hi_ - lo_) spec_capture_ = false;
+        spec_rows_ = t;
+        spec_valid_ = false;
+        const size_t need = layers_.size() * (size_t) std::max(opt_.window, t) * (size_t) n_used_;
+        if (spec_ids_.size() < need) spec_ids_.assign(need, -1);
+        else std::fill(spec_ids_.begin(), spec_ids_.begin() + (ptrdiff_t) (layers_.size() * (size_t) t * n_used_), -1);
+    }
     try {
         run(tokens, t);
     } catch (...) {
         windowed_ = false;
         snap_bits_ = 0;
         recorded_ = recorded_ || recorded;
+        spec_hold_ = false;
+        spec_capture_ = false;
         throw;
     }
+    spec_hold_ = false;
+    spec_capture_ = false;
     windowed_ = false;
     snap_bits_ = 0;
     std::copy(tokens, tokens + t, win_tok_);
@@ -7397,16 +7793,46 @@ void Engine::keep(int n) {
            "keep");
         if (from < n) {
             pos_ += from;
+            // The right tokens go through the layers again only to restore the state: they were captured by the
+            // window, and feeding them here too would teach the policy twice.
+            spec_hold_ = true;
+            spec_capture_ = false;
             try {
                 run(win_tok_ + from, n - from);
             } catch (...) {
+                spec_hold_ = false;
+                spec_capture_ = false;
                 pos_ -= from;
                 throw;
             }
+            spec_hold_ = false;
+            spec_capture_ = false;
             pos_ -= from;
         }
     }
     if (draft_) draft_rows(win_tok_, ahead_pos_ == pos_ && win_tok_[0] == ahead_tok_ ? 1 : 0, n);
+    // The rows the window kept, exactly once: each place of each MoE layer's routing, then the accepted count.  The
+    // clock moves by the kept count even when no capture was made (the halves path), or a window would hold it still.
+    if (policy_ && spec_rows_ > 0) {
+        if (spec_valid_) {
+            for (size_t il = 0; il < layers_.size(); ++il) {
+                if (!layers_[il].moe) continue;
+                for (int r = 0; r < n; ++r)
+                    for (int k = 0; k < n_used_; ++k) {
+                        const size_t si = ((il * (size_t) spec_rows_ + (size_t) r) * (size_t) n_used_) + (size_t) k;
+                        if (si >= spec_ids_.size()) continue;
+                        const int32_t e = spec_ids_[si];
+                        if (e < 0 || e >= n_expert_) continue;
+                        const size_t x = il * (size_t) n_expert_ + (size_t) e;
+                        policy_->observe(x);
+                        policy_->mark_pass(x);
+                    }
+            }
+        }
+        policy_->advance(n);
+        spec_valid_ = false;
+        spec_rows_ = 0;
+    }
     if (next_) next_->keep(n);
     pos_ += n;
     stats_.tokens += n;
@@ -7493,13 +7919,17 @@ void Engine::guess_block(int32_t token) {
     tokens[0] = token;
     std::fill(tokens + 1, tokens + n, (int32_t) block_mask());
     block_pass_ = true;
+    spec_hold_ = true;   // a block of guesses: block_pass_ stops the observation, this stops the clock
+    spec_capture_ = false;
     try {
         run(tokens, n);
     } catch (...) {
         block_pass_ = false;
+        spec_hold_ = false;
         throw;
     }
     block_pass_ = false;
+    spec_hold_ = false;
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
     output_rows(1, n - 1, xn_);

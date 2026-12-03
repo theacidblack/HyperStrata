@@ -231,7 +231,7 @@ def test_hint_bar_names_the_open_screen_not_the_page_beneath() -> None:
             await pilot.pause()
             await pilot.press("2")
             await pilot.pause()
-            await pilot.press("s")  # the tab opens at nav; S enters the page
+            await pilot.press("enter")  # engage Models; o opens Setup
             await pilot.pause()
             await pilot.press("o")
             await pilot.pause()

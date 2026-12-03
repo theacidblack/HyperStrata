@@ -1,4 +1,10 @@
-"""LAB section: refresh tick, the hyperlab command and run logs."""
+"""BEHAVIOUR section: how the lab looks and how it closes.
+
+It holds the settings that change the lab itself, not a file: the refresh
+period, the theme, run logs, the start card, the keep-running choice and the
+``hyperlab`` command on PATH.  Paths have their own section; the destructive
+choices live under Maintenance.
+"""
 
 from __future__ import annotations
 
@@ -15,12 +21,12 @@ from . import ops
 CHANGED_KEYS = {
     "settings-lab-tick": ("tick",),
     "settings-lab-theme": ("theme",),
-    "settings-lab-paths": ("lab_home", "models_file", "build_file", "engine_file", "logs_dir", "run_dir", "backup_dir"),
     "settings-lab-logs": ("run_logs",),
     "settings-lab-boot": ("boot_anim",),
     "settings-lab-keep": ("keep_running",),
-    "settings-lab-defaults": ("tick", "theme", "run_logs", "boot_anim", "keep_running"),
 }
+
+CATEGORY = "behaviour"
 
 
 class LabPanel(Section):
@@ -31,22 +37,20 @@ class LabPanel(Section):
         path_value: str | None = None,
         bin_dir: str | None = None,
     ) -> None:
-        super().__init__("Lab")
+        super().__init__("Behaviour", category=CATEGORY)
         self.store = store
         self.path_value = path_value
         self.bin_dir = bin_dir
 
     def compose(self) -> ComposeResult:
         yield from self.header()
-        yield KvRow("refresh", "-", value_id="settings-lab-tick")
-        yield KvRow("theme", "-", value_id="settings-lab-theme")
-        yield KvRow("paths", "-", value_id="settings-lab-paths")
-        yield KvRow("command", "-", value_id="settings-lab-command")
-        yield KvRow("run logs", "-", value_id="settings-lab-logs")
-        yield KvRow("boot screen", "-", value_id="settings-lab-boot")
-        yield KvRow("keep running", "-", value_id="settings-lab-keep")
-        yield KvRow("defaults", "-", value_id="settings-lab-defaults")
-        yield Static("", id="settings-lab-note", classes="note")
+        yield KvRow("refresh", "-", value_id="settings-lab-tick", kind="choice")
+        yield KvRow("theme", "-", value_id="settings-lab-theme", kind="action")
+        yield KvRow("run logs", "-", value_id="settings-lab-logs", kind="toggle")
+        yield KvRow("boot screen", "-", value_id="settings-lab-boot", kind="toggle")
+        yield KvRow("keep running", "-", value_id="settings-lab-keep", kind="toggle")
+        yield KvRow("command", "-", value_id="settings-lab-command", kind="action")
+        yield Static("", id="settings-lab-note", classes="note", markup=False)
 
     def shim(self) -> ops.ShimState:
         return ops.shim_state(self.bin_dir, self.path_value)
@@ -64,44 +68,38 @@ class LabPanel(Section):
         return " - ".join(part for part in words if part)
 
     def row_texts(self) -> dict[str, tuple[str, str]]:
-        """Every row as ``value, note``: the value alone, the facts beside it.
-
-        The file name lives once, on the section's own note line, so no row
-        repeats it and every value column stays short enough to read alone.
-        """
+        """Every row as ``value, note``: the value alone, the facts beside it."""
         values = self.store.values
         defaults = self.store.defaults()
         state = self.shim()
+        command_note = (
+            "on PATH - enter removes the command; the folder and PATH stay"
+            if state.installed
+            else (state.reason or "enter adds a hyperlab command to a folder on PATH")
+        )
         return {
             "settings-lab-tick": (
-                f"{values.tick} s",
-                self._note("settings-lab-tick", f"default {defaults.tick} s"),
+                f"every {values.tick} s",
+                self._note(
+                    "settings-lab-tick",
+                    f"default every {defaults.tick} s",
+                    "1 to 5 s; + and - step it",
+                ),
             ),
             "settings-lab-theme": (
-                f"{values.theme} ({palette.ACCENT_NAMES.get(values.theme, '')})",
+                f"{values.theme} - {palette.ACCENT_NAMES.get(values.theme, '')}",
                 self._note(
                     "settings-lab-theme",
                     f"default {defaults.theme}",
-                    f"{len(palette.THEME_ORDER)} themes",
+                    f"enter previews {len(palette.THEME_ORDER)} themes",
                 ),
-            ),
-            "settings-lab-paths": (
-                "7 paths",
-                self._note(
-                    "settings-lab-paths",
-                    "restart the server to use new paths",
-                ),
-            ),
-            "settings-lab-command": (
-                state.word,
-                "on PATH" if state.installed else (state.reason or ""),
             ),
             "settings-lab-logs": (
                 "on" if values.run_logs else "off",
                 self._note(
                     "settings-lab-logs",
                     f"default {'on' if defaults.run_logs else 'off'}",
-                    "off keeps no file after a run",
+                    "each run writes one file; off keeps none",
                 ),
             ),
             "settings-lab-boot": (
@@ -109,7 +107,7 @@ class LabPanel(Section):
                 self._note(
                     "settings-lab-boot",
                     f"default {'on' if defaults.boot_anim else 'off'}",
-                    "applied at next start",
+                    "the one-second card at start",
                 ),
             ),
             "settings-lab-keep": (
@@ -117,30 +115,40 @@ class LabPanel(Section):
                 self._note(
                     "settings-lab-keep",
                     f"default {'on' if defaults.keep_running else 'off'}",
-                    "applied when the lab closes",
+                    "on keeps the engine loaded and its memory in use after the lab closes",
                 ),
             ),
-            "settings-lab-defaults": (
-                "shipped defaults",
-                "keeps models, launchers and logs",
-            ),
+            "settings-lab-command": (state.word, command_note),
         }
+
+    def row_states(self) -> dict[str, tuple[str, str, str, bool | None]]:
+        """``value, note, kind, on`` for the rows that carry a checkbox."""
+        out: dict[str, tuple[str, str, str, bool | None]] = {}
+        for row_id, (value, note) in self.row_texts().items():
+            if row_id in ("settings-lab-logs", "settings-lab-boot", "settings-lab-keep"):
+                out[row_id] = (value, note, "toggle", value == "on")
+            elif row_id == "settings-lab-tick":
+                out[row_id] = (value, note, "choice", None)
+            else:
+                out[row_id] = (value, note, "action", None)
+        return out
 
     def section_note(self) -> str:
         """One line under the rows: where they are stored, and any refusal."""
         state = self.shim()
-        parts = [f"stored in {self.store.config_file.name}"]
+        parts = [f"stored in {self.store.config_file.name} - each change saves at once"]
         if not state.installed and state.reason:
             parts.append(state.reason)
         return " - ".join(parts)
 
     def reload(self) -> None:
-        for row_id, (value, note) in self.row_texts().items():
+        for row_id, (value, note, kind, on) in self.row_states().items():
             try:
                 row = self.query_one(f"#{row_id}", Static).parent
             except Exception:  # noqa: BLE001 - not mounted yet
                 continue
             if isinstance(row, KvRow):
+                row.set_kind(kind, on)
                 row.set_value(value, note)
         try:
             self.query_one("#settings-lab-note", Static).update(self.section_note())
@@ -148,4 +156,4 @@ class LabPanel(Section):
             pass
 
 
-__all__ = ["CHANGED_KEYS", "LabPanel"]
+__all__ = ["CATEGORY", "CHANGED_KEYS", "LabPanel"]

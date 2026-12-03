@@ -20,9 +20,6 @@ if str(NEWLAB_DIR) not in sys.path:
 from hyperlab import catalog, plan  # noqa: E402
 from hyperlab.actions import ActionResult  # noqa: E402
 from hyperlab.app import HyperLab  # noqa: E402
-from hyperlab.pages.engine.panels.build_settings.panel import (  # noqa: E402
-    BuildSettingsPanel,
-)
 from hyperlab.services import build_config  # noqa: E402
 from hyperlab.services.process import FakeRunner  # noqa: E402
 
@@ -174,13 +171,15 @@ def test_configure_argv_is_shown_exactly(tmp_path: Path) -> None:
             await pilot.pause()
             from textual.widgets import Static
 
-            shown = str(
-                app.screen.query_one("#engine-configure", Static).render()
-            )
-            lines = shown.splitlines()
+            # The screen is a report: no command dump.  The plan still holds
+            # the exact argv, and the page panel is where it is read.
+            assert not list(app.screen.query("#engine-configure"))
+            lines = list(current.command)
             assert lines[0] == "cmake"
-            assert "  -DCMAKE_CUDA_ARCHITECTURES=86-real" in lines
-            assert all(line.startswith("  ") for line in lines[1:])
+            assert "-DCMAKE_CUDA_ARCHITECTURES=86-real" in lines
+            assert page.current_plan is not None
+            assert page.current_plan.command == current.command
+            assert str(app.screen.query_one("#build-progress-state", Static).render())
 
     run(check())
 
@@ -331,34 +330,6 @@ def test_start_and_stop_go_through_the_runner(tmp_path: Path) -> None:
     run(check())
 
 
-def test_settings_panel_change_saves_build_json(tmp_path: Path) -> None:
-    async def check() -> None:
-        paths = make_paths(tmp_path)
-        app = HyperLab(lab_paths=paths)
-        async with app.run_test(size=(120, 40)) as pilot:
-            await pilot.pause()
-            page = app.query_one("#page-engine")
-            page.host = fake_host()
-            page.reload()
-            page.open_build()
-            await pilot.pause()
-            panel = app.screen.query_one(BuildSettingsPanel)
-            changed = build_config.BuildSettings(
-                lanes=(75,), toolkit="12.9", floor="avx", dir="build-hyper",
-                jobs="5", extra="-DBAR=1",
-            )
-            panel.post_message(BuildSettingsPanel.Changed(changed))
-            await pilot.pause()
-            loaded = build_config.load(paths, cores=8)
-            assert loaded.lanes == (75,)
-            assert loaded.toolkit == "12.9"
-            assert loaded.floor == "avx"
-            assert loaded.jobs == "5"
-            assert loaded.extra == "-DBAR=1"
-
-    run(check())
-
-
 def _rendered_lines(app: HyperLab) -> list[str]:
     update = app.screen._compositor.render_full_update()
     lines: list[str] = []
@@ -428,28 +399,6 @@ def test_engine_page_never_overflows(width: int, height: int, tmp_path: Path) ->
     run(check())
 
 
-def test_lane_line_names_lanes_and_this_card(tmp_path: Path) -> None:
-    async def check() -> None:
-        app = HyperLab(lab_paths=make_paths(tmp_path))
-        async with app.run_test(size=(120, 36)) as pilot:
-            await pilot.pause()
-            if app._refresh_timer is not None:
-                app._refresh_timer.stop()
-            page = app.query_one("#page-engine")
-            page.host = fake_host()
-            page.settings = build_config.BuildSettings(lanes=(60, 86))
-            page.reload()
-            page.open_build()
-            await pilot.pause()
-            panel = app.screen.query_one(BuildSettingsPanel)
-            from textual.widgets import Static
-
-            text = str(panel.query_one("#build-lanes", Static).render())
-            assert "60" in text and "86" in text
-
-    run(check())
-
-
 def test_floor_shows_one_value_and_source_separately() -> None:
     host = fake_host()
     auto, auto_note = build_config.floor_display(
@@ -463,26 +412,6 @@ def test_floor_shows_one_value_and_source_separately() -> None:
     assert tick == "none (tick)"
     assert "oldest" in note and "none" in note
     assert ";" not in tick
-
-
-def test_configure_lines_hang_by_two_and_never_exceed_width() -> None:
-    from hyperlab.pages.engine.panels.commands.panel import command_lines
-
-    argv = [
-        "cmake",
-        "-S",
-        ".",
-        "-B",
-        "build-hyper",
-        "-DCMAKE_CUDA_COMPILER=C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.3\\bin\\nvcc.exe",
-        "-DSTRATA_ISA_FLOOR=none",
-    ]
-    lines = command_lines(argv, 44)
-    assert lines[0] == "cmake"
-    assert all(line.startswith("  ") for line in lines[1:])
-    assert all(len(line) <= 44 for line in lines)
-    assert "  -S" in lines
-    assert "  -DSTRATA_ISA_FLOOR=none" in lines
 
 
 def test_two_key_labels_never_share_a_line(tmp_path: Path) -> None:

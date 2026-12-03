@@ -215,7 +215,7 @@ def test_every_screen_shows_its_own_keys_and_the_help_last() -> None:
             assert row, screen
     assert seen["launchers"] != seen["engine"]
     launcher_keys = [key for key, _what in seen["launchers"]]
-    assert "enter" in launcher_keys and "e" in launcher_keys
+    assert "enter" in launcher_keys and "k" in launcher_keys
     assert len(seen["launchers"]) <= 6, seen["launchers"]
     engine_keys = [key for key, _what in seen["engine"]]
     assert "B" in engine_keys and "S" in engine_keys
@@ -405,7 +405,7 @@ def test_the_hint_bar_names_the_keys_that_actually_work() -> None:
             await pilot.pause()
             assert app.focus_level == "nav"
             assert app.hint_text() == keymap.hint("tab-row", 120)
-            await pilot.press("s")
+            await pilot.press("enter")
             await pilot.pause()
             assert app.focus_level == "page"
             assert app.hint_text() == keymap.hint("settings", 120)

@@ -13,6 +13,7 @@ ALIASES = {
     "tiel36": "qwen36",
     "flint": "flint",
     "inkling2": "inkling2",
+    "inkling2_loop": "inkling2",
 }
 
 

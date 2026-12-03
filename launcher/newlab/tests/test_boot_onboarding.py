@@ -206,7 +206,7 @@ def test_checklist_says_done_names_the_key_and_says_what_to_do_first(
             # The first act is one sentence, and the keys line names only the
             # keys this card really acts on.
             assert "Start here: press e to " in body
-            assert "s setup" in body and "esc close" in body
+            assert "o setup" in body and "esc close" in body
             app.pop_screen()
             await pilot.pause()
 
@@ -254,7 +254,7 @@ def test_onboarding_s_opens_setup(tmp_path: Path) -> None:
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             assert isinstance(app.screen, OnboardingScreen)
-            await pilot.press("s")
+            await pilot.press("o")
             await pilot.pause()
             assert app.active_screen_key() == "setup"
 
@@ -288,7 +288,7 @@ def test_the_card_names_the_keys_that_work_here(tmp_path: Path) -> None:
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             keys = str(app.screen.query_one("#onboard-keys").render())
-            assert "s setup" in keys
+            assert "o setup" in keys
             assert "e engine" in keys
             assert "esc close" in keys
 
@@ -308,7 +308,7 @@ def test_all_steps_done_without_a_runnable_model_does_not_say_ready(
     text = screen.first_action_text
     assert "no model can run yet" in text
     assert "press 2 to check the list" in text
-    assert "press s to add a folder" in text
+    assert "press o to open Setup and add a folder" in text
     assert "see why" not in text
     assert "ready" not in text.lower()
 
@@ -346,7 +346,7 @@ def test_models_o_opens_setup_and_escape_returns(tmp_path: Path) -> None:
             await pilot.pause()
             await pilot.press("2")
             await pilot.pause()
-            await pilot.press("s")
+            await pilot.press("enter")
             await pilot.pause()
             await pilot.press("o")
             await pilot.pause()
@@ -423,12 +423,11 @@ def test_load_and_unload_screens_follow_the_server_state(tmp_path: Path) -> None
             # ... and a load now has its own view.
             assert app.active_screen_key() == "load"
 
-            # Unloading pushes no screen at all.
+            # Unloading gets its own animated view, pushed once.
             app.server.state = "unloading"
             app._sync_server_screen()
             await pilot.pause()
-            assert type(app.screen).__name__ == "Screen"
-            assert app._pushed("unload") is None
+            assert app._pushed("unload") is not None
             app._update_chrome()
             assert "unloading" in str(app.query_one("#run-bar").render().plain)
 

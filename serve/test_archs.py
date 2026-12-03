@@ -35,7 +35,8 @@ def test_call_formats_per_family():
     assert call_format("qwen35moe") == "function"
     assert call_format("clover_moe") == "function"
     assert call_format("flint") == "glm_style"
-    assert resolve("inkling2_loop") is None
+    assert resolve("inkling2_loop") == "inkling2"
+    assert call_format("inkling2_loop") == "inkling"
     assert call_format("llama") == "function"
 
 

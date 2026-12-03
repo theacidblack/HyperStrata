@@ -77,7 +77,7 @@ short:
 - GTX 10 and P100 (`60`, `61`) and V100 (`70`) need CUDA 12.x. CUDA 13 has no code for these
   lanes; 12.9 is the last release that lists them, and 12.4 is the proven one.
 - GTX 16, RTX 20 and T4 (`75`) through H100 and H200 (`90`) take CUDA 12.x or 13.x.
-- B100, B200 and GB200 (`100`), B300 and GB300 (`103`), RTX 50 (`120`) and GB10 (`121`) need
+- B100, B200 and GB200 (`100`), B300 and GB300 (`103`), RTX 50 (`120`) need
   CUDA 13.0 or newer.
 
 1. Open [developer.nvidia.com/cuda-downloads](https://developer.nvidia.com/cuda-downloads).

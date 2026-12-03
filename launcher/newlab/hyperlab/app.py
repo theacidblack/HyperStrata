@@ -152,12 +152,10 @@ class HyperLab(App):
         ],
         Binding("tab", "next_tab", "Next tab", show=False, priority=True),
         Binding("shift+tab", "previous_tab", "Previous tab", show=False, priority=True),
-        Binding("a", "tab_previous", "Previous tab", show=False),
-        Binding("d", "tab_next", "Next tab", show=False),
         Binding("left", "tab_previous", "Previous tab", show=False),
         Binding("right", "tab_next", "Next tab", show=False),
         Binding("enter", "nav_open", "Open", show=False),
-        Binding("space", "nav_open", "Open", show=False),
+        # Space is a page key (tick a toggle), never a second Enter.
         Binding("w", "cursor_up", "Up", show=False),
         Binding("s", "cursor_down", "Down", show=False),
         Binding("up", "cursor_up", "Up", show=False),
@@ -214,6 +212,7 @@ class HyperLab(App):
         self.splash_wanted = False
         self._pushed_phase = ""
         self._load_dismissed = ""
+        self._unload_shown = False
         self.selection_hint = ""
         self._leave_engine_running = False
         # Always register: _stop_on_exit reads keep_running at close time, so a
@@ -861,6 +860,10 @@ class HyperLab(App):
         page = self._page_widget()
         if page is None:
             return ""
+        # A page whose body draws its own scrollbar says so, and keeps the
+        # row for its content instead of repeating the count.
+        if getattr(page, "hides_scroll_hint", False):
+            return ""
         # A page with a body that scrolls instead of the page itself knows its
         # own numbers; ask it first so one rule paints this row everywhere.
         known = getattr(page, "scroll_hint", None)
@@ -1164,7 +1167,20 @@ class HyperLab(App):
         if self._pushed("load") is not None:
             self._load_dismissed = "load"
             self._dismiss_pushed("load")
+        self._leave_build_screen()
         return len(self.screen_stack) <= 1
+
+    def _leave_build_screen(self) -> None:
+        """Leaving the Build screen is navigation, never a block.
+
+        The build runs in a worker and the page keeps its state, so a jump to
+        another tab closes the screen and the log keeps filling behind it.
+        A dialog still owns the keys; only the build screen is left here.
+        """
+        if self._modal_open():
+            return
+        if self._pushed("build") is not None:
+            self._dismiss_pushed("build")
 
     def _select_tab(self, delta: int) -> None:
         if not self._allow_page_switch():
@@ -1285,6 +1301,7 @@ class HyperLab(App):
 
     def action_show_page(self, page: str) -> None:
         """A hotkey opens the page engaged, with its first row focused."""
+        self._leave_build_screen()
         if self._view_on_top():
             return
         if page == "logs" and not self.run_logs:
@@ -1336,6 +1353,7 @@ class HyperLab(App):
 
     def action_tab_next(self) -> None:
         """Right: select the next tab at the tab row, change a value inside."""
+        self._leave_build_screen()
         if self._view_on_top():
             return
         if self.focus_level == "nav":
@@ -1345,6 +1363,7 @@ class HyperLab(App):
             self._select_tab(1)
 
     def action_tab_previous(self) -> None:
+        self._leave_build_screen()
         if self._view_on_top():
             return
         if self.focus_level == "nav":
@@ -1428,8 +1447,9 @@ class HyperLab(App):
             self._apply_level("nav")
 
     def action_cursor_down(self) -> None:
+        # WASD is movement only: on the tab row it does nothing, so `s` can
+        # never open a page and `d` can never delete a row.
         if self.focus_level == "nav":
-            self._open_selected(engage=True)
             return
         self._hook("move_cursor", 1)
 
@@ -1809,15 +1829,15 @@ class HyperLab(App):
     def _sync_server_screen(self) -> None:
         """Keep the pushed views in step with the service, without a wait wall.
 
-        A load gets its own animated view once.  Leaving it is allowed, and the
-        run bar then carries the same state.  Unloading never pushes a screen:
-        the run bar says ``unloading`` and then ``no engine loaded``.
+        A load and an unload each get their own animated view once.  Leaving
+        either is allowed, and the run bar then carries the same state.
         """
         if self._modal_open() or self._pushed("setup") or self._pushed("task"):
             return
         state = self._server_state()
         if state in ("loading", "starting"):
             self._dismiss_pushed("unload")
+            self._unload_shown = False
             # The old lab ended a launch on the Server tab: its state line and
             # the run log, with the page still usable.
             if (
@@ -1829,10 +1849,15 @@ class HyperLab(App):
             if not self._load_dismissed:
                 self._open_load_screen()
         elif state == "unloading":
-            # No unload screen: stop fast, and let the run bar tell the story.
+            # One unload view, pushed once: a user who leaves it keeps the
+            # run bar's word instead of being trapped in a view that returns.
             self._load_dismissed = ""
             self._dismiss_pushed("load")
+            if not self._unload_shown:
+                self._open_unload_screen()
         else:
+            self._dismiss_pushed("unload")
+            self._unload_shown = False
             # Reset the "left it" mark only when this load is over; a launch
             # still preparing must not reopen a view the user already left.
             if state in ("ready", "failed") or self._pushed_phase in (
@@ -1866,10 +1891,13 @@ class HyperLab(App):
         self._load_dismissed = "load"
 
     def open_unload_view(self) -> None:
-        """Explicit only: show the unload view; nothing pushes it by itself."""
+        """Show the unload view on demand; a stop also opens it by itself."""
         self._open_unload_screen()
 
     def _open_unload_screen(self) -> None:
+        if self._pushed("unload") is not None:
+            self._unload_shown = True
+            return
         title = ""
         port = 8080
         try:
@@ -1878,12 +1906,17 @@ class HyperLab(App):
             port = int(snapshot.port or 8080)
         except Exception:  # noqa: BLE001 - a fake service
             pass
+        try:
+            from .services.server import port_is_open
+        except Exception:  # noqa: BLE001 - no probe still shows the state
+            port_is_open = None
         screen = UnloadScreen(
             title or "the model",
             port,
-            probe=lambda _port: False,
+            probe=port_is_open,
         )
         screen.SCREEN_KEY = "unload"
+        self._unload_shown = True
         self.push_screen(PageScreen(screen, screen_key="unload"))
         self._update_hint()
 

@@ -30,9 +30,6 @@ from hyperlab.app import HyperLab  # noqa: E402
 from hyperlab.components import Dialog, StatusChip  # noqa: E402
 from hyperlab.pages.engine.page import EnginePage  # noqa: E402
 from hyperlab.pages.engine.panels.binary.panel import BinaryPanel  # noqa: E402
-from hyperlab.pages.engine.panels.build_settings.panel import (  # noqa: E402
-    BuildSettingsPanel,
-)
 from hyperlab.pages.engine.screens.versions import VersionsScreen  # noqa: E402
 from hyperlab.pages.logs.page import LogsPage  # noqa: E402
 from hyperlab.pages.logs.tail import LogFollower  # noqa: E402
@@ -595,7 +592,7 @@ def test_stage_build_settings_commands_and_build_result(tmp_path: Path, monkeypa
             screen = app.screen
             assert screen.__class__.__name__ == "BuildScreen"
 
-            # The build screen repeats settings read-only; jobs are edited on the Engine page.
+            # The Build screen is a report now; settings are saved on the page.
             page.apply_settings(build_config.BuildSettings(lanes=(86,), toolkit="13.3", dir="build-hyper", jobs="4"))
             await pilot.pause()
             assert build_config.load(lab, cores=8).jobs == "4"
@@ -606,14 +603,6 @@ def test_stage_build_settings_commands_and_build_result(tmp_path: Path, monkeypa
             current = expected_plan(page.settings)
             assert page.current_plan is not None
             assert page.current_plan.command == current.command
-            assert screen.commands_panel.current is not None
-            assert screen.commands_panel.current.command == current.command
-            configure = str(screen.query_one("#engine-configure", Static).render())
-            build = str(screen.query_one("#engine-build-cmd", Static).render())
-            configure_lines = configure.splitlines()
-            assert configure_lines[0] == "cmake"
-            assert any("-DCMAKE_CUDA_ARCHITECTURES=86-real" in line for line in configure_lines)
-            assert "--target" in build
 
             page.runner = FakeRunner(
                 {
@@ -1052,7 +1041,7 @@ def test_launch_unload_on_server_and_b_back_to_the_task(
             await pilot.press("x")
             await pilot.pause()
             assert isinstance(app.screen, Dialog)
-            assert "stop" in app.screen._title.lower()
+            assert "unload" in app.screen._title.lower()
             assert getattr(app.focused, "id", "") == "dialog-cancel"
             await pilot.press("enter")
             await pilot.pause()
@@ -1075,6 +1064,12 @@ def test_launch_unload_on_server_and_b_back_to_the_task(
             assert "stopped" in stopped
             empty = str(server_page.query_one("#server-empty", Static).render())
             assert "not running" in empty
+
+            # 6b. The stop gets its own animated view; leave it once it is done.
+            if len(app.screen_stack) > 1:
+                await pilot.press("escape")
+                await pilot.pause()
+            assert len(app.screen_stack) == 1
 
             # 7. B returns to the task view the run belongs to from any tab.
             await pilot.press("1")

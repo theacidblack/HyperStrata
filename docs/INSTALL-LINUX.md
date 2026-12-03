@@ -22,7 +22,7 @@ download named.
 | disk | 10 GB for the build, plus about 25 GB for a model |
 | network | once, for the pinned source archive and the pinned Python packages |
 
-aarch64 is refused. The CPU expert kernels are x86 only, so lane 121 (GB10) is REFUSED until NEON
+aarch64 is refused. Lane 121 (GB10) is REFUSED: custom kernels are needed for this card; the owner will not write them now or later.
 kernels land. Use an x86-64 host.
 
 ## Where the code comes from

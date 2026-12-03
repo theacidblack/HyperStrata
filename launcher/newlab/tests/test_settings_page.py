@@ -135,32 +135,32 @@ def test_every_settings_block_renders(lab: catalog.LabPaths) -> None:
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             assert text(page, "settings-engine-path").startswith(str(lab.engine_file))
-            assert "default" in text(page, "settings-engine-path")
-            assert text(page, "settings-engine-path").endswith("saved in settings.json")
+            assert row_note(page, "settings-engine-path").startswith("default - saved in settings.json")
             assert text(page, "settings-engine-built")
             assert text(page, "settings-engine-size")
+            assert text(page, "settings-engine-version") == "not checked"
             assert text(page, "settings-engine-kept") == "5"
-            assert row_note(page, "settings-engine-kept") == "older copies kept in backup"
+            assert row_note(page, "settings-engine-kept").startswith("older copies in backup")
             # A value carries no key name and no sentence: it reads alone.
-            assert text(page, "settings-lab-tick") == "2 s"
-            assert row_note(page, "settings-lab-tick") == "default 1 s"
-            assert text(page, "settings-lab-theme") == "sand (Space Sand)"
-            assert row_note(page, "settings-lab-theme") == "default sand - 4 themes"
+            assert text(page, "settings-lab-tick") == "every 2 s"
+            assert row_note(page, "settings-lab-tick").startswith("default every 1 s")
+            assert text(page, "settings-lab-theme") == "sand - Space Sand"
+            assert row_note(page, "settings-lab-theme").startswith("default sand")
             assert text(page, "settings-lab-paths") == "7 paths"
-            assert text(page, "settings-lab-defaults") == "shipped defaults"
-            assert "keeps models, launchers and logs" in row_note(
+            assert text(page, "settings-lab-defaults") == "restore shipped settings"
+            assert "copies settings and build to backup" in row_note(
                 page, "settings-lab-defaults"
             )
             assert text(page, "settings-lab-logs") == "on"
-            assert "off keeps no file after a run" in row_note(page, "settings-lab-logs")
+            assert "off keeps none" in row_note(page, "settings-lab-logs")
             assert text(page, "settings-lab-command") in {"installed", "off"}
-            assert text(page, "settings-models-folders") == "2 model folder(s)"
+            assert text(page, "settings-models-folders") == "2 model folders"
             assert text(page, "settings-models-ready") == "0 of 2 models"
-            assert text(page, "settings-cpu-mode") == "cores"
+            assert text(page, "settings-cpu-mode") == "fixed cores"
             assert text(page, "settings-cpu-use").startswith("2 of 4")
             assert text(page, "settings-cpu-limit").endswith("cores max")
             assert row_note(page, "settings-cpu-limit").startswith("80% of cores")
@@ -169,6 +169,19 @@ def test_every_settings_block_renders(lab: catalog.LabPaths) -> None:
                 "default, no settings file",
             }
             assert "one thread per chosen physical core" in text(page, "settings-cpu-note").lower()
+            # The page shows one group at a time and the strip names them all.
+            assert page.category == "all"
+            chips = [
+                str(chip.render()) for chip in page.query_one("#settings-categories").chips.values()
+            ]
+            assert chips == [
+                "All",
+                "Behaviour",
+                "Files",
+                "Engine",
+                "Performance",
+                "Maintenance",
+            ]
 
     run(check())
 
@@ -192,7 +205,7 @@ def test_settings_engine_rows_show_saved_keep_and_restore(lab: catalog.LabPaths)
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             kept = text(page, "settings-engine-kept")
@@ -238,11 +251,11 @@ def test_lab_panel_rows_and_the_shim_state(
         async with PanelHarness(panel).run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             panel.reload()
-            assert panel_text(panel, "settings-lab-tick") == "3 s"
-            assert panel_note(panel, "settings-lab-tick") == "default 1 s"
+            assert panel_text(panel, "settings-lab-tick") == "every 3 s"
+            assert panel_note(panel, "settings-lab-tick").startswith("default every 1 s")
             assert panel_text(panel, "settings-lab-logs") == "off"
             assert panel_note(panel, "settings-lab-logs") == (
-                "default on - off keeps no file after a run"
+                "default on - each run writes one file; off keeps none"
             )
             assert panel.command_text().startswith("off")
             assert not panel.shim().installed
@@ -274,7 +287,7 @@ def test_tick_cycles_and_the_app_refreshes_with_it(lab: catalog.LabPaths) -> Non
             assert app.refresh_tick == 2
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             await pilot.press("t")
             await pilot.pause()
@@ -304,7 +317,7 @@ def test_run_logs_toggle_hides_the_tab_and_keeps_the_page(lab: catalog.LabPaths)
             assert app.current_page == "engine"
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             assert page.toggle_run_logs().ok
@@ -374,7 +387,7 @@ def test_reset_dialog_names_the_folders_cancels_and_backs_up(lab: catalog.LabPat
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
 
             await pilot.press("r")
@@ -394,6 +407,7 @@ def test_reset_dialog_names_the_folders_cancels_and_backs_up(lab: catalog.LabPat
             backup_dir = lab.lab_home / "backup"
             assert list(backup_dir.glob("reset-*")) == []
 
+            await pilot.pause(0.2)
             await pilot.press("r")
             await pilot.pause()
             assert isinstance(app.screen, Dialog)
@@ -475,7 +489,7 @@ def test_cpu_modes_and_exact_flags_are_saved(lab: catalog.LabPaths) -> None:
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             assert page.set_cpu("threads", (), (0, 2)).ok
@@ -513,15 +527,21 @@ def test_settings_has_the_old_sections_in_order(lab: catalog.LabPaths) -> None:
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             titles = [str(node.render()) for node in page.query("Static.section")]
-            assert titles == ["ENGINE", "LAB", "MODELS", "PERFORMANCE"]
-            assert "PATHS" not in titles
+            assert titles == [
+                "BEHAVIOUR",
+                "FILES",
+                "MODEL LIBRARY",
+                "ENGINE",
+                "PERFORMANCE",
+                "MAINTENANCE",
+            ]
             # The engine path is whole, not cut to its first twelve cells.
-            flat = "".join(line.replace(" ", "") for line in rendered_lines(app))
-            assert str(lab.engine_file).replace(" ", "") in flat
+            assert text(page, "settings-engine-path") == str(lab.engine_file)
+            assert text(page, "settings-path-engine_file") == str(lab.engine_file)
 
     run(check())
 
@@ -539,7 +559,7 @@ def test_settings_fits_and_scrolls_at_both_sizes(
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             # One scroll context: the table of rows scrolls, the head and the
@@ -599,31 +619,42 @@ def test_enter_opens_the_cpu_picker_and_the_pick_is_saved(
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             # With no row chosen, Enter opens the CPU picker (legacy).  S
             # selected the first row on the way in, so clear it here.
             page.selected_row = ""
             await pilot.press("enter")
-            await pilot.pause()
+            await pilot.pause(0.2)
             assert type(app.screen).__name__ == "CpuPicker"
-            await pilot.press("space")  # tick the first core
-            await pilot.press("s")  # save and close
+            picker = app.screen
+            # The two saved cores already fill the cap on this four-core CPU.
+            # A third is refused with a sentence, never silently dropped.
+            await pilot.press("space")
+            await pilot.pause()
+            assert str(picker.query_one("#cpu-message").render())
+            assert set(picker.cores) == {2, 3}
+            # Remove the highlighted core, then add the first free one.
+            await pilot.press("down", "down", "space")
+            await pilot.pause()
+            await pilot.press("down", "down", "space")
+            await pilot.pause()
+            await pilot.press("ctrl+s")  # save and close
             await pilot.pause(0.2)
 
             saved = json.loads(lab.settings_file.read_text(encoding="utf-8"))
             again = store_module.SettingsStore(lab)
             assert saved["mode"] == again.values.mode == page.store.values.mode
             assert list(again.values.cores) == list(page.store.values.cores)
-            # The first listed core was ticked in the picker; a restart sees it.
+            # The picker's choice is what a restart reads.
             assert 0 in again.values.cores
             assert again.values.cores != (2, 3)
 
     run(check())
 
 
-def test_space_toggles_run_logs_and_plus_minus_step_the_tick(
+def test_space_toggles_the_selected_row_and_plus_minus_step_the_tick(
     lab: catalog.LabPaths,
 ) -> None:
     write_settings(lab, tick=2, run_logs=True)
@@ -634,7 +665,14 @@ def test_space_toggles_run_logs_and_plus_minus_step_the_tick(
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
+            await pilot.pause()
+            page = app.query_one("#page-settings", SettingsPage)
+            # Space acts on the row under the cursor, not on a fixed setting.
+            target = next(
+                row for row in page.rows() if page.row_id(row) == "settings-lab-logs"
+            )
+            target.select()
             await pilot.pause()
             await pilot.press("space")
             await pilot.pause()
@@ -642,6 +680,18 @@ def test_space_toggles_run_logs_and_plus_minus_step_the_tick(
             saved = json.loads(lab.settings_file.read_text(encoding="utf-8"))
             assert saved["run_logs"] is False
             assert "run logs" in app.toast_text()
+
+            # On a row that is not a toggle, Space opens that row instead.
+            theme = next(
+                row for row in page.rows() if page.row_id(row) == "settings-lab-theme"
+            )
+            theme.select()
+            await pilot.pause()
+            await pilot.press("space")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "ThemePicker"
+            await pilot.press("escape")
+            await pilot.pause(0.2)
 
             await pilot.press("plus")
             await pilot.pause()
@@ -664,7 +714,7 @@ def test_the_tick_cycle_confirms_on_the_status_line(lab: catalog.LabPaths) -> No
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             await pilot.press("t")
             await pilot.pause()
@@ -684,7 +734,7 @@ def test_the_theme_key_cycles_paints_and_survives_a_restart(
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             assert app.theme == "sand"
@@ -695,8 +745,8 @@ def test_the_theme_key_cycles_paints_and_survives_a_restart(
             saved = json.loads(lab.settings_file.read_text(encoding="utf-8"))
             assert saved["theme"] == "acid"
             page = app.query_one("#page-settings", SettingsPage)
-            assert text(page, "settings-lab-theme") == "acid (Acid Green)"
-            assert row_note(page, "settings-lab-theme") == "default sand - 4 themes"
+            assert text(page, "settings-lab-theme") == "acid - Acid Green"
+            assert row_note(page, "settings-lab-theme").startswith("default sand")
 
     run(check())
 
@@ -718,7 +768,7 @@ def test_the_theme_row_opens_a_picker_that_previews_and_cancels(
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             target = next(
@@ -763,7 +813,7 @@ def test_the_theme_picker_applies_with_enter_and_a_restart_reads_it(
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             page.action_theme_picker()
@@ -799,7 +849,7 @@ def test_a_selected_row_acts_on_enter_and_enter_alone_opens_the_picker(
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             rows = page.rows()
@@ -844,7 +894,7 @@ def test_a_saved_models_file_feeds_the_shell_and_every_page(
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             result = page.edit_paths({"models_file": str(alt)})
@@ -917,7 +967,7 @@ def test_restore_defaults_asks_one_question_and_the_lab_stays_open(
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")  # 0 opens the tab at nav; S engages it
+            await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             await pilot.press("z")
             await pilot.pause()
@@ -927,6 +977,7 @@ def test_restore_defaults_asks_one_question_and_the_lab_stays_open(
             await pilot.pause()
             assert not isinstance(app.screen, Dialog)
             assert "defaults restored" not in app.toast_text()
+            await pilot.pause(0.2)
             await pilot.press("z")
             await pilot.pause()
             assert isinstance(app.screen, Dialog)
@@ -961,15 +1012,20 @@ def test_paths_validate_before_save_and_rows_say_where_they_are_stored(
     # The reset text says what it does not delete.
     assert "does not delete model files or launchers" in page.reset_text()
 
-    panel = LabPanel(page.store, path_value="", bin_dir=str(tmp_path / "bin"))
+    paths_panel = page.paths_panel
+    maintenance = page.maintenance_panel
 
     async def check() -> None:
-        async with PanelHarness(panel).run_test(size=(120, 36)) as pilot:
+        async with PanelHarness(paths_panel).run_test(size=(120, 36)) as pilot:
             await pilot.pause()
-            panel.reload()
-            assert "settings.json" in panel_text(panel, "settings-lab-note")
-            assert "restart the server" in panel_note(panel, "settings-lab-paths")
-            assert "launchers" in panel_note(panel, "settings-lab-defaults")
+            paths_panel.reload()
+            assert "settings.json" in panel_text(paths_panel, "settings-paths-note")
+            assert "next run" in panel_text(paths_panel, "settings-paths-note")
+            assert "default" in panel_note(paths_panel, "settings-path-lab_home")
+        async with PanelHarness(maintenance).run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            maintenance.reload()
+            assert "backup" in panel_note(maintenance, "settings-lab-defaults")
 
     run(check())
 
@@ -995,7 +1051,7 @@ def test_the_keep_running_row_saves_and_reaches_the_shell(
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")
+            await pilot.press("enter")
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             assert app.keep_running is False
@@ -1021,10 +1077,9 @@ def test_tab_level_enter_opens_the_page_and_never_runs_a_row(
 ) -> None:
     """One Enter at the tab row opens Settings; it does not open a dialog.
 
-    The first row's action is the paths editor.  Enter at the tab row used to
-    push it from inside the shell's key handler, which left the event loop
-    waiting for a screen that never settled (probe_1e_s5).  The page has the
-    same two levels as every other page: Enter opens, the next Enter acts.
+    A row action may push a screen.  Enter at the tab row must not run it from
+    inside the shell's key handler; the page has the same two levels as every
+    other page: Enter opens, the next Enter acts.
     """
     write_settings(lab)
     write_models(lab)
@@ -1045,20 +1100,33 @@ def test_tab_level_enter_opens_the_page_and_never_runs_a_row(
             assert page.selected_row == page.row_id(page.rows()[0])
             assert "settings open" in app.toast_text()
 
-            # The second Enter is the one that acts on the selected row.
+            # The second Enter is the one that acts on the selected row.  The
+            # first row is the refresh choice, so it steps the tick.
+            before_tick = page.store.values.tick
+            await pilot.press("enter")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "Screen"
+            assert page.store.values.tick != before_tick
+
+            # A row whose action opens a screen still opens it on Enter.
+            target = next(
+                row for row in page.rows() if page.row_id(row) == "settings-engine-path"
+            )
+            target.select()
+            await pilot.pause()
             await pilot.press("enter")
             await pilot.pause()
             assert type(app.screen).__name__ == "PathsEditor"
             await pilot.press("escape")
             await pilot.pause()
 
-            # Every row action returns and the page still takes a key: the
-            # tick action used to freeze the loop on the refresh row.
+            # Every row action returns and the page still takes a movement key:
+            # the tick action used to freeze the loop on the refresh row.
             await pilot.press("t")
             await pilot.pause()
             assert "refresh every" in app.toast_text()
             chosen = page.selected_row
-            await pilot.press("s")
+            await pilot.press("s")  # WASD is movement: down one row
             await pilot.pause()
             assert page.selected_row != chosen
             assert type(app.screen).__name__ == "Screen"
@@ -1099,7 +1167,7 @@ def test_rows_mark_what_changed_since_load_and_clear_after_save(
 
     store.set_tick(4)
     after = panel.row_texts()
-    assert after["settings-lab-tick"][0] == "4 s"
+    assert after["settings-lab-tick"][0] == "every 4 s"
     changed = [row for row, (_v, note) in after.items() if "changed" in note]
     assert changed == ["settings-lab-tick"]
     assert after["settings-lab-tick"][1].startswith("changed, not saved")
@@ -1116,17 +1184,19 @@ def test_a_row_value_reads_alone_and_names_no_key(
     tmp_path: Path, lab: catalog.LabPaths
 ) -> None:
     from hyperlab.pages.settings.panels.cpu.panel import CpuPanel
+    from hyperlab.pages.settings.panels.maintenance.panel import MaintenancePanel
 
     write_settings(lab, tick=3, run_logs=False)
     store = store_module.SettingsStore(lab)
     texts = {
         **LabPanel(store, path_value="", bin_dir=str(tmp_path / "bin")).row_texts(),
         **CpuPanel(store, four_core_topology()).row_texts(),
+        **MaintenancePanel().row_texts(),
     }
-    assert texts["settings-lab-tick"][0] == "3 s"
+    assert texts["settings-lab-tick"][0] == "every 3 s"
     assert texts["settings-lab-command"][0] in {"off", "installed"}
-    assert texts["settings-lab-defaults"][0] == "shipped defaults"
-    assert texts["settings-cpu-mode"][0] == "cores"
+    assert texts["settings-lab-defaults"][0] == "restore shipped settings"
+    assert texts["settings-cpu-mode"][0] == "fixed cores"
     # Notes carry defaults and storage, never a key letter that the bindings
     # do not have (the page used to say "T changes", "V versions", "Z restores").
     for row_id, (value, note) in texts.items():
@@ -1148,7 +1218,7 @@ def test_80x24_says_how_many_rows_are_hidden_and_scrolls_by_key(
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("s")
+            await pilot.press("enter")
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             body = page.query_one(".settings-body")

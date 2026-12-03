@@ -252,6 +252,11 @@ class SetupPage(LabPage):
         if answer:
             self.remove_folder(self.selected_folder())
 
+    def remove_selected(self) -> bool:
+        """Del removes the selected folder; x is the shell's unload key."""
+        self.action_remove_folder()
+        return True
+
     def action_save(self) -> None:
         self.save()
 

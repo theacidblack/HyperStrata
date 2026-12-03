@@ -1,0 +1,189 @@
+"""The canonical launcher per arch, pinned.
+
+`dev/docs/LAUNCHERS.md` names the tuning every launcher the lab creates must carry, and says
+the lab's self-test fails when a created launcher drifts off it.  This is that test.
+
+Two sources are checked: the arch row plus the flag defaults (what a run config gets when no
+preset is read), and the shipped `launcher/presets.json` that `new_model_flags()` lays over it.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+NEWLAB_DIR = Path(__file__).resolve().parents[1]
+LAUNCHER_DIR = NEWLAB_DIR.parent
+if str(NEWLAB_DIR) not in sys.path:
+    sys.path.insert(0, str(NEWLAB_DIR))
+
+from hyperlab.services import args  # noqa: E402
+
+# dev/docs/LAUNCHERS.md, "Canonical launcher per arch".
+CANON: dict[str, dict[str, str]] = {
+    "qwen35moe": {
+        "--max-context": "131072",
+        "--kv": "q4_0",
+        "--kv-rotate": "on",
+        "--prompt-batch": "1024",
+        "--window": "8",
+        "--draft": "off",
+        "--mtp": "on",
+        "--mtp-guesses": "3",
+        "--ngram": "on",
+        "--ngram-guesses": "7",
+        "--ngram-match": "2",
+        "--tail-skip": "2",
+        "--expert-swaps": "64",
+        "--expert-policy": "adaptive",
+        "--ram-experts-mib": "-1",
+    },
+    "flint": {
+        "--max-context": "131072",
+        "--kv": "q4_0",
+        "--kv-rotate": "on",
+        "--prompt-batch": "1024",
+        "--window": "1",
+        "--draft": "off",
+        "--mtp": "off",
+        "--mtp-guesses": "3",
+        "--ngram": "on",
+        "--ngram-guesses": "7",
+        "--ngram-match": "0",
+        "--tail-skip": "2",
+        "--expert-swaps": "64",
+        "--expert-policy": "adaptive",
+        "--ram-experts-mib": "-1",
+    },
+    "inkling2": {
+        "--max-context": "131072",
+        "--kv": "q4_0",
+        "--kv-rotate": "on",
+        "--prompt-batch": "1024",
+        "--window": "1",
+        "--draft": "off",
+        "--mtp": "off",
+        "--mtp-guesses": "3",
+        "--ngram": "on",
+        "--ngram-guesses": "7",
+        "--ngram-match": "2",
+        "--tail-skip": "2",
+        "--expert-swaps": "64",
+        "--expert-policy": "adaptive",
+        "--attn-requant": "q5_0",
+        "--loop-bf16": "on",
+        "--vram-reserve-mib": "1536",
+    },
+}
+
+
+def test_every_arch_row_carries_the_canon() -> None:
+    for arch, canon in CANON.items():
+        mapping = args.new_model_flags(arch, template={})
+        for flag, value in canon.items():
+            assert mapping.get(flag) == value, (arch, flag, mapping.get(flag), value)
+
+
+def test_the_shipped_preset_agrees_with_the_canon() -> None:
+    rows = json.loads((LAUNCHER_DIR / "presets.json").read_text(encoding="utf-8"))
+    by_family = {str(row.get("family")): row.get("fields", {}) for row in rows}
+    for arch, canon in CANON.items():
+        family = {"qwen35moe": "qwen36", "flint": "flint", "inkling2": "inkling2"}[arch]
+        fields = by_family[family]
+        assert fields["ctx"] == 131072, family
+        assert fields["kv"] == "q4_0", family
+        assert fields["kv_rotate"] is True, family
+        assert fields["batch"] == 1024, family
+        assert str(fields["window"]) == canon["--window"], family
+        assert fields["draft"] is (canon["--draft"] == "on"), family
+        assert fields["mtp"] is (canon["--mtp"] == "on"), family
+        assert fields["ngram"] is (canon["--ngram"] == "on"), family
+        assert str(fields["mtp_guesses"]) == canon["--mtp-guesses"], family
+        assert str(fields["ngram_guesses"]) == canon["--ngram-guesses"], family
+        assert str(fields["ngram_match"]) == canon["--ngram-match"], family
+        assert fields["tail_skip"] == 2, family
+        assert fields["swaps"] == 64, family
+        assert fields["threads"] == "auto", family
+        if "--ram-experts-mib" in canon:
+            assert str(fields["ram_experts"]) == canon["--ram-experts-mib"], family
+        if "--vram-reserve-mib" in canon:
+            assert str(fields["vram_reserve"]) == canon["--vram-reserve-mib"], family
+
+
+def test_a_new_launcher_applies_the_shipped_preset() -> None:
+    # The template is resolved through the shipped presets file; passing the arch in the wrong
+    # argument slot silently disabled it, and a created launcher then carried the bare defaults.
+    mapping = args.new_model_flags("qwen35moe")
+    assert mapping["--temperature"] == "0.6"
+    assert mapping["--top-p"] == "0.95"
+    assert mapping["--top-k"] == "20"
+
+
+def test_the_shipped_catalog_rows_carry_the_canon() -> None:
+    rows = json.loads((LAUNCHER_DIR / "models.json").read_text(encoding="utf-8"))["models"]
+    for row in rows:
+        arch = str(row.get("arch"))
+        if arch not in CANON:
+            continue
+        canon = CANON[arch]
+        for field, flag in (
+            ("ctx", "--max-context"),
+            ("kv", "--kv"),
+            ("batch", "--prompt-batch"),
+            ("window", "--window"),
+            ("swaps", "--expert-swaps"),
+        ):
+            assert str(row[field]) == canon[flag], (row["id"], field)
+        assert str(row["tail_skip"]) == canon["--tail-skip"], row["id"]
+        assert str(row["threads"]) == "auto", row["id"]
+        assert str(row.get("kv_rotate", "on")) != "off", row["id"]
+        if "--ram-experts-mib" in canon:
+            assert str(row["ram_experts"]) == canon["--ram-experts-mib"], row["id"]
+        if "--vram-reserve-mib" in canon:
+            assert str(row["vram_reserve"]) == canon["--vram-reserve-mib"], row["id"]
+
+
+def test_the_two_drafters_are_mutually_exclusive_and_ngram_is_free() -> None:
+    row = {"args": args.new_model_flags("qwen35moe", {})}
+    args.set_model_arg_value(row, "--mtp", "on")
+    assert args.get_model_arg_value(row, "--draft") == "off"
+    assert args.get_model_arg_value(row, "--ngram") == "on"
+    args.set_model_arg_value(row, "--draft", "on")
+    assert args.get_model_arg_value(row, "--mtp") == "off"
+    assert args.get_model_arg_value(row, "--ngram") == "on"
+    args.set_model_arg_value(row, "--ngram", "off")
+    assert args.get_model_arg_value(row, "--mtp") == "off"
+    assert args.get_model_arg_value(row, "--draft") == "on"
+
+
+def test_the_policy_diagnostics_are_in_the_lab_registry() -> None:
+    from hyperlab.services import flag_docs, flags
+
+    for name in ("STRATA_POLICY_STATS", "STRATA_CARD_ROUTING"):
+        row = flags.flag(name)
+        assert row is not None, name
+        assert row.group == "ENVIRONMENT", name
+        assert row.env is True and row.kind == "switch", name
+        assert flag_docs.is_documented(name, ""), name
+
+
+def test_the_editor_draws_three_drafter_groups() -> None:
+    from hyperlab.pages.editor import layout
+
+    assert layout.GROUP_ITEMS["DRAFT"] == ("draft", "window", "draft_model")
+    assert layout.GROUP_ITEMS["MTP"] == ("mtp", "mtp_guesses", "draft_vocab")
+    assert layout.GROUP_ITEMS["NGRAM"] == ("ngram", "ngram_guesses", "ngram_match")
+    assert layout.LIST_GROUP_ORDER.index("DRAFT") < layout.LIST_GROUP_ORDER.index("MTP")
+    assert layout.LIST_GROUP_ORDER.index("MTP") < layout.LIST_GROUP_ORDER.index("NGRAM")
+
+
+def test_the_lab_writes_no_legacy_drafter_names() -> None:
+    from hyperlab.services import flags
+
+    names = {row.name for row in flags.all_rows()}
+    assert "--lookup" not in names
+    assert "--no-draft" not in names
+    assert {"--draft", "--mtp", "--ngram"} <= names
+
+

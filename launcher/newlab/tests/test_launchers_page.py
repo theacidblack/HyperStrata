@@ -353,7 +353,7 @@ def test_x_stops_the_server_only_after_the_confirm(tmp_path: Path) -> None:
         async with mount(page) as pilot:
             await pilot.pause(0.3)
             page.focus()
-            await pilot.press("x")
+            await pilot.press("k")
             await pilot.pause()
             assert "terminate" not in events
             await pilot.press("y")
@@ -456,7 +456,7 @@ def test_arrows_home_end_and_the_page_keys_move_one_row_at_a_time(tmp_path: Path
 def test_the_page_bindings_leave_the_global_keys_alone() -> None:
     bindings = {binding.key: binding.action for binding in LaunchersPage.BINDINGS}
     assert bindings["enter"] == "run"
-    assert bindings["x"] == "stop"
+    assert bindings["k"] == "stop"
     assert bindings["b"] == "task_view"
     assert bindings["o"] == "refresh"
     assert bindings["ctrl+r"] == "restore"
@@ -641,7 +641,7 @@ def test_full_model_name_fits_and_the_right_block_has_three_sections(tmp_path: P
             from hyperlab import keymap
 
             hints = keymap.hint("launchers", 120)
-            assert "enter run" in hints and "o refresh" in hints and "e edit" in hints
+            assert "enter run" in hints and "o refresh" in hints and "k stop" in hints
             # x and b are app keys, so the footer names the two page verbs;
             # the full key list still carries them in the ? help.
             help_text = "\n".join(keymap.help_lines("launchers", 120))
@@ -789,7 +789,7 @@ def test_the_shell_w_s_and_delete_reach_the_launch_list(tmp_path: Path, monkeypa
             await pilot.pause(0.2)
             page = app.query_one("#page-launchers")
             assert page.selected_index == 0
-            await pilot.press("s")  # the digit opens at nav; S enters the page
+            await pilot.press("enter")  # the digit opens at nav; Enter enters the page
             await pilot.pause()
             await pilot.press("s")
             await pilot.pause()
@@ -816,7 +816,7 @@ def test_x_always_asks_before_unloading(tmp_path: Path) -> None:
         async with mount(page) as pilot:
             await pilot.pause(0.3)
             page.focus()
-            await pilot.press("x")
+            await pilot.press("k")
             await pilot.pause()
             assert type(page.app.screen).__name__ == "Dialog"
             await pilot.press("n")
@@ -841,7 +841,7 @@ def test_a_launch_lands_on_the_server_page_with_a_load_view(
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.press("3")
             await pilot.pause(0.2)
-            await pilot.press("s")  # engage Launchers
+            await pilot.press("enter")  # engage Launchers
             await pilot.pause()
             await pilot.press("enter")
             await pilot.pause(0.2)
@@ -875,7 +875,7 @@ def test_b_returns_to_the_running_task_from_any_tab(
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.press("3")
             await pilot.pause(0.2)
-            await pilot.press("s")  # engage Launchers
+            await pilot.press("enter")  # engage Launchers
             await pilot.pause()
             await pilot.press("enter")
             await pilot.pause(0.2)
@@ -912,7 +912,7 @@ def test_esc_leaves_the_launchers_page_one_level_at_a_time(
             await pilot.pause(0.2)
             assert app.current_page == "launchers"
             assert app.focus_level == "nav"
-            await pilot.press("s")  # engage
+            await pilot.press("enter")  # engage
             await pilot.pause()
             assert app.focus_level == "page"
             await pilot.press("escape")
@@ -1100,7 +1100,7 @@ def test_e_on_launchers_opens_the_editor_for_the_selected_model(
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.press("3")
             await pilot.pause(0.2)
-            await pilot.press("s")  # engage the Launchers page
+            await pilot.press("enter")  # engage the Launchers page
             await pilot.pause(0.2)
             page = app.query_one("#page-launchers")
             page.selected_index = 1

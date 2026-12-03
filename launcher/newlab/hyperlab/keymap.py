@@ -75,15 +75,13 @@ SOFT_SHADOWS = {
     "engine": {
         "w": "cursor up while the page is engaged (shell cursor key)",
         "s": "cursor down while the page is engaged (shell cursor key)",
-        "a": "sideways while the page is engaged (shell tab key)",
-        "d": "sideways while the page is engaged (shell tab key)",
+        "a": "sideways while the page is engaged (a shell movement key)",
+        "d": "sideways while the page is engaged (a shell movement key)",
         "backspace": "leave a sub-level (shell back key)",
     },
-    "models": {"t": "presets screen (the theme lives in Settings, not on T)",
-               "d": "delete the selected model (app d is the next tab)"},
+    "models": {"t": "presets screen (the theme lives in Settings, not on T)"},
     "launchers": {
-        "x": "stop the selected launcher (app x stops the model)",
-        "b": "open the task view (app b returns to the task)",
+        "b": "open the selected run's task view (app b returns to the task)",
         "up": "move the launcher cursor up (shell cursor key)",
         "down": "move the launcher cursor down (shell cursor key)",
         "home": "first launcher (shell home key)",
@@ -92,31 +90,42 @@ SOFT_SHADOWS = {
         "pagedown": "page the launcher list down (shell page key)",
     },
     "settings": {
+        "enter": "change the selected row (app enter opens the page)",
+        "space": "toggle the selected toggle row (space is page-only)",
+        "slash": "find a setting (app / is free on this page)",
         "t": "refresh tick (the theme is picked on its own row)",
     },
     "setup": {
-        "a": "add a folder (app a is the previous tab)",
         "b": "browse a folder (app b is back to the task)",
-        "s": "save the scan (app s is cursor down)",
-        "x": "remove a folder (app x stops the model)",
     },
     "task": {
-        "x": "cancel the task (app x stops the model)",
         "escape": "leave the task (app esc goes back one page)",
+        "backspace": "leave the task (shell back key)",
     },
+    "editor": {
+        "w": "cursor up while the editor is engaged",
+        "s": "cursor down while the editor is engaged",
+        "up": "cursor up while the editor is engaged",
+        "down": "cursor down while the editor is engaged",
+        "delete": "remove this launcher (shell delete)",
+        "escape": "save and back (shell back key)",
+        "backspace": "save and back (shell back key)",
+        "enter": "edit the row (app enter opens the view)",
+    },
+    "build": {"b": "start the build (app b is back to the task)"},
 }
 
 # The neutral level: the tab row owns the keys, the page takes none.
 NAV_HINTS: tuple[tuple[str, str], ...] = (
-    ("a/d", "tab"),
-    ("s", "enter"),
+    ("tab", "tab"),
     ("enter", "open"),
     ("?", "keys"),
 )
 
 GLOBAL_ROWS: tuple[tuple[str, str], ...] = (
-    ("w / s, up / down", "move inside this screen"),
-    ("a / d, left / right", "previous and next tab"),
+    ("w / s, up / down", "move inside this screen; never opens or deletes"),
+    ("tab / shift+tab, left / right", "previous and next tab"),
+    ("x", "unload the running model, on every screen"),
     ("pgup / pgdn", "move or scroll by one page"),
     ("home / end", "first and last item, top and bottom"),
     ("tab / shift+tab", "next and previous tab; it loops"),
@@ -204,12 +213,11 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
         KeyRow("b", "b", "build", "build", kind="hidden"),
         KeyRow("o", "o", "tuned", "tuned"),
         KeyRow("n", "n", "new", "fresh"),
-        KeyRow("x", "x", "clean (asks)", "clean", "destructive"),
+        KeyRow("z", "z", "clean (asks)", "clean", "destructive"),
         KeyRow("v", "v", "pictures", "vision"),
     ),
     "models": (
         KeyRow("enter", "enter", "edit", "edit", "primary"),
-        KeyRow("d", "d", "delete", "remove", "destructive"),
         KeyRow("e", "e", "edit", "edit"),
         KeyRow("o", "o", "folder", "scan"),
         KeyRow("n", "n", "new", "new"),
@@ -234,7 +242,7 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
         KeyRow("up", "up", "up", "cursor_up_local", kind="hidden", hint=False),
         KeyRow("down", "down", "down", "cursor_down_local", kind="hidden", hint=False),
         KeyRow("f", "f", "list", "toggle_focus"),
-        KeyRow("x", "x", "clear", "clear_flag"),
+        KeyRow("u", "u", "unset", "clear_flag"),
         KeyRow("l", "l", "step up", "step(1)", kind="hidden", hint=False),
         KeyRow("h", "h", "step down", "step(-1)", kind="hidden", hint=False),
         KeyRow("minus", "-", "step down", "step(-1)", kind="hidden", hint=False),
@@ -250,7 +258,7 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
     ),
     "launchers": (
         KeyRow("enter", "enter", "run", "run", "primary"),
-        KeyRow("x", "x", "stop", "stop"),
+        KeyRow("k", "k", "stop", "stop"),
         KeyRow("b", "b", "task view", "task_view"),
         KeyRow("o", "o", "refresh", "refresh"),
         KeyRow("e", "e", "edit", "edit"),
@@ -270,6 +278,7 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
         KeyRow("R", "R", "restart", "restart"),
         KeyRow("r", "r", "refresh", "refresh"),
         KeyRow("S", "S", "start", "start", "primary"),
+        KeyRow("k", "k", "stop", "stop"),
     ),
     "architecture": (
         # The shell's cursor keys scroll the report; h/l move the model list.
@@ -279,18 +288,17 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
     ),
     "setup": (
         KeyRow("enter", "enter", "scan", "scan_selected", "primary"),
-        KeyRow("a", "a", "add folder", "add_folder"),
         KeyRow("i", "i", "add folder", "add_folder"),
         KeyRow("t", "t", "type path", "type_folder"),
         KeyRow("m", "m", "type path", "type_folder"),
         KeyRow("b", "b", "browse", "browse"),
         KeyRow("l", "l", "open folder", "browse_in"),
-        KeyRow("s", "s", "save", "save"),
-        KeyRow("x", "x", "remove folder", "remove_folder", "destructive"),
+        KeyRow("ctrl+s", "ctrl+s", "save", "save"),
+        KeyRow("delete", "del", "remove folder", "remove_folder", "destructive"),
         KeyRow("r", "r", "rescan", "rescan"),
     ),
     "task": (
-        KeyRow("x", "x", "cancel (asks)", "cancel", "destructive"),
+        KeyRow("c", "c", "cancel (asks)", "cancel", "destructive"),
         KeyRow("R", "R", "restart stage", "restart"),
         KeyRow("escape", "esc", "leave (keeps running)", "leave_ask"),
         KeyRow("backspace", "backspace", "leave (keeps running)", "leave_ask"),
@@ -317,9 +325,12 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
     ),
     "settings": (
         KeyRow("enter", "enter", "change", "enter", "primary"),
+        KeyRow("j", "j", "next group", "next_category"),
+        KeyRow("k", "k", "prev group", "previous_category"),
+        KeyRow("slash", "/", "find", "search"),
         KeyRow("e", "e", "edit paths", "edit_paths"),
         KeyRow("ctrl+s", "ctrl+s", "save", "save"),
-        KeyRow("space", "space", "toggle", "toggle_run_logs"),
+        KeyRow("space", "space", "toggle", "toggle_selected"),
         KeyRow("plus", "+", "tick up", "tick_up"),
         KeyRow("minus", "-", "tick down", "tick_down"),
         KeyRow("u", "u", "update", "update_engine"),
@@ -375,7 +386,7 @@ FOOTER_PAIRS: tuple[tuple[str, str], ...] = (
 #: key table, so a key that is renamed or rebound cannot leave a stale hint
 #: behind, and a hint can never name a key the page does not bind.
 _EDITOR_FOOTER_ORDER = (
-    "enter", "w", "x", "f", "t", "g", "c", "S", "ctrl+s", "R", "v", "delete",
+    "enter", "w", "u", "f", "t", "g", "c", "S", "ctrl+s", "R", "v", "delete",
     "escape",
 )
 

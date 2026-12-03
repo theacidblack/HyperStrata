@@ -23,20 +23,23 @@ from . import archs
 
 PHASE_SWAP = "--phase-swap"
 PHASE_SWAP_FIELDS: tuple[str, str] = ("phase_prefill", "phase_decode")
-NO_DRAFT = "--no-draft"
 KV_WHOLE = "--kv-whole"
 KV_ROTATE = "--kv-rotate"
 
 SWITCH_TWINS: dict[str, str] = {
     KV_WHOLE: "kv_whole",
     KV_ROTATE: "kv_rotate",
-    NO_DRAFT: "draft",
+    "--draft": "draft",
+    "--mtp": "mtp",
+    "--ngram": "ngram",
 }
-"""Switch flag -> the boolean row field that mirrors it (``draft`` is inverted)."""
+"""Switch flag -> the boolean row field that mirrors it."""
 
 BOOLEAN_FLAGS: frozenset[str] = frozenset(
     {
-        NO_DRAFT,
+        "--draft",
+        "--mtp",
+        "--ngram",
         KV_WHOLE,
         KV_ROTATE,
         "--lock-experts",
@@ -138,24 +141,30 @@ FLAG_REGISTRY: tuple[Flag, ...] = (
     _f("--cpu-share", "number", "PROMPT", default="auto", float_=True, step=0.05,
        help="share of those experts the CPU computes meanwhile (0 = none)"),
 
-    _f("--window", "number", "DECODE", default="8", field="window", step=1,
+    _f("--window", "number", "DRAFT", default="8", field="window", step=1,
        help="the most tokens that go through the model at once"),
-    _f("--lookup", "number", "DECODE", default="8", step=1,
-       help="guess what followed a repeat of the last N or more tokens"),
-    _f(NO_DRAFT, "switch", "DECODE", default="off",
-       help="do not run the block that guesses ahead"),
-    _f("--draft-model", "text", "DECODE", default="in the model",
+    _f("--draft", "switch", "DRAFT", default="off", field="draft",
+       help="use a separate draft head file to guess tokens"),
+    _f("--draft-model", "text", "DRAFT", default="in the model",
        help="a file of the same model to take that block from"),
-    _f("--draft-vocab", "number", "DECODE", default="131072", step=4096,
+    _f("--mtp", "switch", "MTP", default="on", field="mtp",
+       help="use the model's own MTP block as a drafter"),
+    _f("--mtp-guesses", "number", "MTP", default="3", field="mtp_guesses", step=1,
+       help="tokens the active block guesses each round"),
+    _f("--draft-vocab", "number", "MTP", default="131072", step=4096,
        help="the block guesses among the vocabulary's first N (0 = all)"),
+    _f("--ngram", "switch", "NGRAM", default="on", field="ngram",
+       help="use the suffix or n-gram lookup drafter"),
+    _f("--ngram-guesses", "number", "NGRAM", default="7", field="ngram_guesses", step=1,
+       help="tokens the n-gram drafter guesses each round"),
+    _f("--ngram-match", "number", "NGRAM", default="3", field="ngram_match", step=1,
+       help="shortest repeat the n-gram drafter trusts (0 = never)"),
     _f("--no-graphs", "switch", "DECODE", default="off",
        help="launch a token's kernels one by one instead of a CUDA graph"),
     _f("--batch", "number", "DECODE", default="0", step=1,
        help="N answers written together, each with its own state"),
     _f("--slots", "number", "DECODE", default="0", step=1,
        help="the same as --batch: N answers written together"),
-    _f("--batch-mtp", "switch", "DECODE", default="off",
-       help="with --batch and a draft block: each answer checks its guess"),
     _f("--eos-ids", "list", "DECODE", default="the file's",
        help="tokens that end a reply"),
 
@@ -175,11 +184,18 @@ FLAG_REGISTRY: tuple[Flag, ...] = (
        help="a session file whose conversation stays for the whole run"),
 
     _f("--tail-skip", "number", "TUNING", default="0", field="tail_skip", step=1,
-       help="leave out experts a window ranks at place N+1 or later"),
+       help="leave out experts a window ranks at place N+1 or later; this changes results"),
     _f("--skip-weight", "number", "TUNING", default="0", float_=True, step=0.05,
-       help="leave out experts a window weighs under F of their weight"),
+       help="leave out experts a window weighs under F of their weight; this changes results"),
     _f("--cache-bias", "number", "TUNING", arch_flags=True, default="0", float_=True, step=0.05,
        help="add F to a router score for each expert that is in VRAM"),
+    _f("--expert-policy", "text", "TUNING", default="adaptive", field="expert_policy",
+       help="adaptive learns the cache from the session (the default); classic keeps it fixed; "
+            "placement only, the cache never changes a result"),
+    _f("--expert-stage-mib", "number", "TUNING", default="0", field="expert_stage_mib", step=64,
+       help="MiB of VRAM for experts the adaptive cache expects next (0 = off; adaptive only)"),
+    _f("--batch-mtp", "switch", "ADVANCED", default="off",
+       help="with --batch and a draft block: each answer checks its guess"),
 
     _f("--attn-requant", "text", "INKLING", arch_flags=True, default="the file's",
        help="requantize the attention matrices: q5_0, q4_0 or iq4_nl"),
@@ -227,6 +243,10 @@ ENV_REGISTRY: tuple[Flag, ...] = (
        help="0 turns off holding the experts outside VRAM in RAM after the load"),
     _f("STRATA_WARM", "text", "ENVIRONMENT", default="unset", env=True,
        help="the load's page warm: prefetch or twopass (unset reads and touches each window)"),
+    _f("STRATA_POLICY_STATS", "switch", "ENVIRONMENT", default="unset", env=True,
+       help="print one expert-policy line per request: hit rate, staging, cost, swaps"),
+    _f("STRATA_CARD_ROUTING", "switch", "ENVIRONMENT", default="unset", env=True,
+       help="also report card-routed experts to the policy; off, only when all experts are in VRAM"),
 )
 
 
@@ -236,6 +256,8 @@ FIELD_FLAG_MAP: dict[str, str] = {
     "batch": "--prompt-batch",
     "window": "--window",
     "tail_skip": "--tail-skip",
+    "expert_policy": "--expert-policy",
+    "expert_stage_mib": "--expert-stage-mib",
     "swaps": "--expert-swaps",
     "kv": "--kv",
     "kv_whole": KV_WHOLE,
@@ -244,11 +266,15 @@ FIELD_FLAG_MAP: dict[str, str] = {
     "top_k": "--top-k",
     "top_p": "--top-p",
     "min_p": "--min-p",
-    "lookup": "--lookup",
+    "draft": "--draft",
+    "mtp": "--mtp",
+    "ngram": "--ngram",
+    "mtp_guesses": "--mtp-guesses",
+    "ngram_guesses": "--ngram-guesses",
+    "ngram_match": "--ngram-match",
     "draft_vocab": "--draft-vocab",
     "draft_model": "--draft-model",
     "batch_mtp": "--batch-mtp",
-    "draft": "--no-draft",
     "ram_experts": "--ram-experts-mib",
     "vram_reserve": "--vram-reserve-mib",
     "stage_read_mib": "--stage-read-mib",
@@ -257,7 +283,7 @@ FIELD_FLAG_MAP: dict[str, str] = {
     "phase_decode": PHASE_SWAP,
 }
 
-MTP_ONLY: tuple[str, ...] = (NO_DRAFT, "--draft-vocab", "--draft-model", "--batch-mtp")
+MTP_ONLY: tuple[str, ...] = ("--mtp", "--draft-vocab", "--draft-model", "--batch-mtp")
 
 
 def flag_registry() -> tuple[Flag, ...]:
@@ -305,9 +331,11 @@ def test_flag_arch(flag_row: Flag, arch: str) -> bool:
 
 
 def flag_values(arch: str, flag_row: Flag) -> tuple[str, ...]:
-    """The values a row accepts when the set is closed.  Only --kv is closed."""
+    """The values a row accepts when the set is closed.  Only two are closed."""
     if flag_row.name == "--kv":
         return archs.kv_formats(arch)
+    if flag_row.name == "--expert-policy":
+        return ("classic", "adaptive")
     return ()
 
 
@@ -390,9 +418,9 @@ def availability(row: dict[str, Any], flag_row: Flag) -> tuple[bool, str]:
 
     caps = discovery.model_caps(row)
     name = flag_row.name
-    if name == NO_DRAFT and caps.known:
-        state = "on" if caps.mtp else "off"
-        return False, f"set from the model file: MTP is {state} ({caps.mtp_why})"
+    if name == "--draft" and not str(row.get("draft_model") or ""):
+        if flag_value(row, flag_row) != "on":
+            return False, "choose a draft file first; --draft needs one"
     if name == "--draft-vocab" and caps.known and not caps.mtp:
         return False, f"{caps.mtp_why}; there is no draft vocabulary to set"
     if name == "--batch-mtp" and caps.known and not caps.mtp:
@@ -437,6 +465,13 @@ def set_flag_value(row: dict[str, Any], flag_row: Flag, value: str) -> tuple[boo
             return False, "KV must be one of: " + ", ".join(allowed)
         args_service.set_model_arg_value(row, flag_row.name, pick)
         return True, ""
+    if flag_row.name == "--expert-policy":
+        allowed = flag_values(arch_for_row(row), flag_row)
+        pick = value.lower()
+        if pick not in allowed:
+            return False, "expert policy must be one of: " + ", ".join(allowed)
+        args_service.set_model_arg_value(row, flag_row.name, pick)
+        return True, ""
     if flag_row.kind == "number":
         try:
             number = float(value)
@@ -446,10 +481,10 @@ def set_flag_value(row: dict[str, Any], flag_row: Flag, value: str) -> tuple[boo
             if number != int(number):
                 return False, "enter a whole number"
             number = int(number)
+        if flag_row.name == "--expert-stage-mib" and number < 0:
+            return False, "the stage budget cannot be below 0"
         args_service.set_model_arg_value(row, flag_row.name, f"{number:g}")
         return True, ""
-    if flag_row.name == NO_DRAFT and value == "on":
-        args_service.set_model_arg_value(row, "--window", "1")
     args_service.set_model_arg_value(row, flag_row.name, value)
     return True, ""
 
@@ -500,25 +535,19 @@ def mtp_summary(row: dict[str, Any] | None) -> str:
     if not caps.known:
         return "MTP: the model file is offline, so nothing is changed"
     if not caps.mtp:
-        return "no MTP block in this file; window 1, no draft"
-    win_row = flag("--window")
-    win = flag_value(row, win_row) if win_row else "-"
-    if win in ("", "-"):
-        win = win_row.default if win_row else "-"
-    lookup_row = flag("--lookup")
-    lookup = flag_value(row, lookup_row) if lookup_row else "-"
-    if lookup in ("", "-"):
-        lookup = lookup_row.default if lookup_row else "-"
-    vocab_row = flag("--draft-vocab")
-    vocab = flag_value(row, vocab_row) if vocab_row else "-"
-    if vocab in ("", "-"):
-        vocab = vocab_row.default if vocab_row else "-"
-    ids = "any id"
-    if vocab.isdigit() and int(vocab) > 0:
-        ids = f"the first {vocab} ids"
+        return "no MTP block in this file; the n-gram drafter is separate"
+    known = {}
+    for name in ("--draft", "--mtp", "--ngram", "--window", "--mtp-guesses", "--ngram-guesses"):
+        flag_row = flag(name)
+        value = flag_value(row, flag_row) if flag_row else "-"
+        if value in ("", "-") and flag_row is not None:
+            value = flag_row.default
+        known[name] = value or "-"
     return (
-        f"MTP block ({caps.nextn} nextn): window {win}, lookup {lookup}, "
-        f"guesses {ids}"
+        f"MTP block ({caps.nextn} nextn): draft {known['--draft']}, "
+        f"MTP {known['--mtp']}, n-gram {known['--ngram']}; "
+        f"window {known['--window']}, guesses "
+        f"{known['--mtp-guesses']}/{known['--ngram-guesses']}"
     )
 
 
@@ -565,7 +594,6 @@ __all__ = [
     "KV_ROTATE",
     "KV_WHOLE",
     "MTP_ONLY",
-    "NO_DRAFT",
     "PHASE_SWAP",
     "PHASE_SWAP_FIELDS",
     "SWITCH_TWINS",

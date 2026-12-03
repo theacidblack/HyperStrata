@@ -46,12 +46,15 @@ from hyperlab.tokens import palette
 from .line_view import clip
 from .panels.feed.panel import FeedPanel
 from .summary import (
+    activity_text,
     context_text,
+    load_percent,
     model_file_text,
 )
 
 _CHECKING = "checking /health ..."
 _UNLOAD_PROBE_SECONDS = 0.5
+_SEP = "  \u00b7  "
 
 
 class ServerPage(LabPage):
@@ -118,6 +121,8 @@ class ServerPage(LabPage):
         self._unload_probed_at = 0.0
         self._last_line = ""
         self._last_line_at: float | None = None
+        self._frame = 0
+        self._busy_timer = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="server-body"):
@@ -134,6 +139,121 @@ class ServerPage(LabPage):
     @property
     def status(self) -> str:
         return f"SERVER {state_word(self.service.status_word()).upper()}"
+
+    def on_unmount(self) -> None:
+        self._stop_busy_tick()
+
+    def _frame_tick(self) -> None:
+        """One animation frame a second while a start or a stop runs.
+
+        A pushed screen covers this page, and a covered page pays for no file
+        IO; the frame still advances, so the strip resumes in step.
+        """
+        if not self.is_page_visible():
+            return
+        self._frame += 1
+        self.reload()
+
+    def _stop_busy_tick(self) -> None:
+        if self._busy_timer is not None:
+            try:
+                self._busy_timer.stop()
+            except Exception:  # noqa: BLE001 - a dead timer is fine
+                pass
+            self._busy_timer = None
+
+    def _keep_busy_tick(self, busy: bool) -> None:
+        if busy and self._busy_timer is None:
+            try:
+                self._busy_timer = self.set_interval(
+                    1.0, self._frame_tick, name="server-busy"
+                )
+            except Exception:  # noqa: BLE001 - a page before mount has no timer
+                self._busy_timer = None
+        elif not busy:
+            self._stop_busy_tick()
+
+    def _busy_strip(self, snap, alive: bool):  # noqa: ANN001 - a Snapshot
+        """(word, detail, percent, steps, elapsed) while the model moves, else None."""
+        state = str(getattr(snap, "state", "") or "").lower()
+        phase = str(getattr(snap, "phase", "") or "").lower()
+        preparing = False
+        try:
+            preparing = bool(self.service.preparing())
+        except Exception:  # noqa: BLE001 - a fake service has no stages
+            preparing = False
+        if state == "unloading":
+            port = int(getattr(snap, "port", 0) or 0)
+            where = f"port {port}" if port else "the port"
+            return (
+                "unloading",
+                f"closing the engine; waiting for {where} to be free",
+                None,
+                None,
+                self._elapsed_text(),
+            )
+        if not (preparing or state == "starting" or (alive and phase in ("loading", "starting"))):
+            return None
+        steps = None
+        try:
+            steps = list(self.service.load_steps())
+        except Exception:  # noqa: BLE001 - a fake service has no stages
+            steps = None
+        percent = None
+        detail = ""
+        if alive:
+            found = load_percent(self.feed_panel.lines())
+            if found is not None:
+                percent, stage = found
+                detail = (
+                    "warming the experts"
+                    if stage == "warm"
+                    else "reading the weights"
+                )
+            else:
+                detail = "starting the engine"
+        else:
+            stage = str(getattr(self.service, "task_stage", "") or "")
+            if stage == "tokenizer":
+                detail = "building the tokenizer pack and the chat template"
+            elif stage == "server":
+                detail = "writing the run config and starting the server"
+            else:
+                detail = "checking the model, the port and the memory"
+        return ("loading", detail, percent, steps, self._elapsed_text())
+
+    def _elapsed_text(self) -> str:
+        try:
+            return str(self.service.busy_elapsed_text())
+        except Exception:  # noqa: BLE001 - a fake service has no clock
+            return ""
+
+    def _paint_busy(self, snap, alive: bool, strip=None) -> bool:  # noqa: ANN001 - a Snapshot
+        """Show the animated strip while a start or a stop runs."""
+        if strip is None:
+            strip = self._busy_strip(snap, alive)
+        activity = self.query_one("#server-activity", Static)
+        if strip is None:
+            activity.update("")
+            activity.display = False
+            self._keep_busy_tick(False)
+            return False
+        word, detail, percent, steps, elapsed = strip
+        theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
+        activity.update(
+            activity_text(
+                word=word,
+                detail=detail,
+                percent=percent,
+                tick=self._frame,
+                steps=steps,
+                elapsed=elapsed,
+                theme=theme,
+            )
+        )
+        activity.display = True
+        self._keep_busy_tick(True)
+        return True
 
     def _track_line(self, lines: list[str]) -> None:
         """Remember when the newest engine line arrived, not when it was read."""
@@ -160,7 +280,6 @@ class ServerPage(LabPage):
         health_line = self.query_one("#server-health", Static)
         empty = self.query_one("#server-empty", Static)
         empty_note = self.query_one("#server-empty-note", Static)
-        activity = self.query_one("#server-activity", Static)
         actions = self.query_one("#server-actions", Static)
         theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
         note = _CHECKING if self.checking else self.busy_note
@@ -205,8 +324,6 @@ class ServerPage(LabPage):
             empty.display = False
             empty_note.display = False
             actions.display = False
-            activity.update("")
-            activity.display = False
             self.feed_panel.display = True
             self.feed_panel.render_feed(lines=lines)
         else:
@@ -215,6 +332,7 @@ class ServerPage(LabPage):
                 has_log = bool(self.feed_panel.lines())
             except Exception:  # noqa: BLE001 - a missing log is not a state
                 has_log = False
+            busy_strip = self._busy_strip(snap, alive)
             if snap.state == "unloading":
                 word = "unloading"
             elif (snap.state == "failed" and snap.detail) or self.last_error:
@@ -225,6 +343,11 @@ class ServerPage(LabPage):
                 word = "no model"
             if note:
                 state.update(note)
+            elif busy_strip is not None:
+                # A start before its engine exists: the stage word, not the
+                # never-started sentence.
+                state.update(busy_strip[0])
+                word = busy_strip[0]
             else:
                 state.update(word)
             failed = word == "failed"
@@ -251,7 +374,7 @@ class ServerPage(LabPage):
                     ("   ".join(facts) + "\n" if facts else "")
                     + self._retry_note()
                 )
-                actions.update("Retry  S          Clear run  X")
+                actions.update("Retry  S          Clear run  K")
                 actions.display = True
             elif stopped:
                 empty.display = True
@@ -275,9 +398,8 @@ class ServerPage(LabPage):
                 actions.display = False
             health_line.update("")
             health_line.display = False
-            activity.update("")
-            activity.display = False
             self.feed_panel.display = False
+        self._paint_busy(snap, alive)
         if snap.state == "unloading" and not alive:
             self._probe_unload()
 
@@ -302,7 +424,7 @@ class ServerPage(LabPage):
         kept = [(name, text) for name, text in parts if text]
 
         def line() -> str:
-            return "   ".join(text for _name, text in kept)
+            return _SEP.join(text for _name, text in kept)
 
         if room:
             for drop in ("model", "health", "following", "ctx"):
@@ -318,10 +440,10 @@ class ServerPage(LabPage):
         opened = str(getattr(self.app, "focus_level", "page")) == "page"
         if opened:
             note = "Retry: press S."
-            return f"{note}   Clear run: press X." if clear else note
+            return f"{note}   Clear run: press K." if clear else note
         note = "Retry: press Enter to open this page, then S."
         if clear:
-            note += "   Clear run: press X after that."
+            note += "   Clear run: press K after that."
         return note
 
     def _health_text(self, snap) -> str:  # noqa: ANN001 - a Snapshot
@@ -470,13 +592,18 @@ class ServerPage(LabPage):
         state = str(getattr(snap, "state", "") or "").lower()
         model = str(getattr(snap, "model", "") or "the model")
         row = ""
+        kind = ""
         try:
             view = self.feed_panel.window()
-            row = str(view[-1]).strip() if view else ""
+            if view:
+                row = str(view[-1]).strip()
+                kind = str(getattr(view[-1], "kind", "") or "").upper()
         except Exception:  # noqa: BLE001 - the feed may not be mounted
             row = ""
+            kind = ""
         if alive:
-            parts = [f"last line: {row}" if row else ""]
+            newest = f"{kind} {row}".strip() if row else ""
+            parts = [f"last line: {newest}" if newest else ""]
             try:
                 parts.append(self.feed_panel.paused_text())
             except Exception:  # noqa: BLE001 - the feed may not be mounted
@@ -491,7 +618,7 @@ class ServerPage(LabPage):
 
     def on_key(self, event) -> None:  # noqa: ANN001 - Textual key event
         """X stops a live model, and clears a failed run when it is stopped."""
-        if event.key == "x":
+        if event.key == "k":
             event.stop()
             if self._failed_and_stopped():
                 self.clear_failure()

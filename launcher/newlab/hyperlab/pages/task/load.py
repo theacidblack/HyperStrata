@@ -40,6 +40,7 @@ LOAD_PERCENT_RE = re.compile(r"(?i)\bload(?:ing)?[^%\n]{0,24}?(\d{1,3})\s*%\s*(?
 _PHASE_WEIGHTS = "reading the weights into VRAM and RAM"
 _PHASE_WARM = "warming the experts in RAM"
 _PHASE_SERVER = "starting the server"
+_PHASE_TOKENIZER = "building the tokenizer pack and the chat template"
 
 # How many of the engine's own lines the load view keeps in its fixed column.
 LOAD_LINE_ROWS = 6
@@ -127,6 +128,29 @@ def engine_percent(lines: Iterable[str]) -> tuple[int, str] | None:
     return newest
 
 
+def _newest_stage(lines: Iterable[str]) -> tuple[str, str]:
+    """The newest stage marker, read from the run's own lines.
+
+    A first start writes ``tokenizer:`` notes before the engine exists, so the
+    view can name that stage instead of waiting with a blank one.
+    """
+    for line in reversed(list(lines)):
+        text = str(line).lower()
+        if "tokenizer:" in text:
+            return "tokenizer", _PHASE_TOKENIZER
+        if "server:" in text:
+            return "server", _PHASE_SERVER
+        if "warming" in text:
+            return "warm", _PHASE_WARM
+        if "loaded in" in text:
+            return "server", _PHASE_SERVER
+        if "ready:" in text:
+            return "ready", "the server is up"
+    # No stage line: the state word only.  A stage name is never invented here,
+    # so the run bar and this view agree on one word.
+    return "loading", "waiting for the engine to report"
+
+
 def load_state(
     model: TaskModel | None = None,
     spec: dict[str, Any] | None = None,
@@ -138,7 +162,6 @@ def load_state(
     spec = spec or (model.load if model is not None else None) or {}
     body = list(lines if lines is not None else (model.lines if model is not None else []))
     found = engine_percent(body)
-    joined = "\n".join(body[-60:])
     if found is not None:
         percent, kind = found
         if kind == "warm":
@@ -152,16 +175,7 @@ def load_state(
         busy = ""
     else:
         percent = None
-        if "warming" in joined:
-            phase, detail = "warm", _PHASE_WARM
-        elif "loaded in" in joined:
-            phase, detail = "server", _PHASE_SERVER
-        elif "ready:" in joined:
-            phase, detail = "ready", "the server is up"
-        else:
-            # No engine stage: the state word only.  A stage name is never
-            # invented here, so the run bar and this view agree on one word.
-            phase, detail = "loading", "waiting for the engine to report"
+        phase, detail = _newest_stage(body)
         progress = f"stage: {phase}" if phase != "loading" else ""
         busy = busy_frame(tick)
     ok = bool(model is not None and model.done and model.ok)
@@ -609,8 +623,6 @@ class LoadScreen(LabPage):
     _LEAVE_KEYS = {
         "tab": "action_next_tab",
         "shift+tab": "action_previous_tab",
-        "a": "action_previous_tab",
-        "d": "action_next_tab",
         "left": "action_previous_tab",
         "right": "action_next_tab",
     }
@@ -755,6 +767,10 @@ class UnloadScreen(LabPage):
         self._clock = clock
         self.started = clock()
         self.free = False
+        self.closed = False
+        self.last_message = ""
+        self._timer: Timer | None = None
+        self._free_ticks = 0
         self.unload_panel = UnloadPanel(id="unload-panel")
 
     def compose(self) -> ComposeResult:
@@ -792,6 +808,69 @@ class UnloadScreen(LabPage):
             self.query_one("#unload-note", Static).update(state.detail)
         except Exception:  # noqa: BLE001 - not mounted yet
             pass
+
+    # --- the animation ---------------------------------------------------
+    def on_mount(self) -> None:
+        self._timer = self.set_interval(
+            LOAD_TICK_SECONDS, self._tick, name="unload-state"
+        )
+        self.reload()
+        self._tick()
+
+    def on_unmount(self) -> None:
+        self._stop_timer()
+
+    def _stop_timer(self) -> None:
+        if self._timer is not None:
+            try:
+                self._timer.stop()
+            except Exception:  # noqa: BLE001 - a dead timer is fine
+                pass
+            self._timer = None
+
+    def _tick(self) -> None:
+        """Move the clock and the state chip once a tick; close when free."""
+        if self.closed:
+            self._stop_timer()
+            return
+        self.reload()
+        if self.state.word != "unloaded":
+            self._free_ticks = 0
+            return
+        # Hold the "unloaded" word for one whole tick, so the view is seen to
+        # finish rather than blinking away the moment the port is free.
+        self._free_ticks += 1
+        if self._free_ticks >= 2:
+            self._finish()
+
+    def _finish(self) -> None:
+        """The port is free: let the service record it, then leave."""
+        if self.closed:
+            return
+        self.closed = True
+        self._stop_timer()
+        self.last_message = "the model is unloaded; the card is free"
+        self.reload()
+        # The service still says "unloading" until someone probes the port.
+        # The view is that someone, so a stop on any tab ends in one state.
+        service = getattr(self.app, "server", None)
+        check = getattr(service, "check_unload", None)
+        if callable(check):
+            try:
+                self.run_worker(
+                    check, thread=True, name="unload-check", group="unload-check"
+                )
+            except Exception:  # noqa: BLE001 - the state word is best effort
+                pass
+        screen = getattr(self, "screen", None)
+        if screen is None or getattr(screen, "page", None) is not self:
+            return
+        dismiss = getattr(screen, "dismiss", None)
+        if callable(dismiss):
+            try:
+                dismiss(self.last_message)
+            except Exception:  # noqa: BLE001 - already going away
+                pass
 
 
 __all__ = [

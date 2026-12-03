@@ -12,6 +12,10 @@ palette role, so the marker reads the same in every theme and colour is never
 used as decoration.  The clock is always eight cells wide and the marker is
 always five, so a row never shifts sideways as the log grows.
 
+A row can also arrive as a ``RunRow``: the same text with the clock and the kind
+already decided by the caller.  The Server page cleans a run log before it
+paints, so a row there does not have to guess from a prefix.
+
 The body keeps its own width: a long line is cut once, with one ellipsis, at
 the caller's width.  Nothing wraps into a second row.
 """
@@ -39,6 +43,15 @@ KIND_ROLE = {
     "error": "bad",
 }
 
+# The body is the quiet part; a request row is the one a reader scans for.
+BODY_ROLE = {
+    "info": "text-soft",
+    "load": "log",
+    "ready": "log",
+    "chat": "text",
+    "error": "log",
+}
+
 _TS_RE = re.compile(
     r"^\s*\[?(?:\d{4}-\d{2}-\d{2}[ T])?(\d{2}:\d{2}:\d{2})(?:[.,]\d+)?\]?\s*"
 )
@@ -59,6 +72,25 @@ _CHAT_RE = re.compile(
 )
 _HYPER_RE = re.compile(r"^\[hyper\]")
 _HYPER_NUMBER_RE = re.compile(r"(?<![\w.:/-])(\d[\d,]*(?:\.\d+)?%?)(?=(?:t/s|s)?(?![\w.:/-]))")
+
+
+class RunRow(str):
+    """One feed row: the body is the string, plus the clock and the kind.
+
+    It is a ``str`` on purpose.  The feed's window, its scroll count and its
+    plain-text export all keep working on the row without a second type, and a
+    row that carries no clock or kind reads exactly like the raw line.
+    """
+
+    clock: str
+    kind: str
+
+    def __new__(cls, text: str = "", clock: str = "", kind: str = "") -> "RunRow":
+        row = super().__new__(cls, str(text or ""))
+        row.clock = str(clock or "")
+        row.kind = str(kind or "")
+        return row
+
 
 
 def clip(text: object, width: int) -> str:
@@ -96,21 +128,27 @@ def split_stamp(line: str) -> tuple[str, str]:
     return match.group(1), text[match.end():]
 
 
-def _append_body(text: Text, body: str, theme: str) -> None:
+def _append_body(
+    text: Text, body: str, theme: str, *, numbers: bool = False, role: str = "log"
+) -> None:
     """A [hyper] row: the gutter muted, the leading word bold, every number the accent."""
-    if not _HYPER_RE.match(body):
-        text.append(body, style=palette.colour(theme, "log"))
+    style = palette.colour(theme, role)
+    if _HYPER_RE.match(body):
+        text.append("[hyper]", style=palette.colour(theme, "muted"))
+        rest = body[len("[hyper]"):]
+    elif numbers:
+        rest = body
+    else:
+        text.append(body, style=style)
         return
-    text.append("[hyper]", style=palette.colour(theme, "muted"))
-    rest = body[len("[hyper]"):]
     pos = 0
     for match in _HYPER_NUMBER_RE.finditer(rest):
         if match.start() > pos:
-            text.append(rest[pos:match.start()], style=palette.colour(theme, "log"))
+            text.append(rest[pos:match.start()], style=style)
         text.append(match.group(1), style=palette.colour(theme, "accent"))
         pos = match.end()
     if pos < len(rest):
-        text.append(rest[pos:], style=palette.colour(theme, "log"))
+        text.append(rest[pos:], style=style)
 
 
 def line_text(
@@ -119,15 +157,26 @@ def line_text(
     *,
     newest: bool = False,
     width: int | None = None,
+    kind: str | None = None,
 ) -> Text:
     """One row: gutter, clock, kind word, message.  Stable widths throughout."""
-    stamp, rest = split_stamp(line)
-    kind = kind_of(rest)
-    body_source = rest.lstrip()
+    if isinstance(line, RunRow):
+        stamp = line.clock
+        body_source = str(line).strip()
+        resolved = kind if kind in KIND_ROLE else line.kind
+        if resolved not in KIND_ROLE:
+            resolved = kind_of(body_source)
+    else:
+        stamp, rest = split_stamp(line)
+        resolved = kind if kind in KIND_ROLE else kind_of(rest)
+        body_source = rest.lstrip()
     gutter = "> " if newest else " " * GUTTER_WIDTH
-    clock = f"{stamp:>{STAMP_WIDTH}} "
-    marker = f"{kind:<{KIND_WIDTH}} "
+    clock = f"{stamp:>{STAMP_WIDTH}}  " if stamp else ""
+    marker = f"{resolved.upper():<{KIND_WIDTH}} "
     prefix = gutter + clock + marker
+    if not body_source and not stamp:
+        # A spacer row between two runs: no marker, no text.
+        return Text()
     body = clip(body_source, width - len(prefix)) if width is not None else body_source
 
     text = Text()
@@ -136,9 +185,14 @@ def line_text(
     else:
         text.append(gutter)
     text.append(clock, style=palette.colour(theme, "dim"))
-    text.append(f"{kind:<{KIND_WIDTH}}", style=palette.colour(theme, KIND_ROLE[kind]))
+    text.append(
+        f"{resolved.upper():<{KIND_WIDTH}}",
+        style=palette.colour(theme, KIND_ROLE[resolved]),
+    )
     text.append(" ")
-    _append_body(text, body, theme)
+    _append_body(
+        text, body, theme, numbers=resolved == "chat", role=BODY_ROLE[resolved]
+    )
     return text
 
 
@@ -170,6 +224,7 @@ __all__ = [
     "KINDS",
     "KIND_ROLE",
     "KIND_WIDTH",
+    "RunRow",
     "STAMP_WIDTH",
     "clip",
     "kind_of",

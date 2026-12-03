@@ -15,6 +15,7 @@
 #include "strata/core/device.hpp"
 #include "strata/core/gpu_lane.hpp"
 #include "strata/core/batch_finish.hpp"
+#include "strata/core/tail_policy.hpp"
 #include "strata/core/logit_guard.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -119,8 +120,7 @@ void install_stop_handlers() {
 // model whose guesses come together (Engine::guesses_at_once()).
 constexpr int kBlockWindow = 4;
 
-// A window longer than that is for a copy: a repeat of the conversation whose match is this many tokens or more.
-// A repeat of a few tokens is in any text, and what followed it there is seldom what follows here for long.
+// A window longer than that is for a copy: a repeat of the conversation whose match is this many tokens or more.// A repeat of a few tokens is in any text, and what followed it there is seldom what follows here for long.
 constexpr int kCopyMatch = 8;
 
 // With batch slots a prompt is read in pieces: between two, a BYIELD can stop the read and the slots write for half
@@ -530,6 +530,17 @@ private:
     }
 };
 
+// The drafters' own settings.  They are separate systems: DRAFT is a separate draft head (a file), MTP is the
+// model's own block, NGRAM is the suffix lookup.  A model runs one block at most, so DRAFT and MTP never both
+// apply; NGRAM is independent of both.
+struct SpecOpts {
+    bool block = true;      // the block that guesses ahead (the model's MTP, or the draft head)
+    bool ngram = true;      // the suffix lookup
+    int mtp_guesses = 3;    // most tokens the block may guess in a round
+    int ngram_guesses = 7;  // most tokens the suffix lookup may fill
+    int ngram_match = 3;    // shortest repeat worth proposing from
+};
+
 struct Session {
     Engine& engine;
     std::vector<int32_t> eos;
@@ -546,18 +557,27 @@ struct Session {
     // time, which of the two pays.  It and the repeats are the other engine's (strata/spec).
     int most;                             // the tokens of a window at most; 1: no guesses
     bool look;                            // guess from repeats
+    int mtp_guesses;                      // the block's own depth
+    int ngram_guesses;                    // the repeat's own depth
     strata::spec::SuffixDrafter repeats;
     strata::spec::DraftPolicy policy;
     LookupGate gate;                      // whether the repeat is asked at all: its guesses must pay (LookupGate)
     Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
+    bool block_on;                        // the block may be asked this request
 
-    Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, int lookup)
+    Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, const SpecOpts& s)
         : engine(e), eos(std::move(eos_ids)), flags(f), kept(e, with_floor(f)),
-          most(lookup > 0 || e.drafts() ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT) : 1),
-          look(lookup > 0 && most > 1),
-          repeats(std::max(lookup, 3), 64, (size_t) e.max_context() + 4096), policy(most) {}
+          most((s.ngram || s.block) && e.max_window() > 1
+                   ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT)
+                   : 1),
+          look(s.ngram && s.ngram_match > 0 && s.ngram_guesses > 0 && most > 1),
+          mtp_guesses(s.mtp_guesses),
+          ngram_guesses(s.ngram_guesses),
+          repeats(std::max(s.ngram_match, 3), 64, (size_t) e.max_context() + 4096),
+          policy(most),
+          block_on(s.block && e.drafts() && s.mtp_guesses > 0) {}
 
     static CacheOptions with_floor(const CacheFlags& f) {
         CacheOptions o = f.o;
@@ -730,7 +750,10 @@ struct Session {
         };
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
-            const int block_window = engine.guesses_at_once() ? most : kBlockWindow;
+            // MTP's depth is its own: the block may guess this many tokens, never more than the window.
+            const int block_window =
+                engine.guesses_at_once() ? most : std::min(most, std::max(1, mtp_guesses + 1));
+            const int ngram_window = std::min(most, std::max(1, ngram_guesses + 1));
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             if (std::strcmp(r.finish, "nonfinite") == 0) forgot_bad();
             while (std::strcmp(r.finish, "nonfinite") != 0 && show(t)) {
@@ -738,14 +761,18 @@ struct Session {
                 const Clock::time_point round = Clock::now();
                 const bool room = engine.pos() + most <= engine.max_context();
                 const bool propose = look && room && gate.wants();
-                const int offered = propose ? repeats.propose(most - 1, w + 1) : 0;
+                // The suffix lookup proposes up to its own depth, never the block's.
+                const int offered = propose ? repeats.propose(ngram_window - 1, w + 1) : 0;
                 const int match = repeats.last_match();
-                const int widest = match >= kCopyMatch ? most : std::min(most, block_window);   // this round's window
+                // A repeat of a few tokens is in any text; its continuation is only trusted inside the short cap.
+                const int widest = std::min(most, match >= kCopyMatch ? ngram_window
+                                                                     : std::min(ngram_window, kBlockWindow));
                 const int k = std::min(offered, widest - 1);
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
-                const bool blocks = engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
+                const bool blocks =
+                    block_on && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
                 const bool ask = guesses.begin(blocks, policy);
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n) {
@@ -754,7 +781,7 @@ struct Session {
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
                 if (ask) {
                     int n_d = 0;
-                    for (int32_t from = t; n_d < std::min(most, block_window) - 1 && guesses.wants(n_d); from = d[n_d++]) {
+                    for (int32_t from = t; n_d < block_window - 1 && guesses.wants(n_d); from = d[n_d++]) {
                         float p = 0.f;
                         const Clock::time_point asked_at = Clock::now();
                         d[n_d] = engine.draft(from, n_d, &p);
@@ -1705,9 +1732,14 @@ void usage() {
                  "                         written: the one that is known and guesses at the ones after it, which\n"
                  "                         count when they turn out right (1 = no guesses; default 8, of which\n"
                  "                         the block guesses 3)\n"
-                 "  --lookup N             guess what followed an earlier repeat of the last N or more tokens\n"
-                 "                         (default 3, 0 = never)\n"
-                 "  --no-draft             do not run the block that guesses ahead\n"
+                 "  --lookup N             older name for --ngram-match (default 3, 0 = never)\n"
+                 "  --draft on|off         a separate draft head from --draft-model (default off; not with --mtp)\n"
+                 "  --mtp on|off           the model's own draft block (default on where the file has one)\n"
+                 "  --mtp-guesses N        most tokens the block may guess in a round (default 3, 0 to 7)\n"
+                 "  --ngram on|off         the suffix lookup; independent of the block (default on)\n"
+                 "  --ngram-guesses N      most tokens the suffix lookup may fill (default 7, 0 to 7)\n"
+                 "  --ngram-match N        the shortest repeat worth proposing from (default 3, 0 = never)\n"
+                 "  --no-draft             older name for --mtp off and --draft off\n"
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for a file that carries its own draft block\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
@@ -1728,6 +1760,11 @@ void usage() {
                  "  --expert-swaps N       while an answer is written, up to N experts it keeps using are on their way\n"
                  "                         into VRAM, in place of cached ones it uses less (default 64, 0 = the cache\n"
                  "                         stays as it was loaded)\n"
+                 "  --expert-policy P      adaptive: the margin follows the session's own reuse rhythm, a resident's\n"
+                 "                         tier and the cost of a copy (the default); classic: a fixed admission\n"
+                 "                         margin.  Neither drops an expert, only placement\n"
+                 "  --expert-stage-mib N   the VRAM an adaptive policy may spend on experts it predicts the answer will\n"
+                 "                         use, in MiB (default 0: no staging)\n"
                  "  --ram-experts-mib N    hold N MiB of RAM for the experts outside VRAM, during answers too: the ones\n"
                  "                         used most lately; the rest stay in the file cache for other programs to take,\n"
                  "                         and are read back when a token needs them (default: all of them when they\n"
@@ -1783,6 +1820,8 @@ void usage() {
                  "  --tail-skip N          an expert outside VRAM that every token of a window ranks at place N+1\n"
                  "                         or later among its experts is left out: faster, and the answers move a\n"
                  "                         little (default 0 = none is; setup gives 2)\n"
+                 "  --tail-skip auto       drop only in a decode call, only place 3 or later, and only under 6%% of\n"
+                 "                         a token's experts' weight; a prompt read is exact (the setup default)\n"
                  "  --attn-requant TYPE    Inkling 2: its attention's matrices quantized again to TYPE (q5_0, q4_0\n"
                  "                         or iq4_nl) at load: fewer bytes a token, and the answers move a little\n"
                  "                         (default: the file's types; setup gives an 8 GB card q5_0).  Not a KV\n"
@@ -2140,7 +2179,8 @@ int main(int argc, char** argv) {
     Sampling s;
     bool want_serve = false;
     long long max_new = 32;
-    int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
+    int top_probs = 0, ngram_match = 3, mtp_guesses = 3, ngram_guesses = 7, image_pad = -1, check = 0;
+    bool mtp_on = true, draft_head_on = false, ngram_on = true;
     std::string images, pinned, cpu_cores, cpu_threads;
     std::vector<int32_t> ids, eos, follow;
     for (int i = 1; i < argc; ++i) {
@@ -2189,12 +2229,16 @@ int main(int argc, char** argv) {
         else if (a == "--phase-swap") {   // P,D: free VRAM a prompt read keeps, and one an answer keeps
             const std::string v = val();
             const size_t c = v.find(',');
-            if (c == std::string::npos)
-                throw std::runtime_error("--phase-swap takes P,D: MiB free for a prompt read and for an answer");
+            if (c == std::string::npos) {
+                std::fprintf(stderr, "hyper: --phase-swap takes P,D: MiB free for a prompt read and for an answer\n");
+                return 2;
+            }
             o.phase_prefill_mib = std::atoi(v.substr(0, c).c_str());
             o.phase_decode_mib = std::atoi(v.c_str() + c + 1);
-            if (o.phase_prefill_mib < 0 || o.phase_decode_mib < 0)
-                throw std::runtime_error("--phase-swap: both numbers are 0 or more");
+            if (o.phase_prefill_mib < 0 || o.phase_decode_mib < 0) {
+                std::fprintf(stderr, "hyper: --phase-swap: both numbers are 0 or more\n");
+                return 2;
+            }
         }
         else if (a == "--vram-pool") o.vram_pool = true;
         else if (a == "--expert-profile") o.profile = val();
@@ -2220,12 +2264,68 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--window") o.window = std::atoi(val());
-        else if (a == "--lookup") lookup = std::atoi(val());
-        else if (a == "--no-draft") o.draft = false;
+        // Three separate drafters: --mtp is the model's block, --draft is a separate head (needs --draft-model),
+        // --ngram is the suffix lookup.  A model runs one block at most, so the two block sources are exclusive.
+        else if (a == "--mtp") {
+            const std::string v = val();
+            mtp_on = !(v == "off" || v == "0" || v == "no");
+        } else if (a == "--draft") {
+            const std::string v = val();
+            draft_head_on = !(v == "off" || v == "0" || v == "no");
+        } else if (a == "--ngram") {
+            const std::string v = val();
+            ngram_on = !(v == "off" || v == "0" || v == "no");
+        } else if (a == "--mtp-guesses") {
+            mtp_guesses = std::atoi(val());
+            if (mtp_guesses < 0 || mtp_guesses > 7) {
+                std::fprintf(stderr, "hyper: --mtp-guesses is 0 to 7\n");
+                return 2;
+            }
+        } else if (a == "--ngram-guesses") {
+            ngram_guesses = std::atoi(val());
+            if (ngram_guesses < 0 || ngram_guesses > 7) {
+                std::fprintf(stderr, "hyper: --ngram-guesses is 0 to 7\n");
+                return 2;
+            }
+        } else if (a == "--ngram-match" || a == "--lookup") {
+            ngram_match = std::atoi(val());
+            if (ngram_match < 0) {
+                std::fprintf(stderr, "hyper: --ngram-match is 0 or more\n");
+                return 2;
+            }
+        } else if (a == "--no-draft") {
+            mtp_on = false;
+            draft_head_on = false;
+        }
         else if (a == "--draft-model") o.draft_model = val();
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
+        else if (a == "--expert-policy") {
+            const std::string v = val();
+            if (v == "adaptive" || v == "1") o.expert_policy = 1;
+            else if (v == "classic" || v == "0") o.expert_policy = 0;
+            else {
+                std::fprintf(stderr, "hyper: --expert-policy is classic or adaptive\n");
+                return 2;
+            }
+        }
+        else if (a == "--expert-stage-mib") {
+            o.expert_stage_mib = std::atoi(val());
+            if (o.expert_stage_mib < 0) {
+                std::fprintf(stderr, "hyper: --expert-stage-mib is 0 or more\n");
+                return 2;
+            }
+        }
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
-        else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
+        else if (a == "--tail-skip") {
+            const std::string v = val();
+            if (v == "auto") {
+                o.tail_skip_auto = true;
+                o.tail_skip = 0;
+            } else {
+                o.tail_skip_auto = false;
+                o.tail_skip = std::atoi(v.c_str());
+            }
+        }
         else if (a == "--attn-requant") o.attn_requant = val();
         else if (a == "--loop-bf16") o.loop_bf16 = true;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
@@ -2271,6 +2371,17 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    // Which block, if any, may guess.  A model runs its own MTP block or a separate draft head, never both; the
+    // suffix lookup is independent and works with either, or with neither.
+    if (draft_head_on && o.draft_model.empty()) {
+        std::fprintf(stderr, "hyper: --draft on needs a draft head file (--draft-model)\n");
+        return 2;
+    }
+    if (draft_head_on && mtp_on) {
+        std::fprintf(stderr, "hyper: a draft head and the model's MTP cannot both be on; add --mtp off\n");
+        return 2;
+    }
+    o.draft = o.draft_model.empty() ? mtp_on : draft_head_on;
     if (o.model.empty() || (!want_serve && ids.empty()) || max_new < 1) {
         usage();
         return 2;
@@ -2287,11 +2398,28 @@ int main(int argc, char** argv) {
     // and an expert moved to the CPU rounds differently (issue 55).  Their attention rows get VRAM at load instead.
     if (check > 0) o.kv_grow = false;
     // over --tail-skip, as Strata's engine reads it: =0 turns a model's default off
-    if (const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP")) o.tail_skip = std::atoi(v);
+    if (const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP")) {
+        const std::string s = v;
+        if (s == "auto") {
+            o.tail_skip_auto = true;
+            o.tail_skip = 0;
+        } else {
+            o.tail_skip_auto = false;
+            o.tail_skip = std::atoi(v);
+        }
+    }
     // Off by default: a checkpoint at an answer's end is one more 63 MiB state of Qwen3.6's in the ring, and a
     // turn only gains by it when its prompt keeps the answer whole.  =1 turns it on.
     if (const char* v = std::getenv("STRATA_CACHE_AFTER_ANSWER"); v && std::string(v) == "1")
         cache.after_answer = true;
+    // STRATA_EXPERT_POLICY=adaptive: the same switch as --expert-policy, for the lab and for a run config.
+    if (const char* v = std::getenv("STRATA_EXPERT_POLICY")) {
+        const std::string s = v;
+        if (s == "adaptive" || s == "1") o.expert_policy = 1;
+        else if (s == "classic" || s == "0") o.expert_policy = 0;
+    }
+    // STRATA_EXPERT_STAGE_MIB: the staging budget, the same number as --expert-stage-mib, for the lab.
+    if (const char* v = std::getenv("STRATA_EXPERT_STAGE_MIB")) o.expert_stage_mib = std::atoi(v);
     const long long most = 1LL << 24;   // MiB: 16 TiB
     if (cache.o.checkpoints < 0 || cache.o.every < 0 || cache.o.park_mib < 0 || cache.o.park_mib > most ||
         cache.o.park_slots < 0 || cache.o.park_slots > 1024 || cache.o.park_min < 0 || cache.min_free_mib < 0 ||
@@ -2376,6 +2504,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "hyper: skip weight %.3f: an expert outside VRAM that every token of a window "
                                  "weighs under %.1f%% of its experts' weight is left out (in place of --tail-skip)\n",
                          o.skip_weight, 100.0 * o.skip_weight);
+        else if (o.tail_skip_auto)
+            std::fprintf(stderr, "hyper: tail skip auto: a decode call leaves out an expert outside VRAM at place "
+                                 "%d or later that every token weighs under %.0f%%; a prompt read is exact; "
+                                 "STRATA_ROUTE_TAIL_SKIP=0 turns it off\n",
+                         strata::core::kTailAutoMinPlace + 1, 100.0f * strata::core::kTailAutoShare);
         else if (o.tail_skip > 0)
             std::fprintf(stderr, "hyper: tail skip %d: an expert outside VRAM that every token of a window ranks "
                                  "at place %d or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns "
@@ -2384,6 +2517,15 @@ int main(int argc, char** argv) {
         if (o.expert_swaps == 0)
             std::fprintf(stderr, "hyper: expert swaps 0: the cache stays as it was loaded, so an expert the "
                                  "answer asks for that is not in it comes from RAM or the disk\n");
+        if (o.expert_policy != 0)
+            std::fprintf(stderr, "hyper: expert cache policy: adaptive (the residency margin follows the session; "
+                                 "STRATA_EXPERT_POLICY=classic turns it off)\n");
+        if (o.expert_policy != 0 && o.expert_stage_mib > 0)
+            std::fprintf(stderr, "hyper: expert stage budget %d MiB: the policy may let in an expert it predicts "
+                                 "before the answer routes to it\n", o.expert_stage_mib);
+        else if (o.expert_policy == 0 && o.expert_stage_mib > 0)
+            std::fprintf(stderr, "hyper: expert staging needs --expert-policy adaptive; the %d MiB budget is "
+                                 "ignored\n", o.expert_stage_mib);
         // Pages on another node than the threads are read at about two thirds of the speed.  The file cache puts a
         // page on the node of whatever read it first, so a file read back by something else lands on any.
         const bool far = engine.numa_share() > 0.0 && engine.numa_share() < 0.95;
@@ -2413,7 +2555,13 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "hyper: conversation cache off: not enough free RAM to park conversations "
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
-        Session ss(engine, eos, cache, lookup);
+        SpecOpts spec;
+        spec.block = o.draft;
+        spec.ngram = ngram_on;
+        spec.mtp_guesses = mtp_guesses;
+        spec.ngram_guesses = ngram_guesses;
+        spec.ngram_match = ngram_match;
+        Session ss(engine, eos, cache, spec);
         ss.pinned = pinned;
         int rc = 0;
         if (want_serve) {

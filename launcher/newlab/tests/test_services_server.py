@@ -148,7 +148,7 @@ def test_start_writes_config_uses_serve_and_stops_by_pid(tmp_path: Path) -> None
     config = json.loads(run_file.read_text(encoding="utf-8"))
     assert config["args"][:2] == ["--model", str(tmp_path / "model.gguf")]
     assert config["port"] == 8099
-    assert config["args"].count("--no-draft") == 1
+    assert config["args"].count("--draft") == 1
     assert svc.is_alive()
     assert svc.snapshot().pid == 4242
     assert log == tmp_path / "lab" / "logs" / "qwen-test.log"
@@ -420,7 +420,9 @@ def test_a_retry_clears_the_previous_failure_before_the_tokenizer_runs(
     os.utime(vocab, (gguf.stat().st_atime, gguf.stat().st_mtime - 10))
     started = svc.start()
     assert started.ok, started.message
-    assert seen == ["stopped"], seen
+    # The start is visible from its first gate: the load view sees "starting",
+    # not the previous run's failure and not a stopped server.
+    assert seen == ["starting"], seen
     assert svc.snapshot().state == "loading"
 
 

@@ -42,7 +42,6 @@ from .panels.build_page.panel import (
     LanesPanel,
     PageSettingsPanel,
 )
-from .panels.build_settings.panel import BuildSettingsPanel
 from .panels.facts.panel import FactsPanel
 from .panels.run_summary.panel import RunSummaryPanel
 from .pickers import MultiPick
@@ -836,14 +835,54 @@ class EnginePage(LabPage):
         self._build_failure = _sentence(message)
         self.build_running = False
         self.build_started = None
+        self._finish_build_screen(False, self._build_failure)
         self._set_note(message)
         self.reload()
+
+    def note_build_cancelled(self) -> None:
+        """The user stopped the build; the installed engine did not change."""
+        self._build_state = "cancelled"
+        self._build_failure = ""
+        self.build_running = False
+        self.build_started = None
+        self._finish_build_screen(False, "cancelled", cancelled=True)
+        self._set_note("Build cancelled; the installed engine is unchanged.")
+        self.reload()
+
+    def cancel_build(self) -> bool:
+        """Stop the step that is running now.  True when one was running."""
+        if not self.build_running:
+            return False
+        cancel = getattr(self.runner, "cancel", None)
+        if cancel is None:
+            return False
+        cancel()
+        return True
+
+    def _finish_build_screen(
+        self, ok: bool, detail: str = "", *, cancelled: bool = False
+    ) -> None:
+        """Paint the end on whichever Build screen is open now.
+
+        The worker is bound to the screen that started it.  A user who left
+        that screen and came back saw a full build stuck at "build pictures"
+        with the clock still running, because only the old object was told.
+        """
+        screen = self._build_screen
+        if screen is None or not getattr(screen, "is_mounted", False):
+            return
+        try:
+            screen.progress.finish(ok, detail, cancelled=cancelled)
+            screen.building = False
+        except Exception:  # noqa: BLE001 - the screen may already be gone
+            pass
 
     def note_build_finished(self) -> None:
         self._build_state = "ready"
         self._build_failure = ""
         self.build_running = False
         self.build_started = None
+        self._finish_build_screen(True)
         self.reload()
 
     def _set_lane_banner(self, host: plan.Host, build: catalog.BuildInfo) -> None:
@@ -859,11 +898,6 @@ class EnginePage(LabPage):
         self.settings = settings
         build_config.save(self._lab_paths(), settings)
         self.reload()
-
-    def on_build_settings_panel_changed(
-        self, message: BuildSettingsPanel.Changed
-    ) -> None:
-        self.apply_settings(message.settings)
 
     # --- server ---------------------------------------------------------
     def _server_alive(self) -> bool:

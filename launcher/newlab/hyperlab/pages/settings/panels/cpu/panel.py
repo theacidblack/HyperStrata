@@ -1,4 +1,11 @@
-"""PERFORMANCE section: the core choice the old Settings page prints."""
+"""PERFORMANCE section: the CPU pin the lab puts on every run.
+
+The rows show the choice, the flag the engine will really receive, the cores
+the system keeps and the cap.  A run replaces a pin that takes a system core
+with the default cores (``runconfig._pin`` -> ``cpu_topology.repair_pin``), so
+the "run pin" row shows the repaired flag, never the saved one.  The map under
+the rows marks every core: pinned, kept by the system, or free.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +19,15 @@ from hyperlab.services import cpu_topology as topo
 from ...store import SettingsStore
 from .picker import CpuPicker
 
+CATEGORY = "performance"
+
+MODE_TEXT = {
+    "auto": "auto (last cores)",
+    "all": "all allowed",
+    "cores": "fixed cores",
+    "threads": "fixed threads",
+}
+
 
 class CpuPanel(Section):
     """Reads the topology once, then follows the saved choice."""
@@ -22,10 +38,16 @@ class CpuPanel(Section):
         height: auto;
         padding-left: $space-2;
     }
+    CpuPanel .cpu-map {
+        color: $on-surface-variant;
+        height: auto;
+        padding-left: $space-2;
+        margin-top: $space-1;
+    }
     """
 
     def __init__(self, store: SettingsStore, topology: topo.Topology | None = None) -> None:
-        super().__init__("Performance")
+        super().__init__("Performance", category=CATEGORY)
         self.store = store
         self.topology = topology or topo.read_topology()
 
@@ -34,18 +56,63 @@ class CpuPanel(Section):
         values = self.store.values
         return topo.resolve_selection(self.topology, values.mode, values.cores, values.threads)
 
+    def effective(self) -> tuple[topo.Selection, bool]:
+        """The pin the run will carry, and whether it differs from the saved one."""
+        saved = self.selection()
+        raw = saved.threads if saved.mode == "threads" else saved.cores
+        chosen, mode = topo.repair_pin(self.topology, saved.mode, raw)
+        if tuple(chosen) == tuple(raw) and mode == saved.mode:
+            return saved, False
+        repaired = topo.resolve_selection(
+            self.topology,
+            mode,
+            chosen if mode == "cores" else (),
+            chosen if mode == "threads" else (),
+        )
+        return repaired, True
+
     def summary(self) -> str:
         selection = self.selection()
         return f"{selection.mode}: {selection.flag_text or 'no pin'}"
 
-    def map_lines(self) -> list[str]:
+    def reserved_cores(self) -> tuple[int, ...]:
+        return tuple(range(topo.system_cores(self.topology)))
+
+    def map_lines(self, width: int = 120) -> list[str]:
         if self.topology.core_count < 1:
             return [self.topology.pinning_reason or topo.UNAVAILABLE_WORD]
-        cells = [
-            f"{core.kind}{core.index:02d}  {','.join(str(item) for item in core.threads)}"
-            for core in self.topology.cores
-        ]
-        return ["   ".join(cells)]
+        selection = self.selection()
+        chosen = set(selection.cores)
+        reserve = set(self.reserved_cores())
+        header = (
+            f"{self.topology.core_count} cores, {self.topology.thread_count} threads"
+            f" - {topo.platform_note()}"
+        )
+        classes = self.topology.describe_classes()
+        if classes and not classes.startswith(topo.UNKNOWN_KIND + " "):
+            header = (
+                f"{self.topology.core_count} cores, {self.topology.thread_count} threads"
+                f" - {classes} - {topo.platform_note()}"
+            )
+        cells: list[str] = []
+        for core in self.topology.cores:
+            threads = ",".join(str(item) for item in core.threads)
+            if core.index in reserve:
+                mark = "sys"
+            elif core.index in chosen:
+                mark = "pin"
+            else:
+                mark = "free"
+            cells.append(f"{core.index:>2} {core.kind} {threads:<7} {mark}")
+        cell_width = max(17, max(len(cell) for cell in cells)) + 1
+        columns = max(1, (max(24, int(width)) - 2) // cell_width)
+        lines = [header]
+        for start in range(0, len(cells), columns):
+            lines.append("".join(cell.ljust(cell_width) for cell in cells[start : start + columns]).rstrip())
+        lines.append("pin = this choice   sys = kept by the system   free = not used")
+        if not self.topology.pinning_available:
+            lines.append(self.topology.pinning_reason or topo.UNAVAILABLE_WORD)
+        return lines
 
     def logical_text(self, selection: topo.Selection) -> str:
         if selection.mode == "threads":
@@ -82,12 +149,18 @@ class CpuPanel(Section):
             return f"{self.GLOBAL_NOTE} {self.topology.pinning_reason or topo.UNAVAILABLE_WORD}"
         values = self.store.values
         chosen = values.threads if topo.normalize_mode(values.mode) == "threads" else values.cores
-        if topo.takes_system_core(self.topology, values.mode, chosen):
+        _effective, repaired = self.effective()
+        if repaired:
+            local = (
+                "The saved choice takes a core the system keeps, so a run uses the "
+                "default cores instead; the run pin row shows that pin."
+            )
+        elif topo.takes_system_core(self.topology, values.mode, chosen):
             local = (
                 "This choice takes a core the system keeps; a run uses the last cores "
                 "instead, as the recorded fast run did."
             )
-        elif self.store.values.mode == "threads":
+        elif values.mode == "threads":
             local = (
                 "Logical processors are pinned as chosen; SMT siblings are allowed "
                 "in this mode."
@@ -167,15 +240,19 @@ class CpuPanel(Section):
     # --- paint ----------------------------------------------------------
     def compose(self) -> ComposeResult:
         yield from self.header()
-        yield KvRow("CPU cores", "-", value_id="settings-cpu-use")
-        yield KvRow("mode", "-", value_id="settings-cpu-mode")
+        yield KvRow("in use", "-", value_id="settings-cpu-use")
+        yield KvRow("mode", "-", value_id="settings-cpu-mode", kind="choice")
+        yield KvRow("run pin", "-", value_id="settings-cpu-flag")
+        yield KvRow("system", "-", value_id="settings-cpu-reserve")
         yield KvRow("limit", "-", value_id="settings-cpu-limit")
         yield KvRow("source", "-", value_id="settings-cpu-source")
-        yield Static("", id="settings-cpu-note", classes="cpu-note")
+        yield Static("", id="settings-cpu-map", classes="cpu-map", markup=False)
+        yield Static("", id="settings-cpu-note", classes="cpu-note", markup=False)
 
     def row_texts(self) -> dict[str, tuple[str, str]]:
         """Every row as ``value, note``: the choice alone, the facts beside it."""
         selection = self.selection()
+        effective, repaired = self.effective()
         total = (
             self.topology.thread_count
             if selection.mode == "threads"
@@ -190,21 +267,52 @@ class CpuPanel(Section):
             if self.store.is_changed("mode", "cores", "threads")
             else ""
         )
-        use = f"{count} of {total}" + (f" (logical {logical})" if logical else "")
+        use = f"{count} of {total} " + ("threads" if selection.mode == "threads" else "cores")
         mode_note = " - ".join(
             part
             for part in (
                 changed,
-                f"default {defaults.mode}",
-                f"saved in {self.store.config_file.name}",
+                f"default {MODE_TEXT.get(defaults.mode, defaults.mode)}",
+                "enter steps auto, all, fixed cores, fixed threads",
             )
             if part
         )
+        reserve = self.reserved_cores()
+        if reserve:
+            reserve_text = (
+                f"cores {', '.join(str(index) for index in reserve)} stay free"
+            )
+            reserve_note = (
+                "the OS, driver and lab use them; a pin there is replaced by the default cores"
+            )
+        else:
+            reserve_text = "none on this CPU"
+            reserve_note = "too few cores to keep two for the system"
+        if repaired:
+            pin_note = (
+                "the saved choice takes a system core; the run uses the default cores "
+                "instead (one thread per core)"
+            )
+        else:
+            pin_note = "added to every run; replaces the launcher's own --threads"
         return {
-            "settings-cpu-use": (use, ""),
-            "settings-cpu-mode": (selection.mode, mode_note),
+            "settings-cpu-use": (
+                use,
+                (f"logical {logical} - " if logical else "") + "one thread per physical core",
+            ),
+            "settings-cpu-mode": (MODE_TEXT.get(selection.mode, selection.mode), mode_note),
+            "settings-cpu-flag": (
+                effective.flag_text or "no pin",
+                pin_note,
+            ),
+            "settings-cpu-reserve": (reserve_text, reserve_note),
             "settings-cpu-limit": (
-                f"{cap} cores max",
+                f"{cap} cores max"
+                + (
+                    f", {topo.thread_cap(self.topology)} threads max"
+                    if selection.mode == "threads"
+                    else ""
+                ),
                 "80% of cores, 2 cores left for the system",
             ),
             "settings-cpu-source": (self.source_text(), ""),
@@ -219,6 +327,16 @@ class CpuPanel(Section):
             if isinstance(row, KvRow):
                 row.set_value(value, note)
         try:
+            width = int(self.size.width or 120)
+        except Exception:  # noqa: BLE001 - before the first layout
+            width = 120
+        try:
+            self.query_one("#settings-cpu-map", Static).update(
+                "\n".join(self.map_lines(width))
+            )
+        except Exception:  # noqa: BLE001 - not mounted yet
+            pass
+        try:
             self.query_one("#settings-cpu-note", Static).update(self.note_text())
         except Exception:  # noqa: BLE001 - not mounted yet
             pass
@@ -227,4 +345,4 @@ class CpuPanel(Section):
         self.reload()
 
 
-__all__ = ["CpuPanel"]
+__all__ = ["CATEGORY", "CpuPanel", "MODE_TEXT"]

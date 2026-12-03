@@ -13,6 +13,8 @@ import sys
 from pathlib import Path
 
 import pytest
+from rich.text import Text
+from textual.coordinate import Coordinate
 from textual.widgets import DataTable
 
 NEWLAB_DIR = Path(__file__).resolve().parents[1]
@@ -29,6 +31,7 @@ from hyperlab.pages.editor.panels.flag_list.panel import FlagListPanel  # noqa: 
 from hyperlab.services import flags as flag_service  # noqa: E402
 from hyperlab.services import models  # noqa: E402
 from hyperlab.services import runconfig  # noqa: E402
+from hyperlab.tokens import palette  # noqa: E402
 
 
 def make_lab(tmp: Path) -> catalog.LabPaths:
@@ -377,7 +380,8 @@ def test_description_column_is_the_widest_at_120_columns(tmp_path: Path) -> None
     asyncio.run(check())
 
 
-def test_status_line_shows_the_selected_full_sentence(tmp_path: Path) -> None:
+def test_the_editor_keeps_its_last_rows_for_flags(tmp_path: Path) -> None:
+    """No spare sentence row and no scroll row: every saved row is a flag."""
     lab, _row = seed(tmp_path)
 
     async def check() -> None:
@@ -392,27 +396,33 @@ def test_status_line_shows_the_selected_full_sentence(tmp_path: Path) -> None:
             assert panel.select_key("ctx")
             await pilot.pause()
             item = panel.current_entry()
-            status = str(editor.query_one("#editor-status").render())
             assert item is not None
-            assert item.description in status
-
-            # A row whose value and sentence both fit is not repeated in the
-            # status row; the shell keeps the scroll position instead.
-            assert panel.select_key("family")
-            await pilot.pause()
-            family = panel.current_entry()
-            assert family is not None
-            assert family.description not in str(
-                editor.query_one("#editor-status").render()
+            # The row itself carries the sentence whole; nothing repeats it.
+            table = editor.query_one("#editor-flags", DataTable)
+            row = table.cursor_row
+            what = len(table.columns) - 1
+            cell = table.get_cell_at(Coordinate(row, what))
+            assert isinstance(cell, Text)
+            assert cell.plain == item.description
+            theme = getattr(pilot.app, "theme", palette.DEFAULT_THEME)
+            assert cell.style == palette.colour(theme, "muted"), (
+                "the sentence is grey, under the label"
             )
+            # The page's own line stays hidden, so the table owns every row.
+            assert not editor.query_one("#editor-status").display
+            # The shell's scroll row is suppressed here: the table scrolls.
+            pilot.app._sync_selection_hint()
+            assert not pilot.app.query_one("#hint-row").display
             assert editor.selection_hint() == ""
 
-            # A cut value is the fact this page cannot show anywhere else.
+            # A cut path still reaches the one line the shell does keep.
             assert panel.select_key("gguf")
             await pilot.pause()
             hint = editor.selection_hint()
             assert hint.startswith("model file: ")
             assert str(models.load_rows(lab).rows[0]["gguf"]) in hint
+            pilot.app._sync_selection_hint()
+            assert pilot.app.query_one("#hint-row").display
 
     asyncio.run(check())
 
@@ -420,7 +430,7 @@ def test_status_line_shows_the_selected_full_sentence(tmp_path: Path) -> None:
 OWNER_EDITOR_FOOTER = [
     ("enter", "edit"),
     ("w/s", "move"),
-    ("x", "clear"),
+    ("u", "unset"),
     ("f", "list"),
     ("t", "presets"),
     ("g", "defaults"),
@@ -513,7 +523,7 @@ def test_every_flag_is_drawn_once_for_each_family(tmp_path: Path, family) -> Non
 
 def test_flint_draft_flags_are_drawn_with_the_registry_reason(tmp_path: Path) -> None:
     lab, _row = seed(tmp_path, "flint")
-    wanted = {"--no-draft", "--draft-model", "--draft-vocab", "--batch-mtp"}
+    wanted = {"--draft", "--draft-model", "--draft-vocab", "--batch-mtp"}
 
     async def check() -> None:
         async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
@@ -526,7 +536,7 @@ def test_flint_draft_flags_are_drawn_with_the_registry_reason(tmp_path: Path) ->
             found = {item.key: item for item in panel.rows if item.key in wanted}
             assert set(found) == wanted
             for item in found.values():
-                assert item.group in ("DRAFTER", "ADVANCED")
+                assert item.group in ("DRAFT", "MTP", "ADVANCED")
                 assert item.reason, f"{item.key} has no reason"
 
     asyncio.run(check())
@@ -589,29 +599,32 @@ def test_qwen_takes_mtp_preserve_thinking_and_both_draft_paths(tmp_path: Path) -
     assert "draft_model" in left, "MTP off exposes the separate draft file"
     assert layout.draft_file_allowed(row)
     row["draft"] = True
-    assert not layout.draft_file_allowed(row)
-    assert "draft_model" not in {item.key for item in layout.left_rows(row)}
+    assert layout.draft_file_allowed(row), "the selector lists a file even when draft is off"
+    assert "draft_model" in {item.key for item in layout.left_rows(row)}
 
 
 def test_flint_hides_draft_and_pictures_with_one_line_each(tmp_path: Path) -> None:
     _lab, row = seed(tmp_path, "flint")
     left = {item.key for item in layout.left_rows(row)}
-    assert "draft" not in left and "draft_model" not in left
+    assert "draft" in left and "window" in left
+    assert "mtp" in left and "ngram" in left
     assert "preserve_thinking" not in left
     assert "vision" not in left and "mmproj" not in left
     notes = layout.left_notes(row, _lab)
-    assert notes["DRAFTER"] == "no draft: Flint runs no drafter"
+    assert notes["DRAFT"] == "no draft head: Flint has none"
+    assert notes["MTP"] == "no MTP block: Flint has none"
     assert notes["MODEL"] == "Flint runs text only"
 
 
 def test_inkling_drafts_from_a_file_only(tmp_path: Path) -> None:
     _lab, row = seed(tmp_path, "inkling2")
     left = {item.key for item in layout.left_rows(row)}
-    assert "draft" not in left, "Inkling 2 has no MTP switch"
+    assert "draft" in left, "the draft head switch stays"
     assert "draft_model" in left, "the file drafter is the only draft path"
     assert "preserve_thinking" not in left
     notes = layout.left_notes(row, _lab)
-    assert notes["DRAFTER"] == "no MTP: Inkling 2 drafts from a separate file"
+    assert notes["DRAFT"] == "no draft file chosen; the draft head stays off"
+    assert notes["MTP"] == "no MTP block: Inkling 2 has none"
 
 
 def test_a_flag_missing_from_the_engine_is_shown_unavailable(
@@ -845,9 +858,9 @@ def test_answers_at_once_and_prompt_batch_are_not_one_knob(tmp_path: Path) -> No
     asyncio.run(check())
 
 
-def test_qwen_with_mtp_on_draws_no_dead_draft_file_row(tmp_path: Path) -> None:
+def test_qwen_with_mtp_on_still_draws_the_draft_file_row(tmp_path: Path) -> None:
     lab, row = seed(tmp_path, "qwen35moe", nextn=1)
-    assert models.is_on(row, "draft")
+    assert models.is_on(row, "mtp")
 
     async def check() -> None:
         async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
@@ -857,8 +870,8 @@ def test_qwen_with_mtp_on_draws_no_dead_draft_file_row(tmp_path: Path) -> None:
             await pilot.pause()
             await pilot.pause()
             panel = editor_panel(pilot)
-            assert "--draft-model" not in {item.key for item in panel.rows}
-            assert "draft_model" not in {item.key for item in panel.rows}
+            keys = {item.key for item in panel.rows}
+            assert "--draft-model" in keys or "draft_model" in keys
 
     asyncio.run(check())
 
@@ -882,25 +895,40 @@ def test_flint_and_inkling_still_name_the_refused_draft_flags(tmp_path: Path) ->
         asyncio.run(check())
 
 
-def test_inkling_keeps_its_experimental_rows_last(tmp_path: Path) -> None:
-    lab, _row = seed(tmp_path, "inkling2")
+def test_each_arch_has_its_own_family_rows(tmp_path: Path) -> None:
+    """The data layer names one owner per family row, before any UI mounts."""
+    _q, qwen = seed(tmp_path / "q", nextn=1)
+    _i, inkling = seed(tmp_path / "i", "inkling2")
+    _f, flint = seed(tmp_path / "f", "flint")
+    assert layout.family_flag_tokens(qwen) == ("preserve_thinking", "--cache-bias")
+    assert layout.family_flag_tokens(inkling) == ("--attn-requant", "--loop-bf16")
+    assert layout.family_flag_tokens(flint) == ()
+
+
+def test_each_arch_draws_only_its_own_family_rows(tmp_path: Path) -> None:
+    """Qwen and Inkling each own the ARCH group; no arch sees another's flag."""
+    qwen_lab, _qwen = seed(tmp_path / "qwen")
+    ink_lab, _ink = seed(tmp_path / "inkling", "inkling2")
+    flint_lab, _flint = seed(tmp_path / "flint", "flint")
 
     async def check() -> None:
-        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
-            await pilot.press("2")
-            await pilot.pause()
-            await open_editor(pilot, lab)
-            await pilot.pause()
-            await pilot.pause()
-            panel = editor_panel(pilot)
-            experimental = [item for item in panel.rows if item.group == "EXPERIMENTAL"]
-            assert {item.key for item in experimental} == {
-                "--attn-requant",
-                "--loop-bf16",
-            }
-            assert panel.rows[-1].group == "EXPERIMENTAL"
-            # The ARCH row is for family flags, not for unmeasured knobs.
-            assert not [item for item in panel.rows if item.group == "ARCH"]
+        seen: dict[str, set[str]] = {}
+        for name, lab in (("qwen", qwen_lab), ("inkling2", ink_lab), ("flint", flint_lab)):
+            async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+                await pilot.press("2")
+                await pilot.pause()
+                await open_editor(pilot, lab)
+                await pilot.pause()
+                await pilot.pause()
+                panel = editor_panel(pilot)
+                seen[name] = {item.key for item in panel.rows if item.group == "ARCH"}
+                # Family rows never leak into the unplaced tail.
+                assert not [item for item in panel.rows if item.group == "EXPERIMENTAL"]
+        assert seen["qwen"] == {"preserve_thinking", "--cache-bias"}
+        assert seen["inkling2"] == {"--attn-requant", "--loop-bf16"}
+        assert seen["flint"] == set(), "Flint has no flag of its own"
+        assert not seen["qwen"] & seen["inkling2"]
+        assert not seen["qwen"] & seen["flint"] and not seen["inkling2"] & seen["flint"]
 
     asyncio.run(check())
 

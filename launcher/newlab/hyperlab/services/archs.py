@@ -38,9 +38,16 @@ class ArchRow:
     preserve_thinking: bool = False
     gdn_mma: bool = False
     ram_experts: str = ""
+    vram_reserve: str = ""
     tail_skip: str = "2"
+    expert_policy: str = "adaptive"
+    expert_stage_mib: int = 0
     window: str = "1"
-    lookup: str = "0"
+    draft_on: bool = True
+    ngram: bool = True
+    mtp_guesses: str = "3"
+    ngram_guesses: str = "7"
+    ngram_match: str = "2"
     attn_requant: str = ""
     loop_bf16: str = ""
     refused: tuple[str, ...] = ()
@@ -72,9 +79,16 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         preserve_thinking=True,
         gdn_mma=True,
         ram_experts="-1",
+        vram_reserve="",
         tail_skip="2",
+        expert_policy="adaptive",
+        expert_stage_mib=0,
         window="8",
-        lookup="2",
+        draft_on=False,
+        ngram=True,
+        mtp_guesses="3",
+        ngram_guesses="7",
+        ngram_match="2",
         attn_requant="",
         loop_bf16="",
         guess=(
@@ -106,10 +120,17 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         no_vision=(),
         preserve_thinking=False,
         gdn_mma=False,
-        ram_experts="",
+        ram_experts="-1",
+        vram_reserve="",
         tail_skip="2",
+        expert_policy="adaptive",
+        expert_stage_mib=0,
         window="1",
-        lookup="0",
+        draft_on=False,
+        ngram=True,
+        mtp_guesses="3",
+        ngram_guesses="7",
+        ngram_match="0",
         attn_requant="",
         loop_bf16="",
         guess=((r"(?i)flint", "flint"),),
@@ -124,8 +145,8 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
     ArchRow(
         family="inkling2",
         name="Inkling 2",
-        archs=("inkling2",),
-        scan_names=("inkling2",),
+        archs=("inkling2", "inkling2_loop"),
+        scan_names=("inkling2", "inkling2_loop"),
         preset_family="inkling2",
         kv_formats=("q4_0",),
         cache_bias=False,
@@ -137,16 +158,21 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         preserve_thinking=False,
         gdn_mma=False,
         ram_experts="",
+        vram_reserve="1536",
         tail_skip="2",
+        expert_policy="adaptive",
+        expert_stage_mib=0,
         window="1",
-        lookup="2",
+        draft_on=False,
+        ngram=True,
+        mtp_guesses="3",
+        ngram_guesses="7",
+        ngram_match="2",
         attn_requant="q5_0",
         loop_bf16="on",
-        refused=("inkling2_loop",),
-        refused_note=(
-            "Inkling 2 Mini runs the 48-layer official file; "
-            "the 24-layer loop file is a different model"
-        ),
+        loop_from=6,
+        loop_to=18,
+        loop_runs=3,
         guess=((r"(?i)inkling", "inkling2"),),
         blurbs={
             "inkling2": (
@@ -159,9 +185,6 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
             "--attn-requant": ("inkling2",),
             "--loop-bf16": ("inkling2",),
         },
-        loop_from=6,
-        loop_to=18,
-        loop_runs=3,
     ),
 )
 
@@ -282,13 +305,22 @@ def draft_why(arch: str) -> str:
 def is_refused(arch: str) -> bool:
     if not arch:
         return False
-    return any(arch in row.refused for row in ARCH_TABLE)
+    if any(arch in row.refused for row in ARCH_TABLE):
+        return True
+    # A file whose architecture is no family row is not run by this engine; say so instead of
+    # guessing.  A fine-tune of a supported architecture already resolves through its row.
+    return not is_known_arch(arch)
 
 
 def refused_note(arch: str) -> str:
     for row in ARCH_TABLE:
         if arch in row.refused:
             return row.refused_note
+    if arch and not is_known_arch(arch):
+        return (
+            f"{arch} is not one of the supported families "
+            "(Qwen3.6, Flint, Inkling 2); this engine will not load it"
+        )
     return ""
 
 

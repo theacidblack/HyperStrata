@@ -216,11 +216,13 @@ def build_run_config(
     pin, threads_mode = _pin(base)
     threads = str(mapping.get("--threads") or row.get("threads") or "")
     if not threads or threads == "auto":
+        # "auto" is the engine's own rule: about 70% of the CPUs this process may use.  The lab
+        # used to turn that into 80% of the physical cores (6 of 8 here), which is the slowest
+        # point measured for a prompt read; leave the engine to choose unless a pin is set.
         if pin:
             threads = str(len(pin))
         else:
-            cores = _whole(_settings(base).get("cores_total"), 0)
-            threads = str(max(1, min(int(cores * 0.8), cores - 2))) if cores else "auto"
+            threads = "auto"
     elif pin and threads.isdigit() and int(threads) > len(pin):
         threads = str(len(pin))
 

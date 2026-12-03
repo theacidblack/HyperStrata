@@ -22,15 +22,15 @@
 //   - partners(): copies and sorts at most 4 slots.
 //   - next(): one scan of the layer's 32-entry ring; the working set is at most 32 * 8 candidates (1 KiB of
 //     stack).  This is the most expensive call and it is still idle-time cheap.
-//   - decay(): O(table), 12,032 rows by 4 slots, once per pass.
+//   - decay(): O(table), 16,384 rows by 4 slots, once per pass.
 //
-// Memory is fixed at construction and never grows.  With kMaxExpertsTotal = 12,032 and kMaxLayers = 64:
-//   rows     12,032 * 16 B = 192,512 B
+// Memory is fixed at construction and never grows.  With kMaxExpertsTotal = 16,384 and kMaxLayers = 64:
+//   rows     16,384 * 16 B = 262,144 B
 //   ring        64 * 32 * 20 B =  40,960 B
 //   bases       65 * 2 B =            130 B
 //   heads       64 * 2 B =            128 B
 //   layers                        4 B, plus 2 B tail padding
-//   total                       233,736 B = 228.3 KiB
+//   total                       303,368 B = 296.3 KiB
 // All of it is one object; the caller sizes it once by constructing one.
 //
 // Threading rule: there is no lock inside.  One instance may be used from any thread, but no two calls may
@@ -54,7 +54,7 @@ namespace strata::poly {
 class ExpertHint {
 public:
     static constexpr int kMaxLayers = 64;          ///< at most 64 MoE layers
-    static constexpr int kMaxExpertsTotal = 12032; ///< at most 12,032 experts across all layers
+    static constexpr int kMaxExpertsTotal = 16384; ///< at most 16,384 experts across all layers (64 x 256)
     static constexpr int kMaxN = 8;                ///< at most 8 experts routed per token per layer
     static constexpr int kPartners = 4;            ///< partners remembered per expert
     static constexpr int kRing = 32;               ///< observations remembered per layer for next()
@@ -387,7 +387,7 @@ private:
 
 static_assert(sizeof(uint16_t) == 2, "16-bit counts");
 // The pieces, so a layout change is noticed before a run rather than after one.
-static_assert(sizeof(ExpertHint) == 233736,
-              "expert hint size changed: 12032*16 rows + 64*32*20 ring + 65*2 bases + 64*2 heads + 4 layers");
+static_assert(sizeof(ExpertHint) == 303368,
+              "expert hint size changed: 16384*16 rows + 64*32*20 ring + 65*2 bases + 64*2 heads + 4 layers");
 
 }  // namespace strata::poly

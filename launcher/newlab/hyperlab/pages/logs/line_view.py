@@ -33,6 +33,15 @@ KIND_ROLE = {
     "error": "bad",
 }
 
+# The body is the quiet part; a request row is the one a reader scans for.
+BODY_ROLE = {
+    "info": "text-soft",
+    "load": "log",
+    "ready": "log",
+    "chat": "text",
+    "error": "log",
+}
+
 _TS_RE = re.compile(
     r"^\s*\[?(?:\d{4}-\d{2}-\d{2}[ T])?(\d{2}:\d{2}:\d{2})(?:[.,]\d+)?\]?\s*"
 )
@@ -111,21 +120,27 @@ def traceback_rows(
     return mask, active
 
 
-def _append_body(text: Text, body: str, theme: str) -> None:
+def _append_body(
+    text: Text, body: str, theme: str, *, numbers: bool = False, role: str = "log"
+) -> None:
     """A [hyper] row: the gutter muted, the leading word bold, every number the accent."""
-    if not _HYPER_RE.match(body):
-        text.append(body, style=palette.colour(theme, "log"))
+    style = palette.colour(theme, role)
+    if _HYPER_RE.match(body):
+        text.append("[hyper]", style=palette.colour(theme, "muted"))
+        rest = body[len("[hyper]"):]
+    elif numbers:
+        rest = body
+    else:
+        text.append(body, style=style)
         return
-    text.append("[hyper]", style=palette.colour(theme, "muted"))
-    rest = body[len("[hyper]"):]
     pos = 0
     for match in _HYPER_NUMBER_RE.finditer(rest):
         if match.start() > pos:
-            text.append(rest[pos:match.start()], style=palette.colour(theme, "log"))
+            text.append(rest[pos:match.start()], style=style)
         text.append(match.group(1), style=palette.colour(theme, "accent"))
         pos = match.end()
     if pos < len(rest):
-        text.append(rest[pos:], style=palette.colour(theme, "log"))
+        text.append(rest[pos:], style=style)
 
 
 def line_text(
@@ -141,8 +156,8 @@ def line_text(
     resolved = kind if kind in KIND_ROLE else kind_of(rest)
     body_source = rest.lstrip()
     gutter = "> " if newest else " " * GUTTER_WIDTH
-    clock = f"{stamp:>{STAMP_WIDTH}} "
-    marker = f"{resolved:<{KIND_WIDTH}} "
+    clock = f"{stamp:>{STAMP_WIDTH}}  " if stamp else ""
+    marker = f"{resolved.upper():<{KIND_WIDTH}} "
     prefix = gutter + clock + marker
     body = clip(body_source, width - len(prefix)) if width is not None else body_source
 
@@ -152,9 +167,14 @@ def line_text(
     else:
         text.append(gutter)
     text.append(clock, style=palette.colour(theme, "dim"))
-    text.append(f"{resolved:<{KIND_WIDTH}}", style=palette.colour(theme, KIND_ROLE[resolved]))
+    text.append(
+        f"{resolved.upper():<{KIND_WIDTH}}",
+        style=palette.colour(theme, KIND_ROLE[resolved]),
+    )
     text.append(" ")
-    _append_body(text, body, theme)
+    _append_body(
+        text, body, theme, numbers=resolved == "chat", role=BODY_ROLE[resolved]
+    )
     return text
 
 

@@ -24,9 +24,6 @@ from hyperlab.app import HyperLab  # noqa: E402
 from hyperlab.components import ActionChip, Dialog  # noqa: E402
 from hyperlab.pages.engine.panels.build_log.panel import BuildLogPanel  # noqa: E402
 from hyperlab.pages.engine.panels.build_progress.panel import STAGES  # noqa: E402
-from hyperlab.pages.engine.panels.build_settings.panel import (  # noqa: E402
-    BuildSettingsPanel,
-)
 from hyperlab.services import build, build_config  # noqa: E402
 from hyperlab.services.process import FakeRunner  # noqa: E402
 
@@ -819,7 +816,14 @@ def test_build_and_tuned_start_at_once_without_a_question(tmp_path: Path) -> Non
     run(check())
 
 
-def test_the_build_screen_repeats_every_setting_read_only(tmp_path: Path) -> None:
+def test_the_build_screen_shows_state_and_log_only(tmp_path: Path) -> None:
+    """Owner order 2026-12-03: no settings form and no command dump here.
+
+    The screen is a report: one state row, then the log.  Settings are edited on
+    the Engine page, so a second copy of the form cannot drift from it.
+    """
+    from textual.widgets import Static
+
     async def check() -> None:
         paths = make_paths(tmp_path)
         app = HyperLab(lab_paths=paths)
@@ -835,14 +839,12 @@ def test_the_build_screen_repeats_every_setting_read_only(tmp_path: Path) -> Non
             page.reload()
             page.open_build()
             await pilot.pause()
-            panel = app.screen.query_one(BuildSettingsPanel)
-            text = "\\n".join(
-                str(widget.render()) for widget in panel.query("Static")
-            )
-            assert "86" in text and "13.3" in text
-            assert "build-mine" in text and "7" in text
-            # No second editable copy of the same form lives here.
-            assert not panel.query("Input")
+            screen = app.screen
+            assert not list(screen.query("#engine-configure"))
+            assert not list(screen.query("#build-lanes"))
+            state = str(screen.query_one("#build-progress-state", Static).render())
+            assert state.strip()
+            assert screen.query_one("#build-log-screen") is not None
 
     run(check())
 

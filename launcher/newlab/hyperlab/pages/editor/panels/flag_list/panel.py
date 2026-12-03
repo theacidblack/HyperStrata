@@ -21,6 +21,7 @@ from hyperlab.components import Panel
 from hyperlab.services import flag_docs
 from hyperlab.services import flags as flag_service
 from hyperlab.services import models as service
+from hyperlab.tokens import palette
 from hyperlab.tokens.type import tracked
 from ... import layout as editor_layout
 from ...layout import (
@@ -50,8 +51,12 @@ FIELD_FOR_FLAG: dict[str, str] = {
     "--stage-read-mib": "stage_read_mib",
     "--phase-swap": "phase_prefill",
     "--window": "window",
-    "--lookup": "lookup",
-    "--no-draft": "draft",
+    "--draft": "draft",
+    "--mtp": "mtp",
+    "--mtp-guesses": "mtp_guesses",
+    "--ngram": "ngram",
+    "--ngram-guesses": "ngram_guesses",
+    "--ngram-match": "ngram_match",
     "--draft-model": "draft_model",
     "--draft-vocab": "draft_vocab",
     "--batch-mtp": "batch_mtp",
@@ -121,6 +126,27 @@ class _FlagListPanelBase(Panel):
     def _lab(self):
         return getattr(self.app, "lab_paths", None)
 
+    def _colour(self, role: str) -> str:
+        """One role from the active theme; never a fixed hex in this panel."""
+        theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
+        return palette.colour(theme, role)
+
+    def _header_text(self, label: str) -> Text:
+        """A column head: tracked, grey, never louder than a row."""
+        return Text(tracked(label), style=self._colour("muted"))
+
+    def _label_style(self, item: ListRow | None) -> str:
+        """A usable row reads white-grey; a refused row reads disabled."""
+        if item is not None and not item.ok:
+            return self._colour("disabled")
+        return self._colour("text-soft")
+
+    def _value_style(self, item: ListRow) -> str:
+        """Values are the answer, so they keep the brightest neutral."""
+        if not item.ok:
+            return self._colour("disabled")
+        return self._colour("text")
+
     def _layout_columns(self, needed_label: int = 0) -> tuple[int, int, int, bool]:
         """FLAG, VALUE, WHAT and whether the VALUE column still fits.
 
@@ -182,10 +208,10 @@ class _FlagListPanelBase(Panel):
         self._value_width = value_col
         self._what_width = what_col
         self._with_value = with_value
-        table.add_column(tracked("FLAG"), width=flag_col)
+        table.add_column(self._header_text("FLAG"), width=flag_col)
         if with_value:
-            table.add_column(tracked("VALUE"), width=value_col)
-        table.add_column(tracked("WHAT IT DOES"), width=what_col)
+            table.add_column(self._header_text("VALUE"), width=value_col)
+        table.add_column(self._header_text("WHAT IT DOES"), width=what_col)
         self._drawn_fields: set[str] = set()
         self._drawn_flags: set[str] = set()
         first = True
@@ -285,9 +311,10 @@ class _FlagListPanelBase(Panel):
             kind="flag",
             label=editor_layout.flag_label(name),
             value=entry.value,
-            # The real flag name is kept here, whole, because the label is a
-            # short human word and this line is what the owner copies.
-            description=f"{name}: {sentence}",
+            # The flag name is the row key, not part of the sentence: the label
+            # column already names it, and the prefix pushed the sentence past
+            # the cell width.
+            description=sentence,
             ok=entry.ok,
             reason=entry.reason,
             group=flag_group(name, entry.ok),
@@ -299,19 +326,14 @@ class _FlagListPanelBase(Panel):
     def _add_header(self, group: str) -> None:
         table = self.query_one("#editor-flags", DataTable)
         purpose = GROUP_PURPOSE.get(group, "")
-        # The purpose is a sentence: it belongs in the wide column, where it
-        # cannot be cut.  The value column stays empty on a head row.
+        # The group name is the one bright bold word; its purpose is a caption
+        # in the wide column, where it cannot be cut.  The value stays empty.
+        title = Text(LIST_GROUP_TITLES[group], style=f"bold {self._colour('text')}")
+        caption = Text(purpose, style=self._colour("muted"))
         if self._with_value:
-            cells = (
-                Text(LIST_GROUP_TITLES[group], style="bold"),
-                "",
-                Text(purpose, style="dim"),
-            )
+            cells = (title, "", caption)
         else:
-            cells = (
-                Text(LIST_GROUP_TITLES[group], style="bold"),
-                Text(purpose, style="dim"),
-            )
+            cells = (title, caption)
         table.add_row(*cells, key=None)
         self.keys.append(None)
         self.kinds.append("header")
@@ -321,10 +343,11 @@ class _FlagListPanelBase(Panel):
         """One muted line under the rows it explains; never selectable."""
         table = self.query_one("#editor-flags", DataTable)
         shown = clip_words(str(text), self._what_width)
+        note = Text(shown, style=self._colour("muted"))
         if self._with_value:
-            cells = ("", "", Text(shown, style="dim"))
+            cells = ("", "", note)
         else:
-            cells = ("", Text(shown, style="dim"))
+            cells = ("", note)
         table.add_row(*cells, key=None)
         self.keys.append(None)
         self.kinds.append("note")
@@ -338,16 +361,45 @@ class _FlagListPanelBase(Panel):
         self.kinds.append("spacer")
         self._entries.append(None)
 
+    @staticmethod
+    def _reason_cell(text: str) -> str:
+        """The first clause of an engine reason, for the one-line cell.
+
+        The shell's hint row still carries the whole sentence, so nothing is
+        lost; the cell stays readable instead of ending in a chopped word.
+        """
+        line = " ".join(str(text or "").split())
+        for mark in (" (", "; "):
+            if mark in line:
+                line = line.split(mark, 1)[0]
+        return line.rstrip(" .,;:")
+
     def _add_row(self, item: ListRow) -> None:
         table = self.query_one("#editor-flags", DataTable)
-        what = item.description
+        # A refused or read-only row says why, not what it would do: the reason
+        # is the only fact the owner needs from that line.
+        colour = "muted"
+        if not item.ok:
+            colour = "warn"
         if not item.ok and item.reason:
-            what = f"{what} Not available: {item.reason}."
+            what = self._reason_cell(item.reason)
+        else:
+            what = item.description
         # A label is never shortened: the column was sized to hold it whole.
-        cells = [item.label, clip_words(what, self._what_width)]
+        # The sentence is the page's quiet voice: grey, so the label and the
+        # value keep the eye.
+        label = Text(item.label, style=self._label_style(item))
+        sentence = Text(
+            clip_words(what, self._what_width), style=self._colour(colour)
+        )
+        cells: list = [label, sentence]
         if self._with_value:
             cells.insert(
-                1, clip_words(item.shown or item.value, self._value_width)
+                1,
+                Text(
+                    clip_words(item.shown or item.value, self._value_width),
+                    style=self._value_style(item),
+                ),
             )
         table.add_row(*cells, key=item.key)
         self.rows.append(item)
@@ -365,7 +417,7 @@ class _FlagListPanelBase(Panel):
             marker = "> " if index == current else "  "
             table.update_cell_at(
                 Coordinate(index, 0),
-                Text(marker + item.label),
+                Text(marker + item.label, style=self._label_style(item)),
             )
 
     def on_data_table_row_highlighted(self, event: events.Event) -> None:
@@ -404,28 +456,6 @@ class _FlagListPanelBase(Panel):
         if not value or value == "-":
             return False
         return not self._with_value or len(value) > self._value_width
-
-    def status_text(self) -> str:
-        """Only what the visible row does not already say.
-
-        The description cell and the value cell are one line; this line is
-        where the whole path or the whole sentence lives when a cell had to
-        shorten it.  When both already read whole, the line stays empty and
-        the shell spends its status row on the scroll position instead.
-        """
-        item = self.current_entry()
-        if item is None:
-            return ""
-        text = str(item.description or "")
-        if not item.ok and item.reason:
-            text = f"{text} Not available: {item.reason}."
-        parts: list[str] = []
-        if self.current_value_cut():
-            value = str(item.detail or item.value or "")
-            parts.append(f"{item.label}: {value}")
-        if clip_words(text, self._what_width) != text:
-            parts.append(text)
-        return " - ".join(parts)
 
     def _restore(self, keep: str | None) -> None:
         table = self.query_one("#editor-flags", DataTable)

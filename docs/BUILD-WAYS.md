@@ -127,7 +127,7 @@ the agent's words.
 | `CMAKE_CXX_COMPILER` missing, or no generator | the C++ tools are absent | install VS 2022 Build Tools with the C++ workload |
 | the configure refuses lane 60, 61 or 70 | CUDA 13 has no code for Pascal or Volta | use a CUDA 12 toolkit |
 | the configure refuses lane 100 or higher | the toolkit is older than 13.0 | use CUDA 13.0 or newer |
-| the configure refuses aarch64 | the CPU kernels are x86 only | no fix yet; lane 121 is not supported |
+| the configure refuses aarch64 | the CPU kernels are x86 only | lane 121 is REFUSED: custom kernels needed; not supported |
 | a Linux build fails on a vendor GCC | CUDA 12 supports up to GCC 12 | install the supported GCC for that toolkit |
 | `LNK1136` or a broken object | a failed build left a zero-byte object | delete `build-hyper` and rebuild |
 | `no kernel image is available` at start | the binary has no code for this card | rebuild with this card's lane |

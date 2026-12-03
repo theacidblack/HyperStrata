@@ -21,6 +21,27 @@ and so on. Download every part into one folder, and start the launcher whose fil
 needs memory too: the 21 GB and 23 GB files want 32 GB of RAM, and the lab asks for confirmation
 before it starts a model on a PC with less RAM than the file.
 
+## What loads
+
+The engine accepts a file by the architecture it declares, not by its name. Any fine-tune,
+distill, merge or re-quant of a supported architecture loads when it keeps the family's tensors
+and hyper-parameters. The lab reads the GGUF header, names the family and the file's own
+architecture, and refuses only an architecture that is not one of the three families.
+
+- **Quant types:** the reader sizes every standard GGUF type. The native matrix kernels run Q4_0,
+  Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
+  IQ3_S, IQ4_NL, IQ4_XS, MXFP4 and NVFP4. Any other type the reader knows (for example IQ1_S or
+  Q1_0) is dequantized to BF16 at load: it runs and answers, uses more VRAM and reads slower.
+  A type the reader cannot size is refused with its name, never guessed.
+- **Sizes:** there is no list of known sizes. Layer count, width, expert count and context come from
+  the file. The lab warns when the file does not fit the RAM and VRAM it reads.
+- **Tokenizer and template:** both come from the GGUF. The tokenizer pack is built from the file,
+  and the chat template is read from `tokenizer.chat_template`; the family fallback is used only
+  when the file has no template.
+- **KV cache:** `q4_0` is the default for every family. `q8_0` and `fp16` are opt-in per model.
+
+A load that fails names the tensor, the type or the hyper-parameter that stopped it.
+
 ## Files
 
 | family | file | size | architecture | KV | MTP | pictures |
@@ -37,8 +58,11 @@ Flint is text only. No picture projector exists for its architecture: llama.cpp'
 type and there is no mmproj file for it. A request that carries a picture is refused with a 400
 that says so; the server never claims Flint reads pictures.
 
-The supported Inkling 2 file has 48 layers; the `inkling2_loop` file is a different 24-layer
-model and is not supported.
+Inkling 2 ships in two GGUF layouts and both load: `inkling2` declares `block_count` as the
+cache-slot count (48) and keeps the physical weights at `blk.0..23`; `inkling2_loop` declares the
+physical count (24) and the loop keys give the core (layers 6 to 17), the three passes and the gate
+rank. Both resolve to the same 24 physical layers and 48 cache slots. A fine-tune of either layout
+loads without a list of known file names.
 
 Cyber-Tiel Coder is a Qwen3.6-35B-A3B distill. Other `qwen35moe` distills run through the same
 code path.
@@ -58,10 +82,10 @@ whose header names one of them:
 | --- | --- |
 | Qwen3.6 (and its distills) | `qwen35moe`, `clover_moe` |
 | Flint | `flint` |
-| Inkling 2 | `inkling2` |
+| Inkling 2 | `inkling2`, `inkling2_loop` |
 
 `clover_moe` is a Qwen3.5/3.6 file; `qwen35moe` covers Qwen3.6, Cyber-Tiel and the other
-distills. The 24-layer `inkling2_loop` file is a different model and is refused.
+distills. `inkling2` and `inkling2_loop` are the two Inkling 2 layouts, and both load.
 
 A file with another header is counted as skipped and is not listed. The engine never receives a
 file it cannot load. The screens name the family; the Architecture page also shows the raw
@@ -185,7 +209,7 @@ One row per file. Temperature 0, the standard read in [BENCH.md](BENCH.md), `--k
 | sm_100 | B100, B200, GB200 | PENDING; CUDA 13 | no |
 | sm_103 | B300, GB300 | PENDING; CUDA 13 | no |
 | sm_120 | RTX 50, RTX PRO Blackwell | PENDING; the build default | no |
-| sm_121 | GB10 (DGX Spark) | REFUSED: aarch64 needs NEON CPU kernels; none exist | no |
+| sm_121 | GB10 (DGX Spark) | REFUSED: custom kernels needed; not supported | no |
 
 The status uses the words from the target matrix. PROVEN means a build and a run exist on that
 exact target: sm_86 only. COMPILE-VERIFIED means the build and link work there, with no run: Linux

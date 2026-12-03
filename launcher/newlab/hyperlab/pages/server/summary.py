@@ -22,12 +22,22 @@ from hyperlab.services.sensors import GpuInfo, HeatSnapshot
 from hyperlab.tokens import palette
 
 from .line_view import clip
+from .run_lines import DOT
 
 LABEL_WIDTH = 10
 ACT_LABEL = 9
 ACT_VALUE = 13
 ACT_GAP = 3
 SPARK_MIN = 2
+
+# The one busy indicator on the Server page.  It moves only when there is no
+# engine percentage; with a percentage the bar carries the number instead.
+BUSY_FRAMES: tuple[str, ...] = ("[.  ]", "[ . ]", "[  .]", "[ . ]")
+BAR_WIDTH = 18
+
+_LOAD_PERCENT = re.compile(
+    r"(?i)\bload(?:ing)?[^%\n]{0,24}?(\d{1,3})\s*%\s*(?:\((\w+)\))?"
+)
 
 _REQ = re.compile(r"^\s*req\s")
 _SERVE = re.compile(r"strata serve:")
@@ -264,15 +274,103 @@ def missing_reason(reading: LiveReading) -> str:
     return ""
 
 
+# --------------------------------------------------------------------------
+# The busy strip: what a start or a stop is doing right now
+# --------------------------------------------------------------------------
+def busy_frame(tick: int) -> str:
+    """One indeterminate frame; a pure function of the tick, never a clock."""
+    return BUSY_FRAMES[int(tick) % len(BUSY_FRAMES)]
+
+
+def load_percent(lines) -> tuple[int, str] | None:
+    """The newest percentage the engine printed, and its pass, or None."""
+    newest: tuple[int, str] | None = None
+    for line in lines:
+        found = _LOAD_PERCENT.search(str(line))
+        if not found:
+            continue
+        value = int(found.group(1))
+        if 0 <= value <= 100:
+            newest = (value, (found.group(2) or "").lower())
+    return newest
+
+
+def activity_bar(percent: int | None, width: int = BAR_WIDTH) -> str:
+    track = max(4, int(width))
+    if percent is None:
+        # No percentage: the moving frame carries the motion, the track stays
+        # empty so it never looks like progress the engine did not report.
+        filled = 0
+    else:
+        value = max(0, min(100, int(percent)))
+        filled = round(track * value / 100)
+    return "[" + "#" * filled + "-" * (track - filled) + "]"
+
+
+def steps_text(
+    steps: list[tuple[str, bool]], percent: int | None = None
+) -> str:
+    """The start's own steps, done or not, in one line."""
+    parts: list[str] = []
+    for name, done in steps:
+        if done:
+            parts.append(f"{name} ok")
+        elif name == "engine" and percent is not None:
+            parts.append(f"{name} {percent}%")
+        else:
+            parts.append(f"{name} ..")
+    return DOT.join(parts)
+
+
+def activity_text(
+    *,
+    word: str,
+    detail: str,
+    percent: int | None,
+    tick: int,
+    steps: list[tuple[str, bool]] | None = None,
+    elapsed: str = "",
+    theme: str = palette.DEFAULT_THEME,
+) -> Text:
+    """Two rows: the moving frame and the stage, then the steps.
+
+    The frame moves only while there is no percentage.  A percentage always
+    comes from the engine's own line; nothing here makes one up.
+    """
+    text = Text()
+    text.append(busy_frame(tick), style=palette.colour(theme, "accent"))
+    text.append("  ")
+    text.append(str(word).upper(), style=palette.colour(theme, "ok"))
+    if percent is None:
+        if detail:
+            text.append("  " + detail, style=palette.colour(theme, "text"))
+    else:
+        text.append("  " + activity_bar(percent), style=palette.colour(theme, "text-soft"))
+        text.append(f" {int(percent)}%", style=palette.colour(theme, "text"))
+        if detail:
+            text.append("  " + detail, style=palette.colour(theme, "text-soft"))
+    if elapsed:
+        text.append("  " + elapsed, style=palette.colour(theme, "dim"))
+    if steps:
+        text.append("\n  " + steps_text(steps, percent), style=palette.colour(theme, "dim"))
+    return text
+
+
 __all__ = [
     "ACT_GAP",
     "ACT_LABEL",
     "ACT_VALUE",
+    "BAR_WIDTH",
+    "BUSY_FRAMES",
     "LABEL_WIDTH",
+    "activity_bar",
     "activity_cells",
+    "activity_text",
+    "busy_frame",
     "context_from_run_file",
     "context_text",
     "fact_rows",
+    "load_percent",
     "missing_reason",
     "model_file_text",
     "number_text",
@@ -284,5 +382,6 @@ __all__ = [
     "requests_seen",
     "requests_text",
     "state_role",
+    "steps_text",
     "vram_text",
 ]

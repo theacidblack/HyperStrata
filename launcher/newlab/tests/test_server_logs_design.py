@@ -77,7 +77,7 @@ def test_every_kind_has_a_sample_and_a_theme_token() -> None:
 def test_a_kind_marker_is_painted_with_its_token_role() -> None:
     theme = "violet"
     text = line_text(" ready  http://127.0.0.1:8080/v1", theme)
-    at = text.plain.index("ready")
+    at = text.plain.index("READY")
     role = KIND_ROLE["ready"]
     covers = [
         span
@@ -304,7 +304,7 @@ def test_the_log_viewer_marks_kinds_and_never_wraps_a_long_line(
             body = page.query_one("#logs-view", RichLog)
             assert body.wrap is False
             joined = "\n".join(strip.text for strip in body.lines)
-            assert "ready" in joined and "chat" in joined
+            assert "READY" in joined and "CHAT" in joined
             assert ELLIPSIS in joined
             for strip in body.lines:
                 assert len(strip.text) <= body.size.width, strip.text

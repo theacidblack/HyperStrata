@@ -55,7 +55,7 @@ CUDA 12.x or 13.x, and lanes `100` and up need CUDA 13.0 or newer.
 | B100, B200, GB200 | 10.0 | `100` |
 | B300, GB300 | 10.3 | `103` |
 | RTX 50 series (Blackwell), RTX PRO Blackwell | 12.0 | `120` |
-| GB10 (DGX Spark) | 12.1 | `121` |
+| GB10 (DGX Spark) | 12.1 | `121` | REFUSED: custom kernels needed; not supported |
 
 The lab does not offer the two aarch64 Jetson modules, Xavier (`72`) and Thor (`110`). They have
 no lane row, this tree has no NEON CPU kernels, and a card that reports one is refused.
@@ -73,7 +73,7 @@ no lane row, this tree has no NEON CPU kernels, and a card that reports one is r
   is always refused. `60`, `61` and `70` with the flag are the lanes below the floor.
 - The status per lane: PROVEN on `86`. COMPILE-VERIFIED on Linux x64 `86`, `90`, `100` and `120`
   at CUDA 13.0 (the CI build). PENDING on every other card. REFUSED on macOS and aarch64.
-- `121` (GB10) is REFUSED: the CPU expert kernels are x86 only, and there are no NEON kernels.
+- `121` (GB10) is REFUSED: custom kernels are needed for this card; the owner will not write them now or later.
 - 8 GB of VRAM and 32 GB of RAM are the target; 16 GB runs more slowly. This is not a requirement
   of the build.
 
@@ -88,7 +88,7 @@ file on the card's PC.
 
 The build and the architecture check are proven for `86`. A compile-only build exists for Linux
 x64 `86`, `90`, `100` and `120` at CUDA 13.0 (the CI build). No other lane has a recorded build;
-they are PENDING. `121` is REFUSED. No run has been made on hardware other than `86`, so no
+they are PENDING. `121` is REFUSED: custom kernels are needed for this card; the owner will not write them now or later. No run has been made on hardware other than `86`, so no
 speed number is known for those cards.
 
 For a GTX 10 (Pascal) card:
@@ -154,7 +154,7 @@ To build by hand:
    `lib64` for that run and report the missing name.
 
 4. aarch64 is refused. The CPU expert kernels are x86 only, so configure stops with a sentence
-   that names the reason. Lane 121 is REFUSED until NEON kernels land.
+   that names the reason. Lane 121 is REFUSED: custom kernels are needed for this card; the owner will not write them now or later.
 
 5. Always name the lane. Without `CMAKE_CUDA_ARCHITECTURES` the build targets `sm_120`, and every
    card below 12.0 refuses the binary at start.

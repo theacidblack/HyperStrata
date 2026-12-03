@@ -74,7 +74,12 @@ FAMILIES: tuple[Family, ...] = (
             "window": 8,
             "tail_skip": 2,
             "swaps": 64,
-            "lookup": 2,
+            "draft": False,
+            "mtp": True,
+            "mtp_guesses": "3",
+            "ngram": True,
+            "ngram_guesses": "7",
+            "ngram_match": "2",
             "kv": "q4_0",
             "ram_experts": "-1",
         },
@@ -104,7 +109,12 @@ FAMILIES: tuple[Family, ...] = (
             "window": 1,
             "tail_skip": 2,
             "swaps": 64,
-            "lookup": 0,
+            "draft": False,
+            "mtp": False,
+            "mtp_guesses": "3",
+            "ngram": True,
+            "ngram_guesses": "7",
+            "ngram_match": "0",
             "kv": "q4_0",
             "ram_experts": "-1",
         },
@@ -113,20 +123,14 @@ FAMILIES: tuple[Family, ...] = (
     Family(
         key="inkling2",
         display="Inkling 2",
-        archs=("inkling2",),
-        scan_archs=("inkling2",),
+        archs=("inkling2", "inkling2_loop"),
+        scan_archs=("inkling2", "inkling2_loop"),
         # q4_0 only until the q8_0 and fp16 lanes land.
         kv_formats=("q4_0",),
         vision=True,
         preserve_thinking=False,
         draft=("file",),
         native_template=True,
-        refused={
-            "inkling2_loop": (
-                "Inkling 2 Mini runs the 48-layer official file; "
-                "the 24-layer loop file is a different model"
-            )
-        },
         defaults={
             "ctx": 131072,
             "temp": 0.6,
@@ -138,7 +142,12 @@ FAMILIES: tuple[Family, ...] = (
             "window": 1,
             "tail_skip": 2,
             "swaps": 64,
-            "lookup": 2,
+            "draft": False,
+            "mtp": False,
+            "mtp_guesses": "3",
+            "ngram": True,
+            "ngram_guesses": "7",
+            "ngram_match": "2",
             "kv": "q4_0",
             "ram_experts": "",
         },
@@ -325,17 +334,21 @@ def family_defaults(family: Family) -> dict[str, Any]:
         "window": family.defaults.get("window", 1),
         "tail_skip": family.defaults.get("tail_skip", 2),
         "swaps": family.defaults.get("swaps", 64),
-        "lookup": family.defaults.get("lookup", 0),
         "kv": family.defaults.get("kv", "q4_0"),
         "ram_experts": family.defaults.get("ram_experts", ""),
         "threads": "auto",
-        "stage_read_mib": 2048,
-        "stage_mib": 128,
+        "stage_read_mib": "",
+        "stage_mib": "",
         "phase_prefill": 0,
         "phase_decode": 0,
         "kv_whole": False,
-        "kv_rotate": False,
-        "draft": bool(family.draft),
+        "kv_rotate": True,
+        "draft": family.defaults.get("draft", bool(family.draft)),
+        "mtp": family.defaults.get("mtp", False),
+        "mtp_guesses": str(family.defaults.get("mtp_guesses", "0")),
+        "ngram": family.defaults.get("ngram", False),
+        "ngram_guesses": str(family.defaults.get("ngram_guesses", "0")),
+        "ngram_match": str(family.defaults.get("ngram_match", "0")),
         "draft_model": "",
         "draft_vocab": 131072,
         "batch_mtp": False,
@@ -390,12 +403,8 @@ def row_from_header(header: GgufHeader, taken: Iterable[str] = ()) -> dict[str, 
         if projector:
             row["mmproj"] = projector
             row["vision"] = True
-    if family.draft and "mtp" in family.draft and header.nextn <= 0:
-        row["draft"] = False
-    elif header.nextn > 0:
-        row["draft"] = True
-    elif "file" in family.draft:
-        row["draft"] = False
+    row["draft"] = False
+    row["mtp"] = bool(header.nextn > 0 and "mtp" in family.draft)
     return row
 
 
@@ -884,11 +893,15 @@ EDITOR_FIELDS: tuple[Field, ...] = (
     Field("kv", "KV cache", "", "choice"),
     Field("kv_whole", "KV whole", "", "switch"),
     Field("kv_rotate", "KV rotate", "", "switch"),
-    Field("draft", "MTP on", "MTP", "switch"),
-    Field("lookup", "lookup", "", "int", 1, 0, 8),
+    Field("draft", "draft block", "DRAFT", "switch"),
+    Field("mtp", "MTP block", "MTP", "switch"),
+    Field("mtp_guesses", "MTP guesses", "", "int", 1, 0, 7),
+    Field("ngram", "n-gram drafter", "NGRAM", "switch"),
+    Field("ngram_guesses", "n-gram guesses", "", "int", 1, 0, 7),
+    Field("ngram_match", "n-gram match", "", "int", 1, 0, 8),
     Field("draft_vocab", "draft vocab", "", "int", 4096, 0, 262144),
     Field("draft_model", "draft file", "DRAFT HEAD", "path"),
-    Field("batch_mtp", "batch MTP", "", "switch"),
+    Field("batch_mtp", "batch MTP", "ADVANCED", "switch"),
     Field("temp", "temperature", "SAMPLING", "float", 0.05, 0, 2),
     Field("top_p", "top_p", "", "float", 0.05, 0, 1),
     Field("top_k", "top_k", "", "int", 1, 0, 1000),
@@ -919,8 +932,12 @@ FIELD_HELP = {
     "kv": "q4_0 is the standard; q8_0 and fp16 use more VRAM",
     "kv_whole": "load the whole KV cache at start; off grows it",
     "kv_rotate": "rotate KV heads so q4_0 keeps more of them",
-    "draft": "the model's own MTP block, or the separate draft head",
-    "lookup": "guess what followed a repeat of the last N tokens",
+    "draft": "the master switch for every drafter",
+    "mtp": "the model's own MTP block as a drafter",
+    "mtp_guesses": "tokens the MTP block guesses each round",
+    "ngram": "the suffix or n-gram lookup drafter",
+    "ngram_guesses": "tokens the n-gram drafter guesses each round",
+    "ngram_match": "shortest repeat the n-gram drafter trusts; 0 is never",
     "draft_vocab": "the block guesses among the first N ids",
     "draft_model": "a separate small model that proposes tokens",
     "batch_mtp": "with a batch: each answer checks its own guess",
@@ -1002,26 +1019,18 @@ def field_availability(row: dict[str, Any], key: str) -> tuple[bool, str]:
     if key == "draft":
         if family is None:
             return False, "this file's family is unknown, so no drafter is offered"
-        if not family.draft:
-            return False, f"this family has no draft: {family.display} runs no drafter"
-        if "mtp" in family.draft and nextn > 0:
-            return True, ""
-        if "file" in family.draft and draft_file:
-            return True, ""
         if "file" not in family.draft:
-            return False, "this family drafts only from its own MTP block"
-        if family.key == "inkling2":
-            return False, "set a draft file first; Inkling 2 drafts from a dflash file"
-        return False, "this file carries no MTP block"
+            return False, f"{family.display} has no separate draft head"
+        if not draft_file:
+            return False, "choose a draft file first; the draft head needs one"
+        return True, ""
     if key == "draft_model":
-        if family is None or "file" not in family.draft:
-            if family is None:
-                return False, "this file's family is unknown, so no drafter is offered"
+        if family is None:
+            return False, "this file's family is unknown, so no drafter is offered"
+        if "file" not in family.draft:
             if family.key == "flint":
-                return False, "the Flint family has no draft"
-            return False, "this family drafts only from its own MTP block; a separate file is not used"
-        if nextn > 0:
-            return False, "this model has its own MTP block; a separate draft head is used only when it has none"
+                return False, "the Flint family has no draft head"
+            return False, "this family has no separate draft head"
         if family.key == "inkling2" and str(row.get("kv") or "q4_0") != "q4_0":
             return False, "Inkling 2 drafts only with q4_0; set the KV cache to q4_0 first"
         return True, ""
@@ -1102,7 +1111,12 @@ def set_field(row: dict[str, Any], key: str, value: Any) -> tuple[bool, str]:
     if not ok and key not in ("kv",):
         return False, reason
     if spec.kind == "switch":
-        row[key] = str(value).strip().lower() in ("on", "true", "1", "yes")
+        on = str(value).strip().lower() in ("on", "true", "1", "yes")
+        row[key] = on
+        if on and key == "draft":
+            row["mtp"] = False
+        if on and key == "mtp":
+            row["draft"] = False
         return True, ""
     if spec.kind in ("int", "float"):
         if key == "threads" and str(value).strip().lower() == "auto":
@@ -1235,7 +1249,6 @@ def validate_row(row: dict[str, Any]) -> list[str]:
         ("batch", 128, 4096, "prefill batch"),
         ("window", 1, 4096, "window"),
         ("tail_skip", 0, 64, "tail skip"),
-        ("lookup", 0, 8, "lookup"),
         ("draft_vocab", 0, 262144, "draft vocab"),
         ("port", 1024, 65535, "port"),
     )
@@ -1309,7 +1322,9 @@ def run_config_for(row: dict[str, Any], lab: Any = None) -> dict[str, Any]:
         ("swaps", "--expert-swaps"),
         ("stage_read_mib", "--stage-read-mib"),
         ("stage_mib", "--stage-mib"),
-        ("lookup", "--lookup"),
+        ("mtp_guesses", "--mtp-guesses"),
+        ("ngram_guesses", "--ngram-guesses"),
+        ("ngram_match", "--ngram-match"),
         ("draft_vocab", "--draft-vocab"),
         ("ram_experts", "--ram-experts-mib"),
         ("vram_reserve", "--vram-reserve-mib"),
@@ -1317,8 +1332,6 @@ def run_config_for(row: dict[str, Any], lab: Any = None) -> dict[str, Any]:
     for key, flag in optional:
         value = row.get(key)
         if value in (None, ""):
-            continue
-        if flag == "--lookup" and _int_value(value, 0) <= 0:
             continue
         if flag == "--draft-vocab":
             family = family_of_row(row)
@@ -1338,8 +1351,8 @@ def run_config_for(row: dict[str, Any], lab: Any = None) -> dict[str, Any]:
     draft_file = str(row.get("draft_model") or "")
     if draft_file:
         args += ["--draft-model", draft_file]
-    if not _flag(row, "draft"):
-        args.append("--no-draft")
+    for key, name in (("draft", "--draft"), ("mtp", "--mtp"), ("ngram", "--ngram")):
+        args += [name, "on" if _flag(row, key) else "off"]
     if _flag(row, "batch_mtp"):
         args.append("--batch-mtp")
     mmproj = str(row.get("mmproj") or "")
@@ -1592,7 +1605,8 @@ def draft_problem(row: dict[str, Any], draft: str) -> str:
             return "the Flint family has no draft"
         return "this family does not take a separate draft file"
     if "dflash" in head.arch.lower():
-        if model.arch != "inkling2":
+        fam = family_for_arch(model.arch) or family
+        if fam.key != "inkling2":
             return "a dflash drafter belongs to Inkling 2, not to this model"
     elif head.arch != model.arch:
         return (
@@ -1606,9 +1620,9 @@ def draft_problem(row: dict[str, Any], draft: str) -> str:
         )
     if model.nextn > 0:
         return "this model has its own MTP block"
-    if model.arch == "inkling2" and str(row.get("kv") or "q4_0") != "q4_0":
+    if family_for_arch(model.arch) is not None and family_for_arch(model.arch).key == "inkling2" and str(row.get("kv") or "q4_0") != "q4_0":
         return "Inkling 2 drafts only with q4_0; set the KV cache to q4_0 first"
-    if model.arch == "inkling2" and "dflash" not in head.arch.lower():
+    if family_for_arch(model.arch) is not None and family_for_arch(model.arch).key == "inkling2" and "dflash" not in head.arch.lower():
         return "Inkling 2 drafts only from a dflash file"
     return ""
 
@@ -1661,10 +1675,9 @@ def use_draft(row: dict[str, Any], path: str) -> tuple[bool, str]:
         return False, problem
     row["draft_model"] = path
     row["draft"] = True
+    row["mtp"] = False
     if _int_value(row.get("window"), 1) < 2:
         row["window"] = 8
-    if _int_value(row.get("lookup"), 0) < 1:
-        row["lookup"] = 2
     return True, ""
 
 

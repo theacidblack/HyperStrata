@@ -118,36 +118,36 @@ def test_tab_and_shift_tab_cycle_the_tabs() -> None:
     run(check())
 
 
-def test_a_and_d_select_a_tab_and_enter_opens_it() -> None:
+def test_a_and_d_are_movement_only_never_tabs() -> None:
+    """WASD moves; it never flips a tab and never opens a page."""
     async def check() -> None:
         async with HyperLab().run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             app = pilot.app
             pages = app.visible_pages()
             assert app.focus_level == "nav"
-            await pilot.press("d")
+            before = app.selected_tab
+            for key in ("d", "a", "s"):
+                await pilot.press(key)
+                await pilot.pause()
+                assert app.focus_level == "nav", key
+                assert app.selected_tab == before, key
+            # The tab row still flips pages with its own keys.
+            await pilot.press("right")
             await pilot.pause()
             assert app.selected_tab == pages[1]
-            # A tab switch shows the page at once but keeps the key on the tab
-            # row, so the owner can keep flipping tabs with the same key.
             assert app.current_page == pages[1]
             assert app.focus_level == "nav"
             await pilot.press("enter")
             await pilot.pause()
-            assert app.current_page == pages[1]
-            # Enter engages the page, exactly like s/Down: the tab row is a
-            # visible control and one key must not need a second undocumented
-            # key to reach the page body.
             assert app.focus_level == "page"
             await pilot.press("up")
             await pilot.pause()
             assert app.focus_level == "nav"
-            await pilot.press("a")
+            await pilot.press("left")
             await pilot.pause()
-            # On the tab row A/D flip the shown page and Enter opens it.
             assert app.selected_tab == pages[0]
             assert app.current_page == pages[0]
-            assert app.focus_level == "nav"
 
     run(check())
 
@@ -393,7 +393,12 @@ def test_confirm_answers_yes_no_and_escape() -> None:
         answers: list[object] = []
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
-            for key, expected in (("y", True), ("n", False), ("escape", False)):
+            for key, expected in (
+                ("y", True),
+                ("s", True),
+                ("n", False),
+                ("escape", False),
+            ):
                 app.push_screen(
                     Dialog("Do it?", "One question.", confirm="Do", cancel="Keep"),
                     lambda answer, _expected=expected: answers.append(answer),
@@ -402,17 +407,20 @@ def test_confirm_answers_yes_no_and_escape() -> None:
                 await pilot.press(key)
                 await pilot.pause()
                 assert answers[-1] is expected
-            assert len(answers) == 3
+            assert len(answers) == 4
 
     run(check())
 
 
-def test_a_typed_word_is_required_for_a_destructive_question() -> None:
+def test_a_destructive_question_accepts_y_and_also_the_typed_word() -> None:
+    from textual.widgets import Static
+
     async def check() -> None:
         app = HyperLab()
         answers: list[object] = []
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
+            # y is the classic confirm on every dialog, word guard or not.
             app.push_screen(
                 Dialog(
                     "Delete everything?",
@@ -425,10 +433,35 @@ def test_a_typed_word_is_required_for_a_destructive_question() -> None:
             )
             await pilot.pause()
             dialog = pilot.app.screen
+            hint = str(dialog.query_one(".dialog-hint", Static).render())
+            assert "y confirms" in hint and "n or Esc cancels" in hint
+            # s is a yes key on a plain question, but the word box keeps the
+            # letter it needs.
+            await pilot.press("s")
+            await pilot.pause()
+            assert dialog.query_one("#dialog-word").value == "s"
             await pilot.press("y")
             await pilot.pause()
-            assert type(pilot.app.screen).__name__ == "Dialog"
-            assert dialog.typed() in ("", "y")
+            assert answers == [True]
+
+            # n cancels it without typing anything.
+            app.push_screen(
+                Dialog("Delete everything?", confirm="Delete", cancel="Keep", word="delete"),
+                answers.append,
+            )
+            await pilot.pause()
+            await pilot.press("n")
+            await pilot.pause()
+            assert answers == [True, False]
+
+            # The typed word stays a second, slower path; a wrong word is
+            # refused without closing the dialog.
+            app.push_screen(
+                Dialog("Delete everything?", confirm="Delete", cancel="Keep", word="delete"),
+                answers.append,
+            )
+            await pilot.pause()
+            dialog = pilot.app.screen
             dialog.query_one("#dialog-word").value = "del"
             dialog.action_confirm()
             await pilot.pause()
@@ -436,7 +469,7 @@ def test_a_typed_word_is_required_for_a_destructive_question() -> None:
             dialog.query_one("#dialog-word").value = "delete"
             dialog.action_confirm()
             await pilot.pause()
-            assert answers == [True]
+            assert answers == [True, False, True]
 
     run(check())
 
@@ -543,38 +576,27 @@ def test_x_on_the_logs_page_unloads_and_never_exports() -> None:
     run(check())
 
 
-def test_space_opens_the_page_action_list_and_enter_runs_a_verb() -> None:
-    """Every letter verb is also a visible row reachable with W/S + Enter."""
+def test_space_is_a_page_toggle_and_never_opens_a_menu() -> None:
+    """Space ticks the selected switch; it is not a second Enter."""
     async def check() -> None:
         async with HyperLab().run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             app = pilot.app
-            app.action_show_page("launchers")
-            await pilot.pause()
+            # On the tab row Space does nothing at all.
             await pilot.press("space")
             await pilot.pause()
-            menu = app.screen
-            assert type(menu).__name__ == "MenuScreen"
-            rows = menu.rows()
-            actions = [value for _label, _key, value in rows]
-            assert "refresh" in actions and "run" in actions
-            # A letter verb is on a visible row: move to it and press Enter.
-            target = actions.index("refresh")
-            for _ in range(target):
-                await pilot.press("down")
-            await pilot.press("enter")
+            assert app.focus_level == "nav"
+            assert type(app.screen).__name__ == "Screen"
+            # Inside Settings it toggles or ticks the selected row, no popup.
+            app._apply_page("settings")
+            app._apply_level("page")
             await pilot.pause()
-            assert type(app.screen).__name__ != "MenuScreen"
-            page = app.query_one("#page-launchers")
-            assert page.last_message == "refreshed"
-
-            # Esc closes the list without running anything.
+            page = app.query_one("#page-settings")
+            assert app.focus_level == "page"
             await pilot.press("space")
             await pilot.pause()
-            assert type(app.screen).__name__ == "MenuScreen"
-            await pilot.press("escape")
-            await pilot.pause()
-            assert type(app.screen).__name__ != "MenuScreen"
+            assert type(app.screen).__name__ == "Screen", "space opened a popup"
+            assert page.selected_row
 
     run(check())
 
@@ -599,6 +621,7 @@ def test_b_opens_the_task_view_from_the_launchers_screen() -> None:
 
 
 def test_delete_reaches_the_page_remove_hook() -> None:
+    """Del removes; d only moves, so it can never delete a model."""
     async def check() -> None:
         app = HyperLab()
         async with app.run_test(size=(120, 36)) as pilot:
@@ -608,7 +631,11 @@ def test_delete_reaches_the_page_remove_hook() -> None:
             page = pilot.app.query_one("#page-models")
             calls: list[int] = []
             page.action_remove = lambda: (calls.append(1), True)[1]
-            await pilot.press("d")
+            for key in ("d", "a", "s", "w"):
+                await pilot.press(key)
+                await pilot.pause()
+            assert calls == [], "a movement key removed a model"
+            await pilot.press("delete")
             await pilot.pause()
             assert calls == [1]
 
@@ -753,7 +780,7 @@ def test_escape_climbs_the_same_ladder_as_backspace() -> None:
 # --------------------------------------------------------------------------
 # Gearbox: one cursor, two levels
 # --------------------------------------------------------------------------
-def test_s_enters_the_page_and_w_returns_to_the_nav() -> None:
+def test_enter_engages_the_page_and_w_returns_to_the_nav() -> None:
     async def check() -> None:
         server = FakeServer(alive=False)
         app = app_with(server)
@@ -764,7 +791,7 @@ def test_s_enters_the_page_and_w_returns_to_the_nav() -> None:
             await pilot.pause()
             assert app.focus_level == "nav"
             assert app.current_page == "settings"
-            await pilot.press("s")
+            await pilot.press("enter")
             await pilot.pause()
             assert app.focus_level == "page"
             assert app.current_page == "settings"
@@ -928,8 +955,8 @@ def test_up_at_the_first_row_returns_to_the_tab_row() -> None:
     run(check())
 
 
-def test_switching_tabs_shows_the_page_and_down_opens_it() -> None:
-    """Owner flow: tab row flips pages; Down is the one key that opens one."""
+def test_switching_tabs_shows_the_page_and_enter_opens_it() -> None:
+    """Owner flow: tab row flips pages; Enter is the one key that engages."""
     async def check() -> None:
         async with HyperLab().run_test(size=(120, 36)) as pilot:
             await pilot.pause()
@@ -947,7 +974,11 @@ def test_switching_tabs_shows_the_page_and_down_opens_it() -> None:
                 # The tab row keeps the keys: no page may steal focus on show.
                 assert app.focus_level == "nav"
                 assert app.focused is None
+            # Down is movement; on the tab row it does nothing at all.
             await pilot.press("down")
+            await pilot.pause()
+            assert app.focus_level == "nav"
+            await pilot.press("enter")
             await pilot.pause()
             assert app.focus_level == "page"
             assert app.focused is not None
@@ -967,10 +998,10 @@ def test_the_tab_row_names_its_own_keys_and_the_page_it_can_open() -> None:
             app = pilot.app
             assert app.focus_level == "nav"
             nav = app.hint_text()
-            assert "tabs" in nav and "open" in nav
+            assert "tab" in nav and "open" in nav
             assert "B build" not in nav and "S start" not in nav
             assert "enter opens it" in app.selection_hint
-            await pilot.press("down")
+            await pilot.press("enter")
             await pilot.pause()
             page = app.hint_text()
             assert page != nav
@@ -1039,8 +1070,8 @@ def test_w_at_the_first_engine_row_returns_to_the_tab_row() -> None:
     run(check())
 
 
-def test_d_inside_a_page_without_sideways_moves_shows_the_next_tab() -> None:
-    """a/d inside a page never leaves the highlight moving on a dead page."""
+def test_d_inside_a_page_never_changes_the_tab() -> None:
+    """a/d are movement keys: with nowhere to go they do nothing at all."""
 
     async def check() -> None:
         async with HyperLab().run_test(size=(120, 36)) as pilot:
@@ -1051,10 +1082,11 @@ def test_d_inside_a_page_without_sideways_moves_shows_the_next_tab() -> None:
             await pilot.pause()
             assert app.focus_level == "page"
             before = app.current_page
-            await pilot.press("d")
-            await pilot.pause()
-            assert app.current_page != before
-            assert app.focus_level == "page"
+            for key in ("d", "a"):
+                await pilot.press(key)
+                await pilot.pause()
+                assert app.current_page == before
+                assert app.focus_level == "page"
 
     run(check())
 
@@ -1139,10 +1171,10 @@ def test_page_switch_keys_do_nothing_under_a_pushed_screen() -> None:
             await pilot.pause()
             app.action_show_page("models")
             await pilot.pause()
-            app.push_screen(PageScreen(Static("pushed"), screen_key="build"))
+            app.push_screen(PageScreen(Static("pushed"), screen_key="versions"))
             await pilot.pause()
             before = app.current_page
-            assert app.active_screen_key() == "build"
+            assert app.active_screen_key() == "versions"
             await pilot.press("2")
             await pilot.pause()
             # A swallowed digit answers with the one step that leaves the
@@ -1152,7 +1184,7 @@ def test_page_switch_keys_do_nothing_under_a_pushed_screen() -> None:
                 await pilot.press(key)
                 await pilot.pause()
                 assert app.current_page == before, key
-                assert app.active_screen_key() == "build", key
+                assert app.active_screen_key() == "versions", key
             app.pop_screen()
             await pilot.pause()
             assert app.current_page == before
@@ -1193,10 +1225,11 @@ def test_the_load_and_unload_views_offer_only_back_and_help() -> None:
 
 
 def test_a_documented_soft_shadow_is_named_in_its_page_footer() -> None:
-    setup = keymap.hint_pairs("setup", 120)
-    assert ("x", "remove folder") in setup or ("a", "add folder") in setup
+    setup = {(row.key, row.what) for row in keymap.screen_keys("setup")}
+    assert ("delete", "remove folder") in setup
+    assert ("ctrl+s", "save") in setup
     task = keymap.hint_pairs("task", 120)
-    assert ("x", "cancel (asks)") in task
+    assert ("c", "cancel (asks)") in task
     assert ("esc", "leave (keeps running)") in task
     assert ("w/s", "move") not in task, "the task view has no row cursor"
 

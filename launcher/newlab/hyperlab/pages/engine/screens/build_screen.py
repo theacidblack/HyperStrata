@@ -1,7 +1,10 @@
-"""Build setup screen: settings, exact commands and the live build log.
+"""Build screen: one state row, the live log, and a key that stops the build.
 
-The Engine page stays small.  Everything that needs room lives here, inside a
-vertical scroll, so the page never overflows the terminal.
+The Engine page stays small.  This screen is a report: the top row says what
+the build is doing and for how long, then the whole rest is the log.  It has no
+command dump and no second form.  ``c`` stops the running step, ``Esc`` closes
+the screen and the build keeps running behind it, and any navigation key leaves
+the screen instead of being swallowed.
 """
 
 from __future__ import annotations
@@ -13,14 +16,12 @@ from typing import Any
 
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 from textual.widgets import Static
 
-from ..panels.build_log.panel import BuildLogPanel, PAGE_LINES
+from ..panels.build_log.panel import BuildLogPanel
 from ..panels.build_progress.panel import BuildProgress
-from ..panels.build_settings.panel import BuildSettingsPanel
-from ..panels.commands.panel import CommandsPanel
 from hyperlab import keymap, plan
 from hyperlab.components import Dialog
 from hyperlab.services import build, build_config
@@ -62,11 +63,11 @@ class BuildScreen(Screen[None]):
         Binding("B", "build", "Build", show=False),
         Binding("t", "tuned", "Tuned build", show=True),
         Binding("T", "tuned", "Tuned build", show=False),
+        Binding("c", "cancel", "Stop build", show=True),
+        Binding("C", "cancel", "Stop build", show=False),
         Binding("escape", "close", "Close", show=False),
         Binding("backspace", "close", "Close", show=False),
         Binding("enter", "close", "Back", show=False),
-        Binding("tab", "cycle_focus", "Next pane", show=True),
-        Binding("shift+tab", "cycle_focus_back", "Previous pane", show=False),
         Binding("up", "log_up", "Up", show=False),
         Binding("down", "log_down", "Down", show=False),
         Binding("pageup", "log_page_up", "Page up", show=False),
@@ -80,8 +81,6 @@ class BuildScreen(Screen[None]):
         self.page = page
         self.auto_start = start
         self.building = False
-        self.settings_panel = BuildSettingsPanel()
-        self.commands_panel = CommandsPanel()
         self.progress = BuildProgress()
         self.log_panel = BuildLogPanel("build-log-screen")
 
@@ -89,14 +88,13 @@ class BuildScreen(Screen[None]):
         with Horizontal(classes="page-head"):
             yield Static("Build", classes="title")
             yield Static(
-                "Progress, log, then settings. Esc closes.", classes="subtitle"
+                "c stops the build · Esc closes and it keeps running · "
+                "arrows scroll the log",
+                classes="subtitle",
             )
         with Vertical(id="build-screen-body"):
             yield self.progress
             yield self.log_panel
-            with VerticalScroll(id="build-screen-detail"):
-                yield self.settings_panel
-                yield self.commands_panel
 
     def on_mount(self) -> None:
         self.refresh_from_page()
@@ -110,18 +108,20 @@ class BuildScreen(Screen[None]):
             self.progress.begin(now=self.page.build_started or None)
             for line in self.page.build_lines:
                 self.progress.feed(line)
+        elif self.page._build_state in ("failed", "cancelled"):
+            self.progress.begin()
+            self.progress.finish(
+                False,
+                self.page._build_failure,
+                cancelled=self.page._build_state == "cancelled",
+            )
         self.progress.tick()
         if self.auto_start:
             self.call_after_refresh(self.start_now)
 
     def refresh_from_page(self) -> None:
-        settings = self.page.settings
-        host = self.page.host
-        current = self.page.current_plan
-        if settings is not None and host is not None:
-            self.settings_panel.set_settings(settings, host, current)
-        if current is not None:
-            self.commands_panel.set_plan(current)
+        """Nothing to redraw here: the page holds the build state."""
+        return None
 
     def append_log(self, line: str) -> None:
         self.log_panel.append(line)
@@ -263,44 +263,8 @@ class BuildScreen(Screen[None]):
         self.refresh_from_page()
 
     # --- scrolling ------------------------------------------------------
-    def _detail(self) -> VerticalScroll | None:
-        try:
-            return self.query_one("#build-screen-detail", VerticalScroll)
-        except Exception:  # noqa: BLE001 - first frame before mount
-            return None
-
-    def _detail_has_focus(self) -> bool:
-        detail = self._detail()
-        node = self.app.focused
-        while node is not None and detail is not None:
-            if node is detail:
-                return True
-            node = getattr(node, "parent", None)
-        return False
-
-    def action_cycle_focus(self) -> None:
-        """Tab moves the keyboard between the log and the settings below it."""
-        detail = self._detail()
-        if detail is None:
-            return
-        if self._detail_has_focus():
-            self.log_panel.focus_log()
-        else:
-            detail.focus()
-
-    def action_cycle_focus_back(self) -> None:
-        self.action_cycle_focus()
-
     def _scroll(self, delta: int, page: bool = False) -> None:
-        """Scroll whichever pane has the keyboard, never only the log."""
-        detail = self._detail()
-        if detail is not None and self._detail_has_focus():
-            if page:
-                step = max(1, (detail.size.height or PAGE_LINES) - 1)
-                detail.scroll_relative(y=delta * step, animate=False)
-            else:
-                detail.scroll_relative(y=delta, animate=False)
-            return
+        """The log is the only scrollable pane on this screen."""
         if page:
             self.log_panel.scroll_page(delta)
         else:
@@ -319,18 +283,22 @@ class BuildScreen(Screen[None]):
         self._scroll(1, page=True)
 
     def action_log_home(self) -> None:
-        detail = self._detail()
-        if detail is not None and self._detail_has_focus():
-            detail.scroll_to(y=0, animate=False)
-            return
         self.log_panel.scroll_home()
 
     def action_log_end(self) -> None:
-        detail = self._detail()
-        if detail is not None and self._detail_has_focus():
-            detail.scroll_end(animate=False)
-            return
         self.log_panel.scroll_end()
+
+    # --- stop -----------------------------------------------------------
+    def action_cancel(self) -> None:
+        """Stop the build that is running now; never wait for it to finish."""
+        if not (self.building or getattr(self.page, "build_running", False)):
+            self._note("No build is running; there is nothing to cancel.")
+            return
+        if self.page.cancel_build():
+            self.append_log("[stop] stop requested; ending the current step.")
+            self._note("Stopping the build; the installed engine is unchanged.")
+        else:
+            self._note("The build step could not be stopped.")
 
     # --- run ------------------------------------------------------------
     def _start(
@@ -371,13 +339,13 @@ class BuildScreen(Screen[None]):
             name="build",
         )
 
-    def _ui(self, func, *args) -> None:
+    def _ui(self, func, *args, **kwargs) -> None:
         """Call a widget method on the UI thread, from either thread."""
         if threading.current_thread() is threading.main_thread():
-            func(*args)
+            func(*args, **kwargs)
         else:
             try:
-                self.app.call_from_thread(func, *args)
+                self.app.call_from_thread(func, *args, **kwargs)
             except Exception:  # noqa: BLE001 - the screen may already be gone
                 pass
 
@@ -403,6 +371,14 @@ class BuildScreen(Screen[None]):
                 self._log,
                 venv_scripts=build.venv_tools(),
             )
+            if outcome.cancelled:
+                self._ui(
+                    self.append_log,
+                    "[stop] build cancelled; the installed engine is unchanged.",
+                )
+                self._ui(self.progress.finish, False, "cancelled", cancelled=True)
+                self._ui(self.page.note_build_cancelled)
+                return
             if not outcome.ok:
                 message = (
                     f"{outcome.stage} failed with exit code {outcome.code}"
@@ -444,12 +420,6 @@ class BuildScreen(Screen[None]):
 
     def _finish(self) -> None:
         self._ui(self.page.note_build_finished)
-
-    def on_build_settings_panel_changed(
-        self, message: BuildSettingsPanel.Changed
-    ) -> None:
-        self.page.apply_settings(message.settings)
-        self.refresh_from_page()
 
     def action_close(self) -> None:
         self.dismiss(None)

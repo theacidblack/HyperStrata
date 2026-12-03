@@ -172,8 +172,13 @@ def apply_preset(row: dict[str, Any], preset: dict[str, Any] | None) -> None:
         mapping["--phase-swap"] = f"{prefill},{decode}"
     else:
         mapping.pop("--phase-swap", None)
-    if "draft" in row:
-        mapping["--no-draft"] = "off" if args.row_on(row.get("draft")) else "on"
+    for switch_name, field_name in (
+        ("--draft", "draft"),
+        ("--mtp", "mtp"),
+        ("--ngram", "ngram"),
+    ):
+        if field_name in row:
+            mapping[switch_name] = "on" if args.row_on(row.get(field_name)) else "off"
     for name, field in (("--kv-whole", "kv_whole"), ("--kv-rotate", "kv_rotate")):
         if row.get(field) is not None:
             mapping[name] = "on" if args.row_on(row.get(field)) else "off"

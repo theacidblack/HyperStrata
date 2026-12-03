@@ -105,6 +105,29 @@ class Runner:
         self.process: subprocess.Popen[str] | None = None
         self._thread: threading.Thread | None = None
         self.exit_code: int | None = None
+        # A build step can be stopped from the UI thread while ``run`` waits
+        # in this one.  The flag survives the ended child so the caller can
+        # say "cancelled" instead of "failed".
+        self._cancel = threading.Event()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel.is_set()
+
+    def clear_cancel(self) -> None:
+        self._cancel.clear()
+
+    def cancel(self) -> None:
+        """Stop the step that is running now; a no-op when none is.
+
+        The child owns a process group, so the compiler children go with it.
+        ``run`` then returns the child's exit code and the build reports a
+        cancellation, not a failure.
+        """
+        self._cancel.set()
+        process = self.process
+        if process is not None and process.poll() is None:
+            platform.end_process_tree(process)
 
     def run(
         self,
@@ -132,8 +155,12 @@ class Runner:
             bufsize=1,
             **platform.process_group_kwargs(),
         )
-        _drain(process, on_line)
-        return process.wait()
+        self.process = process
+        try:
+            _drain(process, on_line)
+            return process.wait()
+        finally:
+            self.process = None
 
     def start(
         self,
@@ -219,6 +246,17 @@ class FakeRunner:
         self.stopped = False
         self.exit_code: int | None = None
         self._process: _FakeProcess | None = None
+        self._cancel = threading.Event()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel.is_set()
+
+    def clear_cancel(self) -> None:
+        self._cancel.clear()
+
+    def cancel(self) -> None:
+        self._cancel.set()
 
     def _reply(self, command: Command) -> tuple[list[str], int]:
         value = self.responses.get(_key(command))

@@ -439,7 +439,7 @@ def test_enter_r_and_x_drive_the_page(tmp_path: Path) -> None:
             await pilot.pause()
             assert page.last_message == "refreshed"
 
-            await pilot.press("x")
+            await pilot.press("k")
             await pilot.pause()
             assert type(page.app.screen).__name__ == "Dialog"
             await pilot.press("y")
@@ -1088,7 +1088,7 @@ def test_x_clears_a_failed_run_instead_of_asking_to_stop_nothing(
             await pilot.pause()
             assert str(page.query_one("#server-state").render()) == "failed"
             page.focus()
-            await pilot.press("x")
+            await pilot.press("k")
             await pilot.pause()
             assert type(page.app.screen).__name__ != "Dialog"
             assert str(page.query_one("#server-state").render()) != "failed"

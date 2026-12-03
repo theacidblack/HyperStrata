@@ -101,6 +101,7 @@ Global keys:
 | `1`-`9` | open a tab by number, in bar order |
 | `Enter` | open, apply, run or save the selected thing |
 | `Esc` | back one level; closes a question or a screen |
+| `y` / `s` | answer yes to a question; `n` answers no |
 | `Del` | remove the selected row; always asks first |
 | `x` | stop the running model; asks first |
 | `b` | back to the page that started the task |
@@ -121,8 +122,9 @@ Models: `Enter` edit, `o` opens Setup (`a`/`t`/`b` choose a folder, `Enter` scan
 `n` new, `y` copy, `p` pick a file, `t` presets, `k` next context, `c` context, `g` all models,
 `l` one model, `v` pictures.
 
-Server: `S` start, `o` open the endpoint, `h` health check, `r` refresh, `R` restart,
-`Enter` open the run log, `f` follow the feed, `l` open Logs.
+Server: `S` start, `k` unload (asks first; `x` also works from any tab), `o` open the endpoint,
+`h` health check, `r` refresh, `R` restart, `Enter` open the run log, `f` follow the feed,
+`l` open Logs.
 
 Architecture: `h` previous model, `l` next model.
 
@@ -216,6 +218,16 @@ set, and each start writes `hyper-lab/run/<model>.json` before the server starts
 the JSON that [../docs/LAUNCHERS.md](../docs/LAUNCHERS.md) describes. A build log lives in the window
 and is not kept on disk. Settings, `Space` turns run logs on or off (on is the default); the Logs
 tab follows that switch.
+
+The Server page reads a run log as short rows. Each row starts with one word for its kind: `INFO`,
+`LOAD`, `READY`, `CHAT` or `ERROR`. A request is one row, with the prompt size, the read rate, the
+answer rate and the accepted drafts. A run's percentage steps and the engine's option list fold into
+one row each. The full text stays in the Logs tab.
+
+A start and an unload each open their own view, and the Server page also shows a moving strip: the
+stage, the engine's own percentage when it prints one, and how long the step has run. A first load
+names its steps: the tokenizer pack, the chat template, the server and the engine. The unload view
+says `UNLOADED` once the port is free, then closes by itself.
 
 ## What the lab will not do
 

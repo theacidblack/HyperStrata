@@ -303,7 +303,7 @@ def test_a_tab_key_leaves_the_load_and_switches_tabs(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 # Unload: never a screen; the run bar tells the story.
 # --------------------------------------------------------------------------
-def test_unload_never_pushes_a_screen(tmp_path: Path) -> None:
+def test_unload_pushes_its_view_once(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
     server = FakeServer(state="unloading", lines=[], model="Qwen")
 
@@ -313,9 +313,9 @@ def test_unload_never_pushes_a_screen(tmp_path: Path) -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             app._sync_server_screen()
+            # The stop gets its own animated view, pushed straight away.
+            assert app._pushed("unload") is not None
             await pilot.pause()
-            assert type(app.screen).__name__ == "Screen"
-            assert app._pushed("unload") is None
             app._update_chrome()
             bar = str(app.query_one("#run-bar").render().plain)
             assert "unloading" in bar
@@ -330,9 +330,8 @@ def test_unload_never_pushes_a_screen(tmp_path: Path) -> None:
             assert "no engine loaded" in bar
             assert "x unload" in bar
 
-            # The view exists only when the user explicitly asks for it.
+            # The view also opens on demand.
             app.open_unload_view()
-            await pilot.pause()
             assert app.active_screen_key() == "unload"
 
     run(check())
@@ -405,7 +404,7 @@ def test_run_bar_drops_whole_parts_and_never_clips_a_word(tmp_path: Path) -> Non
 
 
 def test_the_run_bar_never_invents_a_stage_name(tmp_path: Path) -> None:
-    """The bar and the load view share one word; a stage comes only from the engine."""
+    """The bar and the load view share one word; a stage comes from a real line."""
     lab = make_lab(tmp_path)
     server = FakeServer(
         state="loading",
@@ -423,7 +422,9 @@ def test_the_run_bar_never_invents_a_stage_name(tmp_path: Path) -> None:
             bar = str(app.query_one("#run-bar").render().plain)
             assert "loading" in bar, bar
             assert "preparing the run" not in bar, bar
-            assert "stage:" not in bar, bar
+            # The start's own note names the stage it is on; a word it does not
+            # carry is never shown.
+            assert "stage: server" in bar, bar
             assert "stage: resolve" not in bar, bar
 
     run(check())

@@ -1,11 +1,23 @@
-"""Settings page: paths, engine, lab keys, model folders and the CPU choice."""
+"""Settings: a small workspace of groups, a find box and real controls.
+
+The page is one scroll with six labelled groups, a category strip and a find
+line.  It changes no store field that did not exist before: every row still
+reads and writes ``settings.json``, ``build.json`` or the path it names.
+
+Groups, in reading order:
+
+* Behaviour - refresh, theme, run logs, start card, keep running, command;
+* Files - the seven lab paths and the model library count;
+* Engine - the installed binary, its copies and every engine action;
+* Performance - the CPU pin, the flag the run gets and the core map;
+* Maintenance - restore defaults and reset data, both with a confirm.
+"""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 from textual.app import ComposeResult
-from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Static
 
@@ -16,15 +28,28 @@ from hyperlab.pages.base import LabPage
 from hyperlab.services import build_config, cpu_topology
 from hyperlab.services.server import get_service
 from hyperlab.tokens import palette
-from .editor import PathsEditor, SourcePrompt
+from .editor import PathsEditor, SearchPrompt, SourcePrompt
 from .install import EngineUpdater, UpdateResult
 from .panels.cpu.panel import CpuPanel
 from .panels.engine.panel import EnginePanel
 from .panels.lab import ops
 from .panels.lab.panel import LabPanel
+from .panels.maintenance.panel import MaintenancePanel
 from .panels.models.panel import ModelsPanel
+from .panels.paths.panel import PathsPanel
 from .report import KvRow
 from .store import PATH_KEYS, SettingsStore, clamp_tick
+from .strip import CategoryStrip
+
+#: ``key, label`` for the strip.  ``all`` is the first chip and the default.
+CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("all", "All"),
+    ("behaviour", "Behaviour"),
+    ("files", "Files"),
+    ("engine", "Engine"),
+    ("performance", "Performance"),
+    ("maintenance", "Maintenance"),
+)
 
 
 class SettingsPage(LabPage):
@@ -39,15 +64,21 @@ class SettingsPage(LabPage):
         width: 1fr;
         overflow-y: auto;
     }
+    SettingsPage .settings-filter {
+        height: 1;
+        width: 1fr;
+        padding-left: $space-2;
+        color: $on-surface-variant;
+    }
     SettingsPage .section-note {
         height: 1;
         margin-top: $space-1;
-        padding-left: 16;
+        padding-left: 20;
         color: $on-surface-variant;
     }
     SettingsPage .note {
         height: auto;
-        padding-left: 16;
+        padding-left: 20;
         color: $on-surface-variant;
     }
     """
@@ -74,11 +105,24 @@ class SettingsPage(LabPage):
             self.updater, default_engine=self.store.defaults().engine_file
         )
         self.lab_panel = LabPanel(self.store, path_value=path_value, bin_dir=shim_bin)
+        self.paths_panel = PathsPanel(self.store)
         self.models_panel = ModelsPanel(self.store)
         self.cpu_panel = CpuPanel(self.store, topology=topology or cpu_topology.read_topology())
+        self.maintenance_panel = MaintenancePanel()
+        self.panels = (
+            self.lab_panel,
+            self.paths_panel,
+            self.models_panel,
+            self.engine_panel,
+            self.cpu_panel,
+            self.maintenance_panel,
+        )
         self.shim_bin = shim_bin
         self.path_value = path_value
         self.launcher = launcher or self._default_launcher()
+        self.category = "all"
+        self.query_text = ""
+        self.strip: CategoryStrip | None = None
         self.last_message = ""
         self.selected_row = ""
         self._probe_busy = False
@@ -90,12 +134,17 @@ class SettingsPage(LabPage):
     def compose(self) -> ComposeResult:
         with Horizontal(classes="page-head"):
             yield Static("Settings", classes="title")
-            yield Static("", id="settings-note", classes="subtitle")
+            yield Static("", id="settings-note", classes="subtitle", markup=False)
+        self.strip = CategoryStrip(CATEGORIES, self.category, id="settings-categories")
+        yield self.strip
+        yield Static("", id="settings-filter", classes="settings-filter", markup=False)
         with Vertical(classes="settings-body"):
-            yield self.engine_panel
             yield self.lab_panel
+            yield self.paths_panel
             yield self.models_panel
+            yield self.engine_panel
             yield self.cpu_panel
+            yield self.maintenance_panel
 
     @property
     def status(self) -> str:
@@ -116,22 +165,171 @@ class SettingsPage(LabPage):
         # state in its one status row.
         self.styles.overflow_y = "hidden"
         self.styles.overflow_x = "hidden"
+        if self.strip is not None:
+            self.strip.set_current(self.category)
+        self.apply_filter()
+        self.call_after_refresh(self._sync_filter_line)
 
     def reload(self) -> None:
         super().reload()
-        for panel in (
-            self.engine_panel,
-            self.lab_panel,
-            self.models_panel,
-            self.cpu_panel,
-        ):
+        for panel in self.panels:
             try:
                 panel.reload()
             except Exception:  # noqa: BLE001 - a panel that is not mounted yet
                 continue
+        self.apply_filter()
         try:
             self.query_one("#settings-note", Static).update(self.last_message)
         except Exception:  # noqa: BLE001 - not mounted yet
+            pass
+
+    # --- categories and find -------------------------------------------
+    def category_label(self, key: str | None = None) -> str:
+        wanted = key or self.category
+        return dict(CATEGORIES).get(wanted, "All")
+
+    def set_category(self, key: str) -> None:
+        """Show one group, or all of them.  The cursor moves to a shown row."""
+        chosen = key if key in dict(CATEGORIES) else "all"
+        self.category = chosen
+        if self.strip is not None:
+            self.strip.set_current(chosen)
+        self.apply_filter()
+        if not self.selected_row or not self.row_visible(self.selected_row):
+            visible = self.rows()
+            if visible:
+                self.select_row(visible[0])
+            else:
+                self.selected_row = ""
+        self._scroll_to_top()
+        self._sync_filter_line()
+        self.call_after_refresh(self._sync_shell_hint)
+
+    def _sync_shell_hint(self) -> None:
+        """Ask the shell to repaint its one status row after a filter change."""
+        sync = getattr(self.app, "_sync_selection_hint", None)
+        if callable(sync):
+            try:
+                sync()
+            except Exception:  # noqa: BLE001 - a hint never stops a filter
+                pass
+
+    def cycle_category(self, delta: int) -> None:
+        keys = [key for key, _label in CATEGORIES]
+        try:
+            index = keys.index(self.category)
+        except ValueError:
+            index = 0
+        self.set_category(keys[(index + int(delta)) % len(keys)])
+
+    def action_next_category(self) -> None:
+        self.cycle_category(1)
+
+    def action_previous_category(self) -> None:
+        self.cycle_category(-1)
+
+    def action_search(self) -> None:
+        self._push_later(SearchPrompt(self.query_text), self._search_answer)
+
+    def _search_answer(self, value: str | None) -> None:
+        if value is None:
+            return
+        self.set_query(value)
+
+    def set_query(self, value: str) -> None:
+        self.query_text = str(value or "").strip()
+        if self.query_text:
+            self.category = "all"
+            if self.strip is not None:
+                self.strip.set_current("all")
+        self.apply_filter()
+        visible = self.rows()
+        if visible:
+            self.select_row(visible[0])
+        else:
+            self.selected_row = ""
+        self._announce(
+            ActionResult(
+                True,
+                (
+                    f"{len(visible)} settings match"
+                    if self.query_text
+                    else "find cleared"
+                ),
+            )
+        )
+        self._sync_filter_line()
+        self.call_after_refresh(self._sync_shell_hint)
+
+    def row_visible(self, row_id: str) -> bool:
+        return any(self.row_id(row) == row_id for row in self.rows())
+
+    def apply_filter(self) -> None:
+        """Hide the groups and rows that this category or find text excludes."""
+        query = self.query_text.strip().lower()
+        for panel in self.panels:
+            in_category = self.category == "all" or panel.category == self.category
+            shown = 0
+            try:
+                rows = list(panel.query(KvRow))
+            except Exception:  # noqa: BLE001 - not mounted yet
+                rows = []
+            for row in rows:
+                match = in_category and (not query or query in row.search_text())
+                row.display = match
+                if match:
+                    shown += 1
+            panel.display = in_category and (shown > 0 if query else True)
+        if self.selected_row and not self.row_visible(self.selected_row):
+            self.selected_row = ""
+
+    def filter_line_text(self) -> str:
+        query = self.query_text.strip()
+        shown = len(self.rows())
+        total = self._row_total()
+        if query:
+            if shown == 0:
+                return f'no setting matches "{query}" - esc clears the find'
+            return (
+                f'find "{query}" - {shown} of {total} settings - '
+                "esc clears the find"
+            )
+        if self.category == "all":
+            return (
+                f"all settings - {total} rows in {len(CATEGORIES) - 1} groups - "
+                "j/k changes group, / finds"
+            )
+        return (
+            f"{self.category_label()}: {shown} settings - "
+            "j/k changes group, / finds"
+        )
+
+    def _row_total(self) -> int:
+        total = 0
+        for panel in self.panels:
+            try:
+                total += len(list(panel.query(KvRow)))
+            except Exception:  # noqa: BLE001 - not mounted yet
+                continue
+        return total
+
+    def _sync_filter_line(self) -> None:
+        try:
+            line = self.query_one("#settings-filter", Static)
+        except Exception:  # noqa: BLE001 - not mounted yet
+            return
+        text = self.filter_line_text()
+        line.update(text)
+        line.display = bool(text)
+
+    def _scroll_to_top(self) -> None:
+        body = self.body_scroller()
+        try:
+            if body is not None:
+                body.scroll_home(animate=False)
+            else:
+                self.scroll_home(animate=False)
+        except Exception:  # noqa: BLE001 - before the first layout
             pass
 
     # --- scroll ---------------------------------------------------------
@@ -180,10 +378,15 @@ class SettingsPage(LabPage):
 
     # --- rows -----------------------------------------------------------
     def rows(self) -> list[KvRow]:
-        try:
-            return list(self.query(KvRow))
-        except Exception:  # noqa: BLE001 - before the first mount
-            return []
+        out: list[KvRow] = []
+        for panel in self.panels:
+            try:
+                if not panel.display:
+                    continue
+                out.extend(row for row in panel.query(KvRow) if row.display)
+            except Exception:  # noqa: BLE001 - before the first mount
+                continue
+        return out
 
     @staticmethod
     def row_id(row: KvRow) -> str:
@@ -208,26 +411,44 @@ class SettingsPage(LabPage):
         return True
 
     def activate_row(self, row_id: str) -> ActionResult | None:
-        """Do what one row promises: its editor, picker or toggle."""
+        """Do what one row promises: its editor, picker, toggle or action."""
         if row_id.startswith("settings-cpu"):
+            if row_id == "settings-cpu-mode":
+                return self.cpu_mode()
             self.action_cpu_picker()
             return None
-        if row_id.startswith("settings-engine-path") or row_id in (
+        if row_id.startswith("settings-path-"):
+            self.action_edit_paths(row_id[len("settings-path-") :])
+            return None
+        if row_id == "settings-lab-paths":
+            self.action_edit_paths("lab_home")
+            return None
+        if row_id in (
+            "settings-engine-path",
             "settings-engine-built",
             "settings-engine-size",
         ):
-            self.action_edit_paths()
+            self.action_edit_paths("engine_file")
             return None
-        if row_id == "settings-engine-kept":
+        if row_id in ("settings-engine-kept", "settings-engine-versions"):
             self.action_versions()
+            return None
+        if row_id in ("settings-engine-version", "settings-engine-probe"):
+            self.action_probe_engine()
+            return None
+        if row_id == "settings-engine-update":
+            self.action_update_engine()
+            return None
+        if row_id == "settings-engine-build":
+            self.action_source_build()
+            return None
+        if row_id == "settings-engine-restore":
+            self.action_restore_engine()
             return None
         if row_id == "settings-lab-tick":
             return self.action_tick()
         if row_id == "settings-lab-theme":
             self.action_theme_picker()
-            return None
-        if row_id == "settings-lab-paths":
-            self.action_edit_paths()
             return None
         if row_id == "settings-lab-command":
             self.action_hyperlab()
@@ -241,11 +462,27 @@ class SettingsPage(LabPage):
         if row_id == "settings-lab-defaults":
             self.action_restore_defaults()
             return None
+        if row_id == "settings-reset-data":
+            self.action_reset_lab()
+            return None
+        if row_id == "settings-models-open":
+            self.open_models()
+            return None
         if row_id.startswith("settings-models"):
             self._announce(ActionResult(True, "model folders are edited on the Models tab"))
             return None
-        self.action_cpu_picker()
         return None
+
+    def open_models(self) -> None:
+        """Show the Models tab, where the folder list really lives."""
+        opener = getattr(self.app, "action_show_page", None)
+        if callable(opener):
+            try:
+                opener("models")
+                return
+            except Exception:  # noqa: BLE001 - a page without a shell
+                pass
+        self._announce(ActionResult(False, "the Models tab is not available"))
 
     def _announce(self, result: ActionResult) -> ActionResult:
         self.last_message = result.message
@@ -277,6 +514,9 @@ class SettingsPage(LabPage):
         except Exception:  # noqa: BLE001 - an unmounted page has no frame
             self.activate_row(row_id)
 
+    def on_category_chip_chosen(self, message) -> None:  # noqa: ANN001 - strip message
+        self.set_category(message.key)
+
     # --- cursor hooks (K03) ---------------------------------------------
     def move_cursor(self, delta: int) -> bool:
         rows = self.rows()
@@ -303,29 +543,13 @@ class SettingsPage(LabPage):
         rows = self.rows()
         if rows:
             return self.select_row(rows[0])
-        body = self.body_scroller()
-        try:
-            if body is not None:
-                body.scroll_home(animate=False)
-            else:
-                self.scroll_home(animate=False)
-            return True
-        except Exception:  # noqa: BLE001 - a page without scroll accepts the key
-            return False
+        return self._scroll_home()
 
     def cursor_end(self) -> bool:
         rows = self.rows()
         if rows:
             return self.select_row(rows[-1])
-        body = self.body_scroller()
-        try:
-            if body is not None:
-                body.scroll_end(animate=False)
-            else:
-                self.scroll_end(animate=False)
-            return True
-        except Exception:  # noqa: BLE001
-            return False
+        return self._scroll_end()
 
     def selection_hint(self) -> str:
         """Every setting row already shows its value and its note.
@@ -350,6 +574,42 @@ class SettingsPage(LabPage):
             return False
         return True
 
+    def _scroll_home(self) -> bool:
+        body = self.body_scroller()
+        try:
+            if body is not None:
+                body.scroll_home(animate=False)
+            else:
+                self.scroll_home(animate=False)
+            return True
+        except Exception:  # noqa: BLE001 - a page without scroll accepts the key
+            return False
+
+    def _scroll_end(self) -> bool:
+        body = self.body_scroller()
+        try:
+            if body is not None:
+                body.scroll_end(animate=False)
+            else:
+                self.scroll_end(animate=False)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def back(self) -> bool:
+        """Esc first clears a find; the next Esc leaves the page."""
+        if self.query_text:
+            self.query_text = ""
+            self.apply_filter()
+            visible = self.rows()
+            if visible:
+                self.select_row(visible[0])
+            self._announce(ActionResult(True, "find cleared"))
+            self._sync_filter_line()
+            self.call_after_refresh(self._sync_shell_hint)
+            return True
+        return False
+
     # --- paths ---------------------------------------------------------
     def _push_later(self, screen, callback) -> None:  # noqa: ANN001 - Textual screen
         """Open a screen one frame later, never inside a key or row handler."""
@@ -358,9 +618,15 @@ class SettingsPage(LabPage):
         except Exception:  # noqa: BLE001 - an unmounted page has no frame
             self.app.push_screen(screen, callback)
 
-    def action_edit_paths(self) -> None:
-        self._push_later(PathsEditor(self.store.values), self._paths_answer)
-
+    def action_edit_paths(self, key: str = "lab_home") -> None:
+        self._push_later(
+            PathsEditor(
+                self.store.values,
+                validate=self._path_problem_key,
+                focus_key=key,
+            ),
+            self._paths_answer,
+        )
 
     def _paths_answer(self, values: dict[str, str] | None) -> None:
         if values is None:
@@ -371,7 +637,7 @@ class SettingsPage(LabPage):
         """Ctrl+S: always says whether the file was written, in one sentence."""
         self._record(self.save())
 
-    def _path_problem(self, values: dict[str, str]) -> str:
+    def _path_problem_key(self, values: dict[str, str]) -> tuple[str, str]:
         """Refuse a path that cannot be a folder or a file before anything moves."""
         folders = ("lab_home", "logs_dir", "run_dir", "backup_dir")
         files = ("models_file", "build_file", "engine_file")
@@ -380,15 +646,18 @@ class SettingsPage(LabPage):
                 continue
             raw = str(values.get(key, "") or "").strip().strip('"').strip()
             if not raw:
-                return f"{key} cannot be empty"
+                return key, f"{key} cannot be empty"
             path = Path(raw).expanduser()
             if not path.is_absolute():
-                return f"{key} must be a full path, not {raw}"
+                return key, f"{key} must be a full path, not {raw}"
             if key in folders and path.exists() and not path.is_dir():
-                return f"{key} is a file, not a folder: {raw}"
+                return key, f"{key} is a file, not a folder: {raw}"
             if key in files and path.exists() and path.is_dir():
-                return f"{key} is a folder, not a file: {raw}"
-        return ""
+                return key, f"{key} is a folder, not a file: {raw}"
+        return "", ""
+
+    def _path_problem(self, values: dict[str, str]) -> str:
+        return self._path_problem_key(values)[1]
 
     def edit_paths(self, values: dict[str, str]) -> ActionResult:
         problem = self._path_problem(values)
@@ -545,7 +814,26 @@ class SettingsPage(LabPage):
         self._announce(ActionResult(False, "the build question is not available"))
 
     def action_restore_engine(self) -> None:
-        self.restore(1)
+        """Ask before the newest backup replaces the engine."""
+        entries = self.backups()
+        if not entries:
+            self._announce(ActionResult(False, "there is no engine backup to restore"))
+            return
+        newest = entries[0]
+        self._push_later(
+            Dialog(
+                f"Restore {newest.name}?",
+                "It replaces the engine file with this backup. The present engine is not "
+                "saved again, so choose a backup you trust. A model must be stopped first.",
+                confirm="Restore",
+                cancel="Keep",
+            ),
+            self._restore_answer,
+        )
+
+    def _restore_answer(self, answer: bool | None) -> None:
+        if answer:
+            self.restore(1)
 
     def action_restore_index(self, index: int) -> None:
         self.restore(index)
@@ -564,7 +852,7 @@ class SettingsPage(LabPage):
     def backups(self):
         return self.updater.backups()
 
-    # --- lab keys ------------------------------------------------------
+    # --- behaviour keys --------------------------------------------------
     def action_tick(self) -> ActionResult:
         return self.cycle_tick()
 
@@ -604,6 +892,23 @@ class SettingsPage(LabPage):
     def action_toggle_run_logs(self) -> ActionResult:
         """Space and L share one toggle, so the row and the key agree."""
         return self.toggle_run_logs()
+
+    def action_toggle_selected(self) -> ActionResult | None:
+        """Space ticks the selected toggle row; never a different setting."""
+        row_id = self.selected_row
+        if row_id == "settings-lab-logs":
+            return self.toggle_run_logs()
+        if row_id == "settings-lab-boot":
+            return self.toggle_boot_animation()
+        if row_id == "settings-lab-keep":
+            return self.toggle_keep_running()
+        row = next((item for item in self.rows() if self.row_id(item) == row_id), None)
+        if row is not None and row.kind in ("action", "choice", "danger"):
+            return self.activate_row(row_id)
+        self._announce(
+            ActionResult(True, "space changes a toggle row; enter changes this one")
+        )
+        return None
 
     def toggle_run_logs(self) -> ActionResult:
         on = not self.store.values.run_logs
@@ -696,6 +1001,10 @@ class SettingsPage(LabPage):
         if not self.selected_row:
             self.action_cpu_picker()
             return
+        if not self.row_visible(self.selected_row):
+            visible = self.rows()
+            if visible:
+                self.selected_row = self.row_id(visible[0])
         self.activate_row(self.selected_row)
 
     def open_page(self) -> ActionResult:
@@ -703,7 +1012,8 @@ class SettingsPage(LabPage):
         self._announce(
             ActionResult(
                 True,
-                "settings open; w/s moves rows, enter changes the selected one",
+                "settings open; w/s moves rows, enter changes the selected one, "
+                "j/k changes group, / finds",
             )
         )
         setter = getattr(self.app, "set_level", None)

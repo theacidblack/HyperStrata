@@ -807,10 +807,10 @@ def test_traceback_rows_stay_error_until_the_blank_line(tmp_path: Path) -> None:
             await pilot.pause(0.2)
             body = page.query_one("#logs-view")
             shown = "\n".join(strip.text for strip in body.lines)
-            assert "error File" in shown, shown
-            assert "error raise" in shown, shown
-            assert "error RuntimeError" in shown, shown
-            assert "info  ordinary line after it" in shown, shown
+            assert "ERROR File" in shown, shown
+            assert "ERROR raise" in shown, shown
+            assert "ERROR RuntimeError" in shown, shown
+            assert "INFO  ordinary line after it" in shown, shown
 
     run(check())
 

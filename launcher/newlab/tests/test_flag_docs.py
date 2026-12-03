@@ -31,6 +31,9 @@ def test_every_visible_flag_has_a_specific_short_sentence() -> None:
             parts = sentences(text)
             assert len(parts) == 1, f"{flag.name} is more than one sentence: {text}"
             assert len(text.split()) <= 20, f"{flag.name} is too long: {text}"
+            assert len(text) <= flag_docs.MAX_DOC_CHARS, (
+                f"{flag.name} runs past the WHAT IT DOES cell: {text}"
+            )
             lowered = text.lower()
             for word in BANNED:
                 assert word not in lowered, f"{flag.name} uses {word}: {text}"
@@ -44,6 +47,7 @@ def test_every_documented_field_key_has_a_sentence() -> None:
         assert text == flag_docs.FIELD_DOCS[key]
         assert len(sentences(text)) == 1
         assert len(text.split()) <= 20
+        assert len(text) <= flag_docs.MAX_DOC_CHARS, f"{key} is too wide: {text}"
 
 
 def test_a_missing_entry_gets_the_one_safe_fallback() -> None:

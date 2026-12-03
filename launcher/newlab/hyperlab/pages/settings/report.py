@@ -1,8 +1,15 @@
-"""Report grammar: CAPS section header, blank line, then aligned key/value rows.
+"""Report grammar: CAPS section header, then aligned key/value rows.
 
-This is the legacy lab look: two cells of gutter, a 12-cell label column and a
-value at cell 16.  No borders, no backgrounds.  A value takes the rest of the
-line and wraps under its own column.
+This is the legacy lab look: two cells of gutter, a 12-cell label column, a
+two-cell marker and a value at cell 19.  No borders, no backgrounds.  A value
+takes the rest of the line and wraps under its own column.
+
+The marker tells the owner what the row does before Enter is pressed:
+
+* blank for a fact (a path, a size, a timestamp);
+* ``[x]`` / ``[ ]`` for a toggle;
+* ``>`` for a row that opens something;
+* ``!`` for a row that changes or deletes data and asks first.
 """
 
 from __future__ import annotations
@@ -13,6 +20,19 @@ from textual.message import Message
 from textual.widgets import Static
 
 LABEL_WIDTH = 12
+KINDS = ("info", "toggle", "action", "choice", "danger")
+
+
+def marker_text(kind: str, on: bool | None = None) -> str:
+    if kind == "toggle":
+        return "[x]" if on else "[ ]"
+    if kind == "action":
+        return ">"
+    if kind == "choice":
+        return "~"
+    if kind == "danger":
+        return "!"
+    return ""
 
 
 class KvRow(Horizontal):
@@ -47,6 +67,12 @@ class KvRow(Horizontal):
         width: 1fr;
         padding-left: $space-2;
     }
+    KvRow .marker {
+        width: 3;
+        height: auto;
+        margin-right: $space-1;
+        color: $dim;
+    }
     KvRow .label {
         width: 12;
         margin-right: $space-2;
@@ -61,15 +87,26 @@ class KvRow(Horizontal):
     KvRow .hint {
         width: 1fr;
         height: auto;
+        margin-left: $space-2;
         color: $on-surface-variant;
         text-wrap: wrap;
+    }
+    KvRow.-kind-action .marker,
+    KvRow.-kind-choice .marker {
+        color: $primary;
+        text-style: bold;
+    }
+    KvRow.-kind-danger .marker {
+        color: $error;
+        text-style: bold;
     }
     KvRow.-selected {
         background: $primary-container;
     }
     KvRow.-selected .label,
     KvRow.-selected .value,
-    KvRow.-selected .hint {
+    KvRow.-selected .hint,
+    KvRow.-selected .marker {
         color: $on-primary-container;
     }
     """
@@ -82,9 +119,14 @@ class KvRow(Horizontal):
         classes: str = "",
         action: str = "",
         note: object = "",
+        kind: str = "info",
+        on: bool | None = None,
         **kwargs,
     ) -> None:
+        self._kind = kind if kind in KINDS else "info"
+        self._on = on
         super().__init__(classes=("kv " + classes).strip(), **kwargs)
+        self.add_class(f"-kind-{self._kind}")
         self.label = label
         self._value = value
         self._value_id = value_id
@@ -119,12 +161,38 @@ class KvRow(Horizontal):
         self.post_message(self.Activated(self))
 
     def compose(self) -> ComposeResult:
+        yield Static(
+            marker_text(self._kind, self._on), classes="marker", markup=False
+        )
         yield Static(self.label, classes="label", markup=False)
         # A value is literal text: a path with square brackets is not markup.
         yield Static(self._value, classes="value", id=self._value_id, markup=False)
         hint = Static(self._note, classes="hint", markup=False)
         hint.display = bool(str(self._note or "").strip())
         yield hint
+
+    # --- state ----------------------------------------------------------
+    def _paint_marker(self) -> None:
+        try:
+            widget = self.query_one(".marker", Static)
+        except Exception:  # noqa: BLE001 - not mounted yet
+            return
+        widget.update(marker_text(self._kind, self._on))
+
+    def set_kind(self, kind: str, on: bool | None = None) -> None:
+        """Set the row's affordance and repaint its marker."""
+        chosen = kind if kind in KINDS else "info"
+        try:
+            self.remove_class(f"-kind-{self._kind}")
+        except Exception:  # noqa: BLE001 - a row may not be mounted
+            pass
+        self._kind = chosen
+        self._on = on
+        try:
+            self.add_class(f"-kind-{chosen}")
+        except Exception:  # noqa: BLE001 - a row may not be mounted
+            pass
+        self._paint_marker()
 
     def set_value(self, value: object, note: object | None = None) -> None:
         self._value = value
@@ -163,24 +231,49 @@ class KvRow(Horizontal):
     def note(self) -> object:
         return self._note
 
+    @property
+    def kind(self) -> str:
+        return self._kind
+
+    @property
+    def is_on(self) -> bool | None:
+        return self._on
+
+    def search_text(self) -> str:
+        """Every word this row shows, lowercased, for the Settings find box."""
+        return " ".join(
+            part
+            for part in (
+                str(self.label),
+                str(self._value),
+                str(self._note),
+                self._kind,
+                str(self._value_id or ""),
+            )
+            if part
+        ).lower()
+
 
 class Section(Vertical):
-    """A CAPS header, one blank line, then the rows the page gives it."""
+    """A CAPS header followed directly by the rows the page gives it.
+
+    ``category`` lets the Settings workspace show one group at a time.  A
+    section with no category is always shown.
+    """
 
     DEFAULT_CSS = """
     Section {
         height: auto;
         width: 1fr;
-        margin-bottom: $space-1;
+        margin-top: $space-1;
     }
     Section .section {
         height: 1;
         padding-left: $space-2;
+        margin-top: 0;
+        margin-bottom: 0;
         color: $on-surface;
         text-style: bold;
-    }
-    Section .section-gap {
-        height: 1;
     }
     Section .section-body {
         height: auto;
@@ -188,20 +281,26 @@ class Section(Vertical):
     }
     """
 
-    def __init__(self, title: str, classes: str = "", **kwargs) -> None:
+    def __init__(
+        self, title: str, category: str = "", classes: str = "", **kwargs
+    ) -> None:
         super().__init__(classes=("section-block " + classes).strip(), **kwargs)
         self.title = title
+        self.category = category
 
     def header(self):
-        yield Static(self.title.upper(), classes="section")
-        yield Static("", classes="section-gap")
+        head = Static(self.title.upper(), classes="section")
+        # base.tcss gives the shared ``.section`` class a top margin; within a
+        # Settings group the section widget already owns that gap, so the head
+        # itself must not add a second blank line.
+        head.styles.margin = 0
+        yield head
 
     def compose(self) -> ComposeResult:
         yield from self.header()
-        yield Vertical(classes="section-body")
 
-    def body(self) -> Vertical:
-        return self.query_one(".section-body", Vertical)
+    def body(self) -> "Section":
+        return self
 
 
 def hint_line(key: str, text: str, tail: str = ""):
@@ -216,4 +315,4 @@ def hint_line(key: str, text: str, tail: str = ""):
     return line
 
 
-__all__ = ["KvRow", "LABEL_WIDTH", "Section", "hint_line"]
+__all__ = ["KINDS", "KvRow", "LABEL_WIDTH", "Section", "hint_line", "marker_text"]

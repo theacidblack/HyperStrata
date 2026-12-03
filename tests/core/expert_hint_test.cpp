@@ -48,7 +48,7 @@ void test_self_test() {
     check(ok, "ExpertHint::self_test() returns true");
 }
 
-// 47 layers of 256 experts = 12,032 rows, exactly kMaxExpertsTotal.  2,000 tokens per layer, each token
+// 47 layers of 256 experts = 12,032 rows, inside kMaxExpertsTotal.  2,000 tokens per layer, each token
 // eight ids from one of two clusters in 50-token blocks, starting on cluster 1 so the last block is
 // cluster 0 and expert 0 is still inside next()'s 32-entry ring at the end.
 void test_realistic() {
@@ -165,7 +165,27 @@ void test_size() {
     std::snprintf(line, sizeof line, "size: sizeof(ExpertHint) == size_bytes() == %zu bytes",
                   ExpertHint::size_bytes());
     check(n == ExpertHint::size_bytes(), line);
-    check(n == 233736u, "size: 233,736 bytes as the header's static_assert states");
+    check(n == 303368u, "size: 303,368 bytes as the header's static_assert states");
+}
+
+// A model above the cap the table shipped with (12,032 = 47 x 256) must still get co-activation.  48 slots
+// of 256 experts is 12,288, the shape a 48-block file presents.  Reverting kMaxExpertsTotal to 12,032 leaves
+// the table empty and fails this check.
+void test_above_the_old_cap() {
+    static ExpertHint h;
+    uint16_t counts[48];
+    for (int l = 0; l < 48; ++l) counts[l] = 256;
+    h.init(48, counts);
+    check(h.layers() == 48 && h.experts(47) == 256,
+          "cap: 48 layers x 256 experts is inside the table");
+    const uint16_t ids[2] = {3, 7};
+    for (int i = 0; i < 5; ++i) h.observe(47, ids, 2);
+    uint16_t out[4];
+    const int np = h.partners(47, 3, out, 4);
+    check(np == 1 && out[0] == 7, "cap: the last layer still records and returns partners");
+    for (int i = 0; i < 4; ++i) out[i] = 0xABCD;
+    const int nn = h.next(47, 3, out, 4);
+    check(nn > 0 && out[0] == 7, "cap: the last layer still remembers a follower");
 }
 
 }  // namespace
@@ -176,6 +196,7 @@ int main() {
     test_bounds();
     test_decay();
     test_size();
+    test_above_the_old_cap();
 
     if (failures != 0) {
         std::printf("expert_hint_test: FAIL (%d checks)\n", failures);

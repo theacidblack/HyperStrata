@@ -55,8 +55,9 @@ A mixture-of-experts model is larger than an 8 GB card. The engine splits it.
   answer.
 - `--no-gpu-experts` keeps every routed expert on the CPU.
 
-The Qwen Q4 preset uses `--ram-experts-mib -1`. The Flint preset leaves the budget to the
-engine. Q5 and Q6 files keep the budget path because their expert set does not fit in 32 GB.
+The Qwen Q4 preset uses `--ram-experts-mib -1`, and so does Flint: holding the experts in RAM is
+the shipped setting that took Flint from 16.3 to about 50-56 t/s. Inkling leaves the budget to the
+engine (all of them when they fit). Q5 and Q6 files keep the budget path because their expert set does not fit in 32 GB.
 
 `--vram-reserve-mib N` keeps VRAM free beside the expert cache. The shipped value is `auto`: the
 engine takes a sixty-fourth of the card, 128 to 768 MiB, or a thirty-second when the model is close
@@ -70,6 +71,48 @@ grows the cache into everything that came free. Nothing is pinned to a card size
 
 `--vram-pool` claims the card's VRAM once at load and moves it between the expert cache and the
 attention caches as the context grows.
+
+## Expert cache policy
+
+The engine keeps the experts it expects to need in VRAM. The rest of the experts stay in RAM.
+
+This is placement only. An expert that is not in VRAM is computed on the CPU, exactly as before.
+The cache never drops an expert. It does not change routing or sampling. It can change which experts
+the CPU serves, and the CPU and the card add a layer's sums in a different order. Output is therefore
+not guaranteed bit-identical. Quality is PENDING; no run was made.
+
+`--expert-policy adaptive` is the self-tuning cache. It is the default. The lab writes it into a
+new run config. `classic` keeps the older fixed rule and is still selectable per model.
+
+`--expert-stage-mib N` lets the cache hold up to N MiB of predicted experts on probation.
+`0` turns this off. The default is `0`. It needs `adaptive`; with `classic` the engine ignores it
+and says so at start. The prediction table holds at most 16384 (layer, expert) slots, 64 layers of 256. A
+model with more experts than that across its MoE layers gets a line at start and no prediction term, so
+`--expert-stage-mib` has no candidate on that model.
+
+The cache scores an expert by value per byte of VRAM. It follows three time scales: the current
+tokens, the current conversation and the model's habit. It also reads the saved profile. A measured
+miss cost can veto a move: when the CPU serves an expert more cheaply than a copy, it stays.
+
+An expert that the current token uses is never moved out of VRAM. A resident whose own measured
+reuse rhythm says it is due again now is not moved out either: evicting it would turn a hit into a
+miss.
+
+The policy learns from written tokens only. A speculative window's rejected guesses are not
+counted, an accepted token is counted once, and the policy's token clock moves by the accepted
+count. A prompt read feeds it once, at the end of the read. Card-routed work can be reported too,
+but only when the whole model is in VRAM, so it is off by default: `STRATA_CARD_ROUTING=1` turns
+it on for a measurement.
+
+`STRATA_POLICY_STATS=1` prints one line after each request with the residency hit rate, the
+staging precision and confidence, the measured CPU and copy cost, the half-life, the damper and
+the cumulative swap count. It is off by default and adds nothing to the decode path.
+
+The self-tuning half-life stays between 128 and 4096 tokens.
+
+Speed on this build is PENDING. Expert dropping is a separate setting, `--tail-skip`, and it does
+change results. The lab ships `2` for all three families; it is the one measured decode lever
+(Qwen 46 to 62-65 t/s, Flint 41 to 65-68, Inkling 39.5 to 44.8, prefill unchanged).
 
 ## KV cache
 
@@ -130,10 +173,19 @@ the next tokens and checks the guesses in the same pass.
 
 | flag | default | effect |
 | --- | ---: | --- |
-| `--window N` | 8 | tokens that go through the model at once while an answer is written |
-| `--lookup N` | 3 | guess from an earlier repeat of the last N tokens |
-| `--no-draft` | off | do not run the block that guesses ahead |
-| `--draft-model FILE` | none | take the nextn block from another file of the same model, when `--model` has none |
+| `--window N` | 8 | the pass ceiling: the token and up to N-1 guesses |
+| `--draft on\|off` | off | a separate draft head from `--draft-model`; never with `--mtp` |
+| `--mtp on\|off` | on where the file has one | the model's own block |
+| `--mtp-guesses N` | 3 | most tokens the block may guess in a round |
+| `--ngram on\|off` | on | the suffix lookup; independent of the block |
+| `--ngram-guesses N` | 7 | most tokens the lookup may fill |
+| `--ngram-match N` | 3 | the shortest repeat worth proposing from; 0 = never |
+| `--draft-model FILE` | none | the draft head's file, when the model has no block of its own |
+
+These are three separate systems. `DRAFT` and `MTP` are two sources for the one block that guesses
+ahead, so they are mutually exclusive: the engine refuses both on. `NGRAM` is independent and runs
+with either, or with neither. `--lookup` and `--no-draft` are older names. `--window` is only the
+ceiling; the depth flags decide how much of it each source may use.
 
 MTP and a draft head are two different things. MTP is a block inside the model file: Qwen3.6 and
 Cyber-Tiel carry it, and it predicts the next tokens from the same weights. A draft head is a
@@ -269,5 +321,4 @@ one sentence, printed before the model is touched:
   stops.
 - The card's compute capability is not one of the twelve lanes the engine builds for. The engine
   lists the lanes and stops; rebuild for the card's own lane.
-- The start needs more memory than the card has free. On GB10 it needs more than 85 percent of the
-  shared pool, because that pool is shared with the CPU. The engine prints both figures and stops.
+- The start needs more memory than the card has free. The engine prints both figures and stops.

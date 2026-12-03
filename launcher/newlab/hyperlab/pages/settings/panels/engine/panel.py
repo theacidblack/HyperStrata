@@ -1,4 +1,10 @@
-"""ENGINE section, as the old Settings page prints it."""
+"""ENGINE section: the installed binary, its copies and every engine action.
+
+The facts come first (path, date, size, version, kept copies).  The rows under
+them are the actions the hidden keys used to hold: check, update, build,
+versions and restore.  Each one names where it goes and what it saves before
+it touches the file.
+"""
 
 from __future__ import annotations
 
@@ -7,16 +13,18 @@ from datetime import datetime
 from textual.app import ComposeResult
 from textual.widgets import Static
 
-from ...report import KvRow, Section, hint_line
+from ...report import KvRow, Section
 from hyperlab.services import engines
 from ...install import EngineUpdater, Probe
+
+CATEGORY = "engine"
 
 
 class EnginePanel(Section):
     def __init__(
         self, updater: EngineUpdater, default_engine: str = ""
     ) -> None:
-        super().__init__("Engine")
+        super().__init__("Engine", category=CATEGORY)
         self.updater = updater
         self.default_engine = str(default_engine or "")
         self.probe: Probe | None = None
@@ -27,18 +35,38 @@ class EnginePanel(Section):
         yield KvRow("path", "-", value_id="settings-engine-path")
         yield KvRow("built", "-", value_id="settings-engine-built")
         yield KvRow("size", "-", value_id="settings-engine-size")
-        yield Static(
-            hint_line("U", "install an engine file you built or trust", "Build is the normal path"),
-            classes="hint-row",
-        )
-        yield Static(
-            hint_line("F", "build from a source folder", "the current engine is saved first"),
-            classes="hint-row",
-        )
+        yield KvRow("version", "-", value_id="settings-engine-version")
         yield KvRow("kept", "-", value_id="settings-engine-kept")
-        yield Static("", id="settings-engine-note", classes="note")
+        yield KvRow("check", "-", value_id="settings-engine-probe", kind="action")
+        yield KvRow("update", "-", value_id="settings-engine-update", kind="action")
+        yield KvRow("build", "-", value_id="settings-engine-build", kind="action")
+        yield KvRow("versions", "-", value_id="settings-engine-versions", kind="action")
+        yield KvRow("restore", "-", value_id="settings-engine-restore", kind="danger")
+        yield Static("", id="settings-engine-note", classes="note", markup=False)
 
-    def reload(self) -> None:
+    def keep_count(self) -> int:
+        try:
+            return int(engines.get_keep(self.updater.lab))
+        except Exception:  # noqa: BLE001 - a damaged registry is not a page error
+            return int(engines.DEFAULT_KEEP)
+
+    def path_note(self) -> str:
+        if not self.default_engine:
+            return f"saved in {self.updater.lab.settings_file.name}"
+        if str(self.updater.lab.engine_file) == self.default_engine:
+            return f"default - saved in {self.updater.lab.settings_file.name}"
+        return (
+            f"changed from default - saved in {self.updater.lab.settings_file.name}"
+        )
+
+    def version_text(self) -> str:
+        if self.probe is None:
+            return "not checked"
+        if not self.probe.ok:
+            return "check failed"
+        return self.probe.version or "no version line"
+
+    def row_texts(self) -> dict[str, tuple[str, str]]:
         engine = self.updater.lab.engine_file
         built = "-"
         size = "-"
@@ -46,40 +74,39 @@ class EnginePanel(Section):
             stat = engine.stat()
             built = datetime.fromtimestamp(stat.st_mtime).strftime("%d %b %Y %H:%M")
             size = f"{stat.st_size / (1024 * 1024):.1f} MB"
-        keep = engines.DEFAULT_KEEP
-        try:
-            keep = engines.get_keep(self.updater.lab)
-        except Exception:  # noqa: BLE001 - a damaged registry is not a page error
-            keep = engines.DEFAULT_KEEP
-        path_text = str(engine)
-        if self.default_engine:
-            if path_text == self.default_engine:
-                path_text += "   default"
-            else:
-                path_text += f"   changed; default {self.default_engine}"
-        path_text += f"   saved in {self.updater.lab.settings_file.name}"
-        values = {
-            "settings-engine-path": path_text,
-            "settings-engine-built": built,
-            "settings-engine-size": size,
+        version_note = "enter runs --version on the installed file"
+        if self.probe is not None:
+            version_note = self._probe_note() or version_note
+        return {
+            "settings-engine-path": (str(engine), self.path_note()),
+            "settings-engine-built": (built, "from the file's timestamp"),
+            "settings-engine-size": (size, ""),
+            "settings-engine-version": (self.version_text(), version_note),
+            "settings-engine-kept": (
+                str(self.keep_count()),
+                "older copies in backup - enter opens the list",
+            ),
+            "settings-engine-probe": (
+                "run --version",
+                "reads the installed file; the keys never wait on it",
+            ),
+            "settings-engine-update": (
+                "install a built engine",
+                "asks for a file or folder; the present engine is backed up first",
+            ),
+            "settings-engine-build": (
+                "from a source folder",
+                "opens Build; the current engine is saved first",
+            ),
+            "settings-engine-versions": (
+                "open the engine list",
+                "restore or remove a saved copy",
+            ),
+            "settings-engine-restore": (
+                "newest backup",
+                "asks first; replaces the present engine",
+            ),
         }
-        for row_id, value in values.items():
-            try:
-                self.query_one(f"#{row_id}", Static).update(value)
-            except Exception:  # noqa: BLE001 - not mounted yet
-                continue
-        try:
-            row = self.query_one("#settings-engine-kept", Static).parent
-        except Exception:  # noqa: BLE001 - not mounted yet
-            row = None
-        if isinstance(row, KvRow):
-            row.set_value(str(keep), "older copies kept in backup")
-        try:
-            self.query_one("#settings-engine-note", Static).update(
-                self.message or self._probe_note()
-            )
-        except Exception:  # noqa: BLE001 - not mounted yet
-            pass
 
     def _probe_note(self) -> str:
         if self.probe is None:
@@ -88,5 +115,21 @@ class EnginePanel(Section):
             return f"probe: {self.probe.reason}"
         return self.probe.label
 
+    def section_note(self) -> str:
+        return self.message or self._probe_note()
 
-__all__ = ["EnginePanel"]
+    def reload(self) -> None:
+        for row_id, (value, note) in self.row_texts().items():
+            try:
+                row = self.query_one(f"#{row_id}", Static).parent
+            except Exception:  # noqa: BLE001 - not mounted yet
+                continue
+            if isinstance(row, KvRow):
+                row.set_value(value, note)
+        try:
+            self.query_one("#settings-engine-note", Static).update(self.section_note())
+        except Exception:  # noqa: BLE001 - not mounted yet
+            pass
+
+
+__all__ = ["CATEGORY", "EnginePanel"]

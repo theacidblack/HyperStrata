@@ -266,7 +266,8 @@ def draft_problem(row: dict[str, Any] | str, draft: str) -> str:
     if family is None or "file" not in family.draft:
         return archs.draft_why(arch) or "this family does not take a separate draft file"
     if "dflash" in head.arch.lower():
-        if model.arch != "inkling2":
+        fam = archs.family_for_arch(model.arch)
+        if fam != "inkling2":
             return "a dflash drafter belongs to Inkling 2, not to this model"
     elif head.arch != model.arch:
         return (
@@ -280,9 +281,9 @@ def draft_problem(row: dict[str, Any] | str, draft: str) -> str:
         )
     if model.nextn > 0:
         return "this model has its own MTP block"
-    if model.arch == "inkling2" and str(_row_field(row, "kv", "q4_0")) != "q4_0":
+    if archs.family_for_arch(model.arch) == "inkling2" and str(_row_field(row, "kv", "q4_0")) != "q4_0":
         return "Inkling 2 drafts only with q4_0; set the KV cache to q4_0 first"
-    if model.arch == "inkling2" and "dflash" not in head.arch.lower():
+    if archs.family_for_arch(model.arch) == "inkling2" and "dflash" not in head.arch.lower():
         return "Inkling 2 drafts only from a dflash file"
     return ""
 

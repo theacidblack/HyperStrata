@@ -75,11 +75,12 @@ def make_lab(tmp: Path) -> catalog.LabPaths:
 
 def seed(lab: catalog.LabPaths, tmp: Path, arch: str = "qwen35moe", name: str = "Qwen3.6") -> Path:
     gguf = write_gguf(tmp / "models" / f"{name}.gguf", arch, name=name, context=131072, vocab=64)
+    family = "inkling2" if arch.startswith("inkling") else "" if arch == "llama" else "qwen36"
     row = {
         "id": "arch-test",
         "name": name,
         "title": name,
-        "family": "qwen36" if arch != "inkling2_loop" else "inkling2",
+        "family": family,
         "arch": arch,
         "gguf": str(gguf),
         "ctx": 131072,
@@ -140,13 +141,24 @@ def test_a_flint_file_has_no_refusal_note(tmp_path: Path) -> None:
 
 def test_a_refused_arch_keeps_its_note(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
-    seed(lab, tmp_path, arch="inkling2_loop", name="Inkling loop")
+    seed(lab, tmp_path, arch="llama", name="Other")
+    page = ArchitecturePage(lab)
+    page.reload()
+    facts = page.facts()
+    assert facts["file arch"] == "llama"
+    assert facts["family"] == "not supported"
+    assert "not one of the supported families" in page.architecture().refused_note
+
+
+def test_the_loop_layout_loads_as_inkling(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path, arch="inkling2_loop", name="Caveling")
     page = ArchitecturePage(lab)
     page.reload()
     facts = page.facts()
     assert facts["file arch"] == "inkling2_loop"
-    assert facts["family"] == "not supported"
-    assert "24-layer" in page.architecture().refused_note
+    assert facts["family"] == "Inkling 2"
+    assert page.architecture().refused_note == ""
 
 
 def test_the_legacy_sections_are_in_order(tmp_path: Path) -> None:
@@ -207,7 +219,7 @@ def test_a_pending_build_lane_is_named_not_hidden(tmp_path: Path) -> None:
 
 def test_a_refused_file_says_why_and_what_to_do(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
-    seed(lab, tmp_path, arch="inkling2_loop", name="Inkling loop")
+    seed(lab, tmp_path, arch="llama", name="Other")
     page = ArchitecturePage(lab)
     page.reload()
     architecture = page.architecture()
@@ -357,15 +369,15 @@ def test_h_l_keeps_the_report_and_the_selected_row_in_view(tmp_path: Path) -> No
             }
         )
     refused = write_gguf(
-        tmp_path / "models" / "Inkling loop.gguf", "inkling2_loop", name="Inkling loop"
+        tmp_path / "models" / "Other.gguf", "llama", name="Other"
     )
     rows.append(
         {
             "id": "refused",
-            "name": "Inkling loop",
-            "title": "Inkling loop",
-            "family": "inkling2",
-            "arch": "inkling2_loop",
+            "name": "Other",
+            "title": "Other",
+            "family": "",
+            "arch": "llama",
             "gguf": str(refused),
         }
     )
@@ -433,7 +445,7 @@ def test_the_keys_it_names_are_the_keys_it_binds(tmp_path: Path) -> None:
     # The page never takes a shell key; the footer's keys stay the shell's.
     assert set(bindings).isdisjoint(keymap.RESERVED_APP_KEYS)
     shell = {str(row.key) for row in HyperLab.BINDINGS}
-    for key in ("w", "s", "a", "d", "enter", "backspace"):
+    for key in ("w", "s", "left", "right", "tab", "enter", "backspace"):
         assert key in shell, key
     assert "question_mark" in shell
     # The selection hint names the keys the page binds.

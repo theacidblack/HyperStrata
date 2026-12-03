@@ -22,7 +22,7 @@ table for the CUDA toolkit; every other page points here.
 | 100 | 10.0 | B100, B200, GB200 | 13.0 or newer |
 | 103 | 10.3 | B300, GB300 | 13.0 or newer |
 | 120 | 12.0 | RTX 50-series, RTX PRO Blackwell | 13.0 or newer; 12.8 crashed on long prompts |
-| 121 | 12.1 | DGX Spark, GB10 | REFUSED: aarch64 needs NEON CPU kernels; none exist |
+| 121 | 12.1 | DGX Spark, GB10 | REFUSED: custom kernels needed; not supported |
 
 The engine's own lane table records the first toolkit that compiles each lane, from CUDA 8.0 for
 `60` and `61` and 11.8 for `89` and `90`. That is the first toolkit that compiles the lane, not
@@ -65,7 +65,7 @@ unproven elsewhere. The speed and the fast path differ.
   prompt is slower here than the card can be. The answer is expected to be the same; no run on this
   lane records it.
 - **10.0 (B200).** `mma.sync` is native, so nothing is emulated. FP4 weights need a build with the
-  `a` target suffix. The build writes that target for `12.0` and `12.1`; `121` is REFUSED, so only
+  `a` target suffix. The build writes that target for `12.0`; `121` is REFUSED, so only
   `120` gets an image. An MXFP4 file on 10.0 takes the int8 tiles instead.
 - **10.3 (B300).** The int8 tensor path runs at a fraction of 10.0's rate. q8_0 and the quantized
   matmul are correct here but not the fast arm. With no FP4 image for this lane, an MXFP4 file on
@@ -73,17 +73,13 @@ unproven elsewhere. The speed and the fast path differ.
 - **12.0 (RTX 50).** 1536 threads and 99 KiB. The 227 KiB figure in some older documents is a
   copy of Hopper's and does not apply. This lane is built with the FP4 `a` target, so an MXFP4
   prompt can use the FP4 tensor cores there.
-- **12.1 (GB10).** REFUSED: there are no NEON CPU kernels, so a configure on aarch64 stops
-  (`CMakeLists.txt:52-56`). The card has one memory pool shared with the CPU. The runtime's
-  free-memory figure under-reports, and an overcommit freezes the machine instead of returning an
-  error. Windows is not supported on this lane. The CUDA guide lists 99 KiB of opt-in shared
-  memory a block and 100 KiB an SM for 12.1; the engine's own row records different numbers, so
-  neither figure is asserted here. No build and no run is recorded.
+- **12.1 (GB10).** REFUSED: the engine needs custom kernels for this card's architecture.
+  The owner will not write them now or later. No build and no run is recorded.
 
 ## FP4 weights
 
 MXFP4 and NVFP4 are weight formats, not cache formats. The `a` target that the FP4 tensor
-instructions need is written for 12.0 and 12.1; 121 is REFUSED, so only 12.0 can be built. 10.0
+instructions need is written for 12.0; 121 is REFUSED, so only 12.0 can be built. 10.0
 and 10.3 are not in this build, so an MXFP4 file there takes the int8 tiles. Decode from an FP4
 file is integer math on every lane, RTX 50 included: the FP4 tensor cores are used only while a
 prompt is read, never while tokens are written. No FP4 speed on 10.0, 10.3 or 12.0 is measured
@@ -91,11 +87,11 @@ here (PENDING).
 
 ## What runs, and what is refused
 
-This is what the engine ships for the eleven x86 lanes. "Runs" means the code path exists. It does
+This is what the engine ships for the ten x86 lanes. "Runs" means the code path exists. It does
 not mean the lane was proven: **only lane 86 has a run record** (a build on Windows and on Linux, a
 boot, one prompt, and the engine's own log line naming the lane and the paths it chose). Every
 other x86 lane is buildable and unproven, and this page never says it "works". Lane 121 is
-REFUSED.
+REFUSED: custom kernels are needed for this card; the owner will not write them now or later.
 
 | need | lanes | state |
 | --- | --- | --- |
@@ -105,14 +101,14 @@ REFUSED.
 | tensor-core attention | 75, 80, 86, 89, 90, 100, 103, 120 | exists; only 86 recorded |
 | portable attention | 60, 61, 70 | exists; no per-lane record |
 | FP4 weights, prompt only | 120 has the `a` image; 100 and 103 take the int8 tiles | decode is integer math on every lane |
-| card | 121 | REFUSED: aarch64 needs NEON CPU kernels; none exist |
+| card | 121 | REFUSED: custom kernels needed; not supported |
 
 The engine refuses, with one sentence each:
 
 - a card whose compute capability has no lane row;
 - a card whose major version is newer than every machine code version in the binary;
 - a driver older than the CUDA version the binary was built against;
-- a start that needs more memory than the card has free, or more than 85 percent of GB10's pool.
+- a start that needs more memory than the card has free.
 
 ## Memory
 

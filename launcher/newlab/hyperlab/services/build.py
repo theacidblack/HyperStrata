@@ -78,6 +78,7 @@ class BuildOutcome:
     blocked: str = ""
     env_lines: tuple[str, ...] = field(default_factory=tuple)
     installed: str = ""
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)
@@ -574,6 +575,8 @@ def _vision_stage(
         configure += ["-G", "Ninja"]
     configure.append("-DCMAKE_BUILD_TYPE=Release")
     code = runner.run(configure, on_line, cwd=str(root), env=dict(env))
+    if _stopped(runner):
+        return False
     if code != 0:
         on_line(
             f"[ERROR] pictures: configure failed with exit code {code}"
@@ -586,6 +589,8 @@ def _vision_stage(
         build += ["--config", "Release"]
     build += ["--parallel", str(settings.jobs or 2)]
     code = runner.run(build, on_line, cwd=str(root), env=dict(env))
+    if _stopped(runner):
+        return False
     if code != 0:
         on_line(
             f"[ERROR] pictures: build failed with exit code {code}"
@@ -670,6 +675,9 @@ def execute_build(
 ) -> BuildOutcome:
     """Run one build and keep its lines in the lab data folder as well."""
     sink: LineCallback = on_line or (lambda _line: None)
+    clear = getattr(runner, "clear_cancel", None)
+    if clear is not None:
+        clear()
     handle = None
     path = build_log_path(lab)
     log_note = ""
@@ -728,6 +736,11 @@ def explain_code(code: int) -> str:
     return _EXIT_WORDS.get(int(code), "")
 
 
+def _stopped(runner) -> bool:
+    """True when the user stopped this build from the screen."""
+    return bool(getattr(runner, "cancelled", False))
+
+
 def _run_build(
     current: plan.Plan,
     settings: build_config.BuildSettings,
@@ -761,6 +774,11 @@ def _run_build(
         label = part.arch or "the engine"
         log(f"[stage] configure engine ({label})")
         code = runner.run(part.command, log, cwd=root, env=env_result.env)
+        if _stopped(runner):
+            log("[stop] cancelled at configure; nothing was installed.")
+            return BuildOutcome(
+                False, "Cancelled", code, cancelled=True, env_lines=env_result.lines
+            )
         if code != 0:
             log(f"[ERROR] configure failed with exit code {code}{explain_code(code)}.")
             return BuildOutcome(
@@ -768,6 +786,11 @@ def _run_build(
             )
         log(f"[stage] build engine ({label})")
         code = runner.run(part.build, log, cwd=root, env=env_result.env)
+        if _stopped(runner):
+            log("[stop] cancelled at build; nothing was installed.")
+            return BuildOutcome(
+                False, "Cancelled", code, cancelled=True, env_lines=env_result.lines
+            )
         if code != 0:
             log(f"[ERROR] build failed with exit code {code}{explain_code(code)}.")
             return BuildOutcome(False, "Build", code, env_lines=env_result.lines)
@@ -776,6 +799,11 @@ def _run_build(
     os_name = plan._host_os(host)
     if settings.vision == "1" and os_name == "windows":
         if not _vision_stage(current, settings, lab, runner, env_result.env, log, host):
+            if _stopped(runner):
+                log("[stop] cancelled at pictures; nothing was installed.")
+                return BuildOutcome(
+                    False, "Cancelled", 1, cancelled=True, env_lines=env_result.lines
+                )
             # Vision is part of the engine build (owner order): no pictures,
             # no install.
             log("[ERROR] the picture encoder did not build; nothing was installed.")
@@ -784,6 +812,11 @@ def _run_build(
             )
 
     copied: tuple[str, ...] = ()
+    if _stopped(runner):
+        log("[stop] cancelled; nothing was installed.")
+        return BuildOutcome(
+            False, "Cancelled", 1, cancelled=True, env_lines=env_result.lines
+        )
     if os_name == "windows" and current.exe_path and not current.bundle:
         exe = built_exe(lab, current)
         dest = exe.parent if exe is not None else Path(current.exe_path).parent

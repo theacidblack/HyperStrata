@@ -9,6 +9,13 @@
 
 namespace strata::poly {
 
+/// Which of a layer's applications ("slots") a checkpoint writes.  A save inside read() (a mark) is written once
+/// per application, when that application has run every token before the mark: only the slot under way holds the
+/// state at the mark's position, and a pass of a looped core that ran later in the same read already holds the
+/// read's end.  A save at a request's end (save_state()) comes after every application and writes them all
+/// (`current` -1).  Its one caller is Inkling2::save_slots().
+inline bool ink_saves_slot(int slot, int current) { return current < 0 || slot == current; }
+
 /// The residual streams a mix reads: the earlier blocks' inputs and the current stream, a row a token each.
 struct InkStates {
     static constexpr int kMax = 6;

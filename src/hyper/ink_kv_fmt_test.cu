@@ -159,9 +159,48 @@ double worst_abs(const std::vector<double>& a, const std::vector<double>& b) {
 
 std::vector<double> widen(const std::vector<float>& x) { return std::vector<double>(x.begin(), x.end()); }
 
+// A checkpoint taken inside a read (a mark) is written one application at a time, when that application has run
+// every token before the mark.  A looped core applies its layers again and again over the same positions, so each
+// application must write exactly its own slot: writing the layer's other applications there copies a pass that
+// has already run past the mark into it (its rows and its convolution state, at the read's end), and the
+// checkpoint restores a sequence the model never read.  This is the shape and visit order of Inkling 2 Mini's core
+// (24 layers in 48 slots, the 12 core layers applied 3 times).  It runs before any card is asked for, so the check
+// fails even where the rest of this test would be skipped.
+int checkpoint_slots_check() {
+    const int n_layer = 24, core_start = 12, core_end = 24, passes = 3;
+    const int core = core_end - core_start, n_slots = n_layer + (passes - 1) * core;
+    const auto slot_of = [&](int il, int pass) {
+        return pass == 0 ? il : n_layer + (pass - 1) * core + (il - core_start);
+    };
+    std::vector<int> writes((size_t) n_slots, 0);
+    // a read's visits of the core: its layers, pass after pass
+    for (int pass = 0; pass < passes; ++pass)
+        for (int il = core_start; il < core_end; ++il)
+            for (int k = 0; k < n_slots; ++k)
+                if (ink_saves_slot(k, slot_of(il, pass))) ++writes[(size_t) k];
+    for (int pass = 0; pass < passes; ++pass)
+        for (int il = core_start; il < core_end; ++il) {
+            const int k = slot_of(il, pass);
+            if (writes[(size_t) k] != 1) {
+                std::printf("FAIL: checkpoint: slot %d is written %d times by a read, not once\n", k,
+                            writes[(size_t) k]);
+                return 1;
+            }
+        }
+    // a save at a request's end (save_state()) comes after every application and writes them all
+    for (int k = 0; k < n_slots; ++k)
+        if (!ink_saves_slot(k, -1)) {
+            std::printf("FAIL: checkpoint: a request's end leaves slot %d unsaved\n", k);
+            return 1;
+        }
+    std::printf("PASS checkpoint slots\n");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
+    if (const int bad = checkpoint_slots_check()) return bad;
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("ink_kv_fmt_test: no CUDA device, skipped\n");

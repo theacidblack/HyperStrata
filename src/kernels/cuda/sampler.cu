@@ -408,6 +408,11 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
         for (int i = 0; i < n_keep; ++i)
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
+    // The head always survives.  min_p > 1 (or +inf) makes `thresh` exceed `sel_logit[0]`, and the loop above then
+    // sets n_keep = 0: this tail read `sel_ids[-1]` (an out-of-bounds shared-memory read whose value became the
+    // emitted token) and the others drew nothing.  `sample_tokens` is a public entry point and does not bound
+    // min_p, so the count is clamped here rather than trusted from the caller.
+    if (n_keep < 1) n_keep = 1;
     // temperature only: the penalties were applied once, before the selection (issue #53: they were applied a
     // second time here, after the temperature scaling - llama.cpp's chain has one penalties stage)
     auto scaled = [&](int i) { return sel_logit[i] * inv_t; };
@@ -474,8 +479,8 @@ __device__ __forceinline__ void warp_first(float& bv, int& bi) {
 /// Here the lanes share the `exp`s (one per entry, into `ex`) and then the quotients, and lane 0 alone runs the two
 /// ORDERED sums and the two cumulative scans.  Every double is the one the old chain computed: the same `exp` of
 /// the same argument, the sums in the same order, `cum += e / sum` with the same correctly rounded quotient - so
-/// the cut, the survivors and the pick are the same.  (`n_keep == 0`, reachable only with min_p > 1, which the
-/// callers clamp, read `sel_ids[-1]` in the old tail; it reads `sel_ids[0]` here.)
+/// the cut, the survivors and the pick are the same.  (`n_keep` cannot reach 0: min_p > 1 is clamped to the head
+/// below, so `sel_ids[-1]` is never read - that was the old tail's out-of-bounds read.)
 /// kProb (the coupled draft only): lane 0 also writes the pick's probability under the final distribution to
 /// `*prob_out`.  The sampler's own calls take kProb = false, whose code is the tail above, unchanged.
 template <bool kProb = false>
@@ -516,6 +521,7 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
         for (int i = 0; i < n_keep; ++i)
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
+    if (n_keep < 1) n_keep = 1;        // the head always survives: min_p > 1 cannot empty the list (see sampler_kernel)
     // temperature, then one Philox draw
     float smx = sel_logit[0] * inv_t;
     for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
@@ -920,6 +926,7 @@ __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerPa
         for (int i = 0; i < n_keep; ++i)
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
+    if (n_keep < 1) n_keep = 1;        // the head always survives: min_p > 1 cannot empty the list (see sampler_kernel)
     float smx = sel_logit[0] * inv_t;
     for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
     for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) (sel_logit[i] * inv_t) - (double) smx);

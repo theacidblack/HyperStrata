@@ -796,6 +796,31 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---- fixture 7b: min_p ABOVE 1 CANNOT EMPTY THE LIST.  The head always survives any min_p (its probability is
+    // 1.0 of its own max), so the survivor count is clamped to at least one.  Before the clamp, `sampler_kernel`
+    // read `sel_ids[-1]` - an out-of-bounds shared-memory word - and emitted it as the token; the split and
+    // one-block tails reached index 0 only through their initial `pick`, not by the stated rule.
+    // `sample_tokens` is a public entry point and does not bound min_p, so a row must still pick its argmax here.
+    // Token 0 is the worst logit in every row, so returning it is unambiguously wrong.
+    {
+        const int NV5 = 512, NT5 = 4;
+        std::vector<float> l((size_t) NV5 * NT5, -6.0f);
+        std::vector<int> want((size_t) NT5);
+        for (int t = 0; t < NT5; ++t) {
+            const int best = 200 + t;                    // the argmax is never index 0
+            l[(size_t) t * NV5 + best] = 2.5f;
+            l[(size_t) t * NV5 + 0] = -9.0f;             // token 0 is the worst in the row
+            want[(size_t) t] = best;
+        }
+        for (float mp : {2.0f, std::numeric_limits<float>::infinity()}) {
+            strata::kernels::SamplerParams p;
+            p.top_k = 20; p.top_p = 0.95f; p.temperature = 0.8f; p.seed = 71; p.min_p = mp;
+            char name[64];
+            std::snprintf(name, sizeof name, "min_p %.1f keeps the head", (double) mp);
+            bad += run(name, l, NT5, p, want);
+        }
+    }
+
     // ---- fixture 8: THE PENALTY WINDOW IS THE TAIL.  With an 8-entry history and penalty_last_n = 4, only
     // the LAST four entries count: a token punished in the old half must come back to full strength, and one
     // punished in the tail half stays down.  The reference counts the same tail; the observability check runs

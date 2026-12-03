@@ -14,6 +14,7 @@
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/gpu_lane.hpp"
+#include "strata/core/logit_guard.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
@@ -148,12 +149,18 @@ class Sampler {
 public:
     int pick(const float* logits, int n_vocab, const Sampling& s, const std::vector<int32_t>& history,
              std::mt19937_64& rng) {
+        nonfinite_ = false;
         if (penalizes(s)) {
             pen_.assign(logits, logits + n_vocab);
             penalize(s, history);
             logits = pen_.data();
         }
-        if (s.temperature <= 0.f) return strata::poly::most_likely(logits, n_vocab);
+        if (s.temperature <= 0.f) {
+            const int id = strata::poly::most_likely(logits, n_vocab);
+            // A NaN or an infinity is not a probability.  The caller ends the answer and drops the state.
+            if (n_vocab <= 0 || !std::isfinite(logits[id])) nonfinite_ = true;
+            return id;
+        }
 
         // The k best, the best first and of equals the lower id.  A token is a candidate only when it beats the
         // worst of the k so far, which is the heap's first; most of a vocabulary never does.
@@ -171,6 +178,15 @@ public:
             std::push_heap(cand_.begin(), cand_.end(), by_logit);
         }
         std::sort_heap(cand_.begin(), cand_.end(), by_logit);
+
+        // A non-finite candidate makes the normaliser NaN, and a NaN-weighted draw returns one fixed slot.  Report
+        // it and leave a finite token behind; the caller stops the answer instead of drawing from poison.
+        sel_logits_.resize(cand_.size());
+        for (size_t i = 0; i < cand_.size(); ++i) sel_logits_[i] = cand_[i].logit;
+        if (strata::core::list_unusable(sel_logits_.data(), (int) sel_logits_.size())) {
+            nonfinite_ = true;
+            return strata::core::finite_argmax(logits, n_vocab);
+        }
 
         if (s.top_p < 1.f) {
             softmax();
@@ -196,6 +212,9 @@ public:
         return cand_[std::discrete_distribution<size_t>(p_.begin(), p_.end())(rng)].id;
     }
 
+    /// The last pick saw a NaN or an infinity in the logits it would draw from.
+    bool nonfinite() const { return nonfinite_; }
+
 private:
     struct Cand {
         float logit;
@@ -213,6 +232,7 @@ private:
         seen_.clear();
         for (size_t i = history.size() - n; i < history.size(); ++i) ++seen_[history[i]];
         for (const auto& [id, count] : seen_) {
+            if (id < 0 || (size_t) id >= pen_.size()) continue;   // a picture's placeholder id is not a logit
             float& l = pen_[(size_t) id];
             l = l <= 0.f ? l * s.penalty_repeat : l / s.penalty_repeat;
             l -= (float) count * s.penalty_freq + s.penalty_present;
@@ -230,6 +250,8 @@ private:
 
     std::vector<Cand> cand_;
     std::vector<float> pen_;
+    std::vector<float> sel_logits_;   // cand_'s logits in order, for the non-finite check
+    bool nonfinite_ = false;   // the last pick saw a NaN or an infinity in the logits it would draw from
     std::vector<double> p_;
     std::unordered_map<int32_t, int> seen_;
 };
@@ -661,10 +683,17 @@ struct Session {
             repeats.append(history.data(), history.size());
             gate.begin_request();
         }
-        const auto pick = [&](const float* logits) {
+        // A non-finite row is not a distribution taken from: end the answer, and drop the state it came from.
+        const auto pick = [&](const float* logits) -> int32_t {
             picked_from = logits;
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
-            return (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng);
+            const int32_t id = (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng);
+            if (sampler.nonfinite()) r.finish = "nonfinite";
+            return id;
+        };
+        const auto forgot_bad = [&] {
+            kept.drop();
+            try { engine.reset(); } catch (...) {}
         };
         // Shows a token.  False when the answer ends with it.
         const auto show = [&](int32_t t) {
@@ -681,7 +710,8 @@ struct Session {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             const int block_window = engine.guesses_at_once() ? most : kBlockWindow;
             int32_t t = pick(engine.logits());   // picked, and not shown yet
-            while (show(t)) {
+            if (std::strcmp(r.finish, "nonfinite") == 0) forgot_bad();
+            while (std::strcmp(r.finish, "nonfinite") != 0 && show(t)) {
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
                 const Clock::time_point round = Clock::now();
                 const bool room = engine.pos() + most <= engine.max_context();
@@ -714,6 +744,7 @@ struct Session {
                     engine.eval(&t, 1, true);
                     kept.read(&t, 1);
                     t = pick(engine.logits());
+                    if (std::strcmp(r.finish, "nonfinite") == 0) { forgot_bad(); break; }
                     policy.observe(false, 1, 0, 0, count(1, 1));
                     continue;
                 }
@@ -725,9 +756,14 @@ struct Session {
                 int right = 0;
                 bool more = true;
                 t = pick(engine.logits_of(0));
-                while (right < use.t - 1 && t == w[right + 1] && (more = show(t))) t = pick(engine.logits_of(++right));
-                engine.keep(right + 1);
+                bool nf = std::strcmp(r.finish, "nonfinite") == 0;
+                while (!nf && right < use.t - 1 && t == w[right + 1] && (more = show(t))) {
+                    t = pick(engine.logits_of(++right));
+                    nf = std::strcmp(r.finish, "nonfinite") == 0;
+                }
+                engine.keep(right + 1);   // settle the window before the state is dropped
                 kept.read(w, right + 1);
+                if (nf) { forgot_bad(); break; }
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
                 const double round_ms = count(use.t, right + 1);

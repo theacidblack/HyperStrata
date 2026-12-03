@@ -185,6 +185,8 @@ private:
     int ds_block_ = 0, ds_window_ = 0, ds_ff_ = 0, ds_rank_ = 0, ds_visit_[3] = {}, ds_nb_ = 0;
     float ds_theta_ = 0, ds_eps_ = 0, ds_cap_ = 0;
     bool ds_loaded_ = false, ds_fold_done_ = false;
+    bool ds_ring_seeded_ = false;   ///< ds_ring_ holds the rows of the commits up to ds_ring_at_, and no gap
+    int64_t ds_ring_at_ = 0;        ///< the position after the last commit's rows
     bool ds_trace_on_ = false;   ///< INKLING2_DS_TRACE=1 (debug): one line a drafter stage, and a launch check
     void ds_trace(const char* what) const;
     void ds_check(const char* what) const;

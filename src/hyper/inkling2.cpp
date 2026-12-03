@@ -610,6 +610,13 @@ void Inkling2::ds_commit(int n) {
     for (int l = 0; l < 3; ++l) norms[l] = fp(ds_[(size_t) l].dflare);
     norms[3] = fp(ds_mnorm_);
     ds_trace("commit mix");
+    // The mix ring is activation context, and it is not in the saved state: a sequence that does not go on from
+    // where the last commit ended (a restore at an earlier place, another conversation, a reset) must not mix the
+    // rows the ring still holds of the one before it.  Cleared here, then seeded by this commit's rows.
+    if (!ds_ring_seeded_ || pos_ != ds_ring_at_) {
+        ck(cudaMemsetAsync(ds_ring_, 0, (size_t) kDsRing * E * sizeof(float), cs(st_)), "the drafter");
+        ds_ring_seeded_ = true;
+    }
     ds_mix(ds_tap_, (size_t) rows_ * E, ds_alpha_, norms, ds_mixbuf_, ds_ring_, kDsRing, pos_, n_embd_, n, ds_eps_,
            st_);
     ds_check("commit mix");
@@ -625,6 +632,7 @@ void Inkling2::ds_commit(int n) {
         ds_store_rows(ds_v_, (int) kv, L.vq, L.vs, pos_, n, L.cap, nullptr, st_);
         ds_check("commit store");
     }
+    ds_ring_at_ = pos_ + n;
 }
 
 // The guess block: the anchor token's row and nb - 1 mask rows through the drafter's layers, over the caches ds_commit
@@ -1103,12 +1111,19 @@ size_t Inkling2::extra_bytes() const {
 
 // A layer's slots: each one's convolution inputs at their place in the state, and a window slot's rows behind the
 // state, after the window slots before it.
+//
+// Inside read() a mark is written one application at a time, and only the application under way has run every
+// token before `pos`: a later pass of a looped layer has already run to the read's end, and writing it here would
+// put the read's end into a checkpoint at an earlier place (its rows, and its convolution state).  save_state()
+// comes after every application, so it writes all of a layer's slots.
 void Inkling2::save_slots(int il, int64_t pos, uint8_t* dst) {
     const size_t qrow = quants_row(), srow = scales_row(), whole = 2 * (size_t) keep_ * kv_row();
+    const int current = shared_ahead_ ? slot_of(il, pass_of(il)) : -1;
     size_t rings = 0;
-    for (const Slot& s : slots_) {
+    for (size_t k = 0; k < slots_.size(); ++k) {
+        const Slot& s = slots_[k];
         const bool swa = blocks_[(size_t) s.il].swa;
-        if (s.il == il && s.past) {
+        if (s.il == il && s.past && ink_saves_slot((int) k, current)) {
             ck(cudaMemcpyAsync(dst + (size_t) (s.past - state_) * sizeof(float), s.past,
                                past_floats() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
                "save state");

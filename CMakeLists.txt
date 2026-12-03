@@ -348,6 +348,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(logit_bias_test src/core/logit_bias_test.cpp)
   target_include_directories(logit_bias_test PRIVATE include)
   add_test(NAME logit_bias_test COMMAND logit_bias_test)
+  # a non-finite logits row cannot be sampled from: the decision must be refused and a finite token left behind
+  add_executable(logit_guard_test src/core/logit_guard_test.cpp)
+  target_include_directories(logit_guard_test PRIVATE include)
+  add_test(NAME logit_guard_test COMMAND logit_guard_test)
   # the CUDA architecture rule (header-only, no GPU): SASS minor-version compatibility, PTX JIT, empty = unknown
   add_executable(cuda_arch_test src/core/cuda_arch_test.cpp)
   target_include_directories(cuda_arch_test PRIVATE include)
@@ -2037,6 +2041,9 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   target_include_directories(poly_fattn_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper
                                                     ${_strata_gpu_include_directories})
   target_link_libraries(poly_fattn_test PRIVATE strata_poly_mmq ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  # the shipped decode kernel (fdec_q8/q4/f16) had no registered gate; 'dec' covers q4 K/V to 170k rows
+  add_test(NAME poly_fattn_test COMMAND poly_fattn_test)
+  set_tests_properties(poly_fattn_test PROPERTIES SKIP_RETURN_CODE 77)
   # STRATA_POLY_STAGED_TILES: the staged experts in size classes, each a launch of its own tile width, against one
   # launch, bit for bit; needs a card
   add_executable(poly_mmq_tiles_test src/hyper/mmq_tiles_test.cu)

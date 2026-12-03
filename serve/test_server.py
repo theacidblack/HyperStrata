@@ -2643,7 +2643,7 @@ class PcieShare(unittest.TestCase):
         self.assertEqual([r["hit_rate"] for r in rows], [0.6, 0.6, 0.6])
         self.assertEqual([r["pcie_share"] for r in rows], [0.2, 0.0, None])
         text = out.getvalue()
-        self.assertIn("[hyper] experts  60%", text)
+        self.assertIn("experts  60%", text)
         self.assertNotIn("pcie", text)
 
 

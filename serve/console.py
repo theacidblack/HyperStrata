@@ -1,9 +1,10 @@
 """Human-facing rendering of the server's progress lines.
 
 The live lines are one fixed grid: a seven-cell ``[hyper]`` gutter, a seven-cell phase, an
-eight-cell rate cell with ``t/s`` glued to the number, then the turn's second.  A value growing
-from 99 to 100 or from 999 to 1,000 changes no column, so a row never jumps.  The same text
-goes to a terminal, to a redirected log and to the lab.
+eight-cell rate cell with ``t/s`` glued to the number, the turn's second in five cells, then the
+phase's token count as ``done/total``.  A value growing from 99 to 100 or from 999 to 1,000
+changes no column, so a row never jumps.  The same text goes to a terminal, to a redirected log
+and to the lab.
 
     STRATA_CONSOLE=rich   colour, and a progress line that changes in place
     STRATA_CONSOLE=plain  the same lines without escapes
@@ -205,18 +206,41 @@ def _turn_time(v: float) -> str:
     return f"{int(round(n))}s"
 
 
-def _live_line(label: str, rate: float | None, elapsed: float, on: bool) -> str:
-    """One live row: a seven-cell label, the rate cell, then the turn's second."""
+def _count_cell(done: int | None, limit: int | None, on: bool) -> str:
+    """How far a phase has got: `5,698/24,567`, or the count alone when no total exists.
+
+    The count is right-aligned in seven cells so the slash sits in one column from 0 to
+    131,072, and the total follows it. A phase with no number prints nothing.
+    """
+    if done is None:
+        return ""
+    d = f"{int(done):,}"
+    head = " " * max(0, 7 - len(d)) + _c(d, _AMBER, on)
+    if limit:
+        return f"{head}/{_c(f'{int(limit):,}', _AMBER, on)}"
+    return head
+
+
+def _live_line(label: str, rate: float | None, elapsed: float, on: bool,
+               done: int | None = None, limit: int | None = None) -> str:
+    """One live row: label, rate cell, the turn's second, then its token count."""
     label_cell = f"{label:<{_LABEL_W}}" if len(label) <= _LABEL_W else label
     gap = "  " if len(label) <= _LABEL_W else " "
-    return _paint(f"{_HYPER} {label_cell}{gap}{(_live_rate(rate) + 't/s'):<{_RATE_W}} "
-                  f"{_turn_time(elapsed)}", on)
+    count = _count_cell(done, limit, on)
+    head = (f"{_HYPER} {label_cell}{gap}{(_live_rate(rate) + 't/s'):<{_RATE_W}} "
+            f"{_turn_time(elapsed):>5}")
+    line = _paint(head, on)
+    if count:
+        # Painted on its own: the slash in `5,698/24,567` is not a number separator, so the
+        # line's number pass would leave the total uncoloured.
+        line += "  " + count
+    return line
 
 
 def read_line(pos: int, total: int, rate: float | None, elapsed: float, on: bool,
               width: int | None = None) -> str:
-    """The prompt read's live row: `prefill` is the reading phase."""
-    return _live_line("prefill", rate, elapsed, on)
+    """The prompt read's live row: `prefill` is the reading phase, `pos` of `total` tokens."""
+    return _live_line("prefill", rate, elapsed, on, done=pos, limit=total)
 
 
 def phase_line(phase: str, done: int, limit: int, rate: float | None, elapsed: float,
@@ -232,24 +256,31 @@ def phase_line(phase: str, done: int, limit: int, rate: float | None, elapsed: f
         label = "decode"
     else:
         label = phase[:7]
-    return _live_line(label, rate, elapsed, on)
+    return _live_line(label, rate, elapsed, on, done=done, limit=limit or None)
 
 
 def summary_rows(draft_accepted: int = 0, draft_offered: int = 0,
                  expert_hit: float | None = None, cache_hit: float | None = None,
                  graphs: int | None = None, on: bool = True) -> list[str]:
-    """The small block after a turn: only the figures the engine really reported."""
-    rows: list[tuple[str, str]] = []
+    """One line after a turn: only the figures the engine really reported.
+
+    Each field keeps the live rows' seven-cell label and two cells, so a figure sits in the
+    same place on every turn. A field with no real value is left out, never printed as a dash.
+    """
+    cells: list[tuple[str, str]] = []
     if draft_offered:
-        rows.append(("drafts", f"{int(draft_accepted):,} of {int(draft_offered):,} "
-                               f"{100.0 * draft_accepted / draft_offered:.0f}%"))
+        cells.append(("drafts", f"{int(draft_accepted):,} of {int(draft_offered):,} "
+                                f"{100.0 * draft_accepted / draft_offered:.0f}%"))
     if expert_hit is not None:
-        rows.append(("experts", f"{100.0 * expert_hit:.0f}%"))
+        cells.append(("experts", f"{100.0 * expert_hit:.0f}%"))
     if cache_hit is not None:
-        rows.append(("cache", f"{100.0 * cache_hit:.0f}%"))
+        cells.append(("cache", f"{100.0 * cache_hit:.0f}%"))
     if graphs is not None:
-        rows.append(("graphs", f"{int(graphs):,}"))
-    return [_paint(f"{_HYPER} {label:<{_LABEL_W}}  {value}", on) for label, value in rows]
+        cells.append(("graphs", f"{int(graphs):,}"))
+    if not cells:
+        return []
+    body = "   ".join(f"{label:<{_LABEL_W}}  {value}" for label, value in cells)
+    return [_paint(f"{_HYPER} {body}", on)]
 
 
 # The old request line, kept for STRATA_REQUEST_LINES (engine_service): one engine summary

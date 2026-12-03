@@ -73,9 +73,21 @@ class Unified(unittest.TestCase):
 class LineShape(unittest.TestCase):
     def test_the_two_owner_lines_are_exact(self):
         self.assertEqual(read_line(2000, 20000, 2000, 1, False),
-                         "[hyper] prefill  2,000t/s 1s")
+                         "[hyper] prefill  2,000t/s    1s    2,000/20,000")
         self.assertEqual(phase_line("writing", 170, 0, 170, 2, False),
-                         "[hyper] decode   170t/s   2s")
+                         "[hyper] decode   170t/s      2s      170")
+
+    def test_a_live_row_shows_how_far_it_has_read_or_written(self):
+        self.assertEqual(read_line(5698, 24567, 1212, 3, False),
+                         "[hyper] prefill  1,212t/s    3s    5,698/24,567")
+        self.assertEqual(phase_line("writing", 7689, 10000, 170, 12, False),
+                         "[hyper] decode   170t/s     12s    7,689/10,000")
+
+    def test_the_count_keeps_its_columns_as_it_grows(self):
+        rows = [read_line(n, 131072, 100, 1, False) for n in (0, 9, 999, 9999, 131072)]
+        # The slash that joins the count to its total stays in one column from 0 to 131,072.
+        self.assertEqual({row.index("/") for row in rows}, {rows[0].index("/")})
+        self.assertEqual(rows[-1].endswith("131,072/131,072"), True)
 
     def test_every_live_row_keeps_its_columns(self):
         rows = [
@@ -91,7 +103,9 @@ class LineShape(unittest.TestCase):
             # The rate cell starts at 17 and the seconds cell starts at 26 on every row.
             self.assertEqual(len(row[17:25]), 8)
             self.assertEqual(row[25], " ")
-            self.assertEqual(row[26:], row[26:].strip())
+            self.assertEqual(len(row[26:31]), 5)
+            self.assertEqual(row[31:33], "  ")
+            self.assertEqual(row, row.rstrip())
         self.assertEqual({row[:8] for row in rows}, {"[hyper] "})
         self.assertLessEqual(max(len(row) for row in rows), 80)
 
@@ -100,13 +114,11 @@ class LineShape(unittest.TestCase):
         mid = phase_line("writing", 0, 0, 170, 12, False)
         fast = phase_line("writing", 0, 0, 1850, 64, False)
         # The rate cell is columns 17..25 and the seconds cell starts at 26 on every row.
-        for row in (slow, mid, fast):
-            self.assertEqual(len(row[17:25]), 8)
-            self.assertEqual(row[25], " ")
-        self.assertEqual([row[26:] for row in (slow, mid, fast)], ["9s", "12s", "1m04s"])
-        self.assertTrue(slow.endswith("9.9t/s   9s"), slow)
-        self.assertTrue(mid.endswith("170t/s   12s"), mid)
-        self.assertTrue(fast.endswith("1,850t/s 1m04s"), fast)
+        self.assertEqual([row[17:25] for row in (slow, mid, fast)],
+                         ["9.9t/s  ", "170t/s  ", "1,850t/s"])
+        self.assertEqual([row[25] for row in (slow, mid, fast)], [" "] * 3)
+        self.assertEqual([row[26:31] for row in (slow, mid, fast)], ["   9s", "  12s", "1m04s"])
+        self.assertEqual({row[31:33] for row in (slow, mid, fast)}, {"  "})
 
     def test_a_tool_call_has_its_own_label(self):
         row = phase_line("writing a tool call: edit", 0, 0, 96, 4, False, suffix="edit")
@@ -141,20 +153,23 @@ class LineShape(unittest.TestCase):
             else:
                 os.environ["STRATA_CONSOLE"] = before
 
-    def test_summary_rows_are_exact_and_aligned(self):
+    def test_the_summary_is_one_line_and_aligned(self):
         rows = summary_rows(182, 200, 0.82, 0.64, None, False)
-        self.assertEqual(rows, [
-            "[hyper] drafts   182 of 200 91%",
-            "[hyper] experts  82%",
-            "[hyper] cache    64%",
-        ])
-        self.assertEqual({row[:8] for row in rows}, {"[hyper] "})
-        for row in rows:
-            self.assertEqual(len(row[8:15]), 7)
-            self.assertEqual(row[15:17], "  ")
-            self.assertLessEqual(len(row), 80)
+        self.assertEqual(rows, ["[hyper] drafts   182 of 200 91%   experts  82%   cache    64%"])
+        self.assertTrue(rows[0].startswith("[hyper] "))
+        # The widest the three fields can get still fits a narrow 80-column window.
+        worst = summary_rows(1000, 1000, 1.0, 1.0, None, False)[0]
+        self.assertLessEqual(len(worst), 80)
 
-    def test_a_summary_row_is_omitted_without_a_real_value(self):
+    def test_a_summary_keeps_the_live_label_grid(self):
+        self.assertEqual(summary_rows(182, 200, None, None, None, False),
+                         ["[hyper] drafts   182 of 200 91%"])
+        self.assertEqual(summary_rows(0, 0, 0.82, None, None, False),
+                         ["[hyper] experts  82%"])
+        self.assertEqual(summary_rows(0, 0, None, 0.64, None, False),
+                         ["[hyper] cache    64%"])
+
+    def test_a_summary_field_is_omitted_without_a_real_value(self):
         self.assertEqual(summary_rows(0, 0, None, None, None, False), [])
         self.assertEqual(summary_rows(1, 2, None, None, None, False),
                          ["[hyper] drafts   1 of 2 50%"])
@@ -178,9 +193,10 @@ class LineShape(unittest.TestCase):
     def test_every_number_is_the_accent(self):
         s = read_line(4173, 14259, 2029.0, 3.0, True)
         self.assertIn("\x1b[38;2;226;171;90m2,029", s)
-        block = summary_rows(182, 200, 0.82, 0.64, None, True)
-        self.assertIn("\x1b[38;2;226;171;90m182", block[0])
-        self.assertIn("\x1b[38;2;226;171;90m82", block[1])
+        block = summary_rows(182, 200, 0.82, 0.64, None, True)[0]
+        self.assertIn("\x1b[38;2;226;171;90m182", block)
+        self.assertIn("\x1b[38;2;226;171;90m82", block)
+        self.assertIn("\x1b[38;2;226;171;90m64", block)
 
     def test_a_status_line_has_a_tag_where_the_eye_looks(self):
         for tag in ("load", "ready", "info"):

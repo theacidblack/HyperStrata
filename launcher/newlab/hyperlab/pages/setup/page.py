@@ -142,10 +142,20 @@ class SetupPage(LabPage):
     def scan_folder(self, folder: str) -> list[scan_service.Finding]:
         self.findings = scan_service.scan(self.lab, folder)
         supported = sum(1 for item in self.findings if item.ok)
-        self.last_message = (
-            f"scanned {Path(folder).name}: {len(self.findings)} file(s), "
-            f"{supported} supported"
-        )
+        new = scan_service.new_count(self.lab, self.findings)
+        name = Path(folder).name or str(folder)
+        if not self.findings:
+            self.last_message = f"no .gguf file in {name}; press a to add another folder"
+        elif new:
+            self.last_message = (
+                f"scanned {name}: {len(self.findings)} file(s), {supported} can run, "
+                f"{new} new. press s to add them."
+            )
+        else:
+            self.last_message = (
+                f"scanned {name}: {len(self.findings)} file(s), {supported} can run, "
+                "and every one is already in the list. press esc to go back."
+            )
         self._paint_note()
         self.findings_panel.set_findings(self.findings)
         return self.findings
@@ -160,7 +170,23 @@ class SetupPage(LabPage):
 
     def save(self) -> scan_service.SaveOutcome:
         outcome = scan_service.save(self.lab, self.findings)
-        self.last_message = outcome.text
+        if not outcome.ok:
+            self.last_message = outcome.reason or "nothing was saved"
+        elif outcome.added:
+            word = "launcher" if len(outcome.added) == 1 else "launchers"
+            self.last_message = (
+                f"added {len(outcome.added)} {word}. press esc, then open the "
+                "Launchers tab to start one."
+            )
+        elif outcome.skipped:
+            self.last_message = (
+                "nothing new was added; those files are already in the list or "
+                "cannot run. press esc to go back."
+            )
+        else:
+            self.last_message = (
+                "there is nothing to add yet; press enter on a folder to scan it."
+            )
         self._paint_note()
         return outcome
 

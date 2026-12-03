@@ -142,8 +142,12 @@ class GgufPickerScreen(ModalScreen[str | None]):
         if self.shown:
             table.move_cursor(row=0)
             self._show(0)
+        elif self.files and self.filter_key:
+            self._foot("no model file in this family; press f for all families")
         else:
-            self._foot("no GGUF file in this family")
+            self._foot(
+                "no model file was found; press m to type the path to one"
+            )
         self._focus_row()
 
     def _focus_row(self) -> None:
@@ -192,7 +196,7 @@ class GgufPickerScreen(ModalScreen[str | None]):
             return
         item = self.shown[index]
         if item.ok:
-            self._foot(f"enter {self.verb} {item.path}")
+            self._foot(f"enter {self.verb} {item.name}")
         else:
             self._foot(f"refused: {item.reason}")
 

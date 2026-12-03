@@ -49,7 +49,9 @@ def scan_summary(result) -> str:  # noqa: ANN001 - a service ScanResult
     if not Path(result.folder).is_dir():
         return f"the folder is not there: {result.folder}"
     if result.found == 0:
-        return f"no model files in {folder}"
+        return (
+            f"no model files in {folder}; press o to open Setup and try another folder"
+        )
     duplicates = sum(1 for _name, why in result.skipped if why == "already listed")
     unreadable = int(result.unreadable or 0)
     refused = len(result.skipped) - duplicates - unreadable
@@ -342,7 +344,9 @@ class ModelsPage(LabPage):
         self._empty_reason = "" if result.added else message
         panel = self._panel()
         if panel is not None:
-            panel.scan_summary = message if result.added else ""
+            # The result stays under the list, not only in a toast: a scan that
+            # added nothing must keep its reason and its next key on screen.
+            panel.scan_summary = message
         self.reload()
         return ActionResult(bool(result.added), message, result)
 

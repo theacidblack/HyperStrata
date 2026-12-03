@@ -21,7 +21,7 @@ from ...rows import LauncherRow
 
 NO_ROWS = (
     "no launcher yet\n"
-    "press n to make one from a model on the Models page\n"
+    "press n to add a model file as a launcher\n"
     "or press o to refresh, then R on a row to restore a shipped default"
 )
 

@@ -143,6 +143,11 @@ def _whole(value: Any, default: int) -> int:
         return default
 
 
+def tick_seconds(lab: Any = None) -> int:
+    """The Settings tick (1 to 5 s) the server should use between live lines."""
+    return max(1, min(5, _whole(_settings(_lab(lab)).get("tick"), 1)))
+
+
 def _pin(base: Any) -> tuple[list[int], bool]:
     """The Settings pin list, and whether it is in threads mode.
 
@@ -273,6 +278,9 @@ def build_run_config(
         "log": str(Path(base.logs_dir) / f"{stem}.engine.log"),
         "port": _whole(row.get("port"), 8080),
         "open_browser": False,
+        # The Settings tick is the interval between live lines: without it the
+        # server falls back to its own default and the setting would not work.
+        "tick": tick_seconds(base),
         "sampling": sampling,
     }
     arch = str(row.get("arch") or "")

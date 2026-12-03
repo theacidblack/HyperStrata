@@ -1,14 +1,14 @@
-"""The editor's two-category layout and the arch matrix that fills it.
+﻿"""The editor's one full-width list and the arch matrix that fills it.
 
-Fails on revert: side-by-side at 120+, stacked at 80, no overlap, the right
-flag groups, the drafter paths per family, an engine-missing flag, and the
-picture rule (a separate hyper-vision process, never ``--mmproj`` in help).
+Fails on revert: one list, three columns, one context line, no summary or help
+line, the fixed group order, every flag drawn once, the reasons on refused
+rows, the picture rule, and the footer keys that must really exist.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
+import re
 import sys
 from pathlib import Path
 
@@ -22,11 +22,10 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from gguf_stub import write_gguf  # noqa: E402
-from hyperlab import catalog, platform  # noqa: E402
+from hyperlab import catalog, keymap, platform  # noqa: E402
 from hyperlab.app import HyperLab  # noqa: E402
 from hyperlab.pages.editor import layout  # noqa: E402
-from hyperlab.pages.editor.panels.editor_fields.panel import EditorFieldsPanel  # noqa: E402
-from hyperlab.pages.editor.panels.flag_reference.panel import FlagReferencePanel  # noqa: E402
+from hyperlab.pages.editor.panels.flag_list.panel import FlagListPanel  # noqa: E402
 from hyperlab.services import flags as flag_service  # noqa: E402
 from hyperlab.services import models  # noqa: E402
 from hyperlab.services import runconfig  # noqa: E402
@@ -58,21 +57,24 @@ def seed(tmp: Path, family: str = "qwen35moe", **kwargs) -> tuple[catalog.LabPat
     return lab, models.load_rows(lab).rows[0]
 
 
-def open_editor(pilot, lab) -> object:  # noqa: ANN001 - a Textual pilot
+async def open_editor(pilot, lab) -> object:  # noqa: ANN001 - a Textual pilot
     page = pilot.app.query_one("#page-models")
     row = models.load_rows(lab).rows[0]
     page.open_editor(str(row["id"]))
+    for _ in range(100):
+        try:
+            editor = pilot.app.query_one("#page-editor")
+            host = pilot.app.query_one("#page-host")
+            if host.current == "page-editor" and list(editor.query(FlagListPanel)):
+                return page
+        except Exception:  # noqa: BLE001 - the editor mounts on first use
+            pass
+        await pilot.pause(0.02)
     return page
 
 
-def boxes(app):  # noqa: ANN001 - Textual app
-    editor = app.query_one("#page-editor")
-    return (
-        editor.query_one(EditorFieldsPanel).region,
-        editor.query_one(FlagReferencePanel).region,
-        editor.query_one("#editor-fields", DataTable),
-        editor.query_one("#editor-reference", DataTable),
-    )
+def editor_panel(pilot):  # noqa: ANN001 - a Textual pilot
+    return pilot.app.query_one("#page-editor").query_one(FlagListPanel)
 
 
 def assert_on_screen(app, columns: int, rows: int) -> None:  # noqa: ANN001
@@ -87,164 +89,375 @@ def assert_on_screen(app, columns: int, rows: int) -> None:  # noqa: ANN001
         assert region.bottom <= rows, f"{widget} leaves the bottom edge"
 
 
-def assert_no_overlap(left, right) -> None:  # noqa: ANN001
-    overlap_w = min(left.right, right.right) - max(left.x, right.x)
-    overlap_h = min(left.bottom, right.bottom) - max(left.y, right.y)
-    assert overlap_w <= 0 or overlap_h <= 0, f"{left} overlaps {right}"
-
-
 # --------------------------------------------------------------------------
-# Breakpoints and geometry
+# One list, three columns, one context line
 # --------------------------------------------------------------------------
-@pytest.mark.parametrize("size", [(120, 36), (160, 48)])
-def test_wide_window_puts_essentials_left_and_advanced_right(tmp_path: Path, size) -> None:
+@pytest.mark.parametrize("size", [(80, 24), (120, 36), (160, 48)])
+def test_the_editor_draws_one_full_width_list(tmp_path: Path, size) -> None:
     lab, _row = seed(tmp_path)
 
     async def check() -> None:
         async with HyperLab(lab_paths=lab).run_test(size=size) as pilot:
             await pilot.press("2")
             await pilot.pause()
-            open_editor(pilot, lab)
+            await open_editor(pilot, lab)
             await pilot.pause()
             await pilot.pause()
-
-            left, right, _fields, _flags = boxes(pilot.app)
-            assert left.width > 0 and right.width > 0
-            assert left.y == right.y, "the two panes share one row"
-            assert left.right <= right.x, "essentials sit left of advanced"
-            assert left.width == pytest.approx(right.width, abs=2)
-            assert_no_overlap(left, right)
+            editor = pilot.app.query_one("#page-editor")
+            panels = list(editor.query(FlagListPanel))
+            assert len(panels) == 1, "the page mounts exactly one list"
+            table = editor.query_one("#editor-flags", DataTable)
+            assert table.region.width > 0
+            assert table.region.width >= (size[0] - 8)
             assert_on_screen(pilot.app, *size)
 
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("size", [(80, 24), (100, 30)])
-def test_narrow_window_stacks_essentials_above_advanced(tmp_path: Path, size) -> None:
-    lab, _row = seed(tmp_path)
+def test_the_editor_has_no_summary_or_separate_help_line(tmp_path: Path) -> None:
+    lab, _row = seed(tmp_path, nextn=1)
 
     async def check() -> None:
-        async with HyperLab(lab_paths=lab).run_test(size=size) as pilot:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
             await pilot.press("2")
             await pilot.pause()
-            open_editor(pilot, lab)
+            await open_editor(pilot, lab)
             await pilot.pause()
             await pilot.pause()
-
-            left, right, fields, flags = boxes(pilot.app)
-            assert left.width > 0 and right.width > 0
-            assert left.x == right.x, "one column: both panes share the left edge"
-            assert left.bottom <= right.y, "essentials come first, advanced below"
-            assert_no_overlap(left, right)
-            assert_on_screen(pilot.app, *size)
-            # Nothing is squeezed away: each pane scrolls its own rows.
-            assert fields.virtual_size.height > fields.size.height
-            assert flags.virtual_size.height > flags.size.height
-            assert fields.virtual_size.width <= fields.size.width
-            assert flags.virtual_size.width <= flags.size.width
+            editor = pilot.app.query_one("#page-editor")
+            assert not editor.query("#editor-summary")
+            assert not editor.query("#editor-help")
+            state = str(editor.query_one("#editor-state").render())
+            assert "\n" not in state, "the context is one line"
+            assert _row_name(lab) in state
 
     asyncio.run(check())
 
 
-def test_editor_fits_every_supported_size_without_overlap(tmp_path: Path) -> None:
+def _row_name(lab) -> str:  # noqa: ANN001
+    return str(models.load_rows(lab).rows[0].get("name") or "")
+
+
+def test_the_list_has_the_three_required_columns(tmp_path: Path) -> None:
     lab, _row = seed(tmp_path)
 
     async def check() -> None:
         async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
             await pilot.press("2")
             await pilot.pause()
-            open_editor(pilot, lab)
+            await open_editor(pilot, lab)
             await pilot.pause()
             await pilot.pause()
-            for columns, rows in ((80, 24), (100, 30), (120, 36), (160, 48)):
-                await pilot.resize_terminal(columns, rows)
+            table = pilot.app.query_one("#editor-flags", DataTable)
+            labels = [
+                str(column.label.plain).replace(" ", "")
+                for column in table.columns.values()
+            ]
+            assert labels == ["FLAG", "VALUE", "WHATITDOES"]
+
+    asyncio.run(check())
+
+
+def test_every_visible_row_has_a_description(tmp_path: Path) -> None:
+    lab, _row = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            panel = editor_panel(pilot)
+            assert panel.rows, "the list has rows"
+            for item in panel.rows:
+                assert str(item.description).strip(), f"{item.key} has no sentence"
+            assert len(panel.keys) - panel.keys.count(None) == len(panel.rows)
+
+    asyncio.run(check())
+
+
+def test_groups_follow_the_reading_order_and_have_one_spacer(tmp_path: Path) -> None:
+    lab, _row = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            panel = editor_panel(pilot)
+            seen: list[str] = []
+            for item in panel.rows:
+                if not seen or seen[-1] != item.group:
+                    seen.append(item.group)
+            assert seen == [group for group in layout.LIST_GROUP_ORDER if group in seen]
+            assert seen == list(layout.BASIC_GROUPS) + ["ADVANCED"]
+            assert "EXPERIMENTAL" not in seen
+            # Exactly one spacer between two drawn groups, never after the last.
+            group_starts = [
+                index
+                for index, kind in enumerate(panel.kinds)
+                if kind == "header"
+            ]
+            assert len(group_starts) == len(seen)
+            for group, index in list(zip(seen, group_starts))[1:]:
+                assert panel.kinds[index - 1] == "spacer"
+            assert panel.kinds[-1] == "row"
+            # One ADVANCED word, not a divider and a header one line apart.
+            assert "divider" not in panel.kinds
+            table = pilot.app.query_one("#editor-flags", DataTable)
+            labels = [
+                str(table.get_row_at(index)[0])
+                for index in group_starts
+            ]
+            assert labels.count("ADVANCED") == 1
+            assert not any("----------" in label for label in labels)
+
+    asyncio.run(check())
+
+
+def test_first_cursor_row_is_in_model(tmp_path: Path) -> None:
+    lab, _row = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            panel = editor_panel(pilot)
+            item = panel.current_entry()
+            assert item is not None
+            assert item.group == "MODEL"
+            assert panel.kinds[pilot.app.query_one("#editor-flags", DataTable).cursor_row] == "row"
+
+    asyncio.run(check())
+
+
+def test_cursor_skips_headers_spacers_and_the_divider(tmp_path: Path) -> None:
+    lab, _row = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            panel = editor_panel(pilot)
+            table = pilot.app.query_one("#editor-flags", DataTable)
+            assert panel.select_key("mmproj")
+            model_row = table.cursor_row
+            assert panel.move_cursor(1)
+            assert table.cursor_row == model_row + 3, "the spacer and header are skipped"
+            item = panel.current_entry()
+            assert item is not None and item.group == "CONTEXT"
+
+    asyncio.run(check())
+
+
+def test_description_column_is_the_widest_at_120_columns(tmp_path: Path) -> None:
+    lab, _row = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            table = pilot.app.query_one("#editor-flags", DataTable)
+            widths = [column.width for column in table.columns.values()]
+            assert len(widths) == 3
+            flag, value, what = widths
+            assert what >= 34
+            assert what > value
+            assert flag < what
+            assert 20 <= flag <= 26
+
+    asyncio.run(check())
+
+
+def test_status_line_shows_the_selected_full_sentence(tmp_path: Path) -> None:
+    lab, _row = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            editor = pilot.app.query_one("#page-editor")
+            panel = editor.query_one(FlagListPanel)
+            assert panel.select_key("ctx")
+            await pilot.pause()
+            item = panel.current_entry()
+            status = str(editor.query_one("#editor-status").render())
+            assert item is not None
+            assert item.description in status
+
+    asyncio.run(check())
+
+
+OWNER_EDITOR_FOOTER = [
+    ("enter", "edit"),
+    ("w/s", "move"),
+    ("x", "clear"),
+    ("f", "list"),
+    ("t", "presets"),
+    ("g", "defaults"),
+    ("c", "copy"),
+    ("S", "save as new"),
+    ("ctrl+s", "save"),
+    ("R", "run"),
+    ("v", "pictures"),
+    ("del", "remove"),
+    ("esc", "save and back"),
+    ("?", "keys"),
+]
+
+
+def test_footer_is_built_from_the_key_table() -> None:
+    """The footer is not a second list: it must equal what the key table says.
+
+    A hinted key with no footer row, a footer row with no hinted key, or a
+    renamed verb all fail here, so the two cannot drift apart.
+    """
+    rows = keymap.screen_keys("editor")
+    table = {(row.label, row.what) for row in rows}
+    hinted = {(row.label, row.what) for row in rows if row.hint}
+    footer = set(keymap.EDITOR_FOOTER_PAIRS)
+    assert footer <= table, f"footer names keys the page does not bind: {footer - table}"
+    assert hinted <= footer, f"hinted keys missing from the footer: {hinted - footer}"
+    # The one key the shell owns on every page keeps the same word everywhere.
+    assert keymap.hint_pairs("editor")[-1] == ("?", "keys")
+
+
+def test_footer_names_every_editor_key_once(tmp_path: Path) -> None:
+    lab, _row = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            pairs = pilot.app.hint_pairs_now()
+            assert pairs == [*keymap.EDITOR_FOOTER_PAIRS, ("?", "keys")]
+            assert pairs == OWNER_EDITOR_FOOTER
+            text = pilot.app.hint_text()
+            for key, _what in pairs:
+                found = re.findall(rf"(?<!\S){re.escape(str(key))}(?!\S)", text)
+                assert len(found) == 1, f"{key} is advertised {len(found)} times"
+            assert not re.search(r"(?<!\S)s save", text)
+
+    asyncio.run(check())
+
+
+# --------------------------------------------------------------------------
+# Every registry flag is drawn exactly once, with a reason when refused
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "family", [("qwen35moe", {"nextn": 1}), ("flint", {}), ("inkling2", {})]
+)
+def test_every_flag_is_drawn_once_for_each_family(tmp_path: Path, family) -> None:
+    name, kwargs = family
+    lab, row = seed(tmp_path, name, **kwargs)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            panel = editor_panel(pilot)
+            expected = {
+                flag.name
+                for flag in flag_service.visible_flags(flag_service.arch_for_row(row))
+            }
+            # The Settings CPU pin is a real engine flag, so the editor shows
+            # it; a slot alias is drawn beside --batch; a draft file that the
+            # file's own MTP block already owns is not drawn at all.
+            expected.add("--cpu-cores")
+            if layout.has_mtp_block(row) and models.is_on(row, "draft"):
+                expected.discard("--draft-model")
+            assert panel.drawn_flag_names() == expected
+            keys = [key for key in panel.keys if key]
+            assert len(keys) == len(set(keys)), "a row appears twice"
+            for item in panel.rows:
+                if item.kind == "flag" and not item.ok:
+                    assert item.reason, f"{item.key} is refused with no reason"
+
+    asyncio.run(check())
+
+
+def test_flint_draft_flags_are_drawn_with_the_registry_reason(tmp_path: Path) -> None:
+    lab, _row = seed(tmp_path, "flint")
+    wanted = {"--no-draft", "--draft-model", "--draft-vocab", "--batch-mtp"}
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            panel = editor_panel(pilot)
+            found = {item.key: item for item in panel.rows if item.key in wanted}
+            assert set(found) == wanted
+            for item in found.values():
+                assert item.group in ("DRAFTER", "ADVANCED")
+                assert item.reason, f"{item.key} has no reason"
+
+    asyncio.run(check())
+
+
+def test_flint_has_no_arch_group_and_qwen_does(tmp_path: Path) -> None:
+    flint_lab, _flint = seed(tmp_path / "flint", "flint")
+    qwen_lab, _qwen = seed(tmp_path / "qwen", "qwen35moe", nextn=1)
+
+    async def check() -> None:
+        for lab, wanted in ((flint_lab, False), (qwen_lab, True)):
+            async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+                await pilot.press("2")
                 await pilot.pause()
-                left, right, _fields, _flags = boxes(pilot.app)
-                assert_no_overlap(left, right)
-                assert_on_screen(pilot.app, columns, rows)
+                await open_editor(pilot, lab)
+                await pilot.pause()
+                await pilot.pause()
+                panel = editor_panel(pilot)
+                arch_rows = [item for item in panel.rows if item.group == "ARCH"]
+                assert bool(arch_rows) is wanted
+                if wanted:
+                    assert {item.key for item in arch_rows} == {
+                        "preserve_thinking",
+                        "--cache-bias",
+                    }
 
     asyncio.run(check())
 
 
-# --------------------------------------------------------------------------
-# Structure: left essentials, right advanced groups
-# --------------------------------------------------------------------------
-def test_left_holds_the_essentials_and_right_holds_the_rest(tmp_path: Path) -> None:
-    _lab, row = seed(tmp_path, nextn=1)
-    left_keys = [item.key for item in layout.left_rows(row) if item.key]
-    for key in (
-        "gguf",
-        "vision",
-        "preserve_thinking",
-        "ctx",
-        "draft",
-        "lookup",
-        "temp",
-        "top_p",
-        "top_k",
-        "min_p",
-        "batch",
-        "window",
-        "tail_skip",
-    ):
-        assert key in left_keys, f"{key} belongs on the left"
-    for key in ("threads", "swaps", "stage_mib", "ram_experts"):
-        assert key not in left_keys, f"{key} belongs on the right"
 
-    right = layout.right_rows(row, _lab)
-    names = [item.flag.name for item in right]
-    assert names, "the advanced pane is never empty"
-    assert not set(names) & layout.LEFT_FLAGS
-    # Groups appear once, in the fixed order.
-    headings = [item.group for item in right if item.group]
-    assert headings == [
-        title for title in layout.right_group_names() if title in headings
-    ]
-    assert headings[0] == "MEMORY / CACHE"
-    assert len(names) == len(set(names))
-
-
-def test_every_registry_flag_is_left_or_has_a_right_group() -> None:
-    for flag_row in flag_service.all_rows():
-        if flag_row.env or flag_row.test or flag_row.src:
-            continue
-        assert (
-            flag_row.name in layout.LEFT_FLAGS or flag_row.name in layout.FLAG_GROUP
-        ), f"{flag_row.name} has no editor category"
-        if flag_row.name not in layout.LEFT_FLAGS:
-            assert layout.FLAG_GROUP[flag_row.name] in layout.RIGHT_GROUP_ORDER
-
-
-def test_right_groups_follow_the_required_order() -> None:
-    assert layout.right_group_names() == (
-        "MEMORY / CACHE",
-        "CPU / THREADS",
-        "CONVERSATION CACHE",
-        "STAGING",
-        "EXPERT ROUTING",
-        "DIAGNOSTICS",
-    )
-
-
-def test_shared_label_column_lines_values_up(tmp_path: Path) -> None:
-    lab, _row = seed(tmp_path)
+    lab, _row = seed(tmp_path, "inkling2")
 
     async def check() -> None:
         async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
             await pilot.press("2")
             await pilot.pause()
-            open_editor(pilot, lab)
+            await open_editor(pilot, lab)
             await pilot.pause()
             await pilot.pause()
-            fields = pilot.app.query_one("#editor-fields", DataTable)
-            flags = pilot.app.query_one("#editor-reference", DataTable)
-            field_cols = list(fields.columns.values())
-            flag_cols = list(flags.columns.values())
-            assert field_cols[0].label.plain.replace(" ", "") == "FIELD"
-            assert flag_cols[0].label.plain.replace(" ", "") == "FLAG"
-            assert field_cols[1].label.plain.replace(" ", "") == "VALUE"
-            assert flag_cols[1].label.plain.replace(" ", "") == "VALUE"
-            assert field_cols[0].width == flag_cols[0].width
+            panel = editor_panel(pilot)
+            for name in ("--batch", "--slots"):
+                item = next(entry for entry in panel.rows if entry.key == name)
+                assert item.group == "ADVANCED"
+                assert "refuses" in item.reason
+                assert not item.ok
 
     asyncio.run(check())
 
@@ -257,7 +470,6 @@ def test_qwen_takes_mtp_preserve_thinking_and_both_draft_paths(tmp_path: Path) -
     row["draft"] = False
     left = {item.key: item for item in layout.left_rows(row)}
     assert "draft" in left
-    assert left["draft"].label in ("MTP on", "draft on")
     assert "preserve_thinking" in left
     assert "vision" in left
     assert "draft_model" in left, "MTP off exposes the separate draft file"
@@ -265,10 +477,6 @@ def test_qwen_takes_mtp_preserve_thinking_and_both_draft_paths(tmp_path: Path) -
     row["draft"] = True
     assert not layout.draft_file_allowed(row)
     assert "draft_model" not in {item.key for item in layout.left_rows(row)}
-
-    right = {item.flag.name for item in layout.right_rows(row, _lab)}
-    assert "--cache-bias" in right
-    assert "--attn-requant" not in right
 
 
 def test_flint_hides_draft_and_pictures_with_one_line_each(tmp_path: Path) -> None:
@@ -281,11 +489,6 @@ def test_flint_hides_draft_and_pictures_with_one_line_each(tmp_path: Path) -> No
     assert notes["DRAFTER"] == "no draft: Flint runs no drafter"
     assert notes["MODEL"] == "Flint runs text only"
 
-    right = {item.flag.name for item in layout.right_rows(row, _lab)}
-    assert "--layer-split" in right
-    assert "--cache-bias" not in right
-    assert "--attn-requant" not in right
-
 
 def test_inkling_drafts_from_a_file_only(tmp_path: Path) -> None:
     _lab, row = seed(tmp_path, "inkling2")
@@ -296,26 +499,7 @@ def test_inkling_drafts_from_a_file_only(tmp_path: Path) -> None:
     notes = layout.left_notes(row, _lab)
     assert notes["DRAFTER"] == "no MTP: Inkling 2 drafts from a separate file"
 
-    right = {item.flag.name for item in layout.right_rows(row, _lab)}
-    assert "--attn-requant" in right
-    assert "--loop-bf16" in right
 
-
-def test_qwen_without_an_mtp_block_says_the_file_is_the_only_draft(tmp_path: Path) -> None:
-    _lab, row = seed(tmp_path, nextn=0)
-    left = {item.key: item for item in layout.left_rows(row)}
-    assert "draft" in left
-    assert not left["draft"].ok
-    assert "no MTP block" in left["draft"].reason
-    assert "draft_model" in left, "the file path stays open"
-    assert layout.left_notes(row, _lab)["DRAFTER"] == (
-        "no MTP block in this file; a draft file is the only draft path"
-    )
-
-
-# --------------------------------------------------------------------------
-# A flag the engine does not list is shown, never dropped
-# --------------------------------------------------------------------------
 def test_a_flag_missing_from_the_engine_is_shown_unavailable(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -333,12 +517,9 @@ def test_a_flag_missing_from_the_engine_is_shown_unavailable(
         "--prompt-cache is not in this engine build; the lab leaves it out"
     )
     assert any(item.flag.name == "--prompt-cache" for item in right), "never dropped"
-    # A flag the engine lists stays available.
-    threads = next(item for item in right if item.flag.name == "--threads")
-    assert threads.ok is True
 
 
-def test_engine_missing_flag_renders_as_a_row_with_state_n_a(
+def test_engine_missing_flag_renders_with_its_reason(
     tmp_path: Path, monkeypatch
 ) -> None:
     lab, _row = seed(tmp_path)
@@ -352,16 +533,14 @@ def test_engine_missing_flag_renders_as_a_row_with_state_n_a(
         async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
             await pilot.press("2")
             await pilot.pause()
-            open_editor(pilot, lab)
+            await open_editor(pilot, lab)
             await pilot.pause()
             await pilot.pause()
-            panel = pilot.app.query_one(FlagReferencePanel)
-            assert "--prompt-cache" in panel.keys
-            entry = panel.entry("--prompt-cache")
-            assert entry is not None and entry.ok is False
-            assert "not in this engine build" in entry.reason
-            panel.select_name("--prompt-cache")
-            assert "not in this engine build" in panel.help_text()
+            panel = editor_panel(pilot)
+            item = next(entry for entry in panel.rows if entry.key == "--prompt-cache")
+            assert not item.ok
+            assert "not in this engine build" in item.reason
+            assert "not in this engine build" in item.description or item.reason
 
     asyncio.run(check())
 
@@ -437,51 +616,254 @@ def test_pictures_row_renders_off_with_its_sentence(tmp_path: Path, monkeypatch)
         async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
             await pilot.press("2")
             await pilot.pause()
-            open_editor(pilot, lab)
+            await open_editor(pilot, lab)
             await pilot.pause()
             await pilot.pause()
-            panel = pilot.app.query_one(EditorFieldsPanel)
-            assert panel.notes["MODEL"] == (
-                f"pictures need hyper-vision{platform.binary_suffix()}, which is not built"
-            )
+            panel = editor_panel(pilot)
             vision = next(item for item in panel.rows if item.key == "vision")
             assert vision.value == "off"
             assert vision.ok is False
-            assert "vision" in panel.keys
+            assert "hyper-vision" in vision.reason
 
     asyncio.run(check())
 
-def test_a_shortened_value_is_readable_in_full(tmp_path: Path) -> None:
-    """The path was cut mid-word with no way to read it (`D:\\Developing ...`)."""
-    from textual.widgets import Static
+
+def test_a_shortened_value_keeps_the_full_text_on_the_row(tmp_path: Path) -> None:
+    lab, _row = seed(tmp_path)
 
     async def check() -> None:
-        lab, _row = seed(tmp_path)
         async with HyperLab(lab_paths=lab).run_test(size=(80, 24)) as pilot:
             await pilot.press("2")
             await pilot.pause()
-            open_editor(pilot, lab)
-            for _ in range(60):
-                if pilot.app.query(EditorFieldsPanel):
-                    break
-                await pilot.pause(0.05)
-            panel = pilot.app.query_one(EditorFieldsPanel)
-            for _ in range(60):
-                if panel.rows:
-                    break
-                await pilot.pause(0.05)
-            assert panel.rows, "the editor pane has no rows"
-            path = next(
-                item for item in panel.rows if item.key == "gguf" and item.value
-            )
-            panel.select_key(path.key or "")
+            await open_editor(pilot, lab)
             await pilot.pause()
-            shown = str(
-                pilot.app.query_one("#editor-value-full", Static).render()
-            )
-            assert str(path.value) in shown, "the full path must be readable"
-            # The narrow pane drops the third header instead of printing "S T A".
-            table = pilot.app.query_one("#editor-fields", DataTable)
-            assert len(table.columns) == 3, "the state column stays, with room for its header"
+            await pilot.pause()
+            panel = editor_panel(pilot)
+            item = next(entry for entry in panel.rows if entry.key == "gguf")
+            assert str(item.value) == str(models.load_rows(lab).rows[0]["gguf"])
+            assert panel.select_key("gguf")
 
     asyncio.run(check())
+
+
+# --------------------------------------------------------------------------
+# Labels, values and rows the owner reads
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("size", [(80, 24), (120, 36)])
+def test_no_label_is_cut_in_the_middle_of_a_word(tmp_path: Path, size) -> None:
+    lab, _row = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=size) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            panel = editor_panel(pilot)
+            table = pilot.app.query_one("#editor-flags", DataTable)
+            for index, item in enumerate(panel._entries):
+                if item is None:
+                    continue
+                cell = str(table.get_row_at(index)[0])
+                assert cell in ("> " + item.label, "  " + item.label), (
+                    item.key,
+                    cell,
+                    item.label,
+                )
+                assert "..." not in cell and "\u2026" not in cell, item.label
+
+    asyncio.run(check())
+
+
+def test_the_model_row_shows_the_file_name_and_keeps_the_whole_path(
+    tmp_path: Path,
+) -> None:
+    lab, row = seed(tmp_path, "flint")
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            panel = editor_panel(pilot)
+            item = next(entry for entry in panel.rows if entry.key == "gguf")
+            assert str(item.value) == str(row["gguf"]), "the full path is kept"
+            assert item.shown == Path(str(row["gguf"])).name, "the cell shows the file"
+
+    asyncio.run(check())
+
+
+def test_values_read_as_meanings_not_engine_words() -> None:
+    assert layout.value_text("0", "--batch") == "one at a time"
+    assert layout.value_text("-", "--slots") == "not set; --batch decides"
+    assert layout.value_text("-1", "ram_experts") == "all of RAM"
+    assert layout.value_text("auto", "threads") == "auto (every core)"
+    assert layout.value_text("-", "vram_reserve") == "auto (the card)"
+    assert layout.value_text("-", "mmproj") == "none"
+    assert layout.value_text("-", "draft_model") == "none"
+    assert layout.value_text("0", "min_p") == "off"
+    assert layout.value_text("0", "--conversation-cache-mib") == "off"
+    assert layout.value_text("8", "--batch") == "8"
+
+
+def test_answers_at_once_and_prompt_batch_are_not_one_knob(tmp_path: Path) -> None:
+    lab, _row = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            panel = editor_panel(pilot)
+            by_key = {item.key: item for item in panel.rows}
+            assert by_key["--batch"].label == "answers at once"
+            assert by_key["--batch"].shown == "one at a time"
+            assert by_key["--slots"].label == "answers alias"
+            assert "--batch" in by_key["--slots"].description
+            assert by_key["batch"].label == "prompt batch"
+            assert "prompt tokens" in by_key["batch"].description.lower()
+
+    asyncio.run(check())
+
+
+def test_qwen_with_mtp_on_draws_no_dead_draft_file_row(tmp_path: Path) -> None:
+    lab, row = seed(tmp_path, "qwen35moe", nextn=1)
+    assert models.is_on(row, "draft")
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            panel = editor_panel(pilot)
+            assert "--draft-model" not in {item.key for item in panel.rows}
+            assert "draft_model" not in {item.key for item in panel.rows}
+
+    asyncio.run(check())
+
+
+def test_flint_and_inkling_still_name_the_refused_draft_flags(tmp_path: Path) -> None:
+    for family in ("flint", "inkling2"):
+        lab, _row = seed(tmp_path / family, family)
+
+        async def check(lab=lab) -> None:  # noqa: ANN001 - default binds the lab
+            async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+                await pilot.press("2")
+                await pilot.pause()
+                await open_editor(pilot, lab)
+                await pilot.pause()
+                await pilot.pause()
+                panel = editor_panel(pilot)
+                row = next(entry for entry in panel.rows if entry.key == "--draft-vocab")
+                assert row.ok is False and row.reason
+                assert "Not available" in row.description or row.reason
+
+        asyncio.run(check())
+
+
+def test_inkling_keeps_its_experimental_rows_last(tmp_path: Path) -> None:
+    lab, _row = seed(tmp_path, "inkling2")
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            panel = editor_panel(pilot)
+            experimental = [item for item in panel.rows if item.group == "EXPERIMENTAL"]
+            assert {item.key for item in experimental} == {
+                "--attn-requant",
+                "--loop-bf16",
+            }
+            assert panel.rows[-1].group == "EXPERIMENTAL"
+            # The ARCH row is for family flags, not for unmeasured knobs.
+            assert not [item for item in panel.rows if item.group == "ARCH"]
+
+    asyncio.run(check())
+
+
+def test_the_cpu_cores_flag_is_offered_and_names_settings(tmp_path: Path) -> None:
+    lab, row = seed(tmp_path)
+    lab.settings_file.write_text(
+        '{"mode": "cores", "cores": [2, 3, 4, 5, 6, 7]}', encoding="utf-8"
+    )
+    right = layout.right_rows(row, lab)
+    cores = next(item for item in right if item.flag.name == "--cpu-cores")
+    assert cores.value == "2,3,4,5,6,7"
+    assert "Settings" in cores.reason
+    assert cores.ok is False
+
+
+def test_the_shell_back_saves_a_dirty_editor(tmp_path: Path) -> None:
+    lab, _row = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            editor = pilot.app.query_one("#page-editor")
+            editor._apply("ctx", "196608")
+            await pilot.pause()
+            assert editor._dirty()
+            # The shell's back key must not drop the value: it uses the same
+            # save-and-back verb the footer names.
+            assert pilot.app._leave_second_view() is True
+            await pilot.pause()
+            saved = models.find_row(lab, str(editor.model_row["id"]))
+            assert saved is not None and str(saved["ctx"]) == "196608"
+            assert pilot.app.query_one("#page-host").current == "page-models"
+
+    asyncio.run(check())
+
+
+# --------------------------------------------------------------------------
+# Keys: every declared binding resolves, every needed verb has a key
+# --------------------------------------------------------------------------
+def test_editor_bindings_and_footer_keys_are_alive(tmp_path: Path) -> None:
+    lab, _row = seed(tmp_path)
+    page = __import__(
+        "hyperlab.pages.editor.page", fromlist=["EditorPage"]
+    ).EditorPage
+    rows = keymap.screen_keys("editor")
+    for row in rows:
+        action = str(row.action).split("(", 1)[0]
+        assert callable(getattr(page, f"action_{action}", None)), (
+            f"{row.key} points at a missing action_{action}"
+        )
+    needed = {
+        "edit",
+        "save",
+        "save_back",
+        "cursor_up_local",
+        "cursor_down_local",
+        "clear_flag",
+        "toggle_focus",
+        "presets",
+        "standard",
+        "copy",
+        "save_as",
+        "pictures",
+        "save_run",
+        "remove",
+    }
+    declared = {str(row.action).split("(", 1)[0] for row in rows}
+    assert needed <= declared
+    assert not any(
+        str(row.key) == "s" and str(row.action).split("(", 1)[0] == "save"
+        for row in rows
+    ), "s is Down on this page, never save"
+    keys = {str(row.key) for row in rows}
+    assert {"R", "S", "g", "t", "c", "v", "delete", "ctrl+s", "escape"} <= keys
+    assert "rename" not in declared

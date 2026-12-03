@@ -109,6 +109,9 @@ def test_the_server_feed_and_the_logs_viewer_share_one_row_shape() -> None:
         " ready  http://127.0.0.1:8080/v1",
         "2026-12-02 23:41:02  read  8,192 / 8,192  12.4 s  661 tok/s",
         "fatal: out of memory",
+        "[hyper] prefill  2,000t/s 1s",
+        "[hyper] decode   170t/s   2s",
+        "[hyper] drafts   182 of 200 91%",
     )
     for sample in samples:
         assert server_line_view.kind_of(sample) == kind_of(sample)
@@ -116,6 +119,32 @@ def test_the_server_feed_and_the_logs_viewer_share_one_row_shape() -> None:
             sample, "sand", width=60
         ).plain
     assert server_line_view.KIND_ROLE == KIND_ROLE
+
+
+def test_a_hyper_line_reaches_the_feed_unchanged() -> None:
+    for line in ("[hyper] prefill  2,000t/s 1s",
+                 "[hyper] decode   170t/s   2s",
+                 "[hyper] drafts   182 of 200 91%"):
+        text = server_line_view.line_text(line, "sand", width=80)
+        assert text.plain.endswith(line), text.plain
+
+
+def test_hyper_numbers_use_the_theme_accent_for_all_four_themes() -> None:
+    line = "[hyper] decode   170t/s 4s"
+
+    def covers(text, index: int, style: str) -> bool:
+        return any(span.start <= index < span.end and span.style == style for span in text.spans)
+
+    for theme in palette.THEME_ORDER:
+        text = line_text(line, theme, width=80)
+        start = text.plain.index("[hyper]")
+        assert covers(text, start, palette.colour(theme, "muted"))
+        rate = text.plain.index("170", start)
+        assert covers(text, rate, palette.colour(theme, "accent"))
+        second = text.plain.index("4s", start)
+        assert covers(text, second, palette.colour(theme, "accent"))
+        label = text.plain.index("decode", start)
+        assert not covers(text, label, palette.colour(theme, "accent"))
 
 
 # --------------------------------------------------------------------------
@@ -218,7 +247,7 @@ def _running_service(tmp_path: Path):
     return svc
 
 
-def test_the_server_page_shows_one_fact_per_aligned_row(tmp_path: Path) -> None:
+def test_the_server_page_shows_one_status_line_and_the_log(tmp_path: Path) -> None:
     svc = _running_service(tmp_path)
     page = ServerPage(svc, id="page-server", classes="page")
 
@@ -228,23 +257,12 @@ def test_the_server_page_shows_one_fact_per_aligned_row(tmp_path: Path) -> None:
             page.reload()
             await pilot.pause()
             plain = str(page.query_one("#server-state").render())
-            lines = plain.splitlines()
-            labels = [line.split(" ", 1)[0] for line in lines if line.strip()]
-            assert labels == [
-                "State",
-                "Model",
-                "Port",
-                "Context",
-                "Uptime",
-                "Endpoint",
-                "Newest",
-            ], plain
-            for line in lines[1:]:
-                assert line[LABEL_WIDTH - 1] == " ", line
-            assert "127.0.0.1:8099" in plain
-            activity = str(page.query_one("#server-activity").render())
-            assert "prefill" in activity and "decode" in activity
-            assert "n/a" in activity  # no tokens/cache/hit line was written
+            assert len(plain.splitlines()) == 1, plain
+            assert "131,072" in plain, plain
+            assert "http://127.0.0.1:8099/" in plain, plain
+            assert "last engine line" in plain, plain
+            assert page.feed_panel.display
+            assert page.feed_panel.size.height >= page.size.height // 2
 
     run(check())
 

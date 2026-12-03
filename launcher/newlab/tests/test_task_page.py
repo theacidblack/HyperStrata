@@ -154,6 +154,21 @@ def test_task_page_renders_at_both_sizes() -> None:
     asyncio.run(check((80, 24)))
 
 
+def test_the_task_line_labels_the_elapsed_number() -> None:
+    """A bare "0.2 s" under the title is a number with no label."""
+    page = TaskPage(running_model(), id="page-task", classes="page")
+
+    async def check() -> None:
+        async with Host(page).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            note = str(page.query_one("#task-note").render())
+            assert "elapsed" in note, note
+
+    asyncio.run(check())
+
+
 def test_engine_percentage_comes_only_from_the_engine_line() -> None:
     assert engine_percent(["load: 42% (warm)"]) == (42, "warm")
     assert engine_percent(["load: 7% (weights)"]) == (7, "weights")

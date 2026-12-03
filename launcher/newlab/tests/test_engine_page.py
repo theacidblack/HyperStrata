@@ -227,6 +227,10 @@ def test_p_and_i_open_the_pickers_and_apply(tmp_path: Path) -> None:
             page.host = fake_host()
             page.reload()
             page.focus()
+            # The shell owns the level: page keys act only once Enter opened
+            # the page from the tab row.
+            app.set_level("page")
+            await pilot.pause()
             await pilot.press("p")
             await pilot.pause()
             assert type(app.screen).__name__ == "MultiPick"

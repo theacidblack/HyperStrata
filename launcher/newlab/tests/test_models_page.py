@@ -295,7 +295,7 @@ def test_an_empty_scan_keeps_its_reason_and_the_next_key_on_screen(tmp_path: Pat
             note = str(page.query_one("#models-empty-note").render())
             assert "llama" in note
             assert "N adds a launcher" in note
-            assert "O scans" in note
+            assert "O opens Setup" in note
 
     run(check())
 
@@ -713,6 +713,119 @@ def test_v_asks_before_it_writes_the_pictures_switch(tmp_path: Path) -> None:
             await pilot.press("escape")
             await pilot.pause()
             assert lab.runtime_models_file.read_text(encoding="utf-8") == before
+
+    run(check())
+
+
+def test_a_scan_that_found_nothing_keeps_its_reason_under_the_list(
+    tmp_path: Path,
+) -> None:
+    lab = seed(tmp_path)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            result = page.scan(str(empty))
+            await pilot.pause(0.2)
+            assert result.ok is False
+            note = page.query_one("#models-note")
+            assert note.display is True
+            text = str(note.render())
+            assert "no model files" in text
+            assert "press o" in text
+
+    run(check())
+
+
+def test_the_detail_says_the_tokenizer_is_built_on_the_first_start(
+    tmp_path: Path,
+) -> None:
+    lab = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            detail = str(page.query_one("#models-detail").render())
+            assert detail.startswith("file ok")
+            assert "tokenizer" in detail and "first start" in detail
+
+    run(check())
+
+
+def test_a_file_with_no_tokenizer_shows_refused_and_why(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    model = write_gguf(tmp_path / "No-Tokens.gguf", "qwen35moe", vocab=0)
+    write_catalog(
+        lab,
+        [
+            {
+                "id": "no-tokens",
+                "name": "No tokens",
+                "title": "No tokens",
+                "family": "qwen36",
+                "arch": "qwen35moe",
+                "gguf": str(model),
+                "ctx": models.CTX_MIN,
+            }
+        ],
+    )
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            table = page.query_one("#models-table")
+            assert table.get_row_at(0)[3].plain == "refused"
+            detail = str(page.query_one("#models-detail").render())
+            assert "tokenizer" in detail
+            assert "press p" in detail
+
+    run(check())
+
+
+def test_the_empty_picker_names_the_key_that_types_a_path(tmp_path: Path) -> None:
+    from hyperlab.pages.models.picker import GgufPickerScreen
+
+    lab = make_lab(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            picker = GgufPickerScreen([])
+            pilot.app.push_screen(picker)
+            await pilot.pause()
+            foot = str(picker.query_one("#gguf-foot").render())
+            assert "press m" in foot
+            assert "path" in foot
+            await pilot.press("escape")
+            await pilot.pause()
+
+    run(check())
+
+
+def test_the_picker_names_the_file_not_its_whole_path(tmp_path: Path) -> None:
+    from hyperlab.pages.models.picker import GgufPickerScreen
+
+    lab = seed(tmp_path)
+    files = models.discovered_files(lab)
+    file = next(item for item in files if item.ok)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            picker = GgufPickerScreen(files)
+            pilot.app.push_screen(picker)
+            await pilot.pause()
+            foot = str(picker.query_one("#gguf-foot").render())
+            assert file.name in foot
+            assert str(Path(file.path).parent) not in foot
+            await pilot.press("escape")
+            await pilot.pause()
 
     run(check())
 

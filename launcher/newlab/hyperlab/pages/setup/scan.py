@@ -160,6 +160,16 @@ def _size(path: Path) -> int:
         return 0
 
 
+def new_count(lab: catalog.LabPaths, findings: Iterable[Finding]) -> int:
+    """How many supported findings are not in the catalog yet."""
+    known = {
+        str(row.get("gguf") or "").lower()
+        for row in models.load_rows(lab).rows
+        if row.get("gguf")
+    }
+    return sum(1 for item in findings if item.ok and item.path.lower() not in known)
+
+
 def save(lab: catalog.LabPaths, findings: Iterable[Finding]) -> SaveOutcome:
     """Append only supported files; an existing row is never overwritten."""
     current = models.load_rows(lab)
@@ -178,7 +188,9 @@ def save(lab: catalog.LabPaths, findings: Iterable[Finding]) -> SaveOutcome:
             continue
         header = discovery.header_for(finding.path)
         try:
-            row = models.row_from_header(header, taken)
+            # The one add path, so a scan and the Models picker produce the
+            # same launcher: family preset, file context, KV and args map.
+            row = models.launcher_row(lab, header, taken)
         except ValueError as exc:
             skipped.append((finding.path, str(exc)))
             continue
@@ -254,6 +266,7 @@ __all__ = [
     "browse_roots",
     "folders_file",
     "list_folders",
+    "new_count",
     "remove_folder",
     "save",
     "save_folders",

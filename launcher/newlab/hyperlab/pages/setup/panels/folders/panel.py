@@ -20,7 +20,8 @@ class FoldersPanel(Panel):
     def __init__(self, **kwargs) -> None:
         super().__init__(
             "Folders",
-            "A or I adds a folder, T or M types a path, X removes one, B browses.",
+            "A or I adds a folder, T or M types a path, X removes one, B browses. "
+            "S saves the supported files as launchers.",
             **kwargs,
         )
         self.rows: list[FolderRow] = []

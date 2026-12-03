@@ -1,4 +1,4 @@
-"""Header reader, scan, catalog, editor and pickers against temp GGUF stubs."""
+﻿"""Header reader, scan, catalog, editor and pickers against temp GGUF stubs."""
 
 from __future__ import annotations
 
@@ -20,8 +20,7 @@ from gguf_stub import write_gguf  # noqa: E402
 from hyperlab import catalog  # noqa: E402
 from hyperlab.app import HyperLab  # noqa: E402
 from hyperlab.pages.models.panels.model_table.panel import ModelTablePanel  # noqa: E402
-from hyperlab.pages.editor.panels.editor_fields.panel import EditorFieldsPanel  # noqa: E402
-from hyperlab.pages.editor.panels.flag_reference.panel import FlagReferencePanel  # noqa: E402
+from hyperlab.pages.editor.panels.flag_list.panel import FlagListPanel  # noqa: E402
 from hyperlab.services import gguf, models, runconfig  # noqa: E402
 
 
@@ -542,7 +541,7 @@ def test_auto_launchers_count_and_no_overwrite(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 # 8. Editor: flag pane, KV note, middle ellipsis
 # --------------------------------------------------------------------------
-def test_editor_flag_pane_clears_applies_and_shows_help(tmp_path: Path) -> None:
+def test_editor_flag_row_clears_applies_and_shows_its_sentence(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
     write_gguf(tmp_path / "models" / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
     models.scan_folder(lab, str(tmp_path / "models"))
@@ -554,33 +553,32 @@ def test_editor_flag_pane_clears_applies_and_shows_help(tmp_path: Path) -> None:
             page = pilot.app.query_one("#page-models")
             row = models.load_rows(lab).rows[0]
             page.open_editor(str(row["id"]))
-            await pilot.pause()
-            await pilot.pause()
+            await wait_editor(pilot)
             editor = pilot.app.query_one("#page-editor")
-            panel = editor.query_one(FlagReferencePanel)
+            panel = editor.query_one(FlagListPanel)
             assert len(panel.rows) > 5
-            kinds = {flag.editor_kind for flag in panel.rows}
-            assert kinds <= {"switch", "step", "field", "text"}
+            kinds = {item.kind for item in panel.rows}
+            assert kinds <= {"field", "flag"}
 
-            panel.select_name("--temperature")
-            help_text = panel.help_text()
-            assert "default" in help_text
-            assert "sampling" in help_text
+            assert panel.select_key("--temperature")
+            item = panel.current_entry()
+            assert item is not None and item.description
+            assert "temperature" in item.description.lower()
 
-            editor._focus = "flags"
-            editor._apply_flag(panel.selected(), "0.9")
+            editor._apply("temp", "0.9")
             assert editor.model_row["temp"] in (0.9, "0.9")
             assert editor.model_row["args"]["--temperature"] == "0.9"
 
-            panel.select_name("--temperature")
+            assert panel.select_key("--skip-weight")
+            editor._apply_flag(panel.selected_flag(), "0.2")
+            assert editor.model_row["args"]["--skip-weight"] == "0.2"
+            assert panel.select_key("--skip-weight")
             editor.action_clear_flag()
-            # A field-backed flag always carries a value; the refusal keeps the
-            # old number instead of clearing it and letting the next save refill it.
-            assert editor.model_row["temp"] in (0.9, "0.9")
-            assert editor.model_row["args"]["--temperature"] == "0.9"
+            assert editor.model_row["args"].get("--skip-weight") in ("", None)
 
-            panel.select_name("--kv")
-            assert "default" in panel.help_text()
+            assert panel.select_key("--kv")
+            kv = panel.current_entry()
+            assert kv is not None and "KV cache" in kv.description
 
     asyncio.run(check())
 
@@ -627,8 +625,7 @@ def test_editor_labels_and_paths_shorten_in_the_middle(tmp_path: Path) -> None:
             await pilot.pause()
             page = pilot.app.query_one("#page-models")
             page.open_editor(str(row["id"]))
-            await pilot.pause()
-            await pilot.pause()
+            await wait_editor(pilot)
             for widget in pilot.app.screen.walk_children():
                 if not widget.display:
                     continue
@@ -639,10 +636,8 @@ def test_editor_labels_and_paths_shorten_in_the_middle(tmp_path: Path) -> None:
                 assert region.bottom <= rows, f"{widget} leaves the bottom edge"
             for strip in pilot.app.screen._compositor.render_strips():
                 assert len(strip.text.rstrip()) <= columns
-            table = pilot.app.query_one("#editor-fields", DataTable)
+            table = pilot.app.query_one("#editor-flags", DataTable)
             assert table.virtual_size.width <= table.size.width
-            flags = pilot.app.query_one("#editor-reference", DataTable)
-            assert flags.virtual_size.width <= flags.size.width
 
     async def check() -> None:
         await check_size(120, 36)
@@ -671,11 +666,10 @@ def test_models_page_lists_rows_and_opens_the_editor(tmp_path: Path) -> None:
             assert table.row_count == 3
             first = pilot.app.query_one("#page-models").query_one(ModelTablePanel).rows[0]
             page.open_editor(str(first.get("id")))
-            await pilot.pause()
-            await pilot.pause()
+            await wait_editor(pilot)
             assert pilot.app.query_one("#page-host").current == "page-editor"
             assert pilot.app.query_one("#page-editor") is not None
-            assert pilot.app.query_one("#editor-fields", DataTable).row_count > 0
+            assert pilot.app.query_one("#editor-flags", DataTable).row_count > 0
 
     asyncio.run(check())
 
@@ -762,21 +756,34 @@ def test_a_failed_save_keeps_the_editor_and_the_typed_value(tmp_path: Path, monk
             await pilot.pause()
             page = pilot.app.query_one("#page-models")
             page.open_editor(str(row["id"]))
-            await pilot.pause()
-            await pilot.pause()
+            await wait_editor(pilot)
             editor = pilot.app.query_one("#page-editor")
             monkeypatch.setattr(models, "store_row", refused)
             editor._apply("temp", "0.7")
             await pilot.pause()
             assert pilot.app.query_one("#page-host").current == "page-editor"
             assert float(editor.model_row["temp"]) == pytest.approx(0.7)
-            assert "not saved" in str(editor.query_one("#editor-help").render())
+            assert "not saved" in str(editor.query_one("#editor-status").render())
 
     asyncio.run(check())
-def open_editor(pilot, lab) -> object:  # noqa: ANN001 - a Textual pilot
+async def wait_editor(pilot):  # noqa: ANN001 - a Textual pilot
+    for _ in range(100):
+        try:
+            editor = pilot.app.query_one("#page-editor")
+            host = pilot.app.query_one("#page-host")
+            if host.current == "page-editor" and list(editor.query(FlagListPanel)):
+                return editor
+        except Exception:  # noqa: BLE001 - the editor mounts on first use
+            pass
+        await pilot.pause(0.02)
+    return pilot.app.query_one("#page-editor")
+
+
+async def open_editor(pilot, lab) -> object:  # noqa: ANN001 - a Textual pilot
     page = pilot.app.query_one("#page-models")
     row = models.load_rows(lab).rows[0]
     page.open_editor(str(row["id"]))
+    await wait_editor(pilot)
     return page
 
 
@@ -789,25 +796,25 @@ def test_editor_enter_and_w_s_move_the_rows_and_enter_edits(tmp_path: Path) -> N
         async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
             await pilot.press("2")
             await pilot.pause()
-            open_editor(pilot, lab)
+            await open_editor(pilot, lab)
             await pilot.pause()
             await pilot.pause()
             editor = pilot.app.query_one("#page-editor")
-            fields = editor.query_one("#editor-fields", DataTable)
-            assert fields.cursor_type == "row"
+            table = editor.query_one("#editor-flags", DataTable)
+            assert table.cursor_type == "row"
 
-            panel = editor.query_one(EditorFieldsPanel)
+            panel = editor.query_one(FlagListPanel)
             assert panel.select_key("ctx")
             await pilot.pause()
-            start = fields.cursor_row
+            start = table.cursor_row
             await pilot.press("s")
             await pilot.pause()
-            assert fields.cursor_row == start + 1
+            assert table.cursor_row > start
             await pilot.press("w")
             await pilot.pause()
-            assert fields.cursor_row == start
+            assert table.cursor_row == start
 
-            # Enter on a value row opens its editor.
+            # Enter on a field row opens its editor.
             panel.select_key("name")
             await pilot.pause()
             await pilot.press("enter")
@@ -819,12 +826,12 @@ def test_editor_enter_and_w_s_move_the_rows_and_enter_edits(tmp_path: Path) -> N
             # An edit leaves the cursor on the row that was edited.
             assert panel.select_key("temp")
             await pilot.pause()
-            index = fields.cursor_row
+            index = table.cursor_row
             editor.action_step(1)
             await pilot.pause()
             await pilot.pause()
-            assert fields.cursor_row == index
-            assert fields.cursor_type == "row"
+            assert table.cursor_row == index
+            assert table.cursor_type == "row"
 
     asyncio.run(check())
 
@@ -841,30 +848,30 @@ def test_home_and_end_in_the_editor_move_the_editor_not_the_models_table(
         async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
             await pilot.press("2")
             await pilot.pause()
-            open_editor(pilot, lab)
+            await open_editor(pilot, lab)
             await pilot.pause()
             await pilot.pause()
             editor = pilot.app.query_one("#page-editor")
-            fields = editor.query_one("#editor-fields", DataTable)
+            table = editor.query_one("#editor-flags", DataTable)
             hidden = pilot.app.query_one("#models-table", DataTable)
             hidden_before = hidden.cursor_row
 
             await pilot.press("end")
             await pilot.pause()
-            assert fields.cursor_row == fields.row_count - 1
+            panel = editor.query_one(FlagListPanel)
+            last_real = max(i for i, key in enumerate(panel.keys) if key)
+            assert table.cursor_row == last_real
             assert hidden.cursor_row == hidden_before
 
             await pilot.press("home")
             await pilot.pause()
-            panel = editor.query_one(EditorFieldsPanel)
             first_real = next(i for i, key in enumerate(panel.keys) if key)
-            assert fields.cursor_row == first_real
+            assert table.cursor_row == first_real
             assert hidden.cursor_row == hidden_before
             # The footer and the hint row now belong to the editor view.
             assert pilot.app.active_screen_key() == "editor"
-            assert "save" in pilot.app.hint_text()
             assert editor.model_row is not None
-            assert editor.query_one(EditorFieldsPanel).current_row() is not None
+            assert panel.current_entry() is not None
             assert editor.selection_hint()
             assert pilot.app.selection_hint
 
@@ -878,6 +885,8 @@ def test_standard_reset_keeps_family_args_preset_and_port(tmp_path: Path) -> Non
     row["port"] = 8099
     row["preset"] = "Qwen3.6 131k"
     row["temp"] = 0.9
+    row["ctx"] = "196608"
+    row["window"] = 4
     row["stage_ahead"] = "512"
     row.setdefault("args", {})["--stage-ahead"] = "512"
     row["args"]["--cpu-share"] = "0.5"
@@ -888,11 +897,14 @@ def test_standard_reset_keeps_family_args_preset_and_port(tmp_path: Path) -> Non
         async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
             await pilot.press("2")
             await pilot.pause()
-            open_editor(pilot, lab)
+            await open_editor(pilot, lab)
             await pilot.pause()
             await pilot.pause()
             editor = pilot.app.query_one("#page-editor")
-            editor._reset_answer(True)
+            await pilot.press("g")
+            await pilot.pause()
+            assert pilot.app.screen.__class__.__name__ == "Dialog"
+            await pilot.press("y")
             await pilot.pause()
 
             saved = models.find_row(lab, row["id"])
@@ -901,6 +913,7 @@ def test_standard_reset_keeps_family_args_preset_and_port(tmp_path: Path) -> Non
             assert saved["preset"] == "Qwen3.6 131k"
             assert int(saved["port"]) == 8099
             assert str(saved["ctx"]) == "131072"
+            assert int(saved["window"]) == 8
             assert float(saved["temp"]) == pytest.approx(0.6)
             assert saved["args"].get("--stage-ahead") == "512"
             assert saved["args"].get("--cpu-share") == "0.5"
@@ -1013,6 +1026,18 @@ def test_run_config_puts_mmproj_in_the_engine_when_it_lists_it(
     assert cfg.get("vision_in_engine") is True
 
 
+def test_the_run_config_carries_the_settings_tick(tmp_path: Path) -> None:
+    """The Settings tick must reach the server, or the setting does nothing."""
+    lab, row = _vision_lab(tmp_path)
+    lab.settings_file.write_text(json.dumps({"tick": 3}), encoding="utf-8")
+    assert runconfig.build_run_config(row, lab)["tick"] == 3
+    # Out of range is clamped, never passed on as typed.
+    lab.settings_file.write_text(json.dumps({"tick": 99}), encoding="utf-8")
+    assert runconfig.build_run_config(row, lab)["tick"] == 5
+    lab.settings_file.write_text(json.dumps({"tick": 0}), encoding="utf-8")
+    assert runconfig.build_run_config(row, lab)["tick"] == 1
+
+
 def test_a_probe_timeout_still_builds_a_launch(tmp_path: Path, monkeypatch) -> None:
     lab, row = _vision_lab(tmp_path)
     runconfig._PROBE_CACHE.clear()
@@ -1046,8 +1071,8 @@ def test_save_editor_says_which_flag_was_dropped(
     assert cfg["engine_notes"]
 
 
-def test_editor_names_the_file_arch_and_shows_dirty_and_refusals(tmp_path: Path) -> None:
-    """The top says which file and arch; a change is visibly unsaved; a bad
+def test_editor_names_the_model_and_shows_dirty_and_refusals(tmp_path: Path) -> None:
+    """The one context line names the model; a change is visibly unsaved; a bad
     number names the allowed range instead of only a toast."""
     lab = make_lab(tmp_path)
     write_gguf(tmp_path / "models" / "Flint-Q4.gguf", "flint")
@@ -1057,16 +1082,15 @@ def test_editor_names_the_file_arch_and_shows_dirty_and_refusals(tmp_path: Path)
         async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
             await pilot.press("2")
             await pilot.pause()
-            open_editor(pilot, lab)
+            await open_editor(pilot, lab)
             await pilot.pause()
             await pilot.pause()
             editor = pilot.app.query_one("#page-editor")
 
-            summary = str(editor.query_one("#editor-summary").render())
-            assert "Flint-Q4.gguf" in summary, "the file being edited is not named"
-            assert "arch flint" in summary, "the architecture is not named"
             state = str(editor.query_one("#editor-state").render())
+            assert "Flint-Q4" in state, "the model being edited is not named"
             assert "UNSAVED" not in state
+            assert not editor.query("#editor-summary")
 
             # A valid change is kept in the catalog but is not a full save yet.
             editor._apply("ctx", "196608")
@@ -1078,7 +1102,7 @@ def test_editor_names_the_file_arch_and_shows_dirty_and_refusals(tmp_path: Path)
             # A bad number refuses in place and names the whole allowed range.
             editor._apply("ctx", "999999")
             await pilot.pause()
-            help_text = str(editor.query_one("#editor-help").render())
+            help_text = str(editor.query_one("#editor-status").render())
             assert "not saved" in help_text
             assert "131072 to 262144" in help_text
 
@@ -1086,5 +1110,106 @@ def test_editor_names_the_file_arch_and_shows_dirty_and_refusals(tmp_path: Path)
             await pilot.pause()
             state = str(editor.query_one("#editor-state").render())
             assert "UNSAVED" not in state
+
+    asyncio.run(check())
+
+
+def test_save_as_new_creates_a_second_row_and_loads_it(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    write_gguf(tmp_path / "models" / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    models.scan_folder(lab, str(tmp_path / "models"))
+    row = models.load_rows(lab).rows[0]
+    old_id = str(row["id"])
+    old_gguf = str(row["gguf"])
+    old_ctx = str(row["ctx"])
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            editor = pilot.app.query_one("#page-editor")
+
+            await pilot.press("S")
+            await pilot.pause()
+            screen = pilot.app.screen
+            assert screen.__class__.__name__ == "PromptScreen"
+            input_widget = screen.query_one("#prompt-input")
+            assert str(input_widget.value).startswith(row["name"])
+            input_widget.value = "Qwen 262k"
+            screen.action_accept()
+            await pilot.pause()
+            await pilot.pause()
+
+            rows = models.load_rows(lab).rows
+            assert len(rows) == 2
+            made = next(item for item in rows if item["name"] == "Qwen 262k")
+            assert made["id"] != old_id
+            assert str(made["gguf"]) == old_gguf
+            assert str(made["ctx"]) == old_ctx
+            assert editor.model_id == made["id"]
+            assert editor.model_row["name"] == "Qwen 262k"
+
+            # Cancelling creates nothing.
+            await pilot.press("S")
+            await pilot.pause()
+            await pilot.press("escape")
+            await pilot.pause()
+            assert len(models.load_rows(lab).rows) == 2
+
+    asyncio.run(check())
+
+
+def test_R_saves_the_dirty_row_before_it_asks_to_run(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    write_gguf(tmp_path / "models" / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    models.scan_folder(lab, str(tmp_path / "models"))
+    row = models.load_rows(lab).rows[0]
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            editor = pilot.app.query_one("#page-editor")
+            editor._apply("ctx", "196608")
+            assert str(editor.model_row["ctx"]) == "196608"
+
+            await pilot.press("R")
+            await pilot.pause()
+            saved = models.find_row(lab, row["id"])
+            assert saved is not None
+            assert str(saved["ctx"]) == "196608"
+            assert saved.get("saved")
+            assert pilot.app.screen.__class__.__name__ == "Dialog"
+            await pilot.press("escape")
+            await pilot.pause()
+
+    asyncio.run(check())
+
+
+def test_copy_of_a_row_keeps_the_file_and_context_and_gets_a_new_id(
+    tmp_path: Path,
+) -> None:
+    lab = make_lab(tmp_path)
+    write_gguf(tmp_path / "models" / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    models.scan_folder(lab, str(tmp_path / "models"))
+    row = models.load_rows(lab).rows[0]
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            page = pilot.app.query_one("#page-models")
+            result = page.copy(row, "Qwen variant")
+            assert result.ok, result.message
+            copy = result.data
+            assert copy["id"] != row["id"]
+            assert copy["gguf"] == row["gguf"]
+            assert str(copy["ctx"]) == str(row["ctx"])
 
     asyncio.run(check())

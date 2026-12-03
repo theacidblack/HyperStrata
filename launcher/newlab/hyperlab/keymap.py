@@ -128,7 +128,7 @@ GLOBAL_ROWS: tuple[tuple[str, str], ...] = (
     ("b", "back to the page that started the task"),
     ("q", "quit; offers stop-and-quit when a model runs"),
     ("ctrl+c", "copy the selected text; with nothing selected it stops or quits"),
-    ("?", "this list"),
+    ("?", "keys"),
 )
 
 # Required pages, in the legacy bar order.  Settings is pinned last by the app.
@@ -228,22 +228,24 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
         KeyRow("enter", "enter", "edit", "edit", "primary"),
         KeyRow("ctrl+s", "ctrl+s", "save", "save", "primary"),
         KeyRow("escape", "esc", "save and back", "save_back"),
-        KeyRow("backspace", "backspace", "back and save", "save_back", kind="hidden"),
+        KeyRow("backspace", "backspace", "back", "save_back", kind="hidden", hint=False),
         KeyRow("w", "w/s", "move", "cursor_up_local", kind="hidden", hint=False),
         KeyRow("s", "w/s", "move", "cursor_down_local", kind="hidden", hint=False),
         KeyRow("up", "up", "up", "cursor_up_local", kind="hidden", hint=False),
         KeyRow("down", "down", "down", "cursor_down_local", kind="hidden", hint=False),
-        KeyRow("f", "f", "flag pane", "toggle_focus"),
-        KeyRow("x", "x", "clear flag", "clear_flag"),
-        KeyRow("l", "l", "step up", "step(1)"),
-        KeyRow("h", "h", "step down", "step(-1)", kind="hidden"),
-        KeyRow("minus", "-", "step down", "step(-1)", kind="hidden"),
-        KeyRow("plus", "+", "step up", "step(1)", kind="hidden"),
+        KeyRow("f", "f", "list", "toggle_focus"),
+        KeyRow("x", "x", "clear", "clear_flag"),
+        KeyRow("l", "l", "step up", "step(1)", kind="hidden", hint=False),
+        KeyRow("h", "h", "step down", "step(-1)", kind="hidden", hint=False),
+        KeyRow("minus", "-", "step down", "step(-1)", kind="hidden", hint=False),
+        KeyRow("plus", "+", "step up", "step(1)", kind="hidden", hint=False),
         KeyRow("v", "v", "pictures", "pictures"),
-        KeyRow("g", "g", "standard", "standard"),
+        KeyRow("g", "g", "defaults", "standard"),
         KeyRow("t", "t", "presets", "presets"),
         KeyRow("c", "c", "copy", "copy"),
-        KeyRow("r", "r", "run", "save_run"),
+        KeyRow("S", "S", "save as new", "save_as"),
+        KeyRow("R", "R", "run", "save_run"),
+        KeyRow("r", "r", "run", "save_run", kind="hidden", hint=False),
         KeyRow("delete", "del", "remove", "remove", kind="destructive"),
     ),
     "launchers": (
@@ -260,14 +262,14 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
         KeyRow("delete", "del", "remove", "remove", kind="destructive"),
     ),
     "server": (
-        KeyRow("S", "S", "start", "start", "primary"),
-        KeyRow("h", "h", "health", "check_health"),
-        KeyRow("o", "o", "open", "open_endpoint"),
-        KeyRow("r", "r", "refresh", "refresh"),
-        KeyRow("R", "R", "restart", "restart"),
-        KeyRow("enter", "enter", "run log", "open_run_log"),
+        KeyRow("enter", "enter", "open this run in Logs", "open_run_log", "primary"),
         KeyRow("f", "f", "follow", "follow_feed"),
+        KeyRow("h", "h", "health", "check_health"),
+        KeyRow("o", "o", "endpoint", "open_endpoint"),
         KeyRow("l", "l", "logs", "open_logs"),
+        KeyRow("R", "R", "restart", "restart"),
+        KeyRow("r", "r", "refresh", "refresh"),
+        KeyRow("S", "S", "start", "start", "primary"),
     ),
     "architecture": (
         # The shell's cursor keys scroll the report; h/l move the model list.
@@ -296,9 +298,11 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
     "unload": (),
     "logs": (
         KeyRow("enter", "enter", "open", "open", "primary", eager=True),
+        KeyRow("escape", "esc", "back to the list", "close"),
+        KeyRow("backspace", "backspace", "back to the list", "close", kind="hidden"),
         KeyRow("f", "f", "follow", "follow"),
-        KeyRow("v", "v", "level", "level"),
         KeyRow("slash", "/", "search", "search"),
+        KeyRow("v", "v", "level", "level"),
         KeyRow("n", "n", "next", "next_match"),
         KeyRow("p", "p", "previous", "previous_match"),
         KeyRow("h", "h", "prev file", "previous_file"),
@@ -306,6 +310,7 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
         KeyRow("r", "r", "reload", "reload_log"),
         KeyRow("y", "y", "copy", "copy"),
         KeyRow("e", "e", "export", "export"),
+        KeyRow("delete", "del", "remove", "remove", kind="destructive"),
         KeyRow("c", "c", "clear (asks)", "clear", "destructive"),
         KeyRow("W", "W", "wrap", "wrap"),
     ),
@@ -365,6 +370,24 @@ FOOTER_PAIRS: tuple[tuple[str, str], ...] = (
     ("?", "keys"),
 )
 
+#: The editor footer in the owner's order.  It is built from the page's own
+#: key table, so a key that is renamed or rebound cannot leave a stale hint
+#: behind, and a hint can never name a key the page does not bind.
+_EDITOR_FOOTER_ORDER = (
+    "enter", "w", "x", "f", "t", "g", "c", "S", "ctrl+s", "R", "v", "delete",
+    "escape",
+)
+
+
+def _editor_footer() -> tuple[tuple[str, str], ...]:
+    rows = {str(row.key): row for row in SCREEN_KEYS["editor"]}
+    return tuple(
+        (rows[key].label, rows[key].what) for key in _EDITOR_FOOTER_ORDER if key in rows
+    )
+
+
+EDITOR_FOOTER_PAIRS: tuple[tuple[str, str], ...] = _editor_footer()
+
 
 def fit_pairs(
     pairs: list[tuple[str, str]] | tuple[tuple[str, str], ...], width: int = 0
@@ -411,28 +434,46 @@ _FOOTER_BASE_KEYS = frozenset(
      "escape", "backspace", "home", "end", "pageup", "pagedown"}
 )
 
+#: Screens with no row cursor: movement keys are not offered by their footer.
+_NO_MOVE_SCREENS = frozenset({"task", "load", "unload"})
+
+
+#: Screens whose own letter keys shadow a shell key on purpose.  Their
+#: documented shadow is the page's real verb, so the footer names it.
+_SHADOW_VERB_SCREENS = frozenset({"setup", "task"})
+
 
 def page_verbs(screen: str, limit: int = 2) -> list[tuple[str, str]]:
     """At most ``limit`` letter verbs that really work on this page now.
 
     A verb already named by Enter, or one that shadows a shell key, is not a
-    page verb in the footer; the ``?`` help still lists it in full.
+    page verb in the footer; the ``?`` help still lists it in full.  A
+    documented soft shadow on the Setup and Task screens is a real page verb
+    there, so it is named instead of a second alias of the same action.
     """
     enter_what = next(
         (row.what for row in screen_keys(screen) if row.key == "enter"),
         "",
     )
+    allow_shadow = screen in _SHADOW_VERB_SCREENS
     verbs: list[tuple[str, str]] = []
-    seen: set[str] = set()
+    seen_keys: set[str] = set()
+    seen_what: set[str] = set()
     for row in screen_keys(screen):
         key = str(row.key)
-        if not row.hint or key in _FOOTER_BASE_KEYS:
+        if not row.hint:
             continue
-        if key in RESERVED_APP_KEYS:
+        if row.action.startswith("cursor_") or row.action in (
+            "row_up", "row_down", "side_left", "side_right",
+        ):
             continue
-        if row.what == enter_what or row.what in seen:
+        shadowed = key in _FOOTER_BASE_KEYS or key in RESERVED_APP_KEYS
+        if shadowed and not allow_shadow:
             continue
-        seen.add(row.what)
+        if row.what == enter_what or row.what in seen_what or key in seen_keys:
+            continue
+        seen_keys.add(key)
+        seen_what.add(row.what)
         verbs.append((row.label, row.what))
         if len(verbs) >= limit:
             break
@@ -454,16 +495,31 @@ def hint_pairs(
     """
     if screen == TAB_SCREEN:
         return tab_pairs()
+    if screen == "editor":
+        return [*EDITOR_FOOTER_PAIRS, ("?", "keys")]
     if not has_items:
         return [("no items", "nothing to open here yet"), ("?", "keys")]
     rows = screen_keys(screen)
+    # A screen with no keys and no cursor names only the two keys the shell
+    # really gives it: back and the key list.
+    if not rows:
+        return [("esc", "back"), ("?", "keys")]
     enter = next((row for row in rows if row.key == "enter"), None)
-    pairs: list[tuple[str, str]] = [("w/s", "move")]
+    # The movement pair uses the page's own word when it has one, so the
+    # footer and the help say the same thing.
+    move = next((row for row in rows if row.key in ("w", "up")), None)
+    move_what = move.what if move is not None else "move"
+    pairs: list[tuple[str, str]] = []
+    if screen not in _NO_MOVE_SCREENS:
+        pairs.append(("w/s", move_what))
+    pairs.extend(page_verbs(screen))
     if enter is not None:
         pairs.append(("enter", enter.what))
-    pairs.append(("esc", "back"))
+    esc = next((row for row in rows if row.key == "escape"), None)
+    if esc is None:
+        esc = next((row for row in rows if row.key == "backspace"), None)
+    pairs.append(("esc", esc.what if esc is not None else "back"))
     pairs.append(("?", "keys"))
-    pairs[1:1] = page_verbs(screen)
     return pairs
 
 
@@ -512,8 +568,10 @@ def _dedupe_rows(rows: list[tuple[str, str]]) -> list[tuple[str, str]]:
     covered: set[str] = set()
     seen: set[tuple[str, str]] = set()
     for label, what in rows:
-        key = str(label).lower()
-        twin = (key, str(what).lower())
+        # A shifted key is a different key: S (start) is not s (save).  Only
+        # the same words on a shifted twin collapse (k and K toolkit).
+        key = str(label)
+        twin = (key.lower(), str(what).lower())
         if twin in seen:
             continue
         if key not in ("", "keys") and key in covered:
@@ -521,7 +579,7 @@ def _dedupe_rows(rows: list[tuple[str, str]]) -> list[tuple[str, str]]:
         seen.add(twin)
         kept.append((label, what))
         for token in str(label).replace("/", " ").split():
-            covered.add(token.lower())
+            covered.add(token)
     return kept
 
 

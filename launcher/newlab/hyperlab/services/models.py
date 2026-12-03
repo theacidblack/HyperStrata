@@ -45,6 +45,9 @@ class Family:
     vision: bool
     preserve_thinking: bool
     draft: tuple[str, ...]
+    # True when the server refuses a start without the family's own chat
+    # template: the bundled Qwen template never stands in for Flint or Inkling.
+    native_template: bool = False
     refused: dict[str, str] = field(default_factory=dict)
     defaults: dict[str, Any] = field(default_factory=dict)
     guess: tuple[tuple[str, str], ...] = ()
@@ -89,6 +92,7 @@ FAMILIES: tuple[Family, ...] = (
         vision=False,
         preserve_thinking=False,
         draft=(),
+        native_template=True,
         defaults={
             "ctx": 131072,
             "temp": 0.6,
@@ -116,6 +120,7 @@ FAMILIES: tuple[Family, ...] = (
         vision=True,
         preserve_thinking=False,
         draft=("file",),
+        native_template=True,
         refused={
             "inkling2_loop": (
                 "Inkling 2 Mini runs the 48-layer official file; "
@@ -172,6 +177,28 @@ def family_for_name(name: str) -> str:
         for pattern, key in family.guess:
             if re.search(pattern, name or ""):
                 return key
+    return ""
+
+
+def serve_problem(header: GgufHeader, family: Family | None) -> str:
+    """Why the lab cannot serve this file yet, in one sentence; '' when it can.
+
+    A launcher that would fail on its first start is not a launcher: the
+    tokenizer pack needs the file's own vocabulary, and Flint and Inkling 2
+    need their own chat template.  The check reads the header only.
+    """
+    if family is None:
+        return ""
+    if header.vocab <= 0:
+        return (
+            "the file carries no tokenizer vocabulary, so the lab cannot build "
+            "its tokenizer pack"
+        )
+    if family.native_template and not header.chat_template:
+        return (
+            f"the file has no chat template, and the {family.display} family "
+            "needs its own; use a file that carries tokenizer.chat_template"
+        )
     return ""
 
 
@@ -244,6 +271,9 @@ def model_state(row: dict[str, Any], header: GgufHeader | None = None) -> ModelS
             "not ready",
             f"the {header.arch or 'unknown'} architecture is not one of the three families",
         )
+    problem = serve_problem(header, family)
+    if problem:
+        return ModelState("not ready", problem)
     return ModelState("ready")
 
 
@@ -365,6 +395,36 @@ def row_from_header(header: GgufHeader, taken: Iterable[str] = ()) -> dict[str, 
     return row
 
 
+def launcher_row(
+    lab: Any, header: GgufHeader, taken: Iterable[str] = ()
+) -> dict[str, Any]:
+    """One complete launcher row from a readable GGUF header.
+
+    This is the only add path.  The family defaults, the arch's default preset,
+    the file's own context limit and the args map all land here, so a scan and
+    the interactive picker produce the same ready-to-run launcher.
+    """
+    family = family_for_arch(header.arch)
+    if family is None:
+        raise ValueError(f"the {header.arch} architecture is not supported")
+    problem = serve_problem(header, family)
+    if problem:
+        raise ValueError(problem)
+    row = row_from_header(header, taken)
+    from . import presets as preset_service
+
+    preset = preset_service.default_preset(lab, family.key)
+    if preset:
+        preset_service.apply_preset(row, preset)
+    if header.context:
+        row["ctx"] = max(CTX_MIN, min(int(header.context), CTX_MAX))
+    row["port"] = family_defaults(family).get("port", 8080)
+    from . import args as args_service
+
+    args_service.sync_fields_to_args(row)
+    return row
+
+
 def launcher_from_file(lab: Any, path: str) -> tuple[dict[str, Any] | None, str]:
     """One complete launcher from one GGUF file, with the owner defaults.
 
@@ -380,20 +440,11 @@ def launcher_from_file(lab: Any, path: str) -> tuple[dict[str, Any] | None, str]
     family = family_for_arch(header.arch)
     if family is None or header.arch not in _SCAN_ARCHS:
         return None, f"the {header.arch or 'unknown'} architecture is not one of the three families"
+    problem = serve_problem(header, family)
+    if problem:
+        return None, problem
     taken = [str(row.get("id") or "") for row in load_rows(lab).rows]
-    row = row_from_header(header, taken)
-    from . import presets as preset_service
-
-    preset = preset_service.default_preset(lab, family.key)
-    if preset:
-        preset_service.apply_preset(row, preset)
-    if header.context:
-        row["ctx"] = max(CTX_MIN, min(int(header.context), CTX_MAX))
-    row["port"] = family_defaults(family).get("port", 8080)
-    from . import args as args_service
-
-    args_service.sync_fields_to_args(row)
-    return row, ""
+    return launcher_row(lab, header, taken), ""
 
 
 @dataclass(frozen=True)
@@ -470,11 +521,16 @@ def scan_folder(lab: Any, folder: str, add: bool = True) -> ScanResult:
                 (str(path), f"the {header.arch} architecture is not one of the three families")
             )
             continue
+        family = family_for_arch(header.arch)
+        problem = serve_problem(header, family)
+        if problem:
+            skipped.append((str(path), problem))
+            continue
         key = str(path).lower()
         if key in known:
             skipped.append((str(path), "already listed"))
             continue
-        row = row_from_header(header, taken)
+        row = launcher_row(lab, header, taken)
         taken.append(row["id"])
         rows.append(row)
         added.append(row)
@@ -731,6 +787,17 @@ def gguf_file(path: str) -> GgufFile | None:
             False,
             f"the {header.arch or 'unknown'} architecture is not one of the three families",
         )
+    problem = serve_problem(header, family)
+    if problem:
+        return GgufFile(
+            str(target),
+            target.name,
+            size,
+            family.key,
+            header.arch,
+            False,
+            problem,
+        )
     return GgufFile(str(target), target.name, size, family.key, header.arch, True)
 
 
@@ -757,8 +824,6 @@ def auto_launchers(
     lab: Any = None, folder: str = ""
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """A launcher for each GGUF file no row carries yet; existing rows stay."""
-    from . import args as args_service
-
     lab = _lab(lab)
     current = load_rows(lab).rows
     known = {str(row.get("gguf") or "").lower() for row in current if row.get("gguf")}
@@ -775,8 +840,7 @@ def auto_launchers(
         if item.path.lower() in known:
             continue
         header = header_for(item.path)
-        row = row_from_header(header, taken)
-        args_service.initialize(row)
+        row = launcher_row(lab, header, taken)
         taken.append(str(row.get("id") or ""))
         known.add(item.path.lower())
         made.append(row)
@@ -1661,6 +1725,8 @@ __all__ = [
     "find_row",
     "gguf_file",
     "header_for",
+    "launcher_from_file",
+    "launcher_row",
     "load_rows",
     "model_roots",
     "model_state",
@@ -1677,6 +1743,7 @@ __all__ = [
     "save_editor",
     "save_rows",
     "scan_folder",
+    "serve_problem",
     "set_field",
     "size_bytes",
     "size_text",

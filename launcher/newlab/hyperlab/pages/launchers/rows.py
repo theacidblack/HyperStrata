@@ -98,10 +98,16 @@ def build_rows(service: Any, models: list[dict[str, Any]] | None = None) -> list
             elif word in ("missing", "no file"):
                 state_word = "missing file"
                 file_ok = False
-                reason = state.reason or "the model file is not there"
+                reason = (
+                    f"{state.reason or 'the model file is not there'}; "
+                    "press enter to open its editor"
+                )
             else:
                 state_word = "not ready"
-                reason = state.reason or "this engine cannot load the file"
+                reason = (
+                    f"{state.reason or 'this engine cannot load the file'}; "
+                    "press enter to open its editor"
+                )
             state = state_word
         out.append(
             LauncherRow(

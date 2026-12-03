@@ -238,6 +238,8 @@ FIELD_FLAG_MAP: dict[str, str] = {
     "tail_skip": "--tail-skip",
     "swaps": "--expert-swaps",
     "kv": "--kv",
+    "kv_whole": KV_WHOLE,
+    "kv_rotate": KV_ROTATE,
     "temp": "--temperature",
     "top_k": "--top-k",
     "top_p": "--top-p",

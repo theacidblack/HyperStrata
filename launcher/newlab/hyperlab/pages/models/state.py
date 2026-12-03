@@ -25,7 +25,10 @@ def file_word(state: service.ModelState) -> str:
 def state_sentence(state: service.ModelState) -> str:
     """What is wrong with the file and the one key that acts on it."""
     if state.word == "ready":
-        return "file ok: the file is there and this engine can load it"
+        return (
+            "file ok: this engine can load it; its tokenizer is built on the "
+            "first start"
+        )
     if state.word == "missing":
         return "missing: the file is not there; press p to point this launcher at a file"
     if state.word == "no file":

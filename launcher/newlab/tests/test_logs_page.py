@@ -108,9 +108,38 @@ def test_log_list_rows_name_kind_model_size_and_both_peaks(tmp_path: Path) -> No
     assert "engine" in engine
 
 
-# --------------------------------------------------------------------------
-# Copy / export
-# --------------------------------------------------------------------------
+def test_the_logs_first_screen_is_the_run_list_newest_first(tmp_path: Path) -> None:
+    """The page is a list of runs; Enter opens one and Esc returns to the list."""
+    write_logs(tmp_path)
+    page = page_for(tmp_path)
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.focus()
+            assert page.open_viewer is False
+            assert page.list_panel.display
+            assert not page.panel.display
+            names = [entry.name for entry in page.follower.files()]
+            assert names[0] == "m1.engine.log", names
+            assert page.follower.index() == 0
+
+            await pilot.press("enter")
+            await pilot.pause()
+            assert page.open_viewer is True
+            assert page.panel.display
+            assert not page.list_panel.display
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert page.open_viewer is False
+            assert page.list_panel.display
+            assert not page.panel.display
+
+    run(check())
+
+
+
 def test_copy_sends_the_whole_file_through_the_clipboard(tmp_path: Path) -> None:
     write_logs(tmp_path)
     copied: list[str] = []
@@ -870,4 +899,44 @@ def test_a_60x20_window_hides_the_page_body_on_its_own(tmp_path: Path) -> None:
             assert "PREFILL" not in text, text
 
     run(check())
+
+
+def test_each_run_row_names_its_context_and_a_dash_without_one(
+    tmp_path: Path,
+) -> None:
+    """One row tells when, model, both peaks and the context the run used."""
+    import json
+
+    logs = tmp_path / "logs"
+    write_logs(logs)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "m1.json").write_text(
+        json.dumps({"args": ["--model", "m1.gguf", "--max-context", "131072"]}),
+        encoding="utf-8",
+    )
+
+    async def check(size: tuple[int, int]) -> None:
+        current = page_for(logs)
+        async with mount(current, size) as pilot:
+            await pilot.pause(0.3)
+            current.reload()
+            await pilot.pause(0.2)
+            header = str(current.query_one("#log-list-head").render())
+            assert "CTX" in header, header
+            rows = current.list_panel.rows
+            m1 = [row for row in rows if row.startswith("m1")]
+            assert m1, rows
+            assert all("131,072" in row for row in m1), m1
+            m2 = [row for row in rows if row.startswith("m2")]
+            assert m2 and m2[0].rstrip().endswith("-"), rows
+            body = "\n".join(
+                strip.text for strip in pilot.app.screen._compositor.render_strips()
+            )
+            assert "131,072" in body, body
+            for strip in pilot.app.screen._compositor.render_strips():
+                assert len(strip.text.rstrip()) <= size[0], strip.text
+
+    run(check((120, 36)))
+    run(check((80, 24)))
 

@@ -105,7 +105,7 @@ class TaskPage(LabPage):
             )
             note = self.last_message or (model.note if model is not None else "")
             if not note and model is not None:
-                note = f"{model.elapsed():.1f} s"
+                note = f"{model.elapsed():.1f} s elapsed"
             if not note and model is None:
                 note = "No task is running."
             self.query_one("#task-note", Static).update(note)

@@ -200,9 +200,10 @@ def test_checklist_says_done_names_the_key_and_says_what_to_do_first(
                 str(widget.render()) for widget in app.screen.query(Static)
             )
             assert "Esc closes this screen and nothing is lost" in body
-            # The last line is one first act, not a strip of five keys.
+            # The first act is one sentence, and the keys line names only the
+            # keys this card really acts on.
             assert "Start here: press e to " in body
-            assert " b Build" not in body and "esc close" not in body
+            assert "s setup" in body and "esc close" in body
             app.pop_screen()
             await pilot.pause()
 
@@ -255,6 +256,55 @@ def test_onboarding_s_opens_setup(tmp_path: Path) -> None:
             assert app.active_screen_key() == "setup"
 
     run(check())
+
+
+def test_a_key_the_card_does_not_name_leaves_the_card_open(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=True)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            assert isinstance(app.screen, OnboardingScreen)
+            await pilot.press("j")
+            await pilot.pause()
+            assert isinstance(app.screen, OnboardingScreen)
+            # Esc is the named way out.
+            await pilot.press("escape")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "Screen"
+
+    run(check())
+
+
+def test_the_card_names_the_keys_that_work_here(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=True)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            keys = str(app.screen.query_one("#onboard-keys").render())
+            assert "s setup" in keys
+            assert "e engine" in keys
+            assert "esc close" in keys
+
+    run(check())
+
+
+def test_all_steps_done_without_a_runnable_model_does_not_say_ready(
+    tmp_path: Path,
+) -> None:
+    lab = make_lab(tmp_path)
+    steps = onboard_steps(
+        python_check=lambda: True,
+        engine_check=lambda: True,
+        folders=lambda _lab: ["C:/models"],
+    )
+    screen = OnboardingScreen(lab=lab, steps=steps)
+    text = screen.first_action_text
+    assert "no model can run yet" in text
+    assert "ready" not in text.lower()
 
 
 # --------------------------------------------------------------------------

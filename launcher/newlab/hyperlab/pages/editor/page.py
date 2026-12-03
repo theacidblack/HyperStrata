@@ -1,24 +1,19 @@
-"""Editor page: one model row, fields by family, save to catalog and run config."""
+"""Editor page: one model row, its settings, save to catalog and run config."""
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, Vertical
-from textual.widgets import DataTable, Static
+from textual.containers import Horizontal, Vertical
+from textual.widgets import Static
 
-from hyperlab import catalog
 from hyperlab import keymap
 from hyperlab.actions import ActionResult
 from hyperlab.components import Dialog
 from hyperlab.pages.base import LabPage
 from hyperlab.services import models as service
 from . import layout as editor_layout
-from .panels.editor_fields.panel import EditorFieldsPanel
-from .panels.flag_reference.panel import FIELD_FOR_FLAG as _FIELD_FOR_FLAG
-from .panels.flag_reference.panel import FlagReferencePanel
+from .panels.flag_list.panel import FIELD_FOR_FLAG, FlagListPanel
 from .picker import CandidateScreen
 
 KEEP_ON_RESET = (
@@ -56,99 +51,44 @@ class EditorPage(LabPage):
         for binding in keymap.page_bindings("editor")
     ]
 
-    DEFAULT_CSS = """
-    EditorPage .editor-summary {
-        color: $on-surface-variant;
-        height: auto;
-        max-height: 5;
-    }
-    EditorPage .editor-help {
-        color: $on-surface-variant;
-        height: auto;
-        max-height: 2;
-    }
-    EditorPage #editor-body {
-        height: 1fr;
-        min-height: 0;
-        padding: 0;
-    }
-    EditorPage #editor-grid {
-        layout: grid;
-        grid-size: 2 1;
-        grid-columns: 1fr 1fr;
-        grid-rows: 1fr;
-        grid-gutter: 0 $space-2;
-        height: 1fr;
-        min-height: 0;
-    }
-    EditorPage EditorFieldsPanel {
-        height: 1fr;
-        min-height: 0;
-    }
-    EditorPage FlagReferencePanel {
-        height: 1fr;
-        min-height: 0;
-    }
-    """
+    DEFAULT_CSS = ""
 
     def __init__(self, model_id: str = "", **kwargs) -> None:
         super().__init__(**kwargs)
         self.model_id = model_id
         self.model_row: dict | None = None
-        self._focus = "fields"
-        self._ref_for: int | None = None
-        self._label_width = 0
         self._saved_fp = ""
+        self._status_error = ""
 
     def compose(self) -> ComposeResult:
+        from .panels.flag_list.panel import FlagListPanel as _FlagListPanel
+
         with Horizontal(classes="page-head"):
             yield Static("Model editor", classes="title")
             yield Static("", id="editor-state", classes="subtitle")
-        yield Static("", id="editor-summary", classes="editor-summary")
         with Vertical(id="editor-body"):
-            with Container(id="editor-grid"):
-                yield EditorFieldsPanel()
-                yield FlagReferencePanel()
-        yield Static("", id="editor-help", classes="editor-help")
-
-    #: Two panes side by side from this width; below it they stack, left first.
-    WIDE_COLUMNS = 120
+            yield _FlagListPanel()
+        yield Static("", id="editor-status", classes="editor-status")
 
     def _fit(self) -> None:
-        """Two bounded panes: side by side when wide, stacked when narrow."""
+        """One list fills the body; the table keeps its own scroll."""
         try:
-            grid = self.query_one("#editor-grid")
-            fields = self.query_one(EditorFieldsPanel)
-            reference = self.query_one(FlagReferencePanel)
-            fields_table = self.query_one("#editor-fields", DataTable)
-            flags_table = self.query_one("#editor-reference", DataTable)
-            summary = self.query_one("#editor-summary", Static)
-            help_line = self.query_one("#editor-help", Static)
+            panel = self.query_one(FlagListPanel)
+            table = panel.query_one("#editor-flags")
+            status = self.query_one("#editor-status", Static)
+            body = self.query_one("#editor-body", Vertical)
         except Exception:  # noqa: BLE001 - not composed yet
             return
-        width = self.app.size.width or 120
-        wide = width >= self.WIDE_COLUMNS
-        grid.styles.layout = "grid"
-        grid.styles.height = "1fr"
-        grid.styles.min_height = 0
-        grid.styles.grid_size_columns = 2 if wide else 1
-        grid.styles.grid_size_rows = 1 if wide else 2
-        grid.styles.grid_columns = "1fr 1fr" if wide else "1fr"
-        grid.styles.grid_rows = "1fr" if wide else "1fr 1fr"
-        panel_width = (width - 4) // 2 if wide else width - 2
-        self._label_width = editor_layout.label_width(panel_width)
-        for panel in (fields, reference):
-            panel.set_label_width(self._label_width)
-            panel.styles.height = "1fr"
-            panel.styles.min_height = 0
-        for table in (fields_table, flags_table):
-            table.styles.height = "1fr"
-            table.styles.min_height = 0
-            table.styles.max_height = "100%"
-        # The essentials pane keeps the room it needs on a narrow window; the
-        # summary is the first thing to go, not a control.
-        summary.styles.display = "block" if wide else "none"
-        help_line.styles.max_height = 2
+        body.styles.height = "1fr"
+        body.styles.min_height = 0
+        body.styles.padding = 0
+        panel.styles.height = "1fr"
+        panel.styles.min_height = 0
+        table.styles.height = "1fr"
+        table.styles.min_height = 0
+        table.styles.max_height = "100%"
+        status.styles.height = 1
+        status.styles.max_height = 1
 
     def on_resize(self, event) -> None:  # noqa: ANN001 - Textual event
         self._fit()
@@ -168,7 +108,7 @@ class EditorPage(LabPage):
             except Exception:  # noqa: BLE001 - a page built without the shell
                 pass
         try:
-            self.query_one("#editor-fields", DataTable).focus()
+            self.query_one(FlagListPanel).focus_table()
         except Exception:  # noqa: BLE001 - the table mounts after the first frame
             pass
 
@@ -192,116 +132,51 @@ class EditorPage(LabPage):
         if self.model_row is None and self.model_id:
             self.model_row = service.find_row(self._lab(), self.model_id)
         row = self.model_row
+        self._status_error = ""
         state = self.query_one("#editor-state", Static)
-        summary = self.query_one("#editor-summary", Static)
+        status = self.query_one("#editor-status", Static)
+        panel = self.query_one(FlagListPanel)
         if row is None:
             state.update("no model")
-            summary.update("Open a row from the Models page.")
+            status.update("Open a row from the Models page.")
+            panel.show(None)
             return
-        model_state = service.model_state(row)
         if self._dirty():
-            state.update(
-                f"{row.get('name') or '--'}   UNSAVED CHANGES   Ctrl+S or Esc saves"
-            )
+            state.update(f"{row.get('name') or '--'}   UNSAVED CHANGES   Ctrl+S or Esc saves")
         else:
             state.update(f"{row.get('name') or '--'}   saved {row.get('saved') or 'not yet'}")
-        family = service.family_of_row(row)
-        family_name = family.display if family else "--"
-        build = catalog.load_build(self._lab())
-        lane = catalog.lane_text(build.lane)
-        header = service.header_for(str(row.get("gguf") or ""))
-        if header.readable and header.nextn > 0:
-            mtp = (
-                f"draft block (MTP, {header.nextn} heads): window {row.get('window')}, "
-                f"lookup {row.get('lookup')}, guesses the first {row.get('draft_vocab')} ids"
-            )
-        else:
-            draft = row.get("draft_model") or "none"
-            mtp = f"no draft block; draft model {draft}"
-        gguf = str(row.get("gguf") or "")
-        file_name = catalog.shorten_middle(Path(gguf).name, 52) if gguf else "no file"
-        lines = [
-            f"{row.get('name') or '--'}   family {family_name}   arch {row.get('arch') or '--'}",
-            f"file {file_name}   {model_state.word}"
-            + (f"   {model_state.reason}" if model_state.reason else ""),
-            mtp,
-        ]
-        kv = str(row.get("kv") or "q4_0")
-        if row.get("preset"):
-            lines.insert(
-                1,
-                f"preset {row.get('preset')}: {row.get('ctx') or '--'} ctx, KV {kv}, "
-                f"batch {row.get('batch') or '--'}, port {row.get('port') or '--'}",
-            )
-        hint = self._lane_hint(kv, row.get("ctx"))
-        if hint:
-            lines.append(f"lane {hint}")
-        elif lane:
-            lines.append(f"lane {lane}: {kv} KV at {row.get('ctx')} ctx")
-        summary.update("\n".join(lines))
-        self._ref_for = None
-        self.query_one(EditorFieldsPanel).reload()
-        self._show_reference()
+        panel.show(row)
+        self._update_status()
+        self._update_hint()
 
-    def _lane_hint(self, kv: str, ctx) -> str:
-        """The card's lane sentence, else '' when no lane is known."""
-        try:
-            from hyperlab.services import lane_advice
-        except Exception:  # noqa: BLE001 - an optional hint
-            return ""
-        build = catalog.load_build(self._lab())
-        lane = getattr(build, "lane", "")
-        if not lane:
-            return ""
-        try:
-            number = int(float(str(ctx or 0)))
-        except (TypeError, ValueError):
-            number = 0
-        try:
-            return lane_advice.lane_hint(lane, kv, number)
-        except Exception:  # noqa: BLE001 - a hint never stops the editor
-            return ""
-
-    # --- reference and help -------------------------------------------
+    # --- cursor and hint ------------------------------------------------
     def on_data_table_row_highlighted(self, event) -> None:  # noqa: ANN001
-        if event.data_table.id == "editor-fields":
-            self._focus = "fields"
-            self._show_reference()
-        elif event.data_table.id == "editor-reference":
-            self.query_one("#editor-help", Static).update(
-                self.query_one(FlagReferencePanel).help_text()
-            )
+        if event.data_table.id == "editor-flags":
+            self._update_status()
+            self._update_hint()
+
+    def _update_status(self) -> None:
+        """The one bottom line: a pending message, else the selected sentence."""
+        try:
+            text = self._status_error or self._panel().status_text()
+        except Exception:  # noqa: BLE001 - not composed yet
+            text = ""
+        try:
+            self.query_one("#editor-status", Static).update(text)
+        except Exception:  # noqa: BLE001 - the first frame may be missing
+            pass
 
     def on_data_table_row_selected(self, event) -> None:  # noqa: ANN001
-        """A focused table owns Enter; route it to the pane the page draws."""
-        if event.data_table.id == "editor-reference":
-            self._focus = "flags"
+        """Enter edits the selected field or flag; a header does nothing."""
+        if event.data_table.id != "editor-flags":
+            return
+        panel = self.query_one(FlagListPanel)
+        if panel.current_kind() == "field":
+            self._edit_key(panel.current_field_key())
+        elif panel.current_kind() == "flag":
             self._flag_action()
-        elif event.data_table.id == "editor-fields":
-            self._focus = "fields"
-            item = self.query_one(EditorFieldsPanel).current_row()
-            if item is not None:
-                self._edit_key(item.key)
 
-    def _show_reference(self) -> None:
-        panel = self.query_one(EditorFieldsPanel)
-        reference = self.query_one(FlagReferencePanel)
-        item = panel.current_row()
-        self._pane()
-        if self.model_row is not None and self._ref_for != id(self.model_row):
-            reference.show(self.model_row)
-            self._ref_for = id(self.model_row)
-        if self._focus == "fields" and item is not None:
-            reference.select_for_field(item.key)
-        help_line = self.query_one("#editor-help", Static)
-        if self._focus == "flags":
-            help_line.update(reference.help_text())
-        elif item is None:
-            help_line.update("")
-        elif item.ok:
-            help_line.update(item.help)
-        else:
-            help_line.update(f"n/a: {item.reason}")
+    def _update_hint(self) -> None:
         try:
             setter = getattr(self.app, "set_selection_hint", None)
         except Exception:  # noqa: BLE001 - a page built without an app
@@ -312,90 +187,40 @@ class EditorPage(LabPage):
             except Exception:  # noqa: BLE001 - a hint never stops an edit
                 pass
 
-    # --- cursor hooks ---------------------------------------------------
-    def _pane(self) -> str:
-        """The pane the keyboard is really in: the focused table, not a flag."""
-        try:
-            focused = self.app.focused
-        except Exception:  # noqa: BLE001 - before the first frame
-            focused = None
-        if getattr(focused, "id", "") == "editor-reference":
-            self._focus = "flags"
-        elif getattr(focused, "id", "") == "editor-fields":
-            self._focus = "fields"
-        return self._focus
-
-    def _table(self):
-        pane = self._pane()
-        table_id = "#editor-reference" if pane == "flags" else "#editor-fields"
-        try:
-            return self.query_one(table_id, DataTable)
-        except Exception:  # noqa: BLE001 - not composed yet
-            return None
-
-    def _select_row(self, index: int) -> bool:
-        table = self._table()
-        if table is None or table.row_count <= 0:
-            return False
-        row = max(0, min(int(index), table.row_count - 1))
-        table.move_cursor(row=row)
-        self._show_reference()
-        return True
+    def _panel(self) -> FlagListPanel:
+        return self.query_one(FlagListPanel)
 
     def at_first_row(self) -> bool:
-        table = self._table()
-        return table is None or table.row_count <= 0 or table.cursor_row <= 0
+        return self._panel().at_first_row()
 
     def move_cursor(self, delta: int) -> bool:
-        table = self._table()
-        if table is None or table.row_count <= 0:
-            return False
-        return self._select_row(table.cursor_row + int(delta))
+        self._status_error = ""
+        return self._panel().move_cursor(delta)
 
     def page_move(self, direction: int) -> bool:
-        table = self._table()
-        if table is None:
-            return False
-        step = max(1, int(table.size.height or 10) - 2)
-        return self.move_cursor(int(direction) * step)
+        self._status_error = ""
+        return self._panel().page_move(direction)
 
     def cursor_home(self) -> bool:
-        if self._pane() == "fields":
-            panel = self.query_one(EditorFieldsPanel)
-            for index, key in enumerate(getattr(panel, "keys", [])):
-                if key:
-                    return self._select_row(index)
-        return self._select_row(0)
+        self._status_error = ""
+        return self._panel().cursor_home()
 
     def cursor_end(self) -> bool:
-        if self._pane() == "fields":
-            panel = self.query_one(EditorFieldsPanel)
-            keys = list(getattr(panel, "keys", []))
-            for index in range(len(keys) - 1, -1, -1):
-                if keys[index]:
-                    return self._select_row(index)
-        table = self._table()
-        if table is None:
-            return False
-        return self._select_row(table.row_count - 1)
+        self._status_error = ""
+        return self._panel().cursor_end()
 
     def selection_hint(self) -> str:
-        """The field or flag under the cursor, with its plain help line."""
+        """The field or flag under the cursor, as a short label and value."""
         if self.model_row is None:
             return ""
         try:
-            panel = self.query_one(EditorFieldsPanel)
-            item = panel.current_row()
+            item = self._panel().current_entry()
         except Exception:  # noqa: BLE001 - not composed yet
             return ""
         if item is None:
             return ""
-        value = str(getattr(item, "value", "") or "").strip()
-        line = f"{item.label}: {value}" if value else str(item.label)
-        help_text = str(getattr(item, "help", "") or "").strip()
-        if not getattr(item, "ok", True):
-            help_text = str(getattr(item, "reason", "") or "not available here")
-        return f"{line}\n{help_text}" if help_text else line
+        value = str(item.value or "").strip()
+        return f"{item.label}: {value}" if value else str(item.label)
 
     def action_cursor_up_local(self) -> None:
         self.move_cursor(-1)
@@ -404,7 +229,7 @@ class EditorPage(LabPage):
         self.move_cursor(1)
 
     def on_key(self, event) -> None:  # noqa: ANN001 - Textual key event
-        """Home/End belong to the editor pane, never the hidden Models table.
+        """Home/End belong to the editor list, never the hidden Models table.
 
         The focused row table would otherwise take the key first (or, worse,
         the shell would send it to the Models tab behind this view).
@@ -427,27 +252,27 @@ class EditorPage(LabPage):
             focused = self.app.focused
             if focused is not None and focused.__class__.__name__ == "Input":
                 return
-            if getattr(focused, "id", "") in ("editor-fields", "editor-reference"):
+            if getattr(focused, "id", "") == "editor-flags":
                 event.stop()
                 event.prevent_default()
                 self.move_cursor(-1 if event.key == "w" else 1)
 
     def action_toggle_focus(self) -> None:
-        """F: the fields pane and the flag pane take turns."""
-        self._focus = "flags" if self._pane() == "fields" else "fields"
-        if self._focus == "flags":
-            self.query_one(FlagReferencePanel).focus_table()
-        else:
-            self.query_one("#editor-fields", DataTable).focus()
-        self._show_reference()
+        """F puts the keyboard on the one list and picks the first flag."""
+        panel = self._panel()
+        panel.focus_table()
+        if panel.current_kind() != "flag":
+            panel.select_kind("flag")
+        self._update_hint()
 
     # --- edits ---------------------------------------------------------
     def _not_saved(self, message: str) -> None:
         """One sentence on screen and in the toast; the values stay as typed."""
         text = "not saved: " + message
+        self._status_error = text
         self.notify(message)
         try:
-            self.query_one("#editor-help", Static).update(text)
+            self.query_one("#editor-status", Static).update(text)
         except Exception:  # noqa: BLE001 - the first frame may not be there
             pass
 
@@ -471,8 +296,8 @@ class EditorPage(LabPage):
             return False
         from hyperlab.services import args as args_service
 
-        # The field twins and the args map are written together, so the flag
-        # pane never keeps showing the value a field just replaced.
+        # The field twins and the args map are written together, so the list
+        # never keeps showing the value a field just replaced.
         try:
             args_service.sync_fields_to_args(self.model_row)
         except Exception as exc:  # noqa: BLE001 - one sentence, no traceback
@@ -494,35 +319,38 @@ class EditorPage(LabPage):
             range_note = self._range_note(key)
             self._not_saved(f"{reason} ({range_note})" if range_note else reason)
             return
-        pane = self._pane()
-        keep = self.query_one(EditorFieldsPanel).current_key() if pane == "fields" else ""
+        keep = self._panel().current_key()
         if not self._store():
             # A failed write keeps the screen and the value the user just typed.
             return
         self.reload()
         if keep:
             try:
-                self.query_one(EditorFieldsPanel).select_key(keep)
+                self._panel().select_key(keep)
             except Exception:  # noqa: BLE001 - the cursor is a nicety
                 pass
-            self._show_reference()
+            self._update_hint()
 
     def action_step(self, delta: int) -> None:
-        if self._focus == "flags":
+        if self._panel().current_kind() == "flag":
             self._step_flag(delta)
             return
-        item = self.query_one(EditorFieldsPanel).current_row()
+        item = self._field_row()
         if item is None or self.model_row is None:
             return
         ok, reason = service.adjust_field(self.model_row, item.key, delta)
         self._changed(ok, reason, item.key)
+
+    def _field_row(self):
+        entry = self._panel().current_entry()
+        return entry.field if entry is not None else None
 
     def _step_flag(self, delta: int) -> None:
         from hyperlab.services import flags as flag_service
 
         if self.model_row is None:
             return
-        flag_row = self.query_one(FlagReferencePanel).selected()
+        flag_row = self._panel().selected_flag()
         if flag_row is None:
             self.notify("no flag is selected")
             return
@@ -535,17 +363,14 @@ class EditorPage(LabPage):
     def action_edit(self) -> None:
         if self.model_row is None:
             return
-        if self._focus == "flags":
+        if self._panel().current_kind() == "flag":
             self._flag_action()
             return
-        item = self.query_one(EditorFieldsPanel).current_row()
-        if item is None:
-            return
-        self._edit_key(item.key)
+        self._edit_key(self._panel().current_field_key())
 
     def _edit_key(self, key: str) -> None:
-        """The one edit path a field uses; the flag pane calls the same one."""
-        if self.model_row is None:
+        """The one edit path a field uses; a flag row calls the same one."""
+        if self.model_row is None or not key:
             return
         item = next(
             (entry for entry in service.editor_rows(self.model_row) if entry.key == key),
@@ -591,12 +416,12 @@ class EditorPage(LabPage):
         )
 
     def _flag_action(self) -> None:
-        """Enter on a reference row: switch, closed set, a field, else the flag box."""
+        """Enter on a flag row: switch, closed set, a field, else the flag box."""
         from hyperlab.services import flags as flag_service
 
         if self.model_row is None:
             return
-        flag_row = self.query_one(FlagReferencePanel).selected()
+        flag_row = self._panel().selected_flag()
         if flag_row is None:
             self.notify("no flag is selected")
             return
@@ -608,7 +433,7 @@ class EditorPage(LabPage):
         if flag_row.kind == "switch" or values:
             self._step_flag(1)
             return
-        key = _FIELD_FOR_FLAG.get(flag_row.name, "")
+        key = FIELD_FOR_FLAG.get(flag_row.name, "")
         if key:
             self._edit_key(key)
             return
@@ -628,7 +453,7 @@ class EditorPage(LabPage):
         if value is None or self.model_row is None:
             return
         ok, reason = flag_service.set_flag_value(self.model_row, flag_row, value)
-        self._changed(ok, reason, _FIELD_FOR_FLAG.get(flag_row.name, ""))
+        self._changed(ok, reason, FIELD_FOR_FLAG.get(flag_row.name, ""))
 
     def action_clear_flag(self) -> None:
         """X: back to the engine default; a switch goes off."""
@@ -636,10 +461,10 @@ class EditorPage(LabPage):
 
         if self.model_row is None:
             return
-        if self._focus != "flags":
-            self.notify("F opens the flag pane first")
+        if self._panel().current_kind() != "flag":
+            self.notify("select a flag row first")
             return
-        flag_row = self.query_one(FlagReferencePanel).selected()
+        flag_row = self._panel().selected_flag()
         if flag_row is None:
             self.notify("no flag is selected")
             return
@@ -661,7 +486,7 @@ class EditorPage(LabPage):
         ok, reason = flag_service.set_flag_value(self.model_row, flag_row, value)
         if ok:
             self.notify(f"{flag_row.name} cleared")
-        self._changed(ok, reason, _FIELD_FOR_FLAG.get(flag_row.name, ""))
+        self._changed(ok, reason, FIELD_FOR_FLAG.get(flag_row.name, ""))
 
     def action_presets(self) -> None:
         if self.model_row is None:
@@ -768,15 +593,14 @@ class EditorPage(LabPage):
         if keep.get("mmproj"):
             self.model_row["mmproj"] = keep["mmproj"]
             self.model_row["vision"] = bool(keep.get("vision"))
-        pane = self._pane()
-        keep_key = self.query_one(EditorFieldsPanel).current_key() if pane == "fields" else ""
+        keep_key = self._panel().current_key()
         if not self._store():
             # Keep the reset values on screen; the sentence already names why.
             return
         self.reload()
         if keep_key:
             try:
-                self.query_one(EditorFieldsPanel).select_key(keep_key)
+                self._panel().select_key(keep_key)
             except Exception:  # noqa: BLE001 - the cursor is a nicety
                 pass
         self.notify("standard values restored; the file, family and port stay")
@@ -787,7 +611,7 @@ class EditorPage(LabPage):
         result = service.save_editor(self._lab(), self.model_row)
         if not result.ok:
             self.notify(result.errors[0])
-            self.query_one("#editor-help", Static).update(
+            self.query_one("#editor-status", Static).update(
                 "not saved: " + "; ".join(result.errors[:3])
             )
             return False
@@ -860,7 +684,8 @@ class EditorPage(LabPage):
             _prompt(
                 "Copy name",
                 name,
-                "The copy keeps every field and its flags. The file stays shared.",
+                "The copy keeps every field, its flags and its context. "
+                "Use a copy to keep 128k, 262k or vision variants of one file.",
             ),
             self._copy_answer,
         )
@@ -881,6 +706,46 @@ class EditorPage(LabPage):
             self.model_row = copy
             self.reload()
         self.notify(result.message)
+
+    def action_save_as(self) -> None:
+        """S: make a new launcher from these settings, then edit that row."""
+        if self.model_row is None:
+            return
+        name = str(self.model_row.get("name") or "Model")
+        label = service.context_label(self.model_row.get("ctx")).lower()
+        self.app.push_screen(
+            _prompt(
+                "Save as new",
+                f"{name} {label}",
+                "A new row keeps the same file and is how you keep 128k, 262k "
+                "or vision variants of one GGUF.",
+            ),
+            self._save_as_answer,
+        )
+
+    def _save_as_answer(self, name: str | None) -> None:
+        if self.model_row is None:
+            return
+        new_name = " ".join(str(name or "").split())
+        if not new_name:
+            self.notify("the new name cannot be empty")
+            return
+        rows = service.load_rows(self._lab()).rows
+        taken = [
+            str(item.get(key) or "")
+            for item in rows
+            for key in ("id", "name")
+        ]
+        copy = service.copy_row(self.model_row, new_name, taken)
+        copy["name"] = new_name
+        copy["title"] = new_name
+        self.model_row = copy
+        self.model_id = str(copy.get("id") or "")
+        # The new row has no saved timestamp yet; the one save path writes the
+        # catalog row and its run config, exactly as a normal save does.
+        self._saved_fp = ""
+        if self._save(f"saved as {new_name}"):
+            self.notify(f"saved as {new_name}")
 
     def action_remove(self) -> None:
         if self.model_row is None:

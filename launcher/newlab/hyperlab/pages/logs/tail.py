@@ -9,6 +9,7 @@ lines carry no tag, so a line is classified by keyword at read time.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -33,6 +34,7 @@ _PEAK_DECODE = re.compile(
     r"^\s*(?:think|answer|write)\s+[\d,]+\s+/\s+[\d,]+\s+[\d.]+ s\s+([\d.,]+|-)\s+tok/s"
 )
 _PEAK_CACHE: dict[tuple[str, int, float], tuple[float | None, float | None]] = {}
+_CONTEXT_CACHE: dict[tuple[str, int, float], str] = {}
 
 LEVELS = ("all", "warn+err", "load+ready", "request")
 LEVEL_LABELS = {
@@ -251,6 +253,42 @@ def cached_peaks(path: Path | None) -> tuple[float | None, float | None] | None:
     except OSError:
         return None
     return _PEAK_CACHE.get((str(path), stat.st_size, stat.st_mtime))
+
+
+def run_context_text(logs_dir: Path, log_id: str) -> str:
+    """The context this run was given, from its run config, or ``-``.
+
+    The run config sits beside the log folder as ``run/<id>.json`` and carries
+    ``--max-context`` in its args.  A file with no config, or a config that
+    cannot be read, is a dash, never an invented number.
+    """
+    if not log_id:
+        return "-"
+    config = Path(logs_dir).parent / "run" / f"{log_id}.json"
+    try:
+        stat = config.stat()
+    except OSError:
+        return "-"
+    key = (str(config), stat.st_size, stat.st_mtime)
+    cached = _CONTEXT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    value = "-"
+    try:
+        payload = json.loads(config.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        payload = None
+    args = payload.get("args") if isinstance(payload, dict) else None
+    if isinstance(args, list):
+        for index, item in enumerate(args):
+            if str(item) == "--max-context" and index + 1 < len(args):
+                try:
+                    value = f"{int(float(str(args[index + 1]))):,}"
+                except (TypeError, ValueError):
+                    value = "-"
+                break
+    _CONTEXT_CACHE[key] = value
+    return value
 
 
 class LogFollower:
@@ -492,4 +530,5 @@ __all__ = [
     "list_logs",
     "log_peaks",
     "matches_level",
+    "run_context_text",
 ]

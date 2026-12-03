@@ -55,8 +55,10 @@ _LOAD_RE = re.compile(
 )
 _CHAT_RE = re.compile(
     r"^\s*(read|think|answer|write|done|req|chat)\b"
-    r"|reading the prompt|generated in|prompt \d+ tokens"
+    r"|^\s*\[hyper\]|reading the prompt|generated in|prompt \d+ tokens"
 )
+_HYPER_RE = re.compile(r"^\[hyper\]")
+_HYPER_NUMBER_RE = re.compile(r"(?<![\w.:/-])(\d[\d,]*(?:\.\d+)?%?)(?=(?:t/s|s)?(?![\w.:/-]))")
 
 
 def clip(text: object, width: int) -> str:
@@ -94,6 +96,23 @@ def split_stamp(line: str) -> tuple[str, str]:
     return match.group(1), text[match.end():]
 
 
+def _append_body(text: Text, body: str, theme: str) -> None:
+    """A [hyper] row: the gutter muted, the leading word bold, every number the accent."""
+    if not _HYPER_RE.match(body):
+        text.append(body, style=palette.colour(theme, "log"))
+        return
+    text.append("[hyper]", style=palette.colour(theme, "muted"))
+    rest = body[len("[hyper]"):]
+    pos = 0
+    for match in _HYPER_NUMBER_RE.finditer(rest):
+        if match.start() > pos:
+            text.append(rest[pos:match.start()], style=palette.colour(theme, "log"))
+        text.append(match.group(1), style=palette.colour(theme, "accent"))
+        pos = match.end()
+    if pos < len(rest):
+        text.append(rest[pos:], style=palette.colour(theme, "log"))
+
+
 def line_text(
     line: str,
     theme: str = palette.DEFAULT_THEME,
@@ -119,7 +138,7 @@ def line_text(
     text.append(clock, style=palette.colour(theme, "dim"))
     text.append(f"{kind:<{KIND_WIDTH}}", style=palette.colour(theme, KIND_ROLE[kind]))
     text.append(" ")
-    text.append(body, style=palette.colour(theme, "log"))
+    _append_body(text, body, theme)
     return text
 
 

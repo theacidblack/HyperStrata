@@ -208,3 +208,118 @@ def test_i_and_m_on_the_folder_screen_open_the_add_box(tmp_path: Path) -> None:
                 await pilot.pause()
 
     asyncio.run(check())
+
+
+# --------------------------------------------------------------------------
+# First run: a saved scan is a launcher that is ready to start
+# --------------------------------------------------------------------------
+def write_preset(lab: catalog.LabPaths) -> None:
+    """The shipped Qwen preset, in the test's own lab folder."""
+    lab.presets_file.write_text(
+        json.dumps(
+            [
+                {
+                    "family": "qwen36",
+                    "name": "Qwen3.6 131k",
+                    "note": "the shipped default",
+                    "fields": {
+                        "ctx": 131072,
+                        "kv": "q4_0",
+                        "kv_rotate": True,
+                        "batch": 1024,
+                        "window": 8,
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_save_makes_a_launcher_with_the_preset_the_context_and_the_args(
+    tmp_path: Path,
+) -> None:
+    lab = make_lab(tmp_path)
+    write_preset(lab)
+    folder = tmp_path / "models"
+    write_gguf(folder / "Qwen-Long.gguf", "qwen35moe", context=196608, nextn=1)
+
+    page = SetupPage(lab)
+    page.add_folder(str(folder))
+    page.scan_folder(str(folder))
+    outcome = page.save()
+    assert outcome.ok and len(outcome.added) == 1
+
+    row = models.load_rows(lab).rows[0]
+    assert row["preset"] == "Qwen3.6 131k"
+    assert int(row["ctx"]) == 196608
+    assert row["kv"] == "q4_0"
+    assert row["args"]["--max-context"] == "196608"
+    assert row["args"]["--kv"] == "q4_0"
+    assert row["args"]["--prompt-batch"] == "1024"
+    assert row["args"]["--kv-rotate"] == "on"
+
+
+def test_the_folder_panel_names_save_before_the_first_scan(tmp_path: Path) -> None:
+    page = SetupPage(make_lab(tmp_path))
+    assert "S saves" in page.folders_panel.subtitle
+
+
+def test_scan_and_save_say_the_key_that_finishes_the_job(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "models"
+    write_gguf(folder / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+
+    page = SetupPage(lab)
+    page.add_folder(str(folder))
+    page.scan_folder(str(folder))
+    assert "press s to add them" in page.last_message
+
+    first = page.save()
+    assert first.ok and len(first.added) == 1
+    assert "press esc" in page.last_message
+    assert "Launchers" in page.last_message
+
+    again = page.save()
+    assert again.added == ()
+    assert "nothing new" in page.last_message
+
+
+def test_a_folder_with_no_gguf_says_what_to_do_next(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    page = SetupPage(lab)
+    page.scan_folder(str(empty))
+    assert "no .gguf file" in page.last_message
+    assert "press a" in page.last_message
+
+
+def test_a_file_the_lab_could_not_serve_is_refused_at_scan_time(
+    tmp_path: Path,
+) -> None:
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "models"
+    write_gguf(folder / "No-Tokens.gguf", "qwen35moe", vocab=0)
+    write_gguf(folder / "Flint-No-Template.gguf", "flint", chat_template=False)
+    write_gguf(folder / "Qwen-No-Template.gguf", "qwen35moe", chat_template=False)
+    write_gguf(folder / "Qwen-Ok.gguf", "qwen35moe")
+
+    page = SetupPage(lab)
+    page.add_folder(str(folder))
+    findings = page.scan_folder(str(folder))
+    by_name = {item.name: item for item in findings}
+
+    assert not by_name["No-Tokens.gguf"].ok
+    assert "tokenizer" in by_name["No-Tokens.gguf"].reason
+    assert not by_name["Flint-No-Template.gguf"].ok
+    assert "chat template" in by_name["Flint-No-Template.gguf"].reason
+    # Qwen has the bundled fallback template, so its own is not required.
+    assert by_name["Qwen-No-Template.gguf"].ok
+    assert by_name["Qwen-Ok.gguf"].ok
+
+    outcome = page.save()
+    assert outcome.ok
+    saved = {str(row.get("gguf")) for row in models.load_rows(lab).rows}
+    names = {Path(path).name for path in saved}
+    assert names == {"Qwen-No-Template.gguf", "Qwen-Ok.gguf"}

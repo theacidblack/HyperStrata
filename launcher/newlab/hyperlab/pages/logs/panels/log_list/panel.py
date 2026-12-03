@@ -19,11 +19,12 @@ from textual.widgets import RichLog, Static
 from hyperlab import catalog
 from hyperlab.tokens import palette
 
-from ...tail import LogFollower, cached_peaks, format_peak, log_peaks
+from ...tail import LogFollower, cached_peaks, format_peak, log_peaks, run_context_text
 
 KIND_WIDTH = 8
 PEAK_WIDTH = 8
 WHEN_WIDTH = 12
+CONTEXT_WIDTH = 9
 NAME_MIN = 12
 FALLBACK_ROWS = 30
 
@@ -38,14 +39,23 @@ def model_titles() -> dict[str, str]:
 
 
 def _name_width(width: int) -> int:
-    return max(NAME_MIN, width - KIND_WIDTH - PEAK_WIDTH * 2 - WHEN_WIDTH - 6)
+    """The model column, leaving the four-cell selection marker its room.
+
+    The header and every row share this width, so the CTX value is never the
+    cell a narrow window cuts off.
+    """
+    return max(
+        NAME_MIN,
+        width - KIND_WIDTH - PEAK_WIDTH * 2 - WHEN_WIDTH - CONTEXT_WIDTH - 11,
+    )
 
 
 def list_header(width: int = 96) -> str:
     name = _name_width(width)
     return (
-        f"{'MODEL':<{name}} {'KIND':<{KIND_WIDTH}} "
+        f"    {'MODEL':<{name}} {'KIND':<{KIND_WIDTH}} "
         f"{'PREFILL':>{PEAK_WIDTH}} {'DECODE':>{PEAK_WIDTH}}  {'WHEN':<{WHEN_WIDTH}}"
+        f" {'CTX':<{CONTEXT_WIDTH}}"
     )
 
 
@@ -80,6 +90,7 @@ def row_text(
     width: int = 96,
     peaks: tuple[float | None, float | None] | None = None,
     failed: bool = False,
+    context: str = "-",
 ) -> str:
     """One row of plain columns, without the selection marker."""
     name = _name_width(width)
@@ -106,7 +117,7 @@ def row_text(
     return (
         f"{catalog.shorten_middle(title, name):<{name}} {kind:<{KIND_WIDTH}} "
         f"{format_peak(prefill):>{PEAK_WIDTH}} {format_peak(decode):>{PEAK_WIDTH}}"
-        f"  {when:<{WHEN_WIDTH}}"
+        f"  {when:<{WHEN_WIDTH}} {str(context or '-'):<{CONTEXT_WIDTH}}"
     )
 
 
@@ -284,7 +295,15 @@ class LogListPanel(Vertical):
             title, _kind = title_for(entry, self.titles)
             peaks = cached_peaks(entry.path)
             is_failed = entry.kind == "server" and entry.log_id in failed
-            text = row_text(entry, title, width, peaks=peaks or (None, None), failed=is_failed)
+            context = run_context_text(self.follower.logs_dir, entry.log_id)
+            text = row_text(
+                entry,
+                title,
+                width,
+                peaks=peaks or (None, None),
+                failed=is_failed,
+                context=context,
+            )
             self.rows.append(text)
             line = f"{'  > ' if position == selected else '    '}{text}"
             if position == selected:

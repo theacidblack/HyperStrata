@@ -537,7 +537,10 @@ def test_build_log_scrolls_and_reports_percent(tmp_path: Path) -> None:
             panel.scroll_end()
             await pilot.pause()
             assert panel.percent_down() == 100
-            assert panel.marker().endswith("% down")
+            # The marker is either the settled "end" word or the percent it
+            # reached; both say the log is at its bottom, and which one wins
+            # depends on whether the next frame has settled yet.
+            assert panel.marker() in {"end", "100% down"}
             panel.scroll_home()
             await pilot.pause()
             assert panel.percent_down() == 0

@@ -59,7 +59,11 @@ class PortHolder:
 
     def sentence(self) -> str:
         name = self.name or "another program"
-        return f"port {self.port} is held by {name} (pid {self.pid}); the lab will not stop it"
+        return (
+            f"port {self.port} is held by {name} (pid {self.pid}); "
+            "the lab will not stop it. Stop that program, or pick another "
+            "port on the Models page."
+        )
 
 
 # The engine's own lines, read newest first.  The words a page may show come
@@ -81,21 +85,25 @@ _PHASE_LEGACY_PREFILL = re.compile(
     r"reading the prompt:\s*([\d,]+) of ([\d,]+) tokens"
 )
 _PHASE_LEGACY_ANSWER = re.compile(r"(thinking|answering):\s*(\d+) of ")
+_PHASE_HYPER_PREFILL = re.compile(r"^\[hyper\]\s+prefill\b")
+_PHASE_HYPER_ANSWER = re.compile(r"^\[hyper\]\s+(?:decode|thinking|tool)\b")
+_PHASE_HYPER_DONE = re.compile(r"^\[hyper\]\s+(?:drafts|experts|cache|graphs)\b")
 
 
 def phase_of(lines: Any) -> str:
     """One word for what the newest engine line says, or "" when it says none."""
     newest = list(lines)[-FEED_LINES:]
     for line in reversed(newest):
-        if _PHASE_PREFILL.search(line) or _PHASE_LEGACY_PREFILL.search(line):
+        if _PHASE_PREFILL.search(line) or _PHASE_LEGACY_PREFILL.search(line) or _PHASE_HYPER_PREFILL.search(line):
             return "prefill"
         if (
             _PHASE_ANSWER.search(line)
             or _PHASE_WRITE.search(line)
             or _PHASE_LEGACY_ANSWER.search(line)
+            or _PHASE_HYPER_ANSWER.search(line)
         ):
             return "answering"
-        if _PHASE_DONE.search(line):
+        if _PHASE_DONE.search(line) or _PHASE_HYPER_DONE.search(line):
             return "done"
         if _PHASE_READY.search(line):
             return "ready"
@@ -148,6 +156,44 @@ STATE_WORD_ALIASES = {
 
 # How long the run feed may stay silent before the screen says "stalled".
 LINE_STALL_SECONDS = 10.0
+
+# A stopped server is explained in plain words, with the one next action.
+# The words in the log belong to serve/server.py; only the reading is here.
+_CRASH_CAUSES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        ("address already in use", "only one usage of each socket address", "10048"),
+        "the port is already in use; stop the other program or pick another "
+        "port on the Models page",
+    ),
+    (
+        ("no kernel image",),
+        "the engine has no code for this card; rebuild it on the Build page "
+        "for this card's lane",
+    ),
+    (
+        ("out of memory",),
+        "the model did not fit in memory; free memory or use a smaller model",
+    ),
+    (
+        ("cannot find the file", "no such file", "filenotfound", "is not recognized"),
+        "a file the server needs is missing; check the engine on Build and "
+        "the model file on Models",
+    ),
+    (
+        ("unknown option", "unrecognized argument", "invalid argument"),
+        "the engine refused its options; this build and the run config do not "
+        "match, so rebuild on the Build page",
+    ),
+)
+
+
+def crash_cause(line: str) -> str:
+    """One plain sentence for a line that stopped the server, or ""."""
+    text = str(line or "").lower()
+    for needles, sentence in _CRASH_CAUSES:
+        if any(needle in text for needle in needles):
+            return sentence
+    return ""
 
 
 def state_word(state: str) -> str:
@@ -640,10 +686,19 @@ class ServerService:
 
     def _crash_line(self, code: int | None) -> str:
         log = self.log_path()
+        last = ""
         if log is not None:
             for line in reversed(catalog.tail_text(log, max_lines=40).splitlines()):
                 if line.strip():
-                    return f"the server exited (code {code}); last line: {line.strip()}"
+                    last = line.strip()
+                    break
+        cause = crash_cause(last)
+        if cause:
+            if last:
+                return f"the server stopped: {cause}; last line: {last}"
+            return f"the server stopped: {cause}"
+        if last:
+            return f"the server exited (code {code}); last line: {last}"
         return f"the server exited (code {code})"
 
     def start(
@@ -654,7 +709,11 @@ class ServerService:
         confirm: bool = False,
     ) -> ActionResult:
         if self.is_alive():
-            return ActionResult(False, f"a server is already running (pid {self._process.pid})")
+            return ActionResult(
+                False,
+                f"a server is already running (pid {self._process.pid}); "
+                "stop it with X before starting another",
+            )
         # C4: the load view is pushed before this call, so a retry must not
         # read the previous run's failure.  The error state goes first, before
         # the tokenizer stage and the run config write.
@@ -663,14 +722,35 @@ class ServerService:
         if model is None:
             model = self.select_model()
         if not model:
-            return ActionResult(False, "no model is selected; add one on the Models page first")
+            return ActionResult(
+                False,
+                "no model is selected; press O on the Models page to add a "
+                "model folder, then start it from Launchers",
+            )
         model = dict(model)
         # H9: one readiness gate before any process starts.  The same helper
         # the Models page uses says whether the file is there and whether this
         # engine can load its architecture.
         state = models.model_state(model)
         if state.word != "ready":
-            message = f"this model cannot start: {state.reason or state.word}"
+            gguf_text = str(model.get("gguf") or "").strip()
+            gguf = Path(gguf_text) if gguf_text else None
+            reason = state.reason or state.word
+            message = f"this model cannot start: {reason}"
+            if gguf is not None and not gguf.is_file():
+                message += f": {gguf}"
+            message += (
+                "; add the file or pick another model on the Models page (O)"
+            )
+            self._last_error = message
+            self._health = Health("failed", message)
+            return ActionResult(False, message)
+        engine = Path(self.lab.engine_file)
+        if not engine.is_file():
+            message = (
+                f"the engine is missing: {engine}; build it on the Build page "
+                "(B), or press U there to install a built engine file"
+            )
             self._last_error = message
             self._health = Health("failed", message)
             return ActionResult(False, message)
@@ -688,19 +768,27 @@ class ServerService:
             holder = self._holder(port)
             self._holder_seen = holder
             self._health = Health("failed", holder.sentence() if holder else
-                                  f"port {port} is in use; the lab will not stop it")
+                                  f"port {port} is in use; the lab will not stop it. "
+                                  "Stop the other program, or pick another port on "
+                                  "the Models page.")
             return ActionResult(False, self._health.detail, data=holder)
         self.task_lines = []
         self._note_lane_advice(model)
+        server = self.lab.dev_root / "serve" / "server.py"
+        if not server.is_file():
+            message = (
+                f"the server script is missing: {server}; reinstall the lab, "
+                "then start again"
+            )
+            self._last_error = message
+            self._health = Health("failed", message)
+            return ActionResult(False, message)
         tokenizer = self._run_tokenizer_stage(model, on_line)
         if isinstance(tokenizer, ActionResult):
             return tokenizer
         self.task_stage = "server"
         run_file = self._write_run_config(model, model_id, tokenizer)
         stem = run_file.stem
-        server = self.lab.dev_root / "serve" / "server.py"
-        if not server.is_file():
-            return ActionResult(False, f"the server script is missing: {server}")
         log = self.lab.logs_dir / f"{stem}.log"
         self._rotate_run_log(log, stem)
         self._note_task(
@@ -788,11 +876,18 @@ class ServerService:
         try:
             code = self._stage(argv, relay, str(self.lab.dev_root))
         except Exception as exc:  # noqa: BLE001 - report, never raise into a key
-            message = f"the tokenizer stage did not run: {exc}"
+            message = (
+                f"the tokenizer stage did not run: {exc}; make the pack by hand "
+                "with tools/strata_tokenizer.py, or reinstall the lab"
+            )
             self._note_task(message)
+            self._last_error = message
             return ActionResult(False, message)
         if code != 0:
-            message = f"the tokenizer stage exited (code {code})"
+            message = (
+                f"the tokenizer stage exited (code {code}); make the pack by "
+                "hand with tools/strata_tokenizer.py, or pick another model"
+            )
             self._last_error = message
             self._note_task(message)
             return ActionResult(False, message)
@@ -907,7 +1002,11 @@ class ServerService:
             if not stopped.ok:
                 return stopped
         if model is None:
-            return ActionResult(False, "no model is selected; add one on the Models page first")
+            return ActionResult(
+                False,
+                "no model is selected; press O on the Models page to add a "
+                "model folder, then start it from Launchers",
+            )
         return self.start(model)
 
     # --- health --------------------------------------------------------
@@ -1117,6 +1216,7 @@ __all__ = [
     "STATE_WORD_ALIASES",
     "LINE_STALL_SECONDS",
     "UNLOAD_TIMEOUT_S",
+    "crash_cause",
     "get_service",
     "http_get",
     "install_service",

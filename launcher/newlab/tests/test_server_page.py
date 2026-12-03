@@ -182,6 +182,10 @@ def test_phase_words_come_from_the_newest_feed_line() -> None:
     assert phase_of([" read      8,192 /   8,192     12.4 s     661 tok/s"]) == "prefill"
     assert phase_of([" answer      41 /     512      0.5 s    81.3 tok/s"]) == "answering"
     assert phase_of([" done      41      0.5 s    81.3 tok/s"]) == "done"
+    assert phase_of(["[hyper] prefill  2,000t/s 1s"]) == "prefill"
+    assert phase_of(["[hyper] thinking  120t/s 3s"]) == "answering"
+    assert phase_of(["[hyper] decode   170t/s   4s"]) == "answering"
+    assert phase_of(["[hyper] drafts   182 of 200 91%"]) == "done"
     assert phase_of(["fatal: out of memory"]) == "failed"
     assert phase_of(["an ordinary line"]) == ""
     # The newest line wins over an older, different state.
@@ -276,6 +280,66 @@ def test_a_running_server_shows_the_state_line_and_the_log(tmp_path: Path) -> No
     run(check())
 
 
+def test_a_running_server_is_one_status_line_and_the_log(tmp_path: Path) -> None:
+    """Owner report 2026-12-03: during a run the log IS the page."""
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    svc.task_lines = [
+        " load   experts loaded: in 8.4 s",
+        " ready  http://127.0.0.1:8099/v1",
+        " read      8,192 /   8,192     12.4 s     661 tok/s",
+        " answer      41 /     512      0.5 s    81.3 tok/s",
+    ]
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            visible = [
+                name
+                for name in (
+                    "#server-state",
+                    "#server-reason",
+                    "#server-health",
+                    "#server-empty",
+                    "#server-empty-note",
+                    "#server-actions",
+                    "#server-activity",
+                )
+                if page.query_one(name).display
+            ]
+            assert visible == ["#server-state"], visible
+            state = str(page.query_one("#server-state").render())
+            assert "last engine line" in state, state
+            assert "following" in state, state
+            assert page.feed_panel.display
+            assert page.feed_panel.size.height >= page.size.height // 2, (
+                page.feed_panel.size.height,
+                page.size.height,
+            )
+            assert len(state.splitlines()) == 1, state
+
+    run(check())
+
+
+def test_a_stopped_server_shows_no_log_panel(tmp_path: Path) -> None:
+    svc, _events, _calls = service(tmp_path)
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            assert not page.feed_panel.display
+            assert page.query_one("#server-empty").display
+            assert page.query_one("#server-empty-note").display
+
+    run(check())
+
+
 def test_the_feed_scroll_is_honest_and_keeps_the_error_in_reach(tmp_path: Path) -> None:
     svc, _events, _calls = service(tmp_path)
     assert svc.start().ok
@@ -298,6 +362,9 @@ def test_the_feed_scroll_is_honest_and_keeps_the_error_in_reach(tmp_path: Path) 
             # The paused strip names the key that resumes the follow.
             assert "paused" in page.feed_panel.paused_text()
             assert "f follows" in page.feed_panel.paused_text()
+            page.reload()
+            await pilot.pause()
+            assert "paused 1" in str(page.query_one("#server-state").render())
 
             # The oldest page shows no error line, yet the strip still carries it.
             assert page.cursor_home() is True
@@ -422,7 +489,6 @@ def test_the_facts_health_and_missing_run_log_say_where_things_are(
             await pilot.pause()
             # A short window still names the address a client pastes.
             plain = str(narrow.query_one("#server-state").render())
-            assert "Endpoint" in plain, plain
             assert "http://127.0.0.1:8099/" in plain, plain
 
             narrow.focus()
@@ -431,12 +497,12 @@ def test_the_facts_health_and_missing_run_log_say_where_things_are(
                 if narrow.checking is False:
                     break
                 await pilot.pause(0.05)
-            health = str(narrow.query_one("#server-health").render())
-            assert health.startswith("ready"), health
+            health = str(narrow.query_one("#server-state").render())
+            assert "ready" in health, health
             narrow.reload()
             await pilot.pause()
             # The answer survives a tick instead of vanishing with a toast.
-            assert str(narrow.query_one("#server-health").render()).startswith("ready")
+            assert "ready" in str(narrow.query_one("#server-state").render())
 
             log = svc.log_path()
             log.unlink(missing_ok=True)
@@ -687,10 +753,10 @@ def test_start_returns_at_once_while_the_tokenizer_stage_runs(tmp_path: Path) ->
     run(check())
 
 
-def test_the_sensor_row_reads_on_a_worker_and_keeps_the_last_value(
+def test_the_sensor_row_reads_on_a_worker_and_stays_off_the_live_page(
     tmp_path: Path,
 ) -> None:
-    """The tick never runs nvidia-smi: the row says reading, then the value."""
+    """The tick never runs nvidia-smi, and a run never shows an activity stack."""
 
     class SlowSampler:
         def __init__(self) -> None:
@@ -718,9 +784,9 @@ def test_the_sensor_row_reads_on_a_worker_and_keeps_the_last_value(
                 # The fake sensor is still inside sample(); a blocking read
                 # would be here until it is released.
                 assert elapsed < 0.5, elapsed
-                activity = str(page.query_one("#server-activity").render())
-                assert "reading the sensors" in activity, activity
-                assert "42%" not in activity
+                # The activity row is not part of the live page.
+                assert not page.query_one("#server-activity").display
+                assert not page.query_one("#server-health").display
                 for _ in range(100):
                     if sampler.calls:
                         break
@@ -733,15 +799,15 @@ def test_the_sensor_row_reads_on_a_worker_and_keeps_the_last_value(
                     break
                 await pilot.pause(0.02)
             assert page.last_heat is not None
+            assert page.last_heat.gpu.busy == 42.0
             await pilot.pause()
-            activity = str(page.query_one("#server-activity").render())
-            assert "42%" in activity, activity
-
-            # A later tick never falls back to "reading": the last value stays.
+            # A later tick keeps the value for the stopped view; it never
+            # paints an activity block over the log.
             page.reload()
-            activity = str(page.query_one("#server-activity").render())
-            assert "reading the sensors" not in activity, activity
-            assert "42%" in activity, activity
+            assert page.last_heat is not None
+            assert not page.query_one("#server-activity").display
+            state = str(page.query_one("#server-state").render())
+            assert "42%" not in state, state
 
     run(check())
 
@@ -866,8 +932,11 @@ def test_the_server_state_and_health_use_the_one_shared_word(tmp_path: Path) -> 
             state = str(page.query_one("#server-state").render())
             assert "loading" in state, state
             assert "starting" not in state, state
-            health = str(page.query_one("#server-health").render())
-            assert health == "loading", health
+            # The health word lives on the one status line; there is no
+            # second status strip while the run is alive.
+            health = page.query_one("#server-health")
+            assert not health.display
+            assert str(health.render()) == ""
 
     run(check())
 
@@ -904,6 +973,129 @@ def test_a_quiet_run_shows_the_age_of_the_last_engine_line(tmp_path: Path) -> No
             plain = str(page.query_one("#server-state").render())
             assert "last engine line 0 s ago" in plain, plain
             assert "stalled" not in plain, plain
+
+    run(check())
+
+
+def test_the_stall_word_survives_the_narrowest_window(tmp_path: Path) -> None:
+    """At 80x24 the old line cut the clock, so a stuck run looked healthy."""
+    now = {"t": 100.0}
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    svc.task_lines = [" ready  http://127.0.0.1:8099/v1"]
+    page = ServerPage(svc, clock=lambda: now["t"], id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page, (80, 24)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            now["t"] = 116.0
+            page.reload()
+            await pilot.pause()
+            plain = str(page.query_one("#server-state").render())
+            assert "last engine line 16 s ago" in plain, plain
+            assert "stalled" in plain, plain
+            assert "http://127.0.0.1:8099/" in plain, plain
+
+    run(check())
+
+
+# --------------------------------------------------------------------------
+# Start failures name the cause and the one next action
+# --------------------------------------------------------------------------
+def test_a_missing_engine_is_refused_before_the_server_starts(tmp_path: Path) -> None:
+    svc, _events, calls = service(tmp_path)
+    svc.lab.engine_file.unlink()
+    result = svc.start()
+    assert result.ok is False
+    assert "engine is missing" in result.message, result.message
+    assert str(svc.lab.engine_file) in result.message, result.message
+    assert "Build page" in result.message, result.message
+    assert calls == []
+    assert svc.snapshot().state == "failed"
+
+
+def test_a_missing_model_names_the_file_and_where_to_fix_it(tmp_path: Path) -> None:
+    svc, _events, calls = service(tmp_path)
+    model = svc.models()[0]
+    Path(model["gguf"]).unlink()
+    result = svc.start()
+    assert result.ok is False
+    assert "cannot start" in result.message, result.message
+    assert str(model["gguf"]) in result.message, result.message
+    assert "Models page" in result.message, result.message
+    assert calls == []
+
+
+def test_a_failed_tokenizer_stage_names_the_tool_and_the_way_out(
+    tmp_path: Path,
+) -> None:
+    lab = make_lab(tmp_path, pack=False)
+    calls: list = []
+
+    def stage(argv, on_line, cwd):
+        raise FileNotFoundError("tools/strata_tokenizer.py")
+
+    svc = ServerService(
+        lab,
+        process_factory=lambda argv, cwd, log: calls.append(argv),
+        http=lambda url, timeout: (200, "{}"),
+        probe=lambda port: False,
+        stage_runner=stage,
+        clock=lambda: 1.0,
+    )
+    result = svc.start()
+    assert result.ok is False
+    assert "tokenizer stage did not run" in result.message, result.message
+    assert "strata_tokenizer.py" in result.message, result.message
+    assert "reinstall the lab" in result.message, result.message
+    assert calls == []
+
+
+def test_a_server_that_stops_on_a_busy_port_is_explained_in_words(
+    tmp_path: Path,
+) -> None:
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    log = tmp_path / "lab" / "logs" / "qwen-test.log"
+    log.write_text(
+        "OSError: [WinError 10048] Only one usage of each socket address\n",
+        encoding="utf-8",
+    )
+    svc._process.code = 1  # noqa: SLF001 - the fake child exited
+    snap = svc.snapshot()
+    assert snap.state == "failed"
+    assert "the server stopped" in snap.detail, snap.detail
+    assert "port is already in use" in snap.detail, snap.detail
+    assert "Models page" in snap.detail, snap.detail
+
+
+def test_x_clears_a_failed_run_instead_of_asking_to_stop_nothing(
+    tmp_path: Path,
+) -> None:
+    svc, events, _calls = service(tmp_path)
+    assert svc.start().ok
+    (tmp_path / "lab" / "logs" / "qwen-test.log").write_text(
+        "hyper: unknown option --foo\n", encoding="utf-8"
+    )
+    svc._process.code = 7  # noqa: SLF001 - the fake child exited
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            assert str(page.query_one("#server-state").render()) == "failed"
+            page.focus()
+            await pilot.press("x")
+            await pilot.pause()
+            assert type(page.app.screen).__name__ != "Dialog"
+            assert str(page.query_one("#server-state").render()) != "failed"
+            assert not page.query_one("#server-reason").display
+            assert "cleared" in page.last_message, page.last_message
+            assert "terminate" not in events
 
     run(check())
 

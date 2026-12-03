@@ -109,6 +109,22 @@ def rendered_lines(app: HyperLab) -> list[str]:
     return lines
 
 
+def test_the_cpu_choice_says_it_overrides_every_launcher(lab: catalog.LabPaths) -> None:
+    """The pin is not a default for new rows: it replaces a launcher's threads.
+
+    The editor owns a thread count per launcher.  The Performance row must
+    say that it wins over that value, or the override is silent.
+    """
+    write_settings(lab, mode="cores", cores=[2, 3])
+    page = SettingsPage(
+        store_module.SettingsStore(lab), topology=four_core_topology(), is_running=lambda: False
+    )
+    note = page.cpu_panel.note_text()
+    assert "every launcher" in note
+    assert "--threads" in note
+    assert page.cpu_panel.GLOBAL_NOTE in note
+
+
 def test_every_settings_block_renders(lab: catalog.LabPaths) -> None:
     write_settings(lab)
     write_models(lab)

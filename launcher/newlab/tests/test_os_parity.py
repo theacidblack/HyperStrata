@@ -233,6 +233,9 @@ def _service(tmp_path: Path) -> tuple[ServerService, list, list]:
     lab = make_lab(tmp_path)
     (lab.dev_root / "serve").mkdir(parents=True, exist_ok=True)
     (lab.dev_root / "serve" / "server.py").write_text("print('fake')", encoding="utf-8")
+    # A real start needs a built engine; this fixture only needs a fake child.
+    lab.engine_file.parent.mkdir(parents=True, exist_ok=True)
+    lab.engine_file.write_bytes(b"engine")
     calls: list = []
     events: list = []
 

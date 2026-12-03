@@ -111,12 +111,24 @@ class OnboardingScreen(Screen[None]):
         return f"Welcome to {brand.FAMILY}"
 
     @property
+    def keys_text(self) -> str:
+        """The keys that really work here, named in one plain line."""
+        return (
+            "Keys: 1-9 open a tab   e engine   s setup   b build now   "
+            "t Python   esc close"
+        )
+
+    @property
     def first_action_text(self) -> str:
         """The one thing to do first, not a list of keys."""
         for step in self.steps:
             if not step.done:
                 return f"Start here: press {step.fix_key} to {step.fix}."
-        return "All three are done: press 2 to open the Models page."
+        if ready_model_count(self.lab) == 0:
+            # Setup is complete but nothing can run yet.  Do not claim ready:
+            # send the owner to the one page that says why the file is refused.
+            return "Setup is done, but no model can run yet: press 2 to see why."
+        return "A model is ready: press 2 to open Models, then run it from Launchers."
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="onboard-box"):
@@ -129,6 +141,7 @@ class OnboardingScreen(Screen[None]):
                 classes="onboard-note",
             )
             yield Static(self.first_action_text, classes="onboard-note")
+            yield Static(self.keys_text, id="onboard-keys", classes="onboard-note")
 
     def on_mount(self) -> None:
         self._shell = self.app
@@ -164,6 +177,16 @@ class OnboardingScreen(Screen[None]):
     async def on_key(self, event) -> None:  # noqa: ANN001 - Textual key event
         key = event.key
         event.stop()
+        # Only a key this card names may close it.  A stray letter used to
+        # dismiss the whole checklist with no effect and no way back.
+        handled = (
+            key in _DIGITS
+            or key in _NEXT
+            or key in _PREVIOUS
+            or key in ("s", "e", "b", "t", "escape", "backspace")
+        )
+        if not handled:
+            return
         if not getattr(self, "_closed", False):
             self._closed = True
             self.dismiss(None)

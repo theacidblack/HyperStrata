@@ -13,8 +13,10 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 from gguf_stub import write_gguf  # noqa: E402
 from hyperlab import catalog  # noqa: E402
-from hyperlab.services import resolve  # noqa: E402
-from hyperlab.services.server import PortHolder  # noqa: E402
+from hyperlab.services import gates, models, presets, resolve  # noqa: E402
+from hyperlab.services.server import PortHolder, ServerService  # noqa: E402
+
+DEV_TOOLS = Path(__file__).resolve().parents[3] / "tools"
 
 
 def make_lab(tmp: Path) -> catalog.LabPaths:
@@ -37,7 +39,7 @@ def make_lab(tmp: Path) -> catalog.LabPaths:
         logs_dir=home / "logs",
         run_dir=home / "run",
         packs_dir=home / "packs",
-        presets_file=tmp / "presets.json",
+        presets_file=catalog.paths().presets_file,
         user_presets_file=home / "presets.json",
         backup_dir=home / "backup",
     )
@@ -229,3 +231,98 @@ def test_a_missing_launcher_is_seven_refusals_not_a_crash() -> None:
     assert not result.ok
     assert [stage.key for stage in result.stages] == list(resolve.STAGE_KEYS)
     assert result.stop == "no launcher is selected"
+
+
+# --------------------------------------------------------------------------
+# A scanned model is a complete launcher, and its pack keeps its own template
+# --------------------------------------------------------------------------
+def test_a_scanned_model_is_a_complete_launcher_like_the_picker(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "models"
+    gguf = write_gguf(
+        folder / "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+        "qwen35moe",
+        context=65536,
+        nextn=1,
+    )
+    result = models.scan_folder(lab, str(folder))
+    assert result.ok and len(result.added) == 1
+    row = models.load_rows(lab).rows[0]
+    preset = presets.default_preset(lab, "qwen36")
+    assert row["preset"] == preset["name"]
+    assert row["args"]["--kv"] == "q4_0"
+    # The file asks for 65536; the launcher keeps the 131072 floor.
+    assert int(row["ctx"]) == models.CTX_MIN
+    assert row["args"]["--max-context"] == str(models.CTX_MIN)
+
+    picked, reason = models.launcher_from_file(lab, str(gguf))
+    assert reason == "" and picked is not None
+    models.add_row(lab, picked)
+    saved = {item["id"]: item for item in models.load_rows(lab).rows}
+    picked_saved = saved[picked["id"]]
+    assert picked_saved["preset"] == row["preset"]
+    assert int(picked_saved["ctx"]) == int(row["ctx"])
+    assert picked_saved["args"] == row["args"]
+
+
+def test_auto_launchers_also_produce_complete_launchers(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "models"
+    write_gguf(folder / "Qwen3.6-A-Q4.gguf", "qwen35moe", nextn=1)
+    models.scan_folder(lab, str(folder))
+    write_gguf(folder / "Qwen3.6-B-Q4.gguf", "qwen35moe", nextn=1)
+
+    made, skipped = models.auto_launchers(lab, str(folder))
+    assert skipped == [] and len(made) == 1
+    row = made[0]
+    assert row["preset"] == presets.default_preset(lab, "qwen36")["name"]
+    assert row["args"]["--max-context"] == str(row["ctx"])
+    assert row["args"]["--kv"] == row["kv"]
+
+
+def test_the_tokenizer_pack_keeps_each_models_own_template(tmp_path: Path) -> None:
+    import sys
+
+    if str(DEV_TOOLS) not in sys.path:
+        sys.path.insert(0, str(DEV_TOOLS))
+    from gguf_writer import GGUFWriter
+    import strata_tokenizer
+
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "models"
+    folder.mkdir(parents=True, exist_ok=True)
+    templates = {
+        "Qwen3.6-Finetune-A-Q4.gguf": (
+            "{% for m in messages %}<|A_{{ m.role }}|>{{ m.content }}{% endfor %}\nEND_A"
+        ),
+        "Qwen3.6-Finetune-B-Q4.gguf": (
+            "{% for m in messages %}<|B_{{ m.role }}|>{{ m.content }}{% endfor %}\r\nEND_B"
+        ),
+    }
+    for name, template in templates.items():
+        writer = GGUFWriter()
+        writer.add("general.architecture", "qwen35moe")
+        writer.add("general.name", name)
+        writer.add("tokenizer.ggml.model", "gpt2")
+        writer.add("tokenizer.ggml.tokens", ["a", "b", "ab"])
+        writer.add("tokenizer.ggml.merges", ["a b"])
+        writer.add("tokenizer.ggml.token_type", [1, 1, 1])
+        writer.add("tokenizer.chat_template", template)
+        writer.write(folder / name)
+
+    result = models.scan_folder(lab, str(folder))
+    assert result.ok and len(result.added) == 2
+    rows = {Path(str(row["gguf"])).name: row for row in models.load_rows(lab).rows}
+    assert set(rows) == set(templates)
+    pack_dirs = {resolve.pack_dir(lab, rows[name]) for name in templates}
+    assert len(pack_dirs) == 2
+    # The server build path and the gate path key the pack the same way.
+    service = ServerService(lab)
+    assert {service.pack_dir(rows[name]) for name in templates} == pack_dirs
+    assert len({gates.pack_key(rows[name]) for name in templates}) == 2
+
+    for name, template in templates.items():
+        pack = resolve.pack_dir(lab, rows[name])
+        strata_tokenizer.extract(str(folder / name), str(pack))
+        written = (pack / "tokenizer" / "chat_template.jinja").read_bytes()
+        assert written == template.encode("utf-8")

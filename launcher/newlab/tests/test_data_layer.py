@@ -285,10 +285,13 @@ def test_mmproj_candidates_same_folder_first(tmp_path: Path) -> None:
 
 
 def test_draft_candidates_apply_every_gate(tmp_path: Path) -> None:
-    model = write_gguf(tmp_path / "Qwen.gguf", "qwen35moe", nextn=0, pad=40000)
-    good = write_gguf(tmp_path / "Qwen-draft-Q4_0.gguf", "qwen35moe", nextn=0)
-    write_gguf(tmp_path / "Qwen-plain.gguf", "qwen35moe", nextn=0)
-    write_gguf(tmp_path / "other-draft.gguf", "qwen35moe", nextn=0, vocab=99)
+    # One private folder: the candidate scope also looks in nearby folders, and
+    # a sibling test folder named "...plain..." would otherwise match this check.
+    folder = tmp_path / "models"
+    model = write_gguf(folder / "Qwen.gguf", "qwen35moe", nextn=0, pad=40000)
+    good = write_gguf(folder / "Qwen-draft-Q4_0.gguf", "qwen35moe", nextn=0)
+    write_gguf(folder / "Qwen-plain.gguf", "qwen35moe", nextn=0)
+    write_gguf(folder / "other-draft.gguf", "qwen35moe", nextn=0, vocab=99)
     row = {"arch": "qwen35moe", "family": "qwen36", "gguf": str(model), "kv": "q4_0"}
     found = discovery.draft_candidates(row)
     paths = {item.path for item in found}

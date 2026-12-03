@@ -1,15 +1,15 @@
-"""The editor's two categories: essentials on the left, advanced flags on the right.
+"""The editor's reading order: one curated list of fields and flags.
 
 This module owns presentation only.  The field list is still
 :data:`hyperlab.services.models.EDITOR_FIELDS` and the flag list is still the
 one engine registry in :mod:`hyperlab.services.flags`; nothing here invents a
-flag or a family.  It answers three questions for the two panels:
+flag or a family.  It answers three questions for the one list:
 
-* which fields are essential, in which order, and which the family cannot take;
-* which registry flags are left over, and which group each one belongs to;
+* which field controls belong to which group, in reading order;
+* which registry flags are left over, and where each one sits;
 * what one plain sentence says when a control is unavailable.
 
-The split is data, so a test can assert the arch matrix without rendering.
+The order is data, so a test can assert the arch matrix without rendering.
 """
 
 from __future__ import annotations
@@ -22,103 +22,133 @@ from hyperlab import platform
 from hyperlab.services import flags as flag_service
 from hyperlab.services import models as service
 
-# --- left: essential controls ---------------------------------------------
-LEFT_GROUP_ORDER: tuple[str, ...] = (
+# --- the reading order ----------------------------------------------------
+# Basic first, arcane last.  Each group is a fixed sequence of item tokens: a
+# field key for a control the editor owns, or a ``--flag`` for the rest.  The
+# EXPERIMENTAL tail takes any registry flag the arch still has unplaced.
+LIST_GROUP_ORDER: tuple[str, ...] = (
     "MODEL",
     "CONTEXT",
     "DRAFTER",
     "SAMPLING",
-    "ENGINE",
+    "EXPERTS",
+    "ARCH",
     "SERVER",
+    "ADVANCED",
+    "EXPERIMENTAL",
 )
 
-LEFT_FIELD_GROUPS: dict[str, tuple[str, ...]] = {
+#: Groups above the divider are enough to run a model.
+BASIC_GROUPS: tuple[str, ...] = LIST_GROUP_ORDER[:7]
+
+#: The divider row sits after this group and before ADVANCED.
+DIVIDER_AFTER = "SERVER"
+
+LIST_GROUP_TITLES: dict[str, str] = {name: name for name in LIST_GROUP_ORDER}
+
+#: One short purpose line for the header of each group.
+GROUP_PURPOSE: dict[str, str] = {
+    "MODEL": "the launcher and the file it runs",
+    "CONTEXT": "what the model reads and how it is stored",
+    "DRAFTER": "how the next tokens are guessed",
+    "SAMPLING": "how a token is picked",
+    "EXPERTS": "the expert cache, threads and VRAM reserve",
+    "ARCH": "flags for this model family",
+    "SERVER": "the server port and conversation cache",
+    "ADVANCED": "tuning and multi-request settings",
+    "EXPERIMENTAL": "unmeasured knobs",
+}
+
+GROUP_ITEMS: dict[str, tuple[str, ...]] = {
     "MODEL": ("name", "gguf", "family", "vision", "mmproj"),
-    "CONTEXT": ("ctx", "kv", "preserve_thinking"),
-    "DRAFTER": ("draft", "draft_model", "lookup", "draft_vocab", "batch_mtp"),
+    "CONTEXT": ("ctx", "kv", "kv_whole", "kv_rotate"),
+    "DRAFTER": (
+        "draft",
+        "draft_model",
+        "draft_vocab",
+        "batch_mtp",
+        "window",
+        "lookup",
+        "tail_skip",
+    ),
     "SAMPLING": ("temp", "top_p", "top_k", "min_p"),
-    "ENGINE": ("batch", "window", "tail_skip"),
-    "SERVER": ("port",),
+    "EXPERTS": ("ram_experts", "swaps", "threads", "--cpu-cores", "vram_reserve"),
+    "ARCH": ("preserve_thinking", "--cache-bias"),
+    "SERVER": (
+        "port",
+        "--prompt-cache",
+        "--prompt-cache-every",
+        "--conversation-cache-mib",
+        "--conversation-cache-slots",
+        "--conversation-cache-min-tokens",
+        "--conversation-cache-min-free-mib",
+        "--pinned-session",
+        "--eos-ids",
+    ),
+    "ADVANCED": (
+        "--batch",
+        "--slots",
+        "batch",
+        "stage_mib",
+        "--stage-ahead",
+        "stage_read_mib",
+        "--phase-swap",
+        "--cpu-share",
+        "--lock-experts",
+        "--no-gpu-experts",
+        "--layer-split",
+        "--any-node",
+        "--vram-pool",
+        "--no-graphs",
+        "--skip-weight",
+    ),
+    # The two Inkling 2 knobs the registry and the docs both call
+    # experimental: they are drawn last, and never mixed into the ARCH row.
+    "EXPERIMENTAL": ("--attn-requant", "--loop-bf16"),
 }
 
-#: Registry flags the left pane already carries as its own control.
+#: Field controls that stand in front of a registry flag.
+FIELD_TOKENS: frozenset[str] = frozenset(
+    token
+    for items in GROUP_ITEMS.values()
+    for token in items
+    if not token.startswith("--")
+)
+
+#: Registry flags the essential field controls already carry.
 LEFT_FLAGS: frozenset[str] = frozenset(
-    {
-        "--max-context",
-        "--kv",
-        "--prompt-batch",
-        "--window",
-        "--lookup",
-        "--tail-skip",
-        "--temperature",
-        "--top-p",
-        "--top-k",
-        "--min-p",
-        "--no-draft",
-        "--draft-model",
-        "--draft-vocab",
-        "--batch-mtp",
-    }
+    flag_service.FIELD_FLAG_MAP[key]
+    for key in FIELD_TOKENS
+    if key in flag_service.FIELD_FLAG_MAP
 )
 
-# --- right: advanced flags, in meaningful groups --------------------------
-RIGHT_GROUP_ORDER: tuple[str, ...] = (
-    "MEMORY",
-    "CPU",
-    "CONVERSATION",
-    "STAGING",
-    "ROUTING",
-    "DIAGNOSTICS",
-)
+#: One group for every registry flag.  The EXPERIMENTAL tail is the default so
+#: a new registry flag still appears, in the last group, until it is curated.
+FLAG_GROUP: dict[str, str] = {}
+for _group in LIST_GROUP_ORDER:
+    for _token in GROUP_ITEMS[_group]:
+        if _token.startswith("--"):
+            FLAG_GROUP[_token] = _group
+        else:
+            _flag_name = flag_service.FIELD_FLAG_MAP.get(_token, "")
+            if _flag_name:
+                FLAG_GROUP.setdefault(_flag_name, _group)
+for _flag_row in flag_service.all_rows():
+    if _flag_row.env or _flag_row.test or _flag_row.src:
+        continue
+    FLAG_GROUP.setdefault(_flag_row.name, "EXPERIMENTAL")
 
-RIGHT_GROUP_TITLES: dict[str, str] = {
-    "MEMORY": "MEMORY / CACHE",
-    "CPU": "CPU / THREADS",
-    "CONVERSATION": "CONVERSATION CACHE",
-    "STAGING": "STAGING",
-    "ROUTING": "EXPERT ROUTING",
-    "DIAGNOSTICS": "DIAGNOSTICS",
+#: Field groups, kept for callers that read the split as data.
+LEFT_FIELD_GROUPS: dict[str, tuple[str, ...]] = {
+    group: tuple(token for token in items if not token.startswith("--"))
+    for group, items in GROUP_ITEMS.items()
 }
 
-#: One group for every registry flag the left pane does not carry.
-FLAG_GROUP: dict[str, str] = {
-    "--kv-whole": "MEMORY",
-    "--kv-rotate": "MEMORY",
-    "--ram-experts-mib": "MEMORY",
-    "--vram-reserve-mib": "MEMORY",
-    "--vram-pool": "MEMORY",
-    "--attn-requant": "MEMORY",
-    "--loop-bf16": "MEMORY",
-    "--threads": "CPU",
-    "--cpu-cores": "CPU",
-    "--cpu-threads": "CPU",
-    "--prompt-cache": "CONVERSATION",
-    "--prompt-cache-every": "CONVERSATION",
-    "--conversation-cache-mib": "CONVERSATION",
-    "--conversation-cache-slots": "CONVERSATION",
-    "--conversation-cache-min-tokens": "CONVERSATION",
-    "--conversation-cache-min-free-mib": "CONVERSATION",
-    "--pinned-session": "CONVERSATION",
-    "--stage-mib": "STAGING",
-    "--stage-ahead": "STAGING",
-    "--stage-read-mib": "STAGING",
-    "--phase-swap": "STAGING",
-    "--cpu-share": "STAGING",
-    "--expert-swaps": "ROUTING",
-    "--lock-experts": "ROUTING",
-    "--no-gpu-experts": "ROUTING",
-    "--expert-profile": "ROUTING",
-    "--layer-split": "ROUTING",
-    "--any-node": "ROUTING",
-    "--skip-weight": "ROUTING",
-    "--cache-bias": "ROUTING",
-    "--no-graphs": "DIAGNOSTICS",
-    "--batch": "DIAGNOSTICS",
-    "--slots": "DIAGNOSTICS",
-    "--eos-ids": "DIAGNOSTICS",
-}
+# Compatibility names for the old advanced-pane split.
+RIGHT_GROUP_ORDER = LIST_GROUP_ORDER
+RIGHT_GROUP_TITLES = LIST_GROUP_TITLES
 
-# One label column for both panes, so a value starts at the same cell in each.
+# One label column for the list, so a value starts at a stable cell.
 LABEL_WIDTH_MIN = 12
 LABEL_WIDTH_MAX = 26
 VALUE_WIDTH_MIN = 8
@@ -126,7 +156,7 @@ STATE_WIDTH = 5
 
 
 def label_width(panel_width: int) -> int:
-    """The shared label column width for one pane of ``panel_width`` cells."""
+    """The label column width for one pane of ``panel_width`` cells."""
     width = int(panel_width or 0)
     return min(LABEL_WIDTH_MAX, max(LABEL_WIDTH_MIN, width // 3))
 
@@ -135,6 +165,126 @@ def value_width(panel_width: int, label: int) -> int:
     """The value column left after the label, the state cell and padding."""
     # DataTable pads every cell by one cell on each side; three columns cost six.
     return max(VALUE_WIDTH_MIN, int(panel_width or 0) - int(label) - STATE_WIDTH - 6)
+
+
+# --- plain labels ----------------------------------------------------------
+# A label is what the owner reads; the real flag name is kept, whole, in the
+# description.  Every label here is 20 cells or fewer, so the column never
+# cuts a word in half at any window width the editor supports.
+FIELD_LABELS: dict[str, str] = {
+    "name": "name",
+    "gguf": "model file",
+    "family": "family",
+    "vision": "pictures",
+    "mmproj": "projector",
+    "ctx": "context",
+    "kv": "KV cache",
+    "kv_whole": "whole KV at load",
+    "kv_rotate": "rotate KV heads",
+    "draft": "draft block",
+    "draft_model": "draft file",
+    "draft_vocab": "draft vocabulary",
+    "batch_mtp": "batch MTP",
+    "window": "window",
+    "lookup": "lookup",
+    "tail_skip": "expert window",
+    "temp": "temperature",
+    "top_p": "top p",
+    "top_k": "top k",
+    "min_p": "min p",
+    "ram_experts": "RAM experts",
+    "swaps": "expert swaps",
+    "threads": "threads",
+    "vram_reserve": "VRAM free",
+    "stage_mib": "stage VRAM",
+    "stage_read_mib": "read stage VRAM",
+    "port": "port",
+    "preserve_thinking": "keep thinking",
+    "batch": "prompt batch",
+}
+
+FLAG_LABELS: dict[str, str] = {
+    "--prompt-cache": "prompt checkpoints",
+    "--prompt-cache-every": "checkpoint every",
+    "--conversation-cache-mib": "parked RAM",
+    "--conversation-cache-slots": "parked chats",
+    "--conversation-cache-min-tokens": "park min tokens",
+    "--conversation-cache-min-free-mib": "park min free RAM",
+    "--pinned-session": "pinned session",
+    "--eos-ids": "end tokens",
+    "--cache-bias": "VRAM router bias",
+    "--batch": "answers at once",
+    "--slots": "answers alias",
+    "--no-draft": "draft off",
+    "--draft-model": "draft file",
+    "--draft-vocab": "draft vocabulary",
+    "--batch-mtp": "batch MTP",
+    "--stage-ahead": "stage ahead",
+    "--phase-swap": "phase swap",
+    "--cpu-share": "CPU share",
+    "--lock-experts": "lock experts",
+    "--no-gpu-experts": "CPU only experts",
+    "--layer-split": "layer split",
+    "--any-node": "any NUMA node",
+    "--vram-pool": "VRAM pool",
+    "--no-graphs": "no CUDA graphs",
+    "--skip-weight": "skip by weight",
+    "--cpu-cores": "cpu cores (Settings)",
+    "--attn-requant": "attention format",
+    "--loop-bf16": "loop BF16",
+}
+
+
+def field_label(key: str) -> str:
+    """The short label for a field key; the key itself when it has none."""
+    return FIELD_LABELS.get(key, key)
+
+
+def flag_label(name: str) -> str:
+    """The short label for a flag; the flag itself when it has none."""
+    return FLAG_LABELS.get(name, name)
+
+
+# --- plain values ----------------------------------------------------------
+# Values 0, -1, -, off and auto are engine words, not answers.  Each table says
+# what the word means for that one knob.
+VALUE_WORDS: dict[str, dict[str, str]] = {
+    "--batch": {"0": "one at a time", "-": "one at a time"},
+    "--slots": {"-": "not set; --batch decides"},
+    "--conversation-cache-mib": {"0": "off"},
+    "--cache-bias": {"0": "off"},
+    "--cpu-share": {"-": "off"},
+    "--phase-swap": {"-": "off"},
+    "--skip-weight": {"-": "off"},
+    "--lookup": {"0": "off"},
+    "--stage-ahead": {"-": "engine default"},
+    "--pinned-session": {"-": "none"},
+    "--eos-ids": {"-": "the file's"},
+    "--layer-split": {"auto": "auto (even split)"},
+    "--draft-vocab": {"0": "all ids"},
+    "--cpu-cores": {"-": "off (auto)", "off": "off (auto)"},
+    "ram_experts": {"-1": "all of RAM", "-": "auto (the engine)"},
+    "vram_reserve": {"-": "auto (the card)"},
+    "threads": {"auto": "auto (every core)", "-": "auto (every core)"},
+    "tail_skip": {"0": "off"},
+    "min_p": {"0": "off"},
+    "mmproj": {"-": "none"},
+    "draft_model": {"-": "none"},
+}
+
+
+def value_text(raw: Any, name: str = "", key: str = "") -> str:
+    """One value as the owner reads it, never a bare engine word."""
+    text = "" if raw is None else str(raw)
+    for lookup in (name, key):
+        if not lookup:
+            continue
+        words = VALUE_WORDS.get(lookup)
+        if words and text in words:
+            return words[text]
+    if text in ("", "-"):
+        return "engine default"
+    return text
 
 
 # --- per-row facts ---------------------------------------------------------
@@ -217,45 +367,51 @@ def vision_state(row: dict[str, Any], lab: Any = None) -> VisionState:
     return VisionState(True, True, "on" if service.is_on(row, "vision") else "off", "")
 
 
-# --- left rows -------------------------------------------------------------
+# --- left rows: the field controls ---------------------------------------
 def _draft_row_label(row: dict[str, Any], label: str) -> str:
     if not mtp_supported(row):
         return "draft on"
     return label
 
 
+def _field_allowed(row: dict[str, Any], key: str, family: Any, vision: VisionState) -> bool:
+    if key == "preserve_thinking" and not (family and family.preserve_thinking):
+        return False
+    if key in ("vision", "mmproj") and not vision.supported:
+        return False
+    if key == "draft_model" and not draft_file_allowed(row):
+        return False
+    if key == "draft_vocab" and not (mtp_supported(row) or draft_file_allowed(row)):
+        return False
+    if key == "batch_mtp" and not mtp_supported(row):
+        return False
+    if key == "draft" and family is not None and "mtp" not in family.draft:
+        return False
+    return True
+
+
 def left_rows(row: dict[str, Any], lab: Any = None) -> list[service.EditorRow]:
-    """The essential rows for one model, with inapplicable families hidden."""
+    """The essential field controls for one model, in reading order."""
     by_key = {item.key: item for item in service.editor_rows(row)}
     family = service.family_of_row(row)
     vision = vision_state(row, lab)
     out: list[service.EditorRow] = []
-    for group in LEFT_GROUP_ORDER:
+    for group in LIST_GROUP_ORDER:
         first = True
-        for key in LEFT_FIELD_GROUPS[group]:
-            item = by_key.get(key)
-            if item is None:
+        for token in GROUP_ITEMS[group]:
+            if token.startswith("--"):
                 continue
-            if key == "preserve_thinking" and not (family and family.preserve_thinking):
+            item = by_key.get(token)
+            if item is None or not _field_allowed(row, token, family, vision):
                 continue
-            if key in ("vision", "mmproj") and not vision.supported:
-                continue
-            if key == "draft_model" and not draft_file_allowed(row):
-                continue
-            if key == "draft_vocab" and not (mtp_supported(row) or draft_file_allowed(row)):
-                continue
-            if key == "batch_mtp" and not mtp_supported(row):
-                continue
-            if key == "draft" and family is not None and "mtp" not in family.draft:
-                continue
-            if key == "vision":
+            if token == "vision":
                 item = replace(
                     item,
                     value=vision.value,
                     ok=vision.available,
                     reason=vision.note,
                 )
-            if key == "draft":
+            if token == "draft":
                 item = replace(item, label=_draft_row_label(row, item.label))
             out.append(replace(item, group=group if first else ""))
             first = False
@@ -288,10 +444,10 @@ def left_notes(row: dict[str, Any], lab: Any = None) -> dict[str, str]:
     return notes
 
 
-# --- right rows ------------------------------------------------------------
+# --- right rows: the registry flags --------------------------------------
 @dataclass(frozen=True)
 class FlagRow:
-    """One advanced flag row: its heading group, value and availability."""
+    """One flag row: its heading group, value and availability."""
 
     group: str
     flag: flag_service.Flag
@@ -316,33 +472,121 @@ def engine_missing(lab: Any, name: str) -> str:
     return f"{name} is not in this engine build; the lab leaves it out"
 
 
-def right_rows(row: dict[str, Any], lab: Any = None) -> list[FlagRow]:
-    """Every remaining flag for this arch, grouped and in registry order."""
-    arch = flag_service.arch_for_row(row)
-    visible = [flag for flag in flag_service.visible_flags(arch) if flag.name not in LEFT_FLAGS]
-    out: list[FlagRow] = []
-    for group in RIGHT_GROUP_ORDER:
-        first = True
-        for flag_row in visible:
-            if FLAG_GROUP.get(flag_row.name, "DIAGNOSTICS") != group:
+def flag_group(name: str, ok: bool = True) -> str:
+    """The group one flag belongs to; the contract is fixed by family."""
+    return FLAG_GROUP.get(name, "EXPERIMENTAL")
+
+
+def _flag_order() -> dict[str, int]:
+    order: dict[str, int] = {}
+    index = 0
+    for group in LIST_GROUP_ORDER:
+        for token in GROUP_ITEMS[group]:
+            if not token.startswith("--"):
                 continue
-            ok, reason = flag_service.availability(row, flag_row)
-            if not ok:
-                reason = _short_reason(reason)
-            else:
-                missing = engine_missing(lab, flag_row.name)
-                if missing:
-                    ok, reason = False, missing
-            out.append(
+            if token not in order:
+                order[token] = index
+            index += 1
+    return order
+
+
+FLAG_ORDER: dict[str, int] = _flag_order()
+
+
+def _flag_changes_nothing(row: dict[str, Any], flag_row: flag_service.Flag) -> bool:
+    """A flag the file's own drafter already owns changes nothing.
+
+    ``--draft-model`` is the separate-file path.  When a Qwen file carries
+    its own MTP block and that block is on, the file is the drafter and the
+    flag is dead.  Flint and Inkling keep the row, with the registry reason.
+    """
+    if flag_row.name != "--draft-model":
+        return False
+    family = service.family_of_row(row)
+    if family is None or "file" not in family.draft:
+        return False
+    return has_mtp_block(row) and service.is_on(row, "draft")
+
+
+def cpu_pin(lab: Any) -> tuple[str, str]:
+    """The Settings CPU pin as the engine will receive it, and its provenance.
+
+    The pin is a global choice in Settings, not a launcher field: runconfig
+    writes it on every run.  The editor shows it, read only, so the flag is
+    visible and the place that owns it is named.
+    """
+    try:
+        from hyperlab.services import runconfig
+
+        pin, threads_mode = runconfig._pin(lab)
+    except Exception:  # noqa: BLE001 - a missing lab keeps the row honest
+        return "off (auto)", "set in Settings on the CPU row; it applies to every launcher"
+    if not pin:
+        return (
+            "off (auto)",
+            "no CPU pin is set; change it in Settings on the CPU row",
+        )
+    flag = "--cpu-threads" if threads_mode else "--cpu-cores"
+    spec = ",".join(str(item) for item in pin)
+    return (
+        spec,
+        f"set in Settings on the CPU row; every run writes {flag} {spec}",
+    )
+
+
+def right_rows(row: dict[str, Any], lab: Any = None) -> list[FlagRow]:
+    """Every registry flag for this arch, in reading order.
+
+    A flag whose field control is also drawn stays here; the list merges the
+    two sources and draws the field once.  A flag the engine refuses moves to
+    ADVANCED with the registry's own reason, so it is never silently hidden.
+    A flag that cannot change anything is not drawn at all.
+    """
+    arch = flag_service.arch_for_row(row)
+    visible = list(flag_service.visible_flags(arch))
+    entries: list[tuple[str, int, FlagRow]] = []
+    for index, flag_row in enumerate(visible):
+        if _flag_changes_nothing(row, flag_row):
+            continue
+        ok, reason = flag_service.availability(row, flag_row)
+        if not ok:
+            reason = _short_reason(reason)
+        else:
+            missing = engine_missing(lab, flag_row.name)
+            if missing:
+                ok, reason = False, missing
+        group = flag_group(flag_row.name, ok)
+        order = FLAG_ORDER.get(flag_row.name, 1000 + index)
+        entries.append(
+            (
+                group,
+                order,
                 FlagRow(
-                    group=RIGHT_GROUP_TITLES[group] if first else "",
+                    group="",
                     flag=flag_row,
                     value=flag_service.flag_value(row, flag_row),
                     ok=ok,
                     reason=reason,
-                )
+                ),
             )
-            first = False
+        )
+    cores = flag_service.flag("--cpu-cores")
+    if cores is not None and flag_service.test_flag_arch(cores, arch or ""):
+        value, reason = cpu_pin(lab)
+        entries.append(
+            (
+                flag_group(cores.name, False),
+                FLAG_ORDER.get(cores.name, 1000 + len(visible)),
+                FlagRow(group="", flag=cores, value=value, ok=False, reason=reason),
+            )
+        )
+    entries.sort(key=lambda entry: (LIST_GROUP_ORDER.index(entry[0]), entry[1]))
+    out: list[FlagRow] = []
+    first_of_group = ""
+    for group, _order, entry in entries:
+        label = LIST_GROUP_TITLES[group] if group != first_of_group else ""
+        first_of_group = group
+        out.append(replace(entry, group=label))
     return out
 
 
@@ -355,22 +599,35 @@ def _short_reason(text: str) -> str:
 
 
 def right_group_names() -> tuple[str, ...]:
-    return tuple(RIGHT_GROUP_TITLES[name] for name in RIGHT_GROUP_ORDER)
+    return tuple(LIST_GROUP_TITLES[name] for name in LIST_GROUP_ORDER)
 
 
 __all__ = [
+    "BASIC_GROUPS",
+    "DIVIDER_AFTER",
+    "FIELD_LABELS",
     "FLAG_GROUP",
+    "FLAG_LABELS",
+    "FLAG_ORDER",
     "FlagRow",
+    "GROUP_ITEMS",
+    "GROUP_PURPOSE",
     "LABEL_WIDTH_MAX",
     "LABEL_WIDTH_MIN",
     "LEFT_FIELD_GROUPS",
     "LEFT_FLAGS",
-    "LEFT_GROUP_ORDER",
+    "LIST_GROUP_ORDER",
+    "LIST_GROUP_TITLES",
     "RIGHT_GROUP_ORDER",
     "RIGHT_GROUP_TITLES",
+    "VALUE_WORDS",
     "VisionState",
+    "cpu_pin",
     "draft_file_allowed",
     "engine_missing",
+    "field_label",
+    "flag_group",
+    "flag_label",
     "has_mtp_block",
     "label_width",
     "left_notes",
@@ -379,6 +636,7 @@ __all__ = [
     "nextn_for",
     "right_group_names",
     "right_rows",
+    "value_text",
     "value_width",
     "vision_note_for",
     "vision_state",

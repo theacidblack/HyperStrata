@@ -62,8 +62,15 @@ class LogsPage(LabPage):
         height: 1fr;
     }
     """
+    # Esc, Backspace and Del stay the shell's keys; the page handles them in
+    # on_key so they can leave a viewer without leaving the page.  They are
+    # named in the key map but not bound here.
     BINDINGS = [
-        *keymap.page_bindings("logs"),
+        *[
+            Binding(row.key, row.action, row.what, show=row.kind != "hidden")
+            for row in keymap.screen_keys("logs")
+            if row.key not in keymap.RESERVED_APP_KEYS
+        ],
         Binding("W", "wrap", "wrap", show=False),
     ]
 
@@ -200,6 +207,14 @@ class LogsPage(LabPage):
         self.follower.select(Path(path))
         self.open_viewer = True
         self.follower.set_follow(True)
+        self.reload()
+        self._refocus()
+
+    def show_run(self, path: Path | str) -> None:
+        """Show the run list with this run selected; Enter opens its log."""
+        self.follower.select(Path(path))
+        self.follower.set_follow(True)
+        self.open_viewer = False
         self.reload()
         self._refocus()
 

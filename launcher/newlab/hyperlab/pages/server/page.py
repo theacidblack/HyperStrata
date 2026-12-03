@@ -1,9 +1,10 @@
-"""Server page: one state line, then the model's own log.
+"""Server page: one status line, then the model's own log.
 
 With nothing loaded the page is the old page's four lines and nothing else:
 ``no model``, a blank line, ``No model is loaded.`` and the Launchers sentence.
-A running model shows the state line and address, then its log, which takes
-every remaining row.
+A running model is the log: one status line names the state, the address, the
+context and how long the engine has been quiet; the feed takes every remaining
+row.  So the Server page and the Logs page show the same thing during a run.
 
 Nothing on this page runs a probe, an HTTP GET, a sensor read or a stage on the
 UI thread: the health check, a start, a stop and the port probe after a stop all
@@ -21,7 +22,6 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
 from textual.widgets import Static
-from rich.text import Text
 
 from hyperlab import keymap
 from hyperlab.actions import ActionResult
@@ -43,14 +43,11 @@ from hyperlab.services.server import (
     state_word,
 )
 from hyperlab.tokens import palette
+from .line_view import clip
 from .panels.feed.panel import FeedPanel
 from .summary import (
     context_text,
-    fact_rows,
     model_file_text,
-    render_activity,
-    render_facts,
-    requests_seen,
 )
 
 _CHECKING = "checking /health ..."
@@ -168,51 +165,48 @@ class ServerPage(LabPage):
         theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
         note = _CHECKING if self.checking else self.busy_note
         if alive:
-            failed = phase in ("failed", "error") or snap.state == "failed"
+            # The live log is the page.  One line says what runs and how long
+            # the engine has been quiet; everything else is the feed.
             word = state_word(note or phase or "stopped")
             lines = self.feed_panel.lines()
             self._track_line(lines)
-            reading = self.feed.observe(lines, sample=True)
-            heat = self._heat()
-            width = self._room()
-            compact = (self.size.height or 30) < 30
-            newest = reading.last or (lines[-1] if lines else "n/a")
+            self.feed.observe(lines, sample=True)
+            # Keep the sensor read alive while the activity row is hidden, so
+            # the next stopped view already has a value.
+            self._heat()
+            parts: list[tuple[str, str]] = [("word", word)]
+            model = model_file_text(snap.run_file, snap.model)
+            if model and model != "n/a":
+                parts.append(("model", Path(model).name))
+            context = context_text(snap.health.ctx, snap.run_file)
+            if context and context != "n/a":
+                parts.append(("ctx", f"ctx {context}"))
+            if snap.port:
+                parts.append(("endpoint", f"http://127.0.0.1:{snap.port}/"))
+            health_text = self._health_text(snap)
+            # Context is the normal second fact; a failed health answer keeps
+            # its reason on the same line.
+            if health_text and (
+                not context or context == "n/a" or health_text.startswith("failed")
+            ):
+                parts.append(("health", health_text))
+            if self.feed_panel.rows_back > 0:
+                parts.append(("paused", f"paused {self.feed_panel.rows_back}"))
             age = self._line_age_text()
             if age:
-                newest = f"{newest}   {age}"
-            rows = fact_rows(
-                state=word,
-                model=model_file_text(snap.run_file, snap.model),
-                port=snap.port,
-                context=context_text(snap.health.ctx, snap.run_file),
-                elapsed=self._elapsed(),
-                endpoint=f"http://127.0.0.1:{snap.port}/" if snap.port else "n/a",
-                newest=newest,
-                compact=compact,
-            )
-            state.update(render_facts(rows, theme, width))
-            health_text = self._health_text(snap)
-            health_line.update(health_text)
-            health_line.display = bool(health_text)
-            reason.update(snap.detail if failed else "")
-            reason.display = bool(failed and snap.detail)
+                parts.append(("age", age))
+            if self.feed_panel.rows_back <= 0:
+                parts.append(("following", "following"))
+            state.update(self._fit_parts(parts, self._room()))
+            reason.update("")
+            reason.display = False
+            health_line.update("")
+            health_line.display = False
             empty.display = False
             empty_note.display = False
             actions.display = False
-            activity.update(
-                self._reading_text(theme)
-                if heat is None
-                else render_activity(
-                    reading,
-                    heat,
-                    requests_seen(lines),
-                    self.feed.samples("decode"),
-                    theme,
-                    width,
-                    compact=compact,
-                )
-            )
-            activity.display = True
+            activity.update("")
+            activity.display = False
             self.feed_panel.display = True
             self.feed_panel.render_feed(lines=lines)
         else:
@@ -255,20 +249,14 @@ class ServerPage(LabPage):
                     facts.append(f"last log line: {last}")
                 empty_note.update(
                     ("   ".join(facts) + "\n" if facts else "")
-                    + "Retry: press Enter to open this page, then S.   "
-                    "Clear run: X."
+                    + self._retry_note()
                 )
-                actions.update(
-                    "Retry  S (after Enter)          Clear run  X"
-                )
+                actions.update("Retry  S          Clear run  X")
                 actions.display = True
             elif stopped:
                 empty.update("The model is not running.")
-                empty_note.update(
-                    "Retry: press Enter to open this page, then S.   "
-                    "Clear run: X."
-                )
-                actions.update("Retry  S (after Enter)          Clear run  X")
+                empty_note.update(self._retry_note(clear=False))
+                actions.update("Retry  S")
                 actions.display = True
             else:
                 empty.update("No model is loaded.")
@@ -290,16 +278,40 @@ class ServerPage(LabPage):
             return None
         return max(20, width - 3) if width > 0 else None
 
-    def _elapsed(self) -> str:
-        """The run's own clock from the service; n/a when it never started."""
-        started = getattr(self.service, "started_text", None)
-        if not callable(started):
-            return "n/a"
-        try:
-            text = str(started() or "")
-        except Exception:  # noqa: BLE001 - a clock is never worth a crash
-            return "n/a"
-        return "n/a" if text in ("", "--") else text
+    def _fit_parts(
+        self, parts: list[tuple[str, str]], room: int | None
+    ) -> str:
+        """Join the status facts, dropping the least important before cutting.
+
+        At 80x24 the old line cut the clock and the stall word off the end, so
+        the one signal that says "not stuck" was the first thing lost.  The
+        age and a pause always survive; a file name, then a health reason,
+        then the follow word, then the context go first.
+        """
+        kept = [(name, text) for name, text in parts if text]
+
+        def line() -> str:
+            return "   ".join(text for _name, text in kept)
+
+        if room:
+            for drop in ("model", "health", "following", "ctx"):
+                if len(line()) <= room:
+                    break
+                kept = [item for item in kept if item[0] != drop]
+            value = line()
+            return clip(value, room) if len(value) > room else value
+        return line()
+
+    def _retry_note(self, clear: bool = True) -> str:
+        """The retry and clear keys, true for the level the keys are on."""
+        opened = str(getattr(self.app, "focus_level", "page")) == "page"
+        if opened:
+            note = "Retry: press S."
+            return f"{note}   Clear run: press X." if clear else note
+        note = "Retry: press Enter to open this page, then S."
+        if clear:
+            note += "   Clear run: press X after that."
+        return note
 
     def _health_text(self, snap) -> str:  # noqa: ANN001 - a Snapshot
         """The last /health answer, in the one shared state word."""
@@ -362,14 +374,6 @@ class ServerPage(LabPage):
             return
         self.last_heat = heat
         self.reload()
-
-    def _reading_text(self, theme: str) -> Text:
-        """The activity block before the first sensor answer has landed."""
-        text = Text()
-        text.append("Activity", style=palette.colour(theme, "text-soft"))
-        text.append("\n  ")
-        text.append("reading the sensors ...", style=palette.colour(theme, "dim"))
-        return text
 
     def _probe_unload(self) -> None:
         """Probe the port on a worker; the tick never waits for a socket."""
@@ -476,10 +480,22 @@ class ServerPage(LabPage):
         return "no model is loaded; Enter on Launchers starts the selected one"
 
     def on_key(self, event) -> None:  # noqa: ANN001 - Textual key event
-        """X stops the model even when this page is mounted on its own."""
+        """X stops a live model, and clears a failed run when it is stopped."""
         if event.key == "x":
             event.stop()
-            self.action_stop()
+            if self._failed_and_stopped():
+                self.clear_failure()
+            else:
+                self.action_stop()
+
+    def _failed_and_stopped(self) -> bool:
+        try:
+            snap = self.service.snapshot()
+        except Exception:  # noqa: BLE001 - a fake service has no snapshot
+            return False
+        return getattr(snap, "pid", None) is None and (
+            str(getattr(snap, "state", "")) == "failed" or bool(self.last_error)
+        )
 
     # --- actions -------------------------------------------------------
     def action_start(self) -> None:
@@ -622,7 +638,7 @@ class ServerPage(LabPage):
             show("logs")
         try:
             page = self.app.query_one("#page-logs")
-            opener = getattr(page, "open_file", None)
+            opener = getattr(page, "show_run", None)
             if callable(opener):
                 opener(log)
         except Exception:  # noqa: BLE001 - the page may not be mounted yet
@@ -632,6 +648,21 @@ class ServerPage(LabPage):
 
     def stop(self) -> ActionResult:
         return self._background("stopping the model ...", self._stop_work, "server-stop")
+
+    def clear_failure(self) -> ActionResult:
+        """X on a failed, stopped run: forget the failure, start nothing."""
+        try:
+            result = self.service.clear_failure()
+        except Exception as exc:  # noqa: BLE001 - report, never raise into a key
+            result = ActionResult(False, f"the clear failed: {exc}")
+        if result.ok:
+            self.last_error = ""
+            self.last_health = ""
+            self.busy_note = ""
+            self._last_line = ""
+            self._last_line_at = None
+        self._record(result)
+        return result
 
     def _stop_work(self) -> None:
         try:

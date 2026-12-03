@@ -1416,6 +1416,14 @@ class HyperLab(App):
             switcher = self.query_one("#page-host", ContentSwitcher)
             wanted = f"page-{self.current_page}"
             if switcher.current != wanted:
+                # The editor is a second view with unsaved edits.  Leaving it
+                # by the shell's back key uses the editor's own save-and-back
+                # verb, so Esc never drops a typed value without a word.
+                editor = self.query_one("#page-editor")
+                saver = getattr(editor, "action_save_back", None)
+                if callable(saver) and getattr(editor, "model_row", None) is not None:
+                    saver()
+                    return True
                 switcher.current = wanted
                 self._sync_selection_hint()
                 self._update_hint()

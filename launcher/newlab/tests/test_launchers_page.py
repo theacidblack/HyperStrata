@@ -102,6 +102,12 @@ def make_lab(tmp_path: Path, rows: list[dict] | None = None) -> catalog.LabPaths
         write_gguf(tmp_path / "model.gguf", "qwen35moe")
     models = home / "models.json"
     models.write_text(json.dumps({"models": rows}), encoding="utf-8")
+    # A ready tokenizer pack in the test lab, so a start never runs the real
+    # tokenizer tool and never touches the owner's packs folder.
+    tokenizer = home / "packs" / "qwen-test" / "tokenizer"
+    tokenizer.mkdir(parents=True, exist_ok=True)
+    for name in ("vocab.json", "token_type.json", "tokenizer.json", "merges.txt"):
+        (tokenizer / name).write_text("{}", encoding="utf-8")
     return replace(
         catalog.paths(),
         dev_root=dev,
@@ -113,6 +119,7 @@ def make_lab(tmp_path: Path, rows: list[dict] | None = None) -> catalog.LabPaths
         engine_file=engine,
         logs_dir=home / "logs",
         run_dir=home / "run",
+        packs_dir=home / "packs",
     )
 
 
@@ -206,6 +213,19 @@ def test_each_row_carries_a_state_and_a_reason(tmp_path: Path) -> None:
     assert rows["bad"].reason
     assert rows["loop"].state == "not ready"
     assert "loop" in rows["loop"].reason.lower() or "Inkling" in rows["loop"].reason
+
+
+def test_a_half_made_launcher_names_the_key_that_opens_its_editor(
+    tmp_path: Path,
+) -> None:
+    lab = make_lab(
+        tmp_path, [_row("gone", str(tmp_path / "gone.gguf"), "Gone model")]
+    )
+    svc, _events, _calls = service(lab)
+    row = build_rows(svc)[0]
+    assert row.state == "missing file"
+    assert "press enter" in row.reason
+    assert "editor" in row.reason
 
 
 def test_the_last_run_is_stopped_and_a_crash_is_failed(tmp_path: Path) -> None:
@@ -1285,6 +1305,7 @@ def test_an_empty_list_names_the_key_that_makes_or_restores_a_launcher(
             state = page.query_one("#launcher-empty-state", EmptyState)
             text = str(state.render()).lower()
             assert "press n" in text, text
+            assert "as a launcher" in text, text
             assert "shipped default" in text, text
 
     run(check())

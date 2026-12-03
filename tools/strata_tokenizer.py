@@ -657,7 +657,9 @@ def extract(gguf_path, out_dir) -> dict:
     from gguf_reader import GGUFFile
     tpl = GGUFFile(pathlib.Path(gguf_path)).metadata.get("tokenizer.chat_template")
     if tpl:
-        (out / "chat_template.jinja").write_text(tpl, encoding="utf-8", newline="\n")
+        # the exact bytes the model carries: a fine-tune's line endings and
+        # whitespace are part of its template, so no newline translation
+        (out / "chat_template.jinja").write_bytes(str(tpl).encode("utf-8"))
     # last: setup and iq_pack.py take vocab.json as the sign that the folder is complete, so an extraction that
     # stops part way is run again instead of leaving a tokenizer without its merges
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")

@@ -1000,6 +1000,20 @@ def test_every_page_key_is_named_in_the_one_key_map() -> None:
     assert missing == []
 
 
+def test_the_server_and_logs_key_tables_resolve_to_real_actions() -> None:
+    """No dead key and no phantom hint: every row names a callable action."""
+    from hyperlab.pages.logs.page import LogsPage
+    from hyperlab.pages.server.page import ServerPage
+
+    for screen, cls in (("server", ServerPage), ("logs", LogsPage)):
+        rows = keymap.screen_keys(screen)
+        assert rows, screen
+        for row in rows:
+            assert row.action, (screen, row.key)
+            method = getattr(cls, f"action_{row.action}", None)
+            assert callable(method), (screen, row.key, row.action)
+
+
 # --------------------------------------------------------------------------
 # K11 the ladder from inside the Engine page (owner report 2026-12-02)
 # --------------------------------------------------------------------------
@@ -1139,6 +1153,47 @@ def test_page_switch_keys_do_nothing_under_a_pushed_screen() -> None:
             assert app.current_page == before
 
     run(check())
+
+
+# --------------------------------------------------------------------------
+# The footer is the page's own map: no dead key, no repeated key, same words
+# --------------------------------------------------------------------------
+def test_every_footer_names_a_key_the_page_really_uses_once() -> None:
+    for screen in keymap.SCREEN_KEYS:
+        pairs = keymap.hint_pairs(screen, 120)
+        keys = [key for key, _what in pairs]
+        assert len(keys) == len(set(keys)), (screen, keys)
+        bound = {str(row.key) for row in keymap.screen_keys(screen)}
+        if not bound:
+            # A screen with no keys must not advertise movement.
+            assert "w/s" not in keys, screen
+            continue
+        assert pairs and pairs[-1] == ("?", "keys"), screen
+        # Every letter verb in the footer is a key the page declares and a
+        # verb the help lists, in the same words.
+        body = " ".join(
+            " ".join(line.split()) for line in keymap.help_lines([screen], 200)
+        )
+        for key, what in pairs:
+            if key in ("w/s", "esc", "?"):
+                continue
+            if key not in bound:
+                continue
+            assert f"{key} {what}" in body, (screen, key, what)
+
+
+def test_the_load_and_unload_views_offer_only_back_and_help() -> None:
+    for screen in ("load", "unload"):
+        assert keymap.hint_pairs(screen, 120) == [("esc", "back"), ("?", "keys")]
+
+
+def test_a_documented_soft_shadow_is_named_in_its_page_footer() -> None:
+    setup = keymap.hint_pairs("setup", 120)
+    assert ("x", "remove folder") in setup or ("a", "add folder") in setup
+    task = keymap.hint_pairs("task", 120)
+    assert ("x", "cancel (asks)") in task
+    assert ("esc", "leave (keeps running)") in task
+    assert ("w/s", "move") not in task, "the task view has no row cursor"
 
 
 def test_first_enter_on_the_shown_logs_page_opens_the_log(tmp_path: Path) -> None:

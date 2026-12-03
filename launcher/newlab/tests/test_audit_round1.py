@@ -306,7 +306,7 @@ def test_editor_ctrl_s_and_escape_save_and_go_back(tmp_path: Path) -> None:
             await pilot.pause()
             await pilot.pause()
             editor = pilot.app.query_one("#page-editor")
-            assert "draft block (MTP" in str(editor.query_one("#editor-summary").render())
+            assert row["name"] in str(editor.query_one("#editor-state").render())
 
             models.set_field(editor.model_row, "ctx", "262144")
             await pilot.press("ctrl+s")

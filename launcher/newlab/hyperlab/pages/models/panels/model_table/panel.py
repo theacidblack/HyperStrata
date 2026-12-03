@@ -156,11 +156,16 @@ class ModelTablePanel(Vertical):
             detail.display = False
             detail.clear()
             folders = self._folders()
-            note = "N adds a launcher; O scans a folder for model files."
+            note = "N adds a launcher; O opens Setup to scan a folder for model files."
             if folders:
-                note = f"N adds a launcher; O rescans {folders[0]} for model files."
+                note = (
+                    f"N adds a launcher; O opens Setup to rescan {folders[0]}."
+                )
             if self.empty_reason:
-                note = f"{self.empty_reason}\nN adds a launcher by hand; O scans another folder."
+                note = (
+                    f"{self.empty_reason}\n"
+                    "N adds a launcher by hand; O opens Setup to scan another folder."
+                )
             empty.update("No models yet.")
             empty_note.update(note)
             self._render_static(ready, "", theme)

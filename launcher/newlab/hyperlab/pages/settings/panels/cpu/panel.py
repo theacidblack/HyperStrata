@@ -70,19 +70,31 @@ class CpuPanel(Section):
             f"{self.topology.thread_count} threads"
         )
 
+    #: The CPU choice is not a default for new launchers: runconfig writes it
+    #: on every run and replaces the launcher's own --threads.  Say so, so the
+    #: override is never silent.
+    GLOBAL_NOTE = (
+        "This pin applies to every launcher and replaces its own --threads count."
+    )
+
     def note_text(self) -> str:
         if not self.topology.pinning_available:
-            return self.topology.pinning_reason or topo.UNAVAILABLE_WORD
+            return f"{self.GLOBAL_NOTE} {self.topology.pinning_reason or topo.UNAVAILABLE_WORD}"
         values = self.store.values
         chosen = values.threads if topo.normalize_mode(values.mode) == "threads" else values.cores
         if topo.takes_system_core(self.topology, values.mode, chosen):
-            return (
+            local = (
                 "This choice takes a core the system keeps; a run uses the last cores "
                 "instead, as the recorded fast run did."
             )
-        if self.store.values.mode == "threads":
-            return "Logical processors are pinned as chosen; SMT siblings are allowed in this mode."
-        return "One thread per chosen physical core; SMT siblings are never used."
+        elif self.store.values.mode == "threads":
+            local = (
+                "Logical processors are pinned as chosen; SMT siblings are allowed "
+                "in this mode."
+            )
+        else:
+            local = "One thread per chosen physical core; SMT siblings are never used."
+        return f"{self.GLOBAL_NOTE} {local}"
 
     # --- edit ----------------------------------------------------------
     def save_selection(self, mode: str, cores, threads) -> None:

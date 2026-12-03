@@ -50,6 +50,7 @@ missing. Installer links are in [docs/INSTALL.md](docs/INSTALL.md) for Windows a
 | CMake | [3.24 or newer](https://cmake.org/download/), on PATH | `cmake`, 3.24 or newer |
 | Ninja | only for cards below compute 7.5 | `ninja-build`, always |
 | Python | [3.11 or newer](https://www.python.org/downloads/windows/), on PATH | `python3` and `python3-venv`, 3.11 or newer |
+| git | [git for Windows](https://git-scm.com/download/win); needed once, to get branch `dev` | `git`; needed once, to get branch `dev` |
 | memory | 32 GB RAM, 8 GB VRAM; 16 GB runs, more slowly | same |
 | disk | 10 GB for the build, 25 GB per model | same |
 | network | once, for the pinned source archive | same |
@@ -58,7 +59,7 @@ Checks: `nvidia-smi`, `nvcc --version`, `cmake --version`, `python --version`. O
 tools also appear as the Start menu entry "x64 Native Tools Command Prompt for VS 2022". On Linux,
 `gcc --version` and `ninja --version` confirm the toolchain.
 
-Git is not needed after the tree is on disk.
+Git is needed once, to clone branch `dev`. After the tree is on disk nothing reads it.
 
 ## Where the code comes from
 
@@ -104,17 +105,21 @@ newer.
 
 The lab does not offer the two aarch64 Jetson modules (Xavier `72`, Thor `110`). They need a build
 on the device and have never been verified, so a card that reports one is refused with a sentence.
+`121` (GB10) is also aarch64: this tree refuses an aarch64 configure until NEON CPU kernels exist,
+so `121` is REFUSED.
 
-Only `86` (RTX 30) is proven on this rig: a build exists, a model ran, and the numbers were
-recorded. The twelve-lane table, with the toolkit each lane needs, is
-[docs/GPU_LANES.md](docs/GPU_LANES.md); every other lane builds from the same source, but no run
-was measured here, so no speed is known for those cards. The `60`, `61` and `70` builds are
-experimental: they need a CUDA 12.x toolkit, and the lab adds `-DSTRATA_EXPERIMENTAL_SM60=ON` by
-itself when the arch is below 7.5.
+Only lane `86` (RTX 30) has a run record: a build exists, a model ran, and the numbers were
+recorded, on Windows and in WSL. Linux x64 `86`, `90`, `100` and `120` also build in CI at
+CUDA 13.0, which is COMPILE-VERIFIED and no more: there is no run on those cards. Every other x64
+lane is PENDING; no build and no run is recorded here, so no speed is known for those cards. `121`
+and macOS are REFUSED. The lane table, with the toolkit each lane needs, is
+[docs/GPU_LANES.md](docs/GPU_LANES.md). Lanes `60`, `61` and `70` need a CUDA 12.x toolkit, and the
+lab adds `-DSTRATA_EXPERIMENTAL_SM60=ON` by itself when the arch is below 7.5.
 
-On Windows, a card at compute 7.5 or above uses the Visual Studio generator. A card below it
-needs the Ninja generator, the CUDA 12.x compiler pinned by path, and the Visual Studio
-environment loaded first. Linux always uses Ninja. The lab picks this by itself.
+On Windows, a card at compute 7.5 or above uses the Visual Studio generator when Visual Studio
+carries that toolkit's CUDA customisation; otherwise the lab uses Ninja. A card below it needs the
+Ninja generator, the CUDA 12.x compiler pinned by path, and the Visual Studio environment loaded
+first. Linux always uses Ninja. The lab picks this by itself.
 
 ### First run
 
@@ -131,9 +136,9 @@ opens Build without starting, `s` opens Setup, `t` creates a second Python under
 ### Start it from any terminal on Windows
 
 By default only `hyper_lab.bat` starts the lab. To also get a `hyperlab` command, open Settings
-and press `P`. The lab writes a small shim in your own `%LOCALAPPDATA%\HyperStrata\bin`. It does
-not edit PATH: the command works in a new terminal when that folder is already on PATH, and the lab
-says so when it is not.
+and press `P`. The lab writes a small shim into a folder you own that is already on PATH,
+preferring `%LOCALAPPDATA%\HyperStrata\bin`. It does not edit PATH, and it says so when no
+writable folder is on PATH.
 
 Press `P` again to remove it. The lab deletes the shim and leaves the folder and PATH as they were.
 No admin rights are used.
@@ -163,7 +168,8 @@ available from Settings `P` on Linux too; it writes `~/.local/bin/hyperlab` and 
 
 macOS uses `hyper_lab.command`, which opens the same lab through `launcher/newlab.command`. It
 cannot build or run the engine: the engine is CUDA only, and a Mac has no NVIDIA card. The Build
-page stops with a missing-toolkit sentence on a Mac.
+page refuses with one sentence: "macOS builds no engine: the engine needs CUDA, and there is no
+Metal backend." The macOS entry was never run on a Mac here, so macOS is PENDING.
 
 The lab reads the card, builds the engine, scans a model folder and starts a model. The chat page
 opens at `http://127.0.0.1:8080`. The Linux install steps are in
@@ -175,7 +181,12 @@ There are three ways, each with a Windows page and a Linux page: open the lab, a
 the commands by hand. The order matters, and the detail is in
 [BUILD-WAYS.md](docs/BUILD-WAYS.md).
 
-The lab finds the card, the CPU, the toolkit and the generator, then writes the commands.
+The lab finds the card, the CPU, the toolkit and the generator, then writes the commands. It names
+the result as one compatibility profile, for example `sm_86, CUDA 13.3, native`, with one verdict:
+`runs here` when the build targets this PC's card, `other card` when it targets a different card,
+or `refused` with the reason. `THIS PC` shows the card and its compute capability, the driver's CUDA
+version, the CPU, every installed toolkit, and each tool found or missing. You do not need to read a
+compiler flag; open `EXACT COMMANDS` only when you want the command itself.
 
 ![The Build tab](docs/img/lab-build.png)
 
@@ -183,7 +194,7 @@ The lab finds the card, the CPU, the toolkit and the generator, then writes the 
 | --- | --- |
 | arch | the CUDA architecture for this card, as a number or `native`. The lab adds `-real`. |
 | toolkit | which installed CUDA builds it. `auto` takes the newest one that lists the arch. |
-| generator | `auto` is Visual Studio at 7.5 or above, Ninja below it. `G` forces one. |
+| generator | `auto` is Visual Studio at 7.5 or above when Visual Studio carries that toolkit, otherwise Ninja; Ninja below it. `G` forces one. |
 | jobs | parallel compiler jobs. 6 is the reference choice. |
 | folder | where the build lands. Each generator and toolkit pair keeps its own folder. |
 | extra | free CMake arguments. Type `-` to clear them. |
@@ -192,7 +203,8 @@ The arch is per card because the engine holds machine code only for the values i
 A build for `86` does not run on `120`, and a build with no value at all targets `120` only. If the
 binary has no code for the card it finds, the engine stops at start and says so.
 
-On Windows, these are the exact commands the page writes for a card at 7.5 or above:
+On Windows, these are the shape of the commands the page writes for a card at 7.5 or above. It also
+adds `-DSTRATA_ENABLE_VISION=ON` and a job count taken from this PC:
 
 ```
 cmake -S <root> -B <root>\build-hyper -G "Visual Studio 17 2022" -A x64 ^
@@ -302,7 +314,8 @@ tested here.
 Pictures need a paired `mmproj` file for the same model. Without one, the launcher is text only.
 Flint has no picture path at all: its architecture has no projector, and a request with a picture
 is refused with a 400 that says so. MTP comes from the model file itself, in Qwen3.6 and
-Cyber-Tiel; there is no separate draft file to download.
+Cyber-Tiel, so no separate file is needed. A separate draft head is optional and is used only when
+the file has no MTP block.
 
 The full list, the sizes and the status of each file are in [docs/MODELS.md](docs/MODELS.md).
 
@@ -318,9 +331,9 @@ on the file, the disk and the RAM.
 ![The load screen](docs/img/lab-load.png)
 
 When the engine answers its health check the Server page opens by itself and the log follows at
-five lines a second. `X` asks to cancel a load. `Esc` leaves the screen; the load keeps going.
+five lines a second. `x` asks to cancel a load. `Esc` leaves the screen; the load keeps going.
 
-A running model is unloaded the same way: `X`, then yes. A short unload screen shows the name
+A running model is unloaded the same way: `x`, then yes. A short unload screen shows the name
 and the stop, and the Server page says when the card is free.
 
 ### The API on 8080
@@ -338,11 +351,11 @@ one line the first time a name is not installed, so a typo is visible without fa
 
 `Tab` and `Shift+Tab` move between pages, and the tab bar loops. `a`/`d` and the left/right arrows
 also move it, and digits `1` to `9` open a page by number in bar order. `?` opens the key list for
-the page you are on. `Q` quits. `X` stops the running model (it asks). `Enter` opens, applies or runs
+the page you are on. `q` quits. `x` stops the running model (it asks). `Enter` opens, applies or runs
 the selected thing; `Space` ticks or toggles it; `Esc` or `Backspace` goes back one level; and
 `Delete` removes the selected row (it asks).
 
-**Build.** This PC, the build choice, the cost and the exact commands. `B` builds, `S` starts the
+**Build.** This PC, the build choice, the cost and the commands it writes. `B` builds, `S` starts the
 selected model, `o` runs a tuned build for this card, `t` picks the build target, `p` picks GPU
 lanes, `i` picks CPU floors, `c` or `C` sets the CUDA architecture, `k` or `K` cycles the toolkit,
 `g` cycles the generator, `j` sets jobs, `e` edits extra arguments, `f` sets the build folder, `F`
@@ -351,11 +364,13 @@ builds from a source folder, `v` turns pictures on or off (Windows only), `u` up
 selected row. The build setup screen adds `n` for a new build and `x` to clean the build folder (it
 asks).
 
-**Models.** The catalog: one row per launchable model. `o` scans a folder, `n` adds a row, `y`
-copies the selected row and asks for a name, `p` picks one file, `Enter` edits it, `c` opens the
-context picker (131072 and up; the shipped value is never lowered), `k` moves to the next context
-value, `t` applies a preset, `v` turns pictures on or off, `g` adds the missing launcher row for
-every model file in the folder, `l` adds one for the selected model, and `Delete` removes the row.
+**Models.** The catalog: one row per launchable model. `o` opens Setup; there `a` adds a folder,
+`t` types a path, `b` browses, `Enter` scans, `s` saves, `x` removes a folder and `r` rescans.
+`n` adds a row, `y` copies the selected row and asks for a name, `p` picks one file, `Enter` edits
+it, `c` opens the context picker (131072 and up; the shipped value is never lowered), `k` moves to
+the next context value, `t` applies a preset, `v` turns pictures on or off, `g` adds the missing
+launcher row for every model file in the folder, `l` adds one for the selected model, and `Delete`
+removes the row.
 
 To keep two settings for one file, press `y` on its row, type a name, press `Enter`, then edit the
 copy. The context floor is still 131072, so the difference is in the tuning fields, not a smaller
@@ -376,7 +391,7 @@ The editor keys: `Ctrl+S` saves, `Esc` or `Backspace` saves and goes back, `f` o
 
 **Launchers.** The model list, the live run and the engine panel. `Enter` starts the selected
 model, `e` edits it, `c` sets the context, `y` copies it, `n` adds a model, `o` refreshes the list,
-and `X` stops the run (it asks).
+and `x` stops the run (it asks).
 
 **Server.** The live model page: one state word, the phase, the last request's read and answer
 rates, and the engine log tail. `o` opens the chat page in your browser, `h` checks health, `r`
@@ -394,8 +409,8 @@ end, `v` cycles the level, `/` searches, `n` and `p` move to the next and previo
 **Settings.** The engine file, its backups, the lab data folder and the CPU core pin. `u` updates
 the engine, `v` lists engine versions, `B` restores a backup, `i` probes the engine file, `f`
 builds from a source folder, `r` resets the lab data (it asks), `z` restores defaults, `e` edits
-paths, `Space` turns run logs on or off (off is the default and keeps no file after a run), `l`
-opens Logs, `t` and `+`/`-` set the refresh rate, `y` picks the theme, `p` installs or removes the
+paths, `Space` turns run logs on or off (on is the default; with them off a run keeps no file),
+`t` and `+`/`-` set the refresh rate, `y` picks the theme, `p` installs or removes the
 `hyperlab` command, `m` picks cores or threads mode, `c` opens the core picker, `Enter` changes the
 selected row, and `Ctrl+S` saves.
 
@@ -515,9 +530,9 @@ start as before.
 
 ## Stopping
 
-- `X` stops the model. It asks first. Stopping takes the server and the engine down together.
-- `Q` quits the lab. It asks, and it stops the model the lab started.
-- Closing the window without `Q` can leave a server running on port 8080. Stop it with `X` first.
+- `x` stops the model. It asks first. Stopping takes the server and the engine down together.
+- `q` quits the lab. It asks, and it stops the model the lab started.
+- Closing the window without `q` can leave a server running on port 8080. Stop it with `x` first.
 - The engine is a child of the server. It does not outlive the server.
 - Your files stay: the build, the model folders, the tokenizer packs, the logs and the run
   history are all on disk when the window closes.

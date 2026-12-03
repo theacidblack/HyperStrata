@@ -33,10 +33,7 @@ def shim_name() -> str:
 
 
 def default_bin_dir() -> Path:
-    if platform.is_windows():
-        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / brand.FAMILY / "bin"
-    return Path.home() / ".local" / "bin"
+    return platform.user_bin_dir()
 
 
 def path_dirs(path_value: str | None = None) -> list[Path]:

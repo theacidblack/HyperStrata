@@ -86,7 +86,7 @@ def test_stages_run_in_order_and_every_line_is_streamed(tmp_path: Path) -> None:
     }
     runner = RecordingRunner({}, lines)
     seen: list[str] = []
-    task = venv_task.VenvTask(lab, root, runner=runner, system_python="python", windows=True)
+    task = venv_task.VenvTask(lab, root, runner=runner, system_python="python", windows=True, venv=tmp_path / "venv")
     result = task.run(on_line=seen.append)
     assert result.ok and result.ran
     assert [step.name for step in result.steps] == list(venv_task.STAGE_NAMES)
@@ -111,7 +111,7 @@ def test_a_failed_requirements_install_reports_the_exact_line(tmp_path: Path) ->
         {"requirements": 1},
         {"requirements": ["Collecting rich", error, "Try a newer pip"]},
     )
-    task = venv_task.VenvTask(lab, root, runner=runner, system_python="python", windows=True)
+    task = venv_task.VenvTask(lab, root, runner=runner, system_python="python", windows=True, venv=tmp_path / "venv")
     result = task.run()
     assert not result.ok
     assert result.failing_line == error
@@ -125,7 +125,7 @@ def test_import_check_names_the_missing_module(tmp_path: Path) -> None:
     root = tree(tmp_path)
     error = "ModuleNotFoundError: No module named 'textual'"
     runner = RecordingRunner({"imports": 1}, {"imports": [error]})
-    task = venv_task.VenvTask(lab, root, runner=runner, system_python="python", windows=True)
+    task = venv_task.VenvTask(lab, root, runner=runner, system_python="python", windows=True, venv=tmp_path / "venv")
     result = task.run()
     assert not result.ok
     assert result.failing_line == error
@@ -136,7 +136,7 @@ def test_import_check_names_the_missing_module(tmp_path: Path) -> None:
 def test_a_current_venv_does_not_run_at_all(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
     root = tree(tmp_path)
-    task = venv_task.VenvTask(lab, root, system_python="python", windows=True)
+    task = venv_task.VenvTask(lab, root, system_python="python", windows=True, venv=tmp_path / "venv")
     task.paths.python.parent.mkdir(parents=True, exist_ok=True)
     task.paths.python.write_bytes(b"")
     task.paths.stamp.write_text(
@@ -162,7 +162,7 @@ def test_a_missing_requirements_file_is_a_sentence_not_a_command(tmp_path: Path)
         def run(self, *args, **kwargs):  # noqa: ANN002, ANN003
             raise AssertionError("nothing may start")
 
-    task = venv_task.VenvTask(lab, root, runner=Refuse(), system_python="python", windows=True)
+    task = venv_task.VenvTask(lab, root, runner=Refuse(), system_python="python", windows=True, venv=tmp_path / "venv")
     result = task.run()
     assert not result.ok and not result.ran
     assert "requirements.txt is missing" in result.reason

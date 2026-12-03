@@ -370,22 +370,16 @@ class ModelsPage(LabPage):
         if files:
             self.app.push_screen(GgufPickerScreen(files), self._new_answer)
             return
-        # Nothing to offer: one blank row and its editor is the only way in.
-        row = service.new_row(lab)
-        try:
-            result = service.add_row(lab, row)
-        except Exception as exc:  # noqa: BLE001 - one sentence, no traceback
-            self.notify(str(exc))
-            self.reload()
-            return
-        error = service.write_failed(result)
-        if error:
-            self.notify(error)
-            self.reload()
-            return
-        self.reload()
-        self.open_editor(str(row.get("id") or ""))
-        self.notify("no GGUF file was found; type the file path in the editor")
+        # Nothing to offer: a blank row would ask for a typed path.  Send the
+        # owner to the page that can add the folder instead.
+        sentence = (
+            "no GGUF file was found; add the folder that holds your model "
+            "files on Setup"
+        )
+        open_setup = getattr(self.app, "open_setup", None)
+        if callable(open_setup):
+            open_setup()
+        self.notify(sentence)
 
     def _new_answer(self, path: str | None) -> None:
         if path:

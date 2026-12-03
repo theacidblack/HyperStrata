@@ -18,6 +18,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import brand
+
 WINDOWS = "windows"
 LINUX = "linux"
 MACOS = "macos"
@@ -47,6 +49,93 @@ def is_windows(host: str | None = None) -> bool:
     return _host(host) == WINDOWS
 
 
+def is_macos(host: str | None = None) -> bool:
+    """True for a Mac.  The lab runs there; the engine does not."""
+    return _host(host) == MACOS
+
+
+def host_kind(host: str | None = None) -> str:
+    """The canonical host word: windows, linux or macos.
+
+    Callers that got a host from somewhere else pass it through here, so a
+    mac is never collapsed into a Linux PC.
+    """
+    return _host(host)
+
+
+def engine_build(host: str | None = None) -> tuple[bool, str]:
+    """Whether this host can build the engine, and the one sentence if not.
+
+    The engine is CUDA only.  There is no Metal build, so a Mac can run the
+    lab but cannot build or run the engine.
+    """
+    if _host(host) == MACOS:
+        return (
+            False,
+            "this PC builds no engine: the engine needs CUDA, and there is no Metal build",
+        )
+    return True, ""
+
+
+def engine_buildable(host: str | None = None) -> bool:
+    return engine_build(host)[0]
+
+
+def venv_dir(host: str | None = None, env: dict[str, str] | None = None) -> Path:
+    """The lab's Python venv, outside the repository.
+
+    The entry scripts create exactly this folder, so the lab must use it too:
+    ``%LOCALAPPDATA%\\<product>\\venv`` on Windows, and
+    ``${XDG_DATA_HOME:-~/.local/share}/hyperstrata/venv`` on Linux and macOS.
+    """
+    values = os.environ if env is None else env
+    home = Path(str(values.get("HOME") or "").strip() or Path.home())
+    if _host(host) == WINDOWS:
+        base = str(values.get("LOCALAPPDATA", "") or "").strip()
+        if base:
+            return Path(base) / brand.FAMILY / "venv"
+        return home / "AppData" / "Local" / brand.FAMILY / "venv"
+    base = str(values.get("XDG_DATA_HOME", "") or "").strip()
+    if base:
+        return Path(base) / "hyperstrata" / "venv"
+    return home / ".local" / "share" / "hyperstrata" / "venv"
+
+
+def launcher_name(host: str | None = None) -> str:
+    """The lab entry file for a host: .bat, .sh or .command."""
+    kind = _host(host)
+    if kind == WINDOWS:
+        return "newlab.bat"
+    if kind == MACOS:
+        return "newlab.command"
+    return "newlab.sh"
+
+
+def launcher_path(root: str | Path, host: str | None = None) -> Path:
+    """The entry script under a dev root; the shim copies this file."""
+    return Path(root) / "launcher" / launcher_name(host)
+
+
+def user_bin_dir(host: str | None = None, env: dict[str, str] | None = None) -> Path:
+    """A folder a user owns for the ``hyperlab`` shim.
+
+    Windows uses ``%LOCALAPPDATA%\\<product>\\bin``.  POSIX uses
+    ``$XDG_BIN_HOME`` when set, else ``~/.local/bin``.  The lab never writes a
+    system folder.
+    """
+    values = os.environ if env is None else env
+    home = Path(str(values.get("HOME") or "").strip() or Path.home())
+    if _host(host) == WINDOWS:
+        base = str(values.get("LOCALAPPDATA", "") or "").strip()
+        if base:
+            return Path(base) / brand.FAMILY / "bin"
+        return home / "AppData" / "Local" / brand.FAMILY / "bin"
+    base = str(values.get("XDG_BIN_HOME", "") or "").strip()
+    if base:
+        return Path(base)
+    return home / ".local" / "bin"
+
+
 def engine_name(host: str | None = None) -> str:
     """``hyper.exe`` on Windows, ``hyper`` on every other host."""
     return "hyper.exe" if _host(host) == WINDOWS else "hyper"
@@ -60,6 +149,11 @@ def binary_suffix(host: str | None = None) -> str:
 def engine_path(root: str | Path, host: str | None = None) -> Path:
     """The installed engine under a dev root."""
     return Path(root) / "build" / engine_name(host)
+
+
+def vision_name(host: str | None = None) -> str:
+    """The picture encoder beside the engine: hyper-vision.exe or hyper-vision."""
+    return "hyper-vision.exe" if _host(host) == WINDOWS else "hyper-vision"
 
 
 def venv_python(venv: str | Path, host: str | None = None) -> Path:
@@ -191,11 +285,20 @@ __all__ = [
     "child_env",
     "display_path",
     "end_process_tree",
+    "engine_build",
+    "engine_buildable",
     "engine_name",
     "engine_path",
+    "host_kind",
     "host_os",
+    "is_macos",
     "is_windows",
+    "launcher_name",
+    "launcher_path",
     "open_folder",
     "process_group_kwargs",
+    "user_bin_dir",
+    "venv_dir",
     "venv_python",
+    "vision_name",
 ]

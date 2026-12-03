@@ -13,7 +13,7 @@ named and every download linked.
 | item | minimum | the target |
 | --- | --- | --- |
 | system | Windows 10 or 11, 64-bit | Windows 11 |
-| card | NVIDIA, compute 6.0 or newer (lanes `60`, `61` and `70` are experimental and need CUDA 12.x; see [GPU_LANES.md](GPU_LANES.md)) | RTX 30 with 8 GB |
+| card | NVIDIA, compute 6.0 or newer (lanes `60`, `61` and `70` are PENDING and need CUDA 12.x; see [GPU_LANES.md](GPU_LANES.md)) | RTX 30 with 8 GB |
 | memory | 16 GB RAM | 32 GB RAM |
 | disk | 10 GB for the build, plus about 25 GB for a model | about 40 GB free |
 | network | one 36 MB source download during the build, plus the pinned Python packages on the first run | |
@@ -220,12 +220,12 @@ background.
 
 | what you see | what it means | what to do |
 | --- | --- | --- |
-| "no NVIDIA driver" on the first screen | Windows has no driver for the card | install the driver from step 1, then open the lab again |
-| "Visual Studio C++ tools are missing" | step 2 was installed without the C++ workload | run the installer again, tick "Desktop development with C++" |
-| "CMake is not on PATH" | step 3 was installed without the PATH option | run the CMake installer again and choose the PATH option |
-| "no CUDA toolkit found" | step 5 was skipped or not finished | install it, then open the lab again |
+| "not found; install the NVIDIA display driver" on the first screen | Windows has no driver for the card | install the driver from step 1, then open the lab again |
+| "not found; install Visual Studio 2022 Build Tools with the C++ workload" | step 2 was installed without the C++ workload | run the installer again, tick "Desktop development with C++" |
+| "not found; install CMake 3.24 or newer" | step 3 was installed without the PATH option | run the CMake installer again and choose the PATH option |
+| "not found; install the NVIDIA CUDA Toolkit and open a new terminal" | step 5 was skipped or not finished | install it, then open the lab again |
 | the build stops with `C1004` | an environment variable named `CL` is set | close the window, open the lab, and build again |
-| the run log says "Windows blocked the engine ... does not let a program that is not signed run" | Smart App Control or an application-control policy blocked the unsigned engine binary | allow this file in Windows Security > App & browser control, then start again; do not turn the feature off for the whole PC |
+| the run log says "Windows blocked the engine ... does not let a program that is not signed run" | Smart App Control or an application-control policy blocked the unsigned engine binary | turn Smart App Control off (Windows Security > App & browser control > Smart App Control settings), then start again; for the picture encoder only, run setup with `--vision no` |
 | "no kernel image is available" when a model starts | the build was made for another card | Build page, `o` runs a tuned build for this card |
 | a model row says "missing" | the file was moved or deleted | Models, `o`, point at the new folder |
 | a request with a picture is refused | that family has no picture path | use a text-only model for pictures, or another family |

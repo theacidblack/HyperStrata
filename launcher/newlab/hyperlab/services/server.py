@@ -629,15 +629,12 @@ class ServerService:
 
     # --- models --------------------------------------------------------
     def models(self) -> list[dict[str, Any]]:
-        for path in (self.lab.runtime_models_file, self.lab.models_file):
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8-sig"))
-            except Exception:  # noqa: BLE001 - a missing file is an empty list
-                continue
-            rows = raw.get("models") if isinstance(raw, dict) else None
-            if isinstance(rows, list):
-                return [row for row in rows if isinstance(row, dict)]
-        return []
+        """The one catalog the Models page shows: merge, repair, no seeds."""
+        return [
+            row
+            for row in catalog_store.load_catalog(self.lab).rows
+            if isinstance(row, dict)
+        ]
 
     def host_ram_gib(self) -> float:
         """Physical RAM: the injected number in tests, else this PC's."""
@@ -750,6 +747,22 @@ class ServerService:
             message = (
                 f"the engine is missing: {engine}; build it on the Build page "
                 "(B), or press U there to install a built engine file"
+            )
+            self._last_error = message
+            self._health = Health("failed", message)
+            return ActionResult(False, message)
+        # R3: the editor's own validation runs here too, so a context, KV or
+        # batch value the editor would refuse cannot reach a process.
+        problems = [
+            item
+            for item in models.validate_row(model)
+            # The name is a label on the list; it does not reach the engine.
+            if item != "name is empty"
+        ]
+        if problems:
+            message = (
+                f"this launcher cannot start: {problems[0]}; "
+                "fix it on the Models page (O)"
             )
             self._last_error = message
             self._health = Health("failed", message)

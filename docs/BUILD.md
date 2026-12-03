@@ -57,8 +57,8 @@ CUDA 12.x or 13.x, and lanes `100` and up need CUDA 13.0 or newer.
 | RTX 50 series (Blackwell), RTX PRO Blackwell | 12.0 | `120` |
 | GB10 (DGX Spark) | 12.1 | `121` |
 
-The lab does not offer the two aarch64 Jetson modules, Xavier (`72`) and Thor (`110`). They need a
-build on the device and have never been verified; a card that reports one is refused.
+The lab does not offer the two aarch64 Jetson modules, Xavier (`72`) and Thor (`110`). They have
+no lane row, this tree has no NEON CPU kernels, and a card that reports one is refused.
 
 - The default is `120`. Set the value for your card, or the program runs on RTX 50 only.
 - A value with `-real` builds only the card's own code and no forward-compatible PTX. The lab
@@ -71,9 +71,9 @@ build on the device and have never been verified; a card that reports one is ref
 - A value below `75` makes the lab add `-DSTRATA_EXPERIMENTAL_SM60=ON` by itself; there is no
   switch to set. A value below `60`
   is always refused. `60`, `61` and `70` with the flag are the lanes below the floor.
-- The status per lane: PROVEN on `86` only; SUPPORTED-BY-CONFIG on all the others; EXPERIMENTAL
-  on `60`, `61` and `70`.
-- `121` is an ARM system on a chip with one memory pool. Build it on the device, not on an x86 PC.
+- The status per lane: PROVEN on `86`. COMPILE-VERIFIED on Linux x64 `86`, `90`, `100` and `120`
+  at CUDA 13.0 (the CI build). PENDING on every other card. REFUSED on macOS and aarch64.
+- `121` (GB10) is REFUSED: the CPU expert kernels are x86 only, and there are no NEON kernels.
 - 8 GB of VRAM and 32 GB of RAM are the target; 16 GB runs more slowly. This is not a requirement
   of the build.
 
@@ -86,9 +86,10 @@ The build runs on any PC with the right toolkit. It does not need the card it is
 holds code only for the value you name; on Windows it is `hyper.exe`, on Linux `hyper`. Put that
 file on the card's PC.
 
-The build and the architecture check are proven for `86`. A compile-only build is recorded here
-for `60`, `61` and `70` on CUDA 12.4, and for `75`, `80`, `90`, `100`, `103` and `121` on CUDA 13.3. No run has
-been made on hardware other than 86, so no speed number is known for those cards.
+The build and the architecture check are proven for `86`. A compile-only build exists for Linux
+x64 `86`, `90`, `100` and `120` at CUDA 13.0 (the CI build). No other lane has a recorded build;
+they are PENDING. `121` is REFUSED. No run has been made on hardware other than `86`, so no
+speed number is known for those cards.
 
 For a GTX 10 (Pascal) card:
 
@@ -128,14 +129,14 @@ For a GTX 10 (Pascal) card:
 `hyper_lab.sh` is the Linux entry, and it opens the same lab as Windows. Both hand over to the
 Python lab in `launcher/newlab/`, and the build uses the same code on both systems.
 
-macOS opens the lab through `hyper_lab.command`, but it cannot build or run the engine: the engine
-is CUDA only, and a Mac has no NVIDIA card. The Linux steps below do not apply to macOS.
+macOS is not supported. `hyper_lab.command` exists but was never run here. The engine is CUDA
+only, so it cannot build or run on a Mac. The Linux steps below do not apply to macOS.
 
 To build by hand:
 
 1. Configure the build. Change `86` to your value from step 2:
    ```sh
-   cmake -S . -B build-hyper -DCMAKE_BUILD_TYPE=Release \
+   cmake -S . -B build-hyper -G Ninja -DCMAKE_BUILD_TYPE=Release \
          -DSTRATA_ENABLE_CUDA=ON \
          -DGGML_NATIVE=ON \
          -DCMAKE_CUDA_ARCHITECTURES=86
@@ -153,7 +154,7 @@ To build by hand:
    `lib64` for that run and report the missing name.
 
 4. aarch64 is refused. The CPU expert kernels are x86 only, so configure stops with a sentence
-   that names the reason. Lane 121 waits for NEON kernels.
+   that names the reason. Lane 121 is REFUSED until NEON kernels land.
 
 5. Always name the lane. Without `CMAKE_CUDA_ARCHITECTURES` the build targets `sm_120`, and every
    card below 12.0 refuses the binary at start.
@@ -199,8 +200,9 @@ therefore runs on that floor's CPUs and newer.
 lab in `launcher/newlab/`. The lab detects the card and the CPU, writes the same commands, builds,
 and then starts a model. Use the manual steps above only when you build without the lab.
 
-macOS opens the same lab with `hyper_lab.command`, but the engine is CUDA only, so a Mac cannot
-build or run it. The lab stops on the Build page with a missing-toolkit sentence.
+macOS is REFUSED. `hyper_lab.command` exists, but the engine is CUDA only, so a Mac cannot build
+or run it. No run of that file is recorded here. On any PC the lab stops on the Build page with a
+missing-tool sentence when a tool is absent.
 
 The lab also builds the picture encoder when the `pictures` setting is on. That encoder is a
 separate program from `tools/vision`.

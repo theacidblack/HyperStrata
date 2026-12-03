@@ -56,7 +56,7 @@ hyper-lab\
   settings.json   paths, CPU choice, refresh tick and run logs
   engines.json    the installed engine and its backups
   presets.json    your context and tuning presets
-  logs\           one log per run, when run logs are on
+  logs\           run logs, only when LAB_HOME moves them here
   run\            the run config written before each start
   packs\          tokenizer packs
   backup\         engine and catalog copies made before a change
@@ -67,8 +67,9 @@ into the build folder. It does not write into the repository's tracked files.
 
 ## Tabs
 
-The bar carries seven tabs. Settings is pinned to the far right. Launchers and Architecture are
-optional pages: a page that is not present is skipped, not shown broken.
+The bar carries seven tabs. Settings is pinned to the far right. All seven are core pages; none is
+optional. The Logs tab shows while run logs are on, which is the default, and hides while they are
+off.
 
 | tab | what it does |
 | --- | --- |
@@ -112,11 +113,13 @@ Global keys:
 Models `t` opens the presets, Server `r` refreshes, Logs `r` reloads the log file, and Settings
 `t` sets the refresh tick.
 
-Engine (Build): `B` build, `S` start, `c` setup, `u` update, `f` source folder, `l` versions,
-`o` lab folder, `m` migrate, `r` restart.
+Engine (Build): `B` build, `S` start, `o` tuned build, `t` target, `c`/`C` CUDA architecture,
+`k`/`K` toolkit, `g` generator, `j` jobs, `e` extra arguments, `f` build folder, `F` build from a
+source folder, `u` update, `l` versions, `m` migrate, `r` restart.
 
-Models: `Enter` edit, `o` scan a folder, `n` new, `y` copy, `p` pick a file, `t` presets,
-`k` next context, `c` context, `g` all models, `l` one model, `v` pictures.
+Models: `Enter` edit, `o` opens Setup (`a`/`t`/`b` choose a folder, `Enter` scans, `s` saves),
+`n` new, `y` copy, `p` pick a file, `t` presets, `k` next context, `c` context, `g` all models,
+`l` one model, `v` pictures.
 
 Server: `S` start, `o` open the endpoint, `h` health check, `r` refresh, `R` restart,
 `Enter` open the run log, `f` follow the feed, `l` open Logs.
@@ -139,8 +142,9 @@ carries meaning alone: a state also has a word such as `READY`, `FAILED` or `NOT
 
 ## Setup scan
 
-On Models, `o` asks for a folder, and the scan reads GGUF headers only, not the weights. It finds
-the three supported families by their header:
+On Models, `o` opens Setup: add the folder with `a`/`t`/`b`, `Enter` scans, and `s` saves. The
+scan reads GGUF headers only, not the weights. It finds the three supported families by their
+header:
 
 | family | header |
 | --- | --- |
@@ -154,7 +158,7 @@ Saving adds only the files the engine runs and never replaces a row that is alre
 ## Build, update and versions
 
 The Engine page reads this PC and shows the card, the lane and the build cost. It names every tool
-that is missing. `B` asks, then builds; `c` opens the setup and build screen.
+that is missing. `B` asks, then builds and opens the Build screen with the live log.
 
 The Build screen holds the settings, the exact commands and the live log:
 
@@ -207,10 +211,11 @@ file.
 
 ## Logs and run configs
 
-With run logs on, each run writes `hyper-lab/logs/<model>.log` and each start writes
-`hyper-lab/run/<model>.json` before the server starts. The Run config is the JSON that
-[../docs/LAUNCHERS.md](../docs/LAUNCHERS.md) describes. A build log lives in the window and is not
-kept on disk. `l` on Settings turns run logs on or off; the Logs tab follows that switch.
+With run logs on, each run writes `logs/<model>.log` beside the code, or under `LAB_HOME` when it is
+set, and each start writes `hyper-lab/run/<model>.json` before the server starts. The Run config is
+the JSON that [../docs/LAUNCHERS.md](../docs/LAUNCHERS.md) describes. A build log lives in the window
+and is not kept on disk. Settings, `Space` turns run logs on or off (on is the default); the Logs
+tab follows that switch.
 
 ## What the lab will not do
 

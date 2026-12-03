@@ -82,17 +82,20 @@ def venv_paths(
     root: str | Path | None = None,
     *,
     windows: bool | None = None,
+    venv: str | Path | None = None,
 ) -> VenvPaths:
     lab = lab or catalog.paths()
     base = _root(root)
-    venv = Path(lab.lab_home) / "venv"
     is_windows = platform.is_windows() if windows is None else bool(windows)
     host = platform.WINDOWS if is_windows else platform.LINUX
-    python = platform.venv_python(venv, host)
+    # The entry scripts create exactly this folder; a second guess would make
+    # the lab repair a venv nobody runs.  A caller may pass one for a test.
+    folder = Path(venv) if venv is not None else platform.venv_dir(host)
+    python = platform.venv_python(folder, host)
     return VenvPaths(
-        venv_dir=venv,
+        venv_dir=folder,
         python=python,
-        stamp=venv / "hyper-requirements.txt",
+        stamp=folder / "hyper-requirements.txt",
         requirements=base / "requirements.txt",
         server_requirements=base.parent.parent / "requirements.txt",
     )
@@ -110,8 +113,9 @@ def venv_state(
     root: str | Path | None = None,
     *,
     windows: bool | None = None,
+    venv: str | Path | None = None,
 ) -> VenvState:
-    paths = venv_paths(lab, root, windows=windows)
+    paths = venv_paths(lab, root, windows=windows, venv=venv)
     wanted = requirements_hash(paths.requirements)
     if not paths.python.is_file():
         return VenvState(False, "the private venv is not there", paths, wanted)
@@ -157,18 +161,20 @@ class VenvTask:
         system_python: str | None = None,
         on_line: LineCallback | None = None,
         windows: bool | None = None,
+        venv: str | Path | None = None,
     ) -> None:
         self.lab = lab or catalog.paths()
         self.root = _root(root)
         self._windows = windows
-        self.paths = venv_paths(self.lab, self.root, windows=windows)
+        self._venv = Path(venv) if venv is not None else None
+        self.paths = venv_paths(self.lab, self.root, windows=windows, venv=self._venv)
         self._runner = runner
         self._system_python = system_python or sys.executable or "python"
         self._on_line = on_line
 
     # --- state ---------------------------------------------------------
     def state(self) -> VenvState:
-        return venv_state(self.lab, self.root, windows=self._windows)
+        return venv_state(self.lab, self.root, windows=self._windows, venv=self._venv)
 
     def commands(self) -> dict[str, tuple[str, ...]]:
         py = str(self.paths.python)

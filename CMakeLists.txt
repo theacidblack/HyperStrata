@@ -56,6 +56,21 @@ if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|i[3-6]86)$")
     "(AMD64 / x86_64), or add the NEON kernels before porting this tree.")
 endif()
 
+# macOS runs the lab but builds no engine: there is no CUDA device and this tree has no Metal backend.  The guard is
+# here, before enable_language(CUDA), so a Mac gets one sentence instead of a raw toolkit error.  This is the one
+# host switch every later install/branch reads.
+if(APPLE)
+  message(FATAL_ERROR
+    "macOS builds no engine: the engine needs CUDA, and there is no Metal backend.  "
+    "Use a Windows or Linux PC with an NVIDIA card; the lab itself can run on macOS.")
+endif()
+set(STRATA_HOST_KIND "linux")
+if(WIN32)
+  set(STRATA_HOST_KIND "windows")
+elseif(UNIX)
+  set(STRATA_HOST_KIND "linux")
+endif()
+
 option(STRATA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
 # HIP is not a lane in this tree.  The name stays a declared option so an old script that passes
 # -DSTRATA_ENABLE_HIP=ON stops at configure with one sentence, instead of failing later on a target that is not here.
@@ -1905,7 +1920,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                       "the toolkit's bin on PATH at run time")
     endif()
     install(TARGETS hyper RUNTIME DESTINATION .)
-  elseif(UNIX AND STRATA_ENABLE_CUDA)
+  elseif(UNIX AND NOT APPLE AND STRATA_ENABLE_CUDA)
     # B2: on Linux cuBLAS stays a shared library.  The install tree carries that pair beside hyper and hyper
     # finds it through $ORIGIN, so a `cmake --install` prefix runs without LD_LIBRARY_PATH and without the
     # toolkit on the machine.  Only these two libraries are copied, never the rest of the toolkit.

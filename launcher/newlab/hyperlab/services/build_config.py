@@ -298,7 +298,7 @@ SM60_VALUES = ("auto", "on", "off")
 
 def host_target(host: plan.Host) -> str:
     """The system this PC builds for when target is auto."""
-    return "windows" if plan._host_os(host) == "windows" else "linux"
+    return plan._host_os(host)
 
 
 def resolved_target(settings: BuildSettings, host: plan.Host) -> str:
@@ -324,8 +324,11 @@ def target_value(settings: BuildSettings) -> str:
 def target_choices(
     settings: BuildSettings, host: plan.Host
 ) -> list[tuple[str, str, str]]:
-    """The two rows the selector shows: auto, then the other system."""
+    """The rows the selector shows: auto, then the other system."""
     native = host_target(host)
+    if native == "macos":
+        # The engine is CUDA only.  A Mac runs the lab, not a build.
+        return [("auto (macos)", "auto", "no engine build on macOS")]
     if native == "windows":
         other = ("linux (wsl)", "linux", "builds in WSL")
     else:
@@ -378,8 +381,6 @@ def validate(settings: BuildSettings, host: plan.Host | None = None) -> list[str
         messages.append(
             "GB10 (sm_121) is an aarch64 device and must be ticked alone."
         )
-    low = [lane for lane in lanes if lane < 75]
-    high = [lane for lane in lanes if lane >= 100]
     split = plan.split_sentence(lanes)
     if split and str(settings.bundle).strip() != "1":
         messages.append(split)

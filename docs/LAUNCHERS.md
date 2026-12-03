@@ -12,16 +12,18 @@ and starts the server for you. Start it with `hyper_lab.bat` on Windows, `hyper_
 or `hyper_lab.command` on macOS. On macOS the lab opens, but the engine cannot be built or run:
 it is CUDA only. Then:
 
-1. On Models, press `o` and scan the folder that holds your GGUF files. The scan reads headers
-   only and adds a row for each supported family.
+1. On Models, press `o` to open Setup; there `a` adds a folder, `t` types a path and `b` browses,
+   `Enter` scans, and `s` saves. The scan reads headers only and adds a row for each supported
+   family.
 2. Press `Enter` to edit the selected row: context, KV format, sampling and the other fields.
 3. On the Build page, press `S` to start. The lab builds the tokenizer pack if it is missing, writes
    the run config, then starts `serve/server.py --engine strata`.
 
-The lab writes its run config into its data folder, `hyper-lab/run/`, and its logs into `logs/`
-at the top of the repository, which git ignores. The lab creates the folder the first time run
-logs are turned on. It never writes a launcher into the repository. Accept the confirmed values
-unless you have a reason to change them: context 131072 and KV `q4_0` are the tested defaults.
+The lab writes its run config into its data folder, `hyper-lab/run/`. Run logs go by default to the
+`logs/` folder beside the code, which git ignores; `LAB_HOME` moves them under that home. The lab
+creates the folder when run logs are on. It never writes a launcher into the repository. Accept the
+confirmed values unless you have a reason to change them: context 131072 and KV `q4_0` are the
+tested defaults.
 
 The rest of this page is the no-UI path. It is for a PC with no interactive desktop, a script, or
 a launcher you want to keep by hand. It writes the same JSON and starts the same server.
@@ -35,6 +37,11 @@ the portable route.
 
 A hand-written launcher is the same pair: a JSON config and a start script. On Linux the script
 keeps its name and ends in `.sh`. Use the sections below when you write one by hand.
+
+The commands below need the server's Python packages. Use the lab's own environment,
+`%LOCALAPPDATA%\HyperStrata\venv\Scripts\python.exe` on Windows or
+`${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv/bin/python` on Linux, or install
+`requirements.txt` into the Python you use.
 
 ## Canonical launcher per arch
 
@@ -59,8 +66,9 @@ tuning it carries; the lab's self-test fails if a created launcher drifts off it
 `--tail-skip 2` is the shipped decode lever for all three. On Qwen3.6, `--window 8` lets the pass
 write up to eight tokens, `--lookup 2` fills repeats within that window, and `--tail-skip 2` drops
 the experts the router ranks lowest. On Inkling 2, `--lookup 2` and
-`--loop-bf16` belong to the same arm: without them the same file reads about 450 t/s on prefill
-instead of about 1100. The expert profile is not part of the launcher; the engine fills it.
+`--loop-bf16` ship together as one arm. No A/B of that arm is recorded here; the recorded Inkling
+prefill is 952 t/s with these flags and `--attn-requant q5_0` (`BENCH.md`). The expert profile is
+not part of the launcher; the engine fills it.
 
 
 ## 1. Make the tokenizer pack

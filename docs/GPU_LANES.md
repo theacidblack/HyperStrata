@@ -3,7 +3,7 @@
 The engine builds for one compute capability at a time, and a lane is one compute capability.
 A build carries the code for the lane it was made for. It runs on a higher minor of the same major
 only where NVIDIA allows it and the engine lists the pair: 70 runs on 75, 80 on 86 and 89, 100 on
-103, 120 on 121. 60 and 61 are different chips and do not cross. Any other card gets a sentence
+103. 60 and 61 are different chips and do not cross. Any other card gets a sentence
 naming both.
 
 The lab picks the lane from the card. The cards below are the ones a lane covers. This is the one
@@ -22,18 +22,19 @@ table for the CUDA toolkit; every other page points here.
 | 100 | 10.0 | B100, B200, GB200 | 13.0 or newer |
 | 103 | 10.3 | B300, GB300 | 13.0 or newer |
 | 120 | 12.0 | RTX 50-series, RTX PRO Blackwell | 13.0 or newer; 12.8 crashed on long prompts |
-| 121 | 12.1 | DGX Spark, GB10 | 13.0 or newer; build on the device (aarch64) |
+| 121 | 12.1 | DGX Spark, GB10 | REFUSED: aarch64 needs NEON CPU kernels; none exist |
 
-The engine's own lane table names an earlier compile floor for some lanes: 12.8 for 100 and 120,
-12.9 for 103 and 121. That is the first toolkit that compiles the lane, not the supported build
-floor. The shipped floor is CUDA 13.0 for every lane `100` and up.
+The engine's own lane table records the first toolkit that compiles each lane, from CUDA 8.0 for
+`60` and `61` and 11.8 for `89` and `90`. That is the first toolkit that compiles the lane, not
+the supported build floor. The supported build floor is the one in the table above: CUDA 13.0 for
+every lane `100` and up.
 
 CUDA 13 dropped the three lanes below 7.5. A Pascal or Volta build needs a CUDA 12.x toolkit and
 `-DSTRATA_EXPERIMENTAL_SM60=ON`; the lab does this for you. An RTX 50 card needs CUDA 13.0 or newer:
 a 12.8 build crashed on long prompts on those cards.
 
-The two Jetson modules (Xavier, Thor) are not offered. They need a build on the device, and that
-build has never been made.
+The two Jetson modules (Xavier, Thor) are not offered. They are aarch64 and have no lane row, and
+this tree has no NEON CPU kernels, so a card that reports one is refused.
 
 ## What each lane runs
 
@@ -53,9 +54,7 @@ unproven elsewhere. The speed and the fast path differ.
 - **7.5 (RTX 20, GTX 16).** First lane with a tensor-core attention path. No `cp.async` and no
   `m16n8k16`/`k32` int8 tensor instruction; it does have IMMA `m8n8k16`, which this engine does not
   use, so the q8_0 cache takes the int8 dot-product tier. A GTX 16 card has no tensor cores at all,
-  but it is the same lane. The card holds **16 resident blocks an SM**. The engine's table was
-  corrected to 16 today; the lab and the build keep their own hand-edited copies of the lane
-  facts, so one of them may still carry the older figure until the drift test lands.
+  but it is the same lane. The card holds **16 resident blocks an SM**.
 - **8.0 (A100).** Holds 2048 threads an SM and 163 KiB of shared memory. A build that assumes 8.6's
   1536 threads or 99 KiB is wrong here.
 - **8.6 (RTX 30).** Holds 1536 threads an SM and 99 KiB of shared memory. This is the lane every
@@ -66,45 +65,47 @@ unproven elsewhere. The speed and the fast path differ.
   prompt is slower here than the card can be. The answer is expected to be the same; no run on this
   lane records it.
 - **10.0 (B200).** `mma.sync` is native, so nothing is emulated. FP4 weights need a build with the
-  `a` target suffix; this build adds it for 12.0 and 12.1 only, so an MXFP4 file on 10.0 takes the
-  int8 tiles instead.
+  `a` target suffix. The build writes that target for `12.0` and `12.1`; `121` is REFUSED, so only
+  `120` gets an image. An MXFP4 file on 10.0 takes the int8 tiles instead.
 - **10.3 (B300).** The int8 tensor path runs at a fraction of 10.0's rate. q8_0 and the quantized
-  matmul are correct here but not the fast arm. This build adds the FP4 `a` target only for 12.0
-  and 12.1, so an MXFP4 file on 10.3 also takes the int8 tiles.
+  matmul are correct here but not the fast arm. With no FP4 image for this lane, an MXFP4 file on
+  10.3 also takes the int8 tiles.
 - **12.0 (RTX 50).** 1536 threads and 99 KiB. The 227 KiB figure in some older documents is a
   copy of Hopper's and does not apply. This lane is built with the FP4 `a` target, so an MXFP4
   prompt can use the FP4 tensor cores there.
-- **12.1 (GB10).** One memory pool shared with the CPU. The runtime's free-memory figure
-  under-reports, and an overcommit freezes the machine instead of returning an error, so the engine
-  budgets against the pool itself. Windows is not supported on this lane. This lane is also built
-  with the FP4 `a` target. The CUDA guide lists 99 KiB of opt-in shared memory a block and 100 KiB
-  an SM for 12.1; the engine's own row records different numbers and is under review, so neither
-  figure is asserted for it here.
+- **12.1 (GB10).** REFUSED: there are no NEON CPU kernels, so a configure on aarch64 stops
+  (`CMakeLists.txt:52-56`). The card has one memory pool shared with the CPU. The runtime's
+  free-memory figure under-reports, and an overcommit freezes the machine instead of returning an
+  error. Windows is not supported on this lane. The CUDA guide lists 99 KiB of opt-in shared
+  memory a block and 100 KiB an SM for 12.1; the engine's own row records different numbers, so
+  neither figure is asserted here. No build and no run is recorded.
 
 ## FP4 weights
 
-MXFP4 and NVFP4 are weight formats, not cache formats. Two lanes, 12.0 and 12.1, are built with
-the `a` target that the FP4 tensor instructions need; 10.0 and 10.3 are not in this build, so an
-MXFP4 file there takes the int8 tiles. Decode from an FP4 file is integer math on every lane, RTX
-50 included: the FP4 tensor cores are used only while a prompt is read, never while tokens are
-written. No FP4 speed on 10.0, 10.3, 12.0 or 12.1 is measured here (PENDING).
+MXFP4 and NVFP4 are weight formats, not cache formats. The `a` target that the FP4 tensor
+instructions need is written for 12.0 and 12.1; 121 is REFUSED, so only 12.0 can be built. 10.0
+and 10.3 are not in this build, so an MXFP4 file there takes the int8 tiles. Decode from an FP4
+file is integer math on every lane, RTX 50 included: the FP4 tensor cores are used only while a
+prompt is read, never while tokens are written. No FP4 speed on 10.0, 10.3 or 12.0 is measured
+here (PENDING).
 
 ## What runs, and what is refused
 
-This is what the engine ships for the twelve lanes. "Runs" means the code path exists. It does not
-mean the lane was proven: **only lane 86 has a run record** (a build on Windows and on Linux, a
+This is what the engine ships for the eleven x86 lanes. "Runs" means the code path exists. It does
+not mean the lane was proven: **only lane 86 has a run record** (a build on Windows and on Linux, a
 boot, one prompt, and the engine's own log line naming the lane and the paths it chose). Every
-other lane is buildable and unproven, and this page never says it "works".
+other x86 lane is buildable and unproven, and this page never says it "works". Lane 121 is
+REFUSED.
 
 | need | lanes | state |
 | --- | --- | --- |
-| q4_0 cache, native read | all twelve | must be recorded on each lane; only 86 has a record |
+| q4_0 cache, native read | all eleven x86 lanes | must be recorded on each lane; only 86 has a record |
 | q8_0 cache on the int8 dot-product tier | 61, 75 | paths exist; no per-lane record |
-| fp16 cache | all twelve | accepted everywhere, expected to agree; slow on 60 and 61 (6.1 runs half arithmetic at 1/64 rate) |
-| tensor-core attention | 75, 80, 86, 89, 90, 100, 103, 120, 121 | exists; only 86 recorded |
+| fp16 cache | all eleven x86 lanes | accepted everywhere, expected to agree; slow on 60 and 61 (6.1 runs half arithmetic at 1/64 rate) |
+| tensor-core attention | 75, 80, 86, 89, 90, 100, 103, 120 | exists; only 86 recorded |
 | portable attention | 60, 61, 70 | exists; no per-lane record |
-| FP4 weights, prompt only | 120 and 121 have the `a` image; 100 and 103 take the int8 tiles | decode is integer math on every lane |
-| unified-memory budget | 121 | present; no run |
+| FP4 weights, prompt only | 120 has the `a` image; 100 and 103 take the int8 tiles | decode is integer math on every lane |
+| card | 121 | REFUSED: aarch64 needs NEON CPU kernels; none exist |
 
 The engine refuses, with one sentence each:
 

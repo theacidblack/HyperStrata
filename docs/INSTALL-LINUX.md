@@ -12,7 +12,7 @@ download named.
 | item | what you need |
 | --- | --- |
 | system | Linux, x86-64; the steps below name Ubuntu 24.04 |
-| card | NVIDIA, compute 6.0 or newer (lanes `60`, `61` and `70` are experimental and need CUDA 12.x) |
+| card | NVIDIA, compute 6.0 or newer (lanes `60`, `61` and `70` need CUDA 12.x and are PENDING) |
 | driver | the distribution driver package, or the NVIDIA driver |
 | CUDA toolkit | version by card; the one table is [GPU_LANES.md](GPU_LANES.md) |
 | C++ toolchain | `build-essential` (GCC) |
@@ -22,8 +22,8 @@ download named.
 | disk | 10 GB for the build, plus about 25 GB for a model |
 | network | once, for the pinned source archive and the pinned Python packages |
 
-aarch64 is refused: the CPU expert kernels are x86 only, so lane 121 (GB10) must be built on that
-device and is not covered here.
+aarch64 is refused. The CPU expert kernels are x86 only, so lane 121 (GB10) is REFUSED until NEON
+kernels land. Use an x86-64 host.
 
 ## Where the code comes from
 
@@ -206,8 +206,8 @@ PENDING.
 | what you see | what it means | what to do |
 | --- | --- | --- |
 | `python3 -m venv failed` | `python3-venv` is missing | `sudo apt install python3-venv`, then run the lab again |
-| the lab says CMake or Ninja is missing | they are not on PATH | `sudo apt install cmake ninja-build`, then open the lab again |
-| "no CUDA toolkit found" | the toolkit is not in `/usr/local/cuda-*` or `CUDA_PATH` | install it from the NVIDIA repo, or set `CUDA_PATH` |
+| `CMake is missing; install CMake 3.24 or newer so the build can configure` or `Ninja is missing; install it ... or use the Visual Studio generator` | they are not on PATH | `sudo apt install cmake ninja-build`, then open the lab again |
+| `the distribution has no CUDA toolkit: install cuda-toolkit-13-0 inside <distro>`, or `no installed CUDA toolkit can build arch ...` | the toolkit is not in `/usr/local/cuda-*` or `CUDA_PATH` | install it from the NVIDIA repo, or set `CUDA_PATH` |
 | the configure refuses lane 60, 61 or 70 | CUDA 13 has no code for Pascal or Volta | install a CUDA 12.x toolkit |
 | the configure refuses lane 100 or higher | the toolkit is older than 13.0 | install CUDA 13.0 or newer |
 | `ldd build/hyper` prints `not found` | the runtime library is not beside the binary | copy `libcublas.so*` beside it, or set `LD_LIBRARY_PATH` to the toolkit `lib64` |

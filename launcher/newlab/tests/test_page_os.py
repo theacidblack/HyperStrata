@@ -16,6 +16,7 @@ if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
 from hyperlab import catalog  # noqa: E402
+from hyperlab import platform  # noqa: E402
 from hyperlab.pages.launchers.panels.live import panel as live_panel  # noqa: E402
 from hyperlab.pages.server.line_view import clip  # noqa: E402
 from hyperlab.pages.settings import page as settings_page  # noqa: E402
@@ -49,13 +50,16 @@ def test_browse_roots_lists_drives_only_when_the_seam_says_windows(
 
 
 def test_the_settings_launcher_follows_the_seam_not_the_host(monkeypatch) -> None:
-    """A POSIX host gets newlab.sh even when the code runs on Windows."""
+    """A POSIX host gets newlab.sh, a Mac gets newlab.command, even on Windows."""
     page = object.__new__(settings_page.SettingsPage)
     page.store = SimpleNamespace(paths=lambda: SimpleNamespace(dev_root="D:/dev"))
-    monkeypatch.setattr(settings_page.platform, "is_windows", lambda: False)
+    monkeypatch.setattr(settings_page.platform, "host_os", lambda: platform.LINUX)
     assert Path(page._default_launcher()).name == "newlab.sh"
-    monkeypatch.setattr(settings_page.platform, "is_windows", lambda: True)
+    assert Path(page._default_launcher()).parent.name == "launcher"
+    monkeypatch.setattr(settings_page.platform, "host_os", lambda: platform.WINDOWS)
     assert Path(page._default_launcher()).name == "newlab.bat"
+    monkeypatch.setattr(settings_page.platform, "host_os", lambda: platform.MACOS)
+    assert Path(page._default_launcher()).name == "newlab.command"
 
 
 def test_the_shim_name_follows_the_seam_not_the_host(monkeypatch) -> None:
@@ -66,8 +70,11 @@ def test_the_shim_name_follows_the_seam_not_the_host(monkeypatch) -> None:
 
 
 def test_the_shim_bin_dir_follows_the_seam_not_the_host(monkeypatch) -> None:
-    monkeypatch.setattr(lab_ops.platform, "is_windows", lambda: False)
+    monkeypatch.setattr(lab_ops.platform, "host_os", lambda: platform.LINUX)
+    monkeypatch.delenv("XDG_BIN_HOME", raising=False)
     assert lab_ops.default_bin_dir() == Path.home() / ".local" / "bin"
+    monkeypatch.setenv("XDG_BIN_HOME", "/opt/tools/bin")
+    assert lab_ops.default_bin_dir() == Path("/opt/tools/bin")
 
 
 def test_the_page_truncation_helpers_do_not_cut_on_a_separator() -> None:

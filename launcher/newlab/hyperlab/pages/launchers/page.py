@@ -953,7 +953,8 @@ class LaunchersPage(LabPage):
             Dialog(
                 f"Restore {row.title}?",
                 "The shipped settings replace yours: name, context, KV format, "
-                "draft, batch and tuning. The model file stays on disk.",
+                "draft, batch and tuning. The model file stays on disk and the "
+                "port stays.",
                 confirm="Restore",
                 cancel="Keep",
             ),
@@ -967,8 +968,23 @@ class LaunchersPage(LabPage):
         row, default = pending if pending is not None else (None, None)
         if not answer or row is None or default is None:
             return
+        identity = (
+            "gguf",
+            "arch",
+            "quant",
+            "nextn",
+            "size",
+            "id",
+            "mmproj",
+            "vision",
+            "port",
+        )
+        restored = dict(default)
+        for key in identity:
+            if key in row.model:
+                restored[key] = row.model[key]
         rows = [dict(item) for item in self.service.models()]
-        rows = [dict(default) if str(item.get("id")) == row.id else item for item in rows]
+        rows = [dict(restored) if str(item.get("id")) == row.id else item for item in rows]
         saved = self._save_rows(rows)
         if saved is not None:
             self._message(False, saved)

@@ -11,7 +11,7 @@ from textual.widgets import Static
 
 from hyperlab import plan
 from hyperlab.components import KvRow, Section
-from hyperlab.services import build_config
+from hyperlab.services import build_config, profiles
 from hyperlab.tokens import palette
 
 LABEL_WIDTH = 12
@@ -43,8 +43,35 @@ def fit_value(text: str, width: int) -> str:
     return str(text)
 
 
+def hardware_note(host: plan.Host) -> str:
+    """One line under the GPU: compute capability, then the driver ceiling."""
+    parts: list[str] = []
+    if host.gpu_cc:
+        parts.append(f"compute {host.gpu_cc}")
+    if host.driver_cuda:
+        parts.append(f"driver CUDA {host.driver_cuda}")
+    return "   ".join(parts)
+
+
+def tools_sentence(host: plan.Host, current: plan.Plan) -> str:
+    """The tools the build needs, each found or missing.  No guessed 'ready'."""
+    parts = ["cmake found" if host.has_cmake else "cmake missing"]
+    parts.append("ninja found" if host.has_ninja else "ninja missing")
+    if plan._host_os(host) == "windows":
+        parts.append("vcvars found" if host.has_vcvars else "vcvars missing")
+    versions = [toolkit.version for toolkit in host.toolkits if toolkit.version]
+    if versions:
+        parts.append("nvcc " + ", ".join(versions))
+    elif current.toolkit:
+        parts.append(f"nvcc {current.toolkit}")
+    else:
+        parts.append("nvcc missing")
+    return ", ".join(parts)
+
+
 class FactsPanel(Section):
     ROWS = (
+        ("profile", "fact-profile"),
         ("GPU", "fact-gpu"),
         ("CPU", "fact-cpu"),
         ("target", "fact-target"),
@@ -86,16 +113,19 @@ class FactsPanel(Section):
             hardware = f"{cores} cores / {threads} threads"
         if ram:
             hardware = f"{hardware}   {ram}" if hardware else ram
+        profile = profiles.current(host, current)
         values = {
+            "fact-profile": profile.name,
             "fact-gpu": host.gpu_name or "not detected",
             "fact-cpu": host.cpu_name or "not detected",
             "fact-target": str(getattr(current, "target_word", "") or "")
             or build_config.target_label(settings, host),
-            "fact-toolkit": "cmake, nvcc and the NVIDIA card look ready",
+            "fact-toolkit": tools_sentence(host, current),
             "fact-blocker": current.blockers[0] if current.blockers else "",
         }
         notes = {
-            "fact-gpu": f"compute {host.gpu_cc}" if host.gpu_cc else "",
+            "fact-profile": f"{profile.verdict}: {profile.sentence}",
+            "fact-gpu": hardware_note(host),
             "fact-cpu": hardware,
             "fact-target": target_sentence(
                 host, str(getattr(current, "target", "") or "")
@@ -132,4 +162,4 @@ __all__ = [
 ]
 
 FactRow = KvRow
-FACTS_LABELS = ("GPU", "CPU", "target", "tools")
+FACTS_LABELS = ("profile", "GPU", "CPU", "target", "tools")

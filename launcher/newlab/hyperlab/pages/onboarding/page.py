@@ -125,9 +125,12 @@ class OnboardingScreen(Screen[None]):
             if not step.done:
                 return f"Start here: press {step.fix_key} to {step.fix}."
         if ready_model_count(self.lab) == 0:
-            # Setup is complete but nothing can run yet.  Do not claim ready:
-            # send the owner to the one page that says why the file is refused.
-            return "Setup is done, but no model can run yet: press 2 to see why."
+            # Setup is complete but nothing can run yet.  Do not claim ready
+            # and do not promise a reason: point at the list and the folder key.
+            return (
+                "Setup is done, but no model can run yet: press 2 to check the "
+                "list, or press s to add a folder."
+            )
         return "A model is ready: press 2 to open Models, then run it from Launchers."
 
     def compose(self) -> ComposeResult:
@@ -137,7 +140,8 @@ class OnboardingScreen(Screen[None]):
             for step in self.steps:
                 yield Static("", id=f"onboard-{step.key}", classes="onboard-step")
             yield Static(
-                "Esc closes this screen and nothing is lost; each step is saved.",
+                "Esc closes this screen and nothing is lost; the lab checks "
+                "these three things on every start.",
                 classes="onboard-note",
             )
             yield Static(self.first_action_text, classes="onboard-note")

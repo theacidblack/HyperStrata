@@ -134,6 +134,27 @@ def test_a_reload_after_a_write_keeps_the_selected_model(tmp_path: Path) -> None
 # --------------------------------------------------------------------------
 # Repair round 1: Enter acts, the context floor, failed writes, the pickers
 # --------------------------------------------------------------------------
+def test_n_with_no_discovered_file_opens_setup_and_makes_no_blank_row(
+    tmp_path: Path,
+) -> None:
+    """A blank row asked for a typed path; Setup can add the folder instead."""
+    lab = make_lab(tmp_path)
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.press("3")
+            await pilot.pause(0.2)
+            await pilot.press("s")  # engage Launchers
+            await pilot.pause()
+            await pilot.press("n")
+            await pilot.pause(0.3)
+            assert app.active_screen_key() == "setup"
+            assert models.load_rows(lab).rows == []
+
+    run(check())
+
+
 def test_enter_on_the_focused_table_opens_the_editor(tmp_path: Path) -> None:
     lab = seed(tmp_path)
 

@@ -207,11 +207,16 @@ class SetupPage(LabPage):
         return True
 
     def choose_browse(self) -> bool:
-        if not self.browse_path:
-            self.last_message = "open a folder first, then choose it"
+        """Enter in browse mode: choose the highlighted folder, ``..`` goes up."""
+        row = self.folders_panel.selected()
+        if row is None or not row.path:
+            self.last_message = "there is no folder to choose"
             self._paint_note()
             return False
-        return self.add_folder(self.browse_path, scan_now=True)
+        if row.label == "..":
+            self.start_browse(row.path)
+            return True
+        return self.add_folder(row.path, scan_now=True)
 
     # --- keys ----------------------------------------------------------
     def action_add_folder(self) -> None:
@@ -251,7 +256,13 @@ class SetupPage(LabPage):
         self.save()
 
     def action_scan_selected(self) -> None:
+        if self.mode == "browse":
+            self.choose_browse()
+            return
         self.scan_selected()
+
+    def action_browse_in(self) -> None:
+        self.browse_enter()
 
     def action_rescan(self) -> None:
         if self.mode == "browse":

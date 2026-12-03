@@ -1156,7 +1156,7 @@ def test_the_pictures_stage_installs_over_an_existing_vision_binary(
     current = plan.plan(build_config.to_request(settings), fake_host())
     lines: list[str] = []
     ok = build._vision_stage(
-        current, settings, paths, FakeRunner(), {}, lines.append
+        current, settings, paths, FakeRunner(), {}, lines.append, plan.Host(os="windows")
     )
     assert ok is True, lines
     assert target.read_bytes() == b"new vision"
@@ -1356,3 +1356,41 @@ def test_a_build_log_that_cannot_be_written_is_reported(tmp_path: Path) -> None:
     assert any(line.startswith("[lab] the build log could not be written") for line in lines)
     assert "could not be written" in outcome.warning
     assert not outcome.ok, "the build itself still runs and still reports the failure"
+
+
+def test_the_picture_encoder_takes_the_host_file_name(tmp_path: Path) -> None:
+    """On Linux the encoder is `strata-vision` and installs as `hyper-vision`."""
+    from types import SimpleNamespace
+
+    lab = SimpleNamespace(
+        dev_root=tmp_path,
+        lab_home=tmp_path / "lab",
+        engine_file=tmp_path / "build" / "hyper",
+    )
+    (tmp_path / "tools" / "vision").mkdir(parents=True)
+    llama = tmp_path / "lab" / "src" / "llama.cpp"
+    llama.mkdir(parents=True)
+    (llama / "CMakeLists.txt").write_text("x", encoding="utf-8")
+    folder = tmp_path / "build-vision"
+    folder.mkdir()
+    (folder / "strata-vision").write_bytes(b"encoder")
+
+    class Runner:
+        def run(self, argv, log, **kwargs):  # noqa: ANN001
+            return 0
+
+    settings = build_config.BuildSettings(vision="1", jobs="2")
+    current = SimpleNamespace(generator="ninja")
+    lines: list[str] = []
+    ok = build._vision_stage(
+        current,
+        settings,
+        lab,
+        Runner(),
+        {},
+        lines.append,
+        plan.Host(os="linux"),
+    )
+    assert ok, lines
+    assert (tmp_path / "build" / "hyper-vision").is_file()
+    assert not (tmp_path / "build" / "hyper-vision.exe").exists()

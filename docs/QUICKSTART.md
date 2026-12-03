@@ -14,6 +14,7 @@ detail is in [../README.md](../README.md).
 | C++ tools | [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/), tick "Desktop development with C++" | `sudo apt install build-essential` |
 | [CMake](https://cmake.org/download/) 3.24 or newer | tick "Add CMake to the system PATH" | `sudo apt install cmake` |
 | [Python](https://www.python.org/downloads/) 3.11 or newer | tick "Add python.exe to PATH" | `sudo apt install python3 python3-venv` |
+| [git](https://git-scm.com/downloads) | needed once, to clone branch `dev` | needed once, to clone branch `dev` |
 | Ninja | only for cards below compute 7.5 | `sudo apt install ninja-build` |
 | [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) | version by card, the one table is [GPU_LANES.md](GPU_LANES.md) | the NVIDIA apt repo, see [INSTALL-LINUX.md](INSTALL-LINUX.md) |
 
@@ -85,19 +86,21 @@ Any OpenAI or Anthropic client uses the same server at `http://127.0.0.1:8080/v1
 
 ## 7. Stop
 
-- `X` stops the model. It asks first.
-- `Q` quits the lab. It asks, and it stops the model the lab started.
-- Closing the window without `Q` can leave a server on port 8080. Stop it with `X` first.
+- `x` stops the model. It asks first.
+- `q` quits the lab. It asks, and it stops the model the lab started.
+- Closing the window without `q` can leave a server on port 8080. Stop it with `x` first.
 
 The build, the model folders, the logs and the settings stay on disk. The lab data folder is
 `hyper-lab`, beside the folder that holds the lab; `LAB_HOME` moves it.
 
 ## If something is wrong
 
-- The Build page says `STOP` and names a missing tool: install it, close the window, open it again.
+- The Build page names the missing tool in a sentence: install it, close the window, open it
+  again, then press `B` again.
 - The engine stops with "no code for" this card: the build arch does not match the card. Rebuild
   on Build with the card's value.
-- A model row says `missing`: the file moved. Models, `o`, point at the new folder.
+- A model row says `missing`: the file moved. Models, `o` opens Setup; add the new folder and
+  scan it again.
 - An old launcher carries a flag the engine no longer takes: the server removes it, retries, and
   the lab drops it from the launcher. You see one line and the launcher is saved clean.
 

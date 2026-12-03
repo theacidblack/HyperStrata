@@ -1206,6 +1206,55 @@ def test_restore_puts_back_the_shipped_launcher(tmp_path: Path) -> None:
     run(check())
 
 
+def test_restore_keeps_the_live_model_file_and_run_identity(tmp_path: Path) -> None:
+    """A shipped seed has an empty gguf; restore must never erase the file."""
+    lab, svc = _five(tmp_path)
+    live = json.loads(lab.runtime_models_file.read_text(encoding="utf-8"))["models"][0]
+    live.update(
+        {
+            "arch": "qwen35moe",
+            "quant": "Q4_K_M",
+            "nextn": 1,
+            "size": 1234567,
+            "mmproj": str(tmp_path / "mmproj.gguf"),
+            "vision": True,
+            "port": 8123,
+        }
+    )
+    (tmp_path / "mmproj.gguf").write_bytes(b"projector")
+    lab.runtime_models_file.write_text(
+        json.dumps({"models": [live]}), encoding="utf-8"
+    )
+    shipped = {
+        "models": [
+            {"id": "m0", "name": "Shipped", "title": "Shipped",
+             "gguf": "", "ctx": "65536"}
+        ]
+    }
+    lab.models_file.write_text(json.dumps(shipped), encoding="utf-8")
+    page = page_for(svc)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.selected_index = 0
+            assert page.restore_selected().ok
+            await pilot.pause()
+            await pilot.press("y")
+            await pilot.pause(0.3)
+            row = json.loads(
+                lab.runtime_models_file.read_text(encoding="utf-8")
+            )["models"][0]
+            assert row["title"] == "Shipped"
+            assert row["ctx"] == "65536"
+            assert row["gguf"] == live["gguf"]
+            assert row["id"] == "m0"
+            for key in ("arch", "quant", "nextn", "size", "mmproj", "vision", "port"):
+                assert row[key] == live[key], key
+
+    run(check())
+
+
 def test_restore_asks_first_and_enter_keeps_the_edited_row(tmp_path: Path) -> None:
     """Restoring overwrites the owner's edits, so it asks, and Enter keeps."""
     lab, svc = _five(tmp_path)
@@ -1232,6 +1281,7 @@ def test_restore_asks_first_and_enter_keeps_the_edited_row(tmp_path: Path) -> No
             assert "Model 0" in str(screen.query_one(".dialog-title").render())
             body = str(screen.query_one(".dialog-body").render())
             assert "model file stays" in body, body
+            assert "port stays" in body, body
             # Enter with the cursor untouched takes Keep: nothing was replaced.
             await pilot.press("enter")
             await pilot.pause(0.2)
@@ -1307,6 +1357,10 @@ def test_an_empty_list_names_the_key_that_makes_or_restores_a_launcher(
             assert "press n" in text, text
             assert "as a launcher" in text, text
             assert "shipped default" in text, text
+            assert "ctrl+r restores" in text, text
+            assert "press o to refresh" in text, text
+            assert "on models" in text, text
+            assert "r on a row" not in text, text
 
     run(check())
 
@@ -1378,7 +1432,12 @@ def test_create_and_restore_leave_the_cursor_on_the_previewed_row(
             assert page.list_panel.current().title == "A fresh copy"
             assert page.list_panel.selected == page.selected_index
 
-            page.move_cursor(-2)
+            # A shipped row keeps the shipped file's order, ahead of user rows.
+            index = next(
+                index for index, row in enumerate(page.rows) if row.id == "m3"
+            )
+            page.selected_index = index
+            page.list_panel.set_rows(page.rows, index)
             await pilot.pause(0.1)
             result = page.restore_selected()
             assert result.ok, result.message

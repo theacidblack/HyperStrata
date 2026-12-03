@@ -95,10 +95,22 @@ Add the family to `FAMILIES`, then a row or entry in each of:
 Then add the family's name to any server test that lists the known families
 (`serve/test_archs.py`, `serve/test_family_name.py`).
 
-### Lab, PowerShell: `launcher/legacy/lab/archs.ps1`
+### Lab, Python: `launcher/newlab/hyperlab/services/archs.py`
 
-Add one row to `$script:ArchTable`. Copy the closest row and set every field; the loader reads
-them, so a missing field is a start-time failure, not a default:
+This is the shipped lab. Add one `ArchRow` to `ARCH_TABLE`, and copy the closest row. The fields:
+`family`, `name`, `archs`, `scan_names`, `preset_family`, `preset_aliases`, `kv_formats`,
+`cache_bias`, `mtp`, `batch`, `draft`, `vision`, `no_vision`, `preserve_thinking`, `gdn_mma`,
+`ram_experts`, `tail_skip`, `window`, `lookup`, `attn_requant`, `loop_bf16`, `refused`,
+`refused_note`, `guess`, `blurbs`, `match_words`, `flags`, `loop_from`, `loop_to`, `loop_runs`.
+
+`kv_formats` may be a subset of `ARCH_KV_ACCEPTED`, never more; it must match the engine row. A
+row with a bad field fails the table checks.
+
+### Lab, PowerShell (old lab only): `launcher/legacy/lab/archs.ps1`
+
+Use this only when you work on the old lab. Add one row to `$script:ArchTable`. Copy the closest
+row and set every field; the loader reads them, so a missing field is a start-time failure, not a
+default:
 
 `Family`, `Archs`, `ScanNames`, `Name`, `PresetFamily`, `PresetAliases`, `KvFormats`,
 `CacheBias`, `Mtp`, `Vision`, `NoVision`, `GdnMma`, `RamExperts`, `TailSkip`, `Window`, `Lookup`,
@@ -119,7 +131,7 @@ The GGUF reader is shared and reads by name (`<arch>.block_count`, `<arch>.atten
 its unit, not a change to the reader.
 
 Add the refusal for a file this engine does not run (a 24-layer loop file, a variant with a
-different core) to the lab row's `Refused` list and to `serve/archs.py` when the server must
+different core) to the lab row's refused list and to `serve/archs.py` when the server must
 refuse it too.
 
 ## 5. Tests
@@ -129,18 +141,19 @@ Each unit owns its tests. Add:
 - a kernel parity test per new kernel (`tests/` or `src/kernels`), registered with `add_test` in
   `CMakeLists.txt`, named `poly_<name>_*`;
 - a server test that resolves the arch, its tool format, its template rule and its pictures;
-- a lab check in `-SelfTest` for the new row (the table checks run already; a row with a bad field
-  fails them).
+- a lab check in the shipped lab's table tests for the new row (a row with a bad field fails them).
 
 Then run the shared gates. None of them may be edited to pass:
 
-```powershell
+```sh
 ctest --test-dir build-hyper -C Release
 python -m pytest serve -q
-powershell -File launcher/legacy/hyper_lab.ps1 -SelfTest
-powershell -File launcher/legacy/hyper_lab.ps1 -FrameTest
+python -m pytest launcher/newlab -q
 python tools/check_boundary.py
 ```
+
+The full lane adds `-n 8` to the lab and server runs. The old lab's `-SelfTest` and `-FrameTest`
+switches belong to `launcher/legacy/hyper_lab.ps1` and do not cover the shipped lab.
 
 `check_boundary.py` must report no new isolation finding for the new arch: its name may appear
 only in its unit, in the three registries, in its tests, and in its docs page.
@@ -152,20 +165,24 @@ per-arch table in `ARCHITECTURE.md`. Leave an unmeasured number as PENDING.
 
 ## 7. Verification matrix
 
-A port is done when every row passes. A row that was not run stays PENDING, not "works".
+A port is done when every row passes on that OS. A row that was not run stays PENDING, not
+"works". One run upgrades one OS and one lane. A row reads "supported" only when it is PROVEN on
+that OS and lane; other lanes and other systems stay PENDING or REFUSED.
 
-| check | how | pass means |
-| --- | --- | --- |
-| clean configure | `cmake -S . -B build-<name> -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=<arch>` | configure and build with no warning from the new unit |
-| engine tests | `ctest --test-dir build-<name> -C Release` | all pass, including the new `poly_<name>_*` |
-| load | `hyper --model FILE --serve` on the target card | `READY <context> stop` at 131072 |
-| text | one chat request through `serve/server.py` | answer arrives, engine log shows read and decode |
-| tools | one tool-call request | the family's call format parses |
-| pictures | a request with an image, when the family has a projector | answer arrives, or the 400 names the reason |
-| KV | default q4_0 | loads and answers; q8_0 and fp16 only when the engine row allows them |
-| other arches | the same prompts on the other three | unchanged output and speed |
-| speed | same-binary A/B on the archived prompt | a number, or PENDING; never a number from another arch |
-| lab | `-SelfTest`, `-FrameTest` | the new row appears, the model scans, the build plan is right |
+| check | how | pass means | OS and tier |
+| --- | --- | --- | --- |
+| clean configure | `cmake -S . -B build-<name> -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=<arch>` | configure and build with no warning from the new unit | PROVEN on the OS and lane you ran; else PENDING |
+| engine tests | `ctest --test-dir build-<name> -C Release` | all pass, including the new `poly_<name>_*` | PROVEN on each OS you ran |
+| load | `hyper --model FILE --serve` on the target card | `READY <context> stop` at 131072 | PROVEN for that OS and lane |
+| text | one chat request through `serve/server.py` | answer arrives, engine log shows read and decode | PROVEN for that OS and lane |
+| tools | one tool-call request | the family's call format parses | PROVEN for that OS and lane |
+| pictures | a request with an image, when the family has a projector | answer arrives, or the 400 names the reason | PROVEN for that OS and lane |
+| KV | default q4_0 | loads and answers; q8_0 and fp16 only when the engine row allows them | PROVEN for that OS and lane |
+| other arches | the same prompts on the other three | unchanged output and speed | PROVEN on each OS you ran |
+| speed | same-binary A/B on the archived prompt | a number, or PENDING; never a number from another arch | PROVEN number, or PENDING |
+| lab | `python -m pytest launcher/newlab -q` | the new row appears, the model scans, the build plan is right | PROVEN on each OS you ran |
+
+macOS is REFUSED on every row: there is no CUDA and no Metal build.
 
 ## 8. What not to do
 

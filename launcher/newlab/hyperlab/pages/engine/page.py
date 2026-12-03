@@ -1661,8 +1661,7 @@ class EnginePage(LabPage):
                 message = _sentence(install.message)
                 self._ui(self._finish_failed, message)
                 return ActionResult(False, message)
-            if not current.bundle:
-                build_config.record_success(lab, self.settings, current)
+            build_config.record_success(lab, self.settings, current)
         except Exception as exc:  # noqa: BLE001 - one sentence, no traceback
             message = _sentence(f"The build could not run: {exc}")
             self._ui(self._finish_failed, message)

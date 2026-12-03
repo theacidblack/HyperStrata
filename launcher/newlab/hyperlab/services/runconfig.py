@@ -304,9 +304,7 @@ def build_run_config(
         cfg["preserve_thinking"] = True
     mmproj = str(row.get("mmproj") or "")
     vision_exe = (
-        Path(str(base.dev_root))
-        / "build"
-        / f"hyper-vision{platform.binary_suffix()}"
+        Path(str(base.dev_root)) / "build" / platform.vision_name()
     )
     # Pictures: one engine when it lists --mmproj (the normal case now), the
     # separate CPU encoder only for an older engine that does not.  Never both.

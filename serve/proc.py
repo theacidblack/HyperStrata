@@ -19,7 +19,7 @@ def popen(what: str, args: list, **kw):
             raise OSError(f"Windows blocked {what} ({args[0]}): Smart App Control, or an application-control policy, does "
                           "not let a program that is not signed run. Turn Smart App Control off (Windows Security > App "
                           "& browser control > Smart App Control settings), or - for the image encoder only - run setup "
-                          "with --vision no (see docs/TROUBLESHOOTING.md)") from e
+                          "with --vision no (see docs/INSTALL.md, If something goes wrong)") from e
         if os.name != "nt" and e.errno == errno.EACCES:
             raise OSError(f"cannot run {what} ({args[0]}): not executable: chmod +x") from e
         if os.name != "nt" and e.errno == errno.ENOEXEC:

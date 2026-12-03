@@ -85,8 +85,7 @@ class SettingsPage(LabPage):
 
     def _default_launcher(self) -> str:
         lab = self.store.paths()
-        name = "newlab.bat" if platform.is_windows() else "newlab.sh"
-        return str(Path(lab.dev_root) / "launcher" / "newlab" / name)
+        return str(platform.launcher_path(lab.dev_root))
 
     def compose(self) -> ComposeResult:
         with Horizontal(classes="page-head"):

@@ -26,6 +26,7 @@ from hyperlab.pages.onboarding import (  # noqa: E402
     seen,
     should_show,
 )
+from hyperlab.pages.onboarding import steps as steps_module  # noqa: E402
 from hyperlab.pages.onboarding.boot import (  # noqa: E402
     AUTO_SECONDS,
     TICK_SECONDS,
@@ -200,6 +201,8 @@ def test_checklist_says_done_names_the_key_and_says_what_to_do_first(
                 str(widget.render()) for widget in app.screen.query(Static)
             )
             assert "Esc closes this screen and nothing is lost" in body
+            assert "each step is saved" not in body
+            assert "checks these three things on every start" in body
             # The first act is one sentence, and the keys line names only the
             # keys this card really acts on.
             assert "Start here: press e to " in body
@@ -304,7 +307,31 @@ def test_all_steps_done_without_a_runnable_model_does_not_say_ready(
     screen = OnboardingScreen(lab=lab, steps=steps)
     text = screen.first_action_text
     assert "no model can run yet" in text
+    assert "press 2 to check the list" in text
+    assert "press s to add a folder" in text
+    assert "see why" not in text
     assert "ready" not in text.lower()
+
+
+def test_python_step_believes_the_interpreter_that_is_running_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A portable install outside the venv path must not report "not done"."""
+    from hyperlab.services import programs
+
+    monkeypatch.setattr(
+        steps_module.platform, "venv_dir", lambda: tmp_path / "missing-venv"
+    )
+
+    class NoPython:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def probe(self, *_args, **_kwargs):
+            return SimpleNamespace(ok=False)
+
+    monkeypatch.setattr(programs, "Programs", NoPython)
+    assert steps_module.python_present(make_lab(tmp_path)) is True
 
 
 # --------------------------------------------------------------------------

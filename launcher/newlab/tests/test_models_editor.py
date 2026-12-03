@@ -18,6 +18,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 from gguf_stub import write_gguf  # noqa: E402
 from hyperlab import catalog  # noqa: E402
+from hyperlab import platform  # noqa: E402
 from hyperlab.app import HyperLab  # noqa: E402
 from hyperlab.pages.models.panels.model_table.panel import ModelTablePanel  # noqa: E402
 from hyperlab.pages.editor.panels.flag_list.panel import FlagListPanel  # noqa: E402
@@ -108,13 +109,18 @@ def test_scan_adds_supported_families_only_and_persists(tmp_path: Path) -> None:
     assert names == [
         "Flint-40B-A2.5B-UD-Q4_K_XL.gguf",
         "Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "Qwen3.6-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
         "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
     ]
     assert result.unreadable == 0
     assert not (tmp_path / "repo-models.json").exists()
     saved = json.loads(lab.runtime_models_file.read_text(encoding="utf-8"))
-    assert len(saved["models"]) == 3
-    qwen = next(row for row in saved["models"] if row["family"] == "qwen36")
+    assert len(saved["models"]) == 4
+    qwen = next(
+        row
+        for row in saved["models"]
+        if row["family"] == "qwen36" and "-of-" not in Path(row["gguf"]).name
+    )
     assert qwen["quant"] == "Q4_K_M" and qwen["nextn"] == 1
     assert qwen["mmproj"].endswith("mmproj-Q8_0.gguf")
     assert models.model_state(qwen).word == "ready"
@@ -961,7 +967,7 @@ def _vision_lab(tmp: Path) -> tuple[catalog.LabPaths, dict]:
     row = models.load_rows(lab).rows[0]
     lab.engine_file.parent.mkdir(parents=True, exist_ok=True)
     lab.engine_file.write_bytes(b"fake engine")
-    vision = lab.dev_root / "build" / "hyper-vision.exe"
+    vision = lab.dev_root / "build" / platform.vision_name()
     vision.parent.mkdir(parents=True, exist_ok=True)
     vision.write_bytes(b"fake vision")
     return lab, row

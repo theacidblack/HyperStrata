@@ -861,3 +861,44 @@ def test_the_log_marker_reads_end_at_the_bottom() -> None:
             assert panel.marker().endswith("% down")
 
     asyncio.run(check())
+
+# --------------------------------------------------------------------------
+# THIS PC: every fact comes from a probe, never a constant
+# --------------------------------------------------------------------------
+def test_the_tools_line_names_each_tool_found_or_missing() -> None:
+    from hyperlab.pages.engine.panels.facts.panel import tools_sentence
+
+    host = plan.Host(
+        os="windows",
+        has_cmake=True,
+        has_ninja=False,
+        has_vcvars=True,
+        toolkits=(plan.Toolkit("13.3", "C:/cuda", "C:/cuda/nvcc.exe"),),
+    )
+    current = plan.plan(plan.BuildRequest(arch="86"), host)
+    text = tools_sentence(host, current)
+    assert "cmake found" in text
+    assert "ninja missing" in text
+    assert "vcvars found" in text
+    assert "nvcc 13.3" in text
+    assert "look ready" not in text
+
+
+def test_the_gpu_note_shows_the_driver_cuda_ceiling() -> None:
+    from hyperlab.pages.engine.panels.facts.panel import hardware_note
+
+    host = plan.Host(gpu_cc="8.6", driver_cuda="13.4")
+    assert hardware_note(host) == "compute 8.6   driver CUDA 13.4"
+    assert hardware_note(plan.Host(gpu_cc="8.6")) == "compute 8.6"
+
+
+def test_a_toolkit_newer_than_the_driver_gets_one_sentence() -> None:
+    host = plan.Host(driver_cuda="12.2", toolkits=(plan.Toolkit("13.3", "C:/cuda", "n"),))
+    current = plan.plan(plan.BuildRequest(arch="86", toolkit="13.3"), host)
+    text = " ".join(current.notes)
+    assert "CUDA 13.3 needs an NVIDIA driver" in text
+    assert "reports 12.2" in text
+    fresh = plan.Host(driver_cuda="13.4", toolkits=(plan.Toolkit("13.3", "C:/cuda", "n"),))
+    assert "needs an NVIDIA driver" not in " ".join(
+        plan.plan(plan.BuildRequest(arch="86", toolkit="13.3"), fresh).notes
+    )

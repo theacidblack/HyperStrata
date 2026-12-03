@@ -24,7 +24,8 @@ from ...rows import LauncherRow
 NO_ROWS = (
     "no launcher yet\n"
     "press n to add a model file as a launcher\n"
-    "or press o to refresh, then R on a row to restore a shipped default"
+    "press o to refresh; ctrl+r restores a shipped default\n"
+    "to add a model folder, press o on Models"
 )
 
 STATE_WIDTH = 9

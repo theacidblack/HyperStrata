@@ -210,6 +210,85 @@ def test_i_and_m_on_the_folder_screen_open_the_add_box(tmp_path: Path) -> None:
     asyncio.run(check())
 
 
+def test_enter_in_browse_mode_chooses_the_highlighted_folder(tmp_path: Path) -> None:
+    """The browse key must be able to keep a folder, not only look at it."""
+    lab = make_lab(tmp_path)
+    root = tmp_path / "root"
+    child = root / "models"
+    write_gguf(child / "Qwen-Q4.gguf", "qwen35moe")
+
+    async def check() -> None:
+        page = SetupPage(lab, id="page-setup", classes="page")
+        async with SetupApp(page).run_test(size=(120, 36)) as pilot:
+            await pilot.pause(0.2)
+            page.start_browse(str(root))
+            await pilot.pause()
+            index = next(
+                index
+                for index, row in enumerate(page.folders_panel.rows)
+                if row.label == "models"
+            )
+            page.folders_panel.cursor = index
+            page.focus()
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            assert str(child) in scan_service.list_folders(lab)
+            assert page.mode == "folders"
+            assert [item.name for item in page.findings] == ["Qwen-Q4.gguf"]
+            assert page.findings[0].ok
+
+    asyncio.run(check())
+
+
+def test_enter_on_the_dotdot_row_walks_up_one_folder(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    root = tmp_path / "root"
+    child = root / "models"
+    child.mkdir(parents=True)
+
+    async def check() -> None:
+        page = SetupPage(lab, id="page-setup", classes="page")
+        async with SetupApp(page).run_test(size=(120, 36)) as pilot:
+            await pilot.pause(0.2)
+            page.start_browse(str(child))
+            await pilot.pause()
+            page.folders_panel.cursor = 0
+            page.focus()
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            assert page.mode == "browse"
+            assert page.browse_path == str(root)
+
+    asyncio.run(check())
+
+
+def test_only_later_gguf_shards_are_skipped_as_partial(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "sharded"
+    write_gguf(folder / "Qwen-00001-of-00002.gguf", "qwen35moe")
+    write_gguf(folder / "Qwen-00002-of-00002.gguf", "qwen35moe")
+
+    page = SetupPage(lab)
+    page.add_folder(str(folder))
+    findings = page.scan_folder(str(folder))
+    by_name = {item.name: item for item in findings}
+    assert by_name["Qwen-00001-of-00002.gguf"].ok
+    assert not by_name["Qwen-00002-of-00002.gguf"].ok
+    assert "partial" in by_name["Qwen-00002-of-00002.gguf"].reason
+
+
+def test_an_iq_quant_is_refused_with_one_sentence(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "models"
+    write_gguf(folder / "Qwen-IQ2_XS.gguf", "qwen35moe", quant=22)
+
+    page = SetupPage(lab)
+    page.add_folder(str(folder))
+    findings = page.scan_folder(str(folder))
+    assert findings and not findings[0].ok
+    assert "no IQ quants" in findings[0].reason
+
+
 # --------------------------------------------------------------------------
 # First run: a saved scan is a launcher that is ready to start
 # --------------------------------------------------------------------------

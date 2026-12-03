@@ -8,6 +8,7 @@ thing, so the tab bar is never blocked.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -61,11 +62,15 @@ def _has_model_file(lab: catalog.LabPaths) -> bool:
 
 def python_present(lab: catalog.LabPaths | None = None) -> bool:
     lab = lab or catalog.paths()
-    venv = Path(lab.lab_home) / "venv"
+    venv = platform.venv_dir()
     if any(
         platform.venv_python(venv, host).is_file()
-        for host in (platform.WINDOWS, platform.LINUX)
+        for host in (platform.WINDOWS, platform.LINUX, platform.MACOS)
     ):
+        return True
+    # The lab is running, so this interpreter is a working Python.  A portable
+    # install outside the venv path must not make the step falsely say no.
+    if sys.executable and Path(sys.executable).is_file():
         return True
     try:
         from ..services import programs

@@ -124,7 +124,10 @@ PROGRAM_SPECS: tuple[ProgramSpec, ...] = (
         "hyper_vision",
         "Picture encoder",
         "file",
-        relatives=("build/hyper-vision.exe", "build/hyper-vision"),
+        relatives=(
+            f"build/{platform.vision_name(platform.WINDOWS)}",
+            f"build/{platform.vision_name(platform.LINUX)}",
+        ),
         hint="build the pictures target on the Engine page",
     ),
     ProgramSpec(
@@ -295,7 +298,7 @@ class Programs:
     def _find_python(self) -> str:
         if self._python_name and self._exists(self._python_name):
             return self._python_name
-        venv = Path(self.lab.lab_home) / "venv"
+        venv = platform.venv_dir()
         names = (
             venv / "Scripts" / "python.exe",
             venv / "bin" / "python",

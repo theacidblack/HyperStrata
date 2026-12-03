@@ -174,30 +174,33 @@ One row per file. Temperature 0, the standard read in [BENCH.md](BENCH.md), `--k
 
 | architecture | cards | status | measured here |
 | --- | --- | --- | --- |
-| sm_60 | P100 | EXPERIMENTAL: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `60` | no |
-| sm_61 | GTX 10 | EXPERIMENTAL: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `61` | no |
-| sm_70 | V100 | EXPERIMENTAL: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `70` | no |
-| sm_75 | GTX 16, RTX 20, T4 | SUPPORTED-BY-CONFIG; the normal floor | no |
-| sm_80 | A100, A30 | SUPPORTED-BY-CONFIG | no |
+| sm_60 | P100 | PENDING: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `60` | no |
+| sm_61 | GTX 10 | PENDING: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `61` | no |
+| sm_70 | V100 | PENDING: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `70` | no |
+| sm_75 | GTX 16, RTX 20, T4 | PENDING; the normal floor | no |
+| sm_80 | A100, A30 | PENDING | no |
 | sm_86 | RTX 30, A10, A40 | PROVEN | yes, this PC |
-| sm_89 | RTX 40, L4, L40 | SUPPORTED-BY-CONFIG | no |
-| sm_90 | H100, H200, H800 | SUPPORTED-BY-CONFIG | no |
-| sm_100 | B100, B200, GB200 | SUPPORTED-BY-CONFIG; CUDA 13 | no |
-| sm_103 | B300, GB300 | SUPPORTED-BY-CONFIG; CUDA 13 | no |
-| sm_120 | RTX 50, RTX PRO Blackwell | SUPPORTED-BY-CONFIG; the build default | no |
-| sm_121 | GB10 (DGX Spark) | SUPPORTED-BY-CONFIG; aarch64, built on the device | no |
+| sm_89 | RTX 40, L4, L40 | PENDING | no |
+| sm_90 | H100, H200, H800 | PENDING | no |
+| sm_100 | B100, B200, GB200 | PENDING; CUDA 13 | no |
+| sm_103 | B300, GB300 | PENDING; CUDA 13 | no |
+| sm_120 | RTX 50, RTX PRO Blackwell | PENDING; the build default | no |
+| sm_121 | GB10 (DGX Spark) | REFUSED: aarch64 needs NEON CPU kernels; none exist | no |
 
-Three words carry the status. PROVEN means a build and a run exist here: sm_86 only.
-SUPPORTED-BY-CONFIG means the build gate, the toolkit support and a real code path exist, but no
-run was made here. EXPERIMENTAL means the lane builds only with the opt-in flag: 60, 61 and 70.
-The lab does not offer the two aarch64 Jetson modules, Xavier (`72`) and Thor (`110`): they need a
-build on the device, that build has never been made, and a card that reports one is refused.
+The status uses the words from the target matrix. PROVEN means a build and a run exist on that
+exact target: sm_86 only. COMPILE-VERIFIED means the build and link work there, with no run: Linux
+x64 sm_86, sm_90, sm_100 and sm_120 at CUDA 13.0. PENDING means not measured. REFUSED means the
+tree does not offer it: sm_121 and macOS. The lab does not offer the two aarch64 Jetson modules,
+Xavier (`72`) and Thor (`110`): they have no lane row, this tree has no NEON CPU kernels, and a
+card that reports one is refused.
 A value below 75 makes the lab add `-DSTRATA_EXPERIMENTAL_SM60=ON` by itself; a value below 60 is always
-refused. A compile-only build is recorded for 60, 61 and 70 on CUDA 12.4, and for 75, 80, 90, 100,
-103 and 121 on CUDA 13.3.
+refused. A compile-only build exists for Linux x64 86, 90, 100 and 120 at CUDA 13.0. No other lane
+has a recorded build.
 
 A build with no architecture value targets sm_120 only. A user on a 20, 30 or 40 series card must
-name the card's value, or the engine stops at start with "this engine has no code for <GPU>".
+name the card's value, or the engine stops at start with `this engine was built for sm_120; the
+card is sm_XX, which this build has no code for`, or with `sm_XX is not a lane this engine builds
+for`.
 
 CPU floor: AVX2, FMA and F16C. AVX-512 and AVX-VNNI are used when present.
 
@@ -208,4 +211,4 @@ CPU floor: AVX2, FMA and F16C. AVX-512 and AVX-VNNI are used when present.
 - Q5 and Q6 files run, but no speed is recorded.
 - Flint has no picture file and is text only: no projector exists for its architecture.
 - Every card except sm_86 is unmeasured here.
-- The engine is CUDA only. Linux builds, but this project measured Windows.
+- The engine is CUDA only. Windows x64 and Linux x64 are both measured on lane 86.

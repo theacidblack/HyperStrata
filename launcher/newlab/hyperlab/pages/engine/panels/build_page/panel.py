@@ -34,13 +34,13 @@ LANE_ROWS = (
     ("Blackwell B100 / B200", "100-real", "CUDA 13 only", False),
     ("Blackwell B300 / GB300", "103-real", "CUDA 13 only", False),
     ("Blackwell RTX 50", "120-real", "CUDA 13.0+", False),
-    ("GB10 / DGX Spark", "121-real", "CUDA 13, aarch64, build on the device", False),
+    ("GB10 / DGX Spark", "121-real", "aarch64: refused, no NEON kernels", False),
 )
 
 ISA_ROWS = (
     ("This CPU", "auto", "native on this CPU", True),
     ("AVX-512", "avx512", "x86-64-v4: F/CD/BW/DQ/VL, 2017+", False),
-    ("AVX2", "avx2", "x86-64-v3 minus BMI1, 2013+", False),
+    ("AVX2", "avx2", "x86-64-v3: AVX2, FMA, F16C, BMI2, 2013+", False),
     ("AVX", "avx", "SSE4.2 + AVX, no FMA, 2011", False),
     ("SSE4.2", "none", "SSE4.2, 2008+", False),
 )

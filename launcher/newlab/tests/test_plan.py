@@ -1,4 +1,4 @@
-﻿"""Table-driven tests for the build-plan port.
+"""Table-driven tests for the build-plan port.
 
 No hardware and no subprocess: every test builds a fake Host.  The expected
 lane/toolkit matrix, floor rules and Configure argv are the legacy lab's rules
@@ -296,7 +296,12 @@ def test_configure_ninja_linux_86() -> None:
     assert not result.needs_vcvars
     assert result.build_dir == "build-hyper-ninja-13.3"
     assert result.exe_path == str(Path("build-hyper-ninja-13.3", "hyper"))
-    assert result.notes == [f"the CUDA compiler is {TK133.nvcc}."]
+    assert result.notes == [
+        "CUDA 13.3 needs an NVIDIA driver that reports CUDA 13.3 or newer; "
+        "this driver reports 13.0, so the built engine may refuse to start "
+        "until the driver is updated.",
+        f"the CUDA compiler is {TK133.nvcc}.",
+    ]
     assert result.blockers == []
 
 
@@ -454,6 +459,19 @@ def test_bundle_builds_one_binary_per_family() -> None:
     assert any("-DCMAKE_CUDA_ARCHITECTURES=60" in part.command for part in result.bundle)
 
 
+def test_a_bundle_keeps_every_family_blocker() -> None:
+    """A CUDA 12-only PC cannot build the 13 half; the bundle must say so."""
+    tk124 = toolkit("12.4", (60, 61, 70, 75, 80, 86, 89, 90))
+    result = plan.plan(
+        plan.BuildRequest(arch="60;120", bundle=True), host(toolkits=(tk124,))
+    )
+    text = " ".join(result.blockers)
+    assert result.blockers, "the second family was dropped"
+    assert "cuda13:" in text
+    assert "120" in text
+    assert len(result.bundle) == 2
+
+
 def test_a_blackwell_lane_alone_uses_cuda_13() -> None:
     result = plan.plan(plan.BuildRequest(arch="120"), host(toolkits=(TK133,)))
     assert not result.blockers, result.blockers
@@ -468,3 +486,71 @@ def test_a_cuda_12_lane_on_a_cuda_13_toolkit_names_both_sides() -> None:
     assert "Found CUDA 13.3" in text
     assert "newer" not in text
     assert "tick a lane" not in text
+
+
+# --------------------------------------------------------------------------
+# Host detection: the driver's CUDA version
+# --------------------------------------------------------------------------
+def test_the_driver_cuda_version_is_read_from_the_new_header(monkeypatch) -> None:
+    # Driver 610 and later print "CUDA UMD Version:"; 617.42 is the owner rig.
+    header = (
+        "| NVIDIA-SMI 617.42        KMD Version: 617.42    "
+        "CUDA UMD Version: 13.4     |"
+    )
+    monkeypatch.setattr(plan, "_run", lambda argv, timeout=5.0: header)
+    assert plan._detect_driver_cuda() == "13.4"
+
+
+def test_the_driver_cuda_version_is_read_from_the_old_header(monkeypatch) -> None:
+    header = "| NVIDIA-SMI 535.104.05   Driver Version: 535.104.05   CUDA Version: 12.2 |"
+    monkeypatch.setattr(plan, "_run", lambda argv, timeout=5.0: header)
+    assert plan._detect_driver_cuda() == "12.2"
+
+
+def test_a_driver_with_no_cuda_line_reports_nothing(monkeypatch) -> None:
+    monkeypatch.setattr(plan, "_run", lambda argv, timeout=5.0: "no driver here")
+    assert plan._detect_driver_cuda() == ""
+
+
+# --------------------------------------------------------------------------
+# macOS: the lab runs, the engine build is refused
+# --------------------------------------------------------------------------
+def test_a_mac_host_is_a_mac_not_a_linux_pc() -> None:
+    mac = plan.Host(os="macos", arch="arm64", toolkits=(TK133,))
+    assert plan._host_os(mac) == "macos"
+    assert plan._host_os(plan.Host(os="darwin")) == "macos"
+
+
+def test_a_mac_plan_is_refused_with_one_sentence() -> None:
+    mac = plan.Host(os="macos", arch="x86_64", toolkits=(TK133,))
+    result = plan.plan(plan.BuildRequest(arch="86"), mac)
+    assert result.blockers
+    assert result.blockers[0] == (
+        "this PC builds no engine: the engine needs CUDA, and there is no Metal build"
+    )
+
+
+def test_the_mac_target_selector_offers_no_cross_build() -> None:
+    from hyperlab.services import build_config
+
+    mac = plan.Host(os="macos", arch="arm64")
+    choices = build_config.target_choices(build_config.BuildSettings(), mac)
+    assert [row[1] for row in choices] == ["auto"]
+    assert choices[0][0] == "auto (macos)"
+
+
+def test_a_toolkit_off_the_default_root_is_found_through_path(
+    monkeypatch, tmp_path: Path
+) -> None:
+    root = tmp_path / "cuda-13.1"
+    (root / "bin").mkdir(parents=True)
+    nvcc = root / "bin" / ("nvcc.exe" if plan._detect_os() == "windows" else "nvcc")
+    nvcc.write_bytes(b"")
+    monkeypatch.setattr(plan.shutil, "which", lambda name: str(nvcc))
+    monkeypatch.setattr(
+        plan, "_run", lambda argv, timeout=5.0: "compute_86\ncompute_89\n"
+    )
+    monkeypatch.delenv("CUDA_PATH", raising=False)
+    found = plan._detect_toolkits(plan._detect_os())
+    paths = {toolkit.path for toolkit in found}
+    assert str(root) in paths, paths

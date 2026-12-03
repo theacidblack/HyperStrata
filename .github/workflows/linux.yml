@@ -55,3 +55,55 @@ jobs:
 
       - name: hyper --version
         run: ./build-hyper/hyper --version
+
+      # A CPU floor is a compile-time choice: ggml is pinned to AVX2 instead of this runner's
+      # instruction set.  Configure only: it proves the flag and the floor header, not a run.
+      - name: configure an AVX2 CPU floor
+        run: >
+          cmake -S . -B build-floor
+          -DCMAKE_BUILD_TYPE=Release
+          -DSTRATA_ENABLE_CUDA=ON
+          -DCMAKE_CUDA_ARCHITECTURES=86
+          -DSTRATA_ISA_FLOOR=avx2
+
+  build-cuda12:
+    name: configure + build hyper (ubuntu 22.04, CUDA 12.4)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      # CUDA 12.4 is the toolkit that still compiles Pascal and Volta.  The 12.4 repository
+      # lists jammy, so this job uses 22.04; the 24.04 job above covers CUDA 13.
+      - name: CUDA 12.4 toolkit from the NVIDIA apt repo
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-toolkit-12-4 ninja-build
+          echo "/usr/local/cuda-12.4/bin" >> "$GITHUB_PATH"
+
+      - name: tools
+        run: |
+          nvcc --version
+          cmake --version
+          ninja --version
+
+      # Pascal (61), Turing (75), Ampere (86) and Ada (89) in one image.  Ninja with an explicit
+      # compiler, the same recipe the lab uses for a lane below 7.5.
+      - name: configure
+        run: >
+          cmake -S . -B build-hyper-12
+          -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DSTRATA_ENABLE_CUDA=ON
+          -DSTRATA_EXPERIMENTAL_SM60=ON
+          -DGGML_NATIVE=ON
+          -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.4/bin/nvcc
+          -DCMAKE_CUDA_ARCHITECTURES="61;75;86;89"
+
+      - name: build hyper
+        run: cmake --build build-hyper-12 --target hyper --parallel "$(nproc)"
+
+      - name: hyper --version
+        run: ./build-hyper-12/hyper --version

@@ -259,6 +259,8 @@ def _host_os(host: Host, override: str | None = None) -> str:
     value = _text(override or host.os).lower()
     if value in ("win", "windows", "nt"):
         return "windows"
+    if value in ("mac", "macos", "darwin", "osx"):
+        return "macos"
     if value:
         return "linux"
     return host_platform.host_os()
@@ -356,10 +358,7 @@ def _run(argv: Sequence[str], timeout: float = 5.0) -> str:
 
 
 def _detect_os() -> str:
-    try:
-        return "windows" if host_platform.is_windows() else "linux"
-    except Exception:  # noqa: BLE001
-        return host_platform.host_os()
+    return host_platform.host_os()
 
 
 def _detect_arch() -> str:
@@ -496,8 +495,10 @@ def _detect_gpu() -> tuple[str, str]:
 
 
 def _detect_driver_cuda() -> str:
+    # Driver 610 and later print "CUDA UMD Version:"; older drivers print
+    # "CUDA Version:".  Both name the newest CUDA the installed driver can run.
     text = _run(["nvidia-smi"])
-    match = re.search(r"CUDA Version:\s*([0-9]+\.[0-9]+)", text)
+    match = re.search(r"CUDA (?:UMD )?Version:\s*([0-9]+\.[0-9]+)", text)
     if match:
         return match.group(1)
     return ""
@@ -525,6 +526,13 @@ def _detect_toolkits(os_name: str) -> tuple[Toolkit, ...]:
     cuda_path = os.environ.get("CUDA_PATH", "").strip()
     if cuda_path:
         roots.append(cuda_path)
+    # A toolkit installed off the default root still puts nvcc on PATH.
+    found = shutil.which("nvcc")
+    if found:
+        try:
+            roots.append(str(Path(found).resolve().parents[1]))
+        except (OSError, IndexError):
+            pass
 
     seen: set[str] = set()
     toolkits: list[Toolkit] = []
@@ -1139,6 +1147,25 @@ def _build_command(
     return command
 
 
+def _driver_note(pick: Toolkit | None, host: Host) -> str:
+    """One sentence when the toolkit is newer than the installed driver.
+
+    A binary built with CUDA 13.3 needs a driver that reports 13.3 or newer.
+    The build may still succeed; the run would not start.
+    """
+    if pick is None:
+        return ""
+    want = _version(pick.version)
+    have = _version(_text(host.driver_cuda))
+    if want is None or have is None or want <= have:
+        return ""
+    return (
+        f"CUDA {pick.version} needs an NVIDIA driver that reports CUDA "
+        f"{pick.version} or newer; this driver reports {host.driver_cuda}, so "
+        f"the built engine may refuse to start until the driver is updated."
+    )
+
+
 def _bundle_plan(
     request: BuildRequest, host: Host, notes: list[str]
 ) -> Plan:
@@ -1160,6 +1187,14 @@ def _bundle_plan(
         )
         parts.append(sub)
     first = parts[0]
+    # A bundle runs one plan per CUDA family.  A blocker in either family must
+    # stop the whole bundle: dropping part 2's sentence would offer a build that
+    # cannot produce its second binary.
+    bundle_blockers: list[str] = []
+    for part in parts:
+        family = part.build_dir.rsplit("-", 1)[-1]
+        for blocker in part.blockers:
+            bundle_blockers.append(f"{family}: {blocker}")
     root = _text(request.root).strip() or "."
     dist = str(Path(root) / "build" / "dist")
     os_name = _host_os(host)
@@ -1181,7 +1216,7 @@ def _bundle_plan(
     return Plan(
         command=first.command,
         build=first.build,
-        blockers=list(first.blockers),
+        blockers=bundle_blockers,
         notes=bundle_notes,
         build_dir=first.build_dir,
         exe_path=first.exe_path,
@@ -1204,13 +1239,16 @@ def plan(request: BuildRequest, host: Host) -> Plan:
     notes: list[str] = []
     blockers: list[str] = []
     target_want = _text(request.target, "auto").strip().lower()
-    if target_want not in ("auto", "windows", "linux"):
+    if target_want not in ("auto", "windows", "linux", "macos"):
         target_want = "auto"
     if target_want == "auto":
         os_name = _host_os(host, request.os)
     else:
         os_name = target_want
     windows = _is_windows(os_name)
+
+    if os_name == "macos":
+        blockers.append(host_platform.engine_build(host_platform.MACOS)[1])
 
     if not host.has_cmake:
         blockers.append(
@@ -1347,6 +1385,9 @@ def plan(request: BuildRequest, host: Host) -> Plan:
 
     pick_text = pick.version if pick is not None else ""
     notes.extend(_engine_toolkit_notes(bases))
+    driver_note = _driver_note(pick, host)
+    if driver_note:
+        notes.append(driver_note)
     if pick is not None:
         base_min = min(bases) if bases else None
         if needs_sm60 and base_min is not None:

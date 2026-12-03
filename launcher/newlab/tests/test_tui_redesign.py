@@ -78,7 +78,7 @@ def test_a_section_header_is_followed_by_its_first_row(tmp_path: Path) -> None:
         app = HyperLab(lab_paths=make_paths(tmp_path), splash=False, onboarding=False)
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause(0.2)
-            row = app.query_one("#row-fact-gpu", KvRow)
+            row = app.query_one("#row-fact-profile", KvRow)
             head = row.parent.query_one(".section-head")
             assert head.region.y + 1 == row.region.y, (head.region, row.region)
             stop_timers(app)

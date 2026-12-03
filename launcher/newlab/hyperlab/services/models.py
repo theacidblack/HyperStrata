@@ -30,7 +30,7 @@ CONTEXT_PRESETS: tuple[tuple[int, str], ...] = (
     (262144, "256K"),
 )
 CONTEXT_VALUES: tuple[int, ...] = tuple(value for value, _label in CONTEXT_PRESETS)
-GGUF_SKIP_RE = re.compile(r"(?i)(^mmproj|mmproj-|dspark|-0000[0-9]-of-|\.part$)")
+GGUF_SKIP_RE = re.compile(r"(?i)(^mmproj|mmproj-|dspark|-(?!00001)\d{5}-of-|\.part$)")
 
 # --------------------------------------------------------------------------
 # Family table.  One row per family; this is the only registry here.
@@ -153,7 +153,7 @@ _SCAN_ARCHS = {arch for family in FAMILIES for arch in family.scan_archs}
 _REFUSED = {arch: why for family in FAMILIES for arch, why in family.refused.items()}
 
 _SKIP_NAME_RE = re.compile(
-    r"(?i)(^mmproj|mmproj-|dspark|-0000[0-9]-of-|\.part$)"
+    r"(?i)(^mmproj|mmproj-|dspark|-(?!00001)\d{5}-of-|\.part$)"
 )
 _DRAFT_MARK_RE = re.compile(r"(?i)(^|[^a-z])(mtp|draft|dspark|dflash)([^a-z]|$)")
 _DRAFT_TOKEN_SKIP = re.compile(r"^(gguf|mtp|ud|q[0-9]|of|draft|dflash|dspark)$")
@@ -189,6 +189,10 @@ def serve_problem(header: GgufHeader, family: Family | None) -> str:
     """
     if family is None:
         return ""
+    if (header.quant_name or "").upper().startswith("IQ"):
+        return (
+            "this stack ships no IQ quants; add a Q4, Q5, Q6 or Q8 file"
+        )
     if header.vocab <= 0:
         return (
             "the file carries no tokenizer vocabulary, so the lab cannot build "
@@ -1258,7 +1262,7 @@ def validate_row(row: dict[str, Any]) -> list[str]:
             continue
         if number < 0 or (key == "top_p" and number > 1) or (key == "min_p" and number > 1):
             errors.append(f"{label} is out of range")
-    family = family_of_row(row)
+    family = family_of_row(row) or family_for_arch(header.arch)
     if family is None:
         errors.append("family is not set")
     else:

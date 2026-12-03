@@ -38,6 +38,7 @@ import time
 from pathlib import Path
 
 from serve.winjob import child_keys
+from serve.config import library_path_var
 
 # Qwen-Image-2.1-Turbo's own schedule (model_index.json "sample_sigmas") plus the terminal 0, as Unsloth's card passes
 # it to sd-cli; it is an 8-step schedule, so another step count leaves the schedule to sd.cpp
@@ -136,7 +137,7 @@ def image_env(cfg: dict, base: dict | None = None) -> dict:
     env = dict(os.environ if base is None else base)
     dirs = [str(d) for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
-        var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+        var = library_path_var()
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
     gpu = cfg.get("gpu")
     if gpu is not None:

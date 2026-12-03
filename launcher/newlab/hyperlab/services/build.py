@@ -528,6 +528,7 @@ def _vision_stage(
     runner,
     env: Mapping[str, str],
     on_line: LineCallback,
+    host: plan.Host | None = None,
 ) -> bool:
     """Build the picture encoder and install it beside the engine.
 
@@ -592,26 +593,32 @@ def _vision_stage(
         )
         return False
     built = None
-    for candidate in (
-        folder / "bin" / "Release" / "strata-vision.exe",
-        folder / "Release" / "strata-vision.exe",
-        folder / "bin" / "strata-vision.exe",
-        folder / "strata-vision.exe",
-    ):
-        if candidate.is_file():
-            built = candidate
+    suffix = platform.binary_suffix(plan._host_os(host) if host is not None else None)
+    for name in ("strata-vision.exe", "strata-vision"):
+        if name.endswith(".exe") and suffix != ".exe":
+            continue
+        if not name.endswith(".exe") and suffix == ".exe":
+            continue
+        for folder_part in (("bin", "Release"), ("Release",), ("bin",), ()):
+            candidate = folder.joinpath(*folder_part, name)
+            if candidate.is_file():
+                built = candidate
+                break
+        if built is not None:
             break
     if built is None:
-        on_line("[ERROR] pictures: the build wrote no strata-vision.exe.")
+        on_line(f"[ERROR] pictures: the build wrote no strata-vision{suffix}.")
         return False
-    target = Path(str(lab.engine_file)).parent / "hyper-vision.exe"
+    target = Path(str(lab.engine_file)).parent / platform.vision_name(
+        plan._host_os(host) if host is not None else None
+    )
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.is_file():
             stamp = time.strftime("%Y%m%d-%H%M%S")
-            target.with_name(f"hyper-vision-{stamp}.exe").write_bytes(
-                target.read_bytes()
-            )
+            target.with_name(
+                f"{target.stem}-{stamp}{target.suffix}"
+            ).write_bytes(target.read_bytes())
         shutil.copy2(built, target)
     except OSError as exc:
         on_line(f"[ERROR] pictures: could not install {target}: {exc}")
@@ -768,7 +775,7 @@ def _run_build(
     warning = ""
     os_name = plan._host_os(host)
     if settings.vision == "1" and os_name == "windows":
-        if not _vision_stage(current, settings, lab, runner, env_result.env, log):
+        if not _vision_stage(current, settings, lab, runner, env_result.env, log, host):
             # Vision is part of the engine build (owner order): no pictures,
             # no install.
             log("[ERROR] the picture encoder did not build; nothing was installed.")

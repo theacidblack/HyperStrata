@@ -12,6 +12,7 @@ if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
 from hyperlab import catalog  # noqa: E402
+from hyperlab import platform  # noqa: E402
 from hyperlab.pages.settings.install import EngineUpdater  # noqa: E402
 from hyperlab.pages.settings.store import SettingsStore  # noqa: E402
 
@@ -133,7 +134,7 @@ def test_update_refuses_a_zip_and_an_unknown_file(tmp_path: Path) -> None:
     refused = updater.update(pack)
     assert refused.ok is False
     assert "a .zip is not an engine" in refused.message
-    assert "unpack it and pick the hyper.exe inside" in refused.message
+    assert f"unpack it and pick the {platform.engine_name()} inside" in refused.message
     assert lab.engine_file.read_bytes() == b"old-engine"
 
     notes = tmp_path / "notes.txt"

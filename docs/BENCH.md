@@ -134,8 +134,8 @@ other unless the prompt and the config match.
 
 ## Recording a run
 
-1. Turn run logs on first: Settings, `L`. Off is the default, and a run with it off leaves no
-   file to read.
+1. Check that run logs are on (they are on by default): Settings, `Space` toggles them. A run with
+   them off leaves no file to read.
 2. Start the model from the lab.
 3. Copy the engine line from the Server page.
 4. Add one row to "Recorded runs" with the date and the tree.

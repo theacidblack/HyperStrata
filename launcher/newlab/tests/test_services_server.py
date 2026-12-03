@@ -317,6 +317,7 @@ def test_a_started_model_gets_its_launcher_arguments_and_no_unlisted_image_flag(
             "--temperature": "0.6",
         },
     }
+    (tmp_path / "mmproj.gguf").write_bytes(b"projector")
     svc, _events, calls = service(
         tmp_path, lambda url, timeout: (200, '{"loaded": true}')
     )
@@ -437,6 +438,53 @@ def test_a_failed_run_can_be_cleared_without_a_start(tmp_path: Path) -> None:
     assert snap.state == "stopped"
     assert snap.detail == "no server is running"
     assert svc.status_word() == "STOPPED"
+
+
+def test_models_reads_the_catalog_not_shipped_seeds(tmp_path: Path) -> None:
+    """The Launchers list is the Models list: seeds with no file never show."""
+    svc, _events, _calls = service(tmp_path, lambda url, timeout: (200, "{}"))
+    seeds = [
+        {
+            "id": f"seed-{index}",
+            "name": f"Shipped {index}",
+            "title": f"Shipped {index}",
+            "gguf": "",
+        }
+        for index in range(3)
+    ]
+    svc.lab.models_file.write_text(json.dumps({"models": seeds}), encoding="utf-8")
+    svc.lab.runtime_models_file.write_text(
+        json.dumps({"models": seeds}), encoding="utf-8"
+    )
+    assert svc.models() == []
+
+
+def test_start_refuses_the_first_validate_row_error_before_a_process(
+    tmp_path: Path,
+) -> None:
+    """A context the editor refuses must not reach a process."""
+    svc, _events, calls = service(tmp_path, lambda url, timeout: (200, "{}"))
+    row = {
+        "id": "qwen-test",
+        "name": "Qwen test",
+        "title": "Qwen test",
+        "family": "qwen36",
+        "arch": "qwen35moe",
+        "gguf": str(tmp_path / "model.gguf"),
+        "port": 8099,
+        "ctx": "4096",
+        "kv": "q4_0",
+        "threads": "6",
+        "batch": "1024",
+        "draft": False,
+    }
+    svc.lab.runtime_models_file.write_text(
+        json.dumps({"models": [row]}), encoding="utf-8"
+    )
+    started = svc.start()
+    assert started.ok is False
+    assert "context is outside 131072..262144" in started.message
+    assert calls == []
 
 
 def test_the_port_holder_carries_the_command_so_an_own_server_is_known(

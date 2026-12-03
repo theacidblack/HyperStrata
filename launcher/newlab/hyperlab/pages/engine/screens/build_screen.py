@@ -421,8 +421,7 @@ class BuildScreen(Screen[None]):
                 self._ui(self.page.note_build_failed, message)
                 return
             self._ui(self.progress.finish, True)
-            if not current.bundle:
-                build_config.record_success(lab, settings, current)
+            build_config.record_success(lab, settings, current)
             if outcome.installed:
                 self._note(
                     f"Build finished: {build.plan_sentence(current, settings)}; "

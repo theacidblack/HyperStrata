@@ -89,3 +89,89 @@ def test_process_and_opener_rules_live_in_the_seam_only() -> None:
                 if any(token in line for token in _SEAM_ONLY):
                     found.append(f"{relative}:{number}: {line.strip()}")
     assert not found, "process or opener rule outside platform.py:\n" + "\n".join(found)
+
+
+# --------------------------------------------------------------------------
+# Host vocabulary: a Mac is a Mac, never a Linux PC
+# --------------------------------------------------------------------------
+def test_the_host_word_is_three_valued() -> None:
+    assert platform.host_kind(platform.WINDOWS) == "windows"
+    assert platform.host_kind(platform.LINUX) == "linux"
+    assert platform.host_kind(platform.MACOS) == "macos"
+    assert platform.host_kind("darwin") == "macos"
+    assert platform.host_kind("nt") == "windows"
+    assert platform.is_macos(platform.MACOS) is True
+    assert platform.is_macos(platform.LINUX) is False
+
+
+def test_a_mac_cannot_build_the_engine() -> None:
+    ok, sentence = platform.engine_build(platform.MACOS)
+    assert ok is False
+    assert sentence == (
+        "this PC builds no engine: the engine needs CUDA, and there is no Metal build"
+    )
+    assert platform.engine_buildable(platform.MACOS) is False
+    for host in (platform.WINDOWS, platform.LINUX):
+        assert platform.engine_build(host) == (True, "")
+
+
+def test_the_lab_entry_name_follows_the_host() -> None:
+    assert platform.launcher_name(platform.WINDOWS) == "newlab.bat"
+    assert platform.launcher_name(platform.LINUX) == "newlab.sh"
+    assert platform.launcher_name(platform.MACOS) == "newlab.command"
+    assert platform.launcher_path("dev", platform.LINUX) == Path(
+        "dev", "launcher", "newlab.sh"
+    )
+
+
+def test_the_settings_launcher_path_exists_on_this_tree() -> None:
+    """The old page built dev/launcher/newlab/newlab.bat, a file that is not there."""
+    dev_root = NEWLAB_DIR.parents[1]
+    target = platform.launcher_path(dev_root, platform.host_os())
+    assert target.is_file(), target
+    assert target.parent.name == "launcher"
+
+
+def test_the_venv_folder_is_the_one_the_entry_script_creates() -> None:
+    windows = platform.venv_dir(
+        platform.WINDOWS, {"LOCALAPPDATA": r"C:\Users\me\AppData\Local"}
+    )
+    assert windows == Path(r"C:\Users\me\AppData\Local") / "HyperStrata" / "venv"
+    linux = platform.venv_dir(platform.LINUX, {"XDG_DATA_HOME": "/data"})
+    assert linux == Path("/data/hyperstrata/venv")
+    macos = platform.venv_dir(platform.MACOS, {"HOME": "/Users/me"})
+    assert macos == Path("/Users/me") / ".local" / "share" / "hyperstrata" / "venv"
+
+    launcher = NEWLAB_DIR.parents[1] / "launcher"
+    bat = (launcher / "newlab.bat").read_text(encoding="utf-8")
+    sh = (launcher / "newlab.sh").read_text(encoding="utf-8")
+    assert r"%LOCALAPPDATA%\HyperStrata\venv" in bat
+    assert "${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv" in sh
+
+
+def test_the_shim_folder_honours_xdg_bin_home() -> None:
+    assert platform.user_bin_dir(
+        platform.LINUX, {"XDG_BIN_HOME": "/opt/bin"}
+    ) == Path("/opt/bin")
+    assert platform.user_bin_dir(
+        platform.WINDOWS, {"LOCALAPPDATA": r"C:\Local"}
+    ) == Path(r"C:\Local") / "HyperStrata" / "bin"
+
+
+def test_cmake_refuses_macos_before_it_enables_cuda() -> None:
+    """A Mac must get one sentence, not a raw CUDA toolkit error."""
+    source = (NEWLAB_DIR.parents[1] / "CMakeLists.txt").read_text(encoding="utf-8")
+    guard = source.index("macOS builds no engine")
+    cuda = source.index("enable_language(CUDA)", guard)
+    assert guard < cuda
+
+
+def test_ci_compiles_both_cuda_families_and_a_cpu_floor() -> None:
+    """The CUDA 12 branch and the AVX2 floor are exercised somewhere."""
+    workflow = (
+        NEWLAB_DIR.parents[1] / ".github" / "workflows" / "linux.yml"
+    ).read_text(encoding="utf-8")
+    assert "cuda-toolkit-12-4" in workflow
+    assert 'CMAKE_CUDA_ARCHITECTURES="61;75;86;89"' in workflow
+    assert "STRATA_EXPERIMENTAL_SM60=ON" in workflow
+    assert "STRATA_ISA_FLOOR=avx2" in workflow

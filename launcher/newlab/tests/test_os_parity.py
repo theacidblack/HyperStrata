@@ -392,7 +392,7 @@ def test_the_venv_path_rule_is_not_copied_outside_the_seam(tmp_path: Path) -> No
     assert "bin/python" not in source
     lab = make_lab(tmp_path)
     paths = venv_task.venv_paths(lab, windows=False)
-    assert paths.python == platform.venv_python(lab.lab_home / "venv", platform.LINUX)
+    assert paths.python == platform.venv_python(platform.venv_dir(platform.LINUX), platform.LINUX)
 
 
 # --------------------------------------------------------------------------

@@ -72,6 +72,11 @@ int main() {
         check(run(rows, pos, 3, 1, 8, -1, false) != nullptr, "a negative hand-off base");
         check(run(rows, pos, 3, 1, 8, 0, false) == nullptr, "three rows of one slot are a group");
     }
+    // keep_step() gathers up to two rows a sequence: its token and the guess it kept.  The scratch is sized for
+    // that, not one a sequence (a one-row scratch is overrun as soon as every slot keeps its guess).
+    check(strata::core::step_rows_capacity(0) == 0, "no sequences need no rows");
+    check(strata::core::step_rows_capacity(1) == 2, "one sequence can keep two rows");
+    check(strata::core::step_rows_capacity(9) == 18, "a full batch of eight slots plus sequence 0 keeps 18 rows");
     if (failures != 0) return EXIT_FAILURE;
     std::printf("batch_rows_test: ok\n");
     return EXIT_SUCCESS;

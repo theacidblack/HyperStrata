@@ -10,6 +10,10 @@
 
 namespace strata::core {
 
+/// The rows keep_step() gathers for a batch of `sequences`: one row a sequence, two when its guess was kept too.
+/// draft_many() needs one a sequence, so the scratch is sized for this larger count and both entry points share it.
+inline size_t step_rows_capacity(int sequences) { return sequences < 1 ? 0 : 2 * (size_t) sequences; }
+
 /// nullptr when the layout is valid, else why not.  `rows[t]` is row t's slot, `pos[t]` its position.  `n_slots`: the
 /// slots the verifier holds; `max_t`: its window capacity; `via_handoff`: the stage hands its rows on or takes them from
 /// another stage (a layer split), so [hbase, hbase + S) must fit the `handoff_rows` rows of the hand-off buffers.

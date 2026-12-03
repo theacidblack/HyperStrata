@@ -40,6 +40,13 @@ int main() {
     check(list_unusable(all_banned, 2), "an all -inf list is unusable");
     check(list_unusable(normal, 0) && list_unusable(nullptr, 3), "an empty list is unusable");
 
+    // A very small temperature can turn a finite logit into +inf after the list was checked.  The scaled list is
+    // the one the normaliser sees, and it must be refused too (main.cpp checks it a second time after scaling).
+    volatile float tiny = 1e-8f;   // volatile: not folded into a build-time divide
+    float scaled_overflow[] = {1e38f / tiny, 0.0f};
+    check(std::isinf(scaled_overflow[0]) && list_unusable(scaled_overflow, 2),
+          "a finite logit that overflows the temperature scale is unusable");
+
     // The fallback is the lowest-index finite maximum, and 0 only when nothing is finite.
     const float a[] = {1.0f, 3.0f, 3.0f};
     check(finite_argmax(a, 3) == 1, "ties keep the lower index");

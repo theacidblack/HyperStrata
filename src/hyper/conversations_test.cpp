@@ -395,6 +395,22 @@ void pinned_prompt() {
     check(d.ask(q) == 0, "and the prompt is read from its start");
 }
 
+// After a non-finite answer the whole cache is dropped, not only the current slot: a retry must not resume from
+// a parked copy of the state the failure came from.
+void drop_all_check() {
+    Chat c(options(64, 4));
+    std::vector<int32_t> a = text(31, 5000);
+    c.ask(a, 2);                                                   // read it, checkpoints every 2048
+    std::vector<int32_t> sub(a.begin(), a.begin() + 3000);         // an edited prompt: branch() parks the whole one
+    check(c.kept.resume(sub) == 2048, "a shorter prompt goes back to its checkpoint");
+    check(c.kept.parked() >= 1, "and the longer conversation is parked");
+    c.kept.drop_all();
+    c.e.reset();
+    check(c.kept.parked() == 0, "drop_all leaves nothing parked");
+    check(c.kept.resume(a) == 0, "a retry reads the prompt from its first token");
+    check(c.e.at == 0, "and the engine starts at 0");
+}
+
 // Any order of prompts over conversations that share starts, under any options: the engine always ends up
 // holding the prompt.  Now and then the conversation is saved as a session file, and one saved earlier comes back.
 // Half the rounds have a pinned conversation, which some prompts start with.

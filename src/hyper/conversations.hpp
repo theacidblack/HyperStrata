@@ -187,6 +187,16 @@ public:
         due_.clear();
     }
 
+    /// After an unrecoverable engine error: the current conversation, every parked copy and every checkpoint are
+    /// forgotten, so a retry cannot resume from a state the error came from.  The pinned conversation is a known
+    /// good prompt read before the error, so it stays.  The caller resets the engine.
+    void drop_all() {
+        for (Slot& s : slots_) s = Slot{};
+        due_.clear();
+        after_.clear();
+        turn_ = -1;
+    }
+
     /// The engine's sequence is about to hold another conversation, read elsewhere (a batch slot's copy): the one
     /// it holds is parked, as resume() parks it, or forgotten.  adopt() then says what it holds.
     void leave() {

@@ -166,28 +166,54 @@ std::vector<double> widen(const std::vector<float>& x) { return std::vector<doub
 // checkpoint restores a sequence the model never read.  This is the shape and visit order of Inkling 2 Mini's core
 // (24 layers in 48 slots, the 12 core layers applied 3 times).  It runs before any card is asked for, so the check
 // fails even where the rest of this test would be skipped.
+//
+// A read is split into calls at its marks, and the calls are walked a group at a time: the group's layers, pass
+// after pass.  Each mark is written on the visit of every application, at that application's own turn.  The check
+// therefore repeats the walk for each mark, and for a second read that resumes from an earlier mark (a repeated
+// compaction): a slot may be written once per mark, never twice, and never by another application's turn.
 int checkpoint_slots_check() {
     const int n_layer = 24, core_start = 12, core_end = 24, passes = 3;
     const int core = core_end - core_start, n_slots = n_layer + (passes - 1) * core;
     const auto slot_of = [&](int il, int pass) {
         return pass == 0 ? il : n_layer + (pass - 1) * core + (il - core_start);
     };
-    std::vector<int> writes((size_t) n_slots, 0);
-    // a read's visits of the core: its layers, pass after pass
-    for (int pass = 0; pass < passes; ++pass)
-        for (int il = core_start; il < core_end; ++il)
+    // The marks a long read takes: 2048 and 4096 tokens, say, each the end of a call in its group.  Two reads
+    // model the first prompt and a compacted prompt that resumes at the first mark.
+    const int marks[] = {2048, 4096};
+    for (const int mark : marks) {
+        std::vector<int> writes((size_t) n_slots, 0), owner((size_t) n_slots, -1);
+        // One visit: save_slots() names the application under way and the predicate keeps only that slot.
+        const auto visit = [&](int il, int pass) {
+            const int current = slot_of(il, pass);
             for (int k = 0; k < n_slots; ++k)
-                if (ink_saves_slot(k, slot_of(il, pass))) ++writes[(size_t) k];
-    for (int pass = 0; pass < passes; ++pass)
-        for (int il = core_start; il < core_end; ++il) {
-            const int k = slot_of(il, pass);
-            if (writes[(size_t) k] != 1) {
-                std::printf("FAIL: checkpoint: slot %d is written %d times by a read, not once\n", k,
-                            writes[(size_t) k]);
+                if (ink_saves_slot(k, current)) {
+                    ++writes[(size_t) k];
+                    owner[(size_t) k] = current;
+                }
+        };
+        // the read's walks, as Engine::read and Inkling2::next_layer order them: the layers before the core, the
+        // core's three applications, then the layers after it
+        for (int il = 0; il < core_start; ++il) visit(il, 0);
+        for (int pass = 0; pass < passes; ++pass)
+            for (int il = core_start; il < core_end; ++il) visit(il, pass);
+        for (int il = core_end; il < n_layer; ++il) visit(il, 0);
+        for (int pass = 0; pass < passes; ++pass)
+            for (int il = core_start; il < core_end; ++il) {
+                const int k = slot_of(il, pass);
+                if (writes[(size_t) k] != 1 || owner[(size_t) k] != k) {
+                    std::printf("FAIL: checkpoint at %d: slot %d is written %d times by %s application\n", mark, k,
+                                writes[(size_t) k], owner[(size_t) k] == k ? "its own" : "another");
+                    return 1;
+                }
+            }
+        // a layer outside the core runs once and writes its one slot
+        for (int il = 0; il < n_layer; ++il)
+            if ((il < core_start || il >= core_end) && (writes[(size_t) il] != 1 || owner[(size_t) il] != il)) {
+                std::printf("FAIL: checkpoint at %d: layer %d writes %d times\n", mark, il, writes[(size_t) il]);
                 return 1;
             }
-        }
-    // a save at a request's end (save_state()) comes after every application and writes them all
+    }
+    // a save at a request's end (save_state()) comes after every application and writes them all once
     for (int k = 0; k < n_slots; ++k)
         if (!ink_saves_slot(k, -1)) {
             std::printf("FAIL: checkpoint: a request's end leaves slot %d unsaved\n", k);

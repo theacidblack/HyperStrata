@@ -10,6 +10,7 @@
 #include "qwen35.hpp"
 #include "runtime.hpp"
 #include "strata/hyper/kernels.hpp"
+#include "strata/core/batch_rows.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/platform/utf8_path.hpp"
@@ -3855,7 +3856,9 @@ void Engine::alloc() {
     if (opt_.batch_mtp && opt_.batch > 0 && rec_n_ > 0)
         step_snap_ = (float*) dmalloc(size_t(opt_.batch + 1) * rec_n_ * sizeof(float), "the recurrent state");
     if (opt_.batch_mtp && opt_.batch > 0 && draft_) {
-        step_h_ = (float*) dmalloc(size_t(opt_.batch + 1) * n_embd_ * sizeof(float), "scratch");
+        // keep_step() gathers up to two rows a sequence (its token and the kept guess), not one
+        step_h_ = (float*) dmalloc(strata::core::step_rows_capacity(opt_.batch + 1) * n_embd_ * sizeof(float),
+                                   "scratch");
         h_guesses_ = (Likeliest*) hmalloc(size_t(opt_.batch + 1) * sizeof(Likeliest), "pinned memory");
     }
     // window()'s, step()'s (two rows a sequence with guesses)

@@ -14,6 +14,7 @@
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/gpu_lane.hpp"
+#include "strata/core/batch_finish.hpp"
 #include "strata/core/logit_guard.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -163,11 +164,19 @@ public:
         }
 
         // The k best, the best first and of equals the lower id.  A token is a candidate only when it beats the
-        // worst of the k so far, which is the heap's first; most of a vocabulary never does.
+        // worst of the k so far, which is the heap's first; most of a vocabulary never does.  A NaN or +inf is
+        // poison: it is never placed in the heap, whose ordering would not be a strict weak order with a NaN in it
+        // (undefined behaviour), and the answer stops after the pass.  A -inf is a banned token, not a candidate.
         auto by_logit = [](const Cand& a, const Cand& b) { return a.logit != b.logit ? a.logit > b.logit : a.id < b.id; };
         const size_t k = s.top_k > 0 ? std::min((size_t) s.top_k, (size_t) n_vocab) : (size_t) n_vocab;
         cand_.clear();
+        bool poison = false;
         for (int i = 0; i < n_vocab; ++i) {
+            if (strata::core::logit_unusable(logits[i])) {
+                poison = true;
+                continue;
+            }
+            if (!std::isfinite(logits[i])) continue;   // -inf: banned by a bias, never a candidate
             if (cand_.size() == k) {
                 if (!(logits[i] > cand_.front().logit)) continue;   // an equal with a higher id is no better
                 std::pop_heap(cand_.begin(), cand_.end(), by_logit);
@@ -177,10 +186,14 @@ public:
             }
             std::push_heap(cand_.begin(), cand_.end(), by_logit);
         }
+        if (poison) {
+            nonfinite_ = true;
+            return strata::core::finite_argmax(logits, n_vocab);
+        }
         std::sort_heap(cand_.begin(), cand_.end(), by_logit);
 
-        // A non-finite candidate makes the normaliser NaN, and a NaN-weighted draw returns one fixed slot.  Report
-        // it and leave a finite token behind; the caller stops the answer instead of drawing from poison.
+        // A list that is empty here cannot be normalised (a row of banned tokens only); report it and leave a
+        // finite token behind.  The caller stops the answer instead of drawing from poison.
         sel_logits_.resize(cand_.size());
         for (size_t i = 0; i < cand_.size(); ++i) sel_logits_[i] = cand_[i].logit;
         if (strata::core::list_unusable(sel_logits_.data(), (int) sel_logits_.size())) {
@@ -208,6 +221,15 @@ public:
             cand_.resize(keep);
         }
         for (Cand& c : cand_) c.logit /= s.temperature;
+        // A very small temperature, or a weight that is already huge, can turn a finite logit into +inf or NaN
+        // here, after the check above.  The normaliser would then be NaN and the draw a fixed slot, so the scaled
+        // list is checked too.  Temperature 0 was handled above; this guards any positive value the config takes.
+        sel_logits_.resize(cand_.size());
+        for (size_t i = 0; i < cand_.size(); ++i) sel_logits_[i] = cand_[i].logit;
+        if (strata::core::list_unusable(sel_logits_.data(), (int) sel_logits_.size())) {
+            nonfinite_ = true;
+            return strata::core::finite_argmax(logits, n_vocab);
+        }
         softmax();
         return cand_[std::discrete_distribution<size_t>(p_.begin(), p_.end())(rng)].id;
     }
@@ -692,7 +714,7 @@ struct Session {
             return id;
         };
         const auto forgot_bad = [&] {
-            kept.drop();
+            kept.drop_all();   // every parked copy too: a retry must not resume from the state that failed
             try { engine.reset(); } catch (...) {}
         };
         // Shows a token.  False when the answer ends with it.
@@ -1134,27 +1156,42 @@ int serve(Session& ss, VisionEncoder* vision) {
         for (size_t i = 0, row = 0; i < which.size(); ++i) {
             Slot& sl = slots[which[i]];
             sl.held.push_back(feed[i]);
+            const bool guessed = guessing && guess[i] >= 0;
+            // A slot that ends is taken out of the write set and its tokens are forgotten, so a later request whose
+            // prompt starts with them cannot adopt the failed sequence through from_slot().
+            const auto end_slot = [&](const char* fin) {
+                std::printf("BDONE %zu %lld %s %.1f\n", which[i], sl.produced, fin, ms_since(sl.t0));
+                sl.active = false;
+                sl.held.clear();
+            };
+            int32_t t = (int32_t) slot_sampler.pick(engine.logits_of((int) row), engine.n_vocab(), sl.s, sl.held, sl.rng);
+            // A non-finite row is not a token: do not show it, do not feed it, and drop this slot's sequence.
+            if (slot_sampler.nonfinite()) {
+                end_slot("nonfinite");
+                row += guessed ? 2 : 1;
+                continue;
+            }
             // a token for the slot: false when its answer ends with it
-            const auto emit = [&](int32_t t) {
-                ++sl.produced;
-                std::printf("BT %zu %d\n", which[i], (int) t);
-                const char* fin = ss.is_eos(t) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                                : (long long) sl.held.size() + 2 > engine.max_context() ? "length" : nullptr;
-                if (fin) {
-                    std::printf("BDONE %zu %lld %s %.1f\n", which[i], sl.produced, fin, ms_since(sl.t0));
-                    sl.active = false;
+            const auto emit = [&](int32_t id, bool nonfinite) {
+                if (nonfinite) {
+                    end_slot("nonfinite");
+                    return false;
                 }
+                ++sl.produced;
+                std::printf("BT %zu %d\n", which[i], (int) id);
+                const char* fin = strata::core::batch_finish(
+                    false, ss.is_eos(id), sl.stop, sl.produced, sl.max_new,
+                    (long long) sl.held.size() + 2 <= engine.max_context());
+                if (fin) end_slot(fin);
                 return fin == nullptr;
             };
-            const bool guessed = guessing && guess[i] >= 0;
-            int32_t t = (int32_t) slot_sampler.pick(engine.logits_of((int) row), engine.n_vocab(), sl.s, sl.held, sl.rng);
             // a guess that is what was picked has been through the model already, so the token after it is picked
             // too; the token an answer ends with is shown and never fed, as without guesses
-            if (emit(t) && guessed && t == guess[i]) {
+            if (emit(t, false) && guessed && t == guess[i]) {
                 sl.held.push_back(t);
                 kept[i] = 2;
                 t = (int32_t) slot_sampler.pick(engine.logits_of((int) row + 1), engine.n_vocab(), sl.s, sl.held, sl.rng);
-                emit(t);
+                emit(t, slot_sampler.nonfinite());
             }
             sl.next = t;
             row += guessed ? 2 : 1;

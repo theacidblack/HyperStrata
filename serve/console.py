@@ -1,9 +1,9 @@
 """Human-facing rendering of the server's progress lines.
 
-One design for every line, in every mode. A line is two cells in, a five-cell tag, one cell,
-then a body of fixed-width fields: the tag says what happened, and no sentence has to. Numbers
-carry the accent colour, words and units stay quiet, so the eye reads the columns and not the
-prose. The same text goes to a terminal, to a redirected log and to the lab.
+The live lines are one fixed grid: a seven-cell ``[hyper]`` gutter, a seven-cell phase, an
+eight-cell rate cell with ``t/s`` glued to the number, then the turn's second.  A value growing
+from 99 to 100 or from 999 to 1,000 changes no column, so a row never jumps.  The same text
+goes to a terminal, to a redirected log and to the lab.
 
     STRATA_CONSOLE=rich   colour, and a progress line that changes in place
     STRATA_CONSOLE=plain  the same lines without escapes
@@ -140,10 +140,13 @@ console = Console()
 # are therefore the same text, and a column is a column in either.
 
 _TAG_W = 6
-_LABEL = {"thinking": "think", "answering": "answer", "tool call complete": "tool"}
 # A number, not a digit inside a word or an address: 14,259 and 50.9% yes, q4_0 and
 # 127.0.0.1 and v1 no.
-_NUMBER = re.compile(r"(?<![\w.:/-])(\d[\d,]*(?:\.\d+)?%?)(?![\w.:/-])")
+_NUMBER = re.compile(r"(?<![\w.:/-])(\d[\d,]*(?:\.\d+)?%?)(?=(?:t/s|s)?(?![\w.:/-]))")
+
+_HYPER = "[hyper]"
+_RATE_W = 8           # "2,000t/s" and "  170t/s" occupy one cell
+_LABEL_W = 7          # "prefill", "decode ", "experts"
 
 
 def _c(text: str, code: str, on: bool) -> str:
@@ -160,7 +163,11 @@ def _numbers(text: str, on: bool = True) -> str:
 
 def _paint(line: str, on: bool, tag_color: str = _STEEL) -> str:
     """The tag in steel, every number in amber, the words left alone."""
-    if not on or len(line) < _TAG_W + 3:
+    if not on:
+        return line
+    if line.startswith(_HYPER):
+        return _c(_HYPER, _STEEL, True) + _numbers(line[len(_HYPER):])
+    if len(line) < _TAG_W + 3:
         return line
     tag, rest = line[2:2 + _TAG_W], line[2 + _TAG_W:]
     head = _c(tag, tag_color, True) if tag.strip() else tag
@@ -175,58 +182,98 @@ def _rate(v: float | None) -> str:
     return f"{v:.1f}"
 
 
+def _live_rate(v: float | None) -> str:
+    """A live rate: one decimal below 100, a whole grouped number at or above it."""
+    try:
+        n = float(v or 0.0)
+    except (TypeError, ValueError):
+        n = 0.0
+    if n <= 0:
+        return "0"
+    return f"{n:.1f}" if n < 100 else f"{n:,.0f}"
+
+
+def _turn_time(v: float) -> str:
+    """Whole seconds for a live row: 9s, 12s, and 1m04s from a minute on."""
+    try:
+        n = max(0.0, float(v))
+    except (TypeError, ValueError):
+        n = 0.0
+    if n >= 60:
+        minutes, seconds = divmod(int(round(n)), 60)
+        return f"{minutes}m{seconds:02d}s"
+    return f"{int(round(n))}s"
+
+
+def _live_line(label: str, rate: float | None, elapsed: float, on: bool) -> str:
+    """One live row: a seven-cell label, the rate cell, then the turn's second."""
+    label_cell = f"{label:<{_LABEL_W}}" if len(label) <= _LABEL_W else label
+    gap = "  " if len(label) <= _LABEL_W else " "
+    return _paint(f"{_HYPER} {label_cell}{gap}{(_live_rate(rate) + 't/s'):<{_RATE_W}} "
+                  f"{_turn_time(elapsed)}", on)
+
+
+def read_line(pos: int, total: int, rate: float | None, elapsed: float, on: bool,
+              width: int | None = None) -> str:
+    """The prompt read's live row: `prefill` is the reading phase."""
+    return _live_line("prefill", rate, elapsed, on)
+
+
+def phase_line(phase: str, done: int, limit: int, rate: float | None, elapsed: float,
+               on: bool, note: str = "", suffix: str = "", width: int | None = None) -> str:
+    """The answer's live row: `decode` for writing, `tool` for a call, `thinking` otherwise."""
+    if phase.startswith("writing"):
+        label = "tool" if suffix else "decode"
+    elif phase.startswith("thinking"):
+        label = "thinking"
+    elif phase.startswith("reading"):
+        label = "prefill"
+    elif phase.startswith("answering"):
+        label = "decode"
+    else:
+        label = phase[:7]
+    return _live_line(label, rate, elapsed, on)
+
+
+def summary_rows(draft_accepted: int = 0, draft_offered: int = 0,
+                 expert_hit: float | None = None, cache_hit: float | None = None,
+                 graphs: int | None = None, on: bool = True) -> list[str]:
+    """The small block after a turn: only the figures the engine really reported."""
+    rows: list[tuple[str, str]] = []
+    if draft_offered:
+        rows.append(("drafts", f"{int(draft_accepted):,} of {int(draft_offered):,} "
+                               f"{100.0 * draft_accepted / draft_offered:.0f}%"))
+    if expert_hit is not None:
+        rows.append(("experts", f"{100.0 * expert_hit:.0f}%"))
+    if cache_hit is not None:
+        rows.append(("cache", f"{100.0 * cache_hit:.0f}%"))
+    if graphs is not None:
+        rows.append(("graphs", f"{int(graphs):,}"))
+    return [_paint(f"{_HYPER} {label:<{_LABEL_W}}  {value}", on) for label, value in rows]
+
+
+# The old request line, kept for STRATA_REQUEST_LINES (engine_service): one engine summary
+# printed as it always was, outside the live grid.
+
+# Five numeric cells, every line, in this order:
+#
+#     C1  how many so far        C2  its total (blank when it has none)
+#     C3  time                   C4  its rate              C5  a second rate
+_C = (8, 9, 8, 11, 11)
+
+
 def _time(v: float) -> str:
     """A duration in seconds, one decimal: one unit on every line, so the column stays a column."""
     return f"{v:.1f} s"
 
 
-# The one grid. Five numeric cells, every line, in this order:
-#
-#     C1  how many so far        C2  its total (blank when it has none)
-#     C3  time                   C4  its rate              C5  a second rate
-#
-# Read down the log and the digits stack in the same five columns whatever the line is. A cell
-# that does not apply is left empty, so a line never shifts its neighbours.
-_C = (8, 9, 8, 11, 11)
-
-
 def _row(tag: str, c1: str = "", c2: str = "", c3: str = "", c4: str = "", c5: str = "",
          note: str = "", pair: bool = False) -> str:
-    """One line on the grid: C2 gets a two-cell prefix, "/ " when it pairs with C1."""
+    """One line on the old grid: C2 gets a two-cell prefix, "/ " when it pairs with C1."""
     c2cell = f"{'/ ' if pair else '  '}{c2:>7}"
     line = (f"  {tag:<{_TAG_W}} {c1:>{_C[0]}} {c2cell}  {c3:>{_C[2]}}  "
             f"{c4:>{_C[3]}}  {c5:>{_C[4]}}").rstrip()
     return line + ("   " + note if note else "")
-
-
-def read_line(pos: int, total: int, rate: float | None, elapsed: float, on: bool) -> str:
-    return _paint(_row("read", f"{pos:,}", f"{total:,}" if total > 0 else "",
-                       _time(elapsed), f"{_rate(rate)} tok/s", pair=total > 0), on)
-
-
-def phase_line(phase: str, done: int, limit: int, rate: float | None, elapsed: float,
-               on: bool, note: str = "", suffix: str = "") -> str:
-    label = ("write" if phase.startswith("writing") else
-             "read" if phase.startswith("reading") else
-             _LABEL.get(phase) or phase[:6])
-    extra = "  ".join(part for part in (note, suffix) if part)
-    return _paint(_row(label, f"{done:,}", f"{limit:,}", _time(elapsed),
-                       f"{_rate(rate)} tok/s", note=extra, pair=limit > 0), on)
-
-
-def done_line(tokens: int, rate: float, elapsed: float, finish: str, cancelled: bool,
-              hit: float | None, pcie: float | None, draft_accepted: int, draft_offered: int,
-              on: bool) -> str:
-    notes = []
-    if draft_offered:
-        notes.append(f"drafts {100.0 * draft_accepted / draft_offered:.0f}%")
-    if hit is not None:
-        notes.append(f"cache {hit * 100:.1f}%" + (f" +{pcie * 100:.1f}% pcie" if pcie else ""))
-    if cancelled or finish != "stop":
-        notes.append(finish + (" cancelled" if cancelled else ""))
-    color = _RED if cancelled or finish == "length" else _GREEN
-    return _paint(_row("done", f"{tokens:,}", "", _time(elapsed), f"{_rate(rate)} tok/s",
-                       note="  ".join(notes)), on, color)
 
 
 def request_line(prompt: int, cached: int, fresh: int, read_ms: float, total_ms: float,
@@ -235,13 +282,6 @@ def request_line(prompt: int, cached: int, fresh: int, read_ms: float, total_ms:
     note = f"drafts {draft_accepted}/{draft_offered}" if draft_offered else ""
     return _paint(_row("req", f"{prompt:,}", f"{cached:,}", f"{read_ms:,.0f} ms",
                        f"{_rate(read_rate)} tok/s", f"{_rate(decode)} tok/s", note=note), on)
-
-
-def summary_line(prompt: int, cached: int, read_ms: float, prefill: float | None,
-                 decode: float | None, on: bool) -> str:
-    """The engine's own clock for one request: what was read, how fast, and what came back."""
-    return _paint(_row("req", f"{prompt:,}", f"{cached:,}", f"{read_ms:,.0f} ms",
-                       f"{_rate(prefill)} tok/s", f"{_rate(decode)} tok/s"), on)
 
 
 def note_line(text: str, on: bool) -> str:

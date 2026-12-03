@@ -2642,7 +2642,9 @@ class PcieShare(unittest.TestCase):
         rows = list(svc.history)
         self.assertEqual([r["hit_rate"] for r in rows], [0.6, 0.6, 0.6])
         self.assertEqual([r["pcie_share"] for r in rows], [0.2, 0.0, None])
-        self.assertIn("cache 60.0% +20.0% pcie", out.getvalue())
+        text = out.getvalue()
+        self.assertIn("[hyper] experts  60%", text)
+        self.assertNotIn("pcie", text)
 
 
 class PeerDevice(unittest.TestCase):
@@ -4585,15 +4587,11 @@ class ThinkingBudget(unittest.TestCase):
             self.svc._progress(0, st={**st, "phase": "answering"})
             self.svc._progress(0, st={**st, "thinking_budget": None})
         lines = out.getvalue().splitlines()
-        # The budget is the limit the line counts against, and max_tokens is named beside it.
-        self.assertIn("think", lines[0])
-        self.assertIn("10 /   2,048", lines[0])
-        self.assertIn("max 6,400", lines[0])
-        self.assertIn("answer", lines[1])
-        self.assertIn("10 /   6,400", lines[1])
-        self.assertIn("think", lines[2])
-        self.assertIn("10 /   6,400", lines[2])
-        self.assertNotIn("max 6,400", lines[2])
+        # The live line names the phase and the real rate; the token budget is not shown there.
+        self.assertTrue(lines[0].startswith("[hyper] thinking"), lines[0])
+        self.assertNotIn("max 6,400", lines[0])
+        self.assertTrue(lines[1].startswith("[hyper] decode"), lines[1])
+        self.assertNotIn("max 6,400", lines[1])
 
     def test_a_budget_above_max_tokens_is_capped_to_leave_room_for_the_answer(self):
         """#984: max_tokens 300 and a budget of 5000 never fired: the reply ended while still thinking.  The thinking

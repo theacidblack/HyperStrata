@@ -109,8 +109,8 @@ from serve.engine_service import (  # noqa: E402
     start_log_tail, transient_start_failure, unload_wait)
 
 from serve import engine_gate as gate  # noqa: E402
-from serve.console import (console, done_line, note_line, phase_line, read_line,  # noqa: E402
-                           request_line, status_line, summary_line, install as install_console)
+from serve.console import (console, note_line, phase_line, read_line,  # noqa: E402
+                           request_line, status_line, summary_rows, install as install_console)
 
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -1258,6 +1258,7 @@ class Service:
         self.allowed_hosts: list[str] = []
         self.host_names: set[str] = set(LOOPBACK_NAMES)
         self.status = {"busy": False, "queued": 0}      # GET /status: what the model is doing right now
+        self.tick = 1.0                                  # seconds between live lines (Settings' tick, 1..5)
         self.rate = collections.deque(maxlen=32)        # (time, generated) samples for the live tok/s window
         # "parallel" (the engine's batch slots): every running request's own status and rate window; self.status
         # then says busy while any runs and shows the newest one
@@ -2873,12 +2874,14 @@ class Service:
                     s["phase"] = "tool call complete"
                 s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
 
-    def _progress(self, last_print, every=1.0, st=None):
+    def _progress(self, last_print, every: float | None = None, st=None):
         """One designed line every `every` seconds while a request runs.
 
-        A terminal rewrites the line in place when one request is live, so the screen holds a
-        single moving row. A log, a second request, or a redirected stream keeps each line: every
+        `every` is the Settings tick (1 to 5 s) unless a caller names its own.  A terminal
+        rewrites the line in place when one request is live, so the screen holds a single
+        moving row. A log, a second request, or a redirected stream keeps each line: every
         one has the same columns, so the history still reads as a table."""
+        every = self.tick if every is None else every
         now = time.time()
         if now - last_print < every:
             return last_print
@@ -2902,14 +2905,26 @@ class Service:
                 rate = (pos - last_pos) / (now - last_t)
             line = read_line(pos, (pr[1] if pr and pr[1] else 0), rate, el, on)
         else:
-            rate = s["generated"] / max(1e-6, now - s["first_token"])
+            # The live rate is a window, not a mean since the first token: use the same rate
+            # /metrics shows, keeping a parallel request's own samples.
+            samples = list(self.rate)
+            for other_st, other_rate in getattr(self, "live_reqs", {}).values():
+                if other_st is st:
+                    samples = list(other_rate)
+                    break
+            rate = self._rate_of(s, samples)
             # #984: while a thinking budget applies, the thinking line shows it next to the cap
             budget = s.get("thinking_budget") if s["phase"] == "thinking" else None
             shown = int(budget) if budget else int(s.get("max_tokens") or 0)
-            note = f"max {int(s.get('max_tokens') or 0):,}" if budget else ""
             suffix = s.get("tool") or "" if str(s["phase"]).startswith("writing") else ""
+            target = self.status if st is None else st
+            key = (int(s["generated"]), str(s["phase"]), suffix)
+            with self.status_lock:
+                if target.get("_progress_key") == key:
+                    return last_print          # this phase produced nothing since the last line
+                target["_progress_key"] = key
             line = phase_line(str(s["phase"]), int(s["generated"]), shown, rate, el, on,
-                              note=note, suffix=suffix)
+                              note="", suffix=suffix)
         if on and len(getattr(self, "live_reqs", {})) <= 1:
             console.live(line)
         else:
@@ -3399,25 +3414,15 @@ class Service:
                             self.last_request_at = time.time()
                             now = time.time()
                             el = now - st.get("started", now)
-                            ft = st.get("first_token")
-                            rate = n / max(1e-6, now - ft) if ft else 0.0
                             on = console.rich()
                             da = do = 0
                             if last:
                                 da = last.get("drafts_accepted") or 0
                                 do = last.get("drafts_offered") or 0
-                            console.event(done_line(int(n), rate, el, str(finish), cancel.is_set(),
-                                                    hit_rate, pcie_share, da, do, on))
-                            # The engine's own clock, one line under it: what it read, how fast, and
-                            # what came back. The server's `done` above counts the reply it sent.
-                            if last and last.get("prompt_ms") is not None:
-                                read_n = int(last.get("prompt_read") or 0)
-                                read_ms = float(last.get("prompt_ms") or 0.0)
-                                prefill = read_n / (read_ms / 1000) if read_n and read_ms > 0 else None
-                                decode = (float(last["generated"]) / (float(last["decode_ms"]) / 1000)
-                                          if last.get("generated") and last.get("decode_ms") else None)
-                                console.event(summary_line(seen, int(last.get("reused") or 0), read_ms,
-                                                           prefill, decode, on))
+                            cache_hit = (min(1.0, int(last.get("reused") or 0) / len(ids))
+                                         if last.get("reused") is not None and len(ids) else None)
+                            for line in summary_rows(da, do, hit_rate, cache_hit, None, on):
+                                console.event(line)
                             if finish == "length" and parser.state in ("reasoning", "rcall") and by_context:
                                 console.event(status_line(
                                     "warn", f"no answer: the context ended while thinking, {max_new} tokens left; "
@@ -5467,6 +5472,15 @@ def shutdown(svc: Service, httpd=None, hub=None) -> None:
         print(f"[hyper] could not release the model files' cache: {e}", flush=True)
 
 
+def tick_seconds(value) -> float:
+    """The Settings tick: whole seconds from 1 to 5, default 1 for anything else."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = 1
+    return float(max(1, min(5, n)))
+
+
 def main() -> int:
     install_console()          # one tag column and one wrap width on a terminal; a piped log keeps its bytes
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -5518,6 +5532,8 @@ def main() -> int:
                     help="list every installed model (each strata-<model>.json beside the config) in /v1/models, and "
                          "load the one a request names, the loaded one stopped first (also \"switch_on_request\": "
                          "true in the config; default: every request is answered by the loaded model)")
+    ap.add_argument("--tick", type=int, default=None, metavar="SECONDS",
+                    help="seconds between live progress lines, 1 to 5 (also \"tick\" in the config; default 1)")
     a = ap.parse_args()
     cfg_overrides = {}                                  # #37: written into every model's config, this one's and a switch's
     if a.replicas is not None:
@@ -5618,6 +5634,7 @@ def main() -> int:
     svc.model_arch = cfg.get("arch") or None
     svc.overrides, svc.cfg_overrides = overrides, cfg_overrides
     svc.apply_settings(settings)
+    svc.tick = tick_seconds(a.tick if a.tick is not None else cfg.get("tick", 1))
     if a.engine != "strata":                            # the mock engine: no model card's sampling
         svc.model_arch = None
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images

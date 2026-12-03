@@ -1,13 +1,18 @@
-"""serve/test_console.py - the human-facing line's shape, and that a redirected log keeps the old one."""
+"""serve/test_console.py - the live lines, the turn summary, and the unified log wrapper."""
 
+import collections
 import contextlib
 import io
 import os
 import re
+import threading
+import time
+import types
 import unittest
 
-from serve.console import (Console, UnifiedOut, done_line, format_external, note_line, phase_line,
-                           read_line, request_line, status_line, summary_line)
+from serve.console import (Console, UnifiedOut, format_external, note_line, phase_line,
+                           read_line, request_line, status_line, summary_rows)
+from serve.server import Service, tick_seconds
 
 
 def strip(text: str) -> str:
@@ -66,42 +71,93 @@ class Unified(unittest.TestCase):
 
 
 class LineShape(unittest.TestCase):
-    def test_phases_share_a_column(self):
-        a = strip(phase_line("reading the prompt", 41232, 141220, 2002.0, 2.0, True))
-        b = strip(phase_line("thinking", 24, 12288, 70.2, 1.0, True))
-        c = strip(phase_line("writing a tool call: edit", 294, 16384, 96.9, 4.0, True, suffix="edit"))
-        self.assertNotIn("[hyper]", a)
-        self.assertTrue(a.lstrip().startswith("read "))
-        self.assertTrue(b.lstrip().startswith("think"))
-        self.assertTrue(c.lstrip().startswith("write"))
-        # the "tok/s" marker and the seconds end in the same column in all three
-        self.assertEqual([len(x.split("tok/s")[0]) for x in (a, b, c)],
-                         [len(a.split("tok/s")[0])] * 3)
+    def test_the_two_owner_lines_are_exact(self):
+        self.assertEqual(read_line(2000, 20000, 2000, 1, False),
+                         "[hyper] prefill  2,000t/s 1s")
+        self.assertEqual(phase_line("writing", 170, 0, 170, 2, False),
+                         "[hyper] decode   170t/s   2s")
 
-    def test_every_line_puts_its_numbers_in_the_same_cells(self):
-        # One grid: count, total, time, rate, second rate. The digits stack down the page.
-        rows = [strip(read_line(41232, 141220, 2002.0, 2.0, True)),
-                strip(phase_line("thinking", 24, 12288, 70.2, 61.0, True)),
-                strip(phase_line("writing a tool call: edit", 294, 16384, 96.9, 4.0, True, suffix="edit")),
-                strip(done_line(1869, 101.4, 61.0, "stop", False, 0.585, 0.0, 1316, 1431, True)),
-                strip(summary_line(15639, 15599, 468.0, 85.4, 101.4, True))]
-        rate_cell = rows[0].index(" tok/s")
+    def test_every_live_row_keeps_its_columns(self):
+        rows = [
+            read_line(2000, 20000, 2000, 1, False),
+            read_line(2000, 20000, 1850, 2, False),
+            phase_line("thinking", 120, 0, 120, 3, False),
+            phase_line("writing", 170, 0, 170, 4, False),
+            phase_line("writing", 165, 0, 165, 12, False),
+        ]
         for row in rows:
-            self.assertEqual(row.index(" tok/s"), rate_cell, row)
-        # 41,232 and 1,869 end at the same cell, and so do the totals under the slash
-        self.assertEqual(rows[0].index("41,232") + len("41,232"), rows[3].index("1,869") + len("1,869"))
+            self.assertTrue(row.startswith("[hyper] "), row)
+            self.assertEqual(len(row[8:15]), 7)
+            # The rate cell starts at 17 and the seconds cell starts at 26 on every row.
+            self.assertEqual(len(row[17:25]), 8)
+            self.assertEqual(row[25], " ")
+            self.assertEqual(row[26:], row[26:].strip())
+        self.assertEqual({row[:8] for row in rows}, {"[hyper] "})
+        self.assertLessEqual(max(len(row) for row in rows), 80)
 
-    def test_read_without_a_total_still_reads(self):
-        s = strip(read_line(15639, 0, None, 1.0, True))
-        self.assertIn("15,639", s)
-        self.assertNotIn("/ ", s)
+    def test_rates_and_seconds_share_their_cells(self):
+        slow = phase_line("writing", 0, 0, 9.9, 9, False)
+        mid = phase_line("writing", 0, 0, 170, 12, False)
+        fast = phase_line("writing", 0, 0, 1850, 64, False)
+        # The rate cell is columns 17..25 and the seconds cell starts at 26 on every row.
+        for row in (slow, mid, fast):
+            self.assertEqual(len(row[17:25]), 8)
+            self.assertEqual(row[25], " ")
+        self.assertEqual([row[26:] for row in (slow, mid, fast)], ["9s", "12s", "1m04s"])
+        self.assertTrue(slow.endswith("9.9t/s   9s"), slow)
+        self.assertTrue(mid.endswith("170t/s   12s"), mid)
+        self.assertTrue(fast.endswith("1,850t/s 1m04s"), fast)
 
-    def test_done_carries_the_numbers_that_matter(self):
-        s = strip(done_line(1869, 101.4, 18.9, "stop", False, 0.585, 0.0, 1316, 1431, True))
-        self.assertIn("101.4 tok/s", s)
-        self.assertIn("92%", s)
-        self.assertIn("58.5%", s)
-        self.assertIn("18.9 s", s)
+    def test_a_tool_call_has_its_own_label(self):
+        row = phase_line("writing a tool call: edit", 0, 0, 96, 4, False, suffix="edit")
+        self.assertTrue(row.startswith("[hyper] tool    "), row)
+
+    def test_no_row_for_an_idle_tick(self):
+        class Stub(Service):
+            def __init__(self):
+                self.tick = 1.0
+                self.status_lock = threading.Lock()
+                self.engine = types.SimpleNamespace(progress=None)
+                self.rate = collections.deque()
+                self.live_reqs = {}
+                now = time.time()
+                self.status = {"busy": True, "phase": "writing", "started": now - 10,
+                               "first_token": now - 5, "generated": 100, "max_tokens": 200,
+                               "tool": ""}
+
+        before = os.environ.get("STRATA_CONSOLE")
+        os.environ["STRATA_CONSOLE"] = "plain"
+        try:
+            stub = Stub()
+            out = io.StringIO()
+            now = time.time()
+            with contextlib.redirect_stdout(out):
+                stub._progress(now - 2, st=stub.status)
+                stub._progress(now - 2, st=stub.status)   # same count: nothing new
+            self.assertEqual(len(out.getvalue().splitlines()), 1, out.getvalue())
+        finally:
+            if before is None:
+                os.environ.pop("STRATA_CONSOLE", None)
+            else:
+                os.environ["STRATA_CONSOLE"] = before
+
+    def test_summary_rows_are_exact_and_aligned(self):
+        rows = summary_rows(182, 200, 0.82, 0.64, None, False)
+        self.assertEqual(rows, [
+            "[hyper] drafts   182 of 200 91%",
+            "[hyper] experts  82%",
+            "[hyper] cache    64%",
+        ])
+        self.assertEqual({row[:8] for row in rows}, {"[hyper] "})
+        for row in rows:
+            self.assertEqual(len(row[8:15]), 7)
+            self.assertEqual(row[15:17], "  ")
+            self.assertLessEqual(len(row), 80)
+
+    def test_a_summary_row_is_omitted_without_a_real_value(self):
+        self.assertEqual(summary_rows(0, 0, None, None, None, False), [])
+        self.assertEqual(summary_rows(1, 2, None, None, None, False),
+                         ["[hyper] drafts   1 of 2 50%"])
 
     def test_request_line_separates_fresh_from_cached(self):
         s = strip(request_line(15639, 15599, 40, 468, 3028, 85.4, 101.4, 89, 93, True))
@@ -113,31 +169,57 @@ class LineShape(unittest.TestCase):
         self.assertIn("drafts 89/93", s)
 
     def test_the_plain_line_is_the_same_text(self):
-        # What a log keeps is the designed line with no escapes: a column in one is a column in
-        # the other, and a reader of the file sees no code words.
         plain = read_line(4173, 14259, 2029.0, 3.0, False)
         self.assertNotIn("\x1b", plain)
         self.assertEqual(plain, strip(read_line(4173, 14259, 2029.0, 3.0, True)))
-        self.assertIn("2,029 tok/s", plain)
-        self.assertNotIn("[hyper]", plain)
+        self.assertIn("2,029t/s", plain)
+        self.assertTrue(plain.startswith("[hyper] prefill "))
 
     def test_every_number_is_the_accent(self):
         s = read_line(4173, 14259, 2029.0, 3.0, True)
-        self.assertIn("\x1b[38;2;226;171;90m4,173", s)
         self.assertIn("\x1b[38;2;226;171;90m2,029", s)
+        block = summary_rows(182, 200, 0.82, 0.64, None, True)
+        self.assertIn("\x1b[38;2;226;171;90m182", block[0])
+        self.assertIn("\x1b[38;2;226;171;90m82", block[1])
 
     def test_a_status_line_has_a_tag_where_the_eye_looks(self):
         for tag in ("load", "ready", "info"):
             self.assertTrue(strip(status_line(tag, "x", False)).startswith(f"  {tag}"), tag)
 
-    def test_the_summary_keeps_prompt_read_and_decode_apart(self):
-        s = strip(summary_line(15639, 15599, 468.0, 85.4, 101.4, False))
-        self.assertIn("15,639", s)          # prompt
-        self.assertIn("15,599", s)          # held by the cache
-        self.assertIn("468 ms", s)          # read time
-        self.assertIn("85.4 tok/s", s)      # read rate
-        self.assertIn("101.4 tok/s", s)     # decode rate
-        self.assertLess(s.index("468 ms"), s.index("85.4 tok/s"))
+    def test_tick_clamps_to_one_through_five(self):
+        self.assertEqual(tick_seconds(0), 1.0)
+        self.assertEqual(tick_seconds(6), 5.0)
+        self.assertEqual(tick_seconds(3), 3.0)
+        self.assertEqual(tick_seconds("x"), 1.0)
+
+    def test_tick_sets_the_progress_interval(self):
+        class Stub(Service):
+            def __init__(self, tick):
+                self.tick = tick
+                self.status_lock = threading.Lock()
+                self.engine = types.SimpleNamespace(progress=None)
+                self.rate = collections.deque()
+                self.live_reqs = {}
+                now = time.time()
+                self.status = {"busy": True, "phase": "writing", "started": now - 10,
+                               "first_token": now - 5, "generated": 100, "max_tokens": 200,
+                               "tool": ""}
+
+        before = os.environ.get("STRATA_CONSOLE")
+        os.environ["STRATA_CONSOLE"] = "plain"
+        try:
+            quiet = Stub(5)
+            now = time.time()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(quiet._progress(now - 4, st=quiet.status), now - 4)
+            busy = Stub(1)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertGreater(busy._progress(now - 4, st=busy.status), now - 4)
+        finally:
+            if before is None:
+                os.environ.pop("STRATA_CONSOLE", None)
+            else:
+                os.environ["STRATA_CONSOLE"] = before
 
     def test_note_is_print_once(self):
         before = os.environ.get("STRATA_CONSOLE")

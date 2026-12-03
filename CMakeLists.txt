@@ -391,6 +391,15 @@ if(STRATA_BUILD_TESTS)
   add_executable(gpu_lane_test src/core/gpu_lane_test.cpp src/core/gpu_lane.cpp)
   target_include_directories(gpu_lane_test PRIVATE include)
   add_test(NAME gpu_lane_test COMMAND gpu_lane_test)
+  # each supported lane's kernel tier (flash / fp16 mma / int8 mma), the switch that pins the portable tier,
+  # and the option combinations walked so no single one is left without an implementation (no GPU, no OS calls)
+  add_executable(gpu_tier_test src/core/gpu_tier_test.cpp)
+  target_include_directories(gpu_tier_test PRIVATE include)
+  add_test(NAME gpu_tier_test COMMAND gpu_tier_test)
+  # a family that runs on one card is refused before a layer split is built: Inkling 2's loop cannot be cut
+  add_executable(family_split_test src/core/family_split_test.cpp)
+  target_include_directories(family_split_test PRIVATE include)
+  add_test(NAME family_split_test COMMAND family_split_test)
   # tests/ - the suite's own laws: lanes, capacity, quality, watchdog.  No GPU, no model, no network.
   # Every one of them is a pure host program so it runs on any machine that built the tree.
   function(strata_add_suite_test name)

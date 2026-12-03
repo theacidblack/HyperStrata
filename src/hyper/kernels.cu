@@ -2,6 +2,7 @@
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
 #include "strata/hyper/kernels.hpp"
 #include "strata/hyper/fwht.hpp"
+#include "strata/core/gpu_tier.hpp"
 #include "strata/kernels/dp4a.hpp"
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
@@ -2771,8 +2772,37 @@ int kernels_ptx() {
 }
 
 // Whether the tensor-core kernels run as such here: built for Turing or newer (STRATA_POLY_MMA), and not from a PTX
-// of an older card compiled for this one.
-bool tensor_cores() { return kernels_ptx() >= 75; }
+// of an older card compiled for this one.  The lane's rule lives in strata/core/gpu_tier.hpp, one row per GPU,
+// so a dispatch site never repeats the floor and STRATA_KERNEL_TIER=off pins the portable tier everywhere.
+namespace {
+strata::core::TierFlags tier_flags() {
+    static const strata::core::TierFlags f = strata::core::tier_flags_from(std::getenv("STRATA_KERNEL_TIER"));
+    return f;
+}
+void say_tier_once() {
+    static bool said = false;
+    if (said) return;
+    said = true;
+    const int ptx = kernels_ptx();
+    const strata::core::TierFlags f = tier_flags();
+    const strata::core::LaneRules* lane = strata::core::lane_rules_for_ptx(ptx);
+    std::fprintf(stderr, "hyper: kernels: lane %s (PTX %d): flash %s, fp16 tensor cores %s, int8 tensor cores %s%s\n",
+                 lane ? std::to_string(lane->cc).c_str() : "unknown", ptx,
+                 strata::core::feature_on(strata::core::Feature::flash, lane, f) ? "on" : "portable",
+                 strata::core::feature_on(strata::core::Feature::mma_fp16, lane, f) ? "on" : "portable",
+                 strata::core::feature_on(strata::core::Feature::mma_int8, lane, f) ? "on" : "portable",
+                 f.forced_off ? " (STRATA_KERNEL_TIER=off)" : "");
+}
+bool flash_kernels() {
+    say_tier_once();
+    return strata::core::feature_on(strata::core::Feature::flash, kernels_ptx(), tier_flags());
+}
+}  // namespace
+
+bool tensor_cores() {
+    say_tier_once();
+    return strata::core::feature_on(strata::core::Feature::mma_fp16, kernels_ptx(), tier_flags());
+}
 
 void blas_ck(cublasStatus_t s, const char* what) {
     if (s != CUBLAS_STATUS_SUCCESS)
@@ -4005,7 +4035,7 @@ __global__ void mma_probe_kernel(const int8_t* __restrict__ A, const int8_t* __r
 
 }  // namespace
 
-bool int8_tensor_cores() { return kernels_ptx() >= 80; }
+bool int8_tensor_cores() { return strata::core::feature_on(strata::core::Feature::mma_int8, kernels_ptx(), tier_flags()); }
 
 bool probe_mma_layout() {
     int8_t A[16 * 32], B[8 * 32];
@@ -4148,12 +4178,12 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             said = true;
             std::fprintf(stderr, "hyper: STRATA_FATTN_Q4: a q4_0/q8_0 dim-128 prompt batch %s\n",
                          !flash128_quant ? "through attend_batch() (STRATA_FATTN_Q4=0)"
-                         : kernels_ptx() >= 80
+                         : flash_kernels()
                              ? "through attn_flash128_kernel (STRATA_FATTN_Q4=0 keeps attend_batch())"
-                             : "through attend_batch() (this card has no kernel for it)");
+                             : "through attend_batch() (this lane's rules give it the portable tier)");
         }
     }
-    if (dim == 128 && per == 8 && !whole && kernels_ptx() >= 80 && (f16 || (flash128_quant && (f4 || f8)))) {
+    if (dim == 128 && per == 8 && !whole && flash_kernels() && (f16 || (flash128_quant && (f4 || f8)))) {
         // The keys a block walks: 32 keeps the two K and V buffers to 34 KiB, two blocks a multiprocessor where 64
         // takes 68 KiB and one.  STRATA_FATTN_KEYS=64 restores the 64 it always walked; 16 is the third choice.
         static const int keys = [] {

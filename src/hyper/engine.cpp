@@ -11,6 +11,7 @@
 #include "runtime.hpp"
 #include "strata/hyper/kernels.hpp"
 #include "strata/core/batch_rows.hpp"
+#include "strata/core/family_split.hpp"
 #include "strata/core/tail_policy.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
@@ -2020,10 +2021,18 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         throw std::runtime_error(o.model + " is a '" + name + "' model, which this engine does not run");
     };
     int cards = 1, devices = 1;
-    if (!o.layer_split.empty()) ck(cudaGetDeviceCount(&devices), "cudaGetDeviceCount");
+    // A family whose unit runs on one card is refused before any chain is built: "auto" means "place it
+    // automatically", which here is one card, and an explicit split names a boundary the unit cannot place
+    // (Inkling 2's loop applies a core over 48 slots, so a split lands inside it and the second card would run
+    // layers with no cache).  The rule is one table, strata/core/family_split.hpp.
+    std::string split = o.layer_split;
+    if (!strata::core::resolve_family_split(family.arch, split))
+        throw std::runtime_error(std::string(family.display) +
+                                 " runs on one card; --layer-split is not supported for it");
+    if (!split.empty()) ck(cudaGetDeviceCount(&devices), "cudaGetDeviceCount");
     cards = devices;
     // STRATA_POLY_CARDS=N: a split's N parts on the devices there are, in turn, so that a split is tried on one card
-    if (const char* v = std::getenv("STRATA_POLY_CARDS"); v && !o.layer_split.empty()) cards = std::max(1, std::atoi(v));
+    if (const char* v = std::getenv("STRATA_POLY_CARDS"); v && !split.empty()) cards = std::max(1, std::atoi(v));
     std::vector<int> starts;
     if (cards > 1) {
         const MetaValue* blocks = file.get(name + ".block_count");
@@ -2031,7 +2040,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (!blocks) throw std::runtime_error("the GGUF has no " + name + ".block_count");
         int was = 0;
         ck(cudaGetDevice(&was), "cudaGetDevice");
-        starts = layer_starts(o.layer_split, file, (int) blocks->u - (nextn ? (int) nextn->u : 0), cards);
+        starts = layer_starts(split, file, (int) blocks->u - (nextn ? (int) nextn->u : 0), cards);
         ck(cudaSetDevice(was), "cudaSetDevice");
     }
     if (starts.empty()) {

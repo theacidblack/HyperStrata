@@ -4,9 +4,9 @@ One row per family.  Every GGUF arch name, preset family name, display name,
 KV format and per-arch policy the lab knows lives in :data:`ARCH_TABLE`, so a
 fourth family is one row plus its presets.
 
-Ported from the archived PowerShell lab (``legacy/lab/archs.ps1``).  The KV
-list for Inkling 2 is narrowed to ``q4_0`` here: the workspace rule says its
-q8_0 and fp16 lanes have not landed yet, and the editor refuses the others.
+Ported from the archived PowerShell lab (``legacy/lab/archs.ps1``).  Every
+family offers the same three KV formats: q4_0 is the default, q8_0 and fp16
+are opt-in per model (owner order 2026-11-26).
 """
 
 from __future__ import annotations
@@ -148,7 +148,7 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         archs=("inkling2", "inkling2_loop"),
         scan_names=("inkling2", "inkling2_loop"),
         preset_family="inkling2",
-        kv_formats=("q4_0",),
+        kv_formats=("q4_0", "q8_0", "fp16"),
         cache_bias=False,
         mtp=False,
         batch=False,

@@ -251,8 +251,9 @@ the three supported families:
 - Flint: header `flint`
 - Inkling 2: header `inkling2` or `inkling2_loop`
 
-The 24-layer `inkling2_loop` file is a different model; the lab marks it refused and does not
-offer it. A file with another architecture is skipped. Never add a file the engine cannot load.
+The 24-layer `inkling2_loop` file is the same family in its loop layout; the lab accepts it and
+the engine loads it through the Inkling 2 unit. A file with another architecture is skipped.
+Never add a file the engine cannot load.
 The raw header string is shown on the Architecture page as "file arch"; the list and the screens
 name the family.
 

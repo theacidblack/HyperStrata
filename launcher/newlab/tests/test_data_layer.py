@@ -68,7 +68,7 @@ def test_arch_table_has_three_families_and_helpers() -> None:
     assert archs.arch_flag_name("tiel36") == "qwen35moe"
     assert archs.arch_flag_name("inkling2") == "inkling2"
     assert archs.kv_formats("flint") == ("q4_0", "q8_0", "fp16")
-    assert archs.kv_formats("inkling2") == ("q4_0",)
+    assert archs.kv_formats("inkling2") == ("q4_0", "q8_0", "fp16")
     assert archs.test_vision("qwen35moe") is True
     assert archs.test_vision("clover_moe") is False
     assert archs.test_vision("flint") is False

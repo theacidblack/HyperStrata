@@ -89,4 +89,6 @@ The standard workloads in [BENCH.md](../BENCH.md) are PENDING.
    `inkling2`. It does not add the 24-layer `inkling2_loop` file.
 3. On Launchers, select the file and press `Enter`.
 
-Keep the KV format at `q4_0`. The engine rejects any other value for this family.
+`q4_0` is the default. `q8_0` and `fp16` are selectable for the same reasons as the other
+families: the engine selects `q4_0` only when `--kv` is not given. A separate DSpark draft head
+reads q4_0 rows, so `--draft` needs `--kv q4_0`.

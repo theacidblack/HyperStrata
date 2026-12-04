@@ -127,8 +127,8 @@ $script:ArchTable = @(
     },
     @{
         Family = "inkling2"
-        Archs = @("inkling2")
-        ScanNames = @("inkling2")
+        Archs = @("inkling2", "inkling2_loop")
+        ScanNames = @("inkling2", "inkling2_loop")
         Name = "Inkling 2"
         PresetFamily = "inkling2"
         PresetAliases = @()
@@ -147,8 +147,8 @@ $script:ArchTable = @(
         Lookup = "2"
         AttnRequant = "q5_0"
         LoopBf16 = "on"
-        Refused = @("inkling2_loop")
-        RefusedNote = "Inkling 2 Mini runs the 48-layer official file; the 24-layer loop file is a different model"
+        Refused = @()
+        RefusedNote = ""
         Guess = @(
             @{ Pattern = '(?i)inkling'; Preset = "inkling2" }
         )

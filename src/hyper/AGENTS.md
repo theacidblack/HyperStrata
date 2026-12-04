@@ -52,6 +52,13 @@ and the repo rules in `../AGENTS.md` still apply; this page is the local, specif
 23. Each container keeps its own `BENCH.md`: the pinned numbers, the binary and the date they were
     measured, and the prompt and config. PENDING until measured, never guessed. The guard compares
     live against pinned and reports the delta.
+23a. Every recorded number names its commit. The three best decode results ever measured are kept at
+    the top of that file with their commit and the reason they were fast, and the full history is
+    append-only, never pruned. A fast build must always be recoverable and explainable.
+23b. The best three are pinned as git tags, immutable: `perf/<arch>/<sha7>-<yyyymmdd>` plus the three
+    moving pointers `perf/<arch>/best1..3`. A tag is never moved or deleted, so every build that
+    ever held a place stays checkoutable. Only the orchestrator runs git; the guard prints the
+    commands.
 24. The aim is a small set - a handful of engines, each at its best, each guarded. Not a fleet that
     must be re-tuned together.
 

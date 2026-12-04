@@ -6,9 +6,8 @@ Each layer owns a row.  This test reads all four and compares them, because a fa
 layer and half-added to another is how a model loads and then answers with the wrong template, or
 is offered in the lab and refused by the engine.
 
-`inkling2_loop` is the one documented divergence: the engine loads it through the Inkling 2 unit, the
-server resolves it, and the lab refuses it by owner decision.  It is asserted as a refusal, not
-compared as an accepted lab arch.
+All four layers accept the same set: `inkling2_loop` is the Inkling 2 family in its loop layout, so
+the legacy lab owns it under `inkling2` exactly as the engine and the server do.
 """
 from __future__ import annotations
 
@@ -21,7 +20,6 @@ from suite import Suite  # noqa: E402
 
 DEV = Path(__file__).resolve().parents[2]
 FAMILIES = {"qwen36", "flint", "inkling2", "qwen4"}
-LAB_REFUSED_BY_DESIGN = {"inkling2_loop"}
 
 
 def engine_archs() -> dict[str, str]:
@@ -118,8 +116,7 @@ def main() -> int:
     serve_archs = {a for a in aliases if a != "tiel36"}
     lab_archs = {a for row in lab.values() for a in row["archs"]}
     s.eq(set(eng_archs), serve_archs, "the engine and the server accept the same GGUF archs")
-    s.eq(set(eng_archs) - LAB_REFUSED_BY_DESIGN, lab_archs,
-         "the engine and the lab accept the same GGUF archs but inkling2_loop, which the lab refuses")
+    s.eq(set(eng_archs), lab_archs, "the engine and the lab accept the same GGUF archs")
     s.eq(set(eng_archs), {"qwen35moe", "clover_moe", "flint", "inkling2", "inkling2_loop", "qwen4exp"},
          "the six arch strings are exact")
 
@@ -130,8 +127,6 @@ def main() -> int:
 
     # The mapping agrees arch by arch, through every layer.
     for arch in eng_archs:
-        if arch in LAB_REFUSED_BY_DESIGN:
-            continue
         family = eng_archs[arch]
         s.eq(aliases.get(arch), family, f"{arch} maps to {family} in the server")
         owner = [name for name, row in lab.items() if arch in row["archs"]]

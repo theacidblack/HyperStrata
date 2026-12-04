@@ -35,6 +35,11 @@ POLICIES.
              the next step, so it is a hit if the router picks it.
   tail-skip  adaptive, but drops the last N routed ids of each layer (lowest router weight).  A
              dropped expert is never fetched and counts as a quality trade, not a cache miss.
+  dispatcher the model-agnostic expert brain: an EWMA heat state per (layer, expert), two-signal
+             next-step prediction (router margin and co-activation), a budgeted value-per-byte
+             scheduler with a cold-start floor, an optional probation slice, an autotuner with hard
+             revert, and a GPU/CPU split model.  It reads an ExpertDescriptor; no geometry is
+             implied, so unequal layers, experts and sizes are ordinary.
 
 COST.  One weight pass per step, one fetch per distinct missing (layer, expert) row.  A resident
 expert is card work and is not charged here.  A miss costs its row from RAM and, if a CPU rate is
@@ -695,7 +700,7 @@ class DispatcherPolicy:
     def __init__(self, descriptor, half_life=512.0, margin=1.25, swaps=8,
                  co_slots=4, co_half=256.0, co_support=4.0, floor_share=0.10,
                  pred_floor=0.50, pred_window=32, gap_alpha=0.20,
-                 thrash_gain=0.05, thrash_max=0.50, envelope="max"):
+                 thrash_gain=0.05, thrash_max=0.50, stage_share=0.0, envelope="max"):
         self.desc = descriptor
         self.n = [int(e) for e in descriptor.experts]
         nl = descriptor.n_layers
@@ -712,6 +717,7 @@ class DispatcherPolicy:
         self.gap_alpha = float(gap_alpha)
         self.thrash_gain = float(thrash_gain)
         self.thrash_max = float(thrash_max)
+        self.stage_share = min(0.90, max(0.0, float(stage_share)))
         self.envelope = envelope if envelope in ENVELOPES else "max"
         plan = ENVELOPES[self.envelope]
         self.budget_share = float(plan["budget_share"])
@@ -838,9 +844,11 @@ class DispatcherPolicy:
 
     # -- knobs the controller may move, one at a time -------------------------------------------------
     KNOBS = ("budget_share", "floor_share", "prefetch_depth", "tokens_per_pass",
-             "half_life", "margin", "pred_floor", "gap_alpha")
+             "half_life", "margin", "pred_floor", "gap_alpha", "stage_share")
 
     def get_knob(self, name):
+        if name == "half_life":
+            return self.half
         return getattr(self, name)
 
     def set_knob(self, name, value):
@@ -863,6 +871,8 @@ class DispatcherPolicy:
             self.pred_floor = min(1.0, max(0.0, float(value)))
         elif name == "gap_alpha":
             self.gap_alpha = min(1.0, max(0.0, float(value)))
+        elif name == "stage_share":
+            self.stage_share = min(0.90, max(0.0, float(value)))
         return self.get_knob(name)
 
     def budget(self):
@@ -897,8 +907,6 @@ class DispatcherPolicy:
             return out
         row = self.co_row[l]
         for e in range(self.n[l]):
-            if e in prev:
-                continue
             num = 0.0
             den = 0.0
             for a in prev:
@@ -936,92 +944,106 @@ class DispatcherPolicy:
             self.pred_sets[l] = set(merged)
 
     # -- scheduler -----------------------------------------------------------------------------------
-    def _schedule(self):
-        """Pick the resident set: expected value under the byte budget, with a floor and guards."""
-        nl = self.desc.n_layers
+    def _layer_caps(self):
+        """The budget split across layers by their weight mass: agnostic to count, size and top-k."""
+        total = sum(self.n[l] * self.desc.bytes_of(l) for l in range(self.desc.n_layers))
         budget = self.budget()
-        keep = set()
-        used = 0.0
+        if total <= 0.0:
+            return [0.0] * self.desc.n_layers
+        return [budget * (self.n[l] * self.desc.bytes_of(l)) / total
+                for l in range(self.desc.n_layers)]
 
-        # 1. Least-stale: a resident the last pass used, or one its own rhythm says is due, is kept.
+    def _schedule(self):
+        """Pick each layer's resident set: expected value under its byte cap, floor, guards."""
+        nl = self.desc.n_layers
+        caps = self._layer_caps()
+        left = self.swap_limit
+
         for l in range(nl):
+            b = self.desc.bytes_of(l)
+            stage_cap = caps[l]
+            cap = stage_cap * (1.0 - self.stage_share)
+            layer_keep = set()
+            spent = 0.0
+
+            # 1. Least-stale: a resident the last pass used, or one its own rhythm says is due.
             for e in range(self.n[l]):
                 if self.resident[l][e] and (e in self.protected[l] or self._imminent(l, e)):
-                    keep.add((l, e))
-                    used += self.desc.bytes_of(l)
+                    layer_keep.add(e)
+                    spent += b
 
-        # 2. A floor so a cold start cannot collapse: a share of the budget, split equally by layer,
-        #    filled by lifetime confidence rather than by the (empty) recent rate.
-        floor_bytes = self.floor_share * budget
-        per_layer = floor_bytes / nl if nl else 0.0
-        for l in range(nl):
-            spent = 0.0
-            took = 0
-            has_resident = any(self.resident[l])
+            # 2. Floor: a share of this layer's cap, filled by lifetime confidence, so a cold start
+            #    cannot collapse and a layer with no history still gets one slot if it can.
+            floor_b = self.floor_share * cap
+            floor_spent = 0.0
             order = sorted(range(self.n[l]), key=lambda e: (-self._prior(l, e), e))
             for e in order:
-                if spent >= per_layer:
+                if floor_spent >= floor_b:
                     break
-                b = self.desc.bytes_of(l)
-                if spent + b <= per_layer or (took == 0 and not has_resident):
-                    keep.add((l, e))
+                if floor_spent + b <= floor_b and e not in layer_keep:
+                    layer_keep.add(e)
+                    floor_spent += b
                     spent += b
-                    took += 1
-        used = sum(self.desc.bytes_of(l) for (l, _e) in keep)
+            if not layer_keep and order and b <= cap:
+                layer_keep.add(order[0])
+                spent += b
 
-        # 3. Fill the rest by expected value per byte, greedily.  For 0/1 weights with skips this is
-        #    at least half of the optimal set's value; every item in a layer has one size, so ties are
-        #    exact.  Deterministic tie-break (layer, expert).
-        cand = []
-        for l in range(nl):
+            # 3. Fill the rest of this layer by expected value per byte.  Deterministic tie-break.
+            cand = []
             for e in range(self.n[l]):
-                if (l, e) in keep:
-                    continue
-                d = self._density(l, e)
-                if d > 0.0:
-                    cand.append((d, l, e))
-        cand.sort(key=lambda x: (-x[0], x[1], x[2]))
-        for d, l, e in cand:
-            b = self.desc.bytes_of(l)
-            if used + b <= budget:
-                keep.add((l, e))
-                used += b
+                if e not in layer_keep:
+                    d = self._density(l, e)
+                    if d > 0.0:
+                        cand.append((d, e))
+            cand.sort(key=lambda x: (-x[0], x[1]))
+            for d, e in cand:
+                if spent + b <= cap:
+                    layer_keep.add(e)
+                    spent += b
 
-        # 4. Changes: at most `swap_limit`, a newcomer past the margin, never a protected resident.
-        evict = []
-        for l in range(nl):
-            for e in range(self.n[l]):
-                if self.resident[l][e] and (l, e) not in keep:
-                    evict.append((self._density(l, e), l, e))
-        evict.sort(key=lambda x: (x[0], x[1], x[2]))
-        admit = [(self._density(l, e), l, e) for (l, e) in keep if not self.resident[l][e]]
-        admit.sort(key=lambda x: (-x[0], x[1], x[2]))
-        pairs = min(len(evict), len(admit), self.swap_limit)
-        moved = 0
-        for j in range(pairs):
-            out_d, out_l, out_e = evict[j]
-            in_d, in_l, in_e = admit[j]
-            if in_d < self.margin * (1.0 + self.damper) * out_d:
-                break
-            self.resident[out_l][out_e] = 0
-            self.evicted[out_l][out_e] = self.clock
-            if self.pred[in_l].get(in_e, 0.0) > 0.0:
-                self.pred_admits += 1
-            self.resident[in_l][in_e] = 1
-            if self.evicted[in_l][in_e] >= 0:
-                g = self.gap[in_l][in_e] if self.gap[in_l][in_e] > 0.0 else self.half
-                if float(self.clock - self.evicted[in_l][in_e]) < g:
-                    self.thrash += 1.0
-                self.evicted[in_l][in_e] = -1
-            self.swaps += 1
-            moved += 1
-        # Anything left in `keep` that fits freely (no victim needed) is admitted too.
-        for (l, e) in keep:
-            if not self.resident[l][e] and moved < self.swap_limit:
-                self.resident[l][e] = 1
-                moved += 1
-                if self.pred[l].get(e, 0.0) > 0.0:
+            # 3b. Staging: the layer's remaining cap holds predicted experts on probation.  They are
+            #     in the same descriptor budget, so a wrong prediction costs a slot, never a stall.
+            if self.prefetch_depth > 0 and self.stage_share > 0.0 and not self.pred_gated:
+                preds = sorted(((self.pred[l].get(e, 0.0), e) for e in range(self.n[l])
+                                if e not in layer_keep and self.pred[l].get(e, 0.0) > 0.0),
+                               key=lambda x: (-x[0], x[1]))[:self.prefetch_depth]
+                for _p, e in preds:
+                    if spent + b <= stage_cap:
+                        layer_keep.add(e)
+                        spent += b
+
+            # 4. Changes inside the layer: at most the swap budget, newcomer past the margin.
+            evict = sorted((self._density(l, e), e) for e in range(self.n[l])
+                           if self.resident[l][e] and e not in layer_keep)
+            admit = sorted(((self._density(l, e), e) for e in layer_keep if not self.resident[l][e]),
+                           key=lambda x: (-x[0], x[1]))
+            for (out_d, out_e), (in_d, in_e) in zip(evict, admit):
+                if left <= 0:
+                    break
+                if in_d < self.margin * (1.0 + self.damper) * out_d:
+                    break
+                self.resident[l][out_e] = 0
+                self.evicted[l][out_e] = self.clock
+                if not self.pred_gated and self.pred[l].get(in_e, 0.0) > 0.0:
                     self.pred_admits += 1
+                self.resident[l][in_e] = 1
+                if self.evicted[l][in_e] >= 0:
+                    g = self.gap[l][in_e] if self.gap[l][in_e] > 0.0 else self.half
+                    if float(self.clock - self.evicted[l][in_e]) < g:
+                        self.thrash += 1.0
+                    self.evicted[l][in_e] = -1
+                self.swaps += 1
+                left -= 1
+
+            # 5. Free slots: admit the rest of the target while the layer's real occupancy fits.
+            cur = sum(b for e in range(self.n[l]) if self.resident[l][e])
+            for e in sorted(layer_keep):
+                if not self.resident[l][e] and cur + b <= stage_cap + 1e-9:
+                    self.resident[l][e] = 1
+                    cur += b
+                    if not self.pred_gated and self.pred[l].get(e, 0.0) > 0.0:
+                        self.pred_admits += 1
+
         self.damper = min(self.thrash_max, self.thrash * self.thrash_gain)
 
     # -- step ----------------------------------------------------------------------------------------
@@ -1103,8 +1125,6 @@ class DispatcherPolicy:
             rowt = self.co_row[l]
             for a in set(self.prev_ids[l]):
                 for e in cur:
-                    if e == a:
-                        continue
                     key = (a, e)
                     tab[key] = tab.get(key, 0.0) + 1.0
                 rowt[a] = rowt.get(a, 0.0) + len(cur)
@@ -1554,8 +1574,12 @@ def build_parser():
                    help="dispatcher resident budget in MiB (default: every expert fits)")
     p.add_argument("--floor-share", type=float, default=0.10,
                    help="dispatcher cold-start floor share of the budget (default 0.10)")
+    p.add_argument("--stage-share", type=float, default=0.0,
+                   help="dispatcher probation share of the budget (default 0, off)")
     p.add_argument("--heat-out", metavar="FILE", default=None,
                    help="write the dispatcher heat map as JSON after the run")
+    p.add_argument("--tune", action="store_true",
+                   help="let the dispatcher autotune one knob at a time, reverting on a loss")
     p.add_argument("--json", action="store_true", help="print the full report as JSON")
     return p
 
@@ -1572,13 +1596,16 @@ def make_policy(args, trace):
                                lookahead=args.lookahead, **common)
     if args.policy == "dispatcher":
         budget = None if args.budget_mib is None else args.budget_mib * 1024.0 * 1024.0
+        if budget is None and args.slots_per_layer is not None:
+            budget = slots * args.expert_row_bytes * trace.n_layers
         desc = descriptor_from_trace(trace, budget_bytes=budget,
                                      expert_row_bytes=args.expert_row_bytes,
                                      fetch_gbps=args.transfer_gbps,
                                      cpu_gflops=args.cpu_gflops,
                                      macs_per_expert=args.macs_per_expert)
-        pol = DispatcherPolicy(desc, half_life=args.half_life, swaps=args.swaps,
-                               floor_share=args.floor_share, envelope=args.envelope, **common)
+        pol = DispatcherPolicy(desc, half_life=args.half_life,
+                               floor_share=args.floor_share, stage_share=args.stage_share,
+                               envelope=args.envelope, **common)
         pol.set_knob("floor_share", args.floor_share)
         return pol
     return AdaptivePolicy(trace.n_layers, trace.n_experts, slots, half_life=args.half_life, **common)
@@ -1649,7 +1676,21 @@ def main(argv=None):
         costs.macs_by_layer = desc.macs_per_expert
         if args.tokens_per_step == 1.0:
             args.tokens_per_step = float(policy.tokens_per_pass)
-    rep = simulate(trace, policy, tail_skip=tail, tokens_per_step=args.tokens_per_step, costs=costs)
+    tuner = None
+    if args.tune and args.policy == "dispatcher":
+        tuner = Autotuner(policy, {
+            "half_life": [16, 64, 256],
+            "prefetch_depth": [0, 2, 8],
+            "floor_share": [0.02, 0.20],
+        }, window=64, band=0.02, max_waste=4)
+    rep = simulate(trace, policy, tail_skip=tail, tokens_per_step=args.tokens_per_step,
+                   costs=costs, tuner=tuner)
+    if tuner is not None:
+        rep["summary"]["autotune"] = {
+            "kept": tuner.kept, "wasted": tuner.wasted, "disabled": tuner.disabled,
+            "best_ms": tuner.best_ms, "history": tuner.history,
+            "final": {k: policy.get_knob(k) for k in ("half_life", "prefetch_depth", "floor_share")},
+        }
     if args.heat_out and args.policy == "dispatcher":
         from pathlib import Path as _P
         _P(args.heat_out).write_text(json.dumps(policy.heat_map(), indent=1), encoding="ascii")

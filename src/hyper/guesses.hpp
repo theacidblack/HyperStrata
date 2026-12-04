@@ -39,9 +39,13 @@ struct Gate {
     int seen[2] = {};
     long long rounds = 0;
     bool pays = true;
+    // STRATA_SPEC_FIXED=1: the block is asked whenever it may be.  No rate comparison and no round sampled
+    // to keep the side behind measured: the decision is the same whatever the measured times were.
+    const bool fixed = std::getenv("STRATA_SPEC_FIXED") != nullptr;
 
     bool ask() {
         ++rounds;
+        if (fixed) return true;
         if (seen[1] < 16) return true;
         if (seen[0] < 4) return false;
         const double with = tokens[1] * ms[0], without = tokens[0] * ms[1];   // the two rates, over one divisor
@@ -64,13 +68,16 @@ public:
 
     Gate gate;
 
-    /// A round begins.  `blocks`: the block may be asked in it.  Returns whether it is asked at all.
-    bool begin(bool blocks, const spec::DraftPolicy& policy) {
+    /// A round begins.  `blocks`: the block may be asked in it.  `depth`: the window's tokens while
+    /// STRATA_SPEC_FIXED is set; every guess the window allows is then taken, so the decisions and the row counts
+    /// are the same whatever the measured times were.  Returns whether it is asked at all.
+    bool begin(bool blocks, const spec::DraftPolicy& policy, int depth = spec::DraftPolicy::kMaxT) {
         ++round_;
         blocks_ = blocks;
         asked_ = 0;
         np_ = 0;
         sure_ = tokens_ = 1.0;
+        fixed_depth_ = std::max(1, depth);
         one_ = at_[1] ? ms_[1] : policy.cost_ms(1);   // a token alone is the measure, old or not
         return blocks && gate.ask();
     }
@@ -79,6 +86,7 @@ public:
     bool wants(int n) {
         const int to = n + 2;   // the window's tokens with this guess
         more_ = knows(to) ? std::clamp((ms_[to] - round_ms(to - 1)) / one_, 0.2, 0.8) : kUnmeasured;
+        if (fixed_) return to <= fixed_depth_;   // room in the window, no cost comparison
         // asking takes time too: not when a guess the block were sure of would not pay for it
         const double ask = measured_ && fresh(asked_at_) ? ask_ms_ : 0.0;
         return sure_ * round_ms(to - 1) > tokens_ * (more_ * one_ + ask);
@@ -92,6 +100,11 @@ public:
         ++asked_;
         if (np_ < spec::DraftPolicy::kMaxT) p_[np_++] = p;
         sure_ *= p;
+        if (fixed_) {
+            if (n + 2 > fixed_depth_) return false;   // still record the measurement above, for the trace
+            tokens_ += sure_;
+            return true;
+        }
         if (sure_ * round_ms(n + 1) <= tokens_ * more_ * one_) return false;
         tokens_ += sure_;
         return true;
@@ -123,6 +136,10 @@ private:
     // what a round with a window of t tokens takes: as measured, or a token more than the next shorter one
     double round_ms(int t) const { return t <= 1 ? one_ : knows(t) ? ms_[t] : round_ms(t - 1) + kUnmeasured * one_; }
 
+    // STRATA_SPEC_FIXED=1: every guess the window allows is taken, so a round's decisions do not depend on the
+    // measured times.  Off by default: the cost rules above stand as they were.
+    const bool fixed_ = std::getenv("STRATA_SPEC_FIXED") != nullptr;
+    int fixed_depth_ = spec::DraftPolicy::kMaxT;     // the window's tokens this round (begin())
     long long round_ = 0;                            // the first is 1
     double ms_[spec::DraftPolicy::kMaxT + 1] = {};   // a round's time by its window's tokens
     long long at_[spec::DraftPolicy::kMaxT + 1] = {};   // the round that time is of; 0: none yet

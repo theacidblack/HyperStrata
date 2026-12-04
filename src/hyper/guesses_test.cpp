@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <functional>
 #include <random>
+#include <string>
+#include <vector>
 
 using strata::poly::Guesses;
 using strata::spec::DraftPolicy;
@@ -136,10 +138,60 @@ Cases cases() {
     return c;
 }
 
+// STRATA_SPEC_FIXED: whether the flag is set for the next Guesses or Gate that is constructed.
+void set_fixed(bool on) {
+#if defined(_MSC_VER)
+    _putenv_s("STRATA_SPEC_FIXED", on ? "1" : "");
+#else
+    if (on) setenv("STRATA_SPEC_FIXED", "1", 1);
+    else unsetenv("STRATA_SPEC_FIXED");
+#endif
+}
+
+// Every decision a round makes, as a string: 'A'/'a' for begin(), then 'W'/'w' per wants() and 'T'/'t' per takes().
+// The machine times are round_ms(round); p is the block's confidence in each guess.
+std::string decisions(const Machine& m, int depth, int rounds, double p) {
+    Guesses g;
+    DraftPolicy policy(8);
+    std::string out;
+    for (int i = 0; i < rounds; ++i) {
+        out += g.begin(true, policy, depth) ? 'A' : 'a';
+        int n_d = 0;
+        while (n_d < depth - 1) {
+            const bool want = g.wants(n_d);
+            out += want ? 'W' : 'w';
+            if (!want) break;
+            const double asked = m.ask * m.slow_ask(i);
+            const bool took = g.takes(n_d, p, asked);
+            out += took ? 'T' : 't';
+            if (!took) break;
+            ++n_d;
+        }
+        const int t = 1 + n_d;
+        const double ms = m.one * (1.0 + m.step * (t - 1)) * m.slow(i) + m.ask * m.slow_ask(i);
+        policy.observe(false, t, n_d, 0, g.end(t, t, ms, false));
+    }
+    return out;
+}
+
+// The two machines differ only in what asking the block costs, which no fixed decision may look at.
+const Machine kCheap = [] {
+    Machine m;
+    m.ask = 3.0;
+    return m;
+}();
+const Machine kDearAsk = [] {
+    Machine m;
+    m.ask = 400.0;
+    m.slow = [](long long r) { return r % 5 == 0 ? 9.0 : 1.0; };
+    return m;
+}();
+
 }  // namespace
 
 #ifndef GUESSES_TEST_NO_MAIN
 int main() {
+    set_fixed(false);   // the existing cases are the flag-off path: unset, cost-driven as they always were
     const Cases c = cases<Guesses>();
 #if defined(_MSC_VER)
     _putenv_s("STRATA_SPEC_TRACE", "1");
@@ -166,6 +218,38 @@ int main() {
     check(c.after_ask > 0.9 * c.steady, "nor does one stalled ask", c.after_ask);
     check(c.after_cold > 0.9 * c.steady, "they begin when windows begin to pay", c.after_cold);
     check(c.dear_rate > 0.97 * alone, "where a window does not pay, looking again costs under 3%", c.dear_rate / alone);
+    // STRATA_SPEC_FIXED: the same round times make every guess and every decision; without it they do not.
+    {
+        set_fixed(false);
+        const std::string off_cheap = decisions(kCheap, 8, 400, 0.9);
+        const std::string off_dear = decisions(kDearAsk, 8, 400, 0.9);
+        set_fixed(true);
+        const std::string on_cheap = decisions(kCheap, 8, 400, 0.9);
+        const std::string on_dear = decisions(kDearAsk, 8, 400, 0.9);
+        set_fixed(false);
+        check(off_cheap != off_dear, "flag off: measured ask time changes the decisions", 1.0);
+        check(on_cheap == on_dear, "STRATA_SPEC_FIXED: measured time changes no decision",
+              double(on_cheap.size()));
+        check(on_cheap.find('w') == std::string::npos && on_cheap.find('t') == std::string::npos,
+              "STRATA_SPEC_FIXED: every guess the window allows is taken", 1.0);
+    }
+    // The fixed depth is the window's own: a window of N tokens offers exactly N-1 guesses.
+    {
+        set_fixed(true);
+        for (int n : {2, 3, 4, 8}) {
+            Guesses g;
+            DraftPolicy policy(8);
+            const bool ask = g.begin(true, policy, n);
+            int offered = 0;
+            while (offered < n - 1 && g.wants(offered)) {
+                if (!g.takes(offered, 0.9, 3.0)) break;
+                ++offered;
+            }
+            g.end(1 + offered, 1 + offered, 18.0, false);
+            check(ask && offered == n - 1, "a fixed window of N offers N-1 guesses", offered);
+        }
+        set_fixed(false);
+    }
     std::printf("guesses_test: %d checks passed\n", checks);
     return 0;
 }

@@ -4,11 +4,16 @@
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import io
 import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -178,6 +183,125 @@ class OneRunLock(unittest.TestCase):
             again = AB.acquire_lock(tmp)
             self.assertIsNotNone(again)
             AB.release_lock(again)
+
+
+FAKE_ENGINE = '''import os
+log = os.environ.get("FAKE_ENV_LOG")
+if log:
+    with open(log, "a", encoding="ascii") as handle:
+        handle.write("%s %s\\n" % (os.environ.get("STRATA_SPEC_FIXED", "<unset>"),
+                                   os.environ.get("STRATA_FREEZE_EXPERTS", "<unset>")))
+print("TEL reqend id=1 dec_tok=250 dec_ms=1000 draft_acc=0.9 steps=100")
+print("lookup: 41 proposals, 33 accepted (80%), 3.3 tokens/step")
+'''
+
+
+def _arm_args():
+    return types.SimpleNamespace(samples=1, context=131072, seed=1, max_new=8, timeout=60)
+
+
+class FrozenPair(unittest.TestCase):
+    def test_both_variables_are_set_on_every_arm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "env.txt"
+            engine = root / "fake_engine.py"
+            engine.write_text(FAKE_ENGINE, encoding="ascii")
+            os.environ["FAKE_ENV_LOG"] = str(log)
+            try:
+                env = AB.frozen_env()
+                for arm in (("base", []), ("plus", ["--no-draft"])):
+                    samples = AB.run_arm(engine, "model.gguf", [1, 2], arm, _arm_args(),
+                                         env=env)
+                    self.assertIsNotNone(samples[0])
+            finally:
+                del os.environ["FAKE_ENV_LOG"]
+            lines = log.read_text(encoding="ascii").splitlines()
+            self.assertEqual(lines, ["1 1", "1 1"])
+
+    def test_a_caller_value_other_than_one_is_refused_by_name(self):
+        with self.assertRaises(ValueError) as caught:
+            AB.frozen_env({"STRATA_SPEC_FIXED": "0"})
+        self.assertIn("STRATA_SPEC_FIXED", str(caught.exception))
+        self.assertIn("'0'", str(caught.exception))
+        with self.assertRaises(ValueError) as caught:
+            AB.frozen_env({"STRATA_FREEZE_EXPERTS": "true"})
+        self.assertIn("STRATA_FREEZE_EXPERTS", str(caught.exception))
+        self.assertIn("'true'", str(caught.exception))
+
+    def test_main_refuses_a_wrong_pair_before_any_run(self):
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {"STRATA_SPEC_FIXED": "0"}, clear=False):
+            with contextlib.redirect_stderr(stderr):
+                code = AB.main(["--bin", "missing.exe", "--model", "m.gguf",
+                                "--arm", "base"])
+        self.assertEqual(code, 2)
+        self.assertIn("STRATA_SPEC_FIXED", stderr.getvalue())
+        self.assertIn("'0'", stderr.getvalue())
+
+
+class ParsedEngineFields(unittest.TestCase):
+    def test_lookup_counts_and_tokens_step_are_attached(self):
+        got = AB.parse_answer(TEL_EQ.replace("draft_acc=0.7765", "") + "\n" + LOOKUP_LINE)
+        self.assertEqual(got["accepted"], 33)
+        self.assertEqual(got["offered"], 41)
+        self.assertAlmostEqual(got["accept_pct"], 80.0, places=6)
+        self.assertAlmostEqual(got["tokens_step"], 3.2, places=6)
+        self.assertAlmostEqual(got["accepted_per_round"], 3.2, places=6)
+
+    def test_expert_hit_rate_is_read_when_printed(self):
+        got = AB.parse_engine_line(ONCE_LINE)
+        self.assertAlmostEqual(got["hit_rate"], 91.0, places=6)
+        self.assertEqual(got["accepted"], 190)
+        self.assertEqual(got["offered"], 240)
+
+    def test_missing_tokens_step_stays_pending(self):
+        got = AB.parse_answer("TEL reqend id=1 dec_tok=250 dec_ms=1000 draft_acc=0.9")
+        self.assertIsNone(got["tokens_step"])
+        summary = AB.summarize([got])
+        self.assertIsNone(summary["tokens_step"])
+        self.assertEqual(AB._fmt(summary["tokens_step"]), "PENDING")
+
+
+class BuildIdentity(unittest.TestCase):
+    def test_header_carries_the_hash_and_mtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "hyper.exe"
+            binary.write_bytes(b"fake engine bytes")
+            os.utime(binary, (2000.0, 2000.0))
+            info = AB.binary_info(binary)
+            self.assertEqual(info["sha256"], hashlib.sha256(b"fake engine bytes").hexdigest())
+            header = AB.header_text(info, AB.frozen_env({}))
+            self.assertIn(info["sha256"], header)
+            self.assertIn("mtime", header)
+            self.assertIn(info["mtime_text"], header)
+            self.assertIn("STRATA_SPEC_FIXED=1", header)
+            self.assertIn("STRATA_FREEZE_EXPERTS=1", header)
+
+    def test_stale_binary_names_the_newer_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src" / "hyper" / "arch" / "qwen4"
+            src.mkdir(parents=True)
+            newest = src / "qwen4_new.cu"
+            newest.write_text("// newer\n", encoding="ascii")
+            binary = root / "hyper.exe"
+            binary.write_bytes(b"x")
+            os.utime(binary, (1000.0, 1000.0))
+            os.utime(newest, (3000.0, 3000.0))
+            stale, why = AB.stale_binary(binary, root / "src" / "hyper")
+            self.assertTrue(stale)
+            self.assertIn("qwen4_new.cu", why)
+
+    def test_report_shows_the_frozen_pair(self):
+        summary = AB.summarize([AB.parse_answer(TEL_EQ)])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            AB.report([("base", summary, "BASE")], info=AB.binary_info(__file__),
+                      env=AB.frozen_env({}))
+        text = out.getvalue()
+        self.assertIn("frozen", text)
+        self.assertIn("yes", text)
 
 
 if __name__ == "__main__":

@@ -19,14 +19,22 @@ Rules this tool keeps:
   prints it, else the engine's per-request line.  Wall time is never turned into a token rate.
 * ``--samples`` answers per arm (default 8) give median, p10 and p90.  A difference is called
   only when the medians clear ``--band`` percent (default 5).  Otherwise it is a TIE.
-* The binary is opened and run, never written.  A binary older than the newest ``src/hyper/*.cpp``
-  is refused (stale-binary guard), as is a run without a model, or a second concurrent run.
+* Every arm runs with ``STRATA_SPEC_FIXED=1`` and ``STRATA_FREEZE_EXPERTS=1``.  Without both, the
+  speculative policy picks its windows from measured milliseconds and the same binary, prompt and
+  seed diverge, so a mixed pair is not a comparison.  A caller who sets either to another value is
+  refused before any arm runs.
+* The result header names the exact build: the binary's mtime and the sha256 of its bytes.
+* The binary is opened and run, never written.  A binary older than the newest source under
+  ``src/hyper`` is refused (stale-binary guard), as is a run without a model, or a second
+  concurrent run.
+* Missing engine fields stay PENDING.  Nothing is derived from wall time.
 
 Exit codes: 0 report printed, 2 refused before a run, 1 the run itself failed.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import shlex
@@ -34,6 +42,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -41,6 +50,8 @@ WORKSPACE = HERE.parents[1]
 DEFAULT_PROMPT = WORKSPACE / "livetesting" / "prompts" / "archive" / "PROMPTS-2026-10-18-rts-v1.md"
 DEFAULT_SRC = WORKSPACE / "dev" / "src" / "hyper"
 LOCK_NAME = "qwen4_ab.lock"
+FROZEN_VARS = ("STRATA_SPEC_FIXED", "STRATA_FREEZE_EXPERTS")
+SOURCE_SUFFIXES = (".cpp", ".cu", ".cuh", ".c", ".hpp", ".h")
 
 
 # --------------------------------------------------------------------------- log parsing
@@ -66,11 +77,53 @@ _GENERATED = re.compile(
     r"generated\s+(\d+)\s+tokens?\s+in\s+([\d.]+)\s*ms\s*\(([\d.]+)\s*tok/s\)", re.I
 )
 # "lookup: 41 proposals, 33 accepted (80%), 3.2 tokens/step"
-_LOOKUP = re.compile(r"([\d.]+)\s+tokens?/step", re.I)
+_LOOKUP = re.compile(
+    r"lookup:\s*(\d+)\s+proposals,\s*(\d+)\s+accepted\s*\(([\d.]+)%\)"
+    r"(?:,\s*([\d.]+)\s+tokens?/step)?",
+    re.I,
+)
+# "3.2 tokens/step", when the lookup line is older or partial
+_TOKENS_STEP = re.compile(r"([\d.]+)\s+tokens?/step", re.I)
+# "experts from VRAM 91.0%": the expert cache's hit rate, printed by the one-shot line
+_EXPERT_HIT = re.compile(r"experts\s+from\s+VRAM\s+([\d.]+)\s*%", re.I)
 
 
 def _num(text):
     return float(text) if "." in text else int(text)
+
+
+def _accept_pct(acceptance):
+    return None if acceptance is None else float(acceptance) * 100.0
+
+
+def parse_lookup(line):
+    """One "lookup: ... proposals ... accepted ... tokens/step" line -> its fields, or None.
+
+    ``tokens_step`` and ``accepted_per_round`` are the same printed ratio; both names exist because
+    the log and the bench table use different words for it.
+    """
+    m = _LOOKUP.search(line)
+    if m:
+        offered, accepted, pct, per_step = m.groups()
+        value = float(per_step) if per_step is not None else None
+        return {
+            "offered": int(offered),
+            "accepted": int(accepted),
+            "accept_pct": float(pct),
+            "tokens_step": value,
+            "accepted_per_round": value,
+        }
+    m = _TOKENS_STEP.search(line)
+    if m:
+        value = float(m.group(1))
+        return {
+            "offered": None,
+            "accepted": None,
+            "accept_pct": None,
+            "tokens_step": value,
+            "accepted_per_round": value,
+        }
+    return None
 
 
 def parse_tel_reqend(line):
@@ -99,12 +152,20 @@ def parse_tel_reqend(line):
         steps = fields.get("steps")
         if steps and steps > 0:
             tokens_step = float(dec_tok) / float(steps)
+    accepted = fields.get("draft_ok", fields.get("draft_accepted", fields.get("accepted")))
+    offered = fields.get("draft_n", fields.get("draft_offered", fields.get("offered")))
+    hit_rate = fields.get("hit_rate", fields.get("expert_hit", fields.get("hit_pct")))
     return {
         "tps": float(dec_tok) / float(dec_ms) * 1000.0,
         "dec_tok": int(dec_tok),
         "dec_ms": float(dec_ms),
         "acceptance": acceptance,
+        "accept_pct": _accept_pct(acceptance),
+        "accepted": int(accepted) if accepted is not None else None,
+        "offered": int(offered) if offered is not None else None,
         "tokens_step": float(tokens_step) if tokens_step is not None else None,
+        "accepted_per_round": float(tokens_step) if tokens_step is not None else None,
+        "hit_rate": float(hit_rate) if hit_rate is not None else None,
         "source": "TEL reqend",
     }
 
@@ -119,31 +180,50 @@ def parse_engine_line(line):
     m = _SERVE.search(line)
     if m:
         generated, _ms, rate, accepted, offered = m.groups()
+        acceptance = (float(accepted) / float(offered)) if accepted and offered and int(offered) else None
         return {
             "tps": float(rate),
             "dec_tok": int(generated),
-            "acceptance": (float(accepted) / float(offered)) if accepted and offered and int(offered) else None,
+            "acceptance": acceptance,
+            "accept_pct": _accept_pct(acceptance),
+            "accepted": int(accepted) if accepted else None,
+            "offered": int(offered) if offered else None,
             "tokens_step": None,
+            "accepted_per_round": None,
+            "hit_rate": None,
             "source": "engine line",
         }
     m = _ONCE.search(line)
     if m:
         generated, rate, _finish, accepted, offered = m.groups()
+        acceptance = (float(accepted) / float(offered)) if offered and int(offered) else None
+        hit = _EXPERT_HIT.search(line)
         return {
             "tps": float(rate),
             "dec_tok": int(generated),
-            "acceptance": (float(accepted) / float(offered)) if offered and int(offered) else None,
+            "acceptance": acceptance,
+            "accept_pct": _accept_pct(acceptance),
+            "accepted": int(accepted),
+            "offered": int(offered),
             "tokens_step": None,
+            "accepted_per_round": None,
+            "hit_rate": float(hit.group(1)) if hit else None,
             "source": "engine line",
         }
     m = _GENERATED.search(line)
     if m:
         generated, _ms, rate = m.groups()
+        hit = _EXPERT_HIT.search(line)
         return {
             "tps": float(rate),
             "dec_tok": int(generated),
             "acceptance": None,
+            "accept_pct": None,
+            "accepted": None,
+            "offered": None,
             "tokens_step": None,
+            "accepted_per_round": None,
+            "hit_rate": float(hit.group(1)) if hit else None,
             "source": "engine line",
         }
     return None
@@ -152,8 +232,9 @@ def parse_engine_line(line):
 def parse_answer(text):
     """The whole output of one answer -> one sample dict, or None.
 
-    TEL reqend wins when present.  The per-request line is the fallback.  Tokens a step is
-    attached from a "lookup: ... X tokens/step" line when the TEL line does not carry it.
+    TEL reqend wins when present.  The per-request line is the fallback.  The repeat lookup's
+    counts and tokens/step, and the expert hit rate, are attached when printed; a field the engine
+    did not print stays None and is reported as PENDING.
     """
     lines = text.splitlines()
     telems = [parse_tel_reqend(line) for line in lines]
@@ -164,32 +245,48 @@ def parse_answer(text):
         dec_tok = sum(s["dec_tok"] for s in telems)
         dec_ms = sum(s["dec_ms"] for s in telems)
         last = telems[-1]
-        tokens_step = last["tokens_step"]
-        if tokens_step is None:
-            for line in lines:
-                m = _LOOKUP.search(line)
-                if m:
-                    tokens_step = float(m.group(1))
-        return {
+        sample = {
             "tps": (float(dec_tok) / dec_ms * 1000.0) if dec_ms > 0 else None,
             "dec_tok": dec_tok,
             "dec_ms": dec_ms,
             "acceptance": last["acceptance"],
-            "tokens_step": tokens_step,
+            "accept_pct": last["accept_pct"],
+            "accepted": last["accepted"],
+            "offered": last["offered"],
+            "tokens_step": last["tokens_step"],
+            "accepted_per_round": last["accepted_per_round"],
+            "hit_rate": last["hit_rate"],
             "source": "TEL reqend",
         }
+        _attach_lookup(sample, lines)
+        return sample
     engine = None
     for line in lines:
         got = parse_engine_line(line)
         if got is not None:
             engine = got
     if engine is not None:
-        for line in lines:
-            m = _LOOKUP.search(line)
-            if m:
-                engine["tokens_step"] = float(m.group(1))
+        _attach_lookup(engine, lines)
         return engine
     return None
+
+
+def _attach_lookup(sample, lines):
+    """Fill the lookup's counts and tokens/step from its line when the main line lacks them.
+
+    A main line's own acceptance (MTP drafts) outranks the repeat lookup's, because the two count
+    different proposals; the lookup then contributes only its tokens/step.
+    """
+    for line in lines:
+        got = parse_lookup(line)
+        if got is None:
+            continue
+        keys = ["tokens_step", "accepted_per_round"]
+        if sample.get("acceptance") is None:
+            keys += ["accepted", "offered", "accept_pct"]
+        for key in keys:
+            if sample.get(key) is None and got.get(key) is not None:
+                sample[key] = got[key]
 
 
 # --------------------------------------------------------------------------- statistics and verdict
@@ -226,14 +323,63 @@ def stale_binary(binary, src_dir):
     src_dir = Path(src_dir)
     if not binary.exists():
         return True, "the binary does not exist: %s" % binary
-    sources = list(src_dir.glob("*.cpp")) if src_dir.exists() else []
+    sources = []
+    if src_dir.exists():
+        sources = [p for p in src_dir.rglob("*")
+                   if p.is_file() and p.suffix.lower() in SOURCE_SUFFIXES]
     if not sources:
-        return False, "no src/hyper/*.cpp to compare against"
+        return False, "no source under src/hyper to compare against"
     newest = max(sources, key=lambda p: p.stat().st_mtime)
     if binary.stat().st_mtime < newest.stat().st_mtime:
         return True, ("the binary is older than %s (%.0f s); rebuild before a speed claim"
                       % (newest.name, newest.stat().st_mtime - binary.stat().st_mtime))
     return False, "binary newer than the newest source"
+
+
+def frozen_env(environ=None):
+    """-> the environment every arm runs under, with both freeze switches forced to "1".
+
+    A caller value other than "1" is refused by name: one frozen arm and one unfrozen arm are not
+    a comparison, so the run must stop before the first answer rather than produce a mixed pair.
+    """
+    env = dict(os.environ if environ is None else environ)
+    for name in FROZEN_VARS:
+        value = env.get(name)
+        if value is not None and value != "1":
+            raise ValueError("%s is set to %r; every A/B arm needs %s=1, so a mixed pair is "
+                             "refused" % (name, value, name))
+    for name in FROZEN_VARS:
+        env[name] = "1"
+    return env
+
+
+def binary_info(binary):
+    """-> the exact build's path, size, mtime (raw and readable) and sha256 of its bytes."""
+    path = Path(binary)
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    stat = path.stat()
+    return {
+        "path": str(path),
+        "size": stat.st_size,
+        "mtime": stat.st_mtime,
+        "mtime_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime)),
+        "sha256": digest.hexdigest(),
+    }
+
+
+def header_text(info, env):
+    """The result header: the freeze pair and the exact build a result names."""
+    return "\n".join([
+        "binary: %s" % info["path"],
+        "binary mtime: %s (%.0f), size %d bytes"
+        % (info["mtime_text"], info["mtime"], info["size"]),
+        "binary sha256: %s" % info["sha256"],
+        "frozen pair: STRATA_SPEC_FIXED=%s STRATA_FREEZE_EXPERTS=%s"
+        % (env.get("STRATA_SPEC_FIXED"), env.get("STRATA_FREEZE_EXPERTS")),
+    ])
 
 
 def acquire_lock(directory=None):
@@ -320,13 +466,20 @@ def _default_tokenizer():
     return None
 
 
-def run_arm(binary, model, ids, arm, args):
+def _invocation(binary):
+    """-> the argv prefix for the binary.  A .py file is the fake engine, run by this interpreter."""
+    path = Path(binary)
+    if path.suffix.lower() == ".py":
+        return [sys.executable, str(path)]
+    return [str(path)]
+
+
+def run_arm(binary, model, ids, arm, args, env=None):
     """Run the arm's N answers in sequence, one fresh process each, and collect samples."""
     _name, flags = arm
     samples = []
     for rep in range(args.samples):
-        cmd = [
-            str(binary),
+        cmd = _invocation(binary) + [
             "--model", str(model),
             "--max-context", str(args.context),
             "--seed", str(args.seed + rep),
@@ -334,7 +487,8 @@ def run_arm(binary, model, ids, arm, args):
             "--max-new", str(args.max_new),
         ] + list(flags)
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout,
+                                  env=env)
         except (OSError, subprocess.TimeoutExpired) as exc:
             print("arm %s answer %d: %s" % (arm[0], rep + 1, exc), file=sys.stderr)
             samples.append(None)
@@ -353,6 +507,10 @@ def summarize(samples):
     values = [s["tps"] for s in samples if s and s.get("tps") is not None]
     steps = [s["tokens_step"] for s in samples if s and s.get("tokens_step") is not None]
     accepts = [s["acceptance"] for s in samples if s and s.get("acceptance") is not None]
+    accept_pcts = [s["accept_pct"] for s in samples if s and s.get("accept_pct") is not None]
+    accepted = [s["accepted"] for s in samples if s and s.get("accepted") is not None]
+    offered = [s["offered"] for s in samples if s and s.get("offered") is not None]
+    hits = [s["hit_rate"] for s in samples if s and s.get("hit_rate") is not None]
     return {
         "n": len(values),
         "median": statistics.median(values) if values else None,
@@ -360,17 +518,44 @@ def summarize(samples):
         "p90": percentile(values, 90) if values else None,
         "tokens_step": statistics.median(steps) if steps else None,
         "acceptance": statistics.median(accepts) if accepts else None,
+        "accept_pct": statistics.median(accept_pcts) if accept_pcts else None,
+        "accepted": statistics.median(accepted) if accepted else None,
+        "offered": statistics.median(offered) if offered else None,
+        "hit_rate": statistics.median(hits) if hits else None,
         "source": next((s["source"] for s in samples if s), None),
     }
 
 
 def _fmt(value, digits=2):
-    return "-" if value is None else ("%." + str(digits) + "f") % value
+    """A number, or PENDING when the engine did not print it.  Never a value from wall time."""
+    return "PENDING" if value is None else ("%." + str(digits) + "f") % value
 
 
-def report(rows):
-    """rows: list of (name, summary, verdict).  One stable table, ASCII only."""
-    head = ("arm", "median t/s", "p10", "p90", "tok/step", "accept", "verdict")
+def _accept_count(summary):
+    if summary["accepted"] is None and summary["offered"] is None:
+        return None
+    accepted = "-" if summary["accepted"] is None else "%d" % summary["accepted"]
+    offered = "-" if summary["offered"] is None else "%d" % summary["offered"]
+    return "%s/%s" % (accepted, offered)
+
+
+def _frozen_label(env):
+    if env and all(env.get(name) == "1" for name in FROZEN_VARS):
+        return "yes"
+    return "NO"
+
+
+def report(rows, info=None, env=None):
+    """rows: list of (name, summary, verdict).  One stable table, ASCII only.
+
+    The frozen column is the same on every arm by construction; it is printed so a result is
+    visibly comparable with another arm.
+    """
+    if info is not None:
+        print(header_text(info, env or {}))
+        print()
+    head = ("arm", "median t/s", "p10", "p90", "tok/step", "acc", "accept %", "hit %",
+            "frozen", "verdict")
     body = []
     for name, s, decision in rows:
         body.append((
@@ -379,7 +564,10 @@ def report(rows):
             _fmt(s["p10"]),
             _fmt(s["p90"]),
             _fmt(s["tokens_step"], 2),
-            _fmt(s["acceptance"] * 100.0 if s["acceptance"] is not None else None, 1),
+            _accept_count(s) or "PENDING",
+            _fmt(s["accept_pct"], 1),
+            _fmt(s["hit_rate"], 1),
+            _frozen_label(env),
             decision,
         ))
     widths = [max(len(str(head[i])), *(len(str(r[i])) for r in body)) for i in range(len(head))]
@@ -421,11 +609,18 @@ def main(argv=None):
     except ValueError as exc:
         ap.error(str(exc))
 
+    try:
+        env = frozen_env()
+    except ValueError as exc:
+        print("refused: %s" % exc, file=sys.stderr)
+        return 2
+
     binary = Path(args.bin)
     stale, why = stale_binary(binary, args.src_dir)
     if stale:
         print("refused: %s" % why, file=sys.stderr)
         return 2
+    info = binary_info(binary)
 
     prompt_path = Path(args.prompt_file)
     if not prompt_path.is_file():
@@ -454,7 +649,7 @@ def main(argv=None):
         baseline = None
         for arm in arms:
             print("running arm %s (%d answers)..." % (arm[0], args.samples), file=sys.stderr)
-            samples = run_arm(binary, args.model, ids, arm, args)
+            samples = run_arm(binary, args.model, ids, arm, args, env=env)
             summary = summarize(samples)
             if baseline is None:
                 baseline = summary["median"]
@@ -465,7 +660,7 @@ def main(argv=None):
     finally:
         release_lock(lock)
 
-    report(rows)
+    report(rows, info=info, env=env)
     return 0
 
 

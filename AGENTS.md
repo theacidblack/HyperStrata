@@ -10,13 +10,14 @@ the symptom, the cause and the action.
 
 ## What you are setting up
 
-HyperStrata is one CUDA engine, `hyper`, for three model families on one PC:
+HyperStrata is one CUDA engine, `hyper`, for four model families on one PC:
 
 | family | model |
 | --- | --- |
 | Qwen3.6 | Qwen3.6-35B-A3B and its distills, such as Cyber-Tiel Coder |
 | Flint | Flint 40B-A2.5B |
 | Inkling 2 | Inkling-2-Mini |
+| Qwen4 | Qwen4-35B-A3B (the primary model since 2026-12-04) |
 
 The engine serves GGUF files. A Python server in `serve/` starts it and exposes the OpenAI and
 Anthropic APIs on `127.0.0.1:8080`. The lab is the normal entry point: `hyper_lab.bat` on Windows, `hyper_lab.sh` on Linux. It runs
@@ -26,7 +27,7 @@ The target is an NVIDIA card with 8 GB VRAM and 32 GB of RAM. A larger card work
 
 The engine core is experimental. Never describe it to the user as stable, finished or
 production-ready. Flags, run-config fields and environment names can change between builds;
-performance belongs to one binary and one arch; only the three families above are supported.
+performance belongs to one binary and one arch; only the four families above are supported.
 Say "experimental" when you report status, and keep "works" tied to the verification matrix for
 that arch rather than to a feature you saw once.
 
@@ -52,7 +53,9 @@ that arch rather than to a feature you saw once.
 One change belongs to one arch. This is not a style note; it is the support model.
 
 - Each arch owns its files. Today: `src/hyper/qwen35.cpp` (Qwen3.6 and its distills),
-  `src/hyper/flint.cpp`, `src/hyper/inkling2.cpp` and `src/hyper/inkling2.cu`.
+  `src/hyper/flint.cpp`, `src/hyper/inkling2.cpp` and `src/hyper/inkling2.cu`, and
+  `src/hyper/qwen4.cpp`/`qwen4.hpp` with its own `qwen4_hc`, `qwen4_ple`, `qwen4_qsa` and
+  `qwen4_attend_mask` files.
 - Each arch has one row in the single registry per layer: the family table in
   `src/hyper/engine.cpp`, `serve/archs.py`, and `launcher/legacy/lab/archs.ps1`.
 - Shared code may branch on an arch only through that table. A second `if (name == "...")` on
@@ -68,7 +71,7 @@ One change belongs to one arch. This is not a style note; it is the support mode
 - An optimization belongs to one arch until proven otherwise. Claim it with a same-binary A/B on
   that arch, and show the other arches did not drop. A number measured on one arch is never
   quoted for another. Unmeasured stays PENDING.
-- One binary, three engines. `hyper.exe` is a thin host: CLI, config, the chosen unit, the serve
+- One binary, four engines. `hyper.exe` is a thin host: CLI, config, the chosen unit, the serve
   protocol, logging and metrics. Each arch is a self-contained unit under its own directory with
   its loader, read and decode path, KV rules, drafter policy, tuning constants and tests.
 - The shared layer is primitives only: `src/kernels`, `src/platform`, the GGUF reader, the
@@ -245,11 +248,12 @@ When the user has no interactive desktop, use the manual config in
 Ask the user for the folder that holds their GGUF files. Do not scan the whole disk.
 
 The lab can scan it: Models -> `O`, then add the folder. It reads each GGUF header and adds only
-the three supported families:
+the four supported families:
 
 - Qwen3.6: header `qwen35moe` or `clover_moe` (Cyber-Tiel is a `qwen35moe` distill)
 - Flint: header `flint`
 - Inkling 2: header `inkling2` or `inkling2_loop`
+- Qwen4: header `qwen4exp`
 
 The 24-layer `inkling2_loop` file is the same family in its loop layout; the lab accepts it and
 the engine loads it through the Inkling 2 unit. A file with another architecture is skipped.

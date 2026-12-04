@@ -40,6 +40,7 @@ A compiled test can also be run by `ctest -C Release -L suite`.
 | `edge/gguf_corrupt_test.py` | empty, bad magic, v2, truncated and empty-bodied GGUF files are refused by name |
 | `isa/isa_floor_test.py` | the four CPU floors, the CMake switch, the define, the probe cap and the reported string agree |
 | `arch/registry_parity_test.py` | the three families have one row each in engine, server and lab, with the same arch strings, KV formats and picture support |
+| `arch/inkling2_loop_layout_test.py` | `inkling2_loop` is registered, resolved and read as the Inkling 2 loop layout, and ARCHITECTURE.md says so |
 | `arch/vision_registry_test.cpp` | which architectures accept `--mmproj`, which refuse it by name, and that no projector leaves every text path unchanged |
 | `speed/perf_model_test.py` | a speed target sits under the card's memory ceiling; the q8_0/q4_0 ratio is the level ratio |
 | `prod/docs_contract_test.py` | every lane is documented with its toolkit window, and a dropped lane is not offered again |

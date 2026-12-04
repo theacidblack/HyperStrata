@@ -44,16 +44,32 @@ The engine runs four model arches. Each is a unit with its own files.
 | --- | --- | --- | --- |
 | Qwen3.6 | `qwen35moe` | `clover_moe`; family names `qwen36`, `tiel36` | `src/hyper/qwen35.cpp`, `qwen35.hpp` |
 | Flint | `flint` | - | `src/hyper/flint.cpp`, `flint.hpp` |
-| Inkling 2 | `inkling2` | - (the 24-layer `inkling2_loop` file is refused) | `src/hyper/inkling2.cpp`, `inkling2.hpp`, `inkling2.cu`, `inkling2_kernels.hpp` |
+| Inkling 2 | `inkling2` | `inkling2_loop` (the same family's 24-layer loop layout) | `src/hyper/inkling2.cpp`, `inkling2.hpp`, `inkling2.cu`, `inkling2_kernels.hpp` |
 | Qwen4 | `qwen4exp` | family name `qwen4` | `src/hyper/qwen4.cpp`, `qwen4.hpp`, `qwen4_hc.cu`, `qwen4_ple.cpp`, `qwen4_qsa.cpp` |
 
 `src/hyper` also holds the host: `main.cpp` (CLI, config, serve loop) and `engine.cpp` /
 `engine.hpp` (load, expert cache, KV, staging, decode). The host picks a unit and calls it.
 
 `qwen36` and `tiel36` are family and preset names. The GGUF arch for both is `qwen35moe`.
-`inkling2_loop` is the 24-layer file of Inkling 2. It is a different model: the engine and the
-server do not register it, and the lab marks it refused and does not offer it. One `inkling2`
-string maps to the Inkling 2 unit.
+`inkling2` and `inkling2_loop` are one family in two layouts. The loop layout is an Inkling 2
+feature: no other family has a repeated core, and the engine has no general loop mechanism - the
+knowledge lives inside the Inkling 2 unit. The engine registers both strings
+and maps both to the Inkling 2 unit (`src/hyper/engine.cpp` line 1940), the server maps both to the
+`inkling2` family (`serve/archs.py` line 16), and `src/hyper/inkling2.cpp` reads both layouts
+(`root_layout_`, line 63). The loop file declares `block_count` as its physical layer count and
+carries `loop.start`, `loop.end`, `loop.count` and `loop.gate_rank`; the root file declares
+`block_count` as the cache-slot count. A loop core wider than two blocks, a varying pass count or a
+`block_count` that disagrees with those keys is refused at load (`inkling2.cpp` lines 127-136). The
+legacy lab refuses the `inkling2_loop` string by owner decision
+(`launcher/legacy/lab/archs.ps1` line 150); the new lab scans and launches it.
+
+The same rule covers any future family-specific feature. A feature belongs to the family that
+declares it in its own GGUF: a fine-tune of that family inherits the feature unchanged, and a
+different family that happens to have a similar idea gets its own unit rather than a shared switch.
+So a Qwen4 fine-tune that carried a loop would be Qwen4 code, not a reason to generalise the
+Inkling 2 loop; and a model family we have no unit for stays refused with a true reason, whatever
+its features are. Dense-only families are not supported at all: the four units above are sparse
+mixture-of-experts models, and the engine has no dense path.
 
 ## The map
 

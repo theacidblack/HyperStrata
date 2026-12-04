@@ -40,6 +40,21 @@ Nothing else is built for a user.
 
 The engine runs four model arches. Each is a unit with its own files.
 
+The target layout is one directory per arch, and the move is planned in
+`RAW/plan/qwen4-2026-12-04/MODULARIZE.md`. Until it lands the units share one directory, and the
+isolation rules below are enforced by file ownership and the boundary check.
+
+```
+src/hyper/
+  arch/qwen35/   arch/flint/   arch/inkling2/   arch/qwen4/
+  core/          host, registry, shared kernels, platform, vision, protocol
+```
+
+Each arch directory holds its unit, its kernels, its KV and loader code, its flags and constants,
+and its tests, and builds as its own target inside `hyper.exe`. Shared files name an arch only in
+the registry row. No god files: one responsibility per file, split in the same change that adds the
+second one. The server and the lab hold one row per arch and no per-arch logic.
+
 | family | GGUF arch | alias | unit files |
 | --- | --- | --- | --- |
 | Qwen3.6 | `qwen35moe` | `clover_moe`; family names `qwen36`, `tiel36` | `src/hyper/qwen35.cpp`, `qwen35.hpp` |

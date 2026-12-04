@@ -2,12 +2,13 @@
 // the row dequantiser, and an unbuffered NVMe row reader with a bounded row cache.  Header-only geometry;
 // the reader lives in qwen4_ple.cpp.
 //
-// The row stride and the element format are DERIVED from the tensor the file declares: the GGML type id
-// gives the block geometry, and `head_dim` (the tensor's ne0) gives the stride.  72 bytes and IQ4_NL are
-// only the FACTS file's values, used as defaults and logged; nothing refuses a file for choosing another
-// layout the engine can decode.  The decoded formats are F32, F16, BF16, F8_E4M3, Q4_0, Q5_0, Q5_1, Q8_0
-// and IQ4_NL.  A ternary block type (TQ1_0, TQ2_0) is refused by name; any other type is refused by its
-// number and name.
+// The element format is DERIVED from the tensor the file declares: the GGML type id gives the block
+// geometry, and `head_dim` (the tensor's ne0) gives the stride.  72 bytes and IQ4_NL are only the FACTS
+// file's values, used as defaults and logged; nothing refuses a file for choosing another decodable
+// format.  The decoded formats are F32, F16, BF16, F8_E4M3, Q4_0, Q5_0, Q5_1, Q8_0 and IQ4_NL.  A
+// ternary block type (TQ1_0, TQ2_0) is refused by name; any other type is refused by its number and name.
+// The width is NOT free: this unit gathers 128 values a row, so a table whose `head_dim` is not 128 is
+// refused at open rather than gathered at the wrong width.  `n_head` must be `(ngram - 1) * heads_per_ngram`.
 //
 // HOW TO WIRE:
 // 1. At load, build PleTableMeta from the tensor's own GGUF fields (shape, type, absolute file offset,
@@ -46,6 +47,7 @@ inline constexpr int64_t kPleFileOffset = 192;      ///< real byte 0 of row 0 in
 inline constexpr int32_t kPleEos = 248044;          ///< ple.eos_token_id; also the cut marker
 inline constexpr int32_t kPleImage = 248056;        ///< ple.image_token_id; stands in for an image position
 inline constexpr size_t kPlePageBytes = 4096;       ///< the physical sector on this NVMe, and the read unit
+inline constexpr int kPlePagesInFlight = 256;       ///< bounded queue: the most positioned reads this reader issues at once
 inline constexpr size_t kPleDefaultCacheBytes = size_t(256) << 20;  ///< documented default; see PleTable
 inline constexpr bool kPleUsesFileMapping = false;  ///< the reader has no mapping call anywhere
 inline constexpr int kPleMaxRowBytes = 4096;        ///< a row must fit one page; two are read when it straddles
@@ -145,7 +147,8 @@ void ple_decode_iq4_nl_row(const uint8_t row[kPleRowBytes], float out[kPleHeadDi
 /// reads it whole: one 4096-byte page (two when the row straddles a page) per missing row, through an I/O
 /// completion port on Windows (FILE_FLAG_NO_BUFFERING | OVERLAPPED | RANDOM_ACCESS) and a plain pread on
 /// other systems (O_DIRECT first, buffered pread as the fallback).  Every read length is a multiple of 4096
-/// and every buffer is page aligned.
+/// and every buffer is page aligned.  Up to kPlePagesInFlight pages are submitted before the first is
+/// awaited, so one gather's rows do not serialise; ahead() extends that over the next call.
 ///
 /// Cache: raw rows, keyed by the global row id, 8-way set associative with round-robin replacement and no
 /// allocation on the read path.  The byte budget is exact and provable: cache_bytes() <= the budget passed
@@ -170,10 +173,11 @@ public:
     PleTable(const PleTable&) = delete;
     PleTable& operator=(const PleTable&) = delete;
 
-    /// Opens the shard at `path` and checks the table structurally: a decodable type, a row that fits one
-    /// page, a positive row count, the running-sum head offsets, every head ending at or before `rows`, and
-    /// the table fitting its file from row 0.  A mismatch is refused with `err` naming the value found.  When
-    /// the shape differs from FACTS but is valid, meta.note says so.  `cache_bytes` is rounded down to whole
+    /// Opens the shard at `path` and checks the table structurally: a decodable type, the 128-value width
+    /// this unit gathers, `n_head == (ngram - 1) * heads_per_ngram`, a row that fits one page, a positive
+    /// row count, the running-sum head offsets, every head ending at or before `rows`, and the table fitting
+    /// its file from row 0.  A mismatch is refused with `err` naming the value found.  When the format or
+    /// row count differs from FACTS but is valid, meta.note says so.  `cache_bytes` is rounded down to whole
     /// 8-way sets; 0 disables the cache.
     bool open(const std::string& path, const PleTableMeta& meta, size_t cache_bytes, std::string& err);
 
@@ -198,6 +202,15 @@ public:
 
     /// The same gather without the decode: n contiguous `stride()`-byte rows, ready for a byte comparison.
     bool gather_raw(const uint32_t* rows, int n, uint8_t* out);
+
+    /// Pre-issues the positioned reads for `rows` on the same object and returns without waiting.  The next
+    /// gather()/gather_raw() reaps them into the row cache first, so its own read call usually finds cache
+    /// hits.  A previous call is drained before a new one; a batch wider than the queue is read in bounded
+    /// chunks.  The cache policy and byte budget are unchanged, so a full cache evicts by the same rule.
+    bool ahead(const uint32_t* rows, int n);
+
+    /// The configured bound on positioned reads in flight at once (one page each).
+    static constexpr int queue_depth() { return kPlePagesInFlight; }
 
     const Stats& stats() const;
     void reset_stats();

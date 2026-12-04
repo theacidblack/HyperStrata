@@ -32,7 +32,6 @@ namespace {
 
 constexpr uint32_t kEmptyKey = 0xFFFFFFFFu;  ///< row ids are below 2^31, so this is a safe sentinel
 constexpr int kCacheWays = 8;
-constexpr int kQueueDepth = 128;                        ///< positioned reads in flight per batch
 constexpr size_t kSlotBytes = 2 * kPlePageBytes;        ///< one read is a page; two are allowed, never more
 
 /// IQ4_NL's 16 signed codes.  Low nibble of qs[j] is element j, high nibble is element j+16.
@@ -330,6 +329,11 @@ bool validate_meta(PleTableMeta& m, bool production, std::string& err) {
         err = "qwen4 ple: head width " + std::to_string(m.head_dim) + " is not positive";
         return false;
     }
+    if (m.head_dim != kPleHeadDim) {
+        err = "qwen4 ple: head width " + std::to_string(m.head_dim) + " is not the " +
+              std::to_string(kPleHeadDim) + " values this unit gathers";
+        return false;
+    }
     const int64_t stride = m.stride();
     if (stride <= 0) {
         err = "qwen4 ple: a row of " + std::to_string(m.head_dim) + " values in " + ple_type_name(m.type) +
@@ -351,8 +355,10 @@ bool validate_meta(PleTableMeta& m, bool production, std::string& err) {
         return false;
     }
     if (m.heads_per_ngram < 1 || (int64_t) (m.ngram - 1) * m.heads_per_ngram != m.n_head) {
-        err = "qwen4 ple: " + std::to_string(m.ngram) + " n-grams of " + std::to_string(m.heads_per_ngram) +
-              " heads is not the declared " + std::to_string(m.n_head) + " heads";
+        const int64_t expected = (int64_t) (m.ngram - 1) * m.heads_per_ngram;
+        err = "qwen4 ple: " + std::to_string(m.n_head) + " heads declared, but " +
+              std::to_string(m.ngram) + " n-grams of " + std::to_string(m.heads_per_ngram) + " heads is " +
+              std::to_string(expected);
         return false;
     }
     if (m.rows <= 0) {
@@ -403,8 +409,6 @@ bool validate_meta(PleTableMeta& m, bool production, std::string& err) {
             note += what;
         };
         if (m.rows != kPleRows) differ("table rows " + std::to_string(m.rows) + " (FACTS " + std::to_string(kPleRows) + ")");
-        if (m.head_dim != kPleHeadDim) differ("head width " + std::to_string(m.head_dim) + " (FACTS " +
-                                              std::to_string(kPleHeadDim) + ")");
         if (m.type != kPleIQ4_NL) differ(std::string("row type ") + ple_type_name(m.type) + " (FACTS IQ4_NL)");
         if (stride != kPleRowBytes) differ("row stride " + std::to_string(stride) + " bytes (FACTS 72)");
         if (m.n_head != kPleHeads) differ(std::to_string(m.n_head) + " heads (FACTS 16)");
@@ -456,10 +460,14 @@ struct PleTable::Impl {
     size_t cache_budget_used = 0;
 
     // --- I/O
-    void* buf_mem = nullptr;      // kQueueDepth * kSlotBytes, page aligned, one block
+    void* buf_mem = nullptr;      // kPlePagesInFlight * kSlotBytes, page aligned, one block
     bool buffered = false;        // the volume refused NO_BUFFERING; use the buffered twin handle
     std::vector<uint64_t> req_off;
     std::vector<uint32_t> req_len;
+
+    // --- ahead(): pages already submitted, reaped by the next gather (or close)
+    std::vector<uint32_t> ahead_rows;
+    bool ahead_inflight = false;
 
     // --- scratch reused across gathers (grows to the largest gather, then never again)
     std::vector<uint8_t> stage;
@@ -553,8 +561,76 @@ struct PleTable::Impl {
         }
         return !failed;
     }
+
+    /// Issues up to `count` reads without waiting.  Returns how many were submitted; on a hard error `err`
+    /// names the offset and the already-submitted reads are left for wait_batch() to reap.
+    int submit_batch(const uint64_t* offs, const uint32_t* lens, int count, std::string& err) {
+        int submitted = 0;
+        for (int i = 0; i < count; ++i) {
+            Slot& s = slots[(size_t) i];
+            std::memset(&s.ov, 0, sizeof s.ov);
+            s.len = lens[i];
+            s.ov.Offset = (DWORD) (offs[i] & 0xFFFFFFFFull);
+            s.ov.OffsetHigh = (DWORD) (offs[i] >> 32);
+            if (!ReadFile(file, (uint8_t*) buf_mem + (size_t) i * kSlotBytes, lens[i], nullptr, &s.ov)) {
+                const DWORD e = GetLastError();
+                if (e != ERROR_IO_PENDING) {
+                    err = "qwen4 ple: read failed at byte " + std::to_string(offs[i]) +
+                          " (Windows error " + std::to_string(e) + ")";
+                    break;
+                }
+            }
+            ++submitted;
+        }
+        return submitted;
+    }
+
+    /// Waits for `count` completions submitted by submit_batch() and checks each length.
+    bool wait_batch(int count, std::string& err) {
+        bool failed = false;
+        for (int i = 0; i < count; ++i) {
+            DWORD got = 0;
+            ULONG_PTR key = 0;
+            LPOVERLAPPED ov = nullptr;
+            const BOOL ok = GetQueuedCompletionStatus(port, &got, &key, &ov, INFINITE);
+            if (ov == nullptr) {
+                if (!failed) err = "qwen4 ple: the I/O completion port failed";
+                failed = true;
+                continue;
+            }
+            Slot* s = reinterpret_cast<Slot*>(ov);
+            if (!ok || got != s->len) {
+                if (!failed)
+                    err = "qwen4 ple: short or failed read at byte " + std::to_string(s->ov.Offset) + " (" +
+                          std::to_string(got) + " of " + std::to_string(s->len) + " bytes)";
+                failed = true;
+            }
+        }
+        return !failed;
+    }
 #else
     int fd = -1;
+
+    /// No completion port: pread the batch now.  The queue depth still bounds one batch; there is no
+    /// cross-call overlap on this platform, but ahead() keeps the same contract.
+    int submit_batch(const uint64_t* offs, const uint32_t* lens, int count, std::string& err) {
+        for (int i = 0; i < count; ++i) {
+            uint8_t* dst = (uint8_t*) buf_mem + (size_t) i * kSlotBytes;
+            size_t done = 0;
+            while (done < lens[i]) {
+                const ssize_t n = ::pread(fd, dst + done, lens[i] - done, (off_t) (offs[i] + done));
+                if (n <= 0) {
+                    err = "qwen4 ple: read failed at byte " + std::to_string(offs[i] + done) +
+                          " (errno " + std::to_string(errno) + ")";
+                    return i;
+                }
+                done += (size_t) n;
+            }
+        }
+        return count;
+    }
+
+    bool wait_batch(int, std::string&) { return true; }
 
     bool open_file(const std::string& path, bool direct, std::string& err) {
         int flags = O_RDONLY;
@@ -648,6 +724,117 @@ struct PleTable::Impl {
         keys[base + w] = row;
         std::memcpy(raw.data() + (base + w) * (size_t) stride(), src, (size_t) stride());
     }
+
+    /// Fills `deps` and `pages` from `rows`, copies cache hits into `stage`, and marks the misses in
+    /// `pending`.  The caller has sized stage (n rows) and pending (n).
+    void build_requests(const uint32_t* rows, int n) {
+        deps.clear();
+        pages.clear();
+        const int64_t st = stride();
+        for (int i = 0; i < n; ++i) {
+            uint8_t* dst = stage.data() + (size_t) i * (size_t) st;
+            const uint32_t row = rows[i];
+            if (row >= (uint32_t) meta.rows) {
+                ++stats.out_of_range;
+                continue;
+            }
+            if (cache_get(row, dst)) {
+                ++stats.cache_hits;
+                continue;
+            }
+            ++stats.cache_misses;
+            const int64_t abs = row0() + (int64_t) row * st;
+            const uint64_t page = (uint64_t) (abs / (int64_t) kPlePageBytes);
+            const uint16_t page_off = (uint16_t) (abs % (int64_t) kPlePageBytes);
+            const uint16_t len1 = (uint16_t) std::min<int64_t>(st, (int64_t) kPlePageBytes - page_off);
+            deps.push_back(Dep{page, (uint32_t) i, page_off, 0, len1});
+            pending[(size_t) i] = 1;
+            if ((int64_t) len1 < st) {
+                ++stats.straddles;
+                deps.push_back(Dep{page + 1, (uint32_t) i, 0, len1, (uint16_t) ((int64_t) st - len1)});
+                pending[(size_t) i] = 2;
+            }
+        }
+        if (!deps.empty()) {
+            std::sort(deps.begin(), deps.end(), [](const Dep& a, const Dep& b) {
+                if (a.page != b.page) return a.page < b.page;
+                return a.row < b.row;
+            });
+            for (size_t k = 0; k < deps.size(); ++k) {
+                if (pages.empty() || pages.back().page != deps[k].page)
+                    pages.push_back(PageGroup{deps[k].page, (uint32_t) k, 1});
+                else
+                    ++pages.back().count;
+            }
+        }
+    }
+
+    /// The absolute aligned offset and 4096-byte length for pages [begin, end), into req_off/req_len.
+    void fill_requests(size_t begin, size_t end) {
+        for (size_t k = begin; k < end; ++k) {
+            uint64_t off = pages[k].page * kPlePageBytes;
+            // The page holding the last row can start past the 4096-byte tail of the file; read the last
+            // aligned 4096 bytes and index into it with the page's own offset.
+            if (off + kPlePageBytes > file_size) off = file_size - kPlePageBytes;
+            req_off[k - begin] = off;
+            req_len[k - begin] = (uint32_t) kPlePageBytes;
+        }
+    }
+
+    /// Copies pages [begin, end) from the I/O slab into stage, and cache_puts each row once complete.
+    void copy_pages(size_t begin, size_t end, const uint32_t* rows) {
+        const size_t st = (size_t) stride();
+        for (size_t k = begin; k < end; ++k) {
+            const PageGroup& g = pages[k];
+            uint64_t read_off = g.page * kPlePageBytes;
+            if (read_off + kPlePageBytes > file_size) read_off = file_size - kPlePageBytes;
+            const uint8_t* page_buf = (const uint8_t*) buf_mem + (k - begin) * kSlotBytes;
+            const size_t delta = (size_t) (g.page * kPlePageBytes - read_off);
+            for (uint32_t j = 0; j < g.count; ++j) {
+                const Dep& d = deps[g.first + j];
+                std::memcpy(stage.data() + (size_t) d.row * st + d.row_off, page_buf + delta + d.page_off,
+                            d.len);
+                if (--pending[d.row] == 0) cache_put(rows[d.row], stage.data() + (size_t) d.row * st);
+            }
+        }
+    }
+
+    /// Reads pages [begin, end) in one bounded batch and copies them.  A volume that refuses direct I/O
+    /// only now is retried buffered once.
+    bool fetch_pages_sync(size_t begin, size_t end, const uint32_t* rows, std::string& err) {
+        const int count = (int) (end - begin);
+        fill_requests(begin, end);
+        for (;;) {
+            if (read_batch(req_off.data(), req_len.data(), count, err)) {
+                stats.page_reads += (uint64_t) count;
+                stats.bytes_read += (uint64_t) count * kPlePageBytes;
+                copy_pages(begin, end, rows);
+                return true;
+            }
+            if (!buffered && reopen_buffered(err)) continue;
+            return false;
+        }
+    }
+
+    /// Reaps an ahead() batch into the row cache.  Called by every gather and by close.
+    bool finish_ahead(std::string& err) {
+        if (!ahead_inflight) {
+            ahead_rows.clear();
+            return true;
+        }
+        const int count = (int) pages.size();
+        if (!wait_batch(count, err)) {
+            ahead_inflight = false;
+            ahead_rows.clear();
+            return false;
+        }
+        stats.page_reads += (uint64_t) count;
+        stats.bytes_read += (uint64_t) count * kPlePageBytes;
+        copy_pages(0, pages.size(), ahead_rows.data());
+        ahead_inflight = false;
+        ahead_rows.clear();
+        return true;
+    }
 };
 
 PleTable::PleTable() : impl_(new Impl()) {}
@@ -705,6 +892,10 @@ std::string ple_request_line(const PleTable& table, const PleTable::Stats& befor
 void PleTable::close() {
     if (g_live_table == this) g_live_table = nullptr;
     if (impl_ == nullptr || !impl_->opened) return;
+    if (impl_->ahead_inflight) {
+        std::string ignored;
+        impl_->finish_ahead(ignored);
+    }
     impl_->close_file();
     free_page_aligned(impl_->buf_mem);
     impl_->buf_mem = nullptr;
@@ -718,6 +909,9 @@ void PleTable::close() {
     impl_->cache_budget_used = 0;
     impl_->opened = false;
     impl_->buffered = false;
+    impl_->ahead_inflight = false;
+    impl_->ahead_rows.clear();
+    impl_->ahead_rows.shrink_to_fit();
 }
 
 bool PleTable::open(const std::string& path, const PleTableMeta& meta, size_t cache_bytes, std::string& err) {
@@ -791,14 +985,15 @@ bool PleTable::open_impl(const std::string& path, const PleTableMeta& meta, size
         return false;
     }
 
-    im.buf_mem = alloc_page_aligned((size_t) kQueueDepth * kSlotBytes);
+    im.buf_mem = alloc_page_aligned((size_t) kPlePagesInFlight * kSlotBytes);
 #if defined(_WIN32)
-    im.slots.resize((size_t) kQueueDepth);
+    im.slots.resize((size_t) kPlePagesInFlight);
 #endif
-    im.req_off.resize((size_t) kQueueDepth);
-    im.req_len.resize((size_t) kQueueDepth);
+    im.req_off.resize((size_t) kPlePagesInFlight);
+    im.req_len.resize((size_t) kPlePagesInFlight);
     if (im.buf_mem == nullptr) {
-        err = "qwen4 ple: cannot allocate the 4 MiB I/O slab";
+        err = "qwen4 ple: cannot allocate the " +
+              std::to_string(((size_t) kPlePagesInFlight * kSlotBytes) >> 20) + " MiB I/O slab";
         im.close_file();
         return false;
     }
@@ -843,91 +1038,69 @@ bool PleTable::gather_raw(const uint32_t* rows, int n, uint8_t* out) {
 
     const size_t stride = (size_t) im.stride();
     const size_t bytes = (size_t) n * stride;
+    std::string io_err;
+    // A previous ahead() batch belongs to this table: reap it into the cache before looking for misses.
+    if (!im.finish_ahead(io_err)) return false;
     im.stage.assign(bytes, 0);
     im.pending.assign((size_t) n, 0);
-    im.deps.clear();
-    im.pages.clear();
 
     // Pass 1: cache hits are copied now; misses become page dependencies.
-    for (int i = 0; i < n; ++i) {
-        uint8_t* dst = im.stage.data() + (size_t) i * stride;
-        const uint32_t row = rows[i];
-        if (row >= (uint32_t) im.meta.rows) {
-            ++im.stats.out_of_range;
-            continue;
-        }
-        if (im.cache_get(row, dst)) {
-            ++im.stats.cache_hits;
-            continue;
-        }
-        ++im.stats.cache_misses;
-        const int64_t abs = im.row0() + (int64_t) row * im.stride();
-        const uint64_t page = (uint64_t) (abs / (int64_t) kPlePageBytes);
-        const uint16_t page_off = (uint16_t) (abs % (int64_t) kPlePageBytes);
-        const uint16_t len1 = (uint16_t) std::min<int64_t>((int64_t) stride, (int64_t) kPlePageBytes - page_off);
-        im.deps.push_back(Dep{page, (uint32_t) i, page_off, 0, len1});
-        im.pending[(size_t) i] = 1;
-        if ((int64_t) len1 < (int64_t) stride) {
-            ++im.stats.straddles;
-            im.deps.push_back(Dep{page + 1, (uint32_t) i, 0, len1, (uint16_t) ((int64_t) stride - len1)});
-            im.pending[(size_t) i] = 2;
-        }
-    }
+    im.build_requests(rows, n);
 
-    if (!im.deps.empty()) {
-        std::sort(im.deps.begin(), im.deps.end(), [](const Dep& a, const Dep& b) {
-            if (a.page != b.page) return a.page < b.page;
-            return a.row < b.row;
-        });
-        // Contiguous groups of deps on the same absolute page; the order is already page-ascending.
-        for (size_t k = 0; k < im.deps.size(); ++k) {
-            if (im.pages.empty() || im.pages.back().page != im.deps[k].page)
-                im.pages.push_back(PageGroup{im.deps[k].page, (uint32_t) k, 1});
-            else
-                ++im.pages.back().count;
-        }
-
-        // Pass 2: read the unique pages in batches of kQueueDepth, then copy the slices into the rows.
-        for (size_t begin = 0; begin < im.pages.size();) {
-            const size_t end = std::min(im.pages.size(), begin + (size_t) kQueueDepth);
-            const int count = (int) (end - begin);
-            for (int i = 0; i < count; ++i) {
-                const uint64_t page = im.pages[begin + (size_t) i].page;
-                uint64_t off = page * kPlePageBytes;
-                // The page holding the last row can start past the 4096-byte tail of the file; read the
-                // last aligned 4096 bytes and index into it with the page's own offset.
-                if (off + kPlePageBytes > im.file_size) off = im.file_size - kPlePageBytes;
-                im.req_off[(size_t) i] = off;
-                im.req_len[(size_t) i] = (uint32_t) kPlePageBytes;
-            }
-            std::string io_err;
-            if (!im.read_batch(im.req_off.data(), im.req_len.data(), count, io_err)) {
-                // One more chance if the volume refuses direct I/O only now; retry this batch buffered.
-                if (!im.buffered && im.reopen_buffered(io_err)) continue;
-                return false;
-            }
-            im.stats.page_reads += (uint64_t) count;
-            im.stats.bytes_read += (uint64_t) count * kPlePageBytes;
-
-            for (int i = 0; i < count; ++i) {
-                const PageGroup& g = im.pages[begin + (size_t) i];
-                uint64_t read_off = g.page * kPlePageBytes;
-                if (read_off + kPlePageBytes > im.file_size) read_off = im.file_size - kPlePageBytes;
-                const uint8_t* page_buf = (const uint8_t*) im.buf_mem + (size_t) i * kSlotBytes;
-                const size_t delta = (size_t) (g.page * kPlePageBytes - read_off);
-                for (uint32_t k = 0; k < g.count; ++k) {
-                    const Dep& d = im.deps[g.first + k];
-                    std::memcpy(im.stage.data() + (size_t) d.row * stride + d.row_off,
-                                page_buf + delta + d.page_off, d.len);
-                    if (--im.pending[d.row] == 0)
-                        im.cache_put(rows[d.row], im.stage.data() + (size_t) d.row * stride);
-                }
-            }
-            begin = end;
-        }
+    // Pass 2: read the unique pages in batches of the in-flight bound, then copy the slices into the rows.
+    for (size_t begin = 0; begin < im.pages.size();) {
+        const size_t end = std::min(im.pages.size(), begin + (size_t) kPlePagesInFlight);
+        if (!im.fetch_pages_sync(begin, end, rows, io_err)) return false;
+        begin = end;
     }
 
     std::memcpy(out, im.stage.data(), bytes);
+    return true;
+}
+
+bool PleTable::ahead(const uint32_t* rows, int n) {
+    Impl& im = *impl_;
+    if (n < 0 || (n > 0 && rows == nullptr)) return false;
+    if (n == 0) return true;
+    if (!im.opened) return false;
+
+    std::string err;
+    // One ahead batch at a time: drain whatever the previous call left outstanding.
+    if (!im.finish_ahead(err)) return false;
+
+    im.ahead_rows.assign(rows, rows + n);
+    im.stage.assign((size_t) n * (size_t) im.stride(), 0);
+    im.pending.assign((size_t) n, 0);
+    im.build_requests(rows, n);
+
+    if (!im.pages.empty()) {
+        if (im.pages.size() <= (size_t) kPlePagesInFlight) {
+            // Submit every page now and return.  The next gather (or close) reaps the completions.
+            const int count = (int) im.pages.size();
+            im.fill_requests(0, im.pages.size());
+            const int submitted = im.submit_batch(im.req_off.data(), im.req_len.data(), count, err);
+            if (!err.empty()) {
+                std::string ignored;
+                im.wait_batch(submitted, ignored);
+                im.ahead_rows.clear();
+                return false;
+            }
+            im.ahead_inflight = true;
+        } else {
+            // Wider than the queue: stay bounded and read in synchronous chunks.
+            for (size_t begin = 0; begin < im.pages.size();) {
+                const size_t end = std::min(im.pages.size(), begin + (size_t) kPlePagesInFlight);
+                if (!im.fetch_pages_sync(begin, end, im.ahead_rows.data(), err)) {
+                    im.ahead_rows.clear();
+                    return false;
+                }
+                begin = end;
+            }
+            im.ahead_rows.clear();
+        }
+    } else {
+        im.ahead_rows.clear();
+    }
     return true;
 }
 

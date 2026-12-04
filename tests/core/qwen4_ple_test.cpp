@@ -8,12 +8,14 @@
 
 #include <chrono>
 #include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -289,10 +291,12 @@ void test_refusals(const std::string& small_path) {
     check(r1 && err.find("ternary") != std::string::npos && err.find("TQ2_0") != std::string::npos,
           "a ternary row type is refused by name");
 
-    // A row wider than one page cannot be served by this reader.
+    // A row wider than one page cannot be served by this reader.  The width stays 128; the explicit
+    // row_bytes override is what makes the row too wide.
     PleTableMeta wide = PleTableMeta::facts();
     wide.type = kPleF32;
-    wide.head_dim = 2048;  // 8192 bytes a row
+    wide.head_dim = kPleHeadDim;
+    wide.row_bytes = 8192;  // 8192 bytes a row
     const bool r2 = !t.open(small_path, wide, 1 << 20, err);
     check(r2 && err.find("8192") != std::string::npos && err.find("page") != std::string::npos,
           "a row wider than one page is refused, naming the stride");
@@ -301,7 +305,29 @@ void test_refusals(const std::string& small_path) {
     PleTableMeta odd = PleTableMeta::facts();
     odd.head_dim = 100;
     const bool r3 = !t.open(small_path, odd, 1 << 20, err);
-    check(r3 && err.find("100") != std::string::npos, "a head width that is not whole blocks is refused by value");
+    check(r3 && err.find("100") != std::string::npos && err.find("128") != std::string::npos,
+          "a head width that is not whole blocks is refused by value and by the 128 the unit gathers");
+
+    // A table of another row width would gather at the wrong width: 256 is refused, naming both values.
+    PleTableMeta wide256 = synthetic_meta(0);
+    wide256.head_dim = 256;
+    const bool r3b = !t.open(small_path, wide256, 1 << 20, err);
+    check(r3b && err.find("256") != std::string::npos && err.find("128") != std::string::npos,
+          "a 256-wide table is refused, naming 256 and the expected 128");
+
+    // A head count that is not (ngram - 1) * heads_per_ngram is refused, naming both counts.
+    PleTableMeta wrong_heads = synthetic_meta(0);
+    wrong_heads.n_head = 15;  // 3 n-grams of 8 heads is 16
+    const bool r3c = !t.open(small_path, wrong_heads, 1 << 20, err);
+    check(r3c && err.find("15") != std::string::npos && err.find("16") != std::string::npos,
+          "a table with 15 heads is refused, naming 15 and the expected 16");
+
+    // The real width and head count pass: 128 values a row, 16 heads from 3 n-grams of 8.
+    PleTable real_shape;
+    const bool r3d = real_shape.open_synthetic(small_path, synthetic_meta(0), 1 << 20, err);
+    check(r3d && real_shape.is_open() && real_shape.meta().head_dim == 128 && real_shape.meta().n_head == 16,
+          "the real 128-wide, 16-head shape opens" + (r3d ? "" : (": " + err)));
+    real_shape.close();
 
     PleTableMeta wrong_offsets = PleTableMeta::facts();
     wrong_offsets.head_offset[3] += 1;
@@ -405,6 +431,8 @@ void test_reader(const fs::path& dir) {
                       (opened ? "" : (": " + err)));
     if (!opened) return;
     check(t.is_open() && t.meta().rows == kSyntheticRows, "the open table reports its geometry");
+    check(PleTable::queue_depth() == kPlePagesInFlight && kPlePagesInFlight == 256,
+          "the configured in-flight queue depth is the claimed 256 pages");
 
     // Read a spread of rows and compare the raw bytes with the file.
     std::vector<uint32_t> rows;
@@ -526,8 +554,132 @@ void test_reader(const fs::path& dir) {
         check(small.stats().bytes_read <= many.size() * 2 * 4096, "no whole-table read: " +
                                                                       std::to_string(small.stats().bytes_read) +
                                                                       " bytes for 600 rows");
+
+        // A long ahead/gather sequence must never push the cache past its budget.
+        std::mt19937 rng2(78);
+        std::uniform_int_distribution<uint32_t> pick2(0, (uint32_t) kSyntheticRows - 1);
+        bool cap_ok = true;
+        std::vector<uint32_t> batch(16);
+        std::vector<uint8_t> got2(batch.size() * kPleRowBytes);
+        uint64_t rows_done = 0;
+        for (int step = 0; step < 300 && cap_ok; ++step) {
+            for (uint32_t& r : batch) r = pick2(rng2);
+            if (!small.ahead(batch.data(), (int) batch.size())) {
+                cap_ok = false;
+                break;
+            }
+            if (!small.gather_raw(batch.data(), (int) batch.size(), got2.data())) cap_ok = false;
+            rows_done += batch.size();
+            if (small.cache_bytes() > budget) cap_ok = false;
+        }
+        check(cap_ok, "the cache never exceeds its budget over " + std::to_string(rows_done) +
+                          " ahead/gather rows (" + std::to_string(small.cache_bytes()) + " <= " +
+                          std::to_string(budget) + " bytes)");
         small.close();
     }
+}
+
+/// ahead() pre-issues the next gather's pages: the same bytes come back, and the gather reaps that batch
+/// instead of reading the file a second time.
+void test_ahead(const fs::path& dir) {
+    std::printf("ahead: pre-issued reads\n");
+    const std::string path = write_table(dir / "ple-ahead.bin", kPrefix);
+    PleTableMeta m = synthetic_meta(kPrefix);
+    std::vector<uint32_t> rows;
+    for (int i = 0; i < 16; ++i) rows.push_back((uint32_t) (i * 61 + 7));
+
+    std::string err;
+    std::vector<uint8_t> plain(rows.size() * kPleRowBytes);
+    PleTable without;
+    const bool o1 = without.open_synthetic(path, m, 1 << 20, err);
+    const bool g1 = o1 && without.gather_raw(rows.data(), (int) rows.size(), plain.data());
+    check(g1, "the plain 16-row gather reads" + (g1 ? "" : (": " + err)));
+    if (o1) without.close();
+
+    PleTable with;
+    const bool o2 = with.open_synthetic(path, m, 1 << 20, err);
+    check(o2, "the ahead table opens" + (o2 ? "" : (": " + err)));
+    if (!o2) return;
+
+    const uint64_t pages_before = with.stats().page_reads;
+    const bool pre = with.ahead(rows.data(), (int) rows.size());
+    const uint64_t pages_after_ahead = with.stats().page_reads;
+    check(pre && pages_after_ahead == pages_before,
+          "ahead(16) issues its pages and returns before reaping any of them");
+
+    std::vector<uint8_t> got(rows.size() * kPleRowBytes);
+    const bool g2 = with.gather_raw(rows.data(), (int) rows.size(), got.data());
+    check(g1 && g2 && got == plain, "ahead(16) followed by gather returns the same bytes as a plain gather");
+
+    std::set<uint64_t> expected;
+    for (uint32_t row : rows) {
+        const int64_t abs = kPrefix + (int64_t) row * kPleRowBytes;
+        expected.insert((uint64_t) (abs / 4096));
+        if (abs % 4096 > 4096 - kPleRowBytes) expected.insert((uint64_t) (abs / 4096 + 1));
+    }
+    const uint64_t pages = with.stats().page_reads - pages_before;
+    check(pages == expected.size(),
+          "the gather reaped ahead's " + std::to_string(expected.size()) + " unique pages with no second read (" +
+              std::to_string(pages) + " pages)");
+
+    const uint64_t pages_after_gather = with.stats().page_reads;
+    std::vector<uint8_t> again(rows.size() * kPleRowBytes);
+    const bool g3 = with.gather_raw(rows.data(), (int) rows.size(), again.data());
+    check(g3 && again == plain && with.stats().page_reads == pages_after_gather,
+          "the rows ahead prefetched stay cache hits on the next gather");
+    with.close();
+}
+
+/// P2's contract: a chunk's row list is exactly the concatenation of its tokens' lists (the predecessor chain
+/// carries across the chunk boundary, EOS cut included), and one gather over that list equals a gather a token.
+void test_chunked_gather(const fs::path& dir) {
+    std::printf("chunked hash and gather\n");
+    const std::string path = write_table(dir / "ple-chunk.bin", kPrefix);
+    PleTableMeta m = synthetic_meta(kPrefix);
+    PleTable t;
+    std::string err;
+    if (!t.open_synthetic(path, m, 1 << 20, err)) {
+        check(false, "the chunked table opens: " + err);
+        return;
+    }
+    const int32_t toks[23] = {11, 12, 13, 14, 15, kPleEos, 17, 18, 19, 20, 21,
+                              22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33};
+    const int n = 23, chunk = 7, nhead = kPleHeads;
+    std::vector<uint32_t> per_token((size_t) n * nhead), chunked((size_t) n * nhead);
+    int32_t p1 = -1, p2 = -1;
+    for (int i = 0; i < n; ++i) {
+        ple_rows_for_context(m, toks[i], p1, p2, per_token.data() + (size_t) i * nhead);
+        p2 = p1;
+        p1 = toks[i];
+    }
+    p1 = p2 = -1;
+    for (int t0 = 0; t0 < n; t0 += chunk) {
+        const int c = std::min(chunk, n - t0);
+        for (int r = 0; r < c; ++r) {
+            ple_rows_for_context(m, toks[t0 + r], p1, p2, chunked.data() + (size_t) (t0 + r) * nhead);
+            p2 = p1;
+            p1 = toks[t0 + r];
+        }
+    }
+    check(per_token == chunked, "a chunk's rows equal its tokens' rows in order (EOS cut carried across chunks)");
+
+    for (uint32_t& r : per_token) r %= (uint32_t) kSyntheticHeadRows;
+    chunked = per_token;
+    // Rebuild the chunked list from the per-token list (same values) so gather compares the two call shapes.
+    const size_t width = (size_t) nhead * kPleHeadDim;
+    std::vector<float> one((size_t) n * width), many((size_t) n * width);
+    bool per_ok = true;
+    for (int i = 0; i < n; ++i)
+        per_ok = per_ok && t.gather(per_token.data() + (size_t) i * nhead, nhead, one.data() + (size_t) i * width);
+    bool chunk_ok = true;
+    for (int t0 = 0; t0 < n; t0 += chunk) {
+        const int c = std::min(chunk, n - t0);
+        chunk_ok = chunk_ok && t.gather(chunked.data() + (size_t) t0 * nhead, c * nhead,
+                                        many.data() + (size_t) t0 * width);
+    }
+    check(per_ok && chunk_ok && std::memcmp(one.data(), many.data(), one.size() * sizeof(float)) == 0,
+          "one gather over 7 tokens' rows equals 7 single-token gathers, bit for bit");
+    t.close();
 }
 
 /// The streaming guarantee over 200 decode tokens: 16 rows a token, never more than two pages a row, and the
@@ -604,6 +756,10 @@ void test_subsystem_lines(const fs::path& dir) {
     check(line.find("cache " + std::to_string(t.cache_bytes() >> 20) + " MiB") != std::string::npos,
           "the cache size is the budget open() actually rounded to");
     check(line.find("no mapping") != std::string::npos, "the line says the table is not mapped");
+    // The reader's builder is the only startup summary: one line, one ple: label, no second "table streamed"
+    // fragment the unit would print beside it.
+    check(line.find('\n') == std::string::npos && line.find("streamed from") != std::string::npos,
+          "the startup summary is exactly one streamed-table line");
 
     // Per request, from the counters this request moved, not from a constant.
     const PleTable::Stats before = t.stats();
@@ -680,6 +836,8 @@ int main(int argc, char** argv) {
     test_refusals(small);
     test_shape_note(dir.path);
     test_reader(dir.path);
+    test_ahead(dir.path);
+    test_chunked_gather(dir.path);
     test_streaming(dir.path, write_table(dir.path / "ple-stream.bin", kPrefix));
     test_subsystem_lines(dir.path);
 

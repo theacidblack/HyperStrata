@@ -94,9 +94,9 @@ int main(int argc, char** argv) {
 
         // a residual-like input: mostly small, a few large values
         std::mt19937 rng(1234);
-        std::normal_distribution<float> small(0.f, 0.05f);
+        std::normal_distribution<float> jitter(0.f, 0.05f);
         std::vector<float> x((size_t) n_embd);
-        for (float& v : x) v = small(rng);
+        for (float& v : x) v = jitter(rng);
         for (int i = 0; i < n_embd; i += 97) x[(size_t) i] *= 20.f;
         const std::vector<double> xd(x.begin(), x.end());
 
@@ -240,7 +240,7 @@ int main(int argc, char** argv) {
             const uint8_t* w = g.tensor_data(*t);
 
             std::vector<float> xb((size_t) kBatch * n_in);
-            for (float& v : xb) v = small(rng);
+            for (float& v : xb) v = jitter(rng);
             for (size_t i = 0; i < xb.size(); i += 97) xb[i] *= 20.f;
             // the first, the middle and the last rows: the last ones are where a tile runs out
             std::set<int> rows;

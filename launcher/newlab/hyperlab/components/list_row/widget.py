@@ -32,14 +32,17 @@ class ListRow(Horizontal):
         text-style: bold;
     }
     ListRow.-selected {
-        background: $primary-container;
-        color: $on-primary-container;
+        background: transparent;
+        color: $primary;
         border: none;
     }
     ListRow.-selected .row-title,
     ListRow.-selected .row-meta,
     ListRow.-selected .row-trailing {
-        color: $on-primary-container;
+        color: $primary;
+    }
+    ListRow.-selected .row-title {
+        text-style: bold;
     }
     """
 

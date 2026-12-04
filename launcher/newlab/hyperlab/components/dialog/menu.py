@@ -46,8 +46,8 @@ class MenuScreen(ModalScreen[object]):
         color: $on-surface;
     }
     MenuScreen .menu-row.-cursor {
-        background: $primary-container;
-        color: $on-primary-container;
+        background: transparent;
+        color: $primary;
         text-style: bold;
     }
     MenuScreen .menu-hint {

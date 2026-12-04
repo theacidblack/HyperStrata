@@ -20,6 +20,7 @@ from hyperlab import keymap
 from hyperlab.components import Dialog
 from hyperlab.components.dialog.text_dialog import TextDialog
 from hyperlab.pages.base import LabPage
+from hyperlab.services import folder_picker
 from . import scan as scan_service
 from .panels.findings.panel import FindingsPanel
 from .panels.folders.panel import FolderRow, FoldersPanel
@@ -53,6 +54,8 @@ class SetupPage(LabPage):
         self.mode = "folders"
         self.browse_path = ""
         self.last_message = ""
+        # Tests inject a picker; the shipped page asks the desktop.
+        self._picker = None
         self.folders_panel = FoldersPanel(id="setup-folder-panel")
         self.findings_panel = FindingsPanel(id="setup-findings-panel")
 
@@ -80,14 +83,26 @@ class SetupPage(LabPage):
         self._paint_note()
 
     def _paint_note(self) -> None:
-        supported = sum(1 for item in self.findings if item.ok)
-        refused = len(self.findings) - supported
+        models_found = sum(
+            1 for item in self.findings if item.ok and item.kind == "model"
+        )
+        refused = sum(
+            1 for item in self.findings if not item.ok and item.kind == "model"
+        )
+        projectors = sum(1 for item in self.findings if item.kind == "projector")
+        drafts = sum(1 for item in self.findings if item.kind == "draft")
+        extras = []
+        if projectors:
+            extras.append(f"{projectors} mmproj")
+        if drafts:
+            extras.append(f"{drafts} draft head(s)")
+        extra_text = ("; " + ", ".join(extras)) if extras else ""
         if self.last_message:
             text = self.last_message
         elif self.findings:
             text = (
-                f"{len(self.folders)} folder(s), {supported} supported, "
-                f"{refused} refused"
+                f"{len(self.folders)} folder(s), {models_found} model(s), "
+                f"{refused} refused{extra_text}"
             )
         else:
             text = (
@@ -102,7 +117,9 @@ class SetupPage(LabPage):
 
     @property
     def status(self) -> str:
-        supported = sum(1 for item in self.findings if item.ok)
+        supported = sum(
+            1 for item in self.findings if item.ok and item.kind == "model"
+        )
         return f"SETUP {supported} FOUND"
 
     # --- folders -------------------------------------------------------
@@ -141,7 +158,14 @@ class SetupPage(LabPage):
     # --- scan and save -------------------------------------------------
     def scan_folder(self, folder: str) -> list[scan_service.Finding]:
         self.findings = scan_service.scan(self.lab, folder)
-        supported = sum(1 for item in self.findings if item.ok)
+        self._scan_message(folder)
+        self.findings_panel.set_findings(self.findings)
+        return self.findings
+
+    def _scan_message(self, folder: str) -> None:
+        supported = sum(
+            1 for item in self.findings if item.ok and item.kind == "model"
+        )
         new = scan_service.new_count(self.lab, self.findings)
         name = Path(folder).name or str(folder)
         if not self.findings:
@@ -157,8 +181,39 @@ class SetupPage(LabPage):
                 "and every one is already in the list. press esc to go back."
             )
         self._paint_note()
+
+    def scan_in_background(self, folder: str) -> None:
+        """Read the headers off the UI thread and paint the result when done.
+
+        A folder of large GGUFs takes seconds to read; doing it on the event
+        loop froze the whole lab and the keys stopped answering.
+        """
+        name = Path(folder).name or str(folder)
+        self.last_message = f"scanning {name} ..."
+        self._paint_note()
+        try:
+            self.run_worker(
+                lambda: self._scan_job(folder),
+                thread=True,
+                name="folder-scan",
+                group="folder-scan",
+                exclusive=True,
+                exit_on_error=False,
+            )
+        except Exception:  # noqa: BLE001 - a page before mount scans inline
+            self.scan_folder(folder)
+
+    def _scan_job(self, folder: str) -> None:
+        findings = scan_service.scan(self.lab, folder)
+        try:
+            self.app.call_from_thread(self.apply_scan, folder, findings)
+        except Exception:  # noqa: BLE001 - a bare test app has no thread bridge
+            pass
+
+    def apply_scan(self, folder: str, findings: list[scan_service.Finding]) -> None:
+        self.findings = findings
+        self._scan_message(folder)
         self.findings_panel.set_findings(self.findings)
-        return self.findings
 
     def scan_selected(self) -> list[scan_service.Finding]:
         folder = self.selected_folder()
@@ -216,7 +271,10 @@ class SetupPage(LabPage):
         if row.label == "..":
             self.start_browse(row.path)
             return True
-        return self.add_folder(row.path, scan_now=True)
+        if not self.add_folder(row.path, scan_now=False):
+            return False
+        self.scan_in_background(row.path)
+        return True
 
     # --- keys ----------------------------------------------------------
     def action_add_folder(self) -> None:
@@ -226,7 +284,64 @@ class SetupPage(LabPage):
         self._ask("Model folder", "Type the full path, then press Enter.")
 
     def action_browse(self) -> None:
-        self.start_browse(self.browse_path or "")
+        """B: the desktop folder dialog; the in-lab browser is the fallback.
+
+        The dialog runs on a worker so the terminal keeps drawing while it is
+        open.  A machine with no desktop chooser gets the in-terminal browser
+        and one sentence saying so.
+        """
+        if not self._picker_available():
+            self.start_browse(self.browse_path or "")
+            self.last_message = (
+                "no desktop folder dialog here; browsing inside the lab. "
+                "press enter on a folder to choose it."
+            )
+            self._paint_note()
+            return
+        try:
+            self.run_worker(
+                self._worker_pick,
+                thread=True,
+                name="folder-picker",
+                group="folder-picker",
+                exclusive=True,
+                exit_on_error=False,
+            )
+        except Exception:  # noqa: BLE001 - no worker before mount
+            self._worker_pick()
+
+    # --- the desktop picker -------------------------------------------
+    def _picker_available(self) -> bool:
+        if self._picker is not None:
+            return True
+        try:
+            return bool(folder_picker.available())
+        except Exception:  # noqa: BLE001 - no desktop is a fallback, not a crash
+            return False
+
+    def browse_for_folder(self) -> str | None:
+        """Open the desktop picker and return the folder, or None."""
+        picker = self._picker or folder_picker.pick_folder
+        start = self.browse_path or self.selected_folder() or str(Path.home())
+        try:
+            return picker(start)
+        except Exception:  # noqa: BLE001 - a broken dialog is a cancelled dialog
+            return None
+
+    def _worker_pick(self) -> None:
+        path = self.browse_for_folder()
+        if not path:
+            return
+        try:
+            self.app.call_from_thread(self.picked_folder, path)
+        except Exception:  # noqa: BLE001 - a bare test app has no thread bridge
+            self.picked_folder(path)
+
+    def picked_folder(self, path: str) -> None:
+        """The dialog returned a folder: add it and scan it off the UI thread."""
+        if not self.add_folder(path, scan_now=False):
+            return
+        self.scan_in_background(str(Path(path).expanduser()))
 
     def action_remove_folder(self) -> None:
         folder = self.selected_folder()
@@ -264,7 +379,12 @@ class SetupPage(LabPage):
         if self.mode == "browse":
             self.choose_browse()
             return
-        self.scan_selected()
+        folder = self.selected_folder()
+        if not folder:
+            self.last_message = "there is no folder to scan"
+            self._paint_note()
+            return
+        self.scan_in_background(folder)
 
     def action_browse_in(self) -> None:
         self.browse_enter()
@@ -284,7 +404,8 @@ class SetupPage(LabPage):
 
     def _typed_folder(self, answer: str | None) -> None:
         if answer:
-            self.add_folder(answer, scan_now=True)
+            if self.add_folder(answer, scan_now=False):
+                self.scan_in_background(str(Path(answer).expanduser()))
 
     # --- cursor hooks --------------------------------------------------
     def move_cursor(self, delta: int) -> bool:

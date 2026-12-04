@@ -95,5 +95,38 @@
                        "phase_decode":  "",
                        "extra":  ""
                    }
+    },
+    {
+        "family":  "qwen4",
+        "name":  "Qwen4 131k",
+        "note":  "Qwen4 35B A3B: q4_0 fused, growable KV, standard sampling, MTP off until the drafter lands",
+        "fields":  {
+                       "ctx":  131072,
+                       "kv":  "q4_0",
+                       "kv_whole":  false,
+                       "kv_rotate":  true,
+                       "temp":  0.7,
+                       "top_p":  0.8,
+                       "top_k":  20,
+                       "min_p":  0.0,
+                       "presence":  0.0,
+                       "preserve_thinking":  true,
+                       "batch":  1024,
+                       "window":  8,
+                       "draft":  false,
+                       "mtp":  false,
+                       "mtp_guesses":  0,
+                       "ngram":  true,
+                       "ngram_guesses":  7,
+                       "ngram_match":  2,
+                       "tail_skip":  2,
+                       "swaps":  64,
+                       "threads":  "auto",
+                       "ram_experts":  "-1",
+                       "vram_reserve":  "",
+                       "phase_prefill":  "",
+                       "phase_decode":  "",
+                       "extra":  ""
+                   }
     }
 ]

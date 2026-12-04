@@ -163,6 +163,42 @@ $script:ArchTable = @(
         LoopFrom = 6
         LoopTo = 18
         LoopRuns = 3
+    },
+    @{
+        Family = "qwen4"
+        Archs = @("qwen4exp")
+        ScanNames = @("qwen4exp")
+        Name = "Qwen4"
+        PresetFamily = "qwen4"
+        PresetAliases = @()
+        KvFormats = @("q4_0", "q8_0", "fp16")
+        CacheBias = $false
+        Mtp = $false
+        Batch = $true
+        Draft = @("mtp")
+        Vision = $false
+        NoVision = @()
+        PreserveThinking = $true
+        GdnMma = $true
+        RamExperts = "-1"
+        TailSkip = "2"
+        Window = "8"
+        Lookup = "2"
+        AttnRequant = ""
+        LoopBf16 = ""
+        Refused = @()
+        RefusedNote = ""
+        Guess = @(
+            @{ Pattern = '(?i)qwen4'; Preset = "qwen4" }
+        )
+        Blurbs = @{
+            "qwen4" = ": Qwen4 35B A3B, hybrid GDN/attention, MTP drafter pending (phase 8)"
+        }
+        MatchWords = @("qwen4")
+        Flags = @{}
+        LoopFrom = 0
+        LoopTo = 0
+        LoopRuns = 0
     }
 )
 

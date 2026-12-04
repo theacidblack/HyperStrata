@@ -47,7 +47,7 @@ class Dialog(ModalScreen[object]):
     }
     Dialog .dialog {
         width: 90%;
-        max-width: 72;
+        max-width: 60;
         height: auto;
         max-height: 90%;
         background: $surface-container-high;
@@ -79,6 +79,14 @@ class Dialog(ModalScreen[object]):
     Dialog .dialog-actions {
         height: 3;
         margin-top: $space-2;
+    }
+    Dialog .dialog-answer {
+        color: $on-surface-variant;
+        margin-top: $space-1;
+    }
+    Dialog .dialog-answer .key {
+        color: $on-surface;
+        text-style: bold;
     }
     """
 
@@ -143,18 +151,13 @@ class Dialog(ModalScreen[object]):
 
     # --- view -----------------------------------------------------------
     def hint_text(self) -> str:
-        """One line that always names the classic y/n answer."""
+        """One short line that names the classic y/n answer."""
         if self._word:
-            return (
-                f"y confirms - or type {self._word} and press Enter - "
-                "n or Esc cancels"
-            )
+            return f"y {self._confirm}   n {self._cancel}   or type {self._word}"
         if self._choices:
             first = self._choices[0][0]
-            return (
-                f"y or s takes {first} - n or Esc cancels - arrows then Enter choose"
-            )
-        return f"y or s confirms ({self._confirm}) - n or Esc cancels"
+            return f"y {first}   n {self._cancel}   arrows then enter to choose"
+        return f"y {self._confirm}   n {self._cancel}"
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
@@ -166,19 +169,19 @@ class Dialog(ModalScreen[object]):
                 yield _WordInput(
                     placeholder=self._word, id="dialog-word", classes="dialog-word"
                 )
-            yield Static(self.hint_text(), classes="dialog-hint")
-            with Horizontal(classes="dialog-actions"):
-                if self._choices:
+            if self._choices:
+                yield Static(self.hint_text(), classes="dialog-hint")
+                with Horizontal(classes="dialog-actions"):
                     for index, (label, _value) in enumerate(self._choices):
                         yield ActionChip(
                             label,
                             "filled" if index == 0 else "outlined",
                             id=f"dialog-choice-{index}",
                         )
-                else:
-                    yield ActionChip(self._confirm, "filled", id="dialog-confirm")
-                    if self._cancel:
-                        yield ActionChip(self._cancel, "outlined", id="dialog-cancel")
+            else:
+                # The owner asked for a plain y/n question, not a box with two
+                # buttons and a paragraph of help.  One line carries the keys.
+                yield Static(self.hint_text(), id="dialog-answer", classes="dialog-answer")
 
     def on_mount(self) -> None:
         if self._word:
@@ -188,6 +191,10 @@ class Dialog(ModalScreen[object]):
                 field.select_all()
             except Exception:  # noqa: BLE001 - older Textual keeps the cursor
                 pass
+            return
+        if not self._choices:
+            # No buttons to focus: the question owns the keys, and Enter is the
+            # safe answer (cancel), exactly as when Cancel was the focused chip.
             return
         chips = self._chip_list()
         if chips:
@@ -275,14 +282,17 @@ class Dialog(ModalScreen[object]):
         self.dismiss(self.confirm_value)
 
     def action_enter_default(self) -> None:
-        """Enter presses the marked chip, never the confirm value directly.
+        """Enter is the safe answer; it never confirms a question by itself.
 
-        A chip owns its own Enter binding.  If focus is anywhere else - a
-        scrolled body, for example - Enter does nothing rather than confirm a
-        question the owner has not answered.
+        A chip owns its own Enter binding.  With no chips, Enter cancels, which
+        is what the focused Cancel chip did before the plain y/n question.  A
+        typed-word question still confirms on Enter once the word matches.
         """
         if self._word:
             self.action_confirm()
+            return
+        if not self._choices:
+            self.action_cancel()
             return
         chip = self.focused
         if isinstance(chip, ActionChip):

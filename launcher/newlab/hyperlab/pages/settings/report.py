@@ -101,13 +101,16 @@ class KvRow(Horizontal):
         text-style: bold;
     }
     KvRow.-selected {
-        background: $primary-container;
+        background: transparent;
     }
     KvRow.-selected .label,
     KvRow.-selected .value,
     KvRow.-selected .hint,
     KvRow.-selected .marker {
-        color: $on-primary-container;
+        color: $primary;
+    }
+    KvRow.-selected .value {
+        text-style: bold;
     }
     """
 
@@ -142,13 +145,13 @@ class KvRow(Horizontal):
 
     def select(self) -> None:
         """Make this row the one the cursor and Enter act on."""
-        parent = self.parent
-        if parent is not None:
-            try:
-                for row in parent.query(KvRow):
-                    row.remove_class("-selected")
-            except Exception:  # noqa: BLE001 - a row may be leaving the tree
-                pass
+        # Settings draws six panels.  Clearing only the row's own parent left a
+        # previous panel's row selected, so two rows looked chosen at once.
+        try:
+            for row in self.screen.query(KvRow):
+                row.remove_class("-selected")
+        except Exception:  # noqa: BLE001 - a row may be leaving the tree
+            pass
         self.add_class("-selected")
         try:
             self.focus()

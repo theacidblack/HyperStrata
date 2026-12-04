@@ -318,15 +318,29 @@ DataTable > .datatable--header {
     text-style: bold;
 }
 
+/* The cursor is text, not a painted band.  A filled row hid the stripes of
+   its neighbours and, when the keys repeat, looked like several rows were
+   selected at once.  One accent row, bold only while the table has focus. */
 DataTable > .datatable--cursor {
-    background: $primary-container;
-    color: $on-primary-container;
+    background: transparent;
+    color: $primary;
+    text-style: bold;
+}
+
+DataTable > .datatable--hover {
+    background: transparent;
+}
+
+DataTable:focus > .datatable--cursor {
+    background: transparent;
+    color: $primary;
     text-style: bold;
 }
 
 ListRow.-selected {
-    background: $primary-container;
-    color: $on-primary-container;
+    background: transparent;
+    color: $primary;
+    text-style: bold;
 }
 
 /* --- the five states, each a word plus a token colour ----------------- */
@@ -349,12 +363,13 @@ ListRow.-selected {
     color: $error;
 }
 
-/* The cursor row is the selected row: one accent fill, the same on every
-   page that owns a cursor. */
+/* The cursor row is the selected row: one accent mark, the same on every
+   page that owns a cursor.  No fill and no transition: a 120 ms fade showed
+   two rows lit while the keys repeated. */
 .sel-row.cursor-row,
 .sel-row.-cursor {
-    background: $primary-container;
-    transition: background $motion-highlight;
+    background: transparent;
+    text-style: bold;
 }
 
 .sel-row.cursor-row .label,
@@ -363,7 +378,7 @@ ListRow.-selected {
 .sel-row.-cursor .label,
 .sel-row.-cursor .value,
 .sel-row.-cursor .note {
-    color: $on-primary-container;
+    color: $primary;
 }
 
 RichLog {
@@ -420,8 +435,9 @@ Screen.-short .optional-caption {
 }
 
 .action-bar.-cursor {
-    background: $primary-container;
-    color: $on-primary-container;
+    background: transparent;
+    color: $primary;
+    text-style: bold;
 }
 
 /* The build action is the page's first category and the first row. */

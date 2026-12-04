@@ -62,7 +62,7 @@ def make_lab(tmp: Path) -> catalog.LabPaths:
 # C07: arch table
 # --------------------------------------------------------------------------
 def test_arch_table_has_three_families_and_helpers() -> None:
-    assert [row.family for row in archs.arch_table()] == ["qwen36", "flint", "inkling2"]
+    assert [row.family for row in archs.arch_table()] == ["qwen36", "flint", "inkling2", "qwen4"]
     assert archs.family_for_arch("clover_moe") == "qwen36"
     assert archs.family_for_arch("nope") == ""
     assert archs.arch_flag_name("tiel36") == "qwen35moe"

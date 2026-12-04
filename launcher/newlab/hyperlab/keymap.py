@@ -294,6 +294,7 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
         KeyRow("b", "b", "browse", "browse"),
         KeyRow("l", "l", "open folder", "browse_in"),
         KeyRow("ctrl+s", "ctrl+s", "save", "save"),
+        KeyRow("s", "s", "save", "save"),
         KeyRow("delete", "del", "remove folder", "remove_folder", "destructive"),
         KeyRow("r", "r", "rescan", "rescan"),
     ),

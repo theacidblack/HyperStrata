@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
 from typing import Any, Iterable
 
 from hyperlab import catalog, platform
@@ -30,6 +31,9 @@ class Finding:
     arch: str
     ok: bool
     reason: str = ""
+    # "model" is a launcher; "projector" and "draft" are auxiliaries that pair
+    # with a model and never become a launcher row of their own.
+    kind: str = "model"
 
     @property
     def size_text(self) -> str:
@@ -113,14 +117,19 @@ def remove_folder(lab: catalog.LabPaths, folder: str) -> list[str]:
 # Scan and save
 # --------------------------------------------------------------------------
 def scan(lab: catalog.LabPaths, folder: str, depth: int = 3) -> list[Finding]:
-    """Every GGUF under ``folder``, recursively, with the family gate applied."""
+    """Every GGUF under ``folder``, recursively, with the family gate applied.
+
+    A finetune of a supported arch is a model like any other.  An mmproj and a
+    draft head are auxiliaries: they are listed so the user can see them, and
+    they pair with a model instead of becoming a launcher row.
+    """
     root = Path(str(folder or "")).expanduser()
     if not root.is_dir():
         return []
     out: list[Finding] = []
     for path in discovery.find_ggufs(root, depth=depth):
         name = path.name
-        if models.GGUF_SKIP_RE.search(name):
+        if _PARTIAL_RE.search(name):
             out.append(
                 Finding(
                     str(path),
@@ -130,7 +139,34 @@ def scan(lab: catalog.LabPaths, folder: str, depth: int = 3) -> list[Finding]:
                     "not a model",
                     "",
                     False,
-                    "a projector or a partial file",
+                    "a later partial part of a split model; add the -00001 file instead",
+                )
+            )
+            continue
+        kind = classify(name)
+        size = _size(path)
+        if kind == "draft":
+            # A real model can carry MTP or DRAFT in its filename.  Only a
+            # small head, or one whose arch is not a family, is a draft head.
+            header = discovery.header_for(str(path))
+            if models.family_for_arch(header.arch) and (
+                size > models.DRAFT_MAX_BYTES or header.nextn > 0
+            ):
+                kind = "model"
+        if kind != "model":
+            header = discovery.header_for(str(path))
+            label = "mmproj" if kind == "projector" else "draft head"
+            out.append(
+                Finding(
+                    str(path),
+                    name,
+                    size,
+                    "",
+                    label,
+                    header.arch,
+                    True,
+                    "",
+                    kind,
                 )
             )
             continue
@@ -149,8 +185,22 @@ def scan(lab: catalog.LabPaths, folder: str, depth: int = 3) -> list[Finding]:
                 item.reason,
             )
         )
-    out.sort(key=lambda row: (not row.ok, row.family_text.lower(), row.name.lower()))
+    out.sort(key=lambda row: (row.kind != "model", not row.ok, row.family_text.lower(), row.name.lower()))
     return out
+
+
+_PROJECTOR_RE = re.compile(r"(?i)(^mmproj|mmproj-)")
+_DRAFT_RE = re.compile(r"(?i)(^|[^a-z])(mtp|draft|dspark|dflash)([^a-z]|$)")
+_PARTIAL_RE = re.compile(r"(?i)(-(?!00001)\d{5}-of-\d{5}\.gguf$|\.part$)")
+
+
+def classify(name: str) -> str:
+    """What a GGUF file is: a model, a picture projector, or a draft head."""
+    if _PROJECTOR_RE.search(name or ""):
+        return "projector"
+    if _DRAFT_RE.search(name or ""):
+        return "draft"
+    return "model"
 
 
 def _size(path: Path) -> int:
@@ -167,7 +217,7 @@ def new_count(lab: catalog.LabPaths, findings: Iterable[Finding]) -> int:
         for row in models.load_rows(lab).rows
         if row.get("gguf")
     }
-    return sum(1 for item in findings if item.ok and item.path.lower() not in known)
+    return sum(1 for item in findings if item.ok and item.kind == "model" and item.path.lower() not in known)
 
 
 def save(lab: catalog.LabPaths, findings: Iterable[Finding]) -> SaveOutcome:
@@ -179,6 +229,10 @@ def save(lab: catalog.LabPaths, findings: Iterable[Finding]) -> SaveOutcome:
     added: list[dict[str, Any]] = []
     skipped: list[tuple[str, str]] = []
     for finding in findings:
+        if finding.kind != "model":
+            what = "projector" if finding.kind == "projector" else "draft head"
+            skipped.append((finding.path, f"{what}: pairs with its model, not a launcher"))
+            continue
         if not finding.ok:
             skipped.append((finding.path, finding.reason or "not supported"))
             continue

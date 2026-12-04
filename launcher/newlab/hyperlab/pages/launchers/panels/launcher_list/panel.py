@@ -9,6 +9,7 @@ cut at 120 columns.
 from __future__ import annotations
 
 import textwrap
+from typing import Any
 
 from textual.app import ComposeResult
 from textual.containers import Vertical
@@ -56,6 +57,32 @@ def _display_title(row: LauncherRow) -> str:
     return row.title
 
 
+def _file_name(model: dict[str, Any]) -> str:
+    """The GGUF file's own name; the one thing that tells two rows apart."""
+    raw = str(model.get("gguf") or "").strip()
+    if not raw:
+        return ""
+    name = raw.replace("\\", "/").rsplit("/", 1)[-1]
+    return name
+
+
+def _display_label(row: LauncherRow) -> str:
+    """The file name first, then the title when it says something else.
+
+    Two launchers can carry the same title while pointing at different quants,
+    so the title alone cannot be picked.  The file name is the identity; the
+    title follows only when it adds a different word.
+    """
+    name = _file_name(row.model or {})
+    title = _display_title(row)
+    if not name:
+        return title
+    stem = name[:-5] if name.lower().endswith(".gguf") else name
+    if title.strip().lower() in (name.lower(), stem.lower()):
+        return name
+    return f"{name}  {title}"
+
+
 def _vision_word(row: LauncherRow) -> str:
     """Pictures on, off, or -- when no projector is paired at all."""
     model = row.model or {}
@@ -73,6 +100,18 @@ def _fit_end(text: str, width: int) -> str:
     if len(text) <= width:
         return text
     return text[: max(0, width - 1)] + "\u2026"
+
+
+def _fit_middle(text: str, width: int) -> str:
+    """Keep both ends: model names share a prefix and the quant sits at the end."""
+    text = str(text)
+    if len(text) <= width:
+        return text
+    if width <= 3:
+        return text[: max(0, width)]
+    head = (width - 1) // 2
+    tail = width - 1 - head
+    return text[:head] + "\u2026" + (text[-tail:] if tail else "")
 
 
 def _wrap(text: str, width: int) -> list[str]:
@@ -175,17 +214,15 @@ class LauncherListPanel(Vertical):
         return max(1, body - 2 - len(reason)), reason
 
     # --- painting ------------------------------------------------------
-    def _longest_title(self) -> int:
-        return max((len(_display_title(row)) for row in self.rows), default=0)
+    def _longest_label(self) -> int:
+        return max((len(_display_label(row)) for row in self.rows), default=0)
 
     def _title_width(self, width: int) -> int:
+        # The label carries the file name, so it takes every column the fixed
+        # fields leave; cutting it at half the screen hid the quant suffix
+        # that tells two otherwise identical rows apart.
         room = max(8, width - MARKER_WIDTH - 2 - PICS_WIDTH - 2 - STATE_WIDTH)
-        try:
-            screen_half = max(8, self.app.size.width // 2)
-        except Exception:  # noqa: BLE001 - a detached panel has no screen
-            screen_half = room
-        wanted = max(8, min(self._longest_title(), screen_half))
-        return min(room, wanted)
+        return min(room, max(8, self._longest_label()))
 
     def _section_line(self, width: int, window: str = "") -> str:
         note = f"  {self.note}" if self.note else ""
@@ -201,7 +238,7 @@ class LauncherListPanel(Vertical):
         title_width = self._title_width(width)
         return (
             "    "
-            + "MODEL".ljust(title_width)
+            + "MODEL FILE".ljust(title_width)
             + "  "
             + "PICS".ljust(PICS_WIDTH)
             + "  "
@@ -210,7 +247,7 @@ class LauncherListPanel(Vertical):
 
     def _row_text(self, row: LauncherRow, width: int, selected: bool = False) -> str:
         title_width = self._title_width(width)
-        title = _fit_end(_display_title(row), title_width)
+        title = _fit_middle(_display_label(row), title_width)
         pics = _vision_word(row).ljust(PICS_WIDTH)
         state = _fit_end(_display_state(row), STATE_WIDTH)
         if selected:
@@ -318,10 +355,7 @@ class LauncherListPanel(Vertical):
         room = self._layout(width, body)[0]
         selected_line = 2 + (self.selected - self.window_start(room))
         theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
-        accented = (
-            f"bold {palette.colour(theme, 'accent')} "
-            f"on {palette.colour(theme, 'sel-bg')}"
-        )
+        accented = f"bold {palette.colour(theme, 'accent')}"
         for index, line in enumerate(lines):
             text = Text(line.ljust(width) if index < body else line)
             if self.rows and index == selected_line and 2 <= index < len(lines):

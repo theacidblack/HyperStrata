@@ -36,7 +36,7 @@ CANON: dict[str, dict[str, str]] = {
         "--ngram-match": "2",
         "--tail-skip": "2",
         "--expert-swaps": "64",
-        "--expert-policy": "adaptive",
+        "--expert-policy": "classic",
         "--ram-experts-mib": "-1",
     },
     "flint": {
@@ -53,7 +53,7 @@ CANON: dict[str, dict[str, str]] = {
         "--ngram-match": "0",
         "--tail-skip": "2",
         "--expert-swaps": "64",
-        "--expert-policy": "adaptive",
+        "--expert-policy": "classic",
         "--ram-experts-mib": "-1",
     },
     "inkling2": {
@@ -70,7 +70,7 @@ CANON: dict[str, dict[str, str]] = {
         "--ngram-match": "2",
         "--tail-skip": "2",
         "--expert-swaps": "64",
-        "--expert-policy": "adaptive",
+        "--expert-policy": "classic",
         "--attn-requant": "q5_0",
         "--loop-bf16": "on",
         "--vram-reserve-mib": "1536",

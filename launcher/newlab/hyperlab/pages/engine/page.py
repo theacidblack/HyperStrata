@@ -231,7 +231,11 @@ class EnginePage(LabPage):
         color: $error;
     }
     EnginePage .sel-row.cursor-row {
-        background: $sel-bg;
+        background: transparent;
+        color: $primary;
+    }
+    EnginePage .sel-row.cursor-row .sel-name {
+        text-style: bold;
     }
     Screen.-compact .compact-hide {
         display: none;

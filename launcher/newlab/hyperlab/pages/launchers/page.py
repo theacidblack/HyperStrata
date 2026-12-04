@@ -916,9 +916,11 @@ class LaunchersPage(LabPage):
         from hyperlab.services import models
 
         result = models.save_rows(self.service.lab, rows)
-        if getattr(result, "message", "") and not getattr(result, "is_file", True):
-            return str(result.message)
-        return None
+        # save_rows returns the written Path, or a WriteFailure.  A failure has
+        # a message and no path; treating it as success loses the row.
+        if isinstance(result, Path):
+            return None
+        return str(getattr(result, "message", "") or "the catalog was not saved")
 
     def restore_selected(self) -> ActionResult:
         """Restore this launcher to the shipped default, after one question.

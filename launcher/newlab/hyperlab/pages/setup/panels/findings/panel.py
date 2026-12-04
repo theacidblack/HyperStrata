@@ -49,8 +49,8 @@ class FindingsPanel(Panel):
             )
         if not self.findings:
             table.add_row("--", "--", "no scan yet", "enter a folder to scan")
-        elif self.findings:
-            table.move_cursor(row=0)
+        else:
+            table.move_cursor(row=max(0, min(self.cursor, len(self.findings) - 1)))
 
     def selected(self) -> Finding | None:
         if not self.findings:
@@ -62,4 +62,9 @@ class FindingsPanel(Panel):
             return False
         before = self.cursor
         self.cursor = max(0, min(len(self.findings) - 1, self.cursor + delta))
-        return self.cursor != before
+        if self.cursor != before:
+            # The DataTable owns the visible cursor; without this the highlight
+            # stays on the old row while the page's selection moves.
+            self.render_rows()
+            return True
+        return False

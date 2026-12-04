@@ -24,12 +24,13 @@ class NavItem(Static):
         background: $hover-bg;
     }
     NavItem.-active {
-        background: $primary-container;
-        color: $on-primary-container;
+        background: transparent;
+        color: $primary;
         text-style: bold;
     }
     NavItem.-active:focus {
-        background: $primary-container;
+        background: transparent;
+        color: $primary;
     }
     NavItem.-compact {
         content-align: center middle;

@@ -34,7 +34,7 @@ FIELD_DOCS: dict[str, str] = {
     "draft_model": "Separate file that proposes tokens.",
     "batch_mtp": "Each answer checks its own draft.",
     "tail_skip": "Leaves out experts; results change.",
-    "expert_policy": "Adaptive is default; classic fixed.",
+    "expert_policy": "Classic is default; adaptive learns the cache.",
     "expert_stage_mib": "Adaptive only; 0 is off.",
     "temp": "Higher temperature gives variety.",
     "top_p": "Nucleus cut: keeps likely tokens.",

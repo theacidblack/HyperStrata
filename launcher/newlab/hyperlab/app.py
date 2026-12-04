@@ -144,6 +144,20 @@ class HyperLab(App):
         padding: 0;
         background: transparent;
     }
+    /* A cursor is text, not a painted band: one accent row, no fill that can
+       look like several rows are selected while the keys repeat. */
+    DataTable > .datatable--cursor {
+        background: transparent;
+        color: $primary;
+    }
+    DataTable > .datatable--hover {
+        background: transparent;
+    }
+    DataTable:focus > .datatable--cursor {
+        background: transparent;
+        color: $primary;
+        text-style: bold;
+    }
     """
     BINDINGS = [
         *[
@@ -1288,9 +1302,15 @@ class HyperLab(App):
             if key == "logs" and not self.run_logs:
                 self.notify("run logs are off; turn them on in Settings with L")
                 return
-            # A digit is tab navigation, so it opens the tab at the nav level.
+            # A digit opens the tab and engages it: one press, not a press and
+            # an Enter.  The page's own keys work straight away, and its keys
+            # are listed in the footer.  The page keeps its cursor: Home is a
+            # movement key, not part of opening a tab.
             self._apply_page(key)
-            self._apply_level("nav")
+            self._apply_level("page")
+            self._sync_selection_hint()
+            self._update_hint()
+            self.call_after_refresh(self._update_hint)
 
     def action_show_settings(self) -> None:
         if not self._allow_page_switch():

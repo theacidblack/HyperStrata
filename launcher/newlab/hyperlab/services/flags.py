@@ -189,8 +189,8 @@ FLAG_REGISTRY: tuple[Flag, ...] = (
        help="leave out experts a window weighs under F of their weight; this changes results"),
     _f("--cache-bias", "number", "TUNING", arch_flags=True, default="0", float_=True, step=0.05,
        help="add F to a router score for each expert that is in VRAM"),
-    _f("--expert-policy", "text", "TUNING", default="adaptive", field="expert_policy",
-       help="adaptive learns the cache from the session (the default); classic keeps it fixed; "
+    _f("--expert-policy", "text", "TUNING", default="classic", field="expert_policy",
+       help="classic keeps the fixed margin (the default); adaptive learns it from the session; "
             "placement only, the cache never changes a result"),
     _f("--expert-stage-mib", "number", "TUNING", default="0", field="expert_stage_mib", step=64,
        help="MiB of VRAM for experts the adaptive cache expects next (0 = off; adaptive only)"),

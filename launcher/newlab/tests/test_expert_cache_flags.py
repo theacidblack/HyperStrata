@@ -32,12 +32,12 @@ def make_lab(tmp_path: Path) -> SimpleNamespace:
 
 
 def test_the_arch_table_carries_the_two_cache_fields() -> None:
-    assert archs.ArchRow.__dataclass_fields__["expert_policy"].default == "adaptive"
+    assert archs.ArchRow.__dataclass_fields__["expert_policy"].default == "classic"
     assert archs.ArchRow.__dataclass_fields__["expert_stage_mib"].default == 0
     for arch in ARCHES:
         row = archs.arch_row(arch)
         assert row is not None
-        assert row.expert_policy == "adaptive", arch
+        assert row.expert_policy == "classic", arch
         assert row.expert_stage_mib == 0, arch
 
 
@@ -48,7 +48,7 @@ def test_the_args_maps_carry_both_field_pairs() -> None:
     assert args._TEMPLATE_FIELDS["expert_stage_mib"] == "--expert-stage-mib"
     for arch in ARCHES:
         mapping = args.new_model_flags(arch)
-        assert mapping["--expert-policy"] == "adaptive", arch
+        assert mapping["--expert-policy"] == "classic", arch
         assert mapping["--expert-stage-mib"] == "", arch
 
 
@@ -67,12 +67,12 @@ def test_the_run_config_carries_policy_and_only_a_positive_stage(
 
     cfg = runconfig.build_run_config(row, lab)
     argv = cfg["args"]
-    assert argv[argv.index("--expert-policy") + 1] == "adaptive"
+    assert argv[argv.index("--expert-policy") + 1] == "classic"
     assert "--expert-stage-mib" not in argv
 
     args.set_model_arg_value(row, "--expert-stage-mib", "512")
     mapping = args.convert_args_to_map(row)
-    assert mapping["--expert-policy"] == "adaptive"
+    assert mapping["--expert-policy"] == "classic"
     assert mapping["--expert-stage-mib"] == "512"
     cfg = runconfig.build_run_config(row, lab)
     argv = cfg["args"]
@@ -84,7 +84,7 @@ def test_the_run_config_carries_policy_and_only_a_positive_stage(
 
 
 def test_the_registry_and_docs_carry_both_rows() -> None:
-    for name, default in (("--expert-policy", "adaptive"), ("--expert-stage-mib", "0")):
+    for name, default in (("--expert-policy", "classic"), ("--expert-stage-mib", "0")):
         flag_row = flags.flag(name)
         assert flag_row is not None, name
         assert flag_row.group == "TUNING", name
@@ -95,7 +95,7 @@ def test_the_registry_and_docs_carry_both_rows() -> None:
     assert flags.flag_values("qwen35moe", policy) == ("classic", "adaptive")
 
 
-def test_a_new_run_config_defaults_to_adaptive_for_all_three_arches(
+def test_a_new_run_config_defaults_to_classic_for_all_three_arches(
     tmp_path: Path,
 ) -> None:
     lab = make_lab(tmp_path)
@@ -114,7 +114,7 @@ def test_a_new_run_config_defaults_to_adaptive_for_all_three_arches(
         }
         args.initialize(row)
         argv = runconfig.build_run_config(row, lab)["args"]
-        assert argv[argv.index("--expert-policy") + 1] == "adaptive", arch
+        assert argv[argv.index("--expert-policy") + 1] == "classic", arch
 
 
 def test_classic_is_still_selectable_in_a_run_config(tmp_path: Path) -> None:

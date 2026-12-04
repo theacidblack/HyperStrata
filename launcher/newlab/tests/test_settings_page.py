@@ -1241,3 +1241,33 @@ def test_80x24_says_how_many_rows_are_hidden_and_scrolls_by_key(
             assert type(app.screen).__name__ == "Screen"
 
     run(check())
+
+def test_exactly_one_settings_row_is_marked_after_moving_between_panels(
+    lab: catalog.LabPaths,
+) -> None:
+    """The old clear walked one panel only, so two panels showed a cursor."""
+    from hyperlab.pages.settings.report import KvRow
+
+    write_settings(lab)
+    write_models(lab)
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press(str(app.page_number("settings")))
+            await pilot.pause()
+            page = app.query_one("#page-settings", SettingsPage)
+            rows = list(page.query(KvRow))
+            assert len(rows) > 2
+            first = rows[0]
+            second = next(row for row in rows if row.parent is not first.parent)
+            first.select()
+            await pilot.pause()
+            assert len(page.query("KvRow.-selected")) == 1
+            second.select()
+            await pilot.pause()
+            marked = list(page.query("KvRow.-selected"))
+            assert len(marked) == 1 and marked[0] is second
+
+    asyncio.run(check())

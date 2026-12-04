@@ -153,6 +153,38 @@ FAMILIES: tuple[Family, ...] = (
         },
         guess=((r"(?i)inkling", "inkling2"),),
     ),
+    Family(
+        key="qwen4",
+        display="Qwen4",
+        archs=("qwen4exp",),
+        scan_archs=("qwen4exp",),
+        kv_formats=("q4_0", "q8_0", "fp16"),
+        vision=False,
+        preserve_thinking=True,
+        draft=("mtp",),
+        native_template=False,
+        defaults={
+            "ctx": 131072,
+            "temp": 0.7,
+            "top_p": 0.8,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence": 0.0,
+            "batch": 1024,
+            "window": 8,
+            "tail_skip": 2,
+            "swaps": 64,
+            "draft": False,
+            "mtp": False,
+            "mtp_guesses": "0",
+            "ngram": True,
+            "ngram_guesses": "7",
+            "ngram_match": "2",
+            "kv": "q4_0",
+            "ram_experts": "-1",
+        },
+        guess=((r"(?i)qwen4", "qwen4"),),
+    ),
 )
 
 _BY_ARCH = {arch: family for family in FAMILIES for arch in family.archs}
@@ -290,11 +322,47 @@ def model_state(row: dict[str, Any], header: GgufHeader | None = None) -> ModelS
     return ModelState("ready")
 
 
-def size_bytes(row: dict[str, Any]) -> int:
+_SHARD_RE = re.compile(
+    r"^(?P<prefix>.*)-\d{5}-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE
+)
+
+
+def _shard_group(path: Path) -> list[Path]:
+    """Every shard of the same model, or just ``path`` for a single file.
+
+    A shard group is one prefix and one ``-of-NNNNN`` total; a sibling with a
+    different total or a different prefix is a different model, never summed.
+    """
+    match = _SHARD_RE.match(path.name)
+    if not match:
+        return [path]
+    group = re.compile(
+        r"^"
+        + re.escape(match.group("prefix"))
+        + r"-\d{5}-of-"
+        + re.escape(match.group("total"))
+        + r"\.gguf$",
+        re.IGNORECASE,
+    )
     try:
-        return Path(str(row.get("gguf") or "")).stat().st_size
+        siblings = [
+            item
+            for item in path.parent.iterdir()
+            if item.is_file() and group.match(item.name)
+        ]
     except OSError:
-        return 0
+        return [path]
+    return sorted(siblings, key=lambda item: item.name) or [path]
+
+
+def size_bytes(row: dict[str, Any]) -> int:
+    total = 0
+    for item in _shard_group(Path(str(row.get("gguf") or ""))):
+        try:
+            total += item.stat().st_size
+        except OSError:
+            pass
+    return total
 
 
 def size_text(row: dict[str, Any]) -> str:
@@ -429,12 +497,27 @@ def launcher_row(
     preset = preset_service.default_preset(lab, family.key)
     if preset:
         preset_service.apply_preset(row, preset)
+    # The arch preset is the working context (131072).  A file's own stated
+    # limit may only lower it if the file cannot hold that much; it never
+    # raises it, or a new launcher would silently start at the file's 256K
+    # maximum instead of the preset the owner chose.
     if header.context:
-        row["ctx"] = max(CTX_MIN, min(int(header.context), CTX_MAX))
+        stated = max(CTX_MIN, min(int(header.context), CTX_MAX))
+        row["ctx"] = min(int(row.get("ctx") or CTX_MIN), stated)
     row["port"] = family_defaults(family).get("port", 8080)
     from . import args as args_service
 
     args_service.sync_fields_to_args(row)
+    # A separate draft head beside the model is paired here, so the launcher is
+    # ready to run without the user hunting for it.  The model's own MTP block
+    # wins; a draft file is only for a family that takes one.
+    if "file" in family.draft and not row.get("mtp") and not row.get("draft_model"):
+        try:
+            head = find_draft(lab, row)
+        except Exception:  # noqa: BLE001 - a missing head is not a failed add
+            head = ""
+        if head:
+            row["draft_model"] = head
     return row
 
 

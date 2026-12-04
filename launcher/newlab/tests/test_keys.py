@@ -433,8 +433,8 @@ def test_a_destructive_question_accepts_y_and_also_the_typed_word() -> None:
             )
             await pilot.pause()
             dialog = pilot.app.screen
-            hint = str(dialog.query_one(".dialog-hint", Static).render())
-            assert "y confirms" in hint and "n or Esc cancels" in hint
+            hint = str(dialog.query_one("#dialog-answer", Static).render())
+            assert "y Delete" in hint and "n Keep" in hint and "type delete" in hint
             # s is a yes key on a plain question, but the word box keeps the
             # letter it needs.
             await pilot.press("s")
@@ -851,14 +851,18 @@ def test_a_click_on_the_tab_bar_stays_in_nav_and_a_click_in_the_body_engages() -
 
 
 def test_a_dialog_button_is_reachable_with_the_arrow_keys() -> None:
-    """The owner called the buttons unreachable: arrows move, Enter runs."""
+    """A three-way question keeps its buttons; arrows move, Enter runs."""
     async def check() -> None:
         app = HyperLab()
         answers: list[object] = []
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             app.push_screen(
-                Dialog("Build the engine?", "One question.", confirm="Build", cancel="Cancel"),
+                Dialog(
+                    "Build the engine?",
+                    "One question.",
+                    choices=[("Build", "build"), ("Cancel", None)],
+                ),
                 answers.append,
             )
             await pilot.pause()
@@ -872,14 +876,17 @@ def test_a_dialog_button_is_reachable_with_the_arrow_keys() -> None:
             assert chips[0].has_focus, "left goes to Build"
             await pilot.press("enter")
             await pilot.pause()
-            assert answers[-1] is True
+            assert answers[-1] == "build"
 
+            # A plain yes/no question has no buttons now: Enter is the safe
+            # answer and never confirms by itself.
             app.push_screen(
                 Dialog("Build the engine?", "One question.", confirm="Build", cancel="Cancel"),
                 answers.append,
             )
             await pilot.pause()
-            dialog = app.screen
+            plain = app.screen
+            assert not list(plain.query(ActionChip))
             await pilot.press("enter")
             await pilot.pause()
             assert answers[-1] is False, "Enter alone must not confirm"

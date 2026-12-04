@@ -426,25 +426,7 @@ def http_get(url: str, timeout: float = HTTP_TIMEOUT_S) -> tuple[int, str]:
 
 def model_need_gib(model: dict[str, Any]) -> float:
     """The GGUF bytes a model needs, every shard counted, in GiB."""
-    path = Path(str(model.get("gguf") or ""))
-    if not path.is_file():
-        return 0.0
-    files = [path]
-    match = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", path.name, re.IGNORECASE)
-    if match:
-        prefix = path.name[: match.start()]
-        try:
-            shards = sorted(path.parent.glob(f"{prefix}-*-of-{match.group(2)}.gguf"))
-            files = shards or [path]
-        except OSError:
-            files = [path]
-    total = 0
-    for item in files:
-        try:
-            total += item.stat().st_size
-        except OSError:
-            pass
-    return total / (1024 ** 3)
+    return models.size_bytes(model) / (1024 ** 3)
 
 
 def memory_note(model: dict[str, Any], ram_gib: float) -> str:

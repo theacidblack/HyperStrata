@@ -200,7 +200,10 @@ class ModelTablePanel(Vertical):
             model_id = str(row.get("id") or "")
             self.states[model_id] = state
             self.order.append(model_id)
-            title = str(row.get("name") or row.get("title") or model_id or "--")
+            # The GGUF file's own name is what tells two rows apart; the title
+            # is a label the owner chose and can repeat across quants.
+            file_name = Path(str(row.get("gguf") or "")).name
+            title = file_name or str(row.get("name") or row.get("title") or model_id or "--")
             if self._takes_pictures(row):
                 title += " +pictures"
             family = service.family_display(str(row.get("family") or "")) or ""

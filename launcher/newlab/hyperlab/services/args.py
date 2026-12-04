@@ -332,7 +332,7 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
         "--conversation-cache-min-free-mib": "2560",
         "--pinned-session": "",
         "--tail-skip": "0",
-        "--expert-policy": "adaptive",
+        "--expert-policy": "classic",
         "--expert-stage-mib": "0",
         "--skip-weight": "",
         "--cache-bias": "0",
@@ -432,6 +432,10 @@ def apply_caps(row: dict[str, Any], mapping: dict[str, str]) -> bool:
         want_draft, want_mtp = "off", "on"
     else:
         want_draft, want_mtp = "off", "off"
+    # A family whose MTP drafter has not landed keeps its block off even when the file carries one.
+    arch_row = archs.arch_row(str(row.get("arch") or flags.arch_for_row(row)))
+    if arch_row is not None and not arch_row.mtp_ready:
+        want_mtp = "off"
     if mapping.get("--draft") != want_draft:
         mapping["--draft"] = want_draft
         changed = True

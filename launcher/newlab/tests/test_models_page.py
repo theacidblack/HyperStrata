@@ -332,7 +332,7 @@ def test_a_scan_counts_every_file_and_says_why_one_was_refused(tmp_path: Path) -
     write_gguf(folder / "Qwen-A-Q4.gguf", "qwen35moe", nextn=1)
     write_gguf(folder / "Qwen-B-Q5.gguf", "qwen35moe", nextn=1)
     write_gguf(folder / "Flint-40B-Q4.gguf", "flint")
-    write_gguf(folder / "Inkling-2-Mini-Loop.gguf", "inkling2_loop")
+    write_gguf(folder / "Llama-3-8B-Q4.gguf", "llama")
 
     async def check() -> None:
         async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
@@ -347,7 +347,7 @@ def test_a_scan_counts_every_file_and_says_why_one_was_refused(tmp_path: Path) -
             # with its reason, in the one summary line under the list.
             assert "added 3" in first.message
             assert "1 refused" in first.message
-            assert "loop" in first.message
+            assert "llama" in first.message
             note = str(page.query_one("#models-note").render())
             assert "added 3" in note
             assert "1 refused" in note
@@ -538,17 +538,17 @@ def test_a_missing_file_says_what_to_do_and_r_will_not_start_it(tmp_path: Path) 
 
 def test_a_refused_arch_says_why_and_the_next_key(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
-    loop = write_gguf(tmp_path / "Inkling-2-Mini-24L.gguf", "inkling2_loop")
+    alien = write_gguf(tmp_path / "Llama-3-8B-Q4.gguf", "llama")
     write_catalog(
         lab,
         [
             {
-                "id": "loop",
-                "name": "Inkling 2 Mini 24L",
-                "title": "Inkling 2 Mini 24L",
-                "family": "inkling2",
-                "arch": "inkling2_loop",
-                "gguf": str(loop),
+                "id": "alien",
+                "name": "Llama 3 8B",
+                "title": "Llama 3 8B",
+                "family": "llama",
+                "arch": "llama",
+                "gguf": str(alien),
                 "ctx": models.CTX_MIN,
             }
         ],

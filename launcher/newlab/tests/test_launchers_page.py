@@ -211,8 +211,9 @@ def test_each_row_carries_a_state_and_a_reason(tmp_path: Path) -> None:
     assert "not there" in rows["gone"].reason
     assert rows["bad"].state == "not ready"
     assert rows["bad"].reason
-    assert rows["loop"].state == "not ready"
-    assert "loop" in rows["loop"].reason.lower() or "Inkling" in rows["loop"].reason
+    # inkling2_loop is the same family in its loop layout; it runs.
+    assert rows["loop"].state == "ready"
+    assert rows["loop"].reason
 
 
 def test_a_half_made_launcher_names_the_key_that_opens_its_editor(
@@ -623,12 +624,15 @@ def test_full_model_name_fits_and_the_right_block_has_three_sections(tmp_path: P
             await pilot.pause()
             width, body = page.list_panel.geometry()
             lines = page.list_panel.build_lines(width, body)
-            assert long_name in "\n".join(lines), lines
-            assert "\u2026" not in "\n".join(lines), lines
-            # The legacy section head names the ready count on the same line.
+            text = "\n".join(lines)
+            # The row is identified by its file.  The title follows, and when
+            # the column is too narrow the middle is cut, never the quant tail.
+            assert "model.gguf" in text, lines
+            assert "Q4_K_M" in text, lines
             assert lines[0].strip().startswith("MODELS"), lines
             assert "1 of 1 files ok" in lines[0], lines
             assert lines[1].startswith("    MODEL")
+            assert "MODEL FILE" in lines[1]
             # A ready selection does not repeat its reason under the list.
             assert not any(line.startswith("reason") for line in lines)
             live_width, live_body = page.live_panel.geometry()
@@ -789,8 +793,6 @@ def test_the_shell_w_s_and_delete_reach_the_launch_list(tmp_path: Path, monkeypa
             await pilot.pause(0.2)
             page = app.query_one("#page-launchers")
             assert page.selected_index == 0
-            await pilot.press("enter")  # the digit opens at nav; Enter enters the page
-            await pilot.pause()
             await pilot.press("s")
             await pilot.pause()
             assert page.selected_index == 1
@@ -911,9 +913,7 @@ def test_esc_leaves_the_launchers_page_one_level_at_a_time(
             await pilot.press("3")
             await pilot.pause(0.2)
             assert app.current_page == "launchers"
-            assert app.focus_level == "nav"
-            await pilot.press("enter")  # engage
-            await pilot.pause()
+            # One key opens the tab and engages it.
             assert app.focus_level == "page"
             await pilot.press("escape")
             await pilot.pause()
@@ -1099,8 +1099,6 @@ def test_e_on_launchers_opens_the_editor_for_the_selected_model(
     async def check() -> None:
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.press("3")
-            await pilot.pause(0.2)
-            await pilot.press("enter")  # engage the Launchers page
             await pilot.pause(0.2)
             page = app.query_one("#page-launchers")
             page.selected_index = 1

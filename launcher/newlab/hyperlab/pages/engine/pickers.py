@@ -39,11 +39,11 @@ class MultiPick(ModalScreen[list[str] | None]):
         width: 1fr;
     }
     MultiPick .pick-row.on {
-        background: $sel-bg;
         color: $accent;
+        text-style: bold;
     }
     MultiPick .pick-row.cursor {
-        background: $sel-bg;
+        color: $primary;
     }
     MultiPick .pick-hint {
         height: 1;

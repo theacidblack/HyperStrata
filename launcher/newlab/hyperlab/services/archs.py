@@ -40,10 +40,11 @@ class ArchRow:
     ram_experts: str = ""
     vram_reserve: str = ""
     tail_skip: str = "2"
-    expert_policy: str = "adaptive"
+    expert_policy: str = "classic"
     expert_stage_mib: int = 0
     window: str = "1"
     draft_on: bool = True
+    mtp_ready: bool = True
     ngram: bool = True
     mtp_guesses: str = "3"
     ngram_guesses: str = "7"
@@ -81,7 +82,7 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         ram_experts="-1",
         vram_reserve="",
         tail_skip="2",
-        expert_policy="adaptive",
+        expert_policy="classic",
         expert_stage_mib=0,
         window="8",
         draft_on=False,
@@ -123,7 +124,7 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         ram_experts="-1",
         vram_reserve="",
         tail_skip="2",
-        expert_policy="adaptive",
+        expert_policy="classic",
         expert_stage_mib=0,
         window="1",
         draft_on=False,
@@ -160,7 +161,7 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         ram_experts="",
         vram_reserve="1536",
         tail_skip="2",
-        expert_policy="adaptive",
+        expert_policy="classic",
         expert_stage_mib=0,
         window="1",
         draft_on=False,
@@ -185,6 +186,33 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
             "--attn-requant": ("inkling2",),
             "--loop-bf16": ("inkling2",),
         },
+    ),
+    ArchRow(
+        family="qwen4",
+        name="Qwen4",
+        archs=("qwen4exp",),
+        scan_names=("qwen4exp",),
+        preset_family="qwen4",
+        kv_formats=("q4_0", "q8_0", "fp16"),
+        cache_bias=False,
+        mtp=False,
+        batch=True,
+        draft=("mtp",),
+        vision=False,
+        preserve_thinking=True,
+        gdn_mma=True,
+        ram_experts="-1",
+        tail_skip="2",
+        window="8",
+        ngram_match="2",
+        draft_on=False,
+        mtp_ready=False,
+        mtp_guesses="0",
+        guess=((r"(?i)qwen4", "qwen4"),),
+        blurbs={
+            "qwen4": ": Qwen4 35B A3B, hybrid GDN/attention, MTP drafter pending (phase 8)",
+        },
+        match_words=("qwen4",),
     ),
 )
 

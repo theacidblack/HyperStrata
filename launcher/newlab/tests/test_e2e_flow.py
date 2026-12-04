@@ -1042,7 +1042,8 @@ def test_launch_unload_on_server_and_b_back_to_the_task(
             await pilot.pause()
             assert isinstance(app.screen, Dialog)
             assert "unload" in app.screen._title.lower()
-            assert getattr(app.focused, "id", "") == "dialog-cancel"
+            # The plain y/n question has no buttons; Enter is the safe answer.
+            assert app.screen.query_one("#dialog-answer")
             await pilot.press("enter")
             await pilot.pause()
             assert kit.service.is_alive()

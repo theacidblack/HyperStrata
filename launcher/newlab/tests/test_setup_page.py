@@ -74,10 +74,12 @@ def test_scan_lists_supported_files_with_family_and_raw_arch(tmp_path: Path) -> 
     assert by_name["Flint-40B-A2.5B.gguf"].family == "flint"
     assert not by_name["unsupported.gguf"].ok
     assert "not one of the three families" in by_name["unsupported.gguf"].reason
-    assert not by_name["Inkling-2-Mini-loop.gguf"].ok
-    assert "24-layer" in by_name["Inkling-2-Mini-loop.gguf"].reason
-    assert not by_name["mmproj-qwen.gguf"].ok
-    assert "projector" in by_name["mmproj-qwen.gguf"].reason
+    # The 24-layer loop layout is the same family and now loads.
+    assert by_name["Inkling-2-Mini-loop.gguf"].ok
+    assert by_name["Inkling-2-Mini-loop.gguf"].arch == "inkling2_loop"
+    # An mmproj is an auxiliary, not a refusal: it pairs with its model.
+    assert by_name["mmproj-qwen.gguf"].ok
+    assert by_name["mmproj-qwen.gguf"].kind == "projector"
     assert not by_name["junk.gguf"].ok
     assert "GGUF" in by_name["junk.gguf"].reason
 
@@ -119,17 +121,20 @@ def test_save_adds_only_supported_files_and_never_overwrites(tmp_path: Path) -> 
     page.scan_folder(str(folder))
     outcome = page.save()
     assert outcome.ok
-    assert len(outcome.added) == 1 and outcome.added[0]["arch"] == "flint"
+    archs = {str(row.get("arch")) for row in outcome.added}
+    assert archs == {"flint", "inkling2_loop"}
     rows = models.load_rows(lab).rows
     kept = [row for row in rows if str(row.get("id")) == "keep-me"]
     assert len(kept) == 1
     assert kept[0]["title"] == "Keep me"
     assert not any("unsupported" in str(row.get("gguf")) for row in rows)
-    assert not any("Inkling-2-Mini-loop" in str(row.get("gguf")) for row in rows)
+    assert any("Inkling-2-Mini-loop" in str(row.get("gguf")) for row in rows)
+    # The mmproj never becomes a launcher; it is an auxiliary.
+    assert not any("mmproj-qwen" in str(row.get("gguf")) for row in rows)
     # A second save changes nothing.
     again = page.save()
     assert again.ok and again.added == ()
-    assert len(models.load_rows(lab).rows) == 2
+    assert len(models.load_rows(lab).rows) == 3
 
 
 class SetupApp(App):
@@ -260,6 +265,39 @@ def test_enter_on_the_dotdot_row_walks_up_one_folder(tmp_path: Path) -> None:
             assert page.browse_path == str(root)
 
     asyncio.run(check())
+
+
+def test_a_model_whose_name_says_mtp_is_not_mistaken_for_a_draft_head(
+    tmp_path: Path,
+) -> None:
+    """A real MTP model was classified as a draft head and never saved."""
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "models"
+    write_gguf(
+        folder / "Qwen3.6-35B-A3B-MTP-UD-Q4_K_M.gguf", "qwen35moe", nextn=1
+    )
+
+    page = SetupPage(lab)
+    page.add_folder(str(folder))
+    findings = page.scan_folder(str(folder))
+    assert findings and findings[0].kind == "model"
+    assert findings[0].ok
+    outcome = page.save()
+    assert outcome.ok and len(outcome.added) == 1
+    assert "MTP" in str(outcome.added[0]["gguf"])
+
+
+def test_a_small_dspark_head_is_still_a_draft_head(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "models"
+    write_gguf(folder / "inkling2-dspark.gguf", "inkling2")
+
+    page = SetupPage(lab)
+    page.add_folder(str(folder))
+    findings = page.scan_folder(str(folder))
+    assert findings and findings[0].kind == "draft"
+    outcome = page.save()
+    assert outcome.added == ()
 
 
 def test_only_later_gguf_shards_are_skipped_as_partial(tmp_path: Path) -> None:
@@ -402,3 +440,25 @@ def test_a_file_the_lab_could_not_serve_is_refused_at_scan_time(
     saved = {str(row.get("gguf")) for row in models.load_rows(lab).rows}
     names = {Path(path).name for path in saved}
     assert names == {"Qwen-No-Template.gguf", "Qwen-Ok.gguf"}
+
+def test_moving_the_findings_cursor_moves_the_table_row(tmp_path: Path) -> None:
+    """The page cursor moved but the DataTable highlight stayed on row 0."""
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "models"
+    write_gguf(folder / "A-Qwen.gguf", "qwen35moe")
+    write_gguf(folder / "B-Flint.gguf", "flint")
+
+    async def check() -> None:
+        page = SetupPage(lab, id="page-setup", classes="page")
+        page.add_folder(str(folder))
+        page.scan_folder(str(folder))
+        async with SetupApp(page).run_test(size=(120, 36)) as pilot:
+            await pilot.pause(0.2)
+            assert len(page.findings) >= 2
+            assert page.findings_panel.move(1) is True
+            await pilot.pause()
+            table = page.query_one("#setup-findings")
+            assert page.findings_panel.cursor == 1
+            assert table.cursor_row == 1
+
+    asyncio.run(check())

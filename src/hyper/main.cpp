@@ -8,6 +8,8 @@
 #include "conversations.hpp"
 #include "engine.hpp"
 #include "guesses.hpp"
+#include "qwen4_ple.hpp"
+#include "subsystem_log.hpp"
 #include "vision.hpp"
 #include "vision_registry.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -577,7 +579,18 @@ struct Session {
           ngram_guesses(s.ngram_guesses),
           repeats(std::max(s.ngram_match, 3), 64, (size_t) e.max_context() + 4096),
           policy(most),
-          block_on(s.block && e.drafts() && s.mtp_guesses > 0) {}
+          block_on(s.block && e.drafts() && s.mtp_guesses > 0) {
+        // The startup line for the repeat lookup: on in every family, no weights loaded.  Off is quiet unless
+        // STRATA_SUBSYSTEM_DEBUG=1, and STRATA_SUBSYSTEM_LOG=0 silences both.
+        if (strata::poly::subsystem_log_enabled()) {
+            const int window = std::min(most, std::max(1, s.ngram_guesses + 1));
+            if (look)
+                std::fprintf(stderr, "%s\n",
+                             strata::poly::lookup_start_line(true, s.ngram_match, window, s.ngram_guesses).c_str());
+            else if (strata::poly::subsystem_debug_enabled())
+                std::fprintf(stderr, "%s\n", strata::poly::lookup_start_line(false, 0, 0, 0).c_str());
+        }
+    }
 
     static CacheOptions with_floor(const CacheFlags& f) {
         CacheOptions o = f.o;
@@ -594,6 +607,7 @@ struct Session {
         int64_t produced = 0, resume = 0, read = 0;
         int64_t gave_way = -1;   // where `between` stopped the read
         int64_t guessed = 0, guessed_right = 0;
+        int64_t look_offered = 0, look_accepted = 0, look_steps = 0;   // the repeat lookup's own work
         double prompt_ms = 0, decode_ms = 0;
         const char* finish = "length";
     };
@@ -819,7 +833,12 @@ struct Session {
                 const double one_ms = policy.cost_ms(1);   // a token alone, as the policy has measured it
                 policy.observe(use.lookup, use.t, right, match, round_ms);
                 // a lookup window's passes saved against the round's time over one pass, for LookupGate
-                if (use.lookup) gate.saw(offered, right, one_ms, round_ms, round_ms > 0.0);
+                if (use.lookup) {
+                    gate.saw(offered, right, one_ms, round_ms, round_ms > 0.0);
+                    r.look_offered += offered;
+                    r.look_accepted += right;
+                    ++r.look_steps;
+                }
                 if (!more) break;
             }
         }
@@ -1447,6 +1466,9 @@ int serve(Session& ss, VisionEncoder* vision) {
         }
 
         const strata::poly::Stats before = engine.stats();
+        const strata::poly::qwen4::PleTable* ple = strata::poly::qwen4::ple_live_table();
+        const strata::poly::qwen4::PleTable::Stats ple_before =
+            ple != nullptr ? ple->stats() : strata::poly::qwen4::PleTable::Stats{};
         int64_t resume = 0;
         Session::Result r;
         int32_t first = -1;   // the token BGEN's read picks
@@ -1506,6 +1528,17 @@ int serve(Session& ss, VisionEncoder* vision) {
             std::fprintf(stderr, ", drafts accepted %lld of %lld\n", (long long) r.guessed_right, (long long) r.guessed);
         else
             std::fprintf(stderr, "\n");
+        // One line per subsystem that did work in THIS request, from its own counters, under the same silence
+        // switch: the PLE table (only when a row was read) and the repeat lookup (only when it proposed).
+        if (strata::poly::subsystem_log_enabled()) {
+            if (ple != nullptr) {
+                const std::string line = strata::poly::qwen4::ple_request_line(
+                    *ple, ple_before, r.read + r.produced, r.prompt_ms + r.decode_ms);
+                if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+            }
+            const std::string looked = strata::poly::lookup_request_line(r.look_offered, r.look_accepted, r.look_steps);
+            if (!looked.empty()) std::fprintf(stderr, "%s\n", looked.c_str());
+        }
         // DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafts offered> <reused>
         //      <experts from VRAM> <experts> <RAM blobs> <file blobs> <file MB> <prompt tokens read> <offloaded>
         const strata::poly::Stats& now = engine.stats();

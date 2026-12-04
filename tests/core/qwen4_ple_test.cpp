@@ -575,6 +575,67 @@ void test_streaming(const fs::path& dir, const std::string& path) {
     t.close();
 }
 
+/// The two subsystem labels, their startup lines and their per-request lines, from the reader's counters.
+void test_subsystem_lines(const fs::path& dir) {
+    std::printf("subsystem log lines\n");
+    PleTable closed;
+    check(closed.open_line().empty(), "a closed table has no PLE line");
+    check(ple_live_table() == nullptr, "a synthetic open is not the process's live table");
+
+    const std::string path = write_table(dir / "ple-lines.bin", kPrefix);
+    PleTable t;
+    std::string err;
+    PleTableMeta m = synthetic_meta(kPrefix);
+    const size_t budget = size_t(8) << 20;
+    const bool o = t.open_synthetic(path, m, budget, err);
+    check(o, "the line test's table opens" + (o ? "" : (": " + err)));
+    if (!o) return;
+
+    const std::string line = t.open_line();
+    char gib[32];
+    std::snprintf(gib, sizeof gib, "%.2f GiB",
+                  (double) kSyntheticRows * kPleRowBytes / (double) (size_t(1) << 30));
+    check(line.rfind("ple: ", 0) == 0, "the table's line carries its own ple: label: " + line);
+    check(line.find(std::to_string(kSyntheticRows) + " rows x " + std::to_string(kPleHeadDim) + " iq4_nl") !=
+              std::string::npos,
+          "the row count and shape come from the table that was opened");
+    check(line.find(gib) != std::string::npos && line.find("160003584") == std::string::npos,
+          "the GiB size is rows x stride, not the FACTS constant");
+    check(line.find("cache " + std::to_string(t.cache_bytes() >> 20) + " MiB") != std::string::npos,
+          "the cache size is the budget open() actually rounded to");
+    check(line.find("no mapping") != std::string::npos, "the line says the table is not mapped");
+
+    // Per request, from the counters this request moved, not from a constant.
+    const PleTable::Stats before = t.stats();
+    const uint32_t rows[4] = {0u, 10u, 100u, 1000u};
+    std::vector<uint8_t> raw(4 * kPleRowBytes);
+    const bool got = t.gather_raw(rows, 4, raw.data());
+    const uint64_t pages = t.stats().page_reads - before.page_reads;
+    const uint64_t bytes = t.stats().bytes_read - before.bytes_read;
+    const std::string req = ple_request_line(t, before, 4, 2.0);
+    char pages_s[48], mib_s[48];
+    std::snprintf(pages_s, sizeof pages_s, "%llu pages read", (unsigned long long) pages);
+    std::snprintf(mib_s, sizeof mib_s, "%.2f MiB", (double) bytes / (1024.0 * 1024.0));
+    check(got && req.rfind("ple: ", 0) == 0, "a request that read rows gets a ple: line: " + req);
+    check(req.find(pages_s) != std::string::npos && req.find(mib_s) != std::string::npos,
+          "the page and MiB numbers are this request's counters");
+    check(req.find("cache hit") != std::string::npos, "a used table reports its cache share");
+    const PleTable::Stats quiet = t.stats();
+    check(ple_request_line(t, quiet, 1, 1.0).empty(), "a request that read no row gets no PLE line");
+
+    // The repeat lookup's labels: its own lines, distinct from the table's.
+    const std::string start = strata::poly::lookup_start_line(true, 2, 8, 7);
+    check(start == "lookup: repeat match 2, window 8, guesses 7, no weights",
+          "the lookup's start line carries the flags it runs with: " + start);
+    check(strata::poly::lookup_start_line(false, 2, 8, 7) == "lookup: off", "an off lookup says off");
+    const std::string looked = strata::poly::lookup_request_line(41, 33, 10);
+    check(looked == "lookup: 41 proposals, 33 accepted (80%), 3.3 tokens/step",
+          "the lookup's request line comes from its proposal counters: " + looked);
+    check(strata::poly::lookup_request_line(0, 0, 0).empty(), "a request that proposed nothing gets no lookup line");
+    check(line.rfind("lookup:", 0) != 0 && start.rfind("ple:", 0) != 0,
+          "the PLE and lookup labels are distinct");
+}
+
 void test_real(const std::string& path) {
     std::printf("real shard-2 check\n");
     PleTable t;
@@ -620,6 +681,7 @@ int main(int argc, char** argv) {
     test_shape_note(dir.path);
     test_reader(dir.path);
     test_streaming(dir.path, write_table(dir.path / "ple-stream.bin", kPrefix));
+    test_subsystem_lines(dir.path);
 
     std::string real = argc > 1 ? argv[1] : "";
     if (real.empty()) {

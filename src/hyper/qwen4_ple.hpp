@@ -27,6 +27,8 @@
 #include <string>
 #include <vector>
 
+#include "subsystem_log.hpp"
+
 namespace strata::poly::qwen4 {
 
 // ---------------------------------------------------------------------------------------------- geometry
@@ -200,6 +202,12 @@ public:
     const Stats& stats() const;
     void reset_stats();
 
+    /// "ple: table streamed from disk, <rows> rows x <dim> <type>, <GiB> GiB, cache <MiB> MiB, no mapping":
+    /// the reader's opened geometry, never a constant.  Empty when the table is closed.
+    std::string open_line() const;
+    /// Prints open_line() once, when STRATA_SUBSYSTEM_LOG is on.  open() calls it for a production table.
+    void log_open() const;
+
     /// The exact byte budget the cache holds (rounds the requested budget down; never exceeds it).
     size_t cache_bytes() const;
     /// Number of cache slots: key (4) + one raw row.
@@ -213,5 +221,12 @@ private:
     bool open_impl(const std::string& path, const PleTableMeta& meta, size_t cache_bytes, bool production,
                    std::string& err);
 };
+
+/// The table a production open() left open, or nullptr when the family has none (the host's request summary).
+const PleTable* ple_live_table();
+
+/// One request's PLE line from the reader's own counters: page reads, the bytes they cost, ms a token and
+/// the cache hit share.  Empty when the request read no row, so a family without a table says nothing.
+std::string ple_request_line(const PleTable& table, const PleTable::Stats& before, int64_t tokens, double ms);
 
 }  // namespace strata::poly::qwen4

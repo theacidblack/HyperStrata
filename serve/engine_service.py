@@ -385,6 +385,10 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
                     say("cache", status_line("load", f"filling the expert cache ({n})", console.rich()))
                 elif "session is up" in line:
                     say("up", status_line("load", "almost ready", console.rich()))
+                elif line.lstrip().startswith("ple: "):
+                    say("ple", "[ple] " + line.split("ple: ", 1)[1].strip())
+                elif line.lstrip().startswith("lookup: "):
+                    say("lookup", "[lookup] " + line.split("lookup: ", 1)[1].strip())
         if time.time() - last > heartbeat:
             last = time.time()
             console.event(status_line("load", f"still starting   {time.time() - t0:.0f} s", console.rich()))

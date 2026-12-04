@@ -7,6 +7,7 @@
 #include "qwen4_ple.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -431,11 +432,15 @@ void free_page_aligned(void* p) {
 
 }  // namespace
 
+// The one production table this process opened, for the host's per-request summary.  Synthetic opens stay out.
+static PleTable* g_live_table = nullptr;
+
 // -------------------------------------------------------------------------------------------------- reader
 struct PleTable::Impl {
     PleTableMeta meta = PleTableMeta::facts();
     std::string path;
     bool opened = false;
+    bool logged = false;
     uint64_t file_size = 0;
     Stats stats;
 
@@ -658,7 +663,47 @@ void PleTable::reset_stats() { impl_->stats = Stats{}; }
 size_t PleTable::cache_bytes() const { return impl_->cache_budget_used; }
 size_t PleTable::cache_entries() const { return (size_t) impl_->nsets * kCacheWays; }
 
+std::string PleTable::open_line() const {
+    if (impl_ == nullptr || !impl_->opened) return std::string();
+    const PleTableMeta& m = impl_->meta;
+    std::string type = ple_type_name(m.type);
+    for (char& c : type) c = (char) std::tolower((unsigned char) c);
+    const double gib = (double) m.rows * (double) m.stride() / (double) (size_t(1) << 30);
+    char buf[256];
+    std::snprintf(buf, sizeof buf,
+                  "ple: table streamed from disk, %lld rows x %d %s, %.2f GiB, cache %zu MiB, no mapping",
+                  (long long) m.rows, m.head_dim, type.c_str(), gib, cache_bytes() >> 20);
+    return buf;
+}
+
+void PleTable::log_open() const {
+    if (impl_ == nullptr || impl_->logged || !subsystem_log_enabled()) return;
+    const std::string line = open_line();
+    if (line.empty()) return;
+    impl_->logged = true;
+    std::fprintf(stderr, "%s\n", line.c_str());
+}
+
+const PleTable* ple_live_table() { return g_live_table; }
+
+std::string ple_request_line(const PleTable& table, const PleTable::Stats& before, int64_t tokens, double ms) {
+    const PleTable::Stats& s = table.stats();
+    const uint64_t hits = s.cache_hits - before.cache_hits;
+    const uint64_t misses = s.cache_misses - before.cache_misses;
+    const uint64_t pages = s.page_reads - before.page_reads;
+    const uint64_t bytes = s.bytes_read - before.bytes_read;
+    if (hits + misses == 0) return std::string();
+    const double mib = (double) bytes / (1024.0 * 1024.0);
+    const double ms_per_token = tokens > 0 ? ms / (double) tokens : 0.0;
+    const double hit_pct = 100.0 * (double) hits / (double) (hits + misses);
+    char buf[192];
+    std::snprintf(buf, sizeof buf, "ple: %llu pages read, %.2f MiB, %.2f ms/token, cache hit %.0f%%",
+                  (unsigned long long) pages, mib, ms_per_token, hit_pct);
+    return buf;
+}
+
 void PleTable::close() {
+    if (g_live_table == this) g_live_table = nullptr;
     if (impl_ == nullptr || !impl_->opened) return;
     impl_->close_file();
     free_page_aligned(impl_->buf_mem);
@@ -769,7 +814,12 @@ bool PleTable::open_impl(const std::string& path, const PleTableMeta& meta, size
     im.cache_init(cache_bytes);
     im.meta = m;
     im.opened = true;
+    im.logged = false;
     im.stats = Stats{};
+    if (production) {
+        g_live_table = this;
+        log_open();
+    }
     return true;
 }
 

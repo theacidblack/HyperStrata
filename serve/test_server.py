@@ -3137,6 +3137,15 @@ class StartNarrator(unittest.TestCase):
         self.assertIn("loading the experts into RAM (tens of GB)", said)
         self.assertIn("experts loaded: 31.64 GiB at 3.17 GiB/s", said)
 
+    def test_the_two_subsystems_are_prefixed_apart(self):
+        said = self.narrate([], ["ple: table streamed from disk, 160003584 rows x 128 iq4_nl, 10.73 GiB, "
+                                 "cache 152 MiB, no mapping",
+                                 "lookup: repeat match 2, window 8, guesses 7, no weights"])
+        self.assertIn("[ple] table streamed from disk, 160003584 rows", said)
+        self.assertIn("[lookup] repeat match 2, window 8, guesses 7, no weights", said)
+        self.assertNotIn("[ple] repeat match", said)
+        self.assertNotIn("[lookup] table streamed", said)
+
 
 class CancelledRead(unittest.TestCase):
     """#471: a request cancelled while its prompt was read is recorded with the tokens the engine read (the DONE

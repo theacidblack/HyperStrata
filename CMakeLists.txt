@@ -379,6 +379,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(tail_policy_test src/core/tail_policy_test.cpp)
   target_include_directories(tail_policy_test PRIVATE include)
   add_test(NAME tail_policy_test COMMAND tail_policy_test)
+  # a speculative window's scratch budget, snapshot slots and replay keys (header-only, no GPU)
+  add_executable(window_budget_test src/core/window_budget_test.cpp)
+  target_include_directories(window_budget_test PRIVATE include)
+  add_test(NAME window_budget_test COMMAND window_budget_test)
+  set_tests_properties(window_budget_test PROPERTIES LABELS suite)
   # the adaptive expert-cache policy: decay, reuse rhythm, tiers, cost of a copy, thrash (no GPU)
   add_executable(expert_policy_test src/core/expert_policy_test.cpp)
   target_include_directories(expert_policy_test PRIVATE include)
@@ -457,6 +462,37 @@ if(STRATA_BUILD_TESTS)
   add_executable(qwen4_hc_math_test tests/core/qwen4_hc_math_test.cpp)
   target_include_directories(qwen4_hc_math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
   add_test(NAME qwen4_hc_math_test COMMAND qwen4_hc_math_test)
+
+  # Qwen4 block 40's input pack: [enorm(token) ; hnorm(stream)] order, streams independent, row bound
+  add_executable(qwen4_mtp_test tests/core/qwen4_mtp_test.cpp)
+  target_include_directories(qwen4_mtp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
+  add_test(NAME qwen4_mtp_test COMMAND qwen4_mtp_test)
+
+  # Qwen4's saved session rows: the indexer cache beside the KV rows, whole and partial restore, the row
+  # stride that refuses an older state, and the one-shift position rule (host only, no GPU, no model)
+  add_executable(qwen4_state_test tests/core/qwen4_state_test.cpp)
+  target_include_directories(qwen4_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
+  target_link_libraries(qwen4_state_test PRIVATE strata_artifact)
+  add_test(NAME qwen4_state_test COMMAND qwen4_state_test)
+
+  # Qwen4's mask selection stride against a --qsa-top override, the dense selection below one block, and the
+  # --batch-mtp load refusal (host only, no GPU, no model)
+  add_executable(qwen4_selection_test tests/core/qwen4_selection_test.cpp)
+  target_include_directories(qwen4_selection_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
+  target_link_libraries(qwen4_selection_test PRIVATE strata_artifact)
+  add_test(NAME qwen4_selection_test COMMAND qwen4_selection_test)
+
+  # Qwen4's one-pass MoE route against the repeated search: random logits, ties, renormalisation (host only)
+  add_executable(qwen4_route_test tests/core/qwen4_route_test.cpp)
+  target_include_directories(qwen4_route_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
+  target_link_libraries(qwen4_route_test PRIVATE strata_artifact)
+  add_test(NAME qwen4_route_test COMMAND qwen4_route_test)
+
+  # main.cpp's two Qwen4 environment flags: --ple-cache-mb and --qsa-top parse, refuse and write the
+  # variables the unit reads (host only, no GPU, no model)
+  add_executable(main_cli_env_test tests/core/main_cli_env_test.cpp)
+  target_include_directories(main_cli_env_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
+  add_test(NAME main_cli_env_test COMMAND main_cli_env_test)
 
   # the auto layer split's minimum stage size (#1616): header-only rule, no GPU
   add_executable(split_rules_test tests/program/split_rules_test.cpp)
@@ -1888,6 +1924,10 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
     # Optional model/state check; run by hand with an MTP GGUF and frozen prompt IDs.
     add_executable(poly_gdn_mma_state_test src/hyper/gdn_mma_state_test.cpp src/hyper/engine.cpp
                    src/hyper/qwen35.cpp src/hyper/flint.cpp src/hyper/inkling2.cpp src/hyper/inkling2.cu
+                   src/hyper/qwen4.cpp src/hyper/qwen4_hc.cu src/hyper/qwen4_mtp.cu
+                   src/hyper/qwen4_ple.cpp src/hyper/qwen4_ple_block.cu src/hyper/qwen4_qsa.cpp
+                   src/hyper/qwen4_qsa.cu src/hyper/qwen4_attend_mask.cu src/hyper/qwen4_attend_flash.cu
+                   src/hyper/qwen4_gdn.cu
                    src/hyper/cpu_experts.cpp src/hyper/kernels.cu src/hyper/fwht.cu
                    src/core/conversation_memory.cpp)
     target_include_directories(poly_gdn_mma_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
@@ -1896,9 +1936,9 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   endif()
 
     add_executable(hyper src/hyper/main.cpp src/hyper/engine.cpp src/hyper/qwen35.cpp
-                            src/hyper/qwen4.cpp src/hyper/qwen4_hc.cu src/hyper/qwen4_ple.cpp
+                            src/hyper/qwen4.cpp src/hyper/qwen4_hc.cu src/hyper/qwen4_mtp.cu src/hyper/qwen4_ple.cpp
                             src/hyper/qwen4_ple_block.cu src/hyper/qwen4_qsa.cpp src/hyper/qwen4_qsa.cu
-                            src/hyper/qwen4_attend_mask.cu
+                            src/hyper/qwen4_attend_mask.cu src/hyper/qwen4_attend_flash.cu src/hyper/qwen4_gdn.cu
                             src/hyper/flint.cpp src/hyper/inkling2.cpp
                             src/hyper/inkling2.cu
                             src/hyper/cpu_experts.cpp src/hyper/kernels.cu src/hyper/fwht.cu
@@ -2036,6 +2076,11 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   add_executable(poly_draft_race_test src/hyper/draft_race_test.cpp src/hyper/engine.cpp
                                       src/hyper/qwen35.cpp src/hyper/flint.cpp src/hyper/inkling2.cpp
                                       src/hyper/inkling2.cu src/hyper/cpu_experts.cpp
+                                      src/hyper/qwen4.cpp src/hyper/qwen4_hc.cu src/hyper/qwen4_mtp.cu
+                                      src/hyper/qwen4_ple.cpp src/hyper/qwen4_ple_block.cu
+                                      src/hyper/qwen4_qsa.cpp src/hyper/qwen4_qsa.cu
+                                      src/hyper/qwen4_attend_mask.cu src/hyper/qwen4_attend_flash.cu
+                                      src/hyper/qwen4_gdn.cu
                                       src/hyper/kernels.cu src/hyper/fwht.cu src/core/conversation_memory.cpp)
   target_include_directories(poly_draft_race_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${_strata_gpu_include_directories})
@@ -2170,9 +2215,23 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(qwen4_attend_mask_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   add_test(NAME qwen4_attend_mask_test COMMAND qwen4_attend_mask_test)
   set_tests_properties(qwen4_attend_mask_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Qwen4's tiled tensor-core QSA attention against attend_mask_q4 on the same cache and selection, the tile cut
+  # against the walk it is cut from, and the gather's time at 131072; needs a card
+  add_executable(qwen4_attend_flash_test src/hyper/qwen4_attend_flash_test.cu src/hyper/qwen4_attend_mask.cu)
+  target_include_directories(qwen4_attend_flash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                             ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper
+                                                             ${_strata_gpu_include_directories})
+  target_link_libraries(qwen4_attend_flash_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  add_test(NAME qwen4_attend_flash_test COMMAND qwen4_attend_flash_test)
+  set_tests_properties(qwen4_attend_flash_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
   add_executable(qwen4_qsa_test tests/core/qwen4_qsa_test.cpp src/hyper/qwen4_qsa.cpp)
   target_include_directories(qwen4_qsa_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
   add_test(NAME qwen4_qsa_test COMMAND qwen4_qsa_test)
+  # Qwen4's sparse-mask visibility walk against the pre-walk per-position scan, on randomised selections.
+  # Host only: the header carries the one rule the kernel and this test share.
+  add_executable(qwen4_attend_mask_walk_test tests/core/qwen4_attend_mask_walk_test.cpp)
+  target_include_directories(qwen4_attend_mask_walk_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
+  add_test(NAME qwen4_attend_mask_walk_test COMMAND qwen4_attend_mask_walk_test)
 endif()
 # Qwen4 QSA device selection against the host oracle: identical set and ascending order at 1, 4, 63, 64,
 # 1023, 4096 and 32768 blocks, and kernel time at 4096, 16384 and 32768.  Needs a card; skips (77) without one.
@@ -2184,4 +2243,46 @@ if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
   target_link_libraries(qwen4_qsa_gpu_test PRIVATE ${_strata_gpu_runtime_target})
   add_test(NAME qwen4_qsa_gpu_test COMMAND qwen4_qsa_gpu_test)
   set_tests_properties(qwen4_qsa_gpu_test PROPERTIES SKIP_RETURN_CODE 77)
+  # P1's packing: qsa_select_device's QsaSelection into the mask's idx_sel_ rows and idx_tail_ (the strided
+  # copies and -1 padding qwen4.cpp uses), against the host selection.  Needs a card; skips (77).
+  add_executable(qwen4_select_pack_test tests/core/qwen4_select_pack_test.cpp src/hyper/qwen4_qsa.cpp
+                                     src/hyper/qwen4_qsa.cu)
+  target_include_directories(qwen4_select_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper
+                                                           ${_strata_gpu_include_directories})
+  target_link_libraries(qwen4_select_pack_test PRIVATE ${_strata_gpu_runtime_target})
+  add_test(NAME qwen4_select_pack_test COMMAND qwen4_select_pack_test)
+  set_tests_properties(qwen4_select_pack_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+# Qwen4's fused GDN step (convolution, delta rule and sigmoid(z) gate in one launch) against the sequence the
+# unit runs today: conv4_silu, gdn_step, axpy and mul_sigmoid, at 1, 4, 64 and 256 tokens, plus the time of each
+# path at 1 and 64.  Needs a card; skips (77) without one.
+if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+  add_executable(qwen4_gdn_test src/hyper/qwen4_gdn_test.cu src/hyper/qwen4_gdn.cu src/hyper/kernels.cu)
+  target_include_directories(qwen4_gdn_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                    ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper
+                                                    ${_strata_gpu_include_directories})
+  target_link_libraries(qwen4_gdn_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  add_test(NAME qwen4_gdn_test COMMAND qwen4_gdn_test)
+  set_tests_properties(qwen4_gdn_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# Qwen4's three KV formats, row bytes and refusal: the row and per-token cost computed from the model's
+# attention shape and the allocation arithmetic in qwen4.cpp, plus the refusal of a fourth format by name.
+# Host only: no card, no model.
+if(STRATA_BUILD_TESTS)
+  add_executable(qwen4_kv_formats_test tests/core/qwen4_kv_formats_test.cpp)
+  add_test(NAME qwen4_kv_formats_test COMMAND qwen4_kv_formats_test)
+endif()
+
+# Qwen4's q4_0, q8_0 and fp16 KV lanes through the same attend() path attn() calls: each store's bytes
+# dequantized on the host, the lane against its own reference, and the last token's top-1 over a 2048-token
+# context.  Needs a card; skips (77) without one and is marked hardware so the fast lane leaves it out.
+if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+  add_executable(qwen4_kv_fmt_test src/hyper/qwen4_kv_fmt_test.cu src/hyper/kernels.cu)
+  target_include_directories(qwen4_kv_fmt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper
+                                                       ${_strata_gpu_include_directories})
+  target_link_libraries(qwen4_kv_fmt_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  add_test(NAME qwen4_kv_fmt_test COMMAND qwen4_kv_fmt_test)
+  set_tests_properties(qwen4_kv_fmt_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
 endif()

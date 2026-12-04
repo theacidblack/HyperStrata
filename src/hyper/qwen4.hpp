@@ -24,26 +24,46 @@
 //   widest()               8192: the GDN convolution width.
 //   streams()              4: the four hyper-connection residual streams.
 //   save_layer()           a GDN layer's convolution and delta state.
-//   card_row_bytes()       one row of every attention cache, in the selected KV format.
-//   save_card_rows()       a session's KV rows; the indexer pool is not saved yet (phase 6).
-//   load_card_rows()       the same in reverse.
+//   card_row_bytes()       one row of every attention cache and its indexer cache, in the selected KV format.
+//   save_card_rows()       a session's KV rows and each attention layer's raw and pooled indexer rows.
+//   load_card_rows()       the same in reverse; a state saved before the indexer rows existed is refused by
+//                          its row stride.
 //   output_norm_name()     "output_hc_norm.weight": the final norm is four streams wide, not n_embd.
 //   output_norm_width()    4 * n_embd; output_rows() reads its first n_embd lanes.
 //   layer_head()/layer_tail()/output_rows()  the trunk's read, write and final norm.
 //   route()/moe_shared()   256 experts, top 8, softmax, renormalized, plus the gated shared expert.
 //
-// Deferred, all throwing "qwen4exp: forward pass is not ported yet (phase N)":
-//   block_attend(), block_rows(), draft_step() - the MTP block is phase 8 and the draft is off until then.
+// Block 40 (the MTP drafter) is not part of the trunk: n_layer_ is 40, and its rows, its KV cache and its MoE
+// belong to this unit's own draft path.  Its weight set, its nextn tensors and the two kernels it needs beyond
+// the base (qwen4_mtp.*) are this unit's.  Deferred by name: block 40's QSA indexer (it attends densely over its
+// own cache), and --batch-mtp (block_attend throws).
+//
+// Deferred, throwing by name:
+//   block_attend() - --batch-mtp is refused at load_geometry() for this architecture.
 #pragma once
 
 #include "engine.hpp"
 #include "qwen4_layout.hpp"
 #include "qwen4_ple.hpp"
+#include "qwen4_qsa.hpp"
 
 namespace strata::poly {
 
+/// Qwen4's own knobs.  The host parser has no per-arch flag group, so load_geometry() seeds these from
+/// STRATA_QWEN4_PLE_CACHE_MB and STRATA_QWEN4_QSA_TOP; wiring a CLI flag means calling set_options() from
+/// main.cpp, which is owned by another agent.  Both defaults are the unit's published constants.
+struct Qwen4Options {
+    size_t ple_cache_bytes = qwen4::kPleDefaultCacheBytes;  ///< PLE row cache budget (256 MiB by default)
+    int qsa_top_blocks = qwen4::kQsaTopBlocks;             ///< complete blocks the mask keeps (512 by default)
+};
+
 class Qwen4 final : public Engine {
 public:
+    /// Set the unit's knobs before load().  Unset fields keep the published defaults.
+    void set_options(const Qwen4Options& o) { qopt_ = o; }
+    const Qwen4Options& options() const { return qopt_; }
+    ~Qwen4() override;   ///< frees the device selection workspace
+
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
@@ -59,6 +79,9 @@ protected:
     void assign_scratch() override;
     int widest() const override;
     int streams() const override { return 4; }
+    /// No shift_rows() override: Engine::shift_rows() already moves pos_ and every buffer a row, so this unit
+    /// reads the shifted pos() directly.  Adding the shift a second time would run a window's second half at
+    /// the wrong RoPE position, KV row and indexer row.
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     size_t extra_bytes() const override;
     void load_extra(const uint8_t* src, int64_t pos) override;
@@ -69,13 +92,14 @@ protected:
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
-    void block_rows(int64_t pos, int n) override;
+    void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
 
     const char* output_norm_name() const override { return "output_hc_norm.weight"; }
     int output_norm_width() const override { return n_embd_ * 4; }
 
 private:
+    using Engine::draft_rows;   ///< the base's no-argument vocabulary width beside this unit's row writer
     struct Block;
     void gdn(Block& B, int n);
     void attn(Block& B, int64_t pos, int n);
@@ -91,6 +115,16 @@ private:
     /// The QSA indexer for an attention layer: store the raw keys, pool the blocks that complete in this call,
     /// score every complete block and select per row.  Fills the mask used by attn() above 2048 tokens.
     void idx_run(Block& B, int64_t pos, int n);
+    /// Each attention layer's indexer cache, cell for cell, after the KV rows of a saved state: n raw rows, then
+    /// the complete blocks whose last token is in the rows, pooled and packed.  Returns the bytes written.
+    uint8_t* save_indexer_rows(int64_t first, int64_t n, uint8_t* dst) const;
+    /// The reverse of save_indexer_rows(): restored from the piece [from, from + count) into rows [first, first + n).
+    const uint8_t* load_indexer_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n);
+    /// Block 40's input for n rows: each token's embedding and the trunk's four-stream residual through enorm /
+    /// hnorm and nextn.eh_proj, chunked so the concatenation buffer stays small.  `store_only` keeps the rows'
+    /// keys and values in the block's cache (the prefix a later guess attends); otherwise the caller gets the
+    /// block's four-stream residual in mtp_x_.
+    void mtp_input(const int32_t* tokens, int64_t base_row, int n, const float* h4, bool store_only);
     /// One sequence's n-gram predecessors, kept so a decode step hashes against the real two tokens.
     struct PleSeq {
         int64_t pos = -1;      ///< the position after the last token hashed
@@ -142,6 +176,8 @@ private:
     float attn_scale_ = 0.f, theta_scale_ = 0.f;
     int s_dim_ = 0, k_heads_ = 0, v_heads_ = 0, d_inner_ = 0, conv_dim_ = 0;
     int n_gdn_ = 0, n_attn_ = 0;
+    float* gdn_scratch_ = nullptr;   ///< one recurrent state, so every GDN call takes the snapshot kernels
+    bool gdn_fused_ = true;          ///< take the fused GDN step at few rows (STRATA_QWEN4_GDN=0 is the A/B)
 
     // Device scratch.  One arena holds the gated delta net's buffers and the attention's; a layer is one or
     // the other, so the two families may lie on top of each other (the offsets are in assign_scratch()).
@@ -169,6 +205,18 @@ private:
     int ple_hist_rows_ = 0;       ///< (taps - 1) * dilation
     float* ple_hist_ = nullptr;   ///< the conv's history, ple_hist_rows_ * hc * n_embd_
     float* ple_normbuf_ = nullptr;  ///< (hist_rows + kPleChunk) rows of hc * n_embd_
+    // The PLE history by position: a guess is verified, so a window that keeps n of its t tokens must leave the
+    // history as a run without guesses would.  A ring of the last kPleRingRows positions gives the conv its
+    // history and the hash its two predecessors from the positions actually kept, not from the last call.
+    static constexpr int kPleRingRows = 32;   ///< > hist_rows + a window, a power of two for the modulo
+    float* ple_ring_ = nullptr;   ///< kPleRingRows * hc * n_embd, the bound sequence's rows by position
+    struct PleRing {
+        std::vector<float> rows;    ///< kPleRingRows * hc * n_embd, this sequence's saved rows
+        std::vector<int64_t> tag;   ///< the absolute position in each slot, -1 empty
+        std::vector<int32_t> tok;   ///< the token at that position, -1 unknown
+    };
+    std::vector<PleRing> ple_ring_seq_;   ///< one ring a sequence
+    int ple_ring_owner_ = -1;             ///< the bound sequence whose ring is on the card
     float *ple_key_ = nullptr, *ple_keyn_ = nullptr, *ple_qn_ = nullptr, *ple_gated_ = nullptr,
           *ple_conv_ = nullptr;
     std::vector<PleSeq> ple_seq_;   ///< a sequence's predecessors, by bound index
@@ -176,6 +224,8 @@ private:
     int ple_hist_owner_ = -1;       ///< the bound sequence whose history is on the card
     uint64_t ple_bytes_before_ = 0;
     uint64_t ple_tokens_ = 0;
+
+    Qwen4Options qopt_;   ///< the unit's own knobs (PLE cache budget, QSA top-block override)
 
     // The QSA indexer (10 trunk attention layers).  0: off, 1: on, mask above 2048 (the task's rule),
     // 2: force the mask at any length (the short-context equivalence A/B).
@@ -186,6 +236,27 @@ private:
     std::vector<float> idx_hscore_;     ///< pinned: one group's scores
     std::vector<int32_t> idx_hsel_;     ///< rows x kQsaTopBlocks, -1 unused
     std::vector<int32_t> idx_htail_;    ///< rows x 2
+    // P1: the selection stays on the card.  qsa_select_device writes a QsaSelection a row into idx_dsel_, then
+    // two strided copies pack its block ids and its tail into the same idx_sel_/idx_tail_ the mask reads.
+    // STRATA_QWEN4_QSA_SELECT=0 keeps the host selector as the control arm.
+    qwen4::QsaSelectWorkspace idx_ws_;
+    uint8_t* idx_dsel_ = nullptr;       ///< rows_ QsaSelection results, from fbuf()
+    bool idx_host_select_ = false;      ///< the host selector was asked for, or the workspace would not init
+
+    // Block 40, the MTP drafter.  Its attention is dense here: its QSA indexer is deferred (load_drafter() says
+    // so in the log).  mtp_h_ keeps the trunk's pre-final-mixer four-stream residual of the last output_rows()
+    // call, one row a token, because the block conditions on that and not on the final mixer's 2048 wide output.
+    static constexpr int kMtpChunk = 16;   ///< rows the input projection's scratch holds at once
+    float* mtp_hr_ = nullptr;     ///< kMtpChunk * n_embd pinned: the drafter's own input copy, never h_r_
+    float* mtp_h_ = nullptr;      ///< rows_ * hc * n_embd, the last call's trunk residual
+    float* mtp_own_ = nullptr;    ///< hc * n_embd, the block's own four-stream state for guess 2 and on
+    float* mtp_cur_ = nullptr;    ///< kMtpChunk * n_embd, the call's token embeddings
+    float* mtp_en_ = nullptr;     ///< kMtpChunk * n_embd, enorm(embedding)
+    float* mtp_hn_ = nullptr;     ///< kMtpChunk * hc * n_embd, hnorm per stream
+    float* mtp_cat_ = nullptr;    ///< kMtpChunk * hc * 2 * n_embd, [en | hn[s]] per row
+    float* mtp_x_ = nullptr;      ///< kMtpChunk * hc * n_embd, eh_proj's four streams
+    int mtp_rows_ = 0;            ///< the rows mtp_h_ holds for the last output_rows() call
+    bool mtp_dense_ = false;      ///< true while block 40 runs: its attention is dense, no QSA selection
 };
 
 }  // namespace strata::poly

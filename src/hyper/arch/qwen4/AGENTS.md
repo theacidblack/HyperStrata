@@ -56,6 +56,11 @@ one of these still loads, still runs, and still answers - wrongly.
 | 8 | QSA selection | top 512 complete blocks (2048 tokens at ratio 4) plus the trailing incomplete block, always. No sink block, no local window; the selection is the causal mask itself. Below 2049 positions every block is selected, so dense attention is exact | `qwen4_qsa.hpp` 12-13, 51-52; `qwen4.cpp` 653-660; `qwen4_qsa_test` |
 | 9 | compression ratio | `compress_ratios = 4` pools indexer keys only. The attention KV stays one K+V row a token; 4 does not divide the main cache | `qwen4_qsa.hpp` 13-14; `qwen4.cpp` 327-338; `P07.md` 13-16 |
 | 10 | block 40 | the MTP block, not a trunk layer. `n_layer = block_count - nextn_predict_layers = 40`; block 40 has its own attention, MoE, hyper-connections and six `nextn.*` tensors, and must never enter the trunk loop | `qwen4.hpp` 35-38; `qwen4_layout.hpp` 328-329; `qwen4.cpp` 243-251, 1063-1066 |
+| 11 | indexer RoPE pairing | the indexer query and the pooled block key rotate with qwen4's rope type, which pairs value `p` with `p + rotary/2`. An interleaved `(2p, 2p+1)` rotation keeps the same angles, so every score stays in range and the error hides below 2049 positions, where all blocks are selected anyway | `qwen4_qsa.hpp` 70-82; `qwen4_qsa_test` |
+| 12 | indexer cache lifetime | the indexer cache tracks the attention cache cell for cell: one raw 128-value key a token, one pooled key a block. It is part of a saved conversation. A pool restored from uninitialised memory selects blocks from garbage and still answers fluently | `qwen4_qsa.hpp`; the session save and load paths |
+| 13 | block 40 attention | the reference block 40 is a QSA layer with its own indexer, not a dense layer. A dense block 40 changes only the guesses, never a token the trunk accepts; it lowers acceptance and leaves a dead pool | `qwen4.cpp` 651-657 |
+| 14 | KV format and QSA | only q4_0 has the fused sparse attention path. q8_0 and fp16 have no sparse kernel, so above the QSA budget they must be refused by name, never silently run dense | `qwen4.cpp` 655-657; `qwen4_attend_mask.cu` |
+| 15 | MTP input and kept rows | block 40's input copy takes the same event guard as the base draft path, and the drafter's row count never exceeds the rows actually kept. A seed from a rejected row, or a copy that reads pinned memory before it is filled, lowers acceptance | `qwen4.cpp` 1041-1066 |
 
 Two more, easy to miss:
 
@@ -99,8 +104,38 @@ The numbers to preserve:
   refuses a stale binary, and reports median, p10 and p90 with a 5 percent noise band.
 - Unmeasured stays PENDING. A guess is not a number, and a number from another arch is never
   quoted here.
+- Reproducibility first: two runs of one arm must produce the same tokens. Set
+  `STRATA_SPEC_FIXED=1` and `STRATA_FREEZE_EXPERTS=1` for any identity test or A/B. Without both,
+  the speculative policy picks window widths from measured milliseconds and the same binary,
+  prompt and seed diverge. With both, a repeat is byte-identical. Report both arms of a pair under
+  the same settings, and never compare a frozen arm with an unfrozen one.
+
+### Prefill is a separate bar: 2000 t/s or better
+
+Owner order 2026-12-04. It must match or beat Qwen3.6, which is measured above 2000 t/s on this
+rig with the same 1024-row batch. Qwen4's only measured prefill is 391 t/s, so the gap is 5x.
+Prefill is already batched (`batched()` = `mmq_ && L.mmq && n >= kStageRows`, `kStageRows` 32),
+so the gap is not plumbing. The budget at 2000 t/s is 0.5 ms a token. Measured or derived costs:
+
+| stage | cost | source |
+| --- | --- | --- |
+| mask kernel prefix scan | 101.6 ms a row at 131072, about 1.4e12 warp iterations over the prompt | measured, now replaced by the walk below |
+| mask kernel walk | 2.0 ms a row at 131072; 13.5x at 32768, 2.5x at 4096; bit-identical | measured 2026-12-04 |
+| QSA selection on the host | one copy and one sync a row, then an nth_element over 32 768 blocks; about 4.3e10 comparisons and 172 GB moved over 131072 tokens and 10 layers, a 152-610 t/s ceiling | derived from the code |
+| PLE rows, serialised | 630 us a token, 126 percent of the token budget | derived from 197 us a page |
+| GDN | still the chain, not the chunked MMA Qwen3.6 uses | PENDING |
+
+Order of work: selection on the device with no copy and no sync, then the mask walk (landed), then
+PLE rows gathered a call at a time with the next call prefetched. Measure bytes moved per prefill
+first: if staging moves far more than Qwen3.6's, staging outranks all three.
 
 Measured host budget (`PERF-HOST-BUDGET.md`, `PERF-EXPERT-CEILING.md`, 2026-12-04):
+
+Reference rig for this arch: the engine runs on 6 physical cores; the two lowest cores stay for
+the owner, the OS and the lab. The lab enforces that itself (`runconfig._pin` replaces a pin that
+touches either of the two lowest cores) and defaults `--threads` to 6. Every CPU-side number must
+say which thread count it was measured at. The tables below were taken at 4, 11 and 16 threads, so
+they do not describe the owner's six-core run: a six-thread expert-path measurement is PENDING.
 
 | item | measured |
 | --- | --- |
@@ -132,6 +167,11 @@ These tests must keep passing, and a change that breaks one is wrong until prove
 - `qwen4_qsa_gpu_test` - device selection equals the host oracle in the same ascending order.
 - `qwen4_attend_mask_test` - the sparse mask against dense `attend()` with an empty selection,
   and against a double reference. Portability: the mask kernel agrees to 1.2e-7 (P07 52-53).
+- `qwen4_attend_mask_walk_test` - the selected-block walk equals the brute-force prefix scan over
+  randomised selections, ratios, head counts and lengths: 149 218 host checks, plus the card's
+  bytes equal to the pre-walk kernel's bytes on the same launch. Pins the prefill mask.
+- `qwen4_kv_formats_test` - q4_0, q8_0 and fp16 row and token bytes, each lane read back against
+  its own host reference, and the refusal of an unknown format by name.
 - `dev/tests/arch/registry_parity_test.py` - the family rows agree across the registry tables.
 
 ## 6. Forbidden
@@ -147,6 +187,10 @@ These tests must keep passing, and a change that breaks one is wrong until prove
   not target, on this 8 GB card.
 - No q4_0 KV change without an owner order. q8_0 and fp16 are opt-in, per run.
 - No new resident copy of the n-gram table, in RAM or VRAM.
+- No silent fallback that changes the model. A KV format without the sparse kernel is refused by
+  name, a missing tensor fails the load, and an environment switch that turns a mechanism off says
+  so at load and in the request log. A fallback that answers differently is a defect even when it
+  answers fluently.
 
 ## 7. Definition of done, and where status lives
 

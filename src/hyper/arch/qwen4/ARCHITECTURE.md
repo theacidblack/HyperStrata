@@ -83,20 +83,24 @@ timings.
 
 | file | function | what it fuses | measured cost |
 | --- | --- | --- | --- |
-| `qwen4_attend_mask.cu` | `attend_mask_q4`, `attend_mask_q8` | dense attention restricted to the selected complete blocks plus the trailing block, reading q4_0 or q8_0 KV in place; per-row mask | PENDING; parity with dense `attend()` and doubles better than 1.2e-7 (`P07.md` 52-53) |
+| `qwen4_attend_mask.cu` | `attend_mask_q4`, `attend_mask_q8` | dense attention restricted to the selected complete blocks plus the trailing block, reading q4_0 or q8_0 KV in place; per-row mask. The walk visits each selected block's 4 tokens as an ascending range with a watermark, instead of scanning every position and binary-searching it; a dense or unsorted selection falls back to the exact old scan | walk 2.0 ms a row at 131072, 13.5x at 32768 and 2.5x at 4096 versus the prefix scan, bit-identical over 149 218 host checks; parity with dense `attend()` better than 1.2e-7 (`P07.md` 52-53) |
 | `qwen4_qsa.cu` | `qsa_store_raw_f16`, `qsa_query_f16`, `qsa_pool_f16`, `qsa_score_f16`, `qsa_select_device` | raw key store, query norm+RoPE, 4-token mean pool then norm+RoPE, rectified head score, top-512 MSD radix select on the card | select 81 us at 32768 blocks (Q6 device-select run reported 2026-12-04; no written log in this folder). `STATUS.md` 25 records the earlier 323 us at 32768 blocks |
 | `qwen4_ple_block.cu` | `ple_norm`, `ple_gate`, `ple_conv`, `ple_add` | grouped RMS, `sigmoid(sign(s)*sqrt(max(\|s\|,1e-6)))` gate, 4-tap dilation-3 conv, `hidden + gated + silu(conv)` | PENDING; the block is on the card, the page read is 197 us cold (host budget) |
 | `qwen4_hc.cu` | `hc_norm`, `hc_pre`, `hc_mean`, `hc_combine` | four-stream RMS with folded gamma, SiLU of `u/4`, `2*sigmoid(z/4)` inject, the mean, `X + b*h` | PENDING |
-| `qwen4_gdn.cu` | `gdn_fused` | conv4+SiLU, delta rule, `sigmoid(z)` output gate in one launch, replacing four shared calls | PENDING; present and parity-tested, not called by the unit yet |
+| `qwen4_gdn.cu` | `gdn_fused` | conv4+SiLU, delta rule, `sigmoid(z)` output gate in one launch, replacing four shared calls | adopted for n = 1..8; fused/chain 2.41 / 2.56 / 1.66 / 1.18 / 1.16 / 0.80 / 0.66x at n = 1, 2, 4, 8, 16, 32, 64; +3.0% decode at ctx 4096, identical ids |
 | `qwen4_mtp.cu` | `mtp_pack` | interleaves the normed token embedding and one normed HC stream into `eh_proj`'s rows | PENDING |
 
-`qwen4_gdn.cu` is the intended fusion, not the current path: `Qwen4::gdn` still runs
-`conv4_silu`, `gdn_step`, an axpy and `mul_sigmoid` (`qwen4.cpp` 606-619). Do not describe it as
-live until it is wired.
+`qwen4_gdn.cu` is live for n = 1..8 and the chain runs above that. The rule is
+`gdn_use_fused(n) = n <= 8`, chosen from the measured table above: the fused launch wins at every
+row count a decode window uses and loses by n = 32, where the chain's larger tiles pay. The test
+pins both the table and bitwise equality at n = 8 and n = 16.
 
 The indexer has a host oracle (`qsa_select` in `qwen4_qsa.cpp`) and a device path
 (`qsa_select_device` in `qwen4_qsa.cu`). `qwen4_qsa_gpu_test` asserts they return the same set in
-the same ascending order.
+the same ascending order. Scoring is already batched: one `qsa_score_f16` launch covers a group of
+up to `idx_score_rows_` rows (`qwen4.cpp` 772-775). Only the selection is per row, because the
+causal tail differs by position. The indexer query and pooled key rotate with the NEOX pairing
+(value `p` with `p + rotary/2`), pinned value by value at rotary 64.
 
 ## 4. Decode and prefill paths
 
@@ -123,6 +127,10 @@ the same ascending order.
 5. If the drafter is on, `draft_rows`/`draft_step` run block 40 over its own KV cache. Block 40
    is not in the trunk loop and its attention is dense in the current port; its own QSA indexer
    is deferred, so above 2048 tokens it attends the whole causal prefix.
+   Open defect: enabling the drafter changes the trunk answer even when no guess joins the
+   window, so the draft path is writing state the trunk owns. Until that is fixed, a run with the
+   drafter is a diagnostic arm, not the shipped path. Acceptance is already 70 of 90 for one
+   guess; the answer must not change.
 
 ### Prefill, batch by batch
 
@@ -133,7 +141,11 @@ run with `n` rows instead of 1:
 - GDN runs its chunked path over the batch. Attention stores the batch's KV rows, and the
   indexer pools only the blocks that complete inside the call.
 - Above 2048 positions the sparse mask is used per query row; below it, dense attention is
-  exact because every block would be selected.
+  exact because every block would be selected. The mask walks the selected blocks as ascending
+  4-token ranges instead of scanning the prefix: 2.0 ms a row at 131072 against 101.6 ms.
+- The barrier is not the batch: prefill is already batched at 1024 rows. At 2000 t/s a token must
+  cost 0.5 ms. The remaining costs are the host-side indexer selection (one copy and one sync a
+  row, 152-610 t/s ceiling at 131072) and PLE rows (630 us a token when serialised).
 - The expert cache stages and routes per layer; the shared expert runs beside the routed ones.
 - `n` is capped by `rows_`, the window and the prompt batch; the engine keeps one bound sequence.
 
@@ -205,14 +217,21 @@ kernel worker needs.
 | 267 expert misses, one step | 63-70 ms, about 16 t/s with everything else free | 2026-12-04 | `PERF-HOST-BUDGET.md` 74-80 |
 | RAM stream, 506.5 MB expert-shaped | 23.2 GB/s read, 12.9 GB/s copy at 8 threads | 2026-12-04 | `PERF-HOST-BUDGET.md` 40-44 |
 | cold PLE 4 KiB page | median 197.3 us, p95 244.3 us | 2026-12-04 | `PERF-HOST-BUDGET.md` 60 |
+| mask kernel walk | 131072: 101.6 -> 2.0 ms (50.6x); 32768 13.5x; 4096 2.5x; bit-identical | 2026-12-04 | walk test, 149 218 checks |
+| run reproducibility | two repeats byte-identical with `STRATA_SPEC_FIXED=1 STRATA_FREEZE_EXPERTS=1`; without both, the same arm diverged at token 34 | 2026-12-04 | spec-freeze job |
+| fused GDN | +3.0% decode at ctx 4096, identical ids; fused wins at n = 1..8 | 2026-12-04 | GDN A/B |
+| MTP acceptance | 70 of 90 guesses right with one guess (78%); default window 78 of 150 (52%) | 2026-12-04 | unit job |
+| decode, frozen, ctx 1024 | no-draft 36.89 t/s; one guess 38.02 t/s; default drafter 28.12 t/s | 2026-12-04 | unit job |
 
 PENDING, with no number to quote:
 
 - A run at 131072 tokens: configured and sized, never run (`STATUS.md` 31-32).
-- Per-kernel cost for `attend_mask`, `qwen4_hc`, `qwen4_gdn`, `qwen4_ple_block`, `qwen4_mtp`.
-- MTP acceptance and tokens a step for this family.
-- PCIe upload, the indexer's cost inside a verify window, and the engine's gap to the 23.4 ms
-  DRAM floor (`PERF-EXPERT-CEILING.md` 82-86).
+- Prefill at 131072, and the bytes moved per prefill from the staging line.
+- Per-kernel cost for `qwen4_hc`, `qwen4_ple_block`, `qwen4_mtp`, and the indexer inside a verify
+  window. `attend_mask` and `qwen4_gdn` are measured above.
+- MTP identity: the drafter still changes the trunk answer when enabled. Tokens a step and
+  acceptance are measured; the answer-equality gate is open.
+- PCIe upload, and the engine's gap to the 23.4 ms DRAM floor (`PERF-EXPERT-CEILING.md` 82-86).
 - The archived-prompt official test and the expert dispatcher.
 
 ## 8. Pointers

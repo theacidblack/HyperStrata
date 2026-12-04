@@ -74,6 +74,27 @@ struct Qwen4Shape {
     bool attention_at(int i) const { return !recurrent_at(i); }
 };
 
+/// Why block 40 cannot be the MTP drafter, or an empty string when it can.  The block must be the file's one
+/// nextn block, a full-attention block and not a gated delta net, with its own routed experts and the four
+/// nextn tensors.  CPU-only, so the loader and the geometry test refuse the same shape for the same reason.
+inline std::string qwen4_mtp_problem(const Qwen4Shape& s, bool recurrent, bool attn_tensors, bool moe,
+                                    bool nextn_tensors) {
+    if (s.n_nextn != 1)
+        return "the file declares " + std::to_string(s.n_nextn) + " nextn blocks, this port needs exactly 1";
+    if (s.n_layer != s.block_count - s.n_nextn)
+        return "block " + std::to_string(s.n_layer) + " is not the nextn block of " +
+               std::to_string(s.block_count) + " blocks";
+    if (recurrent)
+        return "block " + std::to_string(s.n_layer) + " is a gated delta net block, not the MTP block's full attention";
+    if (!attn_tensors)
+        return "block " + std::to_string(s.n_layer) + " has no full-attention tensors (attn_q/attn_k/attn_v/attn_output)";
+    if (!moe) return "block " + std::to_string(s.n_layer) + " has no routed experts";
+    if (!nextn_tensors)
+        return "block " + std::to_string(s.n_layer) +
+               " is missing one of its nextn tensors (eh_proj/enorm/hnorm/hc_head_up/down/norm)";
+    return {};
+}
+
 namespace qwen4_detail {
 
 /// Reads an integer array; every item must be numeric.  False with `err` when it is absent, not an array,
@@ -308,5 +329,147 @@ bool read_qwen4_shape(Get get, Qwen4Shape& s, std::string& err) {
     s.n_layer = s.block_count - s.n_nextn;
     return true;
 }
+
+// ------------------------------------------------------------------------------------------------- host rules
+// Rules qwen4.cpp and its host tests share.  Header-only so a test can exercise the arithmetic the unit runs
+// without a card, a model or an Engine instance.
+namespace qwen4 {
+
+/// A call's row r sits at call_pos + r.  Engine::shift_rows() moves pos_ itself, so the unit must never add the
+/// shift again: the whole path and each half of a window use the same rule.
+inline int64_t row_position(int64_t call_pos, int64_t row) { return call_pos + row; }
+
+/// One indexer cache's per-token save cost: the raw key row, and a whole pooled row reserved at every token.
+/// The pooled row is written only in the token that completes its block; the rest of the reservation keeps the
+/// row stride constant, because a session's pieces are cut at arbitrary row boundaries.  kQsaRatio is 4, so a
+/// token carries a quarter of a pooled row on average and the other three quarters are padding.
+struct IndexerRows {
+    int64_t raw_row = 0;      ///< idx_key * elem_bytes
+    int64_t pooled_row = 0;   ///< the same width, a block's mean key
+    int64_t row_bytes() const { return raw_row + pooled_row; }
+};
+inline IndexerRows indexer_rows(int idx_key, int elem_bytes) {
+    IndexerRows g;
+    g.raw_row = (int64_t) idx_key * (int64_t) (elem_bytes > 0 ? elem_bytes : 0);
+    g.pooled_row = g.raw_row;
+    return g;
+}
+
+/// What a saved state's rows carry for the indexer beside the KV rows: one IndexerRows a token a layer.
+inline int64_t indexer_state_row_bytes(int64_t kv_row, int layers, const IndexerRows& g) {
+    return kv_row + (int64_t) (layers > 0 ? layers : 0) * g.row_bytes();
+}
+
+/// The complete blocks whose last token (ratio * b + ratio - 1) is inside [first, first + rows).
+struct BlockSpan {
+    int64_t b0 = 0;
+    int64_t count = 0;
+    bool empty() const { return count <= 0; }
+};
+inline BlockSpan complete_blocks(int64_t first, int64_t rows, int ratio) {
+    BlockSpan s;
+    if (first < 0 || rows <= 0 || ratio <= 0 || first + rows - 1 < ratio - 1) return s;
+    const int64_t last = first + rows - 1;
+    const int64_t last_b = (last - (ratio - 1)) / ratio;
+    const int64_t first_b = first < ratio - 1 ? 0 : first / ratio;
+    if (first_b > last_b) return s;
+    s.b0 = first_b;
+    s.count = last_b - first_b + 1;
+    return s;
+}
+
+/// The mask's dense selection: no selected blocks, and the tail is token 0 with last -1, so the mask kernel
+/// attends the whole causal prefix.  Written on every early return where the mask path is already chosen.
+inline void dense_selection(int rows, int32_t* sel, int stride, int32_t* tail) {
+    for (int r = 0; r < rows; ++r) {
+        for (int i = 0; i < stride; ++i) sel[(size_t) r * (size_t) stride + (size_t) i] = -1;
+        tail[(size_t) r * 2] = 0;
+        tail[(size_t) r * 2 + 1] = -1;
+    }
+}
+
+/// Why --qsa-top cannot be honoured, or an empty string.  The selection buffer is max_blocks wide and the
+/// selector keeps complete blocks, so a top that is above it or off the compress ratio cannot be written.
+inline std::string top_blocks_problem(int top, int max_blocks, int ratio) {
+    if (top >= 1 && top <= max_blocks && (ratio <= 1 || top % ratio == 0)) return std::string();
+    return "qwen4exp: --qsa-top " + std::to_string(top) + " cannot be honoured: the indexer keeps 1 to " +
+           std::to_string(max_blocks) + " complete blocks and a multiple of the compress ratio " +
+           std::to_string(ratio) + "; use 0 for the published default or a value in that range";
+}
+
+/// Why --batch-mtp cannot run on this unit, or an empty string.  The refusal is at load so the server hears it
+/// before the first request; block_attend() keeps the same reason as a defensive guard.
+inline std::string batch_mtp_problem(bool batch_mtp) {
+    if (!batch_mtp) return std::string();
+    return "qwen4exp: --batch-mtp is not ported for this architecture (block 40 runs one guess at a time); "
+           "start without it";
+}
+
+/// Whether the final mixer still needs its two global matrices uploaded.  The guard is the handles, not the
+/// layer number, so a split load whose first visited block is above 0 still gets them.
+inline bool final_mixer_needed(bool up_present, bool down_present) { return !up_present || !down_present; }
+
+/// The MoE route: ggml's softmax over every expert's score, the n_used likeliest, renormalised.  This is the
+/// one-pass form Qwen3.6's unit uses; the repeated search is the fallback for a shape or a score it cannot
+/// order (no such Qwen4 file, and not a finite probability).
+inline void route_experts(const float* logits, int n_expert, int n_used, int* ids, float* w, float* probs) {
+    constexpr float kMinWeightSum = 6.103515625e-5f;   // the floor ggml's MoE graph puts under the gate sum
+    constexpr int kMost = 16;                          // the most experts any of the four families routes to
+    float mx = logits[0];
+    for (int e = 1; e < n_expert; ++e) mx = logits[e] > mx ? logits[e] : mx;
+    const auto general = [&] {
+        double all = 0.0;
+        for (int e = 0; e < n_expert; ++e) all += probs[e] = std::exp(logits[e] - mx);
+        const float inv = (float) (1.0 / all);
+        float sum = 0.f;
+        for (int k = 0; k < n_used; ++k) {
+            int best = 0;
+            for (int e = 1; e < n_expert; ++e)
+                if (probs[e] > probs[best]) best = e;
+            ids[k] = best;
+            w[k] = probs[best] * inv;
+            sum += w[k];
+            probs[best] = -1.f;
+        }
+        const float denom = sum > kMinWeightSum ? sum : kMinWeightSum;
+        for (int k = 0; k < n_used; ++k) w[k] /= denom;
+    };
+    if (n_used <= 0 || n_used > kMost) {
+        general();
+        return;
+    }
+    float best_p[kMost];
+    int best_i[kMost];
+    int m = 0;
+    double all = 0.0;
+    for (int e = 0; e < n_expert; ++e) {
+        const float p = std::exp(logits[e] - mx);
+        if (!std::isfinite(p)) {   // the old search decides exactly as it did
+            general();
+            return;
+        }
+        all += p;
+        // equal probabilities keep the lower expert first, as the repeated search did
+        if (m == n_used && p <= best_p[n_used - 1]) continue;
+        int at = m < n_used ? m++ : n_used - 1;
+        for (; at > 0 && best_p[at - 1] < p; --at) {
+            best_p[at] = best_p[at - 1];
+            best_i[at] = best_i[at - 1];
+        }
+        best_p[at] = p;
+        best_i[at] = e;
+    }
+    const float inv = (float) (1.0 / all);
+    float sum = 0.f;
+    for (int k = 0; k < n_used; ++k) {
+        ids[k] = best_i[k];
+        w[k] = best_p[k] * inv;
+        sum += w[k];
+    }
+    const float denom = sum > kMinWeightSum ? sum : kMinWeightSum;
+    for (int k = 0; k < n_used; ++k) w[k] /= denom;
+}
+
+}  // namespace qwen4
 
 }  // namespace strata::poly

@@ -31,6 +31,9 @@
 //
 //   value_i = 0.35*share(f) + 0.35*share(c) + 0.15*share(s) + 0.05*l_i + 0.10*p_i, clamped to 0..1
 //
+// p_i is the larger of the partner table's co-activation share and the drafter's guessed-row share.  The two never
+// add: one is a measured history, the other an exact expert id at a flat share that fades.
+//
 // Every share is taken within the expert's OWN LAYER, so a busy layer cannot make another layer's experts look
 // hot, and a slot decision inside one layer compares like with like.  The totals are rebuilt by refresh() from
 // the decayed counts; they are never held across a clock move, so no expert is scored against a stale sum.
@@ -47,6 +50,12 @@
 // C is one number for the whole table, so it cannot reorder two experts of the same family.  What it does
 // decide is the placement veto: when the CPU serves an expert more cheaply than a copy, moving it up buys
 // nothing, and swap_wins() refuses.  That is the honest use of the sample, and the only one.
+//
+// v2 ADMISSION (STRATA_EXPERT_ADMIT=v2) states the same trade as expected value instead of a veto.  An expert
+// is worth keeping or fetching when the host milliseconds it is expected to save - probability of use times
+// measured ms per CPU serve times expected uses - exceed the measured copy cost of its bytes, and when that
+// net value per byte beats the resident's by a margin that narrows as the request's measured hit rate rises.
+// It needs both measured samples; before they exist it is the rule below, exactly.  Off by default.
 //
 // Residency is a gradient, not buckets.  Within a layer r_i = value_i / max_j value_j, and
 //
@@ -108,6 +117,14 @@ inline constexpr float kPolicyHotGuard = 1.30f;
 /// A staged-but-unused resident holds its slot on a guess: it goes this much more readily.
 inline constexpr float kPolicyStageGrace = 0.70f;
 
+/// v2 admission (STRATA_EXPERT_ADMIT=v2): the bar an incoming expert's net expected value per byte must clear
+/// over the resident's.  It is wide when the request has few measured hits and narrows to a bare tie as the
+/// measured hit rate rises: with few hits the value and rhythm samples on both sides are noisy, so a wide guard
+/// band is needed; as hits accumulate the estimates are better conditioned and the band can shrink.  It never
+/// falls below 1, so a newcomer must always be strictly better than the resident it displaces.
+inline constexpr float kPolicyAdmitMarginMin = 1.00f;
+inline constexpr float kPolicyAdmitMarginMax = kPolicyMargin;
+
 /// The half-life's range and the most one request may move it, as a share of its current value.
 inline constexpr float kPolicyHalfMin = 128.f;
 inline constexpr float kPolicyHalfMax = 4096.f;
@@ -141,6 +158,41 @@ inline constexpr float kPolicyStageConfMax = 1.00f;
 /// A staged expert is dropped after this many tokens without a use.
 inline constexpr float kPolicyStageWindow = 256.f;
 
+/// A drafter's guessed-row prediction: the flat share an exact expert id carries (an id, not a measured weight),
+/// and the half-life its own channel fades by.  A guess is about the next row; after a few half-lives it is only a
+/// memory and must not hold a slot.
+inline constexpr float kPolicyGuessShare = 0.50f;
+inline constexpr float kPolicyGuessHalf = 32.f;
+
+/// The cross-layer transition predictor (v2 only).  One row per expert of layer L holds the next-layer experts that
+/// token routed after it.  Four slots is the partner table's width, so a stable pair survives a stream of one-off
+/// tokens.  The share a pair carries is kPolicyLayerShare * count / (count + kPolicyLayerSupport): a pair seen once
+/// is weak and a stable pair approaches the full share, with no cap to tune.  Counts halve every kPolicyLayerHalf
+/// tokens, the same cadence idea as the partner table, so a pattern the workload left behind fades.
+inline constexpr int kPolicyLayerSlots = 4;
+inline constexpr int kPolicyLayerRows = 8;      ///< rows of one call the memory holds; a larger call is not learned
+inline constexpr int kPolicyLayerMax = 8;       ///< experts of one row it remembers
+inline constexpr float kPolicyLayerShare = 0.35f;
+inline constexpr float kPolicyLayerSupport = 4.f;
+inline constexpr float kPolicyLayerHalf = 256.f;
+
+/// The context-path predictor (v2 only).  The last kPolicyContextIds accepted token ids key one window, the table
+/// holds kPolicyContextCap windows (direct-mapped, and the stored window is compared, so a hash collision can never
+/// serve a wrong set), and a window last used more than kPolicyContextHalf tokens ago is a miss.  A repeated window
+/// is an exact id memory, like a captured guess, so it carries one flat share just above kPolicyGuessShare: eight
+/// exact ids are stronger evidence than one captured row, and both are ids, not measured weights.
+inline constexpr int kPolicyContextIds = 8;
+inline constexpr int kPolicyContextCap = 4096;
+inline constexpr float kPolicyContextShare = 0.55f;
+inline constexpr float kPolicyContextHalf = 8192.f;
+
+/// The prediction term's gain (v2 only).  It starts below one because a prediction has no confirmation yet, rises by
+/// one step per confirmed prediction to 1.0 and falls by one step per dropped one to the floor.  The five value
+/// weights then sum to 0.90..1.00 and value() stays inside 0..1 without renormalising.  v1 keeps the flat 0.10 term.
+inline constexpr float kPolicyPredictGainStart = 0.75f;
+inline constexpr float kPolicyPredictGainMin = 0.50f;
+inline constexpr float kPolicyPredictGainStep = 0.01f;
+
 /// The cost sample's weight for one measurement, and the penalty's clamp.  The penalty is in ms per miss;
 /// 1 ms is the neutral value before any sample exists.
 inline constexpr float kPolicyCostAlpha = 0.20f;
@@ -167,6 +219,25 @@ inline bool policy_swap_wins(float in_density, float out_density, float out_mult
     return in_density >= kPolicyMargin * out_multiplier * damper * out_density;
 }
 
+/// Per-layer hot fraction for one report: the smallest, middle and largest share of a layer's experts that
+/// are resident.  `shares` is one value per MoE layer, 0..1.  Reporting only; sorts its own copy.
+struct HotFraction {
+    float min = 0.f;
+    float median = 0.f;
+    float max = 0.f;
+};
+
+inline HotFraction policy_hot_fraction(std::vector<float> shares) {
+    HotFraction h;
+    if (shares.empty()) return h;
+    std::sort(shares.begin(), shares.end());
+    h.min = shares.front();
+    h.max = shares.back();
+    const std::size_t mid = shares.size() / 2;
+    h.median = shares.size() % 2u ? shares[mid] : 0.5f * (shares[mid - 1] + shares[mid]);
+    return h;
+}
+
 /// The adaptive policy's state: one table of counts, gaps and shares, sized once by resize().
 ///
 /// Threading: the engine owns one and calls it from the routing path and the request boundary under its own
@@ -183,6 +254,7 @@ public:
         gap_.assign(experts, 0.f);
         lifetime_.assign(experts, 0.f);
         predict_.assign(experts, 0.f);
+        predicted_.assign(experts, 0.f);
         last_.assign(experts, -1);
         evicted_.assign(experts, -1);
         protect_.assign(experts, 0u);
@@ -195,6 +267,14 @@ public:
         slow_total_.assign(layers, 0.f);
         thrash_ = 0.f;
         pass_gen_ = 0u;
+        pred_layer_ = pred_context_ = pred_partner_ = pred_gain_on_ = false;
+        admit_v2_ = false;
+        predict_gain_ = 1.f;
+        layer_decay_ = 0.f;
+        prev_layer_ = -1;
+        id_ring_at_ = id_ring_len_ = 0;
+        layer_tab_.clear();
+        context_.clear();
     }
 
     std::size_t size() const { return count_.size(); }
@@ -218,6 +298,16 @@ public:
         for (float& v : count_) v *= fm;
         for (float& v : slow_) v *= fs;
         clock_ += written;
+        // The transition table ages on a coarse cadence, never per token: a pass over it every kPolicyLayerHalf
+        // written tokens, so a pattern the workload left behind fades without a hot-loop sweep.
+        if (pred_layer_ && !layer_tab_.empty()) {
+            layer_decay_ += (float) written;
+            while (layer_decay_ >= kPolicyLayerHalf) {
+                layer_decay_ -= kPolicyLayerHalf;
+                for (LayerSlot& s : layer_tab_)
+                    if (s.count > 1) s.count = (std::uint16_t) ((s.count + 1) >> 1);
+            }
+        }
     }
 
     void set_half_life(float tokens) {
@@ -239,6 +329,13 @@ public:
     /// One use at the current clock.  `n` uses in the same call share one gap update, as one routing event.
     void observe(std::size_t i, int n = 1) {
         if (i >= size() || n <= 0) return;
+        if (predicted_[i] > 0.f) {   // the pass routed a guessed expert: one confirmation, then ordinary evidence
+            predicted_[i] = 0.f;
+            ++guess_hit_;
+            // A prediction the pass confirmed buys the prediction term a little more weight, up to its full 0.10.
+            if (pred_gain_on_)
+                predict_gain_ = std::min(1.f, predict_gain_ + kPolicyPredictGainStep);
+        }
         const float add = (float) n;
         if (last_[i] >= 0) {
             const float d = (float) (clock_ - last_[i]);
@@ -259,6 +356,225 @@ public:
     /// The partner table's co-activation share for an expert, 0..1.
     void set_prediction(std::size_t i, float share) {
         if (i < size()) predict_[i] = share > 0.f ? std::min(share, 1.f) : 0.f;
+    }
+
+    /// A drafter's guess that the next pass will route this expert: exact ids only, at one flat share, held in its
+    /// own channel so it never adds to the partner table's and never looks like evidence.  `observe()` consumes it.
+    void note_prediction(std::size_t i, float share) {
+        if (i >= size() || !(share > 0.f)) return;
+        const float v = std::min(share, 1.f);
+        if (!(predicted_[i] > 0.f)) ++guess_noted_;
+        predicted_[i] = std::max(predicted_[i], v);
+    }
+
+    /// Age the guessed-row channel: a prediction no pass confirms fades by its own half-life.
+    void fade_prediction(std::int64_t written) {
+        if (written <= 0) return;
+        const float f = std::exp2(-(float) written / kPolicyGuessHalf);
+        for (float& v : predicted_) v *= f;
+    }
+
+    /// The guess channel's share for an expert, 0 when nothing predicted it.
+    float predicted(std::size_t i) const { return i < size() ? predicted_[i] : 0.f; }
+
+    // ---- v2 statistical predictors ---------------------------------------------------------------------
+    //
+    // Three sources feed the one prediction channel above: the cross-layer transition table, the token-window
+    // memory, and the engine's widened partner share (set_prediction()).  Every source writes through
+    // note_prediction()/set_prediction(), so the strongest per expert wins and no sum can exceed 1.  All three are
+    // off until enable_predictors(), which only the v2 engine path calls; v1 and classic never allocate them.
+
+    /// Turn the predictors on.  `layer` sizes the transition table, `context` the token-window table; `partner` only
+    /// makes refresh_partners() feed the extra follower terms.  Called once after resize(), never per token.
+    void enable_predictors(bool layer, bool context, bool partner) {
+        pred_layer_ = layer;
+        pred_context_ = context;
+        pred_partner_ = partner;
+        if (layer && layer_tab_.size() != size() * (std::size_t) kPolicyLayerSlots)
+            layer_tab_.assign(size() * (std::size_t) kPolicyLayerSlots, LayerSlot{});
+        if (context && context_.size() != (std::size_t) kPolicyContextCap)
+            context_.assign((std::size_t) kPolicyContextCap, ContextEntry{});
+        pred_gain_on_ = layer || context || partner;
+        if (pred_gain_on_) predict_gain_ = kPolicyPredictGainStart;
+        prev_layer_ = -1;
+        for (int r = 0; r < kPolicyLayerRows; ++r) prev_n_[r] = 0;
+    }
+    bool layer_predictor() const { return pred_layer_; }
+    bool context_predictor() const { return pred_context_; }
+    bool partner_predictor() const { return pred_partner_; }
+
+    /// The prediction term's gain: 1.00 when no predictor is on, else the session's own 0.50..1.00.
+    float predict_gain() const { return pred_gain_on_ ? predict_gain_ : 1.f; }
+
+    /// The cross-layer predictor: at the start of `layer`, propose the experts the last token's experts of the
+    /// previous MoE layer led to.  Reads only what layer_learn_row() stored; never touches the model.
+    void layer_predict(int layer) {
+        if (!pred_layer_ || layer_tab_.empty() || layer < 0 || prev_layer_ < 0 || prev_layer_ >= layer) return;
+        if ((std::size_t) prev_layer_ >= layers()) return;
+        for (int r = 0; r < kPolicyLayerRows; ++r) {
+            for (int k = 0; k < prev_n_[r]; ++k) {
+                const std::size_t base =
+                    (std::size_t) prev_layer_ * layer_ + (std::size_t) prev_ids_[r][k];
+                if (base * (std::size_t) kPolicyLayerSlots + kPolicyLayerSlots > layer_tab_.size()) continue;
+                const LayerSlot* s = &layer_tab_[base * (std::size_t) kPolicyLayerSlots];
+                for (int q = 0; q < kPolicyLayerSlots; ++q) {
+                    if (s[q].count == 0 || s[q].id >= layer_) continue;
+                    const float c = (float) s[q].count;
+                    const float share = kPolicyLayerShare * (c / (c + kPolicyLayerSupport));
+                    note_prediction((std::size_t) layer * layer_ + (std::size_t) s[q].id, share);
+                }
+            }
+        }
+    }
+
+    /// One routed row of `layer`: remember its expert ids for the next layer, and, when `learn`, count the pairs
+    /// (previous layer's expert -> this layer's expert) for the same row.  Rows above kPolicyLayerRows are ignored.
+    void layer_learn_row(int layer, int row, const int* ids, int n, bool learn) {
+        if (!pred_layer_ || layer < 0 || row < 0 || row >= kPolicyLayerRows || !ids || n <= 0) return;
+        if (n > kPolicyLayerMax) n = kPolicyLayerMax;
+        const int prev = prev_layer_;
+        const int prev_n = prev_n_[row];
+        std::uint16_t old[kPolicyLayerMax];
+        for (int k = 0; k < prev_n; ++k) old[k] = prev_ids_[row][k];
+        int m = 0;
+        for (int k = 0; k < n; ++k) {
+            if (ids[k] < 0 || ids[k] >= (int) layer_) continue;
+            prev_ids_[row][m++] = (std::uint16_t) ids[k];
+        }
+        prev_n_[row] = (std::uint8_t) m;
+        prev_layer_ = layer;
+        if (!learn || prev < 0 || prev >= (int) layers() || prev == layer || layer >= (int) layers()) return;
+        for (int pk = 0; pk < prev_n; ++pk) {
+            const int e = old[pk];
+            if (e < 0 || e >= (int) layer_) continue;
+            LayerSlot* out = &layer_tab_[((std::size_t) prev * layer_ + (std::size_t) e) *
+                                         (std::size_t) kPolicyLayerSlots];
+            for (int k = 0; k < n; ++k) {
+                if (ids[k] < 0 || ids[k] >= (int) layer_) continue;
+                bump_slot(out, (std::uint16_t) ids[k]);
+            }
+        }
+    }
+
+    /// Count (previous layer expert -> this layer expert) pairs for one row.  Public so keep() can feed the rows the
+    /// window kept from its capture, where the previous layer's set is explicit.
+    void layer_learn_pair(int prev_layer, const int* prev_ids, int prev_n, int layer, const int* ids, int n) {
+        if (!pred_layer_ || layer_tab_.empty()) return;
+        if (prev_layer < 0 || prev_layer >= layer || prev_layer >= (int) layers() || layer >= (int) layers() ||
+            !prev_ids || !ids || n <= 0) return;
+        if (n > kPolicyLayerMax) n = kPolicyLayerMax;
+        if (prev_n > kPolicyLayerMax) prev_n = kPolicyLayerMax;
+        for (int pk = 0; pk < prev_n; ++pk) {
+            const int e = prev_ids[pk];
+            if (e < 0 || e >= (int) layer_) continue;
+            LayerSlot* out = &layer_tab_[((std::size_t) prev_layer * layer_ + (std::size_t) e) *
+                                         (std::size_t) kPolicyLayerSlots];
+            for (int k = 0; k < n; ++k) {
+                if (ids[k] < 0 || ids[k] >= (int) layer_) continue;
+                bump_slot(out, (std::uint16_t) ids[k]);
+            }
+        }
+    }
+
+    /// Diagnostic: the transition count from expert e of prev_layer to expert target of the next layer.
+    int layer_count(int prev_layer, int e, int target) const {
+        if (layer_tab_.empty() || prev_layer < 0 || prev_layer >= (int) layers() || e < 0 || e >= (int) layer_) return 0;
+        const LayerSlot* row = &layer_tab_[((std::size_t) prev_layer * layer_ + (std::size_t) e) *
+                                            (std::size_t) kPolicyLayerSlots];
+        for (int q = 0; q < kPolicyLayerSlots; ++q)
+            if (row[q].count != 0 && row[q].id == target) return row[q].count;
+        return 0;
+    }
+
+    /// The tokens of the pass about to run, so a window key can be built without a copy.  Valid until the next call.
+    void context_begin(const std::int32_t* tokens, int n) {
+        ctx_tokens_ = tokens;
+        ctx_tokens_n_ = tokens ? (n > 0 ? n : 0) : 0;
+    }
+
+    /// The accepted ids of a finished call, oldest first.  Only the last kPolicyContextIds matter.
+    void context_accept(const std::int32_t* tokens, int n) {
+        if (!pred_context_ || !tokens || n <= 0) return;
+        for (int k = std::max(0, n - kPolicyContextIds); k < n; ++k) {
+            id_ring_[id_ring_at_] = tokens[k];
+            id_ring_at_ = (id_ring_at_ + 1) % kPolicyContextIds;
+            if (id_ring_len_ < kPolicyContextIds) ++id_ring_len_;
+        }
+    }
+
+    /// Propose the experts a repeated token window routed last time, one lookup per layer for the first row.
+    void context_predict() {
+        if (!pred_context_ || context_.empty()) return;
+        std::uint32_t win[kPolicyContextIds];
+        context_window(0, win);
+        context_predict_window(win);
+    }
+
+    /// The same for a window given outright.  Public so a test can drive exact ids without a token stream.
+    void context_predict_window(const std::uint32_t* win) {
+        if (!pred_context_ || context_.empty() || !win) return;
+        const std::size_t nl = layers();
+        for (std::size_t il = 0; il < nl; ++il) {
+            const std::uint64_t key = context_key(win, (int) il);
+            const ContextEntry& e = context_[context_slot(key)];
+            if (e.key != key || (float) (clock_ - e.at) > kPolicyContextHalf) continue;
+            for (std::uint16_t q = 0; q < e.n && q < (std::uint16_t) kPolicyLayerMax; ++q) {
+                const std::size_t i = il * layer_ + (std::size_t) e.ids[q];
+                if (i < size()) note_prediction(i, kPolicyContextShare);
+            }
+        }
+    }
+
+    /// Count the expert set of one routed row against the window of ids that ends at that row.
+    void context_learn_row(int layer, int row, const int* ids, int n) {
+        if (!pred_context_ || context_.empty() || layer < 0 || layer >= (int) layers() || !ids || n <= 0) return;
+        if (row < 0) return;
+        if (n > kPolicyLayerMax) n = kPolicyLayerMax;
+        std::uint32_t win[kPolicyContextIds];
+        context_window(row, win);
+        context_learn_window(win, layer, ids, n);
+    }
+
+    /// The same for a window given outright.  `ids` are the layer's expert ids.
+    void context_learn_window(const std::uint32_t* win, int layer, const int* ids, int n) {
+        if (!pred_context_ || context_.empty() || !win || !ids || n <= 0) return;
+        if (layer < 0 || layer >= (int) layers()) return;
+        if (n > kPolicyLayerMax) n = kPolicyLayerMax;
+        const std::uint64_t key = context_key(win, layer);
+        ContextEntry& e = context_[context_slot(key)];
+        if (e.key != key) {
+            e = ContextEntry{};
+            e.key = key;
+        }
+        e.at = clock_;
+        e.n = 0;
+        for (int k = 0; k < n && e.n < (std::uint16_t) kPolicyLayerMax; ++k) {
+            if (ids[k] < 0 || ids[k] >= (int) layer_) continue;
+            e.ids[e.n++] = (std::uint16_t) ids[k];
+        }
+        for (int k = 0; k < kPolicyContextIds; ++k) e.win[k] = win[k];
+    }
+
+    /// Forget every learned window.  A new workload's ids say nothing about the old one's routing.
+    void context_clear() {
+        for (ContextEntry& e : context_) e = ContextEntry{};
+        id_ring_at_ = 0;
+        id_ring_len_ = 0;
+    }
+
+    /// Diagnostic: the hash of one window and layer, so a colliding pair can be built in a test.
+    std::uint64_t context_key(const std::uint32_t* win, int layer) const {
+        std::uint64_t h = 1469598103934665603ull;   // FNV-1a
+        for (int k = 0; k < kPolicyContextIds; ++k) {
+            h ^= (std::uint64_t) win[k];
+            h *= 1099511628211ull;
+        }
+        h ^= (std::uint64_t) (std::uint32_t) layer;
+        h *= 1099511628211ull;
+        return h ? h : 1ull;
+    }
+    static std::size_t context_slot(std::uint64_t key) {
+        return (std::size_t) (key % (std::uint64_t) kPolicyContextCap);
     }
 
     /// The decayed counts.  Decay happens in advance(), so these are plain reads.
@@ -304,8 +620,9 @@ public:
         const float hf = tf > 0.f ? fast_[i] / tf : 0.f;
         const float hm = tm > 0.f ? count_[i] / tm : 0.f;
         const float hs = ts > 0.f ? slow_[i] / ts : 0.f;
+        const float guess = std::max(predict_[i], predicted_[i]) * predict_gain();
         const float v = kPolicyFastWeight * hf + kPolicyMidWeight * hm + kPolicySlowWeight * hs +
-                        kPolicyUsedWeight * lifetime_[i] + kPolicyPredictWeight * predict_[i];
+                        kPolicyUsedWeight * lifetime_[i] + kPolicyPredictWeight * guess;
         return std::clamp(v, 0.f, 1.f);
     }
 
@@ -399,15 +716,116 @@ public:
 
     /// The swap rule: value per byte, against the resident's, its state and the damper.  A resident the
     /// current pass is using is never a victim, nor is one its own rhythm says is due again now.  A miss
-    /// the CPU serves more cheaply than a copy is not moved.
-    bool swap_wins(std::size_t in, float in_bytes, std::size_t out, float out_bytes, float out_layer_best) const {
+    /// the CPU serves more cheaply than a copy is not moved.  With no `swap_slots` (--expert-swaps 0) the
+    /// cache is frozen and this answers no for every pair.
+    ///
+    /// v2 admission (`STRATA_EXPERT_ADMIT=v2`) replaces the density margin and its two vetoes with the
+    /// expected-value rule below; the default, v1 and a cold start all take v1_swap_wins() unchanged.
+    bool swap_wins(std::size_t in, float in_bytes, std::size_t out, float out_bytes, float out_layer_best,
+                   int swap_slots = 1) const {
+        if (swap_slots <= 0) return false;
         if (in >= size() || out >= size()) return false;
         if (is_protected(out)) return false;
         if (imminent(out)) return false;
+        if (admit_v2_ && admit_ready()) return admit_v2_wins(in, in_bytes, out, out_bytes, out_layer_best);
+        return v1_swap_wins(in, in_bytes, out, out_bytes, out_layer_best);
+    }
+
+    /// Today's rule, unchanged.  The default and the cold-start fallback: value per byte against the
+    /// resident's, the copy veto and the payback veto.
+    bool v1_swap_wins(std::size_t in, float in_bytes, std::size_t out, float out_bytes,
+                      float out_layer_best) const {
+        if (in >= size() || out >= size()) return false;
         if (!worth_swap(in)) return false;
         if (serve_on_cpu(in) && !staged(out)) return false;
         return policy_swap_wins(residency_score(in, in_bytes), residency_score(out, out_bytes),
                                 evict_multiplier(out, out_layer_best), damper());
+    }
+
+    // ---- v2 admission: the trade in the engine's own units ----------------------------------------------
+    //
+    // Every number below is measured or is a count of tokens the engine already tracks.  `cpu_ms()` is the
+    // measured CPU time of one host-served expert (note_cost()'s sample, from stats_.cpu_ms / stats_.cpu_experts);
+    // `copy_rate()` is the engine's timed pinned copy in ms per byte; the use count comes from the expert's own
+    // decayed rhythm (gap_ and half_); the prediction share is the one channel the predictors fill, discounted
+    // by the staged precision and the prediction gain the policy measures.  No latency is assumed.
+
+    /// Turn the v2 admission rule on.  Off by default, so v1 and the default v2 cache keep today's rule.
+    void set_admission(bool v2) { admit_v2_ = v2; }
+    bool admission_v2() const { return admit_v2_; }
+
+    /// The samples the value rule needs.  Until they exist it falls back to v1 exactly.
+    bool admit_ready() const { return cost_known() && copy_rate_ > 0.f && cpu_ms_ > 0.f; }
+
+    /// What a prediction is worth after its own measured accuracy: the prediction share, times the staged
+    /// precision and the prediction gain.  A predictor that has been dropped lately carries less, and one that
+    /// has never been right carries nothing.  Only a prediction buys an admission this way; an expert with its
+    /// own routing history is justified by that history, not by the guess.
+    float prediction_credit(std::size_t i) const {
+        if (i >= size()) return 0.f;
+        const float share = std::max(predict_[i], predicted_[i]);
+        if (!(share > 0.f)) return 0.f;
+        return share * stage_precision() * predict_gain();
+    }
+
+    /// Expected uses of one expert inside one residency horizon.  Its own measured rhythm when known, else one
+    /// (a single predicted or first use), capped at one use per token.
+    float expected_uses(std::size_t i) const {
+        if (i >= size()) return 0.f;
+        if (last_[i] >= 0 && gap_[i] > 0.f) return std::min(half_, half_ / std::max(gap_[i], 1.f));
+        return last_[i] >= 0 ? 1.f : (prediction_credit(i) > 0.f ? 1.f : 0.f);
+    }
+
+    /// Expected host milliseconds an expert that comes in saves over one horizon:
+    ///   (probability it is used) * (measured host ms per serve) * (expected uses)
+    /// The probability is 1 for an expert with routing history and the prediction credit for one that only a
+    /// prediction names.
+    float saved_ms(std::size_t i) const {
+        if (i >= size() || !admit_ready()) return 0.f;
+        const float p = last_[i] >= 0 ? 1.f : prediction_credit(i);
+        return p * cpu_ms_ * expected_uses(i);
+    }
+
+    /// Expected host milliseconds a resident is worth keeping over one horizon: the same saved_ms() for the
+    /// resident, plus its imminent-reuse guard.  A resident due again inside its own measured gap is worth one
+    /// more expected use to keep (the hard half-gap guard still refuses the swap outright).  Its tier multiplier
+    /// and the thrash damper are the engine's existing defence of a resident and stay applied.
+    float keep_ms(std::size_t i, float out_layer_best) const {
+        if (i >= size() || !admit_ready()) return 0.f;
+        const float p = last_[i] >= 0 ? 1.f : prediction_credit(i);
+        if (!(p > 0.f)) return 0.f;
+        float uses = expected_uses(i);
+        const float due = next_use_gap(i);
+        if (due >= 0.f && due <= gap_[i]) uses += 1.f;
+        return p * cpu_ms_ * uses * evict_multiplier(i, out_layer_best) * damper();
+    }
+
+    /// Net expected value per byte of letting an expert in: saved ms per byte, minus the measured copy cost of
+    /// a byte.  Size weighting lives here, not in the numerator: the same saved milliseconds on a bigger expert
+    /// is worth less per byte, so a layer whose experts are larger must clear a higher bar.  (Each supported
+    /// family gives every MoE layer one expert size; the code does not assume that.)
+    float admit_value_per_byte(std::size_t i, float bytes) const {
+        if (i >= size() || !(bytes > 0.f)) return 0.f;
+        return saved_ms(i) / bytes - copy_rate_;
+    }
+
+    /// The admission margin at the request's measured hit rate: kPolicyAdmitMarginMax with no hits, narrowing to
+    /// kPolicyAdmitMarginMin as the hit rate rises.  A tie never evicts.
+    float admit_margin() const {
+        const std::int64_t n = hits_ + misses_;
+        const float hit = n > 0 ? (float) hits_ / (float) n : 0.f;
+        return kPolicyAdmitMarginMin + (kPolicyAdmitMarginMax - kPolicyAdmitMarginMin) * (1.f - hit);
+    }
+
+    /// The v2 decision: the incoming expert's net value per byte must be positive and beat the resident's keep
+    /// value per byte by the measured margin.  A resident worth nothing is taken for any positive value, as in v1.
+    bool admit_v2_wins(std::size_t in, float in_bytes, std::size_t out, float out_bytes,
+                       float out_layer_best) const {
+        const float in_v = admit_value_per_byte(in, in_bytes);
+        if (!(in_v > 0.f)) return false;
+        const float out_v = out_bytes > 0.f ? keep_ms(out, out_layer_best) / out_bytes : 0.f;
+        if (!(out_v > 0.f)) return true;
+        return in_v >= admit_margin() * out_v;
     }
 
     // ---- execution order (Least-Stale) ----------------------------------------------------------------
@@ -434,7 +852,8 @@ public:
     bool stage_candidate(std::size_t i, float bytes) const {
         if (!(stage_budget_ > 0.f) || bytes <= 0.f || i >= size()) return false;
         if (staged(i)) return false;
-        return predict_[i] >= kPolicyStageAt && bytes <= stage_room();
+        const float p = std::max(predict_[i], predicted_[i]);
+        return p >= kPolicyStageAt && bytes <= stage_room();
     }
 
     bool staged(std::size_t i) const { return i < size() && staged_[i] >= 0; }
@@ -447,6 +866,7 @@ public:
         staged_[i] = clock_;
         staged_bytes_[i] = bytes > 0.f ? bytes : 0.f;
         staged_total_ += staged_bytes_[i];
+        ++stage_admissions_;
     }
 
     /// The prediction came true: the expert is ordinary evidence now.
@@ -467,6 +887,8 @@ public:
         staged_bytes_[i] = 0.f;
         ++stage_misses_;
         stage_conf_ = std::max(kPolicyStageConfMin, stage_conf_ - 0.02f);
+        if (pred_gain_on_)
+            predict_gain_ = std::max(kPolicyPredictGainMin, predict_gain_ - kPolicyPredictGainStep);
     }
 
     /// A staged expert that has gone this long without a use is a wrong prediction.
@@ -483,6 +905,14 @@ public:
     float stage_conf() const { return stage_conf_; }
     float stage_hits() const { return stage_hits_; }
     float stage_misses() const { return stage_misses_; }
+
+    /// The guessed-row channel: experts a drafter named, and how many of those the next pass actually routed.
+    std::int64_t guess_notes() const { return guess_noted_; }
+    std::int64_t guess_hits() const { return guess_hit_; }
+    /// Confirmed guesses as a share of the experts guessed, 0..1.  Reporting only.
+    float guess_recall() const {
+        return guess_noted_ > 0 ? (float) guess_hit_ / (float) guess_noted_ : 0.f;
+    }
 
     // ---- the half-life ---------------------------------------------------------------------------------
 
@@ -509,11 +939,19 @@ public:
     /// A prompt of a batch or more: the old rhythm says nothing about the new task.
     void note_workload_shift() {
         for (float& g : gap_) g *= 0.5f;
+        // The token-window memory is keyed on ids, so a new workload's ids must not propose the old one's experts.
+        // The transition table is per model and ages by its own decay, so it stays.
+        if (pred_context_) context_clear();
     }
 
-    /// The expert left VRAM.  A return before its own rhythm has passed counts as thrash.
+    /// The expert left VRAM.  A return before its own rhythm has passed counts as thrash.  A staged resident
+    /// that leaves is a wrong prediction: it frees its staged bytes and lowers the confidence, so no exit path
+    /// can leak budget.
     void note_evicted(std::size_t i) {
-        if (i < size()) evicted_[i] = clock_;
+        if (i >= size()) return;
+        if (staged_[i] >= 0) note_stage_dropped(i);
+        evicted_[i] = clock_;
+        ++evictions_out_;
     }
 
     /// The expert came back into VRAM.
@@ -536,7 +974,113 @@ public:
     /// The damper on every admission: 1.00 quiet .. 1.50 on a burst of returns.
     float damper() const { return 1.f + std::min(kPolicyThrashMax, thrash_ * kPolicyThrashGain); }
 
+    // ---- second-generation counters (STRATA_EXPERT_CACHE=v2) -----------------------------------------
+    //
+    // Reporting only: no decision reads these.  They are plain integer adds on the routing path and are fed
+    // only when the engine runs v2, so a v1 run pays nothing.  reset_request_counters() clears the
+    // per-request ones at the request boundary, after the trace line has read them.
+
+    /// One routed expert was resident in VRAM.
+    void note_hit() { ++hits_; }
+    /// One routed expert was not resident: it is served from host memory.
+    void note_miss() { ++misses_; }
+    /// Expert copies that actually reached the copy site: `swaps` of them replaced a resident, and all of
+    /// them moved `bytes` from host memory to the card.
+    void note_copy_in(std::int64_t swaps, double bytes) {
+        if (swaps > 0) swaps_in_ += swaps;
+        if (bytes > 0.0) copied_bytes_ += bytes;
+    }
+    /// Expert-token serves on the CPU, and the measured CPU time they took.
+    void note_host_serve(std::int64_t n, float ms) {
+        if (n > 0) host_serves_ += n;
+        if (ms > 0.f) host_ms_ += ms;
+    }
+    /// The measured host-to-device rate, ms per byte, from the engine's own timed copy.
+    void set_copy_rate(float ms_per_byte) { copy_rate_ = ms_per_byte > 0.f ? ms_per_byte : 0.f; }
+
+    std::int64_t hits() const { return hits_; }
+    std::int64_t misses() const { return misses_; }
+    /// Hits as a share of the lookups in the current request, 0..100.
+    float hit_percent() const {
+        const std::int64_t n = hits_ + misses_;
+        return n > 0 ? 100.f * (float) hits_ / (float) n : 0.f;
+    }
+    std::int64_t swaps_in() const { return swaps_in_; }
+    std::int64_t evictions_out() const { return evictions_out_; }
+    std::int64_t stage_admissions() const { return stage_admissions_; }
+    double copied_bytes() const { return copied_bytes_; }
+    std::int64_t host_serves() const { return host_serves_; }
+    float host_ms() const { return host_ms_; }
+    float host_ms_per_serve() const { return host_serves_ > 0 ? host_ms_ / (float) host_serves_ : 0.f; }
+    float copy_rate() const { return copy_rate_; }
+    /// Total measured copy time this request, from the bytes moved and the engine's measured rate.
+    float copy_ms_total() const { return (float) (copied_bytes_ * (double) copy_rate_); }
+
+    /// Start a fresh request's counters.  The lifetime staged precision is deliberately not touched.
+    void reset_request_counters() {
+        hits_ = 0;
+        misses_ = 0;
+        swaps_in_ = 0;
+        copied_bytes_ = 0.0;
+        evictions_out_ = 0;
+        stage_admissions_ = 0;
+        host_serves_ = 0;
+        host_ms_ = 0.f;
+        guess_noted_ = 0;
+        guess_hit_ = 0;
+    }
+
 private:
+    std::size_t layers() const { return total_.empty() ? 1 : total_.size(); }
+
+    struct LayerSlot {
+        std::uint16_t id = 0;
+        std::uint16_t count = 0;
+    };
+    struct ContextEntry {
+        std::uint64_t key = 0;
+        std::int64_t at = 0;
+        std::uint32_t win[kPolicyContextIds] = {};
+        std::uint16_t ids[kPolicyLayerMax] = {};
+        std::uint16_t n = 0;
+    };
+
+    // Same slot rule as the partner table: a known target gains one; an unknown one takes an empty or weakest
+    // slot when that slot's count is 1, else the weakest loses one, so a stable pair survives a stream of one-offs
+    // and no count is ever corrupted by a collision (each slot keeps its own id).
+    static void bump_slot(LayerSlot* s, std::uint16_t other) {
+        for (int i = 0; i < kPolicyLayerSlots; ++i) {
+            if (s[i].count != 0 && s[i].id == other) {
+                if (s[i].count != 0xFFFF) ++s[i].count;
+                return;
+            }
+        }
+        int m = 0;
+        for (int i = 1; i < kPolicyLayerSlots; ++i)
+            if (s[i].count < s[m].count) m = i;
+        if (s[m].count <= 1) {
+            s[m].id = other;
+            s[m].count = 1;
+        } else {
+            --s[m].count;
+        }
+    }
+
+    // The id at window place k of `row` (k = 0 is seven tokens back): the call's own tokens when the row is on
+    // them, else the accepted-id ring.  0 stands in for an id the session never saw, which matches nothing.
+    std::uint32_t ctx_id_at(int row, int k) const {
+        const int at = row - (kPolicyContextIds - 1) + k;
+        if (at >= 0) return at < ctx_tokens_n_ ? (std::uint32_t) ctx_tokens_[at] : 0u;
+        const int back = -at;   // 1 = the newest accepted id
+        if (back > id_ring_len_) return 0u;
+        const int pos = (id_ring_at_ - back + kPolicyContextIds * 2) % kPolicyContextIds;
+        return (std::uint32_t) id_ring_[pos];
+    }
+
+    void context_window(int row, std::uint32_t* out) const {
+        for (int k = 0; k < kPolicyContextIds; ++k) out[k] = ctx_id_at(row, k);
+    }
+
     std::size_t layer_index(std::size_t i) const {
         const std::size_t l = i / std::max<std::size_t>(layer_, 1);
         return l < total_.size() ? l : total_.size() - 1;
@@ -548,6 +1092,7 @@ private:
     std::vector<float> gap_;        ///< EWMA token gap between two uses, 0 = unknown
     std::vector<float> lifetime_;   ///< the profile's long-run share, 0..1
     std::vector<float> predict_;    ///< the partner table's co-activation share, 0..1
+    std::vector<float> predicted_;  ///< a drafter's guessed-row share, 0..1, decayed by fade_prediction()
     std::vector<std::int64_t> last_;      ///< the clock of the last use, -1 = never
     std::vector<std::int64_t> evicted_;   ///< the clock the expert left VRAM, -1 = resident or never
     std::vector<std::int64_t> staged_;    ///< the clock the expert went in on a prediction, -1 = not staged
@@ -571,6 +1116,36 @@ private:
     float stage_conf_ = 0.5f;
     float stage_hits_ = 0.f;
     float stage_misses_ = 0.f;
+    // v2 request counters, cleared by reset_request_counters().
+    std::int64_t hits_ = 0;
+    std::int64_t misses_ = 0;
+    std::int64_t swaps_in_ = 0;
+    std::int64_t evictions_out_ = 0;
+    std::int64_t stage_admissions_ = 0;
+    std::int64_t host_serves_ = 0;
+    double copied_bytes_ = 0.0;
+    float host_ms_ = 0.f;
+    float copy_rate_ = 0.f;
+    std::int64_t guess_noted_ = 0;   ///< experts a guessed row named, per request
+    std::int64_t guess_hit_ = 0;     ///< of those, the ones the next pass routed
+    // v2 statistical predictors: off, and empty, until enable_predictors().
+    bool pred_layer_ = false;
+    bool pred_context_ = false;
+    bool pred_partner_ = false;
+    bool pred_gain_on_ = false;
+    bool admit_v2_ = false;   ///< STRATA_EXPERT_ADMIT=v2: the expected-value admission, off by default
+    float predict_gain_ = 1.f;
+    float layer_decay_ = 0.f;
+    int prev_layer_ = -1;                            ///< the layer layer_learn_row() stored the previous set of
+    std::uint16_t prev_ids_[kPolicyLayerRows][kPolicyLayerMax] = {};
+    std::uint8_t prev_n_[kPolicyLayerRows] = {};
+    std::vector<LayerSlot> layer_tab_;               ///< [previous global expert][slot] -> next-layer expert, count
+    std::vector<ContextEntry> context_;              ///< [hash of the last ids, layer] -> the experts it routed
+    const std::int32_t* ctx_tokens_ = nullptr;       ///< the call's own tokens, borrowed for the call
+    int ctx_tokens_n_ = 0;
+    std::int32_t id_ring_[kPolicyContextIds] = {};   ///< the last accepted ids, oldest first, ring order
+    int id_ring_at_ = 0;
+    int id_ring_len_ = 0;
 };
 
 }  // namespace strata::core

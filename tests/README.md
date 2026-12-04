@@ -44,6 +44,7 @@ A compiled test can also be run by `ctest -C Release -L suite`.
 | `speed/perf_model_test.py` | a speed target sits under the card's memory ceiling; the q8_0/q4_0 ratio is the level ratio |
 | `prod/docs_contract_test.py` | every lane is documented with its toolkit window, and a dropped lane is not offered again |
 | `prod/repo_hygiene_test.py` | no local path, no binary blob, no unregistered compiled test, no dead test file |
+| `core/qwen4_gdn_math_test.cpp` | Qwen4's gated delta net gate is sigmoid, not Qwen3.6's silu, through the exact composition the unit runs |
 | `compiled/gpu_lane_test` | the lane table's own laws (`src/core/gpu_lane_test.cpp`) |
 | `compiled/cuda_arch_test` | SASS and PTX compatibility across lanes |
 

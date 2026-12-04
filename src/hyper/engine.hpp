@@ -17,6 +17,7 @@
 #include "cpu_experts.hpp"
 #include "expert_hint.hpp"
 #include "strata/core/expert_policy.hpp"
+#include "strata/core/expert_prefetch.hpp"
 #include "strata/hyper/kernels.hpp"
 
 #include <atomic>
@@ -104,10 +105,13 @@ struct Options {
                                   ///< below 0: as the two took the time between them; 0: none
     int expert_swaps = 64;        ///< experts on their way into the cache at a time while an answer is written, each
                                   ///< to the slot of one the answer uses less; 0: the cache stays as it was loaded
-    int expert_policy = 1;        ///< --expert-policy adaptive: the residency margin follows the session's own
-                                  ///< reuse rhythm and tiers (strata/core/expert_policy.hpp); 0: the fixed margin
+    int expert_policy = 0;        ///< --expert-policy classic: the fixed admission margin the record build ran;
+                                  ///< 1 (adaptive): the residency margin follows the session's own
+                                  ///< reuse rhythm and tiers (strata/core/expert_policy.hpp)
     int expert_stage_mib = 0;     ///< --expert-stage-mib: the VRAM an adaptive policy may spend on predicted
                                   ///< experts, in MiB; 0: no staging
+    int expert_cache = 1;         ///< STRATA_EXPERT_CACHE: 1 (v1, default) today's cache; 2 (v2) the
+                                  ///< second-generation counters and code paths.  v2 changes no placement yet.
     // Inkling 2 only: models of other families read neither, and ignore the two flags as they did before they existed.
     std::string attn_requant;     ///< --attn-requant: its attention's six matrices quantized again to this type at
                                   ///< load, fewer bytes a token than the file's own; empty: the file's types
@@ -249,7 +253,7 @@ public:
     void load(const Options& o);
 
     int n_vocab() const { return n_vocab_; }
-    /// The GGUF architecture this engine runs ("qwen35moe", "clover_moe", "flint", "inkling2").
+    /// The GGUF architecture this engine runs ("qwen35moe", "clover_moe", "flint", "inkling2", "qwen4exp").
     const char* arch_name() const { return arch_log_ ? arch_log_ : ""; }
     /// The rows of the output a guess is picked from.  A guess that is never right costs a window's place and no
     /// token, so the rare tokens may be left out, where the vocabulary has the common ones first.
@@ -654,6 +658,11 @@ protected:
     int shape_i(const char* key) const;
     float shape_f(const char* key) const;
     void load_shape();
+    /// The tensor the final output norm is read from and its width.  The default is "output_norm.weight" at the
+    /// model's own width; an arch whose output goes through a wider stream mix (Qwen4's four hyper-connection
+    /// streams) names its own.  No other family overrides either, so their load is unchanged.
+    virtual const char* output_norm_name() const { return "output_norm.weight"; }
+    virtual int output_norm_width() const { return n_embd_; }
     void load_moe(int il, bool shared = true);
     void alloc();
     void shared_scratch();
@@ -707,6 +716,15 @@ protected:
     void mind_memory();
     void follow(int written);
     void follow_loop();
+    // R04: the predicted-copy pipeline.  claim_swap() is the one arrival path, called by follow() and by moe()'s
+    // point of use; in_flight_swap() finds a copy for (layer, expert); wait_and_claim() waits on that copy's event
+    // only where the expert is read and releases its pool entry once; prefetch_collect_stall() reads the trace's
+    // measured wait from CUDA event pairs at the request boundary.
+    struct Swap;
+    void claim_swap(Swap& s);
+    Swap* in_flight_swap(int il, int e);
+    void wait_and_claim(Swap& s);
+    void prefetch_collect_stall();
     /// The half-life follows the workload, once a request (trim()): the answer's hit rate over the last requests, a
     /// long answer, and a new prompt each push it within 128..2048 written tokens.  Prints when it changes.
     void adapt_half();
@@ -1079,6 +1097,22 @@ protected:
     static constexpr int kSwapPins = 2;
     uint8_t* swap_pin_[kSwapPins] = {};   ///< the follower's pinned buffers (follow_loop())
     void* swap_pin_ev_[kSwapPins] = {};   ///< each one's last upload
+    // R04: STRATA_EXPERT_PREFETCH=1, inside v2 only.  A fixed pool of pinned buffers, one copy stream and one event
+    // each, so several predicted experts are in flight at once and the main stream waits on one only where the
+    // expert is read.  prefetch_book_ is the host-testable in-flight set and its release rules
+    // (strata/core/expert_prefetch.hpp).  Off by default: the two rotating buffers above are the path.
+    bool prefetch_on_ = false;
+    int prefetch_slots_ = 0;         ///< pool entries allocated in start_swaps()
+    uint8_t* prefetch_pin_[strata::core::kPrefetchMaxEntries] = {};
+    void* prefetch_st_[strata::core::kPrefetchMaxEntries] = {};   ///< each entry's own copy stream
+    void* prefetch_ev_[strata::core::kPrefetchMaxEntries] = {};   ///< its last copy has left the pinned buffer
+    static constexpr int kPrefetchTimePairs = 2 * strata::core::kPrefetchMaxEntries;
+    void* prefetch_w0_[kPrefetchTimePairs] = {};   ///< trace only: recorded before a wait on the main stream
+    void* prefetch_w1_[kPrefetchTimePairs] = {};   ///< trace only: recorded after it
+    bool prefetch_w_used_[kPrefetchTimePairs] = {};
+    int prefetch_w_next_ = 0;
+    bool prefetch_trace_ = false;    ///< STRATA_EXPERT_TRACE=1: measure the wait; off adds no event
+    strata::core::PrefetchBook prefetch_book_;
     struct Refill {
         int il, e;
         uint8_t* slot;
@@ -1230,6 +1264,19 @@ protected:
     double copy_ms_per_byte_ = 0;    ///< one timed host-to-device expert copy, ms per byte; 0: not measured
     double cost_cpu_ms_seen_ = 0;    ///< stats_.cpu_ms as the last request's cost sample left it
     int64_t cost_cpu_n_seen_ = 0;    ///< stats_.cpu_experts as the last request's cost sample left it
+    // STRATA_EXPERT_CACHE=v2: counters taken at the copy site, because the values swapped_experts and the
+    // staged totals held were taken at arrival or not at all.  The cache follower thread adds here; the
+    // request boundary reads the deltas and feeds ExpertPolicy.  Only ever touched when cache_gen_ >= 2.
+    int cache_gen_ = 1;              ///< 1 = v1 (today), 2 = v2 counters; read once from Options at load
+    std::atomic<std::int64_t> trace_swaps_in_{0};    ///< expert copies that replaced a resident, at the copy site
+    std::atomic<std::uint64_t> trace_copy_bytes_{0};  ///< bytes those copies moved from host memory
+    std::int64_t trace_swaps_seen_ = 0;               ///< the atomic above as the last request left it
+    std::uint64_t trace_bytes_seen_ = 0;              ///< and the bytes
+    // The v2 statistical predictors, each switchable for an A/B: STRATA_EXPERT_CACHE_LAYER, _CONTEXT and _PARTNER,
+    // each 0 to turn that one off.  All three are read once at load and only ever used when cache_gen_ >= 2.
+    bool pred_layer_ = false;        ///< the cross-layer transition table feeds the prediction channel
+    bool pred_context_ = false;      ///< the token-window memory feeds it
+    bool pred_partner_ = false;      ///< refresh_partners() adds the follower terms on top of co-activation
     std::vector<uint8_t> coming_;    ///< per (layer, expert): on its way into the cache
     std::vector<uint16_t> age_;      ///< per (layer, expert) in VRAM: written tokens since it took its slot
     int swap_half_ = 128;            ///< the decay half-life in written tokens (kSwapHalf): adapted per request

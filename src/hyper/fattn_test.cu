@@ -351,12 +351,16 @@ int main(int argc, char** argv) {
     if (fattn_fits(kDim, 24, kKvHeads, kBatch, kScore) ||
         fdec_fits(kDim, 24, kKvHeads, 1024, kScore) ||
         fattn_fits(128, kHeads, kKvHeads, kBatch, kScore) ||
-        fdec_fits(128, kHeads, kKvHeads, 1024, kScore) ||
         fattn_fits(kDim, kHeads, 0, kBatch, kScore) ||
         fdec_fits(kDim, kHeads, 0, 1024, kScore) ||
         fattn_fits(kDim, kHeads, kKvHeads, kBatch, 0) ||
         fdec_fits(kDim, kHeads, kKvHeads, 1024, 0)) {
         std::printf("FAIL: unsupported shape or insufficient scratch accepted\n");
+        return 1;
+    }
+    // the decode kernel carries both built widths: 256 (Flint, Inkling 2) and 128 (Qwen3.6)
+    if (!fdec_fits(128, kHeads, kKvHeads, 1024, kScore) || fdec_fits(192, kHeads, kKvHeads, 1024, kScore)) {
+        std::printf("FAIL: the decode kernel must take a 128-value head and refuse any other width\n");
         return 1;
     }
     if (decode) {

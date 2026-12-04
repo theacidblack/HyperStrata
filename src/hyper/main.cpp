@@ -1760,9 +1760,10 @@ void usage() {
                  "  --expert-swaps N       while an answer is written, up to N experts it keeps using are on their way\n"
                  "                         into VRAM, in place of cached ones it uses less (default 64, 0 = the cache\n"
                  "                         stays as it was loaded)\n"
-                 "  --expert-policy P      adaptive: the margin follows the session's own reuse rhythm, a resident's\n"
-                 "                         tier and the cost of a copy (the default); classic: a fixed admission\n"
-                 "                         margin.  Neither drops an expert, only placement\n"
+                 "  --expert-policy P      classic: a fixed admission margin (the default, the record\n"
+                 "                         build's rule); adaptive: the margin follows the session's own\n"
+                 "                         reuse rhythm, a resident's tier and the cost of a copy\n"
+                 "                         (adaptive only).  Neither drops an expert, only placement\n"
                  "  --expert-stage-mib N   the VRAM an adaptive policy may spend on experts it predicts the answer will\n"
                  "                         use, in MiB (default 0: no staging)\n"
                  "  --ram-experts-mib N    hold N MiB of RAM for the experts outside VRAM, during answers too: the ones\n"
@@ -1837,7 +1838,17 @@ void usage() {
                  "environment: STRATA_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
                  "environment: STRATA_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
                  "                         and the CPU still, so the same request gives the same greedy answer\n"
-                 "                         bit for bit; with guesses on, add --window 1 for a repeat everywhere\n",
+                 "                         bit for bit; with guesses on, add --window 1 for a repeat everywhere\n"
+                 "environment: STRATA_EXPERT_CACHE=v2  the second-generation cache (unset is v1); inside v2\n"
+                 "                         STRATA_EXPERT_CACHE_LAYER=0, STRATA_EXPERT_CACHE_CONTEXT=0 and\n"
+                 "                         STRATA_EXPERT_CACHE_PARTNER=0 each turn one predictor off for an A/B\n"
+                 "environment: STRATA_EXPERT_PREFETCH=1  inside v2, predicted copies go through a fixed pool of\n"
+                 "                         pinned buffers, each with its own copy stream, and the main stream waits on\n"
+                 "                         a copy only where the expert is read (default off);\n"
+                 "                         STRATA_EXPERT_PREFETCH_SLOTS=N sets the pool size (default 4, most 8)\n"
+                 "environment: STRATA_EXPERT_ADMIT=v2  inside v2, admission is an expected-value decision in the\n"
+                 "                         engine's measured units - expected host ms saved per byte against the\n"
+                 "                         resident's - instead of a fixed density margin (default: the margin)\n",
                  kv_format_help(KvFmt::kQ4_0).c_str(), kv_format_help(KvFmt::kQ8_0).c_str(),
                  cache_bias_help().c_str());
 }
@@ -2420,6 +2431,12 @@ int main(int argc, char** argv) {
     }
     // STRATA_EXPERT_STAGE_MIB: the staging budget, the same number as --expert-stage-mib, for the lab.
     if (const char* v = std::getenv("STRATA_EXPERT_STAGE_MIB")) o.expert_stage_mib = std::atoi(v);
+    // STRATA_EXPERT_CACHE=v2: the second-generation cache counters and code paths.  Unset, or any value but
+    // v2 / 2, keeps today's v1.  v2 changes no residency decision in this build.
+    if (const char* v = std::getenv("STRATA_EXPERT_CACHE")) {
+        const std::string gen = v;
+        o.expert_cache = (gen == "v2" || gen == "2") ? 2 : 1;
+    }
     const long long most = 1LL << 24;   // MiB: 16 TiB
     if (cache.o.checkpoints < 0 || cache.o.every < 0 || cache.o.park_mib < 0 || cache.o.park_mib > most ||
         cache.o.park_slots < 0 || cache.o.park_slots > 1024 || cache.o.park_min < 0 || cache.min_free_mib < 0 ||
@@ -2520,6 +2537,9 @@ int main(int argc, char** argv) {
         if (o.expert_policy != 0)
             std::fprintf(stderr, "hyper: expert cache policy: adaptive (the residency margin follows the session; "
                                  "STRATA_EXPERT_POLICY=classic turns it off)\n");
+        std::fprintf(stderr, "hyper: expert cache %s\n",
+                     o.expert_cache >= 2 ? "v2 (second-generation counters; STRATA_EXPERT_CACHE=unset is v1)"
+                                         : "v1");
         if (o.expert_policy != 0 && o.expert_stage_mib > 0)
             std::fprintf(stderr, "hyper: expert stage budget %d MiB: the policy may let in an expert it predicts "
                                  "before the answer routes to it\n", o.expert_stage_mib);

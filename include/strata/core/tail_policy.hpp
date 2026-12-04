@@ -45,4 +45,20 @@ inline bool tail_drops(const TailDrop& d) {
     return true;
 }
 
+/// The decision for one expert across the call's tokens: `entry(i, place, share)` gives token i's view of that
+/// expert and returns false for a host entry that belongs to another expert.  One token that keeps the expert
+/// keeps it for the whole call, so the call drops it only when at least one token saw it and every token drops
+/// it.  A single entry that keeps it is enough; the loop stops there.
+template <class Entry>
+inline bool tail_drops_all(const TailDrop& base, int n_entries, Entry&& entry) {
+    bool seen = false;
+    for (int i = 0; i < n_entries; ++i) {
+        TailDrop d = base;
+        if (!entry(i, d.place, d.share)) continue;
+        seen = true;
+        if (!tail_drops(d)) return false;
+    }
+    return seen;
+}
+
 }  // namespace strata::core

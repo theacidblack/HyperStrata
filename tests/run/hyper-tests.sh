@@ -14,7 +14,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tests_root="$(dirname "$here")"
 dev_root="$(dirname "$tests_root")"
 folders=(gpu isa arch quality speed overload edge prod)
-compiled=(gpu_lane_test cuda_arch_test lane_occupancy_test kv_footprint_test quant_roundtrip_test numerics_test capacity_guard_test tdr_budget_test vision_registry_test)
+compiled=(gpu_lane_test cuda_arch_test lane_occupancy_test kv_footprint_test quant_roundtrip_test numerics_test capacity_guard_test tdr_budget_test vision_registry_test qwen4_geometry_test qwen4_gdn_math_test)
 search=(build-check build-check/Release build/Release build build-hyper/Release build-hyper)
 
 list=0

@@ -73,6 +73,11 @@ for the Q4 and Q5 files. Its row says MTP none, and no draft runs on it.
 The engine also reads `clover_moe` files through the Qwen3.5/3.6 path. No Clover file was tested
 here.
 
+Qwen4-35B-A3B (`qwen4exp`) is the fourth family in the registry. In this build the engine
+recognises it, validates its header and loads its weights, but the forward pass is PENDING phase 3,
+so the lab refuses to start it and the engine refuses to answer. The 10.73 GiB per-layer n-gram
+table is never loaded in this phase.
+
 ## How the lab adds a file
 
 The engine has three families. The lab reads the GGUF header and adds a launcher for a file
@@ -143,6 +148,7 @@ The recorded runs and their numbers are in [BENCH.md](BENCH.md).
 | Cyber-Tiel Coder | [models/tiel.md](models/tiel.md) | Qwen3.6 distill for coding agents |
 | Flint 40B-A2.5B | [models/flint.md](models/flint.md) | 39.8B total, about 2.5B active, short attention window |
 | Inkling-2-Mini | [models/inkling2.md](models/inkling2.md) | looped-attention model with its own KV rule |
+| Qwen4-35B-A3B | [models/qwen4.md](models/qwen4.md) | 35.18 GB, 256 experts, hyper-connections, n-gram table on disk |
 
 ## Memory on this machine
 

@@ -8,6 +8,7 @@
 #include "vision_registry.hpp"
 #include "mmq.hpp"
 #include "qwen35.hpp"
+#include "qwen4.hpp"
 #include "runtime.hpp"
 #include "strata/hyper/kernels.hpp"
 #include "strata/core/batch_rows.hpp"
@@ -1024,6 +1025,8 @@ struct Engine::Swap {
     bool mapped = true;            // else read from the files
     int64_t takes = -1;            // the expert (layer * n_expert + expert) given its place in kept_, or -1
     int64_t gets = -1;             // the expert given `from` once it has arrived, or -1
+    int pin = -1;                  // R04: its entry in prefetch_pin_/prefetch_st_, or -1 for the old path
+    bool ahead = false;            // R04: a predicted expert, so its copy may take a pool entry
 };
 
 Engine::Engine() = default;
@@ -1058,6 +1061,9 @@ Engine::~Engine() {
     if (up_) cudaStreamSynchronize(cs(up_));
     if (rs_) cudaStreamSynchronize(cs(rs_));
     if (st_) cudaStreamSynchronize(cs(st_));
+    // R04: a predicted copy may still be writing an expert's slot; it must land before any of that VRAM goes.
+    for (int k = 0; k < prefetch_slots_; ++k)
+        if (prefetch_st_[k]) cudaStreamSynchronize(cs(prefetch_st_[k]));
     workers_.reset();
     mmq_.reset();
     for (void* p : dev_allocs_) cudaFree(p);
@@ -1082,6 +1088,16 @@ Engine::~Engine() {
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (int j = 0; j < n_swap_; ++j)
         if (swap_[(size_t) j].done) cudaEventDestroy(swap_[(size_t) j].done);
+    // R04: the pool's streams and events.  The pinned buffers were hmalloc()'d and go with host_allocs_ above.
+    for (int k = 0; k < prefetch_slots_; ++k) {
+        if (prefetch_ev_[k]) cudaEventDestroy((cudaEvent_t) prefetch_ev_[k]);
+        if (prefetch_st_[k]) cudaStreamDestroy(cs(prefetch_st_[k]));
+    }
+    for (int k = 0; k < kPrefetchTimePairs; ++k) {
+        if (prefetch_w0_[k]) cudaEventDestroy((cudaEvent_t) prefetch_w0_[k]);
+        if (prefetch_w1_[k]) cudaEventDestroy((cudaEvent_t) prefetch_w1_[k]);
+    }
+    prefetch_book_.reset();
     for (void* g : graphs_) cudaGraphExecDestroy((cudaGraphExec_t) g);
     blas_destroy(blas_);
     if (swap_st_) cudaStreamDestroy(cs(swap_st_));
@@ -1595,6 +1611,10 @@ void Engine::settle_swaps() {
         while (swap_[(size_t) j].at.load() == Swap::kAsked && !failed()) std::this_thread::yield();
     if (failed()) throw std::runtime_error("expert upload: " + swap_error_);
     ck(cudaStreamSynchronize(cs(swap_st_)), "expert upload");
+    // R04: under the prefetch switch the copies are on their own streams; they are part of "every expert on its
+    // way has arrived" too, so a shrink or a resize never unmaps a slot a copy is still writing.
+    if (prefetch_on_)
+        for (int k = 0; k < prefetch_slots_; ++k) ck(cudaStreamSynchronize(cs(prefetch_st_[k])), "expert upload");
     follow(0);
 }
 
@@ -1869,7 +1889,7 @@ namespace {
 // The single registration point for a model family.  One row says which arch strings a family's files declare,
 // one descriptor says what that family's caches and router allow.  Engine::open() and Engine::load() read them:
 // a family is added here and nowhere else.
-enum class Family { kQwen36, kFlint, kInkling2 };
+enum class Family { kQwen36, kFlint, kInkling2, kQwen4 };
 
 struct FamilyDesc {
     const char* arch;     ///< the canonical arch name: what the checks and logs call the family
@@ -1897,6 +1917,9 @@ constexpr FamilyDesc kFamilies[] = {
     // 8 GB card at 177 MiB free took device pages to system RAM and read at 464 t/s against ~1000 with 1.4 GiB free,
     // which is why the reserve exists at all; the size is the card's, not a constant.
     /* kInkling2 */ {"inkling2", "Inkling 2", true, true, true, false, 0, 0, 0},
+    // Qwen4-35B-A3B: q4_0 is the default KV, q8_0 and fp16 are opt-in (owner order 2026-11-26).  No cache bias
+    // until its router is measured; no fixed reserve or swap until a run exists.
+    /* kQwen4    */ {"qwen4exp", "Qwen4", true, true, true, false, 0, 0, 0},
 };
 
 struct ArchName {
@@ -1915,6 +1938,7 @@ constexpr ArchName kArchNames[] = {
     {"flint", Family::kFlint, "flint"},
     {"inkling2", Family::kInkling2, "Inkling 2"},
     {"inkling2_loop", Family::kInkling2, "Inkling 2"},
+    {"qwen4exp", Family::kQwen4, "Qwen4"},
 };
 
 constexpr const FamilyDesc& family_desc(Family f) { return kFamilies[(int) f]; }
@@ -2017,6 +2041,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
                 case Family::kQwen36: return std::make_unique<Qwen35>();
                 case Family::kFlint: return std::make_unique<Flint>();
                 case Family::kInkling2: return std::make_unique<Inkling2>();
+                case Family::kQwen4: return std::make_unique<Qwen4>();
             }
         throw std::runtime_error(o.model + " is a '" + name + "' model, which this engine does not run");
     };
@@ -2331,6 +2356,15 @@ void Engine::refresh_partners() {
             for (int k = 0; k < n; ++k) {
                 const double w = cmax ? (double) hint_.partner_count((int) il, (uint16_t) e, p[k]) / (double) cmax : 0.0;
                 b += w * hot_share((int) il, (size_t) il * n_expert_ + (size_t) p[k]);
+            }
+            // v2 widening: the same table also learns, in its ring, which experts followed this one in the stream
+            // (next()).  It had no consumer, so the prediction term only ever saw same-token co-activation.  Rank is
+            // the weight (the ring exposes no per-pair count) and hot_share keeps a cold follower from adding.
+            if (cache_gen_ >= 2 && pred_partner_) {
+                uint16_t f[ExpertHint::kPartners];
+                const int nf = hint_.next((int) il, (uint16_t) e, f, ExpertHint::kPartners);
+                for (int k = 0; k < nf; ++k)
+                    b += hot_share((int) il, (size_t) il * n_expert_ + (size_t) f[k]) / (double) (k + 1);
             }
             partner_[i] = std::min(1.0, b);
             if (policy_) {   // the policy's two history terms, refreshed at the same deep cadence
@@ -2656,6 +2690,27 @@ void Engine::init_policy() {
     policy_->resize(ne_all, (size_t) n_expert_);
     policy_->set_half_life((float) swap_half_);
     policy_->set_stage_budget((float) opt_.expert_stage_mib * 1024.f * 1024.f);
+    // STRATA_EXPERT_CACHE=v2: the statistical predictors, each switchable for a same-binary A/B.  Every one of them
+    // leaves the model alone and adds no forward pass; they fill the policy's one prediction channel.
+    if (cache_gen_ >= 2) {
+        const auto on = [](const char* name) {
+            const char* v = std::getenv(name);
+            return !(v && v[0] == '0');
+        };
+        pred_layer_ = on("STRATA_EXPERT_CACHE_LAYER");
+        pred_context_ = on("STRATA_EXPERT_CACHE_CONTEXT");
+        pred_partner_ = on("STRATA_EXPERT_CACHE_PARTNER");
+        policy_->enable_predictors(pred_layer_, pred_context_, pred_partner_);
+        std::fprintf(stderr, "hyper: expert predictors: layer %s, context %s, partner %s\n",
+                     pred_layer_ ? "on" : "off", pred_context_ ? "on" : "off", pred_partner_ ? "on" : "off");
+        // STRATA_EXPERT_ADMIT=v2: admission as an expected-value decision in measured units.  Off by default, so
+        // the default v2 cache keeps today's density margin even when the rest of v2 is on.
+        if (const char* v = std::getenv("STRATA_EXPERT_ADMIT")) {
+            const bool on = std::strcmp(v, "v2") == 0;
+            policy_->set_admission(on);
+            std::fprintf(stderr, "hyper: expert admission: %s\n", on ? "v2 (expected value)" : "v1 (margin)");
+        }
+    }
     for (size_t i = 0; i < ne_all; ++i)
         if (i < recent_.size() && recent_[i] > 0.f) policy_->seed(i, recent_[i]);
     policy_->refresh();
@@ -2727,6 +2782,45 @@ void Engine::start_swaps() {
         cudaEvent_t ev = nullptr;
         ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
         swap_pin_ev_[b] = ev;
+    }
+    // R04: the predicted-copy pool, inside v2 only and off unless STRATA_EXPERT_PREFETCH=1.  Allocated here, once
+    // per cache lifetime; a resize releases the entries before the slots move (resize_card_cache()).  The count is
+    // STRATA_EXPERT_PREFETCH_SLOTS, clamped to 1..kPrefetchMaxEntries; the bound is slots * slot_max_ bytes.
+    prefetch_on_ = false;
+    if (cache_gen_ >= 2) {
+        const char* v = std::getenv("STRATA_EXPERT_PREFETCH");
+        prefetch_on_ = v && v[0] == '1' && v[1] == '\0';
+    }
+    if (prefetch_on_) {
+        int slots = strata::core::kPrefetchDefaultEntries;
+        if (const char* v = std::getenv("STRATA_EXPERT_PREFETCH_SLOTS")) slots = std::atoi(v);
+        slots = std::clamp(slots, 1, strata::core::kPrefetchMaxEntries);
+        prefetch_slots_ = slots;
+        prefetch_book_.resize(slots, slot_max_);
+        // The trace's wait timings are allocated only when the flag that prints them is on: the flag-off path
+        // records no event at all.
+        prefetch_trace_ = [] {
+            const char* t = std::getenv("STRATA_EXPERT_TRACE");
+            return t && t[0] == '1';
+        }();
+        for (int k = 0; k < slots; ++k) {
+            prefetch_pin_[k] = (uint8_t*) hmalloc(slot_max_, "pinned memory");
+            cudaStream_t pst = nullptr;
+            ck(cudaStreamCreateWithFlags(&pst, cudaStreamNonBlocking), "cudaStreamCreate");
+            prefetch_st_[k] = pst;
+            cudaEvent_t ev = nullptr;
+            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+            prefetch_ev_[k] = ev;
+        }
+        if (prefetch_trace_) {
+            for (int k = 0; k < kPrefetchTimePairs; ++k) {
+                cudaEvent_t a = nullptr, b = nullptr;
+                ck(cudaEventCreate(&a), "cudaEventCreate");
+                ck(cudaEventCreate(&b), "cudaEventCreate");
+                prefetch_w0_[k] = a;
+                prefetch_w1_[k] = b;
+            }
+        }
     }
     const size_t ne_all = (size_t) layers_.size() * (size_t) n_expert_;
     if (recent_.size() != ne_all) recent_.assign(ne_all, 0.f);   // keep the hot the profile seeded at load
@@ -2822,6 +2916,16 @@ void Engine::resize_card_cache(int mib) {
         while (swap_[(size_t) j].at.load() == Swap::kAsked && !failed()) std::this_thread::yield();
     if (failed()) throw std::runtime_error("expert upload: " + swap_error_);
     if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "resize");
+    // R04: every prefetch copy has landed (settle above) before the slots move; the entries and their keys go with
+    // them, and a stale pin index cannot survive the reset.
+    if (prefetch_on_) {
+        for (int k = 0; k < prefetch_slots_; ++k) ck(cudaStreamSynchronize(cs(prefetch_st_[k])), "resize");
+        {
+            std::lock_guard<std::mutex> l(swap_m_);
+            prefetch_book_.release_all();
+        }
+        for (int j = 0; j < n_swap_; ++j) swap_[(size_t) j].pin = -1;
+    }
     for (int j = 0; j < n_swap_; ++j) swap_[(size_t) j].at.store(Swap::kFree);
     std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
     for (Layer& L : layers_) std::fill(L.slot.begin(), L.slot.end(), nullptr);
@@ -3082,6 +3186,11 @@ void Engine::plan_ahead(Layer& L, int il) {
 // The file may have to be read for it, which is why this is not the engine's thread.  Two buffers take turns: an
 // expert is copied into one while the other uploads, and the upload is the quicker of the two.  (A buffer for
 // each of the 64 uploads that may be asked at once held 515 MiB of LFM2.5's RAM.)
+//
+// R04: under STRATA_EXPERT_PREFETCH=1 a copy takes a pool entry of its own - a pinned buffer, a copy stream and an
+// event - so several copies are in flight at once and one slow copy does not hold the others up.  The entry is held
+// until the engine claims the slot (claim_swap()).  A full pool, or a key already in flight, falls back to the two
+// rotating buffers: the pool is an accelerator, never a reason to stop the follower.
 void Engine::follow_loop() {
     cudaSetDevice(device_);   // a thread starts on card 0
     std::unique_lock<std::mutex> lk(swap_m_);
@@ -3093,18 +3202,30 @@ void Engine::follow_loop() {
             return swap_quit_ || s;
         });
         if (swap_quit_) return;
+        // R04: try the pool first.  acquire() dedupes a key already in flight; the engine's coming_ flag means
+        // that cannot happen, and the fallback below keeps it safe if it ever does.
+        int pin = strata::core::kPrefetchNone;
+        if (prefetch_on_ && s->ahead) {
+            pin = prefetch_book_.acquire(s->il, s->e);
+            if (pin < 0) pin = strata::core::kPrefetchNone;   // kPrefetchNone or kPrefetchDup: use the old path
+        }
+        s->pin = pin;
         // Under the RAM budget an expert comes from its pool_ slot, or else from the files: through the mapping its
         // pages stayed in the working set.  A copy from RAM is many times faster than a read: with every one read,
         // Qwen3.6's cache kept up with an answer after a 32K prompt so much more slowly that the CPU computed 14%
         // more experts.
         const int32_t from = s->from;
         const bool mapped = s->mapped;
+        const bool refill = s->adds;   // an empty slot filled, not a resident replaced
         const int64_t takes = s->takes;
         lk.unlock();
         const Layer& L = layers_[(size_t) s->il];
         const size_t e = (size_t) s->e, gu = L.gu_bytes, gu2 = L.gu2();
-        uint8_t* const h = swap_pin_[b];
-        cudaError_t err = cudaEventSynchronize((cudaEvent_t) swap_pin_ev_[b]);   // h's last upload has left it
+        const int buf = pin >= 0 ? pin : b;
+        uint8_t* const h = pin >= 0 ? prefetch_pin_[pin] : swap_pin_[buf];
+        const cudaStream_t cp = pin >= 0 ? cs(prefetch_st_[pin]) : cs(swap_st_);
+        const cudaEvent_t left = (cudaEvent_t) (pin >= 0 ? prefetch_ev_[pin] : swap_pin_ev_[buf]);
+        cudaError_t err = cudaEventSynchronize(left);   // h's last upload has left it
         if (err == cudaSuccess) {
             const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {
                 if (mapped || !read_file(dst, src, n)) std::memcpy(dst, src, n);
@@ -3116,7 +3237,13 @@ void Engine::follow_loop() {
                 get(h + gu, L.exp_up + e * L.u_stride, L.u_bytes);
                 get(h + gu2, L.exp_down + e * L.d_bytes, L.d_bytes);
             }
-            err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
+            err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cp);
+            // STRATA_EXPERT_CACHE=v2: the copy itself, counted here rather than at arrival, so the trace's
+            // swap and byte numbers are copies that really happened.  Plain atomic adds, no timer.
+            if (err == cudaSuccess && cache_gen_ >= 2) {
+                if (!refill) trace_swaps_in_.fetch_add(1, std::memory_order_relaxed);
+                trace_copy_bytes_.fetch_add((std::uint64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
+            }
             if (takes >= 0) {
                 // Its pages are copied: they go, and those of the expert that takes its place come, by the read
                 // threads.  Here they held the uploads up while the cache was busiest, in the first answer.
@@ -3136,15 +3263,113 @@ void Engine::follow_loop() {
                 pool_cv_.notify_all();
             }
         }
-        if (err == cudaSuccess) err = cudaEventRecord(s->done, cs(swap_st_));
-        if (err == cudaSuccess) err = cudaEventRecord((cudaEvent_t) swap_pin_ev_[b], cs(swap_st_));
+        if (err == cudaSuccess) err = cudaEventRecord(s->done, cp);
+        if (err == cudaSuccess) err = cudaEventRecord(left, cp);
         lk.lock();
         if (err != cudaSuccess) {
+            // A copy that failed releases its entry here; the error stops the follower and follow() throws it.
+            if (pin >= 0) prefetch_book_.release(pin);
+            s->pin = -1;
             swap_error_ = cudaGetErrorString(err);
             return;
         }
         s->at.store(Swap::kSent);
     }
+}
+
+// R04: one arrived expert takes its slot, returns the expert it displaced to the CPU's pool, and releases its
+// pinned buffer and its pool entry.  This is the single arrival path: follow() calls it for an ordinary claim,
+// moe() calls it at the expert's point of use after the main stream has waited on the copy's event.  The state goes
+// kSent -> kFree here, so a second call finds nothing to claim and a double free cannot happen.
+void Engine::claim_swap(Swap& s) {
+    if (s.at.load() != Swap::kSent) return;
+    const size_t ne = (size_t) n_expert_;
+    layers_[(size_t) s.il].slot[(size_t) s.e] = s.slot;
+    if (!age_.empty()) age_[(size_t) s.il * ne + (size_t) s.e] = 0;
+    coming_[(size_t) s.il * ne + (size_t) s.e] = 0;
+    if (policy_) policy_->note_admitted((size_t) s.il * ne + (size_t) s.e);
+    if (prefetch_on_ && s.pin >= 0) {
+        // The copy's event is done (or the main stream has waited on it): the slot is claimed, so the pinned
+        // buffer and the in-flight key are free.  Released exactly once, under the follower's lock.
+        std::lock_guard<std::mutex> l(swap_m_);
+        prefetch_book_.mark_ready(s.pin);
+        prefetch_book_.release(s.pin);
+        s.pin = -1;
+    }
+    if (s.from >= 0) {   // the card has it now: its pool_ slot is free for another
+        const size_t v = (size_t) s.from;
+        --pool_pin_[v];
+        pool_sizes_[pool_size_of_[(size_t) s.il]].nprot -= pool_prot_[v];
+        pool_prot_[v] = 0;
+        pool_of_[(size_t) s.il * ne + (size_t) s.e] = -1;
+        pool_who_[v] = -1;
+        s.from = -1;
+        // the expert the cache gave up for it, if it is still the CPU's and of the slot's size
+        const int64_t g = s.gets;
+        if (g >= 0 && pool_of_[(size_t) g] < 0 && !kept_[(size_t) g] &&
+            !layers_[(size_t) g / ne].slot[(size_t) g % ne] &&
+            pool_size_of_[(size_t) g / ne] == pool_size_of_[(size_t) s.il]) {
+            pool_who_[v] = g;
+            pool_of_[(size_t) g] = (int32_t) v;
+            pool_tick_[v] = pool_now_;
+            pool_queue(layers_[(size_t) g / ne], (size_t) g % ne, (int32_t) v, false);
+        }
+        s.gets = -1;
+    }
+    cached_ += s.adds;
+    s.adds = false;
+    s.at.store(Swap::kFree);
+    ++stats_.swapped_experts;
+    staged_il_ = -1;   // the staging buffer holds what was not cached
+}
+
+// R04: the copy on its way for (layer, expert), or nullptr.  Only a copy that has been sent (kSent) can be waited on;
+// a kAsked one has no event recorded yet and is still the follower's.
+Engine::Swap* Engine::in_flight_swap(int il, int e) {
+    for (int j = 0; j < n_swap_; ++j) {
+        Swap& s = swap_[(size_t) j];
+        if (s.at.load() == Swap::kSent && s.il == il && s.e == e) return &s;
+    }
+    return nullptr;
+}
+
+// R04: wait on the copy's event where the expert's weights are read, never earlier.  The wait is on the card's own
+// stream, so it costs nothing when the copy has already landed.  The trace's wait is measured with two CUDA events
+// around it, never a CPU clock, and only when STRATA_EXPERT_TRACE=1: the flag-off path records no event.
+void Engine::wait_and_claim(Swap& s) {
+    if (s.at.load() != Swap::kSent) return;
+    if (prefetch_trace_) {
+        const int t = prefetch_w_next_++ % kPrefetchTimePairs;
+        ck(cudaEventRecord((cudaEvent_t) prefetch_w0_[t], cs(st_)), "expert prefetch");
+        ck(cudaStreamWaitEvent(cs(st_), s.done, 0), "expert prefetch");
+        ck(cudaEventRecord((cudaEvent_t) prefetch_w1_[t], cs(st_)), "expert prefetch");
+        prefetch_w_used_[t] = true;
+    } else {
+        ck(cudaStreamWaitEvent(cs(st_), s.done, 0), "expert prefetch");
+    }
+    // The event wait orders the slot's bytes before every later read on st_; the claim marks the copy ready and
+    // releases its pool entry once.
+    claim_swap(s);
+}
+
+// R04: the trace's stall, at the request boundary.  Each pair of events was recorded back to back around one wait,
+// so their elapsed time is what the main stream waited there.  A request with more waits than there are pairs keeps
+// the last pair per slot: the number is a floor, printed as such.
+void Engine::prefetch_collect_stall() {
+    if (!prefetch_trace_ || prefetch_slots_ == 0) return;
+    double total = 0.0;
+    for (int t = 0; t < kPrefetchTimePairs; ++t) {
+        if (!prefetch_w_used_[t]) continue;
+        prefetch_w_used_[t] = false;
+        ck(cudaEventSynchronize((cudaEvent_t) prefetch_w1_[t]), "expert prefetch");
+        float ms = 0.f;
+        ck(cudaEventElapsedTime(&ms, (cudaEvent_t) prefetch_w0_[t], (cudaEvent_t) prefetch_w1_[t]),
+           "expert prefetch");
+        total += (double) ms;
+    }
+    // The book is the follower's too: its counter add is under the same lock as acquire()/release().
+    std::lock_guard<std::mutex> l(swap_m_);
+    prefetch_book_.add_stall_ms(total);
 }
 
 // The cache follows what is written.  Called at the start of an eval, where nothing queued reads the cache, with
@@ -3173,35 +3398,7 @@ void Engine::follow(int written) {
             const cudaError_t arrived = cudaEventQuery(s.done);
             if (arrived == cudaErrorNotReady) continue;
             ck(arrived, "expert upload");
-            layers_[(size_t) s.il].slot[(size_t) s.e] = s.slot;
-            if (!age_.empty()) age_[(size_t) s.il * ne + (size_t) s.e] = 0;
-            coming_[(size_t) s.il * ne + (size_t) s.e] = 0;
-            if (policy_) policy_->note_admitted((size_t) s.il * ne + (size_t) s.e);
-            if (s.from >= 0) {   // the card has it now: its pool_ slot is free for another
-                const size_t v = (size_t) s.from;
-                --pool_pin_[v];
-                pool_sizes_[pool_size_of_[(size_t) s.il]].nprot -= pool_prot_[v];
-                pool_prot_[v] = 0;
-                pool_of_[(size_t) s.il * ne + (size_t) s.e] = -1;
-                pool_who_[v] = -1;
-                s.from = -1;
-                // the expert the cache gave up for it, if it is still the CPU's and of the slot's size
-                const int64_t g = s.gets;
-                if (g >= 0 && pool_of_[(size_t) g] < 0 && !kept_[(size_t) g] &&
-                    !layers_[(size_t) g / ne].slot[(size_t) g % ne] &&
-                    pool_size_of_[(size_t) g / ne] == pool_size_of_[(size_t) s.il]) {
-                    pool_who_[v] = g;
-                    pool_of_[(size_t) g] = (int32_t) v;
-                    pool_tick_[v] = pool_now_;
-                    pool_queue(layers_[(size_t) g / ne], (size_t) g % ne, (int32_t) v, false);
-                }
-                s.gets = -1;
-            }
-            cached_ += s.adds;
-            s.adds = false;
-            s.at.store(Swap::kFree);
-            ++stats_.swapped_experts;
-            staged_il_ = -1;   // the staging buffer holds what was not cached
+            claim_swap(s);
         }
         n_free += s.at.load() == Swap::kFree;
     }
@@ -3209,6 +3406,8 @@ void Engine::follow(int written) {
         return;
     }
     if (policy_ && !spec_hold_) policy_->advance(written);   // its own clock; every decay is measured against it
+    // v2: a guessed-row prediction fades on the same clock, so one no pass confirmed is a memory, not a slot holder.
+    if (policy_ && cache_gen_ >= 2 && !spec_hold_) policy_->fade_prediction(written);
     const float keep = std::exp2(-(float) written / (float) swap_half_);
     for (float& r : recent_) r *= keep;
     hint_.decay(written);   // the partner table ages with the same stream, or a saturated pair would lead forever
@@ -3253,6 +3452,7 @@ void Engine::follow(int written) {
         from_pool(s);
         s.mapped = !pool_ || kept_[(size_t) s.il * ne + (size_t) s.e];
         s.takes = -1;
+        s.ahead = false;   // a refill of an empty slot is not a prediction
         s.at.store(Swap::kAsked);
         asked = true;
         --n_free;
@@ -3333,7 +3533,7 @@ void Engine::follow(int written) {
                 const size_t xi = (size_t) in.il * ne + (size_t) in.e;
                 const float xi_bytes = (float) layers_[(size_t) in.il].slot_bytes;
                 const float oi_bytes = (float) layers_[(size_t) out.il].slot_bytes;
-                if (!policy_->swap_wins(xi, xi_bytes, oi, oi_bytes, best_il_[(size_t) out.il])) {
+                if (!policy_->swap_wins(xi, xi_bytes, oi, oi_bytes, best_il_[(size_t) out.il], n_swap_)) {
                     // STAGE: an expert the partner table predicts may take a COLD resident's slot below the
                     // ordinary margin, on probation.  A use promotes it; an unused one goes at the stage grace
                     // and expires on the re-rank cadence.  Off unless --expert-stage-mib sets a budget.
@@ -3388,6 +3588,11 @@ void Engine::follow(int written) {
         s->mapped = !pool_ || kept_[xi];
         s->takes = -1;
         s->gets = -1;
+        // R04: an expert the prediction channel named goes through the prefetch pool, so its copy is in flight
+        // beside the pass; every other copy keeps the two rotating buffers.  The decision is taken here, on the
+        // engine's thread, and read by the follower through the swap's own flag (the policy is not shared).
+        s->ahead = prefetch_on_ && policy_ &&
+                   (policy_->predicted(xi) >= strata::core::kPolicyStageAt || best_probation || policy_->staged(xi));
         // One that comes from a slot leaves it to the outgoing one, read into it once the upload has arrived.  With
         // only kept_ handed over, the experts the cache gave up for slotted ones were 28% of a short chat's misses
         // after a 32K prompt on lab-pro6000.
@@ -3481,6 +3686,7 @@ void Engine::load(const Options& o) {
         ahead_dev_ = nullptr;   // the old buffer stays in dev_allocs_ and is freed at destruction
     }
     opt_ = o;
+    cache_gen_ = opt_.expert_cache >= 2 ? 2 : 1;   // v2 is opt-in; anything else is today's v1
     if (const char* v = std::getenv("STRATA_CARD_ROUTING")) card_route_learn_ = std::atoi(v) == 1;
     card_seen_ = 0;        // a second load's card counters start over
     card_pending_ = 0;
@@ -3645,11 +3851,12 @@ void Engine::load(const Options& o) {
                 std::fprintf(stderr, "hyper: load: %d%% (weights)\n", ((il + 1) * 10 / n_all) * 10);
         }
         if (hi_ == n_layer_) {
-            const TensorInfo* norm = gg_->find("output_norm.weight");
-            if (const Names* a = norm ? nullptr : tensor_alias("output_norm.weight"))
+            const char* norm_name = output_norm_name();
+            const TensorInfo* norm = gg_->find(norm_name);
+            if (const Names* a = norm ? nullptr : tensor_alias(norm_name))
                 for (const char* other : a->other)
                     if (other && !norm) norm = gg_->find(other);
-            out_norm_ = upload(norm, "output_norm.weight", n_embd_, 1, kF32);
+            out_norm_ = upload(norm, norm_name, output_norm_width(), 1, kF32);
             // a file without an output matrix ties the output to the token table
             const TensorInfo* head = gg_->find("output.weight");
             output_ = upload(head ? head : gg_->find("token_embd.weight"), "output.weight", n_embd_, n_vocab_,
@@ -4608,6 +4815,20 @@ void Engine::adapt_half() {
             if (bytes)
                 policy_->note_cost((float) (dms / (double) dn), (float) ((double) bytes * copy_ms_per_byte_));
         }
+        // STRATA_EXPERT_CACHE=v2: feed the request's copy and host-serve counters.  The copy numbers come from
+        // the atomic counters the follower adds at the copy site; the host numbers are the same request delta
+        // the cost sample uses.  Nothing here runs in v1.
+        if (cache_gen_ >= 2) {
+            const std::int64_t sn = trace_swaps_in_.load(std::memory_order_relaxed);
+            const std::uint64_t sb = trace_copy_bytes_.load(std::memory_order_relaxed);
+            const std::int64_t dsn = sn - trace_swaps_seen_;
+            const std::uint64_t dsb = sb - trace_bytes_seen_;
+            trace_swaps_seen_ = sn;
+            trace_bytes_seen_ = sb;
+            policy_->note_copy_in(dsn > 0 ? dsn : 0, (double) dsb);
+            policy_->note_host_serve(dn > 0 ? dn : 0, dms >= 0.0 ? (float) dms : 0.f);
+            policy_->set_copy_rate((float) copy_ms_per_byte_);
+        }
         // The continuous rule: the policy takes one bounded step toward the session's own reuse rhythm.  The hit
         // rate is still averaged here, for the heat map and the one line below; it no longer sets the half-life.
         policy_->end_request();
@@ -4656,6 +4877,62 @@ void Engine::adapt_half() {
                          swapped * (double) expert_bytes / (double) tok, arena_.mapped >> 20,
                          (double) policy_->thrash(), (long long) now.cpu_experts);
         }
+        // STRATA_EXPERT_TRACE=1: one line a request with the v2 counters.  The line is built and printed only
+        // when the flag is set and the mode is v2; the hot path paid a few integer adds and nothing else.
+        static const bool trace = [] {
+            const char* v = std::getenv("STRATA_EXPERT_TRACE");
+            return v && v[0] == '1';
+        }();
+        if (trace && cache_gen_ >= 2) {
+            if (prefetch_on_) prefetch_collect_stall();
+            long long pf_issued = 0, pf_dedup = 0;
+            int pf_peak = 0;
+            double pf_stall = 0.0;
+            if (prefetch_on_) {
+                std::lock_guard<std::mutex> l(swap_m_);
+                pf_issued = prefetch_book_.issued_ahead();
+                pf_peak = prefetch_book_.in_flight_peak();
+                pf_dedup = prefetch_book_.deduped();
+                pf_stall = prefetch_book_.stall_ms();
+            }
+            size_t slots = 0, resident_bytes = 0, all_bytes = 0;
+            std::vector<float> hot;
+            for (const Layer& L : layers_) {
+                if (!L.moe) continue;
+                size_t r = 0;
+                for (int e = 0; e < n_expert_; ++e)
+                    if (L.slot[(size_t) e]) ++r;
+                slots += r;
+                resident_bytes += r * L.slot_bytes;
+                all_bytes += (size_t) n_expert_ * L.slot_bytes;
+                hot.push_back(n_expert_ > 0 ? (float) r / (float) n_expert_ : 0.f);
+            }
+            const strata::core::HotFraction hf = strata::core::policy_hot_fraction(hot);
+            const double share = all_bytes > 0 ? 100.0 * (double) resident_bytes / (double) all_bytes : 0.0;
+            std::fprintf(stderr,
+                         "hyper: trace card %d gen v2: cache %zu slots %zu/%zu MiB (%.1f%%), hit %lld/%lld (%.1f%%), "
+                         "swap in %lld, evict %lld, stage in %lld (prec %.0f%%), pred %lld/%lld (%.0f%%), "
+                         "host %lld serves (%.3f ms/serve), "
+                         "copy %.3f ms (%.6f ms/MiB, %.9f ms/byte), "
+                         "prefetch %lld ahead, peak %d, dedup %lld, stall %.3f ms, "
+                         "layer hot %.2f/%.2f/%.2f\n",
+                         lo_, slots, resident_bytes >> 20, all_bytes >> 20, share,
+                         (long long) policy_->hits(), (long long) policy_->misses(),
+                         (double) policy_->hit_percent(), (long long) policy_->swaps_in(),
+                         (long long) policy_->evictions_out(), (long long) policy_->stage_admissions(),
+                         100.0 * (double) policy_->stage_precision(), (long long) policy_->guess_hits(),
+                         (long long) policy_->guess_notes(), 100.0 * (double) policy_->guess_recall(),
+                         (long long) policy_->host_serves(),
+                         (double) policy_->host_ms_per_serve(), (double) policy_->copy_ms_total(),
+                         (double) policy_->copy_rate() * 1048576.0, (double) policy_->copy_rate(),
+                         pf_issued, pf_peak, pf_dedup, pf_stall,
+                         (double) hf.min, (double) hf.median, (double) hf.max);
+        }
+        if (prefetch_on_) {
+            std::lock_guard<std::mutex> l(swap_m_);
+            prefetch_book_.reset_request();
+        }
+        if (cache_gen_ >= 2) policy_->reset_request_counters();
         return;
     }
     const Stats& now = stats();
@@ -5473,6 +5750,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         }
     }
 
+    // STRATA_EXPERT_CACHE=v2: the cross-layer predictor proposes this layer's experts from the previous MoE layer's
+    // experts for the same rows.  It reads a host table only and is fed by layer_learn_row() below.
+    if (policy_ && cache_gen_ >= 2 && pred_layer_ && !block_pass_ && n <= strata::core::kPolicyLayerRows)
+        policy_->layer_predict(il);
+
     const float limit = clamp_exp_[(size_t) il];
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_);
     bool any_host = false;
@@ -5514,6 +5796,16 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 for (int k = 0; k < hn; ++k) he[k] = (uint16_t) ids[k];
                 hint_.observe(il, he, hn);
             }
+            // STRATA_EXPERT_CACHE=v2: the cross-layer table learns this row's pairs.  During a window the rows are
+            // captures and teach nothing until keep() accepts them, but the row's ids are remembered so the next
+            // layer can predict within the same window.  The token-window table learns a plain call's rows here;
+            // a window's accepted rows are learned in keep(), where the kept count is known.
+            if (policy_ && cache_gen_ >= 2 && !block_pass_) {
+                if (n <= strata::core::kPolicyLayerRows)
+                    policy_->layer_learn_row(il, at + t, ids, n_used_, !spec_hold_);
+                if (pred_context_ && !windowed_ && !spec_hold_)
+                    policy_->context_learn_row(il, at + t, ids, n_used_);
+            }
             for (int k = 0; k < n_used_; ++k) {
                 // a block of guesses routed among fewer experts than a token takes: the rest weigh nothing
                 if (block_pass_ && w[k] == 0.f) continue;
@@ -5537,10 +5829,17 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 }
                 // NVFP4's down scale goes on the weight (ExpertScales)
                 const float we = L.h_s_down.empty() ? w[k] : w[k] * L.h_s_down[e];
+                // R04: a predicted copy still on its way for this expert is waited on here, the first place its
+                // weights are read, and nowhere earlier.  A copy that has already landed makes the wait free.
+                if (prefetch_on_ && !block_pass_ && !L.slot[e]) {
+                    if (Swap* ps = in_flight_swap(il, (int) e)) wait_and_claim(*ps);
+                }
                 if (const uint8_t* s = L.slot[e]) {
+                    if (!block_pass_ && cache_gen_ >= 2 && policy_) policy_->note_hit();
                     cached[n_cached++] = {s, we, at + t, (int) e};
                     continue;
                 }
+                if (!block_pass_ && cache_gen_ >= 2 && policy_) policy_->note_miss();
                 host_e[n_host] = (int32_t) e;
                 host_k[n_host] = k;
                 host[n_host++] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes,
@@ -5553,14 +5852,6 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // weight, for every token here.  It keeps an expert the router weighs high at any place, and leaves out one it
         // weighs low at any place, so for the same change of the answers it leaves out more (docs/BACKENDS.md).
         const bool split_sel = split_moe_ && !block_pass_ && !pool_ && split_stage_ != nullptr;
-        // A dropped expert is not a zero-weight expert: leaving it out shortens the token's sum, and every layer
-        // then hands the next one a residual a little smaller than the one it was trained on.  Keep the scale the
-        // router set by giving the kept weights the share the dropped ones held.
-        float row_all[kCpuRows] = {};
-        for (int i = 0; i < n_cached; ++i)
-            row_all[cached[i].row - at] += cached[i].w;
-        for (int i = 0; i < n_host; ++i) row_all[host[i].row] += host[i].weight;
-        const int n_host_before = n_host;
         if (opt_.skip_weight > 0.f) {
             int kept = 0;
             int keep_i[kCpuRows * kMaxUsed];
@@ -5588,13 +5879,12 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             probe.rows = n;
             probe.requested = opt_.tail_skip;
             for (int i = 0; i < n_host; ++i) {
-                bool low = true;
-                for (int j = 0; j < n_host && low; ++j) {
-                    if (host_e[j] != host_e[i]) continue;   // another expert's entry for another token
-                    probe.place = host_k[j];
-                    probe.share = host_rel[j];
-                    low = strata::core::tail_drops(probe);
-                }
+                const bool low = strata::core::tail_drops_all(probe, n_host, [&](int j, int& place, float& share) {
+                    if (host_e[j] != host_e[i]) return false;   // another expert's entry for another token
+                    place = host_k[j];
+                    share = host_rel[j];
+                    return true;
+                });
                 if (low) ++stats_.tail_experts;
                 else {
                     keep_i[kept] = i;   // STRATA_SPLIT_MOE: the lane orders host[] by the router's place
@@ -5608,17 +5898,6 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                     host_rel[q] = host_rel[keep_i[q]];
                 }
             n_host = kept;
-        }
-        if (n_host < n_host_before) {
-            float row_kept[kCpuRows] = {};
-            for (int i = 0; i < n_cached; ++i)
-                row_kept[cached[i].row - at] += cached[i].w;
-            for (int i = 0; i < n_host; ++i) row_kept[host[i].row] += host[i].weight;
-            for (int i = 0; i < n_host; ++i) {
-                const int r = host[i].row;
-                if (r >= 0 && r < kCpuRows && row_kept[r] > 0.f && row_all[r] > 0.f)
-                    host[i].weight *= row_all[r] / row_kept[r];
-            }
         }
         if (pool_) pool_take(L, il, host, n_host);
         // STRATA_SPLIT_MOE: the lane takes the entries the router placed highest, up to kSplitRows, and the CPU
@@ -6425,6 +6704,13 @@ void Engine::run(const int32_t* tokens, int n) {
     // h_r_ and h_cpu_ may still be the source of the previous call's copies
     ck(cudaStreamSynchronize(cs(st_)), "eval");
     fold_card_ids();   // the card's routing a call before, its copies ordered by the sync just made
+    // STRATA_EXPERT_CACHE=v2: the token-window predictor proposes, for the call's first token, the experts the same
+    // window routed last time.  It reads a host table only; no extra forward pass and no device copy.  It runs
+    // before follow(), so a proposal can turn an expert into a stage candidate for this call.
+    if (policy_ && cache_gen_ >= 2 && !block_pass_ && !spec_hold_) {
+        policy_->context_begin(tokens, n);
+        if (pred_context_) policy_->context_predict();
+    }
     // Greedy answers have to be a function of the request alone: which experts take the GPU path and which the
     // CPU one decides a layer's sums to the last bit (the two paths add in different orders), so the cache's
     // state at the first layer may not depend on whether an upload happened to have finished.  Every expert on
@@ -6434,7 +6720,10 @@ void Engine::run(const int32_t* tokens, int n) {
     // claims the arrivals and asks for the trades, and the tokens after it see the cache as it was then.
     // follow() above takes the arrivals it finds, so the freeze only has to keep the later ones from asking.
     if (n_swap_ > 0) {
-        settle_swaps();
+        // R04: under STRATA_EXPERT_PREFETCH=1 a copy is waited on at the expert's point of use (moe()), never here,
+        // so a copy still in flight does not hold the whole pass up.  The ordinary path keeps the deterministic
+        // claim of every arrival before the first token reads the cache.
+        if (!prefetch_on_) settle_swaps();
         follow(n < kStageRows ? n : 0);
     }
     // One pass per call: the experts this call routes are never a swap victim while it is in flight (Least-Stale).
@@ -7107,6 +7396,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     if (draft_) draft_rows(tokens, ahead_pos_ == pos_ && tokens[0] == ahead_tok_ ? 1 : 0, n);
     pos_ += n;
     stats_.tokens += n;
+    if (policy_ && cache_gen_ >= 2 && pred_context_) policy_->context_accept(tokens, n);
 }
 
 // A layer for n tokens, as run() hands it to the card when nothing is replayed or printed.
@@ -7682,6 +7972,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
     pos_ = pos0 + n;
     stats_.tokens += n;
+    if (policy_ && cache_gen_ >= 2 && pred_context_) policy_->context_accept(tokens, n);
     fold_read(n);
     return true;
 }
@@ -7837,7 +8128,55 @@ void Engine::keep(int n) {
                         policy_->mark_pass(x);
                     }
             }
+            // STRATA_EXPERT_CACHE=v2: the first row the window computed and did not keep is the position the next
+            // token will take.  Its router top-k is already on the host (moe() wrote it there for free); the kept
+            // rows above are evidence, so only this row is a prediction and nothing is counted twice.
+            if (cache_gen_ >= 2 && n < spec_rows_) {
+                for (size_t il = 0; il < layers_.size(); ++il) {
+                    if (!layers_[il].moe) continue;
+                    for (int k = 0; k < n_used_; ++k) {
+                        const size_t si = ((il * (size_t) spec_rows_ + (size_t) n) * (size_t) n_used_) + (size_t) k;
+                        if (si >= spec_ids_.size()) continue;
+                        const int32_t e = spec_ids_[si];
+                        if (e < 0 || e >= n_expert_) continue;
+                        policy_->note_prediction(il * (size_t) n_expert_ + (size_t) e,
+                                                 strata::core::kPolicyGuessShare);
+                    }
+                }
+            }
+            // STRATA_EXPERT_CACHE=v2: the kept rows teach the two tables that need a row's full expert set.  The
+            // cross-layer table takes a pair (previous MoE layer's expert, this layer's expert) from the capture;
+            // the token-window table takes the layer's set under the window of ids ending at that kept token.
+            if (cache_gen_ >= 2 && (pred_layer_ || pred_context_)) {
+                if (pred_context_) policy_->context_begin(win_tok_, n);
+                int ids[kMaxUsed];
+                const int max_il = (int) layers_.size();
+                for (int r = 0; r < n; ++r) {
+                    int prev_il = -1;
+                    int prev_ids[kMaxUsed];
+                    int prev_n = 0;
+                    for (int il = 0; il < max_il; ++il) {
+                        if (!layers_[(size_t) il].moe) continue;
+                        int m = 0;
+                        for (int k = 0; k < n_used_ && m < strata::core::kPolicyLayerMax; ++k) {
+                            const size_t si =
+                                ((size_t) il * (size_t) spec_rows_ + (size_t) r) * (size_t) n_used_ + (size_t) k;
+                            const int32_t e = si < spec_ids_.size() ? spec_ids_[si] : -1;
+                            if (e >= 0 && e < n_expert_) ids[m++] = (int) e;
+                        }
+                        if (pred_layer_ && prev_il >= 0)
+                            policy_->layer_learn_pair(prev_il, prev_ids, prev_n, il, ids, m);
+                        if (pred_context_) policy_->context_learn_row(il, r, ids, m);
+                        for (int k = 0; k < m; ++k) prev_ids[k] = ids[k];
+                        prev_n = m;
+                        prev_il = il;
+                    }
+                }
+            }
         }
+        // The window's accepted ids enter the ring on every path, captured or not: the next pass's key must end on
+        // the token this window actually accepted.
+        if (cache_gen_ >= 2 && pred_context_) policy_->context_accept(win_tok_, n);
         policy_->advance(n);
         spec_valid_ = false;
         spec_rows_ = 0;

@@ -29,7 +29,7 @@ $folders = @("gpu", "isa", "arch", "quality", "speed", "overload", "edge", "prod
 $compiled = @(
     "gpu_lane_test", "cuda_arch_test", "lane_occupancy_test", "kv_footprint_test",
     "quant_roundtrip_test", "numerics_test", "capacity_guard_test", "tdr_budget_test",
-    "vision_registry_test"
+    "vision_registry_test", "qwen4_geometry_test", "qwen4_gdn_math_test"
 )
 $exeNames = @("$compiled.exe", $compiled)
 $searchDirs = @(

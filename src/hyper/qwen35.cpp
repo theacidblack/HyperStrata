@@ -809,10 +809,10 @@ void Qwen35::attn_rows(Block& B, int n) {
         if (!(fdec_ && r.pos >= fdec_from_ &&
               (q4 ? fdec_q4(q_ + i * hq, k4, v4, r.pos, m, ai, sized, att_ + i * hq, head_dim_, n_head_, n_kv_,
                             scale, score_, sf, st_)
-                  : q8 ? fdec_q8(q_ + i * hq, kq, vq, r.pos, m, ai, sized, att_ + i * hq, head_dim_, n_head_,
-                                 n_kv_, scale, score_, sf, st_)
-                       : fdec_f16(q_ + i * hq, kc, vc, r.pos, m, ai, sized, att_ + i * hq, head_dim_, n_head_,
-                                  n_kv_, scale, score_, sf, st_))))
+                  : q8 ? fdec_q8(q_ + i * hq, kq, vq, r.pos, m, ai, sized, att_ + i * hq, head_dim_, n_head_, n_kv_,
+                                 scale, score_, sf, st_)
+                       : fdec_f16(q_ + i * hq, kc, vc, r.pos, m, ai, sized, att_ + i * hq, head_dim_, n_head_, n_kv_,
+                                  scale, score_, sf, st_))))
             attend(q_ + i * hq, kc, vc, r.pos, m, score_, chunk_, att_ + i * hq, head_dim_, n_head_, n_kv_, scale, st_,
                    0, 0, false, ai, sized, 0, kq, vq, nullptr, 0, k4, v4);
     }

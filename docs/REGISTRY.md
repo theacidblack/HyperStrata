@@ -19,7 +19,7 @@ Notes:
 
 - Qwen4 (`qwen4exp`, Qwen4-35B-A3B) is registered but refused until its forward pass lands. Its unit
   reads and validates the real header and loads the real weights; the forward pass is PENDING phase 3.
-  The 10.73 GiB n-gram table is never loaded in this phase.
+  The 10.73 GiB PLE n-gram table (model weights) is never loaded in this phase.
 
 - `clover_moe` is a Qwen3.5/3.6 file that runs through the Qwen unit. Its `ssm_a` tensor is A_log
   itself, not a decay. A Clover file reads text only: it has no picture path.

@@ -62,7 +62,7 @@ PENDING until its own run exists; the setting is not a measured capability.
 
 The three shipping files are measured with the canonical launchers:
 
-| model | file | window | lookup | tail-skip | other |
+| model | file | window | repeat lookup | tail-skip | other |
 | --- | --- | ---: | ---: | ---: | --- |
 | Qwen3.6-35B-A3B | UD-Q4_K_M | 8 | 2 | 2 | q4_0, rotate, MTP from the file |
 | Flint 40B-A2.5B | UD-Q4_K_XL | 1 | 0 | 2 | q4_0, rotate, no draft |
@@ -107,14 +107,14 @@ other unless the prompt and the config match.
 
 | date | tree | model | ctx | prompt | read | decode | drafts | experts | note |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | --- |
-| 2026-11-29 | current | Qwen3.6 UD-Q4_K_M | 131072 | 14,259 | 1,989 t/s | 128.1 tok/s | 17,570 of 19,354 | 2184 | release session: 43 requests to 47,936 tokens, window 8, lookup 2, tail 2 |
+| 2026-11-29 | current | Qwen3.6 UD-Q4_K_M | 131072 | 14,259 | 1,989 t/s | 128.1 tok/s | 17,570 of 19,354 | 2184 | release session: 43 requests to 47,936 tokens, window 8, repeat lookup 2, tail 2 |
 | 2026-11-29 | current | Qwen3.6 UD-Q4_K_M | 131072 | 14,259 | 2,011 t/s | 73.1 tok/s | 8,553 of 8,926 | 2254 | same launcher, shorter 33k session, decode lower than the release session |
 | 2026-11-23 | current at the time | Qwen3.6 UD-Q4_K_M | 131072 | - | 1,519-1,769 tok/s | 98-102 tok/s | - | - | the published Qwen row |
 | 2026-11-24 | current | Qwen3.6 UD-Q4_K_M | 131072 | 2k and 13k | 604 tok/s at 2k, about 760 at 13k | 39-41 tok/s | - | - | short-prompt run, lower than the row above; cause not recorded |
 | 2026-11-23 | older | Qwen3.6 UD-Q4_K_M + picture | 85000 | - | - | 57-62 tok/s | 163 of 177 | - | picture in an 85k conversation |
 | 2026-11-23 | older | Cyber-Tiel MTP-UD-Q4_K_M + picture | 48000 | - | - | 74-77 tok/s | 180 of 227 | - | picture in a 48k conversation |
 | 2026-11-18 | older | Flint UD-Q4_K_XL | 131072 | 11,437 | about 1,500 tok/s | 56-57 tok/s | n/a | - | cache hit 47.8 percent |
-| 2026-11-29 | current | Inkling-2-Mini UD-Q4_K_M | 131072 | 15,840 | 952 t/s | 36.2 tok/s | none | 1148 | release session: 60 requests to 71,274 tokens, window 1, lookup 2, tail 2, q5_0 requant, loop-bf16 |
+| 2026-11-29 | current | Inkling-2-Mini UD-Q4_K_M | 131072 | 15,840 | 952 t/s | 36.2 tok/s | none | 1148 | release session: 60 requests to 71,274 tokens, window 1, repeat lookup 2, tail 2, q5_0 requant, loop-bf16 |
 | 2026-11-24 | current | Inkling-2-Mini UD-Q4_K_M | 131072 | 13,699 | 932.9 tok/s | 41.5 tok/s | none | 1049 | cache hit 89.4 percent |
 | 2026-11-24 | current | Inkling-2-Mini + picture | 131072 | 13,699 | 851.8 tok/s | - | none | - | CPU encoder; not available on the 2026-11-26 build |
 | 2026-11-24 | current | Inkling-2-Mini + DSpark | 131072 | 13,699 | - | equal to no-draft | 63.2 percent accepted | - | 126 fewer experts; not shipped |

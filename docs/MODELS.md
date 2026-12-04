@@ -1,6 +1,6 @@
 # Models
 
-One engine, `hyper`, runs the files on this page in three model families. It selects the family
+One engine, `hyper`, runs the files on this page in four model families. It selects the family
 from the GGUF architecture. All files are Unsloth GGUF files.
 
 ## Where to get a file
@@ -26,7 +26,7 @@ before it starts a model on a PC with less RAM than the file.
 The engine accepts a file by the architecture it declares, not by its name. Any fine-tune,
 distill, merge or re-quant of a supported architecture loads when it keeps the family's tensors
 and hyper-parameters. The lab reads the GGUF header, names the family and the file's own
-architecture, and refuses only an architecture that is not one of the three families.
+architecture, and refuses only an architecture that is not one of the four families.
 
 - **Quant types:** the reader sizes every standard GGUF type. The native matrix kernels run Q4_0,
   Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
@@ -73,14 +73,16 @@ for the Q4 and Q5 files. Its row says MTP none, and no draft runs on it.
 The engine also reads `clover_moe` files through the Qwen3.5/3.6 path. No Clover file was tested
 here.
 
-Qwen4-35B-A3B (`qwen4exp`) is the fourth family in the registry. In this build the engine
-recognises it, validates its header and loads its weights, but the forward pass is PENDING phase 3,
-so the lab refuses to start it and the engine refuses to answer. The 10.73 GiB per-layer n-gram
-table is never loaded in this phase.
+Qwen4-35B-A3B (`qwen4exp`) is the fourth family in the registry and the primary model. The engine
+loads it, answers, streams its 10.73 GiB PLE n-gram table (model weights) from disk instead of
+loading it, and uses the
+sparse indexer above 2048 tokens. The hyper-connection path, the gated delta net and the dense and
+sparse attention paths are implemented; the MTP block and pictures are not yet. Speed is untuned and
+PENDING. See `models/qwen4.md`.
 
 ## How the lab adds a file
 
-The engine has three families. The lab reads the GGUF header and adds a launcher for a file
+The engine has four families. The lab reads the GGUF header and adds a launcher for a file
 whose header names one of them:
 
 | family | header strings |
@@ -148,7 +150,7 @@ The recorded runs and their numbers are in [BENCH.md](BENCH.md).
 | Cyber-Tiel Coder | [models/tiel.md](models/tiel.md) | Qwen3.6 distill for coding agents |
 | Flint 40B-A2.5B | [models/flint.md](models/flint.md) | 39.8B total, about 2.5B active, short attention window |
 | Inkling-2-Mini | [models/inkling2.md](models/inkling2.md) | looped-attention model with its own KV rule |
-| Qwen4-35B-A3B | [models/qwen4.md](models/qwen4.md) | 35.18 GB, 256 experts, hyper-connections, n-gram table on disk |
+| Qwen4-35B-A3B | [models/qwen4.md](models/qwen4.md) | 35.18 GB, 256 experts, hyper-connections, PLE n-gram table (model weights) on disk |
 
 ## Memory on this machine
 

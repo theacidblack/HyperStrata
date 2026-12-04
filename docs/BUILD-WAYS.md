@@ -45,7 +45,7 @@ The lab builds natively on Linux. It does not use WSL when the host is Linux.
 ## Way 3 - an agent, on Windows
 
 The repository ships `AGENTS.md`. That file is written for an AI agent acting for you: it says what
-the engine is, which three model families it runs, how to read the PC, which lane to pick, how to
+the engine is, which four model families it runs, how to read the PC, which lane to pick, how to
 build, and how to check the result. It is the whole agent route, so this page does not repeat it.
 
 1. Install nothing first. The agent checks and names what is missing.

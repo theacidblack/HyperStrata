@@ -17,7 +17,7 @@ interface.
   compatibility guarantee between builds of this experimental engine.
 - Performance belongs to one binary and one arch. It is never carried across a build or another
   family.
-- Three arches are supported and named in one registry per layer. Anything else is refused.
+- Four arches are supported and named in one registry per layer. Anything else is refused.
 - The pages under [ENGINE_UNITS.md](ENGINE_UNITS.md) and [RENAME_PLAN.md](RENAME_PLAN.md) describe
   planned work and say so. Do not read them as current structure.
 - The definition of "works" is the verification matrix for that arch, not a feature list.
@@ -38,13 +38,14 @@ Three programs, one entry point.
 The lab builds one target: `cmake --build ... --target hyper` (`launcher/legacy/lab/buildenv.ps1`).
 Nothing else is built for a user.
 
-The engine runs three model arches. Each is a unit with its own files.
+The engine runs four model arches. Each is a unit with its own files.
 
 | family | GGUF arch | alias | unit files |
 | --- | --- | --- | --- |
 | Qwen3.6 | `qwen35moe` | `clover_moe`; family names `qwen36`, `tiel36` | `src/hyper/qwen35.cpp`, `qwen35.hpp` |
 | Flint | `flint` | - | `src/hyper/flint.cpp`, `flint.hpp` |
 | Inkling 2 | `inkling2` | - (the 24-layer `inkling2_loop` file is refused) | `src/hyper/inkling2.cpp`, `inkling2.hpp`, `inkling2.cu`, `inkling2_kernels.hpp` |
+| Qwen4 | `qwen4exp` | family name `qwen4` | `src/hyper/qwen4.cpp`, `qwen4.hpp`, `qwen4_hc.cu`, `qwen4_ple.cpp`, `qwen4_qsa.cpp` |
 
 `src/hyper` also holds the host: `main.cpp` (CLI, config, serve loop) and `engine.cpp` /
 `engine.hpp` (load, expert cache, KV, staging, decode). The host picks a unit and calls it.
@@ -58,12 +59,12 @@ string maps to the Inkling 2 unit.
 
 | directory | owns | may not | lines (files) |
 | --- | --- | --- | ---: |
-| `src/hyper` | the host and the three arch units | branch on an arch outside the registry; include another unit's header; keep arch policy in `engine.cpp` | 29,134 (55) |
+| `src/hyper` | the host and the four arch units | branch on an arch outside the registry; include another unit's header; keep arch policy in `engine.cpp` | 29,134 (55) |
 | `src/kernels` | CUDA (`cuda/`) and CPU (`cpu/`) primitives | know which arch is running | 58,891 (150) |
 | `src/core` | device, pinned memory, CUDA graph, weights, layout, and the conversation store (`conversation_memory.cpp`, `conversation_file.cpp`) | hold arch policy | 4,706 (13) |
 | `src/spec` | suffix drafter, controller, draft policy | read an arch name | 663 (7) |
 | `src/artifact` | a standalone GGUF reader and dequant tool, and the reader tests; the live reader is header-only in `include` | hold arch policy | 310 (3) |
-| `src/ngram` | the PLE reader | know an arch | 1,089 (2) |
+| `src/ngram` | the PLE n-gram table reader (model weights) | know an arch | 1,089 (2) |
 | `src/platform` | memory and direct file I/O | know an arch | 684 (3) |
 | `src/plan` | one small tool target (`strata-plan`) | link into `hyper` | 71 (1) |
 | `src/prefill` | one file, `ggml_cuda_host.cu`: the host symbols llama.cpp's MMQ kernels call | hold model logic | 133 (1) |
@@ -82,7 +83,7 @@ Get-ChildItem <area> -Recurse -File -Include *.cpp,*.hpp,*.h,*.cu,*.cuh,*.py,*.p
 ```
 
 `src/hyper` is the engine, but not all of it is a unit. The host files are `main.cpp`,
-`engine.cpp` and `engine.hpp`. The three units are the table above. `cpu_experts.cpp`,
+`engine.cpp` and `engine.hpp`. The four units are the table above. `cpu_experts.cpp`,
 `kernels.cu`, `mmq.cu`, `fattn.cu`, `spill.cpp` and `stage_copy.hpp` are shared services and
 kernels, not arch files.
 
@@ -121,14 +122,14 @@ A picture takes one more stage: for a model with an mmproj, the server starts
 
 ## Why it looks like this
 
-**One binary, three isolated units.** One `hyper.exe` means one build, one clock and one
+**One binary, four isolated units.** One `hyper.exe` means one build, one clock and one
 same-binary A/B for a speed claim. Each arch is a self-contained unit behind one interface. A
 change inside one unit cannot move another arch. That isolation is the support model: a bug is
 one family's bug, and a fix for one family is not allowed to reach into another.
 
 Isolation stops at the primitives. A unit change is isolated; a change in `src/kernels`,
 `src/platform`, the GGUF reader, the conversation store or the serve protocol is shared risk. It
-must be measured on all three arches, not only the one that motivated it. Claim isolation for
+must be measured on all four arches, not only the one that motivated it. Claim isolation for
 the unit; treat the shared layer as shared.
 
 **Shared primitives only.** Kernels, platform, the GGUF reader, the conversation store and the
@@ -144,11 +145,11 @@ other family's special case.
 | engine (C++) | `src/hyper/engine.cpp` | `Family`, `FamilyDesc kFamilies[]`, `ArchName kArchNames[]`, `find_arch` |
 | server (Python) | `serve/archs.py` | `FAMILIES`, `ALIASES`, `resolve()`, `CALL_FORMATS`, `FAMILY_MODEL_NAMES` |
 | lab (PowerShell) | `launcher/legacy/lab/archs.ps1` | `$script:ArchTable`, `Get-ArchRow`, `Test-KnownArch` |
-| presets | `launcher/presets.json` | three rows: `qwen36`, `flint`, `inkling2` |
+| presets | `launcher/presets.json` | four rows: `qwen36`, `flint`, `inkling2`, `qwen4` |
 
 A second `if (name == "...")` on an arch in shared code is a defect. The registry is the only
 place shared code learns an arch's name, flags or defaults. The C++ table also carries the KV
-formats each family can read: `qwen35moe`, `flint` and `inkling2` allow q4_0, q8_0 and fp16.
+formats each family can read: `qwen35moe`, `flint`, `inkling2` and `qwen4exp` allow q4_0, q8_0 and fp16.
 
 The procedure for adding a family, with the row it needs in each registry and the checks that
 must pass, is in [PORTING.md](PORTING.md).

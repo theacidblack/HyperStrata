@@ -13,7 +13,8 @@ that arch and the other arches' tests pass without edits.
 
 ## 1. Before you touch a file
 
-The engine runs three arches today. Adding a fourth is an owner decision, not an agent's. Confirm:
+The engine runs four arches today: Qwen3.6, Flint, Inkling 2 and Qwen4. Adding a fifth is an owner
+decision, not an agent's. Confirm:
 
 - The GGUF files exist and their `general.architecture` string is known:
   `python -c "import sys; sys.path.insert(0, 'tools'); from gguf_reader import GGUFFile; print(GGUFFile(r'FILE.gguf').metadata.get('general.architecture'))"`.
@@ -178,7 +179,7 @@ that OS and lane; other lanes and other systems stay PENDING or REFUSED.
 | tools | one tool-call request | the family's call format parses | PROVEN for that OS and lane |
 | pictures | a request with an image, when the family has a projector | answer arrives, or the 400 names the reason | PROVEN for that OS and lane |
 | KV | default q4_0 | loads and answers; q8_0 and fp16 only when the engine row allows them | PROVEN for that OS and lane |
-| other arches | the same prompts on the other three | unchanged output and speed | PROVEN on each OS you ran |
+| other arches | the same prompts on the other families | unchanged output and speed | PROVEN on each OS you ran |
 | speed | same-binary A/B on the archived prompt | a number, or PENDING; never a number from another arch | PROVEN number, or PENDING |
 | lab | `python -m pytest launcher/newlab -q` | the new row appears, the model scans, the build plan is right | PROVEN on each OS you ran |
 

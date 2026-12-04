@@ -7,7 +7,7 @@ starts the pair.
 This page covers the engine's model rules, memory rules and options. For the build, read
 [BUILD.md](BUILD.md). For a launcher and the server config, read [LAUNCHERS.md](LAUNCHERS.md).
 
-## One binary, three families
+## One binary, four families
 
 The engine reads the architecture from the GGUF metadata and selects the model code itself.
 Cyber-Tiel Coder and other distills share the Qwen3.6 family.
@@ -18,6 +18,7 @@ Cyber-Tiel Coder and other distills share the Qwen3.6 family.
 | `clover_moe` | Clover, through the Qwen3.5/3.6 path | `q4_0`, `q8_0`, `fp16` |
 | `flint` | Flint 40B-A2.5B | `q4_0`, `q8_0`, `fp16` |
 | `inkling2` | Inkling-2-Mini | `q4_0`, `q8_0`, `fp16` |
+| `qwen4exp` | Qwen4-35B-A3B, the primary model | `q4_0`, `q8_0`, `fp16` |
 
 You do not pass a family switch. A second binary is not needed.
 
@@ -47,10 +48,11 @@ A mixture-of-experts model is larger than an 8 GB card. The engine splits it.
 - `--expert-swaps N` moves experts that a token keeps using into VRAM, in place of cached ones
   it uses less.
 - `--tail-skip N` leaves out an expert that every token of a window ranks below place N. The
-  answer can move a little. All three families ship `N = 2` (owner order 2026-11-29): the top two
+  answer can move a little. All four families ship `N = 2` (owner order 2026-11-29): the top two
   are always computed, and the picks below that are dropped only when they would have to come from
   the CPU. Measured at a 12k prompt, same binary: Qwen 46.4 to 61.9-65.3, Flint 41-46 to 65-68,
-  Inkling 39.5 to 44.8 t/s, prefill unchanged.
+  Inkling 39.5 to 44.8 t/s, prefill unchanged. Qwen4 ships the same value; no Qwen4 A/B exists
+  yet.
 - `--cache-bias F` adds F to a Qwen router score for each expert already in VRAM. It changes the
   answer.
 - `--no-gpu-experts` keeps every routed expert on the CPU.
@@ -111,8 +113,9 @@ the cumulative swap count. It is off by default and adds nothing to the decode p
 The self-tuning half-life stays between 128 and 4096 tokens.
 
 Speed on this build is PENDING. Expert dropping is a separate setting, `--tail-skip`, and it does
-change results. The lab ships `2` for all three families; it is the one measured decode lever
-(Qwen 46 to 62-65 t/s, Flint 41 to 65-68, Inkling 39.5 to 44.8, prefill unchanged).
+change results. The lab ships `2` for all four families; it is the one measured decode lever
+(Qwen 46 to 62-65 t/s, Flint 41 to 65-68, Inkling 39.5 to 44.8, prefill unchanged; Qwen4 uses the
+value but has no A/B yet).
 
 ## KV cache
 
@@ -122,11 +125,12 @@ formats that work; those two belong to Gemma 4 and are not this engine's.
 
 | value | bytes a row | families | notes |
 | --- | ---: | --- | --- |
-| `q4_0` | 576 | all three | the default, and the format this fork tests and ships |
-| `q8_0` | 1088 | all three | opt-in, about half the fp16 VRAM |
-| `fp16` | - | all three | opt-in, the largest cache |
+| `q4_0` | 576 | all four | the default, and the format this fork tests and ships |
+| `q8_0` | 1088 | all four | opt-in, about half the fp16 VRAM |
+| `fp16` | - | all four | opt-in, the largest cache |
 
-- The engine default is `q4_0` for `qwen35moe`, `clover_moe`, `flint` and Inkling-2. `--kv fp16` and
+- The engine default is `q4_0` for `qwen35moe`, `clover_moe`, `flint`, Inkling-2 and `qwen4exp`.
+  `--kv fp16` and
   `--kv q8_0` are the opt-in exception. The engine refuses a format a family does not have and
   names the ones it does.
 - All three formats are accepted on every lane and are expected to agree; only lane 86 has a run
@@ -177,15 +181,16 @@ the next tokens and checks the guesses in the same pass.
 | `--draft on\|off` | off | a separate draft head from `--draft-model`; never with `--mtp` |
 | `--mtp on\|off` | on where the file has one | the model's own block |
 | `--mtp-guesses N` | 3 | most tokens the block may guess in a round |
-| `--ngram on\|off` | on | the suffix lookup; independent of the block |
-| `--ngram-guesses N` | 7 | most tokens the lookup may fill |
+| `--ngram on\|off` | on | the repeat lookup; independent of the block |
+| `--ngram-guesses N` | 7 | most tokens the repeat lookup may fill |
 | `--ngram-match N` | 3 | the shortest repeat worth proposing from; 0 = never |
 | `--draft-model FILE` | none | the draft head's file, when the model has no block of its own |
 
 These are three separate systems. `DRAFT` and `MTP` are two sources for the one block that guesses
-ahead, so they are mutually exclusive: the engine refuses both on. `NGRAM` is independent and runs
-with either, or with neither. `--lookup` and `--no-draft` are older names. `--window` is only the
-ceiling; the depth flags decide how much of it each source may use.
+ahead, so they are mutually exclusive: the engine refuses both on. The repeat lookup (`NGRAM`) is
+independent and runs with either, or with neither; it loads no weights and every proposal is
+checked. `--lookup` and `--no-draft` are older names. `--window` is only the ceiling; the depth
+flags decide how much of it each source may use.
 
 MTP and a draft head are two different things. MTP is a block inside the model file: Qwen3.6 and
 Cyber-Tiel carry it, and it predicts the next tokens from the same weights. A draft head is a

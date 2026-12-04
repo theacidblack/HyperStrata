@@ -41,6 +41,7 @@ One page per model name in [MODELS.md](MODELS.md). They are English only.
 | [models/tiel.md](models/tiel.md) | Cyber-Tiel Coder 35B-A3B |
 | [models/flint.md](models/flint.md) | Flint 40B-A2.5B |
 | [models/inkling2.md](models/inkling2.md) | Inkling-2-Mini |
+| [models/qwen4.md](models/qwen4.md) | Qwen4-35B-A3B |
 
 ## Engine internals
 

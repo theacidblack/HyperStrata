@@ -18,8 +18,10 @@ All line counts are from the working tree at the time of writing, counted in fil
 | `src/hyper/inkling2_kernels.hpp` | 138 |
 | `src/hyper/main.cpp` | 1981 |
 
-`engine.cpp` is 5930 of the 10432 lines of poly C++ (engine, the three units, their headers and
-Inkling 2's kernels). The shared translation unit is larger than all three arches combined.
+`engine.cpp` is 5930 of the 10432 lines of poly C++ counted when three units existed (engine, those
+three units, their headers and Inkling 2's kernels). A fourth unit, `qwen4.cpp`, has since joined
+the tree; its lines are not in these counts. The shared translation unit is larger than the three
+units counted here combined.
 
 ## 1. Current shape, measured
 

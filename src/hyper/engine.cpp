@@ -14,6 +14,7 @@
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/family_split.hpp"
 #include "strata/core/tail_policy.hpp"
+#include "strata/core/window_budget.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/platform/utf8_path.hpp"
@@ -2516,6 +2517,8 @@ void Engine::fill_expert_cache() {
     // a stale one cannot take a read's speed away without saying so.
     reserve_mib_ = std::max(reserve_mib_, family_reserve_mib_);
     size_t reserve = size_t(reserve_mib_) << 20;
+    // The window scratch is sized for the widest window whatever --window is (window_budget.hpp), so the expert
+    // cache and the GPU/CPU split it decides are the same for a window of 1, 4 or 8.
     // The first time the pool claims what the card has but the margin (the reserve), for the whole run, and no more
     // than the model can use (below, where the experts' bytes are known): from then on the cache and the rows share it.
     // A later call (resize_cache()) divides what the pool holds again.
@@ -4225,8 +4228,10 @@ void Engine::alloc() {
         h_guess_ = (Likeliest*) hmalloc(sizeof(Likeliest), "pinned memory");   // likeliest() writes it
     }
     if (block_guess_) h_block_ = (Likeliest*) hmalloc((size_t) opt_.window * sizeof(Likeliest), "pinned memory");
-    // window(): the state after tokens of it, for keep(), and every token's logits
-    snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
+    // window(): the state after tokens of it, for keep(), and every token's logits.  Sized for the widest window,
+    // not for --window: the scratch is allocated before the expert cache is sized, and a smaller --window must not
+    // leave the card more experts (that changes the GPU/CPU split, and with it the answer).
+    snap_places_ = strata::core::window_snap_places(opt_.window, snaps_spread(), kSnapPlaces);
     if (snap_places_ > 0)
         snap_ = (float*) dmalloc(size_t(snap_places_) * rec_n_ * sizeof(float), "the recurrent state");
     // step() with guesses: every sequence's state after its first row
@@ -4238,8 +4243,8 @@ void Engine::alloc() {
                                    "scratch");
         h_guesses_ = (Likeliest*) hmalloc(size_t(opt_.batch + 1) * sizeof(Likeliest), "pinned memory");
     }
-    // window()'s, step()'s (two rows a sequence with guesses)
-    const size_t logit_rows = (size_t) std::max(opt_.window, (opt_.batch_mtp ? 2 : 1) * (opt_.batch + 1));
+    // window()'s, step()'s (two rows a sequence with guesses); the window part is the widest, as the snapshots are
+    const size_t logit_rows = strata::core::window_logit_rows(opt_.window, opt_.batch, opt_.batch_mtp);
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
     alloc_caches();
@@ -4560,6 +4565,14 @@ void Engine::refreeze_experts() {
     if (!freeze_experts_asked_) return;
     freeze_experts_ = true;
     if (next_) next_->refreeze_experts();
+}
+
+// STRATA_SPEC_FIXED asks for the freeze rather than reading STRATA_FREEZE_EXPERTS: the same greedy answer beside
+// the fixed speculative policy needs the expert split held still too.  Nothing changes when neither is set.
+void Engine::ask_freeze_experts() {
+    freeze_experts_asked_ = true;
+    freeze_experts_ = true;
+    if (next_) next_->ask_freeze_experts();
 }
 
 void Engine::save_state(uint8_t* dst) {
@@ -6769,7 +6782,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // tail(): what the layer does with the experts' sum.  `rec` numbers the recording of m tokens' launches: a
     // call's tokens together are [0, window) by their number, and a half of a window comes after those, by the
     // window's tokens and which half it is.  Which tokens leave their state is the window's, so its halves' too.
-    const size_t wn = (size_t) opt_.window, recs = 3 * wn + (size_t) opt_.batch + 1;   // step()'s rows after
+    const size_t wn = (size_t) opt_.window, recs = strata::core::window_replay_slots(opt_.window, opt_.batch);   // step()'s rows after
     const auto up = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
         const size_t head = (size_t) head_key(il, m) * recs + rec;
@@ -7033,7 +7046,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     copy2(h_r_, r_, R * (int) r_row, nullptr, nullptr, 0, st_);
     copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
-    const size_t wn = (size_t) opt_.window, recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) R - 1;
+    const size_t wn = (size_t) opt_.window, recs = strata::core::window_replay_slots(opt_.window, opt_.batch), rec = (size_t) R - 1;
     const bool replay = opt_.graphs && !opt_.dump;
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) {
         if (made.size() <= key) made.resize(key + 1, nullptr);
@@ -7397,6 +7410,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     pos_ += n;
     stats_.tokens += n;
     if (policy_ && cache_gen_ >= 2 && pred_context_) policy_->context_accept(tokens, n);
+    win_check("eval");
 }
 
 // A layer for n tokens, as run() hands it to the card when nothing is replayed or printed.
@@ -7981,14 +7995,49 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 // is a place for each, else as many as there are places, the first token among them and the others spread over
 // the window.
 unsigned Engine::snap_tokens(int t) const {
-    const int most = t - 1;
-    if (most <= snap_places_) return (1u << most) - 1u;
-    unsigned bits = 0;
-    for (int i = 0; i < snap_places_; ++i) bits |= 1u << (i * most / snap_places_);
-    return bits;
+    return strata::core::window_snap_bits(t, snap_places_);
+}
+
+// STRATA_WIN_CHECK: a diagnostic for the window/keep bookkeeping.  After a call it hashes the same state
+// save_state() writes (the recurrent state, including the per-layer conv history and the gated delta net's s) and,
+// at level 2, every attention row up to pos().  Two runs, one single-token and one a window, print one line a
+// committed position; the first line whose hashes differ names the buffer and the position where they diverged.
+// Off unless the variable is set; it is a diagnostic, not an instrument on the hot path.
+namespace {
+uint64_t win_fnv(const void* p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    const uint8_t* b = (const uint8_t*) p;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+}  // namespace
+
+void Engine::win_check(const char* where) {
+    const char* v = std::getenv("STRATA_WIN_CHECK");
+    if (!v || !*v || *v == '0') return;
+    const size_t sb = state_bytes();
+    std::vector<uint8_t> buf(sb);
+    save_state(buf.data());
+    const size_t st = state_n_ * sizeof(float);
+    const uint64_t hs = win_fnv(buf.data(), st);
+    const uint64_t he = win_fnv(buf.data() + st, sb - st);
+    uint64_t hk = 0;
+    double kdiff = 0.0;
+    if (*v >= '2' && pos_ > 0 && row_bytes() > 0) {
+        std::vector<uint8_t> rows((size_t) pos_ * row_bytes());
+        save_rows(0, pos_, rows.data());
+        hk = win_fnv(rows.data(), rows.size());
+    }
+    (void) kdiff;
+    std::fprintf(stderr, "WINCHK %-5s pos=%lld state=%016llx extra=%016llx kv=%016llx\n", where,
+                 (long long) pos_, (unsigned long long) hs, (unsigned long long) he, (unsigned long long) hk);
 }
 
 // The recurrent layers are the only ones a wrong guess would spoil: every other layer's row of a position is
+
 // written again when the position gets its real token.  So they leave the state as it was after tokens of the
 // window (snap_, snap_tokens()), and keep() puts back the one after the last token that was right.
 void Engine::window(const int32_t* tokens, int t) {
@@ -8086,9 +8135,10 @@ void Engine::keep(int n) {
         // The state after the last right token, when that token left it.  Else the one of the last token before
         // it that did, and the right tokens after that one go through the layers again: they come out as they
         // did, and the state with them.
-        const unsigned left = snap_tokens(win_) & ((1u << n) - 1u);   // the right tokens that left their state
-        const int from = (int) std::bit_width(left);                  // the tokens the state at hand is after
-        ck(cudaMemcpyAsync(state_, snap_ + size_t(std::popcount(left) - 1) * rec_n_, rec_n_ * sizeof(float),
+        const int from = strata::core::window_keep_from(win_, n, snap_places_);   // the tokens the state is after
+        const int slot = strata::core::window_keep_slot(win_, n, snap_places_);
+        if (slot < 0) throw std::logic_error("keep: the window left no snapshot to go back to");
+        ck(cudaMemcpyAsync(state_, snap_ + size_t(slot) * rec_n_, rec_n_ * sizeof(float),
                            cudaMemcpyDeviceToDevice, cs(st_)),
            "keep");
         if (from < n) {
@@ -8185,6 +8235,7 @@ void Engine::keep(int n) {
     pos_ += n;
     stats_.tokens += n;
     win_ = 0;
+    win_check("keep");
 }
 
 // The draft block's input for n tokens: each token's embedding and the model's output for the token before it

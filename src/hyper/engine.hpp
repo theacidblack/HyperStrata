@@ -287,6 +287,8 @@ public:
     /// resize); refreeze_experts() puts it back, and the resized cache is what every request reads.
     void unfreeze_experts();
     void refreeze_experts();
+    /// STRATA_SPEC_FIXED: a repeatable answer also needs the split frozen, so the host may ask for it after load.
+    void ask_freeze_experts();
     /// The most tokens one eval() takes.
     int max_rows() const { return rows_; }
     /// Feed n tokens from position pos().  With want_logits, logits() then holds the scores of the token after the
@@ -667,7 +669,9 @@ protected:
     void alloc();
     void shared_scratch();
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
-    void draft_rows(const int32_t* tokens, int first, int n);
+    /// The rows the draft block keeps for tokens [first, n) of a call that has run.  Virtual because a family whose
+    /// block conditions on a wider residual (Qwen4's four streams) builds its own input.
+    virtual void draft_rows(const int32_t* tokens, int first, int n);
     void guess_block(int32_t token);
     const Image* image_at(int64_t row) const;
     bool input(int32_t token, int64_t row, float* dst) const;
@@ -1125,6 +1129,9 @@ protected:
     std::vector<uint8_t> kept_;
     size_t outside_bytes_ = 0;   ///< the routed experts the card does not have, after load()
     void rekeep();
+    /// STRATA_WIN_CHECK: print a hash of the recurrent state (and the rows) after a call, so a window's kept
+    /// rows and a single token's can be compared by position.  Off unless the variable is set; a diagnostic.
+    void win_check(const char* where);
     struct FileView {
         const uint8_t* base;
         size_t bytes;

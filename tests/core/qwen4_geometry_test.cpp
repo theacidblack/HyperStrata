@@ -131,6 +131,27 @@ int main() {
         check(s.idx_heads == 4 && s.idx_key == 128 && s.idx_top_k == 2048, "indexer 4x128, top 2048");
         check(s.ple_layers == std::vector<int>{1} && s.ple_head_dim == 128, "PLE on layer 1, head dim 128");
         check(s.ple_head_offsets.size() == 16 && s.ple_head_vocab_sizes.size() == 16, "16 PLE heads");
+        check(s.n_layer == 40 && s.n_layer + s.n_nextn == s.block_count,
+              "block 40 is the MTP block and is not one of the 40 trunk layers");
+        check(strata::poly::qwen4_mtp_problem(s, false, true, true, true).empty(),
+              "block 40 is accepted as the drafter: full attention, routed experts, nextn tensors");
+        check(has(strata::poly::qwen4_mtp_problem(s, true, true, true, true), "gated delta net"),
+              "a gated delta net block 40 is refused as the drafter");
+        check(has(strata::poly::qwen4_mtp_problem(s, false, false, true, true), "full-attention tensors"),
+              "block 40 without its attention tensors is refused as the drafter");
+        check(has(strata::poly::qwen4_mtp_problem(s, false, true, false, true), "routed experts"),
+              "block 40 without routed experts is refused as the drafter");
+        check(has(strata::poly::qwen4_mtp_problem(s, false, true, true, false), "nextn"),
+              "block 40 without its nextn tensors is refused as the drafter");
+    }
+    {
+        strata::poly::Qwen4Shape s;
+        std::vector<fixture::Kv> kv = qwen4_keys();
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if (it->key == "qwen4exp.nextn_predict_layers") { it->u = 0; break; }
+        const std::string err = shape_of(d.path, kv, s);
+        check(has(err, "nextn_predict_layers") && has(err, "0"),
+              "a file without the MTP block (nextn_predict_layers 0) is refused, naming the key and value");
     }
     {
         strata::poly::Qwen4Shape s;

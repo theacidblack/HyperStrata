@@ -33,6 +33,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace strata::poly::qwen4 {
 
@@ -54,8 +55,32 @@ inline constexpr float kQsaRopeBase = 10000000.f;   ///< rope.freq_base
 inline constexpr float kQsaEps = 1e-6f;             ///< attention.layer_norm_rms_epsilon
 inline constexpr int kQsaCacheElemBytes = 2;        ///< provisional f16; the format is PENDING (R-A open q. 13)
 inline constexpr int kQsaCacheLayers = 11;          ///< 10 trunk QSA layers plus the block-40 MTP layer
+inline constexpr int kQsaSparseAbove = 2048;        ///< tokens above which the sparse mask runs (qsa_mode 1)
 
 // ---------------------------------------------------------------------------------------------- arithmetic
+/// A requested top-block count clamped to the one the selection buffer holds.  Anything below 1 means the
+/// published default; anything above kQsaTopBlocks is that maximum.
+inline constexpr int qsa_top_blocks_clamped(int want) {
+    return want < 1 ? kQsaTopBlocks : (want > kQsaTopBlocks ? kQsaTopBlocks : want);
+}
+
+/// True when this run's indexer mode and context need the sparse mask.  Mode 0 is an explicit dense run and
+/// never needs it; below the budget every block is complete and the dense path is exact.
+inline constexpr bool qsa_mask_runs(int qsa_mode, long long max_context) {
+    return qsa_mode != 0 && max_context > kQsaSparseAbove;
+}
+
+/// The load-time refusal for a sparse indexer over a KV format with no mask kernel (only q4_0 has
+/// attend_mask_q4).  Returns empty when the run is fine, else a true reason naming the format and the
+/// budget.  A dense run (qsa_mode 0) is allowed on any format, because it never asks for the mask.
+inline std::string qsa_sparse_kv_problem(bool kv_is_q4_0, const char* kv_name, int qsa_mode,
+                                         long long max_context) {
+    if (kv_is_q4_0 || !qsa_mask_runs(qsa_mode, max_context)) return std::string();
+    return std::string("qwen4exp: --kv ") + (kv_name != nullptr ? kv_name : "?") +
+           " cannot run the QSA mask above " + std::to_string(kQsaSparseAbove) +
+           " tokens; the sparse indexer is q4_0 only. Use --kv q4_0, or STRATA_QWEN4_QSA=0 for an explicit "
+           "dense run";
+}
 /// 1 / RMS over n values, fp32 sum of squares.
 QSA_HD inline float qsa_rms_inv(float sumsq, int n, float eps) {
     return 1.f / sqrtf(sumsq / (float) n + eps);
@@ -67,16 +92,18 @@ QSA_HD inline float qsa_theta_scale(float base, int rotary) {
     return powf(base, -2.f / (float) rotary);
 }
 
-/// In-place partial RoPE: the first `rotary` values of x in interleaved pairs (x[2p], x[2p+1]).
-/// Pair p turns by pos * theta_scale^p.  Values at or past `rotary` are untouched.
+/// In-place partial RoPE in the NEOX pairing the reference uses for this architecture (rope type IMROPE,
+/// which rotates like NEOX: value p pairs with p + rotary/2, never 2p with 2p+1).  Pair p turns by
+/// pos * theta_scale^p.  Values at or past `rotary` are untouched.
 QSA_HD inline void qsa_rope_partial(float* x, int rotary, long long pos, float theta_scale) {
+    const int half = rotary / 2;
     float t = 1.f;
-    for (int p = 0; p < rotary / 2; ++p) {
+    for (int p = 0; p < half; ++p) {
         const float a = (float) pos * t;
         const float c = cosf(a), s = sinf(a);
-        const float x0 = x[2 * p], x1 = x[2 * p + 1];
-        x[2 * p] = x0 * c - x1 * s;
-        x[2 * p + 1] = x0 * s + x1 * c;
+        const float x0 = x[p], x1 = x[p + half];
+        x[p] = x0 * c - x1 * s;
+        x[p + half] = x0 * s + x1 * c;
         t *= theta_scale;
     }
 }

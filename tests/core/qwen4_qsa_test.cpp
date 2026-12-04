@@ -145,6 +145,30 @@ int main() {
 #else
     std::printf("qwen4_qsa_test\n");
 
+    // ------------------------------------------------------- sparse indexer against a non-q4_0 KV format
+    // Above the QSA budget only q4_0 has a mask kernel.  q8_0 and fp16 must be refused by name, not silently
+    // run dense; q4_0 is fine; below the budget (or an explicit dense run) any format is fine.
+    check(!q4::qsa_sparse_kv_problem(false, "q8_0", 1, 4096).empty(),
+          "sparse KV: q8_0 above the budget is refused by name");
+    check(!q4::qsa_sparse_kv_problem(false, "fp16", 1, 4096).empty(),
+          "sparse KV: fp16 above the budget is refused by name");
+    check(q4::qsa_sparse_kv_problem(true, "q4_0", 1, 4096).empty(),
+          "sparse KV: q4_0 above the budget runs");
+    check(q4::qsa_sparse_kv_problem(false, "q8_0", 1, q4::kQsaSparseAbove).empty(),
+          "sparse KV: a context at the budget never asks for the mask");
+    check(q4::qsa_sparse_kv_problem(false, "q8_0", 0, 131072).empty(),
+          "sparse KV: an explicit dense run (mode 0) is allowed on q8_0");
+    check(q4::qsa_mask_runs(1, 4096) && q4::qsa_mask_runs(1, 2049) && !q4::qsa_mask_runs(1, 2048) &&
+              !q4::qsa_mask_runs(0, 131072),
+          "sparse KV: the mask budget is 2048 tokens and mode 0 never masks");
+
+    // The top-block override is clamped to the selection buffer: below 1 means the default, above the
+    // buffer means the maximum.  The default must stay 512 (nothing moves unless a run asks).
+    check(q4::qsa_top_blocks_clamped(0) == 512 && q4::qsa_top_blocks_clamped(-3) == 512 &&
+              q4::qsa_top_blocks_clamped(1) == 1 && q4::qsa_top_blocks_clamped(512) == 512 &&
+              q4::qsa_top_blocks_clamped(10000) == 512,
+          "top blocks: an override is clamped to [1, 512], and 0 keeps the default");
+
     // ------------------------------------------------------------------ pool: mean, then norm, then rope
     // Four raw keys that are the four unit rows of a 4x4 identity.  Their mean is [0.25, 0.25, 0.25, 0.25].
     // With eps 0 the RMS is 0.25, so the normalization is x4, and gamma [1,2,3,4] gives [1,2,3,4].
@@ -154,10 +178,11 @@ int main() {
         const float gamma[4] = {1.f, 2.f, 3.f, 4.f};
         float out[4];
         q4::qsa_pool_block(&raw[0][0], 4, 4, 4, 1, gamma, 1.f, 0.f, out);
-        // pair 0: (1,2) at angle 1; pair 1: (3,4) at angle 1.
-        check(near(out[0], -1.1426396637f) && near(out[1], 1.9220755965f) &&
-                  near(out[2], -1.7449770216f) && near(out[3], 4.6856221779f),
-              "pool: mean then norm then rope matches the hand value");
+        // NEOX pairing on [1,2,3,4]: pair 0 is (1,3), pair 1 is (2,4), each at angle 1.  The interleaved
+        // pairing (1,2) and (3,4) would give a different vector; this value is the corrected one.
+        check(near(out[0], -1.9841106486f) && near(out[1], -2.2852793275f) &&
+                  near(out[2], 2.4623779024f) && near(out[3], 3.8441511931f),
+              "pool: mean then norm then rope matches the NEOX-paired hand value");
 
         float flat[4];
         q4::qsa_pool_block(&raw[0][0], 4, 4, 4, 0, gamma, 1.f, 0.f, flat);
@@ -187,10 +212,59 @@ int main() {
         q4::qsa_query_head(rawq, 4, 4, 1, gamma, 1.f, 0.f, out);
         // |rawq|^2 = 0.0625+0.25+0.5625+1 = 1.875; inv = 1/sqrt(1.875/4) = 1.460593487
         const float inv = 1.460593487f;
-        const float n0 = rawq[0] * inv, n1 = rawq[1] * inv;
+        const float n0 = rawq[0] * inv, n1 = rawq[1] * inv, n2 = rawq[2] * inv, n3 = rawq[3] * inv;
         const float c = std::cos(1.f), s = std::sin(1.f);
-        check(near(out[0], n0 * c - n1 * s) && near(out[1], n0 * s + n1 * c),
-              "query: normalized then rotated at its own position");
+        // NEOX: pairs are (n0,n2) and (n1,n3).
+        check(near(out[0], n0 * c - n2 * s) && near(out[2], n0 * s + n2 * c) &&
+                  near(out[1], n1 * c - n3 * s) && near(out[3], n1 * s + n3 * c),
+              "query: normalized then rotated in NEOX pairs at its own position");
+        check(std::fabs(out[0] - (n0 * c - n1 * s)) > 1e-3f,
+              "query: the interleaved pairing would give a different value (a revert cannot pass)");
+    }
+
+    // The pairing law itself, at the model's rotary 64: value p pairs with p + 32.  A direct reference
+    // computed here, value by value, is the gate.  It also proves the rotation preserves each pair's
+    // energy and actually mixes the two halves.
+    {
+        constexpr int kRot = 64, kHalf = kRot / 2;
+        const long long pos = 7;
+        const float theta = q4::qsa_theta_scale(q4::kQsaRopeBase, kRot);
+        float x[kRot], ref[kRot];
+        for (int d = 0; d < kRot; ++d) x[d] = ref[d] = 0.01f * (float) ((d * 37) % 101) - 0.5f;
+        q4::qsa_rope_partial(x, kRot, pos, theta);
+        float t = 1.f;
+        for (int p = 0; p < kHalf; ++p) {
+            const float a = (float) pos * t;
+            const float c = std::cos(a), s = std::sin(a);
+            const float x0 = ref[p], x1 = ref[p + kHalf];
+            ref[p] = x0 * c - x1 * s;
+            ref[p + kHalf] = x0 * s + x1 * c;
+            t *= theta;
+        }
+        bool same = true, energy = true;
+        t = 1.f;
+        for (int p = 0; p < kHalf; ++p) {
+            if (!near(x[p], ref[p]) || !near(x[p + kHalf], ref[p + kHalf])) same = false;
+            // The source pair before the rotation, in the same order the reference reads it.
+            const float a = (float) pos * t;
+            const float c = std::cos(a), s = std::sin(a);
+            const float y0 = 0.01f * (float) ((p * 37) % 101) - 0.5f;
+            const float y1 = 0.01f * (float) (((p + kHalf) * 37) % 101) - 0.5f;
+            const float r0 = y0 * c - y1 * s, r1 = y0 * s + y1 * c;
+            const double before = (double) y0 * y0 + (double) y1 * y1;
+            const double after = (double) r0 * r0 + (double) r1 * r1;
+            if (std::fabs(before - after) > 1e-4 * (1.0 + before)) energy = false;
+            t *= theta;
+        }
+        // A lone unit value in the low half puts its sine into the paired high-half value: proof of mixing.
+        float z[kRot];
+        for (int d = 0; d < kRot; ++d) z[d] = 0.f;
+        z[0] = 1.f;
+        q4::qsa_rope_partial(z, kRot, 1, theta);
+        const bool mixed = std::fabs(z[kHalf]) > 0.5f && std::fabs(z[1]) < 1e-6f;
+        check(same, "rope: rotary 64 matches the direct NEOX reference, value by value");
+        check(energy, "rope: every pair keeps its sum of squares");
+        check(mixed, "rope: a change in one half moves the paired half (NEOX, not interleaved)");
     }
 
     // ---------------------------------------------------------------------------------------------- score

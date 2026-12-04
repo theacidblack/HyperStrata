@@ -30,7 +30,12 @@ ARCH_GROUPS: dict[str, tuple[str, ...]] = {
     "qwen35moe": ("--cache-bias", "STRATA_SSM_A_SIGN"),
     "flint": (),
     "inkling2": ("--attn-requant", "--loop-bf16"),
-    "qwen4exp": ("STRATA_QWEN4_PLE", "STRATA_QWEN4_QSA"),
+    "qwen4exp": (
+        "STRATA_QWEN4_PLE",
+        "STRATA_QWEN4_QSA",
+        "--ple-cache-mb",
+        "--qsa-top",
+    ),
 }
 
 
@@ -148,3 +153,52 @@ def test_an_empty_value_returns_an_arch_env_row_to_the_engine_default() -> None:
     assert flags.set_flag_value(row, flags.flag("STRATA_QWEN4_QSA"), "3")[0]
     assert flags.set_flag_value(row, flags.flag("STRATA_QWEN4_QSA"), "")[0]
     assert "STRATA_QWEN4_QSA" not in (args.convert_args_to_map(row) or {})
+
+
+def test_the_qwen4_group_is_exactly_its_two_switches_and_two_knobs() -> None:
+    expected = ARCH_GROUPS["qwen4exp"]
+    assert archs.family_flags("qwen4exp") == expected
+    # No other family's flag may appear in the Qwen4 group, and each Qwen4
+    # flag must refuse every other arch.
+    for other in ("qwen35moe", "inkling2", "flint"):
+        for name in ARCH_GROUPS[other]:
+            assert name not in expected, (other, name)
+            assert flags.test_flag_arch(flags.flag(name), "qwen4exp") is False
+    for name in expected:
+        row_flag = flags.flag(name)
+        assert row_flag is not None, name
+        assert flags.test_flag_arch(row_flag, "qwen4exp") is True, name
+        for other in ("qwen35moe", "inkling2", "flint"):
+            assert flags.test_flag_arch(row_flag, other) is False, (name, other)
+    for name in ("--ple-cache-mb", "--qsa-top"):
+        row_flag = flags.flag(name)
+        assert row_flag is not None
+        assert row_flag.kind == "number" and row_flag.arch_flags and not row_flag.env
+    assert flags.flag("--qsa-top").maximum == 512
+
+
+def test_the_qwen4_knobs_write_as_flags_and_an_empty_value_emits_nothing() -> None:
+    row = make_row("qwen4exp")
+    assert flags.set_flag_value(row, flags.flag("--ple-cache-mb"), "512")[0]
+    assert flags.set_flag_value(row, flags.flag("--qsa-top"), "128")[0]
+    engine = args.model_engine_args(row)
+    assert "--ple-cache-mb" in engine and "512" in engine
+    assert "--qsa-top" in engine and "128" in engine
+    # The engine refusal range is enforced, not just described.
+    assert flags.set_flag_value(row, flags.flag("--qsa-top"), "513")[0] is False
+
+    for name in ("--ple-cache-mb", "--qsa-top"):
+        assert flags.set_flag_value(row, flags.flag(name), "")[0]
+    settled = args.model_engine_args(row)
+    assert "--ple-cache-mb" not in settled
+    assert "--qsa-top" not in settled
+
+
+def test_the_qwen4_mtp_control_is_refused_with_the_reason() -> None:
+    row = make_row("qwen4exp")
+    ok, why = flags.availability(row, flags.flag("--mtp"))
+    assert not ok
+    assert "not shippable yet" in why and "Qwen4" in why
+    assert flags.set_flag_value(row, flags.flag("--mtp"), "on")[0] is False
+    assert "not shippable yet" in archs.blurb("qwen4")
+

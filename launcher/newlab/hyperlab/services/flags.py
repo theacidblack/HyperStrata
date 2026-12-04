@@ -237,6 +237,15 @@ FLAG_REGISTRY: tuple[Flag, ...] = (
     _f("--loop-bf16", "switch", "INKLING", arch_flags=True, default="off",
        help="the loop controllers' matrices in BF16, not F32"),
 
+    _f("--ple-cache-mb", "number", "QWEN4", arch_flags=True, default="0", step=64,
+       minimum=0,
+       help="Qwen4: MiB kept in RAM for the per-layer embedding table's row cache; "
+            "0 or more, 0 keeps the engine's default"),
+    _f("--qsa-top", "number", "QWEN4", arch_flags=True, default="0", step=16,
+       minimum=0, maximum=512,
+       help="Qwen4: QSA blocks the indexer selects each layer; 0-512, 0 keeps the "
+            "engine's default and 512 is the selection buffer's maximum"),
+
     _f("--temperature", "number", "SAMPLING", default="greedy", field="temp", float_=True, step=0.05,
        help="sampling temperature for --tokens"),
     _f("--top-k", "number", "SAMPLING", default="0", field="top_k", step=1,
@@ -472,6 +481,15 @@ def availability(row: dict[str, Any], flag_row: Flag) -> tuple[bool, str]:
 
     caps = discovery.model_caps(row)
     name = flag_row.name
+    family = archs.arch_row(caps.arch or str(row.get("family") or ""))
+    if name in MTP_ONLY and family is not None and not family.mtp_ready:
+        # The family's MTP drafter has not landed, so the lab writes --mtp off
+        # (args.apply_caps).  Say why at the control instead of drawing it usable.
+        return (
+            False,
+            f"the {family.name} MTP drafter is not shippable yet, "
+            "so the lab keeps it off",
+        )
     if name == "--draft" and not str(row.get("draft_model") or ""):
         if flag_value(row, flag_row) != "on":
             return False, "choose a draft file first; --draft needs one"
@@ -551,6 +569,10 @@ def set_flag_value(row: dict[str, Any], flag_row: Flag, value: str) -> tuple[boo
             if number != int(number):
                 return False, "enter a whole number"
             number = int(number)
+        if flag_row.minimum is not None and number < flag_row.minimum:
+            return False, f"the engine refuses below {flag_row.minimum:g}"
+        if flag_row.maximum is not None and number > flag_row.maximum:
+            return False, f"the engine refuses above {flag_row.maximum:g}"
         if flag_row.name == "--expert-stage-mib" and number < 0:
             return False, "the stage budget cannot be below 0"
         args_service.set_model_arg_value(row, flag_row.name, f"{number:g}")

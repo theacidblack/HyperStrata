@@ -314,7 +314,7 @@ def model_state(row: dict[str, Any], header: GgufHeader | None = None) -> ModelS
     if family is None or header.arch not in _SCAN_ARCHS:
         return ModelState(
             "not ready",
-            f"the {header.arch or 'unknown'} architecture is not one of the three families",
+            f"the {header.arch or 'unknown'} architecture is not one of the four families",
         )
     problem = serve_problem(header, family)
     if problem:
@@ -535,7 +535,7 @@ def launcher_from_file(lab: Any, path: str) -> tuple[dict[str, Any] | None, str]
         return None, _REFUSED[header.arch]
     family = family_for_arch(header.arch)
     if family is None or header.arch not in _SCAN_ARCHS:
-        return None, f"the {header.arch or 'unknown'} architecture is not one of the three families"
+        return None, f"the {header.arch or 'unknown'} architecture is not one of the four families"
     problem = serve_problem(header, family)
     if problem:
         return None, problem
@@ -614,7 +614,7 @@ def scan_folder(lab: Any, folder: str, add: bool = True) -> ScanResult:
             continue
         if header.arch not in _SCAN_ARCHS:
             skipped.append(
-                (str(path), f"the {header.arch} architecture is not one of the three families")
+                (str(path), f"the {header.arch} architecture is not one of the four families")
             )
             continue
         family = family_for_arch(header.arch)
@@ -881,7 +881,7 @@ def gguf_file(path: str) -> GgufFile | None:
             "",
             header.arch,
             False,
-            f"the {header.arch or 'unknown'} architecture is not one of the three families",
+            f"the {header.arch or 'unknown'} architecture is not one of the four families",
         )
     problem = serve_problem(header, family)
     if problem:
@@ -1248,7 +1248,7 @@ def set_field(row: dict[str, Any], key: str, value: Any) -> tuple[bool, str]:
             return False, header.reason or "the file has no readable GGUF header"
         family = family_for_arch(header.arch)
         if family is None:
-            return False, f"the {header.arch} architecture is not one of the three families"
+            return False, f"the {header.arch} architecture is not one of the four families"
         row["gguf"] = header.path
         row["arch"] = header.arch
         row["quant"] = header.quant_name

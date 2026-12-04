@@ -338,6 +338,8 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
         "--cache-bias": "0",
         "--attn-requant": "",
         "--loop-bf16": "off",
+        "--ple-cache-mb": "",
+        "--qsa-top": "",
         "--temperature": "",
         "--top-k": "",
         "--top-p": "",

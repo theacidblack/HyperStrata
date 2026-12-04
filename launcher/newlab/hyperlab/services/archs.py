@@ -220,14 +220,24 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         mtp_guesses="0",
         guess=((r"(?i)qwen4", "qwen4"),),
         blurbs={
-            "qwen4": ": Qwen4 35B A3B, hybrid GDN/attention, MTP drafter pending (phase 8)",
+            "qwen4": (
+                ": Qwen4 35B A3B, hybrid GDN/attention; "
+                "the MTP drafter is not shippable yet, so the lab keeps it off"
+            ),
         },
         match_words=("qwen4",),
         flags={
             "STRATA_QWEN4_PLE": ("qwen4exp",),
             "STRATA_QWEN4_QSA": ("qwen4exp",),
+            "--ple-cache-mb": ("qwen4exp",),
+            "--qsa-top": ("qwen4exp",),
         },
-        arch_group=("STRATA_QWEN4_PLE", "STRATA_QWEN4_QSA"),
+        arch_group=(
+            "STRATA_QWEN4_PLE",
+            "STRATA_QWEN4_QSA",
+            "--ple-cache-mb",
+            "--qsa-top",
+        ),
     ),
 )
 

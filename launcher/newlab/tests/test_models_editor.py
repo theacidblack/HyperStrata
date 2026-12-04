@@ -424,7 +424,7 @@ def test_gguf_picker_filters_and_refuses_a_refused_arch(tmp_path: Path, monkeypa
     loop_file = next(item for item in files if item.name == "Inkling-2-Mini-24L.gguf")
     assert not loop_file.ok and "24-layer" in loop_file.reason
     other = next(item for item in files if item.name == "Other-7B.gguf")
-    assert not other.ok and "three families" in other.reason
+    assert not other.ok and "four families" in other.reason
     assert next(item for item in files if item.name == "Flint-Q4.gguf").family == "flint"
 
     async def check() -> None:

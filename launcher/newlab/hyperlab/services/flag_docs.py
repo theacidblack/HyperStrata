@@ -105,6 +105,8 @@ FLAG_DOCS: dict[str, str] = {
     "STRATA_CARD_ROUTING": "Reports card-routed experts; off.",
     "STRATA_QWEN4_PLE": "Qwen4 per-layer embedding; off A/B.",
     "STRATA_QWEN4_QSA": "Qwen4 indexer: 0 off, 1 sparse.",
+    "--ple-cache-mb": "Qwen4 PLE row cache in RAM, MiB.",
+    "--qsa-top": "Qwen4 QSA blocks picked per layer.",
     "STRATA_SSM_A_SIGN": "Mamba A sign: normal/flipped.",
     "--attn-requant": "Experimental: requant attention.",
     "--loop-bf16": "Experimental: loop in BF16.",

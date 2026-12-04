@@ -261,6 +261,8 @@ FLAG_LABELS: dict[str, str] = {
     "--cpu-cores": "cpu cores (Settings)",
     "--attn-requant": "attention format",
     "--loop-bf16": "loop BF16",
+    "--ple-cache-mb": "PLE cache MiB",
+    "--qsa-top": "QSA top blocks",
 }
 
 
@@ -286,6 +288,8 @@ VALUE_WORDS: dict[str, dict[str, str]] = {
     "--phase-swap": {"-": "off"},
     "--skip-weight": {"-": "off"},
     "--expert-stage-mib": {"0": "off"},
+    "--ple-cache-mb": {"0": "engine default", "-": "engine default"},
+    "--qsa-top": {"0": "engine default", "-": "engine default"},
     "--ngram-match": {"0": "off (never)"},
     "--stage-ahead": {"-": "engine default"},
     "--pinned-session": {"-": "none"},
@@ -487,6 +491,11 @@ def left_notes(row: dict[str, Any], lab: Any = None) -> dict[str, str]:
             notes["MTP"] = f"no MTP block: {family.display} has none"
         elif not has_mtp_block(row):
             notes["MTP"] = "no MTP block in this file"
+    arch_row = archs.arch_row(flag_service.arch_for_row(row))
+    if arch_row is not None and not arch_row.mtp_ready:
+        notes["MTP"] = (
+            f"the {arch_row.name} MTP drafter is not shippable yet; the lab keeps it off"
+        )
     return notes
 
 

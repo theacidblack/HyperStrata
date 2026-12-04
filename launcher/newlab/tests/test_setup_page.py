@@ -20,7 +20,7 @@ from hyperlab import catalog  # noqa: E402
 from hyperlab.components.dialog.text_dialog import TextDialog  # noqa: E402
 from hyperlab.pages.setup import scan as scan_service  # noqa: E402
 from hyperlab.pages.setup.page import SetupPage  # noqa: E402
-from hyperlab.services import models  # noqa: E402
+from hyperlab.services import models, presets  # noqa: E402
 from hyperlab.tokens import palette  # noqa: E402
 from hyperlab.tokens.theme import build_themes  # noqa: E402
 
@@ -73,7 +73,7 @@ def test_scan_lists_supported_files_with_family_and_raw_arch(tmp_path: Path) -> 
     assert by_name["Flint-40B-A2.5B.gguf"].ok
     assert by_name["Flint-40B-A2.5B.gguf"].family == "flint"
     assert not by_name["unsupported.gguf"].ok
-    assert "not one of the three families" in by_name["unsupported.gguf"].reason
+    assert "not one of the four families" in by_name["unsupported.gguf"].reason
     # The 24-layer loop layout is the same family and now loads.
     assert by_name["Inkling-2-Mini-loop.gguf"].ok
     assert by_name["Inkling-2-Mini-loop.gguf"].arch == "inkling2_loop"
@@ -368,10 +368,15 @@ def test_save_makes_a_launcher_with_the_preset_the_context_and_the_args(
     assert outcome.ok and len(outcome.added) == 1
 
     row = models.load_rows(lab).rows[0]
-    assert row["preset"] == "Qwen3.6 131k"
-    assert int(row["ctx"]) == 196608
+    preset = presets.default_preset(lab, "qwen36")
+    assert preset is not None
+    expected_ctx = int(preset["fields"]["ctx"])
+    assert row["preset"] == preset["name"]
+    # The preset's context wins over the file's 196608; read it from the preset
+    # so a preset edit cannot leave this test asserting a stale literal.
+    assert int(row["ctx"]) == expected_ctx
     assert row["kv"] == "q4_0"
-    assert row["args"]["--max-context"] == "196608"
+    assert row["args"]["--max-context"] == str(expected_ctx)
     assert row["args"]["--kv"] == "q4_0"
     assert row["args"]["--prompt-batch"] == "1024"
     assert row["args"]["--kv-rotate"] == "on"

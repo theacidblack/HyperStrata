@@ -149,17 +149,22 @@ def test_an_unknown_architecture_is_refused_with_its_name(tmp_path: Path) -> Non
     family = [stage for stage in result.stages if stage.key == "family"][0]
     assert not family.ok
     assert "llama" in family.reason
-    assert "not one of the three families" in family.reason
+    assert "not one of the four families" in family.reason
 
 
-def test_the_loop_file_is_refused_with_the_family_note(tmp_path: Path) -> None:
+def test_the_loop_file_is_accepted_as_the_inkling2_family(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
     loop = write_gguf(tmp_path / "Inkling-2-Mini-loop.gguf", "inkling2_loop")
     row = model(loop, family="inkling2", arch="inkling2_loop")
     result = resolve.resolve_launch(lab, row, writer=writer)
-    family = [stage for stage in result.stages if stage.key == "family"][0]
-    assert not family.ok
-    assert "24-layer" in family.reason
+    stages = {stage.key: stage for stage in result.stages}
+    family = stages["family"]
+    header = stages["header"]
+    # The loop layout is the file's own shape (24 layers in 48 slots) and is
+    # accepted on purpose: the engine loads it through the Inkling 2 unit.
+    assert family.ok, family.reason
+    assert "Inkling 2" in family.reason
+    assert "inkling2_loop" in header.reason
 
 
 def test_a_missing_pack_is_built_through_the_injected_builder(tmp_path: Path) -> None:

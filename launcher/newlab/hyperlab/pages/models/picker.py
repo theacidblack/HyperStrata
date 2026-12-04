@@ -234,7 +234,7 @@ class GgufPickerScreen(ModalScreen[str | None]):
             PromptScreen(
                 "GGUF path",
                 "",
-                "Type one model file. Only the three families may be added.",
+                "Type one model file. Only the four families may be added.",
             ),
             self._typed_answer,
         )

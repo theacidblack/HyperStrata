@@ -102,6 +102,65 @@ def needs_native_template(arch) -> bool:
     return NATIVE_TEMPLATE.get(family(arch), False)
 
 
+# The token ids each family ends a reply on beyond what its tokenizer names (a generation config's stop ids).
+# Qwen4's generation config stops on both <|endoftext|> 248044 and <|im_end|> 248046.  Every other family has no
+# row: its stop set stays whatever its own tokenizer says, unchanged by this table.
+FAMILY_STOP_IDS = {
+    "qwen4": (248044, 248046),
+}
+
+
+def family_stop_ids(arch, special_ids=None) -> tuple:
+    """The stop token ids the family itself adds: its row, plus the ids its GGUF names.
+
+    Empty for every family without a row (their stop set is their tokenizer's).  The GGUF's own
+    `tokenizer.ggml.eos_token_id` and the generation-config ids it carries are read as well, so a file that
+    names its stops keeps them; the row still carries the family's two, so neither is ever lost.
+    """
+    row = FAMILY_STOP_IDS.get(family(arch))
+    if not row:
+        return ()
+    found = set(row)
+    md = special_ids or {}
+    for key in ("tokenizer.ggml.eos_token_id", "generation_config.eos_token_id",
+                "qwen4exp.generation_config.eos_token_id"):
+        value = md.get(key)
+        if isinstance(value, int):
+            found.add(value)
+    return tuple(sorted(found))
+
+
+# The environment switches that change a family's mechanism away from its default.  A request answered while one
+# is set is logged once, naming it and its value, so an answer is never silently produced by a different
+# mechanism.  `off` maps each value that changes the mechanism to what it selects; a value that does not (the
+# engine's own fallback) leaves no line.
+MECHANISM_SWITCHES = {
+    "qwen4": (
+        {"name": "STRATA_QWEN4_PLE", "default": "on",
+         "off": {"0": "per-layer embedding off", "off": "per-layer embedding off"}},
+        {"name": "STRATA_QWEN4_QSA", "default": "1",
+         "off": {"0": "sparse indexer off, dense", "2": "mask at any length (A/B)",
+                 "3": "mask kernel, dense selection (A/B)"}},
+    ),
+}
+
+
+def mechanism_note(arch, env) -> str | None:
+    """One line naming the family's mechanism switches set away from their default, or None.
+
+    None for a family with no switch rows, and for a family whose switches are all at their default.  The
+    line's text is the switches and their values, in the row's order.
+    """
+    fam = family(arch)
+    changed = []
+    for sw in MECHANISM_SWITCHES.get(fam, ()):
+        value = str((env or {}).get(sw["name"]) or "").strip()
+        meaning = sw["off"].get(value)
+        if value and value != sw["default"] and meaning:
+            changed.append(f"{sw['name']}={value} ({meaning})")
+    return f"{fam} mechanism: " + ", ".join(changed) if changed else None
+
+
 # the API's model name per family when the config names none
 FAMILY_MODEL_NAMES = {
     "qwen36": "qwen3.6-35b-a3b",

@@ -1324,6 +1324,15 @@ class Service:
         self.counter = None                               # counter_for(): ((config, mtime), its counting Service)
         self._read_tokenizer(tokenizer)
 
+    def add_family_stop_ids(self, tokenizer=None) -> None:
+        """Add the stop ids a family ends on beyond its tokenizer's (the rows in serve/archs.py).
+
+        A family with no row adds nothing, so its stop set stays exactly its tokenizer's.  Called again once
+        the model's architecture is known, because a Service is built before its run config's arch is set.
+        """
+        tok = self.tok if tokenizer is None else tokenizer
+        self.stop_ids |= set(archs.family_stop_ids(self.model_arch, getattr(tok, "special_ids", None)))
+
     def _read_tokenizer(self, tokenizer) -> None:
         """What the model's tokenizer says of the model: the texts that stay text inside a message, the tokens that
         end a reply, and how it writes a tool call."""
@@ -1340,6 +1349,7 @@ class Service:
         # GGUF's eos, eot and eom): what it ends a slot's reply on.  The model-specific stops added below are not.
         if self.stop_ids:
             self.engine.eos_ids = frozenset(self.stop_ids)
+        self.add_family_stop_ids(tokenizer)              # serve/archs.py's rows: Qwen4 stops on both end tokens
         # the tokenizer's own tokens under the names a template knows them by (Gemma's starts with bos_token)
         special = getattr(tokenizer, "special_ids", None) or {}
         self.template_tokens = {name: tokenizer.decode([special[key]]) for name, key in (
@@ -2976,6 +2986,11 @@ class Service:
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
+        # a family switch set away from its default changes the mechanism this answer is produced by: say so once
+        # per request, rather than answering silently with the other path
+        mechanism = archs.mechanism_note(self.model_arch, os.environ)
+        if mechanism:
+            console.event(status_line("warn", mechanism, console.rich()))
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
         defaults = {**model_card_sampling(self.model_arch, thinking), **self.sampling_defaults, **self.shared}
@@ -5635,6 +5650,7 @@ def main() -> int:
                   sampling_defaults=sampling_defaults)
     stopping["svc"] = svc                               # from here a SIGTERM ends the engine and the vision encoder
     svc.model_arch = cfg.get("arch") or None
+    svc.add_family_stop_ids()                           # the arch is known only now: its stop row applies here
     svc.overrides, svc.cfg_overrides = overrides, cfg_overrides
     svc.apply_settings(settings)
     svc.tick = tick_seconds(a.tick if a.tick is not None else cfg.get("tick", 1))

@@ -25,6 +25,36 @@ and the repo rules in `../AGENTS.md` still apply; this page is the local, specif
 7. Dead code is deleted in the change that makes it dead, not commented out and not left behind a
    flag nobody sets.
 
+## Sharing
+
+17. Duplication is cheaper than coupling. A shared file is a blast radius: one edit there is an edit
+    in four engines, and it will break the one nobody was looking at. Copy code into a container
+    freely; two containers may hold near-identical files and diverge when their models need it.
+18. The only files meant to stay shared are the ones that are truly invariant: the GGUF reader, the
+    platform shims, the conversation store, the serve protocol, the host and the registry. If one
+    arch needs to change even one of those, fork it into the container and say so; the shared copy
+    stays for the arches that did not need the change.
+19. Shared kernels are not sacred. `kernels.cu`, `mmq*`, `fattn*`, `cpu_experts`, `spill` and
+    `vision` are shared because they happen to be used by more than one arch today, not because
+    they must be. When an arch needs a different shape, tile, quant path or precision, it gets its
+    own copy and tunes it. Never slow one arch to keep a shared kernel serving all.
+
+## Freeze and guard
+
+20. Tune an arch to its target, then freeze it. A frozen arch is not re-measured by hand on every
+    change; it is guarded by a pinned bench that fails if its number moves. Tuning moves to the next
+    arch.
+21. A change inside one container runs only that container's tests and its pinned bench. The other
+    arches are not re-run, because nothing of theirs changed - that is the point of the boundary.
+22. A change in a shared file runs the pinned bench of every arch that links it. That is the cost of
+    sharing, which is why the shared layer stays small and why forking into a container is the
+    normal answer.
+23. Each container keeps its own `BENCH.md`: the pinned numbers, the binary and the date they were
+    measured, and the prompt and config. PENDING until measured, never guessed. The guard compares
+    live against pinned and reports the delta.
+24. The aim is a small set - a handful of engines, each at its best, each guarded. Not a fleet that
+    must be re-tuned together.
+
 ## Performance
 
 8. A change inside one arch must leave the other three unchanged in behaviour and in speed. If it

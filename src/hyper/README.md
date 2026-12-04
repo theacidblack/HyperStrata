@@ -21,6 +21,33 @@ inside one may change how another performs.
 The containers meet at exactly two places: the `Engine` virtual interface, and one registry row per
 layer. There is no third door.
 
+## Shared files are a blast radius
+
+Duplication is allowed and often preferred. Two containers may hold near-identical copies of a
+kernel, and they may diverge the moment their models need different shapes, tiles, quants or
+precision. A shared file is a blast radius: a change there lands in four engines at once, including
+the one nobody was testing.
+
+So the shared layer is deliberately thin, and every file in it earns its place by being invariant:
+the GGUF reader, the platform shims, the conversation store, the serve protocol, the host and the
+registry. Everything else - kernels, expert cache, staging, loss scaling, vision glue - starts
+shared only because it happens to be used twice today, and moves into a container the first time one
+arch needs it to behave differently. When that happens, copy it, do not parameterise it.
+
+The test is simple: if a change for one arch could slow another, the file is too shared.
+
+## Freeze and guard
+
+A container is finished when it hits its target, and finished means guarded, not forgotten. Each
+container keeps a `BENCH.md` with its pinned numbers, the binary and date, the prompt and the config.
+A pinned bench fails if the number moves. Then tuning moves to the next container.
+
+The rule that makes this safe: a change inside one container runs only that container's tests and
+bench. A change in a shared file runs the bench of every container that links it - which is exactly
+why the shared layer stays small, and why copying a file into a container is the normal answer
+rather than a last resort. The target set is a handful of engines, each at its best, each guarded;
+not a fleet that has to be re-tuned together.
+
 ## Why
 
 - **Performance isolation.** Each arch is tuned for one model. A change made to make Qwen4 faster
@@ -44,7 +71,7 @@ per-arch prefix instead of a directory:
 | Qwen3.6 | `qwen35.cpp`, `qwen35.hpp` |
 | Flint | `flint.cpp`, `flint.hpp` |
 | Inkling 2 | `inkling2.cpp`, `inkling2.hpp`, `inkling2.cu`, `inkling2_kernels.hpp` |
-| Qwen4 | `qwen4.cpp`, `qwen4.hpp`, `qwen4_hyper*` family: `qwen4_hc`, `qwen4_ple`, `qwen4_ple_block`, `qwen4_qsa`, `qwen4_attend_mask`, `qwen4_gdn`, `qwen4_mtp`, `qwen4_layout`, `qwen4_math` |
+| Qwen4 | `qwen4.cpp`, `qwen4.hpp`, and its helper files: `qwen4_hc`, `qwen4_ple`, `qwen4_ple_block`, `qwen4_qsa`, `qwen4_attend_mask`, `qwen4_gdn`, `qwen4_mtp`, `qwen4_layout`, `qwen4_math` |
 
 Shared today: `engine.cpp/.hpp`, `main.cpp`, `kernels.cu`, `mmq*`, `fattn*`, `cpu_experts.*`,
 `spill.*`, `vision.*`, `conversations.*`, `runtime.hpp`, and the host tests.

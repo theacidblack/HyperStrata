@@ -48,6 +48,26 @@ that arch rather than to a feature you saw once.
 - The engine refuses a card whose major is above every compiled SASS major, and a driver older than
   the CUDA runtime the build was made with. `STRATA_ALLOW_PTX_JIT=1` allows the card with a warning.
 
+### Modular layout
+
+Each arch owns a directory, and that directory holds everything the arch needs: its unit, its
+kernels, its KV and loader code, its flags and constants, and its tests. It builds as its own
+target inside `hyper.exe`. The shared layer holds host, registry, kernels that more than one unit
+calls, platform, the GGUF reader, the conversation store, vision and the protocol - nothing else.
+
+- No god files. One responsibility per file; a file that gains a second one is split in the same
+  change, not later.
+- No arch includes another arch's header, and no shared file names an arch except through the one
+  registry row.
+- A change in one arch must leave the other three's behaviour and speed untouched. If it cannot,
+  the change belongs in the shared layer and is measured on all four.
+- Per-arch is allowed to mean per-arch everything: device lanes, quant paths, batch shapes, tuning
+  constants, drafter policy. Do not unify two arches for tidiness.
+- Duplication is preferred over sharing. A shared file is a blast radius: copy it into the arch that
+  needs to change it, let the copies diverge, and leave the shared copy alone for the arches that
+  did not. Shared kernels are not sacred.
+- The server and the lab carry a row per arch and no per-arch logic.
+
 ### Arch isolation
 
 One change belongs to one arch. This is not a style note; it is the support model.

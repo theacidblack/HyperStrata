@@ -74,9 +74,9 @@ and maps both to the Inkling 2 unit (`src/hyper/engine.cpp` line 1940), the serv
 (`root_layout_`, line 63). The loop file declares `block_count` as its physical layer count and
 carries `loop.start`, `loop.end`, `loop.count` and `loop.gate_rank`; the root file declares
 `block_count` as the cache-slot count. A loop core wider than two blocks, a varying pass count or a
-`block_count` that disagrees with those keys is refused at load (`inkling2.cpp` lines 127-136). The
-legacy lab refuses the `inkling2_loop` string by owner decision
-(`launcher/legacy/lab/archs.ps1` line 150); the new lab scans and launches it.
+`block_count` that disagrees with those keys is refused at load (`inkling2.cpp` lines 127-136). All
+four registry tables - engine, server, legacy lab and new lab - accept the string, and a parity
+test pins that they agree.
 
 The same rule covers any future family-specific feature. A feature belongs to the family that
 declares it in its own GGUF: a fine-tune of that family inherits the feature unchanged, and a

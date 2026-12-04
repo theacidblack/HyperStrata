@@ -12,18 +12,6 @@
 namespace strata::poly::qwen4 {
 namespace {
 
-__device__ __forceinline__ bool block_selected(const int32_t* sel, int n, int32_t b) {
-    int lo = 0, hi = n - 1;
-    while (lo <= hi) {
-        const int mid = (lo + hi) >> 1;
-        const int32_t v = sel[mid];
-        if (v == b) return true;
-        if (v < b) lo = mid + 1;
-        else hi = mid - 1;
-    }
-    return false;
-}
-
 __device__ __forceinline__ float warp_sum(float v) {
     for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
     return v;
@@ -47,10 +35,12 @@ __global__ void attend_mask_q4_kernel(const float* __restrict__ q, const uint8_t
     const float* base = q + ((size_t) row * (size_t) n_head + (size_t) h) * (size_t) D;
     const int64_t here = pos + row;
     const int32_t* sel = sel_block + (size_t) row * (size_t) sel_stride;
-    int n_sel = 0;
-    while (n_sel < sel_stride && sel[n_sel] >= 0) ++n_sel;
-    const bool dense = n_sel == 0;   // no selection: the whole causal prefix, the dense answer
     const int64_t t_first = sel_tail[2 * (size_t) row], t_last = sel_tail[2 * (size_t) row + 1];
+    // Walk the selection, not the prefix: the visible positions are the selected complete blocks plus the
+    // trailing block, in ascending order.  Dense rows and any selection the walk cannot reproduce (see
+    // AttendMaskWalk) keep the old per-position scan.
+    AttendMaskWalk walk;
+    walk.init(sel, sel_stride, here, t_first, t_last);
 
     const size_t krow = (size_t) (n_kv * D / 2);          // quants bytes of one cache row
     const size_t srow = (size_t) (n_kv * D / 32);         // scales of one cache row
@@ -62,16 +52,7 @@ __global__ void attend_mask_q4_kernel(const float* __restrict__ q, const uint8_t
 #pragma unroll
     for (int i = 0; i < kPer; ++i) acc[i] = 0.f;
 
-    for (int64_t p = 0; p <= here; ++p) {
-        bool take;
-        if (dense) {
-            take = true;
-        } else if (p >= t_first && p <= t_last) {
-            take = true;
-        } else {
-            take = block_selected(sel, n_sel, (int32_t) (p >> 2));
-        }
-        if (!take) continue;
+    for (int64_t p; walk.next(p);) {
         const size_t kb = (size_t) p * krow + kstride;
         const size_t sb = (size_t) p * srow + sstride;
         float dot = 0.f;

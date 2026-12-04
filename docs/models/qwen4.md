@@ -221,6 +221,30 @@ MTP extra set (block 40 only, `FACTS.md` 120-125):
 - Activation: SwiGLU in the MoE, SiLU in the conv and the gate path; the delta-net output gate is sigmoid
   (section 4). Norm: RMS, eps 1e-6, grouped per stream for the hyper-connections.
 
+## Confirmed against the reference implementations
+
+The model's own config and two independent implementations that accept the same GGUF agree on the
+following. Each is a property of the model, not a local choice, and each produces fluent wrong
+output if a port gets it wrong.
+
+- Router: softmax over all 256 experts, take the top 8, then divide the eight weights by their sum
+  so they add to one. There is no expert bias and no bias term to subtract.
+- Shared expert: a separate scalar gate, `sigmoid(ffn_gate_inp_shexp . x)`, multiplies the shared
+  expert's output before it joins the routed sum.
+- PLE hash: for each head, `mixed` is the 64-bit XOR of `token * multiplier` over the n-gram
+  (bigram for heads 0-7, trigram for heads 8-15), and the row is `mixed % head_vocab + head_offset`.
+  The arithmetic wraps at 64 bits. The three multipliers and the 16 head ranges are stored in the
+  file; the multipliers are 13-digit odd values and must not be truncated to 32 bits. An EOS at t-1
+  replaces both t-1 and t-2, so both read as EOS.
+- PLE convolution: depthwise, kernel 4 with dilation 3, taps at offsets 0, 3, 6, 9. One RMS norm
+  per hyper-connection stream, not one over the joined 8192-wide vector. The block output is the
+  gated value plus `silu` of the convolved, normed gated value, `v + silu(norm(conv(v)))`.
+- Indexer: keys are mean-pooled over the compression ratio of 4 before RMSNorm and before RoPE, and
+  the pooled key is rotated at the block's first position. The score is the unweighted rectified
+  sum: per-head dot, ReLU, sum over the 4 heads. Selection keeps the top 512 complete blocks plus
+  the trailing partial block. Query and pooled key rotate with the NEOX pairing `(p, p + rotary/2)`,
+  not `(2p, 2p+1)`; the engine's extra `1/sqrt(128)` is uniform and cannot reorder a selection.
+
 ## Full tensor inventory
 
 Every tensor in the file, grouped by role, with the instance count and the bytes of one instance computed
@@ -430,11 +454,12 @@ This table is part of the model. No lookup flag reads it or changes it.
 - Context: `qwen4exp.context_length` 1,048,576. The engine ships 131072 and never lowers it
   (`FACTS.md` 19; `ROADMAP.md` 123).
 - MTP: present in the file. `qwen4exp.nextn_predict_layers` 1, block 40 carries its own attention, MoE,
-  hyper-connections and six `nextn.*` tensors (`FACTS.md` 33, 117-126). Not implemented in the engine yet:
-  block 40 is loaded but the draft path throws `forward pass is not ported yet (phase 8)`, and `--draft` or
-  `--window` other than 1 is forced off with a warning at load (`qwen4.cpp` 65-71, 882-885; `STATUS.md`
-  58). The published acceptance is about 0.89 at depth 1, 0.68 at 2, 0.48-0.51 at 3, quoted from Unsloth
-  in `R-A-ARCH.md` 712-716; not reproduced here.
+  hyper-connections and six `nextn.*` tensors (`FACTS.md` 33, 117-126). Wired only as a diagnostic
+  arm: block 40 produces guesses, but enabling it writes shared trunk state and changes the answer,
+  so `--draft` and a `--window` other than 1 are forced off with a warning at load (`qwen4.cpp`
+  65-71, 882-885). The published acceptance is about 0.89 at depth 1, 0.68 at 2, 0.48-0.51 at 3,
+  quoted from Unsloth in `R-A-ARCH.md` 712-716. Locally, one guess was accepted 78% of the time and
+  the default window 52%, measured on this rig.
 - Vision: absent from the two shards. No `clip.` or `vision.` metadata key; the only vision-adjacent key
   is `ple.image_token_id` 248056, and the vocab holds 248053 vision_start through 248057 video_pad
   (`R-F-VISION.md` 6-13). Upstream publishes a separate `mmproj-BF16.gguf` of 902,822,144 bytes
@@ -476,11 +501,37 @@ Measured on this rig, 8 GB card and 32 GB RAM unless stated. These are our numbe
 | PLE page, cold | median 197 us, p95 244 us | 2026-12-04, `PERF-HOST-BUDGET.md` 60 |
 
 `STATUS.md` 75-81 also records a 165.8 t/s peak and a 129.2 median from a three-token-a-step panel. The
-page does not say which model or binary those came from, and Qwen4's drafter is not implemented, so they
+page does not say which model or binary those came from, and Qwen4's drafter is not shippable, so they
 are not quoted as Qwen4 numbers here. PENDING attribution.
 
 No 131072-token run exists yet, so there is no 131072 decode number for this family. The family bar in
-`ROADMAP.md` 1-6 is 200 t/s decode; the measured 5.4 t/s is the only decode figure we own.
+`ROADMAP.md` 1-6 is 200 t/s decode; the measured 5.4 t/s is the only 16k decode figure recorded on
+this page.
+
+## Prefill budget
+
+The owner bar is 2000 t/s prefill, a hard order, and 2000 t/s is 0.5 ms a token. The measured
+prefill is 391 t/s (16,012 tokens in 40.9 s), so the gap is 5.1x, not a few percent. The table
+prices each stage against that 0.5 ms budget. It is a budget and a set of measured or derived
+costs, not a promise; a share marked PENDING has no honest number yet.
+
+| stage | budget at 2000 t/s | measured or derived cost |
+| --- | --- | --- |
+| whole prompt, 16,012 tokens | 8.0 s | 40.9 s measured, 391 t/s, 5.1x over |
+| mask kernel, prefix scan before the block walk | 0.5 ms a token | 2-13 ms a token at 131072, derived; 101.6 ms at 131072, measured |
+| mask kernel, block walk after | 0.5 ms a token | 2.0 ms at 131072, 50.6x and bit-identical, measured; per-token share PENDING |
+| host indexer selection, 131072 | the whole budget | 152-610 t/s ceiling by itself: 4.3e10 comparisons and 172 GB copied, 215-860 s derived |
+| PLE page gather, cold and serialised | 0.5 ms a token | 630 us a token = 126%; one cold page 197 us = 39%; ceiling 1,587 t/s |
+| PLE page gather, one call ahead | 0.5 ms a token | 2-3 ms a call, hidden, expected; not measured |
+| GDN sequential chain, no chunked prefill | 0.1-0.3 ms = 20-60% | derived; measured share PENDING |
+
+The mask row is the one measured before-and-after pair at 131072: the block walk removed the prefix scan and left the
+result bit-identical. The indexer row is a ceiling, not a share: while selection runs on the host
+with a copy and a sync per score group, no other stage can move prefill to 2000 t/s. The PLE cold
+figure is one token gather measured at 630.8 us; a whole call issued at once is expected to hide
+it, and that expectation is PENDING. GDN is the smallest of the four and is still 20-60% of a token
+because it has no chunked prefill. No stage has been re-timed together in one run, and nothing in
+this table says the bar is reachable.
 
 ## Tuning and engine development notes
 
@@ -544,12 +595,19 @@ streams the PLE n-gram table from NVMe with no table in RAM (`STATUS.md` 6-32).
   (`STATUS.md` 24).
 - Device block selection 323 us at 32,768 blocks, about 3.6 ms a token across 11 layers (`STATUS.md` 25).
 
+Two limits belong in the status, plainly. The MTP drafter produces guesses, but enabling it writes
+shared trunk state and changes the answer, so it is off; with it on, a run is a diagnostic arm, not
+a lane. The indexer cache is not yet part of a saved conversation above 2048 tokens, so a resume
+there would select blocks from uninitialised pooled keys; a fresh process below 2048 does not show
+it.
+
 PENDING:
 
 - Decode speed. 5.4 t/s against a 200 t/s target; the host budget says the CPU expert path alone is
   about 16 t/s (`STATUS.md` 62; `PERF-HOST-BUDGET.md` 74-80).
 - A run at 131072. Configured and sized, never run (`STATUS.md` 31-32).
-- The MTP drafter, so no tokens-a-step number exists for this family.
+- A shippable MTP drafter: guesses and acceptance exist, but the drafter changes the answer, so no
+  tokens-a-step lane can be claimed.
 - Vision, the archived-prompt test, and the expert dispatcher (`STATUS.md` 56-64).
 - The Qwen4 hit rate and routing skew at 3.5 GiB, and whether one indexer selection can serve a whole
   verify window (`PERF-EXPERT-CEILING.md` 82-86).

@@ -1,0 +1,45 @@
+// src/hyper/qwen4_gdn.hpp - Qwen4's whole gated delta net step in one kernel launch: the four-tap convolution
+// with SiLU, the delta rule over the value heads, and the sigmoid(z) output gate.
+//
+// Today the unit spends three shared CUDA calls on every one of its 30 GDN blocks: conv4_silu(), then gdn_step()
+// (norm, gates, state, out norm), then an axpy that divides out the constant silu(1) gdn_step() was handed and a
+// mul_sigmoid that applies sigmoid(z).  The arithmetic of this file is exactly that sequence's, including the
+// output gate: sigmoid(z), not z * sigmoid(z) (qwen4_math.hpp, HANDOFF.md landmine 2).
+//
+// This is new code: the unit does not call it yet.  The shape it accepts is Qwen4's own: head width 128, any
+// number of value and key heads, four convolution taps.
+#pragma once
+
+#include <cstddef>
+
+namespace strata::poly::qwen4 {
+
+/// The row count at or below which the fused step is the faster path.  Measured with qwen4_gdn_test on the
+/// reference rig (RTX 3070 Ti Laptop, three runs, medians of the fused/chain time ratio): 2.4x at 1 row,
+/// 2.6x at 2, 1.7x at 4, 1.2x at 8, 1.1x at 16, 0.8x at 32, 0.7x at 64.  A decode call carries at most one
+/// window's rows (4), so decode takes the fused path; prefill (many rows) keeps the chain.  The break-even is
+/// rounded towards the chain: 16 rows is only ~1.1x, so it is not claimed.
+inline constexpr int kGdnFusedMaxRows = 8;
+inline constexpr bool gdn_use_fused(int rows) { return rows >= 1 && rows <= kGdnFusedMaxRows; }
+
+/// One GDN block's step for one token span, in one launch.  Arithmetic identical to:
+///   conv4_silu(proj, past, conv_w, qkv, conv_dim, rows, stream, conv_snap, stride, snaps);
+///   gdn_step(qkv, alpha, beta, dt, a, s, ones, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream,
+///            state_snap, stride, snaps);
+///   axpy(out, 1 / kSiluOne, out, rows * n_head * dim, false, stream);
+///   mul_sigmoid(out, z, n_head * dim, rows, n_head * dim, false, stream);
+/// with qkv (the intermediate conv output) never written: `ones` here is the sigmoid(z) gate's own input.
+///
+/// proj: rows x conv_dim conv inputs.  past: three past inputs a convolution channel, oldest first, advanced here
+/// by rows tokens.  conv_w: (4, conv_dim).  alpha, beta: rows x n_head as their projections give them; this
+/// function reads them, it does not overwrite them.  dt, a: n_head (a already -exp(A_log)).  s: n_head * dim * dim,
+/// updated.  z: rows x (n_head * dim), the output gate's input.  o_norm: dim weights, the same for each head.
+/// out: rows x (n_head * dim).  dim must be 128.  conv_snap and state_snap: the conv and delta states as they are
+/// after a token with its bit in `snaps` set, `stride` floats apart, in token order; as gdn_step's snapshots, with
+/// each array's own base.  Null leaves no snapshots.
+void gdn_fused(const float* proj, float* past, const float* conv_w, const float* alpha, const float* beta,
+               const float* dt, const float* a, float* s, const float* z, const float* o_norm, float* out,
+               int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
+               float* conv_snap = nullptr, float* state_snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+
+}  // namespace strata::poly::qwen4

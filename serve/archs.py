@@ -5,7 +5,7 @@ server resolves every architecture through `resolve()` before it looks anything 
 """
 from __future__ import annotations
 
-FAMILIES = ("qwen36", "flint", "inkling2")
+FAMILIES = ("qwen36", "flint", "inkling2", "qwen4")
 
 ALIASES = {
     "qwen35moe": "qwen36",
@@ -14,6 +14,7 @@ ALIASES = {
     "flint": "flint",
     "inkling2": "inkling2",
     "inkling2_loop": "inkling2",
+    "qwen4exp": "qwen4",
 }
 
 
@@ -47,11 +48,15 @@ VISION = {
               "reason": "this model has no picture projector; Flint reads text only"},
     # Inkling 2: the inkling2v projector (tools/vision/patch-inkling2v), in its mmproj-BF16 file
     "inkling2": {"projector": "inkling2v", "file": "mmproj-BF16.gguf", "reason": None},
+    # Qwen4-35B-A3B: this port is text only; no projector is wired for its architecture yet
+    "qwen4": {"projector": None, "file": None,
+              "reason": "this model has no picture path; qwen4exp reads text only"},
 }
 
 # A GGUF arch inside a family that reads no pictures of its own: the engine's `sees()` is false for it.
 NO_VISION_ARCHS = {
     "clover_moe": "this model has no picture path; clover_moe reads text only",
+    "qwen4exp": "this model has no picture path; qwen4exp reads text only",
 }
 
 
@@ -72,7 +77,7 @@ def vision_support(arch):
 
 
 # how each family writes a tool call (serve/frontend.py's OutputParser)
-CALL_FORMATS = {"qwen36": "function", "flint": "glm_style", "inkling2": "inkling"}
+CALL_FORMATS = {"qwen36": "function", "flint": "glm_style", "inkling2": "inkling", "qwen4": "function"}
 
 
 def call_format(arch):
@@ -84,7 +89,7 @@ def call_format(arch):
 # so it may stand in for a Qwen model only.  A family marked True here has no Qwen-style fallback: when neither
 # its GGUF nor its tokenizer pack carries a native template, the start is refused instead of silently rendering
 # the request with another model's turns.
-NATIVE_TEMPLATE = {"qwen36": False, "flint": True, "inkling2": True}
+NATIVE_TEMPLATE = {"qwen36": False, "flint": True, "inkling2": True, "qwen4": False}
 
 
 def needs_native_template(arch) -> bool:
@@ -102,6 +107,7 @@ FAMILY_MODEL_NAMES = {
     "qwen36": "qwen3.6-35b-a3b",
     "flint": "flint-40b-a2.5b",
     "inkling2": "inkling-2-mini",
+    "qwen4": "qwen4-35b-a3b",
 }
 
 
@@ -115,6 +121,7 @@ MODEL_CARD_SAMPLING = {
     # no model-card values are recorded for these families yet, so the request/config value wins
     "flint": {},
     "inkling2": {},
+    "qwen4": {},
 }
 
 

@@ -147,15 +147,20 @@ GPT4O_PATTERN = (
 
 PRE_PATTERNS = {"glm4": GLM4_PATTERN, "glm5": GLM4_PATTERN,   # every other name: QWEN35_PATTERN, as before
                 "gemma4": GEMMA4_PATTERN, "lfm2": GLM4_PATTERN, "kolibri1": QWEN2_PATTERN,
-                "inkling2": GPT4O_PATTERN}
+                "inkling2": GPT4O_PATTERN, "qwen4": QWEN35_PATTERN}
 PRE_SEQUENCES = {"joyai-llm": DEEPSEEK3_SEQUENCE, "deepseek-v3": DEEPSEEK3_SEQUENCE, "flint": FLINT_SEQUENCE}
-IGNORE_MERGES = ("glm4", "glm5", "lfm2", "inkling2")
+# ignore_merges is not a GGUF key: it is a property of the PRE-TOKENIZER, not of a model.  A pre value in
+# this set treats a piece that is a token as a whole as that token, without running the merges.  Keyed by
+# pre name, so a finetune that declares one of these pre values inherits the rule without a row of its own.
+IGNORE_MERGES = ("glm4", "glm5", "lfm2", "inkling2", "qwen4")
 RAW = ("gemma4",)                      # vocabularies of UTF-8 pieces
 MODELS = {"gpt2": None, "gemma4": "gemma4"}   # tokenizer.ggml.model -> the pre-tokenizer it implies, if any
 
-# A GGUF that omits tokenizer.ggml.pre still names its architecture.  These are the only
-# architectures this engine runs, so the pre-tokenizer is inferred from the family rather than
-# guessed as Qwen's.  An unknown architecture refuses: inventing a split changes the token ids.
+# A GGUF header that predates tokenizer.ggml.pre still names its architecture.  This map is only a
+# fallback for such an old header and for an already-built pack whose tokenizer.json lacks "pre".  When
+# the GGUF carries tokenizer.ggml.pre (every current model does) that value wins and this table is never
+# consulted, so a finetune with a new architecture string but the same tokenizer needs no row here.
+# An unknown architecture with no declared pre refuses: inventing a split changes the token ids.
 ARCH_PRE = {"qwen35moe": "qwen35", "clover_moe": "qwen35", "tiel36": "qwen35",
             "flint": "flint", "inkling2": "inkling2"}
 

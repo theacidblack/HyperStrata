@@ -12,7 +12,7 @@ SERVER = Path(__file__).with_name("server.py")
 
 
 def test_canonical_set():
-    assert set(FAMILIES) == {"qwen36", "flint", "inkling2"}
+    assert set(FAMILIES) == {"qwen36", "flint", "inkling2", "qwen4"}
 
 
 def test_every_alias_resolves_to_a_family():
@@ -31,7 +31,8 @@ def test_default_arch():
 
 
 def test_call_formats_per_family():
-    assert CALL_FORMATS == {"qwen36": "function", "flint": "glm_style", "inkling2": "inkling"}
+    assert CALL_FORMATS == {"qwen36": "function", "flint": "glm_style", "inkling2": "inkling",
+                            "qwen4": "function"}
     assert call_format("qwen35moe") == "function"
     assert call_format("clover_moe") == "function"
     assert call_format("flint") == "glm_style"

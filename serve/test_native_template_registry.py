@@ -16,11 +16,12 @@ from serve.archs import FAMILIES, NATIVE_TEMPLATE, needs_native_template
 
 class RegistryFact(unittest.TestCase):
     def test_one_explicit_row_per_family(self):
-        self.assertEqual(NATIVE_TEMPLATE, {"qwen36": False, "flint": True, "inkling2": True})
+        self.assertEqual(NATIVE_TEMPLATE,
+                         {"qwen36": False, "flint": True, "inkling2": True, "qwen4": False})
         self.assertEqual(set(NATIVE_TEMPLATE), set(FAMILIES))
 
     def test_family_names_and_aliases_resolve_through_the_registry(self):
-        for alias in ("qwen36", "qwen35moe", "clover_moe", "tiel36"):
+        for alias in ("qwen36", "qwen35moe", "clover_moe", "tiel36", "qwen4exp"):
             self.assertFalse(needs_native_template(alias), alias)
         for alias in ("flint", "inkling2"):
             self.assertTrue(needs_native_template(alias), alias)

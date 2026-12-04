@@ -397,6 +397,11 @@ class PreFromMetadata(unittest.TestCase):
     def test_a_declared_pre_wins(self):
         self.assertEqual(ST.pre_from_metadata({"tokenizer.ggml.pre": "flint"}, "gpt2"), "flint")
 
+    def test_a_declared_pre_beats_an_unknown_architecture(self):
+        # a finetune with a new arch string and the same tokenizer needs no new row: the GGUF says qwen4
+        md = {"general.architecture": "a-finetune-never-seen", "tokenizer.ggml.pre": "qwen4"}
+        self.assertEqual(ST.pre_from_metadata(md, "gpt2"), "qwen4")
+
     def test_a_gemma_tokenizer_implies_its_pre(self):
         self.assertEqual(ST.pre_from_metadata({}, "gemma4"), "gemma4")
 

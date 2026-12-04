@@ -26,7 +26,7 @@ class FamilyName(unittest.TestCase):
     def test_old_configs(self):
         self.assertEqual(default_model_name({}), "qwen3.6-35b-a3b")
         self.assertEqual(default_model_name({"arch": "something-else"}), "qwen3.6-35b-a3b")
-        self.assertEqual(set(FAMILY_MODEL_NAMES), {"qwen36", "flint", "inkling2"})
+        self.assertEqual(set(FAMILY_MODEL_NAMES), {"qwen36", "flint", "inkling2", "qwen4"})
         self.assertEqual(FAMILY_MODEL_NAMES["qwen36"], "qwen3.6-35b-a3b")
 
 

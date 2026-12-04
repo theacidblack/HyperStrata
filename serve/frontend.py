@@ -62,6 +62,7 @@ class ChatTemplate:
         env.filters["from_json"] = json.loads           # a template may read a call's arguments with it
         env.globals["raise_exception"] = raise_exception
         self.source = source
+        self.effort = effort_spec(source)       # the template's own levels and default, or None (see effort_spec)
         # transformers' {% generation %} marks the assistant's text for training; here it is a
         # block that always renders
         source = re.sub(r"({%-?\s*)endgeneration(\s*-?%})", r"\1endif\2", source)
@@ -143,32 +144,98 @@ def _text_of(content) -> str:
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
 
-# Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
-# enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
+# Thinking levels.  A template that declares its own level list (the Qwen3.8 and Qwen4 templates write one
+# in a `reasoning_effort not in (...)` guard) decides both the accepted levels and the default; see
+# effort_spec().  A template that declares no such list (Flint, Inkling 2, the Qwen3.8 fine-tune pack) has
+# no list to read, so this table is kept as the exact fallback: the same spellings, the same ids, as before.
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
           "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
+# The names a template may declare as a thinking level, in the order an error message lists them.
+LEVEL_NAMES = ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "maximum")
+_LEVEL_SET = frozenset(LEVEL_NAMES)
+_GUARD_RE = re.compile(r"not\s+in\s*[\(\[]([^\)\]]*)[\)\]]")
+_LITERAL_RE = re.compile(r"['\"]([a-z]+)['\"]")
+_DEFAULT_RE = re.compile(r"reasoning_effort\s*\|\s*default\(\s*['\"]([a-z]+)['\"]")
+_SET_DEFAULT_RE = re.compile(r"set\s+reasoning_effort\s*=\s*['\"]([a-z]+)['\"]")
 
-def effort_kwargs(value) -> dict:
-    """A reasoning effort as given by a client -> the template's kwargs.  Unknown values are a 400, not a crash."""
+
+def effort_spec(source: str | None) -> dict | None:
+    """The thinking levels a template declares and its own default, read from the template source itself.
+
+    A template with `reasoning_effort not in ('xhigh', 'high', 'low', 'off')` declares exactly those levels:
+    a request outside the list is refused.  Its default is the value in `reasoning_effort|default('high')`
+    or `set reasoning_effort = 'high'`.  Returns None when the template declares no explicit list; the
+    caller then keeps the old EFFORT table unchanged.
+    """
+    if not source:
+        return None
+    levels: list[str] = []
+    for m in _GUARD_RE.finditer(source):
+        names = [n for n in _LITERAL_RE.findall(m.group(1)) if n in _LEVEL_SET]
+        if len(names) >= 2:
+            levels = names
+            break
+    if not levels:
+        return None
+    m = _DEFAULT_RE.search(source) or _SET_DEFAULT_RE.search(source)
+    default = m.group(1) if m and m.group(1) in _LEVEL_SET else levels[0]
+    return {"levels": tuple(levels), "default": default}
+
+
+def _known_level(spec: dict, key: str) -> str | None:
+    """A client spelling resolved into the template's own levels, or None when the template has no such level."""
+    levels = spec["levels"]
+    if key in levels:
+        return key
+    alias = EFFORT.get(key)
+    if alias and alias in levels:
+        return alias
+    # #728: `high` means the top level on templates that spell it `xhigh`.
+    if key == "high" and "xhigh" in levels:
+        return "xhigh"
+    return None
+
+
+def effort_kwargs(value, spec: dict | None = None) -> dict:
+    """A reasoning effort as given by a client -> the template's kwargs.
+
+    `spec` is the model's own template spec (ChatTemplate.effort, from effort_spec); with it the accepted
+    levels and the default are the template's.  Without one, the old EFFORT table applies unchanged.
+    Unknown values are a 400, not a crash.
+    """
     if value is None or value == "":
-        return {}
+        return {"reasoning_effort": spec["default"]} if spec else {}
     if value is False:
         return {"enable_thinking": False}
     key = str(value).strip().lower()
-    if key not in EFFORT:
-        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
-    level = EFFORT[key]
-    return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
+    if spec is None:
+        if key not in EFFORT:
+            raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
+        level = EFFORT[key]
+        return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
+    if key in ("none", "off", "minimal", "disabled", "false"):
+        return {"enable_thinking": False}
+    level = _known_level(spec, key)
+    if level is None:
+        names = [n for n in LEVEL_NAMES if n in spec["levels"] or n == "off"]
+        use = ", ".join(names[:-1]) + (" or " + names[-1] if len(names) > 1 else "")
+        raise ValueError(f"unknown reasoning effort {value!r}: use {use}")
+    return {"reasoning_effort": level}
 
 
-def budget_effort(tokens) -> dict:
-    """Anthropic's thinking budget (budget_tokens) -> a level: under 2K low, under 8K medium, else high."""
+def budget_effort(tokens, spec: dict | None = None) -> dict:
+    """Anthropic's thinking budget (budget_tokens) -> a level: under 2K low, under 8K medium, else high.
+
+    With a template spec, a level the template does not declare is raised to the nearest one it does."""
     try:
         n = int(tokens)
     except (TypeError, ValueError):
         return {}
-    return {"reasoning_effort": "low" if n < 2048 else "medium" if n < 8192 else "xhigh"}
+    level = "low" if n < 2048 else "medium" if n < 8192 else "xhigh"
+    if spec and level not in spec["levels"]:
+        level = _known_level(spec, level) or _known_level(spec, "high") or spec["default"]
+    return {"reasoning_effort": level}
 
 
 def _has_image(content) -> bool:
@@ -553,7 +620,7 @@ def tool_arguments(raw) -> dict:
     return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, spec=None) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
@@ -586,14 +653,14 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
     given = req.get("reasoning_effort")
     # `false` is a level (thinking off, effort_kwargs): an `or` between the two fields dropped it
-    kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort")))
+    kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort"), spec))
     # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
     ctk = req.get("chat_template_kwargs") or {}
     for k, v in ctk.items():
         if k == "enable_thinking" and not v:
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
-            kwargs.update(effort_kwargs(v))
+            kwargs.update(effort_kwargs(v, spec))
     # #25: earlier turns keep their thinking (Qwen3.6's template), as llama.cpp's --chat-template-kwargs passes it
     if isinstance(ctk.get("preserve_thinking"), bool):
         kwargs["preserve_thinking"] = ctk["preserve_thinking"]
@@ -629,7 +696,7 @@ def pin_billing_stamp(system: str) -> str:
     return "".join(s)
 
 
-def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, think_unasked: bool = True, spec=None) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders a request without "thinking" or a budget without thinking, whatever its effort (#278, the config's
@@ -699,9 +766,9 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         # reasoning_budget_tokens (#123) asks for thinking, so it thinks as before.
         kwargs["enable_thinking"] = False
     elif effort:
-        kwargs.update(effort_kwargs(effort))
+        kwargs.update(effort_kwargs(effort, spec))
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
-        kwargs.update(budget_effort(thinking["budget_tokens"]))
+        kwargs.update(budget_effort(thinking["budget_tokens"], spec))
     return _answers_in_call_order(_env_to_user(_late_system_to_user(messages))), tools, kwargs
 
 

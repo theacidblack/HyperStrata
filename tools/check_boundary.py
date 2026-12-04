@@ -68,15 +68,15 @@ LIVE_CMAKE_ROOT = "hyper"
 # calls), so they stay warnings; a versioned name is an architecture and is checked hard.
 UNPORTED_ARCH_STRONG = re.compile(
     r"\b(gemma[0-9]+|glm[0-9]+(?:-[a-z0-9]+)?|deepseek[0-9]*(?:[-_][a-z0-9]+)?"
-    r"|lfm2(?:moe|\.?[0-9]+)|qwen4exp|kolibri[0-9]*)\b")
+    r"|lfm2(?:moe|\.?[0-9]+)|kolibri[0-9]*)\b")
 UNPORTED_ARCH_WEAK = re.compile(r"\b(gemma|glm|lfm2)\b")
 COMMENT_PREFIXES = ("//", "#", "/*", "*", "--", "<!--", ";", '"""', "'''")
 
 # ---- isolation ----------------------------------------------------------------
 # The three canonical families, and the arch name the engine uses for each.
-FAMILIES = ("qwen36", "flint", "inkling2")
-CANONICAL_ARCH = {"qwen36": "qwen35moe", "flint": "flint", "inkling2": "inkling2"}
-ARCH_WORDS = ("qwen35moe", "clover_moe", "tiel36", "flint", "inkling2_loop", "inkling2")
+FAMILIES = ("qwen36", "flint", "inkling2", "qwen4")
+CANONICAL_ARCH = {"qwen36": "qwen35moe", "flint": "flint", "inkling2": "inkling2", "qwen4": "qwen4exp"}
+ARCH_WORDS = ("qwen35moe", "clover_moe", "tiel36", "flint", "inkling2_loop", "inkling2", "qwen4exp")
 ARCH_RE = re.compile(r"\b(" + "|".join(sorted(ARCH_WORDS, key=len, reverse=True)) + r")\b", re.I)
 ISOLATION_DIRS = ("src/hyper", "serve", "launcher/lab")
 ISOLATION_SUFFIXES = {".py", ".cpp", ".hpp", ".h", ".cu", ".cuh", ".ps1", ".json"}
@@ -90,11 +90,15 @@ ISOLATION_UNITS = {
     "src/hyper/inkling2.cu",
     "src/hyper/inkling2.hpp",
     "src/hyper/inkling2_kernels.hpp",
+    "src/hyper/qwen4.cpp",
+    "src/hyper/qwen4.hpp",
+    "src/hyper/qwen4_layout.hpp",
     "serve/archs.py",
-    "launcher/lab/archs.ps1",
+    "launcher/legacy/lab/archs.ps1",
     "launcher/presets.json",
 }
-REGISTRIES = ("src/hyper/engine.cpp", "serve/archs.py", "launcher/lab/archs.ps1")
+REGISTRIES = ("src/hyper/engine.cpp", "serve/archs.py", "launcher/legacy/lab/archs.ps1",
+              "launcher/newlab/hyperlab/services/models.py", "launcher/newlab/hyperlab/services/archs.py")
 
 
 def norm(path: Path, root: Path) -> str:
@@ -367,8 +371,8 @@ def parse_lab_archs(path: Path) -> tuple[list, list, list, list, str | None]:
     archs = [a for block in re.findall(r"Archs\s*=\s*@\(([^)]*)\)", text) for a in _quoted(block)]
     presets = re.findall(r'PresetFamily\s*=\s*"([^"]+)"', text)
     aliases = [a for block in re.findall(r"PresetAliases\s*=\s*@\(([^)]*)\)", text) for a in _quoted(block)]
-    if len(families) != 3:
-        return families, archs, presets, aliases, f"{len(families)} Family rows, expected 3"
+    if len(families) != 4:
+        return families, archs, presets, aliases, f"{len(families)} Family rows, expected 4"
     return families, archs, presets, aliases, None
 
 
@@ -379,8 +383,8 @@ def parse_engine_table(text: str) -> tuple[list, list, str | None]:
         return [], [], "no kFamilies or kArchNames table"
     desc_archs = re.findall(r'\{"([^"]+)"', desc.group(1))
     pairs = re.findall(r'\{"([^"]+)",\s*Family::(\w+)\}', names.group(1))
-    if len(desc_archs) != 3:
-        return desc_archs, pairs, f"{len(desc_archs)} family rows, expected 3"
+    if len(desc_archs) != 4:
+        return desc_archs, pairs, f"{len(desc_archs)} family rows, expected 4"
     return desc_archs, pairs, None
 
 
@@ -397,9 +401,9 @@ def isolation_check(root: Path) -> list[str]:
     if err:
         out.append(f"  serve/archs.py:1: {err}")
     lab_fams, lab_archs, lab_presets, lab_aliases, lab_err = parse_lab_archs(
-        root / "launcher" / "lab" / "archs.ps1")
+        root / "launcher" / "legacy" / "lab" / "archs.ps1")
     if lab_err:
-        out.append(f"  launcher/lab/archs.ps1:1: {lab_err}")
+        out.append(f"  launcher/legacy/lab/archs.ps1:1: {lab_err}")
     engine_text = (root / "src" / "hyper" / "engine.cpp").read_text(encoding="utf-8", errors="replace")
     engine_archs, engine_pairs, engine_err = parse_engine_table(engine_text)
     if engine_err:
@@ -408,18 +412,18 @@ def isolation_check(root: Path) -> list[str]:
     if serve_fams and set(serve_fams) != set(FAMILIES):
         out.append(f"  serve/archs.py:1: FAMILIES is {sorted(serve_fams)}, expected {list(FAMILIES)}")
     if lab_fams and set(lab_fams) != set(FAMILIES):
-        out.append(f"  launcher/lab/archs.ps1:1: Family rows are {sorted(lab_fams)}, expected {list(FAMILIES)}")
+        out.append(f"  launcher/legacy/lab/archs.ps1:1: Family rows are {sorted(lab_fams)}, expected {list(FAMILIES)}")
     if lab_presets and set(lab_presets) != set(FAMILIES):
-        out.append(f"  launcher/lab/archs.ps1:1: PresetFamily rows are {sorted(lab_presets)}, "
+        out.append(f"  launcher/legacy/lab/archs.ps1:1: PresetFamily rows are {sorted(lab_presets)}, "
                    f"expected {list(FAMILIES)}")
     if engine_archs and set(engine_archs) != {CANONICAL_ARCH[f] for f in FAMILIES}:
         out.append(f"  src/hyper/engine.cpp:1: kFamilies names {sorted(engine_archs)}, "
                    f"expected {sorted(CANONICAL_ARCH[f] for f in FAMILIES)}")
     if aliases and lab_archs and set(aliases) != (set(lab_archs) | set(lab_aliases)):
-        out.append("  serve/archs.py:1: ALIASES and launcher/lab/archs.ps1 name different arch sets: "
+        out.append("  serve/archs.py:1: ALIASES and launcher/legacy/lab/archs.ps1 name different arch sets: "
                    f"serve {sorted(aliases)}, lab {sorted(set(lab_archs) | set(lab_aliases))}")
     if lab_archs and engine_pairs and set(a for a, _ in engine_pairs) != set(lab_archs):
-        out.append("  src/hyper/engine.cpp:1: kArchNames and launcher/lab/archs.ps1 Archs differ: "
+        out.append("  src/hyper/engine.cpp:1: kArchNames and launcher/legacy/lab/archs.ps1 Archs differ: "
                    f"engine {sorted(a for a, _ in engine_pairs)}, lab {sorted(lab_archs)}")
     if aliases and set(aliases.values()) != set(FAMILIES):
         out.append(f"  serve/archs.py:1: ALIASES maps to {sorted(set(aliases.values()))}, "

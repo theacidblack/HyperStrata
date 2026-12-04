@@ -8,6 +8,7 @@
 #include "conversations.hpp"
 #include "engine.hpp"
 #include "guesses.hpp"
+#include "main_cli_env.hpp"
 #include "qwen4_ple.hpp"
 #include "subsystem_log.hpp"
 #include "vision.hpp"
@@ -456,6 +457,8 @@ struct LookupGate {
     bool on = true;                        // the repeat may be asked this round
     bool announced = false;                // this run has said which way it is
     int off_for = 0;                       // decode rounds since the guesses were turned off
+    // STRATA_SPEC_FIXED=1: the repeat is never turned off on measured time; the ring is still filled.
+    const bool fixed = std::getenv("STRATA_SPEC_FIXED") != nullptr;
     int head = 0, used = 0;                // the ring's next slot, and the slots in it
     int offered = 0, accepted = 0;         // the window's guesses, and the accepted ones
     int timed = 0;                         // its rounds whose time was counted
@@ -511,7 +514,7 @@ struct LookupGate {
         }
         if (used < kWindow) ++used;
         head = (head + 1) % kWindow;
-        if (on && used >= kAtLeast && (accepted < 1 || (timed >= kTimed && saved < spent))) {
+        if (on && !fixed && used >= kAtLeast && (accepted < 1 || (timed >= kTimed && saved < spent))) {
             std::fprintf(stderr, "hyper: lookup guesses off: %d accepted of %d in the last %d rounds "
                                  "(%.1f ms of passes saved, %.1f ms spent)\n",
                          accepted, offered, used, saved, spent);
@@ -568,6 +571,8 @@ struct Session {
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
     bool block_on;                        // the block may be asked this request
+    // STRATA_SPEC_FIXED=1: the window's width and drafter are fixed by the proposal, never by measured time.
+    const bool spec_fixed = std::getenv("STRATA_SPEC_FIXED") != nullptr;
 
     Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, const SpecOpts& s)
         : engine(e), eos(std::move(eos_ids)), flags(f), kept(e, with_floor(f)),
@@ -785,14 +790,23 @@ struct Session {
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
+                // STRATA_SPEC_FIXED: neither the confident-repeat rule nor the policy's learned choice weighs in;
+                // the block's window is the one the file allows, so a round's rows do not depend on measured time.
                 const bool blocks =
-                    block_on && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
-                const bool ask = guesses.begin(blocks, policy);
+                    block_on && room && (spec_fixed || !(k == widest - 1 && policy.lookup_rate(match) >= 0.9));
+                const bool ask = guesses.begin(blocks, policy, block_window);
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n) {
                     return guesses.end(in, n, ms_since(round), engine.took_record());
                 };
-                strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
+                strata::spec::DraftPolicy::Pick use;
+                if (spec_fixed) {
+                    // the widest proposal the repeat made, else the block's full window: no time comparison
+                    use.lookup = k > 0;
+                    use.t = use.lookup ? 1 + k : (ask ? block_window : 1);
+                } else {
+                    use = policy.choose(1, k, match);
+                }
                 if (ask) {
                     int n_d = 0;
                     for (int32_t from = t; n_d < block_window - 1 && guesses.wants(n_d); from = d[n_d++]) {
@@ -801,7 +815,7 @@ struct Session {
                         d[n_d] = engine.draft(from, n_d, &p);
                         if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
                     }
-                    use = policy.choose(1 + n_d, k, match);
+                    if (!spec_fixed) use = policy.choose(1 + n_d, k, match);
                 }
                 if (use.t == 1) {
                     engine.eval(&t, 1, true);
@@ -1786,6 +1800,10 @@ void usage() {
                  "                         q8_0 (ggml Q8_0 blocks: half the fp16 VRAM, slightly different\n"
                  "                         answers) or fp16.  q4_0 is the default; q8_0 and fp16 are\n"
                  "                         opt-in, and every supported family takes all three\n"
+                 "  --ple-cache-mb N       Qwen4: the PLE table cache budget in MiB (a count 0 or more; the unit\n"
+                 "                         clamps it; STRATA_QWEN4_PLE_CACHE_MB is the same knob)\n"
+                 "  --qsa-top N            Qwen4: the QSA mask's top-block override, in complete blocks (a count 0\n"
+                 "                         or more; the unit clamps it; STRATA_QWEN4_QSA_TOP is the same knob)\n"
                  "  --kv-rotate            transform every KV head (K, V and the query) by the orthonormal Hadamard\n"
                  "                         matrix before it is stored, and the attention output back.  The scores are\n"
                  "                         unchanged; a head's outliers spread over every dimension, so q4_0 and q8_0\n"
@@ -1872,6 +1890,11 @@ void usage() {
                  "environment: STRATA_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
                  "                         and the CPU still, so the same request gives the same greedy answer\n"
                  "                         bit for bit; with guesses on, add --window 1 for a repeat everywhere\n"
+                 "environment: STRATA_SPEC_FIXED=1  make every speculative decision independent of measured time:\n"
+                 "                         the block and the repeat are asked every round, every guess the window\n"
+                 "                         allows is taken, and the window's width is the proposal's own (the\n"
+                 "                         experts' split is frozen too; for a repeatable answer, add\n"
+                 "                         STRATA_FREEZE_EXPERTS=1 to keep that line from being printed)\n"
                  "environment: STRATA_EXPERT_CACHE=v2  the second-generation cache (unset is v1); inside v2\n"
                  "                         STRATA_EXPERT_CACHE_LAYER=0, STRATA_EXPERT_CACHE_CONTEXT=0 and\n"
                  "                         STRATA_EXPERT_CACHE_PARTNER=0 each turn one predictor off for an A/B\n"
@@ -2307,6 +2330,16 @@ int main(int argc, char** argv) {
                 std::exit(2);
             }
         }
+        // Qwen4's two knobs.  The unit reads them from the environment when it loads; a flag writes the
+        // same variable before the engine is created, and the other units ignore it.  A repeat wins.
+        else if (a == "--ple-cache-mb" || a == "--qsa-top") {
+            const char* key = a == "--ple-cache-mb" ? "STRATA_QWEN4_PLE_CACHE_MB" : "STRATA_QWEN4_QSA_TOP";
+            std::string err;
+            if (const int rc = strata::hostcli::apply_count_env(a.c_str(), val(), key, &err); rc != 0) {
+                std::fprintf(stderr, "hyper: %s\n", err.c_str());
+                return rc;
+            }
+        }
         else if (a == "--window") o.window = std::atoi(val());
         // Three separate drafters: --mtp is the model's block, --draft is a separate head (needs --draft-model),
         // --ngram is the suffix lookup.  A model runs one block at most, so the two block sources are exclusive.
@@ -2531,6 +2564,14 @@ int main(int argc, char** argv) {
         const Clock::time_point t0 = Clock::now();
         loaded = Engine::open(o);
         Engine& engine = *loaded;
+        // STRATA_SPEC_FIXED makes the speculative policy take no decision from measured time, so a round's row
+        // counts repeat.  The expert split decides a layer's sums, so it must be held still as well or the answer
+        // still moves: ask for it here when the operator did not.
+        if (std::getenv("STRATA_SPEC_FIXED") != nullptr && std::getenv("STRATA_FREEZE_EXPERTS") == nullptr) {
+            std::fprintf(stderr, "hyper: STRATA_SPEC_FIXED=1 also freezes the experts' split (STRATA_FREEZE_EXPERTS); "
+                                 "without it the same answer does not repeat\n");
+            engine.ask_freeze_experts();
+        }
         if (!o.mmproj.empty()) {
             const Clock::time_point vt0 = Clock::now();
             const std::string projector = strata::poly::vision_projector(engine.arch_name());

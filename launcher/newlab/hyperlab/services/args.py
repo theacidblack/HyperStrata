@@ -584,7 +584,9 @@ def repair(row: dict[str, Any]) -> bool:
             mapping[name] = value
             changed = True
     for flag_row in flags.all_rows():
-        if flag_row.env or flag_row.test or flag_row.src:
+        if flag_row.test or flag_row.src:
+            continue
+        if flag_row.env and not flag_row.row_set:
             continue
         if flag_row.name not in mapping:
             continue

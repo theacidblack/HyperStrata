@@ -484,7 +484,10 @@ class EditorPage(LabPage):
         if flag_row is None:
             self.notify("no flag is selected")
             return
-        if flag_row.env or flag_row.test or flag_row.src:
+        if flag_row.env and not flag_row.row_set:
+            self.notify("this row is read only")
+            return
+        if flag_row.test or flag_row.src:
             self.notify("this row is read only")
             return
         ok, why = flag_service.availability(self.model_row, flag_row)
@@ -502,7 +505,7 @@ class EditorPage(LabPage):
                 f"{flag_row.name} always carries a value; Enter sets a new one"
             )
             return
-        value = "off" if flag_row.kind == "switch" else ""
+        value = "" if flag_row.env else ("off" if flag_row.kind == "switch" else "")
         ok, reason = flag_service.set_flag_value(self.model_row, flag_row, value)
         if ok:
             self.notify(f"{flag_row.name} cleared")

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from hyperlab import platform
+from hyperlab.services import archs
 from hyperlab.services import flags as flag_service
 from hyperlab.services import models as service
 
@@ -82,8 +83,9 @@ GROUP_ITEMS: dict[str, tuple[str, ...]] = {
     # ARCH is the family's own row: each flag is drawn only for the arch that
     # accepts it, so Qwen shows thinking and router bias while Inkling shows
     # its attention format and its BF16 loop.  A family with no flag of its
-    # own draws no ARCH group at all.
-    "ARCH": ("preserve_thinking", "--cache-bias", "--attn-requant", "--loop-bf16"),
+    # own draws no ARCH group at all.  The registry flags themselves live in
+    # each family's ``arch_group`` (services.archs), not in this shared list.
+    "ARCH": ("preserve_thinking",),
     "SERVER": (
         "port",
         "--prompt-cache",
@@ -146,9 +148,13 @@ for _group in LIST_GROUP_ORDER:
             if _flag_name:
                 FLAG_GROUP.setdefault(_flag_name, _group)
 for _flag_row in flag_service.all_rows():
-    if _flag_row.env or _flag_row.test or _flag_row.src:
+    if _flag_row.test or _flag_row.src:
         continue
     FLAG_GROUP.setdefault(_flag_row.name, "EXPERIMENTAL")
+# Every family's own flag is the ARCH group, whichever family owns it.
+for _arch_row in archs.arch_table():
+    for _token in _arch_row.arch_group:
+        FLAG_GROUP[_token] = "ARCH"
 
 #: Field groups, kept for callers that read the split as data.
 LEFT_FIELD_GROUPS: dict[str, tuple[str, ...]] = {
@@ -437,21 +443,28 @@ def family_flag_tokens(row: dict[str, Any]) -> tuple[str, ...]:
     """The ARCH tokens this row's family really has.
 
     A family flag is drawn only for the arch that owns it: Qwen keeps thinking
-    text and router bias, Inkling 2 has its attention format and BF16 loop,
-    Flint has none.  This is the one reader, so the group and its note agree.
+    text, router bias and its SSM sign; Inkling 2 has its attention format and
+    BF16 loop; Qwen4 has its PLE switch and QSA mode; Flint has none.  The one
+    source is the family's own ``arch_group``, so the group and its note agree.
     """
     family = service.family_of_row(row)
     arch = flag_service.arch_for_row(row)
     out: list[str] = []
-    for token in GROUP_ITEMS["ARCH"]:
-        if token.startswith("--"):
-            flag_row = flag_service.flag(token)
-            if flag_row is not None and flag_service.test_flag_arch(flag_row, arch):
-                out.append(token)
-        elif token == "preserve_thinking":
-            if family is not None and family.preserve_thinking:
-                out.append(token)
+    if family is not None and family.preserve_thinking:
+        out.append("preserve_thinking")
+    for token in archs.family_flags(arch):
+        flag_row = flag_service.flag(token)
+        if flag_row is not None and flag_service.test_flag_arch(flag_row, arch):
+            out.append(token)
     return tuple(out)
+
+
+def group_title(group: str, row: dict[str, Any] | None) -> str:
+    """The heading one group draws.  ARCH is headed with the family's name."""
+    if group == "ARCH":
+        family = service.family_of_row(row) if row else None
+        return family.display if family is not None else LIST_GROUP_TITLES["ARCH"]
+    return LIST_GROUP_TITLES.get(group, group)
 
 
 def left_notes(row: dict[str, Any], lab: Any = None) -> dict[str, str]:
@@ -577,6 +590,7 @@ def right_rows(row: dict[str, Any], lab: Any = None) -> list[FlagRow]:
     """
     arch = flag_service.arch_for_row(row)
     visible = list(flag_service.visible_flags(arch))
+    family_tokens = archs.family_flags(arch)
     entries: list[tuple[str, int, FlagRow]] = []
     for index, flag_row in enumerate(visible):
         if _flag_changes_nothing(row, flag_row):
@@ -585,11 +599,15 @@ def right_rows(row: dict[str, Any], lab: Any = None) -> list[FlagRow]:
         if not ok:
             reason = _short_reason(reason)
         else:
-            missing = engine_missing(lab, flag_row.name)
+            missing = "" if flag_row.env else engine_missing(lab, flag_row.name)
             if missing:
                 ok, reason = False, missing
-        group = flag_group(flag_row.name, ok)
-        order = FLAG_ORDER.get(flag_row.name, 1000 + index)
+        if flag_row.name in family_tokens:
+            group = "ARCH"
+            order = family_tokens.index(flag_row.name)
+        else:
+            group = flag_group(flag_row.name, ok)
+            order = FLAG_ORDER.get(flag_row.name, 1000 + index)
         entries.append(
             (
                 group,
@@ -662,6 +680,7 @@ __all__ = [
     "field_label",
     "flag_group",
     "flag_label",
+    "group_title",
     "has_mtp_block",
     "label_width",
     "left_notes",

@@ -55,6 +55,27 @@ BOOLEAN_FLAGS: frozenset[str] = frozenset(
 )
 
 
+PUBLIC_TIERS = ("basic", "advanced", "arch")
+"""The three groups every launcher row belongs to: shared basic, shared
+advanced, and the selected family's own arch group."""
+
+BASIC_FLAG_NAMES: frozenset[str] = frozenset(
+    {"--max-context", "--kv", "--prompt-batch", "--threads"}
+)
+"""The shared basic set: context, KV, batch and threads.  The model path is a
+field, not a flag, and is basic with them."""
+
+
+def flag_tier(name: str) -> str:
+    """The tier one flag belongs to: basic, advanced or arch."""
+    if name in BASIC_FLAG_NAMES:
+        return "basic"
+    for row in archs.arch_table():
+        if name in row.arch_group:
+            return "arch"
+    return "advanced"
+
+
 @dataclass(frozen=True)
 class Flag:
     """One option, or one environment variable when ``env`` is true."""
@@ -76,16 +97,30 @@ class Flag:
     help: str = ""
     minimum: float | None = None
     maximum: float | None = None
+    row_set: bool = False
 
     @property
     def editor_kind(self) -> str:
-        if self.env or self.test:
+        if self.test:
+            return "text"
+        if self.env:
+            if self.kind == "switch":
+                return "switch"
+            if self.kind == "number":
+                return "step"
+            return "text"
+        if self.src:
             return "text"
         if self.kind == "switch":
             return "switch"
         if self.kind == "number":
             return "step" if not self.field else "field"
         return "text"
+
+    @property
+    def tier(self) -> str:
+        """basic, advanced or arch; see :func:`flag_tier`."""
+        return flag_tier(self.name)
 
 
 def _f(name: str, kind: str, group: str, **kwargs: Any) -> Flag:
@@ -247,6 +282,15 @@ ENV_REGISTRY: tuple[Flag, ...] = (
        help="print one expert-policy line per request: hit rate, staging, cost, swaps"),
     _f("STRATA_CARD_ROUTING", "switch", "ENVIRONMENT", default="unset", env=True,
        help="also report card-routed experts to the policy; off, only when all experts are in VRAM"),
+    _f("STRATA_QWEN4_PLE", "switch", "ENVIRONMENT", default="on", env=True,
+       arch_flags=True, row_set=True,
+       help="Qwen4: the per-layer embedding table; off runs block 1 without it (an A/B rollback)"),
+    _f("STRATA_QWEN4_QSA", "number", "ENVIRONMENT", default="1", env=True,
+       arch_flags=True, row_set=True, step=1, minimum=0, maximum=3,
+       help="Qwen4: the QSA indexer: 0 off, 1 sparse above 2048 tokens, 2 mask at any length, 3 mask kernel with dense selection"),
+    _f("STRATA_SSM_A_SIGN", "text", "ENVIRONMENT", default="unset", env=True,
+       arch_flags=True, row_set=True,
+       help="Qwen3.6: normal or flipped, when the file's Mamba A sign disagrees with the arch's convention"),
 )
 
 
@@ -331,11 +375,15 @@ def test_flag_arch(flag_row: Flag, arch: str) -> bool:
 
 
 def flag_values(arch: str, flag_row: Flag) -> tuple[str, ...]:
-    """The values a row accepts when the set is closed.  Only two are closed."""
+    """The values a row accepts when the set is closed, else ()."""
     if flag_row.name == "--kv":
         return archs.kv_formats(arch)
     if flag_row.name == "--expert-policy":
         return ("classic", "adaptive")
+    if flag_row.name == "STRATA_QWEN4_QSA":
+        return ("0", "1", "2", "3")
+    if flag_row.name == "STRATA_SSM_A_SIGN":
+        return ("normal", "flipped")
     return ()
 
 
@@ -385,6 +433,12 @@ def flag_value(row: dict[str, Any] | None, flag_row: Flag) -> str:
     if flag_row is None:
         return "-"
     if flag_row.env:
+        if flag_row.row_set and row is not None:
+            mapping = args_service.convert_args_to_map(row) or {}
+            value = str(mapping.get(flag_row.name, "") or "")
+            if value:
+                return value
+            return flag_row.default if flag_row.default not in ("", "unset") else "-"
         return f"{flag_row.lab_set} (lab)" if flag_row.lab_set else "-"
     if flag_row.test or flag_row.src:
         return "-"
@@ -447,14 +501,30 @@ def set_flag_value(row: dict[str, Any], flag_row: Flag, value: str) -> tuple[boo
 
     if flag_row is None or row is None:
         return False, "no flag"
-    if flag_row.test or flag_row.env or flag_row.src:
+    if flag_row.test or flag_row.src:
+        return False, "this row belongs to Settings or to a test"
+    if flag_row.env and not flag_row.row_set:
         return False, "this row belongs to Settings or to a test"
     ok, why = availability(row, flag_row)
     if not ok:
         return False, why
     args_service.initialize(row)
+    if flag_row.env and not str(value or "").strip():
+        # An empty value on a per-launcher environment row returns it to the
+        # engine default: the key is removed, so the run config writes nothing.
+        mapping = args_service.convert_args_to_map(row) or {}
+        if flag_row.name in mapping:
+            del mapping[flag_row.name]
+            args_service.set_model_args(row, mapping)
+        return True, ""
     if flag_row.kind == "switch" and value not in ("on", "off"):
         value = "on"
+    if flag_row.env:
+        allowed = flag_values(arch_for_row(row), flag_row)
+        if allowed and flag_row.kind != "switch" and value not in allowed:
+            return False, "must be one of: " + ", ".join(allowed)
+        args_service.set_model_arg_value(row, flag_row.name, value)
+        return True, ""
     if not value and flag_row.kind != "switch":
         args_service.set_model_arg_value(row, flag_row.name, "")
         return True, ""
@@ -493,7 +563,13 @@ def step_flag(row: dict[str, Any], flag_row: Flag, delta: int) -> bool:
     """Step one flag by delta: closed set, switch or number."""
     from . import args as args_service
 
-    if row is None or flag_row is None or flag_row.env or flag_row.test or flag_row.src:
+    if (
+        row is None
+        or flag_row is None
+        or flag_row.test
+        or flag_row.src
+        or (flag_row.env and not flag_row.row_set)
+    ):
         return False
     ok, _why = availability(row, flag_row)
     if not ok:
@@ -555,7 +631,9 @@ def visible_flags(arch: str) -> tuple[Flag, ...]:
     """Every launcher row this arch shows, in registry order."""
     out: list[Flag] = []
     for row in all_rows():
-        if row.env or row.test or row.src:
+        if row.test or row.src:
+            continue
+        if row.env and not row.row_set:
             continue
         if not test_flag_arch(row, arch if arch else ""):
             continue
@@ -586,6 +664,7 @@ def help_line(flag_row: Flag | None) -> str:
 
 
 __all__ = [
+    "BASIC_FLAG_NAMES",
     "BOOLEAN_FLAGS",
     "ENV_REGISTRY",
     "FIELD_FLAG_MAP",
@@ -596,6 +675,7 @@ __all__ = [
     "MTP_ONLY",
     "PHASE_SWAP",
     "PHASE_SWAP_FIELDS",
+    "PUBLIC_TIERS",
     "SWITCH_TWINS",
     "all_rows",
     "arch_for_row",
@@ -605,6 +685,7 @@ __all__ = [
     "flag",
     "flag_for_field",
     "flag_registry",
+    "flag_tier",
     "flag_value",
     "flag_values",
     "help_line",

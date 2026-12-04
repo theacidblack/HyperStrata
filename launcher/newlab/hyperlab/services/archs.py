@@ -57,6 +57,9 @@ class ArchRow:
     blurbs: dict[str, str] = field(default_factory=dict)
     match_words: tuple[str, ...] = ()
     flags: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    #: The family's own flag group, in reading order.  Only this family's
+    #: launcher draws these rows; another family's launcher never sees them.
+    arch_group: tuple[str, ...] = ()
     loop_from: int = 0
     loop_to: int = 0
     loop_runs: int = 0
@@ -104,7 +107,9 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         flags={
             "--cache-bias": ("qwen35moe",),
             "--layer-split": ("qwen35moe", "clover_moe"),
+            "STRATA_SSM_A_SIGN": ("qwen35moe",),
         },
+        arch_group=("--cache-bias", "STRATA_SSM_A_SIGN"),
     ),
     ArchRow(
         family="flint",
@@ -142,6 +147,8 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         flags={
             "--layer-split": ("flint",),
         },
+        # Flint has no engine flag of its own: its group stays empty.
+        arch_group=(),
     ),
     ArchRow(
         family="inkling2",
@@ -186,6 +193,9 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
             "--attn-requant": ("inkling2",),
             "--loop-bf16": ("inkling2",),
         },
+        # The loop layout is the file's own (24 layers in 48 slots), so the two
+        # knobs it owns are the attention matrix format and the BF16 controllers.
+        arch_group=("--attn-requant", "--loop-bf16"),
     ),
     ArchRow(
         family="qwen4",
@@ -213,6 +223,11 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
             "qwen4": ": Qwen4 35B A3B, hybrid GDN/attention, MTP drafter pending (phase 8)",
         },
         match_words=("qwen4",),
+        flags={
+            "STRATA_QWEN4_PLE": ("qwen4exp",),
+            "STRATA_QWEN4_QSA": ("qwen4exp",),
+        },
+        arch_group=("STRATA_QWEN4_PLE", "STRATA_QWEN4_QSA"),
     ),
 )
 
@@ -371,6 +386,12 @@ def flag_archs(arch: str, flag: str) -> tuple[str, ...]:
     return row.flags.get(flag, ())
 
 
+def family_flags(key: str) -> tuple[str, ...]:
+    """The family's own flag group, in reading order; () when it has none."""
+    row = arch_row(key)
+    return row.arch_group if row else ()
+
+
 def match_words() -> tuple[str, ...]:
     out: list[str] = []
     for row in ARCH_TABLE:
@@ -417,6 +438,7 @@ __all__ = [
     "display_name",
     "draft_kinds",
     "draft_why",
+    "family_flags",
     "family_for_arch",
     "family_names",
     "family_text",

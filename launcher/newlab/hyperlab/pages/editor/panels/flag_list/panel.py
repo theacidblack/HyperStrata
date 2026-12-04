@@ -223,7 +223,7 @@ class _FlagListPanelBase(Panel):
                 self._add_spacer()
             # The ADVANCED header already says ADVANCED; a divider row would
             # print the same word twice, one line apart.
-            self._add_header(group)
+            self._add_header(group, editor_layout.group_title(group, self.row))
             for item in group_rows:
                 self._add_row(item)
             note = str(notes.get(group) or "").strip()
@@ -323,17 +323,19 @@ class _FlagListPanelBase(Panel):
             detail=self._shown_value(entry.value, name, ""),
         )
 
-    def _add_header(self, group: str) -> None:
+    def _add_header(self, group: str, title: str = "") -> None:
         table = self.query_one("#editor-flags", DataTable)
         purpose = GROUP_PURPOSE.get(group, "")
         # The group name is the one bright bold word; its purpose is a caption
         # in the wide column, where it cannot be cut.  The value stays empty.
-        title = Text(LIST_GROUP_TITLES[group], style=f"bold {self._colour('text')}")
+        # The ARCH group is headed with the selected family's own name.
+        label = title or LIST_GROUP_TITLES[group]
+        title_text = Text(label, style=f"bold {self._colour('text')}")
         caption = Text(purpose, style=self._colour("muted"))
         if self._with_value:
-            cells = (title, "", caption)
+            cells = (title_text, "", caption)
         else:
-            cells = (title, caption)
+            cells = (title_text, caption)
         table.add_row(*cells, key=None)
         self.keys.append(None)
         self.kinds.append("header")

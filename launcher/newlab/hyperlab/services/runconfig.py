@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from . import archs, args, catalog_store, cpu_topology, gates
+from . import flags as flag_service
 from .. import platform
 
 PROBE_TIMEOUT_SECONDS = 5
@@ -300,8 +301,25 @@ def build_run_config(
     if preset:
         cfg["preset"] = preset
     family = archs.arch_row(str(row.get("family") or "")) or archs.arch_row(arch)
+    env: dict[str, str] = {}
     if family is not None and family.gdn_mma:
-        cfg["env"] = {"STRATA_GDN_MMA": "1"}
+        env["STRATA_GDN_MMA"] = "1"
+    # Per-launcher arch environment rows: a value the family's own group set.
+    # They never reach the engine command line, so the argv stays flat and valid.
+    for env_row in flag_service.env_registry():
+        if not env_row.row_set:
+            continue
+        if not flag_service.test_flag_arch(env_row, arch):
+            continue
+        value = str(mapping.get(env_row.name, "") or "").strip()
+        if not value or value == "-":
+            continue
+        if env_row.kind == "switch":
+            env[env_row.name] = "1" if value == "on" else "0"
+        else:
+            env[env_row.name] = value
+    if env:
+        cfg["env"] = env
     if family is not None and family.preserve_thinking and args.row_on(row.get("preserve_thinking")):
         cfg["preserve_thinking"] = True
     mmproj = str(row.get("mmproj") or "")

@@ -83,7 +83,7 @@ CANON: dict[str, dict[str, str]] = {
         "--window": "8",
         "--draft": "off",
         "--mtp": "on",
-        "--mtp-guesses": "2",
+        "--mtp-guesses": "4",
         "--ngram": "on",
         "--ngram-guesses": "7",
         "--ngram-match": "2",

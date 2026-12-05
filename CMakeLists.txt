@@ -481,7 +481,32 @@ if(STRATA_BUILD_TESTS)
   strata_add_suite_test(stage_plan_test tests/core/stage_plan_test.cpp)
   target_include_directories(stage_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
 
-  # Qwen4 block 40's input pack: [enorm(token) ; hnorm(stream)] order, streams independent, row bound
+  # Qwen4's hyper-connection fusions: the gated mean with h0's Q8_1 image, and the write-back with the next
+# read's norm and its image, each against the calls it replaces, byte for byte.  Needs a card; skips (77).
+if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+  add_executable(qwen4_hc_fused_test tests/core/qwen4_hc_fused_test.cu src/hyper/qwen4_hc.cu src/hyper/kernels.cu)
+  target_include_directories(qwen4_hc_fused_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                         ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper
+                                                         ${_strata_gpu_include_directories})
+  target_link_libraries(qwen4_hc_fused_test PRIVATE strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  add_test(NAME qwen4_hc_fused_test COMMAND qwen4_hc_fused_test)
+  set_tests_properties(qwen4_hc_fused_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+endif()
+
+# Qwen4's two-launch hyper-connection read (norm, down, inject, up, gated mean, optional write-back), the
+# whole read against the five calls it replaces, byte for byte, at rows 1, 2, 3 and 8.  Needs a card; skips (77).
+if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+  add_executable(qwen4_hc2_test tests/core/qwen4_hc2_test.cu src/hyper/qwen4_hc2.cu src/hyper/qwen4_hc.cu)
+  target_include_directories(qwen4_hc2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                     ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper
+                                                     ${_strata_gpu_include_directories})
+  target_link_libraries(qwen4_hc2_test PRIVATE strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  add_test(NAME qwen4_hc2_test COMMAND qwen4_hc2_test)
+  set_tests_properties(qwen4_hc2_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+endif()
+
+
+# Qwen4 block 40's input pack: [enorm(token) ; hnorm(stream)] order, streams independent, row bound
   add_executable(qwen4_mtp_test tests/core/qwen4_mtp_test.cpp)
   target_include_directories(qwen4_mtp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
   add_test(NAME qwen4_mtp_test COMMAND qwen4_mtp_test)
@@ -1955,7 +1980,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
     # Optional model/state check; run by hand with an MTP GGUF and frozen prompt IDs.
     add_executable(poly_gdn_mma_state_test src/hyper/gdn_mma_state_test.cpp src/hyper/engine.cpp
                    src/hyper/qwen35.cpp src/hyper/flint.cpp src/hyper/inkling2.cpp src/hyper/inkling2.cu
-                   src/hyper/qwen4.cpp src/hyper/qwen4_hc.cu src/hyper/qwen4_mtp.cu
+                   src/hyper/qwen4.cpp src/hyper/qwen4_hc.cu src/hyper/qwen4_hc2.cu src/hyper/qwen4_mtp.cu
                    src/hyper/qwen4_ple.cpp src/hyper/qwen4_ple_block.cu src/hyper/qwen4_qsa.cpp
                    src/hyper/qwen4_qsa.cu src/hyper/qwen4_attend_mask.cu src/hyper/qwen4_attend_flash.cu
                    src/hyper/qwen4_gdn.cu src/hyper/qwen4_profile.cpp
@@ -1968,7 +1993,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   endif()
 
     add_executable(hyper src/hyper/main.cpp src/hyper/engine.cpp src/hyper/qwen35.cpp
-                            src/hyper/qwen4.cpp src/hyper/qwen4_hc.cu src/hyper/qwen4_mtp.cu src/hyper/qwen4_ple.cpp
+                            src/hyper/qwen4.cpp src/hyper/qwen4_hc.cu src/hyper/qwen4_hc2.cu src/hyper/qwen4_mtp.cu src/hyper/qwen4_ple.cpp
                             src/hyper/qwen4_shexp.cu
                             src/hyper/qwen4_profile.cpp
                             src/hyper/qwen4_ple_block.cu src/hyper/qwen4_qsa.cpp src/hyper/qwen4_qsa.cu
@@ -2110,7 +2135,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   add_executable(poly_draft_race_test src/hyper/draft_race_test.cpp src/hyper/engine.cpp
                                       src/hyper/qwen35.cpp src/hyper/flint.cpp src/hyper/inkling2.cpp
                                       src/hyper/inkling2.cu src/hyper/cpu_experts.cpp
-                                      src/hyper/qwen4.cpp src/hyper/qwen4_hc.cu src/hyper/qwen4_mtp.cu
+                                      src/hyper/qwen4.cpp src/hyper/qwen4_hc.cu src/hyper/qwen4_hc2.cu src/hyper/qwen4_mtp.cu
                                       src/hyper/qwen4_shexp.cu
                                       src/hyper/qwen4_ple.cpp src/hyper/qwen4_ple_block.cu
                                       src/hyper/qwen4_qsa.cpp src/hyper/qwen4_qsa.cu
@@ -2379,3 +2404,7 @@ if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
   add_test(NAME qwen4_block_batch_test_gpu COMMAND qwen4_block_batch_test_gpu)
   set_tests_properties(qwen4_block_batch_test_gpu PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
 endif()
+
+
+
+

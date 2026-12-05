@@ -36,6 +36,83 @@ constexpr int kKs = kFlashDim + 8;
 constexpr int kVs = kFlashTile + 8;
 constexpr int kPs = kFlashTile + 8;
 
+// One split CTA's partial result for one (row, KV head): a running max and sum per head, then the unnormalised
+// weighted value of every head.  fp32, head-major:  m[8] | l[8] | o[8 * 256].  The merge kernel divides only at
+// the end, exactly as the single-launch kernel does.
+constexpr int kFlashPartMax = 0;
+constexpr int kFlashPartL = kFlashGroup;
+constexpr int kFlashPartO = 2 * kFlashGroup;
+constexpr int kFlashPart = kFlashPartO + kFlashGroup * kFlashDim;
+
+// One contiguous index-slice of one row's direct walk: the selected blocks [block_lo, block_hi) and, in the same
+// slice, the trailing block when `do_tail`.  It emits the same positions, in the same ascending order, as the
+// matching segment of AttendMaskWalk's direct (strictly-ascending) path, so slices merged in ascending order
+// reproduce the whole walk.  The caller only uses it when the selection is strictly ascending and the tail
+// follows every selected block; otherwise one CTA runs the plain AttendFlashTiles walk and the rest are empty,
+// which is bit-identical to the single-launch kernel for those inputs.
+struct AttendFlashSlice {
+    const int32_t* sel = nullptr;
+    int64_t here = -1;
+    int64_t tail_first = 0;
+    int64_t tail_last = -1;
+    int block_lo = 0;
+    int block_hi = 0;
+    bool do_tail = false;
+    int next_block = 0;
+    int64_t cur_lo = 0;
+    int64_t cur_hi = -1;
+    bool tail_done = false;
+
+    QWEN4_MASK_HD void init(const int32_t* s, int64_t h, int64_t tf, int64_t tl, int lo, int hi, bool tail) {
+        sel = s;
+        here = h;
+        tail_first = tf;
+        tail_last = tl;
+        block_lo = lo;
+        block_hi = hi;
+        do_tail = tail;
+        next_block = lo;
+        cur_lo = 0;
+        cur_hi = -1;
+        tail_done = false;
+    }
+
+    QWEN4_MASK_HD bool next(int64_t& out) {
+        for (;;) {
+            if (cur_lo <= cur_hi) {
+                out = cur_lo++;
+                return true;
+            }
+            if (next_block < block_hi) {
+                const int64_t lo = (int64_t) sel[next_block++] * 4;
+                int64_t hi = lo + 3;
+                if (hi > here) hi = here;
+                cur_lo = lo;
+                cur_hi = hi;
+                continue;
+            }
+            if (!tail_done) {
+                tail_done = true;
+                if (do_tail) {
+                    int64_t lo = tail_first, hi = tail_last;
+                    if (hi > here) hi = here;
+                    cur_lo = lo;
+                    cur_hi = hi;
+                }
+                continue;
+            }
+            return false;
+        }
+    }
+
+    QWEN4_MASK_HD int take(int64_t* out, int cap) {
+        int n = 0;
+        int64_t p = 0;
+        while (n < cap && next(p)) out[n++] = p;
+        return n;
+    }
+};
+
 __device__ __forceinline__ bool flash_mma_available() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return true;
@@ -301,6 +378,309 @@ attend_flash_q4_kernel(const float* __restrict__ q, const uint8_t* __restrict__ 
     }
 }
 
+// The split arm's first launch.  grid (chunks, rows * n_kv), 128 threads: a CTA is one (row, KV head) and one
+// contiguous slice of the row's selected blocks (plus the tail on the slice that holds the last block).  The tile
+// body is attend_flash_q4_kernel's, unchanged, so each tile's arithmetic is identical; only the tile grouping at
+// a chunk seam and the final normalisation differ.  It writes an unnormalised partial (m, l, o) to scratch; the
+// merge kernel combines the chunks with the standard online-softmax rescale.
+__global__ void __launch_bounds__(128, 2)
+attend_flash_q4_split_kernel(const float* __restrict__ q, const uint8_t* __restrict__ kq,
+                             const uint16_t* __restrict__ ks, const uint8_t* __restrict__ vq,
+                             const uint16_t* __restrict__ vs, int64_t pos, int rows, int n_head, int n_kv,
+                             float scale, const int32_t* __restrict__ sel_block, int sel_stride,
+                             const int32_t* __restrict__ sel_tail, float* __restrict__ scratch, int chunks,
+                             const long long* __restrict__ at_pos) {
+    if (!flash_mma_available()) {
+        // A neutral partial (-inf max, zero sum and value) so the merge stays defined even where the host gate let
+        // this through; on a build with the MMA it never runs.
+        const int chunk0 = blockIdx.x, who0 = blockIdx.y;
+        float* part0 = scratch + ((size_t) who0 * (size_t) chunks + (size_t) chunk0) * (size_t) kFlashPart;
+        for (int i = threadIdx.x; i < kFlashPart; i += blockDim.x)
+            part0[i] = i < kFlashGroup ? -INFINITY : 0.f;
+        return;
+    }
+    constexpr int kHeads = kFlashGroup;
+    constexpr int kD = kFlashDim;
+    constexpr int kTile = kFlashTile;
+
+    __shared__ __align__(16) half sQ[kHeads * kQs];
+    __shared__ __align__(16) half sK[kTile * kKs];
+    __shared__ __align__(16) half sV[kD * kVs];
+    __shared__ __align__(16) half sP[kHeads * kPs];
+    __shared__ float sC[4][128];
+    __shared__ float sMax[2][kHeads];
+    __shared__ float sSum[2][kHeads];
+    __shared__ int sPos[kTile];
+    __shared__ int sN;
+
+    const int chunk = blockIdx.x;             // the slice of the selection
+    const int who = blockIdx.y;               // row * n_kv + kv head
+    const int row = who / n_kv, kvh = who % n_kv;
+    if (row >= rows || chunk >= chunks) return;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int g = lane >> 2, t = lane & 3;
+    const int64_t here = (at_pos ? (int64_t) at_pos[0] : pos) + row;
+    const size_t krow = (size_t) (n_kv * kD / 2);
+    const size_t srow = (size_t) (n_kv * kD / 32);
+    const size_t kstride = (size_t) kvh * (size_t) (kD / 2);
+    const size_t sstride = (size_t) kvh * (size_t) (kD / 32);
+
+    for (int idx = threadIdx.x; idx < kHeads * kD; idx += blockDim.x) {
+        const int hh = idx / kD, j = idx - hh * kD;
+        sQ[hh * kQs + j] =
+            __float2half(q[((size_t) row * (size_t) n_head + (size_t) (kvh * kHeads + hh)) * (size_t) kD + j]);
+    }
+
+    // The selection geometry the slice needs, the same rules AttendMaskWalk.init applies.
+    const int32_t* sel = sel_block + (size_t) row * (size_t) sel_stride;
+    int n_sel = 0;
+    if (sel_block != nullptr && sel_stride > 0) {
+        while (n_sel < sel_stride && sel[n_sel] >= 0) ++n_sel;
+    }
+    const int64_t tf = sel_tail[2 * (size_t) row];
+    const int64_t tl = sel_tail[2 * (size_t) row + 1];
+    bool ascending = true;
+    for (int i = 1; i < n_sel; ++i) {
+        if (sel[i] <= sel[i - 1]) {
+            ascending = false;
+            break;
+        }
+    }
+    const bool dense = n_sel == 0;
+    const bool tail_after = dense ? true : (tl < tf || tf > (int64_t) sel[n_sel - 1] * 4 + 3);
+    const bool fast = !dense && ascending && tail_after;   // the direct walk; slices reproduce it exactly
+
+    // A slice in whole 8-block (one 32-position tile) units, so a seam never cuts a tile: the tile body then sees
+    // the same positions and the same n a single-launch tile would, and the only difference is the seam merge.
+    const int chunk_blocks = ((n_sel + chunks * 8 - 1) / (chunks * 8)) * 8;
+    const int tail_chunk = fast ? (n_sel - 1) / chunk_blocks : 0;
+
+    AttendFlashTiles plain;
+    AttendFlashSlice slice;
+    const bool plain_mode = !fast;
+    if (!plain_mode) {
+        const int lo = chunk * chunk_blocks;
+        int hi = lo + chunk_blocks;
+        if (hi > n_sel) hi = n_sel;
+        slice.init(sel, here, tf, tl, lo, hi, chunk == tail_chunk && tl >= tf);
+    } else if (chunk == 0) {
+        plain.init(sel, sel_stride, here, tf, tl);
+    }
+
+    float o[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) o[i][j] = 0.f;
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+
+    __syncthreads();
+    for (;;) {
+        if (threadIdx.x == 0) {
+            int64_t at[kTile];
+            int n;
+            if (!plain_mode) {
+                n = slice.take(at, kTile);
+            } else {
+                n = (chunk == 0) ? plain.take(at, kTile) : 0;
+            }
+            sN = n;
+            for (int i = 0; i < n; ++i) sPos[i] = (int32_t) at[i];
+        }
+        __syncthreads();
+        const int n = sN;
+        if (n == 0) break;
+
+        for (int item = threadIdx.x; item < kTile * (kD / 32); item += blockDim.x) {
+            const int i = item / (kD / 32), b = item - i * (kD / 32);
+            if (i < n) {
+                const int64_t p = sPos[i];
+                const uint4 kraw = *reinterpret_cast<const uint4*>(kq + (size_t) p * krow + kstride + (size_t) (16 * b));
+                const uint4 vraw = *reinterpret_cast<const uint4*>(vq + (size_t) p * krow + kstride + (size_t) (16 * b));
+                const uint8_t* kb = reinterpret_cast<const uint8_t*>(&kraw);
+                const uint8_t* vb = reinterpret_cast<const uint8_t*>(&vraw);
+                const float ksc = scale_at(ks + (size_t) p * srow + sstride + (size_t) b);
+                const float vsc = scale_at(vs + (size_t) p * srow + sstride + (size_t) b);
+#pragma unroll
+                for (int m = 0; m < 16; ++m) {
+                    const int j = 32 * b + m;
+                    sK[i * kKs + j] = __float2half((float) ((kb[m] & 0x0F) - 8) * ksc);
+                    sK[i * kKs + j + 16] = __float2half((float) ((kb[m] >> 4) - 8) * ksc);
+                    sV[j * kVs + i] = __float2half((float) ((vb[m] & 0x0F) - 8) * vsc);
+                    sV[(j + 16) * kVs + i] = __float2half((float) ((vb[m] >> 4) - 8) * vsc);
+                }
+            } else {
+#pragma unroll
+                for (int m = 0; m < 16; ++m) {
+                    const int j = 32 * b + m;
+                    sK[i * kKs + j] = __float2half(0.f);
+                    sK[i * kKs + j + 16] = __float2half(0.f);
+                    sV[j * kVs + i] = __float2half(0.f);
+                    sV[(j + 16) * kVs + i] = __float2half(0.f);
+                }
+            }
+        }
+        __syncthreads();
+
+        const int m = w >> 1;
+        float c[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int step = 0; step < 8; ++step) {
+            const int k0 = (w & 1) * 128 + step * 16;
+            uint32_t a[4], b0, b1;
+            ld_a(a, sK, kKs, m * 16 + g, k0, t);
+            ld_b(b0, b1, sQ, kQs, g, k0, t);
+            flash_mma(c, a, b0, b1);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sC[w][4 * lane + i] = c[i];
+        __syncthreads();
+
+        const float* p0 = sC[2 * m];
+        const float* p1 = sC[2 * m + 1];
+        float d0 = (p0[4 * lane + 0] + p1[4 * lane + 0]) * scale;
+        float d1 = (p0[4 * lane + 1] + p1[4 * lane + 1]) * scale;
+        float d2 = (p0[4 * lane + 2] + p1[4 * lane + 2]) * scale;
+        float d3 = (p0[4 * lane + 3] + p1[4 * lane + 3]) * scale;
+        const int ka = m * 16 + g, kb = ka + 8;
+        if (ka >= n) d0 = d1 = -INFINITY;
+        if (kb >= n) d2 = d3 = -INFINITY;
+        if ((w & 1) == 0) {
+            float mx0 = fmaxf(d0, d2), mx1 = fmaxf(d1, d3);
+            reduce_max4(mx0);
+            reduce_max4(mx1);
+            if (g == 0) {
+                sMax[m][2 * t] = mx0;
+                sMax[m][2 * t + 1] = mx1;
+            }
+        }
+        __syncthreads();
+
+        const float tm0 = fmaxf(sMax[0][2 * t], sMax[1][2 * t]);
+        const float tm1 = fmaxf(sMax[0][2 * t + 1], sMax[1][2 * t + 1]);
+        const float nm0 = fmaxf(m0, tm0), nm1 = fmaxf(m1, tm1);
+        float alpha0, alpha1;
+        {
+            const float diff = m0 - nm0;
+            alpha0 = diff >= kFtz ? expf(diff) : 0.f;
+            m0 = nm0;
+        }
+        {
+            const float diff = m1 - nm1;
+            alpha1 = diff >= kFtz ? expf(diff) : 0.f;
+            m1 = nm1;
+        }
+
+        if ((w & 1) == 0) {
+            const float w0 = d0 == -INFINITY ? 0.f : expf(d0 - nm0);
+            const float w1 = d1 == -INFINITY ? 0.f : expf(d1 - nm1);
+            const float w2 = d2 == -INFINITY ? 0.f : expf(d2 - nm0);
+            const float w3 = d3 == -INFINITY ? 0.f : expf(d3 - nm1);
+            float s0 = w0 + w2, s1 = w1 + w3;
+            reduce_sum4(s0);
+            reduce_sum4(s1);
+            if (g == 0) {
+                sSum[m][2 * t] = s0;
+                sSum[m][2 * t + 1] = s1;
+            }
+            sP[(2 * t) * kPs + ka] = __float2half(w0);
+            sP[(2 * t + 1) * kPs + ka] = __float2half(w1);
+            sP[(2 * t) * kPs + kb] = __float2half(w2);
+            sP[(2 * t + 1) * kPs + kb] = __float2half(w3);
+        }
+        __syncthreads();
+        l0 = l0 * alpha0 + sSum[0][2 * t] + sSum[1][2 * t];
+        l1 = l1 * alpha1 + sSum[0][2 * t + 1] + sSum[1][2 * t + 1];
+
+        const float a0 = alpha0, a1 = alpha1;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            o[i][0] *= a0;
+            o[i][1] *= a1;
+            o[i][2] *= a0;
+            o[i][3] *= a1;
+        }
+#pragma unroll
+        for (int mt = 0; mt < 4; ++mt) {
+            const int dd0 = 64 * w + 16 * mt;
+#pragma unroll
+            for (int step = 0; step < 2; ++step) {
+                const int k0 = step * 16;
+                uint32_t a[4], b0, b1;
+                ld_a(a, sV, kVs, dd0 + g, k0, t);
+                ld_b(b0, b1, sP, kPs, g, k0, t);
+                flash_mma(o[mt], a, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+
+    // The partial: running max and sum per head, the unnormalised value per head.  m and l are uniform across a
+    // group's four lanes, so one lane (g == 0) writes each head's pair.
+    float* part = scratch + ((size_t) who * (size_t) chunks + (size_t) chunk) * (size_t) kFlashPart;
+    if (g == 0) {
+        part[kFlashPartMax + 2 * t] = m0;
+        part[kFlashPartMax + 2 * t + 1] = m1;
+        part[kFlashPartL + 2 * t] = l0;
+        part[kFlashPartL + 2 * t + 1] = l1;
+    }
+    float* obase = part + kFlashPartO;
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+        const int d0 = 64 * w + 16 * mt;
+        obase[(size_t) (2 * t) * kD + d0 + g] = o[mt][0];
+        obase[(size_t) (2 * t + 1) * kD + d0 + g] = o[mt][1];
+        obase[(size_t) (2 * t) * kD + d0 + g + 8] = o[mt][2];
+        obase[(size_t) (2 * t + 1) * kD + d0 + g + 8] = o[mt][3];
+    }
+}
+
+// The split arm's second launch.  grid rows * n_kv, 128 threads: one CTA per (row, KV head) folds the `chunks`
+// partials with the online-softmax merge, o = sum_c o_c * exp(m_c - m_final), l likewise, then divides once and
+// applies the same per-head store the single-launch kernel does.
+__global__ void __launch_bounds__(128, 4)
+attend_flash_q4_merge_kernel(const float* __restrict__ scratch, int rows, int n_head, int n_kv, int chunks,
+                             float* __restrict__ out) {
+    const int who = blockIdx.x;
+    const int row = who / n_kv, kvh = who % n_kv;
+    if (row >= rows) return;
+    __shared__ float sM[kFlashGroup];
+    __shared__ float sL[kFlashGroup];
+    __shared__ float sInv[kFlashGroup];
+    const float* base = scratch + (size_t) who * (size_t) chunks * (size_t) kFlashPart;
+    const int tid = threadIdx.x;
+
+    if (tid < kFlashGroup) {
+        float m = -INFINITY;
+        for (int c = 0; c < chunks; ++c) m = fmaxf(m, base[(size_t) c * kFlashPart + tid]);
+        sM[tid] = m;
+    }
+    __syncthreads();
+    if (tid < kFlashGroup) {
+        float l = 0.f;
+        for (int c = 0; c < chunks; ++c) {
+            const float mc = base[(size_t) c * kFlashPart + tid];
+            const float a = mc == -INFINITY ? 0.f : expf(mc - sM[tid]);
+            l += base[(size_t) c * kFlashPart + kFlashPartL + tid] * a;
+        }
+        sL[tid] = l;
+        sInv[tid] = l > 0.f ? 1.f / l : 0.f;
+    }
+    __syncthreads();
+    for (int idx = tid; idx < kFlashGroup * kFlashDim; idx += blockDim.x) {
+        const int hh = idx / kFlashDim, d = idx - hh * kFlashDim;
+        float o = 0.f;
+        for (int c = 0; c < chunks; ++c) {
+            const float* p = base + (size_t) c * kFlashPart;
+            const float mc = p[hh];
+            const float a = mc == -INFINITY ? 0.f : expf(mc - sM[hh]);
+            o += p[kFlashPartO + (size_t) hh * kFlashDim + d] * a;
+        }
+        out[((size_t) row * (size_t) n_head + (size_t) (kvh * kFlashGroup + hh)) * (size_t) kFlashDim + d] =
+            o * sInv[hh];
+    }
+}
+
 }  // namespace flash_detail
 
 bool attend_flash_q4_supported(int dim, int n_head, int n_kv) {
@@ -322,6 +702,47 @@ void attend_flash_q4(const float* q, const uint8_t* kq, const uint16_t* ks, cons
     if (rows <= 0 || !attend_flash_q4_supported(dim, n_head, n_kv)) return;
     flash_detail::attend_flash_q4_kernel<<<rows * n_kv, 128, 0, (cudaStream_t) stream>>>(
         q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at);
+}
+
+// The split arm stops dividing the grid by SM count at this many chunks; above it a chunk adds tiny slices, not
+// parallelism.
+static constexpr int kFlashMaxChunks = 64;
+
+int attend_flash_q4_split_chunks(int rows, int n_kv) {
+    if (rows <= 0 || n_kv <= 0) return 1;
+    static const int sm = [] {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return 46;
+        int v = 0;
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return 46;
+        cudaGetLastError();
+        return v > 0 ? v : 46;
+    }();
+    const int blocks_per_chunk = rows * n_kv;   // one (row, KV head) a CTA slice
+    int want = (sm + blocks_per_chunk - 1) / blocks_per_chunk;   // aim for one slice a SM
+    if (want < 1) want = 1;
+    if (want > kFlashMaxChunks) want = kFlashMaxChunks;
+    return want;
+}
+
+size_t attend_flash_q4_split_scratch(int rows, int n_head, int n_kv, int head_dim) {
+    if (rows <= 0 || n_kv <= 0 || head_dim != kFlashDim || n_head != kFlashGroup * n_kv) return 0;
+    const int chunks = attend_flash_q4_split_chunks(rows, n_kv);
+    return (size_t) rows * (size_t) n_kv * (size_t) chunks * (size_t) flash_detail::kFlashPart * sizeof(float);
+}
+
+void attend_flash_q4_split(const float* q, const uint8_t* kq, const uint16_t* ks, const uint8_t* vq,
+                           const uint16_t* vs, int64_t pos, int rows, int dim, int n_head, int n_kv, float scale,
+                           const int32_t* sel_block, int sel_stride, const int32_t* sel_tail, float* out,
+                           void* scratch, void* stream, const long long* at) {
+    if (rows <= 0 || scratch == nullptr || !attend_flash_q4_supported(dim, n_head, n_kv)) return;
+    const int chunks = attend_flash_q4_split_chunks(rows, n_kv);
+    cudaStream_t s = (cudaStream_t) stream;
+    flash_detail::attend_flash_q4_split_kernel<<<dim3(chunks, rows * n_kv), 128, 0, s>>>(
+        q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, (float*) scratch, chunks,
+        at);
+    flash_detail::attend_flash_q4_merge_kernel<<<rows * n_kv, 128, 0, s>>>((const float*) scratch, rows, n_head,
+                                                                          n_kv, chunks, out);
 }
 
 }  // namespace strata::poly::qwen4

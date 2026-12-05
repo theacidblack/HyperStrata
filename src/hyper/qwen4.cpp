@@ -13,6 +13,7 @@
 #include "gdn_mma.hpp"
 #include "qwen4_gdn.hpp"
 #include "qwen4_hc.hpp"
+#include "qwen4_hc2.hpp"
 #include "qwen4_math.hpp"
 #include "qwen4_mtp.hpp"
 #include "qwen4_shexp.hpp"
@@ -518,6 +519,12 @@ void Qwen4::assign_scratch() {
         idx_score_ = fbuf((size_t) kIdxScoreCap);
         idx_sel_ = (int32_t*) fbuf(R64 * (size_t) qwen4::kQsaTopBlocks);
         idx_tail_ = (int32_t*) fbuf(2 * R64);
+        // The split sparse-attention partials, one slice a SM, sized for the widest call this unit serves.  It
+        // comes from the same arena, so a captured graph always has its buffer.
+        flash_scratch_bytes_ = qwen4::attend_flash_q4_split_scratch((int) R64, n_head_, n_kv_, head_dim_);
+        flash_scratch_ = flash_scratch_bytes_ != 0
+                             ? (void*) fbuf((flash_scratch_bytes_ + sizeof(float) - 1) / sizeof(float))
+                             : nullptr;
         // P1's device results: one QsaSelection a row, and the selector's workspace sized for this context.
         // fbuf() counts the bytes in the first (measuring) pass and points into the arena in the second.
         idx_dsel_ = (uint8_t*) fbuf(((size_t) R64 * sizeof(qwen4::QsaSelection) + sizeof(float) - 1) / sizeof(float));
@@ -923,6 +930,21 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
             return on;
         }();
         if (flash_on && qwen4::attend_flash_q4_supported(head_dim_, n_head_, n_kv_)) {
+            // The split arm cuts the selected blocks over the card's SMs and merges the partials: the one-launch
+            // kernel runs two blocks for a decode row, which is a latency measurement, not a bandwidth one.
+            // Measured 2026-12-06: rows 1, 16 heads, 2 KV heads, 512 selected blocks.  STRATA_QWEN4_FLASH_SPLIT=0
+            // is the same-binary control arm.
+            static const bool split_on = [] {
+                const char* v = std::getenv("STRATA_QWEN4_FLASH_SPLIT");
+                return !(v != nullptr && std::atoi(v) == 0);
+            }();
+            const size_t need = qwen4::attend_flash_q4_split_scratch(n, n_head_, n_kv_, head_dim_);
+            if (split_on && need > 0 && need <= flash_scratch_bytes_ && flash_scratch_ != nullptr) {
+                qwen4::attend_flash_q4_split(q_, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, pos, n,
+                                             head_dim_, n_head_, n_kv_, attn_scale_, idx_sel_,
+                                             qwen4::kQsaTopBlocks, idx_tail_, att_, flash_scratch_, st_, at);
+                return;
+            }
             qwen4::attend_flash_q4(q_, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, pos, n, head_dim_, n_head_,
                                    n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_, st_, at);
         } else {
@@ -957,13 +979,52 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
 // The two matrix products are the unit's lin(); the grouped norm, the SiLU/inject epilogues, the gated mean
 // and the write-back are the unit's own kernels (qwen4_hc.cu).
 void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, const Dev& up, float* b,
-                   float* h0, int n) {
+                   float* h0, int n, void* h0_q8, const float* xh_in) {
     const int hc = shape_.hc, e = n_embd_, lr = shape_.hc_lr;
+    // The gated mean and h0's Q8_1 image in one launch: a call that hands its branch input to a product saves the
+    // separate quantize, which is one launch a read at every row count.
+    const bool q8_h0 = h0_q8 != nullptr && e % 32 == 0;
+    auto mean = [&](const float* xh) {
+        if (q8_h0) qwen4::hc_mean_q8(hc_gate_, xh, h0, h0_q8, hc, e, n, st_);
+        else qwen4::hc_mean(hc_gate_, xh, h0, hc, e, n, st_);
+    };
+    constexpr uint32_t kGgmlQ8_0 = 8;
+    const int stride = down_inject.n_out;
+    // The whole read in two launches (qwen4_hc2.cu): norm, down and inject, then up, the gated mean and an optional
+    // write-back.  It holds bit parity with the five calls below on the shape it serves.  MEASURED 2026-12-06: it
+    // is SLOWER than the five calls here (36.8 t/s against 46.7 on mode A), because its first launch recomputes the
+    // grouped norm in every group and its second is eight blocks wide.  It stays as the base for the next attempt
+    // and is off by default; STRATA_QWEN4_HC2=1 runs it.
+    static const bool hc2_on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_HC2");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (hc2_on && xh_in == nullptr && qwen4::hc2_matches(hc, e, lr) && down_inject.type == kGgmlQ8_0 &&
+        up.type == kGgmlQ8_0 && down_inject.n_in == hc * e && down_inject.n_out == lr + hc && up.n_in == lr &&
+        up.n_out == hc * e && qwen4::hc_read_fused2(resid, fp(norm), down_inject.p, up.p, hc_xh_, hc_lo_, b, h0, hc,
+                                                    e, lr + hc, n, rms_eps_, st_, nullptr, nullptr, nullptr)) {
+        // The image the branch product reads: the same bytes the ordinary path's quantize would leave.
+        if (q8_h0) kernels::native_quantize_q8_1(h0, h0_q8, e * n, 1, st_);
+        return;
+    }
+    // A caller that already ran the norm and wrote its image (hc_combine_norm_q8) skips this read's norm launch:
+    // the down product reads the image it left in xq_, so the chain is down, pre, up, mean.
+    if (xh_in != nullptr) {
+        lin(down_inject, xh_in, hc_u_, n, xq_);
+        if (qwen4::hc_pre_q8(hc_u_, hc_lo_, b, q8_, hc, lr, stride, n, st_)) {
+            lin(up, hc_lo_, hc_gate_, n, q8_);
+            mean(xh_in);
+            return;
+        }
+        qwen4::hc_pre(hc_u_, hc_lo_, b, hc, lr, stride, n, st_);
+        lin(up, hc_lo_, hc_gate_, n);
+        mean(xh_in);
+        return;
+    }
     // A decode window's rows: both products are GEMVs, so the norm, the two epilogues and the gated mean fold
     // into the read's own launch (qwen4_hc.cu hc_read_fused).  Five calls become one, and at a window a token
     // that is the difference between the port and an engine.  The five-call path stays for a prompt batch,
     // where the products are GEMMs and the card's tiles win.
-    constexpr uint32_t kGgmlQ8_0 = 8;
     // The five-call path is the default: its two products are the decode MMVQ kernel.  The fused kernel keeps one
     // block a row; measured at 1.25 ms a call for three rows it was the window's largest cost, 10x the five calls.
     // STRATA_HC_FUSED=1 is the control arm that measures the old fused read.
@@ -971,13 +1032,12 @@ void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, 
         const char* v = std::getenv("STRATA_HC_FUSED");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
-    if (hc_fused && n <= kHcFusedRows && down_inject.type == kGgmlQ8_0 && up.type == kGgmlQ8_0 &&
+    if (hc_fused && !q8_h0 && n <= kHcFusedRows && down_inject.type == kGgmlQ8_0 && up.type == kGgmlQ8_0 &&
         down_inject.n_in == hc * e && down_inject.n_out == lr + hc && up.n_in == lr && up.n_out == hc * e) {
         qwen4::hc_read_fused(resid, fp(norm), down_inject.p, up.p, hc_xh_, b, h0, hc, e, lr + hc, n, rms_eps_,
                              st_);
         return;
     }
-    const int stride = down_inject.n_out;
     // The fast read: the grouped norm and the SiLU/inject epilogue each write the Q8_1 activation image too, so
     // the two products lose their separate quantize launch.  Same bytes, same kernels' outputs; a window's rows
     // only (a prompt batch keeps the five calls).  STRATA_QWEN4_HC_FAST=0 is the control arm.
@@ -986,19 +1046,19 @@ void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, 
         lin(down_inject, hc_xh_, hc_u_, n, q8_);
         if (qwen4::hc_pre_q8(hc_u_, hc_lo_, b, q8_, hc, lr, stride, n, st_)) {
             lin(up, hc_lo_, hc_gate_, n, q8_);
-            qwen4::hc_mean(hc_gate_, hc_xh_, h0, hc, e, n, st_);
+            mean(hc_xh_);
             return;
         }
         qwen4::hc_pre(hc_u_, hc_lo_, b, hc, lr, stride, n, st_);   // hc_pre_q8 wrote nothing
         lin(up, hc_lo_, hc_gate_, n);
-        qwen4::hc_mean(hc_gate_, hc_xh_, h0, hc, e, n, st_);
+        mean(hc_xh_);
         return;
     }
     qwen4::hc_norm(resid, fp(norm), hc_xh_, hc, e, n, rms_eps_, st_);
     lin(down_inject, hc_xh_, hc_u_, n);
     qwen4::hc_pre(hc_u_, hc_lo_, b, hc, lr, stride, n, st_);
     lin(up, hc_lo_, hc_gate_, n);
-    qwen4::hc_mean(hc_gate_, hc_xh_, h0, hc, e, n, st_);
+    mean(hc_xh_);
 }
 
 void Qwen4::quant_xn(int n) { kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_); }
@@ -1537,8 +1597,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     if (il == 1 && ple_on_) ple_apply(n);
     {
         Profile::Dev dev(Stage::HcAttn, st_, n);
-        hc_mix(r_, L.attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, n);
-        quant_xn(n);
+        hc_mix(r_, L.attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, n, xq_);
     }
     dbg("attn_in", il, xn_, n_embd_);
     if (B.gdn) {
@@ -1549,14 +1608,19 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         attn(B, pos_, n);
     }
     dbg("attn", il, ao_, n_embd_);
+    // The attention branch's write-back and the MoE read's norm in one launch: the write-back, the grouped norm
+    // and its Q8_1 image were three launches, and at one row each is a whole submission of the pass's fixed cost.
+    bool combined = false;
     {
         Profile::Dev dev(Stage::HcAttn, st_, n);
-        qwen4::hc_combine(r_, ao_, hc_b_attn_, shape_.hc, n_embd_, n, st_);
+        combined = qwen4::hc_combine_norm_q8(r_, ao_, hc_b_attn_, fp(L.ffn_norm), hc_xh_, xq_, shape_.hc, n_embd_,
+                                             n, rms_eps_, st_);
+        if (!combined) qwen4::hc_combine(r_, ao_, hc_b_attn_, shape_.hc, n_embd_, n, st_);
     }
     {
         Profile::Dev dev(Stage::FfnHc, st_, n);
-        hc_mix(r_, L.ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_up, hc_b_ffn_, xn_, n);
-        quant_xn(n);
+        hc_mix(r_, L.ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_up, hc_b_ffn_, xn_, n, xq_,
+               combined ? hc_xh_ : nullptr);
     }
     dbg("ffn_in", il, xn_, n_embd_);
     if (!batched(L, n)) moe_router(L, n);
@@ -1611,10 +1675,18 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     // sigmoid.  At a decode window that is one launch (qwen4_shexp.cu), with the same block readers the gate/up
     // lin already used (Q8_1 input, Q8_0 weights, f32 gate row) and the layer's own clamp.
     constexpr uint32_t kGgmlQ8_0 = 8;
-    if (n <= qwen4::kShexpFusedRows && L.sh_gate.type == kGgmlQ8_0 && L.sh_up.type == kGgmlQ8_0 &&
-        L.sh_down.type == kGgmlQ8_0 && L.sh_gate.n_in == n_embd_ && L.sh_gate.n_out == n_ff_shexp_ &&
-        L.sh_up.n_in == n_embd_ && L.sh_up.n_out == n_ff_shexp_ && L.sh_down.n_in == n_ff_shexp_ &&
-        L.sh_down.n_out == n_embd_ && xn_ != nullptr && xq_ != nullptr &&
+    // The fused launch runs one block a row.  At a decode row that is one SM on 3.1 MB of weights, which is a
+    // latency, not a bandwidth, measurement: measured 2026-12-06, mode A, 11.4 t/s fused against **39.0 t/s** on
+    // the six calls, so the six calls are the default and the fused launch is the control arm
+    // (STRATA_SHEXP_FUSED=1).  Do not flip this back without a same-binary A/B.
+    static const bool shexp_fused_on = [] {
+        const char* v = std::getenv("STRATA_SHEXP_FUSED");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (shexp_fused_on && n <= qwen4::kShexpFusedRows && L.sh_gate.type == kGgmlQ8_0 &&
+        L.sh_up.type == kGgmlQ8_0 && L.sh_down.type == kGgmlQ8_0 && L.sh_gate.n_in == n_embd_ &&
+        L.sh_gate.n_out == n_ff_shexp_ && L.sh_up.n_in == n_embd_ && L.sh_up.n_out == n_ff_shexp_ &&
+        L.sh_down.n_in == n_ff_shexp_ && L.sh_down.n_out == n_embd_ && xn_ != nullptr && xq_ != nullptr &&
         blocks_[(size_t) il].sh_gate_inp.p != nullptr) {
         qwen4::shexp_fused(xq_, xn_, L.sh_gate.p, L.sh_up.p, L.sh_down.p, fp(blocks_[(size_t) il].sh_gate_inp),
                            clamp_shexp_[(size_t) il], fo_, n_embd_, n_ff_shexp_, n, st_);
@@ -1656,8 +1728,7 @@ void Qwen4::mtp_input(const int32_t* tokens, int64_t base_row, int n, const floa
         lin(B.nextn_eh_proj, mtp_cat_, mtp_x_, m * hc);
         if (!store_only) continue;
         // The prefix a later guess attends: the row's key and value, from the block's own attn read.
-        hc_mix(mtp_x_, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, m);
-        quant_xn(m);
+        hc_mix(mtp_x_, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, m, xq_);
         attn_store(B, base_row + off, m);
         // Block 40's indexer sees every trunk row exactly as its KV does.  Without this its pool would hold only
         // the rows a guess wrote, and a sparse selection above kQsaSparseAbove would score blocks it never got.
@@ -1703,8 +1774,7 @@ void Qwen4::draft_step(int32_t token, int i) {
     }
     mtp_input(&token, pos, 1, h4, false);
     block_attend(pos, 1);
-    hc_mix(mtp_x_, B.hc_ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_up, hc_b_ffn_, xn_, 1);
-    quant_xn(1);
+    hc_mix(mtp_x_, B.hc_ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_up, hc_b_ffn_, xn_, 1, xq_);
     if (!batched(L, 1)) moe_router(L, 1);
     ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
     moe_shared(L, n_layer_, 1);
@@ -1744,8 +1814,7 @@ void Qwen4::block_attend(int64_t pos, int n) {
         throw std::logic_error("qwen4exp: block_attend was called without the drafter's scratch (--no-draft?)");
     Block& B = blocks_[(size_t) n_layer_];
     const int hc = shape_.hc, e = n_embd_;
-    hc_mix(mtp_x_, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, n);
-    quant_xn(n);
+    hc_mix(mtp_x_, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, n, xq_);
     mtp_dense_ = true;
     attn(B, pos, n);
     mtp_dense_ = false;
@@ -1753,3 +1822,8 @@ void Qwen4::block_attend(int64_t pos, int n) {
 }
 
 }  // namespace strata::poly
+
+
+
+
+

@@ -115,8 +115,11 @@ private:
     /// earlier batches compute, so the first token does not wait on the table.  No copy, advisory only.
     void read_ids(const int32_t* tokens, int n) override;
     /// The four-stream read: Xh from resid (n rows, stream-major), h0 the branch input, b the inject (null: none).
+    /// h0_q8, when given, receives the Q8_1 image of h0 in the same launch as the gated mean, so the call this
+    /// read feeds does not need a separate quantize. xh_in, when given, is the read's norm already computed and
+    /// its image already in xq_ (hc_combine_norm_q8 wrote both), so the norm launch is skipped.
     void hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, const Dev& up, float* b, float* h0,
-                int n);
+                int n, void* h0_q8 = nullptr, const float* xh_in = nullptr);
     /// Q8_1 forms of xn_ for the branch and the router.
     void quant_xn(int n);
     /// The per-layer embedding for `n` rows from pos_: gather rows (head-slowest), key/value, the grouped
@@ -257,6 +260,9 @@ private:
     int qsa_mode_ = 1;
     float *idx_kraw_ = nullptr, *idx_qraw_ = nullptr, *idx_q_ = nullptr, *idx_score_ = nullptr;
     int32_t *idx_sel_ = nullptr, *idx_tail_ = nullptr;
+    /// The split sparse-attention scratch (attend_flash_q4_split_scratch), grown on demand outside a capture.
+    void* flash_scratch_ = nullptr;
+    size_t flash_scratch_bytes_ = 0;
     int64_t idx_score_rows_ = 0;    ///< rows the score buffer holds at once
     std::vector<float> idx_hscore_;     ///< pinned: one group's scores
     std::vector<int32_t> idx_hsel_;     ///< rows x kQsaTopBlocks, -1 unused

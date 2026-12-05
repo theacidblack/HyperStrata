@@ -351,11 +351,124 @@ int timing_check() {
     return failed;
 }
 
+// ---- the split arm against the control arm and the oracle ----
+// For rows = 1 and 4 and selections of 1, 8 and 512 blocks, the same inputs go through the fp32 oracle, the
+// current one-launch kernel and the new split pair.  A small selection fits one non-empty chunk, so the pair must
+// be bit-for-bit equal to the control (the seam merge adds exact zeros and an exact exp(0)); a 512-block
+// selection is cut across chunks, so the pair must stay within kSplitTight of the control (the seam re-associates
+// the softmax rescale) and within the oracle's fp16 room kRoom.  The selected-block set is checked to be exactly
+// the ascending distinct blocks the case intended.
+constexpr float kSplitTight = 1e-4f;   // split vs control: fp32 seam-merge rounding, measured about 1e-6
+
+int split_check(uint8_t* kq, uint16_t* ks, uint8_t* vq, uint16_t* vs, int cache_rows) {
+    using strata::poly::qwen4::attend_flash_q4_split;
+    using strata::poly::qwen4::attend_flash_q4_split_chunks;
+    using strata::poly::qwen4::attend_flash_q4_split_scratch;
+    const float scale = 1.f / 16.f;
+    std::mt19937 rng(20261211u);
+    int bad = 0, cases = 0;
+    const int nss[] = {1, 8, 512};
+    for (int rows : {1, 4}) {
+        const int64_t pos = (int64_t) cache_rows - rows - 1;
+        const int chunks = attend_flash_q4_split_chunks(rows, kKv);
+        for (int nsel : nss) {
+            std::vector<float> q(size_t(rows) * kHeads * kD);
+            for (float& x : q) x = 2.f * (float) uniform(rng) - 1.f;
+            std::vector<int32_t> hsel(size_t(rows) * 512, -1), htail(size_t(rows) * 2, -1);
+            bool set_bad = false;
+            for (int r = 0; r < rows; ++r) {
+                const int64_t here = pos + r;
+                const int64_t complete = (here + 1) / 4;
+                std::vector<int32_t> blocks;
+                for (int i = 0; i < nsel; ++i) {
+                    int32_t b = (int32_t) ((int64_t) i * (complete - 1) / (nsel > 1 ? nsel - 1 : 1));
+                    if (!blocks.empty() && b <= blocks.back()) b = blocks.back() + 1;
+                    if (b < 0 || (int64_t) b >= complete) set_bad = true;
+                    blocks.push_back(b);
+                }
+                std::sort(blocks.begin(), blocks.end());
+                for (size_t i = 0; i < blocks.size(); ++i) hsel[size_t(r) * 512 + i] = blocks[i];
+                for (int i = 0; i < nsel; ++i) {   // the exact set: distinct, ascending, complete
+                    const int32_t b = hsel[size_t(r) * 512 + i];
+                    if (b < 0 || (int64_t) b >= complete) set_bad = true;
+                    if (i && b <= hsel[size_t(r) * 512 + i - 1]) set_bad = true;
+                }
+                if (nsel < 512 && hsel[size_t(r) * 512 + nsel] != -1) set_bad = true;
+                htail[size_t(r) * 2] = (int32_t) (complete * 4);
+                htail[size_t(r) * 2 + 1] = (int32_t) here;
+            }
+
+            float* dq = upload(q);
+            int32_t* dsel = upload(hsel);
+            int32_t* dtail = upload(htail);
+            float* oref = nullptr;
+            float* oc = nullptr;
+            float* os = nullptr;
+            cudaMalloc(&oref, q.size() * sizeof(float));
+            cudaMalloc(&oc, q.size() * sizeof(float));
+            cudaMalloc(&os, q.size() * sizeof(float));
+            void* dscratch = nullptr;
+            const size_t sbytes = attend_flash_q4_split_scratch(rows, kHeads, kKv, kD);
+            cudaMalloc(&dscratch, sbytes);
+            cudaMemset(oref, 0, q.size() * sizeof(float));
+            cudaMemset(oc, 0, q.size() * sizeof(float));
+            cudaMemset(os, 0, q.size() * sizeof(float));
+
+            attend_mask_q4(dq, kq, ks, vq, vs, pos, rows, kD, kHeads, kKv, scale, dsel, 512, dtail, oref, nullptr);
+            attend_flash_q4(dq, kq, ks, vq, vs, pos, rows, kD, kHeads, kKv, scale, dsel, 512, dtail, oc, nullptr);
+            attend_flash_q4_split(dq, kq, ks, vq, vs, pos, rows, kD, kHeads, kKv, scale, dsel, 512, dtail, os,
+                                  dscratch, nullptr);
+            const cudaError_t e = cudaDeviceSynchronize();
+            if (e != cudaSuccess) {
+                std::printf("FAIL split rows %d sel %d: CUDA %s\n", rows, nsel, cudaGetErrorString(e));
+                ++bad;
+                cudaFree(dq); cudaFree(dsel); cudaFree(dtail); cudaFree(oref); cudaFree(oc); cudaFree(os);
+                cudaFree(dscratch);
+                continue;
+            }
+            const std::vector<float> ref = download(oref, q.size());
+            const std::vector<float> got_c = download(oc, q.size());
+            const std::vector<float> got_s = download(os, q.size());
+            float big = 1.f, most_c = 0.f, most_s = 0.f, big_c = 1.f, dif_sc = 0.f;
+            bool exact = true;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                big = std::max(big, std::fabs(ref[i]));
+                most_c = std::max(most_c, std::fabs(got_c[i] - ref[i]));
+                most_s = std::max(most_s, std::fabs(got_s[i] - ref[i]));
+                big_c = std::max(big_c, std::fabs(got_c[i]));
+                dif_sc = std::max(dif_sc, std::fabs(got_s[i] - got_c[i]));
+                if (got_s[i] != got_c[i]) exact = false;
+            }
+            const bool single_chunk = nsel <= 8;   // fits one chunk: the pair must match the control exactly
+            const bool ok_ref = most_s <= kRoom * big && most_c <= kRoom * big;
+            const bool ok_pair = single_chunk ? exact : (dif_sc <= kSplitTight * big_c);
+            const bool ok = ok_ref && ok_pair && !set_bad;
+            ++cases;
+            if (!ok) ++bad;
+            std::printf("%s split rows=%d sel=%3d: grid %d vs %d blocks, chunks %d, vs oracle %.2e (<= %.1e), "
+                        "vs control %.2e (%s), selected set %s\n",
+                        ok ? "ok  " : "FAIL", rows, nsel, chunks * rows * kKv, rows * kKv, chunks,
+                        (double) most_s, (double) kRoom, (double) dif_sc,
+                        single_chunk ? (exact ? "bit-identical" : "NOT identical") : "tight bound",
+                        set_bad ? "WRONG" : "exact");
+            cudaFree(dq);
+            cudaFree(dsel);
+            cudaFree(dtail);
+            cudaFree(oref);
+            cudaFree(oc);
+            cudaFree(os);
+            cudaFree(dscratch);
+        }
+    }
+    std::printf("%s split arm vs control arm: %d cases\n", bad ? "FAIL" : "ok  ", cases);
+    return bad;
+}
+
 int run() {
     std::setbuf(stdout, nullptr);
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
-        std::printf("no CUDA device\n");
+        std::printf("SKIP: no CUDA device\n");
         return 77;
     }
     int cc_major = 0, cc_minor = 0;
@@ -377,6 +490,7 @@ int run() {
     uint8_t* vq = upload(V.quants);
     uint16_t* vs = upload(V.scales);
     bad += flash_check(kq, ks, vq, vs, cache_rows);
+    bad += split_check(kq, ks, vq, vs, cache_rows);
     cudaFree(kq);
     cudaFree(ks);
     cudaFree(vq);

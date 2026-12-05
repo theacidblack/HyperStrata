@@ -83,6 +83,20 @@ void hc_read_fused(const float* resid, const float* gamma, const void* down_q8, 
 void hc_combine_norm(float* r, const float* h, const float* b, const float* gamma, float* xh, int hc, int e,
                      int rows, float eps, void* stream);
 
+/// hc_mean plus the Q8_1 image of h0, in one launch: hc_mean_kernel's gated mean (same grid of one block a (row,
+/// 256-channel group), same per-channel sum, so h0 is its answer bit for bit), then native_quantize_q8_1's flat
+/// rows*e block layout over h0.  Each 256-channel group is eight whole 32-blocks, so a warp writes one block with
+/// the same arithmetic hc_norm_q8 already uses.  e must be a whole 32-blocks and h0_q8 non-null; otherwise this is a
+/// no-op (nothing is written) and the caller keeps the two-launch path.
+void hc_mean_q8(const float* gate, const float* xh, float* h0, void* h0_q8, int hc, int e, int rows, void* stream);
+
+/// hc_combine_norm plus the Q8_1 image of xh, in one launch: hc_combine_norm_kernel's write-back and grouped RMS
+/// (same block a (row, stream), same tree, so xh and r are that kernel's bit for bit), then the flat rows*(hc*e)
+/// Q8_1 image that hc_norm_q8 writes.  Returns false without launching when e is not a whole 32-blocks or xh_q8 is
+/// null, so every output is untouched and the caller keeps the plain path.
+bool hc_combine_norm_q8(float* r, const float* h, const float* b, const float* gamma, float* xh, void* xh_q8,
+                        int hc, int e, int rows, float eps, void* stream);
+
 /// The Q8_1 block the engine's lin() quantizes an activation into: one fp16 scale, one fp16 sum, 32 int8 codes.
 constexpr int kHcQ8_1Bytes = 36;
 

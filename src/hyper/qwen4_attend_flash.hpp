@@ -15,6 +15,7 @@
 
 #include "qwen4_attend_mask.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::poly::qwen4 {
@@ -57,5 +58,34 @@ void attend_flash_q4(const float* q, const uint8_t* kq, const uint16_t* ks, cons
                      int64_t pos, int rows, int dim, int n_head, int n_kv, float scale, const int32_t* sel_block,
                      int sel_stride, const int32_t* sel_tail, float* out, void* stream,
                      const long long* at = nullptr);
+
+// ------------------------------------------------------------------------------------------------ the split arm
+// attend_flash_q4() above stays the control arm: one CTA a (row, KV head), grid rows*n_kv.  At decode that is two
+// CTAs on a 46-SM card, so the kernel is latency-bound.  The split arm cuts each row's selected blocks into
+// `chunks` contiguous slices, runs one CTA a slice (grid chunks x rows*n_kv), and folds the partials in a second
+// launch.  It is opt-in: the caller picks the pair and allocates the scratch below.  The output is not promised
+// bit-identical to attend_flash_q4() (the seam merge re-associates the softmax rescale); it is within fp32
+// rounding of it, and the test pins that bound at 1e-4 relative against the control arm while keeping the 2e-2
+// fp16 bound against the fp32 oracle.
+
+/// The chunk count attend_flash_q4_split() uses for this batch: roughly one slice a streaming multiprocessor,
+/// clamped to [1, 64].  Read from the device once.  attend_flash_q4_split_scratch() and attend_flash_q4_split()
+/// both call it, so the size and the launch can never disagree.
+int attend_flash_q4_split_chunks(int rows, int n_kv);
+
+/// Bytes the caller must allocate for `scratch`.  Device memory, and it must be at least 16-byte aligned (a
+/// cudaMalloc pointer is 256-byte aligned and always suffices).  The layout is rows*n_kv*chunks partials of
+/// (8 max + 8 sum + 8*256 unnormalised value) fp32; chunks is attend_flash_q4_split_chunks(rows, n_kv).  Zero on
+/// an unsupported shape.  Size it once for the widest batch the caller runs and reuse it every token.
+size_t attend_flash_q4_split_scratch(int rows, int n_head, int n_kv, int head_dim);
+
+/// attend_flash_q4()'s arguments and answer through the split pair: the slice kernel, then the merge kernel, both
+/// on `stream`.  `scratch` is the device buffer attend_flash_q4_split_scratch() sized.  Nothing is enqueued when
+/// the shape is unsupported or scratch is null, so the caller can fall back to attend_flash_q4().  `at` as
+/// attend_flash_q4()'s (the split kernel reads the row's place from it).
+void attend_flash_q4_split(const float* q, const uint8_t* kq, const uint16_t* ks, const uint8_t* vq,
+                           const uint16_t* vs, int64_t pos, int rows, int dim, int n_head, int n_kv, float scale,
+                           const int32_t* sel_block, int sel_stride, const int32_t* sel_tail, float* out,
+                           void* scratch, void* stream, const long long* at = nullptr);
 
 }  // namespace strata::poly::qwen4

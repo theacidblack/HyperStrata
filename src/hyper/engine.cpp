@@ -57,6 +57,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <immintrin.h>
 #include <psapi.h>
 #endif
 
@@ -86,6 +87,9 @@ bool moe_time_on() {
 }
 std::atomic<long long> g_moe_launch_ns{0};
 std::atomic<long long> g_moe_launches{0};
+// STRATA_MOE_TIME=1: the router fence of one layer, summed for the request, so the line names the layers that wait.
+// Nothing touches it unless that flag was set at start-up.
+std::atomic<long long> g_fence_ns[128];
 
 // Engine::expert_rating() (EXPERT-RATING.md): R = hot + kRatingUsed * used + kRatingPartner * partner.  hot leads
 // (weight 1, implicit), used corrects (0.40), and a partner of a hot expert adds up to 0.25.  An outside expert wins a
@@ -5159,6 +5163,17 @@ void Engine::adapt_half() {
             moe_route_seen_ = stats_.route_wait_ms;
             moe_gpu_seen_ = stats_.gpu_experts;
             moe_cpu_n_seen_ = stats_.cpu_experts;
+            // The layers that waited longest, so the next change aims at a layer and not at an average.
+            std::fprintf(stderr, "hyper: decode moe layers:");
+            double worst = 0.0;
+            int worst_il = -1;
+            for (int il = 0; il < 64 && il < n_layer_; ++il) {
+                const double ms = (double) g_fence_ns[il].exchange(0, std::memory_order_relaxed) / 1e6;
+                if (ms <= 0.05) continue;
+                if (ms > worst) worst = ms, worst_il = il;
+                std::fprintf(stderr, " %d:%.1f", il, ms);
+            }
+            std::fprintf(stderr, " | worst %d:%.1f\n", worst_il, worst);
         }
         const int64_t hits = now.gpu_experts - hit_seen_gpu_;
         const int64_t misses = now.cpu_experts - hit_seen_cpu_;
@@ -6080,9 +6095,31 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     moe_pipeline_drain();   // the layer before's posted job, if a caller ever left one: no-op in the ordinary flow
     Clock::time_point t0 = Clock::now();
     const Clock::time_point host0 = t0;
-    ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
+    // STRATA_ROUTER_SPIN=1 is the A/B for the router fence: poll the event instead of letting the driver block
+    // on it.  A blocking wait that is not already satisfied costs a scheduler quantum on Windows, and this fence
+    // runs once a layer; a poll keeps the thread awake for the microseconds the queue needs.
+    static const bool router_spin = [] {
+        const char* v = std::getenv("STRATA_ROUTER_SPIN");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (router_spin) {
+        for (unsigned long spins = 0; cudaEventQuery((cudaEvent_t) ev_) == cudaErrorNotReady; ++spins) {
+            if (spins < 20000ul) {
+                _mm_pause();
+            } else {
+                SwitchToThread();
+            }
+        }
+        (void) cudaGetLastError();   // cudaErrorNotReady from a poll is not an error
+    } else {
+        ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
+    }
     const double fence_ms = ms_since(t0);
     stats_.route_wait_ms += fence_ms;
+    if (timed) {
+        const int slot = il >= 0 && il < 128 ? il : 127;
+        g_fence_ns[slot].fetch_add((long long) (fence_ms * 1e6), std::memory_order_relaxed);
+    }
     if (block_pass_) route_block(il, h_rl_, n);
     if (pool_ && prompt_rows_ >= 4096 && !block_pass_) {
         rekeep();

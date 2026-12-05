@@ -6,9 +6,11 @@
 //
 // At decode row counts that chain is launch-bound, so two fused kernels sit beside it: hc_read_fused_kernel
 // (the norm, the down GEMV over Q8_0, the epilogues and the up GEMV folded into the gated mean, one launch a
-// row) and hc_combine_norm_kernel (the write-back and the next norm, one launch a (row, stream)).  The chain
-// stays and is still what prefill calls.  Provenance: the fused shape follows the reference engines' hc_fused
-// idea, reimplemented here; no code was copied.
+// row) and hc_combine_norm_kernel (the write-back and the next norm, one launch a (row, stream)).  Two more pair
+// the Q8_1 images into those launches: hc_mean_q8_kernel (the gated mean and h0's image) and
+// hc_combine_norm_q8_kernel (the write-back, the next norm and xh's image), which delete the separate
+// native_quantize_q8_1 launches per read.  The chain stays and is still what prefill calls.  Provenance: the fused
+// shape follows the reference engines' hc_fused idea, reimplemented here; no code was copied.
 #include "qwen4_hc.hpp"
 
 #include <algorithm>
@@ -272,6 +274,33 @@ __global__ void hc_norm_q8_kernel(const float* __restrict__ x, const float* __re
         hc_q8_block(out[(size_t) b * 32 + lane], qs + (size_t) b * kHcQ8_1Bytes, lane);
 }
 
+/// hc_mean_kernel's gated mean, then the Q8_1 image of h0.  The grid is hc_mean's: one block a (row, 256-channel
+/// group), so the per-channel sum and the stored h0 value are that kernel's bit for bit.  The image is the flat
+/// rows*e layout native_quantize_q8_1 makes, read at this block's own group: 256 channels are eight whole 32-blocks,
+/// and a warp writes one block with hc_q8_block, so each group quantizes independently of the others and in the
+/// same block order.  e (and so each row's offset) must be a whole 32-blocks; the host refuses otherwise.
+__global__ void hc_mean_q8_kernel(const float* __restrict__ gate, const float* __restrict__ xh,
+                                  float* __restrict__ h0, unsigned char* __restrict__ h0_q8, int hc, int e,
+                                  int per_row) {
+    const int t = blockIdx.x / per_row;
+    const int group = (int) (blockIdx.x - t * per_row);
+    const int base = group * (int) blockDim.x;
+    const int i = base + (int) threadIdx.x;
+    if (i < e) {
+        const float* g = gate + (size_t) t * hc * e;
+        const float* x = xh + (size_t) t * hc * e;
+        float acc = 0.f;
+        for (int s = 0; s < hc; ++s) acc = hc_gate_mean_add(acc, g[(size_t) s * e + i], x[(size_t) s * e + i], hc);
+        h0[(size_t) t * e + i] = acc;
+    }
+    __syncthreads();   // every h0 value of the group is written before any lane reads one back to quantize it
+    const int lane = threadIdx.x & 31, warp = (int) (threadIdx.x >> 5), warps = (int) (blockDim.x >> 5);
+    const int nb = (e - base) >> 5;
+    unsigned char* q = h0_q8 + ((size_t) t * e + base) / 32 * kHcQ8_1Bytes;
+    for (int b = warp; b < nb; b += warps)
+        hc_q8_block(h0[(size_t) t * e + base + (size_t) b * 32 + lane], q + (size_t) b * kHcQ8_1Bytes, lane);
+}
+
 /// hc_pre_kernel's SiLU and inject epilogues, then the Q8_1 image of lo.  lr a whole 32-blocks, at most 256.
 __global__ void hc_pre_q8_kernel(const float* __restrict__ u, float* __restrict__ lo, float* __restrict__ b,
                                  unsigned char* __restrict__ lo_q8, int hc, int lr, int stride) {
@@ -286,6 +315,45 @@ __global__ void hc_pre_q8_kernel(const float* __restrict__ u, float* __restrict_
     unsigned char* qs = lo_q8 + (size_t) t * (size_t) nb * kHcQ8_1Bytes;
     for (int blk_i = warp; blk_i < nb; blk_i += warps)
         hc_q8_block(lr_row[(size_t) blk_i * 32 + lane], qs + (size_t) blk_i * kHcQ8_1Bytes, lane);
+}
+
+/// hc_combine_norm_kernel's write-back and grouped RMS, then the Q8_1 image of xh.  One block a (row, stream), the
+/// same 256-thread tree in the same order, so xh is hc_norm_kernel's answer for the written r bit for bit; the image
+/// is native_quantize_q8_1's flat rows*(hc*e) layout, one warp a 32-block, so this is hc_norm_q8_kernel's bytes.
+/// e a whole 32-blocks; the host refuses otherwise.
+__global__ void hc_combine_norm_q8_kernel(float* __restrict__ r, const float* __restrict__ h,
+                                         const float* __restrict__ b, const float* __restrict__ gamma,
+                                         float* __restrict__ xh, unsigned char* __restrict__ xh_q8, int hc, int e,
+                                         float eps) {
+    const int t = blockIdx.y;
+    const int s = blockIdx.x;
+    float* rs = r + (size_t) t * hc * e + (size_t) s * e;
+    const float* hs = h + (size_t) t * e;
+    __shared__ float red[256];
+    const float bs = b != nullptr ? b[(size_t) t * hc + s] : 1.f;
+
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < e; i += blockDim.x) {
+        const float v = hc_apply(rs[i], hs[i], bs);
+        rs[i] = v;
+        ss += v * v;
+    }
+    red[threadIdx.x] = ss;
+    __syncthreads();
+    for (int step = blockDim.x / 2; step > 0; step >>= 1) {
+        if (threadIdx.x < step) red[threadIdx.x] += red[threadIdx.x + step];
+        __syncthreads();
+    }
+    const float inv = hc_rms_inv(red[0], e, eps);
+    const float* g = gamma + (size_t) s * e;
+    float* out = xh + (size_t) t * hc * e + (size_t) s * e;
+    for (int i = threadIdx.x; i < e; i += blockDim.x) out[i] = rs[i] * inv * g[i];
+    __syncthreads();   // the whole stream is in xh before a warp reads it back to quantize it
+    const int lane = threadIdx.x & 31, warp = (int) (threadIdx.x >> 5), warps = (int) (blockDim.x >> 5);
+    const int nb = e >> 5;
+    unsigned char* qs = xh_q8 + ((size_t) t * hc + s) * (size_t) nb * kHcQ8_1Bytes;
+    for (int blk_i = warp; blk_i < nb; blk_i += warps)
+        hc_q8_block(out[(size_t) blk_i * 32 + lane], qs + (size_t) blk_i * kHcQ8_1Bytes, lane);
 }
 
 }  // namespace
@@ -330,6 +398,22 @@ void hc_combine_norm(float* r, const float* h, const float* b, const float* gamm
     if (rows <= 0 || hc <= 0 || e <= 0) return;
     dim3 grid(hc, rows);
     hc_combine_norm_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(r, h, b, gamma, xh, hc, e, eps);
+}
+
+bool hc_combine_norm_q8(float* r, const float* h, const float* b, const float* gamma, float* xh, void* xh_q8,
+                        int hc, int e, int rows, float eps, void* stream) {
+    if (rows <= 0 || hc <= 0 || e <= 0 || (e & 31) != 0 || xh_q8 == nullptr) return false;
+    dim3 grid(hc, rows);
+    hc_combine_norm_q8_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        r, h, b, gamma, xh, (unsigned char*) xh_q8, hc, e, eps);
+    return true;
+}
+
+void hc_mean_q8(const float* gate, const float* xh, float* h0, void* h0_q8, int hc, int e, int rows, void* stream) {
+    if (rows <= 0 || e <= 0 || (e & 31) != 0 || h0_q8 == nullptr) return;
+    const int per_row = (e + 255) / 256;
+    hc_mean_q8_kernel<<<rows * per_row, 256, 0, (cudaStream_t) stream>>>(
+        gate, xh, h0, (unsigned char*) h0_q8, hc, e, per_row);
 }
 
 bool hc_fast_enabled() {

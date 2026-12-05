@@ -30,6 +30,8 @@ _PRESET_FIELDS: tuple[str, ...] = (
     "tail_skip",
     "swaps",
     "expert_policy",
+    "expert_admit",
+    "expert_stage_mib",
     "threads",
     "pin",
     "ram_experts",

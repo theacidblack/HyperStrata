@@ -233,3 +233,33 @@ def test_the_admission_flag_takes_only_v1_or_v2() -> None:
     assert args.convert_args_to_map(row)["--expert-admit"] == "v2"
 
 
+
+def test_only_qwen4_turns_on_the_prediction_channels_and_staging(tmp_path: Path) -> None:
+    """The measured hit-rate win is Qwen4's: v2 predictors plus a 128 MiB stage budget.
+
+    Any other family must keep the engine default, so its cache placement cannot move.
+    """
+    lab = make_lab(tmp_path)
+    rows = {
+        "qwen4exp": ("qwen4", "qwen4"),
+        "qwen35moe": ("qwen36", "qwen36"),
+        "flint": ("flint", "flint"),
+        "inkling2": ("inkling2", "inkling2"),
+    }
+    for arch, (family, flag_family) in rows.items():
+        row = {
+            "id": f"cache-{arch}",
+            "name": f"Cache {arch}",
+            "family": flag_family,
+            "arch": arch,
+            "gguf": f"{arch}.gguf",
+        }
+        args.initialize(row)
+        cfg = runconfig.build_run_config(row, lab)
+        env = cfg.get("env") or {}
+        if arch == "qwen4exp":
+            assert env.get("STRATA_EXPERT_CACHE") == "v2", env
+            assert "128" == cfg["args"][cfg["args"].index("--expert-stage-mib") + 1]
+        else:
+            assert "STRATA_EXPERT_CACHE" not in env, (arch, env)
+            assert "--expert-stage-mib" not in cfg["args"], arch

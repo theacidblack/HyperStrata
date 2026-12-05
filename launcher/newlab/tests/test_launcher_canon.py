@@ -91,6 +91,7 @@ CANON: dict[str, dict[str, str]] = {
         "--expert-swaps": "64",
         "--expert-policy": "adaptive",
         "--expert-admit": "v2",
+        "--expert-stage-mib": "128",
         "--ram-experts-mib": "-1",
     },
 }

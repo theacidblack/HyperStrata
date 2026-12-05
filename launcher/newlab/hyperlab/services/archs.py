@@ -222,6 +222,11 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         # so the resident set keeps following the workflow.  Scale-free: a 3090 with every expert resident
         # asks for no swap at all, and a 6 GB card keeps the hottest set it can hold.
         expert_admit="v2",
+        # 128 MiB of probation slots for experts the partner table predicts.  Measured 2026-12-05 at an
+        # 11,430-token prompt: the hit rate rose from 46-48% to 52-60%, the CPU served about 1,000 fewer
+        # experts a request, and thrash stayed at 0-1.5 with a 1.00 damper.  The budget is the hysteresis:
+        # 512 MiB measured 99.8% prediction accuracy but churned 835 copies and thrashed 52 times.
+        expert_stage_mib=128,
         # The step is row-independent (1 row 130 ms, 3 rows 113, 8 rows 108), so the window is the
         # decode lever: eight rows fed by the repeat lookup and two MTP guesses, the Qwen3.6 canon.
         # A wide window costs about what a narrow one costs and returns more tokens a pass.

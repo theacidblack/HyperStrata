@@ -305,6 +305,11 @@ def build_run_config(
     env: dict[str, str] = {}
     if family is not None and family.gdn_mma:
         env["STRATA_GDN_MMA"] = "1"
+    if family is not None and family.family == "qwen4":
+        # The prediction channels (layer, context, partner) and the staging budget that spends them.  Measured
+        # 2026-12-05 at an 11,430-token prompt: they lift the expert-cache hit rate from 46-48% to 52-60% and
+        # take about 1,000 CPU serves off a request.  They change placement only, never routing or results.
+        env["STRATA_EXPERT_CACHE"] = "v2"
     # The Qwen4 diagnostic pair (STRATA_POLICY_STATS, STRATA_HOLD_TRACE) was an owner test on 2026-12-04.  It has no
     # speed flag in it and the numbers it measured are in docs/memory/runs.md, so a normal Qwen4 run no longer sets
     # it: the lab keeps its own switch for both.

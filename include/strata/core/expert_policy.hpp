@@ -218,9 +218,10 @@ inline float policy_smoothstep(float a, float b, float x) {
 
 /// True when a newcomer of this value per byte may take this resident's slot.  Split out so a caller that
 /// already knows the three numbers does not reach into the class.
-inline bool policy_swap_wins(float in_density, float out_density, float out_multiplier, float damper) {
+inline bool policy_swap_wins(float in_density, float out_density, float out_multiplier, float damper,
+                             float margin = kPolicyMargin) {
     if (!(in_density > 0.f) || !(out_density > 0.f)) return in_density > 0.f && !(out_density > 0.f);
-    return in_density >= kPolicyMargin * out_multiplier * damper * out_density;
+    return in_density >= margin * out_multiplier * damper * out_density;
 }
 
 /// Per-layer hot fraction for one report: the smallest, middle and largest share of a layer's experts that
@@ -365,16 +366,66 @@ public:
         // boundary takes its own step, so a large jump converges over the next few calls without a stall.
         if (count_.empty()) return;
         adapt_at_ += written;
-        if (adapt_at_ >= kPolicyAdaptEvery) {
-            adapt_at_ %= kPolicyAdaptEvery;
+        if (adapt_at_ >= adapt_every_) {
+            adapt_at_ %= adapt_every_;
             adapt_half_life();
         }
     }
 
     void set_half_life(float tokens) {
-        half_ = std::clamp(tokens, kPolicyHalfMin, kPolicyHalfMax);
+        half_ = std::clamp(tokens, half_min_, half_max_);
     }
     float half_life() const { return half_; }
+
+    // ---- the tunables ---------------------------------------------------------------------------------
+    //
+    // Every knob below is inert until a caller sets it: the defaults are the constants at the top of this
+    // file, so an arch that sets none of them runs exactly the cache it always ran.  The engine exposes them
+    // on the command line (and in the run config) so one operator can make one model's cache react faster
+    // and admit more hot experts without moving another model's numbers.
+
+    /// The half-life's range.  A lower floor lets a short, fast-moving task forget in tens of tokens.
+    void set_half_bounds(float lo, float hi) {
+        const float a = std::clamp(lo > 0.f ? lo : kPolicyHalfMin, 16.f, 16384.f);
+        const float b = std::clamp(hi > 0.f ? hi : kPolicyHalfMax, a, 65536.f);
+        half_min_ = a;
+        half_max_ = b;
+        half_ = std::clamp(half_, half_min_, half_max_);
+    }
+    float half_min() const { return half_min_; }
+    float half_max() const { return half_max_; }
+
+    /// The most one step may move the half-life, as a share of its current value.  The default is a quarter;
+    /// a bigger step converges sooner and can overshoot, a smaller one is smoother.
+    void set_half_step(float share) {
+        half_step_ = std::clamp(share > 0.f ? share : kPolicyHalfStep, 0.01f, 1.f);
+    }
+    float half_step() const { return half_step_; }
+
+    /// How many written tokens between two inner adaptation steps.  The request boundary always takes one.
+    void set_adapt_every(std::int64_t tokens) {
+        adapt_every_ = tokens > 0 ? tokens : kPolicyAdaptEvery;
+    }
+    std::int64_t adapt_every() const { return adapt_every_; }
+
+    /// A fixed v2 admission margin, 0 for the hit-rate-driven one.  Clamped to [1, 4]: a tie never evicts.
+    void set_admit_margin(float margin) {
+        admit_margin_ = margin > 0.f ? std::clamp(margin, 1.f, 4.f) : 0.f;
+    }
+    float admit_margin_setting() const { return admit_margin_; }
+
+    /// The v1 eviction margin.  Default kPolicyMargin.
+    void set_margin(float margin) {
+        margin_ = margin >= 1.f ? std::min(margin, 8.f) : kPolicyMargin;
+    }
+    float margin_setting() const { return margin_; }
+
+    /// Multiply the half-life by one factor, clamped to the range.  The engine's hit-rate controller steers
+    /// the memory with this: a low hit rate asks for a longer memory, a high one lets it follow the workload.
+    void nudge_half_life(float factor) {
+        if (!(factor > 0.f)) return;
+        half_ = std::clamp(half_ * factor, half_min_, half_max_);
+    }
 
     /// A profile's hot count for an expert, as of now.  Used once at load, so a cold start is the profile order.
     void seed(std::size_t i, float hot) {
@@ -808,7 +859,7 @@ public:
         if (!worth_swap(in)) return false;
         if (serve_on_cpu(in) && !staged(out)) return false;
         return policy_swap_wins(residency_score(in, in_bytes), residency_score(out, out_bytes),
-                                evict_multiplier(out, out_layer_best), damper());
+                                evict_multiplier(out, out_layer_best), damper(), margin_);
     }
 
     // ---- v2 admission: the trade in the engine's own units ----------------------------------------------
@@ -881,6 +932,7 @@ public:
     /// The admission margin at the request's measured hit rate: kPolicyAdmitMarginMax with no hits, narrowing to
     /// kPolicyAdmitMarginMin as the hit rate rises.  A tie never evicts.
     float admit_margin() const {
+        if (admit_margin_ > 0.f) return admit_margin_;
         const std::int64_t n = hits_ + misses_;
         const float hit = n > 0 ? (float) hits_ / (float) n : 0.f;
         return kPolicyAdmitMarginMin + (kPolicyAdmitMarginMax - kPolicyAdmitMarginMin) * (1.f - hit);
@@ -914,8 +966,12 @@ public:
     /// A byte budget for predictions.  0 leaves staging off, which is the default.
     void set_stage_budget(float bytes) { stage_budget_ = bytes > 0.f ? bytes : 0.f; }
     float stage_budget() const { return stage_budget_; }
+    /// The smallest share of the stage budget that stays usable whatever the measured prediction confidence.
+    /// Default kPolicyStageConfMin, which stage_conf() can never fall below anyway.
+    void set_stage_min_share(float share) { stage_min_share_ = std::clamp(share, 0.f, 1.f); }
+    float stage_min_share() const { return stage_min_share_; }
     /// Bytes the budget may still spend: the budget scaled by how well predictions have gone.
-    float stage_room() const { return stage_budget_ > 0.f ? std::max(0.f, stage_budget_ * stage_conf() - staged_total_) : 0.f; }
+    float stage_room() const { return stage_budget_ > 0.f ? std::max(0.f, stage_budget_ * std::max(stage_conf(), stage_min_share_) - staged_total_) : 0.f; }
 
     /// Would this expert earn a probation slot?  The budget is the sum of staged bytes, so it binds.
     bool stage_candidate(std::size_t i, float bytes) const {
@@ -994,15 +1050,15 @@ public:
         if (gaps_.empty()) return half_;
         const std::size_t mid = gaps_.size() / 2;
         std::nth_element(gaps_.begin(), gaps_.begin() + (std::ptrdiff_t) mid, gaps_.end());
-        return std::clamp(kPolicyGapPerHalf * gaps_[mid], kPolicyHalfMin, kPolicyHalfMax);
+        return std::clamp(kPolicyGapPerHalf * gaps_[mid], half_min_, half_max_);
     }
 
-    /// One continuous step toward the target: never a doubling, never more than a quarter of the way.
+    /// One continuous step toward the target: never a doubling, never more than a half-step of the way.
     void adapt_half_life() {
         const float target = target_half_life();
-        const float most = half_ * kPolicyHalfStep;
+        const float most = half_ * half_step_;
         const float step = std::clamp(target - half_, -most, most);
-        half_ = std::clamp(half_ + step, kPolicyHalfMin, kPolicyHalfMax);
+        half_ = std::clamp(half_ + step, half_min_, half_max_);
     }
 
     /// A prompt of a batch or more: the old rhythm says nothing about the new task.
@@ -1175,12 +1231,21 @@ private:
     std::int64_t clock_ = 0;
     std::uint32_t pass_gen_ = 0;
     float half_ = 256.f;
+    // The tunables.  The defaults reproduce the shipped constants exactly, so every caller that sets none
+    // of these sees the cache it always saw.
+    float half_min_ = kPolicyHalfMin;
+    float half_max_ = kPolicyHalfMax;
+    float half_step_ = kPolicyHalfStep;
+    std::int64_t adapt_every_ = kPolicyAdaptEvery;
+    float admit_margin_ = 0.f;
+    float margin_ = kPolicyMargin;
     float thrash_ = 0.f;
     float penalty_ = kPolicyCostNeutral;
     float cpu_ms_ = 0.f;
     float copy_ms_ = 0.f;
     float cost_samples_ = 0.f;
     float stage_budget_ = 0.f;
+    float stage_min_share_ = kPolicyStageConfMin;
     float staged_total_ = 0.f;
     float stage_conf_ = 0.5f;
     float stage_hits_ = 0.f;

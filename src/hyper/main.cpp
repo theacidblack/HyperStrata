@@ -1821,6 +1821,16 @@ void usage() {
                  "                         promotion when the serve is cheaper; v2 compares the copy's expected payback\n"
                  "                         (the expert's measured rhythm inside the half-life) with the CPU serve, so a\n"
                  "                         hot expert keeps moving in even when one copy costs more than one miss\n"
+                 "  --expert-half-min N    the adaptive cache's shortest half-life, in written tokens (default 128)\n"
+                 "  --expert-half-max N    its longest half-life, in written tokens (default 4096)\n"
+                 "  --expert-half-step F   the most one step may move the half-life, a share of its value (default 0.25)\n"
+                 "  --expert-adapt-every N written tokens between two inner adaptation steps (default 256)\n"
+                 "  --expert-admit-margin F  a fixed v2 admission margin, 1 or more (default: set by the hit rate)\n"
+                 "  --expert-margin F      the v1 eviction margin (default 1.25)\n"
+                 "  --expert-hit-target P  the cache hit rate, in percent, adapt_half() steers toward: a low hit rate\n"
+                 "                         lengthens the memory, a high one lets it follow the workload (default 0: off)\n"
+                 "  --expert-stage-min-share P  the percent of the stage budget always usable, whatever the prediction\n"
+                 "                         confidence (default 25)\n"
                  "  --ram-experts-mib N    hold N MiB of RAM for the experts outside VRAM, during answers too: the ones\n"
                  "                         used most lately; the rest stay in the file cache for other programs to take,\n"
                  "                         and are read back when a token needs them (default: all of them when they\n"
@@ -2215,6 +2225,14 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
+        else if (a == "--expert-half-min") o.expert_half_min = (float) std::atof(val());
+        else if (a == "--expert-half-max") o.expert_half_max = (float) std::atof(val());
+        else if (a == "--expert-half-step") o.expert_half_step = (float) std::atof(val());
+        else if (a == "--expert-adapt-every") o.expert_adapt_every = std::atoll(val());
+        else if (a == "--expert-admit-margin") o.expert_admit_margin = (float) std::atof(val());
+        else if (a == "--expert-margin") o.expert_margin = (float) std::atof(val());
+        else if (a == "--expert-hit-target") o.expert_hit_target = (float) std::atof(val());
+        else if (a == "--expert-stage-min-share") o.expert_stage_min_share = std::atoi(val());
         else if (a == "--tail-skip") {
             const std::string v = val();
             if (v == "auto") {
@@ -2324,6 +2342,40 @@ int main(int argc, char** argv) {
         const std::string s = v;
         if (s == "v2" || s == "2" || s == "adaptive") o.expert_admit = 1;
         else if (s == "v1" || s == "1" || s == "classic") o.expert_admit = 0;
+    }
+    // The adaptive cache's geometry, each the env twin of its --expert-* flag, so a run config can carry it
+    // without a new argv token.  A value of 0 is "leave the policy's default", never a real setting.
+    if (const char* v = std::getenv("STRATA_EXPERT_HALF_MIN")) {
+        const float f = (float) std::atof(v);
+        if (f > 0.f) o.expert_half_min = f;
+    }
+    if (const char* v = std::getenv("STRATA_EXPERT_HALF_MAX")) {
+        const float f = (float) std::atof(v);
+        if (f > 0.f) o.expert_half_max = f;
+    }
+    if (const char* v = std::getenv("STRATA_EXPERT_HALF_STEP")) {
+        const float f = (float) std::atof(v);
+        if (f > 0.f) o.expert_half_step = f;
+    }
+    if (const char* v = std::getenv("STRATA_EXPERT_ADAPT_EVERY")) {
+        const long long n = std::atoll(v);
+        if (n > 0) o.expert_adapt_every = n;
+    }
+    if (const char* v = std::getenv("STRATA_EXPERT_ADMIT_MARGIN")) {
+        const float f = (float) std::atof(v);
+        if (f > 0.f) o.expert_admit_margin = f;
+    }
+    if (const char* v = std::getenv("STRATA_EXPERT_MARGIN")) {
+        const float f = (float) std::atof(v);
+        if (f > 0.f) o.expert_margin = f;
+    }
+    if (const char* v = std::getenv("STRATA_EXPERT_HIT_TARGET")) {
+        const float f = (float) std::atof(v);
+        if (f > 0.f) o.expert_hit_target = f;
+    }
+    if (const char* v = std::getenv("STRATA_EXPERT_STAGE_MIN_SHARE")) {
+        const int n = std::atoi(v);
+        if (n > 0) o.expert_stage_min_share = n;
     }
     // STRATA_EXPERT_CACHE=v2: the second-generation cache counters and code paths.  Unset, or any value but
     // v2 / 2, keeps today's v1.  v2 changes no residency decision in this build.

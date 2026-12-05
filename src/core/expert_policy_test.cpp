@@ -1455,6 +1455,80 @@ int main() {
               "v2 admits: 76 uses inside the half-life pay the copy back many times");
     }
 
+    // ---- 57. the tunables: defaults are the shipped constants, and each knob moves only its own rule --------
+    {
+        ExpertPolicy p;
+        p.resize(8);
+        check(near(p.half_min(), kPolicyHalfMin) && near(p.half_max(), kPolicyHalfMax) &&
+                  near(p.half_step(), kPolicyHalfStep) && p.adapt_every() == kPolicyAdaptEvery &&
+                  p.admit_margin_setting() == 0.f && near(p.margin_setting(), kPolicyMargin) &&
+                  near(p.stage_min_share(), kPolicyStageConfMin),
+              "an untouched policy carries every shipped constant, so no arch moves by default");
+        // A floor of 16 and a ceiling of 1024 bound a nudge in both directions.
+        p.set_half_life(256.f);
+        p.set_half_bounds(16.f, 1024.f);
+        p.nudge_half_life(100.f);
+        check(near(p.half_life(), 1024.f), "a nudge stops at the tuned ceiling");
+        p.nudge_half_life(0.f);
+        check(near(p.half_life(), 1024.f), "a zero factor is not a nudge");
+        p.nudge_half_life(0.000001f);
+        check(near(p.half_life(), 16.f), "a shrinking nudge stops at the tuned floor");
+        // The step and the bounds steer adapt_half_life itself.
+        ExpertPolicy q;
+        q.resize(40);
+        q.set_half_bounds(16.f, 1024.f);
+        q.set_half_step(0.5f);
+        q.set_half_life(128.f);
+        q.set_clock(0);
+        for (std::size_t i = 0; i < q.size(); ++i) q.observe(i);
+        q.set_clock(64);
+        for (std::size_t i = 0; i < q.size(); ++i) q.observe(i);
+        q.adapt_half_life();
+        check(near(q.half_life(), 192.f), "a half-step moves half of the way to a 256-token target");
+    }
+    {
+        // The inner cadence: a 32-token rhythm adapts within one short answer when the cadence is 32.
+        ExpertPolicy p;
+        p.resize(8);
+        p.set_half_bounds(16.f, 4096.f);
+        p.set_adapt_every(32);
+        p.set_half_life(32.f);
+        p.set_clock(0);
+        for (std::size_t i = 0; i < p.size(); ++i) p.observe(i);
+        p.advance(15);
+        for (std::size_t i = 0; i < p.size(); ++i) p.observe(i);   // a 15-token rhythm: target 60
+        p.advance(16);
+        check(near(p.half_life(), 32.f), "under the cadence no inner step runs");
+        p.advance(1);
+        check(near(p.half_life(), 40.f), "at the tuned cadence the first step is a quarter of the way");
+    }
+    {
+        // A fixed admission margin overrides the hit-rate one; the eviction margin overrides v1's constant.
+        ExpertPolicy p;
+        p.resize(4);
+        p.set_admission(true);
+        p.set_admit_margin(2.5f);
+        check(near(p.admit_margin(), 2.5f), "a fixed admission margin is what the rule uses");
+        p.note_hit();
+        for (int k = 0; k < 100; ++k) p.note_miss();   // a low hit rate would raise the automatic margin
+        check(near(p.admit_margin(), 2.5f), "the fixed margin ignores the hit rate");
+        p.set_admit_margin(0.f);
+        check(p.admit_margin() > 1.2f, "back to automatic, a low hit rate widens the bar");
+        p.set_margin(2.f);
+        check(near(p.margin_setting(), 2.f), "the v1 margin takes its tuned value");
+        p.set_margin(0.5f);
+        check(near(p.margin_setting(), kPolicyMargin), "a margin under 1 is refused, not applied");
+    }
+    {
+        // The stage floor keeps part of a budget usable when the predictions have gone badly.
+        ExpertPolicy p;
+        p.resize(4);
+        p.set_stage_budget(1024.f);
+        p.set_stage_min_share(0.5f);
+        check(near(p.stage_room(), 512.f), "a confirmed-poor predictor still gets the tuned floor");
+        check(near(p.stage_min_share(), 0.5f), "the floor reads back");
+    }
+
     if (failures == 0) std::printf("expert_policy_test: ok\n");
     return failures == 0 ? 0 : 1;
 }

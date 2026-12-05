@@ -2813,6 +2813,31 @@ void Engine::init_policy() {
     policy_->resize(ne_all, (size_t) n_expert_);
     policy_->set_half_life((float) swap_half_);
     policy_->set_stage_budget((float) opt_.expert_stage_mib * 1024.f * 1024.f);
+    // The geometry knobs.  Each is inert at 0, so a run that sets none passes exactly the constants the policy
+    // shipped with.  One line names whatever was moved, so a measured run says how its cache was tuned.
+    if (opt_.expert_half_min > 0.f || opt_.expert_half_max > 0.f) {
+        const float lo = opt_.expert_half_min > 0.f ? opt_.expert_half_min : 0.f;
+        const float hi = opt_.expert_half_max > 0.f ? opt_.expert_half_max : 0.f;
+        policy_->set_half_bounds(lo, hi);
+    }
+    if (opt_.expert_half_step > 0.f) policy_->set_half_step(opt_.expert_half_step);
+    if (opt_.expert_adapt_every > 0) policy_->set_adapt_every(opt_.expert_adapt_every);
+    if (opt_.expert_admit_margin > 0.f) policy_->set_admit_margin(opt_.expert_admit_margin);
+    if (opt_.expert_margin > 0.f) policy_->set_margin(opt_.expert_margin);
+    if (opt_.expert_stage_min_share > 0) policy_->set_stage_min_share((float) opt_.expert_stage_min_share / 100.f);
+    hit_target_ = opt_.expert_hit_target > 0.f ? std::clamp(opt_.expert_hit_target / 100.f, 0.01f, 0.99f) : 0.f;
+    if (opt_.expert_half_min > 0.f || opt_.expert_half_max > 0.f || opt_.expert_half_step > 0.f ||
+        opt_.expert_adapt_every > 0 || opt_.expert_admit_margin > 0.f || opt_.expert_margin > 0.f ||
+        opt_.expert_stage_min_share > 0 || hit_target_ > 0.f) {
+        std::fprintf(stderr,
+                     "hyper: expert cache tuning: half %.0f..%.0f, step %.2f, adapt every %lld tokens, "
+                     "admit margin %s, evict margin %.2f, stage floor %.0f%%, hit target %s\n",
+                     (double) policy_->half_min(), (double) policy_->half_max(), (double) policy_->half_step(),
+                     (long long) policy_->adapt_every(),
+                     policy_->admit_margin_setting() > 0.f ? "fixed" : "from the hit rate",
+                     (double) policy_->margin_setting(), (double) (policy_->stage_min_share() * 100.f),
+                     hit_target_ > 0.f ? "set" : "off");
+    }
     // STRATA_EXPERT_CACHE=v2: the statistical predictors, each switchable for a same-binary A/B.  Every one of them
     // leaves the model alone and adds no forward pass; they fill the policy's one prediction channel.
     if (cache_gen_ >= 2) {
@@ -5142,6 +5167,17 @@ void Engine::adapt_half() {
         if (hits + misses > 0) {
             const float hit = (float) hits / (float) (hits + misses);
             hit_avg_ = hit_avg_ < 0.f ? hit : hit_avg_ * 0.75f + hit * 0.25f;
+        }
+        // The hit-rate controller, when a target is set: the reuse rhythm alone does not know whether the cache is
+        // actually landing.  A rate under the target lengthens the memory (keep the hot set longer); a rate well
+        // over it shortens the memory so a workload change is followed sooner.  A two-point dead band stops it
+        // hunting, and the step is bounded to a fifth of the current value, so it converges over a few requests.
+        if (hit_target_ > 0.f && hit_avg_ >= 0.f) {
+            const float err = hit_target_ - hit_avg_;
+            float f = 1.f;
+            if (err > 0.02f) f = 1.f + std::min(0.20f, err);
+            else if (err < -0.06f) f = 1.f - std::min(0.20f, -err);
+            if (f != 1.f) policy_->nudge_half_life(f);
         }
         answer_written_ = 0;
         workload_changed_ = false;

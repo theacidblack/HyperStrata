@@ -114,6 +114,16 @@ struct Options {
                                   ///< than a serve vetoes every promotion); 1 v2 (expected value: a copy is paid back
                                   ///< by the uses its own measured rhythm predicts, so the resident set keeps moving).
                                   ///< Capacity-independent: with every expert resident no swap is asked for.
+    // The adaptive cache's geometry, each a knob on --expert-*.  Zero keeps the policy's own default, so a run
+    // that sets none of them is the run this engine always made.
+    float expert_half_min = 0;    ///< --expert-half-min: the shortest half-life, in written tokens (default 128)
+    float expert_half_max = 0;    ///< --expert-half-max: the longest half-life, in written tokens (default 4096)
+    float expert_half_step = 0;   ///< --expert-half-step: the most one step may move the half-life, a share (0.25)
+    int64_t expert_adapt_every = 0; ///< --expert-adapt-every: written tokens between two inner adaptation steps
+    float expert_admit_margin = 0;  ///< --expert-admit-margin: a fixed v2 admission margin (0: from the hit rate)
+    float expert_margin = 0;        ///< --expert-margin: the v1 eviction margin (0: 1.25)
+    float expert_hit_target = 0;    ///< --expert-hit-target: the hit rate the cache steers toward, 0..100 (0: off)
+    int expert_stage_min_share = 0; ///< --expert-stage-min-share: percent of the stage budget always usable (0: 25)
     int expert_cache = 1;         ///< STRATA_EXPERT_CACHE: 1 (v1, default) today's cache; 2 (v2) the
                                   ///< second-generation counters and code paths.  v2 changes no placement yet.
     // Inkling 2 only: models of other families read neither, and ignore the two flags as they did before they existed.
@@ -1339,6 +1349,8 @@ protected:
     int64_t partner_at_ = 0;         ///< written tokens since follow()'s last deep partner refresh
     int64_t answer_written_ = 0;     ///< written tokens since trim(): a long answer raises the half-life
     float hit_avg_ = -1.f;           ///< the expert cache hit rate over the last requests, an exponential average
+    float hit_target_ = 0.f;         ///< --expert-hit-target (0..1): the hit rate adapt_half() steers the cache toward,
+                                     ///< 0: off, the half-life follows only the session's reuse rhythm
     int64_t hit_seen_gpu_ = 0, hit_seen_cpu_ = 0;   ///< stats() as the last request's hit rate left them
     bool workload_changed_ = false;  ///< a completed read folded its counts since trim(): adapt faster
     // A completed read's routed experts (fold_read()): one count per (layer, expert), added to recent_ once at the

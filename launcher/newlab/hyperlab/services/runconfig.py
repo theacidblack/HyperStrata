@@ -305,11 +305,9 @@ def build_run_config(
     env: dict[str, str] = {}
     if family is not None and family.gdn_mma:
         env["STRATA_GDN_MMA"] = "1"
-    if family is not None and family.family == "qwen4":
-        # Owner test 2026-12-04: the adaptive cache and the RAM hold are the thing under test.  Both lines are
-        # off in a normal run; remove this block once the numbers are recorded in docs/memory/runs.md.
-        env["STRATA_POLICY_STATS"] = "1"
-        env["STRATA_HOLD_TRACE"] = "1"
+    # The Qwen4 diagnostic pair (STRATA_POLICY_STATS, STRATA_HOLD_TRACE) was an owner test on 2026-12-04.  It has no
+    # speed flag in it and the numbers it measured are in docs/memory/runs.md, so a normal Qwen4 run no longer sets
+    # it: the lab keeps its own switch for both.
     # Per-launcher arch environment rows: a value the family's own group set.
     # They never reach the engine command line, so the argv stays flat and valid.
     for env_row in flag_service.env_registry():

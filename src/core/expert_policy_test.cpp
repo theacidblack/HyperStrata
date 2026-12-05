@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 
 namespace {
 
@@ -1274,6 +1275,184 @@ int main() {
               "with a swap slot the same swap is admitted");
         check(!p.swap_wins(0, 100.f, 1, 100.f, best, 0),
               "with no swap slot the cache is frozen and nothing is admitted");
+    }
+
+    // ---- 50. resize() is a fresh table: no state from the previous geometry survives ---------------------------
+    {
+        ExpertPolicy p;
+        p.resize(4);
+        p.set_half_life(1024.f);
+        p.set_stage_budget(1000.f);
+        p.observe(0, 8);
+        p.advance(100);
+        p.note_cost(2.f, 0.5f);
+        p.note_staged(0, 100.f);
+        p.note_hit();
+        p.note_miss();
+        p.note_copy_in(1, 10.0);
+        p.note_host_serve(1, 2.f);
+        p.note_prediction(1, 0.5f);
+        check(p.clock() == 100 && near(p.half_life(), 1024.f), "the first table took the setup");
+        p.resize(4);   // a new geometry, as a new model or a test would pass
+        check(p.clock() == 0, "a resize resets the clock");
+        check(near(p.half_life(), 256.f), "a resize resets the half-life to its neutral start");
+        check(!p.cost_known() && p.cpu_ms() == 0.f && p.copy_ms() == 0.f, "a resize forgets the cost sample");
+        check(near(p.staged_bytes(), 0.f, 1e-6f) && !p.staged(0), "a resize forgets a staged expert's bytes");
+        check(near(p.stage_conf(), 0.5f, 1e-6f), "a resize resets the stage confidence");
+        check(p.hits() == 0 && p.misses() == 0, "a resize clears the request counters");
+        check(p.swaps_in() == 0 && near((float) p.copied_bytes(), 0.f), "a resize clears the copy counters");
+        check(p.host_serves() == 0 && p.host_ms() == 0.f, "a resize clears the host counters");
+        check(p.guess_notes() == 0 && p.guess_hits() == 0, "a resize clears the guess counters");
+        check(p.frequency(0) == 0.f && p.fast_frequency(0) == 0.f && p.slow_frequency(0) == 0.f,
+              "a resize clears the tracks");
+    }
+
+    // ---- 51. a guess below the staging floor is no longer an active note ----------------------------------------
+    {
+        ExpertPolicy p;
+        p.resize(1);
+        p.note_prediction(0, kPolicyGuessShare);
+        check(p.guess_notes() == 1, "the first guess is a note");
+        // Six half-lives take a 0.50 share to 0.0078, below the 0.05 staging floor.
+        p.fade_prediction((std::int64_t) (kPolicyGuessHalf * 6.f));
+        check(near(p.predicted(0), 0.f, 1e-7f),
+              "a guess below the staging floor is dropped, not left as a residue");
+        p.note_prediction(0, kPolicyGuessShare);
+        check(p.guess_notes() == 2, "a fresh guess after the old one faded is counted as a new note");
+        p.observe(0);
+        check(p.guess_hits() == 1, "the pass confirms it once");
+        check(p.guess_recall() <= 1.f, "the measured recall never exceeds one");
+    }
+
+    // ---- 52. a non-finite cost sample is ignored, not averaged into the veto ------------------------------------
+    {
+        ExpertPolicy p;
+        p.resize(2);
+        p.note_cost(std::numeric_limits<float>::infinity(), 1.f);
+        check(!p.cost_known(), "an infinite CPU cost sample is ignored");
+        p.note_cost(1.f, std::numeric_limits<float>::quiet_NaN());
+        check(!p.cost_known(), "a NaN copy cost sample is ignored");
+        p.note_cost(1.f, 1.f);
+        check(p.cost_known(), "a finite sample is still taken");
+    }
+
+    // ---- 53. the half-life adapts inside one long answer, on a 256-token cadence --------------------------------
+    {
+        ExpertPolicy p;
+        p.resize(1);
+        p.set_half_life(128.f);
+        p.observe(0);
+        p.advance(64);
+        p.observe(0);   // every 64 tokens: the target is 4 * 64 = 256
+        const float h0 = p.half_life();
+        check(near(h0, 128.f), "the half-life starts where it was set");
+        p.advance(128);   // 128 written tokens: below the cadence
+        check(near(p.half_life(), h0, 1e-5f),
+              "a 128-token advance alone does not reach the adaptive cadence");
+        p.advance(256);   // 384 accumulated: one cadence step, with no explicit adapt_half_life()
+        const float h1 = p.half_life();
+        check(h1 > h0,
+              "256 written tokens adapt the half-life toward the measured rhythm with no explicit call");
+        check(near(h1, h0 * (1.f + kPolicyHalfStep), 1e-3f),
+              "the inner step is the same bounded quarter step, toward 4 * 64 = 256");
+        check(h1 <= h0 * (1.f + kPolicyHalfStep) + 1e-3f,
+              "the inner cadence never exceeds one bounded step");
+        const float h2 = p.half_life();
+        p.advance(100000);   // a prefill-sized jump: one step, never 390 median passes
+        check(p.half_life() <= h2 * (1.f + kPolicyHalfStep) + 1e-3f,
+              "a huge clock jump takes at most one bounded half-life step");
+    }
+
+    // ---- 54. batched decay is value-exact: one jump equals the same tokens in 128-token steps -------------------
+    {
+        auto build = [](ExpertPolicy& p) {
+            p.resize(4, 2);
+            p.enable_predictors(true, false, false);
+            p.set_half_life(256.f);
+            const int zero[] = {0};
+            const int two[] = {0};
+            for (int t = 0; t < 20; ++t) {   // a stable pair at count 20
+                p.layer_learn_row(0, 0, zero, 1, false);
+                p.layer_learn_row(1, 0, two, 1, true);
+            }
+            const int a[] = {1};
+            const int b[] = {1};
+            p.layer_learn_row(0, 0, a, 1, false);
+            p.layer_learn_row(1, 0, b, 1, true);   // a second pair, count one
+            p.observe(0, 40);
+            p.observe(2, 3);
+        };
+        const std::int64_t jumps[2] = {256, 512};
+        for (std::int64_t jump : jumps) {
+            ExpertPolicy one;
+            build(one);
+            one.advance(jump);
+            ExpertPolicy split;
+            build(split);
+            for (std::int64_t done = 0; done < jump; done += 128) split.advance(128);
+            check(near(one.frequency(0), split.frequency(0), 1e-5f),
+                  "one jump and 128-token steps give the same medium count");
+            check(near(one.fast_frequency(0), split.fast_frequency(0), 1e-5f),
+                  "one jump and 128-token steps give the same fast count");
+            check(near(one.slow_frequency(0), split.slow_frequency(0), 1e-5f),
+                  "one jump and 128-token steps give the same slow count");
+            check(one.layer_count(0, 0, 0) == split.layer_count(0, 0, 0),
+                  "one jump and 128-token steps give the same transition count");
+            check(one.layer_count(0, 1, 1) == split.layer_count(0, 1, 1),
+                  "the count of one pair survives either split");
+        }
+    }
+
+    // ---- 55. the transition decay is the closed form, value-exact over a multi-half-life jump -------------------
+    {
+        ExpertPolicy p;
+        p.resize(4, 2);
+        p.enable_predictors(true, false, false);
+        const int zero[] = {0};
+        const int two[] = {0};
+        for (int t = 0; t < 20; ++t) {
+            p.layer_learn_row(0, 0, zero, 1, false);
+            p.layer_learn_row(1, 0, two, 1, true);
+        }
+        const int a[] = {1};
+        const int b[] = {1};
+        p.layer_learn_row(0, 0, a, 1, false);
+        p.layer_learn_row(1, 0, b, 1, true);
+        check(p.layer_count(0, 0, 0) == 20, "a stable pair reached count 20");
+        check(p.layer_count(0, 1, 1) == 1, "the one-off pair sits at count one");
+        p.advance((std::int64_t) (3 * kPolicyLayerHalf));
+        check(p.layer_count(0, 0, 0) == 3,
+              "three half-lives take count 20 to ceil(20 / 8) = 3, the closed form");
+        check(p.layer_count(0, 1, 1) == 1, "three half-lives leave a count of one at one");
+    }
+
+    // ---- 56. v2 admission at the measured 8 GB rates: v1 freezes the set, v2 keeps a hot expert moving ----------
+    {
+        const float expert_bytes = 1.64f * 1024.f * 1024.f;   // one Qwen4 expert, Q4_K gate/up + Q5_K down
+        auto build = [&](ExpertPolicy& p) {
+            p.resize(4);
+            p.set_half_life(610.f);   // the session's own half-life from the run's log
+            p.observe(1, 1);          // the resident
+            p.set_clock(572);
+            p.observe(0, 1);
+            p.set_clock(580);
+            p.observe(0, 1);          // the newcomer recurs every 8 tokens
+            p.refresh();
+            settle_cost(p, 0.05f, 0.10f);   // measured: CPU serve 0.05 ms, a copy 0.10 ms
+            p.set_copy_rate(0.10f / expert_bytes);
+        };
+        ExpertPolicy v1;
+        build(v1);
+        const float best = std::max(v1.value(0), v1.value(1));
+        check(v1.serve_on_cpu(0), "at the run's rates one CPU serve is cheaper than one copy");
+        check(!v1.swap_wins(0, expert_bytes, 1, expert_bytes, best),
+              "v1 refuses, so the set freezes even for an expert used every 8 tokens");
+        ExpertPolicy v2;
+        build(v2);
+        v2.set_admission(true);
+        check(v2.admit_ready(), "the measured copy rate and serve cost make v2 ready");
+        check(v2.swap_wins(0, expert_bytes, 1, expert_bytes, best),
+              "v2 admits: 76 uses inside the half-life pay the copy back many times");
     }
 
     if (failures == 0) std::printf("expert_policy_test: ok\n");

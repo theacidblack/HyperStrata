@@ -440,7 +440,9 @@ This table is part of the model. No lookup flag reads it or changes it.
 - The cache is bounded and counted in bytes, and the reader takes raw 72-byte rows, not decoded floats
   (`R-C-PLE.md` 252-285). `STATUS.md` 40 records the shipped bound as 152 MiB; the design default in
   `R-C-PLE.md` 261-262 is 256 MiB. The constant the unit actually opens with is `kPleDefaultCacheBytes`
-  in `qwen4_ple.hpp`, which this page did not read: PENDING.
+  in `qwen4_ple.hpp`: 608 MiB.  The set index is mixed and taken modulo the set count, so the budget is
+  not rounded; the older mask over the row's low bits both rounded 256 MiB down to 152 MiB of live cache
+  and collided a bigram row with its trigram neighbours.  `STRATA_QWEN4_PLE_CACHE_MB` overrides it.
 - Multi-sequence batches are refused: the hash uses the two predecessors of one sequence and a token
   shared by two sequences is ambiguous (`R-C-PLE.md` 124-127).
 - Cost verdict: the table cannot be on the decode critical path. 66.7 KiB a token is 2.7-6.7 MB/s and
@@ -454,12 +456,16 @@ This table is part of the model. No lookup flag reads it or changes it.
 - Context: `qwen4exp.context_length` 1,048,576. The engine ships 131072 and never lowers it
   (`FACTS.md` 19; `ROADMAP.md` 123).
 - MTP: present in the file. `qwen4exp.nextn_predict_layers` 1, block 40 carries its own attention, MoE,
-  hyper-connections and six `nextn.*` tensors (`FACTS.md` 33, 117-126). Wired only as a diagnostic
-  arm: block 40 produces guesses, but enabling it writes shared trunk state and changes the answer,
-  so `--draft` and a `--window` other than 1 are forced off with a warning at load (`qwen4.cpp`
-  65-71, 882-885). The published acceptance is about 0.89 at depth 1, 0.68 at 2, 0.48-0.51 at 3,
-  quoted from Unsloth in `R-A-ARCH.md` 712-716. Locally, one guess was accepted 78% of the time and
-  the default window 52%, measured on this rig.
+  hyper-connections and six `nextn.*` tensors (`FACTS.md` 33, 117-126). The engine turns it on by
+  default where the file has block 40. Block 40's attention takes n rows in one pass
+  (`Qwen4::block_attend`, dense below 2048 and QSA above), and `--batch-mtp` is no longer refused; the
+  engine's batch draft hook still feeds the single-stream nextn input and the GDN trunk has no per-row
+  snapshot, so the flag adds no batched guess yet. At `--window 1` a guess is byte-identical to no draft. Above
+  window 1 the drafter still writes state the trunk reads and changes the answer, so a run that
+  needs to match a no-draft run must pass `--no-draft`; the launcher does that for this family. The
+  published acceptance is about 0.89 at depth 1, 0.68 at 2, 0.48-0.51 at 3, quoted from Unsloth in
+  `R-A-ARCH.md` 712-716. Locally, one guess was accepted 78% of the time and the default window 52%,
+  measured on this rig.
 - Vision: absent from the two shards. No `clip.` or `vision.` metadata key; the only vision-adjacent key
   is `ple.image_token_id` 248056, and the vocab holds 248053 vision_start through 248057 video_pad
   (`R-F-VISION.md` 6-13). Upstream publishes a separate `mmproj-BF16.gguf` of 902,822,144 bytes
@@ -542,11 +548,26 @@ Flags and values shipped (`qwen4.cpp`, `STATUS.md` 50-54):
 | context | 131072 | the working context; the file allows 1M |
 | KV format | `q4_0` | default; `--kv q8_0` and `--kv fp16` are the only other formats the unit accepts (`qwen4.cpp` 268-277) |
 | batch | 1024 | prompt batch; concurrent sequences are refused |
-| expert policy | classic | the shared default |
+| expert policy | adaptive | the self-tuning cache; the lab writes `--expert-policy adaptive` for this family |
 | tail skip | 2 | the shared default |
-| window | 8 | lab preset; the engine forces 1 because the drafter is phase 8 (`qwen4.cpp` 67-71) |
-| drafter | off | block 40 is not wired to a draft path yet |
-| PLE cache | bounded, in bytes | `STATUS.md` 40 records 152 MiB; the design default is 256 MiB (`R-C-PLE.md` 261-262); constant PENDING |
+| window | 8 | the pass ceiling; the measured step is nearly row-independent (1 row 130 ms, 3 rows 113 ms, 8 rows 108 ms, `DECODE-PLAN-2026-12-05.md` 206-207), so a wider window is the decode lever. SUPERSEDED 2026-12-06: the earlier value 3 (owner order 2026-12-04) is replaced by the Qwen3.6 canon |
+| MTP | on, two guesses | block 40 is the drafter; one guess measured 84% acceptance and 30.3 t/s against 26.56 no-draft. Two guesses stay; the earlier window 3 pair is SUPERSEDED 2026-12-06. Speed PENDING |
+| repeat lookup | on, `--ngram-guesses 7`, `--ngram-match 2` | the Qwen3.6 canon. SUPERSEDED 2026-12-06: the earlier `--ngram off` measured 52% acceptance against 84% off; that older fact stays. Speed PENDING |
+| PLE cache | 608 MiB, in bytes | `kPleDefaultCacheBytes`; 2^20 eight-way sets of 76-byte rows. The old 256 MiB default rounded down to 152 MiB of live cache |
+
+The decode default now matches the Qwen3.6 canon: `--window 8 --ngram on --ngram-guesses 7
+--ngram-match 2 --mtp on --mtp-guesses 2`, with `--expert-policy adaptive --expert-admit v2`. The
+reason is the measured step, which is nearly row-independent: a wider window writes more tokens for
+about the same wall time. On Qwen3.6, window 8 with the repeat lookup measures about 150 t/s on
+code. That is a Qwen3.6 number, not a Qwen4 number; it is the hypothesis for Qwen4, not a Qwen4
+result. Qwen4 decode speed is PENDING. The two A/B arms are: baseline as shipped, against baseline
+plus `--ngram=on --ngram-guesses=7 --window=8`, same binary, same prompt and config.
+
+The older owner order of 2026-12-04 set window 3 with the repeat lookup off. That order is
+SUPERSEDED 2026-12-06 by the Qwen3.6 canon above. Its measured facts stay: one MTP guess reached
+84% acceptance and 30.3 t/s against 26.56 no-draft, and the repeat lookup measured 52% acceptance
+against 84% off. The drafter still changes the answer above window 1, so a no-draft match needs
+`--no-draft`.
 
 - Rollback environments, both for a same-binary A/B:
   - `STRATA_QWEN4_PLE=0` runs block 1 without the per-layer embedding and leaves the rest of the model
@@ -595,11 +616,11 @@ streams the PLE n-gram table from NVMe with no table in RAM (`STATUS.md` 6-32).
   (`STATUS.md` 24).
 - Device block selection 323 us at 32,768 blocks, about 3.6 ms a token across 11 layers (`STATUS.md` 25).
 
-Two limits belong in the status, plainly. The MTP drafter produces guesses, but enabling it writes
-shared trunk state and changes the answer, so it is off; with it on, a run is a diagnostic arm, not
-a lane. The indexer cache is not yet part of a saved conversation above 2048 tokens, so a resume
-there would select blocks from uninitialised pooled keys; a fresh process below 2048 does not show
-it.
+Two limits belong in the status, plainly. The MTP drafter produces guesses and is now on by default
+with two guesses. It writes shared trunk state and changes the answer, so a run with it on is a
+diagnostic arm for exactness, not a lane, and its speed is PENDING. The indexer cache is not yet
+part of a saved conversation above 2048 tokens, so a resume would select blocks from uninitialised
+pooled keys; a fresh process below 2048 does not show it.
 
 PENDING:
 

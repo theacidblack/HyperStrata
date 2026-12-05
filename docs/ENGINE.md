@@ -67,9 +67,20 @@ to the PC's RAM, 128 to 1024 MiB. A bigger card keeps more and swaps less. An ex
 raised to 128 MiB at least: that is the safe margin, and the cache takes the rest. An 8 GB card
 therefore keeps 128 MiB, which the measured Inkling run holds without paging.
 
-`--phase-swap P,D` is off by default. A prompt read takes its staging buffer out of the expert
-cache only when the card has not the room, and gives it back when the read ends; the answer then
-grows the cache into everything that came free. Nothing is pinned to a card size.
+`--phase-swap P,D` sets the floor for every family; each family row carries a default (1024 MiB free
+for a read, 512 when the cache fills back), so a run that names nothing still swaps under pressure. A
+prompt read takes its staging buffer out of the expert cache only when the card has not the room,
+and gives it back when the read ends; the answer then grows the cache into everything that came
+free. Nothing is pinned to a card size, and nothing is given up when the card already has P MiB
+free. PENDING: P and D are unmeasured defaults, not a tuned pair.
+
+The staging path fills two pinned buffers in turn and copies each to the card while the other one
+fills. With `--ram-experts-mib` the pool keeps an expert's gate, up and down back to back, so the
+fill takes its gate and up as one copy and its down as another; a mapped expert is three copies.
+`STRATA_STAGE_AB=0` is the control arm for a same-binary A/B: it restores three copies an expert
+and a four-thread fill. The fill uses the engine's thread count, capped at 8. A prompt batch copies
+a whole layer's uncached experts whatever the routing to it, because at a batch of 1024 the routing
+selects nearly all of them.
 
 `--vram-pool` claims the card's VRAM once at load and moves it between the expert cache and the
 attention caches as the context grows.
@@ -85,6 +96,13 @@ not guaranteed bit-identical. Quality is PENDING; no run was made.
 
 `--expert-policy adaptive` is the self-tuning cache. It is the default. The lab writes it into a
 new run config. `classic` keeps the older fixed rule and is still selectable per model.
+
+`--expert-admit v1|v2` chooses the adaptive cache's admission rule. `v1` compares one CPU miss with
+one copy and keeps the expert in RAM when the miss is cheaper. `v2` amortizes the copy over the
+expert's measured uses, so a hot expert keeps moving in and the resident set keeps following the
+workflow instead of freezing. It is capacity-independent: a 24 GB card keeps every expert resident
+and swaps nothing, and a 6 GB card keeps the hottest subset it can hold. Qwen4 ships `v2`; the other
+families leave the flag empty and keep `v1`. It is placement only and never changes a result.
 
 `--expert-stage-mib N` lets the cache hold up to N MiB of predicted experts on probation.
 `0` turns this off. The default is `0`. It needs `adaptive`; with `classic` the engine ignores it

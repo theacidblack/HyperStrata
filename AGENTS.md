@@ -365,6 +365,9 @@ Do not promise a speed. Do not quote a number you did not see in the log.
 - Server tests: `python -m pytest serve -q`.
 - Lab checks: `powershell -File launcher\legacy\hyper_lab.ps1 -SelfTest` and `-FrameTest`.
 - Keep the source files pure ASCII with CRLF line endings.
+- Tests are source code and ship with the tree: every test lives in `tests/`, sorted by the fact it
+  protects, including the hardware tests that skip without a card. A test kept only on one PC is a
+  claim nobody else can check.
 - Every change ships a test that fails without it, added to the battery: `ctest` for C++,
   `python -m pytest serve` for the server, the lab suite for the lab. No test, no commit.
 - The battery has a fast lane and a full lane. Fast lane: no app mounts, no card, budget 180 s.

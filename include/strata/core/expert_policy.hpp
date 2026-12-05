@@ -131,6 +131,10 @@ inline constexpr float kPolicyHalfMax = 4096.f;
 inline constexpr float kPolicyHalfStep = 0.25f;
 /// The half-life is this many typical reuse gaps.
 inline constexpr float kPolicyGapPerHalf = 4.f;
+/// The half-life also adapts on its own cadence inside one long answer: one bounded step per this many written
+/// tokens, so an answer that never reaches a request boundary still follows its own rhythm.  Same cadence idea
+/// as the transition table, and it costs one median pass every 256 tokens, not one per token.
+inline constexpr std::int64_t kPolicyAdaptEvery = 256;
 
 /// The fast and slow tracks' own half-lives, in tokens.
 inline constexpr float kPolicyFastHalf = 16.f;
@@ -265,16 +269,38 @@ public:
         total_.assign(layers, 0.f);
         fast_total_.assign(layers, 0.f);
         slow_total_.assign(layers, 0.f);
+        // The inner half-life cadence runs inside advance(), so the scratch vector target_half_life() sorts must
+        // already own its capacity: one reserve here keeps the hot path allocation-free from the first step.
+        gaps_.reserve(experts);
+        // A resize is a fresh table: every derived value goes with the old geometry.  Leaving the clock, the
+        // half-life, the cost sample or a staged byte behind would score new experts against a previous model's
+        // measurements, and a second resize (a new geometry, a test, a multi-card trim) would inherit them.
+        clock_ = 0;
+        half_ = 256.f;
         thrash_ = 0.f;
         pass_gen_ = 0u;
         pred_layer_ = pred_context_ = pred_partner_ = pred_gain_on_ = false;
         admit_v2_ = false;
         predict_gain_ = 1.f;
         layer_decay_ = 0.f;
+        adapt_at_ = 0;
         prev_layer_ = -1;
         id_ring_at_ = id_ring_len_ = 0;
         layer_tab_.clear();
         context_.clear();
+        penalty_ = kPolicyCostNeutral;
+        cpu_ms_ = copy_ms_ = 0.f;
+        cost_samples_ = 0.f;
+        stage_budget_ = 0.f;
+        staged_total_ = 0.f;
+        stage_conf_ = 0.5f;
+        stage_hits_ = stage_misses_ = 0.f;
+        hits_ = misses_ = swaps_in_ = evictions_out_ = stage_admissions_ = 0;
+        host_serves_ = 0;
+        copied_bytes_ = 0.0;
+        host_ms_ = 0.f;
+        copy_rate_ = 0.f;
+        guess_noted_ = guess_hit_ = 0;
     }
 
     std::size_t size() const { return count_.size(); }
@@ -294,19 +320,54 @@ public:
         const float ff = std::exp2(-(float) written / kPolicyFastHalf);
         const float fm = std::exp2(-(float) written / std::max(half_, 1.f));
         const float fs = std::exp2(-(float) written / kPolicySlowHalf);
-        for (float& v : fast_) v *= ff;
-        for (float& v : count_) v *= fm;
-        for (float& v : slow_) v *= fs;
+        // One pass over the table, not three: the three factors are already known and an expert's three tracks are
+        // independent of every other expert's, so interleaving the same three multiplies changes no arithmetic
+        // result - only the number of sweeps over the vectors.
+        const std::size_t n = count_.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            fast_[i] *= ff;
+            count_[i] *= fm;
+            slow_[i] *= fs;
+        }
         clock_ += written;
         // The transition table ages on a coarse cadence, never per token: a pass over it every kPolicyLayerHalf
         // written tokens, so a pattern the workload left behind fades without a hot-loop sweep.
         if (pred_layer_ && !layer_tab_.empty()) {
             layer_decay_ += (float) written;
-            while (layer_decay_ >= kPolicyLayerHalf) {
-                layer_decay_ -= kPolicyLayerHalf;
-                for (LayerSlot& s : layer_tab_)
-                    if (s.count > 1) s.count = (std::uint16_t) ((s.count + 1) >> 1);
+            // Count the whole half-lives that elapsed once, then apply them as one closed form per slot instead of
+            // sweeping the whole table once per half-life.  The accumulator keeps only the sub-half residue, so a
+            // big jump (a prefill, a test) cannot leave a residue that re-triggers a sweep on every later token.
+            const std::int64_t halves = (std::int64_t) (layer_decay_ / kPolicyLayerHalf);
+            layer_decay_ -= (float) halves * kPolicyLayerHalf;
+            // A uint16 count reaches 1 after at most 16 halvings (65535 / 2^16 < 1), and every later halving is
+            // the identity on 0 and 1, so clamping the applied work at 16 is exact, not an approximation.
+            const int rounds = halves > 16 ? 16 : (int) halves;
+            if (rounds > 0) {
+                const std::uint32_t div = (std::uint32_t) 1u << rounds;   // 2^rounds, rounds in 1..16
+                for (LayerSlot& s : layer_tab_) {
+                    if (s.count > 1) {
+                        // ceil(count / 2^rounds), the closed form of `rounds` applications of (count + 1) >> 1.
+                        // Proof: (c + 1) >> 1 == ceil(c / 2) for every integer c >= 0, and
+                        // ceil(ceil(c / 2^k) / 2) == ceil(c / 2^(k+1)), so by induction k rounds of the step equal
+                        // one ceil(c / 2^k).  For c > 1 that value is at least 1, so max(1, ...) only restates the
+                        // old guard (a count of 1 was never halved further).
+                        const std::uint32_t q = ((std::uint32_t) s.count + div - 1u) / div;
+                        s.count = (std::uint16_t) (q > 0u ? q : 1u);
+                    }
+                }
             }
+        }
+        // Adapt inside one long answer, not only at a request boundary: every kPolicyAdaptEvery written tokens the
+        // session's own rhythm gets one bounded step.  On an empty table there is nothing to measure.  This does
+        // not allocate on the hot path: target_half_life() reuses gaps_, whose capacity survives the first call.
+        // One step per advance(), never one per elapsed period: a 131072-token prefill jump would otherwise run 512
+        // full-table median passes in one call.  The step is still bounded by kPolicyHalfStep, and the request
+        // boundary takes its own step, so a large jump converges over the next few calls without a stall.
+        if (count_.empty()) return;
+        adapt_at_ += written;
+        if (adapt_at_ >= kPolicyAdaptEvery) {
+            adapt_at_ %= kPolicyAdaptEvery;
+            adapt_half_life();
         }
     }
 
@@ -367,11 +428,17 @@ public:
         predicted_[i] = std::max(predicted_[i], v);
     }
 
-    /// Age the guessed-row channel: a prediction no pass confirms fades by its own half-life.
+    /// Age the guessed-row channel: a prediction no pass confirms fades by its own half-life.  A share that has
+    /// faded below the staging floor is dropped to zero: below that floor it cannot buy a probation slot, and a
+    /// residue would keep note_prediction() from counting the next guess at the same expert, which biases the
+    /// session's measured guess recall upward.
     void fade_prediction(std::int64_t written) {
         if (written <= 0) return;
         const float f = std::exp2(-(float) written / kPolicyGuessHalf);
-        for (float& v : predicted_) v *= f;
+        for (float& v : predicted_) {
+            v *= f;
+            if (v < kPolicyStageAt) v = 0.f;
+        }
     }
 
     /// The guess channel's share for an expert, 0 when nothing predicted it.
@@ -633,9 +700,11 @@ public:
     float copy_ms() const { return copy_ms_; }
     bool cost_known() const { return cost_samples_ > 0.5f; }
 
-    /// One measurement, in milliseconds per expert.  Non-positive values are ignored.
+    /// One measurement, in milliseconds per expert.  Non-positive or non-finite values are ignored: an infinite
+    /// sample would drive the stored cost to infinity and make every later veto a NaN comparison.
     void note_cost(float cpu_ms, float copy_ms) {
         if (!(cpu_ms > 0.f) || !(copy_ms > 0.f)) return;
+        if (!std::isfinite(cpu_ms) || !std::isfinite(copy_ms)) return;
         const float p = std::clamp(std::min(cpu_ms, copy_ms), kPolicyCostMin, kPolicyCostMax);
         penalty_ += kPolicyCostAlpha * (p - penalty_);
         cost_samples_ += 1.f;
@@ -1136,6 +1205,7 @@ private:
     bool admit_v2_ = false;   ///< STRATA_EXPERT_ADMIT=v2: the expected-value admission, off by default
     float predict_gain_ = 1.f;
     float layer_decay_ = 0.f;
+    std::int64_t adapt_at_ = 0;                      ///< tokens accumulated toward the next inner half-life step
     int prev_layer_ = -1;                            ///< the layer layer_learn_row() stored the previous set of
     std::uint16_t prev_ids_[kPolicyLayerRows][kPolicyLayerMax] = {};
     std::uint8_t prev_n_[kPolicyLayerRows] = {};

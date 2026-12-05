@@ -6,6 +6,9 @@
 //   * the expert cache was sized after the window's scratch was allocated, so --window 4 left the card holding fewer
 //     experts than --window 1 and the GPU/CPU split, and with it a layer's rounding, moved.  The scratch is now
 //     sized for the widest window on every run, so the cache is the same for every --window.
+//   * sizing the snapshots for the widest window gave a dense-snapshot model window - 1 records (7 for window 8),
+//     which took 251 MiB from Qwen4's expert cache at its default window of 4.  The records are now capped at the
+//     same three a window of four needed, for every model, so the widest window takes no more than the default.
 //   * step()'s replay keys ran past the slot block that was sized for 3*window + batch + 1, so with guesses and a
 //     batch they overlapped the next head's recordings.  The block is now sized for step()'s rows.
 //
@@ -66,8 +69,17 @@ int main() {
         check(windows_sized, "the scratch is sized for the widest window, not for --window");
         check(window_snap_places(4, true, 3) == 3 && window_snap_places(1, true, 3) == 3,
               "a spread model allocates the same snapshot places for window 1 and 4");
-        check(window_snap_places(4, false, 3) == 7 && window_snap_places(1, false, 3) == 7,
-              "a dense-snapshot model allocates the same places for window 1 and 4");
+        check(window_snap_places(4, false, 3) == 3 && window_snap_places(1, false, 3) == 3,
+              "a dense-snapshot model allocates the same snapshot places for window 1 and 4");
+        // The regression: a dense model used to take window - 1 records (7 for window 8), so sizing the scratch
+        // for the widest window took 251 MiB from Qwen4's expert cache at its default window of 4.  The cap is
+        // three for every model, so the widest window needs no more records than the default already paid for.
+        bool capped = true;
+        for (int w = 1; w <= kWindowMax; ++w)
+            capped = capped && window_snap_places(w, false, 3) == 3 && window_snap_places(w, true, 3) == 3;
+        check(capped, "every window and every model allocates exactly the snapshot cap, not one record a token");
+        check(window_snap_places(kWindowMax, false, 3) == window_snap_places(4, false, 3),
+              "a dense model's window 8 takes no more snapshot records than its default window 4");
         check(window_logit_rows(1, 0, false) == (size_t) kWindowMax &&
                   window_logit_rows(4, 0, false) == (size_t) kWindowMax,
               "the logits are sized for the widest window");

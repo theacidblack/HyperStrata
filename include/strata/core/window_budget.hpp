@@ -8,8 +8,13 @@
 //    are allocated before the expert cache is sized, so a larger window used to leave the card holding fewer
 //    experts.  Which experts run on the card and which on the CPU decides a layer's sums to the last bit, so
 //    changing --window changed the answer for the same request.  The scratch is therefore sized for the widest
-//    window the engine takes, whatever window runs; a smaller window only uses fewer of those rows.  The default
-//    window is already the widest, so its footprint does not move.
+//    window the engine takes, whatever window runs; a smaller window only uses fewer of those rows.
+//
+//    The snapshots are capped at kSnapPlaces for every model, not only where snaps_spread() is true: every arch's
+//    snapshot kernels take a bit for each row of a call (snap_of()/snap_slot()), so a cap of three is all any
+//    window needs, and keep() replays the rows above the highest one it kept.  That cap is the same number a dense
+//    model's default window of four already needed, so the default window's footprint does not move; the widest
+//    window no longer costs four extra records of recurrent state.
 //
 // 2. The snapshots cover all but the last token of a window.  keep(n) restores the state after the highest snapshot
 //    below n, then replays the tokens after it; when that snapshot is the one after token n-1, there is nothing to
@@ -38,10 +43,13 @@ inline int window_scratch_window(int requested) {
 }
 
 /// The recurrent-state snapshot places a run allocates: each token but the last when there is a place for each, else
-/// the cap, spread over the window.  Sized for window_scratch_window(), not for --window.
+/// the cap, spread over the window.  Sized for window_scratch_window(), not for --window.  The cap applies to every
+/// model: the snapshot kernels take a bit for any row, so three records serve the widest window as they serve a
+/// window of four, and the default window's footprint stays where it was.
 inline int window_snap_places(int requested, bool spread, int snap_cap) {
+    (void) spread;   // every arch's kernels leave a state after any row of a call; the cap is the same for all
     const int places = window_scratch_window(requested) - 1;
-    return spread ? std::min(places, snap_cap) : places;
+    return std::min(places, snap_cap);
 }
 
 /// The rows of logits a run allocates: the widest window, or step()'s rows when they are more.

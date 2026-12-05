@@ -24,7 +24,8 @@ __global__ void attend_mask_q4_kernel(const float* __restrict__ q, const uint8_t
                                       const uint16_t* __restrict__ ks, const uint8_t* __restrict__ vq,
                                       const uint16_t* __restrict__ vs, int64_t pos, int rows, int n_head, int n_kv,
                                       float scale, const int32_t* __restrict__ sel_block, int sel_stride,
-                                      const int32_t* __restrict__ sel_tail, float* __restrict__ out) {
+                                      const int32_t* __restrict__ sel_tail, float* __restrict__ out,
+                                      const long long* __restrict__ at_pos) {
     constexpr int kPer = D / 32;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -33,7 +34,7 @@ __global__ void attend_mask_q4_kernel(const float* __restrict__ q, const uint8_t
     const int row = who / n_head, h = who % n_head;
     const int kvh = h / (n_head / n_kv);
     const float* base = q + ((size_t) row * (size_t) n_head + (size_t) h) * (size_t) D;
-    const int64_t here = pos + row;
+    const int64_t here = (at_pos ? (int64_t) at_pos[0] : pos) + row;
     const int32_t* sel = sel_block + (size_t) row * (size_t) sel_stride;
     const int64_t t_first = sel_tail[2 * (size_t) row], t_last = sel_tail[2 * (size_t) row + 1];
     // Walk the selection, not the prefix: the visible positions are the selected complete blocks plus the
@@ -97,17 +98,17 @@ __global__ void attend_mask_q4_kernel(const float* __restrict__ q, const uint8_t
 
 void attend_mask_q4(const float* q, const uint8_t* kq, const uint16_t* ks, const uint8_t* vq, const uint16_t* vs,
                     int64_t pos, int rows, int dim, int n_head, int n_kv, float scale, const int32_t* sel_block,
-                    int sel_stride, const int32_t* sel_tail, float* out, void* stream) {
+                    int sel_stride, const int32_t* sel_tail, float* out, void* stream, const long long* at) {
     if (rows <= 0) return;
     if (dim != 256) return;   // the only head width this architecture has; the caller keeps the dense path
     const int warps = 8;
     const int blocks = (rows * n_head + warps - 1) / warps;
     attend_mask_q4_kernel<256><<<blocks, 32 * warps, 0, (cudaStream_t) stream>>>(
-        q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out);
+        q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at);
 }
 
 void attend_mask_q8(const float*, const int8_t*, const uint16_t*, const int8_t*, const uint16_t*, int64_t, int, int,
-                    int, int, float, const int32_t*, int, const int32_t*, float*, void*) {
+                    int, int, float, const int32_t*, int, const int32_t*, float*, void*, const long long*) {
     // q8_0 selection is not wired yet; the caller keeps the dense path for it.
 }
 

@@ -15,6 +15,8 @@
 #if defined(QSA_GPU_TEST)
 #include <cuda_runtime.h>
 #include <vector>
+
+#include "qwen4_attend_mask.hpp"
 #endif
 
 namespace q4 = strata::poly::qwen4;
@@ -48,6 +50,49 @@ std::vector<float> make_scores(int n, bool all_tie) {
         if (!all_tie && (i % 7) == 0) s[(size_t) i] = 0.5f;
     }
     return s;
+}
+
+// Deterministic values for the window test: the query rows, the f16 pooled keys and the small attention
+// cache.  No wall clock.
+uint32_t g_win_seed = 0x51ed270bu;
+float rnd(float lo, float hi) {
+    g_win_seed = g_win_seed * 1664525u + 1013904223u;
+    return lo + (hi - lo) * (float) (g_win_seed >> 8) / 16777216.f;
+}
+
+// The visible positions of one row, taken from the one rule the mask kernel walks (qwen4_attend_mask.hpp),
+// so "the mask" here is the mask the card would read.
+std::vector<int64_t> visible_positions(const std::vector<int32_t>& sel, int stride, int64_t here, int64_t tf,
+                                       int64_t tl) {
+    strata::poly::qwen4::AttendMaskWalk walk;
+    walk.init(sel.data(), stride, here, tf, tl);
+    std::vector<int64_t> out;
+    for (int64_t p; walk.next(p);) out.push_back(p);
+    return out;
+}
+
+// A masked attention output for one row over its visible positions, in double.  The selection, not the
+// arithmetic, is what the window test compares, so two identical masks must give the same value.
+void masked_attention(const float* q, const std::vector<float>& k, const std::vector<float>& v,
+                      const std::vector<int64_t>& vis, int dim, float* out) {
+    std::vector<double> w(vis.size(), 0.0);
+    double mx = -1e300;
+    for (size_t i = 0; i < vis.size(); ++i) {
+        const float* kr = k.data() + (size_t) vis[i] * (size_t) dim;
+        double dot = 0.0;
+        for (int d = 0; d < dim; ++d) dot += (double) q[d] * (double) kr[d];
+        w[i] = dot;
+        if (dot > mx) mx = dot;
+    }
+    std::vector<double> acc((size_t) dim, 0.0);
+    double sum = 0.0;
+    for (size_t i = 0; i < vis.size(); ++i) {
+        const double e = std::exp(w[i] - mx);
+        sum += e;
+        const float* vr = v.data() + (size_t) vis[i] * (size_t) dim;
+        for (int d = 0; d < dim; ++d) acc[(size_t) d] += e * (double) vr[d];
+    }
+    for (int d = 0; d < dim; ++d) out[d] = (float) (acc[(size_t) d] / sum);
 }
 
 int gpu_main() {
@@ -97,6 +142,174 @@ int gpu_main() {
                           all_tie ? " (all ties)" : "");
             check(same, what);
         }
+    }
+
+    // ---------------------------------- the decode window and prompt groups: 1..128 rows at once
+    // Above 2048 tokens, where the sparse mask really runs, one group-sized call is set against the per-row
+    // path: one qsa_score_f16 launch and one qsa_select_device_rows launch for the group against one launch
+    // a row.  The scores must be bit-identical, the selected ids and tails identical, the mask (the visible
+    // positions the mask kernel walks) identical, and a masked attention output from each mask within 1e-5.
+    // The window keeps the per-row top-k, and a tie at the cutoff still goes to the lower block id.
+    {
+        // 1..8 decode windows and the larger prompt groups (32, 128): the key-stationary default must agree with
+        // the old per-row path on every one, so a swapped accumulation order cannot pass.
+        constexpr int kWinRows = 128;
+        constexpr int kDim = 4;
+        const int64_t pos0 = 2400;   // 600+ complete blocks a row: above kQsaSparseAbove (2048 tokens)
+        const int nblk = (int) ((pos0 + kWinRows + 1) / q4::kQsaRatio);   // the widest window's block count
+        const int windows[] = {1, 2, 4, 8, 32, 128};
+        const int n_windows = (int) (sizeof(windows) / sizeof(windows[0]));
+        const float scale = 1.f / std::sqrt((float) q4::kQsaDim);
+        const size_t win_scores = (size_t) kWinRows * (size_t) nblk;
+
+        std::vector<float> q((size_t) kWinRows * q4::kQsaHeads * q4::kQsaDim);
+        for (float& x : q) x = rnd(-1.5f, 1.5f);
+        std::vector<uint16_t> pooled((size_t) nblk * q4::kQsaDim);
+        for (size_t i = 0; i < pooled.size(); ++i) {
+            const uint16_t bits = (uint16_t) (rnd(0.f, 1.f) * 65535.f);
+            pooled[i] = (uint16_t) ((bits & 0x8000u) | (((bits >> 11) % 30u) << 10) | (bits & 0x03FFu));
+        }
+
+        float* d_q = nullptr;
+        uint16_t* d_pool = nullptr;
+        float* d_win = nullptr;
+        float* d_one = nullptr;
+        q4::QsaSelection* d_bat = nullptr;
+        q4::QsaSelection* d_per = nullptr;
+        const bool alloc_ok =
+            cudaMalloc(&d_q, q.size() * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_pool, pooled.size() * sizeof(uint16_t)) == cudaSuccess &&
+            cudaMalloc(&d_win, win_scores * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_one, (size_t) nblk * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_bat, sizeof(q4::QsaSelection) * kWinRows) == cudaSuccess &&
+            cudaMalloc(&d_per, sizeof(q4::QsaSelection) * kWinRows) == cudaSuccess;
+        check(alloc_ok, "window: device buffers allocated");
+        if (alloc_ok) {
+            cudaMemcpy(d_q, q.data(), q.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_pool, pooled.data(), pooled.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+
+            std::vector<float> kb((size_t) (pos0 + kWinRows) * kDim), vb((size_t) (pos0 + kWinRows) * kDim);
+            for (float& x : kb) x = rnd(-1.f, 1.f);
+            for (float& x : vb) x = rnd(-1.f, 1.f);
+            char what[176];
+
+            for (int wi = 0; wi < n_windows; ++wi) {
+                const int rows = windows[wi];
+                // One field, so across the window only each row's complete-block count differs.
+                const std::vector<float> field = make_scores(nblk, false);
+                std::vector<float> all(win_scores, -1e30f);
+                for (int r = 0; r < rows; ++r)
+                    for (int b = 0; b < nblk; ++b) all[(size_t) r * nblk + b] = field[(size_t) b];
+                cudaMemcpy(d_win, all.data(), (size_t) rows * nblk * sizeof(float), cudaMemcpyHostToDevice);
+
+                // The window's scores in one launch, then the same rows one launch each.
+                q4::qsa_score_f16(d_q, d_pool, d_win, nblk, rows, pos0, nblk, scale, nullptr);
+                std::vector<float> batched((size_t) rows * nblk);
+                cudaMemcpy(batched.data(), d_win, (size_t) rows * nblk * sizeof(float), cudaMemcpyDeviceToHost);
+                bool score_same = cudaDeviceSynchronize() == cudaSuccess;
+                for (int r = 0; r < rows && score_same; ++r) {
+                    q4::qsa_score_f16(d_q + (size_t) r * q4::kQsaHeads * q4::kQsaDim, d_pool, d_one, nblk, 1,
+                                      pos0 + r, nblk, scale, nullptr);
+                    cudaDeviceSynchronize();
+                    std::vector<float> one((size_t) nblk);
+                    cudaMemcpy(one.data(), d_one, (size_t) nblk * sizeof(float), cudaMemcpyDeviceToHost);
+                    for (int b = 0; b < nblk && score_same; ++b)
+                        score_same = std::memcmp(&one[(size_t) b], &batched[(size_t) r * nblk + (size_t) b],
+                                                 sizeof(float)) == 0;
+                }
+                std::snprintf(what, sizeof(what), "window: %d rows at %lld score bit for bit as one launch a row",
+                              rows, (long long) pos0);
+                check(score_same, what);
+
+                // The window's selection in one launch, then one launch a row.
+                cudaMemset(d_bat, 0xFF, sizeof(q4::QsaSelection) * (size_t) rows);  // -1 block padding
+                const bool bat_ok = q4::qsa_select_device_rows(d_win, nblk, rows, pos0, d_bat, &ws,
+                                                              q4::kQsaRatio, q4::kQsaTopBlocks, nullptr);
+                for (int r = 0; r < rows; ++r) {
+                    cudaMemset(d_per + r, 0xFF, sizeof(q4::QsaSelection));
+                    const int nc = (int) ((pos0 + r + 1) / q4::kQsaRatio);
+                    q4::qsa_select_device(d_win + (size_t) r * nblk, nc, pos0 + r, d_per + r, &ws,
+                                          q4::kQsaRatio, q4::kQsaTopBlocks, nullptr);
+                }
+                std::vector<q4::QsaSelection> bat((size_t) rows), per((size_t) rows);
+                cudaMemcpy(bat.data(), d_bat, sizeof(q4::QsaSelection) * (size_t) rows, cudaMemcpyDeviceToHost);
+                cudaMemcpy(per.data(), d_per, sizeof(q4::QsaSelection) * (size_t) rows, cudaMemcpyDeviceToHost);
+                bool ids = bat_ok;
+                for (int r = 0; r < rows && ids; ++r) {
+                    if (bat[(size_t) r].n_block != per[(size_t) r].n_block ||
+                        bat[(size_t) r].tail_first != per[(size_t) r].tail_first ||
+                        bat[(size_t) r].tail_last != per[(size_t) r].tail_last)
+                        ids = false;
+                    for (int i = 0; i < per[(size_t) r].n_block && ids; ++i)
+                        ids = bat[(size_t) r].block[i] == per[(size_t) r].block[i];
+                }
+                std::snprintf(what, sizeof(what),
+                              "window: %d rows at %lld select the same ids and tails as one launch a row", rows,
+                              (long long) pos0);
+                check(ids, what);
+
+                // The mask and the attention output it produces, row by row, from each selection.
+                bool mask_same = true, out_same = true;
+                for (int r = 0; r < rows && mask_same; ++r) {
+                    const int64_t here = pos0 + r;
+                    auto vis_of = [&](const q4::QsaSelection& s) {
+                        std::vector<int32_t> sel((size_t) q4::kQsaTopBlocks, -1);
+                        for (int i = 0; i < s.n_block; ++i) sel[(size_t) i] = s.block[i];
+                        return visible_positions(sel, q4::kQsaTopBlocks, here, s.tail_first, s.tail_last);
+                    };
+                    const std::vector<int64_t> va = vis_of(bat[(size_t) r]), vp = vis_of(per[(size_t) r]);
+                    if (va != vp) {
+                        mask_same = false;
+                        break;
+                    }
+                    const float* qr = q.data() + (size_t) r * q4::kQsaHeads * q4::kQsaDim;
+                    float oa[kDim], op[kDim];
+                    masked_attention(qr, kb, vb, va, kDim, oa);
+                    masked_attention(qr, kb, vb, vp, kDim, op);
+                    for (int d = 0; d < kDim; ++d)
+                        if (!(std::fabs(oa[d] - op[d]) <= 1e-5f * (1.f + std::fabs(oa[d])))) out_same = false;
+                }
+                std::snprintf(what, sizeof(what), "window: %d rows at %lld walk the same mask as one launch a row",
+                              rows, (long long) pos0);
+                check(mask_same, what);
+                std::snprintf(what, sizeof(what),
+                              "window: %d rows at %lld give the same attention output within 1e-5", rows,
+                              (long long) pos0);
+                check(out_same, what);
+            }
+
+            // The cutoff tie: on an all-tie field every row keeps blocks 0..511, the lower ids, in both paths.
+            {
+                std::vector<float> all(win_scores, 0.f);
+                cudaMemcpy(d_win, all.data(), win_scores * sizeof(float), cudaMemcpyHostToDevice);
+                q4::qsa_score_f16(d_q, d_pool, d_win, nblk, kWinRows, pos0, nblk, scale, nullptr);
+                cudaMemset(d_bat, 0xFF, sizeof(q4::QsaSelection) * kWinRows);
+                const bool bat_ok = q4::qsa_select_device_rows(d_win, nblk, kWinRows, pos0, d_bat, &ws,
+                                                              q4::kQsaRatio, q4::kQsaTopBlocks, nullptr);
+                for (int r = 0; r < kWinRows; ++r) {
+                    cudaMemset(d_per + r, 0xFF, sizeof(q4::QsaSelection));
+                    const int nc = (int) ((pos0 + r + 1) / q4::kQsaRatio);
+                    q4::qsa_select_device(d_win + (size_t) r * nblk, nc, pos0 + r, d_per + r, &ws,
+                                          q4::kQsaRatio, q4::kQsaTopBlocks, nullptr);
+                }
+                std::vector<q4::QsaSelection> bat((size_t) kWinRows), per((size_t) kWinRows);
+                cudaMemcpy(bat.data(), d_bat, sizeof(q4::QsaSelection) * kWinRows, cudaMemcpyDeviceToHost);
+                cudaMemcpy(per.data(), d_per, sizeof(q4::QsaSelection) * kWinRows, cudaMemcpyDeviceToHost);
+                bool tie = bat_ok;
+                for (int r = 0; r < kWinRows && tie; ++r) {
+                    if (bat[(size_t) r].n_block != q4::kQsaTopBlocks) tie = false;
+                    for (int i = 0; i < bat[(size_t) r].n_block && tie; ++i)
+                        tie = bat[(size_t) r].block[i] == i && per[(size_t) r].block[i] == i;
+                }
+                check(tie, "window: an all-tie field keeps the 512 lowest ids for every row");
+            }
+        }
+        cudaFree(d_q);
+        cudaFree(d_pool);
+        cudaFree(d_win);
+        cudaFree(d_one);
+        cudaFree(d_bat);
+        cudaFree(d_per);
     }
 
     // ----------------------------------------------------------------------------------- kernel time
@@ -161,6 +374,31 @@ int main() {
     check(q4::qsa_mask_runs(1, 4096) && q4::qsa_mask_runs(1, 2049) && !q4::qsa_mask_runs(1, 2048) &&
               !q4::qsa_mask_runs(0, 131072),
           "sparse KV: the mask budget is 2048 tokens and mode 0 never masks");
+
+    // ------------------------------------------------------- block 40 selects like a trunk QSA layer
+    // The MTP drafter is a QSA layer: above the budget a draft selects the indexer's top blocks, as the reference
+    // layer was trained.  STRATA_QWEN4_MTP_QSA=0 keeps it dense over the whole prefix.  The trunk is never the
+    // control's subject, so a run with the control must select exactly as a run without it in every trunk layer.
+    {
+        const long long above = q4::kQsaSparseAbove + 4096, at = q4::kQsaSparseAbove;
+        check(q4::qsa_selection_runs(false, above, 1, true, true, true), "select: a trunk row above the budget selects");
+        check(!q4::qsa_selection_runs(false, at, 1, true, true, true), "select: a trunk row at the budget stays dense");
+        check(q4::qsa_selection_runs(true, above, 1, true, true, true),
+              "select: block 40 selects like the trunk by default");
+        check(q4::qsa_selection_runs(false, above, 1, true, true, true) ==
+                  q4::qsa_selection_runs(true, above, 1, true, true, true),
+              "select: block 40 and a trunk layer agree above the budget (the drafter's reference rule)");
+        check(!q4::qsa_selection_runs(true, above, 1, true, true, false),
+              "select: STRATA_QWEN4_MTP_QSA=0 keeps block 40 dense over the whole prefix");
+        check(q4::qsa_selection_runs(false, above, 1, true, true, false),
+              "select: the control changes no trunk layer");
+        check(!q4::qsa_selection_runs(true, at, 1, true, true, true), "select: block 40 stays dense at the budget too");
+        check(q4::qsa_selection_runs(true, at, 2, true, true, true), "select: mode 2 forces block 40 at any length");
+        check(!q4::qsa_selection_runs(false, above, 0, true, true, true), "select: mode 0 is a dense run");
+        check(!q4::qsa_selection_runs(false, above, 1, false, true, true), "select: no q4_0 KV, no selection");
+        check(!q4::qsa_selection_runs(false, above, 1, true, false, true), "select: no indexer pool, no selection");
+        check(q4::mtp_qsa_enabled(), "select: the drafter's indexer is on by default");
+    }
 
     // The top-block override is clamped to the selection buffer: below 1 means the default, above the
     // buffer means the maximum.  The default must stay 512 (nothing moves unless a run asks).

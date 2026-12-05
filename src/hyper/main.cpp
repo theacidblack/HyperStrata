@@ -6,6 +6,7 @@
 // The protocol is the one `strata --serve` speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
+#include "cpu_pin_list.hpp"
 #include "engine.hpp"
 #include "guesses.hpp"
 #include "main_cli_env.hpp"
@@ -1745,13 +1746,12 @@ void usage() {
                  "  --max-context N        tokens the attention caches hold (default 8192)\n"
                  "  --threads N            CPU threads for the experts that are not in VRAM (default: 70%% of the usable\n"
                  "                         CPUs; all of them in a container with a CPU quota)\n"
-                 "  --cpu-cores N|LIST     keep the process on physical cores, one logical processor each: N is a\n"
-                 "                         count taken from the highest numbered cores up, or a list and ranges of\n"
-                 "                         core numbers, as 0-7 or 2-7 or 1,3-5 (default: absent = off; a bare 0\n"
-                 "                         is core 0; Windows and Linux)\n"
-                 "  --cpu-threads LIST     keep the process on the listed logical processors, SMT siblings\n"
-                 "                         included, as 0-11 or 4,6,8,10,12,14 (default: absent = off; 0 is\n"
-                 "                         logical processor 0; not with --cpu-cores; Windows and Linux)\n"
+                 "  --cpu-cores N|LIST     deprecated alias of --cpu-threads: its numbers are logical processors too\n"
+                 "                         (Windows and Linux)\n"
+                 "  --cpu-threads N|LIST   keep the process on logical processors: N is a count taken from the\n"
+                 "                         highest numbered ones down, or a list and ranges of logical processor\n"
+                 "                         numbers, as 4,6,8,10,12,14 or 4-15 (default: absent = off; a bare 0\n"
+                 "                         is logical processor 0; Windows and Linux)\n"
                  "  --aux-cpus LIST|auto|off\n"
                  "                         the CPUs for threads that are neither pool workers nor the host:\n"
                  "                         off, auto or a list as 24,26 or 24-27 (Linux only; default: off)\n"
@@ -1817,10 +1817,16 @@ void usage() {
                  "                         (adaptive only).  Neither drops an expert, only placement\n"
                  "  --expert-stage-mib N   the VRAM an adaptive policy may spend on experts it predicts the answer will\n"
                  "                         use, in MiB (default 0: no staging)\n"
+                 "  --expert-admit R       the admission rule: v1 compares one CPU miss with one copy and forbids a\n"
+                 "                         promotion when the serve is cheaper; v2 compares the copy's expected payback\n"
+                 "                         (the expert's measured rhythm inside the half-life) with the CPU serve, so a\n"
+                 "                         hot expert keeps moving in even when one copy costs more than one miss\n"
                  "  --ram-experts-mib N    hold N MiB of RAM for the experts outside VRAM, during answers too: the ones\n"
                  "                         used most lately; the rest stay in the file cache for other programs to take,\n"
                  "                         and are read back when a token needs them (default: all of them when they\n"
-                 "                         fit in the RAM that is free, else what is free less 4 GiB; -1: all of them)\n"
+                 "                         fit in the RAM that is free, else what is free less 4 GiB; -1: every expert\n"
+                 "                         the card does not hold, so the model is one set split between VRAM and RAM,\n"
+                 "                         each expert resident once)\n"
                  "  --lock-experts         lock the experts outside VRAM in RAM, so the system cannot drop them from the\n"
                  "                         file cache when other programs want the memory (Linux: up to ulimit -l)\n"
                  "  --prompt-batch N       prompt tokens read at a time (default 1024); about 1.4 MiB of VRAM each\n"
@@ -1923,136 +1929,28 @@ void no_power_throttling() {
 #endif
 }
 
-// --cpu-cores and --cpu-threads: keep the process on chosen physical cores, one logical processor each, or on chosen
-// logical processors, so that no two worker threads land on the SMT siblings of one core while another core sits idle.
-// --cpu-cores takes a count, taken from the highest numbered cores up, or a list of core numbers and ranges, as 2-7 or
-// 1,3-5; those indices are physical core numbers in the order the CPU topology names them, sorted by their primary
-// logical processor, never logical processor numbers.  --cpu-threads takes only that list, where every number is a
-// logical processor of the process's group, SMT siblings included.  This runs once, in main, before the engine makes
-// any thread: the process affinity covers every thread made afterwards, so no thread is pinned by hand.
-bool digits_only(const std::string& s, int& v) {
-    if (s.empty() || s.size() > 9) return false;
-    for (const char ch : s)
-        if (ch < '0' || ch > '9') return false;
-    v = std::atoi(s.c_str());
-    return true;
-}
-
-// "1,3-5" into ascending, unique indices below total.  Every failure prints one sentence and leaves the mask alone.
-bool parse_index_list(const std::string& spec, int total, const char* one, const char* many, std::vector<int>& out) {
-    size_t at = 0;
-    while (at <= spec.size()) {
-        size_t comma = spec.find(',', at);
-        if (comma == std::string::npos) comma = spec.size();
-        const std::string tok = spec.substr(at, comma - at);
-        at = comma + 1;
-        int first = 0, last = 0;
-        const size_t dash = tok.find('-');
-        bool good = false;
-        if (dash == std::string::npos) {
-            good = digits_only(tok, first);
-            last = first;
-        } else {
-            good = digits_only(tok.substr(0, dash), first) && digits_only(tok.substr(dash + 1), last) && last >= first;
-        }
-        if (last >= total) {
-            std::fprintf(stderr, "hyper: CPU affinity: %s %d is not there, the %s are 0 to %d\n", one, last, many,
-                         total - 1);
-            return false;
-        }
-        if (!good) {
-            std::fprintf(stderr, "hyper: CPU affinity: \"%s\" is not a %s number or a range of them (the %s are 0 to "
-                                 "%d)\n", tok.c_str(), one, many, total - 1);
-            return false;
-        }
-        for (int c = first; c <= last; ++c) out.push_back(c);
-        if (comma == spec.size()) break;
-    }
-    std::sort(out.begin(), out.end());
-    out.erase(std::unique(out.begin(), out.end()), out.end());
-    return true;
-}
-
-#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
-// One representative logical processor per physical core, read from sysfs.  An
-// SMT pair shares thread_siblings_list, so the lowest allowed member stands for
-// the pair.  The CPU expert library has a richer reader, but the engine does not
-// link that library; this is the one list it needs.
-std::vector<int> linux_physical_cores(const cpu_set_t& allowed) {
-    std::vector<int> cores;
-    std::vector<int> seen;
-    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-        if (!CPU_ISSET(cpu, &allowed)) continue;
-        const std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
-                                 "/topology/thread_siblings_list";
-        int sibling = cpu;
-        if (FILE* f = std::fopen(path.c_str(), "r")) {
-            if (std::fscanf(f, "%d", &sibling) != 1) sibling = cpu;
-            std::fclose(f);
-        }
-        bool duplicate = false;
-        for (const int s : seen)
-            if (s == sibling) duplicate = true;
-        if (duplicate) continue;
-        seen.push_back(sibling);
-        cores.push_back(cpu);
-    }
-    return cores;
-}
-#endif
-
+// --cpu-threads: keep the process on logical processors, so that a worker thread can avoid the SMT
+// sibling of another worker.  --cpu-cores is the same flag under a deprecated name.  The value is a
+// count, taken from the highest numbered logical processors down, or a list and ranges of logical
+// processor numbers.  A pin only narrows the mask the process already has: it never widens onto a
+// processor the launcher or the OS did not allow.  This runs once, in main, before the engine makes
+// any thread: the process affinity covers every thread made afterwards, so no thread is pinned by
+// hand.  With no pin flag the process mask is left untouched and nothing is printed.
 void apply_cpu_affinity(const std::string& cores_spec, const std::string& threads_spec) {
-    const bool want_cores = !cores_spec.empty();
-    const bool want_threads = !threads_spec.empty();
-    if (!want_cores && !want_threads) return;
-    if (want_cores && want_threads) {
+    const bool alias = !cores_spec.empty();
+    if (alias && !threads_spec.empty()) {
         std::fprintf(stderr,
                      "hyper: CPU affinity: --cpu-cores and --cpu-threads cannot both be given, left as it is\n");
         return;
     }
+    const std::string& spec = alias ? cores_spec : threads_spec;
+    if (spec.empty()) return;
+    if (alias)
+        std::fprintf(stderr, "hyper: CPU affinity: --cpu-cores is deprecated, its list names logical processors "
+                             "like --cpu-threads\n");
 #if defined(_WIN32)
-    // One entry a physical core.  Its first group mask lists that core's logical processors; the lowest bit is the
-    // primary processor, and the other bits are its SMT siblings, which stay out of the mask.
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len == 0) {
-        std::fprintf(stderr, "hyper: CPU affinity: the CPU topology cannot be read, left as it is\n");
-        return;
-    }
-    struct Core {
-        WORD group;
-        WORD bit;
-    };
-    std::vector<Core> cores;
-    {
-        std::vector<char> buf(len);
-        if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
-                                              (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
-            std::fprintf(stderr, "hyper: CPU affinity: the CPU topology cannot be read, left as it is\n");
-            return;
-        }
-        for (DWORD off = 0; off < len; ) {
-            const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) (buf.data() + off);
-            if (e->Size == 0) break;
-            if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount > 0) {
-                const GROUP_AFFINITY& ga = e->Processor.GroupMask[0];
-                if (ga.Mask != 0) {
-                    const DWORD_PTR low = ga.Mask & (~ga.Mask + 1);
-                    WORD bit = 0;
-                    while (!((low >> bit) & 1)) ++bit;
-                    cores.push_back(Core{ga.Group, bit});
-                }
-            }
-            off += e->Size;
-        }
-    }
-    if (cores.empty()) {
-        std::fprintf(stderr, "hyper: CPU affinity: the CPU topology names no core, left as it is\n");
-        return;
-    }
-    // A DWORD_PTR holds 64 logical processors of one group, and SetProcessAffinityMask speaks of the process's own
-    // group only.  More than one group is refused rather than guessed.
-    WORD group = 0;
+    // SetProcessAffinityMask speaks of the process's own group only.  More than one group is refused
+    // rather than guessed.
     {
         USHORT groups = 0;
         GetProcessGroupAffinity(GetCurrentProcess(), &groups, nullptr);
@@ -2063,175 +1961,90 @@ void apply_cpu_affinity(const std::string& cores_spec, const std::string& thread
             std::fprintf(stderr, "hyper: CPU affinity: the process is in several processor groups, left as it is\n");
             return;
         }
-        group = list[0];
     }
-    for (const Core& c : cores) {
-        if (c.group != group) {
-            std::fprintf(stderr, "hyper: CPU affinity: the CPU has several processor groups, left as it is\n");
-            return;
-        }
-    }
-    std::sort(cores.begin(), cores.end(), [](const Core& a, const Core& b) { return a.bit < b.bit; });
-    const int total = (int) cores.size();
-    std::vector<int> chosen;   // the chosen cores, or the chosen logical processors
-    if (want_threads) {
-        // --cpu-threads: every number is a logical processor of this group, and an SMT sibling is a fair choice
-        const int threads = (int) GetActiveProcessorCount(group);
-        if (threads <= 0) {
-            std::fprintf(stderr, "hyper: CPU affinity: the processor group has no logical processor, left as it is\n");
-            return;
-        }
-        if (!parse_index_list(threads_spec, threads, "logical processor", "logical processors", chosen)) return;
-        DWORD_PTR mask = 0;
-        std::string list;
-        for (const int lp : chosen) {
-            mask |= (DWORD_PTR) 1 << lp;
-            if (!list.empty()) list += ",";
-            list += std::to_string(lp);
-        }
-        if (!SetProcessAffinityMask(GetCurrentProcess(), mask)) {
-            std::fprintf(stderr, "hyper: CPU affinity: the system refused the mask, left as it is\n");
-            return;
-        }
-        std::fprintf(stderr, "hyper: CPU affinity: logical %s, %d of %d threads, %d left to the system\n",
-                     list.c_str(), (int) chosen.size(), threads, threads - (int) chosen.size());
+    // The mask the process has now may already be narrowed by the launcher or the OS.  A pin only
+    // chooses inside it: it never widens the mask onto a processor the process may not use.
+    DWORD_PTR proc = 0, sys = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) || proc == 0) {
+        std::fprintf(stderr, "hyper: CPU affinity: the process mask cannot be read, left as it is\n");
         return;
     }
-    if (cores_spec.find(',') == std::string::npos && cores_spec.find('-') == std::string::npos) {
-        int n = 0;
-        if (!digits_only(cores_spec, n)) {
-            std::fprintf(stderr, "hyper: CPU affinity: \"%s\" is not a number of cores or a list of them\n",
-                         cores_spec.c_str());
-            return;
-        }
-        if (n <= 0) {
-            // A bare 0 is core 0: the picker can select one core, and it may be the first.
-            chosen.push_back(0);
-        } else {
-            if (n > total) {
-                std::fprintf(stderr,
-                             "hyper: CPU affinity: %d cores asked for, the CPU has %d physical cores: using %d\n",
-                             n, total, total);
-                n = total;
-            }
-            for (int i = total - n; i < total; ++i) chosen.push_back(i);
-        }
-    } else if (!parse_index_list(cores_spec, total, "core", "cores", chosen)) {
+    std::vector<int> available;
+    for (int lp = 0; lp < (int) (8 * sizeof(DWORD_PTR)); ++lp)
+        if ((proc >> lp) & 1) available.push_back(lp);
+    if (available.empty()) {
+        std::fprintf(stderr, "hyper: CPU affinity: the process may use no logical processor, left as it is\n");
         return;
     }
-    if (chosen.empty()) {
-        std::fprintf(stderr, "hyper: CPU affinity: no core chosen, left as it is\n");
+    std::vector<int> chosen;
+    std::string why;
+    if (!strata::hostcli::parse_cpu_pin(spec, available, chosen, &why) ||
+        !strata::hostcli::narrow_to_allowed(available, chosen, &why)) {
+        std::fprintf(stderr, "hyper: CPU affinity: %s\n", why.c_str());
         return;
     }
     DWORD_PTR mask = 0;
-    std::string core_list, logical;
-    for (const int c : chosen) {
-        mask |= (DWORD_PTR) 1 << cores[c].bit;
-        if (!core_list.empty()) core_list += ",";
-        core_list += std::to_string(c);
-        if (!logical.empty()) logical += ",";
-        logical += std::to_string((int) cores[c].bit);
+    std::string list;
+    for (const int lp : chosen) {
+        mask |= (DWORD_PTR) 1 << lp;
+        if (!list.empty()) list += ",";
+        list += std::to_string(lp);
+    }
+    if ((mask & ~proc) != 0) {
+        std::fprintf(stderr, "hyper: CPU affinity: a chosen processor is outside the process mask, left as it is\n");
+        return;
     }
     if (!SetProcessAffinityMask(GetCurrentProcess(), mask)) {
         std::fprintf(stderr, "hyper: CPU affinity: the system refused the mask, left as it is\n");
         return;
     }
-    std::fprintf(stderr, "hyper: CPU affinity: cores %s -> logical %s, %d cores left to the system\n",
-                 core_list.c_str(), logical.c_str(), total - (int) chosen.size());
+    std::fprintf(stderr, "hyper: CPU affinity: logical %s, %d of the %d processors this process may use, %d left\n",
+                 list.c_str(), (int) chosen.size(), (int) available.size(),
+                 (int) available.size() - (int) chosen.size());
 #elif defined(__linux__)
-    // Linux carries the same two meanings: --cpu-threads names allowed logical processors, --cpu-cores names
-    // physical cores, each represented by its first allowed logical processor.  The mask set here is inherited
-    // by every thread made afterwards, so the pool, the stagers and the host loop all follow it.
+    // The mask set here is inherited by every thread made afterwards, so the pool, the stagers and
+    // the host loop all follow it.
     cpu_set_t allowed_set;
     CPU_ZERO(&allowed_set);
     if (sched_getaffinity(0, sizeof allowed_set, &allowed_set) != 0) {
         std::fprintf(stderr, "hyper: CPU affinity: the CPU topology cannot be read, left as it is\n");
         return;
     }
-    std::vector<int> allowed;
+    std::vector<int> available;
     for (int c = 0; c < CPU_SETSIZE; ++c)
-        if (CPU_ISSET(c, &allowed_set)) allowed.push_back(c);
-    if (allowed.empty()) {
-        std::fprintf(stderr, "hyper: CPU affinity: the CPU topology names no core, left as it is\n");
-        return;
-    }
+        if (CPU_ISSET(c, &allowed_set)) available.push_back(c);
     std::vector<int> chosen;
-    if (want_threads) {
-        if (!parse_index_list(threads_spec, (int) allowed.size(), "logical processor", "logical processors", chosen))
-            return;
-        cpu_set_t mask;
-        CPU_ZERO(&mask);
-        std::string list;
-        for (const int lp : chosen) {
-            CPU_SET(allowed[(size_t) lp], &mask);
-            if (!list.empty()) list += ",";
-            list += std::to_string(lp);
-        }
-        if (sched_setaffinity(0, sizeof mask, &mask) != 0) {
-            std::fprintf(stderr, "hyper: CPU affinity: the system refused the mask, left as it is\n");
-            return;
-        }
-        std::fprintf(stderr, "hyper: CPU affinity: logical %s, %d of %d threads, %d left to the system\n",
-                     list.c_str(), (int) chosen.size(), (int) allowed.size(),
-                     (int) allowed.size() - (int) chosen.size());
-        return;
-    }
-#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
-    // x86: physical cores, each with its first allowed logical processor.
-    const std::vector<int> cores = linux_physical_cores(allowed_set);
-#else
-    // ARM has no SMT pair to fold here: every allowed logical processor is a core.
-    const std::vector<int> cores = allowed;
-#endif
-    const int total = (int) cores.size();
-    if (cores.empty()) {
-        std::fprintf(stderr, "hyper: CPU affinity: the CPU topology names no core, left as it is\n");
-        return;
-    }
-    if (cores_spec.find(',') == std::string::npos && cores_spec.find('-') == std::string::npos) {
-        int n = 0;
-        if (!digits_only(cores_spec, n)) {
-            std::fprintf(stderr, "hyper: CPU affinity: \"%s\" is not a number of cores or a list of them\n",
-                         cores_spec.c_str());
-            return;
-        }
-        if (n <= 0) {
-            // A bare 0 is core 0, as on Windows.
-            chosen.push_back(0);
-        } else {
-            if (n > total) {
-                std::fprintf(stderr,
-                             "hyper: CPU affinity: %d cores asked for, the CPU has %d physical cores: using %d\n",
-                             n, total, total);
-                n = total;
-            }
-            for (int i = total - n; i < total; ++i) chosen.push_back(i);
-        }
-    } else if (!parse_index_list(cores_spec, total, "core", "cores", chosen)) {
-        return;
-    }
-    if (chosen.empty()) {
-        std::fprintf(stderr, "hyper: CPU affinity: no core chosen, left as it is\n");
+    std::string why;
+    if (!strata::hostcli::parse_cpu_pin(spec, available, chosen, &why) ||
+        !strata::hostcli::narrow_to_allowed(available, chosen, &why)) {
+        std::fprintf(stderr, "hyper: CPU affinity: %s\n", why.c_str());
         return;
     }
     cpu_set_t mask;
     CPU_ZERO(&mask);
-    std::string core_list, logical;
-    for (const int c : chosen) {
-        CPU_SET(cores[(size_t) c], &mask);
-        if (!core_list.empty()) core_list += ",";
-        core_list += std::to_string(c);
-        if (!logical.empty()) logical += ",";
-        logical += std::to_string(cores[(size_t) c]);
+    std::string list;
+    for (const int lp : chosen) {
+        CPU_SET(lp, &mask);
+        if (!list.empty()) list += ",";
+        list += std::to_string(lp);
+    }
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &mask) && !CPU_ISSET(c, &allowed_set)) {
+            std::fprintf(stderr,
+                         "hyper: CPU affinity: a chosen processor is outside the process mask, left as it is\n");
+            return;
+        }
     }
     if (sched_setaffinity(0, sizeof mask, &mask) != 0) {
         std::fprintf(stderr, "hyper: CPU affinity: the system refused the mask, left as it is\n");
         return;
     }
-    std::fprintf(stderr, "hyper: CPU affinity: cores %s -> logical %s, %d cores left to the system\n",
-                 core_list.c_str(), logical.c_str(), total - (int) chosen.size());
+    std::fprintf(stderr, "hyper: CPU affinity: logical %s, %d of the %d processors this process may use, %d left\n",
+                 list.c_str(), (int) chosen.size(), (int) available.size(),
+                 (int) available.size() - (int) chosen.size());
 #else
     // Not Windows, not Linux: no pin is offered here.
+    (void) spec;
     (void) cores_spec;
     (void) threads_spec;
     std::fprintf(stderr, "hyper: CPU affinity: no pin on this system, left as it is\n");
@@ -2392,6 +2205,15 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--expert-admit") {
+            const std::string v = val();
+            if (v == "v2" || v == "2" || v == "adaptive") o.expert_admit = 1;
+            else if (v == "v1" || v == "1" || v == "classic") o.expert_admit = 0;
+            else {
+                std::fprintf(stderr, "hyper: --expert-admit is v1 or v2\n");
+                return 2;
+            }
+        }
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
         else if (a == "--tail-skip") {
             const std::string v = val();
@@ -2497,6 +2319,12 @@ int main(int argc, char** argv) {
     }
     // STRATA_EXPERT_STAGE_MIB: the staging budget, the same number as --expert-stage-mib, for the lab.
     if (const char* v = std::getenv("STRATA_EXPERT_STAGE_MIB")) o.expert_stage_mib = std::atoi(v);
+    // STRATA_EXPERT_ADMIT=v2: the same choice as --expert-admit, for a run config or a same-binary A/B.
+    if (const char* v = std::getenv("STRATA_EXPERT_ADMIT")) {
+        const std::string s = v;
+        if (s == "v2" || s == "2" || s == "adaptive") o.expert_admit = 1;
+        else if (s == "v1" || s == "1" || s == "classic") o.expert_admit = 0;
+    }
     // STRATA_EXPERT_CACHE=v2: the second-generation cache counters and code paths.  Unset, or any value but
     // v2 / 2, keeps today's v1.  v2 changes no residency decision in this build.
     if (const char* v = std::getenv("STRATA_EXPERT_CACHE")) {
@@ -2620,6 +2448,8 @@ int main(int argc, char** argv) {
         else if (o.expert_policy == 0 && o.expert_stage_mib > 0)
             std::fprintf(stderr, "hyper: expert staging needs --expert-policy adaptive; the %d MiB budget is "
                                  "ignored\n", o.expert_stage_mib);
+        if (o.expert_admit != 0 && o.expert_policy == 0)
+            std::fprintf(stderr, "hyper: --expert-admit needs --expert-policy adaptive; the choice is ignored\n");
         // Pages on another node than the threads are read at about two thirds of the speed.  The file cache puts a
         // page on the node of whatever read it first, so a file read back by something else lands on any.
         const bool far = engine.numa_share() > 0.0 && engine.numa_share() < 0.95;

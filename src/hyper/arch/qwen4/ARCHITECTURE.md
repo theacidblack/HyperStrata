@@ -1,7 +1,7 @@
 # Qwen4 engine internals
 
 Container document only. The code named here is not in this directory yet; the modularization
-commit moves it here (`RAW/plan/qwen4-2026-12-04/MODULARIZE.md` section 4). Until then the same
+commit moves it here (the workspace modularisation plan, section 4). Until then the same
 files sit flat in `src/hyper/`.
 
 The model dossier - file layout, tensor inventory, per-block table, features - is
@@ -29,8 +29,13 @@ From GGUF open to READY, in order:
 3. `load_geometry` resolves the draft state: block 40 is on when it carries its `nextn.*`
    tensors (`--no-draft` turns it off), then logs the three drafter states.
 4. `STRATA_QWEN4_QSA` is read here (mode 0-3, default 1) and logged.
-5. The PLE table is opened here through `PleTable::open` with `kPleDefaultCacheBytes`. Nothing is
-   mapped and nothing is read whole; the open prints one "PLE table streamed from ..." line.
+5. The PLE table is opened here through `PleTable::open` with `kPleDefaultCacheBytes`. The shard is
+   mapped read-only, so the rows come from the OS file cache and stay evictable, while the bounded
+   row cache keeps what the block needs; `STRATA_PLE_MMAP=0` selects the unbuffered positioned
+   reader instead. A mapped gather queues its pages with one `PrefetchVirtualMemory` (Windows) or
+   `MADV_WILLNEED` (Linux) before the copy, so a cold gather waits on a batch of reads instead of
+   one fault a page; `STRATA_PLE_PREFETCH=0` is the control arm. The open prints one "PLE table
+   streamed from ..." line.
    `STRATA_QWEN4_PLE=0` disables block 1's PLE after the open.
 6. Two load passes (`engine.cpp` 3840). `begin_pass()` sizes `blocks_`; `load_layer(il)` uploads
    each block's tensors, splitting `attn_qkv_gate` into `q|k|v` and `z`, and `ssm_beta_alpha`
@@ -57,12 +62,12 @@ sources are the model page memory section and `qwen4.cpp`.
 | attention KV, q4_0 | 6,336 B a token; 792.0 MiB at 131072 | card, `kv_alloc` | `qwen4.cpp` 289-293; model page memory section |
 | indexer cache | 40.0 MiB a layer; 440.0 MiB for 11 | card, `seq_alloc` | `qwen4.cpp` 327-338; `P07.md` 33 |
 | delta-net state | 60 MiB for 30 layers, plus 2.8 MiB conv history | card, `state_` | model page memory section |
-| PLE row cache | 256 MiB default (`kPleDefaultCacheBytes`); the measured run used 152 MiB | RAM, bounded | `qwen4_ple.hpp` 49; `P07.md` 9-10 |
-| PLE block scratch | 32 rows a chunk (`kPleChunk`), not the table | card | `qwen4.hpp` 173-199 |
+| PLE row cache | 608 MiB default (`kPleDefaultCacheBytes`), 2^20 eight-way sets; the measured run used 152 MiB | RAM, bounded | `qwen4_ple.hpp` 52-58; `P07.md` 9-10 |
+| PLE block scratch | 256 rows a chunk (`kPleChunkRows`), not the table | card | `qwen4.hpp` 201; `qwen4_ple.hpp` 52-62 |
 | trunk and hyper-connection weights | about 3.46 GiB for everything that is not experts or PLE | card, dense arena | model page memory section |
 | resident expert slots | 2086 of 10240 after load | card | `STATUS.md` 19 |
 | expert store | 18.58 GiB | file / RAM, staged by the expert cache | `STATUS.md` 68 |
-| n-gram table | 10.73 GiB | NVMe only, never mapped, never resident | `FACTS.md` 150-162 |
+| n-gram table | 10.73 GiB | NVMe only, read-only mapping of the shard (evictable, never resident, never in VRAM) | `FACTS.md` 150-162 |
 | shard 1 resident | 22.04 GiB | RAM, mapped by the GGUF reader | model page memory section |
 
 The one-row KV figure is `2 * ((2*256)/2 + 2*(256/32)*2) = 576` bytes a layer a token, times 11
@@ -85,8 +90,9 @@ timings.
 | --- | --- | --- | --- |
 | `qwen4_attend_mask.cu` | `attend_mask_q4`, `attend_mask_q8` | dense attention restricted to the selected complete blocks plus the trailing block, reading q4_0 or q8_0 KV in place; per-row mask. The walk visits each selected block's 4 tokens as an ascending range with a watermark, instead of scanning every position and binary-searching it; a dense or unsorted selection falls back to the exact old scan | walk 2.0 ms a row at 131072, 13.5x at 32768 and 2.5x at 4096 versus the prefix scan, bit-identical over 149 218 host checks; parity with dense `attend()` better than 1.2e-7 (`P07.md` 52-53) |
 | `qwen4_qsa.cu` | `qsa_store_raw_f16`, `qsa_query_f16`, `qsa_pool_f16`, `qsa_score_f16`, `qsa_select_device` | raw key store, query norm+RoPE, 4-token mean pool then norm+RoPE, rectified head score, top-512 MSD radix select on the card | select 81 us at 32768 blocks (Q6 device-select run reported 2026-12-04; no written log in this folder). `STATUS.md` 25 records the earlier 323 us at 32768 blocks |
-| `qwen4_ple_block.cu` | `ple_norm`, `ple_gate`, `ple_conv`, `ple_add` | grouped RMS, `sigmoid(sign(s)*sqrt(max(\|s\|,1e-6)))` gate, 4-tap dilation-3 conv, `hidden + gated + silu(conv)` | PENDING; the block is on the card, the page read is 197 us cold (host budget) |
-| `qwen4_hc.cu` | `hc_norm`, `hc_pre`, `hc_mean`, `hc_combine` | four-stream RMS with folded gamma, SiLU of `u/4`, `2*sigmoid(z/4)` inject, the mean, `X + b*h` | PENDING |
+| `qwen4_ple_block.cu` | `ple_norm`, `ple_gate`, `ple_conv`, `ple_add`, and the fused `ple_postops` / `ple_postops_normgate` | grouped RMS, `sigmoid(sign(s)*sqrt(max(\|s\|,1e-6)))` gate, 4-tap dilation-3 conv, `hidden + gated + silu(conv)`; the fused entry does both norms, the gate, the conv's ring read, the conv, the add and the ring write in two launches, so the host issues no per-row ring copy | PENDING; the block is on the card, the page read is 197 us cold (host budget) |
+| `qwen4_shexp.cu` | `shexp_fused` (pending wiring into `moe_shared`) | the shared expert in one launch at a decode window: gate and up Q8_0 GEMVs into shared, swiglu with the layer's clamp, down Q8_0 GEMV into `fo`, then the `ffn_gate_inp_shexp` dot and its sigmoid, which is six launches today (`lin` x4, `swiglu_clamp`, `mul_sigmoid`) | PENDING |
+| `qwen4_hc.cu` | `hc_norm`, `hc_pre`, `hc_mean`, `hc_combine`, and the fused `hc_read_fused` / `hc_combine_norm` | four-stream RMS with folded gamma, SiLU of `u/4`, `2*sigmoid(z/4)` inject, the mean, `X + b*h`; the fused read does the norm, both Q8_0 GEMVs, the two epilogues and the gated mean in one launch at a decode window (`n <= 8`), and `hc_mix` selects it there | PENDING |
 | `qwen4_gdn.cu` | `gdn_fused` | conv4+SiLU, delta rule, `sigmoid(z)` output gate in one launch, replacing four shared calls | adopted for n = 1..8; fused/chain 2.41 / 2.56 / 1.66 / 1.18 / 1.16 / 0.80 / 0.66x at n = 1, 2, 4, 8, 16, 32, 64; +3.0% decode at ctx 4096, identical ids |
 | `qwen4_mtp.cu` | `mtp_pack` | interleaves the normed token embedding and one normed HC stream into `eh_proj`'s rows | PENDING |
 
@@ -125,8 +131,11 @@ causal tail differs by position. The indexer query and pooled key rotate with th
    the final `hc_mix` with no inject and no write-back, reading `output_hc_norm`.
 4. The LM head (`output.weight`) produces logits; the sampler picks the token.
 5. If the drafter is on, `draft_rows`/`draft_step` run block 40 over its own KV cache. Block 40
-   is not in the trunk loop and its attention is dense in the current port; its own QSA indexer
-   is deferred, so above 2048 tokens it attends the whole causal prefix.
+   is not in the trunk loop. Its attention is a QSA layer like the trunk's, and `block_attend(pos,
+   n)` runs the four-stream read, the dense-or-sparse attention and the write-back for n rows in
+   one pass; `draft_step` runs its one row through the same call. The MoE, the `nextn.hc_head`
+   mixer and the logits still run a row at a time, because the engine's batch draft hook still
+   feeds the single-stream nextn input and the GDN trunk has no per-row recurrent snapshot.
    Open defect: enabling the drafter changes the trunk answer even when no guess joins the
    window, so the draft path is writing state the trunk owns. Until that is fixed, a run with the
    drafter is a diagnostic arm, not the shipped path. Acceptance is already 70 of 90 for one
@@ -155,13 +164,18 @@ run with `n` rows instead of 1:
 | --- | --- | --- | --- |
 | `--kv` | `q4_0`, `q8_0`, `fp16` | `q4_0` | attention cache format. Any other value is refused in `alloc_caches` |
 | `STRATA_QWEN4_QSA` | 0, 1, 2, 3 | 1 | 0: indexer off, dense. 1: sparse mask above 2048 tokens. 2: force the mask at any length (short-context A/B). 3: mask kernel with an empty selection (numeric A/B). Out of range falls back to 1 |
+| `STRATA_QWEN4_QSA_SPLIT` | 0, 1, unset | unset | Score-kernel arm. Unset: key-stationary tiles for a multi-row call (each block's pooled key loaded once and reused across an 8-row tile), the old split grid for a single row. 0: the old one-CTA-a-row kernel. 1: the old split grid |
 | `--qsa` | not implemented | - | There is no `--qsa` CLI flag today. The indexer mode is the environment variable only (`qwen4.cpp` 105-112) |
 | `STRATA_QWEN4_PLE` | `0` disables | on | runs block 1 without the per-layer embedding, for a same-binary A/B; any other value keeps it on |
+| `STRATA_QWEN4_PLE_BATCH` | `0` is the control | on | `0` runs the PLE block one token a call again (the pre-batching path) for a same-binary A/B; any other value batches a chunk. It says so at load when off |
+| `STRATA_GDN_MMA` | `0` is the control | on | chunked GDN MMA for a prompt call that asks for no snapshot (rows >= 64). Decode, snapshot and recording calls stay on the chain. It says so at load |
 | `--mtp` | `on`/`off`, `1`/`0`, `yes`/`no` | on | runs block 40 when the file carries it |
 | `--no-draft` | flag | - | turns both the MTP block and a separate draft head off |
 | `--mtp-guesses` | 0..7 | from the window | number of guesses a round; out of range is refused on the command line |
 | `--window` | 1..8, or 0 for the model's own | 4 for this recurrent model | tokens a window takes, including the known one; 1 disables guessing |
-| `--batch-mtp` | flag | off | refused by this unit: block 40 runs one guess at a time |
+| `--batch-mtp` | flag | off | accepted: block 40's attention takes n rows (`block_attend()`), but the engine's batch draft hook is not wired for this unit yet, so the flag adds no batched guess |
+| `STRATA_QWEN4_PROFILE` | unset, `1`, `all` | unset (off) | prints one prefill frame per prompt read; `all` also arms a decode call. `0` and empty are off |
+| `STRATA_QWEN4_PROFILE_OUT` | a path | unset | appends the frame to that file as well as stderr |
 
 Two engine-wide rules apply: `--kv` is honoured only when the family row allows the format
 (`engine.cpp` 1920-1922, 2018-2034), and a window is 1 to 8 tokens or 0 (`engine.cpp` 3706-3707).
@@ -184,9 +198,9 @@ Each message is the literal prefix plus the variable part. Tests assert the same
 | a PLE head range passes the table | `qwen4 ple: head <h> ends at row <n>, past the table's <rows> rows` |
 | the KV format is unknown | `Qwen4's KV cache is q4_0 by default; --kv q8_0 or --kv fp16 are the only other formats, and this run asked for neither` |
 | block 40 cannot draft | `qwen4exp: this file's block 40 cannot be the MTP drafter: <why>; --no-draft loads the model without it` |
-| the batch MTP path is used | `qwen4exp: --batch-mtp is not ported for this architecture (block 40 runs one guess at a time); start without it` |
 | the indexer selection fails | `qwen4exp: the indexer refused to select for position <n>` |
 | the drafter runs without its scratch | `qwen4exp: draft_step was called without the drafter's scratch (--no-draft?)` |
+| block 40's batched attention runs without its scratch | `qwen4exp: block_attend was called without the drafter's scratch (--no-draft?)` |
 | a state row is out of range | `load_rows: the rows are outside what was saved` / `save_rows: the rows are outside the context` |
 
 `--mmproj` and a picture request are refused by the vision layer, not by this unit; the two
@@ -222,11 +236,36 @@ kernel worker needs.
 | fused GDN | +3.0% decode at ctx 4096, identical ids; fused wins at n = 1..8 | 2026-12-04 | GDN A/B |
 | MTP acceptance | 70 of 90 guesses right with one guess (78%); default window 78 of 150 (52%) | 2026-12-04 | unit job |
 | decode, frozen, ctx 1024 | no-draft 36.89 t/s; one guess 38.02 t/s; default drafter 28.12 t/s | 2026-12-04 | unit job |
+| prefill, 12 270 tokens, warm file cache | 16.07 s, 763 t/s, 1.31 ms a token | 2026-12-04 | `PREFILL-PROFILE.md` |
+| prefill, 12 273 tokens, first read after load | 25.27 s, 486 t/s; 8.43 s of PLE page faults | 2026-12-04 | `PREFILL-PROFILE.md` |
+| expert staging, one 12 270-token read | 16.64 GiB, 1.46 MiB a token, 4.0 GB/s, 0.346 ms a token | 2026-12-04 | `PREFILL-PROFILE.md` |
+| routed rows found in VRAM | 474 058 cached, 3 287 463 staged: 12.6 percent | 2026-12-04 | `PREFILL-PROFILE.md` |
+| profile instrument cost | on 716.4 vs off 711.4 t/s warm, same binary, inside the 5 percent band | 2026-12-04 | `PREFILL-PROFILE.md` |
+| prefill after PLE batching | 919-932 t/s, 13.2 s; PLE kernels 4 386 -> 362 ms | 2026-12-04 | `RAW/perf/qwen4-prefill-p21-batched` |
+| prefill after QSA score | 1 048-1 056 t/s, 11.6 s; idx_score 1 927 -> 580 ms | 2026-12-04 | `RAW/perf/qwen4-prefill-p23-qsa` |
+
+### Prefill profile, one warm read
+
+`STRATA_QWEN4_PROFILE=1`, 12 270 tokens, 16.07 s, 12,270-row read in 12 calls of 1024 rows.
+Shares are of the device span; the budget at 2000 t/s is 0.5 ms a token.
+
+| bucket | time | share | ms/token |
+| --- | ---: | ---: | ---: |
+| PLE per-token kernels | 4 386 ms | 27.2% | 0.358 |
+| expert gap (routing, staging, experts) | 4 238 ms | 26.4% | 0.346 |
+| QSA indexer (score 1 944 ms of it) | 2 296 ms | 14.3% | 0.187 |
+| GDN | 1 986 ms | 12.3% | 0.162 |
+| sparse attention | 1 540 ms | 9.6% | 0.126 |
+| hyper-connections | 890 ms | 5.5% | 0.073 |
+| card idle | 499 ms | 3.1% | 0.041 |
+| tail | 89 ms | 0.6% | 0.007 |
+
 
 PENDING, with no number to quote:
 
 - A run at 131072 tokens: configured and sized, never run (`STATUS.md` 31-32).
-- Prefill at 131072, and the bytes moved per prefill from the staging line.
+- Prefill at 131072. The 12 270-token read is measured; the 131072 read is not.
+- True kernel-busy time inside the PLE per-token loop without host stall (CUPTI or Nsight).
 - Per-kernel cost for `qwen4_hc`, `qwen4_ple_block`, `qwen4_mtp`, and the indexer inside a verify
   window. `attend_mask` and `qwen4_gdn` are measured above.
 - MTP identity: the drafter still changes the trunk answer when enabled. Tokens a step and
@@ -239,10 +278,10 @@ PENDING, with no number to quote:
 | file | what it answers |
 | --- | --- |
 | [`dev/docs/models/qwen4.md`](../../../../docs/models/qwen4.md) | the model dossier: file, tensors, per-block table, features, memory arithmetic |
-| `RAW/plan/qwen4-2026-12-04/FACTS.md` | the real GGUF header and tensor table; the only source of this file's numbers |
-| `RAW/plan/qwen4-2026-12-04/ROADMAP.md` | phases Q0-Q9, the dispatcher contract, owner target |
-| `RAW/plan/qwen4-2026-12-04/STATUS.md` | what is true now, what is built, what is missing |
-| `RAW/plan/qwen4-2026-12-04/P07.md` | the PLE and QSA wiring run and its output |
-| `RAW/plan/qwen4-2026-12-04/PERF-HOST-BUDGET.md` | measured CPU, RAM and NVMe budget |
-| `RAW/plan/qwen4-2026-12-04/PERF-EXPERT-CEILING.md` | the expert-path ceiling and the t/s matrix |
+| the model fact table | the real GGUF header and tensor table; the only source of this file's numbers |
+| the workspace roadmap | phases Q0-Q9, the dispatcher contract, owner target |
+| the workspace status page | what is true now, what is built, what is missing |
+| the PLE and QSA wiring record | the PLE and QSA wiring run and its output |
+| the host budget record | measured CPU, RAM and NVMe budget |
+| the expert ceiling record | the expert-path ceiling and the t/s matrix |
 | `AGENTS.md` in this directory | the rule sheet: scope, traps, streaming invariant, performance protocol |

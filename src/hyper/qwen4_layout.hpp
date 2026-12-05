@@ -397,12 +397,13 @@ inline std::string top_blocks_problem(int top, int max_blocks, int ratio) {
            std::to_string(ratio) + "; use 0 for the published default or a value in that range";
 }
 
-/// Why --batch-mtp cannot run on this unit, or an empty string.  The refusal is at load so the server hears it
-/// before the first request; block_attend() keeps the same reason as a defensive guard.
+/// Whether --batch-mtp must be refused on this unit, or an empty string.  Block 40's attention now takes n rows
+/// (Qwen4::block_attend), so the flag is no longer refused.  The engine's draft_rows_of() still feeds the
+/// single-stream nextn input, and the trunk has no per-row recurrent snapshot, so a batched guess is not wired
+/// end to end yet; the unit says so at load and the flag adds no guess until that hook lands.
 inline std::string batch_mtp_problem(bool batch_mtp) {
-    if (!batch_mtp) return std::string();
-    return "qwen4exp: --batch-mtp is not ported for this architecture (block 40 runs one guess at a time); "
-           "start without it";
+    (void) batch_mtp;
+    return std::string();
 }
 
 /// Whether the final mixer still needs its two global matrices uploaded.  The guard is the handles, not the

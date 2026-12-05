@@ -6,8 +6,9 @@
 // mul_sigmoid that applies sigmoid(z).  The arithmetic of this file is exactly that sequence's, including the
 // output gate: sigmoid(z), not z * sigmoid(z) (qwen4_math.hpp, HANDOFF.md landmine 2).
 //
-// This is new code: the unit does not call it yet.  The shape it accepts is Qwen4's own: head width 128, any
-// number of value and key heads, four convolution taps.
+// Two device paths, both one launch a call: gdn_fused() keeps the whole head state in registers with a row loop
+// that serves every row count; gdn_use_one_row() selects a one-row body for a decode call, which drops the row
+// loop, the double-buffered shared tiles and the recomputed convolution tails, and computes the same numbers.
 #pragma once
 
 #include <cstddef>
@@ -21,6 +22,15 @@ namespace strata::poly::qwen4 {
 /// rounded towards the chain: 16 rows is only ~1.1x, so it is not claimed.
 inline constexpr int kGdnFusedMaxRows = 8;
 inline constexpr bool gdn_use_fused(int rows) { return rows >= 1 && rows <= kGdnFusedMaxRows; }
+
+/// The one-row body's switch.  Read once from STRATA_QWEN4_GDN_FUSED (unset or non-zero: on, 0: off), so an
+/// A/B can run both bodies in one binary.  Off sends rows == 1 back to gdn_fused_generic(), which is the
+/// row-loop kernel this body replaces; the two compute the same numbers, bit for bit.
+bool gdn_one_row_on();
+
+/// True when a call of `rows` rows takes the one-row body.  Only a single-row call can: a guess window keeps
+/// the row loop, because its rows share one launch and the state the next row reads.
+inline bool gdn_use_one_row(int rows) { return rows == 1 && gdn_one_row_on(); }
 
 /// One GDN block's step for one token span, in one launch.  Arithmetic identical to:
 ///   conv4_silu(proj, past, conv_w, qkv, conv_dim, rows, stream, conv_snap, stride, snaps);
@@ -41,5 +51,14 @@ void gdn_fused(const float* proj, float* past, const float* conv_w, const float*
                const float* dt, const float* a, float* s, const float* z, const float* o_norm, float* out,
                int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
                float* conv_snap = nullptr, float* state_snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+
+/// The same step through the row-loop kernel alone, whatever STRATA_QWEN4_GDN_FUSED says.  This is the path
+/// gdn_use_one_row() replaces, exposed so a test can hold the two bodies to the same numbers over a sequence of
+/// steps.  Same contract as gdn_fused().
+void gdn_fused_generic(const float* proj, float* past, const float* conv_w, const float* alpha, const float* beta,
+                       const float* dt, const float* a, float* s, const float* z, const float* o_norm, float* out,
+                       int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
+                       float* conv_snap = nullptr, float* state_snap = nullptr, size_t stride = 0,
+                       unsigned snaps = 0);
 
 }  // namespace strata::poly::qwen4

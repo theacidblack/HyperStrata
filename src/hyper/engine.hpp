@@ -110,6 +110,10 @@ struct Options {
                                   ///< reuse rhythm and tiers (strata/core/expert_policy.hpp)
     int expert_stage_mib = 0;     ///< --expert-stage-mib: the VRAM an adaptive policy may spend on predicted
                                   ///< experts, in MiB; 0: no staging
+    int expert_admit = 0;         ///< --expert-admit: 0 v1 (one CPU miss against one copy: a copy that costs more
+                                  ///< than a serve vetoes every promotion); 1 v2 (expected value: a copy is paid back
+                                  ///< by the uses its own measured rhythm predicts, so the resident set keeps moving).
+                                  ///< Capacity-independent: with every expert resident no swap is asked for.
     int expert_cache = 1;         ///< STRATA_EXPERT_CACHE: 1 (v1, default) today's cache; 2 (v2) the
                                   ///< second-generation counters and code paths.  v2 changes no placement yet.
     // Inkling 2 only: models of other families read neither, and ignore the two flags as they did before they existed.
@@ -120,8 +124,10 @@ struct Options {
     int64_t ram_experts_mib = -2; ///< the memory this process holds for the experts outside VRAM, answer or not:
                                   ///< the ones used most lately are read into it from the files; the others are left
                                   ///< to the file cache, which gives them to whatever needs the memory, and come back
-                                  ///< from it or the disk when a token routes to them.  -1: all of them; below
-                                  ///< that, all of them when they fit in the RAM that is free, else a budget
+                                  ///< from it or the disk when a token routes to them.  -1: every expert the card
+                                  ///< does not hold, so the model is one set split between VRAM and RAM, each
+                                  ///< expert resident once; below that, all of them when they fit in the RAM that
+                                  ///< is free, else a budget
     bool lock_experts = false;    ///< the experts outside VRAM locked into RAM, so the system cannot drop them from
                                   ///< the file cache when another program wants the memory (Linux: up to ulimit -l)
     bool stay_near = true;       ///< with several NUMA nodes, keep the CPU threads on the one that holds the experts
@@ -225,6 +231,9 @@ struct Stats {
     int64_t swapped_experts = 0;   ///< experts that took a cached one's slot (follow())
     int64_t tail_experts = 0;      ///< a token's experts left out by Options::tail_skip
     double cpu_ms = 0, route_wait_ms = 0;
+    double moe_host_ms = 0, moe_launch_ms = 0;   ///< STRATA_MOE_TIME: a decode step's host time in moe() and in its
+                                                 ///< launch lane (diagnostic; never filled unless the flag is set)
+    int64_t moe_launches = 0;                    ///< and the launches that lane handed to the card
 };
 
 /// The most likely token of n logits: the first of the largest.
@@ -318,10 +327,16 @@ public:
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
     /// buffer.  window() and step() do it too, if the caller has not.
     void end_read() {
+        moe_pipeline_drain();   // a posted CPU experts job never outlives a layer's moe_add(); join it if one does
         if (stage_lent_) narrow_stage();
         if (phase_shrunk_) end_prefill_phase();
         else grow_after_read();
     }
+    /// A layer that is one long step (Qwen4's per-layer embedding pass) may say how far through it is: `part` of
+    /// `of_part` of the layer read() is on.  The fraction is handed to the read's turn callback on a finer scale
+    /// of the same call, so a subscriber that reads done/of sees the layer advance instead of a frozen count.
+    /// Outside a read it does nothing.  False means the caller asked to stop (the layer still finishes).
+    bool read_tick(int part, int of_part);
 
     /// Whether the architecture reads pictures.
     virtual bool sees() const { return false; }
@@ -343,6 +358,10 @@ public:
     /// For a read of n rows from `pos`, build and upload every row's position once, for
     /// reads_picture_rows().  Called after cover() and before the first layer; a no-op otherwise.
     virtual void read_axes(int64_t pos, int n) { (void) pos, (void) n; }
+    /// For a read of n tokens from `pos`, the ids before the first layer runs: a family whose table is streamed
+    /// from the file while the prompt computes (Qwen4's PLE) starts those reads here, once for the whole span,
+    /// so the first token does not wait on them and the later batches find their pages in flight.  Never a copy.
+    virtual void read_ids(const int32_t* tokens, int n) { (void) tokens; (void) n; }
 
     /// Guessed tokens.  window() feeds t tokens from pos(): the first is the one that is known, each of the others a
     /// guess at what follows the one before it.  logits_of(i) then holds the scores of the token after the i-th, so
@@ -616,8 +635,9 @@ protected:
     /// place the layer's visits enter the rating.
     double used_raw(int il, size_t i) const;
     /// Recompute hot_all_ and used_all_ (expert_rating()'s all-layer normalizers).  O(experts), at an ordering and
-    /// once per written follow(); never in the GPU stream.
-    void refresh_scores();
+    /// once per written follow(); never in the GPU stream.  full=false with a policy skips the O(experts) rebuild:
+    /// expert_rating() then reads policy_->value() and only policy_->refresh() runs.  Speed: PENDING.
+    void refresh_scores(bool full = true);
     /// Recompute partner_ and used_thresh_ from the hint, at an ordering and once per re-rank, never per token.
     void refresh_partners();
     /// The load line: how many resident slots came from hot and how many from used, and the weights.
@@ -711,6 +731,9 @@ protected:
     /// own block, or kSumRows.  The others keep kSumRows, whose windows past it are routed on the host as before.
     int card_rows() const;
     void moe_add(int n);
+    /// Joins a posted CPU experts job if one is outstanding.  All callers drain through moe_add(); this is the
+    /// belt for a read or a call that ends between a post and its add.
+    void moe_pipeline_drain();
     template <class F>
     void* record(F&& work);
     void moe_rows(Layer& L, int il, int n);
@@ -790,6 +813,15 @@ protected:
     /// takes the VRAM back, down to the reserve.  Without it a 6.9 GB read left 6.0 GB for the answer and 2 GB idle.
     void grow_after_read();
     void fill_now();
+    /// Before a layer's attention runs, copy that layer's uncached experts into the staging buffer on `up_`, so the
+    /// fill and the H2D overlap the attention instead of the layer's own MoE.  The buffer is free at the top of a
+    /// layer (the layer before recorded ev_free_ when its last round was read), so no second buffer is needed.
+    /// Only when the previous call left the very same set there is nothing to do.  Applies to every family that
+    /// stages experts; it changes no bytes, only when they travel.
+    void prefetch_moe_layer(int il, int n);
+    /// read()'s turn callback while a layer runs, and which turn it is: lent to read_tick() for a long layer.
+    const std::function<bool(int, int)>* read_turn_ = nullptr;
+    int read_turn_k_ = 0, read_turn_of_ = 0;
     void widen_stage();
     void narrow_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
@@ -803,6 +835,13 @@ protected:
     std::unique_ptr<Shards> dg_;      ///< Options::draft_model, while the draft block is read from it
     const Shards* block_ = nullptr;   ///< the file the draft block is in: gg_ or dg_
     std::shared_ptr<Workers> workers_;   ///< on several cards, one for all of them: they take turns
+    // kFamilies moe_pipeline: moe() posts a layer's CPU experts and moe_add() joins them.  The job outlives moe(),
+    // so it owns everything it reads but the two engine buffers (h_x_ and the layer's out row in h_cpu_), which
+    // moe_add() consumes before anything can move them.  One at a time: every moe() that returns true is followed
+    // by moe_add() on the same thread.
+    Workers::Job pipe_job_ = 0;
+    float* pipe_out_ = nullptr;                        ///< the h_cpu_ row the posted job writes
+    std::chrono::steady_clock::time_point pipe_t0_{};   ///< when the posted CPU work started, for stats_.cpu_ms
     int node_ = -1;
     // A layer split (open()).  The layers of the model are [lo_, hi_) here, and the engine of the next card has
     // the ones after.  A later card's engine reads its first layer's input from pass_, which the one before wrote:
@@ -879,6 +918,7 @@ protected:
     int family_reserve_mib_ = 0;   ///< that family's least free VRAM beside the expert cache (kFamilies)
     int family_swap_prefill_mib_ = 0;  ///< that family's --phase-swap P when none is named
     int family_swap_decode_mib_ = 0;   ///< that family's --phase-swap D when none is named
+    bool moe_pipeline_ = false;        ///< kFamilies: moe() posts the CPU experts, moe_add() joins them
     bool gelu_ = false;       ///< the routed experts' activation: GELU of the gate, else SiLU within the layer's limits
     int visit_ = 0;           ///< which of a call's visits the engine is on: the loops set it before each run
     float expert_situ_b_ = 0.f, expert_situ_lb_ = 0.f;   ///< SiTU's betas, on the gate and on the up values, when set
@@ -1006,6 +1046,10 @@ protected:
 
     // pinned host buffers
     float *h_r_ = nullptr, *h_rl_ = nullptr, *h_x_ = nullptr, *h_cpu_ = nullptr, *h_logits_ = nullptr;
+    /// The card's copy of h_cpu_: moe_add() copies a call's CPU-experts sum up and adds it on the card.  Reading
+    /// h_cpu_ itself from a kernel is a zero-copy read over PCIe, measured at 1.9 ms a layer (33 layers a token)
+    /// on the reference rig; an async copy from pinned memory costs about 10 us.
+    float* d_cpu_ = nullptr;
 
     // A prompt batch's MoE (moe_rows).  A row is a token and one of the experts it routes to.
     std::unique_ptr<Mmq> mmq_;   ///< null when the card has no MMQ tile for the experts' types
@@ -1047,6 +1091,7 @@ protected:
     double ahead_ms_ = 0, route_ms_ = 0;          ///< what that layer's copy ahead took, and the card to its routing
     bool shared_ahead_ = false;                   ///< read() runs several calls: each copies ahead, whatever its size
     size_t stage_bytes_ = 0, chunk_bytes_ = 0;
+    bool stage_ab_ = true;                        ///< STRATA_STAGE_AB: the staging path's control arm, read in load()
     Mapped stage_map_;                            ///< stage_'s VRAM when it can grow for a read (stage_read_mib)
     size_t stage_narrow_ = 0, stage_wide_ = 0;    ///< stage_bytes_ outside a read and inside one
     bool stage_lent_ = false;                     ///< the expert cache has lent the buffer VRAM (widen_stage())
@@ -1271,6 +1316,9 @@ protected:
     double copy_ms_per_byte_ = 0;    ///< one timed host-to-device expert copy, ms per byte; 0: not measured
     double cost_cpu_ms_seen_ = 0;    ///< stats_.cpu_ms as the last request's cost sample left it
     int64_t cost_cpu_n_seen_ = 0;    ///< stats_.cpu_experts as the last request's cost sample left it
+    // STRATA_MOE_TIME=1: the diagnostic line's pointers into the cumulative counters, once a request.
+    double moe_host_seen_ = 0, moe_launch_seen_ = 0, moe_cpu_seen_ = 0, moe_route_seen_ = 0;
+    int64_t moe_launch_n_seen_ = 0, moe_gpu_seen_ = 0, moe_cpu_n_seen_ = 0;
     // STRATA_EXPERT_CACHE=v2: counters taken at the copy site, because the values swapped_experts and the
     // staged totals held were taken at arrival or not at all.  The cache follower thread adds here; the
     // request boundary reads the deltas and feeds ExpertPolicy.  Only ever touched when cache_gen_ >= 2.
@@ -1288,6 +1336,7 @@ protected:
     std::vector<uint16_t> age_;      ///< per (layer, expert) in VRAM: written tokens since it took its slot
     int swap_half_ = 128;            ///< the decay half-life in written tokens (kSwapHalf): adapted per request
     int64_t fade_at_ = 0;            ///< written tokens since follow()'s last fade-driven re-rank
+    int64_t partner_at_ = 0;         ///< written tokens since follow()'s last deep partner refresh
     int64_t answer_written_ = 0;     ///< written tokens since trim(): a long answer raises the half-life
     float hit_avg_ = -1.f;           ///< the expert cache hit rate over the last requests, an exponential average
     int64_t hit_seen_gpu_ = 0, hit_seen_cpu_ = 0;   ///< stats() as the last request's hit rate left them

@@ -1,0 +1,85 @@
+// tests/core/qwen4_replay_test.cpp - the rule that decides which Qwen4 layers have their launches recorded and
+// replayed, and the wiring that puts it on the layers and bands the recordings.
+//
+// The law: a gated delta net replays; an attention layer replays now that its launches read the position on the
+// card, except in the two QSA A/B modes whose indexer selects on the host; block 1 never replays because its
+// per-layer-embedding rows come from the call's token ids.
+//
+// The predicate is exercised directly.  The two source assertions guard the wiring the predicate alone cannot:
+// a revert of load_layer() to `B.gdn && il != 1` would leave the predicate correct and every layer eager, and a
+// revert of head_key() would replay a recording sized for one room() band at another position.  Host only: no
+// card, no model, no GPU.
+#include "../lib/check.hpp"
+
+#include "qwen4_replay.hpp"
+
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+
+namespace fs = std::filesystem;
+using strata::test::check;
+using strata::test::check_has;
+using strata::test::check_lacks;
+
+namespace {
+
+/// The engine source beside this test: tests/core/../../src/hyper, from the compiler's own __FILE__.
+fs::path source_dir() {
+    const fs::path here = __FILE__;
+    return here.parent_path().parent_path().parent_path() / "src" / "hyper";
+}
+
+std::string read_source(const char* name) {
+    const std::string path = (source_dir() / name).string();
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        std::fprintf(stderr, "FAIL cannot open %s\n", path.c_str());
+        strata::test::failures += 1;
+        strata::test::checks += 1;
+        return {};
+    }
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+}  // namespace
+
+int main() {
+    using strata::poly::qwen4::layer_replays;
+
+    // A gated delta net replays in every mode; block 1 (a GDN block) is the one exception.
+    check(layer_replays(true, 0, 1), "a GDN layer replays");
+    check(layer_replays(true, 30, 1), "a later GDN layer replays");
+    check(layer_replays(true, 2, 2), "a GDN layer is unaffected by the QSA mode");
+    check(!layer_replays(true, 1, 1), "block 1 never replays (its PLE rows come from the token ids)");
+    check(!layer_replays(false, 1, 1), "block 1 never replays, attention or not");
+    // The block-1 hold-back is the PLE gather, not the layer's kind: with the PLE off the gather is gone and
+    // block 1 is an ordinary layer.  Passing ple = false must therefore allow it, and only it.
+    check(layer_replays(true, 1, 1, false), "block 1 replays as a GDN layer when the PLE is off");
+    check(layer_replays(false, 1, 1, false), "block 1 replays as an attention layer when the PLE is off");
+    check(!layer_replays(false, 1, 2, false), "block 1 still stays eager in the host-selecting QSA mode");
+    check(layer_replays(false, 2, 1, true), "the PLE flag does not change a later layer (attention, shipped mode)");
+
+    // Full attention replays in the shipped mode and in the explicit dense mode.
+    check(layer_replays(false, 3, 1), "an attention layer replays in QSA mode 1");
+    check(layer_replays(false, 39, 1), "the last trunk attention layer replays in QSA mode 1");
+    check(layer_replays(false, 3, 0), "an attention layer replays in the dense mode 0");
+
+    // The two A/B arms select on the host and cannot be captured.
+    check(!layer_replays(false, 3, 2), "attention stays eager in QSA mode 2 (mask at any length)");
+    check(!layer_replays(false, 3, 3), "attention stays eager in QSA mode 3 (host selection)");
+
+    // The wiring, which the predicate cannot see: load_layer() must set the flag from the rule, and an attention
+    // layer's recording must be banded by room_key() so a recording never replays outside the size it was made
+    // for.
+    const std::string qwen4 = read_source("qwen4.cpp");
+    check_has(qwen4, "L.fixed = qwen4::layer_replays(B.gdn, il, qsa_mode_);",
+              "load_layer sets Layer::fixed from the replay rule");
+    check_lacks(qwen4, "L.fixed = B.gdn && il != 1;", "the eager-attention expression is gone");
+    check_has(qwen4, "int Qwen4::head_key(int il, int n) const", "Qwen4 overrides head_key()");
+    check_has(qwen4, "blocks_[(size_t) il].gdn ? 0 : room_key(n)",
+              "an attention layer's recording is numbered by its room() band");
+
+    return strata::test::report("qwen4_replay_test");
+}

@@ -1,5 +1,6 @@
-// tests/core/qwen4_ple_test.cpp - Qwen4's PLE hash, IQ4_NL row decode and unbuffered table reader, on a
-// synthetic 72-byte-row table in a temp folder.  No GPU, no model, no 10.7 GiB download.
+// tests/core/qwen4_ple_test.cpp - Qwen4's PLE hash, IQ4_NL row decode and the table reader (mapped by default,
+// positioned with STRATA_PLE_MMAP=0), on a synthetic 72-byte-row table in a temp folder.  No GPU, no model,
+// no 10.7 GiB download.
 //
 // The optional real-file check takes the shard-2 path as argv[1] (or QWEN4_PLE_SHARD2): it opens the real
 // table through the production checks, reads three rows and asserts the byte count is three 4 KiB pages.
@@ -29,6 +30,34 @@ void check(bool ok, const std::string& what) {
     std::printf("  %-92s %s\n", what.c_str(), ok ? "ok" : "FAIL");
     if (!ok) ++g_fail;
 }
+
+/// Sets or clears one environment variable for this process, so both backings can be opened in one run.
+void set_env(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value != nullptr)
+        setenv(name, value, 1);
+    else
+        unsetenv(name);
+#endif
+}
+
+/// Restores one environment variable when the scope ends.
+struct EnvGuard {
+    std::string name;
+    std::string old;
+    bool had = false;
+    EnvGuard(const char* n, const char* v) : name(n) {
+        const char* cur = std::getenv(n);
+        had = cur != nullptr;
+        old = cur != nullptr ? cur : "";
+        set_env(n, v);
+    }
+    ~EnvGuard() { set_env(name.c_str(), had ? old.c_str() : nullptr); }
+    EnvGuard(const EnvGuard&) = delete;
+    EnvGuard& operator=(const EnvGuard&) = delete;
+};
 
 struct TempDir {
     fs::path path;
@@ -382,6 +411,133 @@ void test_block_math() {
           "the 4-tap dilation-3 conv reads rows t, t-3, t-6, t-9 with the newest tap last");
 }
 
+/// The fused post-op against the split sequence on the same inputs.  The split side is written here from
+/// the header's scalar rules (norm, gate, tap, weight) the way ple_norm, ple_gate and ple_conv read them;
+/// the fused side is ple_postops_ref, the sequence the two fused launches run.  m = 1, 2, 4 and 32, the
+/// prefill chunk width.
+void test_fused_postops() {
+    std::printf("PLE fused post-op: two-launch path against the split sequence\n");
+    const int hc = 4, e = 16, taps = 4, dil = 3, hist = (taps - 1) * dil, ring_rows = 32;
+    const size_t hce = (size_t) hc * (size_t) e;
+    const int64_t pos0 = 40;  // not a ring multiple: the history gather has to wrap
+    const float eps = 1e-6f;
+    std::mt19937 rng(9001u);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    const auto rel_gap = [](const std::vector<float>& a, const std::vector<float>& b) {
+        if (a.size() != b.size()) return 1e9f;
+        float worst = 0.f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const float d = std::fabs(a[i] - b[i]);
+            const float s = std::fmax(1.f, std::fmax(std::fabs(a[i]), std::fabs(b[i])));
+            worst = std::fmax(worst, d / s);
+        }
+        return worst;
+    };
+
+    const int widths[4] = {1, 2, 4, 32};
+    for (int wi = 0; wi < 4; ++wi) {
+        const int rows = widths[wi];
+        const size_t rowsf = (size_t) rows * hce;
+        std::vector<float> key(rowsf), query(rowsf), value((size_t) rows * (size_t) e);
+        std::vector<float> gamk(hce), gamq(hce), gamc(hce), w((size_t) e * (size_t) taps);
+        std::vector<float> ring0((size_t) ring_rows * hce, 0.f), r0(rowsf);
+        for (size_t i = 0; i < rowsf; ++i) {
+            key[i] = dist(rng);
+            query[i] = dist(rng);
+            r0[i] = dist(rng);
+        }
+        for (size_t i = 0; i < value.size(); ++i) value[i] = dist(rng);
+        for (size_t i = 0; i < hce; ++i) {
+            gamk[i] = 0.5f + 0.01f * (float) (i % 7);
+            gamq[i] = 0.7f + 0.01f * (float) (i % 5);
+            gamc[i] = 0.9f + 0.01f * (float) (i % 3);
+        }
+        for (size_t i = 0; i < w.size(); ++i) w[i] = dist(rng);
+        // Only the positions before pos0 hold ring rows: exactly the history the gather must find.
+        for (int i = 0; i < hist; ++i) {
+            const int64_t p = pos0 - hist + i;
+            if (p < 0) continue;
+            float* dst = ring0.data() + (size_t) (p % ring_rows) * hce;
+            for (size_t j = 0; j < hce; ++j) dst[j] = dist(rng);
+        }
+
+        // The split sequence: prefill the conv scratch from the ring, then norm, gate, norm, conv, add.
+        const auto split_norm = [&](const float* x, const float* g, float* out, int n) {
+            float ss = 0.f;
+            for (int i = 0; i < n; ++i) ss += x[i] * x[i];
+            const float inv = 1.f / std::sqrt(ss / (float) n + eps);
+            for (int i = 0; i < n; ++i) out[i] = x[i] * inv * g[i];
+        };
+        std::vector<float> s_keyn(rowsf), s_qn(rowsf), s_gated(rowsf);
+        std::vector<float> s_norm((size_t) (hist + rows) * hce, 0.f);
+        std::vector<float> s_ring = ring0, s_r = r0;
+        for (int i = 0; i < hist; ++i) {
+            const int64_t p = pos0 - hist + i;
+            if (p < 0) continue;
+            const float* src = s_ring.data() + (size_t) (p % ring_rows) * hce;
+            std::copy(src, src + hce, s_norm.begin() + (size_t) i * hce);
+        }
+        for (int row = 0; row < rows; ++row) {
+            const size_t rb = (size_t) row * hce;
+            for (int c = 0; c < hc; ++c) {
+                const size_t off = rb + (size_t) c * (size_t) e;
+                const size_t co = (size_t) c * (size_t) e;
+                split_norm(key.data() + off, gamk.data() + co, s_keyn.data() + off, e);
+                split_norm(query.data() + off, gamq.data() + co, s_qn.data() + off, e);
+                float dot = 0.f;
+                for (int i = 0; i < e; ++i) dot += s_keyn[off + (size_t) i] * s_qn[off + (size_t) i];
+                const float g = ple_gate_of(dot / std::sqrt((float) e));
+                for (int i = 0; i < e; ++i)
+                    s_gated[off + (size_t) i] =
+                        value[(size_t) row * (size_t) e + (size_t) i] * g;
+            }
+            for (int c = 0; c < hc; ++c) {
+                const size_t off = rb + (size_t) c * (size_t) e;
+                const size_t co = (size_t) c * (size_t) e;
+                split_norm(s_gated.data() + off, gamc.data() + co,
+                           s_norm.data() + (size_t) (hist + row) * hce + co, e);
+            }
+        }
+        for (int row = 0; row < rows; ++row) {
+            const size_t rb = (size_t) row * hce;
+            for (int c = 0; c < hc; ++c) {
+                for (int i = 0; i < e; ++i) {
+                    const size_t ci = (size_t) c * (size_t) e + (size_t) i;
+                    float acc = 0.f;
+                    for (int k = 0; k < taps; ++k) {
+                        const int src = ple_conv_source_row(hist, row, k, taps, dil);
+                        if (src < 0) continue;
+                        acc += w[ple_conv_weight_index(i, k, taps)] * s_norm[(size_t) src * hce + ci];
+                    }
+                    const float silu = acc / (1.f + std::exp(-acc));
+                    s_r[rb + ci] += s_gated[rb + ci] + silu;
+                }
+            }
+            std::copy(s_norm.begin() + (size_t) (hist + row) * hce,
+                      s_norm.begin() + (size_t) (hist + row + 1) * hce,
+                      s_ring.begin() + (size_t) ((pos0 + row) % ring_rows) * hce);
+        }
+
+        // The fused sequence, the same inputs and the same scratch shape.
+        std::vector<float> f_keyn(rowsf), f_qn(rowsf), f_gated(rowsf);
+        std::vector<float> f_norm((size_t) (hist + rows) * hce, 0.f);
+        std::vector<float> f_ring = ring0, f_r = r0;
+        ple_postops_ref(key.data(), query.data(), value.data(), gamk.data(), gamq.data(), gamc.data(),
+                        w.data(), f_keyn.data(), f_qn.data(), f_gated.data(), f_norm.data(), f_ring.data(),
+                        ring_rows, pos0, f_r.data(), hc, e, taps, dil, rows, hist, eps);
+
+        const std::string tag = " (m=" + std::to_string(rows) + ")";
+        check(rel_gap(f_keyn, s_keyn) <= 1e-5f, "fused normed key equals the split norm" + tag);
+        check(rel_gap(f_qn, s_qn) <= 1e-5f, "fused normed query equals the split norm" + tag);
+        check(rel_gap(f_gated, s_gated) <= 1e-5f, "fused gate and value broadcast equal the split" + tag);
+        check(rel_gap(f_norm, s_norm) <= 1e-5f, "fused conv input equals the split norm(gated)" + tag);
+        check(rel_gap(f_r, s_r) <= 1e-5f, "fused conv, silu and residual add equal the split" + tag);
+        check(rel_gap(f_ring, s_ring) <= 1e-5f, "fused ring write by position equals the split's" + tag);
+    }
+}
+
+
 void test_shape_note(const fs::path& dir) {
     std::printf("a valid non-FACTS shape loads with a note\n");
     const fs::path path = dir / "ple-shape-note.bin";
@@ -407,6 +563,14 @@ void test_shape_note(const fs::path& dir) {
     std::string err;
     const bool o = t.open(path.string(), m, 1 << 20, err);
     check(o && t.is_open(), "a 32-row Q8_0 table opens" + (o ? "" : (": " + err)));
+    // The shipped default budget must buy its full bytes: the set count is the budget over eight entries of
+    // 76 bytes (72-byte row plus its key) with no rounding, because the index is mixed and taken modulo the
+    // count.  A budget that does not divide exactly is the 152-MiB-of-256 regression, in reverse.
+    constexpr size_t kEntry = 4 + 72;
+    check(kPleDefaultCacheBytes == (size_t(608) << 20),
+          "the PLE row cache default is 608 MiB");
+    check(kPleDefaultCacheBytes / (size_t(8) * kEntry) == (size_t(1) << 20),
+          "the PLE row cache default divides into 2^20 sets of eight rows");
     if (o) {
         check(t.meta().note.find("Q8_0") != std::string::npos && t.meta().note.find("136") != std::string::npos &&
                   t.meta().note.find("32") != std::string::npos,
@@ -431,8 +595,9 @@ void test_reader(const fs::path& dir) {
                       (opened ? "" : (": " + err)));
     if (!opened) return;
     check(t.is_open() && t.meta().rows == kSyntheticRows, "the open table reports its geometry");
-    check(PleTable::queue_depth() == kPlePagesInFlight && kPlePagesInFlight == 256,
-          "the configured in-flight queue depth is the claimed 256 pages");
+    check(PleTable::queue_depth() == kPlePagesInFlight,
+          "the configured in-flight queue depth is the constant the slab and the slot arrays use (" +
+              std::to_string(kPlePagesInFlight) + " pages)");
 
     // Read a spread of rows and compare the raw bytes with the file.
     std::vector<uint32_t> rows;
@@ -445,6 +610,23 @@ void test_reader(const fs::path& dir) {
         for (int j = 0; j < kPleRowBytes; ++j)
             if (raw[i * kPleRowBytes + (size_t) j] != row_byte((int64_t) rows[i], j)) bytes_ok = false;
     check(bytes_ok, "16 gathered rows are byte-identical to the file at data_start + row*72");
+
+    // A mapped cold gather queues its pages before copying them, so the misses overlap instead of paying
+    // the device's latency once each.  STRATA_PLE_PREFETCH=0 is the control arm and changes no byte.
+    if (t.is_mapped()) {
+        check(t.stats().prefetch_calls > 0,
+              "a mapped gather prefetches its pages in batches (" + std::to_string(t.stats().prefetch_calls) +
+                  " calls for 16 rows)");
+        PleTable off;
+        std::string off_err;
+        EnvGuard no_prefetch("STRATA_PLE_PREFETCH", "0");
+        const bool off_open = off.open_synthetic(path, m, 1 << 20, off_err);
+        std::vector<uint8_t> raw_off(raw.size());
+        const bool off_gather = off_open && off.gather_raw(rows.data(), (int) rows.size(), raw_off.data());
+        check(off_gather && raw_off == raw && off.stats().prefetch_calls == 0,
+              "STRATA_PLE_PREFETCH=0 reads the same rows with no prefetch call" +
+                  (off_gather ? std::string() : (": " + off_err)));
+    }
 
     const uint64_t read1 = t.stats().bytes_read - before;
     check(t.stats().page_reads > 0 && read1 % 4096 == 0 && read1 <= rows.size() * 2 * 4096,
@@ -510,7 +692,8 @@ void test_reader(const fs::path& dir) {
     const PleTable::Stats st = t.stats();
     check(st.bytes_read % 4096 == 0 && st.bytes_read == st.page_reads * 4096,
           "bytes_read is always page_reads * 4096 (" + std::to_string(st.bytes_read) + " bytes)");
-    check(!kPleUsesFileMapping, "the reader has no mapping path (kPleUsesFileMapping == false)");
+    check(t.open_line().find(t.is_mapped() ? "mapped" : "no mapping") != std::string::npos,
+          "the startup line names the backing the table was opened with");
 
     t.close();
     check(!t.is_open(), "close() closes the read handle");
@@ -583,6 +766,7 @@ void test_reader(const fs::path& dir) {
 /// instead of reading the file a second time.
 void test_ahead(const fs::path& dir) {
     std::printf("ahead: pre-issued reads\n");
+    EnvGuard positioned("STRATA_PLE_MMAP", "0");  // the ahead ticket is the positioned path's contract
     const std::string path = write_table(dir / "ple-ahead.bin", kPrefix);
     PleTableMeta m = synthetic_meta(kPrefix);
     std::vector<uint32_t> rows;
@@ -629,6 +813,341 @@ void test_ahead(const fs::path& dir) {
           "the rows ahead prefetched stay cache hits on the next gather");
     with.close();
 }
+
+/// A batch whose completion is lost must recover: the port is abandoned, the file reopened buffered, and the
+/// batch retried once.  STRATA_QWEN4_PLE_FAULT injects that loss without waiting for the 8 s deadline, so the
+/// test is fast and deterministic: "1" loses the first batch (the retry reads), "2" loses every batch (the
+/// retry fails and the reason is reported).  Without the recovery the second gather below fails instantly on
+/// a sticky io_lost, which is the engine bug this test pins.
+void test_lost_completion(const fs::path& dir) {
+    std::printf("lost completion: reopen and retry\n");
+    EnvGuard positioned("STRATA_PLE_MMAP", "0");   // the batch and its completion port live on the positioned path
+    EnvGuard no_fault("STRATA_QWEN4_PLE_FAULT", nullptr);  // the reference must not inherit a fault from the host
+    const std::string path = write_table(dir / "ple-lost.bin", kPrefix);
+    PleTableMeta m = synthetic_meta(kPrefix);
+    std::vector<uint32_t> rows;
+    for (int i = 0; i < 16; ++i) rows.push_back((uint32_t) (i * 61 + 7));
+    std::vector<uint32_t> rows2;
+    for (int i = 0; i < 16; ++i) rows2.push_back((uint32_t) (i * 57 + 11));
+
+    // Reference bytes from a clean table, through the same gather the armed tables make below.
+    std::vector<uint8_t> reference(rows.size() * kPleRowBytes);
+    {
+        PleTable clean;
+        std::string err;
+        const bool o = clean.open_synthetic(path, m, 1 << 20, err);
+        const bool g = o && clean.gather_raw(rows.data(), (int) rows.size(), reference.data());
+        check(g, "the reference gather reads" + (g ? "" : (": " + err)));
+        if (o) clean.close();
+    }
+
+    // Mode 1: the first batch after open loses its completion; the retry reads, and the next gather runs.
+    {
+        EnvGuard fault("STRATA_QWEN4_PLE_FAULT", "1");
+        PleTable t;
+        std::string err;
+        const bool o = t.open_synthetic(path, m, 1 << 20, err);
+        check(o, "a table with the fault armed opens (the probe is not the injected batch)" +
+                     (o ? std::string() : (": " + err)));
+        if (o) {
+            std::vector<uint8_t> got(rows.size() * kPleRowBytes);
+            const bool g1 = t.gather_raw(rows.data(), (int) rows.size(), got.data());
+            check(g1 && got == reference, "a lost first batch is retried on the fresh port with the same bytes");
+            check(g1 && t.last_error().empty(), "a recovered gather reports no error");
+            std::vector<uint8_t> got2(rows2.size() * kPleRowBytes);
+            const bool g2 = t.gather_raw(rows2.data(), (int) rows2.size(), got2.data());
+            bool exact = g2;
+            for (size_t i = 0; i < rows2.size() && exact; ++i)
+                for (int j = 0; j < kPleRowBytes; ++j)
+                    if (got2[i * kPleRowBytes + (size_t) j] != row_byte((int64_t) rows2[i], j)) exact = false;
+            check(exact, "the next gather after a recovered batch also succeeds (the stream is trusted again)");
+            t.close();
+        }
+    }
+
+    // Mode 2: every batch loses its completion, so the single retry fails too and the reason is kept.
+    {
+        EnvGuard fault("STRATA_QWEN4_PLE_FAULT", "2");
+        PleTable t;
+        std::string err;
+        const bool o = t.open_synthetic(path, m, 1 << 20, err);
+        check(o, "a table with the fault made permanent opens");
+        if (o) {
+            std::vector<uint8_t> got(rows.size() * kPleRowBytes, 0xAA);
+            const bool g = t.gather_raw(rows.data(), (int) rows.size(), got.data());
+            check(!g, "a completion that never recovers fails the gather instead of returning bytes");
+            check(!t.last_error().empty(), "the failed gather carries a reason: " + t.last_error());
+            check(t.last_error().find("completion") != std::string::npos,
+                  "the reason names the completion stream");
+            t.close();
+        }
+    }
+
+    // The fault withdrawn: a fresh table reads the reference bytes again.
+    {
+        PleTable t;
+        std::string err;
+        const bool o = t.open_synthetic(path, m, 1 << 20, err);
+        std::vector<uint8_t> got(rows.size() * kPleRowBytes);
+        const bool g = o && t.gather_raw(rows.data(), (int) rows.size(), got.data());
+        check(g && got == reference, "a fresh table after the fault is withdrawn reads the reference bytes again");
+        if (o) t.close();
+    }
+}
+
+/// The default backing is the file mapping; the positioned reads are the control arm with STRATA_PLE_MMAP=0,
+/// and both return the same bytes while touching the same pages.  This fails if the default reverts.
+void test_mapping(const fs::path& dir) {
+    std::printf("backing: the mapped default against the positioned arm\n");
+    const std::string path = write_table(dir / "ple-map.bin", kPrefix);
+    PleTableMeta m = synthetic_meta(kPrefix);
+    std::string err;
+
+    std::vector<uint32_t> rows;
+    for (int i = 0; i < 24; ++i) rows.push_back((uint32_t) (i * 37 + 5));
+    std::vector<uint8_t> got(rows.size() * kPleRowBytes);
+    std::vector<uint32_t> next_rows;
+    for (int i = 0; i < 24; ++i) next_rows.push_back((uint32_t) (kSyntheticHeadRows - 1 - i * 11));
+
+    // The decision: an unset variable means the mapping, and the line says so.
+    PleTable mapped;
+    {
+        EnvGuard unset("STRATA_PLE_MMAP", nullptr);
+        const bool om = mapped.open_synthetic(path, m, 1 << 20, err);
+        check(om && mapped.is_mapped(), "open without STRATA_PLE_MMAP maps the table" +
+                                            (om ? std::string() : (": " + err)));
+        if (!om) return;
+        const std::string line = mapped.open_line();
+        check(line.find("mapped, OS page cache") != std::string::npos && line.find("no mapping") == std::string::npos,
+              "the startup line says the table is mapped: " + line);
+        check(mapped.stats().page_reads == 0, "open touches no row and reads no page");
+
+        const bool g = mapped.gather_raw(rows.data(), (int) rows.size(), got.data());
+        bool exact = g;
+        for (size_t i = 0; i < rows.size() && exact; ++i)
+            for (int j = 0; j < kPleRowBytes; ++j)
+                if (got[i * (size_t) kPleRowBytes + (size_t) j] != row_byte((int64_t) rows[i], j)) exact = false;
+        check(exact, "a mapped gather is byte-identical to the file at data_start + row*72");
+
+        const uint64_t map_pages = mapped.stats().page_reads;
+        const uint64_t map_bytes = mapped.stats().bytes_read;
+        check(map_pages > 0 && map_bytes == map_pages * 4096 && map_bytes <= rows.size() * 2 * 4096,
+              "a mapped gather accounts whole 4096-byte pages (" + std::to_string(map_pages) + " pages)");
+
+        // ahead() warms the OS cache and the row cache; the gather after it costs nothing.
+        const bool pre = mapped.ahead(next_rows.data(), (int) next_rows.size());
+        const uint64_t after_ahead = mapped.stats().bytes_read;
+        std::vector<uint8_t> got_next(next_rows.size() * kPleRowBytes);
+        const bool g2 = mapped.gather_raw(next_rows.data(), (int) next_rows.size(), got_next.data());
+        check(pre && g2 && mapped.stats().bytes_read == after_ahead,
+              "ahead() on the mapping warms the rows: the next gather reads no page");
+
+        // prefault() faults a call's pages in, four threads at a time, without copying or caching a row: it is
+        // what keeps a prompt pass from paying a demand fault a page on the gather's own thread.  The mapped
+        // arm counts the unique pages it touched; the positioned control does nothing (its ahead() batches).
+        std::vector<uint32_t> far_rows;
+        for (int i = 0; i < 32; ++i) far_rows.push_back((uint32_t) (kSyntheticHeadRows - 2 - i * 13));
+        const uint64_t pf0 = mapped.stats().prefault_pages;
+        mapped.prefault(far_rows.data(), far_rows.size(), 4);
+        const uint64_t pf = mapped.stats().prefault_pages - pf0;
+        check(pf > 0 && pf <= far_rows.size() * 2,
+              "prefault() on the mapping faults the rows' unique pages (" + std::to_string(pf) + " pages)");
+        std::vector<uint8_t> got_far(far_rows.size() * kPleRowBytes);
+        const bool g4 = mapped.gather_raw(far_rows.data(), (int) far_rows.size(), got_far.data());
+        bool far_exact = g4;
+        for (size_t i = 0; i < far_rows.size() && far_exact; ++i)
+            for (int j = 0; j < kPleRowBytes; ++j)
+                if (got_far[i * (size_t) kPleRowBytes + (size_t) j] != row_byte((int64_t) far_rows[i], j))
+                    far_exact = false;
+        check(far_exact, "a prefaulted gather is still byte-identical to the file");
+        {
+            // The asynchronous arm queues the same unique pages and prefault_wait() drains them; it is what a
+            // prompt read calls once for its whole span, so later chunks compute while the pages fault in.
+            const uint64_t pa = mapped.stats().prefault_pages;
+            mapped.prefault_async(far_rows.data(), far_rows.size());
+            mapped.prefault_wait();
+            const uint64_t queued = mapped.stats().prefault_pages - pa;
+            check(queued > 0 && queued <= far_rows.size() * 2,
+                  "prefault_async() queues the rows' unique pages and prefault_wait() drains them (" +
+                      std::to_string(queued) + " pages)");
+        }
+        {
+            EnvGuard off("STRATA_PLE_PREFAULT", "0");
+            const uint64_t pf1 = mapped.stats().prefault_pages;
+            mapped.prefault(far_rows.data(), far_rows.size(), 4);
+            check(mapped.stats().prefault_pages == pf1,
+                  "STRATA_PLE_PREFAULT=0 is the control arm: it faults no page");
+        }
+        mapped.close();
+    }
+    check(!mapped.is_mapped(), "close() drops the mapping");
+
+    // The control arm: same bytes and the same page accounting for the same fresh rows, and it says so.
+    PleTable positioned;
+    {
+        EnvGuard off("STRATA_PLE_MMAP", "0");
+        const bool op = positioned.open_synthetic(path, m, 1 << 20, err);
+        check(op && !positioned.is_mapped(),
+              "STRATA_PLE_MMAP=0 selects the positioned path" + (op ? std::string() : (": " + err)));
+        if (op) {
+            const std::string line = positioned.open_line();
+            check(line.find("no mapping") != std::string::npos && line.find("mapped, OS page cache") == std::string::npos,
+                  "the positioned startup line says no mapping: " + line);
+            std::vector<uint8_t> got2(rows.size() * kPleRowBytes);
+            const bool g3 = positioned.gather_raw(rows.data(), (int) rows.size(), got2.data());
+            check(g3 && got2 == got, "the positioned and the mapped backings return the same bytes");
+            check(positioned.stats().page_reads > 0 &&
+                      positioned.stats().bytes_read == positioned.stats().page_reads * 4096 &&
+                      positioned.stats().bytes_read <= rows.size() * 2 * 4096,
+                  "a positioned gather accounts whole 4096-byte pages (" +
+                      std::to_string(positioned.stats().page_reads) + " pages)");
+            positioned.prefault(rows.data(), rows.size(), 4);
+            check(positioned.stats().prefault_pages == 0,
+                  "prefault() is a no-op on the positioned path (ahead() already batches the reads)");
+            positioned.close();
+        }
+    }
+}
+
+/// The prefault page list is in first-touch order, not sorted: the pool must fault the pages the first batch
+/// needs first.  This is the decision the prompt prefault now makes, and a revert to a sorted unique list
+/// fails the order check below.
+void test_first_touch_pages() {
+    std::printf("prefault page order\n");
+    const PleTableMeta m = synthetic_meta(kPrefix);
+    // Row 100 comes before row 10, so ascending row order is descending page order: a sorted list cannot
+    // match.  Row 100 appears twice and must keep its first position.
+    std::vector<uint32_t> rows = {100u, 10u, 100u, 4u};
+    // Add a straddling row: it names two pages, first the one it starts on.
+    int64_t straddler = -1;
+    for (int64_t r = 0; r < kSyntheticRows; ++r) {
+        const int64_t abs = kPrefix + r * kPleRowBytes;
+        if (abs % 4096 > 4096 - kPleRowBytes) {
+            straddler = r;
+            break;
+        }
+    }
+    if (straddler >= 0) rows.push_back((uint32_t) straddler);
+
+    std::vector<uint64_t> want;
+    std::set<uint64_t> seen;
+    const auto add = [&](uint64_t page) {
+        if (seen.insert(page).second) want.push_back(page);
+    };
+    for (uint32_t r : rows) {
+        const uint64_t abs = (uint64_t) (kPrefix + (int64_t) r * kPleRowBytes);
+        const uint64_t first = abs / 4096u, last = (abs + kPleRowBytes - 1) / 4096u;
+        add(first);
+        if (last != first) add(last);
+    }
+
+    std::vector<uint64_t> got;
+    ple_first_touch_pages(m, rows.data(), rows.size(), got);
+    check(got == want, "the page list is unique and in the order the rows first name each page");
+    bool sorted = true;
+    for (size_t i = 1; i < got.size(); ++i)
+        if (got[i] < got[i - 1]) sorted = false;
+    check(!sorted, "the first-touch list is not a sorted page list (the prepatch order would be sorted)");
+
+    std::vector<uint64_t> none;
+    ple_first_touch_pages(m, nullptr, 0, none);
+    check(none.empty(), "an empty row list makes an empty page list");
+    const uint32_t out_of_range[1] = {(uint32_t) kSyntheticRows};
+    ple_first_touch_pages(m, out_of_range, 1, none);
+    check(none.empty(), "an out-of-range row names no page");
+}
+
+/// prefault_tokens_async(): the pool hashes the tokens and faults their pages without the caller building a
+/// row list first.  The bytes a later gather returns are bit-identical to a table that never prefaulted, and
+/// STRATA_PLE_PREFAULT=0 stays the control arm.  A revert to caller-side hashing removes the entry point and
+/// fails to compile; a revert of the mapping gate fails the positioned no-op check.
+void test_prefault_tokens(const fs::path& dir) {
+    std::printf("prefault from token ids\n");
+    const std::string path = write_table(dir / "ple-prefault-tokens.bin", kPrefix);
+    const PleTableMeta m = synthetic_meta(kPrefix);
+    const int n = 48;   // one 64-token pool block, so the page count is the whole list's unique pages
+    std::vector<int32_t> toks((size_t) n);
+    std::mt19937 rng(20261205);
+    std::uniform_int_distribution<int32_t> tok(0, 2000);
+    for (int32_t& t : toks) t = tok(rng);
+    // A first token whose first row is not the lowest page of its own 16 rows: the first-touch list then
+    // starts above the global minimum, so a sorted page list cannot begin with the same page.
+    const auto page_of_row = [&](uint32_t row) {
+        return (uint64_t) (kPrefix + (int64_t) row * kPleRowBytes) / 4096u;
+    };
+    for (int32_t cand = 0; cand <= 2000; ++cand) {
+        uint32_t r[kPleHeads];
+        ple_rows_for_context(m, cand, -1, -1, r);
+        uint64_t lowest = ~(uint64_t) 0;
+        for (int h = 0; h < kPleHeads; ++h) lowest = std::min(lowest, page_of_row(r[h]));
+        if (page_of_row(r[0]) > lowest) {
+            toks[0] = cand;
+            break;
+        }
+    }
+
+    std::vector<uint32_t> rows((size_t) n * kPleHeads);
+    for (int i = 0; i < n; ++i)
+        ple_rows_for_context(m, toks[(size_t) i], i >= 1 ? toks[(size_t) i - 1] : -1,
+                             i >= 2 ? toks[(size_t) i - 2] : -1, rows.data() + (size_t) i * kPleHeads);
+    for (uint32_t& r : rows) r %= (uint32_t) kSyntheticHeadRows;
+    const uint64_t want_first = page_of_row(rows[0]);
+
+    std::set<uint64_t> expected_pages;
+    for (uint32_t r : rows) {
+        const uint64_t abs = (uint64_t) (kPrefix + (int64_t) r * kPleRowBytes);
+        const uint64_t first = abs / 4096u, last = (abs + kPleRowBytes - 1) / 4096u;
+        expected_pages.insert(first);
+        if (last != first) expected_pages.insert(last);
+    }
+    const uint64_t want_pages = (uint64_t) expected_pages.size();
+
+    std::vector<float> reference((size_t) n * kPleHeads * kPleHeadDim);
+    {
+        EnvGuard unset_mmap("STRATA_PLE_MMAP", nullptr);
+        PleTable plain;
+        std::string err;
+        const bool o = plain.open_synthetic(path, m, 1 << 20, err);
+        const bool g = o && plain.gather(rows.data(), n * kPleHeads, reference.data());
+        check(g, "the reference gather (no prefault) reads" + (g ? std::string() : (": " + err)));
+        if (o) plain.close();
+    }
+
+    const auto arm = [&](const char* prefault_value, bool mapped, const char* label) {
+        EnvGuard mmap_env("STRATA_PLE_MMAP", mapped ? nullptr : "0");
+        EnvGuard pf_env("STRATA_PLE_PREFAULT", prefault_value);
+        PleTable t;
+        std::string err;
+        const bool o = t.open_synthetic(path, m, 1 << 20, err);
+        check(o && t.is_mapped() == mapped, std::string(label) + " opens" + (o ? "" : (": " + err)));
+        if (!o) return;
+        t.prefault_tokens_async(toks.data(), (size_t) n);
+        t.prefault_wait();
+        const uint64_t tokens = t.stats().prefault_tokens;
+        const uint64_t pages = t.stats().prefault_pages;
+        if (mapped && (prefault_value == nullptr || prefault_value[0] != '0')) {
+            check(tokens == (uint64_t) n && pages == want_pages,
+                  std::string(label) + ": the pool hashed " + std::to_string(tokens) + " tokens and touched " +
+                      std::to_string(pages) + " pages (want " + std::to_string(want_pages) + ")");
+            if (prefault_value == nullptr) {
+                check(t.stats().prefault_first_page == want_first,
+                      std::string(label) + ": the first page touched is the first token's first row (" +
+                          std::to_string(want_first) + "), not the lowest page (first-touch order)");
+            }
+        } else {
+            check(tokens == 0 && pages == 0, std::string(label) + ": the prefault is a no-op");
+        }
+        std::vector<float> got((size_t) n * kPleHeads * kPleHeadDim);
+        const bool g = t.gather(rows.data(), n * kPleHeads, got.data());
+        check(g && std::memcmp(got.data(), reference.data(), got.size() * sizeof(float)) == 0,
+              std::string(label) + ": the gather is bit-identical to the never-prefaulted table");
+        t.close();
+    };
+    arm(nullptr, true, "mapped default");
+    arm("0", true, "STRATA_PLE_PREFAULT=0");
+    arm(nullptr, false, "positioned backing");
+}
+
 
 /// P2's contract: a chunk's row list is exactly the concatenation of its tokens' lists (the predecessor chain
 /// carries across the chunk boundary, EOS cut included), and one gather over that list equals a gather a token.
@@ -679,6 +1198,77 @@ void test_chunked_gather(const fs::path& dir) {
     }
     check(per_ok && chunk_ok && std::memcmp(one.data(), many.data(), one.size() * sizeof(float)) == 0,
           "one gather over 7 tokens' rows equals 7 single-token gathers, bit for bit");
+
+    // P3: the block runs kPleChunkRows rows a call, wider than the 32-row position ring.  A chunk's history at
+    // its start is the previous chunk's last rows, which the ring still holds because the block reads them
+    // before it writes; so a chunk's rows and the ring it leaves must be identical to a call a token.
+    {
+        const int hc = 4, e = 16, taps = 4, dil = 3, hist = (taps - 1) * dil, ring_rows = 32;
+        const size_t hce = (size_t) hc * (size_t) e;
+        const int64_t pos0 = 40;                 // not a ring multiple: the history gather wraps
+        const int width = kPleChunkRows;  // the unit's chunk
+        const int total = 2 * width + 5;         // spans three chunks
+        const float eps = 1e-6f;
+        std::mt19937 rng(20261205);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        std::vector<float> key((size_t) total * hce), query((size_t) total * hce);
+        std::vector<float> value((size_t) total * (size_t) e);
+        std::vector<float> gamk(hce), gamq(hce), gamc(hce), w((size_t) e * (size_t) taps);
+        for (float& v : key) v = dist(rng);
+        for (float& v : query) v = dist(rng);
+        for (float& v : value) v = dist(rng);
+        for (size_t i = 0; i < hce; ++i) {
+            gamk[i] = 0.5f + 0.01f * (float) (i % 7);
+            gamq[i] = 0.7f + 0.01f * (float) (i % 5);
+            gamc[i] = 0.9f + 0.01f * (float) (i % 3);
+        }
+        for (float& v : w) v = dist(rng);
+        std::vector<float> ring0((size_t) ring_rows * hce, 0.f);
+        for (int i = 0; i < hist; ++i) {
+            float* dst = ring0.data() + (size_t) ((pos0 - hist + i) % ring_rows) * hce;
+            for (size_t j = 0; j < hce; ++j) dst[j] = dist(rng);
+        }
+
+        // One call a token.
+        std::vector<float> r_one((size_t) total * hce, 0.f), ring_one = ring0;
+        std::vector<float> kn1((size_t) hce), qn1((size_t) hce), gat1((size_t) hce);
+        std::vector<float> nb1((size_t) (hist + 1) * hce);
+        for (int t = 0; t < total; ++t)
+            ple_postops_ref(key.data() + (size_t) t * hce, query.data() + (size_t) t * hce,
+                            value.data() + (size_t) t * e, gamk.data(), gamq.data(), gamc.data(), w.data(),
+                            kn1.data(), qn1.data(), gat1.data(), nb1.data(), ring_one.data(), ring_rows,
+                            pos0 + t, r_one.data() + (size_t) t * hce, hc, e, taps, dil, 1, hist, eps);
+
+        // One call a chunk, the unit's width.
+        std::vector<float> r_chunk(r_one.size(), 0.f), ring_chunk = ring0;
+        std::vector<float> knc((size_t) width * hce), qnc((size_t) width * hce), gatc((size_t) width * hce);
+        std::vector<float> nbc((size_t) (hist + width) * hce);
+        for (int t0 = 0; t0 < total; t0 += width) {
+            const int rows = std::min(width, total - t0);
+            ple_postops_ref(key.data() + (size_t) t0 * hce, query.data() + (size_t) t0 * hce,
+                            value.data() + (size_t) t0 * e, gamk.data(), gamq.data(), gamc.data(), w.data(),
+                            knc.data(), qnc.data(), gatc.data(), nbc.data(), ring_chunk.data(), ring_rows,
+                            pos0 + t0, r_chunk.data() + (size_t) t0 * hce, hc, e, taps, dil, rows, hist, eps);
+        }
+        check(std::memcmp(r_one.data(), r_chunk.data(), r_one.size() * sizeof(float)) == 0,
+              "a chunk's rows equal a call a token across " + std::to_string((total + width - 1) / width) +
+                  " chunks of " + std::to_string(width) + " rows");
+        check(std::memcmp(ring_one.data(), ring_chunk.data(), ring_one.size() * sizeof(float)) == 0,
+              "the ring's history rows are identical after the same tokens a chunk and a token at a time");
+
+        // The chunk and the reader's queue: one chunk gathers width * n_head ids, a row costs a page, and
+        // ahead() keeps its async path only when the in-flight bound covers the whole chunk.
+        const int worst_pages = width * m.n_head;
+        check(kPlePagesInFlight >= worst_pages,
+              "one " + std::to_string(width) + "-row chunk's " + std::to_string(worst_pages) +
+                  " worst-case pages fit the in-flight bound (" + std::to_string(kPlePagesInFlight) + ")");
+        // The block's scratch is hist_rows + a chunk of rows: the fused prepare grid is rows + hist_rows
+        // blocks, and a full chunk's last row must still land inside that buffer.
+        const int oldest = ple_conv_source_row(hist, width - 1, 0, taps, dil);
+        const int newest = ple_conv_source_row(hist, width - 1, taps - 1, taps, dil);
+        check(oldest >= 0 && newest == hist + width - 1,
+              "a full chunk's rows fit the (hist_rows + kPleChunkRows) norm scratch");
+    }
     t.close();
 }
 
@@ -755,7 +1345,8 @@ void test_subsystem_lines(const fs::path& dir) {
           "the GiB size is rows x stride, not the FACTS constant");
     check(line.find("cache " + std::to_string(t.cache_bytes() >> 20) + " MiB") != std::string::npos,
           "the cache size is the budget open() actually rounded to");
-    check(line.find("no mapping") != std::string::npos, "the line says the table is not mapped");
+    check(line.find(t.is_mapped() ? "mapped" : "no mapping") != std::string::npos,
+          "the line names the backing the table was opened with");
     // The reader's builder is the only startup summary: one line, one ple: label, no second "table streamed"
     // fragment the unit would print beside it.
     check(line.find('\n') == std::string::npos && line.find("streamed from") != std::string::npos,
@@ -770,7 +1361,8 @@ void test_subsystem_lines(const fs::path& dir) {
     const uint64_t bytes = t.stats().bytes_read - before.bytes_read;
     const std::string req = ple_request_line(t, before, 4, 2.0);
     char pages_s[48], mib_s[48];
-    std::snprintf(pages_s, sizeof pages_s, "%llu pages read", (unsigned long long) pages);
+    std::snprintf(pages_s, sizeof pages_s, "%llu %s", (unsigned long long) pages,
+                  t.is_mapped() ? "pages mapped" : "pages read");
     std::snprintf(mib_s, sizeof mib_s, "%.2f MiB", (double) bytes / (1024.0 * 1024.0));
     check(got && req.rfind("ple: ", 0) == 0, "a request that read rows gets a ple: line: " + req);
     check(req.find(pages_s) != std::string::npos && req.find(mib_s) != std::string::npos,
@@ -825,11 +1417,15 @@ void test_real(const std::string& path) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::printf("qwen4_ple_test: hash + dequant + unbuffered reader (synthetic; no GPU, no model)\n");
+    // Unbuffered so a crash names the check it died on: the default full buffering loses the last 4 KiB,
+    // which is exactly the output a memory bug needs to hide in.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::printf("qwen4_ple_test: hash + dequant + reader (synthetic; no GPU, no model)\n");
     test_hash_rules();
     test_iq4_nl_decode();
     test_formats();
     test_block_math();
+    test_fused_postops();
 
     TempDir dir;
     const std::string small = write_table(dir.path / "ple-refusal.bin", 0);
@@ -837,6 +1433,10 @@ int main(int argc, char** argv) {
     test_shape_note(dir.path);
     test_reader(dir.path);
     test_ahead(dir.path);
+    test_lost_completion(dir.path);
+    test_mapping(dir.path);
+    test_first_touch_pages();
+    test_prefault_tokens(dir.path);
     test_chunked_gather(dir.path);
     test_streaming(dir.path, write_table(dir.path / "ple-stream.bin", kPrefix));
     test_subsystem_lines(dir.path);

@@ -35,17 +35,20 @@
 //
 // Block 40 (the MTP drafter) is not part of the trunk: n_layer_ is 40, and its rows, its KV cache and its MoE
 // belong to this unit's own draft path.  Its weight set, its nextn tensors and the two kernels it needs beyond
-// the base (qwen4_mtp.*) are this unit's.  Deferred by name: block 40's QSA indexer (it attends densely over its
-// own cache), and --batch-mtp (block_attend throws).
+// the base (qwen4_mtp.*) are this unit's.  Its attention is QSA like a trunk attention layer and now takes n rows
+// at once (block_attend()); the MoE, the nextn.hc_head mixer and the logits still run a row at a time in
+// draft_step().
 //
-// Deferred, throwing by name:
-//   block_attend() - --batch-mtp is refused at load_geometry() for this architecture.
+// Deferred by name:
+//   the engine's end-to-end batched guess - draft_rows_of() feeds the single-stream nextn input, and the GDN trunk
+//   has no per-row recurrent snapshot for keep_step(), so --batch-mtp is accepted but batches no guess yet.
 #pragma once
 
 #include "engine.hpp"
 #include "qwen4_layout.hpp"
 #include "qwen4_ple.hpp"
 #include "qwen4_qsa.hpp"
+#include "qwen4_replay.hpp"
 
 namespace strata::poly {
 
@@ -53,7 +56,7 @@ namespace strata::poly {
 /// STRATA_QWEN4_PLE_CACHE_MB and STRATA_QWEN4_QSA_TOP; wiring a CLI flag means calling set_options() from
 /// main.cpp, which is owned by another agent.  Both defaults are the unit's published constants.
 struct Qwen4Options {
-    size_t ple_cache_bytes = qwen4::kPleDefaultCacheBytes;  ///< PLE row cache budget (256 MiB by default)
+    size_t ple_cache_bytes = qwen4::kPleDefaultCacheBytes;  ///< PLE row cache budget (608 MiB by default)
     int qsa_top_blocks = qwen4::kQsaTopBlocks;             ///< complete blocks the mask keeps (512 by default)
 };
 
@@ -88,6 +91,10 @@ protected:
 
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
+    /// An attention layer's recorded head is numbered by the room() it was sized for (Engine::room_key): the
+    /// sparse mask's launches and the dense attention's are sized for that band, so a recording from one band
+    /// must never replay in another.  A gated delta net's key is 0, as before.
+    int head_key(int il, int n) const override;
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     void moe_shared(const Layer& L, int il, int n) override;
@@ -104,6 +111,9 @@ private:
     void gdn(Block& B, int n);
     void attn(Block& B, int64_t pos, int n);
     void attn_store(Block& B, int64_t pos, int n);
+    /// Queues the PLE pages of a whole prompt read before its first batch: the pool faults them while the
+    /// earlier batches compute, so the first token does not wait on the table.  No copy, advisory only.
+    void read_ids(const int32_t* tokens, int n) override;
     /// The four-stream read: Xh from resid (n rows, stream-major), h0 the branch input, b the inject (null: none).
     void hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, const Dev& up, float* b, float* h0,
                 int n);
@@ -115,6 +125,8 @@ private:
     /// The QSA indexer for an attention layer: store the raw keys, pool the blocks that complete in this call,
     /// score every complete block and select per row.  Fills the mask used by attn() above 2048 tokens.
     void idx_run(Block& B, int64_t pos, int n);
+    void idx_store_keys(Block& B, int64_t pos, int n);   ///< raw indexer keys for n rows: the projection and the store
+    void idx_pool(Block& B, int64_t pos, int n);         ///< the pooled key of each block those rows complete
     /// Each attention layer's indexer cache, cell for cell, after the KV rows of a saved state: n raw rows, then
     /// the complete blocks whose last token is in the rows, pooled and packed.  Returns the bytes written.
     uint8_t* save_indexer_rows(int64_t first, int64_t n, uint8_t* dst) const;
@@ -178,6 +190,7 @@ private:
     int n_gdn_ = 0, n_attn_ = 0;
     float* gdn_scratch_ = nullptr;   ///< one recurrent state, so every GDN call takes the snapshot kernels
     bool gdn_fused_ = true;          ///< take the fused GDN step at few rows (STRATA_QWEN4_GDN=0 is the A/B)
+    bool gdn_mma_ready_ = false;     ///< chunked GDN MMA is built and this shape/card fits it
 
     // Device scratch.  One arena holds the gated delta net's buffers and the attention's; a layer is one or
     // the other, so the two families may lie on top of each other (the offsets are in assign_scratch()).
@@ -194,13 +207,19 @@ private:
     float *hc_b_attn_ = nullptr, *hc_b_ffn_ = nullptr;
 
     // The PLE block (block 1).  The table itself is never here: ple_ streams 16 rows a token from the shard.
-    static constexpr int kPleChunk = 32;    ///< rows the block's scratch holds at once
+    /// The most rows the fused hyper-connection read takes.  Above it the two products are GEMMs over a prompt
+    /// batch and the card's tiles win; at or below it they are GEMVs and one kernel beats five calls.
+    static constexpr int kHcFusedRows = 8;
+    static constexpr int kPleChunk = qwen4::kPleChunkRows;  ///< rows the block's scratch holds at once
     static constexpr int kPleTaps = 4;      ///< ple.conv_kernel
     qwen4::PleTable ple_;
     bool ple_on_ = false;
+    bool ple_batch_ = true;   ///< the block runs a chunk a launch; STRATA_QWEN4_PLE_BATCH=0 is the per-token A/B arm
     int ple_dim_ = 0;      ///< values in one n-gram row (the tensor's ne0)
     int ple_in_ = 0;       ///< the projection's input width: n_head * ple_dim_
-    float* ple_emb_ = nullptr;    ///< kPleChunk * ple_in_
+    float* ple_emb_ = nullptr;    ///< 2 * kPleChunk * ple_in_: the gathered rows, one slot a chunk so the next
+                                  ///< chunk's upload is issued beside the current chunk's kernels
+    float* ple_pin_[2] = {nullptr, nullptr};  ///< kPleChunk * ple_in_ pinned, one staging slot a chunk
     float* ple_value_ = nullptr;  ///< kPleChunk * n_embd_
     int ple_hist_rows_ = 0;       ///< (taps - 1) * dilation
     float* ple_hist_ = nullptr;   ///< the conv's history, ple_hist_rows_ * hc * n_embd_
@@ -225,6 +244,12 @@ private:
     uint64_t ple_bytes_before_ = 0;
     uint64_t ple_tokens_ = 0;
 
+    // The profile's read snapshot: the engine's counters at the read's first layer, so the last layer can hand
+    // the whole read's delta in.  Written only while the profile is armed.
+    int64_t prof_cached0_ = 0, prof_staged0_ = 0;
+    size_t prof_moved0_ = 0;
+    double prof_route0_ = 0.0, prof_cpums0_ = 0.0;
+
     Qwen4Options qopt_;   ///< the unit's own knobs (PLE cache budget, QSA top-block override)
 
     // The QSA indexer (10 trunk attention layers).  0: off, 1: on, mask above 2048 (the task's rule),
@@ -243,9 +268,10 @@ private:
     uint8_t* idx_dsel_ = nullptr;       ///< rows_ QsaSelection results, from fbuf()
     bool idx_host_select_ = false;      ///< the host selector was asked for, or the workspace would not init
 
-    // Block 40, the MTP drafter.  Its attention is dense here: its QSA indexer is deferred (load_drafter() says
-    // so in the log).  mtp_h_ keeps the trunk's pre-final-mixer four-stream residual of the last output_rows()
-    // call, one row a token, because the block conditions on that and not on the final mixer's 2048 wide output.
+    // Block 40, the MTP drafter.  It is a QSA layer like the trunk's, over its own KV and indexer pool
+    // (qwen4_qsa.hpp: qsa_selection_runs and mtp_qsa_enabled).  mtp_h_ keeps the trunk's pre-final-mixer
+    // four-stream residual of the last output_rows() call, one row a token, because the block conditions on that
+    // and not on the final mixer's 2048 wide output.
     static constexpr int kMtpChunk = 16;   ///< rows the input projection's scratch holds at once
     float* mtp_hr_ = nullptr;     ///< kMtpChunk * n_embd pinned: the drafter's own input copy, never h_r_
     float* mtp_h_ = nullptr;      ///< rows_ * hc * n_embd, the last call's trunk residual
@@ -256,7 +282,8 @@ private:
     float* mtp_cat_ = nullptr;    ///< kMtpChunk * hc * 2 * n_embd, [en | hn[s]] per row
     float* mtp_x_ = nullptr;      ///< kMtpChunk * hc * n_embd, eh_proj's four streams
     int mtp_rows_ = 0;            ///< the rows mtp_h_ holds for the last output_rows() call
-    bool mtp_dense_ = false;      ///< true while block 40 runs: its attention is dense, no QSA selection
+    bool mtp_dense_ = false;      ///< true while block 40 runs: its attention is QSA above 2048 (mtp_qsa.hpp's
+                                  ///< control keeps it dense), and no other layer sees this flag
 };
 
 }  // namespace strata::poly

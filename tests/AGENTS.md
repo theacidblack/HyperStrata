@@ -1,18 +1,30 @@
 # rules for tests/
 
 This folder is the repository's own safety net.  It answers one question: if this tree is changed
-tonight, what breaks tomorrow?  It covers the three engines (`qwen35`, `flint`, `inkling2`), the
-three layers that describe them (engine, server, lab), every compute lane a build can target, and
-every CPU instruction floor.
+tonight, what breaks tomorrow?  It covers the three engines (`qwen35`, `flint`, `inkling2`), Qwen4,
+the three layers that describe them (engine, server, lab), every compute lane a build can target,
+and every CPU instruction floor.
+
+**Tests are source code.** They are written, reviewed and shipped with the tree exactly like the
+engine, the server and the lab. They are not scratch files, not local notes and not a private
+harness. A model unit's test is part of that unit's deliverable, so anyone reading the repo can see
+what the engine promises and how that promise is checked. Ship every test to the repo; a test that
+only exists on one PC is a claim nobody can verify. Duplication is fine, a hidden test is not.
+
+**Every test lives here.** One home: `tests/`, sorted by the fact it protects (the folder map
+below), never left beside the code it exercises and never in `livetesting/`. A test that needs a
+card, a driver, a real signal or a subprocess still lives here; it is marked, labelled `hardware`
+and returns 77 without its hardware. It is not exiled for needing hardware.
 
 Read this before adding a file.  Then run `tests/run/hyper-tests.ps1 -List`.
 
 ## What a test in this folder is
 
-- **Fast.** Two seconds is the ceiling; most are under 100 ms.  A slow test is moved to
-  `livetesting/`, which is not run here.
-- **Machine-free.** No GPU, no model file, no network, no server, no driver, no registry.  A test
-  that needs a card is a live test, not this.
+- **Fast.** Two seconds is the ceiling in the fast lane; most are under 100 ms.  A slow test is
+  marked, not moved out of this folder.
+- **Machine-free by default.** The fast lane takes no GPU, no model file, no network, no server, no
+  driver and no registry.  A test that needs a card is a hardware test: it stays in this folder,
+  carries the `hardware` label, names the card it needs and skips with 77 when the card is absent.
 - **Deterministic.** A fixed seed, no wall clock, no random ordering, no dependence on the host's
   locale or CPU.  Two runs on two machines must give the same answer.
 - **One law per file.** The file name says what it protects: `lane_occupancy_test`,
@@ -26,6 +38,8 @@ Read this before adding a file.  Then run `tests/run/hyper-tests.ps1 -List`.
 
 | folder | what it protects |
 | --- | --- |
+| `core/` | the model units' own laws (Qwen4 geometry, PLE block, QSA, GDN, KV formats, session state); some read a card and skip 77 |
+| `cuda/` | a shared kernel lane against its reference, and the batch/parity laws that need a card |
 | `gpu/` | the lane table: limits per compute capability, occupancy, and the three written copies of the table |
 | `isa/` | the four CPU floors, from the CMake switch to the string the engine prints |
 | `arch/` | the three model families, row by row, across engine, server and lab |
@@ -61,6 +75,10 @@ test that the table should own.
 - A model's answer.  That is a live run with a real file.
 - A vendor driver's behaviour.  The lane table records what the documents say; the mirror is
   checked by `lane_matrix_test`, not by running a card.
+
+A hardware test may still assert correctness: a batched kernel against its row-at-a-time reference,
+or a device selection against the host oracle, with the same bytes in and out. That is a law of the
+engine, not a measurement, so it belongs here with the `hardware` label.
 
 ## Adding a test
 

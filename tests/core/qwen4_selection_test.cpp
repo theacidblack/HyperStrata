@@ -5,7 +5,7 @@
 // was read out of row 0's padding.  This test walks a synthetic two-row selection both ways.
 // M4: below one complete block (n = 0..3) mode 2 still picks the mask path, so the dense selection must be
 // written on the early return rather than left stale.
-// M6: --batch-mtp is refused at load, with the flag named.
+// M6: --batch-mtp is accepted and block_attend runs block 40 for n rows (the refusal is gone).
 #include "qwen4_attend_mask.hpp"
 #include "qwen4_layout.hpp"
 #include "qwen4_qsa.hpp"
@@ -134,12 +134,14 @@ int main() {
     // --------------------------------------------------------------------------------------------- M6
     {
         check(qwen4::batch_mtp_problem(false).empty(), "M6: no refusal without --batch-mtp");
-        const std::string why = qwen4::batch_mtp_problem(true);
-        check(!why.empty() && why.find("--batch-mtp") != std::string::npos,
-              "M6: the refusal names --batch-mtp");
+        check(qwen4::batch_mtp_problem(true).empty(),
+              "M6: --batch-mtp is no longer refused; block 40 attends a batch");
         const std::string cpp = read_source("qwen4.cpp");
         check(has(cpp, "qwen4::batch_mtp_problem(opt_.batch_mtp)"),
-              "M6: load_geometry() refuses --batch-mtp before the first request");
+              "M6: load_geometry() keeps one gate for a later batched guess hook");
+        check(!has(cpp, "throw std::runtime_error(qwen4::batch_mtp_problem(true))") &&
+                  has(cpp, "void Qwen4::block_attend(int64_t pos, int n)"),
+              "M6: block_attend runs block 40 for n rows instead of throwing");
         const std::string hpp = read_source("qwen4.hpp");
         check(!has(cpp, "Qwen4::block_rows") && !has(hpp, "void block_rows("),
               "M6: the unreachable block-guess row writer is deleted");

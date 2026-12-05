@@ -7,6 +7,8 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
+#include <cstdlib>
+
 namespace strata::poly::qwen4 {
 namespace {
 
@@ -102,16 +104,22 @@ namespace {
 __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(*reinterpret_cast<const __half*>(&h)); }
 __device__ __forceinline__ uint16_t f2h(float f) { return *reinterpret_cast<const uint16_t*>(&__float2half(f)); }
 
+// `p` is a device position (at), non-null in a recorded launch: the row's place is read when the launch runs, so a
+// replayed graph stores at the token it is replayed for, never at the one the recording was made at.
+template <bool At>
 __global__ void qsa_store_raw_kernel(const float* __restrict__ raw, uint16_t* __restrict__ cache, int64_t pos0,
-                                     int rows, int dim) {
-    const size_t at = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (at >= (size_t) rows * (size_t) dim) return;
-    cache[(size_t) pos0 * (size_t) dim + at] = f2h(raw[at]);
+                                     int rows, int dim, const long long* __restrict__ p) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) rows * (size_t) dim) return;
+    const int64_t base = At ? p[0] : pos0;
+    cache[(size_t) base * (size_t) dim + i] = f2h(raw[i]);
 }
 
 /// One block a (row, head): norm then rope, exactly as qsa_query_head() on the host.
+template <bool At>
 __global__ void qsa_query_kernel(const float* __restrict__ raw, const float* __restrict__ gamma, int64_t pos0,
-                                 int rows, float theta_scale, float eps, float* __restrict__ out) {
+                                 int rows, float theta_scale, float eps, float* __restrict__ out,
+                                 const long long* __restrict__ p) {
     const int r = blockIdx.x, h = blockIdx.y;
     const int d = threadIdx.x;
     const float* in = raw + ((size_t) r * (size_t) kQsaHeads + (size_t) h) * (size_t) kQsaDim;
@@ -127,17 +135,21 @@ __global__ void qsa_query_kernel(const float* __restrict__ raw, const float* __r
     __syncthreads();
     sh[d] = in[d] * inv * gamma[d];
     __syncthreads();
-    if (d == 0) qsa_rope_partial(sh, kQsaRotary, pos0 + r, theta_scale);
+    if (d == 0) qsa_rope_partial(sh, kQsaRotary, (At ? (int64_t) p[0] : pos0) + r, theta_scale);
     __syncthreads();
     out[((size_t) r * (size_t) kQsaHeads + (size_t) h) * (size_t) kQsaDim + d] = sh[d];
 }
 
-/// One block a complete block: the mean of the ratio raw f16 rows, then norm and rope at 4*block.
+/// One block a complete block: the mean of the ratio raw f16 rows, then norm and rope at 4*block.  In the recorded
+/// arm (At) the block range is the one a call of `rows` tokens starting at p[0] completes, read when the launch
+/// runs; the grid is `rows` blocks, so a block the call has not completed yet is skipped.
+template <bool At>
 __global__ void qsa_pool_f16_kernel(const uint16_t* __restrict__ cache, size_t pooled_off, int ratio, int rotary,
                                     const float* __restrict__ gamma, float theta_scale, int64_t first_block,
-                                    int64_t n_blocks, float eps) {
-    const int64_t b = first_block + blockIdx.x;
-    if (b >= n_blocks) return;
+                                    int64_t n_blocks, float eps, const long long* __restrict__ p, int64_t rows) {
+    const int64_t b = At ? (int64_t) p[0] / (int64_t) ratio + blockIdx.x : first_block + blockIdx.x;
+    const int64_t last = At ? ((int64_t) p[0] + rows) / (int64_t) ratio : n_blocks;
+    if (b >= last) return;
     const int d = threadIdx.x;
     float mean = 0.f;
     for (int k = 0; k < ratio; ++k)
@@ -160,67 +172,444 @@ __global__ void qsa_pool_f16_kernel(const uint16_t* __restrict__ cache, size_t p
     pooled[(size_t) b * (size_t) kQsaDim + (size_t) d] = f2h(sh[d]);
 }
 
+// One CTA a (row, chunk of that row's blocks).  The query row (kQsaHeads x kQsaDim) is loaded to shared
+// once and the CTA walks its chunk of the complete blocks; the old kernel re-read that 8 KiB of query from
+// global memory once per block, which at 131072 tokens is terabytes a layer.
+//
+// A decode window is 1..8 rows, so one CTA a row would leave most of the card idle above 2048 tokens and
+// make each row wait on its own serial walk.  The host splits a row's blocks into as many chunks as the
+// window's rows leave SMs, so the window is still one launch and its rows now fill the card together.  A
+// block's score is a pure function of its pooled key and the row's query, so the chunking changes no value;
+// the window test's bit-for-bit check against one launch a row gates that.
+//
+// Four warps take four heads each.  A warp reproduces the 128-thread shared tree's summation order exactly
+// with shuffles: lane l holds x[l], x[l+32], x[l+64], x[l+96], so step 64 then 32 collapses to
+// (x[l] + x[l+64]) + (x[l+32] + x[l+96]), and steps 16..1 are __shfl_down_sync.  Two syncs a block, not
+// the 144 the per-head shared reduction needed.
+template <bool At>
 __global__ void qsa_score_f16_kernel(const float* __restrict__ q, const uint16_t* __restrict__ pooled,
                                      float* __restrict__ score, int score_stride, int rows, long long pos0,
-                                     int n_blocks, float scale) {
-    const int b = blockIdx.x;
-    const int row = blockIdx.y;
-    if (b >= n_blocks || row >= rows) return;
+                                     int n_blocks, float scale, int chunk, const long long* __restrict__ p) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int blk_lo = blockIdx.y * chunk;
+    if (blk_lo >= n_blocks) return;
+    int blk_hi = blk_lo + chunk;
+    if (blk_hi > n_blocks) blk_hi = n_blocks;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    __shared__ float qsh[kQsaHeads * kQsaDim];
+    __shared__ float ksh[kQsaDim];
+    __shared__ float relv[kQsaHeads];
+    const float* qr = q + (size_t) row * (size_t) kQsaHeads * (size_t) kQsaDim;
+    for (int t = tid; t < kQsaHeads * kQsaDim; t += blockDim.x) qsh[t] = qr[t];
+    __syncthreads();
+
     float* out = score + (size_t) row * (size_t) score_stride;
-    const long long pos = pos0 + row;
+    const long long pos = (At ? p[0] : pos0) + row;
     const int n_complete = int((pos + 1) / kQsaRatio);
-    if (b >= n_complete) {
-        if (threadIdx.x == 0) out[b] = -INFINITY;
-        return;
-    }
-    const int d = threadIdx.x;
-    const uint16_t* k = pooled + (size_t) b * (size_t) kQsaDim;
-    const float kd = h2f(k[d]);
-    __shared__ float sh[kQsaDim];
-    float acc = 0.f;
-    for (int h = 0; h < kQsaHeads; ++h) {
-        const float* qh = q + ((size_t) row * (size_t) kQsaHeads + (size_t) h) * (size_t) kQsaDim;
-        sh[d] = qh[d] * kd;
+    const int nc = n_complete < n_blocks ? n_complete : n_blocks;
+    // This CTA pads and scores only its own [blk_lo, blk_hi) slice, so the chunks never write the same element.
+    const int pad_from = nc > blk_lo ? nc : blk_lo;
+    for (int b = pad_from; b < blk_hi; ++b) out[b] = -INFINITY;
+    for (int b = blk_lo; b < nc; ++b) {
+        ksh[tid] = h2f(pooled[(size_t) b * (size_t) kQsaDim + (size_t) tid]);
         __syncthreads();
-        for (int step = 64; step > 0; step >>= 1) {
-            if (d < step) sh[d] += sh[d + step];
-            __syncthreads();
+        for (int i = 0; i < kQsaHeads / 4; ++i) {
+            const int h = warp * (kQsaHeads / 4) + i;
+            const float* qh = qsh + (size_t) h * (size_t) kQsaDim;
+            // __fmul_rn/__fadd_rn keep the rule's order: a fused multiply-add would round once where the
+            // reference rounds twice, and the score would differ in the last bit.
+            const float lo = __fadd_rn(__fmul_rn(qh[lane], ksh[lane]), __fmul_rn(qh[lane + 64], ksh[lane + 64]));
+            const float hi =
+                __fadd_rn(__fmul_rn(qh[lane + 32], ksh[lane + 32]), __fmul_rn(qh[lane + 96], ksh[lane + 96]));
+            float s = __fadd_rn(lo, hi);
+            for (int step = 16; step > 0; step >>= 1) s = __fadd_rn(s, __shfl_down_sync(0xffffffffu, s, step));
+            if (lane == 0) relv[h] = s > 0.f ? s : 0.f;
         }
-        if (d == 0 && sh[0] > 0.f) acc += sh[0];
+        __syncthreads();
+        if (tid == 0) {
+            // Head order, as the rule sums them: relu(h0) + relu(h1) + ... so the value is the old one exactly.
+            float acc = 0.f;
+            for (int h = 0; h < kQsaHeads; ++h) acc += relv[h];
+            out[b] = acc * scale;
+        }
         __syncthreads();
     }
-    if (d == 0) out[b] = acc * scale;
+}
+
+constexpr int kQsaScoreRowTile = 8;  ///< rows a key-stationary CTA loops inside its block chunk
+constexpr int kQsaWarpBlockWarps = 4;  ///< rows a warp-a-block CTA holds: one warp a row, four rows a CTA
+
+// One warp a block: the key is four half values a lane, held in registers, so there is no shared key tile and no
+// __syncthreads at all inside the loop.  The keystat kernel below pays two barriers a block; at 15,000 blocks a row
+// that was the indexer's cost (10.6 s of a 60k read, ~43 GFLOP/s of work).  The arithmetic is the rule's, bit for
+// bit: the same (q0k0 + q2k2) + (q1k1 + q3k3), the same shuffle steps 16..1, the relu per head, the head sum in
+// head order, then the scale.  Only which warp does which dot moved.
+template <bool At>
+__global__ void qsa_score_f16_warp_kernel(const float* __restrict__ q, const uint16_t* __restrict__ pooled,
+                                          float* __restrict__ score, int score_stride, int rows, long long pos0,
+                                          int n_blocks, float scale, int chunk, const long long* __restrict__ p) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.y * kQsaWarpBlockWarps + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const int blk_lo = blockIdx.x * chunk;
+    if (blk_lo >= n_blocks) return;
+    int blk_hi = blk_lo + chunk;
+    if (blk_hi > n_blocks) blk_hi = n_blocks;
+
+    // This warp's row: four query heads, four values a lane, once.
+    float q0[kQsaHeads], q1[kQsaHeads], q2[kQsaHeads], q3[kQsaHeads];
+    const float* qr = q + (size_t) row * (size_t) kQsaHeads * (size_t) kQsaDim;
+    for (int h = 0; h < kQsaHeads; ++h) {
+        const float* qh = qr + (size_t) h * (size_t) kQsaDim;
+        q0[h] = qh[lane];
+        q1[h] = qh[lane + 32];
+        q2[h] = qh[lane + 64];
+        q3[h] = qh[lane + 96];
+    }
+    float* out = score + (size_t) row * (size_t) score_stride;
+    const int nc = int(((At ? p[0] : pos0) + row + 1) / kQsaRatio);
+    for (int b = blk_lo; b < blk_hi; ++b) {
+        if (b >= nc) {   // a block this row has not completed: the sentinel the selector expects
+            if (lane == 0) out[b] = -INFINITY;
+            continue;
+        }
+        const uint16_t* kb = pooled + (size_t) b * (size_t) kQsaDim;
+        const float k0 = h2f(kb[lane]), k1 = h2f(kb[lane + 32]), k2 = h2f(kb[lane + 64]), k3 = h2f(kb[lane + 96]);
+        float acc = 0.f;
+        for (int h = 0; h < kQsaHeads; ++h) {
+            const float lo = __fadd_rn(__fmul_rn(q0[h], k0), __fmul_rn(q2[h], k2));
+            const float hi = __fadd_rn(__fmul_rn(q1[h], k1), __fmul_rn(q3[h], k3));
+            float s = __fadd_rn(lo, hi);
+            for (int step = 16; step > 0; step >>= 1) s = __fadd_rn(s, __shfl_down_sync(0xffffffffu, s, step));
+            acc += s > 0.f ? s : 0.f;   // lane 0 holds the whole dot; the head sum is in head order
+        }
+        if (lane == 0) out[b] = acc * scale;
+    }
+}
+
+// A decode window's rows, every warp of every CTA on a row's blocks.  A window is 1..8 rows, so the split-row
+// kernel below (one CTA a row, one dot at a time through the 128-thread shared tree, ~31 barriers a block) left the
+// card mostly idle and paid those barriers on every block; at a 17.5k context that was most of a QSA layer's cost.
+// Here grid.y is the window's rows and grid.x splits each row's blocks: a CTA owns a row and a chunk of its blocks,
+// each of the CTA's four warps owns a quarter of that chunk, and the row's four query heads sit in registers.  A
+// block costs one 256-byte key load, four dots and four shuffle reductions, and no barrier at all in the loop.
+//
+// The value is the split-row kernel's, bit for bit: the same (q0k0 + q2k2) + (q1k1 + q3k3), the same shuffle
+// steps 16..1, the ReLU a head, the head sum in head order and the scale.  A (row, block) dot is a pure function
+// of the row's query and the block's pooled key, so which warp does which dot changes nothing.  Every block in
+// [0, n_blocks) of every row is written exactly once, with the -INFINITY sentinel past the row's complete count.
+template <bool At>
+__global__ void qsa_score_f16_window_kernel(const float* __restrict__ q, const uint16_t* __restrict__ pooled,
+                                            float* __restrict__ score, int score_stride, int rows, long long pos0,
+                                            int n_blocks, float scale, int chunk, const long long* __restrict__ p) {
+    const int lane = threadIdx.x & 31;
+    const int w = threadIdx.x >> 5;
+    const int warps = (int) (blockDim.x >> 5);
+    const int row = blockIdx.y;
+    if (row >= rows) return;
+    const int lo = blockIdx.x * chunk;
+    if (lo >= n_blocks) return;
+    int hi = lo + chunk;
+    if (hi > n_blocks) hi = n_blocks;
+
+    // This row's four query heads to shared once a CTA, then to registers once a warp: 2 KiB from global a CTA
+    // instead of 2 KiB a warp, which at a context-sized grid is most of the query's traffic.
+    const float* qr = q + (size_t) row * (size_t) kQsaHeads * (size_t) kQsaDim;
+    __shared__ float qsh[kQsaHeads * kQsaDim];
+    for (int t = (int) threadIdx.x; t < kQsaHeads * kQsaDim; t += (int) blockDim.x) qsh[t] = qr[t];
+    __syncthreads();
+
+    float q0[kQsaHeads], q1[kQsaHeads], q2[kQsaHeads], q3[kQsaHeads];
+    for (int h = 0; h < kQsaHeads; ++h) {
+        const float* qh = qsh + (size_t) h * (size_t) kQsaDim;
+        q0[h] = qh[lane];
+        q1[h] = qh[lane + 32];
+        q2[h] = qh[lane + 64];
+        q3[h] = qh[lane + 96];
+    }
+
+    // This warp's quarter of the CTA's chunk; the last warp's quarter can be empty.
+    const int per = (hi - lo + warps - 1) / warps;
+    const int wlo = lo + w * per;
+    int whi = wlo + per;
+    if (whi > hi) whi = hi;
+    if (wlo >= whi) return;
+
+    float* out = score + (size_t) row * (size_t) score_stride;
+    const int nc = int(((At ? p[0] : pos0) + row + 1) / kQsaRatio);
+    for (int b = wlo; b < whi; ++b) {
+        if (b >= nc) {   // a block this row has not completed: the sentinel the selector expects
+            if (lane == 0) out[b] = -INFINITY;
+            continue;
+        }
+        const uint16_t* kb = pooled + (size_t) b * (size_t) kQsaDim;
+        const float k0 = h2f(kb[lane]), k1 = h2f(kb[lane + 32]), k2 = h2f(kb[lane + 64]),
+                    k3 = h2f(kb[lane + 96]);
+        float acc = 0.f;
+        for (int h = 0; h < kQsaHeads; ++h) {
+            const float lo_v = __fadd_rn(__fmul_rn(q0[h], k0), __fmul_rn(q2[h], k2));
+            const float hi_v = __fadd_rn(__fmul_rn(q1[h], k1), __fmul_rn(q3[h], k3));
+            float s = __fadd_rn(lo_v, hi_v);
+            for (int step = 16; step > 0; step >>= 1) s = __fadd_rn(s, __shfl_down_sync(0xffffffffu, s, step));
+            acc += s > 0.f ? s : 0.f;   // lane 0 holds the whole dot; the head sum is in head order
+        }
+        if (lane == 0) out[b] = acc * scale;
+    }
+}
+
+// One CTA a (row tile, chunk of blocks), the key-stationary default for a prompt group (rows > 1).  The old
+// kernel above gives every CTA one row, so the pooled key of a block is read again for every row of the group;
+// at 1024 rows and 4096 blocks that is hundreds of MB a call.  Here a CTA owns a chunk of blocks and loops the
+// tile's rows inside, so a block's pooled key is loaded to shared once and reused across the whole tile.  The
+// row tile is small enough (8 rows, ~17 KiB of shared query) to keep more than one CTA resident an SM.
+//
+// The per-dot arithmetic is the old kernel's, unchanged: the query tile and the key are the same floats, and
+// each (row, block, head) dot still reduces as (x[l]+x[l+64]) + (x[l+32]+x[l+96]) then steps 16..1, with the
+// same __fmul_rn/__fadd_rn rule.  Only which CTA does which dot, and the loop nesting, moved.  The padding
+// past a row's complete blocks is the same -INFINITY sentinel.  A chunk never reads past n_blocks.
+template <bool At>
+__global__ void qsa_score_f16_keystat_kernel(const float* __restrict__ q, const uint16_t* __restrict__ pooled,
+                                             float* __restrict__ score, int score_stride, int rows, long long pos0,
+                                             int n_blocks, float scale, int chunk, const long long* __restrict__ p) {
+    const int blk_lo = blockIdx.x * chunk;
+    if (blk_lo >= n_blocks) return;
+    int blk_hi = blk_lo + chunk;
+    if (blk_hi > n_blocks) blk_hi = n_blocks;
+    const int row_lo = blockIdx.y * kQsaScoreRowTile;
+    if (row_lo >= rows) return;
+    int row_hi = row_lo + kQsaScoreRowTile;
+    if (row_hi > rows) row_hi = rows;
+
+    const int row_n = row_hi - row_lo;  // rows this tile really holds (a small decode window is not padded out)
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    __shared__ float qsh[kQsaScoreRowTile * kQsaHeads * kQsaDim];
+    __shared__ float ksh[kQsaDim];
+    __shared__ float relv[kQsaScoreRowTile][kQsaHeads];
+
+    // The tile's queries in shared once; the zero fill keeps the out-of-range rows' dots defined.
+    for (int t = tid; t < kQsaScoreRowTile * kQsaHeads * kQsaDim; t += blockDim.x) {
+        const int rr = t / (kQsaHeads * kQsaDim);
+        const int off = t - rr * (kQsaHeads * kQsaDim);
+        const int row = row_lo + rr;
+        qsh[t] = row < row_hi ? q[(size_t) row * (size_t) (kQsaHeads * kQsaDim) + (size_t) off] : 0.f;
+    }
+    __syncthreads();
+
+    for (int b = blk_lo; b < blk_hi; ++b) {
+        ksh[tid] = h2f(pooled[(size_t) b * (size_t) kQsaDim + (size_t) tid]);
+        __syncthreads();
+        for (int rr = 0; rr < row_n; ++rr) {
+            const int h = warp;  // kQsaHeads / 4 == 1, one head a warp, exactly as the row kernel
+            const float* qh = qsh + ((size_t) rr * (size_t) kQsaHeads + (size_t) h) * (size_t) kQsaDim;
+            // __fmul_rn/__fadd_rn keep the rule's order: a fused multiply-add would round once where the
+            // reference rounds twice, and the score would differ in the last bit.
+            const float lo = __fadd_rn(__fmul_rn(qh[lane], ksh[lane]), __fmul_rn(qh[lane + 64], ksh[lane + 64]));
+            const float hi =
+                __fadd_rn(__fmul_rn(qh[lane + 32], ksh[lane + 32]), __fmul_rn(qh[lane + 96], ksh[lane + 96]));
+            float s = __fadd_rn(lo, hi);
+            for (int step = 16; step > 0; step >>= 1) s = __fadd_rn(s, __shfl_down_sync(0xffffffffu, s, step));
+            if (lane == 0) relv[rr][h] = s > 0.f ? s : 0.f;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            for (int rr = 0; rr < row_n; ++rr) {
+                const int row = row_lo + rr;
+                float* out = score + (size_t) row * (size_t) score_stride;
+                const long long pos = (At ? p[0] : pos0) + row;
+                const int n_complete = int((pos + 1) / kQsaRatio);
+                if (b >= n_complete) {
+                    out[b] = -INFINITY;  // the same sentinel the row kernel writes
+                    continue;
+                }
+                // Head order, as the rule sums them: relu(h0) + relu(h1) + ...
+                float acc = 0.f;
+                for (int h = 0; h < kQsaHeads; ++h) acc += relv[rr][h];
+                out[b] = acc * scale;
+            }
+        }
+        __syncthreads();
+    }
 }
 
 }  // namespace
 
-void qsa_store_raw_f16(const float* raw, uint16_t* cache, int64_t pos0, int rows, int dim, void* stream) {
+void qsa_store_raw_f16(const float* raw, uint16_t* cache, int64_t pos0, int rows, int dim, void* stream,
+                       const long long* at) {
     if (rows <= 0) return;
     const int threads = 256;
     const int blocks = (int) (((size_t) rows * (size_t) dim + threads - 1) / threads);
-    qsa_store_raw_kernel<<<blocks, threads, 0, (cudaStream_t) stream>>>(raw, cache, pos0, rows, dim);
+    if (at)
+        qsa_store_raw_kernel<true><<<blocks, threads, 0, (cudaStream_t) stream>>>(raw, cache, pos0, rows, dim, at);
+    else
+        qsa_store_raw_kernel<false><<<blocks, threads, 0, (cudaStream_t) stream>>>(raw, cache, pos0, rows, dim,
+                                                                                  nullptr);
 }
 
 void qsa_query_f16(const float* raw, const float* gamma, int64_t pos0, int rows, float theta_scale, float eps,
-                   float* out, void* stream) {
+                   float* out, void* stream, const long long* at) {
     if (rows <= 0) return;
-    qsa_query_kernel<<<dim3(rows, kQsaHeads), kQsaDim, 0, (cudaStream_t) stream>>>(raw, gamma, pos0, rows,
-                                                                                  theta_scale, eps, out);
+    const dim3 grid((unsigned) rows, (unsigned) kQsaHeads);
+    if (at)
+        qsa_query_kernel<true><<<grid, kQsaDim, 0, (cudaStream_t) stream>>>(raw, gamma, pos0, rows, theta_scale, eps,
+                                                                           out, at);
+    else
+        qsa_query_kernel<false><<<grid, kQsaDim, 0, (cudaStream_t) stream>>>(raw, gamma, pos0, rows, theta_scale, eps,
+                                                                            out, nullptr);
 }
 
 void qsa_pool_f16(const uint16_t* cache, size_t pooled_off, int ratio, int rotary, const float* gamma,
-                  float theta_scale, int64_t first_block, int n_blocks, float eps, void* stream) {
-    if (n_blocks <= 0) return;
-    qsa_pool_f16_kernel<<<n_blocks, kQsaDim, 0, (cudaStream_t) stream>>>(cache, pooled_off, ratio, rotary, gamma,
-                                                                        theta_scale, first_block,
-                                                                        first_block + n_blocks, eps);
+                  float theta_scale, int64_t first_block, int n_blocks, float eps, void* stream,
+                  const long long* at, int rows) {
+    if (!at && n_blocks <= 0) return;
+    if (at) {
+        // A recorded launch: the blocks this call completes are read from the position on the card.  One block a
+        // row covers them, because n rows complete at most n blocks.  n_blocks can be 0 here (a call that completes
+        // no block), so the early return above is the host's only: the launch is made and its grids find nothing.
+        const int grid = rows > 0 ? rows : 1;
+        qsa_pool_f16_kernel<true><<<grid, kQsaDim, 0, (cudaStream_t) stream>>>(cache, pooled_off, ratio, rotary,
+                                                                             gamma, theta_scale, first_block,
+                                                                             first_block + n_blocks, eps, at, rows);
+        return;
+    }
+    qsa_pool_f16_kernel<false><<<n_blocks, kQsaDim, 0, (cudaStream_t) stream>>>(
+        cache, pooled_off, ratio, rotary, gamma, theta_scale, first_block, first_block + n_blocks, eps, nullptr, 0);
+}
+
+namespace {
+
+// The score grid's block chunks.  A chunk holds enough blocks to pay for its shared query load, and the
+// chunk count is the number that fills the SMs the window's rows do not already take.  The probe is cached
+// a device, as the selector's is; the engine calls scoring from one thread.
+constexpr int kQsaScoreChunks = 32;     ///< a row is never split wider than this
+constexpr int kQsaScoreChunkMin = 64;   ///< blocks a chunk; below this the extra query loads cost more
+constexpr int kQsaWindowRows = 8;       ///< the widest decode window the one-row-a-CTA kernel takes
+
+int g_score_dev = -1;
+int g_score_sms = 0;
+
+void qsa_score_probe(int dev) {
+    if (dev == g_score_dev) return;
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms < 1) sms = 1;
+    g_score_sms = sms;
+    g_score_dev = dev;
+}
+
+// The two arm flags, read once.  qsa_score_arm() is the single place that maps a flag and a row count to a
+// kernel, so a test pins the arm the engine really runs.
+int qsa_score_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_QWEN4_QSA_SPLIT");
+        return v == nullptr ? -1 : std::atoi(v);
+    }();
+    return mode;
+}
+
+bool qsa_score_row_arm() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_QSA_ROWSCORE");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+}  // namespace
+
+int qsa_score_arm(int rows) {
+    const int mode = qsa_score_mode();
+    if (mode == 0) return kQsaScoreOneCta;
+    if (mode == 1) return rows > 1 ? kQsaScoreKeystat : kQsaScoreSplitRow;
+    if (mode > 1) return kQsaScoreSplitRow;
+    if (rows > kQsaWindowRows) return kQsaScoreWarpRow;
+    return qsa_score_row_arm() ? kQsaScoreWarpBlocks : kQsaScoreSplitRow;
 }
 
 void qsa_score_f16(const float* q_heads, const uint16_t* pooled, float* score, int score_stride, int rows,
-                   int64_t pos0, int n_blocks, float scale, void* stream) {
+                   int64_t pos0, int n_blocks, float scale, void* stream, const long long* at) {
     if (rows <= 0 || n_blocks <= 0) return;
-    qsa_score_f16_kernel<<<dim3(n_blocks, rows), kQsaDim, 0, (cudaStream_t) stream>>>(
-        q_heads, pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    qsa_score_probe(dev);
+    // Arms: see qsa_score_arm() and qwen4_qsa.hpp.  STRATA_QWEN4_QSA_SPLIT picks the row kernel
+    // (0 one CTA a row, 1 key-stationary, unset the warp and window kernels); STRATA_QWEN4_QSA_ROWSCORE=0 keeps
+    // a decode window on the old split-row grid, so the two run on one binary.
+    const int arm = qsa_score_arm(rows);
+    if (arm == kQsaScoreWarpBlocks) {
+        // A decode window: one CTA a row, its four warps on a quarter of the row's blocks each, and the grid's
+        // CTA count for the row chosen so the whole window still fills two CTAs an SM.
+        int ctas = (2 * g_score_sms) / rows;
+        if (ctas < 1) ctas = 1;
+        if (ctas > n_blocks) ctas = n_blocks;
+        int chunk = (n_blocks + ctas - 1) / ctas;
+        if (chunk < 8) chunk = 8;
+        const int grid_x = (n_blocks + chunk - 1) / chunk;
+        const dim3 grid((unsigned) grid_x, (unsigned) rows);
+        if (at)
+            qsa_score_f16_window_kernel<true><<<grid, kQsaDim, 0, (cudaStream_t) stream>>>(
+                q_heads, pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, at);
+        else
+            qsa_score_f16_window_kernel<false><<<grid, kQsaDim, 0, (cudaStream_t) stream>>>(
+                q_heads, pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, nullptr);
+        return;
+    }
+    if (arm == kQsaScoreWarpRow) {
+        int chunks = (2 * g_score_sms + rows - 1) / rows;
+        if (chunks < 1) chunks = 1;
+        if (chunks > kQsaScoreChunks) chunks = kQsaScoreChunks;
+        if (chunks > n_blocks) chunks = n_blocks;
+        int chunk = (n_blocks + chunks - 1) / chunks;
+        if (chunk < kQsaScoreChunkMin) chunk = kQsaScoreChunkMin;
+        const int grid_x = (n_blocks + chunk - 1) / chunk;
+        const int warps = kQsaWarpBlockWarps;
+        const dim3 grid((unsigned) grid_x, (unsigned) ((rows + warps - 1) / warps));
+        if (at)
+            qsa_score_f16_warp_kernel<true><<<grid, (unsigned) (warps * 32), 0, (cudaStream_t) stream>>>(
+                q_heads, pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, at);
+        else
+            qsa_score_f16_warp_kernel<false><<<grid, (unsigned) (warps * 32), 0, (cudaStream_t) stream>>>(
+                q_heads, pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, nullptr);
+        return;
+    }
+    if (arm == kQsaScoreKeystat) {
+        // One launch for the whole group: grid.x splits the blocks, grid.y is the row tiles.  Two CTAs an SM
+        // is the target before the chunk floor and the chunk cap correct it.
+        const int tiles = (rows + kQsaScoreRowTile - 1) / kQsaScoreRowTile;
+        int chunks = (2 * g_score_sms + tiles - 1) / tiles;
+        if (chunks < 1) chunks = 1;
+        if (chunks > kQsaScoreChunks) chunks = kQsaScoreChunks;
+        if (chunks > n_blocks) chunks = n_blocks;
+        int chunk = (n_blocks + chunks - 1) / chunks;
+        if (chunk < kQsaScoreChunkMin) chunk = kQsaScoreChunkMin;
+        const int grid_x = (n_blocks + chunk - 1) / chunk;
+        const dim3 grid((unsigned) grid_x, (unsigned) tiles);
+        if (at)
+            qsa_score_f16_keystat_kernel<true><<<grid, kQsaDim, 0, (cudaStream_t) stream>>>(
+                q_heads, pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, at);
+        else
+            qsa_score_f16_keystat_kernel<false><<<grid, kQsaDim, 0, (cudaStream_t) stream>>>(
+                q_heads, pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, nullptr);
+        return;
+    }
+    // The row kernel, shared tree: one launch for the whole window, grid.y splits each row's blocks, grid.x is
+    // the window's rows.  One CTA a row (STRATA_QWEN4_QSA_SPLIT=0) keeps the whole row in its single CTA.
+    const bool split = (arm == kQsaScoreSplitRow);
+    int chunks = split ? g_score_sms / rows : 1;
+    if (chunks < 1) chunks = 1;
+    if (chunks > kQsaScoreChunks) chunks = kQsaScoreChunks;
+    if (chunks > n_blocks) chunks = n_blocks;
+    int chunk = (n_blocks + chunks - 1) / chunks;
+    if (chunk < kQsaScoreChunkMin) chunk = kQsaScoreChunkMin;
+    const int grid_y = (n_blocks + chunk - 1) / chunk;
+    const dim3 grid((unsigned) rows, (unsigned) grid_y);
+    if (at)
+        qsa_score_f16_kernel<true><<<grid, kQsaDim, 0, (cudaStream_t) stream>>>(
+            q_heads, pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, at);
+    else
+        qsa_score_f16_kernel<false><<<grid, kQsaDim, 0, (cudaStream_t) stream>>>(
+            q_heads, pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, nullptr);
 }
 
 // ------------------------------------------------------------------------------------------------- selection
@@ -287,17 +676,28 @@ __device__ __forceinline__ void qsa_grid_sync(QsaSelScratch* sc, int nctas) {
 // The leading history: 8 passes of one byte each from the most significant byte of the 64-bit key.
 __device__ __forceinline__ int qsa_sel_shift(int pass) { return 56 - 8 * pass; }
 
-// The single-CTA path: the old kernel, used for a small field and as the fallback when cooperative launch
-// is unavailable.
-__global__ void qsa_select_1cta_kernel(const float* __restrict__ score, int n_complete, int n_top, int ratio,
-                                       long long pos, uint64_t* __restrict__ keys, uint32_t* __restrict__ bmp,
-                                       QsaSelection* __restrict__ out) {
+// The shared state one CTA needs for one selection.  It is a parameter, not a local __shared__ array, so the
+// one-row kernel and the row-batched kernel run the very same body.
+struct QsaSelShared {
+    uint32_t hist[256];
+    int digit, before, dcount;
+    int cnts[kQsaSelThreads];
+    int offs[kQsaSelThreads];
+};
+
+// One selection by one CTA, exactly as the old single-CTA kernel computed it.  keys and bmp must hold a
+// block count each; both are fully rewritten, so neither needs clearing between rows.
+__device__ void qsa_select_one(const float* __restrict__ score, int n_complete, int n_top, int ratio, long long pos,
+                               uint64_t* __restrict__ keys, uint32_t* __restrict__ bmp,
+                               QsaSelection* __restrict__ out, QsaSelShared& sh) {
     const int t = threadIdx.x;
     const int n = n_complete;
-    __shared__ uint32_t hist[256];
-    __shared__ int digit, before, dcount;
-    __shared__ int cnts[kQsaSelThreads];
-    __shared__ int offs[kQsaSelThreads];
+    uint32_t* hist = sh.hist;
+    int& digit = sh.digit;
+    int& before = sh.before;
+    int& dcount = sh.dcount;
+    int* cnts = sh.cnts;
+    int* offs = sh.offs;
 
     for (int b = t; b < n; b += blockDim.x) keys[b] = qsa_order_key(score[b], (uint32_t) b);
     __syncthreads();
@@ -391,11 +791,92 @@ __global__ void qsa_select_1cta_kernel(const float* __restrict__ score, int n_co
     }
 }
 
+// The single-CTA path: the old kernel, used for a small field and as the fallback when cooperative launch
+// is unavailable.  At: `pos` is read from the card when the launch runs (a recorded launch).
+template <bool At>
+__global__ void qsa_select_1cta_kernel(const float* __restrict__ score, int n_complete, int n_top, int ratio,
+                                       long long pos, uint64_t* __restrict__ keys, uint32_t* __restrict__ bmp,
+                                       QsaSelection* __restrict__ out, const long long* __restrict__ p) {
+    __shared__ QsaSelShared sh;
+    qsa_select_one(score, n_complete, n_top, ratio, At ? (long long) p[0] : pos, keys, bmp, out, sh);
+}
+
+// The row-batched path: one CTA owns one row at a time, so a prompt call is one launch for all its rows
+// instead of one launch a row.  The body, the block reduction and the ordering are the one-CTA body above,
+// so a row's selection is identical to a qsa_select_1cta_kernel launch for that row.  Row `r` starts at
+// pos0 + r and its scores are `score + r * score_stride`; block counts are clamped to score_stride, which is
+// the score array's own row length.
+//
+// This is the reference engines' per-window selection idea, reimplemented here: a decode window selects for
+// every row in one launch.  The tie-break is the host oracle's and never moves: an equal score keeps the
+// lower block id, because qsa_order_key puts the complemented score in the high word and the block id in
+// the low word, so among equal scores the smallest key (and the chosen set) is the lowest id, and the
+// compaction walks the bitmap in ascending block order.
+template <bool At>
+__global__ void qsa_select_rows_kernel(const float* __restrict__ score, int score_stride, int rows, long long pos0,
+                                       int n_top, int ratio, int max_blocks, uint64_t* __restrict__ keys,
+                                       uint32_t* __restrict__ bmp, QsaSelection* __restrict__ out,
+                                       const long long* __restrict__ p) {
+    __shared__ QsaSelShared sh;
+    const int words = (max_blocks + 31) / 32;
+    uint64_t* my_keys = keys + (size_t) blockIdx.x * (size_t) max_blocks;
+    uint32_t* my_bmp = bmp + (size_t) blockIdx.x * (size_t) words;
+    for (int row = (int) blockIdx.x; row < rows; row += (int) gridDim.x) {
+        const long long pos = (At ? p[0] : pos0) + row;
+        long long nc = (pos + 1) / ratio;
+        if (nc > score_stride) nc = score_stride;
+        if (nc < 0) nc = 0;
+        qsa_select_one(score + (size_t) row * (size_t) score_stride, (int) nc, n_top, ratio, pos, my_keys, my_bmp,
+                       out + row, sh);
+    }
+}
+
+// The same body, writing the mask kernel's own layout instead of a QsaSelection: row r's ids go straight to
+// d_sel + r * sel_stride, ascending and padded with -1 from n_block to sel_stride, and the trailing block's two
+// bounds go to d_tail[2r], d_tail[2r+1].  A decode step used to follow this launch with a memset and three 2-D
+// device copies; the selector now writes the bytes the mask reads, in the launch that chose them.  The selection
+// itself is qsa_select_one's, so the ids, their order and the tie-break are the row kernel's exactly.
+template <bool At>
+__global__ void qsa_select_rows_packed_kernel(const float* __restrict__ score, int score_stride, int rows,
+                                              long long pos0, int n_top, int ratio, int max_blocks,
+                                              uint64_t* __restrict__ keys, uint32_t* __restrict__ bmp,
+                                              int32_t* __restrict__ d_sel, int sel_stride,
+                                              int32_t* __restrict__ d_tail, const long long* __restrict__ p) {
+    __shared__ QsaSelShared sh;
+    // Plain storage: QsaSelection's member initialisers would make this a constructed __shared__ object.
+    __shared__ __align__(8) unsigned char sel_buf[sizeof(QsaSelection)];
+    QsaSelection& one = *reinterpret_cast<QsaSelection*>(sel_buf);
+    const int words = (max_blocks + 31) / 32;
+    uint64_t* my_keys = keys + (size_t) blockIdx.x * (size_t) max_blocks;
+    uint32_t* my_bmp = bmp + (size_t) blockIdx.x * (size_t) words;
+    for (int row = (int) blockIdx.x; row < rows; row += (int) gridDim.x) {
+        const long long pos = (At ? p[0] : pos0) + row;
+        long long nc = (pos + 1) / ratio;
+        if (nc > score_stride) nc = score_stride;
+        if (nc < 0) nc = 0;
+        qsa_select_one(score + (size_t) row * (size_t) score_stride, (int) nc, n_top, ratio, pos, my_keys, my_bmp,
+                       &one, sh);
+        __syncthreads();   // the compaction's block[] writes and thread 0's n_block are visible from here
+        int32_t* ids = d_sel + (size_t) row * (size_t) sel_stride;
+        const int nb = one.n_block;
+        for (int i = (int) threadIdx.x; i < sel_stride; i += (int) blockDim.x)
+            ids[i] = i < nb ? one.block[i] : -1;
+        if (threadIdx.x == 0) {
+            d_tail[2 * (size_t) row] = (int32_t) one.tail_first;
+            d_tail[2 * (size_t) row + 1] = (int32_t) one.tail_last;
+        }
+        __syncthreads();   // before the next row overwrites `one`
+    }
+}
+
 // The cooperative path: the same radix passes and the same compaction, but every pass is split across the
 // grid.  The grid size never changes the result; it only decides how the keys are divided.
+template <bool At>
 __global__ void qsa_select_coop_kernel(const float* __restrict__ score, int n_complete, int n_top, int ratio,
                                        long long pos, uint64_t* __restrict__ keys, uint32_t* __restrict__ bmp,
-                                       QsaSelScratch* __restrict__ sc, QsaSelection* __restrict__ out) {
+                                       QsaSelScratch* __restrict__ sc, QsaSelection* __restrict__ out,
+                                       const long long* __restrict__ p) {
+    const long long here = At ? (long long) p[0] : pos;
     const int t = threadIdx.x;
     const int tid = blockIdx.x * blockDim.x + t;
     const int stride = gridDim.x * blockDim.x;
@@ -520,10 +1001,10 @@ __global__ void qsa_select_coop_kernel(const float* __restrict__ score, int n_co
     }
 
     if (blockIdx.x == 0 && t == 0) {
-        const long long first = (long long) ((pos + 1) / ratio) * (long long) ratio;
-        if (first <= pos) {
+        const long long first = (long long) ((here + 1) / ratio) * (long long) ratio;
+        if (first <= here) {
             out->tail_first = first;
-            out->tail_last = pos;
+            out->tail_last = here;
         }
     }
 }
@@ -535,18 +1016,27 @@ namespace {
 int g_sel_dev = -1;
 bool g_sel_coop = false;
 int g_sel_cap = 0;
+int g_sel_sms = 0;
 
 void qsa_sel_probe(int dev) {
     if (dev == g_sel_dev) return;
     int coop = 0, sms = 0, per = 0;
     g_sel_coop = cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) == cudaSuccess && coop != 0 &&
                  cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0 &&
-                 cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, qsa_select_coop_kernel, kQsaSelThreads, 0) ==
+                 cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, qsa_select_coop_kernel<true>, kQsaSelThreads, 0) ==
                      cudaSuccess &&
                  per > 0;
+    g_sel_sms = sms > 0 ? sms : 0;
     g_sel_cap = g_sel_coop ? per * sms : 0;
     if (g_sel_cap > kQsaSelCtas) g_sel_cap = kQsaSelCtas;
     g_sel_dev = dev;
+}
+
+// The SM count the row selector sizes its grid from.  It is a device attribute a decode step asked for on every
+// layer; the probe caches it once, as the score probe does.
+int qsa_sel_sms(int dev) {
+    qsa_sel_probe(dev);
+    return g_sel_sms;
 }
 
 }  // namespace
@@ -593,15 +1083,18 @@ void qsa_select_workspace_destroy(QsaSelectWorkspace* ws) {
 }
 
 void qsa_select_device(const float* d_score, int n_complete, int64_t pos, QsaSelection* d_out,
-                       const QsaSelectWorkspace* ws, int ratio, int n_top, void* stream) {
+                       const QsaSelectWorkspace* ws, int ratio, int n_top, void* stream, const long long* at) {
     if (!ws || !ws->ready() || !d_out) return;
     cudaStream_t s = (cudaStream_t) stream;
     const long long pos_l = (long long) pos;
+    const long long* pos_p = at;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
     qsa_sel_probe(dev);
 
-    if (g_sel_coop && n_complete >= kQsaSelCoopMin) {
+    if (g_sel_coop && !at && n_complete >= kQsaSelCoopMin) {
+        // A cooperative launch is never taken from a recorded launch: the mask kernel's replay would have to
+        // capture it, and capture of a cooperative launch is not offered by every driver.
         int grid = (n_complete + kQsaSelThreads - 1) / kQsaSelThreads;
         if (grid < 1) grid = 1;
         if (grid > g_sel_cap) grid = g_sel_cap;
@@ -613,13 +1106,17 @@ void qsa_select_device(const float* d_score, int n_complete, int64_t pos, QsaSel
         QsaSelScratch* sc = (QsaSelScratch*) ws->scratch;
         void* args[] = {(void*) &score, (void*) &n,   (void*) &k,    (void*) &ratio,
                         (void*) &pos_l,   (void*) &keys, (void*) &bmp, (void*) &sc,
-                        (void*) &d_out};
-        cudaLaunchCooperativeKernel((void*) qsa_select_coop_kernel, dim3((unsigned) grid),
-                                    dim3((unsigned) kQsaSelThreads), args, 0, s);
+                        (void*) &d_out,   (void*) &pos_p};
+        void* fn = at ? (void*) qsa_select_coop_kernel<true> : (void*) qsa_select_coop_kernel<false>;
+        cudaLaunchCooperativeKernel(fn, dim3((unsigned) grid), dim3((unsigned) kQsaSelThreads), args, 0, s);
         return;
     }
-    qsa_select_1cta_kernel<<<1, kQsaSelThreads, 0, s>>>(d_score, n_complete, n_top, ratio, pos_l,
-                                                      (uint64_t*) ws->keys, ws->bmp, d_out);
+    if (at)
+        qsa_select_1cta_kernel<true><<<1, kQsaSelThreads, 0, s>>>(d_score, n_complete, n_top, ratio, pos_l,
+                                                                 (uint64_t*) ws->keys, ws->bmp, d_out, at);
+    else
+        qsa_select_1cta_kernel<false><<<1, kQsaSelThreads, 0, s>>>(d_score, n_complete, n_top, ratio, pos_l,
+                                                                  (uint64_t*) ws->keys, ws->bmp, d_out, nullptr);
 }
 
 bool qsa_select_gpu(const float* d_score, int n_complete, int64_t pos, QsaSelection* out,
@@ -635,6 +1132,109 @@ bool qsa_select_gpu(const float* d_score, int n_complete, int64_t pos, QsaSelect
                                     (cudaStream_t) stream);
     if (e != cudaSuccess) return false;
     return cudaStreamSynchronize((cudaStream_t) stream) == cudaSuccess;
+}
+
+namespace {
+
+// The row-batched selector's per-CTA key and bitmap slices, allocated once for the context's block count and
+// reused by every prompt call.  It is only a few MiB (32 CTAs at 131072 tokens is about 8 MiB), which is the
+// whole reason the rows can select at once instead of one launch a row.
+struct QsaRowScratch {
+    uint64_t* keys = nullptr;
+    uint32_t* bmp = nullptr;
+    int max_blocks = 0;
+    int slices = 0;
+    int dev = -1;
+};
+
+QsaRowScratch g_rows;
+
+bool qsa_rows_alloc(int dev, int slices, int max_blocks) {
+    if (g_rows.dev == dev && g_rows.max_blocks >= max_blocks && g_rows.slices == slices && g_rows.keys) return true;
+    if (g_rows.keys) cudaFree(g_rows.keys);
+    if (g_rows.bmp) cudaFree(g_rows.bmp);
+    g_rows = QsaRowScratch{};
+    if (cudaMalloc((void**) &g_rows.keys, sizeof(uint64_t) * (size_t) slices * (size_t) max_blocks) != cudaSuccess) {
+        g_rows.keys = nullptr;
+        return false;
+    }
+    if (cudaMalloc((void**) &g_rows.bmp, sizeof(uint32_t) * (size_t) slices * (size_t) ((max_blocks + 31) / 32)) !=
+        cudaSuccess) {
+        cudaFree(g_rows.keys);
+        g_rows.keys = nullptr;
+        return false;
+    }
+    g_rows.max_blocks = max_blocks;
+    g_rows.slices = slices;
+    g_rows.dev = dev;
+    return true;
+}
+
+}  // namespace
+
+bool qsa_select_device_rows(const float* d_score, int score_stride, int rows, int64_t pos0, QsaSelection* d_out,
+                            const QsaSelectWorkspace* ws, int ratio, int n_top, void* stream, const long long* at) {
+    if (!ws || !ws->ready() || !d_score || !d_out) return false;
+    if (rows < 1 || score_stride < 1 || score_stride > ws->max_blocks) return false;
+    if (ratio < 1 || n_top < 1 || n_top > kQsaTopBlocks) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    const int sms = qsa_sel_sms(dev);
+    if (sms < 1) return false;
+    // The scratch is sized for the widest grid this card takes, not for this call's row count: a call of one row
+    // after a prompt's 32 must not free and allocate inside a stream being captured for a graph.
+    const int max_slices = sms < kQsaSelCtas ? sms : kQsaSelCtas;
+    const int slices = max_slices < rows ? max_slices : rows;
+    if (!qsa_rows_alloc(dev, max_slices, ws->max_blocks)) return false;
+    const dim3 grid((unsigned) slices);
+    if (at)
+        qsa_select_rows_kernel<true><<<grid, kQsaSelThreads, 0, (cudaStream_t) stream>>>(
+            d_score, score_stride, rows, (long long) pos0, n_top, ratio, ws->max_blocks, g_rows.keys, g_rows.bmp,
+            d_out, at);
+    else
+        qsa_select_rows_kernel<false><<<grid, kQsaSelThreads, 0, (cudaStream_t) stream>>>(
+            d_score, score_stride, rows, (long long) pos0, n_top, ratio, ws->max_blocks, g_rows.keys, g_rows.bmp,
+            d_out, nullptr);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool qsa_select_device_rows_packed(const float* d_score, int score_stride, int rows, int64_t pos0, int32_t* d_sel,
+                                   int sel_stride, int32_t* d_tail, const QsaSelectWorkspace* ws, int ratio,
+                                   int n_top, void* stream, const long long* at) {
+    if (!ws || !ws->ready() || !d_score || !d_sel || !d_tail) return false;
+    if (rows < 1 || score_stride < 1 || score_stride > ws->max_blocks) return false;
+    if (ratio < 1 || n_top < 1 || n_top > kQsaTopBlocks || sel_stride < n_top) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    const int sms = qsa_sel_sms(dev);
+    if (sms < 1) return false;
+    const int max_slices = sms < kQsaSelCtas ? sms : kQsaSelCtas;
+    const int slices = max_slices < rows ? max_slices : rows;
+    if (!qsa_rows_alloc(dev, max_slices, ws->max_blocks)) return false;
+    const dim3 grid((unsigned) slices);
+    if (at)
+        qsa_select_rows_packed_kernel<true><<<grid, kQsaSelThreads, 0, (cudaStream_t) stream>>>(
+            d_score, score_stride, rows, (long long) pos0, n_top, ratio, ws->max_blocks, g_rows.keys, g_rows.bmp,
+            d_sel, sel_stride, d_tail, at);
+    else
+        qsa_select_rows_packed_kernel<false><<<grid, kQsaSelThreads, 0, (cudaStream_t) stream>>>(
+            d_score, score_stride, rows, (long long) pos0, n_top, ratio, ws->max_blocks, g_rows.keys, g_rows.bmp,
+            d_sel, sel_stride, d_tail, nullptr);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool qsa_select_rows_prepare(int max_blocks) {
+    if (max_blocks < 1) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms < 1) return false;
+    // Warm the two device probes and the row scratch, so the first recorded launch never allocates inside a
+    // stream being captured for a graph.
+    qsa_score_probe(dev);
+    qsa_sel_probe(dev);
+    const int max_slices = sms < kQsaSelCtas ? sms : kQsaSelCtas;
+    return qsa_rows_alloc(dev, max_slices, max_blocks);
 }
 
 }  // namespace strata::poly::qwen4

@@ -170,8 +170,7 @@ void test_size() {
 
 // A model above the cap the table shipped with (12,032 = 47 x 256) must still get co-activation.  48 slots
 // of 256 experts is 12,288, the shape a 48-block file presents.  Reverting kMaxExpertsTotal to 12,032 leaves
-// the table empty and fails this check.
-void test_above_the_old_cap() {
+// the table empty and fails this check.void test_above_the_old_cap() {
     static ExpertHint h;
     uint16_t counts[48];
     for (int l = 0; l < 48; ++l) counts[l] = 256;
@@ -188,6 +187,35 @@ void test_above_the_old_cap() {
     check(nn > 0 && out[0] == 7, "cap: the last layer still remembers a follower");
 }
 
+// The order stream next() reads can be switched off.  The partner predictor reads it only on the v2 cache with
+// STRATA_EXPERT_CACHE_PARTNER on; on the other arms (v1, or the partner predictor set to 0 for an A/B) the ring was
+// written on every routed token of every layer and never read.  Off, observe() must keep the partner counts but
+// leave the ring alone, so next() returns nothing; on again, it records and answers as before.  The table's size
+// does not change either way (the switch sits in the tail padding the size pin already allows for).
+void test_next_switch() {
+    static ExpertHint h;
+    const uint16_t shape[1] = {8};
+    h.init(1, shape);
+    check(h.next_enabled(), "switch: the stream is on by default");
+    h.set_next(false);
+    check(!h.next_enabled(), "switch: set_next(false) turns it off");
+
+    const uint16_t ids[2] = {1, 2};
+    for (int i = 0; i < 4; ++i) h.observe(0, ids, 2);
+    check(h.partner_count(0, 1, 2) == 4, "switch off: partner counts still rise");
+    uint16_t out[4];
+    check(h.next(0, 1, out, 4) == 0, "switch off: the order stream is not recorded");
+
+    // Back on: the followers of a token are recorded again.  {1,2} is followed by {2,3,4}.
+    h.set_next(true);
+    const uint16_t after[3] = {2, 3, 4};
+    for (int i = 0; i < 4; ++i) h.observe(0, ids, 2);
+    h.observe(0, after, 3);
+    check(h.next(0, 1, out, 4) > 0, "switch on: the order stream is recorded again");
+
+    check(sizeof(ExpertHint) == 303368u, "switch: the table is the same size with the stream off");
+}
+
 }  // namespace
 
 int main() {
@@ -197,6 +225,7 @@ int main() {
     test_decay();
     test_size();
     test_above_the_old_cap();
+    test_next_switch();
 
     if (failures != 0) {
         std::printf("expert_hint_test: FAIL (%d checks)\n", failures);

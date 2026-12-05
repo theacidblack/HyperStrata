@@ -2,6 +2,7 @@
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
 #include "stage_copy.hpp"
+#include "stage_plan.hpp"
 
 #include "flint.hpp"
 #include "inkling2.hpp"
@@ -13,6 +14,7 @@
 #include "strata/hyper/kernels.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/family_split.hpp"
+#include "strata/core/hold_quota.hpp"
 #include "strata/core/tail_policy.hpp"
 #include "strata/core/window_budget.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -59,6 +61,7 @@
 #endif
 
 namespace strata::poly {
+
 namespace {
 
 // A launch's tiles are as wide as the most rows one of its matrices has, up to 128, and every matrix in it
@@ -71,6 +74,18 @@ constexpr int kMaxStagedTiles = 8;   // the most size classes STRATA_POLY_STAGED
 // STRATA_SPLIT_MOE=1: the experts outside VRAM that one decode group stages to VRAM and computes on the card, beside
 // the CPU's (moe()).  Bounded by the lane's buffers and by one add_scaled()'s rows.
 constexpr int kSplitRows = 8;
+
+// STRATA_MOE_TIME=1: a decode step's host time inside moe(), split into the launch lane and the rest, printed once a
+// request.  It is a diagnostic only: unset, none of it runs (the flag is read once at start-up).
+bool moe_time_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MOE_TIME");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+std::atomic<long long> g_moe_launch_ns{0};
+std::atomic<long long> g_moe_launches{0};
 
 // Engine::expert_rating() (EXPERT-RATING.md): R = hot + kRatingUsed * used + kRatingPartner * partner.  hot leads
 // (weight 1, implicit), used corrects (0.40), and a partner of a hot expert adds up to 0.25.  An outside expert wins a
@@ -138,7 +153,19 @@ int usable_cpus(bool* quota_set = nullptr) {
         if (quota_set) *quota_set = true;
     }
 #else
-    (void) quota_set;
+    // A pin is an operator's reservation, the same way a container quota is: the CPUs this process may use are the
+    // ones to count, not the machine's.  Process Lasso on the reference rig pins the engine to 6 of 16 logical
+    // processors; without this the default would start 11 threads on 6 and every layer would wait for a thread that
+    // shares its CPU.  An unpinned process keeps the machine's count.
+    DWORD_PTR allowed = 0, system = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system) && allowed != 0 && allowed != system) {
+        int used = 0;
+        for (DWORD_PTR m = allowed; m != 0; m &= m - 1) ++used;
+        if (used > 0) {
+            n = used;
+            if (quota_set) *quota_set = true;
+        }
+    }
 #endif
     return (int) std::max(n, 1LL);
 }
@@ -486,6 +513,71 @@ void drop_pages(const uint8_t* p, size_t n) {
 #else
     madvise((void*) a, b - a, MADV_DONTNEED);   // a private mapping that is never written reads the file again
 #endif
+}
+
+// What the load's one privilege raise found.  VirtualLock can lock only what the working-set minimum leaves room
+// for, and the minimum is bounded by the process quota: SeIncreaseQuotaPrivilege lifts that bound, and an
+// ordinary user's token does not hold it (it is absent from the token, not merely disabled), so a non-elevated
+// engine cannot raise its quota above the default.  SeLockMemoryPrivilege covers pages backed by the pagefile;
+// the mapped experts do not need it, but enabling it costs nothing.  Both are reported, never assumed.
+struct HoldPrivileges {
+    bool quota = false;              // SeIncreaseQuotaPrivilege is now enabled in this token
+    bool lockmem = false;            // SeLockMemoryPrivilege is now enabled in this token
+    unsigned long quota_error = 0;   // why it was not: ERROR_NOT_ALL_ASSIGNED when the token does not hold it
+};
+
+#ifdef _WIN32
+static bool enable_privilege(const wchar_t* name, unsigned long& err) {
+    err = 0;
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+        err = GetLastError();
+        return false;
+    }
+    LUID luid{};
+    bool ok = false;
+    if (!LookupPrivilegeValueW(nullptr, name, &luid)) {
+        err = GetLastError();
+    } else {
+        TOKEN_PRIVILEGES tp{};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        // AdjustTokenPrivileges returns TRUE even when it assigned nothing; ERROR_NOT_ALL_ASSIGNED (1300) in
+        // GetLastError is the only sign that the token does not hold the privilege at all.  Check it.
+        if (!AdjustTokenPrivileges(tok, FALSE, &tp, sizeof tp, nullptr, nullptr)) {
+            err = GetLastError();
+        } else {
+            err = GetLastError();
+            ok = err == ERROR_SUCCESS;
+        }
+    }
+    CloseHandle(tok);
+    return ok;
+}
+#endif
+
+// The one privilege raise this file needs, done once, with its outcome kept for the caller.  Linux needs nothing
+// here; mlock() is bounded by `ulimit -l` and the caller says so.  A denied quota privilege is said once, here,
+// because a second load in the same process is not a thing and a per-expert print would flood the log.
+[[maybe_unused]] static const HoldPrivileges& enable_hold_privileges() {
+    static const HoldPrivileges got = [] {
+        HoldPrivileges r;
+#ifdef _WIN32
+        r.quota = enable_privilege(L"SeIncreaseQuotaPrivilege", r.quota_error);
+        unsigned long lock_err = 0;
+        r.lockmem = enable_privilege(L"SeLockMemoryPrivilege", lock_err);
+        (void) lock_err;
+        if (!r.quota)
+            std::fprintf(stderr,
+                         "hyper: SeIncreaseQuotaPrivilege is not in this token (error %lu); raising the "
+                         "working-set minimum past the process quota needs an elevated start, so the RAM hold "
+                         "asks for the same bytes anyway and reports what the system allows\n",
+                         r.quota_error);
+#endif
+        return r;
+    }();
+    return got;
 }
 
 // Options::lock_experts: a span's pages locked into RAM, where the file cache cannot hand them to another program,
@@ -1907,20 +1999,26 @@ struct FamilyDesc {
                           ///< prompt read of 2048 tokens or more.  0: no swap.
     int swap_decode_mib;  ///< --phase-swap's D when the caller names none: free VRAM left when the cache fills back
                           ///< for the answer.  0: the cache is not filled back.
+    bool moe_pipeline;    ///< moe() posts the layer's CPU experts and moe_add() joins them, instead of moe() blocking on
+                          ///< them (the deferred path, Qwen4 only)
 };
 
 constexpr FamilyDesc kFamilies[] = {
-    /* kQwen36   */ {"qwen35moe", "qwen35moe", true, true, true, true, 0, 0, 0},
-    /* kFlint    */ {"flint", "flint", true, true, true, false, 0, 0, 0},
-    // No fixed floor and no fixed swap: the reserve follows the card's size (default_reserve_mib) and the read takes
-    // its staging buffer out of the cache as it needs it (stage_lend/narrow_stage), then the answer grows the cache
-    // back into what came free (mind_vram).  A bigger card reserves more and swaps less.  Measured 2026-11-28: an
-    // 8 GB card at 177 MiB free took device pages to system RAM and read at 464 t/s against ~1000 with 1.4 GiB free,
-    // which is why the reserve exists at all; the size is the card's, not a constant.
-    /* kInkling2 */ {"inkling2", "Inkling 2", true, true, true, false, 0, 0, 0},
+    // Every family swaps for a long prompt: if the card is short of room the expert cache gives back its least used
+    // experts so the read's staging buffer and prompt rows fit, and end_read() fills the cache again for the answer.
+    // P and D are a floor, not a target: nothing is given up when the card already has P MiB free.  PENDING: the
+    // exact P and D are unmeasured for these two families; 1024/512 is the 8 GB card's working point from 2026-11-28.
+    /* kQwen36   */ {"qwen35moe", "qwen35moe", true, true, true, true, 0, 1024, 512, false},
+    /* kFlint    */ {"flint", "flint", true, true, true, false, 0, 1024, 512, false},
+    // Inkling 2 also takes its staging buffer out of the cache as it needs it (stage_lend/narrow_stage), then the
+    // answer grows the cache back into what came free (mind_vram); the fixed floor sits under that and only bites
+    // when the card is tighter than the read's own lend.
+    /* kInkling2 */ {"inkling2", "Inkling 2", true, true, true, false, 0, 1024, 512, false},
     // Qwen4-35B-A3B: q4_0 is the default KV, q8_0 and fp16 are opt-in (owner order 2026-11-26).  No cache bias
-    // until its router is measured; no fixed reserve or swap until a run exists.
-    /* kQwen4    */ {"qwen4exp", "Qwen4", true, true, true, false, 0, 0, 0},
+    // until its router is measured.  The swap is on (owner order 2026-12-04): a 16k read must not page its own
+    // rows while the PLE table streams from disk.  moe_pipeline: its decode routes misses to the CPU, and the
+    // join is deferred from moe() to moe_add() (see moe_add());
+    /* kQwen4    */ {"qwen4exp", "Qwen4", true, true, true, false, 0, 1024, 512, true},
 };
 
 struct ArchName {
@@ -1943,6 +2041,16 @@ constexpr ArchName kArchNames[] = {
 };
 
 constexpr const FamilyDesc& family_desc(Family f) { return kFamilies[(int) f]; }
+
+// The one control arm for the deferred CPU experts (moe_pipeline_): STRATA_MOE_PIPELINE=0 runs the blocking path, so a
+// same-binary A/B can credit or refuse the change.  Read once at open(); no cost on the hot path.
+inline bool moe_pipeline_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MOE_PIPELINE");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
 
 // The family a general.architecture names, or nullptr when this engine does not run it.
 const ArchName* find_arch(const std::string& name) {
@@ -2076,6 +2184,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         engine->family_reserve_mib_ = family.reserve_mib;
         engine->family_swap_prefill_mib_ = family.swap_prefill_mib;
         engine->family_swap_decode_mib_ = family.swap_decode_mib;
+        engine->moe_pipeline_ = family.moe_pipeline && moe_pipeline_enabled();
         engine->load(o);
         return engine;
     }
@@ -2090,6 +2199,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         e->family_reserve_mib_ = family.reserve_mib;
         e->family_swap_prefill_mib_ = family.swap_prefill_mib;
         e->family_swap_decode_mib_ = family.swap_decode_mib;
+        e->moe_pipeline_ = family.moe_pipeline && moe_pipeline_enabled();
         const bool last = k + 1 == starts.size();
         Options so = o;
         if (!last) {
@@ -2305,23 +2415,25 @@ double Engine::expert_rating(int il, size_t i) const {
     return hot_share(il, i) + kRatingUsed * used_share(il, i) + kRatingPartner * b;
 }
 
-void Engine::refresh_scores() {
-    const size_t nl = layers_.size();
-    hot_all_ = 0.0;
-    used_all_ = 0.0;
-    for (size_t il = 0; il < nl; ++il) {
-        const Layer& L = layers_[il];
-        if (!L.moe) continue;
-        double hot = 0.0, used = 0.0;
-        for (int e = 0; e < n_expert_; ++e) {
-            const size_t i = il * (size_t) n_expert_ + (size_t) e;
-            if (i < recent_.size()) hot += (double) recent_[i];
-            used += used_raw((int) il, i);
+void Engine::refresh_scores(bool full) {
+    if (full || !policy_) {
+        const size_t nl = layers_.size();
+        hot_all_ = 0.0;
+        used_all_ = 0.0;
+        for (size_t il = 0; il < nl; ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            double hot = 0.0, used = 0.0;
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t i = il * (size_t) n_expert_ + (size_t) e;
+                if (i < recent_.size()) hot += (double) recent_[i];
+                used += used_raw((int) il, i);
+            }
+            // The denominator is every layer's traffic, unweighted: the counters themselves are bumped once per visit,
+            // so a core layer's three runs already sit three times in the sum and in its share.
+            hot_all_ += hot;
+            used_all_ += used;
         }
-        // The denominator is every layer's traffic, unweighted: the counters themselves are bumped once per visit,
-        // so a core layer's three runs already sit three times in the sum and in its share.
-        hot_all_ += hot;
-        used_all_ += used;
     }
     if (policy_) policy_->refresh();   // the policy's own totals, after the same clock move
 }
@@ -2654,11 +2766,19 @@ void Engine::fill_expert_cache() {
         h2d(s, g_src, L.gu_bytes);
         h2d(s + L.gu_bytes, u_src, L.u_bytes);
         h2d(s + L.gu2(), d_src, L.d_bytes);
+        // The card holds these bytes once the copy lands: their pages leave RAM after the sync below, so each
+        // expert is resident once, on one side.  (Only at load: the drop loop that reads this list runs there.)
+        if (warm_on_load_) {
+            uploaded_.emplace_back(g_src, L.gu_bytes);
+            uploaded_.emplace_back(u_src, L.u_bytes);
+            uploaded_.emplace_back(d_src, L.d_bytes);
+        }
         L.slot[e] = s;
         if (!age_.empty()) age_[(size_t) c.il * (size_t) n_expert_ + e] = 0;
         ++cached_;
     }
-    start_warm(false);
+    // The RAM warm is started by load() once the card's set is final (mind_memory() may add experts), so it reads
+    // only the experts the card does not hold: one model, split between VRAM and RAM, each expert once.
     if (full_bytes_ == 0) {
         full_bytes_ = arena;
         full_cached_ = cached_;
@@ -2703,17 +2823,25 @@ void Engine::init_policy() {
         pred_layer_ = on("STRATA_EXPERT_CACHE_LAYER");
         pred_context_ = on("STRATA_EXPERT_CACHE_CONTEXT");
         pred_partner_ = on("STRATA_EXPERT_CACHE_PARTNER");
+        // observe() records the order stream only when the partner predictor reads it: off, that is one ring
+        // write per routed token per layer for nothing, on every token of a decode.
+        hint_.set_next(pred_partner_);
         policy_->enable_predictors(pred_layer_, pred_context_, pred_partner_);
         std::fprintf(stderr, "hyper: expert predictors: layer %s, context %s, partner %s\n",
                      pred_layer_ ? "on" : "off", pred_context_ ? "on" : "off", pred_partner_ ? "on" : "off");
-        // STRATA_EXPERT_ADMIT=v2: admission as an expected-value decision in measured units.  Off by default, so
-        // the default v2 cache keeps today's density margin even when the rest of v2 is on.
-        if (const char* v = std::getenv("STRATA_EXPERT_ADMIT")) {
-            const bool on = std::strcmp(v, "v2") == 0;
-            policy_->set_admission(on);
-            std::fprintf(stderr, "hyper: expert admission: %s\n", on ? "v2 (expected value)" : "v1 (margin)");
-        }
     }
+    // --expert-admit: the launcher's per-arch default, so the best-tested rule ships without the owner editing a
+    // config.  The expected-value rule is capacity-independent: it reads the engine's own measured copy and serve
+    // costs and the expert's own rhythm, so the same flag is right on 6 GB, on this 8 GB card and on a 24 GB card
+    // where every expert stays resident and no swap is ever asked for.  STRATA_EXPERT_ADMIT is the A/B behind it.
+    const bool admit_v2 = opt_.expert_admit != 0;
+    policy_->set_admission(admit_v2);
+    if (admit_v2)
+        std::fprintf(stderr, "hyper: expert admission: v2 (expected value, a copy is paid back by its measured "
+                             "uses)\n");
+    std::fprintf(stderr, "hyper: expert admission: %s\n",
+                 admit_v2 ? "v2 (expected value, a copy is paid back by its measured uses)"
+                          : "v1 (one CPU miss against one copy)");
     for (size_t i = 0; i < ne_all; ++i)
         if (i < recent_.size() && recent_[i] > 0.f) policy_->seed(i, recent_[i]);
     policy_->refresh();
@@ -2769,6 +2897,10 @@ void Engine::init_policy() {
     if (a) cudaEventDestroy(a);
     if (b) cudaEventDestroy(b);
     if (scratch) cudaFree(scratch);
+    // The admission's copy term is the copy the follower actually makes, in ms a byte.  Set it whenever it was
+    // measured: v2 admission is ready only with a copy rate, a CPU serve cost and a sample, and Qwen4 runs the v1
+    // cache counters, so gating this on the v2 counters would leave v2 admission permanently unprepared.
+    if (copy_ms_per_byte_ > 0.0) policy_->set_copy_rate((float) copy_ms_per_byte_);
 }
 
 // The thread and the stream that bring experts into the cache while an answer is written (follow()).
@@ -2831,6 +2963,7 @@ void Engine::start_swaps() {
     age_.assign(ne_all, 0);
     init_policy();
     fade_at_ = 0;
+    partner_at_ = 0;
     follower_ = std::thread([this] { follow_loop(); });
 }
 
@@ -3185,6 +3318,37 @@ void Engine::plan_ahead(Layer& L, int il) {
     L.ahead.resize(std::min(L.ahead.size(), stage_bytes_ / (L.gu_step + L.d_bytes)));
 }
 
+// A layer's uncached experts, copied into the staging buffer while its attention runs, instead of after it.  moe_rows()
+// spawns the same fill after the attention, where it can only overlap the router; here it overlaps the attention,
+// which is most of the layer's other work.  The buffer is free at the top of a layer because the layer before recorded
+// ev_free_ once its last staged round was read, so no second device buffer and no more VRAM are needed.  A layer-major
+// read's calls go through a layer one after the other, so after the first call the buffer already holds the set and
+// nothing is copied.  moe_rows() finds the set there and keeps it; st_ waits on ev_ahead_ before the launch that reads
+// it because the copy ran on up_.  This moves no bytes between families; it moves when they travel.
+void Engine::prefetch_moe_layer(int il, int n) {
+    if (il < 0 || il >= (int) layers_.size() || !mmq_) return;
+    Layer& L = layers_[(size_t) il];
+    if (!L.moe || !batched(L, n)) return;
+    if (!(opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_))) return;
+    if (all_cached() || stage_th_.joinable()) return;
+    plan_ahead(L, il);
+    if (L.ahead.empty()) return;
+    if (staged_il_ == il && staged_ == L.ahead) return;   // the call before left this very set in the buffer
+    if (!stagers_)   // its own pool: the router keeps workers_
+        stagers_ = std::make_unique<Workers>(stage_ab_ ? stage_fill_threads(workers_ ? workers_->threads() : 8) : 4);
+    stage_ids_.assign(L.ahead.begin(), L.ahead.end());
+    const int il_now = il;
+    stage_th_ = std::thread([this, il_now] {
+        cudaSetDevice(device_);
+        const Layer& L2 = layers_[(size_t) il_now];
+        ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "expert staging");
+        stage(L2, stage_ids_.data(), (int) stage_ids_.size(), up_, true);
+        ck(cudaEventRecord((cudaEvent_t) ev_ahead_, cs(up_)), "expert staging");
+        staged_ = stage_ids_;
+        staged_il_ = il_now;
+    });
+}
+
 // The follower: an asked-for expert goes from the mapped file to a pinned buffer, and from there to its slot.
 // The file may have to be read for it, which is why this is not the engine's thread.  Two buffers take turns: an
 // expert is copied into one while the other uploads, and the upload is the quicker of the two.  (A buffer for
@@ -3408,6 +3572,11 @@ void Engine::follow(int written) {
     if (written <= 0) {
         return;
     }
+    // A window's rows are guesses, not written tokens.  keep() and keep_step() move the clock by the tokens they
+    // kept, once, and only their routing ages the cache.  Without this a window of four slides the clock four times
+    // for one kept token and asks for swaps the answer never routed to, so the same answer read with a window of 1
+    // and of 4 sees a different cache and adds a layer's sums in a different order.
+    if (spec_hold_) return;
     if (policy_ && !spec_hold_) policy_->advance(written);   // its own clock; every decay is measured against it
     // v2: a guessed-row prediction fades on the same clock, so one no pass confirmed is a memory, not a slot holder.
     if (policy_ && cache_gen_ >= 2 && !spec_hold_) policy_->fade_prediction(written);
@@ -3419,15 +3588,20 @@ void Engine::follow(int written) {
     // past is replaced instead of waiting for its experts to be used again.  The partner table, one pass over every
     // expert and its partners, stays on the half-life cadence.
     fade_at_ += written;
+    partner_at_ += written;
     answer_written_ += written;
     const int every = std::min(swap_half_, kReRankEvery);
     const bool rerank = fade_at_ >= every;
-    const bool deep = fade_at_ >= swap_half_;
+    const bool deep = partner_at_ >= swap_half_;
     if (rerank) fade_at_ = 0;
+    if (deep) partner_at_ = 0;
     // A staged expert that has gone unused past its window was a wrong prediction: drop the probation cheaply.
     if (rerank && policy_) policy_->expire_staged();
-    refresh_scores();          // the per-layer hot and used normalizers, after the decay
-    if (deep) refresh_partners();   // the partner bonus, once a half-life, never per token
+    // The per-layer hot and used normalizers, after the decay.  On the adaptive path the rating reads the policy
+    // directly, so only a deep refresh (which feeds set_prediction/set_lifetime) needs the O(experts) rebuild.
+    // Speed: PENDING.
+    refresh_scores(deep || policy_ == nullptr);
+    if (deep && policy_) refresh_partners();   // the partner bonus, once a half-life, never per token
     live_at_ += (size_t) written;
     if (live_at_ >= (size_t) kLiveEvery) {
         live_at_ = 0;
@@ -3717,6 +3891,7 @@ void Engine::load(const Options& o) {
     if (!(opt_.cache_bias >= 0.f && opt_.cache_bias <= 16.f))
         throw std::runtime_error("--cache-bias is added to a router score: 0 (off) up to 16");
     if (opt_.dump || std::min(opt_.prompt_batch, opt_.max_context) == 1) opt_.window = 1;
+    stage_ab_ = stage_ab_enabled();   // the staging path's control arm, read once here and not on the hot path
     const char* stream_stage = std::getenv("STRATA_POLY_STREAM_STAGE");
     const bool requested_stream_stage = stream_stage && std::atoi(stream_stage) == 1;
     stream_stage_ = requested_stream_stage && stage_copy_streaming_available();
@@ -3875,11 +4050,10 @@ void Engine::load(const Options& o) {
     std::fprintf(stderr, "hyper: load: weights mapped in %.1f s\n", since());
     fill_cold_weight();   // the rating's per-layer visit count, once, before any ordering reads it
 
-    // A guess needs the recurrent layers' state as it was before it.  Where that is a copy in VRAM for every
-    // guess of a window, a window is four tokens: the copies come out of what the experts would have.  A model
-    // without such layers pays nothing for a longer one, and one whose layers leave the state after a few of a
-    // window's tokens (snaps_spread()) no more than for four.  A repeat of the conversation can fill a window
-    // of eight.  The layers are counted by now.
+    // A guess needs the recurrent layers' state as it was before it.  The window scratch keeps at most kSnapPlaces
+    // records whatever --window is (window_budget.hpp), so a longer window costs no more VRAM than four.  The
+    // default is still four for a model whose every guess keeps a copy: that is a decode-speed choice now, not a
+    // VRAM one.  A model without such layers pays nothing for a longer one.  The layers are counted by now.
     if (opt_.window == 0) opt_.window = recurrent_floats() == 0 || snaps_spread() ? 8 : 4;
     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
     // A model that guesses its own block runs every layer for it, so on one card.  Off unless STRATA_BLOCK_GUESS=1:
@@ -4011,6 +4185,9 @@ void Engine::load(const Options& o) {
     }
     const int threads = opt_.threads > 0 ? opt_.threads : default_threads();
     mind_memory();
+    // The card's expert set is final now (mind_memory() grows the cache): warm the RAM side, the experts it does not
+    // hold, and only those.  The thread is joined below, before READY.
+    start_warm(false);
     // the routed experts in the mapped files, and of them the ones the CPU reads through the mapping: those the
     // card does not have, as many as Options::ram_experts_mib keeps
     std::vector<std::pair<const uint8_t*, size_t>> spans;
@@ -4230,7 +4407,9 @@ void Engine::alloc() {
     if (block_guess_) h_block_ = (Likeliest*) hmalloc((size_t) opt_.window * sizeof(Likeliest), "pinned memory");
     // window(): the state after tokens of it, for keep(), and every token's logits.  Sized for the widest window,
     // not for --window: the scratch is allocated before the expert cache is sized, and a smaller --window must not
-    // leave the card more experts (that changes the GPU/CPU split, and with it the answer).
+    // leave the card more experts (that changes the GPU/CPU split, and with it the answer).  The snapshot places
+    // are capped at kSnapPlaces for every model, so the default window's footprint is what it was before the
+    // widest-window sizing and a longer window no longer takes four extra records out of the expert cache.
     snap_places_ = strata::core::window_snap_places(opt_.window, snaps_spread(), kSnapPlaces);
     if (snap_places_ > 0)
         snap_ = (float*) dmalloc(size_t(snap_places_) * rec_n_ * sizeof(float), "the recurrent state");
@@ -4293,7 +4472,7 @@ void Engine::alloc() {
     shared_scratch();
     assign_scratch();
 
-    const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), 256});
+    const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), streams() * n_embd_, 256});
     xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
     q8_ = dmalloc(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "scratch");
 
@@ -4304,6 +4483,7 @@ void Engine::alloc() {
     h_rl_ = (float*) hmalloc(n * n_expert_ * sizeof(float), "pinned memory");
     h_x_ = (float*) hmalloc(n * n_embd_ * sizeof(float), "pinned memory");
     h_cpu_ = (float*) hmalloc(n * n_embd_ * sizeof(float), "pinned memory");
+    d_cpu_ = (float*) dmalloc(n * n_embd_ * sizeof(float), "scratch");
     h_logits_ = (float*) hmalloc((size_t) n_vocab_ * sizeof(float), "pinned memory");
 
     if (mmq_) {
@@ -4628,6 +4808,8 @@ void Engine::load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t 
 // Options::lock_experts, on the warm thread once map_pages() is done: the experts outside VRAM at the load, locked one by
 // one so that relock() knows which are.  Windows locks no more pages than the working-set minimum leaves room
 // for, so it is raised once, by those experts and 512 MiB for the rest of the process.  It says what it got.
+// The size it asks for is strata::core::hold_working_set_min(): every byte outside VRAM plus the floor, never
+// what free RAM was left after the warm pass (that clamp stopped the lock at 5.9 of 16.8 GiB, error 1453).
 void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside, const char* why) {
     size_t want = 0, got = 0;
     for (const auto& [il, e] : outside)
@@ -4635,41 +4817,95 @@ void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside, const
     constexpr size_t kFloor = size_t(512) << 20;   // the free RAM that stays free for the rest of the process
 #ifdef _WIN32
     const HANDLE self = GetCurrentProcess();
+    const HoldPrivileges& priv = enable_hold_privileges();
+    (void) priv;
     SIZE_T lo = 0, hi = 0;
     DWORD flags = 0;
-    const bool ws = GetProcessWorkingSetSizeEx(self, &lo, &hi, &flags) != 0;
+    bool ws = GetProcessWorkingSetSizeEx(self, &lo, &hi, &flags) != 0;
+    const DWORD ws_error = ws ? 0 : GetLastError();
+    SIZE_T want_min = 0, got_min = lo;
+    bool raised = false;
     if (ws) {
-        // VirtualLock needs the minimum raised before it faults a page in.  Raise by what free RAM can
-        // actually hold, not by the whole set: a set too large for the PC must not lift the minimum past
-        // it.  The minimum is lowered after the loop to what was really held.
-        const size_t free0 = ram_available();
-        size_t cap = want;
-        if (free0 && free0 > kFloor && cap > free0 - kFloor) cap = free0 - kFloor;
-        const SIZE_T min = lo + cap + kFloor;
-        SetProcessWorkingSetSizeEx(self, min, std::max(hi, min + kFloor),
-                                   QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+        // VirtualLock can lock at most the working-set minimum, so raise it by the whole set before the first
+        // lock.  The flags stay what they were (minimum soft, maximum soft): the minimum is honoured in practice
+        // and a locked page is never trimmed, while a hard minimum could make the call itself fail on a tight PC.
+        // The minimum is lowered after the loop to what was really held.
+        want_min = (SIZE_T) strata::core::hold_working_set_min(
+            (std::uint64_t) lo, (std::uint64_t) want, (std::uint64_t) kFloor,
+            (std::uint64_t) strata::platform::total_physical_memory());
+        raised = SetProcessWorkingSetSizeEx(self, want_min, std::max(hi, (SIZE_T) (want_min + kFloor)),
+                                            QUOTA_LIMITS_HARDWS_MIN_DISABLE |
+                                                QUOTA_LIMITS_HARDWS_MAX_DISABLE) != 0;
+        const DWORD raise_error = raised ? 0 : GetLastError();
+        // Read back whatever the system now holds, whether or not the call said it succeeded: a capped minimum
+        // is the reason the next VirtualLock will stop, and the owner needs that number, not a guess.
+        SIZE_T now_lo = 0, now_hi = 0;
+        DWORD now_flags = 0;
+        if (GetProcessWorkingSetSizeEx(self, &now_lo, &now_hi, &now_flags)) got_min = now_lo;
+        if (!raised)
+            std::fprintf(stderr,
+                         "hyper: the working set minimum could not be raised to %llu MiB (error %lu); it is %llu "
+                         "MiB, so VirtualLock can hold at most %llu MiB of the %llu MiB outside VRAM\n",
+                         (unsigned long long) (want_min >> 20), (unsigned long) raise_error,
+                         (unsigned long long) (got_min >> 20),
+                         (unsigned long long) ((got_min > lo ? got_min - lo : 0) >> 20),
+                         (unsigned long long) (want >> 20));
+        else if (got_min < want_min)
+            std::fprintf(stderr,
+                         "hyper: the working set minimum is %llu MiB, below the %llu MiB asked for; the system "
+                         "capped it, so VirtualLock can hold only that much of the %llu MiB outside VRAM\n",
+                         (unsigned long long) (got_min >> 20), (unsigned long long) (want_min >> 20),
+                         (unsigned long long) (want >> 20));
+    } else {
+        std::fprintf(stderr,
+                     "hyper: the working set could not be read (error %lu); the experts outside VRAM stay in the "
+                     "file cache and the disk serves the misses\n",
+                     (unsigned long) ws_error);
     }
 #endif
     bool refused = false;
     bool low = false;
+#ifdef _WIN32
+    DWORD lock_error = 0;
+#endif
+    // Sample free RAM once per 256 experts, never once per expert.  ram_available() is GlobalMemoryStatusEx on
+    // Windows and /proc/meminfo on Linux; under memory pressure the former can take milliseconds, and this list
+    // holds every expert outside VRAM (10,496 on Qwen4).  One call per expert turned this loop into minutes of
+    // one-thread stall after a read, with the GPU idle.  The floor is unchanged; only the sampling cadence is.
+    size_t free_now = ram_available();
+    size_t sampled = 0;
     for (const auto& [il, e] : outside) {
         if (map_quit_.load(std::memory_order_relaxed)) return;
+        if ((sampled++ & 255u) == 0) free_now = ram_available();
         // The list was built before any page was faulted in.  Test the floor here, before each expert's lock, so a
         // set the free RAM cannot hold stops at the floor instead of paging the machine in.  What is already
         // locked stays locked; the report below says how much was held.
-        const size_t free_now = ram_available();
         if (free_now && free_now < kFloor) {
             low = true;
             break;
         }
         bool ok = true;
         size_t n = 0;
+#ifdef _WIN32
+        DWORD err = 0;
+#endif
         expert_bytes(layers_[(size_t) il], e, e + 1, [&](const uint8_t* p, size_t b) {
+#ifdef _WIN32
+            if (ok && !lock_pages(p, b, true)) {
+                ok = false;
+                err = GetLastError();   // read here: the report below calls APIs that reset it
+            }
+#else
+            (void) p;
             ok = ok && lock_pages(p, b, true);
+#endif
             n += b;
         });
         if (!ok) {
             refused = true;
+#ifdef _WIN32
+            lock_error = err;
+#endif
             break;
         }
         locked_[(size_t) il * n_expert_ + e] = 1;
@@ -4678,27 +4914,33 @@ void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside, const
     const double gib = 1.0 / (1ull << 30);
 #ifdef _WIN32
     if (ws && got < want) {
-        // Lower the minimum to what was held: the raise covered the room the floor allowed, and a set the
-        // PC could not hold must not keep a minimum it never reached.
+        // Lower the minimum to what was held: a set the PC could not hold must not keep a minimum it never
+        // reached.  The floor still stays reserved for the rest of the process.
         SIZE_T now_lo = 0, now_hi = 0;
         DWORD now_flags = 0;
         if (GetProcessWorkingSetSizeEx(self, &now_lo, &now_hi, &now_flags)) {
             const SIZE_T min = lo + got + kFloor;
-            SetProcessWorkingSetSizeEx(self, min, std::max(now_hi, min + kFloor),
+            SetProcessWorkingSetSizeEx(self, min, std::max(now_hi, (SIZE_T) (min + kFloor)),
                                        QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
         }
     }
 #endif
+    char ws_note[80] = "";
+#ifdef _WIN32
+    if (ws)
+        std::snprintf(ws_note, sizeof ws_note, "; working set minimum %.1f GiB", (double) got_min * gib);
+#endif
     if (!refused && !low) {
-        std::fprintf(stderr, "hyper: %.1f GiB of experts outside VRAM held in RAM%s\n", want * gib,
-                     why ? why : "");
+        std::fprintf(stderr, "hyper: %.1f GiB of experts outside VRAM held in RAM%s%s\n", want * gib,
+                     why ? why : "", ws_note);
     } else {
 #ifdef _WIN32
-        char reason[96];
+        char reason[128];
         if (low)
             std::snprintf(reason, sizeof reason, "free RAM reached the 512 MiB floor");
         else
-            std::snprintf(reason, sizeof reason, "VirtualLock refused the rest (error %lu)", GetLastError());
+            std::snprintf(reason, sizeof reason, "VirtualLock refused the rest (error %lu, minimum %.1f GiB)",
+                          (unsigned long) lock_error, (double) got_min * gib);
 #else
         char reason[128];
         if (low) {
@@ -4775,7 +5017,19 @@ void Engine::hold_experts() {
 // locked ones the CPU's without a lock at each of those.  Nothing before lock_outside() is done.
 void Engine::relock() {
     if (!(opt_.lock_experts || hold_) || !locks_ready_.load(std::memory_order_acquire)) return;
+    static const bool trace = [] {
+        const char* v = std::getenv("STRATA_HOLD_TRACE");
+        return v && v[0] == '1';
+    }();
+    const auto started = std::chrono::steady_clock::now();
     constexpr size_t kFloor = size_t(512) << 20;
+    size_t free_now = 0, sampled = 0, unlocked = 0, locked = 0;
+    const auto report = [&](const char* stop) {
+        if (!trace) return;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        std::fprintf(stderr, "hyper: relock: %zu unlocked, %zu locked, %.2f ms, free %zu MiB%s%s\n", unlocked, locked,
+                     ms, free_now >> 20, stop ? " stop " : "", stop ? stop : "");
+    };
     for (int pass = 0; pass < 2; ++pass)
         for (size_t il = 0; il < layers_.size(); ++il) {
             const Layer& L = layers_[il];
@@ -4786,19 +5040,30 @@ void Engine::relock() {
                 if (pass == 0 && k && !outside) {
                     expert_bytes(L, e, e + 1, [](const uint8_t* p, size_t n) { lock_pages(p, n, false); });
                     k = 0;
+                    ++unlocked;
                 } else if (pass == 1 && !k && outside) {
-                    // The hold keeps 512 MiB free, tested before each expert it locks, as lock_outside() does.
+                    // The hold keeps 512 MiB free.  Sample it once per 256 outside experts, not once per expert:
+                    // ram_available() is a system call that can take milliseconds under memory pressure, and a
+                    // per-expert call over the whole outside set is the post-read stall this replaces.
                     if (hold_) {
-                        const size_t free_now = ram_available();
-                        if (free_now && free_now < kFloor) return;
+                        if ((sampled++ & 255u) == 0) free_now = ram_available();
+                        if (free_now && free_now < kFloor) {
+                            report("floor");
+                            return;
+                        }
                     }
                     bool ok = true;
                     expert_bytes(L, e, e + 1, [&](const uint8_t* p, size_t n) { ok = ok && lock_pages(p, n, true); });
-                    if (!ok) return;
+                    if (!ok) {
+                        report("refused");
+                        return;
+                    }
                     k = 1;
+                    ++locked;
                 }
             }
         }
+    report(nullptr);
 }
 
 // Phase 3: the half-life follows the workload.  trim() runs between requests, so one call sees one request's hit rate:
@@ -4828,8 +5093,7 @@ void Engine::adapt_half() {
             if (bytes)
                 policy_->note_cost((float) (dms / (double) dn), (float) ((double) bytes * copy_ms_per_byte_));
         }
-        // STRATA_EXPERT_CACHE=v2: feed the request's copy and host-serve counters.  The copy numbers come from
-        // the atomic counters the follower adds at the copy site; the host numbers are the same request delta
+        // STRATA_EXPERT_CACHE=v2: feed the request's copy and host-serve counters.  The copy numbers come from        // the atomic counters the follower adds at the copy site; the host numbers are the same request delta
         // the cost sample uses.  Nothing here runs in v1.
         if (cache_gen_ >= 2) {
             const std::int64_t sn = trace_swaps_in_.load(std::memory_order_relaxed);
@@ -4840,13 +5104,37 @@ void Engine::adapt_half() {
             trace_bytes_seen_ = sb;
             policy_->note_copy_in(dsn > 0 ? dsn : 0, (double) dsb);
             policy_->note_host_serve(dn > 0 ? dn : 0, dms >= 0.0 ? (float) dms : 0.f);
-            policy_->set_copy_rate((float) copy_ms_per_byte_);
         }
+        // The v1 counter generation still feeds the one measurement v2 admission needs: a fresh copy rate keeps the
+        // copy term current as the machine's memory behaviour changes.
+        if (copy_ms_per_byte_ > 0.0) policy_->set_copy_rate((float) copy_ms_per_byte_);
         // The continuous rule: the policy takes one bounded step toward the session's own reuse rhythm.  The hit
         // rate is still averaged here, for the heat map and the one line below; it no longer sets the half-life.
         policy_->end_request();
         policy_->adapt_half_life();
         const Stats& now = stats();
+        // STRATA_MOE_TIME=1: a diagnostic line for a decode step's host cost, once a request.  Unset, it prints
+        // nothing and nothing above was measured.
+        static const bool moe_time_line = moe_time_on();
+        if (moe_time_line) {
+            const double host = stats_.moe_host_ms - moe_host_seen_;
+            const double launch = stats_.moe_launch_ms - moe_launch_seen_;
+            const double cpu = stats_.cpu_ms - moe_cpu_seen_;
+            const int64_t groups = stats_.moe_launches - moe_launch_n_seen_;
+            const double wait = stats_.route_wait_ms - moe_route_seen_;
+            std::fprintf(stderr,
+                         "hyper: decode moe: host %.0f ms, launch %.0f ms, cpu %.0f ms, %lld launch groups, "
+                         "route_wait %.0f ms, gpu_experts %lld, cpu_experts %lld\n",
+                         host, launch, cpu, (long long) groups, wait,
+                         (long long) (stats_.gpu_experts - moe_gpu_seen_), (long long) (stats_.cpu_experts - moe_cpu_n_seen_));
+            moe_host_seen_ = stats_.moe_host_ms;
+            moe_launch_seen_ = stats_.moe_launch_ms;
+            moe_cpu_seen_ = stats_.cpu_ms;
+            moe_launch_n_seen_ = stats_.moe_launches;
+            moe_route_seen_ = stats_.route_wait_ms;
+            moe_gpu_seen_ = stats_.gpu_experts;
+            moe_cpu_n_seen_ = stats_.cpu_experts;
+        }
         const int64_t hits = now.gpu_experts - hit_seen_gpu_;
         const int64_t misses = now.cpu_experts - hit_seen_cpu_;
         hit_seen_gpu_ = now.gpu_experts;
@@ -5394,10 +5682,15 @@ int Engine::first_moe_layer() const {
 
 // The CPU's experts this process keeps in its working set, by (layer, expert): the most used lately, then by the
 // profile's and this run's counts, as many as Options::ram_experts_mib holds past pool_; every one without a budget.
-// The card's are none of them.
+// The card's are none of them: the model is one set of experts split between VRAM and RAM, each expert resident
+// once, so a page the card holds is never also held on the CPU side (its copy is dropped after the upload).
 std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
     const size_t ne = (size_t) n_expert_;
-    std::vector<uint8_t> keep(layers_.size() * ne, 1);
+    std::vector<uint8_t> keep(layers_.size() * ne, 0);
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        if (!layers_[il].moe) continue;
+        for (size_t e = 0; e < ne; ++e) keep[il * ne + e] = layers_[il].slot[e] ? 0 : 1;
+    }
     if (opt_.ram_experts_mib < 0) return keep;
     std::fill(keep.begin(), keep.end(), 0);
     struct Cand {
@@ -5743,9 +6036,17 @@ void Engine::pool_read(const Layer& L, PoolRead& r) {
 // thread that hands the cached experts to the card and ahead of them.
 bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     const size_t e_row = (size_t) n_embd_;
+    const bool timed = moe_time_on();
+    // kFamilies moe_pipeline: the CPU experts are posted here and joined in moe_add(), so this thread is free to
+    // enqueue what comes next.  A window's halves take moe() on two threads at once and a prompt batch goes through
+    // moe_rows(); both keep the blocking path.
+    const bool pipe = moe_pipeline_ && !block_pass_ && first == nullptr && n <= kCpuRows && !(windowed_ && halves_);
+    moe_pipeline_drain();   // the layer before's posted job, if a caller ever left one: no-op in the ordinary flow
     Clock::time_point t0 = Clock::now();
+    const Clock::time_point host0 = t0;
     ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
-    stats_.route_wait_ms += ms_since(t0);
+    const double fence_ms = ms_since(t0);
+    stats_.route_wait_ms += fence_ms;
     if (block_pass_) route_block(il, h_rl_, n);
     if (pool_ && prompt_rows_ >= 4096 && !block_pass_) {
         rekeep();
@@ -5948,6 +6249,8 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // Nothing else goes to the stream until the CPU experts are done, so one of their threads hands these to
         // the card meanwhile: on this thread they held the CPU experts up.
         const std::function<void()> launch = [&] {
+            const Clock::time_point l0 = Clock::now();
+            const int launch_n = 1;
             if (split_) cudaSetDevice(device_);   // one of the experts' threads, which every card's engine shares
             if (first && at == 0) (*first)();
             const size_t ff = (size_t) n_ff_exp_, q8_row = kernels::native_q8_1_bytes(n_ff_exp_);
@@ -5997,6 +6300,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                     sum.w[k] = c.w;
                     if (k == kSumRows - 1 || i0 + j == n_cached - 1) add_scaled(sum, k + 1, n_embd_, st_);
                 }
+            }
+            if (timed) {
+                g_moe_launch_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - l0).count(),
+                                          std::memory_order_relaxed);
+                g_moe_launches.fetch_add(1, std::memory_order_relaxed);
             }
         };
 
@@ -6079,7 +6387,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             add_scaled(sum, n_split, n_embd_, st_);
         }
         t0 = Clock::now();
-        const std::function<void()>* meanwhile = n_cached > 0 || (first && at == 0) ? &launch : nullptr;
+        // In the pipeline the launches are handed to the card here, on this thread, before the CPU work is posted:
+        // everything on st_ is then in order, and the cached experts' kernels run beside the workers' products.
+        if (pipe && n_cached > 0) launch();
+        const std::function<void()>* meanwhile =
+            pipe ? nullptr : (n_cached > 0 || (first && at == 0) ? &launch : nullptr);
         // The experts still being read (missed now, or read ahead and not there yet) are computed last, by
         // cpu_experts(), and the others meanwhile: read before them, a call's reads held its whole CPU part up.
         uint8_t late[kCpuRows * kMaxUsed];
@@ -6090,9 +6402,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             late[i] = v != SIZE_MAX && pool_state_[v].load(std::memory_order_acquire) != 0;
             any_late = any_late || late[i];
         }
-        // A read that failed is made once more by one of the waiting threads, then through the mapping.
-        const std::function<void(int)> wait = [&](int j) {
-            const size_t v = pool_slot_of(il, host[j].gate);
+        // A read that failed is made once more by one of the waiting threads, then through the mapping.  il is
+        // taken by value: the pipeline keeps this lambda past this call, and the parameter would be gone.
+        const std::function<void(const uint8_t*)> wait = [&, il](const uint8_t* gate) {
+            const size_t v = pool_slot_of(il, gate);
             uint8_t st;
             while ((st = pool_state_[v].load(std::memory_order_acquire)) != 0) {
                 if (st == 2 && pool_state_[v].compare_exchange_strong(st, 3)) {
@@ -6111,16 +6424,62 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 if (!pool_help()) std::this_thread::yield();
             }
         };
-        cpu_experts(*workers_, host, n_host, m, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_,
-                    h_x_ + (size_t) at * e_row, limit, gelu_, cpu, meanwhile, any_late ? late : nullptr, &wait);
+        if (pipe) {
+            // The job outlives this call: it owns copies of host[] and late[], and the wait lambda (which reads only
+            // engine state and the gate pointer it is handed).  h_x_ and cpu are not touched again before moe_add().
+            pipe_out_ = cpu;
+            pipe_t0_ = t0;
+            pipe_job_ = cpu_experts_post(*workers_, host, n_host, m, (int) L.gu_type, (int) L.u_type, (int) L.d_type,
+                                         n_embd_, n_ff_exp_, h_x_ + (size_t) at * e_row, limit, gelu_, cpu,
+                                         any_late ? late : nullptr, wait, 0.f, 0.f);
+        } else {
+            cpu_experts(*workers_, host, n_host, m, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_,
+                        n_ff_exp_, h_x_ + (size_t) at * e_row, limit, gelu_, cpu, meanwhile,
+                        any_late ? late : nullptr, &wait, expert_situ_b_, expert_situ_lb_);
+            stats_.cpu_ms += ms_since(t0);
+        }
         pool_reads_.clear();
-        stats_.cpu_ms += ms_since(t0);
+    }
+    if (timed) {
+        stats_.moe_host_ms += ms_since(host0);
+        stats_.moe_launch_ms += (double) g_moe_launch_ns.exchange(0, std::memory_order_relaxed) / 1e6;
+        stats_.moe_launches += g_moe_launches.exchange(0, std::memory_order_relaxed);
     }
     return any_host;
 }
 
-// The CPU's experts of n tokens into the routed experts' sum.
-void Engine::moe_add(int n) { axpy(h_cpu_, 1.f, fo_, n * n_embd_, true, st_); }
+// The CPU's experts of n tokens into the routed experts' sum, joined first when moe() posted them.  The join is the
+// deferred one: it sits at the point the buffer is consumed, so the axpy never reads h_cpu_ while the workers write
+// it.  The CPU work therefore overlaps whatever the engine does between moe() returning and this call, and the
+// token's own layer cannot start before the sum is in fo_ anyway.
+void Engine::moe_add(int n) {
+    const float* src = h_cpu_;
+    if (pipe_job_ != 0) {
+        src = pipe_out_;
+        cpu_experts_join(*workers_, pipe_job_);
+        pipe_job_ = 0;
+        pipe_out_ = nullptr;
+        stats_.cpu_ms += ms_since(pipe_t0_);
+    }
+    // The sum goes up as an async copy, not as a kernel reading pinned host memory: a zero-copy read costs a PCIe
+    // round trip a load, measured at 1.9 ms for a row on the reference rig, against about 10 us for the copy.
+    if (n > 0 && d_cpu_ != nullptr) {
+        ck(cudaMemcpyAsync(d_cpu_, src, (size_t) n * (size_t) n_embd_ * sizeof(float), cudaMemcpyHostToDevice,
+                           cs(st_)),
+           "cpu experts");
+        src = d_cpu_;
+    }
+    axpy(src, 1.f, fo_, n * n_embd_, true, st_);
+}
+
+void Engine::moe_pipeline_drain() {
+    if (pipe_job_ != 0) {
+        cpu_experts_join(*workers_, pipe_job_);
+        pipe_job_ = 0;
+        pipe_out_ = nullptr;
+        stats_.cpu_ms += ms_since(pipe_t0_);
+    }
+}
 
 // With every routed expert in VRAM, a few tokens' experts are routed on the card and found there by its picks
 // (moe_card()), so a layer never waits for the host.  The cache's slots go to the card again when they changed.
@@ -6207,7 +6566,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
     staged_il_ = -1;
     const int il = (int) (&L - layers_.data());
     const size_t step = L.gu_step, down_at = pad((size_t) m * step);
-    const int per = (int) (chunk_bytes_ / (step + L.d_bytes));
+    const int per = std::max(1, (int) (chunk_bytes_ / (step + L.d_bytes)));
     // INKLING2_STAGE_INFO: every staging round, counted wherever it is asked for, and the weight bytes it moves.
     ++stage_copies_;
     if (il >= 0 && il < (int) stage_seen_.size()) {
@@ -6227,19 +6586,30 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
             if (stream_stage_) stage_copy_streaming(dst, src, bytes);
             else std::memcpy(dst, src, bytes);
         };
+        // One task an expert.  A RAM-pool expert keeps gate, up and down back to back, so its gate and up are one
+        // larger copy and its down another (STRATA_STAGE_AB=0 restores the three).  The others read the layer's
+        // three tensors through the mapping, or from the files when the mapping's pages were dropped.
         const auto copy = [&](int i) {
-            const size_t j = (size_t) i / 3, e = (size_t) experts[(size_t) j0 + j];
+            const size_t j = (size_t) i, e = (size_t) experts[(size_t) j0 + j];
             const uint8_t* in = pool_has(il, (int) e);
+            StagePiece piece[3];
+            const int np = stage_pieces(in != nullptr, stage_ab_, j, c, step, L.gu2(), L.gu_bytes, L.u_bytes,
+                                        L.d_bytes, piece);
             const bool mapped = !pool_ || kept_[(size_t) il * n_expert_ + e];
-            const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n, size_t at) {
-                if (in) put(dst, in + at, n);
-                else if (mapped || !read_file(dst, src, n)) put(dst, src, n);
-            };
-            if (i % 3 == 0) get(h + j * step, L.exp_gate + e * L.gu_stride, L.gu_bytes, 0);
-            else if (i % 3 == 1) get(h + j * step + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes, L.gu_bytes);
-            else get(h + c * step + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes, L.gu2());
+            for (int k = 0; k < np; ++k) {
+                if (in) {
+                    put(h + piece[k].dst, in + piece[k].src, piece[k].bytes);
+                    continue;
+                }
+                const uint8_t* src = piece[k].from == 0 ? L.exp_gate + e * L.gu_stride
+                                   : piece[k].from == 1 ? L.exp_up + e * L.u_stride
+                                                        : L.exp_down + e * L.d_bytes;
+                // read_file() writes into the destination itself when the mapping's pages are gone
+                if (mapped || !read_file(h + piece[k].dst, src, piece[k].bytes))
+                    put(h + piece[k].dst, src, piece[k].bytes);
+            }
         };
-        (alone ? *stagers_ : *workers_).run((int) (3 * c), copy);
+        (alone ? *stagers_ : *workers_).run((int) c, copy);
         ck(cudaMemcpyAsync(stage_base() + (size_t) j0 * step, h, c * step, cudaMemcpyHostToDevice, cs(stream)),
            "expert staging");
         ck(cudaMemcpyAsync(stage_base() + down_at + (size_t) j0 * L.d_bytes, h + c * step, c * L.d_bytes,
@@ -6310,8 +6680,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     stage_join();   // the layer before's fill is done before its experts are compared or the buffer is reused
     const int held_il = set_ok ? stage_set_il_[(size_t) stage_set_] : staged_il_;
     const std::vector<int32_t>& held = set_ok ? stage_set_ahead_[(size_t) stage_set_] : staged_;
-    const bool mine = ahead && held_il == il &&
-                      (held == L.ahead || (freeze_experts_ ? true : 2 * route_ms_ < ahead_ms_));
+    const bool mine = stage_keeps(ahead, held_il, il, held == L.ahead, freeze_experts_, route_ms_, ahead_ms_);
     if (mine && set_ok) ++stage_kept_;
     const bool early = n_ahead > 0 && !mine;
     if (early) {
@@ -6585,6 +6954,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
         const int from = mine && kept < 0 ? 1 : 0;
         holds = early ? 0 : kept;
+        // The set prefetch_moe_layer() put here was copied on up_, not st_: order it before the launch that reads
+        // it.  A set the call before left is already ordered, and a completed event costs nothing.
+        if (mine) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ahead_, 0), "expert staging");
         // the cached experts above are launched; the staged rounds need this thread's buffer and copies now
         stage_join();
         for (int turn = 0; turn < n_round; ++turn) {
@@ -6636,7 +7008,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (n_cpu == 0) {
         card();
     } else {   // the card's part on a thread of its own, and the CPU's on the workers
-        if (!stagers_) stagers_ = std::make_unique<Workers>(4);   // one thread copied slower than the bus
+        if (!stagers_)   // one thread copied slower than the bus
+            stagers_ =
+                std::make_unique<Workers>(stage_ab_ ? stage_fill_threads(workers_ ? workers_->threads() : 8) : 4);
         Clock::time_point done;
         Behind behind;
         const Clock::time_point start = Clock::now();
@@ -7211,9 +7585,10 @@ void Engine::keep_step(const int* kept) {
     // The rows each sequence kept, exactly once, then the accepted count.  A row is `base` + its place in the
     // sequence's rows, base the prefix sum of step_rows_: the rejected guesses are left out.  The clock moves by the
     // kept count even when no capture was made (a batched or card-routed step), or the step would hold it still.
+    const bool speculative = spec_rows_ > 0;
+    int64_t accepted = 0;
+    for (size_t i = 0; i < step_seqs_.size(); ++i) accepted += kept[i];
     if (policy_ && spec_rows_ > 0) {
-        int64_t accepted = 0;
-        for (size_t i = 0; i < step_seqs_.size(); ++i) accepted += kept[i];
         if (spec_valid_) {
             size_t base = 0;
             for (size_t i = 0; i < step_seqs_.size(); ++i) {
@@ -7235,11 +7610,17 @@ void Engine::keep_step(const int* kept) {
                 base += (size_t) m;
             }
         }
-        policy_->advance((std::int64_t) accepted);
     }
     spec_valid_ = false;
     spec_rows_ = 0;
     step_seqs_.clear();
+    // step()'s follow() skipped the clock: a guess is not a written token.  It slides here, once, by the rows this
+    // step kept, so a rejected guess neither ages the cache nor asks for a swap.  The stream is quiet first, because
+    // follow() gives slots to the follower thread and keep_step() just issued copies onto the same stream.
+    if (speculative) {
+        ck(cudaStreamSynchronize(cs(st_)), "keep_step");
+        follow((int) accepted);
+    }
     hold(home);
 }
 
@@ -7416,6 +7797,8 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
 // A layer for n tokens, as run() hands it to the card when nothing is replayed or printed.
 void Engine::layer(int il, int n) {
     Layer& L = layers_[(size_t) il];
+    // The layer's experts travel while its attention runs: the buffer is free until this layer's MoE needs it.
+    prefetch_moe_layer(il, n);
     layer_head(L, il, n);
     if (!L.moe) return;
     if (batched(L, n)) {
@@ -7437,6 +7820,13 @@ void Engine::layer(int il, int n) {
 // than stage_ahead tokens is the calls themselves: the copy of every layer's experts took a second, where its
 // calls copy the experts they route to.
 //
+// A long layer's progress, as a fraction of the layer read() is on.  Scaling both numbers of the turn call keeps
+// the layer's base share (k/turns) and adds the part within it, so the caller's done/of arithmetic needs no change.
+bool Engine::read_tick(int part, int of_part) {
+    if (read_turn_ == nullptr || *read_turn_ == nullptr || of_part <= 0) return true;
+    return (*read_turn_)(read_turn_k_ * of_part + part, read_turn_of_ * of_part);
+}
+
 // All a call needs kept from one layer to the next is its rows of the residual.  r_ holds two calls' rows.  With
 // more calls, a call's rows go to host memory when the card is done with them and come back before the call's
 // turn at the next layer, in the half of r_ the call two before it has left: both copies are on a stream of
@@ -7473,6 +7863,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     cover(pos_ + n);
     begin_prefill_phase(n);   // --phase-swap: the cache gives the card back for a long prompt
     read_axes(pos_, n);   // a picture's rows: their rotary positions, once for the whole read
+    read_ids(tokens, n);  // a streamed table's pages: queued once, for the span the batches will walk
     // On several cards, each reads through its own layers and hands the rows on, and `turn` hears of a card's
     // turns as its share of the model's layers: [lo_, to).
     const std::function<bool(int, int)>* asked = turn;
@@ -7801,7 +8192,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         pos_ = pos0 + call.at;
                         tok_ = tokens + call.at;
                         if (k < runs) {
+                            read_turn_ = turn; read_turn_k_ = k; read_turn_of_ = turns;
                             layer(il, call.m);
+                            read_turn_ = nullptr;
                         } else {
                             output_rows(0, call.m, hn_ + n_embd_);
                             draft_rows(tokens + call.at, ahead_pos_ == pos_ && tokens[call.at] == ahead_tok_ ? 1 : 0,
@@ -7920,7 +8313,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 tok_ = tokens + call.at;
                 if (host) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[c % 2], 0), "read");
                 if (k < runs) {
+                    read_turn_ = turn; read_turn_k_ = k; read_turn_of_ = turns;
                     layer(il, call.m);
+                    read_turn_ = nullptr;
                 } else {
                     output_rows(0, call.m, hn_ + n_embd_);
                     draft_rows(tokens + call.at, ahead_pos_ == pos_ && tokens[call.at] == ahead_tok_ ? 1 : 0, call.m);
@@ -8163,6 +8558,8 @@ void Engine::keep(int n) {
     if (draft_) draft_rows(win_tok_, ahead_pos_ == pos_ && win_tok_[0] == ahead_tok_ ? 1 : 0, n);
     // The rows the window kept, exactly once: each place of each MoE layer's routing, then the accepted count.  The
     // clock moves by the kept count even when no capture was made (the halves path), or a window would hold it still.
+    // It moves in follow() below and not before, because only the kept tokens may age the cache.
+    const bool speculative = spec_rows_ > 0;
     if (policy_ && spec_rows_ > 0) {
         if (spec_valid_) {
             for (size_t il = 0; il < layers_.size(); ++il) {
@@ -8227,9 +8624,16 @@ void Engine::keep(int n) {
         // The window's accepted ids enter the ring on every path, captured or not: the next pass's key must end on
         // the token this window actually accepted.
         if (cache_gen_ >= 2 && pred_context_) policy_->context_accept(win_tok_, n);
-        policy_->advance(n);
         spec_valid_ = false;
         spec_rows_ = 0;
+    }
+    // The guesses a window threw away did none of this: the clock slides once, by the kept tokens, and their
+    // routing alone asks for a swap.  run()'s follow() returned early for the same reason.  The stream is quiet
+    // first: follow() hands a slot the cache gave up to the follower thread, and a kernel the window or the restore
+    // left reading it would see another expert's weights.
+    if (speculative) {
+        ck(cudaStreamSynchronize(cs(st_)), "keep");
+        follow(n);
     }
     if (next_) next_->keep(n);
     pos_ += n;

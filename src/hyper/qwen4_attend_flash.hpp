@@ -52,9 +52,10 @@ bool attend_flash_q4_supported(int dim, int n_head, int n_kv);
 /// attend_mask_q4()'s arguments and answer, from the tiled tensor-core kernel.  rows queries from position `pos`,
 /// sel_block rows x sel_stride ascending block ids, sel_tail rows x 2 {first, last}.  out is rows x n_head x dim
 /// floats; the same visible set and the same normalisation as the fp32 oracle, within fp16 rounding.  Enqueues on
-/// the given stream; nothing is enqueued when the shape is not supported.
+/// the given stream; nothing is enqueued when the shape is not supported.  `at` as attend_mask_q4()'s.
 void attend_flash_q4(const float* q, const uint8_t* kq, const uint16_t* ks, const uint8_t* vq, const uint16_t* vs,
                      int64_t pos, int rows, int dim, int n_head, int n_kv, float scale, const int32_t* sel_block,
-                     int sel_stride, const int32_t* sel_tail, float* out, void* stream);
+                     int sel_stride, const int32_t* sel_tail, float* out, void* stream,
+                     const long long* at = nullptr);
 
 }  // namespace strata::poly::qwen4

@@ -1,12 +1,12 @@
 # Qwen4 engine rules
 
 Container document only. The code named here is not in this directory yet; the modularization
-commit moves it here (`RAW/plan/qwen4-2026-12-04/MODULARIZE.md` section 4). Until that move, the
+commit moves it here (the workspace modularisation plan, section 4). Until that move, the
 same files sit flat in `src/hyper/`.
 
-Qwen4 is the primary model from 2026-12-04 (owner order, `RAW/plan/qwen4-2026-12-04/ROADMAP.md`
+Qwen4 is the primary model from 2026-12-04 (owner order, the workspace roadmap
 8-10). Read this page before touching the Qwen4 engine. Every number is from the real file
-(`RAW/plan/qwen4-2026-12-04/FACTS.md`), a repo path, or a measured record named inline.
+(the model fact table), a repo path, or a measured record named inline.
 
 ## 1. Scope
 
@@ -23,7 +23,7 @@ This container owns the whole Qwen4 unit and nothing else:
 | sparse attention mask | `qwen4_attend_mask.cu`, `qwen4_attend_mask.hpp` |
 | fused GDN step | `qwen4_gdn.cu`, `qwen4_gdn.hpp` |
 | MTP packaging | `qwen4_mtp.cu`, `qwen4_mtp.hpp` |
-| tests | `qwen4_gdn_test.cu`, `qwen4_attend_mask_test.cu`, and the six host tests under `dev/tests/core/` |
+| tests | `qwen4_gdn_test.cu`, `qwen4_attend_mask_test.cu`, and the seven host tests under `dev/tests/` |
 
 That list is 21 files, the count `MODULARIZE.md` section 1 assigns to `arch/qwen4/`.
 
@@ -77,13 +77,15 @@ weights, not a cache that may be dropped.
 
 The invariant:
 
-- Rows are read with positioned reads only: unbuffered `ReadFile` with `FILE_FLAG_NO_BUFFERING
-  | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS`, completed through an I/O completion port,
-  on 4096-byte aligned pages, one page a row and two when a row straddles a boundary.
-- It is never mapped. `qwen4_ple.hpp` declares `kPleUsesFileMapping = false`; there is no mapping
-  call in the reader.
-- It is never uploaded to VRAM and never held whole in RAM. The cache is bounded in bytes.
-- A change that makes the table resident, mapped, or uploaded is a defect, not a tuning choice.
+- Rows are served from a read-only mapping of the shard by default: the pages live in the OS file
+  cache, are evictable at any time, and are never copied whole into the process. `STRATA_PLE_MMAP=0`
+  keeps the positioned path instead: unbuffered `ReadFile` with `FILE_FLAG_NO_BUFFERING
+  | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS`, completed through an I/O completion port, on
+  4096-byte aligned pages, one page a row and two when a row straddles a boundary.
+- It is never uploaded to VRAM and never held whole in private RAM. The row cache is bounded in
+  bytes, and the mapped pages are the system's to reclaim.
+- A change that makes the table resident in private RAM (a copy, a pin, a preload) or uploaded to
+  VRAM is a defect. A read-only mapping is not residency.
 
 The numbers to preserve:
 
@@ -109,25 +111,41 @@ The numbers to preserve:
   the speculative policy picks window widths from measured milliseconds and the same binary,
   prompt and seed diverge. With both, a repeat is byte-identical. Report both arms of a pair under
   the same settings, and never compare a frozen arm with an unfrozen one.
+- The prefill profile is `STRATA_QWEN4_PROFILE=1` (`all` arms every call), off by default. It
+  prints one frame per prompt read and appends to `STRATA_QWEN4_PROFILE_OUT` when set. It is free
+  in a same-binary A/B (on 716.4, off 711.4 t/s, warm). Its device numbers are the stream
+  timeline, so a host-driven launch loop appears in them; a true kernel-busy split is PENDING.
+  A prompt read is layer-major, so a frame runs from the first call to the read's last layer
+  (`qwen4_profile.hpp`, `qwen4_profile.cpp`).
 
 ### Prefill is a separate bar: 2000 t/s or better
 
 Owner order 2026-12-04. It must match or beat Qwen3.6, which is measured above 2000 t/s on this
-rig with the same 1024-row batch. Qwen4's only measured prefill is 391 t/s, so the gap is 5x.
-Prefill is already batched (`batched()` = `mmq_ && L.mmq && n >= kStageRows`, `kStageRows` 32),
-so the gap is not plumbing. The budget at 2000 t/s is 0.5 ms a token. Measured or derived costs:
+rig with the same 1024-row batch. Qwen4's measured warm prefill is 1 056 t/s at 12 252 tokens (after
+the PLE batch and the QSA score kernel), up from 763, so the gap is now about 1.9x. Prefill is
+already batched (`batched()` = `mmq_ && L.mmq && n >= kStageRows`, `kStageRows` 32), so the gap is
+not plumbing. The budget at 2000 t/s is 0.5 ms a token. Measured or derived costs:
 
 | stage | cost | source |
 | --- | --- | --- |
 | mask kernel prefix scan | 101.6 ms a row at 131072, about 1.4e12 warp iterations over the prompt | measured, now replaced by the walk below |
 | mask kernel walk | 2.0 ms a row at 131072; 13.5x at 32768, 2.5x at 4096; bit-identical | measured 2026-12-04 |
 | QSA selection on the host | one copy and one sync a row, then an nth_element over 32 768 blocks; about 4.3e10 comparisons and 172 GB moved over 131072 tokens and 10 layers, a 152-610 t/s ceiling | derived from the code |
-| PLE rows, serialised | 630 us a token, 126 percent of the token budget | derived from 197 us a page |
-| GDN | still the chain, not the chunked MMA Qwen3.6 uses | PENDING |
+| PLE rows, cold pages | 0.69 ms a token, 49 814 pages at 194.8 us; warm, 0.011 ms a token | measured 2026-12-04, `PREFILL-PROFILE.md` |
+| PLE cold pages, batched prefetch | one `PrefetchVirtualMemory`/`MADV_WILLNEED` a gather, queued before the copy, and the next chunk's issued after its kernels are launched; cold read PENDING | `STRATA_PLE_PREFETCH=0` is the control, `qwen4_ple_test` |
+| expert H2D under attention | a layer's uncached experts are staged on `up_` at the top of the layer, before its attention, and `st_` waits `ev_ahead_` before the launch that reads them; single buffer, no extra VRAM; read PENDING | `prefetch_moe_layer()`, shared by every staging family |
+| PLE per-token kernels | 0.358 ms a token, 27.2 percent of a warm read | measured 2026-12-04, `PREFILL-PROFILE.md` |
+| PLE block, batched | one launch set a chunk (6 launches) instead of about six a token; measured 4 386 -> 362 ms, warm read 763 -> 919 t/s | measured 2026-12-04, `qwen4_ple_block_batch_test` |
+| QSA score, one CTA a row | 1 927 -> 580 ms at 12k; query row read once instead of once a block, exact tree order | measured 2026-12-04, `qwen4_qsa_score_test` |
+| GDN prefill, chunked MMA | the chain replaced for a no-snapshot prompt call; A/B PENDING | `gdn_mma_step`, `STRATA_GDN_MMA=0` |
+| expert staging | 16.64 GiB a read, 1.46 MiB a token, 0.346 ms a token at 4.0 GB/s | measured 2026-12-04, `PREFILL-PROFILE.md` |
+| GDN | still the chain, not the chunked MMA Qwen3.6 uses; 0.162 ms a token | measured 2026-12-04, `PREFILL-PROFILE.md` |
 
-Order of work: selection on the device with no copy and no sync, then the mask walk (landed), then
-PLE rows gathered a call at a time with the next call prefetched. Measure bytes moved per prefill
-first: if staging moves far more than Qwen3.6's, staging outranks all three.
+Order of work, by the measured warm read (12 270 tokens, 763 t/s, 1.31 ms a token; the 2000 bar is
+0.5 ms a token): the PLE per-token kernels first (27.2 percent), then expert staging (26.4
+percent), then the QSA score (12.1 percent), then GDN (12.3 percent), then sparse attention (9.6
+percent). The cold first read after a load is a separate 8.3 s of serial page faults and is a
+prefetch problem, not a steady-state one.
 
 Measured host budget (`PERF-HOST-BUDGET.md`, `PERF-EXPERT-CEILING.md`, 2026-12-04):
 
@@ -162,6 +180,9 @@ These tests must keep passing, and a change that breaks one is wrong until prove
   `X + b*h`. Pins traits 4 and 5.
 - `qwen4_ple_test` - the exact 64-bit hash, nine row formats, ternary refusal by name, the
   `<=` row check, and the bounded streaming read. Pins section 3.
+- `qwen4_ple_block_batch_test` - a chunk through the batched PLE block equals the same rows
+  through one call each, bit for bit, and the block issues 6 launches a chunk, not 6 a row.
+  Needs a card, skips 77.
 - `qwen4_qsa_test` - mean-pool before norm before RoPE, the rectified head score, top-512 with
   ties, the 40 MiB-a-layer cache formula. Pins traits 6, 7, 8 and 9.
 - `qwen4_qsa_gpu_test` - device selection equals the host oracle in the same ascending order.
@@ -172,6 +193,11 @@ These tests must keep passing, and a change that breaks one is wrong until prove
   bytes equal to the pre-walk kernel's bytes on the same launch. Pins the prefill mask.
 - `qwen4_kv_formats_test` - q4_0, q8_0 and fp16 row and token bytes, each lane read back against
   its own host reference, and the refusal of an unknown format by name.
+- `qwen4_block_batch_test` - block 40's batched attention is wired through one `block_attend()`
+  for n rows, `--batch-mtp` is accepted, and no batched guess is advertised before the engine hook
+  can feed the four-stream input.
+- `qwen4_block_batch_test.cu` - block 40's attention over 3 rows equals 3 one-row launches at the
+  same positions, row for row, dense and through the sparse mask. Needs a card, skips 77.
 - `dev/tests/arch/registry_parity_test.py` - the family rows agree across the registry tables.
 
 ## 6. Forbidden
@@ -205,7 +231,7 @@ A change is done when all of these are true:
 4. The docs that state the fact are updated in the same session: this page, `ARCHITECTURE.md`,
    `dev/docs/models/qwen4.md` or the status page.
 
-Status lives in `RAW/plan/qwen4-2026-12-04/STATUS.md`. Phases and the dispatcher contract live in
+Status lives in the workspace status page. Phases and the dispatcher contract live in
 `ROADMAP.md`; the file's numbers live in `FACTS.md`; measured speed lives in
 `PERF-HOST-BUDGET.md` and `PERF-EXPERT-CEILING.md`. Do not invent a number that is not in one of
 those, and do not copy a number from another arch.

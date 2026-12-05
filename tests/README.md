@@ -43,9 +43,21 @@ A compiled test can also be run by `ctest -C Release -L suite`.
 | `arch/inkling2_loop_layout_test.py` | `inkling2_loop` is registered, resolved and read as the Inkling 2 loop layout, and ARCHITECTURE.md says so |
 | `arch/vision_registry_test.cpp` | which architectures accept `--mmproj`, which refuse it by name, and that no projector leaves every text path unchanged |
 | `speed/perf_model_test.py` | a speed target sits under the card's memory ceiling; the q8_0/q4_0 ratio is the level ratio |
+| `speed/hold_quota_test.cpp` | the RAM hold asks for the whole outside-VRAM set plus the floor, never the free RAM: about 17.3 GiB on the reference rig, not 5.9 |
+| `speed/qwen4_profile_test.cpp` | the Qwen4 prefill profile never arms itself, names every stage, and its report adds the top-level buckets to the device span and never charges a host stall to the card |
 | `prod/docs_contract_test.py` | every lane is documented with its toolkit window, and a dropped lane is not offered again |
 | `prod/repo_hygiene_test.py` | no local path, no binary blob, no unregistered compiled test, no dead test file |
 | `core/qwen4_gdn_math_test.cpp` | Qwen4's gated delta net gate is sigmoid, not Qwen3.6's silu, through the exact composition the unit runs |
+| `core/qwen4_block_batch_test.cpp` | Qwen4 block 40's batched attention is wired for n rows through one `block_attend()` path, `--batch-mtp` is no longer refused, and no batched guess is advertised before the engine hook can batch one |
+| `core/qwen4_block_batch_test.cu` | Qwen4 block 40's attention over 3 rows equals 3 one-row launches at the same positions, row for row, dense and through the sparse mask (needs a card, skips 77) |
+| `core/qwen4_ple_block_batch_test.cpp` | Qwen4's PLE block over a chunk equals the one-row-per-call chain bit for bit, and issues 6 launches a chunk, not 6 a row (needs a card, skips 77) |
+| `core/qwen4_qsa_score_test.cpp` | Qwen4's indexer score kernel equals the rule's 128-thread tree sum bit for bit and pads past-complete blocks with -INFINITY (needs a card, skips 77) |
+| `core/qwen4_replay_test.cpp` | which Qwen4 layers have their launches recorded and replayed - GDN and (now) attention, never block 1, never the host-selecting QSA modes - and that the rule is wired to `Layer::fixed` with an attention recording banded by `room()` |
+| `core/qwen4_replay_at_test.cu` | every Qwen4 step that reads a position reads it from the card: the indexer's store/pool/query/score/select and the mask and flash attention give the same bytes from `at` as from the host's own (needs a card, skips 77) |
+| `core/cpu_pin_list_test.cpp` | `--cpu-threads` and its deprecated alias `--cpu-cores` read a logical processor count, list and ranges, fold duplicates, and refuse an empty value or a processor the process may not use |
+| `core/workers_pipeline_test.cpp` | the CPU experts' pool: `post()` returns while its batch is still running, `join()` waits for every task, a chain runs one stage strictly after another, and `run()` still blocks |
+| `core/stage_plan_test.cpp` | the expert staging path's host plan: a RAM-pool expert is two host copies with the change on (three in the `STRATA_STAGE_AB=0` arm and for a mapped expert), every copy stays inside its chunk with no overlap, one expert moves its gate, up and down exactly once, the fill is 4 to 8 threads, and a kept round is the same layer's same expert set |
+| `cuda/stage_dma_test.cu` | the same plan through real pinned-to-card copies: a kept round copies nothing, a call's copies stay inside the chunk, and every staged byte is the expert's own gate, up and down (needs a card, skips 77) |
 | `compiled/gpu_lane_test` | the lane table's own laws (`src/core/gpu_lane_test.cpp`) |
 | `compiled/cuda_arch_test` | SASS and PTX compatibility across lanes |
 

@@ -1,6 +1,7 @@
 // src/hyper/qwen4_ple.hpp - Qwen4's PLE n-gram table: the 64-bit n-gram hash, the per-token row lookup,
-// the row dequantiser, and an unbuffered NVMe row reader with a bounded row cache.  Header-only geometry;
-// the reader lives in qwen4_ple.cpp.
+// the row dequantiser, and a row reader with a bounded row cache.  The default backing is a read-only file
+// mapping served by the OS page cache; STRATA_PLE_MMAP=0 selects the unbuffered positioned reads as a control.
+// Header-only geometry; the reader lives in qwen4_ple.cpp.
 //
 // The element format is DERIVED from the tensor the file declares: the GGML type id gives the block
 // geometry, and `head_dim` (the tensor's ne0) gives the stride.  72 bytes and IQ4_NL are only the FACTS
@@ -16,9 +17,13 @@
 //    then call PleTable::open(path, meta, 256 MiB, err).
 // 2. Decode: after sampling token t, rows_for_context(tok, pos, rows) once, then gather(rows, n_head, emb),
 //    where emb is n_head*head_dim floats, head-slowest (bigram heads 0..7, then trigram heads 8..15).
-// 3. Prefill: rows_for_context per position over the ubatch's ids, then gather over the whole row list;
+// 3. Prefill: prefault_tokens_async(ids, n) once per read, before the first layer; it hashes and faults in
+//    prompt order.  rows_for_context per position over the ubatch's ids, then gather over the whole row list;
 //    pages dedupe.
-// 4. Never map the tensor and never read it whole; 256 MiB is the cache default.
+// 4. Never read it whole and never copy it into RAM; 608 MiB is the row-cache default.  The default
+//    backing is the OS file cache over a read-only mapping.  The unbuffered positioned-read arm
+//    (STRATA_PLE_MMAP=0) measured ~6 ms a 4 KiB page here and stalled decode; the mapping reads at
+//    ~0.3 ms a page because the page cache and its readahead absorb the random touches.
 // 5. One thread owns the table; gather() is not thread safe and must run on the compute thread.
 #pragma once
 
@@ -47,9 +52,25 @@ inline constexpr int64_t kPleFileOffset = 192;      ///< real byte 0 of row 0 in
 inline constexpr int32_t kPleEos = 248044;          ///< ple.eos_token_id; also the cut marker
 inline constexpr int32_t kPleImage = 248056;        ///< ple.image_token_id; stands in for an image position
 inline constexpr size_t kPlePageBytes = 4096;       ///< the physical sector on this NVMe, and the read unit
-inline constexpr int kPlePagesInFlight = 256;       ///< bounded queue: the most positioned reads this reader issues at once
-inline constexpr size_t kPleDefaultCacheBytes = size_t(256) << 20;  ///< documented default; see PleTable
-inline constexpr bool kPleUsesFileMapping = false;  ///< the reader has no mapping call anywhere
+/// The rows the unit's PLE block works at once.  The unit sizes every PLE scratch buffer from this, so a
+/// chunk is one fixed set of launches, and its gathered row list is kPleChunkRows * n_head ids.  It lives
+/// here so the constant and the reader's queue bound, which must cover the chunk, are checked together.
+inline constexpr int kPleChunkRows = 256;
+/// Bounded queue: the most positioned reads this reader issues at once, and the I/O slab's slots.
+/// One chunk gathers 16 rows a position, 4096 ids, and a row can straddle a page, so the worst case is
+/// 4096 + 1.75% (about 4168) and not 4096.  The bound covers that worst case, so ahead() issues the next
+/// chunk asynchronously instead of falling to the blocking path that made a 32-row prompt read wait a batch
+/// at a time.  8192 x 8192 bytes = 64 MiB of slab.
+inline constexpr int kPlePagesInFlight = 8192;
+/// The row cache's default budget.  A set is eight rows of 76 bytes and the set index is mixed and taken
+/// modulo the set count, so the budget is not rounded: 608 MiB buys 2^20 sets, and a smaller machine can
+/// ask for any other size through STRATA_QWEN4_PLE_CACHE_MB.  A 16k conversation touches about 170k
+/// distinct rows and ten 4 KiB pages a token, so 2M rows turn the steady state into hits.
+inline constexpr size_t kPleDefaultCacheBytes = size_t(608) << 20;  ///< documented default; see PleTable
+/// The default backing: the OS page cache over a read-only mapping.  The positioned-read arm measured
+/// ~6 ms a 4 KiB page here (it misses the completion deadline repeatedly and stalls decode); the mapping
+/// measured ~0.3 ms a page.  STRATA_PLE_MMAP=0 selects the positioned reads as a control.
+inline constexpr bool kPleMmapDefault = true;
 inline constexpr int kPleMaxRowBytes = 4096;        ///< a row must fit one page; two are read when it straddles
 inline constexpr int kPleRowBytes = 72;             ///< the FACTS file's stride: 128 values, IQ4_NL blocks
 
@@ -138,34 +159,56 @@ uint64_t ple_hash(const int64_t* ctx, const uint64_t* mult, int n);
 /// EOS id does not cut its own context.  Out is head-slowest: bigram heads first, then the trigram.
 void ple_rows_for_context(const PleTableMeta& meta, int32_t tok, int32_t prev1, int32_t prev2, uint32_t* out);
 
+/// The unique 4 KiB pages `rows` name, in the order the gather first needs them: a page that recurs keeps
+/// its first position, and a straddling row names two pages.  The prompt prefault walks this list, so the
+/// pages of the first batch are touched first.  A sort would put the earliest-needed page wherever its
+/// number fell; this is the order the gather's own row list implies.  Pure host code, no I/O.
+void ple_first_touch_pages(const PleTableMeta& meta, const uint32_t* rows, size_t n,
+                           std::vector<uint64_t>& pages);
+
 // ------------------------------------------------------------------------------------------------- decode
 /// The FACTS file's row: IQ4_NL, `head_dim` values in 18-byte blocks.  Kept for a direct IQ4_NL test.
 void ple_decode_iq4_nl_row(const uint8_t row[kPleRowBytes], float out[kPleHeadDim]);
 
 // ------------------------------------------------------------------------------------------------- reader
-/// A self-contained, positioned, unbuffered row reader for the table.  It never maps the file and never
-/// reads it whole: one 4096-byte page (two when the row straddles a page) per missing row, through an I/O
-/// completion port on Windows (FILE_FLAG_NO_BUFFERING | OVERLAPPED | RANDOM_ACCESS) and a plain pread on
-/// other systems (O_DIRECT first, buffered pread as the fallback).  Every read length is a multiple of 4096
-/// and every buffer is page aligned.  Up to kPlePagesInFlight pages are submitted before the first is
-/// awaited, so one gather's rows do not serialise; ahead() extends that over the next call.
+/// A self-contained row reader for the table.  It never reads the file whole and never copies it into RAM:
+/// either the OS file cache over a read-only mapping (opt-in; rows are copied out of the view, and a
+/// miss is a page fault the kernel can satisfy from RAM or from the device and can evict) or, with
+/// STRATA_PLE_MMAP=0, one 4096-byte positioned read (two when the row straddles a page) per missing row,
+/// through an I/O completion port on Windows (FILE_FLAG_NO_BUFFERING | OVERLAPPED | RANDOM_ACCESS) and a
+/// plain pread on other systems (O_DIRECT first, buffered pread as the fallback).  In the positioned path
+/// every read length is a multiple of 4096 and every buffer is page aligned, and up to kPlePagesInFlight
+/// pages are submitted before the first is awaited, so one gather's rows do not serialise; ahead() extends
+/// that over the next call.  A batch that misses its deadline closes the port, reopens the file buffered
+/// into a fresh, empty queue, and is retried once; last_error() carries the reason a read failed.
+///
+/// In the mapped path a miss is a demand page fault, one at a time unless the gather's pages are queued
+/// first; the reader does that with one batched PrefetchVirtualMemory (Windows) or MADV_WILLNEED (Linux)
+/// before it copies, so a cold gather waits on a batch instead of a page.  STRATA_PLE_PREFETCH=0 is the
+/// control arm and returns the same bytes through the serial fault path.  A prompt read queues the pages of
+/// the whole token span with prefault_tokens_async(): the pool hashes 64-token blocks in prompt order and
+/// faults each block's unique pages in the order the gather will first need them, so the layer loop starts
+/// before the hashing and the first batch's pages are the first touched.
 ///
 /// Cache: raw rows, keyed by the global row id, 8-way set associative with round-robin replacement and no
 /// allocation on the read path.  The byte budget is exact and provable: cache_bytes() <= the budget passed
-/// to open(), and stats().bytes_read counts every byte requested from the device, so "streamed, not loaded"
-/// can be asserted from outside.  A 4 KiB page is fetched once per gather call even when several rows share
-/// it.  Invalid rows (a hash bug) are zeroed, counted, and never touch the file.
+/// to open().  A 4 KiB page is touched once per gather call even when several rows share it.  Invalid rows
+/// (a hash bug) are zeroed, counted, and never touch the file.
 ///
 /// Not thread safe: one thread owns a PleTable and calls gather().
 class PleTable {
 public:
     struct Stats {
-        uint64_t bytes_read = 0;    ///< bytes requested from the device (always a multiple of 4096)
-        uint64_t page_reads = 0;    ///< positioned reads issued
+        uint64_t bytes_read = 0;    ///< bytes of the table this reader touched (a multiple of 4096)
+        uint64_t page_reads = 0;    ///< pages touched: positioned reads issued, or mapped pages copied
         uint64_t cache_hits = 0;    ///< rows served from the row cache
-        uint64_t cache_misses = 0;  ///< rows read from the device (or zeroed when out of range)
+        uint64_t cache_misses = 0;  ///< rows read from the mapping or the device (or zeroed when out of range)
         uint64_t straddles = 0;     ///< rows that crossed a 4096-byte boundary
         uint64_t out_of_range = 0;  ///< rows rejected at runtime (zeroed; logged once by the caller)
+        uint64_t prefetch_calls = 0; ///< batched OS prefetch calls issued for mapped misses (STRATA_PLE_PREFETCH)
+        uint64_t prefault_pages = 0; ///< pages a prefault touched; per 64-token block on the token form
+        uint64_t prefault_tokens = 0; ///< token ids handed to prefault_tokens_async() (mapped backing only)
+        uint64_t prefault_first_page = 0; ///< first page the token prefault touched (0 is also a valid page id)
     };
 
     PleTable();
@@ -179,6 +222,9 @@ public:
     /// its file from row 0.  A mismatch is refused with `err` naming the value found.  When the format or
     /// row count differs from FACTS but is valid, meta.note says so.  `cache_bytes` is rounded down to whole
     /// 8-way sets; 0 disables the cache.
+    ///
+    /// The backing is the OS page cache over a read-only mapping unless STRATA_PLE_MMAP=0; a mapping the
+    /// volume refuses falls back to positioned reads and says so on the log line.  Nothing is ever resident.
     bool open(const std::string& path, const PleTableMeta& meta, size_t cache_bytes, std::string& err);
 
     /// open() without the FACTS note, for the synthetic host test.
@@ -186,6 +232,8 @@ public:
 
     void close();
     bool is_open() const;
+    /// True when rows come from the file mapping (the default); false on the STRATA_PLE_MMAP=0 positioned path.
+    bool is_mapped() const;
     const PleTableMeta& meta() const;
 
     /// The `meta.n_head` row ids for the token at `pos` in `token_ids` (predecessors from the same array;
@@ -203,20 +251,48 @@ public:
     /// The same gather without the decode: n contiguous `stride()`-byte rows, ready for a byte comparison.
     bool gather_raw(const uint32_t* rows, int n, uint8_t* out);
 
-    /// Pre-issues the positioned reads for `rows` on the same object and returns without waiting.  The next
-    /// gather()/gather_raw() reaps them into the row cache first, so its own read call usually finds cache
-    /// hits.  A previous call is drained before a new one; a batch wider than the queue is read in bounded
-    /// chunks.  The cache policy and byte budget are unchanged, so a full cache evicts by the same rule.
+    /// Pre-issues the reads for `rows` on the same object.  On the positioned path it returns without waiting
+    /// and the next gather()/gather_raw() reaps the batch into the row cache first, so its own read call
+    /// usually finds cache hits; a previous call is drained before a new one and a batch wider than the queue
+    /// is read in bounded chunks.  On the mapping it touches the rows now, which faults them into the OS
+    /// cache and the row cache.  The cache policy and byte budget are unchanged either way.
     bool ahead(const uint32_t* rows, int n);
+
+    /// Faults the pages of `rows` in now, `threads` at a time, on the mapped backing, without copying a byte
+    /// and without putting a row in the cache: a prompt pass asks for the whole call's pages once so its
+    /// chunks find them resident instead of paying a demand fault a page on this thread.  `threads` <= 1
+    /// stays serial.  A no-op on the positioned path (its ahead() already submits a batch) and on a row out of
+    /// range.  Advisory: never fails, and never changes what gather() returns.
+    void prefault(const uint32_t* rows, size_t n, int threads);
+
+    /// The same, on a small worker pool, returning at once: a prompt read calls it once for the whole token
+    /// span, so the pages of later chunks fault in while the earlier ones compute.  The queue is in prompt
+    /// order and close() drains it.  A no-op on the positioned path; advisory, like prefault().
+    void prefault_async(const uint32_t* rows, size_t n);
+
+    /// The prompt form of prefault_async(): it copies the token ids and returns, and the pool hashes each
+    /// 64-token block itself, in prompt order, then faults that block's unique pages.  The caller does no
+    /// hashing and no page-list build before the layer loop starts.  Same backing rules and control arm as
+    /// prefault_async(); a no-op on the positioned path.  The first block is the first batch's tokens, so
+    /// its pages are the first touched.
+    void prefault_tokens_async(const int32_t* tokens, size_t n);
+
+    /// Blocks until every page queued by prefault_async() or prefault_tokens_async() has been touched.
+    /// close() calls it.
+    void prefault_wait();
 
     /// The configured bound on positioned reads in flight at once (one page each).
     static constexpr int queue_depth() { return kPlePagesInFlight; }
 
     const Stats& stats() const;
     void reset_stats();
+    /// Why the last gather_raw()/ahead() failed, empty after a success.  Names the lost completion stream,
+    /// the byte offset of a failed read, or the reopen error after a recovery could not be made.
+    const std::string& last_error() const;
 
-    /// "ple: table streamed from disk, <rows> rows x <dim> <type>, <GiB> GiB, cache <MiB> MiB, no mapping":
-    /// the reader's opened geometry, never a constant.  Empty when the table is closed.
+    /// "ple: table streamed from disk, <rows> rows x <dim> <type>, <GiB> GiB, cache <MiB> MiB, mapped,
+    /// OS page cache" on the mapped arm (the default), or "... no mapping" on the STRATA_PLE_MMAP=0 positioned
+    /// path: the reader's opened geometry, never a constant.  Empty when the table is closed.
     std::string open_line() const;
     /// Prints open_line() once, when STRATA_SUBSYSTEM_LOG is on.  open() calls it for a production table.
     void log_open() const;
@@ -238,7 +314,7 @@ private:
 /// The table a production open() left open, or nullptr when the family has none (the host's request summary).
 const PleTable* ple_live_table();
 
-/// One request's PLE line from the reader's own counters: page reads, the bytes they cost, ms a token and
+/// One request's PLE line from the reader's own counters: pages touched, the bytes they cost, ms a token and
 /// the cache hit share.  Empty when the request read no row, so a family without a table says nothing.
 std::string ple_request_line(const PleTable& table, const PleTable::Stats& before, int64_t tokens, double ms);
 

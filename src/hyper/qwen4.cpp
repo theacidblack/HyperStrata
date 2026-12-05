@@ -10,14 +10,17 @@
 // trunk and the draft is off until phase 8.
 #include "qwen4.hpp"
 
+#include "gdn_mma.hpp"
 #include "qwen4_gdn.hpp"
 #include "qwen4_hc.hpp"
 #include "qwen4_math.hpp"
 #include "qwen4_mtp.hpp"
+#include "qwen4_shexp.hpp"
 #include "qwen4_ple_block.hpp"
 #include "qwen4_attend_mask.hpp"
 #include "qwen4_attend_flash.hpp"
 #include "qwen4_qsa.hpp"
+#include "qwen4_profile.hpp"
 
 #include "runtime.hpp"
 #include "strata/hyper/kernels.hpp"
@@ -26,6 +29,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -37,6 +41,9 @@
 
 namespace strata::poly {
 namespace {
+
+using qwen4::Profile;
+using qwen4::Stage;
 
 // One matrix written as several, at a row boundary: the GGUF keeps a projection's outputs as rows, so the
 // merged tensors (attn_qkv_gate = q|k|v|z, ssm_beta_alpha = beta|alpha) split into row ranges.  A row's
@@ -65,10 +72,15 @@ void Qwen4::begin_pass() {
 }
 
 void Qwen4::load_geometry() {
-    // The batch guess path feeds block 40 through block_attend(), which this unit does not port.  Refuse at
-    // load so the server hears it before the first request, not on the first step.
+    // Block 40's attention takes n rows now (block_attend), so --batch-mtp is no longer refused.  The engine's
+    // batch draft hook (draft_rows_of) still feeds the single-stream nextn input, and the recurrent trunk has no
+    // per-row snapshot for keep_step, so no guess is batched end to end yet.  Say so once instead of letting the
+    // flag look active.  batch_mtp_problem() stays as the single gate a later hook can fill in.
     if (const std::string why = qwen4::batch_mtp_problem(opt_.batch_mtp); !why.empty())
         throw std::runtime_error(why);
+    if (opt_.batch_mtp)
+        std::fprintf(stderr, "hyper: qwen4exp: --batch-mtp accepted; block 40 attends a batch, but the engine's "
+                             "batch draft hook still runs the single-stream drafter, so no guess is batched yet\n");
     // Block 40 is the MTP drafter.  --no-draft leaves it alone; otherwise the unit guesses with it.  The guess
     // depth is the engine's usual --window (4 for a recurrent model, so three guesses a round) and --mtp-guesses.
     load_shape();   // sets n_layer_ = block_count - nextn, and draft_ when block 40 carries its nextn tensors
@@ -127,6 +139,11 @@ void Qwen4::load_geometry() {
                 qopt_.qsa_top_blocks = v;
             }
         }
+        // P2's control arm: 0 runs the block one token a call again, for a same-binary A/B.
+        const char* plb = std::getenv("STRATA_QWEN4_PLE_BATCH");
+        ple_batch_ = !(plb != nullptr && std::atoi(plb) == 0);
+        if (!ple_batch_)
+            std::fprintf(stderr, "hyper: qwen4exp: PLE block one token a call (STRATA_QWEN4_PLE_BATCH=0)\n");
         // set_options() may have supplied the value: it is held to the same rule.
         if (const std::string why =
                 qwen4::top_blocks_problem(qopt_.qsa_top_blocks, qwen4::kQsaTopBlocks, qwen4::kQsaRatio);
@@ -134,6 +151,21 @@ void Qwen4::load_geometry() {
             throw std::runtime_error(why);
         const char* gdn = std::getenv("STRATA_QWEN4_GDN");
         if (gdn != nullptr) gdn_fused_ = std::atoi(gdn) != 0;
+#ifdef STRATA_POLY_GDN_MMA
+        // The chunked prefill the rest of the tree uses, when this card and shape fit it.  Decode calls and calls
+        // that need a snapshot stay on the chain; STRATA_GDN_MMA=0 is the same-binary control arm.
+        const char* mma = std::getenv("STRATA_GDN_MMA");
+        const bool mma_asked = mma == nullptr || std::atoi(mma) != 0;
+        gdn_mma_ready_ = mma_asked && kernels::gdn_mma_available(s_dim_, v_heads_, k_heads_);
+        if (gdn_mma_ready_) {
+            std::fprintf(stderr, "hyper: qwen4exp: GDN prefill through the chunked MMA (STRATA_GDN_MMA=0 the chain)\n");
+        } else if (mma_asked) {
+            // Asked for, offered by neither the shape nor the card: the prefill keeps the chain.  Said out loud so a
+            // missing "through the chunked MMA" line is not mistaken for a chain that ran because it was faster.
+            std::fprintf(stderr, "hyper: qwen4exp: chunked GDN MMA is not offered for this shape on this card; "
+                                 "prefill uses the chain\n");
+        }
+#endif
         // P1's control arm: 0 selects on the host again (the old D2H + sort path), for a same-binary A/B.
         const char* sel = std::getenv("STRATA_QWEN4_QSA_SELECT");
         idx_host_select_ = sel != nullptr && std::atoi(sel) == 0;
@@ -231,10 +263,19 @@ void Qwen4::load_layer(int il) {
                                shape_.hc_lr + shape_.hc);
 
     B.gdn = shape_.recurrent_at(il);
-    // The attention's launches read the position from the host and store at it, so they are not replayed from
-    // a recording made for another position; a gated delta net's are the same every token.  Block 1 is not
-    // recorded: its PLE n-gram rows come from the token ids of the call, which a replay would not see.
-    L.fixed = B.gdn && il != 1;
+    // The attention's launches read the position from the card (Engine::at_): the rope, the KV store of every
+    // format, the decode attention and the QSA indexer all take it, so one recording is replayed for every later
+    // token.  A gated delta net's launches are the same every token.  Block 1 stays out: its PLE n-gram rows come
+    // from the token ids of the call, which a replay would not see.  qwen4_replay.hpp holds the rule and why the
+    // QSA modes 2 and 3 (host-side A/B arms) cannot be captured.  A host-only selector (no workspace, or
+    // STRATA_QWEN4_QSA_SELECT=0) clears the flag again in assign_scratch().
+    // STRATA_QWEN4_REPLAY=0 is the control arm: every layer runs its launches eagerly, as it did before the change.
+    static const bool replay_on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_REPLAY");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    L.fixed = replay_on && qwen4::layer_replays(B.gdn, il, qsa_mode_);
+
     if (B.gdn) {
         // One matrix carries q, k, v and the output gate: rows 0..8191 are q|k|v, rows 8192..12287 the gate.
         // ssm_beta_alpha is [2048, 64]: beta's 32 rows first, then alpha's.
@@ -297,9 +338,8 @@ void Qwen4::load_drafter() {
     // checked there.  dense_ is the arena the second pass fills.
     if (dense_ == nullptr) return;
     check_draft_block();
-    std::fprintf(stderr, "hyper: qwen4exp: drafter block 40: dense attention over its own KV cache, MoE top %d, "
-                         "nextn.hc_head mixer; its QSA indexer is deferred, so above 2048 tokens the draft block "
-                         "attends the whole causal prefix\n",
+    std::fprintf(stderr, "hyper: qwen4exp: drafter block 40: QSA attention (STRATA_QWEN4_MTP_QSA=0 keeps it dense), "
+                         "MoE top %d, nextn.hc_head mixer\n",
                  shape_.n_used);
 }
 
@@ -391,6 +431,10 @@ void Qwen4::alloc_caches() {
 
 // One arena.  A layer is a gated delta net or an attention block, never both, so the attention's buffers lie
 // over the delta net's; each family's own buffers within the arena do not overlap.
+// The indexer's score buffer: 16 MiB of floats, independent of the context, because the group size is derived
+// from each call's own block count and group * blocks never exceeds this.  File-local so no header changes.
+static constexpr int64_t kIdxScoreCap = 4ll << 20;
+
 void Qwen4::assign_scratch() {
     const size_t R = (size_t) rows_;
     const size_t hq = (size_t) n_head_ * head_dim_, kv = (size_t) n_kv_ * head_dim_;
@@ -428,10 +472,17 @@ void Qwen4::assign_scratch() {
     score_ = fbuf((size_t) chunk_ * n_head_ * opt_.max_context);
     sg_ = fbuf(R);
     // The PLE block's scratch, one chunk of rows at a time: the gathered rows, the key/value projections, the
-    // two norms, the gate, the conv and its history.  Nothing here holds the table.
+    // two norms, the gate, the conv and its history.  Nothing here holds the table.  The gathered rows have two
+    // slots, so the next chunk's upload is issued beside the current chunk's kernels; the pinned host twin of
+    // those slots is allocated once, the way mtp_hr_ is, and goes back with host_allocs_.
     if (ple_on_) {
         const size_t chunk = (size_t) kPleChunk, hce = (size_t) shape_.hc * (size_t) n_embd_;
-        ple_emb_ = fbuf(chunk * (size_t) ple_in_);
+        ple_emb_ = fbuf(2 * chunk * (size_t) ple_in_);
+        if (ple_pin_[0] == nullptr) {
+            const size_t pin = chunk * (size_t) ple_in_ * sizeof(float);
+            ple_pin_[0] = (float*) hmalloc(pin, "qwen4 ple rows a");
+            ple_pin_[1] = (float*) hmalloc(pin, "qwen4 ple rows b");
+        }
         ple_value_ = fbuf(chunk * (size_t) n_embd_);
         ple_key_ = fbuf(chunk * hce);
         ple_keyn_ = fbuf(chunk * hce);
@@ -460,9 +511,11 @@ void Qwen4::assign_scratch() {
         idx_qraw_ = fbuf(R64 * (size_t) shape_.idx_heads * (size_t) shape_.idx_key);
         idx_q_ = fbuf(R64 * (size_t) shape_.idx_heads * (size_t) shape_.idx_key);
         const int64_t nblk = (int64_t) opt_.max_context / 4 + 1;
-        constexpr int64_t kScoreCap = 4ll << 20;  // 16 MiB
-        idx_score_rows_ = std::clamp<int64_t>(kScoreCap / std::max<int64_t>(1, nblk), 1, (int64_t) rows_);
-        idx_score_ = fbuf((size_t) idx_score_rows_ * (size_t) nblk);
+        // The score group is sized from the call's own block count in idx_run(), not from the maximum context:
+        // a 16k call has 4k blocks and can score 1024 rows a launch instead of 128, eight times fewer launches.
+        // The buffer is the cap, so any call's group fits: group * blocks <= cap by construction.
+        idx_score_rows_ = std::clamp<int64_t>(kIdxScoreCap / std::max<int64_t>(1, nblk), 1, (int64_t) rows_);
+        idx_score_ = fbuf((size_t) kIdxScoreCap);
         idx_sel_ = (int32_t*) fbuf(R64 * (size_t) qwen4::kQsaTopBlocks);
         idx_tail_ = (int32_t*) fbuf(2 * R64);
         // P1's device results: one QsaSelection a row, and the selector's workspace sized for this context.
@@ -474,7 +527,18 @@ void Qwen4::assign_scratch() {
         if (!qwen4::qsa_select_workspace_init(&idx_ws_, max_blocks, st_)) {
             idx_host_select_ = true;   // no VRAM for the workspace: keep the host selector, never a stale one
             std::fprintf(stderr, "hyper: qwen4exp: no VRAM for the QSA selection workspace; selecting on the host\n");
+        } else if (!qwen4::qsa_select_rows_prepare(idx_ws_.max_blocks)) {
+            // The row selector works without this (it allocates on its first call), but that first call may be a
+            // recorded one, and a graph capture cannot allocate.  Said out loud so a capture failure is not a
+            // mystery; the engine still runs, eagerly for the attention layers when the host selector is used.
+            std::fprintf(stderr, "hyper: qwen4exp: could not pre-allocate the QSA row selector scratch\n");
         }
+    }
+    if (idx_host_select_) {
+        // The host selector copies the scores down and syncs, which a captured graph cannot do: an attention layer
+        // runs eagerly then, exactly as it did before its launches were made replayable.
+        for (size_t il = 0; il < blocks_.size(); ++il)
+            if (!blocks_[il].gdn) layers_[il].fixed = false;
     }
     // Block 40's scratch: the trunk residual the drafter conditions on, the block's own state for its second guess
     // onward, and one chunk of the input projection's pieces.  Allocated only when the drafter is on.
@@ -743,10 +807,10 @@ void Qwen4::gdn(Block& B, int n) {
     lin(B.wz, xn_, z_, n, xq_);
     lin(B.beta, xn_, beta_, n, xq_);
     lin(B.alpha, xn_, alpha_, n, xq_);
-    // Every call takes the snapshot kernels with a real snapshot bit, so a token's numbers do not depend on
-    // whether it sat in a guess window: outside a window the state after its first token goes to scratch.
-    float* snap = snap_bits_ ? snap_at_ : gdn_scratch_;
-    const unsigned bits = snap_bits_ ? snap_bits_ : 1u;
+    // A snapshot is a side write: it cannot change s, past or out, so outside a guess window it is skipped
+    // instead of written to scratch that nothing reads (2 MiB of state write a block, 30 blocks a token).
+    float* snap = snap_bits_ ? snap_at_ : nullptr;
+    const unsigned bits = snap_bits_;
     if (gdn_fused_ && qwen4::gdn_use_fused(n)) {
         // Few rows (a decode call): one launch instead of four, same arithmetic, and the sigmoid(z) gate is
         // fused in.  The snapshots take the chain's two bases and the real bit, never a null with 0.
@@ -755,10 +819,25 @@ void Qwen4::gdn(Block& B, int n) {
                          snap ? snap + (B.past - state_) : nullptr, snap ? snap + (B.s - state_) : nullptr,
                          rec_n_, bits);
     } else {
+        // A prompt call that asks for no snapshot can take the chunked MMA: it normalizes q/k, folds the gates
+        // and runs the recurrence over the whole call, instead of the row-at-a-time state kernel.  Snapshots and
+        // decode stay on the chain, which is what the snapshot bit exists for.
+        bool mma = false;
+#ifdef STRATA_POLY_GDN_MMA
+        mma = gdn_mma_ready_ && snap_bits_ == 0 && !recording_ && n >= 64;
+#endif
         conv4_silu(proj_, B.past, fp(B.conv), qkv_, conv_dim_, n, st_, snap ? snap + (B.past - state_) : nullptr,
-                   rec_n_, bits);
-        gdn_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, ones_, fp(B.norm), gated_, s_dim_, v_heads_, k_heads_,
-                 n, rms_eps_, st_, snap ? snap + (B.s - state_) : nullptr, rec_n_, bits);
+                   rec_n_, mma ? 0u : bits);
+        bool done = false;
+#ifdef STRATA_POLY_GDN_MMA
+        if (mma)
+            done = gdn_mma_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, ones_, fp(B.norm), gated_, s_dim_,
+                                v_heads_, k_heads_, n, rms_eps_, st_, false);
+#endif
+        (void) done;
+        if (!done)
+            gdn_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, ones_, fp(B.norm), gated_, s_dim_, v_heads_,
+                     k_heads_, n, rms_eps_, st_, snap ? snap + (B.s - state_) : nullptr, rec_n_, bits);
         // undo the constant silu(1) gdn_step() applied, then apply the file's sigmoid(z)
         axpy(gated_, 1.f / qwen4::kSiluOne, gated_, n * d_inner_, false, st_);
         mul_sigmoid(gated_, z_, d_inner_, n, d_inner_, false, st_);
@@ -770,16 +849,33 @@ void Qwen4::gdn(Block& B, int n) {
 // sigmoid of the interleaved per-head gate on the output.  Below 2051 positions QSA selects the whole causal
 // prefix, so this dense path is exact there (R-A-ARCH.md 3.4).
 void Qwen4::attn_store(Block& B, int64_t pos, int n) {
+    // A recorded launch reads the rows' place from the card (at_), so a replayed graph stores at the token it is
+    // replayed for and not at the one it was recorded at.
+    const long long* at = recording_ ? at_ : nullptr;
     lin(B.wk, xn_, kraw_, n, xq_);
-    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, pos, n, rms_eps_, st_);
+    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, pos, n, rms_eps_, st_,
+                   nullptr, nullptr, 0, at);
     lin(B.wv, xn_, v_, n, xq_);
     const int kv = n_kv_ * head_dim_;
     if (opt_.kv_format == KvFmt::kQ8_0) {
-        store_q8(k_, B.k_codes, B.k_scales, kv, pos, n, st_);
-        store_q8(v_, B.v_codes, B.v_scales, kv, pos, n, st_);
+        if (at) {
+            store_q8_at(k_, B.k_codes, B.k_scales, kv, at, n, 0, st_);
+            store_q8_at(v_, B.v_codes, B.v_scales, kv, at, n, 0, st_);
+        } else {
+            store_q8(k_, B.k_codes, B.k_scales, kv, pos, n, st_);
+            store_q8(v_, B.v_codes, B.v_scales, kv, pos, n, st_);
+        }
     } else if (opt_.kv_format == KvFmt::kQ4_0) {
-        store_q4(k_, B.k_quants, B.k_qscales, kv, pos, n, st_);
-        store_q4(v_, B.v_quants, B.v_qscales, kv, pos, n, st_);
+        if (at) {
+            store_q4_at(k_, B.k_quants, B.k_qscales, kv, at, n, 0, st_);
+            store_q4_at(v_, B.v_quants, B.v_qscales, kv, at, n, 0, st_);
+        } else {
+            store_q4(k_, B.k_quants, B.k_qscales, kv, pos, n, st_);
+            store_q4(v_, B.v_quants, B.v_qscales, kv, pos, n, st_);
+        }
+    } else if (at) {
+        store_f16_at(k_, B.keys, kv, at, n, 0, st_);
+        store_f16_at(v_, B.vals, kv, at, n, 0, st_);
     } else {
         store_f16(k_, B.keys, kv, pos, n, st_);
         store_f16(v_, B.vals, kv, pos, n, st_);
@@ -787,52 +883,74 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n) {
 }
 
 void Qwen4::attn(Block& B, int64_t pos, int n) {
-    lin(B.wq, xn_, qg_, n, xq_);
-    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, pos, n, rms_eps_,
-                   st_);
-    attn_store(B, pos, n);
+    // A recorded launch reads every position from the card (at_), never from the host's pos: the graph is replayed
+    // for the tokens that follow and a baked-in position would store and attend at the wrong row.
+    const long long* at = recording_ ? at_ : nullptr;
+    {
+        Profile::Dev dev(Stage::AttnStore, st_, n);
+        lin(B.wq, xn_, qg_, n, xq_);
+        head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, pos, n,
+                       rms_eps_, st_, nullptr, nullptr, 0, at);
+        attn_store(B, pos, n);
+    }
     // The indexer runs after the rows are stored: its raw keys are the same input's projection, and a block
     // pools four rows that this call may have just written.  Below 2048 tokens the selection is the whole
     // causal prefix, so the rule keeps the dense path and the indexer is not run (mode 2 forces it for the
     // short-context equivalence A/B).
     const int64_t end = pos + n;
-    // Block 40 is dense here: its QSA indexer is deferred (load_drafter() says so).  The trunk's layers are not
-    // touched by mtp_dense_, which is only true inside the drafter's calls.
-    if (!mtp_dense_ && (end > qwen4::kQsaSparseAbove || qsa_mode_ >= 2)) idx_run(B, pos, n);
+    // Block 40 is a QSA layer like the trunk's: above kQsaSparseAbove it selects the indexer's top blocks, which
+    // is the layer it was trained as.  STRATA_QWEN4_MTP_QSA=0 keeps the drafter dense over the whole prefix, the
+    // arm it ran before 2026-12-05.  Every other layer sees mtp_dense_ false and is unaffected.
+    const bool sparse = qwen4::qsa_selection_runs(mtp_dense_, end, qsa_mode_, opt_.kv_format == KvFmt::kQ4_0,
+                                                  B.idx_pool != nullptr, qwen4::mtp_qsa_enabled());
+    if (sparse) {
+        Profile::Dev dev(Stage::Idx, st_, n);
+        idx_run(B, pos, n);
+    }
     const size_t part = (size_t) chunk_ * n_head_ * opt_.max_context;
-    const bool use_mask = !mtp_dense_ && qsa_mode_ != 0 && (qsa_mode_ >= 2 || end > qwen4::kQsaSparseAbove) &&
-                          opt_.kv_format == KvFmt::kQ4_0 && B.idx_pool != nullptr && n_head_ % n_kv_ == 0 &&
-                          head_dim_ == 256;
+    const bool use_mask = sparse && n_head_ % n_kv_ == 0 && head_dim_ == 256;
     if (use_mask) {
-        // The tiled tensor-core kernel, off by default: STRATA_QWEN4_FLASH=1 selects it and attend_mask_q4 stays the
-        // control arm.  Both read the same selection and answer within fp16 rounding (qwen4_attend_flash_test).
+        Profile::Dev dev(Stage::Sparse, st_, n);
+        // The tiled tensor-core kernel is the default.  STRATA_QWEN4_FLASH=0 selects the older
+        // position-at-a-time mask kernel as the control arm.  Both read the same selection and
+        // answer within fp16 rounding (qwen4_attend_flash_test).
         static const bool flash_on = [] {
             const char* v = std::getenv("STRATA_QWEN4_FLASH");
-            const bool on = v != nullptr && std::atoi(v) == 1;
-            if (on) std::fprintf(stderr, "hyper: qwen4exp: tiled flash attention on (STRATA_QWEN4_FLASH=1)\n");
+            const bool on = v == nullptr || std::atoi(v) != 0;
+            std::fprintf(stderr, "hyper: qwen4exp: sparse attention kernel: %s\n",
+                         on ? "tiled flash (STRATA_QWEN4_FLASH=0 for the mask kernel)"
+                            : "mask (STRATA_QWEN4_FLASH=0)");
             return on;
         }();
         if (flash_on && qwen4::attend_flash_q4_supported(head_dim_, n_head_, n_kv_)) {
             qwen4::attend_flash_q4(q_, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, pos, n, head_dim_, n_head_,
-                                   n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_, st_);
+                                   n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_, st_, at);
         } else {
             // The selection rows are written kQsaTopBlocks wide (idx_run), so the mask reads the same stride.  qopt_
             // only limits how many blocks the selector keeps; it never changes the row width.
             qwen4::attend_mask_q4(q_, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, pos, n, head_dim_, n_head_,
-                                  n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_, st_);
+                                  n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_, st_, at);
         }
     } else if (opt_.kv_format == KvFmt::kQ4_0) {
+        Profile::Dev dev(Stage::Sparse, st_, n);
         attend(q_, nullptr, nullptr, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0,
-               false, nullptr, 0, 0, Kvq8{}, Kvq8{}, nullptr, part, Kvq4{B.k_quants, B.k_qscales},
-               Kvq4{B.v_quants, B.v_qscales});
+               false, at, at ? room(n) : 0, 0, Kvq8{}, Kvq8{}, nullptr, part,
+               Kvq4{B.k_quants, B.k_qscales}, Kvq4{B.v_quants, B.v_qscales});
     } else if (opt_.kv_format == KvFmt::kQ8_0) {
+        Profile::Dev dev(Stage::Sparse, st_, n);
         attend(q_, nullptr, nullptr, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0,
-               false, nullptr, 0, 0, Kvq8{B.k_codes, B.k_scales}, Kvq8{B.v_codes, B.v_scales}, nullptr, part);
+               false, at, at ? room(n) : 0, 0, Kvq8{B.k_codes, B.k_scales}, Kvq8{B.v_codes, B.v_scales}, nullptr,
+               part);
     } else {
-        attend(q_, B.keys, B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_);
+        Profile::Dev dev(Stage::Sparse, st_, n);
+        attend(q_, B.keys, B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0,
+               false, at, at ? room(n) : 0);
     }
-    mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
-    lin(B.wo_attn, att_, ao_, n);
+    {
+        Profile::Dev dev(Stage::Gate, st_, n);
+        mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+        lin(B.wo_attn, att_, ao_, n);
+    }
 }
 
 // One token's four-stream read, into h0 (the branch input) and b (the inject; null for the final mixer).
@@ -841,9 +959,43 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
 void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, const Dev& up, float* b,
                    float* h0, int n) {
     const int hc = shape_.hc, e = n_embd_, lr = shape_.hc_lr;
+    // A decode window's rows: both products are GEMVs, so the norm, the two epilogues and the gated mean fold
+    // into the read's own launch (qwen4_hc.cu hc_read_fused).  Five calls become one, and at a window a token
+    // that is the difference between the port and an engine.  The five-call path stays for a prompt batch,
+    // where the products are GEMMs and the card's tiles win.
+    constexpr uint32_t kGgmlQ8_0 = 8;
+    // The five-call path is the default: its two products are the decode MMVQ kernel.  The fused kernel keeps one
+    // block a row; measured at 1.25 ms a call for three rows it was the window's largest cost, 10x the five calls.
+    // STRATA_HC_FUSED=1 is the control arm that measures the old fused read.
+    static const bool hc_fused = [] {
+        const char* v = std::getenv("STRATA_HC_FUSED");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    if (hc_fused && n <= kHcFusedRows && down_inject.type == kGgmlQ8_0 && up.type == kGgmlQ8_0 &&
+        down_inject.n_in == hc * e && down_inject.n_out == lr + hc && up.n_in == lr && up.n_out == hc * e) {
+        qwen4::hc_read_fused(resid, fp(norm), down_inject.p, up.p, hc_xh_, b, h0, hc, e, lr + hc, n, rms_eps_,
+                             st_);
+        return;
+    }
+    const int stride = down_inject.n_out;
+    // The fast read: the grouped norm and the SiLU/inject epilogue each write the Q8_1 activation image too, so
+    // the two products lose their separate quantize launch.  Same bytes, same kernels' outputs; a window's rows
+    // only (a prompt batch keeps the five calls).  STRATA_QWEN4_HC_FAST=0 is the control arm.
+    if (n <= qwen4::kHcFastRows && qwen4::hc_fast_enabled() && qwen4::hc_norm_q8(resid, fp(norm), hc_xh_, q8_, hc,
+                                                                              e, n, rms_eps_, st_)) {
+        lin(down_inject, hc_xh_, hc_u_, n, q8_);
+        if (qwen4::hc_pre_q8(hc_u_, hc_lo_, b, q8_, hc, lr, stride, n, st_)) {
+            lin(up, hc_lo_, hc_gate_, n, q8_);
+            qwen4::hc_mean(hc_gate_, hc_xh_, h0, hc, e, n, st_);
+            return;
+        }
+        qwen4::hc_pre(hc_u_, hc_lo_, b, hc, lr, stride, n, st_);   // hc_pre_q8 wrote nothing
+        lin(up, hc_lo_, hc_gate_, n);
+        qwen4::hc_mean(hc_gate_, hc_xh_, h0, hc, e, n, st_);
+        return;
+    }
     qwen4::hc_norm(resid, fp(norm), hc_xh_, hc, e, n, rms_eps_, st_);
     lin(down_inject, hc_xh_, hc_u_, n);
-    const int stride = down_inject.n_out;
     qwen4::hc_pre(hc_u_, hc_lo_, b, hc, lr, stride, n, st_);
     lin(up, hc_lo_, hc_gate_, n);
     qwen4::hc_mean(hc_gate_, hc_xh_, h0, hc, e, n, st_);
@@ -855,6 +1007,25 @@ void Qwen4::quant_xn(int n) { kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * 
 // mean of its four raw keys, then norm and rope at the block's position; each query scores every complete
 // block with the rectified head sum; the top 512 blocks plus the trailing block are selected per row.  Below
 // 2048 tokens every block is complete and selected, so attention stays dense there.
+void Qwen4::idx_store_keys(Block& B, int64_t pos, int n) {
+    if (n <= 0 || B.idx_pool == nullptr) return;
+    const int dim = shape_.idx_key;
+    uint16_t* cache = (uint16_t*) B.idx_pool;
+    // xq_ already holds xn_ in Q8_1 form from this layer's q projection, and nothing since has changed xn_:
+    // reusing it drops a quantize launch a layer at decode.  A shape mismatch falls back to quantizing.
+    lin(B.idx_k, xn_, idx_kraw_, n, B.idx_k.n_in == n_embd_ ? (const void*) xq_ : nullptr);
+    qwen4::qsa_store_raw_f16(idx_kraw_, cache, pos, n, dim, st_, recording_ ? at_ : nullptr);
+}
+
+void Qwen4::idx_pool(Block& B, int64_t pos, int n) {
+    if (n <= 0 || B.idx_pool == nullptr) return;
+    const int64_t b0 = pos / (int64_t) qwen4::kQsaRatio;
+    const int64_t b1 = (pos + n) / (int64_t) qwen4::kQsaRatio;
+    const float theta = qwen4::qsa_theta_scale(qwen4::kQsaRopeBase, qwen4::kQsaRotary);
+    qwen4::qsa_pool_f16((uint16_t*) B.idx_pool, B.idx_raw_bytes, qwen4::kQsaRatio, qwen4::kQsaRotary, fp(B.idx_kn),
+                        theta, b0, (int) (b1 - b0), rms_eps_, st_, recording_ ? at_ : nullptr, n);
+}
+
 void Qwen4::idx_run(Block& B, int64_t pos, int n) {
     if (qsa_mode_ == 0 || n <= 0 || B.idx_pool == nullptr) return;
     // The dense selection: every row empty and tail 0..-1.  The mask path may already be chosen (mode 2 at any
@@ -883,23 +1054,38 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
         dense();
         return;
     }
+    // A recorded launch reads every position from the card.  Its launches are also sized for the room() of this
+    // call, not for its own block count: room() doubles only where pos + n passes a power of two, so the same
+    // recording serves a whole band of positions and a replayed graph has the grid its later tokens need.  The
+    // blocks past a row's complete count are the -INFINITY sentinel the score kernels already write, and the
+    // selector ranks that below every real score, so the selection is the one the call's own count gives.
+    const long long* pos_at = recording_ ? at_ : nullptr;
+    const int64_t blocks_room = (int64_t) room(n) / (int64_t) qwen4::kQsaRatio;
     const float scale = 1.f / std::sqrt((float) dim);
-    const float theta = qwen4::qsa_theta_scale(qwen4::kQsaRopeBase, qwen4::kQsaRotary);
-    uint16_t* cache = (uint16_t*) B.idx_pool;
 
-    lin(B.idx_k, xn_, idx_kraw_, n);
-    qwen4::qsa_store_raw_f16(idx_kraw_, cache, pos, n, dim, st_);
-    const int64_t b0 = pos / (int64_t) qwen4::kQsaRatio;
-    const int64_t b1 = end / (int64_t) qwen4::kQsaRatio;
-    qwen4::qsa_pool_f16(cache, B.idx_raw_bytes, qwen4::kQsaRatio, qwen4::kQsaRotary, fp(B.idx_kn), theta, b0,
-                        (int) (b1 - b0), rms_eps_, st_);
-    lin(B.idx_q, xn_, idx_qraw_, n);
-    qwen4::qsa_query_f16(idx_qraw_, fp(B.idx_qn), pos, n, theta, rms_eps_, idx_q_, st_);
+    {
+        Profile::Dev dev(Stage::IdxStore, st_, n);
+        idx_store_keys(B, pos, n);
+    }
+    {
+        Profile::Dev dev(Stage::IdxPool, st_, n);
+        idx_pool(B, pos, n);
+    }
+    {
+        Profile::Dev dev(Stage::IdxQuery, st_, n);
+        const float theta = qwen4::qsa_theta_scale(qwen4::kQsaRopeBase, qwen4::kQsaRotary);
+        lin(B.idx_q, xn_, idx_qraw_, n, B.idx_q.n_in == n_embd_ ? (const void*) xq_ : nullptr);
+        qwen4::qsa_query_f16(idx_qraw_, fp(B.idx_qn), pos, n, theta, rms_eps_, idx_q_, st_, pos_at);
+    }
 
     const bool device_select = !idx_host_select_ && idx_ws_.ready() && idx_dsel_ != nullptr;
+    // The score group for this call: the whole 16 MiB score buffer over the room()'s block count, so a short
+    // prompt scores many rows a launch instead of the 128 that the 131k worst case allows.  Every use below
+    // (the host mirror's resize, the loop's group) reads this member, so it is set here and not at allocation.
+    idx_score_rows_ = std::clamp<int64_t>(kIdxScoreCap / std::max<int64_t>(1, blocks_room), 1, (int64_t) rows_);
     if (!device_select) {
-        if ((int) idx_hscore_.size() < (int) (idx_score_rows_ * nblk))
-            idx_hscore_.resize((size_t) (idx_score_rows_ * nblk));
+        if ((int) idx_hscore_.size() < (int) (idx_score_rows_ * blocks_room))
+            idx_hscore_.resize((size_t) (idx_score_rows_ * blocks_room));
         idx_hsel_.resize((size_t) n * (size_t) qwen4::kQsaTopBlocks);
         idx_htail_.resize((size_t) n * 2);
     }
@@ -907,20 +1093,53 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
     for (int r = 0; r < n; r += (int) idx_score_rows_) {
         const int gm = std::min<int>((int) idx_score_rows_, n - r);
         const float* qg = idx_q_ + (size_t) r * (size_t) heads * (size_t) dim;
-        qwen4::qsa_score_f16(qg, (const uint16_t*) B.idx_pool + B.idx_raw_bytes / sizeof(uint16_t), idx_score_,
-                             (int) nblk, gm, pos + r, (int) nblk, scale, st_);
+        {
+            Profile::Dev dev(Stage::IdxScore, st_, n);
+            qwen4::qsa_score_f16(qg, (const uint16_t*) B.idx_pool + B.idx_raw_bytes / sizeof(uint16_t), idx_score_,
+                                 (int) blocks_room, gm, pos + r, (int) blocks_room, scale, st_, pos_at);
+        }
+        Profile::Dev sel(Stage::IdxSelect, st_, n);
         if (device_select) {
+            // P4: the selector writes the mask's own rows and tails in one launch, so a decode step enqueues no
+            // memset and no packing copy.  Unset runs it; STRATA_QWEN4_QSA_PACK=0 keeps the memset, the batched
+            // selector and the three strided copies, so old and new can be A/B'd on one binary.
+            static const bool pack_select = [] {
+                const char* v = std::getenv("STRATA_QWEN4_QSA_PACK");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (pack_select &&
+                qwen4::qsa_select_device_rows_packed(
+                    idx_score_, (int) blocks_room, gm, pos + r, idx_sel_ + (size_t) r * (size_t) qwen4::kQsaTopBlocks,
+                    qwen4::kQsaTopBlocks, idx_tail_ + (size_t) r * 2, &idx_ws_, qwen4::kQsaRatio,
+                    qopt_.qsa_top_blocks, st_, pos_at)) {
+                continue;
+            }
             // P1: the card selects.  The row buffers are pre-filled with -1, because qsa_select_device writes
             // only block[0..n_block); the 2D copies then take the whole row, ids and -1 padding, into idx_sel_,
             // and the two int64 tails into idx_tail_ (their low int32 is the value the mask reads).
             auto* dsel = (qwen4::QsaSelection*) idx_dsel_;
             ck(cudaMemsetAsync(dsel + r, 0xFF, (size_t) gm * sizeof(qwen4::QsaSelection), cs(st_)),
                "qwen4 indexer selections");
-            for (int g = 0; g < gm; ++g) {
-                const int64_t at = pos + r + g;
-                const int nc = (int) qwen4::qsa_complete_blocks(at);
-                qwen4::qsa_select_device(idx_score_ + (size_t) g * (size_t) nblk, nc, at, dsel + (r + g), &idx_ws_,
-                                         qwen4::kQsaRatio, qopt_.qsa_top_blocks, st_);
+            // P2: the card selects a group's rows in one launch instead of one launch a row.  The row body is
+            // the same, so the packed ids below are unchanged.  STRATA_QWEN4_QSA_ROWS=0 restores the loop.
+            static const bool rows_select = [] {
+                const char* v = std::getenv("STRATA_QWEN4_QSA_ROWS");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            bool rows_done = false;
+            if (rows_select) {
+                rows_done = qwen4::qsa_select_device_rows(idx_score_, (int) blocks_room, gm, pos + r, dsel + r,
+                                                          &idx_ws_, qwen4::kQsaRatio, qopt_.qsa_top_blocks, st_,
+                                                          pos_at);
+            }
+            for (int g = 0; !rows_done && g < gm; ++g) {
+                const int64_t row_pos = pos + r + g;
+                // A recorded launch reads the row's place from the card, so the count it is given is the room()'s:
+                // the blocks past the row's own complete count are -INFINITY in the score array and rank last.
+                const int64_t nc = pos_at ? blocks_room : (int64_t) qwen4::qsa_complete_blocks(row_pos);
+                qwen4::qsa_select_device(idx_score_ + (size_t) g * (size_t) blocks_room, (int) nc, row_pos,
+                                         dsel + (r + g), &idx_ws_, qwen4::kQsaRatio, qopt_.qsa_top_blocks, st_,
+                                         pos_at);
             }
             ck(cudaMemcpy2DAsync(idx_sel_ + (size_t) r * (size_t) qwen4::kQsaTopBlocks, sel_row,
                                  (const char*) (dsel + r) + offsetof(qwen4::QsaSelection, block),
@@ -939,17 +1158,18 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
                "qwen4 indexer tail last");
             continue;
         }
-        ck(cudaMemcpyAsync(idx_hscore_.data(), idx_score_, (size_t) gm * (size_t) nblk * sizeof(float),
+        ck(cudaMemcpyAsync(idx_hscore_.data(), idx_score_, (size_t) gm * (size_t) blocks_room * sizeof(float),
                            cudaMemcpyDeviceToHost, cs(st_)),
            "qwen4 indexer scores");
         ck(cudaStreamSynchronize(cs(st_)), "qwen4 indexer scores");
         for (int g = 0; g < gm; ++g) {
-            const int64_t at = pos + r + g;
-            const int nc = (int) qwen4::qsa_complete_blocks(at);
+            const int64_t row_pos = pos + r + g;
+            const int nc = (int) qwen4::qsa_complete_blocks(row_pos);
             qwen4::QsaSelection sel;
-            if (!qwen4::qsa_select(idx_hscore_.data() + (size_t) g * (size_t) nblk, nc, at, &sel,
+            if (!qwen4::qsa_select(idx_hscore_.data() + (size_t) g * (size_t) blocks_room, nc, row_pos, &sel,
                                    qwen4::kQsaRatio, qopt_.qsa_top_blocks))
-                throw std::runtime_error("qwen4exp: the indexer refused to select for position " + std::to_string(at));
+                throw std::runtime_error("qwen4exp: the indexer refused to select for position " +
+                                         std::to_string(row_pos));
             int32_t* row = idx_hsel_.data() + (size_t) (r + g) * (size_t) qwen4::kQsaTopBlocks;
             for (int i = 0; i < qwen4::kQsaTopBlocks; ++i) row[i] = -1;
             for (int i = 0; i < sel.n_block; ++i) row[i] = sel.block[i];
@@ -973,9 +1193,49 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
 // four residual streams.  The history and the two predecessors are kept by absolute position in a small ring:
 // a window keeps n of its t tokens when the guesses are checked, so the next token must see the history of the
 // kept positions and not of the last call.  ple_hist_ stays the session file's copy of the newest rows.
+void Qwen4::read_ids(const int32_t* tokens, int n) {
+    if (!ple_on_ || tokens == nullptr || n <= qwen4::kPleChunkRows) return;
+    // The hash of every position and the page list behind it used to be built here, before the first layer:
+    // 16 rows a token and a sort of every unique page.  The pool now takes the token ids and does that work
+    // itself, 64 tokens at a time in prompt order, so the layer loop starts at once and the first batch's
+    // pages are the first touched.  The two positions before the read only steer the first two tokens; the
+    // pool uses -1 there (the EOS cut, which is what a fresh sequence has), which costs at most two rows the
+    // gather still reads itself and never changes an answer.
+    const bool timing = qwen4::profile_gate(std::getenv("STRATA_QWEN4_PROFILE"));
+    const auto t0 = std::chrono::steady_clock::now();
+    // The control arm for a same-binary A/B: 1 hashes every row and builds the page list here, before the
+    // first layer, exactly as the prefetch did before the pool took the token ids.  Unset runs the pool.
+    const char* inline_env = std::getenv("STRATA_QWEN4_PLE_PREFAULT_INLINE");
+    if (inline_env != nullptr && inline_env[0] == '1') {
+        const int nhead = ple_.meta().n_head;
+        std::vector<uint32_t> rows((size_t) n * (size_t) nhead);
+        for (int r = 0; r < n; ++r)
+            ple_.rows_for_context(tokens[r], r >= 1 ? tokens[r - 1] : -1, r >= 2 ? tokens[r - 2] : -1,
+                                  rows.data() + (size_t) r * (size_t) nhead);
+        ple_.prefault_async(rows.data(), (size_t) n * (size_t) nhead);
+    } else {
+        ple_.prefault_tokens_async(tokens, (size_t) n);
+    }
+    if (timing) {
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "hyper: qwen4exp: PLE setup: %d tokens queued, %.3f ms before layer 1%s\n", n, ms,
+                     inline_env != nullptr && inline_env[0] == '1' ? " (inline control)" : "");
+    }
+}
+
 void Qwen4::ple_apply(int n) {
     if (!ple_on_ || n <= 0) return;
     if (tok_ == nullptr) throw std::logic_error("qwen4exp: the PLE block has no token ids for this call");
+    Profile& prof = Profile::get();
+    const bool prof_here = prof.wants(n);
+    Profile::Cpu ple_wall(Stage::Ple, n);
+    qwen4::PleTable::Stats ple0;
+    int ple_launch0 = 0;
+    if (prof_here) {
+        ple0 = ple_.stats();
+        ple_launch0 = qwen4::ple_launch_count();
+    }
     const int hc = shape_.hc, e = n_embd_;
     const int nhead = ple_.meta().n_head;
     const size_t hce = (size_t) hc * (size_t) e;
@@ -1046,13 +1306,6 @@ void Qwen4::ple_apply(int n) {
         else
             ck(cudaMemsetAsync(dst, 0, hce * sizeof(float), cs(st_)), "ple ring row");
     };
-    const auto ring_put = [&](int64_t p, int32_t token, const float* src) {
-        const size_t slot = (size_t) (p % kPleRingRows);
-        ck(cudaMemcpyAsync(ple_ring_ + slot * hce, src, hce * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
-           "ple ring out");
-        R.tag[slot] = p;
-        R.tok[slot] = token;
-    };
     const auto ring_tok = [&](int64_t p) -> int32_t {
         if (p < 0) return -1;
         const size_t slot = (size_t) (p % kPleRingRows);
@@ -1060,12 +1313,29 @@ void Qwen4::ple_apply(int n) {
     };
 
     Block& B = blocks_[1];
-    // P2: the hash and the gather run a chunk at a time (kPleChunk rows), and ahead() prefetches the next
-    // chunk while this one's per-token kernels run.  The kernels themselves stay one token a call, in the same
-    // order as before, so a row computed inside a window is still bit-identical to a single-token call.
+    if (ple_pin_[0] == nullptr || ple_pin_[1] == nullptr)
+        throw std::logic_error("qwen4exp: the PLE block's pinned staging is not allocated");
+    // P2: the hash, the gather and the block's math all run a chunk at a time (kPleChunk rows); ahead()
+    // prefetches the next chunk while this one's kernels run.  The projections take the chunk's rows in one
+    // launch, and ple_norm/ple_gate/ple_conv/ple_add already take a row count, so a chunk costs a fixed set of
+    // launches instead of about ten a token.  A row is still bit-identical to a single-token call: within a
+    // chunk the conv's recent taps read the rows already normed into this buffer, and the rows before row 0
+    // come from the ring, exactly the positions a per-token call would have put there.
+    //
+    // The gathered rows land in a pinned slot, not a pageable vector: the upload is then a DMA from locked
+    // memory instead of a copy the driver stages itself, and the two slots let the next chunk be gathered and
+    // uploaded while this chunk's kernels are queued.  copy_done[b] is recorded after slot b's upload and
+    // awaited before the slot is gathered into again, so a host write never meets a copy still in flight.
+    struct PleCopyDone {
+        cudaEvent_t ev[2] = {nullptr, nullptr};
+        ~PleCopyDone() {
+            for (cudaEvent_t e : ev)
+                if (e != nullptr) cudaEventDestroy(e);
+        }
+    } copy_done;
     const int kChunk = kPleChunk;
+    const size_t chunk_f = (size_t) kChunk * (size_t) ple_in_;
     std::vector<uint32_t> rows, next_rows;
-    std::vector<float> emb;
     int32_t p1 = ring_tok(p0 - 1), p2 = ring_tok(p0 - 2);
     int t0 = 0;
     int m = std::min(kChunk, n);
@@ -1076,16 +1346,29 @@ void Qwen4::ple_apply(int n) {
         p2 = p1;
         p1 = tok;
     }
+    if (n > kChunk)
+        for (int b = 0; b < 2; ++b)
+            ck(cudaEventCreateWithFlags(&copy_done.ev[b], cudaEventDisableTiming), "qwen4 ple rows");
+    int emb_slot = 0;
+    bool slot_ready[2] = {false, false};
+    {
+        Profile::Cpu g(Stage::PleGather, n);
+        if (!ple_.gather(rows.data(), m * nhead, ple_pin_[0]))
+            throw std::runtime_error(
+                "qwen4exp: the PLE table read failed: " +
+                (ple_.last_error().empty() ? std::string("no reader reason was recorded") : ple_.last_error()) +
+                "; the shard holding per_layer_token_embd.weight is not readable");
+    }
     for (;;) {
-        emb.resize((size_t) m * (size_t) ple_in_);
-        // A previous ahead() is reaped by this gather, so its reads usually land in the row cache.
-        if (!ple_.gather(rows.data(), m * nhead, emb.data()))
-            throw std::runtime_error("qwen4exp: the PLE table read failed; the shard holding "
-                                     "per_layer_token_embd.weight is not readable");
-        // The next chunk's hash, then its prefetch, issued before this chunk's kernels so the reads overlap.
+        // This pass is one layer, the first, and can take seconds cold: tell the read how far into it we are so
+        // the progress line moves instead of freezing at the layer before.
+        (void) read_tick(t0, n);
+        float* emb_dev = ple_emb_ + (size_t) emb_slot * chunk_f;
+        // The next chunk's hash; its prefetch is issued after this chunk's kernels are launched, below.
         const int t1 = t0 + m;
         const int m2 = t1 < n ? std::min(kChunk, n - t1) : 0;
         if (m2 > 0) {
+            Profile::Cpu g(Stage::PleGather, n);
             next_rows.resize((size_t) m2 * (size_t) nhead);
             for (int r = 0; r < m2; ++r) {
                 const int32_t tok = tok_[t1 + r];
@@ -1093,34 +1376,110 @@ void Qwen4::ple_apply(int n) {
                 p2 = p1;
                 p1 = tok;
             }
-            (void) ple_.ahead(next_rows.data(), m2 * nhead);   // advisory: gather() reads what it still needs
         }
-        ck(cudaMemcpyAsync(ple_emb_, emb.data(), emb.size() * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
-           "qwen4 ple rows");
-        for (int r = 0; r < m; ++r) {
-            const int t = t0 + r;
-            const float* pe = ple_emb_ + (size_t) r * (size_t) ple_in_;
-            lin(B.ple_key, pe, ple_key_, 1);
-            lin(B.ple_value, pe, ple_value_, 1);
-            qwen4::ple_norm(ple_key_, fp(B.ple_norm_key), ple_keyn_, hc, e, 1, rms_eps_, st_);
-            qwen4::ple_norm(r_ + (size_t) t * hce, fp(B.ple_norm_query), ple_qn_, hc, e, 1, rms_eps_, st_);
-            qwen4::ple_gate(ple_keyn_, ple_qn_, ple_value_, ple_gated_, hc, e, 1, st_);
-            // the conv's history is the ring's rows at the positions before this token, not the last call's
-            for (int i = 0; i < ple_hist_rows_; ++i)
-                ring_row(p0 + t - ple_hist_rows_ + i, ple_normbuf_ + (size_t) i * hce);
-            qwen4::ple_norm(ple_gated_, fp(B.ple_norm_conv), ple_normbuf_ + hist_f, hc, e, 1, rms_eps_, st_);
-            qwen4::ple_conv(ple_normbuf_, fp(B.ple_conv), ple_conv_, hc, e, kPleTaps, shape_.ple_ngram, 1,
-                            ple_hist_rows_, st_);
-            qwen4::ple_add(r_ + (size_t) t * hce, ple_gated_, ple_conv_, hc, e, 1, st_);
-            ring_put(p0 + t, tok_[t], ple_normbuf_ + hist_f);
+        Profile::Dev ple_dev(Stage::PleKernels, st_, n);
+        if (!slot_ready[emb_slot]) {
+            // This chunk's upload, inside the block's device stage as it always was: the prologue's chunk is
+            // gathered above, later chunks at the end of the previous iteration.
+            ck(cudaMemcpyAsync(emb_dev, ple_pin_[emb_slot], (size_t) m * (size_t) ple_in_ * sizeof(float),
+                               cudaMemcpyHostToDevice, cs(st_)),
+               "qwen4 ple rows");
+            if (copy_done.ev[emb_slot] != nullptr)
+                ck(cudaEventRecord(copy_done.ev[emb_slot], cs(st_)), "qwen4 ple rows");
+            slot_ready[emb_slot] = true;
+        }
+        if (!ple_batch_) {
+            // The control arm: one token a call, the composition the batching replaced.
+            for (int r = 0; r < m; ++r) {
+                const int t = t0 + r;
+                const float* pe = emb_dev + (size_t) r * (size_t) ple_in_;
+                lin(B.ple_key, pe, ple_key_, 1);
+                lin(B.ple_value, pe, ple_value_, 1);
+                qwen4::ple_norm(ple_key_, fp(B.ple_norm_key), ple_keyn_, hc, e, 1, rms_eps_, st_);
+                qwen4::ple_norm(r_ + (size_t) t * hce, fp(B.ple_norm_query), ple_qn_, hc, e, 1, rms_eps_, st_);
+                qwen4::ple_gate(ple_keyn_, ple_qn_, ple_value_, ple_gated_, hc, e, 1, st_);
+                for (int i = 0; i < ple_hist_rows_; ++i)
+                    ring_row(p0 + t - ple_hist_rows_ + i, ple_normbuf_ + (size_t) i * hce);
+                qwen4::ple_norm(ple_gated_, fp(B.ple_norm_conv), ple_normbuf_ + hist_f, hc, e, 1, rms_eps_, st_);
+                qwen4::ple_conv(ple_normbuf_, fp(B.ple_conv), ple_conv_, hc, e, kPleTaps, shape_.ple_ngram, 1,
+                                ple_hist_rows_, st_);
+                qwen4::ple_add(r_ + (size_t) t * hce, ple_gated_, ple_conv_, hc, e, 1, st_);
+                const size_t slot_r = (size_t) ((p0 + t) % kPleRingRows);
+                ck(cudaMemcpyAsync(ple_ring_ + slot_r * hce, ple_normbuf_ + hist_f, hce * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, cs(st_)),
+                   "ple ring out");
+                R.tag[slot_r] = p0 + t;
+                R.tok[slot_r] = tok_[t];
+            }
+        } else {
+            lin(B.ple_key, emb_dev, ple_key_, m);
+            lin(B.ple_value, emb_dev, ple_value_, m);
+            // The whole post-GEMM chain in two launches: both norms, the gate, the value broadcast, the conv's
+            // history read from the ring by position, the conv, silu, the add and the ring write.  The five-call
+            // form (two norms, gate, conv, add) plus the host copies of the ring rows was a token's cost.
+            qwen4::ple_postops(ple_key_, r_ + (size_t) t0 * hce, ple_value_, fp(B.ple_norm_key),
+                               fp(B.ple_norm_query), fp(B.ple_norm_conv), fp(B.ple_conv), ple_keyn_, ple_qn_,
+                               ple_gated_, ple_normbuf_, ple_ring_, kPleRingRows, p0 + t0,
+                               r_ + (size_t) t0 * hce, hc, e, kPleTaps, shape_.ple_ngram, m, ple_hist_rows_,
+                               rms_eps_, st_);
+            // The ring's values were written by position inside the kernel; its tags and tokens are still the
+            // host's bookkeeping, and they are what a restored sequence is checked against.
+            for (int i = 0; i < m; ++i) {
+                const int64_t p = p0 + t0 + i;
+                const size_t sl = (size_t) (p % kPleRingRows);
+                R.tag[sl] = p;
+                R.tok[sl] = tok_[t0 + i];
+            }
         }
         if (m2 == 0) break;
+        // The next chunk's pages are queued only now, after this chunk's kernels are on the card: the
+        // gather's faults and reads then run beside the kernels instead of ahead of them.
+        (void) ple_.ahead(next_rows.data(), m2 * nhead);   // advisory: gather() reads what it still needs
+        const int next_slot = 1 - emb_slot;
+        {
+            Profile::Cpu g(Stage::PleGather, n);
+            // The slot's last upload has left it, so the host may write it again.
+            if (copy_done.ev[next_slot] != nullptr)
+                ck(cudaEventSynchronize(copy_done.ev[next_slot]), "qwen4 ple rows");
+            if (!ple_.gather(next_rows.data(), m2 * nhead, ple_pin_[next_slot]))
+                throw std::runtime_error(
+                    "qwen4exp: the PLE table read failed: " +
+                    (ple_.last_error().empty() ? std::string("no reader reason was recorded") : ple_.last_error()) +
+                    "; the shard holding per_layer_token_embd.weight is not readable");
+        }
+        ck(cudaMemcpyAsync(ple_emb_ + (size_t) next_slot * chunk_f, ple_pin_[next_slot],
+                           (size_t) m2 * (size_t) ple_in_ * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
+           "qwen4 ple rows");
+        if (copy_done.ev[next_slot] != nullptr)
+            ck(cudaEventRecord(copy_done.ev[next_slot], cs(st_)), "qwen4 ple rows");
+        slot_ready[next_slot] = true;
         rows.swap(next_rows);
         t0 = t1;
         m = m2;
+        emb_slot = next_slot;
     }
     // The session file's copy: the newest rows by position, so a saved state at a window's end is the kept one.
-    for (int i = 0; i < ple_hist_rows_; ++i) ring_row(p0 + n - ple_hist_rows_ + i, ple_hist_ + (size_t) i * hce);
+    // The ring slots for those positions are consecutive and only wrap once, so this is at most two copies; the
+    // per-row form issued one copy (or one memset) a row, six launches on every decode token.
+    {
+        const int64_t first = p0 + n - ple_hist_rows_;
+        bool consecutive = first >= 0;
+        for (int i = 0; i < ple_hist_rows_ && consecutive; ++i)
+            if (R.tag[(size_t) ((first + i) % kPleRingRows)] != first + i) consecutive = false;
+        if (consecutive) {
+            for (int i = 0; i < ple_hist_rows_;) {
+                const int slot = (int) ((first + i) % kPleRingRows);
+                const int run = std::min(ple_hist_rows_ - i, kPleRingRows - slot);
+                ck(cudaMemcpyAsync(ple_hist_ + (size_t) i * hce, ple_ring_ + (size_t) slot * hce,
+                                   (size_t) run * hce * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+                   "ple hist span");
+                i += run;
+            }
+        } else {
+            for (int i = 0; i < ple_hist_rows_; ++i)
+                ring_row(first + i, ple_hist_ + (size_t) i * hce);
+        }
+    }
     sh.pos = p0 + n;
     sh.tok[0] = ring_tok(p0 + n - 2);
     sh.tok[1] = ring_tok(p0 + n - 1);
@@ -1140,6 +1499,12 @@ void Qwen4::ple_apply(int n) {
         ple_bytes_before_ = read;
         ple_tokens_ = 0;
     }
+    if (prof_here) {
+        const qwen4::PleTable::Stats& s = ple_.stats();
+        prof.add_ple((int64_t) (s.bytes_read - ple0.bytes_read), (int64_t) (s.page_reads - ple0.page_reads),
+                     (int64_t) (s.cache_hits - ple0.cache_hits), (int64_t) (s.cache_misses - ple0.cache_misses));
+        prof.add_ple_launches((int64_t) (qwen4::ple_launch_count() - ple_launch0));
+    }
 }
 
 
@@ -1147,28 +1512,75 @@ void Qwen4::ple_apply(int n) {
 // norms: read the four streams to the branch input, run the branch, add b*h back to every stream, then the
 // same read for the MoE.
 void Qwen4::layer_head(Layer& L, int il, int n) {
+    auto& prof = Profile::get();
+    const bool prof_here = prof.wants(n);
+    if (il == lo_) {
+        // A prompt read is layer-major: every call goes through this layer before the next, so the frame opens
+        // at the first call and each later call adds its rows here.  The last call may be shorter than 32 rows;
+        // it still belongs to the read, and end_call() below closes on the layer, not on the row count.
+        if (!prof.in_call()) {
+            if (prof_here) {
+                prof.begin_call(n, pos_, st_);
+                prof_cached0_ = stats_.batch_cached;
+                prof_staged0_ = stats_.batch_staged;
+                prof_moved0_ = stage_moved_;
+                prof_route0_ = stats_.route_wait_ms;
+                prof_cpums0_ = stats_.cpu_ms;
+            }
+        } else {
+            prof.add_call_rows(n);
+        }
+    }
     Block& B = blocks_[(size_t) il];
     // The per-layer embedding sits at the top of block 1, before its delta-net sublayer: it reads the
     // four-stream residual and adds its result to all four streams.
     if (il == 1 && ple_on_) ple_apply(n);
-    hc_mix(r_, L.attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, n);
-    quant_xn(n);
+    {
+        Profile::Dev dev(Stage::HcAttn, st_, n);
+        hc_mix(r_, L.attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, n);
+        quant_xn(n);
+    }
     dbg("attn_in", il, xn_, n_embd_);
     if (B.gdn) {
+        Profile::Dev dev(Stage::Gdn, st_, n);
         gdn(B, n);
     } else {
+        Profile::Dev dev(Stage::Attn, st_, n);
         attn(B, pos_, n);
     }
     dbg("attn", il, ao_, n_embd_);
-    qwen4::hc_combine(r_, ao_, hc_b_attn_, shape_.hc, n_embd_, n, st_);
-    hc_mix(r_, L.ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_up, hc_b_ffn_, xn_, n);
-    quant_xn(n);
+    {
+        Profile::Dev dev(Stage::HcAttn, st_, n);
+        qwen4::hc_combine(r_, ao_, hc_b_attn_, shape_.hc, n_embd_, n, st_);
+    }
+    {
+        Profile::Dev dev(Stage::FfnHc, st_, n);
+        hc_mix(r_, L.ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_up, hc_b_ffn_, xn_, n);
+        quant_xn(n);
+    }
     dbg("ffn_in", il, xn_, n_embd_);
     if (!batched(L, n)) moe_router(L, n);
+    if (prof_here) prof.head_done(st_);
 }
 
-void Qwen4::layer_tail(Layer&, int, int n) {
-    qwen4::hc_combine(r_, fo_, hc_b_ffn_, shape_.hc, n_embd_, n, st_);
+// An attention layer's head is recorded once for the room() band it was sized for: its launches (the sparse
+// mask's, and the dense attention's with `at` and `room`) are sized by that band, so a recording from one band
+// must never be replayed in another.  A gated delta net's launches do not read the position and keep key 0.
+int Qwen4::head_key(int il, int n) const { return blocks_[(size_t) il].gdn ? 0 : room_key(n); }
+
+void Qwen4::layer_tail(Layer&, int il, int n) {
+    auto& prof = Profile::get();
+    if (prof.in_call()) prof.tail_begin(st_);
+    {
+        Profile::Dev dev(Stage::Tail, st_, n);
+        qwen4::hc_combine(r_, fo_, hc_b_ffn_, shape_.hc, n_embd_, n, st_);
+    }
+    if (prof.in_call() && il == hi_ - 1) {
+        prof.set_experts(stats_.batch_cached - prof_cached0_, stats_.batch_staged - prof_staged0_,
+                         (int64_t) (stage_moved_ - prof_moved0_), stats_.route_wait_ms - prof_route0_,
+                         stats_.cpu_ms - prof_cpums0_);
+        prof.end_call(st_);
+    }
 }
 
 // The final mixer: the same gated mean, no inject and no write-back, over the four streams of r_.  There is
@@ -1195,6 +1607,19 @@ void Qwen4::route(int, const float* logits, int32_t, int* ids, float* w, float* 
 
 // The shared expert, times the sigmoid of its own gate.
 void Qwen4::moe_shared(const Layer& L, int il, int n) {
+    // Six launches a layer, forty layers a token: gate and up, the swiglu, down, the scalar shexp gate dot and its
+    // sigmoid.  At a decode window that is one launch (qwen4_shexp.cu), with the same block readers the gate/up
+    // lin already used (Q8_1 input, Q8_0 weights, f32 gate row) and the layer's own clamp.
+    constexpr uint32_t kGgmlQ8_0 = 8;
+    if (n <= qwen4::kShexpFusedRows && L.sh_gate.type == kGgmlQ8_0 && L.sh_up.type == kGgmlQ8_0 &&
+        L.sh_down.type == kGgmlQ8_0 && L.sh_gate.n_in == n_embd_ && L.sh_gate.n_out == n_ff_shexp_ &&
+        L.sh_up.n_in == n_embd_ && L.sh_up.n_out == n_ff_shexp_ && L.sh_down.n_in == n_ff_shexp_ &&
+        L.sh_down.n_out == n_embd_ && xn_ != nullptr && xq_ != nullptr &&
+        blocks_[(size_t) il].sh_gate_inp.p != nullptr) {
+        qwen4::shexp_fused(xq_, xn_, L.sh_gate.p, L.sh_up.p, L.sh_down.p, fp(blocks_[(size_t) il].sh_gate_inp),
+                           clamp_shexp_[(size_t) il], fo_, n_embd_, n_ff_shexp_, n, st_);
+        return;
+    }
     lin(L.sh_gate, xn_, g_, n, xq_);
     lin(L.sh_up, xn_, u_, n, xq_);
     swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
@@ -1234,6 +1659,12 @@ void Qwen4::mtp_input(const int32_t* tokens, int64_t base_row, int n, const floa
         hc_mix(mtp_x_, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, m);
         quant_xn(m);
         attn_store(B, base_row + off, m);
+        // Block 40's indexer sees every trunk row exactly as its KV does.  Without this its pool would hold only
+        // the rows a guess wrote, and a sparse selection above kQsaSparseAbove would score blocks it never got.
+        if (qwen4::mtp_qsa_enabled()) {
+            idx_store_keys(B, base_row + off, m);
+            idx_pool(B, base_row + off, m);
+        }
     }
 }
 
@@ -1271,13 +1702,9 @@ void Qwen4::draft_step(int32_t token, int i) {
         h4 = mtp_own_;
     }
     mtp_input(&token, pos, 1, h4, false);
-    hc_mix(mtp_x_, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, 1);
+    block_attend(pos, 1);
+    hc_mix(mtp_x_, B.hc_ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_up, hc_b_ffn_, xn_, 1);
     quant_xn(1);
-    mtp_dense_ = true;
-    attn(B, pos, 1);
-    mtp_dense_ = false;
-    qwen4::hc_combine(mtp_x_, ao_, hc_b_attn_, hc, e, 1, st_);
-    hc_mix(mtp_x_, B.hc_ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_up, hc_b_ffn_, xn_, 1);    quant_xn(1);
     if (!batched(L, 1)) moe_router(L, 1);
     ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
     moe_shared(L, n_layer_, 1);
@@ -1304,10 +1731,25 @@ void Qwen4::draft_step(int32_t token, int i) {
        "qwen4 mtp state");
 }
 
-// The batch path (--batch-mtp) feeds every row through block_attend().  The refusal is now at load_geometry();
-// this stays as the guard for any path that reaches it anyway.
-void Qwen4::block_attend(int64_t, int) {
-    throw std::runtime_error(qwen4::batch_mtp_problem(true));
+// Block 40's attention branch for n rows, the batched form of the stage draft_step() runs for one.  mtp_x_ holds
+// the block's input rows (mtp_input() leaves one hc * n_embd four-stream residual a row): hc_mix reads them to the
+// branch input, attn() attends the block's own KV and indexer caches at pos .. pos+n-1, and hc_combine writes the
+// branch back into mtp_x_.  attn() applies the same rule here as for a trunk attention layer, so block 40 stays
+// dense below the QSA budget and sparse above it.  The MoE, the nextn.hc_head mixer and the logits stay a row at
+// a time in draft_step(): the engine's batch draft hook is still the single-stream nextn path, so a batched guess
+// is not wired end to end yet.
+void Qwen4::block_attend(int64_t pos, int n) {
+    if (n <= 0) return;
+    if (mtp_x_ == nullptr)
+        throw std::logic_error("qwen4exp: block_attend was called without the drafter's scratch (--no-draft?)");
+    Block& B = blocks_[(size_t) n_layer_];
+    const int hc = shape_.hc, e = n_embd_;
+    hc_mix(mtp_x_, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, n);
+    quant_xn(n);
+    mtp_dense_ = true;
+    attn(B, pos, n);
+    mtp_dense_ = false;
+    qwen4::hc_combine(mtp_x_, ao_, hc_b_attn_, hc, e, n, st_);
 }
 
 }  // namespace strata::poly

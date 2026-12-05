@@ -1,17 +1,26 @@
 // src/hyper/qwen4_gdn_test.cu - Qwen4's fused GDN step against the sequence the unit uses today: conv4_silu(),
 // gdn_step() with a gate of one, axpy() to undo silu(1), mul_sigmoid() for sigmoid(z).  Same inputs, four token
-// counts, and the time of each path per GDN block.  Needs a card.
+// counts, and the time of each path per GDN block.  The fused step has two bodies, a row-loop kernel and a
+// one-row kernel for a decode call; a sequence of twelve single-row steps holds them to the same numbers bit for
+// bit, because the state a step writes is the state the next step reads.  On a card the GDN MMA policy lists it
+// also runs the chunked prefill the unit takes at 64 rows or more: the schedule must be offered and its values
+// must match the chain.  Needs a card.
 //
-// usage: qwen4_gdn_test   (exit 0: every value within 1e-5 relative; exit 77: no card)
+// usage: qwen4_gdn_test   (exit 0: every value within its path's tolerance; exit 77: no card)
 #include "qwen4_gdn.hpp"
 #include "qwen4_math.hpp"
 #include "strata/hyper/kernels.hpp"
+#ifdef STRATA_POLY_GDN_MMA
+#include "gdn_mma.hpp"
+#include "strata/kernels/gdn_mma_policy.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <vector>
 
@@ -61,6 +70,32 @@ Diff compare(const std::vector<float>& got, const std::vector<float>& ref) {
     }
     return d;
 }
+
+#ifdef STRATA_POLY_GDN_MMA
+// The shared GDN MMA test's room (src/hyper/gdn_mma_test.cu): the chunked path is bf16 with a residual,
+// so it is judged by an L2 norm and a point maximum, not by the chain's exact-word rule.
+struct L2 {
+    double rel, max;
+    bool nan;
+};
+
+L2 l2(const std::vector<float>& got, const std::vector<float>& ref) {
+    L2 d{0.0, 0.0, false};
+    double err = 0.0, base = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double e = double(got[i]) - double(ref[i]);
+        if (!std::isfinite(e)) {
+            d.nan = true;
+            continue;
+        }
+        err += e * e;
+        base += double(ref[i]) * double(ref[i]);
+        d.max = std::max(d.max, std::fabs(e));
+    }
+    d.rel = std::sqrt(err / std::max(base, 1e-30));
+    return d;
+}
+#endif
 
 struct Case {
     int rows;
@@ -330,6 +365,147 @@ bool check_rule() {
     return ok;
 }
 
+// A sequence of one-row calls, which is what a decode step is: the state a step writes is the state the next step
+// reads, and the convolution's three tails carry the token from step to step.  The one-row body against the
+// row-loop body it replaces, bit for bit, at every step: the output, the delta state and the convolution state.
+// A tolerance would hide exactly the bug this pins, a body that computes the same formula a different way.
+bool check_steps(int steps) {
+    if (!q4::gdn_use_one_row(1)) {
+        std::printf("skip steps: STRATA_QWEN4_GDN_FUSED is 0, so rows=1 takes the row-loop body\n");
+        return true;
+    }
+    constexpr int rows = 1;
+    const Case c = make_case(steps, 311u + (unsigned) steps);   // one host row a step
+    Paths p{};
+    if (!alloc_paths(c, p)) {
+        std::printf("FAIL steps: allocation\n");
+        free_paths(p);
+        return false;
+    }
+    bool ok = true;
+    for (int k = 0; k < steps; ++k) {
+        const float* proj = p.proj[1] + size_t(k) * kConv;
+        const float* alpha = p.alpha[1] + size_t(k) * kHead;
+        const float* beta = p.beta[1] + size_t(k) * kHead;
+        const float* z = p.z[1] + size_t(k) * kInner;
+        q4::gdn_fused_generic(proj, p.past[0], p.convw[0], alpha, beta, p.dt[0], p.a[0], p.s[0], z, p.onorm[0],
+                              p.gated, kDim, kHead, kKvHead, rows, kEps, nullptr);
+        q4::gdn_fused(proj, p.past[1], p.convw[0], alpha, beta, p.dt[0], p.a[0], p.s[1], z, p.onorm[0], p.out, kDim,
+                      kHead, kKvHead, rows, kEps, nullptr);
+        if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
+            std::printf("FAIL steps: CUDA %s\n", cudaGetErrorString(e));
+            ok = false;
+            break;
+        }
+        const Diff od = compare(download(p.out, size_t(kInner)), download(p.gated, size_t(kInner)));
+        const Diff sd = compare(download(p.s[1], c.s.size()), download(p.s[0], c.s.size()));
+        const Diff pd = compare(download(p.past[1], c.past.size()), download(p.past[0], c.past.size()));
+        const bool here = !od.nan && !sd.nan && !pd.nan && od.rel == 0.0f && sd.rel == 0.0f && pd.rel == 0.0f;
+        ok = ok && here;
+        if (!here) {
+            std::printf("FAIL steps step %d: out rel %.3e; state rel %.3e; conv rel %.3e (must be exactly 0)\n", k,
+                        od.rel, sd.rel, pd.rel);
+            break;
+        }
+    }
+    if (ok)
+        std::printf("ok   steps %d: one-row and row-loop bodies identical, out, state and conv, every step\n", steps);
+    free_paths(p);
+    return ok;
+}
+
+// The one-row body is the default, and it claims a single-row call only.  STRATA_QWEN4_GDN_FUSED=0 turns it off
+// for an A/B; when that switch is set, the default is not asserted here.
+bool check_one_row_rule() {
+    bool ok = true;
+    const bool dflt = std::getenv("STRATA_QWEN4_GDN_FUSED") == nullptr;
+    if (dflt && !q4::gdn_use_one_row(1)) {
+        std::printf("FAIL one-row: rows=1 must take the one-row body by default\n");
+        ok = false;
+    }
+    for (int rows : {0, -1, 2, 3, 4, 8}) {
+        if (q4::gdn_use_one_row(rows)) {
+            std::printf("FAIL one-row: rows=%d must not take the one-row body\n", rows);
+            ok = false;
+        }
+    }
+    if (ok) std::printf("ok   one-row: rows=1 only; the switch is %s\n", dflt ? "unset, so on" : "set, so off");
+    return ok;
+}
+
+#ifdef STRATA_POLY_GDN_MMA
+// The chunked prefill the unit takes for a prompt call: 64 rows or more, no snapshot.  Two laws.
+//
+// First, an eligible card and the Qwen4 shape must reach it.  gdn_mma_available() is where the picked
+// schedule's shared-memory image is measured against the card's opt-in ceiling, so a schedule that no
+// longer fits this card turns this into a FAIL instead of a silent return to the row-at-a-time chain --
+// the failure this check exists for.  Second, its values must match the chain within the room the shared
+// GDN MMA test uses (output L2 5e-4 and max 3e-3, state L2 5e-4 and max 1e-3).  A card the policy does not
+// list skips here; a short call or any call with a snapshot is the chain's job and is refused below.
+bool check_mma(const cudaDeviceProp& prop) {
+    if (!strata::kernels::gdn_mma_arch(prop.major, prop.minor)) {
+        std::printf("skip MMA: %d.%d is not a lane the GDN MMA policy lists\n", prop.major, prop.minor);
+        return true;
+    }
+    if (!gdn_mma_available(kDim, kHead, kKvHead)) {
+        std::printf("FAIL MMA: %s (%d SMs, %zu B opt-in) refuses the Qwen4 shape; the chosen schedule's image is too big\n",
+                    prop.name, prop.multiProcessorCount, (size_t) prop.sharedMemPerBlockOptin);
+        return false;
+    }
+    bool ok = true;
+    for (int rows : {64, 256}) {
+        const Case c = make_case(rows, 131u + (unsigned) rows);
+        Paths p{};
+        if (!alloc_paths(c, p)) {
+            std::printf("FAIL MMA n=%d: allocation\n", rows);
+            free_paths(p);
+            return false;
+        }
+        run_ref(c, p.proj[0], p.past[0], p.convw[0], p.alpha[0], p.beta[0], p.dt[0], p.a[0], p.s[0], p.z[0],
+                p.onorm[0], p.ones, p.qkv, p.gated, nullptr);
+        // The unit's prefill branch: the convolution with no snapshot bit, the chunked delta step, then its
+        // epilogue (undo the constant silu(1), apply sigmoid(z)) on the way to the output projection.
+        conv4_silu(p.proj[1], p.past[1], p.convw[1], p.qkv, kConv, rows, nullptr);
+        const bool used = gdn_mma_step(p.qkv, p.alpha[1], p.beta[1], p.dt[1], p.a[1], p.s[1], p.ones, p.onorm[1],
+                                       p.out, kDim, kHead, kKvHead, rows, kEps, nullptr, false);
+        if (!used) {
+            std::printf("FAIL MMA n=%d: offered on this card, then fell back to the chain\n", rows);
+            free_paths(p);
+            return false;
+        }
+        axpy(p.out, 1.f / q4::kSiluOne, p.out, rows * kInner, false, nullptr);
+        mul_sigmoid(p.out, p.z[1], kInner, rows, kInner, false, nullptr);
+        if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
+            std::printf("FAIL MMA n=%d: CUDA %s\n", rows, cudaGetErrorString(e));
+            free_paths(p);
+            return false;
+        }
+        const L2 od = l2(download(p.out, size_t(rows) * kInner), download(p.gated, size_t(rows) * kInner));
+        const L2 sd = l2(download(p.s[1], c.s.size()), download(p.s[0], c.s.size()));
+        const bool here = !od.nan && !sd.nan && od.rel <= 5e-4 && od.max <= 3e-3 && sd.rel <= 5e-4 && sd.max <= 1e-3;
+        ok = ok && here;
+        std::printf("%s MMA n=%3d: out L2 %.3e max %.3e; state L2 %.3e max %.3e\n", here ? "ok  " : "FAIL", rows,
+                    od.rel, od.max, sd.rel, sd.max);
+        if (rows == 64) {
+            // Decode and a guess window keep the chain: the chunked step must refuse a snapshot, and it must
+            // refuse a call shorter than its first eligible row count, before it touches anything.
+            if (gdn_mma_step(p.qkv, p.alpha[1], p.beta[1], p.dt[1], p.a[1], p.s[1], p.ones, p.onorm[1], p.out, kDim,
+                             kHead, kKvHead, rows, kEps, nullptr, true)) {
+                std::printf("FAIL MMA: took a call that needs a snapshot\n");
+                ok = false;
+            }
+            if (gdn_mma_step(p.qkv, p.alpha[1], p.beta[1], p.dt[1], p.a[1], p.s[1], p.ones, p.onorm[1], p.out, kDim,
+                             kHead, kKvHead, 32, kEps, nullptr, false)) {
+                std::printf("FAIL MMA: took a 32-row decode call\n");
+                ok = false;
+            }
+        }
+        free_paths(p);
+    }
+    return ok;
+}
+#endif
+
 int run() {
     std::setbuf(stdout, nullptr);
     int cards = 0;
@@ -345,6 +521,11 @@ int run() {
     for (int rows : {1, 4, 64, 256}) ok = check_shape(rows) && ok;
     ok = check_snaps() && ok;
     ok = check_rule() && ok;
+    ok = check_one_row_rule() && ok;
+    ok = check_steps(12) && ok;
+#ifdef STRATA_POLY_GDN_MMA
+    ok = check_mma(prop) && ok;
+#endif
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         std::printf("FAIL: CUDA %s\n", cudaGetErrorString(e));
         return 1;

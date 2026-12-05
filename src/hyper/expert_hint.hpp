@@ -129,6 +129,7 @@ public:
             }
         }
         // next: append to the layer's ring
+        if (!next_on_) return;   // the predictor that reads it is off: do not write what nothing will read
         uint16_t serial = (uint16_t)(head_[layer] + 1);
         if (serial == 0) {
             // 16-bit serial wrapped: restart this layer's ring at 1 so that 0 keeps meaning "empty"
@@ -224,6 +225,13 @@ public:
     void reset() noexcept {
         for (int l = 0; l < layers_; ++l) reset(l);
     }
+
+    /// Whether observe() also records the order stream that next() reads.  The engine reads it only when its
+    /// cross-token predictor is on; with the predictor off (the default) the ring would be written on every routed
+    /// token of every layer and never read, so it is left alone.  partners() keeps working either way, and next()
+    /// returns nothing while this is off.  The size of the table does not depend on it.
+    void set_next(bool on) noexcept { next_on_ = on; }
+    bool next_enabled() const noexcept { return next_on_; }
 
     /// Diagnostic only: the stored count of `other` beside e, 0 when absent.
     uint16_t partner_count(int layer, uint16_t e, uint16_t other) const noexcept {
@@ -382,12 +390,14 @@ private:
     RingEntry ring_[kMaxLayers][kRing] = {};
     uint16_t base_[kMaxLayers + 1] = {};
     uint16_t head_[kMaxLayers] = {};
+    bool next_on_ = true;              ///< observe() records the order stream next() reads (set_next())
     int layers_ = 0;
 };
 
 static_assert(sizeof(uint16_t) == 2, "16-bit counts");
 // The pieces, so a layout change is noticed before a run rather than after one.
 static_assert(sizeof(ExpertHint) == 303368,
-              "expert hint size changed: 16384*16 rows + 64*32*20 ring + 65*2 bases + 64*2 heads + 4 layers");
+              "expert hint size changed: 16384*16 rows + 64*32*20 ring + 65*2 bases + 64*2 heads + 4 layers, "
+              "the next-stream switch living in the tail padding");
 
 }  // namespace strata::poly

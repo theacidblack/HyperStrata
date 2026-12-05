@@ -11,12 +11,24 @@
 // The sums are the same terms in the same order as gdn_state_reg_kernel<4>'s (the kernel gdn_step() picks for a
 // 128-wide head), with __fmaf_rn / __fmul_rn where that kernel has them.  The convolution is the same four-tap
 // sum conv4_silu_rows_kernel writes, gathered from the token rows instead of walked.
+//
+// Two bodies of that arithmetic, both one launch a call:
+//
+//   gdn_fused_kernel  a loop over rows, double-buffered shared tiles by row parity, the state tails recomputed
+//                     from `proj` and `past` at the end of the call.  Any row count.
+//   gdn_1row_kernel   rows == 1.  No row loop, single shared tiles, and the three convolution taps a channel
+//                     kept in registers for the call's own state-tail write, so the tail reads nothing.  A
+//                     decode call is one row, and that is the only caller.
+//
+// The two bodies compute the same numbers bit for bit: the same expressions, the same operand order, the same
+// reductions.
 #include "qwen4_gdn.hpp"
 #include "qwen4_math.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -57,8 +69,10 @@ gdn_fused_kernel(const float* __restrict__ proj, float* __restrict__ past, const
                  const float* __restrict__ o_norm, float* __restrict__ out, int n_head, int k_heads, int rows,
                  float norm_eps, float* __restrict__ conv_snap, float* __restrict__ state_snap, size_t stride,
                  unsigned snaps) {
-    __shared__ float shq[kDim], shk[kDim], shv[kDim], shg[kDim], sho[kDim];
-    __shared__ float decay_s, share_s;
+    // Double-buffered by row parity: a row's output phase reads its own copy while the next row's first phase
+    // fills the other, so the trailing barrier between rows is not needed.  The math is untouched.
+    __shared__ float shq[2][kDim], shk[2][kDim], shv[2][kDim], shg[2][kDim], sho[2][kDim];
+    __shared__ float decay_s[2], share_s[2];
 
     const int h = blockIdx.x, hk = h % k_heads;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -78,6 +92,7 @@ gdn_fused_kernel(const float* __restrict__ proj, float* __restrict__ past, const
             c[q][k] = s[(size_t(h) * kDim + j0 + q) * kDim + lane + 32 * k];
 
     for (int row = 0; row < rows; ++row) {
+        const int pp = row & 1;
         // One thread a convolution channel of this head: all of its 256 q|k channels and its 128 v channels.
         if (t < 3 * kDim) {
             const int which = t / kDim, i = t - which * kDim;
@@ -85,13 +100,13 @@ gdn_fused_kernel(const float* __restrict__ proj, float* __restrict__ past, const
             float* dst;
             if (which == 0) {
                 ch = hk * kDim + i;
-                dst = shq;
+                dst = shq[pp];
             } else if (which == 1) {
                 ch = int(keys) + hk * kDim + i;
-                dst = shk;
+                dst = shk[pp];
             } else {
                 ch = int(2 * keys) + h * kDim + i;
-                dst = shv;
+                dst = shv[pp];
             }
             const float* wc = conv_w + 4 * size_t(ch);
             const float* st = past + 3 * size_t(ch);
@@ -110,22 +125,22 @@ gdn_fused_kernel(const float* __restrict__ proj, float* __restrict__ past, const
                 m[2] = proj[size_t(row) * conv_dim + ch];
             }
         }
-        if (t < kDim) shg[t] = z[size_t(row) * d_inner + h * kDim + t];
+        if (t < kDim) shg[pp][t] = z[size_t(row) * d_inner + h * kDim + t];
         if (t == 0) {
             const float g = alpha[size_t(row) * n_head + h] + dth;
-            decay_s = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * ah);
-            share_s = sigmoid(beta[size_t(row) * n_head + h]);
+            decay_s[pp] = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * ah);
+            share_s[pp] = sigmoid(beta[size_t(row) * n_head + h]);
         }
         __syncthreads();
 
         // The head's normed q and k, every warp from the same shared values.  The sum is gdn_norm_kernel's block
         // sum to the bit: a warp sum over each quarter of the head's 128 values, then the four partials in order.
-        const float decay = decay_s, share = share_s;
+        const float decay = decay_s[pp], share = share_s[pp];
         float pq[4], pk[4], qa[kPer], ka[kPer];
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            pq[g] = warp_sum(shq[32 * g + lane] * shq[32 * g + lane]);
-            pk[g] = warp_sum(shk[32 * g + lane] * shk[32 * g + lane]);
+            pq[g] = warp_sum(shq[pp][32 * g + lane] * shq[pp][32 * g + lane]);
+            pk[g] = warp_sum(shk[pp][32 * g + lane] * shk[pp][32 * g + lane]);
         }
         const float qs = ((pq[0] + pq[1]) + pq[2]) + pq[3];
         const float ks = ((pk[0] + pk[1]) + pk[2]) + pk[3];
@@ -133,15 +148,15 @@ gdn_fused_kernel(const float* __restrict__ proj, float* __restrict__ past, const
         const float kn = sqrtf(ks + norm_eps);
 #pragma unroll
         for (int k = 0; k < kPer; ++k) {
-            qa[k] = shq[lane + 32 * k] / qn * inv_dim;
-            ka[k] = shk[lane + 32 * k] / kn;
+            qa[k] = shq[pp][lane + 32 * k] / qn * inv_dim;
+            ka[k] = shk[pp][lane + 32 * k] / kn;
         }
 
         // The warp's four columns of the delta rule: S <- decay*S + k*(v - decay*k.S)*share, o = S.q.
         const int slot = state_snap ? snap_slot(snaps, row) : -1;
 #pragma unroll
         for (int q = 0; q < kCols; ++q) {
-            const float v = shv[j0 + q];
+            const float v = shv[pp][j0 + q];
             float sk = 0.0f;
 #pragma unroll
             for (int k = 0; k < kPer; ++k) sk = __fmaf_rn(__fmul_rn(decay, c[q][k]), ka[k], sk);
@@ -157,7 +172,7 @@ gdn_fused_kernel(const float* __restrict__ proj, float* __restrict__ past, const
                 o = __fmaf_rn(n, qa[k], o);
             }
             o = warp_sum(o);
-            if (lane == 0) sho[j0 + q] = o;
+            if (lane == 0) sho[pp][j0 + q] = o;
         }
         __syncthreads();
 
@@ -165,14 +180,14 @@ gdn_fused_kernel(const float* __restrict__ proj, float* __restrict__ past, const
         // out by the axpy.  The norm's sum is gdn_out_kernel's block sum in the same order.
         float po[4];
 #pragma unroll
-        for (int g = 0; g < 4; ++g) po[g] = warp_sum(sho[32 * g + lane] * sho[32 * g + lane]);
+        for (int g = 0; g < 4; ++g) po[g] = warp_sum(sho[pp][32 * g + lane] * sho[pp][32 * g + lane]);
         const float os = ((po[0] + po[1]) + po[2]) + po[3];
         if (t < kDim) {
-            float v = sho[t] / sqrtf(os / float(kDim) + norm_eps) * o_norm[t] * (1.0f * sigmoid(1.0f));
+            float v = sho[pp][t] / sqrtf(os / float(kDim) + norm_eps) * o_norm[t] * (1.0f * sigmoid(1.0f));
             v = v * (1.0f / kSiluOne);
-            out[size_t(row) * d_inner + h * kDim + t] = v * sigmoid(shg[t]);
+            out[size_t(row) * d_inner + h * kDim + t] = v * sigmoid(shg[pp][t]);
         }
-        __syncthreads();
+        // No barrier here: the next row writes the other parity of every buffer this phase reads.
     }
 
 #pragma unroll
@@ -200,18 +215,202 @@ gdn_fused_kernel(const float* __restrict__ proj, float* __restrict__ past, const
     }
 }
 
+// One row.  The same three phases, with what one row makes constant taken out: no row loop, one shared tile of
+// each buffer instead of two, the snapshot slot and the head's decay and share computed once, and the channel's
+// three taps kept in registers so the state tail at the end of the call writes them without reading `proj` or
+// `past` again.  Same expressions, same operand order, same reductions as gdn_fused_kernel's single-row pass.
+__global__ void __launch_bounds__(kThreads)
+gdn_1row_kernel(const float* __restrict__ proj, float* __restrict__ past, const float* __restrict__ conv_w,
+                const float* __restrict__ alpha, const float* __restrict__ beta, const float* __restrict__ dt,
+                const float* __restrict__ a, float* __restrict__ s, const float* __restrict__ z,
+                const float* __restrict__ o_norm, float* __restrict__ out, int n_head, int k_heads,
+                float norm_eps, float* __restrict__ conv_snap, float* __restrict__ state_snap, size_t stride,
+                unsigned snaps) {
+    __shared__ float shq[kDim], shk[kDim], shv[kDim], shg[kDim], sho[kDim];
+    __shared__ float decay_s, share_s;
+
+    const int h = blockIdx.x, hk = h % k_heads;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const size_t keys = size_t(kDim) * k_heads;
+    const float dth = dt[h], ah = a[h];
+    const float inv_dim = 1.0f / sqrtf(float(kDim));
+    const int j0 = warp * kCols;
+
+    // The warp's four columns of the head's state, four key values a lane: s[(h*dim + j)*dim + lane + 32*k].
+    float c[kCols][kPer];
+#pragma unroll
+    for (int q = 0; q < kCols; ++q)
+#pragma unroll
+        for (int k = 0; k < kPer; ++k)
+            c[q][k] = s[(size_t(h) * kDim + j0 + q) * kDim + lane + 32 * k];
+
+    // This thread's convolution channel (t < 3*dim) and the three taps the call's state write needs.  The taps
+    // are exactly what conv4_state_kernel would read back: the last three inputs before the next token.
+    int ch = 0, which = 0;
+    float tap1 = 0.0f, tap2 = 0.0f, tapv = 0.0f;
+
+    // One thread a convolution channel of this head: all of its 256 q|k channels and its 128 v channels.
+    if (t < 3 * kDim) {
+        which = t / kDim;
+        const int i = t - which * kDim;
+        float* dst;
+        if (which == 0) {
+            ch = hk * kDim + i;
+            dst = shq;
+        } else if (which == 1) {
+            ch = int(keys) + hk * kDim + i;
+            dst = shk;
+        } else {
+            ch = int(2 * keys) + h * kDim + i;
+            dst = shv;
+        }
+        const float* wc = conv_w + 4 * size_t(ch);
+        const float* st = past + 3 * size_t(ch);
+        const float s0 = st[0];
+        const float s1 = st[1];
+        const float s2 = st[2];
+        const float v = proj[ch];
+        const float y = s0 * wc[0] + s1 * wc[1] + s2 * wc[2] + v * wc[3];
+        dst[i] = y * sigmoid(y);
+        tap1 = s1;
+        tap2 = s2;
+        tapv = v;
+        // A q or k channel is the same in the two blocks that share its key head: one of them records it.
+        // Row 0's snapshot goes to slot 0 when its bit is set (snap_slot(snaps, 0)).
+        if (conv_snap && (which == 2 || h < k_heads) && (snaps & 1u)) {
+            float* m = conv_snap + 3 * size_t(ch);
+            m[0] = s1;
+            m[1] = s2;
+            m[2] = v;
+        }
+    }
+    if (t < kDim) shg[t] = z[h * kDim + t];
+    if (t == 0) {
+        const float g = alpha[h] + dth;
+        decay_s = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * ah);
+        share_s = sigmoid(beta[h]);
+    }
+    __syncthreads();
+
+    // The head's normed q and k, every warp from the same shared values.  The sum is gdn_norm_kernel's block
+    // sum to the bit: a warp sum over each quarter of the head's 128 values, then the four partials in order.
+    const float decay = decay_s, share = share_s;
+    float pq[4], pk[4], qa[kPer], ka[kPer];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        pq[g] = warp_sum(shq[32 * g + lane] * shq[32 * g + lane]);
+        pk[g] = warp_sum(shk[32 * g + lane] * shk[32 * g + lane]);
+    }
+    const float qs = ((pq[0] + pq[1]) + pq[2]) + pq[3];
+    const float ks = ((pk[0] + pk[1]) + pk[2]) + pk[3];
+    const float qn = sqrtf(qs + norm_eps);
+    const float kn = sqrtf(ks + norm_eps);
+#pragma unroll
+    for (int k = 0; k < kPer; ++k) {
+        qa[k] = shq[lane + 32 * k] / qn * inv_dim;
+        ka[k] = shk[lane + 32 * k] / kn;
+    }
+
+    // The warp's four columns of the delta rule: S <- decay*S + k*(v - decay*k.S)*share, o = S.q.  The state
+    // snapshot for row 0 is slot 0; when the caller hands `s` itself as that slot (the same base and a stride of
+    // the whole state) the store would repeat the one below, so it is skipped.
+    const bool snap_is_state = state_snap == s && stride == size_t(n_head) * kDim * kDim;
+    float* snap_base = state_snap != nullptr && (snaps & 1u) && !snap_is_state ? state_snap : nullptr;
+#pragma unroll
+    for (int q = 0; q < kCols; ++q) {
+        const float v = shv[j0 + q];
+        float sk = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kPer; ++k) sk = __fmaf_rn(__fmul_rn(decay, c[q][k]), ka[k], sk);
+        sk = warp_sum(sk);
+        const float d = __fmul_rn(__fsub_rn(v, sk), share);
+        float* m = snap_base ? snap_base + (size_t(h) * kDim + j0 + q) * kDim : nullptr;
+        float o = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kPer; ++k) {
+            const float n = __fmaf_rn(decay, c[q][k], __fmul_rn(ka[k], d));
+            c[q][k] = n;
+            if (m) m[lane + 32 * k] = n;
+            o = __fmaf_rn(n, qa[k], o);
+        }
+        o = warp_sum(o);
+        if (lane == 0) sho[j0 + q] = o;
+    }
+    __syncthreads();
+
+    // The output's rms norm, its weights and the file's gate: sigmoid(z), with gdn_step()'s silu(1) divided
+    // out by the axpy.  The norm's sum is gdn_out_kernel's block sum in the same order.
+    float po[4];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) po[g] = warp_sum(sho[32 * g + lane] * sho[32 * g + lane]);
+    const float os = ((po[0] + po[1]) + po[2]) + po[3];
+    if (t < kDim) {
+        float v = sho[t] / sqrtf(os / float(kDim) + norm_eps) * o_norm[t] * (1.0f * sigmoid(1.0f));
+        v = v * (1.0f / kSiluOne);
+        out[h * kDim + t] = v * sigmoid(shg[t]);
+    }
+
+#pragma unroll
+    for (int q = 0; q < kCols; ++q)
+#pragma unroll
+        for (int k = 0; k < kPer; ++k)
+            s[(size_t(h) * kDim + j0 + q) * kDim + lane + 32 * k] = c[q][k];
+
+    // The state after the call: the last three inputs, held from the convolution above (conv4_state_kernel).
+    if (t < 3 * kDim && (which == 2 || h < k_heads)) {   // q and k are recorded once, by the owning key head
+        float* st = past + 3 * size_t(ch);
+        st[0] = tap1;
+        st[1] = tap2;
+        st[2] = tapv;
+    }
+}
+
+// STRATA_QWEN4_GDN_FUSED, read once.  Unset or non-zero takes the one-row body; 0 keeps the row-loop kernel for
+// every call, so an A/B can run both in one binary (qwen4_gdn_test holds them to the same numbers).
+bool one_row_config() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_GDN_FUSED");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+void check_shape(int dim, int n_head, int k_heads) {
+    if (dim != kDim) throw std::invalid_argument("gdn_fused: Qwen4's head width is 128");
+    if (n_head < 1 || k_heads < 1) throw std::invalid_argument("gdn_fused: at least one head");
+}
+
 }  // namespace
+
+bool gdn_one_row_on() { return one_row_config(); }
+
+void gdn_fused_generic(const float* proj, float* past, const float* conv_w, const float* alpha, const float* beta,
+                       const float* dt, const float* a, float* s, const float* z, const float* o_norm, float* out,
+                       int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream, float* conv_snap,
+                       float* state_snap, size_t stride, unsigned snaps) {
+    check_shape(dim, n_head, k_heads);
+    if (rows <= 0) return;
+    gdn_fused_kernel<<<n_head, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        proj, past, conv_w, alpha, beta, dt, a, s, z, o_norm, out, n_head, k_heads, rows, norm_eps, conv_snap,
+        state_snap, stride, snaps);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("gdn_fused: ") + cudaGetErrorString(e));
+}
 
 void gdn_fused(const float* proj, float* past, const float* conv_w, const float* alpha, const float* beta,
                const float* dt, const float* a, float* s, const float* z, const float* o_norm, float* out,
                int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream, float* conv_snap,
                float* state_snap, size_t stride, unsigned snaps) {
-    if (dim != kDim) throw std::invalid_argument("gdn_fused: Qwen4's head width is 128");
-    if (n_head < 1 || k_heads < 1) throw std::invalid_argument("gdn_fused: at least one head");
+    check_shape(dim, n_head, k_heads);
     if (rows <= 0) return;
-    gdn_fused_kernel<<<n_head, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-        proj, past, conv_w, alpha, beta, dt, a, s, z, o_norm, out, n_head, k_heads, rows, norm_eps, conv_snap,
-        state_snap, stride, snaps);
+    if (!gdn_use_one_row(rows)) {
+        gdn_fused_generic(proj, past, conv_w, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows,
+                          norm_eps, stream, conv_snap, state_snap, stride, snaps);
+        return;
+    }
+    gdn_1row_kernel<<<n_head, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        proj, past, conv_w, alpha, beta, dt, a, s, z, o_norm, out, n_head, k_heads, norm_eps, conv_snap, state_snap,
+        stride, snaps);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("gdn_fused: ") + cudaGetErrorString(e));
 }

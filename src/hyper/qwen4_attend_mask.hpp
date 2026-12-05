@@ -145,13 +145,16 @@ struct AttendMaskWalk {
 /// rows queries from position `pos`.  sel_block is rows x sel_stride ascending complete-block ids (at most
 /// sel_stride a row); sel_tail is rows x 2 {first, last} of the trailing block, with last < first when the
 /// position ends on a block boundary.  `dim` is the head width, `n_head` the query heads and `n_kv` the
-/// key/value heads (n_head is a whole multiple of n_kv).  out is rows x n_head x dim.
+/// key/value heads (n_head is a whole multiple of n_kv).  out is rows x n_head x dim.  `at` is a device
+/// position, non-null in a recorded launch: row r's place is read from the card when the graph runs.
 void attend_mask_q4(const float* q, const uint8_t* kq, const uint16_t* ks, const uint8_t* vq, const uint16_t* vs,
                     int64_t pos, int rows, int dim, int n_head, int n_kv, float scale, const int32_t* sel_block,
-                    int sel_stride, const int32_t* sel_tail, float* out, void* stream);
+                    int sel_stride, const int32_t* sel_tail, float* out, void* stream,
+                    const long long* at = nullptr);
 
 void attend_mask_q8(const float* q, const int8_t* kc, const uint16_t* ksc, const int8_t* vc, const uint16_t* vsc,
                     int64_t pos, int rows, int dim, int n_head, int n_kv, float scale, const int32_t* sel_block,
-                    int sel_stride, const int32_t* sel_tail, float* out, void* stream);
+                    int sel_stride, const int32_t* sel_tail, float* out, void* stream,
+                    const long long* at = nullptr);
 
 }  // namespace strata::poly::qwen4

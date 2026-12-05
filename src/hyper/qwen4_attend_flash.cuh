@@ -92,12 +92,14 @@ __device__ __forceinline__ void reduce_sum4(float& x) {
     x += __shfl_xor_sync(0xffffffffu, x, 16);
 }
 
-// One query row and one KV head.  sel_row and the tail are the row's; `here` is pos + row.
+// One query row and one KV head.  sel_row and the tail are the row's; `here` is pos + row, or the card's place
+// (at_pos) in a recorded launch.
 __global__ void __launch_bounds__(128, 2)
 attend_flash_q4_kernel(const float* __restrict__ q, const uint8_t* __restrict__ kq, const uint16_t* __restrict__ ks,
                        const uint8_t* __restrict__ vq, const uint16_t* __restrict__ vs, int64_t pos, int rows,
                        int n_head, int n_kv, float scale, const int32_t* __restrict__ sel_block, int sel_stride,
-                       const int32_t* __restrict__ sel_tail, float* __restrict__ out) {
+                       const int32_t* __restrict__ sel_tail, float* __restrict__ out,
+                       const long long* __restrict__ at_pos) {
     if (!flash_mma_available()) return;
     constexpr int kHeads = kFlashGroup;
     constexpr int kD = kFlashDim;
@@ -118,7 +120,7 @@ attend_flash_q4_kernel(const float* __restrict__ q, const uint8_t* __restrict__ 
     if (row >= rows) return;
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;    // C row group, and the head pair / key pair column
-    const int64_t here = pos + row;
+    const int64_t here = (at_pos ? (int64_t) at_pos[0] : pos) + row;
     const size_t krow = (size_t) (n_kv * kD / 2);
     const size_t srow = (size_t) (n_kv * kD / 32);
     const size_t kstride = (size_t) kvh * (size_t) (kD / 2);
@@ -316,10 +318,10 @@ bool attend_flash_q4_supported(int dim, int n_head, int n_kv) {
 
 void attend_flash_q4(const float* q, const uint8_t* kq, const uint16_t* ks, const uint8_t* vq, const uint16_t* vs,
                      int64_t pos, int rows, int dim, int n_head, int n_kv, float scale, const int32_t* sel_block,
-                     int sel_stride, const int32_t* sel_tail, float* out, void* stream) {
+                     int sel_stride, const int32_t* sel_tail, float* out, void* stream, const long long* at) {
     if (rows <= 0 || !attend_flash_q4_supported(dim, n_head, n_kv)) return;
     flash_detail::attend_flash_q4_kernel<<<rows * n_kv, 128, 0, (cudaStream_t) stream>>>(
-        q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out);
+        q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at);
 }
 
 }  // namespace strata::poly::qwen4

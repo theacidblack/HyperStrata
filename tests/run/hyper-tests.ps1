@@ -29,7 +29,9 @@ $folders = @("gpu", "isa", "arch", "quality", "speed", "overload", "edge", "prod
 $compiled = @(
     "gpu_lane_test", "cuda_arch_test", "lane_occupancy_test", "kv_footprint_test",
     "quant_roundtrip_test", "numerics_test", "capacity_guard_test", "tdr_budget_test",
-    "vision_registry_test", "qwen4_geometry_test", "qwen4_gdn_math_test"
+    "hold_quota_test", "qwen4_profile_test", "vision_registry_test", "qwen4_geometry_test", "qwen4_gdn_math_test",
+    "qwen4_shexp_test", "cpu_pin_list_test", "workers_pipeline_test", "qwen4_replay_test",
+    "qwen4_block_batch_test", "stage_plan_test"
 )
 $exeNames = @("$compiled.exe", $compiled)
 $searchDirs = @(

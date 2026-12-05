@@ -33,6 +33,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 namespace strata::poly::qwen4 {
@@ -68,6 +69,25 @@ inline constexpr int qsa_top_blocks_clamped(int want) {
 /// never needs it; below the budget every block is complete and the dense path is exact.
 inline constexpr bool qsa_mask_runs(int qsa_mode, long long max_context) {
     return qsa_mode != 0 && max_context > kQsaSparseAbove;
+}
+
+/// Whether one row's attention selects by the indexer.  A trunk row follows the rule its mode and length set.  A
+/// row of block 40, the MTP drafter, follows the same rule: its reference layer is a QSA layer (kQsaCacheLayers
+/// counts it), so a draft above kQsaSparseAbove selects the top blocks, not the whole prefix.  The positioned
+/// control STRATA_QWEN4_MTP_QSA=0 keeps the drafter dense, which is what it ran before 2026-12-05.
+inline bool qsa_selection_runs(bool mtp_row, long long end, int qsa_mode, bool kv_q4, bool pool, bool mtp_qsa) {
+    if (qsa_mode == 0 || !kv_q4 || !pool) return false;
+    if (mtp_row && !mtp_qsa) return false;
+    return qsa_mode >= 2 || end > kQsaSparseAbove;
+}
+
+/// The drafter's selection, from the environment, read once.  Default on; STRATA_QWEN4_MTP_QSA=0 is the control.
+inline bool mtp_qsa_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_MTP_QSA");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
 }
 
 /// The load-time refusal for a sparse indexer over a KV format with no mask kernel (only q4_0 has
@@ -211,13 +231,48 @@ void qsa_score_gpu(const float* q_heads, const float* pooled, float* score, int 
 // The same steps over the f16 indexer cache the engine allocates (kQsaCacheElemBytes = 2): the raw keys are
 // stored as f16 per token, the pooled keys as f16 per complete block, and the score kernel reads them back.
 // raw_out is the cache base; pooled follows the raw array (QsaCacheLayout).
-void qsa_store_raw_f16(const float* raw, uint16_t* cache, int64_t pos0, int rows, int dim, void* stream);
+// `at` is a device position, non-null in a recorded launch: the step reads the row's place from the card when
+// the graph runs, instead of the host's pos0 baked in at capture.  A recorded graph is replayed at another
+// position, so a host position there would be stale.
+void qsa_store_raw_f16(const float* raw, uint16_t* cache, int64_t pos0, int rows, int dim, void* stream,
+                       const long long* at = nullptr);
 void qsa_query_f16(const float* raw, const float* gamma, int64_t pos0, int rows, float theta_scale, float eps,
-                   float* out, void* stream);
+                   float* out, void* stream, const long long* at = nullptr);
 void qsa_pool_f16(const uint16_t* cache, size_t pooled_off, int ratio, int rotary, const float* gamma,
-                  float theta_scale, int64_t first_block, int n_blocks, float eps, void* stream);
+                  float theta_scale, int64_t first_block, int n_blocks, float eps, void* stream,
+                  const long long* at = nullptr, int rows = 0);
+/// The window's scores in one launch.  For a prompt batch (more than 8 rows) the default is the warp kernel: a warp
+/// owns a row and holds the whole key in registers, with no shared tile and no barrier in its block loop.  For a
+/// decode window (1..8 rows) the default is the window kernel: one CTA a row, each of its four warps on a quarter of
+/// the row's block chunk, so the card is filled instead of one CTA reducing one dot at a time through the shared
+/// tree.  The per-dot accumulation order is unchanged, so the scores are bit-identical across the arms.
+///
+/// STRATA_QWEN4_QSA_SPLIT selects the A/B arm and is read once, on the first call:
+///   unset    a warp a row above 8 rows, the window kernel at or below (the default)
+///   0        the oldest one-CTA-a-row grid
+///   1        the key-stationary kernel for more than one row, the split row grid for one row
+///   other    the split row grid (STRATA_QWEN4_QSA_SPLIT=2, the arm before the warp kernel)
+/// STRATA_QWEN4_QSA_ROWSCORE=0 keeps a decode window on the split row grid, so the two run on one binary.
+/// All the arms write the same bytes for the same inputs; only the CTA mapping and loop nesting differ.
 void qsa_score_f16(const float* q_heads, const uint16_t* pooled, float* score, int score_stride, int rows,
-                   int64_t pos0, int n_blocks, float scale, void* stream);
+                   int64_t pos0, int n_blocks, float scale, void* stream, const long long* at = nullptr);
+
+/// The kernel a qsa_score_f16 call of `rows` rows takes.  The dispatch below and the score test both read this
+/// decision, so a test pins the arm that a decode step really runs and the two can never drift.
+///   kQsaScoreSplitRow   the row-split shared-tree kernel, a CTA a row with the blocks split across the grid
+///   kQsaScoreOneCta     the same kernel with one CTA a row (STRATA_QWEN4_QSA_SPLIT=0)
+///   kQsaScoreWarpRow    the warp kernel, one warp a row (a prompt batch's default, above 8 rows)
+///   kQsaScoreKeystat    the key-stationary kernel, a CTA a (row tile, block chunk) (STRATA_QWEN4_QSA_SPLIT=1)
+///   kQsaScoreWarpBlocks the window kernel, one CTA a row and its four warps on quarters of the row's blocks (a
+///                       decode window's default, 1..8 rows; STRATA_QWEN4_QSA_ROWSCORE=0 restores the split row grid)
+enum QsaScoreArm {
+    kQsaScoreSplitRow = 0,
+    kQsaScoreOneCta = 1,
+    kQsaScoreWarpRow = 2,
+    kQsaScoreKeystat = 3,
+    kQsaScoreWarpBlocks = 4,
+};
+int qsa_score_arm(int rows);
 
 // -------------------------------------------------------------------------------------- device selection
 // qsa_select_device reproduces qsa_select on the card: the same scores keep the same top `n_top` complete
@@ -248,10 +303,40 @@ bool qsa_select_workspace_init(QsaSelectWorkspace* ws, int max_blocks, void* str
 /// Free the workspace.  Safe on an empty struct.
 void qsa_select_workspace_destroy(QsaSelectWorkspace* ws);
 
-/// Device-only selection, no host copy and no sync.  The caller must have sized ws for >= n_complete.
+/// Device-only selection, no host copy and no sync.  The caller must have sized ws for >= n_complete.  `at` is a
+/// device position, non-null in a recorded launch: the tail and the row's place come from the card.
 void qsa_select_device(const float* d_score, int n_complete, int64_t pos, QsaSelection* d_out,
                        const QsaSelectWorkspace* ws, int ratio = kQsaRatio, int n_top = kQsaTopBlocks,
-                       void* stream = nullptr);
+                       void* stream = nullptr, const long long* at = nullptr);
+
+/// Selection for `rows` queries in one launch.  Row r scores `d_score + r * score_stride` (score_stride is
+/// the score array's row length), starts at pos0 + r and writes d_out[r].  Each row takes the same one-CTA
+/// path as qsa_select_device, so its selection is identical to a per-row call; only the launches differ.
+/// The scratch is allocated once (a few MiB) and reused.  False when the batch cannot run, so the caller can
+/// fall back to one launch a row.  No host copy and no sync.  `at` as qsa_select_device's.
+bool qsa_select_device_rows(const float* d_score, int score_stride, int rows, int64_t pos0, QsaSelection* d_out,
+                            const QsaSelectWorkspace* ws, int ratio = kQsaRatio, int n_top = kQsaTopBlocks,
+                            void* stream = nullptr, const long long* at = nullptr);
+
+/// The same selection, written straight into the mask kernel's own layout, in one launch: row r's block ids go to
+/// d_sel + r * sel_stride in ascending order and padded with -1 from n_block to sel_stride, and
+/// d_tail[2r], d_tail[2r+1] are the trailing block's first and last position.  Selection is identical to
+/// qsa_select_device_rows (the same body, the same tie-break); only the output shape differs.
+///
+/// This is the packing qwen4.cpp used to do with a memset and three 2-D device copies per decode step: one launch
+/// where five operations used to be enqueued.  sel_stride must hold n_top ids (kQsaTopBlocks in the engine) so a
+/// row's row is never shorter than the selection.  False when the batch cannot run, so the caller keeps the old
+/// path.  No host copy and no sync.  `at` as qsa_select_device_rows's.
+bool qsa_select_device_rows_packed(const float* d_score, int score_stride, int rows, int64_t pos0, int32_t* d_sel,
+                                   int sel_stride, int32_t* d_tail, const QsaSelectWorkspace* ws,
+                                   int ratio = kQsaRatio, int n_top = kQsaTopBlocks, void* stream = nullptr,
+                                   const long long* at = nullptr);
+
+/// Allocate the row-batched selector's per-CTA scratch once, before any launch is recorded.  A CUDA graph
+/// capture cannot allocate, so a recorded Qwen4 layer calls this at load: the scratch is sized for the widest
+/// grid the card takes at `max_blocks`, and no later call frees or allocates it.  False on a bad argument or an
+/// allocation failure (a caller may ignore it: the rows path then declines and the per-row one runs).
+bool qsa_select_rows_prepare(int max_blocks);
 
 /// Run the device selection and bring the result back to `out`.  Blocks until the copy is done.
 /// False on a bad argument (as qsa_select refuses), a workspace too small, or a CUDA error.

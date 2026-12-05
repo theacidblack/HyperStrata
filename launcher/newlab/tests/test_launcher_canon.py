@@ -92,6 +92,8 @@ CANON: dict[str, dict[str, str]] = {
         "--expert-policy": "adaptive",
         "--expert-admit": "v2",
         "--expert-stage-mib": "128",
+        "--expert-adapt-every": "64",
+        "--expert-hit-target": "70",
         "--ram-experts-mib": "-1",
     },
 }

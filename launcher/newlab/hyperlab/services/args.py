@@ -26,6 +26,14 @@ ARG_FIELD_PAIRS: dict[str, str] = {
     "--expert-policy": "expert_policy",
     "--expert-stage-mib": "expert_stage_mib",
     "--expert-admit": "expert_admit",
+    "--expert-adapt-every": "expert_adapt_every",
+    "--expert-hit-target": "expert_hit_target",
+    "--expert-half-min": "expert_half_min",
+    "--expert-half-max": "expert_half_max",
+    "--expert-half-step": "expert_half_step",
+    "--expert-admit-margin": "expert_admit_margin",
+    "--expert-margin": "expert_margin",
+    "--expert-stage-min-share": "expert_stage_min_share",
     "--expert-swaps": "swaps",
     "--ram-experts-mib": "ram_experts",
     "--vram-reserve-mib": "vram_reserve",
@@ -61,6 +69,14 @@ _TEMPLATE_FIELDS: dict[str, str] = {
     "expert_policy": "--expert-policy",
     "expert_stage_mib": "--expert-stage-mib",
     "expert_admit": "--expert-admit",
+    "expert_adapt_every": "--expert-adapt-every",
+    "expert_hit_target": "--expert-hit-target",
+    "expert_half_min": "--expert-half-min",
+    "expert_half_max": "--expert-half-max",
+    "expert_half_step": "--expert-half-step",
+    "expert_admit_margin": "--expert-admit-margin",
+    "expert_margin": "--expert-margin",
+    "expert_stage_min_share": "--expert-stage-min-share",
     "draft": "--draft",
     "mtp": "--mtp",
     "ngram": "--ngram",
@@ -337,6 +353,14 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
         "--expert-policy": "classic",
         "--expert-stage-mib": "0",
         "--expert-admit": "",
+        "--expert-adapt-every": "",
+        "--expert-hit-target": "",
+        "--expert-half-min": "",
+        "--expert-half-max": "",
+        "--expert-half-step": "",
+        "--expert-admit-margin": "",
+        "--expert-margin": "",
+        "--expert-stage-min-share": "",
         "--skip-weight": "",
         "--cache-bias": "0",
         "--attn-requant": "",
@@ -357,6 +381,12 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
             str(row.expert_stage_mib) if row.expert_stage_mib > 0 else ""
         )
         values["--expert-admit"] = str(row.expert_admit) if row.expert_admit else ""
+        values["--expert-adapt-every"] = (
+            str(row.expert_adapt_every) if row.expert_adapt_every > 0 else ""
+        )
+        values["--expert-hit-target"] = (
+            str(row.expert_hit_target) if row.expert_hit_target > 0 else ""
+        )
         values["--window"] = str(row.window)
         values["--draft"] = "on" if row.draft_on else "off"
         values["--mtp"] = "on" if row.mtp else "off"

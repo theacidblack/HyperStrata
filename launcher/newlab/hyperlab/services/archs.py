@@ -42,6 +42,8 @@ class ArchRow:
     tail_skip: str = "2"
     expert_policy: str = "classic"
     expert_stage_mib: int = 0
+    expert_adapt_every: int = 0
+    expert_hit_target: int = 0
     expert_admit: str = ""
     window: str = "1"
     draft_on: bool = True
@@ -227,6 +229,11 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         # experts a request, and thrash stayed at 0-1.5 with a 1.00 damper.  The budget is the hysteresis:
         # 512 MiB measured 99.8% prediction accuracy but churned 835 copies and thrashed 52 times.
         expert_stage_mib=128,
+        # Re-rate four times as often as the shipped cadence (64 against 256) and steer toward a 70% hit
+        # rate.  Measured 2026-12-05: the rate settles near 55-60% on an 11,430-token prompt, and the
+        # faster cadence follows a task change inside a short answer instead of at the request boundary.
+        expert_adapt_every=64,
+        expert_hit_target=70,
         # The step is row-independent (1 row 130 ms, 3 rows 113, 8 rows 108), so the window is the
         # decode lever: eight rows fed by the repeat lookup and two MTP guesses, the Qwen3.6 canon.
         # A wide window costs about what a narrow one costs and returns more tokens a pass.
@@ -250,12 +257,28 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
             "STRATA_QWEN4_QSA": ("qwen4exp",),
             "--ple-cache-mb": ("qwen4exp",),
             "--qsa-top": ("qwen4exp",),
+            "--expert-adapt-every": ("qwen4exp",),
+            "--expert-hit-target": ("qwen4exp",),
+            "--expert-half-min": ("qwen4exp",),
+            "--expert-half-max": ("qwen4exp",),
+            "--expert-half-step": ("qwen4exp",),
+            "--expert-admit-margin": ("qwen4exp",),
+            "--expert-margin": ("qwen4exp",),
+            "--expert-stage-min-share": ("qwen4exp",),
         },
         arch_group=(
             "STRATA_QWEN4_PLE",
             "STRATA_QWEN4_QSA",
             "--ple-cache-mb",
             "--qsa-top",
+            "--expert-adapt-every",
+            "--expert-hit-target",
+            "--expert-half-min",
+            "--expert-half-max",
+            "--expert-half-step",
+            "--expert-admit-margin",
+            "--expert-margin",
+            "--expert-stage-min-share",
         ),
     ),
 )

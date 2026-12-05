@@ -127,13 +127,15 @@
                        "expert_policy":  "adaptive",
                        "expert_admit":  "v2",
                        "expert_stage_mib":  128,
+                       "expert_adapt_every":  64,
+                       "expert_hit_target":  70,
                        "threads":  "auto",
           "pin":  "auto",
                        "ram_experts":  "-1",
                        "vram_reserve":  "",
                        "phase_prefill":  "",
                        "phase_decode":  "",
-                       "extra":  "--expert-adapt-every 64 --expert-hit-target 70"
+                       "extra":  ""
                    }
     }
 ]

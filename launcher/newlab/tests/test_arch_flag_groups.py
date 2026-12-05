@@ -35,6 +35,14 @@ ARCH_GROUPS: dict[str, tuple[str, ...]] = {
         "STRATA_QWEN4_QSA",
         "--ple-cache-mb",
         "--qsa-top",
+        "--expert-adapt-every",
+        "--expert-hit-target",
+        "--expert-half-min",
+        "--expert-half-max",
+        "--expert-half-step",
+        "--expert-admit-margin",
+        "--expert-margin",
+        "--expert-stage-min-share",
     ),
 }
 

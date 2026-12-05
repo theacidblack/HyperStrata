@@ -231,12 +231,12 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         ngram_match="2",
         draft_on=False,
         mtp_ready=True,
-        mtp_guesses="2",
+        mtp_guesses="4",
         guess=((r"(?i)qwen4", "qwen4"),),
         blurbs={
             "qwen4": (
                 ": Qwen4 35B A3B, hybrid GDN/attention; "
-                "its own MTP block drafts two tokens a round"
+                "its own MTP block drafts four tokens a round"
             ),
         },
         match_words=("qwen4",),

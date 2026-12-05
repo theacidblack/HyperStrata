@@ -25,6 +25,7 @@ ARG_FIELD_PAIRS: dict[str, str] = {
     "--tail-skip": "tail_skip",
     "--expert-policy": "expert_policy",
     "--expert-stage-mib": "expert_stage_mib",
+    "--expert-admit": "expert_admit",
     "--expert-swaps": "swaps",
     "--ram-experts-mib": "ram_experts",
     "--vram-reserve-mib": "vram_reserve",
@@ -59,6 +60,7 @@ _TEMPLATE_FIELDS: dict[str, str] = {
     "tail_skip": "--tail-skip",
     "expert_policy": "--expert-policy",
     "expert_stage_mib": "--expert-stage-mib",
+    "expert_admit": "--expert-admit",
     "draft": "--draft",
     "mtp": "--mtp",
     "ngram": "--ngram",
@@ -334,6 +336,7 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
         "--tail-skip": "0",
         "--expert-policy": "classic",
         "--expert-stage-mib": "0",
+        "--expert-admit": "",
         "--skip-weight": "",
         "--cache-bias": "0",
         "--attn-requant": "",
@@ -353,6 +356,7 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
         values["--expert-stage-mib"] = (
             str(row.expert_stage_mib) if row.expert_stage_mib > 0 else ""
         )
+        values["--expert-admit"] = str(row.expert_admit) if row.expert_admit else ""
         values["--window"] = str(row.window)
         values["--draft"] = "on" if row.draft_on else "off"
         values["--mtp"] = "on" if row.mtp else "off"

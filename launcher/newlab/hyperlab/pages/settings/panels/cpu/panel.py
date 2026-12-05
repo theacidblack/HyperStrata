@@ -1,14 +1,25 @@
-"""PERFORMANCE section: the CPU pin the lab puts on every run.
+"""PERFORMANCE section: the CPU affinity choice for every launcher.
 
-The rows show the choice, the flag the engine will really receive, the cores
-the system keeps and the cap.  A run replaces a pin that takes a system core
-with the default cores (``runconfig._pin`` -> ``cpu_topology.repair_pin``), so
-the "run pin" row shows the repaired flag, never the saved one.  The map under
-the rows marks every core: pinned, kept by the system, or free.
+Owner decision 2026-12-05: Process Lasso already sets ``hyper.exe`` affinity on
+the target PC, so auto must mean "do not touch affinity".  The one threads grid
+shows every logical processor the topology reader allows, grouped by physical
+core; a cell reads ``T6/c3``: thread 6 on core 3.
+
+Two states:
+
+* ``auto`` - the shipped default.  The engine keeps the system or Process Lasso
+  mask; the launcher sends no pin flag.  The grid is read only.
+* ``custom`` - the user selected threads; the engine is pinned with exactly that
+  logical mask through ``--cpu-threads``.
+
+Selecting a thread switches to custom.  The auto key returns to auto and keeps
+the last mask only to show it.  A topology that cannot be read keeps pinning off
+and shows its plain sentence; it never raises.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 from textual.app import ComposeResult
@@ -16,21 +27,54 @@ from textual.widgets import Static
 
 from ...report import KvRow, Section
 from hyperlab.services import cpu_topology as topo
+from hyperlab.services import pin_selection
 from ...store import SettingsStore
 from .picker import CpuPicker
 
 CATEGORY = "performance"
+DEFAULT_CORE_COUNT = pin_selection.DEFAULT_CORE_COUNT
 
-MODE_TEXT = {
-    "auto": "auto (last cores)",
-    "all": "all allowed",
-    "cores": "fixed cores",
-    "threads": "fixed threads",
-}
+
+@dataclass(frozen=True)
+class PinView:
+    """What this panel shows and the page reports: the kind, mask and flag."""
+
+    threads: tuple[int, ...]
+    cores: tuple[int, ...]
+    kind: str = pin_selection.KIND_AUTO
+    mode: str = "threads"
+
+    @property
+    def is_auto(self) -> bool:
+        return self.kind != pin_selection.KIND_CUSTOM
+
+    @property
+    def flag_text(self) -> str:
+        if self.is_auto or not self.threads:
+            return ""
+        return f"--cpu-threads {pin_selection.format_mask(self.threads)}"
+
+
+def all_threads(topology: topo.Topology) -> tuple[int, ...]:
+    """Every logical processor the topology knows, in core order."""
+    return tuple(thread for core in topology.cores for thread in core.threads)
+
+
+def default_logical(topology: topo.Topology) -> tuple[int, ...]:
+    """First thread of each of the six highest-numbered physical cores."""
+    return pin_selection.default_mask(topology)
+
+
+def primary_of_cores(topology: topo.Topology, cores) -> tuple[int, ...]:
+    """The first logical processor of each named physical core."""
+    wanted = set(cores)
+    return tuple(
+        sorted(core.primary for core in topology.cores if core.index in wanted)
+    )
 
 
 class CpuPanel(Section):
-    """Reads the topology once, then follows the saved choice."""
+    """Reads the topology once, then follows the saved logical mask."""
 
     DEFAULT_CSS = """
     CpuPanel .cpu-note {
@@ -52,78 +96,102 @@ class CpuPanel(Section):
         self.topology = topology or topo.read_topology()
 
     # --- data ----------------------------------------------------------
-    def selection(self) -> topo.Selection:
-        values = self.store.values
-        return topo.resolve_selection(self.topology, values.mode, values.cores, values.threads)
+    def kind(self) -> str:
+        """``auto`` keeps the system mask; ``custom`` pins the saved mask."""
+        return self.store.values.pin.kind
 
-    def effective(self) -> tuple[topo.Selection, bool]:
-        """The pin the run will carry, and whether it differs from the saved one."""
-        saved = self.selection()
-        raw = saved.threads if saved.mode == "threads" else saved.cores
-        chosen, mode = topo.repair_pin(self.topology, saved.mode, raw)
-        if tuple(chosen) == tuple(raw) and mode == saved.mode:
-            return saved, False
-        repaired = topo.resolve_selection(
-            self.topology,
-            mode,
-            chosen if mode == "cores" else (),
-            chosen if mode == "threads" else (),
+    def is_auto(self) -> bool:
+        return self.kind() != pin_selection.KIND_CUSTOM
+
+    def remembered_mask(self) -> tuple[int, ...]:
+        """The last custom mask, kept for display even while the kind is auto."""
+        known = set(all_threads(self.topology))
+        return tuple(
+            sorted(
+                {thread for thread in self.store.values.pin.logical if thread in known}
+            )
         )
-        return repaired, True
+
+    def logical_mask(self) -> tuple[int, ...]:
+        """The mask the run pins.  Auto pins nothing, so the mask is empty."""
+        if not self.topology.pinning_available or self.is_auto():
+            return ()
+        return self.remembered_mask()
+
+    def shown_mask(self) -> tuple[int, ...]:
+        """The mask the grid marks: the custom mask, or the shipped default."""
+        return self.remembered_mask() or default_logical(self.topology)
+
+    def selection(self) -> PinView:
+        mask = self.logical_mask()
+        cores = tuple(
+            sorted(
+                {self.topology.core_for_thread(thread) for thread in mask} - {-1}
+            )
+        )
+        return PinView(threads=mask, cores=cores, kind=self.kind())
+
+    def effective(self) -> tuple[PinView, bool]:
+        """The pin the run carries.  A custom mask is used exactly as saved."""
+        return self.selection(), False
 
     def summary(self) -> str:
-        selection = self.selection()
-        return f"{selection.mode}: {selection.flag_text or 'no pin'}"
+        if self.is_auto():
+            return "auto: no pin, the system mask is kept"
+        mask = self.logical_mask()
+        text = ",".join(str(thread) for thread in mask) if mask else "no pin"
+        return f"custom: {text}"
 
-    def reserved_cores(self) -> tuple[int, ...]:
-        return tuple(range(topo.system_cores(self.topology)))
+    def logical_text(self) -> str:
+        if self.is_auto():
+            return "kept by the system"
+        mask = self.logical_mask()
+        return ",".join(str(thread) for thread in mask) if mask else "none"
+
+    def cell_text(self, thread: int, core_index: int) -> str:
+        mark = "*" if thread in set(self.logical_mask()) else " "
+        return f"{mark}T{thread}/c{core_index}"
 
     def map_lines(self, width: int = 120) -> list[str]:
-        if self.topology.core_count < 1:
+        if not self.topology.pinning_available:
             return [self.topology.pinning_reason or topo.UNAVAILABLE_WORD]
-        selection = self.selection()
-        chosen = set(selection.cores)
-        reserve = set(self.reserved_cores())
+        mask = set(self.logical_mask())
         header = (
-            f"{self.topology.core_count} cores, {self.topology.thread_count} threads"
-            f" - {topo.platform_note()}"
+            f"{self.topology.core_count} physical cores, "
+            f"{self.topology.thread_count} logical threads - {topo.platform_note()}"
         )
         classes = self.topology.describe_classes()
         if classes and not classes.startswith(topo.UNKNOWN_KIND + " "):
             header = (
-                f"{self.topology.core_count} cores, {self.topology.thread_count} threads"
+                f"{self.topology.core_count} physical cores, "
+                f"{self.topology.thread_count} logical threads"
                 f" - {classes} - {topo.platform_note()}"
             )
-        cells: list[str] = []
-        for core in self.topology.cores:
-            threads = ",".join(str(item) for item in core.threads)
-            if core.index in reserve:
-                mark = "sys"
-            elif core.index in chosen:
-                mark = "pin"
-            else:
-                mark = "free"
-            cells.append(f"{core.index:>2} {core.kind} {threads:<7} {mark}")
-        cell_width = max(17, max(len(cell) for cell in cells)) + 1
-        columns = max(1, (max(24, int(width)) - 2) // cell_width)
         lines = [header]
-        for start in range(0, len(cells), columns):
-            lines.append("".join(cell.ljust(cell_width) for cell in cells[start : start + columns]).rstrip())
-        lines.append("pin = this choice   sys = kept by the system   free = not used")
-        if not self.topology.pinning_available:
-            lines.append(self.topology.pinning_reason or topo.UNAVAILABLE_WORD)
+        if self.is_auto():
+            lines.append("auto: the system or Process Lasso mask is kept; no pin is sent")
+        blocks: list[str] = []
+        for core in self.topology.cores:
+            cells = " ".join(
+                f"{'*' if thread in mask else ' '}T{thread}/c{core.index}"
+                for thread in core.threads
+            )
+            blocks.append(f"[ {cells} ]")
+        limit = max(24, int(width))
+        line = ""
+        for block in blocks:
+            joined = block if not line else f"{line}  {block}"
+            if line and len(joined) > limit:
+                lines.append(line)
+                line = block
+            else:
+                line = joined
+        if line:
+            lines.append(line)
+        lines.append(
+            "* = custom selection   T6/c3 = thread 6 on core 3   [ ] = one physical core"
+        )
         return lines
-
-    def logical_text(self, selection: topo.Selection) -> str:
-        if selection.mode == "threads":
-            return ",".join(str(item) for item in selection.threads)
-        threads = []
-        for index in selection.cores:
-            for core in self.topology.cores:
-                if core.index == index:
-                    threads.append(str(core.primary))
-                    break
-        return ",".join(threads)
 
     def source_text(self) -> str:
         try:
@@ -131,99 +199,97 @@ class CpuPanel(Section):
         except Exception:  # noqa: BLE001 - a status read never fails the page
             exists = False
         return (
-            "saved choice"
+            "saved mask"
             if exists
-            else f"detected on this PC: {self.topology.core_count} cores, "
-            f"{self.topology.thread_count} threads"
+            else f"detected on this PC: {self.topology.core_count} physical cores, "
+            f"{self.topology.thread_count} logical threads"
         )
-
-    #: The CPU choice is not a default for new launchers: runconfig writes it
-    #: on every run and replaces the launcher's own --threads.  Say so, so the
-    #: override is never silent.
-    GLOBAL_NOTE = (
-        "This pin applies to every launcher and replaces its own --threads count."
-    )
 
     def note_text(self) -> str:
         if not self.topology.pinning_available:
-            return f"{self.GLOBAL_NOTE} {self.topology.pinning_reason or topo.UNAVAILABLE_WORD}"
-        values = self.store.values
-        chosen = values.threads if topo.normalize_mode(values.mode) == "threads" else values.cores
-        _effective, repaired = self.effective()
-        if repaired:
-            local = (
-                "The saved choice takes a core the system keeps, so a run uses the "
-                "default cores instead; the run pin row shows that pin."
+            reason = self.topology.pinning_reason or topo.UNAVAILABLE_WORD
+            return f"Pinning stays off. {reason.rstrip('.')}."
+        if self.is_auto():
+            return (
+                "Auto keeps the mask the system or Process Lasso set; no pin flag is "
+                "sent. Selecting a thread switches to custom. The auto key returns to "
+                "auto and clears the pin."
             )
-        elif topo.takes_system_core(self.topology, values.mode, chosen):
-            local = (
-                "This choice takes a core the system keeps; a run uses the last cores "
-                "instead, as the recorded fast run did."
-            )
-        elif values.mode == "threads":
-            local = (
-                "Logical processors are pinned as chosen; SMT siblings are allowed "
-                "in this mode."
-            )
-        else:
-            local = "One thread per chosen physical core; SMT siblings are never used."
-        return f"{self.GLOBAL_NOTE} {local}"
+        return (
+            "Custom pins exactly these logical processors with --cpu-threads. The auto "
+            "key returns to auto, which keeps the system mask. Enter opens the thread "
+            "grid; the core action there selects or clears every thread of one core."
+        )
 
     # --- edit ----------------------------------------------------------
-    def save_selection(self, mode: str, cores, threads) -> None:
-        selection = topo.resolve_selection(self.topology, mode, cores, threads)
-        self.store.set_selection(selection.mode, selection.cores, selection.threads)
+    def save_mask(self, logical) -> None:
+        mask = sorted({int(thread) for thread in logical})
+        if not mask:
+            mask = list(default_logical(self.topology))
+        self.store.set_pin(mask)
         self.reload()
+
+    def set_auto(self) -> None:
+        """Kind auto: no pin flag; keep the last mask only to show it."""
+        keep = self.remembered_mask() or default_logical(self.topology)
+        self.store.set_pin_selection(
+            pin_selection.PinSelection(kind=pin_selection.KIND_AUTO, logical=keep)
+        )
+        self.reload()
+
+    def save_selection(self, mode: str, cores, threads) -> None:  # noqa: ANN001
+        """The page's save entry: auto, else a logical list, else the cores."""
+        if str(mode or "").strip().lower() == "auto":
+            self.set_auto()
+            return
+        if threads:
+            self.save_mask(threads)
+            return
+        self.save_mask(primary_of_cores(self.topology, cores))
 
     def cycle_mode(self) -> str:
-        values = self.store.values
-        current = topo.normalize_mode(values.mode)
-        index = topo.MODES.index(current)
-        mode = topo.MODES[(index + 1) % len(topo.MODES)]
-        selection = topo.resolve_selection(self.topology, mode, values.cores, values.threads)
-        self.store.set_selection(mode, selection.cores, selection.threads)
-        self.reload()
-        return mode
+        """Kept for the page's key path: return to auto, the shipped choice."""
+        self.set_auto()
+        return "auto"
 
-    def set_mode(self, mode: str) -> str:
-        values = self.store.values
-        selection = topo.resolve_selection(self.topology, mode, values.cores, values.threads)
-        self.store.set_selection(selection.mode, selection.cores, selection.threads)
-        self.reload()
-        return selection.mode
+    def set_mode(self, mode: str) -> str:  # noqa: ANN001 - legacy page entry
+        chosen = str(mode or "").strip().lower()
+        if chosen == "all":
+            self.save_mask(all_threads(self.topology))
+        elif chosen in ("", "auto"):
+            self.set_auto()
+        else:
+            self.save_mask(self.logical_mask())
+        return "auto" if chosen in ("", "auto") else "threads"
 
     def reset_default(self) -> None:
-        self.save_selection("auto", (), ())
-
-    def toggle_core(self, index: int) -> None:
-        selection = self.selection()
-        if selection.mode not in ("cores", "auto", "all"):
-            selection = topo.resolve_selection(self.topology, "cores", selection.cores, ())
-        chosen = set(selection.cores)
-        if index in chosen:
-            chosen.discard(index)
-        elif len(chosen) < topo.core_cap(self.topology):
-            chosen.add(index)
-        self.save_selection("cores", tuple(sorted(chosen)), ())
+        if self.topology.pinning_available:
+            self.set_auto()
 
     def toggle_thread(self, thread: int) -> None:
-        selection = self.selection()
-        chosen = set(selection.threads) if selection.mode == "threads" else set()
+        chosen = set(self.logical_mask())
         if thread in chosen:
             chosen.discard(thread)
         else:
             chosen.add(thread)
-        self.save_selection("threads", (), tuple(sorted(chosen)))
+        self.save_mask(sorted(chosen))
+
+    def toggle_core(self, index: int) -> None:
+        """Select every thread of one core, or clear them all; one mask either way."""
+        core = next((item for item in self.topology.cores if item.index == index), None)
+        if core is None:
+            return
+        chosen = set(self.logical_mask())
+        if set(core.threads) <= chosen:
+            chosen -= set(core.threads)
+        else:
+            chosen.update(core.threads)
+        self.save_mask(sorted(chosen))
 
     def open_picker(self, app, on_save=None) -> None:  # noqa: ANN001 - Textual app
-        """Open the picker; ``on_save`` writes the answer, never this panel.
-
-        The panel only holds the topology.  Saving is the page's job, because
-        the page owns the file the run reads (settings.json).
-        """
-        selection = self.selection()
+        """Open the thread grid; ``on_save`` writes the answer, never this panel."""
         app.push_screen(
-            CpuPicker(self.topology, selection),
+            CpuPicker(self.topology, self.remembered_mask(), self.kind()),
             lambda answer: self._picked(answer, on_save),
         )
 
@@ -234,87 +300,60 @@ class CpuPanel(Section):
         if callable(on_save):
             on_save(mode, list(cores), list(threads))
             return
-        self.store.set_selection(mode, cores, threads)
-        self.reload()
+        self.save_selection(mode, cores, threads)
 
     # --- paint ----------------------------------------------------------
     def compose(self) -> ComposeResult:
         yield from self.header()
+        yield KvRow("state", "-", value_id="settings-cpu-kind")
         yield KvRow("in use", "-", value_id="settings-cpu-use")
-        yield KvRow("mode", "-", value_id="settings-cpu-mode", kind="choice")
+        yield KvRow("selection", "-", value_id="settings-cpu-selection")
         yield KvRow("run pin", "-", value_id="settings-cpu-flag")
-        yield KvRow("system", "-", value_id="settings-cpu-reserve")
-        yield KvRow("limit", "-", value_id="settings-cpu-limit")
+        yield KvRow("cores", "-", value_id="settings-cpu-cores")
         yield KvRow("source", "-", value_id="settings-cpu-source")
         yield Static("", id="settings-cpu-map", classes="cpu-map", markup=False)
         yield Static("", id="settings-cpu-note", classes="cpu-note", markup=False)
 
     def row_texts(self) -> dict[str, tuple[str, str]]:
         """Every row as ``value, note``: the choice alone, the facts beside it."""
+        mask = self.logical_mask()
         selection = self.selection()
-        effective, repaired = self.effective()
-        total = (
-            self.topology.thread_count
-            if selection.mode == "threads"
-            else self.topology.core_count
+        auto = self.is_auto()
+        changed = "changed, not saved" if self.store.is_changed("pin") else ""
+        kind = "auto" if auto else "custom"
+        kind_note = (
+            "keeps the system or Process Lasso mask; no pin flag"
+            if auto
+            else "sends one --cpu-threads mask to every launcher"
         )
-        count = len(selection.threads) if selection.mode == "threads" else len(selection.cores)
-        logical = self.logical_text(selection)
-        cap = topo.core_cap(self.topology)
-        defaults = self.store.defaults()
-        changed = (
-            "changed, not saved"
-            if self.store.is_changed("mode", "cores", "threads")
-            else ""
-        )
-        use = f"{count} of {total} " + ("threads" if selection.mode == "threads" else "cores")
-        mode_note = " - ".join(
-            part
-            for part in (
-                changed,
-                f"default {MODE_TEXT.get(defaults.mode, defaults.mode)}",
-                "enter steps auto, all, fixed cores, fixed threads",
+        if auto:
+            use = "no pin"
+            use_note = (
+                f"{self.topology.thread_count} logical processors allowed; "
+                "the system sets the mask"
             )
-            if part
-        )
-        reserve = self.reserved_cores()
-        if reserve:
-            reserve_text = (
-                f"cores {', '.join(str(index) for index in reserve)} stay free"
-            )
-            reserve_note = (
-                "the OS, driver and lab use them; a pin there is replaced by the default cores"
-            )
+            selected = "kept by the system"
+            selected_note = "the grid shows every allowed processor, read only"
+            pin = "no pin (auto)"
+            pin_note = "the engine keeps the mask it already has"
         else:
-            reserve_text = "none on this CPU"
-            reserve_note = "too few cores to keep two for the system"
-        if repaired:
-            pin_note = (
-                "the saved choice takes a system core; the run uses the default cores "
-                "instead (one thread per core)"
-            )
-        else:
+            use = f"{len(mask)} of {self.topology.thread_count} threads"
+            use_note = "logical processors selected"
+            selected = self.logical_text()
+            selected_note = "the saved logical mask"
+            pin = selection.flag_text or "no pin"
             pin_note = "added to every run; replaces the launcher's own --threads"
+        use_note = changed or use_note
+        cores = (
+            f"{self.topology.core_count} physical cores, "
+            f"{self.topology.thread_count} logical threads"
+        )
         return {
-            "settings-cpu-use": (
-                use,
-                (f"logical {logical} - " if logical else "") + "one thread per physical core",
-            ),
-            "settings-cpu-mode": (MODE_TEXT.get(selection.mode, selection.mode), mode_note),
-            "settings-cpu-flag": (
-                effective.flag_text or "no pin",
-                pin_note,
-            ),
-            "settings-cpu-reserve": (reserve_text, reserve_note),
-            "settings-cpu-limit": (
-                f"{cap} cores max"
-                + (
-                    f", {topo.thread_cap(self.topology)} threads max"
-                    if selection.mode == "threads"
-                    else ""
-                ),
-                "80% of cores, 2 cores left for the system",
-            ),
+            "settings-cpu-kind": (kind, kind_note),
+            "settings-cpu-use": (use, use_note),
+            "settings-cpu-selection": (selected, selected_note),
+            "settings-cpu-flag": (pin, pin_note),
+            "settings-cpu-cores": (cores, topo.platform_note()),
             "settings-cpu-source": (self.source_text(), ""),
         }
 
@@ -345,4 +384,12 @@ class CpuPanel(Section):
         self.reload()
 
 
-__all__ = ["CATEGORY", "CpuPanel", "MODE_TEXT"]
+__all__ = [
+    "CATEGORY",
+    "CpuPanel",
+    "DEFAULT_CORE_COUNT",
+    "PinView",
+    "all_threads",
+    "default_logical",
+    "primary_of_cores",
+]

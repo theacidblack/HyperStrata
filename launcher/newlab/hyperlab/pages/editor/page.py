@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Vertical
 from textual.widgets import Static
 
 from hyperlab import keymap
@@ -41,9 +41,9 @@ KEEP_ON_RESET = (
 
 class EditorPage(LabPage):
     PAGE_NAME = "Editor"
-    #: The flag table scrolls itself and draws its own scrollbar, so the
-    #: shell's "N rows below" row would only repeat it and cover one flag.
-    hides_scroll_hint = True
+    # The flag table scrolls inside the page; the shell's scroll row says how
+    # many rows are below, so nothing is off-screen without a word about it.
+    #
     # The shell owns w/s as movement on every page.  The editor's own key table
     # still lists s as save, which would shadow that; Ctrl+S and Esc are the
     # save keys here, so s stays Down like the footer says.
@@ -66,9 +66,6 @@ class EditorPage(LabPage):
     def compose(self) -> ComposeResult:
         from .panels.flag_list.panel import FlagListPanel as _FlagListPanel
 
-        with Horizontal(classes="page-head"):
-            yield Static("Model editor", classes="title")
-            yield Static("", id="editor-state", classes="subtitle")
         with Vertical(id="editor-body"):
             yield _FlagListPanel()
         yield Static("", id="editor-status", classes="editor-status")
@@ -157,9 +154,9 @@ class EditorPage(LabPage):
             panel.show(None)
             return
         if self._dirty():
-            state.update(f"{row.get('name') or '--'}   UNSAVED CHANGES   Ctrl+S or Esc saves")
+            state.update(f"{row.get('name') or '--'}   unsaved")
         else:
-            state.update(f"{row.get('name') or '--'}   saved {row.get('saved') or 'not yet'}")
+            state.update(f"{row.get('name') or '--'}   saved {row.get('saved') or ''}".rstrip())
         panel.show(row)
         self._update_status()
         self._update_hint()

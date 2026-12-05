@@ -1,15 +1,14 @@
-"""The launcher list: CAPS header, one row per model, the selected bar.
+"""The launcher list: one row per launcher, one glyph state, one cursor bar.
 
 The list keeps its own window.  The page owns the keys; this panel only paints
 the rows it was given, so a resize or a new set of states never moves the
-cursor by itself.  The name column takes the slack so a model name is never
-cut at 120 columns.
+cursor by itself.  The row is identified by its launcher title; the GGUF file
+lives in the detail block, never as a second copy of the name.
 """
 
 from __future__ import annotations
 
 import textwrap
-from typing import Any
 
 from textual.app import ComposeResult
 from textual.containers import Vertical
@@ -20,7 +19,7 @@ from rich.text import Text
 from hyperlab.components import EmptyState
 from hyperlab.tokens import palette
 
-from ...rows import LauncherRow
+from ...rows import LauncherRow, state_marks
 
 NO_ROWS = (
     "no launcher yet\n"
@@ -29,89 +28,40 @@ NO_ROWS = (
     "to add a model folder, press o on Models"
 )
 
-STATE_WIDTH = 9
-PICS_WIDTH = 4
+STATE_WIDTH = 12
 MARKER_WIDTH = 4
 # The body rows above the first launcher: the CAPS line and the column head.
 LEAD_ROWS = 2
-STATE_WORDS = {
-    "ready": "file ok",
-    "stopped": "file ok",
-    "failed": "failed",
-    "missing file": "no file",
-    "not ready": "not ready",
-    "loading": "running",
-    "prefill": "running",
-    "answering": "running",
-}
+SECTION_LABEL = "LAUNCHERS"
+COLUMN_LABEL = "LAUNCHER"
+EMPTY_MARKER = "    "
+CURSOR_MARKER = "\u258c   "
+RUNNING_MARKER = "  * "
 
 
 def _display_state(row: LauncherRow) -> str:
-    if row.running:
-        return "running"
-    return STATE_WORDS.get(row.state, "not ready")
+    """The state cell: one glyph and one word, never a bare colour."""
+    glyph, word, _role = state_marks(row)
+    return f"{glyph} {word}"
 
 
 def _display_title(row: LauncherRow) -> str:
-    """The model's own name; pictures are named in their own column."""
+    """The launcher's own name; the GGUF file belongs to the detail block."""
     return row.title
 
 
-def _file_name(model: dict[str, Any]) -> str:
-    """The GGUF file's own name; the one thing that tells two rows apart."""
-    raw = str(model.get("gguf") or "").strip()
-    if not raw:
-        return ""
-    name = raw.replace("\\", "/").rsplit("/", 1)[-1]
-    return name
-
-
-def _display_label(row: LauncherRow) -> str:
-    """The file name first, then the title when it says something else.
-
-    Two launchers can carry the same title while pointing at different quants,
-    so the title alone cannot be picked.  The file name is the identity; the
-    title follows only when it adds a different word.
-    """
-    name = _file_name(row.model or {})
-    title = _display_title(row)
-    if not name:
-        return title
-    stem = name[:-5] if name.lower().endswith(".gguf") else name
-    if title.strip().lower() in (name.lower(), stem.lower()):
-        return name
-    return f"{name}  {title}"
-
-
-def _vision_word(row: LauncherRow) -> str:
-    """Pictures on, off, or -- when no projector is paired at all."""
-    model = row.model or {}
-    mmproj = str(model.get("mmproj") or "")
-    if not mmproj:
-        return "--"
-    on = model.get("vision")
-    if isinstance(on, str):
-        on = on.strip().lower() in ("on", "true", "1", "yes")
-    return "on" if on else "off"
-
-
 def _fit_end(text: str, width: int) -> str:
+    """Tail ellipsis, backed up to a word boundary that sits within 6 cells."""
     text = str(text)
     if len(text) <= width:
         return text
-    return text[: max(0, width - 1)] + "\u2026"
-
-
-def _fit_middle(text: str, width: int) -> str:
-    """Keep both ends: model names share a prefix and the quant sits at the end."""
-    text = str(text)
-    if len(text) <= width:
-        return text
-    if width <= 3:
-        return text[: max(0, width)]
-    head = (width - 1) // 2
-    tail = width - 1 - head
-    return text[:head] + "\u2026" + (text[-tail:] if tail else "")
+    if width <= 1:
+        return "\u2026"[: max(0, width)]
+    cut = text[: width - 1]
+    boundary = max(cut.rfind(" "), cut.rfind("-"), cut.rfind("_"))
+    if boundary > 0 and boundary >= len(cut) - 6:
+        cut = cut[:boundary]
+    return cut + "\u2026"
 
 
 def _wrap(text: str, width: int) -> list[str]:
@@ -198,7 +148,8 @@ class LauncherListPanel(Vertical):
         row = self.current()
         if row is None:
             return False
-        return _display_state(row) not in ("file ok", "running")
+        _glyph, word, _role = state_marks(row)
+        return word not in ("running", "ready")
 
     def _layout(self, width: int, body: int) -> tuple[int, list[str]]:
         """Rows the list can show, and the wrapped reason under them.
@@ -215,56 +166,44 @@ class LauncherListPanel(Vertical):
 
     # --- painting ------------------------------------------------------
     def _longest_label(self) -> int:
-        return max((len(_display_label(row)) for row in self.rows), default=0)
+        return max((len(_display_title(row)) for row in self.rows), default=0)
 
     def _title_width(self, width: int) -> int:
-        # The label carries the file name, so it takes every column the fixed
-        # fields leave; cutting it at half the screen hid the quant suffix
-        # that tells two otherwise identical rows apart.
-        room = max(8, width - MARKER_WIDTH - 2 - PICS_WIDTH - 2 - STATE_WIDTH)
+        # The title is the row's identity: it takes every column the fixed
+        # fields leave.  It ends in one ellipsis, never a cut inside a word.
+        room = max(8, width - MARKER_WIDTH - 2 - STATE_WIDTH)
         return min(room, max(8, self._longest_label()))
 
     def _section_line(self, width: int, window: str = "") -> str:
         note = f"  {self.note}" if self.note else ""
-        line = "  MODELS" + note
+        line = f"  {SECTION_LABEL}" + note
         if window:
             trial = f"{line}  {window}"
             if len(trial) <= width:
                 return trial
-            line = f"  MODELS  {window}"
+            line = f"  {SECTION_LABEL}  {window}"
         return line[:width]
 
     def _header(self, width: int) -> str:
         title_width = self._title_width(width)
         return (
-            "    "
-            + "MODEL FILE".ljust(title_width)
-            + "  "
-            + "PICS".ljust(PICS_WIDTH)
+            EMPTY_MARKER
+            + COLUMN_LABEL.ljust(title_width)
             + "  "
             + "STATE".ljust(STATE_WIDTH)
         )
 
     def _row_text(self, row: LauncherRow, width: int, selected: bool = False) -> str:
         title_width = self._title_width(width)
-        title = _fit_middle(_display_label(row), title_width)
-        pics = _vision_word(row).ljust(PICS_WIDTH)
+        title = _fit_end(_display_title(row), title_width)
         state = _fit_end(_display_state(row), STATE_WIDTH)
         if selected:
-            marker = "  > "
+            marker = CURSOR_MARKER
         elif row.running:
-            # Legacy: a running row keeps its star when the cursor is elsewhere.
-            marker = "  * "
+            marker = RUNNING_MARKER
         else:
-            marker = "    "
-        return (
-            marker
-            + title.ljust(title_width)
-            + "  "
-            + pics
-            + "  "
-            + state.ljust(STATE_WIDTH)
-        )
+            marker = EMPTY_MARKER
+        return marker + title.ljust(title_width) + "  " + state.ljust(STATE_WIDTH)
 
     # --- the mouse -----------------------------------------------------
     def index_at(self, local_y: int) -> int | None:
@@ -343,7 +282,7 @@ class LauncherListPanel(Vertical):
         return _wrap(text, width) or [""]
 
     def build_rich(self, width: int | None = None, body: int | None = None) -> list[Text]:
-        """The same rows, with the selected one as a full-width accent bar."""
+        """The same rows; the cursor is one accent bar, not a painted row."""
         if width is None or body is None:
             measured_width, measured_body = self.geometry()
             width = width or measured_width
@@ -355,11 +294,14 @@ class LauncherListPanel(Vertical):
         room = self._layout(width, body)[0]
         selected_line = 2 + (self.selected - self.window_start(room))
         theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
-        accented = f"bold {palette.colour(theme, 'accent')}"
+        accent = palette.colour(theme, "accent")
+        tint = palette.colour(theme, "sel-bg")
         for index, line in enumerate(lines):
             text = Text(line.ljust(width) if index < body else line)
             if self.rows and index == selected_line and 2 <= index < len(lines):
-                text = Text(line.ljust(width), style=accented)
+                # The bar is the signal; the tint is only a hint behind the words.
+                text.stylize(accent, 0, 1)
+                text.stylize(f"on {tint}", 1, width)
             rich.append(text)
         return rich
 

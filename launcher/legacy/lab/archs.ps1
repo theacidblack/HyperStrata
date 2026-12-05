@@ -173,7 +173,7 @@ $script:ArchTable = @(
         PresetAliases = @()
         KvFormats = @("q4_0", "q8_0", "fp16")
         CacheBias = $false
-        Mtp = $false
+        Mtp = $true
         Batch = $true
         Draft = @("mtp")
         Vision = $false
@@ -182,8 +182,8 @@ $script:ArchTable = @(
         GdnMma = $true
         RamExperts = "-1"
         TailSkip = "2"
-        Window = "8"
-        Lookup = "2"
+        Window = "3"
+        Lookup = "0"
         AttnRequant = ""
         LoopBf16 = ""
         Refused = @()
@@ -192,7 +192,7 @@ $script:ArchTable = @(
             @{ Pattern = '(?i)qwen4'; Preset = "qwen4" }
         )
         Blurbs = @{
-            "qwen4" = ": Qwen4 35B A3B, hybrid GDN/attention, MTP drafter pending (phase 8)"
+            "qwen4" = ": Qwen4 35B A3B, hybrid GDN/attention, MTP on, two guesses a round"
         }
         MatchWords = @("qwen4")
         Flags = @{}

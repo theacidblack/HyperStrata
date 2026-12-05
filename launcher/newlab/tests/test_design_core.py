@@ -27,7 +27,7 @@ from hyperlab.components.status_chip import (  # noqa: E402
     StatusChip,
 )
 from hyperlab.components.empty_state import EmptyState  # noqa: E402
-from hyperlab.tokens import breakpoints, motion  # noqa: E402
+from hyperlab.tokens import breakpoints, motion, palette  # noqa: E402
 from hyperlab.tokens.type import TYPE_CLASS, TYPE_SCALE, TYPE_STYLE  # noqa: E402
 
 LAB = NEWLAB_DIR / "hyperlab"
@@ -201,6 +201,25 @@ def test_every_supported_size_is_a_named_width_class() -> None:
 
 
 # --- the small window ------------------------------------------------------
+def test_the_terminal_canvas_shows_on_every_page_and_theme() -> None:
+    async def check() -> None:
+        app = HyperLab(splash=False, onboarding=False)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            for theme in palette.THEME_ORDER:
+                app.apply_theme(theme, save=False)
+                await pilot.pause()
+                assert app.styles.background.a == 0, theme
+                assert app.screen.styles.background.a == 0, theme
+                for page in PAGES:
+                    app.action_show_page(page)
+                    await pilot.pause()
+                    assert app.screen.styles.background.a == 0, (theme, page)
+            stop_shell_timers(app)
+
+    run(check())
+
+
 def test_every_owned_page_fits_and_keeps_its_footer_at_80x24() -> None:
     async def check() -> None:
         app = HyperLab(splash=False, onboarding=False)

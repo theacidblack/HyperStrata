@@ -188,7 +188,9 @@ def page_for(svc: ServerService) -> LaunchersPage:
 # --------------------------------------------------------------------------
 # Row states and reasons
 # --------------------------------------------------------------------------
-def test_each_row_carries_a_state_and_a_reason(tmp_path: Path) -> None:
+def test_each_row_carries_an_honest_state_and_a_reason_only_when_needed(
+    tmp_path: Path,
+) -> None:
     lab = make_lab(tmp_path)
     good = str(tmp_path / "model.gguf")
     write_gguf(tmp_path / "loop.gguf", "inkling2_loop")
@@ -206,14 +208,15 @@ def test_each_row_carries_a_state_and_a_reason(tmp_path: Path) -> None:
     rows = {row.id: row for row in build_rows(svc)}
 
     assert rows["qwen-test"].state == "ready"
-    assert rows["qwen-test"].reason
+    # A ready row needs no sentence: the state word already said it.
+    assert rows["qwen-test"].reason == ""
     assert rows["gone"].state == "missing file"
     assert "not there" in rows["gone"].reason
     assert rows["bad"].state == "not ready"
     assert rows["bad"].reason
     # inkling2_loop is the same family in its loop layout; it runs.
     assert rows["loop"].state == "ready"
-    assert rows["loop"].reason
+    assert rows["loop"].reason == ""
 
 
 def test_a_half_made_launcher_names_the_key_that_opens_its_editor(
@@ -574,15 +577,25 @@ def test_the_page_renders_at_120x36_and_80x24(tmp_path: Path) -> None:
             assert all(len(line) <= live_width for line in live_lines)
             text = "\n".join(live_lines)
             if width >= 100:
-                assert "ENGINE" in text and "SERVER" in text and "PROFILE" in text
-                assert "LIVE" in text
+                # The detail block is about the selected launcher, not the
+                # whole machine: its file and run facts, no Build/Server copy.
+                assert "qwen-test" in text
+                assert "file" in text and "ctx" in text and "kv" in text
+                assert "ENGINE" not in text
+                assert "SERVER" not in text
+                assert "PROFILE" not in text
+            else:
+                shown = [line for line in live_lines if line.strip()]
+                assert len(shown) == 1, live_lines
             assert page.query_one("#launchers-note") is not None
 
     run(check((120, 36)))
     run(check((80, 24)))
 
 
-def test_the_legacy_sections_are_in_order(tmp_path: Path) -> None:
+def test_the_detail_block_names_the_selected_launcher_and_its_run_facts(
+    tmp_path: Path,
+) -> None:
     lab = make_lab(tmp_path)
     svc, _events, _calls = service(lab)
     assert svc.start().ok
@@ -596,20 +609,22 @@ def test_the_legacy_sections_are_in_order(tmp_path: Path) -> None:
             await pilot.pause()
             width, body = page.list_panel.geometry()
             left = "\n".join(page.list_panel.build_lines(width, body))
-            assert left.lstrip().startswith("MODELS")
-            assert "MODEL" in left and "STATE" in left
+            assert left.lstrip().startswith("LAUNCHERS")
+            assert "LAUNCHER" in left and "STATE" in left
             live_width, live_body = page.live_panel.geometry()
             live = page.live_panel.build_lines(live_width, live_body)
-            titles = [line.strip() for line in live]
-            positions = [titles.index(name) for name in ("ENGINE", "SERVER", "PROFILE")]
-            assert positions == sorted(positions)
-            if "LIVE" in titles:
-                assert titles.index("LIVE") > titles.index("PROFILE")
+            text = "\n".join(live)
+            # The selected launcher's own facts, in the order the eye needs.
+            assert text.index("qwen-test") < text.index("ctx")
+            assert "ctx" in text and "q4_0" in text
+            assert "file" in text and "model.gguf" in text
+            if "tok/s" in text:
+                assert text.index("ctx") < text.index("tok/s")
 
     run(check())
 
 
-def test_full_model_name_fits_and_the_right_block_has_three_sections(tmp_path: Path) -> None:
+def test_a_long_title_is_the_identity_and_is_never_cut_mid_word(tmp_path: Path) -> None:
     long_name = "Qwen3.8-KAT-AgentWorld-35B-A3B-Coder-Q4_K_M"
     model = tmp_path / "model.gguf"
     write_gguf(model, "qwen35moe", name=long_name)
@@ -625,21 +640,20 @@ def test_full_model_name_fits_and_the_right_block_has_three_sections(tmp_path: P
             width, body = page.list_panel.geometry()
             lines = page.list_panel.build_lines(width, body)
             text = "\n".join(lines)
-            # The row is identified by its file.  The title follows, and when
-            # the column is too narrow the middle is cut, never the quant tail.
-            assert "model.gguf" in text, lines
-            assert "Q4_K_M" in text, lines
-            assert lines[0].strip().startswith("MODELS"), lines
+            # The launcher title is the identity; the file lives in the detail.
+            assert long_name in text, lines
+            assert "model.gguf" not in text, lines
+            assert lines[0].strip().startswith("LAUNCHERS"), lines
             assert "1 of 1 files ok" in lines[0], lines
-            assert lines[1].startswith("    MODEL")
-            assert "MODEL FILE" in lines[1]
+            assert lines[1].startswith("    LAUNCHER")
+            assert "STATE" in lines[1]
             # A ready selection does not repeat its reason under the list.
             assert not any(line.startswith("reason") for line in lines)
             live_width, live_body = page.live_panel.geometry()
             live = page.live_panel.build_lines(live_width, live_body)
-            titles = [line.strip() for line in live]
-            positions = [titles.index(name) for name in ("ENGINE", "SERVER", "PROFILE")]
-            assert positions == sorted(positions)
+            detail = "\n".join(live)
+            assert "model.gguf" in detail, detail
+            assert "file" in detail, detail
             assert not any("samples" in line for line in live)
             # The page's keys now live in the shell's footer, one source.
             from hyperlab import keymap
@@ -667,9 +681,13 @@ def test_an_empty_log_reads_n_a_never_zero(tmp_path: Path) -> None:
             width, body = page.live_panel.geometry()
             lines = page.live_panel.build_lines(width, body)
             text = "\n".join(lines)
-            assert "no model loaded" in text
+            # No run yet: the detail names the launcher, it does not invent a
+            # second server block or a zero rate.
+            assert "qwen-test" in text, text
+            assert "ready" in text, text
+            assert "no model loaded" not in text
             assert " 0 tok/s" not in text
-            assert "LIVE" not in text
+            assert "tok/s" not in text
 
     run(check())
 
@@ -944,7 +962,8 @@ def test_the_profile_line_reads_this_models_own_engine_log(tmp_path: Path) -> No
             await pilot.pause()
             width, body = page.live_panel.geometry()
             text = "\n".join(page.live_panel.build_lines(width, body))
-            assert "last run  profile: wrote 48 layers x 128 experts" in text
+            assert "last run" in text
+            assert "profile: wrote 48 layers" in text, text
             assert "the log has no profile line" not in text
 
     run(check())
@@ -1523,7 +1542,7 @@ def test_delete_on_the_launcher_row_asks_through_the_shell_key(tmp_path: Path) -
 # --------------------------------------------------------------------------
 # Repair wave: file-state words, a row count and a list that never blanks
 # --------------------------------------------------------------------------
-def test_the_list_says_files_ok_and_names_the_rows_it_shows(tmp_path: Path) -> None:
+def test_the_list_says_glyph_state_and_names_the_rows_it_shows(tmp_path: Path) -> None:
     good = str(tmp_path / "model.gguf")
     write_gguf(tmp_path / "model.gguf", "qwen35moe")
     rows = [_row(f"m{index}", good, f"Model {index}") for index in range(8)]
@@ -1538,11 +1557,14 @@ def test_the_list_says_files_ok_and_names_the_rows_it_shows(tmp_path: Path) -> N
             await pilot.pause()
             lines = page.list_panel.build_lines(60, 6)
             head = lines[0]
-            assert head.strip().startswith("MODELS"), head
+            text = "\n".join(lines)
+            assert head.strip().startswith("LAUNCHERS"), head
             assert "8 of 8 files ok" in head, head
             assert "rows 1-4 of 8" in head, head
-            assert "file ok" in "\n".join(lines), lines
-            assert "ready" not in "\n".join(lines), lines
+            # A state is one glyph and one word: never the old "file ok".
+            assert "+ ready" in text, lines
+            assert "file ok" not in text, lines
+            assert "STATE" in lines[1], lines
 
     run(check())
 
@@ -1613,9 +1635,10 @@ def test_launchers_draw_the_list_and_the_summary_at_tab_level(tmp_path: Path) ->
                 text = "\n".join(
                     strip.text.rstrip() for strip in app.screen._compositor.render_strips()
                 )
-                assert "MODELS" in text, text
+                assert "LAUNCHERS" in text, text
                 assert "Model 0" in text, text
-                assert "SERVER" in text, text
+                assert "ctx" in text, text
+                assert "SERVER" not in text, text
         finally:
             server_module._SERVICE = old
 
@@ -1684,7 +1707,7 @@ def test_a_blocked_row_keeps_its_reason_under_the_rows_and_never_clips_it(
             await pilot.pause()
             width, body = page.list_panel.geometry()
             lines = page.list_panel.build_lines(width, body)
-            assert lines[2].lstrip().startswith(">"), lines[:4]
+            assert lines[2].lstrip().startswith("\u258c"), lines[:4]
             # Directly under the single blocked row, not pinned to the bottom.
             assert lines[3].startswith("reason"), lines[:6]
             reason = " ".join(line.strip() for line in lines[3:] if line.strip())
@@ -1793,7 +1816,7 @@ def test_the_live_panel_wraps_its_notes_and_names_the_rate_once(tmp_path: Path) 
             lines = page.live_panel.build_lines(width, body)
             text = "\n".join(lines)
             assert "\u2026" not in text, text
-            assert "not created yet; written after a run" in text, text
+            assert "no profile line yet" in text, text
             assert "tok/s 81.3" in text, text
             assert "81.3 tok/s" not in text, text
             assert all(len(line) <= width for line in lines), lines
@@ -1842,3 +1865,73 @@ def test_a_failed_row_keeps_the_failed_word_and_its_reason(tmp_path: Path) -> No
             assert "exited" in reason, reason
 
     run(check())
+
+
+# --------------------------------------------------------------------------
+# Design contract 2026-12-04: title identity, glyph state, compact detail
+# --------------------------------------------------------------------------
+def test_every_state_paints_one_glyph_and_one_word(tmp_path: Path) -> None:
+    from hyperlab.pages.launchers.rows import state_marks
+
+    good = str(tmp_path / "model.gguf")
+    write_gguf(tmp_path / "model.gguf", "qwen35moe")
+    lab = make_lab(
+        tmp_path,
+        [
+            _row("qwen-test", good, "Qwen test"),
+            _row("gone", str(tmp_path / "gone.gguf"), "Gone"),
+        ],
+    )
+    (lab.run_dir / "qwen-test.json").write_text("{}", encoding="utf-8")
+    svc, _events, _calls = service(lab)
+    rows = {row.id: row for row in build_rows(svc)}
+
+    assert state_marks(rows["gone"]) == ("-", "no file", "warn")
+    # The last run stopped: a word, not the old "file ok".
+    assert state_marks(rows["qwen-test"]) == ("o", "stopped", "muted")
+
+    assert svc.start().ok
+    rows = {row.id: row for row in build_rows(svc)}
+    assert state_marks(rows["qwen-test"])[:2] == ("*", "running")
+
+
+def test_a_long_title_ends_at_a_word_boundary(tmp_path: Path) -> None:
+    from hyperlab.pages.launchers.panels.launcher_list.panel import _fit_end
+
+    fitted = _fit_end("Qwen3.8-KAT-AgentWorld-35B-A3B-Coder-Q4_K_M", 16)
+    assert len(fitted) <= 16
+    assert fitted.endswith("\u2026")
+    # The cut lands on a separator, not inside a token.
+    assert fitted == "Qwen3.8-KAT\u2026", fitted
+
+
+def test_at_80x24_the_list_keeps_every_row_and_the_detail_is_one_line(
+    tmp_path: Path,
+) -> None:
+    good = str(tmp_path / "model.gguf")
+    write_gguf(tmp_path / "model.gguf", "qwen35moe")
+    rows = [_row(f"m{index}", good, f"Model {index}") for index in range(10)]
+    lab = make_lab(tmp_path, rows)
+    svc, _events, _calls = service(lab)
+    page = page_for(svc)
+
+    async def check() -> None:
+        async with mount(page, (80, 24)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            width, body = page.list_panel.geometry()
+            text = "\n".join(page.list_panel.build_lines(width, body))
+            for index in range(10):
+                assert f"Model {index}" in text, text
+            live_width, live_body = page.live_panel.geometry()
+            shown = [
+                line
+                for line in page.live_panel.build_lines(live_width, live_body)
+                if line.strip()
+            ]
+            assert len(shown) == 1, shown
+            assert "Model 0" in shown[0], shown
+
+    run(check())
+

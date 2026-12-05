@@ -1,9 +1,19 @@
-"""The right block, as dashboard.ps1 lays it out: ENGINE, SERVER, PROFILE, LIVE."""
+"""The detail block: the selected launcher, then its live speed and heat.
+
+The page's job is the list; this block answers only what a row cannot: the file
+behind the selected launcher, its run settings, and - while it runs - its own
+speed and the machine's heat.  The old ENGINE, SERVER and PROFILE blocks are
+gone: Build owns the engine facts and Server owns the run; repeating them here
+made 43% of the page carry another tab's work.
+
+The four sensors stay here for now because Server reads them on its own page
+but does not yet show the same compact meter; when it does, delete ``_live_lines``
+and the meters move with it.
+"""
 
 from __future__ import annotations
 
 import textwrap
-from datetime import datetime
 from pathlib import Path
 
 from rich.text import Text
@@ -17,7 +27,20 @@ from hyperlab.services.live import LiveReading, rate_text, spark
 from hyperlab.services.sensors import CpuInfo, GpuInfo, HeatSnapshot
 from hyperlab.tokens import palette
 
-STATE_WIDTH = 9
+from ...rows import (
+    LauncherRow,
+    draft_word,
+    file_name,
+    pictures_word,
+    short_context,
+    state_marks,
+)
+
+LABEL_WIDTH = 10
+TRACK_CELLS = 12
+# Below this page width the block folds to one summary line and the list keeps
+# the whole height (owner minimum 80x24).
+NARROW_COLUMNS = 100
 
 
 def profile_rel_text(model: dict) -> str:
@@ -40,19 +63,6 @@ class LivePanel(Vertical):
         width: 1fr;
         overflow: hidden;
     }
-    LivePanel .section {
-        height: 1;
-        padding-left: $space-2;
-        color: $on-surface;
-        text-style: bold;
-    }
-    LivePanel .section-gap {
-        height: 1;
-    }
-    LivePanel .note {
-        height: auto;
-        color: $on-surface-variant;
-    }
     """
 
     def __init__(self) -> None:
@@ -64,7 +74,11 @@ class LivePanel(Vertical):
         self.engine_file: Path | None = None
         self.logs_dir: Path | None = None
         self.model: dict | None = None
+        self.row: LauncherRow | None = None
         self.elapsed = ""
+        self.compact = False
+        # (path, mtime, last profile line): a log is read once, not per tick.
+        self._last_run_cache: tuple[str, float, str] | None = None
 
     def compose(self) -> ComposeResult:
         yield Static("", id="live-body")
@@ -80,6 +94,7 @@ class LivePanel(Vertical):
         model: dict | None = None,
         logs_dir: Path | None = None,
         elapsed: str = "",
+        row: LauncherRow | None = None,
     ) -> None:
         self.reading = reading
         self.snapshot = snapshot
@@ -91,22 +106,15 @@ class LivePanel(Vertical):
         if logs_dir is not None:
             self.logs_dir = Path(logs_dir)
         self.model = model
+        self.row = row
         self.elapsed = str(elapsed or "")
         self.refresh_view()
 
     def state_word(self) -> str:
-        snapshot = self.snapshot
-        if snapshot is not None and getattr(snapshot, "alive", False):
-            word = str(getattr(snapshot, "phase", "") or "")
-        elif snapshot is not None:
-            word = str(getattr(snapshot, "state", "") or "")
-        else:
-            word = ""
-        if word == "done":
-            word = "ready"
-        if word in ("", "idle", "starting"):
-            word = self.reading.phase if self.reading.phase != "idle" else word
-        return word or "no model"
+        if self.row is None:
+            return "no model"
+        _glyph, word, _role = state_marks(self.row)
+        return word
 
     # --- geometry ------------------------------------------------------
     def geometry(self) -> tuple[int, int]:
@@ -115,69 +123,70 @@ class LivePanel(Vertical):
         return max(20, width), max(1, height - 1)
 
     # --- text ----------------------------------------------------------
-    def _relative(self, path: Path | None) -> str:
-        if path is None:
-            return "-"
-        try:
-            root = Path(self.engine_file).parents[2] if self.engine_file else Path.cwd()
-        except Exception:  # noqa: BLE001
-            root = Path.cwd()
-        try:
-            return str(path.relative_to(root))
-        except ValueError:
-            return str(path)
-
     def _theme(self) -> str:
         try:
             return str(self.app.theme)
         except Exception:  # noqa: BLE001 - a detached panel still paints
             return palette.DEFAULT_THEME
 
-    def _profile_lines(self, room: int) -> list[Text]:
-        model = self.model
-        if not model:
-            return [Text("  no model selected", style="dim")]
-        path = heat_profile.profile_path(model)
-        info = heat_profile.binding(path, self._gguf_bytes(model)) if path else None
-        lines: list[Text] = [
-            Text("  " + part)
-            for part in _wrap(profile_rel_text(model), max(1, room - 2))
-        ]
-        if info is None or not info.exists:
-            lines.extend(
-                _note_lines(
-                    "not created yet; written after a run", room, "dim"
-                )
-            )
-        else:
-            stamp = datetime.fromtimestamp(info.mtime).strftime("%d %b %H:%M")
-            bits = (
-                f"exists   {_size(info.length)}   {stamp}   "
-                f"{heat_profile.age_text(max(0.0, _age(info.mtime)))}"
-            )
-            lines.extend(_note_lines(bits, room, "dim"))
-            if info.different_model:
-                lines.extend(
-                    _note_lines(
-                        "profile is for another build of this model",
-                        room,
-                        palette.colour(self._theme(), "warn"),
-                    )
-                )
-        label = "last run  "
-        parts = _wrap(label + self._last_run_text(model), max(1, room - 2))
-        for index, part in enumerate(parts):
-            line = Text("  ")
-            if index == 0 and part.startswith(label):
-                line.append(label, style="dim")
-                line.append(part[len(label):])
+    def _role(self, name: str) -> str:
+        return palette.colour(self._theme(), name)
+
+    def _line(self, label: str, value: str, room: int | None = None) -> Text:
+        if room is not None:
+            value = _fit_end(value, max(1, room - 2 - LABEL_WIDTH))
+        text = Text("  " + label.ljust(LABEL_WIDTH), style=self._role("muted"))
+        text.append(value, style=self._role("text"))
+        return text
+
+    def _state_line(self, row: LauncherRow, room: int) -> Text:
+        glyph, word, role = state_marks(row)
+        line = Text("  ")
+        line.append(f"{glyph} {word}", style=self._role(role))
+        port = str(row.model.get("port") or "").strip()
+        if port:
+            line.append(f"   :{port}", style=self._role("muted"))
+        if self.elapsed:
+            line.append(f"   started {self.elapsed} ago", style=self._role("muted"))
+        line.truncate(room, overflow="ellipsis")
+        return line
+
+    def _facts(self, model: dict, room: int) -> list[Text]:
+        lines: list[Text] = []
+        name = file_name(model)
+        if name:
+            lines.append(self._line("file", name, room))
+        ctx = str(model.get("ctx") or "").strip()
+        if ctx:
+            lines.append(self._line("ctx", short_context(ctx), room))
+        kv = str(model.get("kv") or "").strip()
+        if kv:
+            lines.append(self._line("kv", kv, room))
+        lines.append(self._line("pictures", pictures_word(model), room))
+        lines.append(
+            self._line("drafter", draft_word(model).removeprefix("drafter "), room)
+        )
+        preset = str(model.get("preset") or "").strip()
+        if preset:
+            lines.append(self._line("preset", preset, room))
+        batch = str(model.get("batch") or "").strip()
+        if batch:
+            lines.append(self._line("batch", batch, room))
+        return lines
+
+    def _last_run_lines(self, model: dict, room: int) -> list[Text]:
+        """The newest profile line in this model's own engine log (legacy)."""
+        text = self._last_run_text(model)
+        wrapped = _wrap(text, max(1, room - 2 - LABEL_WIDTH))
+        lines: list[Text] = []
+        for index, part in enumerate(wrapped):
+            if index == 0:
+                lines.append(self._line("last run", part))
             else:
-                line.append(part)
-            lines.append(line)
+                lines.append(Text("  " + " " * LABEL_WIDTH + part, style=self._role("text")))
         return lines
 
     def _last_run_text(self, model: dict) -> str:
-        """The newest profile line in this model's own engine log (legacy)."""
         folder = self.logs_dir
         if folder is None:
             try:
@@ -189,53 +198,22 @@ class LivePanel(Vertical):
             return "no run log yet"
         for name in (f"{ident}.engine.log", f"{ident}.log"):
             path = folder / name
-            if not path.is_file():
+            try:
+                stamp = float(path.stat().st_mtime)
+            except OSError:
                 continue
+            key = (str(path), stamp)
+            if self._last_run_cache is not None and self._last_run_cache[:2] == key:
+                return self._last_run_cache[2]
             text = catalog.tail_text(path, max_lines=200)
+            found = "no profile line yet"
             for line in reversed(text.splitlines()):
                 if line.strip() and "profile" in line.lower():
-                    return line.strip()
+                    found = line.strip()
+                    break
+            self._last_run_cache = (*key, found)
+            return found
         return "no profile line yet"
-
-    @staticmethod
-    def _gguf_bytes(model: dict) -> int | None:
-        try:
-            return Path(str(model.get("gguf") or "")).stat().st_size
-        except OSError:
-            return None
-
-    def _engine_lines(self, room: int) -> list[Text]:
-        engine = self.engine_file or catalog.paths().engine_file
-        if not engine.is_file():
-            return [Text("  not built", style=palette.colour(self._theme(), "disabled"))]
-        stat = engine.stat()
-        built = datetime.fromtimestamp(stat.st_mtime).strftime("%d %b %H:%M")
-        lines = [
-            Text("  " + part)
-            for part in _wrap(self._relative(engine), max(1, room - 2))
-        ]
-        lines.append(
-            Text(
-                f"  {stat.st_size / (1024 * 1024):.1f} MB   built {built}",
-                style="dim",
-            )
-        )
-        return lines
-
-    def _server_lines(self, room: int) -> list[Text]:
-        snapshot = self.snapshot
-        alive = bool(getattr(snapshot, "alive", False))
-        if not alive:
-            return [Text("  no model loaded", style="dim")]
-        name = str(getattr(snapshot, "model", "") or "")
-        port = getattr(snapshot, "port", "") or ""
-        head = self.state_word() + ("   " + name if name else "")
-        lines = [Text("  " + part) for part in _wrap(head, max(1, room - 2))]
-        lines.append(Text(f"  http://127.0.0.1:{port}/v1", style="dim"))
-        if self.elapsed:
-            # The run's own clock, from the service; never a guessed time.
-            lines.append(Text(f"  started {self.elapsed} ago", style="dim"))
-        return lines
 
     def _live_lines(self, room: int) -> list[Text]:
         reading = self.reading
@@ -256,30 +234,60 @@ class LivePanel(Vertical):
         spark_text = ""
         if len(self.history) >= 2:
             spark_text = "  " + spark(self.history, max(8, room - 18))
-        lines.append(Text("  tok/s " + tok + spark_text))
-        lines.append(_bar_line("  GPU  ", gpu.busy, room))
-        lines.append(_bar_line("  VRAM ", gpu.vram_percent, room))
-        lines.append(_bar_line("  CPU  ", cpu.percent, room))
-        lines.append(_bar_line("  RAM  ", cpu.ram_percent, room))
+        lines.append(Text("  tok/s " + tok + spark_text, style=self._role("text")))
+        lines.append(_bar_line("GPU", gpu.busy, self._role("text"), self._role("dim")))
+        lines.append(
+            _bar_line("VRAM", gpu.vram_percent, self._role("text"), self._role("dim"))
+        )
+        lines.append(_bar_line("CPU", cpu.percent, self._role("text"), self._role("dim")))
+        lines.append(
+            _bar_line("RAM", cpu.ram_percent, self._role("text"), self._role("dim"))
+        )
         return lines
+
+    def _summary(self, room: int) -> Text:
+        """One line for 80x24: who is selected, its state and two run facts."""
+        row = self.row
+        line = Text("  ")
+        if row is None:
+            line.append("no launcher selected", style=self._role("muted"))
+            line.truncate(room, overflow="ellipsis")
+            return line
+        glyph, word, role = state_marks(row)
+        line.append(row.title, style=self._role("text"))
+        line.append(f"   {glyph} {word}", style=self._role(role))
+        model = row.model or {}
+        ctx = str(model.get("ctx") or "").strip()
+        if ctx:
+            line.append(f"   ctx {short_context(ctx)}", style=self._role("muted"))
+        kv = str(model.get("kv") or "").strip()
+        if kv:
+            line.append(f"   kv {kv}", style=self._role("muted"))
+        line.truncate(room, overflow="ellipsis")
+        return line
 
     def build_text(self, width: int | None = None) -> Text:
         room = max(20, width or (self.size.width or 40))
-        blocks = {
-            "ENGINE": self._engine_lines(room),
-            "SERVER": self._server_lines(room),
-            "PROFILE": self._profile_lines(room),
-        }
+        if self.compact:
+            return self._summary(room)
+        row = self.row
+        if row is None:
+            return Text("  no launcher selected", style=self._role("muted"))
+
+        text = Text()
+        text.append("  " + _fit_end(row.title, max(8, room - 2)) + "\n", style=f"bold {self._role('text')}")
+        text.append_text(self._state_line(row, room))
+        text.append("\n")
+        for line in self._facts(row.model or {}, room):
+            text.append_text(line)
+            text.append("\n")
+        for line in self._last_run_lines(row.model or {}, room):
+            text.append_text(line)
+            text.append("\n")
         live = self._live_lines(room)
         if live:
-            blocks["LIVE"] = live
-        text = Text()
-        for index, (title, lines) in enumerate(blocks.items()):
-            if index:
-                text.append("\n")
-            text.append("  " + title + "\n", style="bold")
             text.append("\n")
-            for line in lines:
+            for line in live:
                 text.append_text(line)
                 text.append("\n")
         return text
@@ -304,13 +312,29 @@ class LivePanel(Vertical):
         self.refresh_view()
 
 
-def _bar_line(label: str, percent: float | None, room: int) -> Text:
+def _bar_line(label: str, percent: float | None, body: str, track: str) -> Text:
+    """One fixed track, one fixed number field, so the four meters line up."""
+    prefix = "  " + label.ljust(4) + " "
     if percent is None:
-        return Text(label + "-", style="dim")
-    cells = max(6, min(20, room - len(label) - 8))
-    filled = max(0, min(cells, round(percent / 100 * cells)))
-    bar = "\u2588" * filled + "\u2591" * (cells - filled)
-    return Text(f"{label}{bar} {percent:>4.0f}%")
+        return Text(prefix + "\u2591" * TRACK_CELLS + "   --", style=track)
+    value = max(0.0, min(100.0, float(percent)))
+    filled = max(0, min(TRACK_CELLS, round(value / 100 * TRACK_CELLS)))
+    bar = "\u2588" * filled + "\u2591" * (TRACK_CELLS - filled)
+    return Text(prefix + bar + f" {value:3.0f}%", style=body)
+
+
+def _fit_end(text: str, width: int) -> str:
+    """Tail ellipsis, backed up to a word boundary that sits within 6 cells."""
+    text = str(text)
+    if len(text) <= width:
+        return text
+    if width <= 1:
+        return "\u2026"[: max(0, width)]
+    cut = text[: width - 1]
+    boundary = max(cut.rfind(" "), cut.rfind("-"), cut.rfind("_"))
+    if boundary > 0 and boundary >= len(cut) - 6:
+        cut = cut[:boundary]
+    return cut + "\u2026"
 
 
 def _wrap(text: str, width: int) -> list[str]:
@@ -323,24 +347,4 @@ def _wrap(text: str, width: int) -> list[str]:
     ) or [""]
 
 
-def _note_lines(text: str, room: int, style: str = "") -> list[Text]:
-    """Two-space gutter, then a wrapped note; no row is ever cut."""
-    return [
-        Text("  " + part, style=style)
-        for part in _wrap(text, max(1, room - 2))
-    ]
-
-
-def _size(length: int) -> str:
-    if length >= 1024 * 1024:
-        return f"{length / (1024 * 1024):.1f} MiB"
-    return f"{length / 1024:.1f} KiB"
-
-
-def _age(mtime: float) -> float:
-    import time
-
-    return time.time() - mtime
-
-
-__all__ = ["LivePanel"]
+__all__ = ["LivePanel", "profile_rel_text"]

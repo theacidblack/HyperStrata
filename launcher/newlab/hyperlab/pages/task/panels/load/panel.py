@@ -14,12 +14,13 @@ from textual.widgets import Static
 from hyperlab.components import FormRow, Panel, StatusChip
 from ...load import LOAD_LINE_ROWS, LoadState
 
+# Elapsed is not a row here: the view's own subtitle carries the one clock,
+# so a task and a load never show the same duration twice.
 ROWS = (
     ("MODEL", "load-model"),
     ("FAMILY", "load-family"),
     ("STAGE", "load-stage"),
     ("PROGRESS", "load-progress"),
-    ("ELAPSED", "load-elapsed"),
     ("DETAIL", "load-detail"),
     ("LAST LINE", "load-line-age"),
 )
@@ -71,7 +72,6 @@ class LoadPanel(Panel):
         if state.busy:
             progress = f"{progress}  {state.busy}"
         self.query_one("#load-progress", Static).update(progress)
-        self.query_one("#load-elapsed", Static).update(state.elapsed or "--")
         self.query_one("#load-detail", Static).update(state.detail)
         age = state.line_age_text or "--"
         if state.stalled:

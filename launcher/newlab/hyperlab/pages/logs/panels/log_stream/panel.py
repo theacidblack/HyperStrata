@@ -75,7 +75,9 @@ class LogStreamPanel(Vertical):
         self.status_line = ""
         self.view = None
         self.enabled = False
-        self.wrap = False
+        # Wrapping is the default: a log line is evidence, not a headline cut
+        # to the window.  W still turns it off.
+        self.wrap = True
         self.cut = False
         self._painted: list[str] | None = None
         self._total = -1

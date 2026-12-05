@@ -1,8 +1,10 @@
-"""The expert cache policy and staging size reach the run config.
+"""The expert cache policy, staging size and admission rule reach the run config.
 
-The engine takes ``--expert-policy classic|adaptive`` and
-``--expert-stage-mib N``.  Dropping either field from the arch table, the args
-maps, the flag registry or the flag docs must fail this test.
+The engine takes ``--expert-policy classic|adaptive``,
+``--expert-stage-mib N`` and ``--expert-admit v1|v2``.  Dropping either field
+from the arch table, the args maps, the flag registry or the flag docs must
+fail this test.  Qwen4 ships the adaptive policy with admission v2; the other
+three families keep the engine's classic policy and its v1 admission.
 """
 
 from __future__ import annotations
@@ -29,6 +31,15 @@ def make_lab(tmp_path: Path) -> SimpleNamespace:
         settings_file=tmp_path / "settings.json",
         engine_file=tmp_path / "build" / "hyper.exe",
     )
+
+
+def test_the_shipped_qwen4_preset_carries_adaptive() -> None:
+    from hyperlab.services import presets
+
+    rows, _ = presets.read_presets(Path(__file__).resolve().parents[2] / "presets.json")
+    qwen4 = [row for row in rows if row.get("family") == "qwen4"]
+    assert qwen4, "the shipped preset list has a Qwen4 row"
+    assert qwen4[0].get("fields", {}).get("expert_policy") == "adaptive"
 
 
 def test_the_arch_table_carries_the_two_cache_fields() -> None:
@@ -133,14 +144,16 @@ def test_classic_is_still_selectable_in_a_run_config(tmp_path: Path) -> None:
     assert argv[argv.index("--expert-policy") + 1] == "classic"
 
 
-def test_the_editor_puts_both_rows_in_the_experts_group() -> None:
+def test_the_editor_puts_all_three_rows_in_the_experts_group() -> None:
     from hyperlab.pages.editor import layout
 
     experts = layout.GROUP_ITEMS["EXPERTS"]
     advanced = layout.GROUP_ITEMS["ADVANCED"]
-    for token in ("--expert-policy", "--expert-stage-mib"):
+    for token in ("--expert-policy", "--expert-stage-mib", "--expert-admit"):
         assert token in experts, token
         assert token not in advanced, token
+        assert layout.flag_group(token) == "EXPERTS", token
+    assert layout.flag_label("--expert-admit") == "expert admit"
 
 
 def test_a_negative_stage_budget_is_refused() -> None:
@@ -151,4 +164,72 @@ def test_a_negative_stage_budget_is_refused() -> None:
     assert "0" in why
     ok, _ = flags.set_flag_value(row, flags.flag("--expert-stage-mib"), "256")
     assert ok
+
+
+# --------------------------------------------------------------------------
+# --expert-admit: Qwen4 ships v2, the other three keep the engine's v1.
+# --------------------------------------------------------------------------
+def test_the_shipped_qwen4_preset_carries_admit_v2() -> None:
+    from hyperlab.services import presets
+
+    rows, _ = presets.read_presets(Path(__file__).resolve().parents[2] / "presets.json")
+    qwen4 = [row for row in rows if row.get("family") == "qwen4"]
+    assert qwen4, "the shipped preset list has a Qwen4 row"
+    assert qwen4[0].get("fields", {}).get("expert_admit") == "v2"
+    for row in rows:
+        if row.get("family") == "qwen4":
+            continue
+        assert row.get("fields", {}).get("expert_admit", "") == "", row.get("family")
+
+
+def test_the_arch_table_carries_admit_only_for_qwen4() -> None:
+    assert archs.ArchRow.__dataclass_fields__["expert_admit"].default == ""
+    qwen4 = archs.arch_row("qwen4exp")
+    assert qwen4 is not None
+    assert qwen4.expert_admit == "v2"
+    for arch in ARCHES:
+        row = archs.arch_row(arch)
+        assert row is not None
+        assert row.expert_admit == "", arch
+
+
+def test_the_args_maps_carry_the_admit_pair() -> None:
+    assert args.ARG_FIELD_PAIRS["--expert-admit"] == "expert_admit"
+    assert args._TEMPLATE_FIELDS["expert_admit"] == "--expert-admit"
+
+
+def test_new_model_flags_ships_admit_v2_for_qwen4_only() -> None:
+    mapping = args.new_model_flags("qwen4exp", template={})
+    assert mapping["--expert-admit"] == "v2"
+    for arch in ARCHES:
+        mapping = args.new_model_flags(arch, template={})
+        assert mapping["--expert-admit"] == "", arch
+
+
+def test_the_registry_and_docs_carry_the_admit_row() -> None:
+    flag_row = flags.flag("--expert-admit")
+    assert flag_row is not None
+    assert flag_row.group == "TUNING"
+    assert flag_row.kind == "text"
+    assert flag_row.default == ""
+    assert flag_row.field == "expert_admit"
+    assert flags.FIELD_FLAG_MAP["expert_admit"] == "--expert-admit"
+    assert flag_docs.is_documented("--expert-admit", "expert_admit")
+    assert "placement only" in flag_row.help
+    assert flags.flag_values("qwen4exp", flag_row) == ("v1", "v2")
+
+
+def test_the_admission_flag_takes_only_v1_or_v2() -> None:
+    row = {"id": "admit", "name": "Admit", "family": "qwen4", "arch": "qwen4exp", "gguf": "a.gguf"}
+    args.initialize(row)
+    ok, why = flags.set_flag_value(row, flags.flag("--expert-admit"), "v3")
+    assert not ok
+    assert "v1" in why and "v2" in why
+    ok, why = flags.set_flag_value(row, flags.flag("--expert-admit"), "v1")
+    assert ok, why
+    assert args.convert_args_to_map(row)["--expert-admit"] == "v1"
+    ok, why = flags.set_flag_value(row, flags.flag("--expert-admit"), "v2")
+    assert ok, why
+    assert args.convert_args_to_map(row)["--expert-admit"] == "v2"
+
 

@@ -30,46 +30,20 @@ from hyperlab.actions import ActionResult
 from hyperlab.components import Dialog, TextDialog
 from hyperlab.pages.base import LabPage
 from hyperlab.pages.task.load import LoadScreen
-from hyperlab.services import archs
 from hyperlab.services.live import SAMPLE_SECONDS, LiveFeed
 from hyperlab.services.sensors import HeatSampler, get_sampler
 from hyperlab.services.server import ServerService, get_service
 from .panels.launcher_list.panel import LauncherListPanel
 from .panels.live.panel import LivePanel
-from .rows import LauncherRow, build_rows
+from .rows import (
+    LauncherRow,
+    build_rows,
+    draft_word as _draft_word,
+    short_context as _short_context,
+)
 
 NARROW_COLUMNS = 100
 
-
-def _short_context(value: str) -> str:
-    """131072 -> 131k; anything else is left as the user wrote it."""
-    try:
-        number = int(float(str(value)))
-    except (TypeError, ValueError):
-        return str(value)
-    if number >= 1024 and number % 1024 == 0:
-        return f"{number // 1024}k"
-    return str(number)
-
-
-def _draft_word(model: dict) -> str:
-    """MTP, a draft file, both off, or no drafter for this family."""
-    arch = str(model.get("arch") or model.get("family") or "")
-    family = archs.arch_row(str(model.get("family") or "")) or archs.arch_row(arch)
-    if family is None:
-        return "draft --"
-    live = model.get("draft")
-    if isinstance(live, str):
-        live = live.strip().lower() in ("on", "true", "1", "yes")
-    mtp = "mtp" in family.draft
-    draft_file = str(model.get("draft_model") or "").strip()
-    if mtp and live is not False:
-        return "MTP on"
-    if draft_file:
-        return f"draft {Path(draft_file).stem}"
-    if mtp:
-        return "MTP off"
-    return "no drafter"
 # A row the engine cannot load: Enter opens its editor instead of a server.
 BLOCKED_STATES = ("missing file", "not ready")
 
@@ -92,13 +66,22 @@ class LaunchersPage(LabPage):
     LaunchersPage.-narrow .launcher-grid {
         grid-size: 1 2;
         grid-columns: 1fr;
-        grid-rows: 1fr 1fr;
+        /* The list keeps the height; the detail folds to one summary row. */
+        grid-rows: 1fr auto;
         grid-gutter: $space-1;
     }
     LaunchersPage LauncherListPanel,
     LaunchersPage LivePanel {
         height: 1fr;
         min-height: 0;
+    }
+    LaunchersPage.-narrow LivePanel {
+        height: auto;
+        min-height: 1;
+    }
+    LaunchersPage.-narrow LivePanel #live-body {
+        height: auto;
+        min-height: 1;
     }
     LaunchersPage .page-hints {
         height: 1;
@@ -187,7 +170,9 @@ class LaunchersPage(LabPage):
             self._timer = self.set_interval(
                 SAMPLE_SECONDS, self._tick, name="launchers-live"
             )
-        self._tick()
+        # Paint the page now and read the sensors after the frame.  The sensor
+        # read starts nvidia-smi, which must never block the tab from opening.
+        self.call_after_refresh(self._tick)
 
     def _stop_timer(self) -> None:
         if self._timer is not None:
@@ -198,8 +183,26 @@ class LaunchersPage(LabPage):
         if not self.is_page_visible():
             self._stop_timer()
             return
-        self.sampler.sample()
-        self._read(sample=True)
+        # nvidia-smi takes up to half a second.  With no model there is nothing
+        # to measure, so keep the last snapshot and skip the subprocess.
+        alive = False
+        try:
+            alive = bool(self.service.is_alive())
+        except Exception:  # noqa: BLE001 - a fake service has no process
+            alive = False
+        if alive:
+            # The read starts nvidia-smi; keep it off the UI thread and let
+            # the next tick paint the sample.
+            try:
+                self.run_worker(
+                    self.sampler.sample,
+                    thread=True,
+                    exclusive=True,
+                    group="launchers-heat",
+                )
+            except Exception:  # noqa: BLE001 - no worker in a bare test
+                pass
+        self._read(sample=alive)
         self._paint()
 
     # --- data ----------------------------------------------------------
@@ -235,15 +238,18 @@ class LaunchersPage(LabPage):
             self.selected_index = max(0, min(self.selected_index, len(self.rows) - 1))
         self.list_panel.set_rows(self.rows, self.selected_index, self._note())
         snapshot = self.service.snapshot()
+        selected = self.rows[self.selected_index] if self.rows else None
+        self.live_panel.compact = self.size.width < NARROW_COLUMNS
         self.live_panel.set_state(
             self.feed.reading,
             snapshot,
             self.feed.samples("decode"),
             self.sampler.snapshot,
             engine_file=getattr(getattr(self.service, "lab", None), "engine_file", None),
-            model=(self.rows[self.selected_index].model if self.rows else None),
+            model=(selected.model if selected is not None else None),
             logs_dir=self._logs_dir(),
             elapsed=self._elapsed(),
+            row=selected,
         )
         try:
             self.query_one("#launchers-note", Static).update(self._note())

@@ -133,9 +133,36 @@ def test_the_editor_has_no_summary_or_separate_help_line(tmp_path: Path) -> None
             editor = pilot.app.query_one("#page-editor")
             assert not editor.query("#editor-summary")
             assert not editor.query("#editor-help")
-            state = str(editor.query_one("#editor-state").render())
+            panel = editor.query_one(FlagListPanel)
+            assert panel.title == "Model editor"
+            state_widget = editor.query_one("#editor-state")
+            assert state_widget.display is True
+            state = str(state_widget.render())
             assert "\n" not in state, "the context is one line"
             assert _row_name(lab) in state
+
+    asyncio.run(check())
+
+
+def test_the_editor_says_how_many_rows_are_below_at_80x24(tmp_path: Path) -> None:
+    """The list is far taller than the window and draws no scrollbar."""
+    lab, _row = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(80, 24)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            editor = pilot.app.query_one("#page-editor")
+            # The page no longer hides the shell's window; the table has no
+            # scrollbar of its own to take its place.
+            assert getattr(editor, "hides_scroll_hint", False) is False
+            pilot.app._sync_selection_hint()
+            hint = pilot.app.query_one("#hint-row")
+            assert hint.display is True
+            assert "below" in str(hint.render())
 
     asyncio.run(check())
 
@@ -410,10 +437,6 @@ def test_the_editor_keeps_its_last_rows_for_flags(tmp_path: Path) -> None:
             )
             # The page's own line stays hidden, so the table owns every row.
             assert not editor.query_one("#editor-status").display
-            # The shell's scroll row is suppressed here: the table scrolls.
-            pilot.app._sync_selection_hint()
-            assert not pilot.app.query_one("#hint-row").display
-            assert editor.selection_hint() == ""
 
             # A cut path still reaches the one line the shell does keep.
             assert panel.select_key("gguf")
@@ -794,11 +817,7 @@ def test_no_label_is_cut_in_the_middle_of_a_word(tmp_path: Path, size) -> None:
                 if item is None:
                     continue
                 cell = str(table.get_row_at(index)[0])
-                assert cell in ("> " + item.label, "  " + item.label), (
-                    item.key,
-                    cell,
-                    item.label,
-                )
+                assert cell == item.label, (item.key, cell, item.label)
                 assert "..." not in cell and "\u2026" not in cell, item.label
 
     asyncio.run(check())

@@ -58,10 +58,12 @@ class PathsPanel(Section):
         return str(values.as_dict().get(key, "") or "")
 
     def note_text(self, key: str, role: str) -> str:
+        """The row's one fact; a default is only worth a word when it moved."""
         default = str(self.store.defaults().as_dict().get(key, "") or "")
         current = self.path_text(key)
-        state = "default" if str(current) == default else "changed from default"
-        return f"{role} - {state}"
+        if str(current) == default:
+            return role
+        return f"{role} - changed from default"
 
     def row_texts(self) -> dict[str, tuple[str, str]]:
         out: dict[str, tuple[str, str]] = {

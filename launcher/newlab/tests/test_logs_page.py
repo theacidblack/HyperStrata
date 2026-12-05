@@ -500,11 +500,11 @@ def test_level_search_and_follow_are_visible_on_screen(tmp_path: Path) -> None:
             await pilot.pause(0.2)
             head = str(page.query_one("#log-file-line").render())
             assert "SEARCH" in head and "tok/s" in head, head
-            assert "LEVEL" in head, head
+            assert "level all (v)" in head, head
             page.cycle_level()
             await pilot.pause(0.2)
             head = str(page.query_one("#log-file-line").render())
-            assert "LEVEL warn+err" in head, head
+            assert "level warn+err (v)" in head, head
 
             page.set_level("request")
             page.follow(False)
@@ -775,7 +775,7 @@ def test_search_and_level_belong_to_the_file_they_were_set_on(tmp_path: Path) ->
             assert page.follower.level == "all"
             head = str(page.query_one("#log-file-line").render())
             assert "SEARCH" not in head, head
-            assert "LEVEL all" in head, head
+            assert "level all (v)" in head, head
 
     run(check())
 

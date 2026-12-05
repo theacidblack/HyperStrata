@@ -23,6 +23,9 @@ Rules this tool keeps:
   speculative policy picks its windows from measured milliseconds and the same binary, prompt and
   seed diverge, so a mixed pair is not a comparison.  A caller who sets either to another value is
   refused before any arm runs.
+* ``--live-experts`` is the explicit opt-in for an expert-cache arm: both variables are removed, so
+  the resident set moves during the run.  The answer text may then differ slightly between arms;
+  the verdict is still the engine clock only, and the header says so.
 * The result header names the exact build: the binary's mtime and the sha256 of its bytes.
 * The binary is opened and run, never written.  A binary older than the newest source under
   ``src/hyper`` is refused (stale-binary guard), as is a run without a model, or a second
@@ -336,13 +339,20 @@ def stale_binary(binary, src_dir):
     return False, "binary newer than the newest source"
 
 
-def frozen_env(environ=None):
-    """-> the environment every arm runs under, with both freeze switches forced to "1".
+def frozen_env(environ=None, live=False):
+    """-> the environment every arm runs under.
 
-    A caller value other than "1" is refused by name: one frozen arm and one unfrozen arm are not
-    a comparison, so the run must stop before the first answer rather than produce a mixed pair.
+    Default: both freeze switches are forced to "1".  ``live=True`` (``--live-experts``) removes
+    both instead: ``STRATA_SPEC_FIXED=1`` alone makes the engine freeze the experts' split, so a
+    live cache needs neither variable set.  In the default mode, a caller value other than "1" is
+    refused by name: one frozen arm and one unfrozen arm are not a comparison, so the run must
+    stop before the first answer rather than produce a mixed pair.
     """
     env = dict(os.environ if environ is None else environ)
+    if live:
+        for name in FROZEN_VARS:
+            env.pop(name, None)
+        return env
     for name in FROZEN_VARS:
         value = env.get(name)
         if value is not None and value != "1":
@@ -370,16 +380,22 @@ def binary_info(binary):
     }
 
 
-def header_text(info, env):
-    """The result header: the freeze pair and the exact build a result names."""
-    return "\n".join([
+def header_text(info, env, live=False):
+    """The result header: the freeze pair (or the live notice) and the exact build a result names."""
+    lines = [
         "binary: %s" % info["path"],
         "binary mtime: %s (%.0f), size %d bytes"
         % (info["mtime_text"], info["mtime"], info["size"]),
         "binary sha256: %s" % info["sha256"],
-        "frozen pair: STRATA_SPEC_FIXED=%s STRATA_FREEZE_EXPERTS=%s"
-        % (env.get("STRATA_SPEC_FIXED"), env.get("STRATA_FREEZE_EXPERTS")),
-    ])
+    ]
+    if live:
+        lines.append("expert cache: LIVE (--live-experts) - the resident set moves during the run, "
+                     "so answer text may differ slightly between arms; the verdict is the engine "
+                     "clock only")
+    else:
+        lines.append("frozen pair: STRATA_SPEC_FIXED=%s STRATA_FREEZE_EXPERTS=%s"
+                     % (env.get("STRATA_SPEC_FIXED"), env.get("STRATA_FREEZE_EXPERTS")))
+    return "\n".join(lines)
 
 
 def acquire_lock(directory=None):
@@ -545,14 +561,15 @@ def _frozen_label(env):
     return "NO"
 
 
-def report(rows, info=None, env=None):
+def report(rows, info=None, env=None, live=False):
     """rows: list of (name, summary, verdict).  One stable table, ASCII only.
 
     The frozen column is the same on every arm by construction; it is printed so a result is
-    visibly comparable with another arm.
+    visibly comparable with another arm.  With ``live=True`` the column reads NO and the header
+    says the expert cache moved during the run.
     """
     if info is not None:
-        print(header_text(info, env or {}))
+        print(header_text(info, env or {}, live=live))
         print()
     head = ("arm", "median t/s", "p10", "p90", "tok/step", "acc", "accept %", "hit %",
             "frozen", "verdict")
@@ -598,6 +615,9 @@ def main(argv=None):
     ap.add_argument("--src-dir", default=str(DEFAULT_SRC), help="src/hyper for the stale guard")
     ap.add_argument("--timeout", type=float, default=3600.0, help="seconds per answer")
     ap.add_argument("--lock-dir", default=None, help="directory for the one-run lock")
+    ap.add_argument("--live-experts", action="store_true",
+                    help="run the arms with the expert cache live (no STRATA_SPEC_FIXED or "
+                         "STRATA_FREEZE_EXPERTS); default keeps both freeze switches on")
     args = ap.parse_args(argv)
 
     if not args.model:
@@ -610,7 +630,7 @@ def main(argv=None):
         ap.error(str(exc))
 
     try:
-        env = frozen_env()
+        env = frozen_env(live=args.live_experts)
     except ValueError as exc:
         print("refused: %s" % exc, file=sys.stderr)
         return 2
@@ -660,7 +680,7 @@ def main(argv=None):
     finally:
         release_lock(lock)
 
-    report(rows, info=info, env=env)
+    report(rows, info=info, env=env, live=args.live_experts)
     return 0
 
 

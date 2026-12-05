@@ -11,11 +11,9 @@ from ...scan import Finding
 
 class FindingsPanel(Panel):
     def __init__(self, **kwargs) -> None:
-        super().__init__(
-            "Findings",
-            "Only a supported file is saved; a refusal keeps its reason.",
-            **kwargs,
-        )
+        # The Result column already says supported or why not; a subtitle that
+        # repeated it was a second sentence for the same fact.
+        super().__init__("Findings", "", **kwargs)
         self.findings: list[Finding] = []
         self.cursor = 0
 

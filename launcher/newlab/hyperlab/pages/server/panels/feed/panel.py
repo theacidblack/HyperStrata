@@ -74,6 +74,12 @@ class FeedPanel(Vertical):
         super().__init__()
         self.service = service
         self.rows_back = 0
+        # Log lines wrap by default: a stack trace cut at the right edge is
+        # worse than a taller page.  W turns it off.
+        self.wrap = True
+        # A stopped run keeps its log on screen; the strip then says the end
+        # is the end of the recording, never "following".
+        self.frozen = False
         self._rendered: list[RunRow] | None = None
         self._seen: list[RunRow] | None = None
         self._error = ""
@@ -85,7 +91,7 @@ class FeedPanel(Vertical):
             id="server-feed",
             highlight=False,
             markup=False,
-            wrap=False,
+            wrap=True,
             max_lines=WINDOW,
         )
         yield Static("", id="server-feed-note")
@@ -187,6 +193,20 @@ class FeedPanel(Vertical):
             self.rows_back = max(1, len(self.rows()) - PAGE_ROWS)
         return self.rows_back == 0
 
+    def set_live(self, live: bool) -> None:
+        """A stopped run freezes the log; the strip must not claim to follow."""
+        self.frozen = not bool(live)
+
+    def toggle_wrap(self) -> bool:
+        """Wrap is on by default; W flips it and repaints once."""
+        self.wrap = not self.wrap
+        self.render_feed(force=True)
+        return self.wrap
+
+    def _text_width(self) -> int | None:
+        """The clip width, or None when the log wraps at the widget edge."""
+        return None if self.wrap else self._room()
+
     # --- render ---------------------------------------------------------
     def reload(self) -> None:
         self.render_feed()
@@ -196,6 +216,10 @@ class FeedPanel(Vertical):
             body = self.query_one("#server-feed", RichLog)
         except Exception:  # noqa: BLE001 - first frame may precede the widgets
             return
+        try:
+            body.wrap = self.wrap
+        except Exception:  # noqa: BLE001 - an old RichLog may not take it
+            pass
         rows = self.rows(lines)
         total = len(rows)
         if self.rows_back > total:
@@ -206,7 +230,7 @@ class FeedPanel(Vertical):
             if following:
                 if appended:
                     theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
-                    room = self._room()
+                    room = self._text_width()
                     for row in rows[total - appended:]:
                         body.write(line_text(row, theme, width=room))
                     self._rendered = ((self._rendered or []) + rows[total - appended:])[-WINDOW:]
@@ -225,7 +249,7 @@ class FeedPanel(Vertical):
                 self._paint_note()
                 return
             body.clear()
-            body.write(line_text(WAITING, theme, width=self._room()))
+            body.write(line_text(WAITING, theme, width=self._text_width()))
             self._rendered = [WAITING]
             self._seen = []
             self._error = ""
@@ -283,7 +307,7 @@ class FeedPanel(Vertical):
     def _paint(
         self, body: RichLog, view: list[RunRow], theme: str, rows: list[RunRow]
     ) -> None:
-        room = self._room()
+        room = self._text_width()
         body.clear()
         if not view:
             body.write(line_text(WAITING, theme, width=room))
@@ -309,7 +333,10 @@ class FeedPanel(Vertical):
             room = self._room()
             detail = clip(error, room) if (error and room) else error
             note = newest_note(
-                self.rows_back <= 0, self.paused_text(), theme, detail=detail
+                self.rows_back <= 0 and not self.frozen,
+                "end of the recorded run" if self.frozen else self.paused_text(),
+                theme,
+                detail=detail,
             )
             self.query_one("#server-feed-note", Static).update(note)
         except Exception:  # noqa: BLE001 - first frame may precede the widgets

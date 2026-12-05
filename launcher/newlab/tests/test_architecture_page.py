@@ -17,7 +17,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 from gguf_stub import write_gguf  # noqa: E402
 from hyperlab import catalog  # noqa: E402
-from hyperlab.pages.architecture.facts import ArchFact, Architecture  # noqa: E402
+from hyperlab.pages.architecture.facts import ArchFact, Architecture, StackRow  # noqa: E402
 from hyperlab.pages.architecture.page import ArchitecturePage  # noqa: E402
 from hyperlab.tokens import palette  # noqa: E402
 from hyperlab.tokens.theme import build_themes  # noqa: E402
@@ -97,27 +97,36 @@ def test_the_file_arch_family_and_old_field_order(tmp_path: Path) -> None:
     page = ArchitecturePage(lab)
     page.reload()
     facts = page.facts()
-    assert facts["file arch"] == "qwen35moe"
-    assert facts["family"] == "Qwen3.6"
-    assert facts["layers"] == "24"
-    assert facts["native ctx"] == "131,072"
-    assert "KV cache" in facts and "extra flags" in facts
-    # The old page's fact order, and no invented field.
+    # One family row carries the raw file arch; there is no second row for it.
+    assert facts["family"] == "Qwen3.6 (file arch qwen35moe)"
+    assert "file arch" not in facts
+    assert facts["routing"] == "64 per layer, 8 active"
+    assert facts["native ctx"] == "131072"
+    assert "extra flags" not in facts
     labels = [row.label for row in page.architecture().rows]
-    assert labels[:4] == ["family", "file arch", "layers", "width"]
-    for invented in ("model", "engine arch", "gpu lane", "refused arch", "quant"):
-        assert invented not in labels
+    assert labels == ["family", "routing", "native ctx", "template", "KV cache"]
     architecture = page.architecture()
+    # The stack is drawn from the header, not from a generic shape string.
+    assert [step.label for step in architecture.stack] == [
+        "tokens",
+        "embed",
+        "block",
+        "norm",
+        "lm_head",
+    ]
+    assert architecture.stack[2].repeat == "x24"
+    assert "router 64 -> 8" in architecture.stack[2].detail
+    assert "ffn" not in architecture.stack[2].detail
     assert [row.label for row in architecture.file_rows] == [
         "size",
         "modified",
         "quant",
         "pictures",
     ]
-    assert [row.label for row in architecture.launcher_rows][:3] == [
+    # Invented placeholder rows are gone; only measured launcher facts remain.
+    assert [row.label for row in architecture.launcher_rows] == [
         "context",
-        "family",
-        "preset",
+        "draft",
     ]
 
 
@@ -127,8 +136,7 @@ def test_a_flint_file_has_no_refusal_note(tmp_path: Path) -> None:
     page = ArchitecturePage(lab)
     page.reload()
     facts = page.facts()
-    assert facts["file arch"] == "flint"
-    assert facts["family"] == "Flint"
+    assert facts["family"] == "Flint (file arch flint)"
     architecture = page.architecture()
     assert architecture.refused_note == ""
     assert architecture.refused_action == ""
@@ -145,8 +153,7 @@ def test_a_refused_arch_keeps_its_note(tmp_path: Path) -> None:
     page = ArchitecturePage(lab)
     page.reload()
     facts = page.facts()
-    assert facts["file arch"] == "llama"
-    assert facts["family"] == "not supported"
+    assert facts["family"] == "not supported (file arch llama)"
     assert "not one of the supported families" in page.architecture().refused_note
 
 
@@ -156,19 +163,50 @@ def test_the_loop_layout_loads_as_inkling(tmp_path: Path) -> None:
     page = ArchitecturePage(lab)
     page.reload()
     facts = page.facts()
-    assert facts["file arch"] == "inkling2_loop"
-    assert facts["family"] == "Inkling 2"
+    assert facts["family"] == "Inkling 2 (file arch inkling2_loop)"
     assert page.architecture().refused_note == ""
 
 
-def test_the_legacy_sections_are_in_order(tmp_path: Path) -> None:
+def test_the_stack_is_drawn_before_the_file_facts(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
     seed(lab, tmp_path)
     page = ArchitecturePage(lab)
     page.reload()
     lines = [line.strip() for line in page.panel.build_text(120).plain.splitlines()]
-    positions = [lines.index(name) for name in ("FROM THE FILE", "SHAPE", "FILE", "LAUNCHER")]
-    assert positions == sorted(positions)
+
+    def first(name: str) -> int:
+        return next(i for i, line in enumerate(lines) if line == name)
+
+    assert first("STACK") < first("MODEL") < first("FILE") < first("LAUNCHER")
+    assert "MODELS  1-1 of 1" in lines
+
+
+def test_the_model_list_is_windowed_and_names_its_range(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    rows = []
+    for index in range(9):
+        gguf = write_gguf(tmp_path / "models" / f"M{index}.gguf", "flint", name=f"M{index}")
+        rows.append(
+            {
+                "id": f"m{index}",
+                "name": f"M{index}",
+                "title": f"M{index}",
+                "family": "flint",
+                "arch": "flint",
+                "gguf": str(gguf),
+            }
+        )
+    lab.runtime_models_file.write_text(json.dumps({"models": rows}), encoding="utf-8")
+    page = ArchitecturePage(lab)
+    page.reload()
+    text = page.panel.build_text(120).plain
+    assert "MODELS  1-5 of 9" in text
+    # Still windowed, still showing the selection after moving it.
+    for _ in range(6):
+        page.step_model(1)
+    text = page.panel.build_text(120).plain
+    assert "MODELS  5-9 of 9" in text
+    assert "> M6" in text
 
 
 def test_the_top_says_what_this_pc_and_this_build_can_run(tmp_path: Path) -> None:
@@ -192,11 +230,12 @@ def test_the_top_says_what_this_pc_and_this_build_can_run(tmp_path: Path) -> Non
 
     text = page.panel.build_text(120).plain
     lines = [line.strip() for line in text.splitlines()]
-    head = lines.index("FROM THE FILE")
+    head = lines.index("STACK")
     for label in ("this pc", "this build", "this lane"):
         position = next(i for i, line in enumerate(lines) if line.startswith(label))
         assert position < head, label
-    assert any("PROVEN = a run was recorded here" in line for line in lines[:head])
+    # The legend is reference text, not a block on every model page.
+    assert not any("PROVEN = a run was recorded here" in line for line in lines)
 
 
 def test_a_pending_build_lane_is_named_not_hidden(tmp_path: Path) -> None:
@@ -249,12 +288,12 @@ def test_selection_moves_and_stays_in_range(tmp_path: Path) -> None:
     lab.runtime_models_file.write_text(json.dumps({"models": rows}), encoding="utf-8")
     page = ArchitecturePage(lab)
     page.reload()
-    assert page.facts()["family"] == "Qwen3.6"
+    assert page.facts()["family"].startswith("Qwen3.6")
     assert page.step_model(1) is True
-    assert page.facts()["family"] == "Flint"
+    assert page.facts()["family"].startswith("Flint")
     assert page.step_model(1) is False
     assert page.step_model(-1) is True
-    assert page.facts()["family"] == "Qwen3.6"
+    assert page.facts()["family"].startswith("Qwen3.6")
 
 
 def test_a_flint_page_renders_without_a_refused_row(tmp_path: Path) -> None:
@@ -273,6 +312,31 @@ def test_a_flint_page_renders_without_a_refused_row(tmp_path: Path) -> None:
             assert "flint" in screen
 
     asyncio.run(check())
+
+
+def test_the_stack_is_windowed_for_the_loop_layout(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path, arch="inkling2_loop", name="Caveling")
+    page = ArchitecturePage(lab)
+    page.reload()
+    stack = page.architecture().stack
+    block = next(step for step in stack if step.label == "block")
+    assert block.repeat == "x48 slots"
+    assert "core 24 layers" in block.detail
+
+
+def test_dates_use_one_format_and_counts_have_no_separators(tmp_path: Path) -> None:
+    import re
+
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path)
+    page = ArchitecturePage(lab)
+    page.reload()
+    facts = page.facts()
+    assert facts["native ctx"] == "131072"
+    assert "," not in facts["routing"]
+    modified = {row.label: row.value for row in page.architecture().file_rows}["modified"]
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", modified), modified
 
 
 class Host(App):
@@ -478,7 +542,7 @@ def test_architecture_page_renders_at_both_sizes(tmp_path: Path) -> None:
             for line in render_lines(pilot.app):
                 assert len(line) <= size[0], line
             text = "\n".join(render_lines(pilot.app))
-            assert "qwen35moe" in text and "FROM THE FILE" in text
+            assert "qwen35moe" in text and "STACK" in text
 
     asyncio.run(check((120, 36)))
     asyncio.run(check((80, 24)))
@@ -498,7 +562,7 @@ def test_a_section_head_is_followed_directly_by_its_first_row(
     page = ArchitecturePage(lab)
     page.reload()
     lines = page.panel.build_text(120).plain.splitlines()
-    for head in ("FROM THE FILE", "SHAPE", "FILE", "LAUNCHER"):
+    for head in ("STACK", "MODEL", "FILE", "LAUNCHER"):
         index = lines.index(f"  {head}")
         assert lines[index + 1].strip(), (head, lines[index + 1])
         assert index == 0 or not lines[index - 1].strip(), head
@@ -544,7 +608,7 @@ def test_a_long_value_or_reason_never_runs_past_the_width() -> None:
             ArchFact("file arch", "ok"),
         ),
         empty_reason="",
-        shape=(token,),
+        stack=(StackRow("block", token),),
         file_rows=(ArchFact("size", token),),
         launcher_rows=(ArchFact("context", token),),
         context_rows=(

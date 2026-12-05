@@ -118,7 +118,7 @@ class LogView:
             name = self.path.name
         else:
             name = "no log file"
-        level = f"LEVEL {self.level} (L)"
+        level = f"level {self.level} (v)"
         search = ""
         if self.search:
             if not self.matches:

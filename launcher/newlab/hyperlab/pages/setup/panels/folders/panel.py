@@ -18,12 +18,8 @@ class FolderRow:
 
 class FoldersPanel(Panel):
     def __init__(self, **kwargs) -> None:
-        super().__init__(
-            "Folders",
-            "I adds a folder, T or M types a path, Del removes one, B opens the "
-            "system folder dialog, S saves the supported files as launchers.",
-            **kwargs,
-        )
+        # No subtitle: the shell's hint bar is the one place keys are taught.
+        super().__init__("Folders", "", **kwargs)
         self.rows: list[FolderRow] = []
         self.cursor = 0
         self.mode = "folders"
@@ -34,7 +30,9 @@ class FoldersPanel(Panel):
 
     def on_mount(self) -> None:
         table = self.query_one("#setup-folders", DataTable)
-        table.add_columns("FOLDER", "MODE")
+        # One column: the mode a row is drawn in is already the panel's state,
+        # so a MODE cell only repeated it on every line.
+        table.add_columns("FOLDER")
         self.render_rows()
 
     def set_mode(self, mode: str) -> None:
@@ -53,12 +51,12 @@ class FoldersPanel(Panel):
             return
         table.clear()
         for row in self.rows:
-            table.add_row(row.label, self.mode)
+            table.add_row(row.label)
         if self.rows:
             index = max(0, min(self.cursor, len(self.rows) - 1))
             table.move_cursor(row=index)
         else:
-            table.add_row("no folder yet", self.mode)
+            table.add_row("no folder yet")
 
     def selected(self) -> FolderRow | None:
         if not self.rows:

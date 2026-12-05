@@ -748,7 +748,10 @@ def test_stage_settings_tick_mode_logs_and_unknown_keys(tmp_path: Path, monkeypa
 
             saved = json.loads(lab.settings_file.read_text(encoding="utf-8"))
             assert saved["tick"] == 2
-            assert saved["mode"] == "all"
+            assert saved["pin"] == {
+                "kind": "auto",
+                "logical": [0, 2, 4, 6],
+            }
             assert saved["run_logs"] is False
             assert saved["keep_me"] == 42
             assert page.status.startswith("settings from settings.json")
@@ -756,7 +759,7 @@ def test_stage_settings_tick_mode_logs_and_unknown_keys(tmp_path: Path, monkeypa
 
             again = SettingsStore(lab)
             assert again.values.tick == 2
-            assert again.values.mode == "all"
+            assert again.values.pin.logical == (0, 2, 4, 6)
             assert again.values.run_logs is False
 
     run(check())

@@ -194,11 +194,13 @@ def test_the_qwen4_knobs_write_as_flags_and_an_empty_value_emits_nothing() -> No
     assert "--qsa-top" not in settled
 
 
-def test_the_qwen4_mtp_control_is_refused_with_the_reason() -> None:
-    row = make_row("qwen4exp")
-    ok, why = flags.availability(row, flags.flag("--mtp"))
-    assert not ok
-    assert "not shippable yet" in why and "Qwen4" in why
-    assert flags.set_flag_value(row, flags.flag("--mtp"), "on")[0] is False
-    assert "not shippable yet" in archs.blurb("qwen4")
+def test_the_qwen4_mtp_drafter_is_ready_and_asks_two_tokens() -> None:
+    row = archs.arch_row("qwen4exp")
+    assert row is not None
+    assert row.mtp is True
+    assert row.mtp_ready is True
+    assert row.mtp_guesses == "2"
+    assert "MTP" in archs.blurb("qwen4")
+    ok, why = flags.availability(make_row("qwen4exp"), flags.flag("--mtp"))
+    assert ok, why
 

@@ -48,41 +48,52 @@ The commands below need the server's Python packages. Use the lab's own environm
 Every launcher the lab creates starts from the shipped launcher for its arch. This is the
 tuning it carries; the lab's self-test fails if a created launcher drifts off it.
 
-| flag | Qwen3.6 | Flint | Inkling 2 |
-| --- | --- | --- | --- |
-| `--max-context` | 131072 | 131072 | 131072 |
-| `--kv` | q4_0 | q4_0 | q4_0 |
-| `--kv-rotate` | on | on | on |
-| `--prompt-batch` | 1024 | 1024 | 1024 |
-| `--window` | 8 | 1 | 1 |
-| `--tail-skip` | 2 | 2 | 2 |
-| `--expert-swaps` | 64 | 64 | 64 |
-| `--expert-policy` | adaptive | adaptive | adaptive |
-| `--vram-reserve-mib` | auto | auto | 1536 |
-| `--threads` | auto | auto | auto |
-| `--attn-requant` | - | - | q5_0 |
-| `--loop-bf16` | - | - | on |
-| `--draft` | off | off | off |
-| `--mtp` | on | off | off |
-| `--mtp-guesses` | 3 | - | - |
-| `--ngram` | on | on | on |
-| `--ngram-guesses` | 7 | 7 | 7 |
-| `--ngram-match` | 2 | 0 | 2 |
-| sampling | 0.6 / 0.95 / 20 / 0 | 0.6 / 0.95 / 20 / 0 | 0.6 / 0.95 / 20 / 0 |
+| flag | Qwen3.6 | Flint | Inkling 2 | Qwen4 |
+| --- | --- | --- | --- | --- |
+| `--max-context` | 131072 | 131072 | 131072 | 131072 |
+| `--kv` | q4_0 | q4_0 | q4_0 | q4_0 |
+| `--kv-rotate` | on | on | on | on |
+| `--prompt-batch` | 1024 | 1024 | 1024 | 1024 |
+| `--window` | 8 | 1 | 1 | 8 |
+| `--tail-skip` | 2 | 2 | 2 | 2 |
+| `--expert-swaps` | 64 | 64 | 64 | 64 |
+| `--expert-policy` | classic | classic | classic | adaptive |
+| `--expert-admit` | - | - | - | v2 |
+| `--vram-reserve-mib` | auto | auto | 1536 | auto |
+| `--ram-experts-mib` | -1 | -1 | auto | -1 |
+| `--threads` | auto | auto | auto | auto |
+| `--attn-requant` | - | - | q5_0 | - |
+| `--loop-bf16` | - | - | on | - |
+| `--draft` | off | off | off | off |
+| `--mtp` | on | off | off | on |
+| `--mtp-guesses` | 3 | - | - | 2 |
+| `--ngram` | on | on | on | on |
+| `--ngram-guesses` | 7 | 7 | 7 | 7 |
+| `--ngram-match` | 2 | 0 | 2 | 2 |
+| sampling | 0.6 / 0.95 / 20 / 0 | 0.6 / 0.95 / 20 / 0 | 0.6 / 0.95 / 20 / 0 | 0.7 / 0.8 / 20 / 0 |
 
 `--tail-skip 2` is the shipped decode lever for all four. On Qwen3.6, `--window 8` lets the pass
 write up to eight tokens, `--mtp` guesses up to three of them from the model's own block, the
 repeat lookup (`--ngram`) fills a longer copy from an earlier repeat, and `--tail-skip 2` drops the
 experts the router ranks lowest. The three drafters have separate switches and separate depths.
 `DRAFT` is a separate draft head file and is mutually exclusive with `MTP`; the repeat lookup runs
-with either or with neither, which is why all four families ship it on. A window of one leaves
+with either or with neither. A window of one leaves
 every drafter inert, so Flint and Inkling ship the block sources off and turn one on only when a
 block and a window are chosen. The recorded
 Inkling prefill is 952 t/s with these flags and `--attn-requant q5_0` (`BENCH.md`). The expert
 profile is not part of the launcher; the engine fills it.
 
-Qwen4 has its own launcher, `qwen4`, and is not in this table. Its shipped values are in
-[models/qwen4.md](models/qwen4.md).
+Qwen4 now follows the Qwen3.6 canon: `--mtp on` with two guesses, `--window 8`, and the repeat
+lookup on with seven guesses and a match of 2. The window is eight because the measured step is
+nearly row-independent (1 row 130 ms, 3 rows 113 ms, 8 rows 108 ms), so a wider window is the
+decode lever. This is a hypothesis to measure, not a claimed speed. Earlier Qwen4 used a three-row
+window with the repeat lookup off; that is SUPERSEDED 2026-12-06. It also ships `--expert-policy
+adaptive` with `--expert-admit v2`. The other three families leave `--expert-admit` empty, so the
+engine keeps its v1 rule. Both are placement only: they choose which experts sit in VRAM and never change a
+result. `--expert-admit v2` amortizes a copy over the expert's measured uses instead of comparing
+one miss with one copy, so the resident set keeps following the workflow. It is scale-free: a 24 GB
+card keeps every expert resident and swaps nothing, and a 6 GB card keeps the hottest subset it can
+hold.
 
 Inkling 2 keeps 1536 MiB free beside the cache: at 17,011 tokens that took a prompt read from
 494.7 to 949.4 tok/s and left decode unchanged (36.7 against 36.4). `--threads auto` is the

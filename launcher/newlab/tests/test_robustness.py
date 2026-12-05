@@ -161,7 +161,7 @@ def test_bad_data_files_keep_every_page_alive(tmp_path: Path, monkeypatch) -> No
         app._read_prefs()
         assert app.refresh_tick == 2.0
         assert catalog.load_settings(lab).raw["keep_me"] == 42
-        assert SettingsStore(lab).values.cores == ()
+        assert SettingsStore(lab).values.pin.logical == ()
         write_json(lab.settings_file, {"tick": 0, "cores": "all"})
         app._read_prefs()
         assert app.refresh_tick == 1.0

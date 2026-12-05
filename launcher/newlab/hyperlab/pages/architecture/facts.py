@@ -1,13 +1,14 @@
 """Architecture facts, read from the file and the tables (read-only).
 
-The order and wording are the old Architecture page: FROM THE FILE, SHAPE,
-FILE, LAUNCHER.  A missing value is ``-``; nothing is invented.
+The page draws the model's stack first: the file's own layer shape, the router
+and the head, read from the GGUF header.  The file and launcher facts sit below
+it.  A missing value is ``-``; nothing is invented and no value is repeated.
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -24,19 +25,30 @@ class ArchFact:
 
 
 @dataclass(frozen=True)
+class StackRow:
+    """One block of the drawn stack: a name, its measured detail, a repeat."""
+
+    label: str
+    detail: str = ""
+    repeat: str = ""
+
+
+@dataclass(frozen=True)
 class Architecture:
     title: str
     path: str
     rows: tuple[ArchFact, ...]
     empty_reason: str = ""
     running: str = ""
-    shape: tuple[str, ...] = ()
+    stack: tuple[StackRow, ...] = ()
     file_rows: tuple[ArchFact, ...] = ()
     launcher_rows: tuple[ArchFact, ...] = ()
     refused_note: str = ""
     context_rows: tuple[ArchFact, ...] = ()
     legend: str = ""
     refused_action: str = ""
+    siblings: tuple[tuple[str, str], ...] = ()
+    selected_index: int = 0
 
 
 LEGEND = (
@@ -45,6 +57,9 @@ LEGEND = (
     "PENDING = not built or not measured.   "
     "REFUSED = the engine will not load it."
 )
+
+_STACK_DENSE = "mlp"
+_STACK_ROUTER = "router"
 
 _OS_TEXT = {"windows": "Windows", "linux": "Linux", "macos": "macOS"}
 
@@ -146,7 +161,6 @@ def context_rows(
     )
 
 
-
 def _header(model: Any) -> Any:
     gguf = str(getattr(model, "gguf", "") or "")
     if not gguf:
@@ -155,6 +169,15 @@ def _header(model: Any) -> Any:
 
 
 def _num(value: Any) -> str:
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError):
+        return "-"
+    return str(number) if number > 0 else "-"
+
+
+def _plain(value: Any) -> str:
+    """A count with no thousands separator; zero means unknown."""
     try:
         number = int(value or 0)
     except (TypeError, ValueError):
@@ -181,7 +204,53 @@ def _modified(path: str) -> str:
         stamp = Path(path).stat().st_mtime
     except OSError:
         return "-"
-    return datetime.fromtimestamp(stamp).strftime("%d %b %Y %H:%M")
+    return datetime.fromtimestamp(stamp).strftime("%Y-%m-%d %H:%M")
+
+
+def _stack(header: Any, arch: str) -> tuple[StackRow, ...]:
+    """The file's real block shape, one row per stack step.
+
+    Nothing is generic: the layer count, router width and head come from the
+    header.  Inkling's loop layout says how many slots the core fills.
+    """
+    layers = int(getattr(header, "layers", 0) or 0)
+    experts = int(getattr(header, "experts", 0) or 0)
+    used = int(getattr(header, "used", 0) or 0)
+    heads = int(getattr(header, "head", 0) or 0)
+    feed = int(getattr(header, "feed", 0) or 0)
+    width = int(getattr(header, "width", 0) or 0)
+    vocab = int(getattr(header, "vocab", 0) or 0)
+
+    rows: list[StackRow] = [StackRow("tokens")]
+    rows.append(StackRow("embed", f"{width} wide" if width else ""))
+    if layers <= 0:
+        block_detail = ""
+        repeat = "?"
+    else:
+        loop = str(arch or "").startswith("inkling2_loop")
+        slots = 48 if loop else layers
+        repeat = f"x{slots} slots" if loop else f"x{slots}"
+        pieces: list[str] = []
+        if loop:
+            pieces.append(f"core {layers} layers")
+        if heads:
+            pieces.append(f"{heads} heads")
+        if experts:
+            router = f"{_STACK_ROUTER} {experts}"
+            if used:
+                router += f" -> {used}"
+            pieces.append(router)
+        elif feed:
+            pieces.append(f"{_STACK_DENSE} {feed}")
+        elif not experts:
+            pieces.append(_STACK_DENSE)
+        if experts and feed:
+            pieces.append(f"ffn {feed}")
+        block_detail = " | ".join(pieces)
+    rows.append(StackRow("block", block_detail, repeat))
+    rows.append(StackRow("norm"))
+    rows.append(StackRow("lm_head", f"{vocab} vocab" if vocab else ""))
+    return tuple(rows)
 
 
 def build_architecture(
@@ -189,6 +258,8 @@ def build_architecture(
     model: Any | None,
     build: catalog.BuildInfo | None = None,
     host: str = "",
+    siblings: tuple[tuple[str, str], ...] = (),
+    selected_index: int = 0,
 ) -> Architecture:
     host = str(host or host_platform.host_os())
     context = context_rows(lab, host, build)
@@ -201,6 +272,8 @@ def build_architecture(
             "",
             context_rows=context,
             legend=LEGEND,
+            siblings=siblings,
+            selected_index=selected_index,
         )
     header = _header(model)
     path = str(getattr(model, "gguf", "") or "")
@@ -227,42 +300,29 @@ def build_architecture(
             context_rows=context,
             legend=LEGEND,
             refused_action=refused_action(arch) if refused else "",
+            siblings=siblings,
+            selected_index=selected_index,
         )
 
-    experts = "dense: no expert routing"
-    if header.experts > 0:
-        experts = f"{header.experts} per layer, {header.used} active"
     kv_now = str(getattr(model, "kv", "") or "q4_0")
+    experts = int(getattr(header, "experts", 0) or 0)
+    used = int(getattr(header, "used", 0) or 0)
+    if experts:
+        routing = f"{experts} per layer, {used} active"
+    else:
+        routing = "dense: no expert routing"
     rows = (
-        ArchFact("family", family or "not supported"),
-        ArchFact("file arch", arch or "-"),
-        ArchFact("layers", _num(header.layers)),
-        ArchFact("width", _num(header.width)),
-        ArchFact("experts", experts),
-        ArchFact("ffn", _num(header.feed)),
-        ArchFact("heads", _num(header.head)),
-        ArchFact("native ctx", f"{header.context:,}" if header.context else "-"),
-        ArchFact("vocab", f"{header.vocab:,}" if header.vocab else "-"),
+        ArchFact("family", f"{family} (file arch {arch or '-'})"),
+        ArchFact("routing", routing),
+        ArchFact("native ctx", _plain(getattr(header, "context", 0))),
         ArchFact(
             "template",
             "in the file (jinja)" if header.chat_template else "not in the file",
         ),
-        ArchFact("KV cache", f"{kv_now}   q4_0 is the standard"),
-        ArchFact("extra flags", "none"),
+        ArchFact("KV cache", kv_now),
     )
 
-    layers = int(header.layers or 0)
-    if header.experts > 0:
-        shape_line = (
-            f"tokens > embed > {layers} x [ attn | router top-k experts | ffn ] "
-            "> norm > lm_head"
-        )
-    else:
-        shape_line = (
-            f"tokens > embed > {layers} x [ attn | mlp ] > norm > lm_head"
-            "   dense, no router"
-        )
-    shape = (shape_line,)
+    stack = _stack(header, arch)
 
     pictures = "off"
     mmproj = str(getattr(model, "mmproj", "") or "")
@@ -278,14 +338,8 @@ def build_architecture(
         ArchFact("pictures", pictures),
     )
     launcher_rows = (
-        ArchFact("context", str(getattr(model, "context", "") or "-")),
-        ArchFact("family", str(getattr(model, "family", "") or "-")),
-        ArchFact("preset", "none"),
+        ArchFact("context", _plain(getattr(model, "context", 0)) or "-"),
         ArchFact("draft", draft),
-        ArchFact("port", "-"),
-        ArchFact("batch", "-"),
-        ArchFact("window", "-"),
-        ArchFact("swaps", "-"),
     )
     return Architecture(
         title,
@@ -293,13 +347,15 @@ def build_architecture(
         rows,
         "",
         "",
-        shape,
+        stack,
         file_rows,
         launcher_rows,
         refused,
         context,
         LEGEND,
         refused_action(arch) if refused else "",
+        siblings,
+        selected_index,
     )
 
 
@@ -317,6 +373,8 @@ def refused_note_text() -> str:
 __all__ = [
     "ArchFact",
     "Architecture",
+    "LEGEND",
+    "StackRow",
     "build_architecture",
     "refused_note_text",
 ]

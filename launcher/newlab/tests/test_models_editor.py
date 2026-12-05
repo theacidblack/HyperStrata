@@ -1100,15 +1100,17 @@ def test_editor_names_the_model_and_shows_dirty_and_refusals(tmp_path: Path) -> 
 
             state = str(editor.query_one("#editor-state").render())
             assert "Flint-Q4" in state, "the model being edited is not named"
-            assert "UNSAVED" not in state
+            assert "unsaved" not in state
             assert not editor.query("#editor-summary")
 
             # A valid change is kept in the catalog but is not a full save yet.
             editor._apply("ctx", "196608")
             await pilot.pause()
             state = str(editor.query_one("#editor-state").render())
-            assert "UNSAVED CHANGES" in state
-            assert "Esc saves" in state
+            assert "unsaved" in state
+            # The state row is on screen, not in a head the shell hides.
+            assert editor.query_one("#editor-state").display is True
+            assert editor.query_one("#editor-state").region.height == 1
 
             # A bad number refuses in place and names the whole allowed range.
             editor._apply("ctx", "999999")
@@ -1120,7 +1122,7 @@ def test_editor_names_the_model_and_shows_dirty_and_refusals(tmp_path: Path) -> 
             assert editor.action_save().ok
             await pilot.pause()
             state = str(editor.query_one("#editor-state").render())
-            assert "UNSAVED" not in state
+            assert "unsaved" not in state
 
     asyncio.run(check())
 

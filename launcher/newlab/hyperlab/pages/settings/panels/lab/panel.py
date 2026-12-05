@@ -70,7 +70,6 @@ class LabPanel(Section):
     def row_texts(self) -> dict[str, tuple[str, str]]:
         """Every row as ``value, note``: the value alone, the facts beside it."""
         values = self.store.values
-        defaults = self.store.defaults()
         state = self.shim()
         command_note = (
             "on PATH - enter removes the command; the folder and PATH stay"
@@ -82,7 +81,6 @@ class LabPanel(Section):
                 f"every {values.tick} s",
                 self._note(
                     "settings-lab-tick",
-                    f"default every {defaults.tick} s",
                     "1 to 5 s; + and - step it",
                 ),
             ),
@@ -90,7 +88,6 @@ class LabPanel(Section):
                 f"{values.theme} - {palette.ACCENT_NAMES.get(values.theme, '')}",
                 self._note(
                     "settings-lab-theme",
-                    f"default {defaults.theme}",
                     f"enter previews {len(palette.THEME_ORDER)} themes",
                 ),
             ),
@@ -98,7 +95,6 @@ class LabPanel(Section):
                 "on" if values.run_logs else "off",
                 self._note(
                     "settings-lab-logs",
-                    f"default {'on' if defaults.run_logs else 'off'}",
                     "each run writes one file; off keeps none",
                 ),
             ),
@@ -106,7 +102,6 @@ class LabPanel(Section):
                 "on" if values.boot_anim else "off",
                 self._note(
                     "settings-lab-boot",
-                    f"default {'on' if defaults.boot_anim else 'off'}",
                     "the one-second card at start",
                 ),
             ),
@@ -114,7 +109,6 @@ class LabPanel(Section):
                 "on" if values.keep_running else "off",
                 self._note(
                     "settings-lab-keep",
-                    f"default {'on' if defaults.keep_running else 'off'}",
                     "on keeps the engine loaded and its memory in use after the lab closes",
                 ),
             ),

@@ -73,7 +73,7 @@ $script:FlagRegistry = @(
     @{ Name = "--stage-read-mib"; Kind = "number"; Group = "PROMPT"; Arches = @(); Default = "2048"; Step = 128;
        Help = "a prompt read of several batches grows the staging buffer to N" },
     @{ Name = "--phase-swap"; Kind = "text"; Group = "PROMPT"; Arches = @(); Default = "off"; Field = "phase_prefill";
-       Help = "P,D: free VRAM the expert cache gives up for a prompt read (P) and fills back for the answer (D); the experts leave least used first and come back most used first" },
+       Help = "P,D: free VRAM the expert cache gives up for a prompt read (P) and fills back for the answer (D); the experts leave least used first and come back most used first. Unset, the engine applies its family's own pair (1024,512 for every family today)" },
     @{ Name = "--cpu-share"; Kind = "number"; Group = "PROMPT"; Arches = @(); Default = "auto"; Float = $true; Step = 0.05;
        Help = "share of those experts the CPU computes meanwhile (0 = none)" },
 

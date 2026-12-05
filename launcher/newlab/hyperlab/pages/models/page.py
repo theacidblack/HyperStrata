@@ -21,7 +21,6 @@ from .panels.model_table.panel import ModelTablePanel
 from .picker import GgufPickerScreen
 from .presets import ContextScreen, PresetPickerScreen
 from .screens import PromptScreen
-from .state import file_word
 
 
 def running_model_id(lab) -> str:
@@ -135,14 +134,10 @@ class ModelsPage(LabPage):
 
     @property
     def status(self) -> str:
+        """The page's one word.  A file count belongs to the list, not here."""
         if self._scanning:
-            return "MODELS SCANNING (LIST STAYS USABLE)"
-        loaded = service.load_rows(getattr(self.app, "lab_paths", None))
-        ok = 0
-        for row in loaded.rows:
-            if file_word(service.model_state(row)) == "file ok":
-                ok += 1
-        return f"MODELS {ok}/{len(loaded.rows)} FILES OK"
+            return "MODELS SCANNING"
+        return "MODELS"
 
     def reload(self) -> None:
         self._fit_width()

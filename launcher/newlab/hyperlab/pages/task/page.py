@@ -12,15 +12,13 @@ from textual.containers import Horizontal
 from textual.widgets import Static
 
 from hyperlab import keymap
-from hyperlab.components import Dialog, StatusChip
+from hyperlab.components import Dialog
 from hyperlab.pages.base import LabPage
 from .load import LoadScreen, LoadState, load_state
 from .model import TaskModel
 from .panels.load.panel import LoadPanel
 from .panels.log.panel import LogPanel
 from .panels.stages.panel import StagePanel
-
-_CHIP = {"working": "running", "done": "ready", "failed": "failed", "cancelled": "cancelled"}
 
 
 class TaskPage(LabPage):
@@ -60,7 +58,6 @@ class TaskPage(LabPage):
         with Horizontal(classes="page-head"):
             yield Static("Task", classes="title")
             yield Static("", id="task-note", classes="subtitle")
-        yield StatusChip("IDLE", "neutral", id="task-chip")
         yield self.stage_panel
         yield self.log_panel
         yield self.load_panel
@@ -98,15 +95,13 @@ class TaskPage(LabPage):
         self.load_panel.display = loading
         self.stage_panel.display = not loading
         self.log_panel.display = not loading
-        word = model.status_word if model is not None else "idle"
+        # One state: the stage glyphs carry each step, and this line carries
+        # the overall word and the elapsed time.  No chip, no second word.
         try:
-            self.query_one("#task-chip", StatusChip).set_text(
-                word.upper(), _CHIP.get(word, "neutral")
-            )
             note = self.last_message or (model.note if model is not None else "")
             if not note and model is not None:
-                note = f"{model.elapsed():.1f} s elapsed"
-            if not note and model is None:
+                note = f"{model.status_word} - {model.elapsed():.1f} s elapsed"
+            if not note:
                 note = "No task is running."
             self.query_one("#task-note", Static).update(note)
         except Exception:  # noqa: BLE001 - not mounted yet

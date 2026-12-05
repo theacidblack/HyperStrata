@@ -7,6 +7,10 @@ field, so sand, acid, violet and orange each read as their own scheme.
 Accent is a state colour, not decoration: selected row, active tab and the
 cursor line.  Section heads use white bold, labels grey, values white, hints
 dim and unavailable rows the disabled grey.
+
+The window itself is transparent on every preset, so the terminal's own
+background shows behind every page.  Dialogs keep an owned dark fill so their
+text stays readable on any host theme.
 """
 
 from __future__ import annotations
@@ -14,6 +18,9 @@ from __future__ import annotations
 from typing import Any
 
 BACKGROUND = "#000000"
+
+# The window never paints: App and Screen resolve this to transparent.
+WINDOW_BACKGROUND = "transparent"
 
 # The shared neutral roles: text levels, rules and status words.
 SAND: dict[str, str] = {
@@ -87,7 +94,7 @@ def tint(accent: str, background: str = BACKGROUND, ratio: float = SELECT_RATIO)
 DEFAULT_THEME = "sand"
 THEME_ORDER: tuple[str, ...] = ("sand", "acid", "violet", "orange")
 
-BACKGROUNDS: dict[str, str] = {name: BACKGROUND for name in THEME_ORDER}
+BACKGROUNDS: dict[str, str] = {name: WINDOW_BACKGROUND for name in THEME_ORDER}
 
 
 def _build() -> dict[str, dict[str, str]]:
@@ -130,9 +137,18 @@ def colour(theme: str, role: str) -> str:
     return THEMES.get(theme, THEMES[DEFAULT_THEME]).get(role, "")
 
 
+# Kept so a call site can say which form it wants; both are the same hex.
+rich_colour = colour
+
+
+def css_colour(theme: str, role: str) -> str:
+    """Textual stylesheet value for one role.  Hex is valid in both places."""
+    return colour(theme, role)
+
+
 def background(theme: str) -> str:
-    """The painted background; every preset is black."""
-    return BACKGROUNDS.get(theme, BACKGROUND)
+    """The painted window background; every preset leaves it to the terminal."""
+    return BACKGROUNDS.get(theme, WINDOW_BACKGROUND)
 
 
 def next_theme(name: str) -> str:
@@ -167,7 +183,10 @@ def textual_roles(theme: str) -> dict[str, str]:
             "rule-line": roles["rule"],
             "surface": surface,
             "surface-container": surface,
-            "surface-container-high": surface,
+            # A raised panel keeps an owned dark fill: white body text stays
+            # readable on it even when the page behind is transparent.
+            "surface-container-high": BACKGROUND,
+            "window-bg": WINDOW_BACKGROUND,
         }
     )
     return out

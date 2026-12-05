@@ -211,9 +211,18 @@ class SetupPage(LabPage):
             pass
 
     def apply_scan(self, folder: str, findings: list[scan_service.Finding]) -> None:
+        """A finished scan is also the save: choose a folder, get launchers.
+
+        The user asked for one flow.  A background scan that finds new,
+        supported files now writes them as launchers itself; the explicit
+        Save key stays for a rescan or a file added later.
+        """
         self.findings = findings
-        self._scan_message(folder)
         self.findings_panel.set_findings(self.findings)
+        if scan_service.new_count(self.lab, self.findings):
+            self.save()
+        else:
+            self._scan_message(folder)
 
     def scan_selected(self) -> list[scan_service.Finding]:
         folder = self.selected_folder()

@@ -1,7 +1,7 @@
-"""The boot card: the product name, one loading bar, the version below it.
+"""The boot card: the product name, then the installed version below it.
 
-Owner order 2026-12-02: three elements only, calm and on one column.  No
-engine checks, no log lines, no percentage: the bar is a short, fixed wait, it
+Two honest elements, calm and on one column.  There is no progress bar: the
+wait is fixed, so a bar would claim work that is not happening.  The card
 finishes by itself, and any key or a click leaves it early.  Headless runs
 never see it, and the saved boot setting still turns it off.
 """
@@ -16,12 +16,15 @@ from textual.widgets import Static
 from hyperlab import brand
 from hyperlab.tokens import spacing, palette
 
-TICK_SECONDS = 0.02
+TICK_SECONDS = 0.08
 LOAD_SECONDS = 1.0
 HOLD_SECONDS = 0.20
 AUTO_SECONDS = LOAD_SECONDS + HOLD_SECONDS
 
-BAR_WIDTH = 24
+# One spinner, four frames, 120 ms a frame.  It says "working", not "40%".
+SPINNER = "|/-\\"
+SPINNER_SECONDS = 0.12
+REVEAL_SECONDS = 0.08
 
 # Kept for callers that still ask for the old rows; the card no longer prints
 # them.  The boot card has exactly three elements.
@@ -38,7 +41,6 @@ _FONT: dict[str, tuple[str, ...]] = {
     "A": (" ### ", "#   #", "#####", "#   #", "#   #"),
 }
 _BLOCK = "\u2588"
-_TRACK = "\u2591"
 
 
 def block_rows(word: str) -> list[str]:
@@ -52,13 +54,15 @@ def block_rows(word: str) -> list[str]:
 class BootScreen(Screen[None]):
     SCREEN_KEY = "boot"
     DEFAULT_CSS = """
+    /* A splash owns its canvas: it covers the app behind it, so the logo and
+       the version never mix with the page that is already drawn. */
     BootScreen {
-        background: $surface;
+        background: $surface-container-high;
     }
     BootScreen #boot-canvas {
         width: 1fr;
         height: 1fr;
-        background: $surface;
+        background: $surface-container-high;
     }
     """
 
@@ -74,6 +78,9 @@ class BootScreen(Screen[None]):
     def on_mount(self) -> None:
         self._paint()
         self._timer = self.set_interval(TICK_SECONDS, self._tick, name="boot-tick")
+
+    def on_resize(self, event) -> None:  # noqa: ANN001 - Textual event
+        self._paint()
 
     @property
     def elapsed(self) -> float:
@@ -98,31 +105,40 @@ class BootScreen(Screen[None]):
                 return ""
         return ""
 
-    def _bar(self) -> str:
-        progress = min(1.0, self.elapsed / LOAD_SECONDS)
-        filled = int(round(progress * BAR_WIDTH))
-        return _BLOCK * filled + _TRACK * (BAR_WIDTH - filled)
-
     def _canvas(self) -> Text:
         width = max(1, int(self.size.width or 80))
         height = max(1, int(self.size.height or 24))
         accent = self._role("accent")
         muted = self._role("muted")
 
-        word = brand.PRODUCT
+        logo = block_rows(brand.PRODUCT)
         version = self._version()
-        bar = self._bar()
-        block = max(cell_len(word), cell_len(bar), cell_len(version))
+        logo_width = max(cell_len(row) for row in logo)
+        # Keep the frame stable while the logo reveals: every row reserves its
+        # cells, so nothing jumps when a row appears.
+        block = max(logo_width, cell_len(version))
         left = max(0, (width - block) // 2)
-        # Three elements, one blank row between the name and the bar; the
-        # whole group sits on one calm centre line.
-        top = max(1, (height - (3 + spacing.SPACE_1)) // 2)
+        top = max(1, (height - (len(logo) + 3 + spacing.SPACE_1)) // 2)
         pad = " " * left
 
+        shown = min(len(logo), 1 + int(self.elapsed / REVEAL_SECONDS))
         lines: list[Text] = [Text("") for _ in range(top)]
-        lines.append(Text(pad + word, style=f"bold {accent}"))
+        for index, row in enumerate(logo):
+            if index < shown:
+                lines.append(Text(pad + row, style=f"bold {accent}"))
+            else:
+                lines.append(Text(pad + " " * cell_len(row)))
         lines.append(Text(""))
-        lines.append(Text(pad + bar, style=accent))
+        if self.elapsed < AUTO_SECONDS:
+            frame = int(self.elapsed / SPINNER_SECONDS) % len(SPINNER)
+            lines.append(
+                Text(
+                    pad + SPINNER[frame] + "  starting",
+                    style=muted,
+                )
+            )
+        else:
+            lines.append(Text(pad + version, style=muted))
         lines.append(Text(pad + version, style=muted))
 
         canvas = Text()

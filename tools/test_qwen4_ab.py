@@ -240,6 +240,59 @@ class FrozenPair(unittest.TestCase):
         self.assertIn("'0'", stderr.getvalue())
 
 
+class LiveExperts(unittest.TestCase):
+    """--live-experts clears both freeze variables; the default still forces both to "1"."""
+
+    def test_default_env_forces_both_freeze_switches(self):
+        env = AB.frozen_env({})
+        self.assertEqual(env["STRATA_SPEC_FIXED"], "1")
+        self.assertEqual(env["STRATA_FREEZE_EXPERTS"], "1")
+        self.assertEqual(AB._frozen_label(env), "yes")
+
+    def test_live_env_clears_both_even_when_the_caller_set_them(self):
+        env = AB.frozen_env({"STRATA_SPEC_FIXED": "1", "STRATA_FREEZE_EXPERTS": "1"}, live=True)
+        self.assertNotIn("STRATA_SPEC_FIXED", env)
+        self.assertNotIn("STRATA_FREEZE_EXPERTS", env)
+        self.assertNotEqual(AB._frozen_label(env), "yes")
+
+    def test_live_env_is_what_the_arm_process_sees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "env.txt"
+            engine = root / "fake_engine.py"
+            engine.write_text(FAKE_ENGINE, encoding="ascii")
+            os.environ["FAKE_ENV_LOG"] = str(log)
+            try:
+                env = AB.frozen_env(dict(os.environ), live=True)
+                samples = AB.run_arm(engine, "model.gguf", [1, 2], ("live", []), _arm_args(),
+                                     env=env)
+                self.assertIsNotNone(samples[0])
+            finally:
+                del os.environ["FAKE_ENV_LOG"]
+            self.assertEqual(log.read_text(encoding="ascii").splitlines(), ["<unset> <unset>"])
+
+    def test_live_header_says_the_cache_moves(self):
+        summary = AB.summarize([AB.parse_answer(TEL_EQ)])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            AB.report([("base", summary, "BASE")], info=AB.binary_info(__file__),
+                      env=AB.frozen_env({}, live=True), live=True)
+        text = out.getvalue()
+        self.assertIn("LIVE (--live-experts)", text)
+        self.assertIn("moves during the run", text)
+        self.assertIn("engine clock only", text)
+        self.assertNotIn("STRATA_FREEZE_EXPERTS=1", text)
+
+    def test_main_passes_the_switch_to_the_env_and_defaults_off(self):
+        for argv, expected in (([], False), (["--live-experts"], True)):
+            with mock.patch.object(AB, "frozen_env", return_value={}) as env_fn, \
+                    mock.patch.object(AB, "stale_binary", return_value=(True, "stale")):
+                code = AB.main(["--bin", "missing.exe", "--model", "m.gguf",
+                                "--arm", "base"] + argv)
+            self.assertEqual(code, 2)
+            env_fn.assert_called_once_with(live=expected)
+
+
 class ParsedEngineFields(unittest.TestCase):
     def test_lookup_counts_and_tokens_step_are_attached(self):
         got = AB.parse_answer(TEL_EQ.replace("draft_acc=0.7765", "") + "\n" + LOOKUP_LINE)

@@ -246,13 +246,17 @@ def test_the_empty_server_page_is_one_state_and_one_next_step(tmp_path: Path) ->
             await pilot.pause(0.3)
             page.reload()
             await pilot.pause()
-            assert str(page.query_one("#server-state").render()) == "No model is running."
+            assert str(page.query_one("#server-state").render()) == ""
+            assert str(page.query_one("#server-empty").render()) == "No model is running."
             assert (
                 str(page.query_one("#server-empty-note").render())
-                == "Choose a model on Launchers, then press S."
+                == "Choose a model on Launchers; its log appears here."
             )
-            assert page.query_one("#server-empty").display is False
+            assert page.query_one("#server-empty-wrap").display
+            assert page.query_one("#server-empty").display
             assert not page.feed_panel.display
+            # The empty state takes the body; it is not two lines over a void.
+            assert page.query_one("#server-empty-wrap").size.height >= page.size.height - 8
             for line in page.app.screen._compositor.render_strips():
                 assert len(line.text.rstrip()) <= size[0]
 
@@ -323,8 +327,14 @@ def test_a_running_server_is_one_status_line_and_the_log(tmp_path: Path) -> None
     run(check())
 
 
-def test_a_stopped_server_shows_no_log_panel(tmp_path: Path) -> None:
+def test_a_stopped_server_keeps_its_log_on_the_page(tmp_path: Path) -> None:
     svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    svc.task_lines = [
+        " load   experts loaded: in 8.4 s",
+        " ready  http://127.0.0.1:8099/v1",
+        " answer      41 /     512      0.5 s    81.3 tok/s",
+    ]
     page = ServerPage(svc, id="page-server", classes="page")
 
     async def check() -> None:
@@ -332,9 +342,89 @@ def test_a_stopped_server_shows_no_log_panel(tmp_path: Path) -> None:
             await pilot.pause(0.3)
             page.reload()
             await pilot.pause()
-            assert not page.feed_panel.display
-            assert page.query_one("#server-empty").display is False
-            assert page.query_one("#server-empty-note").display
+            svc._process = None  # noqa: SLF001 - the fake child is gone
+            page.reload()
+            await pilot.pause()
+            assert page.feed_panel.display
+            assert page.feed_panel.window()
+            assert str(page.query_one("#server-state").render()).startswith("stopped")
+            assert not page.query_one("#server-empty-wrap").display
+            note = str(page.query_one("#server-feed-note").render())
+            assert "end of the recorded run" in note, note
+
+    run(check())
+
+
+def test_the_server_hosts_the_files_view_and_keeps_every_log_key(tmp_path: Path) -> None:
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    log = tmp_path / "lab" / "logs" / "qwen-test.log"
+    log.write_text(
+        " ready  http://127.0.0.1:8099/v1\n"
+        " error: the engine refused --foo\n",
+        encoding="utf-8",
+    )
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            assert page.view == "live"
+            assert not page.query_one("#server-files").display
+
+            # `l` opens the Files view in this page, not the Logs tab.
+            page.action_open_logs()
+            await pilot.pause()
+            assert page.app.shown == []
+            assert page.view == "files"
+            assert page.query_one("#server-files").display
+            assert page.files_page.display
+
+            # The list and viewer keep search, level, follow, export and wrap.
+            page.files_page.open_file(log)
+            await pilot.pause()
+            assert page.files_page.open_viewer is True
+            assert page.files_page.panel.wrap is True
+            assert page.files_page.search("refused").ok
+            assert page.files_page.cycle_level().ok
+            assert page.files_page.follow(False).ok
+
+            # Esc closes the viewer first, then returns to the live tail.
+            assert page.back() is True
+            assert page.view == "files"
+            assert page.files_page.open_viewer is False
+            assert page.back() is True
+            assert page.view == "live"
+            assert not page.query_one("#server-files").display
+            assert page.feed_panel.display
+
+    run(check())
+
+
+def test_log_lines_wrap_by_default_and_w_turns_wrap_off(tmp_path: Path) -> None:
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    svc.task_lines = ["answer " + "z" * 400]
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page, (80, 24)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            body = page.query_one("#server-feed", RichLog)
+            assert page.feed_panel.wrap is True
+            assert body.wrap is True
+            page.focus()
+            await pilot.press("W")
+            await pilot.pause()
+            assert page.feed_panel.wrap is False
+            assert body.wrap is False
+            await pilot.press("W")
+            await pilot.pause()
+            assert page.feed_panel.wrap is True
 
     run(check())
 
@@ -373,14 +463,15 @@ def test_the_feed_scroll_is_honest_and_keeps_the_error_in_reach(tmp_path: Path) 
             assert "refused --foo" in note, note
             assert "f follows" in note, note
 
-            # A clean stop after a run is "stopped", not the never-started page.
+            # A clean stop keeps the same tail on screen, frozen.
             svc._process = None  # noqa: SLF001 - the fake child is gone
             page.reload()
             await pilot.pause()
-            assert str(page.query_one("#server-state").render()) == "stopped"
-            assert str(page.query_one("#server-empty").render()) == "The model is not running."
-            assert "S starts" not in str(page.query_one("#server-empty-note").render())
-            assert "Retry" in str(page.query_one("#server-empty-note").render())
+            assert str(page.query_one("#server-state").render()).startswith("stopped")
+            assert page.feed_panel.display
+            assert not page.query_one("#server-empty-wrap").display
+            note = str(page.query_one("#server-feed-note").render())
+            assert "end of the recorded run" in note, note
 
     run(check())
 
@@ -431,9 +522,14 @@ def test_enter_r_and_x_drive_the_page(tmp_path: Path) -> None:
             page.focus()
             await pilot.press("enter")
             await pilot.pause()
-            assert page.app.shown == ["logs"]
+            # The run log opens inside Server, not on the Logs tab.
+            assert page.app.shown == []
+            assert page.view == "files"
+            assert page.files_page.open_viewer is True
             assert "opened" in page.last_message
 
+            page.show_live()
+            page.focus()
             page.last_message = ""
             await pilot.press("r")
             await pilot.pause()
@@ -904,16 +1000,16 @@ def test_a_failed_start_shows_retry_clear_exit_code_and_the_last_line(
             await pilot.pause(0.3)
             page.reload()
             await pilot.pause()
-            empty = str(page.query_one("#server-empty").render())
-            note = str(page.query_one("#server-empty-note").render())
+            assert str(page.query_one("#server-state").render()) == "failed"
+            reason = str(page.query_one("#server-reason").render())
+            assert "exit code 7" in reason, reason
+            assert "--foo" in reason, reason
             actions = page.query_one("#server-actions")
-            assert empty == "The model is not running."
-            assert "exit code 7" in note, note
-            assert "last log line" in note and "--foo" in note, note
-            assert "Retry" in note and "Clear run" in note, note
-            assert "S starts the selected model again" not in note, note
             assert actions.display
-            assert "Retry" in str(actions.render())
+            assert "S retry" in str(actions.render())
+            assert "k clear" in str(actions.render())
+            assert page.feed_panel.display
+            assert not page.query_one("#server-empty-wrap").display
 
     run(check())
 
@@ -1113,12 +1209,13 @@ def test_the_empty_state_is_one_state_and_one_next_step_at_the_small_sizes(
             await pilot.pause(0.3)
             page.reload()
             await pilot.pause()
-            assert str(page.query_one("#server-state").render()) == "No model is running."
+            assert str(page.query_one("#server-state").render()) == ""
+            assert str(page.query_one("#server-empty").render()) == "No model is running."
             assert (
                 str(page.query_one("#server-empty-note").render())
-                == "Choose a model on Launchers, then press S."
+                == "Choose a model on Launchers; its log appears here."
             )
-            assert not page.query_one("#server-empty").display
+            assert page.query_one("#server-empty-wrap").display
             assert not page.query_one("#server-reason").display
             assert not page.query_one("#server-actions").display
             assert not page.feed_panel.display
@@ -1141,8 +1238,8 @@ def test_follow_says_why_there_is_nothing_to_follow(tmp_path: Path) -> None:
             page.focus()
             await pilot.press("f")
             await pilot.pause()
-            assert "nothing is streaming" in page.last_message, page.last_message
-            assert "press S" in page.last_message, page.last_message
+            assert "no run to follow" in page.last_message, page.last_message
+            assert "start a model with S" in page.last_message, page.last_message
             assert page.feed_panel.rows_back == 0
 
     run(check())
@@ -1167,6 +1264,6 @@ def test_s_while_running_does_not_leave_a_failed_state_behind(tmp_path: Path) ->
             svc.stop()
             page.reload()
             await pilot.pause()
-            assert str(page.query_one("#server-state").render()) == "stopped"
+            assert str(page.query_one("#server-state").render()).startswith("stopped")
 
     run(check())

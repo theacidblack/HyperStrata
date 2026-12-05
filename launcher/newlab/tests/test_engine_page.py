@@ -37,9 +37,6 @@ HEADINGS = [
     "THIS PC",
     "ENGINE",
     "BUILD SETTINGS",
-    "GPU LANES",
-    "CPU INSTRUCTION SET",
-    "EXACT COMMANDS",
 ]
 
 
@@ -252,7 +249,8 @@ def test_p_and_i_open_the_pickers_and_apply(tmp_path: Path) -> None:
     run(check())
 
 
-def test_a_lane_row_ticks_by_click_and_by_space(tmp_path: Path) -> None:
+def test_the_gpu_and_cpu_rows_open_their_pickers(tmp_path: Path) -> None:
+    """The lists are gone, so the one row each must still reach the choice."""
     from hyperlab.services import build_config
 
     async def check() -> None:
@@ -265,19 +263,26 @@ def test_a_lane_row_ticks_by_click_and_by_space(tmp_path: Path) -> None:
             page.host = fake_host()
             page.reload()
             await pilot.pause()
-            # Position 6 is Ampere RTX 30 / 86-real.
-            row = page.query_one("#lane-row-6")
-            page.scroll_to_widget(row, animate=False)
+            app.set_level("page")
             await pilot.pause()
-            await pilot.click("#lane-row-6")
+
+            page.select_row("row-build-gpu")
+            await pilot.press("enter")
             await pilot.pause()
+            assert type(app.screen).__name__ == "MultiPick"
+            await pilot.press("space")  # the first real lane: Pascal P100
+            await pilot.press("enter")
+            await pilot.pause()
+            assert build_config.load(page._lab_paths()).lanes == (60,)
+
+            page.select_row("row-build-cpu")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "MultiPick"
+            await pilot.press("down")
+            await pilot.press("down")  # AVX2
             await pilot.press("space")
-            await pilot.pause()
-            assert 86 in build_config.load(page._lab_paths()).lanes
-            isa_row = page.query_one("#isa-row-2")
-            page.scroll_to_widget(isa_row, animate=False)
-            await pilot.pause()
-            await pilot.click("#isa-row-2", times=2)  # AVX2, double-click
+            await pilot.press("enter")
             await pilot.pause()
             assert build_config.load(page._lab_paths()).floor == "avx2"
 
@@ -467,8 +472,6 @@ def test_a_finished_build_names_the_choices_and_the_install_path(
     run(check())
 
 def test_auto_shows_one_lane_and_no_other_tick(tmp_path: Path) -> None:
-    from hyperlab.pages.engine.panels.build_page.panel import LanesPanel
-
     async def check() -> None:
         app = HyperLab(lab_paths=make_paths(tmp_path))
         async with app.run_test(size=(120, 36)) as pilot:
@@ -483,11 +486,10 @@ def test_auto_shows_one_lane_and_no_other_tick(tmp_path: Path) -> None:
             assert page.settings is not None and page.settings.arch_text == "auto"
             assert page.current_plan is not None
             assert page.current_plan.arch == "86-real"
-            panel = page.query_one(LanesPanel)
-            auto = str(panel.query_one("#lane-row-0").render())
-            assert "86-real" in auto and ";" not in auto
-            marks = panel._marks()
-            assert marks[0] is True and not any(marks[1:]), marks
+            auto = str(page.query_one("#build-gpu").render())
+            assert "auto (86-real)" in auto and ";" not in auto
+            rows = [widget.id for widget in page.walk_children() if widget.id]
+            assert not [ident for ident in rows if ident.startswith("lane-row-")]
 
     run(check())
 
@@ -553,14 +555,14 @@ def test_the_cursor_walks_every_row_and_acts(tmp_path: Path) -> None:
             await pilot.pause()
             assert build_config.load(page._lab_paths()).vision == "1"
 
-            # A lane row: click selects, double-click ticks.
-            row = page.query_one("#lane-row-6")
-            row.scroll_visible(animate=False)
+            # The GPU row is the lane list now: Enter opens the picker.
+            page.select_row("row-build-gpu")
+            await pilot.press("enter")
             await pilot.pause()
-            await pilot.click("#lane-row-6", times=2)
+            assert type(app.screen).__name__ == "MultiPick"
+            await pilot.press("escape")
             await pilot.pause()
-            assert page.current_row == "lane-row-6"
-            assert 86 in build_config.load(page._lab_paths()).lanes
+            assert page.current_row == "row-build-gpu"
 
     run(check())
 
@@ -902,3 +904,173 @@ def test_a_toolkit_newer_than_the_driver_gets_one_sentence() -> None:
     assert "needs an NVIDIA driver" not in " ".join(
         plan.plan(plan.BuildRequest(arch="86", toolkit="13.3"), fresh).notes
     )
+
+
+# --------------------------------------------------------------------------
+# One action plus the facts: the cut that keeps the build decision on one screen
+# --------------------------------------------------------------------------
+def test_the_action_the_cost_and_the_facts_fit_one_screen(tmp_path: Path) -> None:
+    """At the smallest sizes the action, its cost and the facts need no scroll."""
+
+    async def check(size: tuple[int, int]) -> None:
+        app = HyperLab(lab_paths=make_paths(tmp_path))
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause(0.35)
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page = app.query_one("#page-engine")
+            page.host = fake_host()
+            page.settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3", jobs="6")
+            page.reload()
+            await pilot.pause(0.1)
+            assert page.scroll_offset.y == 0
+            bottom = page.region.y + page.region.height
+            for ident in (
+                "#row-build-run",
+                "#engine-cost",
+                "#row-fact-profile",
+                "#row-fact-cpu",
+                "#row-fact-toolkit",
+                "#row-engine-installed",
+            ):
+                widget = page.query_one(ident)
+                assert widget.display, (size, ident)
+                assert widget.region.bottom <= bottom, (size, ident, widget.region, bottom)
+
+    run(check((120, 36)))
+    run(check((80, 24)))
+
+
+def test_the_cost_line_sits_with_the_build_action(tmp_path: Path) -> None:
+    """The cost used to be the last block on the page, below 31 rows of scroll."""
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=make_paths(tmp_path))
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause(0.35)
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page = app.query_one("#page-engine")
+            page.host = fake_host()
+            settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3", jobs="6")
+            page.settings = settings
+            page.reload()
+            await pilot.pause(0.1)
+            head = page.query_one("#engine-actions-head")
+            build_row = page.query_one("#row-build-run")
+            target = page.query_one("#row-build-target")
+            cost = page.query_one("#engine-cost")
+            assert head.region.y < build_row.region.y
+            assert build_row.region.y < target.region.y < cost.region.y
+            text = str(cost.render())
+            assert "min" in text and ("Recompile" in text or "First build" in text)
+            assert not list(page.query("CostNote")), "the cost note is a row now"
+
+    run(check())
+
+
+def test_the_this_pc_and_engine_rows_do_not_repeat_a_value(tmp_path: Path) -> None:
+    """No second target, no profile verdict sentence, no second install path."""
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=make_paths(tmp_path))
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause(0.35)
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page = app.query_one("#page-engine")
+            page.host = fake_host()
+            page.settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3", jobs="6")
+            page.reload()
+            await pilot.pause(0.1)
+
+            from hyperlab.pages.engine.panels.binary.panel import BinaryPanel
+            from hyperlab.pages.engine.panels.facts.panel import FactsPanel
+
+            facts = page.query_one(FactsPanel)
+            fact_labels = [
+                str(row.query_one(".label").render()).strip()
+                for row in facts.query(".kv")
+                if row.display
+            ]
+            assert fact_labels == ["GPU", "CPU", "tools"], fact_labels
+            assert not list(page.query("#row-fact-target"))
+            profile = str(facts.query_one("#fact-profile").render())
+            assert "runs here" not in profile and "this PC's card" not in profile
+
+            engine = page.query_one(BinaryPanel)
+            engine_labels = [
+                str(row.query_one(".label").render()).strip()
+                for row in engine.query(".kv")
+                if row.display
+            ]
+            assert engine_labels == ["installed", "pictures"], engine_labels
+            assert not page.query_one("#row-engine-install").display
+            assert not page.query_one("#row-engine-dir").display
+
+    run(check())
+
+
+def test_the_lane_and_cpu_lists_are_one_row_each(tmp_path: Path) -> None:
+    """Thirteen lanes and five floors were printed inline; each is a row now."""
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=make_paths(tmp_path))
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause(0.35)
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page = app.query_one("#page-engine")
+            page.host = fake_host()
+            page.reload()
+            await pilot.pause(0.1)
+            ids = [widget.id for widget in page.walk_children() if widget.id]
+            assert not [ident for ident in ids if ident.startswith(("lane-row-", "isa-row-"))]
+            heads = [str(head.render()) for head in page.query(".section-head")]
+            assert heads == ["Build engine", "THIS PC", "ENGINE", "BUILD SETTINGS"]
+            assert str(page.query_one("#build-gpu").render()).startswith("auto")
+            assert str(page.query_one("#build-cpu").render())
+
+    run(check())
+
+
+def test_the_exact_configure_command_is_written_to_the_build_log(
+    tmp_path: Path,
+) -> None:
+    """The page has no command dump; the build log carries the exact argv."""
+
+    async def check() -> None:
+        from hyperlab.services.process import FakeRunner
+
+        app = HyperLab(lab_paths=make_paths(tmp_path))
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page = app.query_one("#page-engine")
+            page.host = fake_host()
+            page.settings = build_config.BuildSettings(
+                lanes=(86,), toolkit="13.3", jobs="6"
+            )
+            page.reload()
+            current = page.current_plan
+            assert current is not None
+            built = page._lab_paths().dev_root / current.exe_path
+            built.parent.mkdir(parents=True, exist_ok=True)
+            built.write_bytes(b"engine-new")
+            page.runner = FakeRunner(
+                {
+                    tuple(current.command): (["-- Configuring done"], 0),
+                    tuple(current.build): (["[1/1] linking hyper"], 0),
+                }
+            )
+            result = page.build(confirm=True)
+            assert result.ok, result.message
+            log = "\n".join(page.build_lines)
+            assert "[configure] cmake -S" in log
+            assert "-DCMAKE_CUDA_ARCHITECTURES=86-real" in log
+            assert "[build] cmake --build" in log
+            assert not list(page.query("#engine-configure"))
+
+    run(check())
+

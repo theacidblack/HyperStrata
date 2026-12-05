@@ -48,7 +48,7 @@ class CategoryStrip(Horizontal):
     CategoryStrip .category-chip {
         width: auto;
         height: 1;
-        padding: 0 1;
+        padding: 0 $space-1;
         color: $on-surface-variant;
     }
     CategoryStrip .category-chip.-active {

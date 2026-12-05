@@ -12,6 +12,7 @@ versions, 1-9 restore, O lab folder, M migrate, R restart.
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from dataclasses import replace
@@ -33,17 +34,8 @@ from hyperlab.services.process import Runner
 from hyperlab.services.server import ServerService, get_service, port_is_open
 from .panels.binary.panel import BinaryPanel
 from .panels.build_log.panel import BuildLogPanel
-from .panels.build_page.panel import (
-    CostNote,
-    ExactPanel,
-    ISA_ROWS,
-    IsaPanel,
-    LANE_ROWS,
-    LanesPanel,
-    PageSettingsPanel,
-)
+from .panels.build_page.panel import ISA_ROWS, LANE_ROWS, PageSettingsPanel
 from .panels.facts.panel import FactsPanel
-from .panels.run_summary.panel import RunSummaryPanel
 from .pickers import MultiPick
 from hyperlab.components.report import Report
 from .screens.ask import AskScreen
@@ -68,57 +60,13 @@ def _clean_path(value: str) -> str:
     return str(value or "").strip().strip('"').strip("'").strip()
 
 
-def _toggle_lane_row(page, index: int) -> None:
-    from .panels.build_page.panel import LANE_ROWS
-
-    if not (0 <= index < len(LANE_ROWS)):
-        return
-    _label, lane, _note, is_auto = LANE_ROWS[index]
-    settings = page.settings
-    if settings is None:
-        return
-    if is_auto:
-        updated = replace(settings, lanes=())
-    else:
-        try:
-            updated = build_config.with_lane(settings, int(lane.split("-")[0]))
-        except ValueError:
-            return
-    page._save_choice(
-        updated, f"GPU lanes: {updated.arch_text if updated.lanes else 'auto'}."
-    )
-    page._rebuild_rows()
-
-
-def _toggle_isa_row(page, index: int) -> None:
-    from .panels.build_page.panel import ISA_ROWS
-
-    if not (0 <= index < len(ISA_ROWS)):
-        return
-    _name, value, _desc, is_auto = ISA_ROWS[index]
-    settings = page.settings
-    if settings is None:
-        return
-    floor = str(settings.floor or "auto")
-    picked = [piece.strip().lower() for piece in floor.split(";") if piece.strip()]
-    if not picked or "auto" in picked:
-        picked = []
-    if is_auto:
-        picked = []
-    elif value in picked:
-        picked.remove(value)
-    else:
-        picked.append(value)
-    order = [item for _n, item, _d, auto in ISA_ROWS if not auto]
-    values = [item for item in order if item in picked]
-    updated = build_config.with_floors(settings, values)
-    page._save_choice(
-        updated,
-        "CPU floor auto: native for this CPU."
-        if updated.floor == "auto"
-        else f"CPU floor {updated.floor}.",
-    )
-    page._rebuild_rows()
+def _command_text(argv) -> str:
+    """One argv as one copyable line; a part with a space is quoted."""
+    out = []
+    for item in argv:
+        text = str(item)
+        out.append(f'"{text}"' if re.search(r"\s", text) else text)
+    return " ".join(out)
 
 
 def open_folder(folder: str | Path) -> bool:
@@ -230,6 +178,12 @@ class EnginePage(LabPage):
     EnginePage #engine-build-state.-bad {
         color: $error;
     }
+    EnginePage #engine-cost {
+        height: auto;
+        width: 1fr;
+        padding-left: $space-2;
+        color: $on-surface-variant;
+    }
     EnginePage .sel-row.cursor-row {
         background: transparent;
         color: $primary;
@@ -263,6 +217,7 @@ class EnginePage(LabPage):
         # object and used to allow a second cmake in the same folder.
         self.build_running = False
         self.build_started: float | None = None
+        self._cost_note = ""
         self.cursor = 0
         self._rows: list[str] = []
         self._linux_key: tuple[str, str] | None = None
@@ -284,15 +239,14 @@ class EnginePage(LabPage):
             yield KvRow(
                 "target", "", value_id="fact-target-value", id="row-build-target", classes="sel-row"
             )
+            # The cost is part of the decision, so it sits with the action and
+            # is painted before a key can start the work, not below the fold.
+            yield Static("", id="engine-cost")
         with Report():
             yield FactsPanel()
             yield BinaryPanel()
             yield PageSettingsPanel()
-            yield LanesPanel()
-            yield IsaPanel()
             yield InlineEdit()
-            yield CostNote()
-            yield ExactPanel()
             yield BuildLogPanel(classes="engine-log")
 
     def on_mount(self) -> None:
@@ -416,7 +370,7 @@ class EnginePage(LabPage):
         return ""
 
     def _section_of(self, ident: str) -> str:
-        for prefix in ("fact-", "row-engine-", "row-build-", "lane-row-", "isa-row-"):
+        for prefix in ("fact-", "row-engine-", "row-build-"):
             if ident.startswith(prefix):
                 return prefix
         return ident
@@ -493,20 +447,6 @@ class EnginePage(LabPage):
     def _act_on(self, ident: str, toggle: bool = False) -> None:
         if not ident:
             return
-        if ident.startswith("lane-row-"):
-            try:
-                index = int(ident.rsplit("-", 1)[1])
-            except ValueError:
-                return
-            _toggle_lane_row(self, index)
-            return
-        if ident.startswith("isa-row-"):
-            try:
-                index = int(ident.rsplit("-", 1)[1])
-            except ValueError:
-                return
-            _toggle_isa_row(self, index)
-            return
         action = self._row_actions().get(ident)
         if action is None:
             self._set_note("That row is read-only.")
@@ -518,6 +458,7 @@ class EnginePage(LabPage):
             "row-build-run": self.action_build,
             "row-build-target": self.action_target,
             "row-build-gpu": self.action_focus_lanes,
+            "row-build-cpu": self.action_pick_cpu,
             "row-build-toolkit": self.action_toolkit,
             "row-build-generator": self.action_generator,
             "row-build-jobs": self.action_jobs,
@@ -677,6 +618,7 @@ class EnginePage(LabPage):
         cost = "recompile" if (
             Path(lab.dev_root) / current.build_dir / "CMakeCache.txt"
         ).is_file() else "first build"
+        self._cost_note = cost
 
         running = self._server_alive()
         self._set_lane_banner(host, build)
@@ -685,9 +627,6 @@ class EnginePage(LabPage):
             FactsPanel,
             BinaryPanel,
             PageSettingsPanel,
-            LanesPanel,
-            IsaPanel,
-            ExactPanel,
         ):
             try:
                 panel = self.query_one(panel_type)
@@ -699,10 +638,6 @@ class EnginePage(LabPage):
                     setter(host, self.settings, current, build, cost)
                 except TypeError:
                     setter()
-        try:
-            self.query_one(CostNote).set_view(host, self.settings, current, build, cost)
-        except Exception:  # noqa: BLE001 - first frame may precede the panel
-            pass
         if self._build_screen is not None and self._build_screen.is_mounted:
             self._build_screen.refresh_from_page()
         self._apply_compact()
@@ -731,23 +666,33 @@ class EnginePage(LabPage):
                         built += f" (sm_{lane})"
                 except Exception:  # noqa: BLE001 - a first frame may precede the catalog
                     built = ""
-            note = "Enter builds for this PC" if not built else "Enter rebuilds for this PC"
+            note = "Enter builds" if not built else "Enter rebuilds"
             if self._build_state == "running":
                 note = "building now"
             elif self._build_state == "failed":
                 note = "build failed; Enter rebuilds"
             elif not built:
-                note = "no engine; Enter builds for this PC"
+                note = "no engine; Enter builds"
             else:
                 try:
                     info = catalog.load_build(self._lab_paths())
                     if info.exists and not info.engine_exists:
-                        note = "built, not installed; U installs a file"
+                        note = "built, not installed; Enter rebuilds"
                 except Exception:  # noqa: BLE001 - the bar never breaks the page
                     pass
             self.query_one("#row-build-run", KvRow).set_value(built or "not built yet", note)
-            target_note = "Enter picks the test build" if target.startswith("linux (wsl)") else "Enter picks"
+            target_note = (
+                "Enter switches to this PC"
+                if target.startswith("linux")
+                else "Enter switches to a Linux test build"
+            )
             self.query_one("#row-build-target", KvRow).set_value(target, target_note)
+            cost_text = (
+                "First build · about 5 min · 36 MB once"
+                if (self._cost_note or "first build") == "first build"
+                else "Recompile · about 5 min"
+            )
+            self.query_one("#engine-cost", Static).update(cost_text)
         except Exception:  # noqa: BLE001 - the bar never breaks the page
             return
 
@@ -1113,11 +1058,7 @@ class EnginePage(LabPage):
         )
 
     def action_focus_lanes(self) -> None:
-        """Enter on gpu goes to the lane list on this page, not to a second screen."""
-        for ident in self._rows:
-            if ident.startswith("lane-row-"):
-                self.select_row(ident)
-                return
+        """Enter on gpu opens the lane picker; the list is not printed inline."""
         self.open_lane_picker()
 
     def _target_picked(self, values: list[str] | None) -> None:
@@ -1186,32 +1127,6 @@ class EnginePage(LabPage):
         if values is None:
             return
         settings = build_config.with_floors(self._settings(), values)
-        self._save_choice(
-            settings,
-            "CPU floor auto: native for this CPU."
-            if settings.floor == "auto"
-            else f"CPU floor {settings.floor}.",
-        )
-
-    # --- ticks from the lane and ISA lists ------------------------------
-    def on_lanes_panel_toggled(self, message) -> None:
-        message.stop()
-        if self.settings is None:
-            return
-        if message.lane:
-            settings = build_config.with_lane(self.settings, message.lane)
-        else:
-            settings = replace(self.settings, lanes=())
-        self._save_choice(
-            settings,
-            f"GPU lanes: {settings.arch_text if settings.lanes else 'auto'}.",
-        )
-
-    def on_isa_panel_toggled(self, message) -> None:
-        message.stop()
-        if self.settings is None:
-            return
-        settings = build_config.with_floors(self.settings, message.values)
         self._save_choice(
             settings,
             "CPU floor auto: native for this CPU."
@@ -1672,6 +1587,9 @@ class EnginePage(LabPage):
             return self._build_linux(current, lab)
         try:
             for part in (current.bundle or (current,)):
+                # The exact argv lives in the build log: the page no longer
+                # prints a command dump, and this is where a build is read.
+                self._log_line("[configure] " + _command_text(part.command))
                 code = self.runner.run(
                     part.command,
                     self._log_line,
@@ -1681,6 +1599,7 @@ class EnginePage(LabPage):
                 if code != 0:
                     return self._build_failed("Configure", code)
                 self._log_line("Configure finished with exit code 0.")
+                self._log_line("[build] " + _command_text(part.build))
                 code = self.runner.run(
                     part.build,
                     self._log_line,

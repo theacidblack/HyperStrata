@@ -1,9 +1,12 @@
 """The run config the server is started with, plus the run log rotate.
 
 Ported from ``legacy/lab/runconfig.ps1``.  The model's args map is the whole
-launcher configuration; it is already in registry order and ``--threads`` is
-stored as ``auto``, resolved here from the Settings pin.  ``--phase-swap`` is
-written from its two fields as one ``P,D`` argument.
+launcher configuration; it is already in registry order.  ``--threads`` is the
+worker count and keeps its own value.  A custom launcher pin is a logical
+processor mask, resolved at write time and written as ``--cpu-threads``.  An
+auto launcher gives no pin flag, so the engine keeps the mask the system or
+Process Lasso already set.  ``--cpu-cores`` is never written.  ``--phase-swap``
+is written from its two fields as one ``P,D`` argument.
 
 The writer keeps the field names the server reads: ``exe``, ``launcher_id``,
 ``args``, ``cwd``, ``tokenizer``, ``model_name``, ``display_name``, ``log``,
@@ -20,7 +23,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from . import archs, args, catalog_store, cpu_topology, gates
+from . import archs, args, catalog_store, gates, pin_selection
 from . import flags as flag_service
 from .. import platform
 
@@ -149,33 +152,44 @@ def tick_seconds(lab: Any = None) -> int:
     return max(1, min(5, _whole(_settings(_lab(lab)).get("tick"), 1)))
 
 
-def _pin(base: Any) -> tuple[list[int], bool]:
-    """The Settings pin list, and whether it is in threads mode.
+def _pin(base: Any, row: dict[str, Any] | None = None) -> tuple[list[int], bool]:
+    """The logical mask a custom launcher runs with; empty means no flag.
 
-    A pin that takes one of the two lowest cores is replaced by the default
-    cores here, on the way into the engine's command line, because those cores
-    carry the OS, the driver and the lab itself (``cpu_topology.repair_pin``).
+    ``auto`` does nothing to affinity: the engine keeps the processor mask the
+    system or Process Lasso already set, so the run gets no pin flag at all.  A
+    custom launcher keeps its own mask; a custom launcher with no mask uses the
+    Settings mask.  Both are resolved here, at write time.
+
+    The second value stays in the tuple because the editor shows the flag this
+    way; it is always True: ``--cpu-threads`` is the only pin flag now.
     """
     settings = _settings(base)
     if settings.get("available") is False:
-        return [], False
-    mode = str(settings.get("mode") or "")
-    key = "threads" if mode == "threads" else "cores"
-    raw = settings.get(key)
-    if not isinstance(raw, list):
-        raw = []
-    values: list[int] = []
-    for item in raw:
-        try:
-            values.append(int(item))
-        except (TypeError, ValueError):
+        return [], True
+    launcher_choice = pin_selection.selection_from_json(
+        (row or {}).get("pin") if isinstance(row, dict) else None
+    )
+    if launcher_choice.kind == pin_selection.KIND_AUTO:
+        return [], True
+    settings_choice = pin_selection.selection_from_json(settings.get("pin"))
+    return list(pin_selection.resolve(launcher_choice, settings_choice)), True
+
+
+def _without_pin_flags(engine_args: list[str]) -> list[str]:
+    """Drop any old ``--cpu-cores`` or ``--cpu-threads`` pair from the argv."""
+    kept: list[str] = []
+    index = 0
+    total = len(engine_args)
+    while index < total:
+        token = engine_args[index]
+        if token in ("--cpu-cores", "--cpu-threads"):
+            index += 1
+            if index < total and not engine_args[index].startswith("--"):
+                index += 1
             continue
-    try:
-        topology = cpu_topology.read_topology()
-    except Exception:  # noqa: BLE001 - a pin the lab cannot read stays as saved
-        return sorted(values), mode == "threads"
-    chosen, chosen_mode = cpu_topology.repair_pin(topology, mode, values)
-    return list(chosen), chosen_mode == "threads"
+        kept.append(token)
+        index += 1
+    return kept
 
 
 def model_stem(row: Any) -> str:
@@ -214,21 +228,13 @@ def build_run_config(
     args.sync_fields_to_args(row)
     mapping = args.convert_args_to_map(row) or {}
 
-    pin, threads_mode = _pin(base)
+    pin, _threads_mode = _pin(base, row)
+    # ``--threads`` is the worker count, never a copy of the pin count.
     threads = str(mapping.get("--threads") or row.get("threads") or "")
-    if not threads or threads == "auto":
-        # "auto" is the engine's own rule: about 70% of the CPUs this process may use.  The lab
-        # used to turn that into 80% of the physical cores (6 of 8 here), which is the slowest
-        # point measured for a prompt read; leave the engine to choose unless a pin is set.
-        if pin:
-            threads = str(len(pin))
-        else:
-            threads = "auto"
-    elif pin and threads.isdigit() and int(threads) > len(pin):
-        threads = str(len(pin))
+    if not threads:
+        threads = "auto"
 
-    engine_args = args.model_engine_args(row)
-    have = {item for item in engine_args if item.startswith("--")}
+    engine_args = _without_pin_flags(args.model_engine_args(row))
     replaced = False
     for index in range(len(engine_args) - 1):
         if engine_args[index] == "--threads":
@@ -238,12 +244,7 @@ def build_run_config(
     if not replaced:
         engine_args.extend(["--threads", threads])
     if pin:
-        pin_flag = "--cpu-threads" if threads_mode else "--cpu-cores"
-        spec = ",".join(str(item) for item in pin)
-        if not threads_mode and len(pin) == 1 and pin[0] > 0:
-            spec = f"{pin[0]}-{pin[0]}"
-        if pin_flag not in have:
-            engine_args.extend([pin_flag, spec])
+        engine_args.extend(["--cpu-threads", pin_selection.format_mask(pin)])
 
     profile = gates.expert_profile_path(base, row)
     for index in range(len(engine_args) - 1):
@@ -304,6 +305,11 @@ def build_run_config(
     env: dict[str, str] = {}
     if family is not None and family.gdn_mma:
         env["STRATA_GDN_MMA"] = "1"
+    if family is not None and family.family == "qwen4":
+        # Owner test 2026-12-04: the adaptive cache and the RAM hold are the thing under test.  Both lines are
+        # off in a normal run; remove this block once the numbers are recorded in docs/memory/runs.md.
+        env["STRATA_POLICY_STATS"] = "1"
+        env["STRATA_HOLD_TRACE"] = "1"
     # Per-launcher arch environment rows: a value the family's own group set.
     # They never reach the engine command line, so the argv stays flat and valid.
     for env_row in flag_service.env_registry():

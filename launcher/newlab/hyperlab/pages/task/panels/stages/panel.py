@@ -31,9 +31,11 @@ class StagePanel(Panel):
             body.update("no stage yet")
             return
         lines = []
-        for name, state, reason in self.model.mark_rows():
-            line = f"{name:<12} {state}"
-            if reason:
-                line = f"{line}   {reason}"
+        for stage in self.model.stages:
+            # A glyph carries the state without colour, so a monochrome
+            # screenshot still reads which stage is running or failed.
+            line = f"{stage.mark} {stage.name:<12} {stage.state}"
+            if stage.reason:
+                line = f"{line}   {stage.reason}"
             lines.append(line)
         body.update("\n".join(lines))

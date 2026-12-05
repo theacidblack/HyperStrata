@@ -1,7 +1,15 @@
 /* Resets and global rules only. Values come from theme variables. */
 
+/* No page paints a background: the app and every screen use the window token,
+   which is transparent, so the terminal's own background colour shows through
+   on all pages and every theme.  Textual's App default paints $background
+   first; this clears it. */
+App {
+    background: $window-bg;
+}
+
 Screen {
-    background: $surface;
+    background: $window-bg;
     color: $on-surface;
     scrollbar-size: 0 0;
     /* The window never scrolls: the chrome rows stay fixed. */
@@ -134,9 +142,11 @@ Screen * {
     color: $on-surface;
 }
 
+/* A number is text, not a second accent: accent marks the current row and
+   the one action, never every statistic on the page. */
 .type-stat {
     text-style: bold;
-    color: $primary;
+    color: $on-surface;
 }
 
 .type-title {
@@ -292,6 +302,7 @@ Screen.-too-small #header-rule,
 Screen.-too-small #page-host,
 Screen.-too-small #toast-line,
 Screen.-too-small #hint-row,
+Screen.-too-small #hint-bar,
 Screen.-too-small #bottom-line {
     display: none;
 }

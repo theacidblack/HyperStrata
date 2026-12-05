@@ -16,6 +16,7 @@ for folder in (str(NEWLAB_DIR), str(TESTS_DIR)):
         sys.path.insert(0, folder)
 
 from hyperlab.pages.logs.line_view import (  # noqa: E402
+    BODY_ROLE,
     ELLIPSIS,
     KINDS,
     KIND_ROLE,
@@ -71,6 +72,9 @@ def test_every_kind_has_a_sample_and_a_theme_token() -> None:
         assert kind_of(sample) == kind, sample
     assert set(KIND_ROLE) == set(KINDS)
     for role in KIND_ROLE.values():
+        assert role in palette.ROLE_NAMES, role
+    # The body roles are tokens too; an unknown one paints nothing.
+    for role in BODY_ROLE.values():
         assert role in palette.ROLE_NAMES, role
 
 
@@ -285,7 +289,7 @@ def test_nothing_clips_at_the_four_breakpoints(tmp_path: Path) -> None:
         run(at(size))
 
 
-def test_the_log_viewer_marks_kinds_and_never_wraps_a_long_line(
+def test_the_log_viewer_marks_kinds_and_wraps_a_long_line(
     tmp_path: Path,
 ) -> None:
     write_logs(tmp_path)
@@ -302,10 +306,11 @@ def test_the_log_viewer_marks_kinds_and_never_wraps_a_long_line(
             page.open_file(tmp_path / "m1.log")
             await pilot.pause(0.2)
             body = page.query_one("#logs-view", RichLog)
-            assert body.wrap is False
+            # Wrapping is the default: evidence is read in full.
+            assert body.wrap is True
             joined = "\n".join(strip.text for strip in body.lines)
             assert "READY" in joined and "CHAT" in joined
-            assert ELLIPSIS in joined
+            assert "z" * 50 in joined
             for strip in body.lines:
                 assert len(strip.text) <= body.size.width, strip.text
             status = str(page.query_one("#log-status").render())

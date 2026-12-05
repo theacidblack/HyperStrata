@@ -70,10 +70,11 @@ def test_four_themes_in_cycle_order() -> None:
 
 
 def test_every_theme_defines_every_role() -> None:
+    token = re.compile(r"(?:#[0-9A-Fa-f]{3,8}|ansi_[a-z_]+|color\(\d+\)|default|transparent)")
     for name in palette.THEME_ORDER:
         roles = palette.THEMES[name]
         for role in palette.ROLE_NAMES:
-            assert HEX.fullmatch(roles[role]), f"{name}.{role}"
+            assert token.fullmatch(roles[role]), f"{name}.{role}"
         assert build_theme(name).name == name
 
 

@@ -90,7 +90,7 @@ def test_qwen4_row_is_ready_and_scannable(tmp_path: Path) -> None:
     assert result.added[0]["arch"] == "qwen4exp"
 
 
-def test_qwen4_launcher_preset_mirrors_qwen36_and_keeps_mtp_off(tmp_path: Path) -> None:
+def test_qwen4_launcher_preset_mirrors_qwen36_and_turns_mtp_on(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
     preset = presets.default_preset(lab, "qwen4")
     assert preset is not None and preset["family"] == "qwen4"
@@ -99,8 +99,13 @@ def test_qwen4_launcher_preset_mirrors_qwen36_and_keeps_mtp_off(tmp_path: Path) 
     assert fields["kv"] == "q4_0"
     assert fields["batch"] == 1024
     assert fields["tail_skip"] == 2
-    assert fields["mtp"] is False
-    assert str(fields["mtp_guesses"]) == "0"
+    assert fields["mtp"] is True
+    assert str(fields["mtp_guesses"]) == "2"
+    assert fields["window"] == 8
+    # The repeat lookup fills the eight-row window, as the Qwen3.6 canon does; the PLE table is a
+    # model weight and is not this switch.
+    assert fields["ngram"] is True
+    assert str(fields["ngram_guesses"]) == "7"
 
     path = write_gguf(
         tmp_path / "Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf", "qwen4exp", nextn=1
@@ -110,9 +115,13 @@ def test_qwen4_launcher_preset_mirrors_qwen36_and_keeps_mtp_off(tmp_path: Path) 
     assert mapping["--max-context"] == "131072"
     assert mapping["--kv"] == "q4_0"
     assert mapping["--prompt-batch"] == "1024"
-    assert mapping["--expert-policy"] == "classic"
+    assert mapping["--expert-policy"] == "adaptive"
     assert mapping["--tail-skip"] == "2"
-    assert mapping["--mtp"] == "off"
+    assert mapping["--mtp"] == "on"
+    assert mapping["--mtp-guesses"] == "2"
+    assert mapping["--window"] == "8"
+    assert mapping["--ngram"] == "on"
+    assert mapping["--ngram-guesses"] == "7"
 
     # The three shipped presets that were already there keep their values.
     for family_key, window, match in (

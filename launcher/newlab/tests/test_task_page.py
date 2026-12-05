@@ -377,6 +377,8 @@ def test_backspace_leaves_the_task_and_a_digit_is_refused_out_loud() -> None:
 
 def test_the_load_view_shows_a_real_elapsed_time() -> None:
     """One monotonic start; never a wall-clock number dressed as a duration."""
+    from textual.widgets import Static
+
     screen = LoadScreen.for_launch(_web({"state": "starting"}), {"title": "Qwen"}, "Qwen")
 
     async def check() -> None:
@@ -386,7 +388,48 @@ def test_the_load_view_shows_a_real_elapsed_time() -> None:
             assert elapsed.count(":") == 1, elapsed
             minutes, seconds = elapsed.split(":")
             assert minutes == "0" and 0 <= int(seconds) < 60, elapsed
-            assert screen.query_one("#load-elapsed") is not None
+            # Elapsed lives once, in the subtitle; there is no second row.
+            note = str(screen.query_one("#load-note", Static).render())
+            assert elapsed in note
+            assert len(screen.query("#load-elapsed")) == 0
+
+    asyncio.run(check())
+
+
+def test_the_task_page_paints_one_state_and_no_chip() -> None:
+    page = TaskPage(running_model(), id="page-task", classes="page")
+
+    async def check() -> None:
+        async with Host(page).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            assert len(page.query("#task-chip")) == 0
+            note = str(page.query_one("#task-note").render())
+            assert note.startswith("working")
+            assert "elapsed" in note
+            # The single overall word is not repeated elsewhere as a pill.
+            assert "WORKING" not in "\n".join(render_lines(pilot.app))
+
+    asyncio.run(check())
+
+
+def test_stage_rows_carry_a_glyph_for_each_state() -> None:
+    model = running_model()
+    page = TaskPage(model, id="page-task", classes="page")
+
+    async def check() -> None:
+        async with Host(page).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            body = str(page.query_one("#task-stages").render())
+            assert "> venv" in body
+            model.advance()
+            page.reload()
+            await pilot.pause()
+            body = str(page.query_one("#task-stages").render())
+            assert "+ venv" in body and "> pip" in body
 
     asyncio.run(check())
 

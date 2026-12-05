@@ -113,9 +113,9 @@ def screen_lines(app) -> list[str]:  # noqa: ANN001
 
 
 # --------------------------------------------------------------------------
-# Boot: HYPERSTRATA, the bar, the version below it.  Nothing else.
+# Boot: HYPERSTRATA and the version below it.  No bar, nothing else.
 # --------------------------------------------------------------------------
-def test_boot_shows_only_the_word_the_bar_and_the_version(tmp_path: Path) -> None:
+def test_boot_shows_only_the_word_and_the_version(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
 
     async def check() -> None:
@@ -126,14 +126,15 @@ def test_boot_shows_only_the_word_the_bar_and_the_version(tmp_path: Path) -> Non
             body = str(app.screen.query_one("#boot-canvas").render().plain)
             rows = body.splitlines()
             used = [row for row in rows if row.strip()]
-            assert len(used) == 3, used
+            assert len(used) == 2, used
             assert used[0].strip() == "HYPERSTRATA"
-            assert used[1].strip().startswith("[") or "\u2588" in used[1] or "\u2591" in used[1]
-            assert used[2].strip() == app.version_text()
+            assert used[1].strip() == app.version_text()
+            # A fixed wait never draws a bar that pretends to measure it.
+            assert "\u2588" not in body and "\u2591" not in body and "[" not in body
             # The old boot script is gone: no engine checks, no words.
             for word in ("core", "storage", "link", "loopback", "load"):
                 assert word not in body.lower(), word
-            # One calm column: all three elements start on the same cell.
+            # One calm column: both elements start on the same cell.
             starts = {len(row) - len(row.lstrip()) for row in used}
             assert len(starts) == 1, used
 
@@ -327,8 +328,8 @@ def test_unload_pushes_its_view_once(tmp_path: Path) -> None:
             assert type(app.screen).__name__ == "Screen"
             app._update_chrome()
             bar = str(app.query_one("#run-bar").render().plain)
-            assert "no engine loaded" in bar
-            assert "x unload" in bar
+            assert bar == "stopped", bar
+            assert "x unload" not in bar
 
             # The view also opens on demand.
             app.open_unload_view()
@@ -374,8 +375,8 @@ def test_run_bar_at_a_glance_says_model_percent_and_elapsed(tmp_path: Path) -> N
             server.state = "stopped"
             app._update_chrome()
             bar = str(app.query_one("#run-bar").render().plain)
-            assert "no engine loaded" in bar
-            assert "x unload" in bar
+            assert bar == "stopped", bar
+            assert "x unload" not in bar
 
     run(check())
 

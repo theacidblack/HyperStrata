@@ -1,7 +1,9 @@
-"""THIS PC: the card, the CPU, and whether the tools are there.
+"""THIS PC: the card, the CPU and whether the tools are there.
 
-A blocker is a ``STOP`` line in red, as the old page prints it.  A missing value
-is left blank; no ``--`` appears on this page.
+The build target and the resolved build profile are not repeated here.  The
+action rows at the top of the page own them, so each value is printed once.
+A blocker is a ``STOP`` line in red.  A missing value is left blank; no ``--``
+appears on this page.
 """
 
 from __future__ import annotations
@@ -11,7 +13,7 @@ from textual.widgets import Static
 
 from hyperlab import plan
 from hyperlab.components import KvRow, Section
-from hyperlab.services import build_config, profiles
+from hyperlab.services import build_config
 from hyperlab.tokens import palette
 
 LABEL_WIDTH = 12
@@ -70,11 +72,12 @@ def tools_sentence(host: plan.Host, current: plan.Plan) -> str:
 
 
 class FactsPanel(Section):
+    # The first row keeps the id the shell's section test pins; its label and
+    # value are the GPU's, because the old profile row repeated the lane and
+    # the toolkit that already have their own rows.
     ROWS = (
-        ("profile", "fact-profile"),
-        ("GPU", "fact-gpu"),
+        ("GPU", "fact-profile"),
         ("CPU", "fact-cpu"),
-        ("target", "fact-target"),
         ("tools", "fact-toolkit"),
     )
 
@@ -113,23 +116,15 @@ class FactsPanel(Section):
             hardware = f"{cores} cores / {threads} threads"
         if ram:
             hardware = f"{hardware}   {ram}" if hardware else ram
-        profile = profiles.current(host, current)
         values = {
-            "fact-profile": profile.name,
-            "fact-gpu": host.gpu_name or "not detected",
+            "fact-profile": host.gpu_name or "not detected",
             "fact-cpu": host.cpu_name or "not detected",
-            "fact-target": str(getattr(current, "target_word", "") or "")
-            or build_config.target_label(settings, host),
             "fact-toolkit": tools_sentence(host, current),
             "fact-blocker": current.blockers[0] if current.blockers else "",
         }
         notes = {
-            "fact-profile": f"{profile.verdict}: {profile.sentence}",
-            "fact-gpu": hardware_note(host),
+            "fact-profile": hardware_note(host),
             "fact-cpu": hardware,
-            "fact-target": target_sentence(
-                host, str(getattr(current, "target", "") or "")
-            ),
             "fact-toolkit": "",
             "fact-blocker": "",
         }
@@ -162,4 +157,4 @@ __all__ = [
 ]
 
 FactRow = KvRow
-FACTS_LABELS = ("profile", "GPU", "CPU", "target", "tools")
+FACTS_LABELS = ("GPU", "CPU", "tools")

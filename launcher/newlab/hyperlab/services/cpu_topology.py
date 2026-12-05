@@ -1,4 +1,4 @@
-"""CPU topology and the core/thread selection, read once and never guessed.
+"""CPU topology facts, read once and never guessed.
 
 The legacy lab read one mask per core through the old
 ``GetLogicalProcessorInformation`` call and refused any machine above 64
@@ -10,24 +10,23 @@ efficiency class, SMT flag and every processor-group mask, and on Linux reads
 Everything here is read-only and never raises.  A failed read returns a
 topology with ``pinning_available`` false and one plain sentence saying why.
 
-Caps keep the owner rule from the legacy lab:
-
-* physical cores: at most 80 percent of them, and two cores stay with the
-  system, floor 1 so the picker always offers a run;
-* logical processors: leave at least four to the system, floor 1.
+The pin itself is a logical processor mask, chosen once in Settings and held by
+``pin_selection``.  This module only reports the facts that choice is shown
+against: the core count, the thread count and the logical processors of each
+core.
 """
 
 from __future__ import annotations
 
 import os
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from .. import platform as host_platform
 
-PINNED_WORD = "pinning is available: one thread per chosen core"
+PINNED_WORD = "pinning is available: one logical processor mask can be set"
 UNAVAILABLE_WORD = "pinning stays off: the CPU layout could not be read"
 UNKNOWN_KIND = "?"
 
@@ -97,202 +96,6 @@ class Topology:
         counts = self.class_counts()
         parts = [f"{kind} {counts[kind]}" for kind in ("P", "E", UNKNOWN_KIND) if counts.get(kind)]
         return ", ".join(parts) if parts else "no cores"
-
-
-@dataclass(frozen=True)
-class Selection:
-    """What the run config will carry for one mode."""
-
-    mode: str
-    cores: tuple[int, ...]
-    threads: tuple[int, ...]
-    core_cap: int
-    thread_cap: int
-    flags: tuple[str, ...] = ()
-    note: str = ""
-
-    @property
-    def flag_text(self) -> str:
-        return " ".join(self.flags)
-
-    @property
-    def count_text(self) -> str:
-        if self.mode == "threads":
-            return f"{len(self.threads)} threads"
-        return f"{len(self.cores)} cores"
-
-
-MODES = ("auto", "all", "cores", "threads")
-MODE_LABELS = {
-    "auto": "auto (the last cores, at most 8)",
-    "all": "all allowed cores",
-    "cores": "fixed cores",
-    "threads": "fixed threads",
-}
-
-
-def core_cap(topology: Topology) -> int:
-    """80 percent of the physical cores, two left for the system, floor 1."""
-    count = topology.core_count
-    if count < 1:
-        return 1
-    by_share = count * 4 // 5
-    by_reserve = count - 2
-    cap = max(1, min(by_share, by_reserve))
-    return max(1, min(cap, count))
-
-
-def thread_cap(topology: Topology) -> int:
-    """Four logical processors stay with the system, floor 1."""
-    return max(1, topology.thread_count - 4)
-
-
-def default_cores(topology: Topology) -> tuple[int, ...]:
-    """The last cores from index 2, capped at 8, exactly as the legacy lab."""
-    count = topology.core_count
-    if count < 1:
-        return ()
-    cap = core_cap(topology)
-    want = min(cap, 8)
-    start = max(2, count - want)
-    chosen = tuple(range(start, count))[:want]
-    return chosen or (count - 1,)
-
-
-def default_threads(topology: Topology) -> tuple[int, ...]:
-    return topology.threads_of(default_cores(topology))
-
-
-def system_cores(topology: Topology) -> int:
-    """How many of the lowest cores stay with the system: two, on a CPU of three or more."""
-    return 2 if topology.core_count > 2 else 0
-
-
-def takes_system_core(topology: Topology, mode: Any, values: Sequence[int]) -> bool:
-    """Whether a saved pin asks for one of the cores the system keeps."""
-    chosen = _clean_ints(values)
-    reserve = system_cores(topology)
-    if not chosen or reserve == 0 or not topology.pinning_available:
-        return False
-    if normalize_mode(mode) == "threads":
-        taken = {topology.core_for_thread(thread) for thread in chosen}
-    else:
-        taken = set(chosen)
-    return any(0 <= core < reserve for core in taken)
-
-
-def repair_pin(topology: Topology, mode: Any, values: Sequence[int]) -> tuple[tuple[int, ...], str]:
-    """A saved pin that takes a system core is replaced by the default cores.
-
-    The lowest cores carry the operating system, the display driver and the
-    lab's own window.  An engine pinned there competes with all of it, every
-    round measures slower, the guess window closes early and the answer rate
-    falls.  The recorded fast run pinned the last six cores with ``--cpu-cores``
-    and nothing else.
-    """
-    chosen_mode = normalize_mode(mode)
-    chosen = _clean_ints(values)
-    if not takes_system_core(topology, chosen_mode, chosen):
-        return chosen, chosen_mode
-    return default_cores(topology), "cores"
-
-
-def normalize_mode(mode: Any) -> str:
-    text = str(mode or "").strip().lower()
-    return text if text in MODES else "auto"
-
-
-def _clean_ints(values: Iterable[Any]) -> tuple[int, ...]:
-    out: list[int] = []
-    for value in values:
-        try:
-            number = int(value)
-        except (TypeError, ValueError):
-            continue
-        if number not in out:
-            out.append(number)
-    return tuple(sorted(out))
-
-
-def _core_selection(topology: Topology, wanted: Sequence[int]) -> tuple[int, ...]:
-    count = topology.core_count
-    valid = tuple(index for index in wanted if 0 <= index < count)
-    if not valid:
-        return default_cores(topology)
-    return valid[: core_cap(topology)]
-
-
-def _thread_selection(topology: Topology, wanted: Sequence[int]) -> tuple[int, ...]:
-    known = {core.primary for core in topology.cores}
-    known.update(thread for core in topology.cores for thread in core.threads)
-    valid = tuple(thread for thread in wanted if thread in known)
-    if not valid:
-        return default_threads(topology)
-    # The core cap still applies: four threads that share two cores take two
-    # cores away from the system, not four.
-    cores: set[int] = set()
-    limited: list[int] = []
-    cap = core_cap(topology)
-    for thread in valid:
-        index = topology.core_for_thread(thread)
-        if index < 0:
-            continue
-        if index not in cores and len(cores) >= cap:
-            continue
-        cores.add(index)
-        limited.append(thread)
-    limited = limited[: thread_cap(topology)]
-    return tuple(limited) or default_threads(topology)
-
-
-def resolve_selection(
-    topology: Topology,
-    mode: Any,
-    cores: Sequence[int] = (),
-    threads: Sequence[int] = (),
-) -> Selection:
-    """Mode plus a saved list to the exact core list, thread list and flags."""
-    chosen_mode = normalize_mode(mode)
-    cap_core = core_cap(topology)
-    cap_thread = thread_cap(topology)
-    if chosen_mode == "all":
-        core_list = tuple(range(cap_core))
-        thread_list = topology.threads_of(core_list)
-        flags = ("--cpu-cores", ",".join(str(index) for index in core_list))
-    elif chosen_mode == "threads":
-        thread_list = _thread_selection(topology, _clean_ints(threads))
-        core_list = tuple(
-            sorted({topology.core_for_thread(t) for t in thread_list if topology.core_for_thread(t) >= 0})
-        )
-        flags = ("--cpu-threads", ",".join(str(thread) for thread in thread_list))
-    else:
-        saved = _clean_ints(cores)
-        if chosen_mode == "auto" or not saved:
-            core_list = default_cores(topology)
-        else:
-            core_list = _core_selection(topology, saved)
-        thread_list = topology.threads_of(core_list)
-        flags = ("--cpu-cores", ",".join(str(index) for index in core_list))
-    note = (
-        f"at most {cap_core} cores: 80% rule, two cores stay with the system"
-        if topology.core_count >= 3
-        else "few cores: the system reserve cannot be met on this CPU"
-    )
-    if chosen_mode == "threads":
-        note = f"at most {cap_thread} threads: four logical processors stay with the system"
-    return Selection(
-        mode=chosen_mode,
-        cores=core_selection_tuple(core_list),
-        threads=thread_list,
-        core_cap=cap_core,
-        thread_cap=cap_thread,
-        flags=flags,
-        note=note,
-    )
-
-
-def core_selection_tuple(values: Iterable[int]) -> tuple[int, ...]:
-    return tuple(sorted(set(int(value) for value in values)))
 
 
 # --------------------------------------------------------------------------
@@ -604,22 +407,14 @@ def platform_note() -> str:
 
 __all__ = [
     "CoreInfo",
-    "MODES",
-    "MODE_LABELS",
-    "Selection",
+    "PINNED_WORD",
     "Topology",
+    "UNAVAILABLE_WORD",
     "UNKNOWN_KIND",
-    "core_cap",
-    "core_selection_tuple",
-    "default_cores",
-    "default_threads",
-    "normalize_mode",
     "parse_cpu_list",
     "parse_linux",
     "parse_windows",
     "platform_note",
     "read_topology",
-    "resolve_selection",
-    "thread_cap",
     "unavailable",
 ]

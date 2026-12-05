@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 
 from rich.cells import cell_len
-from rich.color import Color
 
 NEWLAB_DIR = Path(__file__).resolve().parents[1]
 if str(NEWLAB_DIR) not in sys.path:
@@ -27,11 +26,6 @@ def screen_lines(app) -> list[str]:
     return [strip.text.rstrip() for strip in app.screen._compositor.render_strips()]
 
 
-def rgb(hex_colour: str) -> str:
-    triplet = Color.parse(hex_colour).get_truecolor()
-    return f"rgb({triplet.red},{triplet.green},{triplet.blue})"
-
-
 def bar_text(app) -> str:
     return str(app.query_one("#tab-bar").render().plain)
 
@@ -39,8 +33,7 @@ def bar_text(app) -> str:
 def tab_is_marked(app, number: int | None, name: str) -> bool:
     wanted = f" {number} {name} " if number is not None else f" {name} "
     theme = str(getattr(app, "theme", palette.DEFAULT_THEME) or palette.DEFAULT_THEME)
-    accent = rgb(palette.colour(theme, "accent")).lower()
-    fill = rgb(palette.colour(theme, "sel-bg")).lower()
+    accent = palette.css_colour(theme, "accent").lower()
     text = app.query_one("#tab-bar").render()
     start = 0
     while True:
@@ -51,7 +44,8 @@ def tab_is_marked(app, number: int | None, name: str) -> bool:
         for span in text.spans:
             if span.start <= index and span.end >= end:
                 style = str(span.style).lower()
-                if accent in style and fill in style:
+                # Selection is accent text, never a painted fill.
+                if accent in style and "bold" in style:
                     return True
         start = index + 1
 
@@ -114,26 +108,34 @@ def test_the_header_shows_the_version_and_no_clock(tmp_path: Path) -> None:
     run(check())
 
 
-def test_the_tab_bar_has_every_legacy_name_and_settings_at_the_right() -> None:
+def test_the_tab_bar_has_every_canonical_name_and_settings_at_the_right() -> None:
     async def check() -> None:
         async with HyperLab().run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             bar = bar_text(pilot.app)
             for number, name in enumerate(
-                ("Build", "Models", "Launchers", "Server", "Architecture", "Logs"),
+                (
+                    "Build",
+                    "Models",
+                    "Launchers",
+                    "Server",
+                    "Architecture",
+                    "Expert Heat Map",
+                ),
                 start=1,
             ):
                 assert f" {number} {name} " in bar, (number, name, bar)
             # Settings is a numbered page like the rest, pinned at the right.
             assert " 7 Settings " in bar
             assert " Engine " not in bar
-            assert " Heat Map " not in bar
-            assert bar.index(" 7 Settings ") > bar.index(" 6 Logs ")
+            # Logs folded into Server and no longer owns a tab.
+            assert " Logs " not in bar
+            assert bar.index(" 7 Settings ") > bar.index(" 6 Expert Heat Map ")
 
     run(check())
 
 
-def test_the_current_tab_is_marked_with_the_selected_fill() -> None:
+def test_the_current_tab_is_marked_with_accent_text() -> None:
     async def check() -> None:
         async with HyperLab().run_test(size=(120, 36)) as pilot:
             await pilot.pause()
@@ -156,16 +158,16 @@ def test_the_run_bar_starts_with_no_model() -> None:
         async with HyperLab().run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             line = str(pilot.app.query_one("#run-bar").render().plain)
-            assert "no engine loaded" in line
-            # A state is a word; the old leading `o` read as the page key.
-            assert line.startswith("idle"), line
-            assert "o idle" not in line
-            # X is written on the bar itself: the unload key is never hidden.
-            assert "x unload" in line
+            # One word says the engine is off; nothing repeats it.
+            assert line == "stopped", line
+            assert "no engine loaded" not in line
+            assert "o stopped" not in line
+            # There is nothing to unload, so the key is not offered.
+            assert "x unload" not in line
             pilot.app.action_show_page("launchers")
             await pilot.pause()
             line = str(pilot.app.query_one("#run-bar").render().plain)
-            assert "x unload" in line
+            assert line == "stopped", line
             assert "Enter on Launchers" not in line
 
     run(check())

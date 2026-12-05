@@ -66,9 +66,7 @@ def lab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> catalog.LabPaths:
 
 def write_settings(lab: catalog.LabPaths, **overrides) -> None:
     data = {
-        "mode": "cores",
-        "cores": [2, 3],
-        "threads": [4, 6],
+        "pin": {"kind": "custom", "logical": [4, 6]},
         "tick": 2,
         "run_logs": True,
         "model_folders": ["D:/models-one", "D:/models-two"],
@@ -109,20 +107,29 @@ def rendered_lines(app: HyperLab) -> list[str]:
     return lines
 
 
-def test_the_cpu_choice_says_it_overrides_every_launcher(lab: catalog.LabPaths) -> None:
-    """The pin is not a default for new rows: it replaces a launcher's threads.
+def test_the_cpu_choice_auto_keeps_the_system_mask_and_custom_sends_one_flag(lab: catalog.LabPaths) -> None:
+    """Auto is not an override: it leaves the affinity alone.
 
-    The editor owns a thread count per launcher.  The Performance row must
-    say that it wins over that value, or the override is silent.
+    The old panel claimed every launcher was pinned to the Settings mask.  That
+    is gone: auto sends no flag and keeps the system or Process Lasso mask, and
+    only a custom pin sends one --cpu-threads mask to the launchers that follow
+    Settings.
     """
-    write_settings(lab, mode="cores", cores=[2, 3])
-    page = SettingsPage(
-        store_module.SettingsStore(lab), topology=four_core_topology(), is_running=lambda: False
-    )
-    note = page.cpu_panel.note_text()
-    assert "every launcher" in note
-    assert "--threads" in note
-    assert page.cpu_panel.GLOBAL_NOTE in note
+    store = store_module.SettingsStore(lab)
+    write_settings(lab, pin={"kind": "auto", "logical": [4, 6]})
+    auto_page = SettingsPage(store, topology=four_core_topology(), is_running=lambda: False)
+    auto_note = auto_page.cpu_panel.note_text()
+    assert "system" in auto_note
+    assert "no pin flag" in auto_note
+    assert "every launcher" not in auto_note
+
+    write_settings(lab, pin={"kind": "custom", "logical": [4, 6]})
+    custom_page = SettingsPage(store_module.SettingsStore(lab), topology=four_core_topology(),
+                               is_running=lambda: False)
+    custom_note = custom_page.cpu_panel.note_text()
+    assert "--cpu-threads" in custom_note
+    assert "every launcher" not in custom_note
+    assert custom_note != auto_note
 
 
 def test_every_settings_block_renders(lab: catalog.LabPaths) -> None:
@@ -138,18 +145,17 @@ def test_every_settings_block_renders(lab: catalog.LabPaths) -> None:
             await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
-            assert text(page, "settings-engine-path").startswith(str(lab.engine_file))
-            assert row_note(page, "settings-engine-path").startswith("default - saved in settings.json")
-            assert text(page, "settings-engine-built")
-            assert text(page, "settings-engine-size")
-            assert text(page, "settings-engine-version") == "not checked"
-            assert text(page, "settings-engine-kept") == "5"
-            assert row_note(page, "settings-engine-kept").startswith("older copies in backup")
+            # Build and Models own the engine and the library; Settings shows
+            # neither, so no fact is stated twice.
+            assert len(page.query("#settings-engine-path")) == 0
+            assert len(page.query("#settings-models-folders")) == 0
             # A value carries no key name and no sentence: it reads alone.
             assert text(page, "settings-lab-tick") == "every 2 s"
-            assert row_note(page, "settings-lab-tick").startswith("default every 1 s")
+            assert "1 to 5 s" in row_note(page, "settings-lab-tick")
+            assert "default" not in row_note(page, "settings-lab-tick")
             assert text(page, "settings-lab-theme") == "sand - Space Sand"
-            assert row_note(page, "settings-lab-theme").startswith("default sand")
+            assert "enter previews" in row_note(page, "settings-lab-theme")
+            assert "default" not in row_note(page, "settings-lab-theme")
             assert text(page, "settings-lab-paths") == "7 paths"
             assert text(page, "settings-lab-defaults") == "restore shipped settings"
             assert "copies settings and build to backup" in row_note(
@@ -158,17 +164,17 @@ def test_every_settings_block_renders(lab: catalog.LabPaths) -> None:
             assert text(page, "settings-lab-logs") == "on"
             assert "off keeps none" in row_note(page, "settings-lab-logs")
             assert text(page, "settings-lab-command") in {"installed", "off"}
-            assert text(page, "settings-models-folders") == "2 model folders"
-            assert text(page, "settings-models-ready") == "0 of 2 models"
-            assert text(page, "settings-cpu-mode") == "fixed cores"
-            assert text(page, "settings-cpu-use").startswith("2 of 4")
-            assert text(page, "settings-cpu-limit").endswith("cores max")
-            assert row_note(page, "settings-cpu-limit").startswith("80% of cores")
+            assert text(page, "settings-cpu-selection") == "4,6"
+            assert text(page, "settings-cpu-use").startswith("2 of 8")
+            assert text(page, "settings-cpu-cores") == (
+                "4 physical cores, 8 logical threads"
+            )
+            assert text(page, "settings-cpu-flag").startswith("--cpu-threads")
             assert text(page, "settings-cpu-source") in {
-                "saved choice",
+                "saved mask",
                 "default, no settings file",
             }
-            assert "one thread per chosen physical core" in text(page, "settings-cpu-note").lower()
+            assert "one logical mask" in text(page, "settings-cpu-note").lower()
             # The page shows one group at a time and the strip names them all.
             assert page.category == "all"
             chips = [
@@ -178,7 +184,6 @@ def test_every_settings_block_renders(lab: catalog.LabPaths) -> None:
                 "All",
                 "Behaviour",
                 "Files",
-                "Engine",
                 "Performance",
                 "Maintenance",
             ]
@@ -186,7 +191,8 @@ def test_every_settings_block_renders(lab: catalog.LabPaths) -> None:
     run(check())
 
 
-def test_settings_engine_rows_show_saved_keep_and_restore(lab: catalog.LabPaths) -> None:
+def test_engine_copies_are_not_duplicated_on_settings(lab: catalog.LabPaths) -> None:
+    """Build owns the engine rows; Settings keeps no copy of them."""
     write_settings(lab)
     lab.engines_file.write_text(
         json.dumps({"keep": 50, "engines": []}), encoding="utf-8"
@@ -208,8 +214,9 @@ def test_settings_engine_rows_show_saved_keep_and_restore(lab: catalog.LabPaths)
             await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
-            kept = text(page, "settings-engine-kept")
-            assert kept == "20"
+            assert len(page.query("#settings-engine-kept")) == 0
+            # The action still exists for the key path and reads the real copies.
+            assert len(page.backups()) == 2
 
     run(check())
 
@@ -252,10 +259,11 @@ def test_lab_panel_rows_and_the_shim_state(
             await pilot.pause()
             panel.reload()
             assert panel_text(panel, "settings-lab-tick") == "every 3 s"
-            assert panel_note(panel, "settings-lab-tick").startswith("default every 1 s")
+            assert "1 to 5 s" in panel_note(panel, "settings-lab-tick")
+            assert "default" not in panel_note(panel, "settings-lab-tick")
             assert panel_text(panel, "settings-lab-logs") == "off"
             assert panel_note(panel, "settings-lab-logs") == (
-                "default on - each run writes one file; off keeps none"
+                "each run writes one file; off keeps none"
             )
             assert panel.command_text().startswith("off")
             assert not panel.shim().installed
@@ -462,11 +470,15 @@ def test_shim_refuses_without_a_writable_path_folder(tmp_path: Path) -> None:
 
 
 def test_unknown_settings_keys_are_preserved_and_every_field_is_read(lab: catalog.LabPaths) -> None:
-    write_settings(lab, custom_key={"kept": True}, mode="threads", threads=[0, 2], tick=4)
+    write_settings(
+        lab,
+        custom_key={"kept": True},
+        pin={"kind": "custom", "logical": [0, 2]},
+        tick=4,
+    )
     values = store_module.SettingsStore(lab).values
-    assert values.mode == "threads"
-    assert values.cores == (2, 3)
-    assert values.threads == (0, 2)
+    assert values.pin.kind == "custom"
+    assert values.pin.logical == (0, 2)
     assert values.tick == 4
     assert values.run_logs is True
 
@@ -477,10 +489,10 @@ def test_unknown_settings_keys_are_preserved_and_every_field_is_read(lab: catalo
     saved = json.loads(lab.settings_file.read_text(encoding="utf-8"))
     assert saved["custom_key"] == {"kept": True}
     assert saved["tick"] == 5 and saved["run_logs"] is False
-    assert saved["mode"] == "threads"
+    assert saved["pin"] == {"kind": "custom", "logical": [0, 2]}
 
 
-def test_cpu_modes_and_exact_flags_are_saved(lab: catalog.LabPaths) -> None:
+def test_cpu_pin_is_saved_as_one_logical_mask(lab: catalog.LabPaths) -> None:
     write_settings(lab)
 
     async def check() -> None:
@@ -494,13 +506,15 @@ def test_cpu_modes_and_exact_flags_are_saved(lab: catalog.LabPaths) -> None:
             page = app.query_one("#page-settings", SettingsPage)
             assert page.set_cpu("threads", (), (0, 2)).ok
             saved = json.loads(lab.settings_file.read_text(encoding="utf-8"))
-            assert saved["mode"] == "threads"
-            assert saved["threads"] == [0, 2]
+            assert saved["pin"] == {"kind": "custom", "logical": [0, 2]}
             assert page.cpu_panel.selection().flag_text == "--cpu-threads 0,2"
-            assert page.set_cpu("all", (), ()).ok
+            assert page.set_cpu("threads", (), (4, 6)).ok
             saved = json.loads(lab.settings_file.read_text(encoding="utf-8"))
-            assert saved["mode"] == "all"
-            assert saved["cores"] == [0, 1]
+            assert saved["pin"] == {"kind": "custom", "logical": [4, 6]}
+            assert page.set_cpu("auto", (), ()).ok
+            saved = json.loads(lab.settings_file.read_text(encoding="utf-8"))
+            assert saved["pin"]["kind"] == "auto"
+            assert page.cpu_panel.selection().flag_text == ""
 
     run(check())
 
@@ -534,13 +548,10 @@ def test_settings_has_the_old_sections_in_order(lab: catalog.LabPaths) -> None:
             assert titles == [
                 "BEHAVIOUR",
                 "FILES",
-                "MODEL LIBRARY",
-                "ENGINE",
                 "PERFORMANCE",
                 "MAINTENANCE",
             ]
             # The engine path is whole, not cut to its first twelve cells.
-            assert text(page, "settings-engine-path") == str(lab.engine_file)
             assert text(page, "settings-path-engine_file") == str(lab.engine_file)
 
     run(check())
@@ -585,9 +596,8 @@ def test_every_settings_row_persists_and_reads_back(
     assert store.set("lab_home", str(home)) == ""
     for key in store_module.PATH_KEYS:
         assert store.set(key, str(home / key)) == ""
-    assert store.set_mode("threads") == "threads"
-    assert store.set_cores([1, 2]) == (1, 2)
-    assert store.set_threads([0, 4]) == (0, 4)
+    pin = store.set_pin([0, 4])
+    assert pin.logical == (0, 4)
     assert store.set_tick(4) == 4
     assert store.set_run_logs(False) is False
     assert store.set_theme("acid") == "acid"
@@ -599,19 +609,18 @@ def test_every_settings_row_persists_and_reads_back(
     assert values.lab_home == str(home)
     for key in store_module.PATH_KEYS:
         assert str(values.as_dict()[key]) == str(home / key)
-    assert values.mode == "threads"
-    assert values.cores == (1, 2)
-    assert values.threads == (0, 4)
+    assert values.pin.kind == "custom"
+    assert values.pin.logical == (0, 4)
     assert values.tick == 4
     assert values.run_logs is False
     assert values.theme == "acid"
     assert again.paths().lab_home == home
 
 
-def test_enter_opens_the_cpu_picker_and_the_pick_is_saved(
+def test_enter_opens_the_cpu_picker_and_the_mask_is_saved(
     lab: catalog.LabPaths,
 ) -> None:
-    write_settings(lab, mode="cores", cores=[2, 3], threads=[])
+    write_settings(lab)
 
     async def check() -> None:
         app = HyperLab(lab_paths=lab)
@@ -629,27 +638,20 @@ def test_enter_opens_the_cpu_picker_and_the_pick_is_saved(
             await pilot.pause(0.2)
             assert type(app.screen).__name__ == "CpuPicker"
             picker = app.screen
-            # The two saved cores already fill the cap on this four-core CPU.
-            # A third is refused with a sentence, never silently dropped.
+            # The migrated mask is the two saved cores' first threads.
+            assert picker.threads == {4, 6}
+            # Add thread 0, then save.
+            picker.query_one("#cpu-options").highlighted = 0
             await pilot.press("space")
-            await pilot.pause()
-            assert str(picker.query_one("#cpu-message").render())
-            assert set(picker.cores) == {2, 3}
-            # Remove the highlighted core, then add the first free one.
-            await pilot.press("down", "down", "space")
-            await pilot.pause()
-            await pilot.press("down", "down", "space")
             await pilot.pause()
             await pilot.press("ctrl+s")  # save and close
             await pilot.pause(0.2)
 
             saved = json.loads(lab.settings_file.read_text(encoding="utf-8"))
+            assert saved["pin"] == {"kind": "custom", "logical": [0, 4, 6]}
             again = store_module.SettingsStore(lab)
-            assert saved["mode"] == again.values.mode == page.store.values.mode
-            assert list(again.values.cores) == list(page.store.values.cores)
-            # The picker's choice is what a restart reads.
-            assert 0 in again.values.cores
-            assert again.values.cores != (2, 3)
+            assert again.values.pin.logical == (0, 4, 6)
+            assert page.store.values.pin.logical == (0, 4, 6)
 
     run(check())
 
@@ -746,7 +748,8 @@ def test_the_theme_key_cycles_paints_and_survives_a_restart(
             assert saved["theme"] == "acid"
             page = app.query_one("#page-settings", SettingsPage)
             assert text(page, "settings-lab-theme") == "acid - Acid Green"
-            assert row_note(page, "settings-lab-theme").startswith("default sand")
+            assert "enter previews" in row_note(page, "settings-lab-theme")
+            assert "default" not in row_note(page, "settings-lab-theme")
 
     run(check())
 
@@ -934,8 +937,7 @@ def test_restore_defaults_backs_up_then_resets_settings_build_and_theme(
     assert saved["tick"] == 1
     assert saved["run_logs"] is True
     assert saved["theme"] == "sand"
-    assert saved["mode"] == "auto"
-    assert saved["cores"] == [] and saved["threads"] == []
+    assert saved["pin"] == {"kind": "auto", "logical": []}
     assert saved["lab_home"] == str(lab.lab_home)
 
     build = json.loads(lab.build_file.read_text(encoding="utf-8"))
@@ -1021,7 +1023,10 @@ def test_paths_validate_before_save_and_rows_say_where_they_are_stored(
             paths_panel.reload()
             assert "settings.json" in panel_text(paths_panel, "settings-paths-note")
             assert "next run" in panel_text(paths_panel, "settings-paths-note")
-            assert "default" in panel_note(paths_panel, "settings-path-lab_home")
+            # An unchanged path says only its role; "default" is not a badge.
+            note = panel_note(paths_panel, "settings-path-lab_home")
+            assert "settings, logs, runs" in note
+            assert "default" not in note
         async with PanelHarness(maintenance).run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             maintenance.reload()
@@ -1110,7 +1115,7 @@ def test_tab_level_enter_opens_the_page_and_never_runs_a_row(
 
             # A row whose action opens a screen still opens it on Enter.
             target = next(
-                row for row in page.rows() if page.row_id(row) == "settings-engine-path"
+                row for row in page.rows() if page.row_id(row) == "settings-lab-paths"
             )
             target.select()
             await pilot.pause()
@@ -1196,7 +1201,7 @@ def test_a_row_value_reads_alone_and_names_no_key(
     assert texts["settings-lab-tick"][0] == "every 3 s"
     assert texts["settings-lab-command"][0] in {"off", "installed"}
     assert texts["settings-lab-defaults"][0] == "restore shipped settings"
-    assert texts["settings-cpu-mode"][0] == "fixed cores"
+    assert texts["settings-cpu-selection"][0] == "4,6"
     # Notes carry defaults and storage, never a key letter that the bindings
     # do not have (the page used to say "T changes", "V versions", "Z restores").
     for row_id, (value, note) in texts.items():

@@ -1,9 +1,9 @@
-"""The selected model's block, under the table, as the old page prints it.
+"""The selected model's block, under the table.
 
-One line of facts that fits 120 columns, then the file state in one sentence,
-the full path on its own wrapping row, the action keys, and one legend for the
-two words the list uses.  A refused file states the reason and the next key
-instead of the path.  Nothing is truncated.
+It holds only what the table cannot: the settings this launcher will run with,
+the file's own path, and - when there is news - one sentence about a file that
+is missing or refused.  It does not repeat the row's name, its family or the
+word ``file ok``.
 """
 
 from __future__ import annotations
@@ -17,9 +17,7 @@ from hyperlab.components import KvRow
 from hyperlab.services import models as service
 from hyperlab.tokens import palette
 
-from ...state import file_word, state_sentence
-
-LEGEND = "+pictures reads images; MTP is the model's own built-in draft head."
+from ...state import state_sentence
 
 
 class DetailPanel(Vertical):
@@ -28,19 +26,16 @@ class DetailPanel(Vertical):
         height: auto;
         width: 1fr;
         margin-top: $space-1;
+        padding-left: 1;
         background: transparent;
     }
     DetailPanel #models-summary,
     DetailPanel #models-detail,
-    DetailPanel #models-actions,
-    DetailPanel #models-legend,
     DetailPanel #models-notes {
         height: auto;
         width: 1fr;
     }
     DetailPanel #models-detail,
-    DetailPanel #models-actions,
-    DetailPanel #models-legend,
     DetailPanel #models-notes {
         color: $on-surface-variant;
     }
@@ -56,61 +51,45 @@ class DetailPanel(Vertical):
         yield Static("", id="models-detail")
         self._path_row = KvRow("file", "", value_id="models-path")
         yield self._path_row
-        yield Static("", id="models-actions")
-        yield Static(LEGEND, id="models-legend")
         yield Static("", id="models-notes")
 
     def show(self, row: dict | None, state: service.ModelState | None = None) -> None:
         summary = self.query_one("#models-summary", Static)
         detail = self.query_one("#models-detail", Static)
-        actions = self.query_one("#models-actions", Static)
-        legend = self.query_one("#models-legend", Static)
         path_value = self.query_one("#models-path", Static)
         if row is None:
             summary.update("")
             detail.update("")
-            actions.update("")
-            legend.display = False
+            detail.display = False
             path_value.update("")
             self._path_row.display = False
             return
         self._path_row.display = True
         state = state or service.model_state(row)
         theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
-        title = str(row.get("name") or row.get("title") or row.get("id") or "")
-        family = service.family_of_row(row)
-        family_text = service.family_display(str(row.get("family") or "")) or ""
-        # The row above the detail already names the model.  The preset is the
-        # one fact this line used to repeat at the cost of a wrapped line at
-        # 120 columns; the preset picker marks the current preset instead.
-        bits: list[str] = [family_text or "family unknown"]
-        if state.word == "ready":
-            # A missing file has no pictures answer; the state sentence is the
-            # only true fact about it.
-            bits.append(service.pictures_text(row))
-        draft = _draft_text(row, family)
+        summary.update(self._facts(row, theme, state))
+        sentence = state_sentence(state)
+        detail.update(sentence)
+        detail.display = bool(sentence)
+        path_value.update(str(row.get("gguf") or "no file"))
+
+    def _facts(self, row: dict, theme: str, state: service.ModelState) -> Text:
+        """One line of run facts the table does not carry."""
+        bits: list[str] = [f"{service.context_label(row.get('ctx'))} ctx"]
+        bits.append(f"kv {row.get('kv') or 'q4_0'}")
+        draft = _draft_text(row)
         if draft:
             bits.append(draft)
-        context = str(row.get("ctx") or "").strip()
-        bits.append(f"{context} ctx" if context else "ctx not set")
-        bits.append(f"KV {row.get('kv') or 'q4_0'}")
-        bits.append(f"{row.get('threads') or 'auto'} threads")
-        line = Text(title)
-        line.append("   ")
-        line.append(" | ".join(bits), style=palette.colour(theme, "on-surface-variant"))
-        summary.update(line)
-        detail.update(state_sentence(state))
+        threads = str(row.get("threads") or "").strip()
+        if threads and threads not in ("auto", "-"):
+            bits.append(f"threads {threads}")
+        # A missing file has no pictures answer; its sentence is the only true
+        # fact about it, and it is drawn on the line below.
         if state.word == "ready":
-            actions.update("r run   enter edit   p file   d remove")
-        else:
-            actions.update("p file   d remove")
-        legend.display = True
-        if self._path_row is not None:
-            try:
-                self._path_row.query_one(".label", Static).update(file_word(state))
-            except Exception:  # noqa: BLE001 - first frame
-                pass
-        path_value.update(str(row.get("gguf") or "no file"))
+            pictures = service.pictures_text(row)
+            if pictures:
+                bits.append(pictures)
+        return Text("   ".join(bits), style=palette.colour(theme, "on-surface-variant"))
 
     def set_notes(self, notes: list[str]) -> None:
         body = self.query_one("#models-notes", Static)
@@ -121,14 +100,15 @@ class DetailPanel(Vertical):
         self.set_notes([])
 
 
-def _draft_text(row: dict, family) -> str:  # noqa: ANN001 - a service Family
-    """MTP on or off for a family that has a draft head; '' for the others."""
-    if family is None or "mtp" not in str(getattr(family, "draft", "") or ""):
-        return ""
-    try:
-        return "MTP on" if int(row.get("nextn") or 0) > 0 else "MTP off"
-    except (TypeError, ValueError):
-        return ""
+def _draft_text(row: dict) -> str:
+    """The drafter this launcher will use, or '' when it uses none."""
+    if service.is_on(row, "draft") or service.is_on(row, "mtp"):
+        return "draft MTP"
+    if service.is_on(row, "ngram"):
+        return "draft n-gram"
+    if str(row.get("draft_model") or ""):
+        return "draft file"
+    return ""
 
 
-__all__ = ["DetailPanel", "LEGEND"]
+__all__ = ["DetailPanel"]

@@ -27,6 +27,8 @@ from hyperlab import keymap
 from hyperlab.actions import ActionResult
 from hyperlab.components import Dialog
 from hyperlab.pages.base import LabPage
+from hyperlab.pages.logs.page import LogsPage
+from hyperlab.pages.logs.tail import LogFollower
 from hyperlab.services.live import LiveFeed
 from hyperlab.services.sensors import (
     CpuInfo,
@@ -59,6 +61,8 @@ _SEP = "  \u00b7  "
 
 class ServerPage(LabPage):
     PAGE_NAME = "Server"
+    # The server feed is the one page the shell may reload on its 1 s tick.
+    TICK_RELOAD = True
     DEFAULT_CSS = """
     ServerPage {
         overflow-y: auto;
@@ -66,7 +70,22 @@ class ServerPage(LabPage):
     ServerPage #server-body {
         height: 1fr;
         width: 1fr;
+        padding-left: 0;
+    }
+    ServerPage #server-live,
+    ServerPage #server-files {
+        height: 1fr;
+        width: 1fr;
+    }
+    ServerPage #server-live {
         padding-left: 2;
+    }
+    ServerPage #server-files {
+        display: none;
+    }
+    ServerPage #server-files-view {
+        height: 1fr;
+        width: 1fr;
     }
     ServerPage #server-state,
     ServerPage #server-reason,
@@ -77,6 +96,17 @@ class ServerPage(LabPage):
     }
     ServerPage #server-empty-note {
         color: $on-surface-variant;
+    }
+    ServerPage #server-empty-wrap {
+        display: none;
+        height: 1fr;
+        width: 1fr;
+        align: center middle;
+    }
+    ServerPage #server-empty,
+    ServerPage #server-empty-note {
+        content-align: center middle;
+        text-align: center;
     }
     ServerPage #server-activity {
         display: none;
@@ -108,6 +138,23 @@ class ServerPage(LabPage):
         self.service = service or get_service()
         self.feed_panel = FeedPanel(self.service)
         self.feed = feed or LiveFeed()
+        # The Files view is the Logs page's own list and viewer, hosted here so
+        # the tab can fold into Server without losing search, export, follow,
+        # level or the wrap toggle.  It shares no state with the live feed.
+        lab = getattr(self.service, "lab", None)
+        logs_dir = getattr(lab, "logs_dir", None)
+        if logs_dir is None:
+            from hyperlab import catalog
+
+            logs_dir = catalog.paths().logs_dir
+        self.follower = LogFollower(logs_dir)
+        self.files_page = LogsPage(
+            self.follower,
+            running_ids=self._running_ids,
+            failed_ids=self._failed_ids,
+            id="server-files-view",
+        )
+        self.view = "live"
         self.sampler = sampler
         self._clock = clock
         self.last_message = ""
@@ -124,16 +171,78 @@ class ServerPage(LabPage):
         self._frame = 0
         self._busy_timer = None
 
+    def _running_ids(self) -> set[str]:
+        """The log id a live run owns, for the Files view's refusal check."""
+        try:
+            model_id = self.service.running_model_id()
+        except Exception:  # noqa: BLE001 - a fake service has no run
+            return set()
+        return {model_id} if model_id else set()
+
+    def _failed_ids(self) -> set[str]:
+        try:
+            snapshot = self.service.snapshot()
+        except Exception:  # noqa: BLE001 - no service is no failed run
+            return set()
+        if str(getattr(snapshot, "state", "")) != "failed":
+            return set()
+        log_path = getattr(snapshot, "log_path", None)
+        if log_path is None:
+            return set()
+        name = Path(log_path).name
+        for suffix in (".engine.log", ".previous.log", ".log"):
+            if name.endswith(suffix):
+                return {name[: -len(suffix)]}
+        return set()
+
     def compose(self) -> ComposeResult:
         with Vertical(id="server-body"):
-            yield Static("", id="server-state")
-            yield Static("", id="server-reason")
-            yield Static("", id="server-health")
-            yield Static("", id="server-empty")
-            yield Static("", id="server-empty-note")
-            yield Static("", id="server-actions")
-            yield Static("", id="server-activity")
-            yield self.feed_panel
+            with Vertical(id="server-live"):
+                yield Static("", id="server-state")
+                yield Static("", id="server-reason")
+                yield Static("", id="server-health")
+                with Vertical(id="server-empty-wrap"):
+                    yield Static("", id="server-empty")
+                    yield Static("", id="server-empty-note")
+                yield Static("", id="server-actions")
+                yield Static("", id="server-activity")
+                yield self.feed_panel
+            with Vertical(id="server-files"):
+                yield self.files_page
+
+    # --- view ----------------------------------------------------------
+    def on_mount(self) -> None:
+        self.view = "live"
+        self._apply_view()
+
+    def _apply_view(self) -> None:
+        """Show exactly one view: the live tail or the log Files browser."""
+        try:
+            live = self.query_one("#server-live", Vertical)
+            files = self.query_one("#server-files", Vertical)
+            live.display = self.view == "live"
+            files.display = self.view == "files"
+        except Exception:  # noqa: BLE001 - first frame may precede compose
+            pass
+
+    def show_files(self) -> bool:
+        """Open the Files view inside this page, not another tab."""
+        self.view = "files"
+        self._apply_view()
+        self.files_page.reload()
+        self.files_page.focus_if_visible()
+        return True
+
+    def show_live(self) -> bool:
+        """Return to the live/frozen tail."""
+        self.view = "live"
+        self._apply_view()
+        self.reload()
+        self.focus_if_visible()
+        return True
+
+    def toggle_view(self) -> bool:
+        return self.show_live() if self.view == "files" else self.show_files()
 
     # --- status --------------------------------------------------------
     @property
@@ -278,10 +387,10 @@ class ServerPage(LabPage):
         state = self.query_one("#server-state", Static)
         reason = self.query_one("#server-reason", Static)
         health_line = self.query_one("#server-health", Static)
+        empty_wrap = self.query_one("#server-empty-wrap", Vertical)
         empty = self.query_one("#server-empty", Static)
         empty_note = self.query_one("#server-empty-note", Static)
         actions = self.query_one("#server-actions", Static)
-        theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
         note = _CHECKING if self.checking else self.busy_note
         if alive:
             # The live log is the page.  One line says what runs and how long
@@ -290,6 +399,7 @@ class ServerPage(LabPage):
             lines = self.feed_panel.lines()
             self._track_line(lines)
             self.feed.observe(lines, sample=True)
+            self.feed_panel.set_live(True)
             # Keep the sensor read alive while the activity row is hidden, so
             # the next stopped view already has a value.
             self._heat()
@@ -321,87 +431,87 @@ class ServerPage(LabPage):
             reason.display = False
             health_line.update("")
             health_line.display = False
+            empty_wrap.display = False
             empty.display = False
             empty_note.display = False
             actions.display = False
             self.feed_panel.display = True
             self.feed_panel.render_feed(lines=lines)
         else:
-            has_log = False
+            # A stopped run keeps the same tail on screen: the log is the
+            # evidence, and it must not vanish when the process ends.
+            lines: list[str] = []
             try:
-                has_log = bool(self.feed_panel.lines())
+                lines = self.feed_panel.lines()
             except Exception:  # noqa: BLE001 - a missing log is not a state
-                has_log = False
+                lines = []
+            has_log = bool(lines)
+            self.feed_panel.set_live(False)
             busy_strip = self._busy_strip(snap, alive)
+            failed = bool((snap.state == "failed" and snap.detail) or self.last_error)
             if snap.state == "unloading":
                 word = "unloading"
-            elif (snap.state == "failed" and snap.detail) or self.last_error:
+            elif failed:
                 word = "failed"
             elif snap.state == "stopped" and has_log:
                 word = "stopped"
             else:
-                word = "no model"
+                word = ""
             if note:
                 state.update(note)
-            elif busy_strip is not None:
+            elif busy_strip is not None and not failed:
                 # A start before its engine exists: the stage word, not the
                 # never-started sentence.
                 state.update(busy_strip[0])
-                word = busy_strip[0]
+            elif failed:
+                state.update("failed")
+            elif word == "stopped":
+                state.update(self._frozen_line(snap))
             else:
-                state.update(word)
-            failed = word == "failed"
-            stopped = word == "stopped"
+                state.update("")
             detail = snap.detail if snap.state == "failed" else self.last_error
-            reason.update(detail if failed else "")
-            reason.display = bool(failed and detail)
             if failed:
-                empty.display = True
-                empty.update("The model is not running.")
-                empty_note.display = True
                 code = getattr(snap, "exit_code", None)
-                last = ""
-                try:
-                    last = (self.feed_panel.lines() or [""])[-1].strip()
-                except Exception:  # noqa: BLE001 - a missing log is not a state
-                    last = ""
-                facts: list[str] = []
                 if code is not None:
-                    facts.append(f"exit code {code}")
-                if last:
-                    facts.append(f"last log line: {last}")
-                empty_note.update(
-                    ("   ".join(facts) + "\n" if facts else "")
-                    + self._retry_note()
-                )
-                actions.update("Retry  S          Clear run  K")
+                    detail = f"{detail}   exit code {code}" if detail else f"exit code {code}"
+                reason.update(detail)
+                reason.display = bool(detail)
+                actions.update("S retry   k clear")
                 actions.display = True
-            elif stopped:
-                empty.display = True
-                empty.update("The model is not running.")
-                empty_note.display = True
-                empty_note.update(self._retry_note(clear=False))
-                actions.update("Retry  S")
-                actions.display = True
-            elif word == "no model" and not note:
-                # Nothing has run: one state line and one next step.
-                state.update("No model is running.")
-                empty.display = False
-                empty_note.display = True
-                empty_note.update("Choose a model on Launchers, then press S.")
-                actions.display = False
             else:
-                # Loading, unloading or another busy sentence keeps the line
-                # the reload painted above.
-                empty.display = False
-                empty_note.display = False
+                reason.update("")
+                reason.display = False
                 actions.display = False
+            # The one centred empty state is only for the never-ran case.
+            show_empty = not has_log and not failed and busy_strip is None
+            empty_wrap.display = show_empty
+            empty.display = show_empty
+            empty_note.display = show_empty
+            if show_empty:
+                empty.update("No model is running.")
+                empty_note.update("Choose a model on Launchers; its log appears here.")
             health_line.update("")
             health_line.display = False
-            self.feed_panel.display = False
+            self.feed_panel.display = has_log
+            if has_log:
+                self.feed_panel.render_feed(lines=lines)
         self._paint_busy(snap, alive)
         if snap.state == "unloading" and not alive:
             self._probe_unload()
+        if self.view == "files":
+            self.files_page.reload()
+
+    def _frozen_line(self, snap) -> str:  # noqa: ANN001 - a Snapshot
+        """One line over a stopped run's tail; the log below is the detail."""
+        parts: list[tuple[str, str]] = [("word", "stopped")]
+        model = model_file_text(snap.run_file, snap.model)
+        if model and model != "n/a":
+            parts.append(("model", Path(model).name))
+        log = getattr(snap, "log_path", None)
+        if log is not None:
+            parts.append(("log", Path(log).name))
+        parts.append(("files", "l logs"))
+        return self._fit_parts(parts, self._room())
 
     def _room(self) -> int | None:
         """The width a fact block may use, or None before the first layout."""
@@ -561,20 +671,44 @@ class ServerPage(LabPage):
 
     # --- cursor hooks (K03) ---------------------------------------------
     def move_cursor(self, delta: int) -> bool:
+        if self.view == "files":
+            return self.files_page.move_cursor(delta)
         return self.feed_panel.scroll(-int(delta))
 
     def page_move(self, direction: int) -> bool:
+        if self.view == "files":
+            return self.files_page.page_move(direction)
         return self.feed_panel.page(-int(direction))
 
     def cursor_home(self) -> bool:
+        if self.view == "files":
+            return self.files_page.cursor_home()
         return self.feed_panel.home()
 
     def cursor_end(self) -> bool:
+        if self.view == "files":
+            return self.files_page.cursor_end()
         return self.feed_panel.end()
 
     def at_first_row(self) -> bool:
         """Up leaves this page only when the oldest page is already shown."""
+        if self.view == "files":
+            return self.files_page.at_first_row()
         return self.feed_panel.at_first_row()
+
+    def back(self) -> bool:
+        """Esc inside Files closes the viewer, then returns to the live tail."""
+        if self.view == "files":
+            if self.files_page.back():
+                return True
+            self.show_live()
+            return True
+        return False
+
+    def remove_selected(self) -> bool:
+        if self.view == "files":
+            return self.files_page.remove_selected()
+        return False
 
     def selection_hint(self) -> str:
         """One line the page does not already show: the newest feed row.
@@ -584,6 +718,8 @@ class ServerPage(LabPage):
         on one line, and the empty state repeats nothing because the page
         already says it.
         """
+        if self.view == "files":
+            return self.files_page.selection_hint()
         try:
             snap = self.service.snapshot()
         except Exception:  # noqa: BLE001 - a fake service has no snapshot
@@ -617,13 +753,58 @@ class ServerPage(LabPage):
         return ""
 
     def on_key(self, event) -> None:  # noqa: ANN001 - Textual key event
-        """X stops a live model, and clears a failed run when it is stopped."""
+        """Files keeps the Logs keys; k stops a live model."""
+        if self.view == "files" and self._files_key(str(event.key)):
+            event.stop()
+            return
+        if event.key == "W":
+            event.stop()
+            self._toggle_wrap()
+            return
         if event.key == "k":
             event.stop()
             if self._failed_and_stopped():
                 self.clear_failure()
             else:
                 self.action_stop()
+
+    def _files_key(self, key: str) -> bool:
+        """Run one Logs key inside the Files view; False leaves it alone."""
+        page = self.files_page
+        if key in ("escape", "backspace"):
+            self.back()
+            return True
+        actions = {
+            "enter": page.action_open,
+            "slash": page.action_search,
+            "v": page.action_level,
+            "f": page.action_follow,
+            "n": page.action_next_match,
+            "p": page.action_previous_match,
+            "h": page.action_previous_file,
+            "l": page.action_next_file,
+            "r": page.action_reload_log,
+            "y": page.action_copy,
+            "e": page.action_export,
+            "delete": page.action_remove,
+            "c": page.action_clear,
+            "W": page.action_wrap,
+        }
+        action = actions.get(key)
+        if action is None:
+            return False
+        action()
+        return True
+
+    def _toggle_wrap(self) -> None:
+        if self.view == "files":
+            on = self.files_page.panel.toggle_wrap()
+        elif self.feed_panel.display:
+            on = self.feed_panel.toggle_wrap()
+        else:
+            self._show("no log to wrap yet")
+            return
+        self._show("wrap on; long lines read in full" if on else "wrap off; long lines are cut")
 
     def _failed_and_stopped(self) -> bool:
         try:
@@ -681,16 +862,22 @@ class ServerPage(LabPage):
         self.open_endpoint()
 
     def action_open_logs(self) -> None:
-        show = getattr(self.app, "action_show_page", None)
-        if callable(show):
-            show("logs")
+        self.show_files()
 
     def action_open_run_log(self) -> None:
         self.open_run_log()
 
     def action_follow_feed(self) -> None:
+        if self.view == "files":
+            self.files_page.action_follow()
+            return
         if not self.feed_panel.display:
-            message = "nothing is streaming yet; press S to start the model"
+            message = "no run to follow yet; start a model with S"
+            self.last_message = message
+            self._show(message)
+            return
+        if self.service.is_alive() is False:
+            message = "the run is stopped; its log is frozen"
             self.last_message = message
             self._show(message)
             return
@@ -782,16 +969,11 @@ class ServerPage(LabPage):
             self.reload()
             self._show(message, error=True)
             return ActionResult(False, message)
-        show = getattr(self.app, "action_show_page", None)
-        if callable(show):
-            show("logs")
+        self.show_files()
         try:
-            page = self.app.query_one("#page-logs")
-            opener = getattr(page, "show_run", None)
-            if callable(opener):
-                opener(log)
-        except Exception:  # noqa: BLE001 - the page may not be mounted yet
-            pass
+            self.files_page.open_file(log)
+        except Exception:  # noqa: BLE001 - the panel may not be mounted yet
+            self.files_page.show_run(log)
         self.last_message = f"opened {log.name}"
         return ActionResult(True, f"opened {log.name}")
 

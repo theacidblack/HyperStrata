@@ -20,7 +20,7 @@ from hyperlab.app import HyperLab  # noqa: E402
 from hyperlab.pages.models.panels.model_detail.panel import DetailPanel  # noqa: E402
 from hyperlab.services import models  # noqa: E402
 
-HEADERS = ["MODEL", "FAMILY", "SIZE", "STATE"]
+HEADERS = ["MODEL", "FAMILY", "SIZE"]
 
 
 def make_lab(tmp: Path) -> catalog.LabPaths:
@@ -84,7 +84,7 @@ def check_geometry(app, columns: int, rows: int) -> None:  # noqa: ANN001
         assert len(line) <= columns, f"line is wider than {columns}: {line!r}"
 
 
-def test_models_page_fits_120x36_and_shows_five_headers(tmp_path: Path) -> None:
+def test_models_page_fits_120x36_and_shows_three_headers(tmp_path: Path) -> None:
     lab = seed(tmp_path)
 
     async def check() -> None:
@@ -114,7 +114,7 @@ def test_models_page_fits_120x36_and_shows_five_headers(tmp_path: Path) -> None:
     asyncio.run(check())
 
 
-def test_models_page_fits_80x24_and_drops_family_and_quant(tmp_path: Path) -> None:
+def test_models_page_fits_80x24_and_keeps_the_three_columns(tmp_path: Path) -> None:
     lab = seed(tmp_path)
 
     async def check() -> None:
@@ -125,12 +125,56 @@ def test_models_page_fits_80x24_and_drops_family_and_quant(tmp_path: Path) -> No
 
             table = pilot.app.query_one("#models-table", DataTable)
             labels = [column.label.plain for column in table.columns.values()]
-            assert labels == ["MODEL", "FAMILY", "SIZE", "STATE"]
+            assert labels == ["MODEL", "FAMILY", "SIZE"]
             assert table.virtual_size.width <= table.size.width
 
             detail = pilot.app.query_one("#models-summary")
             text = str(detail.render())
             assert "ctx" in text
             assert detail.region.right <= 80
+
+    asyncio.run(check())
+
+
+def test_the_table_stops_at_its_natural_width_not_the_window(tmp_path: Path) -> None:
+    """A table stretched to Inner leaves a wide empty field after SIZE."""
+    lab = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.3)
+            table = pilot.app.query_one("#models-table", DataTable)
+            used = table.virtual_size.width
+            assert used < 90, f"the table takes {used} cells; it stretched to Inner"
+
+    asyncio.run(check())
+
+
+def test_a_duplicate_name_borrows_its_folder_so_two_rows_read_apart(
+    tmp_path: Path,
+) -> None:
+    """Two launchers over one file name must not render as the same row."""
+    lab = seed(tmp_path)
+    from hyperlab.pages.models.panels.model_table.panel import ModelTablePanel
+
+    rows = models.load_rows(lab).rows
+    assert rows
+    twin = dict(rows[0])
+    twin["id"] = "twin"
+    twin["gguf"] = str(tmp_path / "models" / "second" / "same.gguf")
+    Path(twin["gguf"]).parent.mkdir(parents=True, exist_ok=True)
+    Path(twin["gguf"]).write_bytes(Path(rows[0]["gguf"]).read_bytes())
+    twin["name"] = rows[0]["name"]
+    models.save_rows(lab, [rows[0], twin])
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.3)
+            panel = pilot.app.query_one(ModelTablePanel)
+            names = panel._display_names()
+            assert len(names) == len(set(names)), names
+            assert "second" in names[1]
 
     asyncio.run(check())

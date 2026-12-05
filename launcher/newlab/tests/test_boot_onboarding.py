@@ -95,12 +95,13 @@ def test_splash_true_shows_the_boot_card_and_any_key_skips(tmp_path: Path) -> No
             await pilot.pause(0.1)
             assert isinstance(app.screen, BootScreen)
             body = str(app.screen.query_one("#boot-canvas", Static).render().plain)
-            # Three elements only: the word, the bar, the version below it.
+            # Two elements only: the word and the version.  No bar, because
+            # the wait is fixed and a bar would claim progress.
             rows = [row.strip() for row in body.splitlines() if row.strip()]
-            assert len(rows) == 3, rows
+            assert len(rows) == 2, rows
             assert rows[0] == "HYPERSTRATA"
-            assert rows[1].startswith("[") or "\u2588" in rows[1] or "\u2591" in rows[1]
-            assert rows[2] == app.version_text()
+            assert rows[1] == app.version_text()
+            assert "\u2588" not in body and "\u2591" not in body and "[" not in body
             assert "core" not in body and "storage" not in body
             assert "loopback only" not in body
             await pilot.press("z")
@@ -200,11 +201,11 @@ def test_checklist_says_done_names_the_key_and_says_what_to_do_first(
             body = "\n".join(
                 str(widget.render()) for widget in app.screen.query(Static)
             )
-            assert "Esc closes this screen and nothing is lost" in body
-            assert "each step is saved" not in body
-            assert "checks these three things on every start" in body
-            # The first act is one sentence, and the keys line names only the
-            # keys this card really acts on.
+            # The false "checks every start" claim and the duplicate Esc note
+            # are gone; the first act and the real keys remain.
+            assert "checks these three things on every start" not in body
+            assert "Esc closes this screen and nothing is lost" not in body
+            assert "Three things make the lab ready" not in body
             assert "Start here: press e to " in body
             assert "o setup" in body and "esc close" in body
             app.pop_screen()
@@ -247,6 +248,22 @@ def test_onboarding_never_blocks_the_tab_bar(tmp_path: Path) -> None:
 
 
 def test_onboarding_s_opens_setup(tmp_path: Path) -> None:
+    """The Models step prints `press s`; that key must open Setup."""
+    lab = make_lab(tmp_path)
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=True)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            assert isinstance(app.screen, OnboardingScreen)
+            await pilot.press("s")
+            await pilot.pause()
+            assert app.active_screen_key() == "setup"
+
+    run(check())
+
+
+def test_onboarding_o_still_opens_setup(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
 
     async def check() -> None:
@@ -436,7 +453,7 @@ def test_load_and_unload_screens_follow_the_server_state(tmp_path: Path) -> None
             await pilot.pause()
             assert type(app.screen).__name__ == "Screen"
             app._update_chrome()
-            assert "no engine loaded" in str(app.query_one("#run-bar").render().plain)
+            assert str(app.query_one("#run-bar").render().plain) == "stopped"
 
     run(check())
 

@@ -45,14 +45,15 @@ from .services import server as server_service
 from .tokens import breakpoints, motion, palette, spacing
 from .tokens.theme import build_themes, refresh_seconds
 
-# The required pages, in the legacy bar order.  Settings is pinned last.
+# The tabs are the job, in the order the job happens.  Settings is pinned last.
+# Logs is no longer a tab: the Server page hosts the same log surface.
 PAGE_NAMES = [
     "Build",
     "Models",
     "Launchers",
     "Server",
     "Architecture",
-    "Logs",
+    "Expert Heat Map",
     "Settings",
 ]
 
@@ -71,9 +72,15 @@ _PAGE_ORDER = (
     ("launchers", "\u25a3", "Launchers", "hyperlab.pages.launchers.page", "LaunchersPage", True),
     ("server", "\u25c9", "Server", None, None, False),
     ("architecture", "\u25a7", "Architecture", "hyperlab.pages.architecture.page", "ArchitecturePage", True),
-    ("logs", "\u2261", "Logs", None, None, False),
+    ("heat", "\u25a6", "Expert Heat Map", "hyperlab.pages.heat.page", "HeatPage", True),
 )
 _SETTINGS = ("settings", "\u229e", "Settings", None, None, False)
+
+# Composed but never tabbed.  The Server page owns the visible log surface;
+# the Logs widget stays mounted so internal links still resolve.
+_HIDDEN_PAGES = (
+    ("logs", "\u2261", "Logs", None, None, False),
+)
 
 # The narrow bar keeps every tab and shortens the names (legacy TabShort).
 SHORT_NAMES = {
@@ -82,6 +89,7 @@ SHORT_NAMES = {
     "launchers": "Launch",
     "server": "Server",
     "architecture": "Arch",
+    "heat": "Heat",
     "logs": "Logs",
     "settings": "Settings",
 }
@@ -95,12 +103,13 @@ PAGE_PITCH = {
     "models": "find the model files this PC can run",
     "launchers": "saved ways to start a model, with their settings",
     "server": "what the running server is doing right now",
-    "architecture": "what this PC and this build can actually run",
+    "architecture": "one model: layers, routing, KV and context",
+    "heat": "which experts the last runs used",
     "logs": "the files the lab writes, live",
     "settings": "where the lab keeps its data and how it behaves",
 }
 
-_PAGE_NAMES = {row[0]: row[2] for row in (*_PAGE_ORDER, _SETTINGS)}
+_PAGE_NAMES = {row[0]: row[2] for row in (*_PAGE_ORDER, *_HIDDEN_PAGES, _SETTINGS)}
 
 
 def _page_name(key: str) -> str:
@@ -264,7 +273,11 @@ class HyperLab(App):
     def _pages(self) -> dict[str, type]:
         if self._page_classes is None:
             found: dict[str, type] = {}
-            for key, _glyph, _name, module, name, _optional in (*_PAGE_ORDER, _SETTINGS):
+            for key, _glyph, _name, module, name, _optional in (
+                *_PAGE_ORDER,
+                *_HIDDEN_PAGES,
+                _SETTINGS,
+            ):
                 cls = _resolve(key, module, name)
                 if cls is not None:
                     found[key] = cls
@@ -717,7 +730,7 @@ class HyperLab(App):
         # Unloading is still a state the owner must see, even though the
         # process is already gone.
         if not alive and state != "unloading":
-            return ("off", "idle", "muted", "", "")
+            return ("off", "stopped", "muted", "", "")
         model = str(getattr(snapshot, "model", "") or getattr(self.server, "model_name", "") or "")
         port = int(getattr(snapshot, "port", 0) or 8080)
         if state == "failed":
@@ -756,10 +769,10 @@ class HyperLab(App):
         line = Text()
         line.append(word, style=self._role(colour))
         gap = " " * spacing.SPACE_3
-        if kind == "off":
-            line.append(gap + "no engine loaded", style=muted)
 
-        suffix = Text(gap + "x unload", style=muted)
+        # With nothing loaded there is nothing to unload, so the key is not
+        # offered; a ded state word already says the engine is off.
+        suffix = Text(gap + "x unload", style=muted) if kind != "off" else Text()
         optional: list[tuple[str, str]] = []
         if model:
             optional.append((gap + model, f"bold {text_col}"))
@@ -1097,7 +1110,9 @@ class HyperLab(App):
             self.query_one("#page-host", ContentSwitcher).current = f"page-{page}"
         except Exception:  # noqa: BLE001 - the host may not be mounted yet
             pass
-        self._reload_page(page)
+        # Show the page first, then read its data.  A page reload can touch the
+        # disk; doing it inline made every tab switch wait on file IO.
+        self.call_after_refresh(self._reload_page, page)
         if self.focus_level == "nav":
             # A page that is already on screen shows the row the next key
             # would act on; no page arrives with an invisible cursor.
@@ -1283,8 +1298,13 @@ class HyperLab(App):
             return
         # H8: a modal or a pushed screen covers the pages, so a blocked dialog
         # must not pay for the page's own file IO on every tick.
+        # Only a page that asks for a tick reload pays for it.  A page with its
+        # own timer (Launchers, the task views) or one that reads on demand
+        # never blocks the shell on a per-second disk read.
         if not self._view_on_top():
-            self._reload_page(self.current_page)
+            current = self._page_widget(self.current_page)
+            if bool(getattr(current, "TICK_RELOAD", False)):
+                self._reload_page(self.current_page)
         self._update_chip()
         self._sync_selection_hint()
         self._update_chrome()

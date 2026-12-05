@@ -11,7 +11,7 @@ from ...model import TaskModel
 
 class LogPanel(Panel):
     def __init__(self, **kwargs) -> None:
-        super().__init__("Output", "The last 500 lines; end follows.", **kwargs)
+        super().__init__("Output", "", **kwargs)
         self.model: TaskModel | None = None
 
     def compose(self) -> ComposeResult:

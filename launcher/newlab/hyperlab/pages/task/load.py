@@ -419,8 +419,12 @@ class LoadScreen(LabPage):
         self._apply_size()
         state = self.state
         self.load_panel.set_state(state)
+        note = state.detail
+        if state.elapsed:
+            # The one clock: the subtitle carries it, the rows do not.
+            note = f"{note} - {state.elapsed}"
         try:
-            self.query_one("#load-note", Static).update(state.detail)
+            self.query_one("#load-note", Static).update(note)
         except Exception:  # noqa: BLE001 - not mounted yet
             pass
 

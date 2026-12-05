@@ -52,7 +52,8 @@ def test_settings_round_trip_keeps_other_keys(tmp_path: Path, monkeypatch) -> No
     assert store.save() == "no change to save"
 
     saved = json.loads(lab.settings_file.read_text(encoding="utf-8"))
-    assert saved["mode"] == "cores" and saved["tick"] == 2 and saved["run_logs"] is True
+    assert saved["pin"] == {"kind": "auto", "logical": []}
+    assert saved["tick"] == 2 and saved["run_logs"] is True
     assert saved["lab_home"] == str(new_home)
     assert saved["paths"]["logs_dir"] == str(new_home / "logs")
     assert Path(lab.settings_file.parent / "settings.json.bak").is_file()

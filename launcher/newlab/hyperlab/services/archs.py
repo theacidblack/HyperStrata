@@ -42,6 +42,7 @@ class ArchRow:
     tail_skip: str = "2"
     expert_policy: str = "classic"
     expert_stage_mib: int = 0
+    expert_admit: str = ""
     window: str = "1"
     draft_on: bool = True
     mtp_ready: bool = True
@@ -205,7 +206,7 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         preset_family="qwen4",
         kv_formats=("q4_0", "q8_0", "fp16"),
         cache_bias=False,
-        mtp=False,
+        mtp=True,
         batch=True,
         draft=("mtp",),
         vision=False,
@@ -213,16 +214,29 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         gdn_mma=True,
         ram_experts="-1",
         tail_skip="2",
+        # Adaptive, per docs/ENGINE.md and RAW/plan/expert-cache-2026-12-03/PASS2.md.  The 2026-12-04 lab
+        # commit that added this row silently reverted the whole table to classic; Qwen4 must not inherit that.
+        expert_policy="adaptive",
+        # The expected-value admission: v1 compares one CPU miss with one copy and freezes the set as soon as
+        # the measured serve is cheaper than the copy.  v2 amortizes the copy over the expert's measured uses,
+        # so the resident set keeps following the workflow.  Scale-free: a 3090 with every expert resident
+        # asks for no swap at all, and a 6 GB card keeps the hottest set it can hold.
+        expert_admit="v2",
+        # The step is row-independent (1 row 130 ms, 3 rows 113, 8 rows 108), so the window is the
+        # decode lever: eight rows fed by the repeat lookup and two MTP guesses, the Qwen3.6 canon.
+        # A wide window costs about what a narrow one costs and returns more tokens a pass.
         window="8",
+        ngram=True,
+        ngram_guesses="7",
         ngram_match="2",
         draft_on=False,
-        mtp_ready=False,
-        mtp_guesses="0",
+        mtp_ready=True,
+        mtp_guesses="2",
         guess=((r"(?i)qwen4", "qwen4"),),
         blurbs={
             "qwen4": (
                 ": Qwen4 35B A3B, hybrid GDN/attention; "
-                "the MTP drafter is not shippable yet, so the lab keeps it off"
+                "its own MTP block drafts two tokens a round"
             ),
         },
         match_words=("qwen4",),

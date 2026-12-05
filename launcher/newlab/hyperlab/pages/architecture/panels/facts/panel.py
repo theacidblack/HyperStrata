@@ -1,7 +1,8 @@
-"""FROM THE FILE / SHAPE / FILE / LAUNCHER, as the old Architecture page.
+"""The Architecture body: PC/build context, the model list, the stack drawing.
 
-One text report, two cells of gutter, a 12-cell label column and a value at
-cell 16.  Long values wrap under the value column; nothing is truncated.
+The stack is drawn from the GGUF header, one row per step, so the page shows a
+model's shape rather than a form of repeated values.  The model list is windowed
+and shows its range, so h/l never switches to a model the user cannot see.
 """
 
 from __future__ import annotations
@@ -14,21 +15,7 @@ from ...report import Section
 from ...facts import Architecture
 from hyperlab.tokens import palette
 
-LABELS = (
-    "family",
-    "file arch",
-    "layers",
-    "width",
-    "experts",
-    "ffn",
-    "heads",
-    "native ctx",
-    "vocab",
-    "template",
-    "KV cache",
-    "extra flags",
-)
-
+LIST_ROWS = 5
 LABEL_WIDTH = 12
 VALUE_COLUMN = 16
 
@@ -42,7 +29,7 @@ class ArchFactsPanel(Section):
     """
 
     def __init__(self, **kwargs) -> None:
-        super().__init__("From the file", **kwargs)
+        super().__init__("Architecture", **kwargs)
         self.architecture: Architecture | None = None
         self.position = ""
 
@@ -68,8 +55,6 @@ class ArchFactsPanel(Section):
         try:
             return str(self.app.theme)
         except Exception:  # noqa: BLE001 - a detached panel still paints
-            from hyperlab.tokens import palette
-
             return palette.DEFAULT_THEME
 
     def _paint(self) -> None:
@@ -85,48 +70,63 @@ class ArchFactsPanel(Section):
         out: list[Text] = []
         if arch is None:
             out.append(Text("  No model yet."))
-            out.append(Text("  Models, O scans a folder. Every runnable file appears here.", style="dim"))
+            out.append(
+                Text(
+                    "  Models, O scans a folder. Every runnable file appears here.",
+                    style="dim",
+                )
+            )
             return Text("\n").join(out)
 
-        # The plain lines first: this PC, this build, this lane, then the words.
         for fact in arch.context_rows:
             out.extend(_field(fact.label, fact.value, room))
-        if arch.legend:
-            out.append(Text(""))
-            out.extend(_paragraph("  ", arch.legend, room, style="dim"))
         out.append(Text(""))
 
-        # The one list: the selected model, filled, then its path.
-        no_model = (
-            not arch.rows
-            and not arch.file_rows
-            and str(arch.path or "").strip() in ("", "-", "no file")
-        )
-        if not no_model:
-            page = f"  {self.position}" if self.position else ""
-            name_room = max(8, room - 6 - len(page))
-            line = Text("  > " + _fit(arch.title, name_room).ljust(name_room))
-            line.append(page)
-            out.append(_fill(line, room, self._theme_name()))
-            out.append(Text("  " + _fit_tail(arch.path or "no file", room - 2), style="dim"))
-            if arch.running:
-                out.extend(_paragraph("  ", arch.running, room))
+        total = len(arch.siblings)
+        if total:
+            start, end = _window(len(arch.siblings), arch.selected_index, LIST_ROWS)
+            header = f"MODELS  {start + 1}-{end} of {total}"
+            out.append(Text("  " + header, style="bold"))
             out.append(Text(""))
+            for index in range(start, end):
+                out.append(_model_row(arch, index, room, self._theme_name()))
+            out.append(Text(""))
+
+        if arch.title == "no model" and not arch.rows and not arch.stack and not arch.file_rows:
+            if arch.empty_reason:
+                out.extend(_paragraph("  ", arch.empty_reason, room))
+            return Text("\n").join(out)
+
+        out.append(Text("  > " + _fit_name(arch.title, room - 4), style=_role(self._theme_name(), "accent")))
+        out.append(Text("  " + _fit_path(arch.path or "no file", room - 2), style="dim"))
+        if arch.running:
+            out.extend(_paragraph("  ", arch.running, room))
         if arch.empty_reason:
             out.extend(_paragraph("  ", arch.empty_reason, room))
             return Text("\n").join(out)
 
-        # One blank line above a section head, none below it.
-        out.append(Text("  FROM THE FILE", style="bold"))
-        for fact in arch.rows:
-            out.extend(_field(fact.label, fact.value, room))
+        if arch.stack:
+            out.append(Text(""))
+            out.append(Text("  STACK", style="bold"))
+            for step in arch.stack:
+                label = step.repeat or step.label
+                if step.detail:
+                    out.extend(_wrap("  " + _fit(label, LABEL_WIDTH).ljust(LABEL_WIDTH) + "  ", step.detail, room))
+                else:
+                    out.append(Text("  " + label))
+
+        if arch.rows:
+            out.append(Text(""))
+            out.append(Text("  MODEL", style="bold"))
+            for fact in arch.rows:
+                out.extend(_field(fact.label, fact.value, room))
         if arch.refused_note:
             out.extend(
                 _paragraph(
                     "  REFUSED: ",
                     arch.refused_note,
                     room,
-                    style=palette.colour(self._theme_name(), "warn"),
+                    style=_role(self._theme_name(), "warn"),
                 )
             )
         if arch.refused_action:
@@ -135,14 +135,9 @@ class ArchFactsPanel(Section):
                     "  do this: ",
                     arch.refused_action,
                     room,
-                    style=palette.colour(self._theme_name(), "warn"),
+                    style=_role(self._theme_name(), "warn"),
                 )
             )
-        if arch.shape:
-            out.append(Text(""))
-            out.append(Text("  SHAPE", style="bold"))
-            for shaped in arch.shape:
-                out.extend(_wrap("  ", shaped, room))
         if arch.file_rows:
             out.append(Text(""))
             out.append(Text("  FILE", style="bold"))
@@ -159,32 +154,64 @@ class ArchFactsPanel(Section):
         self._paint()
 
 
-def _fit(text: str, width: int) -> str:
-    text = str(text)
-    if len(text) <= width:
-        return text
-    return text[: max(0, width - 1)] + "\u2026"
+def _role(theme: str, name: str) -> str:
+    return palette.colour(theme, name)
 
 
-def _fill(line: Text, width: int, theme: str | None = None) -> Text:
-    """The selected model row: accent text on the selection fill, no white bar."""
-    from hyperlab.tokens import palette
-
-    name = theme or palette.DEFAULT_THEME
-    style = (
-        f"bold {palette.colour(name, 'accent')} "
-        f"on {palette.colour(name, 'sel-bg')}"
-    )
-    return Text(line.plain.ljust(width), style=style)
+def _window(total: int, selected: int, rows: int) -> tuple[int, int]:
+    """The first and last index of the list window, selection kept inside."""
+    rows = max(1, min(rows, total))
+    selected = max(0, min(selected, total - 1))
+    start = max(0, min(selected - rows // 2, total - rows))
+    return start, start + rows
 
 
-def _fit_tail(text: str, width: int) -> str:
+def _model_row(arch: Architecture, index: int, width: int, theme: str) -> Text:
+    title, family = arch.siblings[index]
+    marker = "  > " if index == arch.selected_index else "    "
+    family_room = min(14, max(6, len(family) + 1)) if family else 0
+    name_room = max(8, width - 4 - (family_room + 2 if family_room else 0))
+    line = Text(marker + _fit_name(title, name_room).ljust(name_room))
+    if marker.startswith("  >"):
+        line.stylize(_role(theme, "accent"))
+    if family_room:
+        line.append("  " + family[:family_room].ljust(family_room), style="dim")
+    return line
+
+
+def _fit_name(text: str, width: int) -> str:
+    """Tail ellipsis with a space, never a cut inside a word near the end."""
     text = str(text)
     if len(text) <= width:
         return text
     if width <= 4:
-        return text[-width:]
-    return "\u2026" + text[-(width - 1):]
+        return text[:width]
+    head = width - 2
+    cut = text[:head]
+    space = cut.rfind(" ")
+    if space >= head - 6:
+        cut = cut[:space]
+    return cut.rstrip() + " \u2026"
+
+
+def _fit_path(text: str, width: int) -> str:
+    """Middle ellipsis at a separator: keep the drive and the last segments."""
+    text = str(text)
+    if len(text) <= width:
+        return text
+    if width <= 6:
+        return text[:width]
+    keep = width - 3
+    head_room = max(2, keep // 2)
+    tail_room = keep - head_room
+    head = text[:head_room]
+    for sep in ("\\", "/"):
+        cut = head.rfind(sep)
+        if cut >= 2:
+            head = head[: cut + 1]
+            tail_room = keep - len(head)
+            break
+    return head + "..." + text[-tail_room:]
 
 
 def _pack(value: str, room: int) -> list[str]:
@@ -243,4 +270,4 @@ def _wrap(prefix: str, value: str, width: int, style: str = "") -> list[Text]:
     return out
 
 
-__all__ = ["ArchFactsPanel"]
+__all__ = ["ArchFactsPanel", "LABEL_WIDTH"]

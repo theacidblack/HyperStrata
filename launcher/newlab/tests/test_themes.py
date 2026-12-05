@@ -96,10 +96,15 @@ def test_only_the_accent_and_its_tints_differ() -> None:
     assert len(set(accents)) == 4
 
 
-def test_every_preset_paints_pure_black() -> None:
-    for name in palette.THEME_ORDER:
-        assert palette.background(name) == "#000000", name
+def test_every_preset_leaves_the_terminal_background_alone() -> None:
+    # The black field is still the tint base; the window itself never paints.
     assert palette.BACKGROUND == "#000000"
+    assert palette.WINDOW_BACKGROUND == "transparent"
+    for name in palette.THEME_ORDER:
+        assert palette.background(name) == "transparent", name
+        roles = palette.textual_roles(name)
+        assert roles["window-bg"] == "transparent", name
+        assert roles["surface"] == "transparent", name
 
 
 def _weight(hex_colour: str) -> int:

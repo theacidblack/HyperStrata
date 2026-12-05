@@ -95,6 +95,10 @@ SOFT_SHADOWS = {
         "slash": "find a setting (app / is free on this page)",
         "t": "refresh tick (the theme is picked on its own row)",
     },
+    "heat": {
+        "a": "expert cursor left while the page is engaged (shell tab key)",
+        "d": "expert cursor right while the page is engaged (shell tab key)",
+    },
     "setup": {
         "b": "browse a folder (app b is back to the task)",
     },
@@ -147,7 +151,7 @@ CORE_SCREENS: tuple[str, ...] = (
     "launchers",
     "server",
     "architecture",
-    "logs",
+    "heat",
 )
 OPTIONAL_SCREENS: tuple[str, ...] = ()
 # Screens the shell pushes over a page: Setup, the one task screen and the two
@@ -160,6 +164,7 @@ SCREEN_TITLES = {
     "launchers": "Launchers",
     "server": "Server",
     "architecture": "Architecture",
+    "heat": "Expert Heat Map",
     "logs": "Logs",
     "settings": "Settings",
     "editor": "Model editor",
@@ -285,6 +290,15 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
         KeyRow("w", "w/s", "scroll report", "cursor_up", kind="hidden"),
         KeyRow("h", "h", "previous model", "previous_model"),
         KeyRow("l", "l", "next model", "next_model"),
+    ),
+    "heat": (
+        # The shell owns w/s, PgUp/PgDn and Home/End; a/d are page-local.
+        KeyRow("w", "w/s", "layer", "cursor_up", kind="hidden"),
+        KeyRow("a", "a", "expert left", "previous_expert"),
+        KeyRow("d", "d", "expert right", "next_expert"),
+        KeyRow("h", "h", "previous model", "previous_model"),
+        KeyRow("l", "l", "next model", "next_model"),
+        KeyRow("r", "r", "re-read", "refresh"),
     ),
     "setup": (
         KeyRow("enter", "enter", "scan", "scan_selected", "primary"),

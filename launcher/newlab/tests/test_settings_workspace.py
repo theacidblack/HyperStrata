@@ -66,9 +66,7 @@ def eight_core_topology() -> topo.Topology:
 
 def write_settings(lab: catalog.LabPaths, **overrides) -> None:
     data = {
-        "mode": "cores",
-        "cores": [2, 3],
-        "threads": [4, 6],
+        "pin": {"kind": "custom", "logical": [4, 6]},
         "tick": 2,
         "run_logs": True,
     }
@@ -209,9 +207,10 @@ def test_find_filters_every_group_and_escape_clears_it(lab: catalog.LabPaths) ->
 
 
 @pytest.mark.slow
-def test_engine_actions_are_rows_and_enter_reaches_the_real_action(
+def test_engine_and_library_facts_live_on_build_and_models_not_settings(
     lab: catalog.LabPaths,
 ) -> None:
+    """One home per truth: Settings must not re-host Build or Models."""
     write_settings(lab)
 
     async def check() -> None:
@@ -221,32 +220,19 @@ def test_engine_actions_are_rows_and_enter_reaches_the_real_action(
             app.action_show_page("settings")
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
-            for row_id, kind in (
-                ("settings-engine-update", "action"),
-                ("settings-engine-build", "action"),
-                ("settings-engine-versions", "action"),
-                ("settings-engine-restore", "danger"),
-                ("settings-engine-probe", "action"),
+            assert len(page.query("#settings-engine-update")) == 0
+            assert len(page.query("#settings-models-open")) == 0
+            assert page.row_visible("settings-lab-tick")
+            assert page.row_visible("settings-path-lab_home")
+            # Their keys keep working even though the rows are gone.
+            for name in (
+                "action_update_engine",
+                "action_source_build",
+                "action_versions",
+                "action_probe_engine",
+                "action_restore_engine",
             ):
-                assert row(page, row_id).kind == kind
-
-            calls: list[str] = []
-            page.action_update_engine = lambda: calls.append("update")
-            page.action_source_build = lambda: calls.append("build")
-            page.action_versions = lambda: calls.append("versions")
-            page.action_probe_engine = lambda: calls.append("probe")
-            for row_id, name in (
-                ("settings-engine-update", "update"),
-                ("settings-engine-build", "build"),
-                ("settings-engine-versions", "versions"),
-                ("settings-engine-probe", "probe"),
-            ):
-                target = row(page, row_id)
-                target.select()
-                await pilot.pause()
-                await pilot.press("enter")
-                await pilot.pause()
-                assert calls[-1] == name, (row_id, calls)
+                assert callable(getattr(page, name)), name
 
     run(check())
 
@@ -285,54 +271,125 @@ def test_restore_asks_before_it_replaces_the_engine(lab: catalog.LabPaths) -> No
     run(check())
 
 
-def test_the_cpu_panel_shows_the_pin_the_run_really_gets(lab: catalog.LabPaths) -> None:
-    # "all" saves cores from 0, but the run replaces a pin on a system core.
-    write_settings(lab, mode="all", cores=[0, 1, 2, 3], threads=[])
+def test_the_cpu_panel_saves_one_logical_mask(lab: catalog.LabPaths) -> None:
+    write_settings(lab)
     panel = CpuPanel(store_module.SettingsStore(lab), eight_core_topology())
-    effective, repaired = panel.effective()
-    assert repaired is True
-    assert effective.mode == "cores"
-    assert effective.cores == (2, 3, 4, 5, 6, 7)
-    texts = panel.row_texts()
-    assert texts["settings-cpu-flag"][0] == "--cpu-cores 2,3,4,5,6,7"
-    assert "run uses the default cores" in texts["settings-cpu-flag"][1]
+    assert panel.logical_mask() == (4, 6)
+    assert panel.selection().flag_text == "--cpu-threads 4,6"
 
-    write_settings(lab, mode="cores", cores=[2, 3], threads=[])
-    panel = CpuPanel(store_module.SettingsStore(lab), eight_core_topology())
-    effective, repaired = panel.effective()
-    assert repaired is False
-    assert effective.cores == (2, 3)
+    # Selecting a whole core writes every one of its threads to the same mask.
+    panel.toggle_core(5)
+    assert panel.logical_mask() == (4, 6, 10, 11)
+    assert panel.store.values.pin.logical == (4, 6, 10, 11)
+    assert panel.store.save() == ""
+    saved = json.loads(lab.settings_file.read_text(encoding="utf-8"))
+    assert saved["pin"] == {"kind": "custom", "logical": [4, 6, 10, 11]}
+    assert panel.selection().flag_text == "--cpu-threads 4,6,10,11"
 
-    lines = panel.map_lines(120)
-    assert any("sys" in line for line in lines)
-    assert any("pin" in line for line in lines)
+    # The grid groups threads by core and marks the selected ones.
+    lines = panel.map_lines(160)
+    assert any("T4/c2" in line for line in lines)
+    assert any("*T4/c2" in line for line in lines)
 
 
-def test_the_cpu_picker_states_the_cap_and_refuses_to_drop_cores() -> None:
-    topology = four_core_topology()
-    selection = topo.resolve_selection(topology, "cores", [2, 3], [])
-    picker = CpuPicker(topology, selection)
+def test_the_cpu_picker_toggles_threads_and_whole_cores() -> None:
+    topology = eight_core_topology()
+    picker = CpuPicker(topology, (4, 6), "custom")
 
     async def check() -> None:
         async with PickerHarness(picker).run_test(size=(120, 36)) as pilot:
             await pilot.pause()
-            assert picker.mode == "cores"
-            assert "limit" in str(picker.query_one("#cpu-counts").render())
-            # core 0 and 1 are free; add both.  The cap is 1 core on a four-core
-            # CPU because two cores stay with the system and 80% also applies.
-            cap = topo.core_cap(topology)
-            assert cap == 2
-            # The saved two cores already fill the cap; the picker must refuse
-            # a third rather than slice a list at save.
+            assert picker.threads == {4, 6}
+            assert "logical processors" in str(picker.query_one("#cpu-counts").render())
+            # Move to thread 4 (core 2) and clear that one thread.
+            picker.query_one("#cpu-options").highlighted = 4
             await pilot.press("space")
             await pilot.pause()
-            assert str(picker.query_one("#cpu-message").render())
-            assert len(picker.cores) <= cap
+            assert picker.threads == {6}
+            # The core action adds every thread of the highlighted core.
+            picker.query_one("#cpu-options").highlighted = 4
+            await pilot.press("c")
+            await pilot.pause()
+            assert picker.threads == {6, 4, 5}
             await pilot.press("ctrl+s")
             await pilot.pause()
             assert not isinstance(picker.app.screen, CpuPicker)
 
     run(check())
+
+
+def test_the_default_is_auto_and_keeps_the_system_mask(lab: catalog.LabPaths) -> None:
+    # No settings file: nothing is saved, so the shipped state must be auto.
+    store = store_module.SettingsStore(lab)
+    assert store.values.pin.kind == "auto"
+    assert store.values.pin.logical == ()
+    panel = CpuPanel(store, eight_core_topology())
+    assert panel.is_auto() is True
+    assert panel.logical_mask() == ()
+    assert panel.selection().flag_text == ""
+    note = panel.note_text().lower()
+    assert "auto keeps" in note
+    assert "system" in note or "process lasso" in note
+    assert "no pin flag" in note
+    assert panel.row_texts()["settings-cpu-kind"][0] == "auto"
+    assert panel.map_lines(120)[1].startswith("auto:")
+
+
+def test_selecting_a_thread_saves_custom_with_its_mask(lab: catalog.LabPaths) -> None:
+    write_settings(lab, pin={"kind": "auto", "logical": [4, 6]})
+    panel = CpuPanel(store_module.SettingsStore(lab), eight_core_topology())
+    panel.toggle_thread(11)
+    assert panel.store.values.pin.kind == "custom"
+    assert panel.store.values.pin.logical == (11,)
+    assert panel.store.save() == ""
+    saved = json.loads(lab.settings_file.read_text(encoding="utf-8"))
+    assert saved["pin"] == {"kind": "custom", "logical": [11]}
+    assert panel.selection().flag_text == "--cpu-threads 11"
+
+
+def test_the_auto_key_returns_the_kind_to_auto(lab: catalog.LabPaths) -> None:
+    write_settings(lab, pin={"kind": "custom", "logical": [4, 6]})
+    panel = CpuPanel(store_module.SettingsStore(lab), eight_core_topology())
+    panel.set_auto()
+    assert panel.store.values.pin.kind == "auto"
+    assert panel.selection().flag_text == ""
+    # The last mask is kept only to show it; the run pins nothing.
+    assert panel.store.values.pin.logical == (4, 6)
+    assert panel.logical_mask() == ()
+
+    bindings = {binding.key: str(binding.action) for binding in CpuPicker.BINDINGS}
+    assert bindings.get("a") == "auto"
+
+
+def test_the_panel_has_one_thread_view_and_no_mode_toggle(lab: catalog.LabPaths) -> None:
+    write_settings(lab)
+    panel = CpuPanel(store_module.SettingsStore(lab), eight_core_topology())
+    row_ids = set(panel.row_texts())
+    assert "settings-cpu-mode" not in row_ids
+    assert "mode" not in {row_id.rsplit("-", 1)[-1] for row_id in row_ids}
+    bindings = {binding.key: str(binding.action) for binding in CpuPicker.BINDINGS}
+    assert "m" not in bindings and "t" not in bindings
+    assert bindings.get("c") == "core"
+    assert bindings.get("a") == "auto"
+    assert bindings.get("enter") == "toggle"
+
+
+def test_the_cpu_picker_auto_key_returns_auto() -> None:
+    topology = four_core_topology()
+    picker = CpuPicker(topology, (0, 2), "custom")
+    seen: list = []
+    picker.dismiss = lambda result=None: seen.append(result)  # type: ignore[method-assign]
+    picker.action_auto()
+    assert seen == [("auto", [], [])]
+
+
+def test_an_unreadable_topology_keeps_pinning_off(lab: catalog.LabPaths) -> None:
+    write_settings(lab)
+    panel = CpuPanel(store_module.SettingsStore(lab), topo.unavailable())
+    assert panel.logical_mask() == ()
+    assert panel.selection().flag_text == ""
+    assert "pinning stays off" in panel.note_text().lower()
+    assert panel.map_lines(120) == [topo.UNAVAILABLE_WORD]
 
 
 @pytest.mark.slow
@@ -521,20 +578,21 @@ def test_the_cpu_picker_keeps_wasd_for_movement_and_enter_toggles_once() -> None
     assert len(keys) == len(set(keys)), keys
     assert bindings["w"] == "move(-1)"
     assert bindings["s"] == "move(1)"
-    assert "a" not in bindings and "d" not in bindings
+    assert "d" not in bindings
+    assert bindings["a"] == "auto"
     assert bindings.get("enter") == "toggle"
 
     topology = four_core_topology()
-    selection = topo.resolve_selection(topology, "cores", [2], [])
-    picker = CpuPicker(topology, selection)
+    picker = CpuPicker(topology, (4,), "custom")
 
     async def check() -> None:
         async with PickerHarness(picker).run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             await pilot.press("enter")
             await pilot.pause()
-            # One Enter adds one core.  A double toggle would leave {2}.
-            assert picker.cores == {0, 2}, picker.cores
+            # One Enter adds one logical processor.  A double toggle would
+            # leave {4}.
+            assert picker.threads == {0, 4}, picker.threads
             # s moves down and never saves.
             picker.query_one("#cpu-options").highlighted = 0
             await pilot.press("s")

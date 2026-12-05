@@ -75,6 +75,24 @@ CANON: dict[str, dict[str, str]] = {
         "--loop-bf16": "on",
         "--vram-reserve-mib": "1536",
     },
+    "qwen4exp": {
+        "--max-context": "131072",
+        "--kv": "q4_0",
+        "--kv-rotate": "on",
+        "--prompt-batch": "1024",
+        "--window": "8",
+        "--draft": "off",
+        "--mtp": "on",
+        "--mtp-guesses": "2",
+        "--ngram": "on",
+        "--ngram-guesses": "7",
+        "--ngram-match": "2",
+        "--tail-skip": "2",
+        "--expert-swaps": "64",
+        "--expert-policy": "adaptive",
+        "--expert-admit": "v2",
+        "--ram-experts-mib": "-1",
+    },
 }
 
 
@@ -89,7 +107,12 @@ def test_the_shipped_preset_agrees_with_the_canon() -> None:
     rows = json.loads((LAUNCHER_DIR / "presets.json").read_text(encoding="utf-8"))
     by_family = {str(row.get("family")): row.get("fields", {}) for row in rows}
     for arch, canon in CANON.items():
-        family = {"qwen35moe": "qwen36", "flint": "flint", "inkling2": "inkling2"}[arch]
+        family = {
+            "qwen35moe": "qwen36",
+            "flint": "flint",
+            "inkling2": "inkling2",
+            "qwen4exp": "qwen4",
+        }[arch]
         fields = by_family[family]
         assert fields["ctx"] == 131072, family
         assert fields["kv"] == "q4_0", family
@@ -105,6 +128,8 @@ def test_the_shipped_preset_agrees_with_the_canon() -> None:
         assert fields["tail_skip"] == 2, family
         assert fields["swaps"] == 64, family
         assert fields["threads"] == "auto", family
+        assert fields.get("expert_policy", "classic") == canon["--expert-policy"], family
+        assert fields.get("expert_admit", "") == canon.get("--expert-admit", ""), family
         if "--ram-experts-mib" in canon:
             assert str(fields["ram_experts"]) == canon["--ram-experts-mib"], family
         if "--vram-reserve-mib" in canon:

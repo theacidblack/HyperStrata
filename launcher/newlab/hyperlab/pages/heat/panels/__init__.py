@@ -1,0 +1,1 @@
+"""Heat page panels."""

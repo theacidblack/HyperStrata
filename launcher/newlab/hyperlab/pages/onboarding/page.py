@@ -65,7 +65,7 @@ class OnboardingScreen(Screen[None]):
     SCREEN_KEY = "onboarding"
     DEFAULT_CSS = """
     OnboardingScreen {
-        background: $surface;
+        background: transparent;
         padding: $space-3;
     }
     OnboardingScreen .onboard-box {
@@ -73,8 +73,9 @@ class OnboardingScreen(Screen[None]):
         height: auto;
         max-height: 100%;
         padding: $space-2 $space-3;
-        background: $surface-container;
-        border: $shape-soft $outline;
+        /* A card over the live page needs its own fill, or its text collides
+           with the page underneath. */
+        background: $surface-container-high;
     }
     OnboardingScreen .onboard-title {
         height: 1;
@@ -136,14 +137,10 @@ class OnboardingScreen(Screen[None]):
     def compose(self) -> ComposeResult:
         with Vertical(classes="onboard-box"):
             yield Static(self.title_text, classes="onboard-title")
-            yield Static("Three things make the lab ready.", classes="onboard-subtitle")
             for step in self.steps:
                 yield Static("", id=f"onboard-{step.key}", classes="onboard-step")
-            yield Static(
-                "Esc closes this screen and nothing is lost; the lab checks "
-                "these three things on every start.",
-                classes="onboard-note",
-            )
+            # The steps already say what is done; one first act, then the keys
+            # that really work here.  No sentence claims a check per start.
             yield Static(self.first_action_text, classes="onboard-note")
             yield Static(self.keys_text, id="onboard-keys", classes="onboard-note")
 
@@ -187,7 +184,7 @@ class OnboardingScreen(Screen[None]):
             key in _DIGITS
             or key in _NEXT
             or key in _PREVIOUS
-            or key in ("o", "e", "B", "t", "escape", "backspace")
+            or key in ("o", "s", "e", "B", "t", "escape", "backspace")
         )
         if not handled:
             return
@@ -203,7 +200,9 @@ class OnboardingScreen(Screen[None]):
         if key in _PREVIOUS:
             self._later("action_previous_tab")
             return
-        if key == "o":
+        if key in ("o", "s"):
+            # "o" is the named Setup key; "s" is the key the Models step
+            # prints.  Both must open Setup or the card teaches a dead key.
             self._later("open_setup")
             return
         if key == "e":

@@ -27,9 +27,6 @@ class ArchitecturePage(LabPage):
         margin-right: $space-2;
         text-style: bold;
     }
-    ArchitecturePage .page-head .subtitle {
-        width: 1fr;
-    }
     ArchitecturePage #arch-scroll {
         height: 1fr;
         width: 1fr;
@@ -59,11 +56,19 @@ class ArchitecturePage(LabPage):
     def compose(self) -> ComposeResult:
         with Horizontal(classes="page-head"):
             yield Static("Architecture", classes="title")
-            yield Static("read-only", id="arch-subtitle", classes="subtitle")
         with VerticalScroll(id="arch-scroll"):
             yield self.panel
 
     # --- state ---------------------------------------------------------
+    def siblings(self) -> tuple[tuple[str, str], ...]:
+        return tuple(
+            (
+                str(getattr(model, "title", "") or getattr(model, "name", "") or model.id),
+                str(getattr(model, "family", "") or ""),
+            )
+            for model in self.models
+        )
+
     def reload(self) -> None:
         current_id = ""
         if self.models and 0 <= self.selected < len(self.models):
@@ -83,12 +88,6 @@ class ArchitecturePage(LabPage):
             self.architecture(),
             f"{self.selected + 1} / {len(self.models)}" if self.models else "",
         )
-        length = len(self.models)
-        text = f"{self.selected + 1} / {length}" if length else "no model yet"
-        try:
-            self.query_one("#arch-subtitle", Static).update(text)
-        except Exception:  # noqa: BLE001 - not mounted yet
-            pass
         self._publish_hint()
 
     def _publish_hint(self) -> None:
@@ -109,15 +108,20 @@ class ArchitecturePage(LabPage):
         return self.models[max(0, min(self.selected, len(self.models) - 1))]
 
     def architecture(self) -> Architecture:
-        return build_architecture(self.lab, self.selected_model())
+        return build_architecture(
+            self.lab,
+            self.selected_model(),
+            siblings=self.siblings(),
+            selected_index=self.selected,
+        )
 
     def facts(self) -> dict[str, str]:
         return {row.label: row.value for row in self.architecture().rows}
 
     @property
     def status(self) -> str:
-        rows = self.architecture().rows
-        return f"ARCH {rows[0].value if rows else 'NO MODEL'}"
+        model = self.selected_model()
+        return f"ARCH {model.title or model.name}" if model is not None else "ARCH NO MODEL"
 
     # --- scrolling ------------------------------------------------------
     def _scroll(self) -> VerticalScroll | None:

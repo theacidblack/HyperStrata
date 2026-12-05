@@ -1,12 +1,14 @@
-"""The Models table, as the old lab prints it.
+"""The Models table: name, family, size, and a glyph only when there is news.
 
-One ready line, a CAPS column header (MODEL, FAMILY, SIZE, STATE), the rows with
-a full-width selection bar, a thin rule, then the selected model's facts and its
-full path.  No panel border, no section title.
+The model's own name is the row's identity, so two launchers over the same file
+stay apart.  The file name and full path belong to the detail block, under the
+table.  A file that cannot be loaded carries a glyph in front of its name; a
+file that is fine says nothing at all.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
 from rich.text import Text
@@ -15,18 +17,31 @@ from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.widgets import DataTable, Static
 
-from hyperlab import catalog
 from hyperlab.services import models as service
 from hyperlab.tokens import breakpoints, palette
 
-from hyperlab.components.report import dash_rule
-from ...state import file_word
+from ...state import state_mark
 from ..model_detail.panel import DetailPanel
 
-FAMILY_WIDTH = 10
-SIZE_WIDTH = 9
-STATE_WIDTH = 9
+NAME_CAP = 44
+FAMILY_CAP = 12
 MAX_TABLE_ROWS = 30
+
+
+def _shorten_tail(text: str, width: int) -> str:
+    """Cut a label to ``width`` with one tail ellipsis.
+
+    A word boundary is preferred when it is near the cut; a label never ends
+    in the middle of a word if a whole word fits.
+    """
+    text = str(text or "")
+    if width <= 0 or len(text) <= width:
+        return text
+    cut = text[: max(1, width - 1)]
+    space = cut.rfind(" ")
+    if space > 0 and space >= width - 7:
+        cut = cut[:space]
+    return cut.rstrip() + "\u2026"
 
 
 class ModelTablePanel(Vertical):
@@ -41,12 +56,12 @@ class ModelTablePanel(Vertical):
     ModelTablePanel #models-note {
         height: auto;
         width: 1fr;
-        padding-left: $space-2;
+        padding-left: 1;
     }
     ModelTablePanel #models-empty,
     ModelTablePanel #models-empty-note {
         color: $on-surface-variant;
-        padding-left: $space-2;
+        padding-left: 1;
     }
     ModelTablePanel #models-empty {
         color: $on-surface;
@@ -63,11 +78,6 @@ class ModelTablePanel(Vertical):
         background: transparent;
         color: $on-surface-variant;
         text-style: bold;
-    }
-    ModelTablePanel #models-rule {
-        height: 1;
-        width: 1fr;
-        color: $outline-variant;
     }
     """
 
@@ -87,7 +97,6 @@ class ModelTablePanel(Vertical):
         yield DataTable(id="models-table", zebra_stripes=False, cursor_type="row")
         yield Static("No models yet.", id="models-empty")
         yield Static("O scans a folder for model files.", id="models-empty-note")
-        yield Static("", id="models-rule")
         yield DetailPanel()
 
     @property
@@ -103,9 +112,51 @@ class ModelTablePanel(Vertical):
             ).rail - 4
         return max(40, width)
 
-    def _name_width(self) -> int:
-        fixed = FAMILY_WIDTH + SIZE_WIDTH + STATE_WIDTH
-        return max(10, self._table_width() - fixed - 2 * 4)
+    def _display_names(self) -> list[str]:
+        """One name per row, disambiguated when two launchers share a name.
+
+        The launcher name is the identity.  Two rows over the same file can
+        still carry the same name (the catalog allows it), so a repeated name
+        takes its folder on the end.  The row stays distinguishable at a
+        glance without showing the whole path.
+        """
+        base: list[str] = []
+        for row in self.rows:
+            name = str(row.get("name") or row.get("title") or "").strip()
+            if not name:
+                name = Path(str(row.get("gguf") or "")).stem or str(row.get("id") or "")
+            base.append(name)
+        counts = Counter(base)
+        out: list[str] = []
+        for row, name in zip(self.rows, base):
+            if counts[name] > 1:
+                name = self._distinguish(row, name)
+            out.append(name)
+        return out
+
+    @staticmethod
+    def _distinguish(row: dict, name: str) -> str:
+        gguf = str(row.get("gguf") or "")
+        parent = Path(gguf).parent.name if gguf else ""
+        if parent and parent.lower() not in name.lower():
+            return f"{name} - {parent}"
+        tail = str(row.get("id") or "")[-6:]
+        return f"{name} - {tail}" if tail else name
+
+    def _column_widths(self, names: list[str]) -> tuple[int, int, int]:
+        """Name, family and size, from content with caps; left aligned."""
+        available = self._table_width()
+        families = [
+            service.family_display(str(row.get("family") or "")) or ""
+            for row in self.rows
+        ]
+        name_w = min(max([len(name) for name in names] or [8]), NAME_CAP) + 2
+        family_w = min(max([len(name) for name in families] or [0]), FAMILY_CAP) + 2
+        family_w = max(family_w, len("FAMILY") + 2)
+        size_w = max(len("SIZE") + 2, 9)
+        if name_w + family_w + size_w > available:
+            name_w = max(12, available - family_w - size_w)
+        return name_w, family_w, size_w
 
     def reload(self, loaded: service.LoadResult | None = None) -> None:
         if loaded is None:
@@ -121,7 +172,6 @@ class ModelTablePanel(Vertical):
         note = self.query_one("#models-note", Static)
         empty = self.query_one("#models-empty", Static)
         empty_note = self.query_one("#models-empty-note", Static)
-        rule = self.query_one("#models-rule", Static)
         detail = self.query_one(DetailPanel)
         theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
         note.display = bool(self.scan_summary)
@@ -135,7 +185,6 @@ class ModelTablePanel(Vertical):
         table.clear(columns=True)
         if not self.rows:
             table.display = False
-            rule.display = False
             ready.display = False
             empty.display = True
             empty_note.display = True
@@ -156,23 +205,20 @@ class ModelTablePanel(Vertical):
             detail.display = False
             detail.clear()
             folders = self._folders()
-            note = "N adds a launcher; O opens Setup to scan a folder for model files."
+            note_text = "N adds a launcher; O opens Setup to scan a folder for model files."
             if folders:
-                note = (
-                    f"N adds a launcher; O opens Setup to rescan {folders[0]}."
-                )
+                note_text = f"N adds a launcher; O opens Setup to rescan {folders[0]}."
             if self.empty_reason:
-                note = (
+                note_text = (
                     f"{self.empty_reason}\n"
                     "N adds a launcher by hand; O opens Setup to scan another folder."
                 )
             empty.update("No models yet.")
-            empty_note.update(note)
+            empty_note.update(note_text)
             self._render_static(ready, "", theme)
             return
 
         table.display = True
-        rule.display = True
         detail.display = True
         ready.display = True
         empty.display = False
@@ -180,39 +226,30 @@ class ModelTablePanel(Vertical):
         self._render_static(ready, self.scan_line or self._count_line(), theme)
         table.styles.max_height = MAX_TABLE_ROWS
         table.styles.height = self._table_height(len(self.rows))
-        name_width = self._name_width()
-        table.add_column("MODEL", width=name_width)
-        table.add_column("FAMILY", width=FAMILY_WIDTH)
-        table.add_column("SIZE", width=SIZE_WIDTH)
-        table.add_column("STATE", width=STATE_WIDTH)
+        names = self._display_names()
+        name_w, family_w, size_w = self._column_widths(names)
+        table.add_column("MODEL", width=name_w)
+        table.add_column("FAMILY", width=family_w)
+        table.add_column("SIZE", width=size_w)
         self.states = {}
         self.order = []
         muted = palette.colour(theme, "on-surface-variant")
-        state_color = {
-            "file ok": palette.colour(theme, "primary"),
-            "missing": palette.colour(theme, "warning"),
-            "no file": palette.colour(theme, "warning"),
-            "refused": palette.colour(theme, "error"),
-        }
-        for row in self.rows:
+        for row, name in zip(self.rows, names):
             header = service.header_for(str(row.get("gguf") or ""))
             state = service.model_state(row, header)
             model_id = str(row.get("id") or "")
             self.states[model_id] = state
             self.order.append(model_id)
-            # The GGUF file's own name is what tells two rows apart; the title
-            # is a label the owner chose and can repeat across quants.
-            file_name = Path(str(row.get("gguf") or "")).name
-            title = file_name or str(row.get("name") or row.get("title") or model_id or "--")
-            if self._takes_pictures(row):
-                title += " +pictures"
             family = service.family_display(str(row.get("family") or "")) or ""
-            word = file_word(state)
+            prefix, role = state_mark(state)
+            limit = max(8, name_w - 2 - len(prefix))
+            cell = Text(prefix + _shorten_tail(name, limit), no_wrap=True)
+            if prefix and role:
+                cell.stylize(palette.colour(theme, role), 0, len(prefix))
             cells = [
-                Text(catalog.shorten_middle(title, name_width), no_wrap=True),
-                Text(family[:FAMILY_WIDTH], style=muted),
+                cell,
+                Text(family[:FAMILY_CAP], style=muted),
                 Text(service.size_text(row), justify="right", style=muted),
-                Text(word, style=state_color.get(word, muted)),
             ]
             table.add_row(*cells, key=model_id or None)
         index = self.order.index(selected_id) if selected_id in self.order else 0
@@ -221,18 +258,14 @@ class ModelTablePanel(Vertical):
             table.scroll_to(y=min(scroll_y, int(table.max_scroll_y)), animate=False)
         self._show_detail(index)
         detail.set_notes(self.notes)
-        self._render_rule(rule)
 
     def _render_static(self, widget: Static, text: str, theme) -> None:
         widget.update(text)
 
     def _count_line(self) -> str:
-        """The file count, and how many rows are on screen when not all are."""
+        """How many models there are; the window, when not all rows fit."""
         total = len(self.rows)
-        ok = sum(
-            1 for row in self.rows if file_word(service.model_state(row)) == "file ok"
-        )
-        line = f"{ok} of {total} files ok"
+        line = f"{total} model{'s' if total != 1 else ''}"
         visible = self._visible_rows()
         if visible and visible < total:
             line = f"{line}; showing {visible} of {total} rows"
@@ -260,25 +293,16 @@ class ModelTablePanel(Vertical):
         # the first frame can measure the page before the host clamps it.
         host = max(10, int(self.app.size.height or 24) - 6)
         available = min(available or host, host)
-        # ready 1, rule 1, the detail's margin, then the detail: the state
-        # sentence, the path (which wraps at a narrow terminal), the action
-        # keys and the one legend line.
-        detail = 7
+        # ready 1, the detail's margin, then the detail: the state sentence
+        # (only when there is one), the path (it wraps on a narrow terminal) and
+        # the note line.
+        detail = 6
         extra = 1 if self.scan_summary else 0
-        room = max(3, available - (3 + detail + extra))
+        room = max(3, available - (2 + detail + extra))
         return max(3, min(count + 1, room, MAX_TABLE_ROWS))
-
-    def _render_rule(self, rule: Static) -> None:
-        width = self._table_width()
-        try:
-            theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
-            rule.update(Text(dash_rule(width), style=palette.colour(theme, "outline-variant")))
-        except Exception:  # noqa: BLE001 - first frame
-            rule.update(dash_rule(width))
 
     def on_resize(self, event: events.Resize) -> None:
         try:
-            self._render_rule(self.query_one("#models-rule", Static))
             if self.rows and not self.scan_line:
                 self._render_static(
                     self.query_one("#models-ready", Static),
@@ -327,14 +351,6 @@ class ModelTablePanel(Vertical):
             return list(service.model_roots(getattr(self.app, "lab_paths", None)))
         except Exception:  # noqa: BLE001 - a missing folder is not a crash
             return []
-
-    @staticmethod
-    def _takes_pictures(row: dict) -> bool:
-        if str(row.get("variant") or "") == "vision":
-            return True
-        if str(row.get("id") or "").endswith("-vision"):
-            return True
-        return bool(row.get("vision"))
 
     def current_row(self) -> dict | None:
         table = self.query_one("#models-table", DataTable)

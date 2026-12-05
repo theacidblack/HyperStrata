@@ -164,8 +164,11 @@ class BinaryPanel(Section):
         self.rendered_values = dict(values)
         for row_id, row in self._rows.items():
             row.set_value(values[row_id], notes[row_id])
-        # No build folder yet: an empty row is not a control, so hide it.
-        self._rows["engine-dir"].display = bool(values["engine-dir"])
+        # The build folder has its own row under Build settings, and the
+        # install sentence repeats the installed path two rows above.  Both
+        # stay computed for the callers that read them, and neither paints.
+        self._rows["engine-dir"].display = False
+        self._rows["engine-install"].display = False
         if not build.engine_exists:
             self._rows["engine-file"].set_value("NO BUILD")
 

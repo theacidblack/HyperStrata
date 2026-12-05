@@ -10,12 +10,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
-from textual.coordinate import Coordinate
-from textual.widgets import DataTable
+from textual.containers import Horizontal
+from textual.widgets import DataTable, Static
 
 from hyperlab.components import Panel
 from hyperlab.services import flag_docs
@@ -103,10 +104,10 @@ class _FlagListPanelBase(Panel):
     DEFAULT_CSS = ""
 
     def __init__(self) -> None:
-        # The head names the list.  The footer already names every key, so a
+        # The head names the view.  The footer already names every key, so a
         # subtitle here would repeat it (and used to describe F as a finder,
         # which it is not).
-        super().__init__("Model settings")
+        super().__init__("Model editor")
         self.rows: list[ListRow] = []
         self.keys: list[str | None] = []
         self.kinds: list[str] = []
@@ -122,6 +123,16 @@ class _FlagListPanelBase(Panel):
     def compose(self) -> ComposeResult:
         yield from self.header()
         yield DataTable(id="editor-flags", zebra_stripes=False, cursor_type="row")
+
+    def header(self) -> Iterator[Static | Horizontal]:
+        """The one visible head: the view's name and the edit state.
+
+        The state is painted on this row so it is always on screen; it used to
+        live in a page head the shell hides inside the page host.
+        """
+        with Horizontal(classes="panel-head"):
+            yield Static(self.title, classes="panel-title")
+            yield Static("", id="editor-state", classes="panel-subtitle")
 
     def _lab(self):
         return getattr(self.app, "lab_paths", None)
@@ -150,8 +161,8 @@ class _FlagListPanelBase(Panel):
     def _layout_columns(self, needed_label: int = 0) -> tuple[int, int, int, bool]:
         """FLAG, VALUE, WHAT and whether the VALUE column still fits.
 
-        ``needed_label`` is the widest label plus the two-cell cursor marker.
-        The label column is at least that wide, so a word is never cut.
+        ``needed_label`` is the widest label; the label column is at least
+        that wide, so a word is never cut.  No cursor prefix is reserved.
         """
         table = self.query_one("#editor-flags", DataTable)
         width = table.size.width or self.size.width or 0
@@ -203,7 +214,7 @@ class _FlagListPanelBase(Panel):
             + [len(editor_layout.flag_label(name)) for name in flags]
             + [0]
         )
-        flag_col, value_col, what_col, with_value = self._layout_columns(widest + 2)
+        flag_col, value_col, what_col, with_value = self._layout_columns(widest)
         self._flag_width = flag_col
         self._value_width = value_col
         self._what_width = what_col
@@ -233,7 +244,6 @@ class _FlagListPanelBase(Panel):
                 self._add_note(note)
             first = False
         self._restore(keep)
-        self._paint_marker()
         self._last_selectable = table.cursor_row
         self._width_used = table.size.width or self._width_used
 
@@ -409,19 +419,6 @@ class _FlagListPanelBase(Panel):
         self.kinds.append("row")
         self._entries.append(item)
 
-    def _paint_marker(self) -> None:
-        """A '>' marker keeps the cursor visible without relying on colour."""
-        table = self.query_one("#editor-flags", DataTable)
-        current = table.cursor_row
-        for index, item in enumerate(self._entries):
-            if item is None:
-                continue
-            marker = "> " if index == current else "  "
-            table.update_cell_at(
-                Coordinate(index, 0),
-                Text(marker + item.label, style=self._label_style(item)),
-            )
-
     def on_data_table_row_highlighted(self, event: events.Event) -> None:
         if getattr(event.data_table, "id", "") != "editor-flags":
             return
@@ -429,7 +426,6 @@ class _FlagListPanelBase(Panel):
         row = int(table.cursor_row)
         if 0 <= row < len(self.keys) and self.keys[row]:
             self._last_selectable = row
-            self._paint_marker()
             return
         # A group head, a spacer or a note is not an item.  Arrow keys and the
         # table's own Home/End move onto them; put the cursor on the nearest

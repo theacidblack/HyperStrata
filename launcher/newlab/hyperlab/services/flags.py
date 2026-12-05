@@ -229,6 +229,10 @@ FLAG_REGISTRY: tuple[Flag, ...] = (
             "placement only, the cache never changes a result"),
     _f("--expert-stage-mib", "number", "TUNING", default="0", field="expert_stage_mib", step=64,
        help="MiB of VRAM for experts the adaptive cache expects next (0 = off; adaptive only)"),
+    _f("--expert-admit", "text", "TUNING", default="", field="expert_admit",
+       help="the adaptive cache's admission rule: v1 compares one CPU miss with one copy; v2 "
+            "amortizes the copy over the expert's measured uses, so a hot expert keeps moving in "
+            "(adaptive only; empty keeps v1; placement only, the cache never changes a result)"),
     _f("--batch-mtp", "switch", "ADVANCED", default="off",
        help="with --batch and a draft block: each answer checks its guess"),
 
@@ -311,6 +315,7 @@ FIELD_FLAG_MAP: dict[str, str] = {
     "tail_skip": "--tail-skip",
     "expert_policy": "--expert-policy",
     "expert_stage_mib": "--expert-stage-mib",
+    "expert_admit": "--expert-admit",
     "swaps": "--expert-swaps",
     "kv": "--kv",
     "kv_whole": KV_WHOLE,
@@ -389,6 +394,8 @@ def flag_values(arch: str, flag_row: Flag) -> tuple[str, ...]:
         return archs.kv_formats(arch)
     if flag_row.name == "--expert-policy":
         return ("classic", "adaptive")
+    if flag_row.name == "--expert-admit":
+        return ("v1", "v2")
     if flag_row.name == "STRATA_QWEN4_QSA":
         return ("0", "1", "2", "3")
     if flag_row.name == "STRATA_SSM_A_SIGN":
@@ -558,6 +565,13 @@ def set_flag_value(row: dict[str, Any], flag_row: Flag, value: str) -> tuple[boo
         pick = value.lower()
         if pick not in allowed:
             return False, "expert policy must be one of: " + ", ".join(allowed)
+        args_service.set_model_arg_value(row, flag_row.name, pick)
+        return True, ""
+    if flag_row.name == "--expert-admit":
+        allowed = flag_values(arch_for_row(row), flag_row)
+        pick = value.lower()
+        if pick not in allowed:
+            return False, "expert admit must be one of: " + ", ".join(allowed)
         args_service.set_model_arg_value(row, flag_row.name, pick)
         return True, ""
     if flag_row.kind == "number":

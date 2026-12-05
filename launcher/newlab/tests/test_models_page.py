@@ -97,8 +97,8 @@ def test_detail_sits_under_the_table_and_the_table_takes_the_slack(tmp_path: Pat
             assert table.virtual_size.width <= table.size.width
             assert page.region.right <= 120
             labels = [column.label.plain for column in table.columns.values()]
-            assert labels == ["MODEL", "FAMILY", "SIZE", "STATE"]
-            assert str(page.query_one("#models-ready").render()) == "2 of 2 files ok"
+            assert labels == ["MODEL", "FAMILY", "SIZE"]
+            assert str(page.query_one("#models-ready").render()) == "2 models"
 
     run(check())
 
@@ -366,11 +366,11 @@ def test_a_scan_counts_every_file_and_says_why_one_was_refused(tmp_path: Path) -
             await pilot.pause()
             summary = str(page.query_one("#models-summary").render())
             detail = str(page.query_one("#models-detail").render())
-            assert "Qwen" in summary
             assert "ctx" in summary
-            assert "131072" in summary
-            assert "file ok" in detail
-            assert "ready" not in detail
+            assert "128K" in summary
+            # A ready file says nothing in the detail: the row is the fact.
+            assert detail == ""
+            assert page.query_one("#models-detail").display is False
 
     run(check())
 
@@ -401,10 +401,10 @@ def test_a_scan_while_one_runs_says_the_list_is_usable(tmp_path: Path) -> None:
 
             page.end_scan()
             await pilot.pause()
-            assert page.status.startswith("MODELS ")
+            assert page.status == "MODELS"
             # The scan word must come off the list at once, or the page keeps
             # saying a scan is running after it has ended.
-            assert str(page.query_one("#models-ready").render()) == "2 of 2 files ok"
+            assert str(page.query_one("#models-ready").render()) == "2 models"
 
     run(check())
 
@@ -447,9 +447,10 @@ def test_the_editor_declares_its_own_key_rows() -> None:
 # --------------------------------------------------------------------------
 # Repair round 2: file-state words, one-key run, next steps, long values
 # --------------------------------------------------------------------------
-def test_rows_say_file_state_and_reserve_ready_for_the_running_engine(
+def test_a_ready_file_says_nothing_on_the_row_or_the_detail(
     tmp_path: Path,
 ) -> None:
+    """No state column, no count restatement, no ready sentence: silence."""
     lab = seed(tmp_path)
 
     async def check() -> None:
@@ -458,17 +459,71 @@ def test_rows_say_file_state_and_reserve_ready_for_the_running_engine(
             await pilot.pause(0.4)
             page = pilot.app.query_one("#page-models")
             table = page.query_one("#models-table")
-            words = [table.get_row_at(index)[3].plain for index in range(table.row_count)]
-            assert set(words) == {"file ok"}
+            labels = [column.label.plain for column in table.columns.values()]
+            assert labels == ["MODEL", "FAMILY", "SIZE"]
+            for index in range(table.row_count):
+                cells = " ".join(str(cell) for cell in table.get_row_at(index))
+                assert "file ok" not in cells
+                assert not cells.startswith("!")
+                assert not cells.startswith("x ")
             ready_line = str(page.query_one("#models-ready").render())
-            assert "ready" not in ready_line
-            assert "2 of 2 files ok" == ready_line
-            assert "FILES OK" in page.status
+            assert ready_line == "2 models"
+            assert "ok" not in ready_line.lower()
+            assert page.status == "MODELS"
+            assert str(page.query_one("#models-detail").render()) == ""
+            assert page.query_one("#models-detail").display is False
+
+    run(check())
+
+
+def test_a_state_word_appears_only_when_the_file_needs_attention(
+    tmp_path: Path,
+) -> None:
+    """A missing file carries a glyph and one sentence, never a colour alone."""
+    lab = make_lab(tmp_path)
+    alien = write_gguf(tmp_path / "alien.gguf", "llama")
+    write_catalog(
+        lab,
+        [
+            {
+                "id": "gone",
+                "name": "Gone",
+                "title": "Gone",
+                "family": "qwen36",
+                "gguf": str(tmp_path / "not-there.gguf"),
+                "ctx": models.CTX_MIN,
+            },
+            {
+                "id": "alien",
+                "name": "Alien",
+                "title": "Alien",
+                "family": "llama",
+                "arch": "llama",
+                "gguf": str(alien),
+                "ctx": models.CTX_MIN,
+            },
+        ],
+    )
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            table = page.query_one("#models-table")
+            first = table.get_row_at(0)[0].plain
+            second = table.get_row_at(1)[0].plain
+            assert first.startswith("! ")
+            assert second.startswith("x ")
+            assert "missing" not in first and "refused" not in second
+            page.select("gone")
+            await pilot.pause()
+            assert str(page.query_one("#models-detail").render()).startswith("missing:")
+            page.select("alien")
+            await pilot.pause()
             detail = str(page.query_one("#models-detail").render())
-            assert detail.startswith("file ok")
-            assert "ready" not in detail
-            actions = str(page.query_one("#models-actions").render())
-            assert "r run" in actions
+            assert detail.startswith("refused:")
+            assert "del to remove" in detail
 
     run(check())
 
@@ -521,7 +576,7 @@ def test_a_missing_file_says_what_to_do_and_r_will_not_start_it(tmp_path: Path) 
             await pilot.pause(0.4)
             page = pilot.app.query_one("#page-models")
             table = page.query_one("#models-table")
-            assert table.get_row_at(0)[3].plain == "missing"
+            assert table.get_row_at(0)[0].plain.startswith("! ")
             detail = str(page.query_one("#models-detail").render())
             assert detail.startswith("missing:")
             assert "press p" in detail
@@ -560,10 +615,10 @@ def test_a_refused_arch_says_why_and_the_next_key(tmp_path: Path) -> None:
             await pilot.pause(0.4)
             page = pilot.app.query_one("#page-models")
             table = page.query_one("#models-table")
-            assert table.get_row_at(0)[3].plain == "refused"
+            assert table.get_row_at(0)[0].plain.startswith("x ")
             detail = str(page.query_one("#models-detail").render())
             assert detail.startswith("refused:")
-            assert "press p" in detail and "d to remove" in detail
+            assert "press p" in detail and "del to remove" in detail
 
     run(check())
 
@@ -652,7 +707,7 @@ def test_a_150_character_path_is_reachable_at_80x24(tmp_path: Path) -> None:
             assert path_widget.size.height >= 2
             assert path_widget.region.right <= 80
             summary = str(page.query_one("#models-summary").render())
-            assert "x" * 40 in summary
+            assert "ctx" in summary
 
     run(check())
 
@@ -770,7 +825,7 @@ def test_a_scan_that_found_nothing_keeps_its_reason_under_the_list(
     run(check())
 
 
-def test_the_detail_says_the_tokenizer_is_built_on_the_first_start(
+def test_the_detail_carries_run_facts_not_a_second_copy_of_the_row(
     tmp_path: Path,
 ) -> None:
     lab = seed(tmp_path)
@@ -780,9 +835,13 @@ def test_the_detail_says_the_tokenizer_is_built_on_the_first_start(
             await pilot.press("2")
             await pilot.pause(0.4)
             page = pilot.app.query_one("#page-models")
-            detail = str(page.query_one("#models-detail").render())
-            assert detail.startswith("file ok")
-            assert "tokenizer" in detail and "first start" in detail
+            summary = str(page.query_one("#models-summary").render())
+            assert "ctx" in summary and "kv" in summary
+            assert "file ok" not in summary
+            # The row's own name is not repeated one line under the row.
+            selected = page.query_one(ModelTablePanel).current_row()
+            assert selected is not None
+            assert str(selected.get("name")) not in summary
 
     run(check())
 
@@ -811,7 +870,7 @@ def test_a_file_with_no_tokenizer_shows_refused_and_why(tmp_path: Path) -> None:
             await pilot.pause(0.4)
             page = pilot.app.query_one("#page-models")
             table = page.query_one("#models-table")
-            assert table.get_row_at(0)[3].plain == "refused"
+            assert table.get_row_at(0)[0].plain.startswith("x ")
             detail = str(page.query_one("#models-detail").render())
             assert "tokenizer" in detail
             assert "press p" in detail
@@ -859,7 +918,8 @@ def test_the_picker_names_the_file_not_its_whole_path(tmp_path: Path) -> None:
     run(check())
 
 
-def test_the_page_explains_pictures_and_mtp_once(tmp_path: Path) -> None:
+def test_no_badge_and_no_legend_on_the_list(tmp_path: Path) -> None:
+    """Pictures and the drafter are facts in the detail, not name suffixes."""
     lab = seed(tmp_path)
 
     async def check() -> None:
@@ -869,12 +929,11 @@ def test_the_page_explains_pictures_and_mtp_once(tmp_path: Path) -> None:
             page = pilot.app.query_one("#page-models")
             table = page.query_one("#models-table")
             names = [table.get_row_at(index)[0].plain for index in range(table.row_count)]
-            assert any(name.endswith("+pictures") for name in names)
-            assert all("+pics" not in name for name in names)
-            legend = str(page.query_one("#models-legend").render())
-            assert "pictures" in legend and "MTP" in legend
+            assert all("+pictures" not in name for name in names)
+            assert not page.query("#models-legend")
             summary = str(page.query_one("#models-summary").render())
-            assert "MTP on" in summary
+            assert "pictures" in summary
+            assert "draft MTP" in summary
 
     run(check())
 

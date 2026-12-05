@@ -8,7 +8,9 @@ raises: a damaged file yields defaults plus a status sentence.
 Fields read and written here, all on the Settings screen:
 
 * ``lab_home`` and ``paths`` (six folders);
-* ``mode``, ``cores``, ``threads`` (the CPU picker);
+* ``pin`` - the one CPU choice, ``{"kind": "auto" | "custom", "logical": [...]}``,
+  the sorted logical processors every launcher's auto resolves to and the engine
+  pins with ``--cpu-threads``;
 * ``tick`` (the visible refresh, 1-5 s);
 * ``run_logs`` (keep a log file for each run).
 """
@@ -23,11 +25,18 @@ from typing import Any, Iterable
 
 from hyperlab import catalog
 from hyperlab.services import catalog_store
+from hyperlab.services import pin_selection
 from hyperlab.tokens import palette
 
 PATH_KEYS = ("models_file", "build_file", "engine_file", "logs_dir", "run_dir", "backup_dir")
-SCALAR_KEYS = ("mode", "cores", "threads", "tick", "run_logs", "theme", "boot_anim", "keep_running")
-MODE_CHOICES = ("auto", "all", "cores", "threads")
+SCALAR_KEYS = (
+    "pin",
+    "tick",
+    "run_logs",
+    "theme",
+    "boot_anim",
+    "keep_running",
+)
 TICK_CHOICES = (1, 2, 3, 4, 5)
 THEME_CHOICES = tuple(palette.THEME_ORDER)
 
@@ -44,11 +53,6 @@ def clamp_tick(value: Any) -> int:
     except (TypeError, ValueError):
         return 1
     return max(TICK_CHOICES[0], min(TICK_CHOICES[-1], number))
-
-
-def normalize_mode(value: Any) -> str:
-    text = str(value or "").strip().lower()
-    return text if text in MODE_CHOICES else "auto"
 
 
 def as_bool(value: Any, default: bool = True) -> bool:
@@ -87,9 +91,7 @@ class SettingsValues:
     logs_dir: str
     run_dir: str
     backup_dir: str
-    mode: str = "auto"
-    cores: tuple[int, ...] = ()
-    threads: tuple[int, ...] = ()
+    pin: pin_selection.PinSelection = pin_selection.PinSelection()
     tick: int = 1
     run_logs: bool = True
     theme: str = palette.DEFAULT_THEME
@@ -106,9 +108,7 @@ class SettingsValues:
             "logs_dir": self.logs_dir,
             "run_dir": self.run_dir,
             "backup_dir": self.backup_dir,
-            "mode": self.mode,
-            "cores": self.cores,
-            "threads": self.threads,
+            "pin": self.pin,
             "tick": self.tick,
             "run_logs": self.run_logs,
             "theme": self.theme,
@@ -164,9 +164,9 @@ class SettingsStore:
         for key, value in merged.items():
             if isinstance(value, str) and value.strip():
                 data[key] = value.strip()
-        data["mode"] = normalize_mode(raw.get("mode"))
-        data["cores"] = as_int_list(raw.get("cores"))
-        data["threads"] = as_int_list(raw.get("threads"))
+        data["pin"] = pin_selection.selection_from_json(
+            raw.get("pin", values.pin.as_dict())
+        )
         data["tick"] = clamp_tick(raw.get("tick", values.tick))
         data["run_logs"] = as_bool(raw.get("run_logs"), values.run_logs)
         data["theme"] = normalize_theme(raw.get("theme"))
@@ -245,24 +245,19 @@ class SettingsStore:
         self._values = SettingsValues(**data)
         self._dirty = True
 
-    def set_mode(self, mode: Any) -> str:
-        self._replace(mode=normalize_mode(mode))
-        return self._values.mode
-
-    def set_cores(self, cores: Iterable[Any]) -> tuple[int, ...]:
-        self._replace(cores=as_int_list(list(cores)))
-        return self._values.cores
-
-    def set_threads(self, threads: Iterable[Any]) -> tuple[int, ...]:
-        self._replace(threads=as_int_list(list(threads)))
-        return self._values.threads
-
-    def set_selection(self, mode: str, cores: Iterable[int], threads: Iterable[int]) -> None:
-        self._replace(
-            mode=normalize_mode(mode),
-            cores=as_int_list(list(cores)),
-            threads=as_int_list(list(threads)),
+    def set_pin(self, logical: Iterable[Any]) -> pin_selection.PinSelection:
+        """Save one custom logical mask: the value every launcher's auto uses."""
+        chosen = pin_selection.selection(
+            pin_selection.KIND_CUSTOM, pin_selection.parse_mask(list(logical))
         )
+        self._replace(pin=chosen)
+        return self._values.pin
+
+    def set_pin_selection(self, value: Any) -> pin_selection.PinSelection:
+        """Save a PinSelection or the saved dict shape, kind included."""
+        chosen = pin_selection.selection_from_json(value)
+        self._replace(pin=chosen)
+        return self._values.pin
 
     def set_tick(self, tick: Any) -> int:
         self._replace(tick=clamp_tick(tick))
@@ -304,9 +299,11 @@ class SettingsStore:
         values = self._values.as_dict()
         data["lab_home"] = values["lab_home"]
         data["paths"] = {key: values[key] for key in PATH_KEYS}
-        data["mode"] = values["mode"]
-        data["cores"] = list(values["cores"])
-        data["threads"] = list(values["threads"])
+        data["pin"] = values["pin"].as_dict()
+        # The pin is one key now; drop the retired mode/cores/threads fields so
+        # services cannot read a second, stale pin.
+        for legacy in ("mode", "cores", "threads", "cpu_pin"):
+            data.pop(legacy, None)
         data["tick"] = values["tick"]
         data["run_logs"] = values["run_logs"]
         data["theme"] = values["theme"]
@@ -373,7 +370,6 @@ class SettingsStore:
 
 
 __all__ = [
-    "MODE_CHOICES",
     "PATH_KEYS",
     "SCALAR_KEYS",
     "SettingsStore",
@@ -383,6 +379,5 @@ __all__ = [
     "as_bool",
     "as_int_list",
     "clamp_tick",
-    "normalize_mode",
     "normalize_theme",
 ]

@@ -27,7 +27,7 @@ ELLIPSIS = "\u2026"
 # A kind is data, not decoration.  Every role here is a theme token.
 KIND_ROLE = {
     "info": "text-soft",
-    "load": "accent2",
+    "load": "accent",
     "ready": "ok",
     "chat": "text",
     "error": "bad",
@@ -41,6 +41,11 @@ BODY_ROLE = {
     "chat": "text",
     "error": "log",
 }
+
+# Every kind must name a real theme role: an unknown role resolves to an
+# empty style, which used to leave one marker silently unpainted.
+assert set(KIND_ROLE.values()) <= set(palette.ROLE_NAMES), KIND_ROLE
+assert set(BODY_ROLE.values()) <= set(palette.ROLE_NAMES), BODY_ROLE
 
 _TS_RE = re.compile(
     r"^\s*\[?(?:\d{4}-\d{2}-\d{2}[ T])?(\d{2}:\d{2}:\d{2})(?:[.,]\d+)?\]?\s*"

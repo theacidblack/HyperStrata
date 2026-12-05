@@ -7,10 +7,12 @@ reads and writes ``settings.json``, ``build.json`` or the path it names.
 Groups, in reading order:
 
 * Behaviour - refresh, theme, run logs, start card, keep running, command;
-* Files - the seven lab paths and the model library count;
-* Engine - the installed binary, its copies and every engine action;
+* Files - the seven lab paths;
 * Performance - the CPU pin, the flag the run gets and the core map;
 * Maintenance - restore defaults and reset data, both with a confirm.
+
+The engine binary and the model library are not here.  Build and Models own
+them, so this page shows each fact once.
 """
 
 from __future__ import annotations
@@ -42,11 +44,12 @@ from .store import PATH_KEYS, SettingsStore, clamp_tick
 from .strip import CategoryStrip
 
 #: ``key, label`` for the strip.  ``all`` is the first chip and the default.
+#: The Engine and Model library groups are gone: Build and Models own those
+#: facts, and Settings keeps only the values this page really sets.
 CATEGORIES: tuple[tuple[str, str], ...] = (
     ("all", "All"),
     ("behaviour", "Behaviour"),
     ("files", "Files"),
-    ("engine", "Engine"),
     ("performance", "Performance"),
     ("maintenance", "Maintenance"),
 )
@@ -109,11 +112,12 @@ class SettingsPage(LabPage):
         self.models_panel = ModelsPanel(self.store)
         self.cpu_panel = CpuPanel(self.store, topology=topology or cpu_topology.read_topology())
         self.maintenance_panel = MaintenancePanel()
+        # One home per truth: the engine binary is Build's, the model library
+        # is Models'.  Both panels stay constructed because the page's keys and
+        # public actions still use them, but neither is shown here.
         self.panels = (
             self.lab_panel,
             self.paths_panel,
-            self.models_panel,
-            self.engine_panel,
             self.cpu_panel,
             self.maintenance_panel,
         )
@@ -141,8 +145,6 @@ class SettingsPage(LabPage):
         with Vertical(classes="settings-body"):
             yield self.lab_panel
             yield self.paths_panel
-            yield self.models_panel
-            yield self.engine_panel
             yield self.cpu_panel
             yield self.maintenance_panel
 

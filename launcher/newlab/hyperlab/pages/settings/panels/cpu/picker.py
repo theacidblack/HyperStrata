@@ -1,9 +1,15 @@
-"""The CPU picker: one row per core or thread, with the cap stated up front.
+"""The CPU thread grid: one row per logical processor, grouped by physical core.
 
-Space (or Enter) toggles one row.  ``M`` steps the mode: auto, all, fixed
-cores, fixed threads; ``A``, ``L``, ``C`` and ``T`` jump straight to one.  The
-list marks the cores the system keeps, the count line states the cap, and an
-over-cap choice is refused with a sentence instead of being dropped at save.
+Owner correction 2026-12-05: Process Lasso already sets ``hyper.exe`` affinity,
+so auto must mean "do not touch affinity".  The grid opens in auto as a read-only
+view of every allowed processor.  Space (or Enter) toggles one thread and
+switches to custom.  ``C`` selects or clears every thread of the core under the
+highlight.  ``A`` returns to auto and sends no pin flag.  Ctrl+S saves and Escape
+cancels.
+
+Threads of one core sit together and carry a shared ``+ core N`` lead so the core
+boundary is obvious.  The answer is ``(mode, cores, threads)``: ``("auto", [], [])``
+for auto, else ``("threads", [], logical_mask)``.
 """
 
 from __future__ import annotations
@@ -16,17 +22,27 @@ from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
 from hyperlab.services import cpu_topology as topo
+from hyperlab.services import pin_selection
 
-MODE_TEXT = {
-    "auto": "auto (the last cores)",
-    "all": "all allowed cores",
-    "cores": "fixed cores",
-    "threads": "fixed threads",
-}
+MAX_THREADS = 512
+
+
+def _mask_of(selection) -> set[int]:  # noqa: ANN001 - Selection or an iterable
+    values = getattr(selection, "threads", selection)
+    out: set[int] = set()
+    try:
+        for item in values:
+            try:
+                out.add(int(item))
+            except (TypeError, ValueError):
+                continue
+    except TypeError:
+        return set()
+    return out
 
 
 class CpuPicker(ModalScreen[tuple[str, list[int], list[int]] | None]):
-    """Return ``(mode, cores, threads)``, or None on Escape."""
+    """Return ``("threads", [], logical_mask)`` or ``("auto", [], [])``."""
 
     DEFAULT_CSS = """
     CpuPicker {
@@ -66,100 +82,80 @@ class CpuPicker(ModalScreen[tuple[str, list[int], list[int]] | None]):
         Binding("s", "move(1)", "Down", show=False),
         Binding("up", "move(-1)", "Up", show=False),
         Binding("down", "move(1)", "Down", show=False),
-        Binding("m", "mode", "Mode"),
-        Binding("c", "cores", "Cores"),
-        Binding("t", "threads", "Threads"),
         Binding("space", "toggle", "Toggle"),
         Binding("enter", "toggle", "Toggle", priority=True),
+        Binding("c", "core", "Core"),
+        Binding("a", "auto", "Auto"),
         Binding("ctrl+s", "save", "Save"),
         Binding("escape", "cancel", "Cancel"),
     ]
 
-    def __init__(self, topology: topo.Topology, selection: topo.Selection, **kwargs) -> None:
+    def __init__(self, topology: topo.Topology, selection=None, kind: str = "", **kwargs) -> None:  # noqa: ANN001
         super().__init__(**kwargs)
         self.topology = topology
-        self.mode = topo.normalize_mode(selection.mode)
-        self.cores = set(selection.cores)
-        self.threads = set(selection.threads)
+        self.kind = (
+            pin_selection.normalize_kind(kind)
+            if kind
+            else pin_selection.KIND_AUTO
+        )
+        self.threads = _mask_of(selection) if self.is_custom() else set()
         self.index = 0
         self.message = ""
 
     # --- data ----------------------------------------------------------
-    def reserve(self) -> set[int]:
-        return set(range(topo.system_cores(self.topology)))
-
-    def display(self) -> tuple[set[int], set[int]]:
-        """The selection the list shows for the current mode."""
-        if self.mode == "auto":
-            cores = set(topo.default_cores(self.topology))
-            return cores, set(self.topology.threads_of(cores))
-        if self.mode == "all":
-            cores = set(range(topo.core_cap(self.topology)))
-            return cores, set(self.topology.threads_of(cores))
-        if self.mode == "threads":
-            threads = set(self.threads) or set(topo.default_threads(self.topology))
-            cores = {
-                self.topology.core_for_thread(thread)
-                for thread in threads
-                if self.topology.core_for_thread(thread) >= 0
-            }
-            return cores, threads
-        cores = set(self.cores) or set(topo.default_cores(self.topology))
-        return cores, set(self.topology.threads_of(cores))
+    def is_custom(self) -> bool:
+        return self.kind == pin_selection.KIND_CUSTOM
 
     def order(self) -> list[tuple[str, int]]:
-        """The list order: one entry per core, or one per logical processor."""
-        if self.mode == "threads":
-            return [("t", thread) for core in self.topology.cores for thread in core.threads]
-        return [("c", core.index) for core in self.topology.cores]
+        """One entry per logical processor, threads of a core kept together."""
+        return [("t", thread) for core in self.topology.cores for thread in core.threads]
+
+    def label_for(self, core: topo.CoreInfo, thread: int) -> str:
+        first = core.threads[0] if core.threads else thread
+        if thread == first:
+            lead = f"+ core {core.index:02d}"
+        else:
+            lead = "|      "
+        if not self.is_custom():
+            mark = "[.]"
+        else:
+            mark = "[x]" if thread in self.threads else "[ ]"
+        return f"{lead}  {mark} T{thread}/c{core.index}"
 
     def options(self) -> list[Option]:
-        cores, threads = self.display()
         out: list[Option] = []
-        reserve = self.reserve()
-        if self.mode == "threads":
-            for core in self.topology.cores:
-                for thread in core.threads:
-                    mark = "[x]" if thread in threads else "[ ]"
-                    kept = "  system" if core.index in reserve else ""
-                    out.append(
-                        Option(
-                            f"{mark} t{thread:<3d} core {core.index:02d} {core.kind}{kept}",
-                            id=f"t{thread}",
-                        )
-                    )
-        else:
-            for core in self.topology.cores:
-                mark = "[x]" if core.index in cores else "[ ]"
-                threads_text = ",".join(str(item) for item in core.threads)
-                kept = "  system" if core.index in reserve else ""
-                out.append(
-                    Option(
-                        f"{mark} core {core.index:02d} {core.kind}  threads {threads_text}{kept}",
-                        id=f"c{core.index}",
-                    )
-                )
+        for core in self.topology.cores:
+            for thread in core.threads:
+                out.append(Option(self.label_for(core, thread), id=f"t{thread}"))
         return out
 
     def title_text(self) -> str:
+        state = "custom" if self.is_custom() else "auto"
         return (
-            f"CPU: {self.topology.core_count} cores, "
-            f"{self.topology.thread_count} threads - {MODE_TEXT.get(self.mode, self.mode)}"
+            f"CPU: {self.topology.core_count} physical cores, "
+            f"{self.topology.thread_count} logical processors - {state}"
         )
 
     def counts_text(self) -> str:
-        cores, threads = self.display()
-        reserve = self.reserve()
-        kept = f"; {len(reserve)} kept by the system" if reserve else ""
-        if self.mode == "threads":
+        if not self.is_custom():
             return (
-                f"{len(threads)} of {self.topology.thread_count} threads chosen "
-                f"(limit {topo.thread_cap(self.topology)}){kept}"
+                "auto: the system or Process Lasso mask is kept; no pin flag is sent"
             )
         return (
-            f"{len(cores)} of {self.topology.core_count} cores chosen "
-            f"(limit {topo.core_cap(self.topology)}){kept}"
+            f"{len(self.threads)} of {self.topology.thread_count} logical processors "
+            "chosen; the engine pins exactly these with --cpu-threads"
         )
+
+    def core_for_highlight(self) -> int:
+        listing = self.query_one("#cpu-options", OptionList)
+        index = listing.highlighted
+        if index is None:
+            index = self.index
+        order = self.order()
+        if not (0 <= index < len(order)):
+            return -1
+        _kind, thread = order[index]
+        return self.topology.core_for_thread(thread)
 
     def _refresh(self) -> None:
         listing = self.query_one("#cpu-options", OptionList)
@@ -181,7 +177,8 @@ class CpuPicker(ModalScreen[tuple[str, list[int], list[int]] | None]):
             yield OptionList(*self.options(), id="cpu-options")
             yield Static(self.message, id="cpu-message", classes="cpu-message")
             yield Static(
-                "w/s moves   space toggles   M changes mode   Ctrl+S saves   Esc cancels",
+                "w/s moves   space toggles one thread   c toggles a whole core"
+                "   a returns to auto   Ctrl+S saves   Esc cancels",
                 classes="cpu-hint",
             )
 
@@ -206,6 +203,11 @@ class CpuPicker(ModalScreen[tuple[str, list[int], list[int]] | None]):
         self.action_toggle()
 
     # --- actions ---------------------------------------------------------
+    def _to_custom(self) -> None:
+        if not self.is_custom():
+            self.kind = pin_selection.KIND_CUSTOM
+            self.threads = set()
+
     def action_toggle(self) -> None:
         listing = self.query_one("#cpu-options", OptionList)
         index = listing.highlighted
@@ -215,107 +217,60 @@ class CpuPicker(ModalScreen[tuple[str, list[int], list[int]] | None]):
         order = self.order()
         if not (0 <= index < len(order)):
             return
-        kind, value = order[index]
-        cores, threads = self.display()
-        self.cores, self.threads = set(cores), set(threads)
-        self.mode = "threads" if kind == "t" else "cores"
+        _kind, thread = order[index]
         self.message = ""
-        if kind == "t":
-            if value in self.threads:
-                self.threads.discard(value)
-            else:
-                core = self.topology.core_for_thread(value)
-                cores_now = {
-                    self.topology.core_for_thread(thread) for thread in self.threads
-                } - {-1}
-                if (
-                    core not in cores_now
-                    and len(cores_now) >= topo.core_cap(self.topology)
-                ):
-                    self.message = (
-                        f"at most {topo.core_cap(self.topology)} cores: 80% rule, "
-                        "two cores stay with the system"
-                    )
-                elif len(self.threads) >= topo.thread_cap(self.topology):
-                    self.message = (
-                        f"at most {topo.thread_cap(self.topology)} threads: four "
-                        "logical processors stay with the system"
-                    )
-                else:
-                    self.threads.add(value)
-                    if core in self.reserve():
-                        self.message = (
-                            f"core {core:02d} is kept by the system; a run replaces "
-                            "this pin with the default cores"
-                        )
+        if not self.is_custom():
+            # The first selection leaves auto and starts a custom mask.
+            self._to_custom()
+            self.threads.add(thread)
+        elif thread in self.threads:
+            self.threads.discard(thread)
         else:
-            if value in self.cores:
-                self.cores.discard(value)
+            if len(self.threads) >= MAX_THREADS:
+                self.message = f"at most {MAX_THREADS} logical processors"
             else:
-                if len(self.cores) >= topo.core_cap(self.topology):
-                    self.message = (
-                        f"at most {topo.core_cap(self.topology)} cores: 80% rule, "
-                        "two cores stay with the system"
-                    )
-                else:
-                    self.cores.add(value)
-                    if value in self.reserve():
-                        self.message = (
-                            f"core {value:02d} is kept by the system; a run replaces "
-                            "this pin with the default cores"
-                        )
+                self.threads.add(thread)
         self._refresh()
 
-    def action_mode(self) -> None:
-        self._set_mode(topo.MODES[(topo.MODES.index(self.mode) + 1) % len(topo.MODES)])
-
-    def _set_mode(self, mode: str) -> None:
-        chosen = topo.normalize_mode(mode)
-        if chosen == self.mode:
+    def action_core(self) -> None:
+        """Select or clear every thread of the core under the highlight."""
+        index = self.core_for_highlight()
+        if index < 0:
             return
-        if chosen in ("auto", "all"):
-            self.mode = chosen
-            self.cores = set()
-            self.threads = set()
-        elif chosen == "cores":
-            cores, _threads = self.display()
-            self.mode = "cores"
-            self.cores = cores
-            self.threads = set(self.topology.threads_of(cores))
-        else:
-            cores, _threads = self.display()
-            self.mode = "threads"
-            self.threads = set(self.topology.threads_of(cores))
-            self.cores = cores
+        core = next((item for item in self.topology.cores if item.index == index), None)
+        if core is None:
+            return
+        members = set(core.threads)
         self.message = ""
-        self.index = 0
+        if not self.is_custom():
+            self._to_custom()
+            self.threads |= members
+            self.message = f"core {index:02d} selected; state is custom"
+        elif members <= self.threads:
+            self.threads -= members
+            self.message = f"core {index:02d} cleared"
+        else:
+            self.threads |= members
+            self.message = f"core {index:02d} selected"
         self._refresh()
 
-    def action_cores(self) -> None:
-        self._set_mode("cores")
-
-    def action_threads(self) -> None:
-        self._set_mode("threads")
+    def action_auto(self) -> None:
+        """Return to auto: no pin flag; the system mask is kept."""
+        self.dismiss(("auto", [], []))
 
     def action_save(self) -> None:
-        if self.mode in ("auto", "all"):
-            self.dismiss((self.mode, [], []))
+        if not self.is_custom():
+            self.dismiss(("auto", [], []))
             return
-        if self.mode == "threads":
-            if not self.threads:
-                self.message = "choose at least one thread, or press A for auto"
-                self._refresh()
-                return
-            self.dismiss(("threads", [], sorted(self.threads)))
-            return
-        if not self.cores:
-            self.message = "choose at least one core, or press A for auto"
+        if not self.threads:
+            self.kind = pin_selection.KIND_AUTO
+            self.message = "no thread chosen, so the state stays auto"
             self._refresh()
             return
-        self.dismiss(("cores", sorted(self.cores), []))
+        self.dismiss(("threads", [], sorted(self.threads)))
 
     def action_cancel(self) -> None:
         self.dismiss(None)
 
 
-__all__ = ["CpuPicker", "MODE_TEXT"]
+__all__ = ["CpuPicker", "MAX_THREADS"]

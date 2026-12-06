@@ -58,6 +58,7 @@ namespace strata::poly {
 struct Qwen4Options {
     size_t ple_cache_bytes = qwen4::kPleDefaultCacheBytes;  ///< PLE row cache budget (608 MiB by default)
     int qsa_top_blocks = qwen4::kQsaTopBlocks;             ///< complete blocks the mask keeps (512 by default)
+    qwen4::QsaCacheFmt idx_fmt = qwen4::kQsaCacheDefault;  ///< indexer cache storage (q4_0 by default)
 };
 
 class Qwen4 final : public Engine {

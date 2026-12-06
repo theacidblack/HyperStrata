@@ -638,6 +638,32 @@ int main() {
         check(q4::qsa_cache_total_bytes(131072, 4, 0, 2) == 0, "cache: no layers is no bytes");
     }
 
+    // ---------------------------------------------------- the selectable indexer storage (q4_0 default)
+    // q4_0 packs a 128-wide key into 64 quant bytes and four half scales: 72 bytes, 3.5x less than f16.
+    // q8_0 is 128 codes and the same four scales: 136 bytes.
+    {
+        check(q4::qsa_key_bytes(128, q4::QsaCacheFmt::kQ4_0) == 72, "fmt: a q4_0 key is 64 + 8 bytes");
+        check(q4::qsa_key_bytes(128, q4::QsaCacheFmt::kQ8_0) == 136, "fmt: a q8_0 key is 128 + 8 bytes");
+        check(q4::qsa_key_bytes(128, q4::QsaCacheFmt::kF16) == 256, "fmt: an f16 key is 256 bytes");
+        check(q4::qsa_key_bytes(100, q4::QsaCacheFmt::kQ4_0) == 0, "fmt: a width that is not 32-aligned is refused");
+        check(q4::kQsaCacheDefault == q4::QsaCacheFmt::kQ4_0, "fmt: q4_0 is the indexer's default");
+
+        const q4::QsaCacheLayout q4l = q4::qsa_cache_layout_fmt(131072, 4, q4::QsaCacheFmt::kQ4_0);
+        const q4::QsaCacheLayout q8l = q4::qsa_cache_layout_fmt(131072, 4, q4::QsaCacheFmt::kQ8_0);
+        const q4::QsaCacheLayout f16l = q4::qsa_cache_layout_fmt(131072, 4, q4::QsaCacheFmt::kF16);
+        check(q4l.valid() && q4l.key_bytes == 72 && q4l.n_blocks == 32768, "fmt: q4_0 keeps the same block count");
+        check(q4l.raw_bytes == size_t(9437184) && q4l.pooled_bytes == size_t(2359296),
+              "fmt: q4_0 is 9 MiB of raw keys and 2.25 MiB pooled");
+        check(q4l.total_bytes == size_t(11796480), "fmt: one q4_0 layer is 11.25 MiB against f16's 40");
+        check(q8l.total_bytes == size_t(22282240), "fmt: one q8_0 layer is 21.25 MiB");
+        check(f16l.total_bytes == size_t(41943040), "fmt: the f16 layout is unchanged");
+        check(q4l.raw_ptr_offset(1) == 72 && q4l.pooled_ptr_offset(0) == q4l.raw_bytes &&
+                  q4l.pooled_ptr_offset(1) == q4l.raw_bytes + 72,
+              "fmt: the packed raw keys come first, then the packed pooled keys, 72 bytes a row");
+        check(!q4::qsa_cache_layout_fmt(-1, 4, q4::QsaCacheFmt::kQ4_0).valid(),
+              "fmt: a negative context is refused");
+    }
+
     if (g_fail) {
         std::printf("qwen4_qsa_test: %d of %d failed\n", g_fail, g_checks);
         return 1;

@@ -61,4 +61,32 @@ inline int apply_count_env(const char* flag, const char* text, const char* key, 
     return 0;
 }
 
+/// Put a flag's text in `key`, the way the shell would, after checking it is one of `allowed` (a null-terminated
+/// list).  Returns 0 on success and 2 on a refused value, the parser's usage-error code.
+inline int apply_text_env(const char* flag, const char* text, const char* key, const char* const* allowed,
+                          std::string* error) {
+    const std::string v = text != nullptr ? text : "";
+    bool ok = false;
+    std::string names;
+    for (int i = 0; allowed != nullptr && allowed[i] != nullptr; ++i) {
+        if (v == allowed[i]) ok = true;
+        if (!names.empty()) names += ", ";
+        names += allowed[i];
+    }
+    if (!ok) {
+        if (error) *error = std::string(flag) + " " + v + ": one of " + names + " is needed";
+        return 2;
+    }
+#if defined(_WIN32)
+    const int rc = _putenv_s(key, v.c_str());
+#else
+    const int rc = setenv(key, v.c_str(), 1);
+#endif
+    if (rc != 0) {
+        if (error) *error = std::string(flag) + ": the environment refused " + key;
+        return 2;
+    }
+    return 0;
+}
+
 }  // namespace strata::hostcli

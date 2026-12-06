@@ -54,9 +54,27 @@ inline constexpr int kQsaTopTokens = 2048;          ///< indexer.top_k, in token
 inline constexpr int kQsaTopBlocks = kQsaTopTokens / kQsaRatio;  ///< 512 complete blocks
 inline constexpr float kQsaRopeBase = 10000000.f;   ///< rope.freq_base
 inline constexpr float kQsaEps = 1e-6f;             ///< attention.layer_norm_rms_epsilon
-inline constexpr int kQsaCacheElemBytes = 2;        ///< provisional f16; the format is PENDING (R-A open q. 13)
+inline constexpr int kQsaCacheElemBytes = 2;        ///< f16 width; the default is q4_0 (see QsaCacheFmt)
 inline constexpr int kQsaCacheLayers = 11;          ///< 10 trunk QSA layers plus the block-40 MTP layer
 inline constexpr int kQsaSparseAbove = 2048;        ///< tokens above which the sparse mask runs (qsa_mode 1)
+
+/// The indexer cache's storage.  q4_0 is the default: 72 bytes a 128-key instead of f16's 256, so 11 layers
+/// cost 3.5x less VRAM and the score reads 3.5x fewer bytes.  q8_0 and f16 stay selectable and keep the same
+/// arithmetic; only the storage and the dequantise change.
+enum class QsaCacheFmt : int { kF16 = 0, kQ8_0 = 1, kQ4_0 = 2 };
+inline constexpr QsaCacheFmt kQsaCacheDefault = QsaCacheFmt::kQ4_0;
+
+/// Bytes of one `dim`-wide key in `fmt`.  q4_0: dim/2 quants then dim/32 half scales; q8_0: dim codes then
+/// dim/32 half scales; f16: dim halves.  The scales trail the quants, one array a key.
+inline int qsa_key_bytes(int dim, QsaCacheFmt fmt) {
+    if (dim <= 0 || dim % 32 != 0) return 0;
+    if (fmt == QsaCacheFmt::kF16) return dim * 2;
+    return (fmt == QsaCacheFmt::kQ8_0 ? dim : dim / 2) + (dim / 32) * 2;
+}
+
+inline const char* qsa_cache_fmt_name(QsaCacheFmt fmt) {
+    return fmt == QsaCacheFmt::kF16 ? "f16" : (fmt == QsaCacheFmt::kQ8_0 ? "q8_0" : "q4_0");
+}
 
 // ---------------------------------------------------------------------------------------------- arithmetic
 /// A requested top-block count clamped to the one the selection buffer holds.  Anything below 1 means the
@@ -178,12 +196,14 @@ struct QsaCacheLayout {
     int64_t n_ctx = 0;          ///< tokens the cache holds
     int ratio = kQsaRatio;      ///< compress_ratios on this layer
     int elem_bytes = kQsaCacheElemBytes;
+    QsaCacheFmt fmt = QsaCacheFmt::kF16;  ///< the storage; q4_0 for the engine's default
+    int key_bytes = 0;          ///< bytes of one dim-wide key in `fmt`
     int64_t n_blocks = 0;       ///< complete blocks that fit: ceil(n_ctx / ratio)
-    size_t raw_bytes = 0;       ///< n_ctx * 128 * elem_bytes
-    size_t pooled_bytes = 0;    ///< n_blocks * 128 * elem_bytes
+    size_t raw_bytes = 0;       ///< n_ctx * key_bytes
+    size_t pooled_bytes = 0;    ///< n_blocks * key_bytes
     size_t total_bytes = 0;     ///< raw_bytes + pooled_bytes
 
-    bool valid() const { return n_ctx >= 0 && ratio >= 1 && elem_bytes >= 1; }
+    bool valid() const { return n_ctx >= 0 && ratio >= 1 && elem_bytes >= 1 && key_bytes > 0; }
     /// Byte offset of token `pos`'s raw key from the cache base.
     size_t raw_ptr_offset(int64_t pos) const;
     /// Byte offset of block `block`'s pooled key from the cache base (the raw array comes first).
@@ -191,6 +211,10 @@ struct QsaCacheLayout {
 };
 
 QsaCacheLayout qsa_cache_layout(int64_t n_ctx, int ratio = kQsaRatio, int elem_bytes = kQsaCacheElemBytes);
+
+/// The format-aware layout.  `fmt` sets the key width (qsa_key_bytes), so the raw and pooled arrays are packed
+/// and the offsets are exact.  q4_0 at 131072 is 11.5 MiB a layer against f16's 40 MiB.
+QsaCacheLayout qsa_cache_layout_fmt(int64_t n_ctx, int ratio = kQsaRatio, QsaCacheFmt fmt = kQsaCacheDefault);
 
 /// Total bytes for `layers` indexer caches at this context and ratio.  For FACTS.md: 11 layers, ratio 4.
 size_t qsa_cache_total_bytes(int64_t n_ctx, int ratio, int layers, int elem_bytes = kQsaCacheElemBytes);
@@ -256,6 +280,22 @@ void qsa_pool_f16(const uint16_t* cache, size_t pooled_off, int ratio, int rotar
 /// All the arms write the same bytes for the same inputs; only the CTA mapping and loop nesting differ.
 void qsa_score_f16(const float* q_heads, const uint16_t* pooled, float* score, int score_stride, int rows,
                    int64_t pos0, int n_blocks, float scale, void* stream, const long long* at = nullptr);
+
+// ------------------------------------------------------------------------------- packed cache (q4_0, q8_0)
+// The same steps over a packed indexer cache.  The key layout is qsa_key_bytes(): quant bytes then the
+// dim/32 half scales.  A null fmt (the default) is q4_0.  f16 forwards to the routines above, so a caller can
+// hold one format value and never branch.  These kernels keep the arithmetic of the f16 ones: the raw key is
+// quantised once, the pool dequantises, means, norms, ropes and requantises, and the score dequantises a value
+// at a time.  The two default score arms (a warp a row above 8 rows, a CTA a row at or below) carry every
+// format; the f16-only A/B arms stay f16.
+void qsa_store_raw_fmt(const float* raw, void* cache, int64_t pos0, int rows, int dim, QsaCacheFmt fmt,
+                       void* stream, const long long* at = nullptr);
+void qsa_pool_fmt(const void* cache, size_t pooled_off, int ratio, int rotary, const float* gamma,
+                  float theta_scale, int64_t first_block, int n_blocks, float eps, void* stream,
+                  const long long* at = nullptr, int rows = 0, QsaCacheFmt fmt = kQsaCacheDefault);
+void qsa_score_fmt(const float* q_heads, const void* pooled, float* score, int score_stride, int rows,
+                   int64_t pos0, int n_blocks, float scale, void* stream, const long long* at = nullptr,
+                   QsaCacheFmt fmt = kQsaCacheDefault);
 
 /// The kernel a qsa_score_f16 call of `rows` rows takes.  The dispatch below and the score test both read this
 /// decision, so a test pins the arm that a decode step really runs and the two can never drift.

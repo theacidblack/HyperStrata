@@ -140,6 +140,17 @@ void Qwen4::load_geometry() {
                 qopt_.qsa_top_blocks = v;
             }
         }
+        // The indexer cache's storage: q4_0 by default, q8_0 and f16 still selectable.  A Qwen4 knob, so it is
+        // seeded here from the unit's own environment and never reaches another arch.
+        const char* idf = std::getenv("STRATA_QWEN4_IDX_KV");
+        if (idf != nullptr && idf[0] != '\0') {
+            const std::string f(idf);
+            if (f == "q4_0") qopt_.idx_fmt = qwen4::QsaCacheFmt::kQ4_0;
+            else if (f == "q8_0") qopt_.idx_fmt = qwen4::QsaCacheFmt::kQ8_0;
+            else if (f == "f16" || f == "fp16") qopt_.idx_fmt = qwen4::QsaCacheFmt::kF16;
+            else
+                throw std::runtime_error("qwen4exp: --idx-kv is q4_0, q8_0 or f16; this run asked for " + f);
+        }
         // P2's control arm: 0 runs the block one token a call again, for a same-binary A/B.
         const char* plb = std::getenv("STRATA_QWEN4_PLE_BATCH");
         ple_batch_ = !(plb != nullptr && std::atoi(plb) == 0);
@@ -418,15 +429,15 @@ void Qwen4::alloc_caches() {
         // The QSA pool cache: one pooled key (idx_key values) per compress_ratio positions.
         const int ratio = shape_.compress[(size_t) il] > 0 ? shape_.compress[(size_t) il] : 4;
         B.idx_pool_rows = (opt_.max_context + ratio - 1) / ratio + 1;
-        // The indexer cache in the f16 layout qwen4_qsa.hpp declares: raw keys for every token, then pooled
-        // keys for every complete block.  40 MiB a layer at 131072 (kQsaCacheElemBytes = 2).
+        // The indexer cache in the selected format: quant bytes then the dim/32 half scales a key.  q4_0 is
+        // 72 bytes a 128-key, 11.5 MiB a layer at 131072, against f16's 256 bytes and 40 MiB.
         const qwen4::QsaCacheLayout lay =
-            qwen4::qsa_cache_layout(opt_.max_context, ratio, qwen4::kQsaCacheElemBytes);
+            qwen4::qsa_cache_layout_fmt(opt_.max_context, ratio, qopt_.idx_fmt);
         B.idx_raw_bytes = lay.raw_bytes;
         B.idx_pool = (uint8_t*) seq_alloc(lay.total_bytes, "qwen4 indexer cache");
-        std::fprintf(stderr, "hyper: qwen4exp: indexer cache layer %d: %.1f MiB (%lld raw + %lld pooled)\n", il,
-                     (double) lay.total_bytes / (1024.0 * 1024.0), (long long) lay.raw_bytes,
-                     (long long) lay.pooled_bytes);
+        std::fprintf(stderr, "hyper: qwen4exp: indexer cache layer %d: %.1f MiB (%lld raw + %lld pooled), %s\n",
+                     il, (double) lay.total_bytes / (1024.0 * 1024.0), (long long) lay.raw_bytes,
+                     (long long) lay.pooled_bytes, qwen4::qsa_cache_fmt_name(qopt_.idx_fmt));
     }
 }
 
@@ -617,7 +628,7 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
 }
 
 size_t Qwen4::card_row_bytes() const {
-    const qwen4::IndexerRows idx = qwen4::indexer_rows(shape_.idx_key, qwen4::kQsaCacheElemBytes);
+    const qwen4::IndexerRows idx = qwen4::indexer_rows_bytes(qwen4::qsa_key_bytes(shape_.idx_key, qopt_.idx_fmt));
     size_t kv = 0;
     if (opt_.kv_format == KvFmt::kQ8_0)
         kv = (size_t) n_attn_ * 2 *
@@ -638,7 +649,7 @@ size_t Qwen4::card_row_bytes() const {
 }
 
 uint8_t* Qwen4::save_indexer_rows(int64_t first, int64_t n, uint8_t* dst) const {
-    const qwen4::IndexerRows g = qwen4::indexer_rows(shape_.idx_key, qwen4::kQsaCacheElemBytes);
+    const qwen4::IndexerRows g = qwen4::indexer_rows_bytes(qwen4::qsa_key_bytes(shape_.idx_key, qopt_.idx_fmt));
     if (n <= 0) return dst;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         if (il >= n_layer_) break;   // block 40 is dense; its indexer cache is never read
@@ -664,7 +675,7 @@ uint8_t* Qwen4::save_indexer_rows(int64_t first, int64_t n, uint8_t* dst) const 
 
 const uint8_t* Qwen4::load_indexer_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first,
                                         int64_t n) {
-    const qwen4::IndexerRows g = qwen4::indexer_rows(shape_.idx_key, qwen4::kQsaCacheElemBytes);
+    const qwen4::IndexerRows g = qwen4::indexer_rows_bytes(qwen4::qsa_key_bytes(shape_.idx_key, qopt_.idx_fmt));
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         if (il >= n_layer_) break;   // block 40 is dense; its indexer cache is never read
         const Block& B = blocks_[(size_t) il];
@@ -1089,11 +1100,10 @@ void Qwen4::quant_xn(int n) { kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * 
 void Qwen4::idx_store_keys(Block& B, int64_t pos, int n) {
     if (n <= 0 || B.idx_pool == nullptr) return;
     const int dim = shape_.idx_key;
-    uint16_t* cache = (uint16_t*) B.idx_pool;
     // xq_ already holds xn_ in Q8_1 form from this layer's q projection, and nothing since has changed xn_:
     // reusing it drops a quantize launch a layer at decode.  A shape mismatch falls back to quantizing.
     lin(B.idx_k, xn_, idx_kraw_, n, B.idx_k.n_in == n_embd_ ? (const void*) xq_ : nullptr);
-    qwen4::qsa_store_raw_f16(idx_kraw_, cache, pos, n, dim, st_, recording_ ? at_ : nullptr);
+    qwen4::qsa_store_raw_fmt(idx_kraw_, B.idx_pool, pos, n, dim, qopt_.idx_fmt, st_, recording_ ? at_ : nullptr);
 }
 
 void Qwen4::idx_pool(Block& B, int64_t pos, int n) {
@@ -1101,8 +1111,8 @@ void Qwen4::idx_pool(Block& B, int64_t pos, int n) {
     const int64_t b0 = pos / (int64_t) qwen4::kQsaRatio;
     const int64_t b1 = (pos + n) / (int64_t) qwen4::kQsaRatio;
     const float theta = qwen4::qsa_theta_scale(qwen4::kQsaRopeBase, qwen4::kQsaRotary);
-    qwen4::qsa_pool_f16((uint16_t*) B.idx_pool, B.idx_raw_bytes, qwen4::kQsaRatio, qwen4::kQsaRotary, fp(B.idx_kn),
-                        theta, b0, (int) (b1 - b0), rms_eps_, st_, recording_ ? at_ : nullptr, n);
+    qwen4::qsa_pool_fmt(B.idx_pool, B.idx_raw_bytes, qwen4::kQsaRatio, qwen4::kQsaRotary, fp(B.idx_kn), theta,
+                        b0, (int) (b1 - b0), rms_eps_, st_, recording_ ? at_ : nullptr, n, qopt_.idx_fmt);
 }
 
 void Qwen4::idx_run(Block& B, int64_t pos, int n) {
@@ -1174,8 +1184,9 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
         const float* qg = idx_q_ + (size_t) r * (size_t) heads * (size_t) dim;
         {
             Profile::Dev dev(Stage::IdxScore, st_, n);
-            qwen4::qsa_score_f16(qg, (const uint16_t*) B.idx_pool + B.idx_raw_bytes / sizeof(uint16_t), idx_score_,
-                                 (int) blocks_room, gm, pos + r, (int) blocks_room, scale, st_, pos_at);
+            qwen4::qsa_score_fmt(qg, (const uint8_t*) B.idx_pool + B.idx_raw_bytes, idx_score_,
+                                 (int) blocks_room, gm, pos + r, (int) blocks_room, scale, st_, pos_at,
+                                 qopt_.idx_fmt);
         }
         Profile::Dev sel(Stage::IdxSelect, st_, n);
         if (device_select) {

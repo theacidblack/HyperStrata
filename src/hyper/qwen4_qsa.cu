@@ -612,6 +612,312 @@ void qsa_score_f16(const float* q_heads, const uint16_t* pooled, float* score, i
             q_heads, pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, nullptr);
 }
 
+// ------------------------------------------------------------------------ packed indexer cache (q4_0, q8_0)
+// The key is `qsa_key_bytes()`: the quant plane, then the dim/32 half scales.  q4_0 stores two codes a byte
+// (element j and j + 16 in byte j, as the KV cache does) and element 127 sits in the high nibble of byte 15
+// of the last block.  These kernels keep the f16 ones' arithmetic; only the load and the store change.
+namespace {
+
+template <int Fmt>
+__device__ __forceinline__ float qsa_packed_elem(const uint8_t* key, int d) {
+    if (Fmt == 1) {   // q8_0: dim int8 codes, then dim/32 half scales
+        const __half* sc = reinterpret_cast<const __half*>(key + kQsaDim);
+        return (float) (int8_t) key[d] * __half2float(sc[d >> 5]);
+    }
+    // q4_0: dim/2 bytes, low nibble is element j, high nibble element j + 16, then dim/32 half scales.
+    const __half* sc = reinterpret_cast<const __half*>(key + kQsaDim / 2);
+    const int b = d >> 5, j = d & 31;
+    const uint8_t byte = key[b * 16 + (j & 15)];
+    const int q = (j < 16) ? (byte & 0x0F) : (byte >> 4);
+    return (float) (q - 8) * __half2float(sc[b]);
+}
+
+constexpr int kQsaPackedQ8 = 1;
+constexpr int kQsaPackedQ4 = 2;
+
+template <int Fmt>
+__device__ __forceinline__ int qsa_packed_key_bytes() {
+    return (Fmt == kQsaPackedQ8 ? kQsaDim : kQsaDim / 2) + (kQsaDim / 32) * 2;
+}
+
+/// One block a 32-value quant block: the signed extreme (q4_0) or the largest |v| (q8_0), the scale, then the
+/// codes.  `p` is a device position as in the f16 store.
+template <bool At, int Fmt>
+__global__ void qsa_store_raw_packed_kernel(const float* __restrict__ raw, uint8_t* __restrict__ cache,
+                                            int64_t pos0, int rows, int dim, const long long* __restrict__ p) {
+    const int nb = dim >> 5;
+    const int gb = blockIdx.x;
+    const int r = gb / nb, b = gb - r * nb;
+    const int lane = threadIdx.x;
+    const int64_t base = At ? p[0] : pos0;
+    uint8_t* key = cache + (size_t) (base + r) * (size_t) qsa_packed_key_bytes<Fmt>();
+    const float* src = raw + (size_t) r * (size_t) dim + (size_t) b * 32;
+    const float v = src[lane];
+    float amax = fabsf(v), mx = v;
+    for (int off = 16; off > 0; off >>= 1) {
+        const float oa = __shfl_down_sync(0xffffffffu, amax, off);
+        const float om = __shfl_down_sync(0xffffffffu, mx, off);
+        if (oa > amax) { amax = oa; mx = om; }
+    }
+    amax = __shfl_sync(0xffffffffu, amax, 0);
+    mx = __shfl_sync(0xffffffffu, mx, 0);
+    const float d = Fmt == kQsaPackedQ8 ? amax / 127.f : mx / -8.f;
+    const float id = d != 0.f ? 1.f / d : 0.f;
+    __half* sc = reinterpret_cast<__half*>(key + (Fmt == kQsaPackedQ8 ? kQsaDim : kQsaDim / 2));
+    if (lane == 0) sc[b] = __float2half(d);
+    if (Fmt == kQsaPackedQ8) {
+        reinterpret_cast<int8_t*>(key)[b * 32 + lane] = (int8_t) __float2int_rn(v * id);
+    } else if (lane < 16) {
+        const uint8_t xi0 = (uint8_t) min(15, (int) (int8_t) (src[lane] * id + 8.5f));
+        const uint8_t xi1 = (uint8_t) min(15, (int) (int8_t) (src[lane + 16] * id + 8.5f));
+        key[b * 16 + lane] = (uint8_t) (xi0 | (xi1 << 4));
+    }
+}
+
+/// One CTA a complete block: dequantise the ratio raw keys, mean, norm, rope, then requantise the pooled key.
+template <bool At, int Fmt>
+__global__ void qsa_pool_packed_kernel(const uint8_t* __restrict__ cache, size_t pooled_off, int ratio, int rotary,
+                                       const float* __restrict__ gamma, float theta_scale, int64_t first_block,
+                                       int64_t n_blocks, float eps, const long long* __restrict__ p,
+                                       int64_t rows, int dim) {
+    const int64_t b = At ? (int64_t) p[0] / (int64_t) ratio + blockIdx.x : first_block + blockIdx.x;
+    const int64_t last = At ? ((int64_t) p[0] + rows) / (int64_t) ratio : n_blocks;
+    if (b >= last) return;
+    const int d = (int) threadIdx.x;
+    const size_t kb = (size_t) qsa_packed_key_bytes<Fmt>();
+    float mean = 0.f;
+    for (int k = 0; k < ratio; ++k)
+        mean += qsa_packed_elem<Fmt>(cache + (size_t) (b * (int64_t) ratio + k) * kb, d);
+    mean /= (float) ratio;
+    __shared__ float sh[kQsaDim];
+    sh[d] = mean * mean;
+    __syncthreads();
+    for (int step = 64; step > 0; step >>= 1) {
+        if (d < step) sh[d] += sh[d + step];
+        __syncthreads();
+    }
+    const float inv = qsa_rms_inv(sh[0], kQsaDim, eps);
+    __syncthreads();
+    sh[d] = mean * inv * gamma[d];
+    __syncthreads();
+    if (d == 0) qsa_rope_partial(sh, rotary, b * (int64_t) ratio, theta_scale);
+    __syncthreads();
+
+    const int warp = d >> 5, lane = d & 31;
+    uint8_t* key = const_cast<uint8_t*>(cache) + pooled_off + (size_t) b * kb;
+    const float v = sh[d];
+    float amax = fabsf(v), mx = v;
+    for (int off = 16; off > 0; off >>= 1) {
+        const float oa = __shfl_down_sync(0xffffffffu, amax, off);
+        const float om = __shfl_down_sync(0xffffffffu, mx, off);
+        if (oa > amax) { amax = oa; mx = om; }
+    }
+    amax = __shfl_sync(0xffffffffu, amax, 0);
+    mx = __shfl_sync(0xffffffffu, mx, 0);
+    const float dd = Fmt == kQsaPackedQ8 ? amax / 127.f : mx / -8.f;
+    const float id = dd != 0.f ? 1.f / dd : 0.f;
+    __half* sc = reinterpret_cast<__half*>(key + (Fmt == kQsaPackedQ8 ? kQsaDim : kQsaDim / 2));
+    if (lane == 0) sc[warp] = __float2half(dd);
+    if (Fmt == kQsaPackedQ8) {
+        reinterpret_cast<int8_t*>(key)[warp * 32 + lane] = (int8_t) __float2int_rn(v * id);
+    } else if (lane < 16) {
+        const uint8_t xi0 = (uint8_t) min(15, (int) (int8_t) (sh[warp * 32 + lane] * id + 8.5f));
+        const uint8_t xi1 = (uint8_t) min(15, (int) (int8_t) (sh[warp * 32 + lane + 16] * id + 8.5f));
+        key[warp * 16 + lane] = (uint8_t) (xi0 | (xi1 << 4));
+    }
+}
+
+// A decode window's kernel, the f16 window kernel with a packed key load.
+template <bool At, int Fmt>
+__global__ void qsa_score_packed_window_kernel(const float* __restrict__ q, const uint8_t* __restrict__ pooled,
+                                               float* __restrict__ score, int score_stride, int rows,
+                                               long long pos0, int n_blocks, float scale, int chunk,
+                                               const long long* __restrict__ p) {
+    const int lane = threadIdx.x & 31;
+    const int w = threadIdx.x >> 5;
+    const int warps = (int) (blockDim.x >> 5);
+    const int row = blockIdx.y;
+    if (row >= rows) return;
+    const int lo = blockIdx.x * chunk;
+    if (lo >= n_blocks) return;
+    int hi = lo + chunk;
+    if (hi > n_blocks) hi = n_blocks;
+    const float* qr = q + (size_t) row * (size_t) kQsaHeads * (size_t) kQsaDim;
+    __shared__ float qsh[kQsaHeads * kQsaDim];
+    for (int t = (int) threadIdx.x; t < kQsaHeads * kQsaDim; t += (int) blockDim.x) qsh[t] = qr[t];
+    __syncthreads();
+    float q0[kQsaHeads], q1[kQsaHeads], q2[kQsaHeads], q3[kQsaHeads];
+    for (int h = 0; h < kQsaHeads; ++h) {
+        const float* qh = qsh + (size_t) h * (size_t) kQsaDim;
+        q0[h] = qh[lane];
+        q1[h] = qh[lane + 32];
+        q2[h] = qh[lane + 64];
+        q3[h] = qh[lane + 96];
+    }
+    const int per = (hi - lo + warps - 1) / warps;
+    const int wlo = lo + w * per;
+    int whi = wlo + per;
+    if (whi > hi) whi = hi;
+    if (wlo >= whi) return;
+    float* out = score + (size_t) row * (size_t) score_stride;
+    const int nc = int(((At ? p[0] : pos0) + row + 1) / kQsaRatio);
+    const size_t kb = (size_t) qsa_packed_key_bytes<Fmt>();
+    for (int b = wlo; b < whi; ++b) {
+        if (b >= nc) {
+            if (lane == 0) out[b] = -INFINITY;
+            continue;
+        }
+        const uint8_t* key = pooled + (size_t) b * kb;
+        const float k0 = qsa_packed_elem<Fmt>(key, lane);
+        const float k1 = qsa_packed_elem<Fmt>(key, lane + 32);
+        const float k2 = qsa_packed_elem<Fmt>(key, lane + 64);
+        const float k3 = qsa_packed_elem<Fmt>(key, lane + 96);
+        float acc = 0.f;
+        for (int h = 0; h < kQsaHeads; ++h) {
+            const float lo_v = __fadd_rn(__fmul_rn(q0[h], k0), __fmul_rn(q2[h], k2));
+            const float hi_v = __fadd_rn(__fmul_rn(q1[h], k1), __fmul_rn(q3[h], k3));
+            float s = __fadd_rn(lo_v, hi_v);
+            for (int step = 16; step > 0; step >>= 1) s = __fadd_rn(s, __shfl_down_sync(0xffffffffu, s, step));
+            acc += s > 0.f ? s : 0.f;
+        }
+        if (lane == 0) out[b] = acc * scale;
+    }
+}
+
+// A prompt's kernel, the f16 warp kernel with a packed key load.
+template <bool At, int Fmt>
+__global__ void qsa_score_packed_warp_kernel(const float* __restrict__ q, const uint8_t* __restrict__ pooled,
+                                             float* __restrict__ score, int score_stride, int rows, long long pos0,
+                                             int n_blocks, float scale, int chunk, const long long* __restrict__ p) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.y * kQsaWarpBlockWarps + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const int blk_lo = blockIdx.x * chunk;
+    if (blk_lo >= n_blocks) return;
+    int blk_hi = blk_lo + chunk;
+    if (blk_hi > n_blocks) blk_hi = n_blocks;
+    float q0[kQsaHeads], q1[kQsaHeads], q2[kQsaHeads], q3[kQsaHeads];
+    const float* qr = q + (size_t) row * (size_t) kQsaHeads * (size_t) kQsaDim;
+    for (int h = 0; h < kQsaHeads; ++h) {
+        const float* qh = qr + (size_t) h * (size_t) kQsaDim;
+        q0[h] = qh[lane];
+        q1[h] = qh[lane + 32];
+        q2[h] = qh[lane + 64];
+        q3[h] = qh[lane + 96];
+    }
+    float* out = score + (size_t) row * (size_t) score_stride;
+    const int nc = int(((At ? p[0] : pos0) + row + 1) / kQsaRatio);
+    const size_t kb = (size_t) qsa_packed_key_bytes<Fmt>();
+    for (int b = blk_lo; b < blk_hi; ++b) {
+        if (b >= nc) {
+            if (lane == 0) out[b] = -INFINITY;
+            continue;
+        }
+        const uint8_t* key = pooled + (size_t) b * kb;
+        const float k0 = qsa_packed_elem<Fmt>(key, lane);
+        const float k1 = qsa_packed_elem<Fmt>(key, lane + 32);
+        const float k2 = qsa_packed_elem<Fmt>(key, lane + 64);
+        const float k3 = qsa_packed_elem<Fmt>(key, lane + 96);
+        float acc = 0.f;
+        for (int h = 0; h < kQsaHeads; ++h) {
+            const float lo = __fadd_rn(__fmul_rn(q0[h], k0), __fmul_rn(q2[h], k2));
+            const float hi = __fadd_rn(__fmul_rn(q1[h], k1), __fmul_rn(q3[h], k3));
+            float s = __fadd_rn(lo, hi);
+            for (int step = 16; step > 0; step >>= 1) s = __fadd_rn(s, __shfl_down_sync(0xffffffffu, s, step));
+            acc += s > 0.f ? s : 0.f;
+        }
+        if (lane == 0) out[b] = acc * scale;
+    }
+}
+
+}  // namespace
+
+void qsa_store_raw_fmt(const float* raw, void* cache, int64_t pos0, int rows, int dim, QsaCacheFmt fmt,
+                       void* stream, const long long* at) {
+    if (fmt == QsaCacheFmt::kF16) {
+        qsa_store_raw_f16(raw, (uint16_t*) cache, pos0, rows, dim, stream, at);
+        return;
+    }
+    if (rows <= 0 || dim % 32 != 0) return;
+    const int nb = dim >> 5;
+    const dim3 grid((unsigned) (rows * nb));
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (fmt == QsaCacheFmt::kQ8_0) {
+        if (at) qsa_store_raw_packed_kernel<true, kQsaPackedQ8><<<grid, 32, 0, s>>>(raw, (uint8_t*) cache, pos0, rows, dim, at);
+        else qsa_store_raw_packed_kernel<false, kQsaPackedQ8><<<grid, 32, 0, s>>>(raw, (uint8_t*) cache, pos0, rows, dim, nullptr);
+    } else {
+        if (at) qsa_store_raw_packed_kernel<true, kQsaPackedQ4><<<grid, 32, 0, s>>>(raw, (uint8_t*) cache, pos0, rows, dim, at);
+        else qsa_store_raw_packed_kernel<false, kQsaPackedQ4><<<grid, 32, 0, s>>>(raw, (uint8_t*) cache, pos0, rows, dim, nullptr);
+    }
+}
+
+void qsa_pool_fmt(const void* cache, size_t pooled_off, int ratio, int rotary, const float* gamma,
+                  float theta_scale, int64_t first_block, int n_blocks, float eps, void* stream,
+                  const long long* at, int rows, QsaCacheFmt fmt) {
+    if (fmt == QsaCacheFmt::kF16) {
+        qsa_pool_f16((const uint16_t*) cache, pooled_off, ratio, rotary, gamma, theta_scale, first_block, n_blocks,
+                     eps, stream, at, rows);
+        return;
+    }
+    if (n_blocks <= 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (fmt == QsaCacheFmt::kQ8_0) {
+        if (at) qsa_pool_packed_kernel<true, kQsaPackedQ8><<<n_blocks, kQsaDim, 0, s>>>(reinterpret_cast<const uint8_t*>(cache), pooled_off, ratio, rotary, gamma, theta_scale, first_block, n_blocks, eps, at, rows, kQsaDim);
+        else qsa_pool_packed_kernel<false, kQsaPackedQ8><<<n_blocks, kQsaDim, 0, s>>>(reinterpret_cast<const uint8_t*>(cache), pooled_off, ratio, rotary, gamma, theta_scale, first_block, n_blocks, eps, nullptr, rows, kQsaDim);
+    } else {
+        if (at) qsa_pool_packed_kernel<true, kQsaPackedQ4><<<n_blocks, kQsaDim, 0, s>>>(reinterpret_cast<const uint8_t*>(cache), pooled_off, ratio, rotary, gamma, theta_scale, first_block, n_blocks, eps, at, rows, kQsaDim);
+        else qsa_pool_packed_kernel<false, kQsaPackedQ4><<<n_blocks, kQsaDim, 0, s>>>(reinterpret_cast<const uint8_t*>(cache), pooled_off, ratio, rotary, gamma, theta_scale, first_block, n_blocks, eps, nullptr, rows, kQsaDim);
+    }
+}
+
+void qsa_score_fmt(const float* q_heads, const void* pooled, float* score, int score_stride, int rows,
+                   int64_t pos0, int n_blocks, float scale, void* stream, const long long* at, QsaCacheFmt fmt) {
+    if (fmt == QsaCacheFmt::kF16) {
+        qsa_score_f16(q_heads, (const uint16_t*) pooled, score, score_stride, rows, pos0, n_blocks, scale, stream, at);
+        return;
+    }
+    if (rows <= 0 || n_blocks <= 0) return;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    qsa_score_probe(dev);
+    const cudaStream_t s = (cudaStream_t) stream;
+    // A decode window uses the window kernel; a prompt uses the warp kernel.  Both carry every packed format;
+    // the f16-only A/B arms (split row, one CTA, key stationary) stay f16, and a packed run is one of these two.
+    if (rows <= kQsaWindowRows) {
+        int ctas = (2 * g_score_sms) / rows;
+        if (ctas < 1) ctas = 1;
+        if (ctas > n_blocks) ctas = n_blocks;
+        int chunk = (n_blocks + ctas - 1) / ctas;
+        if (chunk < 8) chunk = 8;
+        const int grid_x = (n_blocks + chunk - 1) / chunk;
+        const dim3 grid((unsigned) grid_x, (unsigned) rows);
+        if (fmt == QsaCacheFmt::kQ8_0) {
+            if (at) qsa_score_packed_window_kernel<true, kQsaPackedQ8><<<grid, kQsaDim, 0, s>>>(q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, at);
+            else qsa_score_packed_window_kernel<false, kQsaPackedQ8><<<grid, kQsaDim, 0, s>>>(q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, nullptr);
+        } else {
+            if (at) qsa_score_packed_window_kernel<true, kQsaPackedQ4><<<grid, kQsaDim, 0, s>>>(q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, at);
+            else qsa_score_packed_window_kernel<false, kQsaPackedQ4><<<grid, kQsaDim, 0, s>>>(q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, nullptr);
+        }
+        return;
+    }
+    int chunks = (2 * g_score_sms + rows - 1) / rows;
+    if (chunks < 1) chunks = 1;
+    if (chunks > kQsaScoreChunks) chunks = kQsaScoreChunks;
+    if (chunks > n_blocks) chunks = n_blocks;
+    int chunk = (n_blocks + chunks - 1) / chunks;
+    if (chunk < kQsaScoreChunkMin) chunk = kQsaScoreChunkMin;
+    const int grid_x = (n_blocks + chunk - 1) / chunk;
+    const int warps = kQsaWarpBlockWarps;
+    const dim3 grid((unsigned) grid_x, (unsigned) ((rows + warps - 1) / warps));
+    if (fmt == QsaCacheFmt::kQ8_0) {
+        if (at) qsa_score_packed_warp_kernel<true, kQsaPackedQ8><<<grid, (unsigned) (warps * 32), 0, s>>>(q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, at);
+        else qsa_score_packed_warp_kernel<false, kQsaPackedQ8><<<grid, (unsigned) (warps * 32), 0, s>>>(q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, nullptr);
+    } else {
+        if (at) qsa_score_packed_warp_kernel<true, kQsaPackedQ4><<<grid, (unsigned) (warps * 32), 0, s>>>(q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, at);
+        else qsa_score_packed_warp_kernel<false, kQsaPackedQ4><<<grid, (unsigned) (warps * 32), 0, s>>>(q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, nullptr);
+    }
+}
+
 // ------------------------------------------------------------------------------------------------- selection
 // The host top-k, reproduced exactly by a multi-block MSD radix select.  Each block gets a packed order key:
 // the order-preserving map of its score, complemented so a larger score sorts first, in the high word; the

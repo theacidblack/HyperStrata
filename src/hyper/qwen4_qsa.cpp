@@ -10,11 +10,11 @@
 namespace strata::poly::qwen4 {
 
 size_t QsaCacheLayout::raw_ptr_offset(int64_t pos) const {
-    return (size_t) pos * (size_t) kQsaDim * (size_t) elem_bytes;
+    return (size_t) pos * (size_t) key_bytes;
 }
 
 size_t QsaCacheLayout::pooled_ptr_offset(int64_t block) const {
-    return raw_bytes + (size_t) block * (size_t) kQsaDim * (size_t) elem_bytes;
+    return raw_bytes + (size_t) block * (size_t) key_bytes;
 }
 
 QsaCacheLayout qsa_cache_layout(int64_t n_ctx, int ratio, int elem_bytes) {
@@ -22,10 +22,30 @@ QsaCacheLayout qsa_cache_layout(int64_t n_ctx, int ratio, int elem_bytes) {
     l.n_ctx = n_ctx;
     l.ratio = ratio;
     l.elem_bytes = elem_bytes;
+    l.fmt = QsaCacheFmt::kF16;
+    l.key_bytes = kQsaDim * elem_bytes;
     if (!l.valid()) return l;
     l.n_blocks = (n_ctx + ratio - 1) / ratio;
-    l.raw_bytes = (size_t) n_ctx * (size_t) kQsaDim * (size_t) elem_bytes;
-    l.pooled_bytes = (size_t) l.n_blocks * (size_t) kQsaDim * (size_t) elem_bytes;
+    l.raw_bytes = (size_t) n_ctx * (size_t) l.key_bytes;
+    l.pooled_bytes = (size_t) l.n_blocks * (size_t) l.key_bytes;
+    l.total_bytes = l.raw_bytes + l.pooled_bytes;
+    return l;
+}
+
+QsaCacheLayout qsa_cache_layout_fmt(int64_t n_ctx, int ratio, QsaCacheFmt fmt) {
+    QsaCacheLayout l;
+    l.n_ctx = n_ctx;
+    l.ratio = ratio;
+    l.fmt = fmt;
+    l.key_bytes = qsa_key_bytes(kQsaDim, fmt);
+    l.elem_bytes = fmt == QsaCacheFmt::kF16 ? 2 : 1;   // the packed key width is key_bytes, not this
+    if (n_ctx < 0 || ratio < 1 || l.key_bytes <= 0) {
+        l.key_bytes = 0;
+        return l;
+    }
+    l.n_blocks = (n_ctx + ratio - 1) / ratio;
+    l.raw_bytes = (size_t) n_ctx * (size_t) l.key_bytes;
+    l.pooled_bytes = (size_t) l.n_blocks * (size_t) l.key_bytes;
     l.total_bytes = l.raw_bytes + l.pooled_bytes;
     return l;
 }

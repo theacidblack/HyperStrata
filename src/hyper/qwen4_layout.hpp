@@ -355,6 +355,14 @@ inline IndexerRows indexer_rows(int idx_key, int elem_bytes) {
     return g;
 }
 
+/// The same rows when a key's whole width is already known (a packed q4_0/q8_0 key is not idx_key * elem_bytes).
+inline IndexerRows indexer_rows_bytes(int key_bytes) {
+    IndexerRows g;
+    g.raw_row = key_bytes > 0 ? key_bytes : 0;
+    g.pooled_row = g.raw_row;
+    return g;
+}
+
 /// What a saved state's rows carry for the indexer beside the KV rows: one IndexerRows a token a layer.
 inline int64_t indexer_state_row_bytes(int64_t kv_row, int layers, const IndexerRows& g) {
     return kv_row + (int64_t) (layers > 0 ? layers : 0) * g.row_bytes();

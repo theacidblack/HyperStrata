@@ -1807,6 +1807,8 @@ void usage() {
                  "                         clamps it; STRATA_QWEN4_PLE_CACHE_MB is the same knob)\n"
                  "  --qsa-top N            Qwen4: the QSA mask's top-block override, in complete blocks (a count 0\n"
                  "                         or more; the unit clamps it; STRATA_QWEN4_QSA_TOP is the same knob)\n"
+                 "  --idx-kv F             Qwen4: the QSA indexer cache's storage, q4_0 (the default), q8_0 or\n"
+                 "                         f16; the unit owns the default and the arithmetic\n"
                  "  --kv-rotate            transform every KV head (K, V and the query) by the orthonormal Hadamard\n"
                  "                         matrix before it is stored, and the attention output back.  The scores are\n"
                  "                         unchanged; a head's outliers spread over every dimension, so q4_0 and q8_0\n"
@@ -2162,6 +2164,17 @@ int main(int argc, char** argv) {
             const char* key = a == "--ple-cache-mb" ? "STRATA_QWEN4_PLE_CACHE_MB" : "STRATA_QWEN4_QSA_TOP";
             std::string err;
             if (const int rc = strata::hostcli::apply_count_env(a.c_str(), val(), key, &err); rc != 0) {
+                std::fprintf(stderr, "hyper: %s\n", err.c_str());
+                return rc;
+            }
+        }
+        // The indexer cache's storage.  A Qwen4 knob, so the flag writes the unit's own environment variable and
+        // the other units never read it.  q4_0 is the unit's default; q8_0 and f16 stay selectable.
+        else if (a == "--idx-kv") {
+            static const char* const kFmts[] = {"q4_0", "q8_0", "f16", nullptr};
+            std::string err;
+            if (const int rc = strata::hostcli::apply_text_env("--idx-kv", val(), "STRATA_QWEN4_IDX_KV", kFmts, &err);
+                rc != 0) {
                 std::fprintf(stderr, "hyper: %s\n", err.c_str());
                 return rc;
             }

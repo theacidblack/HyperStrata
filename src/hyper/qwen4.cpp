@@ -1262,6 +1262,33 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
 }
 
 
+// The sampled token's PLE row is known before the block guessers run, so its pages are queued now and the
+// gather at layer 1 finds them in flight instead of paying a demand fault a page on the compute thread.  The
+// row hash is the one ple_apply() takes at p0: the two predecessors come from the position ring, not the last
+// call, so a guess window that kept fewer tokens still hashes the right pair.  Advisory: nothing here can
+// change an answer, and the gather reads whatever the pool did not finish.  STRATA_PLE_PREFETCH_DECODE=0 is
+// the same-binary control arm.
+void Qwen4::prefetch_token(int32_t tok) {
+    if (!ple_on_ || tok < 0) return;
+    const char* arm = std::getenv("STRATA_PLE_PREFETCH_DECODE");
+    if (arm != nullptr && arm[0] == '0') return;
+    const int s = bound();
+    if (s < 0 || (size_t) s >= ple_ring_seq_.size()) return;
+    const PleRing& R = ple_ring_seq_[(size_t) s];
+    if (R.tag.size() != (size_t) kPleRingRows) return;
+    const auto ring_tok = [&](int64_t p) -> int32_t {
+        if (p < 0) return -1;
+        const size_t slot = (size_t) (p % kPleRingRows);
+        return R.tag[slot] == p ? R.tok[slot] : -1;
+    };
+    const int nhead = ple_.meta().n_head;
+    if (nhead <= 0 || nhead > 64) return;   // the file declares 16; 64 is only a guard on a corrupt header
+    uint32_t rows[64];
+    const int64_t p0 = pos_;
+    ple_.rows_for_context(tok, ring_tok(p0 - 1), ring_tok(p0 - 2), rows);
+    ple_.prefault_async(rows, (size_t) nhead);
+}
+
 // The per-layer embedding, block 1 only.  16 n-gram rows a token are streamed from the shard, decoded on the
 // host, projected by ple_key/ple_value, gated per stream, convolved over the last 9 positions and added to all
 // four residual streams.  The history and the two predecessors are kept by absolute position in a small ring:

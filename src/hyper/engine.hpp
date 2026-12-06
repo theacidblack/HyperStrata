@@ -287,6 +287,10 @@ public:
     int numa_node() const { return node_; }
     double numa_share() const { return node_share_; }
     int64_t pos() const { return pos_; }
+    /// Called after a decode step's token is chosen and before the block guessers run, so a unit that reads a
+    /// table a token from storage can queue that read now and hide it behind the guess.  Advisory: the unit may
+    /// ignore it, and the read still happens at the layer if it does.  The default does nothing.
+    virtual void prefetch_token(int32_t token) { (void) token; }
     int64_t meta_u(const char* key, int64_t fallback) const;
     /// The mapped bytes of each of the model's files, the one with the metadata first; {nullptr, 0} for a file
     /// without tensors.

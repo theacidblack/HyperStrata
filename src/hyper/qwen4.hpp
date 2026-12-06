@@ -107,6 +107,9 @@ protected:
     void block_attend(int64_t pos, int n) override;
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
+    /// Queue the sampled token's PLE rows before the guessers run (Engine::prefetch_token).  The gather at layer 1
+    /// then finds the pages in flight instead of paying a demand fault a page on the compute thread.
+    void prefetch_token(int32_t token) override;
 
     const char* output_norm_name() const override { return "output_hc_norm.weight"; }
     int output_norm_width() const override { return n_embd_ * 4; }

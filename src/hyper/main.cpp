@@ -779,6 +779,9 @@ struct Session {
             while (std::strcmp(r.finish, "nonfinite") != 0 && show(t)) {
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
                 const Clock::time_point round = Clock::now();
+                // t is chosen: a unit that reads the token's table row from storage starts that read here, so the
+                // guess below covers it.  Advisory; the read still happens at the layer if a unit ignores it.
+                engine.prefetch_token(t);
                 const bool room = engine.pos() + most <= engine.max_context();
                 const bool propose = look && room && gate.wants();
                 // The suffix lookup proposes up to its own depth, never the block's.

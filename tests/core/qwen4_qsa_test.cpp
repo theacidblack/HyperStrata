@@ -282,7 +282,8 @@ int gpu_main() {
             {
                 std::vector<float> all(win_scores, 0.f);
                 cudaMemcpy(d_win, all.data(), win_scores * sizeof(float), cudaMemcpyHostToDevice);
-                q4::qsa_score_f16(d_q, d_pool, d_win, nblk, kWinRows, pos0, nblk, scale, nullptr);
+                // The field is the input to the selection; a score launch here would overwrite the zeros with
+                // real scores and the law would never see a tie.
                 cudaMemset(d_bat, 0xFF, sizeof(q4::QsaSelection) * kWinRows);
                 const bool bat_ok = q4::qsa_select_device_rows(d_win, nblk, kWinRows, pos0, d_bat, &ws,
                                                               q4::kQsaRatio, q4::kQsaTopBlocks, nullptr);

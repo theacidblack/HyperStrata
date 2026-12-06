@@ -496,6 +496,12 @@ if(STRATA_BUILD_TESTS)
   strata_add_suite_test(dev_steps_test tests/core/dev_steps_test.cpp src/hyper/dev_steps.cpp)
   target_include_directories(dev_steps_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
 
+  # a prompt read's residual: the grouped path for a multi-stream family, and its control arm
+  strata_add_suite_test(read_policy_test tests/core/read_policy_test.cpp)
+  target_include_directories(read_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
+  target_compile_definitions(read_policy_test PRIVATE
+                             STRATA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
   # the startup storybook (STRATA_DEV_LOG's DEV_ENV header): fixed key order, spaces folded,
   # unknown for a failed read, STRATA_* sorted, and the same switch as the request line
   # (host only, no GPU, no model; the CUDA half stays out of this target)

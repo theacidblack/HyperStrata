@@ -2,6 +2,7 @@
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
 #include "halves_policy.hpp"
+#include "read_policy.hpp"
 #include "stage_copy.hpp"
 #include "stage_plan.hpp"
 
@@ -8124,8 +8125,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // carry_rows() row each).  Every group runs all the visits for its calls, so a call's carried rows never leave
     // its part: the group boundary needs no handoff, only the layer state and caches, which are the sequence's.  The
     // staging slices set up above are kept for the whole read, so a physical layer's experts are staged once even
-    // across groups.  Families with carry_rows() == 0 do not enter this block and keep the read they had.
-    if (carry_rows() > 0) {
+    // across groups.  A multi-stream family with more calls than the two-call ring holds takes the same path: its
+    // four-stream residual would otherwise cross PCIe twice every layer (32.2 GB for a 12k read).  The control arm
+    // STRATA_PREFILL_HOST_RESIDUAL keeps the old host path for a same-binary A/B.  Families with one stream and
+    // carry_rows() == 0 keep the read they had.
+    const char* const host_residual = std::getenv("STRATA_PREFILL_HOST_RESIDUAL");
+    const bool forced_host = host_residual != nullptr && host_residual[0] != '0';
+    if (prefill_uses_groups(carry_rows(), streams(), n_calls, forced_host)) {
         ck(cudaStreamSynchronize(cs(st_)), "read");
         if (n_swap_ > 0) follow(0);
         const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);

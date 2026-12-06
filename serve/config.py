@@ -646,9 +646,10 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "before_load_ignore_failure": cfg.get("before_load_ignore_failure") is True,
         "before_load_strict": cfg.get("before_load_strict") is True,
         "memory_debug": bool(os.environ.get("STRATA_MEMORY_DEBUG")) or cfg.get("memory_debug") is True,
-        # 0.1.45: the model card's sampling (MODEL_CARD_SAMPLING) for the Strata project's families; the models on
-        # hyper have no "arch" and keep their own defaults
-        "model_arch": None if poly_engine(cfg) else cfg.get("arch") or archs.default_arch(),
+        # 0.1.45: the model card's sampling (MODEL_CARD_SAMPLING) for the Strata project's families.  The launcher
+        # writes the config's "arch" for hyper too, so it must survive apply_settings (None = no card defaults).
+        # Only an older installation without one falls back to the default family, and only when not on hyper.
+        "model_arch": cfg.get("arch") or (None if poly_engine(cfg) else archs.default_arch()),
         "answer_room": cfg.get("answer_room") is not False,                 # 0.1.45: see ANSWER_ROOM_MIN_CAP
     }
 def engine_exe(cfg: dict) -> str:

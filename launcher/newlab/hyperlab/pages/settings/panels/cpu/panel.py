@@ -1,6 +1,6 @@
 """PERFORMANCE section: the CPU affinity choice for every launcher.
 
-Owner decision 2026-12-05: Process Lasso already sets ``hyper.exe`` affinity on
+Owner decision 2026-12-05: Process Lasso already sets the engine's affinity on
 the target PC, so auto must mean "do not touch affinity".  The one threads grid
 shows every logical processor the topology reader allows, grouped by physical
 core; a cell reads ``T6/c3``: thread 6 on core 3.

@@ -1,6 +1,6 @@
 """The CPU thread grid: one row per logical processor, grouped by physical core.
 
-Owner correction 2026-12-05: Process Lasso already sets ``hyper.exe`` affinity,
+Owner correction 2026-12-05: Process Lasso already sets the engine's affinity,
 so auto must mean "do not touch affinity".  The grid opens in auto as a read-only
 view of every allowed processor.  Space (or Enter) toggles one thread and
 switches to custom.  ``C`` selects or clears every thread of the core under the

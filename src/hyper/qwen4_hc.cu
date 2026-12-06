@@ -295,7 +295,11 @@ __global__ void hc_mean_q8_kernel(const float* __restrict__ gate, const float* _
     }
     __syncthreads();   // every h0 value of the group is written before any lane reads one back to quantize it
     const int lane = threadIdx.x & 31, warp = (int) (threadIdx.x >> 5), warps = (int) (blockDim.x >> 5);
-    const int nb = (e - base) >> 5;
+    // This block owns one 256-channel group and quantizes only its own 32-blocks.  Reading past its group would
+    // quantize channels another block has not written yet; the old width (e - base) did that at every group.
+    int span = e - base;
+    if (span > (int) blockDim.x) span = (int) blockDim.x;
+    const int nb = span >> 5;
     unsigned char* q = h0_q8 + ((size_t) t * e + base) / 32 * kHcQ8_1Bytes;
     for (int b = warp; b < nb; b += warps)
         hc_q8_block(h0[(size_t) t * e + base + (size_t) b * 32 + lane], q + (size_t) b * kHcQ8_1Bytes, lane);

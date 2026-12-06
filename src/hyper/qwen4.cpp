@@ -939,14 +939,18 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                 return !(v != nullptr && std::atoi(v) == 0);
             }();
             const size_t need = qwen4::attend_flash_q4_split_scratch(n, n_head_, n_kv_, head_dim_);
+            // One of the two calls, never an early return: the gate and the output projection below are this
+            // function's remainder and they run for every arm.  (A return here skipped both, and the text was
+            // garbage at every context above the sparse threshold.)
             if (split_on && need > 0 && need <= flash_scratch_bytes_ && flash_scratch_ != nullptr) {
                 qwen4::attend_flash_q4_split(q_, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, pos, n,
                                              head_dim_, n_head_, n_kv_, attn_scale_, idx_sel_,
                                              qwen4::kQsaTopBlocks, idx_tail_, att_, flash_scratch_, st_, at);
-                return;
+            } else {
+                qwen4::attend_flash_q4(q_, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, pos, n, head_dim_,
+                                       n_head_, n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_,
+                                       st_, at);
             }
-            qwen4::attend_flash_q4(q_, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, pos, n, head_dim_, n_head_,
-                                   n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_, st_, at);
         } else {
             // The selection rows are written kQsaTopBlocks wide (idx_run), so the mask reads the same stride.  qopt_
             // only limits how many blocks the selector keeps; it never changes the row width.
@@ -984,9 +988,19 @@ void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, 
     // The gated mean and h0's Q8_1 image in one launch: a call that hands its branch input to a product saves the
     // separate quantize, which is one launch a read at every row count.
     const bool q8_h0 = h0_q8 != nullptr && e % 32 == 0;
+    // STRATA_HC_MEAN_Q8=0 is the control arm: the gated mean, then the separate image.  It is also the fallback
+    // whenever the fused form is off, so the branch product always has its image.
+    static const bool mean_q8_on = [] {
+        const char* v = std::getenv("STRATA_HC_MEAN_Q8");
+        return !(v != nullptr && std::atoi(v) == 0);
+    }();
     auto mean = [&](const float* xh) {
-        if (q8_h0) qwen4::hc_mean_q8(hc_gate_, xh, h0, h0_q8, hc, e, n, st_);
-        else qwen4::hc_mean(hc_gate_, xh, h0, hc, e, n, st_);
+        if (q8_h0 && mean_q8_on) {
+            qwen4::hc_mean_q8(hc_gate_, xh, h0, h0_q8, hc, e, n, st_);
+        } else {
+            qwen4::hc_mean(hc_gate_, xh, h0, hc, e, n, st_);
+            if (q8_h0) kernels::native_quantize_q8_1(h0, h0_q8, e * n, 1, st_);
+        }
     };
     constexpr uint32_t kGgmlQ8_0 = 8;
     const int stride = down_inject.n_out;

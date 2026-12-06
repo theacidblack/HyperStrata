@@ -201,6 +201,72 @@ int main() {
 
     cudaStreamDestroy(stream);
 
+    // The prefill shape: many rows, each group a 256-channel block.  This is the case the ownership defect broke:
+    // the kernel used to quantize from its group's base to the end of the row, so a block read channels that
+    // another block had not written.  On this shape the wrong writes land after the owner's, so the image differs.
+    {
+        const int hc = 4, e = 4096, rows = 1024;
+        const std::size_t n_act = (std::size_t) rows * hc * e;
+        const std::size_t n_h0 = (std::size_t) rows * e;
+        const std::size_t q8_h0 = n_h0 / 32 * 36;
+
+        cudaStream_t s = nullptr;
+        if (cudaStreamCreate(&s) != cudaSuccess) {
+            std::printf("FAIL: prefill-shape case: no stream\n");
+            return 1;
+        }
+        float *gate_d = nullptr, *xh_d = nullptr, *h0_old_d = nullptr, *h0_new_d = nullptr;
+        unsigned char *q_old_d = nullptr, *q_new_d = nullptr;
+        cudaMalloc(&gate_d, n_act * sizeof(float));
+        cudaMalloc(&xh_d, n_act * sizeof(float));
+        cudaMalloc(&h0_old_d, n_h0 * sizeof(float));
+        cudaMalloc(&h0_new_d, n_h0 * sizeof(float));
+        cudaMalloc(&q_old_d, q8_h0);
+        cudaMalloc(&q_new_d, q8_h0);
+        if (cudaGetLastError() != cudaSuccess) {
+            std::printf("FAIL: prefill-shape case: cudaMalloc: %s\n", cudaGetErrorString(cudaGetLastError()));
+            return 1;
+        }
+
+        // A small deterministic host buffer, copied to the device in slices; the full set would be 128 MiB of host
+        // vectors for no extra coverage.
+        std::vector<float> chunk((std::size_t) 1 << 20);
+        for (std::size_t i = 0; i < chunk.size(); ++i) chunk[i] = value_at((int) (i & 0xFFFFu), 1.f, 0.3f);
+        for (std::size_t off = 0; off < n_act; off += chunk.size()) {
+            const std::size_t n = std::min(chunk.size(), n_act - off);
+            cudaMemcpyAsync(gate_d + off, chunk.data(), n * sizeof(float), cudaMemcpyHostToDevice, s);
+            for (std::size_t i = 0; i < n; ++i) chunk[i] = value_at((int) ((off + i) & 0xFFFFu), 1.4f, 2.1f);
+            cudaMemcpyAsync(xh_d + off, chunk.data(), n * sizeof(float), cudaMemcpyHostToDevice, s);
+        }
+
+        q4::hc_mean(gate_d, xh_d, h0_old_d, hc, e, rows, (void*) s);
+        strata::kernels::native_quantize_q8_1(h0_old_d, q_old_d, e * rows, 1, (void*) s);
+        q4::hc_mean_q8(gate_d, xh_d, h0_new_d, q_new_d, hc, e, rows, (void*) s);
+
+        std::vector<float> h0_old(std::size_t(1) << 22), h0_new(std::size_t(1) << 22);
+        std::vector<unsigned char> q_old(q8_h0), q_new(q8_h0);
+        cudaMemcpyAsync(h0_old.data(), h0_old_d, n_h0 * sizeof(float), cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(h0_new.data(), h0_new_d, n_h0 * sizeof(float), cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(q_old.data(), q_old_d, q8_h0, cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(q_new.data(), q_new_d, q8_h0, cudaMemcpyDeviceToHost, s);
+        const cudaError_t e_ = cudaStreamSynchronize(s);
+        if (e_ != cudaSuccess) {
+            std::printf("FAIL: prefill-shape case: %s\n", cudaGetErrorString(e_));
+            return 1;
+        }
+        check(same_bytes(h0_old.data(), h0_new.data(), n_h0 * sizeof(float)),
+              "prefill shape rows=1024 e=4096 hc_mean_q8: h0 is hc_mean's bytes");
+        check(same_bytes(q_old.data(), q_new.data(), q8_h0),
+              "prefill shape rows=1024 e=4096 hc_mean_q8: image is native_quantize_q8_1's bytes");
+        cudaFree(gate_d);
+        cudaFree(xh_d);
+        cudaFree(h0_old_d);
+        cudaFree(h0_new_d);
+        cudaFree(q_old_d);
+        cudaFree(q_new_d);
+        cudaStreamDestroy(s);
+    }
+
     std::printf("qwen4_hc_fused_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

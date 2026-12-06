@@ -2341,6 +2341,7 @@ if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
   # A recorded launch reads the position on the card: every Qwen4 step that reads a position gives the same
   # bytes from `at` as from the host's own, so a replayed graph is never at a stale one.  Needs a card; skips (77).
   add_executable(qwen4_replay_at_test tests/core/qwen4_replay_at_test.cu src/hyper/qwen4_qsa.cu
+                 src/hyper/qwen4_qsa.cpp
                                      src/hyper/qwen4_attend_mask.cu src/hyper/qwen4_attend_flash.cu)
   target_include_directories(qwen4_replay_at_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper

@@ -41,9 +41,11 @@ float rnd(float lo, float hi) {
 }
 
 uint16_t rnd_half() {
-    // A finite half: sign and mantissa random, exponent 0..29 (no inf, no NaN).
+    // A finite half in a sane range: sign and mantissa random, exponent 8..13 (2^-7..2^-2, no inf, no NaN).
+    // A wider exponent makes the tiled kernel's fp16 scores overflow, and an all-NaN output would let a real
+    // position defect hide behind a byte-equality check.
     uint16_t bits = (uint16_t) (rnd(0.f, 1.f) * 65535.f);
-    return (uint16_t) ((bits & 0x8000u) | (((bits >> 11) % 30u) << 10) | (bits & 0x03FFu));
+    return (uint16_t) ((bits & 0x8000u) | ((((bits >> 11) % 6u) + 8u) << 10) | (bits & 0x03FFu));
 }
 
 template <typename T> T* upload(const std::vector<T>& v) {
@@ -240,7 +242,12 @@ int main() {
         q4::attend_mask_q4(d_q, d_q4, d_s, d_q4, d_s, kWrong, rows, dim, n_head, n_kv, scale, d_sel, stride, d_tail,
                            d_out, nullptr, d_at);
         const std::vector<float> got_mask = download(d_out, q.size());
-        check(want_mask == got_mask, "attend_mask_q4 walks to the card's position");
+        // Bitwise, not `==`: the random block scales can be NaN halves, and NaN == NaN is false, so an equality
+        // test reports a failure when the two calls are in fact identical.  The law here is byte equality.
+        const auto same_bits = [](const std::vector<float>& a, const std::vector<float>& b) {
+            return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+        };
+        check(same_bits(want_mask, got_mask), "attend_mask_q4 walks to the card's position");
 
         if (q4::attend_flash_q4_supported(dim, n_head, n_kv)) {
             q4::attend_flash_q4(d_q, d_q4, d_s, d_q4, d_s, kPos, rows, dim, n_head, n_kv, scale, d_sel, stride,
@@ -249,7 +256,17 @@ int main() {
             q4::attend_flash_q4(d_q, d_q4, d_s, d_q4, d_s, kWrong, rows, dim, n_head, n_kv, scale, d_sel, stride,
                                 d_tail, d_out, nullptr, d_at);
             const std::vector<float> got_flash = download(d_out, q.size());
-            check(want_flash == got_flash, "attend_flash_q4 walks to the card's position");
+            float worst = 0.f;
+            size_t ndiff = 0;
+            for (size_t i = 0; i < want_flash.size(); ++i) {
+                const float d = std::fabs(want_flash[i] - got_flash[i]);
+                if (d > worst) worst = d;
+                if (want_flash[i] != got_flash[i]) ++ndiff;
+            }
+            if (!same_bits(want_flash, got_flash))
+                std::printf("  attend_flash_q4 at-arm: %zu of %zu differ, worst %.3e; at[0]=%lld\n", ndiff,
+                            want_flash.size(), (double) worst, (long long) h_at[0]);
+            check(same_bits(want_flash, got_flash), "attend_flash_q4 walks to the card's position");
         } else {
             std::printf("  attend_flash_q4: not supported by this card, arm skipped\n");
         }

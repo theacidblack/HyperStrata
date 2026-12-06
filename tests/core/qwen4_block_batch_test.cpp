@@ -74,7 +74,7 @@ int main() {
     const std::string attend =
         body_of(cpp, "void Qwen4::block_attend(int64_t pos, int n)");
     check(!attend.empty(), "Qwen4::block_attend(int64_t pos, int n) is defined");
-    check(has(attend, "hc_mix(mtp_x_, B.hc_attn_norm") && has(attend, "quant_xn(n)"),
+    check(has(attend, "hc_mix(mtp_x_, B.hc_attn_norm") && has(attend, "xn_, n, xq_)"),
           "block_attend reads the block's four-stream input for n rows");
     check(has(attend, "attn(B, pos, n)") && has(attend, "mtp_dense_ = true"),
           "block_attend runs block 40's own QSA attention over n rows");

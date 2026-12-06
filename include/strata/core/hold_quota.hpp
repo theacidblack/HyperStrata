@@ -35,4 +35,19 @@ inline std::uint64_t hold_working_set_min(std::uint64_t base_min, std::uint64_t 
     return floor_bytes > left ? cap : base_min + want + floor_bytes;
 }
 
+/// The RAM a hold may pin for experts outside VRAM, in bytes: the free RAM less the floor
+/// that stays free, and never past physical RAM less that floor.
+///   free_ram      RAM available now
+///   floor_bytes   the RAM that stays free for the rest of the process
+///   physical      the PC's physical RAM, or 0 when unknown
+/// An outsider (an expert with no use rating) is not pinned at all: it stays in the file
+/// mapping, which costs no RAM until a token routes to it.
+inline std::uint64_t hold_budget(std::uint64_t free_ram, std::uint64_t floor_bytes,
+                                std::uint64_t physical) {
+    const std::uint64_t cap =
+        physical ? (physical > floor_bytes ? physical - floor_bytes : 0) : ~std::uint64_t(0);
+    const std::uint64_t free_less_floor = free_ram > floor_bytes ? free_ram - floor_bytes : 0;
+    return free_less_floor < cap ? free_less_floor : cap;
+}
+
 }  // namespace strata::core

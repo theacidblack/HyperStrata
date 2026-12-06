@@ -67,6 +67,15 @@ def main() -> int:
             "a recorded packed pool still launches when the capture completes no block")
     s.check("const int grid = at ? (rows > 0 ? rows : 1) : n_blocks;" in qsa_cu,
             "a recorded packed pool's grid covers the replay's blocks")
+
+    # One stride for the score rows and the selector that reads them.  The score kernel writes row g at
+    # g*score_stride (qwen4_qsa.cu); idx_run used to pass the call's own block count as the stride while
+    # the selector kept the room() stride, so in a multi-row prompt every row but the first selected from
+    # the wrong scores - in the middle of a prompt, only in some position bands (owner loop report,
+    # 2026-12-06).  Both arguments are blocks_room now, and the narrower stride is gone.
+    s.check("scored_blocks" not in qwen4_cpp, "idx_run has no second, narrower score stride")
+    s.check("(int) blocks_room, gm, pos + r, (int) blocks_room, scale" in qwen4_cpp,
+            "the score rows and the selector share the blocks_room stride")
     return s.report()
 
 

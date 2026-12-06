@@ -85,12 +85,38 @@ int main() {
                  "a floor past the cap returns the cap");
     }
 
+    // The hold's budget: free RAM above the floor, never past physical minus the floor.  This is what keeps a
+    // large model (Qwen4 Q5: ~20 GiB outside VRAM, 11.5 GiB PLE) from pinning a 32 GiB PC out of memory.
+    {
+        constexpr std::uint64_t one_gib = std::uint64_t(1) << 30;
+        check_eq((long long) hold_budget(31 * kGiB, one_gib, physical),
+                 (long long) (30 * kGiB), "31 GiB free on a 32 GiB PC leaves a 30 GiB hold budget");
+        check_eq((long long) hold_budget(8 * kGiB, one_gib, physical),
+                 (long long) (7 * kGiB), "8 GiB free leaves 7 GiB above the 1 GiB floor");
+        check_eq((long long) hold_budget(512 * kMiB, one_gib, physical),
+                 0, "less than the floor free holds nothing");
+        check_eq((long long) hold_budget(40 * kGiB, one_gib, physical),
+                 (long long) (physical - one_gib), "the budget is capped at physical minus the floor");
+        check_eq((long long) hold_budget(8 * kGiB, one_gib, 0),
+                 (long long) (7 * kGiB), "an unknown physical size clamps nothing");
+    }
+
     // engine.cpp must use this rule; the old free-RAM clamp must not come back.
     {
         const std::string cpp = read_source("engine.cpp");
         check(has(cpp, "strata::core::hold_working_set_min("), "engine.cpp raises the minimum by the shared rule");
         check(has(cpp, "total_physical_memory()"), "engine.cpp hands the rule the PC's physical RAM");
         check(!has(cpp, "const size_t free0 = ram_available();"), "engine.cpp no longer clamps the raise by free RAM");
+        // The owner's floor is 1 GiB: a 32 GiB PC keeps 31 GiB for the model and the rest of the process.
+        check(has(cpp, "constexpr size_t kFloor = size_t(1024) << 20;"), "the RAM hold leaves 1024 MiB free");
+        check(!has(cpp, "constexpr size_t kFloor = size_t(512) << 20;"), "the old 512 MiB floor is gone");
+        // An outsider (no use rating) is never pinned: it stays in the mapping, which costs no RAM.
+        check(has(cpp, "strata::core::hold_budget("), "the hold is capped by the RAM above the floor");
+        check(has(cpp, "if (c.value <= 0.0) continue;"), "the hold skips an expert with no use rating");
+        check(has(cpp, "expert_rating((int) il, il * (size_t) n_expert_ + (size_t) e) <= 0.0"),
+              "relock leaves an outsider to the mapping");
+        check(has(cpp, "if (!budgeted && c.recent <= 0.f && c.used <= 0) continue;"),
+              "the working set keeps no outsider");
     }
 
     return strata::test::report("hold_quota_test");

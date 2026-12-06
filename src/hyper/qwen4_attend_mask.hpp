@@ -5,8 +5,9 @@
 // tokens visible, the trailing block makes tail_first..tail_last visible, and every other position is masked.
 // Each query row has its own selection, so the mask is per row, not per layer.
 //
-// q4_0 and q8_0 keys and values are read directly from the attention cache.  A position's value is
-// (code - 8) * scale for q4_0 and code * scale for q8_0, as the engine stores them.
+// q4_0, q8_0 and fp16 keys and values are read directly from the attention cache.  A position's
+// value is (code - 8) * scale for q4_0, code * scale for q8_0 and the half itself for fp16, as the
+// engine stores them.
 #pragma once
 
 #include <cstdint>
@@ -156,5 +157,9 @@ void attend_mask_q8(const float* q, const int8_t* kc, const uint16_t* ksc, const
                     int64_t pos, int rows, int dim, int n_head, int n_kv, float scale, const int32_t* sel_block,
                     int sel_stride, const int32_t* sel_tail, float* out, void* stream,
                     const long long* at = nullptr);
+
+void attend_mask_f16(const float* q, const uint16_t* kh, const uint16_t* vh, int64_t pos, int rows, int dim,
+                     int n_head, int n_kv, float scale, const int32_t* sel_block, int sel_stride,
+                     const int32_t* sel_tail, float* out, void* stream, const long long* at = nullptr);
 
 }  // namespace strata::poly::qwen4

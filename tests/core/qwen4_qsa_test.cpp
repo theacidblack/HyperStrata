@@ -426,19 +426,9 @@ int main() {
 #else
     std::printf("qwen4_qsa_test\n");
 
-    // ------------------------------------------------------- sparse indexer against a non-q4_0 KV format
-    // Above the QSA budget only q4_0 has a mask kernel.  q8_0 and fp16 must be refused by name, not silently
-    // run dense; q4_0 is fine; below the budget (or an explicit dense run) any format is fine.
-    check(!q4::qsa_sparse_kv_problem(false, "q8_0", 1, 4096).empty(),
-          "sparse KV: q8_0 above the budget is refused by name");
-    check(!q4::qsa_sparse_kv_problem(false, "fp16", 1, 4096).empty(),
-          "sparse KV: fp16 above the budget is refused by name");
-    check(q4::qsa_sparse_kv_problem(true, "q4_0", 1, 4096).empty(),
-          "sparse KV: q4_0 above the budget runs");
-    check(q4::qsa_sparse_kv_problem(false, "q8_0", 1, q4::kQsaSparseAbove).empty(),
-          "sparse KV: a context at the budget never asks for the mask");
-    check(q4::qsa_sparse_kv_problem(false, "q8_0", 0, 131072).empty(),
-          "sparse KV: an explicit dense run (mode 0) is allowed on q8_0");
+    // ------------------------------------------------------- sparse indexer and the KV format
+    // Every KV format has a mask kernel now (q4_0, q8_0 and fp16), so the selection is not gated on the
+    // format; it is gated on the mode and on the indexer pool existing.
     check(q4::qsa_mask_runs(1, 4096) && q4::qsa_mask_runs(1, 2049) && !q4::qsa_mask_runs(1, 2048) &&
               !q4::qsa_mask_runs(0, 131072),
           "sparse KV: the mask budget is 2048 tokens and mode 0 never masks");
@@ -449,22 +439,21 @@ int main() {
     // control's subject, so a run with the control must select exactly as a run without it in every trunk layer.
     {
         const long long above = q4::kQsaSparseAbove + 4096, at = q4::kQsaSparseAbove;
-        check(q4::qsa_selection_runs(false, above, 1, true, true, true), "select: a trunk row above the budget selects");
-        check(!q4::qsa_selection_runs(false, at, 1, true, true, true), "select: a trunk row at the budget stays dense");
-        check(q4::qsa_selection_runs(true, above, 1, true, true, true),
+        check(q4::qsa_selection_runs(false, above, 1, true, true), "select: a trunk row above the budget selects");
+        check(!q4::qsa_selection_runs(false, at, 1, true, true), "select: a trunk row at the budget stays dense");
+        check(q4::qsa_selection_runs(true, above, 1, true, true),
               "select: block 40 selects like the trunk by default");
-        check(q4::qsa_selection_runs(false, above, 1, true, true, true) ==
-                  q4::qsa_selection_runs(true, above, 1, true, true, true),
+        check(q4::qsa_selection_runs(false, above, 1, true, true) ==
+                  q4::qsa_selection_runs(true, above, 1, true, true),
               "select: block 40 and a trunk layer agree above the budget (the drafter's reference rule)");
-        check(!q4::qsa_selection_runs(true, above, 1, true, true, false),
+        check(!q4::qsa_selection_runs(true, above, 1, true, false),
               "select: STRATA_QWEN4_MTP_QSA=0 keeps block 40 dense over the whole prefix");
-        check(q4::qsa_selection_runs(false, above, 1, true, true, false),
+        check(q4::qsa_selection_runs(false, above, 1, true, false),
               "select: the control changes no trunk layer");
-        check(!q4::qsa_selection_runs(true, at, 1, true, true, true), "select: block 40 stays dense at the budget too");
-        check(q4::qsa_selection_runs(true, at, 2, true, true, true), "select: mode 2 forces block 40 at any length");
-        check(!q4::qsa_selection_runs(false, above, 0, true, true, true), "select: mode 0 is a dense run");
-        check(!q4::qsa_selection_runs(false, above, 1, false, true, true), "select: no q4_0 KV, no selection");
-        check(!q4::qsa_selection_runs(false, above, 1, true, false, true), "select: no indexer pool, no selection");
+        check(!q4::qsa_selection_runs(true, at, 1, true, true), "select: block 40 stays dense at the budget too");
+        check(q4::qsa_selection_runs(true, at, 2, true, true), "select: mode 2 forces block 40 at any length");
+        check(!q4::qsa_selection_runs(false, above, 0, true, true), "select: mode 0 is a dense run");
+        check(!q4::qsa_selection_runs(false, above, 1, false, true), "select: no indexer pool, no selection");
         check(q4::mtp_qsa_enabled(), "select: the drafter's indexer is on by default");
     }
 

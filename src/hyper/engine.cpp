@@ -4839,14 +4839,14 @@ void Engine::load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t 
 // the card's experts go: one the cache moves out comes to the CPU through pool_, read from the files.
 // Options::lock_experts, on the warm thread once map_pages() is done: the experts outside VRAM at the load, locked one by
 // one so that relock() knows which are.  Windows locks no more pages than the working-set minimum leaves room
-// for, so it is raised once, by those experts and 512 MiB for the rest of the process.  It says what it got.
+// for, so it is raised once, by those experts and 1024 MiB for the rest of the process.  It says what it got.
 // The size it asks for is strata::core::hold_working_set_min(): every byte outside VRAM plus the floor, never
 // what free RAM was left after the warm pass (that clamp stopped the lock at 5.9 of 16.8 GiB, error 1453).
 void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside, const char* why) {
     size_t want = 0, got = 0;
     for (const auto& [il, e] : outside)
         expert_bytes(layers_[(size_t) il], e, e + 1, [&](const uint8_t*, size_t n) { want += n; });
-    constexpr size_t kFloor = size_t(512) << 20;   // the free RAM that stays free for the rest of the process
+    constexpr size_t kFloor = size_t(1024) << 20;   // the free RAM that stays free for the rest of the process
 #ifdef _WIN32
     const HANDLE self = GetCurrentProcess();
     const HoldPrivileges& priv = enable_hold_privileges();
@@ -4969,14 +4969,14 @@ void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside, const
 #ifdef _WIN32
         char reason[128];
         if (low)
-            std::snprintf(reason, sizeof reason, "free RAM reached the 512 MiB floor");
+            std::snprintf(reason, sizeof reason, "free RAM reached the 1024 MiB floor");
         else
             std::snprintf(reason, sizeof reason, "VirtualLock refused the rest (error %lu, minimum %.1f GiB)",
                           (unsigned long) lock_error, (double) got_min * gib);
 #else
         char reason[128];
         if (low) {
-            std::snprintf(reason, sizeof reason, "free RAM reached the 512 MiB floor");
+            std::snprintf(reason, sizeof reason, "free RAM reached the 1024 MiB floor");
         } else {
             rlimit r{};
             if (getrlimit(RLIMIT_MEMLOCK, &r) == 0 && r.rlim_cur != RLIM_INFINITY)
@@ -4998,7 +4998,7 @@ void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside, const
 // the cache, those pages come back a fault at a time while a prompt is read.
 // The set is ordered by use, so when the whole set does not fit, the least used
 // experts are the ones left in the mapping: the slowest tier gets the coldest
-// data. 512 MiB stays free after the load, the owner's floor.
+// data. 1024 MiB stays free after the load, the owner's floor.
 void Engine::hold_experts() {
     static const bool off = [] {
         const char* v = std::getenv("STRATA_HOLD_EXPERTS");
@@ -5029,13 +5029,26 @@ void Engine::hold_experts() {
     std::sort(cand.begin(), cand.end(), [](const Held& a, const Held& b) {
         return a.value != b.value ? a.value > b.value : (a.il != b.il ? a.il < b.il : a.e < b.e);
     });
+    // Only an expert with a use rating is held: it is used, or likely to be.  An outsider (rating 0) stays in the
+    // file mapping, so it costs no RAM until a token routes to it, and the PC's RAM is not spent on it.  The set is
+    // also capped by the RAM the 1 GiB floor leaves, so a large model can never pin the machine out of memory.
+    constexpr size_t kFloor = size_t(1024) << 20;
+    const std::uint64_t budget = strata::core::hold_budget(
+        (std::uint64_t) ram_available(), (std::uint64_t) kFloor,
+        (std::uint64_t) strata::platform::total_physical_memory());
     std::vector<std::pair<int, int>> list;
-    // The whole ordered set is built here; lock_outside() tests the 512 MiB floor before every expert's lock, so a
+    // The whole ordered set is built here; lock_outside() tests the 1024 MiB floor before every expert's lock, so a
     // set the free RAM cannot hold stops at the floor rather than being faulted in first.
-    for (const Held& c : cand) list.emplace_back(c.il, c.e);
+    std::uint64_t taken = 0;
+    for (const Held& c : cand) {
+        if (c.value <= 0.0) continue;              // an outsider: the mapping serves it, RAM does not keep it
+        if (taken + c.bytes > budget) continue;    // the RAM the floor leaves is full: the rest stay mapped
+        list.emplace_back(c.il, c.e);
+        taken += c.bytes;
+    }
     if (list.empty()) {
-        std::fprintf(stderr, "hyper: no RAM free to hold the experts outside VRAM; they stay in the mapped "
-                             "file\n");
+        std::fprintf(stderr, "hyper: no rated expert fits in the RAM free above the floor; the experts outside "
+                             "VRAM stay in the mapped file\n");
         return;
     }
     locked_.assign(layers_.size() * (size_t) n_expert_, 0);
@@ -5054,7 +5067,7 @@ void Engine::relock() {
         return v && v[0] == '1';
     }();
     const auto started = std::chrono::steady_clock::now();
-    constexpr size_t kFloor = size_t(512) << 20;
+    constexpr size_t kFloor = size_t(1024) << 20;
     size_t free_now = 0, sampled = 0, unlocked = 0, locked = 0;
     const auto report = [&](const char* stop) {
         if (!trace) return;
@@ -5074,10 +5087,13 @@ void Engine::relock() {
                     k = 0;
                     ++unlocked;
                 } else if (pass == 1 && !k && outside) {
-                    // The hold keeps 512 MiB free.  Sample it once per 256 outside experts, not once per expert:
+                    // The hold keeps 1024 MiB free.  Sample it once per 256 outside experts, not once per expert:
                     // ram_available() is a system call that can take milliseconds under memory pressure, and a
                     // per-expert call over the whole outside set is the post-read stall this replaces.
                     if (hold_) {
+                        // An outsider has no use rating: it is left to the mapping, which costs no RAM until a
+                        // token routes to it.  Only an expert that is used, or likely to be, is pinned.
+                        if (expert_rating((int) il, il * (size_t) n_expert_ + (size_t) e) <= 0.0) continue;
                         if ((sampled++ & 255u) == 0) free_now = ram_available();
                         if (free_now && free_now < kFloor) {
                             report("floor");
@@ -5735,18 +5751,14 @@ int Engine::first_moe_layer() const {
 }
 
 // The CPU's experts this process keeps in its working set, by (layer, expert): the most used lately, then by the
-// profile's and this run's counts, as many as Options::ram_experts_mib holds past pool_; every one without a budget.
+// profile's and this run's counts, as many as the RAM above the 1 GiB floor holds (or Options::ram_experts_mib past
+// pool_ when a pool is asked for).  An expert with no rating is an outsider: it stays in the mapped file.
 // The card's are none of them: the model is one set of experts split between VRAM and RAM, each expert resident
 // once, so a page the card holds is never also held on the CPU side (its copy is dropped after the upload).
 std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
     const size_t ne = (size_t) n_expert_;
     std::vector<uint8_t> keep(layers_.size() * ne, 0);
-    for (size_t il = 0; il < layers_.size(); ++il) {
-        if (!layers_[il].moe) continue;
-        for (size_t e = 0; e < ne; ++e) keep[il * ne + e] = layers_[il].slot[e] ? 0 : 1;
-    }
-    if (opt_.ram_experts_mib < 0) return keep;
-    std::fill(keep.begin(), keep.end(), 0);
+    const bool budgeted = opt_.ram_experts_mib >= 0;
     struct Cand {
         float recent;
         int64_t used;
@@ -5765,12 +5777,24 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
         return a.recent != b.recent ? a.recent > b.recent : a.used > b.used;
     });
-    size_t room = (size_t) opt_.ram_experts_mib << 20;
-    room -= std::min(room, pool_bytes_);
+    size_t room;
+    if (budgeted) {
+        room = (size_t) opt_.ram_experts_mib << 20;
+        room -= std::min(room, pool_bytes_);
+    } else {
+        // No pool: keep what is rated and fits above the owner's 1 GiB floor.  An outsider is not touched.
+        constexpr std::uint64_t kFloor = std::uint64_t(1024) << 20;
+        room = (size_t) strata::core::hold_budget((std::uint64_t) ram_available(), kFloor,
+                                                 (std::uint64_t) strata::platform::total_physical_memory());
+    }
     for (const Cand& c : cands) {
+        if (!budgeted && c.recent <= 0.f && c.used <= 0) continue;   // an outsider: the mapping serves it
         size_t bytes = 0;
         expert_bytes(layers_[c.i / ne], 0, 1, [&](const uint8_t*, size_t n) { bytes += n; });
-        if (bytes > room) break;
+        if (bytes > room) {
+            if (budgeted) break;
+            continue;   // a large expert does not fit; a smaller one may
+        }
         room -= bytes;
         keep[c.i] = 1;
     }

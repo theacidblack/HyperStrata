@@ -381,14 +381,6 @@ void Qwen4::alloc_caches() {
     if (opt_.kv_format != KvFmt::kQ4_0 && opt_.kv_format != KvFmt::kQ8_0 && opt_.kv_format != KvFmt::kFp16)
         throw std::runtime_error("Qwen4's KV cache is q4_0 by default; --kv q8_0 or --kv fp16 are the only other "
                                  "formats, and this run asked for neither");
-    // Only q4_0 has a sparse attention mask (attend_mask_q4); a q8_0 or fp16 run above the QSA budget would
-    // silently attend densely and answer differently from the reference.  Refuse by name instead.
-    {
-        const std::string why = qwen4::qsa_sparse_kv_problem(opt_.kv_format == KvFmt::kQ4_0,
-                                                             kv_format_help(opt_.kv_format).c_str(), qsa_mode_,
-                                                             opt_.max_context);
-        if (!why.empty()) throw std::runtime_error(why);
-    }
     if (opt_.kv_format == KvFmt::kQ4_0) {
         const size_t row_bytes =
             2 * ((size_t) n_kv_ * head_dim_ / 2 + (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t));
@@ -942,8 +934,8 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
     // Block 40 is a QSA layer like the trunk's: above kQsaSparseAbove it selects the indexer's top blocks, which
     // is the layer it was trained as.  STRATA_QWEN4_MTP_QSA=0 keeps the drafter dense over the whole prefix, the
     // arm it ran before 2026-12-05.  Every other layer sees mtp_dense_ false and is unaffected.
-    const bool sparse = qwen4::qsa_selection_runs(mtp_dense_, end, qsa_mode_, opt_.kv_format == KvFmt::kQ4_0,
-                                                  B.idx_pool != nullptr, qwen4::mtp_qsa_enabled());
+    const bool sparse = qwen4::qsa_selection_runs(mtp_dense_, end, qsa_mode_, B.idx_pool != nullptr,
+                                                  qwen4::mtp_qsa_enabled());
     if (sparse) {
         Profile::Dev dev(Stage::Idx, st_, n);
         idx_run(B, pos, n);
@@ -954,7 +946,7 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
         Profile::Dev dev(Stage::Sparse, st_, n);
         // The tiled tensor-core kernel is the default.  STRATA_QWEN4_FLASH=0 selects the older
         // position-at-a-time mask kernel as the control arm.  Both read the same selection and
-        // answer within fp16 rounding (qwen4_attend_flash_test).
+        // answer within fp16 rounding (qwen4_attend_flash_test).  Every KV format has both arms.
         static const bool flash_on = [] {
             const char* v = std::getenv("STRATA_QWEN4_FLASH");
             const bool on = v == nullptr || std::atoi(v) != 0;
@@ -963,33 +955,60 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                             : "mask (STRATA_QWEN4_FLASH=0)");
             return on;
         }();
-        if (flash_on && qwen4::attend_flash_q4_supported(head_dim_, n_head_, n_kv_)) {
-            // The split arm cuts the selected blocks over the card's SMs and merges the partials: the one-launch
-            // kernel runs two blocks for a decode row, which is a latency measurement, not a bandwidth one.
-            // Measured 2026-12-06: rows 1, 16 heads, 2 KV heads, 512 selected blocks.  STRATA_QWEN4_FLASH_SPLIT=0
-            // is the same-binary control arm.
-            static const bool split_on = [] {
-                const char* v = std::getenv("STRATA_QWEN4_FLASH_SPLIT");
-                return !(v != nullptr && std::atoi(v) == 0);
-            }();
-            const size_t need = qwen4::attend_flash_q4_split_scratch(n, n_head_, n_kv_, head_dim_);
-            // One of the two calls, never an early return: the gate and the output projection below are this
-            // function's remainder and they run for every arm.  (A return here skipped both, and the text was
-            // garbage at every context above the sparse threshold.)
-            if (split_on && need > 0 && need <= flash_scratch_bytes_ && flash_scratch_ != nullptr) {
+        // The split arm cuts the selected blocks over the card's SMs and merges the partials: the one-launch
+        // kernel runs two blocks for a decode row, which is a latency measurement, not a bandwidth one.
+        // Measured 2026-12-06: rows 1, 16 heads, 2 KV heads, 512 selected blocks.  STRATA_QWEN4_FLASH_SPLIT=0
+        // is the same-binary control arm.
+        static const bool split_on = [] {
+            const char* v = std::getenv("STRATA_QWEN4_FLASH_SPLIT");
+            return !(v != nullptr && std::atoi(v) == 0);
+        }();
+        const bool mma = flash_on && qwen4::attend_flash_q4_supported(head_dim_, n_head_, n_kv_);
+        const size_t need = mma ? qwen4::attend_flash_q4_split_scratch(n, n_head_, n_kv_, head_dim_) : 0;
+        const bool split = mma && split_on && need > 0 && need <= flash_scratch_bytes_ && flash_scratch_ != nullptr;
+        // One of the two calls, never an early return: the gate and the output projection below are this
+        // function's remainder and they run for every arm.  (A return here skipped both, and the text was
+        // garbage at every context above the sparse threshold.)
+        if (opt_.kv_format == KvFmt::kQ4_0) {
+            if (mma && split) {
                 qwen4::attend_flash_q4_split(q_, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, pos, n,
                                              head_dim_, n_head_, n_kv_, attn_scale_, idx_sel_,
                                              qwen4::kQsaTopBlocks, idx_tail_, att_, flash_scratch_, st_, at);
-            } else {
+            } else if (mma) {
                 qwen4::attend_flash_q4(q_, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, pos, n, head_dim_,
                                        n_head_, n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_,
                                        st_, at);
+            } else {
+                // The selection rows are written kQsaTopBlocks wide (idx_run), so the mask reads the same stride.
+                // qopt_ only limits how many blocks the selector keeps; it never changes the row width.
+                qwen4::attend_mask_q4(q_, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, pos, n, head_dim_,
+                                      n_head_, n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_,
+                                      st_, at);
+            }
+        } else if (opt_.kv_format == KvFmt::kQ8_0) {
+            if (mma && split) {
+                qwen4::attend_flash_q8_split(q_, B.k_codes, B.k_scales, B.v_codes, B.v_scales, pos, n, head_dim_,
+                                             n_head_, n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_,
+                                             att_, flash_scratch_, st_, at);
+            } else if (mma) {
+                qwen4::attend_flash_q8(q_, B.k_codes, B.k_scales, B.v_codes, B.v_scales, pos, n, head_dim_, n_head_,
+                                       n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_, st_, at);
+            } else {
+                qwen4::attend_mask_q8(q_, B.k_codes, B.k_scales, B.v_codes, B.v_scales, pos, n, head_dim_, n_head_,
+                                      n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_, st_, at);
             }
         } else {
-            // The selection rows are written kQsaTopBlocks wide (idx_run), so the mask reads the same stride.  qopt_
-            // only limits how many blocks the selector keeps; it never changes the row width.
-            qwen4::attend_mask_q4(q_, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, pos, n, head_dim_, n_head_,
-                                  n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_, st_, at);
+            if (mma && split) {
+                qwen4::attend_flash_f16_split(q_, B.keys, B.vals, pos, n, head_dim_, n_head_, n_kv_, attn_scale_,
+                                              idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_, flash_scratch_, st_,
+                                              at);
+            } else if (mma) {
+                qwen4::attend_flash_f16(q_, B.keys, B.vals, pos, n, head_dim_, n_head_, n_kv_, attn_scale_, idx_sel_,
+                                        qwen4::kQsaTopBlocks, idx_tail_, att_, st_, at);
+            } else {
+                qwen4::attend_mask_f16(q_, B.keys, B.vals, pos, n, head_dim_, n_head_, n_kv_, attn_scale_, idx_sel_,
+                                       qwen4::kQsaTopBlocks, idx_tail_, att_, st_, at);
+            }
         }
     } else if (opt_.kv_format == KvFmt::kQ4_0) {
         Profile::Dev dev(Stage::Sparse, st_, n);
@@ -1174,10 +1193,11 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
     // selector ranks that below every real score, so the selection is the one the call's own count gives.
     const long long* pos_at = recording_ ? at_ : nullptr;
     const int64_t blocks_room = (int64_t) room(n) / (int64_t) qwen4::kQsaRatio;
-    // The band above is the stride a recording is sized for; an eager call scores only the blocks that
-    // exist, and the -INFINITY sentinels it skips cannot change a selection.
-    const int scored_blocks =
-        recording_ ? (int) blocks_room : qwen4::qsa_score_blocks(pos, n, qwen4::kQsaRatio, (int) blocks_room);
+    // One stride for the whole call: the score rows are written at blocks_room and the selector reads them at
+    // blocks_room.  A narrower eager stride (the call's own block count) used to be passed to the score kernel
+    // while the selector kept the room() stride, so every row but the first was read from the wrong place -
+    // wrong block selection in the middle of a prompt, not a decode step, and only in some position bands.
+    // The -INFINITY sentinel past a row's complete count is what the recorded path already relies on.
     const float scale = 1.f / std::sqrt((float) dim);
 
     {
@@ -1213,7 +1233,7 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
         {
             Profile::Dev dev(Stage::IdxScore, st_, n);
             qwen4::qsa_score_fmt(qg, (const uint8_t*) B.idx_pool + B.idx_raw_bytes, idx_score_,
-                                 scored_blocks, gm, pos + r, (int) blocks_room, scale, st_, pos_at,
+                                 (int) blocks_room, gm, pos + r, (int) blocks_room, scale, st_, pos_at,
                                  qopt_.idx_fmt);
         }
         Profile::Dev sel(Stage::IdxSelect, st_, n);

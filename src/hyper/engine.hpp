@@ -134,10 +134,10 @@ struct Options {
     int64_t ram_experts_mib = -2; ///< the memory this process holds for the experts outside VRAM, answer or not:
                                   ///< the ones used most lately are read into it from the files; the others are left
                                   ///< to the file cache, which gives them to whatever needs the memory, and come back
-                                  ///< from it or the disk when a token routes to them.  -1: every expert the card
-                                  ///< does not hold, so the model is one set split between VRAM and RAM, each
-                                  ///< expert resident once; below that, all of them when they fit in the RAM that
-                                  ///< is free, else a budget
+                                  ///< from it or the disk when a token routes to them.  Negative: the adaptive hold,
+                                  ///< only rated (used or likely) experts, hottest first, up to the RAM above the
+                                  ///< 1 GiB floor; an outsider with no rating stays in the mapping.  A value >= 0
+                                  ///< is an explicit pool budget.
     bool lock_experts = false;    ///< the experts outside VRAM locked into RAM, so the system cannot drop them from
                                   ///< the file cache when another program wants the memory (Linux: up to ulimit -l)
     bool stay_near = true;       ///< with several NUMA nodes, keep the CPU threads on the one that holds the experts

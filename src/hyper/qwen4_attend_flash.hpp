@@ -59,6 +59,17 @@ void attend_flash_q4(const float* q, const uint8_t* kq, const uint16_t* ks, cons
                      int sel_stride, const int32_t* sel_tail, float* out, void* stream,
                      const long long* at = nullptr);
 
+/// The same tiled kernel over a q8_0 indexer-free attention cache: signed codes and a half scale a 32.
+void attend_flash_q8(const float* q, const int8_t* kc, const uint16_t* ksc, const int8_t* vc, const uint16_t* vsc,
+                     int64_t pos, int rows, int dim, int n_head, int n_kv, float scale, const int32_t* sel_block,
+                     int sel_stride, const int32_t* sel_tail, float* out, void* stream,
+                     const long long* at = nullptr);
+
+/// The same tiled kernel over an fp16 cache: the half itself, no scale.
+void attend_flash_f16(const float* q, const uint16_t* kh, const uint16_t* vh, int64_t pos, int rows, int dim,
+                      int n_head, int n_kv, float scale, const int32_t* sel_block, int sel_stride,
+                      const int32_t* sel_tail, float* out, void* stream, const long long* at = nullptr);
+
 // ------------------------------------------------------------------------------------------------ the split arm
 // attend_flash_q4() above stays the control arm: one CTA a (row, KV head), grid rows*n_kv.  At decode that is two
 // CTAs on a 46-SM card, so the kernel is latency-bound.  The split arm cuts each row's selected blocks into
@@ -87,5 +98,17 @@ void attend_flash_q4_split(const float* q, const uint8_t* kq, const uint16_t* ks
                            const uint16_t* vs, int64_t pos, int rows, int dim, int n_head, int n_kv, float scale,
                            const int32_t* sel_block, int sel_stride, const int32_t* sel_tail, float* out,
                            void* scratch, void* stream, const long long* at = nullptr);
+
+/// The split pair over a q8_0 cache; the scratch is attend_flash_q4_split_scratch's (format independent).
+void attend_flash_q8_split(const float* q, const int8_t* kc, const uint16_t* ksc, const int8_t* vc,
+                           const uint16_t* vsc, int64_t pos, int rows, int dim, int n_head, int n_kv, float scale,
+                           const int32_t* sel_block, int sel_stride, const int32_t* sel_tail, float* out,
+                           void* scratch, void* stream, const long long* at = nullptr);
+
+/// The split pair over an fp16 cache; the scratch is attend_flash_q4_split_scratch's.
+void attend_flash_f16_split(const float* q, const uint16_t* kh, const uint16_t* vh, int64_t pos, int rows, int dim,
+                            int n_head, int n_kv, float scale, const int32_t* sel_block, int sel_stride,
+                            const int32_t* sel_tail, float* out, void* scratch, void* stream,
+                            const long long* at = nullptr);
 
 }  // namespace strata::poly::qwen4

@@ -95,8 +95,8 @@ inline constexpr bool qsa_mask_runs(int qsa_mode, long long max_context) {
 /// row of block 40, the MTP drafter, follows the same rule: its reference layer is a QSA layer (kQsaCacheLayers
 /// counts it), so a draft above kQsaSparseAbove selects the top blocks, not the whole prefix.  The positioned
 /// control STRATA_QWEN4_MTP_QSA=0 keeps the drafter dense, which is what it ran before 2026-12-05.
-inline bool qsa_selection_runs(bool mtp_row, long long end, int qsa_mode, bool kv_q4, bool pool, bool mtp_qsa) {
-    if (qsa_mode == 0 || !kv_q4 || !pool) return false;
+inline bool qsa_selection_runs(bool mtp_row, long long end, int qsa_mode, bool pool, bool mtp_qsa) {
+    if (qsa_mode == 0 || !pool) return false;
     if (mtp_row && !mtp_qsa) return false;
     return qsa_mode >= 2 || end > kQsaSparseAbove;
 }
@@ -110,17 +110,6 @@ inline bool mtp_qsa_enabled() {
     return on;
 }
 
-/// The load-time refusal for a sparse indexer over a KV format with no mask kernel (only q4_0 has
-/// attend_mask_q4).  Returns empty when the run is fine, else a true reason naming the format and the
-/// budget.  A dense run (qsa_mode 0) is allowed on any format, because it never asks for the mask.
-inline std::string qsa_sparse_kv_problem(bool kv_is_q4_0, const char* kv_name, int qsa_mode,
-                                         long long max_context) {
-    if (kv_is_q4_0 || !qsa_mask_runs(qsa_mode, max_context)) return std::string();
-    return std::string("qwen4exp: --kv ") + (kv_name != nullptr ? kv_name : "?") +
-           " cannot run the QSA mask above " + std::to_string(kQsaSparseAbove) +
-           " tokens; the sparse indexer is q4_0 only. Use --kv q4_0, or STRATA_QWEN4_QSA=0 for an explicit "
-           "dense run";
-}
 /// 1 / RMS over n values, fp32 sum of squares.
 QSA_HD inline float qsa_rms_inv(float sumsq, int n, float eps) {
     return 1.f / sqrtf(sumsq / (float) n + eps);

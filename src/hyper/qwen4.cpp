@@ -860,32 +860,37 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n) {
     // replayed for and not at the one it was recorded at.
     const long long* at = recording_ ? at_ : nullptr;
     lin(B.wk, xn_, kraw_, n, xq_);
+    // --kv-rotate: K leaves head_norm_rope already in the orthonormal Hadamard basis (its own fused pass), so
+    // the store writes it as it lies.  V is projected plain and the store's fused pass rotates it on the way
+    // into the cache, once, with no pass over v_ of its own.  The stores see the same floats either way, so
+    // q4_0, q8_0 and fp16 all keep their own layout.
+    const int vrot = opt_.kv_rotate ? head_dim_ : 0;
     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, pos, n, rms_eps_, st_,
-                   nullptr, nullptr, 0, at);
+                   nullptr, nullptr, 0, at, opt_.kv_rotate);
     lin(B.wv, xn_, v_, n, xq_);
     const int kv = n_kv_ * head_dim_;
     if (opt_.kv_format == KvFmt::kQ8_0) {
         if (at) {
             store_q8_at(k_, B.k_codes, B.k_scales, kv, at, n, 0, st_);
-            store_q8_at(v_, B.v_codes, B.v_scales, kv, at, n, 0, st_);
+            store_q8_at(v_, B.v_codes, B.v_scales, kv, at, n, 0, st_, vrot);
         } else {
             store_q8(k_, B.k_codes, B.k_scales, kv, pos, n, st_);
-            store_q8(v_, B.v_codes, B.v_scales, kv, pos, n, st_);
+            store_q8(v_, B.v_codes, B.v_scales, kv, pos, n, st_, vrot);
         }
     } else if (opt_.kv_format == KvFmt::kQ4_0) {
         if (at) {
             store_q4_at(k_, B.k_quants, B.k_qscales, kv, at, n, 0, st_);
-            store_q4_at(v_, B.v_quants, B.v_qscales, kv, at, n, 0, st_);
+            store_q4_at(v_, B.v_quants, B.v_qscales, kv, at, n, 0, st_, vrot);
         } else {
             store_q4(k_, B.k_quants, B.k_qscales, kv, pos, n, st_);
-            store_q4(v_, B.v_quants, B.v_qscales, kv, pos, n, st_);
+            store_q4(v_, B.v_quants, B.v_qscales, kv, pos, n, st_, vrot);
         }
     } else if (at) {
         store_f16_at(k_, B.keys, kv, at, n, 0, st_);
-        store_f16_at(v_, B.vals, kv, at, n, 0, st_);
+        store_f16_at(v_, B.vals, kv, at, n, 0, st_, vrot);
     } else {
         store_f16(k_, B.keys, kv, pos, n, st_);
-        store_f16(v_, B.vals, kv, pos, n, st_);
+        store_f16(v_, B.vals, kv, pos, n, st_, vrot);
     }
 }
 
@@ -897,7 +902,7 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
         Profile::Dev dev(Stage::AttnStore, st_, n);
         lin(B.wq, xn_, qg_, n, xq_);
         head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, pos, n,
-                       rms_eps_, st_, nullptr, nullptr, 0, at);
+                       rms_eps_, st_, nullptr, nullptr, 0, at, opt_.kv_rotate);
         attn_store(B, pos, n);
     }
     // The indexer runs after the rows are stored: its raw keys are the same input's projection, and a block
@@ -974,7 +979,7 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
     }
     {
         Profile::Dev dev(Stage::Gate, st_, n);
-        mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+        mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_, opt_.kv_rotate);
         lin(B.wo_attn, att_, ao_, n);
     }
 }

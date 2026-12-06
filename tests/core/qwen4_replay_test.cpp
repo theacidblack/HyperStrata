@@ -74,8 +74,8 @@ int main() {
     // layer's recording must be banded by room_key() so a recording never replays outside the size it was made
     // for.
     const std::string qwen4 = read_source("qwen4.cpp");
-    check_has(qwen4, "L.fixed = replay_on && qwen4::layer_replays(B.gdn, il, qsa_mode_);",
-              "load_layer sets Layer::fixed from the replay rule");
+    check_has(qwen4, "L.fixed = replay_on && qwen4::layer_replays(B.gdn, il, qsa_mode_, ple_on_);",
+              "load_layer sets Layer::fixed from the replay rule, with the PLE flag");
     check_lacks(qwen4, "L.fixed = B.gdn && il != 1;", "the eager-attention expression is gone");
     check_has(qwen4, "int Qwen4::head_key(int il, int n) const", "Qwen4 overrides head_key()");
     check_has(qwen4, "blocks_[(size_t) il].gdn ? 0 : room_key(n)",

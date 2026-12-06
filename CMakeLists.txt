@@ -496,6 +496,11 @@ if(STRATA_BUILD_TESTS)
   strata_add_suite_test(dev_steps_test tests/core/dev_steps_test.cpp src/hyper/dev_steps.cpp)
   target_include_directories(dev_steps_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
 
+  # the dense attention row chunk and the QSA scored-block band: the two per-call prefill sizing rules
+  # (host only, no GPU, no model)
+  strata_add_suite_test(qwen4_prefill_rules_test tests/core/qwen4_prefill_rules_test.cpp)
+  target_include_directories(qwen4_prefill_rules_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
+
   # a prompt read's residual: the grouped path for a multi-stream family, and its control arm
   strata_add_suite_test(read_policy_test tests/core/read_policy_test.cpp)
   target_include_directories(read_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)

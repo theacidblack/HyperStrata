@@ -9,6 +9,7 @@
 // sigmoid(z) and is nowhere near the silu gate.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 
 namespace strata::poly::qwen4 {
@@ -26,6 +27,29 @@ inline float gdn_out(float gated, float z) {
 /// gated as above.  Only a host reference; nothing in the engine calls it.
 inline float gdn_out_silu(float gated, float z) {
     return gated * (1.f / kSiluOne) * (z * (1.f / (1.f + std::exp(-z))));
+}
+
+/// The dense attention row chunk for one call.  The score buffer is sized for a whole-context chunk
+/// (score_ is chunk_ rows wide), but a launch only needs rows enough to fill that buffer at the
+/// positions this call will score.  `context` is the configured maximum context the buffer was sized
+/// for; `pos` and `n` are the first position and the call's rows.  A zero or negative span scores
+/// nothing, so the cap is returned.  Integer arithmetic only, so a host test can pin it.
+inline int dense_row_chunk(int n_head, long long context, long long pos, int n, long long score_floats, int cap) {
+    (void) context;
+    const long long rows = std::max<long long>(1, pos + (long long) n);
+    const long long per_row = (long long) std::max(1, n_head) * rows;
+    const long long fit = score_floats / per_row;
+    return (int) std::clamp<long long>(fit, 1, std::max<long long>(1, cap));
+}
+
+/// The number of QSA blocks a call can score: its own complete blocks, `ceil((pos + n) / ratio)`,
+/// clamped to the room() band the recorded launch is sized for.  A negative or empty prefix still
+/// scores one block, the minimum the kernel's grid can take.
+inline int qsa_score_blocks(long long pos, int n, int ratio, int room_blocks) {
+    const long long r = std::max(1, ratio);
+    const long long blocks = (pos + (long long) n + r - 1) / r;
+    const long long hi = std::max<long long>(1, room_blocks);
+    return (int) std::clamp<long long>(blocks, 1, hi);
 }
 
 }  // namespace strata::poly::qwen4

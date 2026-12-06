@@ -62,6 +62,10 @@ Dev rows_of(const Dev& d, int64_t row0, int64_t rows) {
     return v;
 }
 
+// The attention's scores, as Qwen3.6's scratch sizes them: the score buffer is chunk_ rows wide, and
+// a launch asks dense_row_chunk() how many of those rows it needs for this call's positions.
+constexpr size_t kScoreFloats = size_t(16) << 20;
+
 }  // namespace
 
 Qwen4::~Qwen4() { qwen4::qsa_select_workspace_destroy(&idx_ws_); }
@@ -286,7 +290,7 @@ void Qwen4::load_layer(int il) {
         const char* v = std::getenv("STRATA_QWEN4_REPLAY");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    L.fixed = replay_on && qwen4::layer_replays(B.gdn, il, qsa_mode_);
+    L.fixed = replay_on && qwen4::layer_replays(B.gdn, il, qsa_mode_, ple_on_);
 
     if (B.gdn) {
         // One matrix carries q, k, v and the output gate: rows 0..8191 are q|k|v, rows 8192..12287 the gate.
@@ -395,7 +399,6 @@ void Qwen4::alloc_caches() {
     const size_t past_n = size_t(3) * conv_dim_, s_n = size_t(v_heads_) * s_dim_ * s_dim_;
     // Every GDN call passes a snapshot bit, even outside a window: with bits 0 the kernels take another path
     // and a token computed in a window is not bit-identical to the same token computed alone.
-    if (rec_n_ > 0) gdn_scratch_ = fbuf(rec_n_);
     const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
     float* st = state_;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
@@ -478,7 +481,6 @@ void Qwen4::assign_scratch() {
     k_ = kraw_ + R * kv;
     v_ = k_ + R * kv;
     att_ = v_ + R * kv;
-    constexpr size_t kScoreFloats = size_t(16) << 20;   // the attention's scores, as Qwen3.6's scratch sizes them
     chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * (size_t) opt_.max_context), 1,
                                       std::max<size_t>(1, R));
     score_ = fbuf((size_t) chunk_ * n_head_ * opt_.max_context);
@@ -975,18 +977,24 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
         }
     } else if (opt_.kv_format == KvFmt::kQ4_0) {
         Profile::Dev dev(Stage::Sparse, st_, n);
-        attend(q_, nullptr, nullptr, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0,
-               false, at, at ? room(n) : 0, 0, Kvq8{}, Kvq8{}, nullptr, part,
-               Kvq4{B.k_quants, B.k_qscales}, Kvq4{B.v_quants, B.v_qscales});
+        attend(q_, nullptr, nullptr, pos, n, score_,
+               std::min(chunk_, qwen4::dense_row_chunk(n_head_, (long long) opt_.max_context, pos, n,
+                                                       (long long) kScoreFloats, chunk_)),
+               att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0, false, at, at ? room(n) : 0, 0, Kvq8{},
+               Kvq8{}, nullptr, part, Kvq4{B.k_quants, B.k_qscales}, Kvq4{B.v_quants, B.v_qscales});
     } else if (opt_.kv_format == KvFmt::kQ8_0) {
         Profile::Dev dev(Stage::Sparse, st_, n);
-        attend(q_, nullptr, nullptr, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0,
-               false, at, at ? room(n) : 0, 0, Kvq8{B.k_codes, B.k_scales}, Kvq8{B.v_codes, B.v_scales}, nullptr,
-               part);
+        attend(q_, nullptr, nullptr, pos, n, score_,
+               std::min(chunk_, qwen4::dense_row_chunk(n_head_, (long long) opt_.max_context, pos, n,
+                                                       (long long) kScoreFloats, chunk_)),
+               att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0, false, at, at ? room(n) : 0, 0,
+               Kvq8{B.k_codes, B.k_scales}, Kvq8{B.v_codes, B.v_scales}, nullptr, part);
     } else {
         Profile::Dev dev(Stage::Sparse, st_, n);
-        attend(q_, B.keys, B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0,
-               false, at, at ? room(n) : 0);
+        attend(q_, B.keys, B.vals, pos, n, score_,
+               std::min(chunk_, qwen4::dense_row_chunk(n_head_, (long long) opt_.max_context, pos, n,
+                                                       (long long) kScoreFloats, chunk_)),
+               att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0, false, at, at ? room(n) : 0);
     }
     {
         Profile::Dev dev(Stage::Gate, st_, n);
@@ -1150,6 +1158,10 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
     // selector ranks that below every real score, so the selection is the one the call's own count gives.
     const long long* pos_at = recording_ ? at_ : nullptr;
     const int64_t blocks_room = (int64_t) room(n) / (int64_t) qwen4::kQsaRatio;
+    // The band above is the stride a recording is sized for; an eager call scores only the blocks that
+    // exist, and the -INFINITY sentinels it skips cannot change a selection.
+    const int scored_blocks =
+        recording_ ? (int) blocks_room : qwen4::qsa_score_blocks(pos, n, qwen4::kQsaRatio, (int) blocks_room);
     const float scale = 1.f / std::sqrt((float) dim);
 
     {
@@ -1185,7 +1197,7 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
         {
             Profile::Dev dev(Stage::IdxScore, st_, n);
             qwen4::qsa_score_fmt(qg, (const uint8_t*) B.idx_pool + B.idx_raw_bytes, idx_score_,
-                                 (int) blocks_room, gm, pos + r, (int) blocks_room, scale, st_, pos_at,
+                                 scored_blocks, gm, pos + r, (int) blocks_room, scale, st_, pos_at,
                                  qopt_.idx_fmt);
         }
         Profile::Dev sel(Stage::IdxSelect, st_, n);

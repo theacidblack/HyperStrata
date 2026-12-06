@@ -201,7 +201,6 @@ private:
     float attn_scale_ = 0.f, theta_scale_ = 0.f;
     int s_dim_ = 0, k_heads_ = 0, v_heads_ = 0, d_inner_ = 0, conv_dim_ = 0;
     int n_gdn_ = 0, n_attn_ = 0;
-    float* gdn_scratch_ = nullptr;   ///< one recurrent state, so every GDN call takes the snapshot kernels
     bool gdn_fused_ = true;          ///< take the fused GDN step at few rows (STRATA_QWEN4_GDN=0 is the A/B)
     bool gdn_mma_ready_ = false;     ///< chunked GDN MMA is built and this shape/card fits it
 

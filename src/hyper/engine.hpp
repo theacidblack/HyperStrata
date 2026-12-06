@@ -291,6 +291,15 @@ public:
     /// table a token from storage can queue that read now and hide it behind the guess.  Advisory: the unit may
     /// ignore it, and the read still happens at the layer if it does.  The default does nothing.
     virtual void prefetch_token(int32_t token) { (void) token; }
+    /// Called after each draft guess, with that guess and the two tokens before it in its own guessed window
+    /// (the chosen token for the first guess).  A unit that reads a table row per token can queue the guess's
+    /// row too, so a window's rows are in flight while the later guesses run.  Advisory, same as
+    /// prefetch_token(); wrong predecessors only waste a read, never change an answer.  The default does nothing.
+    virtual void prefetch_guess(int32_t token, int32_t prev1, int32_t prev2) {
+        (void) token;
+        (void) prev1;
+        (void) prev2;
+    }
     int64_t meta_u(const char* key, int64_t fallback) const;
     /// The mapped bytes of each of the model's files, the one with the metadata first; {nullptr, 0} for a file
     /// without tensors.

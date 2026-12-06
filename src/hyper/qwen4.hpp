@@ -111,6 +111,9 @@ protected:
     /// Queue the sampled token's PLE rows before the guessers run (Engine::prefetch_token).  The gather at layer 1
     /// then finds the pages in flight instead of paying a demand fault a page on the compute thread.
     void prefetch_token(int32_t token) override;
+    /// Queue a draft guess's PLE rows (Engine::prefetch_guess).  Its row hash takes the guess window's own two
+    /// predecessors, which the position ring does not hold yet; the same advisory arm as prefetch_token().
+    void prefetch_guess(int32_t token, int32_t prev1, int32_t prev2) override;
 
     const char* output_norm_name() const override { return "output_hc_norm.weight"; }
     int output_norm_width() const override { return n_embd_ * 4; }
@@ -118,6 +121,8 @@ protected:
 private:
     using Engine::draft_rows;   ///< the base's no-argument vocabulary width beside this unit's row writer
     struct Block;
+    /// The shared tail of prefetch_token() and prefetch_guess(): the arm, the head count, the row hash, the queue.
+    void ple_prefetch(int32_t tok, int32_t prev1, int32_t prev2);
     void gdn(Block& B, int n);
     void attn(Block& B, int64_t pos, int n);
     void attn_store(Block& B, int64_t pos, int n);

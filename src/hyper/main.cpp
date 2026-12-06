@@ -839,6 +839,9 @@ struct Session {
                         float p = 0.f;
                         const Clock::time_point asked_at = Clock::now();
                         d[n_d] = engine.draft(from, n_d, &p);
+                        // The guess's own PLE row, hashed with the guesses before it: the pool starts that read
+                        // while the later guesses run, instead of at layer 1 of the verify window.
+                        engine.prefetch_guess(d[n_d], n_d == 0 ? t : d[n_d - 1], n_d <= 1 ? t : d[n_d - 2]);
                         if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
                     }
                     if (!spec_fixed) use = policy.choose(1 + n_d, k, match);

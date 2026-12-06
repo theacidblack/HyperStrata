@@ -1307,8 +1307,6 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
 // the same-binary control arm.
 void Qwen4::prefetch_token(int32_t tok) {
     if (!ple_on_ || tok < 0) return;
-    const char* arm = std::getenv("STRATA_PLE_PREFETCH_DECODE");
-    if (arm != nullptr && arm[0] == '0') return;
     const int s = bound();
     if (s < 0 || (size_t) s >= ple_ring_seq_.size()) return;
     const PleRing& R = ple_ring_seq_[(size_t) s];
@@ -1318,11 +1316,23 @@ void Qwen4::prefetch_token(int32_t tok) {
         const size_t slot = (size_t) (p % kPleRingRows);
         return R.tag[slot] == p ? R.tok[slot] : -1;
     };
+    const int64_t p0 = pos_;
+    ple_prefetch(tok, ring_tok(p0 - 1), ring_tok(p0 - 2));
+}
+
+// A guess window's rows, hashed with the window's own predecessors rather than the position ring: a guess at
+// pos_ + 1 + i follows the guesses before it, which the ring does not hold until the window is verified.  The
+// wrong pair can only send the pool after pages the gather will not need; it cannot change an answer.
+void Qwen4::prefetch_guess(int32_t tok, int32_t prev1, int32_t prev2) { ple_prefetch(tok, prev1, prev2); }
+
+void Qwen4::ple_prefetch(int32_t tok, int32_t prev1, int32_t prev2) {
+    if (!ple_on_ || tok < 0) return;
+    const char* arm = std::getenv("STRATA_PLE_PREFETCH_DECODE");
+    if (arm != nullptr && arm[0] == '0') return;
     const int nhead = ple_.meta().n_head;
     if (nhead <= 0 || nhead > 64) return;   // the file declares 16; 64 is only a guard on a corrupt header
     uint32_t rows[64];
-    const int64_t p0 = pos_;
-    ple_.rows_for_context(tok, ring_tok(p0 - 1), ring_tok(p0 - 2), rows);
+    ple_.rows_for_context(tok, prev1, prev2, rows);
     ple_.prefault_async(rows, (size_t) nhead);
 }
 

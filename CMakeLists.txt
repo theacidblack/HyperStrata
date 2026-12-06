@@ -2189,6 +2189,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                       src/hyper/qwen4_qsa.cpp src/hyper/qwen4_qsa.cu
                                       src/hyper/qwen4_attend_mask.cu src/hyper/qwen4_attend_flash.cu
                                       src/hyper/qwen4_gdn.cu
+                                      src/hyper/qwen4_profile.cpp
                                       src/hyper/kernels.cu src/hyper/fwht.cu src/core/conversation_memory.cpp)
   target_include_directories(poly_draft_race_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${_strata_gpu_include_directories})

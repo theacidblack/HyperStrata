@@ -22,7 +22,7 @@ param(
 $ErrorActionPreference = "Stop"
 $testsRoot = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
 $devRoot = Split-Path -Parent $testsRoot
-$folders = @("gpu", "isa", "arch", "quality", "speed", "overload", "edge", "prod")
+$folders = @("core", "gpu", "isa", "arch", "quality", "speed", "overload", "edge", "prod")
 
 # The compiled tests, by the name CMake gives them.  They are found in the usual build folders so a
 # developer who built in a different one only has to pass -Full or copy the exe.

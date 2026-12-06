@@ -234,7 +234,7 @@ Use these paths when you check or report. Do not invent a different one.
 | --- | --- | --- |
 | engine | `build\hyper.exe` | `build/hyper` |
 | build tree | `build-hyper\Release\` | `build-hyper/` |
-| lab Python | `%LOCALAPPDATA%\HyperStrata\venv` | `${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv` |
+| lab Python | `hyper-lab\venv` | `hyper-lab/venv` |
 | lab data | `hyper-lab\` beside `dev/` | `hyper-lab/` beside `dev/` |
 | lab override | `LAB_HOME` environment variable | same |
 | tokenizer packs | `hyper-lab\packs\<name>\tokenizer` | `hyper-lab/packs/<name>/tokenizer` |
@@ -242,8 +242,8 @@ Use these paths when you check or report. Do not invent a different one.
 | backups | `hyper-lab\backup\` | `hyper-lab/backup/` |
 | run configs | `hyper-lab\run\*.json` | `hyper-lab/run/*.json` |
 
-`LAB_HOME` wins over the default data folder on both systems. The venv is never inside the
-repository.
+`LAB_HOME` wins over the default data folder on both systems. The venv lives in the package, in
+`hyper-lab\venv` or `hyper-lab/venv`, and is never inside the repository.
 
 ## Step 5: prepare the lab, and leave it working
 

@@ -19,7 +19,7 @@ build setting.
 
 1. Install Python 3.11 or newer, the NVIDIA driver, and the CUDA toolkit for your card.
 2. Double-click `hyper_lab.bat`. The lab creates its Python environment on the first run, about
-   210 MB in `%LOCALAPPDATA%\HyperStrata\venv`; it needs network once.
+   210 MB in `hyper-lab\venv` beside `dev`; it needs network once.
 3. Go to the Build tab. The facts line shows the card, the lane and the toolkit.
 4. Press `B` to build. The log fills with configure and build lines.
 5. When it ends, the row says the engine is installed, and `build\hyper.exe` is the file in use.

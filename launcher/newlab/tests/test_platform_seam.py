@@ -133,20 +133,24 @@ def test_the_settings_launcher_path_exists_on_this_tree() -> None:
 
 
 def test_the_venv_folder_is_the_one_the_entry_script_creates() -> None:
-    windows = platform.venv_dir(
+    """The venv lives in the package: <lab home>/venv, beside dev. LAB_HOME wins."""
+    workspace = NEWLAB_DIR.parents[2]
+    default = platform.venv_dir(platform.WINDOWS, {})
+    assert default == workspace / "hyper-lab" / "venv"
+    assert platform.venv_dir(platform.LINUX, {}) == workspace / "hyper-lab" / "venv"
+    override = platform.venv_dir(platform.WINDOWS, {"LAB_HOME": r"D:\portable"})
+    assert override == Path(r"D:\portable") / "venv"
+
+    # The profile path is kept only for a read-only package.
+    assert platform.venv_fallback_dir(
         platform.WINDOWS, {"LOCALAPPDATA": r"C:\Users\me\AppData\Local"}
-    )
-    assert windows == Path(r"C:\Users\me\AppData\Local") / "HyperStrata" / "venv"
-    linux = platform.venv_dir(platform.LINUX, {"XDG_DATA_HOME": "/data"})
-    assert linux == Path("/data/hyperstrata/venv")
-    macos = platform.venv_dir(platform.MACOS, {"HOME": "/Users/me"})
-    assert macos == Path("/Users/me") / ".local" / "share" / "hyperstrata" / "venv"
+    ) == Path(r"C:\Users\me\AppData\Local") / "HyperStrata" / "venv"
 
     launcher = NEWLAB_DIR.parents[1] / "launcher"
     bat = (launcher / "newlab.bat").read_text(encoding="utf-8")
     sh = (launcher / "newlab.sh").read_text(encoding="utf-8")
-    assert r"%LOCALAPPDATA%\HyperStrata\venv" in bat
-    assert "${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv" in sh
+    assert "hyper-lab" in bat and "LAB_HOME" in bat
+    assert "hyper-lab" in sh and "LAB_HOME" in sh
 
 
 def test_the_shim_folder_honours_xdg_bin_home() -> None:

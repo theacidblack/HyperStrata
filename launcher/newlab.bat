@@ -1,13 +1,18 @@
 @echo off
 rem HyperStrata lab - Windows entry. No PowerShell, no admin rights.
-rem Creates a venv outside the repository on first run, then starts the Textual app.
+rem Creates a venv inside the extracted folder on first run, then starts the Textual app.
 setlocal EnableExtensions
 chcp 65001 >nul 2>&1
 set "PYTHONUTF8=1"
 set "HERE=%~dp0newlab"
-set "VENV=%LOCALAPPDATA%\HyperStrata\venv"
-rem v2 adds the server requirements: the lab runs serve/server.py with this venv.
-set "MARKER=%VENV%\.hyperstrata-lab-v2"
+
+rem The venv lives beside dev, inside the package: <lab home>\venv. LAB_HOME wins.
+rem Nothing important stays on the system drive, and deleting the package deletes the venv.
+set "LABHOME=%~dp0..\..\hyper-lab"
+if defined LAB_HOME set "LABHOME=%LAB_HOME%"
+for %%I in ("%LABHOME%") do set "LABHOME=%%~fI"
+set "VENV=%LABHOME%\venv"
+set "FALLBACK=%LOCALAPPDATA%\HyperStrata\venv"
 set "PY="
 
 py -3 -c "import sys; raise SystemExit(sys.version_info < (3, 11))" >nul 2>&1
@@ -27,13 +32,24 @@ if not defined PY (
 )
 
 if not exist "%VENV%\Scripts\python.exe" (
-  %PY% -m venv "%VENV%"
-  if errorlevel 1 (
-    echo hyper lab: could not create the Python environment at "%VENV%".
-    if not defined LAB_NO_PAUSE pause
-    exit /b 1
+  %PY% -m venv "%VENV%" 2>nul
+  if not exist "%VENV%\Scripts\python.exe" (
+    rem A read-only package folder: fall back to the profile, and say so once.
+    set "VENV=%FALLBACK%"
+    echo hyper lab: the package folder is read-only, so the Python environment goes to "%VENV%".
+    if not exist "%VENV%\Scripts\python.exe" (
+      %PY% -m venv "%VENV%"
+      if errorlevel 1 (
+        echo hyper lab: could not create the Python environment at "%VENV%".
+        if not defined LAB_NO_PAUSE pause
+        exit /b 1
+      )
+    )
   )
 )
+
+rem v2 adds the server requirements: the lab runs serve/server.py with this venv.
+set "MARKER=%VENV%\.hyperstrata-lab-v2"
 
 if not exist "%MARKER%" (
   "%VENV%\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r "%~dp0..\requirements.txt"

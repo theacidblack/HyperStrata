@@ -33,8 +33,8 @@ Close and reopen the terminal after installing, so `PATH` is current. Then open 
 
 From the `dev` tree, double-click `hyper_lab.bat`. On Linux run `chmod +x hyper_lab.sh` once if the
 executable bit was lost, then `./hyper_lab.sh`. The first run creates a private Python environment
-before the window appears: about 210 MB, at `%LOCALAPPDATA%\HyperStrata\venv` on Windows and at
-`${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv` on Linux. It needs network once and usually
+before the window appears: about 210 MB, in `hyper-lab\venv` on Windows and `hyper-lab/venv` on Linux.
+It needs network once and usually
 takes a few minutes; the console prints nothing while it works.
 
 The lab opens on a short first-start checklist with its own keys: press `b` to build, `e` for the

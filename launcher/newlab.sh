@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # HyperStrata lab - Linux and macOS entry. No PowerShell.
-# Creates a venv outside the repository on first run, then starts the same Textual app.
+# Creates a venv inside the extracted folder on first run, then starts the same Textual app.
 set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)/newlab"
-VENV="${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv"
-# v2 adds the server requirements: the lab runs serve/server.py with this venv.
-MARKER="$VENV/.hyperstrata-lab-v2"
+
+# The venv lives beside dev, inside the package: <lab home>/venv. LAB_HOME wins.
+# Nothing important stays on the system drive, and deleting the package deletes the venv.
+if [ -n "${LAB_HOME:-}" ]; then
+    LABHOME="$LAB_HOME"
+else
+    LABHOME="$(cd "$HERE/../../.." && pwd)/hyper-lab"
+fi
+VENV="$LABHOME/venv"
+FALLBACK="${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv"
 
 # Windows shells (Git Bash, MSYS, Cygwin) are not the Linux path: the venv layout differs and the
 # batch file is the right entry there. Point at it instead of building a broken environment.
@@ -38,11 +45,19 @@ fi
 
 if [ ! -x "$VENV/bin/python" ]; then
     if ! "$PY" -m venv "$VENV" 2>/dev/null; then
-        echo "hyper lab: python3 -m venv failed. Install the venv module:" >&2
-        echo "  Debian/Ubuntu: sudo apt install python3-venv" >&2
-        exit 1
+        # A read-only package folder: fall back to the profile, and say so once.
+        VENV="$FALLBACK"
+        echo "hyper lab: the package folder is read-only, so the Python environment goes to $VENV." >&2
+        if [ ! -x "$VENV/bin/python" ] && ! "$PY" -m venv "$VENV" 2>/dev/null; then
+            echo "hyper lab: python3 -m venv failed. Install the venv module:" >&2
+            echo "  Debian/Ubuntu: sudo apt install python3-venv" >&2
+            exit 1
+        fi
     fi
 fi
+
+# v2 adds the server requirements: the lab runs serve/server.py with this venv.
+MARKER="$VENV/.hyperstrata-lab-v2"
 
 if [ ! -f "$MARKER" ]; then
     if ! "$VENV/bin/python" -m pip install --disable-pip-version-check -q \

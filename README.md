@@ -124,8 +124,8 @@ first. Linux always uses Ninja. The lab picks this by itself.
 ### First run
 
 The first `hyper_lab.bat` or `./hyper_lab.sh` creates a private Python environment before the lab
-window appears. It is about 210 MB, at `%LOCALAPPDATA%\HyperStrata\venv` on Windows and at
-`${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv` on Linux. It installs about 35 pinned
+window appears. It is about 210 MB, in `hyper-lab\venv` on Windows and `hyper-lab/venv` on Linux,
+the folder beside `dev`. It installs about 35 pinned
 packages, so it needs network once and usually takes a few minutes. The console prints nothing
 while it works; on Windows the window can look frozen. Later starts skip this step.
 

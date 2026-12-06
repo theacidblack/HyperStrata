@@ -24,6 +24,10 @@ WINDOWS = "windows"
 LINUX = "linux"
 MACOS = "macos"
 
+# The package root: platform.py is dev/launcher/newlab/hyperlab/platform.py, so the folder that
+# holds dev is four levels up.  The lab home and its venv sit beside dev, not inside the worktree.
+_WORKSPACE_ROOT = Path(__file__).resolve().parents[4]
+
 
 def _host(host: str | None) -> str:
     if host is None:
@@ -82,9 +86,27 @@ def engine_buildable(host: str | None = None) -> bool:
 
 
 def venv_dir(host: str | None = None, env: dict[str, str] | None = None) -> Path:
-    """The lab's Python venv, outside the repository.
+    """The lab's Python venv, inside the package and outside the repository.
 
-    The entry scripts create exactly this folder, so the lab must use it too:
+    The venv lives beside ``dev`` in the extracted folder: ``<lab home>/venv``.
+    That folder is one level above the git worktree, so a package can move or
+    be deleted whole and nothing important stays on the system drive.
+    ``LAB_HOME`` wins, the same rule as the rest of the lab data.
+
+    The entry scripts create exactly this folder, so the lab must use it too.
+    A folder that cannot be written (a read-only package) falls back to
+    :func:`venv_fallback_dir`; the entry script prints one line when it does.
+    """
+    values = os.environ if env is None else env
+    override = str(values.get("LAB_HOME", "") or "").strip()
+    home = Path(override).expanduser() if override else _WORKSPACE_ROOT / "hyper-lab"
+    return home / "venv"
+
+
+def venv_fallback_dir(host: str | None = None, env: dict[str, str] | None = None) -> Path:
+    """The profile venv, used only when the package folder cannot be written.
+
+    This is the old location, kept so a read-only package still starts:
     ``%LOCALAPPDATA%\\<product>\\venv`` on Windows, and
     ``${XDG_DATA_HOME:-~/.local/share}/hyperstrata/venv`` on Linux and macOS.
     """
@@ -299,6 +321,7 @@ __all__ = [
     "process_group_kwargs",
     "user_bin_dir",
     "venv_dir",
+    "venv_fallback_dir",
     "venv_python",
     "vision_name",
 ]

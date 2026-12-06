@@ -18,8 +18,8 @@ backups. It is not inside the tree.
    Keeping the same parent keeps `hyper-lab` in place, so the catalog, settings, presets and packs
    survive.
 3. If `requirements.txt` changed, delete the private Python environment and let the lab rebuild it:
-   - Windows: `%LOCALAPPDATA%\HyperStrata\venv`
-   - Linux: `${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv`
+   the `hyper-lab\venv` folder on Windows, or `hyper-lab/venv` on Linux and macOS, beside the tree.
+   `LAB_HOME` moves it with the rest of the lab data.
 
    The next start downloads the packages again, about 210 MB, and needs network once.
 4. Start the lab. If the model catalog is empty, the tree now sits in a different parent. Copy the
@@ -72,9 +72,7 @@ The two folders that must move together are the tree and `hyper-lab` beside it.
    same parent. If you move only the tree, the catalog, settings and packs stay behind and look
    lost.
 3. Delete the old private Python environment. It records absolute paths and is not reliable after a
-   move.
-   - Windows: `%LOCALAPPDATA%\HyperStrata\venv`
-   - Linux: `${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv`
+   move. It is the `hyper-lab\venv` folder on Windows, or `hyper-lab/venv` on Linux and macOS.
 4. Start the lab from the new place. The first start rebuilds the environment, about 210 MB.
 5. If you installed the `hyperlab` command, press `P` twice in Settings, or run
    `powershell -ExecutionPolicy Bypass -File tools\install-hyperlab.ps1` on Windows. The shim points
@@ -91,9 +89,8 @@ Two copies on disk are allowed. Two running labs are not supported.
 
 - Every lab launcher uses port 8080. The lab has no port control, so a second lab cannot start a
   model while the first server runs.
-- Both copies share one private Python environment: `%LOCALAPPDATA%\HyperStrata\venv` on Windows,
-  `${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv` on Linux. A package change in one affects
-  the other.
+- Each copy has its own private Python environment in its own `hyper-lab`, so a package change in
+  one copy does not affect the other.
 - Each parent folder gets its own `hyper-lab`, so two copies in different parents have separate
   catalogs and settings.
 
@@ -109,7 +106,7 @@ Stop the model with `X` and quit with `Q` first. Then remove these, in this orde
 | what | where | safe to delete? |
 | --- | --- | --- |
 | the `hyperlab` command | `%LOCALAPPDATA%\HyperStrata\bin\hyperlab.bat` or `hyperlab.cmd`, plus its user PATH entry | yes; Settings `P` twice, or `tools\install-hyperlab.ps1 -Uninstall`, removes it |
-| the private Python | `%LOCALAPPDATA%\HyperStrata\venv` | yes, about 210 MB; the next start rebuilds it |
+| the private Python | `hyper-lab\venv` beside the tree | yes, about 210 MB; the next start rebuilds it |
 | lab data | `hyper-lab` beside the tree: catalog, settings, presets, run configs, packs, logs, backups, updates | yes, but the catalog and settings are lost |
 | build output | `build`, `build-hyper*`, `build-vision` inside the tree | yes; a rebuild recreates them |
 | the program | the folder that holds `hyper_lab.bat` | yes |
@@ -120,7 +117,7 @@ Stop the model with `X` and quit with `Q` first. Then remove these, in this orde
 | what | where | safe to delete? |
 | --- | --- | --- |
 | the `hyperlab` command | `~/.local/bin/hyperlab` | yes; Settings `P` twice removes it |
-| the private Python | `${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv` | yes, about 210 MB; the next start rebuilds it |
+| the private Python | `hyper-lab/venv` beside the tree | yes, about 210 MB; the next start rebuilds it |
 | lab data | `hyper-lab` beside the tree | yes, but the catalog and settings are lost |
 | build output | `build`, `build-hyper*`, `build-vision` inside the tree | yes; a rebuild recreates them |
 | the program | the tree that holds `hyper_lab.sh` | yes |

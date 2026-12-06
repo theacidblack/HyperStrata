@@ -111,7 +111,7 @@ folders need write rights.
 2. If Windows shows a blue "Windows protected your PC", press **More info**, then **Run anyway**.
    This is normal for a downloaded script.
 3. The first run creates a private Python environment before the window opens. It is about 210 MB,
-   in `%LOCALAPPDATA%\HyperStrata\venv`. It downloads about 35 pinned packages, so it needs network
+   in `hyper-lab\venv` beside `dev`. It downloads about 35 pinned packages, so it needs network
    once and usually takes a few minutes. The console prints nothing while it works. Later starts
    skip this step.
 4. A full-window terminal opens on a short first-start checklist. Its keys are on screen:
@@ -125,7 +125,7 @@ folders need write rights.
 When the build succeeds, the page says the engine is installed. On the first start the lab then
 opens the model folder step itself.
 
-The `t` key is not needed for the normal path. It creates a second Python under `hyper-lab\venv`,
+The `t` key is not needed for the normal path. It makes a separate Python for the offline checks,
 which the server does not use.
 
 ## Step 8. Get a model file
@@ -213,7 +213,7 @@ background.
 | the engine | `build\hyper.exe` inside that folder |
 | the build folders | `build-hyper*` inside that folder |
 | your models | the folder you chose in step 9 |
-| the private Python | `%LOCALAPPDATA%\HyperStrata\venv`, about 210 MB |
+| the private Python | `hyper-lab\venv`, about 210 MB, beside `dev` |
 | logs, run configs, tokenizer packs, settings, engine backups | a folder named `hyper-lab` beside the folder that holds `hyper_lab.bat` |
 
 ## If something goes wrong

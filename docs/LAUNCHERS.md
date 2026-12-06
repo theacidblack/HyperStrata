@@ -39,8 +39,7 @@ A hand-written launcher is the same pair: a JSON config and a start script. On L
 keeps its name and ends in `.sh`. Use the sections below when you write one by hand.
 
 The commands below need the server's Python packages. Use the lab's own environment,
-`%LOCALAPPDATA%\HyperStrata\venv\Scripts\python.exe` on Windows or
-`${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv/bin/python` on Linux, or install
+`hyper-lab\venv\Scripts\python.exe` on Windows or `hyper-lab/venv/bin/python` on Linux, or install
 `requirements.txt` into the Python you use.
 
 ## Canonical launcher per arch

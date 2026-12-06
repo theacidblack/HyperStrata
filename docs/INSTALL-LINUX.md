@@ -125,7 +125,7 @@ chmod +x hyper_lab.sh
 The `chmod` is only needed when a copy lost the executable bit.
 
 The first run creates a private Python environment before the lab window appears. It is about
-210 MB, at `${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv`. It installs about 35 pinned
+210 MB, in `hyper-lab/venv` beside the tree. It installs about 35 pinned
 packages, so it needs network once and usually takes a few minutes. The console prints nothing
 while it works. Later starts skip this step. To force a clean package install later, delete that
 folder and start the lab again.
@@ -186,7 +186,7 @@ PENDING.
 | the engine | `build/hyper` inside that folder |
 | the build folders | `build-hyper*` inside that folder |
 | your models | the folder you chose in step 7 |
-| the private Python | `${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv`, about 210 MB |
+| the private Python | `hyper-lab/venv`, about 210 MB; `LAB_HOME` moves it |
 | logs, run configs, packs, settings, engine backups | `hyper-lab` beside the tree; `LAB_HOME` moves it |
 | the optional `hyperlab` command | `~/.local/bin/hyperlab` |
 

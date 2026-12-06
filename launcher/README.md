@@ -31,8 +31,8 @@ the repository:
 
 | OS | venv folder |
 | --- | --- |
-| Windows | `%LOCALAPPDATA%\HyperStrata\venv` |
-| Linux and macOS | `$XDG_DATA_HOME/hyperstrata/venv`, or `~/.local/share/hyperstrata/venv` |
+| Windows | `hyper-lab\venv` |
+| Linux and macOS | `hyper-lab/venv` |
 
 That folder holds the server packages from the repository `requirements.txt` and the UI packages
 from `newlab/requirements.txt`. The lab starts `serve/server.py` with this same interpreter, so the

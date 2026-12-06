@@ -109,3 +109,43 @@ dist-hip/
 # workspace-only lab bench files: a copy here must never be committed
 /launcher/lab/bench.ps1
 /launcher/lab/bench.config.json
+
+# Linux and macOS engine binaries and libraries (the Windows ones are covered above)
+*.so
+*.a
+*.dylib
+/hyper
+
+# partial and archive downloads
+*.part
+*.tar.gz
+*.tar.xz
+
+# never a secret
+.env
+.env.*
+*.pem
+*.key
+
+# OS noise
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# editor and temporary files
+*.bak
+*.tmp
+*.swp
+
+# other model formats
+*.pt
+*.pth
+
+# local scratch
+/scratch/
+/local/
+/tmp/
+
+# every warm-start file, not only strata-* above
+*.warm-start
+*.warm-start-*.bin

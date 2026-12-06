@@ -6676,3 +6676,56 @@ class VisionCpuPlacement(unittest.TestCase):
             self.assertIn("the last cores the model does not use", out.getvalue())
         finally:
             shutil.rmtree(v.dir, ignore_errors=True)
+
+
+class RequestLineWithoutAnEngineLog(unittest.TestCase):
+    """The Server page reads one line per finished request out of the run's logs.
+
+    With both log switches off (the default) the engine writes no log, so nothing ever
+    wrote that line: the page showed no requests at all and no run was recorded.  The
+    server writes it itself now, in the words engine_service.echo_requests uses.
+    """
+
+    def test_a_finished_request_writes_its_own_line_with_no_engine_log(self):
+        tok = ByteTokenizer()
+        engine = DoneLineEngine(tok, "</think>\n\nok", max_context=CTX,
+                                done_lines=["DONE 4 20 40.0 30.0 stop 3 5 0 60 100 0 0 0.0 20 25"])
+        self.assertFalse(getattr(engine, "log_path", None), "the mock keeps no engine log")
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            list(svc.run(tok.encode("hi"), False, None, 10, {}, threading.Event()))
+        text = out.getvalue()
+        self.assertIn("[hyper] request prompt", text)
+        self.assertIn("prefill", text)
+        self.assertIn("tok/s", text)
+        self.assertIn("decode", text)
+
+
+class LoopingOwnToolIsNotOffered(unittest.TestCase):
+    """The 2026-12-06 pi loop was a *client* MCP tool (blender): run_with_mcp never ran it, so its guard never
+    fired.  The server's only lever is the offer: a tool whose exact call already came back three times is not
+    put in front of the model again, so the next answer is words."""
+
+    def test_a_tool_answered_three_times_is_dropped_from_the_offer(self):
+        from serve.server import looping_tools
+        tools = [{"name": "mcp__blender", "parameters": {}}, {"name": "read_file", "parameters": {}}]
+        history = [{"role": "user", "content": "go"}]
+        for i in range(3):
+            history.append({"role": "assistant", "content": "",
+                            "tool_calls": [{"id": f"c{i}", "function": {"name": "mcp__blender",
+                                                                       "arguments": '{"action": "status"}'}}]})
+            history.append({"role": "tool", "tool_call_id": f"c{i}", "content": "error: validation failed"})
+        kept = [t["name"] for t in looping_tools(history, tools)]
+        self.assertEqual(kept, ["read_file"])
+
+    def test_a_tool_with_new_arguments_is_still_offered(self):
+        from serve.server import looping_tools
+        tools = [{"name": "read_file", "parameters": {}}]
+        history = [{"role": "user", "content": "go"}]
+        for i in range(3):
+            history.append({"role": "assistant", "content": "",
+                            "tool_calls": [{"id": f"c{i}", "function": {"name": "read_file",
+                                                                       "arguments": json.dumps({"path": f"f{i}"})}}]})
+            history.append({"role": "tool", "tool_call_id": f"c{i}", "content": "ok"})
+        self.assertEqual([t["name"] for t in looping_tools(history, tools)], ["read_file"])

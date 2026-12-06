@@ -54,6 +54,19 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertIn('Solve this unchanged task', self.tok.decode(prompt))
         self.assertNotIn('</think>', self.tok.decode(prompt))
 
+    def test_qwen4_short_effort_line_is_recovered(self):
+        """Qwen4 writes 'Reasoning effort is set to xhigh.', not the long xhigh sentence."""
+        ids = self.tok.encode('<|im_start|>system\nReasoning effort is set to xhigh.'
+                              '<|im_end|>\n<|im_start|>user\nKeep me<|im_end|>\n'
+                              '<|im_start|>assistant\n', parse_special=True)
+        generated = self.tok.encode('partial thought', parse_special=False)
+        prompt = focused_recovery_prompt(self.tok, ids, generated)
+        self.assertIsNotNone(prompt)
+        text = self.tok.decode(prompt)
+        self.assertIn('Reasoning effort is set to low.', text)
+        self.assertIn('Keep me', text)
+        self.assertEqual(prompt[-len(generated):], generated)
+
     def run_case(self, enabled):
         engine = RecordingEngine(self.tok, [self.loop,
             'I have verified the solution.\n</think>\nComplete solution.'])

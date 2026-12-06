@@ -260,6 +260,25 @@ def focused_recovery_prompt(tok, ids, generated):
     for i in range(len(head) - len(old) + 1):
         if head[i:i + len(old)] == old:
             return ids[:i] + new + ids[i + len(old):] + list(generated)
+    # Qwen4's template says the short line "Reasoning effort is set to <effort>." (chat_template.jinja), not
+    # the xhigh sentence above.  Replace that one word and keep the rest of the sentence's tokens.
+    short = tok.encode("Reasoning effort is set to ", parse_special=False)
+    if not short:
+        return None
+    for i in range(len(head) - len(short) + 1):
+        if head[i:i + len(short)] != short:
+            continue
+        j = i + len(short)
+        n = 0
+        while j + n < len(head) and n < 24 and "." not in tok.decode(head[j:j + n + 1]):
+            n += 1
+        if j + n >= len(head):
+            continue
+        segment = tok.decode(head[j:j + n + 1])
+        fixed = re.sub(r"(?i)\b(xhigh|high|medium|low)\b", "low", segment, count=1)
+        if fixed == segment:
+            continue
+        return ids[:j] + tok.encode(fixed, parse_special=False) + ids[j + n + 1:] + list(generated)
     return None
 
 
@@ -3426,9 +3445,23 @@ class Service:
                             self.latencies.observe(ft0 - started if ft0 else None, n,
                                                    (last.get("decode_ms") or 0.0) / 1000, time.time() - started)
                             fresh = getattr(self.engine, "last", None)
+                            timings = None
                             if fresh is not None and fresh is not before:      # the engine's clock for THIS request
                                 timings = request_timings(seen, n, last)
                                 self.last_timings = dict(timings, at=int(time.time())) if timings else None
+                            # The Server page reads one line per finished request out of the run's logs.  When the
+                            # engine log is off (the default), nothing else writes that line: the page showed no
+                            # requests at all, only the engine's own log ever had them.  Write it here, in the same
+                            # words engine_service.echo_requests uses, so the page records every request either way.
+                            if timings and not console.rich() and not getattr(self.engine, "log_path", None):
+                                print("[hyper] request prompt %s cached %s output %s prompt_read %.0f ms total %.0f ms "
+                                      "prefill %s tok/s decode %s tok/s%s" % (
+                                          seen, timings["cache_n"], n, timings["prompt_ms"],
+                                          timings["prompt_ms"] + timings["predicted_ms"],
+                                          timings["prompt_per_second"] or "-",
+                                          timings["predicted_per_second"] or "-",
+                                          (", drafts accepted %s of %s" % (timings["draft_n_accepted"], timings["draft_n"])
+                                           if timings.get("draft_n") else "")), flush=True)
                             self.last_request_at = time.time()
                             now = time.time()
                             el = now - st.get("started", now)
@@ -3556,13 +3589,138 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 def mcp_call_key(call) -> tuple[str, str]:
     """An MCP call's identity for the repeat guard: its name and its arguments, order and spacing ignored.
 
-    The model can write the same keys in another order; that is still the same call.  A value that does not
-    serialise (it never comes from a parsed tool block) falls back to its repr, so the guard still counts it."""
+    The in-request guard and the transcript guard both key on this, so a call a client repeats across requests
+    meets the same key the round before it made.  A value that does not serialise (it never comes from a parsed
+    tool block) falls back to its repr."""
+    return str(call.name), _args_key(call.arguments)
+
+
+def mcp_calls_in_history(messages) -> dict[tuple[str, str], int]:
+    """How many times each MCP call already ran in this conversation: {(name, arguments): count}.
+
+    An MCP client sends every round as a fresh request carrying the whole transcript, so round 4's repeat of
+    round 3 never meets round 3 inside one call to run_with_mcp: the loop survives every per-request guard and the
+    client hangs.  Reading the transcript back is what lets the guard see the loop the user sees.
+
+    Only calls a tool message really answered count.  A call with no answer never ran here (the client's own tools
+    end the turn instead).  An answer that is an error counts too: the 2026-12-06 pi session looped because the
+    model wrote `{"action": "status"}` against a blender schema that wanted `{"tool": ...}`, every call came back
+    `Validation failed`, the guard skipped every one of them as "not a repeat", and the turn never ended.  A model
+    that keeps retrying one broken call is exactly the loop this guard exists to stop."""
+    counts: dict[tuple[str, str], int] = {}
+    if not messages:
+        return counts
+    answers: dict[str, str] = {}                  # call id -> its tool message's text
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "tool":
+            continue
+        text = message.get("content")
+        if isinstance(text, list):
+            text = " ".join(str(p.get("text") or "") for p in text if isinstance(p, dict))
+        answers[str(message.get("tool_call_id") or "")] = str(text or "")
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or ():
+            if not isinstance(call, dict):
+                continue
+            fn = (call or {}).get("function")
+            if not isinstance(fn, dict):
+                continue
+            answer = answers.get(str((call or {}).get("id") or ""))
+            if answer is None:
+                continue
+            key = (str(fn.get("name") or ""), _args_key(fn.get("arguments")))
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _args_key(arguments) -> str:
+    """A call's arguments as the guard's key text: JSON with sorted keys when it parses, else the raw text."""
+    if isinstance(arguments, str):
+        try:
+            return json.dumps(json.loads(arguments), sort_keys=True, ensure_ascii=False)
+        except ValueError:
+            return arguments
     try:
-        args = json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)
+        return json.dumps(arguments, sort_keys=True, ensure_ascii=False)
     except (TypeError, ValueError):
-        args = repr(call.arguments)
-    return call.name, args
+        return repr(arguments)
+
+
+FAILED_TOOL_ANSWER = re.compile(
+    r"^\s*(error|failed|failure|invalid|refused|rejected)\b"
+    r"|validation failed|failed to connect|not listening|fetch failed"
+    r"|does not appear to speak mcp|is not a valid",
+    re.IGNORECASE,
+)
+
+
+def _answer_key(message: dict) -> tuple:
+    """An assistant answer as one comparable key: its text and every call it wrote."""
+    calls = tuple(sorted(
+        (str((call.get("function") or {}).get("name") or ""),
+         _args_key((call.get("function") or {}).get("arguments")))
+        for call in message.get("tool_calls") or () if isinstance(call, dict)
+    ))
+    return (str(message.get("content") or "").strip(), calls)
+
+
+def stuck_in_a_loop(messages) -> bool:
+    """True when the conversation tail is a tool loop that must end in words.
+
+    Two shapes, both seen on 2026-12-06 with Qwen4:
+    * the same answer twice in a row - the model copies itself verbatim instead of
+      reading the new tool result, so the next round cannot go anywhere else;
+    * three failed tool answers in a row - each error feeds the next attempt
+      (blender validation, a dead MCP server) and the turn never ends.
+
+    Only the tail counts: a failure early in a long session is normal work.
+    """
+    answers = [m for m in messages or []
+               if isinstance(m, dict) and m.get("role") == "assistant"]
+    if len(answers) >= 2 and _answer_key(answers[-1]) == _answer_key(answers[-2]):
+        return True
+    failed = 0
+    for message in reversed(messages or []):
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role == "tool":
+            text = message.get("content")
+            if isinstance(text, list):
+                text = " ".join(str(p.get("text") or "") for p in text if isinstance(p, dict))
+            if FAILED_TOOL_ANSWER.search(str(text or "")):
+                failed += 1
+                if failed >= 3:
+                    return True
+            else:
+                return False
+        elif role in ("assistant", "system"):
+            continue
+        else:
+            break
+    return False
+
+
+def looping_tools(messages, tools) -> list:
+    """The request's own tools whose exact call already came back three times in this conversation.
+
+    The 2026-12-06 pi loop was a *client* MCP tool: the blender proxy ran it, so run_with_mcp never saw a
+    call and the guard above never fired.  The one place the server can end such a loop is the offer: a tool
+    the model has already called three times with the same arguments is not put in front of it again, so the
+    next answer is words.  Only an exact repeat counts; the same tool with new arguments is not a loop.
+
+    A stuck tail (see ``stuck_in_a_loop``) drops every tool, not just one: a model that
+    copies its own answer or keeps retrying failed calls will not leave the loop while
+    any tool is still offered."""
+    if stuck_in_a_loop(messages):
+        return []
+    counts = mcp_calls_in_history(messages)
+    looping = {name for (name, _args), n in counts.items() if n >= 3}
+    if not looping:
+        return tools
+    return [t for t in tools or [] if str(t.get("name") or "") not in looping]
 
 
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
@@ -3578,9 +3736,16 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 
     A model that is looping writes the same call again and again.  The third identical (name, arguments) in this
     request is not run: it becomes one error result and the turn stops, instead of the same tool being read for a
-    fourth, fifth and twentieth time."""
+    fourth, fifth and twentieth time.
+
+    The history is read too.  An MCP client (pi, the web app) sends each round as its own request with the whole
+    conversation, so the per-request guard above never sees round 4 as round 3's repeat: the client's own loop is
+    the one that hangs, and it hangs forever.  A call that already came back in this conversation is therefore
+    counted from the transcript as well, and the third copy stops the turn the same way.  A call whose answer is a
+    tool error is not a repeat: a client that retries a broken tool once more is doing something else."""
     max_rounds = int(hub.settings["max_rounds"])
-    total, rounds, done, seen = 0, 0, None, {}
+    total, rounds, done = 0, 0, None
+    seen = mcp_calls_in_history(messages)
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
@@ -4654,6 +4819,7 @@ def make_handler(svc: Service):
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req, svc.template.effort)
             self._no_local_images(messages)
+            tools = looping_tools(messages, tools)   # a call already answered three times is not offered again
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # a bad value is a 400 before anything is sent
@@ -4827,6 +4993,7 @@ def make_handler(svc: Service):
             responses_api.check_request(req)
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
+            tools = looping_tools(messages, tools)   # a call already answered three times is not offered again
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()},
                                               svc.template.effort)
             try:
@@ -4901,6 +5068,7 @@ def make_handler(svc: Service):
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked,
                                                         svc.template.effort)
             self._no_local_images(messages)
+            tools = looping_tools(messages, tools)   # a call already answered three times is not offered again
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "any" / {"type": "tool", "name": N}

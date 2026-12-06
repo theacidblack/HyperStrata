@@ -51,6 +51,7 @@ ARG_FIELD_PAIRS: dict[str, str] = {
     "--stage-ahead": "stage_ahead",
     "--stage-read-mib": "stage_read_mib",
     "--cpu-share": "cpu_share",
+    "--idx-kv": "idx_kv",
 }
 
 # preset field name -> flag name, as New-ModelFlags reads a template
@@ -90,6 +91,7 @@ _TEMPLATE_FIELDS: dict[str, str] = {
     "stage_ahead": "--stage-ahead",
     "stage_read_mib": "--stage-read-mib",
     "cpu_share": "--cpu-share",
+    "idx_kv": "--idx-kv",
     "temp": "--temperature",
     "top_k": "--top-k",
     "top_p": "--top-p",
@@ -367,6 +369,7 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
         "--loop-bf16": "off",
         "--ple-cache-mb": "",
         "--qsa-top": "",
+        "--idx-kv": "q4_0",
         "--temperature": "",
         "--top-k": "",
         "--top-p": "",
@@ -465,7 +468,10 @@ def apply_caps(row: dict[str, Any], mapping: dict[str, str]) -> bool:
     if draft_model:
         want_draft, want_mtp = "on", "off"
     elif caps.mtp:
-        want_draft, want_mtp = "off", "on"
+        # The file's block makes MTP the default, never an order.  A row the owner set to off keeps it:
+        # the engine runs one row a pass then (--mtp off), which is slower on this family but is their call.
+        want_draft = "off"
+        want_mtp = "off" if mapping.get("--mtp") == "off" else "on"
     else:
         want_draft, want_mtp = "off", "off"
     # A family whose MTP drafter has not landed keeps its block off even when the file carries one.

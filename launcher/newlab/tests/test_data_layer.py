@@ -200,11 +200,19 @@ def test_apply_caps_follows_the_file(tmp_path: Path) -> None:
 
     with_mtp = write_gguf(tmp_path / "Qwen-MTP.gguf", "qwen35moe", nextn=1)
     row = {"arch": "qwen35moe", "family": "qwen36", "gguf": str(with_mtp)}
-    mapping = {"--mtp": "off", "--draft": "on", "--draft-vocab": ""}
+    mapping = {"--mtp": "on", "--draft": "on", "--draft-vocab": ""}
     assert args.apply_caps(row, mapping) is True
     assert mapping["--mtp"] == "on"
     assert mapping["--draft"] == "off"
     assert mapping["--draft-vocab"] == "131072"
+
+    # The file decides the default, not the owner's switch: an explicit off survives a save.
+    row = {"arch": "qwen35moe", "family": "qwen36", "gguf": str(with_mtp)}
+    mapping = {"--mtp": "off", "--draft": "off", "--draft-vocab": "131072"}
+    assert args.apply_caps(row, mapping) is True
+    assert mapping["--mtp"] == "off"
+    assert mapping["--draft-vocab"] == ""
+    assert row["mtp"] is False
 
     vision = write_gguf(tmp_path / "Clover.gguf", "clover_moe", nextn=0)
     row = {"arch": "clover_moe", "family": "qwen36", "gguf": str(vision), "vision": True}

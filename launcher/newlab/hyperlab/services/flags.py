@@ -269,6 +269,9 @@ FLAG_REGISTRY: tuple[Flag, ...] = (
        minimum=0, maximum=512,
        help="Qwen4: QSA blocks the indexer selects each layer; 0-512, 0 keeps the "
             "engine's default and 512 is the selection buffer's maximum"),
+    _f("--idx-kv", "text", "QWEN4", arch_flags=True, default="q4_0", field="idx_kv",
+       help="Qwen4: the QSA indexer cache storage, q4_0 (default), q8_0 or f16; "
+            "q4_0 is 3.5x smaller than f16 and keeps the same selection arithmetic"),
 
     _f("--temperature", "number", "SAMPLING", default="greedy", field="temp", float_=True, step=0.05,
        help="sampling temperature for --tokens"),

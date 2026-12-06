@@ -83,7 +83,7 @@ CANON: dict[str, dict[str, str]] = {
         "--window": "8",
         "--draft": "off",
         "--mtp": "on",
-        "--mtp-guesses": "4",
+        "--mtp-guesses": "2",
         "--ngram": "on",
         "--ngram-guesses": "7",
         "--ngram-match": "2",
@@ -120,6 +120,9 @@ def test_the_shipped_preset_agrees_with_the_canon() -> None:
         assert fields["ctx"] == 131072, family
         assert fields["kv"] == "q4_0", family
         assert fields["kv_rotate"] is True, family
+        if family == "qwen4":
+            # The QSA indexer cache storage: q4_0 is the shipped default and the unit's own default.
+            assert fields["idx_kv"] == "q4_0", family
         assert fields["batch"] == 1024, family
         assert str(fields["window"]) == canon["--window"], family
         assert fields["draft"] is (canon["--draft"] == "on"), family

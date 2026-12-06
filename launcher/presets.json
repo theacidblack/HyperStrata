@@ -102,12 +102,13 @@
     {
         "family":  "qwen4",
         "name":  "Qwen4 131k",
-        "note":  "Qwen4 35B A3B: q4_0 fused, growable KV, adaptive cache with v2 admission, an eight-row window fed by the repeat lookup (seven guesses) and four MTP guesses; the step is row-independent, so a wide window is the decode lever",
+        "note":  "Qwen4 35B A3B: q4_0 fused, growable KV, adaptive cache with v2 admission, an eight-row window fed by the repeat lookup (seven guesses) and two MTP guesses; measured best depth on the archived session (2026-12-06)",
         "fields":  {
                        "ctx":  131072,
                        "kv":  "q4_0",
                        "kv_whole":  false,
                        "kv_rotate":  true,
+                       "idx_kv":  "q4_0",
                        "temp":  0.6,
                        "top_p":  0.8,
                        "top_k":  20,
@@ -118,7 +119,7 @@
                        "window":  8,
                        "draft":  false,
                        "mtp":  true,
-                       "mtp_guesses":  4,
+                       "mtp_guesses":  2,
                        "ngram":  true,
                        "ngram_guesses":  7,
                        "ngram_match":  2,

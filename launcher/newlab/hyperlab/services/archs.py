@@ -243,12 +243,12 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         ngram_match="2",
         draft_on=False,
         mtp_ready=True,
-        mtp_guesses="4",
+        mtp_guesses="2",
         guess=((r"(?i)qwen4", "qwen4"),),
         blurbs={
             "qwen4": (
                 ": Qwen4 35B A3B, hybrid GDN/attention; "
-                "its own MTP block drafts four tokens a round"
+                "its own MTP block drafts two tokens a round"
             ),
         },
         match_words=("qwen4",),
@@ -257,6 +257,7 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
             "STRATA_QWEN4_QSA": ("qwen4exp",),
             "--ple-cache-mb": ("qwen4exp",),
             "--qsa-top": ("qwen4exp",),
+            "--idx-kv": ("qwen4exp",),
             "--expert-adapt-every": ("qwen4exp",),
             "--expert-hit-target": ("qwen4exp",),
             "--expert-half-min": ("qwen4exp",),
@@ -271,6 +272,7 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
             "STRATA_QWEN4_QSA",
             "--ple-cache-mb",
             "--qsa-top",
+            "--idx-kv",
             "--expert-adapt-every",
             "--expert-hit-target",
             "--expert-half-min",

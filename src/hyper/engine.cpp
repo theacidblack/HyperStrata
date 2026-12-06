@@ -1,6 +1,7 @@
 // src/hyper/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
+#include "env_policy.hpp"
 #include "halves_policy.hpp"
 #include "read_policy.hpp"
 #include "stage_copy.hpp"
@@ -6097,13 +6098,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     moe_pipeline_drain();   // the layer before's posted job, if a caller ever left one: no-op in the ordinary flow
     Clock::time_point t0 = Clock::now();
     const Clock::time_point host0 = t0;
-    // STRATA_ROUTER_SPIN=1 is the A/B for the router fence: poll the event instead of letting the driver block
-    // on it.  A blocking wait that is not already satisfied costs a scheduler quantum on Windows, and this fence
-    // runs once a layer; a poll keeps the thread awake for the microseconds the queue needs.
-    static const bool router_spin = [] {
-        const char* v = std::getenv("STRATA_ROUTER_SPIN");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
+    // The router fence polls its event instead of letting the driver block on it.  A blocking wait that is not
+    // already satisfied costs a scheduler quantum on Windows, and this fence runs once a layer; the poll keeps the
+    // thread awake for the microseconds the queue needs, then yields after 20,000 pauses.  STRATA_ROUTER_SPIN=0 is
+    // the control arm that goes back to the blocking wait.
+    static const bool router_spin = strata::poly::flag_on_by_default(std::getenv("STRATA_ROUTER_SPIN"));
     if (router_spin) {
         for (unsigned long spins = 0; cudaEventQuery((cudaEvent_t) ev_) == cudaErrorNotReady; ++spins) {
             if (spins < 20000ul) {

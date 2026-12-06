@@ -6,23 +6,13 @@
 // STRATA_CACHE_AFTER_ANSWER holds an explicit false value as the control arm.
 #pragma once
 
-#include <cstring>
+#include "env_policy.hpp"
 
 namespace strata::poly {
 
-/// On unless the value is an explicit false word.  Unset, empty, 1, on and true are on.
+/// On unless the value is an explicit false word.  One rule for every default-on arm.
 inline bool cache_after_answer_enabled(const char* value) {
-    if (value == nullptr) return true;
-    char low[8];
-    std::size_t n = 0;
-    for (; value[n] != '\0' && n + 1 < sizeof low; ++n) {
-        const char c = value[n];
-        low[n] = (c >= 'A' && c <= 'Z') ? (char) (c - 'A' + 'a') : c;
-    }
-    low[n] = '\0';
-    if (low[0] == '\0') return true;
-    return !(std::strcmp(low, "0") == 0 || std::strcmp(low, "off") == 0 || std::strcmp(low, "false") == 0 ||
-             std::strcmp(low, "no") == 0);
+    return flag_on_by_default(value);
 }
 
 }  // namespace strata::poly

@@ -511,6 +511,12 @@ if(STRATA_BUILD_TESTS)
   strata_add_suite_test(cache_policy_test tests/core/cache_policy_test.cpp)
   target_include_directories(cache_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
 
+  # the default-on arms: the router fence spin, and the one rule every one of them shares
+  strata_add_suite_test(env_policy_test tests/core/env_policy_test.cpp)
+  target_include_directories(env_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
+  target_compile_definitions(env_policy_test PRIVATE
+                             STRATA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
   # the startup storybook (STRATA_DEV_LOG's DEV_ENV header): fixed key order, spaces folded,
   # unknown for a failed read, STRATA_* sorted, and the same switch as the request line
   # (host only, no GPU, no model; the CUDA half stays out of this target)

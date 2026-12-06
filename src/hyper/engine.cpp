@@ -8486,6 +8486,9 @@ uint64_t win_fnv(const void* p, size_t n) {
 void Engine::win_check(const char* where) {
     const char* v = std::getenv("STRATA_WIN_CHECK");
     if (!v || !*v || *v == '0') return;
+    // The state's own copies run on the card's stream (draft_rows()' last output, keep_step()'s), and this read
+    // is on the default one: a hash taken before they land names neither the window nor the token.
+    ck(cudaStreamSynchronize(cs(st_)), "win_check");
     const size_t sb = state_bytes();
     std::vector<uint8_t> buf(sb);
     save_state(buf.data());
@@ -8516,8 +8519,11 @@ void Engine::window(const int32_t* tokens, int t) {
     const bool timed = t > 1 && !all_cached();
     const bool recorded = std::exchange(recorded_, false);
     // Under a freeze the way is the measured times', not the request's: a frozen answer's sums are the ones its
-    // first token's way gives, whichever way that was.
-    if (timed && !freeze_experts_) halves_ = pick_way(t);
+    // first token's way gives, whichever way that was.  An arch whose halves path is not exact says so
+    // (window_halves()); STRATA_WINDOW_HALVES=1 is the A/B that asks for the halves anyway.
+    static const bool force_halves = std::getenv("STRATA_WINDOW_HALVES") != nullptr;
+    if (!window_halves() && !force_halves) halves_ = false;
+    else if (timed && !freeze_experts_) halves_ = force_halves ? true : pick_way(t);
     const Clock::time_point t0 = Clock::now();
     windowed_ = true;
     snap_bits_ = snap_tokens(t);

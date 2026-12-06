@@ -597,6 +597,11 @@ protected:
     /// state and attention rows from its own sequence (rows_of_, seq_state(), seq_buf()), its position from at_.
     /// Otherwise step() runs the head a row at a time, with the row's sequence bound.
     virtual bool batch_heads() const { return false; }
+    /// A window of two or more tokens may go through the layers in two halves (halves_), the host handing the card
+    /// one half's launches while it computes the other half's experts.  False: the window's tokens go through
+    /// together.  An arch whose per-row recurrent state is written by those launches, and whose halves' enqueue order
+    /// therefore decides the state, says no: the whole path is both exact and, on this rig, not slower.
+    virtual bool window_halves() const { return true; }
     /// read() may take a layer through every call's rows before the next layer does.  False: it takes each call
     /// through the layers in order, which a model whose layers run more than once needs.
     virtual bool reads_by_layer() const { return true; }

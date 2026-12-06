@@ -82,6 +82,12 @@ protected:
     void assign_scratch() override;
     int widest() const override;
     int streams() const override { return 4; }
+    /// The halves path is not exact for this arch.  A window's two halves go through the layers from two host threads
+    /// at once, and the order the launches reach the stream decides when each half's gated delta state is written; the
+    /// state a guess window keeps then depends on timing, and the token after it repeats a word ("one one short
+    /// paragraph").  The whole path is exact and, measured on the archived prompt, not slower: the halves are off.
+    /// STRATA_WINDOW_HALVES=1 forces them back for the A/B.
+    bool window_halves() const override { return false; }
     /// No shift_rows() override: Engine::shift_rows() already moves pos_ and every buffer a row, so this unit
     /// reads the shifted pos() directly.  Adding the shift a second time would run a window's second half at
     /// the wrong RoPE position, KV row and indexer row.

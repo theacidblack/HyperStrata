@@ -968,7 +968,10 @@ class StrataEngine:
             if isinstance(pln, int) and not isinstance(pln, bool) and pln > 0:
                 keys += f" penalty_last_n={pln}"
             else:
-                keys += " penalty_last_n=64"
+                # The engine's own default window is 64 tokens, shorter than most loops: a long
+                # paragraph can cycle with every token outside the window, so no penalty is ever
+                # applied to it.  4096 covers a reply page and costs no memory.
+                keys += " penalty_last_n=4096"
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"

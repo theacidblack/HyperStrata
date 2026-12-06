@@ -70,7 +70,9 @@ class Apply(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 runconfig.apply(CFG, changes)
         with self.assertRaises(ValueError):                              # one bad value: nothing is applied
-            runconfig.apply(CFG, {"fit_max_tokens": True, "sampling.top_k": 0})
+            runconfig.apply(CFG, {"fit_max_tokens": True, "sampling.top_k": 65})
+        cfg, changed = runconfig.apply(CFG, {"sampling.top_k": 0})        # 0 is off, as the engine reads it
+        self.assertEqual((cfg["sampling"]["top_k"], changed), (0, ["sampling.top_k"]))
         with self.assertRaises(ValueError):
             runconfig.apply({**CFG, "vision": {"gpu": True}}, {"lazy_load": True})
 

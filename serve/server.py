@@ -216,6 +216,37 @@ LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-w
 LOOP_HISTORY_WORDS = 30000       # how far back the passages are counted (bounds the cost of a look)
 LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checked for a short period (#1753)
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
+# #606 sees one token repeated; a loop can also cycle a whole phrase (a paragraph, a tool call, a table row).
+# Every LOOP_CYCLE_CHECK ids the tail is checked for a block of at most LOOP_CYCLE_PERIOD ids repeated
+# LOOP_CYCLE_REPEATS times and spanning at least LOOP_CYCLE_MIN ids.  That ends the reply as "length".
+LOOP_CYCLE_PERIOD = 128
+LOOP_CYCLE_REPEATS = 3
+LOOP_CYCLE_MIN = 96
+LOOP_CYCLE_LEAST = 8            # a period shorter than this is too easy to hit by accident (e.g. "abab")
+LOOP_CYCLE_CHECK = 16
+LOOP_RECOVERY_LIMIT = 1          # one resume of a repeated reasoning; after it the cycle guard ends the reply
+
+
+def repeated_cycle(ids, period=LOOP_CYCLE_PERIOD, repeats=LOOP_CYCLE_REPEATS, least=LOOP_CYCLE_MIN):
+    """The length of the shortest block repeated at the end of ids, or 0 when the tail is not a cycle.
+
+    Only whole repeats count, and a single token is left to repeat_stop_tokens.  ``least`` keeps a short
+    block from matching on a handful of ids: it must cover that many ids in total.
+    """
+    n = len(ids)
+    for p in range(LOOP_CYCLE_LEAST, min(period, n) + 1):
+        need = max(repeats, -(-least // p))          # ceil(least / p)
+        span = p * need
+        if span > n:
+            continue
+        block = ids[n - span:n - span + p]
+        if len(set(block)) < 2:
+            continue                                # one token repeated: repeat_stop_tokens' job
+        if any(p % q == 0 and block == block[:q] * (p // q) for q in range(2, p)):
+            continue                                # the block is itself a shorter cycle ("abab")
+        if ids[n - span:] == block * need:
+            return p
+    return 0
 
 
 def reasoning_repeat_coverage(text):
@@ -3052,6 +3083,7 @@ class Service:
                                  call_format=self.call_format, opened=opened)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
+        cycle_len = 0                                   # the period of a repeated phrase, when one ended the reply
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
@@ -3214,6 +3246,13 @@ class Service:
                                 if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
                                     repeated = True     # #606: a degenerate output, not an answer: end it here
                                     break
+                                if n % LOOP_CYCLE_CHECK == 0 and parser.state != "reasoning":
+                                    # Reasoning has its own detector and recovery; the answer and the
+                                    # tool calls had no guard for a phrase cycling, only for one token.
+                                    cycle_len = repeated_cycle(raw_ids)
+                                    if cycle_len:
+                                        repeated = True         # a repeated phrase: degenerate output
+                                        break
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
                                 evs = cut(parser.feed(piece))
@@ -3236,7 +3275,8 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
-                                if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
+                                if (self.reasoning_loop_recovery and recovery_count < LOOP_RECOVERY_LIMIT
+                                        and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
@@ -3390,6 +3430,11 @@ class Service:
                         print(f"[hyper] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
                               f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
                               "strata-<model>.json; remove it to turn this off)", flush=True)
+                    elif repeated and cycle_len:
+                        print(f"[hyper] the reply repeated a phrase of {cycle_len} tokens at {n} tokens: ended "
+                              "as \"length\" (repeat_stop_tokens in strata-<model>.json; 0 turns this off). If a "
+                              "new request with a short prompt does the same, restart the server and report it",
+                              flush=True)
                     elif repeated:
                         print(f"[hyper] the reply repeated one token ({self.tok.decode([run_tok])!r}) "
                               f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "

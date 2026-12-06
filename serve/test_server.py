@@ -1763,8 +1763,10 @@ class SamplingKeys(unittest.TestCase):
         self.assertFalse([k for k in self.keys(turn_at=120) if k.startswith("turn_at=")])   # StrataEngine.turn_key
 
     def test_penalty_window(self):
-        self.assertIn("penalty_last_n=64", self.keys(presence_penalty=1.5))
-        self.assertIn("penalty_last_n=4096", self.keys(repetition_penalty=1.1, penalty_last_n=4096))
+        # A penalty without a window counts over 4096 tokens, not the engine's 64: a long loop's
+        # every token would otherwise sit outside the window and never be penalized.
+        self.assertIn("penalty_last_n=4096", self.keys(presence_penalty=1.5))
+        self.assertIn("penalty_last_n=256", self.keys(repetition_penalty=1.1, penalty_last_n=256))
         self.assertFalse([k for k in self.keys(temperature=0.7) if k.startswith("penalty")])
 
 

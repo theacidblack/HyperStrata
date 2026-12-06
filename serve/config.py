@@ -423,8 +423,8 @@ def clean_shared_defaults(d) -> dict:
             if not number or not 0 < value <= 1:
                 raise ValueError("top_p: 0 < top_p <= 1")
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise ValueError("top_k: an integer 1..64")
+            if not number or value != int(value) or not 0 <= value <= 64:
+                raise ValueError("top_k: an integer 0..64 (0: off, the engine keeps all candidates)")
             value = int(value)
         elif key in ("seed", "max_tokens"):
             if not number or value != int(value) or value <= 0:
@@ -543,8 +543,9 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[hyper] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise SystemExit(f"[hyper] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
+            if not number or value != int(value) or not 0 <= value <= 64:
+                raise SystemExit(f"[hyper] config sampling.top_k={value!r}: the sampled path takes an integer 0..64 "
+                                 f"(0: off, the engine keeps all candidates)")
             out[key] = int(value)
         elif key == "presence_penalty":
             if not number or value < 0:

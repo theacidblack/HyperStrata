@@ -2,7 +2,7 @@
 import threading
 import unittest
 from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
-                          reasoning_repeat_coverage, focused_recovery_prompt)
+                          reasoning_repeat_coverage, focused_recovery_prompt, repeated_cycle)
 
 
 class Tokenizer(ByteTokenizer):
@@ -35,6 +35,19 @@ class ReasoningLoopRecovery(unittest.TestCase):
     def test_repetition_and_novel_work(self):
         self.assertEqual(reasoning_repeat_coverage(' '.join(str(i) for i in range(4000))), 0)
         self.assertGreater(reasoning_repeat_coverage(self.loop), .9)
+
+    def test_a_repeated_phrase_is_a_cycle(self):
+        """The one-token guard cannot see a phrase cycling; repeated_cycle names its length."""
+        phrase = [11, 22, 33, 44, 55, 66, 77, 88]
+        self.assertEqual(repeated_cycle(phrase * 40), 8)
+        self.assertEqual(repeated_cycle(list(range(500))), 0)          # novel work is never a cycle
+        self.assertEqual(repeated_cycle([7] * 500), 0)                 # one token: repeat_stop_tokens' job
+        self.assertEqual(repeated_cycle(phrase * 2 + [1, 2, 3]), 0)    # two repeats are not a loop
+
+    def test_a_cycle_needs_a_whole_repeat(self):
+        block = list(range(40))
+        self.assertEqual(repeated_cycle(block * 3), 40)
+        self.assertEqual(repeated_cycle(block * 2 + [900, 901, 902]), 0)   # two repeats are not a loop
 
     def test_a_loop_written_as_one_long_word(self):
         """#1753: a 24k-digit string cycling an 11-digit pattern is one word to the split and never one token twice."""
@@ -152,7 +165,8 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(len(engine.calls), 1)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
 
-    def test_default_single_token_guard_does_not_detect_passage_loop(self):
+    def test_the_cycle_guard_does_not_cut_reasoning(self):
+        """Reasoning keeps its own detector; the cycle guard watches the answer, not the thought."""
         engine = RecordingEngine(self.tok, [self.loop])
         service = Service(engine, self.tok, None)
         service.answer_room = False      # these cases test the loop guards at the cap itself
@@ -161,6 +175,16 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(events[-1][1]['finish'], 'length')
         self.assertEqual(events[-1][1]['completion_tokens'], 16384)
         self.assertFalse(any(e.kind == 'content' for kind, e in events if kind == 'event'))
+
+    def test_the_cycle_guard_ends_a_repeated_answer(self):
+        """In the answer a phrase cycling is ended; before this only one token repeated was watched."""
+        engine = RecordingEngine(self.tok, ['the same sentence over and over. ' * 200])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        ids = self.tok.encode('<|im_start|>user\nTask<|im_end|>\n<|im_start|>assistant\n', parse_special=True)
+        events = list(service.run(ids, False, [], 16384, {}, threading.Event()))
+        self.assertEqual(events[-1][1]['finish'], 'length')
+        self.assertLess(events[-1][1]['completion_tokens'], 16384)
 
     def test_recovery_is_once_and_never_extends_output_limit(self):
         engine = RecordingEngine(self.tok, [self.loop, self.loop])

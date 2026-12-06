@@ -177,10 +177,15 @@ MODEL_CARD_SAMPLING = {
     # Qwen3.6-35B-A3B: the general-task sets (the card's precise-coding set is temperature 0.6, presence_penalty 0)
     "qwen36": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
                "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
-    # no model-card values are recorded for these families yet, so the request/config value wins
-    "flint": {},
-    "inkling2": {},
-    "qwen4": {},
+    # Flint always reasons and has no thinking switch; Unsloth and Recursive give one set: 1.0 / 0.95 / 20.
+    "flint": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+              "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}},
+    # Inkling 2 Mini: Unsloth's settings are temperature 1.0, top_p 1.0, top_k 0 (off) and min_p 0.
+    "inkling2": {"thinking": {"temperature": 1.0, "top_p": 1.0, "top_k": 0},
+                 "instruct": {"temperature": 1.0, "top_p": 1.0, "top_k": 0}},
+    # Qwen4-35B-A3B: the card's thinking set, and its non-thinking set with the card's presence penalty.
+    "qwen4": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+              "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
 }
 
 

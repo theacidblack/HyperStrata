@@ -3553,6 +3553,18 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
+def mcp_call_key(call) -> tuple[str, str]:
+    """An MCP call's identity for the repeat guard: its name and its arguments, order and spacing ignored.
+
+    The model can write the same keys in another order; that is still the same call.  A value that does not
+    serialise (it never comes from a parsed tool block) falls back to its repr, so the guard still counts it."""
+    try:
+        args = json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        args = repr(call.arguments)
+    return call.name, args
+
+
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
                  mcp_names):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
@@ -3562,9 +3574,13 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 
     `mcp_names`: the MCP tools this request offered; any other call is one of the request's own tools and ends the
     turn as always (the client answers it).  MCP calls written in the same answer are then not run (their results
-    could not reach the model before the client's)."""
+    could not reach the model before the client's).
+
+    A model that is looping writes the same call again and again.  The third identical (name, arguments) in this
+    request is not run: it becomes one error result and the turn stops, instead of the same tool being read for a
+    fourth, fifth and twentieth time."""
     max_rounds = int(hub.settings["max_rounds"])
-    total, rounds, done = 0, 0, None
+    total, rounds, done, seen = 0, 0, None, {}
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
@@ -3599,7 +3615,13 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             break
         rounds += 1
         results = []
+        refused = None
         for c in calls:
+            key = mcp_call_key(c)
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] >= 3:                           # the third identical call: refuse it and stop the turn
+                refused = c
+                break
             s, tool = hub.routes().get(c.name, (None, c.name))
             yield "mcp", {"event": "call", "id": c.id, "name": c.name, "server": s.name if s else None,
                           "tool": tool, "arguments": c.arguments, "round": rounds}
@@ -3629,6 +3651,18 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                   f"{r['ms'] / 1000:.1f} s{' (truncated for the model)' if r['truncated'] else ''}", flush=True)
             results.append(r["text"])
             yield "mcp", {"event": "result", "id": c.id, **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")}}
+        if refused is not None:
+            print(f"[hyper] tool {refused.name}: refused, the same call ran twice in this turn (repeats=3); "
+                  "turn ends", flush=True)
+            yield "mcp", {"event": "result", "id": refused.id, "ok": False, "repeated": True, "chars": 0,
+                          "truncated": False, "ms": 0,
+                          "text": "error: this exact call was already made twice in this turn and was not run again; "
+                                  "the turn stopped instead of running it a third time"}
+            for c in calls[calls.index(refused) + 1:]:
+                yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True, "text": "not run",
+                              "chars": 0, "truncated": False, "ms": 0}
+            done = {**done, "finish": "stop"}
+            break
         if cancel.is_set() or len(results) < len(calls):
             done = {**done, "finish": "cancel"}
             break

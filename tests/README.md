@@ -61,6 +61,10 @@ A compiled test can also be run by `ctest -C Release -L suite`.
 | `core/cpu_pin_list_test.cpp` | `--cpu-threads` and its deprecated alias `--cpu-cores` read a logical processor count, list and ranges, fold duplicates, and refuse an empty value or a processor the process may not use |
 | `core/workers_pipeline_test.cpp` | the CPU experts' pool: `post()` returns while its batch is still running, `join()` waits for every task, a chain runs one stage strictly after another, and `run()` still blocks |
 | `core/stage_plan_test.cpp` | the expert staging path's host plan: a RAM-pool expert is two host copies with the change on (three in the `STRATA_STAGE_AB=0` arm and for a mapped expert), every copy stays inside its chunk with no overlap, one expert moves its gate, up and down exactly once, the fill is 4 to 8 threads, and a kept round is the same layer's same expert set |
+| `core/dev_log_test.cpp` | the developer metrics line (`STRATA_DEV_LOG`) keeps its exact key order and rounding, folds a value that carries a space, and is off for unset/`0`/`false` and on only for `1`/`on`/`true` |
+| `core/halves_policy_test.cpp` | `STRATA_WINDOW_HALVES` is read by value (`=0` is off), and an arch that refuses the window's two halves cannot be forced into them |
+| `core/dev_steps_test.cpp` | the decode step histogram (`STRATA_DEV_LOG`) keeps its p50/p90/p99, its worst step and its above-twice-the-median count |
+| `core/dev_env_test.cpp` | the startup storybook (`DEV_ENV`) keeps its fixed key order, folds a value that carries a space, prints `unknown` for a card or a build stamp it could not read, collects only set `STRATA_*` variables sorted, and obeys the same `STRATA_DEV_LOG` gate |
 | `cuda/stage_dma_test.cu` | the same plan through real pinned-to-card copies: a kept round copies nothing, a call's copies stay inside the chunk, and every staged byte is the expert's own gate, up and down (needs a card, skips 77) |
 | `compiled/gpu_lane_test` | the lane table's own laws (`src/core/gpu_lane_test.cpp`) |
 | `compiled/cuda_arch_test` | SASS and PTX compatibility across lanes |

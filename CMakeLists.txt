@@ -481,6 +481,27 @@ if(STRATA_BUILD_TESTS)
   strata_add_suite_test(stage_plan_test tests/core/stage_plan_test.cpp)
   target_include_directories(stage_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
 
+  # the developer metrics line (STRATA_DEV_LOG): exact key order, rounding, no space in a value,
+  # and the switch itself off for unset/0/false, on for 1/on/true (host only, no GPU, no model)
+  strata_add_suite_test(dev_log_test tests/core/dev_log_test.cpp src/hyper/dev_log.cpp)
+  target_include_directories(dev_log_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
+
+  # STRATA_WINDOW_HALVES: the value decides, and an arch's refusal is final (the halves bug)
+  strata_add_suite_test(halves_policy_test tests/core/halves_policy_test.cpp)
+  target_include_directories(halves_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
+  target_compile_definitions(halves_policy_test PRIVATE
+                             STRATA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
+  # the decode step histogram (STRATA_DEV_LOG): percentiles, the worst step, and the tail count
+  strata_add_suite_test(dev_steps_test tests/core/dev_steps_test.cpp src/hyper/dev_steps.cpp)
+  target_include_directories(dev_steps_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
+
+  # the startup storybook (STRATA_DEV_LOG's DEV_ENV header): fixed key order, spaces folded,
+  # unknown for a failed read, STRATA_* sorted, and the same switch as the request line
+  # (host only, no GPU, no model; the CUDA half stays out of this target)
+  strata_add_suite_test(dev_env_test tests/core/dev_env_test.cpp src/hyper/dev_env.cpp src/hyper/dev_log.cpp)
+  target_include_directories(dev_env_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
+
   # Qwen4's hyper-connection fusions: the gated mean with h0's Q8_1 image, and the write-back with the next
 # read's norm and its image, each against the calls it replaces, byte for byte.  Needs a card; skips (77).
 if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
@@ -2000,10 +2021,16 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                             src/hyper/qwen4_attend_mask.cu src/hyper/qwen4_attend_flash.cu src/hyper/qwen4_gdn.cu
                             src/hyper/flint.cpp src/hyper/inkling2.cpp
                             src/hyper/inkling2.cu
+                            src/hyper/dev_log.cpp
+                            src/hyper/dev_env.cpp
+                            src/hyper/dev_steps.cpp
                             src/hyper/cpu_experts.cpp src/hyper/kernels.cu src/hyper/fwht.cu
                             src/hyper/spill.cpp src/hyper/vision.cpp
                             src/core/conversation_memory.cpp src/core/conversation_file.cpp)
   target_include_directories(hyper PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  # dev_env.cpp reads the card only in the engine build; the unit test compiles the same file
+  # without CUDA and sees its "unknown" shape, so the CUDA headers never leak into the suite.
+  target_compile_definitions(hyper PRIVATE STRATA_DEV_ENV_CUDA=1)
   # the driver's virtual memory calls: the attention caches grow with the conversation; on HIP they are HIP's
   # memory management calls, which the HIP runtime itself provides (hip_compat/cuda.h)
   if(STRATA_ENABLE_HIP)

@@ -1,6 +1,7 @@
 // src/hyper/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
+#include "halves_policy.hpp"
 #include "stage_copy.hpp"
 #include "stage_plan.hpp"
 
@@ -8520,8 +8521,9 @@ void Engine::window(const int32_t* tokens, int t) {
     const bool recorded = std::exchange(recorded_, false);
     // Under a freeze the way is the measured times', not the request's: a frozen answer's sums are the ones its
     // first token's way gives, whichever way that was.  An arch whose halves path is not exact says so
-    // (window_halves()); STRATA_WINDOW_HALVES=1 is the A/B that asks for the halves anyway.
-    static const bool force_halves = std::getenv("STRATA_WINDOW_HALVES") != nullptr;
+    // (window_halves()) and can never be forced into it; STRATA_WINDOW_HALVES=1 is the A/B for the arches
+    // that allow the halves.  The arm's value is read, so "=0" is off (presence alone turned it on).
+    const bool force_halves = halves_forced(window_halves());
     if (!window_halves() && !force_halves) halves_ = false;
     else if (timed && !freeze_experts_) halves_ = force_halves ? true : pick_way(t);
     const Clock::time_point t0 = Clock::now();

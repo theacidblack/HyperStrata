@@ -31,7 +31,7 @@ $compiled = @(
     "quant_roundtrip_test", "numerics_test", "capacity_guard_test", "tdr_budget_test",
     "hold_quota_test", "qwen4_profile_test", "vision_registry_test", "qwen4_geometry_test", "qwen4_gdn_math_test",
     "qwen4_shexp_test", "cpu_pin_list_test", "workers_pipeline_test", "qwen4_replay_test",
-    "qwen4_block_batch_test", "stage_plan_test"
+    "qwen4_block_batch_test", "stage_plan_test", "dev_log_test", "dev_env_test", "halves_policy_test", "dev_steps_test"
 )
 $exeNames = @("$compiled.exe", $compiled)
 $searchDirs = @(

@@ -7,6 +7,9 @@
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
 #include "cpu_pin_list.hpp"
+#include "dev_log.hpp"
+#include "dev_env.hpp"
+#include "dev_steps.hpp"
 #include "engine.hpp"
 #include "guesses.hpp"
 #include "main_cli_env.hpp"
@@ -572,6 +575,9 @@ struct Session {
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
     bool block_on;                        // the block may be asked this request
+    // STRATA_DEV_LOG=1: the developer line's two clock reads a round (drafter) and one an
+    // accepted step (its histogram) run; nothing else in generate() changes.
+    bool dev_log = false;
     // STRATA_SPEC_FIXED=1: the window's width and drafter are fixed by the proposal, never by measured time.
     const bool spec_fixed = std::getenv("STRATA_SPEC_FIXED") != nullptr;
 
@@ -616,6 +622,11 @@ struct Session {
         int64_t look_offered = 0, look_accepted = 0, look_steps = 0;   // the repeat lookup's own work
         double prompt_ms = 0, decode_ms = 0;
         const char* finish = "length";
+        // The developer line's own counters, filled only when dev_log is on.
+        double draft_ms = 0;                       // time in the drafter, two reads a round
+        int64_t accept[9] = {};                    // verified steps that accepted k extra tokens
+        int64_t verify_rows = 0;                   // rows of every verify pass, summed
+        strata::poly::DevSteps steps;              // one duration per decode step, for the histogram
     };
 
     // Reads the prompt and generates.  on_token gets every token, the end-of-sequence one included.  The rows of
@@ -777,6 +788,15 @@ struct Session {
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             if (std::strcmp(r.finish, "nonfinite") == 0) forgot_bad();
             while (std::strcmp(r.finish, "nonfinite") != 0 && show(t)) {
+                // STRATA_DEV_LOG=1: this step's duration, recorded on every exit (continue, break or the end).
+                // Off by default; two clock reads a step, never a token.
+                struct StepClock {
+                    const bool on;
+                    const Clock::time_point t0;
+                    strata::poly::DevSteps* out;
+                    explicit StepClock(strata::poly::DevSteps* o) : on(o != nullptr), t0(on ? Clock::now() : Clock::time_point{}), out(o) {}
+                    ~StepClock() { if (on) out->add(ms_since(t0)); }
+                } step_clock(dev_log ? &r.steps : nullptr);
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
                 const Clock::time_point round = Clock::now();
                 // t is chosen: a unit that reads the token's table row from storage starts that read here, so the
@@ -811,6 +831,7 @@ struct Session {
                 } else {
                     use = policy.choose(1, k, match);
                 }
+                const Clock::time_point draft_t0 = dev_log ? Clock::now() : Clock::time_point{};
                 if (ask) {
                     int n_d = 0;
                     for (int32_t from = t; n_d < block_window - 1 && guesses.wants(n_d); from = d[n_d++]) {
@@ -821,6 +842,7 @@ struct Session {
                     }
                     if (!spec_fixed) use = policy.choose(1 + n_d, k, match);
                 }
+                if (dev_log) r.draft_ms += ms_since(draft_t0);
                 if (use.t == 1) {
                     engine.eval(&t, 1, true);
                     kept.read(&t, 1);
@@ -832,6 +854,7 @@ struct Session {
                 w[0] = t;
                 if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
                 engine.window(w, use.t);
+                if (dev_log) r.verify_rows += use.t;
                 // logits_of(i) is what follows w[i].  A guess that is what was picked has been through the model
                 // already; the token an answer ends with is shown and never fed, as without guesses.
                 int right = 0;
@@ -845,6 +868,10 @@ struct Session {
                 engine.keep(right + 1);   // settle the window before the state is dropped
                 kept.read(w, right + 1);
                 if (nf) { forgot_bad(); break; }
+                if (dev_log) {
+                    const int accepted = right + (more ? 0 : 1);   // a guess that ends the answer is still right
+                    if (accepted <= 8) ++r.accept[accepted];
+                }
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
                 const double round_ms = count(use.t, right + 1);
@@ -1152,8 +1179,10 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
     return true;
 }
 
-int serve(Session& ss, VisionEncoder* vision) {
+int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& env_in) {
     Engine& engine = ss.engine;
+    ss.dev_log = strata::poly::dev_log_enabled();
+    strata::poly::DevRun dev_run;
     std::vector<Slot> slots((size_t) engine.sequences() - 1);
     if (!ss.pinned.empty()) {
         // A file that cannot be used is named and the engine starts without it: the first request that brings the
@@ -1175,6 +1204,13 @@ int serve(Session& ss, VisionEncoder* vision) {
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 (long long) engine.vram_free_mib(), (int) slots.size(), (long long) ss.kept.pinned_tokens(),
                 strata::core::compiled_gpu_archs());
+    // The startup storybook: one header, once, before the first request.  It shares the developer
+    // log's switch, so a run that sends DEV lines also says which machine, model and arms it ran.
+    if (ss.dev_log && strata::poly::dev_env_enabled()) {
+        const std::vector<std::string> lines =
+            strata::poly::dev_env_lines(strata::poly::dev_env_gather(env_in));
+        for (const std::string& line : lines) std::fprintf(stderr, "%s\n", line.c_str());
+    }
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
 
@@ -1490,6 +1526,8 @@ int serve(Session& ss, VisionEncoder* vision) {
         int64_t resume = 0;
         Session::Result r;
         int32_t first = -1;   // the token BGEN's read picks
+        const Clock::time_point request_t0 = Clock::now();   // ttft_ms and answer_ms share this
+        double ttft_ms = 0.0;
         try {
             engine.bind(0);
             from_slot(ids);
@@ -1505,6 +1543,7 @@ int serve(Session& ss, VisionEncoder* vision) {
             r = ss.generate(
                 ids, pictures, pad, turn_at, max_new, s, lines.stop,
                 [&](int32_t t) {
+                    if (ttft_ms <= 0.0) ttft_ms = ms_since(request_t0);
                     first = t;
                     std::printf("T %d\n", (int) t);
                     std::fflush(stdout);
@@ -1535,6 +1574,7 @@ int serve(Session& ss, VisionEncoder* vision) {
             std::fflush(stdout);
             continue;
         }
+        const double answer_ms = ms_since(request_t0);
         // STRATA_REQUEST_LINES=1: one stdout line per finished request, like Strata's own engine (the same summary, to
         // the log on stderr so echo_requests picks it up): prompts, cached, fresh tokens read, and both rates.  Any
         // drafts go in the tail (the server reads them from that; DONE below is what it uses for its figures).
@@ -1546,6 +1586,108 @@ int serve(Session& ss, VisionEncoder* vision) {
             std::fprintf(stderr, ", drafts accepted %lld of %lld\n", (long long) r.guessed_right, (long long) r.guessed);
         else
             std::fprintf(stderr, "\n");
+        // STRATA_DEV_LOG=1: the developer line, right after the engine's own summary.  Off by
+        // default and silent; every number is a counter the engine already holds.
+        const strata::poly::Stats& now = engine.stats();
+        // the cache's share of the experts looked up while answering: a prompt batch's go through VRAM either way
+        const long long hits = now.gpu_experts - before.gpu_experts;
+        const long long misses = now.cpu_experts - before.cpu_experts;
+        if (ss.dev_log) {
+            strata::poly::DevRequest d;
+            d.request = dev_run.requests + 1;
+            d.position = engine.pos();
+            d.context_max = engine.max_context();
+            d.asked = n;
+            d.reused = r.resume;
+            d.read = r.read;
+            d.prompt_ms = r.prompt_ms;
+            d.pp = pp;
+            d.gen = r.produced;
+            d.dec_ms = r.decode_ms;
+            d.tg = tg;
+            d.finish = r.finish;
+            d.drafts_ok = r.guessed_right;
+            d.drafts_n = r.guessed;
+            d.ngram_ok = r.look_accepted;
+            d.ngram_n = r.look_offered;
+            d.ngram_steps = r.look_steps;
+            d.gpu = hits;
+            d.cpu = misses;
+            d.total = hits + misses;
+            d.swaps = now.swapped_experts - before.swapped_experts;
+            d.tail = now.tail_experts - before.tail_experts;
+            d.cache_experts = engine.cached_experts();
+            d.cache_gib = engine.cached_gib();
+            d.cpu_ms = now.cpu_ms - before.cpu_ms;
+            d.route_ms = now.route_wait_ms - before.route_wait_ms;
+            if (ple != nullptr) {
+                // The same in-memory counters ple_request_line divides; no table read and no I/O.
+                const strata::poly::qwen4::PleTable::Stats& ps = ple->stats();
+                const uint64_t ph = ps.cache_hits - ple_before.cache_hits;
+                const uint64_t pm = ps.cache_misses - ple_before.cache_misses;
+                d.ple_pages = (long long) (ps.page_reads - ple_before.page_reads);
+                d.ple_mib = double(ps.bytes_read - ple_before.bytes_read) / (1024.0 * 1024.0);
+                d.ple_hit = (ph + pm) > 0 ? 100.0 * double(ph) / double(ph + pm) : 0.0;
+            }
+            d.ple_ms = r.prompt_ms + r.decode_ms;
+            d.batch_cached = now.batch_cached - before.batch_cached;
+            d.batch_staged = now.batch_staged - before.batch_staged;
+            d.arch = engine.arch_name();
+            d.kv_fmt = strata::poly::dev_kv_format_name((int) engine.kv_format());
+            d.kv_rot = engine.kv_rotate() ? 1 : 0;
+            const char* idx = std::getenv("STRATA_QWEN4_IDX_KV");
+            d.idx_fmt = (idx != nullptr && *idx != '\0') ? idx : "q4_0";
+            d.mtp_depth = ss.mtp_guesses;
+            d.window = engine.max_window();
+            d.batch = engine.max_rows();
+            d.tail_skip = engine.tail_skip();
+            d.ttft_ms = ttft_ms;
+            d.answer_ms = answer_ms;
+            d.draft_ms = r.draft_ms;
+            for (int k = 0; k <= 8; ++k) d.accept[k] = r.accept[k];
+            d.verify_rows = r.verify_rows;
+            d.kv_rows = r.read + (r.produced > 0 ? r.produced - 1 : 0);
+            d.kv_reused = r.resume;
+            d.free_vram_mib = (long long) engine.vram_free_mib();
+            d.ram_hold_mib = engine.ram_experts_mib();
+            std::fprintf(stderr, "%s\n", strata::poly::dev_request_line(d).c_str());
+            dev_run.requests = d.request;
+            dev_run.asked += d.asked;
+            dev_run.reused += d.reused;
+            dev_run.read += d.read;
+            dev_run.read_ms += d.prompt_ms;
+            dev_run.gen += d.gen;
+            dev_run.dec_ms += d.dec_ms;
+            dev_run.drafts_ok += d.drafts_ok;
+            dev_run.drafts_n += d.drafts_n;
+            dev_run.ngram_ok += d.ngram_ok;
+            dev_run.ngram_n += d.ngram_n;
+            dev_run.gpu += d.gpu;
+            dev_run.cpu += d.cpu;
+            dev_run.ple_pages += d.ple_pages;
+            dev_run.ple_mib += d.ple_mib;
+            dev_run.ple_ms += d.ple_ms;
+            if (d.position > dev_run.max_pos) dev_run.max_pos = d.position;
+            dev_run.arch = d.arch;
+            dev_run.kv_fmt = d.kv_fmt;
+            dev_run.kv_rot = d.kv_rot;
+            dev_run.idx_fmt = d.idx_fmt;
+            dev_run.mtp_depth = d.mtp_depth;
+            dev_run.window = d.window;
+            dev_run.batch = d.batch;
+            dev_run.tail_skip = d.tail_skip;
+            dev_run.answer_ms += d.answer_ms;
+            dev_run.draft_ms += d.draft_ms;
+            for (int k = 0; k <= 8; ++k) dev_run.accept[k] += d.accept[k];
+            dev_run.verify_rows += d.verify_rows;
+            dev_run.kv_rows += d.kv_rows;
+            dev_run.kv_reused += d.kv_reused;
+            dev_run.free_vram_mib = d.free_vram_mib;
+            if (d.ram_hold_mib > dev_run.ram_hold_mib) dev_run.ram_hold_mib = d.ram_hold_mib;
+            if (d.ttft_ms > 0.0) dev_run.ttft_ms.push_back(d.ttft_ms);
+            const std::string steps = r.steps.line();
+            if (!steps.empty()) std::fprintf(stderr, "%s\n", steps.c_str());
+        }
         // One line per subsystem that did work in THIS request, from its own counters, under the same silence
         // switch: the PLE table (only when a row was read) and the repeat lookup (only when it proposed).
         if (strata::poly::subsystem_log_enabled()) {
@@ -1559,10 +1701,6 @@ int serve(Session& ss, VisionEncoder* vision) {
         }
         // DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafts offered> <reused>
         //      <experts from VRAM> <experts> <RAM blobs> <file blobs> <file MB> <prompt tokens read> <offloaded>
-        const strata::poly::Stats& now = engine.stats();
-        // the cache's share of the experts looked up while answering: a prompt batch's go through VRAM either way
-        const long long hits = now.gpu_experts - before.gpu_experts;
-        const long long misses = now.cpu_experts - before.cpu_experts;
         std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld 0 0 0.0 %lld 0\n", (long long) r.produced, n,
                     r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
                     (long long) r.resume, hits, hits + misses, (long long) r.read);
@@ -1596,6 +1734,7 @@ int serve(Session& ss, VisionEncoder* vision) {
             std::fflush(stdout);
         }
     }
+    if (ss.dev_log) std::fprintf(stderr, "%s\n", strata::poly::dev_run_line(dev_run).c_str());
     std::fprintf(stderr, "hyper: %lld of %lld prompt tokens were not read again (%.1f%%); %zu conversations "
                          "parked in %zu MiB, %zu pushed out; %lld MiB of VRAM free at the end\n",
                  ss.reused, ss.asked, ss.asked > 0 ? 100.0 * (double) ss.reused / (double) ss.asked : 0.0,
@@ -2555,9 +2694,44 @@ int main(int argc, char** argv) {
         spec.ngram_match = ngram_match;
         Session ss(engine, eos, cache, spec);
         ss.pinned = pinned;
+        strata::poly::DevEnvInputs env_in;
+        env_in.model_file = o.model;
+        env_in.model_arch = engine.arch_name();
+        {
+            const std::string prefix = std::string(engine.arch_name()) + ".";
+            env_in.n_layer = engine.meta_u((prefix + "block_count").c_str(), -1);
+            env_in.n_expert = engine.meta_u((prefix + "expert_count").c_str(), -1);
+            env_in.n_ctx_train = engine.meta_u((prefix + "context_length").c_str(), -1);
+            const auto views = engine.model_views();
+            long long bytes = 0;
+            for (const auto& view : views) bytes += (long long) view.second;
+            env_in.model_bytes = bytes;
+            env_in.shards = (long long) views.size();
+        }
+        env_in.ctx = engine.max_context();
+        env_in.kv = strata::poly::dev_kv_format_name(engine.kv_format());
+        env_in.kv_rot = engine.kv_rotate() ? 1 : 0;
+        const char* idx_fmt = std::getenv("STRATA_QWEN4_IDX_KV");
+        env_in.idx_kv = (idx_fmt != nullptr && *idx_fmt != '\0') ? idx_fmt : "q4_0";
+        env_in.mtp_depth = ss.mtp_guesses;
+        env_in.window = engine.max_window();
+        env_in.batch = engine.max_rows();
+        env_in.tail_skip = engine.tail_skip();
+        env_in.engine_threads = engine.threads();
+        env_in.expert_policy = o.expert_policy == 1 ? "adaptive" : "classic";
+        env_in.expert_stage_mib = o.expert_stage_mib;
+        env_in.expert_adapt_every = o.expert_adapt_every;
+        env_in.expert_hit_target = o.expert_hit_target;
+        env_in.expert_swaps = o.expert_swaps;
+        env_in.conversation_cache_mib = ss.flags.o.park_mib;
+        env_in.vram_reserve_mib = engine.reserve_mib();
+        env_in.expert_cache_experts = engine.cached_experts();
+        env_in.expert_cache_gib = engine.cached_gib();
+        env_in.vram_free_mib = (long long) engine.vram_free_mib();
+        env_in.sm = strata::core::compiled_gpu_archs();
         int rc = 0;
         if (want_serve) {
-            rc = serve(ss, vision.get());
+            rc = serve(ss, vision.get(), env_in);
         } else if ((long long) ids.size() + max_new > engine.max_context()) {
             throw std::runtime_error("the prompt and --max-new together exceed --max-context");
         } else if (check > 0) {

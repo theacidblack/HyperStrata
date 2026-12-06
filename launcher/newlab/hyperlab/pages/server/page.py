@@ -89,10 +89,14 @@ class ServerPage(LabPage):
     }
     ServerPage #server-state,
     ServerPage #server-reason,
+    ServerPage #server-logging,
     ServerPage #server-empty,
     ServerPage #server-empty-note {
         height: auto;
         width: 1fr;
+    }
+    ServerPage #server-logging {
+        color: $on-surface-variant;
     }
     ServerPage #server-empty-note {
         color: $on-surface-variant;
@@ -200,6 +204,7 @@ class ServerPage(LabPage):
             with Vertical(id="server-live"):
                 yield Static("", id="server-state")
                 yield Static("", id="server-reason")
+                yield Static("", id="server-logging")
                 yield Static("", id="server-health")
                 with Vertical(id="server-empty-wrap"):
                     yield Static("", id="server-empty")
@@ -386,6 +391,7 @@ class ServerPage(LabPage):
         phase = snap.phase or snap.state
         state = self.query_one("#server-state", Static)
         reason = self.query_one("#server-reason", Static)
+        logging_line = self.query_one("#server-logging", Static)
         health_line = self.query_one("#server-health", Static)
         empty_wrap = self.query_one("#server-empty-wrap", Vertical)
         empty = self.query_one("#server-empty", Static)
@@ -495,6 +501,10 @@ class ServerPage(LabPage):
             self.feed_panel.display = has_log
             if has_log:
                 self.feed_panel.render_feed(lines=lines)
+        try:
+            logging_line.update(self.service.logging_text())
+        except Exception:  # noqa: BLE001 - a fake service may not carry the switches
+            logging_line.update("logging is off")
         self._paint_busy(snap, alive)
         if snap.state == "unloading" and not alive:
             self._probe_unload()

@@ -33,6 +33,8 @@ SCALAR_KEYS = (
     "pin",
     "tick",
     "run_logs",
+    "server_log",
+    "engine_log",
     "theme",
     "boot_anim",
     "keep_running",
@@ -94,6 +96,8 @@ class SettingsValues:
     pin: pin_selection.PinSelection = pin_selection.PinSelection()
     tick: int = 1
     run_logs: bool = True
+    server_log: bool = False
+    engine_log: bool = False
     theme: str = palette.DEFAULT_THEME
     boot_anim: bool = True
     keep_running: bool = False
@@ -111,6 +115,8 @@ class SettingsValues:
             "pin": self.pin,
             "tick": self.tick,
             "run_logs": self.run_logs,
+            "server_log": self.server_log,
+            "engine_log": self.engine_log,
             "theme": self.theme,
             "boot_anim": self.boot_anim,
             "keep_running": self.keep_running,
@@ -169,6 +175,8 @@ class SettingsStore:
         )
         data["tick"] = clamp_tick(raw.get("tick", values.tick))
         data["run_logs"] = as_bool(raw.get("run_logs"), values.run_logs)
+        data["server_log"] = as_bool(raw.get("server_log"), values.server_log)
+        data["engine_log"] = as_bool(raw.get("engine_log"), values.engine_log)
         data["theme"] = normalize_theme(raw.get("theme"))
         data["boot_anim"] = as_bool(raw.get("boot_anim"), values.boot_anim)
         data["keep_running"] = as_bool(
@@ -267,6 +275,14 @@ class SettingsStore:
         self._replace(run_logs=as_bool(on, self._values.run_logs))
         return self._values.run_logs
 
+    def set_server_log(self, on: Any) -> bool:
+        self._replace(server_log=as_bool(on, self._values.server_log))
+        return self._values.server_log
+
+    def set_engine_log(self, on: Any) -> bool:
+        self._replace(engine_log=as_bool(on, self._values.engine_log))
+        return self._values.engine_log
+
     def set_theme(self, name: Any) -> str:
         self._replace(theme=normalize_theme(name))
         return self._values.theme
@@ -306,6 +322,8 @@ class SettingsStore:
             data.pop(legacy, None)
         data["tick"] = values["tick"]
         data["run_logs"] = values["run_logs"]
+        data["server_log"] = values["server_log"]
+        data["engine_log"] = values["engine_log"]
         data["theme"] = values["theme"]
         data["boot_anim"] = values["boot_anim"]
         data["keep_running_on_exit"] = values["keep_running"]

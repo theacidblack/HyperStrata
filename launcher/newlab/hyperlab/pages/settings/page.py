@@ -457,6 +457,10 @@ class SettingsPage(LabPage):
             return None
         if row_id == "settings-lab-logs":
             return self.toggle_run_logs()
+        if row_id == "settings-lab-server-log":
+            return self.toggle_server_log()
+        if row_id == "settings-lab-engine-log":
+            return self.toggle_engine_log()
         if row_id == "settings-lab-boot":
             return self.toggle_boot_animation()
         if row_id == "settings-lab-keep":
@@ -900,6 +904,10 @@ class SettingsPage(LabPage):
         row_id = self.selected_row
         if row_id == "settings-lab-logs":
             return self.toggle_run_logs()
+        if row_id == "settings-lab-server-log":
+            return self.toggle_server_log()
+        if row_id == "settings-lab-engine-log":
+            return self.toggle_engine_log()
         if row_id == "settings-lab-boot":
             return self.toggle_boot_animation()
         if row_id == "settings-lab-keep":
@@ -921,6 +929,33 @@ class SettingsPage(LabPage):
             return result
         state = "on: each run is kept under the log folder" if on else "off: no log file is kept"
         return self._record(ActionResult(True, f"run logs {state}"))
+
+    def toggle_server_log(self) -> ActionResult:
+        on = not self.store.values.server_log
+        self.store.set_server_log(on)
+        result = self.save()
+        if not result.ok:
+            return result
+        state = (
+            "on: the server writes logs/<run>.log under the lab home"
+            if on
+            else "off: no server log file is kept"
+        )
+        return self._record(ActionResult(True, f"server log {state}"))
+
+    def toggle_engine_log(self) -> ActionResult:
+        on = not self.store.values.engine_log
+        self.store.set_engine_log(on)
+        result = self.save()
+        if not result.ok:
+            return result
+        state = (
+            "on: the engine writes logs/<run>.engine.log under the lab home "
+            "and the server writes its log too"
+            if on
+            else "off: no engine log file is kept"
+        )
+        return self._record(ActionResult(True, f"engine log {state}"))
 
     def action_boot_anim(self) -> ActionResult:
         return self.toggle_boot_animation()

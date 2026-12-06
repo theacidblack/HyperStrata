@@ -114,6 +114,11 @@ def make_lab(
             "merges.txt",
         ):
             (tokenizer / pack_name).write_text("{}", encoding="utf-8")
+    # These tests were written when every run wrote both logs.  Keep that
+    # here; the Settings default is exercised by test_log_switches.py.
+    (home / "settings.json").write_text(
+        json.dumps({"server_log": True, "engine_log": True}), encoding="utf-8"
+    )
     return replace(
         catalog.paths(),
         dev_root=dev,

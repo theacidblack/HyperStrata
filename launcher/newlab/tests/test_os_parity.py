@@ -238,6 +238,10 @@ def _service(tmp_path: Path) -> tuple[ServerService, list, list]:
     lab.engine_file.write_bytes(b"engine")
     calls: list = []
     events: list = []
+    # This test reads the engine log path in the run config, so it asks for it.
+    lab.settings_file.write_text(
+        json.dumps({"server_log": True, "engine_log": True}), encoding="utf-8"
+    )
 
     def factory(argv, cwd, log):
         calls.append((argv, cwd, log))

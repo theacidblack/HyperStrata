@@ -435,6 +435,9 @@ def test_server_start_rotates_the_previous_log(tmp_path: Path) -> None:
     row = row_for(lab, model)
     write_models(lab, [row])
     lab.logs_dir.mkdir(parents=True, exist_ok=True)
+    lab.settings_file.write_text(
+        json.dumps({"server_log": True, "engine_log": True}), encoding="utf-8"
+    )
     log = lab.logs_dir / f"{row['id']}.log"
     log.write_text("old run\n", encoding="utf-8")
 

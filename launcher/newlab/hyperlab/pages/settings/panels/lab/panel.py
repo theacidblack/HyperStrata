@@ -22,6 +22,8 @@ CHANGED_KEYS = {
     "settings-lab-tick": ("tick",),
     "settings-lab-theme": ("theme",),
     "settings-lab-logs": ("run_logs",),
+    "settings-lab-server-log": ("server_log",),
+    "settings-lab-engine-log": ("engine_log",),
     "settings-lab-boot": ("boot_anim",),
     "settings-lab-keep": ("keep_running",),
 }
@@ -47,6 +49,8 @@ class LabPanel(Section):
         yield KvRow("refresh", "-", value_id="settings-lab-tick", kind="choice")
         yield KvRow("theme", "-", value_id="settings-lab-theme", kind="action")
         yield KvRow("run logs", "-", value_id="settings-lab-logs", kind="toggle")
+        yield KvRow("server log", "-", value_id="settings-lab-server-log", kind="toggle")
+        yield KvRow("engine log", "-", value_id="settings-lab-engine-log", kind="toggle")
         yield KvRow("boot screen", "-", value_id="settings-lab-boot", kind="toggle")
         yield KvRow("keep running", "-", value_id="settings-lab-keep", kind="toggle")
         yield KvRow("command", "-", value_id="settings-lab-command", kind="action")
@@ -98,6 +102,20 @@ class LabPanel(Section):
                     "each run writes one file; off keeps none",
                 ),
             ),
+            "settings-lab-server-log": (
+                "on" if values.server_log else "off",
+                self._note(
+                    "settings-lab-server-log",
+                    "writes the server's output and errors to logs/<run>.log under the lab home; off by default",
+                ),
+            ),
+            "settings-lab-engine-log": (
+                "on" if values.engine_log else "off",
+                self._note(
+                    "settings-lab-engine-log",
+                    "writes the engine's own output to logs/<run>.engine.log and sets STRATA_DEV_LOG=1; also writes the server log; off by default",
+                ),
+            ),
             "settings-lab-boot": (
                 "on" if values.boot_anim else "off",
                 self._note(
@@ -119,7 +137,13 @@ class LabPanel(Section):
         """``value, note, kind, on`` for the rows that carry a checkbox."""
         out: dict[str, tuple[str, str, str, bool | None]] = {}
         for row_id, (value, note) in self.row_texts().items():
-            if row_id in ("settings-lab-logs", "settings-lab-boot", "settings-lab-keep"):
+            if row_id in (
+                "settings-lab-logs",
+                "settings-lab-server-log",
+                "settings-lab-engine-log",
+                "settings-lab-boot",
+                "settings-lab-keep",
+            ):
                 out[row_id] = (value, note, "toggle", value == "on")
             elif row_id == "settings-lab-tick":
                 out[row_id] = (value, note, "choice", None)

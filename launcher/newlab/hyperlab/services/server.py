@@ -11,6 +11,7 @@ a foreign process is refused with its name and pid, never stopped.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -36,6 +37,8 @@ UNLOAD_TIMEOUT_S = 20.0
 FEED_LINES = 400
 # Physical RAM kept back for Windows and the other programs on the PC.
 RAM_RESERVE_GIB = 2.0
+# The newest run pairs the lab keeps; an older pair is deleted at the next start.
+RUN_LOG_KEEP = 20
 
 PortProbe = Callable[[int], bool]
 HolderLookup = Callable[[int], "PortHolder | None"]
@@ -242,7 +245,13 @@ class ProcessHandle(Protocol):
 class SubprocessProcess:
     """A ``subprocess.Popen`` child, in its own process group."""
 
-    def __init__(self, argv: list[str], cwd: str | None, log_path: Path | None) -> None:
+    def __init__(
+        self,
+        argv: list[str],
+        cwd: str | None,
+        log_path: Path | None,
+        env: dict[str, str] | None = None,
+    ) -> None:
         self._log = None
         kwargs: dict[str, Any] = {"cwd": cwd}
         if log_path is not None:
@@ -250,8 +259,13 @@ class SubprocessProcess:
             self._log = log_path.open("ab")
             kwargs["stdout"] = self._log
             kwargs["stderr"] = subprocess.STDOUT
+        else:
+            # No log file was asked for: the child's words are not the page.
+            # The Server page reads files, so the streams are simply dropped.
+            kwargs["stdout"] = subprocess.DEVNULL
+            kwargs["stderr"] = subprocess.DEVNULL
         kwargs.update(platform.process_group_kwargs())
-        kwargs["env"] = platform.child_env()
+        kwargs["env"] = platform.child_env(env)
         try:
             self._popen = subprocess.Popen(argv, **kwargs)
         except Exception:
@@ -442,6 +456,104 @@ def memory_note(model: dict[str, Any], ram_gib: float) -> str:
     )
 
 
+def _switch(value: Any) -> bool:
+    """One log switch: a real bool, else the words a settings file may hold."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value or "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def log_switches(lab: catalog.LabPaths) -> tuple[bool, bool]:
+    """``(server_log, engine_log)`` from settings.json; both off when absent."""
+    state = catalog_store.read_json_state(lab.settings_file)
+    data = state.json if state.ok and isinstance(state.json, dict) else {}
+    return _switch(data.get("server_log")), _switch(data.get("engine_log"))
+
+
+def _run_pair(folder: Path, stem: str) -> list[Path]:
+    """The files one run owns: its server log and its engine log."""
+    return [
+        path
+        for path in (folder / f"{stem}.log", folder / f"{stem}.engine.log")
+        if path.is_file()
+    ]
+
+
+def prune_run_logs(
+    lab: catalog.LabPaths,
+    *,
+    current_log: Path | None = None,
+    keep: int = RUN_LOG_KEEP,
+) -> list[Path]:
+    """Delete run pairs older than the newest ``keep``; never another file.
+
+    A run pair is only considered when its stem names a run config in
+    ``lab.run_dir``, so a stray log in the folder is left alone.  One line is
+    appended to ``current_log`` for each pair it deletes.
+    """
+    folder = catalog.run_logs_dir(lab)
+    try:
+        stems = {path.stem for path in Path(lab.run_dir).glob("*.json")}
+    except OSError:
+        return []
+    if not stems:
+        return []
+    pairs: list[tuple[float, str, list[Path]]] = []
+    for stem in stems:
+        files = _run_pair(folder, stem)
+        if not files:
+            continue
+        try:
+            newest = max(path.stat().st_mtime for path in files)
+        except OSError:
+            continue
+        pairs.append((newest, stem, files))
+    pairs.sort(key=lambda item: item[0], reverse=True)
+    removed: list[Path] = []
+    for _newest, stem, files in pairs[max(0, int(keep)):]:
+        for path in files:
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            removed.append(path)
+        if current_log is not None:
+            try:
+                with Path(current_log).open("a", encoding="utf-8") as handle:
+                    handle.write(f"log: deleted the oldest run pair ({stem})\n")
+            except OSError:
+                pass
+    return removed
+
+
+def _factory_takes_env(factory: Any) -> bool:
+    """True when a process factory accepts a fourth ``env`` argument."""
+    try:
+        params = list(inspect.signature(factory).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    positional = [
+        item
+        for item in params
+        if item.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return len(positional) >= 4 or any(
+        item.kind == inspect.Parameter.VAR_POSITIONAL for item in params
+    )
+
+
+def _default_process(
+    argv: list[str],
+    cwd: str | None,
+    log_path: Path | None,
+    env: dict[str, str] | None = None,
+) -> SubprocessProcess:
+    return SubprocessProcess(argv, cwd, log_path, env=env)
+
+
 # --------------------------------------------------------------------------
 # The service
 # --------------------------------------------------------------------------
@@ -462,7 +574,8 @@ class ServerService:
         ram_gib: float | None = None,
     ) -> None:
         self.lab = lab or catalog.paths()
-        self._factory = process_factory or SubprocessProcess
+        self._factory = process_factory or _default_process
+        self._factory_env = _factory_takes_env(self._factory)
         self._http = http or http_get
         self._probe = probe or port_is_open
         self._holder = holder or port_holder
@@ -508,11 +621,12 @@ class ServerService:
         return self._run_file
 
     def log_path(self) -> Path | None:
+        folder = catalog.run_logs_dir(self.lab)
         if self._run_file is not None:
-            return self.lab.logs_dir / f"{self._run_file.stem}.log"
+            return folder / f"{self._run_file.stem}.log"
         if not str((self._model or {}).get("id") or ""):
             return None
-        return self.lab.logs_dir / f"{runconfig.model_stem(self._model or {})}.log"
+        return folder / f"{runconfig.model_stem(self._model or {})}.log"
 
     # --- tokenizer pack -------------------------------------------------
     def packs_root(self) -> Path:
@@ -560,7 +674,27 @@ class ServerService:
         model_id = str((self._model or {}).get("id") or "")
         if not model_id:
             return None
-        return self.lab.logs_dir / f"{runconfig.model_stem(self._model or {})}.engine.log"
+        return (
+            catalog.run_logs_dir(self.lab)
+            / f"{runconfig.model_stem(self._model or {})}.engine.log"
+        )
+
+    def logging_text(self) -> str:
+        """One line: the two log paths when on, or that logging is off."""
+        server, engine = log_switches(self.lab)
+        if not (server or engine):
+            return "logging is off"
+        parts = [f"server {self.log_path()}"]
+        if engine:
+            parts.append(f"engine {self.engine_log_path()}")
+        return "logging: " + "; ".join(parts)
+
+    def _spawn_env(self, engine_log: bool) -> dict[str, str]:
+        """The server process environment; the engine inherits it."""
+        env = platform.child_env()
+        if engine_log:
+            env["STRATA_DEV_LOG"] = "1"
+        return env
 
     def feed_lines(self, max_lines: int = FEED_LINES) -> list[str]:
         """The run's own logs: the engine's lines first, then the server's.
@@ -793,13 +927,27 @@ class ServerService:
             self._starting = None
             return tokenizer
         self.task_stage = "server"
-        run_file = self._write_run_config(model, model_id, tokenizer)
+        server_log, engine_log = log_switches(self.lab)
+        write_server = server_log or engine_log
+        run_file = self._write_run_config(
+            model, model_id, tokenizer, engine_log=engine_log
+        )
         stem = run_file.stem
-        log = self.lab.logs_dir / f"{stem}.log"
-        self._rotate_run_log(log, stem)
+        log = catalog.run_logs_dir(self.lab) / f"{stem}.log"
+        if write_server:
+            self._rotate_run_log(log, stem)
         # The engine log keeps the run before this one, so the feed and the load
         # view never read a percentage from a run that already ended.
-        self._rotate_engine_log(stem)
+        if engine_log:
+            self._rotate_engine_log(stem)
+        # One line in this run's log for each pair the retention removes.
+        self._prune_run_logs(
+            log if write_server else (
+                catalog.run_logs_dir(self.lab) / f"{stem}.engine.log"
+                if engine_log
+                else None
+            ),
+        )
         self._note_task(
             f"server: serve/server.py --engine strata --port {port} --config {run_file.name}"
         )
@@ -813,8 +961,15 @@ class ServerService:
             "--config",
             str(run_file),
         ]
+        spawn_log = log if write_server else None
+        spawn_env = self._spawn_env(engine_log)
         try:
-            process = self._factory(argv, str(self.lab.dev_root), log)
+            if self._factory_env:
+                process = self._factory(
+                    argv, str(self.lab.dev_root), spawn_log, spawn_env
+                )
+            else:
+                process = self._factory(argv, str(self.lab.dev_root), spawn_log)
         except Exception as exc:  # noqa: BLE001 - report, never raise into a key
             # C3: an app-pushed load view watches this state; without it the
             # overlay waits out its 180 s give-up after the start already failed.
@@ -974,9 +1129,20 @@ class ServerService:
         written a line.
         """
         try:
-            runconfig.rotate_run_log(self.lab.logs_dir / f"{stem}.engine.log")
+            runconfig.rotate_run_log(
+                catalog.run_logs_dir(self.lab) / f"{stem}.engine.log"
+            )
         except OSError:
             pass
+
+    def _prune_run_logs(self, current_log: Path | None) -> None:
+        """Apply the newest-20 run pairs rule; the current run is never removed."""
+        removed = prune_run_logs(self.lab, current_log=current_log)
+        if removed:
+            self._note_task(
+                f"log: deleted {len(removed)} old log file(s); "
+                f"the newest {RUN_LOG_KEEP} runs stay"
+            )
 
     def stop(self) -> ActionResult:
         if not self.is_alive():
@@ -1188,6 +1354,8 @@ class ServerService:
         model: dict[str, Any],
         model_id: str,
         tokenizer: Path | None = None,
+        *,
+        engine_log: bool = False,
     ) -> Path:
         model = dict(model)
         model.setdefault("id", model_id)
@@ -1214,7 +1382,14 @@ class ServerService:
         if tokenizer is not None:
             config["tokenizer"] = str(tokenizer)
         stem = runconfig.model_stem(model)
-        config["log"] = str(self.lab.logs_dir / f"{stem}.engine.log")
+        if engine_log:
+            config["log"] = str(
+                catalog.run_logs_dir(self.lab) / f"{stem}.engine.log"
+            )
+        else:
+            # No engine log means no file at all: the server writes the engine's
+            # words nowhere and its run config says so.
+            config.pop("log", None)
         config.setdefault("exe", str(self.lab.engine_file))
         config.setdefault("cwd", str(self.lab.dev_root))
         self.lab.run_dir.mkdir(parents=True, exist_ok=True)

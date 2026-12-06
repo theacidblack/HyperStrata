@@ -67,6 +67,16 @@ def default_logs_dir(home: Path) -> Path:
     return _DEV_ROOT / "logs"
 
 
+def run_logs_dir(lab: LabPaths) -> Path:
+    """The lab's own run logs: ``<lab home>/logs``.
+
+    The new server and engine logs live here so a user who chose to keep them
+    never has to reach into the repository.  ``dev/logs`` keeps only the files
+    an older lab wrote; nothing here reads or removes them.
+    """
+    return Path(lab.lab_home) / "logs"
+
+
 def paths() -> LabPaths:
     home = default_lab_home()
     return LabPaths(

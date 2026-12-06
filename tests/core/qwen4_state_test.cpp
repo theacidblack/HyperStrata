@@ -215,6 +215,36 @@ int main() {
               "C2: card_row_bytes() reports the indexer rows in the arithmetic");
     }
 
+    // --------------------------------------------------------------------------------------------- C4
+    // Block 40's indexer pool is a QSA pool like the trunk's; it is written and read only when the
+    // drafter's own selection runs.  It must travel with the saved state, or a restored drafter scores
+    // another conversation's keys and its acceptance collapses.  One rule decides the row stride and
+    // both copies.
+    {
+        check(qwen4::indexer_layer_saved(3, 40, true, true, false),
+              "C4: a trunk layer's used pool is saved with the drafter's QSA off");
+        check(qwen4::indexer_layer_saved(3, 40, true, true, true),
+              "C4: ... and with it on");
+        check(!qwen4::indexer_layer_saved(1, 40, false, true, true),
+              "C4: a layer without a pool is never saved");
+        check(!qwen4::indexer_layer_saved(1, 40, true, false, true),
+              "C4: a layer with no raw cache is never saved");
+        check(qwen4::indexer_layer_saved(40, 40, true, true, true),
+              "C4: block 40's used pool is saved when the drafter's QSA runs");
+        check(!qwen4::indexer_layer_saved(40, 40, true, true, false),
+              "C4: block 40's pool is not reserved or copied when the drafter's QSA is off");
+        check(!qwen4::indexer_layer_saved(41, 40, true, true, true),
+              "C4: a block past the drafter is never saved");
+        const std::string cpp = read_source("qwen4.cpp");
+        int uses = 0;
+        for (size_t at = cpp.find("qwen4::indexer_layer_saved("); at != std::string::npos;
+             at = cpp.find("qwen4::indexer_layer_saved(", at + 1))
+            ++uses;
+        check(uses == 3, "C4: the row stride, the save and the load share one predicate, so they agree");
+        check(!has(cpp, "block 40 is dense; its indexer cache is never read"),
+              "C4: no stale note claims the drafter's pool is unused");
+    }
+
     if (g_fail) {
         std::printf("qwen4_state_test: %d of %d failed\n", g_fail, g_checks);
         return 1;

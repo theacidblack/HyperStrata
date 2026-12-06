@@ -368,6 +368,15 @@ inline int64_t indexer_state_row_bytes(int64_t kv_row, int layers, const Indexer
     return kv_row + (int64_t) (layers > 0 ? layers : 0) * g.row_bytes();
 }
 
+/// Whether a saved state carries this block's indexer cache.  Every trunk layer with a used pool is saved;
+/// block 40's pool is written and read only when the drafter's own QSA runs (mtp_qsa_enabled()), so a run
+/// with it off must not reserve or copy an empty pool.  One rule for the row stride, the save and the load.
+inline bool indexer_layer_saved(int il, int n_layer, bool pool, bool raw, bool mtp_qsa) {
+    if (il < 0 || !pool || !raw) return false;
+    if (il < n_layer) return true;
+    return il == n_layer && mtp_qsa;
+}
+
 /// The complete blocks whose last token (ratio * b + ratio - 1) is inside [first, first + rows).
 struct BlockSpan {
     int64_t b0 = 0;

@@ -640,10 +640,15 @@ size_t Qwen4::card_row_bytes() const {
              ((size_t) n_kv_ * head_dim_ / 2 + (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t));
     else
         kv = (size_t) n_attn_ * 2 * n_kv_ * head_dim_ * sizeof(uint16_t);
-    // Only the trunk's attention layers carry a used indexer cache; block 40 is dense, so it is not saved.
+    // Every used indexer pool is saved, block 40's included when its own QSA runs: a restored drafter that
+    // scores another conversation's keys loses its acceptance.
     int idx_layers = 0;
-    for (int il = 0; il < n_layer_ && il < (int) blocks_.size(); ++il)
-        if (blocks_[(size_t) il].idx_pool != nullptr && blocks_[(size_t) il].idx_raw_bytes != 0) ++idx_layers;
+    for (int il = 0; il < (int) blocks_.size(); ++il) {
+        const Block& B = blocks_[(size_t) il];
+        if (qwen4::indexer_layer_saved(il, n_layer_, B.idx_pool != nullptr, B.idx_raw_bytes != 0,
+                                       qwen4::mtp_qsa_enabled()))
+            ++idx_layers;
+    }
     // The indexer rows are saved beside the KV rows.  Their size is part of the row stride, so an older state
     // file whose header still carries the KV-only stride fails Conversations::read_start()'s row_bytes check
     // and is refused, never read as this layout.
@@ -654,9 +659,10 @@ uint8_t* Qwen4::save_indexer_rows(int64_t first, int64_t n, uint8_t* dst) const 
     const qwen4::IndexerRows g = qwen4::indexer_rows_bytes(qwen4::qsa_key_bytes(shape_.idx_key, qopt_.idx_fmt));
     if (n <= 0) return dst;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
-        if (il >= n_layer_) break;   // block 40 is dense; its indexer cache is never read
         const Block& B = blocks_[(size_t) il];
-        if (B.idx_pool == nullptr || B.idx_raw_bytes == 0) continue;
+        if (!qwen4::indexer_layer_saved(il, n_layer_, B.idx_pool != nullptr, B.idx_raw_bytes != 0,
+                                        qwen4::mtp_qsa_enabled()))
+            continue;
         const int ratio = shape_.compress[(size_t) il] > 0 ? shape_.compress[(size_t) il] : qwen4::kQsaRatio;
         const size_t raw_n = (size_t) n * (size_t) g.raw_row;
         const size_t pool_n = (size_t) n * (size_t) g.pooled_row;
@@ -679,9 +685,10 @@ const uint8_t* Qwen4::load_indexer_rows(const uint8_t* src, int64_t from, int64_
                                         int64_t n) {
     const qwen4::IndexerRows g = qwen4::indexer_rows_bytes(qwen4::qsa_key_bytes(shape_.idx_key, qopt_.idx_fmt));
     for (int il = 0; il < (int) blocks_.size(); ++il) {
-        if (il >= n_layer_) break;   // block 40 is dense; its indexer cache is never read
-        const Block& B = blocks_[(size_t) il];
-        if (B.idx_pool == nullptr || B.idx_raw_bytes == 0) continue;
+        Block& B = blocks_[(size_t) il];
+        if (!qwen4::indexer_layer_saved(il, n_layer_, B.idx_pool != nullptr, B.idx_raw_bytes != 0,
+                                        qwen4::mtp_qsa_enabled()))
+            continue;
         const int ratio = shape_.compress[(size_t) il] > 0 ? shape_.compress[(size_t) il] : qwen4::kQsaRatio;
         const size_t piece_bytes = (size_t) count * (size_t) g.row_bytes();
         const size_t raw_n = (size_t) n * (size_t) g.raw_row;

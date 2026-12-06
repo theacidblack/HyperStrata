@@ -37,7 +37,7 @@ CANON: dict[str, dict[str, str]] = {
         "--tail-skip": "2",
         "--expert-swaps": "64",
         "--expert-policy": "classic",
-        "--ram-experts-mib": "-1",
+        "--ram-experts-mib": "",
     },
     "flint": {
         "--max-context": "131072",
@@ -54,7 +54,7 @@ CANON: dict[str, dict[str, str]] = {
         "--tail-skip": "2",
         "--expert-swaps": "64",
         "--expert-policy": "classic",
-        "--ram-experts-mib": "-1",
+        "--ram-experts-mib": "",
     },
     "inkling2": {
         "--max-context": "131072",
@@ -94,7 +94,7 @@ CANON: dict[str, dict[str, str]] = {
         "--expert-stage-mib": "128",
         "--expert-adapt-every": "64",
         "--expert-hit-target": "70",
-        "--ram-experts-mib": "-1",
+        "--ram-experts-mib": "",
     },
 }
 
@@ -124,6 +124,24 @@ def test_the_shipped_preset_agrees_with_the_canon() -> None:
             # The QSA indexer cache storage: f16 is the shipped default.  q4_0 is
             # smaller but its selection error looped an agent session; f16 fixed it.
             assert fields["idx_kv"] == "f16", family
+            # Thinking is the default and the owner's mode, so the shipped sampling is the
+            # card's thinking profile: temperature 1.0, top_p 0.95, top_k 20, no penalties.
+            # 0.7/0.8 is the non-thinking pair (the card pairs it with presence_penalty 1.5)
+            # and it looped in long sessions.  Owner order 2026-12-06.
+            assert fields["temp"] == 1.0, family
+            assert fields["top_p"] == 0.95, family
+            assert fields["top_k"] == 20, family
+            assert fields["min_p"] == 0.0, family
+            assert fields["presence"] == 0.0, family
+        # Unsloth's own recommended settings per model (checked 2026-12-06): Qwen3.6 thinking
+        # precise coding 0.6/0.95/20, Flint 1.0/0.95/20, Inkling 2 1.0/1.0/0 (top_k off),
+        # Qwen4 thinking 1.0/0.95/20.
+        assert (fields["temp"], fields["top_p"], fields["top_k"]) == {
+            "qwen36": (0.6, 0.95, 20),
+            "flint": (1.0, 0.95, 20),
+            "inkling2": (1.0, 1.0, 0),
+            "qwen4": (1.0, 0.95, 20),
+        }[family], family
         assert fields["batch"] == 1024, family
         assert str(fields["window"]) == canon["--window"], family
         assert fields["draft"] is (canon["--draft"] == "on"), family

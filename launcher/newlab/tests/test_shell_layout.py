@@ -467,3 +467,39 @@ def test_the_chrome_stays_fixed_when_the_body_scrolls() -> None:
                 assert app.query_one("#page-host").styles.overflow_y == "hidden"
 
     run(check())
+
+
+def test_a_dead_adopted_server_is_adopted_again() -> None:
+    """The control center must find the next headless model, not only the first.
+
+    Adoption was once per lab lifetime: after the adopted server ended, a new
+    one on the port was invisible and could not be stopped.
+    """
+    from hyperlab.actions import ActionResult
+
+    class FakeServer:
+        def __init__(self) -> None:
+            self.alive = False
+            self.calls = 0
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+        def adopt(self) -> ActionResult:
+            self.calls += 1
+            self.alive = True
+            return ActionResult(True, "took over")
+
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app = pilot.app
+            fake = FakeServer()
+            app.server = fake
+            app._adopted_server = True  # an earlier server was adopted
+            app._adopt_orphan_server()  # it is dead now: adopt the next one
+            assert fake.calls == 1
+            app._adopt_orphan_server()  # alive: never adopt twice
+            assert fake.calls == 1
+
+    run(check())

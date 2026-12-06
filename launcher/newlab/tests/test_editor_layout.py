@@ -875,7 +875,7 @@ def test_the_model_row_shows_the_file_name_and_keeps_the_whole_path(
 def test_values_read_as_meanings_not_engine_words() -> None:
     assert layout.value_text("0", "--batch") == "one at a time"
     assert layout.value_text("-", "--slots") == "not set; --batch decides"
-    assert layout.value_text("-1", "ram_experts") == "all of RAM"
+    assert layout.value_text("-1", "ram_experts") == "auto (the most used)"
     assert layout.value_text("auto", "threads") == "auto (every core)"
     assert layout.value_text("-", "vram_reserve") == "auto (the card)"
     assert layout.value_text("-", "mmproj") == "none"

@@ -299,7 +299,7 @@ VALUE_WORDS: dict[str, dict[str, str]] = {
     "--layer-split": {"auto": "auto (even split)"},
     "--draft-vocab": {"0": "all ids"},
     "--cpu-cores": {"-": "off (auto)", "off": "off (auto)"},
-    "ram_experts": {"-1": "all of RAM", "-": "auto (the engine)"},
+    "ram_experts": {"-1": "auto (the most used)", "-": "auto (the engine)"},
     "vram_reserve": {"-": "auto (the card)"},
     "threads": {"auto": "auto (every core)", "-": "auto (every core)"},
     "tail_skip": {"0": "off", "auto": "auto (leaves experts out)"},

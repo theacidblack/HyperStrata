@@ -100,7 +100,7 @@ $script:Fields = @(
     # The chat template's own switch, not an engine flag. Only a family whose
     # template has it draws the row; the arch table says which one.
     @{ k = "preserve_thinking"; g = "";   label = "preserve thinking"; cap = "PreserveThinking" },
-    @{ k = "ram_experts";  g = "";         label = "RAM experts (-1 = all)" },
+    @{ k = "ram_experts";  g = "";         label = "RAM experts (auto)" },
     @{ k = "vram_reserve"; g = "";         label = "VRAM reserve MiB" },
     @{ k = "port";         g = "";         label = "port" }
 )
@@ -135,7 +135,7 @@ $script:FieldHelp = @{
     min_p = "minimum probability"
     presence = "presence penalty"
     preserve_thinking = "keep an earlier turn's thinking in the prompt; Qwen3.6's template has this switch"
-    ram_experts = "expert memory to keep in RAM; -1 keeps all"
+    ram_experts = "expert memory to keep in RAM; auto keeps the most used"
     vram_reserve = "VRAM left free for the desktop, in MiB"
     port = "the server port; 8080 is the one the lab watches"
 }

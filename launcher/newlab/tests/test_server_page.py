@@ -616,6 +616,51 @@ def test_enter_r_and_x_drive_the_page(tmp_path: Path) -> None:
     run(check())
 
 
+def test_r_takes_over_a_server_the_lab_did_not_start(tmp_path: Path) -> None:
+    """A headless server is invisible until a check adopts it; `r` is that check.
+
+    The model runs from a shell or a subagent with no handle here.  Refresh must
+    read the port and take the run over, not only repaint an empty page.
+    """
+    held = PortHolder(
+        8099, "python.exe", 5150, '"py" -m serve.server --engine strata --port 8099'
+    )
+
+    class FakeAdopted:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.code: int | None = None
+
+        def poll(self) -> int | None:
+            return self.code
+
+        def terminate(self) -> None:
+            self.code = 0
+
+        def wait(self, timeout: float | None = None) -> int | None:
+            return self.code
+
+        def kill(self) -> None:
+            self.code = 1
+
+    svc, _events, _calls = service(
+        tmp_path, probe=lambda port: True, holder=lambda port: held
+    )
+    svc._adopt_handle = FakeAdopted  # noqa: SLF001 - the fake child, as in the service test
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause()
+            result = page.refresh_now()
+            await pilot.pause()
+            assert result.ok is True, result.message
+            assert svc.snapshot().pid == 5150
+            assert "took over" in page.last_message
+
+    run(check())
+
+
 def test_page_bindings_keep_o_and_l_and_do_not_take_the_global_keys() -> None:
     bindings = {binding.key: binding.action for binding in ServerPage.BINDINGS}
     assert bindings["o"] == "open_endpoint"
@@ -1345,5 +1390,34 @@ def test_s_while_running_does_not_leave_a_failed_state_behind(tmp_path: Path) ->
             assert str(page.query_one("#server-state").render()).lower().startswith(
                 "stopped"
             )
+
+    run(check())
+
+
+class LaneServerApp(ServerApp):
+    def __init__(self, page: ServerPage) -> None:
+        super().__init__(page)
+        self.submitted: list[tuple[str, str | None, int]] = []
+
+    def submit(self, name, work, *, key=None, priority=0):
+        self.submitted.append((name, key, priority))
+        return len(self.submitted)
+
+
+def test_server_actions_join_the_lane_when_the_app_has_one(tmp_path: Path) -> None:
+    svc, events, calls = service(tmp_path)
+    page = ServerPage(svc, id="page-server", classes="page")
+    app = LaneServerApp(page)
+
+    async def check() -> None:
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            page.stop()
+            page.busy_note = ""
+            page.start()
+            await pilot.pause()
+            assert ("server-stop", "server-stop", 10) in app.submitted
+            assert ("server-start", "server-start", 0) in app.submitted
+            assert events == [] and calls == [], "the UI thread starts nothing"
 
     run(check())

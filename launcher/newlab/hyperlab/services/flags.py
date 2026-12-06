@@ -147,7 +147,7 @@ FLAG_REGISTRY: tuple[Flag, ...] = (
     _f("--expert-swaps", "number", "EXPERTS", default="64", field="swaps", step=8,
        help="experts on their way into VRAM while an answer is written"),
     _f("--ram-experts-mib", "number", "EXPERTS", default="auto", field="ram_experts", step=256,
-       help="RAM held for the experts outside VRAM (-1 = all)"),
+       help="RAM held for the experts outside VRAM (auto = the most used)"),
     _f("--lock-experts", "switch", "EXPERTS", default="off",
        help="lock the experts outside VRAM in RAM so nothing drops them"),
     _f("--no-gpu-experts", "switch", "EXPERTS", default="off",

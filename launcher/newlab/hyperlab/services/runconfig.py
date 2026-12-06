@@ -331,11 +331,11 @@ def build_run_config(
         cfg["env"] = env
     if family is not None and family.preserve_thinking and args.row_on(row.get("preserve_thinking")):
         cfg["preserve_thinking"] = True
-    if family is not None and family.family == "qwen4":
-        # A reasoning model can repeat one passage until the output budget ends (seen 2026-12-06).  The
-        # server detects that and resumes with the low-effort instruction; Qwen4's short effort line is
-        # handled by focused_recovery_prompt.  Off is the server default; Qwen4 turns it on.
-        cfg["reasoning_loop_recovery"] = "recover"
+    # Any reasoning model can repeat one passage until the output budget ends (seen on Qwen4 and
+    # Qwen3.6, 2026-12-06).  The server detects that and resumes with the low-effort instruction;
+    # a model whose effort line is not the long sentence is handled by focused_recovery_prompt,
+    # and one with no effort line at all simply skips recovery.  Off is the server default.
+    cfg["reasoning_loop_recovery"] = "recover"
     mmproj = str(row.get("mmproj") or "")
     vision_exe = (
         Path(str(base.dev_root)) / "build" / platform.vision_name()

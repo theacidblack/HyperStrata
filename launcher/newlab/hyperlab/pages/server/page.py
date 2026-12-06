@@ -832,7 +832,14 @@ class ServerPage(LabPage):
         self.last_message = note
         self.reload()
         self._show(note)
-        self.run_worker(work, thread=True, name=name, group=name, exclusive=True)
+        submit = getattr(self.app, "submit", None)
+        if callable(submit):
+            # One lane runs the jobs.  A stop or a restart outranks a start, and
+            # a repeated name replaces its own pending job instead of stacking.
+            priority = 10 if name in ("server-stop", "server-restart") else 0
+            submit(name, work, key=name, priority=priority)
+        else:
+            self.run_worker(work, thread=True, name=name, group=name, exclusive=True)
         return ActionResult(True, note)
 
     # --- cursor hooks (K03) ---------------------------------------------
@@ -1115,6 +1122,25 @@ class ServerPage(LabPage):
             pass
 
     def refresh_now(self) -> ActionResult:
+        """Re-read the run, and take over a headless server the lab did not start.
+
+        A server started outside the lab (a subagent, a shell) keeps the model
+        loaded with no handle here.  The boot tick adopts it, but `r` must do
+        the same check instead of only repainting: the port names the process
+        and adopt() accepts only this lab's own serve/server.py.
+        """
+        adopt = getattr(self.service, "adopt", None)
+        if callable(adopt):
+            try:
+                result = adopt()
+            except Exception:  # noqa: BLE001 - a refresh key never fails on a probe
+                result = None
+            if getattr(result, "ok", False):
+                self.last_message = str(
+                    getattr(result, "message", "") or "took over the running server"
+                )
+                self.reload()
+                return result
         self.last_message = "refreshed"
         self.reload()
         return ActionResult(True, "refreshed")

@@ -62,7 +62,7 @@ $script:ArchTable = @(
         # has it, so the lab draws the launcher field for this row alone.
         PreserveThinking = $true
         GdnMma = $true
-        RamExperts = "-1"
+        RamExperts = ""
         TailSkip = "2"
         Window = "8"
         Lookup = "2"
@@ -115,7 +115,7 @@ $script:ArchTable = @(
             @{ Pattern = '(?i)flint'; Preset = "flint" }
         )
         Blurbs = @{
-            "flint" = ": Flint 40B A2.5B MoE, text only, no draft block, temp 0.6"
+            "flint" = ": Flint 40B A2.5B MoE, text only, no draft block, temp 1.0"
         }
         MatchWords = @("flint")
         Flags = @{
@@ -180,7 +180,7 @@ $script:ArchTable = @(
         NoVision = @()
         PreserveThinking = $true
         GdnMma = $true
-        RamExperts = "-1"
+        RamExperts = ""
         TailSkip = "2"
         Window = "3"
         Lookup = "0"

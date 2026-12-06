@@ -213,3 +213,64 @@ def test_a_really_empty_log_has_no_error(tmp_path: Path) -> None:
     assert view.error == ""
 
 
+def test_an_unchanged_log_is_read_once(tmp_path: Path) -> None:
+    """The cache key (path, size, mtime, window) skips a second read."""
+    write_logs(tmp_path)
+    calls: list[None] = []
+
+    def counting(path, max_lines=400):
+        calls.append(None)
+        return "line one\nline two\n"
+
+    follower = LogFollower(tmp_path, reader=counting)
+    follower.select("m1.log")
+    follower.load()
+    assert len(calls) == 1
+    follower.load()
+    assert len(calls) == 1
+    (tmp_path / "m1.log").write_text("line one\nline two\nline three\n", encoding="utf-8")
+    follower.load()
+    assert len(calls) == 2
+
+
+def test_the_log_folder_is_listed_once_until_it_changes(tmp_path: Path, monkeypatch) -> None:
+    """The page asks for the files every tick; an unchanged folder is not listed again."""
+    from hyperlab.screens.logs import tail as tail_module
+
+    write_logs(tmp_path)
+    calls: list[None] = []
+    real = tail_module.list_logs
+
+    def counting(folder):
+        calls.append(None)
+        return real(folder)
+
+    monkeypatch.setattr(tail_module, "list_logs", counting)
+    follower = LogFollower(tmp_path)
+    follower.files()
+    follower.files()
+    assert len(calls) == 1
+    (tmp_path / "new.log").write_text("line\n", encoding="utf-8")
+    follower.files()
+    assert len(calls) == 2
+
+
+def test_each_file_has_its_own_read(tmp_path: Path) -> None:
+    """Each file gets one read; the third load reuses the first file's cache."""
+    write_logs(tmp_path)
+    calls: list[None] = []
+
+    def counting(path, max_lines=400):
+        calls.append(None)
+        return "line one\nline two\n"
+
+    follower = LogFollower(tmp_path, reader=counting)
+    follower.select("m1.log")
+    follower.load()
+    follower.select("m2.log")
+    follower.load()
+    follower.select("m1.log")
+    follower.load()
+    assert len(calls) == 2
+
+

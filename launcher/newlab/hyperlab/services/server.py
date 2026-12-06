@@ -60,7 +60,13 @@ class PortHolder:
 
     @property
     def is_server(self) -> bool:
-        return bool(re.search(r"serve[\\/]server\.py", self.command))
+        # A headless run may start the server as a script or as a module:
+        # `python serve/server.py ...` or `python -m serve.server ...`.
+        # Both are this lab's own server; anything else on the port is a stranger.
+        return bool(
+            re.search(r"serve[\\/]server\.py", self.command)
+            or re.search(r"(?:^|\s)-m\s+serve\.server(?:\s|$)", self.command)
+        )
 
     def sentence(self) -> str:
         name = self.name or "another program"
@@ -69,6 +75,28 @@ class PortHolder:
             "the lab will not stop it. Stop that program, or pick another "
             "port on the Models page."
         )
+
+
+_CONFIG_ARG = re.compile(r'--config\s+("[^"]*"|\S+)')
+
+
+def run_file_from_command(command: str, base: Path | None = None) -> Path | None:
+    """The run config a serve/server.py command was started with, if it names one.
+
+    An adopted server has no handle of its own, but its command line still
+    carries ``--config <path>``.  A relative path is resolved against ``base``
+    (the lab's dev root, where the server is started from).
+    """
+    match = _CONFIG_ARG.search(str(command or ""))
+    if not match:
+        return None
+    path = Path(match.group(1).strip('"'))
+    if not path.is_absolute() and base is not None:
+        path = Path(base) / path
+    try:
+        return path.resolve()
+    except OSError:
+        return path
 
 
 # The engine's own lines, read newest first.  The words a page may show come
@@ -677,6 +705,7 @@ class ServerService:
         self._adopt_handle = adopt_handle or AdoptedProcess
         self._process: ProcessHandle | None = None
         self._model: dict[str, Any] | None = None
+        self._feed_cache: dict[str, tuple[tuple, str]] = {}
         self._run_file: Path | None = None
         self._started_at: float | None = None
         self._health = Health("stopped", "no server is running")
@@ -790,6 +819,32 @@ class ServerService:
             env["STRATA_DEV_LOG"] = "1"
         return env
 
+    def _tail_cached(self, path: Path | None, max_lines: int) -> str:
+        """One log's tail, read again only when the file changed.
+
+        ``feed_lines`` runs several times a tick (the run bar, the state, the
+        page), and each read of two logs blocked the UI thread for nothing
+        when nothing had been written.
+        """
+        if path is None:
+            return ""
+        try:
+            stat = Path(path).stat()
+            key: tuple | None = (stat.st_size, stat.st_mtime_ns, max_lines)
+        except OSError:
+            key = None
+        if key is None:
+            return catalog.tail_text(path, max_lines=max_lines)
+        name = str(path)
+        cached = self._feed_cache.get(name)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        text = catalog.tail_text(path, max_lines=max_lines)
+        if len(self._feed_cache) >= 8:
+            self._feed_cache.pop(next(iter(self._feed_cache)))
+        self._feed_cache[name] = (key, text)
+        return text
+
     def feed_lines(self, max_lines: int = FEED_LINES) -> list[str]:
         """The run's own logs: the engine's lines first, then the server's.
 
@@ -802,7 +857,7 @@ class ServerService:
             return [line for line in self.task_lines if line.strip()][-max_lines:]
         lines: list[str] = []
         for path in (self.engine_log_path(), self.log_path()):
-            text = catalog.tail_text(path, max_lines=max_lines)
+            text = self._tail_cached(path, max_lines)
             lines.extend(line for line in text.splitlines() if line.strip())
         if lines:
             return lines[-max_lines:]
@@ -916,6 +971,23 @@ class ServerService:
             return ActionResult(False, "the port is held by another program")
         self._holder_seen = holder
         self._process = self._adopt_handle(holder.pid)
+        # The command carries the run config, so an adopted server still has
+        # a model name and a log to show.  A relative path is the lab's own.
+        run_file = run_file_from_command(holder.command, getattr(self.lab, "dev_root", None))
+        if run_file is not None and run_file.is_file():
+            self._run_file = run_file
+            if self._model is None:
+                # The run config names the model file: the page shows which
+                # model is loaded instead of an empty name.
+                try:
+                    spec = json.loads(run_file.read_text(encoding="utf-8"))
+                    args = [str(a) for a in (spec.get("args") or [])]
+                    gguf = args[args.index("--model") + 1] if "--model" in args else ""
+                    if gguf:
+                        self._model = {"id": run_file.stem, "gguf": gguf,
+                                       "title": Path(gguf).stem, "port": self.port}
+                except (OSError, ValueError, IndexError):
+                    pass
         self._started_at = self._started_at or self._clock()
         self._last_error = ""
         self._exit_code = None

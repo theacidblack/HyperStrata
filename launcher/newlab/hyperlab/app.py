@@ -42,6 +42,8 @@ from .pages.setup import SetupPage
 from .pages.task import LoadScreen, TaskModel, TaskPage, UnloadScreen
 from .pages.task.load import engine_percent, load_state
 from .services import server as server_service
+from .services.lane import ExecutionLane
+from .services.lane_status import lane_line
 from .tokens import breakpoints, motion, palette, spacing
 from .tokens.theme import build_themes, refresh_seconds
 
@@ -235,6 +237,8 @@ class HyperLab(App):
         self._load_dismissed = ""
         self._unload_shown = False
         self._adopted_server = False
+        self._lane_state = None
+        self.lane = ExecutionLane(on_change=self._lane_changed)
         self.selection_hint = ""
         self._leave_engine_running = False
         # Always register: _stop_on_exit reads keep_running at close time, so a
@@ -761,6 +765,24 @@ class HyperLab(App):
             return f"{found[0]}%"
         return load_state(None, lines=lines).progress
 
+    def submit(self, name: str, work, *, key: str | None = None, priority: int = 0) -> int:
+        """Queue one job on the lane; the UI thread never runs it."""
+        return self.lane.submit(name, work, key=key, priority=priority)
+
+    def _lane_changed(self, state) -> None:  # noqa: ANN001 - LaneState
+        """The lane reports from its own thread; repaint on the UI thread."""
+        self._lane_state = state
+        try:
+            self.call_from_thread(self._paint_lane)
+        except Exception:  # noqa: BLE001 - the app may be closing
+            pass
+
+    def _paint_lane(self) -> None:
+        try:
+            self._update_chrome()
+        except Exception:  # noqa: BLE001 - before the first frame
+            pass
+
     def _run_bar_line(self, width: int) -> Text:
         """One line: state word, model, percent or stage, elapsed, x unload.
 
@@ -793,6 +815,12 @@ class HyperLab(App):
         for text, style in optional:
             if cell_len(line.plain) + cell_len(text) + cell_len(suffix.plain) <= width:
                 line.append(text, style=style)
+        if self._lane_state is not None:
+            label = lane_line(self._lane_state, width)
+            if label:
+                lane_text = gap + label
+                if cell_len(line.plain) + cell_len(lane_text) + cell_len(suffix.plain) <= width:
+                    line.append(lane_text, style=muted)
         line.append_text(suffix)
 
         right = Text()
@@ -1903,7 +1931,15 @@ class HyperLab(App):
         process of its own: a start in flight is left alone.
         """
         if self._adopted_server:
-            return
+            # The adopted server may have ended since (a stop, a crash, a new
+            # headless run): then the next server on the port is a new one to
+            # take over.  Keeping the flag set forever hid every later model.
+            try:
+                if self.server.is_alive():
+                    return
+            except Exception:  # noqa: BLE001 - a missing service is not a live one
+                return
+            self._adopted_server = False
         adopt = getattr(self.server, "adopt", None)
         if not callable(adopt):
             return
@@ -2223,6 +2259,10 @@ class HyperLab(App):
 
     def _stop_on_exit(self) -> None:
         """A normal close frees the card: unload the model, stop the server."""
+        try:
+            self.lane.close(drain=False, timeout=0.5)
+        except Exception:  # noqa: BLE001 - a closing lab must not raise
+            pass
         if self._leave_engine_running or self.keep_running:
             return
         try:

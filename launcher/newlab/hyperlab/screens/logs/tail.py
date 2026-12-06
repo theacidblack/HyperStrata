@@ -319,11 +319,26 @@ class LogFollower:
         self._match_index = 0
         self._files: list[LogFile] = []
         self._auto = True
+        # One entry per file: going back to an earlier file is a hit too.
+        self._read_cache: dict[str, tuple[tuple, tuple[str, str]]] = {}
+        self._files_mtime: int | None = None
 
     # --- files ---------------------------------------------------------
     def files(self, refresh: bool = True) -> list[LogFile]:
+        """The log files, listed again only when the folder changed.
+
+        The page asks several times a tick.  A new or removed log moves the
+        folder's mtime; a log that grows does not, and its content is read by
+        path anyway, so re-listing for it would only refresh a size label.
+        """
         if refresh or not self._files:
-            self._files = list_logs(self.logs_dir)
+            try:
+                mtime: int | None = self.logs_dir.stat().st_mtime_ns
+            except OSError:
+                mtime = None
+            if not self._files or mtime != self._files_mtime:
+                self._files = list_logs(self.logs_dir)
+                self._files_mtime = mtime
         return self._files
 
     def current_file(self) -> LogFile | None:
@@ -479,6 +494,30 @@ class LogFollower:
 
     # --- read ----------------------------------------------------------
     def _read(self, path: Path) -> tuple[str, str]:
+        """The tail text and its error, read from disk only when the file changed.
+
+        The page calls this several times a tick; an unchanged file is one
+        stat, not another read of the whole window.
+        """
+        try:
+            stat = path.stat()
+            key: tuple | None = (stat.st_size, stat.st_mtime_ns, self.window)
+        except OSError:
+            key = None
+        name = str(path)
+        if key is not None:
+            cached = self._read_cache.get(name)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+        result = self._read_uncached(path)
+        if key is not None:
+            # Bounded by the number of logs the screen lists; drop the oldest.
+            if len(self._read_cache) >= 32:
+                self._read_cache.pop(next(iter(self._read_cache)))
+            self._read_cache[name] = (key, result)
+        return result
+
+    def _read_uncached(self, path: Path) -> tuple[str, str]:
         """The tail text and the read error, as a word, or ("", "").
 
         ``catalog.tail_text`` reports an unreadable file as an empty one, so

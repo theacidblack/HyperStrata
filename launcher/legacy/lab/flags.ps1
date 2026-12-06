@@ -48,7 +48,7 @@ $script:FlagRegistry = @(
     @{ Name = "--expert-swaps"; Kind = "number"; Group = "EXPERTS"; Arches = @(); Default = "64"; Field = "swaps"; Step = 8;
        Help = "experts on their way into VRAM while an answer is written" },
     @{ Name = "--ram-experts-mib"; Kind = "number"; Group = "EXPERTS"; Arches = @(); Default = "auto"; Field = "ram_experts"; Step = 256;
-       Help = "RAM held for the experts outside VRAM (-1 = all)" },
+       Help = "RAM held for the experts outside VRAM (auto = the most used)" },
     @{ Name = "--lock-experts"; Kind = "switch"; Group = "EXPERTS"; Arches = @(); Default = "off";
        Help = "lock the experts outside VRAM in RAM so nothing drops them" },
     @{ Name = "--no-gpu-experts"; Kind = "switch"; Group = "EXPERTS"; Arches = @(); Default = "off";

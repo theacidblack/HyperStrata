@@ -85,7 +85,7 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         no_vision=("clover_moe",),
         preserve_thinking=True,
         gdn_mma=True,
-        ram_experts="-1",
+        ram_experts="",
         vram_reserve="",
         tail_skip="2",
         expert_policy="classic",
@@ -129,7 +129,7 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         no_vision=(),
         preserve_thinking=False,
         gdn_mma=False,
-        ram_experts="-1",
+        ram_experts="",
         vram_reserve="",
         tail_skip="2",
         expert_policy="classic",
@@ -214,7 +214,7 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         vision=False,
         preserve_thinking=True,
         gdn_mma=True,
-        ram_experts="-1",
+        ram_experts="",
         tail_skip="2",
         # Adaptive, per docs/ENGINE.md and RAW/plan/expert-cache-2026-12-03/PASS2.md.  The 2026-12-04 lab
         # commit that added this row silently reverted the whole table to classic; Qwen4 must not inherit that.

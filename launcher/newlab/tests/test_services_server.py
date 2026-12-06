@@ -544,6 +544,30 @@ def test_the_port_holder_carries_the_command_so_an_own_server_is_known(
     assert posix.is_server is True
 
 
+def test_a_module_started_server_is_recognised_as_our_own() -> None:
+    """A headless run may be `python -m serve.server`, not only a script path.
+
+    The lab must adopt the server a subagent or a shell started, and must still
+    refuse a stranger: only the serve entry point counts, the port alone never.
+    """
+    module = PortHolder(
+        8099, "python.exe", 7, '"py" -m serve.server --engine strata --port 8099'
+    )
+    assert module.is_server is True
+
+    script = PortHolder(8099, "python.exe", 7, '"py" serve/server.py --port 8099')
+    assert script.is_server is True
+
+    for command in (
+        '"py" -m something.else --port 8099',
+        '"py" -m serve.serverish --port 8099',
+        "nginx.exe -g daemon off",
+        "",
+    ):
+        stranger = PortHolder(8099, "other.exe", 7, command)
+        assert stranger.is_server is False, command
+
+
 def test_start_refuses_a_model_the_engine_cannot_load(tmp_path: Path) -> None:
     """H9: the gate names the reason and no process is spawned."""
     svc, _events, calls = service(tmp_path, lambda url, timeout: (200, "{}"))
@@ -555,15 +579,16 @@ def test_start_refuses_a_model_the_engine_cannot_load(tmp_path: Path) -> None:
     assert calls == []
     assert svc.snapshot().state == "failed"
 
-    write_gguf(tmp_path / "model.gguf", "inkling2_loop")
     refused_svc, _e2, refused_calls = service(
         tmp_path, lambda url, timeout: (200, "{}")
     )
-    write_gguf(tmp_path / "model.gguf", "inkling2_loop")
+    # An architecture no family owns, written after make_lab.  The Inkling loop layout was
+    # refused here once, but the lab loads it now, so it no longer tests the gate.
+    write_gguf(tmp_path / "model.gguf", "llama")
     refused = refused_svc.start()
     assert refused.ok is False
     assert "cannot start" in refused.message
-    assert "Inkling" in refused.message
+    assert "llama" in refused.message
     assert refused_calls == []
 
 
@@ -608,6 +633,10 @@ def test_a_server_left_by_a_dead_lab_is_taken_over_and_can_be_stopped(
     ends: list[tuple[int, bool]] = []
     held = PortHolder(8099, "python.exe", 5150,
                       '"py" serve/server.py --engine strata --port 8099 --config run.json')
+    run_file = (tmp_path / "dev" / "run.json").resolve()
+    run_file.parent.mkdir(parents=True, exist_ok=True)
+    run_file.write_text(json.dumps({"args": ["--model", "D:/models/Qwen3.6-Test.gguf",
+                                             "--port", "8099"]}), encoding="utf-8")
 
     class FakeAdopted:
         def __init__(self, pid: int) -> None:
@@ -641,9 +670,38 @@ def test_a_server_left_by_a_dead_lab_is_taken_over_and_can_be_stopped(
     assert svc.is_alive() is True
     assert svc.snapshot().pid == 5150
     assert "took over the running server" in taken.message
+    # The command's --config names the run, so the adopted server still has a
+    # model name and a log the page can show.
+    assert svc.snapshot().run_file == run_file
+    assert svc.log_path() == svc.lab.logs_dir / "run.log"
+    assert svc.model_name == "Qwen3.6-Test"
     stopped = svc.stop()
     assert stopped.ok is True, stopped.message
     assert ends and ends[0][0] == 5150
+
+
+def test_the_run_logs_are_read_once_per_change(tmp_path: Path, monkeypatch) -> None:
+    """feed_lines runs several times a tick; an unchanged log is not read again."""
+    svc, _events, _calls = service(tmp_path, lambda url, timeout: (200, "{}"))
+    svc._model = {"id": "qwen-test", "gguf": str(tmp_path / "model.gguf")}
+    for path in (svc.log_path(), svc.engine_log_path()):
+        assert path is not None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("ready\n", encoding="utf-8")
+    calls: list = []
+    real = catalog.tail_text
+
+    def counting(path, max_lines=400):
+        calls.append(path)
+        return real(path, max_lines=max_lines)
+
+    monkeypatch.setattr(catalog, "tail_text", counting)
+    svc.feed_lines()
+    svc.feed_lines()
+    assert len(calls) == 2                      # the server log and the engine log, once each
+    svc.log_path().write_text("ready\ndone\n", encoding="utf-8")
+    svc.feed_lines()
+    assert len(calls) == 3                      # only the changed log is read again
 
 
 def test_a_stranger_on_the_port_is_never_adopted(tmp_path: Path) -> None:

@@ -159,6 +159,14 @@ def test_the_qwen4_run_config_carries_its_arch_flags_only(tmp_path: Path) -> Non
     assert not [token for token in cfg["args"] if token.startswith("STRATA_")]
 
 
+def test_every_family_turns_reasoning_recovery_on(tmp_path: Path) -> None:
+    """A repeated passage is not a Qwen4-only failure: every reasoning family gets the recovery."""
+    lab = make_lab(tmp_path)
+    for arch in ("qwen35moe", "flint", "inkling2"):
+        cfg = runconfig.build_run_config(make_row(arch), lab)
+        assert cfg["reasoning_loop_recovery"] == "recover", arch
+
+
 def test_an_empty_value_returns_an_arch_env_row_to_the_engine_default() -> None:
     row = make_row("qwen4exp")
     assert flags.set_flag_value(row, flags.flag("STRATA_QWEN4_QSA"), "3")[0]

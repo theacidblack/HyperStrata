@@ -313,6 +313,73 @@ int gpu_main() {
         cudaFree(d_per);
     }
 
+    // ---------------------------------- the long-context decode window: the cooperative packed selector
+    // Above the cooperative floor (kQsaSelCoopMin, 8192 blocks) the packed selector splits each row's blocks
+    // across the grid instead of giving the row one CTA.  It must write exactly the ids and tails of one
+    // qsa_select_device launch a row, the path it replaces, and a short context must keep the row kernel.
+    {
+        const int long_pos = 4 * 9000 - 2;   // ~9000 complete blocks: above the cooperative floor
+        const int nblk = 9000;
+        const std::vector<float> field = make_scores(nblk, false);
+        for (const int rows : {1, 3}) {
+            float* d_score = nullptr;
+            int32_t* d_ids = nullptr;
+            int32_t* d_tail = nullptr;
+            q4::QsaSelection* d_ref = nullptr;
+            const bool ok = cudaMalloc(&d_score, (size_t) rows * nblk * sizeof(float)) == cudaSuccess &&
+                            cudaMalloc(&d_ids, (size_t) rows * q4::kQsaTopBlocks * sizeof(int32_t)) == cudaSuccess &&
+                            cudaMalloc(&d_tail, (size_t) rows * 2 * sizeof(int32_t)) == cudaSuccess &&
+                            cudaMalloc(&d_ref, sizeof(q4::QsaSelection) * (size_t) rows) == cudaSuccess;
+            check(ok, "long window: buffers allocated");
+            if (ok) {
+                std::vector<float> all((size_t) rows * nblk, 0.f);
+                for (int r = 0; r < rows; ++r)
+                    for (int b = 0; b < nblk; ++b) all[(size_t) r * nblk + b] = field[(size_t) b];
+                cudaMemcpy(d_score, all.data(), all.size() * sizeof(float), cudaMemcpyHostToDevice);
+                cudaMemset(d_ids, 0xFF, (size_t) rows * q4::kQsaTopBlocks * sizeof(int32_t));
+                cudaMemset(d_ref, 0xFF, sizeof(q4::QsaSelection) * (size_t) rows);
+                const bool packed_ok = q4::qsa_select_device_rows_packed(
+                    d_score, nblk, rows, long_pos, d_ids, q4::kQsaTopBlocks, d_tail, &ws, q4::kQsaRatio,
+                    q4::kQsaTopBlocks, nullptr);
+                for (int r = 0; r < rows; ++r) {
+                    const int nc = (int) ((long_pos + r + 1) / q4::kQsaRatio);
+                    q4::qsa_select_device(d_score + (size_t) r * nblk, nc, long_pos + r, d_ref + r, &ws,
+                                          q4::kQsaRatio, q4::kQsaTopBlocks, nullptr);
+                }
+                std::vector<int32_t> ids((size_t) rows * q4::kQsaTopBlocks), tails((size_t) rows * 2);
+                std::vector<q4::QsaSelection> ref((size_t) rows);
+                cudaMemcpy(ids.data(), d_ids, (size_t) rows * q4::kQsaTopBlocks * sizeof(int32_t),
+                           cudaMemcpyDeviceToHost);
+                cudaMemcpy(tails.data(), d_tail, (size_t) rows * 2 * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                cudaMemcpy(ref.data(), d_ref, sizeof(q4::QsaSelection) * (size_t) rows, cudaMemcpyDeviceToHost);
+                bool same = packed_ok && cudaDeviceSynchronize() == cudaSuccess;
+                for (int r = 0; r < rows && same; ++r) {
+                    const q4::QsaSelection& want = ref[(size_t) r];
+                    if (tails[(size_t) 2 * r] != want.tail_first || tails[(size_t) 2 * r + 1] != want.tail_last)
+                        same = false;
+                    for (int i = 0; i < q4::kQsaTopBlocks && same; ++i)
+                        same = ids[(size_t) r * q4::kQsaTopBlocks + i] ==
+                               (i < want.n_block ? want.block[i] : -1);
+                }
+                char what[160];
+                std::snprintf(what, sizeof(what),
+                              "long window: %d rows at %d blocks select the cooperative packing's ids and tails",
+                              rows, nblk);
+                check(same, what);
+                cudaFree(d_score);
+                cudaFree(d_ids);
+                cudaFree(d_tail);
+                cudaFree(d_ref);
+            }
+        }
+        // The decision itself: a long window takes the cooperative split; a short one and a recorded launch do not.
+        check(q4::qsa_decode_coop_select(1, 9000, true), "a one-row window above the floor takes the cooperative split");
+        check(q4::qsa_decode_coop_select(3, 9000, true), "a three-row window above the floor takes it");
+        check(!q4::qsa_decode_coop_select(3, 4000, true), "a short context keeps the one-CTA-a-row kernel");
+        check(!q4::qsa_decode_coop_select(3, 9000, false), "a card without cooperative launch keeps the row kernel");
+        check(!q4::qsa_decode_coop_select(9, 9000, true), "a prompt group keeps the row kernel");
+    }
+
     // ----------------------------------------------------------------------------------- kernel time
     const int time_sizes[] = {4096, 16384, 32768};
     for (int ti = 0; ti < 3; ++ti) {

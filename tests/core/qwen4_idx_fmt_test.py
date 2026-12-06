@@ -24,6 +24,7 @@ def main() -> int:
     s = Suite("qwen4_idx_fmt")
     qsa_hpp = (SRC / "qwen4_qsa.hpp").read_text(encoding="utf-8")
     qsa_cpp = (SRC / "qwen4_qsa.cpp").read_text(encoding="utf-8")
+    qsa_cu = (SRC / "qwen4_qsa.cu").read_text(encoding="utf-8")
     qwen4_hpp = (SRC / "qwen4.hpp").read_text(encoding="utf-8")
     qwen4_cpp = (SRC / "qwen4.cpp").read_text(encoding="utf-8")
     main_cpp = (SRC / "main.cpp").read_text(encoding="utf-8")
@@ -56,6 +57,16 @@ def main() -> int:
         text = (SRC / unit).read_text(encoding="utf-8")
         s.check("IDX_KV" not in text and "idx_fmt" not in text,
                 f"{unit} does not know the indexer format")
+
+    # The packed pool's range is the last block, not the count.  With the count, every launch after
+    # the first chunk returned at once, so q4_0 and q8_0 pooled nothing and the model degraded
+    # (owner, 2026-12-06).  A recorded launch also needs a grid for the replay, not the capture.
+    s.check(": first_block + n_blocks;" in qsa_cu,
+            "the packed pool is bounded by the last block, not the count")
+    s.check("if (!at && n_blocks <= 0) return;" in qsa_cu,
+            "a recorded packed pool still launches when the capture completes no block")
+    s.check("const int grid = at ? (rows > 0 ? rows : 1) : n_blocks;" in qsa_cu,
+            "a recorded packed pool's grid covers the replay's blocks")
     return s.report()
 
 

@@ -1704,9 +1704,10 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
 }
 
 // Several matrices of one format and shape in one launch (native_mmvq_slots, native_mmvq_ids): blockIdx.y is the
-// matrix, and the rest is native_mmvq_multi_kernel for one column in its EXACT layout.
-template<typename F, int ROWS, typename S>
-__launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 4 : 1))
+// matrix, and the rest is native_mmvq_multi_kernel for one column in its EXACT layout.  W is the warps the block
+// runs; a row's blocks need ceil(blocks_per_row * T / WARP) of them, and the rest only add zeros (launch_slots()).
+template<typename F, int ROWS, typename S, int W>
+__launch_bounds__(W * WARP, (ROWS <= 2 ? 4 : 1))
 __global__ void native_mmvq_slots_kernel(S slots, int n_in, int n_out) {
     const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
     const auto* w = static_cast<const typename F::Block*>(at.w);
@@ -1727,7 +1728,7 @@ __global__ void native_mmvq_slots_kernel(S slots, int n_in, int n_out) {
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ float partial[W > 1 ? W - 1 : 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -1737,7 +1738,7 @@ __global__ void native_mmvq_slots_kernel(S slots, int n_in, int n_out) {
 #pragma unroll
     for (int i = 0; i < ROWS; ++i) {
 #pragma unroll
-        for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+        for (int l = 0; l < W - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
         tmp[i] = warp_sum(tmp[i]);
         if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
     }
@@ -1796,8 +1797,8 @@ __global__ void native_mmvq_slots_warp_kernel(S slots, int n_in, int n_out) {
 
 template<typename F, typename S>
 void launch_slots(const S& slots, int count, int n_in, int n_out, cudaStream_t s) {
-    const dim3 threads(WARP, WARPS);
     if (native_mmvq_slots_wide() && n_in / F::DIV * F::T <= WARP && n_in % F::DIV == 0) {
+        const dim3 threads(WARP, WARPS);
         constexpr int ROWS = 2;
         if (n_in / F::DIV * F::T <= WARP / 2) {   // a row in half a warp: two rows' groups a warp
             const dim3 blocks(unsigned((std::size_t(n_out) + 2 * ROWS * WARPS - 1) / (2 * ROWS * WARPS)), unsigned(count));
@@ -1808,12 +1809,29 @@ void launch_slots(const S& slots, int count, int n_in, int n_out, cudaStream_t s
         }
         return;
     }
+    // A row's blocks need ceil(blocks_per_row * T / WARP) warps.  The warps past that one only add zeros, and the
+    // partial sums they write are zeros the join adds exactly, so the block may run with fewer of them: the same
+    // lanes, the same terms, the same bits, and more blocks on the card at once.  An IQ4_XS expert's gate and up
+    // (8 blocks, T 8) need 2 warps of the 4; its down (2 blocks) needs 1.
+    const int blocks_per_row = n_in / F::DIV;
+    const int need = (blocks_per_row * F::T + WARP - 1) / WARP;
+    const int warps = need < 1 ? 1 : (need < WARPS ? need : WARPS);
+    const dim3 threads(WARP, warps);
     if (n_in / F::DIV < F::BPI) {
         constexpr int ROWS = 2;
-        const dim3 blocks(unsigned((std::size_t(n_out) + ROWS - 1) / ROWS), unsigned(count));
-        native_mmvq_slots_kernel<F, ROWS, S><<<blocks, threads, 0, s>>>(slots, n_in, n_out);
+        const dim3 grid((unsigned) ((std::size_t(n_out) + ROWS - 1) / ROWS), (unsigned) count);
+        switch (warps) {
+            case 1: native_mmvq_slots_kernel<F, ROWS, S, 1><<<grid, threads, 0, s>>>(slots, n_in, n_out); break;
+            case 2: native_mmvq_slots_kernel<F, ROWS, S, 2><<<grid, threads, 0, s>>>(slots, n_in, n_out); break;
+            default: native_mmvq_slots_kernel<F, ROWS, S, WARPS><<<grid, threads, 0, s>>>(slots, n_in, n_out); break;
+        }
     } else {
-        native_mmvq_slots_kernel<F, 1, S><<<dim3(unsigned(n_out), unsigned(count)), threads, 0, s>>>(slots, n_in, n_out);
+        const dim3 grid((unsigned) n_out, (unsigned) count);
+        switch (warps) {
+            case 1: native_mmvq_slots_kernel<F, 1, S, 1><<<grid, threads, 0, s>>>(slots, n_in, n_out); break;
+            case 2: native_mmvq_slots_kernel<F, 1, S, 2><<<grid, threads, 0, s>>>(slots, n_in, n_out); break;
+            default: native_mmvq_slots_kernel<F, 1, S, WARPS><<<grid, threads, 0, s>>>(slots, n_in, n_out); break;
+        }
     }
 }
 

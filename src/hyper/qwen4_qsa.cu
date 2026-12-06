@@ -681,7 +681,10 @@ __global__ void qsa_pool_packed_kernel(const uint8_t* __restrict__ cache, size_t
                                        int64_t n_blocks, float eps, const long long* __restrict__ p,
                                        int64_t rows, int dim) {
     const int64_t b = At ? (int64_t) p[0] / (int64_t) ratio + blockIdx.x : first_block + blockIdx.x;
-    const int64_t last = At ? ((int64_t) p[0] + rows) / (int64_t) ratio : n_blocks;
+    // `n_blocks` is a count: the block this launch can reach is first_block + n_blocks - 1.  Comparing b
+    // against the count alone skipped every packed pool after the first chunk (first_block > 0), which is
+    // why q4_0 and q8_0 both degraded while f16 worked.
+    const int64_t last = At ? ((int64_t) p[0] + rows) / (int64_t) ratio : first_block + n_blocks;
     if (b >= last) return;
     const int d = (int) threadIdx.x;
     const size_t kb = (size_t) qsa_packed_key_bytes<Fmt>();
@@ -859,14 +862,17 @@ void qsa_pool_fmt(const void* cache, size_t pooled_off, int ratio, int rotary, c
                      eps, stream, at, rows);
         return;
     }
-    if (n_blocks <= 0) return;
+    if (!at && n_blocks <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
+    // A recorded launch replays at a later position, so its grid is the most blocks a call of `rows`
+    // tokens can complete - the f16 launch's rule - not the capture position's count.
+    const int grid = at ? (rows > 0 ? rows : 1) : n_blocks;
     if (fmt == QsaCacheFmt::kQ8_0) {
-        if (at) qsa_pool_packed_kernel<true, kQsaPackedQ8><<<n_blocks, kQsaDim, 0, s>>>(reinterpret_cast<const uint8_t*>(cache), pooled_off, ratio, rotary, gamma, theta_scale, first_block, n_blocks, eps, at, rows, kQsaDim);
-        else qsa_pool_packed_kernel<false, kQsaPackedQ8><<<n_blocks, kQsaDim, 0, s>>>(reinterpret_cast<const uint8_t*>(cache), pooled_off, ratio, rotary, gamma, theta_scale, first_block, n_blocks, eps, nullptr, rows, kQsaDim);
+        if (at) qsa_pool_packed_kernel<true, kQsaPackedQ8><<<grid, kQsaDim, 0, s>>>(reinterpret_cast<const uint8_t*>(cache), pooled_off, ratio, rotary, gamma, theta_scale, first_block, n_blocks, eps, at, rows, kQsaDim);
+        else qsa_pool_packed_kernel<false, kQsaPackedQ8><<<grid, kQsaDim, 0, s>>>(reinterpret_cast<const uint8_t*>(cache), pooled_off, ratio, rotary, gamma, theta_scale, first_block, n_blocks, eps, nullptr, rows, kQsaDim);
     } else {
-        if (at) qsa_pool_packed_kernel<true, kQsaPackedQ4><<<n_blocks, kQsaDim, 0, s>>>(reinterpret_cast<const uint8_t*>(cache), pooled_off, ratio, rotary, gamma, theta_scale, first_block, n_blocks, eps, at, rows, kQsaDim);
-        else qsa_pool_packed_kernel<false, kQsaPackedQ4><<<n_blocks, kQsaDim, 0, s>>>(reinterpret_cast<const uint8_t*>(cache), pooled_off, ratio, rotary, gamma, theta_scale, first_block, n_blocks, eps, nullptr, rows, kQsaDim);
+        if (at) qsa_pool_packed_kernel<true, kQsaPackedQ4><<<grid, kQsaDim, 0, s>>>(reinterpret_cast<const uint8_t*>(cache), pooled_off, ratio, rotary, gamma, theta_scale, first_block, n_blocks, eps, at, rows, kQsaDim);
+        else qsa_pool_packed_kernel<false, kQsaPackedQ4><<<grid, kQsaDim, 0, s>>>(reinterpret_cast<const uint8_t*>(cache), pooled_off, ratio, rotary, gamma, theta_scale, first_block, n_blocks, eps, nullptr, rows, kQsaDim);
     }
 }
 
@@ -1315,6 +1321,157 @@ __global__ void qsa_select_coop_kernel(const float* __restrict__ score, int n_co
     }
 }
 
+// A decode window's rows through one cooperative launch, written straight into the mask kernel's layout.  The
+// single-row cooperative kernel above leaves a window of three or four rows on the one-CTA-a-row kernel, which at
+// 128k context scans 32k blocks on a single CTA: 348 us a selection against 81 us split across the grid.  Here the
+// grid splits each row's blocks in turn, and a row's ids go to d_sel + row * sel_stride, -1 padded, with the
+// trailing block's bounds in d_tail.  Every row runs the same radix passes and compaction as the single-row
+// kernel, so the ids, their order and the tie-break are identical.
+template <bool At>
+__global__ void qsa_select_coop_rows_packed_kernel(const float* __restrict__ score, int score_stride, int rows,
+                                                   int n_top, int ratio, long long pos0,
+                                                   uint64_t* __restrict__ keys, uint32_t* __restrict__ bmp,
+                                                   QsaSelScratch* __restrict__ sc, int32_t* __restrict__ d_sel,
+                                                   int sel_stride, int32_t* __restrict__ d_tail,
+                                                   const long long* __restrict__ p) {
+    const int t = (int) threadIdx.x;
+    const int tid = blockIdx.x * (int) blockDim.x + t;
+    const int stride = (int) gridDim.x * (int) blockDim.x;
+    const int nctas = (int) gridDim.x;
+    __shared__ uint32_t hist[256];
+    __shared__ int cnts[kQsaSelThreads];
+    __shared__ int offs[kQsaSelThreads];
+
+    for (int row = 0; row < rows; ++row) {
+        const long long here = (At ? (long long) p[0] : pos0) + row;
+        long long nc = (here + 1) / ratio;
+        if (nc > score_stride) nc = score_stride;
+        if (nc < 0) nc = 0;
+        const int n = (int) nc;
+        const int k = n_top < n ? n_top : n;
+        if (blockIdx.x == 0 && t == 0) {
+            sc->prefix = 0;
+            sc->rank = k;
+            sc->last_cnt = 0;
+        }
+        // The row's ids start as -1; the compaction overwrites [0, k).
+        int32_t* ids = d_sel + (size_t) row * (size_t) sel_stride;
+        for (int i = tid; i < sel_stride; i += stride) ids[i] = -1;
+        const int words = (n + 31) / 32;
+        if (n > 0 && k > 0) {
+            for (int b = tid; b < n; b += stride) keys[b] = qsa_order_key(score[(size_t) row * (size_t) score_stride + b],
+                                                                         (uint32_t) b);
+            for (int i = tid; i < words; i += stride) bmp[i] = 0u;
+        }
+        qsa_grid_sync(sc, nctas);
+
+        if (n > 0 && k > 0) {
+            bool early = false;
+            int early_shift = 0;
+            for (int pass = 0; pass < 8; ++pass) {
+                const int shift = qsa_sel_shift(pass);
+                const uint64_t prefix = sc->prefix;
+                const uint64_t pmask = (pass == 0) ? 0ULL : (~0ULL << (shift + 8));
+                const uint64_t pval = prefix & pmask;
+
+                for (int i = t; i < 256; i += (int) blockDim.x) hist[i] = 0u;
+                __syncthreads();
+                for (int b = tid; b < n; b += stride) {
+                    const uint64_t key = keys[b];
+                    if ((key & pmask) == pval) atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+                }
+                __syncthreads();
+                if (t < 256) sc->hist[blockIdx.x * 256 + t] = hist[t];
+                qsa_grid_sync(sc, nctas);
+
+                if (blockIdx.x == 0) {
+                    if (t < 256) {
+                        uint32_t sum = 0;
+                        for (int c = 0; c < (int) gridDim.x; ++c) sum += sc->hist[c * 256 + t];
+                        hist[t] = sum;
+                    }
+                    __syncthreads();
+                    if (t == 0) {
+                        int acc = 0, d = 0, dc = 0;
+                        for (d = 0; d < 256; ++d) {
+                            const int c = (int) hist[d];
+                            if (acc + c >= sc->rank) {
+                                dc = c;
+                                break;
+                            }
+                            acc += c;
+                        }
+                        sc->prefix = prefix | ((uint64_t) (uint32_t) d << shift);
+                        sc->rank -= acc;
+                        sc->last_cnt = dc;
+                    }
+                }
+                qsa_grid_sync(sc, nctas);
+                if (pass < 7 && sc->last_cnt == 1) {
+                    early = true;
+                    early_shift = shift;
+                    break;
+                }
+            }
+
+            uint64_t threshold = sc->prefix;
+            if (early) threshold |= (1ULL << early_shift) - 1ULL;
+            for (int b = tid; b < n; b += stride) {
+                if (keys[b] <= threshold) atomicOr(&bmp[b >> 5], 1u << (b & 31));
+            }
+            qsa_grid_sync(sc, nctas);
+
+            const int cseg = (n + nctas - 1) / nctas;
+            const int clo = blockIdx.x * cseg;
+            int chi = clo + cseg;
+            if (chi > n) chi = n;
+            const int len = chi > clo ? chi - clo : 0;
+            const int seg = (len + (int) blockDim.x - 1) / (int) blockDim.x;
+            const int lo = clo + t * seg;
+            int hi = lo + seg;
+            if (hi > chi) hi = chi;
+            if (lo > chi) hi = lo;
+            int cnt = 0;
+            for (int b = lo; b < hi; ++b)
+                if (bmp[b >> 5] & (1u << (b & 31))) ++cnt;
+            cnts[t] = cnt;
+            __syncthreads();
+            if (t == 0) {
+                int a = 0;
+                for (int i = 0; i < (int) blockDim.x; ++i) {
+                    offs[i] = a;
+                    a += cnts[i];
+                }
+                sc->cnt[blockIdx.x] = a;
+            }
+            qsa_grid_sync(sc, nctas);
+            if (blockIdx.x == 0 && t == 0) {
+                int a = 0;
+                for (int c = 0; c < (int) gridDim.x; ++c) {
+                    sc->off[c] = a;
+                    a += sc->cnt[c];
+                }
+            }
+            qsa_grid_sync(sc, nctas);
+            int o = sc->off[blockIdx.x] + offs[t];
+            for (int b = lo; b < hi; ++b)
+                if (bmp[b >> 5] & (1u << (b & 31))) ids[o++] = (int32_t) b;
+        }
+
+        if (blockIdx.x == 0 && t == 0) {
+            d_tail[2 * (size_t) row] = 0;       // no trailing partial block: the row kernel's empty tail
+            d_tail[2 * (size_t) row + 1] = -1;
+            const long long first = (long long) ((here + 1) / ratio) * (long long) ratio;
+            if (first <= here) {
+                d_tail[2 * (size_t) row] = (int32_t) first;
+                d_tail[2 * (size_t) row + 1] = (int32_t) here;
+            }
+        }
+        // Only now may the next row reuse the key and bitmap scratch: every CTA has finished reading them.
+        qsa_grid_sync(sc, nctas);
+    }
+}
+
 namespace {
 
 // Cooperative launch support and the occupancy cap.  The engine calls selection from one thread, so a plain
@@ -1346,6 +1503,10 @@ int qsa_sel_sms(int dev) {
 }
 
 }  // namespace
+
+bool qsa_decode_coop_select(int rows, int n_complete, bool coop) {
+    return coop && rows >= 1 && rows <= kQsaWindowRows && n_complete >= kQsaSelCoopMin;
+}
 
 size_t qsa_select_workspace_bytes(int max_blocks) {
     if (max_blocks < 0) return 0;
@@ -1514,6 +1675,34 @@ bool qsa_select_device_rows_packed(const float* d_score, int score_stride, int r
     if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
     const int sms = qsa_sel_sms(dev);
     if (sms < 1) return false;
+    // A decode window at a long context: the row kernel gives every row one CTA, and one CTA scanning 32k blocks
+    // is 348 us against 81 us split across the grid.  One cooperative launch splits each row's blocks in turn.
+    // A short context (below the cooperative floor) and a recorded launch keep the row kernel.
+    long long nmax = ((long long) pos0 + rows) / ratio;   // row rows-1's complete-block count
+    if (nmax > score_stride) nmax = score_stride;
+    if (nmax < 0) nmax = 0;
+    if (!at && qsa_decode_coop_select(rows, (int) nmax, g_sel_coop)) {
+        int grid = ((int) nmax + kQsaSelThreads - 1) / kQsaSelThreads;
+        if (grid < 1) grid = 1;
+        if (grid > g_sel_cap) grid = g_sel_cap;
+        const float* score = d_score;
+        int ss = score_stride, rws = rows, ntop = n_top, rat = ratio, sstride = sel_stride;
+        long long p0 = (long long) pos0;
+        uint64_t* keys = (uint64_t*) ws->keys;
+        uint32_t* bmp = ws->bmp;
+        QsaSelScratch* sc = (QsaSelScratch*) ws->scratch;
+        int32_t* ids = d_sel;
+        int32_t* tail = d_tail;
+        const long long* pp = nullptr;
+        void* args[] = {(void*) &score, (void*) &ss,     (void*) &rws,     (void*) &ntop, (void*) &rat,
+                        (void*) &p0,    (void*) &keys,   (void*) &bmp,     (void*) &sc,   (void*) &ids,
+                        (void*) &sstride, (void*) &tail, (void*) &pp};
+        if (cudaLaunchCooperativeKernel((void*) qsa_select_coop_rows_packed_kernel<false>, dim3((unsigned) grid),
+                                        dim3((unsigned) kQsaSelThreads), args, 0, (cudaStream_t) stream) ==
+            cudaSuccess)
+            return true;
+        cudaGetLastError();   // a grid that will not co-reside: fall back to the row kernel
+    }
     const int max_slices = sms < kQsaSelCtas ? sms : kQsaSelCtas;
     const int slices = max_slices < rows ? max_slices : rows;
     if (!qsa_rows_alloc(dev, max_slices, ws->max_blocks)) return false;

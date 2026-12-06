@@ -58,9 +58,11 @@ inline constexpr int kQsaCacheElemBytes = 2;        ///< f16 width; the default 
 inline constexpr int kQsaCacheLayers = 11;          ///< 10 trunk QSA layers plus the block-40 MTP layer
 inline constexpr int kQsaSparseAbove = 2048;        ///< tokens above which the sparse mask runs (qsa_mode 1)
 
-/// The indexer cache's storage.  q4_0 is the default: 72 bytes a 128-key instead of f16's 256, so 11 layers
-/// cost 3.5x less VRAM and the score reads 3.5x fewer bytes.  q8_0 and f16 stay selectable and keep the same
-/// arithmetic; only the storage and the dequantise change.
+/// The indexer cache's storage.  q4_0 is the engine default: 72 bytes a 128-key instead of f16's 256, so 11
+/// layers cost 3.5x less VRAM and the score reads 3.5x fewer bytes.  q8_0 and f16 stay selectable.
+/// Owner report 2026-12-06: q4_0 AND q8_0 both degrade Qwen4 - it gets stuck repeating tool calls - while
+/// f16 works.  Both packed formats share one code path, so this is a defect to find, not a precision limit;
+/// the launcher defaults to f16 until it is fixed.
 enum class QsaCacheFmt : int { kF16 = 0, kQ8_0 = 1, kQ4_0 = 2 };
 inline constexpr QsaCacheFmt kQsaCacheDefault = QsaCacheFmt::kQ4_0;
 
@@ -371,6 +373,11 @@ bool qsa_select_device_rows_packed(const float* d_score, int score_stride, int r
                                    int sel_stride, int32_t* d_tail, const QsaSelectWorkspace* ws,
                                    int ratio = kQsaRatio, int n_top = kQsaTopBlocks, void* stream = nullptr,
                                    const long long* at = nullptr);
+
+/// Whether a packed row-batch takes the cooperative multi-CTA selector instead of the one-CTA-a-row kernel.  A
+/// decode window at a long context does; a short context or a card without cooperative launch does not.  A test
+/// reads the same decision the engine takes.
+bool qsa_decode_coop_select(int rows, int n_complete, bool coop);
 
 /// Allocate the row-batched selector's per-CTA scratch once, before any launch is recorded.  A CUDA graph
 /// capture cannot allocate, so a recorded Qwen4 layer calls this at load: the scratch is sized for the widest

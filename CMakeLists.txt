@@ -2420,6 +2420,21 @@ if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
   set_tests_properties(qwen4_gdn_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# Qwen4's beta|alpha projection: one several-matrix launch (gdn_project_beta_alpha) must give the bytes two
+# native_mmvq launches give, for the formats and row counts a GDN block uses, and refuse a row count past the
+# slot list.  Needs a card; skips (77).
+if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+  add_executable(qwen4_gdn_pair_test tests/core/qwen4_gdn_pair_test.cu src/hyper/qwen4_gdn.cu
+                                      src/hyper/kernels.cu)
+  target_include_directories(qwen4_gdn_pair_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                          ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper
+                                                          ${_strata_gpu_include_directories})
+  target_link_libraries(qwen4_gdn_pair_test PRIVATE strata_kernels ${_strata_gpu_blas_target}
+                                                       ${_strata_gpu_runtime_target})
+  add_test(NAME qwen4_gdn_pair_test COMMAND qwen4_gdn_pair_test)
+  set_tests_properties(qwen4_gdn_pair_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # Qwen4's three KV formats, row bytes and refusal: the row and per-token cost computed from the model's
 # attention shape and the allocation arithmetic in qwen4.cpp, plus the refusal of a fourth format by name.
 # Host only: no card, no model.

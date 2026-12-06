@@ -61,4 +61,11 @@ void gdn_fused_generic(const float* proj, float* past, const float* conv_w, cons
                        float* conv_snap = nullptr, float* state_snap = nullptr, size_t stride = 0,
                        unsigned snaps = 0);
 
+/// beta and alpha are two row ranges of one GGUF tensor (`ssm_beta_alpha`) and read the same token's Q8_1
+/// image, so one several-matrix launch computes both.  `rows` tokens are `2 * rows` matrices, each with its
+/// own column of `xq` (`rows` <= kMmvqSlotsMax / 2, 16 today).  False, with nothing launched, when the format
+/// has no several-matrix kernel or an argument is outside that shape; the caller then runs its two launches.
+bool gdn_project_beta_alpha(int type, const void* beta, const void* alpha, const void* xq, float* beta_out,
+                            float* alpha_out, int rows, int n_in, int n_head, void* stream);
+
 }  // namespace strata::poly::qwen4

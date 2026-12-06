@@ -48,6 +48,7 @@ A compiled test can also be run by `ctest -C Release -L suite`.
 | `prod/docs_contract_test.py` | every lane is documented with its toolkit window, and a dropped lane is not offered again |
 | `prod/repo_hygiene_test.py` | no local path, no binary blob, no unregistered compiled test, no dead test file |
 | `core/qwen4_gdn_math_test.cpp` | Qwen4's gated delta net gate is sigmoid, not Qwen3.6's silu, through the exact composition the unit runs |
+| `core/qwen4_gdn_pair_test.cu` | Qwen4's beta|alpha projection from one several-matrix launch equals two native_mmvq launches bit for bit, for Q4_K, Q6_K and Q8_0 at 1, 4, 8 and 16 rows, and refuses a row past the slot list (needs a card, skips 77) |
 | `core/qwen4_block_batch_test.cpp` | Qwen4 block 40's batched attention is wired for n rows through one `block_attend()` path, `--batch-mtp` is no longer refused, and no batched guess is advertised before the engine hook can batch one |
 | `core/qwen4_block_batch_test.cu` | Qwen4 block 40's attention over 3 rows equals 3 one-row launches at the same positions, row for row, dense and through the sparse mask (needs a card, skips 77) |
 | `core/qwen4_ple_block_batch_test.cpp` | Qwen4's PLE block over a chunk equals the one-row-per-call chain bit for bit, and issues 6 launches a chunk, not 6 a row (needs a card, skips 77) |

@@ -25,6 +25,8 @@
 #include "qwen4_gdn.hpp"
 #include "qwen4_math.hpp"
 
+#include "strata/kernels/native_mmvq.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -413,6 +415,27 @@ void gdn_fused(const float* proj, float* past, const float* conv_w, const float*
         stride, snaps);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("gdn_fused: ") + cudaGetErrorString(e));
+}
+
+bool gdn_project_beta_alpha(int type, const void* beta, const void* alpha, const void* xq, float* beta_out,
+                            float* alpha_out, int rows, int n_in, int n_head, void* stream) {
+    if (rows < 1 || rows > kernels::kMmvqSlotsMax / 2 || !beta || !alpha || !xq || !beta_out || !alpha_out ||
+        n_in <= 0 || n_head <= 0)
+        return false;
+    // The image quant_xn() wrote is one token after another, each n_in/32 blocks, so a token's pointer is
+    // this stride apart.  beta's matrix is row 0 of the pair and alpha's is the next, both n_in by n_head.
+    kernels::MmvqSlots slots{};
+    const std::size_t token = kernels::native_q8_1_bytes(n_in);
+    for (int t = 0; t < rows; ++t) {
+        const void* at = static_cast<const uint8_t*>(xq) + (std::size_t) t * token;
+        slots.w[2 * t] = beta;
+        slots.x[2 * t] = at;
+        slots.y[2 * t] = beta_out + (std::size_t) t * (std::size_t) n_head;
+        slots.w[2 * t + 1] = alpha;
+        slots.x[2 * t + 1] = at;
+        slots.y[2 * t + 1] = alpha_out + (std::size_t) t * (std::size_t) n_head;
+    }
+    return kernels::native_mmvq_slots(type, slots, 2 * rows, n_in, n_head, stream);
 }
 
 }  // namespace strata::poly::qwen4

@@ -825,8 +825,17 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
 void Qwen4::gdn(Block& B, int n) {
     lin(B.wqkv, xn_, proj_, n, xq_);
     lin(B.wz, xn_, z_, n, xq_);
-    lin(B.beta, xn_, beta_, n, xq_);
-    lin(B.alpha, xn_, alpha_, n, xq_);
+    // beta and alpha are the two row ranges of ssm_beta_alpha and read the same token's Q8_1 image.  One
+    // several-matrix launch computes both where the format allows (a launch a block, ~30 a token); the two
+    // projections otherwise.  A scaled view or a row count above the slot list falls back unchanged.
+    const bool ba_one = B.beta.scale == 1.0f && B.alpha.scale == 1.0f && B.beta.type == B.alpha.type &&
+                        B.beta.n_in == B.alpha.n_in &&
+                        qwen4::gdn_project_beta_alpha((int) B.beta.type, B.beta.p, B.alpha.p, xq_, beta_, alpha_, n,
+                                                      B.beta.n_in, v_heads_, st_);
+    if (!ba_one) {
+        lin(B.beta, xn_, beta_, n, xq_);
+        lin(B.alpha, xn_, alpha_, n, xq_);
+    }
     // A snapshot is a side write: it cannot change s, past or out, so outside a guess window it is skipped
     // instead of written to scratch that nothing reads (2 MiB of state write a block, 30 blocks a token).
     float* snap = snap_bits_ ? snap_at_ : nullptr;

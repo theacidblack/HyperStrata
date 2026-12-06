@@ -507,6 +507,10 @@ if(STRATA_BUILD_TESTS)
   target_compile_definitions(read_policy_test PRIVATE
                              STRATA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
+  # the conversation cache's answer-end checkpoint defaults on; an explicit false value is the control
+  strata_add_suite_test(cache_policy_test tests/core/cache_policy_test.cpp)
+  target_include_directories(cache_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper)
+
   # the startup storybook (STRATA_DEV_LOG's DEV_ENV header): fixed key order, spaces folded,
   # unknown for a failed read, STRATA_* sorted, and the same switch as the request line
   # (host only, no GPU, no model; the CUDA half stays out of this target)

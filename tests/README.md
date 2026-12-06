@@ -66,6 +66,7 @@ A compiled test can also be run by `ctest -C Release -L suite`.
 | `core/dev_steps_test.cpp` | the decode step histogram (`STRATA_DEV_LOG`) keeps its p50/p90/p99, its worst step and its above-twice-the-median count |
 | `core/qwen4_prefill_rules_test.cpp` | a Qwen4 prefill call sizes its dense attention row chunk from this call's positions (never below 1 or above the cap) and its QSA score launch from the call's own complete blocks, and the PLE flag reaches the replay rule while the dead GDN scratch is gone |
 | `core/read_policy_test.cpp` | a multi-stream prompt read takes the grouped path instead of the two-call host ring, and `STRATA_PREFILL_HOST_RESIDUAL` forces the old path |
+| `core/cache_policy_test.cpp` | the conversation cache's answer-end checkpoint defaults on, and only an explicit false value turns it off |
 | `core/dev_env_test.cpp` | the startup storybook (`DEV_ENV`) keeps its fixed key order, folds a value that carries a space, prints `unknown` for a card or a build stamp it could not read, collects only set `STRATA_*` variables sorted, and obeys the same `STRATA_DEV_LOG` gate |
 | `cuda/stage_dma_test.cu` | the same plan through real pinned-to-card copies: a kept round copies nothing, a call's copies stay inside the chunk, and every staged byte is the expert's own gate, up and down (needs a card, skips 77) |
 | `compiled/gpu_lane_test` | the lane table's own laws (`src/core/gpu_lane_test.cpp`) |

@@ -5,6 +5,7 @@
 //
 // The protocol is the one `strata --serve` speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
+#include "cache_policy.hpp"
 #include "conversations.hpp"
 #include "cpu_pin_list.hpp"
 #include "dev_log.hpp"
@@ -442,7 +443,7 @@ struct CacheFlags {
     CacheOptions o;
     long long min_free_mib = 2560;   // parking leaves this much physical RAM free
     bool park_auto = false;          // --conversation-cache-mib auto: park_mib from the RAM free once loaded
-    bool after_answer = false;       // STRATA_CACHE_AFTER_ANSWER=1: a checkpoint at each answer's end
+    bool after_answer = true;        // a checkpoint at each answer's end; STRATA_CACHE_AFTER_ANSWER=0 is the control
 };
 
 // Whether the repeat lookup still pays, over the rounds of one request (Session::generate()).  A lookup round is
@@ -1195,7 +1196,7 @@ int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& 
     engine.trim();
     // Said once, on or off, so a run's log shows which it was.
     std::fprintf(stderr, "hyper: conversation cache: a checkpoint at the end of each answer is %s "
-                         "(STRATA_CACHE_AFTER_ANSWER=1 turns it on)\n",
+                         "(STRATA_CACHE_AFTER_ANSWER=0 turns it off)\n",
                  ss.flags.after_answer ? "on" : "off");
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld vram_free_mib=%lld vram_elastic=1 "
@@ -2480,10 +2481,11 @@ int main(int argc, char** argv) {
             o.tail_skip = std::atoi(v);
         }
     }
-    // Off by default: a checkpoint at an answer's end is one more 63 MiB state of Qwen3.6's in the ring, and a
-    // turn only gains by it when its prompt keeps the answer whole.  =1 turns it on.
-    if (const char* v = std::getenv("STRATA_CACHE_AFTER_ANSWER"); v && std::string(v) == "1")
-        cache.after_answer = true;
+    // On by default: a checkpoint at an answer's end lets the next turn resume from the answer it just received
+    // instead of reading it again, which is 0.6 s for 500 tokens and 2.4 s for 2,000.  It costs one more state in
+    // the ring, and after_answer() keeps the ring's count and the host's min-free rule.  STRATA_CACHE_AFTER_ANSWER=0
+    // is the control arm.
+    cache.after_answer = strata::poly::cache_after_answer_enabled(std::getenv("STRATA_CACHE_AFTER_ANSWER"));
     // STRATA_EXPERT_POLICY=adaptive: the same switch as --expert-policy, for the lab and for a run config.
     if (const char* v = std::getenv("STRATA_EXPERT_POLICY")) {
         const std::string s = v;

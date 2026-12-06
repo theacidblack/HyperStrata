@@ -39,6 +39,12 @@ class Projectors(unittest.TestCase):
         self.assertIn("mmproj-BF16", projector)
         self.assertIsNone(reason)
 
+    def test_qwen4_has_the_qwen3vl_projector(self):
+        projector, reason = vision_support("qwen4exp")
+        self.assertIn("qwen3vl", projector)
+        self.assertIn("mmproj-BF16", projector)
+        self.assertIsNone(reason)
+
     def test_clover_has_none_and_says_why(self):
         projector, reason = vision_support("clover_moe")
         self.assertIsNone(projector)

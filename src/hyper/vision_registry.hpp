@@ -6,7 +6,8 @@
 //
 // The table is header-only and free of CUDA and llama.cpp, so a test can check it without a card or a
 // model.  Qwen3.6 (qwen35moe) expects the qwen3vl merger.  clover_moe is a Qwen3.6-family file with no
-// picture path.  Flint is text only.  Inkling 2 expects its own inkling2v projector.
+// picture path.  Flint is text only.  Inkling 2 expects its own inkling2v projector.  Qwen4 expects
+// the qwen3vl merger in its mmproj-BF16 file.
 #pragma once
 
 #include <string>
@@ -25,6 +26,7 @@ constexpr VisionArch kVisionArchs[] = {
     {"clover_moe", false, nullptr, "this model reads text only; its architecture has no picture projector"},
     {"flint", false, nullptr, "this model reads text only; its architecture has no picture projector"},
     {"inkling2", true, "inkling2v", nullptr},
+    {"qwen4exp", true, "qwen3vl_merger", nullptr},
 };
 
 // The row for an architecture, or nullptr when the engine does not run it.

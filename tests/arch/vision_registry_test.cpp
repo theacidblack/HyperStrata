@@ -23,7 +23,7 @@ int main() {
     using namespace strata::test;
 
     // Absent --mmproj: every architecture is text only, exactly as before.
-    for (const char* arch : {"qwen35moe", "clover_moe", "flint", "inkling2"})
+    for (const char* arch : {"qwen35moe", "clover_moe", "flint", "inkling2", "qwen4exp"})
         check_text(mmproj_refusal(arch, ""), "", (std::string(arch) + " without --mmproj is unchanged").c_str());
 
     // Qwen3.6 accepts a paired projector.
@@ -34,6 +34,10 @@ int main() {
     check_text(mmproj_refusal("inkling2", kMmproj), "", "inkling2 accepts --mmproj");
     check_text(vision_projector("inkling2"), "inkling2v", "inkling2 expects its own projector");
     check(vision_projector("inkling2") != vision_projector("qwen35moe"), "the two projectors differ");
+
+    // Qwen4 accepts the Qwen3VL merger in its own mmproj file.
+    check_text(mmproj_refusal("qwen4exp", kMmproj), "", "qwen4exp accepts --mmproj");
+    check_text(vision_projector("qwen4exp"), "qwen3vl_merger", "qwen4exp expects the qwen3vl merger");
 
     // clover_moe is inside the Qwen family but has no picture path: the refusal names the arch.
     const std::string clover = mmproj_refusal("clover_moe", kMmproj);
@@ -55,6 +59,7 @@ int main() {
     const std::string names = vision_help_names();
     check_has(names, "qwen35moe", "help names qwen35moe");
     check_has(names, "inkling2", "help names inkling2");
+    check_has(names, "qwen4exp", "help names qwen4exp");
     check_lacks(names, "clover_moe", "help leaves out clover_moe");
     check_lacks(names, "flint", "help leaves out flint");
 

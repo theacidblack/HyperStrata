@@ -48,15 +48,13 @@ VISION = {
               "reason": "this model has no picture projector; Flint reads text only"},
     # Inkling 2: the inkling2v projector (tools/vision/patch-inkling2v), in its mmproj-BF16 file
     "inkling2": {"projector": "inkling2v", "file": "mmproj-BF16.gguf", "reason": None},
-    # Qwen4-35B-A3B: this port is text only; no projector is wired for its architecture yet
-    "qwen4": {"projector": None, "file": None,
-              "reason": "this model has no picture path; qwen4exp reads text only"},
+    # Qwen4-35B-A3B: the Qwen3VL merger, in its mmproj-BF16 file (checked from the GGUF header)
+    "qwen4": {"projector": "qwen3vl", "file": "mmproj-BF16.gguf", "reason": None},
 }
 
 # A GGUF arch inside a family that reads no pictures of its own: the engine's `sees()` is false for it.
 NO_VISION_ARCHS = {
     "clover_moe": "this model has no picture path; clover_moe reads text only",
-    "qwen4exp": "this model has no picture path; qwen4exp reads text only",
 }
 
 

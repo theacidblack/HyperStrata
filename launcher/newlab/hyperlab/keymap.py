@@ -82,6 +82,7 @@ SOFT_SHADOWS = {
     "models": {"t": "presets screen (the theme lives in Settings, not on T)"},
     "launchers": {
         "b": "open the selected run's task view (app b returns to the task)",
+        "t": "apply a preset to the selected launcher (the theme lives in Settings)",
         "up": "move the launcher cursor up (shell cursor key)",
         "down": "move the launcher cursor down (shell cursor key)",
         "home": "first launcher (shell home key)",
@@ -268,6 +269,7 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
         KeyRow("o", "o", "refresh", "refresh"),
         KeyRow("e", "e", "edit", "edit"),
         KeyRow("c", "c", "context", "context"),
+        KeyRow("t", "t", "preset", "presets"),
         KeyRow("y", "y", "copy", "copy"),
         KeyRow("R", "R", "rename", "rename"),
         KeyRow("n", "n", "new", "new"),

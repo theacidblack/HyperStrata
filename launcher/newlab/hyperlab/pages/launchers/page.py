@@ -96,6 +96,7 @@ class LaunchersPage(LabPage):
         Binding("e", "edit", "Edit"),
         Binding("R", "rename", "Rename"),
         Binding("c", "context", "Context"),
+        Binding("t", "presets", "Presets"),
         Binding("y", "copy", "Copy"),
         Binding("n", "new", "New"),
         Binding("ctrl+r", "restore", "Restore"),
@@ -835,6 +836,28 @@ class LaunchersPage(LabPage):
         if row is None:
             return ActionResult(False, "no launcher is selected")
         return self._delegate("action_context", row)
+
+    def action_presets(self) -> None:
+        self.open_presets()
+
+    def open_presets(self) -> ActionResult:
+        """T: apply one family preset to the selected launcher, here on this page.
+
+        The preset picker is the Models page's own screen.  It already stores the
+        row it is given, so the launcher is set from presets without a detour.
+        """
+        row = self._selected_or_empty()
+        if row is None:
+            return ActionResult(False, "no launcher is selected")
+        from hyperlab.pages.models.presets import PresetPickerScreen
+
+        lab = getattr(self.service, "lab", None)
+        self.app.push_screen(PresetPickerScreen(row.model, lab), self._after_preset)
+        return ActionResult(True, f"presets for {row.title}")
+
+    def _after_preset(self, answer: bool | None) -> None:
+        if answer:
+            self.reload()
 
     def copy_selected(self) -> ActionResult:
         """Y: make a variant of this launcher under a new name."""

@@ -464,9 +464,30 @@ def test_the_page_bindings_leave_the_global_keys_alone() -> None:
     assert bindings["b"] == "task_view"
     assert bindings["o"] == "refresh"
     assert bindings["ctrl+r"] == "restore"
+    assert bindings["t"] == "presets"
     for key in ("up", "down", "home", "end", "pageup", "pagedown"):
         assert key in bindings
-    assert {"1", "2", "3", "4", "5", "6", "t", "q", "r"} .isdisjoint(bindings)
+    assert {"1", "2", "3", "4", "5", "6", "q", "r"}.isdisjoint(bindings)
+
+
+def test_t_opens_the_preset_picker_for_the_selected_launcher(tmp_path: Path) -> None:
+    """T sets the launcher from presets on this page, not through the Models page."""
+    lab = make_lab(tmp_path)
+    svc, _events, _calls = service(lab)
+    page = page_for(svc)
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.2)
+            page.reload()
+            await pilot.pause(0.2)
+            assert page.rows
+            await pilot.press("t")
+            await pilot.pause(0.2)
+            assert pilot.app.screen.__class__.__name__ == "PresetPickerScreen"
+            assert pilot.app.screen.row["id"] == page.rows[0].id
+
+    run(check())
 
 
 # --------------------------------------------------------------------------

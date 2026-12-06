@@ -25,7 +25,19 @@ from hyperlab.pages.logs.line_view import (  # noqa: E402
     newest_note,
     split_stamp,
 )
-from hyperlab.pages.server import line_view as server_line_view  # noqa: E402
+from hyperlab.pages.server.inference import (  # noqa: E402
+    Event,
+    Request,
+    scan,
+    summarise,
+)
+from hyperlab.pages.server.line_view import (  # noqa: E402
+    WIDE_MIN,
+    event_text,
+    footer_note,
+    request_header,
+    request_text,
+)
 from hyperlab.pages.server.page import ServerPage  # noqa: E402
 from hyperlab.pages.server.summary import (  # noqa: E402
     ACT_LABEL,
@@ -36,12 +48,15 @@ from hyperlab.pages.server.summary import (  # noqa: E402
     context_from_run_file,
     context_text,
     fact_rows,
+    kv_from_run_file,
     percent_text,
     ram_text,
     rate_value,
     render_activity,
     render_facts,
     requests_text,
+    serving_text,
+    uptime_text,
     vram_text,
 )
 from hyperlab.services.live import LiveReading  # noqa: E402
@@ -106,49 +121,145 @@ def test_the_newest_strip_uses_the_accent_and_says_follow() -> None:
     assert "paused" in paused.plain and "8 of 12 lines" in paused.plain
 
 
-def test_the_server_feed_and_the_logs_viewer_share_one_row_shape() -> None:
-    samples = (
-        "an ordinary line",
-        " load   experts loaded: in 8.4 s",
-        " ready  http://127.0.0.1:8080/v1",
-        "2026-12-02 23:41:02  read  8,192 / 8,192  12.4 s  661 tok/s",
-        "fatal: out of memory",
-        "[hyper] prefill  2,000t/s 1s",
-        "[hyper] decode   170t/s   2s",
-        "[hyper] drafts   182 of 200 91%",
+def test_the_server_request_row_reads_as_an_inference_record() -> None:
+    line = (
+        "strata serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms "
+        "(1989.0 tok/s), 68 generated in 714 ms (95.2 tok/s), drafts accepted 42 of 51"
     )
-    for sample in samples:
-        assert server_line_view.kind_of(sample) == kind_of(sample)
-        assert server_line_view.line_text(sample, "sand", width=60).plain == line_text(
-            sample, "sand", width=60
-        ).plain
-    assert server_line_view.KIND_ROLE == KIND_ROLE
+    records = scan([line]).records
+    assert len(records) == 1 and isinstance(records[0], Request)
+    request = records[0]
+    assert request.prompt == 14259 and request.output == 68
+    assert request.prefill == 1989.0 and request.decode == 95.2
+    assert request.drafts_ok == 42 and request.drafts_all == 51
+    assert round(request.total_ms) == 7883
+    wide = request_text(request, "sand", width=120)[0].plain
+    assert "PROMPT" not in wide  # values, not headers
+    assert "14,259 tok" in wide and "1,989 t/s" in wide
+    assert "68 tok" in wide and "95.2 t/s" in wide
 
 
-def test_a_hyper_line_reaches_the_feed_unchanged() -> None:
-    for line in ("[hyper] prefill  2,000t/s 1s",
-                 "[hyper] decode   170t/s   2s",
-                 "[hyper] drafts   182 of 200 91%"):
-        text = server_line_view.line_text(line, "sand", width=80)
-        assert text.plain.endswith(line), text.plain
+def test_the_request_header_names_the_same_cells_as_the_row() -> None:
+    header = request_header("sand", width=200).plain
+    for name in ("PROMPT", "PREFILL", "OUTPUT", "DECODE", "TOTAL", "CACHE", "DRAFTS"):
+        assert name in header, header
+    # A stop column appears only on a request that printed one.
+    assert "STOP" not in header, header
+    assert "DRAFTS" not in request_header("sand", width=120).plain
+    # The header and a row put the first numeric cell in the same column.
+    row = request_text(
+        scan(
+            [
+                "strata serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms "
+                "(1989.0 tok/s), 68 generated in 714 ms (95.2 tok/s)"
+            ]
+        ).records[0],
+        "sand",
+        width=200,
+    )[0].plain
+    assert header.index("PROMPT") + len("PROMPT") == (
+        row.index("14,259 tok") + len("14,259 tok")
+    )
 
 
-def test_hyper_numbers_use_the_theme_accent_for_all_four_themes() -> None:
-    line = "[hyper] decode   170t/s 4s"
+def test_a_narrow_screen_gets_two_short_rows_not_one_clipped_one() -> None:
+    request = scan(
+        [
+            "strata serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms "
+            "(1989.0 tok/s), 68 generated in 714 ms (95.2 tok/s)"
+        ]
+    ).records[0]
+    rows = request_text(request, "sand", width=80)
+    assert len(rows) == 2
+    assert all(len(row.plain) <= 80 for row in rows)
+    joined = "\n".join(row.plain for row in rows)
+    assert "14,259 in" in joined and "68 out" in joined
+    assert "prefill 1,989 t/s" in joined and "decode 95.2 t/s" in joined
 
-    def covers(text, index: int, style: str) -> bool:
-        return any(span.start <= index < span.end and span.style == style for span in text.spans)
+
+def test_prefill_decode_slow_and_failure_each_use_their_role() -> None:
+    request = scan(
+        [
+            "strata serve: prompt 900 tokens = 0 reused + 900 read in 500 ms "
+            "(1800.0 tok/s), 60 generated in 3000 ms (20.0 tok/s)"
+        ]
+    ).records[0]
+
+    def styles(texts) -> set[str]:
+        return {span.style for text in texts for span in text.spans}
 
     for theme in palette.THEME_ORDER:
-        text = line_text(line, theme, width=80)
-        start = text.plain.index("[hyper]")
-        assert covers(text, start, palette.colour(theme, "muted"))
-        rate = text.plain.index("170", start)
-        assert covers(text, rate, palette.colour(theme, "accent"))
-        second = text.plain.index("4s", start)
-        assert covers(text, second, palette.colour(theme, "accent"))
-        label = text.plain.index("decode", start)
-        assert not covers(text, label, palette.colour(theme, "accent"))
+        normal = request_text(request, theme, width=120, slow=False)
+        assert palette.colour(theme, "accent") in styles(normal)
+        assert palette.colour(theme, "accent2") in styles(normal)
+        slow = request_text(request, theme, width=120, slow=True)
+        assert palette.colour(theme, "warn") in styles(slow)
+        assert "SLOW" in slow[0].plain
+        failed = event_text(Event(at="19:00:00", word="FAILED", text="refused"), theme)
+        assert palette.colour(theme, "bad") in styles([failed])
+
+    # The window's own peak marks a slow answer; fewer than three samples do not.
+    thin = summarise(scan([]).records)
+    assert thin.slow(10.0) is False
+
+
+def test_an_engine_or_build_line_never_becomes_an_inference_record() -> None:
+    lines = [
+        "hyper: load: 42% (weights)",
+        "hyper: STRATA_FATTN: prompt attention through a kernel",
+        "hyper: unknown option --mmproj",
+        "loaded in 8.4 s; 2,017 of 2,183 routed experts in VRAM (3.56 GiB), 6 threads",
+        "an ordinary sentence",
+    ]
+    result = scan(lines)
+    records = result.records
+    # The option error is a failure the owner must see; nothing else is a row.
+    assert [type(row).__name__ for row in records] == ["Event"]
+    assert records[0].word == "FAILED"
+    assert "unknown option" in records[0].text
+
+
+def test_a_live_tick_is_the_current_activity_not_a_request() -> None:
+    result = scan(
+        [
+            "[hyper] prefill  2,000t/s 1s",
+            "[hyper] decode   170t/s   2s",
+        ]
+    )
+    assert result.records == ()
+    assert result.current is not None
+    assert result.current.word == "decode"
+    assert result.current.rate == 170.0
+    assert result.current.sentence == "writing the answer 170 t/s"
+
+
+def test_the_serving_block_never_invents_a_missing_number() -> None:
+    empty = summarise(scan([]).records)
+    text = serving_text(
+        summary=empty,
+        now_sentence="",
+        model="",
+        context="n/a",
+        kv="",
+        up="",
+        width=200,
+        detail=2,
+    ).plain
+    assert "requests none yet" in text
+    assert "not measured" in text
+    assert "0 tok/s" not in text
+
+
+def test_a_request_echo_line_and_a_debug_kind_are_read_too() -> None:
+    lines = [
+        "[hyper] req /v1/chat/completions: msgs=3 tools=0 stream=True",
+        "[hyper] request prompt 1200 cached 1000 output 30 prompt_read 50 ms "
+        "total 900 ms prefill 4000.0 tok/s decode 33.3 tok/s",
+    ]
+    request = scan(lines).records[0]
+    assert isinstance(request, Request)
+    assert request.kind == "/v1/chat/completions"
+    assert request.cache_percent == (1000 / 1200 * 100)
 
 
 # --------------------------------------------------------------------------
@@ -246,12 +357,15 @@ def _running_service(tmp_path: Path):
         " load   experts loaded: in 8.4 s",
         " ready  http://127.0.0.1:8099/v1",
         " read      8,192 /   8,192     12.4 s     661 tok/s",
-        " answer      41 /     512      0.5 s    81.3 tok/s",
+        "strata serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms "
+        "(1989.0 tok/s), 68 generated in 714 ms (95.2 tok/s)",
     ]
     return svc
 
 
-def test_the_server_page_shows_one_status_line_and_the_log(tmp_path: Path) -> None:
+def test_the_server_page_shows_the_masthead_the_serving_block_and_the_stream(
+    tmp_path: Path,
+) -> None:
     svc = _running_service(tmp_path)
     page = ServerPage(svc, id="page-server", classes="page")
 
@@ -264,9 +378,14 @@ def test_the_server_page_shows_one_status_line_and_the_log(tmp_path: Path) -> No
             assert len(plain.splitlines()) == 1, plain
             assert "131,072" in plain, plain
             assert "http://127.0.0.1:8099/" in plain, plain
-            assert "last engine line" in plain, plain
-            assert page.feed_panel.display
-            assert page.feed_panel.size.height >= page.size.height // 2
+            assert "no output" in plain, plain
+            serving = str(page.query_one("#server-serving").render())
+            assert "requests 1" in serving, serving
+            # Wide and tall: the measured rates are on screen.
+            assert "1,989 tok/s" in serving, serving
+            assert "95.2 tok/s" in serving, serving
+            assert page.stream.display
+            assert page.stream.size.height >= page.size.height // 2
 
     run(check())
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 
-from . import brand, terminal
+from . import brand, terminal, termtheme
 from .app import PAGE_NAMES, HyperLab
 
 
@@ -30,6 +30,12 @@ def main(argv: list[str] | None = None) -> int:
 
         return selfcheck.run()
     terminal.prepare(brand.TITLE)
+    # Ask the terminal for its own background once, before the first frame, so
+    # a white or pale host gets the dark-on-light ramp instead of invisible
+    # white text.  A silent terminal keeps the shipped dark ramp.
+    from .tokens import palette
+
+    palette.set_light(termtheme.light_mode())
     try:
         HyperLab().run()
     finally:

@@ -1,41 +1,41 @@
-"""One file-state mark per row, and one sentence only when there is news.
+"""One state word per row, and one sentence only when there is news.
 
-A ready file says nothing.  The row is present, so the file is there; saying
-``file ok`` on every row is a fact with no information, and it pushed the real
-state words off the screen.  A file that is missing or refused carries a glyph
-in front of its name, and the detail line says what to do about it.
+The table's STATE column always carries a word, because colour never carries
+the state alone.  The detail sentence under the table says nothing for a ready
+file: the row is present, so the file is there, and a second ``file ok`` pushed
+the useful facts off the screen.  A file that is missing or refused keeps that
+word in the table and gets one sentence with the key that fixes it.
 """
 
 from __future__ import annotations
 
 from hyperlab.services import models as service
 
-FILE_WORDS = {
+#: The one word a table cell can carry.  A state always has a word, never a
+#: colour alone; ``ready`` is muted so it does not compete with the name.
+STATE_WORDS: dict[str, str] = {
     "ready": "file ok",
     "missing": "missing",
     "no file": "no file",
     "not ready": "refused",
 }
 
-#: The mark a row carries when its file needs attention: (prefix, colour role).
-#: ``ready`` has no mark at all.  Only ``bad`` is red; the rest is text plus a
-#: glyph, so a monochrome screen still reads.
-STATE_MARKS: dict[str, tuple[str, str]] = {
-    "ready": ("", ""),
-    "missing": ("! ", ""),
-    "no file": ("! ", ""),
-    "not ready": ("x ", "bad"),
+STATE_ROLES: dict[str, str] = {
+    "ready": "muted",
+    "missing": "warn",
+    "no file": "warn",
+    "not ready": "bad",
 }
 
 
-def file_word(state: service.ModelState) -> str:
-    """The file-state word for one row: 'file ok', 'missing' or 'refused'."""
-    return FILE_WORDS.get(state.word, state.word)
+def state_word(state: service.ModelState) -> str:
+    """The short state column word: ready, missing, no file or refused."""
+    return STATE_WORDS.get(state.word, "refused")
 
 
-def state_mark(state: service.ModelState) -> tuple[str, str]:
-    """The glyph and colour role a row carries; empty when the file is fine."""
-    return STATE_MARKS.get(state.word, ("x ", "bad"))
+def state_role(state: service.ModelState) -> str:
+    """The palette role for the state word; a word carries the meaning."""
+    return STATE_ROLES.get(state.word, "bad")
 
 
 def state_sentence(state: service.ModelState) -> str:
@@ -54,4 +54,10 @@ def state_sentence(state: service.ModelState) -> str:
     return f"refused: {reason}; press p to pick another file or del to remove this launcher"
 
 
-__all__ = ["FILE_WORDS", "STATE_MARKS", "file_word", "state_mark", "state_sentence"]
+__all__ = [
+    "STATE_ROLES",
+    "STATE_WORDS",
+    "state_role",
+    "state_sentence",
+    "state_word",
+]

@@ -797,6 +797,35 @@ def test_a_shortened_value_keeps_the_full_text_on_the_row(tmp_path: Path) -> Non
     asyncio.run(check())
 
 
+def test_a_cut_value_is_shown_whole_on_the_one_line_below_the_list(
+    tmp_path: Path,
+) -> None:
+    """At 80 columns a path cannot fit its cell; the page shows it whole."""
+    lab, row = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(80, 24)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            editor = pilot.app.query_one("#page-editor")
+            panel = editor_panel(pilot)
+            assert panel.select_key("gguf")
+            await pilot.pause()
+            editor._update_status()
+            status = editor.query_one("#editor-status")
+            assert status.display is True
+            assert str(row["gguf"]) in str(status.render())
+            assert panel.select_key("name")
+            await pilot.pause()
+            editor._update_status()
+            assert editor.query_one("#editor-status").display is False
+
+    asyncio.run(check())
+
+
 # --------------------------------------------------------------------------
 # Labels, values and rows the owner reads
 # --------------------------------------------------------------------------

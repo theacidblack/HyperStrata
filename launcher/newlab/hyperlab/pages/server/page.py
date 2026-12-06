@@ -1,10 +1,18 @@
-"""Server page: one status line, then the model's own log.
+"""Server page: the serving job at a glance, then one row per request.
 
-With nothing loaded the page is the old page's four lines and nothing else:
-``no model``, a blank line, ``No model is loaded.`` and the Launchers sentence.
-A running model is the log: one status line names the state, the address, the
-context and how long the engine has been quiet; the feed takes every remaining
-row.  So the Server page and the Logs page show the same thing during a run.
+The page answers three questions in order.  What am I serving, and where?  The
+masthead says the state, the model, the context and the endpoint, with the
+health word.  What is the engine doing, and how fast?  The serving block says
+the live tick, the run's settings, the measured prefill and decode rates and
+the request totals.  What just finished?  The inference stream lists each
+request as a record: time, kind, prompt tokens, prefill rate, output tokens,
+decode rate, total time, cache reuse and drafts.  A slow answer says SLOW; a
+failure says FAILED with its reason.
+
+This page never shows the engine or build log.  That text - process output,
+load stages, option errors - belongs to the Build page and to the file log,
+which is one key away (``l`` or Enter) inside this tab.  Keeping them apart is
+the point: a person watching a server wants requests, not console lines.
 
 Nothing on this page runs a probe, an HTTP GET, a sensor read or a stage on the
 UI thread: the health check, a start, a stop and the port probe after a stop all
@@ -18,6 +26,7 @@ import webbrowser
 from pathlib import Path
 from typing import Callable
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
@@ -27,8 +36,8 @@ from hyperlab import keymap
 from hyperlab.actions import ActionResult
 from hyperlab.components import Dialog
 from hyperlab.pages.base import LabPage
-from hyperlab.pages.logs.page import LogsPage
-from hyperlab.pages.logs.tail import LogFollower
+from hyperlab.screens.logs.page import LogsPage
+from hyperlab.screens.logs.tail import LogFollower
 from hyperlab.services.live import LiveFeed
 from hyperlab.services.sensors import (
     CpuInfo,
@@ -45,18 +54,36 @@ from hyperlab.services.server import (
     state_word,
 )
 from hyperlab.tokens import palette
+from .inference import newest_summary
 from .line_view import clip
-from .panels.feed.panel import FeedPanel
+from .panels.stream.panel import InferencePanel
 from .summary import (
     activity_text,
     context_text,
+    kv_from_run_file,
     load_percent,
     model_file_text,
+    serving_text,
+    state_role,
+    uptime_text,
 )
 
 _CHECKING = "checking /health ..."
 _UNLOAD_PROBE_SECONDS = 0.5
 _SEP = "  \u00b7  "
+
+# Which role each masthead fact is painted with.  The state word changes role
+# with its value; every other fact has one fixed level.
+_FACT_ROLE = {
+    "word": "accent",
+    "model": "text",
+    "ctx": "text-soft",
+    "endpoint": "text",
+    "health": "text-soft",
+    "paused": "warn",
+    "quiet": "dim",
+    "following": "dim",
+}
 
 
 class ServerPage(LabPage):
@@ -89,11 +116,15 @@ class ServerPage(LabPage):
     }
     ServerPage #server-state,
     ServerPage #server-reason,
+    ServerPage #server-serving,
     ServerPage #server-logging,
     ServerPage #server-empty,
     ServerPage #server-empty-note {
         height: auto;
         width: 1fr;
+    }
+    ServerPage #server-serving {
+        display: none;
     }
     ServerPage #server-logging {
         color: $on-surface-variant;
@@ -140,7 +171,7 @@ class ServerPage(LabPage):
     ) -> None:
         super().__init__(**kwargs)
         self.service = service or get_service()
-        self.feed_panel = FeedPanel(self.service)
+        self.stream = InferencePanel(self.service)
         self.feed = feed or LiveFeed()
         # The Files view is the Logs page's own list and viewer, hosted here so
         # the tab can fold into Server without losing search, export, follow,
@@ -168,6 +199,7 @@ class ServerPage(LabPage):
         self.last_health = ""
         self.last_heat: HeatSnapshot | None = None
         self._heat_busy = False
+        self._status_busy = False
         self._heat_at = 0.0
         self._unload_probed_at = 0.0
         self._last_line = ""
@@ -202,17 +234,21 @@ class ServerPage(LabPage):
     def compose(self) -> ComposeResult:
         with Vertical(id="server-body"):
             with Vertical(id="server-live"):
+                # What am I serving, where, and is it healthy?
                 yield Static("", id="server-state")
-                yield Static("", id="server-reason")
-                yield Static("", id="server-logging")
+                # What is it doing, and how fast?
+                yield Static("", id="server-serving")
+                yield Static("", id="server-activity")
                 yield Static("", id="server-health")
                 with Vertical(id="server-empty-wrap"):
                     yield Static("", id="server-empty")
                     yield Static("", id="server-empty-note")
+                yield Static("", id="server-reason")
                 yield Static("", id="server-actions")
-                yield Static("", id="server-activity")
-                yield self.feed_panel
+                # What just finished?  One row per request, never a log wall.
+                yield self.stream
             with Vertical(id="server-files"):
+                yield Static("", id="server-logging")
                 yield self.files_page
 
     # --- view ----------------------------------------------------------
@@ -266,7 +302,30 @@ class ServerPage(LabPage):
         if not self.is_page_visible():
             return
         self._frame += 1
+        self._refresh_status()
         self.reload()
+
+    def _refresh_status(self) -> None:
+        """Read /status on a worker; the tick reads only the cached answer."""
+        if self._status_busy or not self.service.is_alive():
+            return
+        self._status_busy = True
+        self.run_worker(
+            self._status_work, thread=True, name="server-status", group="server-status"
+        )
+
+    def _status_work(self) -> None:
+        try:
+            self.service.live_status()
+        except Exception:  # noqa: BLE001 - an unanswered read is no numbers
+            pass
+        try:
+            self.app.call_from_thread(self._status_answer)
+        except Exception:  # noqa: BLE001 - the app may be closing
+            self._status_busy = False
+
+    def _status_answer(self) -> None:
+        self._status_busy = False
 
     def _stop_busy_tick(self) -> None:
         if self._busy_timer is not None:
@@ -287,7 +346,7 @@ class ServerPage(LabPage):
         elif not busy:
             self._stop_busy_tick()
 
-    def _busy_strip(self, snap, alive: bool):  # noqa: ANN001 - a Snapshot
+    def _busy_strip(self, snap, alive: bool, lines=None):  # noqa: ANN001 - a Snapshot
         """(word, detail, percent, steps, elapsed) while the model moves, else None."""
         state = str(getattr(snap, "state", "") or "").lower()
         phase = str(getattr(snap, "phase", "") or "").lower()
@@ -316,7 +375,7 @@ class ServerPage(LabPage):
         percent = None
         detail = ""
         if alive:
-            found = load_percent(self.feed_panel.lines())
+            found = load_percent(lines if lines is not None else self.stream.lines())
             if found is not None:
                 percent, stage = found
                 detail = (
@@ -342,10 +401,10 @@ class ServerPage(LabPage):
         except Exception:  # noqa: BLE001 - a fake service has no clock
             return ""
 
-    def _paint_busy(self, snap, alive: bool, strip=None) -> bool:  # noqa: ANN001 - a Snapshot
+    def _paint_busy(self, snap, alive: bool, strip=None, lines=None) -> bool:  # noqa: ANN001
         """Show the animated strip while a start or a stop runs."""
         if strip is None:
-            strip = self._busy_strip(snap, alive)
+            strip = self._busy_strip(snap, alive, lines)
         activity = self.query_one("#server-activity", Static)
         if strip is None:
             activity.update("")
@@ -380,16 +439,65 @@ class ServerPage(LabPage):
         if self._last_line_at is None:
             return ""
         age = max(0.0, self._clock() - self._last_line_at)
-        text = f"last engine line {int(age)} s ago"
+        text = f"no output {int(age)} s"
         if age >= LINE_STALL_SECONDS:
             text += "   stalled"
         return text
+
+    # --- the serving block ---------------------------------------------
+    def _detail_level(self, width: int | None, height: int | None) -> int:
+        """How many serving rows this screen can carry without crowding."""
+        tall = height is not None and height >= 40
+        wide = width is not None and width >= 160
+        if wide and tall:
+            return 2
+        if wide or tall:
+            return 1
+        return 0
+
+    def _serving(self, snap, alive: bool) -> Text:  # noqa: ANN001 - a Snapshot
+        """The serving job: model and settings, live state, measured rates."""
+        summary = self.stream.summary()
+        current = self.stream.current
+        live = self.service.live_status(block=False) if alive and current is None else {}
+        if alive and current is not None:
+            now = current.sentence
+        elif alive and isinstance(live.get("tokens_per_s"), (int, float)):
+            # No log file (both switches off): /status carries the same rate the server prints,
+            # so a run still shows its speed.  This is what "no logs needed to see speed" means.
+            now = f"decoding {float(live['tokens_per_s']):,.0f} t/s"
+            if isinstance(live.get("generated"), int):
+                now += f", {int(live['generated'])} tokens"
+        elif alive and live.get("busy"):
+            now = "reading the prompt"
+        elif alive:
+            now = "waiting for the first request"
+        else:
+            now = "not running"
+        model = model_file_text(snap.run_file, snap.model)
+        model_name = Path(model).name if model and model != "n/a" else (snap.model or "")
+        room = self._room()
+        width = None if room is None else room
+        return serving_text(
+            summary=summary,
+            now_sentence=now,
+            model=model_name,
+            context=context_text(snap.health.ctx, snap.run_file),
+            kv=kv_from_run_file(snap.run_file),
+            up=uptime_text(snap.started_at, self._clock()),
+            theme=getattr(self.app, "theme", palette.DEFAULT_THEME),
+            width=width,
+            detail=self._detail_level(
+                getattr(self.size, "width", None), getattr(self.size, "height", None)
+            ),
+        )
 
     def reload(self) -> None:
         snap = self.service.snapshot()
         alive = snap.pid is not None
         phase = snap.phase or snap.state
         state = self.query_one("#server-state", Static)
+        serving = self.query_one("#server-serving", Static)
         reason = self.query_one("#server-reason", Static)
         logging_line = self.query_one("#server-logging", Static)
         health_line = self.query_one("#server-health", Static)
@@ -397,19 +505,30 @@ class ServerPage(LabPage):
         empty = self.query_one("#server-empty", Static)
         empty_note = self.query_one("#server-empty-note", Static)
         actions = self.query_one("#server-actions", Static)
+        theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
         note = _CHECKING if self.checking else self.busy_note
+
+        # Read the run once, fold it into the stream, then describe it.
+        try:
+            lines = self.stream.lines()
+        except Exception:  # noqa: BLE001 - a missing log is not a state
+            lines = []
+        self.stream.set_live(alive)
         if alive:
-            # The live log is the page.  One line says what runs and how long
-            # the engine has been quiet; everything else is the feed.
-            word = state_word(note or phase or "stopped")
-            lines = self.feed_panel.lines()
             self._track_line(lines)
+        self.stream.render_feed(lines=lines)
+        rows = self.stream.rows()
+        has_log = bool(lines)
+        has_surface = bool(rows) or has_log
+        busy_strip = None
+
+        if alive:
+            word = state_word(note or phase or "stopped")
             self.feed.observe(lines, sample=True)
-            self.feed_panel.set_live(True)
             # Keep the sensor read alive while the activity row is hidden, so
             # the next stopped view already has a value.
             self._heat()
-            parts: list[tuple[str, str]] = [("word", word)]
+            parts: list[tuple[str, str]] = [("word", word.upper())]
             model = model_file_text(snap.run_file, snap.model)
             if model and model != "n/a":
                 parts.append(("model", Path(model).name))
@@ -425,14 +544,22 @@ class ServerPage(LabPage):
                 not context or context == "n/a" or health_text.startswith("failed")
             ):
                 parts.append(("health", health_text))
-            if self.feed_panel.rows_back > 0:
-                parts.append(("paused", f"paused {self.feed_panel.rows_back}"))
-            age = self._line_age_text()
-            if age:
-                parts.append(("age", age))
-            if self.feed_panel.rows_back <= 0:
+            if word == "working":
+                quiet = self._line_age_text()
+                if quiet:
+                    parts.append(("quiet", quiet))
+            if self.stream.rows_back > 0:
+                parts.append(("paused", f"paused {self.stream.rows_back}"))
+            else:
                 parts.append(("following", "following"))
-            state.update(self._fit_parts(parts, self._room()))
+            state.update(
+                self._fit_parts(
+                    parts,
+                    self._room(),
+                    theme,
+                    {"word": state_role(word), "quiet": "warn"},
+                )
+            )
             reason.update("")
             reason.display = False
             health_line.update("")
@@ -441,38 +568,39 @@ class ServerPage(LabPage):
             empty.display = False
             empty_note.display = False
             actions.display = False
-            self.feed_panel.display = True
-            self.feed_panel.render_feed(lines=lines)
+            serving.display = True
+            serving.update(self._serving(snap, alive))
+            self.stream.display = True
         else:
-            # A stopped run keeps the same tail on screen: the log is the
-            # evidence, and it must not vanish when the process ends.
-            lines: list[str] = []
-            try:
-                lines = self.feed_panel.lines()
-            except Exception:  # noqa: BLE001 - a missing log is not a state
-                lines = []
-            has_log = bool(lines)
-            self.feed_panel.set_live(False)
-            busy_strip = self._busy_strip(snap, alive)
+            # A stopped run keeps its stream on screen: the evidence must not
+            # vanish when the process ends.
+            busy_strip = self._busy_strip(snap, alive, lines)
             failed = bool((snap.state == "failed" and snap.detail) or self.last_error)
             if snap.state == "unloading":
                 word = "unloading"
             elif failed:
                 word = "failed"
-            elif snap.state == "stopped" and has_log:
+            elif snap.state == "stopped" and has_surface:
                 word = "stopped"
             else:
                 word = ""
             if note:
-                state.update(note)
+                state.update(Text(note, style=palette.colour(theme, "dim")))
             elif busy_strip is not None and not failed:
                 # A start before its engine exists: the stage word, not the
                 # never-started sentence.
-                state.update(busy_strip[0])
+                state.update(
+                    Text(
+                        busy_strip[0].upper(),
+                        style=palette.colour(theme, state_role("loading")),
+                    )
+                )
             elif failed:
-                state.update("failed")
+                state.update(
+                    Text("FAILED", style=palette.colour(theme, state_role("failed")))
+                )
             elif word == "stopped":
-                state.update(self._frozen_line(snap))
+                state.update(self._frozen_line(snap, theme))
             else:
                 state.update("")
             detail = snap.detail if snap.state == "failed" else self.last_error
@@ -489,39 +617,43 @@ class ServerPage(LabPage):
                 reason.display = False
                 actions.display = False
             # The one centred empty state is only for the never-ran case.
-            show_empty = not has_log and not failed and busy_strip is None
+            show_empty = not has_surface and not failed and busy_strip is None
             empty_wrap.display = show_empty
             empty.display = show_empty
             empty_note.display = show_empty
             if show_empty:
                 empty.update("No model is running.")
-                empty_note.update("Choose a model on Launchers; its log appears here.")
+                empty_note.update("Choose a model on Launchers; its requests appear here.")
             health_line.update("")
             health_line.display = False
-            self.feed_panel.display = has_log
-            if has_log:
-                self.feed_panel.render_feed(lines=lines)
+            serving.display = has_surface and not show_empty
+            if serving.display:
+                serving.update(self._serving(snap, alive))
+            self.stream.display = has_surface and not show_empty
         try:
             logging_line.update(self.service.logging_text())
         except Exception:  # noqa: BLE001 - a fake service may not carry the switches
             logging_line.update("logging is off")
-        self._paint_busy(snap, alive)
+        self._paint_busy(snap, alive, busy_strip, lines)
         if snap.state == "unloading" and not alive:
             self._probe_unload()
         if self.view == "files":
             self.files_page.reload()
 
-    def _frozen_line(self, snap) -> str:  # noqa: ANN001 - a Snapshot
-        """One line over a stopped run's tail; the log below is the detail."""
-        parts: list[tuple[str, str]] = [("word", "stopped")]
+    def _frozen_line(self, snap, theme: str | None = None) -> Text:  # noqa: ANN001
+        """One line over a stopped run's stream; the file log is one key away."""
+        theme = theme or getattr(self.app, "theme", palette.DEFAULT_THEME)
+        parts: list[tuple[str, str]] = [("word", "STOPPED")]
         model = model_file_text(snap.run_file, snap.model)
         if model and model != "n/a":
             parts.append(("model", Path(model).name))
-        log = getattr(snap, "log_path", None)
-        if log is not None:
-            parts.append(("log", Path(log).name))
-        parts.append(("files", "l logs"))
-        return self._fit_parts(parts, self._room())
+        count = self.stream.summary().requests
+        if count:
+            parts.append(("count", f"{count:,} requests"))
+        parts.append(("files", "l opens the log"))
+        return self._fit_parts(
+            parts, self._room(), theme, {"word": state_role("stopped")}
+        )
 
     def _room(self) -> int | None:
         """The width a fact block may use, or None before the first layout."""
@@ -532,28 +664,52 @@ class ServerPage(LabPage):
         return max(20, width - 3) if width > 0 else None
 
     def _fit_parts(
-        self, parts: list[tuple[str, str]], room: int | None
-    ) -> str:
+        self,
+        parts: list[tuple[str, str]],
+        room: int | None,
+        theme: str,
+        role_of: dict[str, str] | None = None,
+    ) -> Text:
         """Join the status facts, dropping the least important before cutting.
 
         At 80x24 the old line cut the clock and the stall word off the end, so
         the one signal that says "not stuck" was the first thing lost.  The
-        age and a pause always survive; a file name, then a health reason,
-        then the follow word, then the context go first.
+        state word and the address survive; a file name, then the context,
+        then the follow word, then a health reason go first, and the quiet age
+        is kept ahead of them.  Each fact keeps its own role, so the state word
+        is never painted as body text.
         """
+        roles = role_of or {}
         kept = [(name, text) for name, text in parts if text]
 
-        def line() -> str:
-            return _SEP.join(text for _name, text in kept)
+        def room_left() -> int:
+            if room is None:
+                return 0
+            return room - (
+                sum(len(text) for _name, text in kept) + len(_SEP) * (len(kept) - 1)
+            )
 
-        if room:
-            for drop in ("model", "health", "following", "ctx"):
-                if len(line()) <= room:
+        if room is not None:
+            for drop in ("model", "ctx", "following", "health", "quiet", "count"):
+                if room_left() >= 0:
                     break
                 kept = [item for item in kept if item[0] != drop]
-            value = line()
-            return clip(value, room) if len(value) > room else value
-        return line()
+            if kept and room_left() < 0:
+                head = (
+                    sum(len(text) for _name, text in kept[:-1])
+                    + len(_SEP) * (len(kept) - 1)
+                )
+                name, text = kept[-1]
+                kept[-1] = (name, clip(text, max(0, room - head)))
+        text_out = Text()
+        for name, text in kept:
+            if not text:
+                continue
+            if text_out.plain:
+                text_out.append(_SEP, style=palette.colour(theme, "dim"))
+            role = roles.get(name) or _FACT_ROLE.get(name, "text")
+            text_out.append(text, style=palette.colour(theme, role))
+        return text_out
 
     def _retry_note(self, clear: bool = True) -> str:
         """The retry and clear keys, true for the level the keys are on."""
@@ -683,28 +839,34 @@ class ServerPage(LabPage):
     def move_cursor(self, delta: int) -> bool:
         if self.view == "files":
             return self.files_page.move_cursor(delta)
-        return self.feed_panel.scroll(-int(delta))
+        return self.stream.scroll(-int(delta))
 
     def page_move(self, direction: int) -> bool:
         if self.view == "files":
             return self.files_page.page_move(direction)
-        return self.feed_panel.page(-int(direction))
+        return self.stream.page(-int(direction))
 
     def cursor_home(self) -> bool:
         if self.view == "files":
             return self.files_page.cursor_home()
-        return self.feed_panel.home()
+        return self.stream.home()
 
     def cursor_end(self) -> bool:
         if self.view == "files":
             return self.files_page.cursor_end()
-        return self.feed_panel.end()
+        return self.stream.end()
 
     def at_first_row(self) -> bool:
         """Up leaves this page only when the oldest page is already shown."""
         if self.view == "files":
             return self.files_page.at_first_row()
-        return self.feed_panel.at_first_row()
+        return self.stream.at_first_row()
+
+    def has_items(self) -> bool:
+        """A request in the stream is what Up, PgUp and Enter act on."""
+        if self.view == "files":
+            return True
+        return bool(self.stream.rows())
 
     def back(self) -> bool:
         """Esc inside Files closes the viewer, then returns to the live tail."""
@@ -721,12 +883,11 @@ class ServerPage(LabPage):
         return False
 
     def selection_hint(self) -> str:
-        """One line the page does not already show: the newest feed row.
+        """One line the page does not already show: the newest request.
 
-        The state row above the feed already names the phase, model, address
-        and age, so a second copy there is noise.  A failure keeps its reason
-        on one line, and the empty state repeats nothing because the page
-        already says it.
+        The masthead already names the state, model, address and quiet age, so
+        a second copy is noise.  Here is the one thing it cannot fit: the last
+        request's three numbers, or the honest sentence that there is none.
         """
         if self.view == "files":
             return self.files_page.selection_hint()
@@ -737,22 +898,21 @@ class ServerPage(LabPage):
         alive = getattr(snap, "pid", None) is not None
         state = str(getattr(snap, "state", "") or "").lower()
         model = str(getattr(snap, "model", "") or "the model")
-        row = ""
-        kind = ""
-        try:
-            view = self.feed_panel.window()
-            if view:
-                row = str(view[-1]).strip()
-                kind = str(getattr(view[-1], "kind", "") or "").upper()
-        except Exception:  # noqa: BLE001 - the feed may not be mounted
-            row = ""
-            kind = ""
-        if alive:
-            newest = f"{kind} {row}".strip() if row else ""
-            parts = [f"last line: {newest}" if newest else ""]
+        if alive or self.stream.rows():
+            word = state_word(str(getattr(snap, "phase", "") or state))
+            summary = self.stream.summary()
+            newest = newest_summary(self.stream.rows())
+            parts = [f"serving {word}" if alive else "stopped"]
+            if summary.requests:
+                parts.append(
+                    f"{summary.requests:,} requests"
+                    + (f"   newest: {newest}" if newest else "")
+                )
+            else:
+                parts.append("no requests yet")
             try:
-                parts.append(self.feed_panel.paused_text())
-            except Exception:  # noqa: BLE001 - the feed may not be mounted
+                parts.append(self.stream.paused_text())
+            except Exception:  # noqa: BLE001 - the stream may not be mounted
                 pass
             return "   ".join(part for part in parts if part)
         if state == "unloading":
@@ -809,12 +969,12 @@ class ServerPage(LabPage):
     def _toggle_wrap(self) -> None:
         if self.view == "files":
             on = self.files_page.panel.toggle_wrap()
-        elif self.feed_panel.display:
-            on = self.feed_panel.toggle_wrap()
+        elif self.stream.display:
+            on = self.stream.toggle_wrap()
         else:
-            self._show("no log to wrap yet")
+            self._show("no request row to wrap yet")
             return
-        self._show("wrap on; long lines read in full" if on else "wrap off; long lines are cut")
+        self._show("wrap on; long text reads in full" if on else "wrap off; long text is cut")
 
     def _failed_and_stopped(self) -> bool:
         try:
@@ -881,37 +1041,37 @@ class ServerPage(LabPage):
         if self.view == "files":
             self.files_page.action_follow()
             return
-        if not self.feed_panel.display:
+        if not self.stream.display:
             message = "no run to follow yet; start a model with S"
             self.last_message = message
             self._show(message)
             return
         if self.service.is_alive() is False:
-            message = "the run is stopped; its log is frozen"
+            message = "the run is stopped; its requests are frozen"
             self.last_message = message
             self._show(message)
             return
-        self.feed_panel.toggle_follow()
-        self.feed_panel.render_feed(force=True)
+        self.stream.toggle_follow()
+        self.stream.render_feed(force=True)
         self.reload()
 
     def action_feed_up(self) -> None:
-        self.feed_panel.scroll(1)
+        self.stream.scroll(1)
 
     def action_feed_down(self) -> None:
-        self.feed_panel.scroll(-1)
+        self.stream.scroll(-1)
 
     def action_feed_page_up(self) -> None:
-        self.feed_panel.page(1)
+        self.stream.page(1)
 
     def action_feed_page_down(self) -> None:
-        self.feed_panel.page(-1)
+        self.stream.page(-1)
 
     def action_feed_home(self) -> None:
-        self.feed_panel.home()
+        self.stream.home()
 
     def action_feed_end(self) -> None:
-        self.feed_panel.end()
+        self.stream.end()
 
     # --- work -----------------------------------------------------------
     def start(self, model=None) -> ActionResult:
@@ -950,7 +1110,7 @@ class ServerPage(LabPage):
 
     def _stage_line(self, line: str) -> None:
         try:
-            self.feed_panel.render_feed()
+            self.stream.render_feed()
         except Exception:  # noqa: BLE001 - a line must never stop the stage
             pass
 

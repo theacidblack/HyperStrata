@@ -33,9 +33,9 @@ from hyperlab.services import build_config  # noqa: E402
 from test_engine_wiring import fake_host, make_paths  # noqa: E402
 
 HEADINGS = [
-    "Build engine",
     "THIS PC",
     "ENGINE",
+    "BUILD",
     "BUILD SETTINGS",
 ]
 
@@ -44,7 +44,9 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def test_the_build_page_is_the_old_page_sections_in_order(tmp_path: Path) -> None:
+def test_the_build_page_reads_state_then_facts_then_the_action_then_settings(
+    tmp_path: Path,
+) -> None:
     lab = make_paths(tmp_path)
 
     async def check(size: tuple[int, int]) -> None:
@@ -59,7 +61,7 @@ def test_the_build_page_is_the_old_page_sections_in_order(tmp_path: Path) -> Non
             await pilot.pause(0.2)
 
             heads = [str(head.render()) for head in page.query(".section-head")]
-            assert heads == HEADINGS
+            assert heads == ["THIS PC", "ENGINE", "BUILD", "BUILD SETTINGS"]
             assert not [panel for panel in page.query("Panel") if panel.display]
 
             # Every value shares one column, two spaces after the label.
@@ -548,10 +550,9 @@ def test_the_cursor_walks_every_row_and_acts(tmp_path: Path) -> None:
             await pilot.pause()
             assert build_config.load(page._lab_paths()).toolkit in ("13.3", "12.9", "auto")
 
-            # Pictures are part of the build now; the row says so and does
-            # not turn them off.
-            page.select_row("row-engine-pictures")
-            await pilot.press("enter")
+            # Pictures are part of the build now; the action row turns them on
+            # and does not turn them off.
+            page.action_pictures()
             await pilot.pause()
             assert build_config.load(page._lab_paths()).vision == "1"
 
@@ -740,6 +741,59 @@ def test_each_build_state_is_named_on_the_page_and_keeps_its_failure(
             assert page.status.startswith("WRONG LANE"), page.status
             assert "Wrong lane" in str(line.render())
             assert "Enter rebuilds" in str(line.render())
+
+    run(check())
+
+
+def test_a_ready_engine_leads_the_page_and_names_start(tmp_path: Path) -> None:
+    """The first line is the current state, not a blank while all is well."""
+    import json
+
+    from textual.widgets import Static
+
+    async def check() -> None:
+        paths = make_paths(tmp_path)
+        paths.engine_file.parent.mkdir(parents=True, exist_ok=True)
+        paths.engine_file.write_bytes(b"engine")
+        paths.build_file.parent.mkdir(parents=True, exist_ok=True)
+        paths.build_file.write_text(
+            json.dumps(
+                {"arch": "86", "lane": "86", "version": "0.9.3", "jobs": "6"}
+            ),
+            encoding="utf-8",
+        )
+        app = HyperLab(lab_paths=paths)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page = app.query_one("#page-engine")
+            page.host = fake_host()
+            page.reload()
+            await pilot.pause()
+            line = str(page.query_one("#engine-build-state", Static).render())
+            assert "Engine ready" in line
+            assert "sm_86" in line
+            assert "S starts" in line
+
+    run(check())
+
+
+def test_read_only_facts_are_not_cursor_stops(tmp_path: Path) -> None:
+    """Only a row Enter can change is a cursor stop."""
+    async def check() -> None:
+        app = HyperLab(lab_paths=make_paths(tmp_path))
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            page = app.query_one("#page-engine")
+            page.host = fake_host()
+            page.reload()
+            await pilot.pause()
+            assert page._rows[:2] == ["row-build-run", "row-build-target"], page._rows
+            assert not [row for row in page._rows if row.startswith("row-fact-")]
+            assert "row-engine-installed" not in page._rows
 
     run(check())
 
@@ -1027,7 +1081,7 @@ def test_the_lane_and_cpu_lists_are_one_row_each(tmp_path: Path) -> None:
             ids = [widget.id for widget in page.walk_children() if widget.id]
             assert not [ident for ident in ids if ident.startswith(("lane-row-", "isa-row-"))]
             heads = [str(head.render()) for head in page.query(".section-head")]
-            assert heads == ["Build engine", "THIS PC", "ENGINE", "BUILD SETTINGS"]
+            assert heads == HEADINGS
             assert str(page.query_one("#build-gpu").render()).startswith("auto")
             assert str(page.query_one("#build-cpu").render())
 

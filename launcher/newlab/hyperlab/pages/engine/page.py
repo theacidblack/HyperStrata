@@ -173,7 +173,7 @@ class EnginePage(LabPage):
     EnginePage #engine-build-state {
         display: none;
         height: auto;
-        color: $on-surface-variant;
+        color: $on-surface;
     }
     EnginePage #engine-build-state.-bad {
         color: $error;
@@ -181,7 +181,6 @@ class EnginePage(LabPage):
     EnginePage #engine-cost {
         height: auto;
         width: 1fr;
-        padding-left: $space-2;
         color: $on-surface-variant;
     }
     EnginePage .sel-row.cursor-row {
@@ -223,16 +222,22 @@ class EnginePage(LabPage):
         self._linux_key: tuple[str, str] | None = None
         self._linux_status: linux_build.WslStatus | None = None
         self._linux_host: plan.Host | None = None
+        self._build_info: catalog.BuildInfo | None = None
 
     def compose(self) -> ComposeResult:
+        # The reading path is state, this PC's lane, the installed engine, then
+        # the one action.  Facts and the engine rows are read-only text, so the
+        # cursor never stops on a value that Enter cannot change.
         yield Static("", id="engine-lane-banner")
         # One durable line for the build's own state: a failure stays visible
         # after the toast is gone, and the next key is named beside it.
         yield Static("", id="engine-build-state")
-        # The build action sits in its own category above the scroll area, so it is the first
-        # thing on the page and the first row the cursor reaches.
+        with Report():
+            yield FactsPanel()
+        with Report():
+            yield BinaryPanel()
         with Report(id="engine-actions"):
-            yield Static("Build engine", classes="section-head", id="engine-actions-head")
+            yield Static("BUILD", classes="section-head", id="engine-actions-head")
             yield KvRow(
                 "build", "", value_id="fact-build-value", id="row-build-run", classes="sel-row"
             )
@@ -241,13 +246,11 @@ class EnginePage(LabPage):
             )
             # The cost is part of the decision, so it sits with the action and
             # is painted before a key can start the work, not below the fold.
-            yield Static("", id="engine-cost")
+            yield KvRow("", "", value_id="engine-cost")
         with Report():
-            yield FactsPanel()
-            yield BinaryPanel()
             yield PageSettingsPanel()
-            yield InlineEdit()
-            yield BuildLogPanel(classes="engine-log")
+        yield InlineEdit()
+        yield BuildLogPanel(classes="engine-log")
 
     def on_mount(self) -> None:
         self.call_after_refresh(self._apply_compact)
@@ -370,9 +373,12 @@ class EnginePage(LabPage):
         return ""
 
     def _section_of(self, ident: str) -> str:
-        for prefix in ("fact-", "row-engine-", "row-build-"):
-            if ident.startswith(prefix):
-                return prefix
+        # The cursor only stops on rows Enter can change: the two build rows
+        # and then the settings rows.  a/d hops between those two groups.
+        if ident in ("row-build-run", "row-build-target"):
+            return "BUILD"
+        if ident.startswith("row-build-"):
+            return "SETTINGS"
         return ident
 
     def _move_section(self, delta: int) -> bool:
@@ -498,16 +504,20 @@ class EnginePage(LabPage):
     def on_click(self, event) -> None:  # noqa: ANN001 - Textual event
         widget = getattr(event, "widget", None)
         ident = ""
+        clickable = set(self._rows) | set(self._row_actions())
         while widget is not None:
             candidate = getattr(widget, "id", "") or ""
-            if candidate in self._rows:
+            if candidate in clickable:
                 ident = candidate
                 break
             widget = getattr(widget, "parent", None)
         if not ident:
             return
         event.stop()
-        self.select_row(ident)
+        # A read-only fact row is not a cursor stop; a click still acts on the
+        # engine rows that do something (versions, pictures).
+        if ident in self._rows:
+            self.select_row(ident)
         if int(getattr(event, "chain", 1) or 1) >= 2:
             self._act_on(ident)
 
@@ -520,7 +530,10 @@ class EnginePage(LabPage):
         built for another card each get their own word, so the header alone
         tells the owner where the machine stands.
         """
-        build = catalog.load_build(getattr(self.app, "lab_paths", None))
+        build = self._build_info
+        if build is None:
+            build = catalog.load_build(getattr(self.app, "lab_paths", None))
+            self._build_info = build
         if self._build_state == "running":
             return "BUILDING"
         if self._build_state == "failed":
@@ -615,6 +628,7 @@ class EnginePage(LabPage):
         current = self._plan(self.settings)
         self.current_plan = current
         build = catalog.load_build(lab)
+        self._build_info = build
         cost = "recompile" if (
             Path(lab.dev_root) / current.build_dir / "CMakeCache.txt"
         ).is_file() else "first build"
@@ -646,41 +660,36 @@ class EnginePage(LabPage):
         self.call_after_refresh(self._rebuild_rows)
 
     def _paint_action_bar(self) -> None:
-        """The build and target rows, pinned above the scroll area.
+        """The build and target rows, with the cost beneath them.
 
-        The owner could not find the build action when it lived inside the
-        scrolling report, so it is its own category at the top of the page.
+        One catalog read per reload feeds both the state line and this row:
+        the same build record used to be loaded twice on every paint.
         """
         try:
             settings = self.settings or self._settings()
             host = self._host()
             target = build_config.target_label(settings, host)
-            built = str(getattr(self, "_build_card", "") or "").strip()
-            if not built:
-                try:
-                    info = catalog.load_build(self._lab_paths())
-                    version = str(getattr(info, "version", "") or "").strip()
-                    lane = str(getattr(info, "lane", "") or "").strip()
-                    built = f"built {version or 'engine'}"
-                    if lane:
-                        built += f" (sm_{lane})"
-                except Exception:  # noqa: BLE001 - a first frame may precede the catalog
-                    built = ""
-            note = "Enter builds" if not built else "Enter rebuilds"
+            info = self._build_info
+            if info is None:
+                info = catalog.load_build(self._lab_paths())
+            version = str(getattr(info, "version", "") or "").strip()
+            lane = str(getattr(info, "lane", "") or "").strip()
+            if info.exists and info.engine_exists:
+                built = version or "the engine"
+                if lane:
+                    built += f" (sm_{lane})"
+                built = f"built {built}"
+            else:
+                built = "not built yet"
             if self._build_state == "running":
                 note = "building now"
             elif self._build_state == "failed":
                 note = "build failed; Enter rebuilds"
-            elif not built:
-                note = "no engine; Enter builds"
+            elif not info.engine_exists:
+                note = "Enter builds"
             else:
-                try:
-                    info = catalog.load_build(self._lab_paths())
-                    if info.exists and not info.engine_exists:
-                        note = "built, not installed; Enter rebuilds"
-                except Exception:  # noqa: BLE001 - the bar never breaks the page
-                    pass
-            self.query_one("#row-build-run", KvRow).set_value(built or "not built yet", note)
+                note = "Enter rebuilds"
+            self.query_one("#row-build-run", KvRow).set_value(built, note)
             target_note = (
                 "Enter switches to this PC"
                 if target.startswith("linux")
@@ -688,9 +697,9 @@ class EnginePage(LabPage):
             )
             self.query_one("#row-build-target", KvRow).set_value(target, target_note)
             cost_text = (
-                "First build · about 5 min · 36 MB once"
+                "First build: about 5 min"
                 if (self._cost_note or "first build") == "first build"
-                else "Recompile · about 5 min"
+                else "Recompile: about 5 min"
             )
             self.query_one("#engine-cost", Static).update(cost_text)
         except Exception:  # noqa: BLE001 - the bar never breaks the page
@@ -731,8 +740,8 @@ class EnginePage(LabPage):
     def build_state_line(self, build: catalog.BuildInfo) -> tuple[str, bool]:
         """The durable build state and the key that answers it.
 
-        Returns ``(sentence, is_problem)``.  An empty sentence means there is
-        nothing to say: the engine is built, installed and for this card.
+        Returns ``(sentence, is_problem)``.  The line is the first thing on
+        the page, so it also names the next step when the engine is ready.
         """
         if self._build_state == "failed":
             reason = self._build_failure or "the build did not report a reason"
@@ -741,6 +750,12 @@ class EnginePage(LabPage):
             return (
                 "BUILDING now; the log is on the Build screen (Esc closes it, "
                 "the build keeps running).",
+                False,
+            )
+        if self._build_state == "cancelled":
+            return (
+                "Build cancelled; the installed engine is unchanged  -  "
+                "Enter rebuilds.",
                 False,
             )
         if not build.exists and not build.engine_exists:
@@ -753,7 +768,10 @@ class EnginePage(LabPage):
             )
         if self._wrong_lane(build):
             return ("Wrong lane for this card  -  Enter rebuilds for it.", True)
-        return ("", False)
+        lane = catalog.lane_text(build.lane).strip()
+        version = str(getattr(build, "version", "") or "").strip()
+        what = " ".join(part for part in (version, lane) if part) or "the installed engine"
+        return (f"Engine ready: {what}  -  S starts the model.", False)
 
     def _set_build_state_line(self, build: catalog.BuildInfo) -> None:
         try:

@@ -1,3 +1,1 @@
-﻿from .panel import LogStreamPanel
-
-__all__ = ["LogStreamPanel"]
+"""Shim: see ``hyperlab.pages.logs``."""

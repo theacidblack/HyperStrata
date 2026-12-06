@@ -84,6 +84,14 @@ class ArchitecturePage(LabPage):
             self.selected = max(0, min(self.selected, len(self.models) - 1))
         else:
             self.selected = 0
+        self._repaint_report()
+
+    def _repaint_report(self) -> None:
+        """Rebuild the report from the models already in memory.
+
+        Switching models must not read the catalog from disk again: h/l is a
+        selection, not a refresh.  ``r`` and a mount still load the files.
+        """
         self.panel.set_architecture(
             self.architecture(),
             f"{self.selected + 1} / {len(self.models)}" if self.models else "",
@@ -267,7 +275,7 @@ class ArchitecturePage(LabPage):
         self.selected = max(0, min(len(self.models) - 1, self.selected + int(delta)))
         if self.selected == before:
             return False
-        self.reload()
+        self._repaint_report()
         # Keep the report where it was, and only move far enough to show
         # the selected row.  The model list never recentres the page.
         self._reveal_selection()

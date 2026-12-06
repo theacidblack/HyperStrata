@@ -20,7 +20,7 @@ from hyperlab.app import HyperLab  # noqa: E402
 from hyperlab.pages.models.panels.model_detail.panel import DetailPanel  # noqa: E402
 from hyperlab.services import models  # noqa: E402
 
-HEADERS = ["MODEL", "FAMILY", "SIZE"]
+HEADERS = ["MODEL", "QUANT", "SIZE", "CTX", "STATE"]
 
 
 def make_lab(tmp: Path) -> catalog.LabPaths:
@@ -125,12 +125,12 @@ def test_models_page_fits_80x24_and_keeps_the_three_columns(tmp_path: Path) -> N
 
             table = pilot.app.query_one("#models-table", DataTable)
             labels = [column.label.plain for column in table.columns.values()]
-            assert labels == ["MODEL", "FAMILY", "SIZE"]
+            assert labels == HEADERS
             assert table.virtual_size.width <= table.size.width
 
             detail = pilot.app.query_one("#models-summary")
             text = str(detail.render())
-            assert "ctx" in text
+            assert "kv" in text
             assert detail.region.right <= 80
 
     asyncio.run(check())

@@ -594,3 +594,113 @@ def test_a_crashed_run_keeps_its_exit_code_in_the_snapshot(tmp_path: Path) -> No
     assert svc.clear_failure().ok
     assert svc.snapshot().exit_code is None
 
+
+
+def test_a_server_left_by_a_dead_lab_is_taken_over_and_can_be_stopped(
+    tmp_path: Path,
+) -> None:
+    """The orphan of 2026-12-06: the lab died, the engine stayed loaded and unstoppable.
+
+    A crash in the lab process left serve/server.py and hyper.exe running with the model in RAM.  The next
+    lab had no handle, so the run was invisible and Stop was refused.  adopt() reads the port, accepts only
+    this lab's own serve/server.py, and gives stop the pid it needs.
+    """
+    ends: list[tuple[int, bool]] = []
+    held = PortHolder(8099, "python.exe", 5150,
+                      '"py" serve/server.py --engine strata --port 8099 --config run.json')
+
+    class FakeAdopted:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.code: int | None = None
+
+        def poll(self) -> int | None:
+            return self.code
+
+        def terminate(self) -> None:
+            ends.append((self.pid, False))
+            self.code = 0
+
+        def wait(self, timeout: float | None = None) -> int | None:
+            return self.code
+
+        def kill(self) -> None:
+            ends.append((self.pid, True))
+            self.code = 1
+
+    svc, _events, _calls = service(
+        tmp_path,
+        lambda url, timeout: (200, "{}"),
+        probe=lambda port: True,
+        holder=lambda port: held,
+    )
+    svc._adopt_handle = FakeAdopted
+    assert svc.snapshot().pid is None, "a fresh lab owns no server"
+    taken = svc.adopt()
+    assert taken.ok is True, taken.message
+    assert svc.is_alive() is True
+    assert svc.snapshot().pid == 5150
+    assert "took over the running server" in taken.message
+    stopped = svc.stop()
+    assert stopped.ok is True, stopped.message
+    assert ends and ends[0][0] == 5150
+
+
+def test_a_stranger_on_the_port_is_never_adopted(tmp_path: Path) -> None:
+    """Only this lab's own serve/server.py is taken over; another program is left alone."""
+    stranger = PortHolder(8099, "nginx.exe", 999, "nginx.exe -g daemon off")
+    svc, _events, _calls = service(
+        tmp_path,
+        lambda url, timeout: (200, "{}"),
+        probe=lambda port: True,
+        holder=lambda port: stranger,
+    )
+    refused = svc.adopt()
+    assert refused.ok is False
+    assert svc.snapshot().pid is None, "a stranger is still reported as no server of ours"
+
+
+def test_adopt_does_nothing_when_the_lab_already_owns_a_server(tmp_path: Path) -> None:
+    svc, _events, _calls = service(
+        tmp_path,
+        lambda url, timeout: (200, json.dumps({"loaded": True, "max_context": 131072})),
+        probe=lambda port: False,
+        holder=lambda port: PortHolder(8099, "python.exe", 4242, "serve/server.py"),
+    )
+    assert svc.start().ok is True
+    own = svc.snapshot().pid
+    skipped = svc.adopt()
+    assert skipped.ok is False
+    assert "owns" in skipped.message
+    assert svc.snapshot().pid == own, "the lab's own handle is never replaced by an adopted one"
+
+
+def test_an_asked_unload_reads_as_unloading_before_the_stop_finishes(
+    tmp_path: Path,
+) -> None:
+    """The unload answers its question at once; the blocking stop follows on a worker.
+
+    2026-12-06: pressing Unload showed nothing for about ten seconds - the worker was probing the port and
+    waiting for the child - and only then the model vanished.  begin_unload records the intent, so the one
+    shared word says "unloading" while the stop is still running.
+    """
+    svc, _events, _calls = service(
+        tmp_path,
+        lambda url, timeout: (200, json.dumps({"loaded": True, "max_context": 131072})),
+    )
+    assert svc.start().ok is True
+    assert svc.snapshot().state != "unloading", "a live run is not unloading yet"
+    assert svc.begin_unload().ok is True
+    assert svc.snapshot().state == "unloading"
+    assert svc.phase() == "unloading"
+    # The stop still ends the run; the early mark never stands in for it.
+    assert svc.stop().ok is True
+    assert svc.snapshot().state == "unloading"
+    svc.check_unload()
+    assert svc.snapshot().state in ("stopped", "unloading")
+
+
+def test_begin_unload_with_nothing_running_is_not_a_stop(tmp_path: Path) -> None:
+    svc, _events, _calls = service(tmp_path, lambda url, timeout: (200, "{}"))
+    assert svc.begin_unload().ok is False
+    assert svc.snapshot().state == "stopped"

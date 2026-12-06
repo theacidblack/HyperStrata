@@ -178,7 +178,9 @@ def test_the_stack_is_drawn_before_the_file_facts(tmp_path: Path) -> None:
         return next(i for i, line in enumerate(lines) if line == name)
 
     assert first("STACK") < first("MODEL") < first("FILE") < first("LAUNCHER")
-    assert "MODELS  1-1 of 1" in lines
+    # The list head names the range and, on a wide enough report, the keys
+    # that switch the selected model.
+    assert any(line.startswith("MODELS  1-1 of 1") for line in lines), lines
 
 
 def test_the_model_list_is_windowed_and_names_its_range(tmp_path: Path) -> None:
@@ -294,6 +296,34 @@ def test_selection_moves_and_stays_in_range(tmp_path: Path) -> None:
     assert page.step_model(1) is False
     assert page.step_model(-1) is True
     assert page.facts()["family"].startswith("Qwen3.6")
+
+
+def test_the_list_head_names_the_model_switcher_and_switch_is_local(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """h/l repaints from the loaded list; it does not read the catalog again."""
+    lab = make_lab(tmp_path)
+    first = write_gguf(tmp_path / "models" / "A.gguf", "qwen35moe", name="A")
+    second = write_gguf(tmp_path / "models" / "B.gguf", "flint", name="B")
+    rows = [
+        {"id": "a", "name": "A", "title": "A", "family": "qwen36", "arch": "qwen35moe", "gguf": str(first)},
+        {"id": "b", "name": "B", "title": "B", "family": "flint", "arch": "flint", "gguf": str(second)},
+    ]
+    lab.runtime_models_file.write_text(json.dumps({"models": rows}), encoding="utf-8")
+    page = ArchitecturePage(lab)
+    page.reload()
+    assert "h/l switch" in page.panel.build_text(120).plain
+
+    calls: list[bool] = []
+    real = catalog.load_models
+
+    def counted(*args, **kwargs):  # noqa: ANN002, ANN003 - pass-through
+        calls.append(True)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(catalog, "load_models", counted)
+    assert page.step_model(1) is True
+    assert calls == [], "switching a model must not reload the catalog from disk"
 
 
 def test_a_flint_page_renders_without_a_refused_row(tmp_path: Path) -> None:
@@ -669,3 +699,26 @@ def test_the_status_row_carries_the_switch_only_while_the_report_fits(
             assert fitting.selection_hint() == "h/l switches model"
 
     asyncio.run(check((80, 24), (160, 48)))
+
+
+def test_a_long_label_is_cut_to_its_column_not_a_crash(tmp_path: Path) -> None:
+    """The step rows and the field rows cut their label with _fit.
+
+    2026-12-06: _fit was dropped from the module while the two callers stayed, so every repaint of this
+    page raised NameError and the lab process died - with the engine it had just launched still running.
+    The label column must be filled for every row, whatever the label is.
+    """
+    lab = make_lab(tmp_path)
+    seed(lab, tmp_path)
+    page = ArchitecturePage(lab)
+    page.reload()
+    text = page.panel.build_text(80).plain
+    assert text.strip(), "the page paints with an 80-column body"
+    # a label longer than its column is cut, never carried whole into the value's room
+    from hyperlab.pages.architecture.panels.facts.panel import LABEL_WIDTH, _fit
+
+    long_label = "a label far longer than the column allows"
+    fitted = _fit(long_label, LABEL_WIDTH)
+    assert len(fitted) <= LABEL_WIDTH, fitted
+    assert "\u2026" in fitted
+    assert _fit("context", LABEL_WIDTH) == "context"

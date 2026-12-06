@@ -19,6 +19,7 @@ from textual.containers import Horizontal
 from textual.widgets import DataTable, Static
 
 from hyperlab.components import Panel
+from hyperlab import catalog
 from hyperlab.services import flag_docs
 from hyperlab.services import flags as flag_service
 from hyperlab.services import models as service
@@ -104,10 +105,10 @@ class _FlagListPanelBase(Panel):
     DEFAULT_CSS = ""
 
     def __init__(self) -> None:
-        # The head names the view.  The footer already names every key, so a
-        # subtitle here would repeat it (and used to describe F as a finder,
-        # which it is not).
-        super().__init__("Model editor")
+        # The head names the view and says how to keep the work.  The footer
+        # already names every key, so the subtitle carries only the two the
+        # owner must not have to look up: save, and save-and-back.
+        super().__init__("Model editor", "ctrl+s saves   esc saves and goes back")
         self.rows: list[ListRow] = []
         self.keys: list[str | None] = []
         self.kinds: list[str] = []
@@ -125,14 +126,16 @@ class _FlagListPanelBase(Panel):
         yield DataTable(id="editor-flags", zebra_stripes=False, cursor_type="row")
 
     def header(self) -> Iterator[Static | Horizontal]:
-        """The one visible head: the view's name and the edit state.
+        """The one visible head: the view's name, the edit state, the save keys.
 
         The state is painted on this row so it is always on screen; it used to
         live in a page head the shell hides inside the page host.
         """
         with Horizontal(classes="panel-head"):
             yield Static(self.title, classes="panel-title")
-            yield Static("", id="editor-state", classes="panel-subtitle")
+            yield Static("", id="editor-state", classes="editor-state")
+            if self.subtitle:
+                yield Static(self.subtitle, classes="panel-hint")
 
     def _lab(self):
         return getattr(self.app, "lab_paths", None)
@@ -406,12 +409,10 @@ class _FlagListPanelBase(Panel):
         )
         cells: list = [label, sentence]
         if self._with_value:
+            shown = catalog.shorten_middle(item.shown or item.value, self._value_width)
             cells.insert(
                 1,
-                Text(
-                    clip_words(item.shown or item.value, self._value_width),
-                    style=self._value_style(item),
-                ),
+                Text(shown, style=self._value_style(item)),
             )
         table.add_row(*cells, key=item.key)
         self.rows.append(item)

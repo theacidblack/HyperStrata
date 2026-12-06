@@ -449,6 +449,10 @@ def test_a_toggle_row_paints_a_checkbox_and_one_marker_function_owns_it(
                 "settings-lab-boot": "[ ]",
                 "settings-lab-keep": "[ ]",
             }
+            # A checked toggle also carries the class its readable colour
+            # hangs on; an unchecked one does not.
+            assert panel.query_one("#settings-lab-logs", Static).parent.has_class("-on")
+            assert not panel.query_one("#settings-lab-boot", Static).parent.has_class("-on")
             # The label sits beside the marker, never on top of it.
             for row_id in markers:
                 parent = panel.query_one(f"#{row_id}", Static).parent

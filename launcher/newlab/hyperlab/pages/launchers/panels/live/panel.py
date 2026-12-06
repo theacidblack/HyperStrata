@@ -79,6 +79,8 @@ class LivePanel(Vertical):
         self.compact = False
         # (path, mtime, last profile line): a log is read once, not per tick.
         self._last_run_cache: tuple[str, float, str] | None = None
+        # The last frame: an unchanged tick repaints nothing.
+        self._painted: tuple[str, str] | None = None
 
     def compose(self) -> ComposeResult:
         yield Static("", id="live-body")
@@ -215,19 +217,35 @@ class LivePanel(Vertical):
             return found
         return "no profile line yet"
 
+    def _alive(self) -> bool:
+        try:
+            return bool(getattr(self.snapshot, "alive", False))
+        except Exception:  # noqa: BLE001 - a fake snapshot has no process
+            return False
+
     def _live_lines(self, room: int) -> list[Text]:
         reading = self.reading
         gpu = self.heat.gpu
         cpu = self.heat.cpu
-        if not any(
+        has_value = any(
             (
                 reading.phase != "idle",
                 gpu.busy is not None,
                 gpu.vram_percent is not None,
                 cpu.percent is not None,
             )
-        ):
-            return []
+        )
+        if not has_value:
+            if not self._alive():
+                return []
+            # A running model with a dead sensor still owes the reader one
+            # honest line.  It never spins, waits or invents a zero.
+            return [
+                Text(
+                    "  live    no sensor reading from this PC",
+                    style=self._role("muted"),
+                )
+            ]
         lines: list[Text] = []
         value = reading.value("decode")
         tok = "n/a" if value is None else rate_text(float(value))
@@ -306,7 +324,12 @@ class LivePanel(Vertical):
             body = self.query_one("#live-body", Static)
         except Exception:  # noqa: BLE001 - not composed yet
             return
-        body.update(self.build_text())
+        text = self.build_text()
+        key = (self._theme(), text.plain)
+        if key == self._painted:
+            return
+        self._painted = key
+        body.update(text)
 
     def on_resize(self, event) -> None:  # noqa: ANN001 - Textual event
         self.refresh_view()

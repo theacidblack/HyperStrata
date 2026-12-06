@@ -15,6 +15,7 @@ import inspect
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -31,6 +32,7 @@ from ..actions import ActionResult
 from . import catalog_store, gates, lane_advice, models, runconfig
 
 HEALTH_BUDGET_S = 1.5
+LIVE_STATUS_TTL_S = 0.9       # how long a /status reading is reused: the page ticks once a second
 STARTUP_GRACE_S = 45.0
 HTTP_TIMEOUT_S = HEALTH_BUDGET_S
 UNLOAD_TIMEOUT_S = 20.0
@@ -296,6 +298,84 @@ class SubprocessProcess:
                 pass
 
 
+class AdoptedProcess:
+    """A server this lab started in an earlier run, found again by the port it holds.
+
+    A lab that dies while its server runs leaves a child whose parent is gone: the server keeps the model
+    loaded and the port bound, but the new lab has no handle, so it could neither report the run nor stop
+    it (2026-12-06: a NameError killed the lab mid-load and the engine kept 20 GB of RAM and port 8080).
+
+    This handle is the missing half of the one thing a stop needs.  Adopting it never kills anything by
+    itself; it only lets ``stop`` end the process it finds.  ``poll`` answers None while the pid lives, so
+    the run is reported as the live run it is.
+    """
+
+    def __init__(
+        self,
+        pid: int,
+        alive: Callable[[int], bool] | None = None,
+        end: Callable[..., None] | None = None,
+    ) -> None:
+        self.pid = int(pid)
+        self._alive = alive or _pid_alive
+        self._end = end or _end_pid
+        self._ended: int | None = None
+
+    def poll(self) -> int | None:
+        if self._ended is not None:
+            return self._ended
+        return None if self._alive(self.pid) else 0
+
+    def terminate(self) -> None:
+        # An adopted server is a windowless console app: taskkill without /F only posts WM_CLOSE, which such a
+        # process ignores.  There is no graceful channel to a process whose parent is gone, so the end is forced.
+        self._end(self.pid, force=True)
+        self._ended = 0
+
+    def wait(self, timeout: float | None = None) -> int | None:
+        deadline = time.monotonic() + (timeout if timeout is not None else 10.0)
+        while time.monotonic() < deadline:
+            if not self._alive(self.pid):
+                break
+            time.sleep(0.05)
+        self._ended = 0
+        return 0
+
+    def kill(self) -> None:
+        self._end(self.pid, force=True)
+        self._ended = 1
+
+
+def _pid_alive(pid: int) -> bool:
+    """Whether a pid still names a running process.  Never raises."""
+    if pid <= 0:
+        return False
+    try:
+        if platform.is_windows():
+            out = _run_text(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"])
+            for line in out.splitlines():
+                cells = [cell.strip('"') for cell in line.split('","')]
+                if len(cells) >= 2 and cells[1] == str(pid):
+                    return True
+            return False
+        os.kill(pid, 0)
+        return True
+    except Exception:  # noqa: BLE001 - an unreadable pid is not a live one
+        return False
+
+
+def _end_pid(pid: int, *, force: bool) -> None:
+    """End one adopted server: taskkill on Windows, SIGTERM/SIGKILL elsewhere.  Never raises."""
+    try:
+        if platform.is_windows():
+            command = ["taskkill", "/PID", str(pid), "/T"] + (["/F"] if force else [])
+            subprocess.run(command, capture_output=True, timeout=10, check=False)
+            return
+        os.kill(pid, getattr(signal, "SIGKILL", 9) if force else getattr(signal, "SIGTERM", 15))
+    except Exception:  # noqa: BLE001 - a dead process is already gone
+        pass
+
+
 def port_is_open(port: int, host: str = "127.0.0.1", timeout: float = 0.25) -> bool:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -466,10 +546,20 @@ def _switch(value: Any) -> bool:
 
 
 def log_switches(lab: catalog.LabPaths) -> tuple[bool, bool]:
-    """``(server_log, engine_log)`` from settings.json; both off when absent."""
+    """``(server_log, engine_log)`` from settings.json; both off when absent.
+
+    ``run_logs`` ("keep a log file for each run", on by default) is the same
+    switch as ``server_log`` from a user's point of view: a lab that says it
+    keeps a log must write one.  Reading only ``server_log`` meant a settings
+    file with ``run_logs: true`` and no ``server_log`` key wrote no file at
+    all, so no run was recorded and the Server page had nothing live to show.
+    An explicit ``server_log`` still decides when it is present."""
     state = catalog_store.read_json_state(lab.settings_file)
     data = state.json if state.ok and isinstance(state.json, dict) else {}
-    return _switch(data.get("server_log")), _switch(data.get("engine_log"))
+    server = data.get("server_log")
+    if server is None:
+        server = data.get("run_logs")
+    return _switch(server), _switch(data.get("engine_log"))
 
 
 def _run_pair(folder: Path, stem: str) -> list[Path]:
@@ -572,6 +662,7 @@ class ServerService:
         python: str | None = None,
         stage_runner: StageRunner | None = None,
         ram_gib: float | None = None,
+        adopt_handle: Callable[[int], ProcessHandle] | None = None,
     ) -> None:
         self.lab = lab or catalog.paths()
         self._factory = process_factory or _default_process
@@ -583,6 +674,7 @@ class ServerService:
         self._python = python or sys.executable
         self._stage = stage_runner or run_stage
         self._ram_gib = ram_gib
+        self._adopt_handle = adopt_handle or AdoptedProcess
         self._process: ProcessHandle | None = None
         self._model: dict[str, Any] | None = None
         self._run_file: Path | None = None
@@ -597,6 +689,8 @@ class ServerService:
         self.task_stage = ""
         self._phase_key: tuple[str, int, int] | None = None
         self._phase_word = ""
+        self._live_cache: dict[str, Any] | None = None
+        self._live_at = 0.0
         self._exit_code: int | None = None
 
     # --- paths ---------------------------------------------------------
@@ -715,7 +809,7 @@ class ServerService:
         return [line for line in self.task_lines if line.strip()][-max_lines:]
 
     def phase(self) -> str:
-        """loading, ready, prefill, answering, done, failed or stopped."""
+        """loading, ready, prefill, answering, done, failed, unloading or stopped."""
         if not self.is_alive():
             if self._unloading:
                 self._poll_unload()
@@ -724,6 +818,10 @@ class ServerService:
             if self._starting is not None:
                 return "starting"
             return "stopped"
+        if self._unloading:
+            # The unload was asked for and the blocking stop is still ending the child: the honest word now,
+            # not "loading", which is what the run feed's last line still says.
+            return "unloading"
         word = self._cached_phase()
         if word:
             return word
@@ -791,6 +889,45 @@ class ServerService:
         return rows[0]
 
     # --- lifecycle -----------------------------------------------------
+    def adopt(self) -> ActionResult:
+        """Take over a server this lab started in an earlier run and lost track of.
+
+        The case: the lab process died (a crash, a closed console) while its server kept the model loaded and
+        the port bound.  The new lab has no handle, so the run is invisible and cannot be stopped - the user is
+        left with 20 GB of RAM and an engine they cannot unload.  Here the port names the process, and the
+        process is adopted only when it is this lab's own serve/server.py (``PortHolder.is_server``): a
+        stranger on the port is still refused, never stopped.
+
+        Called on a tick, so it must be cheap and must never act when this lab already has a handle, when a
+        start or an unload is in flight, or when the port is free.
+        """
+        if self._process is not None or self._starting is not None or self._unloading:
+            return ActionResult(False, "this lab owns the server")
+        try:
+            if not self._probe(self.port):
+                return ActionResult(False, "no server is running")
+        except Exception:  # noqa: BLE001 - an unreachable probe is a free port
+            return ActionResult(False, "no server is running")
+        try:
+            holder = self._holder(self.port)
+        except Exception:  # noqa: BLE001 - an unreadable holder is not adoptable
+            return ActionResult(False, "no server is running")
+        if holder is None or not holder.pid or not holder.is_server:
+            return ActionResult(False, "the port is held by another program")
+        self._holder_seen = holder
+        self._process = self._adopt_handle(holder.pid)
+        self._started_at = self._started_at or self._clock()
+        self._last_error = ""
+        self._exit_code = None
+        self._unloading = False
+        self._unload_at = None
+        self._health = Health("loading", f"adopted the running server (pid {holder.pid})")
+        self._note_task(
+            f"server: took over the running server on port {self.port} (pid {holder.pid}); "
+            "its model is still loaded"
+        )
+        return ActionResult(True, f"took over the running server (pid {holder.pid})", data=self.snapshot())
+
     def is_alive(self) -> bool:
         if self._process is None:
             return False
@@ -1174,6 +1311,21 @@ class ServerService:
         self._health = Health("unloading", "waiting for the port to clear")
         return ActionResult(True, f"stopped the server (pid {pid})")
 
+    def begin_unload(self) -> ActionResult:
+        """Record that an unload was asked for, before the blocking stop runs.
+
+        ``stop`` probes the port and waits up to 15 s for the child, and until it returns the lab had no word
+        for the user: ten seconds of a dead screen, then the model gone.  This sets the same state the end of a
+        stop does - "unloading", waiting for the port to clear - so the shared word and the unload view are
+        honest from the moment the question is answered.  It kills nothing; ``stop`` still does that work.
+        """
+        if not self.is_alive():
+            return ActionResult(False, "no server is running")
+        self._unloading = True
+        self._unload_at = self._clock()
+        self._health = Health("unloading", "waiting for the port to clear")
+        return ActionResult(True, "unloading")
+
     def clear_failure(self) -> ActionResult:
         """H2: drop a failed run's state without starting anything."""
         if self.is_alive():
@@ -1220,6 +1372,42 @@ class ServerService:
         """Probe the port once, on a worker, and report the new state."""
         self._poll_unload(allow_probe=True)
         return self.snapshot()
+
+    def live_status(self, block: bool = True) -> dict[str, Any]:
+        """The running request's own numbers from the server's /status, or {} when it answers none.
+
+        The Server page reads speed from the run's log files, and both log switches default off - so a run
+        started with logging off showed no t/s anywhere, and the user could not tell a fast run from a slow one.
+        /status carries the same numbers the server already computes for its own live line, with no log file at
+        all: ``tokens_per_s``, ``tokens_per_s_mean``, ``generated``, ``prompt`` and the state word.  A server
+        that is not running, not loaded, or too old to answer gives {}.
+
+        Never raises: a status read is a nicety on a tick.  The answer is cached for
+        ``LIVE_STATUS_TTL_S`` seconds, so the page's one-second tick does not make a
+        blocking HTTP read of the server on every frame."""
+        if not self.is_alive():
+            return {}
+        now = self._clock()
+        if self._live_cache is not None and now - self._live_at < LIVE_STATUS_TTL_S:
+            return self._live_cache
+        if not block:
+            # The page's tick must never wait for a socket: it reads what the last
+            # worker got and a worker refreshes the cache.
+            return self._live_cache or {}
+        try:
+            code, body = self._http(f"http://127.0.0.1:{self.port}/status", HEALTH_BUDGET_S)
+        except Exception:  # noqa: BLE001 - an unanswered read is no numbers
+            return {}
+        if code != 200:
+            self._live_cache, self._live_at = {}, now
+            return {}
+        try:
+            data = json.loads(body)
+        except ValueError:
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        self._live_cache, self._live_at = data, now
+        return data
 
     def restart(self) -> ActionResult:
         model = self._model or self.select_model()

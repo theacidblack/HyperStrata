@@ -20,7 +20,7 @@ def test_four_presets_in_order_with_sand_first() -> None:
     assert palette.ACCENTS == {
         "sand": "#C39A62",
         "acid": "#B0BF1A",
-        "violet": "#8A2BE2",
+        "violet": "#B388FF",
         "orange": "#FF8000",
     }
     assert palette.ACCENT_NAMES["sand"] == "Space Sand"
@@ -40,8 +40,8 @@ def test_text_levels_are_neutral_and_shared() -> None:
     assert palette.colour("sand", "text") == "#F5F5F5"
     assert palette.colour("sand", "text-soft") == "#C2C2C2"
     assert palette.colour("sand", "muted") == "#8C8C8C"
-    assert palette.colour("sand", "dim") == "#5F5F5F"
-    assert palette.colour("sand", "disabled") == "#454545"
+    assert palette.colour("sand", "dim") == "#757575"
+    assert palette.colour("sand", "disabled") == "#5A5A5A"
 
 
 def test_five_text_levels_are_distinct() -> None:
@@ -98,13 +98,18 @@ def test_only_the_accent_and_its_tints_differ() -> None:
 
 def test_every_preset_leaves_the_terminal_background_alone() -> None:
     # The black field is still the tint base; the window itself never paints.
+    # `ansi_default` (not `transparent`) is what the terminal actually renders
+    # as its own background: Textual's Rich bridge turns a zero alpha black.
     assert palette.BACKGROUND == "#000000"
-    assert palette.WINDOW_BACKGROUND == "transparent"
+    assert palette.WINDOW_BACKGROUND == "ansi_default"
     for name in palette.THEME_ORDER:
-        assert palette.background(name) == "transparent", name
+        assert palette.background(name) == "ansi_default", name
         roles = palette.textual_roles(name)
-        assert roles["window-bg"] == "transparent", name
+        assert roles["window-bg"] == "ansi_default", name
         assert roles["surface"] == "transparent", name
+        assert roles["surface-container"] == "transparent", name
+        # A raised panel owns a fill of its own in either ramp.
+        assert roles["surface-container-high"] == palette.DARK_FIELD, name
 
 
 def _weight(hex_colour: str) -> int:
@@ -162,7 +167,9 @@ def test_textual_roles_map_the_owner_names() -> None:
     assert roles["on-surface"] == "#F5F5F5"
     assert roles["on-surface-variant"] == "#8C8C8C"
     assert roles["error"] == "#D97F6F"
-    assert roles["outline"] == "#3A3E43"
+    assert roles["outline"] == "#5A6068"
+    # The error fill flips its text with the ramp so the chip always reads.
+    assert roles["on-error"] == palette.DARK_FIELD
     assert roles["hover-bg"] == palette.THEMES["sand"]["hover-bg"]
 
 
@@ -171,3 +178,70 @@ def test_a_theme_never_paints_a_background_role() -> None:
         roles = palette.THEMES[name]
         assert "surface" not in roles
         assert "background" not in roles
+
+
+def _contrast(first: str, second: str) -> float:
+    def _channel(value: int) -> float:
+        part = value / 255
+        return part / 12.92 if part <= 0.04045 else ((part + 0.055) / 1.055) ** 2.4
+
+    def _luminance(colour: str) -> float:
+        text = colour.lstrip("#")
+        red, green, blue = (int(text[i : i + 2], 16) for i in (0, 2, 4))
+        return 0.2126 * _channel(red) + 0.7152 * _channel(green) + 0.0722 * _channel(blue)
+
+    high, low = sorted((_luminance(first), _luminance(second)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+def test_the_dark_ramp_clears_the_contrast_floor() -> None:
+    """Body text is 4.5:1 and a border is 3:1, on the darkest field."""
+    roles = palette.THEMES[palette.DEFAULT_THEME]
+    for role in ("text", "text-soft", "muted", "dim"):
+        assert _contrast(roles[role], palette.DARK_FIELD) >= 4.5, role
+    assert _contrast(roles["rule"], palette.DARK_FIELD) >= 3.0
+    for name in palette.THEME_ORDER:
+        accent = palette.THEMES[name]["accent"]
+        assert _contrast(accent, palette.DARK_FIELD) >= 4.5, name
+    # The error chip is a fill, so its text is the field, not body text.
+    textual = palette.textual_roles(palette.DEFAULT_THEME)
+    assert _contrast(textual["on-error"], textual["error"]) >= 4.5
+
+
+def test_the_light_ramp_is_readable_on_white() -> None:
+    # The safe invert: a white or pale host gets dark text, and the four
+    # accents stay strong enough to read as state colours.
+    palette.set_light(True)
+    try:
+        assert palette.is_light()
+        for name in palette.THEME_ORDER:
+            roles = palette.THEMES[name]
+            for role in ("text", "text-soft", "muted"):
+                assert _contrast(roles[role], palette.LIGHT_FIELD) >= 4.5, (name, role)
+            assert _contrast(roles["accent"], palette.LIGHT_FIELD) >= 4.0, name
+            # The owned panel fill flips with the ramp.
+            assert roles["heat-5"] == roles["accent"]
+            textual = palette.textual_roles(name)
+            assert textual["surface-container-high"] == palette.LIGHT_FIELD, name
+            assert textual["on-surface"] == roles["text"], name
+            assert _contrast(textual["on-error"], textual["error"]) >= 4.5, name
+        # The window stays the terminal's own colour in both ramps.
+        assert palette.background(palette.DEFAULT_THEME) == palette.WINDOW_BACKGROUND
+    finally:
+        palette.set_light(False)
+    assert not palette.is_light()
+    assert palette.colour("sand", "text") == "#F5F5F5"
+
+
+def test_the_light_heat_ramp_runs_cold_to_hot_towards_the_dark() -> None:
+    palette.set_light(True)
+    try:
+        for name in palette.THEME_ORDER:
+            ramp = [palette.THEMES[name][role] for role in palette.HEAT_ROLES]
+            weights = [_weight(value) for value in ramp]
+            # Cold sits nearest the white field; hot is the darkest step.
+            assert weights == sorted(weights, reverse=True), (name, weights)
+            assert weights[0] > 600, (name, ramp[0])
+            assert weights[-1] < 200, (name, ramp[-1])
+    finally:
+        palette.set_light(False)

@@ -1,6 +1,10 @@
-﻿"""Exports for the logs page, including the old colour_line path."""
+"""Compatibility shims: the logs page and its parts live in ``hyperlab.screens.logs``.
 
-from ...components.log_line import colour_line
-from .page import LogsPage
+The Server page hosts the same log surface, so the implementation moved to a
+shared home and no page imports another page.  These modules keep the old
+import paths working for the page registry and the tests.
+"""
+
+from hyperlab.screens.logs import LogsPage, colour_line  # noqa: F401
 
 __all__ = ["LogsPage", "colour_line"]

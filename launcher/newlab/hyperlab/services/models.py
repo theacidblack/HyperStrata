@@ -177,7 +177,7 @@ FAMILIES: tuple[Family, ...] = (
             "draft": False,
             "mtp": True,
             "mtp_guesses": "2",
-            "ngram": True,
+            "ngram": False,
             "ngram_guesses": "7",
             "ngram_match": "2",
             "kv": "q4_0",

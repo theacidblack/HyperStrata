@@ -61,9 +61,28 @@ Same roles as dark, with `surface` `#000000`, `on_surface` `#FFFFFF`,
 
 Rules:
 
-1. Body text contrast is at least 4.5:1. Large text and borders at least 3:1.
+1. Body text contrast is at least 4.5:1. Large text and borders at least 3:1. On the dark
+   ramp `dim` is `#757575` and `rule` is `#5A6068`; on the light ramp `dim` is `#6E6E6E` and
+   `rule` is `#8A9096`. A grey that fails this is a defect, not a mood.
 2. Colour never carries meaning alone. A state also has a word: `READY`, `FAILED`, `NOT MEASURED`.
-3. One accent per screen. The accent marks the selected item and the one primary action.
+3. One accent per screen. The accent is accent text on the current tab, never a painted band:
+   the selected row and the current tab carry the accent, nothing else. The dark Blue Violet
+   accent is `#B388FF` so it reads as body text on black.
+4. An error chip is a fill: its text is `on-error`, the field colour, not the body text colour.
+
+### Terminal background
+
+The window never paints: `App` and `Screen` use `ansi_default`, the terminal's own
+background, so the host editor theme (Zed, Windows Terminal, a Linux terminal) shows
+through. `transparent` is not enough: Textual's Rich bridge renders a zero-alpha
+background as black.
+
+Two text ramps exist, chosen once at boot. `termtheme.light_mode()` asks the terminal
+for its background (OSC 11, with `COLORFGBG` and `HYPERLAB_TERMINAL=light|dark` as
+fallbacks) and the palette picks the dark ramp (light text) on a dark host, or the
+light ramp (dark text) on a white or pale host. A silent terminal keeps the dark
+ramp. Raised panels own a fill (`surface-container-high`): black in the dark ramp,
+white in the light one.
 
 ## 2. Spacing tokens
 
@@ -153,8 +172,10 @@ Rules:
 | `wide` | 160-219 | 22 | 3 | 2 |
 | `ultra` | >= 220 | 24 | 4 | 2 |
 
-Height: `short` < 30 rows (one-line panels, no subtitles), `normal` 30-59, `tall` >= 60 (secondary
-panels visible).
+Height: `short` < 30 rows (one-line panels, no subtitles, footer 2 rows), `normal` 30-59 (footer
+4 rows), `tall` >= 60 (secondary panels visible, footer 6 rows). `breakpoints.footer_rows` owns
+the number. When the page's key list does not fit those rows the last row ends with `+N in ?`;
+`?` lists every key, so nothing is silently dropped.
 
 Rules:
 

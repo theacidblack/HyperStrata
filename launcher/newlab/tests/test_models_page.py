@@ -97,7 +97,7 @@ def test_detail_sits_under_the_table_and_the_table_takes_the_slack(tmp_path: Pat
             assert table.virtual_size.width <= table.size.width
             assert page.region.right <= 120
             labels = [column.label.plain for column in table.columns.values()]
-            assert labels == ["MODEL", "FAMILY", "SIZE"]
+            assert labels == ["MODEL", "QUANT", "SIZE", "CTX", "STATE"]
             assert str(page.query_one("#models-ready").render()) == "2 models"
 
     run(check())
@@ -447,10 +447,10 @@ def test_the_editor_declares_its_own_key_rows() -> None:
 # --------------------------------------------------------------------------
 # Repair round 2: file-state words, one-key run, next steps, long values
 # --------------------------------------------------------------------------
-def test_a_ready_file_says_nothing_on_the_row_or_the_detail(
+def test_a_ready_file_reads_file_ok_and_the_detail_stays_quiet(
     tmp_path: Path,
 ) -> None:
-    """No state column, no count restatement, no ready sentence: silence."""
+    """The state is one word in its column; the detail adds nothing for ready."""
     lab = seed(tmp_path)
 
     async def check() -> None:
@@ -460,12 +460,9 @@ def test_a_ready_file_says_nothing_on_the_row_or_the_detail(
             page = pilot.app.query_one("#page-models")
             table = page.query_one("#models-table")
             labels = [column.label.plain for column in table.columns.values()]
-            assert labels == ["MODEL", "FAMILY", "SIZE"]
+            assert labels == ["MODEL", "QUANT", "SIZE", "CTX", "STATE"]
             for index in range(table.row_count):
-                cells = " ".join(str(cell) for cell in table.get_row_at(index))
-                assert "file ok" not in cells
-                assert not cells.startswith("!")
-                assert not cells.startswith("x ")
+                assert str(table.get_row_at(index)[4]).strip() == "file ok"
             ready_line = str(page.query_one("#models-ready").render())
             assert ready_line == "2 models"
             assert "ok" not in ready_line.lower()
@@ -511,11 +508,11 @@ def test_a_state_word_appears_only_when_the_file_needs_attention(
             await pilot.pause(0.4)
             page = pilot.app.query_one("#page-models")
             table = page.query_one("#models-table")
-            first = table.get_row_at(0)[0].plain
-            second = table.get_row_at(1)[0].plain
-            assert first.startswith("! ")
-            assert second.startswith("x ")
-            assert "missing" not in first and "refused" not in second
+            first = table.get_row_at(0)
+            second = table.get_row_at(1)
+            assert str(first[4]).strip() == "missing"
+            assert str(second[4]).strip() == "refused"
+            assert "missing" not in first[0].plain and "refused" not in second[0].plain
             page.select("gone")
             await pilot.pause()
             assert str(page.query_one("#models-detail").render()).startswith("missing:")
@@ -576,7 +573,7 @@ def test_a_missing_file_says_what_to_do_and_r_will_not_start_it(tmp_path: Path) 
             await pilot.pause(0.4)
             page = pilot.app.query_one("#page-models")
             table = page.query_one("#models-table")
-            assert table.get_row_at(0)[0].plain.startswith("! ")
+            assert str(table.get_row_at(0)[4]).strip() == "missing"
             detail = str(page.query_one("#models-detail").render())
             assert detail.startswith("missing:")
             assert "press p" in detail
@@ -615,7 +612,7 @@ def test_a_refused_arch_says_why_and_the_next_key(tmp_path: Path) -> None:
             await pilot.pause(0.4)
             page = pilot.app.query_one("#page-models")
             table = page.query_one("#models-table")
-            assert table.get_row_at(0)[0].plain.startswith("x ")
+            assert str(table.get_row_at(0)[4]).strip() == "refused"
             detail = str(page.query_one("#models-detail").render())
             assert detail.startswith("refused:")
             assert "press p" in detail and "del to remove" in detail
@@ -707,7 +704,7 @@ def test_a_150_character_path_is_reachable_at_80x24(tmp_path: Path) -> None:
             assert path_widget.size.height >= 2
             assert path_widget.region.right <= 80
             summary = str(page.query_one("#models-summary").render())
-            assert "ctx" in summary
+            assert "kv" in summary
 
     run(check())
 
@@ -825,6 +822,47 @@ def test_a_scan_that_found_nothing_keeps_its_reason_under_the_list(
     run(check())
 
 
+def test_the_table_shows_a_state_word_for_every_row(tmp_path: Path) -> None:
+    """Colour never carries the state; the STATE column always has a word."""
+    lab = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            table = pilot.app.query_one("#models-table")
+            words = [str(table.get_row_at(index)[4]).strip() for index in range(table.row_count)]
+            assert words == ["file ok", "file ok"]
+
+    run(check())
+
+
+def test_a_reload_updates_the_rows_in_place(tmp_path: Path) -> None:
+    """The table is not cleared and rebuilt when the same rows come back."""
+    lab = seed(tmp_path)
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause(0.4)
+            page = pilot.app.query_one("#page-models")
+            table = page.query_one("#models-table")
+            keys = list(page.query_one(ModelTablePanel).order)
+            cursor = table.cursor_row
+
+            def no_clear(*_args, **_kwargs):
+                raise AssertionError("the table was cleared on a same-row reload")
+
+            table.clear = no_clear
+            page.reload()
+            await pilot.pause()
+            assert list(page.query_one(ModelTablePanel).order) == keys
+            assert table.cursor_row == cursor
+            assert table.row_count == len(keys)
+
+    run(check())
+
+
 def test_the_detail_carries_run_facts_not_a_second_copy_of_the_row(
     tmp_path: Path,
 ) -> None:
@@ -836,7 +874,9 @@ def test_the_detail_carries_run_facts_not_a_second_copy_of_the_row(
             await pilot.pause(0.4)
             page = pilot.app.query_one("#page-models")
             summary = str(page.query_one("#models-summary").render())
-            assert "ctx" in summary and "kv" in summary
+            assert "kv" in summary
+            # The context is a table column now, so the detail does not repeat it.
+            assert "ctx" not in summary
             assert "file ok" not in summary
             # The row's own name is not repeated one line under the row.
             selected = page.query_one(ModelTablePanel).current_row()
@@ -870,7 +910,7 @@ def test_a_file_with_no_tokenizer_shows_refused_and_why(tmp_path: Path) -> None:
             await pilot.pause(0.4)
             page = pilot.app.query_one("#page-models")
             table = page.query_one("#models-table")
-            assert table.get_row_at(0)[0].plain.startswith("x ")
+            assert str(table.get_row_at(0)[4]).strip() == "refused"
             detail = str(page.query_one("#models-detail").render())
             assert "tokenizer" in detail
             assert "press p" in detail

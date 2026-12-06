@@ -21,8 +21,7 @@ SIZES = tuple(
     (columns, rows, breakpoints.width_class(columns).name)
     for columns, rows in breakpoints.SIZES
 )
-# Heat is fullscreen: below 160x48 it has no tab, and this sweep starts at
-# 120x36.  Its own size gate is covered in test_shell_layout.
+# Every page fits these sizes; the sweep starts at 120x36.
 PAGES = (
     "engine",
     "models",
@@ -147,6 +146,13 @@ def test_resize_is_debounced() -> None:
     resize_body = source.split("def on_resize", 1)[1].split("def _schedule_layout", 1)[0]
     assert "_schedule_layout" in resize_body
     assert "set_timer" in source
+
+
+def test_the_footer_rows_follow_the_height_class() -> None:
+    """Height is not cosmetic: it decides how much of the key map fits."""
+    assert breakpoints.footer_rows(24) == breakpoints.FOOTER_ROWS["short"] == 2
+    assert breakpoints.footer_rows(36) == breakpoints.FOOTER_ROWS["normal"] == 4
+    assert breakpoints.footer_rows(60) == breakpoints.FOOTER_ROWS["tall"] == 6
 
 
 def test_visible_page_refresh_timer_is_one_second_or_more() -> None:

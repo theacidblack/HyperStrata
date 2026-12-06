@@ -84,6 +84,12 @@ class SettingsPage(LabPage):
         padding-left: 20;
         color: $on-surface-variant;
     }
+    /* Compact screens give the value the whole row: a two-column note beside
+       a 30-cell value only made both halves hard to read.  The filter line
+       still carries the save state. */
+    Screen.-compact SettingsPage KvRow .hint {
+        display: none;
+    }
     """
     BINDINGS = keymap.page_bindings("settings")
 
@@ -286,25 +292,27 @@ class SettingsPage(LabPage):
             self.selected_row = ""
 
     def filter_line_text(self) -> str:
+        """One compact line: the scope, the count and any unsaved change.
+
+        Movement and the find key are in the footer, so this line does not
+        repeat them.  The only key it names is the one that clears a find,
+        which has no other visible home while the box is open.
+        """
         query = self.query_text.strip()
         shown = len(self.rows())
         total = self._row_total()
         if query:
             if shown == 0:
-                return f'no setting matches "{query}" - esc clears the find'
-            return (
-                f'find "{query}" - {shown} of {total} settings - '
-                "esc clears the find"
-            )
-        if self.category == "all":
-            return (
-                f"all settings - {total} rows in {len(CATEGORIES) - 1} groups - "
-                "j/k changes group, / finds"
-            )
-        return (
-            f"{self.category_label()}: {shown} settings - "
-            "j/k changes group, / finds"
-        )
+                text = f'no setting matches "{query}" - esc clears'
+            else:
+                text = f'find "{query}" - {shown} of {total} settings - esc clears'
+        elif self.category == "all":
+            text = f"all settings - {total} rows in {len(CATEGORIES) - 1} groups"
+        else:
+            text = f"{self.category_label()}: {shown} settings"
+        if self.store.dirty:
+            text += " - unsaved changes"
+        return text
 
     def _row_total(self) -> int:
         total = 0

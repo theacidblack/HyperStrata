@@ -1247,6 +1247,17 @@ def test_80x24_says_how_many_rows_are_hidden_and_scrolls_by_key(
 
     run(check())
 
+def test_an_unsaved_change_is_named_on_the_filter_line(
+    lab: catalog.LabPaths,
+) -> None:
+    """The page says its own save state without reading the shell status row."""
+    store = store_module.SettingsStore(lab)
+    page = SettingsPage(store, topology=four_core_topology(), is_running=lambda: False)
+    assert "unsaved" not in page.filter_line_text()
+    store.set_tick(3)
+    assert "unsaved changes" in page.filter_line_text()
+
+
 def test_exactly_one_settings_row_is_marked_after_moving_between_panels(
     lab: catalog.LabPaths,
 ) -> None:

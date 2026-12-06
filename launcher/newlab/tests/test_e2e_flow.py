@@ -353,7 +353,7 @@ def test_stage_boot_all_pages_and_layout(tmp_path: Path, monkeypatch) -> None:
             await pilot.pause()
             if app._refresh_timer is not None:
                 app._refresh_timer.stop()
-            # Heat and Logs read the lab's own folders only, never a real one.
+            # Logs read the lab's own folders only, never a real one.
             logs_page = app.query_one("#page-logs")
             logs_page.follower.logs_dir = lab.logs_dir
             logs_page.follower.files(refresh=True)

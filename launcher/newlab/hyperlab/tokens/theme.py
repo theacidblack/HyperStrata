@@ -37,9 +37,9 @@ def build_theme(name: str) -> Theme:
         success=roles["success"],
         foreground=roles["on-surface"],
         background=palette.background(name),
-        surface=palette.background(name),
-        panel=palette.background(name),
-        dark=True,
+        surface=palette.surface(name),
+        panel=palette.surface(name),
+        dark=not palette.is_light(),
         variables=css_variables(name),
     )
 

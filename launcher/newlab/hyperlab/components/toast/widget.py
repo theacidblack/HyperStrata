@@ -80,7 +80,8 @@ class Toast(Static):
         self._text = body
         self._at = self._clock() if now is None else float(now)
         if body:
-            self.update(f"! {body}")
+            # The word is the message; the class and the colour carry weight.
+            self.update(body)
             self.add_class("-shown")
         else:
             self.clear()

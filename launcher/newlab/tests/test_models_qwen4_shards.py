@@ -104,7 +104,7 @@ def test_qwen4_launcher_preset_mirrors_qwen36_and_turns_mtp_on(tmp_path: Path) -
     assert fields["window"] == 8
     # The repeat lookup fills the eight-row window, as the Qwen3.6 canon does; the PLE table is a
     # model weight and is not this switch.
-    assert fields["ngram"] is True
+    assert fields["ngram"] is False
     assert str(fields["ngram_guesses"]) == "7"
 
     path = write_gguf(
@@ -120,7 +120,7 @@ def test_qwen4_launcher_preset_mirrors_qwen36_and_turns_mtp_on(tmp_path: Path) -
     assert mapping["--mtp"] == "on"
     assert mapping["--mtp-guesses"] == "2"
     assert mapping["--window"] == "8"
-    assert mapping["--ngram"] == "on"
+    assert mapping["--ngram"] == "off"
     assert mapping["--ngram-guesses"] == "7"
 
     # The three shipped presets that were already there keep their values.

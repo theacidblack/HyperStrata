@@ -31,6 +31,7 @@ hyperlab/
   __main__.py              starts the app
   app.py                   shell only: rail, tab bar, hint bar, page host, global keys
   keymap.py                the one key map: bindings, hints and help rows
+  termtheme.py             the boot probe: is the terminal background light?
   catalog.py               read-only data layer: paths, models, build, settings, logs
   plan.py                  the build plan and the host probe
   actions.py               the small result type pages return

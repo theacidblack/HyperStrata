@@ -1,9 +1,11 @@
-"""The load view: model, one busy indicator, and the engine's own lines.
+"""The load intro: mark, one big line, an honest indicator and a stage log.
 
 The percentage comes only from the engine's own line.  With no percentage the
-indicator is an indeterminate frame and the row names the stage, so the view
-never invents progress.  The engine's lines sit below in one fixed value
-column, exactly as the engine printed them.
+indicator travels and the caption names the state, so the view never invents
+progress.  The stage log shows only the steps the service reported, never raw
+engine spam.
+
+The page owns the clock; this widget paints one frame from a state it is given.
 """
 
 from __future__ import annotations
@@ -11,79 +13,106 @@ from __future__ import annotations
 from textual.app import ComposeResult
 from textual.widgets import Static
 
-from hyperlab.components import FormRow, Panel, StatusChip
-from ...load import LOAD_LINE_ROWS, LoadState
-
-# Elapsed is not a row here: the view's own subtitle carries the one clock,
-# so a task and a load never show the same duration twice.
-ROWS = (
-    ("MODEL", "load-model"),
-    ("FAMILY", "load-family"),
-    ("STAGE", "load-stage"),
-    ("PROGRESS", "load-progress"),
-    ("DETAIL", "load-detail"),
-    ("LAST LINE", "load-line-age"),
-)
-
-_CHIP = {"loading": "warn", "ready": "ok", "failed": "error"}
-
-
-def _fit_end(text: str, width: int) -> str:
-    """Cut once, with an ellipsis, so a name never ends in a hard cut."""
-    text = str(text)
-    if width <= 0 or len(text) <= width:
-        return text
-    return text[: max(0, width - 1)] + "\u2026"
+from hyperlab.components import Panel
+from hyperlab.tokens import palette
+from ...intro import hero_text, log_rows_height, log_text
+from ...load import LoadState
 
 
 class LoadPanel(Panel):
     def __init__(self, **kwargs) -> None:
-        super().__init__("Load", "The engine's own percentage, or the stage.", **kwargs)
+        super().__init__("Load", "", **kwargs)
         self.state: LoadState | None = None
+        self.tick = 0
 
     def compose(self) -> ComposeResult:
-        yield from self.header()
-        yield StatusChip("LOADING", "warn", id="load-chip")
-        for label, row_id in ROWS:
-            yield FormRow(label, "--", value_id=row_id)
-        # The engine's own lines, one fixed label column and one fixed value
-        # column, so every line starts on the same cell.
-        for index in range(LOAD_LINE_ROWS):
-            yield FormRow(
-                "ENGINE" if index == 0 else "",
-                "",
-                value_id=f"load-line-{index}",
-            )
+        yield Static("", id="load-hero")
+        yield Static("", id="load-log")
+
+    # --- painting ------------------------------------------------------
+    def _role(self, name: str) -> str:
+        try:
+            theme = str(self.app.theme)
+        except Exception:  # noqa: BLE001 - no app before mount
+            theme = palette.DEFAULT_THEME
+        return palette.colour(theme, name)
+
+    def _window_size(self) -> tuple[int, int]:
+        try:
+            return int(self.app.size.width), int(self.app.size.height)
+        except Exception:  # noqa: BLE001 - no screen yet
+            return 80, 24
 
     def set_state(self, state: LoadState) -> None:
         self.state = state
+        self.paint()
+
+    def animate(self, tick: int) -> None:
+        """One animation frame: repaint only the hero, never the log."""
+        if self.state is None:
+            return
+        self.tick = int(tick)
+        self._paint_hero()
+
+    def paint(self) -> None:
+        self._paint_hero()
+        self._paint_log()
+
+    def _paint_hero(self) -> None:
+        state = self.state
+        if state is None:
+            return
         try:
-            self.query_one("#load-chip", StatusChip).set_text(
-                state.word.upper(), _CHIP.get(state.word, "neutral")
-            )
-            self.query_one("#load-model", Static).update(
-                _fit_end(state.title, max(4, (self.size.width or 80) - 26))
-            )
+            hero = self.query_one("#load-hero", Static)
         except Exception:  # noqa: BLE001 - not mounted yet
             return
-        self.query_one("#load-family", Static).update(state.family or "--")
-        self.query_one("#load-stage", Static).update(state.phase)
-        progress = state.progress or state.word
-        if state.busy:
-            progress = f"{progress}  {state.busy}"
-        self.query_one("#load-progress", Static).update(progress)
-        self.query_one("#load-detail", Static).update(state.detail)
-        age = state.line_age_text or "--"
+        width = int(hero.size.width) or self._window_size()[0]
+        height = int(hero.size.height) or self._window_size()[1]
+        window_width, window_height = self._window_size()
+        compact = window_width < 100 or window_height < 30
+        hero.update(
+            hero_text(
+                max(1, width),
+                max(1, height),
+                title=state.title,
+                word=state.word,
+                detail=state.detail,
+                percent=state.percent,
+                tick=self.tick,
+                elapsed=state.elapsed,
+                role=self._role,
+                compact=compact,
+            )
+        )
+
+    def _paint_log(self) -> None:
+        state = self.state
+        if state is None:
+            return
+        try:
+            log = self.query_one("#load-log", Static)
+        except Exception:  # noqa: BLE001 - not mounted yet
+            return
+        width = int(log.size.width) or self._window_size()[0]
+        window_width, window_height = self._window_size()
+        rows = log_rows_height(window_height)
+        hint = ""
         if state.stalled:
-            age = f"{age}   STALLED"
-        self.query_one("#load-line-age", Static).update(age)
-        for index in range(LOAD_LINE_ROWS):
-            value = state.engine_lines[index] if index < len(state.engine_lines) else ""
-            self.query_one(f"#load-line-{index}", Static).update(value)
+            hint = state.line_age_text or "the engine has gone quiet"
+        log.update(
+            log_text(
+                max(1, width),
+                rows,
+                state.stages,
+                role=self._role,
+                empty="waiting for the first engine line",
+                footer_hint=hint,
+            )
+        )
 
     def reload(self) -> None:
         if self.state is not None:
-            self.set_state(self.state)
+            self.paint()
 
 
 __all__ = ["LoadPanel"]

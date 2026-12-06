@@ -477,6 +477,23 @@ def test_a_file_the_lab_could_not_serve_is_refused_at_scan_time(
     names = {Path(path).name for path in saved}
     assert names == {"Qwen-No-Template.gguf", "Qwen-Ok.gguf"}
 
+def test_the_four_steps_follow_the_scan_and_save(tmp_path: Path) -> None:
+    """Folders, scan, findings, save: the page knows which step it is on."""
+    lab = make_lab(tmp_path)
+    folder = tmp_path / "models"
+    write_gguf(folder / "Qwen-Q4.gguf", "qwen35moe")
+
+    page = SetupPage(lab)
+    assert page.active_step() == 1
+    assert page.add_folder(str(folder))
+    assert page.active_step() == 2
+    page.scan_folder(str(folder))
+    assert page.active_step() == 3
+    outcome = page.save()
+    assert outcome.ok and outcome.added
+    assert page.active_step() == 4
+
+
 def test_moving_the_findings_cursor_moves_the_table_row(tmp_path: Path) -> None:
     """The page cursor moved but the DataTable highlight stayed on row 0."""
     lab = make_lab(tmp_path)

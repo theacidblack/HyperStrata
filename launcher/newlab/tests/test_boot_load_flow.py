@@ -126,15 +126,17 @@ def test_boot_shows_only_the_word_and_the_version(tmp_path: Path) -> None:
             body = str(app.screen.query_one("#boot-canvas").render().plain)
             rows = body.splitlines()
             used = [row for row in rows if row.strip()]
-            assert len(used) == 2, used
-            assert used[0].strip() == "HYPERSTRATA"
-            assert used[1].strip() == app.version_text()
+            art = [row for row in used if "\u2588" in row]
+            # The mark reveals a row at a time; by 0.05 s it is block art, not
+            # the plain word, and it never grows past its five rows.
+            assert 1 <= len(art) <= 5, used
+            assert app.version_text() in body
             # A fixed wait never draws a bar that pretends to measure it.
-            assert "\u2588" not in body and "\u2591" not in body and "[" not in body
+            assert "[" not in body and "\u2591" not in body
             # The old boot script is gone: no engine checks, no words.
             for word in ("core", "storage", "link", "loopback", "load"):
                 assert word not in body.lower(), word
-            # One calm column: both elements start on the same cell.
+            # One calm column: every line starts on the same cell.
             starts = {len(row) - len(row.lstrip()) for row in used}
             assert len(starts) == 1, used
 
@@ -163,7 +165,7 @@ def test_boot_still_ends_by_itself_and_on_a_key(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 # Load: name, one honest indicator, the engine's own lines; closes on ready.
 # --------------------------------------------------------------------------
-def test_load_shows_the_name_percent_and_every_engine_line_at_80x24() -> None:
+def test_load_shows_the_name_percent_and_the_stage_log_at_80x24() -> None:
     lines = [
         "load: 42% (weights)",
         "engine: reading layer 12 of 48",
@@ -179,14 +181,12 @@ def test_load_shows_the_name_percent_and_every_engine_line_at_80x24() -> None:
             text = "\n".join(screen_lines(pilot.app))
             assert "Qwen" in text
             assert "42%" in text
-            for line in lines:
-                assert line in text, line
-            # The engine lines share one fixed value column.
-            starts = set()
-            for index in range(3):
-                value = screen.query_one(f"#load-line-{index}")
-                starts.add(value.region.x)
-            assert len(starts) == 1, starts
+            # The log names the stages the lines prove, in plan order.
+            assert "mapping the weights" in text
+            assert "loading the experts" in text
+            # Raw engine spam is not the intro's job.
+            assert "reading layer 12 of 48" not in text
+            assert "expert cache warm" not in text
             assert cell_len(max(screen_lines(pilot.app), key=cell_len)) <= 80
 
     run(check())
@@ -216,6 +216,52 @@ def test_the_busy_indicator_moves_but_never_invents_a_percentage() -> None:
             assert pointed.percent == 61
             assert "61%" in pointed.progress
             assert pointed.busy == ""
+
+    run(check())
+
+
+def test_the_health_probe_never_wedges_while_the_server_is_still_starting() -> None:
+    """With logging off, health is the only way the load view hears the engine is up.
+
+    The bug of 2026-12-06: `_ask_health` set `_probing` True and `_probe` delivered an answer only for
+    "ready" or "failed".  A server still "starting" delivered nothing, so `_probing` stayed True and no
+    later tick ever asked again - the screen sat on "waiting for the engine to report" with the model
+    already loaded, until the 180 s give-up.  A starting answer must release the latch and be re-asked.
+    """
+    asked: list[str] = []
+    answers = iter([
+        SimpleNamespace(state="starting", detail="waiting for the server"),
+        SimpleNamespace(state="loading", detail="/health 200  loaded false"),
+        SimpleNamespace(state="ready", detail="/health 200  Qwen", ok=True),
+    ])
+
+    class HealthServer:
+        model_name = "Qwen"
+        port = 8080
+        started_at = 1.0
+
+        def snapshot(self):
+            return SimpleNamespace(state="loading", model="Qwen", port=8080,
+                                   started_at=1.0, detail="")
+
+        def feed_lines(self, _limit: int = 80):
+            return []
+
+        def check_health(self):
+            asked.append("health")
+            return next(answers)
+
+    async def check() -> None:
+        screen = LoadScreen.for_launch(HealthServer(), {"title": "Qwen"}, "Qwen")
+        async with Host(screen).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.05)
+            # Three probes, each on a fresh tick: the latch must release after every non-final answer.
+            for _ in range(3):
+                assert screen._probing is False, "the latch wedged after a probe"
+                screen._ask_health()
+                await pilot.pause(0.15)
+            assert len(asked) >= 3, f"health was not re-asked: {asked}"
+            assert screen.closed is True, "the ready answer never closed the view"
 
     run(check())
 
@@ -578,6 +624,8 @@ def test_a_blocked_dialog_skips_the_page_reload(tmp_path: Path) -> None:
             # Only the test drives the tick here, so the count is exact.
             app._refresh_timer.stop()
             page = app._page_widget(app.current_page)
+            # A page pays for a timed reload only when it asks for one.
+            page.TICK_RELOAD = True
             reloads: list = []
             page.reload = lambda: reloads.append(1)
             app._refresh_visible()

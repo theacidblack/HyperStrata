@@ -42,15 +42,15 @@ ISA_ROWS = (
 
 class PageSettingsPanel(Section):
     ROWS = (
-        ("gpu", "build-gpu"),
-        ("cpu isa", "build-cpu"),
+        ("GPU lanes", "build-gpu"),
+        ("CPU floor", "build-cpu"),
         ("toolkit", "build-toolkit"),
         ("generator", "build-generator"),
         ("jobs", "build-jobs"),
         ("folder", "build-folder"),
         ("extra", "build-extra"),
         ("bundle", "build-bundle"),
-        ("notes", "build-note"),
+        ("plan", "build-note"),
     )
 
     def __init__(self) -> None:
@@ -61,7 +61,10 @@ class PageSettingsPanel(Section):
     def compose(self) -> ComposeResult:
         yield self.header()
         for label, row_id in self.ROWS:
-            row = KvRow(label, "", value_id=row_id, id=f"row-{row_id}", classes="sel-row")
+            # The plan notes are read-only; only a control Enter can change is
+            # a cursor stop.
+            classes = "sel-row" if row_id != "build-note" else ""
+            row = KvRow(label, "", value_id=row_id, id=f"row-{row_id}", classes=classes)
             self._rows[row_id] = row
             yield row
 

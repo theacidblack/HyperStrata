@@ -23,7 +23,8 @@ TYPE_ROLES: tuple[str, ...] = tuple(reversed(TYPE_SCALE))
 # Role -> (text style, colour role). Colour roles come from palette.py.
 TYPE_STYLE: dict[str, tuple[str, str]] = {
     "display": ("bold", "on-surface"),
-    "stat": ("bold", "primary"),
+    # A number is a strong value, not a second accent.
+    "stat": ("bold", "on-surface"),
     "title": ("bold", "on-surface"),
     "subtitle": ("", "on-surface-variant"),
     "body": ("", "on-surface"),

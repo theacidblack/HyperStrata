@@ -1,9 +1,10 @@
 /* Resets and global rules only. Values come from theme variables. */
 
 /* No page paints a background: the app and every screen use the window token,
-   which is transparent, so the terminal's own background colour shows through
-   on all pages and every theme.  Textual's App default paints $background
-   first; this clears it. */
+   the terminal's own default colour, so the terminal's background shows through
+   on all pages and every host theme.  Textual's App default paints the theme
+   background first; this clears it.  A bare `transparent` is not enough: the
+   Rich bridge renders it as black. */
 App {
     background: $window-bg;
 }
@@ -43,10 +44,13 @@ Screen * {
     background: transparent;
 }
 
-#bottom-line {
-    height: 1;
-    padding: 0;
-    background: transparent;
+/* The selected thing's sentence is a caption, the key map is body text. */
+#hint-row {
+    color: $on-surface-variant;
+}
+
+#hint-bar {
+    color: $on-surface;
 }
 
 /* --- page host --------------------------------------------------------- */

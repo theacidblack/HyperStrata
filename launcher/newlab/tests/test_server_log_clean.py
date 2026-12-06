@@ -1,4 +1,12 @@
-"""Run-log cleaning: one row per fact, no doubled tag, no option-list wall."""
+"""Inference records: one row per request, no engine text, no option-list wall.
+
+The Server page used to print the engine and server logs side by side: a
+``hyper:`` tag on every row, ten ``load: N%`` rows saying one thing, and a
+failed start that dumped the engine's 130-row option list into the feed.  The
+page is now an inference surface: only finished requests (plus a ready marker
+and a failure) become rows.  These tests pin that split: a request row carries
+the three rates, and engine text stays in the file log.
+"""
 
 from __future__ import annotations
 
@@ -14,18 +22,18 @@ for folder in (str(NEWLAB_DIR), str(TESTS_DIR)):
     if folder not in sys.path:
         sys.path.insert(0, folder)
 
-from hyperlab.pages.server.line_view import RunRow, line_text  # noqa: E402
-from hyperlab.pages.server.panels.feed.panel import FeedPanel  # noqa: E402
-from hyperlab.pages.server.page import ServerPage  # noqa: E402
-from hyperlab.pages.server.run_lines import (  # noqa: E402
-    DOT,
-    clean_line,
-    clean_lines,
-    strip_hint,
+from hyperlab.pages.server.inference import (  # noqa: E402
+    Event,
+    Request,
+    scan,
+    summarise,
 )
+from hyperlab.pages.server.line_view import DOT, request_text  # noqa: E402
+from hyperlab.pages.server.page import ServerPage  # noqa: E402
+from hyperlab.pages.server.panels.stream.panel import InferencePanel  # noqa: E402
 from hyperlab.tokens import palette  # noqa: E402
 
-from test_server_page import mount, service  # noqa: E402
+from test_server_page import mount, request_line, service  # noqa: E402
 
 
 def run(coro):
@@ -44,54 +52,59 @@ REQUEST = (
 
 
 # --------------------------------------------------------------------------
-# The tag is written once
+# One record per request
 # --------------------------------------------------------------------------
-def test_the_engine_tag_and_the_stamp_move_out_of_the_body() -> None:
-    row = clean_line(ENGINE_START)
-    assert isinstance(row, RunRow)
-    assert row.clock == "19:36:41"
-    assert str(row).startswith("engine started"), row
-    assert "hyper.exe" not in str(row)
-    assert "ctx 131,072" in str(row) and "kv q4_0" in str(row)
+def test_a_request_is_one_record_with_its_measured_numbers() -> None:
+    request = scan([REQUEST]).records[0]
+    assert isinstance(request, Request)
+    assert request.prompt == 14259
+    assert request.reused == 0
+    assert round(request.read_ms) == 7169
+    assert request.prefill == 1989.0
+    assert request.output == 68
+    assert request.decode == 95.2
+    assert request.drafts_ok == 42 and request.drafts_all == 51
+    assert round(request.total_ms) == 7883
 
 
-def test_a_server_tag_is_read_as_the_kind_not_repeated_in_the_body() -> None:
-    row = clean_line("  load   profile matched  2,017 hot + 166 used of 2,183")
-    assert row.kind == "load"
-    assert str(row).startswith("profile matched"), row
-    assert "load" not in str(row).split()[0]
+def test_the_request_row_names_prefill_decode_and_the_total() -> None:
+    request = scan([REQUEST]).records[0]
+    row = request_text(request, "sand", width=120)[0].plain
+    assert "14,259 tok" in row, row
+    assert "1,989 t/s" in row, row
+    assert "68 tok" in row, row
+    assert "95.2 t/s" in row, row
+    assert "7.9 s" in row, row
+    # The row is a record, not a log line: no engine tag, no raw request text.
+    assert "hyper" not in row and "strata serve:" not in row
 
 
-def test_the_engine_prefix_goes() -> None:
-    row = clean_line("hyper: lookup guesses on")
-    assert str(row) == "lookup guesses on"
-    assert row.kind == "info"
-
-
-# --------------------------------------------------------------------------
-# The request line is the one a reader scans for
-# --------------------------------------------------------------------------
-def test_a_request_becomes_one_row_with_its_three_rates() -> None:
-    row = clean_line(REQUEST)
-    assert row.kind == "chat"
-    assert str(row) == (
-        f"prompt 14,259 tok{DOT}read 1,989 tok/s{DOT}answer 95.2 tok/s{DOT}drafts 42/51"
-    ), row
-
-
-def test_a_request_row_paints_its_numbers_in_the_accent() -> None:
-    row = clean_line(REQUEST)
-    text = line_text(row, "sand", width=100)
+def test_a_request_row_paints_its_rates_with_the_theme_roles() -> None:
+    request = scan([REQUEST]).records[0]
+    text = request_text(request, "sand", width=120)[0]
     spans = {span.style for span in text.spans}
     assert palette.colour("sand", "accent") in spans
-    assert "CHAT " in text.plain, text.plain
+    assert palette.colour("sand", "accent2") in spans
+
+
+def test_cache_reuse_and_total_are_a_share_of_the_prompt() -> None:
+    request = scan(
+        [
+            "strata serve: prompt 1000 tokens = 750 reused + 250 read in 100 ms "
+            "(2500.0 tok/s), 40 generated in 400 ms (100.0 tok/s)"
+        ]
+    ).records[0]
+    assert request.cache_percent == 75.0
+    summary = summarise([request])
+    assert summary.cache_percent == 75.0
+    assert summary.prefill == 2500.0 and summary.decode == 100.0
 
 
 # --------------------------------------------------------------------------
-# The three noisy shapes collapse
+# The three noisy shapes never become rows
 # --------------------------------------------------------------------------
-def test_a_progress_run_is_one_row_at_its_last_percentage() -> None:
-    rows = clean_lines(
+def test_a_progress_run_is_not_a_row() -> None:
+    rows = scan(
         [
             "hyper: load: 0% (weights)",
             "hyper: load: 50% (weights)",
@@ -100,113 +113,64 @@ def test_a_progress_run_is_one_row_at_its_last_percentage() -> None:
             "hyper: load: 0% (warm)",
             "hyper: load: 100% (warm)",
         ]
-    )
-    texts = [str(row) for row in rows]
-    assert texts == [
-        "loading weights  100%",
-        "weights mapped in 2.5 s",
-        "warming experts  100%",
-    ], texts
-    assert all(row.kind == "load" for row in rows)
+    ).records
+    assert rows == ()
+    assert summarise(rows).requests == 0
 
 
-def test_the_engine_option_list_is_one_row_not_a_wall() -> None:
+def test_the_engine_option_list_collapses_to_the_one_failure() -> None:
     raw = (
         ["hyper: unknown option --mmproj", "usage: hyper --model FILE.gguf"]
         + [f"  --flag-{index} N     what flag {index} does" for index in range(130)]
         + ["environment: STRATA_X=1  something"]
-        + ["[hyper] 2026-12-01 19:36:41 engine started: hyper.exe --serve"]
+        + [ENGINE_START]
     )
-    rows = clean_lines(raw)
-    texts = [str(row) for row in rows]
-    assert texts[1] == "engine printed its option list  (131 rows; open Logs for the text)", texts
-    # The option list is one row, then a blank row, then the next run.
-    assert len(rows) == 4, texts
-    assert rows[0].kind == "error"
-    assert texts[2] == "" and texts[3] == "engine started"
+    rows = scan(raw).records
+    # One failure row and one ready row; 131 help lines are not the page's job.
+    assert [row.word for row in rows] == ["FAILED", "READY"], [str(row) for row in rows]
+    joined = "\n".join(str(row) for row in rows)
+    assert "--flag-1 " not in joined
+    assert "what flag 5 does" not in joined
 
 
-def test_the_strata_help_hint_is_not_a_fact() -> None:
-    line = (
+def test_a_help_hint_is_not_a_fact() -> None:
+    row_text = (
         "hyper: STRATA_FATTN: prompt attention through llama.cpp's "
         "flash-attention kernel (STRATA_FATTN=0 turns it off)"
     )
-    assert str(clean_line(line)) == (
-        "STRATA_FATTN: prompt attention through llama.cpp's flash-attention kernel"
-    )
-    tail = "tail skip 2: an expert is left out; STRATA_ROUTE_TAIL_SKIP=0 turns it off"
-    assert strip_hint(tail) == "tail skip 2: an expert is left out"
-    # A cut at a "; " must not leave the opening "(" of a longer clause behind.
-    assert strip_hint("used as stored (assumed from the arch 'x'; STRATA_A=1 overrides it)") == (
-        "used as stored"
-    )
+    assert scan([row_text]).records == ()
 
 
-def test_a_windows_error_code_in_a_notice_is_not_an_error_row() -> None:
+def test_a_windows_error_code_in_a_notice_is_not_a_failure_row() -> None:
     line = (
         "hyper: 7.6 of the 14.8 GiB of experts outside VRAM held in RAM; "
         "VirtualLock refused the rest (error 1453), so they stay in the file cache"
     )
-    row = clean_line(line)
-    assert row.kind == "info", row
-    assert "VirtualLock" in str(row)
+    assert scan([line]).records == ()
 
 
-def test_a_long_absolute_path_keeps_only_the_file_name() -> None:
-    row = clean_line(
-        r"hyper: D:\Models\Qwen.gguf: ssm_a is read as the decay rate, used as stored"
-    )
-    assert str(row).startswith("Qwen.gguf: ssm_a"), row
-    assert "Models" not in str(row)
-
-
-def test_a_server_row_that_repeats_an_engine_row_is_dropped() -> None:
-    rows = clean_lines(
-        [
-            "hyper: load: reading 3.9 GiB for the card",
-            "hyper: expert profile: matched, 2 min, 2017 hot",
-            "  load   reading the weights   the first start takes a minute or two",
-            "  load   profile matched  2,017 hot + 166 used of 2,183   2.1 d",
-            "  info   sampling  temp 0.6  top_p 0.95",
-        ]
-    )
-    texts = [str(row) for row in rows]
-    assert not any(text.startswith("reading the weights") for text in texts), texts
-    assert not any(text.startswith("profile matched") for text in texts), texts
-    assert any(text.startswith("sampling") for text in texts), texts
-
-
-def test_a_line_this_module_does_not_know_passes_through() -> None:
-    row = clean_line("some program said something plain")
-    assert str(row) == "some program said something plain"
-    assert row.kind == "info"
+def test_a_line_this_module_does_not_know_is_ignored() -> None:
+    assert scan(["some program said something plain"]).records == ()
 
 
 # --------------------------------------------------------------------------
-# The panel feeds the cleaned rows, and scrolls in them
+# The panel and the page
 # --------------------------------------------------------------------------
-def test_the_feed_window_holds_cleaned_rows_and_scrolls_in_them(
+def test_the_stream_window_holds_records_and_scrolls_in_them(
     tmp_path: Path,
 ) -> None:
     svc, _events, _calls = service(tmp_path)
-    svc.task_lines = [
-        "hyper: load: 0% (weights)",
-        "hyper: load: 100% (weights)",
-        "hyper: load: weights mapped in 2.5 s",
-    ] + [f"line {index}" for index in range(10)]
-    panel = FeedPanel(svc)
+    svc.task_lines = [request_line(index) for index in range(13)]
+    panel = InferencePanel(svc)
     rows = panel.window()
-    assert str(rows[0]) == "loading weights  100%"
-    assert isinstance(rows[-1], RunRow)
+    assert len(rows) == 13
+    assert isinstance(rows[-1], Request)
     assert panel.rows_back == 0
-    # One row was removed, so the scroll counts 12 rows, not 13 lines.
     assert panel.scroll(1) is True
-    assert str(panel.window()[-1]) == "line 8"
+    assert panel.rows_back == 1
 
 
-def test_the_running_page_never_paints_the_raw_prefix_or_the_progress_spam(
-    tmp_path: Path,
-) -> None:
+def test_the_running_page_never_paints_the_raw_engine_text(tmp_path: Path) -> None:
     svc, _events, _calls = service(tmp_path)
     assert svc.start().ok
     svc.task_lines = [
@@ -222,25 +186,51 @@ def test_the_running_page_never_paints_the_raw_prefix_or_the_progress_spam(
             await pilot.pause(0.3)
             page.reload()
             await pilot.pause()
-            body = page.query_one("#server-feed", RichLog)
+            body = page.query_one("#server-stream", RichLog)
             shown = "\n".join(strip.text for strip in body.lines)
             assert "hyper:" not in shown, shown
             assert "(weights)" not in shown, shown
-            assert "prompt 14,259 tok" in shown, shown
-            assert "engine started" in shown, shown
-            assert "CHAT" in shown and "LOAD" in shown, shown
+            assert "14,259 tok" in shown, shown
+            assert "1,989 t/s" in shown and "95.2 t/s" in shown, shown
+            # A failure is a row with its word, never a silent drop.
+            assert "READY" in shown, shown
+            # The raw engine log is still one key away, in this tab.
+            page.action_open_logs()
+            await pilot.pause()
+            assert page.view == "files"
 
     run(check())
 
 
-def test_the_newest_error_of_an_older_run_does_not_stick(
-    tmp_path: Path,
-) -> None:
+def test_a_failed_request_state_says_failed_with_its_reason(tmp_path: Path) -> None:
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    svc.task_lines = [
+        request_line(0),
+        "error: the engine refused --foo",
+    ]
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            rows = page.stream.rows()
+            failures = [row for row in rows if isinstance(row, Event)]
+            assert failures and failures[-1].word == "FAILED"
+            note = str(page.query_one("#server-stream-note").render())
+            assert "refused --foo" in note, note
+
+    run(check())
+
+
+def test_the_newest_error_of_an_older_run_does_not_stick(tmp_path: Path) -> None:
     svc, _events, _calls = service(tmp_path)
     assert svc.start().ok
     svc.task_lines = [
         "hyper: unknown option --mmproj",
-        "[hyper] 2026-12-01 19:36:41 engine started: hyper.exe --serve",
+        ENGINE_START,
         "hyper: lookup guesses on",
     ]
     page = ServerPage(svc, id="page-server", classes="page")
@@ -250,7 +240,7 @@ def test_the_newest_error_of_an_older_run_does_not_stick(
             await pilot.pause(0.3)
             page.reload()
             await pilot.pause()
-            note = str(page.query_one("#server-feed-note").render())
+            note = str(page.query_one("#server-stream-note").render())
             assert "unknown option" not in note, note
 
     run(check())

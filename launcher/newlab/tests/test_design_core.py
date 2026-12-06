@@ -129,11 +129,17 @@ def test_every_state_colour_comes_from_a_token() -> None:
         assert f".{name}" in BASE, name
 
 
-def test_the_cursor_row_uses_the_selection_tokens() -> None:
+def test_the_cursor_row_uses_accent_text_not_a_painted_band() -> None:
     block = BASE.split(".sel-row.cursor-row,", 1)[1].split("}", 1)[0]
-    assert "$primary-container" in block
-    assert "$motion-highlight" in block
+    # Selected is accent text on the terminal background: no fill, no fade
+    # that could light two rows while the keys repeat.
+    assert "background: transparent" in block
+    assert "text-style: bold" in block
+    assert "$primary-container" not in block
+    assert "$motion-highlight" not in block
     assert not HEX.search(block)
+    following = BASE.split(".sel-row.cursor-row,", 1)[1]
+    assert "color: $primary" in following
 
 
 def test_a_disabled_action_is_a_word_plus_the_disabled_token() -> None:

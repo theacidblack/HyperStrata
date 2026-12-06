@@ -11,12 +11,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal
 from textual.widgets import Static
 
 from hyperlab import catalog
 from hyperlab import keymap
+from hyperlab.tokens import palette
 from hyperlab.components import Dialog
 from hyperlab.components.dialog.text_dialog import TextDialog
 from hyperlab.pages.base import LabPage
@@ -38,6 +40,10 @@ class SetupPage(LabPage):
     }
     SetupPage .page-head .subtitle {
         width: 1fr;
+    }
+    SetupPage #setup-steps {
+        height: 1;
+        padding-left: $space-2;
     }
     SetupPage FoldersPanel {
         height: 8;
@@ -63,6 +69,7 @@ class SetupPage(LabPage):
         with Horizontal(classes="page-head"):
             yield Static("Model folder", classes="title")
             yield Static("", id="setup-note", classes="subtitle")
+        yield Static("", id="setup-steps", markup=False)
         yield self.folders_panel
         yield self.findings_panel
 
@@ -101,19 +108,53 @@ class SetupPage(LabPage):
             text = self.last_message
         elif self.findings:
             text = (
-                f"{len(self.folders)} folder(s), {models_found} model(s), "
+                f"{len(self.findings)} file(s): {models_found} can run, "
                 f"{refused} refused{extra_text}"
             )
+        elif self.folders:
+            text = f"{len(self.folders)} folder(s) saved; scan one to see its files"
         else:
-            text = (
-                f"{len(self.folders)} folder(s); enter a folder to scan it"
-                if self.folders
-                else "add the folder that holds your model files"
-            )
+            text = "add the folder that holds your model files"
         try:
             self.query_one("#setup-note", Static).update(text)
         except Exception:  # noqa: BLE001 - the page may not be mounted
             pass
+        self._paint_steps()
+
+    def active_step(self) -> int:
+        """Which of the four steps the page is on right now."""
+        if not self.folders:
+            return 1
+        if not self.findings:
+            return 2
+        try:
+            pending = scan_service.new_count(self.lab, self.findings)
+        except Exception:  # noqa: BLE001 - an unreadable catalog is step 3
+            pending = 1
+        return 3 if pending else 4
+
+    def _paint_steps(self) -> None:
+        """Folders, then scan, then findings, then save: one obvious path."""
+        try:
+            line = self.query_one("#setup-steps", Static)
+        except Exception:  # noqa: BLE001 - not mounted yet
+            return
+        try:
+            theme = str(self.app.theme)
+        except Exception:  # noqa: BLE001 - a bare page still paints
+            theme = palette.DEFAULT_THEME
+        active = self.active_step()
+        out = Text(" ")
+        steps = ((1, "folders"), (2, "scan"), (3, "findings"), (4, "save"))
+        for index, (number, word) in enumerate(steps):
+            if index:
+                out.append("  >  ", style=palette.colour(theme, "dim"))
+            here = number == active
+            role = "accent" if here else "muted"
+            style = palette.colour(theme, role)
+            label = f"({number} {word})" if here else f"{number} {word}"
+            out.append(label, style=f"bold {style}" if here else style)
+        line.update(out)
 
     @property
     def status(self) -> str:
@@ -169,16 +210,20 @@ class SetupPage(LabPage):
         new = scan_service.new_count(self.lab, self.findings)
         name = Path(folder).name or str(folder)
         if not self.findings:
-            self.last_message = f"no .gguf file in {name}; press a to add another folder"
+            self.last_message = (
+                f"step 2 scan: no .gguf file in {name}; "
+                "press a to add another folder"
+            )
         elif new:
             self.last_message = (
-                f"scanned {name}: {len(self.findings)} file(s), {supported} can run, "
-                f"{new} new. press s to add them."
+                f"step 3 review {name}: {len(self.findings)} file(s), "
+                f"{supported} can run, {new} new. press s to add them."
             )
         else:
             self.last_message = (
-                f"scanned {name}: {len(self.findings)} file(s), {supported} can run, "
-                "and every one is already in the list. press esc to go back."
+                f"step 4 saved: scanned {name}: {len(self.findings)} file(s), "
+                f"{supported} can run, and every one is already in the list. "
+                "press esc to go back."
             )
         self._paint_note()
 
@@ -239,8 +284,8 @@ class SetupPage(LabPage):
         elif outcome.added:
             word = "launcher" if len(outcome.added) == 1 else "launchers"
             self.last_message = (
-                f"added {len(outcome.added)} {word}. press esc, then open the "
-                "Launchers tab to start one."
+                f"step 4 saved: added {len(outcome.added)} {word}. press esc, "
+                "then open the Launchers tab to start one."
             )
         elif outcome.skipped:
             self.last_message = (

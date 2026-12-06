@@ -67,9 +67,8 @@ into the build folder. It does not write into the repository's tracked files.
 
 ## Tabs
 
-The bar carries seven tabs. Settings is pinned to the far right. All seven are core pages; none is
-optional. The Logs tab shows while run logs are on, which is the default, and hides while they are
-off.
+The bar carries six tabs. Settings is pinned to the far right. All six are core pages; none is
+optional. The Server page hosts the live log surface and Settings keeps the run-logs switch.
 
 | tab | what it does |
 | --- | --- |
@@ -78,7 +77,6 @@ off.
 | Launchers | the model list with the live run and the system panel |
 | Server | the endpoint, its health, the last run and the live log |
 | Architecture | the selected file's own GGUF header, drawn |
-| Logs | every run and build log, with a search and a preview |
 | Settings | paths, engine update and backups, lab keys, CPU choice, run logs |
 
 The top bar shows the product name and one state word for the page. The status row above the keys

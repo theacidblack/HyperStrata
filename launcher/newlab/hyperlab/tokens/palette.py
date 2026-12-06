@@ -1,43 +1,58 @@
-"""Theme presets. Four black themes, each a complete scheme.
+"""Theme presets.  Four accents, each a complete scheme.
 
 Text levels are neutral.  Only the accent changes between presets, and the
-selection and hover fills are derived from that accent over the shared black
-field, so sand, acid, violet and orange each read as their own scheme.
+selection and hover fills are derived from that accent over the shared field,
+so sand, acid, violet and orange each read as their own scheme.
 
 Accent is a state colour, not decoration: selected row, active tab and the
-cursor line.  Section heads use white bold, labels grey, values white, hints
-dim and unavailable rows the disabled grey.
+cursor line.  Section heads use the strongest text level, labels the muted one,
+values the brightest, hints dim and unavailable rows the disabled grey.
 
 The window itself is transparent on every preset, so the terminal's own
-background shows behind every page.  Dialogs keep an owned dark fill so their
-text stays readable on any host theme.
+background shows behind every page.  Textual renders a ``transparent``
+background as black (its Rich bridge drops the zero alpha), so the window token
+is ``ansi_default``: the terminal's own default colour, which every editor
+theme sets.  Widgets use ``transparent`` and paint nothing at all.
+
+Two ramps exist.  The dark ramp is light-on-dark; the light ramp is its safe
+invert, dark-on-light, for a white or pale terminal.  The app reads the
+terminal's own background once at boot and picks the ramp, so the same UI is
+readable on a dark, a grey and a white host.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-BACKGROUND = "#000000"
+DARK_FIELD = "#000000"
+LIGHT_FIELD = "#FFFFFF"
 
-# The window never paints: App and Screen resolve this to transparent.
-WINDOW_BACKGROUND = "transparent"
+# Kept for callers that name the dark field (the tint base of the dark ramp).
+BACKGROUND = DARK_FIELD
 
-# The shared neutral roles: text levels, rules and status words.
-SAND: dict[str, str] = {
+# The window: the terminal's own default colour, so the host theme shows.
+WINDOW_BACKGROUND = "ansi_default"
+
+# A widget that must paint nothing lets its parent show through.
+SURFACE_BACKGROUND = "transparent"
+
+# The shared neutral roles, one ramp per terminal class.  The accent is filled
+# in per preset below; the heat ramp is rebuilt from that accent.
+DARK_TEXT: dict[str, str] = {
     "text": "#F5F5F5",
     "text-soft": "#C2C2C2",
     "muted": "#8C8C8C",
-    "dim": "#5F5F5F",
-    "disabled": "#454545",
-    "rule": "#3A3E43",
+    # dim still reads at 4.5:1 on black; disabled recedes but stays visible.
+    "dim": "#757575",
+    "disabled": "#5A5A5A",
+    # A divider is a border: 3:1 on black, not a grey that vanishes.
+    "rule": "#5A6068",
     "accent": "#C39A62",
     "accent2": "#8896A3",
     "ok": "#C9C4B8",
     "warn": "#E0C27C",
     "bad": "#D97F6F",
     "log": "#B7BCC2",
-    # Heat is data, not state: five ramp levels from cold to hot, shared by
-    # every preset so a cell means the same thing in every theme.
     "heat-1": "#140F08",
     "heat-2": "#3A2408",
     "heat-3": "#7A4A0E",
@@ -46,12 +61,45 @@ SAND: dict[str, str] = {
     "heat-6": "#FFE0A3",
 }
 
-# Only this role differs between the four presets.
+# The safe invert: the same five levels and the status words, dark enough to
+# read on white and on a pale grey.  Disabled stays light: it must recede.
+LIGHT_TEXT: dict[str, str] = {
+    "text": "#1B1B1B",
+    "text-soft": "#383838",
+    "muted": "#5C5C5C",
+    "dim": "#6E6E6E",
+    "disabled": "#9A9A9A",
+    # A divider is a border: 3:1 on white, not a near-white line.
+    "rule": "#8A9096",
+    "accent": "#7A5A2E",
+    "accent2": "#55616D",
+    "ok": "#3F4A3A",
+    "warn": "#8A6408",
+    "bad": "#A63D2C",
+    "log": "#3C4247",
+    "heat-1": "#FFF4E6",
+    "heat-2": "#EBD3B8",
+    "heat-3": "#D3A97A",
+    "heat-4": "#A97A44",
+    "heat-5": "#7A5A2E",
+    "heat-6": "#4A3320",
+}
+
+# Only this role differs between the four presets.  The light set is the same
+# four hues, darkened so each still reads as a state colour on white.
 ACCENTS: dict[str, str] = {
     "sand": "#C39A62",
     "acid": "#B0BF1A",
-    "violet": "#8A2BE2",
+    # Blue violet, brightened to read as body text on the dark ramp (4.5:1).
+    "violet": "#B388FF",
     "orange": "#FF8000",
+}
+
+LIGHT_ACCENTS: dict[str, str] = {
+    "sand": "#7A5A2E",
+    "acid": "#5C6A00",
+    "violet": "#6A1FB0",
+    "orange": "#B35400",
 }
 
 # The name the Settings row and the picker show beside the preset key.
@@ -62,7 +110,7 @@ ACCENT_NAMES: dict[str, str] = {
     "orange": "Orange",
 }
 
-# The share of the accent mixed into the black field for the two state fills.
+# The share of the accent mixed into the field for the two state fills.
 SELECT_RATIO = 0.22
 HOVER_RATIO = 0.18
 
@@ -97,29 +145,42 @@ THEME_ORDER: tuple[str, ...] = ("sand", "acid", "violet", "orange")
 BACKGROUNDS: dict[str, str] = {name: WINDOW_BACKGROUND for name in THEME_ORDER}
 
 
-def _build() -> dict[str, dict[str, str]]:
-    # Every preset is a complete scheme: the shared neutral roles, its own
-    # accent, and the two state fills derived from that accent.
+def _build(light: bool = False) -> dict[str, dict[str, str]]:
+    """Every preset as a complete scheme for one terminal class."""
+    base = LIGHT_TEXT if light else DARK_TEXT
+    field = LIGHT_FIELD if light else DARK_FIELD
+    accents = LIGHT_ACCENTS if light else ACCENTS
     out: dict[str, dict[str, str]] = {}
     for name in THEME_ORDER:
-        roles = dict(SAND)
-        accent = ACCENTS[name]
+        roles = dict(base)
+        accent = accents[name]
         roles["accent"] = accent
-        roles["sel-bg"] = tint(accent, BACKGROUND, SELECT_RATIO)
-        roles["hover-bg"] = tint(accent, BACKGROUND, HOVER_RATIO)
-        # The heat field follows the active accent: five steps from black to
-        # the accent, then one lighter step near white at the top.
-        roles["heat-1"] = tint(accent, BACKGROUND, 0.06)
-        roles["heat-2"] = tint(accent, BACKGROUND, 0.14)
-        roles["heat-3"] = tint(accent, BACKGROUND, 0.28)
-        roles["heat-4"] = tint(accent, BACKGROUND, 0.48)
+        roles["sel-bg"] = tint(accent, field, SELECT_RATIO)
+        roles["hover-bg"] = tint(accent, field, HOVER_RATIO)
+        # The heat field follows the active accent: five steps from the field
+        # to the accent, then one step away from it.  Dark runs cold to hot as
+        # black to light; the light ramp runs the other way, so cold stays near
+        # the terminal and hot stays the darkest, most saturated step.
+        if light:
+            ratios = (0.05, 0.12, 0.25, 0.45)
+            top = tint(accent, DARK_FIELD, 0.30)
+        else:
+            ratios = (0.06, 0.14, 0.28, 0.48)
+            top = tint(accent, LIGHT_FIELD, 0.15)
+        roles["heat-1"] = tint(accent, field, ratios[0])
+        roles["heat-2"] = tint(accent, field, ratios[1])
+        roles["heat-3"] = tint(accent, field, ratios[2])
+        roles["heat-4"] = tint(accent, field, ratios[3])
         roles["heat-5"] = accent
-        roles["heat-6"] = tint(accent, "#FFFFFF", 0.15)
+        roles["heat-6"] = top
         out[name] = roles
     return out
 
 
+#: The active schemes.  ``set_light`` replaces it before the first frame.
 THEMES: dict[str, dict[str, str]] = _build()
+
+_LIGHT = False
 
 ROLE_NAMES: tuple[str, ...] = tuple(_build()[DEFAULT_THEME])
 HEAT_ROLES: tuple[str, ...] = (
@@ -130,6 +191,23 @@ HEAT_ROLES: tuple[str, ...] = (
     "heat-5",
     "heat-6",
 )
+
+
+def set_light(light: bool) -> None:
+    """Pick the ramp for the terminal: light text mode, or the safe invert."""
+    global THEMES, _LIGHT
+    _LIGHT = bool(light)
+    THEMES = _build(_LIGHT)
+
+
+def is_light() -> bool:
+    """True while the light ramp is active."""
+    return _LIGHT
+
+
+def field(theme: str) -> str:
+    """The owned fill behind raised panels: black, or white on a light host."""
+    return LIGHT_FIELD if _LIGHT else DARK_FIELD
 
 
 def colour(theme: str, role: str) -> str:
@@ -147,8 +225,13 @@ def css_colour(theme: str, role: str) -> str:
 
 
 def background(theme: str) -> str:
-    """The painted window background; every preset leaves it to the terminal."""
+    """The window background; every preset leaves it to the terminal."""
     return BACKGROUNDS.get(theme, WINDOW_BACKGROUND)
+
+
+def surface(theme: str) -> str:
+    """A widget background; every preset paints nothing."""
+    return SURFACE_BACKGROUND
 
 
 def next_theme(name: str) -> str:
@@ -163,7 +246,7 @@ def next_theme(name: str) -> str:
 def textual_roles(theme: str) -> dict[str, str]:
     """The same theme under the names Textual's own widgets expect."""
     roles = THEMES.get(theme, THEMES[DEFAULT_THEME])
-    surface = background(theme)
+    widget_surface = surface(theme)
     out = dict(roles)
     out.update(
         {
@@ -177,15 +260,17 @@ def textual_roles(theme: str) -> dict[str, str]:
             "outline": roles["rule"],
             "outline-variant": roles["rule"],
             "error": roles["bad"],
-            "on-error": roles["text"],
+            # The error fill is salmon in the dark ramp and deep red in the
+            # light one, so its text is the field, not the body text colour.
+            "on-error": field(theme),
             "success": roles["ok"],
             "warning": roles["warn"],
             "rule-line": roles["rule"],
-            "surface": surface,
-            "surface-container": surface,
-            # A raised panel keeps an owned dark fill: white body text stays
-            # readable on it even when the page behind is transparent.
-            "surface-container-high": BACKGROUND,
+            "surface": widget_surface,
+            "surface-container": widget_surface,
+            # A raised panel keeps an owned fill: its body text stays readable
+            # even when the page behind is the terminal's own background.
+            "surface-container-high": field(theme),
             "window-bg": WINDOW_BACKGROUND,
         }
     )

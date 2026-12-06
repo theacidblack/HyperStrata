@@ -93,12 +93,13 @@ def test_every_fielded_flag_is_in_every_map() -> None:
 
 
 def test_a_fresh_qwen4_launcher_carries_idx_kv() -> None:
+    # f16 is the default: an agent session looped on the q4_0 indexer and stopped on f16.
     mapping = args.new_model_flags("qwen4exp", template={})
-    assert mapping.get("--idx-kv") == "q4_0"
+    assert mapping.get("--idx-kv") == "f16"
 
     argv = args.model_engine_args({"arch": "qwen4exp", "args": mapping})
     assert "--idx-kv" in argv
-    assert argv[argv.index("--idx-kv") + 1] == "q4_0"
+    assert argv[argv.index("--idx-kv") + 1] == "f16"
 
 
 def test_a_launcher_that_sets_idx_kv_writes_it() -> None:

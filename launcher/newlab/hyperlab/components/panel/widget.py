@@ -23,6 +23,7 @@ class Panel(Vertical):
     }
     Panel .panel-head {
         height: 1;
+        margin-bottom: 0;
     }
     Panel .panel-title {
         width: auto;

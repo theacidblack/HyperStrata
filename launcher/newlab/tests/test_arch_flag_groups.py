@@ -35,6 +35,7 @@ ARCH_GROUPS: dict[str, tuple[str, ...]] = {
         "STRATA_QWEN4_QSA",
         "--ple-cache-mb",
         "--qsa-top",
+        "--idx-kv",
         "--expert-adapt-every",
         "--expert-hit-target",
         "--expert-half-min",
@@ -152,6 +153,8 @@ def test_the_qwen4_run_config_carries_its_arch_flags_only(tmp_path: Path) -> Non
     assert cfg["env"]["STRATA_QWEN4_PLE"] == "0"
     assert "--attn-requant" not in cfg["args"]
     assert "--loop-bf16" not in cfg["args"]
+    # A reasoning loop ends the turn; Qwen4 turns the server's recovery on.
+    assert cfg["reasoning_loop_recovery"] == "recover"
     # An environment flag is never written on the engine command line.
     assert not [token for token in cfg["args"] if token.startswith("STRATA_")]
 
@@ -202,12 +205,12 @@ def test_the_qwen4_knobs_write_as_flags_and_an_empty_value_emits_nothing() -> No
     assert "--qsa-top" not in settled
 
 
-def test_the_qwen4_mtp_drafter_is_ready_and_asks_four_tokens() -> None:
+def test_the_qwen4_mtp_drafter_is_ready_and_asks_two_tokens() -> None:
     row = archs.arch_row("qwen4exp")
     assert row is not None
     assert row.mtp is True
     assert row.mtp_ready is True
-    assert row.mtp_guesses == "4"
+    assert row.mtp_guesses == "2"
     assert "MTP" in archs.blurb("qwen4")
     ok, why = flags.availability(make_row("qwen4exp"), flags.flag("--mtp"))
     assert ok, why

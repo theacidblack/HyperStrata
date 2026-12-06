@@ -21,8 +21,8 @@ from hyperlab.services.live import LiveReading, rate_text, spark
 from hyperlab.services.sensors import GpuInfo, HeatSnapshot
 from hyperlab.tokens import palette
 
-from .line_view import clip
-from .run_lines import DOT
+from .inference import Summary
+from .line_view import DOT, clip, rate_text as rate_with_commas, seconds_text
 
 LABEL_WIDTH = 10
 ACT_LABEL = 9
@@ -48,6 +48,8 @@ _STATE_ROLE = {
     "loading": "warn",
     "prefill": "warn",
     "answering": "warn",
+    "working": "accent",
+    "unloading": "warn",
     "failed": "bad",
     "stopped": "muted",
 }
@@ -79,6 +81,33 @@ def context_from_run_file(run_file: Path | None) -> int | None:
 def context_text(health_ctx: int | None, run_file: Path | None) -> str:
     ctx = health_ctx if health_ctx else context_from_run_file(run_file)
     return f"{int(ctx):,}" if ctx else "n/a"
+
+
+def kv_from_run_file(run_file: Path | None) -> str:
+    """The ``--kv`` the run config carries, or ""."""
+    if run_file is None:
+        return ""
+    try:
+        payload = json.loads(Path(run_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return ""
+    args = payload.get("args") if isinstance(payload, dict) else None
+    if not isinstance(args, list):
+        return ""
+    for index, item in enumerate(args):
+        if str(item) == "--kv" and index + 1 < len(args):
+            return str(args[index + 1] or "")
+    return ""
+
+
+def uptime_text(started_at: float | None, now: float) -> str:
+    """The run's age as ``0:12:31``, or "" before it started."""
+    if started_at is None:
+        return ""
+    seconds = max(0, int(now - float(started_at)))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}"
 
 
 def model_file_text(run_file: Path | None, fallback: str = "") -> str:
@@ -275,6 +304,125 @@ def missing_reason(reading: LiveReading) -> str:
 
 
 # --------------------------------------------------------------------------
+# Serving: the job at a glance, then the live and recent numbers
+# --------------------------------------------------------------------------
+def serving_text(
+    *,
+    summary: Summary,
+    now_sentence: str,
+    model: str,
+    context: str,
+    kv: str,
+    up: str,
+    theme: str = palette.DEFAULT_THEME,
+    width: int | None = None,
+    detail: int = 0,
+) -> Text:
+    """The serving job: what runs, what it is doing, and its measured rates.
+
+    Row one names the model and the run's settings, row two the live state and
+    the totals, then one row per level of detail.  A number the run never
+    printed is the phrase ``not measured``; it is never a zero and never a
+    guess.  Blind fields (first token, stop reason) stay in the detail rows so
+    a narrow screen shows real facts first.
+    """
+    lines: list[Text] = []
+
+    first = Text()
+    first.append("model ", style=palette.colour(theme, "dim"))
+    first.append(model or "not measured", style=palette.colour(theme, "text"))
+    for label, value in (("ctx", context), ("kv", kv), ("up", up)):
+        if not value:
+            continue
+        first.append(DOT, style=palette.colour(theme, "dim"))
+        first.append(label + " ", style=palette.colour(theme, "dim"))
+        first.append(value, style=palette.colour(theme, "text-soft"))
+    lines.append(first)
+
+    second = Text()
+    second.append("now ", style=palette.colour(theme, "dim"))
+    second.append(now_sentence or "between requests", style=palette.colour(theme, "accent"))
+    second.append(DOT, style=palette.colour(theme, "dim"))
+    second.append("requests ", style=palette.colour(theme, "dim"))
+    second.append(
+        f"{summary.requests:,}" if summary.requests else "none yet",
+        style=palette.colour(theme, "text"),
+    )
+    second.append(DOT, style=palette.colour(theme, "dim"))
+    second.append("out ", style=palette.colour(theme, "dim"))
+    second.append(
+        f"{summary.output_tokens:,} tok" if summary.requests else "not measured",
+        style=palette.colour(theme, "text-soft" if summary.requests else "dim"),
+    )
+    second.append(DOT, style=palette.colour(theme, "dim"))
+    second.append("cache ", style=palette.colour(theme, "dim"))
+    second.append(
+        f"{summary.cache_percent:.0f}%"
+        if summary.cache_percent is not None
+        else "not measured",
+        style=palette.colour(
+            theme, "text-soft" if summary.cache_percent is not None else "dim"
+        ),
+    )
+    lines.append(second)
+
+    if detail >= 1:
+        third = Text()
+        third.append("prefill ", style=palette.colour(theme, "dim"))
+        third.append(
+            f"{rate_with_commas(summary.prefill)} tok/s"
+            if summary.prefill
+            else "not measured",
+            style=palette.colour(theme, "accent" if summary.prefill else "dim"),
+        )
+        third.append(DOT, style=palette.colour(theme, "dim"))
+        third.append("decode ", style=palette.colour(theme, "dim"))
+        third.append(
+            f"{rate_with_commas(summary.decode)} tok/s"
+            if summary.decode
+            else "not measured",
+            style=palette.colour(theme, "accent2" if summary.decode else "dim"),
+        )
+        if summary.slow(summary.decode):
+            third.append(" SLOW", style=palette.colour(theme, "warn"))
+        third.append(DOT, style=palette.colour(theme, "dim"))
+        third.append("last ", style=palette.colour(theme, "dim"))
+        third.append(
+            seconds_text(summary.total_ms) if summary.total_ms else "not measured",
+            style=palette.colour(theme, "text-soft" if summary.total_ms else "dim"),
+        )
+        third.append(DOT, style=palette.colour(theme, "dim"))
+        third.append("drafts ", style=palette.colour(theme, "dim"))
+        third.append(
+            f"{summary.draft_percent:.0f}%"
+            if summary.draft_percent is not None
+            else "not measured",
+            style=palette.colour(
+                theme, "text-soft" if summary.draft_percent is not None else "dim"
+            ),
+        )
+        lines.append(third)
+
+    if detail >= 2:
+        fourth = Text()
+        fourth.append("first token ", style=palette.colour(theme, "dim"))
+        fourth.append("not measured", style=palette.colour(theme, "dim"))
+        fourth.append(DOT, style=palette.colour(theme, "dim"))
+        fourth.append("stop reason ", style=palette.colour(theme, "dim"))
+        fourth.append("not measured", style=palette.colour(theme, "dim"))
+        lines.append(fourth)
+
+    text = Text()
+    for index, line in enumerate(lines):
+        if index:
+            text.append("\n")
+        if width is not None and len(line.plain) > width:
+            line.truncate(width, overflow="ellipsis")
+        text.append_text(line)
+    return text
+
+
+# --------------------------------------------------------------------------
 # The busy strip: what a start or a stop is doing right now
 # --------------------------------------------------------------------------
 def busy_frame(tick: int) -> str:
@@ -370,6 +518,7 @@ __all__ = [
     "context_from_run_file",
     "context_text",
     "fact_rows",
+    "kv_from_run_file",
     "load_percent",
     "missing_reason",
     "model_file_text",
@@ -381,7 +530,9 @@ __all__ = [
     "render_facts",
     "requests_seen",
     "requests_text",
+    "serving_text",
     "state_role",
     "steps_text",
+    "uptime_text",
     "vram_text",
 ]

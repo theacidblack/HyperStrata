@@ -91,7 +91,7 @@ class FactsPanel(Section):
     def compose(self) -> ComposeResult:
         yield self.header()
         for label, row_id in self.ROWS:
-            row = KvRow(label, "", value_id=row_id, id=f"row-{row_id}", classes="sel-row")
+            row = KvRow(label, "", value_id=row_id, id=f"row-{row_id}")
             self._rows[row_id] = row
             yield row
         hidden = KvRow("blocker", "", value_id="fact-blocker")

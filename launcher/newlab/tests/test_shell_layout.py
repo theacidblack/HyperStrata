@@ -30,10 +30,23 @@ def bar_text(app) -> str:
     return str(app.query_one("#tab-bar").render().plain)
 
 
+def _style_rgb(style: str) -> tuple[int, int, int] | None:
+    """The colour of one span, from either the hex or the rgb() form."""
+    text = str(style or "")
+    match = re.search(r"rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", text)
+    if match:
+        return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
+    match = re.search(r"#([0-9A-Fa-f]{6})", text)
+    if match:
+        value = match.group(1)
+        return (int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16))
+    return None
+
+
 def tab_is_marked(app, number: int | None, name: str) -> bool:
     wanted = f" {number} {name} " if number is not None else f" {name} "
     theme = str(getattr(app, "theme", palette.DEFAULT_THEME) or palette.DEFAULT_THEME)
-    accent = palette.css_colour(theme, "accent").lower()
+    accent_rgb = _style_rgb(palette.css_colour(theme, "accent"))
     text = app.query_one("#tab-bar").render()
     start = 0
     while True:
@@ -43,9 +56,9 @@ def tab_is_marked(app, number: int | None, name: str) -> bool:
         end = index + len(wanted)
         for span in text.spans:
             if span.start <= index and span.end >= end:
-                style = str(span.style).lower()
+                style = str(span.style)
                 # Selection is accent text, never a painted fill.
-                if accent in style and "bold" in style:
+                if _style_rgb(style) == accent_rgb and "bold" in style.lower():
                     return True
         start = index + 1
 
@@ -120,17 +133,16 @@ def test_the_tab_bar_has_every_canonical_name_and_settings_at_the_right() -> Non
                     "Launchers",
                     "Server",
                     "Architecture",
-                    "Expert Heat Map",
                 ),
                 start=1,
             ):
                 assert f" {number} {name} " in bar, (number, name, bar)
             # Settings is a numbered page like the rest, pinned at the right.
-            assert " 7 Settings " in bar
+            assert " 6 Settings " in bar
             assert " Engine " not in bar
             # Logs folded into Server and no longer owns a tab.
             assert " Logs " not in bar
-            assert bar.index(" 7 Settings ") > bar.index(" 6 Expert Heat Map ")
+            assert bar.index(" 6 Settings ") > bar.index(" 5 Architecture ")
 
     run(check())
 
@@ -148,7 +160,7 @@ def test_the_current_tab_is_marked_with_accent_text() -> None:
                 assert tab_is_marked(app, number, name), (page, bar_text(app))
             app.action_show_settings()
             await pilot.pause()
-            assert tab_is_marked(app, 7, "Settings")
+            assert tab_is_marked(app, 6, "Settings")
 
     run(check())
 
@@ -218,16 +230,19 @@ def test_every_screen_shows_its_own_keys_and_the_help_last() -> None:
     assert seen["launchers"] != seen["engine"]
     launcher_keys = [key for key, _what in seen["launchers"]]
     assert "enter" in launcher_keys and "k" in launcher_keys
-    assert len(seen["launchers"]) <= 6, seen["launchers"]
+    # The footer is the page's whole working set, not two tokens.
+    assert len(seen["launchers"]) > 6, seen["launchers"]
     engine_keys = [key for key, _what in seen["engine"]]
     assert "B" in engine_keys and "S" in engine_keys
-    # Every footer is the same legend plus at most two page verbs.
     for screen, pairs in seen.items():
         keys = [key for key, _what in pairs]
         assert keys[0] == "w/s" and "esc" in keys and keys[-1] == "?", screen
-        verbs = [key for key in keys if key not in
-                 ("w/s", "enter", "esc", "?")]
-        assert len(verbs) <= 2, (screen, verbs)
+        assert len(keys) == len(set(keys)), (screen, keys)
+        # Primary verbs lead the secondary ones: Build is before any extra.
+        if screen == "engine":
+            assert keys.index("B") < keys.index("esc")
+    # A page with many verbs really does show more than the old pair.
+    assert len([key for key in engine_keys if key not in ("w/s", "?", "esc")]) >= 3
 
 
 def test_letter_accelerators_live_only_in_the_help() -> None:
@@ -295,17 +310,24 @@ def test_splash_screen_is_pushed_on_start_and_a_key_closes_it() -> None:
 
     run(check())
 
-def test_hint_bar_wraps_and_stays_complete_at_every_width() -> None:
-    """Every page key stays visible: the footer wraps, it never drops one."""
+def test_hint_bar_wraps_and_points_at_the_overflow() -> None:
+    """The footer wraps; when the rows run out it says how many `?` holds."""
     for width in (60, 80, 100, 120):
         for screen in ("engine", "models", "logs", "settings"):
             pairs = keymap.hint_pairs(screen, width)
             assert pairs[-1] == ("?", "keys"), (screen, width)
             rows = keymap.wrap_pairs(pairs, width, max_rows=3)
-            assert sum(len(row) for row in rows) == len(pairs), (screen, width)
+            assert 1 <= len(rows) <= 3, (screen, width)
             for row in rows:
                 line = "   ".join(f"{key} {what}" for key, what in row)
                 assert cell_len(line) <= width, (screen, width, line)
+            # The last pair is either the help key or the overflow pointer.
+            last = rows[-1][-1]
+            assert last == ("?", "keys") or last[0].startswith("+"), (screen, last)
+    # A dense page at two rows must say where the rest went.
+    dense = keymap.wrap_pairs(keymap.hint_pairs("settings", 60), 60, max_rows=2)
+    assert dense[-1][-1][0].startswith("+"), dense
+    assert dense[-1][-1][1] == "in ?", dense
     first = keymap.hint_pairs("engine", 40)[0]
     assert first == ("w/s", "move")
 
@@ -342,8 +364,8 @@ def test_the_selection_hint_follows_the_page_and_clears_when_empty(
     run(check())
 
 
-def test_the_small_window_footer_wraps_every_pair_instead_of_clipping_it() -> None:
-    """A long page map grows rows; the last pair is still on screen."""
+def test_the_small_window_footer_wraps_and_points_at_the_overflow() -> None:
+    """A short window spends two rows, keeps every row whole, and says `+N`."""
     async def check() -> None:
         async with HyperLab().run_test(size=(80, 24)) as pilot:
             await pilot.pause()
@@ -351,11 +373,13 @@ def test_the_small_window_footer_wraps_every_pair_instead_of_clipping_it() -> No
             app.action_show_page("settings")
             await pilot.pause()
             pairs = keymap.hint_pairs("settings", 80)
-            wrapped = keymap.wrap_pairs(pairs, 80)
+            wrapped = keymap.wrap_pairs(pairs, 80, max_rows=app._footer_rows())
             rendered = str(app.query_one("#hint-bar").render().plain)
             lines = rendered.splitlines()
             assert len(lines) == len(wrapped), (len(lines), len(wrapped), rendered)
-            assert ("?" + " keys") in lines[-1]
+            assert len(lines) <= 2, rendered
+            last = wrapped[-1][-1]
+            assert last == ("?", "keys") or last[0].startswith("+"), last
             # The bar keeps its whole height: the widget is tall enough for
             # every wrapped row, so nothing is hidden behind a max-height.
             assert app.query_one("#hint-bar").region.height >= len(wrapped)
@@ -388,9 +412,9 @@ def test_the_narrow_bar_keeps_every_tab_with_short_names() -> None:
         async with HyperLab().run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             bar = bar_text(pilot.app)
-            for name in ("Build", "Models", "Launch", "Server", "Arch", "Logs", "Settings"):
+            for name in ("Build", "Models", "Launch", "Server", "Arch", "Settings"):
                 assert f" {name} " in bar, (name, bar)
-            assert len(pilot.app.visible_pages()) == 7
+            assert len(pilot.app.visible_pages()) == 6
 
     run(check())
 
@@ -403,15 +427,13 @@ def test_the_hint_bar_names_the_keys_that_actually_work() -> None:
             assert app.focus_level == "nav"
             assert app.hint_text() == keymap.hint("tab-row", 120)
             assert "open" in app.hint_text() and "build" not in app.hint_text()
-            await pilot.press("0")  # Settings, still at the nav level
-            await pilot.pause()
-            assert app.focus_level == "nav"
-            assert app.hint_text() == keymap.hint("tab-row", 120)
-            await pilot.press("enter")
+            # A digit opens its page and engages it, Settings' 0 included.
+            await pilot.press("0")
             await pilot.pause()
             assert app.focus_level == "page"
+            assert app.current_page == "settings"
             assert app.hint_text() == keymap.hint("settings", 120)
-            await pilot.press("w")
+            await pilot.press("escape")
             await pilot.pause()
             assert app.focus_level == "nav"
             assert app.hint_text() == keymap.hint("tab-row", 120)

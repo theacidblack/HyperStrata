@@ -20,8 +20,8 @@ from hyperlab.app import HyperLab
 from hyperlab.components import StatusChip
 from hyperlab.services import cpu_topology, engines, server
 
-PAGES = ("engine", "models", "server", "heat", "logs", "settings")
-KEYS = {"engine": "1", "models": "2", "server": "3", "heat": "4", "logs": "5", "settings": "6"}
+PAGES = ("engine", "models", "server", "logs", "settings")
+KEYS = {"engine": "1", "models": "2", "server": "3", "logs": "4", "settings": "5"}
 SIZES = ((120, 36), (80, 24))
 
 TOOLKIT = plan.Toolkit(

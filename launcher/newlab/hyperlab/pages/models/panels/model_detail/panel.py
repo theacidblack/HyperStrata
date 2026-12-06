@@ -74,8 +74,11 @@ class DetailPanel(Vertical):
         path_value.update(str(row.get("gguf") or "no file"))
 
     def _facts(self, row: dict, theme: str, state: service.ModelState) -> Text:
-        """One line of run facts the table does not carry."""
-        bits: list[str] = [f"{service.context_label(row.get('ctx'))} ctx"]
+        """One line of run facts the table does not carry.
+
+        The context is a table column now, so it is not repeated here.
+        """
+        bits: list[str] = []
         bits.append(f"kv {row.get('kv') or 'q4_0'}")
         draft = _draft_text(row)
         if draft:

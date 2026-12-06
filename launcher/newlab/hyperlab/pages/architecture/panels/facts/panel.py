@@ -73,7 +73,7 @@ class ArchFactsPanel(Section):
             out.append(
                 Text(
                     "  Models, O scans a folder. Every runnable file appears here.",
-                    style="dim",
+                    style=_role(self._theme_name(), "muted"),
                 )
             )
             return Text("\n").join(out)
@@ -86,6 +86,8 @@ class ArchFactsPanel(Section):
         if total:
             start, end = _window(len(arch.siblings), arch.selected_index, LIST_ROWS)
             header = f"MODELS  {start + 1}-{end} of {total}"
+            if room >= 44:
+                header += "   h/l switch"
             out.append(Text("  " + header, style="bold"))
             out.append(Text(""))
             for index in range(start, end):
@@ -98,7 +100,12 @@ class ArchFactsPanel(Section):
             return Text("\n").join(out)
 
         out.append(Text("  > " + _fit_name(arch.title, room - 4), style=_role(self._theme_name(), "accent")))
-        out.append(Text("  " + _fit_path(arch.path or "no file", room - 2), style="dim"))
+        out.append(
+            Text(
+                "  " + _fit_path(arch.path or "no file", room - 2),
+                style=_role(self._theme_name(), "muted"),
+            )
+        )
         if arch.running:
             out.extend(_paragraph("  ", arch.running, room))
         if arch.empty_reason:
@@ -175,7 +182,10 @@ def _model_row(arch: Architecture, index: int, width: int, theme: str) -> Text:
     if marker.startswith("  >"):
         line.stylize(_role(theme, "accent"))
     if family_room:
-        line.append("  " + family[:family_room].ljust(family_room), style="dim")
+        line.append(
+            "  " + family[:family_room].ljust(family_room),
+            style=_role(theme, "muted"),
+        )
     return line
 
 
@@ -192,6 +202,15 @@ def _fit_name(text: str, width: int) -> str:
     if space >= head - 6:
         cut = cut[:space]
     return cut.rstrip() + " \u2026"
+
+
+def _fit(text: str, width: int) -> str:
+    """A label cut to the column: tail ellipsis, never a cut inside a word near the end.
+
+    The field and step rows name their label with this; it is `_fit_name`'s rule, kept under the short
+    name those rows read, so one rule fits every label on the page.
+    """
+    return _fit_name(text, width)
 
 
 def _fit_path(text: str, width: int) -> str:

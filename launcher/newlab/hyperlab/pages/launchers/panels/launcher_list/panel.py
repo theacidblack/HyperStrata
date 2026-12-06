@@ -19,7 +19,7 @@ from rich.text import Text
 from hyperlab.components import EmptyState
 from hyperlab.tokens import palette
 
-from ...rows import LauncherRow, state_marks
+from ...rows import LauncherRow, short_context, state_marks
 
 NO_ROWS = (
     "no launcher yet\n"
@@ -29,7 +29,12 @@ NO_ROWS = (
 )
 
 STATE_WIDTH = 12
+CTX_WIDTH = 8
 MARKER_WIDTH = 4
+# The context column appears only when the list is genuinely wide.  Below this
+# the row keeps its name and state, and the detail block still carries the
+# context, so nothing is ever clipped to make room for a duplicate.
+CTX_MIN_WIDTH = 72
 # The body rows above the first launcher: the CAPS line and the column head.
 LEAD_ROWS = 2
 SECTION_LABEL = "LAUNCHERS"
@@ -111,6 +116,9 @@ class LauncherListPanel(Vertical):
         self.rows: list[LauncherRow] = []
         self.selected = 0
         self.note = ""
+        # What the last frame painted.  A one-second tick that changed nothing
+        # must not rebuild the whole text block.
+        self._painted: tuple | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="empty-wrap", id="launcher-empty"):
@@ -168,10 +176,14 @@ class LauncherListPanel(Vertical):
     def _longest_label(self) -> int:
         return max((len(_display_title(row)) for row in self.rows), default=0)
 
+    def _show_ctx(self, width: int) -> bool:
+        return width >= CTX_MIN_WIDTH
+
     def _title_width(self, width: int) -> int:
         # The title is the row's identity: it takes every column the fixed
         # fields leave.  It ends in one ellipsis, never a cut inside a word.
-        room = max(8, width - MARKER_WIDTH - 2 - STATE_WIDTH)
+        extra = (2 + CTX_WIDTH) if self._show_ctx(width) else 0
+        room = max(8, width - MARKER_WIDTH - 2 - STATE_WIDTH - extra)
         return min(room, max(8, self._longest_label()))
 
     def _section_line(self, width: int, window: str = "") -> str:
@@ -186,12 +198,20 @@ class LauncherListPanel(Vertical):
 
     def _header(self, width: int) -> str:
         title_width = self._title_width(width)
-        return (
+        line = (
             EMPTY_MARKER
             + COLUMN_LABEL.ljust(title_width)
             + "  "
             + "STATE".ljust(STATE_WIDTH)
         )
+        if self._show_ctx(width):
+            line += "  " + "CTX".ljust(CTX_WIDTH)
+        return line[:width]
+
+    def _ctx_text(self, row: LauncherRow) -> str:
+        """The run context, short enough for one cell group (131k)."""
+        raw = str((row.model or {}).get("ctx") or "").strip()
+        return short_context(raw) if raw else "-"
 
     def _row_text(self, row: LauncherRow, width: int, selected: bool = False) -> str:
         title_width = self._title_width(width)
@@ -203,7 +223,10 @@ class LauncherListPanel(Vertical):
             marker = RUNNING_MARKER
         else:
             marker = EMPTY_MARKER
-        return marker + title.ljust(title_width) + "  " + state.ljust(STATE_WIDTH)
+        line = marker + title.ljust(title_width) + "  " + state.ljust(STATE_WIDTH)
+        if self._show_ctx(width):
+            line += "  " + _fit_end(self._ctx_text(row), CTX_WIDTH).ljust(CTX_WIDTH)
+        return line[:width]
 
     # --- the mouse -----------------------------------------------------
     def index_at(self, local_y: int) -> int | None:
@@ -320,6 +343,29 @@ class LauncherListPanel(Vertical):
             table.display = has_rows
         if has_rows:
             width, body = self.geometry()
+            theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
+            signature = (
+                width,
+                body,
+                self.selected,
+                self.note,
+                str(theme),
+                tuple(
+                    (
+                        row.id,
+                        row.title,
+                        row.state,
+                        row.running,
+                        row.file_ok,
+                        row.reason,
+                        self._ctx_text(row),
+                    )
+                    for row in self.rows
+                ),
+            )
+            if signature == self._painted:
+                return
+            self._painted = signature
             table.update(Text("\n").join(self.build_rich(width, body)))
             return
         try:

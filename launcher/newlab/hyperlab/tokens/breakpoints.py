@@ -43,6 +43,10 @@ HEIGHT_CLASSES: tuple[HeightClass, ...] = (
 WIDTH_NAMES = tuple(item.name for item in WIDTH_CLASSES)
 HEIGHT_NAMES = tuple(item.name for item in HEIGHT_CLASSES)
 
+#: Footer rows per height class: the shell chrome grows with the window so a
+#: short terminal shows two rows, a normal one four and a tall one six.
+FOOTER_ROWS: dict[str, int] = {"short": 2, "normal": 4, "tall": 6}
+
 # The sizes the lab is verified at (owner order 2026-12-01).  Every page must
 # render without a clipped value at each one.
 SIZES: tuple[tuple[int, int], ...] = (
@@ -74,6 +78,11 @@ def is_supported(columns: int, rows: int) -> bool:
 
 def panel_columns(columns: int) -> int:
     return width_class(columns).panels
+
+
+def footer_rows(rows: int) -> int:
+    """Rows the shell footer may use at this height."""
+    return FOOTER_ROWS[height_class(rows).name]
 
 
 def classes_for(columns: int, rows: int) -> list[str]:

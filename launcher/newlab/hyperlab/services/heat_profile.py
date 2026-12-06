@@ -27,8 +27,8 @@ PowerShell lab is the reference for the fields (``experts.ps1``:
 ``Read-ProfileHeader``, ``Get-ExpertProfileInfo``).
 
 The catalog module is imported lazily and every pack helper is looked up by
-name with a local fallback, so the Heat page still finds a profile while
-``catalog.py`` is being edited.
+name with a local fallback, so the launcher's live panel still finds a profile
+while ``catalog.py`` is being edited.
 """
 
 from __future__ import annotations

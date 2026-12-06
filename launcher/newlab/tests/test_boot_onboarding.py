@@ -95,13 +95,12 @@ def test_splash_true_shows_the_boot_card_and_any_key_skips(tmp_path: Path) -> No
             await pilot.pause(0.1)
             assert isinstance(app.screen, BootScreen)
             body = str(app.screen.query_one("#boot-canvas", Static).render().plain)
-            # Two elements only: the word and the version.  No bar, because
-            # the wait is fixed and a bar would claim progress.
-            rows = [row.strip() for row in body.splitlines() if row.strip()]
-            assert len(rows) == 2, rows
-            assert rows[0] == "HYPERSTRATA"
-            assert rows[1] == app.version_text()
-            assert "\u2588" not in body and "\u2591" not in body and "[" not in body
+            # The mark and the version only: no bar, because the wait is fixed
+            # and a bar would claim progress.
+            art = [row for row in body.splitlines() if "\u2588" in row]
+            assert 1 <= len(art) <= 5
+            assert app.version_text() in body
+            assert "[" not in body and "\u2591" not in body
             assert "core" not in body and "storage" not in body
             assert "loopback only" not in body
             await pilot.press("z")

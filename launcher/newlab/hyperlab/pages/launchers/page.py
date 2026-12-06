@@ -849,7 +849,7 @@ class LaunchersPage(LabPage):
         row = self._selected_or_empty()
         if row is None:
             return ActionResult(False, "no launcher is selected")
-        from hyperlab.pages.models.presets import PresetPickerScreen
+        from hyperlab.screens.presets import PresetPickerScreen
 
         lab = getattr(self.service, "lab", None)
         self.app.push_screen(PresetPickerScreen(row.model, lab), self._after_preset)

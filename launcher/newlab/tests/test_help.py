@@ -237,10 +237,12 @@ def test_hint_bar_names_the_open_screen_not_the_page_beneath() -> None:
             await pilot.pause()
             assert pilot.app.active_screen_key() == "setup"
             hint = pilot.app.hint_text()
-            # The footer now belongs to the open screen: Setup names its keys,
-            # with Enter carrying its own word and no more than two verbs.
+            # The footer now belongs to the open screen: Setup names its whole
+            # working set, Enter first with its own word.
             assert "scan" in hint
-            assert hint.count("   ") <= 5, hint
+            assert "remove folder" in hint
+            # No page key from the Models page leaks under Setup.
+            assert "preset" not in hint
             await pilot.press("question_mark")
             await pilot.pause()
             body = "\n".join(pilot.app.screen._lab_lines)

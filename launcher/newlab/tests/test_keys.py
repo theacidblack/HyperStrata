@@ -71,11 +71,13 @@ def test_tab_order_puts_engine_first_and_settings_last() -> None:
             assert pages[0] == "engine"
             assert pages[1] == "models"
             assert pages[-1] == "settings"
-            assert pages.index("models") < pages.index("server") < pages.index("logs")
+            assert pages.index("models") < pages.index("server")
             if "launchers" in pages:
                 assert pages.index("launchers") < pages.index("server")
             if "architecture" in pages:
-                assert pages.index("architecture") < pages.index("logs")
+                assert pages.index("server") < pages.index("architecture")
+            # Logs folded into the Server page: no tab of its own.
+            assert "logs" not in pages
 
     run(check())
 
@@ -168,7 +170,7 @@ def test_escape_closes_a_question_before_it_leaves_a_screen() -> None:
             assert pilot.app.current_page == "engine"
 
             pages = pilot.app.visible_pages()
-            await pilot.press(str(pages.index("logs") + 1))
+            pilot.app.action_show_page("logs")
             await pilot.pause()
             assert pilot.app.current_page == "logs"
             await pilot.press("escape")
@@ -192,7 +194,7 @@ def test_w_s_arrows_paging_and_ends_reach_the_page_hooks() -> None:
                 if page_key in keymap.OPTIONAL_SCREENS:
                     continue
                 if page_key in ("launchers",):
-                    # Heat and Launchers dispatch their own list keys; test
+                    # Launchers dispatches its own list keys; test
                     # their pages drive the cursor directly.
                     page = pilot.app.query_one(f"#page-{page_key}")
                     assert getattr(page, "move_cursor", lambda _d: False)(0) in (True, False)
@@ -780,7 +782,7 @@ def test_escape_climbs_the_same_ladder_as_backspace() -> None:
 # --------------------------------------------------------------------------
 # Gearbox: one cursor, two levels
 # --------------------------------------------------------------------------
-def test_enter_engages_the_page_and_w_returns_to_the_nav() -> None:
+def test_a_digit_engages_the_page_and_escape_returns_to_the_nav() -> None:
     async def check() -> None:
         server = FakeServer(alive=False)
         app = app_with(server)
@@ -789,15 +791,12 @@ def test_enter_engages_the_page_and_w_returns_to_the_nav() -> None:
             assert app.focus_level == "nav"
             await pilot.press("0")  # Settings is pinned at the right
             await pilot.pause()
-            assert app.focus_level == "nav"
-            assert app.current_page == "settings"
-            await pilot.press("enter")
-            await pilot.pause()
+            # A digit opens its page and engages it: one press, not two.
             assert app.focus_level == "page"
             assert app.current_page == "settings"
             page = app.query_one("#page-settings")
             assert page.selected_row == page.row_id(page.rows()[0])
-            await pilot.press("w")
+            await pilot.press("escape")
             await pilot.pause()
             assert app.focus_level == "nav"
             assert app.current_page == "settings"
@@ -841,7 +840,7 @@ def test_a_click_on_the_tab_bar_stays_in_nav_and_a_click_in_the_body_engages() -
             await pilot.press("0")
             await pilot.pause()
             assert the_app.current_page == "settings"
-            assert the_app.focus_level == "nav"
+            assert the_app.focus_level == "page"
             await pilot.click("#settings-lab-tick")
             await pilot.pause()
             assert the_app.focus_level == "page"
@@ -924,7 +923,7 @@ def test_x_on_the_logs_page_still_unloads_the_model() -> None:
         app = HyperLab()
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
-            await pilot.press("6")  # Logs
+            app.action_show_page("logs")
             await pilot.pause()
             assert app.current_page == "logs"
             await pilot.press("x")
@@ -1260,6 +1259,8 @@ def test_first_enter_on_the_shown_logs_page_opens_the_log(tmp_path: Path) -> Non
             await pilot.pause()
             page = app.query_one("#page-logs")
             assert page.has_items(), "the list must hold the log file"
+            page.focus()
+            await pilot.pause()
             await pilot.press("enter")
             await pilot.pause()
             assert page.open_viewer is True

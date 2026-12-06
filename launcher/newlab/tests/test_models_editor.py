@@ -1100,14 +1100,14 @@ def test_editor_names_the_model_and_shows_dirty_and_refusals(tmp_path: Path) -> 
 
             state = str(editor.query_one("#editor-state").render())
             assert "Flint-Q4" in state, "the model being edited is not named"
-            assert "unsaved" not in state
+            assert "UNSAVED" not in state
             assert not editor.query("#editor-summary")
 
             # A valid change is kept in the catalog but is not a full save yet.
             editor._apply("ctx", "196608")
             await pilot.pause()
             state = str(editor.query_one("#editor-state").render())
-            assert "unsaved" in state
+            assert "UNSAVED" in state
             # The state row is on screen, not in a head the shell hides.
             assert editor.query_one("#editor-state").display is True
             assert editor.query_one("#editor-state").region.height == 1

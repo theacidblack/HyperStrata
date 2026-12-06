@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.widgets import DataTable
 
 from hyperlab.components import Panel
+from hyperlab.tokens import palette
 from ...scan import Finding
 
 
@@ -37,8 +39,19 @@ class FindingsPanel(Panel):
         except Exception:  # noqa: BLE001 - a panel composes before it mounts
             return
         table.clear()
+        try:
+            theme = str(self.app.theme)
+        except Exception:  # noqa: BLE001 - a panel may paint before mount
+            theme = palette.DEFAULT_THEME
         for item in self.findings:
-            result = "supported" if item.ok else item.reason
+            if item.ok:
+                result = Text(
+                    "supported", style=palette.colour(theme, "ok")
+                )
+            else:
+                result = Text(
+                    item.reason, style=palette.colour(theme, "bad")
+                )
             table.add_row(
                 item.family_text or "--",
                 item.arch or "--",

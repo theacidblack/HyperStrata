@@ -66,12 +66,13 @@ class KvRow(Horizontal):
         height: auto;
         width: 1fr;
         padding-left: $space-2;
+        background: transparent;
     }
     KvRow .marker {
         width: 3;
         height: auto;
         margin-right: $space-1;
-        color: $dim;
+        color: $on-surface-variant;
     }
     KvRow .label {
         width: 12;
@@ -91,6 +92,13 @@ class KvRow(Horizontal):
         color: $on-surface-variant;
         text-wrap: wrap;
     }
+    KvRow.-kind-toggle .marker {
+        color: $on-surface-variant;
+    }
+    KvRow.-kind-toggle.-on .marker {
+        color: $success;
+        text-style: bold;
+    }
     KvRow.-kind-action .marker,
     KvRow.-kind-choice .marker {
         color: $primary;
@@ -100,8 +108,11 @@ class KvRow(Horizontal):
         color: $error;
         text-style: bold;
     }
+    /* The cursor is one tinted row across the whole grid, so it is never
+       mistaken for hover or for a second selection.  The marker word still
+       carries the row's meaning; the fill only says "you are here". */
     KvRow.-selected {
-        background: transparent;
+        background: $sel-bg;
     }
     KvRow.-selected .label,
     KvRow.-selected .value,
@@ -130,6 +141,8 @@ class KvRow(Horizontal):
         self._on = on
         super().__init__(classes=("kv " + classes).strip(), **kwargs)
         self.add_class(f"-kind-{self._kind}")
+        if self._kind == "toggle" and self._on:
+            self.add_class("-on")
         self.label = label
         self._value = value
         self._value_id = value_id
@@ -187,12 +200,15 @@ class KvRow(Horizontal):
         chosen = kind if kind in KINDS else "info"
         try:
             self.remove_class(f"-kind-{self._kind}")
+            self.remove_class("-on")
         except Exception:  # noqa: BLE001 - a row may not be mounted
             pass
         self._kind = chosen
         self._on = on
         try:
             self.add_class(f"-kind-{chosen}")
+            if chosen == "toggle" and on:
+                self.add_class("-on")
         except Exception:  # noqa: BLE001 - a row may not be mounted
             pass
         self._paint_marker()

@@ -47,15 +47,6 @@ from .tokens.theme import build_themes, refresh_seconds
 
 # The tabs are the job, in the order the job happens.  Settings is pinned last.
 # Logs is no longer a tab: the Server page hosts the same log surface.
-PAGE_NAMES = [
-    "Build",
-    "Models",
-    "Launchers",
-    "Server",
-    "Architecture",
-    "Expert Heat Map",
-    "Settings",
-]
 
 _CORE_CLASSES = {
     "engine": EnginePage,
@@ -72,7 +63,6 @@ _PAGE_ORDER = (
     ("launchers", "\u25a3", "Launchers", "hyperlab.pages.launchers.page", "LaunchersPage", True),
     ("server", "\u25c9", "Server", None, None, False),
     ("architecture", "\u25a7", "Architecture", "hyperlab.pages.architecture.page", "ArchitecturePage", True),
-    ("heat", "\u25a6", "Expert Heat Map", "hyperlab.pages.heat.page", "HeatPage", True),
 )
 _SETTINGS = ("settings", "\u229e", "Settings", None, None, False)
 
@@ -89,11 +79,12 @@ SHORT_NAMES = {
     "launchers": "Launch",
     "server": "Server",
     "architecture": "Arch",
-    "heat": "Heat",
     "logs": "Logs",
     "settings": "Settings",
 }
-NARROW_BAR_COLUMNS = 96
+# Below the compact boundary the bar uses the short names, so the width
+# class and the chrome agree: compact always fits every tab on one row.
+NARROW_BAR_COLUMNS = breakpoints.WIDTH_CLASSES[1].min_columns
 
 # One plain sentence per tab, painted under the tab row while the keys are on
 # it.  A first-time owner must be able to say what each tab is for without
@@ -104,12 +95,16 @@ PAGE_PITCH = {
     "launchers": "saved ways to start a model, with their settings",
     "server": "what the running server is doing right now",
     "architecture": "one model: layers, routing, KV and context",
-    "heat": "which experts the last runs used",
     "logs": "the files the lab writes, live",
     "settings": "where the lab keeps its data and how it behaves",
 }
 
 _PAGE_NAMES = {row[0]: row[2] for row in (*_PAGE_ORDER, *_HIDDEN_PAGES, _SETTINGS)}
+
+# Every composed page, in tab order, including the hidden ones: the CLI lists
+# them and the structure test reads them.  The tab bar itself follows
+# _PAGE_ORDER and leaves Logs out.
+PAGE_NAMES = [row[2] for row in (*_PAGE_ORDER, *_HIDDEN_PAGES, _SETTINGS)]
 
 
 def _page_name(key: str) -> str:
@@ -205,7 +200,10 @@ class HyperLab(App):
         splash: bool | None = None,
         onboarding: bool | None = None,
     ) -> None:
-        super().__init__()
+        # ANSI colours stay native: ansi_default then means the terminal's own
+        # default background, so the window really is transparent and the host
+        # editor theme shows through.  A hex role is still emitted as hex.
+        super().__init__(ansi_color=True)
         self.lab_paths = lab_paths or catalog.paths()
         self.current_page = "engine"
         # The gearbox: 'nav' means the tab row owns the keys; 'page' means the
@@ -236,6 +234,7 @@ class HyperLab(App):
         self._pushed_phase = ""
         self._load_dismissed = ""
         self._unload_shown = False
+        self._adopted_server = False
         self.selection_hint = ""
         self._leave_engine_running = False
         # Always register: _stop_on_exit reads keep_running at close time, so a
@@ -392,8 +391,9 @@ class HyperLab(App):
 
     # --- layout ---------------------------------------------------------
     def on_resize(self, event) -> None:  # noqa: ANN001 - Textual event
+        # One debounced layout pass owns both the classes and the chrome, so a
+        # dragged window cannot repaint the frame on every pixel of travel.
         self._schedule_layout()
-        self._update_chrome()
 
     def _schedule_layout(self) -> None:
         if self._layout_timer is not None:
@@ -431,15 +431,22 @@ class HyperLab(App):
         return palette.colour(str(self.theme), name)
 
     def _header_line(self, width: int) -> Text:
+        """The product name, then the installed build where the width allows.
+
+        Compact windows keep the one strong word; a regular or wider window
+        adds the muted version, so density follows the width class instead of
+        squeezing a second line into the same row.
+        """
         text_col = self._role("text")
         muted = self._role("muted")
         dim = self._role("dim")
         version = self.version_text()
         line = Text()
         line.append(brand.PRODUCT, style=f"bold {text_col}")
-        if cell_len(line.plain) + 3 + cell_len(version) <= width:
-            line.append("  /  ", style=dim)
-            line.append(version, style=muted)
+        if width >= breakpoints.WIDTH_CLASSES[1].min_columns:
+            if cell_len(line.plain) + 3 + cell_len(version) <= width:
+                line.append("  /  ", style=dim)
+                line.append(version, style=muted)
         return line
 
     def version_text(self) -> str:
@@ -490,9 +497,10 @@ class HyperLab(App):
         """
         accent = self._role("accent")
         muted = self._role("muted")
-        sel_bg = self._role("sel-bg")
         current = self.selected_tab if self.focus_level == "nav" else self.current_page
-        active_style = f"bold {accent} on {sel_bg}"
+        # The current tab is accent text, not a painted band: one mark, no fill
+        # that can look like several tabs are selected at once.
+        active_style = f"bold {accent}"
         pages = self.visible_pages()
         body = Text()
         for key in pages:
@@ -524,13 +532,12 @@ class HyperLab(App):
     def _tab_bar(self, width: int) -> Text:
         accent = self._role("accent")
         muted = self._role("muted")
-        sel_bg = self._role("sel-bg")
         current = self.selected_tab if self.focus_level == "nav" else self.current_page
         main = self._tab_names()
         settings = (
             "Settings" if "settings" in self.visible_pages() else ""
         )
-        active_style = f"bold {accent} on {sel_bg}"
+        active_style = f"bold {accent}"
 
         def piece(number: int | None, name: str, key: str) -> Text:
             label = f" {number} {name} " if number is not None else f" {name} "
@@ -767,7 +774,7 @@ class HyperLab(App):
         # A state is a word, never a letter: `o` in the bar read as the page
         # key `o` (refresh/open) and taught the wrong key.
         line = Text()
-        line.append(word, style=self._role(colour))
+        line.append(word, style=f"bold {self._role(colour)}")
         gap = " " * spacing.SPACE_3
 
         # With nothing loaded there is nothing to unload, so the key is not
@@ -818,14 +825,28 @@ class HyperLab(App):
             return ""
         return str(toast.message or "")
 
-    def _bottom_line(self, width: int) -> Text:
-        """Retired: the shell has no clock row.  Kept for one caller that asks."""
-        return Text("")
+    def _footer_rows(self) -> int:
+        """Rows the footer may use, set by the height class.
+
+        Short windows keep two rows, normal windows four, tall windows six.
+        The width class sets how many pairs fit on a row; the height class
+        sets how many rows are spent on them, so every breakpoint changes
+        something the owner can see.
+        """
+        return breakpoints.footer_rows(self.size.height)
 
     def _hint_line(self, width: int) -> Text:
+        """The page's whole key map, wrapped to the rows the height allows.
+
+        Keys are never invented and never silently dropped: when the rows run
+        out, the last row ends with ``+N in ?`` and the help key lists the
+        rest.
+        """
         text_col = self._role("text")
         muted = self._role("muted")
-        rows = keymap.wrap_pairs(self.hint_pairs_now(width), width)
+        rows = keymap.wrap_pairs(
+            self.hint_pairs_now(width), width, max_rows=self._footer_rows()
+        )
         line = Text()
         for index, row in enumerate(rows):
             if index:
@@ -833,6 +854,11 @@ class HyperLab(App):
             for position, (key, what) in enumerate(row):
                 if position:
                     line.append("   ", style=muted)
+                if key.startswith("+"):
+                    # The overflow token is a pointer to help, not a key.
+                    line.append(key, style=muted)
+                    line.append(" " + what, style=muted)
+                    continue
                 line.append(key, style=f"bold {text_col}")
                 line.append(" " + what, style=muted)
         return line
@@ -930,7 +956,9 @@ class HyperLab(App):
             if self._chrome_cache.get("#hint-row") != stamp:
                 self._chrome_cache["#hint-row"] = stamp
                 widget.update(line)
-            widget.display = bool(line)
+            shown = bool(line)
+            if widget.display != shown:
+                widget.display = shown
         except Exception:  # noqa: BLE001 - before the first frame
             pass
 
@@ -1096,7 +1124,10 @@ class HyperLab(App):
         chip = self.query("#build-chip")
         if not chip:
             return
-        chip.first(StatusChip).set_text(text, state)
+        stamp = f"{text}|{state}"
+        if getattr(self, "_chip_stamp", None) != stamp:
+            self._chip_stamp = stamp
+            chip.first(StatusChip).set_text(text, state)
 
     def _apply_page(self, page: str) -> None:
         pages = self._pages()
@@ -1292,21 +1323,17 @@ class HyperLab(App):
                 pass
 
     def _refresh_visible(self) -> None:
+        # One chrome pass per tick: every row is cache-compared, so unchanged
+        # text costs a string compare, not a repaint.  The page owns its own
+        # file IO; only a page that asks for TICK_RELOAD pays for it, and a
+        # pushed screen pays for nothing behind it.
+        self._adopt_orphan_server()
         self._sync_server_screen()
-        self._update_chrome()
-        if self.screen.has_class("-too-small"):
-            return
-        # H8: a modal or a pushed screen covers the pages, so a blocked dialog
-        # must not pay for the page's own file IO on every tick.
-        # Only a page that asks for a tick reload pays for it.  A page with its
-        # own timer (Launchers, the task views) or one that reads on demand
-        # never blocks the shell on a per-second disk read.
-        if not self._view_on_top():
+        if not self.screen.has_class("-too-small") and not self._view_on_top():
             current = self._page_widget(self.current_page)
             if bool(getattr(current, "TICK_RELOAD", False)):
                 self._reload_page(self.current_page)
         self._update_chip()
-        self._sync_selection_hint()
         self._update_chrome()
 
     def _view_on_top(self) -> bool:
@@ -1333,11 +1360,10 @@ class HyperLab(App):
             self.call_after_refresh(self._update_hint)
 
     def action_show_settings(self) -> None:
-        if not self._allow_page_switch():
+        """0 opens Settings like its own digit does, then engages the page."""
+        if "settings" not in self.visible_pages():
             return
-        if "settings" in self.visible_pages():
-            self._apply_page("settings")
-            self._apply_level("nav")
+        self.action_show_index(self.page_number("settings"))
 
     def action_show_page(self, page: str) -> None:
         """A hotkey opens the page engaged, with its first row focused."""
@@ -1866,6 +1892,35 @@ class HyperLab(App):
             return phase
         return state
 
+    def _adopt_orphan_server(self) -> None:
+        """Take over a server an earlier lab started and then lost, once.
+
+        The lab can die while its server runs (2026-12-06: a NameError in this process).  The server keeps the
+        model loaded and the port bound, and the next lab cannot see or stop it.  The service adopts its own
+        serve/server.py found on the port, so the run shows again and the Stop control works.
+
+        Only this lab's own server is adopted, never a stranger on the port, and only when this lab owns no
+        process of its own: a start in flight is left alone.
+        """
+        if self._adopted_server:
+            return
+        adopt = getattr(self.server, "adopt", None)
+        if not callable(adopt):
+            return
+        try:
+            result = adopt()
+        except Exception:  # noqa: BLE001 - an adoption never fails a tick
+            return
+        if getattr(result, "ok", False):
+            self._adopted_server = True
+            message = str(getattr(result, "message", "") or "took over the running server")
+            show = getattr(self, "show_toast", None)
+            if callable(show):
+                try:
+                    show(message)
+                except Exception:  # noqa: BLE001 - the note is a nicety
+                    pass
+
     def _sync_server_screen(self) -> None:
         """Keep the pushed views in step with the service, without a wait wall.
 
@@ -1981,7 +2036,26 @@ class HyperLab(App):
 
     def _stop_answer(self, answer: object) -> None:
         if answer:
+            self._announce_unloading()
             self._stop_in_background()
+
+    def _announce_unloading(self) -> None:
+        """Say the unload started now, not when the blocking stop returns.
+
+        The stop probes the port and then waits up to 15 s for the child to end, on a worker.  Until the worker
+        answered, the screen showed nothing and the user could not tell a slow unload from a dead button
+        (2026-12-06: ten seconds of nothing, then the model was gone).  The service records the intent the moment
+        the answer is given, so the one shared word turns to "unloading" at once and the unload view opens.
+        """
+        mark = getattr(self.server, "begin_unload", None)
+        if callable(mark):
+            try:
+                mark()
+            except Exception:  # noqa: BLE001 - the note is a nicety, never a failed stop
+                pass
+        self._sync_server_screen()
+        self._reload_page(self.current_page)
+        self._update_chip()
 
     def _stop_in_background(self) -> None:
         # H11: the probe and the terminate/wait can take up to ~15 s, so the

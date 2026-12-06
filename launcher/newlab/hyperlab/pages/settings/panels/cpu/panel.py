@@ -211,14 +211,12 @@ class CpuPanel(Section):
             return f"Pinning stays off. {reason.rstrip('.')}."
         if self.is_auto():
             return (
-                "Auto keeps the mask the system or Process Lasso set; no pin flag is "
-                "sent. Selecting a thread switches to custom. The auto key returns to "
-                "auto and clears the pin."
+                "Auto keeps the system or Process Lasso mask; no pin flag is sent. "
+                "Selecting a thread switches to custom."
             )
         return (
-            "Custom pins exactly these logical processors with --cpu-threads. The auto "
-            "key returns to auto, which keeps the system mask. Enter opens the thread "
-            "grid; the core action there selects or clears every thread of one core."
+            "Custom pins exactly these logical processors with --cpu-threads and "
+            "keeps the system mask when you return to auto."
         )
 
     # --- edit ----------------------------------------------------------

@@ -1926,6 +1926,49 @@ def test_a_long_title_ends_at_a_word_boundary(tmp_path: Path) -> None:
     assert fitted == "Qwen3.8-KAT\u2026", fitted
 
 
+def test_the_list_adds_a_context_column_only_when_it_is_wide(
+    tmp_path: Path,
+) -> None:
+    """The row stays name and state at compact; wide screens can scan ctx too."""
+    good = str(tmp_path / "model.gguf")
+    write_gguf(tmp_path / "model.gguf", "qwen35moe")
+    lab = make_lab(tmp_path, [_row("m0", good, "Model 0")])
+    svc, _events, _calls = service(lab)
+    page = page_for(svc)
+    page.list_panel.set_rows(build_rows(svc), 0, "1 of 1 files ok")
+
+    narrow = page.list_panel.build_lines(60, 8)
+    wide = page.list_panel.build_lines(90, 8)
+    assert "CTX" not in narrow[1], narrow
+    assert "CTX" in wide[1], wide
+    assert any("128k" in line for line in wide), wide
+    assert all(len(line) <= 90 for line in wide), wide
+
+
+def test_a_running_model_with_a_dead_sensor_says_so_and_never_waits(
+    tmp_path: Path,
+) -> None:
+    """No nvidia-smi and no counter: one honest line, not an empty panel."""
+    lab = make_lab(tmp_path)
+    svc, _events, _calls = service(lab)
+    assert svc.start().ok
+    page = page_for(svc)
+    rows = build_rows(svc)
+    page.feed.observe([], sample=False)
+    page.live_panel.set_state(
+        page.feed.reading,
+        svc.snapshot(),
+        (),
+        page.sampler.snapshot,
+        model=rows[0].model,
+        row=rows[0],
+    )
+    page.live_panel.compact = False
+    width, body = page.live_panel.geometry()
+    text = "\n".join(page.live_panel.build_lines(width, body))
+    assert "no sensor reading from this PC" in text, text
+
+
 def test_at_80x24_the_list_keeps_every_row_and_the_detail_is_one_line(
     tmp_path: Path,
 ) -> None:

@@ -23,6 +23,7 @@ class Card(Vertical):
     }
     Card .card-title {
         color: $on-surface-variant;
+        text-style: bold;
         margin-bottom: $space-1;
     }
     """

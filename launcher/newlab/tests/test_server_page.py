@@ -20,8 +20,12 @@ if str(NEWLAB_DIR) not in sys.path:
 
 from hyperlab import catalog  # noqa: E402
 from gguf_stub import write_gguf  # noqa: E402
+from hyperlab.pages.server.inference import Request  # noqa: E402
 from hyperlab.pages.server.page import ServerPage  # noqa: E402
-from hyperlab.pages.server.panels.feed.panel import FeedPanel, PAGE_ROWS  # noqa: E402
+from hyperlab.pages.server.panels.stream.panel import (  # noqa: E402
+    InferencePanel,
+    PAGE_ROWS,
+)
 from hyperlab.services.sensors import (  # noqa: E402
     CpuInfo,
     GpuInfo,
@@ -153,6 +157,21 @@ def service(tmp_path: Path, **kwargs) -> tuple[ServerService, list, list]:
     return ServerService(lab, **options), events, calls
 
 
+def request_line(
+    index: int = 0,
+    prompt: int = 14259,
+    output: int = 68,
+    prefill: float = 1989.0,
+    decode: float = 95.2,
+) -> str:
+    """One engine request summary, the shape the server writes to its log."""
+    return (
+        f"strata serve: prompt {prompt + index} tokens = 0 reused + "
+        f"{prompt + index} read in 7169 ms ({prefill} tok/s), "
+        f"{output} generated in 714 ms ({decode} tok/s)"
+    )
+
+
 class ServerApp(App):
     CSS = """
     .page { width: 1fr; height: 1fr; }
@@ -221,25 +240,54 @@ def test_service_phase_reads_the_run_log_and_ends_stopped(tmp_path: Path) -> Non
 # --------------------------------------------------------------------------
 def test_inline_feed_follows_pauses_and_pages(tmp_path: Path) -> None:
     svc, _events, _calls = service(tmp_path)
-    svc.task_lines = [f"line {index}" for index in range(40)]
-    panel = FeedPanel(svc)
+    svc.task_lines = [request_line(index) for index in range(40)]
+    panel = InferencePanel(svc)
     assert panel.paused_text() == ""
-    assert panel.window()[-1] == "line 39"
+    assert len(panel.rows()) == 40
+    assert isinstance(panel.window()[-1], Request)
 
     panel.scroll(5)
-    assert panel.paused_text() == "paused 5 from the end   f follows the newest line"
-    assert panel.window()[-1] == "line 34"
+    assert panel.paused_text() == (
+        "paused 5 from the end   f follows the newest request"
+    )
+    assert panel.rows_back == 5
 
     panel.page(1)
     assert panel.rows_back == 5 + PAGE_ROWS
     panel.end()
-    assert panel.rows_back == 0 and panel.window()[-1] == "line 39"
+    assert panel.rows_back == 0 and len(panel.window()) == 40
 
     panel.home()
     assert panel.rows_back == 40 - PAGE_ROWS
-    assert panel.window()[0] == "line 0"
+    assert panel.window()[0] is panel.rows()[0]
     panel.toggle_follow()
     assert panel.rows_back == 0
+
+
+def test_the_stream_parses_only_the_lines_that_were_appended(tmp_path: Path) -> None:
+    """A tick costs the new lines, not the whole 4,000-line window."""
+    svc, _events, _calls = service(tmp_path)
+    svc.task_lines = [request_line(index) for index in range(30)]
+    panel = InferencePanel(svc)
+    lines = panel.lines()
+    added, _reset = panel.advance(lines)
+    assert added == 30
+    assert panel.summary().requests == 30
+
+    # Nothing new: nothing parsed.
+    assert panel.advance(lines) == (0, False)
+
+    # One more request: exactly one record, and the old window is not redone.
+    lines = lines + [request_line(30)]
+    added, reset = panel.advance(lines)
+    assert (added, reset) == (1, False)
+    assert panel.summary().requests == 31
+
+    # A window whose head slides off still parses only its new tail.
+    slid = lines[5:] + [request_line(31)]
+    added, reset = panel.advance(slid)
+    assert (added, reset) == (1, False)
+    assert panel.summary().requests == 32
 
 
 def test_the_empty_server_page_is_one_state_and_one_next_step(tmp_path: Path) -> None:
@@ -255,11 +303,11 @@ def test_the_empty_server_page_is_one_state_and_one_next_step(tmp_path: Path) ->
             assert str(page.query_one("#server-empty").render()) == "No model is running."
             assert (
                 str(page.query_one("#server-empty-note").render())
-                == "Choose a model on Launchers; its log appears here."
+                == "Choose a model on Launchers; its requests appear here."
             )
             assert page.query_one("#server-empty-wrap").display
             assert page.query_one("#server-empty").display
-            assert not page.feed_panel.display
+            assert not page.stream.display
             # The empty state takes the body; it is not two lines over a void.
             assert page.query_one("#server-empty-wrap").size.height >= page.size.height - 8
             for line in page.app.screen._compositor.render_strips():
@@ -268,10 +316,13 @@ def test_the_empty_server_page_is_one_state_and_one_next_step(tmp_path: Path) ->
     run(check((120, 36)))
 
 
-def test_a_running_server_shows_the_state_line_and_the_log(tmp_path: Path) -> None:
+def test_a_running_server_shows_the_state_line_and_the_stream(tmp_path: Path) -> None:
     svc, _events, _calls = service(tmp_path)
     assert svc.start().ok
-    svc.task_lines = [" ready  http://127.0.0.1:8099/v1"]
+    svc.task_lines = [
+        " ready  http://127.0.0.1:8099/v1",
+        request_line(0),
+    ]
     page = ServerPage(svc, id="page-server", classes="page")
 
     async def check() -> None:
@@ -280,23 +331,25 @@ def test_a_running_server_shows_the_state_line_and_the_log(tmp_path: Path) -> No
             page.reload()
             await pilot.pause()
             state = str(page.query_one("#server-state").render())
-            assert "ready" in state and "127.0.0.1:8099" in state
+            assert "ready" in state.lower() and "127.0.0.1:8099" in state
             assert not page.query_one("#server-empty").display
-            assert page.feed_panel.display
-            assert page.feed_panel.window()
+            assert page.stream.display
+            assert page.stream.window()
 
     run(check())
 
 
-def test_a_running_server_is_one_status_line_and_the_log(tmp_path: Path) -> None:
-    """Owner report 2026-12-03: during a run the log IS the page."""
+def test_a_running_server_is_a_masthead_a_serving_block_and_the_stream(
+    tmp_path: Path,
+) -> None:
+    """Owner order 2026-12-06: serving is a surface, not a log wall."""
     svc, _events, _calls = service(tmp_path)
     assert svc.start().ok
     svc.task_lines = [
         " load   experts loaded: in 8.4 s",
         " ready  http://127.0.0.1:8099/v1",
         " read      8,192 /   8,192     12.4 s     661 tok/s",
-        " answer      41 /     512      0.5 s    81.3 tok/s",
+        request_line(0),
     ]
     page = ServerPage(svc, id="page-server", classes="page")
 
@@ -309,36 +362,41 @@ def test_a_running_server_is_one_status_line_and_the_log(tmp_path: Path) -> None
                 name
                 for name in (
                     "#server-state",
+                    "#server-serving",
                     "#server-reason",
                     "#server-health",
                     "#server-empty",
                     "#server-empty-note",
                     "#server-actions",
-                    "#server-activity",
                 )
                 if page.query_one(name).display
             ]
-            assert visible == ["#server-state"], visible
+            assert visible == ["#server-state", "#server-serving"], visible
             state = str(page.query_one("#server-state").render())
-            assert "last engine line" in state, state
+            assert len(state.splitlines()) == 1, state
             assert "following" in state, state
-            assert page.feed_panel.display
-            assert page.feed_panel.size.height >= page.size.height // 2, (
-                page.feed_panel.size.height,
+            serving = str(page.query_one("#server-serving").render())
+            assert "requests" in serving, serving
+            assert "now " in serving, serving
+            # The serving block carries product facts only; no log text.
+            assert "strata serve:" not in serving, serving
+            assert "[hyper]" not in serving, serving
+            assert page.stream.display
+            assert page.stream.size.height >= page.size.height // 2, (
+                page.stream.size.height,
                 page.size.height,
             )
-            assert len(state.splitlines()) == 1, state
 
     run(check())
 
 
-def test_a_stopped_server_keeps_its_log_on_the_page(tmp_path: Path) -> None:
+def test_a_stopped_server_keeps_its_requests_on_the_page(tmp_path: Path) -> None:
     svc, _events, _calls = service(tmp_path)
     assert svc.start().ok
     svc.task_lines = [
         " load   experts loaded: in 8.4 s",
         " ready  http://127.0.0.1:8099/v1",
-        " answer      41 /     512      0.5 s    81.3 tok/s",
+        request_line(0),
     ]
     page = ServerPage(svc, id="page-server", classes="page")
 
@@ -350,11 +408,13 @@ def test_a_stopped_server_keeps_its_log_on_the_page(tmp_path: Path) -> None:
             svc._process = None  # noqa: SLF001 - the fake child is gone
             page.reload()
             await pilot.pause()
-            assert page.feed_panel.display
-            assert page.feed_panel.window()
-            assert str(page.query_one("#server-state").render()).startswith("stopped")
+            assert page.stream.display
+            assert page.stream.window()
+            assert str(page.query_one("#server-state").render()).lower().startswith(
+                "stopped"
+            )
             assert not page.query_one("#server-empty-wrap").display
-            note = str(page.query_one("#server-feed-note").render())
+            note = str(page.query_one("#server-stream-note").render())
             assert "end of the recorded run" in note, note
 
     run(check())
@@ -403,15 +463,15 @@ def test_the_server_hosts_the_files_view_and_keeps_every_log_key(tmp_path: Path)
             assert page.back() is True
             assert page.view == "live"
             assert not page.query_one("#server-files").display
-            assert page.feed_panel.display
+            assert page.stream.display
 
     run(check())
 
 
-def test_log_lines_wrap_by_default_and_w_turns_wrap_off(tmp_path: Path) -> None:
+def test_rows_wrap_by_default_and_w_turns_wrap_off(tmp_path: Path) -> None:
     svc, _events, _calls = service(tmp_path)
     assert svc.start().ok
-    svc.task_lines = ["answer " + "z" * 400]
+    svc.task_lines = [request_line(0)]
     page = ServerPage(svc, id="page-server", classes="page")
 
     async def check() -> None:
@@ -419,25 +479,27 @@ def test_log_lines_wrap_by_default_and_w_turns_wrap_off(tmp_path: Path) -> None:
             await pilot.pause(0.3)
             page.reload()
             await pilot.pause()
-            body = page.query_one("#server-feed", RichLog)
-            assert page.feed_panel.wrap is True
+            body = page.query_one("#server-stream", RichLog)
+            assert page.stream.wrap is True
             assert body.wrap is True
             page.focus()
             await pilot.press("W")
             await pilot.pause()
-            assert page.feed_panel.wrap is False
+            assert page.stream.wrap is False
             assert body.wrap is False
             await pilot.press("W")
             await pilot.pause()
-            assert page.feed_panel.wrap is True
+            assert page.stream.wrap is True
 
     run(check())
 
 
-def test_the_feed_scroll_is_honest_and_keeps_the_error_in_reach(tmp_path: Path) -> None:
+def test_the_stream_scroll_is_honest_and_keeps_the_error_in_reach(
+    tmp_path: Path,
+) -> None:
     svc, _events, _calls = service(tmp_path)
     assert svc.start().ok
-    lines = [f"line {index} answer 41 / 512 0.5 s 81.3 tok/s" for index in range(40)]
+    lines = [request_line(index) for index in range(40)]
     lines[20] = "error: the engine refused --foo"
     svc.task_lines = lines
     page = ServerPage(svc, id="page-server", classes="page")
@@ -447,15 +509,15 @@ def test_the_feed_scroll_is_honest_and_keeps_the_error_in_reach(tmp_path: Path) 
             await pilot.pause(0.3)
             page.reload()
             await pilot.pause()
-            # Following the end: Up scrolls into the log, it does not leave.
+            # Following the end: Up scrolls into the stream, it does not leave.
             assert page.at_first_row() is False
-            assert "line 39" in page.selection_hint()
+            assert "newest:" in page.selection_hint()
             assert page.move_cursor(-1) is True
-            assert page.feed_panel.rows_back == 1
-            assert "line 38" in page.selection_hint()
+            assert page.stream.rows_back == 1
+            assert "paused 1" in page.selection_hint()
             # The paused strip names the key that resumes the follow.
-            assert "paused" in page.feed_panel.paused_text()
-            assert "f follows" in page.feed_panel.paused_text()
+            assert "paused" in page.stream.paused_text()
+            assert "f follows" in page.stream.paused_text()
             page.reload()
             await pilot.pause()
             assert "paused 1" in str(page.query_one("#server-state").render())
@@ -463,19 +525,22 @@ def test_the_feed_scroll_is_honest_and_keeps_the_error_in_reach(tmp_path: Path) 
             # The oldest page shows no error line, yet the strip still carries it.
             assert page.cursor_home() is True
             assert page.at_first_row() is True
-            assert "--foo" not in "\n".join(page.feed_panel.window())
-            note = str(page.query_one("#server-feed-note").render())
+            shown = "\n".join(str(row) for row in page.stream.window())
+            assert "--foo" not in shown, shown
+            note = str(page.query_one("#server-stream-note").render())
             assert "refused --foo" in note, note
             assert "f follows" in note, note
 
-            # A clean stop keeps the same tail on screen, frozen.
+            # A clean stop keeps the same stream on screen, frozen.
             svc._process = None  # noqa: SLF001 - the fake child is gone
             page.reload()
             await pilot.pause()
-            assert str(page.query_one("#server-state").render()).startswith("stopped")
-            assert page.feed_panel.display
+            assert str(page.query_one("#server-state").render()).lower().startswith(
+                "stopped"
+            )
+            assert page.stream.display
             assert not page.query_one("#server-empty-wrap").display
-            note = str(page.query_one("#server-feed-note").render())
+            note = str(page.query_one("#server-stream-note").render())
             assert "end of the recorded run" in note, note
 
     run(check())
@@ -598,11 +663,11 @@ def test_the_facts_health_and_missing_run_log_say_where_things_are(
                     break
                 await pilot.pause(0.05)
             health = str(narrow.query_one("#server-state").render())
-            assert "ready" in health, health
+            assert "ready" in health.lower(), health
             narrow.reload()
             await pilot.pause()
             # The answer survives a tick instead of vanishing with a toast.
-            assert "ready" in str(narrow.query_one("#server-state").render())
+            assert "ready" in str(narrow.query_one("#server-state").render()).lower()
 
             log = svc.log_path()
             log.unlink(missing_ok=True)
@@ -728,12 +793,13 @@ def test_start_refuses_a_foreign_listener_with_name_and_pid(tmp_path: Path) -> N
 # --------------------------------------------------------------------------
 # Repair round: the tick, health, start and the unload probe on workers
 # --------------------------------------------------------------------------
-def test_a_full_log_tick_appends_and_keeps_the_paused_view(tmp_path: Path) -> None:
+def test_a_full_stream_tick_appends_and_keeps_the_paused_view(tmp_path: Path) -> None:
+    """1,500 requests: bounded buffer, one appended row per tick, no rebuild."""
     svc, _events, _calls = service(tmp_path)
     assert svc.start().ok
     log = tmp_path / "lab" / "logs" / "qwen-test.log"
     log.write_text(
-        "".join(f"line {index} answer 41 / 512 0.5 s 81.3 tok/s\n" for index in range(4100)),
+        "".join(request_line(index) + "\n" for index in range(1500)),
         encoding="utf-8",
     )
     page = ServerPage(svc, id="page-server", classes="page")
@@ -743,8 +809,10 @@ def test_a_full_log_tick_appends_and_keeps_the_paused_view(tmp_path: Path) -> No
             await pilot.pause(0.3)
             page.reload()
             await pilot.pause(0.4)
-            body = page.query_one("#server-feed", RichLog)
-            assert len(body.lines) == 4000
+            body = page.query_one("#server-stream", RichLog)
+            # The record buffer is bounded; the terminal log too.
+            assert page.stream.summary().requests == 1500
+            assert len(body.lines) == 1200
 
             written: list = []
             real_write = body.write
@@ -753,23 +821,23 @@ def test_a_full_log_tick_appends_and_keeps_the_paused_view(tmp_path: Path) -> No
                 real_write(*args, **kwargs),
             )[1]
             with log.open("a", encoding="utf-8") as handle:
-                handle.write("a brand new line\n")
+                handle.write(request_line(1500) + "\n")
             page.reload()
-            # Incremental: one appended line, never a full 4,000-row repaint.
-            assert len(written) == 1
-            assert "a brand new line" in written[0].plain
+            # Incremental: one appended row, never a full repaint.
+            assert len(written) == 1, len(written)
+            assert "15,759" in written[0].plain, written[0].plain
 
-            # A paused view keeps its scroll position across a tick.
+            # A paused view keeps its position across a tick.
             page.action_feed_up()
             await pilot.pause(0.2)
             scroll = body.scroll_y
-            rows_back = page.feed_panel.rows_back
+            rows_back = page.stream.rows_back
             with log.open("a", encoding="utf-8") as handle:
-                handle.write("while paused\n")
+                handle.write(request_line(1501) + "\n")
             page.reload()
             # The paused view did not move.
             assert body.scroll_y == scroll
-            assert page.feed_panel.rows_back > rows_back
+            assert page.stream.rows_back > rows_back
 
     run(check())
 
@@ -788,14 +856,14 @@ def test_health_runs_on_a_worker_and_shows_checking_first(tmp_path: Path) -> Non
             await pilot.pause(0.3)
             page.focus()
             svc._process = FakeProcess([])  # noqa: SLF001 - a live child, no start cost
+            # pilot.press waits for the worker to finish, so time the action itself: the
+            # bound proves the request left the UI thread, not the machine's speed.
             started = time.perf_counter()
-            await pilot.press("h")
+            page.action_check_health()
             elapsed = time.perf_counter() - started
-            # The bound proves the request left the UI thread, not the machine's speed:
-            # it must return well before the 2.0 s fake request can finish.
             assert elapsed < 0.8, elapsed
             state = str(page.query_one("#server-state").render())
-            assert "checking" in state, state
+            assert "checking" in state.lower(), state
             for _ in range(120):
                 if page.checking is False and "health" in page.last_message:
                     break
@@ -931,7 +999,7 @@ def test_a_stopped_server_tick_does_not_wait_for_the_port_probe(tmp_path: Path) 
             page.reload()
             elapsed = time.perf_counter() - started
             assert elapsed < 0.05, elapsed
-            assert str(page.query_one("#server-state").render()) == "unloading"
+            assert str(page.query_one("#server-state").render()).lower() == "unloading"
 
     run(check())
 
@@ -950,7 +1018,7 @@ def test_a_dead_or_refused_server_shows_the_reason_not_no_model(tmp_path: Path) 
             page.reload()
             await pilot.pause()
             state = str(page.query_one("#server-state").render())
-            assert state == "failed", state
+            assert state.lower().startswith("failed"), state
             reason = page.query_one("#server-reason")
             assert reason.display
             assert "--foo" in str(reason.render())
@@ -981,7 +1049,7 @@ def test_a_dead_or_refused_server_shows_the_reason_not_no_model(tmp_path: Path) 
             reason = refused_page.query_one("#server-reason")
             assert reason.display
             assert "chrome.exe" in str(reason.render())
-            assert str(refused_page.query_one("#server-state").render()) == "failed"
+            assert str(refused_page.query_one("#server-state").render()).lower() == "failed"
 
     run(refused())
 
@@ -1005,7 +1073,9 @@ def test_a_failed_start_shows_retry_clear_exit_code_and_the_last_line(
             await pilot.pause(0.3)
             page.reload()
             await pilot.pause()
-            assert str(page.query_one("#server-state").render()) == "failed"
+            assert str(page.query_one("#server-state").render()).lower().startswith(
+                "failed"
+            )
             reason = str(page.query_one("#server-reason").render())
             assert "exit code 7" in reason, reason
             assert "--foo" in reason, reason
@@ -1013,7 +1083,7 @@ def test_a_failed_start_shows_retry_clear_exit_code_and_the_last_line(
             assert actions.display
             assert "S retry" in str(actions.render())
             assert "k clear" in str(actions.render())
-            assert page.feed_panel.display
+            assert page.stream.display
             assert not page.query_one("#server-empty-wrap").display
 
     run(check())
@@ -1030,8 +1100,8 @@ def test_the_server_state_and_health_use_the_one_shared_word(tmp_path: Path) -> 
             page.reload()
             await pilot.pause()
             state = str(page.query_one("#server-state").render())
-            assert "loading" in state, state
-            assert "starting" not in state, state
+            assert "loading" in state.lower(), state
+            assert "starting" not in state.lower(), state
             # The health word lives on the one status line; there is no
             # second status strip while the run is alive.
             health = page.query_one("#server-health")
@@ -1041,11 +1111,11 @@ def test_the_server_state_and_health_use_the_one_shared_word(tmp_path: Path) -> 
     run(check())
 
 
-def test_a_quiet_run_shows_the_age_of_the_last_engine_line(tmp_path: Path) -> None:
+def test_a_quiet_run_shows_the_age_of_the_last_engine_output(tmp_path: Path) -> None:
     now = {"t": 100.0}
     svc, _events, _calls = service(tmp_path)
     assert svc.start().ok
-    svc.task_lines = ["server: serve/server.py --engine strata --port 8080"]
+    svc.task_lines = [" read      8,192 /   8,192     12.4 s     661 tok/s"]
     page = ServerPage(svc, clock=lambda: now["t"], id="page-server", classes="page")
 
     async def check() -> None:
@@ -1054,24 +1124,24 @@ def test_a_quiet_run_shows_the_age_of_the_last_engine_line(tmp_path: Path) -> No
             page.reload()
             await pilot.pause()
             plain = str(page.query_one("#server-state").render())
-            assert "last engine line 0 s ago" in plain, plain
+            assert "no output 0 s" in plain, plain
             assert "stalled" not in plain, plain
             now["t"] = 116.0
             page.reload()
             await pilot.pause()
             plain = str(page.query_one("#server-state").render())
-            assert "last engine line 16 s ago" in plain, plain
+            assert "no output 16 s" in plain, plain
             assert "stalled" in plain, plain
             # A new engine line resets the age.
             svc.task_lines = [
-                "server: serve/server.py --engine strata --port 8080",
-                "hyper: loading weights: 12%",
+                " read      8,192 /   8,192     12.4 s     661 tok/s",
+                " answer      41 /     512      0.5 s    81.3 tok/s",
             ]
             now["t"] = 118.0
             page.reload()
             await pilot.pause()
             plain = str(page.query_one("#server-state").render())
-            assert "last engine line 0 s ago" in plain, plain
+            assert "no output 0 s" in plain, plain
             assert "stalled" not in plain, plain
 
     run(check())
@@ -1082,7 +1152,10 @@ def test_the_stall_word_survives_the_narrowest_window(tmp_path: Path) -> None:
     now = {"t": 100.0}
     svc, _events, _calls = service(tmp_path)
     assert svc.start().ok
-    svc.task_lines = [" ready  http://127.0.0.1:8099/v1"]
+    svc.task_lines = [
+        " ready  http://127.0.0.1:8099/v1",
+        " read      8,192 /   8,192     12.4 s     661 tok/s",
+    ]
     page = ServerPage(svc, clock=lambda: now["t"], id="page-server", classes="page")
 
     async def check() -> None:
@@ -1094,7 +1167,7 @@ def test_the_stall_word_survives_the_narrowest_window(tmp_path: Path) -> None:
             page.reload()
             await pilot.pause()
             plain = str(page.query_one("#server-state").render())
-            assert "last engine line 16 s ago" in plain, plain
+            assert "no output 16 s" in plain, plain
             assert "stalled" in plain, plain
             assert "http://127.0.0.1:8099/" in plain, plain
 
@@ -1187,12 +1260,12 @@ def test_x_clears_a_failed_run_instead_of_asking_to_stop_nothing(
             await pilot.pause(0.3)
             page.reload()
             await pilot.pause()
-            assert str(page.query_one("#server-state").render()) == "failed"
+            assert str(page.query_one("#server-state").render()).lower() == "failed"
             page.focus()
             await pilot.press("k")
             await pilot.pause()
             assert type(page.app.screen).__name__ != "Dialog"
-            assert str(page.query_one("#server-state").render()) != "failed"
+            assert str(page.query_one("#server-state").render()).lower() != "failed"
             assert not page.query_one("#server-reason").display
             assert "cleared" in page.last_message, page.last_message
             assert "terminate" not in events
@@ -1218,12 +1291,12 @@ def test_the_empty_state_is_one_state_and_one_next_step_at_the_small_sizes(
             assert str(page.query_one("#server-empty").render()) == "No model is running."
             assert (
                 str(page.query_one("#server-empty-note").render())
-                == "Choose a model on Launchers; its log appears here."
+                == "Choose a model on Launchers; its requests appear here."
             )
             assert page.query_one("#server-empty-wrap").display
             assert not page.query_one("#server-reason").display
             assert not page.query_one("#server-actions").display
-            assert not page.feed_panel.display
+            assert not page.stream.display
             for strip in pilot.app.screen._compositor.render_strips():
                 assert len(strip.text.rstrip()) <= size[0], (size, strip.text)
 
@@ -1245,7 +1318,7 @@ def test_follow_says_why_there_is_nothing_to_follow(tmp_path: Path) -> None:
             await pilot.pause()
             assert "no run to follow" in page.last_message, page.last_message
             assert "start a model with S" in page.last_message, page.last_message
-            assert page.feed_panel.rows_back == 0
+            assert page.stream.rows_back == 0
 
     run(check())
 
@@ -1269,6 +1342,8 @@ def test_s_while_running_does_not_leave_a_failed_state_behind(tmp_path: Path) ->
             svc.stop()
             page.reload()
             await pilot.pause()
-            assert str(page.query_one("#server-state").render()).startswith("stopped")
+            assert str(page.query_one("#server-state").render()).lower().startswith(
+                "stopped"
+            )
 
     run(check())

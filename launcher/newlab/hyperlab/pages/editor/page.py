@@ -12,6 +12,7 @@ from hyperlab.actions import ActionResult
 from hyperlab.components import Dialog
 from hyperlab.pages.base import LabPage
 from hyperlab.services import models as service
+from hyperlab.tokens import palette
 from . import layout as editor_layout
 from .panels.flag_list.panel import FIELD_FOR_FLAG, FlagListPanel
 from .picker import CandidateScreen
@@ -54,7 +55,22 @@ class EditorPage(LabPage):
         for binding in keymap.page_bindings("editor")
     ]
 
-    DEFAULT_CSS = ""
+    DEFAULT_CSS = """
+    EditorPage #editor-state {
+        width: 1fr;
+        height: 1;
+        margin-right: $space-2;
+        color: $on-surface;
+    }
+    EditorPage .panel-hint {
+        width: auto;
+        height: 1;
+        color: $on-surface-variant;
+    }
+    Screen.-compact EditorPage .panel-hint {
+        display: none;
+    }
+    """
 
     def __init__(self, model_id: str = "", **kwargs) -> None:
         super().__init__(**kwargs)
@@ -100,8 +116,10 @@ class EditorPage(LabPage):
             return
         status.update(text)
         status.display = bool(text)
-        status.styles.height = 1 if text else 0
-        status.styles.max_height = 1 if text else 0
+        # A long path or a refusal sentence wraps rather than hiding its end;
+        # the list gives up at most three rows while the line is needed.
+        status.styles.height = "auto" if text else 0
+        status.styles.max_height = 3 if text else 0
 
     def on_resize(self, event) -> None:  # noqa: ANN001 - Textual event
         self._fit()
@@ -154,12 +172,26 @@ class EditorPage(LabPage):
             panel.show(None)
             return
         if self._dirty():
-            state.update(f"{row.get('name') or '--'}   unsaved")
+            state.update(self._state_text("UNSAVED", "warn", str(row.get("name") or "--")))
         else:
-            state.update(f"{row.get('name') or '--'}   saved {row.get('saved') or ''}".rstrip())
+            state.update(self._state_text("SAVED", "ok", str(row.get("name") or "--")))
         panel.show(row)
         self._update_status()
         self._update_hint()
+
+    def _state_text(self, word: str, role: str, name: str):
+        """The state word first, then the model name.
+
+        A state always has a word, and the word leads so a long model name can
+        never push it out of the head row.
+        """
+        from rich.text import Text
+
+        theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
+        body = Text()
+        body.append(str(word), style=palette.colour(theme, role))
+        body.append(f"   {name}")
+        return body
 
     # --- cursor and hint ------------------------------------------------
     def on_data_table_row_highlighted(self, event) -> None:  # noqa: ANN001
@@ -168,8 +200,30 @@ class EditorPage(LabPage):
             self._update_hint()
 
     def _update_status(self) -> None:
-        """The bottom line holds a pending error; the table carries the rest."""
-        self._show_status(self._status_error)
+        """The bottom line holds a pending error, else a cut value in full.
+
+        At 80 columns a path or a long value cannot fit its cell; the one line
+        under the list holds it whole, so nothing is hidden from the owner.
+        """
+        self._show_status(self._status_error or self._value_line())
+
+    def _value_line(self) -> str:
+        """The full value under the cursor, only when its cell cuts it."""
+        if self.model_row is None:
+            return ""
+        try:
+            panel = self._panel()
+            if not panel.current_value_cut():
+                return ""
+            item = panel.current_entry()
+        except Exception:  # noqa: BLE001 - not composed yet
+            return ""
+        if item is None:
+            return ""
+        value = str(item.detail or item.value or "").strip()
+        if not value:
+            return ""
+        return f"{item.label}: {value}"
 
     def on_data_table_row_selected(self, event) -> None:  # noqa: ANN001
         """Enter edits the selected field or flag; a header does nothing."""
@@ -215,28 +269,12 @@ class EditorPage(LabPage):
         return self._panel().cursor_end()
 
     def selection_hint(self) -> str:
-        """The field or flag under the cursor, only when its line is cut.
+        """Nothing to repeat: the page's own line carries a cut value whole.
 
-        A value or a refusal the row already shows whole is not repeated in
-        the shell's status row.
+        The shell's one row is left for the scroll position, which is the only
+        fact the list cannot show.
         """
-        if self.model_row is None:
-            return ""
-        try:
-            panel = self._panel()
-            item = panel.current_entry()
-            cut = panel.current_value_cut()
-        except Exception:  # noqa: BLE001 - not composed yet
-            return ""
-        if item is None:
-            return ""
-        parts: list[str] = []
-        if cut:
-            value = str(item.detail or item.value or "").strip()
-            parts.append(f"{item.label}: {value}" if value else str(item.label))
-        if not item.ok and item.reason:
-            parts.append(f"{item.label}: {item.reason}")
-        return " - ".join(parts)
+        return ""
 
     def action_cursor_up_local(self) -> None:
         self.move_cursor(-1)

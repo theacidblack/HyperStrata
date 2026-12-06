@@ -108,6 +108,22 @@ def test_log_list_rows_name_kind_model_size_and_both_peaks(tmp_path: Path) -> No
     assert "engine" in engine
 
 
+def test_each_list_kind_gets_one_role_for_its_word() -> None:
+    """A failed run is the only red kind; build and previous each say their own."""
+    from hyperlab.pages.logs.panels.log_list.panel import kind_role
+    from hyperlab.pages.logs.tail import LogFile
+
+    def entry(name: str) -> LogFile:
+        return LogFile(Path(name), name, name.split(".")[0], "server", 1, 0.0)
+
+    assert kind_role(entry("run.log")) == "muted"
+    assert kind_role(entry("run.log"), failed=True) == "bad"
+    assert kind_role(entry("run.previous.log")) == "warn"
+    assert kind_role(entry("build-1.log")) == "accent"
+    # An engine log is never painted as a failed server run.
+    assert kind_role(entry("run.engine.log"), failed=True) == "muted"
+
+
 def test_the_logs_first_screen_is_the_run_list_newest_first(tmp_path: Path) -> None:
     """The page is a list of runs; Enter opens one and Esc returns to the list."""
     write_logs(tmp_path)
@@ -454,7 +470,7 @@ def test_delete_after_a_click_asks_before_it_unlinks(tmp_path: Path) -> None:
 def test_opening_the_list_reads_peaks_only_for_the_rows_on_screen(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import hyperlab.pages.logs.panels.log_list.panel as list_panel
+    import hyperlab.screens.logs.panels.log_list.panel as list_panel
 
     calls: list[Path] = []
     original = list_panel.log_peaks
@@ -827,19 +843,28 @@ def test_a_long_line_can_be_wrapped_and_its_end_read(tmp_path: Path) -> None:
             page.open_file(path)
             await pilot.pause(0.2)
             body = page.query_one("#logs-view")
-            assert body.wrap is False
-            shown = "\n".join(strip.text for strip in body.lines)
-            assert "END-OF-LONG-LINE" not in shown, shown
 
-            page.action_wrap()
-            await pilot.pause(0.3)
-            assert body.wrap is True
-            shown = "\n".join(strip.text for strip in body.lines)
+            async def until(want: bool) -> str:
+                # The view is repainted on the panel's own tick, so wait for the
+                # state instead of assuming one pause is enough.
+                for _ in range(40):
+                    if body.wrap is want:
+                        break
+                    await pilot.pause(0.05)
+                assert body.wrap is want, body.wrap
+                return "\n".join(strip.text for strip in body.lines)
+
+            # Wrapping is the default: a log line is evidence, read in full.
+            shown = await until(True)
             assert "END-OF-LONG-LINE" in shown, shown
 
+            page.action_wrap()
+            shown = await until(False)
+            assert "END-OF-LONG-LINE" not in shown, shown
+
             await pilot.press("W")
-            await pilot.pause(0.2)
-            assert body.wrap is False
+            shown = await until(True)
+            assert "END-OF-LONG-LINE" in shown, shown
 
     run(check())
 

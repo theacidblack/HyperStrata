@@ -1,9 +1,9 @@
-"""The Models table: name, family, size, and a glyph only when there is news.
+"""The Models table: name, quant, size, context and one state word.
 
 The model's own name is the row's identity, so two launchers over the same file
 stay apart.  The file name and full path belong to the detail block, under the
-table.  A file that cannot be loaded carries a glyph in front of its name; a
-file that is fine says nothing at all.
+table.  A state is always a word in the STATE column (ready, missing, no file,
+refused); colour only reinforces it, never carries it alone.
 """
 
 from __future__ import annotations
@@ -15,16 +15,17 @@ from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.containers import Vertical
+from textual.coordinate import Coordinate
 from textual.widgets import DataTable, Static
 
 from hyperlab.services import models as service
 from hyperlab.tokens import breakpoints, palette
 
-from ...state import state_mark
+from ...state import state_role, state_word
 from ..model_detail.panel import DetailPanel
 
 NAME_CAP = 44
-FAMILY_CAP = 12
+QUANT_CAP = 9
 MAX_TABLE_ROWS = 30
 
 
@@ -90,6 +91,7 @@ class ModelTablePanel(Vertical):
         self.empty_reason = ""
         self.scan_line = ""
         self.scan_summary = ""
+        self._signature: tuple | None = None
 
     def compose(self) -> ComposeResult:
         yield Static("", id="models-ready")
@@ -143,20 +145,47 @@ class ModelTablePanel(Vertical):
         tail = str(row.get("id") or "")[-6:]
         return f"{name} - {tail}" if tail else name
 
-    def _column_widths(self, names: list[str]) -> tuple[int, int, int]:
-        """Name, family and size, from content with caps; left aligned."""
-        available = self._table_width()
-        families = [
-            service.family_display(str(row.get("family") or "")) or ""
-            for row in self.rows
+    def _column_widths(
+        self, names: list[str], quants: list[str], sizes: list[str],
+        contexts: list[str], states: list[str],
+    ) -> tuple[int, int, int, int, int]:
+        """Name, quant, size, context and state, from content with caps.
+
+        The meta columns are fixed by their widest real value, so every row
+        reads as one grid; the name takes whatever is left.
+        """
+        # DataTable pads each cell by one cell on each side; five columns cost
+        # ten cells.  Two more are kept spare for the vertical scrollbar, so a
+        # long list never clips the STATE word.
+        available = self._table_width() - 12
+        quant_w = min(
+            QUANT_CAP + 2,
+            max(len("QUANT") + 2, max([len(q) for q in quants] or [0]) + 2),
+        )
+        size_w = max(len("SIZE") + 2, max([len(s) for s in sizes] or [0]) + 2, 8)
+        ctx_w = max(len("CTX") + 2, max([len(c) for c in contexts] or [0]) + 2, 6)
+        state_w = max(len("STATE") + 2, max([len(s) for s in states] or [0]) + 2, 7)
+        fixed = quant_w + size_w + ctx_w + state_w
+        name_w = min(
+            NAME_CAP + 2,
+            max([len(name) for name in names] or [8]) + 2,
+            max(12, available - fixed),
+        )
+        return name_w, quant_w, size_w, ctx_w, state_w
+
+    @staticmethod
+    def _rows_cells(
+        name: str, quant: str, size: str, ctx: str, word: str,
+        name_w: int, theme: str, role: str, muted: str,
+    ) -> list[Text]:
+        """The five cells of one row, aligned with the header."""
+        return [
+            Text(_shorten_tail(name, max(8, name_w - 2)), no_wrap=True),
+            Text((quant or "-")[: QUANT_CAP], style=muted),
+            Text(size, justify="right", style=muted),
+            Text(ctx, style=muted),
+            Text(word, style=palette.colour(theme, role)),
         ]
-        name_w = min(max([len(name) for name in names] or [8]), NAME_CAP) + 2
-        family_w = min(max([len(name) for name in families] or [0]), FAMILY_CAP) + 2
-        family_w = max(family_w, len("FAMILY") + 2)
-        size_w = max(len("SIZE") + 2, 9)
-        if name_w + family_w + size_w > available:
-            name_w = max(12, available - family_w - size_w)
-        return name_w, family_w, size_w
 
     def reload(self, loaded: service.LoadResult | None = None) -> None:
         if loaded is None:
@@ -182,8 +211,9 @@ class ModelTablePanel(Vertical):
             selected_id = self.order[table.cursor_row]
         scroll_y = int(table.scroll_y)
 
-        table.clear(columns=True)
         if not self.rows:
+            self._signature = None
+            table.clear(columns=True)
             table.display = False
             ready.display = False
             empty.display = True
@@ -227,31 +257,59 @@ class ModelTablePanel(Vertical):
         table.styles.max_height = MAX_TABLE_ROWS
         table.styles.height = self._table_height(len(self.rows))
         names = self._display_names()
-        name_w, family_w, size_w = self._column_widths(names)
-        table.add_column("MODEL", width=name_w)
-        table.add_column("FAMILY", width=family_w)
-        table.add_column("SIZE", width=size_w)
+        muted = palette.colour(theme, "on-surface-variant")
         self.states = {}
         self.order = []
-        muted = palette.colour(theme, "on-surface-variant")
+        rows_cells: list[list[Text]] = []
+        quants: list[str] = []
+        sizes: list[str] = []
+        contexts: list[str] = []
+        words: list[str] = []
         for row, name in zip(self.rows, names):
             header = service.header_for(str(row.get("gguf") or ""))
             state = service.model_state(row, header)
             model_id = str(row.get("id") or "")
             self.states[model_id] = state
             self.order.append(model_id)
-            family = service.family_display(str(row.get("family") or "")) or ""
-            prefix, role = state_mark(state)
-            limit = max(8, name_w - 2 - len(prefix))
-            cell = Text(prefix + _shorten_tail(name, limit), no_wrap=True)
-            if prefix and role:
-                cell.stylize(palette.colour(theme, role), 0, len(prefix))
-            cells = [
-                cell,
-                Text(family[:FAMILY_CAP], style=muted),
-                Text(service.size_text(row), justify="right", style=muted),
-            ]
-            table.add_row(*cells, key=model_id or None)
+            quant = str(row.get("quant") or header.quant_name or "").strip()
+            size = service.size_text(row)
+            ctx = service.context_label(row.get("ctx"))
+            word = state_word(state)
+            role = state_role(state)
+            quants.append(quant)
+            sizes.append(size)
+            contexts.append(ctx)
+            words.append(word)
+            rows_cells.append([quant, size, ctx, word, role])
+        name_w, quant_w, size_w, ctx_w, state_w = self._column_widths(
+            names, quants, sizes, contexts, words
+        )
+        signature = (tuple(self.order), (name_w, quant_w, size_w, ctx_w, state_w))
+        if signature != self._signature or table.row_count != len(self.rows):
+            table.clear(columns=True)
+            table.add_column("MODEL", width=name_w)
+            table.add_column("QUANT", width=quant_w)
+            table.add_column("SIZE", width=size_w)
+            table.add_column("CTX", width=ctx_w)
+            table.add_column("STATE", width=state_w)
+            for row, name, cells in zip(self.rows, names, rows_cells):
+                quant, size, ctx, word, role = cells
+                model_id = str(row.get("id") or "")
+                table.add_row(
+                    *self._rows_cells(name, quant, size, ctx, word, name_w, theme, role, muted),
+                    key=model_id or None,
+                )
+            self._signature = signature
+        else:
+            # The same rows in the same order: update the cells in place, so a
+            # reload never drops the cursor, the scroll or the row keys.
+            for index, cells in enumerate(rows_cells):
+                quant, size, ctx, word, role = cells
+                fresh = self._rows_cells(
+                    names[index], quant, size, ctx, word, name_w, theme, role, muted
+                )
+                for column, cell in enumerate(fresh):
+                    table.update_cell_at(Coordinate(index, column), cell)
         index = self.order.index(selected_id) if selected_id in self.order else 0
         table.move_cursor(row=index)
         if scroll_y:

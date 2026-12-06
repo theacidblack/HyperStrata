@@ -121,13 +121,14 @@ def test_the_shipped_preset_agrees_with_the_canon() -> None:
         assert fields["kv"] == "q4_0", family
         assert fields["kv_rotate"] is True, family
         if family == "qwen4":
-            # The QSA indexer cache storage: q4_0 is the shipped default and the unit's own default.
-            assert fields["idx_kv"] == "q4_0", family
+            # The QSA indexer cache storage: f16 is the shipped default.  q4_0 is
+            # smaller but its selection error looped an agent session; f16 fixed it.
+            assert fields["idx_kv"] == "f16", family
         assert fields["batch"] == 1024, family
         assert str(fields["window"]) == canon["--window"], family
         assert fields["draft"] is (canon["--draft"] == "on"), family
         assert fields["mtp"] is (canon["--mtp"] == "on"), family
-        assert fields["ngram"] is (canon["--ngram"] == "on"), family
+        assert fields["ngram"] is (family != "qwen4"), family   # Qwen4 has its own engram
         assert str(fields["mtp_guesses"]) == canon["--mtp-guesses"], family
         assert str(fields["ngram_guesses"]) == canon["--ngram-guesses"], family
         assert str(fields["ngram_match"]) == canon["--ngram-match"], family

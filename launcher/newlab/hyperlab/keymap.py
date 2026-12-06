@@ -8,8 +8,9 @@ The law, inherited from the PowerShell lab:
 
 * ``w``/``s``, the up/down arrows, PgUp/PgDn and Home/End move inside the
   current screen.  A screen without a cursor accepts the key and does nothing.
-* ``tab``/``shift+tab`` cycle the tabs; ``a``/``d`` and the left/right arrows
-  move the tab bar as well.  Digits select a tab, so no page may claim one.
+  ``a``/``d`` are page movement keys, never a second way to change tabs.
+* ``tab``/``shift+tab`` and the left/right arrows cycle the tabs while the keys
+  are on the tab row.  Digits open a tab and engage it, so no page may claim one.
 * ``esc`` backs out of a modal first, then leaves a screen.
 * ``q``, ``ctrl+c``, ``x``, ``b`` and ``del`` belong to the shell.
 * A page never binds an app key.  The two soft shadows that remain (``r``
@@ -96,10 +97,6 @@ SOFT_SHADOWS = {
         "slash": "find a setting (app / is free on this page)",
         "t": "refresh tick (the theme is picked on its own row)",
     },
-    "heat": {
-        "a": "expert cursor left while the page is engaged (shell tab key)",
-        "d": "expert cursor right while the page is engaged (shell tab key)",
-    },
     "setup": {
         "b": "browse a folder (app b is back to the task)",
     },
@@ -122,18 +119,16 @@ SOFT_SHADOWS = {
 
 # The neutral level: the tab row owns the keys, the page takes none.
 NAV_HINTS: tuple[tuple[str, str], ...] = (
-    ("tab", "tab"),
+    ("tab", "tabs"),
     ("enter", "open"),
     ("?", "keys"),
 )
 
 GLOBAL_ROWS: tuple[tuple[str, str], ...] = (
     ("w / s, up / down", "move inside this screen; never opens or deletes"),
-    ("tab / shift+tab, left / right", "previous and next tab"),
-    ("x", "unload the running model, on every screen"),
     ("pgup / pgdn", "move or scroll by one page"),
     ("home / end", "first and last item, top and bottom"),
-    ("tab / shift+tab", "next and previous tab; it loops"),
+    ("left / right, tab / shift+tab", "previous and next tab on the tab row"),
     ("enter", "open, apply, run or save the selected thing"),
     ("space", "tick or toggle the selected thing"),
     ("esc / backspace", "back one level; closes a question or a screen"),
@@ -152,7 +147,6 @@ CORE_SCREENS: tuple[str, ...] = (
     "launchers",
     "server",
     "architecture",
-    "heat",
 )
 OPTIONAL_SCREENS: tuple[str, ...] = ()
 # Screens the shell pushes over a page: Setup, the one task screen and the two
@@ -165,7 +159,6 @@ SCREEN_TITLES = {
     "launchers": "Launchers",
     "server": "Server",
     "architecture": "Architecture",
-    "heat": "Expert Heat Map",
     "logs": "Logs",
     "settings": "Settings",
     "editor": "Model editor",
@@ -292,15 +285,6 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
         KeyRow("w", "w/s", "scroll report", "cursor_up", kind="hidden"),
         KeyRow("h", "h", "previous model", "previous_model"),
         KeyRow("l", "l", "next model", "next_model"),
-    ),
-    "heat": (
-        # The shell owns w/s, PgUp/PgDn and Home/End; a/d are page-local.
-        KeyRow("w", "w/s", "layer", "cursor_up", kind="hidden"),
-        KeyRow("a", "a", "expert left", "previous_expert"),
-        KeyRow("d", "d", "expert right", "next_expert"),
-        KeyRow("h", "h", "previous model", "previous_model"),
-        KeyRow("l", "l", "next model", "next_model"),
-        KeyRow("r", "r", "re-read", "refresh"),
     ),
     "setup": (
         KeyRow("enter", "enter", "scan", "scan_selected", "primary"),
@@ -443,10 +427,12 @@ def fit_pairs(
 
 TAB_SCREEN = "tab-row"
 
+# The tab row's keys are the ones that really work there: Tab and the arrows
+# move, a digit opens, Enter opens.  ``a``/``d`` are page movement only.
 TAB_PAIRS: tuple[tuple[str, str], ...] = (
-    ("a/d", "tabs"),
-    ("enter", "open"),
+    ("tab", "tabs"),
     ("1-9", "tab"),
+    ("enter", "open"),
     ("?", "keys"),
 )
 
@@ -472,91 +458,105 @@ _NO_MOVE_SCREENS = frozenset({"task", "load", "unload"})
 _SHADOW_VERB_SCREENS = frozenset({"setup", "task"})
 
 
-def page_verbs(screen: str, limit: int = 2) -> list[tuple[str, str]]:
-    """At most ``limit`` letter verbs that really work on this page now.
+def _page_verb_rows(
+    screen: str,
+) -> dict[str, list[tuple[str, str]]]:
+    """The page's own hinted verbs, grouped primary / secondary / destructive.
 
-    A verb already named by Enter, or one that shadows a shell key, is not a
-    page verb in the footer; the ``?`` help still lists it in full.  A
-    documented soft shadow on the Setup and Task screens is a real page verb
-    there, so it is named instead of a second alias of the same action.
+    A verb that only repeats Enter, or one that shadows a shell key, is left to
+    the ``?`` list; the two documented soft shadows (Setup and Task) keep their
+    real page verb.  Movement and back belong to the shell frame, not here.
     """
-    enter_what = next(
-        (row.what for row in screen_keys(screen) if row.key == "enter"),
-        "",
-    )
+    rows = screen_keys(screen)
+    enter_what = next((row.what for row in rows if row.key == "enter"), "")
     allow_shadow = screen in _SHADOW_VERB_SCREENS
-    verbs: list[tuple[str, str]] = []
+    groups: dict[str, list[tuple[str, str]]] = {
+        "primary": [],
+        "secondary": [],
+        "destructive": [],
+    }
     seen_keys: set[str] = set()
     seen_what: set[str] = set()
-    for row in screen_keys(screen):
+    for row in rows:
         key = str(row.key)
-        if not row.hint:
+        if not row.hint or not row.action:
+            continue
+        if key in ("enter", "escape", "backspace"):
             continue
         if row.action.startswith("cursor_") or row.action in (
             "row_up", "row_down", "side_left", "side_right",
         ):
             continue
         shadowed = key in _FOOTER_BASE_KEYS or key in RESERVED_APP_KEYS
-        if shadowed and not allow_shadow:
+        if shadowed and not allow_shadow and row.kind != "destructive":
+            # A destructive key still has to be visible before it asks; the
+            # page binding answers it ahead of the shell's move/delete key.
             continue
-        if row.what == enter_what or row.what in seen_what or key in seen_keys:
+        if enter_what and row.what == enter_what:
+            continue
+        if row.what in seen_what or key in seen_keys:
             continue
         seen_keys.add(key)
         seen_what.add(row.what)
-        verbs.append((row.label, row.what))
-        if len(verbs) >= limit:
-            break
-    return verbs
+        kind = row.kind if row.kind in groups else "secondary"
+        groups[kind].append((row.label, row.what))
+    return groups
+
+
+def page_verbs(screen: str, limit: int = 2) -> list[tuple[str, str]]:
+    """The page's letter verbs in priority order; ``limit`` of 0 means all.
+
+    Primary verbs come first, then secondary, then destructive.  A verb
+    already named by Enter, or one that shadows a shell key, is not a footer
+    verb; the ``?`` help still lists it in full.
+    """
+    groups = _page_verb_rows(screen)
+    verbs = [*groups["primary"], *groups["secondary"], *groups["destructive"]]
+    return verbs[: int(limit)] if int(limit) > 0 else verbs
+
+
+def _no_key_pairs(screen: str) -> list[tuple[str, str]]:
+    """Back and the key list: the only two keys an empty frame owns."""
+    esc = next((row for row in screen_keys(screen) if row.key == "escape"), None)
+    if esc is None:
+        esc = next((row for row in screen_keys(screen) if row.key == "backspace"), None)
+    return [("esc", esc.what if esc is not None else "back"), ("?", "keys")]
 
 
 def hint_pairs(
     screen: str, width: int = 0, *, has_items: bool = True
 ) -> list[tuple[str, str]]:
-    """One legend on every page: movement, enter, back, help, two verbs.
+    """The page's own footer map: every significant key, in priority order.
 
-    The footer is a legend, not the whole key map (owner order 2026-12-02).
-    It names what works at the current level and no more: W/S, Enter (with the
-    page's own word), Esc, ``?`` and at most two letter verbs.  Everything
-    else lives in ``?``.  ``width`` is kept so a caller may fit the list.
+    Owner order 2026-12-06: the footer names the page's whole working set, not
+    two tokens.  Movement comes first, then primary verbs, Enter, secondary
+    verbs and destructive verbs, and finally back and ``?``.  Duplicates are
+    dropped.  The shell wraps the list and adds ``+N in ?`` when the height
+    cannot hold every pair; nothing is silently lost because ``?`` lists it
+    all.  ``width`` is kept so a caller may fit the list.
 
-    A page with nothing to act on says so in one pair instead of offering
-    verbs that cannot run.
+    A page with nothing to act on keeps the verbs that still work and drops
+    Enter, which needs a row.  A frame with no keys owns only back and ``?``.
     """
     if screen == TAB_SCREEN:
         return tab_pairs()
     if screen == "editor":
         return [*EDITOR_FOOTER_PAIRS, ("?", "keys")]
     rows = screen_keys(screen)
-    if not has_items:
-        # Nothing under the cursor: keep the verbs that still work (scan,
-        # add, refresh) and leave out Enter, which needs a row.
-        pairs = list(page_verbs(screen, limit=3))
-        esc = next((row for row in rows if row.key == "escape"), None)
-        if esc is None:
-            esc = next((row for row in rows if row.key == "backspace"), None)
-        pairs.append(("esc", esc.what if esc is not None else "back"))
-        pairs.append(("?", "keys"))
-        return pairs
-    # A screen with no keys and no cursor names only the two keys the shell
-    # really gives it: back and the key list.
-    if not rows:
+    if screen in ("load", "unload") or not rows:
         return [("esc", "back"), ("?", "keys")]
-    enter = next((row for row in rows if row.key == "enter"), None)
-    # The movement pair uses the page's own word when it has one, so the
-    # footer and the help say the same thing.
-    move = next((row for row in rows if row.key in ("w", "up")), None)
-    move_what = move.what if move is not None else "move"
+    groups = _page_verb_rows(screen)
     pairs: list[tuple[str, str]] = []
     if screen not in _NO_MOVE_SCREENS:
-        pairs.append(("w/s", move_what))
-    pairs.extend(page_verbs(screen))
-    if enter is not None:
+        move = next((row for row in rows if row.key in ("w", "up")), None)
+        pairs.append(("w/s", move.what if move is not None else "move"))
+    pairs.extend(groups["primary"])
+    enter = next((row for row in rows if row.key == "enter"), None)
+    if has_items and enter is not None:
         pairs.append(("enter", enter.what))
-    esc = next((row for row in rows if row.key == "escape"), None)
-    if esc is None:
-        esc = next((row for row in rows if row.key == "backspace"), None)
-    pairs.append(("esc", esc.what if esc is not None else "back"))
-    pairs.append(("?", "keys"))
+    pairs.extend(groups["secondary"])
+    pairs.extend(groups["destructive"])
+    pairs.extend(_no_key_pairs(screen))
     return pairs
 
 
@@ -565,7 +565,12 @@ def wrap_pairs(
     width: int = 0,
     max_rows: int = 3,
 ) -> list[list[tuple[str, str]]]:
-    """Pack whole pairs into rows that fit ``width``; never split a pair."""
+    """Pack whole pairs into rows that fit ``width``; never split a pair.
+
+    With ``max_rows`` > 0 the list is capped to that many rows.  The rows that
+    do not fit collapse into one ``+N in ?`` marker on the last row, so the
+    footer still says that ``?`` holds the rest instead of hiding keys.
+    """
     from rich.cells import cell_len
 
     items = list(pairs)
@@ -585,7 +590,27 @@ def wrap_pairs(
             continue
         rows[-1].append(pair)
         used += extra + cost
-    return rows
+    if max_rows <= 0 or len(rows) <= max_rows:
+        return rows
+    kept = rows[:max_rows]
+    dropped = sum(len(row) for row in rows[max_rows:])
+    # Fit the marker by trading the last whole pairs on the final kept row.
+    while True:
+        marker = (f"+{dropped}", "in ?")
+        line = kept[-1]
+        room = width - (cell_len("   ".join(f"{k} {w}" for k, w in line))
+                        + (3 if line else 0)
+                        + cell_len(marker[0]) + 1 + cell_len(marker[1]))
+        if room >= 0:
+            kept[-1] = [*line, marker]
+            return kept
+        if line:
+            kept[-1] = line[:-1]
+            dropped += 1
+            continue
+        # A width narrower than the marker itself: show the marker alone.
+        kept[-1] = [marker]
+        return kept
 
 
 def hint(screen: str, width: int = 0) -> str:

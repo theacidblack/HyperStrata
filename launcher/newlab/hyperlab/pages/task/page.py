@@ -14,6 +14,7 @@ from textual.widgets import Static
 from hyperlab import keymap
 from hyperlab.components import Dialog
 from hyperlab.pages.base import LabPage
+from . import intro
 from .load import LoadScreen, LoadState, load_state
 from .model import TaskModel
 from .panels.load.panel import LoadPanel
@@ -43,6 +44,14 @@ class TaskPage(LabPage):
     TaskPage LoadPanel {
         height: 1fr;
     }
+    TaskPage #task-load-panel #load-hero {
+        width: 1fr;
+        height: 1fr;
+    }
+    TaskPage #task-load-panel #load-log {
+        width: 1fr;
+        height: auto;
+    }
     """
 
     def __init__(self, model: TaskModel | None = None, **kwargs) -> None:
@@ -50,9 +59,34 @@ class TaskPage(LabPage):
         self.model = model
         self.left = False
         self.last_message = ""
+        self._anim_frame = 0
+        self._anim_timer = None
         self.stage_panel = StagePanel(id="task-stage-panel")
         self.log_panel = LogPanel(id="task-log-panel")
         self.load_panel = LoadPanel(id="task-load-panel")
+
+    def on_mount(self) -> None:
+        self._anim_timer = self.set_interval(
+            intro.ANIM_SECONDS, self._animate, name="task-anim"
+        )
+
+    def on_unmount(self) -> None:
+        if self._anim_timer is not None:
+            try:
+                self._anim_timer.stop()
+            except Exception:  # noqa: BLE001 - a dead timer is fine
+                pass
+            self._anim_timer = None
+
+    def _animate(self) -> None:
+        """Move the inline load indicator; the log and stages never per frame."""
+        if not self.load_panel.display:
+            return
+        self._anim_frame += 1
+        try:
+            self.load_panel.animate(self._anim_frame)
+        except Exception:  # noqa: BLE001 - a frame before mount is not an error
+            pass
 
     def compose(self) -> ComposeResult:
         with Horizontal(classes="page-head"):
@@ -84,7 +118,12 @@ class TaskPage(LabPage):
             self.reload()
 
     def state(self) -> LoadState:
-        return load_state(self.model)
+        elapsed = ""
+        if self.model is not None:
+            seconds = max(0, int(self.model.elapsed()))
+            minutes, secs = divmod(seconds, 60)
+            elapsed = f"{minutes}:{secs:02d}"
+        return load_state(self.model, elapsed=elapsed, tick=self._anim_frame)
 
     def reload(self) -> None:
         model = self.model

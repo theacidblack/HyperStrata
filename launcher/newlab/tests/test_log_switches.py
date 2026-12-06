@@ -163,7 +163,7 @@ def test_settings_rows_show_both_switches_off_and_their_help(tmp_path: Path) -> 
 
 def test_both_switches_off_writes_no_log_and_sets_no_env(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
-    write_settings(lab, server_log=False, engine_log=False)
+    write_settings(lab, server_log=False, engine_log=False, run_logs=False)
     svc, calls = service_with_calls(tmp_path, lab)
     result = svc.start()
     assert result.ok, result.message
@@ -252,3 +252,56 @@ def test_retention_keeps_the_newest_20_pairs_and_deletes_only_the_oldest(
     assert (logs / "notes.txt").is_file()
     assert (logs / "orphan.log").is_file()
     assert "deleted the oldest run pair (run00)" in current.read_text(encoding="utf-8")
+
+
+def test_run_logs_on_writes_the_server_file_when_server_log_is_absent(tmp_path: Path) -> None:
+    # The settings file the owner really has: run_logs true, no server_log key.
+    # Reading only server_log wrote no file at all, so no run was recorded and
+    # the Server page had nothing live to show.
+    lab = make_lab(tmp_path)
+    write_settings(lab, run_logs=True)
+    svc, calls = service_with_calls(tmp_path, lab)
+    result = svc.start()
+    assert result.ok, result.message
+    assert calls[0]["log"] == lab.lab_home / "logs" / "qwen-test.log"
+    assert (lab.lab_home / "logs" / "qwen-test.log").is_file()
+
+
+def test_an_explicit_server_log_off_wins_over_run_logs_on(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    write_settings(lab, run_logs=True, server_log=False)
+    svc, calls = service_with_calls(tmp_path, lab)
+    result = svc.start()
+    assert result.ok, result.message
+    assert calls[0]["log"] is None
+
+
+def test_live_status_is_cached_so_a_tick_does_not_block_on_http(
+    tmp_path: Path,
+) -> None:
+    # The Server page asks /status every tick.  Without a cache that is one
+    # blocking HTTP read a second; with it, one read serves the tick.
+    lab = make_lab(tmp_path)
+    write_settings(lab, server_log=True)
+    reads: list = []
+
+    def http(url, timeout):
+        reads.append(url)
+        return 200, json.dumps({"busy": True, "tokens_per_s": 42.0, "generated": 7})
+
+    svc = ServerService(
+        lab,
+        process_factory=lambda *a: FakeProcess(),
+        http=http,
+        probe=lambda port: False,
+        holder=lambda port: None,
+        clock=lambda: 1000.0,
+        python="python",
+    )
+    assert svc.start().ok
+    first = svc.live_status()
+    assert first["tokens_per_s"] == 42.0
+    assert len(reads) == 1
+    svc.live_status()
+    svc.live_status()
+    assert len(reads) == 1, "a second read inside the TTL must not hit the server"

@@ -69,7 +69,7 @@ tuning it carries; the lab's self-test fails if a created launcher drifts off it
 | `--ngram` | on | on | on | on |
 | `--ngram-guesses` | 7 | 7 | 7 | 7 |
 | `--ngram-match` | 2 | 0 | 2 | 2 |
-| sampling | 0.6 / 0.95 / 20 / 0 | 0.6 / 0.95 / 20 / 0 | 0.6 / 0.95 / 20 / 0 | 0.7 / 0.8 / 20 / 0 |
+| sampling | 0.6 / 0.95 / 20 / 0 | 1.0 / 0.95 / 20 / 0 | 1.0 / 1.0 / 0 / 0 | 1.0 / 0.95 / 20 / 0 |
 
 `--tail-skip 2` is the shipped decode lever for all four. On Qwen3.6, `--window 8` lets the pass
 write up to eight tokens, `--mtp` guesses up to three of them from the model's own block, the

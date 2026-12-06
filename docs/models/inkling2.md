@@ -277,7 +277,7 @@ Each encoder block is 25,227,264 bytes: 8,388,608 for the four attention matrice
 - Special ids: `eos_token_id` and `eot_token_id` 200006, `padding_token_id` 199999. No BOS and no EOS are added; `clean_spaces` is false.
 - Markers: `<|message_user|>`, `<|message_model|>`, `<|message_system|>`, `<|message_tool|>`, `<|content_text|>`, `<|content_xml|>`, `<|content_image|>`, `<|end_message|>`, `<|content_model_end_sampling|>`, `<|content_invoke_tool_json|>`, `<|content_invoke_tool_text|>`.
 - Traps: an unknown effort name or a value above 0.99 raises; `max` and `xhigh` both become 0.99. Tool arguments must be a parsed object, not a JSON string, or the template raises. An image is written as `<|content_image|><|unused_200054|>`. Every assistant turn ends with `<|content_model_end_sampling|>`.
-- Sampling defaults in the file: `general.sampling.temp` 1.0, `top_k` 0, `top_p` 1.0, `min_p` 0.0. The lab overrides them to 0.6 / 20 / 0.95 / 0.0.
+- Sampling defaults in the file: `general.sampling.temp` 1.0, `top_k` 0, `top_p` 1.0, `min_p` 0.0. The lab uses Unsloth's recommendation, 1.0 / 1.0 / 0 / 0.0 (temp / top_p / top_k / min_p).
 
 ## Benchmarks
 
@@ -385,8 +385,8 @@ Shipped by the new lab (`launcher/newlab/hyperlab/services/archs.py` 146-189) an
 | `--expert-swaps` | 64 | the shared default |
 | `--prompt-batch` | 1024 | prompt tokens one eval takes; the window ring is `1024 + this` |
 | `--batch` | 0 | single sequence; any other value is refused |
-| temperature | 0.6 | lab default (the file says 1.0) |
-| top_p / top_k / min_p | 0.95 / 20 / 0.0 | lab defaults |
+| temperature | 1.0 | Unsloth recommendation (the file agrees) |
+| top_p / top_k / min_p | 1.0 / 0 / 0.0 | Unsloth recommendation (top_k 0 = off) |
 | presence | 0.0 | lab default |
 
 Measured knobs:

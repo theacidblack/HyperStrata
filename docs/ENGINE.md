@@ -42,9 +42,12 @@ Two checks warn and let the load continue:
 A mixture-of-experts model is larger than an 8 GB card. The engine splits it.
 
 - The dense weights and a cache of routed experts live in VRAM.
-- The other routed experts live in system RAM.
+- The other routed experts stay in the file mapping. The ones used, or likely to be used,
+  are held in RAM; an expert with no use rating (an outsider) is never pinned, so it costs
+  no RAM until a token routes to it.
 - `--ram-experts-mib N` reserves N MiB of RAM for those experts during answers.
-  `-1` keeps all of them.
+  A negative value is the adaptive hold: the most used experts first, up to the free RAM
+  above a 1 GiB floor (the whole outside set is never pinned past the PC's RAM).
 - `--expert-swaps N` moves experts that a token keeps using into VRAM, in place of cached ones
   it uses less.
 - `--tail-skip N` leaves out an expert that every token of a window ranks below place N. The

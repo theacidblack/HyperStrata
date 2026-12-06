@@ -222,7 +222,7 @@ Traps:
   message, or at the end when every message is a system message.
 - 149,744 merges against 150,144 tokens leaves 400 tokens no merge builds; they must arrive as ids.
 - The header declares its own sampling, temp 1.0, `top_k` 20, `top_p` 0.95. The shipped launcher row
-  uses 0.6 / 0.95 / 20 / 0; the file's numbers describe the file, not a rule.
+  now uses the same 1.0 / 0.95 / 20 / 0, which is also Recursive's and Unsloth's recommendation.
 - The output head has 150,144 rows, one for each token id. There is no unused tail to mask.
 
 ## Benchmarks
@@ -277,7 +277,7 @@ Shipped settings for this family, from the canonical launcher row (`dev/docs/LAU
 | `--draft` | off | no draft head exists for this arch |
 | `--mtp` | off | no nextn block in the file |
 | `--ngram` | on, 7 guesses, match 0 | the repeat lookup, independent of any block |
-| sampling | 0.6 / 0.95 / 20 / 0 | the launcher row, `LAUNCHERS.md:71` |
+| sampling | 1.0 / 0.95 / 20 / 0 | the launcher row, `LAUNCHERS.md:72` |
 
 Flag rules that matter here (`dev/docs/LAUNCHERS.md:147-175`):
 

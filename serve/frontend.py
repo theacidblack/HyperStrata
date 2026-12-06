@@ -1081,6 +1081,7 @@ class OutputParser:
         self.pending: list[list] = []
         self.rescued = 0             # calls delivered from the reasoning
         self.refused = 0             # declared calls kept as reasoning text (quoted, or the turn was cut)
+        self.turn_end = False        # a complete <tool_call> block with no call: the server ends the turn
         self.fence, self.line, self.ticks = "", "", 0
         # recover (opt-in, the config's "tool_call_recovery"): a declared tool's call written next to the template's
         # form is the call - `<parameter=NAME>` as the opener, JSON inside <tool_call>, a bare <function=NAME> at the
@@ -1370,6 +1371,8 @@ class OutputParser:
         return best
 
     def feed(self, delta: str) -> list[Event]:
+        if self.turn_end:
+            return []
         self.buf += delta
         out: list[Event] = []
         while True:
@@ -1538,6 +1541,40 @@ class OutputParser:
                     continue
                 if kind == "wait":
                     after = ""
+                alt_form = after.startswith(PARAM_START) or after.startswith("{") or after.startswith("```")
+                close = self.buf.find(CALL_END, i + len(CALL_START))
+                nested = self.buf.find(CALL_START, i + len(CALL_START))
+                if nested >= 0 and (close < 0 or nested < close):
+                    # another <tool_call> before any closer: this one is prose that names the tag, as before
+                    out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
+                    self.buf = self.buf[i + len(CALL_START):]
+                    continue
+                if (after and not after.startswith(FUNC_START) and not FUNC_START.startswith(after)
+                        and not alt_form):
+                    if close >= 0:
+                        # A complete <tool_call>...</tool_call> with no <function=NAME> (a malformed call, as
+                        # "<=name>" from a cut tag) ends the turn: it is never streamed as chat text (W1.1).
+                        j = i
+                        while j > 0 and self.buf[j - 1] == "\n":
+                            j -= 1
+                        if j > 0:
+                            out.append(Event("content", self._track(self.buf[:j])))
+                        bad = self.buf[i:close + len(CALL_END)]
+                        self.buf = ""
+                        self.turn_end = True
+                        print(f"[hyper] malformed tool call block (no <function=NAME>) ended the turn: "
+                              f"{' '.join(bad.split())[:120]!r}", flush=True)
+                        return out
+                    if len(self.buf) - i <= RCALL_MAX:
+                        # No closer yet: hold the wrapper until its </tool_call> arrives (then end the turn) or
+                        # the reply ends (then finish() puts it out as content, as before).
+                        j = i
+                        while j > 0 and self.buf[j - 1] == "\n":
+                            j -= 1
+                        if j > 0:
+                            out.append(Event("content", self._track(self.buf[:j])))
+                        self.buf = self.buf[j:]
+                        return out
                 if after and not after.startswith(FUNC_START) and not FUNC_START.startswith(after):
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
                     self.buf = self.buf[i + len(CALL_START):]
@@ -1677,6 +1714,15 @@ class OutputParser:
             self._reset_scan()
             self.state = "content"
             return [Event("content", self._track(body if bare else CALL_START + body + CALL_END))]
+        if self.schemas and call.name not in self.schemas:
+            # The model invented a tool the request never declared: not a call, and the turn ends (W1.1).
+            self._reset_scan()
+            self.state, self.lead = "content", True
+            self.turn_end = True
+            self.buf = ""
+            print(f"[hyper] tool call named an unknown tool ({call.name!r}) ended the turn: it is not in this "
+                  f"request's tools", flush=True)
+            return []
         if self.scall is not None:
             call.id = self.scall.id
         self._reset_scan()

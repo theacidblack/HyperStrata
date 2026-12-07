@@ -170,7 +170,7 @@ class RefusalTests(unittest.TestCase):
             model.write_text("x")
             old_status = AG.git_status_hyper
             old_stale = AG.stale_binary
-            AG.git_status_hyper = lambda repo: " M src/hyper/arch/qwen35/qwen35.cpp\n"
+            AG.git_status_hyper = lambda repo: " M src/hyper/arch/qwen35/model/qwen35.cpp\n"
             AG.stale_binary = lambda b, s: (False, "fresh")
             try:
                 args = AG.argparse.Namespace(
@@ -390,17 +390,17 @@ class BestTests(unittest.TestCase):
 
 
 class DirtyTests(unittest.TestCase):
-    STATUS = (" M src/hyper/arch/qwen35/qwen35.cpp\n"
-              "?? src/hyper/arch/qwen4/qwen4.cpp\n"
+    STATUS = (" M src/hyper/arch/qwen35/model/qwen35.cpp\n"
+              "?? src/hyper/arch/qwen4/model/qwen4.cpp\n"
               " M src/hyper/kernels.cu\n"
               " M src/hyper/arch/qwen35/AGENTS.md\n"
               " M serve/server.py\n")
 
     def test_arch_gets_own_and_shared_not_other_arch(self):
         got = AG.dirty_for_arch(self.STATUS, "qwen35")
-        self.assertIn("src/hyper/arch/qwen35/qwen35.cpp", got)
+        self.assertIn("src/hyper/arch/qwen35/model/qwen35.cpp", got)
         self.assertIn("src/hyper/kernels.cu", got)
-        self.assertNotIn("src/hyper/arch/qwen4/qwen4.cpp", got)
+        self.assertNotIn("src/hyper/arch/qwen4/model/qwen4.cpp", got)
         self.assertNotIn("serve/server.py", got)
         self.assertNotIn("src/hyper/arch/qwen35/AGENTS.md", got)
 
@@ -410,18 +410,18 @@ class DirtyTests(unittest.TestCase):
 
 class SharedChangedTests(unittest.TestCase):
     CMAKE = """
-    add_executable(hyper src/hyper/shell/main.cpp src/hyper/arch/qwen35/engine.cpp
-                            src/hyper/arch/qwen35/qwen35.cpp src/hyper/arch/flint/flint.cpp
-                            src/hyper/arch/inkling2/inkling2.cpp src/hyper/arch/inkling2/inkling2.cu
-                            src/hyper/arch/qwen4/qwen4.cpp src/hyper/arch/qwen4/qwen4_qsa.cu
+    add_executable(hyper src/hyper/shell/main.cpp src/hyper/arch/qwen35/runtime/engine.cpp
+                            src/hyper/arch/qwen35/model/qwen35.cpp src/hyper/arch/flint/model/flint.cpp
+                            src/hyper/arch/inkling2/model/inkling2.cpp src/hyper/arch/inkling2/model/inkling2.cu
+                            src/hyper/arch/qwen4/model/qwen4.cpp src/hyper/arch/qwen4/attention/qwen4_qsa.cu
                             src/hyper/kernels.cu src/core/conversation.cpp)
     add_executable(other src/other/ignored.cpp)
     """
 
     def test_source_list_parser(self):
         sources = AG.parse_hyper_sources(self.CMAKE)
-        self.assertIn("src/hyper/arch/qwen35/engine.cpp", sources)
-        self.assertIn("src/hyper/arch/qwen4/qwen4_qsa.cu", sources)
+        self.assertIn("src/hyper/arch/qwen35/runtime/engine.cpp", sources)
+        self.assertIn("src/hyper/arch/qwen4/attention/qwen4_qsa.cu", sources)
         self.assertNotIn("src/other/ignored.cpp", sources)
 
     def test_shared_file_marks_all_four(self):
@@ -433,8 +433,8 @@ class SharedChangedTests(unittest.TestCase):
 
     def test_arch_file_marks_one(self):
         sources = AG.parse_hyper_sources(self.CMAKE)
-        need, _unknown = AG.map_shared_changes(["src/hyper/arch/qwen4/qwen4_qsa.cu"], sources)
-        self.assertIn("src/hyper/arch/qwen4/qwen4_qsa.cu", need["qwen4"])
+        need, _unknown = AG.map_shared_changes(["src/hyper/arch/qwen4/attention/qwen4_qsa.cu"], sources)
+        self.assertIn("src/hyper/arch/qwen4/attention/qwen4_qsa.cu", need["qwen4"])
         self.assertEqual(need["qwen35"], [])
         self.assertEqual(need["flint"], [])
         self.assertEqual(need["inkling2"], [])

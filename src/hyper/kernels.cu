@@ -5,7 +5,7 @@
 #include "hyper/core/gpu_tier.hpp"
 #include "hyper/kernels/dp4a.hpp"
 #ifdef HYPER_GDN_MMA
-#include "gdn_mma.hpp"
+#include "hyper/kernels/gdn_mma.hpp"
 #include "hyper/kernels/gdn_mma_policy.hpp"
 #endif
 

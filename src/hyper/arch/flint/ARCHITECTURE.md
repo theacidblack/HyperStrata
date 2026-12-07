@@ -6,9 +6,9 @@ Options and memory placement belong to [ENGINE.md](../../../../docs/ENGINE.md).
 Container rules are in [AGENTS.md](AGENTS.md).
 
 Paths below are relative to this folder. `kernels/kernels.cu`, `kernels/fwht.cu`,
-`kernels/mmq*.cu` and the `kernels/gdn_mma*` files are copies of shared primitives;
-in the current milestone the parent compiles each once in `hyper_engine`
-and `hyper_mmq`, and this folder's `CMakeLists.txt` compiles no `.cu`.
+`kernels/mmq*.cu` and the `kernels/gdn_mma*` files are copies of shared primitives
+compiled here, per engine, by the parent's `hyper_flint` wrapper target from
+`BUILD.txt`. There is no `CMakeLists.txt` in this folder.
 
 ## 1. Where it sits
 
@@ -27,10 +27,11 @@ The virtual set this unit overrides:
 
 ## 2. Entry points and load order
 
-1. `load_geometry()` calls the shared `load_shape()`, then checks the two
-   Inkling 2 flags, the head geometry, the window, both per-layer flag arrays,
-   the gate function, the dense prefix, the expert-weight rules, the rope width
-   and base, and sets the clamps and the half-sum guard.
+1. `load_geometry()` calls the shared `load_shape()`, then checks the head geometry
+   and KV width, the `--kv-rotate` head width, the window, both per-layer flag
+   arrays, the gate function, the dense prefix, the expert-weight rules, the rope
+   width and base, and sets the clamps and the half-sum guard. It ends by applying
+   the metadata rules in `runtime/meta_policy.hpp`.
 2. `load_layer(il)` reads the two layer flags, uploads the attention weights,
    both norms and the sinks, then either the dense FFN or the routed and shared
    experts. It runs twice per layer: pass 0 only sizes the arena, pass 1 fills
@@ -96,7 +97,7 @@ Scratch holds `rows_` rows:
 | `attend_batch` | `kernels/kernels.cu` | attention for a prompt batch |
 | `fwht_rows` | `kernels/fwht.cu` | the output-side Hadamard under `--kv-rotate` |
 | `route_rows` | `kernels/kernels.cu` | the card-side router, with the layer bias |
-| `native_add_rms_norm_q8_1` | `src/kernels/cuda/native_mmvq.cu` | fused residual add, norm and q8_1 |
+| `native_add_rms_norm_q8_1` | `kernels/native_mmvq.cu` | fused residual add, norm and q8_1 |
 | `rms_norm`, `swiglu_clamp`, `axpy` | `kernels/kernels.cu` | output norm, SwiGLU, residual |
 | `Engine::lin` | `runtime/engine.cpp` | every weight-times-row product |
 
@@ -152,13 +153,11 @@ attention sized to the row's window. `--batch` takes this path.
 | `--kv-rotate` | on in the shipped row | one Hadamard transform a head; needs a 64, 128 or 256 wide head |
 | `--max-context` | 8192 engine default; 131072 shipped | tokens the caches hold; also sizes `ring_`, `chunk_` and `score_` |
 | `--prompt-batch` | 1024 | `rows_`; sizes the ring (`window_ + rows_`) and the scratch |
-| `--attn-requant` | unset | refused: Inkling 2 only |
-| `--loop-bf16` | unset | refused: Inkling 2 only |
 
-Shipped host settings that shape a Flint run: `--window 1`, `--draft off`,
-`--mtp off`, `--tail-skip 2`, `--expert-swaps 64`, `--expert-policy adaptive`,
-`--vram-reserve-mib auto`, `--threads auto`, `--ram-experts-mib -1`, `--ngram on`
-with 7 guesses. Sampling lives in the config's `sampling` block.
+Engine defaults that shape a Flint run: `--expert-swaps` 64, `stage_ahead`
+1024 tokens, `--vram-reserve-mib` auto (`-1`), `--tail-skip` off, `--ram-experts-mib`
+auto (`-2`). The lab run config sets the rest (window, draft, mtp, threads, ngram,
+sampling); those settings belong to the lab, not to this folder.
 
 `model/flint.cpp` and `flint.hpp` read no environment variable. Shared code that can
 still affect a Flint run: the `HYPER_STAGE_INFO`, `HYPER_STAGE_LOG` and
@@ -172,8 +171,6 @@ At load, each is one sentence naming the cause:
 
 | condition | message |
 | --- | --- |
-| `--attn-requant` given | `--attn-requant applies to Inkling 2 only; Flint does not read it` |
-| `--loop-bf16` given | `--loop-bf16 applies to Inkling 2 only; Flint does not read it` |
 | missing metadata key | `unsupported model: <key>` |
 | head count, KV count, or a head count above 256 | `unsupported model: bad attention.head_count(_kv)` |
 | keys and values of different widths | `unsupported model: the keys and values have different widths` |
@@ -208,4 +205,5 @@ arithmetic from the loader.
 - Model page: [flint.md](../../../../docs/models/flint.md).
 - Engine-wide rules: [ENGINE.md](../../../../docs/ENGINE.md).
 - Container rules and the trap list: [AGENTS.md](AGENTS.md).
-- Kernel declarations: `include/hyper/hyper/kernels.hpp` and `fattn.hpp`.
+- Kernel declarations: `kernels/kernels.hpp`, `kernels/mmq.hpp`,
+  `kernels/native_mmvq.hpp` and `kernels/fwht.hpp`.

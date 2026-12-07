@@ -6,10 +6,26 @@ Options and memory placement belong to [ENGINE.md](../../../../docs/ENGINE.md).
 Container rules are in [AGENTS.md](AGENTS.md).
 
 Paths below without a directory are in this container; the module each file lives
-in is the table in [FILES.md](FILES.md). `kernels/kernels.cu`, `kernels/fwht.cu`,
-`kernels/mmq*.cu` and `attention/fattn.cu` are copies of shared primitives; in the
-current milestone the parent compiles each once in `hyper_engine` and
-`hyper_mmq`.
+in is the table in [FILES.md](FILES.md). The parent builds this container as
+`hyper_qwen35` from the generated wrappers, one per source in `BUILD.txt`; the
+`kernels/` and `attention/` copies here are the ones compiled into that unit.
+
+## 0. Module boundaries and data flow
+
+| module | owns | may be called from |
+| --- | --- | --- |
+| `model/` | the `Qwen35` unit, geometry gates, scratch arena, GDN opt-in | `runtime/` |
+| `runtime/` | the host frame, entry point, engine interface, policies | the host only (`main.cpp`) |
+| `kernels/` | CUDA primitives, MMQ, IQ, GDN MMA | `model/`, `runtime/` |
+| `attention/` | flash attention and the decode launchers | `model/`, the two host tests |
+| `experts/` | CPU experts and the staging path | `runtime/` |
+| `cache/`, `drafter/`, `vision/`, `platform/` | their named subsystem | `runtime/`, `model/` |
+| `artifact/`, `core/`, `spec/`, `shell/` | headers only: GGUF, geometry and lane facts, interfaces, wrapper prelude | any module |
+
+Data flow, one direction: the host opens the GGUF through `artifact/`, the unit
+checks geometry and metadata, loads blocks into `model/`, and each layer calls
+`kernels/` / `attention/` and returns rows to the host. No module reaches back
+into `runtime/`; the only door out of the container is the `Engine` interface.
 
 ## 1. Where it sits
 
@@ -97,14 +113,15 @@ gate).
 
 ## 4. Kernel inventory
 
-The unit has no kernels of its own. It sequences these.
+The `Qwen35` class has no kernels of its own. It sequences the files this
+engine compiles:
 
 | file | functions | used for |
 | --- | --- | --- |
 | `kernels.cu` | `head_norm_rope`, `conv4_silu`, `gdn_step`, `mul_sigmoid`, `store_q4*`, `store_q8*`, `store_f16*`, `swiglu_clamp`, `route_rows`, `coreset_mask`, `conv4_block_silu`, `gdn_block` | the Qwen3.6 layer path |
-| `src/kernels/cuda/native_mmvq.cu` | `native_add_rms_norm_q8_1`, `native_quantize_q8_1` | the fused residual add and norm |
-| `fattn.cu` | `fattn_*`, `fdec_*` | prompt-batch and decode attention |
-| `src/kernels/cuda/gdn_mma.cu` | `gdn_mma_available`, `gdn_mma_step` | the opt-in chunked GDN prefill |
+| `kernels/native_mmvq.cu` | `native_add_rms_norm_q8_1`, `native_quantize_q8_1` | the fused residual add and norm |
+| `attention/fattn.cu` | `fattn_*`, `fdec_*` | prompt-batch and decode attention |
+| `kernels/gdn_mma.cu` | `gdn_mma_available`, `gdn_mma_step` | the opt-in chunked GDN prefill |
 | `engine.cpp` | `lin`, `attend`, `attend_batch` | projections and the attention fallback |
 
 ## 5. Decode and prefill
@@ -142,11 +159,10 @@ below it, a decode step.
 | `--ngram*` | on, 7 guesses, match 3 | repeat lookup |
 | `--tail-skip N` | 2 shipped | drop a below-place expert only when it would come from the CPU |
 | `HYPER_SSM_A_SIGN` | unset: from the arch string | `normal` or `flipped`; any other value is refused |
-| `HYPER_GDN_MMA` | unset/0: off | `1` offers the chunked GDN prefill when the build has it |
+| `HYPER_GDN_MMA` | unset/0: off | `1` offers the chunked GDN prefill when the build has it (`HYPER_GDN_MMA=1` is also the build definition) |
 | `HYPER_FATTN` | unset: on where it fits | `0` never uses the prompt flash kernel |
 | `HYPER_FATTN_Q4` | unset: on | `0` sends a q4_0 prompt batch back to `attend_batch` |
 | `HYPER_FDEC` | unset: on from 4096 positions | `0` never; `1` from the first position |
-| `HYPER_GDN_MMA` | build flag | compiles the GDN MMA path |
 
 ## 7. Refusals
 
@@ -193,4 +209,4 @@ arithmetic from the loader, not measurements.
 - Options, memory placement, KV table, MTP flags:
   [ENGINE.md](../../../../docs/ENGINE.md).
 - Container rules and the trap list: [AGENTS.md](AGENTS.md).
-- Kernel declarations: `include/hyper/hyper/kernels.hpp` and `fattn.hpp`.
+- Kernel declarations: `kernels/kernels.hpp` and `attention/fattn.hpp`.

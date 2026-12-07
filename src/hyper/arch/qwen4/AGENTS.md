@@ -2,8 +2,8 @@
 
 This is the rule sheet for the Qwen4 unit in this folder. The code is here, not
 in `src/hyper/`; the parent build compiles it through the generated wrappers in
-`src/hyper/shell/gen/qwen4/`, and the `CMakeLists.txt` here is not added by the
-parent.
+`src/hyper/shell/gen/qwen4/` into the `hyper_qwen4` library, and this folder
+carries no `CMakeLists.txt` of its own.
 
 Qwen4 is the primary model from 2026-12-04 (owner order). Read this page before
 touching the unit. Every number below came from a recorded run; none is invented
@@ -25,7 +25,7 @@ The unit owns:
 | fused GDN step | `gdn/qwen4_gdn.cu`, `gdn/qwen4_gdn.hpp` |
 | MTP packaging | `drafter/qwen4_mtp.cu`, `drafter/qwen4_mtp.hpp` |
 | shared expert, profiler, replay | `experts/qwen4_shexp.cu`, `experts/qwen4_shexp.hpp`, `model/qwen4_profile.cpp`, `model/qwen4_profile.hpp`, `model/qwen4_replay.hpp` |
-| tests | the four `qwen4_*_test.cu` under `tests/model/`, plus the host tests under `tests/core/` |
+| tests | the four `qwen4_*_test.cu` plus the two header-only host tests under `tests/model/`, the three quant tests under `tests/kernels/`, and the host and tool tests under `tests/host/` and `tests/tools/` |
 
 Rules:
 
@@ -44,21 +44,21 @@ still runs, and still answers, wrongly.
 
 | # | trait | exact fact | where it is pinned |
 | --- | --- | --- | --- |
-| 1 | GDN output gate | `sigmoid(z)`, never `z * sigmoid(z)` or SiLU. `z` is the last 4096 columns of `attn_qkv_gate`. The unit calls the shared `gdn_step` with a gate of 1, divides out `silu(1) = 0.7310585786300049`, then multiplies by `sigmoid(z)` | `model/qwen4.cpp` 206-208, 613-617; `model/qwen4_math.hpp` 4-23; `qwen4_gdn_math_test` |
-| 2 | state decay | `ssm_a` is already `-exp(A_log)` in the file. Multiply and exponentiate once; do not negate or exponentiate again | `model/qwen4.cpp` 209-210; `qwen4_gdn_math_test` |
-| 3 | attention query | `attn_q.weight` is `[q(256) \| gate(256)]` interleaved per head, 16 heads, 8192 wide. Head `h` is q at `h*512 + 0..255`, gate at `h*512 + 256..511`; the output gate is `sigmoid`, applied at stride 512 | `model/qwen4.cpp` 216-217, 671 |
-| 4 | hyper-connection gamma | stored folded as `1 + w`. The stored F32 value is the multiplier; do not add 1. `blk.0.hc_attn_norm` mean 0.9396, `output_hc_norm` mean 3.3672 | `hyper_connections/qwen4_hc.hpp` 7; `qwen4_hc_math_test` |
-| 5 | hyper-connection collapse and re-attach | branch input is the mean over the 4 streams, `h0 = (1/4) * sum_s sigmoid(G[s]) * Xh[s]`; write-back is `X + b*h` with `b = 2*sigmoid(z/4)`, one `b` a stream. The mix is scaled by `1/4` on both paths; the carry is identity with no cross-stream matrix | `hyper_connections/qwen4_hc.hpp` 8-13, 33-50; `qwen4_hc_math_test` |
-| 6 | QSA key pooling | a block key is the mean of its 4 raw keys taken BEFORE RMSNorm and BEFORE RoPE, then rotated at the block's first position `4b` | `attention/qwen4_qsa.hpp` 8-12, 99-112; `qwen4_qsa_test` |
-| 7 | QSA score | unweighted rectified sum: `(1/sqrt(128)) * sum_h ReLU(q_idx[i,h] . kbar_b)`. No learned head weight, no softmax, no output projection | `attention/qwen4_qsa.hpp` 114-120; `qwen4_qsa_test` |
-| 8 | QSA selection | top 512 complete blocks (2048 tokens at ratio 4) plus the trailing incomplete block, always. No sink block, no local window; below 2049 positions every block is selected | `attention/qwen4_qsa.hpp` 12-13, 51-52; `model/qwen4.cpp` 653-660 |
-| 9 | compression ratio | `compress_ratios = 4` pools indexer keys only. The attention KV stays one K+V row a token | `attention/qwen4_qsa.hpp` 13-14; `model/qwen4.cpp` 327-338 |
-| 10 | block 40 | the MTP block, not a trunk layer. The block is optional: a 40-block file with no nextn block loads trunk-only with the drafter off (`plan_nextn`). When present, `n_layer = block_count - nextn_predict_layers = 40`; block 40 has its own attention, MoE, hyper-connections and six `nextn.*` tensors, and must never enter the trunk loop | `qwen4.hpp` 35-38; `model/qwen4_layout.hpp:plan_nextn`; `model/qwen4.cpp` 243-251, 1063-1066 |
-| 11 | indexer RoPE pairing | the indexer query and pooled block key rotate with qwen4's rope type, pairing value `p` with `p + rotary/2`. An interleaved `(2p, 2p+1)` rotation keeps the same angles, so the error hides below 2049 positions | `attention/qwen4_qsa.hpp` 70-82; `qwen4_qsa_test` |
+| 1 | GDN output gate | `sigmoid(z)`, never `z * sigmoid(z)` or SiLU. `z` is the last 4096 columns of `attn_qkv_gate`. The unit calls the shared `gdn_step` with a gate of 1, divides out `silu(1) = 0.7310585786300049`, then multiplies by `sigmoid(z)` | `model/qwen4.cpp` (the GDN block); `model/qwen4_math.hpp` (the host rule); `qwen4_gdn_math_test` |
+| 2 | state decay | `ssm_a` is already `-exp(A_log)` in the file. Multiply and exponentiate once; do not negate or exponentiate again | `model/qwen4.cpp` (the state decay); `qwen4_gdn_math_test` |
+| 3 | attention query | `attn_q.weight` is `[q(256) \| gate(256)]` interleaved per head, 16 heads, 8192 wide. Head `h` is q at `h*512 + 0..255`, gate at `h*512 + 256..511`; the output gate is `sigmoid`, applied at stride 512 | `model/qwen4.cpp` (the query/gate split and its output gate) |
+| 4 | hyper-connection gamma | stored folded as `1 + w`. The stored F32 value is the multiplier; do not add 1. `blk.0.hc_attn_norm` mean 0.9396, `output_hc_norm` mean 3.3672 | `hyper_connections/qwen4_hc.hpp` (the folded-gamma note); `qwen4_hc_math_test` |
+| 5 | hyper-connection collapse and re-attach | branch input is the mean over the 4 streams, `h0 = (1/4) * sum_s sigmoid(G[s]) * Xh[s]`; write-back is `X + b*h` with `b = 2*sigmoid(z/4)`, one `b` a stream. The mix is scaled by `1/4` on both paths; the carry is identity with no cross-stream matrix | `hyper_connections/qwen4_hc.hpp` (collapse and re-attach); `qwen4_hc_math_test` |
+| 6 | QSA key pooling | a block key is the mean of its 4 raw keys taken BEFORE RMSNorm and BEFORE RoPE, then rotated at the block's first position `4b` | `attention/qwen4_qsa.hpp` (the pooling note); `qwen4_qsa_test` |
+| 7 | QSA score | unweighted rectified sum: `(1/sqrt(128)) * sum_h ReLU(q_idx[i,h] . kbar_b)`. No learned head weight, no softmax, no output projection | `attention/qwen4_qsa.hpp` (the score note); `qwen4_qsa_test` |
+| 8 | QSA selection | top 512 complete blocks (2048 tokens at ratio 4) plus the trailing incomplete block, always. No sink block, no local window; below 2049 positions every block is selected | `attention/qwen4_qsa.hpp` (`kQsaTopBlocks`, the selection note); `model/qwen4.cpp` (the selection call); `qwen4_qsa_test` |
+| 9 | compression ratio | `compress_ratios = 4` pools indexer keys only. The attention KV stays one K+V row a token | `attention/qwen4_qsa.hpp` (`kQsaRatio`); `model/qwen4.cpp` (the layout read) |
+| 10 | block 40 | the MTP block, not a trunk layer. The block is optional: a 40-block file with no nextn block loads trunk-only with the drafter off (`plan_nextn`). When present, `n_layer = block_count - nextn_predict_layers = 40`; block 40 has its own attention, MoE, hyper-connections and six `nextn.*` tensors, and must never enter the trunk loop | `qwen4.hpp` (the block table); `model/qwen4_layout.hpp` (`plan_nextn`); `model/qwen4.cpp` (block 40) |
+| 11 | indexer RoPE pairing | the indexer query and pooled block key rotate with qwen4's rope type, pairing value `p` with `p + rotary/2`. An interleaved `(2p, 2p+1)` rotation keeps the same angles, so the error hides below 2049 positions | `attention/qwen4_qsa.hpp` (the RoPE pairing note); `qwen4_qsa_test` |
 | 12 | indexer cache lifetime | the indexer cache tracks the attention cache cell for cell: one raw 128-value key a token, one pooled key a block. It is part of a saved conversation | `attention/qwen4_qsa.hpp`; the session save and load paths |
-| 13 | block 40 attention | the reference block 40 is a QSA layer with its own indexer, not a dense layer | `model/qwen4.cpp` 651-657 |
-| 14 | KV format and QSA | only q4_0 has the fused sparse attention path. q8_0 and fp16 have no sparse kernel, so above the QSA budget they must be refused by name | `model/qwen4.cpp` 655-657; `attention/qwen4_attend_mask.cu` |
-| 15 | MTP input and kept rows | block 40's input copy takes the same event guard as the base draft path, and the drafter's row count never exceeds the rows actually kept | `model/qwen4.cpp` 1041-1066 |
+| 13 | block 40 attention | the reference block 40 is a QSA layer with its own indexer, not a dense layer | `model/qwen4.cpp` (block 40 runs the same selection rule) |
+| 14 | KV format and QSA | only q4_0 has the fused sparse attention path. q8_0 and fp16 have no sparse kernel, so above the QSA budget they must be refused by name | `model/qwen4.cpp` (the KV refusal); `attention/qwen4_attend_mask.cu` |
+| 15 | MTP input and kept rows | block 40's input copy takes the same event guard as the base draft path, and the drafter's row count never exceeds the rows actually kept | `model/qwen4.cpp` (the MTP input guard) |
 
 Two more, easy to miss:
 
@@ -134,10 +134,12 @@ everything else free. A six-thread expert-path measurement is PENDING.
 
 ## 6. Forbidden
 
-- No constant from the 2560-wide Qwen3.8-Flash-Next sibling: no 2560 embedding,
+- No constant from the 2560-wide Flash-Next sibling: no 2560 embedding,
   160-wide PLE head, 320,001,536 rows, 90-byte rows, or 48 blocks.
 - No borrowed sibling kernels. The inherited `ple_reader`, `idx_pool_kernel`,
   `gr.cu` and the Flash-Next MTP code are not this model.
+  (Both lines name a sibling because a copy of its constants loads, runs and
+  answers wrongly; the origin is recorded in `PROVENANCE.md`.)
 - No edit to another arch's unit, defaults, tests or registry row.
 - No lowering of the context. 131072 is the shipped run; 1M is capability, not
   target, on this 8 GB card.
@@ -145,8 +147,8 @@ everything else free. A six-thread expert-path measurement is PENDING.
 - No new resident copy of the n-gram table, in RAM or VRAM.
 - No silent fallback that changes the model. A KV format without the sparse
   kernel is refused by name, and a missing tensor fails the load.
-- No editing this folder's `CMakeLists.txt` as part of a code change; it is
-  inert until the parent wires it in.
+- No adding a `CMakeLists.txt` to this folder. The parent builds it from
+  `BUILD.txt` through the generated wrappers; a second target list would drift.
 
 ## 7. Definition of done
 
@@ -199,17 +201,17 @@ port, not a flag.
 
 | fact | value | source |
 | --- | --- | --- |
-| trunk blocks / MTP | 40 trunk + block 40 (MTP), never in the trunk loop | `model/qwen4_layout.hpp:22,61`; `model/qwen4.cpp:117` |
-| hidden width | 2048 | `model/qwen4_layout.hpp:24,173` |
-| attention | 16 Q heads, head/value 256, rot 64, rope base 1e7, sections 11/11/10/0 | `model/qwen4_layout.hpp:25-30,180-200` |
-| QSA indexer | MQA, 128-wide, top-k 2048 tokens (512 blocks at ratio 4) | `model/qwen4_layout.hpp:50,278`; `attention/qwen4_qsa.hpp:8-13` |
-| MoE | 256 experts, 8 routed + 1 shared | `model/qwen4_layout.hpp:33,34,209-211` |
-| GDN | 32 V heads, 16 QK, head 128; gate is `sigmoid(z)` | `model/qwen4.cpp:206-210`; `model/qwen4_math.hpp:4-23` |
-| hyper-connections | 4 streams, low rank 256 | `model/qwen4_layout.hpp:47,272` |
-| PLE table | 160,003,584 rows x 128, 11,520,258,048 bytes | `model/qwen4.cpp:1366`; `qwen4.hpp:226` |
-| KV default | q4_0; q8_0 and fp16 opt-in only | `model/qwen4.cpp:382` |
-| context | 1,048,576 in the file; 131072 is the shipped run | `model/qwen4_layout.hpp:23`; `ARCHITECTURE.md:55` |
-| MTP count | 0 or 1 nextn block; absent loads trunk-only with the drafter off | `model/qwen4_layout.hpp:plan_nextn` |
+| trunk blocks / MTP | 40 trunk + block 40 (MTP), never in the trunk loop | `model/qwen4_layout.hpp` (the 40-block check); `model/qwen4.cpp` (the block loop) |
+| hidden width | 2048 | `model/qwen4_layout.hpp` (`Qwen4Shape`) |
+| attention | 16 Q heads, head/value 256, rot 64, rope base 1e7, sections 11/11/10/0 | `model/qwen4_layout.hpp` (the remaining shape keys) |
+| QSA indexer | MQA, 128-wide, top-k 2048 tokens (512 blocks at ratio 4) | `model/qwen4_layout.hpp` (the indexer keys); `attention/qwen4_qsa.hpp` (the geometry constants) |
+| MoE | 256 experts, 8 routed + 1 shared | `model/qwen4_layout.hpp` (the expert keys) |
+| GDN | 32 V heads, 16 QK, head 128; gate is `sigmoid(z)` | `model/qwen4.cpp` (the GDN block); `model/qwen4_math.hpp` |
+| hyper-connections | 4 streams, low rank 256 | `model/qwen4_layout.hpp` (the hc keys) |
+| PLE table | 160,003,584 rows x 128, 11,520,258,048 bytes | `model/qwen4_layout.hpp` (`kPleTableRows`); `model/qwen4.cpp` (the tensor lookup); `qwen4.hpp` (the block table) |
+| KV default | q4_0; q8_0 and fp16 opt-in only | `model/qwen4.cpp` (the KV default) |
+| context | 1,048,576 in the file; 131072 is the shipped run | `model/qwen4_layout.hpp` (`context_length`); `ARCHITECTURE.md` section 2 |
+| MTP count | 0 or 1 nextn block; absent loads trunk-only with the drafter off | `model/qwen4_layout.hpp` (`plan_nextn`) |
 
 Do not break: the GDN gate, the folded hyper-connection gamma, QSA pool-before-norm,
 block 40 outside the trunk, and the PLE streaming rule. They are section 2 and
@@ -221,13 +223,16 @@ section 3.
 its published-file survey are the only places a type is declared supported.
 
 - A type change edits `SUPPORT.md` in the same change. Code without the row is not
-  support; a row without a lane load record is a claim, not support (`SUPPORT.md:6`).
-- Types are never narrowed (`SUPPORT.md:11`). Every type another arch keeps is
-  compiled here, and NVFP4 stays on every arch for RTX 50 users (`SUPPORT.md:19,42`).
+  support; a row without a lane load record is a claim, not support (`SUPPORT.md`,
+  the evidence rule).
+- Types are never narrowed (`SUPPORT.md`, the rule list). Every type another arch
+  keeps is compiled here, and NVFP4 stays on every arch for RTX 50 users
+  (`SUPPORT.md`, the native table).
 - A 35B file that must be requantized to BF16 at load is REFUSED for the user, not
-  "converted" (`SUPPORT.md:12-13`). Say so; do not count it as coverage.
+  "converted" (`SUPPORT.md`, the requant/refusal table). Say so; do not count it as
+  coverage.
 - Dispatch rows and byte sizes are proven by `tests/kernels/quant_rows_test.cpp`;
-  arithmetic parity is PENDING (`SUPPORT.md:45`).
+  arithmetic parity is PENDING (`SUPPORT.md`).
 
 ## 11. Docs duty
 
@@ -244,8 +249,8 @@ Update these in the same session as the change:
 | a rule in this page | `AGENTS.md` section 8, 9 or 11 |
 
 A promise in a doc that the code does not keep is a defect, not a doc bug. `SUPPORT.md`
-already names one: the vision row in `vision/vision_registry.hpp:23` accepts
-`--mmproj` while `GAP.md:32` says the build is not wired.
+already names one: the vision row in `vision/vision_registry.hpp` accepts
+`--mmproj` while `GAP.md` P1-2 says the build is not wired.
 
 ## 12. Compatibility
 
@@ -257,9 +262,10 @@ Windows and Linux are both supported (`docs/os/MATRIX.md`). Twelve GPU lanes exi
 - Linux aarch64 (121) and macOS are REFUSED today (`docs/os/MATRIX.md:38-39`).
 - CPU fallback is a first-class path, not a crash: expert misses run on the host
   (`experts/cpu_experts.cpp`), and a dense type with no GPU row is requantized to
-  BF16 and read by the host gemv (`TODO.md` W9, `runtime/engine.cpp:2294-2296`).
+  BF16 and read by the host gemv (`TODO.md` W9; `runtime/engine.cpp`, the host gemv
+  fallback).
 - An unsupported architecture or a type with no path is refused by name, never
-  `exit(1)` or a silent wrong answer (`AGENTS.md:146-147`).
+  `exit(1)` or a silent wrong answer (`AGENTS.md` section 6).
 - A change here must not move another engine's behaviour or speed
   (`../AGENTS.md:8`); if it does, it is a shared change and the shared measurement
   applies.
@@ -271,18 +277,18 @@ Windows and Linux are both supported (`docs/os/MATRIX.md`). Twelve GPU lanes exi
   `platform/`, `kernels/`.
 - One responsibility per file. A file over 800 lines that is not a single table gets
   split (`../AGENTS.md:6`). The two god files are known and have no plan yet:
-  `runtime/engine.cpp` 8,574 lines and `runtime/main.cpp` 2,684 (`TODO.md:85`).
+  `runtime/engine.cpp` 8,605 lines and `runtime/main.cpp` 2,693 (`TODO.md` W5).
 - No cross-engine include or link. Gate 1 of the strip is PASS for all 35 compiled
-  sources; a new escape is a defect (`TODO.md:103-115`).
+  sources; a new escape is a defect (`TODO.md`, Gate 1).
 - Duplicate rather than share. Copying a proven module here and tailoring it is
   allowed; linking another engine in is not (`AGENTS.md:21-23`).
 - Comments say why, not what. A fix ships a test that fails when reverted
-  (`AGENTS.md:157`; `../AGENTS.md:13`).
+  (`AGENTS.md`, definition of done; `../AGENTS.md:13`).
 
 ## 14. Performance protocol, this engine's own clock
 
 - Bars: prefill 2000 t/s or better (mandatory, owner order 2026-12-04) and decode
-  100 t/s now, 200 next (`AGENTS.md:101`; `TODO.md:260`; workspace bars table).
+  100 t/s now, 200 next (`AGENTS.md` section 4; `TODO.md` W8; workspace bars table).
 - The clock is `sum(dec_tok)/sum(dec_ms)` from `TEL reqend`, else the engine's own
   per-request line (`AGENTS.md:90`). Never quote another arch's number.
 - One variable per run, same binary, same prompt, same config. A claim needs a
@@ -292,10 +298,10 @@ Windows and Linux are both supported (`docs/os/MATRIX.md`). Twelve GPU lanes exi
   `HYPER_FREEZE_EXPERTS=1` for any identity or A/B run (`AGENTS.md:96`).
 - Numbers live in `BENCH.md`. Everything unmeasured is PENDING. Current recorded
   state is prefill 1,056 t/s against a 2,000 bar and decode 48.6 t/s against 100,
-  both pre-refactor (`TODO.md:91-92`).
+  both pre-refactor (`TODO.md` W3).
 - Optimization starts only after the engine is wired, stripped and baseline-recorded
-  (`TODO.md:11-19`). Prefill is first: 2,000 t/s means 0.5 ms a token
-  (`AGENTS.md:102`).
+  (`TODO.md`, the Program section). Prefill is first: 2,000 t/s means 0.5 ms a token
+  (`AGENTS.md` section 4).
 
 ## Work list
 

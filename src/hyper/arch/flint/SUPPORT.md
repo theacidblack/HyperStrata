@@ -77,8 +77,11 @@ dequantized values. Result PENDING until it runs on a lane.
 
 ## Published files (survey)
 
-PENDING. The Unsloth repo file list and the third-party authors users pick, each
-file marked NATIVE / CONVERTED / REFUSED with its size. Filled by the W11 survey.
+Survey recorded in `TODO.md` W11 section A, read from each GGUF header, not from
+a run: the subject repo's 12 weight files are 9 NATIVE, 3 CONVERTED and 0
+REFUSED; the wider ecosystem (47 GGUF repos, 334 weight files) is in section C.
+No load record exists for any of them, so no verdict here is upgraded from the
+header reading.
 
 ## Non-weight assets
 
@@ -93,8 +96,8 @@ Audit 2026-12-07 (W12). "Engine" is this container; `serve/` is cited, not owned
 | `tokenizer.ggml.add_bos_token` | read; `true` refused by name, false/absent printed once (`meta_policy.hpp`, `flint.cpp`) | the pack writes false (tools/hyper_tokenizer.py:637) | enforced 2026-12-07; the engine never adds a BOS |
 | `tokenizer.ggml.bos/unk/pad` ids, `add_eos_token` | not read | bos: serve/server.py:1418 (template token); unk/pad/add_eos: nobody | not part of the prompt path |
 | generation config (`general.sampling.*`) | not read | per-family table in `serve/archs.py:180-183` | ignored in the file; the table decides |
-| mmproj / `clip.*` | refused before any encoder (`engine.cpp:2125`; `vision_registry.hpp:23`) | none | correct: the flint row has no picture path |
-| draft / MTP head (`flint.nextn_predict_layers`) | read; `> 1` refused, absent = 0 (`engine.cpp:1851-1855`) | `--draft-model` needs a `blk.N.nextn.eh_proj.weight`, else refused by name (`engine.cpp:1859-1862`) | a DFlash2 GGUF (`general.architecture = dflash`) is refused; `--draft-model` without `--draft` is silently ignored |
+| mmproj / `clip.*` | refused before any encoder (`runtime/engine.cpp`, `Engine::load` calls `mmproj_refusal`; `vision/vision_registry.hpp` row) | none | correct: the flint row has no picture path |
+| draft / MTP head (`flint.nextn_predict_layers`) | read; `> 1` refused, absent = 0 (`runtime/engine.cpp`, `Engine::load`) | `--draft-model` needs a `blk.N.nextn.eh_proj.weight`, else refused by name (`runtime/engine.cpp`, `Engine::load`) | a DFlash2 GGUF (`general.architecture = dflash`) is refused; `--draft-model` without `--draft` is silently ignored |
 | rope scaling (`flint.rope.scaling.*`) | refused by name unless `type = none` or absent (`meta_policy.hpp`, `flint.cpp`) | unscaled load would change every score | enforced 2026-12-07; no silent unscaled run |
 | context (`flint.context_length`) | `--max-context` above it refused, both numbers named; absent printed as unchecked (`meta_policy.hpp`, `flint.cpp`) | `--max-context` still decides within the file's bound | enforced 2026-12-07 |
 
@@ -102,9 +105,12 @@ Full key table and ranked gaps: `TODO.md` W12.
 
 ## Lane coverage
 
-PENDING. See `TODO.md` W10. Lanes are those in `docs/os/MATRIX.md`; a lane is
-upgraded only by a run record.
+PENDING. `TODO.md` W10 lists the path each lane takes and its tier. Every Flint
+row there is COMPILE-ONLY, UNKNOWN, or UNSUPPORTED; no Flint run exists on any
+lane, so no lane is PROVEN for this engine.
 
 ## Gaps
 
-PENDING. Ranked by how many published files hit each gap.
+Ranked by how many published files hit each gap: `TODO.md` W11 section D. Open
+items are IQ1_S 19 (native, parity run still PENDING), the ROCmFPX/ROCMFP4/PXQN4
+fork types, the DFlash2 draft head, and files larger than the rig holds.

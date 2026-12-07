@@ -22,8 +22,9 @@ Flint 40B-A2.5B, GGUF arch string `flint`.
   `save_layer()`, `load_extra()`, `save_card_rows()`, `load_card_rows()`.
 - Its flags, constants and defaults: `opt_.kv_format`, `opt_.kv_rotate`,
   `opt_.max_context`, and the file's constants.
-- Its tests: none are dedicated to this unit. `tests/kernels/sink_attend_test.cu` is a manual
-  hardware check.
+- Its tests: none are dedicated to the model. `tests/host/meta_policy_test.cpp` pins
+  the four metadata rules this unit enforces (no card);
+  `tests/kernels/iq1s_parity_test.cpp` is the hardware check (needs a card, skips 77).
 
 It does not own the shared primitives (kernels, platform, GGUF reader,
 conversation store, protocol), the expert cache, or the host frame.
@@ -97,7 +98,7 @@ first test job for this container.
 - Adding a file for another family here, or editing another family's folder,
   defaults or tests to make this one pass.
 - No context reduction. 131072 is the shipped working context.
-- No borrowed Qwen or Inkling kernel. Duplication is preferred over sharing.
+- No kernel borrowed from another engine. Duplication is preferred over sharing.
 - No q8_0 or fp16 speed arm without a new owner order. q4_0 is the default.
 - No new `if (arch == ...)` in shared code. The registry row is the only door.
 - Never edit another family's expectations to make a Flint test pass.
@@ -145,29 +146,33 @@ engine must run every GGUF published for it, on every supported lane.
 
 `TODO.md` beside this file is this engine's open work and is not committed. Read it
 before starting, and update it when a task is accepted or finished. This folder uses
-the container skeleton in `../README.md`: keep the module names.
+the container skeleton in `src/hyper/README.md` (`../../README.md`): keep the
+module names.
 
 ## 9. Model profile (do not break these)
 
 - 49 blocks, 2 dense then 47 MoE; 256 experts, 6 routed, plus 2 shared (width
   512 routed, 1024 shared); 39.8B total, about 2.5B active. Facts:
-  `dev/docs/models/flint.md:23,38-42`.
+  `dev/docs/models/flint.md`, the architecture and parameter tables.
 - 32 query heads, 4 KV heads, head width 128; one KV row is 512 values
-  (`dev/docs/models/flint.md:45`; `model/flint.cpp:44-48`;
-  `ARCHITECTURE.md:58`).
+  (`model/flint.cpp` `load_geometry`; `dev/docs/models/flint.md`;
+  `ARCHITECTURE.md` section 3).
 - 35 window layers, window 513, each a ring; 14 full layers with no rope
-  (`model/flint.cpp:57-64,131-132`; `dev/docs/models/flint.md:46-47`).
+  (`model/flint.cpp` `load_geometry` and `load_layer`;
+  `dev/docs/models/flint.md`).
   The two flag lists are read apart; never reuse one for the other.
 - A learned sink logit a head, entering both attention calls
-  (`model/flint.cpp:104`; `dev/docs/models/flint.md:59`).
-- Gate must be sigmoid (`expert_gating_func == 2`, `model/flint.cpp:65`);
-  picks are renormalised then scaled.
-- KV is q4_0 by default; q8_0 and fp16 are opt-in (family row,
-  `runtime/engine.cpp:2015`). q4_0 costs 576 B a layer-token, 8,064 B a token
-  over the 14 full layers, about 1,008 MiB at 131072 (`ARCHITECTURE.md:63-69`).
+  (`model/flint.cpp` `load_layer`, `attn`; `dev/docs/models/flint.md`).
+- Gate must be sigmoid (`expert_gating_func == 2`, `model/flint.cpp`
+  `load_geometry`); picks are renormalised then scaled.
+- KV is q4_0 by default; q8_0 and fp16 are opt-in (the `kFamilies` row in
+  `runtime/engine.cpp`). q4_0 costs 576 B a layer-token, 8,064 B a token
+  over the 14 full layers, about 1,008 MiB at 131072
+  (`ARCHITECTURE.md` section 3).
 - 262144 is declared in the file; 131072 is shipped and is not lowered
-  (`dev/docs/models/flint.md:202`; `BENCH.md` config). `engine.hpp:70` defaults
-  to 8192, so the lab must pass 131072; never "fix" that by lowering.
+  (`dev/docs/models/flint.md`; `BENCH.md` config). `Options::max_context` in
+  `engine.hpp` defaults to 8192, so the lab must pass 131072; never "fix" that
+  by lowering.
 - The output head is its own tensor, never tied to `token_embd`; block 46's
   down experts need `half_sum_guard_` (`AGENTS.md` traits 8-9).
 
@@ -181,11 +186,12 @@ the container skeleton in `../README.md`: keep the module names.
   is compiled here too, so NVFP4 40 stays on every arch, including the lanes that
   will only ever convert it (`AGENTS.md` section 8; `SUPPORT.md` Rule).
 - A tensor outside the native table is converted to BF16 at load
-  (`runtime/engine.cpp:2290-2292`), not silently run. Name the tensors and the
-  file when that happens: UD-IQ1_M, UD-IQ2_XXS and UD-Q2_K_XL are CONVERTED, not
-  supported (`TODO.md` W11).
-- `SUPPORT.md` and the code must agree; today the IQ1_S 19 row says REFUSED
-  while the load converts it. That is a docs defect, tracked in W11.
+  (`runtime/engine.cpp` `Engine::upload_as`), not silently run. Name the tensors
+  and the file when that happens: UD-IQ1_M, UD-IQ2_XXS and UD-Q2_K_XL are
+  CONVERTED, not supported (`TODO.md` W11).
+- `SUPPORT.md` and the code must agree. IQ1_S 19 is in the native table and has
+  its own kernel; the parity run is PENDING until it runs on a lane
+  (`TODO.md` W9, W11).
 
 ## 11. Docs duty
 
@@ -215,12 +221,12 @@ done twice becomes a runbook (`docs/RUNBOOKS.md`).
 - `TODO.md` W10 is the per-lane code path and tier; read it before claiming a
   lane. A tier here may never be better than W10 and MATRIX.md say.
 - CPU fallback exists: `experts/cpu_experts.cpp`, the host BF16 gemv path
-  (`runtime/engine.cpp:5492-5506`) and the no-CUDA build branch
-  (`runtime/engine.cpp:3908`). It is a fallback, never a speed claim.
+  (`runtime/engine.cpp` `Engine::lin_raw`) and the no-CUDA build branch
+  (`runtime/engine.cpp`). It is a fallback, never a speed claim.
 - An unsupported lane or asset is refused by name, never a crash: the `flint`
   row has no projector, so `--mmproj` is refused before allocation
-  (`runtime/engine.cpp:2109-2112`); aarch64 lane 121 is refused for missing
-  NEON kernels (`docs/os/MATRIX.md`).
+  (`runtime/engine.cpp`, `mmproj_refusal`); aarch64 lane 121 is refused for
+  missing NEON kernels (`docs/os/MATRIX.md`).
 - A change here never makes another engine's lanes worse. No cross-engine
   include, link or default; a shared-primitive change is measured on all four
   families.
@@ -231,15 +237,16 @@ done twice becomes a runbook (`docs/RUNBOOKS.md`).
   `kernels/`, `platform/`, `tests/`, plus `attention/`, `experts/`, `cache/`,
   `drafter/`, `vision/` when the model has them. No synonyms.
 - One responsibility a file. A file that gains a second one is split in the same
-  change. `runtime/engine.cpp` (about 479 KB) is already the frame; do not grow
+  change. `runtime/engine.cpp` (about 471 KiB) is already the frame; do not grow
   it, and let W6 strip it rather than adding to it.
 - No unit includes or links another unit's header or internals; duplication is
   preferred to sharing (`src/hyper/README.md`).
 - Comments explain why, in plain words; line numbers move, so cite the symbol and
   the file together.
-- A fix ships a test that fails when reverted. This container has no dedicated
-  unit test yet (`AGENTS.md` Tests); adding the first one is still open, and W4
-  tracks the rest.
+- A fix ships a test that fails when reverted. This container has no test for the
+  model itself (attention, routing, KV ring); the five tests it has pin metadata,
+  the resident gate, quant rows, the MMQ tile fallback and IQ1_S parity. Adding a
+  model test is still open, and W4 tracks the rest.
 
 ## 14. Performance protocol, this engine's own clock
 

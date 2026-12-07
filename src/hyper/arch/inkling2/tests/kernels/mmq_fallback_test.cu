@@ -56,10 +56,12 @@ int main() {
     for (int i = 0; i < kCols; ++i) x[(size_t) i] = (float) ((i % 9) - 4) / 4.0f;
 
     Q20* dw = nullptr;
+    float* dx = nullptr;   // the quantizer reads device memory: x itself is host data
     void* xq = nullptr;
     float* dref = nullptr;
     float* dgot = nullptr;
     if (cudaMalloc(&dw, w.size() * sizeof(Q20)) != cudaSuccess ||
+        cudaMalloc(&dx, kCols * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&xq, hyper::kernels::native_q8_1_bytes(kCols)) != cudaSuccess ||
         cudaMalloc(&dref, kRows * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&dgot, kRows * sizeof(float)) != cudaSuccess) {
@@ -67,12 +69,13 @@ int main() {
         return 1;
     }
     cudaMemcpy(dw, w.data(), w.size() * sizeof(Q20), cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, x.data(), kCols * sizeof(float), cudaMemcpyHostToDevice);
     cudaStream_t s = nullptr;
     if (cudaStreamCreate(&s) != cudaSuccess) {
         std::fprintf(stderr, "hyper_ink_mmq_fallback_test: cudaStreamCreate failed\n");
         return 1;
     }
-    hyper::kernels::native_quantize_q8_1(x.data(), xq, kCols, 1, s);
+    hyper::kernels::native_quantize_q8_1(dx, xq, kCols, 1, s);
 
     // the reference the engine's own non-MMQ path takes
     hyper::kernels::native_mmvq(42, dw, xq, dref, kCols, kRows, 1, s);

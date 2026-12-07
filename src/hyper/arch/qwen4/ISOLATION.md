@@ -1,117 +1,101 @@
 # ISOLATION
 
-Read-only audit of `src/hyper/arch/qwen4` after the module reorganisation,
-2026-12-07. Every claim was checked against this folder; nothing was built or run.
+What this engine may include, and what proves it. Read-only audit of
+`src/hyper/arch/qwen4` after the wave-2 sweep, 2026-12-07. Every claim was
+checked against this folder; nothing was built or run.
 
-Scope: 113 files in the module tree. That is 111 source and document files plus
-`BUILD.txt` and `CMakeLists.txt`: 33 compiled sources, 43 headers, 26 test/bench
-copies and 9 Markdown documents.
+Scope: 144 files. That is 143 source and document files plus `BUILD.txt`: 35
+compiled sources, 80 headers (`.hpp`/`.cuh`), 18 test and bench files and 10
+Markdown documents. This folder carries no `CMakeLists.txt`; the parent builds
+it as `hyper_qwen4` from the generated wrappers.
 
-## 1. Architecture isolation
+## 1. The three things this engine may include
 
-The folder names one family, and the other arch unit files are gone. What
-remains are comments and env names in shared files:
+An `#include` from a compiled source in this folder may name exactly one of
+these, and nothing else:
 
-| file | count | what |
-| --- | ---: | --- |
-| `runtime/engine.cpp` | 6 | `HYPER_STAGE_INFO`, `HYPER_STAGE_LOG`, `HYPER_STAGE_GROUP_MAX` reads and comments in shared staging code |
-| `runtime/engine.hpp` | 5 | `HYPER_STAGE_INFO` member comments (1110-1114) |
-| `vision/vision.cpp` | 0 | the `PROJECTOR_TYPE_INKLING2V` branch was deleted |
-| `kernels/mmq_nvfp4_halves.cu` | 5 | `HYPER_NVFP4_HALVES` |
-| `kernels/kernels.cu` | 8 | comments naming Flint and Qwen35 |
-| `kernels/fattn*` | - | no such file exists here |
-| `kernels/mmq.cu` 1, `vision/vision_registry.hpp` 0 | 1 | comments only |
-| `qwen4.hpp` | 1 | comment naming `Qwen35`'s Block (189) |
+1. **A file in this folder.** The engine root is the include root, so a file in
+   another module uses the module prefix (`runtime/engine.hpp`, `kernels/mmq.hpp`,
+   `attention/qwen4_attend_mask.hpp`); a file beside its own header uses the bare
+   name.
+2. **A pinned llama.cpp or ggml header**, through the `hyper_llamacpp` checkout the
+   parent configures: `ggml.h`, `ggml-common.h`, `ggml-cpu.h`, `gguf.h`,
+   `llama.h`, `clip.h`, `clip-impl.h`, `mtmd-image.h`, `mtmd-helper.h`,
+   `common.cuh`, `mmq.cuh`, `quantize.cuh`, `mma.cuh`. They are third-party (MIT)
+   and are never copied into this folder.
+3. **The host conversation store, `hyper/host/`.** Two headers,
+   `conversation_file.hpp` and `conversation_memory.hpp`, at two sites:
+   `runtime/main.cpp` and `shell/prelude.hpp`. The engine calls
+   `hyper::core::SessionHasher`, `SessionIdentityBuilder`, `session_error_name`,
+   `conversation_memory_admit` and `available_host_bytes` from there. Session
+   storage is a shell and server responsibility, not a model one, so this is
+   recorded as debt in `PROVENANCE.md` rather than claimed as engine ownership.
 
-No code branch is keyed on another family. The registry is trimmed to one value:
+Three further headers come from the build, not from a tree: `hyper_build_arch.h`
+(generated per CUDA architecture), `<cuda_runtime.h>`/`<cuda_fp16.h>`/`<cuda.h>`/
+`<cublas_v2.h>`, and the platform and C++ standard headers.
 
-| file:line | text |
+The whole out-of-folder project-header set is those two `hyper/host/` files.
+Nothing else under `hyper/` is included by this engine today: every other
+inherited helper was copied in and is now engine-relative.
+
+## 2. What it must not include
+
+- **Another arch's folder.** A grep for `arch/qwen35`, `arch/flint` and
+  `arch/inkling2` over every `.cpp`, `.cu`, `.hpp` and `.cuh` here returns
+  nothing, and no include leaves this folder by a `../` path.
+- **A relative path that escapes the tree.** The one such include that existed,
+  `"../../../../../kernels/cuda/gdn_mma.cuh"` in a dead test copy, went with that
+  copy in wave 2.
+- **A shared model layer.** There is no generic model layer to include: the unit
+  carries its own loader, geometry, attention, experts, KV and drafter.
+
+## 3. The registry is one row each
+
+| file | text |
 | --- | --- |
-| `runtime/engine.cpp:1989` | `enum class Family { kQwen4 };` |
-| `runtime/engine.cpp:2019` | the one family row, `{"qwen4exp", "Qwen4", ...}` |
-| `runtime/engine.cpp:2030` | the arch-name row `qwen4exp` |
-| `runtime/engine.cpp:2140` | `case Family::kQwen4: return std::make_unique<Qwen4>();` |
-| `vision/vision_registry.hpp:24` | the one row, `{"qwen4exp", true, "qwen3vl_merger", nullptr}` |
+| `runtime/engine.cpp` | `enum class Family { kQwen4 };` |
+| `runtime/engine.cpp` | the one family row, `{"qwen4exp", "Qwen4", ...}` |
+| `runtime/engine.cpp` | the arch-name row `qwen4exp` |
+| `runtime/engine.cpp` | `case Family::kQwen4: return std::make_unique<Qwen4>();` |
+| `vision/vision_registry.hpp` | the one row, `{"qwen4exp", true, "qwen3vl_merger", nullptr}` |
 
-`runtime/engine.cpp:10-11,14` no longer include another arch's header; only
-`qwen4.hpp` is included (12). `runtime/main.cpp` includes `ple/qwen4_ple.hpp`,
-which is this unit's own file.
+`runtime/engine.cpp` includes only `qwen4.hpp` of this unit. `runtime/main.cpp`
+includes `ple/qwen4_ple.hpp`, which is this unit's own file.
 
-## 2. Includes
+The other engines are named in this folder only in inherited comments and history
+notes. One is more than a comment: `artifact/model_family.hpp` knows one family,
+`qwen35moe`, and `artifact/gguf_reader.hpp` carries `check_architecture_qwen35moe()`
+plus a `check_architecture()` that refuses every other architecture by name,
+`qwen4exp` included. No Qwen4 code calls any of them (the unit reads its shape
+through `model/qwen4_layout.hpp`), so they are unreachable foreign-family code
+inside two live headers. GAP P2-15 tracks the removal; it needs a build to prove.
+The comparison is stated here and in `PROVENANCE.md` because an engine that
+claims isolation must show what it still carries and why.
 
-### 2a. Project headers (`hyper/...`)
+## 4. `extern "C"` symbols and `main(`
 
-35 distinct headers, unchanged by the move. The live `${CMAKE_SOURCE_DIR}/include`
-comes first on the unit's include path. They span `hyper/hyper/*`,
-`hyper/kernels/*`, the `hyper/core/*` policies and the conversation headers,
-`hyper/platform/*`, `hyper/spec/*` and `hyper/artifact/gguf_reader.hpp`.
+- One `extern "C"` definition: `runtime/main.cpp`, `stop_signal_handler(int)`.
+- 19 `main(` definitions: `runtime/main.cpp` is the engine, the other 18 are the
+  test, bench and tool files in `tests/`.
 
-### 2b. Engine-relative includes
+## 5. Libraries the engine's sources need
 
-Every include that names a file in this folder is now engine-relative, and the
-engine folder itself is the only engine include root. A file in the same module
-as its header keeps a bare include; a file in another module uses the module
-prefix, such as `runtime/engine.hpp`, `kernels/mmq.hpp`,
-`experts/stage_copy.hpp` or `attention/qwen4_attend_mask.hpp`.
+The parent builds them as the `hyper_qwen4` static library
+(`dev/CMakeLists.txt:2167-2208`) and links, from that target: `hyper_llamacpp`
+(the pinned llama.cpp import), `hyper_mmq` (the parent's MMQ and NVFP4 library),
+`ggml-cpu`, `ggml-base`, the BLAS and runtime targets, the driver and
+`Threads::Threads`, plus `mtmd`/`llama` only when `HYPER_ENABLE_VISION`.
 
-`kernels/mmq.hpp` is the full MMQ facade, not a forwarding stub. There is no
-`fattn.hpp` here: `tests/kernels/fattn_test.cu` and
-`tests/kernels/fdec128_test.cu` still name `"fattn.hpp"`, which does not resolve
-inside this folder. Both are dead copies of `src/hyper/*` tests.
+Compile definitions the target sets: `HYPER_DEV_ENV_CUDA=1`,
+`HYPER_Q6K_EXPERTS=1`, `HYPER_GDN_MMA=1`, `HYPER_NVFP4=1`, and
+`HYPER_ENABLE_VISION=1` when vision is on.
 
-### 2c. External headers
+## 6. Copies and the shared kernel surface
 
-- llama.cpp checkout: `ggml.h`, `ggml-cpu.h`, `gguf.h`, `llama.h`, `clip.h`,
-  `clip-impl.h`, `mtmd-image.h`, `mtmd-helper.h`.
-- llama.cpp tile headers: `common.cuh`, `mmq.cuh`, `quantize.cuh`.
-- CUDA: `cuda_runtime.h`, `cuda_fp16.h`, `cuda.h`, `cublas_v2.h`.
-- System and platform headers, including `windows.h`, `psapi.h`, `unistd.h`,
-  `sys/mman.h`, `hyper_build_arch.h`.
-
-### 2d. Relative includes that leave the folder
-
-| include | location | resolves to |
-| --- | --- | --- |
-| `"../../../../kernels/cuda/gdn_mma.cuh"` | `tests/kernels/gdn_mma_test.cu:5` | `src/kernels/cuda/gdn_mma.cuh`, which exists |
-
-## 3. `extern "C"` symbols and `main(`
-
-- One `extern "C"` definition: `runtime/main.cpp:103`, `stop_signal_handler(int)`.
-- 27 `main(` definitions: `runtime/main.cpp:2214` is the engine, the other 26
-  are the tests, the bench and `tests/tools/expert_parity.cpp`.
-
-## 4. Libraries the unit target names
-
-From `CMakeLists.txt`:
-
-| entry | resolves to |
-| --- | --- |
-| `hyper_mmq` | the parent's mmq and NVFP4 library |
-| `hyper_kernels` | the parent's kernels library |
-| `hyper_spec` | the parent's spec library |
-| `ggml-cpu`, `ggml-base` | the pinned llama.cpp checkout |
-| `Threads::Threads` | system threads |
-| `mtmd`, `llama` | only when `HYPER_ENABLE_VISION` |
-
-Compile definitions: `HYPER_DEV_ENV_CUDA=1`, `HYPER_Q6K_EXPERTS=1`,
-`GGML_USE_CPU`, `HYPER_GDN_MMA_KERNELS=1`, and `HYPER_ENABLE_VISION=1` when
-vision is on. No link entry points at this folder, and the target is not added
-by the parent yet.
-
-The include directories in `CMakeLists.txt` name the pinned llama.cpp source
-tree (`include`, `ggml/include`, `src`, `tools/mtmd`) plus
-`${CMAKE_CURRENT_SOURCE_DIR}`, the engine root that resolves the module prefixes.
-
-## 5. Symbol overlap to settle at wire-in
-
-The parent compiles the shared kernels once:
-
-| library | sources |
-| --- | --- |
-| `hyper_engine` (`dev/CMakeLists.txt:2174`) | `src/hyper/kernels.cu`, `src/hyper/fwht.cu` |
-| `hyper_mmq` (`dev/CMakeLists.txt:1996,2008`) | `mmq.cu`, `mmq_nvfp4*.cu` and the llama.cpp tiles |
-
-The unit target lists its copies of `kernels/kernels.cu`, `kernels/mmq.cu` and
-`kernels/mmq_nvfp4*.cu` as well. Building both defines the same symbols twice, so
-one copy must be dropped at wire-in time (GAP P2-4). Nothing links the unit
-target today.
+The parent also builds `hyper_mmq` from `mmq.cu` and the NVFP4 tiles, while this
+folder carries its own copies of `kernels/kernels.cu`, `kernels/mmq.cu` and
+`kernels/mmq_nvfp4*.cu`. Every wrapper compiles its source inside
+`namespace hyper_qwen4` (`src/hyper/shell/gen/qwen4/w_engine.cpp`), so the two
+copies do not collide at link time. Whether the unit should keep a copy at all is
+an optimization question (GAP P2-4), not a link question.

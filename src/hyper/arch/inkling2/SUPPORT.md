@@ -61,8 +61,9 @@ Parity: PENDING. `dq_q6_k` is newly instantiated in the default build and needs 
 numeric check; `tests/kernels/quant_rows_test.cpp` proves dispatch, not values.
 IQ1_S (19): the dot and dequantizer are transcribed from llama.cpp
 `vec_dot_iq1_s_q8_1` / `dequantize_iq1_s` and `tests/kernels/iq1_s_parity_test.cu`
-cross-checks them against a host dot. The file is not yet wired into
-`dev/CMakeLists.txt` and has not been run, so the row stays PENDING, not proven.
+cross-checks them against a host dot. The test is registered as
+`inkling2_iq1_s_parity_test` (`dev/CMakeLists.txt:2326-2341`) and has not been
+run on a card, so the row stays PENDING, not proven.
 
 ## Requantized or refused
 
@@ -88,18 +89,19 @@ Audit: `TODO.md` W12. "Engine" means `hyper.exe`; "server" means `serve/`.
 | asset | read today | notes |
 | --- | --- | --- |
 | chat template (`tokenizer.chat_template`) | **not by the engine.** Server reads it from the GGUF and it wins over the pack (`serve/native_template.py:14-26`, `serve/server.py:5537-5546`); Inkling 2 requires a native template (`serve/archs.py:90,97`) | A raw `--tokens` run has no template. A distil with a custom template is correct through the server and absent through the engine. |
-| tokenizer (`tokenizer.ggml.tokens/merges/token_type/pre`) | **not by the engine.** Only `eos`/`eot`/`eom` ids (`runtime/main.cpp:2626-2629`); the pack is built by `tools/hyper_tokenizer.py`, stale packs refused (`serve/server.py:1646-1648,5511-5526`) | The engine takes ids via `--tokens`; it has no vocabulary to encode or decode text. |
+| tokenizer (`tokenizer.ggml.tokens/merges/token_type/pre`) | **not by the engine.** Only `eos`/`eot`/`eom` ids (`runtime/main.cpp:2630-2631`); the pack is built by `tools/hyper_tokenizer.py`, stale packs refused (`serve/server.py:1646-1648,5511-5526`) | The engine takes ids via `--tokens`; it has no vocabulary to encode or decode text. |
 | mmproj | engine: `clip.vision.projection_dim` (`vision/vision.cpp:197`), projector type via clip (`:186-191`), image layout via clip (`:40-52,206-208`) | Must be an `inkling2v` projector with projection_dim 2304. **Needs the llama.cpp patch** (`tools/vision/Add-Inkling2v.ps1:3-7`); without it clip reports no encoder or an unknown projector and the engine throws (`vision.cpp:183-191`). Unrecognised/mismatched projector: refuse by name. |
-| draft / MTP head | DSpark `dflash` file only, `--draft-model`, q4_0 cache required (`model/inkling2.cpp:55-59`); mainline drafter layout refused (`TODO.md` W11) | No `nextn` block in the model file; `nextn_predict_layers > 1` is refused (`runtime/engine.cpp:1841-1845`). |
+| draft / MTP head | DSpark `dflash` file only, `--draft-model`, q4_0 cache required (`model/inkling2.cpp:55-59`); mainline drafter layout refused (`TODO.md` W11) | No `nextn` block in the model file; `nextn_predict_layers > 1` is refused (`runtime/engine.cpp:1845-1848`). |
 | generation config | **not read.** `general.file_type`, `general.sampling.*` and `<arch>.context_length` are ignored by the engine (`TODO.md` W12) | Sampling and context come from the CLI/server; the file's hints do not apply. |
 
 Since 2026-12-07 the keys that change the arithmetic are required: a GGUF without
 `<arch>.expert_weights_scale`, `.final_logit_softcapping`, `.vocab_size_unpadded`,
 or without any of `tokenizer.ggml.eos/eot/eom_token_id` (and no `--eos-ids`) is
-refused by name (`model/inkling2.cpp:111-123`, `runtime/main.cpp:2626-2634`,
+refused by name (`model/inkling2.cpp:111-123`, `runtime/main.cpp:2630-2634`,
 helper `model/meta_defaults.hpp`). `<arch>.vocab_size` absent still uses the token
-table's width, and prints that once. Test: `tests/host/meta_required_test.cpp`
-(PENDING a CMake row and a run).
+table's width, and prints that once. Test: `inkling2_meta_test`
+(`tests/host/meta_required_test.cpp`, registered at `dev/CMakeLists.txt:2369`; no
+run yet).
 
 ## Lane coverage
 
@@ -118,10 +120,11 @@ Top three risks:
 2. Lane 121 is named in `docs/os/MATRIX.md:27` and `platform/gpu_lane.cpp:39-40`
    but absent from `include/hyper/core/gpu_tier.hpp:41-53`, so a future build
    would silently give it the portable tier instead of refusing.
-3. `Mmq::mul` (`kernels/mmq.cu:147-199`) does not re-check `Mmq::fits` before
-   `mul_mat_q_case` (`:177,185`); the upstream switch aborts (`:66-67`). The two
-   engine call sites gate (`runtime/engine.cpp:4467,5508`), a direct caller does
-   not.
+3. CLOSED 2026-12-07: `Mmq::mul` (`kernels/mmq.cu:153-199`) now re-checks
+   `Mmq::fits` before `mul_mat_q_case` (`:164-175`): a shape with no tile falls
+   back to `native_mmvq`, or refuses by name, instead of reaching the upstream
+   switch's `GGML_ABORT` (`:66-67`). The two engine call sites gate as well
+   (`runtime/engine.cpp:4467,5520`).
 
 ## Gaps
 

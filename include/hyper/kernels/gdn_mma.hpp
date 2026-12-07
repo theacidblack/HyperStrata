@@ -38,3 +38,12 @@ bool gdn_mma_available(int dim, int heads, int key_heads);
 // Async errors must be checked by the caller at its normal synchronization boundary.
 bool gdn_mma_try(const GdnMmaArgs& args, void* stream);
 } // namespace hyper::kernels
+
+// Oracle adapter: the shared kernels.cu and its test bind the engine-facing step here, so
+// the quant/parity surface has one declaration for the chunked MMA path.
+namespace hyper {
+using kernels::gdn_mma_available;
+bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* state,
+                  const float* z, const float* norm, float* out, int dim, int heads, int key_heads, int rows,
+                  float norm_eps, void* stream, bool snapshots = false);
+}  // namespace hyper

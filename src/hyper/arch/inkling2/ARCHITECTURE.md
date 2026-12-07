@@ -7,34 +7,36 @@ family.
 
 Rules for the unit: `AGENTS.md` beside this file. Model facts and byte counts:
 `docs/models/inkling2.md`. Shared engine rules: `docs/ENGINE.md`. Split
-plan and traps: `docs/ENGINE_UNITS.md`. Measured runs: the project run log.
+plan and traps: `docs/ENGINE_UNITS.md`. Measured runs: `BENCH.md` (this
+engine's pin) and `docs/memory/runs.md` (dated history).
 
 ## 1. Entry points and load order
 
 `Engine::open` selects the unit from the registry row and `Engine::load` drives
-it. The unit is `class Inkling2 final : public Engine` (`inkling2.hpp` 22).
+it. The unit is `class Inkling2 final : public Engine` (`inkling2.hpp:22`).
 
-1. `load_geometry` (`model/inkling2.cpp` 34-211): batch and layer-split refusals, the
+1. `load_geometry` (`model/inkling2.cpp:35`): batch and layer-split refusals, the
    KV format check and the q4_0 default, the drafter-beside-non-q4_0 refusal,
-   `load_shape()`, then `root_layout_` from `general.architecture == "inkling2"`.
+   `load_shape()`, then `root_layout_` from `general.architecture == "inkling2"`
+   (`:64`).
    In the root layout `block_count` counts slots, so the physical count is the
-   highest `blk.N` (62-73). Then head geometry, `n_rel`, the checks `ink_attend()`
+   highest `blk.N` (`:62-73`). Then head geometry, `n_rel`, the checks `ink_attend()`
    needs, clips, scales, window, convolution taps, SiTU betas, soft cap, and the
    loop keys with the varying-pass and two-block-core refusals.
    `slots_` is sized to `n_layer_ + (n_pass_ - 1) * (core_end_ - core_start_)`
-   and each slot is stamped through `slot_of` (163-166); `swa_` comes from
+   and each slot is stamped through `slot_of` (`:174`); `swa_` comes from
    `attention.sliding_window_pattern`; `ds_open()` runs when `--draft-model`
    names a `dflash` file.
-2. `load_layer(il)`, called twice by the shared loader: pass 0 sizes the arena,
-   pass 1 fills it. It uploads the six attention matrices, the sink, the clips,
-   the relative bias table, the convolution taps, the norms, the residual
+2. `load_layer(il)` (`:221`), called twice by the shared loader: pass 0 sizes the
+   arena, pass 1 fills it. It uploads the six attention matrices, the sink, the
+   clips, the relative bias table, the convolution taps, the norms, the residual
    queries, the loop controllers for a core layer, the routed experts and
    `exp_probs_b.bias`.
-3. `alloc_caches` (333-361): `ring_ = min(max_context, window_ + rows_)`,
+3. `alloc_caches` (`:341`): `ring_ = min(max_context, window_ + rows_)`,
    `keep_ = min(window_, ring_)`. Full slots take `kv_alloc` rows for the whole
    context; window slots take `seq_alloc` rings.
-4. `assign_scratch` (364-426): per-token buffers, score scratch, drafter buffers.
-5. `load_drafter` (480-589), once, after the model's tensors have their places.
+4. `assign_scratch` (`:372`): per-token buffers, score scratch, drafter buffers.
+5. `load_drafter` (`:488`), once, after the model's tensors have their places.
 6. `run` calls `layer_head` and `layer_tail` per application; the shared `read`
    and `step` call `route`/`route_card`, `begin_pass`, `next_layer`, `visits`,
    `carry_rows`/`carry_at`, `stage_layer`/`stage_layers`.
@@ -52,7 +54,7 @@ it. The unit is `class Inkling2 final : public Engine` (`inkling2.hpp` 22).
   18-23: 48 applications.
 - `visits()` returns 48. `head_key`/`tail_key` give each application its own
   graph key.
-- `route` (1055-1077): sigmoid on the logits plus the per-expert bias, the
+- `route` (`:1063`): sigmoid on the logits plus the per-expert bias, the
   `n_used` largest picked, weights from the bare gates, normalized, times
   `expert_weights_scale`. `route_card` runs the same rule on the card.
 - `moe_shared` only zeroes the expert sum: this model has no shared expert.
@@ -172,28 +174,14 @@ From the drafter: `<file>: not a DSpark drafter of this model (<what>)`,
 `ink_attend` throws `ink_attend: heads of 64 or 128 values, up to 4 on a key
 head, up to 32 relative values`.
 
-## 8. Measured numbers
+## 8. Numbers
 
-Engine clock unless the row says otherwise.
-
-| date | config | measured | source |
-| --- | --- | --- | --- |
-| 2026-11-24 | 2,048-token read, same binary | grouped 604.8 / 603.6 t/s prefill, 33.3 / 33.1 t/s decode; eval path 395.6 / 410.5 t/s prefill | run log |
-| 2026-11-24 | 12,952-token server read | grouped 447 t/s (29 s), eval 463 t/s (28 s) | same |
-| 2026-11-24 | arena lending, 12,952 tokens | 863 t/s with group 11-12 and 896 MiB borrowed; group 14 was 301 t/s | same |
-| 2026-11-28 | 17,011 tokens, same binary | reserve 256 MiB: 494.7 t/s read, 36.7 t/s decode; 1536 MiB: 949.4 t/s, 36.4 t/s | run log |
-| 2026-11-28 | 4,264 tokens | 495.2 against 788.1 t/s read; decode 40.0 against 40.2 | same |
-| 2026-11-29 | release session, 15,840 to 71,274 prompt tokens, ctx 131072 | 15,840 fresh in 16,633 ms = 952.3 t/s; 49,074 generated in 1,357,235 ms = 36.2 t/s weighted | run log |
-| 2026-11-29 | same session, memory | load 9.2 s; 1,148 of 3,072 experts in VRAM (4.9 GiB); 8.9 GiB in RAM | same |
-| 2026-12-01 | Linux, WSL2, CUDA 13.0, lane 86, ctx 4096 | READY in 99.8 s; 1,100 experts (4.6 GiB); 22 prompt tokens 18.5 t/s, 50 generated 27.9 t/s | `docs/models/inkling2.md` Status |
-
-- The prefill bar is 900-1200 t/s; 952.3 sits inside it.
-- The decode bar is 40 t/s at 128k; 36.2 is short, and 40.0 was seen only at
-  4,264 tokens.
-- The DSpark drafter gave 63.2 percent accepted guesses, decode equal to
-  no-draft, and 126 fewer resident experts; it is not shipped.
-- The Linux row is a smoke run, not a speed claim.
-- No per-kernel or per-launch cost is measured. PENDING.
+Speed is measured, never stored here. The pin, the config, the best three and the
+append-only history live in `BENCH.md`, and the pin is PENDING until this
+container records a run. The earlier numbers that shaped the design were measured
+on the flat tree, before the container split, and are recorded with their dates in
+`docs/memory/runs.md`; they are context, not this container's clock. Per-kernel
+and per-launch cost is unmeasured: PENDING.
 
 ## 9. Pointers
 
@@ -201,6 +189,7 @@ Engine clock unless the row says otherwise.
   flags, the dead ends.
 - `docs/ENGINE.md`: KV formats, context, expert cache, draft blocks.
 - `docs/ENGINE_UNITS.md`: the container plan, the leaks, the traps.
-- The project run log holds every run behind section 8.
+- `BENCH.md`: this engine's pin, config and history; PENDING until measured.
+- `docs/memory/runs.md`: every dated run behind the numbers this design cites.
 - `AGENTS.md` here: rules, traps, tests, definition of done.
 - `FILES.md`, `ISOLATION.md`, `GAP.md` here: the inventory, the audit, the gaps.

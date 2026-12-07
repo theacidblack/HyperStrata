@@ -1,72 +1,82 @@
-# Flint GAP audit
+# Flint gaps
 
-Read-only audit of `dev\src\hyper\arch\flint\`. No build, no git, no server.
-Scope: the 71 engine sources, by module, and the container docs.
+Open gaps with ids. Read-only findings unless a row says otherwise; no build, no
+run, no git from this folder. Every row was re-checked against the folder on
+2026-12-07. A row is closed only when the evidence line is true today.
 
 Format: P0 blocks a build, P1 blocks a serve (or a one-family build), P2 cleanup.
-Size: S = under an hour, M = a day, L = multi-day. Status says what the trim
-changed; nothing was re-verified by a build.
+Size: S = under an hour, M = a day, L = multi-day.
 
 ## P0 - blocks a build
 
-| # | gap | status | evidence | fix | size |
-| --- | --- | --- | --- | --- | --- |
-| P0-1 | No per-arch build entry. | open, narrowed: `CMakeLists.txt` now exists (`hyper_flint_unit`) but the parent does not `add_subdirectory` it. | the file says "NOT ADDED BY THE PARENT YET"; `dev/CMakeLists.txt` does not name `arch/flint`. | Add the `add_subdirectory` call when the parent switches off the generated wrappers. | S |
-| P0-2 | One source needed by the kernel library was absent: `src/ngram/ple_reader.cpp`. | closed | deps/ snapshot deleted from the container | - | - |
-| P0-3 | `deps/` is wired to nothing. | closed | deps/ snapshot deleted from the container | - | - |
-| P0-4 | The llama.cpp checkout is an undeclared build input. | open | `runtime/engine.cpp` includes `ggml.h`; `experts/cpu_experts.cpp` `ggml.h`, `ggml-cpu.h`; `vision/vision.cpp` `clip*.h`, `gguf.h`, `llama.h`, `mtmd-*.h`; `kernels/mmq*.cu` the llama.cpp CUDA kernels. None is in this folder. | Carry `HYPER_GGML_DIR` plus the FetchContent fallback and its includes. | ~40 lines |
-| P0-5 | The CUDA gate and target flags are not carried. | partly fixed | `CMakeLists.txt` sets `HYPER_DEV_ENV_CUDA=1`, `HYPER_Q6K_EXPERTS=1`, `HYPER_GDN_MMA=1`, `GGML_USE_CPU` and `/bigobj`; it does not carry the parent's arch gate or the mmq CUDA flags. | Copy the gate; add the two flags if mmq objects ever build here. | ~50 lines |
+None open. The root `CMakeLists.txt` builds `hyper_flint` from the 23 sources
+`BUILD.txt` names, through the generated wrappers under
+`src/hyper/shell/gen/flint/`, and links `hyper_llamacpp`, `hyper_mmq`,
+`ggml-cpu`, `ggml-base`, the CUDA runtime and `Threads`. A model load and a run
+are still the owner's step (`TODO.md` W0); a build is not blocked by this folder.
+
+| # | gap | status |
+| --- | --- | --- |
+| P0-1 | No per-arch build entry. | closed: there is no `CMakeLists.txt` here by design; the parent's wrapper loop is the entry. |
+| P0-2 | A source the kernel library needed was absent. | closed: the deps snapshot was deleted. |
+| P0-3 | `deps/` was wired to nothing. | closed: deleted. |
+| P0-4 | The llama.cpp checkout is a build input. | closed: `hyper_llamacpp` is an INTERFACE target exporting `ggml/include`, `ggml/src`, `src/ggml-cuda`. |
+| P0-5 | CUDA gate and target flags were not carried. | closed: the parent sets `HYPER_DEV_ENV_CUDA=1`, `HYPER_Q6K_EXPERTS=1`, `HYPER_GDN_MMA=1`, `HYPER_NVFP4=1`, `/bigobj` and `--extended-lambda -use_fast_math` for `hyper_flint`. |
 
 ## P1 - blocks a serve, or a one-family build
 
 | # | gap | status | evidence | fix | size |
 | --- | --- | --- | --- | --- | --- |
-| P1-1 | `runtime/engine.cpp` included and constructed the three other units. | fixed in this copy | `runtime/engine.cpp:1989` is `enum class Family { kFlint }`; one registry row, one factory case; no other-unit include. | none | - |
-| P1-2 | `runtime/main.cpp` reached into Qwen4's PLE table and env knobs. | fixed in this copy | no `qwen4` include or call remains in `runtime/main.cpp`. | none | - |
-| P1-3 | `runtime/engine.hpp` carried Inkling 2 staging state and arch-named comments. | partly fixed in this copy | five `stage_*` counters at 1111-1115 now cite `HYPER_STAGE_INFO`; the residual and visit comments at 581 and 640 are family-neutral; generic base comments still mention Inkling 2 at 7-8 and 125. | Finish rewording; drop the counters with the staging code. | ~5 lines |
-| P1-4 | `runtime/engine.cpp` kept an Inkling 2 exception and Inkling env reads. | partly fixed in this copy | `runtime/engine.cpp:8056,8104,8178,8182` now read `HYPER_STAGE_INFO`, `HYPER_STAGE_LOG` and `HYPER_STAGE_GROUP_MAX`; the old Inkling-named comments at 6643 and 6966 are reworded. | Finish other-family comment cleanup; cosmetic for a one-family build. | ~5 lines |
-| P1-5 | The vision registry and encoder named the other families. | partly fixed in this copy (one comment left) | `vision/vision_registry.hpp` holds the `flint` row only; line 50 still says the help joins "qwen35moe and Inkling 2". The Inkling 2V projector case is deleted from `vision/vision.cpp`. | Reword line 50. | S |
-| P1-6 | One `..` include did not resolve in the folder. | closed | deps/ snapshot deleted from the container | - | - |
-| P1-7 | Prune order: the deletes could not land before the registry and host trim. | fixed | the trim and the deletes are both in this copy. | none | - |
-| P1-8 | `--help` text hardcoded the other families. | open | `runtime/main.cpp:1` names Qwen3.6 and Inkling 2; `runtime/main.cpp:2018,2022` print the Inkling-only flags. | Reword line 1; delete the two help lines. | ~10 lines |
-| P1-9 | The startup line reported a Qwen4 cache name. | fixed in this copy | no `HYPER_QWEN4_IDX_KV` remains in `runtime/main.cpp`. | none | - |
+| P1-1 | `runtime/engine.cpp` included the other units. | fixed | `enum class Family { kFlint }`, one registry row, one factory case. | none | - |
+| P1-2 | `runtime/main.cpp` reached into another unit's tables. | fixed | no other-unit include or call remains. | none | - |
+| P1-3 | `runtime/engine.hpp` carried another unit's staging state. | fixed in this copy | the staging counters cite `HYPER_STAGE_INFO`; generic base comments still name an engine, tracked in P2-14. | finish the comment sweep | S |
+| P1-4 | `runtime/engine.cpp` kept another unit's env reads. | fixed in this copy | the stage switches read `HYPER_STAGE_INFO`, `HYPER_STAGE_LOG` and `HYPER_STAGE_GROUP_MAX`. | none | - |
+| P1-5 | The vision registry named other architectures. | open (one comment) | `vision/vision_registry.hpp` holds the `flint` row only; one comment still names two architectures. | reword that comment | S |
+| P1-6 | One `..` include did not resolve in the folder. | closed | deps snapshot deleted. | none | - |
+| P1-7 | The deletes could not land before the registry trim. | fixed | both are in this copy. | none | - |
+| P1-8 | `--help` text hardcoded other families. | closed | `runtime/main.cpp` names no family; the two family-only flags are not in the CLI. | none | - |
+| P1-9 | The startup line reported another unit's cache name. | fixed | no such env name remains in `runtime/main.cpp`. | none | - |
 
 ## P2 - cleanup
 
 | # | gap | status | evidence | fix | size |
 | --- | --- | --- | --- | --- | --- |
-| P2-1 | 49 other-unit files sat at the root. | fixed | 44 deleted (Qwen3.6, Inkling 2, Qwen4); the five `gdn_mma*` files stayed as shared kernel support. | none | - |
-| P2-2 | 28 tests and benches sat at the root, none Flint's but one. | open by design | 22 remain; `tests/kernels/sink_attend_test.cu` is the closest to a Flint check, the rest are shared. | Keep; the shared tests guard shared primitives. | - |
-| P2-3 | `deps/src` carried 92 test `main(` definitions. | closed | deps/ snapshot deleted from the container | - | M |
-| P2-4 | Two docs said the move had not happened. | fixed | `AGENTS.md` and `ARCHITECTURE.md` rewritten for the trimmed folder. | none | - |
-| P2-5 | `ARCHITECTURE.md` paths and line numbers were the flat tree's. | fixed | paths are relative to this folder; kernel paths point at `kernels/kernels.cu` or `deps/`. | none | - |
-| P2-6 | Root file count was wrong. | fixed | 81 files: 71 sources, 9 docs, `BUILD.txt`; `CMakeLists.txt` makes 82 entries. | none | - |
-| P2-7 | `deps/` was called byte-identical but was not. | closed | deps/ snapshot deleted from the container | - | - |
-| P2-8 | `--verify` overstated completeness. | fixed in wording | `FILES.md` states the snapshot contents and count; it does not repeat the tool's `missing=0`. | none | - |
+| P2-1 | Other-unit files sat at the root. | fixed | the other units' files were deleted; the five `gdn_mma*` files stayed as shared kernel support. | none | - |
+| P2-2 | Uncompiled test and bench copies sat here. | fixed 2026-12-07 | 22 copies cut; 3 manual tools remain (`tests/bench/draft_cpu_bench.cpp`, `tests/manual/expert_parity.cpp`, `tests/manual/gdn_mma_state_test.cpp`). Evidence in `FILES.md` section 2. | none | - |
+| P2-3 | `deps/src` carried test `main(` definitions. | closed | deps snapshot deleted. | none | - |
+| P2-4 | Two docs said the move had not happened. | fixed | `AGENTS.md` and `ARCHITECTURE.md` describe the trimmed folder. | none | - |
+| P2-5 | `ARCHITECTURE.md` paths were the flat tree's. | fixed | paths are relative to this folder. | none | - |
+| P2-6 | The root file count was wrong. | fixed 2026-12-07 | 107 files: 96 source and header, 10 Markdown, `BUILD.txt`. | none | - |
+| P2-7 | `deps/` was called byte-identical but was not. | closed | deleted. | none | - |
+| P2-8 | `--verify` overstated completeness. | fixed in wording | `FILES.md` states counts and evidence, not a tool's summary. | none | - |
 | P2-9 | CMake line references in `FILES.md` had drifted. | fixed | `FILES.md` cites target names, not line numbers. | none | - |
-| P2-10 | `README.md` described a build that did not exist. | fixed | says the `CMakeLists.txt` is inert and the parent still builds the flat tree. | none | - |
-| P2-11 | `BENCH.md` is consistent, not stale. | no change | PENDING rows remain; no target runs yet. | none | 0 |
+| P2-10 | `README.md` described a build that did not exist. | fixed | it states the wrapper route and that no `CMakeLists.txt` exists here. | none | - |
+| P2-11 | `BENCH.md` is consistent, not stale. | no change | every number is PENDING; no run exists. | none | 0 |
+| P2-12 | `runtime/engine.hpp` still declares `attn_requant` and `loop_bf16`, and comments name a flag (`--attn-requant`) that no CLI parses. | open | the fields have no writer in this container. | delete the fields with the code they serve, or wire the flag | S |
+| P2-13 | `artifact/model_family.hpp` carries an unreachable `Qwen35Moe` enum row, and `artifact/gguf_reader.hpp` has a `qwen35moe` check beside it. | open | no compiled source calls `check_architecture` or `check_engine_architecture`; the load path uses the engine's own `kFamilies` row, so this guard is dead. | replace the row with the one family this engine runs, or delete the enum and the guard | S |
+| P2-14 | Live code names other families in comments. | open | the per-file list is in `ISOLATION.md` section 4. | reword as each file is next touched | M |
 
-Counts: P0 5 (1 fixed, 1 not a gap, 1 partly fixed, 2 open), P1 9 (5 fixed, 3 partly fixed, 1 open), P2 11 (9 fixed, 2 open by design).
+Counts: P0 5 (all closed), P1 9 (8 fixed or closed, 1 open), P2 14 (11 closed,
+fixed or no change; 3 open: P2-12, P2-13, P2-14).
 
 ## Single biggest blocker
 
-P0-1: the entry exists but the parent does not `add_subdirectory` it, so nothing
-builds from this folder's `CMakeLists.txt`. Every other gap stays invisible
-to a build.
+P2-13: the metadata guard recognises one other family and refuses the one this
+container runs, but no compiled source calls it. A `flint` GGUF is accepted by the
+engine's own registry row, so nothing is blocked today; the dead guard, the dead
+config behind it (P2-12) and the comments (P2-14) are the cleanup left.
 
 ## State 2026-12-07 (multi-arch milestone)
 
-- The container sources are compiled as `hyper_<arch>` through the generated per-file
-  wrappers; this folder's `CMakeLists.txt` is not added by the parent yet, so it builds
-  nothing.
-- `kernels/mmq.hpp`, `fattn.hpp` and `kernels/gdn_mma.hpp` here are forwarding stubs to the flat headers: the
-  shared kernels are still compiled once, so this folder is not yet self-contained.
-- The `kernels/kernels.cu`, `kernels/fwht.cu`, `kernels/mmq*.cu` and `fattn.cu` copies in this folder are not compiled by
-  the milestone build; wave 2 forks them into `hyper_<arch>` and drops the shared hyper libraries.
-  A fork also needs `ggml-cuda/quantize.cu`, `ggml-cuda/template-instances/mmq-instance-{mxfp4,nvfp4}.cu`
-  and `src/hyper/host/ggml_cuda_host.cu` copied here and wrapped, or the link fails (tried and reverted
-  2026-12-07).
-- A load test with this container's model through `hyper_multi` passed (see `docs/MEMORY.md`).
-- Still open: the container `CMakeLists.txt` is not added by the parent yet; the
-  `INKLING2_*` stage switches are now the family-neutral `HYPER_STAGE_*` names.
+- The container sources are compiled as `hyper_flint` through the generated
+  per-file wrappers in `src/hyper/shell/gen/flint/`; there is no per-folder
+  `CMakeLists.txt`.
+- `kernels/mmq.hpp`, `kernels/gdn_mma.hpp`, `kernels/fwht.hpp` and
+  `kernels/native_mmvq.hpp` are this engine's own declarations, not forwarding
+  stubs.
+- `kernels/kernels.cu`, `kernels/fwht.cu`, `kernels/iq_kernels.cu`,
+  `kernels/verify_kernels.cu`, `kernels/mmq*.cu` and `platform/device.cu` are
+  compiled here per engine from `BUILD.txt`.
+- A load test through the binary is recorded in `docs/MEMORY.md`; nothing here
+  re-runs it.
+- Still open: P2-12, P2-13, P2-14 and the one comment in P1-5.

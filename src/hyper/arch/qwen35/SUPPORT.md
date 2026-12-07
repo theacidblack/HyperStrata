@@ -9,10 +9,11 @@ evidence column. Unmeasured stays PENDING; a dispatch table alone is not support
 ## Rule
 
 - Quant types are never removed or narrowed, in this engine or any other.
-- Conversion is a choice, not a default. A file loads at its shipped precision when
-  the machine holds it; a BF16 requantize happens only on request, and the estimate
-  is printed first. Never refuse a file for size, and never widen or narrow it
-  silently.
+- A type with no native matrix-vector path is converted to BF16 or F32 at load
+  (`upload_as()` keeps a dense matrix in its GGUF type only when
+  `native_mmvq_supported(type)` is true). The row below says which types take
+  that path; nothing is widened or narrowed silently.
+- Never refuse a file for size: the estimate is printed and the machine decides.
 - Every claim needs: a native row, a parity check, a load record on a real lane.
 
 ## Recommended setting
@@ -74,13 +75,16 @@ dispatch and byte sizes, not arithmetic.
 
 ## Published files (survey)
 
-PENDING. The Unsloth repo file list and the third-party authors users pick, each
-file marked NATIVE / CONVERTED / REFUSED with its size. Filled by the W11 survey.
-This repo is the MTP build: the draft head is part of the support claim.
+Measured 2026-12-07 from the repo's GGUF headers; the full table is `TODO.md`
+W11 A. 29 files: 23 weight GGUFs, 3 mmproj, 1 imatrix, 2 text. Verdict:
+26 NATIVE (23 weights + 3 mmproj), 0 CONVERTED, 0 REFUSED; the imatrix is not a
+model. Five weight files do not fit this rig (8 GB VRAM / 32 GB RAM) at their
+shipped size, which is a size refusal, not a support refusal; three more are
+marginal. This repo is the MTP build: the draft head is part of the support claim.
 
 ## Non-weight assets
 
-Audited 2026-12-07 (TODO.md W12). "Engine" is the binary in this folder; "server" is
+Audited 2026-12-07 (TODO.md W11 B). "Engine" is the binary in this folder; "server" is
 `serve/`, which owns its half and is not this folder's to change.
 
 | asset | read today | by whom | notes |

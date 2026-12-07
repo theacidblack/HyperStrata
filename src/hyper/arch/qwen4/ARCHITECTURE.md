@@ -9,21 +9,40 @@ where, which kernel runs when, and what the engine refuses.
 Every number is from a recorded run in the workspace model records, a repo path,
 or a measured record named inline.
 
+## 0. Module boundaries
+
+Each module owns one responsibility, and dependencies run one way: a module may
+include a lower module's header, never the reverse.
+
+| module | owns | may include |
+| --- | --- | --- |
+| `model/` | the unit: shape, loader, trunk, output rows, metadata refusals, replay, profiler | every module below, `qwen4.hpp` |
+| `attention/`, `ple/`, `gdn/`, `hyper_connections/`, `experts/`, `drafter/` | one subsystem each: QSA and sparse/tiled attention, the PLE reader and block, the fused GDN step, the two hyper-connection passes, the CPU expert path and the shared expert, MTP and the drafters | `kernels/`, `core/`, `platform/`, `qwen4.hpp` |
+| `kernels/` | the device primitives and their host facades | `core/`, `platform/` |
+| `cache/`, `platform/`, `vision/`, `core/`, `artifact/`, `spec/` | the conversation store, device and memory facts, the image encoder, the host policies and shapes, the GGUF reader and the family row, the draft policy | each other; no model code |
+| `runtime/` | the entry point, the engine host, and the developer metrics | every module above |
+| `shell/` | the shared prelude the generated wrappers include | nothing in this folder |
+
+`qwen4.hpp` is the unit's one public face: it declares the block table and the
+`Qwen4` class, and it is what `runtime/engine.cpp` includes. No module includes
+another arch's folder; the only doors out are the `Engine` interface and the one
+registry row, both in `runtime/engine.cpp`.
+
 ## 1. Entry points and load order
 
 One family row and one constructor:
 
-- `runtime/engine.cpp:1989` `enum class Family { kQwen4 };`
-- `runtime/engine.cpp:2019` the family row, arch string `qwen4exp`, q4_0 default, q8_0
+- `runtime/engine.cpp` `enum class Family { kQwen4 };`
+- `runtime/engine.cpp` the family row, arch string `qwen4exp`, q4_0 default, q8_0
   and fp16 opt-in, expert cache on, no cache bias.
-- `runtime/engine.cpp:2030` the arch-name row.
-- `runtime/engine.cpp:2140` `std::make_unique<Qwen4>()`.
+- `runtime/engine.cpp` the arch-name row.
+- `runtime/engine.cpp` `std::make_unique<Qwen4>()`.
 
 From GGUF open to READY:
 
 1. `Engine::load` opens the file set through the split-GGUF reader. Both shards
    are opened; the 10.73 GiB table is located, not read.
-2. `Qwen4::load_geometry()` (`model/qwen4.cpp` 62) runs `load_shape()` and
+2. `Qwen4::load_geometry()` (`model/qwen4.cpp`) runs `load_shape()` and
    `read_qwen4_shape()` from `model/qwen4_layout.hpp`. The first bad key throws with
    its name and value.
 3. Draft state resolves: block 40 is optional. A file with no `nextn.*` block
@@ -45,9 +64,9 @@ From GGUF open to READY:
    is `output.weight`.
 8. `load_drafter()` runs after each pass; `check_draft_block()` refuses a block 40
    that cannot draft.
-9. `alloc_caches()` (`model/qwen4.cpp` 285) sizes the KV cache, the GDN state and the
+9. `alloc_caches()` (`model/qwen4.cpp`) sizes the KV cache, the GDN state and the
    indexer cache. The KV format refusal lives here.
-10. `assign_scratch()` (`model/qwen4.cpp` 344) lays the GDN and attention scratch over
+10. `assign_scratch()` (`model/qwen4.cpp`) lays the GDN and attention scratch over
     one arena, then the PLE block scratch and the indexer scratch.
 11. `runtime/main.cpp` prints `READY <context> stop` after the engine reports its profile
     line.

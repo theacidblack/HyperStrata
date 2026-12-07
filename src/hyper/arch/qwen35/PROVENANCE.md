@@ -12,9 +12,11 @@ changed. Licence: MIT for every llama.cpp/ggml-derived file; the upstream text i
 | `fattn.cu` | our launcher around the kernel above | - | replaces llama.cpp's `launch_fattn()`; adds the `fdec_*` decode kernels. |
 | `mmq.cu`, `mmq_nvfp4.cu`, `mmq_nvfp4_halves.cu` | llama.cpp `ggml-cuda/mmq.cuh`, `quantize.cuh`, `common.cuh` | `3cf03257...` | host facade, tile dispatch, NVFP4 W4A8 selection. The template instantiations are compiled from the pinned checkout, not copied. |
 | `kernels.cu`, `fwht.cu` | arithmetic follows ggml graphs; the code is ours | `3cf03257...` | written here, with the ggml reference named in the file banner. |
+| `kernels/gdn_mma.cu`, `kernels/gdn_mma.cuh`, `kernels/gdn_mma_helpers.cuh` | llama.cpp `7182ef71e6d5dd0c8ea76486fac134fcd25025d4`, GDN MMA PR #29353 | `7182ef71...` | this engine's own copy of the GDN MMA kernel, its argument descriptor and the ldmatrix helpers; the build compiles it here, not from the flat tree. |
 
-`gdn_mma` is reached from this engine but lives in the shared kernel surface today
-(`src/kernels/cuda/gdn_mma.*`, adapted from llama.cpp `7182ef71e6d5dd0c8ea76486fac134fcd25025d4`).
+Cross-engine note: the sibling engines appear in this file only where an origin
+fact needs the engine that owns the code (the hyper-connection mixer and the
+Qwen4 kernels). Nothing here is linked from them.
 
 ## Inherited engine frame
 
@@ -34,5 +36,8 @@ this call is recorded as debt, not as engine ownership.
 
 ## Files this engine does not use
 
-`fattn.cu` and `fattn_mma.cuh` are used here. `mmq` is used here. The engine does not
-call the Qwen4-specific `qwen4_*` kernels; those live in the Qwen4 engine only.
+`fattn.cu` and `fattn_mma.cuh` are used here. `mmq` is used here. The engine does
+not call the hyper-connection kernels (the `fused_gr*` / bf16 helper headers that
+were deleted from this folder in wave 2); they belong to the Qwen4 engine, named
+here only because that is where the origin of those files is recorded. The
+`qwen4_*` kernels live in the Qwen4 engine too.

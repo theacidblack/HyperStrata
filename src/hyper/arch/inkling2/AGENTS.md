@@ -2,8 +2,7 @@
 
 This is the rule sheet for the Inkling 2 unit in this folder. The code is here,
 not in `src/hyper/`; the parent build compiles it through the generated wrappers
-in `src/hyper/shell/gen/inkling2/`, and the `CMakeLists.txt` here is not added by
-the parent.
+in `src/hyper/shell/gen/inkling2/`, and there is no `CMakeLists.txt` here.
 
 Read `../AGENTS.md` first: one arch, one directory, two doors.
 `ARCHITECTURE.md` beside this file holds the internals. Model facts, tensors and
@@ -54,8 +53,8 @@ by `general.architecture` (`root_layout_`, `model/inkling2.cpp` 62-73).
   the core's last layer until the passes are done, then resets `pass_`.
 - `pass_` is `mutable`: the base engine advances the loop in a const call, and
   the graph keys derive from `pass_of`.
-- KV is stored per slot, never per layer (`alloc_caches` 333-361, `save_slots`
-  1119-1149, `card_row_bytes` 1172-1176).
+- KV is stored per slot, never per layer (`alloc_caches` at `model/inkling2.cpp:341`,
+  `save_slots` at `:1127`, `card_row_bytes` at `:1180`).
 - DSpark is a separate `dflash` file (`ds_open`), not a nextn layer. Its kernels
   read q4_0 rows in registers, so another `--kv` is refused, not turned off
   (`model/inkling2.cpp` 55-59).
@@ -75,9 +74,15 @@ by `general.architecture` (`root_layout_`, `model/inkling2.cpp` 62-73).
 ## 5. Tests
 
 - `hyper_ink_kv_fmt_test` (`tests/model/ink_kv_fmt_test.cu`, `add_test` in the parent
-  CMakeLists at 2322). Writes the same K and V into q4_0, q8_0 and fp16 caches
+  CMakeLists at 2279). Writes the same K and V into q4_0, q8_0 and fp16 caches
   and checks each lane against a host reference. Needs a card; exits 77 without
   one.
+- `inkling2_quant_rows_test` (`tests/kernels/quant_rows_test.cpp`),
+  `inkling2_iq1_s_parity_test` (`tests/kernels/iq1_s_parity_test.cu`) and
+  `inkling2_mmq_fallback_test` (`tests/kernels/mmq_fallback_test.cu`): the parent
+  registers all three from this folder's paths (`dev/CMakeLists.txt` 2286-2360).
+- `inkling2_meta_test` (`tests/host/meta_required_test.cpp`,
+  `dev/CMakeLists.txt:2369`): the required-metadata refusals.
 - `tests/arch/inkling2_loop_layout_test.py`: the loop layout is accepted, both
   arch strings register, and the three refusals fire.
 - `tests/arch/vision_registry_test.cpp`: the `inkling2v` projector and the
@@ -100,8 +105,8 @@ by `general.architecture` (`root_layout_`, `model/inkling2.cpp` 62-73).
 - No generalising the loop into shared code.
 - No context reduction: 131072 is the shipped context.
 - No new KV default and no q8_0 or fp16 speed arm without an owner order.
-- No editing this folder's `CMakeLists.txt` as part of a code change; it is a
-  note, and `BUILD.txt` is the source list.
+- No editing a folder `CMakeLists.txt` as part of a code change; there is none in
+  this folder and `BUILD.txt` is the source list.
 
 ## 7. Definition of done
 
@@ -154,40 +159,38 @@ The geometry a maintainer must not break:
   one-false pattern (`docs/models/inkling2.md:46,48`).
 - Activation is SiTU, not SiLU; the output is softcapped at 30.0
   (`docs/models/inkling2.md:52-54`).
-- KV is per slot, never per layer (`model/inkling2.cpp` 333-361). q4_0 is the
-  default; q8_0 and fp16 are opt-in (`AGENTS.md:23`; pinned by
+- KV is per slot, never per layer (`alloc_caches`, `model/inkling2.cpp:341`). q4_0 is the
+  default; q8_0 and fp16 are opt-in (this file, section 3; pinned by
   `tests/model/ink_kv_fmt_test.cu`). DSpark reads q4_0 rows in registers, so another
   `--kv` is refused (`model/inkling2.cpp` 55-59).
 - Context in the file is 1,048,576; the engine ships 131072 and never lowers it
-  (`docs/models/inkling2.md:270`, `AGENTS.md:101`).
+  (`docs/models/inkling2.md:270`; section 6 above).
 - Vision is a separate `mmproj` file with the `inkling2v` projector,
   projection_dim 2304; a 640x640 picture makes 256 rows
-  (`docs/models/inkling2.md:15,259`; `vision/vision.cpp` 186-205). This is the
+  (`docs/models/inkling2.md:15,263`; `vision/vision.cpp` 186-205). This is the
   only arch that reads pictures.
 
 ## 10. Quant support
 
-- `SUPPORT.md` beside this file is the claim of record: the native table at 21-43
-  and the requantized/refused table at 50-59. A dispatch table alone is not
-  support (`SUPPORT.md:7,14`).
+- `SUPPORT.md` beside this file is the claim of record: the native table at 35-58
+  and the requantized/refused table at 69-77. A dispatch table alone is not
+  support (`SUPPORT.md:7,16`).
 - Any type change updates `SUPPORT.md` in the same change: add or remove the row,
   and change its verdict only with a load record and a parity check.
 - Never narrow: a type another arch keeps is compiled here too. NVFP4 stays on
   every arch because the RTX 50 / lane 120 user has no other path
   (`SUPPORT.md:19-20`; `docs/os/MATRIX.md:26`).
-- Known drift to reconcile: `SUPPORT.md:55` still calls IQ1_S (19) REFUSED, while
-  the W11 survey records it CONVERTED (dense to BF16, experts on the CPU lane,
-  `TODO.md` W9 and W11). Fix the row when the type is next touched.
+- IQ1_S (19) sits in the native table with its parity marked PENDING: the code is
+  transcribed and the parity test is registered, but no run is recorded.
 
 ## 11. Docs duty
 
 Update these in the same session as the change, not later:
 
 - `SUPPORT.md`: any quant, lane or published-file verdict.
-- `TODO.md`: W9 quant gaps, W10 lanes, W11 ecosystem; add the task when accepted
-  and mark it done when it lands (`TODO.md:155,205` and W11). `SUPPORT.md:78`
-  points at W10 but no W10 heading exists yet; create it there rather than
-  inventing a second list.
+- `TODO.md`: W9 quant gaps (heading at `TODO.md:155`), W10 lanes (`:314`), W11
+  ecosystem (`:409`), W12 metadata (`:627`); add the task when accepted and mark
+  it done when it lands.
 - `BENCH.md`: every measured run, the best three and the append-only history
   (`BENCH.md:5,11,80`).
 - `ARCHITECTURE.md`: internals, structure and any module move.
@@ -206,13 +209,15 @@ log does not hold.
   (`docs/os/MATRIX.md:45`). One run on 86 never upgrades 89
   (`docs/os/MATRIX.md:44`).
 - CPU fallback is real, not silent success: an expert type with no native slot
-  goes to `cpu_experts` (`runtime/engine.cpp:6508`), and a non-native dense type
-  is converted to BF16 (`runtime/engine.cpp:2297`). Say which lane a file takes.
+  goes to the CPU workers (the `cpu_experts` calls at
+  `runtime/engine.cpp:6516,6520`), and a non-native dense type is converted to
+  BF16 inside `Engine::upload_as` (`runtime/engine.cpp:2273`). Say which lane a
+  file takes.
 - An unsupported card is refused by name, never crashed into: a major above every
   compiled SASS major stops at start (`dev/AGENTS.md`, Rules). Same for a wrong
   projector.
 - Pictures need the `inkling2v` llama.cpp patch applied and the vision stage
-  rebuilt (`tools/vision/Add-Inkling2v.ps1:3-7`); without it `vision.cpp:189-191`
+  rebuilt (`tools/vision/Add-Inkling2v.ps1:3-7`); without it `vision.cpp:183-191`
   throws rather than guessing.
 - No change here may make another engine's files, behaviour or lanes worse
   (`../AGENTS.md` rules 9 and 22).
@@ -230,8 +235,8 @@ log does not hold.
   interface and the registry row (`AGENTS.md` 6; `../AGENTS.md` 15,18).
 - Comments explain why, not what. Source stays pure ASCII with CRLF
   (`dev/AGENTS.md`).
-- A fix ships a test that fails on reversion (`AGENTS.md` 7). Two known holes:
-  `slot_of`, `next_layer` and `visits` are unpinned (`AGENTS.md` 94-95).
+- A fix ships a test that fails on reversion (section 7). Two known holes:
+  `slot_of`, `next_layer` and `visits` are unpinned (section 5).
 
 ## 14. Performance protocol, this engine's own clock
 
@@ -239,14 +244,14 @@ log does not hold.
   (workspace `AGENTS.md` bar table; `tests/speed/perf_model_test.py` carries the
   40.0 target). A target is not a measurement.
 - A speed claim is same-binary A/B, one variable per run, on `rts-v1` with the
-  config in `BENCH.md:46-53` (context 131072, batch 1024, kv q4_0, seed 1234).
+  config in `BENCH.md:46-56` (context 131072, batch 1024, kv q4_0, seed 1234).
 - The clock is `sum(dec_tok)/sum(dec_ms)` from `TEL reqend`, else the engine's
   own line (`BENCH.md:15`). Record it in `BENCH.md`; unmeasured is PENDING
-  (`BENCH.md:74-76`).
-- A number from another arch never transfers (`AGENTS.md` 72).
+  (`BENCH.md:76-78`).
+- A number from another arch never transfers (section 4).
 - Optimize only after the engine is wired, stripped and a baseline is recorded
   (`TODO.md:12-18`: wire W2 in progress, strip W6, optimize W8). Keep the old
-  path until the new one wins the median (`AGENTS.md` 73).
+  path until the new one wins the median (section 4).
 
 ## Work list
 

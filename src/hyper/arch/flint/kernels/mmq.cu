@@ -1,5 +1,5 @@
 // src/hyper/arch/flint/kernels/mmq.cu
-// ggml from; src/hyper/host/ggml_cuda_host.cu supplies the host symbols of ggml-cuda.cu they use.
+// ggml from; third_party/records/llama.cpp/glue/ggml_cuda_host.cu supplies the host symbols of ggml-cuda.cu they use.
 #include "mmq.hpp"
 
 #include "common.cuh"

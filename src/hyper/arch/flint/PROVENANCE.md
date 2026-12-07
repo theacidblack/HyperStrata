@@ -4,19 +4,25 @@ What this engine contains, where each upstream-derived part came from, and what 
 changed. Licence: MIT for every llama.cpp/ggml-derived file; the upstream text is in
 `third_party/licenses/llama.cpp-MIT.txt`.
 
+The frame was copied from the Qwen4 container's trim of the old flat tree; that
+engine is named because the copy came from it and someone comparing the two needs
+to know which file is the parent of this one.
+
 ## Upstream-derived files
 
 | file | upstream | commit | our changes |
 | --- | --- | --- | --- |
-| `kernels/mmq.cu`, `kernels/mmq_nvfp4.cu`, `kernels/mmq_nvfp4_halves.cu` | llama.cpp `ggml-cuda/mmq.cuh`, `quantize.cuh`, `common.cuh` | `3cf03257f219afbe7334045ff7c6a06ac68c627d` | host facade and NVFP4 selection. The `kernels/mmq_nvfp4_halves.cu` copy renames `INKLING2_NVFP4_HALVES` to `HYPER_NVFP4_HALVES`; that rename is a real behaviour difference from the root copy and must be settled when the fork lands. |
-| `kernels/kernels.cu`, `kernels/fwht.cu` | arithmetic follows ggml graphs; the code is ours | `3cf03257...` | byte-identical to the root copy at the audit date. |
+| `kernels/mmq.cu`, `kernels/mmq_nvfp4.cu`, `kernels/mmq_nvfp4_halves.cu` | llama.cpp `ggml-cuda/mmq.cuh`, `quantize.cuh`, `common.cuh` | `3cf03257f219afbe7334045ff7c6a06ac68c627d` | host facade and NVFP4 selection. The `kernels/mmq_nvfp4_halves.cu` copy renames `INKLING2_NVFP4_HALVES` to `HYPER_NVFP4_HALVES`; that rename is a real behaviour difference from the root copy. |
+| `kernels/kernels.cu`, `kernels/fwht.cu` | arithmetic follows ggml graphs; the code is ours | `3cf03257...` | forked from the root copy; the two have diverged since (file banner and local edits), so the root copy is not a reference for this one. |
 | `model/flint.cpp`, `flint.hpp` | math reference is llama.cpp's `src/models/flint.cpp` (`a37cc46104`) | - | written here: geometry, layer path, routing, KV ring. |
 
-This engine does not call `fattn_*` or `fdec_*`. `fattn.cu` and `fattn_mma.cuh` are
-present in the folder only as part of the flat-tree copy and are not compiled; the fork
-should not carry them.
+This engine does not call `fattn_*` or `fdec_*`. No attention or decoder file
+from the flat tree is in this folder, and no source here includes one. The
+attention this engine runs is `attend`/`attend_batch` in `kernels/kernels.cu`.
 
-`gdn_mma` is not called by this engine.
+`gdn_mma` is not called by this engine. The five `kernels/gdn_mma*` files stay
+because `kernels/kernels.cu` includes `kernels/gdn_mma.hpp` under `HYPER_GDN_MMA`
+and the kernel library expects the symbols; nothing in `model/flint.cpp` reaches them.
 
 ## Inherited engine frame
 
@@ -35,6 +41,9 @@ and `available_host_bytes` come from `src/hyper/host/conversation_file.cpp` and
 
 ## Tests
 
-No target compiles or links this engine today. Registry checks read `runtime/engine.cpp` as text;
-kernel tests use root copies. The fork must give this engine a test that fails if its
-behaviour is reverted.
+Five test sources here are named by root `CMakeLists.txt` targets that compile them
+against this folder's own kernels; three manual tools are not compiled by any target.
+The tests prove the metadata rules, the resident gate, the quant rows, the MMQ tile
+fallback and IQ1_S parity. There is still no test that would fail if this unit's
+attention, routing or KV ring were reverted; that remains the first test job for this
+container.

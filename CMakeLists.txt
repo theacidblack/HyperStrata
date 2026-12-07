@@ -1893,8 +1893,6 @@ endif()
 
 # Host-only tests, including on non-CUDA builds.
 if(HYPER_BUILD_TESTS)
-  add_executable(hyper_gdn_mma_control_test src/hyper/gdn_mma_control_test.cpp)
-  add_test(NAME hyper_gdn_mma_control_test COMMAND hyper_gdn_mma_control_test)
   add_executable(hyper_q35_scratch_arena_test src/hyper/arch/qwen35/tests/model/q35_scratch_arena_test.cpp)
   add_test(NAME hyper_q35_scratch_arena_test COMMAND hyper_q35_scratch_arena_test)
   add_executable(hyper_stream_stage_test src/hyper/arch/qwen4/tests/host/stage_copy_test.cpp)

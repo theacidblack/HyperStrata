@@ -17,12 +17,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from suite import Suite  # noqa: E402
 
 DEV = Path(__file__).resolve().parents[2]
-SRC = DEV / "src/hyper"
+SRC = DEV / "src/hyper/arch/qwen4"
+KERNELS = DEV / "src/hyper"
+ARCH = DEV / "src/hyper/arch"
 
 
 def main() -> int:
     s = Suite("qwen4_kv_rotate")
-    kernels_cu = (SRC / "kernels.cu").read_text(encoding="utf-8")
+    kernels_cu = (KERNELS / "kernels.cu").read_text(encoding="utf-8")
     qwen4_cpp = (SRC / "qwen4.cpp").read_text(encoding="utf-8")
 
     # The shared primitives already carry the switch.
@@ -50,7 +52,7 @@ def main() -> int:
 
     # The other two arches keep their own call sites; this change must not touch them.
     for unit in ("qwen35.cpp", "flint.cpp"):
-        text = (SRC / unit).read_text(encoding="utf-8")
+        text = (ARCH / unit.split(".")[0] / unit).read_text(encoding="utf-8")
         s.check("opt_.kv_rotate" in text, f"{unit} still wires the rotation")
     return s.report()
 

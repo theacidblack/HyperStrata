@@ -53,9 +53,14 @@ def test_qwen_card_sets_unchanged():
 
 
 def test_other_families_carry_their_card_values():
-    assert model_card_sampling("inkling2", True) == {"temperature": 1.0, "top_p": 1.0, "top_k": 0}
+    assert model_card_sampling("inkling2", False) == {"temperature": 1.0, "top_p": 1.0, "top_k": 0}
+    assert model_card_sampling("inkling2", True) == {"temperature": 1.0, "top_p": 1.0, "top_k": 0,
+                                                    "presence_penalty": 1.5}
     assert model_card_sampling("flint", False) == {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
-    assert model_card_sampling("qwen4", True) == {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
+    assert model_card_sampling("flint", True) == {"temperature": 1.0, "top_p": 0.95, "top_k": 20,
+                                                 "presence_penalty": 1.5}
+    assert model_card_sampling("qwen4", True) == {"temperature": 1.0, "top_p": 0.95, "top_k": 20,
+                                                  "presence_penalty": 1.5}
     assert model_card_sampling(None, True) == {}
     assert model_card_sampling("llama", True) == {}
 

@@ -11,7 +11,8 @@ accident:
     `uploaded_`, which load() drops after the copy lands.  Without the registration the source pages
     of the card's experts stay in the OS file cache, a second copy of the VRAM set.
 
-Every family shares this code (engine.cpp), so the law is checked once here, not per arch.
+Every family's unit carries this code, so the law is checked once here, on the Qwen4 unit (the
+reference), not per arch.
 """
 from __future__ import annotations
 
@@ -32,7 +33,7 @@ def body(text: str, start: str, stop: str) -> str:
 
 def main() -> int:
     s = Suite("expert_partition")
-    engine = (DEV / "src/hyper/engine.cpp").read_text(encoding="utf-8")
+    engine = (DEV / "src/hyper/arch/qwen4/engine.cpp").read_text(encoding="utf-8")
 
     # The RAM warm's candidate loop skips the experts a slot holds.
     warm = body(engine, "void Engine::start_warm(bool sync)", "void Engine::fill_expert_cache()")
@@ -49,7 +50,7 @@ def main() -> int:
     s.check("for (const auto& [p, n] : uploaded_) drop_pages(p, n);" in load,
             "load() drops the pages of every expert the card took, so RAM keeps no second copy")
 
-    return s.finish()
+    return s.report()
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ void check(bool ok, const std::string& what) {
 /// The engine source beside this test: tests/core/../../src/hyper, from the compiler's own __FILE__.
 fs::path source_dir() {
     const fs::path here = __FILE__;
-    return here.parent_path().parent_path().parent_path() / "src" / "hyper";
+    return here.parent_path().parent_path().parent_path() / "src" / "hyper" / "arch" / "qwen4";
 }
 
 std::string read_source(const char* name) {

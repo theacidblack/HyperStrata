@@ -6,9 +6,10 @@ and the repo rules in `../AGENTS.md` still apply; this page is the local, specif
 
 ## Containers
 
-1. One arch, one directory. **Planned layout:** `arch/qwen35/`, `arch/flint/`, `arch/inkling2/`,
-   `arch/qwen4/`, with shared code in `core/`. The move has not landed yet; until it does, follow
-   the rules as if the directories existed, because the review holds the same line.
+1. One arch, one directory: `arch/qwen35/`, `arch/flint/`, `arch/inkling2/`, `arch/qwen4/`. The
+   shell is `shell/`. This root holds only the shared kernel surface (`kernels.cu`, `fwht.cu`,
+   `mmq*`, `fattn*`, `gdn_mma*`) and its tests. There is no `core/` directory; each container
+   carries its own host and registry.
 2. An arch directory owns its unit, its kernels, its KV rules, its loader, its flags, its tuning
    constants and its tests. If a file is used by only one arch, it belongs to that arch.
 3. Two doors only: the `Engine` virtual interface, and the registry row. Anything else that lets
@@ -31,13 +32,13 @@ and the repo rules in `../AGENTS.md` still apply; this page is the local, specif
     in four engines, and it will break the one nobody was looking at. Copy code into a container
     freely; two containers may hold near-identical files and diverge when their models need it.
 18. The only files meant to stay shared are the ones that are truly invariant: the GGUF reader, the
-    platform shims, the conversation store, the serve protocol, the host and the registry. If one
-    arch needs to change even one of those, fork it into the container and say so; the shared copy
-    stays for the arches that did not need the change.
-19. Shared kernels are not sacred. `kernels.cu`, `mmq*`, `fattn*`, `cpu_experts`, `spill` and
-    `vision` are shared because they happen to be used by more than one arch today, not because
-    they must be. When an arch needs a different shape, tile, quant path or precision, it gets its
-    own copy and tunes it. Never slow one arch to keep a shared kernel serving all.
+    platform shims, the conversation store and the serve protocol. The host and the registry are
+    per container. If one arch needs to change even one shared file, fork it into the container and
+    say so; the shared copy stays for the arches that did not need the change.
+19. Shared kernels are not sacred. The root `kernels.cu`, `fwht.cu`, `mmq*` and `fattn*` are
+    shared because the build compiles them once today, not because they must be. When an arch
+    needs a different shape, tile, quant path or precision, it gets its own copy and tunes it.
+    Never slow one arch to keep a shared kernel serving all.
 
 ## Freeze and guard
 

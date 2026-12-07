@@ -176,13 +176,15 @@ MODEL_CARD_SAMPLING = {
     "qwen36": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
                "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
     # Flint always reasons and has no thinking switch; Unsloth and Recursive give one set: 1.0 / 0.95 / 20.
-    "flint": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    # The thinking set carries the 1.5 presence penalty (anti-repetition while reasoning); the instruct set is unchanged.
+    "flint": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
               "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}},
     # Inkling 2 Mini: Unsloth's settings are temperature 1.0, top_p 1.0, top_k 0 (off) and min_p 0.
-    "inkling2": {"thinking": {"temperature": 1.0, "top_p": 1.0, "top_k": 0},
+    # The thinking set carries the 1.5 presence penalty (anti-repetition while reasoning); the instruct set is unchanged.
+    "inkling2": {"thinking": {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "presence_penalty": 1.5},
                  "instruct": {"temperature": 1.0, "top_p": 1.0, "top_k": 0}},
-    # Qwen4-35B-A3B: the card's thinking set, and its non-thinking set with the card's presence penalty.
-    "qwen4": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    # Qwen4-35B-A3B: the card's thinking set, and its non-thinking set, both with the card's presence penalty.
+    "qwen4": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
               "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
 }
 

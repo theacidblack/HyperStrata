@@ -43,7 +43,7 @@ int main() {
     check(!prefill_uses_groups(1, 1, 12, true), "the control arm forces it even with carry rows");
 
     // 5. The engine asks this rule, and the arm's name is the one the log documents.
-    const std::string engine = read_file(STRATA_SOURCE_DIR "/src/hyper/engine.cpp");
+    const std::string engine = read_file(STRATA_SOURCE_DIR "/src/hyper/arch/qwen4/engine.cpp");
     check(!engine.empty(), "engine.cpp is readable");
     check(engine.find("prefill_uses_groups(carry_rows(), streams(), n_calls, forced_host)") != std::string::npos,
           "engine.cpp asks prefill_uses_groups");

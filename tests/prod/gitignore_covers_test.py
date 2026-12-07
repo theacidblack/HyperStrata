@@ -74,7 +74,7 @@ MUST_BE_IGNORED = (
 
 MUST_BE_TRACKED = (
     "README.md",
-    "src/hyper/engine.cpp",
+    "src/hyper/kernels.cu",
     "launcher/newlab.bat",
     "docs/ENGINE.md",
     "requirements.txt",

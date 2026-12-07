@@ -11,9 +11,10 @@ The check has three parts:
    tools/hip.  src/prefill/ggml_cuda_host.cu is the one allowed exception: the live
    strata_poly_mmq library compiles it for ggml-cuda's host symbols.
 
-2. Unported architectures.  The engine runs three architectures only: qwen35moe (alias
-   clover_moe, tiel36), flint and inkling2.  Strings for any other architecture are reported.
-   A hit in shipping code is a violation.  A hit in a test, a fixture or a comment is a warning.
+2. Unported architectures.  The engine runs four architectures only: qwen35moe (alias
+   clover_moe, tiel36), flint, inkling2 and qwen4exp.  Strings for any other architecture are
+   reported.  A hit in shipping code is a violation.  A hit in a test, a fixture or a comment is
+   a warning.
 
 3. Isolation.  Each architecture is its own unit.  Its name appears only in its own engine
    files, its one registry row per layer, its tests and the presets.  A name in any other
@@ -41,7 +42,7 @@ LIVE_DIRS = ("src/hyper", "serve", "launcher")
 SIZE_ROOTS = ("src", "include", "serve", "launcher", "tools", "tests")
 SIZE_SUFFIXES = {".c", ".cc", ".cpp", ".h", ".hpp", ".cu", ".cuh", ".py", ".ps1"}
 SKIP_DIRS = {"__pycache__", ".pytest_cache", "fixtures", "web", "build", "build-hyper",
-             "build-sm61", "build-vision", "third_party", "packs", "data", "ref"}
+             "build-sm61", "build-vision", "third_party", "packs", "data", "ref", "deps"}
 SCAN_SUFFIXES = {".c", ".cc", ".cpp", ".h", ".hpp", ".cu", ".cuh", ".py", ".ps1", ".json"}
 SIZE_LIMIT = 600
 
@@ -73,32 +74,52 @@ UNPORTED_ARCH_WEAK = re.compile(r"\b(gemma|glm|lfm2)\b")
 COMMENT_PREFIXES = ("//", "#", "/*", "*", "--", "<!--", ";", '"""', "'''")
 
 # ---- isolation ----------------------------------------------------------------
-# The three canonical families, and the arch name the engine uses for each.
+# The four canonical families, and the arch name the engine uses for each.
 FAMILIES = ("qwen36", "flint", "inkling2", "qwen4")
 CANONICAL_ARCH = {"qwen36": "qwen35moe", "flint": "flint", "inkling2": "inkling2", "qwen4": "qwen4exp"}
 ARCH_WORDS = ("qwen35moe", "clover_moe", "tiel36", "flint", "inkling2_loop", "inkling2", "qwen4exp")
 ARCH_RE = re.compile(r"\b(" + "|".join(sorted(ARCH_WORDS, key=len, reverse=True)) + r")\b", re.I)
 ISOLATION_DIRS = ("src/hyper", "serve", "launcher/lab")
 ISOLATION_SUFFIXES = {".py", ".cpp", ".hpp", ".h", ".cu", ".cuh", ".ps1", ".json"}
-# a whole file that may name its own architecture: the unit, its registry row, the presets
+# The arch string -> the container directory that owns it.  A name under its own container is its
+# unit; the same name anywhere else is shared code naming an arch, which is the violation.
+ARCH_HOME = {
+    "qwen35moe": "qwen35",
+    "clover_moe": "qwen35",
+    "tiel36": "qwen35",
+    "flint": "flint",
+    "inkling2": "inkling2",
+    "inkling2_loop": "inkling2",
+    "qwen4exp": "qwen4",
+}
+# The engine's one registry is one row per unit, in each container's engine.cpp.
+ENGINE_REGISTRIES = tuple("src/hyper/arch/%s/engine.cpp" % a
+                          for a in ("qwen35", "flint", "inkling2", "qwen4"))
+# A whole file that may name every architecture: the shell dispatcher and the layering tables.
 ISOLATION_UNITS = {
-    "src/hyper/qwen35.cpp",
-    "src/hyper/qwen35.hpp",
-    "src/hyper/flint.cpp",
-    "src/hyper/flint.hpp",
-    "src/hyper/inkling2.cpp",
-    "src/hyper/inkling2.cu",
-    "src/hyper/inkling2.hpp",
-    "src/hyper/inkling2_kernels.hpp",
-    "src/hyper/qwen4.cpp",
-    "src/hyper/qwen4.hpp",
-    "src/hyper/qwen4_layout.hpp",
+    "src/hyper/shell/dispatch.hpp",
+    "src/hyper/shell/main.cpp",
+    "src/hyper/shell/entries.hpp",
     "serve/archs.py",
     "launcher/legacy/lab/archs.ps1",
     "launcher/presets.json",
 }
-REGISTRIES = ("src/hyper/engine.cpp", "serve/archs.py", "launcher/legacy/lab/archs.ps1",
-              "launcher/newlab/hyperlab/services/models.py", "launcher/newlab/hyperlab/services/archs.py")
+REGISTRIES = ENGINE_REGISTRIES + (
+    "src/hyper/shell/dispatch.hpp",
+    "serve/archs.py",
+    "launcher/legacy/lab/archs.ps1",
+    "launcher/newlab/hyperlab/services/models.py",
+    "launcher/newlab/hyperlab/services/archs.py",
+)
+
+
+def in_own_unit(rel: str, name: str) -> bool:
+    """True when `name` sits in the container directory that owns that arch string."""
+    home = ARCH_HOME.get(name.lower())
+    if not home:
+        return False
+    return (rel.startswith("src/hyper/arch/%s/" % home)
+            or rel.startswith("src/hyper/shell/gen/%s/" % home))
 
 
 def norm(path: Path, root: Path) -> str:
@@ -383,20 +404,19 @@ def parse_engine_table(text: str) -> tuple[list, list, str | None]:
         return [], [], "no kFamilies or kArchNames table"
     desc_archs = re.findall(r'\{"([^"]+)"', desc.group(1))
     pairs = re.findall(r'\{"([^"]+)",\s*Family::(\w+)\}', names.group(1))
-    if len(desc_archs) != 4:
-        return desc_archs, pairs, f"{len(desc_archs)} family rows, expected 4"
     return desc_archs, pairs, None
 
 
 def isolation_check(root: Path) -> list[str]:
-    """Every arch name outside its own unit, and the three registries vs each other."""
+    """Every arch name outside its own unit, and the registries vs each other."""
     out: list[str] = []
 
     for rel in REGISTRIES:
         if not (root / rel).is_file():
             out.append(f"  {rel}: registry file is missing")
 
-    # one registry per layer must name the same three families and the same arch names
+    # one registry per layer must name the same four families and the same arch names.  The
+    # engine layer is four rows, one per container, so read them all and aggregate.
     aliases, serve_fams, err = parse_archs_py(root / "serve" / "archs.py")
     if err:
         out.append(f"  serve/archs.py:1: {err}")
@@ -404,10 +424,21 @@ def isolation_check(root: Path) -> list[str]:
         root / "launcher" / "legacy" / "lab" / "archs.ps1")
     if lab_err:
         out.append(f"  launcher/legacy/lab/archs.ps1:1: {lab_err}")
-    engine_text = (root / "src" / "hyper" / "engine.cpp").read_text(encoding="utf-8", errors="replace")
-    engine_archs, engine_pairs, engine_err = parse_engine_table(engine_text)
-    if engine_err:
-        out.append(f"  src/hyper/engine.cpp:1: {engine_err}")
+    engine_texts: dict[str, str] = {}
+    engine_archs: list[str] = []
+    engine_pairs: list = []
+    for rel in ENGINE_REGISTRIES:
+        path = root / rel
+        text = (path.read_text(encoding="utf-8", errors="replace") if path.is_file() else "")
+        engine_texts[rel] = text
+        archs, pairs, engine_err = parse_engine_table(text)
+        if engine_err:
+            out.append(f"  {rel}:1: {engine_err}")
+        engine_archs.extend(archs)
+        engine_pairs.extend(pairs)
+    if len(engine_archs) != len(FAMILIES):
+        out.append(f"  src/hyper/arch/*/engine.cpp:1: kFamilies names {engine_archs}, "
+                   f"expected {len(FAMILIES)} family rows")
 
     if serve_fams and set(serve_fams) != set(FAMILIES):
         out.append(f"  serve/archs.py:1: FAMILIES is {sorted(serve_fams)}, expected {list(FAMILIES)}")
@@ -417,20 +448,20 @@ def isolation_check(root: Path) -> list[str]:
         out.append(f"  launcher/legacy/lab/archs.ps1:1: PresetFamily rows are {sorted(lab_presets)}, "
                    f"expected {list(FAMILIES)}")
     if engine_archs and set(engine_archs) != {CANONICAL_ARCH[f] for f in FAMILIES}:
-        out.append(f"  src/hyper/engine.cpp:1: kFamilies names {sorted(engine_archs)}, "
+        out.append(f"  src/hyper/arch/*/engine.cpp:1: kFamilies names {sorted(engine_archs)}, "
                    f"expected {sorted(CANONICAL_ARCH[f] for f in FAMILIES)}")
     if aliases and lab_archs and set(aliases) != (set(lab_archs) | set(lab_aliases)):
         out.append("  serve/archs.py:1: ALIASES and launcher/legacy/lab/archs.ps1 name different arch sets: "
                    f"serve {sorted(aliases)}, lab {sorted(set(lab_archs) | set(lab_aliases))}")
     if lab_archs and engine_pairs and set(a for a, _ in engine_pairs) != set(lab_archs):
-        out.append("  src/hyper/engine.cpp:1: kArchNames and launcher/legacy/lab/archs.ps1 Archs differ: "
+        out.append("  src/hyper/arch/*/engine.cpp:1: kArchNames and launcher/legacy/lab/archs.ps1 Archs differ: "
                    f"engine {sorted(a for a, _ in engine_pairs)}, lab {sorted(lab_archs)}")
     if aliases and set(aliases.values()) != set(FAMILIES):
         out.append(f"  serve/archs.py:1: ALIASES maps to {sorted(set(aliases.values()))}, "
                    f"expected {list(FAMILIES)}")
 
     # every occurrence in a shared file is a violation
-    allowed_engine = engine_allowed_ranges(engine_text)
+    allowed_engine = {rel: engine_allowed_ranges(text) for rel, text in engine_texts.items()}
     for rel_root in ISOLATION_DIRS:
         base = root / rel_root
         if not base.is_dir():
@@ -445,14 +476,16 @@ def isolation_check(root: Path) -> list[str]:
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
             for n, line in enumerate(code_lines(rel, text), 1):
-                if rel == "src/hyper/engine.cpp":
+                if rel in ENGINE_REGISTRIES:
                     if line.lstrip().startswith("#include"):
                         continue
-                    if any(lo <= n <= hi for lo, hi in allowed_engine):
+                    if any(lo <= n <= hi for lo, hi in allowed_engine[rel]):
                         continue
                 names: list[str] = []
                 for m in ARCH_RE.finditer(line):
                     name = m.group(0)
+                    if in_own_unit(rel, name):
+                        continue
                     if name.lower() not in {x.lower() for x in names}:
                         names.append(name)
                 if names:
@@ -577,7 +610,7 @@ def main(argv: list[str] | None = None) -> int:
     print()
     if isolation:
         print(f"[ISOLATION] {len(isolation)} finding(s): an arch name outside its own unit, "
-              f"or the three registries disagree")
+              f"or the registries disagree")
         for line in isolation:
             print(line)
     else:

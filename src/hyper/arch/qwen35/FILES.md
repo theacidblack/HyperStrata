@@ -33,7 +33,7 @@ Every file for the other three families was deleted. None remains:
 The code that named those files was trimmed in this copy as well: `engine.cpp`
 now has `enum class Family { kQwen36 }` and one registry row, `main.cpp` no
 longer includes or calls the Qwen4 PLE table. This trim is local to the copy;
-the parent still builds the flat tree.
+the parent builds the copy through `src/hyper/shell/gen/qwen35/`.
 
 ## 3. Shared engine sources present
 

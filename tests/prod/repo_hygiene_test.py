@@ -58,7 +58,12 @@ def main() -> int:
             s.check(False, f"{rel} is UTF-8")
             continue
         s.check("D:\\Developing" not in text, f"{rel} has no local project path")
-        s.check("C:\\Users" not in text.replace("\\\\", "\\"), f"{rel} has no user folder")
+        # A placeholder such as C:\Users\me teaches a user what to type. A real account
+        # folder does not. Strip the two documented placeholders before the check.
+        flat = text.replace("\\\\", "\\")
+        for placeholder in ("C:\\Users\\me\\", "C:\\Users\\<user>\\"):
+            flat = flat.replace(placeholder, "")
+        s.check("C:\\Users" not in flat, f"{rel} has no user folder")
         # A source file never points at a model file or a build output on the author's disk.
         s.check("hyper.exe\\\"" not in text or "build\\hyper.exe --help" in text,
                 f"{rel} quotes no built binary path")

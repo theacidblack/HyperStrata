@@ -29,7 +29,7 @@ void check(bool ok, const std::string& what) {
 
 std::string source_dir() {
     const std::filesystem::path here = __FILE__;
-    return (here.parent_path().parent_path().parent_path() / "src" / "hyper").string();
+    return (here.parent_path().parent_path().parent_path() / "src" / "hyper" / "arch" / "qwen4").string();
 }
 
 std::string read_source(const char* name) {

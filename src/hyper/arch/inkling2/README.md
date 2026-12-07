@@ -6,8 +6,9 @@ Inkling 2, with the GGUF arch strings `inkling2` (root layout) and
 one binary; this copy was cut to one so the unit can be read, audited and later
 built on its own.
 
-The cut is file-level only. The parent build still compiles the flat tree. The
-`CMakeLists.txt` here is inert: no `add_subdirectory` names this folder yet.
+The parent build compiles this folder through the generated wrappers in
+`src/hyper/shell/gen/inkling2/`. The `CMakeLists.txt` here is not added by the
+parent; the wrapper route is the build entry.
 
 ## Counts, from a listing on 2026-12-07
 

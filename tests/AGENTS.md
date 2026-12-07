@@ -12,7 +12,7 @@ what the engine promises and how that promise is checked. Ship every test to the
 only exists on one PC is a claim nobody can verify. Duplication is fine, a hidden test is not.
 
 **Every test lives here.** One home: `tests/`, sorted by the fact it protects (the folder map
-below), never left beside the code it exercises and never in `livetesting/`. A test that needs a
+below), never left beside the code it exercises and never in a scratch folder. A test that needs a
 card, a driver, a real signal or a subprocess still lives here; it is marked, labelled `hardware`
 and returns 77 without its hardware. It is not exiled for needing hardware.
 

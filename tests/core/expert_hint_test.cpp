@@ -1,7 +1,7 @@
 // tests/core/expert_hint_test.cpp - checks the expert hint table: self test, a realistic stream, bounds, decay.
 //
 // Header-only, no GPU, no framework, no allocation.  Every case prints one line; any failure sets the exit code.
-#include "hyper/expert_hint.hpp"
+#include "expert_hint.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -170,7 +170,8 @@ void test_size() {
 
 // A model above the cap the table shipped with (12,032 = 47 x 256) must still get co-activation.  48 slots
 // of 256 experts is 12,288, the shape a 48-block file presents.  Reverting kMaxExpertsTotal to 12,032 leaves
-// the table empty and fails this check.void test_above_the_old_cap() {
+// the table empty and fails this check.
+void test_above_the_old_cap() {
     static ExpertHint h;
     uint16_t counts[48];
     for (int l = 0; l < 48; ++l) counts[l] = 256;

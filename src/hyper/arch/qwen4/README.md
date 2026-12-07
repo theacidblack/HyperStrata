@@ -7,8 +7,9 @@ later built on its own.
 
 Qwen4-35B-A3B is the primary model of the project (owner order, 2026-12-04).
 
-The cut is file-level only. The parent build still compiles the flat tree. The
-`CMakeLists.txt` here is inert: no `add_subdirectory` names this folder yet.
+The parent build compiles this folder through the generated wrappers in
+`src/hyper/shell/gen/qwen4/`. The `CMakeLists.txt` here is not added by the
+parent; the wrapper route is the build entry.
 
 ## Counts, from a listing on 2026-12-07
 
@@ -72,7 +73,7 @@ only the `qwen4exp` row, and `main.cpp` opens as a Qwen4 engine.
   and `fwht.cu` in `strata_poly_engine`; `mmq.cu`, `mmq_nvfp4*.cu` and
   `fattn.cu` in `strata_poly_mmq`. This folder's `CMakeLists.txt` lists copies
   of them, so one copy has to be dropped at wire-in time (GAP P2-4).
-- `fattn.hpp` and `mmq.hpp` here are forwarding stubs to the flat tree; they
+- `fattn.hpp` and `mmq.hpp` here are forwarding stubs to the shared headers in `src/hyper/`; they
   carry no declarations.
 
 ## Pending

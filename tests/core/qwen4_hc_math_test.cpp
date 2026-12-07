@@ -35,7 +35,7 @@ float sigmoid(float x) { return 1.f / (1.f + std::exp(-x)); }
 std::string read_source(const char* name) {
     const std::filesystem::path here = __FILE__;
     const std::filesystem::path path =
-        here.parent_path().parent_path().parent_path() / "src" / "hyper" / name;
+        here.parent_path().parent_path().parent_path() / "src" / "hyper" / "arch" / "qwen4" / name;
     std::ifstream in(path, std::ios::binary);
     if (!in) return {};
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());

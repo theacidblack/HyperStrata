@@ -1,8 +1,9 @@
 # Inkling 2 engine rules
 
 This is the rule sheet for the Inkling 2 unit in this folder. The code is here,
-not in `src/hyper/`; the parent build still compiles the flat tree, and the
-`CMakeLists.txt` here is inert until it is wired in.
+not in `src/hyper/`; the parent build compiles it through the generated wrappers
+in `src/hyper/shell/gen/inkling2/`, and the `CMakeLists.txt` here is not added by
+the parent.
 
 Read `../AGENTS.md` first: one arch, one directory, two doors.
 `ARCHITECTURE.md` beside this file holds the internals. Model facts, tensors and

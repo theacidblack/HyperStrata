@@ -23,9 +23,10 @@ decision, not an agent's. Confirm:
 - The name is settled. The GGUF arch string is the canonical name everywhere; a family name is a
   second string only when one family owns several GGUF arch strings.
 
-## 2. The engine unit
+## 2. The engine container
 
-Create the unit under `src/hyper/`:
+Create the container under `src/hyper/arch/<name>/`. It is a copy of the closest existing
+container, trimmed to the new family, not just a unit file:
 
 | file | holds |
 | --- | --- |
@@ -33,33 +34,59 @@ Create the unit under `src/hyper/`:
 | `<name>.cpp` | the loader, the layer map, the read and decode path, this arch's tuning |
 | `<name>.cu` and `<name>_kernels.hpp` | only if this arch needs kernels no other arch uses |
 | `<name>.cuh` | only for kernels that live beside the unit |
+| `engine.cpp`, `engine.hpp` | the container's host: load, expert cache, KV, staging, decode |
+| `main.cpp` | the container's CLI, config and serve loop |
+| `cpu_experts.cpp`, `spill.cpp`, `stage_copy.hpp`, `dev_*`, `vision.*` | the frame files this family calls |
 
 The class derives from the engine's unit interface and implements what the host calls: load,
 read (prefill), decode (one token), KV format rules and drafter policy. Copy the closest existing
-unit (`qwen35.cpp` for a Qwen-family MoE, `flint.cpp` for a plain MoE, `inkling2.cpp` for a
-repeated core) and delete what does not apply. Do not leave unused fields.
+container (`arch/qwen35/` for a Qwen-family MoE, `arch/flint/` for a plain MoE, `arch/inkling2/`
+for a repeated core) and delete what does not apply. Do not leave unused fields.
 
 Rules that are checked, not advice:
 
-- The unit includes no other unit's header.
+- The unit includes no other container's header.
 - The unit names no other arch in a branch.
 - Shared code learns this arch only through the registries in step 3.
 
-Add the sources to the `hyper` target in `CMakeLists.txt`:
+### Build the container
 
-```cmake
-add_executable(hyper src/hyper/main.cpp src/hyper/engine.cpp src/hyper/qwen35.cpp
-                      src/hyper/flint.cpp src/hyper/inkling2.cpp src/hyper/inkling2.cu
-                      src/hyper/<name>.cpp src/hyper/<name>.cu
-                      ...)
-```
+The engine sources are not compiled directly into `hyper`. They are compiled inside
+`namespace hs_<arch>` by one generated wrapper per file:
+
+1. Add the container's source names to `ENGINE_CPP` and `ENGINE_CU` in `tools/make_unity.py`, and
+   its prefix to `ARCH_PREFIXES`.
+2. Run `python tools/make_unity.py --arch <name>` (or `--all`). This writes
+   `src/hyper/shell/gen/<name>/w_*.cpp` and `w_*.cu`.
+3. Add `<name>` to `_hs_arches` in the "one binary, four engines" block of `dev/CMakeLists.txt`.
+   That loop creates the `hs_<name>` static library and links it into the `hyper` target.
+4. Add the name to `src/hyper/shell/dispatch.hpp`, and its entry to `shell/entries.hpp` and the
+   dispatch in `shell/main.cpp`.
+
+Do not add an `add_executable(hyper ...)` line and do not list the container sources there; the
+wrapper is what keeps the four copies from colliding.
+
+Kernel fork caveat: the root `kernels.cu` and `fwht.cu` are compiled once in `strata_poly_engine`,
+and `mmq*` and `fattn*` once in `strata_poly_mmq`. `make_unity.py` leaves those files out of the
+containers (`SHARED_ENGINE_CU` and the ARCH source lists). If the new arch needs a different kernel,
+fork it into the container: remove it from the shared target and the shared list, add it to the
+container's list, and measure all four arches if the shared path changed. Listing a shared kernel
+in both places defines its symbols twice.
 
 ## 3. The registries
 
 There is one registry per layer. A new arch adds exactly one row to each, and no other file in
 that layer learns the arch's name.
 
-### Engine, C++: `src/hyper/engine.cpp`
+### Shell dispatch: `src/hyper/shell/dispatch.hpp`
+
+Add the GGUF strings and the short container name to `family_for()`. Add the entry declaration to
+`shell/entries.hpp` and the call in `shell/main.cpp`. This is the only shared file that names the
+four containers.
+
+### Engine, C++: `src/hyper/arch/<name>/engine.cpp`
+
+The container carries its own single-family registry, copied from the closest container.
 
 1. Add the family to `enum class Family`.
 2. Add a row to `kFamilies[]`, in the same order as the enum. The fields, in order:
@@ -73,6 +100,7 @@ that layer learns the arch's name.
    | `reserve_mib` | least VRAM kept free beside the expert cache; 0: the default decides |
    | `swap_prefill_mib` | `--phase-swap` P when the caller names none; 0: no swap |
    | `swap_decode_mib` | `--phase-swap` D when the caller names none; 0: no fill-back |
+   | `moe_pipeline` | the unit posts the layer's CPU experts in `moe()` and joins them in `moe_add()` |
 
 3. Add a row to `kArchNames[]` for every GGUF arch string that maps to the family.
 4. Add the case to the `make()` switch that builds the unit. The switch is exhaustive, so the
@@ -80,6 +108,12 @@ that layer learns the arch's name.
 
 Nothing else in `engine.cpp` changes. `find_arch`, `family_desc` and the option checks read the
 tables.
+
+### Vision, C++: `src/hyper/arch/<name>/vision_registry.hpp`
+
+Add one `VisionArch` row: the GGUF arch string, whether it reads pictures, the projector type its
+mmproj file must declare, and the refusal reason when it does not. Copy the container's row and
+trim it; the engine's `--mmproj` check and the server's choice of encoder both read this table.
 
 ### Server, Python: `serve/archs.py`
 
@@ -157,7 +191,7 @@ The full lane adds `-n 8` to the lab and server runs. The old lab's `-SelfTest` 
 switches belong to `launcher/legacy/hyper_lab.ps1` and do not cover the shipped lab.
 
 `check_boundary.py` must report no new isolation finding for the new arch: its name may appear
-only in its unit, in the three registries, in its tests, and in its docs page.
+only in its container, in its registry rows, in its tests, and in its docs page.
 
 ## 6. Docs
 

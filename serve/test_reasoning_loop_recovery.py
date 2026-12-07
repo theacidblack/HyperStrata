@@ -49,6 +49,12 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(repeated_cycle(block * 3), 40)
         self.assertEqual(repeated_cycle(block * 2 + [900, 901, 902]), 0)   # two repeats are not a loop
 
+    def test_a_long_paragraph_cycle_is_seen(self):
+        """A 200-id block repeated three times is a loop; the old 128-id window missed it."""
+        block = list(range(1000, 1200))
+        self.assertEqual(repeated_cycle(block * 3), 200)
+        self.assertEqual(repeated_cycle(block * 2 + [7, 8, 9]), 0)         # two repeats are not a loop
+
     def test_a_loop_written_as_one_long_word(self):
         """#1753: a 24k-digit string cycling an 11-digit pattern is one word to the split and never one token twice."""
         self.assertEqual(reasoning_repeat_coverage('Counting the digits of 9^104. ' + '58747693387' * 3000), 1)
@@ -165,15 +171,16 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(len(engine.calls), 1)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
 
-    def test_the_cycle_guard_does_not_cut_reasoning(self):
-        """Reasoning keeps its own detector; the cycle guard watches the answer, not the thought."""
+    def test_the_cycle_guard_also_cuts_reasoning(self):
+        """A phrase cycling in the thought is ended by the cycle guard, even with the reasoning detector off."""
         engine = RecordingEngine(self.tok, [self.loop])
         service = Service(engine, self.tok, None)
         service.answer_room = False      # these cases test the loop guards at the cap itself
+        service.reasoning_loop_recovery = False
         events = list(service.run(self.ids, True, [], 16384, {}, threading.Event()))
         self.assertEqual(service.repeat_stop_tokens, 256)
         self.assertEqual(events[-1][1]['finish'], 'length')
-        self.assertEqual(events[-1][1]['completion_tokens'], 16384)
+        self.assertLess(events[-1][1]['completion_tokens'], 16384)
         self.assertFalse(any(e.kind == 'content' for kind, e in events if kind == 'event'))
 
     def test_the_cycle_guard_ends_a_repeated_answer(self):
@@ -194,7 +201,7 @@ class ReasoningLoopRecovery(unittest.TestCase):
         events = list(service.run(self.ids, True, [], 16384, {}, threading.Event()))
         self.assertEqual(len(engine.calls), 2)
         self.assertEqual(events[-1][1]['finish'], 'length')
-        self.assertEqual(events[-1][1]['completion_tokens'], 16384)
+        self.assertLess(events[-1][1]['completion_tokens'], 16384)   # the resumed loop is ended, not run out
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
 
     def test_repeated_final_text_does_not_change_sampler_or_prompt(self):

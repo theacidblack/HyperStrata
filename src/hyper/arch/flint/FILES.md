@@ -29,7 +29,8 @@ Every file for the other three families was deleted. None remains:
 The code that named those files was trimmed in this copy as well: `engine.cpp`
 now has `enum class Family { kFlint }` and one registry row; `vision_registry.hpp`
 holds the `flint` row only; `main.cpp` no longer includes or calls the Qwen4 PLE
-table. This trim is local to the copy; the parent still builds the flat tree.
+table. This trim is local to the copy; the parent builds the copy through
+`src/hyper/shell/gen/flint/`.
 
 The five `gdn_mma*` files stayed: they carry no family prefix and are part of the
 shared GDN MMA kernel path compiled from `kernels.cu` under

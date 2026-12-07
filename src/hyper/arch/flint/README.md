@@ -8,11 +8,11 @@ the other families live in their own folders and their files are not here.
 
 The folder is self-contained on purpose: it carries its own copy of the shared
 headers and sources it includes, under `deps\`. It is not a separate repository
-and not a separate binary. The parent `dev\CMakeLists.txt` still builds the flat
-`src\hyper\` tree.
+and not a separate binary. The parent `dev\CMakeLists.txt` builds this folder
+through the generated wrappers in `src\hyper\shell\gen\flint\`.
 
-Status: this is a trimmed copy, not a build entry. `CMakeLists.txt` here is new
-and inert; the parent does not call `add_subdirectory` on it yet.
+Status: the `CMakeLists.txt` here is not added by the parent; the wrapper route
+in `dev\CMakeLists.txt` is the build entry.
 
 ## Layout
 
@@ -53,8 +53,8 @@ are listed in `ISOLATION.md`.
 
 ## Pending
 
-- The parent does not add `CMakeLists.txt` yet, so nothing builds from this
-  folder.
+- The parent does not add `CMakeLists.txt`; it builds the generated wrappers
+  instead. A manual configure is the only route for this file.
 - The local `CMakeLists.txt` does not add `deps\include`; the self-containment is
   unused until it does.
 - Shared comments and the Inkling-only help text still name other families.

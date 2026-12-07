@@ -11,8 +11,8 @@ name belongs to another arch:
     inkling2 -> inkling2*, ink_*
     qwen4    -> qwen4*
 
-Shared engine files (engine.cpp, kernels.cu, ...) and this arch's own files are
-never touched. It prints every path; nothing is deleted without --apply.
+Engine files with no arch prefix (kernels.cu, engine.cpp, ...) and this arch's own
+files are never touched. It prints every path; nothing is deleted without --apply.
 
     python tools/trim_arch.py --arch qwen4 --dry-run
     python tools/trim_arch.py --arch qwen4 --apply

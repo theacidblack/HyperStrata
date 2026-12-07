@@ -78,7 +78,7 @@
   its foot is two lines (`in use:` and `enter sets:`) instead of one overwritten path. The model
   editor wraps a value that does not fit onto the line under it, so the full model name is readable
   in the split pane, and a path shows its file name and the folder above it rather than
-  `D:\Devel ...`. `-HomeTest -View "editor"` and `-View "mmproj"` render those two frames.
+  a long raw prefix. `-HomeTest -View "editor"` and `-View "mmproj"` render those two frames.
 - 2026-11-30: The picture projector is paired by folder, with a scored fallback for strange
   trees. The model's own folder wins (1000), then the folder above it (500), then a projector
   subfolder (300), then a nearby folder under the same parent (100), and each name token shared with

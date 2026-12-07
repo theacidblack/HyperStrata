@@ -14,7 +14,7 @@
 //
 // Standalone main(); no CMake registration.  Build and run on a CUDA machine, from dev/:
 //   nvcc -std=c++17 -O2 -arch=sm_86 -I src/hyper tests/core/qwen4_hc2_test.cu \
-//        src/hyper/qwen4_hc2.cu src/hyper/qwen4_hc.cu -o qwen4_hc2_test
+//        src/hyper/arch/qwen4/qwen4_hc2.cu src/hyper/arch/qwen4/qwen4_hc.cu -o qwen4_hc2_test
 //   ./qwen4_hc2_test
 // Without a card it prints SKIP: no CUDA device and exits 0.
 #include "qwen4_hc2.hpp"

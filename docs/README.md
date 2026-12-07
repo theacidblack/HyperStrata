@@ -27,8 +27,8 @@ These pages are for people changing the engine; a user does not need them.
 | file | what it is |
 | --- | --- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | how the tree is organised and where a change belongs |
-| [PORTING.md](PORTING.md) | how to add a model family: the unit, the three registries, the tests, the verification matrix |
-| [ENGINE_UNITS.md](ENGINE_UNITS.md) | the planned unit split, with measured sizes and stages |
+| [PORTING.md](PORTING.md) | how to add a model family: the container, the registries, the tests, the verification matrix |
+| [ENGINE_UNITS.md](ENGINE_UNITS.md) | the four arch containers, the shell and the shared kernel surface |
 | [RENAME_PLAN.md](RENAME_PLAN.md) | the planned one-name migration |
 
 ## Model pages

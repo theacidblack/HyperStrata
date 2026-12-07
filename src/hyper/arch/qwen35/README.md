@@ -9,11 +9,11 @@ unit of the one `hyper.exe`; the other families live in their own folders.
 
 The folder is self-contained on purpose: it carries its own copy of the shared
 headers and sources it includes, under `deps\`. It is not a separate repository
-and not a separate binary. The parent `dev\CMakeLists.txt` still builds the flat
-`src\hyper\` tree.
+and not a separate binary. The parent `dev\CMakeLists.txt` builds this folder
+through the generated wrappers in `src\hyper\shell\gen\qwen35\`.
 
-Status: this is a trimmed copy, not a build entry. The `CMakeLists.txt` here is
-new and inert; the parent does not call `add_subdirectory` on it yet.
+Status: the `CMakeLists.txt` here is not added by the parent; the wrapper route
+in `dev\CMakeLists.txt` is the build entry.
 
 ## Layout
 
@@ -54,8 +54,8 @@ listed in `ISOLATION.md`.
 
 ## Pending
 
-- The parent does not add `CMakeLists.txt` yet, so nothing builds from this
-  folder.
+- The parent does not add `CMakeLists.txt`; it builds the generated wrappers
+  instead. A manual configure is the only route for this file.
 - The parent's include root is `src\include`; this target uses `deps\include`.
   The two are not proven equal here.
 - Shared comments and the Inkling-only help text still name other families.

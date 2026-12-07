@@ -149,3 +149,6 @@ desktop.ini
 # every warm-start file, not only strata-* above
 *.warm-start
 *.warm-start-*.bin
+
+# local loop workbench output (generated, never source)
+/loop_bench.jsonl

@@ -219,10 +219,10 @@ LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads
 # #606 sees one token repeated; a loop can also cycle a whole phrase (a paragraph, a tool call, a table row).
 # Every LOOP_CYCLE_CHECK ids the tail is checked for a block of at most LOOP_CYCLE_PERIOD ids repeated
 # LOOP_CYCLE_REPEATS times and spanning at least LOOP_CYCLE_MIN ids.  That ends the reply as "length".
-LOOP_CYCLE_PERIOD = 128
+LOOP_CYCLE_PERIOD = 512           # a whole paragraph repeated can be 200 ids; 128 missed it (#widen)
 LOOP_CYCLE_REPEATS = 3
 LOOP_CYCLE_MIN = 96
-LOOP_CYCLE_LEAST = 8            # a period shorter than this is too easy to hit by accident (e.g. "abab")
+LOOP_CYCLE_LEAST = 3            # 2 would match "abab" runs; 3 still needs a span of LOOP_CYCLE_MIN ids
 LOOP_CYCLE_CHECK = 16
 LOOP_RECOVERY_LIMIT = 1          # one resume of a repeated reasoning; after it the cycle guard ends the reply
 
@@ -231,20 +231,25 @@ def repeated_cycle(ids, period=LOOP_CYCLE_PERIOD, repeats=LOOP_CYCLE_REPEATS, le
     """The length of the shortest block repeated at the end of ids, or 0 when the tail is not a cycle.
 
     Only whole repeats count, and a single token is left to repeat_stop_tokens.  ``least`` keeps a short
-    block from matching on a handful of ids: it must cover that many ids in total.
+    block from matching on a handful of ids: it must cover that many ids in total.  The comparison reads
+    the ids by index and stops at the first mismatch, so a long period costs almost nothing on a tail that
+    does not repeat.
     """
     n = len(ids)
     for p in range(LOOP_CYCLE_LEAST, min(period, n) + 1):
         need = max(repeats, -(-least // p))          # ceil(least / p)
         span = p * need
         if span > n:
-            continue
-        block = ids[n - span:n - span + p]
-        if len(set(block)) < 2:
+            continue                                # a longer period needs an even longer tail
+        start = n - span
+        if all(ids[start + i] == ids[start] for i in range(1, p)):
             continue                                # one token repeated: repeat_stop_tokens' job
-        if any(p % q == 0 and block == block[:q] * (p // q) for q in range(2, p)):
+        short = next((q for q in range(2, int(p ** 0.5) + 1) if p % q == 0
+                      and (all(ids[start + i] == ids[start + (i % q)] for i in range(p))
+                           or all(ids[start + i] == ids[start + (i % (p // q))] for i in range(p)))), None)
+        if short is not None:
             continue                                # the block is itself a shorter cycle ("abab")
-        if ids[n - span:] == block * need:
+        if all(ids[k] == ids[k - p] for k in range(start + p, n)):
             return p
     return 0
 
@@ -1121,7 +1126,7 @@ class Detokenizer:
             return self.inc.decode(self.tok.token_bytes(t))
         self.ids.append(t)
         text = self.tok.decode(self.ids)
-        if text.endswith("�"):
+        if text.endswith("\ufffd"):
             return ""
         delta, self.sent = text[self.sent:], len(text)
         return delta
@@ -1347,7 +1352,7 @@ class Service:
         self.vram_reserve_asked = False                  # a POST /v1/vram was made (vram_reserve None is then asked)
         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
-        self.reasoning_loop_recovery = False
+        self.reasoning_loop_recovery = "stop"           # detect a repeated reasoning by default; "recover" is opt-in
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
@@ -1379,9 +1384,16 @@ class Service:
 
         A family with no row adds nothing, so its stop set stays exactly its tokenizer's.  Called again once
         the model's architecture is known, because a Service is built before its run config's arch is set.
+        The engine ends a reply on the family ids too, not just the server stream.
         """
         tok = self.tok if tokenizer is None else tokenizer
-        self.stop_ids |= set(archs.family_stop_ids(self.model_arch, getattr(tok, "special_ids", None)))
+        added = set(archs.family_stop_ids(self.model_arch, getattr(tok, "special_ids", None)))
+        if not added:
+            return
+        self.stop_ids |= added
+        engine = getattr(self, "engine", None)
+        if engine is not None:
+            engine.eos_ids = frozenset(set(getattr(engine, "eos_ids", ()) or ()) | added)
 
     def _read_tokenizer(self, tokenizer) -> None:
         """What the model's tokenizer says of the model: the texts that stay text inside a message, the tokens that
@@ -2698,10 +2710,45 @@ class Service:
             return ids
         keep_start = (prompt_room + 1) // 2
         keep_end = prompt_room - keep_start
-        removed = len(ids) - prompt_room
+        starts = self._message_start_ids()          # a raw cut can split a role block and join two ids
+        head = ids[:keep_start]
+        if starts:
+            head = head[:self._last_boundary(head, starts)]
+        tail = ids[-keep_end:] if keep_end else []
+        if starts:
+            at = self._first_boundary(tail, starts)
+            if at is not None:
+                tail = tail[at:]
+        removed = len(ids) - len(head) - len(tail)
         print(f"[hyper] the prompt did not fit the context ({ctx} tokens): its {removed} middle tokens were "
               f"left out (truncate_middle)", flush=True)
-        return ids[:keep_start] + (ids[-keep_end:] if keep_end else [])
+        return head + tail
+
+    def _message_start_ids(self):
+        """The token ids a message begins with, or () when the tokenizer has no such token."""
+        try:
+            enc = self.tok.encode("<|im_start|>", parse_special=True)
+        except Exception:
+            return ()
+        return tuple(enc) if len(enc) == 1 else ()
+
+    @staticmethod
+    def _last_boundary(ids, starts):
+        """The index of the last message start in ids, or 0 when there is none."""
+        n = len(starts)
+        for i in range(len(ids) - n, -1, -1):
+            if tuple(ids[i:i + n]) == starts:
+                return i
+        return 0
+
+    @staticmethod
+    def _first_boundary(ids, starts):
+        """The index a kept tail begins at: the first message start, or None when there is none."""
+        n = len(starts)
+        for i in range(len(ids) - n + 1):
+            if tuple(ids[i:i + n]) == starts:
+                return i
+        return None
 
     def forget_prompt(self, ids):
         if self.prompts is not None:
@@ -3033,6 +3080,27 @@ class Service:
             out.append(m)
         return out
 
+    def no_greedy_thinking(self, sampling, thinking):
+        """Never sample greedily while thinking: greedy decoding repeats a phrase and cannot leave it.
+
+        A request, a Chat setting or a run config that asks for temperature 0 in thinking mode gets the
+        family's card thinking temperature instead, and the substitution is said once.  An instruct request,
+        or a family with no card row, is left exactly as it was asked.
+        """
+        if not thinking:
+            return sampling
+        try:
+            if float((sampling or {}).get("temperature") or 0.0) > 0.0:
+                return sampling
+        except (TypeError, ValueError):
+            return sampling
+        floor = float(model_card_sampling(self.model_arch, True).get("temperature") or 0.0)
+        if floor <= 0.0:
+            return sampling
+        print(f"[hyper] temperature 0 in thinking mode: using {floor:g}; greedy decoding repeats and cannot "
+              f"leave a loop", flush=True)
+        return {**(sampling or {}), "temperature": floor}
+
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
@@ -3047,6 +3115,7 @@ class Service:
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
+        sampling = self.no_greedy_thinking(sampling, thinking)
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         budget = self.reasoning_budget(sampling) if thinking else None
         # Issue 16: a reply as long as the context has left (no max_tokens, or fit_max_tokens) was cut by the context,
@@ -3092,18 +3161,24 @@ class Service:
             """The events with the answer's text cut at a stop string (OpenAI stop, Anthropic stop_sequences)."""
             if stops is None:
                 return evs
-            out = []
+            out, kind = [], None
             for ev in evs:
                 if stops.hit is not None:
                     break                               # nothing after the stop string is sent
-                if ev.kind == "content":
+                if ev.kind in ("content", "reasoning"):
+                    if kind is not None and kind != ev.kind:
+                        held = stops.flush()            # a stop string does not run across content and thinking
+                        if held:
+                            out.append(Event(kind, held))
+                    kind = ev.kind
                     text = stops.push(ev.text or "")
                     if text:
-                        out.append(Event("content", text))
+                        out.append(Event(kind, text))
                     continue
-                held = stops.flush()                    # a stop string does not run across a tool call or thinking
+                held = stops.flush()                    # a stop string does not run across a tool call
                 if held:
-                    out.append(Event("content", held))
+                    out.append(Event(kind or "content", held))
+                kind = None
                 out.append(ev)
             return out
         opening = []                                    # without thinking the prompt ends with the forced opening:
@@ -3125,6 +3200,7 @@ class Service:
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
         if emb and img_keys:
             sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
+        original_sampling, boosted = sampling, False   # the request's own sampler, kept for after a recovery
         # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
         # the PREVIOUS request's decode figures recorded as its own: each pass keeps its own DONE (a segment) if
         # one arrived.  A reasoning-budget continuation is another native generation, not another API request,
@@ -3246,11 +3322,13 @@ class Service:
                                 if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
                                     repeated = True     # #606: a degenerate output, not an answer: end it here
                                     break
-                                if n % LOOP_CYCLE_CHECK == 0 and parser.state != "reasoning":
-                                    # Reasoning has its own detector and recovery; the answer and the
-                                    # tool calls had no guard for a phrase cycling, only for one token.
+                                if n % LOOP_CYCLE_CHECK == 0:
+                                    # Every section is watched for a phrase cycling.  In reasoning the
+                                    # recovery below gets the first chance (it can keep the answer);
+                                    # the cycle ends the reply when recovery is off or used up.
                                     cycle_len = repeated_cycle(raw_ids)
-                                    if cycle_len:
+                                    if cycle_len and (parser.state != "reasoning" or not self.reasoning_loop_recovery
+                                                      or recovery_count >= LOOP_RECOVERY_LIMIT):
                                         repeated = True         # a repeated phrase: degenerate output
                                         break
                                 piece = detok.push(t)
@@ -3327,6 +3405,9 @@ class Service:
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
+                        if boosted:                                  # the recovered pass has ended: the answer keeps the request's own sampler
+                            sampling = original_sampling
+                            boosted = False
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
@@ -3359,6 +3440,7 @@ class Service:
                             if want != tuple(float((sampling or {}).get(k) or 0)
                                              for k in ("temperature", "presence_penalty")):
                                 sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
+                                boosted = True
                             prompt = recover_prompt
                             with self.status_lock:
                                 st["reasoning_recoveries"] = recovery_count
@@ -3722,6 +3804,10 @@ def stuck_in_a_loop(messages) -> bool:
 
     Only the tail counts: a failure early in a long session is normal work.
     """
+    # One exact call repeated three times is the exact-repeat guard's case: it drops that tool and keeps the
+    # rest.  Ending every tool here would starve a model that is only stuck on one broken call.
+    if any(n >= 3 for n in mcp_calls_in_history(messages).values()):
+        return False
     answers = [m for m in messages or []
                if isinstance(m, dict) and m.get("role") == "assistant"]
     if len(answers) >= 2 and _answer_key(answers[-1]) == _answer_key(answers[-2]):

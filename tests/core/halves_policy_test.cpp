@@ -78,7 +78,7 @@ int main() {
     check(!halves_forced(true), "unset leaves an allowing arch whole");
 
     // 3. The engine asks this policy.  A return to the presence check is the bug, not a style change.
-    const std::string engine = read_file(STRATA_SOURCE_DIR "/src/hyper/engine.cpp");
+    const std::string engine = read_file(STRATA_SOURCE_DIR "/src/hyper/arch/qwen4/engine.cpp");
     check(!engine.empty(), "engine.cpp is readable");
     check(engine.find("halves_forced(window_halves())") != std::string::npos,
           "engine.cpp asks halves_forced(window_halves())");

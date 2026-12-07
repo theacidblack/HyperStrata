@@ -40,7 +40,7 @@ Header facts below were read from the GGUF metadata and tensor table on 2026-12-
 ## Architecture
 
 - Trunk: 24 physical layers in four blocks of six (`inkling2.attn_res.block_size` 6). `loop.core_start` 6 and `loop.core_end` 18 mark the 12-layer core (blocks 2 and 3). `num_loops` 3, so 24 + (3 - 1) * 12 = 48 applications. `block_count` 48 in the root layout counts cache slots, not physical layers.
-- Order: layers 0-5 once, 6-17 three times, 18-23 once. `Inkling2::slot_of` maps layer and pass to a slot (`src/hyper/inkling2.hpp` 113-115): pass 0 is slot `il`; pass 1 and 2 of the core are slots `24 + (pass-1)*12 + (il-6)`.
+- Order: layers 0-5 once, 6-17 three times, 18-23 once. `Inkling2::slot_of` maps layer and pass to a slot (`src/hyper/arch/inkling2/inkling2.hpp` 113-115): pass 0 is slot `il`; pass 1 and 2 of the core are slots `24 + (pass-1)*12 + (il-6)`.
 - Slot totals: 48 slots, of which 8 are full-attention and 40 are windowed. The full slots are block 5 (slot 5), block 11 (slots 11, 29, 41), block 17 (slots 17, 35, 47) and block 23 (slot 23). The engine prints this line at load (`inkling2.cpp` 343).
 - Attention: `head_count` 24, `head_count_kv` 8, `key_length` and `value_length` 128. That is 3072 query values and 1024 key/value values against a 2304 hidden width, a 3:1 grouped-query ratio.
 - No rotary embedding: `rope.dimension_count` 0. Each layer has a learned relative bias, `attention.relative_length` 16 bins over `relative_extent` 1024 positions (`attn_rel_bias.weight` [16, 1024]), plus a learned sink term (`attn_sink_proj.weight`, [2304, 24]).
@@ -515,7 +515,7 @@ The rule for a retry is the same as the workspace one: new hardware, a new upstr
 
 ## Engine development notes
 
-- Unit files: `src/hyper/inkling2.cpp` (1112 lines), `inkling2.hpp` (199), `inkling2.cu` (1447), `inkling2_kernels.hpp` (138). The `.cpp` is the loader, geometry, slots, state and route; the `.cu` is the forward kernels.
+- Unit files: `src/hyper/arch/inkling2/inkling2.cpp` (1112 lines), `inkling2.hpp` (199), `inkling2.cu` (1447), `inkling2_kernels.hpp` (138). The `.cpp` is the loader, geometry, slots, state and route; the `.cu` is the forward kernels.
 - Do not trust `inkling2.hpp` line 14, which says the forward pass is not here yet; the comment is stale and the path is in `inkling2.cu` (`docs/ENGINE_UNITS.md`, trap 5).
 - Loop and slot machinery: `slot_of`, `pass_of`, `visit_of`, `next_layer()` (after slot 17's last pass it returns 6, after the last pass it resets to 0), `visits()` (48), `carry_rows()` (4 streams plus 2 banks), `stage_layer()`, `stage_layers()`. `head_key()` and `tail_key()` give each of the 48 applications its own graph.
 - The base engine advances the loop in a const call, so `pass_` is mutable (`inkling2.hpp` 228-230). A copy that makes it a plain member breaks the recorder's keys.
@@ -533,7 +533,7 @@ The rule for a retry is the same as the workspace one: new hardware, a new upstr
   11. `stage_layer()` returns a slice key, not a layer index, and `stage_layers()` also sizes the staging buffer (`docs/ENGINE_UNITS.md`, trap 11).
   12. The 48 slots are not ordered by pass: slots 0-23 are pass 0, 24-35 pass 1, 36-47 pass 2. A copy that iterates `il` and `pass` in the wrong order writes a later pass into an earlier slot.
 - Tests that pin the unit:
-  - `poly_ink_kv_fmt_test` (`src/hyper/ink_kv_fmt_test.cu`) writes the same K/V into q4_0, q8_0 and fp16 caches and checks each lane against a host reference; it needs a card and exits 77 without one. It pins the three formats and the attention read, not the slot arithmetic.
+  - `poly_ink_kv_fmt_test` (`src/hyper/arch/inkling2/ink_kv_fmt_test.cu`) writes the same K/V into q4_0, q8_0 and fp16 caches and checks each lane against a host reference; it needs a card and exits 77 without one. It pins the three formats and the attention read, not the slot arithmetic.
   - `tests/arch/vision_registry_test.cpp` pins the `inkling2v` projector, the `--mmproj` refusal for other arches, and the help text naming `inkling2`.
   - `tests/arch/registry_parity_test.py` pins the six accepted arch strings, the legacy lab's `inkling2_loop` refusal, and the server projector.
   - `tests/speed/perf_model_test.py` carries the 40.0 t/s family target; it is a target, not a measurement.

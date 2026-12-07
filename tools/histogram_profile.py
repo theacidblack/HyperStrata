@@ -17,7 +17,8 @@ per token, so one global ranking compares layers fairly.
 Two files can be written, picked by `--format` (default: from the extension):
 
   * `counts` (`.txt`): lines of "layer expert count", what hyper's `--expert-profile` reads and saves
-    (src/hyper/engine.cpp read_profile): it places experts in VRAM by use per byte from these counts.
+    (src/hyper/arch/<arch>/engine.cpp read_profile): it places experts in VRAM by use per byte from
+    these counts.
   * `strp` (`.bin`): make_profile.py's format for the Qwen3.8-Flash-Next engine (STRP version 1, little-endian): the
     header, the ranked (layer, expert) pairs as u16, then the per-pair slot table as i32.
 

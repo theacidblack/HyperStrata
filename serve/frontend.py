@@ -1209,6 +1209,9 @@ class OutputParser:
         before = self.buf[i - 1] if i else self.line[-1:]
         if before not in ('"', "'", "`"):
             return False
+        if before == "`" and (self.line + self.buf[:i]).count("`") % 2 == 0:
+            # An even count closes inline code, so the tag sits outside it: a real end.
+            return False
         after = self.buf[i + len(THINK_END):]
         if not after:
             return None

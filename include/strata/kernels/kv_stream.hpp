@@ -115,6 +115,10 @@ struct KvStreamCounters {
 /// Synchronous read of the counters (debug and the end-of-request summary).
 KvStreamCounters kv_stream_counters(const KvStreamMap& m);
 
+/// True when the last resolve could not place every missed block (ctl[3]).  A request MUST fail when it is true:
+/// the selection names blocks that are not resident, so the attention would read stale slots.  Never captured.
+bool kv_stream_overflowed(const KvStreamMap& m);
+
 /// Bytes of one block (page) of K and V together.
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt);
 

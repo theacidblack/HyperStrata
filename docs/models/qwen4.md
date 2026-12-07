@@ -576,7 +576,7 @@ against 84% off. The drafter still changes the answer above window 1, so a no-dr
     above 2048 tokens. `=2` forces the mask at any length, the short-context equivalence A/B. `=3` runs
     the mask kernel with an empty selection, the numeric A/B of the mask against dense attention. Values
     outside 0..3 fall back to 1 (`qwen4.cpp` 102-111).
-- Unit files: `src/hyper/qwen4.cpp` (887 lines, geometry, loader, caches, trunk), `qwen4.hpp`, `qwen4_hc.cu`
+- Unit files: `src/hyper/arch/qwen4/qwen4.cpp` (887 lines, geometry, loader, caches, trunk), `qwen4.hpp`, `qwen4_hc.cu`
   (4-stream read/write), `qwen4_ple.cpp` and `qwen4_ple_block.cu` (the NVMe reader and the block),
   `qwen4_qsa.cpp` and `qwen4_qsa.cu` (the indexer), `qwen4_attend_mask.*` (sparse attention over the
   selected blocks), `qwen4_layout.hpp` (the shape check), `qwen4_math.hpp` (delta net and gate helpers)
@@ -593,7 +593,7 @@ against 84% off. The drafter still changes the answer above window 1, so a no-dr
   (`STATUS.md` 56-64; `PERF-EXPERT-CEILING.md` 82-86).
 - The tree also carries inherited Qwen4-family kernels under `include/strata/` and `src/kernels/` for the
   sibling Flash-Next shape (2560 wide, 160-wide heads, 320,001,536 rows, 90-byte rows). They are compiled
-  and called from nowhere in `src/hyper/`. Their constants are wrong for this file, and the reader was
+  and called from nowhere in `src/hyper/arch/qwen4/` or `src/hyper/shell/`. Their constants are wrong for this file, and the reader was
   re-parameterised rather than reused (`FACTS.md` 180-204; `R-C-PLE.md` 26-40).
 - The speed thesis: experts are 18.58 GiB, the card holds about 20% of the slots, a token routes 8 of 256 a
   layer, and 267 misses cost 63-70 ms on the CPU. So one token a step cannot pass about 16 t/s and speed is

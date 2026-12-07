@@ -232,7 +232,8 @@ One commit, because a partial target rename breaks `target_link_libraries` and t
 `--target`:
 
 - `project(strata ...)` -> `project(hyper ...)` and `STRATA_VERSION` -> `HYPER_VERSION`
-  (`CMakeLists.txt:11-12`) together with the 8 sites in `src/hyper/main.cpp`.
+  (`CMakeLists.txt:11-12`) together with the sites in each container's
+  `src/hyper/arch/<family>/main.cpp`.
 - 10 `strata_*` libraries -> `hyper_*`; 4 `strata-*` executables -> `hyper-*`;
   `strata-pack` in the comment -> `hyper-pack`; `_strata_*` variables -> `_hyper_*`.
 - `tools/vision/strata_vision.cpp` output `strata-vision` -> `hyper-vision`.
@@ -255,7 +256,7 @@ One commit, because engine, server, launcher and tests parse each other's text:
 
 - `PolyStrata` -> `HyperStrata` everywhere except `LICENSE` and `NOTICE` (233 -> about 4
   remaining, all legal).
-- Engine prefix in `src/hyper/main.cpp` (`"strata serve: prompt ..."`) and every other
+- Engine prefix in each container's `src/hyper/arch/<family>/main.cpp` (`"strata serve: prompt ..."`) and every other
   `"strata <word>:"` -> `"hyper <word>:"`.
 - `serve/engine_service.py:111` `ENGINE_REQUEST`, the `strata mtp:` reader in
   `serve/server.py`, `serve/server.py` `choices=["mock", "strata"]` and the
@@ -348,8 +349,9 @@ No blocking collision found. Two naming warts to decide outside this plan:
 
 1. **Generated headers.** None: `rg -n 'configure_file' CMakeLists.txt` = 0 and no `*.in`
    template exists. The only injected name is `STRATA_VERSION` via
-   `add_compile_definitions` (`CMakeLists.txt:12`), read at `src/hyper/main.cpp:49,50,645,877,
-   1766,1888,1892,1896`. A stale build tree keeps the old definition; reconfigure fresh.
+   `add_compile_definitions` (`CMakeLists.txt:12`), read in each container's
+   `src/hyper/arch/<family>/main.cpp`. A stale build tree keeps the old definition; reconfigure
+   fresh.
 2. **`EXPORT`/`API` macros.** None: `rg -n 'define\s+STRATA_[A-Z_]*(API|EXPORT)'` = 0. No
    visibility macro or `.def` file to rename.
 3. **String literals tests assert.** `serve/test_server.py:2106-2108` asserts
@@ -464,7 +466,7 @@ void mirror_legacy() {
 
 ### 7.3 One call site
 
-`src/hyper/main.cpp`, first line of `int main(int argc, char** argv)` (line 1746):
+each container's `src/hyper/arch/<family>/main.cpp`, first line of `int main(int argc, char** argv)`:
 
 ```cpp
 hyper::env::mirror_legacy();
@@ -507,7 +509,9 @@ Mechanical rename of the read/write name, no logic change:
 - C++ (71 files, the `rg -l 'getenv|_dupenv_s|GetEnvironmentVariable' src include` set):
   `include/hyper/core/{coupled_draft,dma_batch,emulate,pinned_ring,sm75_series,spec_prob}.hpp`,
   `include/hyper/hip_compat/cuda_runtime.h`, `src/core/{conversation_file,conversation_file_test,device,pinned}.cpp`,
-  `src/hyper/{engine,gdn_mma_control,gdn_mma_control_test,inkling2,kernels,main,mmq,mmq_nvfp4_halves,qwen35,spill}.cpp`,
+  the per-container copies under `src/hyper/arch/<family>/` (`engine.cpp`, `main.cpp`,
+  `<family>.cpp`, `spill.cpp`), and the root `src/hyper/{gdn_mma_control,gdn_mma_control_test,
+  kernels,mmq,mmq_nvfp4_halves}.cpp`,
   `src/kernels/cpu/{expert,expert_layout,iq_avx1,iq_avx2,iq_avx2_parity,iq_avx512,native_expert,nvfp4_avx2,nvfp4_avx512,nvfp4_avx512_parity,pool,q2_avx1,q2_avx2}.cpp`,
   `src/kernels/cuda/{dequant_bf16,fused_gr,gr,iq_kernels,native_bf16,native_mmvq,native_rope,qsa_decode_attn,qsa_prompt_attn,qsa_scores_gfx1100_test,qsa_select,router_top10,s2_expert_grouped,sampler,shared_expert,verify_kernels}.cu`,
   `src/kernels/{expdec_bench,fused_gr_bench,gr_parity,mmvf_rows_parity,mmvq_il_parity,mmvq_multi_parity,native_expert_parity,nvfp4_decode_bench,pdl_parity,ple_parity,qsa_prompt_attn_parity,qsa_rows_bench,qsa_scores_gfx1100_parity,qsa_select_bench,qsa_slots_parity,route_resident_parity,sampler_parity}.cpp`,

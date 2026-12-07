@@ -127,6 +127,9 @@ def check(key: str, v, cfg: dict):
         return float(_number(key, v, hi=1, lo_open=True))
     if rule == "0<=x<=1":
         return float(_number(key, v, hi=1))
+    if rule == "0..64":
+        # 0 is legal ("off": the engine keeps all candidates); 1-64 caps the sampled path.
+        return _number(key, v, whole=True, lo=0, hi=64)
     return _number(key, v, whole=True, lo=1, hi=64)
 
 

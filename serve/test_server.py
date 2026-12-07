@@ -1718,8 +1718,8 @@ class ToolArguments(unittest.TestCase):
 
 
 class SamplingKeys(unittest.TestCase):
-    """The GEN line's sampling keys: top_k 0 ("off") or wider than the engine's 64 get the widest list, 64 (they used
-    to fall back to the engine default 20); a penalty always carries its window."""
+    """The GEN line's sampling keys: top_k 0 is "off" and stays 0 (the engine reads it that way); wider than the
+    engine's 64 gets 64; a penalty always carries its window."""
 
     def keys(self, **sampling):
         return StrataEngine.sampling_keys(sampling).split()
@@ -1727,7 +1727,7 @@ class SamplingKeys(unittest.TestCase):
     def test_top_k(self):
         self.assertIn("top_k=10", self.keys(temperature=0.7, top_k=10))
         self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=64))
-        self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=0))
+        self.assertIn("top_k=0", self.keys(temperature=0.7, top_k=0))
         self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=100))
         for bad in (-1, True, 2.5, "20"):
             self.assertFalse([k for k in self.keys(temperature=0.7, top_k=bad) if k.startswith("top_k=")], bad)

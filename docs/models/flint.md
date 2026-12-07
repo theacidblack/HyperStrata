@@ -287,7 +287,7 @@ Flag rules that matter here (`dev/docs/LAUNCHERS.md:147-175`):
   routing runs on the card.
 - The CPU core pin is set in the lab only; it is not a launcher field.
 
-Dead ends, with the number that closed each one (`docs/perf/DEAD_ENDS.md`):
+Dead ends, with the number that closed each one:
 
 | idea | measurement that killed it | scope |
 | --- | --- | --- |
@@ -306,11 +306,11 @@ Dead ends, with the number that closed each one (`docs/perf/DEAD_ENDS.md`):
 
 Two more results are specific to this family and are tuning facts, not dead ends: a window above 1
 gains nothing without a drafter (`LAUNCHERS.md:78`), and growing the expert cache past the card's
-room costs KV, 2,515 to 2,205 slots on the 2026-11-27 run (`docs/memory/runs.md:76`).
+room costs KV, 2,515 to 2,205 slots on the 2026-11-27 run.
 
 ## Engine development notes
 
-Files: `dev/src/hyper/flint.hpp` and `dev/src/hyper/flint.cpp`. One `Block` per layer holds the
+Files: `dev/src/hyper/arch/flint/flint.hpp` and `dev/src/hyper/arch/flint/flint.cpp`. One `Block` per layer holds the
 weight handles, the sink logits and the caches; `blocks_` is indexed by layer number.
 
 What would silently break a copy of another arch:

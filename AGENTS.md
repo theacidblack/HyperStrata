@@ -72,18 +72,19 @@ calls, platform, the GGUF reader, the conversation store, vision and the protoco
 
 One change belongs to one arch. This is not a style note; it is the support model.
 
-- Each arch owns its files. Today: `src/hyper/qwen35.cpp` (Qwen3.6 and its distills),
-  `src/hyper/flint.cpp`, `src/hyper/inkling2.cpp` and `src/hyper/inkling2.cu`, and
-  `src/hyper/qwen4.cpp`/`qwen4.hpp` with its own `qwen4_hc`, `qwen4_ple`, `qwen4_qsa` and
-  `qwen4_attend_mask` files.
-- Each arch has one row in the single registry per layer: the family table in
-  `src/hyper/engine.cpp`, `serve/archs.py`, and `launcher/legacy/lab/archs.ps1`.
+- Each arch owns its container: `src/hyper/arch/qwen35/` (Qwen3.6 and its distills),
+  `src/hyper/arch/flint/`, `src/hyper/arch/inkling2/`, and `src/hyper/arch/qwen4/` (its unit,
+  `qwen4_hc`, `qwen4_ple`, `qwen4_qsa` and `qwen4_attend_*` files). Each container also carries
+  its own `engine.cpp`, `main.cpp` and frame files.
+- Each arch has one row in the registry per layer: the family table in its container's
+  `engine.cpp`, its `vision_registry.hpp`, `serve/archs.py`, the lab arch tables, and the shell
+  dispatch in `src/hyper/shell/dispatch.hpp`.
 - Shared code may branch on an arch only through that table. A second `if (name == "...")` on
   shared code is a defect, not a shortcut.
 - A change for one arch must pass the other arches' tests without editing those tests, and must
   not change how they run. Same binary, same prompt, other family: unchanged.
 - Never fix arch A by changing arch B's files, defaults, sampling or tests.
-- Adding or removing an arch touches its own unit and the three registry rows only. If it needs a
+- Adding or removing an arch touches its own container and its registry rows only. If it needs a
   change inside another arch's unit, the design is wrong.
 - Each arch is Hyper-native, not a portable fallback. It owns its loader, routing, KV default,
   flags and kernel choices, tuned for this engine. A generic path that serves two arches by
@@ -101,7 +102,7 @@ One change belongs to one arch. This is not a style note; it is the support mode
   meet only at the unit interface and the registry.
 - Isolation stops at the primitives. A change inside one arch unit cannot move another arch. A
   change in a shared primitive (kernels, platform, the GGUF reader, the conversation store, the
-  protocol) can move all three, so it is measured on all three with a same-binary A/B, not just
+  protocol) can move all four, so it is measured on all four with a same-binary A/B, not just
   on the one that motivated it. Claim isolation only for the unit; call the shared layer shared
   risk.
 

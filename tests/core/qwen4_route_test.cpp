@@ -100,7 +100,7 @@ int main() {
     const std::string layout = [] {
         std::ifstream in;
         const std::filesystem::path here = __FILE__;
-        in.open((here.parent_path().parent_path().parent_path() / "src" / "hyper" / "qwen4_layout.hpp").string(),
+        in.open((here.parent_path().parent_path().parent_path() / "src" / "hyper" / "arch" / "qwen4" / "qwen4_layout.hpp").string(),
                 std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     }();

@@ -19,7 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from suite import Suite  # noqa: E402
 
 DEV = Path(__file__).resolve().parents[2]
-SRC = DEV / "src/hyper"
+SRC = DEV / "src/hyper/arch/qwen4"
+ARCH = DEV / "src/hyper/arch"
 
 
 def main() -> int:
@@ -60,7 +61,7 @@ def main() -> int:
 
     # No other unit learns the name: their behaviour is the one they had.
     for unit in ("qwen35.hpp", "flint.hpp", "inkling2.hpp"):
-        text = (SRC / unit).read_text(encoding="utf-8")
+        text = (ARCH / unit.split(".")[0] / unit).read_text(encoding="utf-8")
         s.check("prefetch_guess" not in text, f"{unit} keeps the default (no guess prefetch)")
     return s.report()
 

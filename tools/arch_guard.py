@@ -15,7 +15,7 @@ Commands:
     python tools/arch_guard.py --arch qwen35 --unseal --reason "why the pin moves"
     python tools/arch_guard.py --status
     python tools/arch_guard.py --best
-    python tools/arch_guard.py --shared-changed src/hyper/engine.cpp
+    python tools/arch_guard.py --shared-changed src/hyper/kernels.cu
 
 Rules:
 
@@ -66,19 +66,19 @@ REBUILD_LINUX = "cmake --build build-hyper --target hyper --parallel 6"
 ARCH_REGISTRY = {
     "qwen35": {
         "gguf": ("qwen35moe", "clover_moe"),
-        "prefixes": ("src/hyper/qwen35", "src/hyper/arch/qwen35/"),
+        "prefixes": ("src/hyper/arch/qwen35/",),
     },
     "flint": {
         "gguf": ("flint",),
-        "prefixes": ("src/hyper/flint", "src/hyper/arch/flint/"),
+        "prefixes": ("src/hyper/arch/flint/",),
     },
     "inkling2": {
         "gguf": ("inkling2", "inkling2_loop"),
-        "prefixes": ("src/hyper/inkling2", "src/hyper/arch/inkling2/"),
+        "prefixes": ("src/hyper/arch/inkling2/",),
     },
     "qwen4": {
         "gguf": ("qwen4exp",),
-        "prefixes": ("src/hyper/qwen4", "src/hyper/arch/qwen4/"),
+        "prefixes": ("src/hyper/arch/qwen4/",),
     },
 }
 

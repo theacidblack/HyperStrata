@@ -945,8 +945,9 @@ class StrataEngine:
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
-            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+            # the engine reads 0 as "off" (all candidates); its sampled path keeps at most 64, so only wider
+            # lists clamp to 64.  0 must be forwarded as 0, never rewritten to 64 (#loop-free 6.1 item 3).
+            keys += f" top_k={min(tk, 64)}"
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"

@@ -99,8 +99,9 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
         const int width = steps[q * kStepCount + kStepWidth];
         const int32_t* qi = ids + (long long) q * cap;
         for (int i = threadIdx.x; i < width; i += RT) {
+            if (qi[i] < 0) continue;   // padding: not a block, no lookup, no dedup
             const int b = qi[i] / page_size;
-            if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
+            if (i > 0 && qi[i - 1] >= 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
             ++lookups;
             const int sl = m.page_table[b];
             if (sl >= 0) {
@@ -240,9 +241,16 @@ void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void*
 
 void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
                      int64_t n_slots, const QsaShapes& s, void* stream) {
+    if (n_slots <= 0) return;
+    // The ring holds one window of at most `n_slots` blocks at block indices >= 0.  A range that starts below 0 or
+    // runs longer than the ring would write a negative slot or overwrite every slot twice: clamp it to the ring's
+    // valid range [0, b0 + n_slots) and copy nothing when the range is empty.
+    const int64_t lo = b0 > 0 ? b0 : 0;
+    const int64_t hi = std::min<int64_t>(b1, lo + n_slots);
+    if (hi <= lo) return;
     const Runs r = runs_of(slots, host, fmt, s);
-    for (int64_t b = b0; b < b1;) {
-        const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
+    for (int64_t b = lo; b < hi;) {
+        const int64_t sl = b % n_slots, run = std::min<int64_t>(hi - b, n_slots - sl);   // up to the ring's end
         for (int a = 0; a < r.n; ++a)
             if (cudaMemcpyAsync(r.dst[a] + sl * r.len[a], r.src[a] + b * r.len[a], (size_t) (run * r.len[a]),
                                 cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
@@ -281,6 +289,13 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
     r.calls = u[2];
     r.overflow = c[3] != 0;
     return r;
+}
+
+bool kv_stream_overflowed(const KvStreamMap& m) {
+    if (m.ctl == nullptr) return false;
+    int32_t o = 0;
+    if (cudaMemcpy(&o, m.ctl + 3, sizeof(o), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    return o != 0;
 }
 
 }  // namespace strata::kernels

@@ -22,7 +22,7 @@ namespace {
 
 std::string read_source(const char* name) {
     const std::filesystem::path here = __FILE__;
-    const std::filesystem::path dir = here.parent_path().parent_path().parent_path() / "src" / "hyper";
+    const std::filesystem::path dir = here.parent_path().parent_path().parent_path() / "src" / "hyper" / "arch" / "qwen4";
     std::ifstream in((dir / name).string(), std::ios::binary);
     if (!in) {
         std::fprintf(stderr, "hold_quota_test: cannot open %s\n", (dir / name).string().c_str());

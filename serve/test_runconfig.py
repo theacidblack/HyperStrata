@@ -145,11 +145,13 @@ class Http(unittest.TestCase):
         status, _ = self.call("POST", b'{"set": {"fit_max_tokens": true}}', {"Content-Type": "text/plain"})
         self.assertEqual(status, 415)
         for body in ({"set": {"api_key": ""}}, {"set": {"mcp_servers": {"x": {"command": "calc"}}}},
-                     {"set": {"sampling.top_k": 0}}, {"nothing": 1}, b"not json"):
+                     {"nothing": 1}, b"not json"):
             status, b = self.call("POST", body, {"Origin": f"http://{self.host}"})
             self.assertEqual(status, 400, (body, b))
         self.assertEqual(self.path.read_bytes(), before)                 # nothing was written
         self.assertFalse((self.path.parent / "strata-q2_0.json.bak").exists())
+        status, _ = self.call("POST", {"set": {"sampling.top_k": 0}}, {"Origin": f"http://{self.host}"})
+        self.assertEqual(status, 200)                                    # 0 is off: a legal top_k, not a refusal
 
     def test_the_api_key(self):
         self.svc.api_key = "secret"

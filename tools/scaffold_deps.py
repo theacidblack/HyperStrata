@@ -2,7 +2,7 @@
 """scaffold_deps.py - give one arch folder its own copy of the shared primitives.
 
 The owner order is four folders that are almost their own repository. The engine
-sources are already copied by scaffold_arch.py. This tool copies the primitives the
+sources already live in src/hyper/arch/<arch>/. This tool copies the primitives the
 engine links against into <arch>/deps/, byte for byte, so the folder references nothing
 outside itself except the pinned llama.cpp checkout (ggml) and the CUDA toolkit.
 

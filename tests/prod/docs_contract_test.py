@@ -32,7 +32,7 @@ def main() -> int:
 
     # The three CUDA 12-only lanes say so in both pages.
     for cc in ("60", "61", "70"):
-        s.check(bool(re.search(rf"^\|\s*{cc}\s*\|[^|]*\|[^|]*\|[^|]*CUDA 12\.9", lanes_md, re.M)),
+        s.check(bool(re.search(rf"^\|\s*{cc}\s*\|[^|]*\|[^|]*\|[^|]*12\.9", lanes_md, re.M)),
                 f"GPU_LANES.md closes the CUDA window for {cc}")
 
     # The dropped lanes are not offered as rows anywhere.

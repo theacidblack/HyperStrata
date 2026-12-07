@@ -18,6 +18,7 @@
 #include "expert_hint.hpp"
 #include "strata/core/expert_policy.hpp"
 #include "strata/core/expert_prefetch.hpp"
+#include "mmq.hpp"
 #include "strata/hyper/kernels.hpp"
 
 #include <atomic>

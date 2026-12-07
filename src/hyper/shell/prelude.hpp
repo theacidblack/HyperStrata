@@ -1,13 +1,12 @@
-// Shared global-scope prelude for the per-arch unity translation units.
+// Shared global-scope prelude for the per-arch translation units.
 //
-// Every external header is included once, here, at global scope, so its declarations
-// keep their real linker names. The arch copy is then included inside namespace hs_<arch>
-// by unity_<arch>.cpp/.cu, and its own repeated `#include` lines become no-ops through
-// the include guards. Only project-local headers (the 108 files in the copy) end up
-// namespaced.
+// Every header here is external or shell-owned. The engine's own headers are included
+// inside `namespace hs_<arch>` by the wrappers, so their declarations and bodies belong
+// to that engine. This prelude exists to fix the linkage of the few global surfaces an
+// engine still calls: the shell's conversation store, llama.cpp's GDN adapter, the CUDA
+// and ggml APIs, and the platform headers.
 //
-// Do not add a project-local header here: it would be shared and reintroduce a blast
-// radius.
+// Do not add an engine header here: it would be shared and reintroduce a blast radius.
 #pragma once
 
 // C++ standard library, the union used by the engine copy.
@@ -81,10 +80,13 @@
 #include <immintrin.h>
 #include <intrin.h>
 #include <windows.h>
+#include <dxgi1_4.h>
 // windows.h still defines the legacy Win16 `far`/`near` macros; they turn identifiers
 // like `far` in the engine into syntax errors.
 #undef far
 #undef near
+// rpcndr.h's Win16 `small` macro would rewrite a local of that name into `char`.
+#undef small
 #include <psapi.h>
 #include <winternl.h>
 #else
@@ -101,16 +103,17 @@
 #include <unistd.h>
 #endif
 
-// The engine kernel surface is shared in this first milestone: `kernels.cu`, `fwht.cu`,
-// `mmq.cu` and `fattn.cu` are compiled once, globally, and the four arch copies call them
-// through the using-directive below. Their headers must therefore be global too, or a copy
-// would redeclare the same types inside hs_<arch> and disagree with the shared bodies.
-// Forking these into each container is the next step; until then they are shared risk.
-#include "strata/hyper/kernels.hpp"
-#include "strata/hyper/fwht.hpp"
-#include "../mmq.hpp"
-#include "../fattn.hpp"
-#include "../gdn_mma.hpp"
+// The engine kernel surface is per engine: each copy is compiled inside hs_<arch>
+// from its own directory. Nothing below may include a project header that an engine
+// also compiles, or that engine's copy would bind to this declaration instead.
+//
+// Two project surfaces stay global on purpose:
+//  - the conversation store, which belongs to the shell, not to an engine;
+//  - llama.cpp's GDN adapter, third-party code linked once.
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/conversation_file.hpp"
+#include "strata/core/conversation_memory.hpp"
+#include "strata/kernels/gdn_mma.hpp"
 
 // llama.cpp's clip and mtmd surface is a C/C++ API compiled into the mtmd and llama
 // libraries under its real, global names. The namespaced vision.cpp must call those,
@@ -126,41 +129,3 @@
 #include "mtmd-helper.h"
 #endif
 
-// Project headers (strata/..., engine headers) are NOT global. Each arch copy includes
-// them inside its own namespace, and its own deps copy compiles their bodies, so the
-// four engines share no compiled project code. The shell includes the one header it
-// needs (the GGUF reader) at global scope itself.
-
-// Shared project headers. Their bodies are compiled once into the shared libraries
-// (strata_kernels, strata_poly_mmq, strata_spec, strata_core), so they stay global.
-// `strata/hyper/*` is absent on purpose: those bodies live in each arch copy and are
-// namespaced with it.
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/core/batch_finish.hpp"
-#include "strata/core/batch_rows.hpp"
-#include "strata/core/conversation_file.hpp"
-#include "strata/core/conversation_memory.hpp"
-#include "strata/core/device.hpp"
-#include "strata/core/expert_policy.hpp"
-#include "strata/core/expert_prefetch.hpp"
-#include "strata/core/family_split.hpp"
-#include "strata/core/gpu_lane.hpp"
-#include "strata/core/gpu_tier.hpp"
-#include "strata/core/hold_quota.hpp"
-#include "strata/core/logit_guard.hpp"
-#include "strata/core/tail_policy.hpp"
-#include "strata/core/window_budget.hpp"
-// dp4a.hpp holds device functions (`__dp4a`, `__nanosleep`). A host TU cannot parse it:
-// `__nanosleep` has no host declaration. Only the .cu wrappers (nvcc) include it.
-#if defined(__CUDACC__)
-#include "strata/kernels/dp4a.hpp"
-#endif
-#include "strata/kernels/gdn_mma.hpp"
-#include "strata/kernels/gdn_mma_policy.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/q8_1_finite.hpp"
-#include "strata/platform/cpu_relax.hpp"
-#include "strata/platform/memory.hpp"
-#include "strata/platform/utf8_path.hpp"
-#include "strata/spec/draft_policy.hpp"
-#include "strata/spec/suffix_drafter.hpp"

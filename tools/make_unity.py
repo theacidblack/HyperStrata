@@ -39,6 +39,10 @@ ENGINE_CPP = (
     "cpu_experts.cpp",
     "spill.cpp",
     "vision.cpp",
+    "gpu_lane.cpp",
+    "memory.cpp",
+    "draft_policy.cpp",
+    "suffix_drafter.cpp",
 )
 ENGINE_CU = (
     "kernels.cu",
@@ -53,7 +57,29 @@ ENGINE_CU = (
     "qwen4_attend_flash.cu",
     "qwen4_gdn.cu",
     "inkling2.cu",
+    "mmq.cu",
+    "mmq_nvfp4.cu",
+    "mmq_nvfp4_halves.cu",
+    "native_mmvq.cu",
+    "fused_gr.cu",
+    "device.cu",
 )
+
+# A source only one engine compiles. Qwen3.6 is the only family that calls the
+# flash-attention launcher, so only its copy is built.
+ARCH_ONLY_CU = {
+    "qwen35": ("fattn.cu",),
+}
+
+# llama.cpp device headers an engine facade must see at global scope. `mmq.cu`
+# calls the pinned checkout's `mul_mat_q_case`; `fattn.cu` includes the MMA kernel
+# header whose dependencies must keep their upstream names. Parsed inside the
+# namespace they would be redeclared, so the wrapper includes them first.
+UPSTREAM_CU = {
+    "mmq.cu": ("common.cuh", "quantize.cuh", "mmq.cuh"),
+    "fattn.cu": ("common.cuh", "cp-async.cuh", "mma.cuh", "fattn-common.cuh", "fattn-swizzle.cuh"),
+}
+
 
 # A name in another arch's prefix family belongs to that arch. Once a copy is trimmed,
 # the file is gone and its wrapper must not be generated.
@@ -71,24 +97,21 @@ def foreign(arch: str, name: str) -> bool:
 
 # Compiled once, globally, for the first milestone: the shared engine kernels. A copy
 # calls them through the prelude's using-directive instead of redeclaring them.
-SHARED_ENGINE_CU = ("kernels.cu", "fwht.cu")
-
+SHARED_ENGINE_CU = ()
 
 BRIDGE = (
-    "// The copy's own headers open namespace strata::poly again, which lands here and",
-    "// stays private to this engine: the engine's kernels, mmq and fattn are compiled",
-    "// into this namespace, not linked from the shared libraries.",
+    "// Every project header the copy includes is parsed here, inside this engine's",
+    "// namespace, so its declarations and bodies belong to this engine alone.",
     "//",
-    "// `strata::poly::x` inside the copy must keep resolving to THIS copy's poly, not",
-    "// leak to the global namespace. The self alias makes `strata` name the local one.",
-    "// The using-directive keeps the shared primitives (::strata::core, ::strata::kernels,",
-    "// ::strata::spec, ::strata::platform, TensorInfo) visible under their real names.",
+    "// Two project symbols stay global: the shell's conversation store (it does not",
+    "// belong to any engine) and llama.cpp's GDN adapter. The using-directives below",
+    "// keep those visible, while this engine's own declarations win over them.",
     "namespace strata {",
     "namespace strata = ::hs_@ARCH@::strata;",
     "using namespace ::strata;",
-    "// The engine kernel surface is global (::strata::poly): import it into this copy's",
-    "// own poly so unqualified type and function names resolve. Local declarations win.",
-    "namespace poly { using namespace ::strata::poly; }",
+    "namespace core { using namespace ::strata::core; }",
+    "namespace kernels { using namespace ::strata::kernels; }",
+    "namespace platform { using namespace ::strata::platform; }",
     "}  // namespace strata",
 )
 
@@ -113,7 +136,7 @@ def emit(arch: str, src_root: Path) -> list[Path]:
 
     written: list[Path] = []
     cpp = [n for n in ENGINE_CPP if not foreign(arch, n)]
-    cu = [n for n in ENGINE_CU if not foreign(arch, n) and n not in SHARED_ENGINE_CU]
+    cu = [n for n in ENGINE_CU if not foreign(arch, n)] + list(ARCH_ONLY_CU.get(arch, ()))
     for name in cpp + cu:
         if not (folder / name).is_file():
             raise SystemExit(f"missing {folder / name}")
@@ -143,8 +166,11 @@ def emit(arch: str, src_root: Path) -> list[Path]:
         written.append(out)
 
     for name in cu:
-        lines = header(arch, name) + [f"namespace hs_{arch} {{",
-                                      *[b.replace("@ARCH@", arch) for b in BRIDGE]]
+        lines = header(arch, name)
+        for upstream in UPSTREAM_CU.get(name, ()):
+            lines.append(f'#include "{upstream}"')
+        lines += [f"namespace hs_{arch} {{",
+                  *[b.replace("@ARCH@", arch) for b in BRIDGE]]
         lines.append(f'#include "../../../arch/{arch}/{name}"')
         lines += [f"}}  // namespace hs_{arch}"]
         out = gen / f"w_{name.rsplit('.', 1)[0]}.cu"

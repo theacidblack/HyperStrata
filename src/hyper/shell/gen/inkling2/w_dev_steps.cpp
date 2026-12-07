@@ -2,20 +2,18 @@
 // inkling2: dev_steps.cpp inside namespace hs_inkling2.
 #include "prelude.hpp"
 namespace hs_inkling2 {
-// The copy's own headers open namespace strata::poly again, which lands here and
-// stays private to this engine: the engine's kernels, mmq and fattn are compiled
-// into this namespace, not linked from the shared libraries.
+// Every project header the copy includes is parsed here, inside this engine's
+// namespace, so its declarations and bodies belong to this engine alone.
 //
-// `strata::poly::x` inside the copy must keep resolving to THIS copy's poly, not
-// leak to the global namespace. The self alias makes `strata` name the local one.
-// The using-directive keeps the shared primitives (::strata::core, ::strata::kernels,
-// ::strata::spec, ::strata::platform, TensorInfo) visible under their real names.
+// Two project symbols stay global: the shell's conversation store (it does not
+// belong to any engine) and llama.cpp's GDN adapter. The using-directives below
+// keep those visible, while this engine's own declarations win over them.
 namespace strata {
 namespace strata = ::hs_inkling2::strata;
 using namespace ::strata;
-// The engine kernel surface is global (::strata::poly): import it into this copy's
-// own poly so unqualified type and function names resolve. Local declarations win.
-namespace poly { using namespace ::strata::poly; }
+namespace core { using namespace ::strata::core; }
+namespace kernels { using namespace ::strata::kernels; }
+namespace platform { using namespace ::strata::platform; }
 }  // namespace strata
 #pragma warning(push, 0)
 #include "../../../arch/inkling2/dev_steps.cpp"

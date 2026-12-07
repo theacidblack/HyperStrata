@@ -42,7 +42,7 @@ Only files that are genuinely shared by all four containers, and their tests, st
 | `mmq.cu`, `mmq.hpp` | the MMQ matrix path, compiled into `strata_poly_mmq` |
 | `mmq_nvfp4.cu`, `mmq_nvfp4_halves.cu` | the NVFP4 MMQ variants, same target |
 | `fattn.cu`, `fattn.hpp` | flash attention, same target |
-| `fattn_mma.cuh`, `fattn_mma.patch` | the MMA form of the same attention path and its patch |
+| `fattn_mma.cuh`, `third_party/records/llama.cpp/patches/fattn-mma.patch` | the MMA form of the same attention path and its patch |
 | `gdn_mma.hpp`, `gdn_mma_control.hpp` | the GDN MMA declarations and control |
 | `*_test.cu`, `*_test.cpp` | tests for the files above, registered by the parent build |
 | `README.md`, `AGENTS.md` | the documents for this folder |

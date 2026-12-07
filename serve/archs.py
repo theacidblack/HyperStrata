@@ -46,7 +46,7 @@ VISION = {
     # Flint: no projector exists for the architecture (llama.cpp's mtmd has no Flint type); text only
     "flint": {"projector": None, "file": None,
               "reason": "this model has no picture projector; Flint reads text only"},
-    # Inkling 2: the inkling2v projector (tools/vision/patch-inkling2v), in its mmproj-BF16 file
+    # Inkling 2: the inkling2v projector (third_party/records/llama.cpp/patches/inkling2v), in its mmproj-BF16 file
     "inkling2": {"projector": "inkling2v", "file": "mmproj-BF16.gguf", "reason": None},
     # Qwen4-35B-A3B: the Qwen3VL merger, in its mmproj-BF16 file (checked from the GGUF header)
     "qwen4": {"projector": "qwen3vl", "file": "mmproj-BF16.gguf", "reason": None},

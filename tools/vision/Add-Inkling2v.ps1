@@ -2,7 +2,7 @@
 #
 # The pinned llama.cpp (0.4.1, 3cf03257f) has no "inkling2v" projector, so
 # strata-vision cannot encode an Inkling 2 picture until the projector is in
-# its checkout.  This script applies the delta in patch-inkling2v/delta.json:
+# its checkout.  This script applies the delta in third_party/records/llama.cpp/patches/inkling2v/delta.json:
 # for each affected file it holds the exact base hash, the exact result hash
 # and a list of {old, new} text hunks, plus models/inkling2v.cpp as a new file.
 # It is safe to run again: a file already carrying the projector is left alone.
@@ -21,7 +21,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
-$pack = Join-Path $here 'patch-inkling2v'
+$pack = Join-Path $here '..\..\third_party\records\llama.cpp\patches\inkling2v'
 $deltaPath = Join-Path $pack 'delta.json'
 if (-not (Test-Path -LiteralPath $deltaPath)) {
     Write-Host "FAIL: the patch delta is missing: $deltaPath"
@@ -51,7 +51,7 @@ foreach ($prop in $delta.base_fingerprint.PSObject.Properties) {
 if ($bad.Count -gt 0) {
     Write-Host ("FAIL: this llama.cpp is not the version the Inkling 2 patch was written for (" +
                 ($bad -join ', ') + " differ).")
-    Write-Host "      Update patch-inkling2v/ from the newer checkout, then run this again."
+    Write-Host "      Update third_party/records/llama.cpp/patches/inkling2v/ from the newer checkout, then run this again."
     exit 1
 }
 
@@ -104,7 +104,7 @@ foreach ($prop in $delta.files.PSObject.Properties) {
 }
 if ($fail) {
     Write-Host "FAIL: $fail."
-    Write-Host "      Nothing was changed. Update patch-inkling2v/ from the newer checkout, then run this again."
+    Write-Host "      Nothing was changed. Update third_party/records/llama.cpp/patches/inkling2v/ from the newer checkout, then run this again."
     exit 1
 }
 foreach ($item in $pending) {
@@ -116,7 +116,7 @@ foreach ($item in $pending) {
 foreach ($prop in $delta.new_files.PSObject.Properties) {
     $rel = $prop.Name
     if ((Get-Sha (Join-Path $pack ('tools\mtmd\' + $rel))) -ne "$($prop.Value)") {
-        Write-Host "FAIL: patch-inkling2v/ does not hold the recorded $rel."
+        Write-Host "FAIL: third_party/records/llama.cpp/patches/inkling2v/ does not hold the recorded $rel."
         exit 1
     }
 }

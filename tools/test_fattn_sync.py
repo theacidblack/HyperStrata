@@ -1,4 +1,5 @@
-"""src/hyper/fattn_mma.cuh is llama.cpp's fattn-mma-f16.cuh with hyper's changes (src/hyper/fattn_mma.patch).
+"""src/hyper/fattn_mma.cuh is llama.cpp's fattn-mma-f16.cuh with hyper's changes
+(third_party/records/llama.cpp/patches/fattn-mma.patch).
 These tests fail when the llama.cpp the build pins has a different fattn-mma-f16.cuh than the one the copy was made
 from, or when the patch no longer turns that file into the copy, so a move of the pin cannot leave the copy behind
 unnoticed.  They need the pinned checkout (third_party/llama.cpp, which setup fetches, or STRATA_GGML_DIR) and git;
@@ -24,7 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 COPY = ROOT / "src/hyper/fattn_mma.cuh"
-PATCH = ROOT / "src/hyper/fattn_mma.patch"
+PATCH = ROOT / "third_party/records/llama.cpp/patches/fattn-mma.patch"
 
 
 def upstream() -> Path | None:
@@ -49,7 +50,7 @@ class FattnSync(unittest.TestCase):
             # outside any repository Git for Windows' system core.autocrlf=true would still write CRLF
             r = subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", str(PATCH)], cwd=d,
                                capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, "src/hyper/fattn_mma.patch does not apply to the pinned upstream file: "
+            self.assertEqual(r.returncode, 0, "third_party/records/llama.cpp/patches/fattn-mma.patch does not apply to the pinned upstream file: "
                                               + r.stderr)
             self.assertEqual(work.read_bytes(), COPY.read_bytes(),
                              "src/hyper/fattn_mma.patch applied to the upstream file is not src/hyper/fattn_mma.cuh: "

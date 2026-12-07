@@ -276,7 +276,7 @@ below-normal priority when no core is free. A vision section's `"gpu"` key is ig
 - Qwen3.6 and Cyber-Tiel use `mmproj-Q8_0`.
 - Flint has no mmproj file here.
 - Inkling-2 uses `mmproj-BF16`. It needs the `inkling2v` projector, which the pinned llama.cpp
-  does not have: the pictures stage applies `tools/vision/patch-inkling2v/` with
+  does not have: the pictures stage applies `third_party/records/llama.cpp/patches/inkling2v/` with
   `tools/vision/Add-Inkling2v.ps1 -LlamaDir <checkout>` before it configures. The script refuses a
   llama.cpp version it was not written for. A 640x640 picture makes 256 rows of width 2304.
 - When a server runs without the encoder, it replaces each picture with a short text note. The

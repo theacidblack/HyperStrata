@@ -65,7 +65,7 @@ Only the kernel surface in the root of `src/hyper/` is shared by all four contai
 
 - `kernels.cu`, `fwht.cu`: compiled once into `strata_poly_engine`;
 - `mmq.cu`, `mmq.hpp`, `mmq_nvfp4.cu`, `mmq_nvfp4_halves.cu`, `fattn.cu`, `fattn.hpp`,
-  `fattn_mma.cuh`, `fattn_mma.patch`: compiled once into `strata_poly_mmq`;
+  `fattn_mma.cuh`, `third_party/records/llama.cpp/patches/fattn-mma.patch`: compiled once into `strata_poly_mmq`;
 - `gdn_mma.hpp`, `gdn_mma_control.hpp`: declarations for the GDN MMA path;
 - the tests for those files.
 

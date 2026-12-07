@@ -580,4 +580,4 @@ Measured numbers, with the date and the run they came from. Engine clock unless 
 
 The shipped run is 131072 context, q4_0 KV, window 1, repeat lookup match 2, tail skip 2, 1536 MiB VRAM reserve, `--attn-requant q5_0` and `--loop-bf16`. `--draft-model` stays off. To use q8_0 or fp16, pass `--kv` on the engine command; the family picker does not offer them.
 
-The pictures stage needs the llama.cpp patch in `tools/vision/patch-inkling2v/` applied by `tools/vision/Add-Inkling2v.ps1` before the encoder is built. The script is safe to run again and refuses a llama.cpp version it was not written for (the engine's troubleshooting table in `docs/BUILD.md`).
+The pictures stage needs the llama.cpp patch in `third_party/records/llama.cpp/patches/inkling2v/` applied by `tools/vision/Add-Inkling2v.ps1` before the encoder is built. The script is safe to run again and refuses a llama.cpp version it was not written for (the engine's troubleshooting table in `docs/BUILD.md`).

@@ -1,17 +1,22 @@
 // src/hyper/arch/flint/tests/kernels/quant_rows_test.cpp
 // The quant dispatch table of this container, walked by type. Host only: no model, no card, no CUDA call.
 //
-// For every ggml type the router can keep native (native_mmvq_supported), the row size must be known and the
-// slots path must have a kernel; for every type handed to iq_mmvq, is_iq/dq must know it; for every type the
-// loader refuses or converts (BF16/F32 aside), neither surface may claim it. A type that is accepted anywhere
-// but has no row is the silent wrong-byte read these checks exist to catch.
+// Every list here comes from kernels/quant_roles.hpp, the same lists the kernels dispatch from, so this
+// test is not a second table: it proves the entry points against their own role list.
+//   - every native matvec type has a row size, a slots kind and a byte count;
+//   - every type handed to iq_mmvq is in is_iq and has a row;
+//   - every grouped gate/up and down type has an Fmt<> dot function (compile-time subset);
+//   - every prompt MMQ type has a row, for the fall-through path;
+//   - Q2_K (10) and MXFP4 (39) have a row but no dequantizer, and the reason is a static assertion;
+//   - the types the loader converts or refuses stay out of every surface.
 //
 // Exit 0 prints "quant_rows_test: PASS"; any failed check names the type and exits 1.
 #include "kernels/iq_kernels.hpp"
 #include "kernels/native_mmvq.hpp"
+#include "kernels/quant_roles.hpp"
 
+#include <cstddef>
 #include <cstdio>
-#include <cstdlib>
 
 namespace {
 
@@ -24,33 +29,143 @@ void need(bool ok, const char* what, int type) {
     }
 }
 
-// The router's accepted set: native_mmvq_supported is the loader's gate for keeping a tensor native.
-const int kRouter[] = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 40, 42};
-// The types native_mmvq hands to iq_mmvq (the rest have a kernel of their own in native_mmvq.cu).
-const int kIqRouted[] = {3, 7, 16, 17, 18, 19, 21, 22, 29, 40};
-// Exactly is_iq(): every type dq_dispatch has a row for (Q6_K included in both build modes, IQ1_S in every role list).
-const int kDequant[] = {2, 3, 6, 7, 8, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 40, 42};
+// The role lists, expanded once from kernels/quant_roles.hpp.
+constexpr int kNativeOwn[] = {
+#define HYPER_ID(T) T,
+    HYPER_OWN_FMTS(HYPER_ID)
+#undef HYPER_ID
+};
+constexpr int kIqHandoff[] = {
+#define HYPER_ID(T) T,
+    HYPER_IQ_FMTS(HYPER_ID)
+#undef HYPER_ID
+};
+constexpr int kNativeAll[] = {
+#define HYPER_ID(T) T,
+    HYPER_NATIVE_FMTS(HYPER_ID)
+#undef HYPER_ID
+};
+constexpr int kMmvq[] = {
+#define HYPER_ID(T) T,
+    HYPER_MMVQ_FMTS(HYPER_ID)
+#undef HYPER_ID
+};
+constexpr int kDot[] = {
+#define HYPER_ID(T) T,
+    HYPER_FMT_FMTS(HYPER_ID)
+#undef HYPER_ID
+};
+constexpr int kGu[] = {
+#define HYPER_ID(T) T,
+    HYPER_GU_FMTS(HYPER_ID)
+#undef HYPER_ID
+};
+constexpr int kDown[] = {
+#define HYPER_ID(T) T,
+    HYPER_D_FMTS(HYPER_ID)
+#undef HYPER_ID
+};
+constexpr int kDq[] = {
+#define HYPER_ROW(T, FN) T,
+    HYPER_DQ_ROWS(HYPER_ROW)
+#undef HYPER_ROW
+};
+constexpr int kRowOnly[] = {
+#define HYPER_ID(T) T,
+    HYPER_ROW_ONLY_FMTS(HYPER_ID)
+#undef HYPER_ID
+};
+constexpr int kMmq[] = {
+#define HYPER_ROW(ID, NAME) ID,
+    HYPER_MMQ_FMTS(HYPER_ROW)
+#undef HYPER_ROW
+};
 // Quant types with no GPU surface: the loader converts them to BF16 or refuses them. They must stay routed away.
-const int kRoutedAway[] = {15, 34, 35, 41};
+constexpr int kRoutedAway[] = {15, 34, 35, 41};
+
+template <std::size_t N>
+constexpr bool in_set(const int (&a)[N], int t) {
+    for (std::size_t i = 0; i < N; ++i)
+        if (a[i] == t) return true;
+    return false;
+}
+
+// a is a subset of b: every entry of a is an entry of b.
+template <std::size_t A, std::size_t B>
+constexpr bool subset(const int (&a)[A], const int (&b)[B]) {
+    for (std::size_t i = 0; i < A; ++i)
+        if (!in_set(b, a[i])) return false;
+    return true;
+}
+
+// c is exactly a plus b, with no duplicate and no missing entry.
+template <std::size_t A, std::size_t B, std::size_t C>
+constexpr bool union_equals(const int (&a)[A], const int (&b)[B], const int (&c)[C]) {
+    for (std::size_t i = 0; i < A; ++i)
+        if (!in_set(c, a[i])) return false;
+    for (std::size_t i = 0; i < B; ++i)
+        if (!in_set(c, b[i])) return false;
+    for (std::size_t i = 0; i < C; ++i)
+        if (!in_set(a, c[i]) && !in_set(b, c[i])) return false;
+    return true;
+}
+
+// The split and the union cannot drift: a native type has a kernel on one side of native_mmvq.cu.
+static_assert(union_equals(kNativeOwn, kIqHandoff, kNativeAll),
+              "HYPER_NATIVE_FMTS is not exactly HYPER_OWN_FMTS plus HYPER_IQ_FMTS");
+// native_mmvq() hands its iq types to iq_mmvq(), so each needs a dot kernel there.
+static_assert(subset(kIqHandoff, kMmvq), "an iq handoff type has no iq_mmvq kernel");
+// A grouped kernel instantiates Fmt<T>; a type without a dot function cannot be in the list.
+static_assert(subset(kMmvq, kDot), "an iq_mmvq type has no Fmt<> dot kernel in iq_kernels.cu");
+static_assert(subset(kGu, kDot), "a grouped gate/up type has no Fmt<> dot kernel in iq_kernels.cu");
+static_assert(subset(kDown, kDot), "a grouped down type has no Fmt<> dot kernel in iq_kernels.cu");
+// The loader keeps a type native only when a matvec kernel exists, so every dispatch list is native.
+static_assert(subset(kDq, kNativeAll), "a dequant type is not in the native matvec set");
+static_assert(subset(kMmq, kNativeAll), "a prompt MMQ type is not in the native matvec set");
+
+// Q2_K (10) and MXFP4 (39): no dequantizer, only a row size and a native kernel. iq_kernels.cu has no dq_q2_K /
+// dq_mxfp4, so dq_dispatch() has no row for either and is_iq() must not claim them. Add the kernel and the
+// HYPER_DQ_ROWS row together, then delete this assertion.
+static_assert(!in_set(kDq, 10) && !in_set(kDq, 39),
+              "Q2_K (10) and MXFP4 (39) must have a dequantizer (dq_q2_K / dq_mxfp4) before they join dq_dispatch");
+static_assert(in_set(kRowOnly, 10) && in_set(kRowOnly, 39),
+              "iq_row_bytes must still carry a row for a native type with no dequantizer");
 
 }  // namespace
 
 int main() {
-    for (int t : kRouter) {
-        need(hyper::kernels::native_mmvq_supported(t), "router accepted set disagrees with native_mmvq_supported", t);
+    // The router's accepted set: every type with a native kernel on either side of native_mmvq.cu.
+    for (int t : kNativeAll) {
+        need(hyper::kernels::native_mmvq_supported(t), "native_mmvq_supported dropped a type with a native kernel", t);
         need(hyper::kernels::iq_row_bytes(t, 256) > 0, "iq_row_bytes returned 0 for a native type", t);
         need(hyper::kernels::native_mmvq_ids_supported(t), "slots_kind has no row for a native type", t);
         need(hyper::kernels::native_mmvq_weight_bytes(t, 256, 1) > 0, "native_mmvq_weight_bytes returned 0", t);
     }
-
-    for (int t : kIqRouted) {
-        need(hyper::kernels::iq_supported(t), "a type routed to iq_mmvq has no is_iq row", t);
+    for (int t : kIqHandoff) {
+        need(hyper::kernels::iq_supported(t), "a type handed to iq_mmvq has no is_iq row", t);
+    }
+    for (int t : kMmvq) {
+        need(hyper::kernels::iq_row_bytes(t, 256) > 0, "iq_row_bytes returned 0 for an iq_mmvq kernel type", t);
     }
 
-    for (int t : kDequant) {
+    for (int t : kDq) {
         need(hyper::kernels::iq_supported(t), "is_iq dropped a type with a dq row", t);
         need(hyper::kernels::iq_row_bytes(t, 256) > 0, "iq_row_bytes returned 0 for a dequant type", t);
     }
+
+    for (int t : kMmq) {
+        need(hyper::kernels::iq_row_bytes(t, 256) > 0, "iq_row_bytes returned 0 for a prompt MMQ type", t);
+    }
+
+    for (int t : kRowOnly) {
+        need(hyper::kernels::iq_row_bytes(t, 256) > 0, "iq_row_bytes returned 0 for a row-only type", t);
+    }
+    // 10 and 39 are native matvec types with a row and no dequantizer; 30 is BF16, a float type on the host path.
+    need(hyper::kernels::native_mmvq_supported(10), "Q2_K is not native", 10);
+    need(hyper::kernels::native_mmvq_supported(39), "MXFP4 is not native", 39);
+    need(!hyper::kernels::iq_supported(10), "Q2_K is claimed by is_iq but has no dequantizer", 10);
+    need(!hyper::kernels::iq_supported(39), "MXFP4 is claimed by is_iq but has no dequantizer", 39);
+    need(!hyper::kernels::native_mmvq_supported(30), "BF16 is claimed as a native quant", 30);
 
     for (int t : kRoutedAway) {
         need(!hyper::kernels::native_mmvq_supported(t), "a routed-away type is claimed as native", t);

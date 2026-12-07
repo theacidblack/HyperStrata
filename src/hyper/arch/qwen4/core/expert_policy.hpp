@@ -84,7 +84,7 @@
 // The damper counts experts that came back shortly after they left and raises the margin while that happens.
 //
 // The policy is architecture-blind: it sees an expert index, a byte size, a clock and a cost.  Each family
-// supplies those through the engine's registry row, so one policy serves Qwen3.6, Flint and Inkling 2 and no
+// supplies those through the engine's registry row, so one policy serves every engine and no
 // arch unit gains a branch.  Nothing allocates after resize() except the scratch vector reused by
 // target_half_life().
 #pragma once

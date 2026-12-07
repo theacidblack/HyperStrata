@@ -16,7 +16,7 @@ no source content.
 | `.` | 12 | `inkling2.hpp`, `BUILD.txt`, 10 documents |
 | `runtime/` | 16 | host, CLI, startup storybook, developer log, policies |
 | `model/` | 4 | the Inkling 2 unit: loader, card kernels, kernel declarations, metadata defaults |
-| `kernels/` | 26 | kernel bodies, mmq facades, IQ and native weight paths, tile helpers |
+| `kernels/` | 27 | kernel bodies, mmq facades, IQ and native weight paths, tile helpers |
 | `platform/` | 6 | CUDA device, lane table, host memory, path and CPU-relax helpers |
 | `experts/` | 5 | CPU experts, staging, expert hint table |
 | `cache/` | 4 | conversation store, spill, cache policy |
@@ -66,7 +66,7 @@ Not in the folder and not in the unit: `src/hyper/host/conversation_memory.cpp` 
 | `.` | 1 | `inkling2.hpp` |
 | `runtime/` | 11 | `engine.hpp`, `runtime.hpp`, `main_cli_env.hpp`, `cpu_pin_list.hpp`, `env_policy.hpp`, `halves_policy.hpp`, `read_policy.hpp`, `dev_env.hpp`, `dev_log.hpp`, `dev_steps.hpp`, `subsystem_log.hpp` |
 | `model/` | 2 | `inkling2_kernels.hpp`, `meta_defaults.hpp` |
-| `kernels/` | 17 | `kernels.hpp`, `mmq.hpp`, `native_mmvq.hpp`, `iq_kernels.hpp`, `verify_kernels.hpp`, `fwht.hpp`, `gdn_mma.hpp`, `gdn_mma.cuh`, `gdn_mma_helpers.cuh`, `gdn_mma_policy.hpp`, `dp4a.hpp`, `gfx_arch.hpp`, `pdl.hpp`, `q8_1_finite.hpp`, `q8_1_il.cuh`, `s26_tsum.cuh`, `slots.cuh` |
+| `kernels/` | 18 | `kernels.hpp`, `mmq.hpp`, `native_mmvq.hpp`, `iq_kernels.hpp`, `quant_sets.hpp`, `verify_kernels.hpp`, `fwht.hpp`, `gdn_mma.hpp`, `gdn_mma.cuh`, `gdn_mma_helpers.cuh`, `gdn_mma_policy.hpp`, `dp4a.hpp`, `gfx_arch.hpp`, `pdl.hpp`, `q8_1_finite.hpp`, `q8_1_il.cuh`, `s26_tsum.cuh`, `slots.cuh` |
 | `platform/` | 3 | `memory.hpp`, `utf8_path.hpp`, `cpu_relax.hpp` |
 | `experts/` | 4 | `cpu_experts.hpp`, `stage_copy.hpp`, `stage_plan.hpp`, `expert_hint.hpp` |
 | `cache/` | 3 | `conversations.hpp`, `spill.hpp`, `cache_policy.hpp` |
@@ -89,7 +89,7 @@ All are compiled by their own targets in the parent build, never into the unit.
 | file | what it checks | target |
 | --- | --- | --- |
 | `tests/model/ink_kv_fmt_test.cu` | the unit's q4_0, q8_0 and fp16 KV lanes | `hyper_ink_kv_fmt_test` (`add_test`) |
-| `tests/kernels/quant_rows_test.cpp` | the engine's own quant tables agree on which types have a row | `inkling2_quant_rows_test` (`add_test`) |
+| `tests/kernels/quant_rows_test.cpp` | the engine's own quant tables agree on which types have a row, and the one list per role in `kernels/quant_sets.hpp` holds the reviewed ids | `inkling2_quant_rows_test` (`add_test`) |
 | `tests/kernels/iq1_s_parity_test.cu` | IQ1_S dot against a host dot | `inkling2_iq1_s_parity_test` (`add_test`) |
 | `tests/kernels/mmq_fallback_test.cu` | Q2_0 (42) has no MMQ row and the fallback answers | `inkling2_mmq_fallback_test` (`add_test`) |
 | `tests/host/meta_required_test.cpp` | the metadata resolver's refusal text and defaults | `inkling2_meta_test` (`add_test`) |

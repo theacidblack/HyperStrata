@@ -1,8 +1,8 @@
 // include/hyper/hyper/kernels.hpp - the float kernels of the forward passes.
 //
 // Every call enqueues on the given CUDA stream and returns; nothing here but blas_create allocates or waits.
-// Pointers are device pointers.  The math follows llama.cpp's graphs (src/models/glm5-next.cpp, qwen35moe.cpp and
-// gemma4.cpp) and the ggml ops they build, which are the reference the engine is checked against.
+// Pointers are device pointers.  The math follows llama.cpp's graphs and the ggml ops they build, which are
+// the reference the engine is checked against.
 //
 // A call works on `rows` tokens at consecutive positions.  A buffer of per-token values holds them row after row,
 // each row as long as the one-token case describes.
@@ -28,7 +28,7 @@ void bf16_to_f32(const uint16_t* w, float* out, size_t n, void* stream);
 /// Before a Q8_1 quantization whose blocks keep their sums in halves (llama.cpp's MMQ for Q4_K, Q5_K, Q2_K, Q4_1,
 /// Q5_1 and IQ1_S rows; Mmq::half_sums()): each of the rows of x (ld floats apart, width values) whose sums or
 /// values would leave a half's range is divided by a power of two, and factor[r] holds it (1 for the others).  A
-/// SwiGLU's output can be that large: Flint's reaches 45,000, and a block of 32 summed past 65,504 is infinite.
+/// SwiGLU's output can be that large: the compiled shape's reaches 45,000, and a block of 32 summed past 65,504 is infinite.
 /// The products of the divided rows are the true ones divided by the same power, to the bit: scale_rows() puts
 /// them back.
 void guard_half_sums(float* x, int64_t ld, int width, int rows, float* factor, void* stream);
@@ -208,7 +208,7 @@ void add_scaled(const ScaledRows& rows, int count, int n, void* stream);
 /// acc[row] += b for each of the rows of n values.
 void add_bias(const float* b, float* acc, int n, int rows, void* stream);
 
-// ---- attention over a key and value cache (qwen35moe, gemma4), and the gated delta net with one decay a head
+// ---- attention over a key and value cache (dense and grouped-query), and the gated delta net with one decay a head
 
 /// For `rows` tokens of `heads` heads each: a head's RMS norm with the weights w (dim values, the same for every
 /// head; null: none), then ggml's rotary embedding on its first n_rot values in the NeoX pairing: value i goes
@@ -335,7 +335,7 @@ void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool
 /// the tokens' order, `stride` floats apart.
 void conv4_silu(const float* x, float* state, const float* w, float* out, int channels, int rows, void* stream,
                 float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
-/// LFM2's gated short convolution (llama.cpp's shortconv block between its two projections).  bcx: B, C and x of a
+/// The gated short convolution (llama.cpp's shortconv block between its two projections).  bcx: B, C and x of a
 /// token, `channels` values each, as the in_proj writes them.  out = C * conv3(B * x), `channels` values a token,
 /// a causal convolution of three taps w (3, channels).  state: the 2 B * x before the call a channel, oldest
 /// first, advanced here by `rows` tokens.  snap, stride, snaps: as conv4_silu's.

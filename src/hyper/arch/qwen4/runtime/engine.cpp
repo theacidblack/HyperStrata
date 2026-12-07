@@ -182,7 +182,7 @@ int usable_cpus(bool* quota_set = nullptr) {
 // Xeon beside a card held to 8 GB; 22 threads of 32 left it 66% busy, wrote as fast, and 19 to 23% faster
 // beside another program's load on 8 CPUs, since a layer waits for its slowest thread and a thread that has to
 // share its CPU is the slowest.  A container with a CPU quota keeps them all: that is a server with no desktop
-// to leave CPU to, and GLM 5.3 Flash's CPU experts there take 15 ms a token with 18 threads where 12.8 with 24.
+// to leave CPU to, and a recorded model's CPU experts there take 15 ms a token with 18 threads where 12.8 with 24.
 int default_threads() {
     bool quota = false;
     const int n = usable_cpus(&quota);
@@ -431,8 +431,8 @@ void touch_pages(const uint8_t* p, size_t n) {
 }
 
 // The mapped file's pages come into this process's page table as they are first read, a fault every few pages,
-// and an expert read through those faults arrives at half the speed: 21.0 against 11.0 ms a token for GLM 5.3
-// Flash's CPU experts on the two-socket Xeon, while every expert a token meets is new to the process.  So the
+// and an expert read through those faults arrives at half the speed: 21.0 against 11.0 ms a token for one recorded model
+// on the two-socket Xeon, while every expert a token meets is new to the process.  So the
 // spans are read once, beside whatever the engine is doing: the 100 GiB of a model that the file cache holds take
 // it 4 s.  What the cache does not hold is read from the disk here, not while a token waits.
 //
@@ -496,7 +496,7 @@ void map_pages(const std::vector<std::pair<const uint8_t*, size_t>>& spans, cons
 // The whole pages of a span of the mapped files leave this process's memory, for what the card has a copy of and
 // the CPU does not read.  The file cache keeps them (the standby list on Windows, the page cache on Linux): the
 // machine counts them as available and takes them for whatever needs memory, and a read that comes after finds
-// them there without the disk.  After a 32K prompt on the laptop the engine held all 15.9 GiB of Qwen3.6's file,
+// them there without the disk.  After a 32K prompt on the laptop the engine held all 15.9 GiB of the file,
 // 4.2 GiB of it dense weights and experts the card had; with those dropped, the 11.7 GiB of experts the CPU reads.
 size_t page_bytes() {
     static const size_t page = [] {
@@ -954,7 +954,7 @@ std::vector<int> layer_starts(const std::string& split, const Shards& file, int 
             const std::string s = split.substr(at, comma - at);
             char* end = nullptr;
             const long v = std::strtol(s.c_str(), &end, 10);
-            // the last card keeps two layers at least: Gemma 4's draft model reads the last two layers' caches
+            // the last card keeps two layers at least: a draft model reads the last two layers' caches
             if (s.empty() || *end || v <= starts.back() || v > n_layer - 2)
                 throw std::runtime_error("--layer-split " + split + ": the first layer of each later card, rising, "
                                          "between 1 and " + std::to_string(n_layer - 2) + " (\"auto\" shares them "
@@ -1170,7 +1170,7 @@ Engine::~Engine() {
     for (Kv& k : kv_) vmm_free(k);
     for (Seq& q : seqs_) {
         for (Kv& k : q.kv) vmm_free(k);
-        // The fp16 twins of the int8 caches (Gemma 4's --kv int8) are the sequences'.
+        // The fp16 twins of the int8 caches (the --kv int8 option) are the sequences'.
         if (q.twin_k.base) vmm_free(q.twin_k);
         if (q.twin_v.base) vmm_free(q.twin_v);
     }
@@ -1252,7 +1252,7 @@ void Engine::hfree(void* p) {
 // asks shrink_cache() for the VRAM, and shrink_cache() gives pieces back (vmm_unmap, "the card must be done
 // with them") while the load's last copies are still writing them.  The card then says
 // "rms_norm: an illegal memory access" at the first token of the prompt - for any prompt over kKvGrow tokens, on
-// any architecture (LFM2.5 and Qwen3.6 alike), and never for a shorter one, whose cover() has nothing to map
+// any architecture, and never for a shorter one, whose cover() has nothing to map
 // and so never gives VRAM back.  On st_ the same copies are behind the syncs that were already there.
 void Engine::h2d(void* dst, const void* src, size_t bytes) {
     ck(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, cs(st_)), "a copy into VRAM");
@@ -1263,7 +1263,7 @@ void Engine::zero_vram(void* dst, size_t bytes) {
 }
 
 // A container whose memory is not much more than the model's files.  The file cache cannot hold them beside
-// the engine, so an answer reads experts from the disk: on a pod with 80 GiB and two RTX 3080s, GLM REAP50's
+// the engine, so an answer reads experts from the disk: on a pod with 80 GiB and two RTX 3080s, a recorded model's
 // 79 GB file wrote at 6 tokens/s where 20.  And the pod ended the engine with SIGKILL in half of its long reads,
 // within 2% of the limit, with no OOM kill counted by the kernel.  Said once at load; the remedy is RAM.
 void Engine::mind_memory() {
@@ -1559,7 +1559,7 @@ void Engine::park_bound() {
     for (size_t il = 0; il < layers_.size(); ++il) q.heads[il] = std::exchange(layers_[il].heads, {});
     q.passes = std::exchange(passes_, {});
     q.tail = std::exchange(tail_, nullptr);
-    // The fp16 twin of the int8 caches is the sequence's too (Gemma 4's --kv int8).
+    // The fp16 twin of the int8 caches is the sequence's too (the --kv int8 option).
     q.twin_k = std::exchange(twin_k_, {});
     q.twin_v = std::exchange(twin_v_, {});
     q.twin_mapped = std::exchange(twin_mapped_, 0);
@@ -1583,7 +1583,7 @@ void Engine::take_bound(int s) {
     for (size_t il = 0; il < layers_.size() && il < q.heads.size(); ++il) layers_[il].heads = std::exchange(q.heads[il], {});
     passes_ = std::exchange(q.passes, {});
     tail_ = std::exchange(q.tail, nullptr);
-    // The fp16 twin of the int8 caches (Gemma 4's --kv int8) comes back with the sequence it belongs to.
+    // The fp16 twin of the int8 caches (the --kv int8 option) comes back with the sequence it belongs to.
     twin_k_ = std::exchange(q.twin_k, {});
     twin_v_ = std::exchange(q.twin_v, {});
     twin_mapped_ = std::exchange(q.twin_mapped, 0);
@@ -1966,12 +1966,12 @@ void Engine::load_moe(int il, bool shared) {
     }
     // NVFP4 experts converted from NVIDIA's checkpoints carry each expert's global scale of gate, up and down
     // (llama.cpp's ffn_*_exps_s).  Gate's and up's go on their products ahead of the activation (ExpertScales),
-    // down's on the expert's weight in its token's sum.  Only NVFP4's: Gemma 4's ffn_down_exps.scale is its own.
+    // down's on the expert's weight in its token's sum.  Only NVFP4's: a companion scale tensor is its own.
     const bool nv = L.gu_type == GGML_TYPE_NVFP4 || L.u_type == GGML_TYPE_NVFP4 || L.d_type == GGML_TYPE_NVFP4;
     // A file may keep gate and up in one tensor: then it has one scale an expert for both halves, and the same
     // factor goes on each product.  Read after the separate scales below, so that their absence cannot clear it.
     const TensorInfo* joined_s = nv ? tensor(il, "ffn_gate_up_exps.scale") : nullptr;
-    // A projection of another type in the same layer has none (Qwen3.6 NVFP4-MTP-HQ: some ups are Q4_K).
+    // A projection of another type in the same layer has none (an NVFP4 quant with some ups as Q4_K).
     const auto one = [&](const char* n, uint32_t type, Dev& d, std::vector<float>& h) {
         const TensorInfo* t = tensor(il, n);
         h.clear();
@@ -3178,7 +3178,7 @@ bool Engine::mind_card_vram() {
 }
 
 // A read of several calls copies each layer's experts that are not cached through the staging buffer, a round
-// at a time, and again for each call: at 1 GiB, a layer of GLM 5.3 Flash Q2_K (about 2.4 GiB) went through in
+// at a time, and again for each call: at 1 GiB, a layer of a recorded Q2_K (about 2.4 GiB) went through in
 // three rounds a call.  For the read the buffer grows to stage_wide_, which holds the layer, with VRAM the
 // expert cache gives up (its least used experts) when the card has not that much free; narrow_stage() gives it
 // back.  VRAM the card does not give leaves the buffer as it was.
@@ -3260,7 +3260,7 @@ size_t Engine::other_rows() const {
 // `bytes` more VRAM at the cache's end, for the experts it lacks that are used most (use per byte, as
 // fill_expert_cache() chooses), side by side by layer.  VRAM the card does not give is not an error: the cache
 // keeps what was mapped.  Returns the experts it took.  `later`: the follower uploads them while the answer is
-// written (follow()), in place of a wait here: 57 ms for the 148 experts Gemma 4 lent a read's staging buffer.
+// written (follow()), in place of a wait here: 57 ms for the 148 experts a recorded model lent a read's staging buffer.
 int Engine::grow_cache(size_t bytes, bool later) {
     if (!vmm_ || !exp_) return 0;
     // As shrink_cache(): a frozen answer's cache does not change under it.
@@ -3392,7 +3392,7 @@ void Engine::prefetch_moe_layer(int il, int n) {
 // The follower: an asked-for expert goes from the mapped file to a pinned buffer, and from there to its slot.
 // The file may have to be read for it, which is why this is not the engine's thread.  Two buffers take turns: an
 // expert is copied into one while the other uploads, and the upload is the quicker of the two.  (A buffer for
-// each of the 64 uploads that may be asked at once held 515 MiB of LFM2.5's RAM.)
+// each of the 64 uploads that may be asked at once held 515 MiB of RAM.)
 //
 // R04: under HYPER_EXPERT_PREFETCH=1 a copy takes a pool entry of its own - a pinned buffer, a copy stream and an
 // event - so several copies are in flight at once and one slow copy does not hold the others up.  The entry is held
@@ -3419,7 +3419,7 @@ void Engine::follow_loop() {
         s->pin = pin;
         // Under the RAM budget an expert comes from its pool_ slot, or else from the files: through the mapping its
         // pages stayed in the working set.  A copy from RAM is many times faster than a read: with every one read,
-        // Qwen3.6's cache kept up with an answer after a 32K prompt so much more slowly that the CPU computed 14%
+        // the cache kept up with an answer after a 32K prompt so much more slowly that the CPU computed 14%
         // more experts.
         const int32_t from = s->from;
         const bool mapped = s->mapped;
@@ -3684,7 +3684,7 @@ void Engine::follow(int written) {
 
     // One pass over the experts lists, for each slot size, the ones that may come in, the most used first, and
     // the cached ones that may go, the least used first: as many of each as uploads are free, which is all the
-    // pairs below can take.  A pass for every upload was 0.6 ms of a window of GLM 5.3 Flash's.
+    // pairs below can take.  A pass for every upload was 0.6 ms of a recorded window.
     const size_t most = (size_t) n_free;
     in_.assign((size_t) n_trade_ * most, Pick{});
     out_.assign((size_t) n_trade_ * most, Pick{});
@@ -4239,7 +4239,7 @@ void Engine::load(const Options& o) {
                         [&](const uint8_t*, size_t n) { outside_bytes_ += n; });
     // Options::ram_experts_mib below -1, the default: every expert outside VRAM in RAM when they fit in what is free,
     // with kRamHeadroom left for the rest of the process; else a budget of what is free less that.  Through the
-    // mapping, experts that do not fit are read back a fault at a time: on the lab's machine held to 12 GB, Qwen3.6
+    // mapping, experts that do not fit are read back a fault at a time: on the lab's machine held to 12 GB, a
     // UD-Q3_K_M wrote 51, 73 and 99 tokens/s (a chat, after a 24,000-token prompt, a chat again) with every expert
     // mapped and 61, 88 and 120 with a budget of 6 GiB.
     // The default is the whole file mapped: VRAM takes the experts that fit,
@@ -4557,8 +4557,8 @@ void Engine::alloc() {
         // expert cache of a small card does without.
         //
         // By default, where a read can widen it (VMM, one card), it is 128 MiB and a read of several batches
-        // widens it to a layer: it is the expert cache's VRAM while an answer is written.  On the laptop Gemma 4
-        // cached 1,166 experts in place of 1,013 and Qwen3.6 2,712 in place of 2,444; prompts of 3,000 to 6,000
+        // widens it to a layer: it is the expert cache's VRAM while an answer is written.  On the laptop one run
+        // cached 1,166 experts in place of 1,013 and another 2,712 in place of 2,444; prompts of 3,000 to 6,000
         // tokens read up to 2% slower.  A batch alone (up to --prompt-batch tokens) reads with the narrow one: 300
         // and 1,000 tokens no slower.  Without the widening, 128 MiB read 6,000 tokens 20% slower.  ROCm keeps the old
         // default: it gives back VRAM only with its addresses (vmm_unmap()), and a read's widening is untested there.
@@ -4839,13 +4839,13 @@ void Engine::load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t 
 
 // The CPU reads an expert the card has only after an answer moves it out of the cache (follow() gives away the
 // slot of the least used one), and a page brought back while an answer is written costs that answer: with every
-// cached expert's pages dropped at load, LFM2.5's first short chat moved 624 of its 838 cached experts out and
+// cached expert's pages dropped at load, a recorded first short chat moved 624 of its 838 cached experts out and
 // wrote at 70 tokens/s in place of 80.  So of the card's experts only the half used most lately go, the last to
 // move out (the same chat at 90 tokens/s, as with nothing dropped).  The CPU's experts past the RAM budget go too,
-// and the pinned rows of a long read: 256 MiB after Qwen3.6's 32K prompt, held for the next one that long.
+// and the pinned rows of a long read: 256 MiB after a 32K prompt, held for the next one that long.
 // It runs once after the load as well.  Before an answer only the profile's counts order the card's experts, and
-// that half still held LFM2.5's first short chat to 61 tokens/s in place of 67, so it goes then only under the RAM
-// budget: Qwen3.6 held 5.3 GiB after the load with --ram-experts-mib 3072 in place of 7.1.  Under the budget all of
+// that half still held a first short chat to 61 tokens/s in place of 67, so it goes then only under the RAM
+// budget: it held 5.3 GiB after the load with --ram-experts-mib 3072 in place of 7.1.  Under the budget all of
 // the card's experts go: one the cache moves out comes to the CPU through pool_, read from the files.
 // Options::lock_experts, on the warm thread once map_pages() is done: the experts outside VRAM at the load, locked one by
 // one so that relock() knows which are.  Windows locks no more pages than the working-set minimum leaves room
@@ -5528,7 +5528,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         const int per = rows_per_x ? rows_per_x : w.n_out;
         const size_t count = (size_t) w.n_in * w.n_out;
         // A prompt batch: one matrix product.  The kernel below has a block for every output of every token,
-        // and GLM 5.3 Flash's per-head projections are 32,768 outputs a token.
+        // and a recorded model's per-head projections are 32,768 outputs a token.
         if (n >= kStageRows && (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
             const float* wf = fp(w);
             if (w.type == kTypeBF16) {

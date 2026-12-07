@@ -1,10 +1,11 @@
 // include/hyper/core/family_split.hpp - which families may place their layers on more than one card.
 //
 // A layer split is decided in Engine::open() from the GGUF's block_count, before the family unit exists, so a
-// family that runs on one card must be refused there.  Inkling 2 is that family: its loop applies a core
-// several times over 48 cache slots, and its unit keeps one card's state, so a split boundary would land
-// inside the loop (or past the 24 physical blocks of a root-layout file) and the second card would run layers
-// with no cache.  The rule lives here, as one table, so open() and the tests read the same answer.
+// family that runs on one card must be refused there.  A family with a per-token loop is one: its loop
+// applies a core several times over 48 cache slots, and its unit keeps one card's state, so a split
+// boundary would land inside the loop (or past the 24 physical blocks of a root-layout file) and the second
+// card would run layers with no cache.  The rule lives here, as one table, so open() and the tests read the
+// same answer.
 #pragma once
 
 #include <cstring>

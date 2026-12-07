@@ -5,6 +5,7 @@
 // MIT license, that source tree's ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged from the same tree.
 #include "kernels/iq_kernels.hpp"
+#include "kernels/quant_roles.hpp"
 #include "core/sm75_series.hpp"
 #include "kernels/native_mmvq.hpp"
 #include "kernels/gfx_arch.hpp"
@@ -672,20 +673,9 @@ template<> struct Fmt<6> { static constexpr int qk = 32, ipb = QI5_0 / VDR_Q5_0,
 template<> struct Fmt<8> { static constexpr int qk = 32, ipb = QI8_0 / VDR_Q8_0, step = VDR_Q8_0;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q8_0_q8_1(v, y, kbx, iqs); } };
 
-// The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
-// entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
-#ifdef HYPER_Q6K_EXPERTS   // opt-in build (-DHYPER_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
-#define HYPER_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40)
-#else
-#define HYPER_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40)
-#endif
-// Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
-#ifdef HYPER_Q6K_EXPERTS
-#define HYPER_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40)
-#else
-#define HYPER_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(40)
-#endif
-#define HYPER_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(19) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40)
+// The formats of each role are one list each in kernels/quant_roles.hpp, so a type cannot be in
+// one switch and missing from another.  Every entry is a kernel template for each CUDA
+// architecture of the build, hence two lists rather than one.
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
 
@@ -2562,12 +2552,18 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
     }
 }
 
-// the types dq_dispatch dequantizes.  Q6_K (14) is here in both build modes: iq_row_bytes, native_mmvq
-// and slots_kind all accept 14 unconditionally, and HYPER_Q6K_EXPERTS only adds the grouped expert
-// kernels (gu_qk/d_qk), so a default build must not refuse a type the rest of the engine runs.
+// the types dq_dispatch dequantizes, from the one list in kernels/quant_roles.hpp.  Q6_K (14) is here in
+// both build modes: iq_row_bytes, native_mmvq and slots_kind all accept 14 unconditionally, and
+// HYPER_Q6K_EXPERTS only adds the grouped expert kernels (gu_qk/d_qk), so a default build must not
+// refuse a type the rest of the engine runs.
 bool is_iq(int t) {
-    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 19 || t == 42 || t == 11 ||
-           t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40;
+    switch (t) {
+#define HYPER_DQ(T) case T:
+        HYPER_DQ_FMTS(HYPER_DQ)
+#undef HYPER_DQ
+        return true;
+        default: return false;
+    }
 }
 // values per block of the types the grouped expert kernels take (0 = none)
 int gu_qk(int t) {

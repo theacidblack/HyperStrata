@@ -60,6 +60,24 @@ requires. NVFP4 stays compiled on every arch (RTX 50-series users).
 Parity: PENDING. The table test (`tests/kernels/quant_rows_test.cpp`) proves
 dispatch and byte sizes, not arithmetic.
 
+The roles read one list each, so the coverage is exact and a drifted list fails the
+table test:
+
+| role | types |
+| --- | --- |
+| router (`native_mmvq_supported`) and `slots_kind` | the 22 above |
+| `iq_row_bytes` | the 22 above, plus BF16 30 (the token embedding) |
+| `dq_dispatch` | the 22 above minus 10, 11 and 39, plus BF16 30 for the embedding |
+| `is_iq` (the host gate on the dequant entry points) | the `dq_dispatch` list without BF16 30; `embed_type_supported` adds 30 for the embedding |
+| grouped expert gate/up and down (`HYPER_FMT_FMTS`) | every `is_iq` type except Q3_K 11 |
+
+Q3_K (11) has a dequantizer and no dot product, so it has no grouped expert gate/up or
+down row and no `iq_mmvq` row; its matrix products run on the engine's own Q3_K mmvq
+kernels. Q2_K (10) and MXFP4 (39) are native and have their own mmvq and slots kernels
+but no dot-product row either, so neither has a grouped row. A native type's
+`iq_row_bytes` must equal `native_mmvq_weight_bytes`, and every native type must have a
+`slots_kind` row; the table test asserts both for all 22.
+
 ## Requantized or refused
 
 | type | id | what happens | verdict |

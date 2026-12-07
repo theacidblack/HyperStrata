@@ -57,6 +57,36 @@ requires. NVFP4 stays compiled on every arch (RTX 50-series users).
 | NVFP4 | 40 | FP4 |
 | Q2_0 | 42 | low-bit |
 
+## Dispatch roles
+
+One list per role lives in `kernels/quant_roles.hpp`, and every dispatch, size and slots
+function reads its own list. `tests/kernels/quant_rows_test.cpp` proves each entry point
+against it. Before this change there were seven hand-kept lists plus a `dq_dispatch`
+default that wrote nothing.
+
+| role | list | types |
+| --- | --- | --- |
+| native matvec (own kernels + iq handoff) | `HYPER_NATIVE_FMTS` | 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 40, 42 |
+| own matvec kernels | `HYPER_OWN_FMTS` | 2, 6, 8, 10, 11, 12, 13, 14, 20, 23, 39, 42 |
+| iq handoff to `iq_mmvq` | `HYPER_IQ_FMTS` | 3, 7, 16, 17, 18, 19, 21, 22, 29, 40 |
+| `iq_mmvq` / slots | `HYPER_MMVQ_FMTS` | 2, 3, 6, 7, 8, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 29, 40, 42 |
+| grouped gate/up | `HYPER_GU_FMTS` | 2, 3, 6, 8, 12, 13, 16, 17, 18, 19, 21, 22, 23, 29, 40, 42 (+14 with `HYPER_Q6K_EXPERTS`) |
+| grouped down | `HYPER_D_FMTS` | 2, 3, 6, 7, 8, 13, 19, 20, 23, 40, 42 (+14 with `HYPER_Q6K_EXPERTS`) |
+| dequantizer | `HYPER_DQ_ROWS` | 2, 3, 6, 7, 8, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 40, 42 |
+| row size only | `HYPER_ROW_ONLY_FMTS` | 10 (native, no dequantizer), 30 (BF16 float), 39 (native, no dequantizer) |
+| prompt MMQ | `HYPER_MMQ_FMTS` | 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 39 (40 takes `mmq_nvfp4*.cu` under `HYPER_NVFP4`) |
+
+Q2_K (10) and MXFP4 (39) have a native matvec kernel and a row size but no dequantizer:
+`iq_kernels.cu` has no `dq_q2_K` / `dq_mxfp4`, so `is_iq()` is false for both and
+`dq_dispatch` has no row. The row test makes that a static assertion, so adding one without
+its kernel cannot compile.
+
+A type outside a role list is refused at the host entry by name: `iq_mmvq` and `iq_mmvq_slots`
+throw `std::runtime_error` with the type id, the four dequant entries throw with the type,
+`native_expert_grouped` names the gate/up or down type, and `slots_kind` returns 0 (no
+kernel) for a non-native type instead of aborting. `dq_dispatch`'s device default traps; it
+is unreachable because every host entry gates on `is_iq()` / `embed_type_supported()`.
+
 Parity: PENDING. The table test (`tests/kernels/quant_rows_test.cpp`) proves
 dispatch and byte sizes, not arithmetic. IQ1_S (19) adds
 `tests/kernels/iq1s_parity_test.cpp`: every block value against a host reference
@@ -78,10 +108,11 @@ dequantized values. Result PENDING until it runs on a lane.
 ## Published files (survey)
 
 Survey recorded in `TODO.md` W11 section A, read from each GGUF header, not from
-a run: the subject repo's 12 weight files are 9 NATIVE, 3 CONVERTED and 0
-REFUSED; the wider ecosystem (47 GGUF repos, 334 weight files) is in section C.
-No load record exists for any of them, so no verdict here is upgraded from the
-header reading.
+a run: the subject repo's 12 weight files are NATIVE at the tensor-type level (the
+three UD files that used to convert their IQ1_S 19 tensors are native since 19
+joined the table), 0 CONVERTED and 0 REFUSED; the wider ecosystem (47 GGUF repos,
+334 weight files) is in section C. No load record exists for any of them, so no
+verdict here is a support claim.
 
 ## Non-weight assets
 

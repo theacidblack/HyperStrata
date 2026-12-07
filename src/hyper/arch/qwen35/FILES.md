@@ -3,9 +3,10 @@
 Derived by listing this folder on 2026-12-07, after the wave 2 strip. Nothing
 here is inferred from names alone.
 
-110 files: 99 are code (24 compiled sources, 6 test copies, 69 headers), 10 are
+111 files: 100 are code (24 compiled sources, 6 test copies, 70 headers), 10 are
 markdown docs, and `BUILD.txt` makes the rest. `TODO.md` is local and not
-committed, but it is one of the 10 docs in this count.
+committed, but it is one of the 10 docs in this count. (`kernels/quant_roles.hpp`
+was added by wave 3 on 2026-12-07.)
 
 The container is one engine root (`src/hyper/arch/qwen35/`) with module folders.
 Every basename is unchanged; the wrapper generator names wrappers from the
@@ -20,7 +21,7 @@ name.
 | root | 1 | `qwen35.hpp`, the unit's public face |
 | `runtime/` | 16 | host frame: entry point, engine, policies, dev lines |
 | `model/` | 4 | the Qwen35 unit, the scratch arena, the metadata gates, the GDN opt-in control |
-| `kernels/` | 27 | CUDA primitives, the MMQ path, the GDN MMA path |
+| `kernels/` | 28 | CUDA primitives, the MMQ path, the GDN MMA path |
 | `attention/` | 3 | flash attention: launcher, header, MMA kernel |
 | `experts/` | 5 | CPU experts and the expert staging path |
 | `cache/` | 4 | the conversation cache and its spill store |
@@ -82,6 +83,7 @@ is no `CMakeLists.txt` in this folder; the parent builds the wrappers.
 | `kernels/mmq_nvfp4.cu`, `kernels/mmq_nvfp4_halves.cu` | the NVFP4 prompt products, W4A8 and the halves lane |
 | `kernels/native_mmvq.cu` | the card's own matrix-vector products |
 | `kernels/iq_kernels.cu` | the IQ, K-quant and NVFP4 matrix-vector products and dequantizers |
+| `kernels/quant_roles.hpp` | one macro list per quant role; the functions that dispatch a role consume it (header-only) |
 | `kernels/verify_kernels.cu` | the verifier's kernels and the PDL launch contract |
 | `kernels/q8_1_il.cuh`, `kernels/s26_tsum.cuh`, `kernels/slots.cuh` | the interleaved q8_1 copy, the batched warp sums, the slots launch layout |
 | `kernels/gdn_mma.hpp`, `kernels/gdn_mma.cu` | the GDN MMA adapter header and its kernel |

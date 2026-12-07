@@ -3,7 +3,7 @@
 // Header-only and GPU-free: src/hyper/qwen4.cpp reads a real file through it, and
 // tests/core/qwen4_geometry_test.cpp builds a synthetic header and asserts the same values.  Every number
 // here comes from RAW/plan/qwen4-2026-12-04/FACTS.md, read from the owner's file on 2026-12-04.  It is not
-// the 2560-wide, 320M-row Flash-Next variant the tree's inherited Qwen4 kernels were written for; the
+// the 2560-wide, 320M-row variant the tree's inherited kernels were written for; the
 // numbers are this file's (2048 wide, 128-value PLE rows, 160,003,584 rows).
 #pragma once
 
@@ -512,7 +512,7 @@ inline std::string batch_mtp_problem(bool batch_mtp) {
 inline bool final_mixer_needed(bool up_present, bool down_present) { return !up_present || !down_present; }
 
 /// The MoE route: ggml's softmax over every expert's score, the n_used likeliest, renormalised.  This is the
-/// one-pass form Qwen3.6's unit uses; the repeated search is the fallback for a shape or a score it cannot
+/// one-pass form the card kernel uses; the repeated search is the fallback for a shape or a score it cannot
 /// order (no such Qwen4 file, and not a finite probability).
 inline void route_experts(const float* logits, int n_expert, int n_used, int* ids, float* w, float* probs) {
     constexpr float kMinWeightSum = 6.103515625e-5f;   // the floor ggml's MoE graph puts under the gate sum

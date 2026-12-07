@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "kernels/native_mmvq.hpp"
+#include "kernels/quant_roles.hpp"
 #include "kernels/dp4a.hpp"
 #include "kernels/q8_1_finite.hpp"
 #include "kernels/iq_kernels.hpp"
@@ -3154,10 +3155,15 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
-    return ggml_type == 2 || ggml_type == 3 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 10 || ggml_type == 11 ||
-           ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 || ggml_type == 19 ||
-           ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
-           ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 39 || ggml_type == 40;
+    // HYPER_NATIVE_FMTS is HYPER_OWN_FMTS plus HYPER_IQ_FMTS (kernels/quant_roles.hpp proves the split
+    // against the union in the row test), so a native type always has a kernel on one side of this file
+    switch (ggml_type) {
+#define HYPER_NATIVE(T) case T:
+        HYPER_NATIVE_FMTS(HYPER_NATIVE)
+#undef HYPER_NATIVE
+        return true;
+        default: return false;
+    }
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
@@ -3195,9 +3201,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                  int n_in, int n_out, int ncols, void* stream) {
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 3: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 7: case 40: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 8: native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 20: native_iq4_nl_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 39: small_mmvq<MXFP4Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -3208,8 +3212,10 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 14: native_q6_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 23: native_iq4_xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 16: case 17: case 18: case 19: case 21: case 22: case 29:
-        iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    // the handoff set: iq_kernels.cu's iq_mmvq, from the same list native_mmvq_supported() reads
+#define HYPER_HANDOFF(T) case T: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    HYPER_IQ_FMTS(HYPER_HANDOFF)
+#undef HYPER_HANDOFF
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
     }
 }
@@ -3223,10 +3229,18 @@ int slots_kind(int ggml_type) {
     return 0;   // the wave layout has no kernel for it
 #else
     switch (ggml_type) {
-    case 2: case 6: case 8: case 20: case 39: case 10: case 11: case 12: case 13: case 14: case 23: case 42: return 1;
-    case 3: case 7: case 16: case 17: case 18: case 19: case 21: case 22: case 29: case 40: return 2;   // the ones native_mmvq() hands to iq_mmvq()
-    // No silent 0: a future type must not fall through into another layout's kernel.
-    default: std::fprintf(stderr, "slots_kind: no slots kernel for type %d\n", ggml_type); std::abort();
+    // kind 1: this file's slots kernel; kind 2: iq_kernels.cu's, the ones native_mmvq() hands to iq_mmvq()
+#define HYPER_OWN(T) case T:
+        HYPER_OWN_FMTS(HYPER_OWN)
+#undef HYPER_OWN
+        return 1;
+#define HYPER_HANDOFF(T) case T:
+        HYPER_IQ_FMTS(HYPER_HANDOFF)
+#undef HYPER_HANDOFF
+        return 2;
+    // HYPER_OWN_FMTS and HYPER_IQ_FMTS are the whole native set, so a native type cannot land here; a type
+    // the router refuses keeps returning 0 and the caller falls back as it always has, never an abort.
+    default: return 0;
     }
 #endif
 }

@@ -196,9 +196,9 @@ forwarding stub.
 
 | file | bytes | role |
 | --- | ---: | --- |
-| `gguf_reader.hpp` | 27,161 | the GGUF reader |
+| `gguf_reader.hpp` | 24,189 | the GGUF reader |
 | `gguf_split.hpp` | 2,473 | the shards of a split model |
-| `model_family.hpp` | 2,212 | which model family a GGUF holds |
+| `model_family.hpp` | 507 | the family tag (`Unknown` only) |
 
 ## spec/ (2)
 

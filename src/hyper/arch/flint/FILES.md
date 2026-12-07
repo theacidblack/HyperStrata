@@ -3,14 +3,14 @@
 Derived by listing this folder after the 2026-12-07 reachability cut. Nothing
 here is guessed.
 
-107 files: 96 source and header files (21 `.cpp`, 10 `.cu`, 5 `.cuh`, 60
-`.hpp`), 10 Markdown docs and `BUILD.txt`. 23 of the 96 are compiled
+108 files: 97 source and header files (21 `.cpp`, 10 `.cu`, 5 `.cuh`, 61
+`.hpp`), 10 Markdown docs and `BUILD.txt`. 23 of the 97 are compiled
 (`BUILD.txt`); 5 more are test sources a root `CMakeLists.txt` target names
 directly; 3 are manual tools no target compiles. There is no `CMakeLists.txt`
 in this folder: the parent builds the generated wrappers under
 `src/hyper/shell/gen/flint/`.
 
-93 of the 96 source and header files are reachable from `BUILD.txt` plus
+94 of the 97 source and header files are reachable from `BUILD.txt` plus
 `shell/prelude.hpp` and the five named tests. The three that are not are the
 manual tools in section 4.
 
@@ -22,7 +22,7 @@ manual tools in section 4.
 | `artifact/` | 3 | `gguf_reader.hpp`, `gguf_split.hpp`, `model_family.hpp` |
 | `runtime/` | 19 | host frame: `main.cpp`, `engine.cpp`/`.hpp`, `runtime.hpp`, the CLI and environment helpers, `dev_*`, `meta_policy.hpp`, `subsystem_log.hpp`, `resident_gate.hpp` |
 | `model/` | 1 | `flint.cpp`, the unit's layers |
-| `kernels/` | 26 | the CUDA primitives: `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `iq_kernels.cu`, `verify_kernels.cu`, `gdn_mma.cu`, the `.cuh` helpers and the `gdn_mma*` headers |
+| `kernels/` | 27 | the CUDA primitives: `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `iq_kernels.cu`, `verify_kernels.cu`, `gdn_mma.cu`, the quant role lists (`quant_roles.hpp`), the `.cuh` helpers and the `gdn_mma*` headers |
 | `experts/` | 5 | `cpu_experts.*`, `expert_hint.hpp`, `stage_copy.hpp`, `stage_plan.hpp` |
 | `cache/` | 3 | `conversations.hpp`, `spill.cpp`/`.hpp` |
 | `drafter/` | 3 | `draft_policy.cpp`, `suffix_drafter.cpp`, `guesses.hpp` |

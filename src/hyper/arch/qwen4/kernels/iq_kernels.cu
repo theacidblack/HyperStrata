@@ -488,7 +488,7 @@ __device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq,
 // (q - 8 as signed bytes) before the dot, the exact integer form ggml-cpu's q4_0 x q8_0 dot uses, rather than
 // llama.cpp's CUDA chain (uncentred codes minus 8 x the q8_1 block's float sum `ds.y`).  On a real Q4_0 expert
 // (2560 x 640) the CUDA chain measured 1.4e-2 relative error against the float product, the centred form 5.3e-3;
-// with the CUDA chain native_expert_parity failed its 3e-2 limit on two layers of a Q4_0 Flash-Next file.  The
+// with the CUDA chain native_expert_parity failed its 3e-2 limit on two layers of a Q4_0 file.  The
 // centring is the same idea as the Q5_1 min term above: the offset is applied to the activations' own int8 codes.
 __device__ __forceinline__ int q4_0_centred(const int v) {
     // Unsigned: (b & 0x08080808) * 0x1E reaches 0xF0F0F0F0, which overflows a signed int - undefined behaviour the
@@ -671,20 +671,21 @@ template<> struct Fmt<6> { static constexpr int qk = 32, ipb = QI5_0 / VDR_Q5_0,
 template<> struct Fmt<8> { static constexpr int qk = 32, ipb = QI8_0 / VDR_Q8_0, step = VDR_Q8_0;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q8_0_q8_1(v, y, kbx, iqs); } };
 
-// The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
-// entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
+// The formats of each role.  HYPER_FMT_FMTS is every type this file has an Fmt<> row for (a dot product),
+// and all three roles read that one list, so a type added to it gains the single-matrix mmvq, the grouped
+// gate/up and the grouped down together.  A shape whose row is not a whole number of blocks,
+// n_embd % qk or n_ff % qk, is still refused by native_expert_supported(), not by this list.
+// Q3_K (11) is the one type is_iq() dequantizes with no Fmt<> row: it has a dequantizer and no dot
+// product, so it is in HYPER_DQ_FMTS and in none of these.  Every entry is a kernel template for each
+// CUDA architecture of the build, hence the two arms.
 #ifdef HYPER_Q6K_EXPERTS   // opt-in build (-DHYPER_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
-#define HYPER_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40)
+#define HYPER_FMT_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(7) X(6) X(2) X(3) X(8) X(40)
 #else
-#define HYPER_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40)
+#define HYPER_FMT_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40)
 #endif
-// Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
-#ifdef HYPER_Q6K_EXPERTS
-#define HYPER_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40)
-#else
-#define HYPER_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(40)
-#endif
-#define HYPER_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40)
+#define HYPER_MMVQ_FMTS(X) HYPER_FMT_FMTS(X)
+#define HYPER_GU_FMTS(X) HYPER_FMT_FMTS(X)
+#define HYPER_D_FMTS(X) HYPER_FMT_FMTS(X)
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
 
@@ -2500,35 +2501,39 @@ __device__ void dq_nvfp4(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 
-// Every type below must also be in is_iq() (BF16: embed_type_supported): the host entry points refuse the others,
-// so the default is unreachable.
+// The types the dequant path has a kernel for, each with its dequantizer.  dq_dispatch() below and
+// is_iq() both read this one list, so a type cannot be dequantized here and refused by the host gate,
+// or the other way round.  The difference between the two sets is exactly BF16 (30), which
+// embed_type_supported() adds for the token embedding and dq_dispatch() takes after this list.
+#ifdef HYPER_Q6K_EXPERTS
+#define HYPER_DQ_Q6K(M) M(14, dq_q6_k)
+#else
+#define HYPER_DQ_Q6K(M)
+#endif
+#define HYPER_DQ_FMTS(M) \
+    M(2, dq_q4_0) M(3, dq_q4_1) M(6, dq_q5_0) M(7, dq_q5_1) M(8, dq_q8_0) M(11, dq_q3_k) \
+    M(12, dq_q4_k) M(13, dq_q5_k) HYPER_DQ_Q6K(M) \
+    M(16, dq_iq2_xxs) M(17, dq_iq2_xs) M(18, dq_iq3_xxs) M(19, dq_iq1_s) M(20, dq_iq4_nl) \
+    M(21, dq_iq3_s) M(22, dq_iq2_s) M(23, dq_iq4_xs) M(29, dq_iq1_m) M(40, dq_nvfp4) M(42, dq_q2_0)
+
+// The host entries below refuse a type that is not in the list above, so this default never runs on a
+// file.  It stops the kernel rather than leave the caller's output unwritten.
+__device__ __forceinline__ void dq_type_unknown() {
+#if defined(__HIPCC__)
+    __builtin_trap();
+#else
+    __trap();
+#endif
+}
+
 template<typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
-        case 16: dq_iq2_xxs(vx, ibs, y, tid); break;
-        case 17: dq_iq2_xs(vx, ibs, y, tid); break;
-        case 18: dq_iq3_xxs(vx, ibs, y, tid); break;
-        case 20: dq_iq4_nl(vx, ibs, y, tid); break;
-        case 21: dq_iq3_s(vx, ibs, y, tid); break;
-        case 22: dq_iq2_s(vx, ibs, y, tid); break;
-        case 19: dq_iq1_s(vx, ibs, y, tid); break;
-        case 29: dq_iq1_m(vx, ibs, y, tid); break;
-        case 23: dq_iq4_xs(vx, ibs, y, tid); break;
-        case 11: dq_q3_k(vx, ibs, y, tid); break;
-        case 42: dq_q2_0(vx, ibs, y, tid); break;
-        case 12: dq_q4_k(vx, ibs, y, tid); break;
-        case 13: dq_q5_k(vx, ibs, y, tid); break;
-#ifdef HYPER_Q6K_EXPERTS
-        case 14: dq_q6_k(vx, ibs, y, tid); break;
-#endif
-        case 7: dq_q5_1(vx, ibs, y, tid); break;
-        case 6: dq_q5_0(vx, ibs, y, tid); break;
-        case 2: dq_q4_0(vx, ibs, y, tid); break;
-        case 3: dq_q4_1(vx, ibs, y, tid); break;
-        case 40: dq_nvfp4(vx, ibs, y, tid); break;
-        case 8: dq_q8_0(vx, ibs, y, tid); break;
+#define HYPER_DQ_CASE(T, FN) case T: FN(vx, ibs, y, tid); break;
+        HYPER_DQ_FMTS(HYPER_DQ_CASE)
+#undef HYPER_DQ_CASE
         case 30: dq_bf16(vx, ibs, y, tid); break;
-        default: break;
+        default: dq_type_unknown(); break;
     }
 }
 
@@ -2565,14 +2570,14 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
     }
 }
 
-// the types dq_dispatch dequantizes
+// the types dq_dispatch dequantizes: generated from HYPER_DQ_FMTS, so the two cannot drift
 bool is_iq(int t) {
-    return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 ||
-#ifdef HYPER_Q6K_EXPERTS
-           t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40;
-#else
-           t == 12 || t == 13 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40;
-#endif
+    switch (t) {
+#define HYPER_DQ_SET(T, FN) case T: return true;
+        HYPER_DQ_FMTS(HYPER_DQ_SET)
+#undef HYPER_DQ_SET
+        default: return false;
+    }
 }
 // values per block of the types the grouped expert kernels take (0 = none)
 int gu_qk(int t) {
@@ -3490,6 +3495,9 @@ bool iq_old_kernels() { return g_old_kernels; }
 
 bool iq_supported(int t) noexcept { return is_iq(t); }
 bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 30; }
+// The grouped expert roles' type set: values per block of the gate/up and down kernels, 0 = no row.
+int iq_gu_qk(int t) noexcept { return gu_qk(t); }
+int iq_down_qk(int t) noexcept { return d_qk(t); }
 
 namespace {
 // A type outside the table below has no row size here.  Returning 0 would make every caller read a
@@ -3500,32 +3508,28 @@ namespace {
 }
 }  // namespace
 
+// Every type this file can size, as (id, values per block, bytes per block).  A type here and nowhere
+// else is intentional: 10 and 39 are sized for the router's own byte table and 30 for the BF16
+// embedding.  A type in is_iq() or in HYPER_FMT_FMTS without a row here is a wrong-byte read, and
+// tests/kernels/quant_rows_test.cpp fails on the drift.  Q6_K (14) is sized in every build because
+// the router keeps it native in every build (native_mmvq_weight_bytes); only its dequantizer and
+// its dot-product rows are opt-in with HYPER_Q6K_EXPERTS.
+#define HYPER_ROW_Q6K(M) M(14, 256, sizeof(block_q6_K))
+#define HYPER_ROW_FMTS(M) \
+    M(2, 32, sizeof(block_q4_0)) M(3, 32, sizeof(block_q4_1)) M(6, 32, sizeof(block_q5_0)) \
+    M(7, 32, sizeof(block_q5_1)) M(8, 32, sizeof(block_q8_0)) M(10, QK_K, sizeof(block_q2_K)) \
+    M(11, 256, sizeof(block_q3_K)) M(12, 256, sizeof(block_q4_K)) M(13, 256, sizeof(block_q5_K)) \
+    HYPER_ROW_Q6K(M) \
+    M(16, 256, sizeof(block_iq2_xxs)) M(17, 256, sizeof(block_iq2_xs)) M(18, 256, sizeof(block_iq3_xxs)) \
+    M(19, QK_K, sizeof(block_iq1_s)) M(20, 32, sizeof(block_iq4_nl)) M(21, 256, sizeof(block_iq3_s)) \
+    M(22, 256, sizeof(block_iq2_s)) M(23, 256, sizeof(block_iq4_xs)) M(29, 256, sizeof(block_iq1_m)) \
+    M(39, QK_MXFP4, sizeof(block_mxfp4)) M(40, 64, sizeof(block_nvfp4)) M(42, 64, sizeof(block_q2_0))
+
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
-        case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
-        case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
-        case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
-        case 20: return (size_t) (n / 32) * sizeof(block_iq4_nl);
-        case 21: return (size_t) (n / 256) * sizeof(block_iq3_s);
-        case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
-        case 19: return (size_t) (n / QK_K) * sizeof(block_iq1_s);        // IQ1_S: 50 bytes per 256 values
-        case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
-        case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
-        case 10: return (size_t) (n / QK_K) * sizeof(block_q2_K);          // Q2_K: 84 bytes per 256 values
-        case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
-        case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
-        case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
-        case 13: return (size_t) (n / 256) * sizeof(block_q5_K);
-#ifdef HYPER_Q6K_EXPERTS   // keep 14 in step with is_iq() and dq_dispatch(): present only in this build
-        case 14: return (size_t) (n / 256) * sizeof(block_q6_K);
-#endif
-        case 7: return (size_t) (n / 32) * sizeof(block_q5_1);
-        case 6: return (size_t) (n / 32) * sizeof(block_q5_0);
-        case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
-        case 3: return (size_t) (n / 32) * sizeof(block_q4_1);
-        case 39: return (size_t) (n / QK_MXFP4) * sizeof(block_mxfp4);     // MXFP4: 17 bytes per 32 values
-        case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
-        case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
+#define HYPER_ROW(T, QK, SZ) case T: return (size_t) (n / QK) * SZ;
+        HYPER_ROW_FMTS(HYPER_ROW)
+#undef HYPER_ROW
         case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
         default: iq_row_bytes_unknown(t);
     }
@@ -4277,7 +4281,7 @@ int exp_mode() {
         // IQ4_XS 328 -> 261 us, bitwise equal); HYPER_SM61_TABLE=0 keeps the CUDA layout
         const char* sm61 = std::getenv("HYPER_SM61_TABLE");
         const bool p40 = major == 6 && minor == 1 && (sm61 == nullptr || std::atoi(sm61) != 0);
-        // Turing (sm_75): mode 4 (native_expert_bench, real Q2_0 rows of Flash-Next, bitwise equal to mode 0 on an RTX
+        // Turing (sm_75): mode 4 (native_expert_bench, real Q2_0 rows, bitwise equal to mode 0 on an RTX
         // 2080 Ti: 10 experts x 1 entry 47.3 -> 41.4 us, 30 x 1 120.2 -> 100.2 us); the down projection keeps the CUDA
         // layout in windows of 4+ tokens (sm75_down_em below).  HYPER_SM75_EXP=0 keeps the CUDA layout.
         // (off unless HYPER_SM75_PERF=1; HYPER_SM75_EXP=0 / 1 forces it off / on)
@@ -4393,7 +4397,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return false;
 #endif
     }();
-    // Qwen3.6-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): the same kernels, the geometry only sizes the grid
+    // A 2048-wide expert body (n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): the same kernels, the geometry only sizes the grid
     const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13;
     if (v2k && (L.gu_type == 12 || L.gu_type == 13) &&
         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == 2560 && L.n_ff == 640) || q36geo)) {

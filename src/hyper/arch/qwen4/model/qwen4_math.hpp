@@ -1,7 +1,7 @@
 // src/hyper/arch/qwen4/model/qwen4_math.hpp - the one arithmetic rule of Qwen4's gated delta net that the shared
 // gdn_step() does not do, in a form a host test can pin.
 //
-// llama.cpp's Qwen3.6 graph gates a delta net's output with silu(z): out = rms_norm(o) * ssm_norm *
+// llama.cpp's delta-net graph gates a delta net's output with silu(z): out = rms_norm(o) * ssm_norm *
 // z * sigmoid(z).  Qwen4exp gates with sigmoid(z) alone (HANDOFF.md landmine 2).  gdn_step() is shared
 // and writes the silu form, so the unit calls it with z = 1 (silu(1) is a constant), undoes that
 // constant with one axpy, then multiplies by sigmoid(z) with mul_sigmoid().  The host rule below is

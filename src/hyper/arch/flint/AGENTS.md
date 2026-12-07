@@ -187,8 +187,9 @@ module names.
   will only ever convert it (`AGENTS.md` section 8; `SUPPORT.md` Rule).
 - A tensor outside the native table is converted to BF16 at load
   (`runtime/engine.cpp` `Engine::upload_as`), not silently run. Name the tensors
-  and the file when that happens: UD-IQ1_M, UD-IQ2_XXS and UD-Q2_K_XL are
-  CONVERTED, not supported (`TODO.md` W11).
+  and the file when that happens. UD-IQ1_M, UD-IQ2_XXS and UD-Q2_K_XL used to
+  convert their IQ1_S tensors; 19 is in the native table now, so no tensor in
+  them is outside it, and their load record is still PENDING (`TODO.md` W11).
 - `SUPPORT.md` and the code must agree. IQ1_S 19 is in the native table and has
   its own kernel; the parity run is PENDING until it runs on a lane
   (`TODO.md` W9, W11).

@@ -1,6 +1,7 @@
 // src/hyper/arch/flint/kernels/mmq.cu
 // ggml from; third_party/records/llama.cpp/glue/ggml_cuda_host.cu supplies the host symbols of ggml-cuda.cu they use.
 #include "mmq.hpp"
+#include "quant_roles.hpp"
 
 #include "common.cuh"
 #include "mmq.cuh"
@@ -27,11 +28,8 @@ bool nvfp4_halves_takes(int cc, int64_t w_rows, int64_t w_cols);
 
 namespace {
 
-// The types with kernels in this build: one template instance each in CMakeLists.txt.
-#define HYPER_MMQ_TYPES(X)                                                                                \
-    X(Q4_0) X(Q4_1) X(Q5_0) X(Q5_1) X(Q8_0) X(Q2_K) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K)                             \
-    X(IQ1_S) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ3_XXS) X(IQ3_S) X(IQ4_NL) X(IQ4_XS) X(MXFP4)
-
+// The types with kernels in this build: one template instance each in CMakeLists.txt.  The list is
+// kernels/quant_roles.hpp's HYPER_MMQ_FMTS (ggml id and name), the same one the quant row test reads.
 int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
 
 // The J_best loop of mmq.cuh's mul_mat_q_switch_J, without a device: for J = 8, 16, ... 128 the tile must exist in
@@ -95,8 +93,8 @@ bool Mmq::fits(int type, int64_t w_rows, int64_t w_cols) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return false;
     const auto& dev = ggml_cuda_info().devices[device];
     switch (t) {
-#define X(T) case GGML_TYPE_##T:
-        HYPER_MMQ_TYPES(X)
+#define X(ID, T) case GGML_TYPE_##T:
+        HYPER_MMQ_FMTS(X)
 #undef X
         break;
 #if HYPER_NVFP4
@@ -116,8 +114,8 @@ bool Mmq::fits(int type, int64_t w_rows, int64_t w_cols) {
 // mmq_tile_test.cpp).  NVFP4 is not covered here: its FP4, halves and W4A8 routes answer in fits().
 int Mmq::tile_J(int type, int64_t w_rows, int64_t w_cols, int cc, size_t smpbo) {
     switch ((ggml_type) type) {
-#define X(T) case GGML_TYPE_##T:
-        HYPER_MMQ_TYPES(X)
+#define X(ID, T) case GGML_TYPE_##T:
+        HYPER_MMQ_FMTS(X)
 #undef X
         break;
         default: return 0;
@@ -213,8 +211,8 @@ void Mmq::mul(const void* w, int type, int64_t w_rows, int64_t w_cols, size_t st
         tiled = tile_J(type, w_rows, w_cols, dev.cc, dev.smpbo) != 0;
     if (!tiled) throw NoTile(type, w_rows, w_cols);
     switch (t) {
-#define X(T) case GGML_TYPE_##T: mul_mat_q_case<GGML_TYPE_##T>(ctx, a, s); break;
-        HYPER_MMQ_TYPES(X)
+#define X(ID, T) case GGML_TYPE_##T: mul_mat_q_case<GGML_TYPE_##T>(ctx, a, s); break;
+        HYPER_MMQ_FMTS(X)
 #undef X
 #if HYPER_NVFP4
         case GGML_TYPE_NVFP4: {

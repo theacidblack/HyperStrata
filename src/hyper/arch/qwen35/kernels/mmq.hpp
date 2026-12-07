@@ -8,6 +8,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "quant_roles.hpp"
+
 namespace hyper {
 
 class Mmq {
@@ -17,6 +19,19 @@ public:
     Mmq(const Mmq&) = delete;
     Mmq& operator=(const Mmq&) = delete;
 
+    /// This build has a prompt product for ggml_type, before any card check.  Generated from the one
+    /// MMQ list in quant_roles.hpp, so `fits` and `mul` cannot disagree with it.
+    static bool built(int ggml_type) noexcept {
+        switch (ggml_type) {
+#define HYPER_MMQ_ROW(ID, T) case ID: return true;
+            HYPER_MMQ_FMTS(HYPER_MMQ_ROW)
+#undef HYPER_MMQ_ROW
+#if HYPER_NVFP4
+            case 40: return true;   // NVFP4: its own tile path in mmq.cu, not a HYPER_MMQ_FMTS row
+#endif
+            default: return false;
+        }
+    }
     /// This build multiplies ggml_type, and the card has a tile for a matrix of [w_rows, w_cols] of it.
     static bool fits(int ggml_type, int64_t w_rows, int64_t w_cols);
     /// Bytes of `rows` rows of `cols` values as quantize() writes them.

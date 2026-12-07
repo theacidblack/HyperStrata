@@ -5,18 +5,22 @@
 // dequantizes but iq_row_bytes does not size is a wrong-byte read; a type with no slots row that
 // passes slots_kind() is a silent garbage kernel.
 //
-// The sets below are the engine's contracts:
-//   - iq_row_bytes (Kernel: iq_kernels.cu) sizes exactly the types it knows.
-//   - native_mmvq_supported (router) keeps a dense matrix native instead of requanting it to BF16.
-//   - native_mmvq_ids_supported (= slots_kind != 0) says the slots launches have a kernel.
-//   - iq_supported (= is_iq) says dq_dispatch / iq_mmvq have a row.
-//   - embed_type_supported says iq_embed_rows / iq_dequant_f32 have a row.
+// The sets below are the engine's contracts, each generated from one list in the kernel source:
+//   - HYPER_FMT_FMTS in iq_kernels.cu is every type with an Fmt<> row.  HYPER_MMVQ_FMTS,
+//     HYPER_GU_FMTS and HYPER_D_FMTS are that list, so iq_mmvq, the grouped gate/up and the
+//     grouped down have the same types; iq_gu_qk() and iq_down_qk() report it.
+//   - HYPER_DQ_FMTS is every type dq_dispatch() dequantizes, and is_iq() is generated from it.
+//     Q3_K (11) is the one type is_iq() has and HYPER_FMT_FMTS does not: a dequantizer, no dot.
+//   - iq_row_bytes sizes every type either list names (plus 10, 39 for the router's byte table and
+//     30 for the BF16 embedding).
+//   - HYPER_NATIVE_FMTS / HYPER_SLOTS_* in native_mmvq.cu are the router's set and slots_kind()'s.
 //
-// Everything else is not reachable from iq_row_bytes: the loader requants it to BF16 or refuses
+// Everything else is not reachable from these surfaces: the loader requants it to BF16 or refuses
 // it by name, so it is provably routed away rather than silently mis-sized.
 //
-// Build it with the same HYPER_Q6K_EXPERTS setting as the engine library, because type 14 is
-// present or absent in all three surfaces together.  Needs no card and no CUDA context.
+// Build it with the same HYPER_Q6K_EXPERTS setting as the engine library, because type 14's
+// dequantizer and dot-product rows are gated by it (its row size is present in every build).
+// Needs no card and no CUDA context.
 
 #include "kernels/iq_kernels.hpp"
 #include "kernels/native_mmvq.hpp"
@@ -45,10 +49,7 @@ struct Sized {
 
 const Sized kSized[] = {
     {2, 32},   {3, 32},   {6, 32},   {7, 32},   {8, 32},   {10, 256}, {11, 256},
-    {12, 256}, {13, 256},
-#ifdef HYPER_Q6K_EXPERTS
-    {14, 256},
-#endif
+    {12, 256}, {13, 256}, {14, 256},
     {16, 256}, {17, 256}, {18, 256}, {19, 256}, {20, 32},  {21, 256}, {22, 256}, {23, 256},
     {29, 256}, {30, 1},   {39, 32},  {40, 64},  {42, 64},
 };
@@ -79,12 +80,6 @@ int main() {
             const size_t twice = iq_row_bytes(type, 2 * (int64_t) sized->block);
             check(twice == 2 * row, "iq_row_bytes does not scale with n", type, (long long) twice,
                   (long long) (2 * row));
-            // The router's independent byte table must agree with the row sizer.
-            if (native_mmvq_supported(type)) {
-                const size_t wb = native_mmvq_weight_bytes(type, sized->block, 1);
-                check(wb == row, "iq_row_bytes disagrees with native_mmvq_weight_bytes", type,
-                      (long long) row, (long long) wb);
-            }
         }
 
         if (native_mmvq_supported(type)) {
@@ -93,12 +88,35 @@ int main() {
             check(native_mmvq_ids_supported(type), "router type has no slots_kind row", type,
                   (long long) native_mmvq_ids_supported(type), 1);
 #endif
+            // The router's independent byte table must agree with the row sizer on every native
+            // type.  This is the pair that disagrees silently, as a short read.
+            if (sized == nullptr) {
+                check(false, "router type is not sized by iq_row_bytes", type, 0, 1);
+            } else {
+                const size_t row = iq_row_bytes(type, sized->block);
+                const size_t wb = native_mmvq_weight_bytes(type, sized->block, 1);
+                check(wb == row, "iq_row_bytes disagrees with native_mmvq_weight_bytes", type,
+                      (long long) row, (long long) wb);
+            }
             if (sized == nullptr)
                 check(!iq_supported(type), "unsized router type claims an iq dequant row", type,
                       (long long) iq_supported(type), 0);
             if (iq_routed(type))
                 check(iq_supported(type), "iq-routed type is not in is_iq", type,
                       (long long) iq_supported(type), 1);
+        }
+
+        // The grouped gate/up and down roles read HYPER_FMT_FMTS: both cover the same types, every
+        // one of them is sized and dequantizable, and every one is a type the router keeps native.
+        const bool gu = iq_gu_qk(type) > 0, down = iq_down_qk(type) > 0;
+        check(gu == down, "the gate/up and down roles disagree on a type", type, (long long) gu,
+              (long long) down);
+        if (gu) {
+            check(sized != nullptr, "grouped expert type is not sized by iq_row_bytes", type, 0, 1);
+            check(iq_supported(type), "grouped expert type is not in is_iq", type,
+                  (long long) iq_supported(type), 1);
+            check(native_mmvq_supported(type), "grouped expert type is not native", type,
+                  (long long) native_mmvq_supported(type), 1);
         }
 
         // A dequant or embedding row without a size would be given the wrong bytes.
@@ -108,16 +126,44 @@ int main() {
         if (embed_type_supported(type))
             check(sized != nullptr, "embed type is not sized by iq_row_bytes", type,
                   (long long) (sized != nullptr), 1);
+
+        // Q3_K (11) is the one is_iq type with no Fmt<> row, so it has no grouped and no mmvq row:
+        // it is dequantized on the host path, never multiplied by a dot kernel.  Every other is_iq
+        // type must have both grouped rows.
+        if (iq_supported(type) && type != 11)
+            check(gu, "an is_iq type has no grouped expert row", type, (long long) gu, 1);
     }
 
-    // Q6_K: iq_row_bytes, is_iq and dq_dispatch are present together or absent together.
+    // Q6_K: the row size is present in every build (the router keeps it native in every build); the
+    // dequantizer, is_iq and the grouped rows are present together only with HYPER_Q6K_EXPERTS.
 #ifdef HYPER_Q6K_EXPERTS
-    check(iq_supported(14) && find_sized(14) != nullptr, "Q6_K flag is on but type 14 is absent",
+    check(iq_supported(14) && find_sized(14) != nullptr, "Q6_K flag is on but type 14 has no iq row",
           14, (long long) (iq_supported(14) && find_sized(14) != nullptr), 1);
+    check(iq_gu_qk(14) > 0 && iq_down_qk(14) > 0, "Q6_K flag is on but type 14 has no grouped row",
+          14, (long long) (iq_gu_qk(14) > 0 && iq_down_qk(14) > 0), 1);
 #else
-    check(!iq_supported(14) && find_sized(14) == nullptr, "Q6_K flag is off but type 14 is present",
-          14, (long long) (!iq_supported(14) && find_sized(14) == nullptr), 1);
+    check(!iq_supported(14) && find_sized(14) != nullptr, "Q6_K flag is off but type 14 is unsized", 14,
+          (long long) (!iq_supported(14) && find_sized(14) != nullptr), 1);
+    check(iq_gu_qk(14) == 0 && iq_down_qk(14) == 0, "Q6_K flag is off but type 14 has a grouped row",
+          14, (long long) (iq_gu_qk(14) == 0 && iq_down_qk(14) == 0), 1);
 #endif
+    check(native_mmvq_supported(14) && iq_row_bytes(14, 256) == native_mmvq_weight_bytes(14, 256, 1),
+          "Q6_K is native but iq_row_bytes disagrees with native_mmvq_weight_bytes", 14,
+          (long long) iq_row_bytes(14, 256), (long long) native_mmvq_weight_bytes(14, 256, 1));
+
+    // Q3_K: sized and dequantized, and nothing else.
+    check(iq_supported(11) && find_sized(11) != nullptr, "Q3_K is not sized and dequantized", 11,
+          (long long) (iq_supported(11) && find_sized(11) != nullptr), 1);
+    check(iq_gu_qk(11) == 0 && iq_down_qk(11) == 0, "Q3_K has a grouped row but no dot product", 11,
+          (long long) (iq_gu_qk(11) == 0 && iq_down_qk(11) == 0), 1);
+
+    // The rows added to close the W9 grouped-expert gaps: one row each side for every is_iq type
+    // except Q3_K.  Listed explicitly so the intent survives a change to the loop above.
+    const int grouped[] = {2, 3, 6, 7, 8, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 29, 40, 42};
+    for (int t : grouped) {
+        const bool ok = iq_gu_qk(t) > 0 && iq_down_qk(t) > 0;
+        check(ok, "a grouped expert row is missing", t, (long long) ok, 1);
+    }
 
     // The two rows added for router-accepted types that used to size as 0 (exact block bytes).
     check(iq_row_bytes(10, 256) == 84, "Q2_K row is not 84 bytes per 256 values", 10,
@@ -144,6 +190,8 @@ int main() {
     check(iq_supported(3), "Q4_1 has no iq dequant row", 3, (long long) iq_supported(3), 1);
     check(iq_row_bytes(3, 32) == 20, "Q4_1 row is not 20 bytes per 32 values", 3,
           (long long) iq_row_bytes(3, 32), 20);
+    check(iq_gu_qk(3) > 0 && iq_down_qk(3) > 0, "Q4_1 has no grouped expert row", 3,
+          (long long) (iq_gu_qk(3) > 0 && iq_down_qk(3) > 0), 1);
 
     if (failures != 0) {
         std::fprintf(stderr, "quant_rows: %d failure(s)\n", failures);

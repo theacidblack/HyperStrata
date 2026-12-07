@@ -27,7 +27,7 @@ void check(bool ok, const char* what, double got) {
 }
 
 // A token alone takes `one` ms, a token more in a window `step` of that, and asking the block `ask`: a block that
-// is a model of its own, as Gemma 4's, takes about this much of a token.  A round's time is multiplied by
+// is a model of its own, takes about this much of a token.  A round's time is multiplied by
 // slow(round), an ask's by slow_ask(round).
 struct Machine {
     double one = 18.0, step = 0.33, ask = 5.0;

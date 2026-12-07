@@ -32,6 +32,12 @@ decides.
 Full GPU path, router + `iq_mmvq`/`slots` + `iq_row_bytes` + `dq` as the type
 requires. NVFP4 stays compiled on every arch (RTX 50-series users).
 
+The router keeps one list per role in `kernels/quant_sets.hpp` since 2026-12-07
+(native matvec, iq matvec, grouped gate/up, grouped down, dequantizer, MMQ). A
+type outside every list is refused by name (`iq_row_bytes_unknown`,
+`dq_type_unknown`, the `native_mmvq` / `iq_mmvq` throws), never dequantized to
+zeros. The sets themselves are unchanged.
+
 | type | id | family |
 | --- | --- | --- |
 | Q4_0 | 2 | classic |
@@ -63,7 +69,10 @@ IQ1_S (19): the dot and dequantizer are transcribed from llama.cpp
 `vec_dot_iq1_s_q8_1` / `dequantize_iq1_s` and `tests/kernels/iq1_s_parity_test.cu`
 cross-checks them against a host dot. The test is registered as
 `inkling2_iq1_s_parity_test` (`dev/CMakeLists.txt:2326-2341`) and has not been
-run on a card, so the row stays PENDING, not proven.
+run on a card, so the row stays PENDING, not proven. Down projections: IQ1_S is
+not in the grouped down list, because this model's expert FF is 1152
+(`docs/models/inkling2.md:50`) and 1152 is not a multiple of 19's 256-value block;
+gate/up (2304 = 9 x 256) is native. The reason is recorded in `TODO.md` W9.
 
 ## Requantized or refused
 

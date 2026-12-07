@@ -86,7 +86,7 @@ C++ (`ctest`), in this folder or in the shared suite:
 | `hyper_q35_scratch_arena_test` | the arena plan: alignment, aliasing, overflow |
 | `qwen35_meta_test` | the metadata gates: declared context, draft-only shape, stop ids |
 | `qwen35_draft_file_gate_test` | a standalone draft/MTP head is refused as `--model` |
-| `qwen35_quant_rows_test` | every router type is sized and has a slots row |
+| `qwen35_quant_rows_test` | every role list in `quant_roles.hpp` is sized, dispatched and non-drifting |
 | `qwen35_mmq_gate_test` | the batch gate before the tile kernels |
 | `qwen35_iq1_s_test` | IQ1_S dequant and product against ggml's row decode |
 | `hyper_gdn_mma_control_test` | the `HYPER_GDN_MMA` capture, one-shot init, fallback |

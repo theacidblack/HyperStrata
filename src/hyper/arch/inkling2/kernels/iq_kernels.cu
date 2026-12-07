@@ -5,6 +5,7 @@
 // MIT license, that source tree's ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged from the same tree.
 #include "kernels/iq_kernels.hpp"
+#include "quant_sets.hpp"
 #include "core/sm75_series.hpp"
 #include "kernels/native_mmvq.hpp"
 #include "kernels/gfx_arch.hpp"
@@ -672,22 +673,22 @@ template<> struct Fmt<6> { static constexpr int qk = 32, ipb = QI5_0 / VDR_Q5_0,
 template<> struct Fmt<8> { static constexpr int qk = 32, ipb = QI8_0 / VDR_Q8_0, step = VDR_Q8_0;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q8_0_q8_1(v, y, kbx, iqs); } };
 
-// The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
-// entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
-#ifdef HYPER_Q6K_EXPERTS   // opt-in build (-DHYPER_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
-#define HYPER_GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40)
-#else
-#define HYPER_GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40)
-#endif
-// Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
-#ifdef HYPER_Q6K_EXPERTS
-#define HYPER_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40)
-#else
-#define HYPER_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(40)
-#endif
-#define HYPER_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40)
+// The formats of each role live in quant_sets.hpp, one list each, so a type cannot be in one switch and
+// missing from another.  Every entry is a kernel template for each CUDA architecture of the build, hence
+// two lists (gate/up, down) rather than one.
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
+
+// Every role list is a set of Fmt<> rows: a type in a launch list with no dot has no kernel, and this
+// stops the build instead of the launch.  void_t rather than a requires-clause: nvcc compiles this file
+// at its own default standard, not the host's.
+template<int TY, typename = void> struct has_fmt : std::false_type {};
+template<int TY> struct has_fmt<TY, std::void_t<decltype(Fmt<TY>::qk)>> : std::true_type {};
+#define HYPER_ASSERT_FMT(T) static_assert(has_fmt<T>::value, "quant_sets: list entry " #T " has no Fmt<> row");
+HYPER_MMVQ_FMTS(HYPER_ASSERT_FMT)
+HYPER_GU_FMTS(HYPER_ASSERT_FMT)
+HYPER_D_FMTS(HYPER_ASSERT_FMT)
+#undef HYPER_ASSERT_FMT
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -2501,33 +2502,25 @@ __device__ void dq_nvfp4(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 
-// Every type below must also be in is_iq() (BF16: embed_type_supported): the host entry points refuse the others,
-// so the default is unreachable.
+// A host throw cannot cross this line: the entry points refuse a type outside is_iq() / embed_type_supported()
+// by name, with the id, before the launch.  This is the last line for an entry point that forgets the gate, so
+// the failure stops on the card with the type's id instead of leaving `y` unwritten and the prompt wrong.
+// Not inlined: a printf in a hot kernel's frame would cost registers on the path that never takes it.
+__device__ __noinline__ void dq_type_unknown(int ty) {
+    printf("dq_dispatch: no dequantizer for ggml type %d\n", ty);
+    __trap();
+}
+
+// The cases come from the dequant role list, so is_iq() and this switch cannot disagree.  BF16 (30) is the
+// dense embedding type: it is not a quant and the embed gate, not is_iq(), admits it.
 template<typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
-        case 16: dq_iq2_xxs(vx, ibs, y, tid); break;
-        case 17: dq_iq2_xs(vx, ibs, y, tid); break;
-        case 18: dq_iq3_xxs(vx, ibs, y, tid); break;
-        case 19: dq_iq1_s(vx, ibs, y, tid); break;
-        case 20: dq_iq4_nl(vx, ibs, y, tid); break;
-        case 21: dq_iq3_s(vx, ibs, y, tid); break;
-        case 22: dq_iq2_s(vx, ibs, y, tid); break;
-        case 29: dq_iq1_m(vx, ibs, y, tid); break;
-        case 23: dq_iq4_xs(vx, ibs, y, tid); break;
-        case 11: dq_q3_k(vx, ibs, y, tid); break;
-        case 42: dq_q2_0(vx, ibs, y, tid); break;
-        case 12: dq_q4_k(vx, ibs, y, tid); break;
-        case 13: dq_q5_k(vx, ibs, y, tid); break;
-        case 14: dq_q6_k(vx, ibs, y, tid); break;
-        case 7: dq_q5_1(vx, ibs, y, tid); break;
-        case 6: dq_q5_0(vx, ibs, y, tid); break;
-        case 2: dq_q4_0(vx, ibs, y, tid); break;
-        case 3: dq_q4_1(vx, ibs, y, tid); break;
-        case 40: dq_nvfp4(vx, ibs, y, tid); break;
-        case 8: dq_q8_0(vx, ibs, y, tid); break;
+#define HYPER_DQ(T, F) case T: F(vx, ibs, y, tid); break;
+        HYPER_DEQUANT_FMTS(HYPER_DQ)
+#undef HYPER_DQ
         case 30: dq_bf16(vx, ibs, y, tid); break;
-        default: break;
+        default: dq_type_unknown(ty);
     }
 }
 
@@ -2564,10 +2557,9 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
     }
 }
 
-// the types dq_dispatch dequantizes
+// the types dq_dispatch dequantizes (the dequant role list; BF16 has its own gate)
 bool is_iq(int t) {
-    return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 ||
-           t == 11 || t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40;
+    return in_set(kDequant, t);
 }
 // values per block of the types the grouped expert kernels take (0 = none)
 int gu_qk(int t) {
@@ -3495,28 +3487,11 @@ bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 30; }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
-        case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
-        case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
-        case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
-        case 19: return (size_t) (n / QK_K) * sizeof(block_iq1_s);
-        case 20: return (size_t) (n / 32) * sizeof(block_iq4_nl);
-        case 21: return (size_t) (n / 256) * sizeof(block_iq3_s);
-        case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
-        case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
-        case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
-        case 10: return (size_t) (n / 256) * sizeof(block_q2_K);
-        case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
-        case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
-        case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
-        case 13: return (size_t) (n / 256) * sizeof(block_q5_K);
-        case 14: return (size_t) (n / 256) * sizeof(block_q6_K);
-        case 7: return (size_t) (n / 32) * sizeof(block_q5_1);
-        case 6: return (size_t) (n / 32) * sizeof(block_q5_0);
-        case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
-        case 3: return (size_t) (n / 32) * sizeof(block_q4_1);
-        case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
-        case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
-        case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
+        // One row per native matvec type, from the block columns of quant_sets.hpp: the same table the
+        // launch and the shape checks read, so a row size cannot disagree with the kernel's block.
+#define HYPER_ROW(T, F, K, B, E) case T: return (size_t) (n / E) * sizeof(B);
+        HYPER_NATIVE_MMVQ_FMTS(HYPER_ROW)
+#undef HYPER_ROW
         case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
         default: iq_row_bytes_unknown(t);
     }
@@ -3579,7 +3554,11 @@ void iq_mmvq_ids(int t, const MmvqIds& ids, int count, int n_in, int n_out, void
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
-    if (n % 256 != 0 || !is_iq(t)) throw std::runtime_error("iq_dequant_f16: bad arguments");
+    // the same refusal as iq_row_bytes: a type with no dequantizer is a router defect, not a zeroed row
+    if (!is_iq(t)) throw std::runtime_error("iq_dequant_f16: no dequantizer for ggml type " + std::to_string(t));
+    if (n % 256 != 0)
+        throw std::runtime_error("iq_dequant_f16: type " + std::to_string(t) + " has " + std::to_string((long long) n) +
+                                 " values, not a multiple of 256");
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
     check("iq_dequant_f16");
 }
@@ -3597,14 +3576,20 @@ __global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, siz
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                    float* out, void* stream) {
     if (n_tok <= 0) return;
-    if (n_embd % 256 != 0 || !embed_type_supported(t)) throw std::runtime_error("iq_embed_rows: bad arguments");
+    if (!embed_type_supported(t)) throw std::runtime_error("iq_embed_rows: no dequantizer for ggml type " + std::to_string(t));
+    if (n_embd % 256 != 0)
+        throw std::runtime_error("iq_embed_rows: type " + std::to_string(t) + " has " + std::to_string((long long) n_embd) +
+                                 " values a row, not a multiple of 256");
     embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) n_tok), 32, 0, (cudaStream_t) stream>>>(
         t, (const uint8_t*) table, row_bytes, tokens, n_embd, out);
     check("iq_embed_rows");
 }
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
-    if (n % 256 != 0 || !embed_type_supported(t)) throw std::runtime_error("iq_dequant_f32: bad arguments");
+    if (!embed_type_supported(t)) throw std::runtime_error("iq_dequant_f32: no dequantizer for ggml type " + std::to_string(t));
+    if (n % 256 != 0)
+        throw std::runtime_error("iq_dequant_f32: type " + std::to_string(t) + " has " + std::to_string((long long) n) +
+                                 " values, not a multiple of 256");
     dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst, nullptr);
     check("iq_dequant_f32");
 }
@@ -3612,7 +3597,10 @@ void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream)
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
                        const float* tail) {
     // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
-    if (n_embd % 256 != 0 || !is_iq(t)) throw std::runtime_error("iq_dequant_gu_f16: type " + std::to_string(t) + " / " + std::to_string((long long) n_embd));
+    if (!is_iq(t)) throw std::runtime_error("iq_dequant_gu_f16: no dequantizer for ggml type " + std::to_string(t));
+    if (n_embd % 256 != 0)
+        throw std::runtime_error("iq_dequant_gu_f16: type " + std::to_string(t) + " has " + std::to_string((long long) n_embd) +
+                                 " values a row, not a multiple of 256");
     const int64_t per_row = n_embd / 256;
     dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
                                                                                            (__half*) dst, tail);

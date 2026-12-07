@@ -58,7 +58,7 @@ it at `dev/CMakeLists.txt:2061`.
 | P2-12 | done | `FILES.md` counts had drifted. | Rewritten 2026-12-07 from a listing: 144 files, 35 compiled, 143 source and document files. | None left. | - |
 | P2-13 | closed | `FILES.md` said the conversation sources were not copied. | deps/ snapshot deleted from the container. | - | - |
 | P2-14 | open | `BENCH.md` cannot name a binary or a commit for this unit, because no per-arch run has been recorded. | `BENCH.md` carries `binary = PENDING`. | Fill from the first Qwen4-only run; keep PENDING until measured. | XS |
-| P2-15 | open | Two live headers still carry another engine's family code: `artifact/model_family.hpp` returns that family for its arch string and `Unknown` for everything else, and `artifact/gguf_reader.hpp` has a per-family key guard plus a `check_architecture()` that refuses `qwen4exp` by name. Named here because deleting the foreign code is the work; `PROVENANCE.md` gives the origin. | Nothing in this folder calls `model_family()`, `check_architecture()` or `check_engine_architecture()`; the unit reads its shape through `model/qwen4_layout.hpp`. Unreachable, but compiled. | Delete the family enum, the guard and the two family functions from the copy; keep `GgufFile`, `GgufSplit` and `TensorInfo`. Gate on this engine's build and tests. | M |
+| P2-15 | done | Two live headers carried another engine's family code: `artifact/model_family.hpp` held a family row for that arch string, and `artifact/gguf_reader.hpp` had a per-family key guard plus a `check_architecture()` that refused `qwen4exp` by name. | Removed 2026-12-07: the enum is `Unknown` only (kept because `core/geometry.hpp` carries the tag in `ModelGeometry` and `kernels/verify_kernels.cu` compiles that header); the guard, `model_family()` and `check_engine_architecture()` are deleted. Grep finds no caller in the folder. Gate on this engine's build and tests. | None left. | M |
 
 ## Keep when the folder goes Qwen4-only
 
@@ -69,7 +69,7 @@ listed in `FILES.md` stay (do not prune). All 35 compiled sources stay.
 
 - P0: 8 (7 done, 1 closed)
 - P1: 4 (1 closed, 2 partial, 1 open)
-- P2: 15 (12 done or closed, 3 open)
+- P2: 15 (13 done or closed, 2 open)
 
 Biggest blocker: P1-4. No Qwen4 run has been recorded, so the KV columns the
 family row grants are still a claim, and `BENCH.md` stays PENDING until one is.

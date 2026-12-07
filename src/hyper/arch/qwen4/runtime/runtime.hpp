@@ -31,11 +31,11 @@ constexpr int kCpuRows = 8;         // tokens whose CPU experts one call compute
 // through VRAM.  Below it, that copy costs more than the CPU takes to compute the few experts.
 constexpr int kStageRows = 32;
 // Engine::read() takes as many tokens as leave their rows of the residual in this much host memory.  With experts
-// outside the cache a layer's are copied to the card once for all of a read's tokens, so more is faster: GLM 5.3
-// Flash reads 7,788 tokens at 606 to 616 tokens/s in one read and at 517 to 531 in reads of 2,048, and on an
-// 8 GB card Qwen3.6 reads 30,836 at 1,386 to 1,399 in one read and at 1,101 to 1,233 in reads of 8,192.  A read
-// of more than two calls keeps those rows in pinned host memory, 64 KiB a token for GLM and 8 for Qwen3.6: this
-// much is 8,192 tokens of GLM's and 65,536 of Qwen3.6's.
+// outside the cache a layer's are copied to the card once for all of a read's tokens, so more is faster: one recorded model
+// A recorded read took 7,788 tokens at 606 to 616 tokens/s in one call and 517 to 531 in calls of 2,048, and
+// on an 8 GB card 30,836 tokens at 1,386 to 1,399 in one call and 1,101 to 1,233 in calls of 8,192.  A read
+// of more than two calls keeps those rows in pinned host memory, 64 KiB a token for one shape and 8 for another:
+// this much is 8,192 tokens of the first and 65,536 of the second.
 constexpr size_t kReadBytes = size_t(512) << 20;
 constexpr size_t kChunkBytes = size_t(64) << 20;   // one upload, and each of the two pinned buffers
 // Zero bytes behind every matrix the batched kernels may multiply (Mmq::fits): they read up to a step of 256
@@ -56,7 +56,7 @@ constexpr int kWayAgain = 4, kWayAgainMost = 64;
 constexpr double kWayWeight = 0.125, kWayBehind = 0.5;
 
 // window(): the recurrent states a window leaves when its layers can leave them after any of its tokens
-// (Engine::snaps_spread()), 63 MiB each for Qwen3.6.  A window of four has one after each token but the last,
+// (Engine::snaps_spread()), 63 MiB each.  A window of four has one after each token but the last,
 // so a longer one takes no more VRAM than that, and keep() puts up to two right tokens through the layers again.
 constexpr int kSnapPlaces = 3;
 

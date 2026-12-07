@@ -63,15 +63,14 @@ inherited helper was copied in and is now engine-relative.
 `runtime/engine.cpp` includes only `qwen4.hpp` of this unit. `runtime/main.cpp`
 includes `ple/qwen4_ple.hpp`, which is this unit's own file.
 
-The other engines are named in this folder only in inherited comments and history
-notes. One is more than a comment: `artifact/model_family.hpp` knows one family,
-`qwen35moe`, and `artifact/gguf_reader.hpp` carries `check_architecture_qwen35moe()`
-plus a `check_architecture()` that refuses every other architecture by name,
-`qwen4exp` included. No Qwen4 code calls any of them (the unit reads its shape
-through `model/qwen4_layout.hpp`), so they are unreachable foreign-family code
-inside two live headers. GAP P2-15 tracks the removal; it needs a build to prove.
-The comparison is stated here and in `PROVENANCE.md` because an engine that
-claims isolation must show what it still carries and why.
+The other engines are named in this folder only in history notes. The one piece
+that was more than a comment is gone: `artifact/model_family.hpp` no longer knows
+another family's architecture string, and `artifact/gguf_reader.hpp` no longer
+carries a per-family key guard or a `check_architecture()` that refuses every
+other architecture by name. `ModelFamily` keeps `Unknown` only, because
+`core/geometry.hpp` holds the tag in `ModelGeometry`. No Qwen4 code called the
+removed functions; the unit reads its shape through `model/qwen4_layout.hpp`
+(GAP P2-15, done 2026-12-07).
 
 ## 4. `extern "C"` symbols and `main(`
 

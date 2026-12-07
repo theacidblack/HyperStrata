@@ -97,7 +97,7 @@ __global__ void gemv_kernel(const W* __restrict__ w, const float* __restrict__ x
 
 // The threads of a block that sums over n values.  A thread reads its values one after the other, and a kernel
 // this small takes as long as those reads in a row: four a thread at most, while a block has the threads.  With
-// 256 threads for 4096 values, GLM 5.3 Flash's layer norms, small products and stream mixing were 2.7 of the 11
+// 256 threads for 4096 values, a recorded model's layer norms, small products and stream mixing were 2.7 of the 11
 // ms a token its card worked before a layer's router had its scores.
 int sum_threads(int n) {
     int threads = 128;
@@ -115,7 +115,7 @@ void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_pe
 
 // A prompt batch's product with a matrix of few rows (a gate a head, the indexer's weights).  cuBLAS cuts such a
 // product into a few blocks that each walk all of n_in: 0.44 ms for 1,024 tokens of 2,048 values and 32 outputs on
-// an RTX 5090, a quarter of what Qwen3.6's recurrent layers took to read a prompt.  A block here has SMALL_TOK tokens
+// an RTX 5090, a quarter of what a recorded recurrent read took.  A block here has SMALL_TOK tokens
 // and SMALL_OUT outputs, a warp a token and a lane an output, and takes the inputs SMALL_K values at a time.
 constexpr int SMALL_TOK = 8, SMALL_OUT = 32, SMALL_K = 64;
 
@@ -161,7 +161,7 @@ gemm_small_kernel(const float* __restrict__ w, const float* __restrict__ x, floa
 
 // gemm_small_kernel for more outputs (a router's 128 or 256): a block TILE_TOK tokens and TILE_OUT outputs, a thread
 // 4 of each, so a value read from shared memory serves 4 products where it served one.  For 2,048 tokens of 2,048
-// values and 256 outputs gemm_small_kernel took 0.34 ms on an RTX 5090, 241 ms of the 3.7 s Flint read a prompt of
+// values and 256 outputs gemm_small_kernel took 0.34 ms on an RTX 5090, 241 ms of a 3.7 s prompt read of
 // 29,816 tokens in.  Each output is still one fmaf after the other in the inputs' order: the same bits.
 constexpr int TILE_TOK = 32, TILE_OUT = 64, TILE_K = 32;
 
@@ -1472,8 +1472,8 @@ __global__ void attn_value_kernel(const float* __restrict__ score, const half* _
     }
 }
 
-// attend() for a few tokens over the whole conversation, for heads of 64 values in groups of 4 (LFM2's) or of 128
-// in groups of 8 (Flint's): the keys in blocks of `split` (SPLIT_KEYS unless HYPER_Q4_SPLIT_KEYS says otherwise), a
+// attend() for a few tokens over the whole conversation, for heads of 64 values in groups of 4 or of 128
+// in groups of 8: the keys in blocks of `split` (SPLIT_KEYS unless HYPER_Q4_SPLIT_KEYS says otherwise), a
 // launch block each with a group and a token, which scores them (half a warp a row of 64 values, a warp one of 128),
 // takes the softmax's exponentials of its block for each head (a warp a head) and their values; attn_join_kernel adds
 // the blocks up.  For a token of these shapes the score, softmax and value kernels launch 16 to 32 blocks, each walking
@@ -1505,7 +1505,7 @@ bool split_keys_given() {
     return given;
 }
 
-// Heads of 128 values in groups of 8 (Flint's full layers) take more keys a block as the call grows.  Every block
+// Heads of 128 values in groups of 8 take more keys a block as the call grows.  Every block
 // writes its rows of DIM + 2 floats and pays its own launch and both reductions, so a long call's blocks cost
 // bandwidth and scheduling that the keys already spent; a short call keeps 64 so its launch still fills the card.
 // 512 keys leaves 48 KiB of static shared a block, the most a block may take without opting in, and still puts
@@ -1527,7 +1527,7 @@ attn_split_kernel(const float* __restrict__ q, const half* __restrict__ kcache, 
     constexpr int ROW = DIM / SCORE_VALUES, ROWS = WARP / ROW, WARPS = G, VALS = DIM / WARP;
     constexpr int MAXKEYS = DIM == 128 ? 512 : SPLIT_KEYS_MAX;
     static_assert(ROW * ROWS == WARP && ROW % G == 0 && VALS % 2 == 0, "a row is half a warp or a warp, a warp a head");
-    // A block's scores of a head and its values' sums are never live together, so a head of 128 values (Flint's)
+    // A block's scores of a head and its values' sums are never live together, so a head of 128 values
     // keeps them in one buffer, its larger.  That is 32 KiB a block, one more block a multiprocessor.  The scores
     // are a row MAXKEYS + 1 wide there: eight lanes store eight heads of one key, and 512 floats a head would put
     // all eight in the same bank.  A head of 64 values keeps the two buffers side by side, as it always has.
@@ -1980,7 +1980,7 @@ template <int ahead> __device__ __forceinline__ void flash_wait() {
 }
 #endif
 
-// attend_batch() for heads of 64 values in groups of 4 (LFM2's), the way FlashAttention-2 goes: a launch block takes
+// attend_batch() for heads of 64 values in groups of 4, the way FlashAttention-2 goes: a launch block takes
 // FLASH_TOKENS tokens of a group, 64 rows of queries with a token's 4 heads side by side, a warp 16 of them, and walks
 // the keys FLASH_KEYS at a time on the tensor cores, keeping each row's softmax as it goes, so no score leaves the
 // registers.  The queries and the weights are rounded to halves and the products sum floats, as with the cuBLAS
@@ -2131,7 +2131,7 @@ __device__ __forceinline__ uint4 q8_line(const uint8_t* __restrict__ codes, cons
     return make_uint4(r[0], r[1], r[2], r[3]);
 }
 
-// attend_batch() for heads of 128 values in groups of 8 (Flint's), the way attn_flash64_kernel goes, with a window
+// attend_batch() for heads of 128 values in groups of 8, the way attn_flash64_kernel goes, with a window
 // over a ring of rows and a sink a head: a launch block takes FLASH128_TOKENS tokens of a group, 64 rows of queries
 // with a token's 8 heads side by side, a warp two tokens, and walks the keys KEYS at a time.  The walk starts at a
 // multiple of KEYS, so a token's keys go in the same blocks whatever tokens the call has beside it: a block it
@@ -2395,7 +2395,7 @@ constexpr int CONV_ROWS = 16;
 
 // conv4_silu_kernel for a call that leaves no snapshots: a thread a channel of a token, the inputs before the call's
 // first token from the state, the same sum in the same order.  A thread that walked a channel's tokens waited for
-// each token's input in turn: most of the time Qwen3.6's recurrent layers took to read a prompt.
+// each token's input in turn: most of the time a recurrent read of a prompt took.
 __global__ void conv4_silu_rows_kernel(const float* __restrict__ x, const float* __restrict__ state,
                                        const float* __restrict__ w, float* __restrict__ out, int channels) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2409,7 +2409,7 @@ __global__ void conv4_silu_rows_kernel(const float* __restrict__ x, const float*
     out[size_t(row) * channels + c] = y * sigmoid(y);
 }
 
-// LFM2's short convolution.  A token's in_proj row is B, C and x, `channels` values each; the convolution runs over
+// The short convolution.  A token's in_proj row is B, C and x, `channels` values each; the convolution runs over
 // B * x with three taps, and C scales its output.  The state is the two B * x before the call, oldest first.  A
 // thread is a channel and walks the tokens; the state as it is after a token of `snaps` goes to snap.
 __global__ void shortconv_kernel(const float* __restrict__ bcx, float* __restrict__ state,
@@ -2726,7 +2726,7 @@ __global__ void gdn_block_out_kernel(const float* __restrict__ qkv, const float*
     }
 }
 
-// Qwen35::route_block() on the card: a thread an expert, one block for the call's tokens.
+// The route on the card: a thread an expert, one block for the call's tokens.
 __global__ void coreset_mask_kernel(float* __restrict__ logits, int n_expert, int n_used, int rows, float share) {
     extern __shared__ float sh[];
     float* p = sh;               // a token's probabilities before their sum divides them
@@ -3339,7 +3339,7 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     const int sk = split128 && !split_keys_given() ? split_keys_128(span) : split_keys();
     const int most = grid(size_t(span), sk);
     const int fit = (int) std::min<size_t>(chunk, score_floats / (size_t(n_head) * most * (dim + 2)));
-    // a q4 cache takes the blocks of rows where heads are 128 values in groups of 8 (Flint's full layers).
+    // a q4 cache takes the blocks of rows where heads are 128 values in groups of 8.
     // HYPER_Q4_SPLIT=0 keeps the plain kernel, the control arm of a same-binary measurement.
     static const bool q4_split = [] {
         const char* e = std::getenv("HYPER_Q4_SPLIT");
@@ -3419,8 +3419,8 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
         attn_softmax_kernel<<<dim3(n_head, c), 256, 0, cs(stream)>>>(score, keys, (long long) pos, first, c, window,
                                                                     last, at, wt, per, sinks);
         // Two blocks of queries a launch block read the values half as often, where the launch still has
-        // blocks for most of the card's 36 multiprocessors: for Qwen3.6's two tokens they are half as many and
-        // slower, for three or four tokens and for Gemma 4's full layers faster.
+        // blocks for most of the card's 36 multiprocessors: for two tokens they are half as many and
+        // slower, for three or four tokens and for heads of 128 values faster.
         // The scores are dead after softmax. Reuse them for the partial sums,
         // leaving the transposed weights behind them intact. Off by default.
         const int dims = grid(dim, VALUE_DIMS);
@@ -3576,7 +3576,7 @@ __device__ __forceinline__ void attn_scores_by_q8(int n, const int8_t* __restric
 // lanes cover WARP / LANES of the group's heads at once and a call walks the queries a round of those at a time.
 // The form above cannot describe such a head, and this is why: a lane must own a whole dp4a step - four codes -
 // and no more than one 32-value block, so PER is 4, 8 or 16 and a head of 64 values needs 4, 8 or 16 lanes.
-// LFM2.5's 24B-A2B has 32 heads of 64 values, 8 of them holding keys, so PER = 8 over 8 lanes - the group's four
+// A recorded 24B-A2B has 32 heads of 64 values, 8 of them holding keys, so PER = 8 over 8 lanes - the group's four
 // queries are exactly one round of a warp.  The products, the deltas and the sums are the form above's, and so is
 // the order they are added in: a lane's run is one delta's, and the tree is the same with LANES for WARP (an XOR
 // by less than LANES never leaves a head's own lanes).
@@ -4160,8 +4160,8 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
     }
     // The dim==128 fast path reads an fp16 cache's halves where they lie, and a q4_0 or q8_0 row dequantized in
     // registers by dequant_q4_kernel()/dequant_q8_kernel()'s arithmetic, so a quantized prompt batch skips the
-    // workspace and the cuBLAS products.  Flint is the family this is for: 32 heads, 4 KV heads, a 513-row window,
-    // a sink a head.  HYPER_FATTN_Q4=0 keeps a quantized batch on the dequant + cuBLAS path for an A/B and a
+    // workspace and the cuBLAS products.  This is for the narrow-window shape: 32 heads, 4 KV heads, a 513-row
+    // window, a sink a head.  HYPER_FATTN_Q4=0 keeps a quantized batch on the dequant + cuBLAS path for an A/B and a
     // rollback without a rebuild; read once here.  It is safe to default on: the kernel's blocks, window, ring, sink
     // and mask are one code for every format, and q4_line()/q8_line() follow dequant_q4_kernel()/dequant_q8_kernel()
     // value for value (hyper_sink_attend_test compares a q4_0 and a q8_0 batch with attend()'s plain kernels).

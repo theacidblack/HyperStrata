@@ -1,6 +1,7 @@
 // src/hyper/arch/qwen35/kernels/mmq.cu - see the header.  The kernels are compiled from the llama.cpp checkout the build already takes
 // ggml from; third_party/records/llama.cpp/glue/ggml_cuda_host.cu supplies the host symbols of ggml-cuda.cu they use.
 #include "mmq.hpp"
+#include "quant_roles.hpp"
 
 #include "common.cuh"
 #include "mmq.cuh"
@@ -11,6 +12,12 @@
 #include <string>
 
 namespace hyper {
+
+// The two columns of HYPER_MMQ_FMTS must name the same type: the id is what the host test walks
+// and what Mmq::built() switches on; the name is what the GGML_TYPE_ enum and mul_mat_q_case use.
+#define HYPER_MMQ_ID_CHECK(ID, T) static_assert((int) GGML_TYPE_##T == ID, "MMQ list id does not match GGML_TYPE_" #T);
+HYPER_MMQ_FMTS(HYPER_MMQ_ID_CHECK)
+#undef HYPER_MMQ_ID_CHECK
 
 #if HYPER_NVFP4
 // mmq_nvfp4.cu
@@ -26,11 +33,6 @@ bool nvfp4_halves_takes(int cc, int64_t w_rows, int64_t w_cols);
 #endif
 
 namespace {
-
-// The types with kernels in this build: one template instance each in CMakeLists.txt.
-#define HYPER_MMQ_TYPES(X)                                                                                \
-    X(Q4_0) X(Q4_1) X(Q5_0) X(Q5_1) X(Q8_0) X(Q2_K) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K)                             \
-    X(IQ1_S) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ3_XXS) X(IQ3_S) X(IQ4_NL) X(IQ4_XS) X(MXFP4)
 
 int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
 
@@ -71,26 +73,23 @@ Mmq::~Mmq() { delete (ggml_backend_cuda_context*) ctx_; }
 // So what lies behind a matrix must be readable and must not be read as an infinite block scale: the engine keeps
 // zero bytes there (kTail in runtime.hpp), as ggml-cuda does behind its tensors.
 bool Mmq::fits(int type, int64_t w_rows, int64_t w_cols) {
+    if (!built(type)) return false;
     const ggml_type t = (ggml_type) type;
     // Before ggml_backend_cuda_init() fills the device table there is no card row to consult, and indexing
     // an empty vector is not a refusal, it is a crash.  A host test asks this before it opens a context.
     const int device = ggml_cuda_get_device();
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return false;
     const auto& dev = ggml_cuda_info().devices[device];
-    switch (t) {
-#define X(T) case GGML_TYPE_##T:
-        HYPER_MMQ_TYPES(X)
-#undef X
-        break;
 #if HYPER_NVFP4
-        case GGML_TYPE_NVFP4:
-            if (w_cols % QK_NVFP4 != 0) return false;
-            if (nvfp4_fp4(dev.cc)) break;
-            if (nvfp4_halves_takes(dev.cc, w_rows, w_cols)) break;
+    if (t == GGML_TYPE_NVFP4) {
+        if (w_cols % QK_NVFP4 != 0) return false;
+        // On RTX 50 with HYPER_PREFILL_NVFP4=w4a4, and on the cards that take the halves tile, the product
+        // runs on llama.cpp's own tiles below.  Every other card uses mmq_nvfp4.cu's int8 tiles.
+        if (!nvfp4_fp4(dev.cc) && !nvfp4_halves_takes(dev.cc, w_rows, w_cols)) {
             return nvfp4_w4a8_fits(w_rows, dev.cc, dev.smpbo);
-#endif
-        default: return false;
+        }
     }
+#endif
     if (w_cols % ggml_blck_size(t) != 0) return false;
     const bool fallback = w_rows % 128 != 0;
     // MXFP4's tiles are built only for the Blackwell targets that get an `a` image: CMakeLists.txt rewrites
@@ -178,8 +177,8 @@ void Mmq::mul(const void* w, int type, int64_t w_rows, int64_t w_cols, size_t st
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
     switch (t) {
-#define X(T) case GGML_TYPE_##T: mul_mat_q_case<GGML_TYPE_##T>(ctx, a, s); break;
-        HYPER_MMQ_TYPES(X)
+#define X(ID, T) case GGML_TYPE_##T: mul_mat_q_case<GGML_TYPE_##T>(ctx, a, s); break;
+        HYPER_MMQ_FMTS(X)
 #undef X
 #if HYPER_NVFP4
         case GGML_TYPE_NVFP4: {

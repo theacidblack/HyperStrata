@@ -1747,7 +1747,7 @@ __global__ void native_mmvq_slots_kernel(S slots, int n_in, int n_out) {
 // native_mmvq_slots_kernel when a row's blocks all fall to the first warp's lanes (blocks_per_row * T <= WARP, e.g. an
 // expert's IQ4_XS down projection of 512 values: 2 blocks, 16 lanes): there the other warps only add zeros, so each
 // warp takes rows of its own instead - the same lanes' terms, the same three zero partials and the same warp_sum,
-// bit for bit, with a quarter of the blocks and no shared memory or barrier.  Qwen3.6 UD-Q3_K_M on an RX 7800 XT:
+// bit for bit, with a quarter of the blocks and no shared memory or barrier.  A recorded UD-Q3_K_M on an RX 7800 XT:
 // the down products were 32% of a decode's GPU time at ~75 GB/s.  Taken where native_mmvq_slots_wide() says so.
 template<typename F, int ROWS, typename S, int G = 1>
 __launch_bounds__(WARPS * WARP)
@@ -3153,12 +3153,21 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
     small_f32<IQ4NLBlock, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+// One list per kernel family: 1 = this file's slots traits, 2 = iq_kernels.cu's (iq_mmvq / iq_mmvq_slots).
+// The router's supported set and slots_kind() both read them, so a type the router keeps native is a type
+// a slots launch has a kernel for, and a type added here is reached by both.
+#define HYPER_SLOTS_1_TRAITS(X) X(2) X(6) X(8) X(20) X(39)
+#define HYPER_SLOTS_1_BLOCKS(X) X(10) X(11) X(12) X(13) X(14) X(23) X(42)
+#define HYPER_SLOTS_2_IQ(X) X(3) X(7) X(16) X(17) X(18) X(19) X(21) X(22) X(29) X(40)
+#define HYPER_NATIVE_FMTS(X) HYPER_SLOTS_1_TRAITS(X) HYPER_SLOTS_1_BLOCKS(X) HYPER_SLOTS_2_IQ(X)
+
 bool native_mmvq_supported(int ggml_type) noexcept {
-    return ggml_type == 2 || ggml_type == 3 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 10 ||
-           ggml_type == 11 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
-           ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
-           ggml_type == 19 || ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 39 ||
-           ggml_type == 40;
+    switch (ggml_type) {
+#define HYPER_NATIVE_CASE(T) case T: return true;
+        HYPER_NATIVE_FMTS(HYPER_NATIVE_CASE)
+#undef HYPER_NATIVE_CASE
+        default: return false;
+    }
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
@@ -3223,16 +3232,22 @@ namespace {
     std::abort();
 }
 
-// The formats a slots launch has a kernel for: 1 this file's, 2 iq_kernels.cu's, 0 none.
+// The formats a slots launch has a kernel for: 1 this file's, 2 iq_kernels.cu's, 0 none.  The lists are
+// the ones native_mmvq_supported() reads, so the two sets are one.
 int slots_kind(int ggml_type) {
 #if defined(HYPER_HIP_GFX906)
     (void) ggml_type;
     return 0;   // the wave layout has no kernel for it
 #else
     switch (ggml_type) {
-    case 2: case 6: case 8: case 20: case 39: case 10: case 11: case 12: case 13: case 14: case 23: case 42: return 1;
-    case 3: case 7: case 16: case 17: case 18: case 19: case 21: case 22: case 29: case 40: return 2;   // the ones native_mmvq() hands to iq_mmvq()
-    default: return 0;
+#define HYPER_SLOTS_CASE1(T) case T: return 1;
+#define HYPER_SLOTS_CASE2(T) case T: return 2;
+        HYPER_SLOTS_1_TRAITS(HYPER_SLOTS_CASE1)
+        HYPER_SLOTS_1_BLOCKS(HYPER_SLOTS_CASE1)
+        HYPER_SLOTS_2_IQ(HYPER_SLOTS_CASE2)
+#undef HYPER_SLOTS_CASE1
+#undef HYPER_SLOTS_CASE2
+        default: return 0;
     }
 #endif
 }

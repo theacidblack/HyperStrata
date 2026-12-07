@@ -121,7 +121,7 @@ bool nvfp4_halves_on(int cc) {
 }
 
 // This unit can multiply a [w_rows, w_cols] NVFP4 matrix on this card: rows of whole 128s, and whole 128- or
-// 256-value runs along K (Inkling 2's down is K = 1,152, which is 128s).
+// 256-value runs along K (a down with K = 1,152 is 128s).
 bool nvfp4_halves_takes(int cc, int64_t w_rows, int64_t w_cols) {
     if (!nvfp4_halves_on(cc)) return false;
     if (w_rows <= 0 || w_cols <= 0 || w_rows % kBN != 0 || w_cols % kXK != 0) return false;

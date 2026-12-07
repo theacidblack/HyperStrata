@@ -1,6 +1,7 @@
 // src/hyper/arch/inkling2/kernels/mmq.cu - see the header.  The kernels are compiled from the llama.cpp checkout the build already takes
 // ggml from; third_party/records/llama.cpp/glue/ggml_cuda_host.cu supplies the host symbols of ggml-cuda.cu they use.
 #include "mmq.hpp"
+#include "quant_sets.hpp"
 #include "kernels/native_mmvq.hpp"
 
 #include "common.cuh"
@@ -29,11 +30,9 @@ bool nvfp4_halves_takes(int cc, int64_t w_rows, int64_t w_cols);
 
 namespace {
 
-// The types with kernels in this build: one template instance each in CMakeLists.txt.
-#define HYPER_MMQ_TYPES(X)                                                                                \
-    X(Q4_0) X(Q4_1) X(Q5_0) X(Q5_1) X(Q8_0) X(Q2_K) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K)                             \
-    X(IQ1_S) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ3_XXS) X(IQ3_S) X(IQ4_NL) X(IQ4_XS) X(MXFP4)
-
+// The types with kernels in this build: one template instance each in CMakeLists.txt.  The list is the
+// MMQ role in quant_sets.hpp; NVFP4 (40) is a separate arm in Mmq::mul because its tile depends on the
+// card, so it is not part of the list.
 int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
 
 // NVFP4's prompt products: on RTX 50, with HYPER_PREFILL_NVFP4=w4a4, FP4 x FP4 on its FP4 tensor cores (the
@@ -80,7 +79,7 @@ bool Mmq::fits(int type, int64_t w_rows, int64_t w_cols) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return false;
     const auto& dev = ggml_cuda_info().devices[device];
     switch (t) {
-#define X(T) case GGML_TYPE_##T:
+#define X(T, N) case GGML_TYPE_##N:
         HYPER_MMQ_TYPES(X)
 #undef X
         break;
@@ -198,7 +197,7 @@ void Mmq::mul(const void* w, int type, int64_t w_rows, int64_t w_cols, size_t st
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
     switch (t) {
-#define X(T) case GGML_TYPE_##T: mul_mat_q_case<GGML_TYPE_##T>(ctx, a, s); break;
+#define X(T, N) case GGML_TYPE_##N: mul_mat_q_case<GGML_TYPE_##N>(ctx, a, s); break;
         HYPER_MMQ_TYPES(X)
 #undef X
 #if HYPER_NVFP4

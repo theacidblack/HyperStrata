@@ -3,7 +3,7 @@
 // Block 40's input projection (nextn.eh_proj, [4096, 2048]) takes the concatenation of the normed token
 // embedding and one normed hyper-connection stream, per stream.  The two halves are produced by rms_norm and
 // hc_norm into separate buffers, so one small kernel interleaves them into the rows lin() reads.  This is the
-// unit's own file (owner decision 2026-12-04); it is not the inherited Flash-Next PLE or MTP code.
+// unit's own file (owner decision 2026-12-04); it is not the inherited PLE or MTP code.
 #pragma once
 
 namespace hyper::qwen4 {

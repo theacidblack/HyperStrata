@@ -3,7 +3,7 @@
 // A hybrid: 30 gated-delta-net layers and 11 full-attention layers (3, 7, ..., 39 and block 40, the MTP
 // block).  Every layer routes to 256 experts (top 8) beside a gated shared expert, and every layer carries
 // four hyper-connection residual streams.  The metadata is read by qwen4_layout.hpp; every number comes from
-// RAW/plan/qwen4-2026-12-04/FACTS.md, not from the 2560-wide Flash-Next variant the tree's inherited kernels
+// RAW/plan/qwen4-2026-12-04/FACTS.md, not from the 2560-wide variant the tree's inherited kernels
 // were written for.
 //
 // Phase 3: dense prefill and decode.  The four hyper-connection streams are the unit's own read/write: the
@@ -191,7 +191,7 @@ private:
         // Block 40's MTP tensors (phase 8).
         Dev nextn_eh_proj, nextn_enorm, nextn_hnorm, nextn_hc_up, nextn_hc_down, nextn_hc_norm;
         Dev sh_gate_inp;   ///< the shared expert's gate
-        // KV cache, exactly as Qwen35's Block names it (q4_0 default, q8_0 and fp16 opt-in).
+        // KV cache, under the field names the engine's Block uses (q4_0 default, q8_0 and fp16 opt-in).
         uint16_t* keys = nullptr;
         uint16_t* vals = nullptr;
         int8_t* k_codes = nullptr;

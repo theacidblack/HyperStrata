@@ -33,6 +33,34 @@ decides.
 Full GPU path, router + `iq_mmvq`/`slots` + `iq_row_bytes` + `dq` as the type
 requires. NVFP4 stays compiled on every arch (RTX 50-series users).
 
+### What the lists promise
+
+Each role is one list in `kernels/quant_roles.hpp`, and the function that dispatches
+that role consumes it. The table walks the lists, not a copy of them; a type is in a
+list only when its kernel exists in this build.
+
+| role | list | ids |
+| --- | --- | --- |
+| native matvec (router) | `HYPER_NATIVE_FMTS` | 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 40, 42 |
+| `iq_mmvq` / slots | `HYPER_MMVQ_FMTS` | 2, 3, 6, 7, 8, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 29, 40, 42 |
+| grouped expert gate/up | `HYPER_GU_FMTS` | 2, 3, 6, 8, 12, 13, 16, 17, 18, 19, 21, 22, 23, 29, 40, 42 (+14 with `HYPER_Q6K_EXPERTS`) |
+| grouped expert down | `HYPER_D_FMTS` | 2, 3, 6, 7, 8, 13, 19, 20, 23, 42, 40 (+14 with `HYPER_Q6K_EXPERTS`) |
+| dequant (`is_iq`) | `HYPER_DQ_FMTS` | 2, 3, 6, 7, 8, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 40, 42 |
+| MMQ prompt tiles | `HYPER_MMQ_FMTS` | 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 39; NVFP4 (40) through its own tile path when `HYPER_NVFP4` is on |
+
+Q2_K (10) and MXFP4 (39) are native and on the MMQ list, but have no dequantizer, so
+they are deliberately absent from `is_iq()`/`HYPER_DQ_FMTS`: there is no `dq_q2_k` or
+`dq_mxfp4`, and listing them would make the dequant entry points accept a type whose
+dispatch writes nothing. Their decode is `native_mmvq`'s own kernel, not `iq_mmvq`.
+IQ1_S (19) is on every list, including the grouped expert gate/up and down sets since
+2026-12-07; a load record on a real lane is still PENDING.
+
+`tests/kernels/quant_rows_test.cpp` walks every list: each native type's
+`iq_row_bytes` equals `native_mmvq_weight_bytes`, every `is_iq` type has a row, every
+grouped type has a row and is in `is_iq`, every MMQ type is admitted by `Mmq::built`
+(the card-independent half of `Mmq::fits`), and the set of sized types (except BF16)
+is exactly the native set.
+
 | type | id | family |
 | --- | --- | --- |
 | Q4_0 | 2 | classic |

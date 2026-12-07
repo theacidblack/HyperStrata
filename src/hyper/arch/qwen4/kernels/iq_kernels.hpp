@@ -19,6 +19,10 @@ bool iq_supported(int ggml_type) noexcept;
 bool embed_type_supported(int ggml_type) noexcept;
 /// Bytes of one row of `n` values of `ggml_type` (n a multiple of the type's block).
 size_t iq_row_bytes(int ggml_type, int64_t n) noexcept;
+/// The grouped expert roles: values per block of the gate/up (`native_expert_grouped`) and down kernels,
+/// 0 when the role has no row for the type.  Both read HYPER_FMT_FMTS in iq_kernels.cu.
+int iq_gu_qk(int ggml_type) noexcept;
+int iq_down_qk(int ggml_type) noexcept;
 
 /// q8_1 blocks for `n_rows` rows of `n_cols` floats (n_cols a multiple of 32): y is n_rows * n_cols/32 blocks.
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream);

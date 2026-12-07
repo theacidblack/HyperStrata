@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "kernels/native_mmvq.hpp"
+#include "kernels/quant_roles.hpp"
 #include "kernels/dp4a.hpp"
 #include "kernels/q8_1_finite.hpp"
 #include "kernels/iq_kernels.hpp"
@@ -3154,11 +3155,13 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
-    return ggml_type == 2 || ggml_type == 3 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 10 ||
-           ggml_type == 11 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
-           ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
-           ggml_type == 19 || ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 39 ||
-           ggml_type == 40;
+    switch (ggml_type) {
+#define HYPER_NATIVE(T) case T:
+        HYPER_NATIVE_FMTS(HYPER_NATIVE)
+#undef HYPER_NATIVE
+        return true;
+        default: return false;
+    }
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {

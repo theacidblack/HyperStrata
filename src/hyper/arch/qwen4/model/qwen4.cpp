@@ -1,11 +1,11 @@
 // src/hyper/arch/qwen4/model/qwen4.cpp - Qwen4-35B-A3B: geometry, the real tensor load, the caches, and the dense trunk.
 //
 // Every tensor name and shape here comes from RAW/plan/qwen4-2026-12-04/FACTS.md, read from the owner's
-// Unsloth UD-Q4_K_M file.  This is not the 2560-wide Flash-Next variant under include/hyper/kernels/, and
+// Unsloth UD-Q4_K_M file.  This is not the 2560-wide variant under include/hyper/kernels/, and
 // none of its constants or kernels are used here (owner decision 2026-12-04).
 //
 // The trunk is 40 blocks: 30 gated delta nets and 10 dense attention blocks.  Each block's MoE is the same
-// math as Qwen3.6's and runs through the base's router, expert cache and shared expert unchanged.  The four
+// math and runs through the base's router, expert cache and shared expert unchanged.  The four
 // hyper-connection streams are the unit's own read/write (qwen4_hc.hpp); block 40 (MTP) is not part of the
 // trunk and the draft is off until phase 8.
 #include "qwen4.hpp"
@@ -63,7 +63,7 @@ Dev rows_of(const Dev& d, int64_t row0, int64_t rows) {
     return v;
 }
 
-// The attention's scores, as Qwen3.6's scratch sizes them: the score buffer is chunk_ rows wide, and
+// The attention's scores, as the scratch buffer sizes them: the score buffer is chunk_ rows wide, and
 // a launch asks dense_row_chunk() how many of those rows it needs for this call's positions.
 constexpr size_t kScoreFloats = size_t(16) << 20;
 
@@ -827,7 +827,7 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
 
 // The gated delta net.  One projection gives q, k, v and the output gate; a convolution over the last four
 // tokens mixes q|k|v; the delta rule walks the state; the output is rms-normed, scaled and gated with
-// sigmoid(z), which is the one number this family does differently from Qwen3.6 (qwen4_math.hpp).
+// sigmoid(z), which is the one number this family does differently (qwen4_math.hpp).
 void Qwen4::gdn(Block& B, int n) {
     lin(B.wqkv, xn_, proj_, n, xq_);
     lin(B.wz, xn_, z_, n, xq_);
@@ -1785,14 +1785,14 @@ void Qwen4::output_rows(int first, int rows, float* h) {
 }
 
 // A softmax over every expert's score, the n_used likeliest, their weights made to sum to one: ggml's MoE
-// graph, as Qwen3.6's unit does it.  The one-pass form is in qwen4::route_experts() so a host test can hold it
+// graph.  The one-pass form is in qwen4::route_experts() so a host test can hold it
 // to the repeated search it replaces (ties, and the 6.103515625e-5 sum floor).
 void Qwen4::route(int, const float* logits, int32_t, int* ids, float* w, float* probs) const {
     qwen4::route_experts(logits, n_expert_, n_used_, ids, w, probs);
 }
 
 // The same rule as route(), on the card: one launch a layer, the prompt batch's picks and weights written to
-// device ids and w.  The arguments are Qwen35's for the same host rule (qwen35.cpp:969): gate 0 is the softmax,
+// device ids and w.  The arguments are the host rule's (qwen4_layout.hpp): gate 0 is the softmax,
 // in_scale 1 leaves the scores alone, no bias and no expert scale, norm true divides by the kept weights' sum
 // under ggml's 6.103515625e-5 floor, and w_scale 0 applies no extra scale.  route_rows()'s search breaks a tie by
 // the lower expert, as qwen4::route_experts() does.  moe_card() and moe_rows() call it only for a layer whose

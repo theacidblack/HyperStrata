@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "kernels/native_mmvq.hpp"
+#include "quant_sets.hpp"
 #include "kernels/dp4a.hpp"
 #include "kernels/q8_1_finite.hpp"
 #include "kernels/iq_kernels.hpp"
@@ -3153,39 +3154,27 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
     small_f32<IQ4NLBlock, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
-bool native_mmvq_supported(int ggml_type) noexcept {
-    return ggml_type == 2 || ggml_type == 3 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 10 ||
-           ggml_type == 11 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 19 ||
-           ggml_type == 20 || ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 ||
-           ggml_type == 18 || ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 39 ||
-           ggml_type == 40;
+// The launcher native_mmvq() uses for the types iq_kernels.cu owns the kernel of.  One template on the id,
+// so the quant_sets.hpp row can name the launcher and a type cannot be in the gate without a case.
+template<int TY>
+void mmvq_iq(const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    iq_mmvq(TY, w, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+void native_mxfp4_mmvq(const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    small_mmvq<MXFP4Block, 4>(w, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+// The native matvec role: the gate, the launch switch, the slots kind and the row bytes all read the one
+// list in quant_sets.hpp, so no table here can accept a type the switch has no case for.
+bool native_mmvq_supported(int ggml_type) noexcept { return native_mmvq_row(ggml_type) != nullptr; }
+
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
-    int block_elems, block_bytes;
-    switch (ggml_type) {
-    case 2: block_elems = 32; block_bytes = 18; break;
-    case 3: block_elems = 32; block_bytes = 20; break;
-    case 6: block_elems = 32; block_bytes = 22; break;
-    case 7: block_elems = 32; block_bytes = 24; break;
-    case 8: block_elems = 32; block_bytes = 34; break;
-    case 20: block_elems = 32; block_bytes = 18; break;
-    case 39: block_elems = 32; block_bytes = 17; break;
-    case 10: block_elems = 256; block_bytes = 84; break;
-    case 11: block_elems = 256; block_bytes = 110; break;
-    case 12: block_elems = 256; block_bytes = 144; break;
-    case 13: block_elems = 256; block_bytes = 176; break;
-    case 14: block_elems = 256; block_bytes = 210; break;
-    case 23: block_elems = 256; block_bytes = 136; break;
-    case 42: block_elems = 64; block_bytes = 18; break;
-    case 40: block_elems = 64; block_bytes = 36; break;
-    case 16: case 17: case 18: case 19: case 21: case 22: case 29:
-        block_elems = 256; block_bytes = (int) iq_row_bytes(ggml_type, 256); break;
-    default: throw std::invalid_argument("unsupported native MMVQ GGML type");
-    }
+    const int block_elems = native_mmvq_block_elems(ggml_type);
+    if (block_elems == 0) throw std::invalid_argument("unsupported native MMVQ GGML type " + std::to_string(ggml_type));
     validate_shape(n_in, 1, block_elems);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    const std::size_t row_bytes = std::size_t(n_in / block_elems) * block_bytes;
+    const std::size_t row_bytes = iq_row_bytes(ggml_type, n_in);
     if (row_bytes > std::numeric_limits<std::size_t>::max() / std::size_t(n_out)) {
         throw std::length_error("native MMVQ weight byte count overflows size_t");
     }
@@ -3195,39 +3184,23 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
     switch (ggml_type) {
-    case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 3: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 7: case 40: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 8: native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 20: native_iq4_nl_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 39: small_mmvq<MXFP4Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 10: native_q2_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 11: native_q3_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 12: native_q4_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 13: native_q5_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 14: native_q6_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 23: native_iq4_xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 16: case 17: case 18: case 19: case 21: case 22: case 29:
-        iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    default: throw std::invalid_argument("unsupported native MMVQ GGML type");
+#define HYPER_NATIVE_MMVQ(T, F, K, B, E) case T: F(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+        HYPER_NATIVE_MMVQ_FMTS(HYPER_NATIVE_MMVQ)
+#undef HYPER_NATIVE_MMVQ
+        default: throw std::invalid_argument("unsupported native MMVQ GGML type " + std::to_string(ggml_type));
     }
 }
 
 namespace {
 
-// The formats a slots launch has a kernel for: 1 this file's, 2 iq_kernels.cu's, 0 none.
+// The formats a slots launch has a kernel for: 1 this file's, 2 iq_kernels.cu's, 0 none.  Part of the
+// native matvec role, so it comes from the same list.
 int slots_kind(int ggml_type) {
 #if defined(HYPER_HIP_GFX906)
     (void) ggml_type;
     return 0;   // the wave layout has no kernel for it
 #else
-    switch (ggml_type) {
-    case 2: case 6: case 8: case 20: case 39: case 10: case 11: case 12: case 13: case 14: case 23: case 42: return 1;
-    case 7: case 3: case 16: case 17: case 18: case 19: case 21: case 22: case 29: case 40: return 2;   // the ones native_mmvq() hands to iq_mmvq()
-    default: return 0;
-    }
+    return native_mmvq_slot_kind(ggml_type);
 #endif
 }
 
@@ -3240,8 +3213,7 @@ int slots_kind(int ggml_type) {
 
 template<typename S>
 void launch_slots_of(int ggml_type, const S& slots, int count, int n_in, int n_out, void* stream) {
-    const bool small = ggml_type == 2 || ggml_type == 6 || ggml_type == 8 || ggml_type == 20 || ggml_type == 39;
-    validate_shape(n_in, 1, small || ggml_type == 7 || ggml_type == 3 ? 32 : ggml_type == 42 || ggml_type == 40 ? 64 : 256);
+    validate_shape(n_in, 1, native_mmvq_block_elems(ggml_type));
     validate_stream(stream);
     if (slots_kind(ggml_type) == 2) {
         if constexpr (std::is_same_v<S, MmvqSlots>) iq_mmvq_slots(ggml_type, slots, count, n_in, n_out, stream);

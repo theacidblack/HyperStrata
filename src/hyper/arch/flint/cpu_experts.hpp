@@ -1,0 +1,129 @@
+// src/hyper/cpu_experts.hpp - routed experts computed on the CPU from their GGUF bytes.
+//
+// The dot products and the activation quantizers are ggml-cpu's (ggml_get_type_traits_cpu), so an expert here
+// computes what llama.cpp's CPU backend computes for the same tensor.  The workers are this file's own: the pool
+// in strata/kernels/cpu/pool.hpp is built around the other model's expert blob.
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace strata::poly {
+
+/// Runs fn(0..n-1) on the workers and the calling thread, and returns when all of them are done.  A call from
+/// inside fn does its work on the thread it is on.
+///
+/// post()/join() are the non-blocking form: post_chain() publishes the first stage of a batch and returns while
+/// the workers take the rest, join() waits for the whole sequence.  The one batch at a time rule holds across the
+/// two: a posted job is not joined, no run() and no other post() may start.  Both calls belong to the thread that
+/// posted; join() is where the busy-wait is kept.
+class Workers {
+public:
+    using Job = uint64_t;
+    using Step = std::pair<int, std::function<void(int)>>;
+
+    explicit Workers(int threads);
+    ~Workers();
+    Workers(const Workers&) = delete;
+    Workers& operator=(const Workers&) = delete;
+
+    void run(int n, const std::function<void(int)>& fn);
+    /// One stage, non-blocking.  Same as post_chain({Step{n, fn}}).
+    Job post(int n, std::function<void(int)> fn) { return post_chain({Step{n, std::move(fn)}}); }
+    /// The stages one after another, each published only when the one before it has run every task, on this
+    /// thread or on a worker.  0: no stage had a task.
+    Job post_chain(std::vector<Step> steps);
+    /// Waits for every stage of `job`.  0 is a no-op.
+    void join(Job job);
+    int threads() const { return (int) th_.size() + 1; }
+
+private:
+    struct Work;
+    struct Batch {
+        const std::function<void(int)>* fn;
+        int n;
+        std::atomic<int> next{0}, left{0};
+        Work* owner = nullptr;   ///< null: run()'s stack batch, nothing to advance
+        size_t stage = 0;
+    };
+    struct Work {
+        std::vector<std::function<void(int)>> fns;
+        std::vector<std::unique_ptr<Batch>> stages;
+        std::atomic<bool> done{false};
+    };
+    void loop();
+    bool drain(Batch& b);
+    /// The thread whose fetch_sub reached zero publishes the next stage itself, and drains it.
+    void advance(Work& w, size_t stage);
+
+    std::vector<std::thread> th_;
+    // every idle worker reads cur_ in a loop; users_ is written, so it has a cache line of its own
+    alignas(64) std::atomic<Batch*> cur_{nullptr};
+    alignas(64) std::atomic<int> users_{0};      ///< workers that may hold a Batch pointer
+    std::atomic<int> sleepers_{0};
+    std::mutex one_;                             ///< one batch at a time: on several cards, each card's thread posts
+    std::atomic<uint32_t> posted_{0};            ///< counts the batches: what a sleeping worker waits on
+    std::atomic<bool> quit_{false};
+    std::unique_ptr<Work> job_;                  ///< the posted job between post_chain() and join()
+    Job job_id_ = 0;
+    Job next_job_ = 1;
+};
+
+/// One routed expert of a token: its three matrices in the GGUF, its router weight, and which of the call's tokens
+/// it is for.
+struct CpuExpert {
+    const uint8_t* gate;
+    const uint8_t* up;
+    const uint8_t* down;
+    float weight;
+    int row = 0;
+    float gate_scale = 1.f, up_scale = 1.f;   ///< NVFP4's global scales (ExpertScales), on the products
+};
+
+/// Checks that ggml-cpu has a dot product for both types.  Call once per layer format at load.
+bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::string& err);
+
+
+/// For each of `rows` tokens, with n_embd values of x and of out each:
+/// out = sum over the token's experts of weight * down(silu(min(gate x, limit)) * clamp(up x, -limit, limit)),
+/// or with `gelu` of weight * down(gelu(gate x) * up x), in the tanh form of GELU the GPU experts compute.
+/// With `situ_beta` above zero, SiTU in place of both and no clamp: the gate's and the up values' are each taken
+/// within their beta, the gate's then through a sigmoid, and multiplied.
+/// The n experts come token after token, a token's together.  An expert that several of the tokens use is read
+/// once for all of them: reading it is most of the work.  A token's result is the one it has in a call of its own.
+/// `meanwhile`, when given, is run once by one of the threads, beside the first products.  It must not throw.
+/// u_type is up's type: gate's in every file but the few that quantize the two apart.
+/// `late`, when given, marks the experts whose weights are still being read: their products come after the others',
+/// and `wait(gate)` is called with the expert's gate pointer before that expert's are read.  The sums are as
+/// without them.
+void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
+                 int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
+                 const std::function<void()>* meanwhile = nullptr, const uint8_t* late = nullptr,
+                 const std::function<void(const uint8_t*)>* wait = nullptr, float situ_beta = 0.f,
+                 float situ_lb = 0.f);
+
+/// The same work, posted: it copies what it needs of `experts`, `late` and `wait` into a job that outlives this
+/// call, posts its stages on `workers`, and returns.  `x` and `out` are read and written where they are, so they
+/// must stay valid until cpu_experts_join().  `meanwhile` is not taken: the pipeline's caller runs its launches
+/// before it posts, so that everything on the stream is enqueued in order.
+Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type,
+                              int d_type, int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
+                              const uint8_t* late, std::function<void(const uint8_t*)> wait, float situ_beta,
+                              float situ_lb);
+
+/// Waits for every stage cpu_experts_post() posted, then frees its job.  A no-op for 0.
+void cpu_experts_join(Workers& workers, Workers::Job job);
+
+/// How many posted-job objects cpu_experts_post() has allocated on this thread's behalf since the process started.
+/// A joined job hands its buffers back, so this stays flat across a decode pass's layers; it grows only when a job
+/// was posted before the one before it was joined.  Diagnostic only, for the pipeline test; the engine never reads it.
+long long cpu_experts_post_allocations() noexcept;
+
+}  // namespace strata::poly

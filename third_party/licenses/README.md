@@ -3,6 +3,7 @@
 | file | component | licence | redistributable |
 | --- | --- | --- | --- |
 | `llama.cpp-MIT.txt` | llama.cpp and ggml | MIT, Copyright (c) 2023-2026 The ggml authors | yes, text included |
+| `stable-diffusion.cpp-MIT.txt` | stable-diffusion.cpp | MIT, Copyright (c) 2023 leejet | yes, text included |
 | - | NVIDIA CUDA toolkit | NVIDIA CUDA Toolkit EULA | no; see below |
 | - | Python packages | each package's own | not copied; see `requirements.txt` |
 

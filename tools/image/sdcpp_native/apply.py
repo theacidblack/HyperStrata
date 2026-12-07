@@ -15,6 +15,8 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# The two adapted files are third-party records now, not tool payload.
+PATCHES = HERE.parents[2] / "third_party" / "records" / "stable-diffusion.cpp" / "patches"
 MARK = "// hyper: native Qwen-Image-2.1 runner"
 
 BUILDER_OLD = """            if (version == VERSION_QWEN_IMAGE_2_1) {
@@ -62,8 +64,8 @@ def edit(path: Path, old: str, new: str) -> None:
 
 def apply(sd: Path) -> None:
     sd = Path(sd)
-    shutil.copy2(HERE / "qi21-native.cu", sd / "ggml" / "src" / "ggml-cuda" / "qi21-native.cu")
-    shutil.copy2(HERE / "qwen_image_2_1_native.hpp", sd / "src" / "model" / "diffusion" / "qwen_image_2_1_native.hpp")
+    shutil.copy2(PATCHES / "qi21-native.cu", sd / "ggml" / "src" / "ggml-cuda" / "qi21-native.cu")
+    shutil.copy2(PATCHES / "qwen_image_2_1_native.hpp", sd / "src" / "model" / "diffusion" / "qwen_image_2_1_native.hpp")
     builders = sd / "src" / "pipeline" / "model_builders.cpp"
     edit(builders, INCLUDE_OLD, INCLUDE_NEW)
     edit(builders, BUILDER_OLD, BUILDER_NEW)

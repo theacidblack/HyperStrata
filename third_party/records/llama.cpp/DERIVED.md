@@ -38,7 +38,7 @@ A file whose header names llama.cpp or ggml must be listed here;
 
 ## prefill adapters
 
-- `src/hyper/host/ggml_cuda_host.cu`
+- `third_party/records/llama.cpp/glue/ggml_cuda_host.cu`
 
 ## qwen4
 
@@ -46,6 +46,7 @@ A file whose header names llama.cpp or ggml must be listed here;
 - `src/hyper/arch/qwen4/hyper_connections/qwen4_hc.hpp`
 - `src/hyper/arch/qwen4/kernels/iq_kernels.cu`
 - `src/hyper/arch/qwen4/kernels/kernels.cu`
+- `src/hyper/arch/flint/kernels/mmq.cu`
 - `src/hyper/arch/qwen4/kernels/mmq.cu`
 - `src/hyper/arch/qwen4/kernels/mmq.hpp`
 - `src/hyper/arch/qwen4/kernels/mmq_nvfp4.cu`
@@ -197,3 +198,20 @@ names every path a derived line compiles from.
 - `src/hyper/arch/flint/kernels/q8_1_finite.hpp`
 - `src/hyper/arch/flint/shell/prelude.hpp`
 - `src/hyper/arch/flint/spec/draft_policy.hpp`
+
+## gdn mma, one copy per engine (S3, 2026-12-07)
+
+Each engine compiles its own copy of the GDN MMA kernel and helpers.
+
+- `src/hyper/arch/qwen4/kernels/gdn_mma.cu`
+- `src/hyper/arch/qwen4/kernels/gdn_mma.cuh`
+- `src/hyper/arch/qwen4/kernels/gdn_mma_helpers.cuh`
+- `src/hyper/arch/qwen35/kernels/gdn_mma.cu`
+- `src/hyper/arch/qwen35/kernels/gdn_mma.cuh`
+- `src/hyper/arch/qwen35/kernels/gdn_mma_helpers.cuh`
+- `src/hyper/arch/inkling2/kernels/gdn_mma.cu`
+- `src/hyper/arch/inkling2/kernels/gdn_mma.cuh`
+- `src/hyper/arch/inkling2/kernels/gdn_mma_helpers.cuh`
+- `src/hyper/arch/flint/kernels/gdn_mma.cu`
+- `src/hyper/arch/flint/kernels/gdn_mma.cuh`
+- `src/hyper/arch/flint/kernels/gdn_mma_helpers.cuh`

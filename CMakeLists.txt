@@ -2012,7 +2012,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
   # llama.cpp's CUDA adapter: the prompt quantizer, the MMQ template instances and the
   # host symbols both call.  This is third-party code with global symbols; our MMQ facade
   # (`mmq.cu`, `mmq_nvfp4*.cu`) is compiled per engine, not here.
-  add_library(hyper_mmq STATIC src/hyper/host/ggml_cuda_host.cu ${_hyper_mmq}/quantize.cu
+  add_library(hyper_mmq STATIC third_party/records/llama.cpp/glue/ggml_cuda_host.cu ${_hyper_mmq}/quantize.cu
               ${_hyper_mmq_instances})
   target_include_directories(hyper_mmq PRIVATE ${_hyper_gg}/include ${_hyper_gg}/src ${_hyper_mmq}
                                                     ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -2312,7 +2312,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
           ${_qs}/tests/kernels/${_t}.cpp
           ${_qs}/kernels/iq_kernels.cu ${_qs}/kernels/native_mmvq.cu
           ${_qs}/kernels/verify_kernels.cu ${_qs}/kernels/mmq.cu ${_qs}/kernels/mmq_nvfp4.cu
-          ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/host/ggml_cuda_host.cu)
+          ${CMAKE_CURRENT_SOURCE_DIR}/third_party/records/llama.cpp/glue/ggml_cuda_host.cu)
         target_include_directories(${_qeng}_${_t} PRIVATE
           ${CMAKE_CURRENT_SOURCE_DIR}/include ${_qs} ${_qs}/kernels
           ${_hyper_gg}/include ${_hyper_gg}/src ${_hyper_gg}/src/ggml-cuda
@@ -2329,7 +2329,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
           ${_qs}/tests/kernels/${_t}.cu
           ${_qs}/kernels/iq_kernels.cu ${_qs}/kernels/native_mmvq.cu
           ${_qs}/kernels/verify_kernels.cu ${_qs}/kernels/mmq.cu ${_qs}/kernels/mmq_nvfp4.cu
-          ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/host/ggml_cuda_host.cu)
+          ${CMAKE_CURRENT_SOURCE_DIR}/third_party/records/llama.cpp/glue/ggml_cuda_host.cu)
         target_include_directories(${_qeng}_${_t} PRIVATE
           ${CMAKE_CURRENT_SOURCE_DIR}/include ${_qs} ${_qs}/kernels
           ${_hyper_gg}/include ${_hyper_gg}/src ${_hyper_gg}/src/ggml-cuda
@@ -2346,7 +2346,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
           ${_qs}/tests/kernels/${_t}.cpp
           ${_qs}/kernels/iq_kernels.cu ${_qs}/kernels/native_mmvq.cu
           ${_qs}/kernels/verify_kernels.cu ${_qs}/kernels/mmq.cu ${_qs}/kernels/mmq_nvfp4.cu
-          ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/host/ggml_cuda_host.cu)
+          ${CMAKE_CURRENT_SOURCE_DIR}/third_party/records/llama.cpp/glue/ggml_cuda_host.cu)
         target_include_directories(${_qeng}_${_t} PRIVATE
           ${CMAKE_CURRENT_SOURCE_DIR}/include ${_qs} ${_qs}/kernels
           ${_hyper_gg}/include ${_hyper_gg}/src ${_hyper_gg}/src/ggml-cuda

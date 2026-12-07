@@ -1,32 +1,28 @@
 # Flint isolation audit
 
-Read-only audit of `dev\src\hyper\arch\flint\`. Scope: the 64 engine sources at
-the root; `deps\` is excluded except where it answers a question. Paths without a
+Read-only audit of `src\hyper\arch\flint\`. Scope: the 64 engine sources at
+the root. Paths without a
 directory are relative to this folder.
 
 Summary: the family table, factory, vision table and CLI are trimmed to Flint.
 No include names another family's unit header. Includes that leave the folder are
-the live shared `strata/...` headers (resolved in the parent's `dev/include`), the
-CUDA toolkit, the pinned llama.cpp tree, and one relative path into `deps/`. The
-`deps/` tree is an inert snapshot: it is not compiled and is not on any include
-path in the milestone build. Every other-family name left is prose or `--help`
+the live shared `strata/...` headers (resolved in the parent's `include`), the
+CUDA toolkit, the pinned llama.cpp tree. Every other-family name left is prose or `--help`
 text; the stage switches are now family-neutral `STRATA_*` reads.
 
 ## 1. Includes that leave this folder
 
 | class | where it resolves |
 | --- | --- |
-| quoted `strata/...` | live parent include tree, `dev\include\strata\...` |
-| `<strata/platform/cpu_relax.hpp>` | live parent include tree, `dev\include\strata\platform\cpu_relax.hpp` |
+| quoted `strata/...` | live parent include tree, `include\strata\...` |
+| `<strata/platform/cpu_relax.hpp>` | live parent include tree, `include\strata\platform\cpu_relax.hpp` |
 | `ggml.h`, `ggml-cpu.h`, `gguf.h`, `llama.h`, `clip*.h`, `mtmd-*.h` | pinned llama.cpp checkout |
 | `common.cuh`, `mmq.cuh`, `mma.cuh`, `cp-async.cuh`, `fattn-*.cuh`, `quantize.cuh` | pinned llama.cpp checkout |
-| `deps/src/kernels/cuda/gdn_mma.cuh` | `gdn_mma_test.cu:5`, inside this folder's inert `deps\` snapshot |
+| `src/kernels/cuda/gdn_mma.cuh` | `gdn_mma_test.cu:5` |
 | `cuda_runtime.h`, `cuda_fp16.h`, `cuda.h`, `cublas_v2.h`, `mma.h` | CUDA toolkit |
 | standard library, Windows/POSIX | system |
 
-No include resolves under `arch/qwen35`, `arch/inkling2` or `arch/qwen4`. The
-one relative include points into this folder's inert `deps\` snapshot; no live
-build reads it.
+No include resolves under `arch/qwen35`, `arch/inkling2` or `arch/qwen4`.
 
 ## 2. `extern "C"` symbols defined here
 
@@ -72,7 +68,5 @@ From this folder's `CMakeLists.txt` (inert until the parent adds it):
 | `mtmd`, `llama` | only when those targets exist |
 
 The target compiles `.cpp` only; every `.cu` comes from the parent's
-`strata_poly_engine` and `strata_poly_mmq`. Its include list adds no `deps\`
-directory: `deps\` is an inert snapshot, not compiled and not on any include path
-in the milestone build. The live `strata/...` headers resolve in the parent's
-`dev/include` tree.
+`strata_poly_engine` and `strata_poly_mmq`. The live `strata/...` headers resolve in the parent's
+`include` tree.

@@ -5,8 +5,8 @@ The unit's code is in this folder: `inkling2.hpp`, `inkling2.cpp`,
 and `engine.hpp`, trimmed here to the Inkling 2 family.
 
 Rules for the unit: `AGENTS.md` beside this file. Model facts and byte counts:
-`dev/docs/models/inkling2.md`. Shared engine rules: `dev/docs/ENGINE.md`. Split
-plan and traps: `dev/docs/ENGINE_UNITS.md`. Measured runs: the project run log.
+`docs/models/inkling2.md`. Shared engine rules: `docs/ENGINE.md`. Split
+plan and traps: `docs/ENGINE_UNITS.md`. Measured runs: the project run log.
 
 ## 1. Entry points and load order
 
@@ -184,7 +184,7 @@ Engine clock unless the row says otherwise.
 | 2026-11-28 | 4,264 tokens | 495.2 against 788.1 t/s read; decode 40.0 against 40.2 | same |
 | 2026-11-29 | release session, 15,840 to 71,274 prompt tokens, ctx 131072 | 15,840 fresh in 16,633 ms = 952.3 t/s; 49,074 generated in 1,357,235 ms = 36.2 t/s weighted | run log |
 | 2026-11-29 | same session, memory | load 9.2 s; 1,148 of 3,072 experts in VRAM (4.9 GiB); 8.9 GiB in RAM | same |
-| 2026-12-01 | Linux, WSL2, CUDA 13.0, lane 86, ctx 4096 | READY in 99.8 s; 1,100 experts (4.6 GiB); 22 prompt tokens 18.5 t/s, 50 generated 27.9 t/s | `dev/docs/models/inkling2.md` Status |
+| 2026-12-01 | Linux, WSL2, CUDA 13.0, lane 86, ctx 4096 | READY in 99.8 s; 1,100 experts (4.6 GiB); 22 prompt tokens 18.5 t/s, 50 generated 27.9 t/s | `docs/models/inkling2.md` Status |
 
 - The prefill bar is 900-1200 t/s; 952.3 sits inside it.
 - The decode bar is 40 t/s at 128k; 36.2 is short, and 40.0 was seen only at
@@ -196,10 +196,10 @@ Engine clock unless the row says otherwise.
 
 ## 9. Pointers
 
-- `dev/docs/models/inkling2.md`: the file, the tensors, the quant types, the
+- `docs/models/inkling2.md`: the file, the tensors, the quant types, the
   flags, the dead ends.
-- `dev/docs/ENGINE.md`: KV formats, context, expert cache, draft blocks.
-- `dev/docs/ENGINE_UNITS.md`: the container plan, the leaks, the traps.
+- `docs/ENGINE.md`: KV formats, context, expert cache, draft blocks.
+- `docs/ENGINE_UNITS.md`: the container plan, the leaks, the traps.
 - The project run log holds every run behind section 8.
 - `AGENTS.md` here: rules, traps, tests, definition of done.
 - `FILES.md`, `ISOLATION.md`, `GAP.md` here: the inventory, the audit, the gaps.

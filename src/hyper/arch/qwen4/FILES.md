@@ -1,10 +1,9 @@
 # FILES
 
-Inventory of `dev/src/hyper/arch/qwen4` after the trim of 2026-12-07. Every row
+Inventory of `src/hyper/arch/qwen4` after the trim of 2026-12-07. Every row
 was derived by listing this folder; counts were taken on 2026-12-07.
 
-Totals: 103 files at the folder root, 2,318,475 bytes, plus `deps/` (359 files,
-4,949,772 bytes). The 103 are 33 own Qwen4 files, 62 shared engine files, 7
+Totals: 103 files at the folder root, 2,318,475 bytes. The 103 are 33 own Qwen4 files, 62 shared engine files, 7
 documents and `CMakeLists.txt`. Of the 95 engine files, 26 are tests or benches
 (4 own, 22 shared).
 
@@ -75,8 +74,7 @@ TUs and the headers, and builds them as `hs_qwen4_unit`.
 | shared TUs | `dev_log.cpp`, `dev_env.cpp`, `dev_steps.cpp`, `cpu_experts.cpp`, `kernels.cu`, `fwht.cu`, `spill.cpp`, `vision.cpp`, `mmq.cu`, `mmq_nvfp4.cu`, `mmq_nvfp4_halves.cu`, `fattn.cu` |
 
 Not in the folder: `src/core/conversation_memory.cpp` and
-`src/core/conversation_file.cpp`. Their `deps/` copies exist but are not
-compiled; a linking executable needs them.
+`src/core/conversation_file.cpp`.
 
 ## 4. Tests, benches and the parity tool
 
@@ -113,29 +111,6 @@ compiled; a linking executable needs them.
 
 `guesses_test.cpp` links `src/spec/draft_policy.cpp`, which is outside this
 folder.
-
-## 5. Deps inventory
-
-`deps/` holds 359 files, 4,949,772 bytes. That is 2 more than the 357-file
-figure the first scaffold recorded: `src/ngram/ple_reader.cpp` and its test were added on purpose.
-`deps/` is an inert snapshot of the shared layer: no file under it is compiled
-here, and its `include/` directory sits last on the unit's include path, after
-the live `${CMAKE_SOURCE_DIR}/include`, so it is never authoritative.
-
-| subtree | files |
-| --- | ---: |
-| `deps/include/strata` (artifact, core, hip_compat, hyper, kernels, ngram, plan, platform, prefill, program, spec) | 163 |
-| `deps/src/core` | 25 |
-| `deps/src/kernels` (with `cpu` and `cuda`) | 156 |
-| `deps/src/ngram` | 1 |
-| `deps/src/platform` | 5 |
-| `deps/src/prefill` | 1 |
-| `deps/src/spec` | 7 |
-
-The llama.cpp tile headers (`common.cuh`, `mmq.cuh`, `quantize.cuh`,
-`cp-async.cuh`, `mma.cuh`, `fattn-common.cuh`, `fattn-swizzle.cuh`) and
-`ggml.h`, `ggml-cpu.h`, `gguf.h`, `llama.h`, the clip/mtmd headers are not in
-`deps/`. They come from the pinned llama.cpp checkout.
 
 ## 6. Shared engine files kept (62)
 

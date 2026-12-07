@@ -108,8 +108,7 @@ mixture-of-experts models, and the engine has no dense path.
 | `tests` | engine C++ tests not owned by a source folder | run a model | 7,362 (42) |
 | `docs` | these pages | - | - |
 
-Counts measured at write time, source files only, excluding the per-container `deps/` snapshots,
-with:
+Counts measured at write time, source files only, with:
 
 ```powershell
 Get-ChildItem <area> -Recurse -File -Include *.cpp,*.hpp,*.h,*.cu,*.cuh,*.py,*.ps1 |

@@ -101,9 +101,9 @@ The unit has no kernels of its own. It sequences these.
 | file | functions | used for |
 | --- | --- | --- |
 | `kernels.cu` | `head_norm_rope`, `conv4_silu`, `gdn_step`, `mul_sigmoid`, `store_q4*`, `store_q8*`, `store_f16*`, `swiglu_clamp`, `route_rows`, `coreset_mask`, `conv4_block_silu`, `gdn_block` | the Qwen3.6 layer path |
-| `deps/src/kernels/cuda/native_mmvq.cu` | `native_add_rms_norm_q8_1`, `native_quantize_q8_1` | the fused residual add and norm |
+| `src/kernels/cuda/native_mmvq.cu` | `native_add_rms_norm_q8_1`, `native_quantize_q8_1` | the fused residual add and norm |
 | `fattn.cu` | `fattn_*`, `fdec_*` | prompt-batch and decode attention |
-| `deps/src/kernels/cuda/gdn_mma.cu` | `gdn_mma_available`, `gdn_mma_step` | the opt-in chunked GDN prefill |
+| `src/kernels/cuda/gdn_mma.cu` | `gdn_mma_available`, `gdn_mma_step` | the opt-in chunked GDN prefill |
 | `engine.cpp` | `lin`, `attend`, `attend_batch` | projections and the attention fallback |
 
 ## 5. Decode and prefill
@@ -192,4 +192,4 @@ arithmetic from the loader, not measurements.
 - Options, memory placement, KV table, MTP flags:
   [ENGINE.md](../../../../docs/ENGINE.md).
 - Container rules and the trap list: [AGENTS.md](AGENTS.md).
-- Kernel declarations: `deps/include/strata/hyper/kernels.hpp` and `fattn.hpp`.
+- Kernel declarations: `include/strata/hyper/kernels.hpp` and `fattn.hpp`.

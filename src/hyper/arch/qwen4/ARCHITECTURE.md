@@ -2,7 +2,7 @@
 
 The unit's code is in this folder. The host is `engine.cpp`/`engine.hpp`,
 trimmed here to the Qwen4 family. The model dossier - file layout, tensor
-inventory, per-block table, features - is `dev/docs/models/qwen4.md`; it is not
+inventory, per-block table, features - is `docs/models/qwen4.md`; it is not
 repeated here. This page is the engine side: what loads, in what order, what sits
 where, which kernel runs when, and what the engine refuses.
 
@@ -244,9 +244,9 @@ PENDING, with no number to quote:
 
 | file | what it answers |
 | --- | --- |
-| `dev/docs/models/qwen4.md` | the model dossier: file, tensors, per-block table, memory arithmetic |
+| `docs/models/qwen4.md` | the model dossier: file, tensors, per-block table, memory arithmetic |
 | `AGENTS.md` here | the rule sheet: scope, traps, streaming invariant, performance protocol |
-| `dev/docs/ENGINE.md` | KV formats, context, expert cache, draft blocks |
+| `docs/ENGINE.md` | KV formats, context, expert cache, draft blocks |
 | the workspace roadmap | phases Q0-Q9, the dispatcher contract |
 | the workspace status record | what is true now, what is built, what is missing |
 | the model fact table | the real GGUF header and tensor table |

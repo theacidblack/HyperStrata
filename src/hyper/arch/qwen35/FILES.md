@@ -3,7 +3,7 @@
 Derived by listing this folder. Nothing here is inferred from names alone.
 
 At the root: 74 files. 66 are engine sources (20 `.cpp`, 18 `.cu`, 1 `.cuh`,
-27 `.hpp`), 7 are docs and 1 is `CMakeLists.txt`. `deps\` holds 359 files.
+27 `.hpp`), 7 are docs and 1 is `CMakeLists.txt`.
 
 ## 1. Unit files (Qwen3.6)
 
@@ -69,25 +69,6 @@ excludes them for that reason.
 | `stage_copy_test.cpp`, `workers_test.cpp`, `draft_race_test.cpp` | shared host helpers |
 | `draft_cpu_bench.cpp` | shared bench |
 
-## 5. Deps inventory
-
-`deps\` is a copied snapshot of the shared headers and sources. It is inert in
-the milestone build: not compiled, and not on any include path. 359 files,
-4,949,772 bytes.
-
-| subtree | files | bytes |
-| --- | ---: | ---: |
-| `deps\include\strata` | 163 | 1,177,152 |
-| `deps\src\core` | 25 | 374,146 |
-| `deps\src\kernels` | 156 | 3,262,174 |
-| `deps\src\ngram` | 2 | 53,176 |
-| `deps\src\platform` | 5 | 41,512 |
-| `deps\src\prefill` | 1 | 5,874 |
-| `deps\src\spec` | 7 | 35,738 |
-| **total** | **359** | **4,949,772** |
-
-`deps\src\ngram` is present here. Earlier audits reported it missing.
-
 ## 6. Notes
 
 - `gdn_mma*` carries no family prefix. It is the shared GDN MMA path, called
@@ -101,5 +82,3 @@ the milestone build: not compiled, and not on any include path. 359 files,
   one-family build but still read the environment.
 - `vision.cpp` no longer dispatches an Inkling projector type; the Qwen MLP/VL
   cases remain.
-- `deps\` is an inert snapshot: it is not compiled, and it is not on any include
-  path in the milestone build.

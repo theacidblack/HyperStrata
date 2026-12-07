@@ -3,7 +3,7 @@
 Derived by listing this folder. Nothing here is guessed.
 
 At the root: 72 files. 64 are engine sources (19 `.cpp`, 18 `.cu`, 1 `.cuh`,
-26 `.hpp`), 7 are docs and 1 is `CMakeLists.txt`. `deps\` holds 359 files.
+26 `.hpp`), 7 are docs and 1 is `CMakeLists.txt`.
 
 ## 1. Unit files (Flint)
 
@@ -66,29 +66,6 @@ primitives. In the current milestone the parent compiles each once, in
 | `gdn_mma_control_test.cpp`, `gdn_mma_state_test.cpp`, `gdn_mma_test.cu` | shared GDN MMA path |
 | `conversations_test.cpp`, `guesses_test.cpp`, `stage_copy_test.cpp`, `workers_test.cpp`, `draft_race_test.cpp` | shared host helpers |
 | `draft_cpu_bench.cpp` | shared bench |
-
-## 5. Deps inventory
-
-`deps\` is a copied snapshot of the shared headers and sources. 359 files,
-4,949,772 bytes.
-
-| subtree | files | bytes |
-| --- | ---: | ---: |
-| `deps\include\strata` | 163 | 1,177,152 |
-| `deps\src\core` | 25 | 374,146 |
-| `deps\src\kernels` | 156 | 3,262,174 |
-| `deps\src\ngram` | 2 | 53,176 |
-| `deps\src\platform` | 5 | 41,512 |
-| `deps\src\prefill` | 1 | 5,874 |
-| `deps\src\spec` | 7 | 35,738 |
-| **total** | **359** | **4,949,772** |
-
-`deps\src\ngram` is present. Earlier audits reported it missing.
-
-`deps\` is an inert snapshot: nothing here compiles it and it is not on any
-include path in the milestone build. The live `strata/...` headers resolve in the
-parent's `dev/include` tree, and the container is compiled through the generated
-`src/hyper/shell/gen/flint` wrappers, not through this folder's `CMakeLists.txt`.
 
 ## 6. Notes
 

@@ -96,7 +96,7 @@ Scratch holds `rows_` rows:
 | `attend_batch` | `kernels.cu` | attention for a prompt batch |
 | `fwht_rows` | `fwht.cu` | the output-side Hadamard under `--kv-rotate` |
 | `route_rows` | `kernels.cu` | the card-side router, with the layer bias |
-| `native_add_rms_norm_q8_1` | `deps/src/kernels/cuda/native_mmvq.cu` | fused residual add, norm and q8_1 |
+| `native_add_rms_norm_q8_1` | `src/kernels/cuda/native_mmvq.cu` | fused residual add, norm and q8_1 |
 | `rms_norm`, `swiglu_clamp`, `axpy` | `kernels.cu` | output norm, SwiGLU, residual |
 | `Engine::lin` | `engine.cpp` | every weight-times-row product |
 
@@ -200,4 +200,4 @@ arithmetic from the loader.
 - Model page: [flint.md](../../../../docs/models/flint.md).
 - Engine-wide rules: [ENGINE.md](../../../../docs/ENGINE.md).
 - Container rules and the trap list: [AGENTS.md](AGENTS.md).
-- Kernel declarations: `deps/include/strata/hyper/kernels.hpp` and `fattn.hpp`.
+- Kernel declarations: `include/strata/hyper/kernels.hpp` and `fattn.hpp`.

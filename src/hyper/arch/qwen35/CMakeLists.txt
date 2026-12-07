@@ -1,6 +1,6 @@
 # arch/qwen35/CMakeLists.txt - the Qwen3.6 engine container as one static unit.
 #
-# NOT ADDED BY THE PARENT YET.  dev/CMakeLists.txt still builds the flat src/hyper tree, so this
+# NOT ADDED BY THE PARENT YET.  CMakeLists.txt still builds the flat src/hyper tree, so this
 # file is inert until the parent calls add_subdirectory(src/hyper/arch/qwen35).  It is written to
 # run from that parent scope: it reads the parent's strata_llamacpp_SOURCE_DIR (falling back to
 # _strata_llama_root), _strata_gpu_include_directories, _strata_gpu_blas_target,
@@ -11,8 +11,7 @@
 # without the tests, the benches and the parity harness.  The shared CUDA primitives this folder
 # carries (mmq.cu, mmq_nvfp4*.cu, fattn.cu, kernels.cu, fwht.cu) overlap with the parent's
 # strata_poly_mmq and strata_poly_engine libraries, so they are excluded from the unit below until
-# wave 2 resolves the duplication.  Nothing under deps/ is compiled or on any include path here;
-# deps/ is an inert snapshot the folder keeps beside its sources.
+# wave 2 resolves the duplication.
 add_library(hs_qwen35_unit STATIC)
 
 file(GLOB _hs_qwen35_sources CONFIGURE_DEPENDS

@@ -1,11 +1,10 @@
 # FILES
 
-Inventory of `dev/src/hyper/arch/inkling2` after the trim of 2026-12-07. Every
+Inventory of `src/hyper/arch/inkling2` after the trim of 2026-12-07. Every
 row was derived by listing this folder; no file is invented and no count is
 carried over from the untrimmed tree. Counts were taken on 2026-12-07.
 
-Totals: 75 files at the folder root, 1,812,223 bytes, plus `deps/` (359 files,
-4,949,772 bytes). The 75 are 5 own Inkling 2 files, 62 shared engine files, 7
+Totals: 75 files at the folder root, 1,812,223 bytes. The 75 are 5 own Inkling 2 files, 62 shared engine files, 7
 documents and `CMakeLists.txt`. Of the 67 engine files, 23 are tests or benches
 (1 own, 22 shared).
 
@@ -56,8 +55,7 @@ here builds them as `hs_inkling2_unit`, minus tests, benches and
 | shared TUs | `dev_log.cpp`, `dev_env.cpp`, `dev_steps.cpp`, `cpu_experts.cpp`, `kernels.cu`, `fwht.cu`, `spill.cpp`, `vision.cpp` |
 
 Not in the folder and not in the unit target:
-`src/core/conversation_memory.cpp` and `src/core/conversation_file.cpp`. Their
-`deps/` copies exist but are not compiled; a linking executable needs them.
+`src/core/conversation_memory.cpp` and `src/core/conversation_file.cpp`.
 
 ## 4. Tests, benches and the parity tool
 
@@ -77,29 +75,6 @@ the unit.
 | `gdn_mma_test.cu`, `gdn_mma_control_test.cpp`, `gdn_mma_state_test.cpp` | shared GDN MMA |
 | `draft_cpu_bench.cpp` | the only bench |
 
-## 5. Deps inventory
-
-`deps/` holds 359 files, 4,949,772 bytes. That is 2 more files than the
-357-file figure the first scaffold recorded: `src/ngram/ple_reader.cpp` and its test were added to
-the snapshot on purpose. It is an inert snapshot: nothing under it is compiled and no `deps/`
-directory is on an include path in the milestone build.
-
-| subtree | files |
-| --- | ---: |
-| `deps/include/strata` (artifact, core, hip_compat, hyper, kernels, ngram, plan, platform, prefill, program, spec) | 163 |
-| `deps/src/core` | 25 |
-| `deps/src/kernels` (with `cpu` and `cuda`) | 156 |
-| `deps/src/ngram` | 1 |
-| `deps/src/platform` | 5 |
-| `deps/src/prefill` | 1 |
-| `deps/src/spec` | 7 |
-
-`deps/src/kernels/cuda` holds the llama.cpp-shaped tile sources and
-`gdn_mma.cuh`; the llama.cpp tile headers themselves (`common.cuh`, `mmq.cuh`,
-`quantize.cuh`, `cp-async.cuh`, `mma.cuh`, `fattn-common.cuh`,
-`fattn-swizzle.cuh`) and `ggml.h`, `llama.h`, the clip/mtmd headers are not in
-`deps/`. They come from the pinned llama.cpp checkout.
-
 ## 6. Uncertain classification
 
 | file | reason |
@@ -109,4 +84,3 @@ directory is on an include path in the milestone build.
 | `halves_policy.hpp` | Shared policy header with no Inkling 2 symbol. |
 | `engine.cpp`, `engine.hpp` | Shared host. Trimmed to one family, but still the file that holds the registry. |
 | `vision.cpp`, `vision_registry.hpp` | Shared projector switch, now with the Inkling 2 rows only. |
-| `deps/` | An inert snapshot: not compiled, not on any include path. |

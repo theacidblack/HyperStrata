@@ -7,7 +7,7 @@ the parent.
 
 Read `../AGENTS.md` first: one arch, one directory, two doors.
 `ARCHITECTURE.md` beside this file holds the internals. Model facts, tensors and
-byte counts live in `dev/docs/models/inkling2.md`.
+byte counts live in `docs/models/inkling2.md`.
 
 ## 1. Scope
 

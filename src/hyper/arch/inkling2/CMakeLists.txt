@@ -1,6 +1,6 @@
 # arch/inkling2/CMakeLists.txt - the Inkling 2 engine unit.
 #
-# NOT ADDED BY THE PARENT YET.  Nothing in dev/CMakeLists.txt calls
+# NOT ADDED BY THE PARENT YET.  Nothing in CMakeLists.txt calls
 # add_subdirectory(src/hyper/arch/inkling2), so this file is inert until an owner
 # order wires it in.  It builds ONE static library, hs_inkling2_unit, from this
 # folder's own engine translation units: the root *.cpp and *.cu except the tests,
@@ -9,18 +9,15 @@
 # parent's strata_poly_mmq and strata_poly_engine libraries, so they are excluded
 # from the unit below until wave 2 resolves the duplication.
 #
-# deps/ beside this file is an inert snapshot: no source under it is compiled
-# here and no deps/ directory is on any include path below.  The conversation
-# store bodies therefore come from the live tree (dev/src/core) in a linking
-# host, not from deps/src/core.  That omission is deliberate: the container owns
-# its files, not the shared tree.
+# The conversation store bodies therefore come from the live tree (src/core) in a
+# linking host.  That omission is deliberate: the container owns its files, not
+# the shared tree.
 #
-# Include order is part of the contract: the live header tree (dev/include) leads
-# the list, so it always wins a header name.  If a deps/include entry is ever
-# added it must follow the live tree, never precede it.
+# Include order is part of the contract: the live header tree (include) leads
+# the list, so it always wins a header name.
 #
 # The targets this library links (strata_poly_mmq, strata_kernels, strata_spec,
-# ggml-cpu, ggml-base) are defined by dev/CMakeLists.txt.  A standalone configure
+# ggml-cpu, ggml-base) are defined by CMakeLists.txt.  A standalone configure
 # of this folder has to define them first.
 
 # The pinned llama.cpp checkout is supplied by the parent configure.  Fail here,
@@ -29,10 +26,10 @@
 if(NOT DEFINED strata_llamacpp_SOURCE_DIR)
   message(FATAL_ERROR
     "hs_inkling2_unit: strata_llamacpp_SOURCE_DIR is not set. "
-    "The parent dev/CMakeLists.txt must set it before adding this folder.")
+    "The parent CMakeLists.txt must set it before adding this folder.")
 endif()
 
-# dev/, four levels up from this folder, without a machine-local absolute path.
+# four levels up from this folder, without a machine-local absolute path.
 set(_hs_inkling2_dev_root "${CMAKE_CURRENT_SOURCE_DIR}/../../../..")
 
 file(GLOB _hs_inkling2_unit_sources CONFIGURE_DEPENDS

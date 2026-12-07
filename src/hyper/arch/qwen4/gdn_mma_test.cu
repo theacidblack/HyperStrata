@@ -2,7 +2,7 @@
 #include "strata/hyper/kernels.hpp"
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
-#include "deps/src/kernels/cuda/gdn_mma.cuh"
+#include "../../../kernels/cuda/gdn_mma.cuh"
 using namespace strata::kernels;
 #endif
 #include <cuda_runtime.h>

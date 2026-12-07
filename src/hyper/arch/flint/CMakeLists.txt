@@ -1,14 +1,13 @@
 # Flint engine container.
 #
-# NOT ADDED BY THE PARENT YET. dev/CMakeLists.txt still builds the multi-arch
+# NOT ADDED BY THE PARENT YET. CMakeLists.txt still builds the multi-arch
 # shell from the generated wrappers under src/hyper/shell/gen/, so this file is
 # inert until the parent calls add_subdirectory(src/hyper/arch/flint).
 #
 # It names this folder's own engine C++ translation units only. The shared CUDA
 # primitives this folder carries (mmq.cu, mmq_nvfp4*.cu, fattn.cu, kernels.cu,
 # fwht.cu) overlap with strata_poly_mmq and strata_poly_engine, so they are
-# excluded from the unit until wave 2 resolves the duplication. deps/ is an inert
-# snapshot: it is not compiled and is not on any include path. Every other arch
+# excluded from the unit until wave 2 resolves the duplication. Every other arch
 # lives in its own folder and is not visible here.
 
 set(FLINT_CPP

@@ -25,7 +25,7 @@ The unit owns:
 | fused GDN step | `qwen4_gdn.cu`, `qwen4_gdn.hpp` |
 | MTP packaging | `qwen4_mtp.cu`, `qwen4_mtp.hpp` |
 | shared expert, profiler, replay | `qwen4_shexp.cu`, `qwen4_shexp.hpp`, `qwen4_profile.cpp`, `qwen4_profile.hpp`, `qwen4_replay.hpp` |
-| tests | the four `qwen4_*_test.cu` here, plus the host tests under `dev/tests/core/` |
+| tests | the four `qwen4_*_test.cu` here, plus the host tests under `tests/core/` |
 
 Rules:
 
@@ -90,7 +90,7 @@ decode steps.
 - The clock is the engine's own: `sum(dec_tok)/sum(dec_ms)` from `TEL reqend`
   when the build prints it, else the engine's per-request line.
 - One variable per run, same prompt, same config, same binary. A claim needs a
-  same-binary A/B. `dev/tools/qwen4_ab.py` runs the arms and reports median, p10
+  same-binary A/B. `tools/qwen4_ab.py` runs the arms and reports median, p10
   and p90 with a 5 percent noise band.
 - Unmeasured stays PENDING. A number from another arch is never quoted here.
 - Reproducibility first: set `STRATA_SPEC_FIXED=1` and `STRATA_FREEZE_EXPERTS=1`
@@ -130,7 +130,7 @@ everything else free. A six-thread expert-path measurement is PENDING.
   refusal of an unknown format by name.
 - `qwen4_block_batch_test`: block 40's batched attention through one
   `block_attend()`; needs a card, skips 77.
-- `dev/tests/arch/registry_parity_test.py`: the family rows agree.
+- `tests/arch/registry_parity_test.py`: the family rows agree.
 
 ## 6. Forbidden
 

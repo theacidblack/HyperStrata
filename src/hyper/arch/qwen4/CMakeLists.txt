@@ -1,6 +1,6 @@
 # arch/qwen4/CMakeLists.txt - the Qwen4 engine container's own target.
 #
-# NOT ADDED BY THE PARENT YET. dev/CMakeLists.txt does not call add_subdirectory() on this
+# NOT ADDED BY THE PARENT YET. CMakeLists.txt does not call add_subdirectory() on this
 # folder; the parent still builds the flat tree (hyper and the hs_<arch> scaffold wrappers).
 # Wiring hs_qwen4_unit in is a separate change with the parent's target list, and until then
 # this file documents the intended unit build and provides a target for a manual configure.
@@ -9,10 +9,8 @@
 # carries (engine, cpu_experts, dev_*, main, spill, vision). No other arch's unit, kernel or
 # test is listed: qwen35*, q35_*, flint*, inkling2* and ink_* are absent.
 #
-# Sources are the root .cpp/.cu files minus the tests, benches and parity harnesses, and nothing
-# under deps/. Those harnesses build as their own executables (ctest), never into the unit.
-# deps/ is an inert snapshot of the shared layer: it is never compiled here, and its headers are
-# only a fallback, placed after every live include directory.
+# Sources are the root .cpp/.cu files minus the tests, benches and parity harnesses.
+# Those harnesses build as their own executables (ctest), never into the unit.
 #
 # The shared CUDA primitives this folder carries (mmq.cu, mmq_nvfp4*.cu, fattn.cu, kernels.cu,
 # fwht.cu) overlap with strata_poly_mmq and strata_poly_engine, so they are excluded from the
@@ -20,7 +18,7 @@
 #
 # The unused qwen4_attn_chain.cu/.hpp pair was deleted on 2026-12-07: nothing in the folder
 # included the header and no target compiled the source. Its unregistered test under
-# dev/tests/core/ is not this target's file.
+# tests/core/ is not this target's file.
 
 set(_hs_qwen4_sources
   # shared engine TUs this container carries
@@ -51,7 +49,7 @@ set(_hs_qwen4_sources
 add_library(hs_qwen4_unit STATIC ${_hs_qwen4_sources})
 
 # llama.cpp headers come from the pinned source tree the parent resolves, never from a local
-# checkout path. deps/include stays last so the live include directory wins every lookup.
+# checkout path.
 if(strata_llamacpp_SOURCE_DIR)
   set(_hs_qwen4_llama_root ${strata_llamacpp_SOURCE_DIR})
 else()
@@ -67,7 +65,6 @@ target_include_directories(hs_qwen4_unit PRIVATE
   ${_hs_qwen4_llama_root}/ggml/include
   ${_hs_qwen4_llama_root}/src
   ${_hs_qwen4_llama_root}/tools/mtmd
-  ${CMAKE_CURRENT_SOURCE_DIR}/deps/include
   ${CUDAToolkit_INCLUDE_DIRS}
   ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
 )

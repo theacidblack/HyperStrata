@@ -1,31 +1,28 @@
 # qwen35 isolation audit
 
-Read-only audit of `dev\src\hyper\arch\qwen35\`. Scope: the 66 engine sources at
-the root; `deps\` is excluded except where it answers a question. Paths without
+Read-only audit of `src\hyper\arch\qwen35\`. Scope: the 66 engine sources at
+the root. Paths without
 a directory are relative to this folder.
 
 Summary: the family table, factory and CLI are trimmed to Qwen3.6. No include
 names another arch folder or another arch's unit header. Includes that leave the
-folder are the shared `strata/...` headers (resolved from the live include tree,
-not from `deps\`), the CUDA toolkit, the pinned llama.cpp tree, and one relative
-path into `deps\`. `deps\` is an inert snapshot: it is not compiled and it is
-not on any include path in the milestone build. Every other-family name left is
+folder are the shared `strata/...` headers (resolved from the live include tree),
+the CUDA toolkit, the pinned llama.cpp tree. Every other-family name left is
 prose, except the family-neutral `STRATA_*` environment read.
 
 ## 1. Includes that leave this folder
 
 | class | where it resolves |
 | --- | --- |
-| quoted `strata/...` | the live include tree (not `deps\`) |
-| `<strata/platform/cpu_relax.hpp>` | the live include tree (not `deps\`) |
+| quoted `strata/...` | the live include tree |
+| `<strata/platform/cpu_relax.hpp>` | the live include tree |
 | `ggml.h`, `ggml-cpu.h`, `gguf.h`, `llama.h`, `clip*.h`, `mtmd-*.h` | pinned llama.cpp checkout |
 | `common.cuh`, `mmq.cuh`, `mma.cuh`, `cp-async.cuh`, `fattn-*.cuh`, `quantize.cuh` | pinned llama.cpp checkout |
-| `deps/src/kernels/cuda/gdn_mma.cuh` | `gdn_mma_test.cu:5`, a relative include into this folder's inert `deps\` snapshot |
+| `src/kernels/cuda/gdn_mma.cuh` | `gdn_mma_test.cu:5` |
 | `cuda_runtime.h`, `cuda_fp16.h`, `cuda.h`, `cublas_v2.h`, `mma.h` | CUDA toolkit |
 | standard library, Windows/POSIX | system |
 
-No include resolves under `arch/flint`, `arch/inkling2` or `arch/qwen4`. The
-relative include in `gdn_mma_test.cu` points into this folder's own `deps\`.
+No include resolves under `arch/flint`, `arch/inkling2` or `arch/qwen4`.
 
 ## 2. `extern "C"` symbols defined here
 
@@ -74,5 +71,4 @@ From this folder's `CMakeLists.txt` (inert until the parent adds it):
 | `mtmd`, `llama` | only with `STRATA_ENABLE_VISION` |
 
 The parent's current `hyper` target links the same set from its flat sources.
-The local include list uses the live `include` tree; `deps\` is an inert
-snapshot and is not on the include path of any target.
+The local include list uses the live `include` tree.

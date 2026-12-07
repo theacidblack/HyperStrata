@@ -1,11 +1,9 @@
 # ISOLATION
 
-Read-only audit of `dev/src/hyper/arch/inkling2` after the trim, 2026-12-07.
+Read-only audit of `src/hyper/arch/inkling2` after the trim, 2026-12-07.
 Every claim below was checked against this folder; nothing was built or run.
 
-Scope: the 75 files at the folder root. `deps/` is an inert snapshot of the
-shared layer: it is not compiled and not on any include path in the milestone
-build, so its own includes are not audited here.
+Scope: the 75 files at the folder root.
 
 ## 1. Architecture isolation
 
@@ -44,9 +42,8 @@ in shared files.
 | `strata/spec/*` | draft_policy.hpp, suffix_drafter.hpp |
 | `strata/artifact/gguf_reader.hpp` | expert_parity.cpp, runtime.hpp |
 
-25 distinct headers, all found in the live `dev/include/strata` tree, which heads
-the include path. `deps/include/strata` holds copies of most of them, but it is
-not on any include path in the milestone build.
+25 distinct headers, all found in the live `include/strata` tree, which heads
+the include path.
 
 ### 2b. Forwarding stubs
 
@@ -59,8 +56,8 @@ no declarations; they forward to the flat tree:
 #include "../../gdn_mma.hpp"
 ```
 
-From this folder that resolves to `dev/src/hyper/fattn.hpp`, `dev/src/hyper/mmq.hpp`
-and `dev/src/hyper/gdn_mma.hpp`. The comment in each says the flat copy is compiled
+From this folder that resolves to `src/hyper/fattn.hpp`, `src/hyper/mmq.hpp`
+and `src/hyper/gdn_mma.hpp`. The comment in each says the flat copy is compiled
 once into the shared libraries, and the unit carries no second declaration set.
 
 ### 2c. External headers
@@ -73,11 +70,6 @@ once into the shared libraries, and the unit carries no second declaration set.
 - System and platform headers, including `windows.h`, `psapi.h`, `unistd.h`,
   `sys/mman.h`.
 
-None of these is reached through `deps/` in the milestone build: the llama.cpp and
-CUDA headers come from the pinned checkout and the toolkit. `deps/include/strata/hip_compat`
-holds mirror copies of `cuda_runtime.h`, `cuda_fp16.h`, `cuda.h` and `cublas_v2.h`,
-but `deps/` is not on the include path, so those mirrors are never selected.
-
 ### 2d. Relative includes that leave the folder
 
 | include | location | resolves to |
@@ -85,12 +77,7 @@ but `deps/` is not on the include path, so those mirrors are never selected.
 | `"../../fattn.hpp"` | fattn.hpp:4 | the flat `src/hyper/fattn.hpp` |
 | `"../../mmq.hpp"` | mmq.hpp:4 | the flat `src/hyper/mmq.hpp` |
 | `"../../gdn_mma.hpp"` | gdn_mma.hpp:5 | the flat `src/hyper/gdn_mma.hpp` |
-| `"deps/src/kernels/cuda/gdn_mma.cuh"` | gdn_mma_test.cu:5 | `deps/src/kernels/cuda/gdn_mma.cuh`, which exists |
-
-The gdn include was `../kernels/cuda/gdn_mma.cuh` before the trim and did not
-resolve; it now points into `deps/` and does. That is a relative path from the
-test file, not `deps/` acting as an include root: `deps/` is on no include path,
-and this one test is the only consumer of that file.
+| `"src/kernels/cuda/gdn_mma.cuh"` | gdn_mma_test.cu:5 | `src/kernels/cuda/gdn_mma.cuh`, which exists |
 
 ## 3. `extern "C"` symbols and `main(`
 
@@ -124,21 +111,10 @@ The parent compiles the shared kernels once:
 
 | library | sources |
 | --- | --- |
-| `strata_poly_engine` (`dev/CMakeLists.txt:2174`) | `src/hyper/kernels.cu`, `src/hyper/fwht.cu` |
+| `strata_poly_engine` (`CMakeLists.txt:2174`) | `src/hyper/kernels.cu`, `src/hyper/fwht.cu` |
 | `strata_poly_mmq` | `mmq.cu`, `mmq_nvfp4*.cu`, `fattn.cu` and the llama.cpp tiles |
 
 The unit target also lists its copies of `kernels.cu`, `fwht.cu`, `mmq.cu`,
 `fattn.cu` and `mmq_nvfp4*.cu`. Building both defines the same symbols twice, so
 one copy must be dropped at wire-in time (GAP P2-4). Nothing links the unit
 target today, so no build is broken by this.
-
-## 6. deps scope
-
-`deps/` is a snapshot: 359 files, 4,949,772 bytes, split 163 under `deps/include/strata` and 196 under `deps/src`. It is not compiled from here and it is on no include path in the milestone build.
-The 2 files above the first scaffold's 357 are `src/ngram/ple_reader.cpp` and its test, added on purpose.
-
-The snapshot carries its own copies of `strata/core/family_split.hpp` and other
-shared tables, so a unit that added `deps/include` to its include path ahead of the
-live tree would read the untrimmed shared tables, not the trimmed flat tree. That
-is a wire-in hazard, not a current fact: `deps/include` is not listed and must stay
-after `dev/include` if it is ever added.

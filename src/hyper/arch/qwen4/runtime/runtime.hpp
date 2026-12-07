@@ -5,7 +5,7 @@
 
 #include "model/qwen4_meta.hpp"
 
-#include "hyper/artifact/gguf_reader.hpp"
+#include "artifact/gguf_reader.hpp"
 
 #include <cuda_runtime.h>
 

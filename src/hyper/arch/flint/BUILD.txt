@@ -24,7 +24,7 @@ kernels/mmq.cu
 kernels/mmq_nvfp4.cu
 kernels/mmq_nvfp4_halves.cu
 kernels/native_mmvq.cu
-kernels/fused_gr.cu
 kernels/iq_kernels.cu
 kernels/verify_kernels.cu
+kernels/gdn_mma.cu
 platform/device.cu

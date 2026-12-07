@@ -1,4 +1,4 @@
-#include "hyper/core/conversation_memory.hpp"
+#include "hyper/host/conversation_memory.hpp"
 
 #include <cstdio>
 #include <cstdlib>

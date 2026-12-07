@@ -2,7 +2,7 @@
 // multi-column dot products read it, for native_mmvq.cu and iq_kernels.cu.
 #pragma once
 
-#include "hyper/kernels/native_mmvq.hpp"
+#include "kernels/native_mmvq.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

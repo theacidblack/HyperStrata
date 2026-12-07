@@ -5,7 +5,7 @@
 // assumed with one line that names the key and the value it assumed.  Never a silent zero.
 #pragma once
 
-#include "hyper/artifact/gguf_reader.hpp"
+#include "artifact/gguf_reader.hpp"
 
 #include <algorithm>
 #include <cmath>

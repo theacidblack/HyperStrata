@@ -30,8 +30,8 @@ the P2 rewrite targets and keep their `// src/hyper/<name>` banners until rewrit
 ## Known boundary exception (until P2)
 
 Same as every engine: `SessionHasher`, `SessionIdentityBuilder`, `session_error_name`
-and `available_host_bytes` come from `src/core/conversation_file.cpp` and
-`src/core/conversation_memory.cpp`, compiled into the shell. Recorded as debt.
+and `available_host_bytes` come from `src/hyper/host/conversation_file.cpp` and
+`src/hyper/host/conversation_memory.cpp`, compiled into the shell. Recorded as debt.
 
 ## Tests
 

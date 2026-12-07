@@ -3,10 +3,12 @@
 Inventory of `src/hyper/arch/qwen4` after the module reorganisation of
 2026-12-07. Every row was derived by listing this folder.
 
-Totals: 113 files. That is 111 source and document files plus `BUILD.txt`
-and `CMakeLists.txt`. The 111 are 33 compiled sources, 43 headers and 26
-test/bench copies, plus 9 Markdown documents. Of the 33 compiled sources,
-16 are C++ and 17 are CUDA; `BUILD.txt` is the authoritative list.
+Totals: 162 files, from a listing on 2026-12-07 after the GDN MMA copy and the
+`fused_gr.cu` removal. That is 160 source and document files plus `BUILD.txt`
+and `CMakeLists.txt`. The 160 are 36 CUDA sources, 31 C++ sources, 83 headers
+(`.hpp`/`.cuh`) and 10 Markdown documents. `BUILD.txt` is the authoritative list
+and holds 35 compiled sources (16 C++ and 19 CUDA); the remaining sources are
+the 26 test/bench copies.
 
 The 26 test/bench copies are 10 live (registered against this folder), 16
 that are not live: 14 dead copies of `src/hyper/*` tests whose parent
@@ -114,12 +116,15 @@ not a forwarding stub.
 | `kernels.cu` | 254,295 | the engine's general kernels |
 | `fwht.cu` | 1,951 | the KV head's Hadamard transform |
 | `native_mmvq.cu` | 170,351 | the native quantized matrix-vector product |
-| `fused_gr.cu` | 150,762 | the fused GDN recurrence |
 | `mmq.cu` | 9,250 | llama.cpp's quantized matrix products |
 | `mmq.hpp` | 2,754 | the full MMQ facade (not a stub) |
 | `mmq_nvfp4.cu` | 1,928 | NVFP4 tiles with 8-bit activations |
 | `mmq_nvfp4_halves.cu` | 15,817 | NVFP4 prompt products as fp16 halves |
-| `gdn_mma.hpp` | 575 | opt-in CUDA GDN prefill |
+| `gdn_mma.cu` | 20,994 | this engine's own GDN MMA kernel and host adapter |
+| `gdn_mma.cuh` | 1,000 | its argument struct and device declarations |
+| `gdn_mma_helpers.cuh` | 6,568 | the ldmatrix/swizzle helpers the kernel uses |
+| `gdn_mma_policy.hpp` | 1,124 | host-only arch/shape/schedule rules |
+| `gdn_mma.hpp` | 2,670 | opt-in CUDA GDN prefill: the GDN MMA args and the fused step |
 | `gdn_mma_control.hpp` | 901 | the GDN opt-in lifecycle |
 | `q8_1_il.cuh` | 3,802 | the interleaved q8_1 activation copy |
 | `slots.cuh` | 831 | a slots launch's matrix/column/output layout |

@@ -51,14 +51,14 @@ may be offered in a later release if the project earns a reputation. It is not i
 
 - Qwen3.6-35B-A3B in Q4, Q5 and Q6, and Cyber-Tiel Coder.
 - Flint 40B-A2.5B, text only; it has no mmproj file here.
-- Inkling-2-Mini, the 48-layer file, in Q4 only. The 24-layer file is not offered.
+- Inkling-2-Mini in Q4 only, both the 48-slot file and the 24-layer loop layout.
 
 ## Upgrade from 0.1.0
 
 - The KV default is q4_0. A saved config with no `--kv` runs q4_0.
 - A q4_0 row is 576 bytes for K and V together, not 288 bytes, which counted K alone.
 - Older prefill numbers used a different cache unless the run passed `--kv`. Do not compare.
-- The 24-layer Inkling Mainline file is not offered. One 48-layer Inkling file is offered.
+- Both Inkling layouts are offered: the 48-slot file and the 24-layer loop file.
 - Complete launchers replace hand-written flags. An explicit value does not follow a later
   default; reset to the family template to pick up a new default.
 - Pictures never use the GPU. A `"gpu"` key in an old vision section is ignored.

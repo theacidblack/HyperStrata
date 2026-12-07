@@ -16,10 +16,11 @@
 
 #include "experts/cpu_experts.hpp"
 #include "experts/expert_hint.hpp"
-#include "hyper/core/expert_policy.hpp"
-#include "hyper/core/expert_prefetch.hpp"
+#include "artifact/gguf_reader.hpp"
+#include "core/expert_policy.hpp"
+#include "core/expert_prefetch.hpp"
 #include "kernels/mmq.hpp"
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/kernels.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -36,8 +37,8 @@
 #include <utility>
 #include <vector>
 
-// TensorInfo and MetaValue are declared in the shared gguf reader at global scope; a
-// forward declaration here would shadow that with an incomplete local type.
+// TensorInfo and MetaValue come from this engine's own artifact/gguf_reader.hpp; a
+// forward declaration here would shadow them with an incomplete local type.
 namespace hyper {
 
 class Shards;

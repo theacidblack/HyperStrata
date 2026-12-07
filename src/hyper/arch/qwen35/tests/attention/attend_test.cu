@@ -3,7 +3,7 @@
 // tokens of a call beside it, and with the position on the card.  The last three must be the same bits.
 //
 // usage: hyper_attend_test   (exit 0: within 1e-5 of the other kernels and the same bits)
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

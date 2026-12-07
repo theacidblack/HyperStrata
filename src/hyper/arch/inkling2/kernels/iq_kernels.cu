@@ -4,12 +4,12 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at the pinned llama.cpp commit in CMakeLists.txt;
 // MIT license, that source tree's ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged from the same tree.
-#include "hyper/kernels/iq_kernels.hpp"
-#include "hyper/core/sm75_series.hpp"
-#include "hyper/kernels/native_mmvq.hpp"
-#include "hyper/kernels/gfx_arch.hpp"
-#include "hyper/kernels/dp4a.hpp"
-#include "hyper/kernels/q8_1_finite.hpp"
+#include "kernels/iq_kernels.hpp"
+#include "core/sm75_series.hpp"
+#include "kernels/native_mmvq.hpp"
+#include "kernels/gfx_arch.hpp"
+#include "kernels/dp4a.hpp"
+#include "kernels/q8_1_finite.hpp"
 #include "s26_tsum.cuh"
 #include "slots.cuh"
 

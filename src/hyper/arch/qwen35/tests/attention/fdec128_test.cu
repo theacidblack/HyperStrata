@@ -8,7 +8,7 @@
 //
 // usage: hyper_fdec128_test   (exit 0: every case within kRoom of attend() and the doubles)
 #include "attention/fattn.hpp"
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

@@ -1,5 +1,5 @@
 // src/spec/suffix_drafter.cpp - see include/hyper/spec/suffix_drafter.hpp.
-#include "hyper/spec/suffix_drafter.hpp"
+#include "spec/suffix_drafter.hpp"
 
 #include <algorithm>
 

@@ -1,8 +1,8 @@
 // Optional SAVE admission: free reconstructible host caches, never the live device state.
 #pragma once
 
-#include "hyper/core/conversation_file.hpp"
-#include "hyper/core/conversation_memory.hpp"
+#include "hyper/host/conversation_file.hpp"
+#include "hyper/host/conversation_memory.hpp"
 
 namespace hyper::core {
 

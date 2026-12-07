@@ -50,8 +50,8 @@ The two arch strings, `inkling2` and `inkling2_loop`, both map to
 | `# cpp` | `runtime/main.cpp`, `runtime/engine.cpp`, `model/inkling2.cpp`, `runtime/dev_log.cpp`, `runtime/dev_env.cpp`, `runtime/dev_steps.cpp`, `experts/cpu_experts.cpp`, `cache/spill.cpp`, `vision/vision.cpp`, `platform/gpu_lane.cpp`, `platform/memory.cpp`, `drafter/draft_policy.cpp`, `drafter/suffix_drafter.cpp` |
 | `# cu` | `kernels/kernels.cu`, `kernels/fwht.cu`, `model/inkling2.cu`, `kernels/mmq.cu`, `kernels/mmq_nvfp4.cu`, `kernels/mmq_nvfp4_halves.cu`, `kernels/native_mmvq.cu`, `kernels/fused_gr.cu`, `platform/device.cu` |
 
-Not in the folder and not in the unit: `src/core/conversation_memory.cpp` and
-`src/core/conversation_file.cpp`.
+Not in the folder and not in the unit: `src/hyper/host/conversation_memory.cpp` and
+`src/hyper/host/conversation_file.cpp`.
 
 ## 4. Headers (29)
 

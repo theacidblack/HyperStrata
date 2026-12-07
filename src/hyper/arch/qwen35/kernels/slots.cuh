@@ -2,7 +2,7 @@
 // list the host wrote (MmvqSlots), or experts the card picked (MmvqIds).  The slots kernels take either.
 #pragma once
 
-#include "hyper/kernels/native_mmvq.hpp"
+#include "kernels/native_mmvq.hpp"
 
 #include <cstddef>
 #include <cstdint>

@@ -121,13 +121,11 @@
 // from its own directory. Nothing below may include a project header that an engine
 // also compiles, or that engine's copy would bind to this declaration instead.
 //
-// Two project surfaces stay global on purpose:
-//  - the conversation store, which belongs to the shell, not to an engine;
-//  - llama.cpp's GDN adapter, third-party code linked once.
+// One project surface stays global on purpose: the conversation store, which
+// belongs to the shell, not to an engine.
 #include "hyper/artifact/gguf_reader.hpp"
-#include "hyper/core/conversation_file.hpp"
-#include "hyper/core/conversation_memory.hpp"
-#include "hyper/kernels/gdn_mma.hpp"
+#include "hyper/host/conversation_file.hpp"
+#include "hyper/host/conversation_memory.hpp"
 
 // llama.cpp's clip and mtmd surface is a C/C++ API compiled into the mtmd and llama
 // libraries under its real, global names. The namespaced vision.cpp must call those,

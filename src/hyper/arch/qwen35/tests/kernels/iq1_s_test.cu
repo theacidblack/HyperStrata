@@ -15,8 +15,8 @@
 //
 // usage: hyper_iq1_s_test   (exit 0: all agree)
 
-#include "hyper/kernels/iq_kernels.hpp"
-#include "hyper/kernels/native_mmvq.hpp"
+#include "kernels/iq_kernels.hpp"
+#include "kernels/native_mmvq.hpp"
 
 #include "ggml.h"
 

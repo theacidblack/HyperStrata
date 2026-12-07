@@ -1,6 +1,6 @@
-// CPU-only tests for the on-disk session format (include/hyper/core/conversation_file.hpp).
+// CPU-only tests for the on-disk session format (include/hyper/host/conversation_file.hpp).
 // Built with -DHYPER_BUILD_CONVERSATION_TESTS=ON; no CUDA, no model.
-#include "hyper/core/conversation_file.hpp"
+#include "hyper/host/conversation_file.hpp"
 #include "hyper/core/session_save_reclaim.hpp"
 
 #include <array>

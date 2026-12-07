@@ -21,7 +21,7 @@ in `CMakeLists.txt` is the build entry.
 | `qwen35.hpp` | the unit's public face, at the root |
 | `runtime/` | `main.cpp`, `engine.*`, the policy headers, `dev_*` |
 | `model/` | `qwen35.cpp`, `q35_scratch_arena.hpp`, `gdn_mma_control.hpp` |
-| `kernels/` | `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `fused_gr.cu`, `gdn_mma.hpp` and the kernel headers |
+| `kernels/` | `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `gdn_mma.cu`, `gdn_mma.hpp` and the kernel headers |
 | `attention/` | `fattn.cu`, `fattn.hpp`, `fattn_mma.cuh` |
 | `experts/` | `cpu_experts.*`, `expert_hint.hpp`, `stage_copy.hpp`, `stage_plan.hpp` |
 | `cache/` | `conversations.hpp`, `spill.*`, `cache_policy.hpp` |

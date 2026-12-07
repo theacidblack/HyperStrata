@@ -1,12 +1,12 @@
 // src/hyper/arch/flint/kernels/kernels.cu
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
-#include "hyper/hyper/kernels.hpp"
-#include "hyper/hyper/fwht.hpp"
-#include "hyper/core/gpu_tier.hpp"
-#include "hyper/kernels/dp4a.hpp"
+#include "kernels/kernels.hpp"
+#include "kernels/fwht.hpp"
+#include "core/gpu_tier.hpp"
+#include "kernels/dp4a.hpp"
 #ifdef HYPER_GDN_MMA
 #include "gdn_mma.hpp"
-#include "hyper/kernels/gdn_mma_policy.hpp"
+#include "kernels/gdn_mma_policy.hpp"
 #endif
 
 #include <cublas_v2.h>

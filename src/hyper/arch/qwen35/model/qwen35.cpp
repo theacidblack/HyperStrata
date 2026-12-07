@@ -8,9 +8,9 @@
 #include "attention/fattn.hpp"
 
 #include "runtime/runtime.hpp"
-#include "hyper/hyper/fwht.hpp"
-#include "hyper/hyper/kernels.hpp"
-#include "hyper/kernels/native_mmvq.hpp"
+#include "kernels/fwht.hpp"
+#include "kernels/kernels.hpp"
+#include "kernels/native_mmvq.hpp"
 #ifdef HYPER_GDN_MMA
 #include "kernels/gdn_mma.hpp"
 #endif

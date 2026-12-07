@@ -7,7 +7,7 @@
 // numbers are this file's (2048 wide, 128-value PLE rows, 160,003,584 rows).
 #pragma once
 
-#include "hyper/artifact/gguf_reader.hpp"
+#include "artifact/gguf_reader.hpp"
 
 #include <cmath>
 #include <cstdint>

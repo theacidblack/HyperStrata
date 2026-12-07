@@ -1,5 +1,5 @@
 // src/hyper/arch/qwen35/drafter/draft_policy.cpp - see include/hyper/spec/draft_policy.hpp.
-#include "hyper/spec/draft_policy.hpp"
+#include "spec/draft_policy.hpp"
 
 #include <algorithm>
 

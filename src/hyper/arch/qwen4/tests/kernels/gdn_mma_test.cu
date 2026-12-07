@@ -1,5 +1,5 @@
 // Opt-in GDN: independent double recurrence, final state, continuation and snapshot rollback.
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/kernels.hpp"
 #ifdef HYPER_GDN_MMA_KERNELS
 #include "kernels/gdn_mma.hpp"
 #include "../../../../../kernels/cuda/gdn_mma.cuh"

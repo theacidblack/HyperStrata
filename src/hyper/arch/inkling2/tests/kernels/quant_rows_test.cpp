@@ -19,8 +19,8 @@
 //
 // No model file and no card.  Exit 0 prints "hyper_ink_quant_rows_test: PASS"; exit 1 names the type and the
 // invariant it broke.
-#include "hyper/kernels/iq_kernels.hpp"
-#include "hyper/kernels/native_mmvq.hpp"
+#include "kernels/iq_kernels.hpp"
+#include "kernels/native_mmvq.hpp"
 
 #include <cstdio>
 #include <cstdlib>

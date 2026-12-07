@@ -21,7 +21,7 @@
 //                              to 170,000 rows; a token alone and with others, and from a position on the card,
 //                              to the bit
 #include "attention/fattn.hpp"
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/kernels.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>

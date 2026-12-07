@@ -6,7 +6,7 @@
 // usage: qwen4_attend_mask_test   (exit 0: every case within kRoom of attend(), the doubles and the mask
 // reference; 77: no card)
 #include "attention/qwen4_attend_mask.hpp"
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

@@ -22,8 +22,9 @@ Cyber-Tiel Coder and other distills share the Qwen3.6 family.
 
 You do not pass a family switch. A second binary is not needed.
 
-The 24-layer `inkling2_loop` file is a different model. The engine and the server do not
-register it and the lab refuses it, so no layer offers it.
+`inkling2_loop` is the same Inkling 2 family in its 24-layer loop layout. Every variant
+of a family runs, so the engine loads it through the Inkling 2 unit and the lab accepts it
+as a launcher like the 48-slot file.
 
 ### Load-time warnings
 

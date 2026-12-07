@@ -10,8 +10,8 @@
 //
 // Needs a CMake row in dev/CMakeLists.txt (target + add_test + SKIP_RETURN_CODE 77); it is not wired by this
 // change because root CMakeLists.txt belongs to the orchestrator.
-#include "hyper/kernels/iq_kernels.hpp"
-#include "hyper/kernels/native_mmvq.hpp"
+#include "kernels/iq_kernels.hpp"
+#include "kernels/native_mmvq.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

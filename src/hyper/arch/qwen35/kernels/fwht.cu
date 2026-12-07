@@ -6,7 +6,7 @@
 // transform squares to N*I, the normalized one is its own inverse, which is what lets the same call
 // rotate the query and un-rotate the output.
 
-#include "hyper/hyper/fwht.hpp"
+#include "kernels/fwht.hpp"
 
 #include <cuda_runtime.h>
 

@@ -18,8 +18,8 @@
 // Build it with the same HYPER_Q6K_EXPERTS setting as the engine library, because type 14 is
 // present or absent in all three surfaces together.  Needs no card and no CUDA context.
 
-#include "hyper/kernels/iq_kernels.hpp"
-#include "hyper/kernels/native_mmvq.hpp"
+#include "kernels/iq_kernels.hpp"
+#include "kernels/native_mmvq.hpp"
 
 #include <cstddef>
 #include <cstdint>

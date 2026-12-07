@@ -43,7 +43,9 @@ name.
 | `model/q35_scratch_arena.hpp` | per-token scratch arena | `model/qwen35.cpp:5`, `tests/model/q35_scratch_arena_test.cpp` |
 | `model/metadata_gates.hpp` | the metadata keys that decide a run: declared context, absent nextn, the draft-only file shape, absent rope width, missing token table, stop ids | `model/qwen35.cpp:6`, `runtime/engine.cpp`, `runtime/main.cpp`, `tests/host/metadata_gates_test.cpp`, `tests/host/draft_file_gate_test.cpp` |
 | `model/gdn_mma_control.hpp` | GDN MMA opt-in control | `qwen35.hpp:11` |
-| `kernels/gdn_mma.hpp` | alias over `hyper/kernels/gdn_mma.hpp` | `model/qwen35.cpp` under `HYPER_GDN_MMA`, `kernels/kernels.cu` |
+| `kernels/gdn_mma.hpp` | the GDN MMA args and adapter declarations, carried here instead of the shared `hyper/kernels/gdn_mma.hpp` | `model/qwen35.cpp` under `HYPER_GDN_MMA`, `kernels/kernels.cu` |
+| `kernels/gdn_mma.cu` | the GDN MMA kernel and its host adapter: this engine's own copy | `BUILD.txt` (cu group) |
+| `kernels/gdn_mma.cuh`, `kernels/gdn_mma_helpers.cuh` | the GDN MMA argument descriptor and the swizzled ldmatrix helpers: this engine's own copies | `kernels/gdn_mma.cu` |
 
 `tests/model/gdn_mma_test.cu`, `tests/model/gdn_mma_control_test.cpp` and
 `tests/model/gdn_mma_state_test.cpp` are this unit's GDN tests.
@@ -79,8 +81,7 @@ Flint's sink logits; it pins no Qwen3.6 trait.
 | `kernels/mmq_nvfp4.cu`, `kernels/mmq_nvfp4_halves.cu` | the NVFP4 prompt products, W4A8 and the halves lane |
 | `kernels/native_mmvq.cu` | the card's own matrix-vector products |
 | `kernels/q8_1_il.cuh`, `kernels/s26_tsum.cuh`, `kernels/slots.cuh` | the interleaved q8_1 copy, the batched warp sums, the slots launch layout |
-| `kernels/fused_gr.cu` | the fused group-row kernel over `s26_tsum.cuh` |
-| `kernels/gdn_mma.hpp` | the GDN MMA alias |
+| `kernels/gdn_mma.hpp`, `kernels/gdn_mma.cu` | the GDN MMA adapter header and its kernel |
 | `attention/fattn.cu` | the launcher that replaces llama.cpp's `launch_fattn()`, plus `fdec_*` |
 | `attention/fattn.hpp` | the prompt-batch attention entry |
 | `attention/fattn_mma.cuh` | llama.cpp's flash-attention MMA kernel, MIT, three marked changes |

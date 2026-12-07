@@ -14,7 +14,7 @@
 // Needs a card; exits 77 without one, as the other card tests do.
 
 #include "model/inkling2_kernels.hpp"
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/kernels.hpp"
 
 #include <cuda_runtime.h>
 

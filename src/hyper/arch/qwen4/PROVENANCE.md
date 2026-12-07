@@ -59,7 +59,7 @@ banner stays until rewritten.
 
 The engine calls `hyper::core::SessionHasher`, `SessionIdentityBuilder`,
 `session_error_name`, `conversation_memory_admit` and `available_host_bytes`, defined
-in `src/core/conversation_file.cpp` and `src/core/conversation_memory.cpp`, which the
+in `src/hyper/host/conversation_file.cpp` and `src/hyper/host/conversation_memory.cpp`, which the
 shell compiles. Conversation storage is a shell/server responsibility, so this call is
 recorded as debt, not as engine ownership.
 

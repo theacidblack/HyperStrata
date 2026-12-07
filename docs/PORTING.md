@@ -163,9 +163,10 @@ The GGUF reader is shared and reads by name (`<arch>.block_count`, `<arch>.atten
 ...). A new arch whose metadata names do not follow its conventions needs its own accessors in
 its unit, not a change to the reader.
 
-Add the refusal for a file this engine does not run (a 24-layer loop file, a variant with a
-different core) to the lab row's refused list and to `serve/archs.py` when the server must
-refuse it too.
+Add the refusal for a file this engine does not run (a variant with a different core, a file from
+another family) to the lab row's refused list and to `serve/archs.py` when the server must
+refuse it too. Every layout of a supported family runs: Inkling 2's 24-layer loop file is accepted
+through the Inkling 2 unit.
 
 ## 5. Tests
 

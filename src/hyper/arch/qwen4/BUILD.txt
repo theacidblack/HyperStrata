@@ -26,6 +26,7 @@ drafter/suffix_drafter.cpp
 # cu
 kernels/kernels.cu
 kernels/fwht.cu
+kernels/gdn_mma.cu
 hyper_connections/qwen4_hc.cu
 hyper_connections/qwen4_hc2.cu
 drafter/qwen4_mtp.cu
@@ -39,7 +40,6 @@ kernels/mmq.cu
 kernels/mmq_nvfp4.cu
 kernels/mmq_nvfp4_halves.cu
 kernels/native_mmvq.cu
-kernels/fused_gr.cu
 kernels/iq_kernels.cu
 kernels/verify_kernels.cu
 platform/device.cu

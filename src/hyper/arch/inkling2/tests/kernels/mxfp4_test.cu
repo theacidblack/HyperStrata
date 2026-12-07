@@ -4,7 +4,7 @@
 // order of its float sums; the slots launch (native_mmvq_slots()) must give the bits of the single launches.
 //
 // usage: hyper_mxfp4_test   (exit 0: all agree)
-#include "hyper/kernels/native_mmvq.hpp"
+#include "kernels/native_mmvq.hpp"
 
 #include "ggml.h"
 

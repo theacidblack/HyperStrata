@@ -6,8 +6,8 @@
 // q8_0, q4_0), both row sources (`pos` and the recorded `at`), head widths 64, 128 and 256, and the
 // q4_0 block rule's signed extreme are all checked.  Needs a card.
 
-#include "hyper/hyper/fwht.hpp"
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/fwht.hpp"
+#include "kernels/kernels.hpp"
 
 #include <cuda_runtime.h>
 

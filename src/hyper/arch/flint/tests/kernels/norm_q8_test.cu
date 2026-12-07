@@ -3,8 +3,8 @@
 // blocks must be the same bytes.
 //
 // usage: hyper_norm_q8_test   (exit 0: every byte the same)
-#include "hyper/kernels/native_mmvq.hpp"
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/native_mmvq.hpp"
+#include "kernels/kernels.hpp"
 
 #include <cuda_runtime.h>
 

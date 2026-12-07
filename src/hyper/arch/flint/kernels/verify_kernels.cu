@@ -2,12 +2,12 @@
 //
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
-#include "hyper/kernels/verify_kernels.hpp"
-#include "hyper/core/geometry.hpp"
-#include "hyper/core/emulate.hpp"
-#include "hyper/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
-#include "hyper/kernels/dp4a.hpp"
-#include "hyper/kernels/pdl.hpp"
+#include "kernels/verify_kernels.hpp"
+#include "core/geometry.hpp"
+#include "core/emulate.hpp"
+#include "kernels/q8_1_finite.hpp"   // #606: q8_1_ds
+#include "kernels/dp4a.hpp"
+#include "kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1540,10 +1540,6 @@ namespace {
 __global__ void noop_kernel() {}
 }  // namespace
 void gpu_noop(void* stream) { noop_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(); }
-void gpu_stamp(unsigned long long* buf, int i, void* stream) {
-    if (pdl_scope()) launch_pdl(gpu_stamp_kernel<true>, dim3(1), dim3(1), 0, (cudaStream_t) stream, buf, i);
-    else gpu_stamp_kernel<false><<<1, 1, 0, (cudaStream_t) stream>>>(buf, i);
-}
 
 namespace {
 __global__ void copy_rows_strided_kernel(float4* __restrict__ dst, const float4* __restrict__ src, long long rows,

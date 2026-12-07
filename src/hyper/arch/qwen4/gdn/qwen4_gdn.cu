@@ -25,7 +25,7 @@
 #include "qwen4_gdn.hpp"
 #include "model/qwen4_math.hpp"
 
-#include "hyper/kernels/native_mmvq.hpp"
+#include "kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 

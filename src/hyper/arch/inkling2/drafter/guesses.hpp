@@ -16,7 +16,7 @@
 // Nothing here knows the model or the engine.
 #pragma once
 
-#include "hyper/spec/draft_policy.hpp"
+#include "spec/draft_policy.hpp"
 
 #include <algorithm>
 #include <cstdio>

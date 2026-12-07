@@ -4,9 +4,9 @@
 
 #include "runtime/meta_policy.hpp"
 #include "runtime/runtime.hpp"
-#include "hyper/hyper/fwht.hpp"
-#include "hyper/hyper/kernels.hpp"
-#include "hyper/kernels/native_mmvq.hpp"
+#include "kernels/fwht.hpp"
+#include "kernels/kernels.hpp"
+#include "kernels/native_mmvq.hpp"
 
 #include <algorithm>
 #include <cmath>

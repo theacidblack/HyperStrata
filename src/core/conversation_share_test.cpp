@@ -5,7 +5,7 @@
 // Windows, MoveFileExW(REPLACE_EXISTING) needs every open handle on the target to allow delete:
 // before the FILE_SHARE_DELETE fix this publish failed with a sharing violation.  POSIX rename
 // already replaced an open name, so the test holds there too.
-#include "hyper/core/conversation_file.hpp"
+#include "hyper/host/conversation_file.hpp"
 
 #include <chrono>
 #include <cstdio>

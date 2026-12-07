@@ -3,7 +3,7 @@
 // must be the same.
 //
 // usage: hyper_gemm_small_test   (exit 0: every output the same)
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/kernels.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>

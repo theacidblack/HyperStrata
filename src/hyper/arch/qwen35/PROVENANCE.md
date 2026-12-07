@@ -28,7 +28,7 @@ inherited surface in the engine and the first rewrite target in P2. Each keeps i
 
 The engine calls `hyper::core::SessionHasher`, `SessionIdentityBuilder`,
 `session_error_name` and `available_host_bytes`, defined in
-`src/core/conversation_file.cpp` and `src/core/conversation_memory.cpp`, which the
+`src/hyper/host/conversation_file.cpp` and `src/hyper/host/conversation_memory.cpp`, which the
 `hyper` executable compiles. Conversation storage is a shell/server responsibility, so
 this call is recorded as debt, not as engine ownership.
 

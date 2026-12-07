@@ -7,7 +7,7 @@
 //   3. store_q8_at with a ring: two rows written from a device `at` land at (*at + r) % ring and equal what plain
 //      store_q8 writes from the same position.
 // Exit 0 prints "hyper_kv_q8_test: PASS"; any failed assertion prints the offending index and values and exits 1.
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

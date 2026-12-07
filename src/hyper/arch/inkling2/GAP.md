@@ -72,7 +72,7 @@ dropped before an executable can link both the unit and the parent's
   this folder are not compiled by the milestone build; wave 2 forks them into
   `hyper_<arch>` and drops the shared hyper libraries. There is no `fattn.cu` here.
   A fork also needs `ggml-cuda/quantize.cu`, `ggml-cuda/template-instances/mmq-instance-{mxfp4,nvfp4}.cu`
-  and `src/prefill/ggml_cuda_host.cu` copied here and wrapped, or the link fails
+  and `src/hyper/host/ggml_cuda_host.cu` copied here and wrapped, or the link fails
   (tried and reverted 2026-12-07).
 - A load test with this container's model through `hyper_multi` passed (see
   `docs/MEMORY.md`).

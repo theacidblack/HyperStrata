@@ -11,9 +11,9 @@
 #include "experts/cpu_experts.hpp"
 #include "kernels/mmq.hpp"
 
-#include "hyper/artifact/gguf_reader.hpp"
-#include "hyper/hyper/kernels.hpp"
-#include "hyper/kernels/native_mmvq.hpp"
+#include "artifact/gguf_reader.hpp"
+#include "kernels/kernels.hpp"
+#include "kernels/native_mmvq.hpp"
 
 #include "ggml.h"
 

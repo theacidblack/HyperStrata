@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <hyper/platform/cpu_relax.hpp>
+#include <platform/cpu_relax.hpp>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>

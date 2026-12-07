@@ -10,7 +10,7 @@
 // Every call enqueues on the given CUDA stream.  Pointers are device pointers.
 #pragma once
 
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/kernels.hpp"
 
 #include <cstddef>
 #include <cstdint>

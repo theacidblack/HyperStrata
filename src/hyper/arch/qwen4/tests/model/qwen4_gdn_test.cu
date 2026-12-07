@@ -9,10 +9,10 @@
 // usage: qwen4_gdn_test   (exit 0: every value within its path's tolerance; exit 77: no card)
 #include "gdn/qwen4_gdn.hpp"
 #include "model/qwen4_math.hpp"
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/kernels.hpp"
 #ifdef HYPER_GDN_MMA_KERNELS
 #include "kernels/gdn_mma.hpp"
-#include "hyper/kernels/gdn_mma_policy.hpp"
+#include "kernels/gdn_mma_policy.hpp"
 #endif
 
 #include <cuda_runtime.h>

@@ -2,7 +2,7 @@
 // streams, the loop controllers, the short convolutions, the clips, the attention and SiTU.  CUDA only for now.
 #pragma once
 
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/kernels.hpp"
 
 #include <cstddef>
 #include <cstdint>

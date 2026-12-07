@@ -1,5 +1,5 @@
 // src/hyper/mmq.cu - see the header.  The kernels are compiled from the llama.cpp checkout the build already takes
-// ggml from; src/prefill/ggml_cuda_host.cu supplies the host symbols of ggml-cuda.cu they use.
+// ggml from; src/hyper/host/ggml_cuda_host.cu supplies the host symbols of ggml-cuda.cu they use.
 #include "mmq.hpp"
 
 #include "common.cuh"

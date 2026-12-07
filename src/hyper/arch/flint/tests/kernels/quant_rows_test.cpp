@@ -7,8 +7,8 @@
 // but has no row is the silent wrong-byte read these checks exist to catch.
 //
 // Exit 0 prints "quant_rows_test: PASS"; any failed check names the type and exits 1.
-#include "hyper/kernels/iq_kernels.hpp"
-#include "hyper/kernels/native_mmvq.hpp"
+#include "kernels/iq_kernels.hpp"
+#include "kernels/native_mmvq.hpp"
 
 #include <cstdio>
 #include <cstdlib>

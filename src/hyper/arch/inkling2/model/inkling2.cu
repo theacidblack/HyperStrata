@@ -7,8 +7,8 @@
 // small fp16 workspace in shared memory before that read, so the lane math is the fp16 lane's.
 #include "inkling2_kernels.hpp"
 
-#include "hyper/hyper/fwht.hpp"
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/fwht.hpp"
+#include "kernels/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

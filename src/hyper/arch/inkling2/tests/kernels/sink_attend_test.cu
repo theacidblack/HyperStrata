@@ -8,7 +8,7 @@
 // attend()'s plain kernels, with the sinks and the ring.
 //
 // usage: hyper_sink_attend_test   (exit 0: every case within 4e-3, the blocks of rows within 1e-4, and no NaN)
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/kernels.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>

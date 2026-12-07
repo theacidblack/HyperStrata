@@ -12,15 +12,15 @@
 #include "vision/vision_registry.hpp"
 #include "kernels/mmq.hpp"
 #include "runtime.hpp"
-#include "hyper/hyper/kernels.hpp"
-#include "hyper/core/batch_rows.hpp"
-#include "hyper/core/family_split.hpp"
-#include "hyper/core/hold_quota.hpp"
-#include "hyper/core/tail_policy.hpp"
-#include "hyper/core/window_budget.hpp"
-#include "hyper/kernels/native_mmvq.hpp"
-#include "hyper/platform/memory.hpp"
-#include "hyper/platform/utf8_path.hpp"
+#include "kernels/kernels.hpp"
+#include "core/batch_rows.hpp"
+#include "core/family_split.hpp"
+#include "core/hold_quota.hpp"
+#include "core/tail_policy.hpp"
+#include "core/window_budget.hpp"
+#include "kernels/native_mmvq.hpp"
+#include "platform/memory.hpp"
+#include "platform/utf8_path.hpp"
 
 #include "ggml.h"
 
@@ -38,7 +38,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
-#include <hyper/platform/cpu_relax.hpp>
+#include <platform/cpu_relax.hpp>
 #include <mutex>
 #include <new>
 #include <numeric>

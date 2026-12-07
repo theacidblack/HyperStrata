@@ -112,7 +112,7 @@ option(HYPER_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
 
 if(HYPER_BUILD_CONVERSATION_TESTS)
   enable_testing()
-  add_executable(conversation_memory_test src/core/conversation_memory_test.cpp src/core/conversation_memory.cpp)
+  add_executable(conversation_memory_test src/core/conversation_memory_test.cpp src/hyper/host/conversation_memory.cpp)
   target_include_directories(conversation_memory_test PRIVATE include)
   add_test(NAME conversation_memory_test COMMAND conversation_memory_test)
   add_executable(glm_conversations_test src/hyper/arch/qwen4/tests/host/conversations_test.cpp src/hyper/arch/qwen4/cache/spill.cpp)
@@ -120,13 +120,13 @@ if(HYPER_BUILD_CONVERSATION_TESTS)
   add_executable(hyper_guesses_test src/hyper/arch/qwen4/tests/host/guesses_test.cpp src/spec/draft_policy.cpp)
   target_include_directories(hyper_guesses_test PRIVATE include)
   add_test(NAME hyper_guesses_test COMMAND hyper_guesses_test)
-  add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
+  add_executable(conversation_file_test src/core/conversation_file_test.cpp src/hyper/host/conversation_file.cpp)
   target_include_directories(conversation_file_test PRIVATE include)
   add_test(NAME conversation_file_test COMMAND conversation_file_test)
   # fixes-engine-runtime item 3: a session is republished while another handle still reads it; the publish must
   # succeed and the reader must keep the bytes it opened.  Windows needs FILE_SHARE_DELETE on the reader and
   # ReplaceFileW (not MoveFileExW) in the publish; POSIX rename already replaces an open name.
-  add_executable(conversation_share_test src/core/conversation_share_test.cpp src/core/conversation_file.cpp)
+  add_executable(conversation_share_test src/core/conversation_share_test.cpp src/hyper/host/conversation_file.cpp)
   target_include_directories(conversation_share_test PRIVATE include)
   add_test(NAME conversation_share_test COMMAND conversation_share_test)
 endif()
@@ -939,7 +939,7 @@ if(HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP)
   # available_host_bytes(): MemAvailable, cgroup limits and the operator's --memory-limit-mib cap on fixture directories
   # - no GPU, no CUDA
   if(HYPER_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/memory_guard_test.cpp")
-    add_executable(memory_guard_test tests/core/memory_guard_test.cpp src/core/conversation_memory.cpp)
+    add_executable(memory_guard_test tests/core/memory_guard_test.cpp src/hyper/host/conversation_memory.cpp)
     target_include_directories(memory_guard_test PRIVATE include)
     add_test(NAME memory_guard_test COMMAND memory_guard_test)
     set_tests_properties(memory_guard_test PROPERTIES TIMEOUT 60)
@@ -2002,10 +2002,17 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
     # for), and ggml's MMQ sources take its native HIP path (vendors/hip.h) instead of the hip_compat headers.
     set_source_files_properties(${_hyper_mmq}/quantize.cu ${_hyper_mmq_instances} PROPERTIES LANGUAGE HIP)
   endif()
+  # S1: the one third-party import an engine names.  An engine lists no ggml path and
+  # links this interface target plus hyper_mmq; the pinned checkout's headers come
+  # through here, never through a per-engine include list.
+  add_library(hyper_llamacpp INTERFACE)
+  target_include_directories(hyper_llamacpp INTERFACE
+    ${_hyper_gg}/include ${_hyper_gg}/src ${_hyper_mmq})
+
   # llama.cpp's CUDA adapter: the prompt quantizer, the MMQ template instances and the
   # host symbols both call.  This is third-party code with global symbols; our MMQ facade
   # (`mmq.cu`, `mmq_nvfp4*.cu`) is compiled per engine, not here.
-  add_library(hyper_mmq STATIC src/prefill/ggml_cuda_host.cu ${_hyper_mmq}/quantize.cu
+  add_library(hyper_mmq STATIC src/hyper/host/ggml_cuda_host.cu ${_hyper_mmq}/quantize.cu
               ${_hyper_mmq_instances})
   target_include_directories(hyper_mmq PRIVATE ${_hyper_gg}/include ${_hyper_gg}/src ${_hyper_mmq}
                                                     ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -2023,11 +2030,13 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
 
   if(HYPER_ENABLE_CUDA)
     target_compile_definitions(hyper_mmq PUBLIC HYPER_GDN_MMA=1)
-    target_link_libraries(hyper_mmq PUBLIC hyper_gdn_mma)
+    # Private: an engine carries its own gdn_mma.cu (S3), so the shared library is
+    # linked only to satisfy the adapter's own test, never the engines.
+    target_link_libraries(hyper_mmq PRIVATE hyper_gdn_mma)
 
     add_executable(hyper_gdn_mma_test src/hyper/gdn_mma_test.cu src/hyper/kernels.cu)
     target_include_directories(hyper_gdn_mma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(hyper_gdn_mma_test PRIVATE hyper_mmq ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target})
+    target_link_libraries(hyper_gdn_mma_test PRIVATE hyper_gdn_mma hyper_mmq ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target})
     add_test(NAME hyper_gdn_mma_test COMMAND hyper_gdn_mma_test)
     set_tests_properties(hyper_gdn_mma_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
@@ -2036,7 +2045,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
   # four-family tree is retired and its sources are gone. The hyper_<arch> libraries are defined
   # below; CMake resolves forward target links at generate time.
   add_executable(hyper src/hyper/shell/main.cpp
-    src/core/conversation_memory.cpp src/core/conversation_file.cpp)
+    src/hyper/host/conversation_memory.cpp src/hyper/host/conversation_file.cpp)
   target_include_directories(hyper PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${_hyper_gpu_include_directories}
@@ -2168,15 +2177,14 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
     # Every engine includes its own headers relative to its root
     # (`#include "model/qwen4.hpp"`), so a file can move module without
     # rewriting a path relative to its old neighbour.
+    # Its own folder heads the list: every copied header (S2) resolves locally.  The only
+    # other project path is the host contract (`hyper/host/`), allowed by the program plan.
+    # No ggml or MMQ path here: hyper_llamacpp carries them.
     target_include_directories(hyper_${_arch} PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/include
       ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_arch}
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
       ${CMAKE_CURRENT_BINARY_DIR}/generated
-      ${_hyper_gg}/include
-      ${_hyper_gg}/src
-      ${_hyper_mmq}
-      ${_hyper_gpu_include_directories}
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/shell)
+      ${_hyper_gpu_include_directories})
     target_compile_definitions(hyper_${_arch} PRIVATE
       HYPER_DEV_ENV_CUDA=1 HYPER_Q6K_EXPERTS=1 HYPER_GDN_MMA=1 HYPER_NVFP4=1)
     if(MSVC)
@@ -2193,7 +2201,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
       target_compile_definitions(hyper_${_arch} PRIVATE HYPER_ENABLE_VISION=1)
       target_link_libraries(hyper_${_arch} PRIVATE mtmd llama)
     endif()
-    target_link_libraries(hyper_${_arch} PRIVATE hyper_mmq hyper_gdn_mma
+    target_link_libraries(hyper_${_arch} PRIVATE hyper_llamacpp hyper_mmq
       ggml-cpu ggml-base ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target}
       ${_hyper_driver} Threads::Threads)
     list(APPEND _hyper_engine_libs hyper_${_arch})
@@ -2304,7 +2312,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
           ${_qs}/tests/kernels/${_t}.cpp
           ${_qs}/kernels/iq_kernels.cu ${_qs}/kernels/native_mmvq.cu
           ${_qs}/kernels/verify_kernels.cu ${_qs}/kernels/mmq.cu ${_qs}/kernels/mmq_nvfp4.cu
-          ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/ggml_cuda_host.cu)
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/host/ggml_cuda_host.cu)
         target_include_directories(${_qeng}_${_t} PRIVATE
           ${CMAKE_CURRENT_SOURCE_DIR}/include ${_qs} ${_qs}/kernels
           ${_hyper_gg}/include ${_hyper_gg}/src ${_hyper_gg}/src/ggml-cuda
@@ -2321,7 +2329,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
           ${_qs}/tests/kernels/${_t}.cu
           ${_qs}/kernels/iq_kernels.cu ${_qs}/kernels/native_mmvq.cu
           ${_qs}/kernels/verify_kernels.cu ${_qs}/kernels/mmq.cu ${_qs}/kernels/mmq_nvfp4.cu
-          ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/ggml_cuda_host.cu)
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/host/ggml_cuda_host.cu)
         target_include_directories(${_qeng}_${_t} PRIVATE
           ${CMAKE_CURRENT_SOURCE_DIR}/include ${_qs} ${_qs}/kernels
           ${_hyper_gg}/include ${_hyper_gg}/src ${_hyper_gg}/src/ggml-cuda
@@ -2338,7 +2346,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
           ${_qs}/tests/kernels/${_t}.cpp
           ${_qs}/kernels/iq_kernels.cu ${_qs}/kernels/native_mmvq.cu
           ${_qs}/kernels/verify_kernels.cu ${_qs}/kernels/mmq.cu ${_qs}/kernels/mmq_nvfp4.cu
-          ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/ggml_cuda_host.cu)
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/host/ggml_cuda_host.cu)
         target_include_directories(${_qeng}_${_t} PRIVATE
           ${CMAKE_CURRENT_SOURCE_DIR}/include ${_qs} ${_qs}/kernels
           ${_hyper_gg}/include ${_hyper_gg}/src ${_hyper_gg}/src/ggml-cuda

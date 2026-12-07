@@ -1,7 +1,7 @@
 #pragma once
 
-#include "hyper/core/conversation_cache.hpp"
-#include "hyper/core/conversation_file.hpp"
+#include "hyper/host/conversation_cache.hpp"
+#include "hyper/host/conversation_file.hpp"
 #include "hyper/core/layer.hpp"
 #include "hyper/core/session.hpp"
 

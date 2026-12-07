@@ -38,7 +38,7 @@ A file whose header names llama.cpp or ggml must be listed here;
 
 ## prefill adapters
 
-- `src/prefill/ggml_cuda_host.cu`
+- `src/hyper/host/ggml_cuda_host.cu`
 
 ## qwen4
 
@@ -158,3 +158,42 @@ A file whose header names llama.cpp or ggml must be listed here;
 - `tests/core/qwen4_hc_math_test.cpp`
 - `tests/core/qwen4_mtp_test.cpp`
 - `tools/vision/hyper_vision.cpp`
+
+## engine copies of recorded headers (S2, 2026-12-07)
+
+Each engine owns its own copy of the shared header closure. These copies keep the recorded
+upstream origin of their shared header byte for byte; they are listed again so the record
+names every path a derived line compiles from.
+
+- `src/hyper/arch/qwen4/kernels/dp4a.hpp`
+- `src/hyper/arch/qwen4/kernels/iq_kernels.hpp`
+- `src/hyper/arch/qwen4/kernels/kernels.hpp`
+- `src/hyper/arch/qwen4/kernels/native_mmvq.hpp`
+- `src/hyper/arch/qwen4/kernels/pdl.hpp`
+- `src/hyper/arch/qwen35/kernels/dp4a.hpp`
+- `src/hyper/arch/qwen35/kernels/iq_kernels.hpp`
+- `src/hyper/arch/qwen35/kernels/kernels.hpp`
+- `src/hyper/arch/qwen35/kernels/native_mmvq.hpp`
+- `src/hyper/arch/qwen35/kernels/pdl.hpp`
+- `src/hyper/arch/inkling2/kernels/dp4a.hpp`
+- `src/hyper/arch/inkling2/kernels/iq_kernels.hpp`
+- `src/hyper/arch/inkling2/kernels/kernels.hpp`
+- `src/hyper/arch/inkling2/kernels/native_mmvq.hpp`
+- `src/hyper/arch/inkling2/kernels/pdl.hpp`
+- `src/hyper/arch/flint/kernels/dp4a.hpp`
+- `src/hyper/arch/flint/kernels/iq_kernels.hpp`
+- `src/hyper/arch/flint/kernels/kernels.hpp`
+- `src/hyper/arch/flint/kernels/native_mmvq.hpp`
+- `src/hyper/arch/flint/kernels/pdl.hpp`
+- `src/hyper/arch/qwen4/kernels/q8_1_finite.hpp`
+- `src/hyper/arch/qwen4/shell/prelude.hpp`
+- `src/hyper/arch/qwen4/spec/draft_policy.hpp`
+- `src/hyper/arch/qwen35/kernels/q8_1_finite.hpp`
+- `src/hyper/arch/qwen35/shell/prelude.hpp`
+- `src/hyper/arch/qwen35/spec/draft_policy.hpp`
+- `src/hyper/arch/inkling2/kernels/q8_1_finite.hpp`
+- `src/hyper/arch/inkling2/shell/prelude.hpp`
+- `src/hyper/arch/inkling2/spec/draft_policy.hpp`
+- `src/hyper/arch/flint/kernels/q8_1_finite.hpp`
+- `src/hyper/arch/flint/shell/prelude.hpp`
+- `src/hyper/arch/flint/spec/draft_policy.hpp`

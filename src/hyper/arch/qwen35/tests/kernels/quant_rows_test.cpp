@@ -22,8 +22,8 @@
 //
 // Needs no card and no CUDA context.
 
-#include "hyper/kernels/iq_kernels.hpp"
-#include "hyper/kernels/native_mmvq.hpp"
+#include "kernels/iq_kernels.hpp"
+#include "kernels/native_mmvq.hpp"
 
 #include <cstddef>
 #include <cstdint>

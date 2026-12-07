@@ -8,7 +8,7 @@ The check has three parts:
 
 1. Legacy modules.  Live files and the CMake target chain of `hyper` must not use
    hyper_prefill, src/prefill, src/program, hyper_engine, src/qwen35, hyper_qwen35 or
-   tools/hip.  src/prefill/ggml_cuda_host.cu is the one allowed exception: the live
+   tools/hip.  src/hyper/host/ggml_cuda_host.cu is the one allowed exception: the live
    hyper_mmq library compiles it for ggml-cuda's host symbols.
 
 2. Unported architectures.  The engine runs four architectures only: qwen35moe (alias
@@ -57,7 +57,7 @@ LEGACY_MODULES = (
     ("tools/hip", re.compile(r"tools[\\/]hip\b")),
 )
 # the one src/prefill file the live path compiles, through hyper_mmq
-LEGACY_FILES_ALLOWED = {"src/prefill/ggml_cuda_host.cu"}
+LEGACY_FILES_ALLOWED = {"src/hyper/host/ggml_cuda_host.cu"}
 LEGACY_TARGETS = {"hyper_prefill", "hyper_engine", "hyper_qwen35", "hyper_mmq", "hyper_kq"}
 # a CMake target definition or link line for these is not a shipped-path break
 LIVE_CMAKE_ROOT = "hyper"

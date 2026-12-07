@@ -7,7 +7,7 @@
 // needs no file and no card.  The loader (model/flint.cpp) and the CLI (runtime/main.cpp) are the only callers.
 #pragma once
 
-#include "hyper/artifact/gguf_reader.hpp"
+#include "artifact/gguf_reader.hpp"
 
 #include <cstddef>
 #include <cstdint>

@@ -7,7 +7,7 @@
 //
 // Needs a card; exits 77 without one, as the other card tests do.
 
-#include "hyper/hyper/fwht.hpp"
+#include "kernels/fwht.hpp"
 
 #include <cuda_runtime.h>
 

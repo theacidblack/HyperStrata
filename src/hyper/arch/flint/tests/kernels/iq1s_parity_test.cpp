@@ -6,7 +6,7 @@
 // silently wrong.
 //
 // Needs a card (iq_dequant_f32 / iq_mmvq are CUDA calls); no model.  Exit 0 prints "iq1s_parity_test: PASS".
-#include "hyper/kernels/iq_kernels.hpp"
+#include "kernels/iq_kernels.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP

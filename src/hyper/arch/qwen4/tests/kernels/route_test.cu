@@ -5,7 +5,7 @@
 // scores, and some tokens whose top scores tie.
 //
 // usage: hyper_route_test   (exit 0: every pick the same and every weight close)
-#include "hyper/hyper/kernels.hpp"
+#include "kernels/kernels.hpp"
 
 #include <cuda_runtime.h>
 

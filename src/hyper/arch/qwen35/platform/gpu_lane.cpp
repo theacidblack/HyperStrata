@@ -1,5 +1,5 @@
 // src/hyper/arch/qwen35/platform/gpu_lane.cpp - the lane table.  Sources for every number: RAW/audit/gpu-hw-2026-11-30/.
-#include "hyper/core/gpu_lane.hpp"
+#include "core/gpu_lane.hpp"
 
 #include <cstdio>
 #include <string>

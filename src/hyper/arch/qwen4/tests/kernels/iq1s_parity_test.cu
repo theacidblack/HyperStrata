@@ -8,7 +8,7 @@
 //
 // Needs a card; skips 77 with a printed reason when there is none or when IQ1_S is not routed here.
 
-#include "hyper/kernels/iq_kernels.hpp"
+#include "kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
 

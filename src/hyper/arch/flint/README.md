@@ -19,7 +19,7 @@ in `CMakeLists.txt` is the build entry.
 | --- | --- |
 | `runtime/` | the host frame: `main.cpp`, `engine.cpp`/`.hpp`, `runtime.hpp`, the CLI and environment helpers, `dev_*` |
 | `model/` | `flint.cpp`, this unit's layers |
-| `kernels/` | the CUDA primitives: `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `fused_gr.cu`, the `.cuh` helpers and the `gdn_mma*` headers |
+| `kernels/` | the CUDA primitives: `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `gdn_mma.cu`, the `.cuh` helpers and the `gdn_mma*` headers |
 | `experts/`, `cache/`, `drafter/`, `platform/`, `vision/` | the expert, conversation-store, drafter, device/memory and vision modules |
 | `tests/kernels/`, `tests/host/`, `tests/bench/`, `tests/manual/` | the tests, benches and parity tools |
 | `flint.hpp` | the unit's header, at the folder root |

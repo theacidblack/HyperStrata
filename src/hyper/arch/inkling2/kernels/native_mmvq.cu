@@ -23,18 +23,18 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include "hyper/kernels/native_mmvq.hpp"
-#include "hyper/kernels/dp4a.hpp"
-#include "hyper/kernels/q8_1_finite.hpp"
-#include "hyper/kernels/iq_kernels.hpp"
-#include "hyper/kernels/gfx_arch.hpp"
-#include "hyper/core/sm75_series.hpp"
+#include "kernels/native_mmvq.hpp"
+#include "kernels/dp4a.hpp"
+#include "kernels/q8_1_finite.hpp"
+#include "kernels/iq_kernels.hpp"
+#include "kernels/gfx_arch.hpp"
+#include "core/sm75_series.hpp"
 #include "s26_tsum.cuh"
 #include "slots.cuh"
 #if !defined(__HIPCC__)
 #include "q8_1_il.cuh"
 #endif
-#include "hyper/kernels/pdl.hpp"
+#include "kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

@@ -13,7 +13,7 @@ docs and `BUILD.txt`. `CMakeLists.txt` makes 84 entries. 21 sources are compiled
 | `flint.hpp` | the unit's header, at the folder root |
 | `runtime/` | host frame: `main.cpp`, `engine.cpp`/`.hpp`, `runtime.hpp`, the CLI and environment helpers, `dev_*`, `subsystem_log.hpp`, `resident_gate.hpp` |
 | `model/` | `flint.cpp`, the unit's layers |
-| `kernels/` | the CUDA primitives: `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `fused_gr.cu`, the `.cuh` helpers and the `gdn_mma*` headers |
+| `kernels/` | the CUDA primitives: `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `gdn_mma.cu`, the `.cuh` helpers and the `gdn_mma*` headers |
 | `experts/` | `cpu_experts.*`, `expert_hint.hpp`, `stage_copy.hpp`, `stage_plan.hpp` |
 | `cache/` | `conversations.hpp`, `spill.cpp`/`.hpp` |
 | `drafter/` | `draft_policy.cpp`, `suffix_drafter.cpp`, `guesses.hpp` |
@@ -99,7 +99,7 @@ primitives. In the current milestone the parent compiles each once, in
 `cache/spill.cpp`, `vision/vision.cpp`, `platform/gpu_lane.cpp`, `platform/memory.cpp`,
 `drafter/draft_policy.cpp`, `drafter/suffix_drafter.cpp`, `kernels/kernels.cu`,
 `kernels/fwht.cu`, `kernels/mmq.cu`, `kernels/mmq_nvfp4.cu`,
-`kernels/mmq_nvfp4_halves.cu`, `kernels/native_mmvq.cu`, `kernels/fused_gr.cu`,
+`kernels/mmq_nvfp4_halves.cu`, `kernels/native_mmvq.cu`, `kernels/gdn_mma.cu`,
 `platform/device.cu`.
 
 ## 6. Notes

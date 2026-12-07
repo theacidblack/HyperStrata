@@ -9,7 +9,7 @@
 #include <cstring>
 #include <string>
 
-namespace strata::test {
+namespace hyper::test {
 
 inline int checks = 0;
 inline int failures = 0;
@@ -66,4 +66,4 @@ inline int report(const char* suite) {
     return 1;
 }
 
-}  // namespace strata::test
+}  // namespace hyper::test

@@ -7,8 +7,10 @@
 #include "gguf_fixture.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -25,7 +27,7 @@ struct TempDir {
     fs::path path;
     TempDir() {
         path = fs::temp_directory_path() /
-               ("strata-gguf-geometry-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+               ("hyper-gguf-geometry-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(path);
     }
     ~TempDir() {
@@ -67,13 +69,13 @@ std::string guard_of(const fs::path& dir, const std::vector<fixture::Kv>& kv) {
     static int n = 0;
     const fs::path p = dir / ("m" + std::to_string(n++) + ".gguf");
     fixture::write(p, kv, {});
-    return strata::check_architecture(strata::GgufFile(p.string()));
+    return hyper::check_architecture(hyper::GgufFile(p.string()));
 }
 
 int real_model(const std::string& shard) {
     try {
-        const strata::GgufFile f(shard);
-        const std::string err = strata::check_architecture(f);
+        const hyper::GgufFile f(shard);
+        const std::string err = hyper::check_architecture(f);
         std::printf("  architecture guard: %s\n", err.empty() ? "ok" : err.c_str());
         return err.empty() ? 0 : 1;
     } catch (const std::exception& e) {
@@ -90,7 +92,7 @@ int main(int argc, char** argv) {
     {
         const std::string err = guard_of(d.path, qwen36_keys());
         check(err.empty(), "a complete qwen35moe file passes the guard" + (err.empty() ? "" : ": " + err));
-        check(strata::check_engine_architecture(strata::GgufFile((d.path / "m0.gguf").string()))
+        check(hyper::check_engine_architecture(hyper::GgufFile((d.path / "m0.gguf").string()))
                   .find("does not run it yet") != std::string::npos,
               "the engine guard names the recognised family it does not run");
     }
@@ -115,6 +117,28 @@ int main(int argc, char** argv) {
             if (it->key == "qwen35moe.nextn_predict_layers") { it->u = 41; break; }
         const std::string mtp = guard_of(d.path, bad);
         check(has(mtp, "nextn_predict_layers is not smaller"), "MTP layers at the block count are refused");
+    }
+    {
+        // Big-endian writers store the magic and the version first-byte-most-significant.  Both are
+        // real files in the wild; the refusal must name the endianness, not "bad magic" or a comic v.
+        auto raw = [&](const char* name, const std::vector<uint8_t>& bytes) {
+            const fs::path p = d.path / name;
+            std::ofstream f(p, std::ios::binary | std::ios::trunc);
+            f.write((const char*) bytes.data(), (std::streamsize) bytes.size());
+            std::string why;
+            try { hyper::GgufFile g(p.string()); }
+            catch (const std::exception& e) { why = e.what(); }
+            return why;
+        };
+        const std::string be_magic = raw("be-magic.gguf", {0x46, 0x55, 0x47, 0x47, 0, 0, 0, 3});
+        check(has(be_magic, "big-endian") && has(be_magic, "little-endian"),
+              "a big-endian magic is refused as big-endian, not as a bad magic");
+        const std::string be_version = raw("be-version.gguf", {0x47, 0x47, 0x55, 0x46, 0, 0, 0, 3});
+        check(has(be_version, "big-endian") && has(be_version, "little-endian"),
+              "a little-endian magic with a big-endian version is refused as big-endian");
+        const std::string bad_version = raw("v2.gguf", {0x47, 0x47, 0x55, 0x46, 2, 0, 0, 0});
+        check(has(bad_version, "v2") && !has(bad_version, "big-endian"),
+              "a real v2 file still reports its version, not an endian guess");
     }
     std::printf(g_fail ? "gguf_geometry_test: %d FAILED\n" : "gguf_geometry_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;

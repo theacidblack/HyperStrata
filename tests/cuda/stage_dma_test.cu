@@ -50,8 +50,8 @@ int fill_chunk(const Shape& s, const std::vector<uint8_t>& pool, int c, int j0, 
     int copies = 0;
     for (int j = 0; j < c; ++j) {
         const int e = j0 + j;
-        strata::poly::StagePiece p[3];
-        const int n = strata::poly::stage_pieces(pooled, ab, (size_t) j, (size_t) c, s.step, s.gu2, s.gu_bytes,
+        hyper::StagePiece p[3];
+        const int n = hyper::stage_pieces(pooled, ab, (size_t) j, (size_t) c, s.step, s.gu2, s.gu_bytes,
                                                  s.u_bytes, s.d_bytes, p);
         for (int k = 0; k < n; ++k) {
             if (p[k].dst + p[k].bytes > chunk) return -1;   // (b): never past the chunk
@@ -108,8 +108,8 @@ int main() {
     check(copies >= 0, "(b) every copy of the call lies inside the chunk");
     size_t issued = 0;
     for (int j = 0; j < kChunkExperts; ++j) {
-        strata::poly::StagePiece p[3];
-        const int n = strata::poly::stage_pieces(true, true, (size_t) j, (size_t) kChunkExperts, s.step, s.gu2,
+        hyper::StagePiece p[3];
+        const int n = hyper::stage_pieces(true, true, (size_t) j, (size_t) kChunkExperts, s.step, s.gu2,
                                                  s.gu_bytes, s.u_bytes, s.d_bytes, p);
         for (int k = 0; k < n; ++k) issued += p[k].bytes;
     }
@@ -135,9 +135,9 @@ int main() {
     check(wrong == 0, "(c) every staged gate|up byte is the expert's own");
 
     // ---- second call: the same layer and the same experts are this call's, so nothing is copied
-    const bool keep = strata::poly::stage_keeps(true, 3, 3, true, false, 1.0, 100.0);
+    const bool keep = hyper::stage_keeps(true, 3, 3, true, false, 1.0, 100.0);
     check(keep, "(a) the same layer's same expert set is kept");
-    check(!strata::poly::stage_keeps(true, 3, 4, true, false, 1.0, 100.0), "(a) another layer's set is not kept");
+    check(!hyper::stage_keeps(true, 3, 4, true, false, 1.0, 100.0), "(a) another layer's set is not kept");
 
     std::vector<uint8_t> before(chunk, 0);
     cudaMemcpy(before.data(), d, chunk, cudaMemcpyDeviceToHost);

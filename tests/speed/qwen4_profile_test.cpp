@@ -32,16 +32,16 @@ bool has(const std::string& s, const char* part) { return s.find(part) != std::s
 }  // namespace
 
 int main() {
-    using namespace strata::poly::qwen4;
-    using strata::test::check;
-    using strata::test::check_near;
+    using namespace hyper::qwen4;
+    using hyper::test::check;
+    using hyper::test::check_near;
 
     // 1. The gate.  Unset, empty and "0" are off; any other value is on.  The profile never arms itself.
-    check(!profile_gate(nullptr), "a missing STRATA_QWEN4_PROFILE is off");
-    check(!profile_gate(""), "an empty STRATA_QWEN4_PROFILE is off");
-    check(!profile_gate("0"), "STRATA_QWEN4_PROFILE=0 is off");
-    check(profile_gate("1"), "STRATA_QWEN4_PROFILE=1 is on");
-    check(profile_gate("all"), "STRATA_QWEN4_PROFILE=all is on");
+    check(!profile_gate(nullptr), "a missing HYPER_QWEN4_PROFILE is off");
+    check(!profile_gate(""), "an empty HYPER_QWEN4_PROFILE is off");
+    check(!profile_gate("0"), "HYPER_QWEN4_PROFILE=0 is off");
+    check(profile_gate("1"), "HYPER_QWEN4_PROFILE=1 is on");
+    check(profile_gate("all"), "HYPER_QWEN4_PROFILE=all is on");
 
     // 2. Every bucket has a name, and the names are unique: a report line can be read without a key.
     for (int i = 0; i < kStageCount; ++i) {
@@ -112,9 +112,9 @@ int main() {
           "the unit scopes the branch and marks the expert gap");
     check(has(unit, "Stage::PleGather") && has(unit, "Stage::PleKernels"), "the unit scopes the PLE halves");
     check(has(unit, "prof.set_experts(") && has(unit, "prof.add_ple("), "the unit hands the counters in");
-    check(has(impl, "STRATA_QWEN4_PROFILE") && has(impl, "profile_gate("), "the implementation reads the gate");
+    check(has(impl, "HYPER_QWEN4_PROFILE") && has(impl, "profile_gate("), "the implementation reads the gate");
     check(!has(impl, "on_ = true"), "the implementation never arms itself");
     check(has(impl, "wants(n)") || has(impl, "p.wants(n)"), "a scope asks the gate before it records");
 
-    return strata::test::report("qwen4_profile_test");
+    return hyper::test::report("qwen4_profile_test");
 }

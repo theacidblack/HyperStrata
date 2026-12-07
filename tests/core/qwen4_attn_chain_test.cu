@@ -10,8 +10,8 @@
 //
 // Needs a card; prints SKIP and exits 0 without one.
 #include "qwen4_attn_chain.hpp"
-#include "strata/hyper/kernels.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "hyper/hyper/kernels.hpp"
+#include "hyper/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -23,7 +23,7 @@
 #include <random>
 #include <vector>
 
-using namespace strata::poly;
+using namespace hyper;
 
 namespace {
 
@@ -165,7 +165,7 @@ void gate_case(std::mt19937& g, int rows) {
     ck(cudaMemcpy(dgate, gate.data(), sizeof(float) * gate.size(), cudaMemcpyHostToDevice), "gate");
 
     mul_sigmoid(datt_old, dgate, dim, groups, g_stride, false, nullptr);
-    strata::kernels::native_quantize_q8_1(datt_old, dq8_old, dim * groups, 1, nullptr);
+    hyper::kernels::native_quantize_q8_1(datt_old, dq8_old, dim * groups, 1, nullptr);
     qwen4::attn_gate_mul_q8(datt_new, dgate, dq8_new, dim, groups, g_stride, false, nullptr);
     ck(cudaGetLastError(), "gate pair");
     ck(cudaDeviceSynchronize(), "gate pair");

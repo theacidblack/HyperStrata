@@ -3,7 +3,7 @@
 A decoded token touches 64 KiB of the PLE table, about five pages from disk, and the gather pays the
 demand faults on the compute thread (2.0 ms a token, 10-11% of wall at 54 t/s).  The token is known
 before the block's guesses, so `Engine::prefetch_token()` gives the unit that moment to queue the
-read; the guess covers it.  The arm is advisory and `STRATA_PLE_PREFETCH_DECODE=0` is the control.
+read; the guess covers it.  The arm is advisory and `HYPER_PLE_PREFETCH_DECODE=0` is the control.
 
 Source-shape test, no card and no model.  It fails when the call is removed, when the Qwen4 reply is
 reverted, or when another arch starts overriding the hook.
@@ -41,7 +41,7 @@ def main() -> int:
             "the reply queues the row's pages on the pool")
     s.check("ring_tok(p0 - 1)" in qwen4_cpp and "ring_tok(p0 - 2)" in qwen4_cpp,
             "the row hash uses the position ring's two predecessors")
-    s.check("STRATA_PLE_PREFETCH_DECODE" in qwen4_cpp,
+    s.check("HYPER_PLE_PREFETCH_DECODE" in qwen4_cpp,
             "the same-binary control arm exists and is opt-in")
 
     # The decode loop calls it once the token is chosen and before the guessers run.

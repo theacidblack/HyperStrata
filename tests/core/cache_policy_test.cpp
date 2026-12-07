@@ -9,8 +9,8 @@
 
 namespace {
 
-using strata::test::check;
-using strata::poly::cache_after_answer_enabled;
+using hyper::test::check;
+using hyper::cache_after_answer_enabled;
 
 }  // namespace
 
@@ -24,5 +24,5 @@ int main() {
     check(!cache_after_answer_enabled("off"), "=off is off");
     check(!cache_after_answer_enabled("False"), "=False is off");
     check(!cache_after_answer_enabled("no"), "=no is off");
-    return strata::test::report("cache_policy_test");
+    return hyper::test::report("cache_policy_test");
 }

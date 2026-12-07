@@ -13,7 +13,7 @@
 //
 // Needs a card; prints SKIP and returns 0 without one.  No model file, no driver beyond the CUDA runtime.
 #include "hyper_connections/qwen4_hc.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "hyper/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -23,7 +23,7 @@
 #include <cstring>
 #include <vector>
 
-namespace q4 = strata::poly::qwen4;
+namespace q4 = hyper::qwen4;
 
 namespace {
 
@@ -134,7 +134,7 @@ int main() {
 
         // Composed old path for hc_mean_q8: the mean, then a separate quantization of h0.
         q4::hc_mean(gate_d, xh_in_d, h0_old_d, hc, e, rows, (void*) stream);
-        strata::kernels::native_quantize_q8_1(h0_old_d, q_h0_old_d, e * rows, 1, (void*) stream);
+        hyper::kernels::native_quantize_q8_1(h0_old_d, q_h0_old_d, e * rows, 1, (void*) stream);
         // Fused call under test.
         q4::hc_mean_q8(gate_d, xh_in_d, h0_new_d, q_h0_new_d, hc, e, rows, (void*) stream);
         CUDA_TRY("hc_mean_q8 launches");
@@ -142,7 +142,7 @@ int main() {
         // Composed old path for hc_combine_norm_q8: write-back, norm, then a separate quantization of xh.
         q4::hc_combine(r_old_d, h_d, b_d, hc, e, rows, (void*) stream);
         q4::hc_norm(r_old_d, gamma_d, xh_old_d, hc, e, rows, eps, (void*) stream);
-        strata::kernels::native_quantize_q8_1(xh_old_d, q_xh_old_d, e * rows * hc, 1, (void*) stream);
+        hyper::kernels::native_quantize_q8_1(xh_old_d, q_xh_old_d, e * rows * hc, 1, (void*) stream);
         // Fused call under test.
         const bool launched = q4::hc_combine_norm_q8(r_new_d, h_d, b_d, gamma_d, xh_new_d, q_xh_new_d, hc, e, rows,
                                                      eps, (void*) stream);
@@ -240,7 +240,7 @@ int main() {
         }
 
         q4::hc_mean(gate_d, xh_d, h0_old_d, hc, e, rows, (void*) s);
-        strata::kernels::native_quantize_q8_1(h0_old_d, q_old_d, e * rows, 1, (void*) s);
+        hyper::kernels::native_quantize_q8_1(h0_old_d, q_old_d, e * rows, 1, (void*) s);
         q4::hc_mean_q8(gate_d, xh_d, h0_new_d, q_new_d, hc, e, rows, (void*) s);
 
         std::vector<float> h0_old(std::size_t(1) << 22), h0_new(std::size_t(1) << 22);

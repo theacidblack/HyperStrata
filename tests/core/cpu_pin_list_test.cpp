@@ -32,13 +32,13 @@ V cpus(int n) {
 
 bool parse(const std::string& spec, const V& available, V& out) {
     std::string why;
-    return strata::hostcli::parse_cpu_pin(spec, available, out, &why);
+    return hyper::hostcli::parse_cpu_pin(spec, available, out, &why);
 }
 
 bool refused(const std::string& spec, const V& available) {
     V out;
     std::string why;
-    const bool ok = strata::hostcli::parse_cpu_pin(spec, available, out, &why);
+    const bool ok = hyper::hostcli::parse_cpu_pin(spec, available, out, &why);
     return !ok && out.empty() && !why.empty();
 }
 
@@ -95,18 +95,18 @@ void test_never_widen() {
     const V allowed{0, 2, 4, 6};
     std::string why;
     V inside{0, 4};
-    check(strata::hostcli::narrow_to_allowed(allowed, inside, &why) && inside == (V{0, 4}),
+    check(hyper::hostcli::narrow_to_allowed(allowed, inside, &why) && inside == (V{0, 4}),
           "a chosen list inside the allowed set is kept");
     V outside{0, 4, 5};
     why.clear();
-    check(!strata::hostcli::narrow_to_allowed(allowed, outside, &why) && outside.empty() && !why.empty(),
+    check(!hyper::hostcli::narrow_to_allowed(allowed, outside, &why) && outside.empty() && !why.empty(),
           "a chosen processor outside the allowed set refuses the whole list");
     V superset{0, 2, 4, 6, 8};
     why.clear();
-    check(!strata::hostcli::narrow_to_allowed(allowed, superset, &why) && superset.empty(),
+    check(!hyper::hostcli::narrow_to_allowed(allowed, superset, &why) && superset.empty(),
           "a superset of the allowed set is refused, never widened");
     V empty;
-    check(strata::hostcli::narrow_to_allowed(allowed, empty, &why) && empty.empty(),
+    check(hyper::hostcli::narrow_to_allowed(allowed, empty, &why) && empty.empty(),
           "an empty choice stays empty");
 }
 

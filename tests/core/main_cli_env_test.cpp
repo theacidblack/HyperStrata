@@ -1,7 +1,7 @@
 // tests/core/main_cli_env_test.cpp - the two Qwen4 knobs main.cpp writes to the environment.
 //
-// --ple-cache-mb and --qsa-top are the command-line form of STRATA_QWEN4_PLE_CACHE_MB and
-// STRATA_QWEN4_QSA_TOP.  The parser helper is host-only and carries no GPU, no model and no engine.
+// --ple-cache-mb and --qsa-top are the command-line form of HYPER_QWEN4_PLE_CACHE_MB and
+// HYPER_QWEN4_QSA_TOP.  The parser helper is host-only and carries no GPU, no model and no engine.
 // These checks pin the meaning: a count 0 or more, the exact variable, last one wins, and an absent
 // flag touches nothing.  A revert to plain atoi() would accept "-1" and "abc" and fail here.
 #include "runtime/main_cli_env.hpp"
@@ -10,7 +10,7 @@
 #include <cstdlib>
 #include <string>
 
-namespace cli = strata::hostcli;
+namespace cli = hyper::hostcli;
 
 namespace {
 
@@ -46,8 +46,8 @@ void clear_var(const char* key) {
 }  // namespace
 
 int main() {
-    const char* kPle = "STRATA_QWEN4_PLE_CACHE_MB";
-    const char* kTop = "STRATA_QWEN4_QSA_TOP";
+    const char* kPle = "HYPER_QWEN4_PLE_CACHE_MB";
+    const char* kTop = "HYPER_QWEN4_QSA_TOP";
     const std::string ple_before = var(kPle), top_before = var(kTop);
 
     // An absent flag is not a zero: both variables keep exactly what the shell had.
@@ -60,9 +60,9 @@ int main() {
     // The flag writes the variable the unit reads, before the engine is created.
     std::string err;
     check(cli::apply_count_env("--ple-cache-mb", "256", kPle, &err) == 0, "--ple-cache-mb 256 is accepted");
-    check(var(kPle) == "256", "--ple-cache-mb writes STRATA_QWEN4_PLE_CACHE_MB");
+    check(var(kPle) == "256", "--ple-cache-mb writes HYPER_QWEN4_PLE_CACHE_MB");
     check(cli::apply_count_env("--qsa-top", "512", kTop, &err) == 0, "--qsa-top 512 is accepted");
-    check(var(kTop) == "512", "--qsa-top writes STRATA_QWEN4_QSA_TOP");
+    check(var(kTop) == "512", "--qsa-top writes HYPER_QWEN4_QSA_TOP");
 
     // A repeat is one behaviour: the last value wins, as a shell line would.
     check(cli::apply_count_env("--ple-cache-mb", "111", kPle, &err) == 0, "a first value is accepted");

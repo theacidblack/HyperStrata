@@ -59,8 +59,8 @@ int main() {
     std::printf("qwen4_block_batch_test\n");
 
     // 1. The refusal is gone; the gate stays in one place.
-    check(strata::poly::qwen4::batch_mtp_problem(false).empty(), "no refusal without --batch-mtp");
-    check(strata::poly::qwen4::batch_mtp_problem(true).empty(),
+    check(hyper::qwen4::batch_mtp_problem(false).empty(), "no refusal without --batch-mtp");
+    check(hyper::qwen4::batch_mtp_problem(true).empty(),
           "--batch-mtp is accepted: block 40's attention takes n rows");
     const std::string cpp = read_source("model/qwen4.cpp");
     const std::string hpp = read_source("qwen4.hpp");

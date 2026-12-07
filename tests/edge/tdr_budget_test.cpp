@@ -6,11 +6,11 @@
 // card's peak, because the point is to catch a change that makes a launch long, not to predict a
 // speed number.
 #include "../lib/check.hpp"
-#include "strata/core/gpu_lane.hpp"
+#include "hyper/core/gpu_lane.hpp"
 
 #include <cstdio>
 
-using namespace strata::test;
+using namespace hyper::test;
 
 namespace {
 
@@ -50,7 +50,7 @@ constexpr double kBudget = 1.5;   // the margin the engine keeps below the watch
 
 int main() {
     int n = 0;
-    const strata::core::GpuLane* lanes = strata::core::gpu_lanes(&n);
+    const hyper::core::GpuLane* lanes = hyper::core::gpu_lanes(&n);
 
     // The read batch every launcher ships: 2048 tokens a launch.  It must clear the watchdog on
     // every lane, with the margin.

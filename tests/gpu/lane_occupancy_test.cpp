@@ -3,12 +3,12 @@
 // The failure this prevents is silent: a kernel tuned on an A100 (2048 threads, 163 KiB) either
 // launches with one block an SM on an RTX 3060 (1536 threads, 99 KiB) or fails at launch with
 // "invalid argument".  The arithmetic below is the driver's own, applied to the lane table.
-#include "strata/core/gpu_lane.hpp"
+#include "hyper/core/gpu_lane.hpp"
 #include "../lib/check.hpp"
 #include "../lib/lane_sim.hpp"
 
-using namespace strata::core;
-using namespace strata::test;
+using namespace hyper::core;
+using namespace hyper::test;
 
 int main() {
     int n = 0;

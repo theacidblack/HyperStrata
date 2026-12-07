@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""A tiny terminal chat for a running PolyStrata server (start it with run-<model>.bat / run-<model>.sh first, or
-let `python polystrata.py --model <name>` start it).
+"""A tiny terminal chat for a running Hyper server (start it with run-<model>.bat / run-<model>.sh first, or
+let `hyper_lab.bat` start it).
 
     python chat.py [--port 8080] [--think none|low|medium|high]
 
@@ -43,7 +43,7 @@ def api(base: str, path: str, body=None, key: str = "", timeout: float = 900):
 
 
 def stream(url, messages, think, max_tokens, key=""):
-    body = {"model": "strata", "messages": messages, "stream": True, "max_tokens": max_tokens,
+    body = {"model": "hyper", "messages": messages, "stream": True, "max_tokens": max_tokens,
             "reasoning_effort": think}
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers(key))
     with urllib.request.urlopen(req, timeout=3600) as r:
@@ -112,7 +112,7 @@ def chat(base: str, think: str = "medium", max_tokens: int = 4096, key: str = ""
     url = base + "/v1/chat/completions"
     gray, reset = ("\033[90m", "\033[0m") if sys.stdout.isatty() else ("", "")
     messages, pending = [], []
-    print(f"PolyStrata chat ({url}).  /image <path> = attach a picture, /think none|low|medium|high (now: {think}), "
+    print(f"Hyper chat ({url}).  /image <path> = attach a picture, /think none|low|medium|high (now: {think}), "
           f"/model = the model and how to change it, /reset = new conversation, /quit = leave.")
     while True:
         try:
@@ -192,8 +192,8 @@ def main() -> int:
                     help="how long the model thinks before answering (none = answer directly)")
     ap.add_argument("--no-think", action="store_true", help="same as --think none")
     ap.add_argument("--max-tokens", type=int, default=4096)
-    ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
-                    help="the server's API key, when it has one (also $STRATA_API_KEY)")
+    ap.add_argument("--api-key", default=os.environ.get("HYPER_API_KEY", ""),
+                    help="the server's API key, when it has one (also $HYPER_API_KEY)")
     a = ap.parse_args()
     return chat(f"http://{a.host}:{a.port}", "none" if a.no_think else a.think, a.max_tokens, a.api_key)
 

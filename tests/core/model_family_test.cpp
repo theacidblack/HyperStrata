@@ -11,7 +11,7 @@
 // verdict and the layout check over every shard.
 #include "gguf_fixture.hpp"
 
-#include "strata/core/family_layout.hpp"
+#include "hyper/core/family_layout.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -32,7 +32,7 @@ struct TempDir {
     fs::path path;
     TempDir() {
         path = fs::temp_directory_path() /
-               ("strata-model-family-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+               ("hyper-model-family-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(path);
     }
     ~TempDir() {
@@ -88,29 +88,29 @@ std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
 }
 
 /// The tensors the layout table of `g` names, as F32 fixtures.
-std::vector<Tensor> tensors_of(const strata::core::ModelGeometry& g) {
+std::vector<Tensor> tensors_of(const hyper::core::ModelGeometry& g) {
     std::vector<Tensor> ts;
     uint8_t seed = 1;
     auto add = [&](const std::string& name, const std::vector<int64_t>& shape) {
         std::vector<uint64_t> s(shape.begin(), shape.end());
         ts.push_back({name, s, F32, seed++});
     };
-    for (const auto& w : strata::core::global_tensors(g)) add(w.name, w.shape);
+    for (const auto& w : hyper::core::global_tensors(g)) add(w.name, w.shape);
     for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l)
-        for (const auto& w : strata::core::layer_tensors(g, l)) add("blk." + std::to_string(l) + "." + w.name, w.shape);
+        for (const auto& w : hyper::core::layer_tensors(g, l)) add("blk." + std::to_string(l) + "." + w.name, w.shape);
     return ts;
 }
 
-bool geometry_of(const fs::path& p, strata::core::ModelGeometry& g, int64_t& k, std::string& err) {
-    const strata::GgufFile f(p.string());
-    return strata::core::geometry_from_gguf(f, g, k, err);
+bool geometry_of(const fs::path& p, hyper::core::ModelGeometry& g, int64_t& k, std::string& err) {
+    const hyper::GgufFile f(p.string());
+    return hyper::core::geometry_from_gguf(f, g, k, err);
 }
 
 std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, uint64_t vocab,
                          void (*mutate)(std::vector<Tensor>&)) {
     const fs::path meta = dir / "meta.gguf";
     fixture::write(meta, metadata(arch, d, vocab), {});
-    strata::core::ModelGeometry g;
+    hyper::core::ModelGeometry g;
     int64_t k = 0;
     std::string err;
     if (!geometry_of(meta, g, k, err)) return "geometry: " + err;
@@ -118,41 +118,41 @@ std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, u
     if (mutate) mutate(ts);
     const fs::path model = dir / (std::string(arch) + "-tiny.gguf");
     fixture::write(model, metadata(arch, d, vocab), ts);
-    const strata::GgufModel m({model.string()});
+    const hyper::GgufModel m({model.string()});
     size_t n = 0;
-    if (!strata::core::check_gguf_layout(m, g, err, &n)) return err;
+    if (!hyper::core::check_gguf_layout(m, g, err, &n)) return err;
     return {};
 }
 
 int real_model(const std::string& any) {
     try {
-        const strata::GgufModel m = strata::GgufModel::open(any);
-        const std::string arch = strata::check_architecture(m.meta());
+        const hyper::GgufModel m = hyper::GgufModel::open(any);
+        const std::string arch = hyper::check_architecture(m.meta());
         std::printf("  %zu shard(s); architecture guard: %s; engine guard: %s\n", m.size(),
                     arch.empty() ? "ok" : arch.c_str(),
-                    strata::check_engine_architecture(m.meta()).empty() ? "runs"
-                                                                         : strata::check_engine_architecture(m.meta()).c_str());
+                    hyper::check_engine_architecture(m.meta()).empty() ? "runs"
+                                                                         : hyper::check_engine_architecture(m.meta()).c_str());
         if (!arch.empty()) return 1;
-        strata::core::ModelGeometry g;
+        hyper::core::ModelGeometry g;
         int64_t k = 0;
         std::string err;
-        if (!strata::core::geometry_from_gguf(m.meta(), g, k, err)) {
+        if (!hyper::core::geometry_from_gguf(m.meta(), g, k, err)) {
             std::printf("  geometry: %s\n", err.c_str());
             return 1;
         }
         std::printf("  family %s: layers %lld (+%lld MTP), hidden %lld, attention %lld/%lld x %lld every %lld, GDN K %lld"
                     " V %lld x %lld conv %lld (%lld), MoE %lld experts top-%lld FF %lld shared %lld, hc %lld, indexer"
                     " %lld, vocab %lld\n",
-                    strata::model_family_title(g.family), (long long) g.n_layers, (long long) g.n_mtp_layers,
+                    hyper::model_family_title(g.family), (long long) g.n_layers, (long long) g.n_mtp_layers,
                     (long long) g.n_embd, (long long) g.n_head, (long long) g.n_head_kv, (long long) g.head_dim,
                     (long long) g.qsa_interval, (long long) g.ssm_k_heads, (long long) g.ssm_v_heads,
                     (long long) g.ssm_state_size, (long long) g.ssm_conv_channels, (long long) g.ssm_d_conv,
                     (long long) g.n_expert, (long long) k, (long long) g.n_ff, (long long) g.n_ff_shexp,
                     (long long) g.hc, (long long) g.idx_q_heads, (long long) g.n_vocab);
-        const std::string mm = strata::core::compiled_geometry_mismatch(g);
+        const std::string mm = hyper::core::compiled_geometry_mismatch(g);
         std::printf("  compiled kernels: %s\n", mm.empty() ? "match" : mm.c_str());
         size_t n = 0;
-        const bool ok = strata::core::check_gguf_layout(m, g, err, &n);
+        const bool ok = hyper::core::check_gguf_layout(m, g, err, &n);
         std::printf("  layout: %s (%zu tensors checked)\n", ok ? "ok" : err.c_str(), n);
         return ok ? 0 : 1;
     } catch (const std::exception& e) {
@@ -171,13 +171,13 @@ int main(int argc, char** argv) {
         const fs::path q36 = d.path / "q36.gguf", other = d.path / "other.gguf";
         fixture::write(q36, metadata("qwen35moe", kQwen36, 8), {});
         fixture::write(other, {fixture::str("general.architecture", "llama")}, {});
-        const strata::GgufFile a(q36.string()), c(other.string());
-        check(strata::model_family(a) == strata::ModelFamily::Qwen35Moe &&
-                  strata::model_family(c) == strata::ModelFamily::Unknown,
+        const hyper::GgufFile a(q36.string()), c(other.string());
+        check(hyper::model_family(a) == hyper::ModelFamily::Qwen35Moe &&
+                  hyper::model_family(c) == hyper::ModelFamily::Unknown,
               "model_family: qwen35moe, unknown");
-        check(strata::check_architecture(a).empty(), "the architecture guard accepts qwen35moe");
-        check(strata::check_architecture(c).find("'llama'") != std::string::npos, "and refuses llama, naming it");
-        const std::string e = strata::check_engine_architecture(a);
+        check(hyper::check_architecture(a).empty(), "the architecture guard accepts qwen35moe");
+        check(hyper::check_architecture(c).find("'llama'") != std::string::npos, "and refuses llama, naming it");
+        const std::string e = hyper::check_engine_architecture(a);
         check(e.find("Qwen3.6-35B-A3B") != std::string::npos && e.find("does not run it yet") != std::string::npos,
               "the engine guard refuses Qwen3.6: recognised, not supported yet");
         std::vector<Kv> kv = metadata("qwen35moe", kQwen36, 8);
@@ -185,22 +185,22 @@ int main(int argc, char** argv) {
             if (it->key == "qwen35moe.ssm.time_step_rank") { kv.erase(it); break; }
         const fs::path miss = d.path / "miss.gguf";
         fixture::write(miss, kv, {});
-        check(strata::check_architecture(strata::GgufFile(miss.string())).find("ssm.time_step_rank") != std::string::npos,
+        check(hyper::check_architecture(hyper::GgufFile(miss.string())).find("ssm.time_step_rank") != std::string::npos,
               "a qwen35moe file without ssm.time_step_rank is refused, naming the key");
     }
     {
         // the geometry of the real model, from its metadata values
         const fs::path q36 = d.path / "q36g.gguf";
         fixture::write(q36, metadata("qwen35moe", kQwen36, 248320), {});
-        strata::core::ModelGeometry g;
+        hyper::core::ModelGeometry g;
         int64_t k = 0;
         std::string err;
         const bool ok = geometry_of(q36, g, k, err);
         check(ok, "Qwen3.6 geometry reads" + (ok ? std::string() : ": " + err));
-        check(g.family == strata::ModelFamily::Qwen35Moe && g.n_layers == 40 && g.n_mtp_layers == 1 && g.n_embd == 2048,
+        check(g.family == hyper::ModelFamily::Qwen35Moe && g.n_layers == 40 && g.n_mtp_layers == 1 && g.n_embd == 2048,
               "Qwen3.6: 40 trunk layers + 1 MTP block, hidden 2048");
-        check(g.n_qsa_layers() == 10 && g.n_gdn_layers() == 30 && strata::core::layer_kind(g, 3) ==
-                  strata::core::LayerKind::Attention && strata::core::layer_kind(g, 40) == strata::core::LayerKind::Mtp,
+        check(g.n_qsa_layers() == 10 && g.n_gdn_layers() == 30 && hyper::core::layer_kind(g, 3) ==
+                  hyper::core::LayerKind::Attention && hyper::core::layer_kind(g, 40) == hyper::core::LayerKind::Mtp,
               "Qwen3.6: 10 attention / 30 GDN layers, layer 40 is the MTP block");
         check(g.ssm_k_heads == 16 && g.ssm_v_heads == 32 && g.ssm_conv_channels == 8192 && g.ssm_value_dim == 4096,
               "Qwen3.6 GDN: 16 K groups, 32 V heads, conv 8192, inner 4096");
@@ -208,12 +208,12 @@ int main(int argc, char** argv) {
               "Qwen3.6 attention: 16 Q / 2 KV x 256, no indexer, no hyper-connections");
         check(g.n_expert == 256 && k == 8 && g.n_ff == 512 && g.n_ff_shexp == 512 && g.n_vocab == 248320,
               "Qwen3.6 MoE: 256 experts top-8, FF 512, shared 512; vocab 248320");
-        check(!strata::core::compiled_geometry_mismatch(g).empty(), "Qwen3.6 does not match the compiled kernels");
+        check(!hyper::core::compiled_geometry_mismatch(g).empty(), "Qwen3.6 does not match the compiled kernels");
         Dims wrong = kQwen36;
         wrong.inner = 4000;
         const fs::path wp = d.path / "wrong.gguf";
         fixture::write(wp, metadata("qwen35moe", wrong, 8), {});
-        strata::core::ModelGeometry f;
+        hyper::core::ModelGeometry f;
         check(!geometry_of(wp, f, k, err) && err.find("ssm.inner_size") != std::string::npos,
               "an inconsistent ssm.inner_size is refused");
     }

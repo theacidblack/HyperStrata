@@ -20,7 +20,7 @@
 #include <cstring>
 #include <vector>
 
-namespace q4 = strata::poly::qwen4;
+namespace q4 = hyper::qwen4;
 
 namespace {
 
@@ -85,11 +85,11 @@ int main() {
     // The arm test at the end is only meaningful with no arm override in the environment, so the test owns the
     // two flags it reads.  qsa_score_arm() initialises them on this process's first call, which is after this.
 #if defined(_WIN32)
-    _putenv_s("STRATA_QWEN4_QSA_SPLIT", "");
-    _putenv_s("STRATA_QWEN4_QSA_ROWSCORE", "");
+    _putenv_s("HYPER_QWEN4_QSA_SPLIT", "");
+    _putenv_s("HYPER_QWEN4_QSA_ROWSCORE", "");
 #else
-    unsetenv("STRATA_QWEN4_QSA_SPLIT");
-    unsetenv("STRATA_QWEN4_QSA_ROWSCORE");
+    unsetenv("HYPER_QWEN4_QSA_SPLIT");
+    unsetenv("HYPER_QWEN4_QSA_ROWSCORE");
 #endif
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev < 1) {

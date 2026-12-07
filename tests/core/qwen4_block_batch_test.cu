@@ -10,7 +10,7 @@
 // fails here before it can silently lower the drafter's acceptance.
 #include "attention/qwen4_attend_mask.hpp"
 #include "attention/qwen4_qsa.hpp"
-#include "strata/hyper/kernels.hpp"
+#include "hyper/hyper/kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -22,7 +22,7 @@
 #include <random>
 #include <vector>
 
-using namespace strata::poly;
+using namespace hyper;
 
 namespace {
 

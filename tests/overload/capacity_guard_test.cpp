@@ -5,12 +5,12 @@
 // scratch before an expert is placed (the lab's own figure), and the lab's 5 GiB floor.  The matrix
 // below is a contract: if it changes, one of those numbers moved.
 #include "../lib/check.hpp"
-#include "strata/core/gpu_lane.hpp"
+#include "hyper/core/gpu_lane.hpp"
 
 #include <string>
 
-using namespace strata::core;
-using namespace strata::test;
+using namespace hyper::core;
+using namespace hyper::test;
 
 namespace {
 const double GiB = 1024.0 * 1024.0 * 1024.0;

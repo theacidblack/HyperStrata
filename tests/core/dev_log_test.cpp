@@ -1,4 +1,4 @@
-// tests/core/dev_log_test.cpp - the developer metrics line (STRATA_DEV_LOG).
+// tests/core/dev_log_test.cpp - the developer metrics line (HYPER_DEV_LOG).
 //
 // The line is the only place a run's counters are read at once, so its shape is a promise:
 // a stable key order, one space between pairs, ASCII, and no value that can carry a space.
@@ -14,9 +14,9 @@
 
 namespace {
 
-using strata::test::check;
-using strata::test::check_text;
-using strata::test::report;
+using hyper::test::check;
+using hyper::test::check_text;
+using hyper::test::report;
 
 void set_var(const char* key, const char* value) {
 #if defined(_WIN32)
@@ -34,8 +34,8 @@ void clear_var(const char* key) {
 #endif
 }
 
-strata::poly::DevRequest sample() {
-    strata::poly::DevRequest r;
+hyper::DevRequest sample() {
+    hyper::DevRequest r;
     r.request = 3;
     r.position = 1234;
     r.context_max = 131072;
@@ -89,30 +89,30 @@ strata::poly::DevRequest sample() {
 }
 
 void test_switch() {
-    const char* key = "STRATA_DEV_LOG";
+    const char* key = "HYPER_DEV_LOG";
     const char* before = std::getenv(key);
     const std::string saved = before == nullptr ? std::string() : std::string(before);
 
     clear_var(key);
-    check(!strata::poly::dev_log_enabled(), "unset is off");
+    check(!hyper::dev_log_enabled(), "unset is off");
     set_var(key, "");
-    check(!strata::poly::dev_log_enabled(), "empty is off");
+    check(!hyper::dev_log_enabled(), "empty is off");
     set_var(key, "0");
-    check(!strata::poly::dev_log_enabled(), "0 is off");
+    check(!hyper::dev_log_enabled(), "0 is off");
     set_var(key, "false");
-    check(!strata::poly::dev_log_enabled(), "false is off");
+    check(!hyper::dev_log_enabled(), "false is off");
     set_var(key, "yes");
-    check(!strata::poly::dev_log_enabled(), "an unknown value is off");
+    check(!hyper::dev_log_enabled(), "an unknown value is off");
     set_var(key, "1");
-    check(strata::poly::dev_log_enabled(), "1 is on");
+    check(hyper::dev_log_enabled(), "1 is on");
     set_var(key, "on");
-    check(strata::poly::dev_log_enabled(), "on is on");
+    check(hyper::dev_log_enabled(), "on is on");
     set_var(key, "ON");
-    check(strata::poly::dev_log_enabled(), "ON is on (any case)");
+    check(hyper::dev_log_enabled(), "ON is on (any case)");
     set_var(key, "true");
-    check(strata::poly::dev_log_enabled(), "true is on");
+    check(hyper::dev_log_enabled(), "true is on");
     set_var(key, "TRUE");
-    check(strata::poly::dev_log_enabled(), "TRUE is on (any case)");
+    check(hyper::dev_log_enabled(), "TRUE is on (any case)");
 
     if (before == nullptr) clear_var(key);
     else set_var(key, saved.c_str());
@@ -130,28 +130,28 @@ int main() {
         "mtp_depth=3 window=8 batch=1024 tail_skip=2 ttft_ms=45.6 answer_ms=800.0 draft_ms=30.0 "
         "accept0=1 accept1=2 accept2=3 accept3=4 accept4=5 accept5=6 accept6=7 accept7=8 accept8=9 "
         "verify_rows=40 kv_rows=563 kv_reused=200 free_vram_mib=512 ram_hold_mib=2048";
-    const strata::poly::DevRequest r = sample();
-    check_text(strata::poly::dev_request_line(r), want, "the request line is the exact key order and values");
+    const hyper::DevRequest r = sample();
+    check_text(hyper::dev_request_line(r), want, "the request line is the exact key order and values");
 
     // Rounding is fixed, not left to the host's default.
-    strata::poly::DevRequest up = r;
+    hyper::DevRequest up = r;
     up.prompt_ms = 12.36;
-    strata::poly::DevRequest down = r;
+    hyper::DevRequest down = r;
     down.prompt_ms = 12.34;
-    check(strata::poly::dev_request_line(up).find("prompt_ms=12.4") != std::string::npos,
+    check(hyper::dev_request_line(up).find("prompt_ms=12.4") != std::string::npos,
           "a millisecond rounds up at 12.36");
-    check(strata::poly::dev_request_line(down).find("prompt_ms=12.3") != std::string::npos,
+    check(hyper::dev_request_line(down).find("prompt_ms=12.3") != std::string::npos,
           "a millisecond rounds down at 12.34");
 
     // A value that can carry a space is folded, so the line stays one pair per token.
-    strata::poly::DevRequest spaced = r;
+    hyper::DevRequest spaced = r;
     spaced.finish = "end of turn";
-    const std::string folded = strata::poly::dev_request_line(spaced);
+    const std::string folded = hyper::dev_request_line(spaced);
     check(folded.find("finish=end_of_turn") != std::string::npos, "a finish with spaces is folded to '_'");
     check(folded.find("end of turn") == std::string::npos, "no value with a space reaches the line");
     check(folded.find("  ") == std::string::npos, "one space between pairs, never two");
 
-    strata::poly::DevRun run;
+    hyper::DevRun run;
     run.requests = 2;
     run.asked = 1400;
     run.reused = 200;
@@ -194,8 +194,8 @@ int main() {
         "ttft_med=45.0 accept0=2 accept1=4 accept2=6 accept3=8 accept4=10 accept5=12 accept6=14 "
         "accept7=16 accept8=18 accept_hist_total=90 verify_rows=80 kv_rows=1126 kv_reused=400 "
         "free_vram_mib=500 ram_hold_mib=2048";
-    check_text(strata::poly::dev_run_line(run), want_run, "the run line sums, medians TTFT and weights t/s");
-    check(strata::poly::dev_run_line(run).find("token_weighted_tg=100.0") != std::string::npos,
+    check_text(hyper::dev_run_line(run), want_run, "the run line sums, medians TTFT and weights t/s");
+    check(hyper::dev_run_line(run).find("token_weighted_tg=100.0") != std::string::npos,
           "the run's t/s is sum(gen) / sum(dec_ms)");
 
     test_switch();

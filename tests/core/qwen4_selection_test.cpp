@@ -55,7 +55,7 @@ std::vector<int64_t> expected(int32_t here, const std::vector<int32_t>& blocks, 
 }
 
 std::vector<int64_t> walk(const int32_t* sel, int stride, int64_t here, int32_t tail_first, int32_t tail_last) {
-    strata::poly::qwen4::AttendMaskWalk w;
+    hyper::qwen4::AttendMaskWalk w;
     w.init(sel, stride, here, tail_first, tail_last);
     std::vector<int64_t> out;
     int64_t p = 0;
@@ -66,7 +66,7 @@ std::vector<int64_t> walk(const int32_t* sel, int stride, int64_t here, int32_t 
 }  // namespace
 
 int main() {
-    using namespace strata::poly;
+    using namespace hyper;
 
     std::printf("qwen4_selection_test\n");
 
@@ -153,8 +153,8 @@ int main() {
         check(has(cpp, "qwen4::qsa_select_device("), "P1: idx_run() calls the device selector");
         check(has(cpp, "cudaMemcpy2DAsync(") && has(cpp, "offsetof(qwen4::QsaSelection, block)"),
               "P1: the selection rows are packed on the card, not copied to the host");
-        check(has(cpp, "STRATA_QWEN4_QSA_SELECT") && has(cpp, "idx_host_select_") && has(cpp, "qwen4::qsa_select("),
-              "P1: the host selector remains as the control arm (STRATA_QWEN4_QSA_SELECT=0)");
+        check(has(cpp, "HYPER_QWEN4_QSA_SELECT") && has(cpp, "idx_host_select_") && has(cpp, "qwen4::qsa_select("),
+              "P1: the host selector remains as the control arm (HYPER_QWEN4_QSA_SELECT=0)");
         check(has(cpp, "ple_.ahead("), "P2: the next PLE chunk is prefetched");
         check(has(cpp, "for (int t0 = 0; t0 < n; t0 += chunk)") || has(cpp, "rows.swap(next_rows)"),
               "P2: the PLE hash and gather run a chunk at a time");

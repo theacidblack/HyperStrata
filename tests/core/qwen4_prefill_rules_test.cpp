@@ -19,10 +19,10 @@
 #include <string>
 
 namespace fs = std::filesystem;
-using strata::test::check;
-using strata::test::check_eq;
-using strata::test::check_has;
-using strata::test::check_lacks;
+using hyper::test::check;
+using hyper::test::check_eq;
+using hyper::test::check_has;
+using hyper::test::check_lacks;
 
 namespace {
 
@@ -37,8 +37,8 @@ std::string read_source(const char* name) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         std::fprintf(stderr, "FAIL cannot open %s\n", path.c_str());
-        strata::test::failures += 1;
-        strata::test::checks += 1;
+        hyper::test::failures += 1;
+        hyper::test::checks += 1;
         return {};
     }
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
@@ -53,8 +53,8 @@ int count_of(const std::string& text, const std::string& part) {
 }  // namespace
 
 int main() {
-    using strata::poly::qwen4::dense_row_chunk;
-    using strata::poly::qwen4::qsa_score_blocks;
+    using hyper::qwen4::dense_row_chunk;
+    using hyper::qwen4::qsa_score_blocks;
 
     // Qwen4's shape: 16 attention heads, 131072 context.  The score buffer holds 16 << 20 floats,
     // which is exactly 8 rows over the whole context.
@@ -87,5 +87,5 @@ int main() {
     check_eq(count_of(qwen4, "std::min(chunk_, qwen4::dense_row_chunk("), 3,
              "the three dense attention arms pass the per-call row chunk");
 
-    return strata::test::report("qwen4_prefill_rules_test");
+    return hyper::test::report("qwen4_prefill_rules_test");
 }

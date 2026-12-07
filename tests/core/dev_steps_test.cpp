@@ -1,6 +1,6 @@
 // tests/core/dev_steps_test.cpp - the decode step histogram's line and its arithmetic.
 //
-// STRATA_DEV_LOG adds one `DEV_STEPS` line per request.  It exists to name a slow step that an
+// HYPER_DEV_LOG adds one `DEV_STEPS` line per request.  It exists to name a slow step that an
 // average hides, so its percentiles, its worst step and its above-twice-the-median count are a
 // promise.  The values are synthetic: no clock, no card.
 #include "runtime/dev_steps.hpp"
@@ -11,9 +11,9 @@
 
 namespace {
 
-using strata::test::check;
-using strata::test::check_text;
-using strata::poly::DevSteps;
+using hyper::test::check;
+using hyper::test::check_text;
+using hyper::DevSteps;
 
 }  // namespace
 
@@ -56,5 +56,5 @@ int main() {
                "DEV_STEPS n=2 p50_ms=1.23 p90_ms=2.35 p99_ms=2.35 max_ms=2.35 worst_step=1 over2x=0",
                "the millisecond values round to two decimals");
 
-    return strata::test::report("dev_steps_test");
+    return hyper::test::report("dev_steps_test");
 }

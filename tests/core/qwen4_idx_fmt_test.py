@@ -43,7 +43,7 @@ def main() -> int:
     # Qwen4 owns the knob and seeds it from its own environment, never a shared Options field.
     s.check("qwen4::QsaCacheFmt idx_fmt = qwen4::kQsaCacheDefault;" in qwen4_hpp,
             "the knob lives in Qwen4Options")
-    s.check('STRATA_QWEN4_IDX_KV' in qwen4_cpp, "the unit reads STRATA_QWEN4_IDX_KV")
+    s.check('HYPER_QWEN4_IDX_KV' in qwen4_cpp, "the unit reads HYPER_QWEN4_IDX_KV")
     s.check(qwen4_cpp.count("qopt_.idx_fmt") >= 5,
             "the layout, the store, the pool, the score and the saved row width all use it")
     for call in ("qsa_store_raw_fmt(", "qsa_pool_fmt(", "qsa_score_fmt("):
@@ -52,7 +52,7 @@ def main() -> int:
             "the allocation is the selected format")
 
     # The flag is translated to the unit's variable and nothing else.
-    s.check('a == "--idx-kv"' in main_cpp and '"STRATA_QWEN4_IDX_KV"' in main_cpp,
+    s.check('a == "--idx-kv"' in main_cpp and '"HYPER_QWEN4_IDX_KV"' in main_cpp,
             "main.cpp maps --idx-kv to the Qwen4 variable")
     for unit in ("qwen35.cpp", "flint.cpp", "inkling2.cpp"):
         text = (ARCH / unit.split(".")[0] / unit).read_text(encoding="utf-8")

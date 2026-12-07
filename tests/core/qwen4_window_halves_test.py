@@ -52,7 +52,7 @@ def main() -> int:
     s.check(picked >= 0, "window() still measures the two ways")
     s.check(0 <= asked < picked, "the unit is asked before the way is picked")
     s.check("halves_ = false;" in body, "a refusal turns the halves off")
-    s.check("STRATA_WINDOW_HALVES" in body, "the forced-halves A/B arm exists and is opt-in")
+    s.check("HYPER_WINDOW_HALVES" in body, "the forced-halves A/B arm exists and is opt-in")
     return s.report()
 
 

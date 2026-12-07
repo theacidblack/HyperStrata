@@ -1,6 +1,6 @@
 // tests/core/halves_policy_test.cpp - when the window's two halves may run.
 //
-// The env arm STRATA_WINDOW_HALVES used to be read by presence, so "=0" turned the halves on.  The
+// The env arm HYPER_WINDOW_HALVES used to be read by presence, so "=0" turned the halves on.  The
 // halves write their gated delta state in enqueue order, so on Qwen4 a greedy answer repeated.
 // The law now: the value decides, and an arch that refuses (window_halves() == false) is never
 // forced into the halves.  A revert to getenv() != nullptr fails here.
@@ -16,9 +16,9 @@
 
 namespace {
 
-using strata::test::check;
-using strata::poly::env_flag_on;
-using strata::poly::halves_forced;
+using hyper::test::check;
+using hyper::env_flag_on;
+using hyper::halves_forced;
 
 void set_var(const char* key, const char* value) {
 #if defined(_WIN32)
@@ -45,7 +45,7 @@ std::string read_file(const char* path) {
 }  // namespace
 
 int main() {
-    const char* arm = "STRATA_WINDOW_HALVES";
+    const char* arm = "HYPER_WINDOW_HALVES";
     clear_var(arm);
 
     // 1. The value, not presence.  Every spelling the engine documents, and the traps around it.
@@ -78,13 +78,13 @@ int main() {
     check(!halves_forced(true), "unset leaves an allowing arch whole");
 
     // 3. The engine asks this policy.  A return to the presence check is the bug, not a style change.
-    const std::string engine = read_file(STRATA_SOURCE_DIR "/src/hyper/arch/qwen4/runtime/engine.cpp");
+    const std::string engine = read_file(HYPER_SOURCE_DIR "/src/hyper/arch/qwen4/runtime/engine.cpp");
     check(!engine.empty(), "engine.cpp is readable");
     check(engine.find("halves_forced(window_halves())") != std::string::npos,
           "engine.cpp asks halves_forced(window_halves())");
-    check(engine.find("getenv(\"STRATA_WINDOW_HALVES\")") == std::string::npos,
-          "engine.cpp no longer reads STRATA_WINDOW_HALVES itself");
+    check(engine.find("getenv(\"HYPER_WINDOW_HALVES\")") == std::string::npos,
+          "engine.cpp no longer reads HYPER_WINDOW_HALVES itself");
 
     clear_var(arm);
-    return strata::test::report("halves_policy_test");
+    return hyper::test::report("halves_policy_test");
 }

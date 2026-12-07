@@ -7,7 +7,7 @@
 //
 // This suite is host-only: no card, no model, no Engine, no Windows headers.  The last section reads
 // engine.cpp, as window_budget_test.cpp does, so the clamp cannot come back while these laws pass.
-#include "strata/core/hold_quota.hpp"
+#include "hyper/core/hold_quota.hpp"
 
 #include "../lib/check.hpp"
 
@@ -36,10 +36,10 @@ bool has(const std::string& s, const char* part) { return s.find(part) != std::s
 }  // namespace
 
 int main() {
-    using namespace strata::core;
-    using strata::test::check;
-    using strata::test::check_eq;
-    using strata::test::check_near;
+    using namespace hyper::core;
+    using hyper::test::check;
+    using hyper::test::check_eq;
+    using hyper::test::check_near;
 
     constexpr std::uint64_t kMiB = std::uint64_t(1) << 20;
     constexpr std::uint64_t kGiB = std::uint64_t(1) << 30;
@@ -104,14 +104,14 @@ int main() {
     // engine.cpp must use this rule; the old free-RAM clamp must not come back.
     {
         const std::string cpp = read_source("runtime/engine.cpp");
-        check(has(cpp, "strata::core::hold_working_set_min("), "engine.cpp raises the minimum by the shared rule");
+        check(has(cpp, "hyper::core::hold_working_set_min("), "engine.cpp raises the minimum by the shared rule");
         check(has(cpp, "total_physical_memory()"), "engine.cpp hands the rule the PC's physical RAM");
         check(!has(cpp, "const size_t free0 = ram_available();"), "engine.cpp no longer clamps the raise by free RAM");
         // The owner's floor is 1 GiB: a 32 GiB PC keeps 31 GiB for the model and the rest of the process.
         check(has(cpp, "constexpr size_t kFloor = size_t(1024) << 20;"), "the RAM hold leaves 1024 MiB free");
         check(!has(cpp, "constexpr size_t kFloor = size_t(512) << 20;"), "the old 512 MiB floor is gone");
         // An outsider (no use rating) is never pinned: it stays in the mapping, which costs no RAM.
-        check(has(cpp, "strata::core::hold_budget("), "the hold is capped by the RAM above the floor");
+        check(has(cpp, "hyper::core::hold_budget("), "the hold is capped by the RAM above the floor");
         check(has(cpp, "if (c.value <= 0.0) continue;"), "the hold skips an expert with no use rating");
         check(has(cpp, "expert_rating((int) il, il * (size_t) n_expert_ + (size_t) e) <= 0.0"),
               "relock leaves an outsider to the mapping");
@@ -119,5 +119,5 @@ int main() {
               "the working set keeps no outsider");
     }
 
-    return strata::test::report("hold_quota_test");
+    return hyper::test::report("hold_quota_test");
 }

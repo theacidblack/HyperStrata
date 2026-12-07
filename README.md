@@ -114,7 +114,7 @@ CUDA 13.0, which is COMPILE-VERIFIED and no more: there is no run on those cards
 lane is PENDING; no build and no run is recorded here, so no speed is known for those cards. `121`
 and macOS are REFUSED. The lane table, with the toolkit each lane needs, is
 [docs/GPU_LANES.md](docs/GPU_LANES.md). Lanes `60`, `61` and `70` need a CUDA 12.x toolkit, and the
-lab adds `-DSTRATA_EXPERIMENTAL_SM60=ON` by itself when the arch is below 7.5.
+lab adds `-DHYPER_EXPERIMENTAL_SM60=ON` by itself when the arch is below 7.5.
 
 On Windows, a card at compute 7.5 or above uses the Visual Studio generator when Visual Studio
 carries that toolkit's CUDA customisation; otherwise the lab uses Ninja. A card below it needs the
@@ -204,11 +204,11 @@ A build for `86` does not run on `120`, and a build with no value at all targets
 binary has no code for the card it finds, the engine stops at start and says so.
 
 On Windows, these are the shape of the commands the page writes for a card at 7.5 or above. It also
-adds `-DSTRATA_ENABLE_VISION=ON` and a job count taken from this PC:
+adds `-DHYPER_ENABLE_VISION=ON` and a job count taken from this PC:
 
 ```
 cmake -S <root> -B <root>\build-hyper -G "Visual Studio 17 2022" -A x64 ^
-  -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON ^
+  -DCMAKE_BUILD_TYPE=Release -DHYPER_ENABLE_CUDA=ON -DGGML_NATIVE=ON ^
   -DCMAKE_CUDA_ARCHITECTURES=<arch>
 cmake --build <root>\build-hyper --config Release --target hyper --parallel <jobs>
 ```
@@ -218,9 +218,9 @@ A card below 7.5 gets the Ninja lane instead:
 ```
 call "<vs>\VC\Auxiliary\Build\vcvars64.bat"
 cmake -S <root> -B <root>\build-hyper-ninja-12.4 -G Ninja ^
-  -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON ^
+  -DCMAKE_BUILD_TYPE=Release -DHYPER_ENABLE_CUDA=ON -DGGML_NATIVE=ON ^
   -DCMAKE_CUDA_ARCHITECTURES=61 ^
-  -DSTRATA_EXPERIMENTAL_SM60=ON ^
+  -DHYPER_EXPERIMENTAL_SM60=ON ^
   -DCMAKE_CUDA_COMPILER="<cuda 12.4>\bin\nvcc.exe" ^
   "-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler"
 cmake --build <root>\build-hyper-ninja-12.4 --target hyper --parallel <jobs>
@@ -243,7 +243,7 @@ stream from system RAM.
 
 Every build is native to the PC that runs it. The CPU code uses this machine's instruction set,
 and the binary holds CUDA code only for the architectures you name. There is no portable build:
-the old `STRATA_PORTABLE` switch is forced off, and passing it does nothing.
+the old `HYPER_PORTABLE` switch is forced off, and passing it does nothing.
 
 The Build page also carries four CPU floors: `avx512`, `avx2`, `avx` and `none`. The default is
 auto, which is native to this PC. A floor names a different CPU, and the build targets the oldest
@@ -260,7 +260,7 @@ one sentence:
 
 - **The card is newer than the build.** Its major version is above every machine code version in
   the binary. Running the older code from PTX would take fallback paths the launch was not sized
-  for, so the engine stops and names the newest architecture it carries. `STRATA_ALLOW_PTX_JIT=1`
+  for, so the engine stops and names the newest architecture it carries. `HYPER_ALLOW_PTX_JIT=1`
   overrides this, with a warning.
 - **The driver is older than the build.** It supports an older CUDA than the toolkit the engine was
   built with. The message prints both versions; update the driver.
@@ -542,7 +542,7 @@ start as before.
 
 ## Notices and origin
 
-This fork descends from [Strata](https://github.com/Niko1221/Strata) and
+This fork descends from [Hyper](https://github.com/Niko1221/Strata) and
 [PolyStrata](https://github.com/VecSzn/PolyStrata). It carries one engine patch of its own: the
 q4_0 KV cache. It exists to maintain that engine, port the three arches to it, and tune the result
 for 8 GB of VRAM and 32 GB of RAM. That is why the model list is short. A model is added only when

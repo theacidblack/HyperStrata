@@ -240,8 +240,9 @@ def log_peaks(path: Path | None) -> tuple[float | None, float | None]:
     except OSError:
         return None, None
     key = (str(path), stat.st_size, stat.st_mtime)
-    if key in _PEAK_CACHE:
-        return _PEAK_CACHE[key]
+    cached = _lru_get(_PEAK_CACHE, key)
+    if cached is not None:
+        return cached
     prefill: float | None = None
     decode: float | None = None
     try:
@@ -270,7 +271,7 @@ def log_peaks(path: Path | None) -> tuple[float | None, float | None]:
             prefill = p
         if d is not None and (decode is None or d > decode):
             decode = d
-    _PEAK_CACHE[key] = (prefill, decode)
+    _lru_put(_PEAK_CACHE, key, (prefill, decode), PEAK_CACHE_SIZE)
     return prefill, decode
 
 
@@ -282,7 +283,7 @@ def cached_peaks(path: Path | None) -> tuple[float | None, float | None] | None:
         stat = path.stat()
     except OSError:
         return None
-    return _PEAK_CACHE.get((str(path), stat.st_size, stat.st_mtime))
+    return _lru_get(_PEAK_CACHE, (str(path), stat.st_size, stat.st_mtime))
 
 
 def run_context_text(logs_dir: Path, log_id: str) -> str:
@@ -300,7 +301,7 @@ def run_context_text(logs_dir: Path, log_id: str) -> str:
     except OSError:
         return "-"
     key = (str(config), stat.st_size, stat.st_mtime)
-    cached = _CONTEXT_CACHE.get(key)
+    cached = _lru_get(_CONTEXT_CACHE, key)
     if cached is not None:
         return cached
     value = "-"
@@ -317,7 +318,7 @@ def run_context_text(logs_dir: Path, log_id: str) -> str:
                 except (TypeError, ValueError):
                     value = "-"
                 break
-    _CONTEXT_CACHE[key] = value
+    _lru_put(_CONTEXT_CACHE, key, value, CONTEXT_CACHE_SIZE)
     return value
 
 
@@ -348,7 +349,9 @@ class LogFollower:
         self._files: list[LogFile] = []
         self._auto = True
         # One entry per file: going back to an earlier file is a hit too.
-        self._read_cache: dict[str, tuple[tuple, tuple[str, str]]] = {}
+        self._read_cache: OrderedDict[str, tuple[tuple, tuple[str, str]]] = (
+            OrderedDict()
+        )
         self._files_mtime: int | None = None
 
     # --- files ---------------------------------------------------------
@@ -534,15 +537,12 @@ class LogFollower:
             key = None
         name = str(path)
         if key is not None:
-            cached = self._read_cache.get(name)
+            cached = _lru_get(self._read_cache, name)
             if cached is not None and cached[0] == key:
                 return cached[1]
         result = self._read_uncached(path)
         if key is not None:
-            # Bounded by the number of logs the screen lists; drop the oldest.
-            if len(self._read_cache) >= 32:
-                self._read_cache.pop(next(iter(self._read_cache)))
-            self._read_cache[name] = (key, result)
+            _lru_put(self._read_cache, name, (key, result), READ_CACHE_SIZE)
         return result
 
     def _read_uncached(self, path: Path) -> tuple[str, str]:

@@ -8,7 +8,7 @@
 #include "experts/cpu_experts.hpp"
 #include "ggml.h"
 
-#include <strata/platform/cpu_relax.hpp>
+#include <hyper/platform/cpu_relax.hpp>
 
 #include <atomic>
 #include <algorithm>
@@ -20,8 +20,8 @@
 #include <utility>
 #include <vector>
 
-using strata::poly::CpuExpert;
-using strata::poly::Workers;
+using hyper::CpuExpert;
+using hyper::Workers;
 
 namespace {
 
@@ -49,12 +49,12 @@ int main() {
         std::atomic<bool> release{false};
         const Workers::Job job = pool.post(n, [&](int) {
             started.fetch_add(1);
-            while (started.load() < n) strata::platform::cpu_relax();
+            while (started.load() < n) hyper::platform::cpu_relax();
             if (std::this_thread::get_id() == caller) {   // the poster's share must not wait on release
                 done.fetch_add(1);
                 return;
             }
-            while (!release.load()) strata::platform::cpu_relax();
+            while (!release.load()) hyper::platform::cpu_relax();
             done.fetch_add(1);
         });
         check(job != 0, "post returns a handle");
@@ -116,7 +116,7 @@ int main() {
         constexpr int kE = 8, kF = 8, kRows = 2;
         const int f32 = (int) GGML_TYPE_F32;
         std::string err;
-        check(strata::poly::cpu_expert_types_ok(f32, f32, kE, kF, err), "cpu experts take f32 (no quantiser needed)");
+        check(hyper::cpu_expert_types_ok(f32, f32, kE, kF, err), "cpu experts take f32 (no quantiser needed)");
 
         // Two synthetic experts' weights, as f32 rows the vec_dot reads directly.
         std::vector<float> wa((size_t) kE * kF), ua((size_t) kE * kF), da((size_t) kF * kE);
@@ -141,10 +141,10 @@ int main() {
             {(const uint8_t*) wa.data(), (const uint8_t*) ua.data(), (const uint8_t*) da.data(), 0.6f, 1, 1.f, 1.f},
         };
         std::vector<float> want((size_t) kRows * kE, 0.f), got((size_t) kRows * kE, 0.f);
-        strata::poly::cpu_experts(pool, uses, 3, kRows, f32, f32, f32, kE, kF, x.data(), 1e9f, false, want.data());
+        hyper::cpu_experts(pool, uses, 3, kRows, f32, f32, f32, kE, kF, x.data(), 1e9f, false, want.data());
         check(want[0] != 0.f && want[kE] != 0.f, "the blocking CPU experts produced a non-zero answer");
 
-        const long long before = strata::poly::cpu_experts_post_allocations();
+        const long long before = hyper::cpu_experts_post_allocations();
         uint8_t late[3] = {1, 1, 1};   // cycle 0: every expert is "still being read", so wait() runs for each
         for (int cycle = 0; cycle < 3; ++cycle) {
             std::fill(got.begin(), got.end(), 7.f);   // posted overwrites, it does not accumulate
@@ -153,23 +153,23 @@ int main() {
             const uint8_t* late_ptr = cycle == 0 ? late : nullptr;
             std::function<void(const uint8_t*)> wait =
                 cycle == 0 ? std::function<void(const uint8_t*)>([](const uint8_t*) {}) : std::function<void(const uint8_t*)>();
-            const Workers::Job job = strata::poly::cpu_experts_post(
+            const Workers::Job job = hyper::cpu_experts_post(
                 pool, uses, 3, kRows, f32, f32, f32, kE, kF, x.data(), 1e9f, false, got.data(), late_ptr,
                 std::move(wait), 0.f, 0.f);
             check(job != 0, "cpu_experts_post returns a handle");
-            strata::poly::cpu_experts_join(pool, job);
+            hyper::cpu_experts_join(pool, job);
             check(got == want, "a posted call gives the blocking path's answer, exact to the bit");
         }
-        check(strata::poly::cpu_experts_post_allocations() - before == 1,
+        check(hyper::cpu_experts_post_allocations() - before == 1,
               "three joined posts reused one job's buffers instead of allocating per call");
 
         // The buffers are free for the next post after a join, and a post can be joined from any thread that
         // posted it: a second round on the same thread must not deadlock or read the last round's scratch.
         std::fill(got.begin(), got.end(), 0.f);
-        const Workers::Job again = strata::poly::cpu_experts_post(
+        const Workers::Job again = hyper::cpu_experts_post(
             pool, uses, 3, kRows, f32, f32, f32, kE, kF, x.data(), 1e9f, false, got.data(), nullptr,
             std::function<void(const uint8_t*)>{}, 0.f, 0.f);
-        strata::poly::cpu_experts_join(pool, again);
+        hyper::cpu_experts_join(pool, again);
         check(got == want, "a post after a previous join still reads its own inputs");
     }
 

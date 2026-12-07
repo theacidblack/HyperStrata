@@ -1,5 +1,5 @@
 // tests/core/qwen4_ple_test.cpp - Qwen4's PLE hash, IQ4_NL row decode and the table reader (mapped by default,
-// positioned with STRATA_PLE_MMAP=0), on a synthetic 72-byte-row table in a temp folder.  No GPU, no model,
+// positioned with HYPER_PLE_MMAP=0), on a synthetic 72-byte-row table in a temp folder.  No GPU, no model,
 // no 10.7 GiB download.
 //
 // The optional real-file check takes the shard-2 path as argv[1] (or QWEN4_PLE_SHARD2): it opens the real
@@ -21,7 +21,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using namespace strata::poly::qwen4;
+using namespace hyper::qwen4;
 
 namespace {
 
@@ -63,7 +63,7 @@ struct TempDir {
     fs::path path;
     TempDir() {
         path = fs::temp_directory_path() /
-               ("strata-qwen4-ple-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+               ("hyper-qwen4-ple-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(path);
     }
     ~TempDir() {
@@ -612,19 +612,19 @@ void test_reader(const fs::path& dir) {
     check(bytes_ok, "16 gathered rows are byte-identical to the file at data_start + row*72");
 
     // A mapped cold gather queues its pages before copying them, so the misses overlap instead of paying
-    // the device's latency once each.  STRATA_PLE_PREFETCH=0 is the control arm and changes no byte.
+    // the device's latency once each.  HYPER_PLE_PREFETCH=0 is the control arm and changes no byte.
     if (t.is_mapped()) {
         check(t.stats().prefetch_calls > 0,
               "a mapped gather prefetches its pages in batches (" + std::to_string(t.stats().prefetch_calls) +
                   " calls for 16 rows)");
         PleTable off;
         std::string off_err;
-        EnvGuard no_prefetch("STRATA_PLE_PREFETCH", "0");
+        EnvGuard no_prefetch("HYPER_PLE_PREFETCH", "0");
         const bool off_open = off.open_synthetic(path, m, 1 << 20, off_err);
         std::vector<uint8_t> raw_off(raw.size());
         const bool off_gather = off_open && off.gather_raw(rows.data(), (int) rows.size(), raw_off.data());
         check(off_gather && raw_off == raw && off.stats().prefetch_calls == 0,
-              "STRATA_PLE_PREFETCH=0 reads the same rows with no prefetch call" +
+              "HYPER_PLE_PREFETCH=0 reads the same rows with no prefetch call" +
                   (off_gather ? std::string() : (": " + off_err)));
     }
 
@@ -766,7 +766,7 @@ void test_reader(const fs::path& dir) {
 /// instead of reading the file a second time.
 void test_ahead(const fs::path& dir) {
     std::printf("ahead: pre-issued reads\n");
-    EnvGuard positioned("STRATA_PLE_MMAP", "0");  // the ahead ticket is the positioned path's contract
+    EnvGuard positioned("HYPER_PLE_MMAP", "0");  // the ahead ticket is the positioned path's contract
     const std::string path = write_table(dir / "ple-ahead.bin", kPrefix);
     PleTableMeta m = synthetic_meta(kPrefix);
     std::vector<uint32_t> rows;
@@ -815,14 +815,14 @@ void test_ahead(const fs::path& dir) {
 }
 
 /// A batch whose completion is lost must recover: the port is abandoned, the file reopened buffered, and the
-/// batch retried once.  STRATA_QWEN4_PLE_FAULT injects that loss without waiting for the 8 s deadline, so the
+/// batch retried once.  HYPER_QWEN4_PLE_FAULT injects that loss without waiting for the 8 s deadline, so the
 /// test is fast and deterministic: "1" loses the first batch (the retry reads), "2" loses every batch (the
 /// retry fails and the reason is reported).  Without the recovery the second gather below fails instantly on
 /// a sticky io_lost, which is the engine bug this test pins.
 void test_lost_completion(const fs::path& dir) {
     std::printf("lost completion: reopen and retry\n");
-    EnvGuard positioned("STRATA_PLE_MMAP", "0");   // the batch and its completion port live on the positioned path
-    EnvGuard no_fault("STRATA_QWEN4_PLE_FAULT", nullptr);  // the reference must not inherit a fault from the host
+    EnvGuard positioned("HYPER_PLE_MMAP", "0");   // the batch and its completion port live on the positioned path
+    EnvGuard no_fault("HYPER_QWEN4_PLE_FAULT", nullptr);  // the reference must not inherit a fault from the host
     const std::string path = write_table(dir / "ple-lost.bin", kPrefix);
     PleTableMeta m = synthetic_meta(kPrefix);
     std::vector<uint32_t> rows;
@@ -843,7 +843,7 @@ void test_lost_completion(const fs::path& dir) {
 
     // Mode 1: the first batch after open loses its completion; the retry reads, and the next gather runs.
     {
-        EnvGuard fault("STRATA_QWEN4_PLE_FAULT", "1");
+        EnvGuard fault("HYPER_QWEN4_PLE_FAULT", "1");
         PleTable t;
         std::string err;
         const bool o = t.open_synthetic(path, m, 1 << 20, err);
@@ -867,7 +867,7 @@ void test_lost_completion(const fs::path& dir) {
 
     // Mode 2: every batch loses its completion, so the single retry fails too and the reason is kept.
     {
-        EnvGuard fault("STRATA_QWEN4_PLE_FAULT", "2");
+        EnvGuard fault("HYPER_QWEN4_PLE_FAULT", "2");
         PleTable t;
         std::string err;
         const bool o = t.open_synthetic(path, m, 1 << 20, err);
@@ -895,7 +895,7 @@ void test_lost_completion(const fs::path& dir) {
     }
 }
 
-/// The default backing is the file mapping; the positioned reads are the control arm with STRATA_PLE_MMAP=0,
+/// The default backing is the file mapping; the positioned reads are the control arm with HYPER_PLE_MMAP=0,
 /// and both return the same bytes while touching the same pages.  This fails if the default reverts.
 void test_mapping(const fs::path& dir) {
     std::printf("backing: the mapped default against the positioned arm\n");
@@ -912,9 +912,9 @@ void test_mapping(const fs::path& dir) {
     // The decision: an unset variable means the mapping, and the line says so.
     PleTable mapped;
     {
-        EnvGuard unset("STRATA_PLE_MMAP", nullptr);
+        EnvGuard unset("HYPER_PLE_MMAP", nullptr);
         const bool om = mapped.open_synthetic(path, m, 1 << 20, err);
-        check(om && mapped.is_mapped(), "open without STRATA_PLE_MMAP maps the table" +
+        check(om && mapped.is_mapped(), "open without HYPER_PLE_MMAP maps the table" +
                                             (om ? std::string() : (": " + err)));
         if (!om) return;
         const std::string line = mapped.open_line();
@@ -972,11 +972,11 @@ void test_mapping(const fs::path& dir) {
                       std::to_string(queued) + " pages)");
         }
         {
-            EnvGuard off("STRATA_PLE_PREFAULT", "0");
+            EnvGuard off("HYPER_PLE_PREFAULT", "0");
             const uint64_t pf1 = mapped.stats().prefault_pages;
             mapped.prefault(far_rows.data(), far_rows.size(), 4);
             check(mapped.stats().prefault_pages == pf1,
-                  "STRATA_PLE_PREFAULT=0 is the control arm: it faults no page");
+                  "HYPER_PLE_PREFAULT=0 is the control arm: it faults no page");
         }
         mapped.close();
     }
@@ -985,10 +985,10 @@ void test_mapping(const fs::path& dir) {
     // The control arm: same bytes and the same page accounting for the same fresh rows, and it says so.
     PleTable positioned;
     {
-        EnvGuard off("STRATA_PLE_MMAP", "0");
+        EnvGuard off("HYPER_PLE_MMAP", "0");
         const bool op = positioned.open_synthetic(path, m, 1 << 20, err);
         check(op && !positioned.is_mapped(),
-              "STRATA_PLE_MMAP=0 selects the positioned path" + (op ? std::string() : (": " + err)));
+              "HYPER_PLE_MMAP=0 selects the positioned path" + (op ? std::string() : (": " + err)));
         if (op) {
             const std::string line = positioned.open_line();
             check(line.find("no mapping") != std::string::npos && line.find("mapped, OS page cache") == std::string::npos,
@@ -1059,7 +1059,7 @@ void test_first_touch_pages() {
 
 /// prefault_tokens_async(): the pool hashes the tokens and faults their pages without the caller building a
 /// row list first.  The bytes a later gather returns are bit-identical to a table that never prefaulted, and
-/// STRATA_PLE_PREFAULT=0 stays the control arm.  A revert to caller-side hashing removes the entry point and
+/// HYPER_PLE_PREFAULT=0 stays the control arm.  A revert to caller-side hashing removes the entry point and
 /// fails to compile; a revert of the mapping gate fails the positioned no-op check.
 void test_prefault_tokens(const fs::path& dir) {
     std::printf("prefault from token ids\n");
@@ -1104,7 +1104,7 @@ void test_prefault_tokens(const fs::path& dir) {
 
     std::vector<float> reference((size_t) n * kPleHeads * kPleHeadDim);
     {
-        EnvGuard unset_mmap("STRATA_PLE_MMAP", nullptr);
+        EnvGuard unset_mmap("HYPER_PLE_MMAP", nullptr);
         PleTable plain;
         std::string err;
         const bool o = plain.open_synthetic(path, m, 1 << 20, err);
@@ -1114,8 +1114,8 @@ void test_prefault_tokens(const fs::path& dir) {
     }
 
     const auto arm = [&](const char* prefault_value, bool mapped, const char* label) {
-        EnvGuard mmap_env("STRATA_PLE_MMAP", mapped ? nullptr : "0");
-        EnvGuard pf_env("STRATA_PLE_PREFAULT", prefault_value);
+        EnvGuard mmap_env("HYPER_PLE_MMAP", mapped ? nullptr : "0");
+        EnvGuard pf_env("HYPER_PLE_PREFAULT", prefault_value);
         PleTable t;
         std::string err;
         const bool o = t.open_synthetic(path, m, 1 << 20, err);
@@ -1144,7 +1144,7 @@ void test_prefault_tokens(const fs::path& dir) {
         t.close();
     };
     arm(nullptr, true, "mapped default");
-    arm("0", true, "STRATA_PLE_PREFAULT=0");
+    arm("0", true, "HYPER_PLE_PREFAULT=0");
     arm(nullptr, false, "positioned backing");
 }
 
@@ -1372,14 +1372,14 @@ void test_subsystem_lines(const fs::path& dir) {
     check(ple_request_line(t, quiet, 1, 1.0).empty(), "a request that read no row gets no PLE line");
 
     // The repeat lookup's labels: its own lines, distinct from the table's.
-    const std::string start = strata::poly::lookup_start_line(true, 2, 8, 7);
+    const std::string start = hyper::lookup_start_line(true, 2, 8, 7);
     check(start == "lookup: repeat match 2, window 8, guesses 7, no weights",
           "the lookup's start line carries the flags it runs with: " + start);
-    check(strata::poly::lookup_start_line(false, 2, 8, 7) == "lookup: off", "an off lookup says off");
-    const std::string looked = strata::poly::lookup_request_line(41, 33, 10);
+    check(hyper::lookup_start_line(false, 2, 8, 7) == "lookup: off", "an off lookup says off");
+    const std::string looked = hyper::lookup_request_line(41, 33, 10);
     check(looked == "lookup: 41 proposals, 33 accepted (80%), 3.3 tokens/step",
           "the lookup's request line comes from its proposal counters: " + looked);
-    check(strata::poly::lookup_request_line(0, 0, 0).empty(), "a request that proposed nothing gets no lookup line");
+    check(hyper::lookup_request_line(0, 0, 0).empty(), "a request that proposed nothing gets no lookup line");
     check(line.rfind("lookup:", 0) != 0 && start.rfind("ple:", 0) != 0,
           "the PLE and lookup labels are distinct");
 }

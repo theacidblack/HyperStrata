@@ -1,6 +1,6 @@
-// The batch window's row layout (include/strata/core/batch_rows.hpp): plain one-row slots, a slot's contiguous group of
+// The batch window's row layout (include/hyper/core/batch_rows.hpp): plain one-row slots, a slot's contiguous group of
 // proposed rows (--batch-mtp), and the hand-off capacity of a layer split's stages.  Header-only, CPU.
-#include "strata/core/batch_rows.hpp"
+#include "hyper/core/batch_rows.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -17,12 +17,12 @@ void check(bool ok, const char* what) {
 const char* run(const int* rows, const long long* p, int S, int n_slots, int max_t, int hbase, bool handoff) {
     int64_t pos[8];
     for (int t = 0; t < S; ++t) pos[t] = p[t];
-    return strata::core::batch_rows_error(rows, S, pos, n_slots, max_t, hbase, handoff, 8);
+    return hyper::core::batch_rows_error(rows, S, pos, n_slots, max_t, hbase, handoff, 8);
 }
 }  // namespace
 
 int main() {
-    using strata::core::batch_rows_error;
+    using hyper::core::batch_rows_error;
     // plain batch: one row per slot, any positions
     {
         const int rows[] = {0, 1, 2};
@@ -74,9 +74,9 @@ int main() {
     }
     // keep_step() gathers up to two rows a sequence: its token and the guess it kept.  The scratch is sized for
     // that, not one a sequence (a one-row scratch is overrun as soon as every slot keeps its guess).
-    check(strata::core::step_rows_capacity(0) == 0, "no sequences need no rows");
-    check(strata::core::step_rows_capacity(1) == 2, "one sequence can keep two rows");
-    check(strata::core::step_rows_capacity(9) == 18, "a full batch of eight slots plus sequence 0 keeps 18 rows");
+    check(hyper::core::step_rows_capacity(0) == 0, "no sequences need no rows");
+    check(hyper::core::step_rows_capacity(1) == 2, "one sequence can keep two rows");
+    check(hyper::core::step_rows_capacity(9) == 18, "a full batch of eight slots plus sequence 0 keeps 18 rows");
     if (failures != 0) return EXIT_FAILURE;
     std::printf("batch_rows_test: ok\n");
     return EXIT_SUCCESS;

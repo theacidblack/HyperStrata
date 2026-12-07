@@ -13,8 +13,8 @@
 
 namespace {
 
-using strata::test::check;
-using strata::poly::prefill_uses_groups;
+using hyper::test::check;
+using hyper::prefill_uses_groups;
 
 std::string read_file(const char* path) {
     std::ifstream in(path, std::ios::binary);
@@ -43,12 +43,12 @@ int main() {
     check(!prefill_uses_groups(1, 1, 12, true), "the control arm forces it even with carry rows");
 
     // 5. The engine asks this rule, and the arm's name is the one the log documents.
-    const std::string engine = read_file(STRATA_SOURCE_DIR "/src/hyper/arch/qwen4/runtime/engine.cpp");
+    const std::string engine = read_file(HYPER_SOURCE_DIR "/src/hyper/arch/qwen4/runtime/engine.cpp");
     check(!engine.empty(), "engine.cpp is readable");
     check(engine.find("prefill_uses_groups(carry_rows(), streams(), n_calls, forced_host)") != std::string::npos,
           "engine.cpp asks prefill_uses_groups");
-    check(engine.find("STRATA_PREFILL_HOST_RESIDUAL") != std::string::npos,
+    check(engine.find("HYPER_PREFILL_HOST_RESIDUAL") != std::string::npos,
           "engine.cpp names the control arm");
 
-    return strata::test::report("read_policy_test");
+    return hyper::test::report("read_policy_test");
 }

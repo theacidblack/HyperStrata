@@ -11,7 +11,7 @@
 #include <cstdio>
 #include <string>
 
-namespace q4 = strata::poly::qwen4;
+namespace q4 = hyper::qwen4;
 
 namespace {
 

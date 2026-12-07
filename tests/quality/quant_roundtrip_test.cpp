@@ -11,7 +11,7 @@
 #include <cstring>
 #include <vector>
 
-using namespace strata::test;
+using namespace hyper::test;
 
 namespace {
 

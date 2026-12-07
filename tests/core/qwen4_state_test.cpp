@@ -53,7 +53,7 @@ struct Cache {
     int64_t raw_bytes = 0;
 };
 
-Cache make_cache(int64_t n_ctx, const strata::poly::qwen4::IndexerRows& g, int ratio) {
+Cache make_cache(int64_t n_ctx, const hyper::qwen4::IndexerRows& g, int ratio) {
     Cache c;
     c.raw_bytes = n_ctx * g.raw_row;
     c.bytes.resize((size_t) (c.raw_bytes + (n_ctx / ratio) * g.pooled_row));
@@ -66,12 +66,12 @@ Cache make_cache(int64_t n_ctx, const strata::poly::qwen4::IndexerRows& g, int r
 }
 
 // save_indexer_rows(): within a window, n raw rows then the packed pooled rows of its complete blocks.
-std::vector<uint8_t> save_window(const Cache& c, const strata::poly::qwen4::IndexerRows& g, int ratio,
+std::vector<uint8_t> save_window(const Cache& c, const hyper::qwen4::IndexerRows& g, int ratio,
                                  int64_t first, int64_t n) {
     std::vector<uint8_t> out((size_t) (n * g.row_bytes()), 0xEE);
     std::memcpy(out.data(), c.bytes.data() + (size_t) (first * g.raw_row), (size_t) (n * g.raw_row));
     std::memset(out.data() + (size_t) (n * g.raw_row), 0, (size_t) (n * g.pooled_row));
-    const strata::poly::qwen4::BlockSpan span = strata::poly::qwen4::complete_blocks(first, n, ratio);
+    const hyper::qwen4::BlockSpan span = hyper::qwen4::complete_blocks(first, n, ratio);
     if (!span.empty())
         std::memcpy(out.data() + (size_t) (n * g.raw_row),
                     c.bytes.data() + (size_t) c.raw_bytes + (size_t) (span.b0 * g.pooled_row),
@@ -80,12 +80,12 @@ std::vector<uint8_t> save_window(const Cache& c, const strata::poly::qwen4::Inde
 }
 
 // load_indexer_rows(): request rows [first, first+n) out of the saved piece [from, from+count).
-void load_window(Cache& c, const strata::poly::qwen4::IndexerRows& g, int ratio, const std::vector<uint8_t>& piece,
+void load_window(Cache& c, const hyper::qwen4::IndexerRows& g, int ratio, const std::vector<uint8_t>& piece,
                  int64_t from, int64_t count, int64_t first, int64_t n) {
     std::memcpy(c.bytes.data() + (size_t) (first * g.raw_row),
                 piece.data() + (size_t) ((first - from) * g.raw_row), (size_t) (n * g.raw_row));
-    const strata::poly::qwen4::BlockSpan pspan = strata::poly::qwen4::complete_blocks(from, count, ratio);
-    const strata::poly::qwen4::BlockSpan span = strata::poly::qwen4::complete_blocks(first, n, ratio);
+    const hyper::qwen4::BlockSpan pspan = hyper::qwen4::complete_blocks(from, count, ratio);
+    const hyper::qwen4::BlockSpan span = hyper::qwen4::complete_blocks(first, n, ratio);
     if (!span.empty()) {
         const size_t src = (size_t) (count * g.raw_row) +
                            (size_t) ((span.b0 - pspan.b0) * g.pooled_row);
@@ -97,7 +97,7 @@ void load_window(Cache& c, const strata::poly::qwen4::IndexerRows& g, int ratio,
 }  // namespace
 
 int main() {
-    using namespace strata::poly;
+    using namespace hyper;
     std::printf("qwen4_state_test\n");
 
     // --------------------------------------------------------------------------------------------- H1

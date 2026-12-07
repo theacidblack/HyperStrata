@@ -85,7 +85,7 @@ engine, not a measurement, so it belongs here with the `hardware` label.
 1. Pick the folder by the fact, not by the file it came from.
 2. Name it `<subject>_test.<ext>` so the panel discovers it.
 3. Use the shared harness (`tests/lib/check.hpp` or `tests/lib/suite.py`).
-4. A compiled test is registered in `CMakeLists.txt` with `strata_add_suite_test(...)` and added to
+4. A compiled test is registered in `CMakeLists.txt` with `hyper_add_suite_test(...)` and added to
    `$compiled` in `tests/run/hyper-tests.ps1` and `compiled=(...)` in `hyper-tests.sh`.
 5. Run `tests/run/precommit.ps1`.  It fails on an unregistered test file, a local path, a binary,
    a CRLF diff problem, or a docs drift.

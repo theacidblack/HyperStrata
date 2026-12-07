@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-namespace q4 = strata::poly::qwen4;
+namespace q4 = hyper::qwen4;
 
 namespace {
 
@@ -497,7 +497,7 @@ int main() {
         const std::string cu = read_source("hyper_connections/qwen4_hc.cu");
         check_has(cu, "hc_norm_q8_kernel", "the fast path's norm emits the Q8_1 image (hc_norm_q8_kernel)");
         check_has(cu, "hc_pre_q8_kernel", "the fast path's epilogues emit the Q8_1 image (hc_pre_q8_kernel)");
-        check_has(cu, "STRATA_QWEN4_HC_FAST", "the fast path is behind STRATA_QWEN4_HC_FAST");
+        check_has(cu, "HYPER_QWEN4_HC_FAST", "the fast path is behind HYPER_QWEN4_HC_FAST");
         check_has(cu, "bool hc_fast_enabled()", "the flag is read once, in hc_fast_enabled()");
     }
 

@@ -28,7 +28,7 @@ lab writes, or in an environment variable.
 
 - **Where it listens.** `127.0.0.1` by default. `--host 0.0.0.0` or `"host"` in the config opens
   it to your network. The server warns when it does that without an API key.
-- **API key.** `"api_key"` in the config, or `STRATA_API_KEY`, is required on `/v1/*` and on every
+- **API key.** `"api_key"` in the config, or `HYPER_API_KEY`, is required on `/v1/*` and on every
   endpoint that shows the model's state, requests or answers (`/status`, `/metrics`, `/settings`,
   `/mcp`, `/props`, `/slots`, `/api/requests`, `/config`) and on every `POST`. The key is compared
   in constant time. Set one before you open the server to a network or put a tunnel in front of

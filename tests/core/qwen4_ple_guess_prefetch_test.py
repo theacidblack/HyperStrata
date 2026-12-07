@@ -5,7 +5,7 @@ A decoded token touches 64 KiB of the PLE table, and a guess window feeds up to 
 guesses themselves are known one at a time as `draft()` returns, so `Engine::prefetch_guess()` queues each
 one as it lands.  The row hash takes the guesses' own predecessors, which the position ring does not hold
 until the window is verified; a wrong pair only wastes a read.  The arm is advisory and the same
-`STRATA_PLE_PREFETCH_DECODE=0` control turns both calls off.
+`HYPER_PLE_PREFETCH_DECODE=0` control turns both calls off.
 
 Source-shape test, no card and no model.  It fails when the call is removed, when the Qwen4 reply is
 reverted to the committed ring, or when another arch starts overriding the hook.
@@ -45,7 +45,7 @@ def main() -> int:
     body = qwen4_cpp[body_at : qwen4_cpp.index("}", body_at)]
     s.check("rows_for_context(tok, prev1, prev2, rows)" in body and "prefault_async(" in body,
             "the shared tail hashes the row and queues its pages on the pool")
-    s.check("STRATA_PLE_PREFETCH_DECODE" in body,
+    s.check("HYPER_PLE_PREFETCH_DECODE" in body,
             "the same-binary control arm gates both calls")
 
     # The decode loop calls it once each guess lands, while the later guesses still run.

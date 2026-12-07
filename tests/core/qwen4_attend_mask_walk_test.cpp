@@ -16,8 +16,8 @@
 
 namespace {
 
-using strata::poly::qwen4::AttendMaskWalk;
-using strata::poly::qwen4::attend_mask_block_selected;
+using hyper::qwen4::AttendMaskWalk;
+using hyper::qwen4::attend_mask_block_selected;
 
 // The pre-walk rule, verbatim: scan every position 0..here, take it when the row is dense, when it is in the
 // trailing block, or when its complete block (p >> 2) binary-searches into the selection.

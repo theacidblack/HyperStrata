@@ -12,17 +12,17 @@
 
 namespace {
 
-using strata::poly::mmproj_refusal;
-using strata::poly::vision_arch;
-using strata::poly::vision_help_names;
-using strata::poly::vision_projector;
+using hyper::mmproj_refusal;
+using hyper::vision_arch;
+using hyper::vision_help_names;
+using hyper::vision_projector;
 
 const std::string kMmproj = "mmproj.gguf";
 
 }  // namespace
 
 int main() {
-    using namespace strata::test;
+    using namespace hyper::test;
 
     // Absent --mmproj: the family is text only, exactly as before.
     check_text(mmproj_refusal("qwen4exp", ""), "", "qwen4exp without --mmproj is unchanged");

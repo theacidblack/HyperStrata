@@ -13,7 +13,7 @@
 // usage: qwen4_gdn_pair_test   (exit 0: every case matched; exit 77: no card)
 #include "gdn/qwen4_gdn.hpp"
 
-#include "strata/kernels/native_mmvq.hpp"
+#include "hyper/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -25,7 +25,7 @@
 
 namespace {
 
-namespace q4 = strata::poly::qwen4;
+namespace q4 = hyper::qwen4;
 
 struct Case {
     const char* name;
@@ -98,7 +98,7 @@ bool check(const Case& c, int rows, unsigned seed, cudaStream_t st) {
     float* d_gotb = up(got_b);
     float* d_gota = up(got_a);
     void* d_xq = nullptr;
-    const size_t qbytes = strata::kernels::native_q8_1_bytes(kIn) * (size_t) rows;
+    const size_t qbytes = hyper::kernels::native_q8_1_bytes(kIn) * (size_t) rows;
     const bool alloc = d_beta && d_alpha && d_x && d_refb && d_refa && d_gotb && d_gota &&
                        cudaMalloc(&d_xq, qbytes) == cudaSuccess;
     bool ok = alloc;
@@ -106,14 +106,14 @@ bool check(const Case& c, int rows, unsigned seed, cudaStream_t st) {
         // The image quant_xn() writes: each token's blocks back to back, so the pair call can step a token at
         // native_q8_1_bytes(kIn).
         cudaMemsetAsync(d_xq, 0, qbytes, st);
-        strata::kernels::native_quantize_q8_1(d_x, d_xq, kIn * rows, 1, st);
+        hyper::kernels::native_quantize_q8_1(d_x, d_xq, kIn * rows, 1, st);
         // The two launches the pair call replaces, in groups of the 8 columns a multi-column call takes.
-        const size_t token = strata::kernels::native_q8_1_bytes(kIn);
+        const size_t token = hyper::kernels::native_q8_1_bytes(kIn);
         for (int t0 = 0; t0 < rows; t0 += 8) {
             const int n = rows - t0 < 8 ? rows - t0 : 8;
             const void* xq = (const std::uint8_t*) d_xq + (size_t) t0 * token;
-            strata::kernels::native_mmvq(c.type, d_beta, xq, d_refb + (size_t) t0 * kHead, kIn, kHead, n, st);
-            strata::kernels::native_mmvq(c.type, d_alpha, xq, d_refa + (size_t) t0 * kHead, kIn, kHead, n, st);
+            hyper::kernels::native_mmvq(c.type, d_beta, xq, d_refb + (size_t) t0 * kHead, kIn, kHead, n, st);
+            hyper::kernels::native_mmvq(c.type, d_alpha, xq, d_refa + (size_t) t0 * kHead, kIn, kHead, n, st);
         }
         const bool one = q4::gdn_project_beta_alpha(c.type, d_beta, d_alpha, d_xq, d_gotb, d_gota, rows, kIn,
                                                     kHead, st);
@@ -149,7 +149,7 @@ bool check_gate() {
     // One row past the slot list's half (16) must be refused with nothing launched, so the caller keeps its two
     // launches.  A null output is refused the same way, before anything is read.
     float y[64] = {};
-    const bool wide = !q4::gdn_project_beta_alpha(12, y, y, y, y, y, strata::kernels::kMmvqSlotsMax / 2 + 1,
+    const bool wide = !q4::gdn_project_beta_alpha(12, y, y, y, y, y, hyper::kernels::kMmvqSlotsMax / 2 + 1,
                                                   kIn, kHead, nullptr);
     const bool zero = !q4::gdn_project_beta_alpha(12, nullptr, y, y, y, y, 1, kIn, kHead, nullptr);
     const bool ok = wide && zero;

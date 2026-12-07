@@ -52,7 +52,7 @@ uint32_t next(uint32_t& s) {
 }  // namespace
 
 int main() {
-    using namespace strata::poly;
+    using namespace hyper;
     std::printf("qwen4_route_test\n");
 
     constexpr int kNExpert = 256, kNUsed = 8;

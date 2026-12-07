@@ -5,11 +5,11 @@
 // threads at 64 registers does an RTX 3060 hold" on any machine, including one with no NVIDIA card.
 #pragma once
 
-#include "strata/core/gpu_lane.hpp"
+#include "hyper/core/gpu_lane.hpp"
 
 #include <cstdint>
 
-namespace strata::test {
+namespace hyper::test {
 
 /// How many blocks of `threads` threads and `regs` registers a lane can keep resident.  `smem` is
 /// the dynamic shared memory a block asks for; the static 48 KiB is already inside `smem_sm`.
@@ -21,7 +21,7 @@ struct Occupancy {
     int resident = 0;
 };
 
-inline Occupancy occupancy(const strata::core::GpuLane& l, int threads, int regs, uint64_t smem) {
+inline Occupancy occupancy(const hyper::core::GpuLane& l, int threads, int regs, uint64_t smem) {
     Occupancy o;
     const int regs_sm = 65536;   // the same on every lane the engine builds for
     o.by_blocks = l.blocks_sm > 0 ? l.blocks_sm : 32;
@@ -38,9 +38,9 @@ inline Occupancy occupancy(const strata::core::GpuLane& l, int threads, int regs
 
 /// A card of one lane with a VRAM size, for a capacity test.
 struct SimCard {
-    const strata::core::GpuLane* lane = nullptr;
+    const hyper::core::GpuLane* lane = nullptr;
     uint64_t total_bytes = 0;
     uint64_t free_bytes = 0;
 };
 
-}  // namespace strata::test
+}  // namespace hyper::test

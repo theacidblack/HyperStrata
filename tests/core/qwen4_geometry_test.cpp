@@ -26,7 +26,7 @@ struct TempDir {
     fs::path path;
     TempDir() {
         path = fs::temp_directory_path() /
-               ("strata-qwen4-geometry-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+               ("hyper-qwen4-geometry-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(path);
     }
     ~TempDir() {
@@ -96,13 +96,13 @@ std::vector<fixture::Kv> qwen4_keys() {
 bool has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
 
 /// Writes `kv` beside the others and reads it back through the same reader the engine uses.
-std::string shape_of(const fs::path& dir, const std::vector<fixture::Kv>& kv, strata::poly::Qwen4Shape& shape) {
+std::string shape_of(const fs::path& dir, const std::vector<fixture::Kv>& kv, hyper::Qwen4Shape& shape) {
     static int n = 0;
     const fs::path p = dir / ("q" + std::to_string(n++) + ".gguf");
     fixture::write(p, kv, {});
-    const strata::GgufFile f(p.string());
+    const hyper::GgufFile f(p.string());
     std::string err;
-    if (!strata::poly::read_qwen4_shape([&](const char* key) { return f.get(key); }, shape, err)) return err;
+    if (!hyper::read_qwen4_shape([&](const char* key) { return f.get(key); }, shape, err)) return err;
     return {};
 }
 
@@ -112,7 +112,7 @@ int main() {
     std::printf("qwen4_geometry_test\n");
     TempDir d;
     {
-        strata::poly::Qwen4Shape s;
+        hyper::Qwen4Shape s;
         const std::string err = shape_of(d.path, qwen4_keys(), s);
         check(err.empty(), "a complete qwen4exp file passes" + (err.empty() ? "" : ": " + err));
         check(s.block_count == 41 && s.n_nextn == 1 && s.n_layer == 40, "41 blocks, 1 nextn, 40 trunk layers");
@@ -133,28 +133,28 @@ int main() {
         check(s.ple_head_offsets.size() == 16 && s.ple_head_vocab_sizes.size() == 16, "16 PLE heads");
         check(s.n_layer == 40 && s.n_layer + s.n_nextn == s.block_count,
               "block 40 is the MTP block and is not one of the 40 trunk layers");
-        check(strata::poly::qwen4_mtp_problem(s, false, true, true, true).empty(),
+        check(hyper::qwen4_mtp_problem(s, false, true, true, true).empty(),
               "block 40 is accepted as the drafter: full attention, routed experts, nextn tensors");
-        check(has(strata::poly::qwen4_mtp_problem(s, true, true, true, true), "gated delta net"),
+        check(has(hyper::qwen4_mtp_problem(s, true, true, true, true), "gated delta net"),
               "a gated delta net block 40 is refused as the drafter");
-        check(has(strata::poly::qwen4_mtp_problem(s, false, false, true, true), "full-attention tensors"),
+        check(has(hyper::qwen4_mtp_problem(s, false, false, true, true), "full-attention tensors"),
               "block 40 without its attention tensors is refused as the drafter");
-        check(has(strata::poly::qwen4_mtp_problem(s, false, true, false, true), "routed experts"),
+        check(has(hyper::qwen4_mtp_problem(s, false, true, false, true), "routed experts"),
               "block 40 without routed experts is refused as the drafter");
-        check(has(strata::poly::qwen4_mtp_problem(s, false, true, true, false), "nextn"),
+        check(has(hyper::qwen4_mtp_problem(s, false, true, true, false), "nextn"),
               "block 40 without its nextn tensors is refused as the drafter");
     }
     {
-        strata::poly::Qwen4Shape s;
+        hyper::Qwen4Shape s;
         std::vector<fixture::Kv> kv = qwen4_keys();
         for (auto it = kv.begin(); it != kv.end(); ++it)
             if (it->key == "qwen4exp.nextn_predict_layers") { it->u = 0; break; }
         const std::string err = shape_of(d.path, kv, s);
-        check(has(err, "nextn_predict_layers") && has(err, "0"),
-              "a file without the MTP block (nextn_predict_layers 0) is refused, naming the key and value");
+        check(err.empty() && s.n_nextn == 0 && s.n_layer == 40,
+              "a file with nextn_predict_layers 0 loads as a trunk-only model");
     }
     {
-        strata::poly::Qwen4Shape s;
+        hyper::Qwen4Shape s;
         std::vector<fixture::Kv> kv = qwen4_keys();
         for (auto it = kv.begin(); it != kv.end(); ++it)
             if (it->key == "qwen4exp.attention.recurrent_layers") { kv.erase(it); break; }
@@ -163,16 +163,29 @@ int main() {
               "a file without attention.recurrent_layers is refused, naming the key");
     }
     {
-        strata::poly::Qwen4Shape s;
+        hyper::Qwen4Shape s;
         std::vector<fixture::Kv> kv = qwen4_keys();
         for (auto it = kv.begin(); it != kv.end(); ++it)
             if (it->key == "qwen4exp.block_count") { it->u = 40; break; }
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if (it->key == "qwen4exp.nextn_predict_layers") { it->u = 0; break; }
+        // A 40-block file carries 40-entry per-block arrays, not 41: block 40 does not exist.
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if ((it->key == "qwen4exp.attention.recurrent_layers" || it->key == "qwen4exp.compress_ratios") &&
+                it->arr.size() == 41)
+                it->arr.pop_back();
         const std::string err = shape_of(d.path, kv, s);
-        check(has(err, "block_count") && has(err, "40") && has(err, "41"),
-              "block_count 40 is refused with its value and the expected one");
+        check(err.empty() && s.block_count == 40 && s.n_layer == 40 && s.n_nextn == 0,
+              "block_count 40 with no nextn layers loads as a trunk-only model");
+        std::vector<fixture::Kv> bad = kv;
+        for (auto it = bad.begin(); it != bad.end(); ++it)
+            if (it->key == "qwen4exp.nextn_predict_layers") { it->u = 1; break; }
+        const std::string err2 = shape_of(d.path, bad, s);
+        check(has(err2, "block_count") && has(err2, "40") && has(err2, "41"),
+              "block_count 40 with a nextn block is refused, naming both shapes");
     }
     {
-        strata::poly::Qwen4Shape s;
+        hyper::Qwen4Shape s;
         std::vector<fixture::Kv> kv = qwen4_keys();
         for (auto it = kv.begin(); it != kv.end(); ++it)
             if (it->key == "qwen4exp.expert_count") { it->u = 255; break; }
@@ -180,7 +193,7 @@ int main() {
         check(has(err, "expert_count") && has(err, "255"), "expert_count 255 is refused, naming the key and value");
     }
     {
-        strata::poly::Qwen4Shape s;
+        hyper::Qwen4Shape s;
         std::vector<fixture::Kv> kv = qwen4_keys();
         for (auto it = kv.begin(); it != kv.end(); ++it)
             if (it->key == "qwen4exp.attention.recurrent_layers") { it->arr[(size_t) 3] = 1; break; }
@@ -189,7 +202,7 @@ int main() {
               "a GDN bit on attention block 3 is refused, naming the entry");
     }
     {
-        strata::poly::Qwen4Shape s;
+        hyper::Qwen4Shape s;
         std::vector<fixture::Kv> kv = qwen4_keys();
         for (auto it = kv.begin(); it != kv.end(); ++it)
             if (it->key == "qwen4exp.attention.indexer.top_k") { kv.erase(it); break; }
@@ -198,7 +211,7 @@ int main() {
               "a file without the indexer's top_k is refused, naming the key");
     }
     {
-        strata::poly::Qwen4Shape s;
+        hyper::Qwen4Shape s;
         std::vector<fixture::Kv> kv = qwen4_keys();
         for (auto it = kv.begin(); it != kv.end(); ++it)
             if (it->key == "qwen4exp.attention.compress_ratios") { it->arr[(size_t) 4] = 4; break; }

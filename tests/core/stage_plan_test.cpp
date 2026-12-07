@@ -4,7 +4,7 @@
 // its cost, and none of them needs a driver:
 //
 //   1. a RAM-pool expert (gate, up and down back to back) is two host copies, its gate and up as one; the control
-//      arm (STRATA_STAGE_AB=0) and a mapped expert are three;
+//      arm (HYPER_STAGE_AB=0) and a mapped expert are three;
 //   2. every copy's destination lies inside the chunk's c*step + c*d_bytes bytes of the pinned buffer, and no two
 //      destinations overlap;
 //   3. the same bytes are asked for either way: an expert's gate, up and down, exactly once each.
@@ -20,12 +20,12 @@
 #include <cstdio>
 
 namespace {
-using strata::test::check;
-using strata::test::check_eq;
-using strata::poly::StagePiece;
-using strata::poly::stage_fill_threads;
-using strata::poly::stage_keeps;
-using strata::poly::stage_pieces;
+using hyper::test::check;
+using hyper::test::check_eq;
+using hyper::StagePiece;
+using hyper::stage_fill_threads;
+using hyper::stage_keeps;
+using hyper::stage_pieces;
 
 // The shapes the plan is exercised on: a Qwen4-sized expert (a 2,039,808-byte slot, gate and up each 1,376,256
 // bytes, down 663,552) and a small synthetic one, so a stride bug cannot hide behind one set of numbers.
@@ -118,5 +118,5 @@ int main() {
     check(!stage_keeps(true, 5, 5, false, false, 60.0, 100.0), "a router slower than half the copy's time does not");
     check(stage_keeps(true, 5, 5, false, true, 60.0, 100.0), "a frozen answer keeps what the first token saw");
 
-    return strata::test::report("stage_plan_test");
+    return hyper::test::report("stage_plan_test");
 }

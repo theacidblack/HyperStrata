@@ -43,7 +43,7 @@ def accepts(path: Path) -> tuple[bool, str]:
 
 def main() -> int:
     s = Suite("gguf_corrupt")
-    with tempfile.TemporaryDirectory(prefix="strata-gguf-") as td:
+    with tempfile.TemporaryDirectory(prefix="hyper-gguf-") as td:
         tmp = Path(td)
 
         # An empty file is the most common truncated download.
@@ -60,6 +60,19 @@ def main() -> int:
         ok, why = refuses(write(tmp, "v2.gguf", head))
         s.check(ok, "a GGUF v2 file is refused")
         s.has(why, "v2", "the version is named")
+
+        # A big-endian writer stores the magic and every integer most-significant byte first.  These
+        # are real published files; the refusal must name the endianness, not a corrupt header.
+        be_magic = struct.pack(">I", MAGIC) + struct.pack(">IQQ", 3, 0, 0)
+        ok, why = refuses(write(tmp, "be-magic.gguf", be_magic))
+        s.check(ok, "a big-endian magic is refused")
+        s.has(why, "big-endian", "the big-endian magic is named")
+
+        be_version = struct.pack("<I", MAGIC) + struct.pack(">IQQ", 3, 0, 0)
+        ok, why = refuses(write(tmp, "be-version.gguf", be_version))
+        s.check(ok, "a big-endian version is refused")
+        s.has(why, "big-endian", "the byte-swapped version is named as big-endian")
+        s.has(why, "little-endian", "the refusal says what to re-save with")
 
         # A header cut off in the middle.
         ok, why = refuses(write(tmp, "short.gguf", struct.pack("<I", MAGIC) + b"\x00\x00\x00"))

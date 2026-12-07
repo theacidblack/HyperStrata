@@ -19,7 +19,7 @@
 #include "attention/qwen4_attend_mask.hpp"
 #endif
 
-namespace q4 = strata::poly::qwen4;
+namespace q4 = hyper::qwen4;
 
 namespace {
 
@@ -64,7 +64,7 @@ float rnd(float lo, float hi) {
 // so "the mask" here is the mask the card would read.
 std::vector<int64_t> visible_positions(const std::vector<int32_t>& sel, int stride, int64_t here, int64_t tf,
                                        int64_t tl) {
-    strata::poly::qwen4::AttendMaskWalk walk;
+    hyper::qwen4::AttendMaskWalk walk;
     walk.init(sel.data(), stride, here, tf, tl);
     std::vector<int64_t> out;
     for (int64_t p; walk.next(p);) out.push_back(p);
@@ -435,7 +435,7 @@ int main() {
 
     // ------------------------------------------------------- block 40 selects like a trunk QSA layer
     // The MTP drafter is a QSA layer: above the budget a draft selects the indexer's top blocks, as the reference
-    // layer was trained.  STRATA_QWEN4_MTP_QSA=0 keeps it dense over the whole prefix.  The trunk is never the
+    // layer was trained.  HYPER_QWEN4_MTP_QSA=0 keeps it dense over the whole prefix.  The trunk is never the
     // control's subject, so a run with the control must select exactly as a run without it in every trunk layer.
     {
         const long long above = q4::kQsaSparseAbove + 4096, at = q4::kQsaSparseAbove;
@@ -447,7 +447,7 @@ int main() {
                   q4::qsa_selection_runs(true, above, 1, true, true),
               "select: block 40 and a trunk layer agree above the budget (the drafter's reference rule)");
         check(!q4::qsa_selection_runs(true, above, 1, true, false),
-              "select: STRATA_QWEN4_MTP_QSA=0 keeps block 40 dense over the whole prefix");
+              "select: HYPER_QWEN4_MTP_QSA=0 keeps block 40 dense over the whole prefix");
         check(q4::qsa_selection_runs(false, above, 1, true, false),
               "select: the control changes no trunk layer");
         check(!q4::qsa_selection_runs(true, at, 1, true, true), "select: block 40 stays dense at the budget too");

@@ -42,7 +42,7 @@
   with an illegal instruction here. No speed number changed.
 - 2026-11-30: The engine refuses what it cannot serve before it loads a model. A card whose major
   version is above every compiled SASS major now stops with a sentence instead of running every
-  kernel from PTX; `STRATA_ALLOW_PTX_JIT=1` allows it with a warning. A driver older than the CUDA
+  kernel from PTX; `HYPER_ALLOW_PTX_JIT=1` allows it with a warning. A driver older than the CUDA
   runtime the binary was built against stops with both versions printed. Lane 75's resident blocks
   an SM reads 16 in the engine table, not 32. The MXFP4 image test now accepts only 12.0 and 12.1,
   so 10.0 and 10.3 send an MXFP4 file to the int8 tiles instead of an unbuilt path. No speed number
@@ -106,12 +106,12 @@
   `tests/AGENTS.md` states the rules, `tests/README.md` the catalogue. Five files that predate the
   registration rule are listed by name so the list can only shrink.
 - 2026-11-30: The engine knows its lanes as data, not as scattered `cc ==` tests. A new table
-  (`include/strata/core/gpu_lane.hpp`, `src/core/gpu_lane.cpp`) holds each lane's own limits and
+  (`include/hyper/core/gpu_lane.hpp`, `src/core/gpu_lane.cpp`) holds each lane's own limits and
   instructions: opt-in shared memory (163 KiB on 8.0, 99 KiB on 8.6 and 12.0, 227 KiB on 9.0/10.0,
   100 KiB on GB10), resident threads, DP4A, the tensor step, `ldmatrix`, `cp.async`, bf16, fp8 and
   fp4, and the toolkit window. A start prints the lane and its note, refuses a card with no lane
   naming every lane it could have been, and judges the memory plan through the table, so GB10 is
-  measured against its shared pool and not against a free figure that under-reports. `strata-device`
+  measured against its shared pool and not against a free figure that under-reports. `hyper-device`
   prints the same lane line. The lab carries the same table: the run warning reads the card's lane
   instead of the model's GGUF arch (it never matched before), and 6.1 now says that q8_0 is the
   faster cache there. New `docs/GPU_LANES.md`; `gpu_lane_test` covers 48 laws; the lab's arch
@@ -144,7 +144,7 @@
   nvcc lists the arch: a 12.8/12.9 toolkit cannot reach the configure step and fail there.
 - 2026-11-30: The lab builds the Pascal and Volta lanes on both OSes. For `60`, `61` and `70` it
   picks a CUDA 12.x toolkit from that toolkit's own `nvcc`, passes
-  `-DSTRATA_EXPERIMENTAL_SM60=ON`, and stops with the reason when only CUDA 13 is installed. On
+  `-DHYPER_EXPERIMENTAL_SM60=ON`, and stops with the reason when only CUDA 13 is installed. On
   Linux it reads the toolkits under `/usr/local/cuda*`.
 
 - 2026-11-30: Linux gets the same lab. `hyper_lab.sh` starts the one TUI through PowerShell 7, so
@@ -201,9 +201,9 @@
   allocating an fp16 cache; the NVFP4 global scale is bounds-checked like every other tensor read,
   so a truncated file fails with a message instead of reading past the mapping. A Windows build
   copies `cublas64_*.dll` and `cublasLt64_*.dll` beside `hyper.exe` and registers an install rule,
-  so the engine starts without the CUDA `bin` on `PATH`. `-DSTRATA_ENABLE_HIP=ON` now stops at
+  so the engine starts without the CUDA `bin` on `PATH`. `-DHYPER_ENABLE_HIP=ON` now stops at
   configure with one sentence instead of failing on a target that is not here, and
-  `strata-vision` says which `-DLLAMA_DIR` to pass instead of defaulting to a missing folder.
+  `hyper-vision` says which `-DLLAMA_DIR` to pass instead of defaulting to a missing folder.
   Pillow moves to 13.0.0 (12.3.0 carried reachable decoder advisories), `jsonschema` and its
   dependencies are pinned for `response_format`, and the Python floor is 3.11. Docs now state that
   the engine test list is not in this source tree, that Inkling 2 accepts all three KV formats
@@ -223,10 +223,10 @@
 - 2026-11-27: The engine core is documented as experimental in `README.md`, `docs/ARCHITECTURE.md`
   and `AGENTS.md`. Flags, run-config fields and environment names may change between builds; a
   speed number belongs to one binary and one arch; three arches are supported and others are
-  refused; "works" means the verification matrix passed for that arch. The lineage from Strata
-  and PolyStrata is stated without calling this a maintained fork of either.
-- 2026-11-27: `docs/ARCHITECTURE.md` maps the shipped path (`hyper` -> `strata_poly_mmq` ->
-  `strata_kernels` -> `strata_core` and `strata_artifact`, plus `strata_spec`, `ggml-cpu` and
+  refused; "works" means the verification matrix passed for that arch. The lineage from Hyper
+  and Hyper is stated without calling this a maintained fork of either.
+- 2026-11-27: `docs/ARCHITECTURE.md` maps the shipped path (`hyper` -> `hyper_mmq` ->
+  `hyper_kernels` -> `hyper_core` and `hyper_artifact`, plus `hyper_spec`, `ggml-cpu` and
   `ggml-base`), the three architectures with their one registry row per layer, and the legacy
   targets the lab does not build. The page states the arch isolation law: each arch owns its
   files and its registry row, shared code branches only through that row, and an optimization is
@@ -297,7 +297,7 @@ uses a separate build lane.
   duplicate or a reserved key used as an action.
 - 2026-11-26: The boot show draws HYPERSTRATA as one word in block letters. Any key skips it,
   and it ends by itself.
-- 2026-11-26: A q4_0 flash-attention kernel for the prompt read. The env flag STRATA_FATTN_Q4
+- 2026-11-26: A q4_0 flash-attention kernel for the prompt read. The env flag HYPER_FATTN_Q4
   selects it, and the default is on; =0 restores the older batch path.
 - 2026-11-26: The Flint 128-wide attention kernel now reads q4_0 and q8_0 KV, under the same
   env flag.
@@ -306,7 +306,7 @@ uses a separate build lane.
 - 2026-11-26: `--cpu-cores N|LIST` and `--cpu-threads LIST` keep the process on chosen physical
   cores or logical processors. Both are Windows only.
 - 2026-11-26: An optional checkpoint at the end of each answer, behind
-  STRATA_CACHE_AFTER_ANSWER=1 and off by default. A later turn can go on from the answer without
+  HYPER_CACHE_AFTER_ANSWER=1 and off by default. A later turn can go on from the answer without
   reading it again.
 - 2026-11-26: An experimental build option for cards below compute 7.5. It compiles Pascal
   sm_60 and sm_61 and Volta sm_70 with a CUDA 12.x toolkit.
@@ -360,7 +360,7 @@ uses a separate build lane.
 ### Removed
 
 - 2026-11-26: HIP is out of the supported path. The lab, the server and the tested build are CUDA
-  only; the ROCm/HIP CMake lane (`Dockerfile.rocm`, `include/strata/*hip_compat`, `tests/hip`)
+  only; the ROCm/HIP CMake lane (`Dockerfile.rocm`, `include/hyper/*hip_compat`, `tests/hip`)
   stays in the tree for development and is not supported, tested or measured here.
 - 2026-11-26: The Metal code path and its build switches.
 - 2026-11-26: The 32K and 64K family model presets. The context picker still offers 32K, 64K,
@@ -571,8 +571,8 @@ uses a separate build lane.
 | check | result | source |
 | --- | --- | --- |
 | Test suite after the HIP targets were removed | 62 of 63 pass | handoff 2026-11-26 |
-| `poly_fattn_test` | all cases pass | handoff 2026-11-26 |
-| `poly_sink_attend_test` | all cases pass | handoff 2026-11-26 |
+| `hyper_fattn_test` | all cases pass | handoff 2026-11-26 |
+| `hyper_sink_attend_test` | all cases pass | handoff 2026-11-26 |
 | q4 flash prompt read | 1,964.5 t/s against 1,889.0 t/s | handoff 2026-11-26 |
 | q4 flash difference | 3.9 percent, inside the 8.2 percent noise band | handoff 2026-11-26; `docs/BENCH.md` |
 | Attention kernel, 1,024 rows at 30k depth | 14.85 ms against 256.68 ms | handoff 2026-11-26 |
@@ -592,7 +592,7 @@ uses a separate build lane.
 A proposed split for the changed tree. This is a plan, not a commit.
 
 1. `engine: make q4_0 the default cache and add the q4 flash path`
-   Paths: `src/hyper/`, `src/kernels/`, `include/strata/`, `CMakeLists.txt`,
+   Paths: `src/hyper/`, `src/kernels/`, `include/hyper/`, `CMakeLists.txt`,
    `cmake/hip_backend.cmake`.
 2. `serve: keep the picture encoder on the CPU and off the model cores`
    Paths: `serve/`.

@@ -10,24 +10,19 @@ the symptom, the cause and the action.
 
 ## What you are setting up
 
-HyperStrata is one CUDA engine, `hyper`, for four model families on one PC:
+HyperStrata is one CUDA host, `hyper`, running four Hyper Engines on one PC:
 
-| family | model |
+| engine | model |
 | --- | --- |
-| Qwen3.6 | Qwen3.6-35B-A3B and its distills, such as Cyber-Tiel Coder |
-| Flint | Flint 40B-A2.5B |
-| Inkling 2 | Inkling-2-Mini |
 | Qwen4 | Qwen4-35B-A3B (the primary model since 2026-12-04) |
+| Qwen3.6 | Qwen3.6-35B-A3B and its distills, such as Cyber-Tiel Coder |
+| Inkling 2 | Inkling-2-Mini |
+| Flint | Flint 40B-A2.5B |
 
-The engine serves GGUF files. A Python server in `serve/` starts it and exposes the OpenAI and
-Anthropic APIs on `127.0.0.1:8080`. The lab is the normal entry point: `hyper_lab.bat` on Windows, `hyper_lab.sh` on Linux. It runs
-the engine and the server in one window.
+Each engine is its own code: its loader, attention, experts, cache, KV, kernels, quant dispatch and
+tests live in its own folder, and nothing on that path is a shared model layer. The host is thin.
+The four are the only families supported, and each one is experimental.
 
-The target is an NVIDIA card with 8 GB VRAM and 32 GB of RAM. A larger card works too.
-
-The engine core is experimental. Never describe it to the user as stable, finished or
-production-ready. Flags, run-config fields and environment names can change between builds;
-performance belongs to one binary and one arch; only the four families above are supported.
 Say "experimental" when you report status, and keep "works" tied to the verification matrix for
 that arch rather than to a feature you saw once.
 
@@ -38,7 +33,7 @@ that arch rather than to a feature you saw once.
 - Keep the context at 131072 unless the user asks for another value. The lab offers presets up to
   262144, but 131072 is the working context.
 - Use the GGUF files in [docs/MODELS.md](docs/MODELS.md). Do not add IQ-only files.
-- The default build is native to this PC, and `STRATA_PORTABLE` is forced off in CMake; passing it
+- The default build is native to this PC, and `HYPER_PORTABLE` is forced off in CMake; passing it
   has no effect. A CPU floor names a different CPU, and that binary must not be run on this PC if
   the floor is above it.
 - Do not add a Metal, SYCL or HIP backend. This tree is CUDA only.
@@ -46,7 +41,7 @@ that arch rather than to a feature you saw once.
 - Ask before you start a server on a port that another program uses.
 - Report a measured number only from the engine's own log line.
 - The engine refuses a card whose major is above every compiled SASS major, and a driver older than
-  the CUDA runtime the build was made with. `STRATA_ALLOW_PTX_JIT=1` allows the card with a warning.
+  the CUDA runtime the build was made with. `HYPER_ALLOW_PTX_JIT=1` allows the card with a warning.
 
 ### Modular layout
 
@@ -137,7 +132,7 @@ Open a new terminal after an install so `PATH` is current. Record every install 
 Stop and tell the owner when one of these is true, because no install can fix it:
 
 - There is no NVIDIA card.
-- The compute capability is below 6.1, or below 7.5 without `-DSTRATA_EXPERIMENTAL_SM60=ON`.
+- The compute capability is below 6.1, or below 7.5 without `-DHYPER_EXPERIMENTAL_SM60=ON`.
   CMake refuses those values. A 6.1 (Pascal) card is an experimental build and needs a CUDA 12.x
   toolkit; CUDA 13 has no code for it.
 - The card reports 72 or 110. Those Jetson modules need a build on the device and were never
@@ -179,7 +174,7 @@ The engine builds for every value in the table. The build and a run are proven h
 other value is compile-only on this rig: no run and no speed number exists for it. Do not claim one.
 
 CUDA 13 removed `sm_60`, `sm_61` and `sm_70`. A Pascal or Volta build needs a CUDA 12.x toolkit
-(12.4 is proven), the flag `-DSTRATA_EXPERIMENTAL_SM60=ON`, and the value with no `-real`.
+(12.4 is proven), the flag `-DHYPER_EXPERIMENTAL_SM60=ON`, and the value with no `-real`.
 Every other lane takes CUDA 12.x or 13.x; `100`, `103`, `110` and `121` need CUDA 13.x. A 12.0
 build needs CUDA 13.0 or newer; 12.8 crashed on long prompts. `110` and `121` are aarch64
 devices, so the build runs on the device itself.
@@ -194,7 +189,7 @@ From the repository root, in an x64 Native Tools prompt for VS 2022:
 set "CL="
 cmake -S . -B build-hyper -G "Visual Studio 17 2022" -A x64 ^
   -DCMAKE_BUILD_TYPE=Release ^
-  -DSTRATA_ENABLE_CUDA=ON ^
+  -DHYPER_ENABLE_CUDA=ON ^
   -DGGML_NATIVE=ON ^
   -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build build-hyper --config Release --target hyper --parallel 6
@@ -206,7 +201,7 @@ Change `86` to the value from step 2, and `6` to a sensible job count for the PC
 configure downloads a pinned copy of llama.cpp. It needs network access one time.
 
 A 6.1 (Pascal) build needs a CUDA 12.x toolkit. Use the Ninja generator, set
-`-DCMAKE_CUDA_COMPILER` to that toolkit's `nvcc`, add `-DSTRATA_EXPERIMENTAL_SM60=ON` and
+`-DCMAKE_CUDA_COMPILER` to that toolkit's `nvcc`, add `-DHYPER_EXPERIMENTAL_SM60=ON` and
 `-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler`.
 
 On Linux, drop the generator and the `-A x64` argument, and copy `build-hyper/hyper` to
@@ -296,7 +291,7 @@ The server needs a tokenizer folder for each model. The lab builds it on the fir
 this only when you run the server by hand:
 
 ```
-python tools/strata_tokenizer.py --gguf "path/to/model.gguf" --out "hyper-lab/packs/my-model"
+python tools/hyper_tokenizer.py --gguf "path/to/model.gguf" --out "hyper-lab/packs/my-model"
 ```
 
 On Windows the separators are `\`, on Linux `/`; the tree and the result are the same. The result is
@@ -307,7 +302,7 @@ On Windows the separators are `\`, on Linux `/`; the tree and the result are the
 Start the server. Use the config the lab wrote under `hyper-lab/run/`:
 
 ```
-python serve/server.py --engine strata --config "hyper-lab/run/<name>.json" --port 8080
+python serve/server.py --engine hyper --config "hyper-lab/run/<name>.json" --port 8080
 ```
 
 Then check it from either system:
@@ -350,14 +345,14 @@ Do not promise a speed. Do not quote a number you did not see in the log.
 | `LNK1136` or a broken object | a failed build left a zero-byte object | delete `build-hyper` and rebuild |
 | `no kernel image is available` | the build has no code for this card | rebuild with the correct architecture |
 | the engine stops at start on a 20/30/40 card | the build targeted 120 only | give the card's value |
-| the engine stops at start on a GTX 10 card | the build used CUDA 13, or the value was not `61` | build with CUDA 12.x, `-DSTRATA_EXPERIMENTAL_SM60=ON` and value `61` |
+| the engine stops at start on a GTX 10 card | the build used CUDA 13, or the value was not `61` | build with CUDA 12.x, `-DHYPER_EXPERIMENTAL_SM60=ON` and value `61` |
 | port 8080 is in use | an old server is alive | stop it; the port can stay held for about 60 s |
 | a CUDA error during a run | the context is broken | stop the server and start it again |
 | a picture request to Inkling | the projector patch was not applied to the llama.cpp checkout | run `tools\vision\Add-Inkling2v.ps1 -LlamaDir <checkout>`, then rebuild the pictures stage |
 
 ## If you change this repository
 
-- Build with `-DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON`.
+- Build with `-DHYPER_ENABLE_CUDA=ON -DGGML_NATIVE=ON`.
 - Engine tests: `tests/` is part of the tree and `ctest` registers 126 tests. From the build tree,
   run `ctest --output-on-failure`. Without a build, run `tests/run/hyper-tests.ps1` for the fast
   suite or `tests/run/precommit.ps1` for the suite plus the repository checks. The lab has its own

@@ -19,9 +19,9 @@
 #include <string>
 
 namespace fs = std::filesystem;
-using strata::test::check;
-using strata::test::check_has;
-using strata::test::check_lacks;
+using hyper::test::check;
+using hyper::test::check_has;
+using hyper::test::check_lacks;
 
 namespace {
 
@@ -36,8 +36,8 @@ std::string read_source(const char* name) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         std::fprintf(stderr, "FAIL cannot open %s\n", path.c_str());
-        strata::test::failures += 1;
-        strata::test::checks += 1;
+        hyper::test::failures += 1;
+        hyper::test::checks += 1;
         return {};
     }
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
@@ -46,7 +46,7 @@ std::string read_source(const char* name) {
 }  // namespace
 
 int main() {
-    using strata::poly::qwen4::layer_replays;
+    using hyper::qwen4::layer_replays;
 
     // A gated delta net replays in every mode; block 1 (a GDN block) is the one exception.
     check(layer_replays(true, 0, 1), "a GDN layer replays");
@@ -81,5 +81,5 @@ int main() {
     check_has(qwen4, "blocks_[(size_t) il].gdn ? 0 : room_key(n)",
               "an attention layer's recording is numbered by its room() band");
 
-    return strata::test::report("qwen4_replay_test");
+    return hyper::test::report("qwen4_replay_test");
 }

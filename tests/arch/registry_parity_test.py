@@ -120,7 +120,7 @@ def main() -> int:
     eng_kv = engine_kv()
     lab = lab_rows()
     fam, aliases, vision = serve()
-    models_row, archs_row = newlab()
+    models_row, archyper_row = newlab()
 
     # One set of GGUF arch strings across the layers.  `tiel36` is a preset alias, not a GGUF
     # architecture, so the server may carry it and the engine need not.
@@ -169,15 +169,15 @@ def main() -> int:
     s.eq([name for name, row in lab.items() if "qwen4exp" in row["archs"]], ["qwen4"],
          "the legacy lab owns qwen4exp under qwen4")
     s.eq(models_row.get("archs"), ["qwen4exp"], "the new lab models.py registers qwen4exp")
-    s.eq(archs_row.get("archs"), ["qwen4exp"], "the new lab archs.py registers qwen4exp")
+    s.eq(archyper_row.get("archs"), ["qwen4exp"], "the new lab archs.py registers qwen4exp")
     s.eq(models_row.get("scan"), ["qwen4exp"], "the new lab scans qwen4exp")
-    s.eq(archs_row.get("scan"), ["qwen4exp"], "the new lab archs.py scans qwen4exp")
+    s.eq(archyper_row.get("scan"), ["qwen4exp"], "the new lab archs.py scans qwen4exp")
     s.eq(models_row.get("refused"), [], "the new lab models.py launches qwen4exp")
-    s.eq(archs_row.get("refused"), [], "the new lab archs.py launches qwen4exp")
+    s.eq(archyper_row.get("refused"), [], "the new lab archs.py launches qwen4exp")
     s.eq(models_row.get("vision"), True, "the new lab gives Qwen4 pictures")
-    s.eq(archs_row.get("vision"), True, "the new lab archs.py gives Qwen4 pictures")
+    s.eq(archyper_row.get("vision"), True, "the new lab archs.py gives Qwen4 pictures")
     s.eq(sorted(models_row.get("kv", [])), ["fp16", "q4_0", "q8_0"], "the new lab gives Qwen4 the three KV formats")
-    s.eq(archs_row.get("draft"), ["mtp"], "the new lab archs.py gives Qwen4 an MTP draft")
+    s.eq(archyper_row.get("draft"), ["mtp"], "the new lab archs.py gives Qwen4 an MTP draft")
 
     return s.report()
 

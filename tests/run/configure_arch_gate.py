@@ -4,7 +4,7 @@ is refused by our configure step, with our sentence, before nvcc's compiler test
 
   python configure_arch_gate.py --cmake <cmake> [--source <dev>] [--cuda-toolkit <root-or-nvcc> ...]
 
-Case A: -DCMAKE_CUDA_ARCHITECTURES=60 (with -DSTRATA_EXPERIMENTAL_SM60=ON) on a CUDA 13 toolkit
+Case A: -DCMAKE_CUDA_ARCHITECTURES=60 (with -DHYPER_EXPERIMENTAL_SM60=ON) on a CUDA 13 toolkit
 must fail with the Pascal/Volta sentence.
 Case B: -DCMAKE_CUDA_ARCHITECTURES=100 on a CUDA 12 toolkit must fail with the CUDA-13 sentence.
 
@@ -123,12 +123,12 @@ def run_case(cmake: str, source: str, root: Path, arch: str, experimental: bool,
     if nvcc is None:
         print(f"SKIP {label}: {root} has no bin/nvcc")
         return True
-    with tempfile.TemporaryDirectory(prefix="strata-arch-gate-") as build:
+    with tempfile.TemporaryDirectory(prefix="hyper-arch-gate-") as build:
         command = [
             cmake,
             "-S", source,
             "-B", build,
-            "-DSTRATA_ENABLE_CUDA=ON",
+            "-DHYPER_ENABLE_CUDA=ON",
             "-DCMAKE_CUDA_ARCHITECTURES=" + arch,
             "-DCMAKE_CUDA_COMPILER=" + str(nvcc),
             "-DCUDAToolkit_ROOT=" + str(root),
@@ -136,7 +136,7 @@ def run_case(cmake: str, source: str, root: Path, arch: str, experimental: bool,
             "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
         ]
         if experimental:
-            command.append("-DSTRATA_EXPERIMENTAL_SM60=ON")
+            command.append("-DHYPER_EXPERIMENTAL_SM60=ON")
         try:
             r = subprocess.run(command, capture_output=True, text=True, timeout=240)
         except subprocess.TimeoutExpired:

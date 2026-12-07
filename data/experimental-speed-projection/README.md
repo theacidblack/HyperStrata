@@ -1,6 +1,6 @@
 # experimental-speed-projection (not used by this fork)
 
-This folder came from upstream PolyStrata. It holds a 480 KB control vector for
+This folder came from upstream Hyper. It holds a 480 KB control vector for
 Qwen3.8-Flash-Next and the settings its authors selected.
 
 **This fork does not use it.** The engine `hyper` does not load a control vector and does not take

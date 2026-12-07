@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 
-using strata::poly::ExpertHint;
+using hyper::ExpertHint;
 
 namespace {
 
@@ -189,7 +189,7 @@ void test_above_the_old_cap() {
 }
 
 // The order stream next() reads can be switched off.  The partner predictor reads it only on the v2 cache with
-// STRATA_EXPERT_CACHE_PARTNER on; on the other arms (v1, or the partner predictor set to 0 for an A/B) the ring was
+// HYPER_EXPERT_CACHE_PARTNER on; on the other arms (v1, or the partner predictor set to 0 for an A/B) the ring was
 // written on every routed token of every layer and never read.  Off, observe() must keep the partner counts but
 // leave the ring alone, so next() returns nothing; on again, it records and answers as before.  The table's size
 // does not change either way (the switch sits in the tail padding the size pin already allows for).

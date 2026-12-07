@@ -139,16 +139,37 @@ class LogStreamPanel(Vertical):
         lines = list(view.lines)
         key = (str(view.path), view.level, view.search, self.wrap)
         following = view.follow and view.rows_back == 0
-        if not force and self._painted is not None and key == self._key:
-            total = len(lines)
-            if total == self._total and lines[-1] == self._source_last:
-                return
-            if following and total > self._total:
-                self._write(lines[-(total - self._total):])
-                self._total = total
-                self._source_last = lines[-1]
+        if not force and self._painted is not None and key == self._key and following:
+            fresh = self._delta(lines)
+            if fresh is not None:
+                if fresh:
+                    self._write(fresh)
+                self._total = len(lines)
+                self._source_last = lines[-1] if lines else ""
                 return
         self._repaint(list(view.window), key, len(lines), lines[-1] if lines else "")
+
+    def _delta(self, lines: list[str]) -> list[str] | None:
+        """The lines appended since the last paint, or None for a full repaint.
+
+        The window slides once it is full: the old last line is still in the
+        new window, so everything after it is the delta.  If it is gone the
+        file moved more than a window and the honest answer is a repaint.
+        """
+        total = len(lines)
+        if total == self._total:
+            if not lines or lines[-1] == self._source_last:
+                return []
+            if not self._source_last:
+                return None
+            try:
+                at = lines.index(self._source_last)
+            except ValueError:
+                return None
+            return lines[at + 1:]
+        if total > self._total:
+            return lines[self._total:]
+        return None
 
     def _head_text(self, view) -> str:  # noqa: ANN001 - a LogView
         files = self.follower.files(refresh=False)

@@ -1,4 +1,4 @@
-// tests/core/dev_env_test.cpp - the startup storybook (STRATA_DEV_LOG's DEV_ENV header).
+// tests/core/dev_env_test.cpp - the startup storybook (HYPER_DEV_LOG's DEV_ENV header).
 //
 // A user sends this file and two questions follow: which machine, which model, which arms.  So the
 // shape is a promise: one key=value line per fact in a fixed order, no value that can carry a
@@ -16,11 +16,11 @@
 
 namespace {
 
-using strata::test::check;
-using strata::test::check_eq;
-using strata::test::check_has;
-using strata::test::check_text;
-using strata::test::report;
+using hyper::test::check;
+using hyper::test::check_eq;
+using hyper::test::check_has;
+using hyper::test::check_text;
+using hyper::test::report;
 
 void set_var(const char* key, const char* value) {
 #if defined(_WIN32)
@@ -45,8 +45,8 @@ std::string key_of(const std::string& line) {
     return eq == std::string::npos ? std::string() : line.substr(pre.size(), eq - pre.size());
 }
 
-strata::poly::DevEnv fixture() {
-    strata::poly::DevEnv e;
+hyper::DevEnv fixture() {
+    hyper::DevEnv e;
     e.os = "TestOS";
     e.os_version = "1.2.3";
     e.os_build = "456";
@@ -95,7 +95,7 @@ strata::poly::DevEnv fixture() {
     e.vram_reserve_mib = 384;
     e.expert_cache_experts = 480;
     e.expert_cache_gib = 3.25;
-    e.env = {{"STRATA_EXPERT_CACHE", "2"}, {"STRATA_QWEN4_IDX_KV", "q8_0"}};
+    e.env = {{"HYPER_EXPERT_CACHE", "2"}, {"HYPER_QWEN4_IDX_KV", "q8_0"}};
     e.notes = {"a note with spaces"};
     return e;
 }
@@ -112,8 +112,8 @@ const char* const kKeys[] = {
 };
 
 void test_shape() {
-    const strata::poly::DevEnv e = fixture();
-    const std::vector<std::string> lines = strata::poly::dev_env_lines(e);
+    const hyper::DevEnv e = fixture();
+    const std::vector<std::string> lines = hyper::dev_env_lines(e);
 
     // The fixed key order, before the environment and the notes.
     size_t i = 0;
@@ -125,14 +125,14 @@ void test_shape() {
         check_text(key_of(lines[i]), kKeys[i], "a fact keeps its place in the key order");
     }
     if (i == sizeof kKeys / sizeof kKeys[0] && i + 4 <= lines.size()) {
-        check_text(key_of(lines[i]), "env_STRATA_EXPERT_CACHE", "the first environment line follows the config");
-        check_text(key_of(lines[i + 1]), "env_STRATA_QWEN4_IDX_KV", "the second environment line follows");
+        check_text(key_of(lines[i]), "env_HYPER_EXPERT_CACHE", "the first environment line follows the config");
+        check_text(key_of(lines[i + 1]), "env_HYPER_QWEN4_IDX_KV", "the second environment line follows");
         check_text(key_of(lines[i + 2]), "expert_cache_experts", "the cache count follows the environment");
         check_text(key_of(lines[i + 3]), "expert_cache_gib", "the cache size is last");
     }
 
     // Values, including a path with spaces folded and a fixed rounding.
-    const std::string text = strata::poly::dev_env_header(e);
+    const std::string text = hyper::dev_env_header(e);
     check_has(text, "DEV_ENV os=TestOS", "the OS value is kept");
     check_has(text, "DEV_ENV cpu=A_Test_CPU_3000", "a brand with spaces is folded");
     check_has(text, "DEV_ENV model_file=C:\\models\\a_b.gguf", "a path with a space is folded");
@@ -140,7 +140,7 @@ void test_shape() {
     check_has(text, "DEV_ENV kv=q4_0", "the KV format is a name");
     check_has(text, "DEV_ENV expert_hit_target=72.5", "a hit target keeps one decimal");
     check_has(text, "DEV_ENV expert_cache_gib=3.25", "the cache keeps two decimals");
-    check_has(text, "DEV_ENV env_STRATA_EXPERT_CACHE=2", "an environment value is printed");
+    check_has(text, "DEV_ENV env_HYPER_EXPERT_CACHE=2", "an environment value is printed");
 
     // One pair a token: no empty key, no double space, printable ASCII, one DEV_NOTE at the end.
     for (const std::string& line : lines) {
@@ -162,12 +162,12 @@ void test_shape() {
 void test_unknown() {
     // A machine with no card: the gather's CUDA half is not compiled into this test target, so the
     // same "unknown" shape a failed call gives is what we see.
-    strata::poly::DevEnvInputs in;
+    hyper::DevEnvInputs in;
     in.model_file = "m.gguf";
     in.model_arch = "qwen4exp";
     in.kv = "q4_0";
     in.expert_policy = "classic";
-    const std::string text = strata::poly::dev_env_header(strata::poly::dev_env_gather(in));
+    const std::string text = hyper::dev_env_header(hyper::dev_env_gather(in));
     check_has(text, "DEV_ENV gpu=unknown", "a missing card prints unknown, not garbage");
     check_has(text, "DEV_ENV cc=unknown", "a missing capability prints unknown");
     check_has(text, "DEV_ENV driver=unknown", "a failed driver call prints unknown");
@@ -176,65 +176,65 @@ void test_unknown() {
     check_has(text, "DEV_ENV model_quant=unknown", "a file without a quant prints unknown");
     check_has(text, "DEV_NOTE no_CUDA_device_was_enumerated", "the missing card is named");
 
-    strata::poly::DevEnv empty;
-    const std::string blank = strata::poly::dev_env_header(empty);
+    hyper::DevEnv empty;
+    const std::string blank = hyper::dev_env_header(empty);
     check_has(blank, "DEV_ENV os=unknown", "an unread OS prints unknown");
     check_has(blank, "DEV_ENV cores=unknown", "an unread core count prints unknown");
 }
 
 void test_env_sorted() {
-    clear_var("STRATA_DEV_ENV_TEST_A");
-    clear_var("STRATA_DEV_ENV_TEST_B");
-    clear_var("STRATA_DEV_ENV_TEST_C");
-    set_var("STRATA_DEV_ENV_TEST_B", "two");
-    set_var("STRATA_DEV_ENV_TEST_A", "one");
-    const std::vector<std::pair<std::string, std::string>> vars = strata::poly::dev_env_strata_vars();
+    clear_var("HYPER_DEV_ENV_TEST_A");
+    clear_var("HYPER_DEV_ENV_TEST_B");
+    clear_var("HYPER_DEV_ENV_TEST_C");
+    set_var("HYPER_DEV_ENV_TEST_B", "two");
+    set_var("HYPER_DEV_ENV_TEST_A", "one");
+    const std::vector<std::pair<std::string, std::string>> vars = hyper::dev_env_hyper_vars();
     bool saw_a = false, saw_b = false, saw_c = false;
     std::string last;
     for (const auto& [name, value] : vars) {
-        check(name.compare(0, 7, "STRATA_") == 0, "only STRATA_* variables are collected");
+        check(name.compare(0, 7, "HYPER_") == 0, "only HYPER_* variables are collected");
         check(last.empty() || last < name, "the variables are sorted by name");
         last = name;
-        if (name == "STRATA_DEV_ENV_TEST_A") {
+        if (name == "HYPER_DEV_ENV_TEST_A") {
             saw_a = true;
             check_text(value, "one", "the A value is the set one");
         }
-        if (name == "STRATA_DEV_ENV_TEST_B") {
+        if (name == "HYPER_DEV_ENV_TEST_B") {
             saw_b = true;
             check_text(value, "two", "the B value is the set one");
         }
-        if (name == "STRATA_DEV_ENV_TEST_C") saw_c = true;
+        if (name == "HYPER_DEV_ENV_TEST_C") saw_c = true;
     }
     check(saw_a && saw_b, "both set variables are collected");
     check(!saw_c, "an unset variable is not collected");
 
     // The formatter prints them in the order it was given, with a space folded.
-    strata::poly::DevEnv e;
-    e.env = {{"STRATA_DEV_ENV_TEST_A", "has a space"}};
-    check_has(strata::poly::dev_env_header(e), "DEV_ENV env_STRATA_DEV_ENV_TEST_A=has_a_space",
+    hyper::DevEnv e;
+    e.env = {{"HYPER_DEV_ENV_TEST_A", "has a space"}};
+    check_has(hyper::dev_env_header(e), "DEV_ENV env_HYPER_DEV_ENV_TEST_A=has_a_space",
               "a collected value with a space is folded");
 
-    clear_var("STRATA_DEV_ENV_TEST_A");
-    clear_var("STRATA_DEV_ENV_TEST_B");
+    clear_var("HYPER_DEV_ENV_TEST_A");
+    clear_var("HYPER_DEV_ENV_TEST_B");
 }
 
 void test_gate() {
-    const char* key = "STRATA_DEV_LOG";
+    const char* key = "HYPER_DEV_LOG";
     const char* before = std::getenv(key);
     const std::string saved = before == nullptr ? std::string() : std::string(before);
 
     clear_var(key);
-    check(!strata::poly::dev_env_enabled(), "unset is off");
+    check(!hyper::dev_env_enabled(), "unset is off");
     set_var(key, "0");
-    check(!strata::poly::dev_env_enabled(), "0 is off");
+    check(!hyper::dev_env_enabled(), "0 is off");
     set_var(key, "false");
-    check(!strata::poly::dev_env_enabled(), "false is off");
+    check(!hyper::dev_env_enabled(), "false is off");
     set_var(key, "1");
-    check(strata::poly::dev_env_enabled(), "1 is on");
+    check(hyper::dev_env_enabled(), "1 is on");
     set_var(key, "on");
-    check(strata::poly::dev_env_enabled(), "on is on");
+    check(hyper::dev_env_enabled(), "on is on");
     set_var(key, "TRUE");
-    check(strata::poly::dev_env_enabled(), "TRUE is on");
+    check(hyper::dev_env_enabled(), "TRUE is on");
 
     if (before == nullptr) clear_var(key);
     else set_var(key, saved.c_str());

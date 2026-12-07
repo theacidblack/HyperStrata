@@ -4,9 +4,9 @@
 // layout, the head count or the format would move these numbers, and every capacity decision in the
 // lab is built on them.
 #include "../lib/check.hpp"
-#include "strata/core/gpu_lane.hpp"
+#include "hyper/core/gpu_lane.hpp"
 
-using namespace strata::test;
+using namespace hyper::test;
 
 namespace {
 
@@ -51,7 +51,7 @@ int main() {
     const long long fp16_256k = kFp16Row * kAttnLayers * 262144;
     check(fp16_256k >= (long long) (5.5 * 1024 * 1024 * 1024), "fp16 at 262144 is 5.5 GiB");
     const uint64_t need = (uint64_t) fp16_256k + (uint64_t) (3.7 * 1024 * 1024 * 1024);
-    const std::string why = strata::core::gpu_lane_memory_problem(
+    const std::string why = hyper::core::gpu_lane_memory_problem(
         86, need, (uint64_t) (7.9 * 1024 * 1024 * 1024), (uint64_t) (8.0 * 1024 * 1024 * 1024));
     check(!why.empty(), "fp16 at 262144 does not fit an 8 GiB card");
     check_has(why, "MiB", "the refusal names the numbers");
@@ -59,14 +59,14 @@ int main() {
     // The same context in q4_0 does fit, which is why it is the default.
     const uint64_t q4_need = (uint64_t) (kQ4Row * kAttnLayers * 131072) +
                              (uint64_t) (3.7 * 1024 * 1024 * 1024);
-    check(strata::core::gpu_lane_memory_problem(86, q4_need, (uint64_t) (7.9 * 1024 * 1024 * 1024),
+    check(hyper::core::gpu_lane_memory_problem(86, q4_need, (uint64_t) (7.9 * 1024 * 1024 * 1024),
                                                 (uint64_t) (8.0 * 1024 * 1024 * 1024))
               .empty(),
           "q4_0 at 131072 fits an 8 GiB card");
 
     // No lane changes the row: the cache is the model's shape, not the card's.
     int n = 0;
-    strata::core::gpu_lanes(&n);
+    hyper::core::gpu_lanes(&n);
     check_eq(n, 12, "the cache law is checked against all twelve lanes");
 
     return report("kv_footprint");

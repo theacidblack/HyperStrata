@@ -25,6 +25,15 @@ trailing-whitespace diff, or a test file CMake never builds.
 
 A compiled test can also be run by `ctest -C Release -L suite`.
 
+## Where a test lives
+
+Every test is in `tests/`, sorted by the fact it protects. The four engines each own a realm:
+`tests/engines/{qwen4,qwen35,inkling2,flint}/` holds that engine's host gates, quant rows, MMQ
+tiles and model arithmetic, in the same subfolder names the engine itself uses. A `manual/`
+or `tools/` file inside a realm is a diagnostic a person runs with a model and a card: it
+is not built and is not part of the suite. The shared lanes keep their own realms: `kernels/`,
+`platform/`, `spec/`, `ngram/`, `artifact/`, `shell/` and `oracle/`.
+
 ## Catalogue
 
 | test | law |
@@ -71,7 +80,7 @@ A compiled test can also be run by `ctest -C Release -L suite`.
 | `core/env_policy_test.cpp` | a default-on arm is on unless the value says off, and the router fence uses it |
 | `core/dev_env_test.cpp` | the startup storybook (`DEV_ENV`) keeps its fixed key order, folds a value that carries a space, prints `unknown` for a card or a build stamp it could not read, collects only set `HYPER_*` variables sorted, and obeys the same `HYPER_DEV_LOG` gate |
 | `cuda/stage_dma_test.cu` | the same plan through real pinned-to-card copies: a kept round copies nothing, a call's copies stay inside the chunk, and every staged byte is the expert's own gate, up and down (needs a card, skips 77) |
-| `compiled/gpu_lane_test` | the lane table's own laws (`src/core/gpu_lane_test.cpp`) |
+| `compiled/gpu_lane_test` | the lane table's own laws (`tests/core/gpu_lane_test.cpp`) |
 | `compiled/cuda_arch_test` | SASS and PTX compatibility across lanes |
 
 About 30,000 assertions run in under four seconds.

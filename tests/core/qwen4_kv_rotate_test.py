@@ -52,7 +52,7 @@ def main() -> int:
 
     # The other two arches keep their own call sites; this change must not touch them.
     for unit in ("qwen35.cpp", "flint.cpp"):
-        text = (ARCH / unit.split(".")[0] / unit).read_text(encoding="utf-8")
+        text = (ARCH / unit.split(".")[0] / "model" / unit).read_text(encoding="utf-8")
         s.check("opt_.kv_rotate" in text, f"{unit} still wires the rotation")
     return s.report()
 

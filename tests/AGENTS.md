@@ -12,9 +12,11 @@ what the engine promises and how that promise is checked. Ship every test to the
 only exists on one PC is a claim nobody can verify. Duplication is fine, a hidden test is not.
 
 **Every test lives here.** One home: `tests/`, sorted by the fact it protects (the folder map
-below), never left beside the code it exercises and never in a scratch folder. A test that needs a
-card, a driver, a real signal or a subprocess still lives here; it is marked, labelled `hardware`
-and returns 77 without its hardware. It is not exiled for needing hardware.
+below), never left beside the code it exercises and never in a scratch folder. An engine's test
+lives under `tests/engines/<engine>/`, beside its siblings, not inside the engine folder: the
+engine ships code, this folder ships the proof. A test that needs a card, a driver, a real signal
+or a subprocess still lives here; it is marked, labelled `hardware` and returns 77 without its
+hardware. It is not exiled for needing hardware.
 
 Read this before adding a file.  Then run `tests/run/hyper-tests.ps1 -List`.
 
@@ -38,7 +40,15 @@ Read this before adding a file.  Then run `tests/run/hyper-tests.ps1 -List`.
 
 | folder | what it protects |
 | --- | --- |
-| `core/` | the model units' own laws (Qwen4 geometry, PLE block, QSA, GDN, KV formats, session state); some read a card and skip 77 |
+| `core/` | the host core's laws: conversation store, KV geometry, batch finish, the dev policy arms |
+| `engines/<engine>/` | one engine's own laws, by its own modules: `host/` gates, `kernels/` quant rows and MMQ tiles, `model/` arithmetic. `manual/` and `tools/` hold diagnostics a person runs with a model and a card; they are not suite tests |
+| `kernels/` | the shared kernel lanes: CPU pool and expert paths, dequant, the GDN MMA policy, the gfx1100 parity lane |
+| `platform/` | memory, partial mapping and UTF-8 path handling |
+| `spec/` | the draft policy, the controller and the suffix drafter |
+| `ngram/` | the PLE reader |
+| `artifact/` | the GGUF reader |
+| `shell/` | the host dispatch table |
+| `oracle/` | the shared quant and attention oracle the engines are compared against |
 | `cuda/` | a shared kernel lane against its reference, and the batch/parity laws that need a card |
 | `gpu/` | the lane table: limits per compute capability, occupancy, and the three written copies of the table |
 | `isa/` | the four CPU floors, from the CMake switch to the string the engine prints |

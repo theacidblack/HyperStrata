@@ -23,7 +23,7 @@ DEV = Path(__file__).resolve().parents[2]
 FAMILIES = {"qwen36", "flint", "inkling2", "qwen4"}
 # The engine's one registry is now four rows, one in each unit's engine.cpp.  Read them all and
 # aggregate, so the layer is still compared as one table.
-ARCH_ENGINES = tuple(DEV / "src/hyper/arch" / a / "engine.cpp"
+ARCH_ENGINES = tuple(DEV / "src/hyper/arch" / a / "runtime" / "engine.cpp"
                      for a in ("qwen35", "flint", "inkling2", "qwen4"))
 
 

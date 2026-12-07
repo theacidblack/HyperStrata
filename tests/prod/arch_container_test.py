@@ -23,20 +23,21 @@ SOURCE_SUFFIXES = (".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp")
 # Sources every engine must compile for itself.  Qwen3.6 adds fattn.cu.
 OWNED_SOURCES = (
     "kernels.cu", "fwht.cu", "mmq.cu", "mmq_nvfp4.cu", "mmq_nvfp4_halves.cu",
-    "native_mmvq.cu", "fused_gr.cu", "device.cu", "gpu_lane.cpp", "memory.cpp",
+    "native_mmvq.cu", "gdn_mma.cu", "device.cu", "gpu_lane.cpp", "memory.cpp",
     "draft_policy.cpp", "suffix_drafter.cpp",
 )
 
 # The container skeleton.  Every engine uses these names; a module that means the
 # same thing is spelled the same way in all four, and a new arch copies the same
 # tree.  Engine-specific subsystems are named after themselves, never a synonym.
-CORE_MODULES = ("runtime", "model", "kernels", "platform", "tests")
-STANDARD_MODULES = ("attention", "experts", "cache", "drafter", "vision")
+CORE_MODULES = ("runtime", "model", "kernels", "platform",
+                "artifact", "core", "spec", "shell")
+STANDARD_MODULES = ("experts", "cache", "drafter", "vision")
 EXTRA_MODULES = {
-    "qwen35": (),
+    "qwen35": ("attention",),
     "flint": (),
-    "inkling2": (),
-    "qwen4": ("hyper_connections", "ple", "gdn"),
+    "inkling2": (),   # Inkling 2's attention lives in model/inkling2.cu
+    "qwen4": ("attention", "hyper_connections", "ple", "gdn"),
 }
 ROOT_DOCS = (
     "AGENTS.md", "ARCHITECTURE.md", "BENCH.md", "FILES.md", "GAP.md",
@@ -72,6 +73,12 @@ def main() -> int:
             if child.is_file() and child.suffix in SOURCE_SUFFIXES:
                 s.check(child.name == f"{arch}.hpp",
                         f"{arch}: only the unit header is a root source ({child.name})")
+
+        # Its tests are its own, and they live in the test realm, not in the container.
+        realm = DEV / "tests" / "engines" / arch
+        s.check(realm.is_dir(), f"{arch}: has a test realm under tests/engines/")
+        if realm.is_dir():
+            s.check(any(p.is_file() for p in realm.rglob("*")), f"{arch}: the test realm holds files")
 
         # The snapshot and its generator stay gone.
         s.check(not (folder / "deps").exists(), f"{arch}: no deps/ snapshot")

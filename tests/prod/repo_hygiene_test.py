@@ -6,6 +6,7 @@ is worse than no test at all.  This is the check a precommit hook runs before an
 """
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -16,7 +17,39 @@ DEV = Path(__file__).resolve().parents[2]
 SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "packs", "data", "ref", "hyper-lab", "ggml"}
 SKIP_PREFIX = ("build", "out", "cmake-build")
 SOURCE = {".cpp", ".hpp", ".cu", ".cuh", ".h", ".py", ".ps1", ".sh", ".cmake", ".md", ".txt"}
-SUITE_DIRS = ("gpu", "quality", "overload", "edge", "arch", "speed", "prod")
+SUITE_DIRS = ("gpu", "quality", "overload", "edge", "arch", "speed", "prod",
+              "core", "kernels", "platform", "spec", "ngram", "artifact", "shell",
+              "oracle", "engines")
+# Manual diagnostics: a test-shaped file a person runs with a model and a card.  Its job is stated
+# in its header, no lane can build it, and it is not a suite test, so registration does not apply.
+MANUAL_DIRS = {"manual", "tools", "bench"}
+
+
+def is_manual(rel: str) -> bool:
+    parts = rel.split("/")
+    return any(p in MANUAL_DIRS for p in parts[:-1])
+
+
+def dynamic_registrations(cmake: str) -> set[str]:
+    """Paths CMake builds through a variable: the engine test loops and the engine:path lists."""
+    out: set[str] = set()
+    arch_list = re.search(r"foreach\(_qeng([^)]*)\)", cmake)
+    arches = arch_list.group(1).split() if arch_list else []
+    for loop in re.finditer(r"foreach\((_[A-Za-z0-9_]+)([^)]*)\)", cmake):
+        var, items = loop.group(1), loop.group(2).split()
+        for item in items:
+            for ext in (".cpp", ".cu"):
+                if f"${{_qts}}/kernels/${{{var}}}{ext}" in cmake:
+                    for arch in arches:
+                        out.add(f"tests/engines/{arch}/kernels/{item}{ext}")
+    for shared_path in re.finditer(r"tests/engines/\$\{_qeng\}/([^\"\s]+)", cmake):
+        for arch in arches:
+            out.add(f"tests/engines/{arch}/{shared_path.group(1)}")
+    for pair in re.finditer(r'"(\w+):((?:tests/)?[^"]+_test\.(?:cpp|cu))"', cmake):
+        engine, rel = pair.group(1), pair.group(2)
+        if not rel.startswith("tests/"):
+            out.add(f"tests/engines/{engine}/{rel}")
+    return out
 # The five files that predate this suite and are built by a loop the checker cannot see.
 LEGACY_UNREGISTERED = {
     "tests/cuda/prefill_fused_iq_test.cpp",
@@ -78,10 +111,13 @@ def main() -> int:
             s.check(rel in cmake, f"{rel} is registered in CMakeLists.txt")
 
     # The legacy five are still known, and the list has not grown.
+    dynamic = dynamic_registrations(cmake)
     unregistered = {
         p.relative_to(DEV).as_posix()
         for p in (DEV / "tests").rglob("*_test.cpp")
         if p.relative_to(DEV).as_posix() not in cmake
+        and p.relative_to(DEV).as_posix() not in dynamic
+        and not is_manual(p.relative_to(DEV).as_posix())
     }
     s.eq(unregistered, LEGACY_UNREGISTERED, "the unregistered list is exactly the known legacy five")
 

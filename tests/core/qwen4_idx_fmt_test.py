@@ -55,7 +55,7 @@ def main() -> int:
     s.check('a == "--idx-kv"' in main_cpp and '"HYPER_QWEN4_IDX_KV"' in main_cpp,
             "main.cpp maps --idx-kv to the Qwen4 variable")
     for unit in ("qwen35.cpp", "flint.cpp", "inkling2.cpp"):
-        text = (ARCH / unit.split(".")[0] / unit).read_text(encoding="utf-8")
+        text = (ARCH / unit.split(".")[0] / "model" / unit).read_text(encoding="utf-8")
         s.check("IDX_KV" not in text and "idx_fmt" not in text,
                 f"{unit} does not know the indexer format")
 

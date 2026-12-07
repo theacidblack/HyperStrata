@@ -7,7 +7,7 @@
 // data is drawn from mt19937's raw output, as in fattn_test.cu, so every platform tests the same numbers.
 //
 // usage: hyper_fdec128_test   (exit 0: every case within kRoom of attend() and the doubles)
-#include "fattn.hpp"
+#include "attention/fattn.hpp"
 #include "hyper/hyper/kernels.hpp"
 
 #include <cuda_fp16.h>

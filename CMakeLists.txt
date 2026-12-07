@@ -2200,16 +2200,20 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
   endforeach()
 
   # needs the model file, so it is run by hand: hyper_expert_parity MODEL.gguf
-  add_executable(hyper_expert_parity src/hyper/arch/qwen4/tests/tools/expert_parity.cpp src/hyper/arch/qwen4/experts/cpu_experts.cpp src/hyper/kernels.cu)
+  add_executable(hyper_expert_parity src/hyper/arch/qwen4/tests/tools/expert_parity.cpp src/hyper/arch/qwen4/experts/cpu_experts.cpp src/hyper/arch/qwen4/kernels/mmq.cu src/hyper/kernels.cu)
   target_include_directories(hyper_expert_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4
+                                                       ${_hyper_gg}/include ${_hyper_gg}/src ${_hyper_gg}/src/ggml-cuda
                                                        ${_hyper_gpu_include_directories})
+  target_compile_options(hyper_expert_parity PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
   target_link_libraries(hyper_expert_parity PRIVATE hyper_mmq hyper_kernels ggml-cpu ggml-base
                                                   ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target}
                                                   Threads::Threads)
   # what a CPU drafter would cost a window: the block's products and its attention, on this CPU's kernels.
   # Needs the drafter file, so it is run by hand: hyper_draft_cpu_bench DRAFTER.gguf [THREADS] [POS]
   add_executable(hyper_draft_cpu_bench src/hyper/arch/qwen4/tests/tools/draft_cpu_bench.cpp src/hyper/arch/qwen4/experts/cpu_experts.cpp)
-  target_include_directories(hyper_draft_cpu_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_include_directories(hyper_draft_cpu_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                          ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
   target_link_libraries(hyper_draft_cpu_bench PRIVATE ggml-cpu ggml-base Threads::Threads)
   # its attention is plain C++ loops: fast math lets the compiler vectorize them, as a hand-written kernel would be.
   # A bench, not the engine (the engine's CPU kernels are intrinsics, see src/kernels/cpu/).
@@ -2260,6 +2264,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
   add_executable(hyper_ink_kv_fmt_test src/hyper/arch/inkling2/tests/model/ink_kv_fmt_test.cu src/hyper/arch/inkling2/model/inkling2.cu src/hyper/kernels.cu
                                     src/hyper/fwht.cu)
   target_include_directories(hyper_ink_kv_fmt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                          ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2
                                                           ${_hyper_gpu_include_directories})
   target_link_libraries(hyper_ink_kv_fmt_test PRIVATE hyper_mmq hyper_kernels ${_hyper_gpu_blas_target}
                                                     ${_hyper_gpu_runtime_target})
@@ -2369,6 +2374,26 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
     endif()
   endforeach()
 
+  # Header-only host tests: no card, no model, no engine source.  Each one pins a rule the
+  # engine gates on, so it must fail when the rule is reverted.
+  set(_host_only_tests
+    "qwen4:tests/model/qwen4_route_card_test.cpp"
+    "flint:tests/host/resident_gate_test.cpp")
+  foreach(_pair IN LISTS _host_only_tests)
+    string(REPLACE ":" ";" _parts "${_pair}")
+    list(GET _parts 0 _he)
+    list(GET _parts 1 _hp)
+    set(_hs ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_he})
+    if(EXISTS ${_hs}/${_hp})
+      get_filename_component(_hname ${_hp} NAME_WE)
+      add_executable(${_he}_${_hname} ${_hs}/${_hp})
+      target_include_directories(${_he}_${_hname} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include ${_hs} ${_hs}/model ${_hs}/runtime ${_hs}/kernels)
+      target_link_libraries(${_he}_${_hname} PRIVATE ggml-base)
+      add_test(NAME ${_he}_${_hname} COMMAND ${_he}_${_hname})
+    endif()
+  endforeach()
+
   # qwen35's draft-only GGUF gate: host-only, header-only, no card.
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35/tests/host/draft_file_gate_test.cpp)
     add_executable(qwen35_draft_file_gate_test
@@ -2403,25 +2428,33 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
   target_link_libraries(hyper_sink_attend_test PRIVATE ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target})
   # fattn_q8(), fattn_q4() and fattn_f16() (llama.cpp's flash-attention kernel) against attend_batch(), and with
   # `dec` fdec_q8() against attend(); needs a card, run by hand
-  add_executable(hyper_fattn_test src/hyper/fattn_test.cu src/hyper/kernels.cu)
+  add_executable(hyper_fattn_test src/hyper/fattn_test.cu src/hyper/kernels.cu
+                 src/hyper/arch/qwen35/attention/fattn.cu)
   target_include_directories(hyper_fattn_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
+                                                    ${_hyper_gg}/include ${_hyper_gg}/src ${_hyper_gg}/src/ggml-cuda
                                                     ${_hyper_gpu_include_directories})
+  target_compile_options(hyper_fattn_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
   target_link_libraries(hyper_fattn_test PRIVATE hyper_mmq ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target})
   # the shipped decode kernel (fdec_q8/q4/f16) had no registered gate; 'dec' covers q4 K/V to 170k rows
   add_test(NAME hyper_fattn_test COMMAND hyper_fattn_test)
   set_tests_properties(hyper_fattn_test PROPERTIES SKIP_RETURN_CODE 77)
   # the decode kernel at a 128-value head (Qwen3.6): q4_0, q8_0 and fp16 against attend(); needs a card
-  add_executable(hyper_fdec128_test src/hyper/fdec128_test.cu src/hyper/kernels.cu)
+  add_executable(hyper_fdec128_test src/hyper/fdec128_test.cu src/hyper/kernels.cu
+                 src/hyper/arch/qwen35/attention/fattn.cu)
   target_include_directories(hyper_fdec128_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
+                                                       ${_hyper_gg}/include ${_hyper_gg}/src ${_hyper_gg}/src/ggml-cuda
                                                        ${_hyper_gpu_include_directories})
+  target_compile_options(hyper_fdec128_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
   target_link_libraries(hyper_fdec128_test PRIVATE hyper_mmq ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target})
   add_test(NAME hyper_fdec128_test COMMAND hyper_fdec128_test)
   set_tests_properties(hyper_fdec128_test PROPERTIES SKIP_RETURN_CODE 77)
   # HYPER_STAGED_TILES: the staged experts in size classes, each a launch of its own tile width, against one
   # launch, bit for bit; needs a card
-  add_executable(hyper_mmq_tiles_test src/hyper/mmq_tiles_test.cu)
+  add_executable(hyper_mmq_tiles_test src/hyper/mmq_tiles_test.cu src/hyper/arch/qwen4/kernels/mmq.cu)
   target_include_directories(hyper_mmq_tiles_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
+                                                        ${_hyper_gg}/include ${_hyper_gg}/src ${_hyper_gg}/src/ggml-cuda
                                                         ${_hyper_gpu_include_directories})
+  target_compile_options(hyper_mmq_tiles_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
   target_link_libraries(hyper_mmq_tiles_test PRIVATE hyper_mmq ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target})
   add_test(NAME hyper_mmq_tiles_test COMMAND hyper_mmq_tiles_test)
   set_tests_properties(hyper_mmq_tiles_test PROPERTIES SKIP_RETURN_CODE 77)

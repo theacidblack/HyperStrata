@@ -20,7 +20,7 @@
 //        hyper_fattn_test dec   fdec_q8() and fdec_f16() (the decode kernel) against attend() and the doubles, up
 //                              to 170,000 rows; a token alone and with others, and from a position on the card,
 //                              to the bit
-#include "fattn.hpp"
+#include "attention/fattn.hpp"
 #include "hyper/hyper/kernels.hpp"
 
 #include <cublas_v2.h>

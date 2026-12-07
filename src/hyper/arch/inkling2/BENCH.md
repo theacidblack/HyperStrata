@@ -16,6 +16,8 @@ The decoded-token clock is the engine's own: `sum(dec_tok)/sum(dec_ms)` from `TE
 
 ```ini
 arch = inkling2
+# the 24-layer loop layout (`inkling2_loop`, same header family) loads through this same unit;
+# a run on either file is recorded under this arch line
 tolerance_pct = 5
 ```
 

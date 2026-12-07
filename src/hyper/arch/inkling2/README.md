@@ -90,12 +90,11 @@ page), `TODO.md` (open work).
 
 ## Pending
 
-- `BUILD.txt` is now the only source list; the folder `CMakeLists.txt` is a note.
-  The parent still does not add a target for this folder.
-- `hyper/hyper/kernels.hpp` and the other `hyper/...` includes resolve from the
-  live `include` tree, which heads the include path.
-- `runtime/main.cpp` help text still names Qwen3.6 in three lines (1917, 1975,
-  1994).
-- `BENCH.md` still lists a stale guard and an arch string that omits
-  `inkling2_loop`; it was not part of this rewrite.
-- No test pins `slot_of`, `next_layer` or `visits`.
+- `BUILD.txt` is the only source list; the four folder `CMakeLists.txt` files are notes and are
+  deleted in the strip wave. The parent does not add a target for this folder.
+- `hyper/hyper/kernels.hpp` and the other `hyper/...` includes resolve from the live `include`
+  tree today; the self-contained pass copies them into this folder.
+- `runtime/main.cpp` help names no other family (checked 2026-12-07).
+- `BENCH.md` names `inkling2_loop` beside `inkling2` in the pin (2026-12-07).
+- No test pins `slot_of`, `next_layer` or `visits` yet: they are engine internals with no law
+  recorded in `tests/`, and a test that only repeats the code is not a test.

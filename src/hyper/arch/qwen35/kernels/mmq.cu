@@ -72,7 +72,11 @@ Mmq::~Mmq() { delete (ggml_backend_cuda_context*) ctx_; }
 // zero bytes there (kTail in runtime.hpp), as ggml-cuda does behind its tensors.
 bool Mmq::fits(int type, int64_t w_rows, int64_t w_cols) {
     const ggml_type t = (ggml_type) type;
-    const auto& dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    // Before ggml_backend_cuda_init() fills the device table there is no card row to consult, and indexing
+    // an empty vector is not a refusal, it is a crash.  A host test asks this before it opens a context.
+    const int device = ggml_cuda_get_device();
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return false;
+    const auto& dev = ggml_cuda_info().devices[device];
     switch (t) {
 #define X(T) case GGML_TYPE_##T:
         HYPER_MMQ_TYPES(X)

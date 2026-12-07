@@ -1,5 +1,6 @@
 // src/hyper/arch/flint/runtime/subsystem_log.hpp
-// (main.cpp's suffix drafter, no weights) and Qwen4's PLE n-gram table (streamed rows).  Startup lines
+// (main.cpp's suffix drafter, no weights) and, in the engines that carry one, the per-layer
+// embedding table (streamed rows).  Startup lines
 // print once when the subsystem is on; per-request lines come from the counters that did the work.
 // HYPER_SUBSYSTEM_LOG=0 silences both.  HYPER_SUBSYSTEM_DEBUG=1 adds a line for a subsystem that is off.
 #pragma once

@@ -8,7 +8,7 @@ changed. Licence: MIT for every llama.cpp/ggml-derived file; the upstream text i
 
 | file | upstream | commit | our changes |
 | --- | --- | --- | --- |
-| `kernels/mmq.cu`, `kernels/mmq_nvfp4.cu`, `kernels/mmq_nvfp4_halves.cu` | llama.cpp `ggml-cuda/mmq.cuh`, `quantize.cuh`, `common.cuh` | `3cf03257f219afbe7334045ff7c6a06ac68c627d` | host facade and NVFP4 selection. The `kernels/mmq_nvfp4_halves.cu` copy renames `INKLING2_NVFP4_HALVES` to `STRATA_NVFP4_HALVES`; that rename is a real behaviour difference from the root copy and must be settled when the fork lands. |
+| `kernels/mmq.cu`, `kernels/mmq_nvfp4.cu`, `kernels/mmq_nvfp4_halves.cu` | llama.cpp `ggml-cuda/mmq.cuh`, `quantize.cuh`, `common.cuh` | `3cf03257f219afbe7334045ff7c6a06ac68c627d` | host facade and NVFP4 selection. The `kernels/mmq_nvfp4_halves.cu` copy renames `INKLING2_NVFP4_HALVES` to `HYPER_NVFP4_HALVES`; that rename is a real behaviour difference from the root copy and must be settled when the fork lands. |
 | `kernels/kernels.cu`, `kernels/fwht.cu` | arithmetic follows ggml graphs; the code is ours | `3cf03257...` | byte-identical to the root copy at the audit date. |
 | `model/flint.cpp`, `flint.hpp` | math reference is llama.cpp's `src/models/flint.cpp` (`a37cc46104`) | - | written here: geometry, layer path, routing, KV ring. |
 

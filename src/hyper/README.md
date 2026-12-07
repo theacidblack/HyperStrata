@@ -19,13 +19,13 @@ container; the container then runs its own full copy of the engine, including it
       arch/qwen4/       Qwen4 35B-A3B
       *.cu, *.cpp       kernel tests' input; not compiled into hyper.exe
 
-The build in `CMakeLists.txt` makes one static library per family, `hs_qwen35`, `hs_flint`,
-`hs_inkling2` and `hs_qwen4`, and links them into the `hyper` target. Each library compiles the
+The build in `CMakeLists.txt` makes one static library per family, `hyper_qwen35`, `hyper_flint`,
+`hyper_inkling2` and `hyper_qwen4`, and links them into the `hyper` target. Each library compiles the
 generated wrappers in `shell/gen/<arch>/`, not the arch sources directly. `tools/make_unity.py`
 emits the wrappers: one per source file, because the CUDA files keep anonymous-namespace helpers
 with the same names and a larger unity file would collide. A wrapper includes `shell/prelude.hpp`
-at global scope, then includes `arch/<arch>/<file>` inside `namespace hs_<arch>`. The `main.cpp`
-wrapper renames `main` to `engine_main` and exports `hs_<arch>_entry`.
+at global scope, then includes `arch/<arch>/<file>` inside `namespace hyper_<arch>`. The `main.cpp`
+wrapper renames `main` to `engine_main` and exports `hyper_<arch>_entry`.
 
 The shell itself is small. `shell/main.cpp` reads `--arch`, else the model's
 `general.architecture`; `shell/dispatch.hpp` maps the GGUF string or the short name to one family;
@@ -139,7 +139,7 @@ up in its own one-row registry, constructs the unit, and calls the interface.
 1. A directory under `arch/`, a unit, a copy of the engine frame it needs, and its own tests.
 2. Write its source list to `arch/<arch>/BUILD.txt` (one path per line, relative to the folder),
    then run `python tools/make_unity.py --all`.
-3. Add `hs_<arch>` to `_hs_arches` in `CMakeLists.txt`.
+3. Add `hyper_<arch>` to `_hyper_arches` in `CMakeLists.txt`.
 4. Add the name to `shell/dispatch.hpp` and its entry to `shell/entries.hpp` and
    `shell/main.cpp`.
 5. One row in each registry: `arch/<arch>/engine.cpp`, `arch/<arch>/vision_registry.hpp`,

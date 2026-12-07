@@ -17,14 +17,14 @@
 //     recorded path is therefore only offered for modes 0 (dense, no indexer) and 1 (the shipped rule).
 #pragma once
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 
 /// Whether layer `il` may have its launches captured and replayed.  `gdn` is the layer's kind (a gated delta
 /// net block, else full attention); `qsa_mode` is the run's indexer mode (0 off, 1 the rule, 2 forced, 3 the
 /// host-selection A/B); `ple` is whether block 1's per-layer-embedding gather runs.
 ///
 /// Block 1 is the one layer held back by a token-id read, not by its kind: with the PLE on, its rows are
-/// gathered from the call's token ids and a replay cannot see them.  With the PLE off (the STRATA_QWEN4_PLE=0
+/// gathered from the call's token ids and a replay cannot see them.  With the PLE off (the HYPER_QWEN4_PLE=0
 /// rollback arm) there is no gather, and block 1 is an ordinary attention or delta-net layer whose every
 /// launch reads its position from the card, so it replays like any other.  The default keeps the shipped
 /// behaviour; the caller passes `ple_on_` to let the rollback arm replay too.
@@ -34,4 +34,4 @@ inline constexpr bool layer_replays(bool gdn, int il, int qsa_mode, bool ple = t
     return qsa_mode == 0 || qsa_mode == 1;
 }
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

@@ -12,7 +12,7 @@ changed. Licence: MIT for every llama.cpp/ggml-derived file; the upstream text i
 | `fattn.cu` | our launcher around the kernel above | - | replaces llama.cpp's `launch_fattn()`; adds the `fdec_*` decode kernels. |
 | `kernels/mmq.cu` | llama.cpp `ggml-cuda/mmq.cuh`, `quantize.cuh`, `common.cuh` | `3cf03257...` | host facade and tile dispatch. The template instantiations are compiled from the pinned checkout, not copied. |
 | `kernels/mmq_nvfp4.cu` | llama.cpp NVFP4 tiles | `3cf03257...` | W4A8 tile selection. |
-| `kernels/mmq_nvfp4_halves.cu` | upstream `mmq_own.cu` `gemm_iq_f16_grouped_kernel` (WG_BM 64, WG_BN 128) | not recorded in-file | NVFP4 as fp16 tensor-core halves. Two local changes: three comment lines and the `INKLING2_NVFP4_HALVES` to `STRATA_NVFP4_HALVES` env name. **Attribution debt: no licence line and no commit in the file.** |
+| `kernels/mmq_nvfp4_halves.cu` | upstream `mmq_own.cu` `gemm_iq_f16_grouped_kernel` (WG_BM 64, WG_BN 128) | not recorded in-file | NVFP4 as fp16 tensor-core halves. Two local changes: three comment lines and the `INKLING2_NVFP4_HALVES` to `HYPER_NVFP4_HALVES` env name. **Attribution debt: no licence line and no commit in the file.** |
 | `attention/qwen4_attend_flash.cuh` | merge arithmetic from `fattn_mma.cuh` and `fattn-common.cuh` | `3cf03257...` | QSA attention over q4_0/q8_0/fp16 KV, plus the split arm. The file names the source but carries no licence line. |
 | `kernels/kernels.cu`, `kernels/fwht.cu` | arithmetic follows ggml graphs; the code is ours | `3cf03257...` | written here, with the ggml reference named in the file banner. |
 
@@ -47,17 +47,17 @@ banner stays until rewritten.
 
 - Vision: `vision/vision_registry.hpp` holds the one row `qwen4exp` -> projector
   `qwen3vl_merger`.
-- 28 environment names, used here and by no other engine: `STRATA_HC_FUSED`,
-  `STRATA_HC_MEAN_Q8`, `STRATA_SHEXP_FUSED`, the `STRATA_PLE_*` set, and the
-  `STRATA_QWEN4_*` set (`FLASH`, `FLASH_SPLIT`, `GDN`, `GDN_FUSED`, `HC_FAST`,
+- 28 environment names, used here and by no other engine: `HYPER_HC_FUSED`,
+  `HYPER_HC_MEAN_Q8`, `HYPER_SHEXP_FUSED`, the `HYPER_PLE_*` set, and the
+  `HYPER_QWEN4_*` set (`FLASH`, `FLASH_SPLIT`, `GDN`, `GDN_FUSED`, `HC_FAST`,
   `HC2`, `MTP_QSA`, `PLE`, `PLE_BATCH`, `PLE_CACHE_MB`, `PLE_FAULT`,
   `PLE_PREFAULT_INLINE`, `PROFILE`, `PROFILE_OUT`, `QSA`, `QSA_PACK`, `QSA_ROWS`,
   `QSA_ROWSCORE`, `QSA_SELECT`, `QSA_SPLIT`, `QSA_TOP`, `REPLAY`).
-- `STRATA_ARCH_QWEN4` appears in this engine's sources; no live target defines it.
+- `HYPER_ARCH_QWEN4` appears in this engine's sources; no live target defines it.
 
 ## Known boundary exception (until P2)
 
-The engine calls `strata::core::SessionHasher`, `SessionIdentityBuilder`,
+The engine calls `hyper::core::SessionHasher`, `SessionIdentityBuilder`,
 `session_error_name`, `conversation_memory_admit` and `available_host_bytes`, defined
 in `src/core/conversation_file.cpp` and `src/core/conversation_memory.cpp`, which the
 shell compiles. Conversation storage is a shell/server responsibility, so this call is

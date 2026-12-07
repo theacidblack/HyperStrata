@@ -1,4 +1,4 @@
-"""serve/engine_service.py - the resident engine: StrataEngine speaks the `strata --serve` protocol, and the lifecycle
+"""serve/engine_service.py - the resident engine: HyperEngine speaks the `hyper --serve` protocol, and the lifecycle
 helpers read its log, explain a failed start, and follow its lines."""
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from serve.winjob import child_keys, contain, end_group, kill_group
 
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often (#1619)
 KEEPALIVE_S = 10.0          # a held-back tool argument leaves the stream quiet: ping at least this often
-CTX_SLACK = 8               # `strata --serve` rejects prompt + max_new + 8 > context: keep the same margin here
+CTX_SLACK = 8               # `hyper --serve` rejects prompt + max_new + 8 > context: keep the same margin here
 RATE_WINDOW_S = 2.0
 RATE_MIN_SPAN_S = 0.25      # younger than this there is no rate yet: the mean so far, with the span floored here
 ENGINE_SILENCE_S = 300.0
@@ -32,22 +32,22 @@ SESSION_WAIT_MAX_S = 3600
 PP_CHUNK_MAX = 32768
 PP_FLOOR_TOK_S = 50.0
 PP_SLACK = 3.0
-ENGINE_STALL_S = _timeout_env("STRATA_ENGINE_STALL_S", 90.0)
+ENGINE_STALL_S = _timeout_env("HYPER_ENGINE_STALL_S", 90.0)
 try:
-    ADMIT_SHORT_FIRST = max(0, int(os.environ.get("STRATA_ADMIT_SHORT_FIRST") or 0))
+    ADMIT_SHORT_FIRST = max(0, int(os.environ.get("HYPER_ADMIT_SHORT_FIRST") or 0))
 except ValueError:
     ADMIT_SHORT_FIRST = 0
-ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
+ADMIT_MAX_WAIT_S = _timeout_env("HYPER_ADMIT_MAX_WAIT_S", 30.0) or 0.0
 STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen
 STALL_IO_EPS_B = 1 << 20    # bytes read or written in that window
 def engine_frozen(base: tuple[float, int], now: tuple[float, int]) -> bool:
     """#1317: True when two (cpu seconds, io bytes) samples of the engine show no work between them."""
     return (now[0] - base[0]) <= STALL_CPU_EPS_S and (now[1] - base[1]) <= STALL_IO_EPS_B
-VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
-VISION_ENCODE_S = _timeout_env("STRATA_VISION_ENCODE_S", 300.0)
-ENGINE_READY_S = _timeout_env("STRATA_ENGINE_READY_S", 900.0)
+VISION_READY_S = _timeout_env("HYPER_VISION_READY_S", 300.0)
+VISION_ENCODE_S = _timeout_env("HYPER_VISION_ENCODE_S", 300.0)
+ENGINE_READY_S = _timeout_env("HYPER_ENGINE_READY_S", 900.0)
 # The spawn thread only starts a process, so this is a guard against a stuck fork, not a slow start.
-SPAWN_WAIT_S = _timeout_env("STRATA_SPAWN_S", 120.0)
+SPAWN_WAIT_S = _timeout_env("HYPER_SPAWN_S", 120.0)
 # A POSIX child's parent-death signal (winjob.child_keys) belongs to the thread that forked it, and a lazy start runs
 # in a request thread that ends with its connection.  The engine is therefore started from one long-lived thread, so
 # only the server's own end sends it SIGTERM.
@@ -74,7 +74,7 @@ def spawn_child(fn):
         return fn()
     with _SPAWN_LOCK:
         if not _SPAWN_STARTED:
-            threading.Thread(target=_spawn_loop, name="strata-spawn", daemon=True).start()
+            threading.Thread(target=_spawn_loop, name="hyper-spawn", daemon=True).start()
             _SPAWN_STARTED = True
     box = {"done": threading.Event()}
     _SPAWN_Q.put((fn, box))
@@ -153,14 +153,14 @@ ENGINE_REQUEST = re.compile(
     r"\((?P<pp>[\d.]+) tok/s\), "
     r"(?P<gen>\d+) generated in (?P<gen_ms>[\d.]+) ms \((?P<tg>[\d.]+) tok/s\)"
     r"(?:, drafts accepted (?P<drafts_accepted>\d+) of (?P<drafts_offered>\d+))?")
-_echoing: set[str] = set()      # the logs echo_requests already follows (restart() runs StrataEngine.__init__ again)
+_echoing: set[str] = set()      # the logs echo_requests already follows (restart() runs HyperEngine.__init__ again)
 DRAFT_HEAD_FAIL = "the draft head does not fit"
 DRAFT_HEAD_HINT = ("a smaller draft vocabulary needs less VRAM: --draft-vocab cyrillic (English, code and the Cyrillic "
                    "script) or --draft-vocab en (English and code, ~215 MiB less than the default). Add it to the "
                    f"model's extra flags in the lab ({lab_entry()}) and the model keeps it; or use a smaller context.")
 def start_failure_hint(log: str | None, offset: int) -> str:
     """#474: what to change when the engine stopped at the start because the MTP draft head did not fit the VRAM
-    left: the engine's own `strata mtp:` lines after that failure (0.1.36+: what it needs, what is free, the smaller
+    left: the engine's own `hyper mtp:` lines after that failure (0.1.36+: what it needs, what is free, the smaller
     subsets), else the same advice in words for an older engine.  "" for any other failure: the log says why."""
     if not log:
         return ""
@@ -172,8 +172,8 @@ def start_failure_hint(log: str | None, offset: int) -> str:
         return ""
     if DRAFT_HEAD_FAIL not in text:
         return ""
-    said = [x.strip()[len("strata mtp: "):] for x in text.splitlines()
-            if x.strip().startswith("strata mtp: ") and ("draft head over" in x or "hint:" in x)]
+    said = [x.strip()[len("hyper mtp: "):] for x in text.splitlines()
+            if x.strip().startswith("hyper mtp: ") and ("draft head over" in x or "hint:" in x)]
     return ". mtp: " + DRAFT_HEAD_FAIL + ". " + (" ".join(said) if said else "Hint: " + DRAFT_HEAD_HINT)
 def start_log_tail(log: str | None, offset: int, n: int = 20) -> str:
     """#496: the last n lines this start wrote to the engine log, for the error when the engine ended before READY -
@@ -267,7 +267,7 @@ def start_log_marks(log: str | None, offset: int) -> list:
         return []
     return [m for m in TRANSIENT_START_MARKS if m in text]
 TRANSIENT_START_MARKS = ("hsa_exception", "HSA_STATUS_ERROR", "hsaKmt")
-START_RETRIES = max(0, int(os.environ.get("STRATA_START_RETRIES", "3") or 0))
+START_RETRIES = max(0, int(os.environ.get("HYPER_START_RETRIES", "3") or 0))
 def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: int | None = None) -> bool:
     """True when the start that wrote the log from `offset` failed the transient way above: within 30 s, and its lines
     are only the launcher's own "engine started" line plus (optionally) a GPU runtime failure.  An exit with no line
@@ -291,7 +291,7 @@ def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: 
     # runtime" and the real reason never shown)
     return not engine_lines and rc != 1 and not engine_crashed(rc)
 def echo_requests(log_path: str, offset: int) -> None:
-    """STRATA_REQUEST_LINES=1: one stdout line per finished request, from the engine's own summary in its log.
+    """HYPER_REQUEST_LINES=1: one stdout line per finished request, from the engine's own summary in its log.
 
     The engine's stderr goes to the log file (the start narrator reads it), so a supervisor that only sees this
     process's output - a tray, llama-swap - has no per-request numbers. This re-states the engine's line with the
@@ -393,7 +393,7 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             last = time.time()
             console.event(status_line("load", f"still starting   {time.time() - t0:.0f} s", console.rich()))
 class ConvCacheLog:
-    """#596: the engine's conversation cache as its log tells it (the engine writes "strata serve: conversation
+    """#596: the engine's conversation cache as its log tells it (the engine writes "hyper serve: conversation
     cache: parked N tokens ...; parked=P bytes=B evictions=E" and "restored N tokens ...; parked=P bytes=B" to stderr,
     which is the log): read on from where it was last read, from the start of the engine's current run."""
     EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
@@ -447,10 +447,10 @@ class ConvCacheLog:
             if m:
                 self.state["parked"] = int(m.group(1))
         return dict(self.state)
-def poly_engine(cfg: dict) -> bool:
-    """The run config starts hyper (the engine of the models PolyStrata adds), not the Strata project's."""
+def hyper_engine(cfg: dict) -> bool:
+    """The run config starts hyper (the engine of the models Hyper adds), not the Hyper project's."""
     # hyper is the one engine's name now; the other two are what older installs still have
-    return Path(str(cfg.get("exe") or "")).stem.lower() in ("hyper", "hyper", "strata-glm")
+    return Path(str(cfg.get("exe") or "")).stem.lower() in ("hyper", "hyper", "hyper-glm")
 def conversation_slots(engine) -> int | None:
     """How many conversations the engine's cache holds: its --conversation-cache-slots argument, which is known
     before the engine has started (a lazy start has reported no INFO line yet), else the INFO line it reported."""
@@ -473,15 +473,15 @@ def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) 
             "reused_tokens": totals.get("reused", 0), "prompt_tokens": totals.get("prompt_tokens", 0),
             "last_reused": last.get("reused") if last else None,
             "last_prompt": last.get("prompt_tokens") if last else None}
-_BTRACE = bool(os.environ.get("STRATA_BATCH_TRACE"))
+_BTRACE = bool(os.environ.get("HYPER_BATCH_TRACE"))
 def btrace(*a):
     if _BTRACE:
         print("[batch-trace]", threading.get_ident() % 10000, *a, file=sys.stderr, flush=True)
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
-class StrataEngine:
-    """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
+class HyperEngine:
+    """The resident engine: `hyper --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
 
     Per-request sampling rides the same line as engine-side keys between max_new and the ids
@@ -519,9 +519,9 @@ class StrataEngine:
 
     @property
     def disk_sessions(self) -> bool:
-        """SAVE / RESTORE: the Strata project's engine has them.  hyper says so in its INFO line (sessions=1);
-        one from before that, and strata-glm, answer them with a refusal (issue 114)."""
-        if Path(str(self.spawn[0])).stem.lower() not in ("hyper", "hyper", "strata-glm"):
+        """SAVE / RESTORE: the Hyper project's engine has them.  hyper says so in its INFO line (sessions=1);
+        one from before that, and hyper-glm, answer them with a refusal (issue 114)."""
+        if Path(str(self.spawn[0])).stem.lower() not in ("hyper", "hyper", "hyper-glm"):
             return True
         return bool((self.info or {}).get("sessions"))
 
@@ -561,7 +561,7 @@ class StrataEngine:
             threading.Thread(target=narrate_start, args=(log, os.path.getsize(log), args, loading),
                              daemon=True).start()
             # once per log: the follower keeps reading the same (appended) log across restarts and reloads
-            if os.environ.get("STRATA_REQUEST_LINES") and os.path.abspath(log) not in _echoing:
+            if os.environ.get("HYPER_REQUEST_LINES") and os.path.abspath(log) not in _echoing:
                 _echoing.add(os.path.abspath(log))
                 threading.Thread(target=echo_requests, args=(log, os.path.getsize(log)), daemon=True).start()
         if log:                                          # #779: when an engine started (a crash report has the time)
@@ -574,7 +574,7 @@ class StrataEngine:
         self.max_context = 0                             # before the new process is visible: never its predecessor's
         pin = child_keys()                               # POSIX: its own session, and SIGTERM when the server dies
         spawned_at = time.monotonic()
-        self.proc = spawn_child(lambda: popen("the PolyStrata engine", [exe, "--serve", *args], cwd=cwd,
+        self.proc = spawn_child(lambda: popen("the Hyper engine", [exe, "--serve", *args], cwd=cwd,
                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
                                               text=True, encoding="utf-8", bufsize=1, env=env, **pin))
         contain(self.proc)                               # ends with the server, however it ends (Windows)
@@ -639,7 +639,7 @@ class StrataEngine:
                           f"ready yet: starting it again in {wait_s:.0f} s (try {_attempt + 2} of {START_RETRIES + 1})",
                           flush=True)
                 time.sleep(wait_s)
-                StrataEngine.__init__(self, exe, args, cwd, log, env, lazy, cpus, _attempt + 1)
+                HyperEngine.__init__(self, exe, args, cwd, log, env, lazy, cpus, _attempt + 1)
                 return
             why = (f"the engine did not report READY within {ENGINE_READY_S:.0f} s" if timed_out else
                    "the engine exited before it was ready")
@@ -758,7 +758,7 @@ class StrataEngine:
             tail = wide[-4096:]
         except (OSError, TypeError):
             pass
-        # #1705: STRATA_VERIFY_TRACE dumps are ~30 KB and push the watchdog's line out of a 4 KB tail
+        # #1705: HYPER_VERIFY_TRACE dumps are ~30 KB and push the watchdog's line out of a 4 KB tail
         for line in reversed(wide.splitlines()):
             if "issue #29" in line:
                 return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
@@ -777,7 +777,7 @@ class StrataEngine:
         if rc is not None and rc >= 0 and self.last_err:  # its own last words on stdout: they say why
             return (f"The engine exited (code {rc}) after it reported: {self.last_err} - please report it at "
                     "github.com/VecSzn/PolyStrata/issues with the log.")
-        last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("strata", "ERR"))), "")
+        last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("hyper", "ERR"))), "")
         if rc is not None and rc >= 0 and last:          # it ended by itself: its own last words say why (#215)
             return (f"The engine exited (code {rc}). Its last log line: {last} - if that does not explain it, please "
                     "report it at github.com/VecSzn/PolyStrata/issues with the log.")
@@ -976,11 +976,11 @@ class StrataEngine:
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
-        pad = sampling.get("image_pad")                 # an image request's (Service.run()); strata skips the key
+        pad = sampling.get("image_pad")                 # an image request's (Service.run()); hyper skips the key
         if isinstance(pad, int) and not isinstance(pad, bool):
             keys += f" image_pad={pad}"
         # setup's calibration (tools/calibrate.py): engine settings for this request only, measured without a restart
-        tune = sampling.get("strata_tune")
+        tune = sampling.get("hyper_tune")
         if isinstance(tune, dict):
             for k in ("pcie_frac", "spec_min_p"):
                 v = tune.get(k)
@@ -996,23 +996,23 @@ class StrataEngine:
             ac = tune.get("aux_cpus")
             if isinstance(ac, bool) or (isinstance(ac, (int, float)) and ac in (0, 1)):
                 keys += f" aux_cpus={int(ac)}"
-        # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
+        # "hyper_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
-        if sampling.get("strata_checkpoint") is False:
+        if sampling.get("hyper_checkpoint") is False:
             keys += " ckpt=0"
         # #2228: the pictures' keys (hex, in prompt order): the engine matches a picture by them, not by its embeddings
-        ik = sampling.get("strata_img_keys")
+        ik = sampling.get("hyper_img_keys")
         if isinstance(ik, list) and ik and all(isinstance(k, str) and k and all(c in "0123456789abcdef" for c in k)
                                                for k in ik):
             keys += " img_keys=" + ",".join(ik)
-        # "strata_prefix" (resolved by Service.resolve_prefix to {"tokens": N}): the first N prompt tokens are a shared
+        # "hyper_prefix" (resolved by Service.resolve_prefix to {"tokens": N}): the first N prompt tokens are a shared
         # prefix - the engine pins the checkpoint there.  Absent or unresolved = as before.
-        prefix = sampling.get("strata_prefix")
+        prefix = sampling.get("hyper_prefix")
         if isinstance(prefix, dict):
             pn = prefix.get("tokens")
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
-        return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+        return keys + HyperEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -1261,8 +1261,8 @@ class StrataEngine:
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
-        `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
-        entry = [plen, time.monotonic(), new]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST)
+        `new`: the request's first admission (HYPER_ADMIT_SHORT_FIRST orders only these)."""
+        entry = [plen, time.monotonic(), new]           # (length, arrival, ordered: HYPER_ADMIT_SHORT_FIRST)
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -1310,9 +1310,9 @@ class StrataEngine:
         return True
 
     def _admit_next(self):
-        """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): the new request that takes the control lines
+        """HYPER_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): the new request that takes the control lines
         next - one whose prompt is at most that long (it reads little) before a longer one, in arrival order within
-        each; a longer one that has waited STRATA_ADMIT_MAX_WAIT_S counts as short (it is never held back for good).
+        each; a longer one that has waited HYPER_ADMIT_MAX_WAIT_S counts as short (it is never held back for good).
         Off (unset or 0): whoever gets the lock first, as before.  Only the order changes, never what is read."""
         now = time.monotonic()
         ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
@@ -1327,9 +1327,9 @@ class StrataEngine:
     def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
         """A request decoding in a slot that is alone now (no other slot busy, nobody waiting) goes back to the solo
         path with its MTP drafts: the engine continues it from the slot's sessions (its slot cache; INFO
-        slot_cache=1).  STRATA_PARALLEL_SOLO=0 keeps it in the slot."""
+        slot_cache=1).  HYPER_PARALLEL_SOLO=0 keeps it in the slot."""
         if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
-                not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0"):
+                not (self.info or {}).get("slot_cache") or os.environ.get("HYPER_PARALLEL_SOLO") == "0"):
             return False
         with self.slot_cv:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
@@ -1876,7 +1876,7 @@ class StrataEngine:
             gpu_working = False
         if now is not None and not gpu_working and engine_frozen(state["base"], now):
             raise self._silent(f"the engine said nothing for {age:.0f} s and used no CPU or disk in that time (frozen; "
-                               "STRATA_ENGINE_STALL_S sets this, 0 = off)")
+                               "HYPER_ENGINE_STALL_S sets this, 0 = off)")
         if now is not None:   # working: look again after another window from here, and say so once
             state["base"], state["next"] = now, age + stall_s
             if not state.get("warned"):
@@ -2024,7 +2024,7 @@ class StrataEngine:
             try:
                 self.proc.wait(timeout=20)
             except subprocess.TimeoutExpired:
-                raise EngineStuck("PolyStrata is still releasing GPU/RAM; retry unloading after it exits") from None
+                raise EngineStuck("Hyper is still releasing GPU/RAM; retry unloading after it exits") from None
         except OSError:
             pass
         finally:

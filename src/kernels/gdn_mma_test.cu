@@ -1,5 +1,5 @@
-// Standalone consumer: prepared scalar-gated GDN, without model/engine/Poly objects.
-#include "strata/kernels/gdn_mma.hpp"
+// Standalone consumer: prepared scalar-gated GDN, without model/engine/Hyper objects.
+#include "hyper/kernels/gdn_mma.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
-using namespace strata::kernels;
+using namespace hyper::kernels;
 namespace {
 void require(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }

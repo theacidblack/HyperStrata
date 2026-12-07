@@ -19,6 +19,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#if defined(hyper)
+#undef hyper   // rpcndr.h defines hyper as __int64; our namespace is hyper
+#endif
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -30,7 +33,7 @@
 #include <unistd.h>
 #endif
 
-namespace strata::poly {
+namespace hyper {
 namespace {
 
 // The thread that writes what release() hands it and closes the files of what is gone, one job at a time.  It lives
@@ -82,7 +85,7 @@ intptr_t make_file() {
     if (GetDriveTypeW(dir) == DRIVE_RAMDISK) {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true))
-            std::fprintf(stderr, "strata: the spill directory %ls is a RAM disk; spilled experts take RAM twice "
+            std::fprintf(stderr, "hyper: the spill directory %ls is a RAM disk; spilled experts take RAM twice "
                                  "(point TEMP at a disk folder)\n", dir);
     }
     for (int tries = 0; tries < 16; ++tries) {
@@ -210,9 +213,9 @@ void Spill::release() const {
 
 // Nothing writes or frees the heap while it is queued and not filed: it is read without the lock.  A file that
 // cannot be made or written leaves it in the heap, and it is not tried again.
-// STRATA_NO_SPILL keeps every blob on the heap instead (parking still works; RAM use grows accordingly).
+// HYPER_NO_SPILL keeps every blob on the heap instead (parking still works; RAM use grows accordingly).
 void Spill::write() const {
-    if (const char* v = std::getenv("STRATA_NO_SPILL")) {
+    if (const char* v = std::getenv("HYPER_NO_SPILL")) {
         const int n = std::atoi(v);
         if (n != 0) return;
     }
@@ -253,4 +256,4 @@ void Spill::drop() const {
     cold_ = true;
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

@@ -2,7 +2,7 @@
 //
 // Reverting the policy to "drop at the configured place in every call" fails the prompt-read case and the heavy-weight
 // case below.
-#include "strata/core/tail_policy.hpp"
+#include "hyper/core/tail_policy.hpp"
 
 #include <cstdio>
 
@@ -17,8 +17,8 @@ void check(bool ok, const char* what) {
     }
 }
 
-strata::core::TailDrop call(bool auto_mode, int rows, int place, float share, int requested = 0) {
-    strata::core::TailDrop d;
+hyper::core::TailDrop call(bool auto_mode, int rows, int place, float share, int requested = 0) {
+    hyper::core::TailDrop d;
     d.auto_mode = auto_mode;
     d.rows = rows;
     d.place = place;
@@ -30,7 +30,7 @@ strata::core::TailDrop call(bool auto_mode, int rows, int place, float share, in
 }  // namespace
 
 int main() {
-    using strata::core::tail_drops;
+    using hyper::core::tail_drops;
 
     // Off: nothing is dropped, whatever the place.
     check(!tail_drops(call(false, 1, 7, 0.5f, 0)), "off must keep every expert");
@@ -66,31 +66,31 @@ int main() {
         const int place[3] = {5, 0, 4};
         const float share[3] = {0.01f, 0.01f, 0.01f};
         const auto entry = [&](int i, int& p, float& s) { p = place[i]; s = share[i]; return true; };
-        check(!strata::core::tail_drops_all(call(false, 1, 0, 0.f, 2), 3, entry),
+        check(!hyper::core::tail_drops_all(call(false, 1, 0, 0.f, 2), 3, entry),
               "a token at place 0 keeps the expert for the call");
-        check(!strata::core::tail_drops_all(call(true, 1, 0, 0.f), 3, entry),
+        check(!hyper::core::tail_drops_all(call(true, 1, 0, 0.f), 3, entry),
               "auto: a token at place 0 keeps the expert for the call");
     }
     {
         const int place[3] = {4, 5, 6};
         const float share[3] = {0.01f, 0.01f, 0.01f};
         const auto entry = [&](int i, int& p, float& s) { p = place[i]; s = share[i]; return true; };
-        check(strata::core::tail_drops_all(call(false, 1, 0, 0.f, 2), 3, entry),
+        check(hyper::core::tail_drops_all(call(false, 1, 0, 0.f, 2), 3, entry),
               "every token at place 2 or later drops the expert");
-        check(strata::core::tail_drops_all(call(true, 1, 0, 0.f), 3, entry),
+        check(hyper::core::tail_drops_all(call(true, 1, 0, 0.f), 3, entry),
               "auto: every token light and low drops the expert");
     }
     {
         const int place[2] = {5, 5};
         const float share[2] = {0.02f, 0.20f};
         const auto entry = [&](int i, int& p, float& s) { p = place[i]; s = share[i]; return true; };
-        check(!strata::core::tail_drops_all(call(true, 1, 0, 0.f), 2, entry),
+        check(!hyper::core::tail_drops_all(call(true, 1, 0, 0.f), 2, entry),
               "auto: a token that weighs the expert high keeps it for the call");
     }
     {
         // Entries of other experts are skipped: this expert has none here, so nothing makes the call drop it.
         const auto entry = [](int, int&, float&) { return false; };
-        check(!strata::core::tail_drops_all(call(false, 1, 0, 0.f, 2), 4, entry),
+        check(!hyper::core::tail_drops_all(call(false, 1, 0, 0.f, 2), 4, entry),
               "an expert with no entry in the call is not dropped");
     }
 

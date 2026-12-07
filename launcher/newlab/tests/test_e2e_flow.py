@@ -464,11 +464,11 @@ def test_stage_server_start_health_ready_stop_and_foreign_port(
                 if not page.busy_note:
                     break
                 await pilot.pause(0.05)
-            assert kit.stages and kit.stages[0][2].endswith("strata_tokenizer.py")
+            assert kit.stages and kit.stages[0][2].endswith("hyper_tokenizer.py")
             assert service.task_stage == "server"
             argv, _cwd, _log = kit.calls[0]
             assert Path(argv[1]).as_posix().endswith("serve/server.py")
-            assert argv[argv.index("--engine") + 1] == "strata"
+            assert argv[argv.index("--engine") + 1] == "hyper"
             run_file = Path(argv[argv.index("--config") + 1])
             assert run_file.parent == lab.run_dir and run_file.is_file()
 
@@ -857,9 +857,9 @@ def test_full_user_session_in_order(tmp_path: Path, monkeypatch) -> None:
                 if not server_page.busy_note:
                     break
                 await pilot.pause(0.05)
-            assert kit.stages and "strata_tokenizer.py" in kit.stages[0][2]
+            assert kit.stages and "hyper_tokenizer.py" in kit.stages[0][2]
             argv = kit.calls[0][0]
-            assert argv[argv.index("--engine") + 1] == "strata"
+            assert argv[argv.index("--engine") + 1] == "hyper"
             assert Path(argv[argv.index("--config") + 1]).is_file()
             assert server_page.check_health().ok
             await pilot.pause()
@@ -1010,7 +1010,7 @@ def test_launch_unload_on_server_and_b_back_to_the_task(
                     break
             assert kit.service.is_alive()
             assert len(kit.calls) == 1
-            assert kit.calls[0][0][kit.calls[0][0].index("--engine") + 1] == "strata"
+            assert kit.calls[0][0][kit.calls[0][0].index("--engine") + 1] == "hyper"
 
             # 4. It lands on Server with the load view, then the run's own log.
             assert app.current_page == "server"
@@ -1093,11 +1093,14 @@ def test_launch_unload_on_server_and_b_back_to_the_task(
                     break
             assert kit.service.is_alive()
             assert app.keep_running is False
+            # Ask for the stop path explicitly; leave running is the default.
+            app._keep_explicit = True
             await pilot.press("q")
             await pilot.pause()
             assert isinstance(app.screen, Dialog)
             assert app.screen._choices == [
                 ("Stop and quit", "stop_quit"),
+                ("Leave running", "quit_leave"),
                 ("Cancel", "cancel"),
             ]
             await pilot.press("y")

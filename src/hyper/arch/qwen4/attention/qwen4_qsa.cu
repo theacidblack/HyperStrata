@@ -9,7 +9,7 @@
 
 #include <cstdlib>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 namespace {
 
 // A block-wide sum over 128 threads (kQsaDim) through shared memory.
@@ -502,7 +502,7 @@ void qsa_score_probe(int dev) {
 // kernel, so a test pins the arm the engine really runs.
 int qsa_score_mode() {
     static const int mode = [] {
-        const char* v = std::getenv("STRATA_QWEN4_QSA_SPLIT");
+        const char* v = std::getenv("HYPER_QWEN4_QSA_SPLIT");
         return v == nullptr ? -1 : std::atoi(v);
     }();
     return mode;
@@ -510,7 +510,7 @@ int qsa_score_mode() {
 
 bool qsa_score_row_arm() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_QWEN4_QSA_ROWSCORE");
+        const char* v = std::getenv("HYPER_QWEN4_QSA_ROWSCORE");
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
@@ -533,8 +533,8 @@ void qsa_score_f16(const float* q_heads, const uint16_t* pooled, float* score, i
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
     qsa_score_probe(dev);
-    // Arms: see qsa_score_arm() and qwen4_qsa.hpp.  STRATA_QWEN4_QSA_SPLIT picks the row kernel
-    // (0 one CTA a row, 1 key-stationary, unset the warp and window kernels); STRATA_QWEN4_QSA_ROWSCORE=0 keeps
+    // Arms: see qsa_score_arm() and qwen4_qsa.hpp.  HYPER_QWEN4_QSA_SPLIT picks the row kernel
+    // (0 one CTA a row, 1 key-stationary, unset the warp and window kernels); HYPER_QWEN4_QSA_ROWSCORE=0 keeps
     // a decode window on the old split-row grid, so the two run on one binary.
     const int arm = qsa_score_arm(rows);
     if (arm == kQsaScoreWarpBlocks) {
@@ -594,7 +594,7 @@ void qsa_score_f16(const float* q_heads, const uint16_t* pooled, float* score, i
         return;
     }
     // The row kernel, shared tree: one launch for the whole window, grid.y splits each row's blocks, grid.x is
-    // the window's rows.  One CTA a row (STRATA_QWEN4_QSA_SPLIT=0) keeps the whole row in its single CTA.
+    // the window's rows.  One CTA a row (HYPER_QWEN4_QSA_SPLIT=0) keeps the whole row in its single CTA.
     const bool split = (arm == kQsaScoreSplitRow);
     int chunks = split ? g_score_sms / rows : 1;
     if (chunks < 1) chunks = 1;
@@ -1736,4 +1736,4 @@ bool qsa_select_rows_prepare(int max_blocks) {
     return qsa_rows_alloc(dev, max_slices, max_blocks);
 }
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

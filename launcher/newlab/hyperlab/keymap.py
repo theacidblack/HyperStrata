@@ -68,6 +68,7 @@ RESERVED_APP_KEYS = frozenset(
         "delete",
         "x",
         "b",
+        "exclamation_mark",
     }
 )
 
@@ -134,6 +135,7 @@ GLOBAL_ROWS: tuple[tuple[str, str], ...] = (
     ("esc / backspace", "back one level; closes a question or a screen"),
     ("del", "remove the selected row; always asks first"),
     ("x", "stop the running model; asks first"),
+    ("!", "notices: the last results, with time and copyable text"),
     ("b", "back to the page that started the task"),
     ("q", "quit; offers stop-and-quit when a model runs"),
     ("ctrl+c", "copy the selected text; with nothing selected it stops or quits"),
@@ -257,7 +259,6 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
     ),
     "launchers": (
         KeyRow("enter", "enter", "run", "run", "primary"),
-        KeyRow("k", "k", "stop", "stop"),
         KeyRow("b", "b", "task view", "task_view"),
         KeyRow("o", "o", "refresh", "refresh"),
         KeyRow("e", "e", "edit", "edit"),
@@ -278,7 +279,6 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
         KeyRow("R", "R", "restart", "restart"),
         KeyRow("r", "r", "refresh", "refresh"),
         KeyRow("S", "S", "start", "start", "primary"),
-        KeyRow("k", "k", "stop", "stop"),
     ),
     "architecture": (
         # The shell's cursor keys scroll the report; h/l move the model list.

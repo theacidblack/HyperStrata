@@ -113,7 +113,7 @@ class LabPanel(Section):
                 "on" if values.engine_log else "off",
                 self._note(
                     "settings-lab-engine-log",
-                    "writes the engine's own output to logs/<run>.engine.log and sets STRATA_DEV_LOG=1; also writes the server log; off by default",
+                    "writes the engine's own output to logs/<run>.engine.log and sets HYPER_DEV_LOG=1; also writes the server log; off by default",
                 ),
             ),
             "settings-lab-boot": (

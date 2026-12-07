@@ -81,11 +81,11 @@ def prompt_progress(svc: Service):
             "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
-    an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
+    an empty delta and a `hyper_mcp` field, which only the web app reads.  `force`: see Service.run."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model_for(req)
     # llama.cpp's flag, and its default: a client that wants prompt progress asks for it, and nothing changes for one
-    # that does not.  PolyStrata already sends a keep-alive comment on every PP line, so this only fills that line in.
+    # that does not.  Hyper already sends a keep-alive comment on every PP line, so this only fills that line in.
     want_progress = bool(req.get("return_progress"))
 
     def chunk(delta, finish=None):
@@ -104,7 +104,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             yield None if pp is None else {**chunk({}), "prompt_progress": pp}
         elif kind == "mcp":
             c = chunk({})
-            c["strata_mcp"] = x
+            c["hyper_mcp"] = x
             yield c
         elif kind == "event":
             ev: Event = x
@@ -150,8 +150,8 @@ def openai_collect(chunks) -> dict:
     for c in chunks:
         if c is None:                              # a heartbeat
             continue
-        if c.get("strata_mcp"):
-            mcp.append(c["strata_mcp"])
+        if c.get("hyper_mcp"):
+            mcp.append(c["hyper_mcp"])
         d = c["choices"][0]["delta"]
         content.append(d.get("content") or "")
         reasoning.append(d.get("reasoning_content") or "")
@@ -172,7 +172,7 @@ def openai_collect(chunks) -> dict:
     if calls:
         msg["tool_calls"] = calls
     if mcp:
-        msg["strata_mcp"] = mcp
+        msg["hyper_mcp"] = mcp
     out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
            "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
            "usage": last["usage"]}

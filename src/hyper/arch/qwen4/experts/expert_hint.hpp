@@ -49,7 +49,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace strata::poly {
+namespace hyper {
 
 class ExpertHint {
 public:
@@ -400,4 +400,4 @@ static_assert(sizeof(ExpertHint) == 303368,
               "expert hint size changed: 16384*16 rows + 64*32*20 ring + 65*2 bases + 64*2 heads + 4 layers, "
               "the next-stream switch living in the tail padding");
 
-}  // namespace strata::poly
+}  // namespace hyper

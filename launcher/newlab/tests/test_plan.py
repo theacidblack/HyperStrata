@@ -96,7 +96,7 @@ def test_old_lanes_pick_the_12x_toolkit_not_13x() -> None:
         host(toolkits=(TK133, TK129)),
     )
     assert result.toolkit == "12.9"
-    assert "-DSTRATA_EXPERIMENTAL_SM60=ON" in result.command
+    assert "-DHYPER_EXPERIMENTAL_SM60=ON" in result.command
     assert not result.blockers
 
 
@@ -148,7 +148,7 @@ def test_floors_on_avx2_host(
         assert "above this PC" in result.blockers[0]
     if expected_floor:
         assert "-DGGML_NATIVE=OFF" in result.command
-        assert f"-DSTRATA_ISA_FLOOR={expected_floor}" in result.command
+        assert f"-DHYPER_ISA_FLOOR={expected_floor}" in result.command
     else:
         assert "-DGGML_NATIVE=ON" in result.command
 
@@ -179,7 +179,7 @@ def test_lane_121_linux_arm_legal_with_no_floor() -> None:
     )
     assert result.blockers == []
     assert result.floor == ""
-    assert "-DSTRATA_ISA_FLOOR=avx" not in result.command
+    assert "-DHYPER_ISA_FLOOR=avx" not in result.command
     assert "-DGGML_NATIVE=ON" in result.command
 
 
@@ -203,7 +203,7 @@ def test_arm_host_floor(floor: str, blocked: bool) -> None:
     assert (not result.blockers) is (not blocked), result.blockers
     assert result.floor == ""
     assert result.isa == "native"
-    assert not any("STRATA_ISA_FLOOR" in token for token in result.command)
+    assert not any("HYPER_ISA_FLOOR" in token for token in result.command)
     assert "-DGGML_NATIVE=ON" in result.command
     if blocked:
         assert any("ARM" in blocker for blocker in result.blockers)
@@ -237,8 +237,8 @@ def test_configure_vs_windows_86() -> None:
         "-A",
         "x64",
         "-DCMAKE_BUILD_TYPE=Release",
-        "-DSTRATA_ENABLE_CUDA=ON",
-        "-DSTRATA_ENABLE_VISION=ON",
+        "-DHYPER_ENABLE_CUDA=ON",
+        "-DHYPER_ENABLE_VISION=ON",
         "-DCMAKE_CUDA_ARCHITECTURES=86-real",
         "-DGGML_NATIVE=ON",
     ]
@@ -284,8 +284,8 @@ def test_configure_ninja_linux_86() -> None:
         "-G",
         "Ninja",
         "-DCMAKE_BUILD_TYPE=Release",
-        "-DSTRATA_ENABLE_CUDA=ON",
-        "-DSTRATA_ENABLE_VISION=ON",
+        "-DHYPER_ENABLE_CUDA=ON",
+        "-DHYPER_ENABLE_VISION=ON",
         "-DCMAKE_CUDA_ARCHITECTURES=86-real",
         f"-DCMAKE_CUDA_COMPILER={TK133.nvcc}",
         "-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler",
@@ -330,10 +330,10 @@ def test_configure_vs_windows_60_sm60_no_real() -> None:
         "-A",
         "x64",
         "-DCMAKE_BUILD_TYPE=Release",
-        "-DSTRATA_ENABLE_CUDA=ON",
-        "-DSTRATA_ENABLE_VISION=ON",
+        "-DHYPER_ENABLE_CUDA=ON",
+        "-DHYPER_ENABLE_VISION=ON",
         "-DCMAKE_CUDA_ARCHITECTURES=60",
-        "-DSTRATA_EXPERIMENTAL_SM60=ON",
+        "-DHYPER_EXPERIMENTAL_SM60=ON",
         "-DGGML_NATIVE=ON",
     ]
     assert result.arch == "60-real"

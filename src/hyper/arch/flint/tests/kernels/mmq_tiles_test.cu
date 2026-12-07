@@ -6,7 +6,7 @@
 // class.  That layout is built here the way the engine builds it, for row counts with many small experts, a few
 // large, empty ones and equal ones.
 //
-// usage: poly_mmq_tiles_test   (exit 0: every case agrees; 77: no card)
+// usage: hyper_mmq_tiles_test   (exit 0: every case agrees; 77: no card)
 #include "kernels/mmq.hpp"
 
 #include <cuda_runtime.h>
@@ -21,7 +21,7 @@
 #include <random>
 #include <vector>
 
-using strata::poly::Mmq;
+using hyper::Mmq;
 
 namespace {
 

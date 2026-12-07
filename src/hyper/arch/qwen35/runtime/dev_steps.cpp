@@ -7,7 +7,7 @@
 #include <numeric>
 #include <vector>
 
-namespace strata::poly {
+namespace hyper {
 
 namespace {
 
@@ -45,4 +45,4 @@ std::string DevSteps::line() const {
     return out;
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

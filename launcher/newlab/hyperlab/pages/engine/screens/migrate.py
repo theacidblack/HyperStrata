@@ -40,10 +40,10 @@ def find_old_lab(path: str | Path) -> Path | None:
         base.parent / "hyper-lab",
         base / "launcher",
         base / _OLD_DATA,
-        base / "PolyStrata-data",
-        base / "Strata-data",
+        base / "Hyper-data",
+        base / "Hyper-data",
         base.parent / _OLD_DATA,
-        base.parent / "PolyStrata-data",
+        base.parent / "Hyper-data",
     ]
     for candidate in candidates:
         try:

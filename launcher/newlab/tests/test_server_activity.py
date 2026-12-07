@@ -150,7 +150,7 @@ def test_the_page_shows_a_loading_strip_and_animates_it(tmp_path: Path) -> None:
     svc, _events, _calls = service(tmp_path)
     svc._starting = 1000.0  # noqa: SLF001 - the tokenizer stage is running
     svc.task_stage = "tokenizer"  # noqa: SLF001
-    svc.task_lines = ["tokenizer: python tools/strata_tokenizer.py --gguf m.gguf"]
+    svc.task_lines = ["tokenizer: python tools/hyper_tokenizer.py --gguf m.gguf"]
     page = ServerPage(svc, id="page-server", classes="page")
 
     async def check() -> None:

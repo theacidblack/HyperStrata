@@ -3,19 +3,19 @@
 // The keys go in blocks: under q8_0 or q4_0 each block's K and V are dequantized to fp16 in the scratch, the kernel
 // attends to them with the causal mask computed from the positions, and the blocks' results are merged by their
 // softmax max and sum.  An fp16 cache is read where it lies, but for the last block (the batch's own rows), which is
-// copied.  On wherever it fits unless STRATA_FATTN=0 (Qwen35::attn); a q4_0 cache only with STRATA_FATTN_Q4 left on.
+// copied.  On wherever it fits unless HYPER_FATTN=0 (Qwen35::attn); a q4_0 cache only with HYPER_FATTN_Q4 left on.
 // fdec_q8(), fdec_q4() and fdec_f16() are the decode side (a few tokens), a kernel of this project's own: on from
-// 4,096 positions unless STRATA_FDEC=0, from the first with =1.
+// 4,096 positions unless HYPER_FDEC=0, from the first with =1.
 //
 // Every call enqueues on the given CUDA stream.  Pointers are device pointers.
 #pragma once
 
-#include "strata/hyper/kernels.hpp"
+#include "hyper/hyper/kernels.hpp"
 
 #include <cstddef>
 #include <cstdint>
 
-namespace strata::poly {
+namespace hyper {
 
 /// This build has the kernel for heads of `dim` values, n_head / kv_heads heads a group, on the current card, and a
 /// scratch of scratch_floats floats holds a block for batches of up to `rows` tokens: fattn_q8(), fattn_q4() and
@@ -59,4 +59,4 @@ bool fdec_f16(const float* q, const uint16_t* keys, const uint16_t* vals, int64_
               int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
               size_t scratch_floats, void* stream);
 
-}  // namespace strata::poly
+}  // namespace hyper

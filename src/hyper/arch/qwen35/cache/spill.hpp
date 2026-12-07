@@ -15,7 +15,7 @@
 #include <memory>
 #include <mutex>
 
-namespace strata::poly {
+namespace hyper {
 
 class Spill : public std::enable_shared_from_this<Spill> {
 public:
@@ -49,4 +49,4 @@ private:
     mutable void* mapping_ = nullptr;   // Windows: the file mapping's handle
 };
 
-}  // namespace strata::poly
+}  // namespace hyper

@@ -123,7 +123,7 @@ def test_the_newest_strip_uses_the_accent_and_says_follow() -> None:
 
 def test_the_server_request_row_reads_as_an_inference_record() -> None:
     line = (
-        "strata serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms "
+        "hyper serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms "
         "(1989.0 tok/s), 68 generated in 714 ms (95.2 tok/s), drafts accepted 42 of 51"
     )
     records = scan([line]).records
@@ -150,7 +150,7 @@ def test_the_request_header_names_the_same_cells_as_the_row() -> None:
     row = request_text(
         scan(
             [
-                "strata serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms "
+                "hyper serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms "
                 "(1989.0 tok/s), 68 generated in 714 ms (95.2 tok/s)"
             ]
         ).records[0],
@@ -165,7 +165,7 @@ def test_the_request_header_names_the_same_cells_as_the_row() -> None:
 def test_a_narrow_screen_gets_two_short_rows_not_one_clipped_one() -> None:
     request = scan(
         [
-            "strata serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms "
+            "hyper serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms "
             "(1989.0 tok/s), 68 generated in 714 ms (95.2 tok/s)"
         ]
     ).records[0]
@@ -180,7 +180,7 @@ def test_a_narrow_screen_gets_two_short_rows_not_one_clipped_one() -> None:
 def test_prefill_decode_slow_and_failure_each_use_their_role() -> None:
     request = scan(
         [
-            "strata serve: prompt 900 tokens = 0 reused + 900 read in 500 ms "
+            "hyper serve: prompt 900 tokens = 0 reused + 900 read in 500 ms "
             "(1800.0 tok/s), 60 generated in 3000 ms (20.0 tok/s)"
         ]
     ).records[0]
@@ -206,7 +206,7 @@ def test_prefill_decode_slow_and_failure_each_use_their_role() -> None:
 def test_an_engine_or_build_line_never_becomes_an_inference_record() -> None:
     lines = [
         "hyper: load: 42% (weights)",
-        "hyper: STRATA_FATTN: prompt attention through a kernel",
+        "hyper: HYPER_FATTN: prompt attention through a kernel",
         "hyper: unknown option --mmproj",
         "loaded in 8.4 s; 2,017 of 2,183 routed experts in VRAM (3.56 GiB), 6 threads",
         "an ordinary sentence",
@@ -357,7 +357,7 @@ def _running_service(tmp_path: Path):
         " load   experts loaded: in 8.4 s",
         " ready  http://127.0.0.1:8099/v1",
         " read      8,192 /   8,192     12.4 s     661 tok/s",
-        "strata serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms "
+        "hyper serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms "
         "(1989.0 tok/s), 68 generated in 714 ms (95.2 tok/s)",
     ]
     return svc

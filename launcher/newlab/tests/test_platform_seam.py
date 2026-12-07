@@ -177,5 +177,5 @@ def test_ci_compiles_both_cuda_families_and_a_cpu_floor() -> None:
     ).read_text(encoding="utf-8")
     assert "cuda-toolkit-12-4" in workflow
     assert 'CMAKE_CUDA_ARCHITECTURES="61;75;86;89"' in workflow
-    assert "STRATA_EXPERIMENTAL_SM60=ON" in workflow
-    assert "STRATA_ISA_FLOOR=avx2" in workflow
+    assert "HYPER_EXPERIMENTAL_SM60=ON" in workflow
+    assert "HYPER_ISA_FLOOR=avx2" in workflow

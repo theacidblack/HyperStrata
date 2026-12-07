@@ -21,7 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 
 #if defined(__CUDACC__)
 #define QWEN4_PLE_HD __host__ __device__
@@ -177,4 +177,4 @@ void ple_postops(const float* key, const float* query, const float* value, const
 int ple_launch_count();
 void ple_launch_reset();
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

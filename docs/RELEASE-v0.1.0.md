@@ -5,7 +5,7 @@
 This page is history. The current state is in [../README.md](../README.md) and
 [MODELS.md](MODELS.md).
 
-HyperStrata is a fork of PolyStrata `0.1.45-poly.10`, adding Q4_0 KV-cache support for
+HyperStrata is a fork of Hyper `0.1.45-poly.10`, adding Q4_0 KV-cache support for
 long-context inference.
 
 ## Changes
@@ -57,7 +57,7 @@ No prebuilt binaries were included. The engine had to be built from source.
 
 ## Compatibility
 
-This release is based on PolyStrata `0.1.45-poly.10`.
+This release is based on Hyper `0.1.45-poly.10`.
 
 Newer upstream releases were not merged automatically. Configuration files and command-line
 options from newer versions may differ and should not be assumed compatible.
@@ -81,7 +81,7 @@ Not verified:
 ## Credits
 
 HyperStrata is based on [PolyStrata](https://github.com/VecSzn/PolyStrata), built on
-[Strata](https://github.com/Niko1221/Strata) by Niko1221.
+[Hyper](https://github.com/Niko1221/Strata) by Niko1221.
 
 The upstream projects provide the inference engine and the model support. The Q4_0 KV-cache
 implementation and this documentation were added in this fork.

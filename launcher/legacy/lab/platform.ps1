@@ -299,7 +299,7 @@ function Test-LabNativeDialog { return (Test-LabWindows) }
 
 # The compute lanes the engine builds for, and the one fact a run needs from
 # each.  The engine prints the same sentence at startup
-# (include/strata/core/gpu_lane.hpp); this copy exists because the lab must warn
+# (include/hyper/core/gpu_lane.hpp); this copy exists because the lab must warn
 # BEFORE a start, not after one, and it must not guess from a card's name.
 # Cuda is the last toolkit that compiles the lane; "current" means none has
 # dropped it.  EngineCuda is the first toolkit the engine table allows, and it

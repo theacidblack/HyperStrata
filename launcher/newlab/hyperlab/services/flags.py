@@ -300,31 +300,31 @@ FLAG_REGISTRY: tuple[Flag, ...] = (
 
 
 ENV_REGISTRY: tuple[Flag, ...] = (
-    _f("STRATA_ROUTE_TAIL_SKIP", "text", "ENVIRONMENT", default="unset", env=True,
+    _f("HYPER_ROUTE_TAIL_SKIP", "text", "ENVIRONMENT", default="unset", env=True,
        help="in place of --tail-skip (0 turns it off)"),
-    _f("STRATA_FREEZE_EXPERTS", "switch", "ENVIRONMENT", default="unset", env=True,
+    _f("HYPER_FREEZE_EXPERTS", "switch", "ENVIRONMENT", default="unset", env=True,
        help="hold the expert split still, so a repeat answer is bit for bit"),
-    _f("STRATA_BATCH_MTP", "switch", "ENVIRONMENT", default="unset", env=True,
+    _f("HYPER_BATCH_MTP", "switch", "ENVIRONMENT", default="unset", env=True,
        help="the same as --batch-mtp"),
-    _f("STRATA_GDN_MMA", "switch", "ENVIRONMENT", default="unset", env=True, lab_set="1",
+    _f("HYPER_GDN_MMA", "switch", "ENVIRONMENT", default="unset", env=True, lab_set="1",
        help="Qwen3.6: prefill through chunked GDN MMA; decode unchanged"),
-    _f("STRATA_REQUEST_LINES", "switch", "ENVIRONMENT", default="unset", env=True,
+    _f("HYPER_REQUEST_LINES", "switch", "ENVIRONMENT", default="unset", env=True,
        help="also print the machine-readable request line a tray or a script parses; the lab reads its own summary without it"),
-    _f("STRATA_HOLD_EXPERTS", "text", "ENVIRONMENT", default="unset", env=True,
+    _f("HYPER_HOLD_EXPERTS", "text", "ENVIRONMENT", default="unset", env=True,
        help="0 turns off holding the experts outside VRAM in RAM after the load"),
-    _f("STRATA_WARM", "text", "ENVIRONMENT", default="unset", env=True,
+    _f("HYPER_WARM", "text", "ENVIRONMENT", default="unset", env=True,
        help="the load's page warm: prefetch or twopass (unset reads and touches each window)"),
-    _f("STRATA_POLICY_STATS", "switch", "ENVIRONMENT", default="unset", env=True,
+    _f("HYPER_POLICY_STATS", "switch", "ENVIRONMENT", default="unset", env=True,
        help="print one expert-policy line per request: hit rate, staging, cost, swaps"),
-    _f("STRATA_CARD_ROUTING", "switch", "ENVIRONMENT", default="unset", env=True,
+    _f("HYPER_CARD_ROUTING", "switch", "ENVIRONMENT", default="unset", env=True,
        help="also report card-routed experts to the policy; off, only when all experts are in VRAM"),
-    _f("STRATA_QWEN4_PLE", "switch", "ENVIRONMENT", default="on", env=True,
+    _f("HYPER_QWEN4_PLE", "switch", "ENVIRONMENT", default="on", env=True,
        arch_flags=True, row_set=True,
        help="Qwen4: the per-layer embedding table; off runs block 1 without it (an A/B rollback)"),
-    _f("STRATA_QWEN4_QSA", "number", "ENVIRONMENT", default="1", env=True,
+    _f("HYPER_QWEN4_QSA", "number", "ENVIRONMENT", default="1", env=True,
        arch_flags=True, row_set=True, step=1, minimum=0, maximum=3,
        help="Qwen4: the QSA indexer: 0 off, 1 sparse above 2048 tokens, 2 mask at any length, 3 mask kernel with dense selection"),
-    _f("STRATA_SSM_A_SIGN", "text", "ENVIRONMENT", default="unset", env=True,
+    _f("HYPER_SSM_A_SIGN", "text", "ENVIRONMENT", default="unset", env=True,
        arch_flags=True, row_set=True,
        help="Qwen3.6: normal or flipped, when the file's Mamba A sign disagrees with the arch's convention"),
 )
@@ -427,9 +427,9 @@ def flag_values(arch: str, flag_row: Flag) -> tuple[str, ...]:
         return ("classic", "adaptive")
     if flag_row.name == "--expert-admit":
         return ("v1", "v2")
-    if flag_row.name == "STRATA_QWEN4_QSA":
+    if flag_row.name == "HYPER_QWEN4_QSA":
         return ("0", "1", "2", "3")
-    if flag_row.name == "STRATA_SSM_A_SIGN":
+    if flag_row.name == "HYPER_SSM_A_SIGN":
         return ("normal", "flipped")
     return ()
 

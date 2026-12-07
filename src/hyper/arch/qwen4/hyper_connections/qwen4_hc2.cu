@@ -21,7 +21,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 namespace {
 
 // The pinned shape.  The launch layout, the shared buffers and the Q8_1 tiling are sized for it; the host
@@ -300,4 +300,4 @@ bool hc_read_fused2(const float* resid, const float* gamma, const void* down_q8,
     return true;
 }
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

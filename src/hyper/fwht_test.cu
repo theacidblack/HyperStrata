@@ -7,7 +7,7 @@
 //
 // Needs a card; exits 77 without one, as the other card tests do.
 
-#include "strata/hyper/fwht.hpp"
+#include "hyper/hyper/fwht.hpp"
 
 #include <cuda_runtime.h>
 
@@ -52,7 +52,7 @@ int run(int width) {
     float* dev = nullptr;
     check(cudaMalloc(&dev, n * sizeof(float)), "cudaMalloc");
     check(cudaMemcpy(dev, host.data(), n * sizeof(float), cudaMemcpyHostToDevice), "copy in");
-    strata::poly::fwht_rows(dev, rows, width, nullptr);
+    hyper::fwht_rows(dev, rows, width, nullptr);
     std::vector<float> got(n);
     check(cudaMemcpy(got.data(), dev, n * sizeof(float), cudaMemcpyDeviceToHost), "copy out");
 
@@ -69,7 +69,7 @@ int run(int width) {
     }
     std::printf("  %3d: reference max |diff| %.3e %s\n", width, worst, fails ? "FAIL" : "ok");
 
-    strata::poly::fwht_rows(dev, rows, width, nullptr);
+    hyper::fwht_rows(dev, rows, width, nullptr);
     std::vector<float> back(n);
     check(cudaMemcpy(back.data(), dev, n * sizeof(float), cudaMemcpyDeviceToHost), "copy back");
     double inv_worst = 0.0;

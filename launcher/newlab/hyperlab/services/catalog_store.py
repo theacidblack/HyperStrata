@@ -4,9 +4,10 @@ Ported from ``legacy/lab/catalog.ps1`` and ``legacy/lab/data.ps1``.  The
 runtime ``models.json`` in LAB_HOME wins; the shipped ``launcher/models.json``
 is the defaults file.  Rows merge by id and are ordered by id.
 
-A damaged file is never loaded as empty and saved over.  It is renamed
-``.bad-<stamp>``, the last good ``.bak`` is opened, and a note says so.  Every
-write is atomic: ``.tmp``, copy the old file to ``.bak``, then replace.
+A damaged file is never loaded as empty and saved over.  A plain read leaves
+it where it is, opens the last good ``.bak`` and says so; the explicit
+``repair_catalog`` step renames it ``.bad-<stamp>``.  Every write is atomic:
+``.tmp``, copy the old file to ``.bak``, then replace.
 """
 
 from __future__ import annotations
@@ -47,9 +48,14 @@ class CatalogState:
     load_failed: bool = False
     first_run: bool = False
     repaired: bool = False
+    #: The catalog still needs an explicit repair (a damaged file, or rows the
+    #: normalizer changed).  A plain read never writes; ``repair_catalog`` does.
+    needs_repair: bool = False
 
-
-_FAILED: dict[str, bool] = {}
+    @property
+    def write_blocked(self) -> bool:
+        """True while the file on disk cannot be read, so a write is refused."""
+        return self.load_failed
 
 
 @dataclass(frozen=True)
@@ -226,8 +232,13 @@ def _preset_ids(lab: Any) -> set[str]:
     }
 
 
-def load_catalog(lab: Any) -> CatalogState:
-    """Read the runtime catalog, quarantine damage, merge defaults, repair."""
+def load_catalog(lab: Any, *, repair: bool = False) -> CatalogState:
+    """Read the runtime catalog, merge defaults, and note any damage.
+
+    A plain read never writes: a damaged file is left where it is and the last
+    good ``.bak`` is opened.  ``repair=True`` is the explicit maintenance step
+    that quarantines the damaged file and saves normalized rows.
+    """
     from . import args as args_service
 
     path = runtime_catalog_path(lab)
@@ -235,6 +246,8 @@ def load_catalog(lab: Any) -> CatalogState:
     first_run = False
     load_failed = False
     rows: list[dict[str, Any]] = []
+    needs_repair = False
+    damaged = False
     state = read_json_state(path)
     if not state.exists:
         first_run = True
@@ -256,19 +269,27 @@ def load_catalog(lab: Any) -> CatalogState:
             backup = read_json_state(path.with_name(path.name + ".bak"))
             rows = rows_of(backup.json) if backup.ok else []
         else:
-            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-            bad = path.with_name(path.name + f".bad-{stamp}")
-            try:
-                os.replace(path, bad)
+            needs_repair = True
+            damaged = True
+            if repair:
+                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                bad = path.with_name(path.name + f".bad-{stamp}")
+                try:
+                    os.replace(path, bad)
+                    note = (
+                        f"the model list was damaged ({state.reason}); "
+                        f"the lab opened the last good copy. The damaged file is kept as {bad.name}"
+                    )
+                except OSError:
+                    load_failed = True
+                    note = (
+                        f"the model list was damaged ({state.reason}) and could not be "
+                        "moved aside; the lab will not overwrite it"
+                    )
+            else:
                 note = (
                     f"the model list was damaged ({state.reason}); "
-                    f"the lab opened the last good copy. The damaged file is kept as {bad.name}"
-                )
-            except OSError:
-                load_failed = True
-                note = (
-                    f"the model list was damaged ({state.reason}) and could not be "
-                    "moved aside; the lab will not overwrite it"
+                    "the lab opened the last good copy. O repairs it"
                 )
             add_repair_note(notes, note)
             backup = read_json_state(path.with_name(path.name + ".bak"))
@@ -296,23 +317,48 @@ def load_catalog(lab: Any) -> CatalogState:
         except Exception:  # noqa: BLE001 - a bad row never stops the load
             add_repair_note(notes, f"{row.get('id') or 'a row'}: the launcher was not repaired")
     changed = changed or repaired
+    needs_repair = needs_repair or changed
 
-    if changed and not load_failed:
+    save_failed = False
+    should_save = changed or (repair and damaged)
+    if repair and should_save and not load_failed:
         try:
             saved = save_catalog(lab, kept, notes=notes)
         except CatalogUnreadable:
+            save_failed = True
             add_repair_note(notes, "the model list could not be saved")
         else:
             if isinstance(saved, WriteFailure):
+                save_failed = True
                 add_repair_note(notes, saved.message)
-    _FAILED[str(path).lower()] = load_failed
+    if repair and not load_failed and not save_failed:
+        # Quarantine and any row rewrite are done; nothing is left pending.
+        needs_repair = False
     if not state.exists and not defaults_state.exists:
         status = f"missing: {path.name}"
     elif load_failed:
         status = f"the model list at {path.name} could not be read"
     else:
         status = f"{len(kept)} model(s) from {path.name}"
-    return CatalogState(kept, notes, status, path, load_failed, first_run, repaired)
+    return CatalogState(
+        kept,
+        notes,
+        status,
+        path,
+        load_failed,
+        first_run,
+        repaired,
+        needs_repair,
+    )
+
+
+def repair_catalog(lab: Any) -> CatalogState:
+    """The explicit maintenance step: quarantine damage and save repairs.
+
+    Nothing in a page's read path calls this.  A user action does, so a plain
+    reload can never move a file or rewrite the catalog behind the user.
+    """
+    return load_catalog(lab, repair=True)
 
 
 def save_catalog(
@@ -328,11 +374,13 @@ def save_catalog(
     from . import args as args_service
 
     path = runtime_catalog_path(lab)
-    if _FAILED.get(str(path).lower()):
-        raise CatalogUnreadable("the model list could not be read; it will not be overwritten")
+    # The file itself is the evidence, so no process-wide "failed" flag can
+    # linger from an earlier page: a successful read clears the block.
     state = read_json_state(path)
     if state.exists and not state.ok:
-        raise CatalogUnreadable("the model list is damaged; it will not be overwritten")
+        raise CatalogUnreadable(
+            "the model list could not be read; it will not be overwritten"
+        )
     out: list[dict[str, Any]] = []
     for row in rows:
         item = dict(row)
@@ -365,6 +413,7 @@ __all__ = [
     "load_catalog",
     "merge_catalog",
     "read_json_state",
+    "repair_catalog",
     "rows_of",
     "runtime_catalog_path",
     "save_catalog",

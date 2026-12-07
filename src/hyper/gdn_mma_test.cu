@@ -1,9 +1,9 @@
 // Opt-in GDN: independent double recurrence, final state, continuation and snapshot rollback.
-#include "strata/hyper/kernels.hpp"
-#ifdef STRATA_POLY_GDN_MMA
+#include "hyper/hyper/kernels.hpp"
+#ifdef HYPER_GDN_MMA
 #include "gdn_mma.hpp"
 #include "../kernels/cuda/gdn_mma.cuh"
-using namespace strata::kernels;
+using namespace hyper::kernels;
 #endif
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -13,7 +13,7 @@ using namespace strata::kernels;
 #include <random>
 #include <stdexcept>
 #include <vector>
-using namespace strata::poly;
+using namespace hyper;
 namespace {
 constexpr int D=128, H=32, K=16, Q=(2*K+H)*D, O=H*D, S=H*D*D;
 constexpr float eps=1e-6f;
@@ -48,7 +48,7 @@ Result run(const Data& d,bool enabled,int start,int n,const std::vector<float>& 
     z.put({d.z.begin()+start*O,d.z.begin()+(start+n)*O});
     dt.put(d.dt); dec.put(d.dec); w.put(d.w); s.put(initial);
     bool used=false;
-#ifdef STRATA_POLY_GDN_MMA
+#ifdef HYPER_GDN_MMA
     used=enabled && gdn_mma_step(q.p,a.p,b.p,dt.p,dec.p,s.p,z.p,w.p,out.p,D,H,K,n,eps,nullptr,snaps!=0);
 #endif
     if(!used) gdn_step(q.p,a.p,b.p,dt.p,dec.p,s.p,z.p,w.p,out.p,D,H,K,n,eps,nullptr,
@@ -114,7 +114,7 @@ void parity(int n,bool nonzero,bool extreme) {
         compare("split/checkpoint state",second.state,stock.state,.001);
     }
 }
-#ifdef STRATA_POLY_GDN_MMA
+#ifdef HYPER_GDN_MMA
 // Exercise every upstream CUDA schedule on this device, even when its SM count selects only one.
 // The raw kernel sees already normalized Q/K, log-decay and activated beta; check an independent recurrence.
 void schedules(int heads, int n, bool nonzero) {
@@ -160,7 +160,7 @@ void schedules(int heads, int n, bool nonzero) {
 }
 int main() {
     try {
-#ifdef STRATA_POLY_GDN_MMA
+#ifdef HYPER_GDN_MMA
         int devices=0;
         if(cudaGetDeviceCount(&devices)!=cudaSuccess || devices==0) {
             std::puts("SKIP GDN MMA: no CUDA device");return 77;
@@ -170,7 +170,7 @@ int main() {
             std::puts("SKIP GDN MMA fast path: unsupported device; stock short-call checks passed");return 77;
         }
 #endif
-#ifdef STRATA_POLY_GDN_MMA
+#ifdef HYPER_GDN_MMA
         for(int heads:{16,32,48,64})schedules(heads,65,true);
         schedules(32,97,false);
 #endif

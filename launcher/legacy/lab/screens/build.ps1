@@ -518,7 +518,7 @@ function Apply-BuildIsa([string]$isaText) {
     Save-BuildConfig $b
     $plan = Get-BuildPlan (Get-SpecsCached) $b
     $note = "CPU floor " + (Get-IsaFloorLabel "$($plan.Isa)")
-    if ($plan.IsaFloor) { $note += ": the build uses STRATA_ISA_FLOOR=" + $plan.IsaFloor }
+    if ($plan.IsaFloor) { $note += ": the build uses HYPER_ISA_FLOOR=" + $plan.IsaFloor }
     else { $note = "CPU floor follows this CPU: native " + (Get-IsaFloorLabel "$($plan.Isa)") }
     Toast $note
 }
@@ -565,7 +565,7 @@ function Screen-IsaList($lay) {
     if ($rows -gt $room) { [void]$body.Add((Pad (Mute (Win-Label $first $room $rows)))) }
     while ($body.Count -lt ($lay.Body - 1)) { [void]$body.Add("") }
     $ch = $choices[$script:IsaSel]
-    $note = "$($ch[0])  " + $(if ([bool]$ch[3]) { "native on this CPU (" + (Get-IsaFloorLabel (Get-LabCpuIsa)) + ")" } else { "build floor " + (Get-IsaFloorLabel "$($ch[1])") + " (STRATA_ISA_FLOOR=" + $ch[1] + ")" })
+    $note = "$($ch[0])  " + $(if ([bool]$ch[3]) { "native on this CPU (" + (Get-IsaFloorLabel (Get-LabCpuIsa)) + ")" } else { "build floor " + (Get-IsaFloorLabel "$($ch[1])") + " (HYPER_ISA_FLOOR=" + $ch[1] + ")" })
     if ("$($ch[2])") { $note += "  -  $($ch[2])" }
     [void]$body.Add((Pad (C $script:Dim (Trunc-End (One-Line $note) ($lay.Inner - $script:Gutter)))))
     if ($body.Count -gt $lay.Body) { $body.RemoveRange($lay.Body, $body.Count - $lay.Body) }
@@ -708,7 +708,7 @@ function Screen-Build($lay) {
         # "Configured" is only meaningful with these settings: a settings change
         # recompiles every CUDA unit, and the cost line below says so.
         if (Test-BuildConfigured $plan) { $cfg = "configured" }
-        elseif (Test-Path (Join-Path $plan.Dir "strata-configure.txt")) { $cfg = "configured, other settings" }
+        elseif (Test-Path (Join-Path $plan.Dir "hyper-configure.txt")) { $cfg = "configured, other settings" }
         else { $cfg = "configured earlier" }
     }
     [void]$body.Add((Field "dir" ((C $script:Warn $plan.DirName) + (Mute ("   " + $cfg)))))
@@ -860,7 +860,7 @@ function Screen-Build($lay) {
     Add-BuildCmd $body "build" $buildText $lay.Inner
     Add-BuildCmd $body "exe" $exeText $lay.Inner
     $cpuNote = "GGML_NATIVE=ON: the build uses this CPU's own instruction set."
-    if ("$($plan.IsaFloor)") { $cpuNote = ("CPU floor " + (Get-IsaFloorLabel "$($plan.IsaFloor)") + " (STRATA_ISA_FLOOR=" + $plan.IsaFloor + "): ggml and the kernels build for it, not for this CPU.") }
+    if ("$($plan.IsaFloor)") { $cpuNote = ("CPU floor " + (Get-IsaFloorLabel "$($plan.IsaFloor)") + " (HYPER_ISA_FLOOR=" + $plan.IsaFloor + "): ggml and the kernels build for it, not for this CPU.") }
     [void]$body.Add((Pad (Mute $cpuNote)))
 
     $lines = @($body)

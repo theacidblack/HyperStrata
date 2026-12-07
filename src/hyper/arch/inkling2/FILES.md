@@ -68,7 +68,7 @@ Not in the folder and not in the unit: `src/core/conversation_memory.cpp` and
 | `tests/model/` | `gdn_mma_control.hpp` |
 
 - `mmq.hpp` is the full mmq facade, not a forwarding stub.
-- `gdn_mma.hpp` is a 575-byte facade over `strata/kernels/gdn_mma.hpp`.
+- `gdn_mma.hpp` is a 575-byte facade over `hyper/kernels/gdn_mma.hpp`.
 - There is no `fattn.hpp` in this folder. `fattn_test.cu` and `fdec128_test.cu`
   include `fattn.hpp` through the parent include path, not from here.
 - `slots.cuh` describes `native_mmvq` matrix slots, not the 48 application slots.
@@ -80,7 +80,7 @@ All are compiled by their own targets in the parent build, never into the unit.
 | file | what it checks |
 | --- | --- |
 | `tests/model/ink_kv_fmt_test.cu` | the unit's q4_0, q8_0 and fp16 KV lanes |
-| `tests/tools/expert_parity.cpp` | the poly expert path against the reference |
+| `tests/tools/expert_parity.cpp` | the hyper expert path against the reference |
 | `tests/kernels/attend_test.cu`, `tests/kernels/fattn_test.cu`, `tests/kernels/sink_attend_test.cu`, `tests/kernels/fdec128_test.cu` | shared attention kernels |
 | `tests/kernels/fwht_test.cu`, `tests/kernels/gemm_small_test.cu`, `tests/kernels/norm_q8_test.cu`, `tests/kernels/route_test.cu`, `tests/kernels/store_rot_test.cu` | shared kernels |
 | `tests/kernels/mmq_tiles_test.cu`, `tests/kernels/mxfp4_test.cu` | shared mmq and mxfp4 |
@@ -122,7 +122,7 @@ another arch.
 
 | file | reason |
 | --- | --- |
-| `kernels/mmq_nvfp4_halves.cu` | Inkling-2-only code path (`INKLING2_NVFP4_HALVES`), but built into `strata_poly_mmq` in the parent tree, not into this unit. |
+| `kernels/mmq_nvfp4_halves.cu` | Inkling-2-only code path (`INKLING2_NVFP4_HALVES`), but built into `hyper_mmq` in the parent tree, not into this unit. |
 | `kernels/mmq.cu` | Shared dispatcher; touches Inkling 2 only through the `nvfp4_halves_*` fork. |
 | `runtime/halves_policy.hpp` | Shared policy header with no Inkling 2 symbol. |
 | `runtime/engine.cpp`, `runtime/engine.hpp` | Shared host. Trimmed to one family, but still the file that holds the registry. |

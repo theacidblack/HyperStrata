@@ -778,13 +778,13 @@ def resolve_prompt(meta, override=None):
 def encode_prompt(text, tokenizer_dir=None, model=None):
     sys.path.insert(0, str(HERE))
     try:
-        import strata_tokenizer
+        import hyper_tokenizer
     except ImportError as exc:
         raise Refusal("the prompt cannot be tokenized here (%s); pass --tokenizer-dir" % exc)
     if tokenizer_dir:
-        tok = strata_tokenizer.Tokenizer.from_dir(tokenizer_dir)
+        tok = hyper_tokenizer.Tokenizer.from_dir(tokenizer_dir)
     elif model:
-        tok = strata_tokenizer.Tokenizer.from_gguf(model)
+        tok = hyper_tokenizer.Tokenizer.from_gguf(model)
     else:
         raise Refusal("a tokenizer directory or the model file is needed to tokenize the prompt")
     ids = tok.encode(text)

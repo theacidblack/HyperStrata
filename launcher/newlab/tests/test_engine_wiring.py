@@ -62,13 +62,13 @@ def make_paths(tmp_path: Path) -> catalog.LabPaths:
     # expect, so a test build reaches the engine copy.
     tools = tmp_path / "tools" / "vision"
     tools.mkdir(parents=True, exist_ok=True)
-    (tools / "CMakeLists.txt").write_text("project(strata_vision)", encoding="utf-8")
+    (tools / "CMakeLists.txt").write_text("project(hyper_vision)", encoding="utf-8")
     llama = home / "src" / "llama.cpp"
     llama.mkdir(parents=True, exist_ok=True)
     (llama / "CMakeLists.txt").write_text("project(llama)", encoding="utf-8")
     vision_out = tmp_path / "build-vision" / "bin" / "Release"
     vision_out.mkdir(parents=True, exist_ok=True)
-    (vision_out / "strata-vision.exe").write_bytes(b"vision")
+    (vision_out / "hyper-vision.exe").write_bytes(b"vision")
     return catalog.LabPaths(
         dev_root=tmp_path,
         lab_home=home,

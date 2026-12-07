@@ -30,7 +30,7 @@ in `CMakeLists.txt` is the build entry.
 | `vision/` | `vision.cpp`, `vision.hpp`, `vision_registry.hpp` |
 | `tests/{model,kernels,attention,host}/` | the 23 test and bench copies |
 | `BUILD.txt` | the 22 compiled sources, the authoritative list |
-| `CMakeLists.txt` | `hs_qwen35_unit`, not added by the parent |
+| `CMakeLists.txt` | `hyper_qwen35_unit`, not added by the parent |
 | `AGENTS.md` | container rules |
 | `ARCHITECTURE.md` | load order, buffers, layer path |
 | `BENCH.md` | bench pin; all PENDING |
@@ -47,14 +47,14 @@ The unit's own files are `model/qwen35.cpp`, `qwen35.hpp`,
 Every file for Flint, Inkling 2 and Qwen4 was deleted: `flint.*`, `inkling2*`,
 `ink_kv_fmt_test.cu` and the 35 `qwen4*` files. In this copy the family table,
 the factory and the CLI are trimmed to Qwen3.6 as well. Shared comments, the
-`STRATA_*` environment read and the Inkling-only `--help` text remain; they are
+`HYPER_*` environment read and the Inkling-only `--help` text remain; they are
 listed in `ISOLATION.md`.
 
 ## What remains shared
 
 - `kernels/kernels.cu`, `kernels/fwht.cu`, `kernels/mmq*.cu`, `attention/fattn.cu`:
   copies of the shared CUDA primitives. In the current milestone the parent
-  compiles each once, in `strata_poly_engine` and `strata_poly_mmq`. The local
+  compiles each once, in `hyper_engine` and `hyper_mmq`. The local
   `CMakeLists.txt` is not added by the parent for that reason.
 - The engine frame: `runtime/engine.cpp`/`.hpp`, `runtime/main.cpp`,
   `runtime/dev_*`, `vision/vision*`, `cache/spill`, `experts/cpu_experts`, the

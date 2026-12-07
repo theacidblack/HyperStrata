@@ -27,12 +27,12 @@ FAMILIES: dict[str, str] = {
 }
 
 ARCH_GROUPS: dict[str, tuple[str, ...]] = {
-    "qwen35moe": ("--cache-bias", "STRATA_SSM_A_SIGN"),
+    "qwen35moe": ("--cache-bias", "HYPER_SSM_A_SIGN"),
     "flint": (),
     "inkling2": ("--attn-requant", "--loop-bf16"),
     "qwen4exp": (
-        "STRATA_QWEN4_PLE",
-        "STRATA_QWEN4_QSA",
+        "HYPER_QWEN4_PLE",
+        "HYPER_QWEN4_QSA",
         "--ple-cache-mb",
         "--qsa-top",
         "--idx-kv",
@@ -128,35 +128,35 @@ def test_the_arch_group_is_headed_with_the_family_name() -> None:
 
 def test_a_value_set_for_one_family_does_not_leak_into_another() -> None:
     qwen4 = make_row("qwen4exp")
-    assert flags.set_flag_value(qwen4, flags.flag("STRATA_QWEN4_QSA"), "3")[0]
-    assert flags.set_flag_value(qwen4, flags.flag("STRATA_QWEN4_PLE"), "off")[0]
-    assert args.convert_args_to_map(qwen4)["STRATA_QWEN4_QSA"] == "3"
+    assert flags.set_flag_value(qwen4, flags.flag("HYPER_QWEN4_QSA"), "3")[0]
+    assert flags.set_flag_value(qwen4, flags.flag("HYPER_QWEN4_PLE"), "off")[0]
+    assert args.convert_args_to_map(qwen4)["HYPER_QWEN4_QSA"] == "3"
 
     for arch in ("inkling2", "qwen35moe", "flint"):
         other = make_row(arch)
         mapping = args.convert_args_to_map(other) or {}
-        assert "STRATA_QWEN4_QSA" not in mapping, arch
-        assert "STRATA_QWEN4_PLE" not in mapping, arch
-        qsa = flags.flag("STRATA_QWEN4_QSA")
+        assert "HYPER_QWEN4_QSA" not in mapping, arch
+        assert "HYPER_QWEN4_PLE" not in mapping, arch
+        qsa = flags.flag("HYPER_QWEN4_QSA")
         assert flags.test_flag_arch(qsa, arch) is False, arch
-    assert flags.test_flag_arch(flags.flag("STRATA_QWEN4_QSA"), "qwen4exp") is True
+    assert flags.test_flag_arch(flags.flag("HYPER_QWEN4_QSA"), "qwen4exp") is True
 
 
 def test_the_qwen4_run_config_carries_its_arch_flags_only(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
     row = make_row("qwen4exp")
-    assert flags.set_flag_value(row, flags.flag("STRATA_QWEN4_QSA"), "2")[0]
-    assert flags.set_flag_value(row, flags.flag("STRATA_QWEN4_PLE"), "off")[0]
+    assert flags.set_flag_value(row, flags.flag("HYPER_QWEN4_QSA"), "2")[0]
+    assert flags.set_flag_value(row, flags.flag("HYPER_QWEN4_PLE"), "off")[0]
 
     cfg = runconfig.build_run_config(row, lab)
-    assert cfg["env"]["STRATA_QWEN4_QSA"] == "2"
-    assert cfg["env"]["STRATA_QWEN4_PLE"] == "0"
+    assert cfg["env"]["HYPER_QWEN4_QSA"] == "2"
+    assert cfg["env"]["HYPER_QWEN4_PLE"] == "0"
     assert "--attn-requant" not in cfg["args"]
     assert "--loop-bf16" not in cfg["args"]
     # A reasoning loop ends the turn; Qwen4 turns the server's recovery on.
     assert cfg["reasoning_loop_recovery"] == "recover"
     # An environment flag is never written on the engine command line.
-    assert not [token for token in cfg["args"] if token.startswith("STRATA_")]
+    assert not [token for token in cfg["args"] if token.startswith("HYPER_")]
 
 
 def test_every_family_turns_reasoning_recovery_on(tmp_path: Path) -> None:
@@ -169,9 +169,9 @@ def test_every_family_turns_reasoning_recovery_on(tmp_path: Path) -> None:
 
 def test_an_empty_value_returns_an_arch_env_row_to_the_engine_default() -> None:
     row = make_row("qwen4exp")
-    assert flags.set_flag_value(row, flags.flag("STRATA_QWEN4_QSA"), "3")[0]
-    assert flags.set_flag_value(row, flags.flag("STRATA_QWEN4_QSA"), "")[0]
-    assert "STRATA_QWEN4_QSA" not in (args.convert_args_to_map(row) or {})
+    assert flags.set_flag_value(row, flags.flag("HYPER_QWEN4_QSA"), "3")[0]
+    assert flags.set_flag_value(row, flags.flag("HYPER_QWEN4_QSA"), "")[0]
+    assert "HYPER_QWEN4_QSA" not in (args.convert_args_to_map(row) or {})
 
 
 def test_the_qwen4_group_is_exactly_its_two_switches_and_two_knobs() -> None:

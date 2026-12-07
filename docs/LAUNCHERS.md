@@ -17,7 +17,7 @@ it is CUDA only. Then:
    family.
 2. Press `Enter` to edit the selected row: context, KV format, sampling and the other fields.
 3. On the Build page, press `S` to start. The lab builds the tokenizer pack if it is missing, writes
-   the run config, then starts `serve/server.py --engine strata`.
+   the run config, then starts `serve/server.py --engine hyper`.
 
 The lab writes its run config into its data folder, `hyper-lab/run/`. Run logs go by default to the
 `logs/` folder beside the code, which git ignores; `LAB_HOME` moves them under that home. The lab
@@ -105,10 +105,10 @@ physical cores (6 here), which was the slowest point measured for a prompt read.
 The server needs the model's tokenizer as a small folder. Make it from the GGUF file:
 
 ```bat
-python tools\strata_tokenizer.py --gguf "path\to\model.gguf" --out "packs\my-model"
+python tools\hyper_tokenizer.py --gguf "path\to\model.gguf" --out "packs\my-model"
 ```
 
-On Linux use `python3 tools/strata_tokenizer.py --gguf "path/to/model.gguf" --out "packs/my-model"`.
+On Linux use `python3 tools/hyper_tokenizer.py --gguf "path/to/model.gguf" --out "packs/my-model"`.
 The result is `packs/my-model/tokenizer`. Point the config at that folder.
 
 ## 2. Make the expert profile (optional)
@@ -226,7 +226,7 @@ to use pictures there.
 
 ```json
 "vision": {
-  "exe": "build/strata-vision.exe",
+  "exe": "build/hyper-vision.exe",
   "mmproj": "<models>/mmproj-Q8_0.gguf",
   "model": "<models>/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
   "elastic": true
@@ -245,16 +245,16 @@ to use pictures there.
 ## 4. Test the server by hand
 
 ```bat
-python serve\server.py --engine strata --config "settings\qwen36-q4.json" --port 8080
+python serve\server.py --engine hyper --config "settings\qwen36-q4.json" --port 8080
 ```
 
-On Linux use `python3 serve/server.py --engine strata --config "settings/qwen36-q4.json" --port 8080`.
+On Linux use `python3 serve/server.py --engine hyper --config "settings/qwen36-q4.json" --port 8080`.
 
 Watch the window. The last lines must say `loaded in ...` and `ready: http://127.0.0.1:8080/v1`.
 The model loads and the page is available at http://127.0.0.1:8080/, but it does not open by itself.
 Press Ctrl+C to stop.
 
-The name `strata` in `--engine strata` is the server's name for the resident engine. The program
+The name `hyper` in `--engine hyper` is the server's name for the resident engine. The program
 is `hyper`.
 
 ## 5. Write the start script
@@ -270,7 +270,7 @@ if not exist "%GGUF%" echo [FAIL] missing model: "%GGUF%" & pause & exit /b 1
 if not exist "%CFG%" echo [FAIL] missing config: "%CFG%" & pause & exit /b 1
 cd /d "%~dp0"
 echo starting the model on 127.0.0.1:8080
-start "HyperStrata" cmd /k python -u serve\server.py --engine strata --config "%CFG%" --port 8080
+start "HyperStrata" cmd /k python -u serve\server.py --engine hyper --config "%CFG%" --port 8080
 exit /b 0
 ```
 
@@ -289,7 +289,7 @@ CFG="$(dirname "$0")/settings/qwen36-q4.json"
 [ -f "$GGUF" ] || { echo "[FAIL] missing model: $GGUF"; exit 1; }
 [ -f "$CFG" ] || { echo "[FAIL] missing config: $CFG"; exit 1; }
 cd "$(dirname "$0")"
-exec python3 -u serve/server.py --engine strata --config "$CFG" --port 8080
+exec python3 -u serve/server.py --engine hyper --config "$CFG" --port 8080
 ```
 
 `chmod +x run-qwen36.sh`, then run `./run-qwen36.sh`. Close the terminal or press Ctrl+C to stop

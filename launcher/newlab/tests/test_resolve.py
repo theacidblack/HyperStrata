@@ -25,7 +25,7 @@ def make_lab(tmp: Path) -> catalog.LabPaths:
     for path in (dev, home, home / "logs", home / "run", home / "packs"):
         path.mkdir(parents=True, exist_ok=True)
     (dev / "tools").mkdir(parents=True, exist_ok=True)
-    (dev / "tools" / "strata_tokenizer.py").write_text("print('x')", encoding="utf-8")
+    (dev / "tools" / "hyper_tokenizer.py").write_text("print('x')", encoding="utf-8")
     return catalog.LabPaths(
         dev_root=dev,
         lab_home=home,
@@ -291,7 +291,7 @@ def test_the_tokenizer_pack_keeps_each_models_own_template(tmp_path: Path) -> No
     if str(DEV_TOOLS) not in sys.path:
         sys.path.insert(0, str(DEV_TOOLS))
     from gguf_writer import GGUFWriter
-    import strata_tokenizer
+    import hyper_tokenizer
 
     lab = make_lab(tmp_path)
     folder = tmp_path / "models"
@@ -328,6 +328,6 @@ def test_the_tokenizer_pack_keeps_each_models_own_template(tmp_path: Path) -> No
 
     for name, template in templates.items():
         pack = resolve.pack_dir(lab, rows[name])
-        strata_tokenizer.extract(str(folder / name), str(pack))
+        hyper_tokenizer.extract(str(folder / name), str(pack))
         written = (pack / "tokenizer" / "chat_template.jinja").read_bytes()
         assert written == template.encode("utf-8")

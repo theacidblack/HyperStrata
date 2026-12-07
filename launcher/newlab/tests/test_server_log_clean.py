@@ -46,7 +46,7 @@ ENGINE_START = (
     "--max-context 131072 --kv q4_0 --threads 6"
 )
 REQUEST = (
-    "strata serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms "
+    "hyper serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms "
     "(1989.0 tok/s), 68 generated in 714 ms (95.2 tok/s), drafts accepted 42 of 51"
 )
 
@@ -76,7 +76,7 @@ def test_the_request_row_names_prefill_decode_and_the_total() -> None:
     assert "95.2 t/s" in row, row
     assert "7.9 s" in row, row
     # The row is a record, not a log line: no engine tag, no raw request text.
-    assert "hyper" not in row and "strata serve:" not in row
+    assert "hyper" not in row and "hyper serve:" not in row
 
 
 def test_a_request_row_paints_its_rates_with_the_theme_roles() -> None:
@@ -90,7 +90,7 @@ def test_a_request_row_paints_its_rates_with_the_theme_roles() -> None:
 def test_cache_reuse_and_total_are_a_share_of_the_prompt() -> None:
     request = scan(
         [
-            "strata serve: prompt 1000 tokens = 750 reused + 250 read in 100 ms "
+            "hyper serve: prompt 1000 tokens = 750 reused + 250 read in 100 ms "
             "(2500.0 tok/s), 40 generated in 400 ms (100.0 tok/s)"
         ]
     ).records[0]
@@ -122,7 +122,7 @@ def test_the_engine_option_list_collapses_to_the_one_failure() -> None:
     raw = (
         ["hyper: unknown option --mmproj", "usage: hyper --model FILE.gguf"]
         + [f"  --flag-{index} N     what flag {index} does" for index in range(130)]
-        + ["environment: STRATA_X=1  something"]
+        + ["environment: HYPER_X=1  something"]
         + [ENGINE_START]
     )
     rows = scan(raw).records
@@ -135,8 +135,8 @@ def test_the_engine_option_list_collapses_to_the_one_failure() -> None:
 
 def test_a_help_hint_is_not_a_fact() -> None:
     row_text = (
-        "hyper: STRATA_FATTN: prompt attention through llama.cpp's "
-        "flash-attention kernel (STRATA_FATTN=0 turns it off)"
+        "hyper: HYPER_FATTN: prompt attention through llama.cpp's "
+        "flash-attention kernel (HYPER_FATTN=0 turns it off)"
     )
     assert scan([row_text]).records == ()
 

@@ -1,12 +1,12 @@
 // src/hyper/arch/flint/kernels/kernels.cu
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
-#include "strata/hyper/kernels.hpp"
-#include "strata/hyper/fwht.hpp"
-#include "strata/core/gpu_tier.hpp"
-#include "strata/kernels/dp4a.hpp"
-#ifdef STRATA_POLY_GDN_MMA
+#include "hyper/hyper/kernels.hpp"
+#include "hyper/hyper/fwht.hpp"
+#include "hyper/core/gpu_tier.hpp"
+#include "hyper/kernels/dp4a.hpp"
+#ifdef HYPER_GDN_MMA
 #include "gdn_mma.hpp"
-#include "strata/kernels/gdn_mma_policy.hpp"
+#include "hyper/kernels/gdn_mma_policy.hpp"
 #endif
 
 #include <cublas_v2.h>
@@ -22,7 +22,7 @@
 #include <string>
 #include <type_traits>
 
-namespace strata::poly {
+namespace hyper {
 namespace {
 
 constexpr int WARP = 32;
@@ -998,21 +998,21 @@ __device__ __forceinline__ void fwht_head_warp_shared(float* s, int width) {
         float v[2];
 #pragma unroll
         for (int k = 0; k < 2; ++k) v[k] = s[lane + 32 * k];
-        strata::poly::fwht_head_warp<2>(v, 64);
+        hyper::fwht_head_warp<2>(v, 64);
 #pragma unroll
         for (int k = 0; k < 2; ++k) s[lane + 32 * k] = v[k];
     } else if (width == 128) {
         float v[4];
 #pragma unroll
         for (int k = 0; k < 4; ++k) v[k] = s[lane + 32 * k];
-        strata::poly::fwht_head_warp<4>(v, 128);
+        hyper::fwht_head_warp<4>(v, 128);
 #pragma unroll
         for (int k = 0; k < 4; ++k) s[lane + 32 * k] = v[k];
     } else {
         float v[8];
 #pragma unroll
         for (int k = 0; k < 8; ++k) v[k] = s[lane + 32 * k];
-        strata::poly::fwht_head_warp<8>(v, 256);
+        hyper::fwht_head_warp<8>(v, 256);
 #pragma unroll
         for (int k = 0; k < 8; ++k) s[lane + 32 * k] = v[k];
     }
@@ -1473,25 +1473,25 @@ __global__ void attn_value_kernel(const float* __restrict__ score, const half* _
 }
 
 // attend() for a few tokens over the whole conversation, for heads of 64 values in groups of 4 (LFM2's) or of 128
-// in groups of 8 (Flint's): the keys in blocks of `split` (SPLIT_KEYS unless STRATA_Q4_SPLIT_KEYS says otherwise), a
+// in groups of 8 (Flint's): the keys in blocks of `split` (SPLIT_KEYS unless HYPER_Q4_SPLIT_KEYS says otherwise), a
 // launch block each with a group and a token, which scores them (half a warp a row of 64 values, a warp one of 128),
 // takes the softmax's exponentials of its block for each head (a warp a head) and their values; attn_join_kernel adds
 // the blocks up.  For a token of these shapes the score, softmax and value kernels launch 16 to 32 blocks, each walking
 // the whole conversation.  A block's rows are counted from the cache's first, so a token comes out the same whatever
 // tokens the call has beside it.
 constexpr int SPLIT_KEYS = 64;
-// STRATA_Q4_SPLIT_KEYS: the keys a block takes, 16 to 128.  Unset, a block takes SPLIT_KEYS as it always has.  The
+// HYPER_Q4_SPLIT_KEYS: the keys a block takes, 16 to 128.  Unset, a block takes SPLIT_KEYS as it always has.  The
 // array that holds a block's scores is sized for the largest the variable may ask for, so the setting moves only the
 // block size and the number of blocks a launch has, and no kernel works out a different number.
 constexpr int SPLIT_KEYS_MAX = 128;
 
-// The keys a block takes: STRATA_Q4_SPLIT_KEYS clamped to 16..128, or SPLIT_KEYS when it is unset.
+// The keys a block takes: HYPER_Q4_SPLIT_KEYS clamped to 16..128, or SPLIT_KEYS when it is unset.
 int split_keys() {
     static const int sk = [] {
-        const char* e = std::getenv("STRATA_Q4_SPLIT_KEYS");
+        const char* e = std::getenv("HYPER_Q4_SPLIT_KEYS");
         if (!e || !*e) return SPLIT_KEYS;
         const int v = std::atoi(e), c = std::min(SPLIT_KEYS_MAX, std::max(16, v));
-        std::fprintf(stderr, "hyper: STRATA_Q4_SPLIT_KEYS=%d: %d keys a block of the split attention\n", v, c);
+        std::fprintf(stderr, "hyper: HYPER_Q4_SPLIT_KEYS=%d: %d keys a block of the split attention\n", v, c);
         return c;
     }();
     return sk;
@@ -1499,7 +1499,7 @@ int split_keys() {
 
 bool split_keys_given() {
     static const bool given = [] {
-        const char* e = std::getenv("STRATA_Q4_SPLIT_KEYS");
+        const char* e = std::getenv("HYPER_Q4_SPLIT_KEYS");
         return e && *e;
     }();
     return given;
@@ -1918,12 +1918,12 @@ __device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsig
 // The tensor cores' m16n8k16 step and ldmatrix need Turing; AMD builds have neither, and the host keeps the cuBLAS
 // products there (tensor_cores()).  Turing runs the step as two of k = 8 on the same registers.
 #if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750)
-#define STRATA_POLY_MMA 0
+#define HYPER_MMA 0
 #else
-#define STRATA_POLY_MMA 1
+#define HYPER_MMA 1
 #endif
 
-#if STRATA_POLY_MMA
+#if HYPER_MMA
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, const uint32_t* b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
@@ -1991,7 +1991,7 @@ constexpr int FLASH_TOKENS = 16;
 __global__ void __launch_bounds__(4 * WARP)
 attn_flash64_kernel(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
                     float* __restrict__ out, int rows, int n_head, int kv_heads, long long pos, float scale_log2) {
-#if STRATA_POLY_MMA
+#if HYPER_MMA
     // FLASH_ROW: a cache row in shared memory, in halves; 16-byte aligned, and ldmatrix's eight rows on different
     // banks.
     constexpr int DIM = 64, G = 4, FLASH_KEYS = 64, FLASH_ROW = 64 + 8;
@@ -2154,7 +2154,7 @@ attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcach
                      const uint8_t* __restrict__ vcodes, const uint16_t* __restrict__ vscales, float* __restrict__ out,
                      int rows, int n_head, int kv_heads, long long pos, float scale_log2, int window, int ring,
                      const float* __restrict__ sinks) {
-#if STRATA_POLY_MMA
+#if HYPER_MMA
     constexpr int DIM = 128, G = 8, ROW = FLASH128_ROW;
     extern __shared__ __align__(16) half flash_sm[];
     half(*ks)[KEYS][ROW] = reinterpret_cast<half(*)[KEYS][ROW]>(flash_sm);
@@ -2345,7 +2345,7 @@ __global__ void mul_sigmoid_rot_kernel(float* __restrict__ acc, const float* __r
     float v[R];
 #pragma unroll
     for (int k = 0; k < R; ++k) v[k] = a[lane + 32 * k];
-    strata::poly::fwht_head_warp<R>(v, W);
+    hyper::fwht_head_warp<R>(v, W);
 #pragma unroll
     for (int k = 0; k < R; ++k) {
         const int i = lane + 32 * k;
@@ -2509,7 +2509,7 @@ __global__ void gdn_gates_kernel(float* __restrict__ alpha, float* __restrict__ 
     beta[at] = sigmoid(beta[at]);
 }
 
-#ifdef STRATA_POLY_GDN_MMA
+#ifdef HYPER_GDN_MMA
 __global__ void gdn_log_gates_kernel(float* __restrict__ alpha, float* __restrict__ beta, const float* __restrict__ dt,
                                  const float* __restrict__ a, int n_head, int n) {
     const int at = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2771,12 +2771,12 @@ int kernels_ptx() {
 #endif
 }
 
-// Whether the tensor-core kernels run as such here: built for Turing or newer (STRATA_POLY_MMA), and not from a PTX
-// of an older card compiled for this one.  The lane's rule lives in strata/core/gpu_tier.hpp, one row per GPU,
-// so a dispatch site never repeats the floor and STRATA_KERNEL_TIER=off pins the portable tier everywhere.
+// Whether the tensor-core kernels run as such here: built for Turing or newer (HYPER_MMA), and not from a PTX
+// of an older card compiled for this one.  The lane's rule lives in hyper/core/gpu_tier.hpp, one row per GPU,
+// so a dispatch site never repeats the floor and HYPER_KERNEL_TIER=off pins the portable tier everywhere.
 namespace {
-strata::core::TierFlags tier_flags() {
-    static const strata::core::TierFlags f = strata::core::tier_flags_from(std::getenv("STRATA_KERNEL_TIER"));
+hyper::core::TierFlags tier_flags() {
+    static const hyper::core::TierFlags f = hyper::core::tier_flags_from(std::getenv("HYPER_KERNEL_TIER"));
     return f;
 }
 void say_tier_once() {
@@ -2784,24 +2784,24 @@ void say_tier_once() {
     if (said) return;
     said = true;
     const int ptx = kernels_ptx();
-    const strata::core::TierFlags f = tier_flags();
-    const strata::core::LaneRules* lane = strata::core::lane_rules_for_ptx(ptx);
+    const hyper::core::TierFlags f = tier_flags();
+    const hyper::core::LaneRules* lane = hyper::core::lane_rules_for_ptx(ptx);
     std::fprintf(stderr, "hyper: kernels: lane %s (PTX %d): flash %s, fp16 tensor cores %s, int8 tensor cores %s%s\n",
                  lane ? std::to_string(lane->cc).c_str() : "unknown", ptx,
-                 strata::core::feature_on(strata::core::Feature::flash, lane, f) ? "on" : "portable",
-                 strata::core::feature_on(strata::core::Feature::mma_fp16, lane, f) ? "on" : "portable",
-                 strata::core::feature_on(strata::core::Feature::mma_int8, lane, f) ? "on" : "portable",
-                 f.forced_off ? " (STRATA_KERNEL_TIER=off)" : "");
+                 hyper::core::feature_on(hyper::core::Feature::flash, lane, f) ? "on" : "portable",
+                 hyper::core::feature_on(hyper::core::Feature::mma_fp16, lane, f) ? "on" : "portable",
+                 hyper::core::feature_on(hyper::core::Feature::mma_int8, lane, f) ? "on" : "portable",
+                 f.forced_off ? " (HYPER_KERNEL_TIER=off)" : "");
 }
 bool flash_kernels() {
     say_tier_once();
-    return strata::core::feature_on(strata::core::Feature::flash, kernels_ptx(), tier_flags());
+    return hyper::core::feature_on(hyper::core::Feature::flash, kernels_ptx(), tier_flags());
 }
 }  // namespace
 
 bool tensor_cores() {
     say_tier_once();
-    return strata::core::feature_on(strata::core::Feature::mma_fp16, kernels_ptx(), tier_flags());
+    return hyper::core::feature_on(hyper::core::Feature::mma_fp16, kernels_ptx(), tier_flags());
 }
 
 void blas_ck(cublasStatus_t s, const char* what) {
@@ -2948,7 +2948,7 @@ __global__ void store_rot_kernel(const float* __restrict__ x, void* __restrict__
     float v[R];
 #pragma unroll
     for (int k = 0; k < R; ++k) v[k] = src[lane + 32 * k];
-    strata::poly::fwht_head_warp<R>(v, W);
+    hyper::fwht_head_warp<R>(v, W);
     if (Fmt == kRotF16) {
         half* dst = (half*) c0 + (size_t) row * n + (size_t) h * W;
 #pragma unroll
@@ -3006,21 +3006,21 @@ static bool store_rot(int fmt, const float* x, void* c0, void* c1, int n, int ro
     constexpr int kWarpHeads = 4;
     const int heads = rows * (n / rotate_width);
     const int grid_n = (heads + kWarpHeads - 1) / kWarpHeads;
-    #define STRATA_STORE_ROT(F, R) \
+    #define HYPER_STORE_ROT(F, R) \
         store_rot_kernel<F, R><<<grid_n, 32 * kWarpHeads, 0, s>>>(x, c0, c1, n, rows, at, ring)
-    #define STRATA_STORE_ROT_W(F) \
+    #define HYPER_STORE_ROT_W(F) \
         do { \
-            if (rotate_width == 64) STRATA_STORE_ROT(F, 2); \
-            else if (rotate_width == 128) STRATA_STORE_ROT(F, 4); \
-            else STRATA_STORE_ROT(F, 8); \
+            if (rotate_width == 64) HYPER_STORE_ROT(F, 2); \
+            else if (rotate_width == 128) HYPER_STORE_ROT(F, 4); \
+            else HYPER_STORE_ROT(F, 8); \
         } while (0)
     switch (fmt) {
-        case kRotF16: STRATA_STORE_ROT_W(kRotF16); break;
-        case kRotQ8:  STRATA_STORE_ROT_W(kRotQ8); break;
-        default:      STRATA_STORE_ROT_W(kRotQ4); break;
+        case kRotF16: HYPER_STORE_ROT_W(kRotF16); break;
+        case kRotQ8:  HYPER_STORE_ROT_W(kRotQ8); break;
+        default:      HYPER_STORE_ROT_W(kRotQ4); break;
     }
-    #undef STRATA_STORE_ROT_W
-    #undef STRATA_STORE_ROT
+    #undef HYPER_STORE_ROT_W
+    #undef HYPER_STORE_ROT
     return true;
 }
 
@@ -3323,7 +3323,7 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     const bool k4 = kq4.quants != nullptr, v4 = vq4.quants != nullptr;
     // attn_split_kernel, a launch as many tokens as score has room for every block's sums of at the longest the call
     // can attend.  Heads of 128 take split_keys_128()'s block (64 up to 16k rows, then 128, 256, 512); heads of 64
-    // take 64.  STRATA_Q4_SPLIT_KEYS, set, fixes the block for both at 16..128.
+    // take 64.  HYPER_Q4_SPLIT_KEYS, set, fixes the block for both at 16..128.
     const bool split64 = dim == 64 && per == 4, split128 = dim == 128 && per == 8;
     if (split128) {
         // The block's scores and sums share 32 KiB, so three fit a multiprocessor's 100 KiB; the driver's default
@@ -3340,9 +3340,9 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     const int most = grid(size_t(span), sk);
     const int fit = (int) std::min<size_t>(chunk, score_floats / (size_t(n_head) * most * (dim + 2)));
     // a q4 cache takes the blocks of rows where heads are 128 values in groups of 8 (Flint's full layers).
-    // STRATA_Q4_SPLIT=0 keeps the plain kernel, the control arm of a same-binary measurement.
+    // HYPER_Q4_SPLIT=0 keeps the plain kernel, the control arm of a same-binary measurement.
     static const bool q4_split = [] {
-        const char* e = std::getenv("STRATA_Q4_SPLIT");
+        const char* e = std::getenv("HYPER_Q4_SPLIT");
         return !(e && std::atoi(e) == 0);
     }();
     if ((split64 || split128) && window == 0 && ring == 0 && !whole && !kq && !vq && fit > 0 && q4_split &&
@@ -3548,7 +3548,7 @@ __device__ __forceinline__ void attn_scores_q8(const int8_t* __restrict__ qc, co
 #pragma unroll
     for (int j = 0; j < PER / SCORE_VALUES; ++j)
 #pragma unroll
-        for (int i = 0; i < N; ++i) sumi[i] = STRATA_DP4A(q8_pack4(qc + (size_t) i * dim, base + SCORE_VALUES * j),
+        for (int i = 0; i < N; ++i) sumi[i] = HYPER_DP4A(q8_pack4(qc + (size_t) i * dim, base + SCORE_VALUES * j),
                                                      k4[j], sumi[i]);
     float acc[N];
 #pragma unroll
@@ -3602,7 +3602,7 @@ __device__ __forceinline__ void attn_scores_q8_sub(const int8_t* __restrict__ qc
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < PER / SCORE_VALUES; ++j)
-            sumi = STRATA_DP4A(q8_pack4(qch, base + SCORE_VALUES * j), k4[j], sumi);
+            sumi = HYPER_DP4A(q8_pack4(qch, base + SCORE_VALUES * j), k4[j], sumi);
         float acc = (float) sumi * (dk * q8_half(qdh[block]));
 #pragma unroll
         for (int off = LANES / 2; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
@@ -3693,7 +3693,7 @@ attn_score_reg_int8_kernel(const KvInt8 q8, const KvInt8 kq, float* __restrict__
             for (int i = 0; i < N; ++i) {
                 int sum = 0;
 #pragma unroll
-                for (int s = 0; s < STEPS; ++s) sum = STRATA_DP4A(qcode[i][s], kcode[s], sum);
+                for (int s = 0; s < STEPS; ++s) sum = HYPER_DP4A(qcode[i][s], kcode[s], sum);
                 acc[i] = (float) sum * (dk * qdel[i]);
             }
             int which;
@@ -3888,16 +3888,16 @@ void attend_int8(const float* q, KvInt8 q8, KvInt8 k, KvInt8 v, int64_t pos, int
             // their codes and deltas) stay in its registers, which on a prompt batch - 8 queries at once rather than
             // a decode's 1 - takes q8 from 1.37x of fp16 to 0.99x at 8k keys and from 1.24x to 0.88x at 32k.
             // (An earlier note here said the plain kernel won; that comparison ran the plain one with a grid a
-            // quarter too small, so it was doing a quarter of the work.  Set STRATA_KV_REG=0 to get it back.)
+            // quarter too small, so it was doing a quarter of the work.  Set HYPER_KV_REG=0 to get it back.)
             // The tensor-core path is the default up to 16k keys: the A/B has it 5~7% ahead of the register-blocked
             // one there (the gap is widest on a prompt batch of 8 queries) and level with it past that, where the
-            // register-blocked one also uses fewer registers.  STRATA_KV_MMA=1 forces it everywhere, =0 turns it
+            // register-blocked one also uses fewer registers.  HYPER_KV_MMA=1 forces it everywhere, =0 turns it
             // off; unset means pick by size.  A card whose int8 mma is missing should answer probe_mma_layout()
             // instead, once that is wired in.
-            static const char* mma_env = std::getenv("STRATA_KV_MMA");
+            static const char* mma_env = std::getenv("HYPER_KV_MMA");
             const int mma_choice = mma_env ? std::atoi(mma_env) : -1;
             // a card without the int8 mma steps (HIP, or a PTX version below 8.0) takes the dp4a tiers instead:
-            // STRATA_KV_MMA cannot force it there, since the kernel would not load
+            // HYPER_KV_MMA cannot force it there, since the kernel would not load
             const bool use_mma = int8_tensor_cores() && dim == 256 && mma_choice != 0 &&
                                      (mma_choice > 0 || keys <= 16384);
             const auto mgo = [&](auto kernel) {
@@ -3906,7 +3906,7 @@ void attend_int8(const float* q, KvInt8 q8, KvInt8 k, KvInt8 v, int64_t pos, int
                 kernel<<<grid(warps, SCORE_WARPS), threads, 0, cs(stream)>>>(
                     q8, k, score, keys, n_head, kv_heads, (long long) pos, first, c, scale, window, ring, last, at);
             };
-            static const char* reg_env = std::getenv("STRATA_KV_REG");
+            static const char* reg_env = std::getenv("HYPER_KV_REG");
             const bool use_reg = !reg_env || std::atoi(reg_env) != 0;
             if (use_mma) mgo(attn_score_mma_int8_kernel<256 / WARP>);
             else if (use_reg && dim == 256 && per % 8 == 0) reg(attn_score_reg_int8_kernel<8, 256 / WARP>);
@@ -3970,16 +3970,16 @@ void attend_int8_mixed(const float* q, KvInt8 q8, KvInt8 k, const uint16_t* v_h,
             // their codes and deltas) stay in its registers, which on a prompt batch - 8 queries at once rather than
             // a decode's 1 - takes q8 from 1.37x of fp16 to 0.99x at 8k keys and from 1.24x to 0.88x at 32k.
             // (An earlier note here said the plain kernel won; that comparison ran the plain one with a grid a
-            // quarter too small, so it was doing a quarter of the work.  Set STRATA_KV_REG=0 to get it back.)
+            // quarter too small, so it was doing a quarter of the work.  Set HYPER_KV_REG=0 to get it back.)
             // The tensor-core path is the default up to 16k keys: the A/B has it 5~7% ahead of the register-blocked
             // one there (the gap is widest on a prompt batch of 8 queries) and level with it past that, where the
-            // register-blocked one also uses fewer registers.  STRATA_KV_MMA=1 forces it everywhere, =0 turns it
+            // register-blocked one also uses fewer registers.  HYPER_KV_MMA=1 forces it everywhere, =0 turns it
             // off; unset means pick by size.  A card whose int8 mma is missing should answer probe_mma_layout()
             // instead, once that is wired in.
-            static const char* mma_env = std::getenv("STRATA_KV_MMA");
+            static const char* mma_env = std::getenv("HYPER_KV_MMA");
             const int mma_choice = mma_env ? std::atoi(mma_env) : -1;
             // a card without the int8 mma steps (HIP, or a PTX version below 8.0) takes the dp4a tiers instead:
-            // STRATA_KV_MMA cannot force it there, since the kernel would not load
+            // HYPER_KV_MMA cannot force it there, since the kernel would not load
             const bool use_mma = int8_tensor_cores() && dim == 256 && mma_choice != 0 &&
                                      (mma_choice > 0 || keys <= 16384);
             const auto mgo = [&](auto kernel) {
@@ -3988,7 +3988,7 @@ void attend_int8_mixed(const float* q, KvInt8 q8, KvInt8 k, const uint16_t* v_h,
                 kernel<<<grid(warps, SCORE_WARPS), threads, 0, cs(stream)>>>(
                     q8, k, score, keys, n_head, kv_heads, (long long) pos, first, c, scale, window, ring, last, at);
             };
-            static const char* reg_env = std::getenv("STRATA_KV_REG");
+            static const char* reg_env = std::getenv("HYPER_KV_REG");
             const bool use_reg = !reg_env || std::atoi(reg_env) != 0;
             if (use_mma) mgo(attn_score_mma_int8_kernel<256 / WARP>);
             else if (use_reg && dim == 256 && per % 8 == 0) reg(attn_score_reg_int8_kernel<8, 256 / WARP>);
@@ -4035,7 +4035,7 @@ __global__ void mma_probe_kernel(const int8_t* __restrict__ A, const int8_t* __r
 
 }  // namespace
 
-bool int8_tensor_cores() { return strata::core::feature_on(strata::core::Feature::mma_int8, kernels_ptx(), tier_flags()); }
+bool int8_tensor_cores() { return hyper::core::feature_on(hyper::core::Feature::mma_int8, kernels_ptx(), tier_flags()); }
 
 bool probe_mma_layout() {
     int8_t A[16 * 32], B[8 * 32];
@@ -4095,10 +4095,10 @@ __global__ void dp4a_speed_kernel(const int8_t* __restrict__ A, const int8_t* __
     for (int i = 0; i < iters; ++i) {
 #pragma unroll
         for (int j = 0; j < 64; ++j) {
-            a0 = STRATA_DP4A(xa, xb, a0);
-            a1 = STRATA_DP4A(xa, xb, a1);
-            a2 = STRATA_DP4A(xa, xb, a2);
-            a3 = STRATA_DP4A(xa, xb, a3);
+            a0 = HYPER_DP4A(xa, xb, a0);
+            a1 = HYPER_DP4A(xa, xb, a1);
+            a2 = HYPER_DP4A(xa, xb, a2);
+            a3 = HYPER_DP4A(xa, xb, a3);
         }
     }
     C[lane] = (a0 + a1) + (a2 + a3);
@@ -4161,12 +4161,12 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
     // The dim==128 fast path reads an fp16 cache's halves where they lie, and a q4_0 or q8_0 row dequantized in
     // registers by dequant_q4_kernel()/dequant_q8_kernel()'s arithmetic, so a quantized prompt batch skips the
     // workspace and the cuBLAS products.  Flint is the family this is for: 32 heads, 4 KV heads, a 513-row window,
-    // a sink a head.  STRATA_FATTN_Q4=0 keeps a quantized batch on the dequant + cuBLAS path for an A/B and a
+    // a sink a head.  HYPER_FATTN_Q4=0 keeps a quantized batch on the dequant + cuBLAS path for an A/B and a
     // rollback without a rebuild; read once here.  It is safe to default on: the kernel's blocks, window, ring, sink
     // and mask are one code for every format, and q4_line()/q8_line() follow dequant_q4_kernel()/dequant_q8_kernel()
-    // value for value (poly_sink_attend_test compares a q4_0 and a q8_0 batch with attend()'s plain kernels).
+    // value for value (hyper_sink_attend_test compares a q4_0 and a q8_0 batch with attend()'s plain kernels).
     static const bool flash128_quant = [] {
-        const char* e = std::getenv("STRATA_FATTN_Q4");
+        const char* e = std::getenv("HYPER_FATTN_Q4");
         return !(e && std::atoi(e) == 0);
     }();
     const bool f16 = kq8.codes == nullptr && vq8.codes == nullptr && kq4.quants == nullptr && vq4.quants == nullptr;
@@ -4176,18 +4176,18 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
         static bool said = false;
         if (!said) {
             said = true;
-            std::fprintf(stderr, "hyper: STRATA_FATTN_Q4: a q4_0/q8_0 dim-128 prompt batch %s\n",
-                         !flash128_quant ? "through attend_batch() (STRATA_FATTN_Q4=0)"
+            std::fprintf(stderr, "hyper: HYPER_FATTN_Q4: a q4_0/q8_0 dim-128 prompt batch %s\n",
+                         !flash128_quant ? "through attend_batch() (HYPER_FATTN_Q4=0)"
                          : flash_kernels()
-                             ? "through attn_flash128_kernel (STRATA_FATTN_Q4=0 keeps attend_batch())"
+                             ? "through attn_flash128_kernel (HYPER_FATTN_Q4=0 keeps attend_batch())"
                              : "through attend_batch() (this lane's rules give it the portable tier)");
         }
     }
     if (dim == 128 && per == 8 && !whole && flash_kernels() && (f16 || (flash128_quant && (f4 || f8)))) {
         // The keys a block walks: 32 keeps the two K and V buffers to 34 KiB, two blocks a multiprocessor where 64
-        // takes 68 KiB and one.  STRATA_FATTN_KEYS=64 restores the 64 it always walked; 16 is the third choice.
+        // takes 68 KiB and one.  HYPER_FATTN_KEYS=64 restores the 64 it always walked; 16 is the third choice.
         static const int keys = [] {
-            const char* e = std::getenv("STRATA_FATTN_KEYS");
+            const char* e = std::getenv("HYPER_FATTN_KEYS");
             if (!e || !*e) return 32;
             const int v = std::atoi(e);
             return v == 16 || v == 32 || v == 64 ? v : 32;
@@ -4385,7 +4385,7 @@ void shortconv(const float* bcx, float* state, const float* w, float* out, int c
         throw std::runtime_error(std::string("shortconv: ") + cudaGetErrorString(e));
 }
 
-#ifdef STRATA_POLY_GDN_MMA
+#ifdef HYPER_GDN_MMA
 bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
                   const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
                   float norm_eps, void* stream, bool snapshots) {
@@ -4405,7 +4405,7 @@ bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const 
     args.rows = rows;
     args.qk_row_stride = args.v_row_stride = row;
     args.gate_row_stride = n_head;
-    // Poly's normalization already includes 1/sqrt(dim) in Q.
+    // Hyper's normalization already includes 1/sqrt(dim) in Q.
     args.query_scale = 1.f;
     if (!kernels::gdn_mma_supported(args) || !kernels::gdn_mma_available(dim, n_head, k_heads)) return false;
     gdn_norm_kernel<<<rows * k_heads, dim, 0, cs(stream)>>>(qkv, dim, k_heads, row, norm_eps);
@@ -4475,4 +4475,4 @@ void coreset_mask(float* logits, int n_expert, int n_used, int rows, float share
                                                                                          rows, share);
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

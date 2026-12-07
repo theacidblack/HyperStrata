@@ -1,8 +1,33 @@
 # Rules for this directory
 
-Read `README.md` here first: one binary, four containers. These rules are binding on every change
+Read `README.md` here first: one binary, four Hyper Engines. These rules are binding on every change
 in `src/hyper`, including a change that only touches one file. The workspace rules in `../../AGENTS.md`
 and the repo rules in `../AGENTS.md` still apply; this page is the local, specific form of them.
+
+## Engine organization (owner order 2026-12-07)
+
+The product is the Hyper Engine. There are four of them in one `hyper` binary, and each one is our
+own code: the engine for Qwen4, the engine for Qwen3.6, the engine for Inkling 2 and the engine for
+Flint. They are not four models running through one shared model layer.
+
+- Each engine carries the complete path its model takes: loader, geometry, attention, experts,
+  cache, KV, drafter, projector, kernels, quant dispatch, flags, defaults and tests. Nothing on that
+  path is reached through a library built for another model.
+- A layer exists only if it serves the engine that owns it. Code carried for a family this engine
+  does not run is deleted, not gated: no runtime switch, no feature flag and no fallback arm keeps
+  another model's shape alive in this engine.
+- The binary is a thin host: CLI, config, the chosen engine, the serve protocol, logging and metrics.
+  It does not hold a generic model layer that the four engines parameterise.
+- The only shared layer is the invariant external surface: the GGUF reader, the platform shims, the
+  conversation store and the serve protocol. When an engine needs one of those to behave differently,
+  the file is copied into that engine and the copies diverge. Shared libraries that exist to serve
+  four engines at once are debt, not architecture: `hyper_mmq` and `hyper_gdn_mma` are on the list to
+  become per-engine sources.
+- No monkey patching: an engine never reopens, aliases, macro-renames or weak-links another unit's
+  symbols to change its behaviour. The generated wrapper namespace is a build boundary for symbol
+  isolation, not a hook; a behaviour change lives in the file that owns the behaviour.
+- Duplication is the design. Two engines may hold near-identical kernels and loaders; they diverge
+  when their models need it, and neither edit reaches the other.
 
 ## Containers
 

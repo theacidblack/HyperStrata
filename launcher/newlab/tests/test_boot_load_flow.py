@@ -455,7 +455,7 @@ def test_the_run_bar_never_invents_a_stage_name(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
     server = FakeServer(
         state="loading",
-        lines=["server: serve/server.py --engine strata --port 8080"],
+        lines=["server: serve/server.py --engine hyper --port 8080"],
         model="Fake model",
         started_at=time.monotonic() - 3,
     )

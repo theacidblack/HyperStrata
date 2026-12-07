@@ -2,10 +2,11 @@
 // (src/models/flint.cpp, a37cc46104).
 #include "flint.hpp"
 
+#include "runtime/meta_policy.hpp"
 #include "runtime/runtime.hpp"
-#include "strata/hyper/fwht.hpp"
-#include "strata/hyper/kernels.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "hyper/hyper/fwht.hpp"
+#include "hyper/hyper/kernels.hpp"
+#include "hyper/kernels/native_mmvq.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,7 +14,7 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace strata::poly {
+namespace hyper {
 namespace {
 
 constexpr float kMinWeightSum = 6.103515625e-5f;   // the floor ggml's MoE graph puts under the gate sum
@@ -83,6 +84,15 @@ void Flint::load_geometry() {
     clamp_shexp_ = clamp_exp_;
     // and layer 46's down experts take blocks of 32 inputs that sum past a half's 65,504
     half_sum_guard_ = true;
+
+    // Metadata whose default would be a different answer: rope scaling and the context bound are enforced or
+    // refused here, and add_bos_token is read and printed once (the pack writes false).  The rules live in
+    // runtime/meta_policy.hpp so tests/host/meta_policy_test.cpp pins them without a file.
+    const MetaGet meta = [this](const std::string& k) { return gg_->get(k); };
+    const std::string arch = arch_name();
+    meta_policy::refuse_rope_scaling(meta, arch);
+    meta_policy::refuse_context_beyond(meta, arch, opt_.max_context);
+    meta_policy::read_add_bos(meta);
 }
 
 void Flint::load_layer(int il) {
@@ -582,4 +592,4 @@ void Flint::moe_shared(const Layer& L, int il, int n) {
     lin(L.sh_down, h_, fo_, n);
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

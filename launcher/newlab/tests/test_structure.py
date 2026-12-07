@@ -26,6 +26,7 @@ PAGE_KEYS = (
 )
 COMPONENT_NAMES = (
     "nav_item",
+    "notices",
     "status_chip",
     "stat",
     "card",
@@ -77,8 +78,12 @@ def test_app_mounts_pages_only() -> None:
     for name in COMPONENT_NAMES:
         build = f"from .components.{name}"
         assert build not in source
+    # The page registry moved to the shell's navigation owner, and it is the
+    # one place that imports pages.
+    navigation = (LAB / "shell" / "navigation.py").read_text(encoding="utf-8")
+    assert "from ..pages" in navigation or "PAGE_CLASSES" in navigation
     for key in PAGE_KEYS:
-        assert f"from .pages" in source or "PAGE_CLASSES" in source
+        assert (PAGES / key / "page.py").is_file(), key
 
 
 def test_no_page_imports_another_page() -> None:

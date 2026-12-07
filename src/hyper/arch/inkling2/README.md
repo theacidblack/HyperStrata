@@ -83,8 +83,8 @@ page), `TODO.md` (open work).
   `experts/stage_*`, and the shared tests and benches. There is no `fattn.hpp`
   and no `fattn.cu` here.
 - The parent compiles the shared kernels once in this milestone:
-  `kernels/kernels.cu` and `kernels/fwht.cu` in `strata_poly_engine`;
-  `kernels/mmq.cu`, `kernels/mmq_nvfp4*.cu` in `strata_poly_mmq`. This folder's
+  `kernels/kernels.cu` and `kernels/fwht.cu` in `hyper_engine`;
+  `kernels/mmq.cu`, `kernels/mmq_nvfp4*.cu` in `hyper_mmq`. This folder's
   copies are listed in `BUILD.txt`, so one copy has to be dropped at wire-in time
   (GAP P2-4).
 
@@ -92,7 +92,7 @@ page), `TODO.md` (open work).
 
 - `BUILD.txt` is now the only source list; the folder `CMakeLists.txt` is a note.
   The parent still does not add a target for this folder.
-- `strata/hyper/kernels.hpp` and the other `strata/...` includes resolve from the
+- `hyper/hyper/kernels.hpp` and the other `hyper/...` includes resolve from the
   live `include` tree, which heads the include path.
 - `runtime/main.cpp` help text still names Qwen3.6 in three lines (1917, 1975,
   1994).

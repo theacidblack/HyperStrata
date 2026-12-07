@@ -17,7 +17,7 @@
 #   Batch         the engine takes --batch and --slots for this arch (Inkling 2 does not)
 #   Vision        the arch takes a picture projector (mmproj)
 #   NoVision      arch strings inside the family that read no pictures
-#   GdnMma        the arch sets STRATA_GDN_MMA in the run config
+#   GdnMma        the arch sets HYPER_GDN_MMA in the run config
 #   RamExperts    default --ram-experts-mib
 #   TailSkip      default --tail-skip: an expert outside VRAM that every token ranks at place
 #                 TailSkip + 1 or later is left out.  2 is the standard for all three families

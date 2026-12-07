@@ -1,7 +1,7 @@
 """serve/mcp.py - tools from MCP (Model Context Protocol) servers for the web app's chats.
 
 The user lists servers in the run config (`"mcp_servers"`, or Claude Desktop's `"mcpServers"` block pasted as is) or
-in a separate file (`--mcp-config`).  Each one is either a program PolyStrata starts (`command`, `args`, `env`, `cwd`:
+in a separate file (`--mcp-config`).  Each one is either a program Hyper starts (`command`, `args`, `env`, `cwd`:
 the stdio transport, newline-delimited JSON-RPC 2.0 on its stdin/stdout) or an address (`url`, `headers`: the
 Streamable HTTP transport, JSON-RPC POSTed, answered as JSON or as an event stream).  Both are implemented here with
 the standard library only; no MCP SDK is needed.
@@ -33,7 +33,7 @@ import urllib.request
 
 from serve.winjob import contain
 
-PROTOCOL = "2025-06-18"               # the MCP revision PolyStrata asks for; the server's answer is used as given
+PROTOCOL = "2025-06-18"               # the MCP revision Hyper asks for; the server's answer is used as given
 DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0}
 
 
@@ -77,7 +77,7 @@ def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str
 
 # ------------------------------------------------------------------------------------------------ transports
 class StdioTransport:
-    """A server PolyStrata starts: JSON-RPC messages one per line on its stdin and stdout; its stderr is its log."""
+    """A server Hyper starts: JSON-RPC messages one per line on its stdin and stdout; its stderr is its log."""
     kind = "stdio"
 
     def __init__(self, name: str, cfg: dict):
@@ -128,7 +128,7 @@ class StdioTransport:
             line = raw.decode("utf-8", "replace").rstrip()
             if line:
                 self.stderr.append(line)
-                if os.environ.get("STRATA_DEBUG"):
+                if os.environ.get("HYPER_DEBUG"):
                     print(f"[mcp {self.name}] {line}", flush=True)
 
     def _read(self):
@@ -270,7 +270,7 @@ class HttpTransport:
 
     def _headers(self) -> dict:
         h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-             "User-Agent": "strata", **self.headers}
+             "User-Agent": "hyper", **self.headers}
         if self.session:
             h["Mcp-Session-Id"] = self.session
         if self.protocol:
@@ -405,7 +405,7 @@ class McpServer:
         try:
             t.start()
             res = t.request("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
-                                           "clientInfo": {"name": "strata", "title": "HyperStrata", "version": "1"}},
+                                           "clientInfo": {"name": "hyper", "title": "HyperStrata", "version": "1"}},
                             timeout)
             t.protocol = str(res.get("protocolVersion") or PROTOCOL)
             self.info = {k: v for k, v in (res.get("serverInfo") or {}).items() if k in ("name", "title", "version")}

@@ -29,28 +29,28 @@ still lives in shared files.
 
 ## 2. Includes that leave the folder
 
-### 2a. Project headers (`strata/...`)
+### 2a. Project headers (`hyper/...`)
 
 | header | example callers |
 | --- | --- |
-| `strata/hyper/kernels.hpp` | `runtime/engine.cpp:14`, `runtime/engine.hpp:22`, `model/inkling2.cpp`, `model/inkling2.cu`, `kernels/kernels.cu` |
-| `strata/hyper/fwht.hpp` | `model/inkling2.cpp`, `model/inkling2.cu`, `kernels/fwht.cu`, `kernels/kernels.cu` |
-| `strata/kernels/native_mmvq.hpp` | `runtime/engine.cpp:20`, `kernels/native_mmvq.cu`, `model/inkling2.cpp` |
-| `strata/kernels/gdn_mma_policy.hpp` | `kernels/kernels.cu:9` |
-| `strata/kernels/dp4a.hpp` | `kernels/kernels.cu`, `kernels/native_mmvq.cu` |
-| `strata/core/*` | tail_policy, batch_rows, family_split, hold_quota, window_budget, expert_policy, expert_prefetch, conversation_file, conversation_memory, device, gpu_lane, gpu_tier, batch_finish, logit_guard |
-| `strata/platform/*` | memory.hpp, utf8_path.hpp, cpu_relax.hpp |
-| `strata/spec/*` | draft_policy.hpp, suffix_drafter.hpp |
-| `strata/artifact/gguf_reader.hpp` | `tests/tools/expert_parity.cpp`, `runtime/runtime.hpp` |
+| `hyper/hyper/kernels.hpp` | `runtime/engine.cpp:14`, `runtime/engine.hpp:22`, `model/inkling2.cpp`, `model/inkling2.cu`, `kernels/kernels.cu` |
+| `hyper/hyper/fwht.hpp` | `model/inkling2.cpp`, `model/inkling2.cu`, `kernels/fwht.cu`, `kernels/kernels.cu` |
+| `hyper/kernels/native_mmvq.hpp` | `runtime/engine.cpp:20`, `kernels/native_mmvq.cu`, `model/inkling2.cpp` |
+| `hyper/kernels/gdn_mma_policy.hpp` | `kernels/kernels.cu:9` |
+| `hyper/kernels/dp4a.hpp` | `kernels/kernels.cu`, `kernels/native_mmvq.cu` |
+| `hyper/core/*` | tail_policy, batch_rows, family_split, hold_quota, window_budget, expert_policy, expert_prefetch, conversation_file, conversation_memory, device, gpu_lane, gpu_tier, batch_finish, logit_guard |
+| `hyper/platform/*` | memory.hpp, utf8_path.hpp, cpu_relax.hpp |
+| `hyper/spec/*` | draft_policy.hpp, suffix_drafter.hpp |
+| `hyper/artifact/gguf_reader.hpp` | `tests/tools/expert_parity.cpp`, `runtime/runtime.hpp` |
 
-25 distinct headers, all found in the live `include/strata` tree, which heads
+25 distinct headers, all found in the live `include/hyper` tree, which heads
 the include path.
 
 ### 2b. Engine-local facades
 
 - `kernels/mmq.hpp` is the full mmq facade: it carries the declarations and
   includes only `<cstddef>` and `<cstdint>`. It is not a forwarding stub.
-- `kernels/gdn_mma.hpp` is a 575-byte facade over `strata/kernels/gdn_mma.hpp`;
+- `kernels/gdn_mma.hpp` is a 575-byte facade over `hyper/kernels/gdn_mma.hpp`;
   it re-exports `kernels::gdn_mma_available` and declares `gdn_mma_step`.
 - There is no `fattn.hpp` in this folder. `tests/kernels/fattn_test.cu` and
   `tests/kernels/fdec128_test.cu` include `fattn.hpp` through the parent include
@@ -86,10 +86,10 @@ example `"runtime/engine.hpp"`, `"kernels/mmq.hpp"` or
 
 - `BUILD.txt` lists the 22 compiled sources with module-relative paths.
 - The folder `CMakeLists.txt` is a note, not a target. The old
-  `hs_inkling2_unit` GLOB described the flat tree and is gone. The parent builds
+  `hyper_inkling2_unit` GLOB described the flat tree and is gone. The parent builds
   this folder through the generated wrappers in `shell/gen/inkling2/`.
-- The targets a wired build would link (`strata_poly_mmq`, `strata_kernels`,
-  `strata_spec`, `ggml-cpu`, `ggml-base`, and `mtmd`/`llama` under vision) are
+- The targets a wired build would link (`hyper_mmq`, `hyper_kernels`,
+  `hyper_spec`, `ggml-cpu`, `ggml-base`, and `mtmd`/`llama` under vision) are
   defined by the parent `CMakeLists.txt`.
 
 ## 5. Symbol overlap to settle at wire-in
@@ -98,8 +98,8 @@ The parent compiles the shared kernels once:
 
 | library | sources |
 | --- | --- |
-| `strata_poly_engine` (`CMakeLists.txt:2174`) | `src/hyper/kernels.cu`, `src/hyper/fwht.cu` |
-| `strata_poly_mmq` | `mmq.cu`, `mmq_nvfp4*.cu`, `fattn.cu` and the llama.cpp tiles |
+| `hyper_engine` (`CMakeLists.txt:2174`) | `src/hyper/kernels.cu`, `src/hyper/fwht.cu` |
+| `hyper_mmq` | `mmq.cu`, `mmq_nvfp4*.cu`, `fattn.cu` and the llama.cpp tiles |
 
 This folder also lists its copies at `kernels/kernels.cu`, `kernels/fwht.cu`,
 `kernels/mmq.cu` and `kernels/mmq_nvfp4*.cu`. Building both defines the same

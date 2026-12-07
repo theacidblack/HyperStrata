@@ -1,7 +1,7 @@
 // src/hyper/arch/flint/runtime/dev_env.hpp
 //
 // One header, printed once after the model is loaded and before the first request, only when
-// STRATA_DEV_LOG asks for it.  A user turns the log on, makes one run, and sends the file; these
+// HYPER_DEV_LOG asks for it.  A user turns the log on, makes one run, and sends the file; these
 // lines must say enough to reproduce or refuse that run without a second question.
 //
 // The formatter is pure: fill DevEnv (dev_env_gather() fills the live half) and dev_env_lines()
@@ -12,10 +12,10 @@
 #include <utility>
 #include <vector>
 
-namespace strata::poly {
+namespace hyper {
 
 /// What main.cpp already knows when the model is loaded.  The gather fills the rest (OS, CPU, card,
-/// build, the set STRATA_* variables) and folds these in unchanged.
+/// build, the set HYPER_* variables) and folds these in unchanged.
 struct DevEnvInputs {
     std::string model_file;
     long long model_bytes = -1;
@@ -107,23 +107,23 @@ struct DevEnv {
     // Runtime, after the load.
     long long expert_cache_experts = -1;
     double expert_cache_gib = -1.0;
-    // Every STRATA_* variable that is set, sorted by name.
+    // Every HYPER_* variable that is set, sorted by name.
     std::vector<std::pair<std::string, std::string>> env;
     // DEV_NOTE lines, in the order the gather found them.
     std::vector<std::string> notes;
 };
 
-/// True only when the developer log is on (STRATA_DEV_LOG=1/on/true).  The header shares that gate.
+/// True only when the developer log is on (HYPER_DEV_LOG=1/on/true).  The header shares that gate.
 bool dev_env_enabled();
 
-/// The live half: OS, CPU, RAM, card, CUDA and cuBLAS versions, build stamps, and every STRATA_*
+/// The live half: OS, CPU, RAM, card, CUDA and cuBLAS versions, build stamps, and every HYPER_*
 /// variable that is set.  The caller's inputs are copied in.  Safe on a machine without CUDA: the
 /// card fields stay "unknown" and a note says so.
 DevEnv dev_env_gather(const DevEnvInputs& in);
 
-/// Every STRATA_* variable that is set, sorted by name, in one pass.  Pure with respect to the
+/// Every HYPER_* variable that is set, sorted by name, in one pass.  Pure with respect to the
 /// arguments (it reads the process environment only), so a test can set one and see it.
-std::vector<std::pair<std::string, std::string>> dev_env_strata_vars();
+std::vector<std::pair<std::string, std::string>> dev_env_hyper_vars();
 
 /// One "DEV_ENV key=value" line per fact, in a stable order, then the DEV_NOTE lines.  ASCII only,
 /// no space inside a value (folded to '_'), never an empty key.
@@ -132,4 +132,4 @@ std::vector<std::string> dev_env_lines(const DevEnv& env);
 /// The same lines joined with '\n', no trailing newline.  A printer adds one per line.
 std::string dev_env_header(const DevEnv& env);
 
-}  // namespace strata::poly
+}  // namespace hyper

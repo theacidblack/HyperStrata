@@ -19,7 +19,7 @@ Rules this tool keeps:
   prints it, else the engine's per-request line.  Wall time is never turned into a token rate.
 * ``--samples`` answers per arm (default 8) give median, p10 and p90.  A difference is called
   only when the medians clear ``--band`` percent (default 5).  Otherwise it is a TIE.
-* Every arm runs with ``STRATA_SPEC_FIXED=1`` and ``STRATA_FREEZE_EXPERTS=1``.  Without both, the
+* Every arm runs with ``HYPER_SPEC_FIXED=1`` and ``HYPER_FREEZE_EXPERTS=1``.  Without both, the
   speculative policy picks its windows from measured milliseconds and the same binary, prompt and
   seed diverge, so a mixed pair is not a comparison.  A caller who sets either to another value is
   refused before any arm runs.
@@ -53,7 +53,7 @@ WORKSPACE = HERE.parents[1]
 DEFAULT_PROMPT = WORKSPACE / "livetesting" / "prompts" / "archive" / "PROMPTS-2026-10-18-rts-v1.md"
 DEFAULT_SRC = WORKSPACE / "dev" / "src" / "hyper"
 LOCK_NAME = "qwen4_ab.lock"
-FROZEN_VARS = ("STRATA_SPEC_FIXED", "STRATA_FREEZE_EXPERTS")
+FROZEN_VARS = ("HYPER_SPEC_FIXED", "HYPER_FREEZE_EXPERTS")
 SOURCE_SUFFIXES = (".cpp", ".cu", ".cuh", ".c", ".hpp", ".h")
 
 
@@ -61,7 +61,7 @@ SOURCE_SUFFIXES = (".cpp", ".cu", ".cuh", ".c", ".hpp", ".h")
 _TEL_REQEND = re.compile(r"\bTEL\s+reqend\b(.*)$", re.I)
 _NUMBER = re.compile(r"([A-Za-z_][\w.-]*)\s*[=:]?\s*(-?\d+(?:\.\d+)?)")
 
-# "strata serve: prompt 120 tokens = 0 reused + 120 read in 40 ms (3000.0 tok/s),
+# "hyper serve: prompt 120 tokens = 0 reused + 120 read in 40 ms (3000.0 tok/s),
 #  256 generated in 3000 ms (85.3 tok/s), drafts accepted 190 of 240"
 _SERVE = re.compile(
     r"prompt\s+\d+\s+tokens.*?read\s+in\s+[\d.]+\s*ms\s*\([\d.]+\s*tok/s\)\s*,\s*"
@@ -343,7 +343,7 @@ def frozen_env(environ=None, live=False):
     """-> the environment every arm runs under.
 
     Default: both freeze switches are forced to "1".  ``live=True`` (``--live-experts``) removes
-    both instead: ``STRATA_SPEC_FIXED=1`` alone makes the engine freeze the experts' split, so a
+    both instead: ``HYPER_SPEC_FIXED=1`` alone makes the engine freeze the experts' split, so a
     live cache needs neither variable set.  In the default mode, a caller value other than "1" is
     refused by name: one frozen arm and one unfrozen arm are not a comparison, so the run must
     stop before the first answer rather than produce a mixed pair.
@@ -393,8 +393,8 @@ def header_text(info, env, live=False):
                      "so answer text may differ slightly between arms; the verdict is the engine "
                      "clock only")
     else:
-        lines.append("frozen pair: STRATA_SPEC_FIXED=%s STRATA_FREEZE_EXPERTS=%s"
-                     % (env.get("STRATA_SPEC_FIXED"), env.get("STRATA_FREEZE_EXPERTS")))
+        lines.append("frozen pair: HYPER_SPEC_FIXED=%s HYPER_FREEZE_EXPERTS=%s"
+                     % (env.get("HYPER_SPEC_FIXED"), env.get("HYPER_FREEZE_EXPERTS")))
     return "\n".join(lines)
 
 
@@ -458,13 +458,13 @@ def encode_prompt(text, tokenizer_dir=None, model=None):
     """Text -> token ids through the repository tokenizer.  Raises ValueError, never invents ids."""
     sys.path.insert(0, str(HERE))
     try:
-        import strata_tokenizer
+        import hyper_tokenizer
     except ImportError as exc:  # the tokenizer module is part of this tree, not a new dependency
         raise ValueError("the prompt cannot be tokenized here (%s); pass --tokenizer-dir" % exc)
     if tokenizer_dir:
-        tok = strata_tokenizer.Tokenizer.from_dir(tokenizer_dir)
+        tok = hyper_tokenizer.Tokenizer.from_dir(tokenizer_dir)
     elif model:
-        tok = strata_tokenizer.Tokenizer.from_gguf(model)
+        tok = hyper_tokenizer.Tokenizer.from_gguf(model)
     else:
         raise ValueError("a tokenizer directory or the model file is needed to tokenize the prompt")
     ids = tok.encode(text)
@@ -616,8 +616,8 @@ def main(argv=None):
     ap.add_argument("--timeout", type=float, default=3600.0, help="seconds per answer")
     ap.add_argument("--lock-dir", default=None, help="directory for the one-run lock")
     ap.add_argument("--live-experts", action="store_true",
-                    help="run the arms with the expert cache live (no STRATA_SPEC_FIXED or "
-                         "STRATA_FREEZE_EXPERTS); default keeps both freeze switches on")
+                    help="run the arms with the expert cache live (no HYPER_SPEC_FIXED or "
+                         "HYPER_FREEZE_EXPERTS); default keeps both freeze switches on")
     args = ap.parse_args(argv)
 
     if not args.model:

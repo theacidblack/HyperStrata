@@ -1,5 +1,5 @@
 // src/core/gpu_lane_test.cpp - the lane table's own laws.  No GPU, no CUDA: the table is data.
-#include "strata/core/gpu_lane.hpp"
+#include "hyper/core/gpu_lane.hpp"
 
 #include <cstdio>
 #include <string>
@@ -14,12 +14,12 @@ void expect(bool got, bool want, const char* what) {
     ++failures;
 }
 
-const strata::core::GpuLane* lane(int cc) { return strata::core::gpu_lane(cc); }
+const hyper::core::GpuLane* lane(int cc) { return hyper::core::gpu_lane(cc); }
 
 }  // namespace
 
 int main() {
-    using namespace strata::core;
+    using namespace hyper::core;
 
     // Every offered lane exists, and the two the project dropped do not.
     const int lanes[] = {60, 61, 70, 75, 80, 86, 89, 90, 100, 103, 120, 121};

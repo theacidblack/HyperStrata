@@ -11,12 +11,12 @@
 #include <cstddef>
 #include <cstdlib>
 
-namespace strata::poly {
+namespace hyper {
 
-/// STRATA_STAGE_AB=0: the staging path's control arm.  On (the default) a RAM-pool expert is two host copies, its
+/// HYPER_STAGE_AB=0: the staging path's control arm.  On (the default) a RAM-pool expert is two host copies, its
 /// gate and up back to back in the pool and its down next; off, it is three, as before.  Read once, in load().
 inline bool stage_ab_enabled() {
-    const char* v = std::getenv("STRATA_STAGE_AB");
+    const char* v = std::getenv("HYPER_STAGE_AB");
     return v == nullptr || std::atoi(v) != 0;
 }
 
@@ -61,4 +61,4 @@ inline bool stage_keeps(bool ahead, int held_il, int il, bool same_set, bool fre
     return ahead && held_il == il && (same_set || (freeze ? true : 2 * route_ms < ahead_ms));
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

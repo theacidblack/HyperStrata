@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from rich.text import Text
@@ -22,7 +23,7 @@ from hyperlab.services.sensors import GpuInfo, HeatSnapshot
 from hyperlab.tokens import palette
 
 from .inference import Summary
-from .line_view import DOT, clip, rate_text as rate_with_commas, seconds_text
+from .line_view import DOT, clip, seconds_text
 
 LABEL_WIDTH = 10
 ACT_LABEL = 9
@@ -40,7 +41,7 @@ _LOAD_PERCENT = re.compile(
 )
 
 _REQ = re.compile(r"^\s*req\s")
-_SERVE = re.compile(r"strata serve:")
+_SERVE = re.compile(r"hyper serve:")
 
 _STATE_ROLE = {
     "ready": "ok",
@@ -50,6 +51,8 @@ _STATE_ROLE = {
     "answering": "warn",
     "working": "accent",
     "unloading": "warn",
+    "unresponsive": "bad",
+    "recovering": "warn",
     "failed": "bad",
     "stopped": "muted",
 }
@@ -58,46 +61,67 @@ _STATE_ROLE = {
 # --------------------------------------------------------------------------
 # Facts: one per row, label column fixed
 # --------------------------------------------------------------------------
-def context_from_run_file(run_file: Path | None) -> int | None:
-    """The ``--max-context`` the run config carries, or None."""
+@dataclass(frozen=True)
+class RunFacts:
+    """The run config read once: what the masthead and the serving block need."""
+
+    path: Path | None = None
+    model: str = ""
+    context: int | None = None
+    kv: str = ""
+
+
+def run_facts(run_file: Path | None) -> RunFacts:
+    """Read and parse one run config once (V-SRV-03).
+
+    Every caller that needs more than one fact takes this value; a single
+    caller may still use the old per-fact helpers, which delegate here.
+    """
     if run_file is None:
-        return None
+        return RunFacts()
     try:
         payload = json.loads(Path(run_file).read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
-        return None
+        return RunFacts(path=Path(run_file))
     args = payload.get("args") if isinstance(payload, dict) else None
     if not isinstance(args, list):
-        return None
+        args = []
+    model = ""
+    context: int | None = None
+    kv = ""
     for index, item in enumerate(args):
-        if str(item) == "--max-context" and index + 1 < len(args):
+        word = str(item)
+        following = args[index + 1] if index + 1 < len(args) else None
+        if word == "--model" and following is not None:
+            model = str(following or "")
+        elif word == "--max-context" and following is not None:
             try:
-                return int(float(str(args[index + 1])))
+                context = int(float(str(following)))
             except (TypeError, ValueError):
-                return None
-    return None
+                context = None
+        elif word == "--kv" and following is not None:
+            kv = str(following or "")
+    return RunFacts(path=Path(run_file), model=model, context=context, kv=kv)
 
 
-def context_text(health_ctx: int | None, run_file: Path | None) -> str:
-    ctx = health_ctx if health_ctx else context_from_run_file(run_file)
+def context_from_run_file(run_file: Path | None) -> int | None:
+    """The ``--max-context`` the run config carries, or None."""
+    return run_facts(run_file).context
+
+
+def context_text(
+    health_ctx: int | None,
+    run_file: Path | None = None,
+    facts: RunFacts | None = None,
+) -> str:
+    facts = facts if facts is not None else run_facts(run_file)
+    ctx = health_ctx if health_ctx else facts.context
     return f"{int(ctx):,}" if ctx else "n/a"
 
 
-def kv_from_run_file(run_file: Path | None) -> str:
+def kv_from_run_file(run_file: Path | None, facts: RunFacts | None = None) -> str:
     """The ``--kv`` the run config carries, or ""."""
-    if run_file is None:
-        return ""
-    try:
-        payload = json.loads(Path(run_file).read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return ""
-    args = payload.get("args") if isinstance(payload, dict) else None
-    if not isinstance(args, list):
-        return ""
-    for index, item in enumerate(args):
-        if str(item) == "--kv" and index + 1 < len(args):
-            return str(args[index + 1] or "")
-    return ""
+    return (facts if facts is not None else run_facts(run_file)).kv
 
 
 def uptime_text(started_at: float | None, now: float) -> str:
@@ -110,21 +134,14 @@ def uptime_text(started_at: float | None, now: float) -> str:
     return f"{hours}:{minutes:02d}:{secs:02d}"
 
 
-def model_file_text(run_file: Path | None, fallback: str = "") -> str:
+def model_file_text(
+    run_file: Path | None,
+    fallback: str = "",
+    facts: RunFacts | None = None,
+) -> str:
     """The GGUF path the run config was given, else the model's display name."""
-    if run_file is not None:
-        try:
-            payload = json.loads(Path(run_file).read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            payload = None
-        args = payload.get("args") if isinstance(payload, dict) else None
-        if isinstance(args, list):
-            for index, item in enumerate(args):
-                if str(item) == "--model" and index + 1 < len(args):
-                    value = str(args[index + 1] or "")
-                    if value:
-                        return value
-    return fallback or "n/a"
+    value = (facts if facts is not None else run_facts(run_file)).model
+    return value or fallback or "n/a"
 
 
 def state_role(state: str) -> str:
@@ -370,7 +387,7 @@ def serving_text(
         third = Text()
         third.append("prefill ", style=palette.colour(theme, "dim"))
         third.append(
-            f"{rate_with_commas(summary.prefill)} tok/s"
+            f"{rate_text(summary.prefill)} tok/s"
             if summary.prefill
             else "not measured",
             style=palette.colour(theme, "accent" if summary.prefill else "dim"),
@@ -378,7 +395,7 @@ def serving_text(
         third.append(DOT, style=palette.colour(theme, "dim"))
         third.append("decode ", style=palette.colour(theme, "dim"))
         third.append(
-            f"{rate_with_commas(summary.decode)} tok/s"
+            f"{rate_text(summary.decode)} tok/s"
             if summary.decode
             else "not measured",
             style=palette.colour(theme, "accent2" if summary.decode else "dim"),
@@ -511,6 +528,7 @@ __all__ = [
     "BAR_WIDTH",
     "BUSY_FRAMES",
     "LABEL_WIDTH",
+    "RunFacts",
     "activity_bar",
     "activity_cells",
     "activity_text",
@@ -530,6 +548,7 @@ __all__ = [
     "render_facts",
     "requests_seen",
     "requests_text",
+    "run_facts",
     "serving_text",
     "state_role",
     "steps_text",

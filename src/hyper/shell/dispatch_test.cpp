@@ -12,7 +12,7 @@ namespace {
 int failures = 0;
 
 void expect(const char* arch, const char* want) {
-    const char* got = strata::shell::family_for(arch);
+    const char* got = hyper::shell::family_for(arch);
     const bool ok = want == nullptr ? got == nullptr : (got != nullptr && std::strcmp(got, want) == 0);
     if (!ok) {
         std::fprintf(stderr, "dispatch: '%s' -> '%s', wanted '%s'\n", arch, got ? got : "(null)",

@@ -24,7 +24,7 @@
 
 #include <cstdint>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 namespace flash_detail {
 
 // The shared kernel's flush threshold for a rescale factor (fattn-common.cuh: SOFTMAX_FTZ_THRESHOLD).
@@ -826,4 +826,4 @@ void attend_flash_f16_split(const float* q, const uint16_t* kh, const uint16_t* 
                                                                           n_kv, chunks, out);
 }
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

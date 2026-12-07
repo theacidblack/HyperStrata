@@ -68,7 +68,7 @@ no lane row, this tree has no NEON CPU kernels, and a card that reports one is r
 - RTX 50 code needs CUDA 13.0 or newer. An older toolkit builds code that can fail on long
   prompts.
 - CUDA 13 removed `sm_60`, `sm_61` and `sm_70`. A GTX 10 or V100 build needs a CUDA 12.x toolkit.
-- A value below `75` makes the lab add `-DSTRATA_EXPERIMENTAL_SM60=ON` by itself; there is no
+- A value below `75` makes the lab add `-DHYPER_EXPERIMENTAL_SM60=ON` by itself; there is no
   switch to set. A value below `60`
   is always refused. `60`, `61` and `70` with the flag are the lanes below the floor.
 - The status per lane: PROVEN on `86`. COMPILE-VERIFIED on Linux x64 `86`, `90`, `100` and `120`
@@ -94,7 +94,7 @@ speed number is known for those cards.
 For a GTX 10 (Pascal) card:
 
 - use a CUDA 12.x toolkit;
-- add `-DSTRATA_EXPERIMENTAL_SM60=ON`;
+- add `-DHYPER_EXPERIMENTAL_SM60=ON`;
 - write the value as `61`, with no `-real`;
 - set `-DCMAKE_CUDA_COMPILER` to the `nvcc` of that 12.x toolkit, so CMake does not take CUDA 13;
 - add `-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler`, or nvcc refuses the current MSVC;
@@ -111,7 +111,7 @@ For a GTX 10 (Pascal) card:
    ```bat
    cmake -S . -B build-hyper -G "Visual Studio 17 2022" -A x64 ^
          -DCMAKE_BUILD_TYPE=Release ^
-         -DSTRATA_ENABLE_CUDA=ON ^
+         -DHYPER_ENABLE_CUDA=ON ^
          -DGGML_NATIVE=ON ^
          -DCMAKE_CUDA_ARCHITECTURES=86
    ```
@@ -137,7 +137,7 @@ To build by hand:
 1. Configure the build. Change `86` to your value from step 2:
    ```sh
    cmake -S . -B build-hyper -G Ninja -DCMAKE_BUILD_TYPE=Release \
-         -DSTRATA_ENABLE_CUDA=ON \
+         -DHYPER_ENABLE_CUDA=ON \
          -DGGML_NATIVE=ON \
          -DCMAKE_CUDA_ARCHITECTURES=86
    ```
@@ -163,12 +163,12 @@ To build by hand:
 
 A build is native to the PC: it uses the CPU instructions this PC has and the CUDA architecture
 you name. Other cards are covered by the architecture list, never by a portable build. The
-portable switch is forced off in `CMakeLists.txt`; passing `-DSTRATA_PORTABLE=ON` has no effect.
+portable switch is forced off in `CMakeLists.txt`; passing `-DHYPER_PORTABLE=ON` has no effect.
 
 `GGML_NATIVE=ON` lets the compiler use the CPU's own instruction set. It is the setting the lab
 uses by default (`cpu isa   auto`).
 
-A build for another PC names a floor with `-DSTRATA_ISA_FLOOR=<floor>`. An empty value is native:
+A build for another PC names a floor with `-DHYPER_ISA_FLOOR=<floor>`. An empty value is native:
 it keeps `GGML_NATIVE` and the build host's own instruction set. The floors the engine can
 build for are the standard x86-64 levels, so the same value means the same thing on AMD and Intel:
 
@@ -181,7 +181,7 @@ build for are the standard x86-64 levels, so the same value means the same thing
 
 The Build page lists all four, and `I` opens the checklist. Several ticked floors build for the
 oldest, so one engine runs on all of them. An `auto` build uses this PC's own set, which is what
-the lab picks by default; a CPU without AVX2 lowers the floor by itself. A `STRATA_ISA_FLOOR` you
+the lab picks by default; a CPU without AVX2 lowers the floor by itself. A `HYPER_ISA_FLOOR` you
 type in the build's extra options wins.
 
 The GPU picker owns the CUDA choice for the cards. `K` cycles `auto`, then each installed toolkit,

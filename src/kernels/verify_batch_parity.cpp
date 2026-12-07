@@ -4,18 +4,18 @@
 //     build/verify_batch_parity
 //
 // 1. native_gr_post_multi against n native_gr_post calls (the hyper-connection write before the PLE block).
-// 2. native_ple_postops_batch_snap (STRATA_DF_PLE) against the per-token loop of the verify window: per token
+// 2. native_ple_postops_batch_snap (HYPER_DF_PLE) against the per-token loop of the verify window: per token
 //    native_ple_postops, ple_history_advance and a copy of the history (the commit's snapshot); the results, the final
 //    history and every snapshot, for windows of 2..8 tokens.
 // GPU, synthetic, no model.
-#include "strata/kernels/f16_bits.hpp"
-#include "strata/kernels/kv_q4.hpp"
-#include "strata/kernels/kv_stream.hpp"
-#include "strata/kernels/native_gr_postops.hpp"
-#include "strata/kernels/native_ple_postops.hpp"
-#include "strata/kernels/ngram.hpp"
-#include "strata/kernels/ple.hpp"
-#include "strata/kernels/qsa.hpp"
+#include "hyper/kernels/f16_bits.hpp"
+#include "hyper/kernels/kv_q4.hpp"
+#include "hyper/kernels/kv_stream.hpp"
+#include "hyper/kernels/native_gr_postops.hpp"
+#include "hyper/kernels/native_ple_postops.hpp"
+#include "hyper/kernels/ngram.hpp"
+#include "hyper/kernels/ple.hpp"
+#include "hyper/kernels/qsa.hpp"
 
 #include <cuda_runtime.h>
 
@@ -26,7 +26,7 @@
 #include <random>
 #include <vector>
 
-namespace k = strata::kernels;
+namespace k = hyper::kernels;
 
 namespace {
 

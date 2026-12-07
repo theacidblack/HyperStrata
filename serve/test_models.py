@@ -46,7 +46,7 @@ def install(root: Path, name: str, arch: str, file: str, **more) -> Path:
     (tok / "vocab.json").write_text("{}")
     exe = root / "engine"
     exe.write_text("")
-    cfg = root / f"strata-{name}.json"
+    cfg = root / f"hyper-{name}.json"
     cfg.write_text(json.dumps({"exe": str(exe), "args": ["--model", str(model), "--max-context", "8192"],
                                "cwd": str(root), "tokenizer": str(tok), "model_name": name}))
     return cfg
@@ -93,7 +93,7 @@ class Registry(unittest.TestCase):
         self.assertEqual((g["backend"], g["mtp"]), ("flint", False))
 
     def test_the_name_setup_gave_comes_before_the_files(self):
-        cfg = self.root / "strata-flint.json"
+        cfg = self.root / "hyper-flint.json"
         cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "display_name": "Flint 26B-A4B UD-Q3_K_M"}))
         g = registry.find(registry.discover(self.root), "flint")
         self.assertEqual(g["display_name"], "Flint 26B-A4B UD-Q3_K_M")
@@ -115,18 +115,18 @@ class Registry(unittest.TestCase):
 
     def test_find_takes_a_name_a_file_or_the_one_match(self):
         models = registry.discover(self.root)
-        self.assertEqual(registry.find(models, "strata-flint.json")["id"], "flint")
+        self.assertEqual(registry.find(models, "hyper-flint.json")["id"], "flint")
         self.assertEqual(registry.find(models, "QWEN")["id"], "qwen36")
         self.assertIsNone(registry.find(models, "zz"))      # in neither name alone
         self.assertIsNone(registry.find(models, "gemma4"))
 
     def test_resolve_takes_a_whole_name_only(self):
         """#38: the name a request sends: the model's, an alias or a config file's, exactly - never a part of one."""
-        cfg = self.root / "strata-flint.json"
+        cfg = self.root / "hyper-flint.json"
         cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "aliases": "g4, local-flint"}))
         models = registry.discover(self.root)
         self.assertEqual(registry.find(models, "flint")["aliases"], ["g4", "local-flint"])
-        for name in ("flint", "FLINT", "g4", "Local-Flint", "strata-flint.json", "strata-flint"):
+        for name in ("flint", "FLINT", "g4", "Local-Flint", "hyper-flint.json", "hyper-flint"):
             self.assertEqual(registry.resolve(models, name)["id"], "flint", name)
         for name in ("QWEN", "gem", "g", "", None, 5):
             self.assertIsNone(registry.resolve(models, name), name)
@@ -260,7 +260,7 @@ class Switch(unittest.TestCase):
     def test_a_config_that_is_not_json_is_refused_with_its_place(self):
         target = registry.find(self.svc.models(), "beta")
         self.b.write_text(self.b.read_text().replace('"args"', '"args",'))      # a stray comma, as a hand edit leaves
-        with self.assertRaisesRegex(ValueError, r"^beta cannot be loaded: .*strata-beta\.json is not valid JSON: .* line 1"):
+        with self.assertRaisesRegex(ValueError, r"^beta cannot be loaded: .*hyper-beta\.json is not valid JSON: .* line 1"):
             self.svc.model_config(target)
         self.assertEqual((self.old.stops, self.svc.model), (0, "alpha"))
 
@@ -281,7 +281,7 @@ class Switch(unittest.TestCase):
         self.svc.read_shared(self.a)
         self.assertEqual(self.svc.shared, {})
         self.svc.switch_model("beta")
-        self.assertEqual((self.svc.shared, Path(self.svc.shared_path).name), ({"top_k": 9}, "strata-beta.shared-settings.json"))
+        self.assertEqual((self.svc.shared, Path(self.svc.shared_path).name), ({"top_k": 9}, "hyper-beta.shared-settings.json"))
         self.svc.set_shared({"top_k": 3})                 # POST /settings saves it for the model in use
         self.svc.switch_model("alpha")
         self.assertEqual(self.svc.shared, {})
@@ -451,7 +451,7 @@ class OnRequest(unittest.TestCase):
     def test_aliases_and_file_names_switch_and_other_names_stay_on_the_loaded_model(self):
         self.svc.switch_on_request = True
         self.assertEqual(self.chat("b2"), (200, ("b2", "I am beta.")))         # answered under the alias (#297)
-        self.assertEqual(self.chat("strata-alpha.json")[1][1], "I am alpha.")
+        self.assertEqual(self.chat("hyper-alpha.json")[1][1], "I am alpha.")
         for name in ("bet", "gpt-4o"):                                          # a part of a name, another one
             self.assertEqual(self.chat(name)[1][1], "I am alpha.", name)
         for name in ("", None):                                                 # no name: the loaded model
@@ -609,7 +609,7 @@ def until(cond, t=10.0):
 
 
 class Start(unittest.TestCase):
-    """main() with --engine strata as far as "ready": 0.1.42's line for the replicas' cards read `groups`, a name of
+    """main() with --engine hyper as far as "ready": 0.1.42's line for the replicas' cards read `groups`, a name of
     start_model()'s, and every start of a real engine ended in a NameError."""
 
     def start(self, keys=None, argv=()):
@@ -631,7 +631,7 @@ class Start(unittest.TestCase):
             cfg.write_text(json.dumps({**json.loads(cfg.read_text()), **(keys or {})}))
             tok = ByteTokenizer()
             out = io.StringIO()
-            with mock.patch.object(sys, "argv", ["server.py", "--engine", "strata", "--config", str(cfg), "--port", "0",
+            with mock.patch.object(sys, "argv", ["server.py", "--engine", "hyper", "--config", str(cfg), "--port", "0",
                                                  *argv]), \
                     mock.patch.object(S, "load_tokenizer", lambda p: tok), \
                     mock.patch.object(S, "start_model", lambda cfg, tok, lazy=False:
@@ -714,7 +714,7 @@ class Start(unittest.TestCase):
             died = S.EngineDied("the engine exited before it was ready (see " + str(log) + ")\n"
                                 "the engine log's last lines:\n  hyper: --kv q4_0 needs q8_0")
             out, err = io.StringIO(), io.StringIO()
-            with mock.patch.object(sys, "argv", ["server.py", "--engine", "strata", "--config", str(cfg),
+            with mock.patch.object(sys, "argv", ["server.py", "--engine", "hyper", "--config", str(cfg),
                                                  "--port", "0"]), \
                     mock.patch.object(S, "load_tokenizer", lambda p: ByteTokenizer()), \
                     mock.patch.object(S, "start_model", side_effect=died), \
@@ -734,14 +734,14 @@ class TunedPath(unittest.TestCase):
             with self.subTest(arch=arch), contextlib.redirect_stdout(io.StringIO()) as out:
                 env = {}
                 S.gdn_mma_env({"arch": arch}, env)
-            self.assertEqual(env.get("STRATA_GDN_MMA"), expected, arch)
-            self.assertEqual("STRATA_GDN_MMA" in out.getvalue(), expected == "1")
+            self.assertEqual(env.get("HYPER_GDN_MMA"), expected, arch)
+            self.assertEqual("HYPER_GDN_MMA" in out.getvalue(), expected == "1")
 
     def test_a_caller_choice_wins(self):
-        env = {"STRATA_GDN_MMA": "0"}
+        env = {"HYPER_GDN_MMA": "0"}
         with contextlib.redirect_stdout(io.StringIO()) as out:
             S.gdn_mma_env({"arch": "qwen35moe"}, env)
-        self.assertEqual(env["STRATA_GDN_MMA"], "0")
+        self.assertEqual(env["HYPER_GDN_MMA"], "0")
         self.assertEqual(out.getvalue(), "")
 
 

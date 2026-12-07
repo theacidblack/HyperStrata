@@ -16,13 +16,13 @@
 // Nothing here knows the model or the engine.
 #pragma once
 
-#include "strata/spec/draft_policy.hpp"
+#include "hyper/spec/draft_policy.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
-namespace strata::poly {
+namespace hyper {
 
 // Whether asking the block pays at all.  A guess costs a run of the block before it is known to be worth a
 // window, and a window costs more the less its layers' matrices like several tokens at once, so with some
@@ -39,9 +39,9 @@ struct Gate {
     int seen[2] = {};
     long long rounds = 0;
     bool pays = true;
-    // STRATA_SPEC_FIXED=1: the block is asked whenever it may be.  No rate comparison and no round sampled
+    // HYPER_SPEC_FIXED=1: the block is asked whenever it may be.  No rate comparison and no round sampled
     // to keep the side behind measured: the decision is the same whatever the measured times were.
-    const bool fixed = std::getenv("STRATA_SPEC_FIXED") != nullptr;
+    const bool fixed = std::getenv("HYPER_SPEC_FIXED") != nullptr;
 
     bool ask() {
         ++rounds;
@@ -69,7 +69,7 @@ public:
     Gate gate;
 
     /// A round begins.  `blocks`: the block may be asked in it.  `depth`: the window's tokens while
-    /// STRATA_SPEC_FIXED is set; every guess the window allows is then taken, so the decisions and the row counts
+    /// HYPER_SPEC_FIXED is set; every guess the window allows is then taken, so the decisions and the row counts
     /// are the same whatever the measured times were.  Returns whether it is asked at all.
     bool begin(bool blocks, const spec::DraftPolicy& policy, int depth = spec::DraftPolicy::kMaxT) {
         ++round_;
@@ -136,9 +136,9 @@ private:
     // what a round with a window of t tokens takes: as measured, or a token more than the next shorter one
     double round_ms(int t) const { return t <= 1 ? one_ : knows(t) ? ms_[t] : round_ms(t - 1) + kUnmeasured * one_; }
 
-    // STRATA_SPEC_FIXED=1: every guess the window allows is taken, so a round's decisions do not depend on the
+    // HYPER_SPEC_FIXED=1: every guess the window allows is taken, so a round's decisions do not depend on the
     // measured times.  Off by default: the cost rules above stand as they were.
-    const bool fixed_ = std::getenv("STRATA_SPEC_FIXED") != nullptr;
+    const bool fixed_ = std::getenv("HYPER_SPEC_FIXED") != nullptr;
     int fixed_depth_ = spec::DraftPolicy::kMaxT;     // the window's tokens this round (begin())
     long long round_ = 0;                            // the first is 1
     double ms_[spec::DraftPolicy::kMaxT + 1] = {};   // a round's time by its window's tokens
@@ -146,8 +146,8 @@ private:
     double ask_ms_ = 0.0;                            // what one guess of the block takes
     long long asked_at_ = 0;
     bool measured_ = false;                          // some round's time is known: asking can be weighed against it
-    // STRATA_SPEC_TRACE=1: one line a round with what the gate weighed.  Off by default; a probe, not a clock.
-    const bool trace_ = std::getenv("STRATA_SPEC_TRACE") != nullptr;
+    // HYPER_SPEC_TRACE=1: one line a round with what the gate weighed.  Off by default; a probe, not a clock.
+    const bool trace_ = std::getenv("HYPER_SPEC_TRACE") != nullptr;
     double p_[spec::DraftPolicy::kMaxT] = {};        // this round's per-guess confidence, for that line
     int np_ = 0;
     // of the round
@@ -156,4 +156,4 @@ private:
     double one_ = 1.0, more_ = kUnmeasured, sure_ = 1.0, tokens_ = 1.0;
 };
 
-}  // namespace strata::poly
+}  // namespace hyper

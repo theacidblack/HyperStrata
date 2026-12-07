@@ -16,10 +16,10 @@
 
 #include "experts/cpu_experts.hpp"
 #include "experts/expert_hint.hpp"
-#include "strata/core/expert_policy.hpp"
-#include "strata/core/expert_prefetch.hpp"
+#include "hyper/core/expert_policy.hpp"
+#include "hyper/core/expert_prefetch.hpp"
 #include "kernels/mmq.hpp"
-#include "strata/hyper/kernels.hpp"
+#include "hyper/hyper/kernels.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -38,7 +38,7 @@
 
 // TensorInfo and MetaValue are declared in the shared gguf reader at global scope; a
 // forward declaration here would shadow that with an incomplete local type.
-namespace strata::poly {
+namespace hyper {
 
 class Shards;
 
@@ -105,7 +105,7 @@ struct Options {
                                   ///< to the slot of one the answer uses less; 0: the cache stays as it was loaded
     int expert_policy = 0;        ///< --expert-policy classic: the fixed admission margin the record build ran;
                                   ///< 1 (adaptive): the residency margin follows the session's own
-                                  ///< reuse rhythm and tiers (strata/core/expert_policy.hpp)
+                                  ///< reuse rhythm and tiers (hyper/core/expert_policy.hpp)
     int expert_stage_mib = 0;     ///< --expert-stage-mib: the VRAM an adaptive policy may spend on predicted
                                   ///< experts, in MiB; 0: no staging
     int expert_admit = 0;         ///< --expert-admit: 0 v1 (one CPU miss against one copy: a copy that costs more
@@ -122,7 +122,7 @@ struct Options {
     float expert_margin = 0;        ///< --expert-margin: the v1 eviction margin (0: 1.25)
     float expert_hit_target = 0;    ///< --expert-hit-target: the hit rate the cache steers toward, 0..100 (0: off)
     int expert_stage_min_share = 0; ///< --expert-stage-min-share: percent of the stage budget always usable (0: 25)
-    int expert_cache = 1;         ///< STRATA_EXPERT_CACHE: 1 (v1, default) today's cache; 2 (v2) the
+    int expert_cache = 1;         ///< HYPER_EXPERT_CACHE: 1 (v1, default) today's cache; 2 (v2) the
                                   ///< second-generation counters and code paths.  v2 changes no placement yet.
     // Not read by Qwen4: the two flags are accepted and ignored, as before they existed.
     std::string attn_requant;     ///< --attn-requant: its attention's six matrices quantized again to this type at
@@ -157,9 +157,9 @@ struct Options {
                                   ///< for an architecture that guesses with a model of its own, that model's file
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
                                   ///< further (the router's first choice is 0) is left out (--tail-skip,
-                                  ///< STRATA_ROUTE_TAIL_SKIP); 0: none is
+                                  ///< HYPER_ROUTE_TAIL_SKIP); 0: none is
     bool tail_skip_auto = false;  ///< --tail-skip auto: drop only in a decode call, only place 2 and later, and only
-                                  ///< under a small weight share (strata/core/tail_policy.hpp); 0 does the same
+                                  ///< under a small weight share (hyper/core/tail_policy.hpp); 0 does the same
     float skip_weight = 0;        ///< in place of tail_skip: a routed expert outside VRAM whose router weight is under
                                   ///< this share of its token's experts' weight, for every token of the call, is left
                                   ///< out (--skip-weight); 0: tail_skip decides
@@ -239,7 +239,7 @@ struct Stats {
     int64_t swapped_experts = 0;   ///< experts that took a cached one's slot (follow())
     int64_t tail_experts = 0;      ///< a token's experts left out by Options::tail_skip
     double cpu_ms = 0, route_wait_ms = 0;
-    double moe_host_ms = 0, moe_launch_ms = 0;   ///< STRATA_MOE_TIME: a decode step's host time in moe() and in its
+    double moe_host_ms = 0, moe_launch_ms = 0;   ///< HYPER_MOE_TIME: a decode step's host time in moe() and in its
                                                  ///< launch lane (diagnostic; never filled unless the flag is set)
     int64_t moe_launches = 0;                    ///< and the launches that lane handed to the card
 };
@@ -297,6 +297,8 @@ public:
         (void) prev2;
     }
     int64_t meta_u(const char* key, int64_t fallback) const;
+    /// A raw metadata value of the model file, by its full key (no architecture prefix).  Null when absent.
+    const MetaValue* meta(const char* key) const;
     /// The mapped bytes of each of the model's files, the one with the metadata first; {nullptr, 0} for a file
     /// without tensors.
     std::vector<std::pair<const uint8_t*, size_t>> model_views() const;
@@ -311,11 +313,11 @@ public:
 
     /// Forget the sequence.
     void reset();
-    /// STRATA_FREEZE_EXPERTS: lift the freeze for the caller's own cache change (the serve VRAM
+    /// HYPER_FREEZE_EXPERTS: lift the freeze for the caller's own cache change (the serve VRAM
     /// resize); refreeze_experts() puts it back, and the resized cache is what every request reads.
     void unfreeze_experts();
     void refreeze_experts();
-    /// STRATA_SPEC_FIXED: a repeatable answer also needs the split frozen, so the host may ask for it after load.
+    /// HYPER_SPEC_FIXED: a repeatable answer also needs the split frozen, so the host may ask for it after load.
     void ask_freeze_experts();
     /// The most tokens one eval() takes.
     int max_rows() const { return rows_; }
@@ -371,7 +373,7 @@ public:
     /// the same causal attention as text.  Default false: read() refuses a picture's row, as before.
     virtual bool reads_picture_rows() const { return false; }
     /// Whether read() takes rows of a picture now: the architecture reads them (reads_picture_rows())
-    /// and the rollback STRATA_READ_PICTURES=0 is not set.  The prompt's read path and read()'s gate
+    /// and the rollback HYPER_READ_PICTURES=0 is not set.  The prompt's read path and read()'s gate
     /// both ask this one question, so the rollback falls back to eval() instead of throwing.
     bool takes_picture_rows() const;
     /// For a read of n rows from `pos`, build and upload every row's position once, for
@@ -400,7 +402,7 @@ public:
     /// in the model's place.  p is the probability the block gives what it returns.  pos() + i must be inside the
     /// context.  logits() is left alone.  An architecture may guess with a small model of its own instead of a
     /// block (draft_step()); the calls are the same.  A model trained to guess a block of tokens at once may guess
-    /// them itself (block_mask(), under STRATA_BLOCK_GUESS=1): draft(token, 0, &p) makes a window's guesses in one
+    /// them itself (block_mask(), under HYPER_BLOCK_GUESS=1): draft(token, 0, &p) makes a window's guesses in one
     /// call, and the calls after it return them, whatever guess they are given.  It does so only while the card holds
     /// every expert: the block runs the whole model, and with experts on the CPU it cost more than its right guesses
     /// saved (Clover on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
@@ -480,7 +482,7 @@ public:
     /// with logits would on its own.  logits_of(i) then holds the scores of what follows tokens[i].  The sequences
     /// differ; none of them has pictures past its position.  The bound sequence stays bound.
     void step(const int* seqs, const int32_t* tokens, int n);
-    /// step() with guesses (Options::batch_mtp, after Basalt's and Strata's --batch-mtp): where guesses[i] is a token,
+    /// step() with guesses (Options::batch_mtp, after Basalt's and Hyper's --batch-mtp): where guesses[i] is a token,
     /// it goes into sequence seqs[i] after tokens[i], at the next position, as a window's second token.  The rows
     /// are each sequence's in turn, its token and then its guess, and logits_of(r) holds row r's scores.  Each
     /// sequence's model output rows are left for its draft block.  The positions stay where they were until
@@ -684,8 +686,16 @@ protected:
     /// Whether layer il is this engine's: one of [lo_, hi_), or the draft block on the card that ends the model.
     bool runs(int il) const { return il >= lo_ && (il < hi_ || hi_ == n_layer_); }
     size_t card_state_bytes() const { return state_n_ * sizeof(float) + extra_bytes(); }
-    /// Every expert of this engine's layers is in its cache.
-    bool all_cached() const { return cached_ == n_moe_ * n_expert_; }
+    /// Every expert the cache can hold is in its cache.  The cache's promise is about the experts that have a
+    /// slot path, not every routed expert: fill_expert_cache() skips a layer whose three types native_mmvq cannot
+    /// read, and those experts always run on the host.  Dividing cached_ by n_moe_ * n_expert_ let one such layer
+    /// keep this false forever and switch off every all-resident gate (TODO W14); cache_experts_ is the matching
+    /// denominator, set by fill_expert_cache() when it sizes the arena.  -1 means no cache was filled (GPU experts
+    /// off, or the card had no room), so nothing is resident.
+    bool all_cached() const {
+        if (n_moe_ == 0) return true;   // a dense engine has no routed expert to miss
+        return cache_experts_ >= 0 && cached_ == cache_experts_;
+    }
     /// The rows a call of n tokens leaves in r_, to h (pinned) for the next card's engine, which goes on from them.
     void hand_on(int64_t pos, int n, float* h);
     float* pass_rows(int n);
@@ -783,7 +793,7 @@ protected:
     void adapt_half();
     /// A completed read's routed experts (read_use_) folded into recent_ once, then follow(0) for the arrivals.
     void fold_read(int64_t n);
-    /// The card's routing copied back by moe_card(), folded into the policy once (STRATA_CARD_ROUTING).
+    /// The card's routing copied back by moe_card(), folded into the policy once (HYPER_CARD_ROUTING).
     void fold_card_ids();
     void embed(int32_t token, float* dst) const;
     void dbg(const char* name, int il, const float* dev, int n);
@@ -902,7 +912,7 @@ protected:
     void lock_outside(const std::vector<std::pair<int, int>>& outside, const char* why = nullptr);
     void relock();
     void* st_ = nullptr;   ///< the stream everything but the staging ahead runs on
-    bool freeze_experts_ = false;            ///< STRATA_FREEZE_EXPERTS: the experts' split is frozen
+    bool freeze_experts_ = false;            ///< HYPER_FREEZE_EXPERTS: the experts' split is frozen
                                              ///< for the engine's whole run (see Engine::load())
     bool freeze_experts_asked_ = false;      ///< the env was set: refreeze_experts() puts it back after the
                                              ///< serve VRAM resize lifted it (unfreeze_experts())
@@ -1061,6 +1071,7 @@ protected:
     bool halves_ = false;        ///< the way of the window under way
     float *wlogits_ = nullptr, *h_wlogits_ = nullptr;   ///< a window's logits, token after token: VRAM and pinned
     int cached_ = 0;
+    int cache_experts_ = -1;   ///< experts that have a slot path; -1: no cache was filled (fill_expert_cache())
 
     // device scratch: a layer's input streams, one stream, the normed input, the attention's and the FFN's output
     float *r_ = nullptr, *cur_ = nullptr, *xn_ = nullptr, *ao_ = nullptr, *fo_ = nullptr;
@@ -1108,23 +1119,23 @@ protected:
     std::vector<uint8_t*> stage_more_;            ///< the extra slices, a read's, freed at its end
     std::vector<int> stage_set_il_;               ///< per slice: the il whose list it holds, -1 for none
     std::vector<std::vector<int32_t>> stage_set_ahead_;
-    int stage_kept_ = 0, stage_recopy_ = 0;       ///< STRATA_STAGE_INFO: a read's retained and re-copied rounds
-    int stage_copies_ = 0;                        ///< STRATA_STAGE_INFO: a read's rounds copied into a slice
-    size_t stage_moved_ = 0;                      ///< STRATA_STAGE_INFO: bytes of expert weights the read copied
-    std::vector<uint8_t> stage_seen_;             ///< STRATA_STAGE_INFO: per layer, staged at least once this read
-    int stage_calls_ = 0, stage_groups_ = 0;      ///< STRATA_STAGE_INFO: the last read's calls and groups
+    int stage_kept_ = 0, stage_recopy_ = 0;       ///< HYPER_STAGE_INFO: a read's retained and re-copied rounds
+    int stage_copies_ = 0;                        ///< HYPER_STAGE_INFO: a read's rounds copied into a slice
+    size_t stage_moved_ = 0;                      ///< HYPER_STAGE_INFO: bytes of expert weights the read copied
+    std::vector<uint8_t> stage_seen_;             ///< HYPER_STAGE_INFO: per layer, staged at least once this read
+    int stage_calls_ = 0, stage_groups_ = 0;      ///< HYPER_STAGE_INFO: the last read's calls and groups
     uint8_t* stage_base() const { return stage_at_ ? stage_at_ : stage_; }
     double ahead_ms_ = 0, route_ms_ = 0;          ///< what that layer's copy ahead took, and the card to its routing
     bool shared_ahead_ = false;                   ///< read() runs several calls: each copies ahead, whatever its size
     size_t stage_bytes_ = 0, chunk_bytes_ = 0;
-    bool stage_ab_ = true;                        ///< STRATA_STAGE_AB: the staging path's control arm, read in load()
+    bool stage_ab_ = true;                        ///< HYPER_STAGE_AB: the staging path's control arm, read in load()
     Mapped stage_map_;                            ///< stage_'s VRAM when it can grow for a read (stage_read_mib)
     size_t stage_narrow_ = 0, stage_wide_ = 0;    ///< stage_bytes_ outside a read and inside one
     bool stage_lent_ = false;                     ///< the expert cache has lent the buffer VRAM (widen_stage())
     bool phase_shrunk_ = false;                   ///< a prompt read's shrink_cache() (--phase-swap) is out
     size_t stage_cut_ = 0;                        ///< what the cache gave up for it, which it takes back
     int stage_turn_ = 0;
-    // STRATA_SPLIT_MOE=1: of the experts outside VRAM that a decode call routes to, this share is copied to VRAM
+    // HYPER_SPLIT_MOE=1: of the experts outside VRAM that a decode call routes to, this share is copied to VRAM
     // and computed there beside the CPU's.  Off: the call is what it was (moe()).
     bool split_moe_ = false;          // set in load() from the env, read once
     float split_share_ = 0.5f;        // of host[]'s experts, the card's; rounded down, at least 1 when n_host > 1
@@ -1137,7 +1148,7 @@ protected:
     float* d_split_ = nullptr;        // the lane's down values, kSplitRows * n_embd_ floats
     void* q8_split_ = nullptr;        // the lane's quantized activation, kSplitRows * native_q8_1_bytes(n_ff_exp_)
     std::vector<int32_t> ids_, count_, first_, group_, round_, round_row_;
-    std::vector<int> staged_tiles_;   ///< STRATA_POLY_STAGED_TILES: the rows that end a size class of staged experts
+    std::vector<int> staged_tiles_;   ///< HYPER_STAGED_TILE_KINDS: the rows that end a size class of staged experts
     std::vector<float> route_tmp_;   ///< route()'s scratch, a share for each host thread
     std::vector<float> bias_rl_;     ///< one token's scores with Options::cache_bias added (moe())
     struct Run {
@@ -1172,22 +1183,22 @@ protected:
     static constexpr int kSwapPins = 2;
     uint8_t* swap_pin_[kSwapPins] = {};   ///< the follower's pinned buffers (follow_loop())
     void* swap_pin_ev_[kSwapPins] = {};   ///< each one's last upload
-    // R04: STRATA_EXPERT_PREFETCH=1, inside v2 only.  A fixed pool of pinned buffers, one copy stream and one event
+    // R04: HYPER_EXPERT_PREFETCH=1, inside v2 only.  A fixed pool of pinned buffers, one copy stream and one event
     // each, so several predicted experts are in flight at once and the main stream waits on one only where the
     // expert is read.  prefetch_book_ is the host-testable in-flight set and its release rules
-    // (strata/core/expert_prefetch.hpp).  Off by default: the two rotating buffers above are the path.
+    // (hyper/core/expert_prefetch.hpp).  Off by default: the two rotating buffers above are the path.
     bool prefetch_on_ = false;
     int prefetch_slots_ = 0;         ///< pool entries allocated in start_swaps()
-    uint8_t* prefetch_pin_[strata::core::kPrefetchMaxEntries] = {};
-    void* prefetch_st_[strata::core::kPrefetchMaxEntries] = {};   ///< each entry's own copy stream
-    void* prefetch_ev_[strata::core::kPrefetchMaxEntries] = {};   ///< its last copy has left the pinned buffer
-    static constexpr int kPrefetchTimePairs = 2 * strata::core::kPrefetchMaxEntries;
+    uint8_t* prefetch_pin_[hyper::core::kPrefetchMaxEntries] = {};
+    void* prefetch_st_[hyper::core::kPrefetchMaxEntries] = {};   ///< each entry's own copy stream
+    void* prefetch_ev_[hyper::core::kPrefetchMaxEntries] = {};   ///< its last copy has left the pinned buffer
+    static constexpr int kPrefetchTimePairs = 2 * hyper::core::kPrefetchMaxEntries;
     void* prefetch_w0_[kPrefetchTimePairs] = {};   ///< trace only: recorded before a wait on the main stream
     void* prefetch_w1_[kPrefetchTimePairs] = {};   ///< trace only: recorded after it
     bool prefetch_w_used_[kPrefetchTimePairs] = {};
     int prefetch_w_next_ = 0;
-    bool prefetch_trace_ = false;    ///< STRATA_EXPERT_TRACE=1: measure the wait; off adds no event
-    strata::core::PrefetchBook prefetch_book_;
+    bool prefetch_trace_ = false;    ///< HYPER_EXPERT_TRACE=1: measure the wait; off adds no event
+    hyper::core::PrefetchBook prefetch_book_;
     struct Refill {
         int il, e;
         uint8_t* slot;
@@ -1200,7 +1211,7 @@ protected:
     std::vector<uint8_t> kept_;
     size_t outside_bytes_ = 0;   ///< the routed experts the card does not have, after load()
     void rekeep();
-    /// STRATA_WIN_CHECK: print a hash of the recurrent state (and the rows) after a call, so a window's kept
+    /// HYPER_WIN_CHECK: print a hash of the recurrent state (and the rows) after a call, so a window's kept
     /// rows and a single token's can be compared by position.  Off unless the variable is set; a diagnostic.
     void win_check(const char* where);
     struct FileView {
@@ -1295,7 +1306,7 @@ protected:
     bool pool_quit_ = false;
     std::vector<std::thread> pool_threads_;
     void pool_ahead(int j, int n, size_t part, int k);
-    // STRATA_PREFETCH=1, with no RAM pool: prefetch_ahead() hands the next MoE layer's likeliest experts to a
+    // HYPER_PREFETCH=1, with no RAM pool: prefetch_ahead() hands the next MoE layer's likeliest experts to a
     // thread that reads their bytes through the file cache, so the CPU's read of them finds the pages warm. One
     // job at a time, and a newer one replaces the one not started. Nothing goes into RAM but that thread's one
     // read buffer, which it drops; nothing is locked, and no expert keeps a copy anywhere.
@@ -1322,7 +1333,7 @@ protected:
     std::vector<float> recent_;      ///< per (layer, expert): its uses by written tokens, halved every swap_half_
     /// --expert-policy adaptive: the adaptive residency policy.  It mirrors recent_ and adds the reuse rhythm, the
     /// tiers, the cost of a copy and the thrash damper.  Null with the fixed margin, which is the default.
-    std::unique_ptr<strata::core::ExpertPolicy> policy_;   ///< the adaptive policy's own table, same shape as recent_
+    std::unique_ptr<hyper::core::ExpertPolicy> policy_;   ///< the adaptive policy's own table, same shape as recent_
     // A window's or a step's guesses must not teach the policy: a rejected row is not a written token.  moe() captures
     // the routed experts while the guesses run, spec_hold_ keeps the clock still, and keep()/keep_step() feed exactly
     // the kept rows once.  spec_ids_ is [layer][row][place], -1 where no layer wrote it.
@@ -1331,7 +1342,7 @@ protected:
     bool spec_valid_ = false;        ///< a capture is waiting for keep()/keep_step()
     int spec_rows_ = 0;              ///< rows in the capture
     std::vector<int32_t> spec_ids_;  ///< [layer][row][place] -> expert, sized on first use
-    // STRATA_CARD_ROUTING=1: every 128 card-routed calls, the routing is copied back and folded into the policy once,
+    // HYPER_CARD_ROUTING=1: every 128 card-routed calls, the routing is copied back and folded into the policy once,
     // at the next run()/step(), after its stream sync.
     bool card_route_learn_ = false;  ///< the env is on
     int card_seen_ = 0;              ///< card-routed calls since the load
@@ -1342,10 +1353,10 @@ protected:
     double copy_ms_per_byte_ = 0;    ///< one timed host-to-device expert copy, ms per byte; 0: not measured
     double cost_cpu_ms_seen_ = 0;    ///< stats_.cpu_ms as the last request's cost sample left it
     int64_t cost_cpu_n_seen_ = 0;    ///< stats_.cpu_experts as the last request's cost sample left it
-    // STRATA_MOE_TIME=1: the diagnostic line's pointers into the cumulative counters, once a request.
+    // HYPER_MOE_TIME=1: the diagnostic line's pointers into the cumulative counters, once a request.
     double moe_host_seen_ = 0, moe_launch_seen_ = 0, moe_cpu_seen_ = 0, moe_route_seen_ = 0;
     int64_t moe_launch_n_seen_ = 0, moe_gpu_seen_ = 0, moe_cpu_n_seen_ = 0;
-    // STRATA_EXPERT_CACHE=v2: counters taken at the copy site, because the values swapped_experts and the
+    // HYPER_EXPERT_CACHE=v2: counters taken at the copy site, because the values swapped_experts and the
     // staged totals held were taken at arrival or not at all.  The cache follower thread adds here; the
     // request boundary reads the deltas and feeds ExpertPolicy.  Only ever touched when cache_gen_ >= 2.
     int cache_gen_ = 1;              ///< 1 = v1 (today), 2 = v2 counters; read once from Options at load
@@ -1353,7 +1364,7 @@ protected:
     std::atomic<std::uint64_t> trace_copy_bytes_{0};  ///< bytes those copies moved from host memory
     std::int64_t trace_swaps_seen_ = 0;               ///< the atomic above as the last request left it
     std::uint64_t trace_bytes_seen_ = 0;              ///< and the bytes
-    // The v2 statistical predictors, each switchable for an A/B: STRATA_EXPERT_CACHE_LAYER, _CONTEXT and _PARTNER,
+    // The v2 statistical predictors, each switchable for an A/B: HYPER_EXPERT_CACHE_LAYER, _CONTEXT and _PARTNER,
     // each 0 to turn that one off.  All three are read once at load and only ever used when cache_gen_ >= 2.
     bool pred_layer_ = false;        ///< the cross-layer transition table feeds the prediction channel
     bool pred_context_ = false;      ///< the token-window memory feeds it
@@ -1396,4 +1407,4 @@ protected:
     bool stream_stage_ = false;         ///< opt-in streaming CPU stores into the existing expert upload buffers
 };
 
-}  // namespace strata::poly
+}  // namespace hyper

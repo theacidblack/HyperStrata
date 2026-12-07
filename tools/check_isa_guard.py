@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that no code reachable on an AVX2-only CPU can contain wider-ISA instructions (#795).
 
-PolyStrata compiles a few translation units for AVX-512 (expert.cpp, iq_avx512.cpp) and some for AVX2 + AVX-VNNI
+Hyper compiles a few translation units for AVX-512 (expert.cpp, iq_avx512.cpp) and some for AVX2 + AVX-VNNI
 (q2_avx2.cpp, iq_avx2.cpp); the engine picks them at run time.  Two things go wrong when that is done carelessly,
 and both end in an illegal instruction on the CPU that lacks the feature:
 
@@ -15,7 +15,7 @@ GFNI / SHA instruction, and fails unless the function is one of the kernels mean
 check: internal linkage (anonymous namespace) or a named public kernel entry point below, defined in a wide-ISA
 object file, and not a weak / COMDAT symbol.  MSVC's own auto-vectorizer guard (`cmp [__isa_available], 6`) is accepted.
 
-  Linux : check_isa_guard.py libstrata_kernels_cpu.a  (needs objdump and nm from binutils)
+  Linux : check_isa_guard.py libhyper_kernels_cpu.a  (needs objdump and nm from binutils)
   Windows: check_isa_guard.py EXE --map EXE.map      (link with /MAP; needs `pip install capstone pefile`)
 
 Exit 0 = clean, 1 = a violation, 77 = cannot run here (tools missing; ctest SKIP_RETURN_CODE).
@@ -44,7 +44,7 @@ WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq
 def is_wide_object(obj):
     """True when obj belongs to a WIDE_OBJECTS source.  The object name depends on the toolchain: the Visual
     Studio generator names it after the source stem (expert.obj), Ninja keeps the extension (expert.cpp.obj),
-    GCC makes expert.cpp.o.  The map prefixes the library (strata_kernels_cpu:expert.obj)."""
+    GCC makes expert.cpp.o.  The map prefixes the library (hyper_kernels_cpu:expert.obj)."""
     if not obj:
         return False
     base = re.split(r"[\\/:]", obj)[-1]
@@ -91,7 +91,7 @@ def judge(name, obj, wide_text, guarded, weak, is_elf):
 
 # ---------------------------------------------------------------- ELF
 def run_elf(path):
-    """An archive (libstrata_kernels_cpu.a), an object or a linked binary.  Give it the archive: a linked binary also
+    """An archive (libhyper_kernels_cpu.a), an object or a linked binary.  Give it the archive: a linked binary also
     holds ggml-cpu, which a Linux source build compiles for the build machine (-march=native) on purpose."""
     for tool in ("objdump", "nm"):
         if shutil.which(tool) is None:

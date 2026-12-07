@@ -32,8 +32,8 @@ struct ggml_cuda_gdn_mma_args {
 };
 
 
-#include "strata/kernels/gdn_mma_policy.hpp"
-namespace strata::kernels {
+#include "hyper/kernels/gdn_mma_policy.hpp"
+namespace hyper::kernels {
 GdnMmaPath gdn_mma_device_path(int device, int heads);
 bool gdn_mma_prepare(int device, GdnMmaPath path);
 void gdn_mma_launch(const ggml_cuda_gdn_mma_args& args, GdnMmaPath path, cudaStream_t stream);

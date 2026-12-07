@@ -442,7 +442,7 @@ This table is part of the model. No lookup flag reads it or changes it.
   `R-C-PLE.md` 261-262 is 256 MiB. The constant the unit actually opens with is `kPleDefaultCacheBytes`
   in `qwen4_ple.hpp`: 608 MiB.  The set index is mixed and taken modulo the set count, so the budget is
   not rounded; the older mask over the row's low bits both rounded 256 MiB down to 152 MiB of live cache
-  and collided a bigram row with its trigram neighbours.  `STRATA_QWEN4_PLE_CACHE_MB` overrides it.
+  and collided a bigram row with its trigram neighbours.  `HYPER_QWEN4_PLE_CACHE_MB` overrides it.
 - Multi-sequence batches are refused: the hash uses the two predecessors of one sequence and a token
   shared by two sequences is ambiguous (`R-C-PLE.md` 124-127).
 - Cost verdict: the table cannot be on the decode critical path. 66.7 KiB a token is 2.7-6.7 MB/s and
@@ -570,9 +570,9 @@ against 84% off. The drafter still changes the answer above window 1, so a no-dr
 `--no-draft`.
 
 - Rollback environments, both for a same-binary A/B:
-  - `STRATA_QWEN4_PLE=0` runs block 1 without the per-layer embedding and leaves the rest of the model
+  - `HYPER_QWEN4_PLE=0` runs block 1 without the per-layer embedding and leaves the rest of the model
     alone. Any other value, or unset, keeps the table on (`qwen4.cpp` 157-162).
-  - `STRATA_QWEN4_QSA=0` never runs the indexer, the dense reference. `=1` is the rule: the sparse mask
+  - `HYPER_QWEN4_QSA=0` never runs the indexer, the dense reference. `=1` is the rule: the sparse mask
     above 2048 tokens. `=2` forces the mask at any length, the short-context equivalence A/B. `=3` runs
     the mask kernel with an empty selection, the numeric A/B of the mask against dense attention. Values
     outside 0..3 fall back to 1 (`qwen4.cpp` 102-111).
@@ -591,7 +591,7 @@ against 84% off. The drafter still changes the answer above window 1, so a no-dr
 - Known gaps: the MTP drafter (block 40), vision, the 131072 run, the official archived-prompt test, the
   expert dispatcher, the indexer's per-token cost in a verify window, and the exact per-tensor byte sum
   (`STATUS.md` 56-64; `PERF-EXPERT-CEILING.md` 82-86).
-- The tree also carries inherited Qwen4-family kernels under `include/strata/` and `src/kernels/` for the
+- The tree also carries inherited Qwen4-family kernels under `include/hyper/` and `src/kernels/` for the
   sibling Flash-Next shape (2560 wide, 160-wide heads, 320,001,536 rows, 90-byte rows). They are compiled
   and called from nowhere in `src/hyper/arch/qwen4/` or `src/hyper/shell/`. Their constants are wrong for this file, and the reader was
   re-parameterised rather than reused (`FACTS.md` 180-204; `R-C-PLE.md` 26-40).
@@ -655,5 +655,5 @@ The load reads shard 1 and shard 2 headers, opens the PLE n-gram table without r
 progress bar for it, is a defect, not a state (`R-C-PLE.md` 415-447).
 
 To use q8_0 or fp16 KV, pass `--kv` on the engine command; the lab picker does not offer them. The family
-never lowers the context. To A/B the PLE or the indexer on one binary, set `STRATA_QWEN4_PLE=0` or
-`STRATA_QWEN4_QSA=0..3` as described above.
+never lowers the context. To A/B the PLE or the indexer on one binary, set `HYPER_QWEN4_PLE=0` or
+`HYPER_QWEN4_QSA=0..3` as described above.

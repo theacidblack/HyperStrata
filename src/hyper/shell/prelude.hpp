@@ -1,7 +1,7 @@
 // Shared global-scope prelude for the per-arch translation units.
 //
 // Every header here is external or shell-owned. The engine's own headers are included
-// inside `namespace hs_<arch>` by the wrappers, so their declarations and bodies belong
+// inside `namespace hyper_<arch>` by the wrappers, so their declarations and bodies belong
 // to that engine. This prelude exists to fix the linkage of the few global surfaces an
 // engine still calls: the shell's conversation store, llama.cpp's GDN adapter, the CUDA
 // and ggml APIs, and the platform headers.
@@ -89,6 +89,12 @@
 #undef small
 #include <psapi.h>
 #include <winternl.h>
+// rpcndr.h (pulled in by the SDK headers above, not by windows.h under WIN32_LEAN_AND_MEAN)
+// defines `hyper` as `__int64`; our namespace is hyper.  Undefine it only after the last SDK
+// header that may include rpcndr.h.
+#if defined(hyper)
+#undef hyper
+#endif
 // Every SDK header above still uses the SAL annotation macros `IN`/`OUT` as empty
 // markers, so they must be undefined only after the last one is included: doing it
 // earlier makes nvcc's cudafe++ abort on winternl.h.  An engine kernel declares
@@ -111,23 +117,23 @@
 #include <unistd.h>
 #endif
 
-// The engine kernel surface is per engine: each copy is compiled inside hs_<arch>
+// The engine kernel surface is per engine: each copy is compiled inside hyper_<arch>
 // from its own directory. Nothing below may include a project header that an engine
 // also compiles, or that engine's copy would bind to this declaration instead.
 //
 // Two project surfaces stay global on purpose:
 //  - the conversation store, which belongs to the shell, not to an engine;
 //  - llama.cpp's GDN adapter, third-party code linked once.
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/core/conversation_file.hpp"
-#include "strata/core/conversation_memory.hpp"
-#include "strata/kernels/gdn_mma.hpp"
+#include "hyper/artifact/gguf_reader.hpp"
+#include "hyper/core/conversation_file.hpp"
+#include "hyper/core/conversation_memory.hpp"
+#include "hyper/kernels/gdn_mma.hpp"
 
 // llama.cpp's clip and mtmd surface is a C/C++ API compiled into the mtmd and llama
 // libraries under its real, global names. The namespaced vision.cpp must call those,
 // not namespaced copies, so the headers are included here at global scope. The engine
 // includes them again inside its namespace; the include guards make that a no-op.
-#if defined(STRATA_ENABLE_VISION)
+#if defined(HYPER_ENABLE_VISION)
 #include "clip.h"
 #include "clip-impl.h"
 #include "ggml-cpu.h"

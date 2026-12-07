@@ -3,14 +3,15 @@
 #include "qwen35.hpp"
 
 #include "q35_scratch_arena.hpp"
+#include "metadata_gates.hpp"
 
 #include "attention/fattn.hpp"
 
 #include "runtime/runtime.hpp"
-#include "strata/hyper/fwht.hpp"
-#include "strata/hyper/kernels.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#ifdef STRATA_POLY_GDN_MMA
+#include "hyper/hyper/fwht.hpp"
+#include "hyper/hyper/kernels.hpp"
+#include "hyper/kernels/native_mmvq.hpp"
+#ifdef HYPER_GDN_MMA
 #include "kernels/gdn_mma.hpp"
 #endif
 
@@ -23,7 +24,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace strata::poly {
+namespace hyper {
 namespace {
 
 constexpr int kConv = 4;   // what conv4_silu is written for; checked at load
@@ -70,6 +71,11 @@ void Qwen35::load_geometry() {
                                  "this model has " + std::to_string(n_kv_ * head_dim_) + " values and head_dim " +
                                  std::to_string(head_dim_));
     const MetaValue* rot = find("rope.dimension_count");
+    // Absent, the rotary would turn every value of a head; say the assumed width rather than default silently.
+    {
+        const RopeGate g = gate_rope(rot != nullptr, head_dim_, gg_->get("general.architecture")->s);
+        if (!g.line.empty()) std::fprintf(stderr, "hyper: %s\n", g.line.c_str());
+    }
     n_rot_ = rot ? (int) rot->u : head_dim_;
     s_dim_ = shape_i("ssm.state_size");
     k_heads_ = shape_i("ssm.group_count");
@@ -91,15 +97,15 @@ void Qwen35::load_geometry() {
     // Clover reads no pictures and its file has no sections: every pair turns by the position, as a text token's do.
     clover_ = gg_->get("general.architecture")->s == "clover_moe";
     // ssm_a is a decay rate (-exp(A_log), llama.cpp's converter) or A_log itself (Clover).  No metadata key names
-    // the convention, so the arch is only an assumption; STRATA_SSM_A_SIGN (normal / flipped) overrides it.
+    // the convention, so the arch is only an assumption; HYPER_SSM_A_SIGN (normal / flipped) overrides it.
     ssm_a_flipped_ = clover_;
-    if (const char* sign = std::getenv("STRATA_SSM_A_SIGN"); sign && *sign) {
+    if (const char* sign = std::getenv("HYPER_SSM_A_SIGN"); sign && *sign) {
         if (std::strcmp(sign, "flipped") == 0) ssm_a_flipped_ = true;
         else if (std::strcmp(sign, "normal") == 0) ssm_a_flipped_ = false;
-        else throw std::runtime_error(std::string("STRATA_SSM_A_SIGN is 'normal' or 'flipped', not '") + sign + "'");
+        else throw std::runtime_error(std::string("HYPER_SSM_A_SIGN is 'normal' or 'flipped', not '") + sign + "'");
     }
     std::fprintf(stderr, "hyper: %s: ssm_a is read as %s (assumed from the arch '%s'; no metadata key names the "
-                         "convention, STRATA_SSM_A_SIGN=normal|flipped overrides it)\n", opt_.model.c_str(),
+                         "convention, HYPER_SSM_A_SIGN=normal|flipped overrides it)\n", opt_.model.c_str(),
                  ssm_a_flipped_ ? "A_log, negated and exponentiated at load" : "the decay rate, used as stored",
                  clover_ ? "clover_moe" : "qwen35moe");
     if (clover_) {
@@ -256,7 +262,7 @@ void Qwen35::assign_scratch() {
         const std::array<size_t, 7> attention = {
             2 * heads, heads, kv, kv, kv, heads,
             rows_ >= kStageRows ? heads + heads / 2 + 1 + 3 * n * n_head_ : 0};
-        const auto layout = poly_scratch::plan(recurrent, attention);
+        const auto layout = hyper_scratch::plan(recurrent, attention);
         float* arena = fbuf(layout.total);
         auto at = [&](size_t offset) { return arena != nullptr ? arena + offset : nullptr; };
         proj_ = at(layout.a[0]);
@@ -297,15 +303,15 @@ void Qwen35::assign_scratch() {
         }
     }
     if (gdn_mma_.initialize([&] {
-#ifdef STRATA_POLY_GDN_MMA
+#ifdef HYPER_GDN_MMA
             return gdn_mma_available(s_dim_, v_heads_, k_heads_);
 #else
             return false;
 #endif
         })) {
-        std::fprintf(stderr, "hyper: STRATA_GDN_MMA: %s\n",
+        std::fprintf(stderr, "hyper: HYPER_GDN_MMA: %s\n",
                      gdn_mma_.enabled() ? "prefill through chunked GDN MMA; decode and snapshots unchanged"
-#ifdef STRATA_POLY_GDN_MMA
+#ifdef HYPER_GDN_MMA
                                         : "unchanged (unsupported shape, architecture or shared memory)"
 #else
                                         : "unchanged (requires a CUDA build)"
@@ -313,39 +319,39 @@ void Qwen35::assign_scratch() {
         );
     }
     // A prompt batch through llama.cpp's flash-attention kernel, in score_ (fattn.hpp), wherever it fits (Ampere or
-    // later, heads of 256): on unless STRATA_FATTN=0.  At 100K of context on an RTX PRO 6000 held to 12 GB, Qwen3.6
+    // later, heads of 256): on unless HYPER_FATTN=0.  At 100K of context on an RTX PRO 6000 held to 12 GB, Qwen3.6
     // read 8,210 tokens/s instead of 5,837; the answers part from the old path's at near-ties.  A card it does not fit
-    // keeps the old path without a word, unless STRATA_FATTN=1 asked for it.
-    const char* fa = std::getenv("STRATA_FATTN");
+    // keeps the old path without a word, unless HYPER_FATTN=1 asked for it.
+    const char* fa = std::getenv("HYPER_FATTN");
     if (rows_ >= kStageRows && !(fa && std::atoi(fa) == 0) && !fattn_) {   // assign_scratch() runs twice: say it once
         fattn_ = fattn_fits(head_dim_, n_head_, n_kv_, rows_, (size_t) chunk_ * n_head_ * opt_.max_context);
         if (fattn_ || (fa && std::atoi(fa) == 1))
-            std::fprintf(stderr, "hyper: STRATA_FATTN: prompt attention %s\n",
-                         fattn_ ? "through llama.cpp's flash-attention kernel (STRATA_FATTN=0 turns it off)"
+            std::fprintf(stderr, "hyper: HYPER_FATTN: prompt attention %s\n",
+                         fattn_ ? "through llama.cpp's flash-attention kernel (HYPER_FATTN=0 turns it off)"
                                 : "unchanged (no kernel for it on this card, or --prompt-batch too large for the scratch)");
         // A q4_0 cache, the shipped one, takes the same kernel through fattn_q4(), which reads its rows the way the
         // decode kernel does (fdec_q4).  On by default: without it the prompt pays attend_batch()'s dequant and
-        // cuBLAS, the path the flash kernel replaced for q8_0.  STRATA_FATTN_Q4=0 keeps that path for an A/B and
+        // cuBLAS, the path the flash kernel replaced for q8_0.  HYPER_FATTN_Q4=0 keeps that path for an A/B and
         // for a rollback without a rebuild.  Read here, with the rest, so a call does no lookup.
-        const char* fq = fattn_ ? std::getenv("STRATA_FATTN_Q4") : nullptr;
+        const char* fq = fattn_ ? std::getenv("HYPER_FATTN_Q4") : nullptr;
         if (fattn_) {
             fattn_q4_ = !(fq && std::atoi(fq) == 0);
-            std::fprintf(stderr, "hyper: STRATA_FATTN_Q4: a q4_0 prompt batch %s\n",
-                         fattn_q4_ ? "through the flash-attention kernel (STRATA_FATTN_Q4=0 keeps attend_batch())"
-                                   : "through attend_batch() (STRATA_FATTN_Q4=0)");
+            std::fprintf(stderr, "hyper: HYPER_FATTN_Q4: a q4_0 prompt batch %s\n",
+                         fattn_q4_ ? "through the flash-attention kernel (HYPER_FATTN_Q4=0 keeps attend_batch())"
+                                   : "through attend_batch() (HYPER_FATTN_Q4=0)");
         }
     }
     // A few tokens' attention through fdec_q8() / fdec_f16(), in score_ (fattn.hpp), wherever it fits: on unless
-    // STRATA_FDEC=0, from 4,096 positions of context, below which its kernel was the slower one (docs/DETAILS.md);
-    // STRATA_FDEC=1 from the first position, as the opt-in was.  At 100K Qwen3.6 wrote 230 tokens/s instead of 106.
-    const char* fd = std::getenv("STRATA_FDEC");
+    // HYPER_FDEC=0, from 4,096 positions of context, below which its kernel was the slower one (docs/DETAILS.md);
+    // HYPER_FDEC=1 from the first position, as the opt-in was.  At 100K Qwen3.6 wrote 230 tokens/s instead of 106.
+    const char* fd = std::getenv("HYPER_FDEC");
     if (!(fd && std::atoi(fd) == 0) && !fdec_) {
         fdec_ = fdec_fits(head_dim_, n_head_, n_kv_, (int) opt_.max_context, (size_t) chunk_ * n_head_ * opt_.max_context);
         fdec_from_ = fd && std::atoi(fd) == 1 ? 0 : 4096;
         if (fdec_ || (fd && std::atoi(fd) == 1))
-            std::fprintf(stderr, "hyper: STRATA_FDEC: decode attention %s\n",
+            std::fprintf(stderr, "hyper: HYPER_FDEC: decode attention %s\n",
                          !fdec_ ? "unchanged (no kernel for it on this card)"
-                         : fdec_from_ ? "through the tensor-core decode kernel from 4,096 tokens of context (STRATA_FDEC=0 "
+                         : fdec_from_ ? "through the tensor-core decode kernel from 4,096 tokens of context (HYPER_FDEC=0 "
                                         "turns it off)"
                                       : "through the tensor-core decode kernel");
     }
@@ -510,7 +516,7 @@ void Qwen35::gdn(Block& B, int n) {
     } else {
         conv4_silu(proj_, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
                    snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_);
-#ifdef STRATA_POLY_GDN_MMA
+#ifdef HYPER_GDN_MMA
         if (!(gdn_mma_.enabled() && !recording_ && gdn_mma_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_,
                                           s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0)))
 #endif
@@ -980,4 +986,4 @@ void Qwen35::moe_shared(const Layer& L, int il, int n) {
 void Qwen35::block_attend(int64_t pos, int n) { attn(blocks_[(size_t) n_layer_], pos, n); }
 void Qwen35::block_rows(int64_t pos, int n) { attn_store(blocks_[(size_t) n_layer_], pos, n); }
 
-}  // namespace strata::poly
+}  // namespace hyper

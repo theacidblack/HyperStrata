@@ -17,19 +17,19 @@
 // silently mis-sized.
 //
 // Q6_K (14) is present in all three surfaces in BOTH build modes: iq_row_bytes, native_mmvq and
-// slots_kind accept 14 unconditionally, and STRATA_Q6K_EXPERTS only adds the grouped expert
+// slots_kind accept 14 unconditionally, and HYPER_Q6K_EXPERTS only adds the grouped expert
 // kernels (gu_qk/d_qk).  So this test needs no flag and asserts the same thing in either build.
 //
 // Needs no card and no CUDA context.
 
-#include "strata/kernels/iq_kernels.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "hyper/kernels/iq_kernels.hpp"
+#include "hyper/kernels/native_mmvq.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 
-using namespace strata::kernels;
+using namespace hyper::kernels;
 
 namespace {
 
@@ -49,8 +49,8 @@ struct Sized {
 
 const Sized kSized[] = {
     {2, 32},  {3, 32},  {6, 32},  {7, 32},  {8, 32},  {10, 256}, {11, 256},
-    {12, 256}, {13, 256}, {14, 256}, {16, 256}, {17, 256}, {18, 256}, {20, 32},
-    {21, 256}, {22, 256}, {23, 256}, {29, 256}, {30, 1},   {39, 32},  {40, 64},
+    {12, 256}, {13, 256}, {14, 256}, {16, 256}, {17, 256}, {18, 256}, {19, 256},
+    {20, 32}, {21, 256}, {22, 256}, {23, 256}, {29, 256}, {30, 1},   {39, 32},  {40, 64},
     {42, 64},
 };
 
@@ -60,13 +60,22 @@ const Sized* find_sized(int type) {
     return nullptr;
 }
 
-// The types native_mmvq() forwards to iq_mmvq(); their iq_mmvq row is STRATA_MMVQ_FMTS in
+// The types native_mmvq() forwards to iq_mmvq(); their iq_mmvq row is HYPER_MMVQ_FMTS in
 // iq_kernels.cu.  The other router types have a kernel of native_mmvq.cu's own, so iq_mmvq is
 // never asked for them (Q2_K and MXFP4 included).
 bool iq_routed(int type) {
-    return type == 7 || type == 16 || type == 17 || type == 18 || type == 21 || type == 22 ||
-           type == 29 || type == 40;
+    return type == 7 || type == 16 || type == 17 || type == 18 || type == 19 || type == 21 ||
+           type == 22 || type == 29 || type == 40;
 }
+
+// ggml-common.h (pinned checkout), the struct and its static_assert:
+//   typedef struct { ggml_half d; uint8_t qs[QK_K/8]; uint16_t qh[QK_K/32]; } block_iq1_s;
+//   static_assert(sizeof(block_iq1_s) == sizeof(ggml_half) + QK_K/8 + QK_K/16, ...)
+// ggml_half is 2 bytes, so a block is 2 + 32 + 16 = 50 bytes for 256 values.  qh is an array of
+// uint16_t[QK_K/32] = 8 halves, i.e. QK_K/16 bytes - not QK_K/8.  This mirrors the assert instead of
+// restating a literal, so the test cannot drift from the header the kernels are compiled against.
+constexpr int QK_K = 256;
+constexpr size_t sizeof_block_iq1_s() { return 2 + QK_K / 8 + QK_K / 16; }
 
 }  // namespace
 
@@ -122,6 +131,23 @@ int main() {
           (long long) iq_row_bytes(10, 256), 84);
     check(iq_row_bytes(39, 32) == 17, "MXFP4 row is not 17 bytes per 32 values", 39,
           (long long) iq_row_bytes(39, 32), 17);
+
+    // IQ1_S (19) is native: sizeof(block_iq1_s) = a half + QK_K/8 qs + QK_K/16 bytes of qh
+    // (qh is uint16_t[QK_K/32], i.e. 8 halves) = 2 + 32 + 16 = 50, which is ggml's own static_assert.
+    // The row is written as sizeof(block_iq1_s); these assertions are what would catch a literal or a
+    // wrong divisor slipping in, and they pin the exact byte count as well.
+    check(native_mmvq_supported(19), "IQ1_S is not kept native", 19, (long long) native_mmvq_supported(19), 1);
+    check(native_mmvq_ids_supported(19), "IQ1_S has no slots_kind row", 19,
+          (long long) native_mmvq_ids_supported(19), 1);
+    check(iq_supported(19), "IQ1_S has no iq dequant row", 19, (long long) iq_supported(19), 1);
+    check(iq_row_bytes(19, QK_K) == sizeof_block_iq1_s(), "IQ1_S row is not sizeof(block_iq1_s)", 19,
+          (long long) iq_row_bytes(19, QK_K), (long long) sizeof_block_iq1_s());
+    check(iq_row_bytes(19, 4 * QK_K) == 4 * sizeof_block_iq1_s(), "IQ1_S row does not scale by whole blocks", 19,
+          (long long) iq_row_bytes(19, 4 * QK_K), (long long) (4 * sizeof_block_iq1_s()));
+    check(iq_row_bytes(19, 256) == 50, "IQ1_S row is not 50 bytes per 256 values", 19,
+          (long long) iq_row_bytes(19, 256), 50);
+    check(native_mmvq_weight_bytes(19, 256, 1) == 50, "IQ1_S weight bytes disagree with its row", 19,
+          (long long) native_mmvq_weight_bytes(19, 256, 1), 50);
 
     // Q4_1 stays native: all four surfaces agree.
     check(native_mmvq_supported(3), "Q4_1 is not kept native", 3,

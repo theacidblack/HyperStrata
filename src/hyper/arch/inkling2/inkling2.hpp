@@ -17,7 +17,7 @@
 #include "runtime/engine.hpp"
 #include "model/inkling2_kernels.hpp"
 
-namespace strata::poly {
+namespace hyper {
 
 class Inkling2 final : public Engine {
 public:
@@ -233,4 +233,4 @@ private:
     bool root_layout_ = false; ///< the official `inkling2` root file: block_count counts slots, names differ
 };
 
-}  // namespace strata::poly
+}  // namespace hyper

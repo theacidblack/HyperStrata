@@ -14,10 +14,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from . import discovery
 from .gguf import GgufHeader, quant_from_name, read_header
 
-CTX_MIN = 131072
-CTX_MAX = 262144
 DRAFT_MAX_BYTES = 200 * 1024 * 1024
 DRAFT_MAX_SHARE = 0.25
 
@@ -196,8 +195,6 @@ _REFUSED = {arch: why for family in FAMILIES for arch, why in family.refused.ite
 _SKIP_NAME_RE = re.compile(
     r"(?i)(^mmproj|mmproj-|dspark|-(?!00001)\d{5}-of-|\.part$)"
 )
-_DRAFT_MARK_RE = re.compile(r"(?i)(^|[^a-z])(mtp|draft|dspark|dflash)([^a-z]|$)")
-_DRAFT_TOKEN_SKIP = re.compile(r"^(gguf|mtp|ud|q[0-9]|of|draft|dflash|dspark)$")
 
 
 def family_for_arch(arch: str) -> Family | None:
@@ -218,6 +215,23 @@ def family_for_name(name: str) -> str:
         for pattern, key in family.guess:
             if re.search(pattern, name or ""):
                 return key
+    return ""
+
+
+LOOP_ARCH = "inkling2_loop"
+
+
+def loop_problem(header: GgufHeader) -> str:
+    """Why the 24-layer loop file is not a launcher, else "".
+
+    It is the same family for a file listing, but a launcher made from it
+    would run a different model than the Inkling 2 row it claims.
+    """
+    if str(header.arch or "") == LOOP_ARCH and int(header.layers or 0) == 24:
+        return (
+            "the 24-layer loop file is a different model; pair the Inkling 2 "
+            "file that carries its own loop layout"
+        )
     return ""
 
 
@@ -308,6 +322,10 @@ def model_state(row: dict[str, Any], header: GgufHeader | None = None) -> ModelS
     header = header or header_for(gguf)
     if not header.readable:
         return ModelState("not ready", header.reason or "the file has no readable GGUF header")
+    # The 24-layer loop file is refused when it would become a launcher (see
+    # launcher_row, launcher_from_file, scan_folder and gguf_file).  A row that
+    # already exists is the same Inkling 2 family in its loop layout, so it is
+    # ready and runnable; readiness never re-applies the import gate.
     if header.arch in _REFUSED:
         return ModelState("not ready", _REFUSED[header.arch])
     family = family_for_arch(header.arch)
@@ -320,6 +338,29 @@ def model_state(row: dict[str, Any], header: GgufHeader | None = None) -> ModelS
     if problem:
         return ModelState("not ready", problem)
     return ModelState("ready")
+
+
+def quick_state(row: dict[str, Any]) -> ModelState | None:
+    """The state a row already proves without reading its GGUF header.
+
+    A missing file, an empty file field and an architecture the row itself
+    names as refused are known from a cheap stat and the row.  None means the
+    answer needs the header, so a worker must read it.
+    """
+    gguf = str(row.get("gguf") or "")
+    if not gguf or not Path(gguf).is_file():
+        return model_state(row)
+    arch = str(row.get("arch") or "").strip()
+    if arch:
+        if arch in _REFUSED:
+            return ModelState("not ready", _REFUSED[arch])
+        family = family_for_arch(arch)
+        if family is None or arch not in _SCAN_ARCHS:
+            return ModelState(
+                "not ready",
+                f"the {arch or 'unknown'} architecture is not one of the four families",
+            )
+    return None
 
 
 _SHARD_RE = re.compile(
@@ -489,6 +530,9 @@ def launcher_row(
     family = family_for_arch(header.arch)
     if family is None:
         raise ValueError(f"the {header.arch} architecture is not supported")
+    loop = loop_problem(header)
+    if loop:
+        raise ValueError(loop)
     problem = serve_problem(header, family)
     if problem:
         raise ValueError(problem)
@@ -498,10 +542,8 @@ def launcher_row(
     preset = preset_service.default_preset(lab, family.key)
     if preset:
         preset_service.apply_preset(row, preset)
-    # The arch preset is the working context (131072).  A file's own stated
-    # limit may only lower it if the file cannot hold that much; it never
-    # raises it, or a new launcher would silently start at the file's 256K
-    # maximum instead of the preset the owner chose.
+    # The preset is the working context; a file's own stated limit may only
+    # lower it.  A file below the floor still starts at 131072.
     if header.context:
         stated = max(CTX_MIN, min(int(header.context), CTX_MAX))
         row["ctx"] = min(int(row.get("ctx") or CTX_MIN), stated)
@@ -537,6 +579,9 @@ def launcher_from_file(lab: Any, path: str) -> tuple[dict[str, Any] | None, str]
     family = family_for_arch(header.arch)
     if family is None or header.arch not in _SCAN_ARCHS:
         return None, f"the {header.arch or 'unknown'} architecture is not one of the four families"
+    loop = loop_problem(header)
+    if loop:
+        return None, loop
     problem = serve_problem(header, family)
     if problem:
         return None, problem
@@ -553,6 +598,7 @@ class ScanResult:
     unreadable: int = 0
     status: str = ""
     error: str = ""
+    cancelled: bool = False
 
     @property
     def ok(self) -> bool:
@@ -566,6 +612,8 @@ class ScanResult:
             return self.status or "no folder"
         if not Path(self.folder).is_dir():
             return f"the folder is not there: {self.folder}"
+        if self.cancelled:
+            return f"scan cancelled in {Path(self.folder).name}; nothing new was saved"
         if self.found == 0:
             return f"no model files in {self.folder}"
         return (
@@ -581,7 +629,15 @@ def write_failed(result: Any) -> str:
     return str(getattr(result, "message", "") or "the model list was not written")
 
 
-def scan_folder(lab: Any, folder: str, add: bool = True) -> ScanResult:
+def scan_folder(
+    lab: Any, folder: str, add: bool = True, cancel: Any = None
+) -> ScanResult:
+    """Add every supported file in one folder; ``cancel`` stops between files.
+
+    ``cancel`` is anything with ``is_set()`` (a ``threading.Event``).  A
+    cancelled scan writes nothing: the rows it had read stay out of the
+    catalog so a stop never leaves a half scan saved.
+    """
     lab = _lab(lab)
     root = Path(folder or "").expanduser()
     if not root.is_dir():
@@ -594,11 +650,15 @@ def scan_folder(lab: Any, folder: str, add: bool = True) -> ScanResult:
     skipped: list[tuple[str, str]] = []
     unreadable = 0
     found = 0
+    cancelled = False
     try:
         files = sorted(root.rglob("*.gguf"))
     except OSError:
         return ScanResult(folder=str(root), status="the folder cannot be read")
     for path in files:
+        if cancel is not None and cancel.is_set():
+            cancelled = True
+            break
         if not path.is_file():
             continue
         found += 1
@@ -609,6 +669,10 @@ def scan_folder(lab: Any, folder: str, add: bool = True) -> ScanResult:
         if not header.readable:
             unreadable += 1
             skipped.append((str(path), header.reason or "no GGUF header"))
+            continue
+        loop = loop_problem(header)
+        if loop:
+            skipped.append((str(path), loop))
             continue
         if header.arch in _REFUSED:
             skipped.append((str(path), _REFUSED[header.arch]))
@@ -633,7 +697,7 @@ def scan_folder(lab: Any, folder: str, add: bool = True) -> ScanResult:
         added.append(row)
         known.add(key)
     error = ""
-    if add and added:
+    if add and added and not cancelled:
         try:
             saved = save_rows(lab, rows)
         except Exception as exc:  # noqa: BLE001 - one sentence, never a traceback
@@ -643,14 +707,21 @@ def scan_folder(lab: Any, folder: str, add: bool = True) -> ScanResult:
         if error:
             # Nothing reached the catalog: do not claim a single row.
             added = []
+    if cancelled:
+        added = []
     return ScanResult(
         folder=str(root),
         found=found,
         added=added,
         skipped=skipped,
         unreadable=unreadable,
-        status=f"found {found} model file(s) in {root.name}",
+        status=(
+            f"scan cancelled in {root.name}"
+            if cancelled
+            else f"found {found} model file(s) in {root.name}"
+        ),
         error=error,
+        cancelled=cancelled,
     )
 
 
@@ -845,8 +916,13 @@ def model_roots(lab: Any = None) -> list[str]:
     return out
 
 
-def gguf_file(path: str) -> GgufFile | None:
-    """One file with the family gate and the refusal reason, else None."""
+def gguf_file(path: str, launcher: bool = False) -> GgufFile | None:
+    """One file with the family gate and the refusal reason, else None.
+
+    ``launcher=True`` applies the rules that only matter when the file will
+    become a launcher row (the 24-layer loop file); a file listing keeps
+    showing it as the same family.
+    """
     target = Path(str(path or "")).expanduser()
     if not str(path or "") or not target.is_file():
         return None
@@ -861,6 +937,17 @@ def gguf_file(path: str) -> GgufFile | None:
             "",
             False,
             header.reason or "the file has no readable GGUF header",
+        )
+    loop = loop_problem(header) if launcher else ""
+    if loop:
+        return GgufFile(
+            str(target),
+            target.name,
+            size,
+            family_for_arch(header.arch).key if family_for_arch(header.arch) else "",
+            header.arch,
+            False,
+            loop,
         )
     refused = _REFUSED.get(header.arch)
     family = family_for_arch(header.arch)
@@ -910,7 +997,7 @@ def discovered_files(lab: Any = None) -> list[GgufFile]:
     for path in sorted(targets.values(), key=lambda item: str(item).lower()):
         if GGUF_SKIP_RE.search(path.name):
             continue
-        item = gguf_file(str(path))
+        item = gguf_file(str(path), launcher=True)
         if item is not None:
             out.append(item)
     out.sort(key=lambda item: (item.family_text.lower(), item.name.lower()))
@@ -945,379 +1032,28 @@ def auto_launchers(
 
 
 # --------------------------------------------------------------------------
-# Editor fields: exact order and groups from the UX spec
+# Editor fields (implemented in editor_fields, re-exported here)
 # --------------------------------------------------------------------------
-@dataclass(frozen=True)
-class Field:
-    key: str
-    label: str
-    group: str
-    kind: str = "text"
-    step: float = 0
-    minimum: float | None = None
-    maximum: float | None = None
-
-
-EDITOR_FIELDS: tuple[Field, ...] = (
-    Field("name", "name", "MODEL"),
-    Field("gguf", "GGUF file", "MODEL", "path"),
-    Field("family", "family", "", "choice"),
-    Field("vision", "pictures", "", "switch"),
-    Field("mmproj", "mmproj file", "", "path"),
-    Field("ctx", "context", "CONTEXT", "int", 4096, CTX_MIN, CTX_MAX),
-    Field("threads", "threads", "", "int", 1, 1, 64),
-    Field("batch", "prefill batch (tokens)", "", "int", 128, 128, 4096),
-    Field("window", "window", "", "int", 1, 1, 4096),
-    Field("tail_skip", "tail skip", "", "int", 1, 0, 64),
-    Field("swaps", "decode expert swaps", "", "int", 8, 0, 1024),
-    Field("stage_read_mib", "prefill stage MiB", "", "int", 128, 0, 65536),
-    Field("stage_mib", "decode stage MiB", "", "int", 32, 0, 65536),
-    Field("phase_prefill", "swap: prefill free MiB", "", "int", 128, 0, 65536),
-    Field("phase_decode", "swap: decode free MiB", "", "int", 128, 0, 65536),
-    Field("kv", "KV cache", "", "choice"),
-    Field("kv_whole", "KV whole", "", "switch"),
-    Field("kv_rotate", "KV rotate", "", "switch"),
-    Field("draft", "draft block", "DRAFT", "switch"),
-    Field("mtp", "MTP block", "MTP", "switch"),
-    Field("mtp_guesses", "MTP guesses", "", "int", 1, 0, 7),
-    Field("ngram", "n-gram drafter", "NGRAM", "switch"),
-    Field("ngram_guesses", "n-gram guesses", "", "int", 1, 0, 7),
-    Field("ngram_match", "n-gram match", "", "int", 1, 0, 8),
-    Field("draft_vocab", "draft vocab", "", "int", 4096, 0, 262144),
-    Field("draft_model", "draft file", "DRAFT HEAD", "path"),
-    Field("batch_mtp", "batch MTP", "ADVANCED", "switch"),
-    Field("temp", "temperature", "SAMPLING", "float", 0.05, 0, 2),
-    Field("top_p", "top_p", "", "float", 0.05, 0, 1),
-    Field("top_k", "top_k", "", "int", 1, 0, 1000),
-    Field("min_p", "min_p", "", "float", 0.01, 0, 1),
-    Field("presence", "presence", "", "float", 0.1, -2, 2),
-    Field("preserve_thinking", "preserve thinking", "", "switch"),
-    Field("ram_experts", "RAM experts (auto)", "", "text"),
-    Field("vram_reserve", "VRAM reserve MiB", "", "text"),
-    Field("port", "port", "", "int", 1, 1024, 65535),
+from .editor_fields import (  # noqa: F401 - the public names stay on models
+    CTX_MAX,
+    CTX_MIN,
+    EDITOR_FIELDS,
+    FIELD_HELP,
+    EditorRow,
+    Field,
+    _flag,
+    _float_value,
+    _int_value,
+    adjust_field,
+    editor_rows,
+    family_of_row,
+    field_availability,
+    field_label,
+    field_spec,
+    field_value,
+    is_on,
+    set_field,
 )
-
-FIELD_HELP = {
-    "name": "the launcher's name in both lists; save renames it",
-    "gguf": "the model file this launcher runs",
-    "family": "sets the preset, the KV list and the draft policy",
-    "vision": "on adds the picture encoder; needs an mmproj file",
-    "mmproj": "the picture encoder file; needed when pictures are on",
-    "ctx": "tokens the model can hold; 131072 is the floor, step 4096",
-    "threads": "CPU threads for the expert work; auto fits the card",
-    "batch": "prompt batch size; 1024 is the tested value",
-    "window": "the most tokens that go through the model at once",
-    "tail_skip": "experts a window ranks past N are left out",
-    "swaps": "experts on their way into VRAM during an answer",
-    "stage_read_mib": "VRAM a prompt read's staging buffer may grow to",
-    "stage_mib": "VRAM an answer's staging buffer holds",
-    "phase_prefill": "free VRAM the cache gives up during a read",
-    "phase_decode": "free VRAM left when the cache fills back",
-    "kv": "q4_0 is the standard; q8_0 and fp16 use more VRAM",
-    "kv_whole": "load the whole KV cache at start; off grows it",
-    "kv_rotate": "rotate KV heads so q4_0 keeps more of them",
-    "draft": "the master switch for every drafter",
-    "mtp": "the model's own MTP block as a drafter",
-    "mtp_guesses": "tokens the MTP block guesses each round",
-    "ngram": "the suffix or n-gram lookup drafter",
-    "ngram_guesses": "tokens the n-gram drafter guesses each round",
-    "ngram_match": "shortest repeat the n-gram drafter trusts; 0 is never",
-    "draft_vocab": "the block guesses among the first N ids",
-    "draft_model": "a separate small model that proposes tokens",
-    "batch_mtp": "with a batch: each answer checks its own guess",
-    "temp": "sampling temperature",
-    "top_p": "nucleus cut",
-    "top_k": "top-k cut",
-    "min_p": "minimum probability",
-    "presence": "presence penalty",
-    "preserve_thinking": "keep an earlier turn's thinking in the prompt",
-    "ram_experts": "expert memory kept in RAM; auto keeps the most used",
-    "vram_reserve": "VRAM left free for the desktop, in MiB",
-    "port": "the server port; 8080 is the lab port",
-}
-
-
-def _flag(row: dict[str, Any], key: str) -> bool:
-    value = row.get(key)
-    if isinstance(value, bool):
-        return value
-    return str(value or "").strip().lower() in ("on", "true", "1", "yes")
-
-
-def is_on(row: dict[str, Any], key: str) -> bool:
-    """Public switch reading for the pages."""
-    return _flag(row, key)
-
-
-def field_label(row: dict[str, Any], spec: Field) -> str:
-    family = family_for_key(str(row.get("family") or "")) or family_for_arch(
-        str(row.get("arch") or "")
-    )
-    if spec.key == "draft" and family and family.key == "inkling2":
-        return "draft on"
-    return spec.label
-
-
-def field_value(row: dict[str, Any], spec: Field) -> str:
-    key = spec.key
-    if spec.kind == "switch":
-        return "on" if _flag(row, key) else "off"
-    value = row.get(key, "")
-    if value in (None, ""):
-        return "-"
-    if spec.kind == "int":
-        return str(int(float(value))) if _is_number(value) else str(value)
-    if spec.kind == "float":
-        return f"{float(value):g}" if _is_number(value) else str(value)
-    return str(value)
-
-
-def _is_number(value: Any) -> bool:
-    try:
-        float(value)
-        return True
-    except (TypeError, ValueError):
-        return False
-
-
-def family_of_row(row: dict[str, Any]) -> Family | None:
-    return family_for_key(str(row.get("family") or "")) or family_for_arch(
-        str(row.get("arch") or "")
-    )
-
-
-def field_availability(row: dict[str, Any], key: str) -> tuple[bool, str]:
-    """Why one editor row is n/a for this model, else (True, "")."""
-    family = family_of_row(row)
-    header = header_for(str(row.get("gguf") or ""))
-    nextn = header.nextn if header.readable else int(row.get("nextn") or 0)
-    draft_file = str(row.get("draft_model") or "")
-    arch = str(row.get("arch") or header.arch or "")
-    vision_arch = bool(family and family.vision and arch not in NO_VISION_ARCHS)
-    if key in ("vision", "mmproj") and not vision_arch:
-        if family and not family.vision:
-            return False, f"the {family.display} family runs text only"
-        return False, "the clover_moe architecture runs text only"
-    if key == "vision" and not str(row.get("mmproj") or ""):
-        return False, "no picture projector (mmproj) is paired with this file"
-    if key == "draft":
-        if family is None:
-            return False, "this file's family is unknown, so no drafter is offered"
-        if "file" not in family.draft:
-            return False, f"{family.display} has no separate draft head"
-        if not draft_file:
-            return False, "choose a draft file first; the draft head needs one"
-        return True, ""
-    if key == "draft_model":
-        if family is None:
-            return False, "this file's family is unknown, so no drafter is offered"
-        if "file" not in family.draft:
-            if family.key == "flint":
-                return False, "the Flint family has no draft head"
-            return False, "this family has no separate draft head"
-        if family.key == "inkling2" and str(row.get("kv") or "q4_0") != "q4_0":
-            return False, "Inkling 2 drafts only with q4_0; set the KV cache to q4_0 first"
-        return True, ""
-    if key == "draft_vocab":
-        if family is None:
-            return False, "no family is set"
-        if family.key == "flint":
-            return False, "the Flint family has no draft"
-        if "mtp" in family.draft and nextn > 0:
-            return True, ""
-        if "file" in family.draft and draft_file:
-            return True, ""
-        return False, "no MTP block and no draft file is set"
-    if key == "batch_mtp":
-        if family is None:
-            return False, "no family is set"
-        if family.key == "inkling2":
-            return False, "the Inkling 2 engine takes one answer at a time; batch MTP stays off"
-        if family.key == "flint":
-            return False, "the Flint family has no draft"
-        if nextn <= 0:
-            return False, "this file carries no MTP block; batch MTP needs the block"
-        return True, ""
-    if key == "preserve_thinking" and not (family and family.preserve_thinking):
-        return False, "only the Qwen3.6 template has this switch"
-    if key == "kv" and family and str(row.get("kv") or "q4_0") not in family.kv_formats:
-        return False, f"the {family.display} engine accepts {', '.join(family.kv_formats)}"
-    return True, ""
-
-
-@dataclass(frozen=True)
-class EditorRow:
-    group: str
-    key: str
-    label: str
-    value: str
-    kind: str
-    ok: bool
-    reason: str
-    help: str
-
-
-def editor_rows(row: dict[str, Any]) -> list[EditorRow]:
-    out: list[EditorRow] = []
-    last_group = None
-    for spec in EDITOR_FIELDS:
-        group = spec.group if spec.group != last_group else ""
-        last_group = spec.group or last_group
-        ok, reason = field_availability(row, spec.key)
-        out.append(
-            EditorRow(
-                group=group,
-                key=spec.key,
-                label=field_label(row, spec),
-                value=field_value(row, spec),
-                kind=spec.kind,
-                ok=ok,
-                reason=reason,
-                help=FIELD_HELP.get(spec.key, ""),
-            )
-        )
-    return out
-
-
-def field_spec(key: str) -> Field | None:
-    for spec in EDITOR_FIELDS:
-        if spec.key == key:
-            return spec
-    return None
-
-
-def set_field(row: dict[str, Any], key: str, value: Any) -> tuple[bool, str]:
-    """Set one editor field.  Refuses an n/a row and a bad value."""
-    spec = field_spec(key)
-    if spec is None:
-        return False, f"unknown field {key}"
-    ok, reason = field_availability(row, key)
-    if not ok and key not in ("kv",):
-        return False, reason
-    if spec.kind == "switch":
-        on = str(value).strip().lower() in ("on", "true", "1", "yes")
-        row[key] = on
-        if on and key == "draft":
-            row["mtp"] = False
-        if on and key == "mtp":
-            row["draft"] = False
-        return True, ""
-    if spec.kind in ("int", "float"):
-        if key == "threads" and str(value).strip().lower() == "auto":
-            row[key] = "auto"
-            return True, ""
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            return False, f"{spec.label} must be a number"
-        if spec.kind == "int":
-            if number != int(number):
-                return False, f"{spec.label} must be a whole number"
-            number = int(number)
-        if spec.minimum is not None and number < spec.minimum:
-            return False, f"{spec.label} is at least {spec.minimum:g}"
-        if spec.maximum is not None and number > spec.maximum:
-            return False, f"{spec.label} is at most {spec.maximum:g}"
-        row[key] = number
-        return True, ""
-    if key == "family":
-        family = family_for_key(str(value))
-        if family is None:
-            return False, f"unknown family {value}"
-        row["family"] = family.key
-        if str(row.get("kv") or "q4_0") not in family.kv_formats:
-            row["kv"] = family.kv_formats[0]
-        return True, ""
-    if key == "kv":
-        family = family_of_row(row)
-        if family is None:
-            return False, "no family is set"
-        if str(value) not in family.kv_formats:
-            return False, f"the {family.display} engine accepts {', '.join(family.kv_formats)}"
-        row[key] = str(value)
-        return True, ""
-    if key == "gguf":
-        text = str(value or "").strip()
-        if not text:
-            row["gguf"] = ""
-            row["arch"] = ""
-            row["quant"] = ""
-            row["nextn"] = 0
-            return True, ""
-        header = read_header(text)
-        if not header.readable:
-            return False, header.reason or "the file has no readable GGUF header"
-        family = family_for_arch(header.arch)
-        if family is None:
-            return False, f"the {header.arch} architecture is not one of the four families"
-        row["gguf"] = header.path
-        row["arch"] = header.arch
-        row["quant"] = header.quant_name
-        row["nextn"] = header.nextn
-        if not str(row.get("family") or ""):
-            row["family"] = family.key
-        elif str(row.get("family")) != family.key:
-            return False, (
-                f"the file is {family.display}, not {family_display(str(row.get('family')))}"
-            )
-        return True, ""
-    if key == "mmproj":
-        text = str(value or "").strip()
-        row["mmproj"] = text
-        if not text:
-            row["vision"] = False
-            return True, ""
-        if not Path(text).is_file():
-            return False, "the projector file is not there"
-        return True, ""
-    if key == "draft_model":
-        text = str(value or "").strip()
-        if not text:
-            row["draft_model"] = ""
-            return True, ""
-        problem = draft_problem(row, text)
-        if problem:
-            return False, problem
-        row["draft_model"] = text
-        return True, ""
-    row[key] = str(value)
-    return True, ""
-
-
-def adjust_field(row: dict[str, Any], key: str, delta: int) -> tuple[bool, str]:
-    spec = field_spec(key)
-    if spec is None or spec.kind not in ("int", "float"):
-        return False, "this row does not step"
-    ok, reason = field_availability(row, key)
-    if not ok:
-        return False, reason
-    current = row.get(key)
-    if key == "threads" and str(current or "").lower() == "auto":
-        current = 6
-    try:
-        number = float(current)
-    except (TypeError, ValueError):
-        number = float(spec.minimum or 0)
-    result = number + spec.step * delta
-    if spec.kind == "int":
-        result = int(round(result))
-    else:
-        result = round(result, 2)
-    return set_field(row, key, result)
-
-
-def _int_value(value: Any, default: int) -> int:
-    try:
-        return int(float(str(value).strip()))
-    except (TypeError, ValueError):
-        return default
-
-
-def _float_value(value: Any, default: float) -> float:
-    try:
-        return float(str(value).strip())
-    except (TypeError, ValueError):
-        return default
 
 
 def validate_row(row: dict[str, Any]) -> list[str]:
@@ -1382,372 +1118,58 @@ def validate_row(row: dict[str, Any]) -> list[str]:
 
 
 # --------------------------------------------------------------------------
-# Run config
+# Run config (implemented in run_config_writer, re-exported here)
 # --------------------------------------------------------------------------
-def run_config_for(row: dict[str, Any], lab: Any = None) -> dict[str, Any]:
-    lab = _lab(lab) if lab is not None else None
-    threads = row.get("threads")
-    threads_text = "auto" if str(threads or "auto").lower() == "auto" else str(_int_value(threads, 6))
-    args = [
-        "--model",
-        str(row.get("gguf") or ""),
-        "--max-context",
-        str(_int_value(row.get("ctx"), 131072)),
-        "--kv",
-        str(row.get("kv") or "q4_0"),
-        "--threads",
-        threads_text,
-        "--prompt-batch",
-        str(_int_value(row.get("batch"), 1024)),
-    ]
-    optional = (
-        ("window", "--window"),
-        ("tail_skip", "--tail-skip"),
-        ("swaps", "--expert-swaps"),
-        ("stage_read_mib", "--stage-read-mib"),
-        ("stage_mib", "--stage-mib"),
-        ("mtp_guesses", "--mtp-guesses"),
-        ("ngram_guesses", "--ngram-guesses"),
-        ("ngram_match", "--ngram-match"),
-        ("draft_vocab", "--draft-vocab"),
-        ("ram_experts", "--ram-experts-mib"),
-        ("vram_reserve", "--vram-reserve-mib"),
-    )
-    for key, flag in optional:
-        value = row.get(key)
-        if value in (None, ""):
-            continue
-        if flag == "--draft-vocab":
-            family = family_of_row(row)
-            if family is None:
-                continue
-            if "mtp" not in family.draft and not str(row.get("draft_model") or ""):
-                continue
-        args += [flag, str(_int_value(value, 0)) if str(value).isdigit() else str(value)]
-    if _flag(row, "kv_whole"):
-        args.append("--kv-whole")
-    if _flag(row, "kv_rotate"):
-        args.append("--kv-rotate")
-    phase_pre = _int_value(row.get("phase_prefill"), 0)
-    phase_dec = _int_value(row.get("phase_decode"), 0)
-    if phase_pre or phase_dec:
-        args += ["--phase-swap", f"{phase_pre},{phase_dec}"]
-    draft_file = str(row.get("draft_model") or "")
-    if draft_file:
-        args += ["--draft-model", draft_file]
-    for key, name in (("draft", "--draft"), ("mtp", "--mtp"), ("ngram", "--ngram")):
-        args += [name, "on" if _flag(row, key) else "off"]
-    if _flag(row, "batch_mtp"):
-        args.append("--batch-mtp")
-    mmproj = str(row.get("mmproj") or "")
-    if _flag(row, "vision") and mmproj:
-        args += ["--mmproj", mmproj]
-
-    cfg: dict[str, Any] = {
-        "launcher_id": str(row.get("id") or ""),
-        "args": args,
-        "model_name": str(row.get("name") or ""),
-        "display_name": str(row.get("title") or row.get("name") or ""),
-        "port": _int_value(row.get("port"), 8080),
-        "open_browser": False,
-        "sampling": {
-            "temperature": _float_value(row.get("temp"), 0.0),
-            "top_p": _float_value(row.get("top_p"), 1.0),
-            "top_k": _int_value(row.get("top_k"), 0),
-            "min_p": _float_value(row.get("min_p"), 0.0),
-            "presence_penalty": _float_value(row.get("presence"), 0.0),
-        },
-        "arch": str(row.get("arch") or ""),
-    }
-    if lab is not None:
-        engine = Path(lab.engine_file)
-        if engine.is_file():
-            cfg["exe"] = str(engine)
-        cfg["cwd"] = str(lab.dev_root)
-    family = family_of_row(row)
-    if family and family.key == "qwen36":
-        cfg["env"] = {"STRATA_GDN_MMA": "1"}
-    if family and family.preserve_thinking and _flag(row, "preserve_thinking"):
-        cfg["preserve_thinking"] = True
-    if _flag(row, "vision") and mmproj:
-        cfg["vision"] = {"mmproj": mmproj, "model": str(row.get("gguf") or "")}
-    return cfg
-
-
-def run_config_path(lab: Any, row: dict[str, Any]) -> Path:
-    from . import runconfig
-
-    lab = _lab(lab)
-    return runconfig.run_config_path(lab, row)
-
-
-def write_run_config(
-    lab: Any, row: dict[str, Any], notes: list[str] | None = None
-) -> Path:
-    from . import runconfig
-
-    lab = _lab(lab)
-    return runconfig.write_run_config(lab, row, notes=notes)
-
-
-@dataclass(frozen=True)
-class SaveResult:
-    ok: bool
-    errors: list[str] = field(default_factory=list)
-    models_path: Path | None = None
-    run_path: Path | None = None
-    message: str = ""
-
-
-def save_editor(lab: Any, row: dict[str, Any]) -> SaveResult:
-    lab = _lab(lab)
-    errors = validate_row(row)
-    if errors:
-        return SaveResult(False, errors, message=errors[0])
-    from . import args as args_service
-
-    args_service.sync_fields_to_args(row)
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    row["saved"] = now
-    models_path = store_row(lab, row)
-    if not isinstance(models_path, Path):
-        return SaveResult(False, [models_path.message], message=models_path.message)
-    notes: list[str] = []
-    run_path = write_run_config(lab, row, notes=notes)
-    if not isinstance(run_path, Path):
-        return SaveResult(
-            False,
-            [run_path.message],
-            models_path=models_path,
-            message=run_path.message,
-        )
-    message = f"saved {now} to {models_path.name} and {run_path.name}"
-    if notes:
-        message = f"{message}. " + "; ".join(notes)
-    return SaveResult(
-        True,
-        [],
-        models_path,
-        run_path,
-        message,
-    )
+from .run_config_writer import (  # noqa: F401 - the public names stay on models
+    SaveResult,
+    run_config_for,
+    run_config_path,
+    save_editor,
+    write_run_config,
+)
 
 
 # --------------------------------------------------------------------------
 # Draft and projector candidates
 # --------------------------------------------------------------------------
-@dataclass(frozen=True)
-class Candidate:
-    path: str
-    label: str
-    where: str
-    score: int
-    in_use: bool = False
-    ok: bool = True
-    reason: str = ""
+#: One file candidate.  Discovery owns the type; this name is re-exported so
+#: pages that import ``models.Candidate`` keep working.
+Candidate = discovery.Candidate
 
 
-def _name_tokens(path: str) -> list[str]:
-    tokens = re.split(r"[^a-z0-9.]+", Path(path).name.lower())
+def _catalog_paths(lab: Any) -> list[str]:
+    """The GGUF files already in the catalog, for the draft scope."""
     return [
-        token
-        for token in tokens
-        if len(token) >= 3 and not _DRAFT_TOKEN_SKIP.match(token)
+        str(item.get("gguf") or "")
+        for item in load_rows(lab).rows
+        if item.get("gguf")
     ]
-
-
-def _scope(pattern: re.Pattern[str], gguf: str):
-    """Yield (file, base score, where) in the legacy order and scope."""
-    path = Path(gguf or "")
-    folder = path.parent
-    if not path.is_file() or not folder.is_dir():
-        return
-    holder = folder.parent
-
-    def files(directory: Path, depth: int) -> list[Path]:
-        try:
-            found = [
-                item
-                for item in directory.rglob("*.gguf")
-                if item.is_file() and pattern.search(item.name)
-            ]
-        except OSError:
-            return []
-        return sorted(
-            (item for item in found if len(item.relative_to(directory).parts) <= depth),
-            key=lambda item: str(item).lower(),
-        )
-
-    for item in sorted(folder.glob("*.gguf")):
-        if item.is_file() and pattern.search(item.name):
-            yield item, 1000, "same folder"
-    for item in files(folder, 2):
-        if item.parent != folder:
-            yield item, 300, "in a subfolder"
-    if holder.is_dir():
-        for item in sorted(holder.glob("*.gguf")):
-            if item.is_file() and pattern.search(item.name):
-                yield item, 500, "beside the model"
-        for sub in sorted(holder.iterdir()):
-            if not sub.is_dir() or sub == folder:
-                continue
-            for item in files(sub, 2):
-                yield item, 100, "in a nearby folder"
-
-
-def _candidates(gguf: str, pattern: re.Pattern[str]) -> list[tuple[Path, int, str]]:
-    seen: set[str] = set()
-    out: list[tuple[Path, int, str]] = []
-    tokens = _name_tokens(gguf)
-    for item, base, where in _scope(pattern, gguf):
-        key = str(item).lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        name = item.name.lower()
-        score = base + 50 * sum(1 for token in tokens if token in name)
-        out.append((item, score, where))
-    out.sort(key=lambda entry: (-entry[1], entry[0].name.lower()))
-    return out
-
-
-def _label(path: str) -> str:
-    item = Path(path)
-    return f"{item.parent.name}/{item.name}"
 
 
 def draft_candidates(lab: Any, row: dict[str, Any]) -> list[Candidate]:
     """Every draft file near this model, with its refusal reason."""
-    gguf = str(row.get("gguf") or "")
-    family = family_of_row(row)
-    if not gguf or family is None or "file" not in family.draft:
-        return []
-    header = header_for(gguf)
-    if header.readable and header.nextn > 0:
-        return []
-    model_size = size_bytes(row)
-    catalog_paths = {
-        str(item.get("gguf") or "").lower() for item in load_rows(lab).rows if item.get("gguf")
-    }
-    in_use = str(row.get("draft_model") or "")
-    out: list[Candidate] = []
-    for item, score, where in _candidates(gguf, re.compile(r"(?i)\.gguf$")):
-        key = str(item).lower()
-        if key == gguf.lower() or key in catalog_paths:
-            continue
-        reason = ""
-        try:
-            length = item.stat().st_size
-        except OSError:
-            continue
-        if not _DRAFT_MARK_RE.search(item.name):
-            continue
-        if length <= 0:
-            reason = "the file is empty"
-        elif length > DRAFT_MAX_BYTES:
-            reason = "the file is larger than 200 MB"
-        elif model_size and length > model_size * DRAFT_MAX_SHARE:
-            reason = "the file is larger than a quarter of the model"
-        if not reason:
-            reason = draft_problem(row, str(item))
-        out.append(
-            Candidate(
-                path=str(item),
-                label=_label(str(item)),
-                where=where,
-                score=score,
-                in_use=bool(in_use) and key == in_use.lower(),
-                ok=not reason,
-                reason=reason,
-            )
-        )
-    return out
+    return discovery.draft_candidates(row, _catalog_paths(lab))
 
 
 def find_draft(lab: Any, row: dict[str, Any]) -> str:
-    for candidate in draft_candidates(lab, row):
-        if candidate.ok and not candidate.in_use:
-            return candidate.path
-    return ""
+    return discovery.find_draft(row, _catalog_paths(lab))
 
 
 def draft_problem(row: dict[str, Any], draft: str) -> str:
     """Why one file cannot be this model's draft head, else ""."""
-    if not draft:
-        return "no file"
-    if not Path(draft).is_file():
-        return "that file is gone"
-    model = header_for(str(row.get("gguf") or ""))
-    head = read_header(draft)
-    if not head.readable:
-        return "the drafter has no readable GGUF header"
-    if not model.readable:
-        return "the model has no readable GGUF header"
-    family = family_of_row(row)
-    if family is None or "file" not in family.draft:
-        if family is not None and family.key == "flint":
-            return "the Flint family has no draft"
-        return "this family does not take a separate draft file"
-    if "dflash" in head.arch.lower():
-        fam = family_for_arch(model.arch) or family
-        if fam.key != "inkling2":
-            return "a dflash drafter belongs to Inkling 2, not to this model"
-    elif head.arch != model.arch:
-        return (
-            f"the drafter is {head.arch}, not {model.arch}: "
-            "a drafter must be the same model family"
-        )
-    if head.vocab > 0 and model.vocab > 0 and head.vocab != model.vocab:
-        return (
-            f"the drafter's vocabulary is {head.vocab} tokens, "
-            f"the model's is {model.vocab}"
-        )
-    if model.nextn > 0:
-        return "this model has its own MTP block"
-    if family_for_arch(model.arch) is not None and family_for_arch(model.arch).key == "inkling2" and str(row.get("kv") or "q4_0") != "q4_0":
-        return "Inkling 2 drafts only with q4_0; set the KV cache to q4_0 first"
-    if family_for_arch(model.arch) is not None and family_for_arch(model.arch).key == "inkling2" and "dflash" not in head.arch.lower():
-        return "Inkling 2 drafts only from a dflash file"
-    return ""
+    return discovery.draft_problem(row, draft)
 
 
 def projector_candidates(lab: Any, row: dict[str, Any]) -> list[Candidate]:
-    gguf = str(row.get("gguf") or "")
-    if not gguf:
-        return []
-    family = family_of_row(row)
-    arch = str(row.get("arch") or "")
-    if family is None or not family.vision or arch in NO_VISION_ARCHS:
-        return []
-    in_use = str(row.get("mmproj") or "")
-    out: list[Candidate] = []
-    for item, score, where in _candidates(gguf, re.compile(r"(?i)mmproj")):
-        out.append(
-            Candidate(
-                path=str(item),
-                label=_label(str(item)),
-                where=where,
-                score=score,
-                in_use=bool(in_use) and str(item).lower() == in_use.lower(),
-            )
-        )
-    return out
+    return list(discovery.mmproj_candidates(row))
 
 
 def find_projector(gguf: str) -> str:
-    header = header_for(gguf)
-    family = family_for_arch(header.arch)
-    if family is None or not family.vision or header.arch in NO_VISION_ARCHS:
-        return ""
-    candidates = projector_candidates_for_path(gguf)
-    return candidates[0].path if candidates else ""
+    return discovery.find_mmproj(gguf)
 
 
 def projector_candidates_for_path(gguf: str) -> list[Candidate]:
-    out: list[Candidate] = []
-    for item, score, where in _candidates(gguf, re.compile(r"(?i)mmproj")):
-        out.append(Candidate(str(item), _label(str(item)), where, score))
-    return out
+    return list(discovery.mmproj_candidates(gguf))
 
 
 def use_draft(row: dict[str, Any], path: str) -> tuple[bool, str]:
@@ -1836,6 +1258,7 @@ __all__ = [
     "projector_candidates",
     "projector_candidates_for_path",
     "quant_from_name",
+    "quick_state",
     "remove_row",
     "row_from_header",
     "row_summary",

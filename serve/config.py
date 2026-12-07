@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 from serve import archs
-from serve.engine_service import ENGINE_SILENCE_S, poly_engine
+from serve.engine_service import ENGINE_SILENCE_S, hyper_engine
 
 ROOT = Path(__file__).resolve().parents[1]
 # #606: a reply that repeats one token this many times in a row is ended there ("length"): a model in a loop, or a
@@ -32,12 +32,12 @@ def gpu_list(cfg: dict) -> list[int]:
     return [int(str(x).strip()) for x in items if str(x).strip() != ""]
 def engine_binary(exe: str, cfg: dict | None = None) -> str:
     """The file that holds the engine's own option strings, for a feature check that reads it.  The Intel launcher
-    (sycl/serve/strata-sycl.sh) is a shell script that runs its repo's STRATA_SYCL_BIN (default build-sycl-aot/strata)
+    (sycl/serve/hyper-sycl.sh) is a shell script that runs its repo's HYPER_SYCL_BIN (default build-sycl-aot/hyper)
     in a container, so the check reads that binary, not the script.  Any other `exe` is the engine itself."""
     p = Path(exe)
-    if p.name == "strata-sycl.sh":
-        rel = ((cfg or {}).get("env") or {}).get("STRATA_SYCL_BIN") or os.environ.get("STRATA_SYCL_BIN") \
-            or "build-sycl-aot/strata"
+    if p.name == "hyper-sycl.sh":
+        rel = ((cfg or {}).get("env") or {}).get("HYPER_SYCL_BIN") or os.environ.get("HYPER_SYCL_BIN") \
+            or "build-sycl-aot/hyper"
         b = p.resolve().parents[2] / rel
         if b.is_file():
             return str(b)
@@ -119,8 +119,8 @@ def engine_args(cfg: dict) -> list[str]:
     # says images are wanted: start the engine with them.  The encoder runs on the CPU, so it takes no VRAM and the
     # engine's expert cache is never shrunk for it.  hyper has no such option: it reads a prompt's pictures whenever a
     # request has them.
-    poly = poly_engine(cfg)
-    if isinstance(cfg.get("vision"), dict) and "--vision" not in args and not poly:
+    hyper = hyper_engine(cfg)
+    if isinstance(cfg.get("vision"), dict) and "--vision" not in args and not hyper:
         args.append("--vision")
         print('[hyper] the config has a "vision" section but no --vision in its args: added --vision (run setup again '
               "with --vision to write them)", flush=True)
@@ -133,7 +133,7 @@ def engine_args(cfg: dict) -> list[str]:
     # programs and take it back; "vram_segment_mib" sets the segment size (the engine's default: 512).  hyper
     # has neither option and ends at one it does not know: its cache is resized by VRAM as it is (vram_elastic=1 in
     # its INFO line)
-    if cfg.get("vram_elastic") is True and "--vram-elastic" not in args and not poly:
+    if cfg.get("vram_elastic") is True and "--vram-elastic" not in args and not hyper:
         args.append("--vram-elastic")
         seg = cfg.get("vram_segment_mib")
         if isinstance(seg, int) and not isinstance(seg, bool) and seg > 0 and "--vram-segment-mib" not in args:
@@ -156,7 +156,7 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         return []
     if n <= 1:
         return []
-    if n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0"):
+    if n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("HYPER_BATCH_MTP", "0") in ("", "0"):
         print(f'[hyper] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '
               f"{PARALLEL_MAX}", flush=True)
     return ["--batch", str(n)]
@@ -199,7 +199,7 @@ def hip_visible(cfg: dict) -> list[int]:
 
     On Linux setup's KFD order is HIP's order, so the config's "gpu" is it.  On Windows setup finds the cards in the
     display-adapter order, and an integrated Radeon that HIP also enumerates takes ordinal 0 and pushes the discrete
-    card to 1 (#325): setup records the ordinal `strata-device --list-devices` gave the card as "hip_ordinal", which
+    card to 1 (#325): setup records the ordinal `hyper-device --list-devices` gave the card as "hip_ordinal", which
     wins for a one-card config.  Without it (a config from before), the config's "gpu"."""
     ordinal = cfg.get("hip_ordinal")
     if ordinal is not None and str(ordinal).strip() != "" and len(gpu_list(cfg)) <= 1:
@@ -366,7 +366,7 @@ def hip_env_guard(env: dict, cfg: dict) -> list[str]:
         else:
             said.append(f"{', '.join(bad)} not writable (AMD's runtime needs a writable temporary folder)")
     for line in said:
-        print(f"strata serve: AMD: {line}", file=sys.stderr, flush=True)
+        print(f"hyper serve: AMD: {line}", file=sys.stderr, flush=True)
     return said
 def vision_env(cfg: dict, env: dict) -> dict:
     """The image encoder's environment: the engine's, unless the config's vision section names its own "cuda_device"
@@ -646,14 +646,14 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "before_load_timeout_s": timeout,
         "before_load_ignore_failure": cfg.get("before_load_ignore_failure") is True,
         "before_load_strict": cfg.get("before_load_strict") is True,
-        "memory_debug": bool(os.environ.get("STRATA_MEMORY_DEBUG")) or cfg.get("memory_debug") is True,
-        # 0.1.45: the model card's sampling (MODEL_CARD_SAMPLING) for the Strata project's families.  The launcher
+        "memory_debug": bool(os.environ.get("HYPER_MEMORY_DEBUG")) or cfg.get("memory_debug") is True,
+        # 0.1.45: the model card's sampling (MODEL_CARD_SAMPLING) for the Hyper project's families.  The launcher
         # writes the config's "arch" for hyper too, so it must survive apply_settings (None = no card defaults).
         # Only an older installation without one falls back to the default family, and only when not on hyper.
-        "model_arch": cfg.get("arch") or (None if poly_engine(cfg) else archs.default_arch()),
+        "model_arch": cfg.get("arch") or (None if hyper_engine(cfg) else archs.default_arch()),
         "answer_room": cfg.get("answer_room") is not False,                 # 0.1.45: see ANSWER_ROOM_MIN_CAP
     }
 def engine_exe(cfg: dict) -> str:
     """The config's engine as an absolute path.  A relative "exe" is the config's cwd's: Windows' CreateProcess resolves
-    "engine/strata.exe" against nothing it is told about (WinError 2)."""
+    "engine/hyper.exe" against nothing it is told about (WinError 2)."""
     return cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))

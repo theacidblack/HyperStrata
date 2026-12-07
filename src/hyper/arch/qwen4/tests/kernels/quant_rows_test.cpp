@@ -15,17 +15,17 @@
 // Everything else is not reachable from iq_row_bytes: the loader requants it to BF16 or refuses
 // it by name, so it is provably routed away rather than silently mis-sized.
 //
-// Build it with the same STRATA_Q6K_EXPERTS setting as the engine library, because type 14 is
+// Build it with the same HYPER_Q6K_EXPERTS setting as the engine library, because type 14 is
 // present or absent in all three surfaces together.  Needs no card and no CUDA context.
 
-#include "strata/kernels/iq_kernels.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "hyper/kernels/iq_kernels.hpp"
+#include "hyper/kernels/native_mmvq.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 
-using namespace strata::kernels;
+using namespace hyper::kernels;
 
 namespace {
 
@@ -46,10 +46,10 @@ struct Sized {
 const Sized kSized[] = {
     {2, 32},   {3, 32},   {6, 32},   {7, 32},   {8, 32},   {10, 256}, {11, 256},
     {12, 256}, {13, 256},
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef HYPER_Q6K_EXPERTS
     {14, 256},
 #endif
-    {16, 256}, {17, 256}, {18, 256}, {20, 32},  {21, 256}, {22, 256}, {23, 256},
+    {16, 256}, {17, 256}, {18, 256}, {19, 256}, {20, 32},  {21, 256}, {22, 256}, {23, 256},
     {29, 256}, {30, 1},   {39, 32},  {40, 64},  {42, 64},
 };
 
@@ -61,8 +61,8 @@ const Sized* find_sized(int type) {
 
 // The types native_mmvq() forwards to iq_mmvq(); their iq_mmvq row is MMVQ_FMTS in iq_kernels.cu.
 bool iq_routed(int type) {
-    return type == 7 || type == 16 || type == 17 || type == 18 || type == 21 || type == 22 ||
-           type == 29 || type == 40;
+    return type == 7 || type == 16 || type == 17 || type == 18 || type == 19 || type == 21 ||
+           type == 22 || type == 29 || type == 40;
 }
 
 }  // namespace
@@ -89,7 +89,7 @@ int main() {
 
         if (native_mmvq_supported(type)) {
             // A router type must have a decode and a slots kernel, or be routed to iq.
-#if !defined(STRATA_HIP_GFX906)
+#if !defined(HYPER_HIP_GFX906)
             check(native_mmvq_ids_supported(type), "router type has no slots_kind row", type,
                   (long long) native_mmvq_ids_supported(type), 1);
 #endif
@@ -111,7 +111,7 @@ int main() {
     }
 
     // Q6_K: iq_row_bytes, is_iq and dq_dispatch are present together or absent together.
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef HYPER_Q6K_EXPERTS
     check(iq_supported(14) && find_sized(14) != nullptr, "Q6_K flag is on but type 14 is absent",
           14, (long long) (iq_supported(14) && find_sized(14) != nullptr), 1);
 #else
@@ -124,6 +124,17 @@ int main() {
           (long long) iq_row_bytes(10, 256), 84);
     check(iq_row_bytes(39, 32) == 17, "MXFP4 row is not 17 bytes per 32 values", 39,
           (long long) iq_row_bytes(39, 32), 17);
+    // IQ1_S: ggml_half d (2) + QK_K/8 qs (32) + QK_K/16 qh (16) = 50 bytes per 256 values
+    // (ggml-common.h:425-430, sizeof(block_iq1_s)).
+    check(iq_row_bytes(19, 256) == 50, "IQ1_S row is not 50 bytes per 256 values", 19,
+          (long long) iq_row_bytes(19, 256), 50);
+    check(native_mmvq_supported(19), "IQ1_S is not kept native", 19,
+          (long long) native_mmvq_supported(19), 1);
+#if !defined(HYPER_HIP_GFX906)
+    check(native_mmvq_ids_supported(19), "IQ1_S has no slots_kind row", 19,
+          (long long) native_mmvq_ids_supported(19), 1);
+#endif
+    check(iq_supported(19), "IQ1_S has no iq dequant row", 19, (long long) iq_supported(19), 1);
 
     // Q4_1 stays native: all four surfaces agree.
     check(native_mmvq_supported(3), "Q4_1 is not kept native", 3,

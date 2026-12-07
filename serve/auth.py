@@ -102,7 +102,7 @@ def _name_in(name: str, names) -> bool:
     """`name` is one of `names`, or below an entry that starts with a dot (".example.com")."""
     return name in names or any(n.startswith(".") and (name.endswith(n) or name == n[1:]) for n in names)
 def allowed_hosts_of(value, env: str = "") -> list[str]:
-    """The config's allowed_hosts (a name or a list) plus $STRATA_ALLOWED_HOSTS (comma-separated): host names, "*" or
+    """The config's allowed_hosts (a name or a list) plus $HYPER_ALLOWED_HOSTS (comma-separated): host names, "*" or
     ".example.com" (it and every name below it).  A scheme, port or path is dropped ("https://a.example.com:8443/"
     -> "a.example.com"); a wrong entry stops the start (ValueError)."""
     items = [] if value in (None, "") else [value] if isinstance(value, str) else value
@@ -118,7 +118,7 @@ def allowed_hosts_of(value, env: str = "") -> list[str]:
         dot = x.startswith(".")
         name = host_name(x[1:] if dot else x)
         if not name:
-            raise ValueError(f"allowed_hosts: {raw!r} is not a host name like strata.example.com")
+            raise ValueError(f"allowed_hosts: {raw!r} is not a host name like hyper.example.com")
         out.append("." + name if dot else name)
     return list(dict.fromkeys(out))
 def host_names_for(bind_host: str, allowed_hosts=(), trusted_origins=()) -> set[str]:
@@ -151,7 +151,7 @@ def host_allowed(host, names, any_host=False) -> bool:
     return bool(name) and (_is_ip(name) or name == "localhost" or name.endswith(".localhost")
                            or _name_in(name, names))
 def key_list(value) -> list[str]:
-    """#1344: the keys a server accepts.  --api-key / STRATA_API_KEY / "api_key" take llama.cpp's form, several keys
+    """#1344: the keys a server accepts.  --api-key / HYPER_API_KEY / "api_key" take llama.cpp's form, several keys
     separated by commas ("k1,k2"; spaces around each are dropped), or a list in the config ("api_key": ["k1", "k2"],
     the way to give a key that contains a comma).  A list is taken as it is."""
     if value is None or value == "":

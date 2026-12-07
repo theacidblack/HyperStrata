@@ -144,7 +144,7 @@ def test_start_writes_config_uses_serve_and_stops_by_pid(tmp_path: Path) -> None
     assert started.message.startswith("started Qwen test on port 8099")
     argv, cwd, log = calls[0]
     assert argv[1] == str(Path("serve") / "server.py")
-    assert argv[2:5] == ["--engine", "strata", "--port"]
+    assert argv[2:5] == ["--engine", "hyper", "--port"]
     # The port the run file and the page name is the port the server binds.
     assert argv[5] == "8099"
     assert argv[6] == "--config"
@@ -500,7 +500,7 @@ def test_the_port_holder_carries_the_command_so_an_own_server_is_known(
     """H3: a stale serve/server.py on the port is recognised, not refused."""
     netstat = "  TCP    127.0.0.1:8099    0.0.0.0:0    LISTENING    4321\n"
     tasklist = '"python.exe","4321","Console","1","10,000 K"\n'
-    command = "python.exe serve/server.py --engine strata --port 8099\n"
+    command = "python.exe serve/server.py --engine hyper --port 8099\n"
 
     def fake_run(argv):
         name = Path(argv[0]).name.lower()
@@ -551,7 +551,7 @@ def test_a_module_started_server_is_recognised_as_our_own() -> None:
     refuse a stranger: only the serve entry point counts, the port alone never.
     """
     module = PortHolder(
-        8099, "python.exe", 7, '"py" -m serve.server --engine strata --port 8099'
+        8099, "python.exe", 7, '"py" -m serve.server --engine hyper --port 8099'
     )
     assert module.is_server is True
 
@@ -632,7 +632,7 @@ def test_a_server_left_by_a_dead_lab_is_taken_over_and_can_be_stopped(
     """
     ends: list[tuple[int, bool]] = []
     held = PortHolder(8099, "python.exe", 5150,
-                      '"py" serve/server.py --engine strata --port 8099 --config run.json')
+                      '"py" serve/server.py --engine hyper --port 8099 --config run.json')
     run_file = (tmp_path / "dev" / "run.json").resolve()
     run_file.parent.mkdir(parents=True, exist_ok=True)
     run_file.write_text(json.dumps({"args": ["--model", "D:/models/Qwen3.6-Test.gguf",
@@ -762,3 +762,34 @@ def test_begin_unload_with_nothing_running_is_not_a_stop(tmp_path: Path) -> None
     svc, _events, _calls = service(tmp_path, lambda url, timeout: (200, "{}"))
     assert svc.begin_unload().ok is False
     assert svc.snapshot().state == "stopped"
+
+
+def test_a_cancel_reaches_a_start_between_stages(tmp_path: Path) -> None:
+    """A stop during the tokenizer stage ends the start at the next boundary."""
+    import shutil
+
+    lab = make_lab(tmp_path)
+    # A missing pack forces the tokenizer stage; it is removed after make_lab,
+    # which writes a ready one, so the stage really runs.
+    shutil.rmtree(lab.lab_home / "packs", ignore_errors=True)
+    holder: dict = {}
+
+    def stage(argv, on_line, cwd) -> int:
+        holder["svc"].request_cancel()
+        return 0
+
+    svc = ServerService(
+        lab,
+        process_factory=lambda *args: (_ for _ in ()).throw(
+            AssertionError("no process may start after a cancel")
+        ),
+        http=lambda url, timeout: (200, "{}"),
+        probe=lambda port: False,
+        holder=lambda port: None,
+        stage_runner=stage,
+    )
+    holder["svc"] = svc
+    result = svc.start()
+    assert result.ok is False
+    assert "cancelled" in result.message.lower()
+    assert svc.snapshot().state in ("stopped", "cancelled")

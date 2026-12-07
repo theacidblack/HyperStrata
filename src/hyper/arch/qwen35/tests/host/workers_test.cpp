@@ -1,5 +1,5 @@
 // src/hyper/arch/qwen35/tests/host/workers_test.cpp - Workers: every task of a batch runs once, and a task that shares out work of its
-// own comes back.  The rest of cpu_experts.cpp needs ggml, so CMake builds this: poly_workers_test.
+// own comes back.  The rest of cpu_experts.cpp needs ggml, so CMake builds this: hyper_workers_test.
 #include "experts/cpu_experts.hpp"
 
 #include <atomic>
@@ -8,7 +8,7 @@
 #include <cstdlib>
 #include <thread>
 
-using strata::poly::Workers;
+using hyper::Workers;
 
 int main() {
     // a pool that waits for itself never comes back: the test says so instead of standing still

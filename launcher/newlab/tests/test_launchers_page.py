@@ -299,7 +299,7 @@ def test_enter_starts_the_server_with_the_run_config_in_one_action(
             assert len(calls) == 1
             argv = calls[0][0]
             assert Path(argv[1]).name == "server.py"
-            assert argv[2:4] == ["--engine", "strata"]
+            assert argv[2:4] == ["--engine", "hyper"]
             assert argv[4] == "--port" and argv[5].isdigit()
             assert argv[6] == "--config"
             assert Path(argv[7]).name == "qwen-test.json"
@@ -357,7 +357,7 @@ def test_x_stops_the_server_only_after_the_confirm(tmp_path: Path) -> None:
         async with mount(page) as pilot:
             await pilot.pause(0.3)
             page.focus()
-            await pilot.press("k")
+            page.action_stop()
             await pilot.pause()
             assert "terminate" not in events
             await pilot.press("y")
@@ -460,14 +460,14 @@ def test_arrows_home_end_and_the_page_keys_move_one_row_at_a_time(tmp_path: Path
 def test_the_page_bindings_leave_the_global_keys_alone() -> None:
     bindings = {binding.key: binding.action for binding in LaunchersPage.BINDINGS}
     assert bindings["enter"] == "run"
-    assert bindings["k"] == "stop"
+    assert "k" not in bindings, "stop belongs to the shell's one x key"
     assert bindings["b"] == "task_view"
     assert bindings["o"] == "refresh"
     assert bindings["ctrl+r"] == "restore"
     assert bindings["t"] == "presets"
     for key in ("up", "down", "home", "end", "pageup", "pagedown"):
         assert key in bindings
-    assert {"1", "2", "3", "4", "5", "6", "q", "r"}.isdisjoint(bindings)
+    assert {"1", "2", "3", "4", "5", "6", "q", "r", "x"}.isdisjoint(bindings)
 
 
 def test_t_opens_the_preset_picker_for_the_selected_launcher(tmp_path: Path) -> None:
@@ -680,11 +680,13 @@ def test_a_long_title_is_the_identity_and_is_never_cut_mid_word(tmp_path: Path) 
             from hyperlab import keymap
 
             hints = keymap.hint("launchers", 120)
-            assert "enter run" in hints and "o refresh" in hints and "k stop" in hints
-            # x and b are app keys, so the footer names the two page verbs;
-            # the full key list still carries them in the ? help.
+            assert "enter run" in hints and "o refresh" in hints
+            # Stop is the shell's global x key, documented in ? help, not a
+            # launchers page verb; the footer stays the page's own map.
+            assert "stop" not in hints
             help_text = "\n".join(keymap.help_lines("launchers", 120))
-            assert "x" in help_text and "b" in help_text
+            assert "x" in help_text and "stop the running model" in help_text
+            assert "b" in help_text
 
     run(check())
 
@@ -857,7 +859,7 @@ def test_x_always_asks_before_unloading(tmp_path: Path) -> None:
         async with mount(page) as pilot:
             await pilot.pause(0.3)
             page.focus()
-            await pilot.press("k")
+            page.action_stop()
             await pilot.pause()
             assert type(page.app.screen).__name__ == "Dialog"
             await pilot.press("n")

@@ -26,14 +26,16 @@ From GGUF open to READY:
 2. `Qwen4::load_geometry()` (`model/qwen4.cpp` 62) runs `load_shape()` and
    `read_qwen4_shape()` from `model/qwen4_layout.hpp`. The first bad key throws with
    its name and value.
-3. Draft state resolves: block 40 is on when it carries its `nextn.*` tensors
-   (`--no-draft` turns it off), then the three drafter states are logged.
-4. `STRATA_QWEN4_QSA` is read here (mode 0-3, default 1) and logged.
+3. Draft state resolves: block 40 is optional. A file with no `nextn.*` block
+   loads trunk-only, the drafter is off and one line says so; a file that has the
+   block turns the drafter on (`--no-draft` turns it off), then the three drafter
+   states are logged.
+4. `HYPER_QWEN4_QSA` is read here (mode 0-3, default 1) and logged.
 5. The PLE table opens through `PleTable::open` with `kPleDefaultCacheBytes`.
-   The shard is mapped read-only; `STRATA_PLE_MMAP=0` selects the unbuffered
+   The shard is mapped read-only; `HYPER_PLE_MMAP=0` selects the unbuffered
    positioned reader instead. A mapped gather queues its pages with one
    `PrefetchVirtualMemory` (Windows) or `MADV_WILLNEED` (Linux);
-   `STRATA_PLE_PREFETCH=0` is the control arm. `STRATA_QWEN4_PLE=0` disables
+   `HYPER_PLE_PREFETCH=0` is the control arm. `HYPER_QWEN4_PLE=0` disables
    block 1's PLE after the open.
 6. Two load passes: `begin_pass()` sizes `blocks_`; `load_layer(il)` uploads
    each block's tensors, splitting `attn_qkv_gate` into `q|k|v` and `z`, and
@@ -141,18 +143,18 @@ Prefill, batch by batch (`--prompt-batch`, shipped at 1024):
 | knob | values | default | effect |
 | --- | --- | --- | --- |
 | `--kv` | `q4_0`, `q8_0`, `fp16` | `q4_0` | attention cache format; any other value is refused |
-| `STRATA_QWEN4_QSA` | 0, 1, 2, 3 | 1 | 0: dense. 1: sparse above 2048. 2: force the mask. 3: mask with an empty selection |
-| `STRATA_QWEN4_QSA_SPLIT` | 0, 1, unset | unset | score-kernel arm |
-| `STRATA_QWEN4_PLE` | `0` disables | on | runs block 1 without PLE |
-| `STRATA_QWEN4_PLE_BATCH` | `0` is the control | on | `0` runs the PLE block one token a call |
-| `STRATA_GDN_MMA` | `0` is the control | on | chunked GDN MMA for a no-snapshot prompt call |
+| `HYPER_QWEN4_QSA` | 0, 1, 2, 3 | 1 | 0: dense. 1: sparse above 2048. 2: force the mask. 3: mask with an empty selection |
+| `HYPER_QWEN4_QSA_SPLIT` | 0, 1, unset | unset | score-kernel arm |
+| `HYPER_QWEN4_PLE` | `0` disables | on | runs block 1 without PLE |
+| `HYPER_QWEN4_PLE_BATCH` | `0` is the control | on | `0` runs the PLE block one token a call |
+| `HYPER_GDN_MMA` | `0` is the control | on | chunked GDN MMA for a no-snapshot prompt call |
 | `--mtp` | on/off | on | runs block 40 when the file carries it |
 | `--no-draft` | flag | - | turns block 40 and a separate draft head off |
 | `--mtp-guesses` | 0..7 | from the window | guesses a round |
 | `--window` | 1..8, or 0 | 4 | tokens a window takes; 1 disables guessing |
 | `--batch-mtp` | flag | off | accepted; the batch draft hook is not wired, so it adds no batched guess |
-| `STRATA_QWEN4_PROFILE` | unset, `1`, `all` | off | one prefill frame per prompt read |
-| `STRATA_QWEN4_PROFILE_OUT` | a path | unset | appends the frame to that file |
+| `HYPER_QWEN4_PROFILE` | unset, `1`, `all` | off | one prefill frame per prompt read |
+| `HYPER_QWEN4_PROFILE_OUT` | a path | unset | appends the frame to that file |
 
 ## 6. Failure modes and refusals
 
@@ -202,7 +204,7 @@ Same rig: 8 GB NVIDIA card, 32 GB RAM, Windows, 2026-12-04.
 | RAM stream, 506.5 MB expert-shaped | 23.2 GB/s read, 12.9 GB/s copy at 8 threads |
 | cold PLE 4 KiB page | median 197.3 us, p95 244.3 us |
 | mask kernel walk | 131072: 101.6 -> 2.0 ms (50.6x); 32768 13.5x; 4096 2.5x; bit-identical |
-| run reproducibility | byte-identical with `STRATA_SPEC_FIXED=1 STRATA_FREEZE_EXPERTS=1`; without both, diverged at token 34 |
+| run reproducibility | byte-identical with `HYPER_SPEC_FIXED=1 HYPER_FREEZE_EXPERTS=1`; without both, diverged at token 34 |
 | fused GDN | +3.0% decode at ctx 4096, identical ids; wins at n = 1..8 |
 | MTP acceptance | 70 of 90 guesses right with one guess (78%); default window 78 of 150 (52%) |
 | decode, frozen, ctx 1024 | no-draft 36.89 t/s; one guess 38.02 t/s; default drafter 28.12 t/s |
@@ -216,7 +218,7 @@ Same rig: 8 GB NVIDIA card, 32 GB RAM, Windows, 2026-12-04.
 
 ### Prefill profile, one warm read
 
-`STRATA_QWEN4_PROFILE=1`, 12,270 tokens, 16.07 s, in 12 calls of 1024 rows.
+`HYPER_QWEN4_PROFILE=1`, 12,270 tokens, 16.07 s, in 12 calls of 1024 rows.
 Shares of the device span; the 2000 t/s budget is 0.5 ms a token.
 
 | bucket | time | share | ms/token |

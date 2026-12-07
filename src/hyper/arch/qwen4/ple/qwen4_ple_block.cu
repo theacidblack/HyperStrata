@@ -5,7 +5,7 @@
 
 #include <cuda_runtime.h>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 namespace {
 
 /// One block per (row, stream); 256 threads reduce e values.
@@ -307,4 +307,4 @@ void ple_postops(const float* key, const float* query, const float* value, const
 int ple_launch_count() { return g_ple_launches; }
 void ple_launch_reset() { g_ple_launches = 0; }
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

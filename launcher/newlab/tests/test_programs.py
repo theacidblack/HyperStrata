@@ -85,7 +85,7 @@ def test_a_found_program_has_a_path_and_a_cheap_version(tmp_path: Path) -> None:
 
 def test_the_tree_files_and_the_engine_are_found_by_path(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
-    tool = lab.dev_root / "tools" / "strata_tokenizer.py"
+    tool = lab.dev_root / "tools" / "hyper_tokenizer.py"
     tool.parent.mkdir(parents=True, exist_ok=True)
     tool.write_text("print('x')", encoding="utf-8")
     server = lab.dev_root / "serve" / "server.py"
@@ -102,7 +102,7 @@ def test_the_tree_files_and_the_engine_are_found_by_path(tmp_path: Path) -> None
         version_runner=lambda argv: "",
         env={},
     )
-    assert service.probe("strata_tokenizer").path == str(tool)
+    assert service.probe("hyper_tokenizer").path == str(tool)
     assert service.probe("server").path == str(server)
     assert service.probe("hyper").path == str(engine)
     vision = service.probe("hyper_vision")

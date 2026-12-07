@@ -10,16 +10,16 @@
 // the read ends.  This header holds the one rule so a host test can pin it.
 #pragma once
 
-namespace strata::poly {
+namespace hyper {
 
 /// True when the read runs groups of calls through every layer instead of the two-call ring.
 /// - a family with carry rows always groups (it already did);
 /// - a multi-stream family groups when the prompt needs more calls than the ring holds;
-/// - STRATA_PREFILL_HOST_RESIDUAL=<not 0> is the control arm that keeps the old host path.
+/// - HYPER_PREFILL_HOST_RESIDUAL=<not 0> is the control arm that keeps the old host path.
 inline bool prefill_uses_groups(int carry_rows, int streams, int n_calls, bool forced_host) {
     if (forced_host) return false;
     if (carry_rows > 0) return true;
     return streams > 1 && n_calls > 2;
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

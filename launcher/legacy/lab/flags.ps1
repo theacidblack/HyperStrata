@@ -154,19 +154,19 @@ $script:FlagRegistry = @(
 # run. They are not flags and never go into `extra`: they belong to the server
 # process that the lab starts.
 $script:EnvRegistry = @(
-    @{ Name = "STRATA_ROUTE_TAIL_SKIP"; Kind = "text"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
+    @{ Name = "HYPER_ROUTE_TAIL_SKIP"; Kind = "text"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
        Help = "in place of --tail-skip (0 turns it off)" },
-    @{ Name = "STRATA_FREEZE_EXPERTS"; Kind = "switch"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
+    @{ Name = "HYPER_FREEZE_EXPERTS"; Kind = "switch"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
        Help = "hold the expert split still, so a repeat answer is bit for bit" },
-    @{ Name = "STRATA_BATCH_MTP"; Kind = "switch"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
+    @{ Name = "HYPER_BATCH_MTP"; Kind = "switch"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
        Help = "the same as --batch-mtp" },
-    @{ Name = "STRATA_GDN_MMA"; Kind = "switch"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true; LabSet = "1";
+    @{ Name = "HYPER_GDN_MMA"; Kind = "switch"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true; LabSet = "1";
        Help = "Qwen3.6: prefill through chunked GDN MMA; decode unchanged" },
-    @{ Name = "STRATA_REQUEST_LINES"; Kind = "switch"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
+    @{ Name = "HYPER_REQUEST_LINES"; Kind = "switch"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
        Help = "also print the machine-readable request line a tray or a script parses; the lab reads its own summary without it" },
-    @{ Name = "STRATA_HOLD_EXPERTS"; Kind = "text"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
+    @{ Name = "HYPER_HOLD_EXPERTS"; Kind = "text"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
        Help = "0 turns off holding the experts outside VRAM in RAM after the load" },
-    @{ Name = "STRATA_WARM"; Kind = "text"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
+    @{ Name = "HYPER_WARM"; Kind = "text"; Group = "ENVIRONMENT"; Arches = @(); Default = "unset"; Env = $true;
        Help = "the load's page warm: prefetch or twopass (unset reads and touches each window)" }
 )
 

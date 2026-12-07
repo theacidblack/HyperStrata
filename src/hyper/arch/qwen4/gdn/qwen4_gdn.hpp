@@ -13,7 +13,7 @@
 
 #include <cstddef>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 
 /// The row count at or below which the fused step is the faster path.  Measured with qwen4_gdn_test on the
 /// reference rig (RTX 3070 Ti Laptop, three runs, medians of the fused/chain time ratio): 2.4x at 1 row,
@@ -23,7 +23,7 @@ namespace strata::poly::qwen4 {
 inline constexpr int kGdnFusedMaxRows = 8;
 inline constexpr bool gdn_use_fused(int rows) { return rows >= 1 && rows <= kGdnFusedMaxRows; }
 
-/// The one-row body's switch.  Read once from STRATA_QWEN4_GDN_FUSED (unset or non-zero: on, 0: off), so an
+/// The one-row body's switch.  Read once from HYPER_QWEN4_GDN_FUSED (unset or non-zero: on, 0: off), so an
 /// A/B can run both bodies in one binary.  Off sends rows == 1 back to gdn_fused_generic(), which is the
 /// row-loop kernel this body replaces; the two compute the same numbers, bit for bit.
 bool gdn_one_row_on();
@@ -52,7 +52,7 @@ void gdn_fused(const float* proj, float* past, const float* conv_w, const float*
                int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
                float* conv_snap = nullptr, float* state_snap = nullptr, size_t stride = 0, unsigned snaps = 0);
 
-/// The same step through the row-loop kernel alone, whatever STRATA_QWEN4_GDN_FUSED says.  This is the path
+/// The same step through the row-loop kernel alone, whatever HYPER_QWEN4_GDN_FUSED says.  This is the path
 /// gdn_use_one_row() replaces, exposed so a test can hold the two bodies to the same numbers over a sequence of
 /// steps.  Same contract as gdn_fused().
 void gdn_fused_generic(const float* proj, float* past, const float* conv_w, const float* alpha, const float* beta,
@@ -68,4 +68,4 @@ void gdn_fused_generic(const float* proj, float* past, const float* conv_w, cons
 bool gdn_project_beta_alpha(int type, const void* beta, const void* alpha, const void* xq, float* beta_out,
                             float* alpha_out, int rows, int n_in, int n_head, void* stream);
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

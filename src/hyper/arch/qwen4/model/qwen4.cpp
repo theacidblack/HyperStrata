@@ -1,7 +1,7 @@
 // src/hyper/arch/qwen4/model/qwen4.cpp - Qwen4-35B-A3B: geometry, the real tensor load, the caches, and the dense trunk.
 //
 // Every tensor name and shape here comes from RAW/plan/qwen4-2026-12-04/FACTS.md, read from the owner's
-// Unsloth UD-Q4_K_M file.  This is not the 2560-wide Flash-Next variant under include/strata/kernels/, and
+// Unsloth UD-Q4_K_M file.  This is not the 2560-wide Flash-Next variant under include/hyper/kernels/, and
 // none of its constants or kernels are used here (owner decision 2026-12-04).
 //
 // The trunk is 40 blocks: 30 gated delta nets and 10 dense attention blocks.  Each block's MoE is the same
@@ -15,6 +15,7 @@
 #include "hyper_connections/qwen4_hc.hpp"
 #include "hyper_connections/qwen4_hc2.hpp"
 #include "qwen4_math.hpp"
+#include "qwen4_meta.hpp"
 #include "drafter/qwen4_mtp.hpp"
 #include "experts/qwen4_shexp.hpp"
 #include "ple/qwen4_ple_block.hpp"
@@ -24,8 +25,8 @@
 #include "qwen4_profile.hpp"
 
 #include "runtime/runtime.hpp"
-#include "strata/hyper/kernels.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "hyper/hyper/kernels.hpp"
+#include "hyper/kernels/native_mmvq.hpp"
 
 #include "ggml.h"
 
@@ -40,7 +41,7 @@
 #include <string>
 #include <vector>
 
-namespace strata::poly {
+namespace hyper {
 namespace {
 
 using qwen4::Profile;
@@ -89,17 +90,23 @@ void Qwen4::load_geometry() {
     // Block 40 is the MTP drafter.  --no-draft leaves it alone; otherwise the unit guesses with it.  The guess
     // depth is the engine's usual --window (4 for a recurrent model, so three guesses a round) and --mtp-guesses.
     load_shape();   // sets n_layer_ = block_count - nextn, and draft_ when block 40 carries its nextn tensors
-    if (draft_) {
-        std::fprintf(stderr, "hyper: qwen4exp: MTP drafter on: block 40 dense attention, up to 3 guesses a round "
-                             "(--mtp-guesses/--window)\n");
-    } else if (opt_.draft) {
-        std::fprintf(stderr, "hyper: qwen4exp: no MTP block with nextn tensors; running the trunk without a guess\n");
-    } else {
-        std::fprintf(stderr, "hyper: qwen4exp: the MTP drafter is off (--no-draft); the trunk runs alone\n");
-    }
     auto get = [&](const char* key) { return gg_->get(key); };
     std::string err;
     if (!read_qwen4_shape(get, shape_, err)) throw std::runtime_error(err);
+    // The file's declared length bounds the run: asking for more is refused by name, both numbers given.
+    if (const std::string over = qwen4_meta::context_refusal(shape_.context_length, opt_.max_context); !over.empty())
+        throw std::runtime_error("qwen4exp: " + over);
+    // A file with no nextn block already printed its one line in load_shape() (plan_nextn); the rest say why the
+    // drafter is not running when the file does carry a block or the run turned it off.
+    if (draft_) {
+        std::fprintf(stderr, "hyper: qwen4exp: MTP drafter on: block 40 dense attention, up to 3 guesses a round "
+                             "(--mtp-guesses/--window)\n");
+    } else if (!opt_.draft) {
+        std::fprintf(stderr, "hyper: qwen4exp: the MTP drafter is off (--no-draft); the trunk runs alone\n");
+    } else if (shape_.n_nextn != 0) {
+        std::fprintf(stderr, "hyper: qwen4exp: the file's nextn block cannot be the drafter; running the trunk "
+                             "without a guess\n");
+    }
 
     n_head_ = shape_.n_head;
     n_kv_ = shape_.n_kv;
@@ -129,12 +136,12 @@ void Qwen4::load_geometry() {
     // The unit's two knobs.  The host parser has no per-arch flag group, so they are seeded here from the
     // environment; set_options() is the doorway a CLI flag would use (main.cpp is owned by another agent).
     {
-        const char* mb = std::getenv("STRATA_QWEN4_PLE_CACHE_MB");
+        const char* mb = std::getenv("HYPER_QWEN4_PLE_CACHE_MB");
         if (mb != nullptr) {
             const long long v = std::atoll(mb);
             if (v > 0) qopt_.ple_cache_bytes = (size_t) v << 20;
         }
-        const char* top = std::getenv("STRATA_QWEN4_QSA_TOP");
+        const char* top = std::getenv("HYPER_QWEN4_QSA_TOP");
         if (top != nullptr) {
             const int v = std::atoi(top);
             if (v != 0) {   // 0 asks for the published default, as it always did
@@ -146,7 +153,7 @@ void Qwen4::load_geometry() {
         }
         // The indexer cache's storage: q4_0 by default, q8_0 and f16 still selectable.  A Qwen4 knob, so it is
         // seeded here from the unit's own environment and never reaches another arch.
-        const char* idf = std::getenv("STRATA_QWEN4_IDX_KV");
+        const char* idf = std::getenv("HYPER_QWEN4_IDX_KV");
         if (idf != nullptr && idf[0] != '\0') {
             const std::string f(idf);
             if (f == "q4_0") qopt_.idx_fmt = qwen4::QsaCacheFmt::kQ4_0;
@@ -156,25 +163,25 @@ void Qwen4::load_geometry() {
                 throw std::runtime_error("qwen4exp: --idx-kv is q4_0, q8_0 or f16; this run asked for " + f);
         }
         // P2's control arm: 0 runs the block one token a call again, for a same-binary A/B.
-        const char* plb = std::getenv("STRATA_QWEN4_PLE_BATCH");
+        const char* plb = std::getenv("HYPER_QWEN4_PLE_BATCH");
         ple_batch_ = !(plb != nullptr && std::atoi(plb) == 0);
         if (!ple_batch_)
-            std::fprintf(stderr, "hyper: qwen4exp: PLE block one token a call (STRATA_QWEN4_PLE_BATCH=0)\n");
+            std::fprintf(stderr, "hyper: qwen4exp: PLE block one token a call (HYPER_QWEN4_PLE_BATCH=0)\n");
         // set_options() may have supplied the value: it is held to the same rule.
         if (const std::string why =
                 qwen4::top_blocks_problem(qopt_.qsa_top_blocks, qwen4::kQsaTopBlocks, qwen4::kQsaRatio);
             !why.empty())
             throw std::runtime_error(why);
-        const char* gdn = std::getenv("STRATA_QWEN4_GDN");
+        const char* gdn = std::getenv("HYPER_QWEN4_GDN");
         if (gdn != nullptr) gdn_fused_ = std::atoi(gdn) != 0;
-#ifdef STRATA_POLY_GDN_MMA
+#ifdef HYPER_GDN_MMA_KERNELS
         // The chunked prefill the rest of the tree uses, when this card and shape fit it.  Decode calls and calls
-        // that need a snapshot stay on the chain; STRATA_GDN_MMA=0 is the same-binary control arm.
-        const char* mma = std::getenv("STRATA_GDN_MMA");
+        // that need a snapshot stay on the chain; HYPER_GDN_MMA=0 is the same-binary control arm.
+        const char* mma = std::getenv("HYPER_GDN_MMA");
         const bool mma_asked = mma == nullptr || std::atoi(mma) != 0;
         gdn_mma_ready_ = mma_asked && kernels::gdn_mma_available(s_dim_, v_heads_, k_heads_);
         if (gdn_mma_ready_) {
-            std::fprintf(stderr, "hyper: qwen4exp: GDN prefill through the chunked MMA (STRATA_GDN_MMA=0 the chain)\n");
+            std::fprintf(stderr, "hyper: qwen4exp: GDN prefill through the chunked MMA (HYPER_GDN_MMA=0 the chain)\n");
         } else if (mma_asked) {
             // Asked for, offered by neither the shape nor the card: the prefill keeps the chain.  Said out loud so a
             // missing "through the chunked MMA" line is not mistaken for a chain that ran because it was faster.
@@ -183,15 +190,15 @@ void Qwen4::load_geometry() {
         }
 #endif
         // P1's control arm: 0 selects on the host again (the old D2H + sort path), for a same-binary A/B.
-        const char* sel = std::getenv("STRATA_QWEN4_QSA_SELECT");
+        const char* sel = std::getenv("HYPER_QWEN4_QSA_SELECT");
         idx_host_select_ = sel != nullptr && std::atoi(sel) == 0;
-        if (idx_host_select_) std::fprintf(stderr, "hyper: qwen4exp: QSA selection on the host (STRATA_QWEN4_QSA_SELECT=0)\n");
+        if (idx_host_select_) std::fprintf(stderr, "hyper: qwen4exp: QSA selection on the host (HYPER_QWEN4_QSA_SELECT=0)\n");
     }
 
     // The QSA indexer: 1 uses the mask above 2048 tokens (the rule), 2 forces it at any length (the
     // short-context equivalence A/B), 0 never runs it (the dense reference).
     {
-        const char* v = std::getenv("STRATA_QWEN4_QSA");
+        const char* v = std::getenv("HYPER_QWEN4_QSA");
         qsa_mode_ = v != nullptr ? std::atoi(v) : 1;
         if (qsa_mode_ < 0 || qsa_mode_ > 3) qsa_mode_ = 1;
         std::fprintf(stderr, "hyper: qwen4exp: QSA indexer mode %d (%s)\n", qsa_mode_,
@@ -240,11 +247,11 @@ void Qwen4::load_geometry() {
         // The reader prints its own one-line open summary (PleTable::open_line(), "ple: table streamed from
         // disk, ...") when subsystem logging is on; the unit does not print a second copy.
         if (!m.note.empty()) std::fprintf(stderr, "hyper: qwen4exp: PLE shape note: %s\n", m.note.c_str());
-        // A rollback for an A/B on one binary: STRATA_QWEN4_PLE=0 runs block 1 without the per-layer embedding.
-        const char* off = std::getenv("STRATA_QWEN4_PLE");
+        // A rollback for an A/B on one binary: HYPER_QWEN4_PLE=0 runs block 1 without the per-layer embedding.
+        const char* off = std::getenv("HYPER_QWEN4_PLE");
         if (off != nullptr && off[0] == '0') {
             ple_on_ = false;
-            std::fprintf(stderr, "hyper: qwen4exp: PLE disabled by STRATA_QWEN4_PLE=0\n");
+            std::fprintf(stderr, "hyper: qwen4exp: PLE disabled by HYPER_QWEN4_PLE=0\n");
         }
     }
 }
@@ -284,10 +291,10 @@ void Qwen4::load_layer(int il) {
     // token.  A gated delta net's launches are the same every token.  Block 1 stays out: its PLE n-gram rows come
     // from the token ids of the call, which a replay would not see.  qwen4_replay.hpp holds the rule and why the
     // QSA modes 2 and 3 (host-side A/B arms) cannot be captured.  A host-only selector (no workspace, or
-    // STRATA_QWEN4_QSA_SELECT=0) clears the flag again in assign_scratch().
-    // STRATA_QWEN4_REPLAY=0 is the control arm: every layer runs its launches eagerly, as it did before the change.
+    // HYPER_QWEN4_QSA_SELECT=0) clears the flag again in assign_scratch().
+    // HYPER_QWEN4_REPLAY=0 is the control arm: every layer runs its launches eagerly, as it did before the change.
     static const bool replay_on = [] {
-        const char* v = std::getenv("STRATA_QWEN4_REPLAY");
+        const char* v = std::getenv("HYPER_QWEN4_REPLAY");
         return v == nullptr || std::atoi(v) != 0;
     }();
     L.fixed = replay_on && qwen4::layer_replays(B.gdn, il, qsa_mode_, ple_on_);
@@ -354,7 +361,7 @@ void Qwen4::load_drafter() {
     // checked there.  dense_ is the arena the second pass fills.
     if (dense_ == nullptr) return;
     check_draft_block();
-    std::fprintf(stderr, "hyper: qwen4exp: drafter block 40: QSA attention (STRATA_QWEN4_MTP_QSA=0 keeps it dense), "
+    std::fprintf(stderr, "hyper: qwen4exp: drafter block 40: QSA attention (HYPER_QWEN4_MTP_QSA=0 keeps it dense), "
                          "MoE top %d, nextn.hc_head mixer\n",
                  shape_.n_used);
 }
@@ -422,7 +429,7 @@ void Qwen4::alloc_caches() {
             B.vals = (uint16_t*) kv_alloc(row, 1);
         }
         // The QSA pool cache: one pooled key (idx_key values) per compress_ratio positions.
-        const int ratio = shape_.compress[(size_t) il] > 0 ? shape_.compress[(size_t) il] : 4;
+        const int ratio = shape_.compress_at(il) > 0 ? shape_.compress_at(il) : 4;
         B.idx_pool_rows = (opt_.max_context + ratio - 1) / ratio + 1;
         // The indexer cache in the selected format: quant bytes then the dim/32 half scales a key.  q4_0 is
         // 72 bytes a 128-key, 11.5 MiB a layer at 131072, against f16's 256 bytes and 40 MiB.
@@ -655,7 +662,7 @@ uint8_t* Qwen4::save_indexer_rows(int64_t first, int64_t n, uint8_t* dst) const 
         if (!qwen4::indexer_layer_saved(il, n_layer_, B.idx_pool != nullptr, B.idx_raw_bytes != 0,
                                         qwen4::mtp_qsa_enabled()))
             continue;
-        const int ratio = shape_.compress[(size_t) il] > 0 ? shape_.compress[(size_t) il] : qwen4::kQsaRatio;
+        const int ratio = shape_.compress_at(il) > 0 ? shape_.compress_at(il) : qwen4::kQsaRatio;
         const size_t raw_n = (size_t) n * (size_t) g.raw_row;
         const size_t pool_n = (size_t) n * (size_t) g.pooled_row;
         ck(cudaMemcpy(dst, B.idx_pool + (size_t) first * (size_t) g.raw_row, raw_n, cudaMemcpyDeviceToHost),
@@ -681,7 +688,7 @@ const uint8_t* Qwen4::load_indexer_rows(const uint8_t* src, int64_t from, int64_
         if (!qwen4::indexer_layer_saved(il, n_layer_, B.idx_pool != nullptr, B.idx_raw_bytes != 0,
                                         qwen4::mtp_qsa_enabled()))
             continue;
-        const int ratio = shape_.compress[(size_t) il] > 0 ? shape_.compress[(size_t) il] : qwen4::kQsaRatio;
+        const int ratio = shape_.compress_at(il) > 0 ? shape_.compress_at(il) : qwen4::kQsaRatio;
         const size_t piece_bytes = (size_t) count * (size_t) g.row_bytes();
         const size_t raw_n = (size_t) n * (size_t) g.raw_row;
         if (raw_n > 0)
@@ -851,13 +858,13 @@ void Qwen4::gdn(Block& B, int n) {
         // and runs the recurrence over the whole call, instead of the row-at-a-time state kernel.  Snapshots and
         // decode stay on the chain, which is what the snapshot bit exists for.
         bool mma = false;
-#ifdef STRATA_POLY_GDN_MMA
+#ifdef HYPER_GDN_MMA_KERNELS
         mma = gdn_mma_ready_ && snap_bits_ == 0 && !recording_ && n >= 64;
 #endif
         conv4_silu(proj_, B.past, fp(B.conv), qkv_, conv_dim_, n, st_, snap ? snap + (B.past - state_) : nullptr,
                    rec_n_, mma ? 0u : bits);
         bool done = false;
-#ifdef STRATA_POLY_GDN_MMA
+#ifdef HYPER_GDN_MMA_KERNELS
         if (mma)
             done = gdn_mma_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, ones_, fp(B.norm), gated_, s_dim_,
                                 v_heads_, k_heads_, n, rms_eps_, st_, false);
@@ -932,7 +939,7 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
     // short-context equivalence A/B).
     const int64_t end = pos + n;
     // Block 40 is a QSA layer like the trunk's: above kQsaSparseAbove it selects the indexer's top blocks, which
-    // is the layer it was trained as.  STRATA_QWEN4_MTP_QSA=0 keeps the drafter dense over the whole prefix, the
+    // is the layer it was trained as.  HYPER_QWEN4_MTP_QSA=0 keeps the drafter dense over the whole prefix, the
     // arm it ran before 2026-12-05.  Every other layer sees mtp_dense_ false and is unaffected.
     const bool sparse = qwen4::qsa_selection_runs(mtp_dense_, end, qsa_mode_, B.idx_pool != nullptr,
                                                   qwen4::mtp_qsa_enabled());
@@ -944,23 +951,23 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
     const bool use_mask = sparse && n_head_ % n_kv_ == 0 && head_dim_ == 256;
     if (use_mask) {
         Profile::Dev dev(Stage::Sparse, st_, n);
-        // The tiled tensor-core kernel is the default.  STRATA_QWEN4_FLASH=0 selects the older
+        // The tiled tensor-core kernel is the default.  HYPER_QWEN4_FLASH=0 selects the older
         // position-at-a-time mask kernel as the control arm.  Both read the same selection and
         // answer within fp16 rounding (qwen4_attend_flash_test).  Every KV format has both arms.
         static const bool flash_on = [] {
-            const char* v = std::getenv("STRATA_QWEN4_FLASH");
+            const char* v = std::getenv("HYPER_QWEN4_FLASH");
             const bool on = v == nullptr || std::atoi(v) != 0;
             std::fprintf(stderr, "hyper: qwen4exp: sparse attention kernel: %s\n",
-                         on ? "tiled flash (STRATA_QWEN4_FLASH=0 for the mask kernel)"
-                            : "mask (STRATA_QWEN4_FLASH=0)");
+                         on ? "tiled flash (HYPER_QWEN4_FLASH=0 for the mask kernel)"
+                            : "mask (HYPER_QWEN4_FLASH=0)");
             return on;
         }();
         // The split arm cuts the selected blocks over the card's SMs and merges the partials: the one-launch
         // kernel runs two blocks for a decode row, which is a latency measurement, not a bandwidth one.
-        // Measured 2026-12-06: rows 1, 16 heads, 2 KV heads, 512 selected blocks.  STRATA_QWEN4_FLASH_SPLIT=0
+        // Measured 2026-12-06: rows 1, 16 heads, 2 KV heads, 512 selected blocks.  HYPER_QWEN4_FLASH_SPLIT=0
         // is the same-binary control arm.
         static const bool split_on = [] {
-            const char* v = std::getenv("STRATA_QWEN4_FLASH_SPLIT");
+            const char* v = std::getenv("HYPER_QWEN4_FLASH_SPLIT");
             return !(v != nullptr && std::atoi(v) == 0);
         }();
         const bool mma = flash_on && qwen4::attend_flash_q4_supported(head_dim_, n_head_, n_kv_);
@@ -1047,10 +1054,10 @@ void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, 
     // The gated mean and h0's Q8_1 image in one launch: a call that hands its branch input to a product saves the
     // separate quantize, which is one launch a read at every row count.
     const bool q8_h0 = h0_q8 != nullptr && e % 32 == 0;
-    // STRATA_HC_MEAN_Q8=0 is the control arm: the gated mean, then the separate image.  It is also the fallback
+    // HYPER_HC_MEAN_Q8=0 is the control arm: the gated mean, then the separate image.  It is also the fallback
     // whenever the fused form is off, so the branch product always has its image.
     static const bool mean_q8_on = [] {
-        const char* v = std::getenv("STRATA_HC_MEAN_Q8");
+        const char* v = std::getenv("HYPER_HC_MEAN_Q8");
         return !(v != nullptr && std::atoi(v) == 0);
     }();
     auto mean = [&](const float* xh) {
@@ -1067,9 +1074,9 @@ void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, 
     // write-back.  It holds bit parity with the five calls below on the shape it serves.  MEASURED 2026-12-06: it
     // is SLOWER than the five calls here (36.8 t/s against 46.7 on mode A), because its first launch recomputes the
     // grouped norm in every group and its second is eight blocks wide.  It stays as the base for the next attempt
-    // and is off by default; STRATA_QWEN4_HC2=1 runs it.
+    // and is off by default; HYPER_QWEN4_HC2=1 runs it.
     static const bool hc2_on = [] {
-        const char* v = std::getenv("STRATA_QWEN4_HC2");
+        const char* v = std::getenv("HYPER_QWEN4_HC2");
         return v != nullptr && std::atoi(v) != 0;
     }();
     if (hc2_on && xh_in == nullptr && qwen4::hc2_matches(hc, e, lr) && down_inject.type == kGgmlQ8_0 &&
@@ -1100,9 +1107,9 @@ void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, 
     // where the products are GEMMs and the card's tiles win.
     // The five-call path is the default: its two products are the decode MMVQ kernel.  The fused kernel keeps one
     // block a row; measured at 1.25 ms a call for three rows it was the window's largest cost, 10x the five calls.
-    // STRATA_HC_FUSED=1 is the control arm that measures the old fused read.
+    // HYPER_HC_FUSED=1 is the control arm that measures the old fused read.
     static const bool hc_fused = [] {
-        const char* v = std::getenv("STRATA_HC_FUSED");
+        const char* v = std::getenv("HYPER_HC_FUSED");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     if (hc_fused && !q8_h0 && n <= kHcFusedRows && down_inject.type == kGgmlQ8_0 && up.type == kGgmlQ8_0 &&
@@ -1113,7 +1120,7 @@ void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, 
     }
     // The fast read: the grouped norm and the SiLU/inject epilogue each write the Q8_1 activation image too, so
     // the two products lose their separate quantize launch.  Same bytes, same kernels' outputs; a window's rows
-    // only (a prompt batch keeps the five calls).  STRATA_QWEN4_HC_FAST=0 is the control arm.
+    // only (a prompt batch keeps the five calls).  HYPER_QWEN4_HC_FAST=0 is the control arm.
     if (n <= qwen4::kHcFastRows && qwen4::hc_fast_enabled() && qwen4::hc_norm_q8(resid, fp(norm), hc_xh_, q8_, hc,
                                                                               e, n, rms_eps_, st_)) {
         lin(down_inject, hc_xh_, hc_u_, n, q8_);
@@ -1239,10 +1246,10 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
         Profile::Dev sel(Stage::IdxSelect, st_, n);
         if (device_select) {
             // P4: the selector writes the mask's own rows and tails in one launch, so a decode step enqueues no
-            // memset and no packing copy.  Unset runs it; STRATA_QWEN4_QSA_PACK=0 keeps the memset, the batched
+            // memset and no packing copy.  Unset runs it; HYPER_QWEN4_QSA_PACK=0 keeps the memset, the batched
             // selector and the three strided copies, so old and new can be A/B'd on one binary.
             static const bool pack_select = [] {
-                const char* v = std::getenv("STRATA_QWEN4_QSA_PACK");
+                const char* v = std::getenv("HYPER_QWEN4_QSA_PACK");
                 return v == nullptr || std::atoi(v) != 0;
             }();
             if (pack_select &&
@@ -1259,9 +1266,9 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
             ck(cudaMemsetAsync(dsel + r, 0xFF, (size_t) gm * sizeof(qwen4::QsaSelection), cs(st_)),
                "qwen4 indexer selections");
             // P2: the card selects a group's rows in one launch instead of one launch a row.  The row body is
-            // the same, so the packed ids below are unchanged.  STRATA_QWEN4_QSA_ROWS=0 restores the loop.
+            // the same, so the packed ids below are unchanged.  HYPER_QWEN4_QSA_ROWS=0 restores the loop.
             static const bool rows_select = [] {
-                const char* v = std::getenv("STRATA_QWEN4_QSA_ROWS");
+                const char* v = std::getenv("HYPER_QWEN4_QSA_ROWS");
                 return v == nullptr || std::atoi(v) != 0;
             }();
             bool rows_done = false;
@@ -1330,7 +1337,7 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
 // gather at layer 1 finds them in flight instead of paying a demand fault a page on the compute thread.  The
 // row hash is the one ple_apply() takes at p0: the two predecessors come from the position ring, not the last
 // call, so a guess window that kept fewer tokens still hashes the right pair.  Advisory: nothing here can
-// change an answer, and the gather reads whatever the pool did not finish.  STRATA_PLE_PREFETCH_DECODE=0 is
+// change an answer, and the gather reads whatever the pool did not finish.  HYPER_PLE_PREFETCH_DECODE=0 is
 // the same-binary control arm.
 void Qwen4::prefetch_token(int32_t tok) {
     if (!ple_on_ || tok < 0) return;
@@ -1354,7 +1361,7 @@ void Qwen4::prefetch_guess(int32_t tok, int32_t prev1, int32_t prev2) { ple_pref
 
 void Qwen4::ple_prefetch(int32_t tok, int32_t prev1, int32_t prev2) {
     if (!ple_on_ || tok < 0) return;
-    const char* arm = std::getenv("STRATA_PLE_PREFETCH_DECODE");
+    const char* arm = std::getenv("HYPER_PLE_PREFETCH_DECODE");
     if (arm != nullptr && arm[0] == '0') return;
     const int nhead = ple_.meta().n_head;
     if (nhead <= 0 || nhead > 64) return;   // the file declares 16; 64 is only a guard on a corrupt header
@@ -1376,11 +1383,11 @@ void Qwen4::read_ids(const int32_t* tokens, int n) {
     // pages are the first touched.  The two positions before the read only steer the first two tokens; the
     // pool uses -1 there (the EOS cut, which is what a fresh sequence has), which costs at most two rows the
     // gather still reads itself and never changes an answer.
-    const bool timing = qwen4::profile_gate(std::getenv("STRATA_QWEN4_PROFILE"));
+    const bool timing = qwen4::profile_gate(std::getenv("HYPER_QWEN4_PROFILE"));
     const auto t0 = std::chrono::steady_clock::now();
     // The control arm for a same-binary A/B: 1 hashes every row and builds the page list here, before the
     // first layer, exactly as the prefetch did before the pool took the token ids.  Unset runs the pool.
-    const char* inline_env = std::getenv("STRATA_QWEN4_PLE_PREFAULT_INLINE");
+    const char* inline_env = std::getenv("HYPER_QWEN4_PLE_PREFAULT_INLINE");
     if (inline_env != nullptr && inline_env[0] == '1') {
         const int nhead = ple_.meta().n_head;
         std::vector<uint32_t> rows((size_t) n * (size_t) nhead);
@@ -1784,6 +1791,17 @@ void Qwen4::route(int, const float* logits, int32_t, int* ids, float* w, float* 
     qwen4::route_experts(logits, n_expert_, n_used_, ids, w, probs);
 }
 
+// The same rule as route(), on the card: one launch a layer, the prompt batch's picks and weights written to
+// device ids and w.  The arguments are Qwen35's for the same host rule (qwen35.cpp:969): gate 0 is the softmax,
+// in_scale 1 leaves the scores alone, no bias and no expert scale, norm true divides by the kept weights' sum
+// under ggml's 6.103515625e-5 floor, and w_scale 0 applies no extra scale.  route_rows()'s search breaks a tie by
+// the lower expert, as qwen4::route_experts() does.  moe_card() and moe_rows() call it only for a layer whose
+// three expert types have id kernels, with every slot already filled.
+bool Qwen4::route_card(int, int n, int32_t* ids, float* w) {
+    route_rows(rl_, n_expert_, n_used_, n, 0, 1.f, nullptr, nullptr, true, 0.f, ids, w, st_);
+    return true;
+}
+
 // The shared expert, times the sigmoid of its own gate.
 void Qwen4::moe_shared(const Layer& L, int il, int n) {
     // Six launches a layer, forty layers a token: gate and up, the swiglu, down, the scalar shexp gate dot and its
@@ -1793,9 +1811,9 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     // The fused launch runs one block a row.  At a decode row that is one SM on 3.1 MB of weights, which is a
     // latency, not a bandwidth, measurement: measured 2026-12-06, mode A, 11.4 t/s fused against **39.0 t/s** on
     // the six calls, so the six calls are the default and the fused launch is the control arm
-    // (STRATA_SHEXP_FUSED=1).  Do not flip this back without a same-binary A/B.
+    // (HYPER_SHEXP_FUSED=1).  Do not flip this back without a same-binary A/B.
     static const bool shexp_fused_on = [] {
-        const char* v = std::getenv("STRATA_SHEXP_FUSED");
+        const char* v = std::getenv("HYPER_SHEXP_FUSED");
         return v != nullptr && std::atoi(v) != 0;
     }();
     if (shexp_fused_on && n <= qwen4::kShexpFusedRows && L.sh_gate.type == kGgmlQ8_0 &&
@@ -1936,7 +1954,7 @@ void Qwen4::block_attend(int64_t pos, int n) {
     qwen4::hc_combine(mtp_x_, ao_, hc_b_attn_, hc, e, n, st_);
 }
 
-}  // namespace strata::poly
+}  // namespace hyper
 
 
 

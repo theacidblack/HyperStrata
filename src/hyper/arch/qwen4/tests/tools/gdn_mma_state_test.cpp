@@ -1,4 +1,4 @@
-// Optional real-model test: MODEL PROMPT_JSON PROFILE (STRATA_GDN_MMA=1 enables). Requires an MTP model.
+// Optional real-model test: MODEL PROMPT_JSON PROFILE (HYPER_GDN_MMA=1 enables). Requires an MTP model.
 // The prompt has at least 8192 numeric IDs. Use a fresh profile copied from the same seed for each arm.
 #include "runtime/engine.hpp"
 #include <algorithm>
@@ -8,7 +8,7 @@
 #include <iterator>
 #include <sstream>
 #include <stdexcept>
-using namespace strata::poly;
+using namespace hyper;
 namespace {
 void require(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 std::vector<int32_t> prompt_ids(const char* path) {
@@ -35,7 +35,7 @@ void same_logits(const std::vector<float>& expected, const float* actual) {
 int main(int argc, char** argv) {
     try {
         require(argc == 4,
-                "usage: poly_gdn_mma_state_test MODEL PROMPT_JSON PROFILE (STRATA_GDN_MMA=1 enables)");
+                "usage: hyper_gdn_mma_state_test MODEL PROMPT_JSON PROFILE (HYPER_GDN_MMA=1 enables)");
         Options options;
         options.model = argv[1]; options.profile = argv[3];
         options.max_context = 110000; options.threads = 6; options.prompt_batch = 2048;

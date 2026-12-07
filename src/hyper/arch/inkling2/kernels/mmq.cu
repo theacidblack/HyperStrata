@@ -1,18 +1,20 @@
 // src/hyper/arch/inkling2/kernels/mmq.cu - see the header.  The kernels are compiled from the llama.cpp checkout the build already takes
 // ggml from; src/prefill/ggml_cuda_host.cu supplies the host symbols of ggml-cuda.cu they use.
 #include "mmq.hpp"
+#include "hyper/kernels/native_mmvq.hpp"
 
 #include "common.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
 
+#include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
 
-namespace strata::poly {
+namespace hyper {
 
-#if STRATA_POLY_NVFP4
+#if HYPER_NVFP4
 // mmq_nvfp4.cu
 void nvfp4_w4a8(ggml_backend_cuda_context& ctx, const void* a, cudaStream_t s);
 bool nvfp4_w4a8_fits(int64_t w_rows, int cc, size_t smpbo);
@@ -28,18 +30,18 @@ bool nvfp4_halves_takes(int cc, int64_t w_rows, int64_t w_cols);
 namespace {
 
 // The types with kernels in this build: one template instance each in CMakeLists.txt.
-#define STRATA_POLY_MMQ_TYPES(X)                                                                                \
+#define HYPER_MMQ_TYPES(X)                                                                                \
     X(Q4_0) X(Q4_1) X(Q5_0) X(Q5_1) X(Q8_0) X(Q2_K) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K)                             \
     X(IQ1_S) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ3_XXS) X(IQ3_S) X(IQ4_NL) X(IQ4_XS) X(MXFP4)
 
 int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
 
-// NVFP4's prompt products: on RTX 50, with STRATA_PREFILL_NVFP4=w4a4, FP4 x FP4 on its FP4 tensor cores (the
+// NVFP4's prompt products: on RTX 50, with HYPER_PREFILL_NVFP4=w4a4, FP4 x FP4 on its FP4 tensor cores (the
 // instance built for 12.0a, as MXFP4's); otherwise, as on every other card, the weights decoded to int8 times Q8_1
 // rows (mmq_nvfp4.cu).
 bool nvfp4_fp4(int cc) {
     static const bool asked = [] {
-        const char* v = std::getenv("STRATA_PREFILL_NVFP4");
+        const char* v = std::getenv("HYPER_PREFILL_NVFP4");
         return v != nullptr && std::string(v) == "w4a4";
     }();
     return asked && cc == GGML_CUDA_CC_BLACKWELL;
@@ -75,10 +77,10 @@ bool Mmq::fits(int type, int64_t w_rows, int64_t w_cols) {
     const auto& dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
     switch (t) {
 #define X(T) case GGML_TYPE_##T:
-        STRATA_POLY_MMQ_TYPES(X)
+        HYPER_MMQ_TYPES(X)
 #undef X
         break;
-#if STRATA_POLY_NVFP4
+#if HYPER_NVFP4
         case GGML_TYPE_NVFP4:
             if (w_cols % QK_NVFP4 != 0) return false;
             if (nvfp4_fp4(dev.cc)) break;
@@ -115,7 +117,7 @@ bool Mmq::split_exact(int type, int64_t w_rows) {
     const ggml_type t = (ggml_type) type;
     const bool fallback = w_rows % 128 != 0;
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-#if STRATA_POLY_NVFP4
+#if HYPER_NVFP4
     if (t == GGML_TYPE_NVFP4 && !nvfp4_fp4(cc)) return !nvfp4_w4a8_stream_k(w_rows, cc);
 #endif
     for (int J = 8; J <= 128; J += 8) {
@@ -149,6 +151,24 @@ void Mmq::mul(const void* w, int type, int64_t w_rows, int64_t w_cols, size_t st
               int64_t ld_dst, void* stream) {
     if (n <= 0 || max_rows <= 0) return;
     const ggml_type t = (ggml_type) type;
+    // Re-check the tile before the switch.  fits() was proved for one shape (or one runtime config); a caller
+    // that changes the shape, or a lower-minor build on a same-major newer card, would otherwise reach
+    // mul_mat_q_case's switch with no case and GGML_ABORT (the comment at :66-67).  Take the engine's own
+    // non-MMQ path instead (runtime/engine.cpp:5520-5529): native_mmvq over the same q8_1 rows, 8 columns a
+    // launch.  Mmq::q8_bytes pads each row to 512 values, so the fallback reads xq directly only when w_cols
+    // is already a multiple of 512; otherwise refuse by name rather than abort.
+    if (!fits(type, w_rows, w_cols)) {
+        if (n == 1 && bounds == nullptr && ids == nullptr && ld_dst == w_rows && pad512(w_cols) == w_cols) {
+            const size_t token = kernels::native_q8_1_bytes((int) w_cols);
+            for (int at = 0; at < (int) total_rows; at += 8)
+                kernels::native_mmvq(type, w, (const uint8_t*) xq + (size_t) at * token,
+                                     dst + (size_t) at * (size_t) w_rows, (int) w_cols, (int) w_rows,
+                                     std::min(8, (int) total_rows - at), stream);
+            return;
+        }
+        throw std::runtime_error("mmq: no tile for tensor type " + std::to_string(type) + " at " +
+                                 std::to_string(w_rows) + "x" + std::to_string(w_cols));
+    }
     // the matrices are the channels of x; the tokens' rows are the columns of y and of dst
     mmq_args a = {};
     a.x = (const char*) w;
@@ -175,9 +195,9 @@ void Mmq::mul(const void* w, int type, int64_t w_rows, int64_t w_cols, size_t st
     const cudaStream_t s = (cudaStream_t) stream;
     switch (t) {
 #define X(T) case GGML_TYPE_##T: mul_mat_q_case<GGML_TYPE_##T>(ctx, a, s); break;
-        STRATA_POLY_MMQ_TYPES(X)
+        HYPER_MMQ_TYPES(X)
 #undef X
-#if STRATA_POLY_NVFP4
+#if HYPER_NVFP4
         case GGML_TYPE_NVFP4: {
             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
             if (nvfp4_fp4(cc)) {
@@ -198,4 +218,4 @@ void Mmq::mul(const void* w, int type, int64_t w_rows, int64_t w_cols, size_t st
     ck("mmq product");
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

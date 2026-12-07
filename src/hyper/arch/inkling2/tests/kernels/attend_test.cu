@@ -2,8 +2,8 @@
 // softmax and value kernels it takes without the room for them, and against itself: a token alone, with the
 // tokens of a call beside it, and with the position on the card.  The last three must be the same bits.
 //
-// usage: poly_attend_test   (exit 0: within 1e-5 of the other kernels and the same bits)
-#include "strata/hyper/kernels.hpp"
+// usage: hyper_attend_test   (exit 0: within 1e-5 of the other kernels and the same bits)
+#include "hyper/hyper/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -18,7 +18,7 @@
 
 namespace {
 
-using namespace strata::poly;
+using namespace hyper;
 
 constexpr int kDim = 64, kHeads = 32, kKvHeads = 8, kChunk = 8, kMaxRows = 32768, kBatch = 1024;
 

@@ -3,7 +3,9 @@
 
 #include "engine.hpp"
 
-#include "strata/artifact/gguf_reader.hpp"
+#include "model/qwen4_meta.hpp"
+
+#include "hyper/artifact/gguf_reader.hpp"
 
 #include <cuda_runtime.h>
 
@@ -17,7 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace strata::poly {
+namespace hyper {
 
 constexpr uint32_t kTypeF32 = 0, kTypeBF16 = 30;
 constexpr int kMaxUsed = 32;
@@ -126,7 +128,11 @@ public:
         if (no && no->is_num() && no->u != 0)
             throw std::runtime_error(path + " is not the first file of its model: give the one whose name ends in "
                                             "-00001-of-...");
-        const int n = count && count->is_num() ? (int) count->u : 1;
+        // One file is what a file without split.count is; the assumption is named once, never silent.
+        const qwen4_meta::Decision split = qwen4_meta::split_count(count);
+        if (split.refused) throw std::runtime_error("qwen4exp: " + split.text);
+        if (!split.text.empty()) std::fprintf(stderr, "hyper: qwen4exp: %s\n", split.text.c_str());
+        const int n = (int) split.value;
         if (n > 1) {
             char tail[40];
             std::snprintf(tail, sizeof(tail), "-00001-of-%05d.gguf", n);
@@ -210,4 +216,4 @@ private:
     std::unordered_map<std::string, Where> where_;
 };
 
-}  // namespace strata::poly
+}  // namespace hyper

@@ -110,9 +110,9 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         flags={
             "--cache-bias": ("qwen35moe",),
             "--layer-split": ("qwen35moe", "clover_moe"),
-            "STRATA_SSM_A_SIGN": ("qwen35moe",),
+            "HYPER_SSM_A_SIGN": ("qwen35moe",),
         },
-        arch_group=("--cache-bias", "STRATA_SSM_A_SIGN"),
+        arch_group=("--cache-bias", "HYPER_SSM_A_SIGN"),
     ),
     ArchRow(
         family="flint",
@@ -253,8 +253,8 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         },
         match_words=("qwen4",),
         flags={
-            "STRATA_QWEN4_PLE": ("qwen4exp",),
-            "STRATA_QWEN4_QSA": ("qwen4exp",),
+            "HYPER_QWEN4_PLE": ("qwen4exp",),
+            "HYPER_QWEN4_QSA": ("qwen4exp",),
             "--ple-cache-mb": ("qwen4exp",),
             "--qsa-top": ("qwen4exp",),
             "--idx-kv": ("qwen4exp",),
@@ -268,8 +268,8 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
             "--expert-stage-min-share": ("qwen4exp",),
         },
         arch_group=(
-            "STRATA_QWEN4_PLE",
-            "STRATA_QWEN4_QSA",
+            "HYPER_QWEN4_PLE",
+            "HYPER_QWEN4_QSA",
             "--ple-cache-mb",
             "--qsa-top",
             "--idx-kv",

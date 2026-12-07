@@ -1,8 +1,8 @@
-#include "strata/kernels/gdn_mma_policy.hpp"
+#include "hyper/kernels/gdn_mma_policy.hpp"
 #include <cstdio>
 #include <initializer_list>
 #include <stdexcept>
-using namespace strata::kernels;
+using namespace hyper::kernels;
 namespace {
 void require(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 }

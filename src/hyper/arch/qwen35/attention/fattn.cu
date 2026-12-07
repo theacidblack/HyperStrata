@@ -13,7 +13,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace strata::poly {
+namespace hyper {
 
 #if !defined(GGML_USE_HIP)
 namespace {
@@ -779,4 +779,4 @@ bool fattn_f16(const float*, const uint16_t*, const uint16_t*, int64_t, int, flo
 
 #endif
 
-}  // namespace strata::poly
+}  // namespace hyper

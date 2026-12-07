@@ -1,4 +1,4 @@
-// src/hyper/arch/qwen35/runtime/dev_steps.hpp - the decode step histogram (STRATA_DEV_LOG).
+// src/hyper/arch/qwen35/runtime/dev_steps.hpp - the decode step histogram (HYPER_DEV_LOG).
 //
 // A request's average decode rate hides the tail: one step that waited on the driver or the page
 // cache raises the mean and names nothing.  This keeps one duration per decode step, then prints
@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace strata::poly {
+namespace hyper {
 
 struct DevSteps {
     std::vector<double> ms;
@@ -23,4 +23,4 @@ struct DevSteps {
     std::string line() const;
 };
 
-}  // namespace strata::poly
+}  // namespace hyper

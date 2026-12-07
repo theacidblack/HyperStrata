@@ -2,13 +2,13 @@
 (third_party/records/llama.cpp/patches/fattn-mma.patch).
 These tests fail when the llama.cpp the build pins has a different fattn-mma-f16.cuh than the one the copy was made
 from, or when the patch no longer turns that file into the copy, so a move of the pin cannot leave the copy behind
-unnoticed.  They need the pinned checkout (third_party/llama.cpp, which setup fetches, or STRATA_GGML_DIR) and git;
+unnoticed.  They need the pinned checkout (third_party/llama.cpp, which setup fetches, or HYPER_GGML_DIR) and git;
 without them they are skipped.  No GPU.
 
     python -m unittest tools.test_fattn_sync
 
 To re-port after the pin moved: copy the new ggml/src/ggml-cuda/fattn-mma-f16.cuh to src/hyper/arch/qwen35/attention/fattn_mma.cuh, apply
-the patch (git apply --reject, then fix what did not fit), check with poly_fattn_test, then write the patch again
+the patch (git apply --reject, then fix what did not fit), check with hyper_fattn_test, then write the patch again
 (diff -u of the upstream file and the copy, paths a/fattn_mma.cuh and b/fattn_mma.cuh) and the sha256 in the
 copy's header.
 """
@@ -29,12 +29,12 @@ PATCH = ROOT / "third_party/records/llama.cpp/patches/fattn-mma.patch"
 
 
 def upstream() -> Path | None:
-    base = Path(os.environ.get("STRATA_GGML_DIR") or ROOT / "third_party/llama.cpp")
+    base = Path(os.environ.get("HYPER_GGML_DIR") or ROOT / "third_party/llama.cpp")
     f = base / "ggml/src/ggml-cuda/fattn-mma-f16.cuh"
     return f if f.is_file() else None
 
 
-@unittest.skipUnless(upstream(), "no pinned llama.cpp checkout (third_party/llama.cpp or STRATA_GGML_DIR)")
+@unittest.skipUnless(upstream(), "no pinned llama.cpp checkout (third_party/llama.cpp or HYPER_GGML_DIR)")
 class FattnSync(unittest.TestCase):
     def test_upstream_is_the_one_copied(self):
         want = re.search(r"sha256 is\n// ([0-9a-f]{64})", COPY.read_text()).group(1)

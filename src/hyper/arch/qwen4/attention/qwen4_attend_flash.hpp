@@ -18,7 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 
 /// Selected positions a tile: eight 4-position blocks, the unit the QSA selection comes in.
 inline constexpr int kFlashTile = 32;
@@ -111,4 +111,4 @@ void attend_flash_f16_split(const float* q, const uint16_t* kh, const uint16_t* 
                             const int32_t* sel_tail, float* out, void* scratch, void* stream,
                             const long long* at = nullptr);
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

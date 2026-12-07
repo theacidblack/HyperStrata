@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 
-import strata_tokenizer as ST  # noqa: E402
+import hyper_tokenizer as ST  # noqa: E402
 from serve.frontend import ChatTemplate, OutputParser  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service  # noqa: E402
 
@@ -20,7 +20,7 @@ class PreTokenizer(unittest.TestCase):
     def pieces(self, text):
         return ST.Tokenizer(["a"], [], pre="flint")._pieces(text)
 
-    def test_digits_then_ideographs_then_words_cut_where_capitals_end(self):
+    def test_digits_then_ideographyper_then_words_cut_where_capitals_end(self):
         self.assertEqual(self.pieces("1234567 dollars"), ["123", "456", "7", " dollars"])
         self.assertEqual(self.pieces("你好ab"), ["你好", "ab"])
         self.assertEqual(self.pieces("HTTPServer and McDonald's"), ["HTTPServer", " and", " Mc", "Donald's"])

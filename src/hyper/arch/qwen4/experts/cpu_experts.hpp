@@ -2,7 +2,7 @@
 //
 // The dot products and the activation quantizers are ggml-cpu's (ggml_get_type_traits_cpu), so an expert here
 // computes what llama.cpp's CPU backend computes for the same tensor.  The workers are this file's own: the pool
-// in strata/kernels/cpu/pool.hpp is built around the other model's expert blob.
+// in hyper/kernels/cpu/pool.hpp is built around the other model's expert blob.
 #pragma once
 
 #include <atomic>
@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace strata::poly {
+namespace hyper {
 
 /// Runs fn(0..n-1) on the workers and the calling thread, and returns when all of them are done.  A call from
 /// inside fn does its work on the thread it is on.
@@ -126,4 +126,4 @@ void cpu_experts_join(Workers& workers, Workers::Job job);
 /// was posted before the one before it was joined.  Diagnostic only, for the pipeline test; the engine never reads it.
 long long cpu_experts_post_allocations() noexcept;
 
-}  // namespace strata::poly
+}  // namespace hyper

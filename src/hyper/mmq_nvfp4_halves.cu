@@ -27,7 +27,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace strata::poly {
+namespace hyper {
 namespace {
 
 constexpr int kBN = 128;      // weight rows a block
@@ -336,4 +336,4 @@ void nvfp4_halves_mul(const void* w, int64_t w_rows, int64_t w_cols, size_t stri
 #endif
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

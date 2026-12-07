@@ -7,7 +7,7 @@
 #include <random>
 #include <stdexcept>
 
-using poly_scratch::plan;
+using hyper_scratch::plan;
 
 namespace {
 void require(bool condition, const char* message) {

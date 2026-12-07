@@ -3,8 +3,8 @@
 // Q8_1, for 1 to 8 columns.  To the activations as the card quantized them the product must be exact but for the
 // order of its float sums; the slots launch (native_mmvq_slots()) must give the bits of the single launches.
 //
-// usage: poly_mxfp4_test   (exit 0: all agree)
-#include "strata/kernels/native_mmvq.hpp"
+// usage: hyper_mxfp4_test   (exit 0: all agree)
+#include "hyper/kernels/native_mmvq.hpp"
 
 #include "ggml.h"
 
@@ -20,7 +20,7 @@
 
 namespace {
 
-using namespace strata;
+using namespace hyper;
 
 constexpr int kMxfp4 = 39, kBlock = 17, kQ8Block = 36;   // a Q8_1 block: a half2 (scale, sum) and 32 int8
 
@@ -145,6 +145,6 @@ int main() {
     // DeepSeek V4 Flash's down experts (2048 in, 4096 out) and smaller shapes, the small-K kernel's among them
     for (const auto& [n_in, n_out] : {std::pair{2048, 4096}, std::pair{512, 256}, std::pair{64, 96}})
         fails += check(n_in, n_out, rng);
-    std::printf("poly_mxfp4_test: %d failures; the largest error %.2g of the largest output\n", fails, most);
+    std::printf("hyper_mxfp4_test: %d failures; the largest error %.2g of the largest output\n", fails, most);
     return fails ? 1 : 0;
 }

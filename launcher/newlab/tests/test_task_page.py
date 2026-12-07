@@ -220,10 +220,26 @@ def test_unload_holds_until_the_port_is_free() -> None:
     )
     assert screen.state.word == "unloading"
     assert screen.state.free is False
+    # A direct read is cached: it never probes, even when the port changed.
     free["value"] = True
+    assert screen.state.word == "unloading"
+    # The worker that probed is the one that marks it free.
+    screen.mark_free()
     assert screen.state.word == "unloaded"
     assert unload_state("Qwen", 8099, False, 1.2).detail.endswith("8099 to be free")
     assert unload_state("Qwen", 8099, True, 1.2).word == "unloaded"
+
+
+def test_the_load_view_reads_the_service_start_policy() -> None:
+    """One give-up policy lives in the service; the view asks it, not 180."""
+    from types import SimpleNamespace
+
+    class PolicyServer:
+        def start_policy(self):
+            return SimpleNamespace(ready_timeout_s=12.0)
+
+    screen = LoadScreen.for_launch(PolicyServer(), {"title": "Qwen"}, "Qwen")
+    assert screen._give_up_seconds() == 12.0
 
 
 def test_unload_screen_renders_the_unloading_state() -> None:

@@ -27,6 +27,7 @@ a file twice or invents a number.
 from __future__ import annotations
 
 import time
+from collections import deque
 from dataclasses import replace
 
 from textual import events
@@ -42,10 +43,10 @@ from hyperlab.pages.server.inference import (
     Event,
     Request,
     Summary,
+    SummaryAccumulator,
     newest_summary,
     requests_of,
     scan,
-    summarise,
 )
 from hyperlab.pages.server.line_view import (
     WIDE_MIN,
@@ -112,7 +113,10 @@ class InferencePanel(Vertical):
         self.frozen = False
         self.current: Current | None = None
         self._raw: list[str] | None = None
-        self._rows: list = []
+        # A bounded ring, not an unbounded list: a long agent session must not
+        # grow the panel's memory or its per-tick cost (V-SRV-12).
+        self._rows: deque = deque(maxlen=MAX_RECORDS)
+        self._totals = SummaryAccumulator()
         self._kind = ""
         self._summary = Summary()
         self._painted = 0
@@ -142,10 +146,11 @@ class InferencePanel(Vertical):
     def window(self) -> list:
         if not self._rows:
             return []
+        rows = list(self._rows)
         if self.rows_back <= 0:
-            return self._rows[-MAX_RECORDS:]
-        end = max(0, len(self._rows) - self.rows_back)
-        return self._rows[max(0, end - MAX_RECORDS):end]
+            return rows[-MAX_RECORDS:]
+        end = max(0, len(rows) - self.rows_back)
+        return rows[max(0, end - MAX_RECORDS):end]
 
     def requests(self) -> list[Request]:
         return requests_of(self._rows)
@@ -195,7 +200,8 @@ class InferencePanel(Vertical):
                 rebuilt = True
         fresh = raw[start:]
         if rebuilt:
-            self._rows = []
+            self._rows.clear()
+            self._totals.reset()
             self.current = None
             self._kind = ""
             self._error = ""
@@ -212,7 +218,11 @@ class InferencePanel(Vertical):
                     # The engine summary carries no clock; the lab stamps the
                     # row when it first reads it, which is what a log clock is.
                     record = replace(record, at=observed)
+                # The row ring is display-only (deque maxlen).  The totals keep
+                # counting every parsed record, so a long run's summary is the
+                # whole run, not the last MAX_RECORDS rows.
                 self._rows.append(record)
+                self._totals.add(record)
                 if isinstance(record, Event) and record.word.upper() in (
                     "FAILED",
                     "ERROR",
@@ -221,7 +231,7 @@ class InferencePanel(Vertical):
                 if isinstance(record, Event) and record.word.upper() == "READY":
                     self._error = ""
             added = len(result.records)
-            self._summary = summarise(self._rows)
+            self._summary = self._totals.summary()
         self._raw = raw
         return added, rebuilt
 
@@ -329,7 +339,8 @@ class InferencePanel(Vertical):
             self._paint(body, self.window(), theme, room)
         elif following:
             if added:
-                for row in self._rows[total - added:]:
+                rows = list(self._rows)
+                for row in rows[total - added:]:
                     self._write(body, row, theme, room)
                 self._painted += added
             elif self._painted == 0 and total:

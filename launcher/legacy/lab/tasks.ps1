@@ -815,10 +815,10 @@ function Launch-Task($m) {
     if ($pack -and ((-not (Test-TokenizerPack $tok)) -or (Test-TokenizerStale $tok "$($m.gguf)"))) {
         $firstStart = $true
         $stages += @{ Kind = "proc"; Name = "tokenizer"; File = (Get-LabPython); Dir = $Root
-                      Args = @("-u", (Join-Path $Root "tools/strata_tokenizer.py"), "--gguf", $m.gguf, "--out", $pack) }
+                      Args = @("-u", (Join-Path $Root "tools/hyper_tokenizer.py"), "--gguf", $m.gguf, "--out", $pack) }
     }
     $stages += @{ Kind = "server"; Name = "server"; File = (Get-LabPython); Dir = $Root
-                  Args = @("-u", (Join-Path $Root "serve/server.py"), "--engine", "strata",
+                  Args = @("-u", (Join-Path $Root "serve/server.py"), "--engine", "hyper",
                            "--config", $cfgPath, "--port", "$($m.port)")
                   Port = [int]$m.port; Id = "$($m.id)" }
     $title = "Starting " + $m.title
@@ -1134,7 +1134,7 @@ function Get-CmakeGenerator([string]$dir) {
 }
 
 function Get-VisionSource {
-    foreach ($c in @((Join-Path $LabHome "src/llama.cpp"), (Join-Path $Root "third_party/llama.cpp"), (Join-Path $Root "build-hyper/_deps/strata_llamacpp-src"), (Join-Path $Root "build/_deps/strata_llamacpp-src"))) {
+    foreach ($c in @((Join-Path $LabHome "src/llama.cpp"), (Join-Path $Root "third_party/llama.cpp"), (Join-Path $Root "build-hyper/_deps/hyper_llamacpp-src"), (Join-Path $Root "build/_deps/hyper_llamacpp-src"))) {
         if (Test-Path (Join-Path $c "tools/mtmd")) { return $c }
     }
     return ""
@@ -1189,7 +1189,7 @@ function Start-CmakeTask([string]$source, [string]$title) {
         $lines += "exit /b 1"
         $lines += ")"
     }
-    $dep = Join-Path $abs "_deps/strata_llamacpp-src"
+    $dep = Join-Path $abs "_deps/hyper_llamacpp-src"
     $depDone = Join-Path $dep "CMakeLists.txt"
     if ($win) {
         $lines += ('if exist "' + $dep + '" if not exist "' + $depDone + '" (')
@@ -1211,7 +1211,7 @@ function Start-CmakeTask([string]$source, [string]$title) {
     # one that succeeded; cmake --build still regenerates by itself when a
     # CMakeLists changes. The marker is written by the batch, after a success.
     $confLine = (& $cmdText $conf)
-    $marker = Join-Path $abs "strata-configure.txt"
+    $marker = Join-Path $abs "hyper-configure.txt"
     $sameConf = $false
     if ((Test-Path -LiteralPath (Join-Path $abs "CMakeCache.txt")) -and (Test-Path -LiteralPath $marker)) {
         try { $sameConf = (((Get-Content -LiteralPath $marker -Raw) -as [string]).Trim() -eq $confLine.Trim()) } catch { $sameConf = $false }
@@ -1267,7 +1267,7 @@ function Start-CmakeTask([string]$source, [string]$title) {
         $lines += ":endbuild"
     }
     $lines += "echo [stage] install engine"
-    $depSrc = Join-Path $abs "_deps/strata_llamacpp-src"
+    $depSrc = Join-Path $abs "_deps/hyper_llamacpp-src"
     $srcCache = Join-Path $LabHome "src/llama.cpp"
     if ($srcCache -and $depSrc) {
         if ($win) {
@@ -1345,7 +1345,7 @@ function Start-CmakeTask([string]$source, [string]$title) {
             try { [void](Prune-EngineRows) } catch { }
         }
         if ($b.Vision -eq "1" -and (Test-LabWindows)) {
-            foreach ($c in @((Join-Path $Root "build-vision/bin/Release/strata-vision.exe"), (Join-Path $Root "build-vision/bin/strata-vision.exe"))) {
+            foreach ($c in @((Join-Path $Root "build-vision/bin/Release/hyper-vision.exe"), (Join-Path $Root "build-vision/bin/hyper-vision.exe"))) {
                 if (Test-Path $c) {
                     $fresh = ((Get-Item $c).LastWriteTime -ge $started)
                     if ($fresh -or -not (Test-Path $VisionExe)) {

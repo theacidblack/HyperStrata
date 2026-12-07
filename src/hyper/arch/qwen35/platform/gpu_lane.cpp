@@ -1,10 +1,10 @@
 // src/hyper/arch/qwen35/platform/gpu_lane.cpp - the lane table.  Sources for every number: RAW/audit/gpu-hw-2026-11-30/.
-#include "strata/core/gpu_lane.hpp"
+#include "hyper/core/gpu_lane.hpp"
 
 #include <cstdio>
 #include <string>
 
-namespace strata::core {
+namespace hyper::core {
 namespace {
 
 // One row per compute capability.  `smem_block` is the opt-in per-block figure the driver reports,
@@ -144,4 +144,4 @@ std::string gpu_start_problem(const GpuStart& s) {
     return gpu_lane_memory_problem(s.cc, s.need_bytes, s.free_bytes, s.total_bytes);
 }
 
-}  // namespace strata::core
+}  // namespace hyper::core

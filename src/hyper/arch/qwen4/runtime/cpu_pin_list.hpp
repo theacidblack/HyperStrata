@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-namespace strata::hostcli {
+namespace hyper::hostcli {
 
 // One pin value as logical processor numbers.
 // `available` holds the logical processors the process may use, ascending.
@@ -138,4 +138,4 @@ inline bool narrow_to_allowed(const std::vector<int>& available, std::vector<int
     return true;
 }
 
-}  // namespace strata::hostcli
+}  // namespace hyper::hostcli

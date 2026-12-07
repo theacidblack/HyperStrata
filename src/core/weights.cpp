@@ -1,11 +1,11 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
-#include "strata/core/weights.hpp"
+#include "hyper/core/weights.hpp"
 #include <vector>
 #include <cmath>
 
-#include "strata/kernels/f16_bits.hpp"
-#include "strata/platform/memory.hpp"
-#include "strata/platform/utf8_path.hpp"
+#include "hyper/kernels/f16_bits.hpp"
+#include "hyper/platform/memory.hpp"
+#include "hyper/platform/utf8_path.hpp"
 
 #include <cinttypes>
 #include <cuda_runtime.h>
@@ -22,7 +22,7 @@
 #include <unistd.h>
 #endif
 
-namespace strata::core {
+namespace hyper::core {
 namespace {
 
 constexpr uint64_t CHUNK = 8ull << 20;   // 8 MiB of SOURCE per staging round
@@ -93,7 +93,7 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
 bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::string& err,
                              const std::set<std::string>* skip) {
     const std::string path = pack_dir + "/index.txt";
-    std::FILE* f = strata::platform::fopen_utf8(path.c_str(), "rb");
+    std::FILE* f = hyper::platform::fopen_utf8(path.c_str(), "rb");
     if (!f) { err = "cannot open " + path; return false; }
     char line[1024];
     out = 0;
@@ -125,7 +125,7 @@ bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::st
 bool WeightTable::index_code_bits(const std::string& pack_dir, const std::string& name, int& code_bits,
                                   std::string& err) {
     const std::string path = pack_dir + "/index.txt";
-    std::FILE* f = strata::platform::fopen_utf8(path.c_str(), "rb");
+    std::FILE* f = hyper::platform::fopen_utf8(path.c_str(), "rb");
     if (!f) { err = "cannot open " + path; return false; }
     char line[1024];
     code_bits = -1;
@@ -154,7 +154,7 @@ bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>&
     const uint64_t elems = (uint64_t) r.elements;
     const bool raw16 = r.src_bytes == elems * 2;
     if (!raw16 && r.src_bytes != elems * 4) { err = name + ": unexpected source size"; return false; }
-    std::FILE* f = strata::platform::fopen_utf8((pack_dir_ + "/" + fn).c_str(), "rb");
+    std::FILE* f = hyper::platform::fopen_utf8((pack_dir_ + "/" + fn).c_str(), "rb");
     if (!f) { err = "cannot open " + pack_dir_ + "/" + fn; return false; }
     out.resize((size_t) elems);
     bool ok = true;
@@ -176,7 +176,7 @@ bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>&
 bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
                        const std::set<std::string>* skip) {
     const std::string path = pack_dir + "/index.txt";
-    std::FILE* idx = strata::platform::fopen_utf8(path.c_str(), "rb");
+    std::FILE* idx = hyper::platform::fopen_utf8(path.c_str(), "rb");
     if (!idx) { err = "cannot open " + path + " (run tools/pack_index.py)"; return false; }
 
     uint64_t pool = 0;
@@ -309,14 +309,14 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             if (cur) std::fclose(cur);
             const char* fn = file_name(r.file);
             const std::string p = pack_dir + "/" + (fn ? fn : "?");
-            cur = strata::platform::fopen_utf8(p.c_str(), "rb");
+            cur = hyper::platform::fopen_utf8(p.c_str(), "rb");
             if (!cur) { err = "cannot open " + p; cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
             cur_file = r.file;
 #if !defined(_WIN32)
             // ask for this file's remaining rows up front so their reads overlap
             for (size_t j = row_i; j < rows.size(); ++j)
                 if (rows[j].file == r.file && !skipped[j])
-                    strata::platform::advise_willneed(fileno(cur), rows[j].src_off, rows[j].src_bytes);
+                    hyper::platform::advise_willneed(fileno(cur), rows[j].src_off, rows[j].src_bytes);
 #endif
         }
 
@@ -434,7 +434,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                         for (uint64_t i = 0; i < elems; ++i) {
                             float v;
                             std::memcpy(&v, src + i * 4, 4);
-                            const uint16_t h = strata::kernels::f16_from_f32(v);
+                            const uint16_t h = hyper::kernels::f16_from_f32(v);
                             std::memcpy(o + i * 2, &h, 2);
                         }
                         host_src = stage_out;
@@ -451,7 +451,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                         for (uint64_t i = 0; i < elems; ++i) {
                             uint16_t h;
                             std::memcpy(&h, src + i * 2, 2);
-                            o[i] = strata::kernels::f32_from_f16(h);
+                            o[i] = hyper::kernels::f32_from_f16(h);
                         }
                         host_src = stage_out;
                         out_at = s.dst_off + done * 2;
@@ -532,7 +532,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         // the pack holds BF16 either promoted to f32 (4 B/elem) or as it is in the GGUF (a native pack, 2 B/elem)
         if (w.kind != WeightKind::Bf16InF32 || w.ne0 % 32 != 0 ||
             (w.src_bytes != (uint64_t) w.elements * 4 && w.src_bytes != (uint64_t) w.elements * 2)) {
-            err = "STRATA_HC_REQ8: " + name + " is not a BF16 tensor of whole 32-value blocks";
+            err = "HYPER_HC_REQ8: " + name + " is not a BF16 tensor of whole 32-value blocks";
             return false;
         }
         todo.push_back(&w);
@@ -542,7 +542,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     uint64_t total = 0;
     for (const WeightRef* w : todo) total += al((uint64_t) w->elements) + al((uint64_t) w->elements / 32 * 4);
     uint8_t* dev = nullptr;
-    if (cudaMalloc((void**) &dev, total) != cudaSuccess) { err = "STRATA_HC_REQ8: cudaMalloc failed"; return false; }
+    if (cudaMalloc((void**) &dev, total) != cudaSuccess) { err = "HYPER_HC_REQ8: cudaMalloc failed"; return false; }
     std::vector<float> src;
     std::vector<int8_t> q;
     std::vector<float> sc;
@@ -550,8 +550,8 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     for (WeightRef* w : todo) {
         const char* fn = file_name(w->file_id);
         const std::string path = pack_dir + "/" + (fn ? fn : "?");
-        std::FILE* f = strata::platform::fopen_utf8(path.c_str(), "rb");
-        if (!f) { err = "STRATA_HC_REQ8: cannot open " + path; return false; }
+        std::FILE* f = hyper::platform::fopen_utf8(path.c_str(), "rb");
+        if (!f) { err = "HYPER_HC_REQ8: cannot open " + path; return false; }
         src.resize((size_t) w->elements);
         const bool raw16 = w->src_bytes == (uint64_t) w->elements * 2;
 #if defined(_WIN32)
@@ -570,7 +570,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
             ok = std::fread(src.data(), 4, src.size(), f) == src.size();
         }
         std::fclose(f);
-        if (!ok) { err = "STRATA_HC_REQ8: cannot read the source bytes"; return false; }
+        if (!ok) { err = "HYPER_HC_REQ8: cannot read the source bytes"; return false; }
         const size_t nb = src.size() / 32;
         q.resize(src.size());
         sc.resize(nb);
@@ -587,7 +587,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         at += al(sc.size() * 4);
         if (cudaMemcpy(codes, q.data(), q.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(scales, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = "STRATA_HC_REQ8: upload failed";
+            err = "HYPER_HC_REQ8: upload failed";
             return false;
         }
         w->data = codes;
@@ -599,4 +599,4 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     return true;
 }
 
-}  // namespace strata::core
+}  // namespace hyper::core

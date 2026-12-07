@@ -1,5 +1,5 @@
 // src/core/cuda_arch_test.cpp - the CUDA architecture rule (cuda_arch_runs), header-only, no GPU.
-#include "strata/core/device.hpp"
+#include "hyper/core/device.hpp"
 
 #include <cstdio>
 #include <vector>
@@ -16,7 +16,7 @@ void expect(bool got, bool want, const char* what) {
 }
 
 bool runs(int card, std::vector<int> sass, std::vector<int> ptx) {
-    return strata::core::cuda_arch_runs(card, sass, ptx);
+    return hyper::core::cuda_arch_runs(card, sass, ptx);
 }
 
 }  // namespace

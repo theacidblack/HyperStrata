@@ -148,13 +148,16 @@ def test_states_ready_missing_no_file_not_ready(tmp_path: Path) -> None:
     ]
     write_models(lab, rows)
     loaded = models.load_rows(lab).rows
+    # The 24-layer loop file is refused at import (folder scan, picker, auto
+    # launcher), not at readiness: an existing row is the same Inkling 2 family
+    # in its loop layout and runs, so its state is ready with no reason.
     assert [models.model_state(row).word for row in loaded] == [
         "ready",
         "missing",
         "no file",
-        "not ready",
+        "ready",
     ]
-    assert "24-layer" in models.model_state(loaded[3]).reason
+    assert models.model_state(loaded[3]).reason == ""
 
 
 def test_new_blank_add_and_remove(tmp_path: Path) -> None:
@@ -611,7 +614,7 @@ def test_kv_note_narrows_to_the_family_and_reads_the_lane(tmp_path: Path) -> Non
     assert len(cell) <= 20
 
 
-def test_editor_labels_and_paths_shorten_in_the_middle(tmp_path: Path) -> None:
+def test_editor_labels_and_pathyper_shorten_in_the_middle(tmp_path: Path) -> None:
     from hyperlab.pages.editor.panels.editor_fields import panel as fields_panel
 
     long = "Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_M-Extra-Long-Name-For-the-Middle.gguf"

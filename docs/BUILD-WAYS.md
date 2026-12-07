@@ -80,7 +80,7 @@ a CUDA 12 toolkit, and lanes from 100 up need CUDA 13.0 or newer.
 
    ```
    cmake -S . -B build-hyper -G "Visual Studio 17 2022" -A x64 ^
-     -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON ^
+     -DCMAKE_BUILD_TYPE=Release -DHYPER_ENABLE_CUDA=ON -DGGML_NATIVE=ON ^
      -DCMAKE_CUDA_ARCHITECTURES=86
    ```
 
@@ -98,7 +98,7 @@ The first configure downloads the pinned llama.cpp source. It needs network acce
 
    ```
    cmake -S . -B build-hyper -G Ninja -DCMAKE_BUILD_TYPE=Release \
-         -DSTRATA_ENABLE_CUDA=ON -DGGML_NATIVE=ON -DCMAKE_CUDA_ARCHITECTURES=86
+         -DHYPER_ENABLE_CUDA=ON -DGGML_NATIVE=ON -DCMAKE_CUDA_ARCHITECTURES=86
    ```
 
 3. Build: `cmake --build build-hyper --target hyper --parallel 16`.

@@ -2,7 +2,7 @@
 //
 // Every scope is a pair of events on the call's stream.  The pair is created once and reused, so a profiled
 // batch pays two records a scope and no allocation.  end_call() synchronises one event and reads the whole
-// frame, then prints it.  With STRATA_QWEN4_PROFILE unset the whole file is two reads of a bool per scope.
+// frame, then prints it.  With HYPER_QWEN4_PROFILE unset the whole file is two reads of a bool per scope.
 //
 // Nothing here is on the default path: on_ is false unless the variable is set, and wants(n) is false for a
 // decode window, so no event is ever recorded inside a graph capture.
@@ -16,7 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 namespace {
 
 std::int64_t now_ns() {
@@ -29,7 +29,7 @@ constexpr int kPoolChunk = 64;   // pairs created at once; a 40-layer prompt cal
 }  // namespace
 
 Profile::Profile() {
-    const char* v = std::getenv("STRATA_QWEN4_PROFILE");
+    const char* v = std::getenv("HYPER_QWEN4_PROFILE");
     on_ = profile_gate(v);
     all_ = on_ && v != nullptr && (std::strcmp(v, "all") == 0 || std::strcmp(v, "2") == 0);
     if (on_)
@@ -167,7 +167,7 @@ void Profile::resolve_and_report() {
 
     const std::string text = format_report(frame_);
     std::fputs(text.c_str(), stderr);
-    if (const char* out = std::getenv("STRATA_QWEN4_PROFILE_OUT"); out != nullptr && out[0] != '\0') {
+    if (const char* out = std::getenv("HYPER_QWEN4_PROFILE_OUT"); out != nullptr && out[0] != '\0') {
         if (std::FILE* f = std::fopen(out, "ab"); f != nullptr) {
             std::fputs(text.c_str(), f);
             std::fclose(f);
@@ -215,4 +215,4 @@ Profile::Cpu::~Cpu() {
     p.frame_.stages[stage_index(stage_)].add_cpu(static_cast<double>(now_ns() - t0_) / 1e6);
 }
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

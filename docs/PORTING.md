@@ -52,14 +52,14 @@ Rules that are checked, not advice:
 ### Build the container
 
 The engine sources are not compiled directly into `hyper`. They are compiled inside
-`namespace hs_<arch>` by one generated wrapper per file:
+`namespace hyper_<arch>` by one generated wrapper per file:
 
 1. Write the container's source list to `src/hyper/arch/<name>/BUILD.txt`, one path per line,
    relative to the container folder. That file is the only list; the generator reads nothing else.
 2. Run `python tools/make_unity.py --arch <name>` (or `--all`). This writes
    `src/hyper/shell/gen/<name>/w_*.cpp` and `w_*.cu`.
-3. Add `<name>` to `_hs_arches` in the "one binary, four engines" block of `CMakeLists.txt`.
-   That loop creates the `hs_<name>` static library and links it into the `hyper` target.
+3. Add `<name>` to `_hyper_arches` in the "one binary, four engines" block of `CMakeLists.txt`.
+   That loop creates the `hyper_<name>` static library and links it into the `hyper` target.
 4. Add the name to `src/hyper/shell/dispatch.hpp`, and its entry to `shell/entries.hpp` and the
    dispatch in `shell/main.cpp`.
 
@@ -172,7 +172,7 @@ refuse it too.
 Each unit owns its tests. Add:
 
 - a kernel parity test per new kernel (`tests/` or `src/kernels`), registered with `add_test` in
-  `CMakeLists.txt`, named `poly_<name>_*`;
+  `CMakeLists.txt`, named `hyper_<name>_*`;
 - a server test that resolves the arch, its tool format, its template rule and its pictures;
 - a lab check in the shipped lab's table tests for the new row (a row with a bad field fails them).
 
@@ -204,8 +204,8 @@ that OS and lane; other lanes and other systems stay PENDING or REFUSED.
 
 | check | how | pass means | OS and tier |
 | --- | --- | --- | --- |
-| clean configure | `cmake -S . -B build-<name> -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=<arch>` | configure and build with no warning from the new unit | PROVEN on the OS and lane you ran; else PENDING |
-| engine tests | `ctest --test-dir build-<name> -C Release` | all pass, including the new `poly_<name>_*` | PROVEN on each OS you ran |
+| clean configure | `cmake -S . -B build-<name> -DHYPER_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=<arch>` | configure and build with no warning from the new unit | PROVEN on the OS and lane you ran; else PENDING |
+| engine tests | `ctest --test-dir build-<name> -C Release` | all pass, including the new `hyper_<name>_*` | PROVEN on each OS you ran |
 | load | `hyper --model FILE --serve` on the target card | `READY <context> stop` at 131072 | PROVEN for that OS and lane |
 | text | one chat request through `serve/server.py` | answer arrives, engine log shows read and decode | PROVEN for that OS and lane |
 | tools | one tool-call request | the family's call format parses | PROVEN for that OS and lane |

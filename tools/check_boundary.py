@@ -2,14 +2,14 @@
 """check_boundary.py - keep the shipped path and the legacy tree apart.
 
 The shipped engine is `hyper` (src/hyper, serve, launcher).  The tree also holds the older
-`strata` engine and its parts.  Those stay in the tree but nothing that ships may use them.
+`hyper` engine and its parts.  Those stay in the tree but nothing that ships may use them.
 
 The check has three parts:
 
 1. Legacy modules.  Live files and the CMake target chain of `hyper` must not use
-   strata_prefill, src/prefill, src/program, strata_engine, src/qwen35, strata_qwen35 or
+   hyper_prefill, src/prefill, src/program, hyper_engine, src/qwen35, hyper_qwen35 or
    tools/hip.  src/prefill/ggml_cuda_host.cu is the one allowed exception: the live
-   strata_poly_mmq library compiles it for ggml-cuda's host symbols.
+   hyper_mmq library compiles it for ggml-cuda's host symbols.
 
 2. Unported architectures.  The engine runs four architectures only: qwen35moe (alias
    clover_moe, tiel36), flint, inkling2 and qwen4exp.  Strings for any other architecture are
@@ -48,17 +48,17 @@ SIZE_LIMIT = 600
 
 # (label, pattern).  A label is a legacy module; a match is a boundary break.
 LEGACY_MODULES = (
-    ("strata_prefill", re.compile(r"\bstrata_prefill\b")),
+    ("hyper_prefill", re.compile(r"\bhyper_prefill\b")),
     ("src/prefill", re.compile(r"src[\\/]prefill\b")),
     ("src/program", re.compile(r"src[\\/]program\b")),
-    ("strata_engine", re.compile(r"\bstrata_engine\b")),
+    ("hyper_engine", re.compile(r"\bhyper_engine\b")),
     ("src/qwen35", re.compile(r"src[\\/]qwen35\b")),
-    ("strata_qwen35", re.compile(r"\bstrata_qwen35\b")),
+    ("hyper_qwen35", re.compile(r"\bhyper_qwen35\b")),
     ("tools/hip", re.compile(r"tools[\\/]hip\b")),
 )
-# the one src/prefill file the live path compiles, through strata_poly_mmq
+# the one src/prefill file the live path compiles, through hyper_mmq
 LEGACY_FILES_ALLOWED = {"src/prefill/ggml_cuda_host.cu"}
-LEGACY_TARGETS = {"strata_prefill", "strata_engine", "strata_qwen35", "strata_mmq", "strata_kq"}
+LEGACY_TARGETS = {"hyper_prefill", "hyper_engine", "hyper_qwen35", "hyper_mmq", "hyper_kq"}
 # a CMake target definition or link line for these is not a shipped-path break
 LIVE_CMAKE_ROOT = "hyper"
 
@@ -365,7 +365,7 @@ def _quoted(value: str) -> list[str]:
     return re.findall(r'"([^"]+)"', value)
 
 
-def parse_archs_py(path: Path) -> tuple[dict, tuple, str | None]:
+def parse_archyper_py(path: Path) -> tuple[dict, tuple, str | None]:
     try:
         tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
     except SyntaxError as err:
@@ -417,7 +417,7 @@ def isolation_check(root: Path) -> list[str]:
 
     # one registry per layer must name the same four families and the same arch names.  The
     # engine layer is four rows, one per container, so read them all and aggregate.
-    aliases, serve_fams, err = parse_archs_py(root / "serve" / "archs.py")
+    aliases, serve_fams, err = parse_archyper_py(root / "serve" / "archs.py")
     if err:
         out.append(f"  serve/archs.py:1: {err}")
     lab_fams, lab_archs, lab_presets, lab_aliases, lab_err = parse_lab_archs(

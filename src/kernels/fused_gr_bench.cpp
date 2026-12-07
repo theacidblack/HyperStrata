@@ -1,11 +1,11 @@
-// src/kernels/fused_gr_bench.cpp - fused_gr_read_multi: the AMD fast kernels (STRATA_GR_FAST) against the old
+// src/kernels/fused_gr_bench.cpp - fused_gr_read_multi: the AMD fast kernels (HYPER_GR_FAST) against the old
 // ones, bit for bit on every output (lo, rs, inject, mixed, the in-place R), and each one's time.
 //
 //     build/fused_gr_bench [iters] [T min] [T max] [cold sets]
 // With "cold sets" > 1 it also times the read with the weights rotating over that many copies (a layer's weights are
 // cold in the engine) and prints the per-stage split (norm / down / up) from the GPU stamps.
-#include "strata/kernels/fused_gr.hpp"
-#include "strata/kernels/verify_kernels.hpp"
+#include "hyper/kernels/fused_gr.hpp"
+#include "hyper/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -18,7 +18,7 @@
 #include <random>
 #include <vector>
 
-namespace K = strata::kernels;
+namespace K = hyper::kernels;
 
 static uint16_t bf16(float x) {
     uint32_t u;
@@ -219,10 +219,10 @@ int main(int argc, char** argv) {
             cudaMalloc((void**) &cqu[c], qu.size()); cudaMemcpy(cqu[c], qu.data(), qu.size(), cudaMemcpyHostToDevice);
             cudaMalloc((void**) &cwn[c], wn.size() * 4); cudaMemcpy(cwn[c], wn.data(), wn.size() * 4, cudaMemcpyHostToDevice);
         }
-        uint8_t* dqm; unsigned* dcnt;   // the q8_1 image of mixed (STRATA_QFUSE_HC) as the engine asks for it
+        uint8_t* dqm; unsigned* dcnt;   // the q8_1 image of mixed (HYPER_QFUSE_HC) as the engine asks for it
         cudaMalloc((void**) &dqm, (size_t) TM * (N / 32) * 36); cudaMalloc((void**) &dcnt, (N / 32) * 4);
         cudaMemset(dcnt, 0, (N / 32) * 4);
-        const bool with_q = std::getenv("STRATA_BENCH_QMIXED") != nullptr;
+        const bool with_q = std::getenv("HYPER_BENCH_QMIXED") != nullptr;
         unsigned long long* dst;
         cudaMalloc((void**) &dst, (size_t) iters * 4 * 8);
         std::vector<unsigned long long> hst((size_t) iters * 4);

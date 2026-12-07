@@ -2,16 +2,16 @@
 
 Derived by listing this folder. Nothing here is guessed.
 
-81 files: 71 sources (23 `.cpp`, 20 `.cu`, 3 `.cuh`, 25 `.hpp`), 9 Markdown
-docs and `BUILD.txt`. `CMakeLists.txt` makes 82 entries. 21 sources are compiled
-(`BUILD.txt`); 22 are test, bench and parity copies.
+83 files: 73 sources (24 `.cpp`, 20 `.cu`, 3 `.cuh`, 26 `.hpp`), 9 Markdown
+docs and `BUILD.txt`. `CMakeLists.txt` makes 84 entries. 21 sources are compiled
+(`BUILD.txt`); 23 are test, bench and parity copies.
 
 ## Layout
 
 | path | what |
 | --- | --- |
 | `flint.hpp` | the unit's header, at the folder root |
-| `runtime/` | host frame: `main.cpp`, `engine.cpp`/`.hpp`, `runtime.hpp`, the CLI and environment helpers, `dev_*`, `subsystem_log.hpp` |
+| `runtime/` | host frame: `main.cpp`, `engine.cpp`/`.hpp`, `runtime.hpp`, the CLI and environment helpers, `dev_*`, `subsystem_log.hpp`, `resident_gate.hpp` |
 | `model/` | `flint.cpp`, the unit's layers |
 | `kernels/` | the CUDA primitives: `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `fused_gr.cu`, the `.cuh` helpers and the `gdn_mma*` headers |
 | `experts/` | `cpu_experts.*`, `expert_hint.hpp`, `stage_copy.hpp`, `stage_plan.hpp` |
@@ -20,7 +20,7 @@ docs and `BUILD.txt`. `CMakeLists.txt` makes 82 entries. 21 sources are compiled
 | `platform/` | `device.cu`, `memory.cpp`, `gpu_lane.cpp` |
 | `vision/` | `vision.cpp`/`.hpp`, `vision_registry.hpp` |
 | `tests/kernels/` | the CUDA kernel tests, 13 files |
-| `tests/host/` | the host-helper tests, 6 files |
+| `tests/host/` | the host-helper tests, 7 files |
 | `tests/bench/` | `draft_cpu_bench.cpp` |
 | `tests/manual/` | `expert_parity.cpp`, `gdn_mma_state_test.cpp` |
 | `BUILD.txt`, `CMakeLists.txt` | build metadata |
@@ -30,7 +30,7 @@ docs and `BUILD.txt`. `CMakeLists.txt` makes 82 entries. 21 sources are compiled
 
 | file | class | pulled in by |
 | --- | --- | --- |
-| `model/flint.cpp` | unit source | `hs_flint_unit` in `CMakeLists.txt` |
+| `model/flint.cpp` | unit source | `hyper_flint_unit` in `CMakeLists.txt` |
 | `flint.hpp` | unit header | `model/flint.cpp:3`, `runtime/engine.cpp` |
 
 There is no dedicated Flint unit test in this folder. `tests/kernels/sink_attend_test.cu`
@@ -55,7 +55,7 @@ table. This trim is local to the copy; the parent builds the copy through
 
 The five `gdn_mma*` files stayed in `kernels/`: they carry no family prefix and are part
 of the shared GDN MMA kernel path compiled from `kernels/kernels.cu` under
-`STRATA_POLY_GDN_MMA`. Flint's own model does not use GDN.
+`HYPER_GDN_MMA`. Flint's own model does not use GDN.
 
 ## 3. Shared engine sources present
 
@@ -65,18 +65,18 @@ of the shared GDN MMA kernel path compiled from `kernels/kernels.cu` under
 `vision/vision_registry.hpp`, `cache/conversations.hpp`, `drafter/guesses.hpp`,
 `experts/stage_copy.hpp`, `experts/stage_plan.hpp`, `runtime/runtime.hpp`,
 `runtime/cache_policy.hpp`, `runtime/read_policy.hpp`, `runtime/env_policy.hpp`,
-`experts/expert_hint.hpp`, `runtime/main_cli_env.hpp`, `runtime/subsystem_log.hpp`,
+`runtime/resident_gate.hpp`, `experts/expert_hint.hpp`, `runtime/main_cli_env.hpp`, `runtime/subsystem_log.hpp`,
 `runtime/halves_policy.hpp`, `kernels/mmq.cu`/`.hpp`, `kernels/mmq_nvfp4.cu`,
 `kernels/mmq_nvfp4_halves.cu`, and the `kernels/gdn_mma*` files.
 
 `kernels/kernels.cu`, `kernels/fwht.cu`, `kernels/mmq*.cu` are copies of the shared CUDA
 primitives. In the current milestone the parent compiles each once, in
-`strata_poly_engine` and `strata_poly_mmq`; `CMakeLists.txt` here compiles no
+`hyper_engine` and `hyper_mmq`; `CMakeLists.txt` here compiles no
 `.cu` file at all.
 
 ## 4. Tests and benches present
 
-22 files: a name ending `_test.*` or `_bench.*`, plus `expert_parity.cpp`.
+23 files: a name ending `_test.*` or `_bench.*`, plus `expert_parity.cpp`.
 
 | file | notes |
 | --- | --- |
@@ -87,6 +87,7 @@ primitives. In the current milestone the parent compiles each once, in
 | `tests/kernels/route_test.cu`, `tests/manual/expert_parity.cpp` | shared routing and expert parity |
 | `tests/host/gdn_mma_control_test.cpp`, `tests/manual/gdn_mma_state_test.cpp`, `tests/kernels/gdn_mma_test.cu` | shared GDN MMA path |
 | `tests/host/conversations_test.cpp`, `tests/host/guesses_test.cpp`, `tests/host/stage_copy_test.cpp`, `tests/host/workers_test.cpp`, `tests/host/draft_race_test.cpp` | shared host helpers |
+| `tests/host/resident_gate_test.cpp` | the full-VRAM gate: `runtime/resident_gate.hpp`, host only, no card |
 | `tests/bench/draft_cpu_bench.cpp` | shared bench |
 
 ## 5. Compiled sources
@@ -111,8 +112,8 @@ primitives. In the current milestone the parent compiles each once, in
 - `runtime/main.cpp:1` still says the binary is "Qwen3.6, Flint and Inkling 2".
 - `vision/vision_registry.hpp:50` still says the help joins "qwen35moe and Inkling 2",
   although the table now holds the `flint` row only.
-- The stage switches are family-neutral now: `STRATA_STAGE_INFO`,
-  `STRATA_STAGE_LOG`, `STRATA_STAGE_GROUP_MAX` in the shared staging code
-  (`runtime/engine.cpp:8056`, `8104`, `8178`, `8182`) and `STRATA_NVFP4_HALVES` in
+- The stage switches are family-neutral now: `HYPER_STAGE_INFO`,
+  `HYPER_STAGE_LOG`, `HYPER_STAGE_GROUP_MAX` in the shared staging code
+  (`runtime/engine.cpp:8056`, `8104`, `8178`, `8182`) and `HYPER_NVFP4_HALVES` in
   `kernels/mmq_nvfp4_halves.cu`. The Inkling 2V projector case is gone from
   `vision/vision.cpp`.

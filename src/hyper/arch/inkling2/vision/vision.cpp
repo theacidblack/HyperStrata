@@ -1,6 +1,6 @@
 // src/hyper/arch/inkling2/vision/vision.cpp - the in-engine image encoder (see vision.hpp).
 //
-// The encoder is the same llama.cpp clip path the separate strata-vision tool uses, with the same
+// The encoder is the same llama.cpp clip path the separate hyper-vision tool uses, with the same
 // preprocessor choice and the same SVE1 output record.  It runs on the CPU in RAM: use_gpu is false,
 // so clip never opens a CUDA context.
 
@@ -19,7 +19,7 @@
 #include <thread>
 #include <vector>
 
-#if defined(STRATA_ENABLE_VISION)
+#if defined(HYPER_ENABLE_VISION)
 
 #include "clip.h"
 #include "clip-impl.h"
@@ -29,7 +29,7 @@
 #include "mtmd-image.h"
 #include "mtmd-helper.h"
 
-namespace strata::poly {
+namespace hyper {
 
 namespace {
 
@@ -166,7 +166,7 @@ VisionEncoder::VisionEncoder(const std::string& mmproj, const std::string& arch,
     impl_ = std::make_unique<Impl>();
     if (threads <= 0) threads = std::max(1u, std::thread::hardware_concurrency() / 2);
     impl_->threads = threads;
-    // The text model is not opened: clip is called directly, as strata-vision does, because llama.cpp's
+    // The text model is not opened: clip is called directly, as hyper-vision does, because llama.cpp's
     // mtmd init wants a text vocabulary this engine's arches do not all have.
     llama_log_set(quiet_log, nullptr);
     mtmd_helper_log_set(quiet_log, nullptr);
@@ -281,16 +281,16 @@ std::string VisionEncoder::encode(const std::string& image, const std::string& o
 
 bool vision_compiled() { return true; }
 
-}  // namespace strata::poly
+}  // namespace hyper
 
-#else  // !STRATA_ENABLE_VISION
+#else  // !HYPER_ENABLE_VISION
 
-namespace strata::poly {
+namespace hyper {
 
 struct VisionEncoder::Impl {};
 
 VisionEncoder::VisionEncoder(const std::string&, const std::string& arch, const std::string&, int, int) {
-    throw std::runtime_error("this hyper build has no image encoder; rebuild with STRATA_ENABLE_VISION=ON "
+    throw std::runtime_error("this hyper build has no image encoder; rebuild with HYPER_ENABLE_VISION=ON "
                              "to use --mmproj (the '" + arch + "' architecture accepts a projector)");
 }
 VisionEncoder::~VisionEncoder() = default;
@@ -301,6 +301,6 @@ std::string VisionEncoder::encode(const std::string&, const std::string&, Result
 }
 bool vision_compiled() { return false; }
 
-}  // namespace strata::poly
+}  // namespace hyper
 
 #endif

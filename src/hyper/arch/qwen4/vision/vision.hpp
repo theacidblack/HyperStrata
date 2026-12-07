@@ -1,9 +1,9 @@
 // src/hyper/arch/qwen4/vision/vision.hpp - the image encoder that can live inside hyper.exe.
 //
-// When the engine is built with STRATA_ENABLE_VISION, this wraps llama.cpp's mtmd/clip encoder and the
-// model's mmproj file.  The encoder is always the CPU's, in RAM, as the separate strata-vision tool is.
+// When the engine is built with HYPER_ENABLE_VISION, this wraps llama.cpp's mtmd/clip encoder and the
+// model's mmproj file.  The encoder is always the CPU's, in RAM, as the separate hyper-vision tool is.
 // It turns one picture into the rows the text model reads in place of its <|image_pad|> tokens and
-// writes the same SVE1 record the separate tool writes (tools/vision/strata_vision.cpp).
+// writes the same SVE1 record the separate tool writes (tools/vision/hyper_vision.cpp).
 //
 // A build without the encoder still compiles this file: the constructor refuses with one sentence, so
 // --mmproj is reported in the engine's usual one-line style and nothing else changes.
@@ -12,7 +12,7 @@
 #include <memory>
 #include <string>
 
-namespace strata::poly {
+namespace hyper {
 
 class VisionEncoder {
 public:
@@ -46,4 +46,4 @@ private:
 /// Whether this binary carries the encoder at all.
 bool vision_compiled();
 
-}  // namespace strata::poly
+}  // namespace hyper

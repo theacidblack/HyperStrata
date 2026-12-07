@@ -4,6 +4,7 @@
 #include "env_policy.hpp"
 #include "halves_policy.hpp"
 #include "read_policy.hpp"
+#include "resident_gate.hpp"
 #include "experts/stage_copy.hpp"
 #include "experts/stage_plan.hpp"
 
@@ -11,15 +12,15 @@
 #include "vision/vision_registry.hpp"
 #include "kernels/mmq.hpp"
 #include "runtime.hpp"
-#include "strata/hyper/kernels.hpp"
-#include "strata/core/batch_rows.hpp"
-#include "strata/core/family_split.hpp"
-#include "strata/core/hold_quota.hpp"
-#include "strata/core/tail_policy.hpp"
-#include "strata/core/window_budget.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/platform/memory.hpp"
-#include "strata/platform/utf8_path.hpp"
+#include "hyper/hyper/kernels.hpp"
+#include "hyper/core/batch_rows.hpp"
+#include "hyper/core/family_split.hpp"
+#include "hyper/core/hold_quota.hpp"
+#include "hyper/core/tail_policy.hpp"
+#include "hyper/core/window_budget.hpp"
+#include "hyper/kernels/native_mmvq.hpp"
+#include "hyper/platform/memory.hpp"
+#include "hyper/platform/utf8_path.hpp"
 
 #include "ggml.h"
 
@@ -37,7 +38,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
-#include <strata/platform/cpu_relax.hpp>
+#include <hyper/platform/cpu_relax.hpp>
 #include <mutex>
 #include <new>
 #include <numeric>
@@ -57,11 +58,17 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#if defined(hyper)
+#undef hyper   // rpcndr.h defines hyper as __int64; our namespace is hyper
+#endif
 #include <immintrin.h>
 #include <psapi.h>
+#if defined(hyper)
+#undef hyper   // rpcndr.h defines hyper as __int64; our namespace is hyper
+#endif
 #endif
 
-namespace strata::poly {
+namespace hyper {
 
 namespace {
 
@@ -71,23 +78,23 @@ namespace {
 // widths saved less work than their launches cost.
 constexpr int kTile[] = {32, 128};
 constexpr int kClasses = (int) (sizeof(kTile) / sizeof(kTile[0])) + 1;
-constexpr int kMaxStagedTiles = 8;   // the most size classes STRATA_POLY_STAGED_TILES makes of the staged experts
-// STRATA_SPLIT_MOE=1: the experts outside VRAM that one decode group stages to VRAM and computes on the card, beside
+constexpr int kMaxStagedTiles = 8;   // the most size classes HYPER_STAGED_TILES makes of the staged experts
+// HYPER_SPLIT_MOE=1: the experts outside VRAM that one decode group stages to VRAM and computes on the card, beside
 // the CPU's (moe()).  Bounded by the lane's buffers and by one add_scaled()'s rows.
 constexpr int kSplitRows = 8;
 
-// STRATA_MOE_TIME=1: a decode step's host time inside moe(), split into the launch lane and the rest, printed once a
+// HYPER_MOE_TIME=1: a decode step's host time inside moe(), split into the launch lane and the rest, printed once a
 // request.  It is a diagnostic only: unset, none of it runs (the flag is read once at start-up).
 bool moe_time_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_MOE_TIME");
+        const char* v = std::getenv("HYPER_MOE_TIME");
         return v != nullptr && v[0] == '1';
     }();
     return on;
 }
 std::atomic<long long> g_moe_launch_ns{0};
 std::atomic<long long> g_moe_launches{0};
-// STRATA_MOE_TIME=1: the router fence of one layer, summed for the request, so the line names the layers that wait.
+// HYPER_MOE_TIME=1: the router fence of one layer, summed for the request, so the line names the layers that wait.
 // Nothing touches it unless that flag was set at start-up.
 std::atomic<long long> g_fence_ns[128];
 
@@ -118,10 +125,10 @@ constexpr int kHalfMin = 128, kHalfMax = 2048;
 // age_ saturates here (it is a uint16_t).
 constexpr int kAgeCap = 60000;
 
-// The env flag, read once, as STRATA_FATTN_Q4 is.  Unset or any value but 1: the path without the lane.
+// The env flag, read once, as HYPER_FATTN_Q4 is.  Unset or any value but 1: the path without the lane.
 bool split_moe_env() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_SPLIT_MOE");
+        const char* v = std::getenv("HYPER_SPLIT_MOE");
         return v && std::atoi(v) == 1;
     }();
     return on;
@@ -455,10 +462,10 @@ void map_pages(const std::vector<std::pair<const uint8_t*, size_t>>& spans, cons
     // A thread per stream, each its own range of spans. One stream leaves the drive idle
     // between requests; four keep its queues full and halve a cold load.
     constexpr int kStreams = 4;
-    // STRATA_WARM=prefetch reads the windows with PrefetchVirtualMemory instead of
+    // HYPER_WARM=prefetch reads the windows with PrefetchVirtualMemory instead of
     // ReadFile: same pages, one syscall a window. Default: read and touch a window
-    // at a time. STRATA_WARM=twopass keeps the old whole-range read, then touch.
-    static const char* const mode = std::getenv("STRATA_WARM");
+    // at a time. HYPER_WARM=twopass keeps the old whole-range read, then touch.
+    static const char* const mode = std::getenv("HYPER_WARM");
     const bool prefetch = mode && std::strcmp(mode, "prefetch") == 0;
     const bool twopass = mode && std::strcmp(mode, "twopass") == 0;
     const int n = (int) std::min<size_t>(kStreams, spans.size());
@@ -646,6 +653,16 @@ void drop_images() {
 #endif
 }
 
+// An id above ggml's own enum has no traits and no block geometry: ggml_get_type_traits asserts (GGML_ABORT) and
+// the reader's payload() returns 0.  Two published Flint files carry type 143 (PTQ1_0, a fork-only ternary codec;
+// TODO.md W11), so every tensor that reaches a type is refused here, by name and id, before any sizing or launch.
+void refuse_unknown_type(const TensorInfo& t) {
+    if (t.type >= GGML_TYPE_COUNT)
+        throw std::runtime_error(t.name + " is ggml type " + std::to_string((unsigned) t.type) +
+                                 ", which this build does not know: a fork's private codec" +
+                                 ((unsigned) t.type == 143 ? " (PTQ1_0)" : "") + ", not a GGUF quant it can read");
+}
+
 // Experts [e0, e1) of L in the mapped file, to f(start, bytes): their gates and ups (one span where the file keeps
 // an expert's two in one tensor), and their downs.
 template <class F> void expert_bytes(const Layer& L, int e0, int e1, F&& f) {
@@ -805,12 +822,12 @@ bool read_profile2(const std::string& path, const ProfileId& want, int n_layer, 
     }
     const std::string first = trim_line(line);
     // Not a format-2 file at all: the old "layer expert count" format (or junk), which read_profile() reads.
-    if (first.rfind("strata-expert-profile", 0) != 0) {
+    if (first.rfind("hyper-expert-profile", 0) != 0) {
         std::fclose(f);
         return false;
     }
     // A format this build does not know: never read its fields as version 1's.
-    if (first != "strata-expert-profile 2") {
+    if (first != "hyper-expert-profile 2") {
         std::fclose(f);
         match = false;
         records_ok = false;
@@ -1083,12 +1100,12 @@ size_t ram_available() {
 #endif
 }
 
-// STRATA_READ_PICTURES=0, read once: the rollback for a picture's rows through read(). Unset, or any other
+// HYPER_READ_PICTURES=0, read once: the rollback for a picture's rows through read(). Unset, or any other
 // value, leaves the architecture's own answer as it is. The check is made where read() asks the architecture,
 // not inside reads_picture_rows(), so that it covers an override too.
 bool read_pictures_off() {
     static const bool off = [] {
-        const char* v = std::getenv("STRATA_READ_PICTURES");
+        const char* v = std::getenv("HYPER_READ_PICTURES");
         return v && v[0] == '0' && v[1] == '\0';
     }();
     return off;
@@ -1327,10 +1344,10 @@ bool Engine::vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed)
         (void) cudaGetLastError();
         return false;
     }
-    if (!strata::platform::gpu_local_memory_budget(p.luid, budget, usage, why)) return false;
+    if (!hyper::platform::gpu_local_memory_budget(p.luid, budget, usage, why)) return false;
     const size_t step = size_t(256) << 20;
     for (;;) {
-        if (!strata::platform::gpu_local_memory_budget(p.luid, budget, usage, why)) break;
+        if (!hyper::platform::gpu_local_memory_budget(p.luid, budget, usage, why)) break;
         const uint64_t keep = (uint64_t) margin + pg_;
         if (budget <= usage + keep || vpool_bytes() + pg_ > limit) break;   // at the budget, or all the model can use
         const size_t room = std::min<uint64_t>({budget - usage - margin, step, limit - vpool_bytes()});
@@ -1361,11 +1378,11 @@ size_t Engine::kv_step_bytes() const {
 // An ordinary allocation is mapped by KFD's own call, which waits for its page-table job, queued behind the VM's
 // earlier ones, and then flushes the TLB.  One made and freed here is the wait, for as long as the kernel takes.  It
 // has to reach the kernel: 4 MiB does, 64 KiB came out of a block ROCm already held and waited for nothing.  A card
-// with no VRAM left for it gets 20 ms.  STRATA_VMM_SETTLE=0 leaves the wait out, to see the fault.
+// with no VRAM left for it gets 20 ms.  HYPER_VMM_SETTLE=0 leaves the wait out, to see the fault.
 void Engine::vmm_settle() {
-#ifdef STRATA_VMM_MAP_SETTLES
+#ifdef HYPER_VMM_MAP_SETTLES
     static const bool off = [] {
-        const char* v = std::getenv("STRATA_VMM_SETTLE");
+        const char* v = std::getenv("HYPER_VMM_SETTLE");
         return v && v[0] == '0';
     }();
     if (off) return;
@@ -1451,7 +1468,7 @@ void Engine::vmm_unmap(Mapped& m, size_t bytes) {
         else cu_ck(cuMemRelease(h), "unmapping VRAM");
     }
     if (pool_on_) return;   // nothing went back to the card, so there are no addresses to free for it either
-#ifdef STRATA_VMM_RELEASE_WITH_ADDRESSES
+#ifdef HYPER_VMM_RELEASE_WITH_ADDRESSES
     // On ROCm the released pieces stay the process's while their addresses are reserved (an RX 9070 XT: 320 MiB
     // unmapped and released, 32 MiB more free; the addresses freed, all of it).  The kept pieces leave their
     // addresses, which are freed and reserved again where they were, and come back with their bytes.  Once the first
@@ -1719,7 +1736,7 @@ void Engine::settle_swaps() {
 // slots lie there and that were used more than cached ones before the cut take those ones' slots, as follow()
 // ranks them, and the others leave the cache.
 void Engine::shrink_cache(size_t bytes) {
-    // STRATA_FREEZE_EXPERTS: a frozen answer reads a cache that never changes.  shrink_cache() would move
+    // HYPER_FREEZE_EXPERTS: a frozen answer reads a cache that never changes.  shrink_cache() would move
     // experts between slots mid-answer (cover() calls it when the attention caches grow, and mind_vram() when
     // another program takes VRAM), which is exactly the change the freeze is there to keep out.  A frozen
     // answer's cache is the one its first token saw; the request after it may size it again.
@@ -1797,6 +1814,8 @@ int64_t Engine::meta_u(const char* key, int64_t fallback) const {
     const MetaValue* v = gg_ ? gg_->get(key) : nullptr;
     return v && v->is_num() ? (int64_t) v->u : fallback;
 }
+
+const MetaValue* Engine::meta_value(const std::string& key) const { return gg_ ? gg_->get(key) : nullptr; }
 
 // A layer's tensor, under any of its names.  The draft block's are in the file it comes from.
 const TensorInfo* Engine::tensor(int il, const char* name) const {
@@ -1908,11 +1927,13 @@ void Engine::load_moe(int il, bool shared) {
         return *t;
     };
     const TensorInfo& td = exps("ffn_down_exps.weight", n_ff_exp_, n_embd_);
+    refuse_unknown_type(td);
     L.d_type = td.type;
     L.d_bytes = home(td).payload(td) / (size_t) n_expert_;
     L.exp_down = home(td).data(td);
     if (tensor(il, "ffn_gate_up_exps.weight")) {
         const TensorInfo& gu = exps("ffn_gate_up_exps.weight", n_embd_, 2 * n_ff_exp_);
+        refuse_unknown_type(gu);
         L.gu_type = gu.type;
         L.gu_stride = home(gu).payload(gu) / (size_t) n_expert_;
         L.gu_bytes = L.gu_stride / 2;
@@ -1924,6 +1945,8 @@ void Engine::load_moe(int il, bool shared) {
     } else {
         const TensorInfo& tg = exps("ffn_gate_exps.weight", n_embd_, n_ff_exp_);
         const TensorInfo& tu = exps("ffn_up_exps.weight", n_embd_, n_ff_exp_);
+        refuse_unknown_type(tg);
+        refuse_unknown_type(tu);
         L.gu_type = tg.type;
         L.gu_stride = L.gu_bytes = home(tg).payload(tg) / (size_t) n_expert_;
         L.u_type = tu.type;
@@ -2028,11 +2051,11 @@ constexpr ArchName kArchNames[] = {
 
 constexpr const FamilyDesc& family_desc(Family f) { return kFamilies[(int) f]; }
 
-// The one control arm for the deferred CPU experts (moe_pipeline_): STRATA_MOE_PIPELINE=0 runs the blocking path, so a
+// The one control arm for the deferred CPU experts (moe_pipeline_): HYPER_MOE_PIPELINE=0 runs the blocking path, so a
 // same-binary A/B can credit or refuse the change.  Read once at open(); no cost on the hot path.
 inline bool moe_pipeline_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_MOE_PIPELINE");
+        const char* v = std::getenv("HYPER_MOE_PIPELINE");
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
@@ -2141,15 +2164,15 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     // A family whose unit runs on one card is refused before any chain is built: "auto" means "place it
     // automatically", which here is one card, and an explicit split names a boundary the unit cannot place
     // (Inkling 2's loop applies a core over 48 slots, so a split lands inside it and the second card would run
-    // layers with no cache).  The rule is one table, strata/core/family_split.hpp.
+    // layers with no cache).  The rule is one table, hyper/core/family_split.hpp.
     std::string split = o.layer_split;
-    if (!strata::core::resolve_family_split(family.arch, split))
+    if (!hyper::core::resolve_family_split(family.arch, split))
         throw std::runtime_error(std::string(family.display) +
                                  " runs on one card; --layer-split is not supported for it");
     if (!split.empty()) ck(cudaGetDeviceCount(&devices), "cudaGetDeviceCount");
     cards = devices;
-    // STRATA_POLY_CARDS=N: a split's N parts on the devices there are, in turn, so that a split is tried on one card
-    if (const char* v = std::getenv("STRATA_POLY_CARDS"); v && !split.empty()) cards = std::max(1, std::atoi(v));
+    // HYPER_CARDS=N: a split's N parts on the devices there are, in turn, so that a split is tried on one card
+    if (const char* v = std::getenv("HYPER_CARDS"); v && !split.empty()) cards = std::max(1, std::atoi(v));
     std::vector<int> starts;
     if (cards > 1) {
         const MetaValue* blocks = file.get(name + ".block_count");
@@ -2258,6 +2281,7 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
     if ((int64_t) t->shape[0] != n_in || (int64_t) rest != n_out)
         throw std::runtime_error(t->name + " is " + shape_of(*t) + ", expected [" + std::to_string(n_in) + ", " +
                                  std::to_string(n_out) + "]");
+    refuse_unknown_type(*t);
     const size_t bytes = home(*t).payload(*t), count = (size_t) t->elements();
     if (dense_) uploaded_.emplace_back(home(*t).data(*t), bytes);
     if (want == kGuessMat && !fix && n_in % ggml_blck_size((ggml_type) guess_type_) == 0 &&
@@ -2792,7 +2816,7 @@ void Engine::init_policy() {
     if (opt_.expert_policy == 0 || policy_) return;
     const size_t ne_all = layers_.size() * (size_t) n_expert_;
     if (ne_all == 0) return;
-    policy_ = std::make_unique<strata::core::ExpertPolicy>();
+    policy_ = std::make_unique<hyper::core::ExpertPolicy>();
     policy_->resize(ne_all, (size_t) n_expert_);
     policy_->set_half_life((float) swap_half_);
     policy_->set_stage_budget((float) opt_.expert_stage_mib * 1024.f * 1024.f);
@@ -2821,16 +2845,16 @@ void Engine::init_policy() {
                      (double) policy_->margin_setting(), (double) (policy_->stage_min_share() * 100.f),
                      hit_target_ > 0.f ? "set" : "off");
     }
-    // STRATA_EXPERT_CACHE=v2: the statistical predictors, each switchable for a same-binary A/B.  Every one of them
+    // HYPER_EXPERT_CACHE=v2: the statistical predictors, each switchable for a same-binary A/B.  Every one of them
     // leaves the model alone and adds no forward pass; they fill the policy's one prediction channel.
     if (cache_gen_ >= 2) {
         const auto on = [](const char* name) {
             const char* v = std::getenv(name);
             return !(v && v[0] == '0');
         };
-        pred_layer_ = on("STRATA_EXPERT_CACHE_LAYER");
-        pred_context_ = on("STRATA_EXPERT_CACHE_CONTEXT");
-        pred_partner_ = on("STRATA_EXPERT_CACHE_PARTNER");
+        pred_layer_ = on("HYPER_EXPERT_CACHE_LAYER");
+        pred_context_ = on("HYPER_EXPERT_CACHE_CONTEXT");
+        pred_partner_ = on("HYPER_EXPERT_CACHE_PARTNER");
         // observe() records the order stream only when the partner predictor reads it: off, that is one ring
         // write per routed token per layer for nothing, on every token of a decode.
         hint_.set_next(pred_partner_);
@@ -2841,7 +2865,7 @@ void Engine::init_policy() {
     // --expert-admit: the launcher's per-arch default, so the best-tested rule ships without the owner editing a
     // config.  The expected-value rule is capacity-independent: it reads the engine's own measured copy and serve
     // costs and the expert's own rhythm, so the same flag is right on 6 GB, on this 8 GB card and on a 24 GB card
-    // where every expert stays resident and no swap is ever asked for.  STRATA_EXPERT_ADMIT is the A/B behind it.
+    // where every expert stays resident and no swap is ever asked for.  HYPER_EXPERT_ADMIT is the A/B behind it.
     const bool admit_v2 = opt_.expert_admit != 0;
     policy_->set_admission(admit_v2);
     if (admit_v2)
@@ -2914,6 +2938,22 @@ void Engine::init_policy() {
 // The thread and the stream that bring experts into the cache while an answer is written (follow()).
 void Engine::start_swaps() {
     if (swap_ || cached_ == 0 || opt_.expert_swaps == 0) return;
+    // A card that holds every expert has no slot to give and nothing to fetch: a follower thread, the swap events
+    // and the pinned slot buffers would wait for work that cannot come (follow() finds no candidate while every
+    // expert has a slot, and nothing is ever staged).  The cache runs direct from here, and the staging buffer
+    // ensure_stage() mapped at load - before the fill was known - is never written.  A later fill that leaves an
+    // expert outside (resize_card_cache()) reaches this function again with all_cached() false and starts them.
+    if (all_cached() && coming_.empty() && refill_.empty()) {
+        if (!resident_direct_) {
+            resident_direct_ = true;
+            std::fprintf(stderr,
+                         "hyper: expert cache: all %d experts resident, direct path; the staging buffer, the "
+                         "swap slots and the follower thread are unused\n",
+                         cached_);
+        }
+        return;
+    }
+    resident_direct_ = false;
     swap_ = std::make_unique<Swap[]>((size_t) opt_.expert_swaps);
     cudaStream_t up = nullptr;
     ck(cudaStreamCreateWithFlags(&up, cudaStreamNonBlocking), "cudaStreamCreate");
@@ -2926,24 +2966,24 @@ void Engine::start_swaps() {
         ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
         swap_pin_ev_[b] = ev;
     }
-    // R04: the predicted-copy pool, inside v2 only and off unless STRATA_EXPERT_PREFETCH=1.  Allocated here, once
+    // R04: the predicted-copy pool, inside v2 only and off unless HYPER_EXPERT_PREFETCH=1.  Allocated here, once
     // per cache lifetime; a resize releases the entries before the slots move (resize_card_cache()).  The count is
-    // STRATA_EXPERT_PREFETCH_SLOTS, clamped to 1..kPrefetchMaxEntries; the bound is slots * slot_max_ bytes.
+    // HYPER_EXPERT_PREFETCH_SLOTS, clamped to 1..kPrefetchMaxEntries; the bound is slots * slot_max_ bytes.
     prefetch_on_ = false;
     if (cache_gen_ >= 2) {
-        const char* v = std::getenv("STRATA_EXPERT_PREFETCH");
+        const char* v = std::getenv("HYPER_EXPERT_PREFETCH");
         prefetch_on_ = v && v[0] == '1' && v[1] == '\0';
     }
     if (prefetch_on_) {
-        int slots = strata::core::kPrefetchDefaultEntries;
-        if (const char* v = std::getenv("STRATA_EXPERT_PREFETCH_SLOTS")) slots = std::atoi(v);
-        slots = std::clamp(slots, 1, strata::core::kPrefetchMaxEntries);
+        int slots = hyper::core::kPrefetchDefaultEntries;
+        if (const char* v = std::getenv("HYPER_EXPERT_PREFETCH_SLOTS")) slots = std::atoi(v);
+        slots = std::clamp(slots, 1, hyper::core::kPrefetchMaxEntries);
         prefetch_slots_ = slots;
         prefetch_book_.resize(slots, slot_max_);
         // The trace's wait timings are allocated only when the flag that prints them is on: the flag-off path
         // records no event at all.
         prefetch_trace_ = [] {
-            const char* t = std::getenv("STRATA_EXPERT_TRACE");
+            const char* t = std::getenv("HYPER_EXPERT_TRACE");
             return t && t[0] == '1';
         }();
         for (int k = 0; k < slots; ++k) {
@@ -2968,6 +3008,7 @@ void Engine::start_swaps() {
     const size_t ne_all = (size_t) layers_.size() * (size_t) n_expert_;
     if (recent_.size() != ne_all) recent_.assign(ne_all, 0.f);   // keep the hot the profile seeded at load
     coming_.assign(ne_all, 0);
+    coming_n_ = 0;
     age_.assign(ne_all, 0);
     init_policy();
     fade_at_ = 0;
@@ -3072,7 +3113,9 @@ void Engine::resize_card_cache(int mib) {
     }
     for (int j = 0; j < n_swap_; ++j) swap_[(size_t) j].at.store(Swap::kFree);
     std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
+    coming_n_ = 0;
     for (Layer& L : layers_) std::fill(L.slot.begin(), L.slot.end(), nullptr);
+    h_slots_.clear();   // no slot the card holds is valid now
     refill_.clear();
     staged_il_ = -1;
     cached_ = 0;
@@ -3280,6 +3323,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
         if (later) {
             refill_.push_back({c.il, c.e, s});
             coming_[(size_t) c.il * n_expert_ + c.e] = 1;
+            ++coming_n_;
             continue;
         }
         const size_t e = (size_t) c.e;
@@ -3293,6 +3337,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
     staged_il_ = -1;
     held_is_budget();
     relock();   // the slots above took experts out of the CPU's set: keep locked_ in step
+    h_slots_.clear();   // a slot moved: card_moe() copies the table again before it reads it
     return (int) taken.size();
 }
 
@@ -3308,9 +3353,11 @@ void Engine::fill_now() {
         L.slot[e] = r.slot;
         if (!age_.empty()) age_[(size_t) r.il * n_expert_ + e] = 0;
         coming_[(size_t) r.il * n_expert_ + e] = 0;
+        --coming_n_;
         ++cached_;
     }
     refill_.clear();
+    h_slots_.clear();   // a slot moved: card_moe() copies the table again before it reads it
 }
 
 // What a layer copies to the staging buffer ahead of its routing: the experts outside the cache, the most used
@@ -3362,7 +3409,7 @@ void Engine::prefetch_moe_layer(int il, int n) {
 // expert is copied into one while the other uploads, and the upload is the quicker of the two.  (A buffer for
 // each of the 64 uploads that may be asked at once held 515 MiB of LFM2.5's RAM.)
 //
-// R04: under STRATA_EXPERT_PREFETCH=1 a copy takes a pool entry of its own - a pinned buffer, a copy stream and an
+// R04: under HYPER_EXPERT_PREFETCH=1 a copy takes a pool entry of its own - a pinned buffer, a copy stream and an
 // event - so several copies are in flight at once and one slow copy does not hold the others up.  The entry is held
 // until the engine claims the slot (claim_swap()).  A full pool, or a key already in flight, falls back to the two
 // rotating buffers: the pool is an accelerator, never a reason to stop the follower.
@@ -3379,10 +3426,10 @@ void Engine::follow_loop() {
         if (swap_quit_) return;
         // R04: try the pool first.  acquire() dedupes a key already in flight; the engine's coming_ flag means
         // that cannot happen, and the fallback below keeps it safe if it ever does.
-        int pin = strata::core::kPrefetchNone;
+        int pin = hyper::core::kPrefetchNone;
         if (prefetch_on_ && s->ahead) {
             pin = prefetch_book_.acquire(s->il, s->e);
-            if (pin < 0) pin = strata::core::kPrefetchNone;   // kPrefetchNone or kPrefetchDup: use the old path
+            if (pin < 0) pin = hyper::core::kPrefetchNone;   // kPrefetchNone or kPrefetchDup: use the old path
         }
         s->pin = pin;
         // Under the RAM budget an expert comes from its pool_ slot, or else from the files: through the mapping its
@@ -3413,7 +3460,7 @@ void Engine::follow_loop() {
                 get(h + gu2, L.exp_down + e * L.d_bytes, L.d_bytes);
             }
             err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cp);
-            // STRATA_EXPERT_CACHE=v2: the copy itself, counted here rather than at arrival, so the trace's
+            // HYPER_EXPERT_CACHE=v2: the copy itself, counted here rather than at arrival, so the trace's
             // swap and byte numbers are copies that really happened.  Plain atomic adds, no timer.
             if (err == cudaSuccess && cache_gen_ >= 2) {
                 if (!refill) trace_swaps_in_.fetch_add(1, std::memory_order_relaxed);
@@ -3462,6 +3509,7 @@ void Engine::claim_swap(Swap& s) {
     layers_[(size_t) s.il].slot[(size_t) s.e] = s.slot;
     if (!age_.empty()) age_[(size_t) s.il * ne + (size_t) s.e] = 0;
     coming_[(size_t) s.il * ne + (size_t) s.e] = 0;
+    --coming_n_;
     if (policy_) policy_->note_admitted((size_t) s.il * ne + (size_t) s.e);
     if (prefetch_on_ && s.pin >= 0) {
         // The copy's event is done (or the main stream has waited on it): the slot is claimed, so the pinned
@@ -3495,7 +3543,8 @@ void Engine::claim_swap(Swap& s) {
     s.adds = false;
     s.at.store(Swap::kFree);
     ++stats_.swapped_experts;
-    staged_il_ = -1;   // the staging buffer holds what was not cached
+    staged_il_ = -1;      // the staging buffer holds what was not cached
+    h_slots_.clear();     // a slot moved: card_moe() copies the table again before it reads it
 }
 
 // R04: the copy on its way for (layer, expert), or nullptr.  Only a copy that has been sent (kSent) can be waited on;
@@ -3510,7 +3559,7 @@ Engine::Swap* Engine::in_flight_swap(int il, int e) {
 
 // R04: wait on the copy's event where the expert's weights are read, never earlier.  The wait is on the card's own
 // stream, so it costs nothing when the copy has already landed.  The trace's wait is measured with two CUDA events
-// around it, never a CPU clock, and only when STRATA_EXPERT_TRACE=1: the flag-off path records no event.
+// around it, never a CPU clock, and only when HYPER_EXPERT_TRACE=1: the flag-off path records no event.
 void Engine::wait_and_claim(Swap& s) {
     if (s.at.load() != Swap::kSent) return;
     if (prefetch_trace_) {
@@ -3559,7 +3608,7 @@ void Engine::follow(int written) {
         std::lock_guard<std::mutex> l(swap_m_);
         if (!swap_error_.empty()) throw std::runtime_error("expert upload: " + swap_error_);
     }
-    // STRATA_FREEZE_EXPERTS: the split between the card's experts and the CPU's is the request's first token's
+    // HYPER_FREEZE_EXPERTS: the split between the card's experts and the CPU's is the request's first token's
     // for the whole answer, so an arrival claims no slot and no trade is asked while one is being written.  A
     // frozen answer sees a cache that never changes, which makes it a function of the request alone.  The
     // uploads themselves go on: the followers fill their slots, and unfreeze_experts() lets the next request's
@@ -3762,6 +3811,7 @@ void Engine::follow(int written) {
         given = nullptr;
         staged_il_ = -1;
         coming_[(size_t) in.il * ne + (size_t) in.e] = 1;
+        ++coming_n_;
         from_pool(*s);
         // Under the RAM budget the expert the cache gives up is the CPU's from now on.  The one that comes in leaves
         // kept_, and the one that goes out takes its place there, of the same size: the follower drops the first
@@ -3777,7 +3827,7 @@ void Engine::follow(int written) {
         // beside the pass; every other copy keeps the two rotating buffers.  The decision is taken here, on the
         // engine's thread, and read by the follower through the swap's own flag (the policy is not shared).
         s->ahead = prefetch_on_ && policy_ &&
-                   (policy_->predicted(xi) >= strata::core::kPolicyStageAt || best_probation || policy_->staged(xi));
+                   (policy_->predicted(xi) >= hyper::core::kPolicyStageAt || best_probation || policy_->staged(xi));
         // One that comes from a slot leaves it to the outgoing one, read into it once the upload has arrived.  With
         // only kept_ handed over, the experts the cache gave up for slotted ones were 28% of a short chat's misses
         // after a 32K prompt on lab-pro6000.
@@ -3821,7 +3871,7 @@ void Engine::fold_read(int64_t n) {
     if (n_swap_ > 0) follow(0);
 }
 
-// STRATA_CARD_ROUTING: the routed experts moe_card() copied back, folded at the call boundary once.  The stream sync
+// HYPER_CARD_ROUTING: the routed experts moe_card() copied back, folded at the call boundary once.  The stream sync
 // at the top of run()/step() has already ordered every copy, so nothing waits here.  One observe per (layer, place,
 // row).  The call that produced the copy already moved the clock through follow(n); moving it again here would count
 // the same tokens twice.
@@ -3872,7 +3922,7 @@ void Engine::load(const Options& o) {
     }
     opt_ = o;
     cache_gen_ = opt_.expert_cache >= 2 ? 2 : 1;   // v2 is opt-in; anything else is today's v1
-    if (const char* v = std::getenv("STRATA_CARD_ROUTING")) card_route_learn_ = std::atoi(v) == 1;
+    if (const char* v = std::getenv("HYPER_CARD_ROUTING")) card_route_learn_ = std::atoi(v) == 1;
     card_seen_ = 0;        // a second load's card counters start over
     card_pending_ = 0;
     if (card_route_learn_)
@@ -3893,30 +3943,24 @@ void Engine::load(const Options& o) {
     if (opt_.lock_experts && opt_.ram_experts_mib >= 0)
         throw std::runtime_error("--lock-experts locks every expert outside VRAM in RAM, so it does not go with "
                                  "--ram-experts-mib");
-    if (opt_.tail_skip < 0) throw std::runtime_error("--tail-skip (STRATA_ROUTE_TAIL_SKIP) cannot be negative");
+    if (opt_.tail_skip < 0) throw std::runtime_error("--tail-skip (HYPER_ROUTE_TAIL_SKIP) cannot be negative");
     if (!(opt_.skip_weight >= 0.f && opt_.skip_weight < 1.f))
         throw std::runtime_error("--skip-weight is a share of a token's experts' weight: 0 (off) up to below 1");
     if (!(opt_.cache_bias >= 0.f && opt_.cache_bias <= 16.f))
         throw std::runtime_error("--cache-bias is added to a router score: 0 (off) up to 16");
     if (opt_.dump || std::min(opt_.prompt_batch, opt_.max_context) == 1) opt_.window = 1;
     stage_ab_ = stage_ab_enabled();   // the staging path's control arm, read once here and not on the hot path
-    const char* stream_stage = std::getenv("STRATA_POLY_STREAM_STAGE");
+    const char* stream_stage = std::getenv("HYPER_STREAM_STAGE");
     const bool requested_stream_stage = stream_stage && std::atoi(stream_stage) == 1;
     stream_stage_ = requested_stream_stage && stage_copy_streaming_available();
     if (requested_stream_stage)
-        std::fprintf(stderr, "hyper: STRATA_POLY_STREAM_STAGE: %s\n",
+        std::fprintf(stderr, "hyper: HYPER_STREAM_STAGE: %s\n",
                      stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
     gg_ = std::make_unique<Shards>(opt_.model);
     // The first load of a Windows session pays for what every later load finds warm: the 16-23 GiB file opened and
     // its pages faulted in, the CUDA driver's context, and cuBLAS.  These lines name which one takes the time, so a
     // slow first start is a measured step and not a guess.
     std::fprintf(stderr, "hyper: load: model file opened in %.1f s\n", since());
-    // The engine reads rope.freq_base only: a file that scales its rotary for a longer context is loaded unscaled.
-    const MetaValue* rope_type = meta_in(*gg_, "rope.scaling.type");
-    if ((rope_type && !(rope_type->type == MetaType::STRING && rope_type->s == "none")) ||
-        meta_in(*gg_, "rope.scaling.factor") || meta_in(*gg_, "rope.scaling.original_context_length"))
-        std::fprintf(stderr, "hyper: %s carries rope.scaling.type/factor/original_context_length; this engine ignores "
-                             "rope scaling, so the model may degrade past its trained context\n", opt_.model.c_str());
     if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1) dg_ = std::make_unique<Shards>(opt_.draft_model);
     // q4_0 is the format this fork tests and ships, and no --kv means it for Flint.
     if (!opt_.kv_given && opt_.kv_format == KvFmt::kQ4_0) {
@@ -3932,13 +3976,13 @@ void Engine::load(const Options& o) {
     if (block_ != dg_.get()) dg_.reset();
     hi_ = end_ < 0 ? n_layer_ : end_;
 
-    // STRATA_POLY_STAGED_TILES=8,16,32: a prompt batch's staged experts go to llama.cpp's MMQ in size classes, the
+    // HYPER_STAGED_TILES=8,16,32: a prompt batch's staged experts go to llama.cpp's MMQ in size classes, the
     // experts of up to 8 rows in one launch, up to 16 in the next, up to 32 in the next, the rest in the last.  One
     // launch takes its tile width from its largest expert, and a tile computes that many columns whatever rows
     // are in them: with the median staged expert at 15 rows, a 64-column tile is 43% full.  The numbers are
     // ascending row counts.  The results are one launch's to the bit, except where llama.cpp's MMQ uses stream-k
     // (Mmq::split_exact()), which adds a row's partial sums in an order set by the launch's tile count.
-    if (const char* v = std::getenv("STRATA_POLY_STAGED_TILES"); v && *v) {
+    if (const char* v = std::getenv("HYPER_STAGED_TILES"); v && *v) {
         std::vector<int> t;
         bool ok = true;
         for (const char* p = v; *p && ok;) {
@@ -3952,11 +3996,11 @@ void Engine::load(const Options& o) {
         if (ok) {
             staged_tiles_ = t;
         } else {
-            std::fprintf(stderr, "hyper: STRATA_POLY_STAGED_TILES=%s is not ascending row counts a comma apart: "
+            std::fprintf(stderr, "hyper: HYPER_STAGED_TILES=%s is not ascending row counts a comma apart: "
                                  "ignored\n", v);
         }
     }
-    // STRATA_FREEZE_EXPERTS=1: an answer's experts are the cache's as it was at the request's first token.  The
+    // HYPER_FREEZE_EXPERTS=1: an answer's experts are the cache's as it was at the request's first token.  The
     // split between the card's experts and the CPU's (moe()) decides a layer's sums to the last bit - the two
     // paths add in different orders - so a greedy answer is a function of the request alone only while the split
     // is.  A freeze holds it still from the request's first token to its last: the followers' uploads are still
@@ -3964,10 +4008,10 @@ void Engine::load(const Options& o) {
     // What it costs: an expert the answer keeps using but that arrived after its first token is computed on the
     // CPU instead (the cache holds it, but the split is the first token's).  What it buys: greedy answers that
     // repeat bit for bit, which is what a test, a benchmark of quality or a comparison with another engine needs.
-    freeze_experts_ = freeze_experts_asked_ = std::getenv("STRATA_FREEZE_EXPERTS") != nullptr;
+    freeze_experts_ = freeze_experts_asked_ = std::getenv("HYPER_FREEZE_EXPERTS") != nullptr;
     if (freeze_experts_)
         std::fprintf(stderr, "hyper: the experts' split is frozen for the engine's whole run "
-                             "(STRATA_FREEZE_EXPERTS): greedy answers are a function of the request alone, "
+                             "(HYPER_FREEZE_EXPERTS): greedy answers are a function of the request alone, "
                              "and the only cache change after load is the serve VRAM resize\n");
     cudaStream_t st = nullptr;
     ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "cudaStreamCreate");
@@ -4000,12 +4044,12 @@ void Engine::load(const Options& o) {
     if (opt_.vram_pool && !pool_on_)
         std::fprintf(stderr, "hyper: --vram-pool needs VMM and growing attention caches: off\n");
     if (pool_on_) pg_ = up_to(size_t(2) << 20, grain_);
-    // STRATA_SPLIT_MOE=1: a bounded share of a decode call's misses is staged to VRAM and computed on the card
-    // beside the CPU's (moe()).  Read once, as STRATA_FATTN_Q4 is; unset or any other value is the path without the
+    // HYPER_SPLIT_MOE=1: a bounded share of a decode call's misses is staged to VRAM and computed on the card
+    // beside the CPU's (moe()).  Read once, as HYPER_FATTN_Q4 is; unset or any other value is the path without the
     // lane.  Off under the RAM pool, which owns the miss path, and when the card's experts are off.
     split_moe_ = split_moe_env() && opt_.gpu_experts && opt_.ram_experts_mib < 0;
     if (split_moe_)
-        std::fprintf(stderr, "hyper: STRATA_SPLIT_MOE=1: up to %.0f%% of a decode call's experts outside VRAM "
+        std::fprintf(stderr, "hyper: HYPER_SPLIT_MOE=1: up to %.0f%% of a decode call's experts outside VRAM "
                              "on the card\n", (double) split_share_ * 100.0);
 
 
@@ -4063,14 +4107,14 @@ void Engine::load(const Options& o) {
     // VRAM one.  A model without such layers pays nothing for a longer one.  The layers are counted by now.
     if (opt_.window == 0) opt_.window = recurrent_floats() == 0 || snaps_spread() ? 8 : 4;
     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
-    // A model that guesses its own block runs every layer for it, so on one card.  Off unless STRATA_BLOCK_GUESS=1:
+    // A model that guesses its own block runs every layer for it, so on one card.  Off unless HYPER_BLOCK_GUESS=1:
     // a call of a few tokens costs about as much more as it has tokens, each with experts of its own, and the block is
     // one more such call a round.  With every expert on an RTX PRO 6000 Clover wrote 157 tokens/s after a 30K prompt
     // with its blocks and 204 without, and the policy asked for few (docs/BACKENDS.md).
-    const char* bg = std::getenv("STRATA_BLOCK_GUESS");
+    const char* bg = std::getenv("HYPER_BLOCK_GUESS");
     block_guess_ = bg && std::atoi(bg) == 1 && !draft_ && opt_.draft && opt_.window > 1 && block_mask() >= 0 &&
                    !split_;
-    if (block_guess_) std::fprintf(stderr, "hyper: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
+    if (block_guess_) std::fprintf(stderr, "hyper: HYPER_BLOCK_GUESS: the model guesses its own blocks\n");
     alloc();
     std::fprintf(stderr, "hyper: load: caches in %.1f s\n", since());
     // The partner memory, once the layer shape is known.  A model too large for the fixed table leaves it empty, and
@@ -4330,7 +4374,7 @@ void Engine::load(const Options& o) {
     refresh_scores();
     refresh_partners();
     report_rating();
-    // STRATA_PREFETCH=1: with no RAM pool, moe_router() also scores the next MoE layer's router, and a thread of
+    // HYPER_PREFETCH=1: with no RAM pool, moe_router() also scores the next MoE layer's router, and a thread of
     // the engine's reads that layer's likeliest experts through the file cache while this layer is computed. The
     // CPU's read of them then finds the pages warm. No slot, no lock, no copy kept: the thread holds one buffer
     // and drops it. Unset, prefetch_k_ stays 0 and none of this runs.
@@ -4417,7 +4461,7 @@ void Engine::alloc() {
     // leave the card more experts (that changes the GPU/CPU split, and with it the answer).  The snapshot places
     // are capped at kSnapPlaces for every model, so the default window's footprint is what it was before the
     // widest-window sizing and a longer window no longer takes four extra records out of the expert cache.
-    snap_places_ = strata::core::window_snap_places(opt_.window, snaps_spread(), kSnapPlaces);
+    snap_places_ = hyper::core::window_snap_places(opt_.window, snaps_spread(), kSnapPlaces);
     if (snap_places_ > 0)
         snap_ = (float*) dmalloc(size_t(snap_places_) * rec_n_ * sizeof(float), "the recurrent state");
     // step() with guesses: every sequence's state after its first row
@@ -4425,12 +4469,12 @@ void Engine::alloc() {
         step_snap_ = (float*) dmalloc(size_t(opt_.batch + 1) * rec_n_ * sizeof(float), "the recurrent state");
     if (opt_.batch_mtp && opt_.batch > 0 && draft_) {
         // keep_step() gathers up to two rows a sequence (its token and the kept guess), not one
-        step_h_ = (float*) dmalloc(strata::core::step_rows_capacity(opt_.batch + 1) * n_embd_ * sizeof(float),
+        step_h_ = (float*) dmalloc(hyper::core::step_rows_capacity(opt_.batch + 1) * n_embd_ * sizeof(float),
                                    "scratch");
         h_guesses_ = (Likeliest*) hmalloc(size_t(opt_.batch + 1) * sizeof(Likeliest), "pinned memory");
     }
     // window()'s, step()'s (two rows a sequence with guesses); the window part is the widest, as the snapshots are
-    const size_t logit_rows = strata::core::window_logit_rows(opt_.window, opt_.batch, opt_.batch_mtp);
+    const size_t logit_rows = hyper::core::window_logit_rows(opt_.window, opt_.batch, opt_.batch_mtp);
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
     alloc_caches();
@@ -4504,7 +4548,7 @@ void Engine::alloc() {
         d_ids_ = (int32_t*) dmalloc(rr * sizeof(int32_t), "scratch");
         d_wts_ = (float*) dmalloc(rr * sizeof(float), "scratch");
         h_ids_ = (int32_t*) hmalloc(rr * sizeof(int32_t), "pinned memory");
-        // STRATA_CARD_ROUTING: every layer's routed experts, one copy back per card-routed call.  n_layer_ is every
+        // HYPER_CARD_ROUTING: every layer's routed experts, one copy back per card-routed call.  n_layer_ is every
         // MoE layer card_moe()/moe_card() ever reports (il < hi_ <= n_layer_); the draft block's layer is never one.
         h_card_ids_ = (int32_t*) hmalloc((size_t) n_layer_ * kStageRows * n_used_ * sizeof(int32_t), "pinned memory");
         d_slots_ = (void**) dmalloc((size_t) n_layer_ * n_expert_ * sizeof(void*), "scratch");
@@ -4528,7 +4572,7 @@ void Engine::alloc() {
         // and 1,000 tokens no slower.  Without the widening, 128 MiB read 6,000 tokens 20% slower.  ROCm keeps the old
         // default: it gives back VRAM only with its addresses (vmm_unmap()), and a read's widening is untested there.
         const bool widens = vmm_ && !split_;
-#ifdef STRATA_VMM_RELEASE_WITH_ADDRESSES
+#ifdef HYPER_VMM_RELEASE_WITH_ADDRESSES
         const bool lend = false;
 #else
         const bool lend = widens;
@@ -4562,7 +4606,7 @@ void Engine::alloc() {
         ck(cudaStreamCreateWithFlags(&rs, cudaStreamNonBlocking), "cudaStreamCreate");
         rs_ = rs;
     }
-    // STRATA_SPLIT_MOE: the lane's buffers, after the staging buffer and only when the lane is on.  They take their
+    // HYPER_SPLIT_MOE: the lane's buffers, after the staging buffer and only when the lane is on.  They take their
     // VRAM from the free reserve, before fill_expert_cache() sizes the cache.  Not a copy of the model: about 15 MB
     // of a 3.5 GiB cache on Flint.
     if (split_moe_) {
@@ -4623,12 +4667,12 @@ void Engine::save_profile() const {
 #else
     const std::string tmp = opt_.profile + "." + std::to_string((unsigned long) getpid()) + ".tmp";
 #endif
-    FILE* f = strata::platform::fopen_utf8(tmp.c_str(), "w");
+    FILE* f = hyper::platform::fopen_utf8(tmp.c_str(), "w");
     if (!f) throw std::runtime_error("cannot write " + tmp);
     const int64_t stamp = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     const uint64_t bytes = gg_ ? gg_->bytes() : 0;
-    std::fprintf(f, "strata-expert-profile 2\n");
+    std::fprintf(f, "hyper-expert-profile 2\n");
     std::fprintf(f, "model-bytes %llu\n", (unsigned long long) bytes);
     std::fprintf(f, "model-arch %s\n", family_log_ ? family_log_ : "");
     std::fprintf(f, "model-layer %d\n", n_moe_);
@@ -4657,12 +4701,12 @@ void Engine::save_profile() const {
     bool moved = false;
     if (closed) {
         std::wstring wtmp, wfinal;
-        if (strata::platform::widen_utf8(tmp, wtmp) && strata::platform::widen_utf8(opt_.profile, wfinal)) {
+        if (hyper::platform::widen_utf8(tmp, wtmp) && hyper::platform::widen_utf8(opt_.profile, wfinal)) {
             if (MoveFileExW(wtmp.c_str(), wfinal.c_str(), MOVEFILE_REPLACE_EXISTING)) {
                 moved = true;
             } else if (GetLastError() == ERROR_SHARING_VIOLATION) {
                 // the lab or a viewer still holds the old profile: keep it rather than fail the unload
-                std::fprintf(stderr, "strata: the expert profile is open elsewhere; kept the previous one (%s)\n",
+                std::fprintf(stderr, "hyper: the expert profile is open elsewhere; kept the previous one (%s)\n",
                              opt_.profile.c_str());
                 (void) DeleteFileW(wtmp.c_str());
                 return;
@@ -4682,7 +4726,7 @@ void Engine::write_live_heat() const {
     if (opt_.profile.empty() || next_ || split_ || recent_.empty()) return;
     const std::string path = opt_.profile + ".live";
     const std::string tmp = path + ".tmp";
-    FILE* f = strata::platform::fopen_utf8(tmp.c_str(), "w");
+    FILE* f = hyper::platform::fopen_utf8(tmp.c_str(), "w");
     if (!f) return;
     const size_t n = recent_.size();
     int cached = 0;
@@ -4694,7 +4738,7 @@ void Engine::write_live_heat() const {
     }
     const int64_t stamp = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
-    std::fprintf(f, "strata-expert-live 1\n");
+    std::fprintf(f, "hyper-expert-live 1\n");
     std::fprintf(f, "model-arch %s\n", family_log_ ? family_log_ : "");
     std::fprintf(f, "model-layer %d\n", n_moe_);
     std::fprintf(f, "model-expert %d\n", n_expert_);
@@ -4722,7 +4766,7 @@ void Engine::write_live_heat() const {
 #ifdef _WIN32
     if (closed) {
         std::wstring wtmp, wfinal;
-        if (strata::platform::widen_utf8(tmp, wtmp) && strata::platform::widen_utf8(path, wfinal))
+        if (hyper::platform::widen_utf8(tmp, wtmp) && hyper::platform::widen_utf8(path, wfinal))
             (void) MoveFileExW(wtmp.c_str(), wfinal.c_str(), MOVEFILE_REPLACE_EXISTING);   // best effort
     }
 #else
@@ -4738,7 +4782,7 @@ void Engine::reset() {
     if (next_) next_->reset();
 }
 
-// STRATA_FREEZE_EXPERTS: the freeze is for the engine's whole run, not one request - a greedy answer
+// HYPER_FREEZE_EXPERTS: the freeze is for the engine's whole run, not one request - a greedy answer
 // has to be a function of the request alone, and with a cache that changes between requests it is
 // not.  The followers' uploads pile up in their slots (kSent) and are claimed by the one call below,
 // which the operator's VRAM resize makes between requests; after it, unfreeze stays off and the
@@ -4754,7 +4798,7 @@ void Engine::refreeze_experts() {
     if (next_) next_->refreeze_experts();
 }
 
-// STRATA_SPEC_FIXED asks for the freeze rather than reading STRATA_FREEZE_EXPERTS: the same greedy answer beside
+// HYPER_SPEC_FIXED asks for the freeze rather than reading HYPER_FREEZE_EXPERTS: the same greedy answer beside
 // the fixed speculative policy needs the expert split held still too.  Nothing changes when neither is set.
 void Engine::ask_freeze_experts() {
     freeze_experts_asked_ = true;
@@ -4815,7 +4859,7 @@ void Engine::load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t 
 // Options::lock_experts, on the warm thread once map_pages() is done: the experts outside VRAM at the load, locked one by
 // one so that relock() knows which are.  Windows locks no more pages than the working-set minimum leaves room
 // for, so it is raised once, by those experts and 1024 MiB for the rest of the process.  It says what it got.
-// The size it asks for is strata::core::hold_working_set_min(): every byte outside VRAM plus the floor, never
+// The size it asks for is hyper::core::hold_working_set_min(): every byte outside VRAM plus the floor, never
 // what free RAM was left after the warm pass (that clamp stopped the lock at 5.9 of 16.8 GiB, error 1453).
 void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside, const char* why) {
     size_t want = 0, got = 0;
@@ -4837,9 +4881,9 @@ void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside, const
         // lock.  The flags stay what they were (minimum soft, maximum soft): the minimum is honoured in practice
         // and a locked page is never trimmed, while a hard minimum could make the call itself fail on a tight PC.
         // The minimum is lowered after the loop to what was really held.
-        want_min = (SIZE_T) strata::core::hold_working_set_min(
+        want_min = (SIZE_T) hyper::core::hold_working_set_min(
             (std::uint64_t) lo, (std::uint64_t) want, (std::uint64_t) kFloor,
-            (std::uint64_t) strata::platform::total_physical_memory());
+            (std::uint64_t) hyper::platform::total_physical_memory());
         raised = SetProcessWorkingSetSizeEx(self, want_min, std::max(hi, (SIZE_T) (want_min + kFloor)),
                                             QUOTA_LIMITS_HARDWS_MIN_DISABLE |
                                                 QUOTA_LIMITS_HARDWS_MAX_DISABLE) != 0;
@@ -4976,7 +5020,7 @@ void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside, const
 // data. 1024 MiB stays free after the load, the owner's floor.
 void Engine::hold_experts() {
     static const bool off = [] {
-        const char* v = std::getenv("STRATA_HOLD_EXPERTS");
+        const char* v = std::getenv("HYPER_HOLD_EXPERTS");
         return v && v[0] == '0';
     }();
     if (off || layers_.empty() || all_cached()) return;
@@ -5008,9 +5052,9 @@ void Engine::hold_experts() {
     // file mapping, so it costs no RAM until a token routes to it, and the PC's RAM is not spent on it.  The set is
     // also capped by the RAM the 1 GiB floor leaves, so a large model can never pin the machine out of memory.
     constexpr size_t kFloor = size_t(1024) << 20;
-    const std::uint64_t budget = strata::core::hold_budget(
+    const std::uint64_t budget = hyper::core::hold_budget(
         (std::uint64_t) ram_available(), (std::uint64_t) kFloor,
-        (std::uint64_t) strata::platform::total_physical_memory());
+        (std::uint64_t) hyper::platform::total_physical_memory());
     std::vector<std::pair<int, int>> list;
     // The whole ordered set is built here; lock_outside() tests the 1024 MiB floor before every expert's lock, so a
     // set the free RAM cannot hold stops at the floor rather than being faulted in first.
@@ -5038,7 +5082,7 @@ void Engine::hold_experts() {
 void Engine::relock() {
     if (!(opt_.lock_experts || hold_) || !locks_ready_.load(std::memory_order_acquire)) return;
     static const bool trace = [] {
-        const char* v = std::getenv("STRATA_HOLD_TRACE");
+        const char* v = std::getenv("HYPER_HOLD_TRACE");
         return v && v[0] == '1';
     }();
     const auto started = std::chrono::steady_clock::now();
@@ -5116,7 +5160,7 @@ void Engine::adapt_half() {
             if (bytes)
                 policy_->note_cost((float) (dms / (double) dn), (float) ((double) bytes * copy_ms_per_byte_));
         }
-        // STRATA_EXPERT_CACHE=v2: feed the request's copy and host-serve counters.  The copy numbers come from        // the atomic counters the follower adds at the copy site; the host numbers are the same request delta
+        // HYPER_EXPERT_CACHE=v2: feed the request's copy and host-serve counters.  The copy numbers come from        // the atomic counters the follower adds at the copy site; the host numbers are the same request delta
         // the cost sample uses.  Nothing here runs in v1.
         if (cache_gen_ >= 2) {
             const std::int64_t sn = trace_swaps_in_.load(std::memory_order_relaxed);
@@ -5136,7 +5180,7 @@ void Engine::adapt_half() {
         policy_->end_request();
         policy_->adapt_half_life();
         const Stats& now = stats();
-        // STRATA_MOE_TIME=1: a diagnostic line for a decode step's host cost, once a request.  Unset, it prints
+        // HYPER_MOE_TIME=1: a diagnostic line for a decode step's host cost, once a request.  Unset, it prints
         // nothing and nothing above was measured.
         static const bool moe_time_line = moe_time_on();
         if (moe_time_line) {
@@ -5196,10 +5240,10 @@ void Engine::adapt_half() {
             std::fprintf(stderr, "hyper: expert half-life %d tokens (adaptive, card %d, hit %d%%)\n", swap_half_, lo_,
                          (int) std::lround(hit_avg_ * 100.f));
         }
-        // STRATA_POLICY_STATS: one line a request, from counters that already exist.  No timer is added to the decode
+        // HYPER_POLICY_STATS: one line a request, from counters that already exist.  No timer is added to the decode
         // path; the policy's own cost is what the classic-against-adaptive A/B measures.
         static const bool policy_stats = [] {
-            const char* v = std::getenv("STRATA_POLICY_STATS");
+            const char* v = std::getenv("HYPER_POLICY_STATS");
             return v && v[0] == '1';
         }();
         if (policy_stats) {
@@ -5223,10 +5267,10 @@ void Engine::adapt_half() {
                          swapped * (double) expert_bytes / (double) tok, arena_.mapped >> 20,
                          (double) policy_->thrash(), (long long) now.cpu_experts);
         }
-        // STRATA_EXPERT_TRACE=1: one line a request with the v2 counters.  The line is built and printed only
+        // HYPER_EXPERT_TRACE=1: one line a request with the v2 counters.  The line is built and printed only
         // when the flag is set and the mode is v2; the hot path paid a few integer adds and nothing else.
         static const bool trace = [] {
-            const char* v = std::getenv("STRATA_EXPERT_TRACE");
+            const char* v = std::getenv("HYPER_EXPERT_TRACE");
             return v && v[0] == '1';
         }();
         if (trace && cache_gen_ >= 2) {
@@ -5253,7 +5297,7 @@ void Engine::adapt_half() {
                 all_bytes += (size_t) n_expert_ * L.slot_bytes;
                 hot.push_back(n_expert_ > 0 ? (float) r / (float) n_expert_ : 0.f);
             }
-            const strata::core::HotFraction hf = strata::core::policy_hot_fraction(hot);
+            const hyper::core::HotFraction hf = hyper::core::policy_hot_fraction(hot);
             const double share = all_bytes > 0 ? 100.0 * (double) resident_bytes / (double) all_bytes : 0.0;
             std::fprintf(stderr,
                          "hyper: trace card %d gen v2: cache %zu slots %zu/%zu MiB (%.1f%%), hit %lld/%lld (%.1f%%), "
@@ -5514,9 +5558,16 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         if (guard) guard_half_sums(xs, w.n_in, w.n_in, n, hf_, st_);
         Mmq::quantize(x, nullptr, mqx_, (int) w.type, w.n_in, w.n_in, n, st_);
         if (guard) scale_rows(xs, w.n_in, w.n_in, n, nullptr, hf_, false, st_);
-        mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, mqx_, nullptr, nullptr, n, n, y, w.n_out, st_);
-        if (guard) scale_rows(y, w.n_out, w.n_out, n, nullptr, hf_, false, st_);
-        return;
+        // The card can lose the tile Mmq::fits saw (another device's answer, or a same-major newer card); mul()
+        // names that case instead of aborting (mmq.cu), and the native path below is the fallback.  y is untouched
+        // when it throws, so nothing is scaled here.
+        try {
+            mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, mqx_, nullptr, nullptr, n, n, y, w.n_out, st_);
+            if (guard) scale_rows(y, w.n_out, w.n_out, n, nullptr, hf_, false, st_);
+            return;
+        } catch (const Mmq::NoTile&) {
+            // fall through: the Q8_1 blocks below are made from the restored x
+        }
     }
     if (!xq) {
         // the tokens' blocks are back to back, so they quantize as one long vector
@@ -5538,16 +5589,26 @@ void Engine::experts_act(const float* gu, float* h, int n_ff, int rows, float li
     else swiglu_clamp_rows(gu, h, n_ff, rows, limit, st_, es);
 }
 
-bool Engine::batched(const Layer& L, int n) const { return mmq_ && L.mmq && n >= kStageRows; }
+bool Engine::batched(const Layer& L, int n) const {
+    if (!mmq_ || !L.mmq || n < kStageRows) return false;
+    // Re-ask the card here, where the device is current: L.mmq was decided in alloc() (engine.cpp:4465-4468), and
+    // Mmq::fits reads the device current at that moment.  A false answer takes the native expert path instead of
+    // mul_mat_q_case's GGML_ABORT (mmq.cuh).  Reached only for a prompt batch (n >= kStageRows), so the sweep costs
+    // nothing on the decode path.
+    const int64_t ff = n_ff_exp_;
+    const bool gu = L.mixed() ? Mmq::fits((int) L.gu_type, ff, n_embd_) && Mmq::fits((int) L.u_type, ff, n_embd_)
+                              : Mmq::fits((int) L.gu_type, 2 * ff, n_embd_);
+    return gu && Mmq::fits((int) L.d_type, n_embd_, ff);
+}
 
 int Engine::card_rows() const { return block_guess_ ? std::max(kSumRows, opt_.window * n_used_) : kSumRows; }
 
-// STRATA_PREFETCH=1, read once: with no RAM pool, moe_router() also scores the next MoE layer's router and
+// HYPER_PREFETCH=1, read once: with no RAM pool, moe_router() also scores the next MoE layer's router and
 // prefetch_ahead() reads that layer's likeliest experts through the file cache. Unset or not 1: none of it runs,
 // and the decode path is what it was.
 bool Engine::prefetch_wanted() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_PREFETCH");
+        const char* v = std::getenv("HYPER_PREFETCH");
         return v && v[0] == '1' && v[1] == '\0';
     }();
     return on;
@@ -5759,8 +5820,8 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
     } else {
         // No pool: keep what is rated and fits above the owner's 1 GiB floor.  An outsider is not touched.
         constexpr std::uint64_t kFloor = std::uint64_t(1024) << 20;
-        room = (size_t) strata::core::hold_budget((std::uint64_t) ram_available(), kFloor,
-                                                 (std::uint64_t) strata::platform::total_physical_memory());
+        room = (size_t) hyper::core::hold_budget((std::uint64_t) ram_available(), kFloor,
+                                                 (std::uint64_t) hyper::platform::total_physical_memory());
     }
     for (const Cand& c : cands) {
         if (!budgeted && c.recent <= 0.f && c.used <= 0) continue;   // an outsider: the mapping serves it
@@ -5973,7 +6034,7 @@ void Engine::pool_loop() {
     for (;;) {
         const Clock::time_point t0 = Clock::now();
         while (pool_n_.load(std::memory_order_acquire) == 0 && Clock::now() - t0 < std::chrono::milliseconds(2))
-            strata::platform::cpu_relax();
+            hyper::platform::cpu_relax();
         PoolJob job;
         {
             std::unique_lock<std::mutex> l(pool_m_);
@@ -6099,9 +6160,9 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     const Clock::time_point host0 = t0;
     // The router fence polls its event instead of letting the driver block on it.  A blocking wait that is not
     // already satisfied costs a scheduler quantum on Windows, and this fence runs once a layer; the poll keeps the
-    // thread awake for the microseconds the queue needs, then yields after 20,000 pauses.  STRATA_ROUTER_SPIN=0 is
+    // thread awake for the microseconds the queue needs, then yields after 20,000 pauses.  HYPER_ROUTER_SPIN=0 is
     // the control arm that goes back to the blocking wait.
-    static const bool router_spin = strata::poly::flag_on_by_default(std::getenv("STRATA_ROUTER_SPIN"));
+    static const bool router_spin = hyper::flag_on_by_default(std::getenv("HYPER_ROUTER_SPIN"));
     if (router_spin) {
         for (unsigned long spins = 0; cudaEventQuery((cudaEvent_t) ev_) == cudaErrorNotReady; ++spins) {
             if (spins < 20000ul) {
@@ -6131,15 +6192,15 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             if (ev_ == ev_row_[q]) part = q;
         int j = il + 1;
         while (j < n_layer_ && !layers_[(size_t) j].moe) ++j;
-        if (j < n_layer_) {   // into slots, or with no pool into the file cache (STRATA_PREFETCH=1).
+        if (j < n_layer_) {   // into slots, or with no pool into the file cache (HYPER_PREFETCH=1).
             if (pool_) pool_ahead(j, n, part, prefetch_k_);
             else prefetch_ahead(j, n, part, prefetch_k_);
         }
     }
 
-    // STRATA_EXPERT_CACHE=v2: the cross-layer predictor proposes this layer's experts from the previous MoE layer's
+    // HYPER_EXPERT_CACHE=v2: the cross-layer predictor proposes this layer's experts from the previous MoE layer's
     // experts for the same rows.  It reads a host table only and is fed by layer_learn_row() below.
-    if (policy_ && cache_gen_ >= 2 && pred_layer_ && !block_pass_ && n <= strata::core::kPolicyLayerRows)
+    if (policy_ && cache_gen_ >= 2 && pred_layer_ && !block_pass_ && n <= hyper::core::kPolicyLayerRows)
         policy_->layer_predict(il);
 
     const float limit = clamp_exp_[(size_t) il];
@@ -6183,12 +6244,12 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 for (int k = 0; k < hn; ++k) he[k] = (uint16_t) ids[k];
                 hint_.observe(il, he, hn);
             }
-            // STRATA_EXPERT_CACHE=v2: the cross-layer table learns this row's pairs.  During a window the rows are
+            // HYPER_EXPERT_CACHE=v2: the cross-layer table learns this row's pairs.  During a window the rows are
             // captures and teach nothing until keep() accepts them, but the row's ids are remembered so the next
             // layer can predict within the same window.  The token-window table learns a plain call's rows here;
             // a window's accepted rows are learned in keep(), where the kept count is known.
             if (policy_ && cache_gen_ >= 2 && !block_pass_) {
-                if (n <= strata::core::kPolicyLayerRows)
+                if (n <= hyper::core::kPolicyLayerRows)
                     policy_->layer_learn_row(il, at + t, ids, n_used_, !spec_hold_);
                 if (pred_context_ && !windowed_ && !spec_hold_)
                     policy_->context_learn_row(il, at + t, ids, n_used_);
@@ -6233,7 +6294,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                                   we, t, L.h_s_gate.empty() ? 1.f : L.h_s_gate[e], L.h_s_up.empty() ? 1.f : L.h_s_up[e]};
             }
         }
-        // Strata's STRATA_ROUTE_TAIL_SKIP: an expert outside VRAM that every token here ranks at tail_skip or later
+        // Hyper's HYPER_ROUTE_TAIL_SKIP: an expert outside VRAM that every token here ranks at tail_skip or later
         // adds little to any of them, so it is not computed.  The others keep the weights the router gave them.
         // Options::skip_weight in place of the places: one whose weight is under that share of its token's experts'
         // weight, for every token here.  It keeps an expert the router weighs high at any place, and leaves out one it
@@ -6247,7 +6308,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 for (int j = 0; j < n_host && low; ++j) low = host_e[j] != host_e[i] || host_rel[j] < opt_.skip_weight;
                 if (low) ++stats_.tail_experts;
                 else {
-                    keep_i[kept] = i;   // STRATA_SPLIT_MOE: the lane orders host[] by the router's place
+                    keep_i[kept] = i;   // HYPER_SPLIT_MOE: the lane orders host[] by the router's place
                     host[kept++] = host[i];
                 }
             }
@@ -6261,12 +6322,12 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         } else if (opt_.tail_skip > 0 || opt_.tail_skip_auto) {
             int kept = 0;
             int keep_i[kCpuRows * kMaxUsed];
-            strata::core::TailDrop probe;
+            hyper::core::TailDrop probe;
             probe.auto_mode = opt_.tail_skip_auto;
             probe.rows = n;
             probe.requested = opt_.tail_skip;
             for (int i = 0; i < n_host; ++i) {
-                const bool low = strata::core::tail_drops_all(probe, n_host, [&](int j, int& place, float& share) {
+                const bool low = hyper::core::tail_drops_all(probe, n_host, [&](int j, int& place, float& share) {
                     if (host_e[j] != host_e[i]) return false;   // another expert's entry for another token
                     place = host_k[j];
                     share = host_rel[j];
@@ -6274,7 +6335,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 });
                 if (low) ++stats_.tail_experts;
                 else {
-                    keep_i[kept] = i;   // STRATA_SPLIT_MOE: the lane orders host[] by the router's place
+                    keep_i[kept] = i;   // HYPER_SPLIT_MOE: the lane orders host[] by the router's place
                     host[kept++] = host[i];
                 }
             }
@@ -6287,7 +6348,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             n_host = kept;
         }
         if (pool_) pool_take(L, il, host, n_host);
-        // STRATA_SPLIT_MOE: the lane takes the entries the router placed highest, up to kSplitRows, and the CPU
+        // HYPER_SPLIT_MOE: the lane takes the entries the router placed highest, up to kSplitRows, and the CPU
         // computes the rest.  The share is of host[]'s entries, rounded down and at least one, and the CPU keeps
         // one, so its array is never empty.  This is why the answer can move in the last bits: h_cpu_ now holds a
         // smaller group than it did.
@@ -6389,7 +6450,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             continue;
         }
         any_host = true;
-        // STRATA_SPLIT_MOE: the lane's experts from the mapped file into its pinned buffer, then to VRAM, then the
+        // HYPER_SPLIT_MOE: the lane's experts from the mapped file into its pinned buffer, then to VRAM, then the
         // card's MMVQ kernels into the same fo_ the cached experts' add_scaled() and moe_add()'s axpy() write.
         // Everything is on st_, so it is in order with the cached experts' launches and with moe_add(), which call()
         // runs after moe() returns.  The lane has its own scratch, so it never reads a row the cached lane is
@@ -6558,7 +6619,7 @@ void Engine::moe_pipeline_drain() {
 // (moe_card()), so a layer never waits for the host.  The cache's slots go to the card again when they changed.
 bool Engine::card_moe(int n) {
     if (!all_cached() || !d_slots_ || n * n_used_ > card_rows() || opt_.dump) return false;
-    // STRATA_CARD_ROUTING: one call in 128 copies its routing back; fold_card_ids() feeds it to the policy once,
+    // HYPER_CARD_ROUTING: one call in 128 copies its routing back; fold_card_ids() feeds it to the policy once,
     // at the next run() or step(), after the sync that has already ordered the copies.  -1 marks the slots no layer
     // wrote, so a layer that routes on the host this call is not fed a stale expert.
     card_learn_now_ = false;
@@ -6567,8 +6628,13 @@ bool Engine::card_moe(int n) {
         if (card_learn_now_ && h_card_ids_)
             std::fill(h_card_ids_, h_card_ids_ + (size_t) n_layer_ * kStageRows * n_used_, (int32_t) -1);
     }
-    bool same = !h_slots_.empty();
-    for (int il = lo_; il < hi_ && same; ++il) {
+    // A cache that cannot move a slot - every expert resident and nothing on its way - holds the table the first
+    // call copied, so the 12,032 pointer compares are skipped from the second call on (resident_gate.hpp).  Any
+    // other cache re-checks: follow() may have given an expert's slot to another during the call before.
+    const bool first = h_slots_.empty();
+    const bool recheck = slot_compare_needed(all_cached() && coming_n_ == 0, first);
+    bool same = !first;
+    for (int il = lo_; il < hi_ && same && recheck; ++il) {
         const Layer& L = layers_[(size_t) il];
         for (int e = 0; e < n_expert_ && same && L.moe; ++e)
             same = h_slots_[(size_t) il * n_expert_ + e] == L.slot[(size_t) e];
@@ -6640,7 +6706,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
     const int il = (int) (&L - layers_.data());
     const size_t step = L.gu_step, down_at = pad((size_t) m * step);
     const int per = std::max(1, (int) (chunk_bytes_ / (step + L.d_bytes)));
-    // STRATA_STAGE_INFO: every staging round, counted wherever it is asked for, and the weight bytes it moves.
+    // HYPER_STAGE_INFO: every staging round, counted wherever it is asked for, and the weight bytes it moves.
     ++stage_copies_;
     if (il >= 0 && il < (int) stage_seen_.size()) {
         if (stage_seen_[(size_t) il]) ++stage_recopy_;
@@ -6660,7 +6726,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
             else std::memcpy(dst, src, bytes);
         };
         // One task an expert.  A RAM-pool expert keeps gate, up and down back to back, so its gate and up are one
-        // larger copy and its down another (STRATA_STAGE_AB=0 restores the three).  The others read the layer's
+        // larger copy and its down another (HYPER_STAGE_AB=0 restores the three).  The others read the layer's
         // three tensors through the mapping, or from the files when the mapping's pages were dropped.
         const auto copy = [&](int i) {
             const size_t j = (size_t) i, e = (size_t) experts[(size_t) j0 + j];
@@ -6713,7 +6779,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     int32_t* rel = bounds + n_expert_ + 1;
     float* w = (float*) (rel + 2 * n_expert_ + 2);
     int32_t* cb = (int32_t*) (w + cap);   // per class: the cached experts' first rows, in the order of the slots
-    // STRATA_POLY_STAGED_TILES: per size class and round, the staged experts' first rows (tb), and the same counted
+    // HYPER_STAGED_TILES: per size class and round, the staged experts' first rows (tb), and the same counted
     // from the round's first row (tb + n_tile * tile_row)
     int32_t* tb = cb + kClasses * ((size_t) n_expert_ + 1);
     router_scores(L, n);
@@ -6963,7 +7029,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 
     const float limit = clamp_exp_[(size_t) il];
     // An NVFP4 expert keeps type 40 here and mmq.cu's LUT tile multiplies it.  The halves path is the measured
-    // loser on this rig (453 against 563 tok/s at 2k), so it stays opt-in: STRATA_NVFP4_HALVES=1 for an A/B.
+    // loser on this rig (453 against 563 tok/s at 2k), so it stays opt-in: HYPER_NVFP4_HALVES=1 for an A/B.
     const int gt = (int) L.gu_type, ut = (int) L.u_type, dt = (int) L.d_type;
     const bool guard = half_sum_guard_ && Mmq::half_sums(dt);   // the down rows keep their sums in halves
     const int64_t ff = n_ff_exp_, ff2 = 2 * ff;
@@ -7164,7 +7230,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // h_r_ and h_cpu_ may still be the source of the previous call's copies
     ck(cudaStreamSynchronize(cs(st_)), "eval");
     fold_card_ids();   // the card's routing a call before, its copies ordered by the sync just made
-    // STRATA_EXPERT_CACHE=v2: the token-window predictor proposes, for the call's first token, the experts the same
+    // HYPER_EXPERT_CACHE=v2: the token-window predictor proposes, for the call's first token, the experts the same
     // window routed last time.  It reads a host table only; no extra forward pass and no device copy.  It runs
     // before follow(), so a proposal can turn an expert into a stage candidate for this call.
     if (policy_ && cache_gen_ >= 2 && !block_pass_ && !spec_hold_) {
@@ -7176,11 +7242,13 @@ void Engine::run(const int32_t* tokens, int n) {
     // state at the first layer may not depend on whether an upload happened to have finished.  Every expert on
     // its way arrives here, and the followers' arrivals are claimed, before the first token reads the cache.
     // The cost is the upload a window still waits for, a millisecond or so of a token: under 5% of one.
-    // STRATA_FREEZE_EXPERTS holds the split still for the whole request instead: the request's first token
+    // HYPER_FREEZE_EXPERTS holds the split still for the whole request instead: the request's first token
     // claims the arrivals and asks for the trades, and the tokens after it see the cache as it was then.
     // follow() above takes the arrivals it finds, so the freeze only has to keep the later ones from asking.
-    if (n_swap_ > 0) {
-        // R04: under STRATA_EXPERT_PREFETCH=1 a copy is waited on at the expert's point of use (moe()), never here,
+    // A settled cache - every expert holding a slot, none on its way - has no arrival to claim and no candidate
+    // for either list, so the whole block is skipped: one bool a token instead of two sweeps (resident_gate.hpp).
+    if (n_swap_ > 0 && cache_work_needed(all_cached(), coming_n_ != 0)) {
+        // R04: under HYPER_EXPERT_PREFETCH=1 a copy is waited on at the expert's point of use (moe()), never here,
         // so a copy still in flight does not hold the whole pass up.  The ordinary path keeps the deterministic
         // claim of every arrival before the first token reads the cache.
         if (!prefetch_on_) settle_swaps();
@@ -7229,7 +7297,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // tail(): what the layer does with the experts' sum.  `rec` numbers the recording of m tokens' launches: a
     // call's tokens together are [0, window) by their number, and a half of a window comes after those, by the
     // window's tokens and which half it is.  Which tokens leave their state is the window's, so its halves' too.
-    const size_t wn = (size_t) opt_.window, recs = strata::core::window_replay_slots(opt_.window, opt_.batch);   // step()'s rows after
+    const size_t wn = (size_t) opt_.window, recs = hyper::core::window_replay_slots(opt_.window, opt_.batch);   // step()'s rows after
     const auto up = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
         const size_t head = (size_t) head_key(il, m) * recs + rec;
@@ -7467,7 +7535,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             else std::fill(spec_ids_.begin(), spec_ids_.begin() + (ptrdiff_t) need, -1);
         }
     }
-    if (n_swap_ > 0) follow(R);
+    if (n_swap_ > 0 && cache_work_needed(all_cached(), coming_n_ != 0)) follow(R);
     // One pass per step: the experts these rows route are never a swap victim while the step is in flight
     // (Least-Stale), as run() does once a call.  follow() above used the pass before this one.  step() runs its
     // own layer loop and never calls run(), and a later card's engine has its own policy, so this is once per
@@ -7493,7 +7561,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     copy2(h_r_, r_, R * (int) r_row, nullptr, nullptr, 0, st_);
     copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
-    const size_t wn = (size_t) opt_.window, recs = strata::core::window_replay_slots(opt_.window, opt_.batch), rec = (size_t) R - 1;
+    const size_t wn = (size_t) opt_.window, recs = hyper::core::window_replay_slots(opt_.window, opt_.batch), rec = (size_t) R - 1;
     const bool replay = opt_.graphs && !opt_.dump;
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) {
         if (made.size() <= key) made.resize(key + 1, nullptr);
@@ -7911,7 +7979,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                   const std::function<bool(int, int)>* turn) {
     if (n < 1 || n > read_rows_) throw std::logic_error("read takes 1 to max_read() tokens");
     // A picture's row is read here only for a family that builds every row's positions for the whole read
-    // (reads_picture_rows(), read_axes()). STRATA_READ_PICTURES=0 is the rollback: it answers no for every family,
+    // (reads_picture_rows(), read_axes()). HYPER_READ_PICTURES=0 is the rollback: it answers no for every family,
     // and the prompt keeps to eval() a call. Unset, or any other value, leaves the family's answer.
     if (!takes_picture_rows())
         for (const Image& im : images_)
@@ -8053,7 +8121,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
     const auto stage_restore = [&] {
         static const bool info = [] {
-            const char* v = std::getenv("STRATA_STAGE_INFO");
+            const char* v = std::getenv("HYPER_STAGE_INFO");
             return v && v[0] == '1';
         }();
         stage_set_ = -1;
@@ -8101,7 +8169,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 cache_before >> 20, arena_.mapped >> 20, note);
             if (len > 0) {
                 std::fprintf(stderr, "%s\n", line);
-                static const char* const log_path = std::getenv("STRATA_STAGE_LOG");
+                static const char* const log_path = std::getenv("HYPER_STAGE_LOG");
                 if (log_path && log_path[0]) {
                     if (FILE* f = std::fopen(log_path, "a")) {
                         std::fwrite(line, 1, (size_t) len, f);
@@ -8125,9 +8193,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // staging slices set up above are kept for the whole read, so a physical layer's experts are staged once even
     // across groups.  A multi-stream family with more calls than the two-call ring holds takes the same path: its
     // four-stream residual would otherwise cross PCIe twice every layer (32.2 GB for a 12k read).  The control arm
-    // STRATA_PREFILL_HOST_RESIDUAL keeps the old host path for a same-binary A/B.  Families with one stream and
+    // HYPER_PREFILL_HOST_RESIDUAL keeps the old host path for a same-binary A/B.  Families with one stream and
     // carry_rows() == 0 keep the read they had.
-    const char* const host_residual = std::getenv("STRATA_PREFILL_HOST_RESIDUAL");
+    const char* const host_residual = std::getenv("HYPER_PREFILL_HOST_RESIDUAL");
     const bool forced_host = host_residual != nullptr && host_residual[0] != '0';
     if (prefill_uses_groups(carry_rows(), streams(), n_calls, forced_host)) {
         ck(cudaStreamSynchronize(cs(st_)), "read");
@@ -8175,11 +8243,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         // default this replaces was measured against a one-group read under the old reserve, where WDDM paged
         // device memory and every arm above two groups lost; with the reserve fixed the bytes decide.
         stage_group_cap_why = "the fewest groups the card holds";
-        if (const char* v = std::getenv("STRATA_STAGE_GROUP_MAX")) {
+        if (const char* v = std::getenv("HYPER_STAGE_GROUP_MAX")) {
             const int forced = std::atoi(v);
             if (forced > 0) {   // a test's hard cap on a group, the A/B control arm
                 cap = std::min(cap, std::max(1, forced));
-                stage_group_cap_why = "STRATA_STAGE_GROUP_MAX";
+                stage_group_cap_why = "HYPER_STAGE_GROUP_MAX";
             }
         }
         // Free VRAM alone falls short of one group of every call: the expert cache lends the difference, as it lends
@@ -8468,10 +8536,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 // is a place for each, else as many as there are places, the first token among them and the others spread over
 // the window.
 unsigned Engine::snap_tokens(int t) const {
-    return strata::core::window_snap_bits(t, snap_places_);
+    return hyper::core::window_snap_bits(t, snap_places_);
 }
 
-// STRATA_WIN_CHECK: a diagnostic for the window/keep bookkeeping.  After a call it hashes the same state
+// HYPER_WIN_CHECK: a diagnostic for the window/keep bookkeeping.  After a call it hashes the same state
 // save_state() writes (the recurrent state, including the per-layer conv history and the gated delta net's s) and,
 // at level 2, every attention row up to pos().  Two runs, one single-token and one a window, print one line a
 // committed position; the first line whose hashes differ names the buffer and the position where they diverged.
@@ -8489,7 +8557,7 @@ uint64_t win_fnv(const void* p, size_t n) {
 }  // namespace
 
 void Engine::win_check(const char* where) {
-    const char* v = std::getenv("STRATA_WIN_CHECK");
+    const char* v = std::getenv("HYPER_WIN_CHECK");
     if (!v || !*v || *v == '0') return;
     // The state's own copies run on the card's stream (draft_rows()' last output, keep_step()'s), and this read
     // is on the default one: a hash taken before they land names neither the window nor the token.
@@ -8525,7 +8593,7 @@ void Engine::window(const int32_t* tokens, int t) {
     const bool recorded = std::exchange(recorded_, false);
     // Under a freeze the way is the measured times', not the request's: a frozen answer's sums are the ones its
     // first token's way gives, whichever way that was.  An arch whose halves path is not exact says so
-    // (window_halves()) and can never be forced into it; STRATA_WINDOW_HALVES=1 is the A/B for the arches
+    // (window_halves()) and can never be forced into it; HYPER_WINDOW_HALVES=1 is the A/B for the arches
     // that allow the halves.  The arm's value is read, so "=0" is off (presence alone turned it on).
     const bool force_halves = halves_forced(window_halves());
     if (!window_halves() && !force_halves) halves_ = false;
@@ -8615,8 +8683,8 @@ void Engine::keep(int n) {
         // The state after the last right token, when that token left it.  Else the one of the last token before
         // it that did, and the right tokens after that one go through the layers again: they come out as they
         // did, and the state with them.
-        const int from = strata::core::window_keep_from(win_, n, snap_places_);   // the tokens the state is after
-        const int slot = strata::core::window_keep_slot(win_, n, snap_places_);
+        const int from = hyper::core::window_keep_from(win_, n, snap_places_);   // the tokens the state is after
+        const int slot = hyper::core::window_keep_slot(win_, n, snap_places_);
         if (slot < 0) throw std::logic_error("keep: the window left no snapshot to go back to");
         ck(cudaMemcpyAsync(state_, snap_ + size_t(slot) * rec_n_, rec_n_ * sizeof(float),
                            cudaMemcpyDeviceToDevice, cs(st_)),
@@ -8660,7 +8728,7 @@ void Engine::keep(int n) {
                         policy_->mark_pass(x);
                     }
             }
-            // STRATA_EXPERT_CACHE=v2: the first row the window computed and did not keep is the position the next
+            // HYPER_EXPERT_CACHE=v2: the first row the window computed and did not keep is the position the next
             // token will take.  Its router top-k is already on the host (moe() wrote it there for free); the kept
             // rows above are evidence, so only this row is a prediction and nothing is counted twice.
             if (cache_gen_ >= 2 && n < spec_rows_) {
@@ -8672,11 +8740,11 @@ void Engine::keep(int n) {
                         const int32_t e = spec_ids_[si];
                         if (e < 0 || e >= n_expert_) continue;
                         policy_->note_prediction(il * (size_t) n_expert_ + (size_t) e,
-                                                 strata::core::kPolicyGuessShare);
+                                                 hyper::core::kPolicyGuessShare);
                     }
                 }
             }
-            // STRATA_EXPERT_CACHE=v2: the kept rows teach the two tables that need a row's full expert set.  The
+            // HYPER_EXPERT_CACHE=v2: the kept rows teach the two tables that need a row's full expert set.  The
             // cross-layer table takes a pair (previous MoE layer's expert, this layer's expert) from the capture;
             // the token-window table takes the layer's set under the window of ids ending at that kept token.
             if (cache_gen_ >= 2 && (pred_layer_ || pred_context_)) {
@@ -8690,7 +8758,7 @@ void Engine::keep(int n) {
                     for (int il = 0; il < max_il; ++il) {
                         if (!layers_[(size_t) il].moe) continue;
                         int m = 0;
-                        for (int k = 0; k < n_used_ && m < strata::core::kPolicyLayerMax; ++k) {
+                        for (int k = 0; k < n_used_ && m < hyper::core::kPolicyLayerMax; ++k) {
                             const size_t si =
                                 ((size_t) il * (size_t) spec_rows_ + (size_t) r) * (size_t) n_used_ + (size_t) k;
                             const int32_t e = si < spec_ids_.size() ? spec_ids_[si] : -1;
@@ -8859,4 +8927,4 @@ int most_likely(const float* logits, int n) {
     return at == logits + n ? 0 : (int) (at - logits);
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

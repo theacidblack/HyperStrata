@@ -12,7 +12,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 
 /// silu(1) = 1 * sigmoid(1), the factor gdn_step() applies when it is handed a gate of 1.
 inline constexpr float kSiluOne = 0.7310585786300049f;
@@ -52,4 +52,4 @@ inline int qsa_score_blocks(long long pos, int n, int ratio, int room_blocks) {
     return (int) std::clamp<long long>(blocks, 1, hi);
 }
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

@@ -7,12 +7,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <strata/platform/cpu_relax.hpp>
+#include <hyper/platform/cpu_relax.hpp>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
 
-namespace strata::poly {
+namespace hyper {
 namespace {
 
 // Rows of gate and up, and of down, a task.  With fewer tasks than several a thread, the last round left threads
@@ -73,7 +73,7 @@ void Workers::loop() {
             seen = now;
         }
         if (++idle < kSpinsBeforeSleep) {
-            strata::platform::cpu_relax();
+            hyper::platform::cpu_relax();
             continue;
         }
         // run() counts posted_ up before it reads sleepers_, and wait() returns at once when posted_ has moved
@@ -165,9 +165,9 @@ void Workers::join(Job job) {
         throw std::logic_error("Workers::join: no such posted job");
     }
     Work& w = *job_;
-    while (!w.done.load(std::memory_order_acquire)) strata::platform::cpu_relax();
+    while (!w.done.load(std::memory_order_acquire)) hyper::platform::cpu_relax();
     // a worker may still be on its way out of the last batch it helped: its Batch pointer may not be freed yet
-    while (users_.load() != 0) strata::platform::cpu_relax();
+    while (users_.load() != 0) hyper::platform::cpu_relax();
     job_.reset();
     job_id_ = 0;
     one_.unlock();
@@ -191,8 +191,8 @@ void Workers::run(int n, const std::function<void(int)>& fn) {
     if (sleepers_.load() > 0) posted_.notify_all();
     drain(b);
     cur_.store(nullptr);   // every task is taken: a worker that comes now has nothing to find
-    while (b.left.load(std::memory_order_acquire) != 0) strata::platform::cpu_relax();
-    while (users_.load() != 0) strata::platform::cpu_relax();
+    while (b.left.load(std::memory_order_acquire) != 0) hyper::platform::cpu_relax();
+    while (users_.load() != 0) hyper::platform::cpu_relax();
 }
 
 bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::string& err) {
@@ -503,4 +503,4 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
 
 void cpu_experts_join(Workers& workers, Workers::Job job) { workers.join(job); }
 
-}  // namespace strata::poly
+}  // namespace hyper

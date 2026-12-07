@@ -8,8 +8,8 @@ Container rules are in [AGENTS.md](AGENTS.md).
 Paths below without a directory are in this container; the module each file lives
 in is the table in [FILES.md](FILES.md). `kernels/kernels.cu`, `kernels/fwht.cu`,
 `kernels/mmq*.cu` and `attention/fattn.cu` are copies of shared primitives; in the
-current milestone the parent compiles each once in `strata_poly_engine` and
-`strata_poly_mmq`.
+current milestone the parent compiles each once in `hyper_engine` and
+`hyper_mmq`.
 
 ## 1. Where it sits
 
@@ -29,13 +29,13 @@ family enum, table and factory hold `kQwen36` only.
 
 ## 2. Entry points and load order
 
-1. `load_geometry()`. Captures the `STRATA_GDN_MMA` request once, then reads the
+1. `load_geometry()`. Captures the `HYPER_GDN_MMA` request once, then reads the
    shape: attention head counts, `head_dim`, `n_rot_` from `rope.dimension_count`,
    SSM state size, key heads, value heads, inner size, and
    `conv_dim_ = 2 * k_heads_ * s_dim_ + d_inner_` (8192 on Qwen3.6).
 2. Geometry validation, then the arch split. `clover_` is true only for
    `clover_moe`; `ssm_a_flipped_` starts as `clover_` and is overridden by
-   `STRATA_SSM_A_SIGN`. A Clover file also loads `mask_` and `coreset_`; a Qwen
+   `HYPER_SSM_A_SIGN`. A Clover file also loads `mask_` and `coreset_`; a Qwen
    file must carry `rope.dimension_sections`.
 3. `theta_scale_ = freq_base ^ (-2 / n_rot_)`, `attn_scale_ = 1 / sqrt(head_dim)`,
    and both SwiGLU clamp tables set to `INFINITY` for `n_layer_ + 1` blocks.
@@ -116,7 +116,7 @@ below it, a decode step.
   `n_embd_ % 32 == 0`), then `gdn()` or `attn()`, then the FFN norm, then
   `moe_router()` unless batched; `layer_tail` adds the residual.
 - GDN block: `lin` for `wqkv`, `wz`, `alpha`, `beta`; `conv4_silu`; `gdn_step`
-  (or `gdn_mma_step` first under `STRATA_GDN_MMA=1`); `lin` for `wo`.
+  (or `gdn_mma_step` first under `HYPER_GDN_MMA=1`); `lin` for `wo`.
 - Attention block: `lin` for `wq` into `qg_`; `head_norm_rope`; `attn_store`
   (`wk`, norm, `wv`, the matching store); attention (`fattn_*` for a prompt
   batch, `fdec_*` for decode, `attend`/`attend_batch` as fallback); `mul_sigmoid`;
@@ -141,12 +141,12 @@ below it, a decode step.
 | `--window N` | 8 | pass ceiling: token plus guesses |
 | `--ngram*` | on, 7 guesses, match 3 | repeat lookup |
 | `--tail-skip N` | 2 shipped | drop a below-place expert only when it would come from the CPU |
-| `STRATA_SSM_A_SIGN` | unset: from the arch string | `normal` or `flipped`; any other value is refused |
-| `STRATA_GDN_MMA` | unset/0: off | `1` offers the chunked GDN prefill when the build has it |
-| `STRATA_FATTN` | unset: on where it fits | `0` never uses the prompt flash kernel |
-| `STRATA_FATTN_Q4` | unset: on | `0` sends a q4_0 prompt batch back to `attend_batch` |
-| `STRATA_FDEC` | unset: on from 4096 positions | `0` never; `1` from the first position |
-| `STRATA_POLY_GDN_MMA` | build flag | compiles the GDN MMA path |
+| `HYPER_SSM_A_SIGN` | unset: from the arch string | `normal` or `flipped`; any other value is refused |
+| `HYPER_GDN_MMA` | unset/0: off | `1` offers the chunked GDN prefill when the build has it |
+| `HYPER_FATTN` | unset: on where it fits | `0` never uses the prompt flash kernel |
+| `HYPER_FATTN_Q4` | unset: on | `0` sends a q4_0 prompt batch back to `attend_batch` |
+| `HYPER_FDEC` | unset: on from 4096 positions | `0` never; `1` from the first position |
+| `HYPER_GDN_MMA` | build flag | compiles the GDN MMA path |
 
 ## 7. Refusals
 
@@ -171,7 +171,7 @@ One sentence each, before the model is used:
   this model has N values and head_dim M`.
 - `Qwen3.6's KV cache is q4_0 by default; --kv q8_0 or --kv fp16 are the only
   other formats, and this run asked for neither`.
-- `STRATA_SSM_A_SIGN is 'normal' or 'flipped', not 'X'`.
+- `HYPER_SSM_A_SIGN is 'normal' or 'flipped', not 'X'`.
 - `the block that guesses ahead is not one this engine runs; --no-draft loads
   the model without it`.
 - `read_axes: a read's rotary positions overflow their buffer`.
@@ -193,4 +193,4 @@ arithmetic from the loader, not measurements.
 - Options, memory placement, KV table, MTP flags:
   [ENGINE.md](../../../../docs/ENGINE.md).
 - Container rules and the trap list: [AGENTS.md](AGENTS.md).
-- Kernel declarations: `include/strata/hyper/kernels.hpp` and `fattn.hpp`.
+- Kernel declarations: `include/hyper/hyper/kernels.hpp` and `fattn.hpp`.

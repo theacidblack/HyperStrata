@@ -994,7 +994,7 @@ function Get-BuildPlan($specs, $b) {
     $conf = @("cmake", "-S", $Root, "-B", $abs)
     if ($gen -eq "vs") { $conf += @("-G", "Visual Studio 17 2022", "-A", "x64") }
     else { $conf += @("-G", "Ninja") }
-    $conf += @("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON")
+    $conf += @("-DCMAKE_BUILD_TYPE=Release", "-DHYPER_ENABLE_CUDA=ON")
     # The Pascal lane passes the bare number, the exact form the CUDA 12.4 build
     # was proven with. -real is a CMake suffix (SASS only, no PTX); the other
     # lanes keep it because their build is shipped and measured.
@@ -1006,7 +1006,7 @@ function Get-BuildPlan($specs, $b) {
         }
     }
     if ($archOut) { $conf += "-DCMAKE_CUDA_ARCHITECTURES=$archOut" }
-    if ($sm60On) { $conf += "-DSTRATA_EXPERIMENTAL_SM60=ON" }
+    if ($sm60On) { $conf += "-DHYPER_EXPERIMENTAL_SM60=ON" }
     if ($gen -eq "ninja" -and $pick) {
         # The compiler is pinned by path, so the toolkit on PATH cannot win, and
         # the flag lets a toolkit older than the installed MSVC pass its test.
@@ -1017,7 +1017,7 @@ function Get-BuildPlan($specs, $b) {
     # pinned llama.cpp again.
     $srcCache = Join-Path $LabHome "src/llama.cpp"
     if (Test-Path (Join-Path $srcCache "ggml/CMakeLists.txt")) {
-        $conf += "-DFETCHCONTENT_SOURCE_DIR_STRATA_LLAMACPP=$srcCache"
+        $conf += "-DFETCHCONTENT_SOURCE_DIR_HYPER_LLAMACPP=$srcCache"
     }
     # A single "-" clears the free-text field: the shared input handler refuses an
     # empty value, so the clear arrives as this token.
@@ -1027,7 +1027,7 @@ function Get-BuildPlan($specs, $b) {
     # needs no flag (its build is native), an AVX-only or SSE4.2 host gets the
     # lower floor. A ticked list is a build for other PCs: the engine is built
     # for the oldest ticked floor, so one binary runs on all of them. An
-    # explicit STRATA_ISA_FLOOR in Extra always wins.
+    # explicit HYPER_ISA_FLOOR in Extra always wins.
     $isaWant = "$($b.Isa)"
     if (-not $isaWant) { $isaWant = "auto" }
     $rank = @{ none = 0; avx = 1; avx2 = 2; avx512 = 3 }
@@ -1069,26 +1069,26 @@ function Get-BuildPlan($specs, $b) {
     # ggml follows the same choice: with a floor CMake turns native off and
     # enables exactly that level, without one the build is native.  The printed
     # command says which, instead of always claiming -DGGML_NATIVE=ON.
-    if ($extraText -notmatch 'STRATA_ISA_FLOOR') {
+    if ($extraText -notmatch 'HYPER_ISA_FLOOR') {
         if ($floor) { $conf += "-DGGML_NATIVE=OFF" } else { $conf += "-DGGML_NATIVE=ON" }
     }
-    if ($floor -and $extraText -notmatch 'STRATA_ISA_FLOOR') {
-        $conf += ("-DSTRATA_ISA_FLOOR=" + $floor)
+    if ($floor -and $extraText -notmatch 'HYPER_ISA_FLOOR') {
+        $conf += ("-DHYPER_ISA_FLOOR=" + $floor)
         $fl = Get-IsaFloorLabel $floor
         if ($isaAuto) {
-            $notes += ("this CPU has no AVX2, so the build targets " + $fl + " (STRATA_ISA_FLOOR=" + $floor + ").")
+            $notes += ("this CPU has no AVX2, so the build targets " + $fl + " (HYPER_ISA_FLOOR=" + $floor + ").")
         } elseif ($isaPicked.Count -gt 1) {
             $names = @(@($isaPicked) | Sort-Object { $rank[$_] } | ForEach-Object { Get-IsaFloorLabel "$_" }) -join " and "
-            $notes += ($names + " are ticked; the build targets the oldest, " + $fl + " (STRATA_ISA_FLOOR=" + $floor + "), so one engine runs on all of them.")
+            $notes += ($names + " are ticked; the build targets the oldest, " + $fl + " (HYPER_ISA_FLOOR=" + $floor + "), so one engine runs on all of them.")
         } else {
-            $notes += ("the build floor is " + $fl + " (STRATA_ISA_FLOOR=" + $floor + ").")
+            $notes += ("the build floor is " + $fl + " (HYPER_ISA_FLOOR=" + $floor + ").")
         }
     }
     foreach ($x in @(Split-ArgText $extraText)) { $conf += $x }
-    if ($extraText -match 'STRATA_ISA_FLOOR') {
-        $notes += "the Extra field sets STRATA_ISA_FLOOR, so the CPU picker does not describe this build."
+    if ($extraText -match 'HYPER_ISA_FLOOR') {
+        $notes += "the Extra field sets HYPER_ISA_FLOOR, so the CPU picker does not describe this build."
     }
-    if ($extraText -match 'STRATA_ALLOW_OLD_CUDA_RTX50') {
+    if ($extraText -match 'HYPER_ALLOW_OLD_CUDA_RTX50') {
         $notes += "the Extra field overrides the RTX 50 CUDA guard, so the lane advice does not describe this build."
     }
 
@@ -1142,7 +1142,7 @@ function Test-BuildConfigured($plan) {
     # build compiles only what changed. The marker is written by the build batch
     # after a configure succeeds; see Start-CmakeTask for why it exists.
     if (-not $plan -or -not $plan.Dir) { return $false }
-    $marker = Join-Path $plan.Dir "strata-configure.txt"
+    $marker = Join-Path $plan.Dir "hyper-configure.txt"
     if (-not (Test-Path -LiteralPath $marker)) { return $false }
     if (-not (Test-Path -LiteralPath (Join-Path $plan.Dir "CMakeCache.txt"))) { return $false }
     try { return (((Get-Content -LiteralPath $marker -Raw) -as [string]).Trim() -eq ((Join-Args @($plan.Configure)).Trim())) } catch { return $false }

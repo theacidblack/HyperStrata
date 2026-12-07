@@ -12,8 +12,8 @@
 #include <string>
 #include <vector>
 
-using strata::poly::Guesses;
-using strata::spec::DraftPolicy;
+using hyper::Guesses;
+using hyper::spec::DraftPolicy;
 
 namespace {
 
@@ -138,13 +138,13 @@ Cases cases() {
     return c;
 }
 
-// STRATA_SPEC_FIXED: whether the flag is set for the next Guesses or Gate that is constructed.
+// HYPER_SPEC_FIXED: whether the flag is set for the next Guesses or Gate that is constructed.
 void set_fixed(bool on) {
 #if defined(_MSC_VER)
-    _putenv_s("STRATA_SPEC_FIXED", on ? "1" : "");
+    _putenv_s("HYPER_SPEC_FIXED", on ? "1" : "");
 #else
-    if (on) setenv("STRATA_SPEC_FIXED", "1", 1);
-    else unsetenv("STRATA_SPEC_FIXED");
+    if (on) setenv("HYPER_SPEC_FIXED", "1", 1);
+    else unsetenv("HYPER_SPEC_FIXED");
 #endif
 }
 
@@ -194,22 +194,22 @@ int main() {
     set_fixed(false);   // the existing cases are the flag-off path: unset, cost-driven as they always were
     const Cases c = cases<Guesses>();
 #if defined(_MSC_VER)
-    _putenv_s("STRATA_SPEC_TRACE", "1");
+    _putenv_s("HYPER_SPEC_TRACE", "1");
 #else
-    setenv("STRATA_SPEC_TRACE", "1", 1);
+    setenv("HYPER_SPEC_TRACE", "1", 1);
 #endif
     const Cases traced = cases<Guesses>();
 #if defined(_MSC_VER)
-    _putenv_s("STRATA_SPEC_TRACE", "");
+    _putenv_s("HYPER_SPEC_TRACE", "");
 #else
-    unsetenv("STRATA_SPEC_TRACE");
+    unsetenv("HYPER_SPEC_TRACE");
 #endif
     // The probe is a line a round, not a term in the decision: the same machine and seed, the same numbers.
     check(traced.steady == c.steady && traced.steady_rate == c.steady_rate &&
               traced.after_stretch == c.after_stretch && traced.after_round == c.after_round &&
               traced.after_ask == c.after_ask && traced.after_cold == c.after_cold &&
               traced.dear_rate == c.dear_rate,
-          "STRATA_SPEC_TRACE changes no decision", traced.steady);
+          "HYPER_SPEC_TRACE changes no decision", traced.steady);
     const double alone = 1000.0 / Machine().one;   // tokens a second without a guess
     check(c.steady > 0.8, "on a machine as it is, most rounds have a guess", c.steady);
     check(c.steady_rate > 1.05 * alone, "and the answer is written faster for them", c.steady_rate / alone);
@@ -218,7 +218,7 @@ int main() {
     check(c.after_ask > 0.9 * c.steady, "nor does one stalled ask", c.after_ask);
     check(c.after_cold > 0.9 * c.steady, "they begin when windows begin to pay", c.after_cold);
     check(c.dear_rate > 0.97 * alone, "where a window does not pay, looking again costs under 3%", c.dear_rate / alone);
-    // STRATA_SPEC_FIXED: the same round times make every guess and every decision; without it they do not.
+    // HYPER_SPEC_FIXED: the same round times make every guess and every decision; without it they do not.
     {
         set_fixed(false);
         const std::string off_cheap = decisions(kCheap, 8, 400, 0.9);
@@ -228,10 +228,10 @@ int main() {
         const std::string on_dear = decisions(kDearAsk, 8, 400, 0.9);
         set_fixed(false);
         check(off_cheap != off_dear, "flag off: measured ask time changes the decisions", 1.0);
-        check(on_cheap == on_dear, "STRATA_SPEC_FIXED: measured time changes no decision",
+        check(on_cheap == on_dear, "HYPER_SPEC_FIXED: measured time changes no decision",
               double(on_cheap.size()));
         check(on_cheap.find('w') == std::string::npos && on_cheap.find('t') == std::string::npos,
-              "STRATA_SPEC_FIXED: every guess the window allows is taken", 1.0);
+              "HYPER_SPEC_FIXED: every guess the window allows is taken", 1.0);
     }
     // The fixed depth is the window's own: a window of N tokens offers exactly N-1 guesses.
     {

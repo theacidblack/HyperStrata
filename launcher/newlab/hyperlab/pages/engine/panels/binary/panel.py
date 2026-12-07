@@ -89,8 +89,8 @@ class BinaryPanel(Section):
             return "off"
         root = Path(str(getattr(self._lab(), "dev_root", "") or "."))
         for relative in (
-            "build-vision/bin/Release/strata-vision.exe",
-            "build-vision/bin/strata-vision.exe",
+            "build-vision/bin/Release/hyper-vision.exe",
+            "build-vision/bin/hyper-vision.exe",
         ):
             if (root / relative).is_file():
                 return "ready"

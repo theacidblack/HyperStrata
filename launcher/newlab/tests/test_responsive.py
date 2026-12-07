@@ -142,7 +142,7 @@ def test_resize_is_debounced() -> None:
             stop_shell_timers(app)
 
     run(check())
-    source = (NEWLAB_DIR / "hyperlab" / "app.py").read_text(encoding="utf-8")
+    source = (NEWLAB_DIR / "hyperlab" / "shell" / "chrome.py").read_text(encoding="utf-8")
     resize_body = source.split("def on_resize", 1)[1].split("def _schedule_layout", 1)[0]
     assert "_schedule_layout" in resize_body
     assert "set_timer" in source

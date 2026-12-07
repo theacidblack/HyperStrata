@@ -1,6 +1,5 @@
-﻿"""Exports for the logs page, including the old colour_line path."""
+﻿"""Compatibility exports: the logs UI lives in ``hyperlab.pages.logs``."""
 
-from ...components.log_line import colour_line
-from .page import LogsPage
+from hyperlab.pages.logs import LogsPage, colour_line
 
 __all__ = ["LogsPage", "colour_line"]

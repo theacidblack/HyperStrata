@@ -358,7 +358,7 @@ def test_the_tokenizer_stage_also_gets_the_utf8_child_environment(monkeypatch) -
 
     monkeypatch.setattr(subprocess, "Popen", popen)
     lines: list[str] = []
-    server_module.run_stage(["python", "-u", "tools/strata_tokenizer.py"], lines.append, None)
+    server_module.run_stage(["python", "-u", "tools/hyper_tokenizer.py"], lines.append, None)
     assert lines == ["tokenizer ready"]
     assert recorded["kwargs"]["env"]["PYTHONUTF8"] == "1"
 

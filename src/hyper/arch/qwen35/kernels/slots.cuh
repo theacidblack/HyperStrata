@@ -2,12 +2,12 @@
 // list the host wrote (MmvqSlots), or experts the card picked (MmvqIds).  The slots kernels take either.
 #pragma once
 
-#include "strata/kernels/native_mmvq.hpp"
+#include "hyper/kernels/native_mmvq.hpp"
 
 #include <cstddef>
 #include <cstdint>
 
-namespace strata::kernels {
+namespace hyper::kernels {
 
 struct SlotPtrs {
     const void* w;
@@ -22,4 +22,4 @@ __device__ __forceinline__ SlotPtrs slot_ptrs(const MmvqIds& s, int j) {
             static_cast<const uint8_t*>(s.x) + std::size_t(j / s.x_every) * s.x_stride, s.y + std::size_t(j) * s.y_stride};
 }
 
-}  // namespace strata::kernels
+}  // namespace hyper::kernels

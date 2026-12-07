@@ -26,7 +26,7 @@ inherited surface in the engine and the first rewrite target in P2. Each keeps i
 
 ## Known boundary exception (until P2)
 
-The engine calls `strata::core::SessionHasher`, `SessionIdentityBuilder`,
+The engine calls `hyper::core::SessionHasher`, `SessionIdentityBuilder`,
 `session_error_name` and `available_host_bytes`, defined in
 `src/core/conversation_file.cpp` and `src/core/conversation_memory.cpp`, which the
 `hyper` executable compiles. Conversation storage is a shell/server responsibility, so

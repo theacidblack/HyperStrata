@@ -1125,24 +1125,24 @@ def _build_command(
         command += ["-G", "Visual Studio 17 2022", "-A", "x64"]
     else:
         command += ["-G", "Ninja"]
-    command += ["-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON"]
+    command += ["-DCMAKE_BUILD_TYPE=Release", "-DHYPER_ENABLE_CUDA=ON"]
     # Pictures are part of every engine build (owner order): one hyper.exe
     # with the encoder linked in, no side binary at run time.
-    if "STRATA_ENABLE_VISION" not in extra_text:
-        command.append("-DSTRATA_ENABLE_VISION=ON")
+    if "HYPER_ENABLE_VISION" not in extra_text:
+        command.append("-DHYPER_ENABLE_VISION=ON")
     if arch_out:
         command.append(f"-DCMAKE_CUDA_ARCHITECTURES={arch_out}")
     if sm60_on:
-        command.append("-DSTRATA_EXPERIMENTAL_SM60=ON")
+        command.append("-DHYPER_EXPERIMENTAL_SM60=ON")
     if generator == "ninja" and pick is not None:
         command.append(f"-DCMAKE_CUDA_COMPILER={pick.nvcc}")
         command.append("-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler")
     if src_cache:
-        command.append(f"-DFETCHCONTENT_SOURCE_DIR_STRATA_LLAMACPP={src_cache}")
-    if "STRATA_ISA_FLOOR" not in extra_text:
+        command.append(f"-DFETCHCONTENT_SOURCE_DIR_HYPER_LLAMACPP={src_cache}")
+    if "HYPER_ISA_FLOOR" not in extra_text:
         command.append("-DGGML_NATIVE=OFF" if floor else "-DGGML_NATIVE=ON")
-    if floor and "STRATA_ISA_FLOOR" not in extra_text:
-        command.append(f"-DSTRATA_ISA_FLOOR={floor}")
+    if floor and "HYPER_ISA_FLOOR" not in extra_text:
+        command.append(f"-DHYPER_ISA_FLOOR={floor}")
     command += list(extra_tokens)
     return command
 
@@ -1362,12 +1362,12 @@ def plan(request: BuildRequest, host: Host) -> Plan:
     isa = floor_result.isa
     if floor_result.warning:
         blockers.append(floor_result.warning)
-    if floor and "STRATA_ISA_FLOOR" not in extra_text:
+    if floor and "HYPER_ISA_FLOOR" not in extra_text:
         label = _isa_label(floor)
         if floor_result.is_auto:
             notes.append(
                 f"this CPU has no AVX2, so the build targets {label} "
-                f"(STRATA_ISA_FLOOR={floor})."
+                f"(HYPER_ISA_FLOOR={floor})."
             )
         elif len(floor_result.picked) > 1:
             names = " and ".join(
@@ -1376,11 +1376,11 @@ def plan(request: BuildRequest, host: Host) -> Plan:
             )
             notes.append(
                 f"{names} are ticked; the build targets the oldest, {label} "
-                f"(STRATA_ISA_FLOOR={floor}), so one engine runs on all of them."
+                f"(HYPER_ISA_FLOOR={floor}), so one engine runs on all of them."
             )
         else:
             notes.append(
-                f"the build floor is {label} (STRATA_ISA_FLOOR={floor})."
+                f"the build floor is {label} (HYPER_ISA_FLOOR={floor})."
             )
 
     pick_text = pick.version if pick is not None else ""
@@ -1429,12 +1429,12 @@ def plan(request: BuildRequest, host: Host) -> Plan:
     root = _text(request.root).strip() or "."
     build_dir = str(Path(root) / dir_name)
 
-    if any("STRATA_ISA_FLOOR" in token for token in extra_tokens):
+    if any("HYPER_ISA_FLOOR" in token for token in extra_tokens):
         notes.append(
-            "the Extra field sets STRATA_ISA_FLOOR, so the CPU picker does not "
+            "the Extra field sets HYPER_ISA_FLOOR, so the CPU picker does not "
             "describe this build."
         )
-    if any("STRATA_ALLOW_OLD_CUDA_RTX50" in token for token in extra_tokens):
+    if any("HYPER_ALLOW_OLD_CUDA_RTX50" in token for token in extra_tokens):
         notes.append(
             "the Extra field overrides the RTX 50 CUDA guard, so the lane advice "
             "does not describe this build."

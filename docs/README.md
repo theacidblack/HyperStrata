@@ -68,7 +68,7 @@ These pages describe opt-in engine paths. They are design notes, not setup steps
 | [RELEASE-v0.2.0.md](RELEASE-v0.2.0.md) | the current release note |
 | [RELEASE-v0.1.0.md](RELEASE-v0.1.0.md) | the first release note, kept as history |
 | [monitoring/prometheus.yml](monitoring/prometheus.yml) | a scrape example for `/metrics` |
-| [monitoring/grafana-strata.json](monitoring/grafana-strata.json) | a Grafana dashboard for the metrics |
+| [monitoring/grafana-hyper.json](monitoring/grafana-hyper.json) | a Grafana dashboard for the metrics |
 
 ## Rules for these pages
 

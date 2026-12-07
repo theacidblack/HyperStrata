@@ -9,9 +9,23 @@ evidence column. Unmeasured stays PENDING; a dispatch table alone is not support
 ## Rule
 
 - Quant types are never removed or narrowed, in this engine or any other.
-- A 35B file requantized to BF16 at load does not fit the rig, so for the user it
-  is REFUSED, not "converted".
+- Conversion is a choice, not a default. A file loads at its shipped precision when
+  the machine holds it; a BF16 requantize happens only on request, and the estimate
+  is printed first. Never refuse a file for size, and never widen or narrow it
+  silently.
 - Every claim needs: a native row, a parity check, a load record on a real lane.
+
+## Recommended setting
+
+8 GB VRAM and 32 GB RAM at **Q4_K_M** is the design target: the engine exists to
+run a strong model there, fast. Some files also fit at Q5_K or Q6_K on the same
+8/32 rig; that is measured per file, not assumed.
+
+The whole quant range is supported at its shipped size, because users have other
+hardware: Q5_K/Q6_K on 12-16 GB, Q8_0 and UD mixes on 24 GB with 32-64 GB RAM,
+BF16/full precision on 24 GB with 96 GB RAM. That is coverage, not the design
+point. Nothing is refused for size; the estimate is printed and the machine
+decides.
 
 ## Native quant types
 
@@ -33,6 +47,7 @@ requires. NVFP4 stays compiled on every arch (RTX 50-series users).
 | IQ2_XXS | 16 | IQ |
 | IQ2_XS | 17 | IQ |
 | IQ3_XXS | 18 | IQ |
+| IQ1_S | 19 | IQ |
 | IQ4_NL | 20 | IQ |
 | IQ3_S | 21 | IQ |
 | IQ2_S | 22 | IQ |
@@ -49,10 +64,9 @@ dispatch and byte sizes, not arithmetic.
 
 | type | id | what happens | verdict |
 | --- | --- | --- | --- |
-| F32 | 0 | dense requantized to BF16 | REFUSED at 35B (does not fit) |
-| F16 | 1 | dense requantized to BF16 | REFUSED at 35B |
+| F32 | 0 | loads at F32 when the machine holds it; today requantized to BF16 at load | PENDING: keep shipped precision; no size refusal |
+| F16 | 1 | loads at F16 when the machine holds it; today requantized to BF16 at load | PENDING: keep shipped precision; no size refusal |
 | Q8_K | 15 | not selected | REFUSED |
-| IQ1_S | 19 | not selected | REFUSED |
 | BF16 | 30 | gemv/gemm host path | NATIVE for embed, not a quant of record |
 | TQ1_0 | 34 | not selected | REFUSED (BitNet only) |
 | TQ2_0 | 35 | not selected | REFUSED (BitNet only) |
@@ -66,13 +80,16 @@ This repo is the MTP build: the draft head is part of the support claim.
 
 ## Non-weight assets
 
-| asset | read today | notes |
-| --- | --- | --- |
-| chat template | PENDING | |
-| tokenizer | PENDING | |
-| mmproj | PENDING | Qwen3.6 row reads pictures (vision registry) |
-| draft / MTP head | PENDING | the repo is an MTP build |
-| generation config | PENDING | |
+Audited 2026-12-07 (TODO.md W12). "Engine" is the binary in this folder; "server" is
+`serve/`, which owns its half and is not this folder's to change.
+
+| asset | read today | by whom | notes |
+| --- | --- | --- | --- |
+| chat template | yes, `tokenizer.chat_template` | server: `serve/native_template.py:14-29` | the engine reads none. A missing or unparseable template falls back to the bundled `serve/chat_template.jinja` for this family (`serve/archs.py:90-101`), silently. Not yet "no per-model template in code". |
+| tokenizer | ids only: `eos`/`eot`/`eom` (`runtime/main.cpp:2623`), `mask` for Clover (`model/qwen35.cpp:108`) | engine | vocabulary, merges and `pre` are not read by the engine; text becomes ids through a pack built by `dev/tools/hyper_tokenizer.py:258-267`. A side file is required today. All of `eos`/`eot`/`eom` absent (and no `--eos-ids`) is now refused by name before generation; ids present are printed once (`model/metadata_gates.hpp` `gate_stops`). |
+| mmproj | `clip.vision.projection_dim`; the rest through llama.cpp's `clip_init` | engine, `vision/vision.cpp:177`, `:195` | `--mmproj FILE` is the projector, encoded on the CPU. The projector type comes from the vision registry, not from the file. |
+| draft / MTP head | `nextn_predict_layers` plus four `nextn.*` tensors in block `block_count-1` | engine, `runtime/engine.cpp` `load_shape`, `:4384-4391` | on by default where the block is present; absent prints "draft is off: `nextn_predict_layers` is absent" once at load, and `--draft-model`/`--batch-mtp` are refused by name (`gate_draft`). A separate head file works through `--draft-model`. A standalone draft/MTP GGUF (nextn tensors, no `blk.0.*` trunk) is recognised by shape: as `--model` it is refused by name ("this GGUF is a draft/MTP head, not a model ... load it with `--draft-model <file>`"); as `--draft-model` it is accepted when `nextn.eh_proj`/`.enorm`/`.hnorm` are present and refused naming the first that is missing (`gate_draft_file`, `tests/host/draft_file_gate_test.cpp`). |
+| generation config | `general.sampling.top_k`/`top_p`/`temp`: no; `context_length`: yes, at load | nobody for sampling; engine for `context_length` | sampling is the CLI's. `context_length` is now a ceiling on `--max-context`: a larger request is refused with both numbers, a smaller one is taken and the effective context is printed once (`model/metadata_gates.hpp` `gate_context`, `runtime/engine.cpp:1841`). |
 
 ## Lane coverage
 

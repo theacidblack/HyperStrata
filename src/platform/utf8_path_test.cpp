@@ -4,7 +4,7 @@
 // The directory name below carries bytes outside ASCII on purpose.  On Windows std::fopen reads
 // the ANSI code page, so the same path through it does not open; fopen_utf8 widens the UTF-8
 // itself (CreateFileW).  On Linux the path already is UTF-8 and the helper is std::fopen.
-#include "strata/platform/utf8_path.hpp"
+#include "hyper/platform/utf8_path.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -35,9 +35,9 @@ std::string utf8_of(const fs::path& p) {
 }  // namespace
 
 int main() {
-    // "strata-utf8-<e acute><sharp s>-<CJK sun>" and a file name with a u umlaut, as escapes so
+    // "hyper-utf8-<e acute><sharp s>-<CJK sun>" and a file name with a u umlaut, as escapes so
     // this file stays ASCII.
-    const std::string dir_name = std::string("strata-utf8-") + "\xC3\xA9" + "\xC3\x9F" + "-" + "\xE6\x97\xA5";
+    const std::string dir_name = std::string("hyper-utf8-") + "\xC3\xA9" + "\xC3\x9F" + "-" + "\xE6\x97\xA5";
     const fs::path dir = fs::temp_directory_path() / fs::u8path(dir_name);
     std::error_code ec;
     fs::remove_all(dir, ec);
@@ -57,13 +57,13 @@ int main() {
     for (int i = 0; i < 300; ++i) payload.push_back((char) (i * 37 + 11));
     payload.insert(payload.begin() + 100, '\0');
 
-    std::FILE* f = strata::platform::fopen_utf8(path.c_str(), "wb");
+    std::FILE* f = hyper::platform::fopen_utf8(path.c_str(), "wb");
     check(f != nullptr, "fopen_utf8 opens the path for writing");
     check(std::fwrite(payload.data(), 1, payload.size(), f) == payload.size(), "the payload is written");
     check(std::fclose(f) == 0, "the file is closed");
     check(fs::file_size(file) == payload.size(), "the file has the payload's size");
 
-    f = strata::platform::fopen_utf8(path.c_str(), "rb");
+    f = hyper::platform::fopen_utf8(path.c_str(), "rb");
     check(f != nullptr, "fopen_utf8 opens the path for reading");
     std::vector<char> back(payload.size() + 1);
     const size_t n = std::fread(back.data(), 1, back.size(), f);

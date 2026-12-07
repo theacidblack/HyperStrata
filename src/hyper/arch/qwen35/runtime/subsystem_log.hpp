@@ -1,24 +1,24 @@
 // src/hyper/arch/qwen35/runtime/subsystem_log.hpp - the two subsystems that must never share a label: the repeat lookup
 // (main.cpp's suffix drafter, no weights) and Qwen4's PLE n-gram table (streamed rows).  Startup lines
 // print once when the subsystem is on; per-request lines come from the counters that did the work.
-// STRATA_SUBSYSTEM_LOG=0 silences both.  STRATA_SUBSYSTEM_DEBUG=1 adds a line for a subsystem that is off.
+// HYPER_SUBSYSTEM_LOG=0 silences both.  HYPER_SUBSYSTEM_DEBUG=1 adds a line for a subsystem that is off.
 #pragma once
 
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 
-namespace strata::poly {
+namespace hyper {
 
 /// Startup and per-request subsystem lines are on by default; "0" silences all of them.
 inline bool subsystem_log_enabled() {
-    const char* v = std::getenv("STRATA_SUBSYSTEM_LOG");
+    const char* v = std::getenv("HYPER_SUBSYSTEM_LOG");
     return !(v != nullptr && v[0] == '0' && v[1] == '\0');
 }
 
 /// Off is silent unless this is on, so a default start says only what ran.
 inline bool subsystem_debug_enabled() {
-    const char* v = std::getenv("STRATA_SUBSYSTEM_DEBUG");
+    const char* v = std::getenv("HYPER_SUBSYSTEM_DEBUG");
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
@@ -43,4 +43,4 @@ inline std::string lookup_request_line(long long proposals, long long accepted, 
     return buf;
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

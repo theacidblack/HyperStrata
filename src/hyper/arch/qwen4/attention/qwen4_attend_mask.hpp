@@ -18,7 +18,7 @@
 #define QWEN4_MASK_HD
 #endif
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 
 // --------------------------------------------------------------------------------------- the visibility rule
 // A position p is visible when the row has no selection (dense), when p is inside the trailing block, or when
@@ -162,4 +162,4 @@ void attend_mask_f16(const float* q, const uint16_t* kh, const uint16_t* vh, int
                      int n_head, int n_kv, float scale, const int32_t* sel_block, int sel_stride,
                      const int32_t* sel_tail, float* out, void* stream, const long long* at = nullptr);
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

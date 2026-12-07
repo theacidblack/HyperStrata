@@ -21,8 +21,8 @@
 //     exit path, or lets an eviction drop a copy before it lands fails the prefetch-book checks.
 //   * a v2 admission that ignores the measured copy cost, the expected uses, the bytes, the prediction
 //     credit, the measured hit rate or the frozen (no swap slot) cache fails the admission checks.
-#include "strata/core/expert_policy.hpp"
-#include "strata/core/expert_prefetch.hpp"
+#include "hyper/core/expert_policy.hpp"
+#include "hyper/core/expert_prefetch.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -46,7 +46,7 @@ bool near(float a, float b, float eps = 1e-4f) { return std::fabs(a - b) <= eps;
 }  // namespace
 
 int main() {
-    using namespace strata::core;
+    using namespace hyper::core;
 
     // note_cost() smooths one sample into an EWMA, so a synthetic measurement is driven to its fixed point
     // before a check reads it.  This is the test's own setup, not a change to the engine's smoothing.

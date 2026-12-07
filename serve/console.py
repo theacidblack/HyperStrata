@@ -6,8 +6,8 @@ phase's token count as ``done/total``.  A value growing from 99 to 100 or from 9
 changes no column, so a row never jumps.  The same text goes to a terminal, to a redirected log
 and to the lab.
 
-    STRATA_CONSOLE=rich   colour, and a progress line that changes in place
-    STRATA_CONSOLE=plain  the same lines without escapes
+    HYPER_CONSOLE=rich   colour, and a progress line that changes in place
+    HYPER_CONSOLE=plain  the same lines without escapes
     unset                 rich only when stdout is a terminal and NO_COLOR is unset
 
 The helpers take numbers, not sentences, so the columns line up whatever the values. Colour is
@@ -67,7 +67,7 @@ class Console:
     # -- mode -------------------------------------------------------------------------------
 
     def rich(self) -> bool:
-        mode = (os.environ.get("STRATA_CONSOLE") or "auto").strip().lower()
+        mode = (os.environ.get("HYPER_CONSOLE") or "auto").strip().lower()
         if mode in ("plain", "0", "off", "false", "no"):
             return False
         if mode in ("rich", "1", "on", "true", "yes"):
@@ -283,7 +283,7 @@ def summary_rows(draft_accepted: int = 0, draft_offered: int = 0,
     return [_paint(f"{_HYPER} {body}", on)]
 
 
-# The old request line, kept for STRATA_REQUEST_LINES (engine_service): one engine summary
+# The old request line, kept for HYPER_REQUEST_LINES (engine_service): one engine summary
 # printed as it always was, outside the live grid.
 
 # Five numeric cells, every line, in this order:

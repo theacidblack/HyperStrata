@@ -15,6 +15,7 @@ from hyperlab.services import models as service
 #: colour alone; ``ready`` is muted so it does not compete with the name.
 STATE_WORDS: dict[str, str] = {
     "ready": "file ok",
+    "reading": "reading",
     "missing": "missing",
     "no file": "no file",
     "not ready": "refused",
@@ -22,6 +23,7 @@ STATE_WORDS: dict[str, str] = {
 
 STATE_ROLES: dict[str, str] = {
     "ready": "muted",
+    "reading": "muted",
     "missing": "warn",
     "no file": "warn",
     "not ready": "bad",
@@ -45,6 +47,8 @@ def state_sentence(state: service.ModelState) -> str:
     second copy of the row.
     """
     if state.word == "ready":
+        return ""
+    if state.word == "reading":
         return ""
     if state.word == "missing":
         return "missing: the file is not there; press p to point this launcher at a file"

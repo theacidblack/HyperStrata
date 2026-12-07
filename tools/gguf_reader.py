@@ -87,10 +87,22 @@ class GGUFFile:
     # ------------------------------------------------------------------ internals
     def _parse(self, fh) -> None:
         magic = struct.unpack("<I", fh.read(4))[0]
+        if magic == 0x47475546:
+            raise ValueError(
+                f"{self.path.name}: big-endian GGUF (the magic is stored most-significant byte first); "
+                "this reader reads little-endian files only - re-save the file with a little-endian writer "
+                "(llama.cpp or convert_hf_to_gguf.py)"
+            )
         if magic != GGUF_MAGIC:
             raise ValueError(f"{self.path.name}: not a GGUF file (magic {magic:#x})")
         self.version, n_tensors, n_kv = struct.unpack("<IQQ", fh.read(20))
         if self.version != 3:
+            if struct.unpack(">I", struct.pack("<I", self.version))[0] == 3:
+                raise ValueError(
+                    f"{self.path.name}: big-endian GGUF (the version field is {self.version}, v3 stored "
+                    "most-significant byte first); this reader reads little-endian files only - re-save the "
+                    "file with a little-endian writer (llama.cpp or convert_hf_to_gguf.py)"
+                )
             raise ValueError(f"{self.path.name}: GGUF v{self.version}, this reader handles v3")
         for _ in range(n_kv):
             key = self._str(fh)

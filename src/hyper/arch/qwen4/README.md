@@ -84,15 +84,15 @@ facade, not a forwarding stub.
 
 ## Pending
 
-- The unit has no wired build: `hs_qwen4_unit` is not added by the parent's
+- The unit has no wired build: `hyper_qwen4_unit` is not added by the parent's
   `CMakeLists.txt`, and a standalone configure must first define the
-  `strata_*` and ggml targets it links.
+  `hyper_*` and ggml targets it links.
 - The include paths in `CMakeLists.txt` take llama.cpp from
-  `${strata_llamacpp_SOURCE_DIR}` and fail with a clear `message(FATAL_ERROR)`
+  `${hyper_llamacpp_SOURCE_DIR}` and fail with a clear `message(FATAL_ERROR)`
   when the parent has not defined it; no local checkout path remains.
 - `src/core/conversation_*.cpp` are not compiled by the unit target.
 - The family row grants q8_0 and fp16 KV while the workspace record says Qwen4
   runs q4_0 only; unresolved without a run.
 - `vision/vision.cpp` no longer carries the `inkling2v` projector branch, and
-  `runtime/engine.hpp` names `STRATA_STAGE_INFO`, not `INKLING2_STAGE_INFO`.
+  `runtime/engine.hpp` names `HYPER_STAGE_INFO`, not `INKLING2_STAGE_INFO`.
 - `BENCH.md` has no binary or commit for this unit yet.

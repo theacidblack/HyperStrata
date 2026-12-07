@@ -14,14 +14,14 @@
 // The inputs are drawn from mt19937's raw output (draw()), not std::normal_distribution, whose numbers differ between
 // standard libraries, so that every platform tests the same data.
 //
-// usage: poly_fattn_test   (exit 0: every case within kRoomBatch and kRoomDoubles, times max(1, largest result), of
+// usage: hyper_fattn_test   (exit 0: every case within kRoomBatch and kRoomDoubles, times max(1, largest result), of
 //        attend_batch() and the doubles)
-//        poly_fattn_test [dec] gqa16   the same checks with Ornith 122B's 32 heads / 2 KV heads
-//        poly_fattn_test dec   fdec_q8() and fdec_f16() (the decode kernel) against attend() and the doubles, up
+//        hyper_fattn_test [dec] gqa16   the same checks with Ornith 122B's 32 heads / 2 KV heads
+//        hyper_fattn_test dec   fdec_q8() and fdec_f16() (the decode kernel) against attend() and the doubles, up
 //                              to 170,000 rows; a token alone and with others, and from a position on the card,
 //                              to the bit
 #include "fattn.hpp"
-#include "strata/hyper/kernels.hpp"
+#include "hyper/hyper/kernels.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -37,7 +37,7 @@
 
 namespace {
 
-using namespace strata::poly;
+using namespace hyper;
 
 constexpr int kDim = 256, kKvHeads = 2, kWidth = kKvHeads * kDim, kMaxRows = 131072, kBatch = 1024;
 int kHeads = 16;   // gqa16 selects 32; the existing group-8 geometry remains the default
@@ -343,7 +343,7 @@ int main(int argc, char** argv) {
         if (arg == "dec") decode = true;
         else if (arg == "gqa16") kHeads = 32;
         else {
-            std::fprintf(stderr, "usage: poly_fattn_test [dec] [gqa16]\n");
+            std::fprintf(stderr, "usage: hyper_fattn_test [dec] [gqa16]\n");
             return 2;
         }
     }

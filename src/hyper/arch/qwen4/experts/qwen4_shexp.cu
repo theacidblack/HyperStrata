@@ -24,7 +24,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 namespace {
 
 /// An fp16 scale of a Q8_0 or Q8_1 block.  The Q8_1 sum is the second half and is never read by a Q8_0 dot.
@@ -167,4 +167,4 @@ void shexp_fused(const void* xq_q8_1, const float* xn, const void* gate_q8, cons
         (const unsigned char*) down_q8, gate_inp, clamp, fo, e, hid);
 }
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

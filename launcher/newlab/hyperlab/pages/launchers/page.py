@@ -6,7 +6,8 @@ question to answer first.  The start runs on a worker and the load view is
 pushed at once; the view closes itself when the server is ready or has failed,
 and the page is ready to try again.
 
-X stops the server after one question, because a running model is worth one.
+x, the shell key, stops the server after one question, because a running
+model is worth one.
 B opens the selected run; E, C, Y and N hand the row to the Models page, as the
 old lab did.  Del asks once and then removes the row; the launcher list is
 backed up and the model file stays on disk.  The right panel reads the engine's
@@ -90,7 +91,6 @@ class LaunchersPage(LabPage):
     """
     BINDINGS = [
         Binding("enter", "run", "Run"),
-        Binding("k", "stop", "Stop"),
         Binding("b", "task_view", "Task view"),
         Binding("o", "refresh", "Refresh"),
         Binding("e", "edit", "Edit"),
@@ -680,8 +680,9 @@ class LaunchersPage(LabPage):
             return ""
 
     def stop_selected(self) -> ActionResult:
-        # X is always the offload key: it asks first, even when the last start
-        # failed and no process is left, so a stuck port can be cleared.
+        # x, the shell key, is the one offload key: it asks first, even when
+        # the last start failed and no process is left, so a stuck port can be
+        # cleared.
         alive = self._is_alive()
         self.app.push_screen(
             Dialog(

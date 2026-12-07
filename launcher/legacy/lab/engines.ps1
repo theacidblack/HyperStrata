@@ -9,7 +9,7 @@
 
 # The card lanes this engine can build for. One table for the lab.
 # The lane is the CUDA architecture number; the name is what the card is called.
-# 61 and 70 need CUDA 12.x and STRATA_EXPERIMENTAL_SM60. 75 and newer build on
+# 61 and 70 need CUDA 12.x and HYPER_EXPERIMENTAL_SM60. 75 and newer build on
 # CUDA 13. 110 and 121 are aarch64 devices (Jetson Thor, DGX Spark): the build
 # must run on the device itself.
 function Get-EngineArchTable {
@@ -392,7 +392,7 @@ function Get-ProjectVersion {
     if (-not (Test-Path -LiteralPath $f)) { return "" }
     try {
         foreach ($line in @(Get-Content -LiteralPath $f -ErrorAction Stop)) {
-            if ($line -match 'project\s*\(\s*strata\s+VERSION\s+([0-9.]+)') { return "$($Matches[1])" }
+            if ($line -match 'project\s*\(\s*hyper\s+VERSION\s+([0-9.]+)') { return "$($Matches[1])" }
         }
     } catch { }
     return ""
@@ -442,7 +442,7 @@ function Get-EngineFilesOnDisk {
         param($p)
         if (-not $p -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { return }
         $leaf = Split-Path -Leaf $p
-        if ($leaf -eq "hyper-vision.exe" -or $leaf -eq "strata-vision.exe") { return }
+        if ($leaf -eq "hyper-vision.exe" -or $leaf -eq "hyper-vision.exe") { return }
         $full = ""
         try { $full = (Get-Item -LiteralPath $p).FullName } catch { return }
         $k = $full.ToLowerInvariant()

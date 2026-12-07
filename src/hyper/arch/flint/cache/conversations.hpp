@@ -27,7 +27,7 @@
 
 #include "spill.hpp"
 
-namespace strata::poly {
+namespace hyper {
 
 struct CacheOptions {
     int checkpoints = 6;       ///< kept per conversation; 0: a prompt is reread unless it goes on from the last token
@@ -668,4 +668,4 @@ private:
     int64_t turn_ = -1;             // turn_at()'s place in the prompt being read; -1: none
 };
 
-}  // namespace strata::poly
+}  // namespace hyper

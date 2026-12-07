@@ -1,7 +1,7 @@
 // Opt-in CUDA GDN prefill; the stock gdn_step API and snapshot path stay unchanged.
 #pragma once
-#include "strata/kernels/gdn_mma.hpp"
-namespace strata::poly {
+#include "hyper/kernels/gdn_mma.hpp"
+namespace hyper {
 using kernels::gdn_mma_available;
 // False with inputs untouched when the shape, device or snapshot contract is unsupported.
 bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* state,

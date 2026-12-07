@@ -6,16 +6,16 @@ a directory are relative to this folder.
 
 Summary: the family table, factory and CLI are trimmed to Qwen3.6. No include
 names another arch folder or another arch's unit header. Includes that leave the
-folder are the shared `strata/...` headers (resolved from the live include tree),
+folder are the shared `hyper/...` headers (resolved from the live include tree),
 the CUDA toolkit, the pinned llama.cpp tree. Every other-family name left is
-prose, except the family-neutral `STRATA_*` environment read.
+prose, except the family-neutral `HYPER_*` environment read.
 
 ## 1. Includes that leave this folder
 
 | class | where it resolves |
 | --- | --- |
-| quoted `strata/...` | the live include tree |
-| `<strata/platform/cpu_relax.hpp>` | the live include tree |
+| quoted `hyper/...` | the live include tree |
+| `<hyper/platform/cpu_relax.hpp>` | the live include tree |
 | `ggml.h`, `ggml-cpu.h`, `gguf.h`, `llama.h`, `clip*.h`, `mtmd-*.h` | pinned llama.cpp checkout |
 | `common.cuh`, `mmq.cuh`, `mma.cuh`, `cp-async.cuh`, `fattn-*.cuh`, `quantize.cuh` | pinned llama.cpp checkout |
 | `src/kernels/cuda/gdn_mma.cuh` | `tests/model/gdn_mma_test.cu:5` |
@@ -40,10 +40,10 @@ handler and stores one atomic flag.
 
 | file | lines | kind |
 | --- | ---: | --- |
-| `runtime/engine.cpp` | 12 | comments, plus `getenv("STRATA_STAGE_INFO")` at 8057, `STRATA_STAGE_LOG` at 8105, `STRATA_STAGE_GROUP_MAX` at 8179 and 8183 |
+| `runtime/engine.cpp` | 12 | comments, plus `getenv("HYPER_STAGE_INFO")` at 8057, `HYPER_STAGE_LOG` at 8105, `HYPER_STAGE_GROUP_MAX` at 8179 and 8183 |
 | `runtime/engine.hpp` | 9 | comments, including the five `stage_*` counters at 1110-1114 |
 | `kernels/kernels.cu` | 7 | comments |
-| `kernels/mmq_nvfp4_halves.cu` | 5 | comments and `STRATA_NVFP4_HALVES` |
+| `kernels/mmq_nvfp4_halves.cu` | 5 | comments and `HYPER_NVFP4_HALVES` |
 | `attention/fattn.cu` | 2 | comments |
 | `runtime/main.cpp` | 2 | `--help` text for the Inkling-only flags `--attn-requant` and `--loop-bf16` |
 | `runtime/halves_policy.hpp`, `tests/attention/sink_attend_test.cu`, `vision/vision.cpp` | 2 each | comments |
@@ -52,7 +52,7 @@ handler and stores one atomic flag.
 What is gone: the other-unit `#include`s in `engine.cpp`, their enum members,
 registry rows, arch-string rows and factory cases, and the Qwen4 PLE include and
 calls in `main.cpp`. What remains is dead help text, dead comments and the
-family-neutral `STRATA_*` environment read.
+family-neutral `HYPER_*` environment read.
 
 ## 5. Libraries a build links
 
@@ -60,15 +60,15 @@ From this folder's `CMakeLists.txt` (inert until the parent adds it):
 
 | library | what |
 | --- | --- |
-| `strata_poly_mmq` | shared quantized matmul / MMA |
-| `strata_kernels` | shared kernels |
-| `strata_spec` | draft support |
+| `hyper_mmq` | shared quantized matmul / MMA |
+| `hyper_kernels` | shared kernels |
+| `hyper_spec` | draft support |
 | `ggml-cpu`, `ggml-base` | pinned llama.cpp |
-| `${_strata_gpu_blas_target}` | cuBLAS |
-| `${_strata_gpu_runtime_target}` | CUDA runtime |
-| `${_strata_poly_driver}` | CUDA driver; empty under HIP |
+| `${_hyper_gpu_blas_target}` | cuBLAS |
+| `${_hyper_gpu_runtime_target}` | CUDA runtime |
+| `${_hyper_driver}` | CUDA driver; empty under HIP |
 | `Threads::Threads` | host threads |
-| `mtmd`, `llama` | only with `STRATA_ENABLE_VISION` |
+| `mtmd`, `llama` | only with `HYPER_ENABLE_VISION` |
 
 The parent's current `hyper` target links the same set from its flat sources.
 The local include list uses the live `include` tree.

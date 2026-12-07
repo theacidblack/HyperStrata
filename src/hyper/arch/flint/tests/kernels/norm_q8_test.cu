@@ -2,9 +2,9 @@
 // rms_norm() and native_quantize_q8_1(), with and without the sum.  The residual, the normed rows and the Q8_1
 // blocks must be the same bytes.
 //
-// usage: poly_norm_q8_test   (exit 0: every byte the same)
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/hyper/kernels.hpp"
+// usage: hyper_norm_q8_test   (exit 0: every byte the same)
+#include "hyper/kernels/native_mmvq.hpp"
+#include "hyper/hyper/kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -15,7 +15,7 @@
 
 namespace {
 
-using namespace strata;
+using namespace hyper;
 
 template <typename T> T* upload(const std::vector<T>& v) {
     T* d = nullptr;
@@ -43,10 +43,10 @@ int check(int n, int rows, bool with_add, float spread, std::mt19937& rng) {
     cudaStream_t s;
     cudaStreamCreate(&s);
     const float eps = 1e-5f;
-    if (with_add) poly::axpy(a, 1.f, r1, n * rows, true, s);
-    poly::rms_norm(r1, dw, y1, n, rows, eps, s);
+    if (with_add) axpy(a, 1.f, r1, n * rows, true, s);
+    rms_norm(r1, dw, y1, n, rows, eps, s);
     kernels::native_quantize_q8_1(y1, q1, n * rows, 1, s);
-    kernels::native_add_rms_norm_q8_1(r2, with_add ? a : nullptr, dw, y2, q2, n, rows, eps, poly::sum_threads(n), s);
+    kernels::native_add_rms_norm_q8_1(r2, with_add ? a : nullptr, dw, y2, q2, n, rows, eps, sum_threads(n), s);
     cudaStreamSynchronize(s);
     const bool same_r = bytes(r1, fb) == bytes(r2, fb), same_y = bytes(y1, fb) == bytes(y2, fb),
                same_q = bytes(q1, qb) == bytes(q2, qb);

@@ -258,8 +258,8 @@ def test_only_qwen4_turns_on_the_prediction_channels_and_staging(tmp_path: Path)
         cfg = runconfig.build_run_config(row, lab)
         env = cfg.get("env") or {}
         if arch == "qwen4exp":
-            assert env.get("STRATA_EXPERT_CACHE") == "v2", env
+            assert env.get("HYPER_EXPERT_CACHE") == "v2", env
             assert "128" == cfg["args"][cfg["args"].index("--expert-stage-mib") + 1]
         else:
-            assert "STRATA_EXPERT_CACHE" not in env, (arch, env)
+            assert "HYPER_EXPERT_CACHE" not in env, (arch, env)
             assert "--expert-stage-mib" not in cfg["args"], arch

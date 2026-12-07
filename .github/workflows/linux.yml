@@ -46,7 +46,7 @@ jobs:
         run: >
           cmake -S . -B build-hyper
           -DCMAKE_BUILD_TYPE=Release
-          -DSTRATA_ENABLE_CUDA=ON
+          -DHYPER_ENABLE_CUDA=ON
           -DGGML_NATIVE=ON
           -DCMAKE_CUDA_ARCHITECTURES="86;90;100;120"
 
@@ -62,9 +62,9 @@ jobs:
         run: >
           cmake -S . -B build-floor
           -DCMAKE_BUILD_TYPE=Release
-          -DSTRATA_ENABLE_CUDA=ON
+          -DHYPER_ENABLE_CUDA=ON
           -DCMAKE_CUDA_ARCHITECTURES=86
-          -DSTRATA_ISA_FLOOR=avx2
+          -DHYPER_ISA_FLOOR=avx2
 
   build-cuda12:
     name: configure + build hyper (ubuntu 22.04, CUDA 12.4)
@@ -96,8 +96,8 @@ jobs:
           cmake -S . -B build-hyper-12
           -G Ninja
           -DCMAKE_BUILD_TYPE=Release
-          -DSTRATA_ENABLE_CUDA=ON
-          -DSTRATA_EXPERIMENTAL_SM60=ON
+          -DHYPER_ENABLE_CUDA=ON
+          -DHYPER_EXPERIMENTAL_SM60=ON
           -DGGML_NATIVE=ON
           -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.4/bin/nvcc
           -DCMAKE_CUDA_ARCHITECTURES="61;75;86;89"

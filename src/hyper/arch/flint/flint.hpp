@@ -9,7 +9,7 @@
 
 #include "runtime/engine.hpp"
 
-namespace strata::poly {
+namespace hyper {
 
 class Flint final : public Engine {
 public:
@@ -83,4 +83,4 @@ private:
     size_t work_halves_ = 0;   ///< the halves of each of q8w_'s two halves
 };
 
-}  // namespace strata::poly
+}  // namespace hyper

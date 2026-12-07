@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-SKIP_SUFFIXES = (".bak", ".tmp", ".gate.json", ".log", ".old")
+SKIP_SUFFIXES = (".bak", ".tmp", ".gate.json", ".log", ".old", ".runtime.json")
 
 
 def is_run_config(path: Path | None) -> bool:

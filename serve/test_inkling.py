@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 
-import strata_tokenizer as ST  # noqa: E402
+import hyper_tokenizer as ST  # noqa: E402
 from serve.frontend import (FUNC_START, INK_TEXT_OPEN, ChatTemplate, InklingOutputParser,  # noqa: E402
                             forced_call, inkling_forced_call)
 from serve.server import ByteTokenizer, MockEngine, Service, inkling_template_kwargs  # noqa: E402
@@ -56,12 +56,12 @@ class PreTokenizer(unittest.TestCase):
 
 
 class RealVocabulary(unittest.TestCase):
-    """With $STRATA_INKLING_TOKENIZER set to a pack's tokenizer/ directory: the one id the merges cannot reach."""
+    """With $HYPER_INKLING_TOKENIZER set to a pack's tokenizer/ directory: the one id the merges cannot reach."""
 
     def setUp(self):
-        path = os.environ.get("STRATA_INKLING_TOKENIZER")
+        path = os.environ.get("HYPER_INKLING_TOKENIZER")
         if not path or not (Path(path) / "vocab.json").exists():
-            self.skipTest("STRATA_INKLING_TOKENIZER is not a tokenizer pack")
+            self.skipTest("HYPER_INKLING_TOKENIZER is not a tokenizer pack")
         self.tok = ST.Tokenizer.from_dir(Path(path))
 
     def test_a_piece_that_is_a_token_is_that_token_in_the_model_vocabulary(self):
@@ -237,9 +237,9 @@ class ServiceForInkling(unittest.TestCase):
         for kwargs in ({}, {"reasoning_effort": "low"}, {"enable_thinking": False},
                        {"reasoning_effort": "ludicrous"}):
             with self.subTest(**kwargs):
-                req = {"strata_prefix": {"messages": 1}}
+                req = {"hyper_prefix": {"messages": 1}}
                 ids, _, _ = self.svc.prepare(msgs, None, dict(kwargs), 16, req=req)
-                head = self.tok.decode(ids[:req["strata_prefix"].get("tokens", 0)])
+                head = self.tok.decode(ids[:req["hyper_prefix"].get("tokens", 0)])
                 self.assertTrue(head.endswith("DOC <|end_message|>"), head[-60:])
 
     def test_a_forced_call_without_thinking_replaces_the_text_block(self):

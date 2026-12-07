@@ -1,6 +1,6 @@
 """serve/models.py - the models this installation has, and what each one is.
 
-A model is a run config: a strata-<name>.json that setup wrote, with the engine, its arguments and the tokenizer.
+A model is a run config: a hyper-<name>.json that setup wrote, with the engine, its arguments and the tokenizer.
 The registry lists them.  What a model is comes from its own file where it has one (a GGUF says its architecture,
 its size, its context and whether it carries a draft block), and models.json in the same folder may add to that
 or correct it: an object of model names, each with any of the keys of an entry.
@@ -107,7 +107,7 @@ def describe(config: Path) -> dict | None:
     exe = Path(cfg["exe"]) if Path(cfg["exe"]).is_absolute() else cwd / cfg["exe"]
     ctx = _arg(args, "--max-context") or _arg(args, "--ctx")
     e = {
-        "id": str(cfg.get("model_name") or Path(config).stem.replace("strata-", "", 1)),
+        "id": str(cfg.get("model_name") or Path(config).stem.replace("hyper-", "", 1)),
         "config": str(config),
         "display_name": None, "backend": archs.resolve(cfg.get("arch")) or cfg.get("arch") or "unknown",
         "path": str(path) if path else None,
@@ -159,7 +159,7 @@ def discover(root: Path = ROOT) -> list[dict]:
     except (OSError, ValueError):
         extra = {}
     out: dict[str, dict] = {}
-    for p in sorted(root.glob("strata-*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    for p in sorted(root.glob("hyper-*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
         e = describe(p)
         if e is None or e["id"] in out:
             continue

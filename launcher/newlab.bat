@@ -49,7 +49,7 @@ if not exist "%VENV%\Scripts\python.exe" (
 )
 
 rem v2 adds the server requirements: the lab runs serve/server.py with this venv.
-set "MARKER=%VENV%\.hyperstrata-lab-v2"
+set "MARKER=%VENV%\.hyperhyper-lab-v2"
 
 if not exist "%MARKER%" (
   "%VENV%\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r "%~dp0..\requirements.txt"

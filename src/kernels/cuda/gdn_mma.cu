@@ -1,7 +1,7 @@
 // Adapted from ggml-org/llama.cpp 7182ef71e6d5dd0c8ea76486fac134fcd25025d4.
 // Original GDN MMA kernel: PR #29353. MIT; see the pinned llama.cpp source tree's ggml/LICENSE.
 #include "gdn_mma.cuh"
-#include "strata/kernels/gdn_mma.hpp"
+#include "hyper/kernels/gdn_mma.hpp"
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -395,7 +395,7 @@ template<int C, int V, int B = 1> bool prepare_kernel(size_t available) {
     return true;
 }
 } // namespace
-namespace strata::kernels {
+namespace hyper::kernels {
 GdnMmaPath gdn_mma_device_path(int device, int heads) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return GdnMmaPath::unavailable;
     const auto& info = device_info(device);
@@ -470,4 +470,4 @@ void gdn_mma_launch(const ggml_cuda_gdn_mma_args& a, GdnMmaPath path, cudaStream
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
-} // namespace strata::kernels
+} // namespace hyper::kernels

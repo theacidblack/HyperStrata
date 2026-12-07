@@ -11,11 +11,11 @@ changed; nothing was re-verified by a build.
 
 | # | gap | status | evidence | fix | size |
 | --- | --- | --- | --- | --- | --- |
-| P0-1 | No per-arch build entry. | open, narrowed: `CMakeLists.txt` now exists (`hs_flint_unit`) but the parent does not `add_subdirectory` it. | the file says "NOT ADDED BY THE PARENT YET"; `dev/CMakeLists.txt` does not name `arch/flint`. | Add the `add_subdirectory` call when the parent switches off the generated wrappers. | S |
+| P0-1 | No per-arch build entry. | open, narrowed: `CMakeLists.txt` now exists (`hyper_flint_unit`) but the parent does not `add_subdirectory` it. | the file says "NOT ADDED BY THE PARENT YET"; `dev/CMakeLists.txt` does not name `arch/flint`. | Add the `add_subdirectory` call when the parent switches off the generated wrappers. | S |
 | P0-2 | One source needed by the kernel library was absent: `src/ngram/ple_reader.cpp`. | closed | deps/ snapshot deleted from the container | - | - |
 | P0-3 | `deps/` is wired to nothing. | closed | deps/ snapshot deleted from the container | - | - |
-| P0-4 | The llama.cpp checkout is an undeclared build input. | open | `runtime/engine.cpp` includes `ggml.h`; `experts/cpu_experts.cpp` `ggml.h`, `ggml-cpu.h`; `vision/vision.cpp` `clip*.h`, `gguf.h`, `llama.h`, `mtmd-*.h`; `kernels/mmq*.cu` the llama.cpp CUDA kernels. None is in this folder. | Carry `STRATA_GGML_DIR` plus the FetchContent fallback and its includes. | ~40 lines |
-| P0-5 | The CUDA gate and target flags are not carried. | partly fixed | `CMakeLists.txt` sets `STRATA_DEV_ENV_CUDA=1`, `STRATA_Q6K_EXPERTS=1`, `STRATA_POLY_GDN_MMA=1`, `GGML_USE_CPU` and `/bigobj`; it does not carry the parent's arch gate or the mmq CUDA flags. | Copy the gate; add the two flags if mmq objects ever build here. | ~50 lines |
+| P0-4 | The llama.cpp checkout is an undeclared build input. | open | `runtime/engine.cpp` includes `ggml.h`; `experts/cpu_experts.cpp` `ggml.h`, `ggml-cpu.h`; `vision/vision.cpp` `clip*.h`, `gguf.h`, `llama.h`, `mtmd-*.h`; `kernels/mmq*.cu` the llama.cpp CUDA kernels. None is in this folder. | Carry `HYPER_GGML_DIR` plus the FetchContent fallback and its includes. | ~40 lines |
+| P0-5 | The CUDA gate and target flags are not carried. | partly fixed | `CMakeLists.txt` sets `HYPER_DEV_ENV_CUDA=1`, `HYPER_Q6K_EXPERTS=1`, `HYPER_GDN_MMA=1`, `GGML_USE_CPU` and `/bigobj`; it does not carry the parent's arch gate or the mmq CUDA flags. | Copy the gate; add the two flags if mmq objects ever build here. | ~50 lines |
 
 ## P1 - blocks a serve, or a one-family build
 
@@ -23,13 +23,13 @@ changed; nothing was re-verified by a build.
 | --- | --- | --- | --- | --- | --- |
 | P1-1 | `runtime/engine.cpp` included and constructed the three other units. | fixed in this copy | `runtime/engine.cpp:1989` is `enum class Family { kFlint }`; one registry row, one factory case; no other-unit include. | none | - |
 | P1-2 | `runtime/main.cpp` reached into Qwen4's PLE table and env knobs. | fixed in this copy | no `qwen4` include or call remains in `runtime/main.cpp`. | none | - |
-| P1-3 | `runtime/engine.hpp` carried Inkling 2 staging state and arch-named comments. | partly fixed in this copy | five `stage_*` counters at 1111-1115 now cite `STRATA_STAGE_INFO`; the residual and visit comments at 581 and 640 are family-neutral; generic base comments still mention Inkling 2 at 7-8 and 125. | Finish rewording; drop the counters with the staging code. | ~5 lines |
-| P1-4 | `runtime/engine.cpp` kept an Inkling 2 exception and Inkling env reads. | partly fixed in this copy | `runtime/engine.cpp:8056,8104,8178,8182` now read `STRATA_STAGE_INFO`, `STRATA_STAGE_LOG` and `STRATA_STAGE_GROUP_MAX`; the old Inkling-named comments at 6643 and 6966 are reworded. | Finish other-family comment cleanup; cosmetic for a one-family build. | ~5 lines |
+| P1-3 | `runtime/engine.hpp` carried Inkling 2 staging state and arch-named comments. | partly fixed in this copy | five `stage_*` counters at 1111-1115 now cite `HYPER_STAGE_INFO`; the residual and visit comments at 581 and 640 are family-neutral; generic base comments still mention Inkling 2 at 7-8 and 125. | Finish rewording; drop the counters with the staging code. | ~5 lines |
+| P1-4 | `runtime/engine.cpp` kept an Inkling 2 exception and Inkling env reads. | partly fixed in this copy | `runtime/engine.cpp:8056,8104,8178,8182` now read `HYPER_STAGE_INFO`, `HYPER_STAGE_LOG` and `HYPER_STAGE_GROUP_MAX`; the old Inkling-named comments at 6643 and 6966 are reworded. | Finish other-family comment cleanup; cosmetic for a one-family build. | ~5 lines |
 | P1-5 | The vision registry and encoder named the other families. | partly fixed in this copy (one comment left) | `vision/vision_registry.hpp` holds the `flint` row only; line 50 still says the help joins "qwen35moe and Inkling 2". The Inkling 2V projector case is deleted from `vision/vision.cpp`. | Reword line 50. | S |
 | P1-6 | One `..` include did not resolve in the folder. | closed | deps/ snapshot deleted from the container | - | - |
 | P1-7 | Prune order: the deletes could not land before the registry and host trim. | fixed | the trim and the deletes are both in this copy. | none | - |
 | P1-8 | `--help` text hardcoded the other families. | open | `runtime/main.cpp:1` names Qwen3.6 and Inkling 2; `runtime/main.cpp:2018,2022` print the Inkling-only flags. | Reword line 1; delete the two help lines. | ~10 lines |
-| P1-9 | The startup line reported a Qwen4 cache name. | fixed in this copy | no `STRATA_QWEN4_IDX_KV` remains in `runtime/main.cpp`. | none | - |
+| P1-9 | The startup line reported a Qwen4 cache name. | fixed in this copy | no `HYPER_QWEN4_IDX_KV` remains in `runtime/main.cpp`. | none | - |
 
 ## P2 - cleanup
 
@@ -57,16 +57,16 @@ to a build.
 
 ## State 2026-12-07 (multi-arch milestone)
 
-- The container sources are compiled as `hs_<arch>` through the generated per-file
+- The container sources are compiled as `hyper_<arch>` through the generated per-file
   wrappers; this folder's `CMakeLists.txt` is not added by the parent yet, so it builds
   nothing.
 - `kernels/mmq.hpp`, `fattn.hpp` and `kernels/gdn_mma.hpp` here are forwarding stubs to the flat headers: the
   shared kernels are still compiled once, so this folder is not yet self-contained.
 - The `kernels/kernels.cu`, `kernels/fwht.cu`, `kernels/mmq*.cu` and `fattn.cu` copies in this folder are not compiled by
-  the milestone build; wave 2 forks them into `hs_<arch>` and drops the shared poly libraries.
+  the milestone build; wave 2 forks them into `hyper_<arch>` and drops the shared hyper libraries.
   A fork also needs `ggml-cuda/quantize.cu`, `ggml-cuda/template-instances/mmq-instance-{mxfp4,nvfp4}.cu`
   and `src/prefill/ggml_cuda_host.cu` copied here and wrapped, or the link fails (tried and reverted
   2026-12-07).
 - A load test with this container's model through `hyper_multi` passed (see `docs/MEMORY.md`).
 - Still open: the container `CMakeLists.txt` is not added by the parent yet; the
-  `INKLING2_*` stage switches are now the family-neutral `STRATA_STAGE_*` names.
+  `INKLING2_*` stage switches are now the family-neutral `HYPER_STAGE_*` names.

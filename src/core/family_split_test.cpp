@@ -7,7 +7,7 @@
 // crash on a two-card machine, which no single-card test would see.
 //
 // Build: part of ctest (family_split_test).  Standalone: cl /std:c++20 /Iinclude src/core/family_split_test.cpp
-#include "strata/core/family_split.hpp"
+#include "hyper/core/family_split.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -29,7 +29,7 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
-    using namespace strata::core;
+    using namespace hyper::core;
 
     // The three families the engine carries, by canonical arch name.
     check(!family_splits("inkling2"), "Inkling 2 runs on one card");

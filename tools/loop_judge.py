@@ -220,7 +220,7 @@ class Serve:
     def __init__(self, argv: list[str], timeout: float):
         self.timeout = timeout
         env = dict(os.environ)
-        env.setdefault("STRATA_FREEZE_EXPERTS", "1")   # a greedy answer must not move with the expert cache
+        env.setdefault("HYPER_FREEZE_EXPERTS", "1")   # a greedy answer must not move with the expert cache
         env.setdefault("PYTHONIOENCODING", "utf-8")
         self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True, bufsize=1, env=env)

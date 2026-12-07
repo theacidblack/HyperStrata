@@ -20,7 +20,7 @@ int main() {
     return 0;
 }
 #else
-#include "strata/platform/memory.hpp"
+#include "hyper/platform/memory.hpp"
 
 #include <cstdint>
 #include <sys/mman.h>
@@ -36,7 +36,7 @@ void check(bool ok, const char* what) {
 void skip(const char* what, unsigned long long have_bytes) {
     std::printf("SKIP %s (hard RLIMIT_MEMLOCK is %llu bytes here)\n", what, have_bytes);
 }
-void fmt_note(const strata::platform::LockResult& r) {
+void fmt_note(const hyper::platform::LockResult& r) {
     std::printf("     note: %s\n", r.note.c_str());
 }
 }  // namespace
@@ -65,11 +65,11 @@ int main() {
             const uint64_t want = (uint64_t) (2 * mib);
             void* p = ::mmap(nullptr, (size_t) want, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             check(p != MAP_FAILED, "lift: mmap of 2 MiB");
-            const strata::platform::LockResult r = strata::platform::lock_resident(p, want);
+            const hyper::platform::LockResult r = hyper::platform::lock_resident(p, want);
             fmt_note(r);
             check(r.ok && r.locked_bytes == want,
                   "lift: 2 MiB locked under a 1 MiB soft limit (the soft limit is raised to the hard one)");
-            strata::platform::unlock_resident(p, want);
+            hyper::platform::unlock_resident(p, want);
             ::munmap(p, (size_t) want);
         }
     }
@@ -87,13 +87,13 @@ int main() {
             const uint64_t want = (uint64_t) gib + 4096;
             void* p = ::mmap(nullptr, (size_t) want, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             check(p != MAP_FAILED, "chunk: mmap of 1 GiB + 4 KiB");
-            const strata::platform::LockResult r = strata::platform::lock_resident(p, want);
+            const hyper::platform::LockResult r = hyper::platform::lock_resident(p, want);
             fmt_note(r);
             check(r.ok, "chunk: a refusal after one locked chunk is still a success");
             check(r.locked_bytes > 0 && r.locked_bytes < want,
                   "chunk: locked_bytes is more than zero and less than the request");
             check(r.locked_bytes == (uint64_t) gib, "chunk: exactly the first 1 GiB chunk is reported locked");
-            strata::platform::unlock_resident(p, want);
+            hyper::platform::unlock_resident(p, want);
             ::munmap(p, (size_t) want);
         }
     }

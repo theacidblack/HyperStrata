@@ -114,7 +114,7 @@ class SettingsPage(LabPage):
             self.updater, default_engine=self.store.defaults().engine_file
         )
         self.lab_panel = LabPanel(self.store, path_value=path_value, bin_dir=shim_bin)
-        self.paths_panel = PathsPanel(self.store)
+        self.pathyper_panel = PathsPanel(self.store)
         self.models_panel = ModelsPanel(self.store)
         self.cpu_panel = CpuPanel(self.store, topology=topology or cpu_topology.read_topology())
         self.maintenance_panel = MaintenancePanel()
@@ -123,7 +123,7 @@ class SettingsPage(LabPage):
         # public actions still use them, but neither is shown here.
         self.panels = (
             self.lab_panel,
-            self.paths_panel,
+            self.pathyper_panel,
             self.cpu_panel,
             self.maintenance_panel,
         )
@@ -150,7 +150,7 @@ class SettingsPage(LabPage):
         yield Static("", id="settings-filter", classes="settings-filter", markup=False)
         with Vertical(classes="settings-body"):
             yield self.lab_panel
-            yield self.paths_panel
+            yield self.pathyper_panel
             yield self.cpu_panel
             yield self.maintenance_panel
 
@@ -639,10 +639,10 @@ class SettingsPage(LabPage):
                 validate=self._path_problem_key,
                 focus_key=key,
             ),
-            self._paths_answer,
+            self._pathyper_answer,
         )
 
-    def _paths_answer(self, values: dict[str, str] | None) -> None:
+    def _pathyper_answer(self, values: dict[str, str] | None) -> None:
         if values is None:
             return
         self.edit_paths(values)

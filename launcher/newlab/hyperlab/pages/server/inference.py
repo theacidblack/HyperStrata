@@ -11,7 +11,7 @@ the workspace and they never meet here:
 The engine writes one summary line per finished request.  Two shapes exist in
 the field and both are read::
 
-    strata serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms
+    hyper serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms
         (1989.0 tok/s), 68 generated in 714 ms (95.2 tok/s), drafts accepted 42 of 51
 
     [hyper] request prompt 14259 cached 0 output 68 prompt_read 7169 ms
@@ -26,7 +26,7 @@ not a time to first token, so this module never calls it one.
 A live tick (``[hyper] decode 170t/s 4s``) is not a record; it is the newest
 thing the engine is doing, kept as ``Current`` for the summary strip.  A
 request line's optional debug prefix (``[hyper] req /v1/chat/completions``)
-names the endpoint when the run was started with ``STRATA_DEBUG=1``; without
+names the endpoint when the run was started with ``HYPER_DEBUG=1``; without
 it the kind stays empty and the page says ``not measured``.
 
 ``scan`` is a pure function of a list of lines, so a test can pin every field.
@@ -35,6 +35,7 @@ it the kind stays empty and the page says ``not measured``.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 
 STAMP = re.compile(
@@ -44,7 +45,7 @@ BARE_STAMP = re.compile(
     r"^\s*\[?(?:\d{4}-\d{2}-\d{2}[ T])?(\d{2}:\d{2}:\d{2})(?:[.,]\d+)?\]?\s+"
 )
 CORE_REQUEST = re.compile(
-    r"^strata serve:\s*prompt\s+(?P<prompt>[\d,]+)\s+tokens\s*=\s*"
+    r"^hyper serve:\s*prompt\s+(?P<prompt>[\d,]+)\s+tokens\s*=\s*"
     r"(?P<reused>[\d,]+)\s+reused\s*\+\s*[\d,]+\s*(?:of\s+[\d,]+\s*)?read\s+in\s+"
     r"(?P<read>[\d.]+)\s*ms\s*\(\s*(?P<pp>[\d.,]+|-)\s+tok/s\s*\),\s*"
     r"(?P<gen>[\d,]+)\s+generated\s+in\s+(?P<gen_ms>[\d.]+)\s*ms\s*"
@@ -318,6 +319,81 @@ def summarise(records) -> Summary:
     )
 
 
+class SummaryAccumulator:
+    """Running totals for a bounded ring: add the new row, remove the evicted.
+
+    ``summarise`` rescans every retained row, so a long run got slower each
+    tick (V-SRV-12).  This keeps the same ``Summary`` in O(1), recomputing the
+    peak only when the row that held it leaves the ring.
+    """
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._prompt = 0
+        self._output = 0
+        self._reused = 0
+        self._drafts_ok = 0
+        self._drafts_all = 0
+        self._requests = 0
+        self._last: Request | None = None
+        # A count per rate, not every rate ever seen: the totals outlive the
+        # ring now, so the store must not grow with the run.
+        self._decodes: Counter = Counter()
+        self._peak: float | None = None
+
+    def _summary(self) -> Summary:
+        last = self._last
+        return Summary(
+            requests=self._requests,
+            prompt_tokens=self._prompt,
+            output_tokens=self._output,
+            reused_tokens=self._reused,
+            prefill=(last.prefill or None) if last else None,
+            decode=(last.decode or None) if last else None,
+            total_ms=last.total_ms if last else None,
+            peak_decode=self._peak,
+            drafts_ok=self._drafts_ok,
+            drafts_all=self._drafts_all,
+        )
+
+    def add(self, record) -> Summary:
+        if isinstance(record, Request):
+            self._requests += 1
+            self._prompt += record.prompt
+            self._output += record.output
+            self._reused += record.reused
+            self._drafts_ok += record.drafts_ok
+            self._drafts_all += record.drafts_all
+            self._last = record
+            if record.decode:
+                self._decodes[record.decode] += 1
+                self._peak = max(self._peak or 0.0, record.decode)
+        return self._summary()
+
+    def remove(self, record) -> Summary:
+        if isinstance(record, Request):
+            self._requests = max(0, self._requests - 1)
+            self._prompt = max(0, self._prompt - record.prompt)
+            self._output = max(0, self._output - record.output)
+            self._reused = max(0, self._reused - record.reused)
+            self._drafts_ok = max(0, self._drafts_ok - record.drafts_ok)
+            self._drafts_all = max(0, self._drafts_all - record.drafts_all)
+            if record.decode:
+                self._decodes[record.decode] -= 1
+                if self._decodes[record.decode] <= 0:
+                    del self._decodes[record.decode]
+                if record.decode == self._peak:
+                    self._peak = max(self._decodes) if self._decodes else None
+            if self._last is record:
+                self._last = None
+        return self._summary()
+
+    def summary(self) -> Summary:
+        return self._summary()
+
+
 def newest_summary(records) -> str:
     """One line for the footer: the last request in plain words, or ``""``."""
     items = requests_of(records)
@@ -338,6 +414,7 @@ __all__ = [
     "Request",
     "Scan",
     "Summary",
+    "SummaryAccumulator",
     "newest_summary",
     "requests_of",
     "scan",

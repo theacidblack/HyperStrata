@@ -35,7 +35,7 @@ class Busy(unittest.TestCase):
     def test_an_encoder_that_ends_silently_shows_the_log_tail(self):
         # issue 162: it printed nothing on stdout, so the message ended at the colon
         with tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False) as f:
-            f.write("engine line\n\nstrata-vision: error while loading shared libraries: libcudart.so.12\n")
+            f.write("engine line\n\nhyper-vision: error while loading shared libraries: libcudart.so.12\n")
             name = f.name
         try:
             with open(name, "a") as log:
@@ -55,7 +55,7 @@ class Busy(unittest.TestCase):
         proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO(line), kill=lambda: None, wait=lambda timeout=None: 0,
                                poll=lambda: None)
         v = server.Vision.__new__(server.Vision)
-        v.spawn = (["strata-vision"], None, None)
+        v.spawn = (["hyper-vision"], None, None)
         v.dir = Path(tempfile.gettempdir())
         with mock.patch.object(server, "popen", lambda *a, **k: proc), mock.patch.object(server, "contain"):
             with self.assertRaises(RuntimeError) as cm:

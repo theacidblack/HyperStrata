@@ -1,6 +1,6 @@
 // src/core/diff_judge_test.cpp - the judge's comparisons: the first differing row, a deterministic head, and an
 // exact periodic tail.  No model, no card.
-#include "strata/core/diff_judge.hpp"
+#include "hyper/core/diff_judge.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -20,7 +20,7 @@ void check(bool ok, const char* what) {
 }
 
 void test_divergence() {
-    using namespace strata::core;
+    using namespace hyper::core;
     const float a[] = {1.0f, 2.0f, 3.0f, 4.0f};
     const float b[] = {1.0f, 2.0f, 3.0f, 4.0f};
     Divergence d = first_divergence(a, b, 4);
@@ -55,7 +55,7 @@ void test_divergence() {
 }
 
 void test_top_head() {
-    using namespace strata::core;
+    using namespace hyper::core;
     int32_t ids[3];
     float vals[3];
     const float row[] = {1.0f, 5.0f, 3.0f, 5.0f, 2.0f, -kInf};
@@ -73,7 +73,7 @@ void test_top_head() {
 }
 
 void test_repeat_tail() {
-    using namespace strata::core;
+    using namespace hyper::core;
     // "abcabcabcabc": the shortest period is 3, not 6 or 12.
     std::vector<int32_t> ids;
     for (int i = 0; i < 12; ++i) ids.push_back(i % 3);

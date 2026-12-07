@@ -106,7 +106,7 @@ A distill or fine-tune may keep its family's architecture and change its vocabul
 pre-tokenizer, special tokens or chat template. Nothing in the server or the engine assumes the
 original model's values:
 
-- `tools/strata_tokenizer.py` writes the pack from the file's own
+- `tools/hyper_tokenizer.py` writes the pack from the file's own
   `tokenizer.ggml.tokens`, `merges`, `token_types`, `tokenizer.ggml.pre` and
   `tokenizer.chat_template`.
 - The server reads `tokenizer.chat_template` from the GGUF at load and renders that. The pack's
@@ -188,7 +188,7 @@ One row per file. Temperature 0, the standard read in [BENCH.md](BENCH.md), `--k
 | KV | `q4_0` on every family | the engine log shows the format |
 | MTP | the model's own head, no `--draft-model` | the done line shows drafts accepted |
 | memory | the 8 GB card does not spill | `N of M routed experts in VRAM`, no RAM fallback warning |
-| pictures | a family with a projector only: Qwen3VL for Qwen3.6/Cyber-Tiel, inkling2v for Inkling 2 | `strata-vision` reports `OK <n_tokens>` for a test picture, and the reply describes it; Flint refuses a picture with a 400 |
+| pictures | a family with a projector only: Qwen3VL for Qwen3.6/Cyber-Tiel, inkling2v for Inkling 2 | `hyper-vision` reports `OK <n_tokens>` for a test picture, and the reply describes it; Flint refuses a picture with a 400 |
 
 ## Pending tests
 
@@ -206,9 +206,9 @@ One row per file. Temperature 0, the standard read in [BENCH.md](BENCH.md), `--k
 
 | architecture | cards | status | measured here |
 | --- | --- | --- | --- |
-| sm_60 | P100 | PENDING: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `60` | no |
-| sm_61 | GTX 10 | PENDING: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `61` | no |
-| sm_70 | V100 | PENDING: CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`, value `70` | no |
+| sm_60 | P100 | PENDING: CUDA 12.x and `-DHYPER_EXPERIMENTAL_SM60=ON`, value `60` | no |
+| sm_61 | GTX 10 | PENDING: CUDA 12.x and `-DHYPER_EXPERIMENTAL_SM60=ON`, value `61` | no |
+| sm_70 | V100 | PENDING: CUDA 12.x and `-DHYPER_EXPERIMENTAL_SM60=ON`, value `70` | no |
 | sm_75 | GTX 16, RTX 20, T4 | PENDING; the normal floor | no |
 | sm_80 | A100, A30 | PENDING | no |
 | sm_86 | RTX 30, A10, A40 | PROVEN | yes, this PC |
@@ -225,7 +225,7 @@ x64 sm_86, sm_90, sm_100 and sm_120 at CUDA 13.0. PENDING means not measured. RE
 tree does not offer it: sm_121 and macOS. The lab does not offer the two aarch64 Jetson modules,
 Xavier (`72`) and Thor (`110`): they have no lane row, this tree has no NEON CPU kernels, and a
 card that reports one is refused.
-A value below 75 makes the lab add `-DSTRATA_EXPERIMENTAL_SM60=ON` by itself; a value below 60 is always
+A value below 75 makes the lab add `-DHYPER_EXPERIMENTAL_SM60=ON` by itself; a value below 60 is always
 refused. A compile-only build exists for Linux x64 86, 90, 100 and 120 at CUDA 13.0. No other lane
 has a recorded build.
 

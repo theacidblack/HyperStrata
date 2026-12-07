@@ -487,7 +487,7 @@ def test_server_start_rotates_the_previous_log(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 # E02: a visible lane banner, and none when the lane matches
 # --------------------------------------------------------------------------
-def _paths_with_engine(tmp: Path):
+def _pathyper_with_engine(tmp: Path):
     from test_engine_wiring import make_paths
 
     paths = make_paths(tmp)
@@ -500,7 +500,7 @@ def test_engine_page_shows_and_hides_the_lane_banner(tmp_path: Path) -> None:
     from textual.widgets import Static
 
     async def check(width: int, height: int) -> None:
-        paths = _paths_with_engine(tmp_path / f"{width}x{height}")
+        paths = _pathyper_with_engine(tmp_path / f"{width}x{height}")
         paths.build_file.parent.mkdir(parents=True, exist_ok=True)
         paths.build_file.write_text(
             json.dumps({"arch": "120", "lane": "120"}), encoding="utf-8"

@@ -2,12 +2,12 @@
 // streams, the loop controllers, the short convolutions, the clips, the attention and SiTU.  CUDA only for now.
 #pragma once
 
-#include "strata/hyper/kernels.hpp"
+#include "hyper/hyper/kernels.hpp"
 
 #include <cstddef>
 #include <cstdint>
 
-namespace strata::poly {
+namespace hyper {
 
 /// Which of a layer's applications ("slots") a checkpoint writes.  A save inside read() (a mark) is written once
 /// per application, when that application has run every token before the mark: only the slot under way holds the
@@ -178,4 +178,4 @@ void ds_markov_in(const float* state, const uint16_t* w1, const int32_t* prev, f
 void ds_markov_step(const float* ctx_h, const float* ctx_f, const float* bias, const float* sp, float* state,
                     float* latent, int rank, void* stream);
 
-}  // namespace strata::poly
+}  // namespace hyper

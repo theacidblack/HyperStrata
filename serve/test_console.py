@@ -137,8 +137,8 @@ class LineShape(unittest.TestCase):
                                "first_token": now - 5, "generated": 100, "max_tokens": 200,
                                "tool": ""}
 
-        before = os.environ.get("STRATA_CONSOLE")
-        os.environ["STRATA_CONSOLE"] = "plain"
+        before = os.environ.get("HYPER_CONSOLE")
+        os.environ["HYPER_CONSOLE"] = "plain"
         try:
             stub = Stub()
             out = io.StringIO()
@@ -149,9 +149,9 @@ class LineShape(unittest.TestCase):
             self.assertEqual(len(out.getvalue().splitlines()), 1, out.getvalue())
         finally:
             if before is None:
-                os.environ.pop("STRATA_CONSOLE", None)
+                os.environ.pop("HYPER_CONSOLE", None)
             else:
-                os.environ["STRATA_CONSOLE"] = before
+                os.environ["HYPER_CONSOLE"] = before
 
     def test_the_summary_is_one_line_and_aligned(self):
         rows = summary_rows(182, 200, 0.82, 0.64, None, False)
@@ -221,8 +221,8 @@ class LineShape(unittest.TestCase):
                                "first_token": now - 5, "generated": 100, "max_tokens": 200,
                                "tool": ""}
 
-        before = os.environ.get("STRATA_CONSOLE")
-        os.environ["STRATA_CONSOLE"] = "plain"
+        before = os.environ.get("HYPER_CONSOLE")
+        os.environ["HYPER_CONSOLE"] = "plain"
         try:
             quiet = Stub(5)
             now = time.time()
@@ -233,13 +233,13 @@ class LineShape(unittest.TestCase):
                 self.assertGreater(busy._progress(now - 4, st=busy.status), now - 4)
         finally:
             if before is None:
-                os.environ.pop("STRATA_CONSOLE", None)
+                os.environ.pop("HYPER_CONSOLE", None)
             else:
-                os.environ["STRATA_CONSOLE"] = before
+                os.environ["HYPER_CONSOLE"] = before
 
     def test_note_is_print_once(self):
-        before = os.environ.get("STRATA_CONSOLE")
-        os.environ["STRATA_CONSOLE"] = "rich"
+        before = os.environ.get("HYPER_CONSOLE")
+        os.environ["HYPER_CONSOLE"] = "rich"
         try:
             c = Console()
             out = io.StringIO()
@@ -250,20 +250,20 @@ class LineShape(unittest.TestCase):
             self.assertEqual(len(out.getvalue().splitlines()), 2)
         finally:
             if before is None:
-                os.environ.pop("STRATA_CONSOLE", None)
+                os.environ.pop("HYPER_CONSOLE", None)
             else:
-                os.environ["STRATA_CONSOLE"] = before
+                os.environ["HYPER_CONSOLE"] = before
 
     def test_plain_mode_has_no_escapes(self):
-        before = os.environ.get("STRATA_CONSOLE")
-        os.environ["STRATA_CONSOLE"] = "plain"
+        before = os.environ.get("HYPER_CONSOLE")
+        os.environ["HYPER_CONSOLE"] = "plain"
         try:
             self.assertFalse(Console().rich())
         finally:
             if before is None:
-                os.environ.pop("STRATA_CONSOLE", None)
+                os.environ.pop("HYPER_CONSOLE", None)
             else:
-                os.environ["STRATA_CONSOLE"] = before
+                os.environ["HYPER_CONSOLE"] = before
 
 
 if __name__ == "__main__":

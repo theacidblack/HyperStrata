@@ -120,7 +120,7 @@ class EngineAffinity(unittest.TestCase):
                 mock.patch.object(es, "contain", lambda p: False), \
                 mock.patch.object(es, "note_engine", lambda pid: None), \
                 contextlib.redirect_stdout(out):
-            engine = es.StrataEngine("hyper", ["--max-context", "4096"], cpus=[0, 2])
+            engine = es.HyperEngine("hyper", ["--max-context", "4096"], cpus=[0, 2])
         self.assertEqual(calls, [(started, [0, 2])])
         self.assertIn("but runs on 0", out.getvalue())
         self.assertIn("continuing without the pin", out.getvalue())
@@ -132,9 +132,9 @@ class ChildKeys(unittest.TestCase):
         """Revert: without **child_keys() the encoder does not open its own session on POSIX."""
         import serve.server as server
         v = server.Vision.__new__(server.Vision)
-        v.spawn = (["strata-vision", "--mmproj", "m.gguf"], None, None)
+        v.spawn = (["hyper-vision", "--mmproj", "m.gguf"], None, None)
         v.threads, v.on_cpu, v.elastic = 6, True, False
-        v.dir = Path(tempfile.mkdtemp(prefix="strata-vision-test-"))
+        v.dir = Path(tempfile.mkdtemp(prefix="hyper-vision-test-"))
         marker = object()
         seen = {}
 
@@ -264,7 +264,7 @@ class ConfigBusy(unittest.TestCase):
     def test_engine_gate_save_config_returns_false_and_names_the_file(self):
         """Revert: save_config returned None, and the caller could not tell the file was left alone."""
         with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "strata-m.json"
+            p = Path(d) / "hyper-m.json"
             p.write_text("{}", encoding="utf-8")
             out = io.StringIO()
             with mock.patch.object(engine_gate.os, "replace",
@@ -279,21 +279,21 @@ class ConfigBusy(unittest.TestCase):
     def test_runconfig_save_raises_config_busy(self):
         """Revert: the raw OSError made the server answer 500 instead of 409."""
         with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "strata-m.json"
+            p = Path(d) / "hyper-m.json"
             p.write_text("{}", encoding="utf-8")
             with mock.patch.object(runconfig.os, "replace",
                                    side_effect=PermissionError(errno.EACCES, "held open")):
                 with self.assertRaises(runconfig.ConfigBusy) as caught:
                     runconfig.save(p, {"fit_max_tokens": True})
             self.assertIn("open in another program", str(caught.exception))
-            self.assertFalse((Path(d) / "strata-m.json.tmp").exists())
+            self.assertFalse((Path(d) / "hyper-m.json.tmp").exists())
 
     def test_http_answers_409_when_the_config_is_held(self):
         """Revert: the OSError branch answers 500."""
         import urllib.error
         import urllib.request
         with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "strata-m.json"
+            p = Path(d) / "hyper-m.json"
             p.write_text(json.dumps({}), encoding="utf-8")
             tok = ByteTokenizer()
             svc = Service(MockEngine(tok, "ok", max_context=4096), tok,
@@ -346,28 +346,28 @@ class BuildJsonAndModelIdentity(unittest.TestCase):
         import serve.engine_service as es
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "BUILD.json").write_bytes('{"version": "v-\u00e9"}'.encode("utf-8"))
-            engine = es.StrataEngine(str(Path(d) / "hyper.exe"), [], lazy=True)
+            engine = es.HyperEngine(str(Path(d) / "hyper.exe"), [], lazy=True)
         self.assertEqual(engine.info["version"], "v-\u00e9")
 
     def test_two_configs_differing_only_in_case_stay_two_on_a_case_sensitive_fs(self):
         """Revert: lowercasing the config name matches the other case's file on Linux."""
-        entries = [{"id": "upper", "config": "/models/Strata-A.json"},
-                   {"id": "lower", "config": "/models/strata-a.json"}]
+        entries = [{"id": "upper", "config": "/models/Hyper-A.json"},
+                   {"id": "lower", "config": "/models/hyper-a.json"}]
         with mock.patch.object(models.os.path, "normcase", lambda p: p):
-            self.assertEqual(models.find(entries, "strata-a.json")["id"], "lower")
-            self.assertEqual(models.find(entries, "Strata-A.json")["id"], "upper")
+            self.assertEqual(models.find(entries, "hyper-a.json")["id"], "lower")
+            self.assertEqual(models.find(entries, "Hyper-A.json")["id"], "upper")
 
     def test_current_compares_the_config_with_normcase_realpath(self):
         """Revert: a realpath that returns the disk's own case marks no config current (Windows is case-insensitive)."""
         import serve.server as server
-        entries = [{"id": "lower", "config": "/models/strata-a.json", "status": "available", "problem": None}]
+        entries = [{"id": "lower", "config": "/models/hyper-a.json", "status": "available", "problem": None}]
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "ok", max_context=4096), tok,
                       ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        svc.config_path = "/models/strata-a.json"
+        svc.config_path = "/models/hyper-a.json"
 
         def disk_case(path):
-            return "/models/Strata-A.json" if str(path).lower().endswith("strata-a.json") else str(path)
+            return "/models/Hyper-A.json" if str(path).lower().endswith("hyper-a.json") else str(path)
 
         with mock.patch.object(server.registry, "discover", return_value=[dict(e) for e in entries]), \
                 mock.patch.object(os.path, "realpath", side_effect=disk_case), \
@@ -416,7 +416,7 @@ class RunConfigLock(unittest.TestCase):
         """Revert: without lock_run_config two starts pass the probe and race for the port."""
         import serve.server as S
         with tempfile.TemporaryDirectory() as d:
-            cfg = str(Path(d) / "strata-m.json")
+            cfg = str(Path(d) / "hyper-m.json")
             first = S.lock_run_config(cfg)
             self.assertIsNotNone(first)
             self.assertTrue(Path(cfg + ".lock").exists())

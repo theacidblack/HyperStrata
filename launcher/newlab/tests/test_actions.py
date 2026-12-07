@@ -112,6 +112,7 @@ def test_closing_unloads_unless_keep_running_was_on_at_close() -> None:
     """The setting is read at close time, so toggling it mid-session works."""
     app = HyperLab()
     app.keep_running = False
+    app._keep_explicit = True
     app._leave_engine_running = False
     app.server = _FakeServer()
     app._stop_on_exit()
@@ -122,14 +123,13 @@ def test_closing_unloads_unless_keep_running_was_on_at_close() -> None:
     app._stop_on_exit()
     assert not app.server.stopped, "keep-running on must leave it alone"
 
-    # Quitting with the setting off must never leave an engine holding the card,
-    # even if the dialog offered the keep-running choice.
+    # An explicit Leave running leaves the engine alone even with the setting off.
     app.keep_running = False
     stopped: list[bool] = []
     app._stop_running = lambda: stopped.append(True)
     app.exit = lambda *args, **kwargs: None
     app._quit_answer("quit_leave")
-    assert stopped == [True]
+    assert stopped == []
     # And the real stop path frees the server.
     app.server = _FakeServer()
     app._stop_running = HyperLab._stop_running.__get__(app)

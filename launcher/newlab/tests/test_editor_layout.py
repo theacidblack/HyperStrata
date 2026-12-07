@@ -584,7 +584,7 @@ def test_flint_has_no_arch_group_and_qwen_does(tmp_path: Path) -> None:
                     assert {item.key for item in arch_rows} == {
                         "preserve_thinking",
                         "--cache-bias",
-                        "STRATA_SSM_A_SIGN",
+                        "HYPER_SSM_A_SIGN",
                     }
 
     asyncio.run(check())
@@ -952,7 +952,7 @@ def test_each_arch_has_its_own_family_rows(tmp_path: Path) -> None:
     assert layout.family_flag_tokens(qwen) == (
         "preserve_thinking",
         "--cache-bias",
-        "STRATA_SSM_A_SIGN",
+        "HYPER_SSM_A_SIGN",
     )
     assert layout.family_flag_tokens(inkling) == ("--attn-requant", "--loop-bf16")
     assert layout.family_flag_tokens(flint) == ()
@@ -980,7 +980,7 @@ def test_each_arch_draws_only_its_own_family_rows(tmp_path: Path) -> None:
         assert seen["qwen"] == {
             "preserve_thinking",
             "--cache-bias",
-            "STRATA_SSM_A_SIGN",
+            "HYPER_SSM_A_SIGN",
         }
         assert seen["inkling2"] == {"--attn-requant", "--loop-bf16"}
         assert seen["flint"] == set(), "Flint has no flag of its own"

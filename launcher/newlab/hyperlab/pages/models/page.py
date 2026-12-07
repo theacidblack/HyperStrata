@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from textual.app import ComposeResult
@@ -43,6 +44,8 @@ def scan_summary(result) -> str:  # noqa: ANN001 - a service ScanResult
     folder = Path(str(result.folder or "")).name or str(result.folder or "the folder")
     if result.error:
         return result.error
+    if getattr(result, "cancelled", False):
+        return result.text
     if not result.folder:
         return result.status or "no folder"
     if not Path(result.folder).is_dir():
@@ -88,9 +91,11 @@ class ModelsPage(LabPage):
     DEFAULT_CSS = """
     ModelsPage {
         overflow-y: auto;
+        min-width: 0;
     }
     ModelsPage .report {
         height: auto;
+        min-width: 0;
     }
     ModelsPage ModelTablePanel {
         height: auto;
@@ -107,6 +112,10 @@ class ModelsPage(LabPage):
         self._empty_reason = ""
         self._last_size: tuple[int, int] | None = None
         self._scanning = False
+        self._scan_cancel: threading.Event | None = None
+        self._discovered: list | None = None
+        self._discovered_key: tuple | None = None
+        self._discovering = False
         self._service = None
 
     def compose(self) -> ComposeResult:
@@ -153,6 +162,54 @@ class ModelsPage(LabPage):
         panel.notes = list(self._notes)
         panel.empty_reason = self._empty_reason
         panel.reload(loaded)
+        key = tuple(
+            (str(row.get("id") or ""), str(row.get("gguf") or ""))
+            for row in loaded.rows
+        )
+        if key != self._discovered_key:
+            self._discovered_key = key
+            self._discovered = None
+        self._prefetch_discovered()
+
+    def _prefetch_discovered(self) -> None:
+        """Warm the picker list in a worker; the key never reads every header."""
+        if self._discovering or self._discovered is not None:
+            return
+        self._discovering = True
+
+        def job() -> list:
+            try:
+                return service.discovered_files(getattr(self.app, "lab_paths", None))
+            except Exception:  # noqa: BLE001 - a missing folder is an empty list
+                return []
+
+        def done(files: list) -> None:
+            try:
+                self.app.call_from_thread(self._discovered_ready, files)
+            except Exception:  # noqa: BLE001 - a bare test app has no thread bridge
+                pass
+
+        try:
+            self.run_worker(
+                lambda: done(job()),
+                thread=True,
+                name="models-discover",
+                group="models-discover",
+                exclusive=True,
+                exit_on_error=False,
+            )
+        except Exception:  # noqa: BLE001 - before mount: the key reads inline
+            self._discovering = False
+
+    def _discovered_ready(self, files: list) -> None:
+        self._discovered = list(files)
+        self._discovering = False
+
+    def _files_for_picker(self) -> list:
+        """The cached file list, or one inline read when no worker ran yet."""
+        if self._discovered is not None:
+            return list(self._discovered)
+        return service.discovered_files(getattr(self.app, "lab_paths", None))
 
     # --- cursor hooks (K03) ---------------------------------------------
     def _table(self) -> DataTable | None:
@@ -297,12 +354,101 @@ class ModelsPage(LabPage):
         return result
 
     def action_scan(self) -> None:
-        """O opens Setup as a screen: folders, the scan and Save (X03)."""
+        """O scans the known model folder in the lane; O again cancels.
+
+        With no folder to scan there is nothing to walk, so Setup opens and
+        the user adds one there.
+        """
+        if self._scanning:
+            self.cancel_scan()
+            return
+        # O is the explicit maintenance step: a damaged list is repaired here,
+        # never inside a read or a reload.
+        note = self.repair_catalog()
+        if note:
+            self.notify(note)
+        folders = self._known_folders()
+        if folders:
+            self.scan_in_background(folders[0])
+            return
         from hyperlab.pages.onboarding import PageScreen
         from hyperlab.pages.setup import SetupPage
 
         page = SetupPage(getattr(self.app, "lab_paths", None), id="setup-page")
         self.app.push_screen(PageScreen(page, screen_key="setup"), self._setup_answer)
+
+    def _known_folders(self) -> list[str]:
+        """Model folders already in the loaded rows; no disk read here."""
+        panel = self._panel()
+        out: list[str] = []
+        for row in panel.rows if panel is not None else []:
+            gguf = str(row.get("gguf") or "")
+            if not gguf:
+                continue
+            folder = str(Path(gguf).parent)
+            if folder not in out:
+                out.append(folder)
+        return out
+
+    def scan_in_background(self, path: str) -> str:
+        """Walk one folder in the execution lane, with a progress line.
+
+        The list and its keys keep working while the scan runs.  A second
+        call to ``action_scan`` cancels between files.
+        """
+        folder = str(Path(path or "").expanduser().resolve())
+        note = self.begin_scan(folder)
+        cancel = threading.Event()
+        self._scan_cancel = cancel
+        lab = getattr(self.app, "lab_paths", None)
+
+        def work():
+            return service.scan_folder(lab, folder, cancel=cancel)
+
+        def done(job) -> None:  # noqa: ANN001 - a lane JobResult
+            try:
+                self.app.call_from_thread(self._scan_done, job)
+            except Exception:  # noqa: BLE001 - a bare test app has no thread bridge
+                pass
+
+        try:
+            self.app.lane.submit("catalog scan", work, key="models-scan", on_done=done)
+        except Exception:  # noqa: BLE001 - no lane (a bare page): run it here
+            self._scan_done(work())
+        return note
+
+    def repair_catalog(self) -> str:
+        """The explicit maintenance step; returns its notes, '' when clean."""
+        from hyperlab.services import catalog_store
+
+        try:
+            state = catalog_store.repair_catalog(self._lab())
+        except Exception as exc:  # noqa: BLE001 - one sentence, no traceback
+            return f"the model list was not repaired: {exc}"
+        return "; ".join(state.notes)
+
+    def cancel_scan(self) -> None:
+        if self._scan_cancel is not None:
+            self._scan_cancel.set()
+            panel = self._panel()
+            if panel is not None:
+                panel.set_scan_line("cancelling the scan; the list stays usable")
+
+    def _scan_done(self, job) -> None:  # noqa: ANN001 - a ScanResult or JobResult
+        result = getattr(job, "value", job)
+        if hasattr(job, "ok") and not job.ok:
+            message = str(getattr(job, "error", "") or "the scan did not run")
+        else:
+            message = scan_summary(result)
+        self._scanning = False
+        self._scan_cancel = None
+        self.end_scan()
+        self._empty_reason = "" if getattr(result, "added", None) else message
+        panel = self._panel()
+        if panel is not None:
+            panel.scan_summary = message
+        self.reload()
+        self.notify(message)
 
     def _setup_answer(self, message: str | None) -> None:
         text = str(message or "").strip()
@@ -360,8 +506,7 @@ class ModelsPage(LabPage):
 
     def action_new(self) -> None:
         """N: pick one GGUF, and Enter creates the launcher with the defaults."""
-        lab = getattr(self.app, "lab_paths", None)
-        files = service.discovered_files(lab)
+        files = self._files_for_picker()
         if files:
             self.app.push_screen(GgufPickerScreen(files), self._new_answer)
             return
@@ -387,6 +532,15 @@ class ModelsPage(LabPage):
         row, reason = service.launcher_from_file(lab, path)
         if row is None:
             return ActionResult(False, reason)
+        # The user picked this file on purpose: its own context limit is the
+        # best default for the new launcher, bounded by the floor and the cap.
+        header = service.header_for(path)
+        if header.context:
+            value = max(service.CTX_MIN, min(int(header.context), service.CTX_MAX))
+            row["ctx"] = value
+            from hyperlab.services import args as args_service
+
+            args_service.set_model_arg_value(row, "--max-context", str(value))
         rows = service.load_rows(lab).rows
         blank = next(
             (
@@ -578,7 +732,7 @@ class ModelsPage(LabPage):
         name = str(row.get("name") or row.get("id") or "this model")
         self.app.push_screen(
             GgufPickerScreen(
-                service.discovered_files(self._lab()),
+                self._files_for_picker(),
                 title=f"Point {name} at a file",
                 note=(
                     "Enter replaces this launcher's file and context. "
@@ -599,7 +753,7 @@ class ModelsPage(LabPage):
         row = self._selected()
         if row is None:
             return ActionResult(False, "no model is selected")
-        item = service.gguf_file(path)
+        item = service.gguf_file(path, launcher=True)
         if item is None:
             return ActionResult(False, "that file is not there")
         if not item.ok:

@@ -6,7 +6,7 @@
 // A read that did not give the draft block two or more calls on that path (every expert cached, no MMQ) cannot show
 // the race: the test then says SKIP instead of PASS.
 //
-//   poly_draft_race_test MODEL.gguf [RUNS] [LAYER_SPLIT]     (RUNS >= 2, default 8; LAYER_SPLIT: as --layer-split,
+//   hyper_draft_race_test MODEL.gguf [RUNS] [LAYER_SPLIT]     (RUNS >= 2, default 8; LAYER_SPLIT: as --layer-split,
 //                                                            empty: one card)
 //
 // Needs the model file and a card, so it is run by hand.  Exit 0: every run matched the first; 1: a run differed;
@@ -19,8 +19,8 @@
 #include <string>
 #include <vector>
 
-using strata::poly::Engine;
-using strata::poly::Options;
+using hyper::Engine;
+using hyper::Options;
 
 namespace {
 

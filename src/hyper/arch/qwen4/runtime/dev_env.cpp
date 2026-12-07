@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#if defined(STRATA_DEV_ENV_CUDA)
+#if defined(HYPER_DEV_ENV_CUDA)
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #endif
@@ -27,7 +27,13 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#if defined(hyper)
+#undef hyper   // rpcndr.h defines hyper as __int64; our namespace is hyper
+#endif
 #include <winternl.h>
+#if defined(hyper)
+#undef hyper   // rpcndr.h defines hyper as __int64; our namespace is hyper
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h>
 #else
@@ -39,11 +45,11 @@
 extern char** environ;
 #endif
 
-namespace strata::poly {
+namespace hyper {
 namespace {
 
-#define STRATA_ENV_STRINGIFY2(x) #x
-#define STRATA_ENV_STRINGIFY(x) STRATA_ENV_STRINGIFY2(x)
+#define HYPER_ENV_STRINGIFY2(x) #x
+#define HYPER_ENV_STRINGIFY(x) HYPER_ENV_STRINGIFY2(x)
 
 /// Printable ASCII only, and no space: a value may never split a line.
 std::string fold(const std::string& v) {
@@ -169,7 +175,7 @@ long long meminfo_mib(const char* key) {
 }
 #endif
 
-#if defined(STRATA_DEV_ENV_CUDA)
+#if defined(HYPER_DEV_ENV_CUDA)
 std::string cuda_version(int v) {
     if (v <= 0) return "unknown";
     char b[32];
@@ -269,7 +275,7 @@ void gather_gpu(DevEnv& out) {
     out.cuda_runtime = "unknown";
     out.cublas = "unknown";
     out.gpu_count = 0;
-#if defined(STRATA_DEV_ENV_CUDA)
+#if defined(HYPER_DEV_ENV_CUDA)
     int count = 0;
     if (cudaGetDeviceCount(&count) == cudaSuccess) {
         out.gpu_count = count;
@@ -316,7 +322,7 @@ void gather_build(DevEnv& out) {
     out.build_date = __DATE__;
     out.build_time = __TIME__;
 #if defined(_MSC_VER)
-    out.compiler = "msvc_" STRATA_ENV_STRINGIFY(_MSC_VER);
+    out.compiler = "msvc_" HYPER_ENV_STRINGIFY(_MSC_VER);
 #elif defined(__clang__)
     out.compiler = std::string("clang_") + __clang_version__;
 #elif defined(__GNUC__)
@@ -332,7 +338,7 @@ bool dev_env_enabled() {
     return dev_log_enabled();
 }
 
-std::vector<std::pair<std::string, std::string>> dev_env_strata_vars() {
+std::vector<std::pair<std::string, std::string>> dev_env_hyper_vars() {
     std::vector<std::pair<std::string, std::string>> out;
 #if defined(_WIN32)
     LPCH block = GetEnvironmentStringsA();
@@ -341,7 +347,7 @@ std::vector<std::pair<std::string, std::string>> dev_env_strata_vars() {
         const char* eq = std::strchr(p, '=');
         if (eq == nullptr || eq == p) continue;
         const std::string name(p, (size_t) (eq - p));
-        if (name.compare(0, 7, "STRATA_") != 0) continue;
+        if (name.compare(0, 7, "HYPER_") != 0) continue;
         out.emplace_back(name, std::string(eq + 1));
     }
     FreeEnvironmentStringsA(block);
@@ -350,7 +356,7 @@ std::vector<std::pair<std::string, std::string>> dev_env_strata_vars() {
         const char* eq = std::strchr(*e, '=');
         if (eq == nullptr || eq == *e) continue;
         const std::string name(*e, (size_t) (eq - *e));
-        if (name.compare(0, 7, "STRATA_") != 0) continue;
+        if (name.compare(0, 7, "HYPER_") != 0) continue;
         out.emplace_back(name, std::string(eq + 1));
     }
 #endif
@@ -397,15 +403,15 @@ DevEnv dev_env_gather(const DevEnvInputs& in) {
     out.expert_cache_experts = in.expert_cache_experts;
     out.expert_cache_gib = in.expert_cache_gib;
     if (in.vram_free_mib >= 0) out.vram_free_mib = in.vram_free_mib;
-    out.env = dev_env_strata_vars();
+    out.env = dev_env_hyper_vars();
 
     if (out.gpu_count == 0) out.notes.push_back("no CUDA device was enumerated");
     if (out.sm.empty()) out.notes.push_back("the build recorded no sm architecture");
     if (out.model_quant.empty()) out.notes.push_back("the GGUF metadata names no model quant");
     out.notes.push_back("the build carries no commit define");
     out.notes.push_back("ple_bytes is not exposed by this model");
-    if (std::getenv("STRATA_ALLOW_PTX_JIT") != nullptr)
-        out.notes.push_back("STRATA_ALLOW_PTX_JIT is set: a card newer than the compiled SASS is allowed");
+    if (std::getenv("HYPER_ALLOW_PTX_JIT") != nullptr)
+        out.notes.push_back("HYPER_ALLOW_PTX_JIT is set: a card newer than the compiled SASS is allowed");
     return out;
 }
 
@@ -474,4 +480,4 @@ std::string dev_env_header(const DevEnv& env) {
     return out;
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

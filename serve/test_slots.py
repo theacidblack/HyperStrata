@@ -19,14 +19,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import (ByteTokenizer, Service, StrataEngine, serve, slot_filename_problem,  # noqa: E402
+from serve.server import (ByteTokenizer, Service, HyperEngine, serve, slot_filename_problem,  # noqa: E402
                           slot_save_dir)
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class FakeProc:
-    """Stands in for the engine process: answers SAVE / RESTORE lines like `strata --serve` does."""
+    """Stands in for the engine process: answers SAVE / RESTORE lines like `hyper --serve` does."""
 
     def __init__(self, engine):
         self.engine = engine
@@ -80,9 +80,9 @@ class FakeProc:
         return -9
 
 
-class FakeEngine(StrataEngine):
+class FakeEngine(HyperEngine):
     def __init__(self):
-        super().__init__("strata", ["--max-context", "65536"], lazy=True)
+        super().__init__("hyper", ["--max-context", "65536"], lazy=True)
         self.max_context = 65536
         self.unloaded, self.ended = False, False
         self.lines = queue.Queue()
@@ -145,10 +145,10 @@ class Slots(unittest.TestCase):
         self.assertEqual(self.engine.proc.sent, [])
         self.assertFalse(Path(self.dir.name, "x.bin").exists())
 
-    def test_a_strata_poly_without_sessions_is_never_sent_a_session_command(self):
+    def test_a_hyper_without_sessions_is_never_sent_a_session_command(self):
         # issue 114: hyper kept no disk sessions, and its answer to SAVE made the server end it
         spawn = self.engine.spawn
-        self.engine.spawn = ("/opt/polystrata/engine-poly/hyper",) + spawn[1:]
+        self.engine.spawn = ("/opt/hyper/engine-hyper/hyper",) + spawn[1:]
         try:
             Path(self.dir.name, "p.bin").write_bytes(b"x")
             for action in ("save", "restore"):
@@ -159,9 +159,9 @@ class Slots(unittest.TestCase):
         finally:
             self.engine.spawn = spawn
 
-    def test_a_strata_poly_that_says_it_has_sessions_is_sent_them(self):
+    def test_a_hyper_that_says_it_has_sessions_is_sent_them(self):
         spawn = self.engine.spawn
-        self.engine.spawn = ("/opt/polystrata/engine-poly/hyper",) + spawn[1:]
+        self.engine.spawn = ("/opt/hyper/engine-hyper/hyper",) + spawn[1:]
         self.engine.info["sessions"] = 1
         try:
             s, b = self.post("/slots/0?action=save", {"filename": "q.bin"})

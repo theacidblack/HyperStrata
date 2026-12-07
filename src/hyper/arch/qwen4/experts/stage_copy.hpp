@@ -9,7 +9,7 @@
 #include <emmintrin.h>
 #endif
 
-namespace strata::poly {
+namespace hyper {
 inline constexpr bool stage_copy_streaming_available() {
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
     return true;
@@ -79,4 +79,4 @@ inline void stage_copy_streaming(void* destination, const void* source, size_t b
     std::memcpy(destination, source, bytes);
 #endif
 }
-} // namespace strata::poly
+} // namespace hyper

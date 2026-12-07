@@ -13,16 +13,24 @@ from textual.screen import ModalScreen
 from textual.widgets import DataTable, Static
 
 from hyperlab import catalog
+from hyperlab.services import archs
 from hyperlab.services import models as service
 
 from .screens import PromptScreen
 
-FILTERS: tuple[tuple[str, str], ...] = (
-    ("", "all families"),
-    ("qwen36", "Qwen3.6"),
-    ("flint", "Flint"),
-    ("inkling2", "Inkling 2"),
-)
+
+def family_filters() -> tuple[tuple[str, str], ...]:
+    """Every filter row from the one family registry, never a hand list.
+
+    A family added to ``archs.ARCH_TABLE`` appears here with its display name
+    on the next start, so the picker can never quietly omit a supported family.
+    """
+    return (("", "all families"),) + tuple(
+        (row.family, row.name) for row in archs.ARCH_TABLE
+    )
+
+
+FILTERS: tuple[tuple[str, str], ...] = family_filters()
 
 
 class GgufPickerScreen(ModalScreen[str | None]):
@@ -242,7 +250,7 @@ class GgufPickerScreen(ModalScreen[str | None]):
     def _typed_answer(self, path: str | None) -> None:
         if not path:
             return
-        item = service.gguf_file(path)
+        item = service.gguf_file(path, launcher=True)
         if item is None:
             self._foot("that file is not there")
             return

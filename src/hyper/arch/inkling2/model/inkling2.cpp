@@ -5,10 +5,11 @@
 // forward's kernels are not in the tree yet, so a layer run throws.
 #include "inkling2.hpp"
 
+#include "model/meta_defaults.hpp"
 #include "runtime/runtime.hpp"
-#include "strata/hyper/fwht.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/hyper/kernels.hpp"
+#include "hyper/hyper/fwht.hpp"
+#include "hyper/kernels/native_mmvq.hpp"
+#include "hyper/hyper/kernels.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -17,7 +18,7 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace strata::poly {
+namespace hyper {
 namespace {
 
 const char* const kCtrlName[] = {"q", "k", "v", "ffn"};
@@ -72,6 +73,7 @@ void Inkling2::load_geometry() {
         n_layer_ = top + 1;
     }
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
+    const std::string arch_name = gg_->get("general.architecture")->s;
     auto first_u = [&](const char* key) {   // a number, or a list's first where every layer has the same
         const MetaValue* v = find(key);
         need(v != nullptr, key);
@@ -103,15 +105,21 @@ void Inkling2::load_geometry() {
     need(taps_ >= 2 && taps_ <= 8, "shortconv.l_cache is not 2 to 8");
     blk_ = shape_i("attn_res.block_size");
     need(blk_ > 0 && (n_layer_ - 1) / blk_ + 1 <= kBlocks, "bad attn_res.block_size");
+    // W12: these three change the arithmetic, so an absent key is this model refusing a file it cannot read
+    // correctly.  A silent 0 here dropped the router's scale and the logit cap; a silent padded count made
+    // <|unused_N|> rows sampleable.
     const MetaValue* scale = find("expert_weights_scale");
-    w_scale_ = scale ? (float) scale->num() : 0.f;
+    hyper::inkling2::require_meta(scale != nullptr, arch_name, "expert_weights_scale");
+    w_scale_ = (float) scale->num();
     expert_situ_b_ = shape_f("activation.situ_beta");
     expert_situ_lb_ = shape_f("activation.situ_linear_beta");
     need(expert_situ_b_ > 0 && expert_situ_lb_ >= 0, "bad activation.situ_beta");
     const MetaValue* cap = find("final_logit_softcapping");
-    softcap_ = cap ? (float) cap->num() : 0.f;
+    hyper::inkling2::require_meta(cap != nullptr, arch_name, "final_logit_softcapping");
+    softcap_ = (float) cap->num();
     const MetaValue* unpadded = find("vocab_size_unpadded");
-    n_unpadded_ = unpadded ? (int) unpadded->u : n_vocab_;
+    hyper::inkling2::require_meta(unpadded != nullptr, arch_name, "vocab_size_unpadded");
+    n_unpadded_ = (int) unpadded->u;
     need(n_unpadded_ > 0 && n_unpadded_ <= n_vocab_, "bad vocab_size_unpadded");
     auto first_u_any = [&](const char* a, const char* b) {
         const MetaValue* v = find(a);
@@ -1249,4 +1257,4 @@ int Inkling2::head_key(int il, int n) const {
 
 int Inkling2::tail_key(int il, int) const { return pass_of(il); }
 
-}  // namespace strata::poly
+}  // namespace hyper

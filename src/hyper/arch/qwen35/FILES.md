@@ -19,7 +19,7 @@ name.
 | root | 1 | `qwen35.hpp`, the unit's public face |
 | `runtime/` | 16 | host frame: entry point, engine, policies, dev lines |
 | `model/` | 3 | the Qwen35 unit, the scratch arena, the GDN opt-in control |
-| `kernels/` | 12 | CUDA primitives, the MMQ path, the GDN MMA alias |
+| `kernels/` | 15 | CUDA primitives, the MMQ path, the GDN MMA alias |
 | `attention/` | 3 | flash attention: launcher, header, MMA kernel |
 | `experts/` | 5 | CPU experts and the expert staging path |
 | `cache/` | 4 | the conversation cache and its spill store |
@@ -27,9 +27,9 @@ name.
 | `platform/` | 3 | device, memory, GPU lane |
 | `vision/` | 3 | the in-engine image encoder and its registry |
 | `tests/model/` | 5 | this unit's GDN, arena and draft tests |
-| `tests/kernels/` | 8 | shared kernel tests |
+| `tests/kernels/` | 11 | shared kernel tests |
 | `tests/attention/` | 4 | shared attention tests |
-| `tests/host/` | 6 | shared host tests and benches |
+| `tests/host/` | 7 | shared host tests and benches |
 
 `BUILD.txt` lists the 22 compiled sources. It is the authoritative source list;
 `CMakeLists.txt` repeats it for a manual configure and is not added by the parent.
@@ -41,8 +41,9 @@ name.
 | `qwen35.hpp` | unit header, public face | `model/qwen35.cpp:3`, `runtime/engine.cpp:12` |
 | `model/qwen35.cpp` | unit source | the unit target |
 | `model/q35_scratch_arena.hpp` | per-token scratch arena | `model/qwen35.cpp:5`, `tests/model/q35_scratch_arena_test.cpp` |
+| `model/metadata_gates.hpp` | the metadata keys that decide a run: declared context, absent nextn, the draft-only file shape, absent rope width, missing token table, stop ids | `model/qwen35.cpp:6`, `runtime/engine.cpp`, `runtime/main.cpp`, `tests/host/metadata_gates_test.cpp`, `tests/host/draft_file_gate_test.cpp` |
 | `model/gdn_mma_control.hpp` | GDN MMA opt-in control | `qwen35.hpp:11` |
-| `kernels/gdn_mma.hpp` | alias over `strata/kernels/gdn_mma.hpp` | `model/qwen35.cpp` under `STRATA_POLY_GDN_MMA`, `kernels/kernels.cu` |
+| `kernels/gdn_mma.hpp` | alias over `hyper/kernels/gdn_mma.hpp` | `model/qwen35.cpp` under `HYPER_GDN_MMA`, `kernels/kernels.cu` |
 
 `tests/model/gdn_mma_test.cu`, `tests/model/gdn_mma_control_test.cpp` and
 `tests/model/gdn_mma_state_test.cpp` are this unit's GDN tests.
@@ -74,6 +75,7 @@ Flint's sink logits; it pins no Qwen3.6 trait.
 | `kernels/kernels.cu` | `head_norm_rope`, `conv4_silu`, `gdn_step`, the stores, `route_rows` and the rest |
 | `kernels/fwht.cu` | the KV head's Hadamard transform |
 | `kernels/mmq.cu`, `kernels/mmq.hpp` | llama.cpp's quantized matrix products for the prompt path |
+| `kernels/mmq_gate.hpp` | the one gate a batched expert product passes before the tile kernels (header-only) |
 | `kernels/mmq_nvfp4.cu`, `kernels/mmq_nvfp4_halves.cu` | the NVFP4 prompt products, W4A8 and the halves lane |
 | `kernels/native_mmvq.cu` | the card's own matrix-vector products |
 | `kernels/q8_1_il.cuh`, `kernels/s26_tsum.cuh`, `kernels/slots.cuh` | the interleaved q8_1 copy, the batched warp sums, the slots launch layout |
@@ -129,8 +131,8 @@ local to the copy; the parent builds the copy through `src/hyper/shell/gen/qwen3
 
 `kernels/kernels.cu`, `kernels/fwht.cu`, `kernels/mmq*.cu` and
 `attention/fattn.cu` are copies of the shared CUDA primitives. In the current
-milestone the parent compiles each once, in `strata_poly_engine` and
-`strata_poly_mmq`; `CMakeLists.txt` here is inert.
+milestone the parent compiles each once, in `hyper_engine` and
+`hyper_mmq`; `CMakeLists.txt` here is inert.
 
 ## 7. Tests and benches present
 
@@ -146,6 +148,8 @@ milestone the parent compiles each once, in `strata_poly_engine` and
 | `tests/attention/sink_attend_test.cu` | shared check of Flint's sink attention |
 | `tests/attention/attend_test.cu`, `fattn_test.cu`, `fdec128_test.cu` | shared attention |
 | `tests/kernels/fwht_test.cu`, `gemm_small_test.cu`, `mmq_tiles_test.cu`, `mxfp4_test.cu` | shared kernels |
+| `tests/kernels/iq1_s_test.cu` | IQ1_S (19): dequant and product against ggml's row decode, plus slots parity |
+| `tests/kernels/mmq_gate_test.cpp` | the batch gate before the tile kernels (`kernels/mmq_gate.hpp`) |
 | `tests/kernels/kv_q8_test.cpp`, `store_rot_test.cu`, `norm_q8_test.cu` | shared KV and norm |
 | `tests/kernels/route_test.cu`, `tests/host/expert_parity.cpp` | shared MoE routing |
 | `tests/host/conversations_test.cpp`, `guesses_test.cpp` | shared store and drafter |
@@ -160,8 +164,8 @@ milestone the parent compiles each once, in `strata_poly_engine` and
   `runtime/engine.hpp`, `kernels/kernels.cu`, `attention/fattn.cu`,
   `runtime/main.cpp`, and a few tests. They are prose, not code paths.
 - The staging switches that still run are read by `runtime/engine.cpp` under the
-  family-neutral names `STRATA_STAGE_INFO` at 8057, `STRATA_STAGE_LOG` at 8105
-  and `STRATA_STAGE_GROUP_MAX` at 8179 and 8183. They are inert for a
+  family-neutral names `HYPER_STAGE_INFO` at 8057, `HYPER_STAGE_LOG` at 8105
+  and `HYPER_STAGE_GROUP_MAX` at 8179 and 8183. They are inert for a
   one-family build but still read the environment.
 - `vision/vision.cpp` no longer dispatches an Inkling projector type; the Qwen
   MLP/VL cases remain.

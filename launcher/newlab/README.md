@@ -29,7 +29,8 @@ page, service and task. A page change is done when its render test passes at eve
 ```
 hyperlab/
   __main__.py              starts the app
-  app.py                   shell only: rail, tab bar, hint bar, page host, global keys
+  app.py                   the HyperLab app: compose, mount, keys, delegate
+  shell/                   one owner per concern: chrome, navigation, lifecycle, commands
   keymap.py                the one key map: bindings, hints and help rows
   termtheme.py             the boot probe: is the terminal background light?
   catalog.py               read-only data layer: paths, models, build, settings, logs
@@ -56,8 +57,8 @@ Rules:
 1. Make `pages/<name>/page.py` with a class that extends `LabPage` and sets `PAGE_NAME` and
    `BINDINGS = keymap.page_bindings("<name>")`.
 2. Export the class from `pages/__init__.py`.
-3. Add a row to `_PAGE_ORDER` in `app.py`: key, glyph, name, module, class, optional. Settings is
-   separate and stays pinned last.
+3. Add a row to `_PAGE_ORDER` in `hyperlab/shell/navigation.py`: key, glyph, name, module, class,
+   optional. Settings is separate and stays pinned last.
 4. Add the key rows to `SCREEN_KEYS` and the title to `SCREEN_TITLES` in `keymap.py`. A page never
    binds a key in `RESERVED_APP_KEYS`; the one documented exception is listed in `SOFT_SHADOWS`.
 5. Add `tests/test_<name>_page.py` and include the page in the structure and responsive tests.

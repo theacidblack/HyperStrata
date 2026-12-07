@@ -6,7 +6,7 @@
 // unit's own file (owner decision 2026-12-04); it is not the inherited Flash-Next PLE or MTP code.
 #pragma once
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 
 #if defined(__CUDACC__)
 #define QWEN4_MTP_HD __host__ __device__
@@ -42,4 +42,4 @@ inline void mtp_pack_ref(const float* en, const float* hn, float* cat, int e, in
 }
 #endif
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

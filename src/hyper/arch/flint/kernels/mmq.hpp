@@ -7,11 +7,22 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
-namespace strata::poly {
+namespace hyper {
 
 class Mmq {
 public:
+    /// No tile of the build's table passed the J_best test (mmq.cuh's mul_mat_q_switch_J) for this matrix on the
+    /// card currently selected.  mul_mat_q_case ends in GGML_ABORT there; mul() throws this instead, so the caller
+    /// takes its native_mmvq path (engine.cpp's lin_raw) or reports the matrix by name.
+    struct NoTile : std::runtime_error {
+        NoTile(int type, int64_t rows, int64_t cols)
+            : std::runtime_error("mmq: no tile for a " + std::to_string(rows) + "x" + std::to_string(cols) +
+                                 " matrix of ggml type " + std::to_string(type) + " on this card") {}
+    };
+
     Mmq();
     ~Mmq();
     Mmq(const Mmq&) = delete;
@@ -19,6 +30,10 @@ public:
 
     /// This build multiplies ggml_type, and the card has a tile for a matrix of [w_rows, w_cols] of it.
     static bool fits(int ggml_type, int64_t w_rows, int64_t w_cols);
+    /// The J mul_mat_q_case's own loop would pick on a card of `cc` with `smpbo` bytes of shared memory, 0 when none
+    /// fits.  Pure host arithmetic over ggml-cuda's tile tables: it is the same test as that loop (mmq.cuh), so 0
+    /// here is exactly the GGML_ABORT there.  NVFP4's special paths are not covered (fits() is); see Mmq::mul.
+    static int tile_J(int ggml_type, int64_t w_rows, int64_t w_cols, int cc, size_t smpbo);
     /// Bytes of `rows` rows of `cols` values as quantize() writes them.
     static size_t q8_bytes(int64_t rows, int64_t cols);
     /// quantize() keeps the rows' block sums in halves for a matrix of ggml_type (guard_half_sums()).
@@ -47,4 +62,4 @@ private:
     void* ctx_ = nullptr;   ///< llama.cpp's launch context: a small scratch pool
 };
 
-}  // namespace strata::poly
+}  // namespace hyper

@@ -17,10 +17,10 @@ function Find-OldLab([string]$path) {
         (Join-Path $base "../hyper-lab"),
         (Join-Path $base "launcher"),
         (Join-Path $base "HyperStrata-data"),
-        (Join-Path $base "PolyStrata-data"),
-        (Join-Path $base "Strata-data"),
+        (Join-Path $base "Hyper-data"),
+        (Join-Path $base "Hyper-data"),
         (Join-Path $base "../HyperStrata-data"),
-        (Join-Path $base "../PolyStrata-data")
+        (Join-Path $base "../Hyper-data")
     )
     foreach ($d in $dirs) {
         $f = Join-Path $d "models.json"

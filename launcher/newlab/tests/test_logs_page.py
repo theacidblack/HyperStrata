@@ -470,7 +470,7 @@ def test_delete_after_a_click_asks_before_it_unlinks(tmp_path: Path) -> None:
 def test_opening_the_list_reads_peaks_only_for_the_rows_on_screen(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import hyperlab.screens.logs.panels.log_list.panel as list_panel
+    import hyperlab.pages.logs.panels.log_list.panel as list_panel
 
     calls: list[Path] = []
     original = list_panel.log_peaks

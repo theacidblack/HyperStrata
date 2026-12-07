@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace strata::poly {
+namespace hyper {
 
 class Mmq {
 public:
@@ -47,4 +47,4 @@ private:
     void* ctx_ = nullptr;   ///< llama.cpp's launch context: a small scratch pool
 };
 
-}  // namespace strata::poly
+}  // namespace hyper

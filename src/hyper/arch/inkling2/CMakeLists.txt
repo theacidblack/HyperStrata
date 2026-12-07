@@ -6,7 +6,7 @@
 # under src/hyper/shell/gen/inkling2/; the parent compiles the wrappers and adds
 # this folder as the only engine include root.
 #
-# The earlier GLOB-and-exclude target (hs_inkling2_unit) described the old flat
+# The earlier GLOB-and-exclude target (hyper_inkling2_unit) described the old flat
 # tree: root *.cpp and *.cu, with the shared mmq, fattn, kernels and fwht copies
 # excluded. The module tree (runtime/, model/, kernels/, platform/, experts/,
 # cache/, drafter/, vision/, tests/) no longer matches that description. No parent

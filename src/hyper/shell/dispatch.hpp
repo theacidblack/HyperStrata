@@ -7,7 +7,7 @@
 
 #include <string>
 
-namespace strata::shell {
+namespace hyper::shell {
 
 /// The container that runs `arch`, or nullptr when no engine claims it. Both the GGUF
 /// architecture strings and the short container names are accepted, so --arch qwen35
@@ -22,4 +22,4 @@ inline const char* family_for(const std::string& arch) {
     return nullptr;
 }
 
-}  // namespace strata::shell
+}  // namespace hyper::shell

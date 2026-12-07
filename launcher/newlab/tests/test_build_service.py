@@ -758,7 +758,7 @@ def test_pictures_use_the_old_pages_words(tmp_path: Path) -> None:
 
             vision = paths.dev_root / "build-vision" / "bin" / "Release"
             vision.mkdir(parents=True)
-            (vision / "strata-vision.exe").write_bytes(b"vision")
+            (vision / "hyper-vision.exe").write_bytes(b"vision")
             page.reload()
             await pilot.pause()
             assert panel.full_values["engine-pictures"] == "ready"
@@ -1049,7 +1049,7 @@ def test_the_reader_returns_when_a_grandchild_holds_the_pipe() -> None:
         def __next__(self):
             if not self.done:
                 self.done = True
-                return "strata-vision.vcxproj -> bin\\Release\\strata-vision.exe\n"
+                return "hyper-vision.vcxproj -> bin\\Release\\hyper-vision.exe\n"
             time.sleep(60)  # a grandchild holding the write end of the pipe
             raise StopIteration
 
@@ -1067,7 +1067,7 @@ def test_the_reader_returns_when_a_grandchild_holds_the_pipe() -> None:
     seen: list[str] = []
     started = time.monotonic()
     _drain(ExitedProcess(), seen.append, grace=0.05)
-    assert seen == ["strata-vision.vcxproj -> bin\\Release\\strata-vision.exe"]
+    assert seen == ["hyper-vision.vcxproj -> bin\\Release\\hyper-vision.exe"]
     # Generous ceiling: the point is that it returns at all, not the timing.
     assert time.monotonic() - started < 5.0
 
@@ -1149,7 +1149,7 @@ def test_the_pictures_stage_installs_over_an_existing_vision_binary(
     (llama / "CMakeLists.txt").write_text("", encoding="utf-8")
     built = paths.dev_root / "build-vision" / "bin" / "Release"
     built.mkdir(parents=True)
-    (built / "strata-vision.exe").write_bytes(b"new vision")
+    (built / "hyper-vision.exe").write_bytes(b"new vision")
     paths.engine_file.parent.mkdir(parents=True)
     target = paths.engine_file.parent / "hyper-vision.exe"
     target.write_bytes(b"old vision")
@@ -1361,7 +1361,7 @@ def test_a_build_log_that_cannot_be_written_is_reported(tmp_path: Path) -> None:
 
 
 def test_the_picture_encoder_takes_the_host_file_name(tmp_path: Path) -> None:
-    """On Linux the encoder is `strata-vision` and installs as `hyper-vision`."""
+    """On Linux the encoder is `hyper-vision` and installs as `hyper-vision`."""
     from types import SimpleNamespace
 
     lab = SimpleNamespace(
@@ -1375,7 +1375,7 @@ def test_the_picture_encoder_takes_the_host_file_name(tmp_path: Path) -> None:
     (llama / "CMakeLists.txt").write_text("x", encoding="utf-8")
     folder = tmp_path / "build-vision"
     folder.mkdir()
-    (folder / "strata-vision").write_bytes(b"encoder")
+    (folder / "hyper-vision").write_bytes(b"encoder")
 
     class Runner:
         def run(self, argv, log, **kwargs):  # noqa: ANN001

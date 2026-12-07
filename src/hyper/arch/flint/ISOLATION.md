@@ -5,16 +5,16 @@ by module. Paths are relative to this folder.
 
 Summary: the family table, factory, vision table and CLI are trimmed to Flint.
 No include names another family's unit header. Includes that leave the folder are
-the live shared `strata/...` headers (resolved in the parent's `include`), the
+the live shared `hyper/...` headers (resolved in the parent's `include`), the
 CUDA toolkit, the pinned llama.cpp tree. Every other-family name left is prose or `--help`
-text; the stage switches are now family-neutral `STRATA_*` reads.
+text; the stage switches are now family-neutral `HYPER_*` reads.
 
 ## 1. Includes that leave this folder
 
 | class | where it resolves |
 | --- | --- |
-| quoted `strata/...` | live parent include tree, `include\strata\...` |
-| `<strata/platform/cpu_relax.hpp>` | live parent include tree, `include\strata\platform\cpu_relax.hpp` |
+| quoted `hyper/...` | live parent include tree, `include\hyper\...` |
+| `<hyper/platform/cpu_relax.hpp>` | live parent include tree, `include\hyper\platform\cpu_relax.hpp` |
 | `ggml.h`, `ggml-cpu.h`, `gguf.h`, `llama.h`, `clip*.h`, `mtmd-*.h` | pinned llama.cpp checkout |
 | `common.cuh`, `mmq.cuh`, `mma.cuh`, `cp-async.cuh`, `fattn-*.cuh`, `quantize.cuh` | pinned llama.cpp checkout |
 | `src/kernels/cuda/gdn_mma.cuh` | `tests/kernels/gdn_mma_test.cu:5` |
@@ -35,13 +35,13 @@ handler. It stores one atomic flag.
 ## 4. Other-family names in shared files
 
 Comments and `--help` text still name other families; the stage environment reads
-are now family-neutral `STRATA_*` names.
+are now family-neutral `HYPER_*` names.
 
 | file | lines | kind |
 | --- | ---: | --- |
 | `runtime/engine.hpp` | 3 | comments (file provenance, Inkling-only flags, arch list) |
 | `runtime/engine.cpp` | 4 | comments |
-| `kernels/mmq_nvfp4_halves.cu` | 4 | comments and family-neutral `STRATA_NVFP4_HALVES` |
+| `kernels/mmq_nvfp4_halves.cu` | 4 | comments and family-neutral `HYPER_NVFP4_HALVES` |
 | `tests/kernels/fattn_test.cu` | 3 | comments |
 | `runtime/main.cpp` | 3 | header comment at line 1, and `--help` for `--attn-requant` and `--loop-bf16` at 2018, 2022 |
 | `runtime/halves_policy.hpp` | 2 | comments |
@@ -59,13 +59,13 @@ From this folder's `CMakeLists.txt` (inert until the parent adds it):
 
 | library | what |
 | --- | --- |
-| `strata_poly_mmq` | shared quantized matmul / MMA |
-| `strata_kernels` | shared kernels |
-| `strata_spec` | draft support |
+| `hyper_mmq` | shared quantized matmul / MMA |
+| `hyper_kernels` | shared kernels |
+| `hyper_spec` | draft support |
 | `ggml-cpu`, `ggml-base` | pinned llama.cpp |
 | `Threads::Threads` | host threads |
 | `mtmd`, `llama` | only when those targets exist |
 
 The target compiles `.cpp` only; every `.cu` comes from the parent's
-`strata_poly_engine` and `strata_poly_mmq`. The live `strata/...` headers resolve in the parent's
+`hyper_engine` and `hyper_mmq`. The live `hyper/...` headers resolve in the parent's
 `include` tree.

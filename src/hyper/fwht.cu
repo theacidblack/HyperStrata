@@ -1,4 +1,4 @@
-// src/hyper/fwht.cu - see include/strata/hyper/fwht.hpp.
+// src/hyper/fwht.cu - see include/hyper/hyper/fwht.hpp.
 //
 // One block per row, N threads.  The butterfly is the Sylvester construction the reference
 // (src/kernels/cuda/kv_q4.cu) uses: stage h pairs index i with i ^ h, the low half sums, the high
@@ -6,14 +6,14 @@
 // transform squares to N*I, the normalized one is its own inverse, which is what lets the same call
 // rotate the query and un-rotate the output.
 
-#include "strata/hyper/fwht.hpp"
+#include "hyper/hyper/fwht.hpp"
 
 #include <cuda_runtime.h>
 
 #include <stdexcept>
 #include <string>
 
-namespace strata::poly {
+namespace hyper {
 namespace {
 
 template <int N>
@@ -53,4 +53,4 @@ void fwht_rows(float* x, int rows, int width, void* stream) {
     check(cudaGetLastError(), "fwht_rows");
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

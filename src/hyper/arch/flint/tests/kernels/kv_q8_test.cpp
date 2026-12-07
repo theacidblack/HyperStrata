@@ -6,8 +6,8 @@
 //      which pins codes[row*n + blk*32 + j] and scales[row*(n/32) + blk];
 //   3. store_q8_at with a ring: two rows written from a device `at` land at (*at + r) % ring and equal what plain
 //      store_q8 writes from the same position.
-// Exit 0 prints "poly_kv_q8_test: PASS"; any failed assertion prints the offending index and values and exits 1.
-#include "strata/hyper/kernels.hpp"
+// Exit 0 prints "hyper_kv_q8_test: PASS"; any failed assertion prints the offending index and values and exits 1.
+#include "hyper/hyper/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -24,7 +24,7 @@ namespace {
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "poly_kv_q8_test: %s: %s\n", what, cudaGetErrorString(e));
+        std::fprintf(stderr, "hyper_kv_q8_test: %s: %s\n", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -65,7 +65,7 @@ void round_trip(int rows, int n, std::mt19937& rng, int& fails, long& values) {
 
     Dev dx(x.size() * sizeof(float)), dcodes((size_t) rows * n), dscales((size_t) rows * nb * sizeof(uint16_t));
     ck(cudaMemcpy(dx.as<float>(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "upload x");
-    strata::poly::store_q8(dx.as<float>(), dcodes.as<int8_t>(), dscales.as<uint16_t>(), n, 0, rows, nullptr);
+    hyper::store_q8(dx.as<float>(), dcodes.as<int8_t>(), dscales.as<uint16_t>(), n, 0, rows, nullptr);
     ck(cudaGetLastError(), "store_q8 launch");
     ck(cudaStreamSynchronize(nullptr), "store_q8 sync");
 
@@ -88,7 +88,7 @@ void round_trip(int rows, int n, std::mt19937& rng, int& fails, long& values) {
                 ++values;
                 if (!(std::fabs(got - x[i]) <= tol)) {
                     std::fprintf(stderr,
-                                 "poly_kv_q8_test: round-trip: n=%d rows=%d value [%d,%d,%d] x=%.9g got=%.9g "
+                                 "hyper_kv_q8_test: round-trip: n=%d rows=%d value [%d,%d,%d] x=%.9g got=%.9g "
                                  "d=%.9g err=%.9g tol=%.9g\n",
                                  n, rows, r, b, j, (double) x[i], (double) got, (double) d,
                                  (double) std::fabs(got - x[i]), (double) tol);
@@ -126,7 +126,7 @@ void byte_layout(int rows, int n, std::mt19937& rng, int& fails, long& values) {
 
     Dev dx(x.size() * sizeof(float)), dcodes((size_t) rows * n), dscales((size_t) rows * nb * sizeof(uint16_t));
     ck(cudaMemcpy(dx.as<float>(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "upload x");
-    strata::poly::store_q8(dx.as<float>(), dcodes.as<int8_t>(), dscales.as<uint16_t>(), n, 0, rows, nullptr);
+    hyper::store_q8(dx.as<float>(), dcodes.as<int8_t>(), dscales.as<uint16_t>(), n, 0, rows, nullptr);
     ck(cudaGetLastError(), "store_q8 launch");
     ck(cudaStreamSynchronize(nullptr), "store_q8 sync");
 
@@ -141,7 +141,7 @@ void byte_layout(int rows, int n, std::mt19937& rng, int& fails, long& values) {
         while (i < codes.size() && ecodes[i] == codes[i]) ++i;
         const int r = (int) (i / n), rem = (int) (i % n);
         std::fprintf(stderr,
-                     "poly_kv_q8_test: byte layout: codes differ at row=%d blk=%d j=%d: host=%d device=%d (n=%d "
+                     "hyper_kv_q8_test: byte layout: codes differ at row=%d blk=%d j=%d: host=%d device=%d (n=%d "
                      "rows=%d)\n",
                      r, rem / 32, rem % 32, (int) ecodes[i], (int) codes[i], n, rows);
         ++fails;
@@ -152,7 +152,7 @@ void byte_layout(int rows, int n, std::mt19937& rng, int& fails, long& values) {
         while (i < scales.size() && escales[i] == scales[i]) ++i;
         const int r = (int) (i / nb), b = (int) (i % nb);
         std::fprintf(stderr,
-                     "poly_kv_q8_test: byte layout: scales differ at row=%d blk=%d: host=0x%04x device=0x%04x "
+                     "hyper_kv_q8_test: byte layout: scales differ at row=%d blk=%d: host=0x%04x device=0x%04x "
                      "(n=%d rows=%d)\n",
                      r, b, (unsigned) escales[i], (unsigned) scales[i], n, rows);
         ++fails;
@@ -172,13 +172,13 @@ void ring_test(std::mt19937& rng, int& fails, long& values) {
     ck(cudaMemcpy(d_at.p, &at_val, sizeof(at_val), cudaMemcpyHostToDevice), "upload at");
 
     Dev rcodes((size_t) ring * n), rscales((size_t) ring * nb * sizeof(uint16_t));
-    strata::poly::store_q8_at(dx.as<float>(), rcodes.as<int8_t>(), rscales.as<uint16_t>(), n, d_at.as<long long>(),
+    hyper::store_q8_at(dx.as<float>(), rcodes.as<int8_t>(), rscales.as<uint16_t>(), n, d_at.as<long long>(),
                               rows, ring, nullptr);
     ck(cudaGetLastError(), "store_q8_at launch");
     ck(cudaStreamSynchronize(nullptr), "store_q8_at sync");
 
     Dev pcodes((size_t) (at_val + rows) * n), pscales((size_t) (at_val + rows) * nb * sizeof(uint16_t));
-    strata::poly::store_q8(dx.as<float>(), pcodes.as<int8_t>(), pscales.as<uint16_t>(), n, at_val, rows, nullptr);
+    hyper::store_q8(dx.as<float>(), pcodes.as<int8_t>(), pscales.as<uint16_t>(), n, at_val, rows, nullptr);
     ck(cudaGetLastError(), "store_q8 launch");
     ck(cudaStreamSynchronize(nullptr), "store_q8 sync");
 
@@ -199,7 +199,7 @@ void ring_test(std::mt19937& rng, int& fails, long& values) {
             size_t i = 0;
             while (i < (size_t) n && rcode[rr * n + i] == pcode[pr * n + i]) ++i;
             std::fprintf(stderr,
-                         "poly_kv_q8_test: ring: row %d at %zu != plain row %zu: code [%zu] ring=%d plain=%d\n",
+                         "hyper_kv_q8_test: ring: row %d at %zu != plain row %zu: code [%zu] ring=%d plain=%d\n",
                          r, rr, pr, i, (int) rcode[rr * n + i], (int) pcode[pr * n + i]);
             ++fails;
         }
@@ -208,7 +208,7 @@ void ring_test(std::mt19937& rng, int& fails, long& values) {
             size_t i = 0;
             while (i < (size_t) nb && rscale[rr * nb + i] == pscale[pr * nb + i]) ++i;
             std::fprintf(stderr,
-                         "poly_kv_q8_test: ring: row %d at %zu != plain row %zu: scale [%zu] ring=0x%04x "
+                         "hyper_kv_q8_test: ring: row %d at %zu != plain row %zu: scale [%zu] ring=0x%04x "
                          "plain=0x%04x\n",
                          r, rr, pr, i, (unsigned) rscale[rr * nb + i], (unsigned) pscale[pr * nb + i]);
             ++fails;
@@ -239,9 +239,9 @@ int main() {
     ring_test(rng, fails, values);
 
     if (fails) {
-        std::fprintf(stderr, "poly_kv_q8_test: FAIL: %d failed assertion(s)\n", fails);
+        std::fprintf(stderr, "hyper_kv_q8_test: FAIL: %d failed assertion(s)\n", fails);
         return 1;
     }
-    std::printf("poly_kv_q8_test: PASS (%ld values checked)\n", values);
+    std::printf("hyper_kv_q8_test: PASS (%ld values checked)\n", values);
     return 0;
 }

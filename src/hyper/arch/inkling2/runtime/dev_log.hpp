@@ -1,7 +1,7 @@
 // src/hyper/arch/inkling2/runtime/dev_log.hpp - the developer metrics line: one line a request and one a run, every
 // counter the engine already holds, so a single run answers "where did the time go".
 //
-// Off by default.  STRATA_DEV_LOG=1 (or on/true, any case) turns it on; 0, false, an empty value
+// Off by default.  HYPER_DEV_LOG=1 (or on/true, any case) turns it on; 0, false, an empty value
 // or no value at all leave it off.  Nothing here touches CUDA or reads a model: the caller fills
 // the struct from counters it already has, and the formatters only print.
 #pragma once
@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace strata::poly {
+namespace hyper {
 
 /// One finished request, as main.cpp saw it.  Every number comes from a counter that already
 /// existed at that point; this struct adds no clock of its own.
@@ -18,7 +18,7 @@ struct DevRequest {
     long long request = 0;
     long long position = 0;
     int context_max = 0;
-    // The prompt and the answer, as the "strata serve:" line counts them.
+    // The prompt and the answer, as the "hyper serve:" line counts them.
     long long asked = 0;
     long long reused = 0;
     long long read = 0;
@@ -126,7 +126,7 @@ struct DevRun {
     long long ram_hold_mib = 0;
 };
 
-/// True only for STRATA_DEV_LOG=1, =on or =true (any case).  Unset, empty, 0, false: off.
+/// True only for HYPER_DEV_LOG=1, =on or =true (any case).  Unset, empty, 0, false: off.
 bool dev_log_enabled();
 
 /// The short KV format name the dev line prints: q4_0, q8_0, f16, int8, int8k, auto.
@@ -139,4 +139,4 @@ std::string dev_request_line(const DevRequest& r);
 /// "DEV run requests=..." the same shape for the run's totals, with TTFT's median.
 std::string dev_run_line(const DevRun& r);
 
-}  // namespace strata::poly
+}  // namespace hyper

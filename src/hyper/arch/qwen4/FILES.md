@@ -176,6 +176,10 @@ not a forwarding stub.
 
 ## Tests, benches and tools
 
+Wave 2026-12-07b added three files after the totals above were counted: `kernels/mmq_tile.hpp`
+(the MMQ tile rule), `tests/kernels/iq1s_parity_test.cu` and `tests/kernels/mmq_tile_test.cpp`.
+Both tests need a parent target; neither is registered yet.
+
 | path | bytes | role |
 | --- | ---: | --- |
 | `tests/model/qwen4_attend_mask_test.cu` | 22,885 | live: `qwen4_attend_mask_test` |
@@ -198,11 +202,11 @@ not a forwarding stub.
 | `tests/host/conversations_test.cpp` | 25,431 | live: `glm_conversations_test` |
 | `tests/host/draft_race_test.cpp` | 4,763 | orphan: no target |
 | `tests/host/gdn_mma_control_test.cpp` | 2,782 | dead copy: parent builds `src/hyper/gdn_mma_control_test.cpp` |
-| `tests/host/guesses_test.cpp` | 9,997 | live: `poly_guesses_test` |
-| `tests/host/stage_copy_test.cpp` | 7,237 | live: `poly_stream_stage_test` |
-| `tests/host/workers_test.cpp` | 1,549 | live: `poly_workers_test` |
-| `tests/tools/draft_cpu_bench.cpp` | 16,141 | live: `poly_draft_cpu_bench` |
-| `tests/tools/expert_parity.cpp` | 16,765 | live: `poly_expert_parity` |
+| `tests/host/guesses_test.cpp` | 9,997 | live: `hyper_guesses_test` |
+| `tests/host/stage_copy_test.cpp` | 7,237 | live: `hyper_stream_stage_test` |
+| `tests/host/workers_test.cpp` | 1,549 | live: `hyper_workers_test` |
+| `tests/tools/draft_cpu_bench.cpp` | 16,141 | live: `hyper_draft_cpu_bench` |
+| `tests/tools/expert_parity.cpp` | 16,765 | live: `hyper_expert_parity` |
 | `tests/tools/gdn_mma_state_test.cpp` | 4,799 | orphan: no target |
 
 10 live, 14 dead copies of `src/hyper/*` tests, 2 orphans (26 total).
@@ -222,7 +226,7 @@ the parent builds through the generated wrappers).
 
 ## Note on `tests/kernels/mxfp4_test.cu`
 
-Registered as `poly_mxfp4_test` from the flat `src/hyper/` copy. It tests
-the generic MXFP4 (type 39) product in `strata::kernels::native_mmvq()`
+Registered as `hyper_mxfp4_test` from the flat `src/hyper/` copy. It tests
+the generic MXFP4 (type 39) product in `hyper::kernels::native_mmvq()`
 against ggml's dequantizer. It names no Qwen4 symbol, so it stays a shared
 kernel test, not a unit test.

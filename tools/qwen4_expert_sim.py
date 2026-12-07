@@ -26,7 +26,7 @@ speed is tokens a second at the trace's own step rate.
 POLICIES.
   classic    one decayed use count a layer, admit a newcomer only when its score clears 1.25x the
              victim's (the engine's margin), victim is the least-used resident not used now.
-  adaptive   the three-track value of include/strata/core/expert_policy.hpp: fast half-life 16,
+  adaptive   the three-track value of include/hyper/core/expert_policy.hpp: fast half-life 16,
              medium 128..4096, slow 4096, weights .35/.35/.15, smoothstep warmth, evict multiplier
              0.85..1.30, imminent-reuse guard, Least-Stale protection.  No partner table or saved
              profile, because the trace carries neither.

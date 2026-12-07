@@ -78,4 +78,4 @@ def test_the_fallback_is_the_old_profile_folder() -> None:
     ) == Path(r"C:\Users\me\AppData\Local") / "HyperStrata" / "venv"
     assert platform.venv_fallback_dir(
         platform.LINUX, {"XDG_DATA_HOME": "/data"}
-    ) == Path("/data/hyperstrata/venv")
+    ) == Path("/data/hyperhyper/venv")

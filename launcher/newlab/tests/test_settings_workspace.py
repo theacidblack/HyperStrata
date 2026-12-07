@@ -393,7 +393,7 @@ def test_an_unreadable_topology_keeps_pinning_off(lab: catalog.LabPaths) -> None
 
 
 @pytest.mark.slow
-def test_the_paths_form_keeps_a_refused_value_on_screen(tmp_path: Path, lab: catalog.LabPaths) -> None:
+def test_the_pathyper_form_keeps_a_refused_value_on_screen(tmp_path: Path, lab: catalog.LabPaths) -> None:
     write_settings(lab)
     page = SettingsPage(
         store_module.SettingsStore(lab),

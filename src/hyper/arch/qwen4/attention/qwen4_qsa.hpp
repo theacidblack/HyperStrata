@@ -36,7 +36,7 @@
 #include <cstdlib>
 #include <string>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 
 #if defined(__CUDACC__)
 #define QSA_HD __host__ __device__
@@ -94,17 +94,17 @@ inline constexpr bool qsa_mask_runs(int qsa_mode, long long max_context) {
 /// Whether one row's attention selects by the indexer.  A trunk row follows the rule its mode and length set.  A
 /// row of block 40, the MTP drafter, follows the same rule: its reference layer is a QSA layer (kQsaCacheLayers
 /// counts it), so a draft above kQsaSparseAbove selects the top blocks, not the whole prefix.  The positioned
-/// control STRATA_QWEN4_MTP_QSA=0 keeps the drafter dense, which is what it ran before 2026-12-05.
+/// control HYPER_QWEN4_MTP_QSA=0 keeps the drafter dense, which is what it ran before 2026-12-05.
 inline bool qsa_selection_runs(bool mtp_row, long long end, int qsa_mode, bool pool, bool mtp_qsa) {
     if (qsa_mode == 0 || !pool) return false;
     if (mtp_row && !mtp_qsa) return false;
     return qsa_mode >= 2 || end > kQsaSparseAbove;
 }
 
-/// The drafter's selection, from the environment, read once.  Default on; STRATA_QWEN4_MTP_QSA=0 is the control.
+/// The drafter's selection, from the environment, read once.  Default on; HYPER_QWEN4_MTP_QSA=0 is the control.
 inline bool mtp_qsa_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_QWEN4_MTP_QSA");
+        const char* v = std::getenv("HYPER_QWEN4_MTP_QSA");
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
@@ -262,12 +262,12 @@ void qsa_pool_f16(const uint16_t* cache, size_t pooled_off, int ratio, int rotar
 /// the row's block chunk, so the card is filled instead of one CTA reducing one dot at a time through the shared
 /// tree.  The per-dot accumulation order is unchanged, so the scores are bit-identical across the arms.
 ///
-/// STRATA_QWEN4_QSA_SPLIT selects the A/B arm and is read once, on the first call:
+/// HYPER_QWEN4_QSA_SPLIT selects the A/B arm and is read once, on the first call:
 ///   unset    a warp a row above 8 rows, the window kernel at or below (the default)
 ///   0        the oldest one-CTA-a-row grid
 ///   1        the key-stationary kernel for more than one row, the split row grid for one row
-///   other    the split row grid (STRATA_QWEN4_QSA_SPLIT=2, the arm before the warp kernel)
-/// STRATA_QWEN4_QSA_ROWSCORE=0 keeps a decode window on the split row grid, so the two run on one binary.
+///   other    the split row grid (HYPER_QWEN4_QSA_SPLIT=2, the arm before the warp kernel)
+/// HYPER_QWEN4_QSA_ROWSCORE=0 keeps a decode window on the split row grid, so the two run on one binary.
 /// All the arms write the same bytes for the same inputs; only the CTA mapping and loop nesting differ.
 void qsa_score_f16(const float* q_heads, const uint16_t* pooled, float* score, int score_stride, int rows,
                    int64_t pos0, int n_blocks, float scale, void* stream, const long long* at = nullptr);
@@ -291,11 +291,11 @@ void qsa_score_fmt(const float* q_heads, const void* pooled, float* score, int s
 /// The kernel a qsa_score_f16 call of `rows` rows takes.  The dispatch below and the score test both read this
 /// decision, so a test pins the arm that a decode step really runs and the two can never drift.
 ///   kQsaScoreSplitRow   the row-split shared-tree kernel, a CTA a row with the blocks split across the grid
-///   kQsaScoreOneCta     the same kernel with one CTA a row (STRATA_QWEN4_QSA_SPLIT=0)
+///   kQsaScoreOneCta     the same kernel with one CTA a row (HYPER_QWEN4_QSA_SPLIT=0)
 ///   kQsaScoreWarpRow    the warp kernel, one warp a row (a prompt batch's default, above 8 rows)
-///   kQsaScoreKeystat    the key-stationary kernel, a CTA a (row tile, block chunk) (STRATA_QWEN4_QSA_SPLIT=1)
+///   kQsaScoreKeystat    the key-stationary kernel, a CTA a (row tile, block chunk) (HYPER_QWEN4_QSA_SPLIT=1)
 ///   kQsaScoreWarpBlocks the window kernel, one CTA a row and its four warps on quarters of the row's blocks (a
-///                       decode window's default, 1..8 rows; STRATA_QWEN4_QSA_ROWSCORE=0 restores the split row grid)
+///                       decode window's default, 1..8 rows; HYPER_QWEN4_QSA_ROWSCORE=0 restores the split row grid)
 enum QsaScoreArm {
     kQsaScoreSplitRow = 0,
     kQsaScoreOneCta = 1,
@@ -380,4 +380,4 @@ bool qsa_select_gpu(const float* d_score, int n_complete, int64_t pos, QsaSelect
                     const QsaSelectWorkspace* ws, int ratio = kQsaRatio, int n_top = kQsaTopBlocks,
                     void* stream = nullptr);
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

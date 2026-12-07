@@ -28,7 +28,7 @@ from typing import Callable, Sequence
 from .. import plan, platform
 
 DEFAULT_DISTRO = "Ubuntu-24.04"
-REMOTE_DIR = "~/src/hyperstrata"
+REMOTE_DIR = "~/src/hyperhyper"
 UI_WORD = "linux (wsl)"
 ARTIFACT_DIR = "build/dist/linux-x64"
 # Anchored to the repository root for the build folders, and to a path
@@ -222,7 +222,7 @@ def build_commands(
     arch = str(lanes or "auto")
     configure = (
         f"cd {REMOTE_DIR} && cmake -S . -B build-hyper -G Ninja "
-        f"-DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON "
+        f"-DCMAKE_BUILD_TYPE=Release -DHYPER_ENABLE_CUDA=ON "
         f"-DGGML_NATIVE=ON -DCMAKE_CUDA_ARCHITECTURES={shlex.quote(arch)}"
     )
     build = (

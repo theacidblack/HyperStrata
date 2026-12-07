@@ -1,5 +1,5 @@
 // src/core/logit_guard_test.cpp - a non-finite logits row must be refused, and a finite token left behind.
-#include "strata/core/logit_guard.hpp"
+#include "hyper/core/logit_guard.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -19,7 +19,7 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
-    using namespace strata::core;
+    using namespace hyper::core;
 
     // Poison is NaN or +inf.  -inf is a banned token, and a finite value is ordinary.
     check(logit_unusable(kNaN), "NaN is poison");

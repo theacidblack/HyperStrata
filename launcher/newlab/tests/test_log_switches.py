@@ -158,7 +158,7 @@ def test_settings_rows_show_both_switches_off_and_their_help(tmp_path: Path) -> 
     note = texts["settings-lab-engine-log"][1]
     assert "off by default" in note
     assert "also writes the server log" in note
-    assert "STRATA_DEV_LOG=1" in note
+    assert "HYPER_DEV_LOG=1" in note
 
 
 def test_both_switches_off_writes_no_log_and_sets_no_env(tmp_path: Path) -> None:
@@ -169,7 +169,7 @@ def test_both_switches_off_writes_no_log_and_sets_no_env(tmp_path: Path) -> None
     assert result.ok, result.message
     call = calls[0]
     assert call["log"] is None
-    assert "STRATA_DEV_LOG" not in call["env"]
+    assert "HYPER_DEV_LOG" not in call["env"]
     assert "log" not in config_of(call)
     assert not (lab.lab_home / "logs" / "qwen-test.log").exists()
     assert not (lab.lab_home / "logs" / "qwen-test.engine.log").exists()
@@ -185,7 +185,7 @@ def test_server_log_only_writes_the_server_file(tmp_path: Path) -> None:
     expected = lab.lab_home / "logs" / "qwen-test.log"
     assert call["log"] == expected
     assert expected.is_file()
-    assert "STRATA_DEV_LOG" not in call["env"]
+    assert "HYPER_DEV_LOG" not in call["env"]
     assert "log" not in config_of(call)
     assert not (lab.lab_home / "logs" / "qwen-test.engine.log").exists()
 
@@ -200,7 +200,7 @@ def test_engine_log_writes_both_files_and_sets_the_dev_env(tmp_path: Path) -> No
     server_log = lab.lab_home / "logs" / "qwen-test.log"
     engine_log = lab.lab_home / "logs" / "qwen-test.engine.log"
     assert call["log"] == server_log
-    assert call["env"]["STRATA_DEV_LOG"] == "1"
+    assert call["env"]["HYPER_DEV_LOG"] == "1"
     assert config_of(call)["log"] == str(engine_log)
     assert server_log.is_file()
     text = svc.logging_text()
@@ -208,7 +208,7 @@ def test_engine_log_writes_both_files_and_sets_the_dev_env(tmp_path: Path) -> No
     assert str(server_log) in text and str(engine_log) in text
 
 
-def test_log_paths_live_under_the_lab_home_not_dev_logs(tmp_path: Path) -> None:
+def test_log_pathyper_live_under_the_lab_home_not_dev_logs(tmp_path: Path) -> None:
     old_logs = tmp_path / "dev" / "logs"
     lab = make_lab(tmp_path, logs_dir=old_logs)
     write_settings(lab, server_log=False, engine_log=True)

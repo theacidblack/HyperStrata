@@ -25,12 +25,12 @@ class LabEntryHostTest(unittest.TestCase):
 
 class CacheDropHostTest(unittest.TestCase):
     def test_macos_is_not_offered_the_linux_facility(self) -> None:
-        env = {"STRATA_DROP_CACHE_ON_EXIT": "1"}
+        env = {"HYPER_DROP_CACHE_ON_EXIT": "1"}
         with mock.patch.object(cache_drop.os, "posix_fadvise", None, create=True):
             self.assertFalse(cache_drop.enabled(env))
 
     def test_linux_with_the_call_is_offered_it(self) -> None:
-        env = {"STRATA_DROP_CACHE_ON_EXIT": "1"}
+        env = {"HYPER_DROP_CACHE_ON_EXIT": "1"}
         with mock.patch.object(cache_drop.os, "name", "posix"), mock.patch.object(
             cache_drop.os, "posix_fadvise", lambda *a: None, create=True
         ):

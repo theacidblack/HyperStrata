@@ -97,11 +97,11 @@ PROGRAM_SPECS: tuple[ProgramSpec, ...] = (
         hint="install Python 3.11 or newer and add it to PATH",
     ),
     ProgramSpec(
-        "strata_tokenizer",
+        "hyper_tokenizer",
         "Tokenizer builder",
         "file",
-        relatives=("tools/strata_tokenizer.py", "tools/strata_tokenizer.py"),
-        hint="run the lab from the dev tree; tools/strata_tokenizer.py is missing",
+        relatives=("tools/hyper_tokenizer.py", "tools/hyper_tokenizer.py"),
+        hint="run the lab from the dev tree; tools/hyper_tokenizer.py is missing",
     ),
     ProgramSpec(
         "server",

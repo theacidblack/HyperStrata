@@ -35,5 +35,6 @@ def test_no_product_name_literal_outside_brand() -> None:
 
 def test_shell_reads_the_brand_module() -> None:
     source = (LAB / "app.py").read_text(encoding="utf-8")
-    assert "brand.PRODUCT" in source
+    chrome = (LAB / "shell" / "chrome.py").read_text(encoding="utf-8")
+    assert "brand.PRODUCT" in chrome
     assert "brand.FAMILY" in source

@@ -93,7 +93,7 @@ class BenchFileTests(unittest.TestCase):
 class ParseTests(unittest.TestCase):
     TEL = ("TEL reqend id=1 prefill_ms=13223.2 dec_tok=268 dec_ms=3755.3 "
            "mean_ms=14.012 cache_hit_pct=0.6108 draft_acc=0.7765")
-    SERVE = ("strata serve: prompt 120 tokens = 0 reused + 120 read in 40 ms "
+    SERVE = ("hyper serve: prompt 120 tokens = 0 reused + 120 read in 40 ms "
              "(3000.0 tok/s), 256 generated in 3000 ms (85.3 tok/s), "
              "drafts accepted 190 of 240")
 

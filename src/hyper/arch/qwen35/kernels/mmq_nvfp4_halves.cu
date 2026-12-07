@@ -13,7 +13,7 @@
 // memory, so q8_bytes(), quantize() and the engine's buffers stay as they are; and rows go to dst's row ids[i]
 // through the warp's 16x16 scratch, so the launch needs no row buffer of its own.
 //
-// STRATA_NVFP4_HALVES=0 puts type 40 back on the LUT tiles for a same-binary A/B.  Another card never reaches
+// HYPER_NVFP4_HALVES=0 puts type 40 back on the LUT tiles for a same-binary A/B.  Another card never reaches
 // this unit: nvfp4_halves_takes checks for sm_86.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -27,7 +27,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace strata::poly {
+namespace hyper {
 namespace {
 
 constexpr int kBN = 128;      // weight rows a block
@@ -109,12 +109,12 @@ size_t tile_bytes(int wk) {
 
 }  // namespace
 
-// STRATA_NVFP4_HALVES=0: the LUT tiles
+// HYPER_NVFP4_HALVES=0: the LUT tiles
 bool nvfp4_halves_on(int cc) {
     static const bool asked = [] {
         // Default off: on this rig the LUT tile beat this one (563 vs 453 tok/s at 2k), so the halves path is
-        // opt-in for an A/B. STRATA_NVFP4_HALVES=1 turns it on.
-        const char* v = std::getenv("STRATA_NVFP4_HALVES");
+        // opt-in for an A/B. HYPER_NVFP4_HALVES=1 turns it on.
+        const char* v = std::getenv("HYPER_NVFP4_HALVES");
         return v != nullptr && std::string(v) == "1";
     }();
     return asked && cc == 860;
@@ -336,4 +336,4 @@ void nvfp4_halves_mul(const void* w, int64_t w_rows, int64_t w_cols, size_t stri
 #endif
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

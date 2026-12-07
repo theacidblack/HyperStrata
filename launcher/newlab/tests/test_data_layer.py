@@ -96,7 +96,7 @@ def test_flag_registry_and_extra_round_trip() -> None:
     names = {row.name for row in flags.flag_registry()}
     assert {"--max-context", "--kv", "--phase-swap", "--draft", "--mtp", "--ngram"} <= names
     assert "--no-draft" not in names and "--lookup" not in names
-    assert {row.name for row in flags.all_rows() if row.env} >= {"STRATA_GDN_MMA"}
+    assert {row.name for row in flags.all_rows() if row.env} >= {"HYPER_GDN_MMA"}
     assert flags.flag("--kv").field == "kv"
     assert flags.flag_for_field("phase_decode").name == flags.PHASE_SWAP
     assert flags.flag("--window").editor_kind == "field"
@@ -379,11 +379,18 @@ def test_load_quarantines_damage_and_opens_bak(tmp_path: Path) -> None:
     lab.runtime_models_file.write_text("{not json", encoding="utf-8")
     backup = {"models": [{"id": "keep-me", "gguf": "x.gguf", "arch": "flint"}]}
     Path(str(lab.runtime_models_file) + ".bak").write_text(json.dumps(backup), encoding="utf-8")
+    # A plain read never writes: the damaged file stays and the bak opens.
     state = catalog_store.load_catalog(lab)
     assert [row["id"] for row in state.rows] == ["keep-me"]
     assert state.notes and "damaged" in state.notes[0]
+    assert state.needs_repair is True
+    assert lab.runtime_models_file.exists()
+    assert not list(lab.lab_home.glob("models.json.bad-*"))
+    # The explicit maintenance step quarantines it and saves the good copy.
+    repaired = catalog_store.repair_catalog(lab)
+    assert [row["id"] for row in repaired.rows] == ["keep-me"]
     assert list(lab.lab_home.glob("models.json.bad-*"))
-    assert not lab.runtime_models_file.exists()
+    assert json.loads(lab.runtime_models_file.read_text(encoding="utf-8"))["models"][0]["id"] == "keep-me"
 
 
 def test_save_refuses_an_unreadable_catalog(tmp_path: Path) -> None:
@@ -446,7 +453,7 @@ def test_run_config_fields_and_phase_pair(tmp_path: Path) -> None:
     assert cfg["log"] == str(lab.logs_dir / "qwen-test.engine.log")
     assert cfg["cwd"] == str(lab.dev_root)
     assert cfg["arch"] == "qwen35moe"
-    assert cfg["env"] == {"STRATA_GDN_MMA": "1"}
+    assert cfg["env"] == {"HYPER_GDN_MMA": "1"}
     assert cfg["preset"] == "Qwen3.6 131k"
     assert cfg["sampling"]["temperature"] == pytest.approx(0.6)
     argv = cfg["args"]
@@ -474,7 +481,7 @@ def test_rotate_run_log_keeps_the_previous_one(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 # C09/C13: packs and gate notes
 # --------------------------------------------------------------------------
-def test_pack_paths_and_gate_note(tmp_path: Path) -> None:
+def test_pack_pathyper_and_gate_note(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
     row = {"id": "Qwen 35B/A3B", "gguf": "x.gguf", "arch": "qwen35moe"}
     assert gates.pack_key(row) == "Qwen_35B_A3B"

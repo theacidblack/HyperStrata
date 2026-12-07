@@ -229,7 +229,9 @@ def test_every_screen_shows_its_own_keys_and_the_help_last() -> None:
             assert row, screen
     assert seen["launchers"] != seen["engine"]
     launcher_keys = [key for key, _what in seen["launchers"]]
-    assert "enter" in launcher_keys and "k" in launcher_keys
+    assert "enter" in launcher_keys and "k" not in launcher_keys
+    # Stop is the shell's one key, named in the global help.
+    assert any(key == "x" for key, _what in keymap.GLOBAL_ROWS)
     # The footer is the page's whole working set, not two tokens.
     assert len(seen["launchers"]) > 6, seen["launchers"]
     engine_keys = [key for key, _what in seen["engine"]]

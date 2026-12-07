@@ -53,16 +53,22 @@ class ModelCaps:
 _HEADERS: dict[tuple[str, int, int], GgufHeader] = {}
 
 
+def _header_key(target: Path) -> tuple[str, int, int] | None:
+    try:
+        stat = target.stat()
+    except OSError:
+        return None
+    return (str(target).lower(), stat.st_size, int(stat.st_mtime_ns))
+
+
 def header_for(path: str | Path) -> GgufHeader:
     """One GGUF header, cached by path, size and write time."""
     target = Path(str(path or ""))
     if not str(path or ""):
         return GgufHeader(reason="no file")
-    try:
-        stat = target.stat()
-    except OSError:
+    key = _header_key(target)
+    if key is None:
         return GgufHeader(path=str(target), reason="the file is not there")
-    key = (str(target).lower(), stat.st_size, int(stat.st_mtime))
     cached = _HEADERS.get(key)
     if cached is not None:
         return cached
@@ -71,6 +77,20 @@ def header_for(path: str | Path) -> GgufHeader:
         _HEADERS.clear()
     _HEADERS[key] = header
     return header
+
+
+def cached_header(path: str | Path) -> GgufHeader | None:
+    """The header already read for this exact file, or None; never reads.
+
+    The UI thread uses this so a repaint can never open a file.  A miss is
+    filled by a worker that calls :func:`header_for`.
+    """
+    if not str(path or ""):
+        return None
+    key = _header_key(Path(str(path)))
+    if key is None:
+        return None
+    return _HEADERS.get(key)
 
 
 def find_ggufs(folder: str | Path, depth: int = 3) -> list[Path]:
@@ -353,6 +373,7 @@ __all__ = [
     "DRAFT_MAX_BYTES",
     "DRAFT_MAX_SHARE",
     "ModelCaps",
+    "cached_header",
     "draft_candidates",
     "draft_problem",
     "find_draft",

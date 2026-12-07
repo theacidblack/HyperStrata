@@ -14,9 +14,13 @@ load stages, option errors - belongs to the Build page and to the file log,
 which is one key away (``l`` or Enter) inside this tab.  Keeping them apart is
 the point: a person watching a server wants requests, not console lines.
 
-Nothing on this page runs a probe, an HTTP GET, a sensor read or a stage on the
-UI thread: the health check, a start, a stop and the port probe after a stop all
-run on a worker and report back with one sentence.
+Probes, HTTP GETs, sensor reads and stages run on workers, never on the key
+loop: the health check, a start, a stop and the port probe after a stop all
+report back with one sentence.  One exception is recorded rather than hidden:
+``reload`` still reads the run's log and run-config files on the UI thread
+(V-SRV-04), so it paints from a bounded cached window and never scans a whole
+log.  Everything expensive it starts - ``/status``, the health watchdog, the
+hosted Logs tick - is moved off the frame.
 """
 
 from __future__ import annotations
@@ -36,8 +40,8 @@ from hyperlab import keymap
 from hyperlab.actions import ActionResult
 from hyperlab.components import Dialog
 from hyperlab.pages.base import LabPage
-from hyperlab.screens.logs.page import LogsPage
-from hyperlab.screens.logs.tail import LogFollower
+from hyperlab.pages.logs.page import LogsPage
+from hyperlab.pages.logs.tail import LogFollower
 from hyperlab.services.live import LiveFeed
 from hyperlab.services.sensors import (
     CpuInfo,
@@ -58,11 +62,13 @@ from .inference import newest_summary
 from .line_view import clip
 from .panels.stream.panel import InferencePanel
 from .summary import (
+    RunFacts,
     activity_text,
     context_text,
     kv_from_run_file,
     load_percent,
     model_file_text,
+    run_facts,
     serving_text,
     state_role,
     uptime_text,
@@ -70,6 +76,7 @@ from .summary import (
 
 _CHECKING = "checking /health ..."
 _UNLOAD_PROBE_SECONDS = 0.5
+_WATCHDOG_SECONDS = 3.0
 _SEP = "  \u00b7  "
 
 # Which role each masthead fact is painted with.  The state word changes role
@@ -200,6 +207,8 @@ class ServerPage(LabPage):
         self.last_heat: HeatSnapshot | None = None
         self._heat_busy = False
         self._status_busy = False
+        self._health_busy = False
+        self._watchdog_at = 0.0
         self._heat_at = 0.0
         self._unload_probed_at = 0.0
         self._last_line = ""
@@ -266,10 +275,24 @@ class ServerPage(LabPage):
         except Exception:  # noqa: BLE001 - first frame may precede compose
             pass
 
+    def _quiet_hosted_logs(self) -> None:
+        """The host owns the tick: the hosted Logs page runs no timer of its own.
+
+        Its own timer would poll beside this page's reload while the Files view
+        is open (V-SRV-28).  The host calls its ``reload`` every tick instead.
+        """
+        stop = getattr(self.files_page, "_stop_timer", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:  # noqa: BLE001 - a page without a timer is fine
+                pass
+
     def show_files(self) -> bool:
         """Open the Files view inside this page, not another tab."""
         self.view = "files"
         self._apply_view()
+        self._quiet_hosted_logs()
         self.files_page.reload()
         self.files_page.focus_if_visible()
         return True
@@ -296,14 +319,12 @@ class ServerPage(LabPage):
     def _frame_tick(self) -> None:
         """One animation frame a second while a start or a stop runs.
 
-        A pushed screen covers this page, and a covered page pays for no file
-        IO; the frame still advances, so the strip resumes in step.
+        The shell tick is the one reload owner (V-SRV-06): this timer only
+        advances the frame, so a busy minute is not read and repainted twice.
         """
         if not self.is_page_visible():
             return
         self._frame += 1
-        self._refresh_status()
-        self.reload()
 
     def _refresh_status(self) -> None:
         """Read /status on a worker; the tick reads only the cached answer."""
@@ -326,6 +347,54 @@ class ServerPage(LabPage):
 
     def _status_answer(self) -> None:
         self._status_busy = False
+
+    def _watchdog(self, alive: bool) -> None:
+        """Check health, process and line age every few seconds while visible.
+
+        Health used to be checked only when the user pressed ``h``: a ready
+        server that stopped answering kept its old word forever (V-SRV-19).
+        """
+        if not alive or self._health_busy:
+            return
+        now = time.monotonic()
+        if now - self._watchdog_at < _WATCHDOG_SECONDS:
+            return
+        self._watchdog_at = now
+        self._health_busy = True
+        try:
+            self.run_worker(
+                self._watchdog_work,
+                thread=True,
+                name="server-watchdog",
+                group="server-watchdog",
+            )
+        except Exception:  # noqa: BLE001 - no worker before mount
+            self._health_busy = False
+
+    def _watchdog_work(self) -> None:
+        try:
+            health = self.service.check_health()
+        except Exception:  # noqa: BLE001 - an unanswered probe is not a crash
+            health = None
+        try:
+            self.app.call_from_thread(self._watchdog_answer, health)
+        except Exception:  # noqa: BLE001 - the app may be closing
+            self._health_busy = False
+
+    def _watchdog_answer(self, health) -> None:  # noqa: ANN001 - a Health or None
+        self._health_busy = False
+        if health is None:
+            return
+        word = "ready" if getattr(health, "ok", False) else state_word(
+            getattr(health, "state", "") or "failed"
+        )
+        stalled = self._last_line_at is not None and (
+            self._clock() - self._last_line_at >= LINE_STALL_SECONDS
+        )
+        if stalled and word not in ("ready", "failed"):
+            word = "unresponsive"
+        detail = str(getattr(health, "detail", "") or "").strip()
+        self.last_health = f"{word}  {detail}" if detail and word == "failed" else word
 
     def _stop_busy_tick(self) -> None:
         if self._busy_timer is not None:
@@ -455,8 +524,9 @@ class ServerPage(LabPage):
             return 1
         return 0
 
-    def _serving(self, snap, alive: bool) -> Text:  # noqa: ANN001 - a Snapshot
+    def _serving(self, snap, alive: bool, facts: RunFacts | None = None) -> Text:  # noqa: ANN001 - a Snapshot
         """The serving job: model and settings, live state, measured rates."""
+        facts = facts if facts is not None else run_facts(snap.run_file)
         summary = self.stream.summary()
         current = self.stream.current
         live = self.service.live_status(block=False) if alive and current is None else {}
@@ -474,7 +544,7 @@ class ServerPage(LabPage):
             now = "waiting for the first request"
         else:
             now = "not running"
-        model = model_file_text(snap.run_file, snap.model)
+        model = model_file_text(snap.run_file, snap.model, facts=facts)
         model_name = Path(model).name if model and model != "n/a" else (snap.model or "")
         room = self._room()
         width = None if room is None else room
@@ -482,8 +552,8 @@ class ServerPage(LabPage):
             summary=summary,
             now_sentence=now,
             model=model_name,
-            context=context_text(snap.health.ctx, snap.run_file),
-            kv=kv_from_run_file(snap.run_file),
+            context=context_text(snap.health.ctx, facts=facts),
+            kv=kv_from_run_file(snap.run_file, facts=facts),
             up=uptime_text(snap.started_at, self._clock()),
             theme=getattr(self.app, "theme", palette.DEFAULT_THEME),
             width=width,
@@ -496,6 +566,8 @@ class ServerPage(LabPage):
         snap = self.service.snapshot()
         alive = snap.pid is not None
         phase = snap.phase or snap.state
+        # One read of the run config for the whole frame (V-SRV-03).
+        facts = run_facts(snap.run_file)
         state = self.query_one("#server-state", Static)
         serving = self.query_one("#server-serving", Static)
         reason = self.query_one("#server-reason", Static)
@@ -529,10 +601,10 @@ class ServerPage(LabPage):
             # the next stopped view already has a value.
             self._heat()
             parts: list[tuple[str, str]] = [("word", word.upper())]
-            model = model_file_text(snap.run_file, snap.model)
+            model = model_file_text(snap.run_file, snap.model, facts=facts)
             if model and model != "n/a":
                 parts.append(("model", Path(model).name))
-            context = context_text(snap.health.ctx, snap.run_file)
+            context = context_text(snap.health.ctx, facts=facts)
             if context and context != "n/a":
                 parts.append(("ctx", f"ctx {context}"))
             if snap.port:
@@ -569,7 +641,7 @@ class ServerPage(LabPage):
             empty_note.display = False
             actions.display = False
             serving.display = True
-            serving.update(self._serving(snap, alive))
+            serving.update(self._serving(snap, alive, facts))
             self.stream.display = True
         else:
             # A stopped run keeps its stream on screen: the evidence must not
@@ -600,7 +672,7 @@ class ServerPage(LabPage):
                     Text("FAILED", style=palette.colour(theme, state_role("failed")))
                 )
             elif word == "stopped":
-                state.update(self._frozen_line(snap, theme))
+                state.update(self._frozen_line(snap, theme, facts))
             else:
                 state.update("")
             detail = snap.detail if snap.state == "failed" else self.last_error
@@ -623,12 +695,15 @@ class ServerPage(LabPage):
             empty_note.display = show_empty
             if show_empty:
                 empty.update("No model is running.")
-                empty_note.update("Choose a model on Launchers; its requests appear here.")
+                empty_note.update(
+                    "Choose a model on Launchers, or press S to start the selected one; "
+                    "its requests appear here."
+                )
             health_line.update("")
             health_line.display = False
             serving.display = has_surface and not show_empty
             if serving.display:
-                serving.update(self._serving(snap, alive))
+                serving.update(self._serving(snap, alive, facts))
             self.stream.display = has_surface and not show_empty
         try:
             logging_line.update(self.service.logging_text())
@@ -638,13 +713,18 @@ class ServerPage(LabPage):
         if snap.state == "unloading" and not alive:
             self._probe_unload()
         if self.view == "files":
+            self._quiet_hosted_logs()
             self.files_page.reload()
+        if alive:
+            # Both jobs run on workers; this frame only paints their caches.
+            self._refresh_status()
+            self._watchdog(alive)
 
-    def _frozen_line(self, snap, theme: str | None = None) -> Text:  # noqa: ANN001
+    def _frozen_line(self, snap, theme: str | None = None, facts: RunFacts | None = None) -> Text:  # noqa: ANN001
         """One line over a stopped run's stream; the file log is one key away."""
         theme = theme or getattr(self.app, "theme", palette.DEFAULT_THEME)
         parts: list[tuple[str, str]] = [("word", "STOPPED")]
-        model = model_file_text(snap.run_file, snap.model)
+        model = model_file_text(snap.run_file, snap.model, facts=facts)
         if model and model != "n/a":
             parts.append(("model", Path(model).name))
         count = self.stream.summary().requests
@@ -710,17 +790,6 @@ class ServerPage(LabPage):
             role = roles.get(name) or _FACT_ROLE.get(name, "text")
             text_out.append(text, style=palette.colour(theme, role))
         return text_out
-
-    def _retry_note(self, clear: bool = True) -> str:
-        """The retry and clear keys, true for the level the keys are on."""
-        opened = str(getattr(self.app, "focus_level", "page")) == "page"
-        if opened:
-            note = "Retry: press S."
-            return f"{note}   Clear run: press K." if clear else note
-        note = "Retry: press Enter to open this page, then S."
-        if clear:
-            note += "   Clear run: press K after that."
-        return note
 
     def _health_text(self, snap) -> str:  # noqa: ANN001 - a Snapshot
         """The last /health answer, in the one shared state word."""
@@ -930,48 +999,45 @@ class ServerPage(LabPage):
         return ""
 
     def on_key(self, event) -> None:  # noqa: ANN001 - Textual key event
-        """Files keeps the Logs keys; k stops a live model."""
-        if self.view == "files" and self._files_key(str(event.key)):
-            event.stop()
+        """Files keeps the Logs keys; k stops a live model only in the live view."""
+        if self.view == "files":
+            key = str(event.key)
+            if self._files_key(key):
+                event.stop()
+            elif self._own_key(key):
+                # The Files view owns the screen.  A Server-page key it did not
+                # use (k stop, S start, R restart, o endpoint) must not fire
+                # underneath it and act on the model.
+                event.stop()
             return
         if event.key == "W":
             event.stop()
             self._toggle_wrap()
             return
-        if event.key == "k":
-            event.stop()
-            if self._failed_and_stopped():
-                self.clear_failure()
-            else:
-                self.action_stop()
 
     def _files_key(self, key: str) -> bool:
-        """Run one Logs key inside the Files view; False leaves it alone."""
+        """Run one Logs key inside the Files view; False leaves it alone.
+
+        The keys come from the one Logs key map, not a second copy: a key
+        added there works here without an edit.
+        """
         page = self.files_page
         if key in ("escape", "backspace"):
             self.back()
             return True
-        actions = {
-            "enter": page.action_open,
-            "slash": page.action_search,
-            "v": page.action_level,
-            "f": page.action_follow,
-            "n": page.action_next_match,
-            "p": page.action_previous_match,
-            "h": page.action_previous_file,
-            "l": page.action_next_file,
-            "r": page.action_reload_log,
-            "y": page.action_copy,
-            "e": page.action_export,
-            "delete": page.action_remove,
-            "c": page.action_clear,
-            "W": page.action_wrap,
-        }
-        action = actions.get(key)
-        if action is None:
-            return False
-        action()
-        return True
+        for row in keymap.screen_keys("logs"):
+            if row.key != key or not row.action:
+                continue
+            action = getattr(page, f"action_{row.action}", None)
+            if not callable(action):
+                return False
+            action()
+            return True
+        return False
+
+    def _own_key(self, key: str) -> bool:
+        """True when the Server page itself binds ``key``."""
+        return any(row.key == key for row in keymap.screen_keys("server"))
 
     def _toggle_wrap(self) -> None:
         if self.view == "files":
@@ -983,15 +1049,6 @@ class ServerPage(LabPage):
             return
         self._show("wrap on; long text reads in full" if on else "wrap off; long text is cut")
 
-    def _failed_and_stopped(self) -> bool:
-        try:
-            snap = self.service.snapshot()
-        except Exception:  # noqa: BLE001 - a fake service has no snapshot
-            return False
-        return getattr(snap, "pid", None) is None and (
-            str(getattr(snap, "state", "")) == "failed" or bool(self.last_error)
-        )
-
     # --- actions -------------------------------------------------------
     def action_start(self) -> None:
         note = getattr(self.app, "note_task", None)
@@ -1000,10 +1057,17 @@ class ServerPage(LabPage):
         self.start()
 
     def action_stop(self) -> None:
+        adopted = bool(getattr(self.service, "adopted", False))
+        body = "The engine and the server on this PC stop. The model stays on disk."
+        if adopted:
+            body = (
+                "This server was adopted from an earlier Lab: it is force-stopped, "
+                "with no graceful drain. The model stays on disk."
+            )
         self.app.push_screen(
             Dialog(
                 "Stop the server?",
-                "The engine and the server on this PC stop. The model stays on disk.",
+                body,
                 confirm="Stop",
                 cancel="Cancel",
             ),
@@ -1012,6 +1076,14 @@ class ServerPage(LabPage):
 
     def _stop_answer(self, answer: bool | None) -> None:
         if answer:
+            # Ask for the cancel before the stop job is queued: the lane runs
+            # one job at a time, so the event is what can reach a running start.
+            request = getattr(self.service, "request_cancel", None)
+            if callable(request):
+                try:
+                    request()
+                except Exception:  # noqa: BLE001 - a fake service may not cancel
+                    pass
             self.stop()
 
     def action_restart(self) -> None:
@@ -1089,7 +1161,7 @@ class ServerPage(LabPage):
             return result
         if self.service.is_alive():
             result = ActionResult(
-                False, "the model is already running; press X to stop it first"
+                False, "the model is already running; press x to stop it first"
             )
             self.last_message = result.message
             self._show(result.message, error=True)
@@ -1177,7 +1249,7 @@ class ServerPage(LabPage):
         return self._background("stopping the model ...", self._stop_work, "server-stop")
 
     def clear_failure(self) -> ActionResult:
-        """X on a failed, stopped run: forget the failure, start nothing."""
+        """x on a failed, stopped run: forget the failure, start nothing."""
         try:
             result = self.service.clear_failure()
         except Exception as exc:  # noqa: BLE001 - report, never raise into a key

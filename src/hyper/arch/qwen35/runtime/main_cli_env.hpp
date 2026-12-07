@@ -10,7 +10,7 @@
 #include <cstdlib>
 #include <string>
 
-namespace strata::hostcli {
+namespace hyper::hostcli {
 
 /// One flag's value as a count: decimal digits only, 0 or more.  The unit owns its own clamp, so no
 /// upper bound is chosen here.  Returns false and fills `why` when the text is empty, negative or not
@@ -89,4 +89,4 @@ inline int apply_text_env(const char* flag, const char* text, const char* key, c
     return 0;
 }
 
-}  // namespace strata::hostcli
+}  // namespace hyper::hostcli

@@ -6,9 +6,9 @@
 // port, so every Qwen3.6 step fell back to attend(); this test fails when the 128 lane falls back again.  The
 // data is drawn from mt19937's raw output, as in fattn_test.cu, so every platform tests the same numbers.
 //
-// usage: poly_fdec128_test   (exit 0: every case within kRoom of attend() and the doubles)
+// usage: hyper_fdec128_test   (exit 0: every case within kRoom of attend() and the doubles)
 #include "fattn.hpp"
-#include "strata/hyper/kernels.hpp"
+#include "hyper/hyper/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -21,7 +21,7 @@
 
 namespace {
 
-using namespace strata::poly;
+using namespace hyper;
 
 constexpr int kD = 128, kKv = 2, kWidth = kKv * kD, kHeads = 16, kRows = 4096, kMaxN = 4;
 constexpr size_t kScore = size_t(1) << 20;

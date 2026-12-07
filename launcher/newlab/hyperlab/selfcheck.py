@@ -338,7 +338,7 @@ def run(
     """Run the sections, print one line per check, return the exit code."""
     wanted = tuple(sections) if sections else tuple(name for name, _ in SECTIONS)
     previous = os.environ.get("LAB_HOME")
-    temp = tempfile.mkdtemp(prefix="strata-lab-selftest-")
+    temp = tempfile.mkdtemp(prefix="hyper-lab-selftest-")
     os.environ["LAB_HOME"] = temp
     checks: list[Check] = []
     try:

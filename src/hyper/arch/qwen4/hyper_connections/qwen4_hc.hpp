@@ -30,7 +30,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 
 #if defined(__CUDACC__)
 #define QWEN4_HC_HD __host__ __device__
@@ -108,7 +108,7 @@ constexpr int kHcQ8_1Bytes = 36;
 /// max and sum, d = amax / 127 kept finite, the same roundf codes and fp16 scale/sum), so xh, b, lo and h0 are
 /// the old path's.  e and lr must be whole 32-blocks and lr <= 256; a shape that is not, or a null q8 buffer,
 /// returns false and leaves every output untouched, so the caller keeps the two-launch path.
-/// STRATA_QWEN4_HC_FAST=0 is the control arm (read once, in hc_fast_enabled()).
+/// HYPER_QWEN4_HC_FAST=0 is the control arm (read once, in hc_fast_enabled()).
 constexpr int kHcFastRows = 8;
 bool hc_fast_enabled();
 bool hc_norm_q8(const float* x, const float* gamma, float* xh, void* xh_q8, int hc, int e, int rows, float eps,
@@ -348,4 +348,4 @@ inline void hc_pre_q8_ref(const float* u, float* lo, float* b, unsigned char* lo
 }
 #endif
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

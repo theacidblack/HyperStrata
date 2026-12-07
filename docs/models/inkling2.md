@@ -472,7 +472,7 @@ Measured knobs:
 | `--warm` | off | unused |
 | `--version`, `--help` | - | - |
 
-Environment switches this arch reads, all debug or A/B and off by default: `INKLING2_GROUP_READ` (0 turns the grouped read off), `INKLING2_STAGE_SLICES` (1 turns per-layer staging on), `INKLING2_SPLIT_READ` (1 reads one token a call), `INKLING2_Q4_CHECK` (1 checks each q4_0 read against a scalar reference), `INKLING2_DS_TRACE` (1 prints drafter stages). The shared debug switches are `STRATA_ROUTE_TAIL_SKIP`, `STRATA_EXPERT_CACHE`, `STRATA_FREEZE_EXPERTS` and `STRATA_POLY_STAGED_TILES`.
+Environment switches this arch reads, all debug or A/B and off by default: `INKLING2_GROUP_READ` (0 turns the grouped read off), `INKLING2_STAGE_SLICES` (1 turns per-layer staging on), `INKLING2_SPLIT_READ` (1 reads one token a call), `INKLING2_Q4_CHECK` (1 checks each q4_0 read against a scalar reference), `INKLING2_DS_TRACE` (1 prints drafter stages). The shared debug switches are `HYPER_ROUTE_TAIL_SKIP`, `HYPER_EXPERT_CACHE`, `HYPER_FREEZE_EXPERTS` and `HYPER_STAGED_TILES`.
 
 ### Dead ends, with the evidence that killed each
 
@@ -533,7 +533,7 @@ The rule for a retry is the same as the workspace one: new hardware, a new upstr
   11. `stage_layer()` returns a slice key, not a layer index, and `stage_layers()` also sizes the staging buffer (`docs/ENGINE_UNITS.md`, trap 11).
   12. The 48 slots are not ordered by pass: slots 0-23 are pass 0, 24-35 pass 1, 36-47 pass 2. A copy that iterates `il` and `pass` in the wrong order writes a later pass into an earlier slot.
 - Tests that pin the unit:
-  - `poly_ink_kv_fmt_test` (`src/hyper/arch/inkling2/tests/model/ink_kv_fmt_test.cu`) writes the same K/V into q4_0, q8_0 and fp16 caches and checks each lane against a host reference; it needs a card and exits 77 without one. It pins the three formats and the attention read, not the slot arithmetic.
+  - `hyper_ink_kv_fmt_test` (`src/hyper/arch/inkling2/tests/model/ink_kv_fmt_test.cu`) writes the same K/V into q4_0, q8_0 and fp16 caches and checks each lane against a host reference; it needs a card and exits 77 without one. It pins the three formats and the attention read, not the slot arithmetic.
   - `tests/arch/vision_registry_test.cpp` pins the `inkling2v` projector, the `--mmproj` refusal for other arches, and the help text naming `inkling2`.
   - `tests/arch/registry_parity_test.py` pins the six accepted arch strings, the legacy lab's `inkling2_loop` refusal, and the server projector.
   - `tests/speed/perf_model_test.py` carries the 40.0 t/s family target; it is a target, not a measurement.
@@ -553,7 +553,7 @@ Measured numbers, with the date and the run they came from. Engine clock unless 
 | 2026-11-24 | picture, 13,699 tokens | 851.8 t/s read with the CPU encoder ([BENCH.md](../BENCH.md) 119) |
 | 2026-11-24 | DSpark drafter, 13,699 tokens | 63.2% of guesses accepted, decode equal to no-draft, 126 fewer experts ([BENCH.md](../BENCH.md) 120) |
 | 2026-11-26 | q4_0 build, picture and a short question | 282 prompt tokens, then a correct description |
-| 2026-11-27 | `strata-vision`, 8 threads | `mmproj-BF16.gguf` loads in 1.0 s, width 2304; 640x640 encodes in about 11 s on 8 threads and 21 s on 2 free cores; 1280x720 encodes to 576 rows in a 32x18 grid in 27-36 s; the first picture after load is slower |
+| 2026-11-27 | `hyper-vision`, 8 threads | `mmproj-BF16.gguf` loads in 1.0 s, width 2304; 640x640 encodes in about 11 s on 8 threads and 21 s on 2 free cores; 1280x720 encodes to 576 rows in a 32x18 grid in 27-36 s; the first picture after load is slower |
 | 2026-11-28 | reserve A/B, 17,011 tokens | 256 MiB reserve: 494.7 t/s read, 36.7 t/s decode, 1,106 experts; 1536 MiB: 949.4 t/s, 36.4 t/s, 818 experts |
 | 2026-11-28 | 4,264 tokens | 495.2 t/s read at 256 MiB against 788.1 at 1536; decode 40.0 against 40.2 |
 | 2026-11-28 | current build against `hyper-2026-11-28-2057.exe`, 4,264 tokens | 495.2 against 501.8 t/s; the engine edits of 21:16-21:59 cost nothing |
@@ -569,7 +569,7 @@ Measured numbers, with the date and the run they came from. Engine clock unless 
 - PENDING: q8_0 and fp16 are in the engine and in the arch row but are not verified lanes. Command: `hyper --model <file> --kv q8_0 --max-context 131072 --serve`, then the same prompt as the q4_0 row; repeat with `--kv fp16`.
 - PENDING: window 1 against window 8 on this file. Command: two runs, `--window 1` and `--window 8`, same prompt and config, engine clock.
 - PENDING: the Linux number is a 4096-token smoke run; a 131072 run on the same lane would settle the long-context Linux row. Command: the same WSL2 build with `--max-context 131072` and the standard prompt.
-- PENDING: the loop machinery has no unit test. Command: `ctest -R poly_ink_kv_fmt_test` covers the KV formats only; a slot/pass test would have to be added (not done here).
+- PENDING: the loop machinery has no unit test. Command: `ctest -R hyper_ink_kv_fmt_test` covers the KV formats only; a slot/pass test would have to be added (not done here).
 - REFUSED by the engine: `--batch` other than 0, an explicit `--layer-split`, a KV format other than q4_0, q8_0 or fp16, a loop of a varying pass count, a core wider than two blocks, a drafter with a non-q4_0 cache, more than four residual streams. The legacy lab also refuses `inkling2_loop`.
 
 ## Run it

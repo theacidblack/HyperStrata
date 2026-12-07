@@ -7,12 +7,12 @@ Container rules are in [AGENTS.md](AGENTS.md).
 
 Paths below are relative to this folder. `kernels/kernels.cu`, `kernels/fwht.cu`,
 `kernels/mmq*.cu` and the `kernels/gdn_mma*` files are copies of shared primitives;
-in the current milestone the parent compiles each once in `strata_poly_engine`
-and `strata_poly_mmq`, and this folder's `CMakeLists.txt` compiles no `.cu`.
+in the current milestone the parent compiles each once in `hyper_engine`
+and `hyper_mmq`, and this folder's `CMakeLists.txt` compiles no `.cu`.
 
 ## 1. Where it sits
 
-The unit is `strata::poly::Flint` (`flint.hpp`). The host selects it from the
+The unit is `hyper::Flint` (`flint.hpp`). The host selects it from the
 GGUF arch string `flint` through the one registry row (`runtime/engine.cpp`, the
 `Family`/`FamilyDesc` table; in this copy that table holds `kFlint` only).
 
@@ -105,6 +105,14 @@ staging) is shared and reached through `route`, `route_card` and `moe_shared`.
 The `half_sum_guard_` bit this unit sets is consumed by shared `lin_raw` and
 `moe_rows`.
 
+A card that holds every expert runs the cache direct: `start_swaps()` (see
+`runtime/engine.cpp`) starts no follower thread and no swap slots when the fill
+proved a complete set, `run()`/`step()` skip `settle_swaps()` + `follow()` while
+nothing is outside and nothing is on its way, and `card_moe()` stops comparing its
+slot table after the call that copied it. The decision is `runtime/resident_gate.hpp`,
+pinned by `tests/host/resident_gate_test.cpp`. The staging buffer is still allocated
+at load (TODO.md W14, OPEN).
+
 ## 5. Decode and prefill
 
 ### Decode
@@ -153,9 +161,9 @@ Shipped host settings that shape a Flint run: `--window 1`, `--draft off`,
 with 7 guesses. Sampling lives in the config's `sampling` block.
 
 `model/flint.cpp` and `flint.hpp` read no environment variable. Shared code that can
-still affect a Flint run: the `STRATA_STAGE_INFO`, `STRATA_STAGE_LOG` and
-`STRATA_STAGE_GROUP_MAX` staging knobs, `STRATA_POLY_STAGED_TILES`,
-`STRATA_FREEZE_EXPERTS`, `STRATA_POLICY_STATS` and `STRATA_CARD_ROUTING`. All are
+still affect a Flint run: the `HYPER_STAGE_INFO`, `HYPER_STAGE_LOG` and
+`HYPER_STAGE_GROUP_MAX` staging knobs, `HYPER_STAGED_TILES`,
+`HYPER_FREEZE_EXPERTS`, `HYPER_POLICY_STATS` and `HYPER_CARD_ROUTING`. All are
 off by default.
 
 ## 7. Refusals
@@ -200,4 +208,4 @@ arithmetic from the loader.
 - Model page: [flint.md](../../../../docs/models/flint.md).
 - Engine-wide rules: [ENGINE.md](../../../../docs/ENGINE.md).
 - Container rules and the trap list: [AGENTS.md](AGENTS.md).
-- Kernel declarations: `include/strata/hyper/kernels.hpp` and `fattn.hpp`.
+- Kernel declarations: `include/hyper/hyper/kernels.hpp` and `fattn.hpp`.

@@ -1,12 +1,12 @@
 // src/core/graph.cpp - P2.S5: the GraphRegistry implementation.
-#include "strata/core/graph.hpp"
+#include "hyper/core/graph.hpp"
 
-#include <strata/platform/cpu_relax.hpp>
+#include <hyper/platform/cpu_relax.hpp>
 
 #include <chrono>
 #include <cstdio>
 
-namespace strata::core {
+namespace hyper::core {
 namespace {
 
 /// Fills `err` from the CUDA runtime, naming the call that failed.  A bare "invalid argument" with no call
@@ -97,13 +97,13 @@ bool CapturedGraph::wait_ms(int timeout_ms) const {
         if (q == cudaSuccess) return true;
         if (q != cudaErrorNotReady) return false;   // a real error, not "not finished"
         if (std::chrono::steady_clock::now() >= deadline) return false;
-        for (int i = 0; i < 64; ++i) strata::platform::cpu_relax();
+        for (int i = 0; i < 64; ++i) hyper::platform::cpu_relax();
     }
 }
 
 bool GraphRegistry::record(LayerType type, int n_tokens, const std::function<void()>& body, std::string& err) {
     const Key k{(int) type, n_tokens};
-    if (graphs_.count(k)) return true;              // already recorded: the point of a registry
+    if (graphyper_.count(k)) return true;              // already recorded: the point of a registry
 
     CapturedGraph g;
     if (!g.begin(stream_, err)) return false;
@@ -120,14 +120,14 @@ bool GraphRegistry::record(LayerType type, int n_tokens, const std::function<voi
     }
     if (!g.end(stream_, err)) return false;
 
-    graphs_.emplace(k, std::move(g));
+    graphyper_.emplace(k, std::move(g));
     ++captures_;
     return true;
 }
 
 const CapturedGraph* GraphRegistry::find(LayerType type, int n_tokens) const {
-    const auto it = graphs_.find(Key{(int) type, n_tokens});
-    return it == graphs_.end() ? nullptr : &it->second;
+    const auto it = graphyper_.find(Key{(int) type, n_tokens});
+    return it == graphyper_.end() ? nullptr : &it->second;
 }
 
 bool GraphRegistry::launch(LayerType type, int n_tokens, int timeout_ms, std::string& err) const {
@@ -143,4 +143,4 @@ bool GraphRegistry::launch(LayerType type, int n_tokens, int timeout_ms, std::st
     return true;
 }
 
-}  // namespace strata::core
+}  // namespace hyper::core

@@ -11,7 +11,7 @@
 
 #include <string>
 
-namespace strata::poly {
+namespace hyper {
 
 struct VisionArch {
     const char* arch;       // the GGUF general.architecture string
@@ -62,4 +62,4 @@ inline std::string vision_help_names() {
     return out;
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

@@ -19,7 +19,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 namespace {
 
 __global__ void hc_norm_kernel(const float* __restrict__ x, const float* __restrict__ gamma,
@@ -421,9 +421,9 @@ void hc_mean_q8(const float* gate, const float* xh, float* h0, void* h0_q8, int 
 }
 
 bool hc_fast_enabled() {
-    // Read once: the default is the six-launch read, STRATA_QWEN4_HC_FAST=0 keeps the eight-launch control.
+    // Read once: the default is the six-launch read, HYPER_QWEN4_HC_FAST=0 keeps the eight-launch control.
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_QWEN4_HC_FAST");
+        const char* v = std::getenv("HYPER_QWEN4_HC_FAST");
         return v == nullptr || !(v[0] == '0' && v[1] == '\0');
     }();
     return on;
@@ -444,4 +444,4 @@ bool hc_pre_q8(const float* u, float* lo, float* b, void* lo_q8, int hc, int lr,
     return true;
 }
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

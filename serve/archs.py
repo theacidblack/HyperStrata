@@ -134,9 +134,9 @@ def family_stop_ids(arch, special_ids=None) -> tuple:
 # engine's own fallback) leaves no line.
 MECHANISM_SWITCHES = {
     "qwen4": (
-        {"name": "STRATA_QWEN4_PLE", "default": "on",
+        {"name": "HYPER_QWEN4_PLE", "default": "on",
          "off": {"0": "per-layer embedding off", "off": "per-layer embedding off"}},
-        {"name": "STRATA_QWEN4_QSA", "default": "1",
+        {"name": "HYPER_QWEN4_QSA", "default": "1",
          "off": {"0": "sparse indexer off, dense", "2": "mask at any length (A/B)",
                  "3": "mask kernel, dense selection (A/B)"}},
     ),

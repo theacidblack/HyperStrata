@@ -1,6 +1,6 @@
 """Read a run's developer log into a table, and name the slow requests.
 
-A run with ``STRATA_DEV_LOG=1`` (the ``engine log`` switch in the lab) writes one
+A run with ``HYPER_DEV_LOG=1`` (the ``engine log`` switch in the lab) writes one
 ``DEV `` line per request and one ``DEV_RUN `` line at exit.  This tool reads a
 log, prints one row per request, then the run totals and two medians.  A request
 whose ``ttft_ms`` or ``answer_ms`` is above twice the median of the run is

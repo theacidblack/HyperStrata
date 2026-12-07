@@ -7,9 +7,9 @@
 #include <stdexcept>
 #include <string>
 
-using strata::poly::GdnMmaControl;
+using hyper::GdnMmaControl;
 namespace {
-constexpr const char* key = "STRATA_GDN_MMA";
+constexpr const char* key = "HYPER_GDN_MMA";
 void set(const char* value) {
 #ifdef _WIN32
     if (_putenv_s(key, value ? value : "") != 0) throw std::runtime_error("set environment");

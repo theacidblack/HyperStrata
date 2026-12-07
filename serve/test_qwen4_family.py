@@ -115,7 +115,7 @@ class StopIds(Qwen4Service):
 class MechanismNote(Qwen4Service):
     def lines(self, **env):
         base = {k: v for k, v in os.environ.items()
-                if k not in ("STRATA_QWEN4_PLE", "STRATA_QWEN4_QSA")}
+                if k not in ("HYPER_QWEN4_PLE", "HYPER_QWEN4_QSA")}
         base.update(env)
         self.svc.engine.fixed = [ord("h")]
         with mock.patch.dict(os.environ, base, clear=True), \
@@ -124,21 +124,21 @@ class MechanismNote(Qwen4Service):
         return [str(c.args[0]) for c in event.call_args_list if c.args]
 
     def test_ple_off_is_named_with_its_value(self):
-        lines = self.lines(STRATA_QWEN4_PLE="0")
-        self.assertTrue(any("STRATA_QWEN4_PLE=0" in x for x in lines), lines)
+        lines = self.lines(HYPER_QWEN4_PLE="0")
+        self.assertTrue(any("HYPER_QWEN4_PLE=0" in x for x in lines), lines)
 
     def test_qsa_dense_is_named_with_its_value(self):
-        lines = self.lines(STRATA_QWEN4_QSA="0")
-        self.assertTrue(any("STRATA_QWEN4_QSA=0" in x for x in lines), lines)
+        lines = self.lines(HYPER_QWEN4_QSA="0")
+        self.assertTrue(any("HYPER_QWEN4_QSA=0" in x for x in lines), lines)
 
     def test_defaults_log_nothing(self):
-        lines = self.lines(STRATA_QWEN4_PLE="on", STRATA_QWEN4_QSA="1")
-        self.assertFalse(any("STRATA_QWEN4" in x for x in lines), lines)
+        lines = self.lines(HYPER_QWEN4_PLE="on", HYPER_QWEN4_QSA="1")
+        self.assertFalse(any("HYPER_QWEN4" in x for x in lines), lines)
 
     def test_another_family_logs_nothing(self):
         self.svc.model_arch = "qwen36"
-        lines = self.lines(STRATA_QWEN4_PLE="0", STRATA_QWEN4_QSA="0")
-        self.assertFalse(any("STRATA_QWEN4" in x for x in lines), lines)
+        lines = self.lines(HYPER_QWEN4_PLE="0", HYPER_QWEN4_QSA="0")
+        self.assertFalse(any("HYPER_QWEN4" in x for x in lines), lines)
 
 
 class FamilyRow(unittest.TestCase):

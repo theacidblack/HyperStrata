@@ -584,7 +584,7 @@ def _vision_stage(
         )
         return False
     on_line("[stage] build pictures")
-    build = ["cmake", "--build", str(folder), "--target", "strata-vision"]
+    build = ["cmake", "--build", str(folder), "--target", "hyper-vision"]
     if current.generator == "vs":
         build += ["--config", "Release"]
     build += ["--parallel", str(settings.jobs or 2)]
@@ -599,7 +599,7 @@ def _vision_stage(
         return False
     built = None
     suffix = platform.binary_suffix(plan._host_os(host) if host is not None else None)
-    for name in ("strata-vision.exe", "strata-vision"):
+    for name in ("hyper-vision.exe", "hyper-vision"):
         if name.endswith(".exe") and suffix != ".exe":
             continue
         if not name.endswith(".exe") and suffix == ".exe":
@@ -612,7 +612,7 @@ def _vision_stage(
         if built is not None:
             break
     if built is None:
-        on_line(f"[ERROR] pictures: the build wrote no strata-vision{suffix}.")
+        on_line(f"[ERROR] pictures: the build wrote no hyper-vision{suffix}.")
         return False
     target = Path(str(lab.engine_file)).parent / platform.vision_name(
         plan._host_os(host) if host is not None else None

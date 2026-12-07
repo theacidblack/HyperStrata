@@ -6,9 +6,9 @@
 //
 // Every row the synthetic table holds encodes its own index, so a wrong offset, a straddle mishandled or a
 // dedup slot mixed up shows as a mismatch rather than as plausible data.
-#include "strata/kernels/ngram.hpp"
-#include "strata/ngram/ple_reader.hpp"
-#include "strata/platform/direct_file.hpp"
+#include "hyper/kernels/ngram.hpp"
+#include "hyper/ngram/ple_reader.hpp"
+#include "hyper/platform/direct_file.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -22,9 +22,9 @@
 #include <thread>
 #include <vector>
 
-namespace ng = strata::ngram;
-namespace k = strata::kernels;
-using strata::platform::now_us;
+namespace ng = hyper::ngram;
+namespace k = hyper::kernels;
+using hyper::platform::now_us;
 
 namespace {
 
@@ -124,13 +124,13 @@ std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f
     const auto str = [&](const char* s) { return le((uint64_t) std::strlen(s), 8) + std::string(s); };
     const uint64_t n_kv = f.needs_scale ? 3 : 1;
     std::string head = "GGUF" + le(3u, 4) + le(1ull, 8) + le(n_kv, 8);
-    head += str("general.architecture") + le(8u, 4) + str("strata-ple");
+    head += str("general.architecture") + le(8u, 4) + str("hyper-ple");
     if (f.needs_scale) {
         const float scale = 0.75f;
         uint32_t sb;
         std::memcpy(&sb, &scale, 4);
-        head += str("strata.ple.format") + le(8u, 4) + str("f8_e4m3");
-        head += str("strata.ple.scale") + le(6u, 4) + le(sb, 4);       // 6 = FLOAT32
+        head += str("hyper.ple.format") + le(8u, 4) + str("f8_e4m3");
+        head += str("hyper.ple.scale") + le(6u, 4) + le(sb, 4);       // 6 = FLOAT32
     }
     head += str("per_layer_token_embd.weight") + le(2u, 4);
     head += le((uint64_t) k::PLE_HEAD_DIM, 8) + le(claimed_rows != 0 ? claimed_rows : (uint64_t) rows, 8);

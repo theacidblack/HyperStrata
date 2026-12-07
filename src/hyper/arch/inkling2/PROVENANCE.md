@@ -38,5 +38,5 @@ debt.
 
 ## Tests
 
-`poly_ink_kv_fmt_test` is the only target that compiles any file from this folder. The
+`hyper_ink_kv_fmt_test` is the only target that compiles any file from this folder. The
 rest of the coverage is text scans. The fork must add a test that fails on revert.

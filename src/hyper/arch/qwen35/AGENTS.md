@@ -36,7 +36,7 @@ which shape.
    `sections_`, then refuses a pair the sections leave to the spare axis.
 2. **`ssm_a` sign.** This arch stores the decay rate, already `-exp(A_log)`;
    `clover_moe` stores `A_log` itself and the loader negates and exponentiates
-   it. `STRATA_SSM_A_SIGN=normal|flipped` overrides it, because no metadata key
+   it. `HYPER_SSM_A_SIGN=normal|flipped` overrides it, because no metadata key
    names the convention.
 3. **Two different gates.** The GDN output gate is `z * sigmoid(z)` (SiLU,
    inside `gdn_step`). The attention output gate is plain `sigmoid(z)`
@@ -73,17 +73,17 @@ C++ (`ctest`), in this folder or in the shared suite:
 
 | test | pins |
 | --- | --- |
-| `poly_fdec128_test` | the 128-wide decode shape the GDN side depends on |
-| `poly_guesses_test` | the 131072 guess vocabulary |
-| `poly_q35_scratch_arena_test` | the arena plan: alignment, aliasing, overflow |
-| `poly_gdn_mma_control_test` | the `STRATA_GDN_MMA` capture, one-shot init, fallback |
-| `poly_gdn_mma_state_test` | the GDN state and snapshot contract |
-| `poly_gdn_mma_policy_test` | when the GDN MMA path may be offered |
-| `poly_store_rot_test` | the `--kv-rotate` store path |
-| `poly_fattn_test` | the prompt-batch flash-attention path |
-| `poly_kv_q8_test` | the q8_0 KV cache layout |
-| `poly_route_test` | the router scores and top-k weights |
-| `poly_norm_q8_test` | the fused add-rms-norm-q8_1 launch |
+| `hyper_fdec128_test` | the 128-wide decode shape the GDN side depends on |
+| `hyper_guesses_test` | the 131072 guess vocabulary |
+| `hyper_q35_scratch_arena_test` | the arena plan: alignment, aliasing, overflow |
+| `hyper_gdn_mma_control_test` | the `HYPER_GDN_MMA` capture, one-shot init, fallback |
+| `hyper_gdn_mma_state_test` | the GDN state and snapshot contract |
+| `hyper_gdn_mma_policy_test` | when the GDN MMA path may be offered |
+| `hyper_store_rot_test` | the `--kv-rotate` store path |
+| `hyper_fattn_test` | the prompt-batch flash-attention path |
+| `hyper_kv_q8_test` | the q8_0 KV cache layout |
+| `hyper_route_test` | the router scores and top-k weights |
+| `hyper_norm_q8_test` | the fused add-rms-norm-q8_1 launch |
 
 Python:
 
@@ -137,6 +137,15 @@ engine must run every GGUF published for it, on every supported lane.
   draft/MTP head, generation config. Each one is read correctly or refused by name.
   Silently ignoring one is a defect.
 - A gap goes into `TODO.md` under W11, ranked by how many published files hit it.
+- The GGUF is the source of truth. The tokenizer, merges, special tokens, chat
+  template, generation hints, heads and projector are read from the file at load,
+  once, and run natively. No per-model template in code, no required side file.
+  A missing key falls back to a named default printed once, or refuses by name
+  with the missing key; never another model's template.
+- Memory is the user's, not the rig's. Never refuse a file because it does not fit
+  this 8 GB / 32 GB machine: print the resident estimate and let the machine
+  decide. A 24 GB card with 96 GB RAM running a Q8_0 or BF16 set at full size is a
+  normal case, and a full-precision file must load when it fits.
 - Coverage is not claimed from a dispatch table. It needs a load record per type on
   a real lane, and a parity check before the type is called working.
 
@@ -207,7 +216,7 @@ them (`AGENTS.md:116-122`).
   kernel path, and an OS fact gets a line in `docs/os/EVIDENCE.md`.
 - Twelve GPU lanes: 60, 61, 70, 75, 80, 86, 89, 90, 100, 103, 120, 121
   (`docs/os/MATRIX.md`; the per-lane table is `TODO.md` W10). 60/61/70 need
-  `-DSTRATA_EXPERIMENTAL_SM60=ON` and are refused in a release build
+  `-DHYPER_EXPERIMENTAL_SM60=ON` and are refused in a release build
   (`dev/CMakeLists.txt:208-213`, `platform/device.cu:381-392`). A lane is upgraded
   only by a recorded run on that lane; a dispatch table is not a run, and a skip
   without a printed reason is a defect.

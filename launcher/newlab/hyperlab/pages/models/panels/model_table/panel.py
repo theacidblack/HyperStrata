@@ -18,6 +18,7 @@ from textual.containers import Vertical
 from textual.coordinate import Coordinate
 from textual.widgets import DataTable, Static
 
+from hyperlab.services import discovery
 from hyperlab.services import models as service
 from hyperlab.tokens import breakpoints, palette
 
@@ -50,6 +51,7 @@ class ModelTablePanel(Vertical):
     ModelTablePanel {
         height: auto;
         width: 1fr;
+        min-width: 0;
         background: transparent;
     }
     ModelTablePanel #models-ready,
@@ -72,6 +74,7 @@ class ModelTablePanel(Vertical):
         height: auto;
         max-height: 30;
         width: 1fr;
+        min-width: 0;
         background: transparent;
         border: none;
     }
@@ -92,6 +95,8 @@ class ModelTablePanel(Vertical):
         self.scan_line = ""
         self.scan_summary = ""
         self._signature: tuple | None = None
+        self._loaded: service.LoadResult | None = None
+        self._reading = 0
 
     def compose(self) -> ComposeResult:
         yield Static("", id="models-ready")
@@ -196,6 +201,11 @@ class ModelTablePanel(Vertical):
         elif not loaded.first_run:
             self.notes = []
         self.rows = loaded.rows
+        self._loaded = loaded
+        self._paint(loaded)
+        self._prefetch_headers()
+
+    def _paint(self, loaded: service.LoadResult) -> None:
         table = self.query_one("#models-table", DataTable)
         ready = self.query_one("#models-ready", Static)
         note = self.query_one("#models-note", Static)
@@ -226,7 +236,7 @@ class ModelTablePanel(Vertical):
                 first = self.notes[0] if self.notes else "the lab could not read it"
                 empty_note.update(
                     f"{first}\n"
-                    "Fix or move that file aside in the lab folder, then press O to scan a folder."
+                    "Press O to repair it and scan a folder for model files."
                 )
                 detail.display = False
                 detail.clear()
@@ -237,7 +247,7 @@ class ModelTablePanel(Vertical):
             folders = self._folders()
             note_text = "N adds a launcher; O opens Setup to scan a folder for model files."
             if folders:
-                note_text = f"N adds a launcher; O opens Setup to rescan {folders[0]}."
+                note_text = f"N adds a launcher; O rescans {folders[0]}."
             if self.empty_reason:
                 note_text = (
                     f"{self.empty_reason}\n"
@@ -266,12 +276,21 @@ class ModelTablePanel(Vertical):
         contexts: list[str] = []
         words: list[str] = []
         for row, name in zip(self.rows, names):
-            header = service.header_for(str(row.get("gguf") or ""))
-            state = service.model_state(row, header)
+            gguf = str(row.get("gguf") or "")
+            header = discovery.cached_header(gguf) if gguf else None
+            if gguf and header is None:
+                # The UI thread paints what the cache holds; a worker reads
+                # the rest and repaints when it is done.  A missing file or a
+                # refused arch is already known and keeps its exact word.
+                state = service.quick_state(row)
+                if state is None:
+                    state = service.ModelState("reading", "reading its GGUF header")
+            else:
+                state = service.model_state(row, header)
             model_id = str(row.get("id") or "")
             self.states[model_id] = state
             self.order.append(model_id)
-            quant = str(row.get("quant") or header.quant_name or "").strip()
+            quant = str(row.get("quant") or (header.quant_name if header else "") or "").strip()
             size = service.size_text(row)
             ctx = service.context_label(row.get("ctx"))
             word = state_word(state)
@@ -317,6 +336,51 @@ class ModelTablePanel(Vertical):
         self._show_detail(index)
         detail.set_notes(self.notes)
 
+    def _missing_headers(self) -> list[str]:
+        """Files whose header is not cached yet; the worker reads these."""
+        missing: list[str] = []
+        seen: set[str] = set()
+        for row in self.rows:
+            gguf = str(row.get("gguf") or "")
+            key = gguf.lower()
+            if not gguf or key in seen:
+                continue
+            seen.add(key)
+            if discovery.cached_header(gguf) is None and Path(gguf).is_file():
+                missing.append(gguf)
+        return missing
+
+    def _prefetch_headers(self) -> None:
+        missing = self._missing_headers()
+        if not missing:
+            return
+        self._reading = len(missing)
+        try:
+            self.run_worker(
+                lambda: self._read_headers(missing),
+                thread=True,
+                name="models-headers",
+                group="models-headers",
+                exclusive=True,
+                exit_on_error=False,
+            )
+        except Exception:  # noqa: BLE001 - a page before mount still paints
+            self._reading = 0
+
+    def _read_headers(self, paths: list[str]) -> None:
+        """Read the headers off the UI thread, then repaint the rows once."""
+        for path in paths:
+            discovery.header_for(path)
+        try:
+            self.app.call_from_thread(self._headers_ready)
+        except Exception:  # noqa: BLE001 - a bare test app has no thread bridge
+            pass
+
+    def _headers_ready(self) -> None:
+        self._reading = 0
+        if self._loaded is not None and self.is_mounted:
+            self._paint(self._loaded)
+
     def _render_static(self, widget: Static, text: str, theme) -> None:
         widget.update(text)
 
@@ -327,6 +391,8 @@ class ModelTablePanel(Vertical):
         visible = self._visible_rows()
         if visible and visible < total:
             line = f"{line}; showing {visible} of {total} rows"
+        if self._reading:
+            line = f"{line}; reading {self._reading} header{'s' if self._reading != 1 else ''}"
         return line
 
     def _visible_rows(self) -> int:

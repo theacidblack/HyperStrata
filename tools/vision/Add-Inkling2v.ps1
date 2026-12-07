@@ -1,7 +1,7 @@
 # Add-Inkling2v.ps1 - put the Inkling 2 vision projector into a llama.cpp checkout.
 #
 # The pinned llama.cpp (0.4.1, 3cf03257f) has no "inkling2v" projector, so
-# strata-vision cannot encode an Inkling 2 picture until the projector is in
+# hyper-vision cannot encode an Inkling 2 picture until the projector is in
 # its checkout.  This script applies the delta in third_party/records/llama.cpp/patches/inkling2v/delta.json:
 # for each affected file it holds the exact base hash, the exact result hash
 # and a list of {old, new} text hunks, plus models/inkling2v.cpp as a new file.

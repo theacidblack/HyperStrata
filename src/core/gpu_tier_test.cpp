@@ -3,12 +3,12 @@
 // Linux alike.
 //
 // The point is the promise the owner asked for: a flag combination that cannot run on a lane must never reach it.
-// Each combination below resolves to a tier from src/strata/core/gpu_tier.hpp, and the portable tier exists for
+// Each combination below resolves to a tier from src/hyper/core/gpu_tier.hpp, and the portable tier exists for
 // all three KV formats on every lane, so every combination has an implementation.  A lane below a floor is not
-// talked onto it by STRATA_KERNEL_TIER either; the switch can only pin the portable tier.
+// talked onto it by HYPER_KERNEL_TIER either; the switch can only pin the portable tier.
 //
 // Build: part of ctest (gpu_tier_test).  Standalone: cl /std:c++20 /Iinclude src/core/gpu_tier_test.cpp
-#include "strata/core/gpu_tier.hpp"
+#include "hyper/core/gpu_tier.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -32,7 +32,7 @@ constexpr int kLanes[] = {60, 61, 70, 75, 80, 86, 89, 90, 100, 103, 120};
 }  // namespace
 
 int main() {
-    using namespace strata::core;
+    using namespace hyper::core;
 
     // One row per built lane, and the refused lane has none.
     for (int cc : kLanes) {

@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace strata::poly {
+namespace hyper {
 
 class Mmq {
 public:
@@ -19,6 +19,9 @@ public:
 
     /// This build multiplies ggml_type, and the card has a tile for a matrix of [w_rows, w_cols] of it.
     static bool fits(int ggml_type, int64_t w_rows, int64_t w_cols);
+    /// fits(), and the tile mul_mat_q_case() would choose has a `case` in this binary.  The engine's decision
+    /// point: false means take native_mmvq(), never mul().  See kernels/mmq_tile.hpp.
+    static bool admits(int ggml_type, int64_t w_rows, int64_t w_cols);
     /// Bytes of `rows` rows of `cols` values as quantize() writes them.
     static size_t q8_bytes(int64_t rows, int64_t cols);
     /// quantize() keeps the rows' block sums in halves for a matrix of ggml_type (guard_half_sums()).
@@ -47,4 +50,4 @@ private:
     void* ctx_ = nullptr;   ///< llama.cpp's launch context: a small scratch pool
 };
 
-}  // namespace strata::poly
+}  // namespace hyper

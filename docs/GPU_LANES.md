@@ -33,7 +33,7 @@ every lane `100` and up.
 
 Every attention path has two implementations: the tensor-core one (flash attention for a prompt
 batch, tensor-core decode) and a portable one (dequantize and cuBLAS, split decode). The tier is
-resolved from the lane, one row per GPU, in `include/strata/core/gpu_tier.hpp`:
+resolved from the lane, one row per GPU, in `include/hyper/core/gpu_tier.hpp`:
 
 | lane | flash attention | fp16 tensor cores | int8 tensor cores |
 | --- | --- | --- | --- |
@@ -43,13 +43,13 @@ resolved from the lane, one row per GPU, in `include/strata/core/gpu_tier.hpp`:
 
 The portable tier implements all three KV formats, q4_0, q8_0 and fp16, on every lane; a lane
 below a floor is never asked for a kernel it cannot run, and the engine never fails for lack of
-one. `STRATA_KERNEL_TIER=off` pins the portable tier on every lane for an A/B or a rollback.
+one. `HYPER_KERNEL_TIER=off` pins the portable tier on every lane for an A/B or a rollback.
 `src/core/gpu_tier_test.cpp` walks every lane and every option combination and fails if one is
 left without an implementation; it needs no GPU, so it runs on Windows and Linux alike.
 
 
 CUDA 13 dropped the three lanes below 7.5. A Pascal or Volta build needs a CUDA 12.x toolkit and
-`-DSTRATA_EXPERIMENTAL_SM60=ON`; the lab does this for you. An RTX 50 card needs CUDA 13.0 or newer:
+`-DHYPER_EXPERIMENTAL_SM60=ON`; the lab does this for you. An RTX 50 card needs CUDA 13.0 or newer:
 a 12.8 build crashed on long prompts on those cards.
 
 The two Jetson modules (Xavier, Thor) are not offered. They are aarch64 and have no lane row, and
@@ -155,10 +155,10 @@ the engine on Linux or in TCC mode on a Tesla card.
 ## Checking a card
 
 ```bat
-build-hyper\Release\strata-device --list-devices
+build-hyper\Release\hyper-device --list-devices
 ```
 
-On Linux the same program is `build-hyper/strata-device`. The lab builds it beside the engine, not
+On Linux the same program is `build-hyper/hyper-device`. The lab builds it beside the engine, not
 on PATH.
 
 It prints the card, its compute capability, the lane it falls in and the toolkit window that

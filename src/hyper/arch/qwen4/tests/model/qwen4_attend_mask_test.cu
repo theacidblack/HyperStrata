@@ -6,7 +6,7 @@
 // usage: qwen4_attend_mask_test   (exit 0: every case within kRoom of attend(), the doubles and the mask
 // reference; 77: no card)
 #include "attention/qwen4_attend_mask.hpp"
-#include "strata/hyper/kernels.hpp"
+#include "hyper/hyper/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -20,8 +20,8 @@
 
 namespace {
 
-using namespace strata::poly;
-using strata::poly::qwen4::attend_mask_block_selected;
+using namespace hyper;
+using hyper::qwen4::attend_mask_block_selected;
 
 constexpr int kD = 256, kKv = 2, kWidth = kKv * kD, kHeads = 16, kRows = 64, kMaxN = 4;
 constexpr int kSparseRows = 1024;
@@ -131,7 +131,7 @@ int dense_check(float* dq, uint8_t* kq, uint16_t* ks, uint8_t* vq, uint16_t* vs,
                nullptr, 0, 0, Kvq8{}, Kvq8{}, nullptr, 0, KQ4, VQ4);
         const std::vector<float> ref = download(out, cells);
         cudaMemset(out, 0, cells * sizeof(float));
-        strata::poly::qwen4::attend_mask_q4(dq, kq, ks, vq, vs, c.pos, c.n, kD, kHeads, kKv, scale, dsel, 512, dtail,
+        hyper::qwen4::attend_mask_q4(dq, kq, ks, vq, vs, c.pos, c.n, kD, kHeads, kKv, scale, dsel, 512, dtail,
                                             out, nullptr);
         if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
             std::printf("FAIL pos %lld rows %d: CUDA %s\n", c.pos, c.n, cudaGetErrorString(e));
@@ -213,7 +213,7 @@ int sparse_check(float* dq, uint8_t* kq, uint16_t* ks, uint8_t* vq, uint16_t* vs
             cudaMemcpy(dsel, hsel.data(), hsel.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
             cudaMemcpy(dtail, htail.data(), htail.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
             cudaMemset(out, 0, size_t(n) * kHeads * kD * sizeof(float));
-            strata::poly::qwen4::attend_mask_q4(dq, kq, ks, vq, vs, pos, n, kD, kHeads, kKv, scale, dsel, 512, dtail,
+            hyper::qwen4::attend_mask_q4(dq, kq, ks, vq, vs, pos, n, kD, kHeads, kKv, scale, dsel, 512, dtail,
                                                 out, nullptr);
             if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
                 std::printf("FAIL sparse n %d trial %d: CUDA %s\n", n, trial, cudaGetErrorString(e));
@@ -346,7 +346,7 @@ float time_kernel(bool legacy, int rows, int n_head, int64_t pos, float* dq, uin
             legacy_mask_kernel<kD><<<blocks, 32 * warps>>>(dq, kq, ks, vq, vs, pos, rows, n_head, kKv, 1.f / 16.f,
                                                            dsel, 512, dtail, out);
         } else {
-            strata::poly::qwen4::attend_mask_q4(dq, kq, ks, vq, vs, pos, rows, kD, n_head, kKv, 1.f / 16.f, dsel, 512,
+            hyper::qwen4::attend_mask_q4(dq, kq, ks, vq, vs, pos, rows, kD, n_head, kKv, 1.f / 16.f, dsel, 512,
                                                 dtail, out, nullptr);
         }
         cudaEventRecord(b);
@@ -393,7 +393,7 @@ int timing_check() {
         legacy_mask_kernel<kD><<<(rows * n_head + 7) / 8, 32 * 8>>>(dq, kq, ks, vq, vs, pos, rows, n_head, kKv,
                                                                   1.f / 16.f, dsel, 512, dtail, out);
         const std::vector<float> old_bits = download(out, q.size());
-        strata::poly::qwen4::attend_mask_q4(dq, kq, ks, vq, vs, pos, rows, kD, n_head, kKv, 1.f / 16.f, dsel, 512,
+        hyper::qwen4::attend_mask_q4(dq, kq, ks, vq, vs, pos, rows, kD, n_head, kKv, 1.f / 16.f, dsel, 512,
                                             dtail, out, nullptr);
         const std::vector<float> new_bits = download(out, q.size());
         const bool same = std::memcmp(old_bits.data(), new_bits.data(), old_bits.size() * sizeof(float)) == 0;

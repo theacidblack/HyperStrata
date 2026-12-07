@@ -1,6 +1,6 @@
 // src/hyper/arch/qwen4/ple/qwen4_ple.hpp - Qwen4's PLE n-gram table: the 64-bit n-gram hash, the per-token row lookup,
 // the row dequantiser, and a row reader with a bounded row cache.  The default backing is a read-only file
-// mapping served by the OS page cache; STRATA_PLE_MMAP=0 selects the unbuffered positioned reads as a control.
+// mapping served by the OS page cache; HYPER_PLE_MMAP=0 selects the unbuffered positioned reads as a control.
 // Header-only geometry; the reader lives in qwen4_ple.cpp.
 //
 // The element format is DERIVED from the tensor the file declares: the GGML type id gives the block
@@ -22,7 +22,7 @@
 //    pages dedupe.
 // 4. Never read it whole and never copy it into RAM; 608 MiB is the row-cache default.  The default
 //    backing is the OS file cache over a read-only mapping.  The unbuffered positioned-read arm
-//    (STRATA_PLE_MMAP=0) measured ~6 ms a 4 KiB page here and stalled decode; the mapping reads at
+//    (HYPER_PLE_MMAP=0) measured ~6 ms a 4 KiB page here and stalled decode; the mapping reads at
 //    ~0.3 ms a page because the page cache and its readahead absorb the random touches.
 // 5. One thread owns the table; gather() is not thread safe and must run on the compute thread.
 #pragma once
@@ -35,7 +35,7 @@
 
 #include "runtime/subsystem_log.hpp"
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 
 // ---------------------------------------------------------------------------------------------- geometry
 // Defaults from FACTS.md for THIS file.  They are expectations, never gates: every field below is set
@@ -64,12 +64,12 @@ inline constexpr int kPleChunkRows = 256;
 inline constexpr int kPlePagesInFlight = 8192;
 /// The row cache's default budget.  A set is eight rows of 76 bytes and the set index is mixed and taken
 /// modulo the set count, so the budget is not rounded: 608 MiB buys 2^20 sets, and a smaller machine can
-/// ask for any other size through STRATA_QWEN4_PLE_CACHE_MB.  A 16k conversation touches about 170k
+/// ask for any other size through HYPER_QWEN4_PLE_CACHE_MB.  A 16k conversation touches about 170k
 /// distinct rows and ten 4 KiB pages a token, so 2M rows turn the steady state into hits.
 inline constexpr size_t kPleDefaultCacheBytes = size_t(608) << 20;  ///< documented default; see PleTable
 /// The default backing: the OS page cache over a read-only mapping.  The positioned-read arm measured
 /// ~6 ms a 4 KiB page here (it misses the completion deadline repeatedly and stalls decode); the mapping
-/// measured ~0.3 ms a page.  STRATA_PLE_MMAP=0 selects the positioned reads as a control.
+/// measured ~0.3 ms a page.  HYPER_PLE_MMAP=0 selects the positioned reads as a control.
 inline constexpr bool kPleMmapDefault = true;
 inline constexpr int kPleMaxRowBytes = 4096;        ///< a row must fit one page; two are read when it straddles
 inline constexpr int kPleRowBytes = 72;             ///< the FACTS file's stride: 128 values, IQ4_NL blocks
@@ -174,7 +174,7 @@ void ple_decode_iq4_nl_row(const uint8_t row[kPleRowBytes], float out[kPleHeadDi
 /// A self-contained row reader for the table.  It never reads the file whole and never copies it into RAM:
 /// either the OS file cache over a read-only mapping (opt-in; rows are copied out of the view, and a
 /// miss is a page fault the kernel can satisfy from RAM or from the device and can evict) or, with
-/// STRATA_PLE_MMAP=0, one 4096-byte positioned read (two when the row straddles a page) per missing row,
+/// HYPER_PLE_MMAP=0, one 4096-byte positioned read (two when the row straddles a page) per missing row,
 /// through an I/O completion port on Windows (FILE_FLAG_NO_BUFFERING | OVERLAPPED | RANDOM_ACCESS) and a
 /// plain pread on other systems (O_DIRECT first, buffered pread as the fallback).  In the positioned path
 /// every read length is a multiple of 4096 and every buffer is page aligned, and up to kPlePagesInFlight
@@ -184,7 +184,7 @@ void ple_decode_iq4_nl_row(const uint8_t row[kPleRowBytes], float out[kPleHeadDi
 ///
 /// In the mapped path a miss is a demand page fault, one at a time unless the gather's pages are queued
 /// first; the reader does that with one batched PrefetchVirtualMemory (Windows) or MADV_WILLNEED (Linux)
-/// before it copies, so a cold gather waits on a batch instead of a page.  STRATA_PLE_PREFETCH=0 is the
+/// before it copies, so a cold gather waits on a batch instead of a page.  HYPER_PLE_PREFETCH=0 is the
 /// control arm and returns the same bytes through the serial fault path.  A prompt read queues the pages of
 /// the whole token span with prefault_tokens_async(): the pool hashes 64-token blocks in prompt order and
 /// faults each block's unique pages in the order the gather will first need them, so the layer loop starts
@@ -205,7 +205,7 @@ public:
         uint64_t cache_misses = 0;  ///< rows read from the mapping or the device (or zeroed when out of range)
         uint64_t straddles = 0;     ///< rows that crossed a 4096-byte boundary
         uint64_t out_of_range = 0;  ///< rows rejected at runtime (zeroed; logged once by the caller)
-        uint64_t prefetch_calls = 0; ///< batched OS prefetch calls issued for mapped misses (STRATA_PLE_PREFETCH)
+        uint64_t prefetch_calls = 0; ///< batched OS prefetch calls issued for mapped misses (HYPER_PLE_PREFETCH)
         uint64_t prefault_pages = 0; ///< pages a prefault touched; per 64-token block on the token form
         uint64_t prefault_tokens = 0; ///< token ids handed to prefault_tokens_async() (mapped backing only)
         uint64_t prefault_first_page = 0; ///< first page the token prefault touched (0 is also a valid page id)
@@ -223,7 +223,7 @@ public:
     /// row count differs from FACTS but is valid, meta.note says so.  `cache_bytes` is rounded down to whole
     /// 8-way sets; 0 disables the cache.
     ///
-    /// The backing is the OS page cache over a read-only mapping unless STRATA_PLE_MMAP=0; a mapping the
+    /// The backing is the OS page cache over a read-only mapping unless HYPER_PLE_MMAP=0; a mapping the
     /// volume refuses falls back to positioned reads and says so on the log line.  Nothing is ever resident.
     bool open(const std::string& path, const PleTableMeta& meta, size_t cache_bytes, std::string& err);
 
@@ -232,7 +232,7 @@ public:
 
     void close();
     bool is_open() const;
-    /// True when rows come from the file mapping (the default); false on the STRATA_PLE_MMAP=0 positioned path.
+    /// True when rows come from the file mapping (the default); false on the HYPER_PLE_MMAP=0 positioned path.
     bool is_mapped() const;
     const PleTableMeta& meta() const;
 
@@ -291,10 +291,10 @@ public:
     const std::string& last_error() const;
 
     /// "ple: table streamed from disk, <rows> rows x <dim> <type>, <GiB> GiB, cache <MiB> MiB, mapped,
-    /// OS page cache" on the mapped arm (the default), or "... no mapping" on the STRATA_PLE_MMAP=0 positioned
+    /// OS page cache" on the mapped arm (the default), or "... no mapping" on the HYPER_PLE_MMAP=0 positioned
     /// path: the reader's opened geometry, never a constant.  Empty when the table is closed.
     std::string open_line() const;
-    /// Prints open_line() once, when STRATA_SUBSYSTEM_LOG is on.  open() calls it for a production table.
+    /// Prints open_line() once, when HYPER_SUBSYSTEM_LOG is on.  open() calls it for a production table.
     void log_open() const;
 
     /// The exact byte budget the cache holds (rounds the requested budget down; never exceeds it).
@@ -318,4 +318,4 @@ const PleTable* ple_live_table();
 /// the cache hit share.  Empty when the request read no row, so a family without a table says nothing.
 std::string ple_request_line(const PleTable& table, const PleTable::Stats& before, int64_t tokens, double ms);
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

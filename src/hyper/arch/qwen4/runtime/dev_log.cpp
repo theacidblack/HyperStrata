@@ -8,7 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::poly {
+namespace hyper {
 namespace {
 
 void add(std::string& s, const char* key, const char* fmt, ...) {
@@ -38,7 +38,7 @@ std::string clean(const std::string& v) {
 }  // namespace
 
 bool dev_log_enabled() {
-    const char* v = std::getenv("STRATA_DEV_LOG");
+    const char* v = std::getenv("HYPER_DEV_LOG");
     if (v == nullptr) return false;
     char low[8];
     size_t n = 0;
@@ -174,4 +174,4 @@ std::string dev_run_line(const DevRun& r) {
     return s;
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

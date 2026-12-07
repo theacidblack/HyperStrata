@@ -24,7 +24,7 @@ in `CMakeLists.txt` is the build entry.
 | `tests/kernels/`, `tests/host/`, `tests/bench/`, `tests/manual/` | the tests, benches and parity tools |
 | `flint.hpp` | the unit's header, at the folder root |
 | `BUILD.txt` | the 21 sources the parent compiles |
-| `CMakeLists.txt` | `hs_flint_unit`, not added by the parent |
+| `CMakeLists.txt` | `hyper_flint_unit`, not added by the parent |
 | `AGENTS.md` | container rules |
 | `ARCHITECTURE.md` | load order, buffers, layer path |
 | `BENCH.md` | bench pin; all PENDING |
@@ -47,8 +47,8 @@ are listed in `ISOLATION.md`.
 
 - `kernels/kernels.cu`, `kernels/fwht.cu`, `kernels/mmq*.cu` and the
   `kernels/gdn_mma*` kernels: copies of the shared CUDA primitives. In the current
-  milestone the parent compiles each once, in `strata_poly_engine` and
-  `strata_poly_mmq`. The local `CMakeLists.txt` compiles no `.cu` file.
+  milestone the parent compiles each once, in `hyper_engine` and
+  `hyper_mmq`. The local `CMakeLists.txt` compiles no `.cu` file.
 - The engine frame: `runtime/engine.cpp`/`.hpp`, `runtime/main.cpp`, `runtime/dev_*`,
   `vision/vision*`, `cache/spill.*`, `experts/cpu_experts.*`, the conversation store
   and the policy headers.

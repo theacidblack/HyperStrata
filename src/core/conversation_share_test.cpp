@@ -5,7 +5,7 @@
 // Windows, MoveFileExW(REPLACE_EXISTING) needs every open handle on the target to allow delete:
 // before the FILE_SHARE_DELETE fix this publish failed with a sharing violation.  POSIX rename
 // already replaced an open name, so the test holds there too.
-#include "strata/core/conversation_file.hpp"
+#include "hyper/core/conversation_file.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -13,7 +13,7 @@
 #include <filesystem>
 #include <string>
 
-using namespace strata::core;
+using namespace hyper::core;
 namespace fs = std::filesystem;
 
 namespace {
@@ -40,7 +40,7 @@ SavedConversation image(std::initializer_list<int32_t> ids) {
 }  // namespace
 
 int main() {
-    const fs::path dir = fs::temp_directory_path() / ("strata-share-test-" + std::to_string(
+    const fs::path dir = fs::temp_directory_path() / ("hyper-share-test-" + std::to_string(
         std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(dir);
     const fs::path path = dir / "session.bin";

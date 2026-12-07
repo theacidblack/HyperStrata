@@ -411,10 +411,10 @@ def test_start_goes_through_the_tokenizer_then_the_server(tmp_path: Path) -> Non
     page = make_page(lab, service)
     result = page.start(confirm=True)
     assert result.ok, result.message
-    assert stages and any(str(part).endswith("strata_tokenizer.py") for part in stages[0])
+    assert stages and any(str(part).endswith("hyper_tokenizer.py") for part in stages[0])
     argv = factory_calls[0]
     assert Path(argv[1]).as_posix().endswith("serve/server.py")
-    assert "--engine" in argv and "strata" in argv and "--config" in argv
+    assert "--engine" in argv and "hyper" in argv and "--config" in argv
 
 
 # --------------------------------------------------------------------------

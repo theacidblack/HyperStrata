@@ -74,7 +74,7 @@ by `general.architecture` (`root_layout_`, `model/inkling2.cpp` 62-73).
 
 ## 5. Tests
 
-- `poly_ink_kv_fmt_test` (`tests/model/ink_kv_fmt_test.cu`, `add_test` in the parent
+- `hyper_ink_kv_fmt_test` (`tests/model/ink_kv_fmt_test.cu`, `add_test` in the parent
   CMakeLists at 2322). Writes the same K and V into q4_0, q8_0 and fp16 caches
   and checks each lane against a host reference. Needs a card; exits 77 without
   one.
@@ -127,6 +127,15 @@ engine must run every GGUF published for it, on every supported lane.
   (this is the arch that reads pictures), draft/MTP head, generation config. Each
   one is read correctly or refused by name. Silently ignoring one is a defect.
 - A gap goes into `TODO.md` under W11, ranked by how many published files hit it.
+- The GGUF is the source of truth. The tokenizer, merges, special tokens, chat
+  template, generation hints, heads and projector are read from the file at load,
+  once, and run natively. No per-model template in code, no required side file.
+  A missing key falls back to a named default printed once, or refuses by name
+  with the missing key; never another model's template.
+- Memory is the user's, not the rig's. Never refuse a file because it does not fit
+  this 8 GB / 32 GB machine: print the resident estimate and let the machine
+  decide. A 24 GB card with 96 GB RAM running a Q8_0 or BF16 set at full size is a
+  normal case, and a full-precision file must load when it fits.
 - Coverage is not claimed from a dispatch table. It needs a load record per type on
   a real lane, and a parity check before the type is called working.
 

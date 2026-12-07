@@ -106,7 +106,7 @@ def make_lab(
         ),
         encoding="utf-8",
     )
-    # A ready tokenizer pack, so start() does not run strata_tokenizer.py.
+    # A ready tokenizer pack, so start() does not run hyper_tokenizer.py.
     # The two stage tests ask for no pack: the stage is what they test.
     if pack:
         tokenizer = home / "packs" / "qwen-test" / "tokenizer"
@@ -166,7 +166,7 @@ def request_line(
 ) -> str:
     """One engine request summary, the shape the server writes to its log."""
     return (
-        f"strata serve: prompt {prompt + index} tokens = 0 reused + "
+        f"hyper serve: prompt {prompt + index} tokens = 0 reused + "
         f"{prompt + index} read in 7169 ms ({prefill} tok/s), "
         f"{output} generated in 714 ms ({decode} tok/s)"
     )
@@ -303,7 +303,7 @@ def test_the_empty_server_page_is_one_state_and_one_next_step(tmp_path: Path) ->
             assert str(page.query_one("#server-empty").render()) == "No model is running."
             assert (
                 str(page.query_one("#server-empty-note").render())
-                == "Choose a model on Launchers; its requests appear here."
+                == "Choose a model on Launchers, or press S to start the selected one; its requests appear here."
             )
             assert page.query_one("#server-empty-wrap").display
             assert page.query_one("#server-empty").display
@@ -379,7 +379,7 @@ def test_a_running_server_is_a_masthead_a_serving_block_and_the_stream(
             assert "requests" in serving, serving
             assert "now " in serving, serving
             # The serving block carries product facts only; no log text.
-            assert "strata serve:" not in serving, serving
+            assert "hyper serve:" not in serving, serving
             assert "[hyper]" not in serving, serving
             assert page.stream.display
             assert page.stream.size.height >= page.size.height // 2, (
@@ -446,6 +446,12 @@ def test_the_server_hosts_the_files_view_and_keeps_every_log_key(tmp_path: Path)
             assert page.view == "files"
             assert page.query_one("#server-files").display
             assert page.files_page.display
+
+            # A Server-page key does not fire while Files owns the screen.
+            await pilot.press("S")
+            await pilot.pause()
+            assert type(page.app.screen).__name__ != "Dialog"
+            assert page.view == "files"
 
             # The list and viewer keep search, level, follow, export and wrap.
             page.files_page.open_file(log)
@@ -605,7 +611,7 @@ def test_enter_r_and_x_drive_the_page(tmp_path: Path) -> None:
             await pilot.pause()
             assert page.last_message == "refreshed"
 
-            await pilot.press("k")
+            page.action_stop()
             await pilot.pause()
             assert type(page.app.screen).__name__ == "Dialog"
             await pilot.press("y")
@@ -623,7 +629,7 @@ def test_r_takes_over_a_server_the_lab_did_not_start(tmp_path: Path) -> None:
     read the port and take the run over, not only repaint an empty page.
     """
     held = PortHolder(
-        8099, "python.exe", 5150, '"py" -m serve.server --engine strata --port 8099'
+        8099, "python.exe", 5150, '"py" -m serve.server --engine hyper --port 8099'
     )
 
     class FakeAdopted:
@@ -758,7 +764,7 @@ def test_tokenizer_stage_runs_first_then_the_server(tmp_path: Path) -> None:
     assert result.ok, result.message
     assert len(stages) == 1
     assert stages[0][1] == "-u"
-    assert stages[0][2].endswith("strata_tokenizer.py")
+    assert stages[0][2].endswith("hyper_tokenizer.py")
     assert stages[0][stages[0].index("--gguf") + 1].endswith("model.gguf")
     assert svc.task_stage == "server"
     run_file = Path(calls[0][calls[0].index("--config") + 1])
@@ -1253,7 +1259,7 @@ def test_a_failed_tokenizer_stage_names_the_tool_and_the_way_out(
     calls: list = []
 
     def stage(argv, on_line, cwd):
-        raise FileNotFoundError("tools/strata_tokenizer.py")
+        raise FileNotFoundError("tools/hyper_tokenizer.py")
 
     svc = ServerService(
         lab,
@@ -1266,7 +1272,7 @@ def test_a_failed_tokenizer_stage_names_the_tool_and_the_way_out(
     result = svc.start()
     assert result.ok is False
     assert "tokenizer stage did not run" in result.message, result.message
-    assert "strata_tokenizer.py" in result.message, result.message
+    assert "hyper_tokenizer.py" in result.message, result.message
     assert "reinstall the lab" in result.message, result.message
     assert calls == []
 
@@ -1307,7 +1313,7 @@ def test_x_clears_a_failed_run_instead_of_asking_to_stop_nothing(
             await pilot.pause()
             assert str(page.query_one("#server-state").render()).lower() == "failed"
             page.focus()
-            await pilot.press("k")
+            page.clear_failure()
             await pilot.pause()
             assert type(page.app.screen).__name__ != "Dialog"
             assert str(page.query_one("#server-state").render()).lower() != "failed"
@@ -1336,7 +1342,7 @@ def test_the_empty_state_is_one_state_and_one_next_step_at_the_small_sizes(
             assert str(page.query_one("#server-empty").render()) == "No model is running."
             assert (
                 str(page.query_one("#server-empty-note").render())
-                == "Choose a model on Launchers; its requests appear here."
+                == "Choose a model on Launchers, or press S to start the selected one; its requests appear here."
             )
             assert page.query_one("#server-empty-wrap").display
             assert not page.query_one("#server-reason").display

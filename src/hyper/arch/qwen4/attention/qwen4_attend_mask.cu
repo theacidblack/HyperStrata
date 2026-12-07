@@ -16,7 +16,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 namespace {
 
 constexpr int kFmtQ4 = 0;
@@ -171,4 +171,4 @@ void attend_mask_f16(const float* q, const uint16_t* kh, const uint16_t* vh, int
         q, kh, nullptr, vh, nullptr, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at);
 }
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

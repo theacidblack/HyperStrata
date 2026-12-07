@@ -14,7 +14,7 @@
 //
 // The last section reads engine.cpp, as qwen4_state_test.cpp does, so the fix cannot be reverted in the source while
 // these laws still pass.
-#include "strata/core/window_budget.hpp"
+#include "hyper/core/window_budget.hpp"
 
 #include <cstdio>
 #include <filesystem>
@@ -52,7 +52,7 @@ bool has(const std::string& s, const char* part) { return s.find(part) != std::s
 }  // namespace
 
 int main() {
-    using namespace strata::core;
+    using namespace hyper::core;
 
     // The window scratch is the same for every --window: the snapshots and logit rows are sized for the widest
     // window.  If they were sized for --window, the expert cache would shrink as the window grows and the GPU/CPU

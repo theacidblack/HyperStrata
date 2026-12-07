@@ -13,7 +13,7 @@
 //
 // Needs a card; exits 77 without one, as the other card tests do.  Not in the fast lane.
 
-#include "strata/hyper/kernels.hpp"
+#include "hyper/hyper/kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -26,7 +26,7 @@
 #include <random>
 #include <vector>
 
-using namespace strata::poly;
+using namespace hyper;
 
 namespace {
 

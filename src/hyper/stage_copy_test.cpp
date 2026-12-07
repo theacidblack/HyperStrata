@@ -32,6 +32,9 @@ namespace { size_t streaming_stores = 0; }
 #if defined(_WIN32)
 #define NOMINMAX
 #include <windows.h>
+#if defined(hyper)
+#undef hyper   // rpcndr.h defines hyper as __int64; our namespace is hyper
+#endif
 #elif defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
 #include <unistd.h>
@@ -66,7 +69,7 @@ size_t check_offsets(size_t n, size_t step) {
             std::fill(destination.begin(), destination.end(), kGuard);
             auto expected = destination;
             std::copy_n(s + from, n, expected.data() + (d - destination.data()) + to);
-            strata::poly::stage_copy_streaming(d + to, s + from, n);
+            hyper::stage_copy_streaming(d + to, s + from, n);
             check(destination == expected && source == before, n, from, to);
             ++cases;
         }
@@ -131,7 +134,7 @@ size_t check_protected_ends() {
                 for (size_t i = 0; i < n; ++i) s[i] = (i * 37 + n) % 251;
                 const std::vector<unsigned char> before(s, s + n);
                 std::fill_n(d, n, kGuard);
-                strata::poly::stage_copy_streaming(d, s, n);
+                hyper::stage_copy_streaming(d, s, n);
                 check(std::equal(before.begin(), before.end(), d) && std::equal(before.begin(), before.end(), s),
                       n, source_end, destination_end);
                 ++cases;
@@ -155,10 +158,10 @@ int main() {
             streaming_stores = 0;
             auto* s = aligned(source);
             auto* d = aligned(destination) + offset;
-            strata::poly::stage_copy_streaming(d, s, n);
+            hyper::stage_copy_streaming(d, s, n);
             const size_t head = (64 - offset) % 64;
             const size_t lines = n > head ? (n - head) / 64 : 0;
-            const size_t expected = strata::poly::stage_copy_streaming_available() ? 4 * lines : 0;
+            const size_t expected = hyper::stage_copy_streaming_available() ? 4 * lines : 0;
             check(streaming_stores == expected, n, 0, offset);
             check(std::equal(d, d + n, s), n, 0, offset);
         }

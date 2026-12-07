@@ -4,7 +4,7 @@ The engine writes two files beside a model's pack folder:
 
 ``expert-profile.txt`` (format 2, ``Engine::save_profile``)::
 
-    strata-expert-profile 2
+    hyper-expert-profile 2
     model-bytes <gguf bytes>
     model-arch <family>
     model-layer <layers>
@@ -349,10 +349,10 @@ def read_header(path: str | Path) -> ProfileHeader:
     saved = 0
     for line in _header_lines(target):
         low = line.lower()
-        if line.startswith("strata-expert-profile"):
+        if line.startswith("hyper-expert-profile"):
             version = _int(line)
             continue
-        if line.startswith("strata-expert-live"):
+        if line.startswith("hyper-expert-live"):
             version = 1
             continue
         if line.startswith("model-bytes"):

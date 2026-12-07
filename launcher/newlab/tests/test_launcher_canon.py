@@ -210,7 +210,7 @@ def test_the_two_drafters_are_mutually_exclusive_and_ngram_is_free() -> None:
 def test_the_policy_diagnostics_are_in_the_lab_registry() -> None:
     from hyperlab.services import flag_docs, flags
 
-    for name in ("STRATA_POLICY_STATS", "STRATA_CARD_ROUTING"):
+    for name in ("HYPER_POLICY_STATS", "HYPER_CARD_ROUTING"):
         row = flags.flag(name)
         assert row is not None, name
         assert row.group == "ENVIRONMENT", name

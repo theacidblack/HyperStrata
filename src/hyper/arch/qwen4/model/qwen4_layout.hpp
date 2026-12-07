@@ -7,14 +7,14 @@
 // numbers are this file's (2048 wide, 128-value PLE rows, 160,003,584 rows).
 #pragma once
 
-#include "strata/artifact/gguf_reader.hpp"
+#include "hyper/artifact/gguf_reader.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace strata::poly {
+namespace hyper {
 
 /// Qwen4-35B-A3B's shape, as its GGUF declares it.  The values are the file's; nothing here is used as a
 /// run setting (context_length is read, never applied).
@@ -34,7 +34,7 @@ struct Qwen4Shape {
     int n_used = 0;               ///< 8 routed a token
     int n_ff = 0;                 ///< 512, an expert's intermediate width
     int n_ff_shexp = 0;           ///< 512, the shared expert's intermediate width
-    int n_nextn = 0;              ///< 1 nextn/MTP block
+    int n_nextn = 0;              ///< 1 nextn/MTP block; 0 when the file ships only its trunk
     int ssm_conv = 0;             ///< 4, the gated delta net's convolution kernel
     int ssm_state = 0;            ///< 128, a GDN head's state width
     int ssm_groups = 0;           ///< 16 GDN query/key head groups
@@ -58,7 +58,7 @@ struct Qwen4Shape {
     std::vector<int64_t> ple_layer_multipliers;   ///< 3 values
     std::vector<int64_t> ple_head_offsets;        ///< 16 values, the n-gram table's head starts
     std::vector<int64_t> ple_head_vocab_sizes;    ///< 16 values, the rows each head owns
-    int n_layer = 0;              ///< block_count - n_nextn = 40 trunk blocks
+    int n_layer = 0;              ///< block_count - n_nextn = 40 trunk blocks, with or without the nextn block
     int n_recurrent = 0;          ///< 30 GDN blocks
     int n_attn = 0;               ///< 11 full-attention blocks, block 40 among them
 
@@ -72,6 +72,11 @@ struct Qwen4Shape {
     }
     /// Whether block `i` is one of the 11 full-attention blocks, the MTP block included.
     bool attention_at(int i) const { return !recurrent_at(i); }
+    /// Block `i`'s compression ratio, or 0 when the file does not describe it.  Block 40 is described by a
+    /// 41-block file; a 40-block file's draft head may come from another file, and its own array stops at 39.
+    int compress_at(int i) const {
+        return i >= 0 && i < (int) compress.size() ? compress[(size_t) i] : 0;
+    }
 };
 
 /// Why block 40 cannot be the MTP drafter, or an empty string when it can.  The block must be the file's one
@@ -95,16 +100,69 @@ inline std::string qwen4_mtp_problem(const Qwen4Shape& s, bool recurrent, bool a
     return {};
 }
 
+/// The six tensors that make block 40 a usable MTP drafter, in the order the loader reads them.
+inline constexpr const char* kNextnTensorNames[6] = {
+    "nextn.eh_proj.weight",     "nextn.enorm.weight",       "nextn.hnorm.weight",
+    "nextn.hc_head_up.weight",  "nextn.hc_head_down.weight", "nextn.hc_head_norm.weight"};
+
+/// What a file's optional nextn/MTP block is.  A missing optional head is never a reason to refuse a model: a
+/// file that ships only its trunk blocks loads, with the drafter off and one line saying why.  A file that ships
+/// some of the block's tensors but not all of them is refused by name, naming the first missing tensor.  A run
+/// that asked for a head by flag (`--draft-model`, `--draft on`) and finds none is refused by name, naming the
+/// flag and the block.  Host-only so the loader and its test share one rule.
+struct NextnPlan {
+    bool trunk_only = false;  ///< no nextn tensors at all: load the trunk and leave the drafter off
+    bool draft = false;       ///< all six tensors are present: block 40 is the drafter
+    std::string note;         ///< trunk_only: the one line printed at load
+    std::string refusal;      ///< non-empty: refuse the file, by name
+};
+
+/// `has(full)` answers whether a full tensor name is in the model or the draft file; `block` is the block's
+/// prefix ("blk.40." for this model); `draft_required` is a flag that asked for the head and `flag` names it.
+template <class Has>
+NextnPlan plan_nextn(Has has, const std::string& block, bool draft_required, const char* flag) {
+    constexpr int kCount = (int) (sizeof(kNextnTensorNames) / sizeof(kNextnTensorNames[0]));
+    NextnPlan p;
+    int present = 0;
+    std::string missing;
+    for (const char* name : kNextnTensorNames) {
+        if (has(block + name)) {
+            ++present;
+        } else if (missing.empty()) {
+            missing = block + name;
+        }
+    }
+    if (present == 0) {
+        // No block at all: the trunk alone loads.  Only a flag that asked for the head turns this into a refusal.
+        if (draft_required) {
+            p.refusal = std::string("qwen4exp: ") + (flag && *flag ? flag : "the draft flag") +
+                        " needs the nextn/MTP block " + block + kNextnTensorNames[0] +
+                        ", and this file carries none";
+            return p;
+        }
+        p.trunk_only = true;
+        p.note = "qwen4exp: the file carries no nextn block, so the MTP drafter is off; the trunk runs alone";
+        return p;
+    }
+    if (present < kCount) {
+        // Some of the block is there and some is not: name the tensor that is missing, not a trunk tensor.
+        p.refusal = "qwen4exp: " + missing + " is missing; the nextn/MTP block is present but is not a usable drafter";
+        return p;
+    }
+    p.draft = true;
+    return p;
+}
+
 namespace qwen4_detail {
 
 /// Reads an integer array; every item must be numeric.  False with `err` when it is absent, not an array,
 /// truncated by the reader's sample limit, or holds a non-number.
-inline bool read_ints(const strata::MetaValue* v, const char* key, std::vector<int64_t>& out, std::string& err) {
+inline bool read_ints(const hyper::MetaValue* v, const char* key, std::vector<int64_t>& out, std::string& err) {
     if (!v) {
         err = std::string("qwen4exp: ") + key + " is missing";
         return false;
     }
-    if (v->type != strata::MetaType::ARRAY) {
+    if (v->type != hyper::MetaType::ARRAY) {
         err = std::string("qwen4exp: ") + key + " is not an array";
         return false;
     }
@@ -115,7 +173,7 @@ inline bool read_ints(const strata::MetaValue* v, const char* key, std::vector<i
     }
     out.clear();
     out.reserve(v->items.size());
-    for (const strata::MetaValue& e : v->items) {
+    for (const hyper::MetaValue& e : v->items) {
         if (!e.is_num()) {
             err = std::string("qwen4exp: ") + key + " holds a value that is not a number";
             return false;
@@ -146,14 +204,14 @@ bool read_qwen4_shape(Get get, Qwen4Shape& s, std::string& err) {
                     std::to_string(want));
     };
     auto num = [&](const char* key, int64_t& out) {
-        const strata::MetaValue* v = find(key);
+        const hyper::MetaValue* v = find(key);
         if (!v) return fail(std::string(key) + " is missing");
         if (!v->is_num()) return fail(std::string(key) + " is not a number");
         out = (int64_t) v->u;
         return true;
     };
     auto real = [&](const char* key, double& out) {
-        const strata::MetaValue* v = find(key);
+        const hyper::MetaValue* v = find(key);
         if (!v) return fail(std::string(key) + " is missing");
         if (!v->is_num()) return fail(std::string(key) + " is not a number");
         out = v->num();
@@ -166,7 +224,13 @@ bool read_qwen4_shape(Get get, Qwen4Shape& s, std::string& err) {
     int64_t v = 0;
     double d = 0.0;
 
-    if (!num("block_count", v) || !expect("block_count", v, 41)) return false;
+    // 40 blocks is the trunk alone; 41 is the trunk plus block 40, the nextn/MTP block.  The final check below
+    // pairs the count with nextn_predict_layers, so a 40-block file must declare no nextn block and a 41-block
+    // file one.
+    if (!num("block_count", v)) return false;
+    if (v != 40 && v != 41)
+        return fail("block_count is " + std::to_string(v) +
+                    ", this port runs 40 trunk blocks (block_count 40 with no nextn block, or 41 with one)");
     s.block_count = (int) v;
     if (!num("context_length", v) || !expect("context_length", v, 1048576)) return false;
     s.context_length = (int) v;
@@ -215,8 +279,22 @@ bool read_qwen4_shape(Get get, Qwen4Shape& s, std::string& err) {
     if (!num("expert_shared_feed_forward_length", v) ||
         !expect("expert_shared_feed_forward_length", v, 512)) return false;
     s.n_ff_shexp = (int) v;
-    if (!num("nextn_predict_layers", v) || !expect("nextn_predict_layers", v, 1)) return false;
-    s.n_nextn = (int) v;
+    // The nextn/MTP block is optional.  A file published without it (ggml-org, OpenUncensored, synthetic0x) is a
+    // 40-block trunk and loads with the drafter off; the key absent means 0.  A value above 1 is still refused by
+    // name, because this engine guesses with one block at most.
+    {
+        const hyper::MetaValue* nv = find("nextn_predict_layers");
+        if (nv == nullptr) {
+            s.n_nextn = 0;
+        } else {
+            if (!nv->is_num()) return fail("nextn_predict_layers is not a number");
+            const int64_t n = (int64_t) nv->u;
+            if (n < 0 || n > 1)
+                return fail("nextn_predict_layers is " + std::to_string(n) +
+                            ", this port runs a file with 0 or 1 nextn blocks");
+            s.n_nextn = (int) n;
+        }
+    }
 
     if (!num("ssm.conv_kernel", v) || !expect("ssm.conv_kernel", v, 4)) return false;
     s.ssm_conv = (int) v;
@@ -325,7 +403,13 @@ bool read_qwen4_shape(Get get, Qwen4Shape& s, std::string& err) {
         previous_end = at + rows;
     }
 
-    if (!expect("block_count - nextn_predict_layers", s.block_count - s.n_nextn, 40)) return false;
+    // 40 trunk blocks either way: a 40-block file carries no nextn block, a 41-block file carries one.  Name both
+    // shapes so a file with a mismatched pair says which counts it could have had.
+    if (s.block_count - s.n_nextn != 40)
+        return fail("block_count - nextn_predict_layers is " + std::to_string(s.block_count - s.n_nextn) +
+                    ", this port expects 40 trunk blocks: block_count 40 with no nextn block, or 41 with 1 "
+                    "(the file has block_count " + std::to_string(s.block_count) + " and nextn_predict_layers " +
+                    std::to_string(s.n_nextn) + ")");
     s.n_layer = s.block_count - s.n_nextn;
     return true;
 }
@@ -490,4 +574,4 @@ inline void route_experts(const float* logits, int n_expert, int n_used, int* id
 
 }  // namespace qwen4
 
-}  // namespace strata::poly
+}  // namespace hyper

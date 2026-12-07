@@ -5,10 +5,10 @@
 //      drafter would call, chosen at run time for the CPU it runs on);
 //   2. the block's attention over the q4_0 cache: 8 query rows x 24 heads over the context, which is where a long
 //      context is paid.  Keys and values are read once, scores first, then the values.
-// Gate: the card's block is measured at 6.2 ms (STRATA_ROUND_PROF).  Dearer than that on the CPU, a CPU drafter
+// Gate: the card's block is measured at 6.2 ms (HYPER_ROUND_PROF).  Dearer than that on the CPU, a CPU drafter
 // costs more time than the VRAM it frees is worth.
 //
-// Build: part of the project (target poly_draft_cpu_bench).  Run: poly_draft_cpu_bench DRAFTER.gguf [THREADS] [POS]
+// Build: part of the project (target hyper_draft_cpu_bench).  Run: hyper_draft_cpu_bench DRAFTER.gguf [THREADS] [POS]
 #include "experts/cpu_experts.hpp"
 
 #include "ggml.h"
@@ -194,9 +194,9 @@ inline void axpy128(float* acc, const float* v, float w) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    using strata::poly::Workers;
+    using hyper::Workers;
     if (argc < 2) {
-        std::fprintf(stderr, "usage: poly_draft_cpu_bench DRAFTER.gguf [THREADS] [POS]\n");
+        std::fprintf(stderr, "usage: hyper_draft_cpu_bench DRAFTER.gguf [THREADS] [POS]\n");
         return 2;
     }
     const int threads = argc > 2 ? std::atoi(argv[2]) : 6;

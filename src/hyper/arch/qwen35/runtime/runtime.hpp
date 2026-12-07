@@ -3,7 +3,7 @@
 
 #include "engine.hpp"
 
-#include "strata/artifact/gguf_reader.hpp"
+#include "hyper/artifact/gguf_reader.hpp"
 
 #include <cuda_runtime.h>
 
@@ -17,7 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace strata::poly {
+namespace hyper {
 
 constexpr uint32_t kTypeF32 = 0, kTypeBF16 = 30;
 constexpr int kMaxUsed = 32;
@@ -153,6 +153,19 @@ public:
         const auto it = where_.find(name);
         return it == where_.end() ? nullptr : it->second.t;
     }
+    /// Whether any tensor names the nextn (draft) block: a standalone draft head has these and no trunk.
+    bool has_nextn_tensor() const {
+        for (const auto& kv : where_)
+            if (kv.first.find(".nextn.") != std::string::npos) return true;
+        return false;
+    }
+    /// Whether any tensor is in the first trunk block.  A draft head starts at block_count-1 instead, so
+    /// the absence of blk.0.* is what tells the two files apart.
+    bool has_trunk_block() const {
+        for (const auto& kv : where_)
+            if (kv.first.rfind("blk.0.", 0) == 0) return true;
+        return false;
+    }
     const uint8_t* data(const TensorInfo& t) const { return where_.at(t.name).file->tensor_data(t); }
     /// Each file's mapped bytes, in the order of paths(); {nullptr, 0} for a file without tensors.
     std::vector<std::pair<const uint8_t*, size_t>> views() const {
@@ -210,4 +223,4 @@ private:
     std::unordered_map<std::string, Where> where_;
 };
 
-}  // namespace strata::poly
+}  // namespace hyper

@@ -37,7 +37,7 @@ def test_hyper_arch_reaches_the_family_tables():
     svc.apply_settings(model_settings(HYPER))
     assert svc.model_arch == "qwen4exp"
     assert archs.model_card_sampling(svc.model_arch, True) == archs.MODEL_CARD_SAMPLING["qwen4"]
-    assert (archs.mechanism_note(svc.model_arch, {"STRATA_QWEN4_QSA": "0"})
+    assert (archs.mechanism_note(svc.model_arch, {"HYPER_QWEN4_QSA": "0"})
             .startswith("qwen4 mechanism: "))
     assert archs.vision_support(svc.model_arch)[1] == "this model has no picture path; qwen4exp reads text only"
 
@@ -54,14 +54,14 @@ def test_hyper_without_arch_stays_unknown():
     assert model_settings({"exe": "hyper.exe"})["model_arch"] is None
 
 
-def test_non_poly_engines_keep_their_arch_or_default():
-    assert model_settings({"exe": "strata.exe", "arch": "flint"})["model_arch"] == "flint"
-    assert model_settings({"exe": "strata.exe"})["model_arch"] == archs.default_arch()
+def test_non_hyper_engines_keep_their_arch_or_default():
+    assert model_settings({"exe": "hyper.exe", "arch": "flint"})["model_arch"] == "flint"
+    assert model_settings({"exe": "hyper.exe"})["model_arch"] == archs.default_arch()
 
 
 def test_arch_is_the_only_key_that_differs_between_engines():
     hyper = model_settings({"exe": "hyper.exe", "arch": "qwen4exp"})
-    other = model_settings({"exe": "strata.exe", "arch": "qwen4exp"})
+    other = model_settings({"exe": "hyper.exe", "arch": "qwen4exp"})
     assert hyper["model_arch"] == other["model_arch"] == "qwen4exp"
     assert {k: v for k, v in hyper.items() if k != "model_arch"} == \
         {k: v for k, v in other.items() if k != "model_arch"}

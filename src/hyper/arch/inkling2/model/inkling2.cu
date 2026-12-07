@@ -7,8 +7,8 @@
 // small fp16 workspace in shared memory before that read, so the lane math is the fp16 lane's.
 #include "inkling2_kernels.hpp"
 
-#include "strata/hyper/fwht.hpp"
-#include "strata/hyper/kernels.hpp"
+#include "hyper/hyper/fwht.hpp"
+#include "hyper/hyper/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -20,7 +20,7 @@
 #include <cstdlib>
 #include <stdexcept>
 
-namespace strata::poly {
+namespace hyper {
 namespace {
 
 inline cudaStream_t cs(void* s) { return (cudaStream_t) s; }
@@ -1938,4 +1938,4 @@ void ds_markov_step(const float* ctx_h, const float* ctx_f, const float* bias, c
     ds_markov_step_kernel<<<grid((size_t) rank, 128), 128, 0, cs(stream)>>>(ctx_h, ctx_f, bias, sp, state, latent, rank);
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

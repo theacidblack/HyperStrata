@@ -368,7 +368,7 @@ counts only numbers after the fix.
 
 - Rope is partial: 64 of 256 dims, sections 11/11/10/0. A full-width rope read is wrong.
 - `ssm_a` holds `-exp(A_log)` on this arch. `clover_moe` stores raw `A_log`.
-  `STRATA_SSM_A_SIGN` overrides the sign when a file disagrees.
+  `HYPER_SSM_A_SIGN` overrides the sign when a file disagrees.
 - The GDN gate is `z * sigmoid(z)`; the attention gate is plain `sigmoid(z)`. Swapping them
   gives plausible but wrong output.
 - The nextn block is stored as layer `n_layer_`, so any layer walk needs the index shift. Q6_K
@@ -380,12 +380,12 @@ counts only numbers after the fix.
 
 ### Tests
 
-C++: `poly_q35_scratch_arena_test`, `poly_gdn_mma_state_test`, `poly_gdn_mma_control_test`,
-`poly_gdn_mma_policy_test`, `poly_fdec128_test`, `poly_guesses_test`.
+C++: `hyper_q35_scratch_arena_test`, `hyper_gdn_mma_state_test`, `hyper_gdn_mma_control_test`,
+`hyper_gdn_mma_policy_test`, `hyper_fdec128_test`, `hyper_guesses_test`.
 
 Python: `tests/arch/registry_parity_test.py`, `serve/test_archs.py`, `serve/test_q36_config.py`.
 
-`poly_fdec128_test` pins the 128-wide decode shape, `poly_guesses_test` pins the 131072 guess
+`hyper_fdec128_test` pins the 128-wide decode shape, `hyper_guesses_test` pins the 131072 guess
 vocabulary, and `registry_parity_test.py` pins the three accepted arch strings.
 
 ## Status

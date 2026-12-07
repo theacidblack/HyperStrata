@@ -14,10 +14,10 @@ remains are comments and env names in shared files:
 
 | file | count | what |
 | --- | ---: | --- |
-| `runtime/engine.cpp` | 6 | `STRATA_STAGE_INFO`, `STRATA_STAGE_LOG`, `STRATA_STAGE_GROUP_MAX` reads and comments in shared staging code |
-| `runtime/engine.hpp` | 5 | `STRATA_STAGE_INFO` member comments (1110-1114) |
+| `runtime/engine.cpp` | 6 | `HYPER_STAGE_INFO`, `HYPER_STAGE_LOG`, `HYPER_STAGE_GROUP_MAX` reads and comments in shared staging code |
+| `runtime/engine.hpp` | 5 | `HYPER_STAGE_INFO` member comments (1110-1114) |
 | `vision/vision.cpp` | 0 | the `PROJECTOR_TYPE_INKLING2V` branch was deleted |
-| `kernels/mmq_nvfp4_halves.cu` | 5 | `STRATA_NVFP4_HALVES` |
+| `kernels/mmq_nvfp4_halves.cu` | 5 | `HYPER_NVFP4_HALVES` |
 | `kernels/kernels.cu` | 8 | comments naming Flint and Qwen35 |
 | `kernels/fattn*` | - | no such file exists here |
 | `kernels/mmq.cu` 1, `vision/vision_registry.hpp` 0 | 1 | comments only |
@@ -39,12 +39,12 @@ which is this unit's own file.
 
 ## 2. Includes
 
-### 2a. Project headers (`strata/...`)
+### 2a. Project headers (`hyper/...`)
 
 35 distinct headers, unchanged by the move. The live `${CMAKE_SOURCE_DIR}/include`
-comes first on the unit's include path. They span `strata/hyper/*`,
-`strata/kernels/*`, the `strata/core/*` policies and the conversation headers,
-`strata/platform/*`, `strata/spec/*` and `strata/artifact/gguf_reader.hpp`.
+comes first on the unit's include path. They span `hyper/hyper/*`,
+`hyper/kernels/*`, the `hyper/core/*` policies and the conversation headers,
+`hyper/platform/*`, `hyper/spec/*` and `hyper/artifact/gguf_reader.hpp`.
 
 ### 2b. Engine-relative includes
 
@@ -66,7 +66,7 @@ inside this folder. Both are dead copies of `src/hyper/*` tests.
 - llama.cpp tile headers: `common.cuh`, `mmq.cuh`, `quantize.cuh`.
 - CUDA: `cuda_runtime.h`, `cuda_fp16.h`, `cuda.h`, `cublas_v2.h`.
 - System and platform headers, including `windows.h`, `psapi.h`, `unistd.h`,
-  `sys/mman.h`, `strata_build_arch.h`.
+  `sys/mman.h`, `hyper_build_arch.h`.
 
 ### 2d. Relative includes that leave the folder
 
@@ -86,15 +86,15 @@ From `CMakeLists.txt`:
 
 | entry | resolves to |
 | --- | --- |
-| `strata_poly_mmq` | the parent's mmq and NVFP4 library |
-| `strata_kernels` | the parent's kernels library |
-| `strata_spec` | the parent's spec library |
+| `hyper_mmq` | the parent's mmq and NVFP4 library |
+| `hyper_kernels` | the parent's kernels library |
+| `hyper_spec` | the parent's spec library |
 | `ggml-cpu`, `ggml-base` | the pinned llama.cpp checkout |
 | `Threads::Threads` | system threads |
-| `mtmd`, `llama` | only when `STRATA_ENABLE_VISION` |
+| `mtmd`, `llama` | only when `HYPER_ENABLE_VISION` |
 
-Compile definitions: `STRATA_DEV_ENV_CUDA=1`, `STRATA_Q6K_EXPERTS=1`,
-`GGML_USE_CPU`, `STRATA_POLY_GDN_MMA=1`, and `STRATA_ENABLE_VISION=1` when
+Compile definitions: `HYPER_DEV_ENV_CUDA=1`, `HYPER_Q6K_EXPERTS=1`,
+`GGML_USE_CPU`, `HYPER_GDN_MMA_KERNELS=1`, and `HYPER_ENABLE_VISION=1` when
 vision is on. No link entry points at this folder, and the target is not added
 by the parent yet.
 
@@ -108,8 +108,8 @@ The parent compiles the shared kernels once:
 
 | library | sources |
 | --- | --- |
-| `strata_poly_engine` (`dev/CMakeLists.txt:2174`) | `src/hyper/kernels.cu`, `src/hyper/fwht.cu` |
-| `strata_poly_mmq` (`dev/CMakeLists.txt:1996,2008`) | `mmq.cu`, `mmq_nvfp4*.cu` and the llama.cpp tiles |
+| `hyper_engine` (`dev/CMakeLists.txt:2174`) | `src/hyper/kernels.cu`, `src/hyper/fwht.cu` |
+| `hyper_mmq` (`dev/CMakeLists.txt:1996,2008`) | `mmq.cu`, `mmq_nvfp4*.cu` and the llama.cpp tiles |
 
 The unit target lists its copies of `kernels/kernels.cu`, `kernels/mmq.cu` and
 `kernels/mmq_nvfp4*.cu` as well. Building both defines the same symbols twice, so

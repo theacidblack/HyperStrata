@@ -14,18 +14,19 @@
 #include "engine.hpp"
 #include "drafter/guesses.hpp"
 #include "main_cli_env.hpp"
+#include "model/metadata_gates.hpp"
 #include "subsystem_log.hpp"
 #include "vision/vision.hpp"
 #include "vision/vision_registry.hpp"
-#include "strata/core/conversation_file.hpp"
-#include "strata/core/conversation_memory.hpp"
-#include "strata/core/device.hpp"
-#include "strata/core/gpu_lane.hpp"
-#include "strata/core/batch_finish.hpp"
-#include "strata/core/tail_policy.hpp"
-#include "strata/core/logit_guard.hpp"
-#include "strata/spec/draft_policy.hpp"
-#include "strata/spec/suffix_drafter.hpp"
+#include "hyper/core/conversation_file.hpp"
+#include "hyper/core/conversation_memory.hpp"
+#include "hyper/core/device.hpp"
+#include "hyper/core/gpu_lane.hpp"
+#include "hyper/core/batch_finish.hpp"
+#include "hyper/core/tail_policy.hpp"
+#include "hyper/core/logit_guard.hpp"
+#include "hyper/spec/draft_policy.hpp"
+#include "hyper/spec/suffix_drafter.hpp"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -63,24 +64,29 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#if defined(hyper)
+#undef hyper   // rpcndr.h defines hyper as __int64; our namespace is hyper
+#endif
 #undef far   // a word of this file's
 #endif
 
-#ifndef STRATA_VERSION
-#define STRATA_VERSION "dev"
+#ifndef HYPER_VERSION
+#define HYPER_VERSION "dev"
 #endif
 
 namespace {
 
-using strata::poly::CacheOptions;
-using strata::poly::Conversations;
-using strata::poly::Engine;
-using strata::poly::Guesses;
-using strata::poly::KvFmt;
-using strata::poly::cache_bias_help;
-using strata::poly::kv_format_help;
-using strata::poly::Options;
-using strata::poly::VisionEncoder;
+using hyper::CacheOptions;
+using hyper::Conversations;
+using hyper::Engine;
+using hyper::Guesses;
+using hyper::KvFmt;
+using hyper::cache_bias_help;
+using hyper::kv_format_help;
+using hyper::Options;
+using hyper::StopGate;
+using hyper::gate_stops;
+using hyper::VisionEncoder;
 using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
@@ -164,7 +170,7 @@ public:
             logits = pen_.data();
         }
         if (s.temperature <= 0.f) {
-            const int id = strata::poly::most_likely(logits, n_vocab);
+            const int id = hyper::most_likely(logits, n_vocab);
             // A NaN or an infinity is not a probability.  The caller ends the answer and drops the state.
             if (n_vocab <= 0 || !std::isfinite(logits[id])) nonfinite_ = true;
             return id;
@@ -179,7 +185,7 @@ public:
         cand_.clear();
         bool poison = false;
         for (int i = 0; i < n_vocab; ++i) {
-            if (strata::core::logit_unusable(logits[i])) {
+            if (hyper::core::logit_unusable(logits[i])) {
                 poison = true;
                 continue;
             }
@@ -195,7 +201,7 @@ public:
         }
         if (poison) {
             nonfinite_ = true;
-            return strata::core::finite_argmax(logits, n_vocab);
+            return hyper::core::finite_argmax(logits, n_vocab);
         }
         std::sort_heap(cand_.begin(), cand_.end(), by_logit);
 
@@ -203,9 +209,9 @@ public:
         // finite token behind.  The caller stops the answer instead of drawing from poison.
         sel_logits_.resize(cand_.size());
         for (size_t i = 0; i < cand_.size(); ++i) sel_logits_[i] = cand_[i].logit;
-        if (strata::core::list_unusable(sel_logits_.data(), (int) sel_logits_.size())) {
+        if (hyper::core::list_unusable(sel_logits_.data(), (int) sel_logits_.size())) {
             nonfinite_ = true;
-            return strata::core::finite_argmax(logits, n_vocab);
+            return hyper::core::finite_argmax(logits, n_vocab);
         }
 
         if (s.top_p < 1.f) {
@@ -233,9 +239,9 @@ public:
         // list is checked too.  Temperature 0 was handled above; this guards any positive value the config takes.
         sel_logits_.resize(cand_.size());
         for (size_t i = 0; i < cand_.size(); ++i) sel_logits_[i] = cand_[i].logit;
-        if (strata::core::list_unusable(sel_logits_.data(), (int) sel_logits_.size())) {
+        if (hyper::core::list_unusable(sel_logits_.data(), (int) sel_logits_.size())) {
             nonfinite_ = true;
-            return strata::core::finite_argmax(logits, n_vocab);
+            return hyper::core::finite_argmax(logits, n_vocab);
         }
         softmax();
         return cand_[std::discrete_distribution<size_t>(p_.begin(), p_.end())(rng)].id;
@@ -307,11 +313,11 @@ uint64_t fnv1a(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
     return h;
 }
 
-// A request's pictures: strata-vision's records (tools/vision/strata_vision.cpp), one after the other in the
+// A request's pictures: hyper-vision's records (tools/vision/hyper_vision.cpp), one after the other in the
 // order of the prompt.
 struct Pictures {
     std::vector<float> rows;
-    std::vector<strata::poly::Image> at;
+    std::vector<hyper::Image> at;
 };
 
 // Reads a request's pictures and finds their places: each takes the next run of `pad` in ids, a token a row.
@@ -333,7 +339,7 @@ std::string take_pictures(const std::string& path, int32_t pad, int n_embd, std:
         if (got == 0) break;
         if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[1] > 1 << 20 || hdr[2] < 1 || hdr[3] < 1 ||
             (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != n_embd) {
-            err = "bad embeddings file (expected strata-vision records of width " + std::to_string(n_embd) + ")";
+            err = "bad embeddings file (expected hyper-vision records of width " + std::to_string(n_embd) + ")";
             break;
         }
         constexpr int64_t kMaxPictureValues = int64_t(64) << 20;   // 67,108,864 values (256 MiB of float) a record
@@ -442,7 +448,7 @@ struct CacheFlags {
     CacheOptions o;
     long long min_free_mib = 2560;   // parking leaves this much physical RAM free
     bool park_auto = false;          // --conversation-cache-mib auto: park_mib from the RAM free once loaded
-    bool after_answer = true;        // a checkpoint at each answer's end; STRATA_CACHE_AFTER_ANSWER=0 is the control
+    bool after_answer = true;        // a checkpoint at each answer's end; HYPER_CACHE_AFTER_ANSWER=0 is the control
 };
 
 // Whether the repeat lookup still pays, over the rounds of one request (Session::generate()).  A lookup round is
@@ -461,8 +467,8 @@ struct LookupGate {
     bool on = true;                        // the repeat may be asked this round
     bool announced = false;                // this run has said which way it is
     int off_for = 0;                       // decode rounds since the guesses were turned off
-    // STRATA_SPEC_FIXED=1: the repeat is never turned off on measured time; the ring is still filled.
-    const bool fixed = std::getenv("STRATA_SPEC_FIXED") != nullptr;
+    // HYPER_SPEC_FIXED=1: the repeat is never turned off on measured time; the ring is still filled.
+    const bool fixed = std::getenv("HYPER_SPEC_FIXED") != nullptr;
     int head = 0, used = 0;                // the ring's next slot, and the slots in it
     int offered = 0, accepted = 0;         // the window's guesses, and the accepted ones
     int timed = 0;                         // its rounds whose time was counted
@@ -563,28 +569,28 @@ struct Session {
     // Guesses at the tokens to come, checked a window at a time (Engine::window).  They come from the block some
     // files carry for it (Engine::draft), and from the conversation: when the last tokens repeat an earlier stretch
     // of it, what followed there is the guess.  The policy learns from the windows so far, their hits and their
-    // time, which of the two pays.  It and the repeats are the other engine's (strata/spec).
+    // time, which of the two pays.  It and the repeats are the other engine's (hyper/spec).
     int most;                             // the tokens of a window at most; 1: no guesses
     bool look;                            // guess from repeats
     int mtp_guesses;                      // the block's own depth
     int ngram_guesses;                    // the repeat's own depth
-    strata::spec::SuffixDrafter repeats;
-    strata::spec::DraftPolicy policy;
+    hyper::spec::SuffixDrafter repeats;
+    hyper::spec::DraftPolicy policy;
     LookupGate gate;                      // whether the repeat is asked at all: its guesses must pay (LookupGate)
     Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
     bool block_on;                        // the block may be asked this request
-    // STRATA_DEV_LOG=1: the developer line's two clock reads a round (drafter) and one an
+    // HYPER_DEV_LOG=1: the developer line's two clock reads a round (drafter) and one an
     // accepted step (its histogram) run; nothing else in generate() changes.
     bool dev_log = false;
-    // STRATA_SPEC_FIXED=1: the window's width and drafter are fixed by the proposal, never by measured time.
-    const bool spec_fixed = std::getenv("STRATA_SPEC_FIXED") != nullptr;
+    // HYPER_SPEC_FIXED=1: the window's width and drafter are fixed by the proposal, never by measured time.
+    const bool spec_fixed = std::getenv("HYPER_SPEC_FIXED") != nullptr;
 
     Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, const SpecOpts& s)
         : engine(e), eos(std::move(eos_ids)), flags(f), kept(e, with_floor(f)),
           most((s.ngram || s.block) && e.max_window() > 1
-                   ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT)
+                   ? std::min<int>(e.max_window(), hyper::spec::DraftPolicy::kMaxT)
                    : 1),
           look(s.ngram && s.ngram_match > 0 && s.ngram_guesses > 0 && most > 1),
           mtp_guesses(s.mtp_guesses),
@@ -593,14 +599,14 @@ struct Session {
           policy(most),
           block_on(s.block && e.drafts() && s.mtp_guesses > 0) {
         // The startup line for the repeat lookup: on in every family, no weights loaded.  Off is quiet unless
-        // STRATA_SUBSYSTEM_DEBUG=1, and STRATA_SUBSYSTEM_LOG=0 silences both.
-        if (strata::poly::subsystem_log_enabled()) {
+        // HYPER_SUBSYSTEM_DEBUG=1, and HYPER_SUBSYSTEM_LOG=0 silences both.
+        if (hyper::subsystem_log_enabled()) {
             const int window = std::min(most, std::max(1, s.ngram_guesses + 1));
             if (look)
                 std::fprintf(stderr, "%s\n",
-                             strata::poly::lookup_start_line(true, s.ngram_match, window, s.ngram_guesses).c_str());
-            else if (strata::poly::subsystem_debug_enabled())
-                std::fprintf(stderr, "%s\n", strata::poly::lookup_start_line(false, 0, 0, 0).c_str());
+                             hyper::lookup_start_line(true, s.ngram_match, window, s.ngram_guesses).c_str());
+            else if (hyper::subsystem_debug_enabled())
+                std::fprintf(stderr, "%s\n", hyper::lookup_start_line(false, 0, 0, 0).c_str());
         }
     }
 
@@ -608,7 +614,7 @@ struct Session {
         CacheOptions o = f.o;
         o.log = stderr;
         o.admit = [floor = (uint64_t) f.min_free_mib << 20](size_t bytes) {
-            return strata::core::conversation_memory_admit(strata::core::available_host_bytes(), bytes, floor);
+            return hyper::core::conversation_memory_admit(hyper::core::available_host_bytes(), bytes, floor);
         };
         return o;
     }
@@ -626,7 +632,7 @@ struct Session {
         double draft_ms = 0;                       // time in the drafter, two reads a round
         int64_t accept[9] = {};                    // verified steps that accepted k extra tokens
         int64_t verify_rows = 0;                   // rows of every verify pass, summed
-        strata::poly::DevSteps steps;              // one duration per decode step, for the histogram
+        hyper::DevSteps steps;              // one duration per decode step, for the histogram
     };
 
     // Reads the prompt and generates.  on_token gets every token, the end-of-sequence one included.  The rows of
@@ -640,9 +646,9 @@ struct Session {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
-        // STRATA_READ_TIMING=1: one line with the prompt's phases, so a fixed cost is seen rather than guessed at.
+        // HYPER_READ_TIMING=1: one line with the prompt's phases, so a fixed cost is seen rather than guessed at.
         // Off by default and no clock is read when it is unset.
-        const bool rt = std::getenv("STRATA_READ_TIMING") != nullptr;
+        const bool rt = std::getenv("HYPER_READ_TIMING") != nullptr;
         double t_setup = 0, t_before = 0, t_read = 0, t_last = 0;
         engine.images(pictures.at.data(), (int) pictures.at.size());
         r.resume = kept.resume(ids);
@@ -782,7 +788,7 @@ struct Session {
             return false;
         };
         if (max_new > 0) {
-            int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
+            int32_t w[hyper::spec::DraftPolicy::kMaxT], d[hyper::spec::DraftPolicy::kMaxT];
             // MTP's depth is its own: the block may guess this many tokens, never more than the window.
             const int block_window =
                 engine.guesses_at_once() ? most : std::min(most, std::max(1, mtp_guesses + 1));
@@ -790,13 +796,13 @@ struct Session {
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             if (std::strcmp(r.finish, "nonfinite") == 0) forgot_bad();
             while (std::strcmp(r.finish, "nonfinite") != 0 && show(t)) {
-                // STRATA_DEV_LOG=1: this step's duration, recorded on every exit (continue, break or the end).
+                // HYPER_DEV_LOG=1: this step's duration, recorded on every exit (continue, break or the end).
                 // Off by default; two clock reads a step, never a token.
                 struct StepClock {
                     const bool on;
                     const Clock::time_point t0;
-                    strata::poly::DevSteps* out;
-                    explicit StepClock(strata::poly::DevSteps* o) : on(o != nullptr), t0(on ? Clock::now() : Clock::time_point{}), out(o) {}
+                    hyper::DevSteps* out;
+                    explicit StepClock(hyper::DevSteps* o) : on(o != nullptr), t0(on ? Clock::now() : Clock::time_point{}), out(o) {}
                     ~StepClock() { if (on) out->add(ms_since(t0)); }
                 } step_clock(dev_log ? &r.steps : nullptr);
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
@@ -816,7 +822,7 @@ struct Session {
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
-                // STRATA_SPEC_FIXED: neither the confident-repeat rule nor the policy's learned choice weighs in;
+                // HYPER_SPEC_FIXED: neither the confident-repeat rule nor the policy's learned choice weighs in;
                 // the block's window is the one the file allows, so a round's rows do not depend on measured time.
                 const bool blocks =
                     block_on && room && (spec_fixed || !(k == widest - 1 && policy.lookup_rate(match) >= 0.9));
@@ -825,7 +831,7 @@ struct Session {
                 const auto count = [&](int in, int n) {
                     return guesses.end(in, n, ms_since(round), engine.took_record());
                 };
-                strata::spec::DraftPolicy::Pick use;
+                hyper::spec::DraftPolicy::Pick use;
                 if (spec_fixed) {
                     // the widest proposal the repeat made, else the block's full window: no time comparison
                     use.lookup = k > 0;
@@ -968,8 +974,8 @@ struct Slot {
 // read from where the engine has them mapped) and what decides the bytes of a row and of a state.  A change in
 // the middle of a model file that keeps its size is not seen.
 uint64_t session_binds(const Engine& engine) {
-    strata::core::SessionIdentityBuilder b(0x504f4c5953455353ull);
-    b.str("engine", STRATA_VERSION);
+    hyper::core::SessionIdentityBuilder b(0x504f4c5953455353ull);
+    b.str("engine", HYPER_VERSION);
     for (const auto& [data, size] : engine.model_views()) {
         const size_t edge = std::min<size_t>(size, 1u << 20);
         b.u64("size", size);
@@ -1022,7 +1028,7 @@ std::string pin_session(Session& ss, const std::string& name, bool& io) {
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) return no("the file cannot be opened");
     io = false;
-    strata::core::SessionHasher hash;
+    hyper::core::SessionHasher hash;
     const auto get = [&](void* p, size_t n) {
         in.read((char*) p, (std::streamsize) n);
         if ((size_t) in.gcount() != n) return false;
@@ -1050,7 +1056,7 @@ std::string pin_session(Session& ss, const std::string& name, bool& io) {
 // short fails its hash and is refused.  False: the engine cannot go on, and FATAL was answered.
 bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
     namespace fs = std::filesystem;
-    using strata::core::SessionError;
+    using hyper::core::SessionError;
     using Restored = Conversations<Engine>::Restored;
     Engine& engine = ss.engine;
     const Clock::time_point t0 = Clock::now();
@@ -1058,7 +1064,7 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
         for (char& c : why)
             if (c == '\n' || c == '\r') c = ' ';
         std::fprintf(stderr, "hyper: session %s %s: %s\n", save ? "save" : "restore", name.c_str(), why.c_str());
-        std::printf("SERR %s 0 %s\n", strata::core::session_error_name(kind), why.c_str());
+        std::printf("SERR %s 0 %s\n", hyper::core::session_error_name(kind), why.c_str());
         std::fflush(stdout);
         return true;
     };
@@ -1068,7 +1074,7 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
     const fs::path path = session_path(name);
     const uint64_t frame = kSessionFrame;
     std::error_code ec;
-    strata::core::SessionHasher hash;
+    hyper::core::SessionHasher hash;
     uint64_t done = 0, said = 0, total = 0;
     const auto moved = [&] {
         std::printf("SESSION %llu %llu\n", (unsigned long long) (said = done), (unsigned long long) total);
@@ -1184,10 +1190,10 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
     return true;
 }
 
-int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& env_in) {
+int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in) {
     Engine& engine = ss.engine;
-    ss.dev_log = strata::poly::dev_log_enabled();
-    strata::poly::DevRun dev_run;
+    ss.dev_log = hyper::dev_log_enabled();
+    hyper::DevRun dev_run;
     std::vector<Slot> slots((size_t) engine.sequences() - 1);
     if (!ss.pinned.empty()) {
         // A file that cannot be used is named and the engine starts without it: the first request that brings the
@@ -1200,20 +1206,20 @@ int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& 
     engine.trim();
     // Said once, on or off, so a run's log shows which it was.
     std::fprintf(stderr, "hyper: conversation cache: a checkpoint at the end of each answer is %s "
-                         "(STRATA_CACHE_AFTER_ANSWER=0 turns it off)\n",
+                         "(HYPER_CACHE_AFTER_ANSWER=0 turns it off)\n",
                  ss.flags.after_answer ? "on" : "off");
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d sessions=1 pinned_tokens=%lld engine=" STRATA_VERSION " arch=%s\n",
+                "batch_slots=%d sessions=1 pinned_tokens=%lld engine=" HYPER_VERSION " arch=%s\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 (long long) engine.vram_free_mib(), (int) slots.size(), (long long) ss.kept.pinned_tokens(),
-                strata::core::compiled_gpu_archs());
+                hyper::core::compiled_gpu_archs());
     // The startup storybook: one header, once, before the first request.  It shares the developer
     // log's switch, so a run that sends DEV lines also says which machine, model and arms it ran.
-    if (ss.dev_log && strata::poly::dev_env_enabled()) {
+    if (ss.dev_log && hyper::dev_env_enabled()) {
         const std::vector<std::string> lines =
-            strata::poly::dev_env_lines(strata::poly::dev_env_gather(env_in));
+            hyper::dev_env_lines(hyper::dev_env_gather(env_in));
         for (const std::string& line : lines) std::fprintf(stderr, "%s\n", line.c_str());
     }
     std::printf("READY %d stop\n", engine.max_context());
@@ -1284,7 +1290,7 @@ int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& 
                 }
                 ++sl.produced;
                 std::printf("BT %zu %d\n", which[i], (int) id);
-                const char* fin = strata::core::batch_finish(
+                const char* fin = hyper::core::batch_finish(
                     false, ss.is_eos(id), sl.stop, sl.produced, sl.max_new,
                     (long long) sl.held.size() + 2 <= engine.max_context());
                 if (fin) end_slot(fin);
@@ -1375,7 +1381,7 @@ int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& 
         }
         if (line == "QUIT") break;
         if (line.empty()) continue;
-        // ENC <image> <out>: the in-engine encoder (--mmproj), the same line the separate strata-vision tool reads.
+        // ENC <image> <out>: the in-engine encoder (--mmproj), the same line the separate hyper-vision tool reads.
         // Paths are split at the last space, as the tool splits them, so an image path may contain spaces.
         if (line.rfind("ENC ", 0) == 0) {
             const std::string rest = line.substr(4);
@@ -1447,7 +1453,7 @@ int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& 
             try {
                 const Clock::time_point t0 = Clock::now();
                 const int before = engine.cached_experts();
-                // The operator's resize is the one thing a freeze gives way to (STRATA_FREEZE_EXPERTS):
+                // The operator's resize is the one thing a freeze gives way to (HYPER_FREEZE_EXPERTS):
                 // the cache it leaves is what every request after reads, and stays frozen again.
                 engine.unfreeze_experts();
                 engine.resize_cache((int) reserve);
@@ -1524,7 +1530,7 @@ int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& 
             continue;
         }
 
-        const strata::poly::Stats before = engine.stats();
+        const hyper::Stats before = engine.stats();
         int64_t resume = 0;
         Session::Result r;
         int32_t first = -1;   // the token BGEN's read picks
@@ -1577,25 +1583,25 @@ int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& 
             continue;
         }
         const double answer_ms = ms_since(request_t0);
-        // STRATA_REQUEST_LINES=1: one stdout line per finished request, like Strata's own engine (the same summary, to
+        // HYPER_REQUEST_LINES=1: one stdout line per finished request, like Strata's own engine (the same summary, to
         // the log on stderr so echo_requests picks it up): prompts, cached, fresh tokens read, and both rates.  Any
         // drafts go in the tail (the server reads them from that; DONE below is what it uses for its figures).
         const double pp = r.prompt_ms > 0 ? 1000.0 * r.read / r.prompt_ms : 0.0;
         const double tg = r.decode_ms > 0 ? 1000.0 * r.produced / r.decode_ms : 0.0;
-        std::fprintf(stderr, "strata serve: prompt %lld tokens = %lld reused + %lld read in %.0f ms (%.1f tok/s), %lld generated in %.0f ms (%.1f tok/s)",
+        std::fprintf(stderr, "hyper serve: prompt %lld tokens = %lld reused + %lld read in %.0f ms (%.1f tok/s), %lld generated in %.0f ms (%.1f tok/s)",
                      n, (long long) r.resume, (long long) r.read, r.prompt_ms, pp, (long long) r.produced, r.decode_ms, tg);
         if (r.guessed > 0)   // MTP drafts: the ones guessed right of the total guesses made
             std::fprintf(stderr, ", drafts accepted %lld of %lld\n", (long long) r.guessed_right, (long long) r.guessed);
         else
             std::fprintf(stderr, "\n");
-        // STRATA_DEV_LOG=1: the developer line, right after the engine's own summary.  Off by
+        // HYPER_DEV_LOG=1: the developer line, right after the engine's own summary.  Off by
         // default and silent; every number is a counter the engine already holds.
-        const strata::poly::Stats& now = engine.stats();
+        const hyper::Stats& now = engine.stats();
         // the cache's share of the experts looked up while answering: a prompt batch's go through VRAM either way
         const long long hits = now.gpu_experts - before.gpu_experts;
         const long long misses = now.cpu_experts - before.cpu_experts;
         if (ss.dev_log) {
-            strata::poly::DevRequest d;
+            hyper::DevRequest d;
             d.request = dev_run.requests + 1;
             d.position = engine.pos();
             d.context_max = engine.max_context();
@@ -1626,7 +1632,7 @@ int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& 
             d.batch_cached = now.batch_cached - before.batch_cached;
             d.batch_staged = now.batch_staged - before.batch_staged;
             d.arch = engine.arch_name();
-            d.kv_fmt = strata::poly::dev_kv_format_name((int) engine.kv_format());
+            d.kv_fmt = hyper::dev_kv_format_name((int) engine.kv_format());
             d.kv_rot = engine.kv_rotate() ? 1 : 0;
             d.idx_fmt = "q4_0";
             d.mtp_depth = ss.mtp_guesses;
@@ -1642,7 +1648,7 @@ int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& 
             d.kv_reused = r.resume;
             d.free_vram_mib = (long long) engine.vram_free_mib();
             d.ram_hold_mib = engine.ram_experts_mib();
-            std::fprintf(stderr, "%s\n", strata::poly::dev_request_line(d).c_str());
+            std::fprintf(stderr, "%s\n", hyper::dev_request_line(d).c_str());
             dev_run.requests = d.request;
             dev_run.asked += d.asked;
             dev_run.reused += d.reused;
@@ -1682,8 +1688,8 @@ int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& 
         }
         // One line per subsystem that did work in THIS request, from its own counters, under the same silence
         // switch: the repeat lookup (only when it proposed).
-        if (strata::poly::subsystem_log_enabled()) {
-            const std::string looked = strata::poly::lookup_request_line(r.look_offered, r.look_accepted, r.look_steps);
+        if (hyper::subsystem_log_enabled()) {
+            const std::string looked = hyper::lookup_request_line(r.look_offered, r.look_accepted, r.look_steps);
             if (!looked.empty()) std::fprintf(stderr, "%s\n", looked.c_str());
         }
         // DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafts offered> <reused>
@@ -1721,7 +1727,7 @@ int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& 
             std::fflush(stdout);
         }
     }
-    if (ss.dev_log) std::fprintf(stderr, "%s\n", strata::poly::dev_run_line(dev_run).c_str());
+    if (ss.dev_log) std::fprintf(stderr, "%s\n", hyper::dev_run_line(dev_run).c_str());
     std::fprintf(stderr, "hyper: %lld of %lld prompt tokens were not read again (%.1f%%); %zu conversations "
                          "parked in %zu MiB, %zu pushed out; %lld MiB of VRAM free at the end\n",
                  ss.reused, ss.asked, ss.asked > 0 ? 100.0 * (double) ss.reused / (double) ss.asked : 0.0,
@@ -1757,7 +1763,7 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
         },
         [](int64_t, int64_t, double, bool) {});
     std::printf("%s\n", out.c_str());
-    const strata::poly::Stats& st = ss.engine.stats();
+    const hyper::Stats& st = ss.engine.stats();
     const double experts = (double) std::max<int64_t>(st.gpu_experts + st.cpu_experts, 1);
     std::fprintf(stderr,
                  "prompt %lld tokens %.1f tok/s, generated %lld tokens %.2f tok/s (%s); experts from VRAM %.1f%%, "
@@ -1780,7 +1786,7 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
             const int m = (int) std::min(p.size() - i, (size_t) engine.max_rows());
             engine.eval(p.data() + i, m, i + (size_t) m == p.size());
         }
-        return (int32_t) strata::poly::most_likely(engine.logits(), engine.n_vocab());
+        return (int32_t) hyper::most_likely(engine.logits(), engine.n_vocab());
     };
     std::vector<std::vector<int32_t>> want((size_t) k), got((size_t) k);
     std::vector<int> seqs((size_t) k);
@@ -1792,7 +1798,7 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
         for (long long n = 0; n < max_new; ++n) {
             want[(size_t) j].push_back(t);
             engine.eval(&t, 1, true);
-            t = (int32_t) strata::poly::most_likely(engine.logits(), engine.n_vocab());
+            t = (int32_t) hyper::most_likely(engine.logits(), engine.n_vocab());
         }
     }
     const Clock::time_point t0 = Clock::now();
@@ -1836,13 +1842,13 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
         kept.assign(live.size(), 1);
         for (size_t i = 0, row = 0; i < live.size(); ++i) {
             const size_t j = (size_t) live[i] - 1;
-            int32_t t = (int32_t) strata::poly::most_likely(engine.logits_of((int) row), engine.n_vocab());
+            int32_t t = (int32_t) hyper::most_likely(engine.logits_of((int) row), engine.n_vocab());
             const bool guessed = guessing && guess[i] >= 0;
             if (guessed && t == guess[i]) {
                 got[j].push_back(t);
                 kept[i] = 2;
                 ++right;
-                t = (int32_t) strata::poly::most_likely(engine.logits_of((int) row + 1), engine.n_vocab());
+                t = (int32_t) hyper::most_likely(engine.logits_of((int) row + 1), engine.n_vocab());
             }
             next[j] = t;
             row += guessed ? 2 : 1;
@@ -1996,7 +2002,7 @@ void usage() {
                  "                         --slots N is the same\n"
                  "  --batch-mtp            with --batch and a draft block: each answer written together guesses its\n"
                  "                         next token and the step checks it, a guess right gives two tokens\n"
-                 "                         (Qwen3.6's family; STRATA_BATCH_MTP=1 does the same)\n"
+                 "                         (Qwen3.6's family; HYPER_BATCH_MTP=1 does the same)\n"
                  "  --check-batch K        with --tokens and --batch K or more: K prompts answered on their own and\n"
                  "                         then together, compared token by token (takes --kv-whole, so the expert\n"
                  "                         cache stays as it is)\n"
@@ -2004,7 +2010,7 @@ void usage() {
                  "  --temperature F --top-k N --top-p F --min-p F --seed N   sampling for --tokens (default greedy)\n"
                  "  --mmproj FILE          the model's picture projector, encoded in this process on the CPU (only the\n"
                  "                         architectures with a picture path accept it; --help names them)\n"
-                 "  --images FILE          with --tokens: the prompt's pictures, as strata-vision writes them\n"
+                 "  --images FILE          with --tokens: the prompt's pictures, as hyper-vision writes them\n"
                  "  --image-pad ID         the token whose runs in --tokens are the pictures' places, a token a row\n"
                  "  --dump-layers          print a checksum of every layer's stages to stderr\n"
                  "  --top-probs N          with --tokens: print the N most likely ids of every step to stderr\n"
@@ -2021,23 +2027,23 @@ void usage() {
                  "                         before it picks, as it comes a few at a time; the weights stay the\n"
                  "                         router's own: fewer experts on the CPU, and the answers move (default 0\n"
                  "                         = off)\n"
-                 "environment: STRATA_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
-                 "environment: STRATA_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
+                 "environment: HYPER_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
+                 "environment: HYPER_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
                  "                         and the CPU still, so the same request gives the same greedy answer\n"
                  "                         bit for bit; with guesses on, add --window 1 for a repeat everywhere\n"
-                 "environment: STRATA_SPEC_FIXED=1  make every speculative decision independent of measured time:\n"
+                 "environment: HYPER_SPEC_FIXED=1  make every speculative decision independent of measured time:\n"
                  "                         the block and the repeat are asked every round, every guess the window\n"
                  "                         allows is taken, and the window's width is the proposal's own (the\n"
                  "                         experts' split is frozen too; for a repeatable answer, add\n"
-                 "                         STRATA_FREEZE_EXPERTS=1 to keep that line from being printed)\n"
-                 "environment: STRATA_EXPERT_CACHE=v2  the second-generation cache (unset is v1); inside v2\n"
-                 "                         STRATA_EXPERT_CACHE_LAYER=0, STRATA_EXPERT_CACHE_CONTEXT=0 and\n"
-                 "                         STRATA_EXPERT_CACHE_PARTNER=0 each turn one predictor off for an A/B\n"
-                 "environment: STRATA_EXPERT_PREFETCH=1  inside v2, predicted copies go through a fixed pool of\n"
+                 "                         HYPER_FREEZE_EXPERTS=1 to keep that line from being printed)\n"
+                 "environment: HYPER_EXPERT_CACHE=v2  the second-generation cache (unset is v1); inside v2\n"
+                 "                         HYPER_EXPERT_CACHE_LAYER=0, HYPER_EXPERT_CACHE_CONTEXT=0 and\n"
+                 "                         HYPER_EXPERT_CACHE_PARTNER=0 each turn one predictor off for an A/B\n"
+                 "environment: HYPER_EXPERT_PREFETCH=1  inside v2, predicted copies go through a fixed pool of\n"
                  "                         pinned buffers, each with its own copy stream, and the main stream waits on\n"
                  "                         a copy only where the expert is read (default off);\n"
-                 "                         STRATA_EXPERT_PREFETCH_SLOTS=N sets the pool size (default 4, most 8)\n"
-                 "environment: STRATA_EXPERT_ADMIT=v2  inside v2, admission is an expected-value decision in the\n"
+                 "                         HYPER_EXPERT_PREFETCH_SLOTS=N sets the pool size (default 4, most 8)\n"
+                 "environment: HYPER_EXPERT_ADMIT=v2  inside v2, admission is an expected-value decision in the\n"
                  "                         engine's measured units - expected host ms saved per byte against the\n"
                  "                         resident's - instead of a fixed density margin (default: the margin)\n",
                  kv_format_help(KvFmt::kQ4_0).c_str(), kv_format_help(KvFmt::kQ8_0).c_str(),
@@ -2107,8 +2113,8 @@ void apply_cpu_affinity(const std::string& cores_spec, const std::string& thread
     }
     std::vector<int> chosen;
     std::string why;
-    if (!strata::hostcli::parse_cpu_pin(spec, available, chosen, &why) ||
-        !strata::hostcli::narrow_to_allowed(available, chosen, &why)) {
+    if (!hyper::hostcli::parse_cpu_pin(spec, available, chosen, &why) ||
+        !hyper::hostcli::narrow_to_allowed(available, chosen, &why)) {
         std::fprintf(stderr, "hyper: CPU affinity: %s\n", why.c_str());
         return;
     }
@@ -2144,8 +2150,8 @@ void apply_cpu_affinity(const std::string& cores_spec, const std::string& thread
         if (CPU_ISSET(c, &allowed_set)) available.push_back(c);
     std::vector<int> chosen;
     std::string why;
-    if (!strata::hostcli::parse_cpu_pin(spec, available, chosen, &why) ||
-        !strata::hostcli::narrow_to_allowed(available, chosen, &why)) {
+    if (!hyper::hostcli::parse_cpu_pin(spec, available, chosen, &why) ||
+        !hyper::hostcli::narrow_to_allowed(available, chosen, &why)) {
         std::fprintf(stderr, "hyper: CPU affinity: %s\n", why.c_str());
         return;
     }
@@ -2202,7 +2208,7 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--version" || a == "-V") {
-            std::printf("hyper %s\ncuda arch %s\n", STRATA_VERSION, strata::core::compiled_gpu_archs());
+            std::printf("hyper %s\ncuda arch %s\n", HYPER_VERSION, hyper::core::compiled_gpu_archs());
             return 0;
         }
         // --warm: bring up the CUDA driver, the card's primary context and cuBLAS, then exit.  The lab runs it once at
@@ -2220,8 +2226,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "hyper: warm: no stream for the card\n");
                 return 1;
             }
-            void* blas = strata::poly::blas_create(stream);
-            if (blas) strata::poly::blas_destroy(blas);
+            void* blas = hyper::blas_create(stream);
+            if (blas) hyper::blas_destroy(blas);
             cudaDeviceSynchronize();
             cudaStreamDestroy(stream);
             std::fprintf(stderr, "hyper: warm: card and cuBLAS ready in %.1f s\n", ms_since(t0) / 1000.0);
@@ -2415,14 +2421,14 @@ int main(int argc, char** argv) {
                              "with tokens left of --tokens\n");
         return 2;
     }
-    if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && std::string(v) == "1") o.batch_mtp = true;
+    if (const char* v = std::getenv("HYPER_BATCH_MTP"); v && std::string(v) == "1") o.batch_mtp = true;
     // The KV head's Hadamard rotation, also as a flag: =1 turns it on, =0 leaves it off.
-    if (const char* v = std::getenv("STRATA_KV_ROTATE"); v && std::string(v) == "1") o.kv_rotate = true;
+    if (const char* v = std::getenv("HYPER_KV_ROTATE"); v && std::string(v) == "1") o.kv_rotate = true;
     // --check-batch: K sequences growing together would take VRAM from the expert cache that the single runs had,
     // and an expert moved to the CPU rounds differently (issue 55).  Their attention rows get VRAM at load instead.
     if (check > 0) o.kv_grow = false;
     // over --tail-skip, as Strata's engine reads it: =0 turns a model's default off
-    if (const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP")) {
+    if (const char* v = std::getenv("HYPER_ROUTE_TAIL_SKIP")) {
         const std::string s = v;
         if (s == "auto") {
             o.tail_skip_auto = true;
@@ -2434,60 +2440,60 @@ int main(int argc, char** argv) {
     }
     // On by default: a checkpoint at an answer's end lets the next turn resume from the answer it just received
     // instead of reading it again, which is 0.6 s for 500 tokens and 2.4 s for 2,000.  It costs one more state in
-    // the ring, and after_answer() keeps the ring's count and the host's min-free rule.  STRATA_CACHE_AFTER_ANSWER=0
+    // the ring, and after_answer() keeps the ring's count and the host's min-free rule.  HYPER_CACHE_AFTER_ANSWER=0
     // is the control arm.
-    cache.after_answer = strata::poly::cache_after_answer_enabled(std::getenv("STRATA_CACHE_AFTER_ANSWER"));
-    // STRATA_EXPERT_POLICY=adaptive: the same switch as --expert-policy, for the lab and for a run config.
-    if (const char* v = std::getenv("STRATA_EXPERT_POLICY")) {
+    cache.after_answer = hyper::cache_after_answer_enabled(std::getenv("HYPER_CACHE_AFTER_ANSWER"));
+    // HYPER_EXPERT_POLICY=adaptive: the same switch as --expert-policy, for the lab and for a run config.
+    if (const char* v = std::getenv("HYPER_EXPERT_POLICY")) {
         const std::string s = v;
         if (s == "adaptive" || s == "1") o.expert_policy = 1;
         else if (s == "classic" || s == "0") o.expert_policy = 0;
     }
-    // STRATA_EXPERT_STAGE_MIB: the staging budget, the same number as --expert-stage-mib, for the lab.
-    if (const char* v = std::getenv("STRATA_EXPERT_STAGE_MIB")) o.expert_stage_mib = std::atoi(v);
-    // STRATA_EXPERT_ADMIT=v2: the same choice as --expert-admit, for a run config or a same-binary A/B.
-    if (const char* v = std::getenv("STRATA_EXPERT_ADMIT")) {
+    // HYPER_EXPERT_STAGE_MIB: the staging budget, the same number as --expert-stage-mib, for the lab.
+    if (const char* v = std::getenv("HYPER_EXPERT_STAGE_MIB")) o.expert_stage_mib = std::atoi(v);
+    // HYPER_EXPERT_ADMIT=v2: the same choice as --expert-admit, for a run config or a same-binary A/B.
+    if (const char* v = std::getenv("HYPER_EXPERT_ADMIT")) {
         const std::string s = v;
         if (s == "v2" || s == "2" || s == "adaptive") o.expert_admit = 1;
         else if (s == "v1" || s == "1" || s == "classic") o.expert_admit = 0;
     }
     // The adaptive cache's geometry, each the env twin of its --expert-* flag, so a run config can carry it
     // without a new argv token.  A value of 0 is "leave the policy's default", never a real setting.
-    if (const char* v = std::getenv("STRATA_EXPERT_HALF_MIN")) {
+    if (const char* v = std::getenv("HYPER_EXPERT_HALF_MIN")) {
         const float f = (float) std::atof(v);
         if (f > 0.f) o.expert_half_min = f;
     }
-    if (const char* v = std::getenv("STRATA_EXPERT_HALF_MAX")) {
+    if (const char* v = std::getenv("HYPER_EXPERT_HALF_MAX")) {
         const float f = (float) std::atof(v);
         if (f > 0.f) o.expert_half_max = f;
     }
-    if (const char* v = std::getenv("STRATA_EXPERT_HALF_STEP")) {
+    if (const char* v = std::getenv("HYPER_EXPERT_HALF_STEP")) {
         const float f = (float) std::atof(v);
         if (f > 0.f) o.expert_half_step = f;
     }
-    if (const char* v = std::getenv("STRATA_EXPERT_ADAPT_EVERY")) {
+    if (const char* v = std::getenv("HYPER_EXPERT_ADAPT_EVERY")) {
         const long long n = std::atoll(v);
         if (n > 0) o.expert_adapt_every = n;
     }
-    if (const char* v = std::getenv("STRATA_EXPERT_ADMIT_MARGIN")) {
+    if (const char* v = std::getenv("HYPER_EXPERT_ADMIT_MARGIN")) {
         const float f = (float) std::atof(v);
         if (f > 0.f) o.expert_admit_margin = f;
     }
-    if (const char* v = std::getenv("STRATA_EXPERT_MARGIN")) {
+    if (const char* v = std::getenv("HYPER_EXPERT_MARGIN")) {
         const float f = (float) std::atof(v);
         if (f > 0.f) o.expert_margin = f;
     }
-    if (const char* v = std::getenv("STRATA_EXPERT_HIT_TARGET")) {
+    if (const char* v = std::getenv("HYPER_EXPERT_HIT_TARGET")) {
         const float f = (float) std::atof(v);
         if (f > 0.f) o.expert_hit_target = f;
     }
-    if (const char* v = std::getenv("STRATA_EXPERT_STAGE_MIN_SHARE")) {
+    if (const char* v = std::getenv("HYPER_EXPERT_STAGE_MIN_SHARE")) {
         const int n = std::atoi(v);
         if (n > 0) o.expert_stage_min_share = n;
     }
-    // STRATA_EXPERT_CACHE=v2: the second-generation cache counters and code paths.  Unset, or any value but
+    // HYPER_EXPERT_CACHE=v2: the second-generation cache counters and code paths.  Unset, or any value but
     // v2 / 2, keeps today's v1.  v2 changes no residency decision in this build.
-    if (const char* v = std::getenv("STRATA_EXPERT_CACHE")) {
+    if (const char* v = std::getenv("HYPER_EXPERT_CACHE")) {
         const std::string gen = v;
         o.expert_cache = (gen == "v2" || gen == "2") ? 2 : 1;
     }
@@ -2507,21 +2513,21 @@ int main(int argc, char** argv) {
         // What this binary carries against the card in front of it, in one line: the version, the architectures the
         // build recorded, and the card's own capability.  gpu_arch_problem() is the one refusal sentence below; it
         // answers "" when the card can run this binary or the build recorded no list (native / all).
-        const strata::core::DeviceInfo dev = strata::core::device_info(0);
-        const char* built = strata::core::compiled_gpu_archs();
+        const hyper::core::DeviceInfo dev = hyper::core::device_info(0);
+        const char* built = hyper::core::compiled_gpu_archs();
         const int card = dev.cc_major * 10 + dev.cc_minor;
-#if defined(STRATA_USE_HIP)
-        std::fprintf(stderr, "hyper %s, built for %s; this card is %s (%s)\n", STRATA_VERSION,
+#if defined(HYPER_USE_HIP)
+        std::fprintf(stderr, "hyper %s, built for %s; this card is %s (%s)\n", HYPER_VERSION,
                      built[0] != '\0' ? built : "an unrecorded architecture", dev.arch.c_str(), dev.name.c_str());
 #else
         if (built[0] != '\0')
-            std::fprintf(stderr, "hyper %s, built for sm_%s; this card is sm_%d (%s)\n", STRATA_VERSION, built, card,
+            std::fprintf(stderr, "hyper %s, built for sm_%s; this card is sm_%d (%s)\n", HYPER_VERSION, built, card,
                          dev.name.c_str());
         else
             std::fprintf(stderr, "hyper %s, built for an unrecorded architecture; this card is sm_%d (%s)\n",
-                         STRATA_VERSION, card, dev.name.c_str());
+                         HYPER_VERSION, card, dev.name.c_str());
 #endif
-#if !defined(STRATA_USE_HIP)
+#if !defined(HYPER_USE_HIP)
         // The driver must understand the CUDA version this binary was built against; below it, the first kernel
         // launch fails with a runtime error that names no version.  Say both numbers before loading a model.
         {
@@ -2536,33 +2542,33 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-        if (const std::string why = strata::core::gpu_arch_problem(0); !why.empty())
+        if (const std::string why = hyper::core::gpu_arch_problem(0); !why.empty())
             throw std::runtime_error(why);
         // The lane says what this card can do, so a slow or a fallback run is explained before it starts
         // rather than after the first token.  A card the engine has no lane for cannot be trusted with the
         // rest of the startup, even when the build carried PTX for it.
         {
-            const std::string lane = strata::core::gpu_lane_line(card);
+            const std::string lane = hyper::core::gpu_lane_line(card);
             if (!lane.empty()) std::fprintf(stderr, "hyper: lane: %s\n", lane.c_str());
-            const std::string note = strata::core::gpu_lane_note(card);
+            const std::string note = hyper::core::gpu_lane_note(card);
             if (!note.empty()) std::fprintf(stderr, "hyper: sm_%d: %s\n", card, note.c_str());
-            const std::string stop = strata::core::gpu_start_problem({card, 0, dev.free_bytes, dev.total_bytes});
+            const std::string stop = hyper::core::gpu_start_problem({card, 0, dev.free_bytes, dev.total_bytes});
             if (!stop.empty()) throw std::runtime_error(stop);
         }
         const Clock::time_point t0 = Clock::now();
         loaded = Engine::open(o);
         Engine& engine = *loaded;
-        // STRATA_SPEC_FIXED makes the speculative policy take no decision from measured time, so a round's row
+        // HYPER_SPEC_FIXED makes the speculative policy take no decision from measured time, so a round's row
         // counts repeat.  The expert split decides a layer's sums, so it must be held still as well or the answer
         // still moves: ask for it here when the operator did not.
-        if (std::getenv("STRATA_SPEC_FIXED") != nullptr && std::getenv("STRATA_FREEZE_EXPERTS") == nullptr) {
-            std::fprintf(stderr, "hyper: STRATA_SPEC_FIXED=1 also freezes the experts' split (STRATA_FREEZE_EXPERTS); "
+        if (std::getenv("HYPER_SPEC_FIXED") != nullptr && std::getenv("HYPER_FREEZE_EXPERTS") == nullptr) {
+            std::fprintf(stderr, "hyper: HYPER_SPEC_FIXED=1 also freezes the experts' split (HYPER_FREEZE_EXPERTS); "
                                  "without it the same answer does not repeat\n");
             engine.ask_freeze_experts();
         }
         if (!o.mmproj.empty()) {
             const Clock::time_point vt0 = Clock::now();
-            const std::string projector = strata::poly::vision_projector(engine.arch_name());
+            const std::string projector = hyper::vision_projector(engine.arch_name());
             vision = std::make_unique<VisionEncoder>(o.mmproj, engine.arch_name(), projector, engine.n_embd(),
                                                      engine.threads());
             std::fprintf(stderr, "hyper: pictures ready: %s projector, %d values a token, on the CPU, in %.1f s\n",
@@ -2586,11 +2592,11 @@ int main(int argc, char** argv) {
         else if (o.tail_skip_auto)
             std::fprintf(stderr, "hyper: tail skip auto: a decode call leaves out an expert outside VRAM at place "
                                  "%d or later that every token weighs under %.0f%%; a prompt read is exact; "
-                                 "STRATA_ROUTE_TAIL_SKIP=0 turns it off\n",
-                         strata::core::kTailAutoMinPlace + 1, 100.0f * strata::core::kTailAutoShare);
+                                 "HYPER_ROUTE_TAIL_SKIP=0 turns it off\n",
+                         hyper::core::kTailAutoMinPlace + 1, 100.0f * hyper::core::kTailAutoShare);
         else if (o.tail_skip > 0)
             std::fprintf(stderr, "hyper: tail skip %d: an expert outside VRAM that every token of a window ranks "
-                                 "at place %d or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns "
+                                 "at place %d or later among its experts is left out; HYPER_ROUTE_TAIL_SKIP=0 turns "
                                  "it off\n",
                          o.tail_skip, o.tail_skip + 1);
         if (o.expert_swaps == 0)
@@ -2598,9 +2604,9 @@ int main(int argc, char** argv) {
                                  "answer asks for that is not in it comes from RAM or the disk\n");
         if (o.expert_policy != 0)
             std::fprintf(stderr, "hyper: expert cache policy: adaptive (the residency margin follows the session; "
-                                 "STRATA_EXPERT_POLICY=classic turns it off)\n");
+                                 "HYPER_EXPERT_POLICY=classic turns it off)\n");
         std::fprintf(stderr, "hyper: expert cache %s\n",
-                     o.expert_cache >= 2 ? "v2 (second-generation counters; STRATA_EXPERT_CACHE=unset is v1)"
+                     o.expert_cache >= 2 ? "v2 (second-generation counters; HYPER_EXPERT_CACHE=unset is v1)"
                                          : "v1");
         if (o.expert_policy != 0 && o.expert_stage_mib > 0)
             std::fprintf(stderr, "hyper: expert stage budget %d MiB: the policy may let in an expert it predicts "
@@ -2620,16 +2626,21 @@ int main(int argc, char** argv) {
         else if (far)
             std::fprintf(stderr, "hyper: the experts' pages are on several NUMA nodes, %.0f%% on the fullest; "
                                  "the CPU reads the ones far from it more slowly\n", 100.0 * engine.numa_share());
-        if (eos.empty())
-            for (const char* key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id",
-                                    "tokenizer.ggml.eom_token_id"}) {
-                const int64_t id = engine.meta_u(key, -1);
-                if (id >= 0 && std::find(eos.begin(), eos.end(), (int32_t) id) == eos.end()) eos.push_back((int32_t) id);
-            }
+        if (eos.empty()) {
+            const char* const stop_keys[] = {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id",
+                                             "tokenizer.ggml.eom_token_id"};
+            const int64_t stop_ids[] = {engine.meta_u(stop_keys[0], -1), engine.meta_u(stop_keys[1], -1),
+                                        engine.meta_u(stop_keys[2], -1)};
+            const StopGate stop = gate_stops(stop_ids, stop_keys, 3);
+            // No stop token at all would end a reply on max_new or a stop string only: refuse by name.
+            if (!stop.refusal.empty()) throw std::runtime_error(stop.refusal);
+            for (int64_t id : stop.ids) eos.push_back((int32_t) id);
+            std::fprintf(stderr, "hyper: %s\n", stop.line.c_str());
+        }
         // A fixed 8 GiB on a PC whose RAM the model's file already fills pushed that file out of the file cache.
         // Sized as Strata's engine sizes it (#3493); admit() still keeps min_free_mib free at every park.
         if (cache.park_auto && want_serve && cache.o.checkpoints > 0 && cache.o.park_slots > 0) {
-            cache.o.park_mib = strata::core::auto_conversation_cache_mib(strata::core::available_host_bytes(),
+            cache.o.park_mib = hyper::core::auto_conversation_cache_mib(hyper::core::available_host_bytes(),
                                                                         cache.min_free_mib);
             if (cache.o.park_mib > 0)
                 std::fprintf(stderr, "hyper: conversation cache sized from the free RAM: %lld MiB for up to %d "
@@ -2647,7 +2658,7 @@ int main(int argc, char** argv) {
         spec.ngram_match = ngram_match;
         Session ss(engine, eos, cache, spec);
         ss.pinned = pinned;
-        strata::poly::DevEnvInputs env_in;
+        hyper::DevEnvInputs env_in;
         env_in.model_file = o.model;
         env_in.model_arch = engine.arch_name();
         {
@@ -2662,7 +2673,7 @@ int main(int argc, char** argv) {
             env_in.shards = (long long) views.size();
         }
         env_in.ctx = engine.max_context();
-        env_in.kv = strata::poly::dev_kv_format_name(engine.kv_format());
+        env_in.kv = hyper::dev_kv_format_name(engine.kv_format());
         env_in.kv_rot = engine.kv_rotate() ? 1 : 0;
         env_in.idx_kv = "q4_0";
         env_in.mtp_depth = ss.mtp_guesses;
@@ -2680,7 +2691,7 @@ int main(int argc, char** argv) {
         env_in.expert_cache_experts = engine.cached_experts();
         env_in.expert_cache_gib = engine.cached_gib();
         env_in.vram_free_mib = (long long) engine.vram_free_mib();
-        env_in.sm = strata::core::compiled_gpu_archs();
+        env_in.sm = hyper::core::compiled_gpu_archs();
         int rc = 0;
         if (want_serve) {
             rc = serve(ss, vision.get(), env_in);

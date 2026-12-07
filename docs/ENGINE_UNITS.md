@@ -31,17 +31,17 @@ No container includes another container's header or calls another's internals.
 
 ## How it is built
 
-`CMakeLists.txt` creates one static library per family: `hs_qwen35`, `hs_flint`, `hs_inkling2`
-and `hs_qwen4`. The `hyper` target links those four and the shell.
+`CMakeLists.txt` creates one static library per family: `hyper_qwen35`, `hyper_flint`, `hyper_inkling2`
+and `hyper_qwen4`. The `hyper` target links those four and the shell.
 
 Each library compiles the generated wrappers in `src/hyper/shell/gen/<arch>/`, not the arch sources
 directly. `tools/make_unity.py` writes one wrapper per source file. One wrapper per file is
 deliberate: the CUDA sources keep anonymous-namespace helpers with the same names, and a larger
 unity file would make those names collide. A wrapper includes `shell/prelude.hpp` at global scope,
-then includes `arch/<arch>/<file>` inside `namespace hs_<arch>`. The `main.cpp` wrapper renames
-`main` to `engine_main` and exports `hs_<arch>_entry`.
+then includes `arch/<arch>/<file>` inside `namespace hyper_<arch>`. The `main.cpp` wrapper renames
+`main` to `engine_main` and exports `hyper_<arch>_entry`.
 
-Each `hs_<arch>` compiles that engine's whole implementation: host, model, `kernels.cu`, `fwht.cu`,
+Each `hyper_<arch>` compiles that engine's whole implementation: host, model, `kernels.cu`, `fwht.cu`,
 `mmq*.cu`, `native_mmvq.cu`, `fused_gr.cu`, `device.cu`, `gpu_lane.cpp`, `memory.cpp` and the
 drafter policy. Qwen3.6 alone also builds `fattn.cu`. The kernel symbols therefore exist once per
 engine, in that engine's namespace.

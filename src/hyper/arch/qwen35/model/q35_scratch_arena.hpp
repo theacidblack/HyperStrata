@@ -6,7 +6,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace poly_scratch {
+namespace hyper_scratch {
 
 // Sizes and offsets are float counts. Sixty-four floats give 256-byte alignment.
 template <size_t A, size_t B>
@@ -45,4 +45,4 @@ Plan<A, B> plan(const std::array<size_t, A>& a, const std::array<size_t, B>& b) 
     return result;
 }
 
-} // namespace poly_scratch
+} // namespace hyper_scratch

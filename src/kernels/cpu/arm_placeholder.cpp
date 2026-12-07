@@ -5,8 +5,8 @@
 // this empty unit into an engine with no CPU expert path.  The file is kept so
 // that the refusal names the reason; it is in no target.
 
-namespace strata::kernels::cpu {
+namespace hyper::kernels::cpu {
 
 [[maybe_unused]] const bool cpu_expert_kernels_absent = true;
 
-}  // namespace strata::kernels::cpu
+}  // namespace hyper::kernels::cpu

@@ -23,11 +23,11 @@ namespace {
 
 // The GGUF strings that belong to one of the four engines. A fine-tune keeps its
 // family's string; an unknown string is refused at the door.
-using strata::shell::family_for;
+using hyper::shell::family_for;
 
 std::string arch_from_model(const char* model) {
-    strata::GgufFile file(model);
-    const strata::MetaValue* v = file.get("general.architecture");
+    hyper::GgufFile file(model);
+    const hyper::MetaValue* v = file.get("general.architecture");
     if (!v) {
         std::fprintf(stderr, "hyper: %s has no general.architecture\n", model);
         return {};
@@ -83,8 +83,8 @@ int main(int argc, char** argv) {
 
     const int n = (int)rest.size();
     char** data = rest.data();
-    if (std::strcmp(family, "qwen35") == 0) return hs_qwen35_entry(n, data);
-    if (std::strcmp(family, "flint") == 0) return hs_flint_entry(n, data);
-    if (std::strcmp(family, "inkling2") == 0) return hs_inkling2_entry(n, data);
-    return hs_qwen4_entry(n, data);
+    if (std::strcmp(family, "qwen35") == 0) return hyper_qwen35_entry(n, data);
+    if (std::strcmp(family, "flint") == 0) return hyper_flint_entry(n, data);
+    if (std::strcmp(family, "inkling2") == 0) return hyper_inkling2_entry(n, data);
+    return hyper_qwen4_entry(n, data);
 }

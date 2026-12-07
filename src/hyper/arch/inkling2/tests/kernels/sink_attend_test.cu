@@ -7,8 +7,8 @@
 // them as q4_0 and q8_0 and check attend_batch()'s dim-128 kernel (attn_flash128_kernel's register dequant) against
 // attend()'s plain kernels, with the sinks and the ring.
 //
-// usage: poly_sink_attend_test   (exit 0: every case within 4e-3, the blocks of rows within 1e-4, and no NaN)
-#include "strata/hyper/kernels.hpp"
+// usage: hyper_sink_attend_test   (exit 0: every case within 4e-3, the blocks of rows within 1e-4, and no NaN)
+#include "hyper/hyper/kernels.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -22,7 +22,7 @@
 
 namespace {
 
-using namespace strata::poly;
+using namespace hyper;
 
 constexpr int kDim = 128, kHeads = 32, kKvHeads = 4, kChunk = 8, kWindow = 513, kBatch = 1024;
 constexpr int kMaxRows = 8192, kRing = kWindow + kBatch;
@@ -96,7 +96,7 @@ int check_q4(const Buffers& b, const Q4& c, long long pos, int rows, const char*
 }
 
 // The dim-128 batch kernel over a quantized cache: attend_batch() (attn_flash128_kernel's register dequant, or the
-// dequant + cuBLAS path under STRATA_FATTN_Q4=0) against attend()'s plain kernels, which the q4 case above already
+// dequant + cuBLAS path under HYPER_FATTN_Q4=0) against attend()'s plain kernels, which the q4 case above already
 // checks against the blocks of rows.  The tolerance is check()'s, for the same reason: the batch rounds the queries
 // and the weights to halves, attend() keeps them floats.
 int check_quant_batch(const Buffers& b, const Quant& c, long long pos, int rows, int window, const char* what) {

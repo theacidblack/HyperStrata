@@ -2,8 +2,8 @@
 // 64 of them) against the same products on the host: each output's sum of fmaf in the inputs' order, so the bits
 // must be the same.
 //
-// usage: poly_gemm_small_test   (exit 0: every output the same)
-#include "strata/hyper/kernels.hpp"
+// usage: hyper_gemm_small_test   (exit 0: every output the same)
+#include "hyper/hyper/kernels.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -16,7 +16,7 @@
 
 namespace {
 
-using namespace strata::poly;
+using namespace hyper;
 
 int check(cublasHandle_t h, int n_in, int n_out, int rows, std::mt19937& rng) {
     std::normal_distribution<float> nd(0.f, 1.f);

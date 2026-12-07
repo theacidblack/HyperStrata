@@ -13,7 +13,7 @@ else
     LABHOME="$(cd "$HERE/../../.." && pwd)/hyper-lab"
 fi
 VENV="$LABHOME/venv"
-FALLBACK="${XDG_DATA_HOME:-$HOME/.local/share}/hyperstrata/venv"
+FALLBACK="${XDG_DATA_HOME:-$HOME/.local/share}/hyperhyper/venv"
 
 # Windows shells (Git Bash, MSYS, Cygwin) are not the Linux path: the venv layout differs and the
 # batch file is the right entry there. Point at it instead of building a broken environment.
@@ -57,7 +57,7 @@ if [ ! -x "$VENV/bin/python" ]; then
 fi
 
 # v2 adds the server requirements: the lab runs serve/server.py with this venv.
-MARKER="$VENV/.hyperstrata-lab-v2"
+MARKER="$VENV/.hyperhyper-lab-v2"
 
 if [ ! -f "$MARKER" ]; then
     if ! "$VENV/bin/python" -m pip install --disable-pip-version-check -q \

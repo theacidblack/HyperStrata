@@ -160,7 +160,7 @@ function New-RunConfig($m, $tokenizer, $profile, $out) {
     # this the prefill takes the slower generic kernel. Decode is unchanged.
     $archRow = Get-ArchRow "$($m.family)"
     if ($archRow -and $archRow.GdnMma) {
-        $cfg.env = [ordered]@{ STRATA_GDN_MMA = "1" }
+        $cfg.env = [ordered]@{ HYPER_GDN_MMA = "1" }
     }
     # Only a family whose chat template has the switch can keep an earlier
     # turn's thinking. The server reads "preserve_thinking" from the config and
@@ -377,7 +377,7 @@ function Show-ProfileCheck {
     $gguf = Join-Path ([IO.Path]::GetTempPath()) ("hyper-profile-" + [Guid]::NewGuid().ToString("N") + ".gguf")
     try {
         $body = @(
-            "strata-expert-profile 2",
+            "hyper-expert-profile 2",
             "model-bytes 4096",
             "model-arch flint",
             "model-sample " + ("a" * 64),

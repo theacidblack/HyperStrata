@@ -1,7 +1,7 @@
 // src/hyper/arch/qwen4/model/qwen4_profile.hpp - the Qwen4 prefill profile: the stage buckets, the counters and the report.
 //
 // This header is host-only and includes no CUDA type, so the host test links it alone.  The event half (the
-// stream scopes and the flush) lives in qwen4_profile.cpp.  The profile is off unless STRATA_QWEN4_PROFILE is
+// stream scopes and the flush) lives in qwen4_profile.cpp.  The profile is off unless HYPER_QWEN4_PROFILE is
 // set to a non-zero value, and it measures a prompt call only (n >= kProfileRows); a decode window is never
 // touched, so the graph replay path can never see an event recorded inside a capture.
 //
@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 
 // The rows a call needs for the profile to arm.  Prompts are 1024-row calls; a decode window is at most 8.
 inline constexpr int kProfileRows = 32;
@@ -93,7 +93,7 @@ inline const char* stage_name(Stage s) {
 }
 
 // The env gate.  A missing or empty value is off; "0" is off; anything else is on, which matches the engine's
-// other STRATA_ switches.  Kept pure so the test can pin it with no environment.
+// other HYPER_ switches.  Kept pure so the test can pin it with no environment.
 inline bool profile_gate(const char* value) {
     return value != nullptr && value[0] != '\0' && !(value[0] == '0' && value[1] == '\0');
 }
@@ -198,7 +198,7 @@ public:
     static Profile& get();
 
     bool on() const { return on_; }
-    // The profile arms for a prompt call only, or for every call under STRATA_QWEN4_PROFILE=all.
+    // The profile arms for a prompt call only, or for every call under HYPER_QWEN4_PROFILE=all.
     bool wants(int n) const { return on_ && (all_ || n >= kProfileRows); }
 
     // The per-read frame.  begin_call() runs at the first layer of a read, add_call_rows() adds each later
@@ -269,4 +269,4 @@ private:
     std::vector<char> pair_done_;     // 1 when both events of the pair were recorded
 };
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

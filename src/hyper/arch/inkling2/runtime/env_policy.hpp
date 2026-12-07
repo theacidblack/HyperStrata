@@ -2,12 +2,12 @@
 //
 // A default-on arm is the fast path; the environment holds only the control arm so a same-binary
 // A/B can turn it off.  The value decides: 0, off, false and no are off, everything else is on.
-// Presence alone is never enough (STRATA_WINDOW_HALVES taught that).
+// Presence alone is never enough (HYPER_WINDOW_HALVES taught that).
 #pragma once
 
 #include <cstring>
 
-namespace strata::poly {
+namespace hyper {
 
 /// On unless the value is an explicit false word.  Unset, empty, 1, on and true are on.
 inline bool flag_on_by_default(const char* value) {
@@ -24,4 +24,4 @@ inline bool flag_on_by_default(const char* value) {
              std::strcmp(low, "no") == 0);
 }
 
-}  // namespace strata::poly
+}  // namespace hyper

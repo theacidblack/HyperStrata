@@ -9,10 +9,10 @@
 // usage: qwen4_gdn_test   (exit 0: every value within its path's tolerance; exit 77: no card)
 #include "gdn/qwen4_gdn.hpp"
 #include "model/qwen4_math.hpp"
-#include "strata/hyper/kernels.hpp"
-#ifdef STRATA_POLY_GDN_MMA
+#include "hyper/hyper/kernels.hpp"
+#ifdef HYPER_GDN_MMA_KERNELS
 #include "kernels/gdn_mma.hpp"
-#include "strata/kernels/gdn_mma_policy.hpp"
+#include "hyper/kernels/gdn_mma_policy.hpp"
 #endif
 
 #include <cuda_runtime.h>
@@ -26,8 +26,8 @@
 
 namespace {
 
-using namespace strata::poly;
-namespace q4 = strata::poly::qwen4;
+using namespace hyper;
+namespace q4 = hyper::qwen4;
 
 constexpr int kDim = 128, kHead = 32, kKvHead = 16;   // Qwen4's GDN shape
 constexpr int kInner = kHead * kDim, kConv = (2 * kKvHead + kHead) * kDim;
@@ -71,7 +71,7 @@ Diff compare(const std::vector<float>& got, const std::vector<float>& ref) {
     return d;
 }
 
-#ifdef STRATA_POLY_GDN_MMA
+#ifdef HYPER_GDN_MMA_KERNELS
 // The shared GDN MMA test's room (src/hyper/gdn_mma_test.cu): the chunked path is bf16 with a residual,
 // so it is judged by an L2 norm and a point maximum, not by the chain's exact-word rule.
 struct L2 {
@@ -371,7 +371,7 @@ bool check_rule() {
 // A tolerance would hide exactly the bug this pins, a body that computes the same formula a different way.
 bool check_steps(int steps) {
     if (!q4::gdn_use_one_row(1)) {
-        std::printf("skip steps: STRATA_QWEN4_GDN_FUSED is 0, so rows=1 takes the row-loop body\n");
+        std::printf("skip steps: HYPER_QWEN4_GDN_FUSED is 0, so rows=1 takes the row-loop body\n");
         return true;
     }
     constexpr int rows = 1;
@@ -414,11 +414,11 @@ bool check_steps(int steps) {
     return ok;
 }
 
-// The one-row body is the default, and it claims a single-row call only.  STRATA_QWEN4_GDN_FUSED=0 turns it off
+// The one-row body is the default, and it claims a single-row call only.  HYPER_QWEN4_GDN_FUSED=0 turns it off
 // for an A/B; when that switch is set, the default is not asserted here.
 bool check_one_row_rule() {
     bool ok = true;
-    const bool dflt = std::getenv("STRATA_QWEN4_GDN_FUSED") == nullptr;
+    const bool dflt = std::getenv("HYPER_QWEN4_GDN_FUSED") == nullptr;
     if (dflt && !q4::gdn_use_one_row(1)) {
         std::printf("FAIL one-row: rows=1 must take the one-row body by default\n");
         ok = false;
@@ -433,7 +433,7 @@ bool check_one_row_rule() {
     return ok;
 }
 
-#ifdef STRATA_POLY_GDN_MMA
+#ifdef HYPER_GDN_MMA_KERNELS
 // The chunked prefill the unit takes for a prompt call: 64 rows or more, no snapshot.  Two laws.
 //
 // First, an eligible card and the Qwen4 shape must reach it.  gdn_mma_available() is where the picked
@@ -443,7 +443,7 @@ bool check_one_row_rule() {
 // GDN MMA test uses (output L2 5e-4 and max 3e-3, state L2 5e-4 and max 1e-3).  A card the policy does not
 // list skips here; a short call or any call with a snapshot is the chain's job and is refused below.
 bool check_mma(const cudaDeviceProp& prop) {
-    if (!strata::kernels::gdn_mma_arch(prop.major, prop.minor)) {
+    if (!hyper::kernels::gdn_mma_arch(prop.major, prop.minor)) {
         std::printf("skip MMA: %d.%d is not a lane the GDN MMA policy lists\n", prop.major, prop.minor);
         return true;
     }
@@ -523,7 +523,7 @@ int run() {
     ok = check_rule() && ok;
     ok = check_one_row_rule() && ok;
     ok = check_steps(12) && ok;
-#ifdef STRATA_POLY_GDN_MMA
+#ifdef HYPER_GDN_MMA_KERNELS
     ok = check_mma(prop) && ok;
 #endif
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {

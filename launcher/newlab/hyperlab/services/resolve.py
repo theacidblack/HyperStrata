@@ -149,7 +149,7 @@ def pack_stale(lab: catalog.LabPaths, model: dict[str, Any]) -> bool:
 
 def build_tokenizer_pack(lab: catalog.LabPaths, gguf: Path, pack: Path) -> TokenizerBuild:
     """Build one pack with the tree's own tool.  A failure is a sentence."""
-    tool = Path(lab.dev_root) / "tools" / "strata_tokenizer.py"
+    tool = Path(lab.dev_root) / "tools" / "hyper_tokenizer.py"
     if not tool.is_file():
         return TokenizerBuild(False, reason=f"the tokenizer tool is missing: {tool}")
     argv = [

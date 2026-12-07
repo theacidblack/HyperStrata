@@ -995,7 +995,7 @@ def test_restore_defaults_asks_one_question_and_the_lab_stays_open(
     run(check())
 
 
-def test_paths_validate_before_save_and_rows_say_where_they_are_stored(
+def test_pathyper_validate_before_save_and_rows_say_where_they_are_stored(
     tmp_path: Path, lab: catalog.LabPaths
 ) -> None:
     write_settings(lab)
@@ -1014,17 +1014,17 @@ def test_paths_validate_before_save_and_rows_say_where_they_are_stored(
     # The reset text says what it does not delete.
     assert "does not delete model files or launchers" in page.reset_text()
 
-    paths_panel = page.paths_panel
+    pathyper_panel = page.pathyper_panel
     maintenance = page.maintenance_panel
 
     async def check() -> None:
-        async with PanelHarness(paths_panel).run_test(size=(120, 36)) as pilot:
+        async with PanelHarness(pathyper_panel).run_test(size=(120, 36)) as pilot:
             await pilot.pause()
-            paths_panel.reload()
-            assert "settings.json" in panel_text(paths_panel, "settings-paths-note")
-            assert "next run" in panel_text(paths_panel, "settings-paths-note")
+            pathyper_panel.reload()
+            assert "settings.json" in panel_text(pathyper_panel, "settings-paths-note")
+            assert "next run" in panel_text(pathyper_panel, "settings-paths-note")
             # An unchanged path says only its role; "default" is not a badge.
-            note = panel_note(paths_panel, "settings-path-lab_home")
+            note = panel_note(pathyper_panel, "settings-path-lab_home")
             assert "settings, logs, runs" in note
             assert "default" not in note
         async with PanelHarness(maintenance).run_test(size=(120, 36)) as pilot:

@@ -33,7 +33,7 @@
 #include <cstring>
 #include <vector>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 
 constexpr int kShexpQ8BlockValues = 32;    ///< values in one Q8_0 or Q8_1 block
 constexpr int kShexpQ8_0BlockBytes = 34;   ///< one fp16 scale then 32 int8 codes
@@ -305,4 +305,4 @@ inline void shexp_fused_ref(const void* xq_q8_1, const float* xn, const float* g
 }
 #endif
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

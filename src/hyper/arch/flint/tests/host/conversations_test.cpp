@@ -10,8 +10,8 @@
 #include <random>
 #include <thread>
 
-using strata::poly::CacheOptions;
-using strata::poly::Conversations;
+using hyper::CacheOptions;
+using hyper::Conversations;
 
 namespace {
 
@@ -524,7 +524,7 @@ void after_answer_checkpoint() {
 // pages leave the process again.  The writer is a thread: the heap goes once it is done and a release follows.
 void spill() {
     const size_t n = (size_t(3) << 20) + 123;   // not a whole number of pages
-    auto s = std::make_shared<const strata::poly::Spill>(n);
+    auto s = std::make_shared<const hyper::Spill>(n);
     uint8_t* heap = s->data();
     check(heap != nullptr && s->bytes() == n, "a spill has its bytes");
     for (size_t i = 0; i < n; ++i) heap[i] = (uint8_t) (i * 131 + (i >> 9));

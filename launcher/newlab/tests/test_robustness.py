@@ -285,7 +285,7 @@ def test_logs_folder_missing_zero_binary_and_huge(tmp_path: Path, monkeypatch) -
 def _grid_profile(model_bytes: str = "10", version: str = "2") -> str:
     return "\n".join(
         [
-            f"strata-expert-profile {version}",
+            f"hyper-expert-profile {version}",
             f"model-bytes {model_bytes}",
             "model-arch qwen35moe",
             "model-layer 2",
@@ -303,7 +303,7 @@ def _grid_profile(model_bytes: str = "10", version: str = "2") -> str:
 def _live_text(saved: int) -> str:
     return "\n".join(
         [
-            "strata-expert-live 1",
+            "hyper-expert-live 1",
             "model-arch qwen35moe",
             "model-layer 2",
             "model-expert 4",
@@ -469,9 +469,11 @@ def test_damaged_catalog_note_reaches_the_models_page(
         await settle()
         text = screen_text(app).lower()
         assert "damaged" in text, text[-600:]
+        # A read never writes: the damaged file stays until the repair step.
+        assert not list(lab.lab_home.glob("models.json.bad-*"))
+        catalog_store.repair_catalog(lab)
         quarantined = list(lab.lab_home.glob("models.json.bad-*"))
-        assert quarantined, "the damaged file must be kept aside"
-        assert quarantined[0].name.lower() in text, text[-600:]
+        assert quarantined, "the damaged file must be kept aside on repair"
         assert_clean(app, 120, 36)
 
     seen = case_walk(app, prepare)

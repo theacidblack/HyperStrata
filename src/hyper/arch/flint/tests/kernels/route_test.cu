@@ -4,8 +4,8 @@
 // LFM2.5; sqrt of softplus with a bias: DeepSeek V4; sigmoid with the pick on the bare scores: Kolibri 1).  Random
 // scores, and some tokens whose top scores tie.
 //
-// usage: poly_route_test   (exit 0: every pick the same and every weight close)
-#include "strata/hyper/kernels.hpp"
+// usage: hyper_route_test   (exit 0: every pick the same and every weight close)
+#include "hyper/hyper/kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -17,7 +17,7 @@
 
 namespace {
 
-using namespace strata::poly;
+using namespace hyper;
 
 // What the hosts do, gate 0 softmax / 1 sigmoid / 2 sqrt(softplus), as their route() functions have it.  `by`
 // gets what the experts were picked by.

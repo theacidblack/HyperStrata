@@ -80,12 +80,15 @@ def clip(text: object, width: int) -> str:
 
 
 def rate_text(value: float | None) -> str:
-    """A rate the way the engine prints it: 1,989 not 1989.0."""
+    """A rate the way the engine prints it: 1,989 not 1989.0.
+
+    One formatter lives in ``services.live``; this is its optional-value view.
+    """
     if value is None:
         return ""
-    if abs(value) >= 100:
-        return f"{value:,.0f}"
-    return f"{value:.1f}"
+    from hyperlab.services.live import rate_text as one_rate
+
+    return one_rate(float(value))
 
 
 def count_text(value: int | None) -> str:

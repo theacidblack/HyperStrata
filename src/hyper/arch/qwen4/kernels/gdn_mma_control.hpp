@@ -1,12 +1,12 @@
 // Per-engine GDN opt-in lifecycle, independent of the CUDA kernel implementation.
 #pragma once
 #include <cstdlib>
-namespace strata::poly {
+namespace hyper {
 class GdnMmaControl {
 public:
     void capture_request() {
         if (captured_) return;
-        const char* value = std::getenv("STRATA_GDN_MMA");
+        const char* value = std::getenv("HYPER_GDN_MMA");
         requested_ = value && std::atoi(value) == 1;
         captured_ = true;
     }
@@ -22,4 +22,4 @@ public:
 private:
     bool captured_ = false, requested_ = false, checked_ = false, enabled_ = false;
 };
-} // namespace strata::poly
+} // namespace hyper

@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <vector>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 
 size_t QsaCacheLayout::raw_ptr_offset(int64_t pos) const {
     return (size_t) pos * (size_t) key_bytes;
@@ -111,4 +111,4 @@ bool qsa_select(const float* score, int n_complete, int64_t pos, QsaSelection* o
     return true;
 }
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

@@ -3,7 +3,7 @@
 
 #include "engine.hpp"
 
-#include "strata/artifact/gguf_reader.hpp"
+#include "hyper/artifact/gguf_reader.hpp"
 
 #include <cuda_runtime.h>
 
@@ -17,7 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace strata::poly {
+namespace hyper {
 
 constexpr uint32_t kTypeF32 = 0, kTypeBF16 = 30;
 constexpr int kMaxUsed = 32;
@@ -210,4 +210,4 @@ private:
     std::unordered_map<std::string, Where> where_;
 };
 
-}  // namespace strata::poly
+}  // namespace hyper

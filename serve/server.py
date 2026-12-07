@@ -1,7 +1,7 @@
 """serve/server.py - plan v0.3 P8: OpenAI and Anthropic endpoints over any engine that maps token ids to tokens.
 
     python -m serve.server --engine mock --port 8095            (a scripted engine, for clients and tests)
-    python -m serve.server --engine strata --config strata.json --port 8080   (the real engine, resident)
+    python -m serve.server --engine hyper --config hyper.json --port 8080   (the real engine, resident)
 
 Endpoints: POST /v1/chat/completions (OpenAI, stream and non-stream), POST /v1/messages (Anthropic, stream and
 non-stream), GET /v1/models, GET /models, GET /props, GET /slots, GET /health, GET /mcp. One sequence at a time behind a FIFO (plan: one resident sequence).
@@ -9,9 +9,9 @@ Image generation (optional, when the config has an "images" section): POST /v1/i
 plus seed and steps) runs stable-diffusion.cpp's sd-cli for Qwen-Image-2.1-Turbo, one job at a time on the GPU the
 text engine uses (serve/images.py).
 Tools from MCP servers (serve/mcp.py, `"mcp_servers"` in the config or --mcp-config) are offered only to requests that
-ask for them with `"strata_mcp": true` - the web app does; other clients see exactly the API they always saw.
+ask for them with `"hyper_mcp": true` - the web app does; other clients see exactly the API they always saw.
 Images (optional, when the config has a "vision" entry): OpenAI image_url parts and Anthropic image blocks (base64
-data, http(s) URLs or local file paths) go through `strata-vision` (the model's mmproj file) and reach the engine as
+data, http(s) URLs or local file paths) go through `hyper-vision` (the model's mmproj file) and reach the engine as
 embeddings (`GENI`).  JPEG/PNG/BMP/GIF go straight in; WebP, TIFF, AVIF, ... (agents like omp send WebP) are
 converted to PNG first with Pillow.
 Requests whose prompt plus max tokens exceed the engine's context are rejected with 400 by default. The opt-in
@@ -19,7 +19,7 @@ Requests whose prompt plus max tokens exceed the engine's context are rejected w
 An unset (or 0, or -1) max tokens means "unlimited": whatever the prompt leaves of the context.
 
 The engine boundary is `Engine.generate(prompt_ids, max_new, sampling, cancel) -> iterator of token ids`.
-`StrataEngine` keeps one `strata --serve` process resident (weights, expert arena and VRAM tier load once) and
+`HyperEngine` keeps one `hyper --serve` process resident (weights, expert arena and VRAM tier load once) and
 talks to it over stdin/stdout; `MockEngine` is a scripted stand-in that makes every API path testable without a GPU.
 """
 from __future__ import annotations
@@ -102,10 +102,10 @@ from serve.engine_service import (  # noqa: E402
     ENGINE_SILENCE_S, ENGINE_STALL_S, EOS_IDS, FATAL_PREFIXES, KEEPALIVE_S, PP_CHUNK_MAX, PP_FLOOR_TOK_S, PP_SLACK,
     QUEUE_BEAT_S, RATE_MIN_SPAN_S, RATE_WINDOW_S, SESSION_WAIT_MAX_S, START_RETRIES, STALL_CPU_EPS_S, STALL_IO_EPS_B,
     TRANSIENT_START_MARKS, VISION_ENCODE_S, VISION_READY_S, ClientGone, ConvCacheLog, Engine, EngineDied,
-    EngineNonFinite, EngineSilent, EngineStarting, EngineStuck, GpuBusy, ModelBusy, SessionRefused, StrataEngine,
+    EngineNonFinite, EngineSilent, EngineStarting, EngineStuck, GpuBusy, ModelBusy, SessionRefused, HyperEngine,
     SwitchFailed, _BTRACE, _WIN_CRASH, _echoing, add_carry, btrace, carry_leg, conversation_cache_view,
     conversation_slots, cpu_isa_words, echo_requests, engine_crashed, engine_exit_words, engine_frozen,
-    experts_loading_words, narrate_start, poly_engine, start_exit_note, start_failure_hint, start_log_marks,
+    experts_loading_words, narrate_start, hyper_engine, start_exit_note, start_failure_hint, start_log_marks,
     start_log_tail, transient_start_failure, unload_wait)
 
 from serve import engine_gate as gate  # noqa: E402
@@ -153,7 +153,7 @@ def combined_embeddings_path(vision_dir: Path, nbytes: int) -> Path:
     if os.name != "nt" and shm.is_dir() and os.access(shm, os.W_OK):
         try:
             if shutil.disk_usage(shm).free > 2 * nbytes + (16 << 20):
-                return shm / f"strata-vision-{os.getpid()}-{name}"
+                return shm / f"hyper-vision-{os.getpid()}-{name}"
         except OSError:
             pass
     return Path(vision_dir) / name
@@ -378,7 +378,7 @@ def literal_host(host: str) -> str:
 # fire and every later request queued behind it (the "lost step" class of #481).  Generous on purpose: a cold model
 # load, a slow disk or a slow CPU encode is not a hang.  Only a process that says nothing at all for this long is
 # ended; the next request starts it again.
-# STRATA_ENGINE_READY_S / STRATA_VISION_READY_S / STRATA_VISION_ENCODE_S override them (0 = wait for ever, as before).
+# HYPER_ENGINE_READY_S / HYPER_VISION_READY_S / HYPER_VISION_ENCODE_S override them (0 = wait for ever, as before).
 
 
 
@@ -390,10 +390,10 @@ def literal_host(host: str) -> str:
 # moves no bytes of I/O in that time is not slow, it is idle or frozen (a deadlock in a CUDA call, a driver stall, a lost
 # step), and waiting longer cannot help: it is ended, and the next request starts it again.  An engine that is silent but
 # still working is never ended by this, only reported once (the recommendation: engine_silence_s, or this variable).
-# STRATA_ENGINE_STALL_S overrides it (0 = off).  Needs psutil (setup installs it); without it nothing is ended.
+# HYPER_ENGINE_STALL_S overrides it (0 = off).  Needs psutil (setup installs it); without it nothing is ended.
 # --batch: new requests take the control lines (one prompt read at a time) short prompts first: a prompt of at most
-# STRATA_ADMIT_SHORT_FIRST tokens goes before longer ones (opt-in; unset or 0: whoever gets the lock first), and a
-# longer one that waited STRATA_ADMIT_MAX_WAIT_S (default 30) counts as short.  A chat question then waits for the one
+# HYPER_ADMIT_SHORT_FIRST tokens goes before longer ones (opt-in; unset or 0: whoever gets the lock first), and a
+# longer one that waited HYPER_ADMIT_MAX_WAIT_S (default 30) counts as short.  A chat question then waits for the one
 # read in progress, not for every agent read that came before it.
 
 
@@ -477,7 +477,7 @@ class MockEngine:
 # A start that ends at once with the GPU runtime's own failure and none of the engine's lines: on ROCm, a start right
 # after the previous engine exited can fail inside the runtime's device/queue set-up while the old process's queues are
 # still being torn down ("terminate called after throwing an instance of 'rocr::AMD::hsa_exception'", or an exit with
-# nothing in the log).  Such a start is tried again after a short wait (STRATA_START_RETRIES, default 3; 0: never).
+# nothing in the log).  Such a start is tried again after a short wait (HYPER_START_RETRIES, default 3; 0: never).
 
 
 
@@ -569,7 +569,7 @@ def vision_mode(cfg: dict, args: list | None = None, arch: str | None = None) ->
 
 
 class Vision:
-    """The resident image encoder: `strata-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
+    """The resident image encoder: `hyper-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     lines and writes each image's embeddings; results are cached by the image's hash, so a conversation that
     sends the same picture again (every turn, with most clients) encodes it once."""
 
@@ -586,7 +586,7 @@ class Vision:
             last = Path(tempfile.gettempdir())
         for parent in (None, Path.cwd(), last):
             try:
-                d = Path(tempfile.mkdtemp(prefix="strata-vision-", dir=parent))
+                d = Path(tempfile.mkdtemp(prefix="hyper-vision-", dir=parent))
             except OSError:
                 continue                                       # not writable, or no such drive
             if " " not in str(d):
@@ -595,7 +595,7 @@ class Vision:
                 d.rmdir()                                      # just created, so still empty
             except OSError:
                 pass
-        return Path(tempfile.mkdtemp(prefix="strata-vision-"))
+        return Path(tempfile.mkdtemp(prefix="hyper-vision-"))
 
     @staticmethod
     def elastic_of(cfg: dict) -> bool:
@@ -772,7 +772,7 @@ class Vision:
         while True:
             check_image_url(current)
             try:
-                with opener.open(urllib.request.Request(current, headers={"User-Agent": "strata"}), timeout=60) as r:
+                with opener.open(urllib.request.Request(current, headers={"User-Agent": "hyper"}), timeout=60) as r:
                     size = r.headers.get("Content-Length") or ""
                     if size.isdigit() and int(size) > IMAGE_URL_MAX:
                         raise ValueError(too_big)
@@ -847,7 +847,7 @@ class Vision:
 
     @staticmethod
     def normalize(data: bytes, max_size: tuple[int, int] | None = None) -> bytes:
-        """The formats strata-vision's decoder (stb_image) reads pass through; anything else is converted to PNG.
+        """The formats hyper-vision's decoder (stb_image) reads pass through; anything else is converted to PNG.
         A JPEG with an EXIF Orientation other than 1 is turned upright first (needs Pillow).  `max_size` (the
         vision section's "max_size", opt-in): a picture larger than that box either way round is scaled down to
         fit it (Lanczos, aspect ratio kept) and passed on as a PNG; one that fits is untouched."""
@@ -1081,7 +1081,7 @@ class ByteTokenizer:
         return self.encode_marked(text, parse_special, plain)[0]
 
     def encode_marked(self, text, parse_special=False, plain=()):
-        """encode() and its resume points (after each special), as strata_tokenizer's for PromptEncoder."""
+        """encode() and its resume points (after each special), as hyper_tokenizer's for PromptEncoder."""
         out, marks, i = [], [], 0
         while i < len(text):
             for k, s in enumerate(self.SPECIALS):
@@ -1305,10 +1305,10 @@ class Service:
         # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
         # matters); empty = no CORS headers at all, as before
         self.cors_origins: list[str] = []
-        # #321: origins that count as PolyStrata's own page for /settings and MCP tools, e.g. the web app reached through a
-        # reverse proxy or tunnel whose Host differs ("https://strata.example.com"); never a wildcard
+        # #321: origins that count as Hyper's own page for /settings and MCP tools, e.g. the web app reached through a
+        # reverse proxy or tunnel whose Host differs ("https://hyper.example.com"); never a wildcard
         self.trusted_origins: list[str] = []
-        # DNS rebinding: extra Host names this server answers to (the config's allowed_hosts, $STRATA_ALLOWED_HOSTS;
+        # DNS rebinding: extra Host names this server answers to (the config's allowed_hosts, $HYPER_ALLOWED_HOSTS;
         # "*" = any), and every name it answers to, which serve() works out from the address it listens on
         self.allowed_hosts: list[str] = []
         self.host_names: set[str] = set(LOOPBACK_NAMES)
@@ -1363,8 +1363,8 @@ class Service:
         self.warm_ids = None                              # the start kept last (keep_start())
         self.warm_stop = threading.Event()                # set: no warm read runs, or the one running is to stop
         self.models_root = ROOT                          # where the installation's run configs are (serve/models.py)
-        # "memory_debug": true in the config (or $STRATA_MEMORY_DEBUG): a switch prints the free VRAM around it
-        self.memory_debug = bool(os.environ.get("STRATA_MEMORY_DEBUG"))
+        # "memory_debug": true in the config (or $HYPER_MEMORY_DEBUG): a switch prints the free VRAM around it
+        self.memory_debug = bool(os.environ.get("HYPER_MEMORY_DEBUG"))
         self.images = None                                # serve/images.py's ImageGen when the config has "images"
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
         # #37: the command line's options for every model: model_settings()'s overrides, and the keys main() writes
@@ -1422,7 +1422,7 @@ class Service:
         self.call_format = archs.call_format(pre)
         self.turn_ids = frozenset(t[0] for t in (tokenizer.encode(s, parse_special=True)
                                                  for s in TURN_OPENERS[self.call_format]) if len(t) == 1)
-        self.engine.turn_ids = self.turn_ids            # the GEN line's turn_at (StrataEngine.turn_key)
+        self.engine.turn_ids = self.turn_ids            # the GEN line's turn_at (HyperEngine.turn_key)
         self.think_open_ids = []
         if self.call_format == "inkling":       # its replies are typed blocks, whatever its template says of tools
             self.parser_cls = InklingOutputParser
@@ -1446,11 +1446,11 @@ class Service:
         self.image_marks = ("<|unused_200054|>", "<|content_image|>", None) if self.call_format == "inkling" else \
             (IMAGE_PAD, VISION_START if VISION_START in getattr(self.template, "source", VISION_START) else None, None)
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
-        # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
+        # same ids as a full encode: tools/hyper_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
         self.prompts = None
         if hasattr(tokenizer, "encode_marked") and hasattr(tokenizer, "max_special_len"):
-            from strata_tokenizer import PromptEncoder
+            from hyper_tokenizer import PromptEncoder
             # one kept prompt per conversation the engine's cache can hold (--conversation-cache-slots); the
             # encoder's own default without that setting
             slots = conversation_slots(self.engine)
@@ -1645,7 +1645,7 @@ class Service:
             raise ValueError(f"{target['id']} cannot be loaded: its tokenizer is missing ({tpath})")
         if tokenizer_pack_stale(cfg, tpath):
             raise ValueError(f"{target['id']} cannot be loaded: its tokenizer pack is older than the model; "
-                             f'rebuild it with: python {Path("tools", "strata_tokenizer.py")} '
+                             f'rebuild it with: python {Path("tools", "hyper_tokenizer.py")} '
                              f'--gguf "{model_path_of(cfg) or ""}" '
                              f'--out "{tpath.parent}"')
         return cfg, settings, tok, load_chat_template(cfg, tpath)
@@ -1927,7 +1927,7 @@ class Service:
 
     def read_shared(self, config_path) -> None:
         """The Chat settings shared with other apps (POST /settings), kept next to the model's run config as
-        strata-<model>.shared-settings.json: from the last time this model ran."""
+        hyper-<model>.shared-settings.json: from the last time this model ran."""
         self.shared_path = str(Path(config_path).with_suffix("")) + ".shared-settings.json"
         try:
             self.shared = clean_shared_defaults(json.loads(Path(self.shared_path).read_text(encoding="utf-8")))
@@ -2464,7 +2464,7 @@ class Service:
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
-        metric names (llamacpp:*) so its dashboards work unchanged; the drafts and requests as strata:*."""
+        metric names (llamacpp:*) so its dashboards work unchanged; the drafts and requests as hyper:*."""
         with self.status_lock:
             s, t = dict(self.status), dict(self.totals)
             running = len(self.live_reqs) or int(bool(s.get("busy")))
@@ -2490,10 +2490,10 @@ class Service:
              d_predicted_n / d_decode_s if d_decode_s > 0 else 0),
             ("llamacpp:requests_processing", "gauge", "Requests running", running),
             ("llamacpp:requests_deferred", "gauge", "Requests waiting their turn", s.get("queued") or 0),
-            ("strata:requests_total", "counter", "Requests finished", t["requests"]),
-            ("strata:drafts_offered_total", "counter", "Speculative draft tokens offered", t["drafts_offered"]),
-            ("strata:drafts_accepted_total", "counter", "Speculative draft tokens accepted", t["drafts_accepted"]),
-            ("strata:model_loaded", "gauge", "1 while the model is loaded", int(self.loaded())),
+            ("hyper:requests_total", "counter", "Requests finished", t["requests"]),
+            ("hyper:drafts_offered_total", "counter", "Speculative draft tokens offered", t["drafts_offered"]),
+            ("hyper:drafts_accepted_total", "counter", "Speculative draft tokens accepted", t["drafts_accepted"]),
+            ("hyper:model_loaded", "gauge", "1 while the model is loaded", int(self.loaded())),
         ]
         return "".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n"
                        for name, kind, help_, value in rows)
@@ -2858,7 +2858,7 @@ class Service:
                                  f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
                                  f"({ctx}); requests are never truncated. Send a smaller "
                                  f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
-                                 "model's strata-<model>.json to shorten it to the room left (#545)")
+                                 "model's hyper-<model>.json to shorten it to the room left (#545)")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
         if images:
             # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
@@ -2872,14 +2872,14 @@ class Service:
             # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
             self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
             write_temporary(combined, [p for p, _ in encoded])
-        if req is not None and req.get("strata_prefix") is not None:
-            req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
+        if req is not None and req.get("hyper_prefix") is not None:
+            req["hyper_prefix"] = self.resolve_prefix(req["hyper_prefix"], messages, tools, kwargs, ids, bool(images))
         return ids, kwargs.get("enable_thinking", True) is not False, max_new
 
-    PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
+    PREFIX_END = "\u0001hyper-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
     def resolve_prefix(self, spec, messages, tools, kwargs, ids, has_images=False) -> dict:
-        """R1: `"strata_prefix"` marks the start of the prompt as a shared read-only prefix: a long document that many
+        """R1: `"hyper_prefix"` marks the start of the prompt as a shared read-only prefix: a long document that many
         short questions follow.  Three ways to say where it ends: `{"messages": K}` (the first K messages), `{"message":
         I, "chars": N}` (the first N characters of message I's text: a document and its question in one message) or
         `{"tokens": N}`.  The engine reads the prompt in two parts there, keeps the checkpoint at the boundary pinned
@@ -2890,13 +2890,13 @@ class Service:
         keys = ("messages", "message", "chars", "tokens")
         if (not isinstance(spec, dict) or not spec or any(k not in keys for k in spec) or
                 set(spec) not in ({"messages"}, {"tokens"}, {"message", "chars"})):
-            raise ValueError('strata_prefix: {"messages": K} (the first K messages), {"message": I, "chars": N} (the first '
+            raise ValueError('hyper_prefix: {"messages": K} (the first K messages), {"message": I, "chars": N} (the first '
                              'N characters of message I) or {"tokens": N}')
         for k, v in spec.items():
             if not isinstance(v, int) or isinstance(v, bool) or v < (0 if k == "message" else 1):
-                raise ValueError(f"strata_prefix.{k}: a whole number ({'0' if k == 'message' else '1'} or more)")
+                raise ValueError(f"hyper_prefix.{k}: a whole number ({'0' if k == 'message' else '1'} or more)")
         if has_images:
-            print("[hyper] strata_prefix ignored: the request has images", flush=True)
+            print("[hyper] hyper_prefix ignored: the request has images", flush=True)
             return {}
         what = ",".join(f"{k}={v}" for k, v in spec.items())
 
@@ -2932,7 +2932,7 @@ class Service:
         elif "messages" in spec:
             k = spec["messages"]
             if k >= len(messages):
-                print(f"[hyper] strata_prefix.messages={k} ignored: the request has {len(messages)} message(s) and the "
+                print(f"[hyper] hyper_prefix.messages={k} ignored: the request has {len(messages)} message(s) and the "
                       "prefix must leave at least the last one", flush=True)
                 return {}
             head = head_ids(messages[:k])
@@ -2941,13 +2941,13 @@ class Service:
             i, chars = spec["message"], spec["chars"]
             text = messages[i].get("content") if 0 <= i < len(messages) else None
             if not isinstance(text, str) or chars > len(text):
-                print(f"[hyper] strata_prefix ignored: message {i} has no text of {chars} characters", flush=True)
+                print(f"[hyper] hyper_prefix ignored: message {i} has no text of {chars} characters", flush=True)
                 return {}
             cut = messages[:i] + [{**messages[i], "content": text[:chars] + self.PREFIX_END}]
             head = head_ids(cut)
             n = lcp(head, ids)
         if n < 1 or n >= len(ids) - 1:
-            print(f"[hyper] strata_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
+            print(f"[hyper] hyper_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
                   f"(common start {n})", flush=True)
             return {}
         return {"tokens": n}
@@ -3190,7 +3190,7 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
-        raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
+        raw_ids = []                                    # every generated id (HYPER_DEBUG: dump raw model text)
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         if emb:                                         # hyper finds the images' rows by their token
             sampling = {**(sampling or {}), "image_pad": self.embeddings.pad}
@@ -3199,7 +3199,7 @@ class Service:
             self.keep_start(ids)
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
         if emb and img_keys:
-            sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
+            sampling = {**(sampling or {}), "hyper_img_keys": img_keys}   # #2228: sent beside the embeddings file
         original_sampling, boosted = sampling, False   # the request's own sampler, kept for after a recovery
         # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
         # the PREVIOUS request's decode figures recorded as its own: each pass keeps its own DONE (a segment) if
@@ -3216,7 +3216,7 @@ class Service:
         with self.status_lock:
             self.status["queued"] += 1
         try:
-            # --batch: the engine runs several requests at once (StrataEngine.generate_batched orders them)
+            # --batch: the engine runs several requests at once (HyperEngine.generate_batched orders them)
             turn = contextlib.ExitStack()
             if not getattr(self.engine, "batch", 0):
                 # #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S, so a client with
@@ -3511,16 +3511,16 @@ class Service:
                     elif looped:
                         print(f"[hyper] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
                               f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
-                              "strata-<model>.json; remove it to turn this off)", flush=True)
+                              "hyper-<model>.json; remove it to turn this off)", flush=True)
                     elif repeated and cycle_len:
                         print(f"[hyper] the reply repeated a phrase of {cycle_len} tokens at {n} tokens: ended "
-                              "as \"length\" (repeat_stop_tokens in strata-<model>.json; 0 turns this off). If a "
+                              "as \"length\" (repeat_stop_tokens in hyper-<model>.json; 0 turns this off). If a "
                               "new request with a short prompt does the same, restart the server and report it",
                               flush=True)
                     elif repeated:
                         print(f"[hyper] the reply repeated one token ({self.tok.decode([run_tok])!r}) "
                               f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "
-                              "strata-<model>.json; 0 turns this off). If a new request with a short prompt does the "
+                              "hyper-<model>.json; 0 turns this off). If a new request with a short prompt does the "
                               "same, restart the server and report it (#606)", flush=True)
                 except GeneratorExit:                   # the client disconnected mid-stream
                     finish = "disconnect"
@@ -3609,7 +3609,7 @@ class Service:
                                 console.event(status_line(
                                     "warn", "no answer: max tokens ended while thinking; a thinking budget "
                                             "(reasoning_budget_tokens) leaves room to answer", console.rich()))
-                            if os.environ.get("STRATA_DEBUG") and raw_ids:
+                            if os.environ.get("HYPER_DEBUG") and raw_ids:
                                 print(f"[hyper] raw: {self.tok.decode(raw_ids)!r}", flush=True)
                         st["busy"] = False
                         st.pop("tail", None)                     # #212: the answer's end is not kept once it is done
@@ -3658,7 +3658,7 @@ def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
 
 def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | None:
     """One request's `timings` in llama.cpp's names (what its clients show as speed), from the engine's own clock
-    (StrataEngine.last): prompt_n is what was read, cache_n what the conversation cache already held.  None when the
+    (HyperEngine.last): prompt_n is what was read, cache_n what the conversation cache already held.  None when the
     engine keeps no clock (MockEngine)."""
     if last.get("prompt_ms") is None:
         return None
@@ -3698,8 +3698,8 @@ def request_stats(segments: list[dict]) -> dict:
 
 
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
-    """One compact line per request while diagnosing blank/empty turns. Set STRATA_DEBUG=1 to enable."""
-    if not os.environ.get("STRATA_DEBUG"):
+    """One compact line per request while diagnosing blank/empty turns. Set HYPER_DEBUG=1 to enable."""
+    if not os.environ.get("HYPER_DEBUG"):
         return
     last = messages[-1] if messages else {}
     body = last.get("content")
@@ -4016,10 +4016,10 @@ def chat_body_cap(path: str, content_type: str) -> int | None:
 
 def body_limit() -> int:
     """The most a request body may hold, in bytes (read into memory): 256 MiB, which is a million-token conversation
-    with room to spare; STRATA_MAX_BODY_MIB changes it (0 or an unreadable value: the default).  A larger one is
+    with room to spare; HYPER_MAX_BODY_MIB changes it (0 or an unreadable value: the default).  A larger one is
     answered 413 before it is read (a Content-Length of 10 TB used to be read until the client gave up)."""
     try:
-        mib = int(os.environ.get("STRATA_MAX_BODY_MIB", "0"))
+        mib = int(os.environ.get("HYPER_MAX_BODY_MIB", "0"))
     except ValueError:
         mib = 0
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
@@ -4130,7 +4130,7 @@ def make_handler(svc: Service):
                     raise BadBody(413, f"a chat request's JSON body is limited to {limit >> 20} MiB; this one is "
                                        f"{length / (1 << 20):.1f} MiB")
                 raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
-                                   "(STRATA_MAX_BODY_MIB raises the limit)")
+                                   "(HYPER_MAX_BODY_MIB raises the limit)")
             return self.rfile.read(length)
 
         def _drain_body(self):
@@ -4176,12 +4176,12 @@ def make_handler(svc: Service):
             if svc.api_key or host_allowed(host, svc.host_names, "*" in svc.allowed_hosts):
                 return True
             print(f"[hyper] refused a request for Host {host!r} from {self.client_address[0]}: not a name this server "
-                  f"answers to (add it to \"allowed_hosts\" in the config or STRATA_ALLOWED_HOSTS, or set an API key)",
+                  f"answers to (add it to \"allowed_hosts\" in the config or HYPER_ALLOWED_HOSTS, or set an API key)",
                   flush=True)
             self._json(403, {"error": {"type": "forbidden", "message":
-                             f"Host {host!r} is not allowed (DNS rebinding protection). Reaching PolyStrata under this "
-                             f"name on purpose? Add it to \"allowed_hosts\" in the config (strata-<model>.json) or to "
-                             f"the STRATA_ALLOWED_HOSTS environment variable, or set an API key (\"api_key\"), which "
+                             f"Host {host!r} is not allowed (DNS rebinding protection). Reaching Hyper under this "
+                             f"name on purpose? Add it to \"allowed_hosts\" in the config (hyper-<model>.json) or to "
+                             f"the HYPER_ALLOWED_HOSTS environment variable, or set an API key (\"api_key\"), which "
                              f"turns this check off"}})
             return False
 
@@ -4237,7 +4237,7 @@ def make_handler(svc: Service):
                         cancel.set()
                         return
 
-            threading.Thread(target=watch, daemon=True, name="strata-client-watch").start()
+            threading.Thread(target=watch, daemon=True, name="hyper-client-watch").start()
 
         def _note(self, **values):
             """#332: what the monitor shows about this request (nothing when the monitor is off)."""
@@ -4436,7 +4436,7 @@ def make_handler(svc: Service):
                         busy = bool(svc.status.get("busy"))
                         # llama.cpp's name for what the slot's context holds: the running request's prompt size,
                         # kept after it ends (the conversation cache carries it on).  A front-end's context meter
-                        # divides it by n_ctx; without the key it reads 0 % against PolyStrata forever (#562).
+                        # divides it by n_ctx; without the key it reads 0 % against Hyper forever (#562).
                         in_use = int(svc.status.get("prompt_tokens") or 0)
                     if getattr(svc.engine, "batch", 0) and hasattr(svc.engine, "slots_view"):
                         # --batch: one entry per slot (the same view /metrics has), not one for the whole engine
@@ -4492,7 +4492,7 @@ def make_handler(svc: Service):
                 return
             if path in ("/unload", "/load") and not self._control_body():
                 return
-            # JSON from PolyStrata's own page only, as /settings: else a plain form POST from any site unloads the model
+            # JSON from Hyper's own page only, as /settings: else a plain form POST from any site unloads the model
             if path in ("/unload", "/load") and not self._own_page("the model can be loaded or unloaded"):
                 return
             # the same for the slot files: else any site could overwrite a saved conversation or replace the live one
@@ -4811,7 +4811,7 @@ def make_handler(svc: Service):
                 self._json(415, {"error": {"message": "send application/json"}})
                 return False
             if self._foreign_origin():
-                self._json(403, {"error": {"message": f"{what} only from PolyStrata's own page (or an origin in the "
+                self._json(403, {"error": {"message": f"{what} only from Hyper's own page (or an origin in the "
                                                       f"config's trusted_origins)"}})
                 return False
             return True
@@ -4828,7 +4828,7 @@ def make_handler(svc: Service):
             self._json(200, runconfig.view(cfg, svc.config_path))
 
         def _config_post(self):
-            """#564: change a few documented keys of the run config - JSON from PolyStrata's own page only, as
+            """#564: change a few documented keys of the run config - JSON from Hyper's own page only, as
             /settings (the key is checked before); every other key of the file stays as it is."""
             body = self._body()
             if not self._own_page("the run config can be changed"):
@@ -4869,7 +4869,7 @@ def make_handler(svc: Service):
             """A web page of another origin must not have a file on this computer read as an image.  Without an
             api_key, _foreign_page refuses such a page unless cors_origins lets it in - and a page cors_origins lets
             in (["*"]: every page) could name any file and, CORS allowing, read what the model says about it.  data:
-            and http(s) images are the page's own to send; files come from PolyStrata's own page, a trusted origin or a
+            and http(s) images are the page's own to send; files come from Hyper's own page, a trusted origin or a
             client that is no browser.  ValueError (a 400)."""
             if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
                                               for src in images_of(messages)):
@@ -4955,12 +4955,12 @@ def make_handler(svc: Service):
                 tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # a bad value is a 400 before anything is sent
             messages, validator = prepare_format(req.get("response_format"), messages)
-            if validator is not None and (tools or req.get("strata_mcp")):
+            if validator is not None and (tools or req.get("hyper_mcp")):
                 raise ValueError("structured response_format with tools/MCP is not supported")
             svc.load()
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
-            use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
+            use_mcp = req.get("hyper_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
             if use_mcp:
                 if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
@@ -5246,12 +5246,12 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
     # socketserver listens with a backlog of 5: a burst of 30-40 clients at once got "connection reset by peer" on the
     # first ones (measured on 4 x R9700, also with one request at a time); the requests wait in the server, not the kernel
-    # (STRATA_HTTP_BACKLOG overrides it)
-    request_queue_size = max(5, int(os.environ.get("STRATA_HTTP_BACKLOG") or 256))
+    # (HYPER_HTTP_BACKLOG overrides it)
+    request_queue_size = max(5, int(os.environ.get("HYPER_HTTP_BACKLOG") or 256))
     # P1-2: a thread per connection with no cap could be exhausted by idle or very slow clients.  At most this many
-    # connections are served at once; one above it gets a 503 and the socket is closed (STRATA_HTTP_MAX_CONNECTIONS
+    # connections are served at once; one above it gets a 503 and the socket is closed (HYPER_HTTP_MAX_CONNECTIONS
     # changes it).
-    max_connections = max(4, _int_env("STRATA_HTTP_MAX_CONNECTIONS", 64))
+    max_connections = max(4, _int_env("HYPER_HTTP_MAX_CONNECTIONS", 64))
 
     def __init__(self, server_address, *args, **kwargs):
         # S3: an IPv6 literal (--host ::1) binds the IPv6 address: the family is chosen before the socket is made.
@@ -5548,18 +5548,18 @@ def load_chat_template(cfg: dict, tpath: Path) -> ChatTemplate:
 
 
 def load_tokenizer(tpath: Path):
-    """The tokenizer of a model's tokenizer directory (tools/strata_tokenizer.py wrote it), or None when the
+    """The tokenizer of a model's tokenizer directory (tools/hyper_tokenizer.py wrote it), or None when the
     directory has none."""
     if not (tpath / "vocab.json").exists():
         return None
-    import strata_tokenizer as ST
+    import hyper_tokenizer as ST
     return ST.Tokenizer.from_dir(tpath)
 
 
 
 
 def start_engine_with_gate(cfg: dict, exe: str, effort_end: list[str] | None, lazy: bool,
-                           env: dict) -> StrataEngine:
+                           env: dict) -> HyperEngine:
     """Start the engine; if it names a flag it will not take, remove that flag and try again.
 
     The engine's message is the only input.  An error that names no option, or
@@ -5572,7 +5572,7 @@ def start_engine_with_gate(cfg: dict, exe: str, effort_end: list[str] | None, la
     last_reason = ""
     for attempt in range(gate.GATE_MAX_TRIES):
         try:
-            engine = StrataEngine(exe, engine_args(cfg) + (effort_end or []), cwd=cfg.get("cwd"),
+            engine = HyperEngine(exe, engine_args(cfg) + (effort_end or []), cwd=cfg.get("cwd"),
                                   log=cfg.get("log"), env=env, lazy=lazy)
         except EngineDied as e:
             flag, why = gate.removal_from_error(str(e))
@@ -5612,17 +5612,17 @@ def boot_failure_line(err: BaseException, cfg: dict | None = None) -> str:
 
 
 def gdn_mma_env(cfg: dict, env: dict, say: bool = True) -> dict:
-    """The tuned Qwen path's STRATA_GDN_MMA=1, in the engine's environment only.
+    """The tuned Qwen path's HYPER_GDN_MMA=1, in the engine's environment only.
 
     The lab used to set it; a run config started by anything else did not get the tuned kernels.  Flint and
     Inkling 2 keep their own path: they never receive it."""
     if archs.family(cfg.get("arch")) != "qwen36":
         return env
-    if str(env.get("STRATA_GDN_MMA", "")).strip():
+    if str(env.get("HYPER_GDN_MMA", "")).strip():
         return env                                   # the caller's own choice wins
-    env["STRATA_GDN_MMA"] = "1"
+    env["HYPER_GDN_MMA"] = "1"
     if say:
-        print("[hyper] the tuned Qwen path: STRATA_GDN_MMA=1 is set for the engine (it was not in the "
+        print("[hyper] the tuned Qwen path: HYPER_GDN_MMA=1 is set for the engine (it was not in the "
               "environment)", flush=True)
     return env
 
@@ -5715,7 +5715,7 @@ def start_model(cfg: dict, tok, lazy: bool = False):
             vision = EngineVision(engine, vcfg)
     return engine, vision, sampling_defaults, effort_end, groups
 def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: list[str], lazy: bool):
-    """Opt-in data-parallel replicas (serve/replicas.py): one StrataEngine per card group, each with its own cards, log
+    """Opt-in data-parallel replicas (serve/replicas.py): one HyperEngine per card group, each with its own cards, log
     and CPU cores, started together; the ReplicaEngine in front spreads the requests."""
     from serve import replicas as rp
     n = len(groups)
@@ -5729,14 +5729,14 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
     def one(i: int):
         rc = rp.replica_cfg(cfg, i, groups[i])
         try:
-            engines[i] = StrataEngine(exe, engine_args(rc) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
+            engines[i] = HyperEngine(exe, engine_args(rc) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                       env=gdn_mma_env(rc, child_env(rc), say=(i == 0)), lazy=lazy,
                                       cpus=cpus[i] if cpus else None)
         except BaseException as e:        # noqa: BLE001
             errors.append((i, e))
     rc0 = rp.replica_cfg(cfg, 0, groups[0])
     warn_budget_over_ram(engine_args(rc0) if "args" in rc0 else [])
-    if os.environ.get("STRATA_REPLICA_START", "") == "serial":
+    if os.environ.get("HYPER_REPLICA_START", "") == "serial":
         for i in range(n):
             one(i)
     else:
@@ -5796,7 +5796,7 @@ def check_request_sampling(req) -> None:
 
 def shutdown(svc: Service, httpd=None, hub=None) -> None:
     """Ctrl+C / SIGTERM: stop serving, then end the engine and the vision encoder that run now - after a switch not the
-    ones the server started with (#37) - and the MCP servers PolyStrata started.  `svc`/`httpd` may be None while the
+    ones the server started with (#37) - and the MCP servers Hyper started.  `svc`/`httpd` may be None while the
     server is still starting, so a SIGTERM in that window still ends whatever has started."""
     engine, vision = (getattr(svc, "engine", None), getattr(svc, "vision", None)) if svc is not None else (None, None)
     closers = [httpd.shutdown if httpd is not None else None, getattr(engine, "close", None),
@@ -5814,14 +5814,14 @@ def shutdown(svc: Service, httpd=None, hub=None) -> None:
                 pass
             try:
                 if hub is not None:
-                    hub.close()                         # and the MCP servers PolyStrata started
+                    hub.close()                         # and the MCP servers Hyper started
             except (OSError, KeyboardInterrupt):
                 pass
     if engine is None:
         return
     try:
         from serve import cache_drop
-        cache_drop.drop_after_exit(engine)               # opt-in (STRATA_DROP_CACHE_ON_EXIT=1), default unchanged
+        cache_drop.drop_after_exit(engine)               # opt-in (HYPER_DROP_CACHE_ON_EXIT=1), default unchanged
     except Exception as e:  # noqa: BLE001 - never block the exit
         print(f"[hyper] could not release the model files' cache: {e}", flush=True)
 
@@ -5838,8 +5838,8 @@ def tick_seconds(value) -> float:
 def main() -> int:
     install_console()          # one tag column and one wrap width on a terminal; a piped log keeps its bytes
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--engine", choices=["mock", "strata"], default="mock")
-    ap.add_argument("--config", help="strata engine config (JSON: exe, args, cwd, tokenizer, model_name), "
+    ap.add_argument("--engine", choices=["mock", "hyper"], default="mock")
+    ap.add_argument("--config", help="hyper engine config (JSON: exe, args, cwd, tokenizer, model_name), "
                                      "written by setup.py")
     ap.add_argument("--host", default=None,
                     help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other devices "
@@ -5856,8 +5856,8 @@ def main() -> int:
     ap.add_argument("--fit-max-tokens", action="store_true",
                     help="clamp max_tokens to the remaining context instead of rejecting the request "
                          "(default: reject with 400, like llama.cpp; also \"fit_max_tokens\": true in the config)")
-    ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
-                    help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
+    ap.add_argument("--api-key", default=os.environ.get("HYPER_API_KEY", ""),
+                    help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $HYPER_API_KEY. "
                          "Several keys: separate them with commas (key1,key2), as llama.cpp does")
     ap.add_argument("--mcp-config", help="a JSON file with MCP servers in Claude Desktop's format ({\"mcpServers\": "
                                          "{...}}); the web app's chat can use their tools (also \"mcp_servers\" in "
@@ -5883,7 +5883,7 @@ def main() -> int:
                          "each, requests spread over them (also \"replicas\" in the config: a number, or "
                          "[{\"gpus\": [0, 1]}, {\"gpus\": [2, 3]}])")
     ap.add_argument("--switch-on-request", action="store_true",
-                    help="list every installed model (each strata-<model>.json beside the config) in /v1/models, and "
+                    help="list every installed model (each hyper-<model>.json beside the config) in /v1/models, and "
                          "load the one a request names, the loaded one stopped first (also \"switch_on_request\": "
                          "true in the config; default: every request is answered by the loaded model)")
     ap.add_argument("--tick", type=int, default=None, metavar="SECONDS",
@@ -5897,16 +5897,16 @@ def main() -> int:
     cfg = run_config(a.config, cfg_overrides) if a.config else dict(cfg_overrides)
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     a.host = literal_host(a.host)                       # a name: bind the one address it resolves to, and print it
-    if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or             any(x == "--api-key" and i + 1 < len(sys.argv) and not sys.argv[i + 1].strip() or x.strip() == "--api-key="
+    if ("HYPER_API_KEY" in os.environ and not os.environ["HYPER_API_KEY"].strip()) or             any(x == "--api-key" and i + 1 < len(sys.argv) and not sys.argv[i + 1].strip() or x.strip() == "--api-key="
                 for i, x in enumerate(sys.argv)):
         # #213: an empty key would switch authentication off without a word
-        print("[hyper] an API key was given but it is empty: set a key, or leave --api-key / STRATA_API_KEY out",
+        print("[hyper] an API key was given but it is empty: set a key, or leave --api-key / HYPER_API_KEY out",
               file=sys.stderr)
         return 2
     try:
         key = api_key_of(a.api_key or cfg.get("api_key", ""))
     except ValueError as e:
-        print(f'[hyper] {e}: set a key, or leave --api-key / STRATA_API_KEY / "api_key" out', file=sys.stderr)
+        print(f'[hyper] {e}: set a key, or leave --api-key / HYPER_API_KEY / "api_key" out', file=sys.stderr)
         return 2
     if not loopback_host(a.host) and not key:            # P0-1: reachable from other devices with no key
         print(f"[hyper] refusing to listen on {a.host} without an API key; use 127.0.0.1, or set an API key",
@@ -5920,15 +5920,15 @@ def main() -> int:
         try:
             run_lock = lock_run_config(a.config)        # held until main() returns; the OS drops it if this process dies
         except OSError as e:
-            ap.error(f"another PolyStrata start is already using {Path(a.config).name} ({e}); stop it first")
+            ap.error(f"another Hyper start is already using {Path(a.config).name} ({e}); stop it first")
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
     tpath = Path(a.tokenizer)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
+    if a.engine == "hyper" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-    if a.engine == "strata" and tokenizer_pack_stale(cfg, tpath):
+    if a.engine == "hyper" and tokenizer_pack_stale(cfg, tpath):
         ap.error(f"the tokenizer pack is older than the model ({tpath}); rebuild it with: "
-                 f'python {Path("tools", "strata_tokenizer.py")} --gguf "{model_path_of(cfg) or ""}" '
+                 f'python {Path("tools", "hyper_tokenizer.py")} --gguf "{model_path_of(cfg) or ""}" '
                  f'--out "{tpath.parent}"')
     tok = load_tokenizer(tpath) or ByteTokenizer()
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
@@ -5962,9 +5962,9 @@ def main() -> int:
             signal.signal(signal.SIGHUP, on_sigterm)
     except (ValueError, OSError, AttributeError):         # not the main thread, or the signal not settable here
         pass
-    if a.engine == "strata":
+    if a.engine == "hyper":
         if not cfg:
-            ap.error("--engine strata needs --config")
+            ap.error("--engine hyper needs --config")
         cfg["_config_path"] = a.config
         try:
             engine, vision, sampling_defaults, effort_end, groups = start_model(
@@ -5990,7 +5990,7 @@ def main() -> int:
     svc.overrides, svc.cfg_overrides = overrides, cfg_overrides
     svc.apply_settings(settings)
     svc.tick = tick_seconds(a.tick if a.tick is not None else cfg.get("tick", 1))
-    if a.engine != "strata":                            # the mock engine: no model card's sampling
+    if a.engine != "hyper":                            # the mock engine: no model card's sampling
         svc.model_arch = None
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
@@ -6023,7 +6023,7 @@ def main() -> int:
     svc.cors_origins = origins_of(cfg.get("cors_origins"), "cors_origins", wildcard=True)
     svc.trusted_origins = origins_of(cfg.get("trusted_origins"), "trusted_origins", wildcard=False)
     try:
-        svc.allowed_hosts = allowed_hosts_of(cfg.get("allowed_hosts"), os.environ.get("STRATA_ALLOWED_HOSTS", ""))
+        svc.allowed_hosts = allowed_hosts_of(cfg.get("allowed_hosts"), os.environ.get("HYPER_ALLOWED_HOSTS", ""))
     except ValueError as e:
         raise SystemExit(f"[hyper] config {e}")
     if svc.allowed_hosts:
@@ -6060,7 +6060,7 @@ def main() -> int:
               flush=True)
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
-    if a.engine == "strata" and groups:                 # replicas: every card of every group
+    if a.engine == "hyper" and groups:                 # replicas: every card of every group
         svc.gpu_indices = [c for g in groups for c in g]
         svc.gpu_index = svc.gpu_indices[0]
     svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
@@ -6083,7 +6083,7 @@ def main() -> int:
         print(f"[hyper] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for the web app's "
               f"chat: {', '.join(hub.servers)}", flush=True)
         hub.start()
-        atexit.register(hub.close)                      # the servers PolyStrata started end with it
+        atexit.register(hub.close)                      # the servers Hyper started end with it
     svc.start_warm()                                    # before serve(): a first request finds its stop event
     try:                                                # the probe closed its socket: another start can take the port now
         httpd = serve(svc, host=a.host, port=a.port)
@@ -6110,7 +6110,7 @@ def main() -> int:
                   "to the config (clients send it as their API key; the web page asks for it)", flush=True)
         if os.name == "nt":
             print("       nothing arrives? Windows Firewall blocks it until allowed: accept its prompt for Python, or run "
-                  "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"PolyStrata " + str(a.port) + "\" "
+                  "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Hyper " + str(a.port) + "\" "
                   "-Direction Inbound -Protocol TCP -LocalPort " + str(a.port) + " -Action Allow -Profile Private\n"
                   "       (and set this network to Private in Windows' network settings)", flush=True)
         else:

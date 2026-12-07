@@ -46,14 +46,15 @@
 
 #include "runtime/engine.hpp"
 #include "model/qwen4_layout.hpp"
+#include "model/qwen4_meta.hpp"
 #include "ple/qwen4_ple.hpp"
 #include "attention/qwen4_qsa.hpp"
 #include "model/qwen4_replay.hpp"
 
-namespace strata::poly {
+namespace hyper {
 
 /// Qwen4's own knobs.  The host parser has no per-arch flag group, so load_geometry() seeds these from
-/// STRATA_QWEN4_PLE_CACHE_MB and STRATA_QWEN4_QSA_TOP; wiring a CLI flag means calling set_options() from
+/// HYPER_QWEN4_PLE_CACHE_MB and HYPER_QWEN4_QSA_TOP; wiring a CLI flag means calling set_options() from
 /// main.cpp, which is owned by another agent.  Both defaults are the unit's published constants.
 struct Qwen4Options {
     size_t ple_cache_bytes = qwen4::kPleDefaultCacheBytes;  ///< PLE row cache budget (608 MiB by default)
@@ -87,7 +88,7 @@ protected:
     /// at once, and the order the launches reach the stream decides when each half's gated delta state is written; the
     /// state a guess window keeps then depends on timing, and the token after it repeats a word ("one one short
     /// paragraph").  The whole path is exact and, measured on the archived prompt, not slower: the halves are off.
-    /// STRATA_WINDOW_HALVES=1 forces them back for the A/B.
+    /// HYPER_WINDOW_HALVES=1 forces them back for the A/B.
     bool window_halves() const override { return false; }
     /// No shift_rows() override: Engine::shift_rows() already moves pos_ and every buffer a row, so this unit
     /// reads the shifted pos() directly.  Adding the shift a second time would run a window's second half at
@@ -104,6 +105,10 @@ protected:
     int head_key(int il, int n) const override;
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
+    /// The prompt batch's route on the card, the same rule route() runs on the host: a softmax over all 256
+    /// experts, the top 8, renormalised, ties to the lower expert.  moe_card() needs this override or it refuses
+    /// and every layer routes on the host even when every expert is resident in VRAM (TODO W14).
+    bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
     void draft_rows(const int32_t* tokens, int first, int n) override;
@@ -206,7 +211,7 @@ private:
     float attn_scale_ = 0.f, theta_scale_ = 0.f;
     int s_dim_ = 0, k_heads_ = 0, v_heads_ = 0, d_inner_ = 0, conv_dim_ = 0;
     int n_gdn_ = 0, n_attn_ = 0;
-    bool gdn_fused_ = true;          ///< take the fused GDN step at few rows (STRATA_QWEN4_GDN=0 is the A/B)
+    bool gdn_fused_ = true;          ///< take the fused GDN step at few rows (HYPER_QWEN4_GDN=0 is the A/B)
     bool gdn_mma_ready_ = false;     ///< chunked GDN MMA is built and this shape/card fits it
 
     // Device scratch.  One arena holds the gated delta net's buffers and the attention's; a layer is one or
@@ -231,7 +236,7 @@ private:
     static constexpr int kPleTaps = 4;      ///< ple.conv_kernel
     qwen4::PleTable ple_;
     bool ple_on_ = false;
-    bool ple_batch_ = true;   ///< the block runs a chunk a launch; STRATA_QWEN4_PLE_BATCH=0 is the per-token A/B arm
+    bool ple_batch_ = true;   ///< the block runs a chunk a launch; HYPER_QWEN4_PLE_BATCH=0 is the per-token A/B arm
     int ple_dim_ = 0;      ///< values in one n-gram row (the tensor's ne0)
     int ple_in_ = 0;       ///< the projection's input width: n_head * ple_dim_
     float* ple_emb_ = nullptr;    ///< 2 * kPleChunk * ple_in_: the gathered rows, one slot a chunk so the next
@@ -283,7 +288,7 @@ private:
     std::vector<int32_t> idx_htail_;    ///< rows x 2
     // P1: the selection stays on the card.  qsa_select_device writes a QsaSelection a row into idx_dsel_, then
     // two strided copies pack its block ids and its tail into the same idx_sel_/idx_tail_ the mask reads.
-    // STRATA_QWEN4_QSA_SELECT=0 keeps the host selector as the control arm.
+    // HYPER_QWEN4_QSA_SELECT=0 keeps the host selector as the control arm.
     qwen4::QsaSelectWorkspace idx_ws_;
     uint8_t* idx_dsel_ = nullptr;       ///< rows_ QsaSelection results, from fbuf()
     bool idx_host_select_ = false;      ///< the host selector was asked for, or the workspace would not init
@@ -306,4 +311,4 @@ private:
                                   ///< control keeps it dense), and no other layer sees this flag
 };
 
-}  // namespace strata::poly
+}  // namespace hyper

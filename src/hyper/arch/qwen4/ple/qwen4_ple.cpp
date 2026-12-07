@@ -1,9 +1,9 @@
 // src/hyper/arch/qwen4/ple/qwen4_ple.cpp - see qwen4_ple.hpp.  The hash, the row dequantiser, and the table reader with a
 // bounded cache.  The default backing is the OS page cache over a read-only mapping; with
-// STRATA_PLE_MMAP=0 the reader issues unbuffered 4 KiB positioned reads instead.  A prompt read hands the
+// HYPER_PLE_MMAP=0 the reader issues unbuffered 4 KiB positioned reads instead.  A prompt read hands the
 // token ids to a small pool (prefault_tokens_async), which hashes 64-token blocks in prompt order and faults
 // their unique pages in the order the gather will first need them; prefault()/prefault_async() are the
-// row-list forms, and STRATA_PLE_PREFAULT=0 is the serial control.  The mapped gather otherwise pays a demand
+// row-list forms, and HYPER_PLE_PREFAULT=0 is the serial control.  The mapped gather otherwise pays a demand
 // fault a page, one at a time, on the compute thread.  It never reads the table
 // whole and never allocates on a cache miss; the only per-call growth is scratch sized to the largest gather
 // seen so far.
@@ -38,6 +38,12 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#if defined(hyper)
+#undef hyper   // rpcndr.h defines hyper as __int64; our namespace is hyper
+#endif
+#if defined(hyper)
+#undef hyper   // rpcndr.h defines hyper as __int64; our namespace is hyper
+#endif
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -45,7 +51,7 @@
 #include <unistd.h>
 #endif
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 
 namespace {
 
@@ -531,8 +537,8 @@ struct PleTable::Impl {
     // --- I/O
     void* buf_mem = nullptr;      // kPlePagesInFlight * kSlotBytes, page aligned, one block
     bool mapped = false;          // rows come from map_base (the OS file cache), not positioned reads
-    bool want_map = kPleMmapDefault;  // STRATA_PLE_MMAP, read once at open
-    bool prefetch = true;         // STRATA_PLE_PREFETCH: queue a gather's pages before copying them
+    bool want_map = kPleMmapDefault;  // HYPER_PLE_MMAP, read once at open
+    bool prefetch = true;         // HYPER_PLE_PREFETCH: queue a gather's pages before copying them
     const uint8_t* map_base = nullptr;  // whole-file read-only view when mapped
     std::string map_note;         // why a requested mapping fell back to positioned reads
     std::vector<uint64_t> req_off;
@@ -553,7 +559,7 @@ struct PleTable::Impl {
     bool pf_tok_on = false;
     size_t pf_tok_outstanding = 0;  // blocks assigned to a worker and not yet finished
     size_t pf_page_outstanding = 0;
-    bool pf_log = false;          // STRATA_QWEN4_PROFILE: print the pool's wall once both queues drain
+    bool pf_log = false;          // HYPER_QWEN4_PROFILE: print the pool's wall once both queues drain
     std::chrono::steady_clock::time_point pf_t0;
     uint64_t pf_tokens_done = 0;
     uint64_t pf_pages_seen = 0;
@@ -677,7 +683,7 @@ struct PleTable::Impl {
     bool ahead_inflight = false;
     int ahead_submitted = 0;      ///< completions actually issued; finish_ahead waits for exactly these
     bool io_lost = false;         ///< the stream is untrusted (a deadline, or a failed reopen); no batches run
-    int fault_mode = 0;           ///< STRATA_QWEN4_PLE_FAULT, read once at open: 0 off, 1 once, 2 permanent
+    int fault_mode = 0;           ///< HYPER_QWEN4_PLE_FAULT, read once at open: 0 off, 1 once, 2 permanent
     bool fault_pending = false;   ///< the test fault is armed after open (never during the probe)
     std::string last_error;       ///< why the last gather_raw()/ahead() failed; empty after a success
 
@@ -1011,7 +1017,7 @@ struct PleTable::Impl {
         return true;
     }
 
-    /// The test hook (STRATA_QWEN4_PLE_FAULT), armed once after open so the probe is not the injected
+    /// The test hook (HYPER_QWEN4_PLE_FAULT), armed once after open so the probe is not the injected
     /// batch: a batch wait returns without waiting and marks the stream lost, exactly as a real deadline
     /// does.  Mode 1 fires on the first batch only; mode 2 fires on every batch, so the retry fails too.
     /// Unset costs one integer test, and the environment is read once at open, never per call.
@@ -1412,20 +1418,20 @@ bool PleTable::open_impl(const std::string& path, const PleTableMeta& meta, size
     im.map_note.clear();
     im.path = path;
     // The lost-completion test hook, read once here so no call on the read path touches the environment.
-    const char* fault_env = std::getenv("STRATA_QWEN4_PLE_FAULT");
+    const char* fault_env = std::getenv("HYPER_QWEN4_PLE_FAULT");
     im.fault_mode = fault_env != nullptr && fault_env[0] == '2' ? 2 : (fault_env != nullptr && fault_env[0] == '1' ? 1 : 0);
     im.fault_pending = false;  // armed after the probe, so open's own read is never the injected batch
-    const char* mmap_env = std::getenv("STRATA_PLE_MMAP");
-    // The constant decides unless the operator names one: STRATA_PLE_MMAP=1 asks for the mapping (A/B only),
+    const char* mmap_env = std::getenv("HYPER_PLE_MMAP");
+    // The constant decides unless the operator names one: HYPER_PLE_MMAP=1 asks for the mapping (A/B only),
     // =0 keeps the positioned reads.  An unset variable must not turn the mapping back on.
     im.want_map = mmap_env != nullptr ? (mmap_env[0] != '0') : kPleMmapDefault;
     // A control arm for the page prefetch, not a model change: off is the serial fault path.
-    const char* prefetch_env = std::getenv("STRATA_PLE_PREFETCH");
+    const char* prefetch_env = std::getenv("HYPER_PLE_PREFETCH");
     im.prefetch = !(prefetch_env != nullptr && prefetch_env[0] == '0');
-    if (!im.prefetch) std::fprintf(stderr, "hyper: qwen4 ple: page prefetch off (STRATA_PLE_PREFETCH=0)\n");
+    if (!im.prefetch) std::fprintf(stderr, "hyper: qwen4 ple: page prefetch off (HYPER_PLE_PREFETCH=0)\n");
 
     // Open, then check the file against the metadata.  The default backing is unbuffered positioned reads;
-    // STRATA_PLE_MMAP=1 asks for a read-only mapping instead.  A volume that refuses a mapping falls back
+    // HYPER_PLE_MMAP=1 asks for a read-only mapping instead.  A volume that refuses a mapping falls back
     // to the positioned-read path rather than failing the load.
     if (im.want_map) {
         if (im.open_map(err)) {
@@ -1676,7 +1682,7 @@ void PleTable::prefault(const uint32_t* rows, size_t n, int threads) {
     Impl& im = *impl_;
     if (!im.opened || !im.mapped || n == 0 || rows == nullptr) return;
     // A control arm for the prompt prefault, not a model change: off is the serial demand-fault path.
-    const char* pf_env = std::getenv("STRATA_PLE_PREFAULT");
+    const char* pf_env = std::getenv("HYPER_PLE_PREFAULT");
     if (pf_env != nullptr && pf_env[0] == '0') return;
     std::vector<uint64_t> pages;
     im.page_list(rows, n, pages);
@@ -1712,12 +1718,12 @@ void PleTable::prefault(const uint32_t* rows, size_t n, int threads) {
 void PleTable::prefault_async(const uint32_t* rows, size_t n) {
     Impl& im = *impl_;
     if (!im.opened || !im.mapped || n == 0 || rows == nullptr) return;
-    const char* pf_env = std::getenv("STRATA_PLE_PREFAULT");
+    const char* pf_env = std::getenv("HYPER_PLE_PREFAULT");
     if (pf_env != nullptr && pf_env[0] == '0') return;
     std::vector<uint64_t> pages;
     im.page_list(rows, n, pages);
     if (pages.empty()) return;
-    const char* prof = std::getenv("STRATA_QWEN4_PROFILE");
+    const char* prof = std::getenv("HYPER_QWEN4_PROFILE");
     const bool profile = prof != nullptr && prof[0] != '\0' && !(prof[0] == '0' && prof[1] == '\0');
     std::lock_guard<std::mutex> lk(im.pf_m);
     if (im.pf_next >= im.pf_pages.size() && im.pf_page_outstanding == 0) {   // nothing in flight: fresh queue
@@ -1745,9 +1751,9 @@ void PleTable::prefault_async(const uint32_t* rows, size_t n) {
 void PleTable::prefault_tokens_async(const int32_t* tokens, size_t n) {
     Impl& im = *impl_;
     if (!im.opened || !im.mapped || n == 0 || tokens == nullptr) return;
-    const char* pf_env = std::getenv("STRATA_PLE_PREFAULT");
+    const char* pf_env = std::getenv("HYPER_PLE_PREFAULT");
     if (pf_env != nullptr && pf_env[0] == '0') return;
-    const char* prof = std::getenv("STRATA_QWEN4_PROFILE");
+    const char* prof = std::getenv("HYPER_QWEN4_PROFILE");
     const bool profile = prof != nullptr && prof[0] != '\0' && !(prof[0] == '0' && prof[1] == '\0');
     std::lock_guard<std::mutex> lk(im.pf_m);
     const bool idle =
@@ -1802,4 +1808,4 @@ bool PleTable::gather(const uint32_t* rows, int n, float* out) {
     return true;
 }
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

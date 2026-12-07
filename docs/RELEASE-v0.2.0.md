@@ -2,7 +2,7 @@
 
 **2026-11-26**
 
-HyperStrata is a fork of PolyStrata `0.1.45-poly.10` for one machine: an NVIDIA card with 8 GB
+HyperStrata is a fork of Hyper `0.1.45-poly.10` for one machine: an NVIDIA card with 8 GB
 of VRAM and 32 GB of system RAM. A PC with 16 GB runs it more slowly; the lab says so before a
 model starts. This release serves Qwen3.6 and its distills, Flint and
 Inkling 2 from one CUDA engine, makes the q4_0 KV cache the default, moves pictures to the CPU,
@@ -77,8 +77,8 @@ may be offered in a later release if the project earns a reputation. It is not i
 
 Measured on an RTX 3070 Ti Laptop, 8 GB VRAM, 32 GB RAM, Windows, CUDA 13.3, 131072 context.
 
-- Tests after the HIP targets were removed: 62 of 63 pass; `poly_fattn_test` and
-  `poly_sink_attend_test` pass.
+- Tests after the HIP targets were removed: 62 of 63 pass; `hyper_fattn_test` and
+  `hyper_sink_attend_test` pass.
 - q4 flash prompt read: 1,964.5 t/s against 1,889.0 t/s. The 3.9 percent difference is inside
   the 8.2 percent noise band.
 - Inkling 2 picture: `OK 256 16 16`, 2,359,316-byte record, 10.65 s on 8 threads; a text turn

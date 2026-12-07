@@ -80,7 +80,7 @@ free. PENDING: P and D are unmeasured defaults, not a tuned pair.
 The staging path fills two pinned buffers in turn and copies each to the card while the other one
 fills. With `--ram-experts-mib` the pool keeps an expert's gate, up and down back to back, so the
 fill takes its gate and up as one copy and its down as another; a mapped expert is three copies.
-`STRATA_STAGE_AB=0` is the control arm for a same-binary A/B: it restores three copies an expert
+`HYPER_STAGE_AB=0` is the control arm for a same-binary A/B: it restores three copies an expert
 and a four-thread fill. The fill uses the engine's thread count, capped at 8. A prompt batch copies
 a whole layer's uncached experts whatever the routing to it, because at a batch of 1024 the routing
 selects nearly all of them.
@@ -124,10 +124,10 @@ miss.
 The policy learns from written tokens only. A speculative window's rejected guesses are not
 counted, an accepted token is counted once, and the policy's token clock moves by the accepted
 count. A prompt read feeds it once, at the end of the read. Card-routed work can be reported too,
-but only when the whole model is in VRAM, so it is off by default: `STRATA_CARD_ROUTING=1` turns
+but only when the whole model is in VRAM, so it is off by default: `HYPER_CARD_ROUTING=1` turns
 it on for a measurement.
 
-`STRATA_POLICY_STATS=1` prints one line after each request with the residency hit rate, the
+`HYPER_POLICY_STATS=1` prints one line after each request with the residency hit rate, the
 staging precision and confidence, the measured CPU and copy cost, the half-life, the damper and
 the cumulative swap count. It is off by default and adds nothing to the decode path.
 
@@ -266,7 +266,7 @@ agents that send several short requests.
 
 ## Pictures
 
-The picture encoder is a separate program, `strata-vision`, built from `tools/vision`. The model
+The picture encoder is a separate program, `hyper-vision`, built from `tools/vision`. The model
 file needs an mmproj file.
 
 The encoder always runs on the CPU, in RAM, never on the GPU, for every family. The server pins it
@@ -300,7 +300,7 @@ build\hyper.exe --model "path\to\model.gguf" --max-context 131072 --serve
 The normal path is the Python server, which starts and holds the engine:
 
 ```bat
-python serve\server.py --engine strata --config "settings\model.json" --port 8080 --open
+python serve\server.py --engine hyper --config "settings\model.json" --port 8080 --open
 ```
 
 The server speaks the OpenAI and Anthropic APIs on `127.0.0.1:8080`. It is reachable from this PC
@@ -324,7 +324,7 @@ That line is the only source for a speed number on this project.
 
 ## Limits
 
-- Only CUDA is supported and tested. The build is always native: `STRATA_PORTABLE` is forced off,
+- Only CUDA is supported and tested. The build is always native: `HYPER_PORTABLE` is forced off,
   and the binary holds code for the CUDA architectures you name.
 - One card by default. `--layer-split` spreads the layers across the CUDA devices the process
   sees.
@@ -340,7 +340,7 @@ one sentence, printed before the model is touched:
 
 - The card's major version is newer than every machine code version in the binary. Running the
   older code from PTX would take fallback paths the launch was not sized for, so the engine stops
-  and names the newest architecture it carries. `STRATA_ALLOW_PTX_JIT=1` overrides this, with a
+  and names the newest architecture it carries. `HYPER_ALLOW_PTX_JIT=1` overrides this, with a
   warning line.
 - The NVIDIA driver supports an older CUDA than the one the engine was built against. The first
   kernel would fail with an error that names no version, so the engine prints both versions and

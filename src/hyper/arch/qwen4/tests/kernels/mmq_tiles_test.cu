@@ -1,4 +1,4 @@
-// src/hyper/arch/qwen4/tests/kernels/mmq_tiles_test.cu - the size-class launches of STRATA_POLY_STAGED_TILES (engine.cpp, moe_rows) give the same
+// src/hyper/arch/qwen4/tests/kernels/mmq_tiles_test.cu - the size-class launches of HYPER_STAGED_TILE_KINDS (engine.cpp, moe_rows) give the same
 // results as one launch: to the bit, except on a card whose MMQ uses stream-k (Mmq::split_exact()), where they are
 // the same products added in another order and must agree within rounding.  llama.cpp's MMQ takes a launch's tile
 // width from the largest expert in it, so the engine launches the experts of up to N rows apart from the larger
@@ -6,7 +6,7 @@
 // class.  That layout is built here the way the engine builds it, for row counts with many small experts, a few
 // large, empty ones and equal ones.
 //
-// usage: poly_mmq_tiles_test   (exit 0: every case agrees; 77: no card)
+// usage: hyper_mmq_tiles_test   (exit 0: every case agrees; 77: no card)
 #include "kernels/mmq.hpp"
 
 #include <cuda_runtime.h>
@@ -21,7 +21,7 @@
 #include <random>
 #include <vector>
 
-using strata::poly::Mmq;
+using hyper::Mmq;
 
 namespace {
 

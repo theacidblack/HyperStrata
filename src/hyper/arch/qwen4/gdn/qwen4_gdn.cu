@@ -25,7 +25,7 @@
 #include "qwen4_gdn.hpp"
 #include "model/qwen4_math.hpp"
 
-#include "strata/kernels/native_mmvq.hpp"
+#include "hyper/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -34,7 +34,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 namespace {
 
 constexpr int kDim = 128;         // Qwen4's head width; a warp's four columns and four key values a lane
@@ -367,11 +367,11 @@ gdn_1row_kernel(const float* __restrict__ proj, float* __restrict__ past, const 
     }
 }
 
-// STRATA_QWEN4_GDN_FUSED, read once.  Unset or non-zero takes the one-row body; 0 keeps the row-loop kernel for
+// HYPER_QWEN4_GDN_FUSED, read once.  Unset or non-zero takes the one-row body; 0 keeps the row-loop kernel for
 // every call, so an A/B can run both in one binary (qwen4_gdn_test holds them to the same numbers).
 bool one_row_config() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_QWEN4_GDN_FUSED");
+        const char* v = std::getenv("HYPER_QWEN4_GDN_FUSED");
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
@@ -438,4 +438,4 @@ bool gdn_project_beta_alpha(int type, const void* beta, const void* alpha, const
     return kernels::native_mmvq_slots(type, slots, 2 * rows, n_in, n_head, stream);
 }
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

@@ -19,11 +19,11 @@
 
 namespace {
 
-using namespace strata::poly;
-using strata::poly::qwen4::attend_flash_q4;
-using strata::poly::qwen4::attend_flash_q4_supported;
-using strata::poly::qwen4::attend_mask_q4;
-using strata::poly::qwen4::kFlashTile;
+using namespace hyper;
+using hyper::qwen4::attend_flash_q4;
+using hyper::qwen4::attend_flash_q4_supported;
+using hyper::qwen4::attend_mask_q4;
+using hyper::qwen4::kFlashTile;
 
 constexpr int kD = 256, kKv = 2, kWidth = kKv * kD, kHeads = 16;
 constexpr float kRoom = 2e-2f;   // fp16 rounding of the tiles against the fp32 oracle
@@ -79,13 +79,13 @@ int tile_cut_check() {
         if (trial % 13 == 0) tf = complete * 4, tl = complete * 4 - 1;   // no tail: ends on a block boundary
 
         // The walk's own sequence, then the tile cut's concatenation.
-        strata::poly::qwen4::AttendMaskWalk walk;
+        hyper::qwen4::AttendMaskWalk walk;
         walk.init(sel.data(), (int) sel.size(), here, tf, tl);
         std::vector<int64_t> plain;
         int64_t p = 0;
         while (walk.next(p)) plain.push_back(p);
 
-        strata::poly::qwen4::AttendFlashTiles tiles;
+        hyper::qwen4::AttendFlashTiles tiles;
         tiles.init(sel.data(), (int) sel.size(), here, tf, tl);
         std::vector<int64_t> cut;
         int64_t at[kFlashTile];
@@ -127,10 +127,10 @@ __global__ void mma_selftest_kernel(const half* __restrict__ A, const half* __re
     __syncthreads();
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     uint32_t a[4], b0, b1;
-    strata::poly::qwen4::flash_detail::ld_a(a, sA, 16, g, 0, t);
-    strata::poly::qwen4::flash_detail::ld_b(b0, b1, sB, 16, g, 0, t);
+    hyper::qwen4::flash_detail::ld_a(a, sA, 16, g, 0, t);
+    hyper::qwen4::flash_detail::ld_b(b0, b1, sB, 16, g, 0, t);
     float c[4] = {0.f, 0.f, 0.f, 0.f};
-    strata::poly::qwen4::flash_detail::flash_mma(c, a, b0, b1);
+    hyper::qwen4::flash_detail::flash_mma(c, a, b0, b1);
     C[g * 8 + 2 * t] = c[0];
     C[g * 8 + 2 * t + 1] = c[1];
     C[(g + 8) * 8 + 2 * t] = c[2];
@@ -361,9 +361,9 @@ int timing_check() {
 constexpr float kSplitTight = 1e-4f;   // split vs control: fp32 seam-merge rounding, measured about 1e-6
 
 int split_check(uint8_t* kq, uint16_t* ks, uint8_t* vq, uint16_t* vs, int cache_rows) {
-    using strata::poly::qwen4::attend_flash_q4_split;
-    using strata::poly::qwen4::attend_flash_q4_split_chunks;
-    using strata::poly::qwen4::attend_flash_q4_split_scratch;
+    using hyper::qwen4::attend_flash_q4_split;
+    using hyper::qwen4::attend_flash_q4_split_chunks;
+    using hyper::qwen4::attend_flash_q4_split_scratch;
     const float scale = 1.f / 16.f;
     std::mt19937 rng(20261211u);
     int bad = 0, cases = 0;

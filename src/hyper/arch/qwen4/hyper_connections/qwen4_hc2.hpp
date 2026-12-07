@@ -27,7 +27,7 @@
 
 #include "qwen4_hc.hpp"
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 
 /// True when this two-launch read serves the shape: hc 4, e 2048, lr 256 only.  The launch layout, the
 /// Q8_1 tiling and the shared buffers are pinned to those values.
@@ -46,4 +46,4 @@ bool hc_read_fused2(const float* resid, const float* gamma, const void* down_q8,
                     float* xh, float* lo, float* b, float* h0, int hc, int e, int lr_stored, int rows,
                     float eps, void* stream, float* apply_r, const float* apply_h, const float* apply_b);
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

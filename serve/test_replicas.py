@@ -11,7 +11,7 @@ from unittest import mock
 
 from serve.frontend import ChatTemplate
 from serve.replicas import BLOCK, ReplicaConfigError, ReplicaEngine, Router, cpu_sets, gpu_groups, replica_cfg
-from serve.server import ByteTokenizer, Service, StrataEngine, serve
+from serve.server import ByteTokenizer, Service, HyperEngine, serve
 from serve.test_parallel import FAKE_BATCH
 
 
@@ -33,12 +33,12 @@ class Config(unittest.TestCase):
                 gpu_groups(cfg)
 
     def test_replica_cfg(self):
-        cfg = {"gpu": [0, 1, 2, 3], "args": ["--x"], "log": "/l/strata.log", "hip_ordinal": 1, "env": {"A": "1"},
+        cfg = {"gpu": [0, 1, 2, 3], "args": ["--x"], "log": "/l/hyper.log", "hip_ordinal": 1, "env": {"A": "1"},
                "expert_profile_save": "/p/prof.bin",
                "replicas": [{"gpus": [0, 1], "env": {"B": 2}}, {"gpus": [2, 3], "args": ["--y"]}]}
         a, b = replica_cfg(cfg, 0, [0, 1]), replica_cfg(cfg, 1, [2, 3])
         self.assertEqual((a["gpu"], b["gpu"]), ([0, 1], [2, 3]))
-        self.assertEqual((a["log"], b["log"]), ("/l/strata.r0.log", "/l/strata.r1.log"))
+        self.assertEqual((a["log"], b["log"]), ("/l/hyper.r0.log", "/l/hyper.r1.log"))
         self.assertEqual(a["env"], {"A": "1", "B": "2"})
         self.assertEqual(b["args"], ["--x", "--y"])
         self.assertNotIn("replicas", a)
@@ -96,7 +96,7 @@ class RouteChoice(unittest.TestCase):
         e.inflight[k] = 1                                           # 512 tokens held < 3000 per running request
         self.assertNotEqual(e.route(ids + [5] * 10), k)
 
-    def test_a_long_prefix_outweighs_load(self):
+    def test_a_long_prefix_outweighyper_load(self):
         e = ReplicaEngine([FakeEngine(), FakeEngine()], load_tokens=3000)
         ids = list(range(BLOCK * 200))                              # 12,800 tokens held on replica 0
         e.router.note(0, ids)
@@ -148,7 +148,7 @@ class ReplicaService(unittest.TestCase):
     def start(self, slots=4, n=2):
         import serve.server as server
         self.tmp = tempfile.TemporaryDirectory()
-        script = Path(self.tmp.name) / "fake_strata.py"
+        script = Path(self.tmp.name) / "fake_hyper.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
         real = server.subprocess.Popen
         self.logs = [Path(self.tmp.name) / f"r{i}.log" for i in range(n)]
@@ -157,7 +157,7 @@ class ReplicaService(unittest.TestCase):
             extra = (["--batch", str(slots)] if slots else []) + ["--log", str(self.logs[i])]
             with mock.patch.object(server.subprocess, "Popen",
                                    lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
-                engines.append(StrataEngine("strata", extra))
+                engines.append(HyperEngine("hyper", extra))
         self.engine = ReplicaEngine(engines)
         self.svc = Service(self.engine, ByteTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
         self.httpd = serve(self.svc, port=0)
@@ -247,10 +247,10 @@ class StartModel(unittest.TestCase):
         switch unpack five (the Monitor reads every replica's cards, not just the first engine's)."""
         import serve.server as server
         with tempfile.TemporaryDirectory() as d:
-            script = Path(d) / "fake_strata.py"
+            script = Path(d) / "fake_hyper.py"
             script.write_text(FAKE_BATCH, encoding="utf-8")
             real = server.subprocess.Popen
-            cfg = {"exe": "strata", "args": [], "gpu": [0, 1], "replicas": 2}
+            cfg = {"exe": "hyper", "args": [], "gpu": [0, 1], "replicas": 2}
             with mock.patch.object(server.subprocess, "Popen",
                                    lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
                 engine, vision, sampling_defaults, effort_end, groups = server.start_model(cfg, ByteTokenizer())

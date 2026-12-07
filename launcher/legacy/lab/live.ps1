@@ -178,7 +178,7 @@ function Get-RunState($lines) {
     $cacheSet = $false
     for ($i = $all.Count - 1; $i -ge 0; $i--) {
         $l = "$($all[$i])"
-        $sm = [regex]::Match($l, 'strata serve: prompt (\d+) tokens = .*?read in \d+ ms \(([\d.]+) tok/s\), (\d+) generated in \d+ ms \(([\d.]+) tok/s\), drafts accepted (\d+) of (\d+)')
+        $sm = [regex]::Match($l, 'hyper serve: prompt (\d+) tokens = .*?read in \d+ ms \(([\d.]+) tok/s\), (\d+) generated in \d+ ms \(([\d.]+) tok/s\), drafts accepted (\d+) of (\d+)')
         if ($sm.Success) {
             if (-not $prefSet) {
                 $st.Prefill = "$($sm.Groups[1].Value) tok"

@@ -21,27 +21,27 @@ class VisionMode(unittest.TestCase):
 
     def test_vision_block_without_mmproj_uses_the_separate_encoder(self):
         cfg = {"arch": "qwen35moe", "args": ["--model", "m.gguf"],
-               "vision": {"exe": "strata-vision", "mmproj": "mmproj.gguf"}}
+               "vision": {"exe": "hyper-vision", "mmproj": "mmproj.gguf"}}
         self.assertEqual(server.vision_mode(cfg), "separate")
 
     def test_vision_block_with_mmproj_uses_the_engine(self):
         cfg = {"arch": "qwen35moe", "args": ["--model", "m.gguf", "--mmproj", "mmproj.gguf"],
-               "vision": {"exe": "strata-vision", "mmproj": "mmproj.gguf"}}
+               "vision": {"exe": "hyper-vision", "mmproj": "mmproj.gguf"}}
         self.assertEqual(server.vision_mode(cfg), "in-engine")
 
     def test_clover_moe_never_uses_the_engine_encoder(self):
         cfg = {"arch": "clover_moe", "args": ["--mmproj", "mmproj.gguf"],
-               "vision": {"exe": "strata-vision", "mmproj": "mmproj.gguf"}}
+               "vision": {"exe": "hyper-vision", "mmproj": "mmproj.gguf"}}
         self.assertEqual(server.vision_mode(cfg), "separate")
 
     def test_flint_never_uses_the_engine_encoder(self):
         cfg = {"arch": "flint", "args": ["--mmproj", "mmproj.gguf"],
-               "vision": {"exe": "strata-vision", "mmproj": "mmproj.gguf"}}
+               "vision": {"exe": "hyper-vision", "mmproj": "mmproj.gguf"}}
         self.assertEqual(server.vision_mode(cfg), "separate")
 
     def test_inkling2_uses_the_engine_encoder(self):
         cfg = {"arch": "inkling2", "args": ["--mmproj", "mmproj.gguf"],
-               "vision": {"exe": "strata-vision", "mmproj": "mmproj.gguf"}}
+               "vision": {"exe": "hyper-vision", "mmproj": "mmproj.gguf"}}
         self.assertEqual(server.vision_mode(cfg), "in-engine")
 
 

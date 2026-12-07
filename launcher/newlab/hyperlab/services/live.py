@@ -46,8 +46,8 @@ _REQ = re.compile(
 _DONE_TOTAL = re.compile(
     r"done:\s*(\d+) tokens in ([\d.]+) s \(([\d.]+) tok/s\).*?expert cache ([\d.]+)% hit"
 )
-_STRATA_SERVE = re.compile(
-    r"strata serve: prompt (\d+) tokens = .*?read in \d+ ms \(([\d.]+) tok/s\), "
+_HYPER_SERVE = re.compile(
+    r"hyper serve: prompt (\d+) tokens = .*?read in \d+ ms \(([\d.]+) tok/s\), "
     r"(\d+) generated in \d+ ms \(([\d.]+) tok/s\)"
 )
 _OLD_REQUEST = re.compile(
@@ -124,8 +124,8 @@ class LiveReading:
 
 
 def rate_text(value: float) -> str:
-    """661, not 661.0; 81.3 keeps its decimal."""
-    return f"{value:.0f}" if value >= 100 else f"{value:.1f}"
+    """661, not 661.0; 81.3 keeps its decimal; 1,989 keeps its comma."""
+    return f"{value:,.0f}" if value >= 100 else f"{value:.1f}"
 
 
 # --------------------------------------------------------------------------
@@ -206,7 +206,7 @@ def parse(lines: Iterable[str]) -> LiveReading:
                 reading.hit_percent = _number(match.group(4))
             continue
 
-        match = _STRATA_SERVE.search(line)
+        match = _HYPER_SERVE.search(line)
         if match:
             if reading.prefill_tokens is None:
                 reading.prefill_tokens = _whole(match.group(1))

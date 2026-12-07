@@ -1,12 +1,12 @@
 """Engine page: build facts, actions, the installed binary and lifecycle keys.
 
 The page starts the product through ``services/server.py``: the tokenizer stage,
-then ``serve/server.py --engine strata --config ...``.  Building keeps the
+then ``serve/server.py --engine hyper --config ...``.  Building keeps the
 engine path: the Build screen owns setup, and a source folder picked here is
 applied to the plan before the page builds it.
 
-Keys: B build, S start, X stop, C setup, U update, F source folder, L/V
-versions, 1-9 restore, O lab folder, M migrate, R restart.
+Keys: B build, S start, x stop (the shell key), C setup, U update, F source
+folder, L/V versions, 1-9 restore, O lab folder, M migrate, R restart.
 """
 
 from __future__ import annotations
@@ -1196,7 +1196,7 @@ class EnginePage(LabPage):
     def _ask_start(self) -> None:
         body = (
             "Build the tokenizer pack if it is missing, then start "
-            "serve/server.py --engine strata on this engine? "
+            "serve/server.py --engine hyper on this engine? "
             "The model loads at context 131072."
         )
         self.app.push_screen(

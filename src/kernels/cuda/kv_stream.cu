@@ -1,7 +1,7 @@
-// src/kernels/cuda/kv_stream.cu - see include/strata/kernels/kv_stream.hpp.
-#include "strata/kernels/kv_stream.hpp"
-#include "strata/kernels/kv_q4.hpp"
-#include "strata/kernels/kv_q8.hpp"
+// src/kernels/cuda/kv_stream.cu - see include/hyper/kernels/kv_stream.hpp.
+#include "hyper/kernels/kv_stream.hpp"
+#include "hyper/kernels/kv_q4.hpp"
+#include "hyper/kernels/kv_q8.hpp"
 
 #include <cuda_runtime.h>
 
@@ -9,7 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-namespace strata::kernels {
+namespace hyper::kernels {
 namespace {
 
 void check(const char* what) {
@@ -298,4 +298,4 @@ bool kv_stream_overflowed(const KvStreamMap& m) {
     return o != 0;
 }
 
-}  // namespace strata::kernels
+}  // namespace hyper::kernels

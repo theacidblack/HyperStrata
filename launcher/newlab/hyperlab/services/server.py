@@ -19,6 +19,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -29,7 +30,7 @@ from typing import Any, Callable, Protocol
 
 from .. import catalog, plan, platform
 from ..actions import ActionResult
-from . import catalog_store, gates, lane_advice, models, runconfig
+from . import catalog_store, gates, lane_advice, models, runconfig, runtime_state
 
 HEALTH_BUDGET_S = 1.5
 LIVE_STATUS_TTL_S = 0.9       # how long a /status reading is reused: the page ticks once a second
@@ -37,6 +38,33 @@ STARTUP_GRACE_S = 45.0
 HTTP_TIMEOUT_S = HEALTH_BUDGET_S
 UNLOAD_TIMEOUT_S = 20.0
 FEED_LINES = 400
+# How long a pid's liveness answer is reused.  ``tasklist`` costs a process on
+# Windows, and a snapshot asks several times a frame.
+PID_ALIVE_TTL_S = 1.0
+
+
+@dataclass(frozen=True)
+class StartPolicy:
+    """The one give-up policy for a start, owned here and read by the views.
+
+    The view used to carry its own 180 s, the service a 45 s health grace and the
+    server a 900 s engine timeout: three answers to "is this load dead?".  A
+    view asks the service instead, and the server's readiness timeout stays the
+    outer bound.
+    """
+
+    startup_grace_s: float = STARTUP_GRACE_S
+    ready_timeout_s: float = 180.0
+    stall_window_s: float = 90.0
+    unload_timeout_s: float = UNLOAD_TIMEOUT_S
+
+
+START_POLICY = StartPolicy()
+
+
+def start_policy() -> StartPolicy:
+    """The one policy a view reads; tests may replace ``START_POLICY``."""
+    return START_POLICY
 # Physical RAM kept back for Windows and the other programs on the PC.
 RAM_RESERVE_GIB = 2.0
 # The newest run pairs the lab keeps; an older pair is deleted at the next start.
@@ -181,6 +209,10 @@ STATE_WORD_ALIASES = {
     "ready": "ready",
     "stopping": "unloading",
     "unloading": "unloading",
+    "cancelling": "unloading",
+    "cancelled": "stopped",
+    "unresponsive": "unresponsive",
+    "recovering": "loading",
     "failed": "failed",
     "error": "failed",
     "stopped": "stopped",
@@ -374,22 +406,40 @@ class AdoptedProcess:
         self._ended = 1
 
 
-def _pid_alive(pid: int) -> bool:
-    """Whether a pid still names a running process.  Never raises."""
+_PID_ALIVE_CACHE: dict[int, tuple[float, bool]] = {}
+_PID_ALIVE_CACHE_MAX = 16
+
+
+def _pid_alive(pid: int, *, now: float | None = None) -> bool:
+    """Whether a pid still names a running process.  Never raises.
+
+    The answer is cached for ``PID_ALIVE_TTL_S``: an adopted run's ``poll`` is
+    asked several times a frame, and every miss on Windows runs ``tasklist``.
+    """
     if pid <= 0:
         return False
+    at = time.monotonic() if now is None else now
+    cached = _PID_ALIVE_CACHE.get(pid)
+    if cached is not None and at - cached[0] < PID_ALIVE_TTL_S:
+        return cached[1]
     try:
         if platform.is_windows():
             out = _run_text(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"])
+            alive = False
             for line in out.splitlines():
                 cells = [cell.strip('"') for cell in line.split('","')]
                 if len(cells) >= 2 and cells[1] == str(pid):
-                    return True
-            return False
-        os.kill(pid, 0)
-        return True
+                    alive = True
+                    break
+        else:
+            os.kill(pid, 0)
+            alive = True
     except Exception:  # noqa: BLE001 - an unreadable pid is not a live one
-        return False
+        alive = False
+    if len(_PID_ALIVE_CACHE) >= _PID_ALIVE_CACHE_MAX:
+        _PID_ALIVE_CACHE.pop(next(iter(_PID_ALIVE_CACHE)))
+    _PID_ALIVE_CACHE[pid] = (at, alive)
+    return alive
 
 
 def _end_pid(pid: int, *, force: bool) -> None:
@@ -714,13 +764,19 @@ class ServerService:
         self._unloading = False
         self._unload_at: float | None = None
         self._starting: float | None = None
+        # One operation owns a start or a stop; a cancel is checked between
+        # stages by the start job and set by a stop (V-SRV-20/21).
+        self._operation: str = ""
+        self._cancel = threading.Event()
         self.task_lines: list[str] = []
         self.task_stage = ""
-        self._phase_key: tuple[str, int, int] | None = None
+        self._phase_key: tuple | None = None
         self._phase_word = ""
         self._live_cache: dict[str, Any] | None = None
         self._live_at = 0.0
         self._exit_code: int | None = None
+        self._runtime_written: dict[str, Any] | None = None
+        self._reconciled = False
 
     # --- paths ---------------------------------------------------------
     def update_paths(self, lab: catalog.LabPaths) -> bool:
@@ -742,6 +798,16 @@ class ServerService:
     @property
     def run_file(self) -> Path | None:
         return self._run_file
+
+    @property
+    def adopted(self) -> bool:
+        """True when the live handle came from the port, not from this Lab."""
+        return isinstance(self._process, AdoptedProcess)
+
+    @property
+    def operation(self) -> str:
+        """The one word for what the service is doing: start, stop, running..."""
+        return self._operation
 
     def log_path(self) -> Path | None:
         folder = catalog.run_logs_dir(self.lab)
@@ -816,7 +882,7 @@ class ServerService:
         """The server process environment; the engine inherits it."""
         env = platform.child_env()
         if engine_log:
-            env["STRATA_DEV_LOG"] = "1"
+            env["HYPER_DEV_LOG"] = "1"
         return env
 
     def _tail_cached(self, path: Path | None, max_lines: int) -> str:
@@ -884,16 +950,29 @@ class ServerService:
             return "ready"
         return "loading"
 
+    def _feed_key(self) -> tuple | None:
+        """Identity of everything ``feed_lines`` reads: both logs, size and mtime.
+
+        Keying on the server log alone left the state word stale whenever only
+        the engine log changed (V-SRV-08).
+        """
+        parts: list[tuple] = []
+        for path in (self.engine_log_path(), self.log_path()):
+            if path is None:
+                continue
+            try:
+                stat = Path(path).stat()
+            except OSError:
+                continue
+            parts.append((str(path), stat.st_size, stat.st_mtime_ns))
+        if not parts and not self.task_lines:
+            return None
+        parts.append(("task", len(self.task_lines), self._starting))
+        return tuple(parts)
+
     def _cached_phase(self) -> str:
         """phase_of over the run feed, once per file write, not once per tick."""
-        path = self.log_path()
-        key: tuple[str, int, int] | None = None
-        if path is not None:
-            try:
-                stat = path.stat()
-                key = (str(path), stat.st_size, stat.st_mtime_ns)
-            except OSError:
-                key = None
+        key = self._feed_key()
         if key is not None and key == self._phase_key:
             return self._phase_word
         word = phase_of(self.feed_lines())
@@ -958,6 +1037,9 @@ class ServerService:
         """
         if self._process is not None or self._starting is not None or self._unloading:
             return ActionResult(False, "this lab owns the server")
+        if not self._reconciled:
+            self._reconciled = True
+            self.reconcile()
         try:
             if not self._probe(self.port):
                 return ActionResult(False, "no server is running")
@@ -971,9 +1053,26 @@ class ServerService:
             return ActionResult(False, "the port is held by another program")
         self._holder_seen = holder
         self._process = self._adopt_handle(holder.pid)
+        self._operation = "running"
         # The command carries the run config, so an adopted server still has
         # a model name and a log to show.  A relative path is the lab's own.
         run_file = run_file_from_command(holder.command, getattr(self.lab, "dev_root", None))
+        if run_file is None or not run_file.is_file():
+            # The durable record names the run even when the command line is
+            # unreadable; reconcile already checked it against the pid.
+            found = runtime_state.latest_record(self.lab.run_dir)
+            if found is not None:
+                _path, record = found
+                if int(record.get("pid") or 0) == holder.pid:
+                    named = Path(str(record.get("run_config") or ""))
+                    if named.is_file():
+                        run_file = named
+                    if self._model is None and record.get("model"):
+                        self._model = {
+                            "id": named.stem,
+                            "title": str(record.get("model")),
+                            "port": self.port,
+                        }
         if run_file is not None and run_file.is_file():
             self._run_file = run_file
             if self._model is None:
@@ -998,6 +1097,7 @@ class ServerService:
             f"server: took over the running server on port {self.port} (pid {holder.pid}); "
             "its model is still loaded"
         )
+        self._record_runtime()
         return ActionResult(True, f"took over the running server (pid {holder.pid})", data=self.snapshot())
 
     def is_alive(self) -> bool:
@@ -1010,6 +1110,8 @@ class ServerService:
         self._last_error = self._crash_line(code)
         self._health = Health("failed", self._last_error)
         self._process = None
+        self._operation = ""
+        self._record_runtime()
         return False
 
     def _crash_line(self, code: int | None) -> str:
@@ -1029,6 +1131,30 @@ class ServerService:
             return f"the server exited (code {code}); last line: {last}"
         return f"the server exited (code {code})"
 
+    def request_cancel(self) -> bool:
+        """Ask a running start to stop between stages; a stop calls this too."""
+        if self._operation not in ("start",):
+            return False
+        self._cancel.set()
+        self._health = Health("cancelling", "the start is being cancelled")
+        return True
+
+    def _cancelled(self) -> ActionResult:
+        """End the start at a stage boundary: no process was spawned.
+
+        A cancel is its own terminal outcome, not a failure (design 11.1/11.5):
+        the start was stopped by request, so the sentence says what did not
+        happen instead of blaming the server.
+        """
+        self._starting = None
+        self._operation = ""
+        self.task_stage = ""
+        self._last_error = ""
+        self._health = Health("cancelled", "start cancelled before the engine process")
+        self._note_task("start: cancelled before the server started")
+        self._record_runtime()
+        return ActionResult(False, "start cancelled before the engine process")
+
     def start(
         self,
         model: dict[str, Any] | None = None,
@@ -1040,8 +1166,15 @@ class ServerService:
             return ActionResult(
                 False,
                 f"a server is already running (pid {self._process.pid}); "
-                "stop it with X before starting another",
+                "stop it with x before starting another",
             )
+        # A fresh start owns the operation and clears the last cancel.  The
+        # unload half is cleared here too, so a restart never paints
+        # "unloading" while the new start runs (V-SRV-21).
+        self._cancel.clear()
+        self._operation = "start"
+        self._unloading = False
+        self._unload_at = None
         # C4: the load view is pushed before this call, so a retry must not
         # read the previous run's failure.  The error state goes first, before
         # the tokenizer stage and the run config write.
@@ -1131,10 +1264,15 @@ class ServerService:
         self._starting = self._clock()
         self.task_stage = "tokenizer"
         self._health = Health("starting", "preparing the start")
+        if self._cancel.is_set():
+            return self._cancelled()
         tokenizer = self._run_tokenizer_stage(model, on_line)
         if isinstance(tokenizer, ActionResult):
             self._starting = None
+            self._operation = ""
             return tokenizer
+        if self._cancel.is_set():
+            return self._cancelled()
         self.task_stage = "server"
         server_log, engine_log = log_switches(self.lab)
         write_server = server_log or engine_log
@@ -1158,13 +1296,13 @@ class ServerService:
             ),
         )
         self._note_task(
-            f"server: serve/server.py --engine strata --port {port} --config {run_file.name}"
+            f"server: serve/server.py --engine hyper --port {port} --config {run_file.name}"
         )
         argv = [
             self._python,
             str(Path("serve") / "server.py"),
             "--engine",
-            "strata",
+            "hyper",
             "--port",
             str(port),
             "--config",
@@ -1172,6 +1310,8 @@ class ServerService:
         ]
         spawn_log = log if write_server else None
         spawn_env = self._spawn_env(engine_log)
+        if self._cancel.is_set():
+            return self._cancelled()
         try:
             if self._factory_env:
                 process = self._factory(
@@ -1186,10 +1326,12 @@ class ServerService:
             self._last_error = message
             self._exit_code = None
             self._starting = None
+            self._operation = ""
             self._health = Health("failed", message, checked_at=self._clock())
             return ActionResult(False, message)
         self._process = process
         self._starting = None
+        self._operation = "running"
         self._model = model
         self._run_file = run_file
         self._started_at = self._clock()
@@ -1201,6 +1343,7 @@ class ServerService:
         self._health = Health(
             "starting", "waiting for the server", checked_at=self._clock()
         )
+        self._record_runtime()
         return ActionResult(
             True,
             f"started {self.model_name or model_id} on port {port} (pid {process.pid})",
@@ -1234,11 +1377,11 @@ class ServerService:
         self.task_stage = "tokenizer"
         pack = self.pack_dir(model)
         tokenizer = self.tokenizer_dir(model)
-        self._note_task(f"tokenizer: python tools/strata_tokenizer.py --gguf {gguf.name}")
+        self._note_task(f"tokenizer: python tools/hyper_tokenizer.py --gguf {gguf.name}")
         argv = [
             self._python,
             "-u",
-            str(Path("tools") / "strata_tokenizer.py"),
+            str(Path("tools") / "hyper_tokenizer.py"),
             "--gguf",
             str(gguf),
             "--out",
@@ -1255,7 +1398,7 @@ class ServerService:
         except Exception as exc:  # noqa: BLE001 - report, never raise into a key
             message = (
                 f"the tokenizer stage did not run: {exc}; make the pack by hand "
-                "with tools/strata_tokenizer.py, or reinstall the lab"
+                "with tools/hyper_tokenizer.py, or reinstall the lab"
             )
             self._note_task(message)
             self._last_error = message
@@ -1263,7 +1406,7 @@ class ServerService:
         if code != 0:
             message = (
                 f"the tokenizer stage exited (code {code}); make the pack by "
-                "hand with tools/strata_tokenizer.py, or pick another model"
+                "hand with tools/hyper_tokenizer.py, or pick another model"
             )
             self._last_error = message
             self._note_task(message)
@@ -1354,13 +1497,25 @@ class ServerService:
             )
 
     def stop(self) -> ActionResult:
+        self._cancel.set()
         if not self.is_alive():
             self._process = None
+            if self._last_error:
+                # A child that died after a crash is not "no server": report
+                # the recorded crash line and the two ways out (V-SRV-23).
+                line = self._last_error
+                self._health = Health("failed", line)
+                self._operation = ""
+                return ActionResult(
+                    False, f"{line}; press k to clear it, or S to retry"
+                )
             self._health = Health("stopped", "no server is running")
+            self._operation = ""
             return ActionResult(False, "no server is running")
         process = self._process
         assert process is not None
         pid = process.pid
+        adopted = isinstance(process, AdoptedProcess)
         holder = self._holder(self.port) if self._probe(self.port) else None
         if holder is not None and holder.pid and holder.pid != pid and not holder.is_server:
             self._holder_seen = holder
@@ -1375,13 +1530,32 @@ class ServerService:
                 process.kill()
                 process.wait(timeout=5)
             except Exception:  # noqa: BLE001 - the child is gone or cannot be reaped
-                return ActionResult(False, f"the server (pid {pid}) did not stop: {exc}")
+                # Keep the handle, but never leave the failure silent: the
+                # next start would only say "already running" (V-SRV-22).
+                message = (
+                    f"the server (pid {pid}) did not stop: {exc}; "
+                    f"it is still running. Retry the stop, or end pid {pid} in "
+                    "Task Manager"
+                )
+                self._last_error = message
+                self._operation = "stop-failed"
+                self._health = Health("failed", message)
+                self._record_runtime()
+                return ActionResult(False, message)
         self._process = None
         self._starting = None
+        self._operation = "stop"
         self._unloading = True
         self._unload_at = self._clock()
         self._health = Health("unloading", "waiting for the port to clear")
-        return ActionResult(True, f"stopped the server (pid {pid})")
+        detail = f"stopped the server (pid {pid})"
+        if adopted:
+            detail = f"forced stop (adopted server, pid {pid})"
+            self._health = Health(
+                "unloading", "forced stop (the server was adopted); waiting for the port to clear"
+            )
+        self._record_runtime()
+        return ActionResult(True, detail)
 
     def begin_unload(self) -> ActionResult:
         """Record that an unload was asked for, before the blocking stop runs.
@@ -1393,8 +1567,10 @@ class ServerService:
         """
         if not self.is_alive():
             return ActionResult(False, "no server is running")
+        self._cancel.set()
         self._unloading = True
         self._unload_at = self._clock()
+        self._operation = "stop"
         self._health = Health("unloading", "waiting for the port to clear")
         return ActionResult(True, "unloading")
 
@@ -1408,9 +1584,12 @@ class ServerService:
         self._starting = None
         self._unloading = False
         self._unload_at = None
+        self._operation = ""
+        self._cancel.clear()
         self._health = Health("stopped", "no server is running")
         self._phase_key = None
         self._phase_word = ""
+        self._record_runtime()
         return ActionResult(True, "cleared the failed run")
 
     def _poll_unload(self, allow_probe: bool = False) -> None:
@@ -1438,7 +1617,10 @@ class ServerService:
     def _finish_unload(self) -> None:
         self._unloading = False
         self._unload_at = None
+        self._operation = ""
+        self._cancel.clear()
         self._health = Health("stopped", "the server was stopped")
+        self._record_runtime()
 
     def check_unload(self) -> Snapshot:
         """Probe the port once, on a worker, and report the new state."""
@@ -1562,6 +1744,9 @@ class ServerService:
     def snapshot(self) -> Snapshot:
         self._poll_unload()
         alive = self.is_alive()
+        # One phase() read: it parses the feed and stats both logs, so the
+        # state and the snapshot field must not compute it twice (V-SRV-09).
+        phase = self.phase()
         if not alive:
             if self._last_error:
                 state = "failed"
@@ -1575,7 +1760,11 @@ class ServerService:
             # A live process is loading or ready, and the run feed says which.
             # The health probe only runs on demand, so its last word can be
             # "stopped" while the model is already reading its weights.
-            state = self.phase() or self._health.state
+            state = phase or self._health.state
+            if self._last_error:
+                # A failed stop keeps the handle but is still a failure: report
+                # it as failed (design 11.1/16.4), never as if it were loading.
+                state = "failed"
             if self._unloading:
                 state = "unloading"
         return Snapshot(
@@ -1589,9 +1778,69 @@ class ServerService:
             health=self._health,
             log_path=self.log_path(),
             holder=self._holder_seen,
-            phase=self.phase(),
+            phase=phase,
             exit_code=self._exit_code,
         )
+
+    # --- durable run record -------------------------------------------
+    def _runtime_id(self) -> str:
+        if self._run_file is not None:
+            return self._run_file.stem
+        model = self._model or {}
+        return str(model.get("id") or model.get("name") or "server")
+
+    def _runtime_record(self) -> dict[str, Any]:
+        state = self._health.state or "stopped"
+        if self._unloading:
+            state = "unloading"
+        elif self._last_error:
+            state = "failed"
+        elif self._starting is not None:
+            state = "preparing"
+        return {
+            "schema": runtime_state.SCHEMA,
+            "launcher_id": self._runtime_id(),
+            "run_config": str(self._run_file) if self._run_file else "",
+            "pid": self._process.pid if self._process is not None else None,
+            "port": self.port,
+            "state": state,
+            "phase": self._phase_word,
+            "model": self.model_name,
+            "started_at": self._started_at,
+            "updated_at": time.time(),
+            "exit_code": self._exit_code,
+            "server_log": str(self.log_path()) if self.log_path() else "",
+            "engine_log": str(self.engine_log_path()) if self.engine_log_path() else "",
+            "last_error": self._last_error,
+            "last_task": {
+                "name": self._operation or "idle",
+                "state": "failed" if self._last_error else state,
+                "at": time.time(),
+            },
+        }
+
+    def _record_runtime(self) -> None:
+        """Write the record when it changed; called on transitions only."""
+        record = self._runtime_record()
+        settled = {key: value for key, value in record.items() if key != "updated_at"}
+        if isinstance(settled.get("last_task"), dict):
+            settled["last_task"] = dict(settled["last_task"], at=0)
+        if settled == self._runtime_written:
+            return
+        if runtime_state.write_record(self.lab.run_dir, record) is not None:
+            self._runtime_written = settled
+
+    def reconcile(self) -> str:
+        """Check the newest record at boot against the pid and the port."""
+        try:
+            return runtime_state.reconcile(
+                self.lab.run_dir,
+                pid_alive=_pid_alive,
+                port_holder=self._holder,
+                port_open=self._probe,
+            )
+        except Exception:  # noqa: BLE001 - a boot check never fails the lab
+            return ""
 
     def running_model_id(self) -> str:
         if not self.is_alive():
@@ -1722,10 +1971,13 @@ __all__ = [
     "FEED_LINES",
     "HEALTH_BUDGET_S",
     "Health",
+    "PID_ALIVE_TTL_S",
     "PortHolder",
     "ServerService",
     "Snapshot",
+    "START_POLICY",
     "STATE_WORD_ALIASES",
+    "StartPolicy",
     "LINE_STALL_SECONDS",
     "UNLOAD_TIMEOUT_S",
     "crash_cause",
@@ -1739,5 +1991,6 @@ __all__ = [
     "port_is_open",
     "reset_service",
     "run_stage",
+    "start_policy",
     "state_word",
 ]

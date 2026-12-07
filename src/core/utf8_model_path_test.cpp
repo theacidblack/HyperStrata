@@ -3,20 +3,20 @@
 // The engine names a model file with the UTF-8 string the lab wrote.  On Windows the ANSI call reads the
 // active code page and stops at 260 characters, so a GGUF under a folder with a name outside that code
 // page, or one nested deep enough, failed to open while the file was there.  The fix routes the open
-// through strata::platform::path_wide_utf8 and CreateFileW; this test proves the reader's own path helper
+// through hyper::platform::path_wide_utf8 and CreateFileW; this test proves the reader's own path helper
 // opens such a file and returns the same bytes.
 //
 //   1. a folder whose name holds a non-ASCII character, then nested folders until the full path is past
 //      260 characters;
 //   2. a known 64-byte pattern written to model.gguf there;
-//   3. strata::map_file_readonly (what GgufFile::open calls) maps it: the size and the first bytes must
+//   3. hyper::map_file_readonly (what GgufFile::open calls) maps it: the size and the first bytes must
 //      match, byte for byte;
 //   4. the same for a short path whose CJK name no single-byte ANSI code page can represent, so a
 //      regression to the ANSI open is caught by the code page alone and not only by the length.
 //
 // The file is opened and unmapped through the same helper as a model, so a return to CreateFileA fails
 // here rather than in a user's run.  No model, no GPU, no server.
-#include "strata/artifact/gguf_reader.hpp"
+#include "hyper/artifact/gguf_reader.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -41,7 +41,7 @@ void check(bool ok, const char* what) {
 // the test asks for the extended form from the first nested segment, not only from 260.
 std::wstring wide_extended(const std::string& p) {
     std::wstring w;
-    if (!strata::platform::path_wide_utf8(p, w)) return std::wstring();
+    if (!hyper::platform::path_wide_utf8(p, w)) return std::wstring();
     if (w.compare(0, 4, L"\\\\?\\") != 0 && w.size() >= 3 && w[1] == L':' &&
         (w[2] == L'\\' || w[2] == L'/'))
         w = L"\\\\?\\" + w;
@@ -91,7 +91,7 @@ void remove_dir(const std::string& p) {
 // Write the pattern to `p` (UTF-8) through the platform's own fopen, so the test does not need a second
 // Windows path helper of its own.
 bool write_pattern(const std::string& p, const std::vector<uint8_t>& bytes) {
-    std::FILE* f = strata::platform::fopen_utf8(p.c_str(), "wb");
+    std::FILE* f = hyper::platform::fopen_utf8(p.c_str(), "wb");
     if (!f) return false;
     const size_t n = std::fwrite(bytes.data(), 1, bytes.size(), f);
     std::fclose(f);
@@ -102,10 +102,10 @@ bool write_pattern(const std::string& p, const std::vector<uint8_t>& bytes) {
 bool open_and_match(const std::string& path, const std::vector<uint8_t>& expected, std::string& err) {
     bool ok = false;
     try {
-        strata::MappedFile f = strata::map_file_readonly(path);
+        hyper::MappedFile f = hyper::map_file_readonly(path);
         ok = f.base != nullptr && f.size == expected.size() &&
              std::memcmp(f.base, expected.data(), expected.size()) == 0;
-        strata::unmap_file(f);
+        hyper::unmap_file(f);
     } catch (const std::exception& e) {
         err = e.what();
     }
@@ -121,7 +121,7 @@ int main() {
     // filesystem joins the temp folder without doubling its trailing separator: an extended-length path
     // treats a double separator as an invalid name.
     const auto root_path = std::filesystem::temp_directory_path() /
-                           ("strata_utf8_path_" + std::to_string((long long)tick));
+                           ("hyper_utf8_path_" + std::to_string((long long)tick));
     const std::string root = root_path.string();
 
     // A non-ASCII name in UTF-8: "modele" with an accented e (U+00E9).  The bytes are written as escapes

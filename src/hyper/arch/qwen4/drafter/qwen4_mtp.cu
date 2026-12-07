@@ -3,7 +3,7 @@
 
 #include <cuda_runtime.h>
 
-namespace strata::poly::qwen4 {
+namespace hyper::qwen4 {
 namespace {
 
 __global__ void mtp_pack_kernel(const float* __restrict__ en, const float* __restrict__ hn,
@@ -25,4 +25,4 @@ void mtp_pack(const float* en, const float* hn, float* cat, int e, int hc, int r
     mtp_pack_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(en, hn, cat, e, hc, total);
 }
 
-}  // namespace strata::poly::qwen4
+}  // namespace hyper::qwen4

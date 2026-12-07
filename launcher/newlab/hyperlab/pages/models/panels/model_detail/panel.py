@@ -25,6 +25,7 @@ class DetailPanel(Vertical):
     DetailPanel {
         height: auto;
         width: 1fr;
+        min-width: 0;
         margin-top: $space-1;
         padding-left: 1;
         background: transparent;
@@ -34,6 +35,7 @@ class DetailPanel(Vertical):
     DetailPanel #models-notes {
         height: auto;
         width: 1fr;
+        min-width: 0;
     }
     DetailPanel #models-detail,
     DetailPanel #models-notes {

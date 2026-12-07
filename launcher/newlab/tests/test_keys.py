@@ -369,8 +369,11 @@ def test_quit_while_running_offers_three_answers() -> None:
             await pilot.pause()
             dialog = pilot.app.screen
             assert type(dialog).__name__ == "Dialog"
-            labels = [value for _label, value in dialog._choices]
-            assert labels == ["stop_quit", "cancel"]
+            values = [value for _label, value in dialog._choices]
+            # V-CORE-05: a live server keeps three answers.  Leaving it
+            # running is the default; Settings may only reorder that default.
+            assert values[0] == "quit_leave"
+            assert set(values) == {"quit_leave", "stop_quit", "cancel"}
             text = dialog_text(pilot.app)
             assert "Cyber-Tiel" in text
             await pilot.press("n")
@@ -379,7 +382,10 @@ def test_quit_while_running_offers_three_answers() -> None:
 
             await pilot.press("q")
             await pilot.pause()
-            await pilot.press("y")
+            # Cancel is focused first; left reaches Stop and quit, Enter runs it.
+            await pilot.press("left")
+            await pilot.pause()
+            await pilot.press("enter")
             await pilot.pause()
             assert server.stopped == 1
 

@@ -22,7 +22,7 @@ import qwen4_ab as AB  # noqa: E402
 TEL_EQ = ("TEL reqend id=1 prefill_ms=13223.2 dec_tok=268 dec_ms=3755.3 mean_ms=14.012 "
           "max_ms=-1 cache_hit_pct=0.6108 swap_bytes=-1 draft_acc=0.7765")
 TEL_SPACE = ("TEL reqend id 7 dec_tok 250 dec_ms 5000 mean_ms 20.0 draft_acc 0.90 steps 100")
-SERVE_LINE = ("strata serve: prompt 14000 tokens = 0 reused + 14000 read in 9000 ms (1555.6 tok/s), "
+SERVE_LINE = ("hyper serve: prompt 14000 tokens = 0 reused + 14000 read in 9000 ms (1555.6 tok/s), "
               "256 generated in 3000 ms (85.3 tok/s), drafts accepted 190 of 240")
 ONCE_LINE = ("prompt 14000 tokens 1555.6 tok/s, generated 256 tokens 85.30 tok/s (length); experts from VRAM "
              "91.0%, CPU experts 1.0 ms/token, router wait 0.2 ms/token, 3 experts swapped into VRAM, "
@@ -189,8 +189,8 @@ FAKE_ENGINE = '''import os
 log = os.environ.get("FAKE_ENV_LOG")
 if log:
     with open(log, "a", encoding="ascii") as handle:
-        handle.write("%s %s\\n" % (os.environ.get("STRATA_SPEC_FIXED", "<unset>"),
-                                   os.environ.get("STRATA_FREEZE_EXPERTS", "<unset>")))
+        handle.write("%s %s\\n" % (os.environ.get("HYPER_SPEC_FIXED", "<unset>"),
+                                   os.environ.get("HYPER_FREEZE_EXPERTS", "<unset>")))
 print("TEL reqend id=1 dec_tok=250 dec_ms=1000 draft_acc=0.9 steps=100")
 print("lookup: 41 proposals, 33 accepted (80%), 3.3 tokens/step")
 '''
@@ -221,22 +221,22 @@ class FrozenPair(unittest.TestCase):
 
     def test_a_caller_value_other_than_one_is_refused_by_name(self):
         with self.assertRaises(ValueError) as caught:
-            AB.frozen_env({"STRATA_SPEC_FIXED": "0"})
-        self.assertIn("STRATA_SPEC_FIXED", str(caught.exception))
+            AB.frozen_env({"HYPER_SPEC_FIXED": "0"})
+        self.assertIn("HYPER_SPEC_FIXED", str(caught.exception))
         self.assertIn("'0'", str(caught.exception))
         with self.assertRaises(ValueError) as caught:
-            AB.frozen_env({"STRATA_FREEZE_EXPERTS": "true"})
-        self.assertIn("STRATA_FREEZE_EXPERTS", str(caught.exception))
+            AB.frozen_env({"HYPER_FREEZE_EXPERTS": "true"})
+        self.assertIn("HYPER_FREEZE_EXPERTS", str(caught.exception))
         self.assertIn("'true'", str(caught.exception))
 
     def test_main_refuses_a_wrong_pair_before_any_run(self):
         stderr = io.StringIO()
-        with mock.patch.dict(os.environ, {"STRATA_SPEC_FIXED": "0"}, clear=False):
+        with mock.patch.dict(os.environ, {"HYPER_SPEC_FIXED": "0"}, clear=False):
             with contextlib.redirect_stderr(stderr):
                 code = AB.main(["--bin", "missing.exe", "--model", "m.gguf",
                                 "--arm", "base"])
         self.assertEqual(code, 2)
-        self.assertIn("STRATA_SPEC_FIXED", stderr.getvalue())
+        self.assertIn("HYPER_SPEC_FIXED", stderr.getvalue())
         self.assertIn("'0'", stderr.getvalue())
 
 
@@ -245,14 +245,14 @@ class LiveExperts(unittest.TestCase):
 
     def test_default_env_forces_both_freeze_switches(self):
         env = AB.frozen_env({})
-        self.assertEqual(env["STRATA_SPEC_FIXED"], "1")
-        self.assertEqual(env["STRATA_FREEZE_EXPERTS"], "1")
+        self.assertEqual(env["HYPER_SPEC_FIXED"], "1")
+        self.assertEqual(env["HYPER_FREEZE_EXPERTS"], "1")
         self.assertEqual(AB._frozen_label(env), "yes")
 
     def test_live_env_clears_both_even_when_the_caller_set_them(self):
-        env = AB.frozen_env({"STRATA_SPEC_FIXED": "1", "STRATA_FREEZE_EXPERTS": "1"}, live=True)
-        self.assertNotIn("STRATA_SPEC_FIXED", env)
-        self.assertNotIn("STRATA_FREEZE_EXPERTS", env)
+        env = AB.frozen_env({"HYPER_SPEC_FIXED": "1", "HYPER_FREEZE_EXPERTS": "1"}, live=True)
+        self.assertNotIn("HYPER_SPEC_FIXED", env)
+        self.assertNotIn("HYPER_FREEZE_EXPERTS", env)
         self.assertNotEqual(AB._frozen_label(env), "yes")
 
     def test_live_env_is_what_the_arm_process_sees(self):
@@ -281,7 +281,7 @@ class LiveExperts(unittest.TestCase):
         self.assertIn("LIVE (--live-experts)", text)
         self.assertIn("moves during the run", text)
         self.assertIn("engine clock only", text)
-        self.assertNotIn("STRATA_FREEZE_EXPERTS=1", text)
+        self.assertNotIn("HYPER_FREEZE_EXPERTS=1", text)
 
     def test_main_passes_the_switch_to_the_env_and_defaults_off(self):
         for argv, expected in (([], False), (["--live-experts"], True)):
@@ -328,8 +328,8 @@ class BuildIdentity(unittest.TestCase):
             self.assertIn(info["sha256"], header)
             self.assertIn("mtime", header)
             self.assertIn(info["mtime_text"], header)
-            self.assertIn("STRATA_SPEC_FIXED=1", header)
-            self.assertIn("STRATA_FREEZE_EXPERTS=1", header)
+            self.assertIn("HYPER_SPEC_FIXED=1", header)
+            self.assertIn("HYPER_FREEZE_EXPERTS=1", header)
 
     def test_stale_binary_names_the_newer_source(self):
         with tempfile.TemporaryDirectory() as tmp:

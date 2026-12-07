@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace strata::poly {
+namespace hyper {
 
 struct DevSteps {
     std::vector<double> ms;
@@ -23,4 +23,4 @@ struct DevSteps {
     std::string line() const;
 };
 
-}  // namespace strata::poly
+}  // namespace hyper

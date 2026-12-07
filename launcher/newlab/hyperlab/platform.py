@@ -108,7 +108,7 @@ def venv_fallback_dir(host: str | None = None, env: dict[str, str] | None = None
 
     This is the old location, kept so a read-only package still starts:
     ``%LOCALAPPDATA%\\<product>\\venv`` on Windows, and
-    ``${XDG_DATA_HOME:-~/.local/share}/hyperstrata/venv`` on Linux and macOS.
+    ``${XDG_DATA_HOME:-~/.local/share}/hyperhyper/venv`` on Linux and macOS.
     """
     values = os.environ if env is None else env
     home = Path(str(values.get("HOME") or "").strip() or Path.home())
@@ -119,8 +119,8 @@ def venv_fallback_dir(host: str | None = None, env: dict[str, str] | None = None
         return home / "AppData" / "Local" / brand.FAMILY / "venv"
     base = str(values.get("XDG_DATA_HOME", "") or "").strip()
     if base:
-        return Path(base) / "hyperstrata" / "venv"
-    return home / ".local" / "share" / "hyperstrata" / "venv"
+        return Path(base) / "hyperhyper" / "venv"
+    return home / ".local" / "share" / "hyperhyper" / "venv"
 
 
 def launcher_name(host: str | None = None) -> str:

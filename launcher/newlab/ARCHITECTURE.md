@@ -7,7 +7,12 @@ reusable element is a component folder. No file holds two concerns.
 
 ```
 hyperlab/
-  app.py                     shell only: rail, top bar, page host, keys
+  app.py                     the HyperLab app: compose, mount, keys, delegate
+  shell/
+    chrome.py                header, tab bar, run bar, rule, hint bar, toast
+    navigation.py            page registry, gearbox, page switching, screens
+    lifecycle.py             server sync, adoption, quit, exit, shutdown
+    commands.py              global actions, help, notices, page action menu
   tokens/
     palette.py              M3 colour roles, dark and light
     spacing.py              4 8 12 16 24 32, named
@@ -29,7 +34,8 @@ Rules:
 
 1. A component knows nothing about a page. It takes data through its constructor or `update()`.
 2. A panel knows its page's data layer, never another page's.
-3. `app.py` never draws a panel. It mounts a page.
+3. `app.py` never draws a panel. It mounts a page, and the shell owners under `shell/` hold the
+   chrome, navigation, lifecycle and command concerns. Stop is one key everywhere: `x`.
 4. No literal colour, spacing or size outside `tokens/`. A test fails on a hex value in a page or
    component.
 5. Every widget has a stable `id` and a class that names its role (`-card`, `-stat`, `-chip`).

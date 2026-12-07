@@ -1,10 +1,7 @@
-"""Compatibility shims: the logs page and its parts live in ``hyperlab.screens.logs``.
+"""The one logs UI: the file list and the viewer, hosted by Logs and Server."""
 
-The Server page hosts the same log surface, so the implementation moved to a
-shared home and no page imports another page.  These modules keep the old
-import paths working for the page registry and the tests.
-"""
+from hyperlab.components.log_line import colour_line
 
-from hyperlab.screens.logs import LogsPage, colour_line  # noqa: F401
+from .page import LogsPage
 
 __all__ = ["LogsPage", "colour_line"]

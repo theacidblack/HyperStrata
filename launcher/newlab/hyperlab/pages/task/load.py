@@ -28,7 +28,7 @@ from textual.timer import Timer
 from textual.widgets import Static
 
 from hyperlab.pages.base import LabPage
-from hyperlab.services.server import LINE_STALL_SECONDS
+from hyperlab.services.server import LINE_STALL_SECONDS, START_POLICY
 from . import intro
 from .load_stages import (
     LOAD_PERCENT_RE,
@@ -43,8 +43,9 @@ from .model import TaskModel
 # its own, faster timer; this one only reads the service.
 LOAD_TICK_SECONDS = intro.DATA_SECONDS
 # A start that has not answered by then is reported as a failure, with the log
-# named.  The server keeps trying; the view never waits for ever.
-LOAD_GIVE_UP_SECONDS = 180.0
+# named.  The server keeps trying; the view never waits for ever.  The number is
+# the service's one policy, not a second one owned here (V-SRV-26).
+LOAD_GIVE_UP_SECONDS = START_POLICY.ready_timeout_s
 
 _PHASE_WEIGHTS = "reading the weights into VRAM and RAM"
 _PHASE_WARM = "warming the experts in RAM"
@@ -798,6 +799,16 @@ class LoadScreen(IntroScreen):
     def status(self) -> str:
         return self.state.word.upper()
 
+    def _give_up_seconds(self) -> float:
+        """The service's one start policy, or the shared default."""
+        policy = getattr(self._server(), "start_policy", None)
+        if callable(policy):
+            try:
+                return float(policy().ready_timeout_s)
+            except Exception:  # noqa: BLE001 - a fake service keeps the default
+                pass
+        return float(LOAD_GIVE_UP_SECONDS)
+
     # --- the end -------------------------------------------------------
     def _after_data(self, payload: Any) -> None:
         if self.closed or self._settled:
@@ -815,10 +826,11 @@ class LoadScreen(IntroScreen):
                 )
             )
             return
-        if self.elapsed_seconds() >= LOAD_GIVE_UP_SECONDS:
+        give_up = self._give_up_seconds()
+        if self.elapsed_seconds() >= give_up:
             self._finish_failed(
                 "the server did not answer in "
-                f"{int(LOAD_GIVE_UP_SECONDS)} s; the full log is in Logs"
+                f"{int(give_up)} s; the full log is in Logs"
             )
             return
         self._ask_health()
@@ -905,7 +917,9 @@ class LoadScreen(IntroScreen):
         try:
             health = server.check_health()
         except Exception as exc:  # noqa: BLE001 - one sentence, no traceback
-            self._deliver_health(f"the health check failed: {exc}")
+            # A transient socket error is not the end: the service keeps
+            # trying, and only its state may end this view (V-SRV-25).
+            self._deliver_health("", "loading", f"the health probe did not answer: {exc}")
             return
         state = str(getattr(health, "state", "") or "").lower()
         detail = str(getattr(health, "detail", "") or "")
@@ -933,9 +947,9 @@ class LoadScreen(IntroScreen):
         if word == "ready":
             self._finish_ready(self._snapshot_state)
         elif word == "failed":
+            # Only the service's own state ends the view; a probe sentence
+            # with no state keeps it loading (V-SRV-25).
             self._finish_failed(sentence or detail or "the start failed")
-        elif sentence:
-            self._finish_failed(sentence)
 
     # --- cancel --------------------------------------------------------
     def action_cancel(self) -> None:
@@ -1105,16 +1119,8 @@ class UnloadScreen(IntroScreen):
 
     @property
     def state(self) -> UnloadState:
-        # A direct read (a caller or a test) probes once; the running view's
-        # timer probes on a worker instead, so a socket never blocks a frame.
-        if not self.free and self._probe is not None:
-            try:
-                free = not bool(self._probe(self.port))
-            except Exception:  # noqa: BLE001 - a probe failure is still unloading
-                free = False
-            if free:
-                self.free = True
-                self.tracker.mark("port", self.elapsed_seconds())
+        # Cached only: the data worker probes the port and calls mark_free.
+        # A direct read must never open a socket on the caller's thread.
         return self._build_state()
 
     def _render_state(self) -> UnloadState:

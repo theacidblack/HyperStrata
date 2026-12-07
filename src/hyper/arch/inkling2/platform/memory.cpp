@@ -1,11 +1,14 @@
-// src/platform/memory.cpp - see include/strata/platform/memory.hpp.
-#include "strata/platform/memory.hpp"
+// src/platform/memory.cpp - see include/hyper/platform/memory.hpp.
+#include "hyper/platform/memory.hpp"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <dxgi1_4.h>
+#if defined(hyper)
+#undef hyper   // rpcndr.h defines hyper as __int64; our namespace is hyper
+#endif
 #include <cstring>
 #else
 #include <algorithm>
@@ -19,7 +22,7 @@
 #include <unistd.h>
 #endif
 
-namespace strata::platform {
+namespace hyper::platform {
 
 #if defined(_WIN32)
 LockResult lock_resident(void* p, uint64_t bytes) {
@@ -265,7 +268,7 @@ constexpr uint64_t kAdviseStep = 128ull << 10;
 
 bool read_ahead_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_READ_AHEAD");
+        const char* v = std::getenv("HYPER_READ_AHEAD");
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
@@ -318,4 +321,4 @@ ProcIo proc_io_sample() {
     return r;
 }
 
-}  // namespace strata::platform
+}  // namespace hyper::platform

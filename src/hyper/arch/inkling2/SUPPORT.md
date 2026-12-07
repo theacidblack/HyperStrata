@@ -9,9 +9,23 @@ evidence column. Unmeasured stays PENDING; a dispatch table alone is not support
 ## Rule
 
 - Quant types are never removed or narrowed, in this engine or any other.
-- A file requantized to BF16 at load may not fit the rig, so say so rather than
-  calling it supported.
+- Conversion is a choice, not a default. A file loads at its shipped precision when
+  the machine holds it; a BF16 requantize happens only on request, and the estimate
+  is printed first. Never refuse a file for size, and never widen or narrow it
+  silently.
 - Every claim needs: a native row, a parity check, a load record on a real lane.
+
+## Recommended setting
+
+8 GB VRAM and 32 GB RAM at **Q4_K_M** is the design target: the engine exists to
+run a strong model there, fast. Some files also fit at Q5_K or Q6_K on the same
+8/32 rig; that is measured per file, not assumed.
+
+The whole quant range is supported at its shipped size, because users have other
+hardware: Q5_K/Q6_K on 12-16 GB, Q8_0 and UD mixes on 24 GB with 32-64 GB RAM,
+BF16/full precision on 24 GB with 96 GB RAM. That is coverage, not the design
+point. Nothing is refused for size; the estimate is printed and the machine
+decides.
 
 ## Native quant types
 
@@ -33,6 +47,7 @@ requires. NVFP4 stays compiled on every arch (RTX 50-series users).
 | IQ2_XXS | 16 | IQ |
 | IQ2_XS | 17 | IQ |
 | IQ3_XXS | 18 | IQ |
+| IQ1_S | 19 | IQ |
 | IQ4_NL | 20 | IQ |
 | IQ3_S | 21 | IQ |
 | IQ2_S | 22 | IQ |
@@ -44,15 +59,18 @@ requires. NVFP4 stays compiled on every arch (RTX 50-series users).
 
 Parity: PENDING. `dq_q6_k` is newly instantiated in the default build and needs a
 numeric check; `tests/kernels/quant_rows_test.cpp` proves dispatch, not values.
+IQ1_S (19): the dot and dequantizer are transcribed from llama.cpp
+`vec_dot_iq1_s_q8_1` / `dequantize_iq1_s` and `tests/kernels/iq1_s_parity_test.cu`
+cross-checks them against a host dot. The file is not yet wired into
+`dev/CMakeLists.txt` and has not been run, so the row stays PENDING, not proven.
 
 ## Requantized or refused
 
 | type | id | what happens | verdict |
 | --- | --- | --- | --- |
-| F32 | 0 | dense requantized to BF16 | REFUSED if it does not fit |
-| F16 | 1 | dense requantized to BF16 | REFUSED if it does not fit |
+| F32 | 0 | loads at F32 when the machine holds it; today requantized to BF16 at load | PENDING: keep shipped precision; no size refusal |
+| F16 | 1 | loads at F16 when the machine holds it; today requantized to BF16 at load | PENDING: keep shipped precision; no size refusal |
 | Q8_K | 15 | not selected | REFUSED |
-| IQ1_S | 19 | dense converted to BF16 at load, experts on the CPU lane | CONVERTED: loads, but slow and memory-hungry; 3 of 30 published files, including the smallest (7.76 GB) |
 | BF16 | 30 | gemv/gemm host path | NATIVE for embed, not a quant of record |
 | TQ1_0 | 34 | not selected | REFUSED (BitNet only) |
 | TQ2_0 | 35 | not selected | REFUSED (BitNet only) |
@@ -65,13 +83,23 @@ file marked NATIVE / CONVERTED / REFUSED with its size. Filled by the W11 survey
 
 ## Non-weight assets
 
+Audit: `TODO.md` W12. "Engine" means `hyper.exe`; "server" means `serve/`.
+
 | asset | read today | notes |
 | --- | --- | --- |
-| chat template | PENDING | |
-| tokenizer | PENDING | |
-| mmproj | PENDING | this is the arch that reads pictures; layout matters |
-| draft / MTP head | PENDING | |
-| generation config | PENDING | |
+| chat template (`tokenizer.chat_template`) | **not by the engine.** Server reads it from the GGUF and it wins over the pack (`serve/native_template.py:14-26`, `serve/server.py:5537-5546`); Inkling 2 requires a native template (`serve/archs.py:90,97`) | A raw `--tokens` run has no template. A distil with a custom template is correct through the server and absent through the engine. |
+| tokenizer (`tokenizer.ggml.tokens/merges/token_type/pre`) | **not by the engine.** Only `eos`/`eot`/`eom` ids (`runtime/main.cpp:2626-2629`); the pack is built by `tools/hyper_tokenizer.py`, stale packs refused (`serve/server.py:1646-1648,5511-5526`) | The engine takes ids via `--tokens`; it has no vocabulary to encode or decode text. |
+| mmproj | engine: `clip.vision.projection_dim` (`vision/vision.cpp:197`), projector type via clip (`:186-191`), image layout via clip (`:40-52,206-208`) | Must be an `inkling2v` projector with projection_dim 2304. **Needs the llama.cpp patch** (`tools/vision/Add-Inkling2v.ps1:3-7`); without it clip reports no encoder or an unknown projector and the engine throws (`vision.cpp:183-191`). Unrecognised/mismatched projector: refuse by name. |
+| draft / MTP head | DSpark `dflash` file only, `--draft-model`, q4_0 cache required (`model/inkling2.cpp:55-59`); mainline drafter layout refused (`TODO.md` W11) | No `nextn` block in the model file; `nextn_predict_layers > 1` is refused (`runtime/engine.cpp:1841-1845`). |
+| generation config | **not read.** `general.file_type`, `general.sampling.*` and `<arch>.context_length` are ignored by the engine (`TODO.md` W12) | Sampling and context come from the CLI/server; the file's hints do not apply. |
+
+Since 2026-12-07 the keys that change the arithmetic are required: a GGUF without
+`<arch>.expert_weights_scale`, `.final_logit_softcapping`, `.vocab_size_unpadded`,
+or without any of `tokenizer.ggml.eos/eot/eom_token_id` (and no `--eos-ids`) is
+refused by name (`model/inkling2.cpp:111-123`, `runtime/main.cpp:2626-2634`,
+helper `model/meta_defaults.hpp`). `<arch>.vocab_size` absent still uses the token
+table's width, and prints that once. Test: `tests/host/meta_required_test.cpp`
+(PENDING a CMake row and a run).
 
 ## Lane coverage
 
@@ -88,7 +116,7 @@ Top three risks:
    (`dev/CMakeLists.txt:208-216`, `platform/device.cu:385`); they need the
    experimental build and CUDA 12.x, and none has a run.
 2. Lane 121 is named in `docs/os/MATRIX.md:27` and `platform/gpu_lane.cpp:39-40`
-   but absent from `include/strata/core/gpu_tier.hpp:41-53`, so a future build
+   but absent from `include/hyper/core/gpu_tier.hpp:41-53`, so a future build
    would silently give it the portable tier instead of refusing.
 3. `Mmq::mul` (`kernels/mmq.cu:147-199`) does not re-check `Mmq::fits` before
    `mul_mat_q_case` (`:177,185`); the upstream switch aborts (`:66-67`). The two

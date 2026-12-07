@@ -7,16 +7,16 @@ Read [../ENGINE.md](../ENGINE.md) first for the options and the memory rules.
 
 | page | path | switch |
 | --- | --- | --- |
-| [BATCHED_DMA.md](BATCHED_DMA.md) | batched expert uploads | `--pcie-mode dma`, `STRATA_DMA_BATCH=1` |
-| [EXCHANGE_ROTATION.md](EXCHANGE_ROTATION.md) | resident expert exchange | `STRATA_EXCHANGE_ROTATE=1` |
-| [EXPERTDEC.md](EXPERTDEC.md) | the verify window's expert decode | `STRATA_EXPDEC=1` |
-| [KV_PREFETCH.md](KV_PREFETCH.md) | KV upload overlap during prefill | `STRATA_KV_PREFETCH=1` |
+| [BATCHED_DMA.md](BATCHED_DMA.md) | batched expert uploads | `--pcie-mode dma`, `HYPER_DMA_BATCH=1` |
+| [EXCHANGE_ROTATION.md](EXCHANGE_ROTATION.md) | resident expert exchange | `HYPER_EXCHANGE_ROTATE=1` |
+| [EXPERTDEC.md](EXPERTDEC.md) | the verify window's expert decode | `HYPER_EXPDEC=1` |
+| [KV_PREFETCH.md](KV_PREFETCH.md) | KV upload overlap during prefill | `HYPER_KV_PREFETCH=1` |
 | [LOGIT_BIAS.md](LOGIT_BIAS.md) | per-request token biases | `logit_bias` in the request |
-| [MESSAGE_BOUNDARY_CACHE.md](MESSAGE_BOUNDARY_CACHE.md) | long chat reuse after an edit | `STRATA_CACHE_MESSAGE_BOUNDARY=1` |
-| [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md) | the small-batch matvec table | `STRATA_MMVQ_IL=0` turns it off |
+| [MESSAGE_BOUNDARY_CACHE.md](MESSAGE_BOUNDARY_CACHE.md) | long chat reuse after an edit | `HYPER_CACHE_MESSAGE_BOUNDARY=1` |
+| [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md) | the small-batch matvec table | `HYPER_MMVQ_IL=0` turns it off |
 | [PREFILL_HEAD_ALIAS.md](PREFILL_HEAD_ALIAS.md) | output head VRAM during prefill | `--prefill-head-alias` |
 | [PROMPT_CACHE_TAIL.md](PROMPT_CACHE_TAIL.md) | a checkpoint near the prompt end | `--prompt-cache-tail` |
-| [QSAROWS.md](QSAROWS.md) | QSA block scores in registers | `STRATA_QSA_ROWS=1` |
+| [QSAROWS.md](QSAROWS.md) | QSA block scores in registers | `HYPER_QSA_ROWS=1` |
 
 ## Ground rules for these paths
 

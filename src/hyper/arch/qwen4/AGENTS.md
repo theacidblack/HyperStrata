@@ -53,7 +53,7 @@ still runs, and still answers, wrongly.
 | 7 | QSA score | unweighted rectified sum: `(1/sqrt(128)) * sum_h ReLU(q_idx[i,h] . kbar_b)`. No learned head weight, no softmax, no output projection | `attention/qwen4_qsa.hpp` 114-120; `qwen4_qsa_test` |
 | 8 | QSA selection | top 512 complete blocks (2048 tokens at ratio 4) plus the trailing incomplete block, always. No sink block, no local window; below 2049 positions every block is selected | `attention/qwen4_qsa.hpp` 12-13, 51-52; `model/qwen4.cpp` 653-660 |
 | 9 | compression ratio | `compress_ratios = 4` pools indexer keys only. The attention KV stays one K+V row a token | `attention/qwen4_qsa.hpp` 13-14; `model/qwen4.cpp` 327-338 |
-| 10 | block 40 | the MTP block, not a trunk layer. `n_layer = block_count - nextn_predict_layers = 40`; block 40 has its own attention, MoE, hyper-connections and six `nextn.*` tensors, and must never enter the trunk loop | `qwen4.hpp` 35-38; `model/qwen4_layout.hpp` 328-329; `model/qwen4.cpp` 243-251, 1063-1066 |
+| 10 | block 40 | the MTP block, not a trunk layer. The block is optional: a 40-block file with no nextn block loads trunk-only with the drafter off (`plan_nextn`). When present, `n_layer = block_count - nextn_predict_layers = 40`; block 40 has its own attention, MoE, hyper-connections and six `nextn.*` tensors, and must never enter the trunk loop | `qwen4.hpp` 35-38; `model/qwen4_layout.hpp:plan_nextn`; `model/qwen4.cpp` 243-251, 1063-1066 |
 | 11 | indexer RoPE pairing | the indexer query and pooled block key rotate with qwen4's rope type, pairing value `p` with `p + rotary/2`. An interleaved `(2p, 2p+1)` rotation keeps the same angles, so the error hides below 2049 positions | `attention/qwen4_qsa.hpp` 70-82; `qwen4_qsa_test` |
 | 12 | indexer cache lifetime | the indexer cache tracks the attention cache cell for cell: one raw 128-value key a token, one pooled key a block. It is part of a saved conversation | `attention/qwen4_qsa.hpp`; the session save and load paths |
 | 13 | block 40 attention | the reference block 40 is a QSA layer with its own indexer, not a dense layer | `model/qwen4.cpp` 651-657 |
@@ -75,7 +75,7 @@ It is model weights, not a cache that may be dropped.
 
 - Rows come from a read-only mapping of the shard by default: the pages live in
   the OS file cache, are evictable, and are never copied whole into the process.
-  `STRATA_PLE_MMAP=0` keeps the positioned path: unbuffered `ReadFile` on
+  `HYPER_PLE_MMAP=0` keeps the positioned path: unbuffered `ReadFile` on
   4096-byte aligned pages, completed through an I/O completion port.
 - It is never uploaded to VRAM and never held whole in private RAM.
 - A change that makes the table resident in private RAM or VRAM is a defect.
@@ -93,9 +93,9 @@ decode steps.
   same-binary A/B. `tools/qwen4_ab.py` runs the arms and reports median, p10
   and p90 with a 5 percent noise band.
 - Unmeasured stays PENDING. A number from another arch is never quoted here.
-- Reproducibility first: set `STRATA_SPEC_FIXED=1` and `STRATA_FREEZE_EXPERTS=1`
+- Reproducibility first: set `HYPER_SPEC_FIXED=1` and `HYPER_FREEZE_EXPERTS=1`
   for any identity test or A/B. Without both, a repeat diverges.
-- `STRATA_QWEN4_PROFILE=1` (`all` arms every call) is off by default and free in
+- `HYPER_QWEN4_PROFILE=1` (`all` arms every call) is off by default and free in
   a same-binary A/B (on 716.4, off 711.4 t/s, warm).
 
 Prefill is a separate bar: 2000 t/s or better (owner order, 2026-12-04). Measured
@@ -180,6 +180,15 @@ engine must run every GGUF published for it, on every supported lane.
   draft/MTP head, generation config. Each one is read correctly or refused by name.
   Silently ignoring one is a defect.
 - A gap goes into `TODO.md` under W11, ranked by how many published files hit it.
+- The GGUF is the source of truth. The tokenizer, merges, special tokens, chat
+  template, generation hints, heads and projector are read from the file at load,
+  once, and run natively. No per-model template in code, no required side file.
+  A missing key falls back to a named default printed once, or refuses by name
+  with the missing key; never another model's template.
+- Memory is the user's, not the rig's. Never refuse a file because it does not fit
+  this 8 GB / 32 GB machine: print the resident estimate and let the machine
+  decide. A 24 GB card with 96 GB RAM running a Q8_0 or BF16 set at full size is a
+  normal case, and a full-precision file must load when it fits.
 - Coverage is not claimed from a dispatch table. It needs a load record per type on
   a real lane, and a parity check before the type is called working.
 
@@ -200,7 +209,7 @@ port, not a flag.
 | PLE table | 160,003,584 rows x 128, 11,520,258,048 bytes | `model/qwen4.cpp:1366`; `qwen4.hpp:226` |
 | KV default | q4_0; q8_0 and fp16 opt-in only | `model/qwen4.cpp:382` |
 | context | 1,048,576 in the file; 131072 is the shipped run | `model/qwen4_layout.hpp:23`; `ARCHITECTURE.md:55` |
-| MTP count | exactly 1 nextn block required | `model/qwen4_layout.hpp:218` |
+| MTP count | 0 or 1 nextn block; absent loads trunk-only with the drafter off | `model/qwen4_layout.hpp:plan_nextn` |
 
 Do not break: the GDN gate, the folded hyper-connection gamma, QSA pool-before-norm,
 block 40 outside the trunk, and the PLE streaming rule. They are section 2 and
@@ -279,8 +288,8 @@ Windows and Linux are both supported (`docs/os/MATRIX.md`). Twelve GPU lanes exi
 - One variable per run, same binary, same prompt, same config. A claim needs a
   same-binary A/B with median, p10 and p90 (`AGENTS.md:91-95`).
 - Prompt: `livetesting/prompts/archive/PROMPTS-2026-10-18-rts-v1.md`. Config: a lab
-  config from `hyper-lab/run/`. Set `STRATA_SPEC_FIXED=1` and
-  `STRATA_FREEZE_EXPERTS=1` for any identity or A/B run (`AGENTS.md:96`).
+  config from `hyper-lab/run/`. Set `HYPER_SPEC_FIXED=1` and
+  `HYPER_FREEZE_EXPERTS=1` for any identity or A/B run (`AGENTS.md:96`).
 - Numbers live in `BENCH.md`. Everything unmeasured is PENDING. Current recorded
   state is prefill 1,056 t/s against a 2,000 bar and decode 48.6 t/s against 100,
   both pre-refactor (`TODO.md:91-92`).

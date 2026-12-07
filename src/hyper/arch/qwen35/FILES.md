@@ -71,7 +71,8 @@ excludes them for that reason.
 
 ## 5. Deps inventory
 
-`deps\` is a copied snapshot of the shared headers and sources. 359 files,
+`deps\` is a copied snapshot of the shared headers and sources. It is inert in
+the milestone build: not compiled, and not on any include path. 359 files,
 4,949,772 bytes.
 
 | subtree | files | bytes |
@@ -91,12 +92,14 @@ excludes them for that reason.
 
 - `gdn_mma*` carries no family prefix. It is the shared GDN MMA path, called
   from `qwen35.cpp` and `kernels.cu`, and is kept in this folder.
-- Shared files still name other families in comments: `engine.cpp` 12 lines,
-  `engine.hpp` 9, `kernels.cu` 7, `mmq_nvfp4_halves.cu` 5, `fattn.cu` 2,
-  `main.cpp` 2, and one each in `fattn_test.cu`, `fdec128_test.cu`,
-  `halves_policy.hpp` (2), `mmq.cu`, `sink_attend_test.cu` (2),
-  `subsystem_log.hpp`, `vision.cpp` (2). They are prose, not code paths.
-- The only behaviour that still runs is the `INKLING2_*` environment read in the
-  shared staging code (`engine.cpp:8057`, `8105`, `8179`). It is inert for a
-  one-family build but still reads the environment.
-- `vision.cpp:97-98` still dispatches the Inkling 2 projector type.
+- Shared files still name other families in comments: `engine.cpp`,
+  `engine.hpp`, `kernels.cu`, `fattn.cu`, `main.cpp`, and a few tests. They are
+  prose, not code paths.
+- The staging switches that still run are read by `engine.cpp` under the
+  family-neutral names `STRATA_STAGE_INFO` at 8057, `STRATA_STAGE_LOG` at 8105
+  and `STRATA_STAGE_GROUP_MAX` at 8179 and 8183. They are inert for a
+  one-family build but still read the environment.
+- `vision.cpp` no longer dispatches an Inkling projector type; the Qwen MLP/VL
+  cases remain.
+- `deps\` is an inert snapshot: it is not compiled, and it is not on any include
+  path in the milestone build.

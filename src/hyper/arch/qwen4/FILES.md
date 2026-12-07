@@ -3,9 +3,9 @@
 Inventory of `dev/src/hyper/arch/qwen4` after the trim of 2026-12-07. Every row
 was derived by listing this folder; counts were taken on 2026-12-07.
 
-Totals: 105 files at the folder root, 2,365,629 bytes, plus `deps/` (359 files,
-4,949,772 bytes). The 105 are 35 own Qwen4 files, 62 shared engine files, 7
-documents and `CMakeLists.txt`. Of the 97 engine files, 26 are tests or benches
+Totals: 103 files at the folder root, 2,318,475 bytes, plus `deps/` (359 files,
+4,949,772 bytes). The 103 are 33 own Qwen4 files, 62 shared engine files, 7
+documents and `CMakeLists.txt`. Of the 95 engine files, 26 are tests or benches
 (4 own, 22 shared).
 
 ## 1. Own unit files (Qwen4)
@@ -40,17 +40,16 @@ documents and `CMakeLists.txt`. Of the 97 engine files, 26 are tests or benches
 | `qwen4_shexp.hpp` | 16,676 | its declarations |
 | `qwen4_profile.cpp` | 7,919 | prefill profiler |
 | `qwen4_profile.hpp` | 11,952 | its declarations |
-| `qwen4_attn_chain.cu` | 10,027 | fused attention chain, unwired |
-| `qwen4_attn_chain.hpp` | 3,054 | its declarations |
 | `qwen4_replay.hpp` | 2,459 | replay rule |
 | `qwen4_gdn_test.cu` | 23,940 | the fused GDN test |
 | `qwen4_attend_mask_test.cu` | 22,852 | the sparse mask test |
 | `qwen4_attend_flash_test.cu` | 23,806 | the tiled attention test |
 | `qwen4_kv_fmt_test.cu` | 18,962 | the KV format test |
 
-`qwen4_attn_chain.cu` and its header are named by the inert `CMakeLists.txt`
-only. No working target compiles it, and its test
-`tests/core/qwen4_attn_chain_test.cu` is not registered.
+`qwen4_attn_chain.cu` and its header were deleted on 2026-12-07: nothing in this
+folder included the header and no target compiled the source. The unregistered
+test `tests/core/qwen4_attn_chain_test.cu` is outside this folder and is not
+counted here.
 
 ## 2. Files removed by the trim
 
@@ -72,7 +71,7 @@ TUs and the headers, and builds them as `hs_qwen4_unit`.
 | group | sources |
 | --- | --- |
 | host | `main.cpp`, `engine.cpp` |
-| own Qwen4 | `qwen4.cpp`, `qwen4_ple.cpp`, `qwen4_profile.cpp`, `qwen4_qsa.cpp`, `qwen4_attend_flash.cu`, `qwen4_attend_mask.cu`, `qwen4_attn_chain.cu`, `qwen4_gdn.cu`, `qwen4_hc.cu`, `qwen4_hc2.cu`, `qwen4_mtp.cu`, `qwen4_ple_block.cu`, `qwen4_qsa.cu`, `qwen4_shexp.cu` |
+| own Qwen4 | `qwen4.cpp`, `qwen4_ple.cpp`, `qwen4_profile.cpp`, `qwen4_qsa.cpp`, `qwen4_attend_flash.cu`, `qwen4_attend_mask.cu`, `qwen4_gdn.cu`, `qwen4_hc.cu`, `qwen4_hc2.cu`, `qwen4_mtp.cu`, `qwen4_ple_block.cu`, `qwen4_qsa.cu`, `qwen4_shexp.cu` |
 | shared TUs | `dev_log.cpp`, `dev_env.cpp`, `dev_steps.cpp`, `cpu_experts.cpp`, `kernels.cu`, `fwht.cu`, `spill.cpp`, `vision.cpp`, `mmq.cu`, `mmq_nvfp4.cu`, `mmq_nvfp4_halves.cu`, `fattn.cu` |
 
 Not in the folder: `src/core/conversation_memory.cpp` and
@@ -119,6 +118,9 @@ folder.
 
 `deps/` holds 359 files, 4,949,772 bytes. That is 2 more than the 357-file
 figure the first scaffold recorded: `src/ngram/ple_reader.cpp` and its test were added on purpose.
+`deps/` is an inert snapshot of the shared layer: no file under it is compiled
+here, and its `include/` directory sits last on the unit's include path, after
+the live `${CMAKE_SOURCE_DIR}/include`, so it is never authoritative.
 
 | subtree | files |
 | --- | ---: |

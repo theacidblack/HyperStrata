@@ -4,12 +4,12 @@
 # shell from the generated wrappers under src/hyper/shell/gen/, so this file is
 # inert until the parent calls add_subdirectory(src/hyper/arch/flint).
 #
-# It names this folder's own engine translation units only: the root .cpp/.cu
-# except the tests, the benches and the parity tool. The shared CUDA primitives
-# this folder carries (mmq.cu, mmq_nvfp4*.cu, fattn.cu, kernels.cu, fwht.cu)
-# overlap with strata_poly_mmq and strata_poly_engine, so they are excluded from
-# the unit until wave 2 resolves the duplication. Every other arch lives in its
-# own folder and is not visible here.
+# It names this folder's own engine C++ translation units only. The shared CUDA
+# primitives this folder carries (mmq.cu, mmq_nvfp4*.cu, fattn.cu, kernels.cu,
+# fwht.cu) overlap with strata_poly_mmq and strata_poly_engine, so they are
+# excluded from the unit until wave 2 resolves the duplication. deps/ is an inert
+# snapshot: it is not compiled and is not on any include path. Every other arch
+# lives in its own folder and is not visible here.
 
 set(FLINT_CPP
   cpu_experts.cpp
@@ -22,11 +22,10 @@ set(FLINT_CPP
   spill.cpp
   vision.cpp)
 
-if(DEFINED strata_llamacpp_SOURCE_DIR)
-  set(_flint_llama ${strata_llamacpp_SOURCE_DIR})
-else()
-  set(_flint_llama "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../hyper-lab/src/llama.cpp")
+if(NOT DEFINED strata_llamacpp_SOURCE_DIR)
+  message(FATAL_ERROR "Strata: the parent must set strata_llamacpp_SOURCE_DIR to the pinned llama.cpp checkout before adding src/hyper/arch/flint")
 endif()
+set(_flint_llama ${strata_llamacpp_SOURCE_DIR})
 set(_flint_gg ${_flint_llama}/ggml)
 
 add_library(hs_flint_unit STATIC ${FLINT_CPP})

@@ -34,9 +34,8 @@ The cut is file-level only. The parent build still compiles the flat tree. The
 | `qwen4_attend_mask*`, `qwen4_attend_flash*` | sparse and tiled attention |
 | `qwen4_gdn*` | the fused GDN step |
 | `qwen4_mtp*`, `qwen4_replay.hpp`, `qwen4_shexp*`, `qwen4_profile*` | block 40, replay, shared expert, profiler |
-| `qwen4_attn_chain*` | an unwired attention chain; only the inert CMakeLists names it |
 | root `*.cpp`, `*.hpp`, `*.cu`, `*.cuh` | the 62 shared engine files |
-| `deps/` | a snapshot of the shared layer, headers and sources; nothing here compiles it |
+| `deps/` | an inert snapshot of the shared layer, headers and sources; nothing here compiles it |
 | `CMakeLists.txt` | one static library, `hs_qwen4_unit`; not added by the parent |
 | `AGENTS.md`, `ARCHITECTURE.md`, `BENCH.md`, `FILES.md`, `GAP.md`, `ISOLATION.md`, `README.md` | the notes |
 
@@ -67,7 +66,8 @@ only the `qwen4exp` row, and `main.cpp` opens as a Qwen4 engine.
   `cpu_experts`, `spill`, `vision*`, `dev_*`, the policy headers, `runtime.hpp`,
   `conversations.hpp`, `stage_*`, `gdn_mma*`, and the shared tests and benches.
 - `deps/`: 359 files (163 under `deps/include/strata`, 196 under `deps/src`).
-  A snapshot only; the tree is not compiled from here today.
+  An inert snapshot only; nothing is compiled from it, and its `include/`
+  directory sits last on the include path, after the live include.
 - The parent compiles the shared kernels once in this milestone: `kernels.cu`
   and `fwht.cu` in `strata_poly_engine`; `mmq.cu`, `mmq_nvfp4*.cu` and
   `fattn.cu` in `strata_poly_mmq`. This folder's `CMakeLists.txt` lists copies
@@ -80,13 +80,12 @@ only the `qwen4exp` row, and `main.cpp` opens as a Qwen4 engine.
 - The unit has no wired build: `hs_qwen4_unit` is not added by
   `dev/CMakeLists.txt`, and a standalone configure must first define the
   `strata_*` and ggml targets it links.
-- The include paths in `CMakeLists.txt` name a local `../hyper-lab` llama.cpp
-  checkout; they need replacing before any other machine can configure it.
+- The include paths in `CMakeLists.txt` take llama.cpp from
+  `${strata_llamacpp_SOURCE_DIR}` and fail with a clear `message(FATAL_ERROR)`
+  when the parent has not defined it; no local checkout path remains.
 - `deps/src/core/conversation_*.cpp` are not compiled by the unit target.
-- `qwen4_attn_chain.cu` is named by the inert CMakeLists but by no working
-  target, and its test is still unregistered.
 - The family row grants q8_0 and fp16 KV while the workspace record says Qwen4
   runs q4_0 only; unresolved without a run.
-- `vision.cpp` still carries the `inkling2v` projector branch, and `engine.hpp`
-  still names `INKLING2_STAGE_INFO`.
+- `vision.cpp` no longer carries the `inkling2v` projector branch, and
+  `engine.hpp` names `STRATA_STAGE_INFO`, not `INKLING2_STAGE_INFO`.
 - `BENCH.md` has no binary or commit for this unit yet.

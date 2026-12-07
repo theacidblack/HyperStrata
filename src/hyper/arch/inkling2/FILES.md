@@ -4,7 +4,7 @@ Inventory of `dev/src/hyper/arch/inkling2` after the trim of 2026-12-07. Every
 row was derived by listing this folder; no file is invented and no count is
 carried over from the untrimmed tree. Counts were taken on 2026-12-07.
 
-Totals: 75 files at the folder root, 1,838,663 bytes, plus `deps/` (359 files,
+Totals: 75 files at the folder root, 1,812,223 bytes, plus `deps/` (359 files,
 4,949,772 bytes). The 75 are 5 own Inkling 2 files, 62 shared engine files, 7
 documents and `CMakeLists.txt`. Of the 67 engine files, 23 are tests or benches
 (1 own, 22 shared).
@@ -37,13 +37,14 @@ them tests).
 The five gdn files (`gdn_mma.hpp`, `gdn_mma_control.hpp`,
 `gdn_mma_control_test.cpp`, `gdn_mma_state_test.cpp`, `gdn_mma_test.cu`) were
 kept: they exercise the shared GDN MMA primitive that `kernels.cu` still
-carries.
+carries. `gdn_mma_control.hpp` is test-only: `gdn_mma_control_test.cpp` is its
+sole includer and no engine TU reaches it.
 
 Nothing in `inkling2.cpp`, `inkling2.cu` or `inkling2.hpp` names another arch.
 
 ## 3. Engine binary sources
 
-The engine entry point is `main.cpp` (2214 lines at the last count), which reads
+The engine entry point is `main.cpp` (2,713 lines at the last count), which reads
 `engine.cpp`, the unit's four sources and the shared files. `CMakeLists.txt`
 here builds them as `hs_inkling2_unit`, minus tests, benches and
 `expert_parity.cpp`.
@@ -80,7 +81,8 @@ the unit.
 
 `deps/` holds 359 files, 4,949,772 bytes. That is 2 more files than the
 357-file figure the first scaffold recorded: `src/ngram/ple_reader.cpp` and its test were added to
-the snapshot on purpose.
+the snapshot on purpose. It is an inert snapshot: nothing under it is compiled and no `deps/`
+directory is on an include path in the milestone build.
 
 | subtree | files |
 | --- | ---: |
@@ -107,4 +109,4 @@ the snapshot on purpose.
 | `halves_policy.hpp` | Shared policy header with no Inkling 2 symbol. |
 | `engine.cpp`, `engine.hpp` | Shared host. Trimmed to one family, but still the file that holds the registry. |
 | `vision.cpp`, `vision_registry.hpp` | Shared projector switch, now with the Inkling 2 rows only. |
-| `deps/` | A snapshot; never compiled from here today. |
+| `deps/` | An inert snapshot: not compiled, not on any include path. |

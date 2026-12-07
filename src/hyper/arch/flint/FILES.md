@@ -84,15 +84,22 @@ primitives. In the current milestone the parent compiles each once, in
 
 `deps\src\ngram` is present. Earlier audits reported it missing.
 
+`deps\` is an inert snapshot: nothing here compiles it and it is not on any
+include path in the milestone build. The live `strata/...` headers resolve in the
+parent's `dev/include` tree, and the container is compiled through the generated
+`src/hyper/shell/gen/flint` wrappers, not through this folder's `CMakeLists.txt`.
+
 ## 6. Notes
 
-- Shared files still name other families in comments: `engine.cpp` 13 lines,
-  `engine.hpp` 18, `mmq_nvfp4_halves.cu` 5, `fattn_test.cu` 3, `main.cpp` 3,
-  `fattn.cu`, `halves_policy.hpp`, `vision.cpp` 2 each, `fdec128_test.cu`,
-  `kernels.cu`, `mmq.cu`, `subsystem_log.hpp`, `vision_registry.hpp` 1 each.
+- Shared files still name other families in comments: `engine.cpp`, `engine.hpp`,
+  `mmq_nvfp4_halves.cu`, `fattn_test.cu`, `main.cpp`, `fattn.cu`,
+  `halves_policy.hpp`, `fdec128_test.cu`, `kernels.cu`, `mmq.cu`,
+  `subsystem_log.hpp`, `vision_registry.hpp`.
 - `main.cpp:1` still says the binary is "Qwen3.6, Flint and Inkling 2".
 - `vision_registry.hpp:50` still says the help joins "qwen35moe and Inkling 2",
   although the table now holds the `flint` row only.
-- The only behaviour that still runs is the `INKLING2_*` environment read in the
-  shared staging code (`engine.cpp:8056`, `8104`, `8178`) and the projector case
-  at `vision.cpp:97-98`. Both are inert for this family.
+- The stage switches are family-neutral now: `STRATA_STAGE_INFO`,
+  `STRATA_STAGE_LOG`, `STRATA_STAGE_GROUP_MAX` in the shared staging code
+  (`engine.cpp:8056`, `8104`, `8178`, `8182`) and `STRATA_NVFP4_HALVES` in
+  `mmq_nvfp4_halves.cu`. The Inkling 2V projector case is gone from
+  `vision.cpp`.

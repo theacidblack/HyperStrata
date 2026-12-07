@@ -6644,7 +6644,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
     const int il = (int) (&L - layers_.data());
     const size_t step = L.gu_step, down_at = pad((size_t) m * step);
     const int per = std::max(1, (int) (chunk_bytes_ / (step + L.d_bytes)));
-    // INKLING2_STAGE_INFO: every staging round, counted wherever it is asked for, and the weight bytes it moves.
+    // STRATA_STAGE_INFO: every staging round, counted wherever it is asked for, and the weight bytes it moves.
     ++stage_copies_;
     if (il >= 0 && il < (int) stage_seen_.size()) {
         if (stage_seen_[(size_t) il]) ++stage_recopy_;
@@ -6967,7 +6967,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 
     const float limit = clamp_exp_[(size_t) il];
     // An NVFP4 expert keeps type 40 here and mmq.cu's LUT tile multiplies it.  The halves path is the measured
-    // loser on this rig (453 against 563 tok/s at 2k), so it stays opt-in: INKLING2_NVFP4_HALVES=1 for an A/B.
+    // loser on this rig (453 against 563 tok/s at 2k), so it stays opt-in: STRATA_NVFP4_HALVES=1 for an A/B.
     const int gt = (int) L.gu_type, ut = (int) L.u_type, dt = (int) L.d_type;
     const bool guard = half_sum_guard_ && Mmq::half_sums(dt);   // the down rows keep their sums in halves
     const int64_t ff = n_ff_exp_, ff2 = 2 * ff;
@@ -8057,7 +8057,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
     const auto stage_restore = [&] {
         static const bool info = [] {
-            const char* v = std::getenv("INKLING2_STAGE_INFO");
+            const char* v = std::getenv("STRATA_STAGE_INFO");
             return v && v[0] == '1';
         }();
         stage_set_ = -1;
@@ -8105,7 +8105,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 cache_before >> 20, arena_.mapped >> 20, note);
             if (len > 0) {
                 std::fprintf(stderr, "%s\n", line);
-                static const char* const log_path = std::getenv("INKLING2_STAGE_LOG");
+                static const char* const log_path = std::getenv("STRATA_STAGE_LOG");
                 if (log_path && log_path[0]) {
                     if (FILE* f = std::fopen(log_path, "a")) {
                         std::fwrite(line, 1, (size_t) len, f);
@@ -8179,11 +8179,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         // default this replaces was measured against a one-group read under the old reserve, where WDDM paged
         // device memory and every arm above two groups lost; with the reserve fixed the bytes decide.
         stage_group_cap_why = "the fewest groups the card holds";
-        if (const char* v = std::getenv("INKLING2_GROUP_MAX")) {
+        if (const char* v = std::getenv("STRATA_STAGE_GROUP_MAX")) {
             const int forced = std::atoi(v);
             if (forced > 0) {   // a test's hard cap on a group, the A/B control arm
                 cap = std::min(cap, std::max(1, forced));
-                stage_group_cap_why = "INKLING2_GROUP_MAX";
+                stage_group_cap_why = "STRATA_STAGE_GROUP_MAX";
             }
         }
         // Free VRAM alone falls short of one group of every call: the expert cache lends the difference, as it lends

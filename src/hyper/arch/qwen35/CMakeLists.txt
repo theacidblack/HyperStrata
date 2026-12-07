@@ -2,16 +2,17 @@
 #
 # NOT ADDED BY THE PARENT YET.  dev/CMakeLists.txt still builds the flat src/hyper tree, so this
 # file is inert until the parent calls add_subdirectory(src/hyper/arch/qwen35).  It is written to
-# run from that parent scope: it reads the parent's _strata_gg, _strata_llama_root,
-# _strata_gpu_include_directories, _strata_gpu_blas_target, _strata_gpu_runtime_target and
-# _strata_poly_driver variables and adds no target that the parent does not yet link.
+# run from that parent scope: it reads the parent's strata_llamacpp_SOURCE_DIR (falling back to
+# _strata_llama_root), _strata_gpu_include_directories, _strata_gpu_blas_target,
+# _strata_gpu_runtime_target and _strata_poly_driver variables and adds no target that the parent
+# does not yet link.
 #
 # The target holds this folder's own engine translation units only: the root .cpp/.cu files,
 # without the tests, the benches and the parity harness.  The shared CUDA primitives this folder
 # carries (mmq.cu, mmq_nvfp4*.cu, fattn.cu, kernels.cu, fwht.cu) overlap with the parent's
 # strata_poly_mmq and strata_poly_engine libraries, so they are excluded from the unit below until
-# wave 2 resolves the duplication.  Nothing under deps/ is compiled here; deps/ is an include-only
-# snapshot the folder keeps beside its sources.
+# wave 2 resolves the duplication.  Nothing under deps/ is compiled or on any include path here;
+# deps/ is an inert snapshot the folder keeps beside its sources.
 add_library(hs_qwen35_unit STATIC)
 
 file(GLOB _hs_qwen35_sources CONFIGURE_DEPENDS
@@ -31,14 +32,23 @@ if(NOT _hs_qwen35_sources)
 endif()
 target_sources(hs_qwen35_unit PRIVATE ${_hs_qwen35_sources})
 
+# The pinned llama.cpp tree supplies ggml.h and the CUDA kernel headers.  The parent must set it;
+# fail here with a clear message rather than configure against a missing tree.
+if(strata_llamacpp_SOURCE_DIR)
+  set(_hs_qwen35_llama_root "${strata_llamacpp_SOURCE_DIR}")
+elseif(_strata_llama_root)
+  set(_hs_qwen35_llama_root "${_strata_llama_root}")
+else()
+  message(FATAL_ERROR "Strata: arch/qwen35 needs the pinned llama.cpp tree.  The parent must set strata_llamacpp_SOURCE_DIR (or _strata_llama_root) before add_subdirectory(src/hyper/arch/qwen35).")
+endif()
+
 target_include_directories(hs_qwen35_unit PRIVATE
   ${CMAKE_SOURCE_DIR}/include
   ${CMAKE_SOURCE_DIR}/src
-  ${CMAKE_CURRENT_SOURCE_DIR}/deps/include
-  ${_strata_llama_root}/include
-  ${_strata_gg}/include
-  ${_strata_gg}/src
-  ${_strata_llama_root}/tools/mtmd
+  ${_hs_qwen35_llama_root}/include
+  ${_hs_qwen35_llama_root}/ggml/include
+  ${_hs_qwen35_llama_root}/ggml/src
+  ${_hs_qwen35_llama_root}/tools/mtmd
   ${_strata_gpu_include_directories})
 
 # Q6_K experts, the ssm_a/GGML lane the engine reads, the GDN MMA opt-in, and dev_env.cpp's card

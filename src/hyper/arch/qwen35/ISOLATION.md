@@ -6,19 +6,21 @@ a directory are relative to this folder.
 
 Summary: the family table, factory and CLI are trimmed to Qwen3.6. No include
 names another arch folder or another arch's unit header. Includes that leave the
-folder are the shared `strata/...` headers (resolved in `deps\include\`), the
-CUDA toolkit, the pinned llama.cpp tree, and one relative path into `deps\`.
-Every other-family name left is prose, except the `INKLING2_*` environment read.
+folder are the shared `strata/...` headers (resolved from the live include tree,
+not from `deps\`), the CUDA toolkit, the pinned llama.cpp tree, and one relative
+path into `deps\`. `deps\` is an inert snapshot: it is not compiled and it is
+not on any include path in the milestone build. Every other-family name left is
+prose, except the family-neutral `STRATA_*` environment read.
 
 ## 1. Includes that leave this folder
 
 | class | where it resolves |
 | --- | --- |
-| quoted `strata/...` | `deps\include\strata\...` |
-| `<strata/platform/cpu_relax.hpp>` | `deps\include\strata\platform\cpu_relax.hpp` |
+| quoted `strata/...` | the live include tree (not `deps\`) |
+| `<strata/platform/cpu_relax.hpp>` | the live include tree (not `deps\`) |
 | `ggml.h`, `ggml-cpu.h`, `gguf.h`, `llama.h`, `clip*.h`, `mtmd-*.h` | pinned llama.cpp checkout |
 | `common.cuh`, `mmq.cuh`, `mma.cuh`, `cp-async.cuh`, `fattn-*.cuh`, `quantize.cuh` | pinned llama.cpp checkout |
-| `deps/src/kernels/cuda/gdn_mma.cuh` | `gdn_mma_test.cu:5`, inside this folder's `deps\` |
+| `deps/src/kernels/cuda/gdn_mma.cuh` | `gdn_mma_test.cu:5`, a relative include into this folder's inert `deps\` snapshot |
 | `cuda_runtime.h`, `cuda_fp16.h`, `cuda.h`, `cublas_v2.h`, `mma.h` | CUDA toolkit |
 | standard library, Windows/POSIX | system |
 
@@ -41,19 +43,19 @@ handler and stores one atomic flag.
 
 | file | lines | kind |
 | --- | ---: | --- |
-| `engine.cpp` | 12 | comments, plus `getenv("INKLING2_STAGE_INFO")` at 8057, `INKLING2_STAGE_LOG` at 8105, `INKLING2_GROUP_MAX` at 8179 and 8183 |
+| `engine.cpp` | 12 | comments, plus `getenv("STRATA_STAGE_INFO")` at 8057, `STRATA_STAGE_LOG` at 8105, `STRATA_STAGE_GROUP_MAX` at 8179 and 8183 |
 | `engine.hpp` | 9 | comments, including the five `stage_*` counters at 1110-1114 |
 | `kernels.cu` | 7 | comments |
-| `mmq_nvfp4_halves.cu` | 5 | comments and `INKLING2_NVFP4_HALVES` |
+| `mmq_nvfp4_halves.cu` | 5 | comments and `STRATA_NVFP4_HALVES` |
 | `fattn.cu` | 2 | comments |
 | `main.cpp` | 2 | `--help` text for the Inkling-only flags `--attn-requant` and `--loop-bf16` |
-| `halves_policy.hpp`, `sink_attend_test.cu`, `vision.cpp` | 2 each | comments, and the projector case at `vision.cpp:97-98` |
+| `halves_policy.hpp`, `sink_attend_test.cu`, `vision.cpp` | 2 each | comments |
 | `fattn_test.cu`, `fdec128_test.cu`, `mmq.cu`, `subsystem_log.hpp` | 1 each | comments |
 
 What is gone: the other-unit `#include`s in `engine.cpp`, their enum members,
 registry rows, arch-string rows and factory cases, and the Qwen4 PLE include and
 calls in `main.cpp`. What remains is dead help text, dead comments and the
-`INKLING2_*` environment read.
+family-neutral `STRATA_*` environment read.
 
 ## 5. Libraries a build links
 
@@ -72,4 +74,5 @@ From this folder's `CMakeLists.txt` (inert until the parent adds it):
 | `mtmd`, `llama` | only with `STRATA_ENABLE_VISION` |
 
 The parent's current `hyper` target links the same set from its flat sources.
-The local include list adds `deps\include`; the parent still uses `include`.
+The local include list uses the live `include` tree; `deps\` is an inert
+snapshot and is not on the include path of any target.

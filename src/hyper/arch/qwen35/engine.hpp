@@ -121,7 +121,7 @@ struct Options {
     int expert_stage_min_share = 0; ///< --expert-stage-min-share: percent of the stage budget always usable (0: 25)
     int expert_cache = 1;         ///< STRATA_EXPERT_CACHE: 1 (v1, default) today's cache; 2 (v2) the
                                   ///< second-generation counters and code paths.  v2 changes no placement yet.
-    // Inkling 2 only: models of other families read neither, and ignore the two flags as they did before they existed.
+    // Not read by this family: this model uses neither flag, and ignores both as it did before they existed.
     std::string attn_requant;     ///< --attn-requant: its attention's six matrices quantized again to this type at
                                   ///< load, fewer bytes a token than the file's own; empty: the file's types
     bool loop_bf16 = false;       ///< --loop-bf16: its loop controllers' (lo, ld) matrices in BF16, not the file's
@@ -577,7 +577,7 @@ protected:
     /// done with the layer when this is called.  save_state() is this for every layer; read() calls it for a
     /// layer when the layer gets to a checkpoint, which is before the layers after it do.
     virtual void save_layer(int il, int64_t pos, uint8_t* dst) = 0;
-    /// Rows a token keeps of its own from one layer run to the next beside its rows of r_ (Inkling 2's residual
+    /// Rows a token keeps of its own from one layer run to the next beside its rows of r_ (its residual
     /// streams).  Where there are any, read() takes a group of calls through each layer run, in the order next_layer()
     /// gives, with the group's rows and these on the card.  carry_at() points the architecture's buffers of them at a
     /// call's: carry_rows() blocks of rows_ rows each from `at`, or back at its own with null.  The default is none,
@@ -636,7 +636,7 @@ protected:
     virtual int next_layer(int il) const { return il + 1; }
     /// How many layer runs a call makes: the base's is a run a layer.
     virtual int visits() const { return hi_ - lo_; }
-    /// How many times one call runs physical layer il: one for the base, three for a run of Inkling 2's core.
+    /// How many times one call runs physical layer il: one for the base, three when the model runs a core layer three times.
     /// The routed counters are bumped once per visit, so a core layer's counts are already three times a single-run
     /// layer's.  cold_weight is used only for the uncounted floor (used_raw()), so a cold start gives the core about
     /// three times the slot share without weighting the counted traffic a second time.  A ratio, not a floor: no
@@ -1105,11 +1105,11 @@ protected:
     std::vector<uint8_t*> stage_more_;            ///< the extra slices, a read's, freed at its end
     std::vector<int> stage_set_il_;               ///< per slice: the il whose list it holds, -1 for none
     std::vector<std::vector<int32_t>> stage_set_ahead_;
-    int stage_kept_ = 0, stage_recopy_ = 0;       ///< INKLING2_STAGE_INFO: a read's retained and re-copied rounds
-    int stage_copies_ = 0;                        ///< INKLING2_STAGE_INFO: a read's rounds copied into a slice
-    size_t stage_moved_ = 0;                      ///< INKLING2_STAGE_INFO: bytes of expert weights the read copied
-    std::vector<uint8_t> stage_seen_;             ///< INKLING2_STAGE_INFO: per layer, staged at least once this read
-    int stage_calls_ = 0, stage_groups_ = 0;      ///< INKLING2_STAGE_INFO: the last read's calls and groups
+    int stage_kept_ = 0, stage_recopy_ = 0;       ///< STRATA_STAGE_INFO: a read's retained and re-copied rounds
+    int stage_copies_ = 0;                        ///< STRATA_STAGE_INFO: a read's rounds copied into a slice
+    size_t stage_moved_ = 0;                      ///< STRATA_STAGE_INFO: bytes of expert weights the read copied
+    std::vector<uint8_t> stage_seen_;             ///< STRATA_STAGE_INFO: per layer, staged at least once this read
+    int stage_calls_ = 0, stage_groups_ = 0;      ///< STRATA_STAGE_INFO: the last read's calls and groups
     uint8_t* stage_base() const { return stage_at_ ? stage_at_ : stage_; }
     double ahead_ms_ = 0, route_ms_ = 0;          ///< what that layer's copy ahead took, and the card to its routing
     bool shared_ahead_ = false;                   ///< read() runs several calls: each copies ahead, whatever its size

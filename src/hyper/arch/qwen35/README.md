@@ -38,7 +38,7 @@ The unit's own files are `qwen35.cpp`, `qwen35.hpp`, `q35_scratch_arena.hpp`,
 Every file for Flint, Inkling 2 and Qwen4 was deleted: `flint.*`, `inkling2*`,
 `ink_kv_fmt_test.cu` and the 35 `qwen4*` files. In this copy the family table,
 the factory and the CLI are trimmed to Qwen3.6 as well. Shared comments, the
-`INKLING2_*` environment read and the Inkling-only `--help` text remain; they are
+`STRATA_*` environment read and the Inkling-only `--help` text remain; they are
 listed in `ISOLATION.md`.
 
 ## What remains shared

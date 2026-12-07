@@ -17,7 +17,7 @@ namespace strata::poly {
 void nvfp4_w4a8(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s);
 bool nvfp4_w4a8_fits(int64_t w_rows, int cc, size_t smpbo);
 bool nvfp4_w4a8_stream_k(int64_t w_rows, int cc);
-// mmq_nvfp4_halves.cu: the weights as halves on the FP16 tensor cores (INKLING2_NVFP4_HALVES, on for type 40 on
+// mmq_nvfp4_halves.cu: the weights as halves on the FP16 tensor cores (STRATA_NVFP4_HALVES, on for type 40 on
 // sm_86; elsewhere nvfp4_halves_takes says no and the LUT tiles above keep the type)
 void nvfp4_halves_mul(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
                       const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,

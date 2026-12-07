@@ -13,10 +13,10 @@ remains are comments and env names in shared files:
 
 | file | count | what |
 | --- | ---: | --- |
-| engine.cpp | 6 | `INKLING2_STAGE_INFO`, `INKLING2_STAGE_LOG`, `INKLING2_GROUP_MAX` reads and comments in shared staging code |
-| engine.hpp | 5 | `INKLING2_STAGE_INFO` member comments (1110-1114) |
-| vision.cpp | 2 | the `PROJECTOR_TYPE_INKLING2V` branch (97-98) |
-| mmq_nvfp4_halves.cu | 5 | `INKLING2_NVFP4_HALVES` |
+| engine.cpp | 6 | `STRATA_STAGE_INFO`, `STRATA_STAGE_LOG`, `STRATA_STAGE_GROUP_MAX` reads and comments in shared staging code |
+| engine.hpp | 5 | `STRATA_STAGE_INFO` member comments (1110-1114) |
+| vision.cpp | 0 | the `PROJECTOR_TYPE_INKLING2V` branch was deleted |
+| mmq_nvfp4_halves.cu | 5 | `STRATA_NVFP4_HALVES` |
 | kernels.cu | 8 | comments naming Flint and Qwen35 |
 | fattn.cu 2, fattn.hpp 1, fattn_test.cu 3, fdec128_test.cu 1, sink_attend_test.cu 2, mmq.cu 1 | 10 | comments only |
 | qwen4.hpp | 1 | comment naming `Qwen35`'s Block (189) |
@@ -39,8 +39,10 @@ this unit's own file.
 
 ### 2a. Project headers (`strata/...`)
 
-27 distinct headers, all present under `deps/include/strata`: `strata/hyper/
-kernels.hpp`, `strata/hyper/fwht.hpp`, `strata/kernels/native_mmvq.hpp`,
+27 distinct headers. The live `${CMAKE_SOURCE_DIR}/include` comes first on the
+unit's include path; the copy under `deps/include/strata` is a last-resort
+fallback and is never the authoritative one. The headers are
+`strata/hyper/kernels.hpp`, `strata/hyper/fwht.hpp`, `strata/kernels/native_mmvq.hpp`,
 `strata/kernels/gdn_mma*`, `strata/kernels/dp4a.hpp`,
 `strata/kernels/q8_1_finite.hpp`, the `strata/core/*` policies and the
 conversation headers, `strata/platform/*`, `strata/spec/*`, and
@@ -122,10 +124,11 @@ today.
 
 ## 6. deps scope
 
-`deps/` is a snapshot: 359 files, 4,949,772 bytes, split 163 under
-`deps/include/strata` and 196 under `deps/src`. It is not compiled from here.
-The 2 files above the first scaffold's 357 are `src/ngram/ple_reader.cpp` and its test, added on purpose.
+`deps/` is an inert snapshot: 359 files, 4,949,772 bytes, split 163 under
+`deps/include/strata` and 196 under `deps/src`. No file under it is compiled
+from here. The 2 files above the first scaffold's 357 are `src/ngram/ple_reader.cpp` and its test, added on purpose.
 
 The snapshot still carries the untrimmed shared tables, such as the family split
-rule and the arch string tables. A unit built from `deps/include` would read
-those, not the trimmed flat tree.
+rule and the arch string tables. It is not authoritative: `deps/include` is the
+last include directory, after the live `${CMAKE_SOURCE_DIR}/include`, so a unit
+built here reads the trimmed live headers first.

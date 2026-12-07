@@ -1,4 +1,5 @@
 // Per-engine GDN opt-in lifecycle, independent of the CUDA kernel implementation.
+// Test-only in this folder: gdn_mma_control_test.cpp is its sole includer; no engine TU needs it.
 #pragma once
 #include <cstdlib>
 namespace strata::poly {

@@ -94,8 +94,6 @@ std::unique_ptr<mtmd_image_preprocessor> make_preprocessor(clip_ctx* ctx) {
             return std::make_unique<mtmd_image_preprocessor_granite>(ctx);
         case PROJECTOR_TYPE_MUSE_GLIMMER:
             return std::make_unique<mtmd_image_preprocessor_muse_glimmer>(ctx);
-        case PROJECTOR_TYPE_INKLING2V:
-            return std::make_unique<mtmd_image_preprocessor_inkling2v>(ctx);
         default:
             return nullptr;
     }

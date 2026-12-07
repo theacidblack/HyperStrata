@@ -1107,11 +1107,11 @@ protected:
     std::vector<uint8_t*> stage_more_;            ///< the extra slices, a read's, freed at its end
     std::vector<int> stage_set_il_;               ///< per slice: the il whose list it holds, -1 for none
     std::vector<std::vector<int32_t>> stage_set_ahead_;
-    int stage_kept_ = 0, stage_recopy_ = 0;       ///< INKLING2_STAGE_INFO: a read's retained and re-copied rounds
-    int stage_copies_ = 0;                        ///< INKLING2_STAGE_INFO: a read's rounds copied into a slice
-    size_t stage_moved_ = 0;                      ///< INKLING2_STAGE_INFO: bytes of expert weights the read copied
-    std::vector<uint8_t> stage_seen_;             ///< INKLING2_STAGE_INFO: per layer, staged at least once this read
-    int stage_calls_ = 0, stage_groups_ = 0;      ///< INKLING2_STAGE_INFO: the last read's calls and groups
+    int stage_kept_ = 0, stage_recopy_ = 0;       ///< STRATA_STAGE_INFO: a read's retained and re-copied rounds
+    int stage_copies_ = 0;                        ///< STRATA_STAGE_INFO: a read's rounds copied into a slice
+    size_t stage_moved_ = 0;                      ///< STRATA_STAGE_INFO: bytes of expert weights the read copied
+    std::vector<uint8_t> stage_seen_;             ///< STRATA_STAGE_INFO: per layer, staged at least once this read
+    int stage_calls_ = 0, stage_groups_ = 0;      ///< STRATA_STAGE_INFO: the last read's calls and groups
     uint8_t* stage_base() const { return stage_at_ ? stage_at_ : stage_; }
     double ahead_ms_ = 0, route_ms_ = 0;          ///< what that layer's copy ahead took, and the card to its routing
     bool shared_ahead_ = false;                   ///< read() runs several calls: each copies ahead, whatever its size

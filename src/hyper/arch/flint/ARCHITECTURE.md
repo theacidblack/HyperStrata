@@ -153,7 +153,8 @@ Shipped host settings that shape a Flint run: `--window 1`, `--draft off`,
 with 7 guesses. Sampling lives in the config's `sampling` block.
 
 `flint.cpp` and `flint.hpp` read no environment variable. Shared code that can
-still affect a Flint run: the `INKLING2_*` staging knobs, `STRATA_POLY_STAGED_TILES`,
+still affect a Flint run: the `STRATA_STAGE_INFO`, `STRATA_STAGE_LOG` and
+`STRATA_STAGE_GROUP_MAX` staging knobs, `STRATA_POLY_STAGED_TILES`,
 `STRATA_FREEZE_EXPERTS`, `STRATA_POLICY_STATS` and `STRATA_CARD_ROUTING`. All are
 off by default.
 

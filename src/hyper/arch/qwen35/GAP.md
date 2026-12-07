@@ -24,13 +24,13 @@ changed; nothing was re-verified by a build.
 | --- | --- | --- | --- | --- | --- |
 | P1-1 | `main.cpp` called the Qwen4 PLE table. | fixed in this copy | no `qwen4` include or call remains in `main.cpp`; the three flags are gone. | none | - |
 | P1-2 | `engine.cpp` included and constructed the other three units. | fixed in this copy | `engine.cpp:1989` is `enum class Family { kQwen36 }`; one registry row, one factory case; no other-unit include. | none | - |
-| P1-3 | Inkling-only staging instrumentation is in the shared engine. | open | `engine.hpp:1110-1114` (`stage_*` counters); `engine.cpp:8057,8105,8179,8183` (`INKLING2_*`), plus comments. | Remove with the staging code when it is no longer wanted; it compiles. | L |
+| P1-3 | Staging instrumentation remains in the shared engine; its switches are now family-neutral. | open, renamed | `engine.hpp:1110-1114` (`stage_*` counters); `engine.cpp:8057,8105,8179,8183` (`STRATA_STAGE_*`), plus comments. | Remove with the staging code when it is no longer wanted; it compiles. | L |
 | P1-4 | Inkling-only CLI stays in `main.cpp`. | open | `--attn-requant` and `--loop-bf16` help at `main.cpp:2018`, `2022`. | Delete the help and parse lines when the flags go. | S |
 | P1-5 | `vision_registry.hpp` carried a row for every family. | fixed in this copy | the table now holds `qwen35moe` and `clover_moe` only. | none | - |
-| P1-6 | `vision.cpp` dispatches an Inkling projector case. | open | `vision.cpp:97-98` `case PROJECTOR_TYPE_INKLING2V` / `mtmd_image_preprocessor_inkling2v`. | Delete the case; the Qwen MLP/VL cases remain. | S |
+| P1-6 | `vision.cpp` dispatched an Inkling projector case. | fixed in this copy | no `PROJECTOR_TYPE_INKLING2V` case remains; the Qwen MLP/VL cases do. | none | - |
 | P1-7 | A relative include escaped the folder. | fixed in this copy | `gdn_mma_test.cu:5` now includes `deps/src/kernels/cuda/gdn_mma.cuh`, which exists here. | none | - |
 | P1-8 | The parent's `poly_gdn_mma_state_test` compiles all four units. | open (parent-side) | `dev\CMakeLists.txt` lists every unit's sources in that target. | Drop the non-Qwen source groups when the parent prunes. | S |
-| P1-9 | `engine.hpp` comments name the other families. | open | `engine.hpp:124,582,641,1110-1114,1372`. | Reword to Qwen3.6 or "an arch". | S |
+| P1-9 | `engine.hpp` comments named the other families. | fixed in this copy | the stage counters use `STRATA_STAGE_INFO`; the flag, carry-rows and visits comments are family-neutral. | none | - |
 
 ## P2 - cleanup
 
@@ -72,5 +72,6 @@ stays invisible to a build until the parent adds it.
   and `src/prefill/ggml_cuda_host.cu` copied here and wrapped, or the link fails (tried and reverted
   2026-12-07).
 - A load test with this container's model through `hyper_multi` passed (see `docs/MEMORY.md`).
-- Still open: `deps/` is not on the include path; `INKLING2_*` stage switches remain in the shared
-  stage path; the container `CMakeLists.txt` is not added by the parent yet.
+- `deps/` is an inert snapshot: not compiled and not on any include path in the milestone build.
+- The stage switches remain in the shared stage path under the neutral `STRATA_STAGE_*` names.
+- Still open: the container `CMakeLists.txt` is not added by the parent yet.

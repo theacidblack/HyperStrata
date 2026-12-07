@@ -2,7 +2,7 @@
 //
 // A card that holds every expert needs none of the cache's per-token work: no slot can be given away and no
 // expert can be on its way in.  These two predicates are that whole decision, kept out of engine.cpp so a host
-// test pins it with no card, no CUDA and no model (tests/host/resident_gate_test.cpp).
+// test pins it with no card, no CUDA and no model (tests/engines/flint/host/resident_gate_test.cpp).
 #pragma once
 
 namespace hyper {

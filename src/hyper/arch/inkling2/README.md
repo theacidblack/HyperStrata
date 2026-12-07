@@ -44,10 +44,9 @@ docs were updated.
 | `artifact/` | 3 | `gguf_reader.hpp`, `gguf_split.hpp`, `model_family.hpp` |
 | `shell/` | 1 | `prelude.hpp`, included by every generated wrapper |
 | `vision/` | 3 | `vision.cpp`, `vision.hpp`, `vision_registry.hpp` |
-| `tests/host/` | 5 | `conversations_test.cpp`, `guesses_test.cpp`, `meta_required_test.cpp`, `stage_copy_test.cpp`, `workers_test.cpp` |
-| `tests/kernels/` | 3 | `iq1_s_parity_test.cu`, `mmq_fallback_test.cu`, `quant_rows_test.cpp` |
-| `tests/model/` | 1 | `ink_kv_fmt_test.cu` |
-| `tests/tools/` | 3 | `expert_parity.cpp`, `draft_cpu_bench.cpp`, `gdn_mma_state_test.cpp` |
+| `tests/engines/inkling2/host/` | 1 | `meta_required_test.cpp` |
+| `tests/engines/inkling2/kernels/` | 3 | `iq1_s_parity_test.cu`, `mmq_fallback_test.cu`, `quant_rows_test.cpp` |
+| `tests/engines/inkling2/model/` | 1 | `ink_kv_fmt_test.cu` |
 
 ## What the unit owns
 
@@ -58,7 +57,7 @@ docs were updated.
 - the loop layout: slot and pass arithmetic, `next_layer`, `visits`, graph keys;
 - the DSpark drafter: `ds_open`, `ds_commit`, `ds_block`, `draft_step`, `DsLayer`;
 - the KV rules: q4_0 by default, q8_0 and fp16 opt-in;
-- `tests/model/ink_kv_fmt_test.cu`.
+- `tests/engines/inkling2/model/ink_kv_fmt_test.cu`.
 
 ## What was removed
 
@@ -69,8 +68,7 @@ docs were updated.
   `vision/vision_registry.hpp` holds the two Inkling 2 arch strings, and
   `runtime/main.cpp` opens as an Inkling 2 engine;
 - 19 files in wave 2 (2026-12-07) that nothing in the folder reached: three
-  orphan headers (`core/progress.hpp`, `kernels/bf16_bits.hpp`,
-  `kernels/fused_gr.hpp`), two test-only GDN files and one unregistered draft
+  orphan headers, two test-only GDN files and one unregistered draft
   test, and 13 kernel-test copies whose registered twin is the root
   `src/hyper/<name>`. `FILES.md` section 8 lists them with the evidence.
 

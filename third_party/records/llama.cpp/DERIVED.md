@@ -14,7 +14,7 @@ A file whose header names llama.cpp or ggml must be listed here;
 
 ## shared kernels and adapters
 
-- `src/kernels/bf16_bits_test.cpp`
+- `tests/kernels/bf16_bits_test.cpp`
 - `src/kernels/cpu/native_expert.cpp`
 - `src/kernels/cuda/dequant_bf16.cu`
 - `src/kernels/cuda/gdn_mma.cu`
@@ -55,10 +55,7 @@ A file whose header names llama.cpp or ggml must be listed here;
 - `src/hyper/arch/qwen4/model/qwen4_math.hpp`
 - `src/hyper/arch/qwen4/ple/qwen4_ple_block.hpp`
 - `src/hyper/arch/qwen4/qwen4.hpp`
-- `src/hyper/arch/qwen4/tests/kernels/fattn_test.cu`
-- `src/hyper/arch/qwen4/tests/kernels/iq1s_parity_test.cu`
-- `src/hyper/arch/qwen4/tests/kernels/mmq_tiles_test.cu`
-- `src/hyper/arch/qwen4/tests/kernels/sink_attend_test.cu`
+- `tests/engines/qwen4/kernels/iq1s_parity_test.cu`
 - `src/hyper/arch/qwen4/vision/vision.cpp`
 - `src/hyper/arch/qwen4/vision/vision.hpp`
 - `src/hyper/arch/qwen4/vision/vision_registry.hpp`
@@ -78,10 +75,7 @@ A file whose header names llama.cpp or ggml must be listed here;
 - `src/hyper/arch/qwen35/kernels/native_mmvq.cu`
 - `src/hyper/arch/qwen35/model/qwen35.cpp`
 - `src/hyper/arch/qwen35/qwen35.hpp`
-- `src/hyper/arch/qwen35/tests/attention/fattn_test.cu`
-- `src/hyper/arch/qwen35/tests/attention/sink_attend_test.cu`
-- `src/hyper/arch/qwen35/tests/kernels/mmq_gate_test.cpp`
-- `src/hyper/arch/qwen35/tests/kernels/mmq_tiles_test.cu`
+- `tests/engines/qwen35/kernels/mmq_gate_test.cpp`
 - `src/hyper/arch/qwen35/vision/vision.cpp`
 - `src/hyper/arch/qwen35/vision/vision.hpp`
 - `src/hyper/arch/qwen35/vision/vision_registry.hpp`
@@ -98,10 +92,7 @@ A file whose header names llama.cpp or ggml must be listed here;
 - `src/hyper/arch/inkling2/kernels/native_mmvq.cu`
 - `src/hyper/arch/inkling2/model/inkling2.cpp`
 - `src/hyper/arch/inkling2/model/inkling2.cu`
-- `src/hyper/arch/inkling2/tests/kernels/fattn_test.cu`
-- `src/hyper/arch/inkling2/tests/kernels/iq1_s_parity_test.cu`
-- `src/hyper/arch/inkling2/tests/kernels/mmq_tiles_test.cu`
-- `src/hyper/arch/inkling2/tests/kernels/sink_attend_test.cu`
+- `tests/engines/inkling2/kernels/iq1_s_parity_test.cu`
 - `src/hyper/arch/inkling2/vision/vision.cpp`
 - `src/hyper/arch/inkling2/vision/vision.hpp`
 - `src/hyper/arch/inkling2/vision/vision_registry.hpp`
@@ -111,11 +102,8 @@ A file whose header names llama.cpp or ggml must be listed here;
 - `src/hyper/arch/flint/experts/cpu_experts.hpp`
 - `src/hyper/arch/flint/kernels/iq_kernels.cu`
 - `src/hyper/arch/flint/kernels/native_mmvq.cu`
-- `src/hyper/arch/flint/tests/kernels/fattn_test.cu`
-- `src/hyper/arch/flint/tests/kernels/iq1s_parity_test.cpp`
-- `src/hyper/arch/flint/tests/kernels/mmq_tile_test.cpp`
-- `src/hyper/arch/flint/tests/kernels/mmq_tiles_test.cu`
-- `src/hyper/arch/flint/tests/kernels/sink_attend_test.cu`
+- `tests/engines/flint/kernels/iq1s_parity_test.cpp`
+- `tests/engines/flint/kernels/mmq_tile_test.cpp`
 - `src/hyper/arch/flint/vision/vision.cpp`
 - `src/hyper/arch/flint/vision/vision.hpp`
 - `src/hyper/arch/flint/vision/vision_registry.hpp`
@@ -143,18 +131,12 @@ A file whose header names llama.cpp or ggml must be listed here;
 - `include/hyper/prefill/moe_fused_iq.hpp`
 - `include/hyper/prefill/moe_mmq.hpp`
 - `include/hyper/spec/draft_policy.hpp`
-- `src/artifact/gguf_reader_test.cpp`
-- `src/hyper/fattn.cu`
-- `src/hyper/fattn.hpp`
-- `src/hyper/fattn_mma.cuh`
-- `src/hyper/fattn_test.cu`
+- `tests/artifact/gguf_reader_test.cpp`
+- `tests/oracle/fattn_test.cu`
 - `src/hyper/kernels.cu`
-- `src/hyper/mmq.cu`
-- `src/hyper/mmq.hpp`
-- `src/hyper/mmq_nvfp4.cu`
-- `src/hyper/mmq_tiles_test.cu`
+- `tests/oracle/mmq_tiles_test.cu`
 - `src/hyper/shell/prelude.hpp`
-- `src/hyper/sink_attend_test.cu`
+- `tests/oracle/sink_attend_test.cu`
 - `tests/arch/vision_registry_test.cpp`
 - `tests/core/qwen4_hc_math_test.cpp`
 - `tests/core/qwen4_mtp_test.cpp`

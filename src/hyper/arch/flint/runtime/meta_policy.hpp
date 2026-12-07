@@ -3,7 +3,7 @@
 // add_bos_token.  Each is either present and honoured, or the file is refused by name (or, where the semantics live
 // in the tokenizer pack, the value is printed once so a mismatch is visible).
 //
-// Pure host functions over a key lookup, so tests/host/meta_policy_test.cpp builds the metadata map by hand and
+// Pure host functions over a key lookup, so tests/engines/flint/host/meta_policy_test.cpp builds the metadata map by hand and
 // needs no file and no card.  The loader (model/flint.cpp) and the CLI (runtime/main.cpp) are the only callers.
 #pragma once
 

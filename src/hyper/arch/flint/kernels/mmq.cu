@@ -110,7 +110,7 @@ bool Mmq::fits(int type, int64_t w_rows, int64_t w_cols) {
     return tile_J_on(type, w_rows, w_cols, dev.cc, dev.smpbo) != 0;
 }
 
-// The same test with caller-supplied card facts, so a host test can pin the 0 that would abort (tests/kernels/
+// The same test with caller-supplied card facts, so a host test can pin the 0 that would abort (tests/engines/flint/kernels/
 // mmq_tile_test.cpp).  NVFP4 is not covered here: its FP4, halves and W4A8 routes answer in fits().
 int Mmq::tile_J(int type, int64_t w_rows, int64_t w_cols, int cc, size_t smpbo) {
     switch ((ggml_type) type) {

@@ -44,7 +44,7 @@ resolved from the lane, one row per GPU, in `include/hyper/core/gpu_tier.hpp`:
 The portable tier implements all three KV formats, q4_0, q8_0 and fp16, on every lane; a lane
 below a floor is never asked for a kernel it cannot run, and the engine never fails for lack of
 one. `HYPER_KERNEL_TIER=off` pins the portable tier on every lane for an A/B or a rollback.
-`src/core/gpu_tier_test.cpp` walks every lane and every option combination and fails if one is
+`tests/core/gpu_tier_test.cpp` walks every lane and every option combination and fails if one is
 left without an implementation; it needs no GPU, so it runs on Windows and Linux alike.
 
 

@@ -57,7 +57,7 @@ requires. NVFP4 stays compiled on every arch (RTX 50-series users).
 | NVFP4 | 40 | FP4 |
 | Q2_0 | 42 | low-bit |
 
-Parity: PENDING. The table test (`tests/kernels/quant_rows_test.cpp`) proves
+Parity: PENDING. The table test (`tests/engines/qwen4/kernels/quant_rows_test.cpp`) proves
 dispatch and byte sizes, not arithmetic.
 
 The roles read one list each, so the coverage is exact and a drifted list fails the

@@ -2630,7 +2630,7 @@ int main(int argc, char** argv) {
         if (eos.empty()) {
             // No --eos-ids: the GGUF's three stop ids are the whole set.  None at all is refused by name here,
             // before generation, not a reply that never stops; one or more are printed once with the keys they came
-            // from (runtime/meta_policy.hpp, pinned by tests/host/meta_policy_test.cpp).
+            // from (runtime/meta_policy.hpp, pinned by tests/engines/flint/host/meta_policy_test.cpp).
             const hyper::MetaGet meta = [&](const std::string& k) { return engine.meta_value(k); };
             eos = hyper::meta_policy::stop_ids_from(meta).ids;
         }

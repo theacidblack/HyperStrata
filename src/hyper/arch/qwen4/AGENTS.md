@@ -25,7 +25,7 @@ The unit owns:
 | fused GDN step | `gdn/qwen4_gdn.cu`, `gdn/qwen4_gdn.hpp` |
 | MTP packaging | `drafter/qwen4_mtp.cu`, `drafter/qwen4_mtp.hpp` |
 | shared expert, profiler, replay | `experts/qwen4_shexp.cu`, `experts/qwen4_shexp.hpp`, `model/qwen4_profile.cpp`, `model/qwen4_profile.hpp`, `model/qwen4_replay.hpp` |
-| tests | the four `qwen4_*_test.cu` plus the two header-only host tests under `tests/model/`, the three quant tests under `tests/kernels/`, and the host and tool tests under `tests/host/` and `tests/tools/` |
+| tests | the four `qwen4_*_test.cu` plus the two header-only host tests under `tests/engines/qwen4/model/`, the three quant tests under `tests/engines/qwen4/kernels/`, and the host and tool tests under `tests/engines/qwen4/host/` and `tests/engines/qwen4/tools/` |
 
 Rules:
 
@@ -231,7 +231,7 @@ its published-file survey are the only places a type is declared supported.
 - A 35B file that must be requantized to BF16 at load is REFUSED for the user, not
   "converted" (`SUPPORT.md`, the requant/refusal table). Say so; do not count it as
   coverage.
-- Dispatch rows and byte sizes are proven by `tests/kernels/quant_rows_test.cpp`;
+- Dispatch rows and byte sizes are proven by `tests/engines/qwen4/kernels/quant_rows_test.cpp`;
   arithmetic parity is PENDING (`SUPPORT.md`).
 
 ## 11. Docs duty

@@ -32,10 +32,9 @@ name.
 | `core/` | 15 | host headers: geometry, device, lane and tier, batch, quota, guard |
 | `spec/` | 2 | the drafter policy and suffix drafter interfaces |
 | `shell/` | 1 | `prelude.hpp`, the header every generated wrapper includes |
-| `tests/host/` | 2 | host-only rule tests |
-| `tests/kernels/` | 3 | kernel rule tests |
-| `tests/model/` | 1 | this unit's arena test |
-| `tests/attention/` | 0 | emptied by wave 2; the folder is kept |
+| `tests/engines/qwen35/host/` | 2 | host-only rule tests |
+| `tests/engines/qwen35/kernels/` | 3 | kernel rule tests |
+| `tests/engines/qwen35/model/` | 1 | this unit's arena test |
 
 `BUILD.txt` lists the 24 compiled sources. It is the authoritative source list
 and it matches the 24 generated wrappers in `src/hyper/shell/gen/qwen35/`. There
@@ -47,8 +46,8 @@ is no `CMakeLists.txt` in this folder; the parent builds the wrappers.
 | --- | --- | --- |
 | `qwen35.hpp` | unit header, public face | `model/qwen35.cpp:3`, `runtime/engine.cpp:12` |
 | `model/qwen35.cpp` | unit source | the unit target |
-| `model/q35_scratch_arena.hpp` | per-token scratch arena | `model/qwen35.cpp:5`, `tests/model/q35_scratch_arena_test.cpp` |
-| `model/metadata_gates.hpp` | the metadata keys that decide a run: declared context, absent nextn, the draft-only file shape, absent rope width, missing token table, stop ids | `model/qwen35.cpp:6`, `runtime/engine.cpp`, `runtime/main.cpp`, `tests/host/metadata_gates_test.cpp`, `tests/host/draft_file_gate_test.cpp` |
+| `model/q35_scratch_arena.hpp` | per-token scratch arena | `model/qwen35.cpp:5`, `tests/engines/qwen35/model/q35_scratch_arena_test.cpp` |
+| `model/metadata_gates.hpp` | the metadata keys that decide a run: declared context, absent nextn, the draft-only file shape, absent rope width, missing token table, stop ids | `model/qwen35.cpp:6`, `runtime/engine.cpp`, `runtime/main.cpp`, `tests/engines/qwen35/host/metadata_gates_test.cpp`, `tests/engines/qwen35/host/draft_file_gate_test.cpp` |
 | `model/gdn_mma_control.hpp` | GDN MMA opt-in control | `qwen35.hpp:11` |
 | `kernels/gdn_mma.hpp` | the GDN MMA args and adapter declarations, carried here instead of the shared `hyper/kernels/gdn_mma.hpp` | `model/qwen35.cpp` under `HYPER_GDN_MMA`, `kernels/kernels.cu` |
 | `kernels/gdn_mma.cu` | the GDN MMA kernel and its host adapter: this engine's own copy | `BUILD.txt` (cu group) |
@@ -141,23 +140,9 @@ nothing here links them.
 | Inkling 2 | `inkling2.cpp`, `inkling2.cu`, `inkling2.hpp`, `inkling2_kernels.hpp`, `ink_kv_fmt_test.cu` |
 | Qwen4 | the 35 `qwen4*` files, including `qwen4_ple.*` and the four `qwen4_*_test.cu` |
 
-Wave 2 (2026-12-07) removed the files this engine cannot reach. Each row names
-the evidence that it is not live. Cross-engine note: the rows that name
-`arch/qwen4/` do so because that is where CMake's live copy of the same test
-sits; the path is the evidence, not a dependency.
-
-| deleted | evidence |
-| --- | --- |
-| `core/progress.hpp` | no include or call in the folder; the live copy is `include/hyper/core/progress.hpp` |
-| `kernels/bf16_bits.hpp` | no include in the folder; hyper-connection/Qwen4 code; live copy is `include/hyper/kernels/bf16_bits.hpp` |
-| `kernels/fused_gr.hpp` | no include in the folder; `FusedGrArgs` is hyper-connection work; live copy is `include/hyper/kernels/fused_gr.hpp` |
-| `tests/attention/attend_test.cu`, `fattn_test.cu`, `fdec128_test.cu`, `sink_attend_test.cu` | copies of registered tests: `hyper_attend_test`, `hyper_fattn_test`, `hyper_fdec128_test`, `hyper_sink_attend_test` compile `src/hyper/*.cu`, not these |
-| `tests/host/conversations_test.cpp`, `guesses_test.cpp`, `stage_copy_test.cpp`, `workers_test.cpp` | copies of registered tests; CMake compiles the `arch/qwen4/tests/host/` copies |
-| `tests/host/draft_cpu_bench.cpp`, `expert_parity.cpp` | copies of the manual tools CMake builds from `arch/qwen4/tests/tools/` |
-| `tests/kernels/fwht_test.cu`, `gemm_small_test.cu`, `kv_q8_test.cpp`, `mmq_tiles_test.cu`, `mxfp4_test.cu`, `norm_q8_test.cu`, `route_test.cu`, `store_rot_test.cu` | copies of registered tests; CMake compiles the `src/hyper/` copies |
-| `tests/model/draft_race_test.cpp`, `gdn_mma_state_test.cpp` | no `add_executable` or `add_test` names either file anywhere in `dev/CMakeLists.txt` |
-| `tests/model/gdn_mma_control_test.cpp` | copy of `src/hyper/gdn_mma_control_test.cpp`, which `hyper_gdn_mma_control_test` compiles |
-| `tests/model/gdn_mma_test.cu` | copy of `src/hyper/gdn_mma_test.cu`, compiled by `hyper_gdn_mma_test`; this copy also escaped the folder through `../../../../../kernels/cuda/` |
+Wave 2 (2026-12-07) removed the files this engine cannot reach: three orphan
+headers and the test, bench and tool copies whose registered twin lives
+elsewhere.
 
 ## 6. Shared engine sources present
 
@@ -184,16 +169,16 @@ flat `src/hyper/` copies remain only for the tests that CMake still builds there
 
 | file | owner | CMake executable |
 | --- | --- | --- |
-| `tests/model/q35_scratch_arena_test.cpp` | this unit | `hyper_q35_scratch_arena_test` |
-| `tests/host/metadata_gates_test.cpp` | this unit | `qwen35_meta_test` |
-| `tests/host/draft_file_gate_test.cpp` | this unit | `qwen35_draft_file_gate_test` |
-| `tests/kernels/quant_rows_test.cpp` | this unit | `qwen35_quant_rows_test` |
-| `tests/kernels/mmq_gate_test.cpp` | this unit | `qwen35_mmq_gate_test` |
-| `tests/kernels/iq1_s_test.cu` | this unit | `qwen35_iq1_s_test` |
+| `tests/engines/qwen35/model/q35_scratch_arena_test.cpp` | this unit | `hyper_q35_scratch_arena_test` |
+| `tests/engines/qwen35/host/metadata_gates_test.cpp` | this unit | `qwen35_meta_test` |
+| `tests/engines/qwen35/host/draft_file_gate_test.cpp` | this unit | `qwen35_draft_file_gate_test` |
+| `tests/engines/qwen35/kernels/quant_rows_test.cpp` | this unit | `qwen35_quant_rows_test` |
+| `tests/engines/qwen35/kernels/mmq_gate_test.cpp` | this unit | `qwen35_mmq_gate_test` |
+| `tests/engines/qwen35/kernels/iq1_s_test.cu` | this unit | `qwen35_iq1_s_test` |
 
 This container has no manual, bench or tools folder. The only bench and the only
 tool this engine had were copies of the ones CMake builds from
-`arch/qwen4/tests/tools/` (cross-engine note: the path is the live copy, not a
+`tests/engines/qwen4/tools/` (cross-engine note: the path is the live copy, not a
 dependency).
 
 ## 8. Notes

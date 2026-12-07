@@ -42,7 +42,7 @@ are still the owner's step (`TODO.md` W0); a build is not blocked by this folder
 | # | gap | status | evidence | fix | size |
 | --- | --- | --- | --- | --- | --- |
 | P2-1 | Other-unit files sat at the root. | fixed | the other units' files were deleted; the five `gdn_mma*` files stayed as shared kernel support. | none | - |
-| P2-2 | Uncompiled test and bench copies sat here. | fixed 2026-12-07 | 22 copies cut; 3 manual tools remain (`tests/bench/draft_cpu_bench.cpp`, `tests/manual/expert_parity.cpp`, `tests/manual/gdn_mma_state_test.cpp`). Evidence in `FILES.md` section 2. | none | - |
+| P2-2 | Uncompiled test and bench copies sat here. | fixed 2026-12-07 | 22 copies cut; no bench or manual tool copy remains. | none | - |
 | P2-3 | `deps/src` carried test `main(` definitions. | closed | deps snapshot deleted. | none | - |
 | P2-4 | Two docs said the move had not happened. | fixed | `AGENTS.md` and `ARCHITECTURE.md` describe the trimmed folder. | none | - |
 | P2-5 | `ARCHITECTURE.md` paths were the flat tree's. | fixed | paths are relative to this folder. | none | - |

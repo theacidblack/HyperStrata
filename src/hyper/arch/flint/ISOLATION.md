@@ -36,12 +36,10 @@ handler. It stores one atomic flag.
 
 ## 3. Definitions of `main(`
 
-Nine: the engine entry point at `runtime/main.cpp`, five test sources a root target
-names (`tests/host/meta_policy_test.cpp`, `tests/host/resident_gate_test.cpp`,
-`tests/kernels/quant_rows_test.cpp`, `tests/kernels/mmq_tile_test.cpp`,
-`tests/kernels/iq1s_parity_test.cpp`), and the three manual tools
-(`tests/bench/draft_cpu_bench.cpp`, `tests/manual/expert_parity.cpp`,
-`tests/manual/gdn_mma_state_test.cpp`).
+Six: the engine entry point at `runtime/main.cpp` and five test sources a root target
+names (`tests/engines/flint/host/meta_policy_test.cpp`, `tests/engines/flint/host/resident_gate_test.cpp`,
+`tests/engines/flint/kernels/quant_rows_test.cpp`, `tests/engines/flint/kernels/mmq_tile_test.cpp`,
+`tests/engines/flint/kernels/iq1s_parity_test.cpp`).
 
 ## 4. Other-family names that remain
 

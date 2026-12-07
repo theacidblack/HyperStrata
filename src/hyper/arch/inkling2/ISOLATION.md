@@ -63,7 +63,7 @@ still lives in shared files.
 | `hyper/core/*` | tail_policy, batch_rows, family_split, hold_quota, window_budget, expert_policy, expert_prefetch, conversation_file, conversation_memory, device, gpu_lane, gpu_tier, batch_finish, logit_guard |
 | `hyper/platform/*` | memory.hpp, utf8_path.hpp, cpu_relax.hpp |
 | `hyper/spec/*` | draft_policy.hpp, suffix_drafter.hpp |
-| `hyper/artifact/gguf_reader.hpp` | `tests/tools/expert_parity.cpp`, `runtime/runtime.hpp` |
+| `hyper/artifact/gguf_reader.hpp` | `runtime/runtime.hpp` |
 
 Every one of them is found in the live `include/hyper` tree. They resolve there
 today; the self-contained pass copies them into this folder and then the list
@@ -89,7 +89,7 @@ host and not to any engine (`shell/gen/inkling2/w_kernels.cu` shows the shape).
   it re-exports `kernels::gdn_mma_available` and declares `gdn_mma_step`.
   `kernels/kernels.cu` includes it, but `gdn_mma_step` (`kernels.cu:4389`) has no
   caller here. The registered GDN test at the root
-  (`src/hyper/gdn_mma_test.cu`) is the one that carries the
+  (`tests/oracle/gdn_mma_test.cu`) is the one that carries the
   `kernels/cuda/gdn_mma.cuh` include; no test here reaches out of the folder.
 - There is no `fattn.hpp` in this folder and no test here includes one; the
   files that did (`fattn_test.cu`, `fdec128_test.cu`) were duplicates of the

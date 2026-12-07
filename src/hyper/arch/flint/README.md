@@ -55,7 +55,7 @@ llama.cpp import and the CUDA toolkit; `ISOLATION.md` says exactly which.
 | `core/` | the host policy headers the frame reads |
 | `experts/`, `cache/`, `drafter/`, `platform/`, `vision/`, `spec/` | the expert, conversation-store, drafter, device/memory, vision and spec modules |
 | `shell/` | `prelude.hpp`, the one header every generated wrapper includes first |
-| `tests/host/`, `tests/kernels/`, `tests/bench/`, `tests/manual/` | 8 files: 5 named by a root target, 3 manual tools |
+| `tests/engines/flint/host/`, `tests/engines/flint/kernels/` | 5 files, all named by a root target |
 | `flint.hpp` | the unit's header, at the folder root |
 | `BUILD.txt` | the 23 sources the parent compiles |
 | `AGENTS.md` | container rules |
@@ -70,8 +70,8 @@ llama.cpp import and the CUDA toolkit; `ISOLATION.md` says exactly which.
 | `TODO.md` | open work with owner tags |
 
 The unit's own files are `model/flint.cpp` and `flint.hpp`. There is no dedicated Flint
-unit test; `tests/host/meta_policy_test.cpp` pins this unit's four metadata rules and
-needs no card, and `tests/kernels/iq1s_parity_test.cpp` needs a card.
+unit test; `tests/engines/flint/host/meta_policy_test.cpp` pins this unit's four metadata rules and
+needs no card, and `tests/engines/flint/kernels/iq1s_parity_test.cpp` needs a card.
 
 ## The docs
 
@@ -97,12 +97,10 @@ that used to sit at this folder's root. The per-family list is in `FILES.md`
 section 2; the names are kept there because a file inventory has to say what is
 no longer on disk.
 
-Cut 2026-12-07: 22 files no build and no test reached. Three headers
-(`core/progress.hpp`, `kernels/bf16_bits.hpp`, `kernels/gdn_mma_control.hpp`), six
+Cut 2026-12-07: 22 files no build and no test reached. Three headers, six
 host-test copies, and the thirteen kernel-test copies. Each one duplicated a file
-that a root target already compiles, or was included by nothing. The list and the
-evidence are in `FILES.md` section 2. The folder keeps 107 files, 96 of them
-source or header, 93 of those reachable from the build.
+that a root target already compiles, or was included by nothing. The folder keeps
+107 files, 96 of them source or header, 93 of those reachable from the build.
 
 ## What remains shared
 

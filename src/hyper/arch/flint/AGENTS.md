@@ -22,9 +22,9 @@ Flint 40B-A2.5B, GGUF arch string `flint`.
   `save_layer()`, `load_extra()`, `save_card_rows()`, `load_card_rows()`.
 - Its flags, constants and defaults: `opt_.kv_format`, `opt_.kv_rotate`,
   `opt_.max_context`, and the file's constants.
-- Its tests: none are dedicated to the model. `tests/host/meta_policy_test.cpp` pins
+- Its tests: none are dedicated to the model. `tests/engines/flint/host/meta_policy_test.cpp` pins
   the four metadata rules this unit enforces (no card);
-  `tests/kernels/iq1s_parity_test.cpp` is the hardware check (needs a card, skips 77).
+  `tests/engines/flint/kernels/iq1s_parity_test.cpp` is the hardware check (needs a card, skips 77).
 
 It does not own the shared primitives (kernels, platform, GGUF reader,
 conversation store, protocol), the expert cache, or the host frame.
@@ -235,7 +235,7 @@ done twice becomes a runbook (`docs/RUNBOOKS.md`).
 ## 13. Code quality and structure
 
 - Module names are fixed by `src/hyper/README.md`: `runtime/`, `model/`,
-  `kernels/`, `platform/`, `tests/`, plus `attention/`, `experts/`, `cache/`,
+  `kernels/`, `platform/`, plus `attention/`, `experts/`, `cache/`,
   `drafter/`, `vision/` when the model has them. No synonyms.
 - One responsibility a file. A file that gains a second one is split in the same
   change. `runtime/engine.cpp` (about 471 KiB) is already the frame; do not grow

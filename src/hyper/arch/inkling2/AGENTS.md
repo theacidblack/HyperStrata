@@ -20,7 +20,7 @@ The unit owns, for the Inkling 2 family only:
 - the DSpark drafter: `ds_open`, `ds_commit`, `ds_block`, `draft_step`, `DsLayer`;
 - the loop layout: slot and pass arithmetic, `next_layer`, `visits`, graph keys;
 - the KV rules: q4_0 by default, q8_0 and fp16 opt-in;
-- `tests/model/ink_kv_fmt_test.cu`.
+- `tests/engines/inkling2/model/ink_kv_fmt_test.cu`.
 
 Two arch strings map here: `inkling2`, the root layout, and `inkling2_loop`, the
 24-layer loop layout. `Family::kInkling2` covers both; the unit tells them apart
@@ -59,7 +59,7 @@ by `general.architecture` (`root_layout_`, `model/inkling2.cpp` 62-73).
   read q4_0 rows in registers, so another `--kv` is refused, not turned off
   (`model/inkling2.cpp` 55-59).
 - One KV row is the format's bytes plus its scales: q4_0 half-width nibbles,
-  q8_0 one code a value, fp16 halves only. `tests/model/ink_kv_fmt_test.cu` pins the three
+  q8_0 one code a value, fp16 halves only. `tests/engines/inkling2/model/ink_kv_fmt_test.cu` pins the three
   lanes.
 
 ## 4. Performance protocol
@@ -73,15 +73,15 @@ by `general.architecture` (`root_layout_`, `model/inkling2.cpp` 62-73).
 
 ## 5. Tests
 
-- `hyper_ink_kv_fmt_test` (`tests/model/ink_kv_fmt_test.cu`, `add_test` in the parent
+- `hyper_ink_kv_fmt_test` (`tests/engines/inkling2/model/ink_kv_fmt_test.cu`, `add_test` in the parent
   CMakeLists at 2279). Writes the same K and V into q4_0, q8_0 and fp16 caches
   and checks each lane against a host reference. Needs a card; exits 77 without
   one.
-- `inkling2_quant_rows_test` (`tests/kernels/quant_rows_test.cpp`),
-  `inkling2_iq1_s_parity_test` (`tests/kernels/iq1_s_parity_test.cu`) and
-  `inkling2_mmq_fallback_test` (`tests/kernels/mmq_fallback_test.cu`): the parent
+- `inkling2_quant_rows_test` (`tests/engines/inkling2/kernels/quant_rows_test.cpp`),
+  `inkling2_iq1_s_parity_test` (`tests/engines/inkling2/kernels/iq1_s_parity_test.cu`) and
+  `inkling2_mmq_fallback_test` (`tests/engines/inkling2/kernels/mmq_fallback_test.cu`): the parent
   registers all three from this folder's paths (`dev/CMakeLists.txt` 2286-2360).
-- `inkling2_meta_test` (`tests/host/meta_required_test.cpp`,
+- `inkling2_meta_test` (`tests/engines/inkling2/host/meta_required_test.cpp`,
   `dev/CMakeLists.txt:2369`): the required-metadata refusals.
 - `tests/arch/inkling2_loop_layout_test.py`: the loop layout is accepted, both
   arch strings register, and the three refusals fire.
@@ -89,7 +89,7 @@ by `general.architecture` (`root_layout_`, `model/inkling2.cpp` 62-73).
   `--mmproj` refusal for other arches.
 - `tests/arch/registry_parity_test.py`: the arch strings agree across engine,
   server and lab.
-- `src/core/family_split_test.cpp`: Inkling 2 runs on one card; an explicit
+- `tests/core/family_split_test.cpp`: Inkling 2 runs on one card; an explicit
   split is refused.
 - `serve/test_inkling.py`, `serve/test_vision_arch.py`,
   `serve/test_vision_inengine.py`: the template, the call format and the
@@ -161,7 +161,7 @@ The geometry a maintainer must not break:
   (`docs/models/inkling2.md:52-54`).
 - KV is per slot, never per layer (`alloc_caches`, `model/inkling2.cpp:341`). q4_0 is the
   default; q8_0 and fp16 are opt-in (this file, section 3; pinned by
-  `tests/model/ink_kv_fmt_test.cu`). DSpark reads q4_0 rows in registers, so another
+  `tests/engines/inkling2/model/ink_kv_fmt_test.cu`). DSpark reads q4_0 rows in registers, so another
   `--kv` is refused (`model/inkling2.cpp` 55-59).
 - Context in the file is 1,048,576; the engine ships 131072 and never lowers it
   (`docs/models/inkling2.md:270`; section 6 above).
@@ -225,7 +225,7 @@ log does not hold.
 ## 13. Code quality and structure
 
 - Keep the container skeleton and its fixed names: `runtime/`, `model/`,
-  `kernels/`, `platform/`, `tests/`, plus `attention/`, `experts/`, `cache/`,
+  `kernels/`, `platform/`, plus `attention/`, `experts/`, `cache/`,
   `drafter/`, `vision/` when the model has them (`../README.md:59-81`). No
   synonyms.
 - One responsibility per file. A file that gains a second one is split in the

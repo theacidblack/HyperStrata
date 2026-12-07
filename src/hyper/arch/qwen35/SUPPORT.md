@@ -55,7 +55,7 @@ dispatch writes nothing. Their decode is `native_mmvq`'s own kernel, not `iq_mmv
 IQ1_S (19) is on every list, including the grouped expert gate/up and down sets since
 2026-12-07; a load record on a real lane is still PENDING.
 
-`tests/kernels/quant_rows_test.cpp` walks every list: each native type's
+`tests/engines/qwen35/kernels/quant_rows_test.cpp` walks every list: each native type's
 `iq_row_bytes` equals `native_mmvq_weight_bytes`, every `is_iq` type has a row, every
 grouped type has a row and is in `is_iq`, every MMQ type is admitted by `Mmq::built`
 (the card-independent half of `Mmq::fits`), and the set of sized types (except BF16)
@@ -86,7 +86,7 @@ is exactly the native set.
 | NVFP4 | 40 | FP4 |
 | Q2_0 | 42 | low-bit |
 
-Parity: PENDING. The table test (`tests/kernels/quant_rows_test.cpp`) proves
+Parity: PENDING. The table test (`tests/engines/qwen35/kernels/quant_rows_test.cpp`) proves
 dispatch and byte sizes, not arithmetic.
 
 ## Requantized or refused
@@ -120,7 +120,7 @@ Audited 2026-12-07 (TODO.md W11 B). "Engine" is the binary in this folder; "serv
 | chat template | yes, `tokenizer.chat_template` | server: `serve/native_template.py:14-29` | the engine reads none. A missing or unparseable template falls back to the bundled `serve/chat_template.jinja` for this family (`serve/archs.py:90-101`), silently. Not yet "no per-model template in code". |
 | tokenizer | ids only: `eos`/`eot`/`eom` (`runtime/main.cpp:2623`), `mask` for Clover (`model/qwen35.cpp:108`) | engine | vocabulary, merges and `pre` are not read by the engine; text becomes ids through a pack built by `dev/tools/hyper_tokenizer.py:258-267`. A side file is required today. All of `eos`/`eot`/`eom` absent (and no `--eos-ids`) is now refused by name before generation; ids present are printed once (`model/metadata_gates.hpp` `gate_stops`). |
 | mmproj | `clip.vision.projection_dim`; the rest through llama.cpp's `clip_init` | engine, `vision/vision.cpp:177`, `:195` | `--mmproj FILE` is the projector, encoded on the CPU. The projector type comes from the vision registry, not from the file. |
-| draft / MTP head | `nextn_predict_layers` plus four `nextn.*` tensors in block `block_count-1` | engine, `runtime/engine.cpp` `load_shape`, `:4384-4391` | on by default where the block is present; absent prints "draft is off: `nextn_predict_layers` is absent" once at load, and `--draft-model`/`--batch-mtp` are refused by name (`gate_draft`). A separate head file works through `--draft-model`. A standalone draft/MTP GGUF (nextn tensors, no `blk.0.*` trunk) is recognised by shape: as `--model` it is refused by name ("this GGUF is a draft/MTP head, not a model ... load it with `--draft-model <file>`"); as `--draft-model` it is accepted when `nextn.eh_proj`/`.enorm`/`.hnorm` are present and refused naming the first that is missing (`gate_draft_file`, `tests/host/draft_file_gate_test.cpp`). |
+| draft / MTP head | `nextn_predict_layers` plus four `nextn.*` tensors in block `block_count-1` | engine, `runtime/engine.cpp` `load_shape`, `:4384-4391` | on by default where the block is present; absent prints "draft is off: `nextn_predict_layers` is absent" once at load, and `--draft-model`/`--batch-mtp` are refused by name (`gate_draft`). A separate head file works through `--draft-model`. A standalone draft/MTP GGUF (nextn tensors, no `blk.0.*` trunk) is recognised by shape: as `--model` it is refused by name ("this GGUF is a draft/MTP head, not a model ... load it with `--draft-model <file>`"); as `--draft-model` it is accepted when `nextn.eh_proj`/`.enorm`/`.hnorm` are present and refused naming the first that is missing (`gate_draft_file`, `tests/engines/qwen35/host/draft_file_gate_test.cpp`). |
 | generation config | `general.sampling.top_k`/`top_p`/`temp`: no; `context_length`: yes, at load | nobody for sampling; engine for `context_length` | sampling is the CLI's. `context_length` is now a ceiling on `--max-context`: a larger request is refused with both numbers, a smaller one is taken and the effective context is printed once (`model/metadata_gates.hpp` `gate_context`, `runtime/engine.cpp:1841`). |
 
 ## Lane coverage

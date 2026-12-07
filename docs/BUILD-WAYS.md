@@ -13,6 +13,17 @@ The lane value (`86` for an RTX 30 card, and so on) is in step 2 of [BUILD.md](B
 route below needs it. No route may lower the context below 131072; that is a run setting, not a
 build setting.
 
+## Which systems, and how they are tested
+
+Windows and Linux are equal products: both run the lab, both build the engine, and both run it.
+macOS is not architecturally blocked, but it has no engine today: the engine is CUDA only, so a
+Mac runs the lab and the lab refuses build, start, update and migrate with one sentence.
+
+The lab's Windows and Linux branches are tested on either host by injecting the host, so one
+machine checks both systems. A real Linux UI run is part of the release gate where a Linux
+machine is available: a Linux claim is never made from a Windows-only run. Linux-only helpers
+such as CPU-set splitting are covered by their own unit tests.
+
 ---
 
 ## Way 1 - the lab, on Windows

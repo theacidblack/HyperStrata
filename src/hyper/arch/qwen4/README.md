@@ -50,7 +50,7 @@ byte counts.
 | `artifact/` | the GGUF reader, split shards and the family row |
 | `spec/` | the draft policy and the suffix drafter |
 | `shell/` | the shared prelude the generated wrappers include |
-| `tests/model/`, `tests/kernels/`, `tests/host/`, `tests/tools/` | the 18 test, bench and parity files |
+| `tests/engines/qwen4/model/`, `tests/engines/qwen4/kernels/`, `tests/engines/qwen4/host/`, `tests/engines/qwen4/tools/` | the 18 test, bench and parity files |
 | `BUILD.txt` | the 35 compiled sources, in wrapper order |
 
 ## What the unit owns
@@ -62,10 +62,10 @@ byte counts.
   attention, the fused GDN step, MTP packaging, the shared-expert kernel, the
   GDN MMA kernel and the profiler;
 - block 40, the MTP block, which is not a trunk layer;
-- the four Qwen4 device tests (`tests/model/qwen4_gdn_test.cu`,
-  `tests/model/qwen4_attend_mask_test.cu`,
-  `tests/model/qwen4_attend_flash_test.cu`,
-  `tests/model/qwen4_kv_fmt_test.cu`), the header-only host tests, and the three
+- the four Qwen4 device tests (`tests/engines/qwen4/model/qwen4_gdn_test.cu`,
+  `tests/engines/qwen4/model/qwen4_attend_mask_test.cu`,
+  `tests/engines/qwen4/model/qwen4_attend_flash_test.cu`,
+  `tests/engines/qwen4/model/qwen4_kv_fmt_test.cu`), the header-only host tests, and the three
   per-engine quant tests.
 
 ## What was removed
@@ -149,6 +149,6 @@ A doc that names a deleted file, or a number no run produced, is a defect.
   `runtime/engine.hpp` names `HYPER_STAGE_INFO` rather than an arch-specific
   stage variable. The build links `mtmd`/`llama` when vision is on, but no
   picture run is recorded.
-- The two untargeted test files (`tests/tools/gdn_mma_state_test.cpp`,
-  `tests/host/draft_race_test.cpp`) still wait on an owner decision (W4).
+- The two untargeted test files (`tests/engines/qwen4/tools/gdn_mma_state_test.cpp`,
+  `tests/engines/qwen4/manual/draft_race_test.cpp`) still wait on an owner decision (W4).
 - `BENCH.md` has no binary or commit for this unit yet.

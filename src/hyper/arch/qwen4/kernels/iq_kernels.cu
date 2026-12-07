@@ -3511,7 +3511,7 @@ namespace {
 // Every type this file can size, as (id, values per block, bytes per block).  A type here and nowhere
 // else is intentional: 10 and 39 are sized for the router's own byte table and 30 for the BF16
 // embedding.  A type in is_iq() or in HYPER_FMT_FMTS without a row here is a wrong-byte read, and
-// tests/kernels/quant_rows_test.cpp fails on the drift.  Q6_K (14) is sized in every build because
+// tests/engines/qwen4/kernels/quant_rows_test.cpp fails on the drift.  Q6_K (14) is sized in every build because
 // the router keeps it native in every build (native_mmvq_weight_bytes); only its dequantizer and
 // its dot-product rows are opt-in with HYPER_Q6K_EXPERTS.
 #define HYPER_ROW_Q6K(M) M(14, 256, sizeof(block_q6_K))

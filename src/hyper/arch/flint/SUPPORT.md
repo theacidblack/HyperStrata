@@ -60,7 +60,7 @@ requires. NVFP4 stays compiled on every arch (RTX 50-series users).
 ## Dispatch roles
 
 One list per role lives in `kernels/quant_roles.hpp`, and every dispatch, size and slots
-function reads its own list. `tests/kernels/quant_rows_test.cpp` proves each entry point
+function reads its own list. `tests/engines/flint/kernels/quant_rows_test.cpp` proves each entry point
 against it. Before this change there were seven hand-kept lists plus a `dq_dispatch`
 default that wrote nothing.
 
@@ -87,9 +87,9 @@ throw `std::runtime_error` with the type id, the four dequant entries throw with
 kernel) for a non-native type instead of aborting. `dq_dispatch`'s device default traps; it
 is unreachable because every host entry gates on `is_iq()` / `embed_type_supported()`.
 
-Parity: PENDING. The table test (`tests/kernels/quant_rows_test.cpp`) proves
+Parity: PENDING. The table test (`tests/engines/flint/kernels/quant_rows_test.cpp`) proves
 dispatch and byte sizes, not arithmetic. IQ1_S (19) adds
-`tests/kernels/iq1s_parity_test.cpp`: every block value against a host reference
+`tests/engines/flint/kernels/iq1s_parity_test.cpp`: every block value against a host reference
 built from `block_iq1_s` / `iq1s_grid` / `IQ1S_DELTA`, and one dot against the
 dequantized values. Result PENDING until it runs on a lane.
 

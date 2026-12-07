@@ -16,7 +16,7 @@
 //                      own path in mmq.cu when HYPER_NVFP4 is on, so it is not in this list.
 //
 // A type in a grouped list (GU / D) must also be in HYPER_DQ_FMTS: native_expert_supported()
-// asks is_iq() for both types.  tests/kernels/quant_rows_test.cpp pins that and the row sizes.
+// asks is_iq() for both types.  tests/engines/qwen35/kernels/quant_rows_test.cpp pins that and the row sizes.
 #pragma once
 
 // The native matvec set.  It is the router's own kernels (2, 6, 8, 10, 11, 12, 13, 14, 20, 23,

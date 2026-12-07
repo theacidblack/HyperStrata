@@ -66,7 +66,6 @@ files, not a new layout. A module that means the same thing is always spelled th
       model/            the family unit: loader, geometry, trunk, family rules
       kernels/          the CUDA primitives this engine compiles
       platform/         device, GPU lane, host/device memory
-      tests/            every test, bench and parity tool
 
 The modules a model actually has keep fixed names too:
 
@@ -80,6 +79,10 @@ Anything else is an engine-specific subsystem and gets one directory named after
 subsystem (`hyper_connections/`, `ple/`, `gdn/`). There are no synonyms: `host/`, `frame/`,
 `matmul/`, `devlog/`, `conversation/` and `speculation/` do not name a place in this tree.
 Something that means runtime lives in `runtime/`.
+
+Everything that proves an engine, from a host gate to a hardware parity test, lives in
+`tests/engines/<arch>/` in the test tree, in the same module names as the engine. A container
+holds no test and no bench.
 
 A new arch copies the skeleton, fills `model/`, adds the optional modules its model needs, and
 lists its sources in `BUILD.txt`. The parent build needs no new structure.

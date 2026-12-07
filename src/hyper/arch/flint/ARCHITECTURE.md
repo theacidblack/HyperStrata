@@ -111,7 +111,7 @@ A card that holds every expert runs the cache direct: `start_swaps()` (see
 proved a complete set, `run()`/`step()` skip `settle_swaps()` + `follow()` while
 nothing is outside and nothing is on its way, and `card_moe()` stops comparing its
 slot table after the call that copied it. The decision is `runtime/resident_gate.hpp`,
-pinned by `tests/host/resident_gate_test.cpp`. The staging buffer is still allocated
+pinned by `tests/engines/flint/host/resident_gate_test.cpp`. The staging buffer is still allocated
 at load (TODO.md W14, OPEN).
 
 ## 5. Decode and prefill

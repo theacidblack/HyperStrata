@@ -6,13 +6,12 @@ here is guessed.
 108 files: 97 source and header files (21 `.cpp`, 10 `.cu`, 5 `.cuh`, 61
 `.hpp`), 10 Markdown docs and `BUILD.txt`. 23 of the 97 are compiled
 (`BUILD.txt`); 5 more are test sources a root `CMakeLists.txt` target names
-directly; 3 are manual tools no target compiles. There is no `CMakeLists.txt`
+directly. There is no `CMakeLists.txt`
 in this folder: the parent builds the generated wrappers under
 `src/hyper/shell/gen/flint/`.
 
 94 of the 97 source and header files are reachable from `BUILD.txt` plus
-`shell/prelude.hpp` and the five named tests. The three that are not are the
-manual tools in section 4.
+`shell/prelude.hpp` and the five named tests.
 
 ## Layout
 
@@ -31,7 +30,7 @@ manual tools in section 4.
 | `core/` | 15 | the host policy headers the frame reads |
 | `spec/` | 2 | `draft_policy.hpp`, `suffix_drafter.hpp` |
 | `shell/` | 1 | `prelude.hpp`, included by every generated wrapper |
-| `tests/` | 8 | see section 4 |
+| `tests/engines/flint/` | 5 | see section 4 |
 | root docs | 10 | `AGENTS.md`, `ARCHITECTURE.md`, `BENCH.md`, `FILES.md`, `GAP.md`, `ISOLATION.md`, `PROVENANCE.md`, `README.md`, `SUPPORT.md`, `TODO.md` |
 
 ## 1. Unit files (Flint)
@@ -42,7 +41,7 @@ manual tools in section 4.
 | `flint.hpp` | unit header | `model/flint.cpp`, `runtime/engine.cpp` |
 
 There is no dedicated Flint unit test in this folder. The closest is
-`tests/host/meta_policy_test.cpp`, which pins the four metadata rules this unit
+`tests/engines/flint/host/meta_policy_test.cpp`, which pins the four metadata rules this unit
 enforces, but it is a metadata test, not a model test.
 
 ## 2. Removed from this folder
@@ -67,15 +66,7 @@ The five `gdn_mma*` files stayed in `kernels/`: they carry no family prefix and 
 of the shared GDN MMA kernel path compiled from `kernels/kernels.cu` under
 `HYPER_GDN_MMA`. Flint's own model does not use GDN.
 
-Cut 2026-12-07 (this wave), because nothing in the build or the tests reached them:
-
-| file | why it went |
-| --- | --- |
-| `core/progress.hpp` | no file in this folder includes it; the shell's copy is `include/hyper/core/progress.hpp` |
-| `kernels/bf16_bits.hpp` | no file in this folder includes it; the shared kernels include `hyper/kernels/bf16_bits.hpp` |
-| `kernels/gdn_mma_control.hpp` | included only by `tests/host/gdn_mma_control_test.cpp`, which no target compiled |
-| `tests/host/{conversations,guesses,stage_copy,workers,gdn_mma_control,draft_race}_test.cpp` | copies of tests a root target compiles from `arch/qwen4/tests/host/` or `src/hyper/`; same fact, same basename (`draft_race_test.cpp` has no target anywhere, so it guarded nothing) |
-| `tests/kernels/{attend,fattn,fdec128,fwht,gdn_mma,gemm_small,kv_q8,mmq_tiles,mxfp4,norm_q8,route,sink_attend,store_rot}_test.*` | copies of the registered `src/hyper/*_test.*` targets, differing only in the file banner and the include path |
+Cut 2026-12-07 (this wave), because nothing in the build or the tests reached them.
 
 ## 3. Shared engine sources present
 
@@ -92,24 +83,16 @@ Cut 2026-12-07 (this wave), because nothing in the build or the tests reached th
 
 ## 4. Tests and tools present
 
-8 files. Five are compiled by a root `CMakeLists.txt` target that names this
+Five files, all compiled by a root `CMakeLists.txt` target that names this
 folder's path directly:
 
 | file | target |
 | --- | --- |
-| `tests/host/meta_policy_test.cpp` | `flint_meta_test` (host only, fast lane) |
-| `tests/host/resident_gate_test.cpp` | `flint_resident_gate_test` (host only, fast lane) |
-| `tests/kernels/quant_rows_test.cpp` | `flint_quant_rows_test` (compiles this engine's `iq_kernels.cu`, `native_mmvq.cu`, `verify_kernels.cu`) |
-| `tests/kernels/mmq_tile_test.cpp` | `flint_mmq_tile_test` (compiles this engine's `mmq*.cu`) |
-| `tests/kernels/iq1s_parity_test.cpp` | `flint_iq1s_parity_test` (needs a card, skips 77) |
-
-Three are manual tools no target compiles; they are kept on purpose:
-
-| file | what |
-| --- | --- |
-| `tests/bench/draft_cpu_bench.cpp` | what a CPU drafter would cost a window; the registered copy is `arch/qwen4/tests/tools/draft_cpu_bench.cpp` |
-| `tests/manual/expert_parity.cpp` | compare the expert path against a CPU reference |
-| `tests/manual/gdn_mma_state_test.cpp` | the GDN MMA state walk; Flint does not call GDN |
+| `tests/engines/flint/host/meta_policy_test.cpp` | `flint_meta_test` (host only, fast lane) |
+| `tests/engines/flint/host/resident_gate_test.cpp` | `flint_resident_gate_test` (host only, fast lane) |
+| `tests/engines/flint/kernels/quant_rows_test.cpp` | `flint_quant_rows_test` (compiles this engine's `iq_kernels.cu`, `native_mmvq.cu`, `verify_kernels.cu`) |
+| `tests/engines/flint/kernels/mmq_tile_test.cpp` | `flint_mmq_tile_test` (compiles this engine's `mmq*.cu`) |
+| `tests/engines/flint/kernels/iq1s_parity_test.cpp` | `flint_iq1s_parity_test` (needs a card, skips 77) |
 
 ## 5. Compiled sources
 

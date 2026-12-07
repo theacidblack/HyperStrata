@@ -48,7 +48,7 @@ changed; nothing was re-verified by a build.
 | P2-4 | `FILES.md` deps inventory omitted `src\ngram`. | closed | deps/ snapshot deleted from the container | - | - |
 | P2-5 | `README.md` described a build that did not exist. | fixed | says the parent builds the `BUILD.txt` wrappers and that there is no local `CMakeLists.txt`. | none | - |
 | P2-6 | 49 other-unit files sat at the root. | fixed | the three sibling engines' files are deleted; the unit files remain. | none | - |
-| P2-7 | 28 tests and benches sat at the root, none Qwen-only. | fixed 2026-12-07 (wave 2) | 6 tests remain under `tests/`; all six are wired. The 22 copies had a registered twin elsewhere or no target. | none | - |
+| P2-7 | 28 tests and benches sat at the root, none Qwen-only. | fixed 2026-12-07 (wave 2) | 6 tests remain under `tests/engines/qwen35/`; all six are wired. The 22 copies had a registered twin elsewhere or no target. | none | - |
 | P2-8 | `deps\src` carries test `main(` definitions. | closed | deps/ snapshot deleted from the container | - | M |
 
 ## What the trim settled
@@ -72,6 +72,6 @@ is still read under family-neutral names); it compiles and is not a build block.
 - The folder is 110 files / 2514975 bytes: 24 compiled sources, 6 wired tests,
   69 headers, 10 docs, `BUILD.txt`. No include leaves the folder except this
   folder, the pinned llama.cpp headers, the host conversation store and CUDA.
-- `tests/attention/` is empty and kept.
+- The six wired tests live under `tests/engines/qwen35/`.
 - Nothing in this container has been built, tested or loaded since the strip.
   A number stays PENDING until a run produces it.

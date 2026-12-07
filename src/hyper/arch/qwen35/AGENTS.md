@@ -226,7 +226,7 @@ them (section 9 here).
 
 - Module names are fixed by `../README.md`: `attention/`, `artifact/`, `cache/`,
   `core/`, `drafter/`, `experts/`, `kernels/`, `model/`, `platform/`, `runtime/`,
-  `shell/`, `spec/`, `tests/`, `vision/`.
+  `shell/`, `spec/`, `vision/`. Its tests live under `tests/engines/qwen35/`.
   A new file goes in one of them; an engine-specific subsystem gets its own
   directory named after it, never a synonym.
 - One responsibility per file. The three god files are a recorded exception with a

@@ -13,8 +13,8 @@ There is no `CMakeLists.txt` in this folder: the parent builds the engine as the
 `src/hyper/shell/gen/qwen4/`, and `BUILD.txt` is the authoritative source list.
 
 The 18 test and bench files are 16 registered against this folder, one manual
-tool with no target (`tests/tools/gdn_mma_state_test.cpp`) and one hand-run
-harness with no target (`tests/host/draft_race_test.cpp`).
+tool with no target (`tests/engines/qwen4/tools/gdn_mma_state_test.cpp`) and one hand-run
+harness with no target (`tests/engines/qwen4/manual/draft_race_test.cpp`).
 
 There is no `fattn*` file here. `kernels/mmq.hpp` is the full MMQ facade, not a
 forwarding stub.
@@ -242,28 +242,28 @@ forwarding stub.
 
 | path | bytes | role |
 | --- | ---: | --- |
-| `tests/model/qwen4_attend_mask_test.cu` | 22,838 | live: `qwen4_attend_mask_test` |
-| `tests/model/qwen4_attend_flash_test.cu` | 23,758 | live: `qwen4_attend_flash_test` |
-| `tests/model/qwen4_gdn_test.cu` | 23,959 | live: `qwen4_gdn_test` |
-| `tests/model/qwen4_kv_fmt_test.cu` | 18,973 | live: `qwen4_kv_fmt_test` |
-| `tests/model/qwen4_metadata_test.cpp` | 9,000 | live: `qwen4_meta_test` |
-| `tests/model/qwen4_route_card_test.cpp` | 8,355 | live: `qwen4_qwen4_route_card_test` |
-| `tests/kernels/quant_rows_test.cpp` | 7,142 | live: `qwen4_quant_rows_test` |
-| `tests/kernels/mmq_tile_test.cpp` | 2,855 | live: `qwen4_mmq_tile_test` |
-| `tests/kernels/iq1s_parity_test.cu` | 7,266 | live: `qwen4_iq1s_parity_test` |
-| `tests/host/conversations_test.cpp` | 25,410 | live: `glm_conversations_test` |
-| `tests/host/guesses_test.cpp` | 9,977 | live: `hyper_guesses_test` |
-| `tests/host/stage_copy_test.cpp` | 7,311 | live: `hyper_stream_stage_test` |
-| `tests/host/workers_test.cpp` | 1,543 | live: `hyper_workers_test` |
-| `tests/host/nextn_optional_test.cpp` | 3,668 | live: `qwen4_nextn_optional_test` |
-| `tests/tools/draft_cpu_bench.cpp` | 16,159 | live: `hyper_draft_cpu_bench` |
-| `tests/tools/expert_parity.cpp` | 16,760 | live: `hyper_expert_parity` |
-| `tests/tools/gdn_mma_state_test.cpp` | 4,791 | manual tool: takes a model and a prompt, no target |
-| `tests/host/draft_race_test.cpp` | 4,750 | hand-run harness: needs a model and a card, no target |
+| `tests/engines/qwen4/model/qwen4_attend_mask_test.cu` | 22,838 | live: `qwen4_attend_mask_test` |
+| `tests/engines/qwen4/model/qwen4_attend_flash_test.cu` | 23,758 | live: `qwen4_attend_flash_test` |
+| `tests/engines/qwen4/model/qwen4_gdn_test.cu` | 23,959 | live: `qwen4_gdn_test` |
+| `tests/engines/qwen4/model/qwen4_kv_fmt_test.cu` | 18,973 | live: `qwen4_kv_fmt_test` |
+| `tests/engines/qwen4/model/qwen4_metadata_test.cpp` | 9,000 | live: `qwen4_meta_test` |
+| `tests/engines/qwen4/model/qwen4_route_card_test.cpp` | 8,355 | live: `qwen4_qwen4_route_card_test` |
+| `tests/engines/qwen4/kernels/quant_rows_test.cpp` | 7,142 | live: `qwen4_quant_rows_test` |
+| `tests/engines/qwen4/kernels/mmq_tile_test.cpp` | 2,855 | live: `qwen4_mmq_tile_test` |
+| `tests/engines/qwen4/kernels/iq1s_parity_test.cu` | 7,266 | live: `qwen4_iq1s_parity_test` |
+| `tests/engines/qwen4/host/conversations_test.cpp` | 25,410 | live: `glm_conversations_test` |
+| `tests/engines/qwen4/host/guesses_test.cpp` | 9,977 | live: `hyper_guesses_test` |
+| `tests/engines/qwen4/host/stage_copy_test.cpp` | 7,311 | live: `hyper_stream_stage_test` |
+| `tests/engines/qwen4/host/workers_test.cpp` | 1,543 | live: `hyper_workers_test` |
+| `tests/engines/qwen4/host/nextn_optional_test.cpp` | 3,668 | live: `qwen4_nextn_optional_test` |
+| `tests/engines/qwen4/tools/draft_cpu_bench.cpp` | 16,159 | live: `hyper_draft_cpu_bench` |
+| `tests/engines/qwen4/tools/expert_parity.cpp` | 16,760 | live: `hyper_expert_parity` |
+| `tests/engines/qwen4/tools/gdn_mma_state_test.cpp` | 4,791 | manual tool: takes a model and a prompt, no target |
+| `tests/engines/qwen4/manual/draft_race_test.cpp` | 4,750 | hand-run harness: needs a model and a card, no target |
 
 16 live, 1 manual tool, 1 hand-run harness (18 total).
 
-`tests/host/guesses_test.cpp` links `src/spec/draft_policy.cpp`, which is outside
+`tests/engines/qwen4/host/guesses_test.cpp` links `src/spec/draft_policy.cpp`, which is outside
 this folder.
 
 ## Documents (10)
@@ -280,14 +280,6 @@ CMake target of its own.
 ## Removed in wave 2 (2026-12-07)
 
 18 files, 137,785 bytes, all provably unreachable from `BUILD.txt`, from this
-folder's include graph, from `dev/CMakeLists.txt` and from the test scripts:
-
-- 14 dead copies of tests the parent registers from flat `src/hyper/`:
-  `tests/kernels/attend_test.cu`, `fattn_test.cu`, `fdec128_test.cu`,
-  `fwht_test.cu`, `gdn_mma_test.cu`, `gemm_small_test.cu`, `kv_q8_test.cpp`,
-  `mmq_tiles_test.cu`, `mxfp4_test.cu`, `norm_q8_test.cu`, `route_test.cu`,
-  `sink_attend_test.cu`, `store_rot_test.cu`, and
-  `tests/host/gdn_mma_control_test.cpp`.
-- 4 headers nothing in the folder included any more:
-  `core/progress.hpp`, `kernels/bf16_bits.hpp`, `kernels/fused_gr.hpp`,
-  `kernels/gdn_mma_control.hpp`.
+folder's include graph, from `dev/CMakeLists.txt` and from the test scripts.
+Fourteen were dead test copies and four were headers nothing in the folder
+included any more.

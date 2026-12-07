@@ -533,7 +533,7 @@ The rule for a retry is the same as the workspace one: new hardware, a new upstr
   11. `stage_layer()` returns a slice key, not a layer index, and `stage_layers()` also sizes the staging buffer (`docs/ENGINE_UNITS.md`, trap 11).
   12. The 48 slots are not ordered by pass: slots 0-23 are pass 0, 24-35 pass 1, 36-47 pass 2. A copy that iterates `il` and `pass` in the wrong order writes a later pass into an earlier slot.
 - Tests that pin the unit:
-  - `hyper_ink_kv_fmt_test` (`src/hyper/arch/inkling2/tests/model/ink_kv_fmt_test.cu`) writes the same K/V into q4_0, q8_0 and fp16 caches and checks each lane against a host reference; it needs a card and exits 77 without one. It pins the three formats and the attention read, not the slot arithmetic.
+  - `hyper_ink_kv_fmt_test` (`tests/engines/inkling2/model/ink_kv_fmt_test.cu`) writes the same K/V into q4_0, q8_0 and fp16 caches and checks each lane against a host reference; it needs a card and exits 77 without one. It pins the three formats and the attention read, not the slot arithmetic.
   - `tests/arch/vision_registry_test.cpp` pins the `inkling2v` projector, the `--mmproj` refusal for other arches, and the help text naming `inkling2`.
   - `tests/arch/registry_parity_test.py` pins the six accepted arch strings, the legacy lab's `inkling2_loop` refusal, and the server projector.
   - `tests/speed/perf_model_test.py` carries the 40.0 t/s family target; it is a target, not a measurement.

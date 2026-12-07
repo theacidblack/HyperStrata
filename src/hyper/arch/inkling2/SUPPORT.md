@@ -64,9 +64,9 @@ zeros. The sets themselves are unchanged.
 | Q2_0 | 42 | low-bit |
 
 Parity: PENDING. `dq_q6_k` is newly instantiated in the default build and needs a
-numeric check; `tests/kernels/quant_rows_test.cpp` proves dispatch, not values.
+numeric check; `tests/engines/inkling2/kernels/quant_rows_test.cpp` proves dispatch, not values.
 IQ1_S (19): the dot and dequantizer are transcribed from llama.cpp
-`vec_dot_iq1_s_q8_1` / `dequantize_iq1_s` and `tests/kernels/iq1_s_parity_test.cu`
+`vec_dot_iq1_s_q8_1` / `dequantize_iq1_s` and `tests/engines/inkling2/kernels/iq1_s_parity_test.cu`
 cross-checks them against a host dot. The test is registered as
 `inkling2_iq1_s_parity_test` (`dev/CMakeLists.txt:2326-2341`) and has not been
 run on a card, so the row stays PENDING, not proven. Down projections: IQ1_S is
@@ -109,7 +109,7 @@ or without any of `tokenizer.ggml.eos/eot/eom_token_id` (and no `--eos-ids`) is
 refused by name (`model/inkling2.cpp:111-123`, `runtime/main.cpp:2630-2634`,
 helper `model/meta_defaults.hpp`). `<arch>.vocab_size` absent still uses the token
 table's width, and prints that once. Test: `inkling2_meta_test`
-(`tests/host/meta_required_test.cpp`, registered at `dev/CMakeLists.txt:2369`; no
+(`tests/engines/inkling2/host/meta_required_test.cpp`, registered at `dev/CMakeLists.txt:2369`; no
 run yet).
 
 ## Lane coverage

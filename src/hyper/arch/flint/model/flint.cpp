@@ -87,7 +87,7 @@ void Flint::load_geometry() {
 
     // Metadata whose default would be a different answer: rope scaling and the context bound are enforced or
     // refused here, and add_bos_token is read and printed once (the pack writes false).  The rules live in
-    // runtime/meta_policy.hpp so tests/host/meta_policy_test.cpp pins them without a file.
+    // runtime/meta_policy.hpp so tests/engines/flint/host/meta_policy_test.cpp pins them without a file.
     const MetaGet meta = [this](const std::string& k) { return gg_->get(k); };
     const std::string arch = arch_name();
     meta_policy::refuse_rope_scaling(meta, arch);

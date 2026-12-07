@@ -69,8 +69,7 @@ A doc that names a deleted file, or a number no run produced, is a defect.
 | `core/` | host headers: geometry, device, lane and tier, batch, quota, guard |
 | `spec/` | `draft_policy.hpp`, `suffix_drafter.hpp` |
 | `shell/` | `prelude.hpp`, included by every generated wrapper |
-| `tests/{host,kernels,model}/` | the 6 tests this engine still carries |
-| `tests/attention/` | empty since wave 2; the folder name is kept |
+| `tests/engines/qwen35/{host,kernels,model}/` | the 6 tests this engine still carries |
 | `BUILD.txt` | the 24 compiled sources, the authoritative list |
 | `AGENTS.md` | container rules |
 | `ARCHITECTURE.md` | load order, buffers, layer path |
@@ -80,7 +79,7 @@ A doc that names a deleted file, or a number no run produced, is a defect.
 | `README.md` | this file |
 
 The unit's own files are `model/qwen35.cpp`, `qwen35.hpp`,
-`model/q35_scratch_arena.hpp`, `tests/model/q35_scratch_arena_test.cpp`,
+`model/q35_scratch_arena.hpp`, `tests/engines/qwen35/model/q35_scratch_arena_test.cpp`,
 `model/gdn_mma_control.hpp`, `model/metadata_gates.hpp` and
 `kernels/gdn_mma.hpp`.
 
@@ -99,7 +98,8 @@ the factory and the CLI are trimmed to Qwen3.6 as well. Shared comments and the
 Wave 2 (2026-12-07) deleted 25 more files the engine cannot reach: three
 hyper-connection/progress headers and 22 test copies of tests CMake builds
 elsewhere or builds nowhere. `FILES.md` section 5 names each one with its
-evidence. `tests/attention/` is now empty.
+evidence. The six tests this engine carries now live under
+`tests/engines/qwen35/`.
 
 ## What remains shared
 

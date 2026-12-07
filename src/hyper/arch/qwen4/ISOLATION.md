@@ -76,7 +76,7 @@ removed functions; the unit reads its shape through `model/qwen4_layout.hpp`
 
 - One `extern "C"` definition: `runtime/main.cpp`, `stop_signal_handler(int)`.
 - 19 `main(` definitions: `runtime/main.cpp` is the engine, the other 18 are the
-  test, bench and tool files in `tests/`.
+  test, bench and tool files in `tests/engines/qwen4/`.
 
 ## 5. Libraries the engine's sources need
 

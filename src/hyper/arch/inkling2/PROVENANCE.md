@@ -56,6 +56,4 @@ The engine target `hyper_inkling2` compiles the 24 sources in `BUILD.txt`. Five
 test targets compile one file from this folder and are registered with `add_test`:
 `hyper_ink_kv_fmt_test`, `inkling2_quant_rows_test`,
 `inkling2_iq1_s_parity_test`, `inkling2_mmq_fallback_test` and
-`inkling2_meta_test`. The four `tests/host` copies and the three `tests/tools`
-programs have no registered target here (`FILES.md` section 5). A fork must add a
-test that fails on revert.
+`inkling2_meta_test`. A fork must add a test that fails on revert.

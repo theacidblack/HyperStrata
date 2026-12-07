@@ -46,7 +46,8 @@ that arch rather than to a feature you saw once.
 ### Modular layout
 
 Each arch owns a directory, and that directory holds everything the arch needs: its unit, its
-kernels, its KV and loader code, its flags and constants, and its tests. It builds as its own
+kernels, its KV and loader code, its flags and constants. Its tests live under
+`tests/engines/<arch>/`, sorted by the fact they protect. It builds as its own
 target inside `hyper.exe`. The shared layer holds host, registry, kernels that more than one unit
 calls, platform, the GGUF reader, the conversation store, vision and the protocol - nothing else.
 

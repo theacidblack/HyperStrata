@@ -36,8 +36,9 @@ Flint. They are not four models running through one shared model layer.
    `mmq*`, `fattn*` and `gdn_mma*` files are the kernel tests' inputs only, because every container
    compiles its own copies. There is no `core/` directory; each container carries its own host and
    registry.
-2. An arch directory owns its unit, its kernels, its KV rules, its loader, its flags, its tuning
-   constants and its tests. If a file is used by only one arch, it belongs to that arch.
+2. An arch directory owns its unit, its kernels, its KV rules, its loader, its flags and its tuning
+   constants. Its tests live under `tests/engines/<arch>/`. If a file is used by only one arch, it
+   belongs to that arch.
 3. Two doors only: the `Engine` virtual interface, and the registry row. Anything else that lets
    one arch see another is a defect, even if it compiles.
 4. Shared code never names an arch except in the registry row. No `if (arch == "...")` anywhere
@@ -102,8 +103,8 @@ Flint. They are not four models running through one shared model layer.
 
 ## Tests
 
-12. Each arch keeps its own tests beside its own code. A test that pins one arch's trait lives with
-    that arch and never edits another arch's expectations to pass.
+12. Each arch keeps its own tests under `tests/engines/<arch>/`. A test that pins one arch's trait
+    lives in that realm and never edits another arch's expectations to pass.
 13. A change ships a test that fails when the change is reverted. No test, no commit.
 14. Cross-arch invariants - the registry, the interface, the refusal of an unknown file - belong in
     the shared tests.

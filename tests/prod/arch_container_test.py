@@ -42,9 +42,31 @@ def main() -> int:
         s.check(not (folder / "deps").exists(), f"{arch}: no deps/ snapshot")
         s.check(not (DEV / "tools/scaffold_deps.py").exists(), "tools/scaffold_deps.py is gone")
 
-        # The engine owns the implementation it compiles.
+        # The engine owns the implementation it compiles, wherever its modules put it.
         for name in OWNED_SOURCES:
-            s.check((folder / name).is_file(), f"{arch}: carries {name}")
+            s.check(any(folder.rglob(name)), f"{arch}: carries {name}")
+
+        # The engine owns the implementation it compiles, and declares it in its own
+        # BUILD.txt; the shared wrapper generator reads that file and nothing else.
+        manifest = folder / "BUILD.txt"
+        s.check(manifest.is_file(), f"{arch}: has a BUILD.txt source list")
+        if manifest.is_file():
+            listed = [line.split("#", 1)[0].strip()
+                      for line in manifest.read_text(encoding="utf-8").splitlines()]
+            listed = [line for line in listed if line]
+            s.check(bool(listed), f"{arch}: BUILD.txt lists sources")
+            for rel in listed:
+                s.check((folder / rel).is_file(), f"{arch}: BUILD.txt names an existing file: {rel}")
+                s.check(not Path(rel).is_absolute() and ".." not in Path(rel).parts,
+                        f"{arch}: BUILD.txt path stays inside the container: {rel}")
+                s.check(Path(rel).suffix in (".cpp", ".cu"),
+                        f"{arch}: BUILD.txt lists only engine sources: {rel}")
+                s.check("_test" not in Path(rel).stem and "bench" not in Path(rel).stem,
+                        f"{arch}: BUILD.txt does not list a test or bench: {rel}")
+            wrappers = {p.name for p in (DEV / "src/hyper/shell/gen" / arch).glob("w_*")}
+            expected = {f"w_{Path(rel).stem}{Path(rel).suffix}" for rel in listed}
+            s.check(wrappers == expected,
+                    f"{arch}: generated wrappers match BUILD.txt ({len(wrappers)} vs {len(expected)})")
 
         # No engine includes a path into another engine's directory.
         for src in folder.rglob("*"):

@@ -2165,8 +2165,12 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
       message(FATAL_ERROR "Strata: no wrappers for ${_arch}; run tools/make_unity.py --all")
     endif()
     add_library(hs_${_arch} STATIC ${_hs_sources})
+    # Every engine includes its own headers relative to its root
+    # (`#include "model/qwen4.hpp"`), so a file can move module without
+    # rewriting a path relative to its old neighbour.
     target_include_directories(hs_${_arch} PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_arch}
       ${CMAKE_CURRENT_BINARY_DIR}/generated
       ${_strata_gg}/include
       ${_strata_gg}/src

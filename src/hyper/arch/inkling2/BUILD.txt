@@ -1,0 +1,29 @@
+# Sources the parent build compiles for this engine, in the order the
+# wrappers are generated. One path per line, relative to this folder.
+# Comments and blank lines are ignored. tools/make_unity.py reads this file.
+
+# cpp
+main.cpp
+engine.cpp
+inkling2.cpp
+dev_log.cpp
+dev_env.cpp
+dev_steps.cpp
+cpu_experts.cpp
+spill.cpp
+vision.cpp
+gpu_lane.cpp
+memory.cpp
+draft_policy.cpp
+suffix_drafter.cpp
+
+# cu
+kernels.cu
+fwht.cu
+inkling2.cu
+mmq.cu
+mmq_nvfp4.cu
+mmq_nvfp4_halves.cu
+native_mmvq.cu
+fused_gr.cu
+device.cu

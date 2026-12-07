@@ -54,8 +54,8 @@ Rules that are checked, not advice:
 The engine sources are not compiled directly into `hyper`. They are compiled inside
 `namespace hs_<arch>` by one generated wrapper per file:
 
-1. Add the container's source names to `ENGINE_CPP` and `ENGINE_CU` in `tools/make_unity.py`, and
-   its prefix to `ARCH_PREFIXES`.
+1. Write the container's source list to `src/hyper/arch/<name>/BUILD.txt`, one path per line,
+   relative to the container folder. That file is the only list; the generator reads nothing else.
 2. Run `python tools/make_unity.py --arch <name>` (or `--all`). This writes
    `src/hyper/shell/gen/<name>/w_*.cpp` and `w_*.cu`.
 3. Add `<name>` to `_hs_arches` in the "one binary, four engines" block of `CMakeLists.txt`.
@@ -68,9 +68,8 @@ wrapper is what keeps the four copies from colliding.
 
 Kernel ownership: every container compiles its own `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`,
 `fused_gr.cu`, `device.cu`, `gpu_lane.cpp`, `memory.cpp` and drafter sources; Qwen3.6 alone compiles
-`fattn.cu`. Add the new arch's copies to the lists in `tools/make_unity.py` (`ENGINE_CPP`,
-`ENGINE_CU`, `ARCH_ONLY_CU`) and regenerate. The root `kernels.cu` and friends are test inputs, not
-build inputs. Do not add a shared kernel target for a new arch.
+`fattn.cu`. List the new arch's copies in its `BUILD.txt` and regenerate. The root `kernels.cu` and
+friends are test inputs, not build inputs. Do not add a shared kernel target for a new arch.
 
 ## 3. The registries
 

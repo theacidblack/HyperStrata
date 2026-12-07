@@ -10,6 +10,10 @@ helpers with the same names (`sigmoid`, `warp_sum`), and unity-including several
 them into one translation unit makes those names collide. Separate wrappers keep the
 normal translation-unit boundary and only move the engine's names into the namespace.
 
+The source list belongs to the engine: `arch/<arch>/BUILD.txt` names every file the
+parent build compiles for that engine, one path per line, relative to the engine
+folder. Tests, benches and the parity tools are not engine sources and are not listed.
+
     python tools/make_unity.py --arch qwen4
     python tools/make_unity.py --all
 """
@@ -20,84 +24,17 @@ import sys
 from pathlib import Path
 
 ARCHES = ("qwen35", "flint", "inkling2", "qwen4")
-
-# The `hyper` executable sources, from CMakeLists.txt (add_executable(hyper ...)).
-# Tests, benches and the parity tool are not part of the engine binary.
-ENGINE_CPP = (
-    "main.cpp",
-    "engine.cpp",
-    "qwen35.cpp",
-    "qwen4.cpp",
-    "qwen4_ple.cpp",
-    "qwen4_profile.cpp",
-    "qwen4_qsa.cpp",
-    "flint.cpp",
-    "inkling2.cpp",
-    "dev_log.cpp",
-    "dev_env.cpp",
-    "dev_steps.cpp",
-    "cpu_experts.cpp",
-    "spill.cpp",
-    "vision.cpp",
-    "gpu_lane.cpp",
-    "memory.cpp",
-    "draft_policy.cpp",
-    "suffix_drafter.cpp",
-)
-ENGINE_CU = (
-    "kernels.cu",
-    "fwht.cu",
-    "qwen4_hc.cu",
-    "qwen4_hc2.cu",
-    "qwen4_mtp.cu",
-    "qwen4_shexp.cu",
-    "qwen4_ple_block.cu",
-    "qwen4_qsa.cu",
-    "qwen4_attend_mask.cu",
-    "qwen4_attend_flash.cu",
-    "qwen4_gdn.cu",
-    "inkling2.cu",
-    "mmq.cu",
-    "mmq_nvfp4.cu",
-    "mmq_nvfp4_halves.cu",
-    "native_mmvq.cu",
-    "fused_gr.cu",
-    "device.cu",
-)
-
-# A source only one engine compiles. Qwen3.6 is the only family that calls the
-# flash-attention launcher, so only its copy is built.
-ARCH_ONLY_CU = {
-    "qwen35": ("fattn.cu",),
-}
+SOURCE_SUFFIXES = (".cpp", ".cu")
 
 # llama.cpp device headers an engine facade must see at global scope. `mmq.cu`
 # calls the pinned checkout's `mul_mat_q_case`; `fattn.cu` includes the MMA kernel
 # header whose dependencies must keep their upstream names. Parsed inside the
 # namespace they would be redeclared, so the wrapper includes them first.
+# Keyed by basename, so a facade may move to any module directory.
 UPSTREAM_CU = {
     "mmq.cu": ("common.cuh", "quantize.cuh", "mmq.cuh"),
     "fattn.cu": ("common.cuh", "mma.cuh", "fattn-common.cuh", "fattn-swizzle.cuh"),
 }
-
-
-# A name in another arch's prefix family belongs to that arch. Once a copy is trimmed,
-# the file is gone and its wrapper must not be generated.
-ARCH_PREFIXES = {
-    "qwen35": ("qwen35", "q35_"),
-    "flint": ("flint",),
-    "inkling2": ("inkling2", "ink_"),
-    "qwen4": ("qwen4",),
-}
-
-
-def foreign(arch: str, name: str) -> bool:
-    return any(name.startswith(p) for other, ps in ARCH_PREFIXES.items() if other != arch for p in ps)
-
-
-# Compiled once, globally, for the first milestone: the shared engine kernels. A copy
-# calls them through the prelude's using-directive instead of redeclaring them.
-SHARED_ENGINE_CU = ()
 
 BRIDGE = (
     "// Every project header the copy includes is parsed here, inside this engine's",
@@ -124,6 +61,29 @@ def header(arch: str, name: str) -> list[str]:
     ]
 
 
+def read_sources(arch: str, folder: Path) -> list[str]:
+    """The engine's source list, from arch/<arch>/BUILD.txt."""
+    manifest = folder / "BUILD.txt"
+    if not manifest.is_file():
+        raise SystemExit(f"missing {manifest}: list the engine's sources there")
+    names: list[str] = []
+    for raw in manifest.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        rel = Path(line)
+        if rel.suffix not in SOURCE_SUFFIXES:
+            raise SystemExit(f"{manifest}: {line}: not a .cpp or .cu source")
+        if rel.is_absolute() or ".." in rel.parts:
+            raise SystemExit(f"{manifest}: {line}: keep the path inside the engine folder")
+        if not (folder / rel).is_file():
+            raise SystemExit(f"{manifest}: {line}: no such file")
+        names.append(rel.as_posix())
+    if not names:
+        raise SystemExit(f"{manifest}: no sources")
+    return names
+
+
 def emit(arch: str, src_root: Path) -> list[Path]:
     folder = src_root / "arch" / arch
     gen = src_root / "shell" / "gen" / arch
@@ -134,46 +94,47 @@ def emit(arch: str, src_root: Path) -> list[Path]:
     for old in gen.glob("w_*.cu"):
         old.unlink()
 
+    sources = read_sources(arch, folder)
+    outs = [f"w_{Path(n).stem}{Path(n).suffix}" for n in sources]
+    if len(set(outs)) != len(outs):
+        seen, dupes = set(), set()
+        for out in outs:
+            (dupes if out in seen else seen).add(out)
+        raise SystemExit(f"{arch}: two sources share a wrapper name: {sorted(dupes)}")
+
     written: list[Path] = []
-    cpp = [n for n in ENGINE_CPP if not foreign(arch, n)]
-    cu = [n for n in ENGINE_CU if not foreign(arch, n)] + list(ARCH_ONLY_CU.get(arch, ()))
-    for name in cpp + cu:
-        if not (folder / name).is_file():
-            raise SystemExit(f"missing {folder / name}")
-
-    for name in cpp:
+    for name in sources:
+        suffix = Path(name).suffix
+        base = Path(name).name
         lines = header(arch, name)
-        if name == "main.cpp":
-            lines += [
-                "#define main engine_main",
-                "#define stop_signal_handler engine_stop_signal_handler",
-            ]
-        lines += [f"namespace hs_{arch} {{", *[b.replace("@ARCH@", arch) for b in BRIDGE],
-                  "#pragma warning(push, 0)"]
-        lines.append(f'#include "../../../arch/{arch}/{name}"')
-        lines += ["#pragma warning(pop)", f"}}  // namespace hs_{arch}"]
-        if name == "main.cpp":
-            lines += [
-                "#undef main",
-                "#undef stop_signal_handler",
-                "",
-                f"int hs_{arch}_entry(int argc, char** argv) {{",
-                f"    return hs_{arch}::engine_main(argc, argv);",
-                "}",
-            ]
-        out = gen / f"w_{name.rsplit('.', 1)[0]}.cpp"
-        out.write_text("\n".join(lines) + "\n", encoding="ascii", newline="\n")
-        written.append(out)
-
-    for name in cu:
-        lines = header(arch, name)
-        for upstream in UPSTREAM_CU.get(name, ()):
-            lines.append(f'#include "{upstream}"')
-        lines += [f"namespace hs_{arch} {{",
-                  *[b.replace("@ARCH@", arch) for b in BRIDGE]]
-        lines.append(f'#include "../../../arch/{arch}/{name}"')
-        lines += [f"}}  // namespace hs_{arch}"]
-        out = gen / f"w_{name.rsplit('.', 1)[0]}.cu"
+        if suffix == ".cpp":
+            if base == "main.cpp":
+                lines += [
+                    "#define main engine_main",
+                    "#define stop_signal_handler engine_stop_signal_handler",
+                ]
+            lines += [f"namespace hs_{arch} {{", *[b.replace("@ARCH@", arch) for b in BRIDGE],
+                      "#pragma warning(push, 0)"]
+            lines.append(f'#include "../../../arch/{arch}/{name}"')
+            lines += ["#pragma warning(pop)", f"}}  // namespace hs_{arch}"]
+            if base == "main.cpp":
+                lines += [
+                    "#undef main",
+                    "#undef stop_signal_handler",
+                    "",
+                    f"int hs_{arch}_entry(int argc, char** argv) {{",
+                    f"    return hs_{arch}::engine_main(argc, argv);",
+                    "}",
+                ]
+            out = gen / f"w_{Path(name).stem}.cpp"
+        else:
+            for upstream in UPSTREAM_CU.get(base, ()):
+                lines.append(f'#include "{upstream}"')
+            lines += [f"namespace hs_{arch} {{",
+                      *[b.replace("@ARCH@", arch) for b in BRIDGE]]
+            lines.append(f'#include "../../../arch/{arch}/{name}"')
+            lines += [f"}}  // namespace hs_{arch}"]
+            out = gen / f"w_{Path(name).stem}.cu"
         out.write_text("\n".join(lines) + "\n", encoding="ascii", newline="\n")
         written.append(out)
 

@@ -103,8 +103,8 @@ up in its own one-row registry, constructs the unit, and calls the interface.
 ## Adding an arch
 
 1. A directory under `arch/`, a unit, a copy of the engine frame it needs, and its own tests.
-2. Add its sources to `ENGINE_CPP`, `ENGINE_CU` and `ARCH_PREFIXES` in `tools/make_unity.py`, then
-   run `python tools/make_unity.py --all`.
+2. Write its source list to `arch/<arch>/BUILD.txt` (one path per line, relative to the folder),
+   then run `python tools/make_unity.py --all`.
 3. Add `hs_<arch>` to `_hs_arches` in `CMakeLists.txt`.
 4. Add the name to `shell/dispatch.hpp` and its entry to `shell/entries.hpp` and
    `shell/main.cpp`.

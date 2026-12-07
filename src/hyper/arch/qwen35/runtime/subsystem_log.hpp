@@ -1,6 +1,5 @@
 // src/hyper/arch/qwen35/runtime/subsystem_log.hpp - the two subsystems that must never share a label: the repeat lookup
-// (main.cpp's suffix drafter, no weights) and, in the engines that carry one, the per-layer
-// embedding table (streamed rows).  Startup lines
+// (main.cpp's suffix drafter, no weights) and any table streamed a row at a time.  Startup lines
 // print once when the subsystem is on; per-request lines come from the counters that did the work.
 // HYPER_SUBSYSTEM_LOG=0 silences both.  HYPER_SUBSYSTEM_DEBUG=1 adds a line for a subsystem that is off.
 #pragma once

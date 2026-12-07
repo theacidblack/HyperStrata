@@ -141,7 +141,7 @@ constexpr int kCopyMatch = 8;
 constexpr int kPiece = 8;
 
 // A session file (SAVE, RESTORE) starts with this, moves its rows this many bytes at a time, each followed by a
-// SESSION line, and a SAVE leaves this much of its disk free, the default of the other engine's.
+// SESSION line, and a SAVE leaves this much of its disk free.
 constexpr char kSessionMagic[8] = {'P', 'O', 'L', 'Y', 'S', 'E', 'S', '1'};
 constexpr size_t kSessionPiece = 16u << 20;
 constexpr uint64_t kSessionFreeMib = 4096;
@@ -568,7 +568,7 @@ struct Session {
     // Guesses at the tokens to come, checked a window at a time (Engine::window).  They come from the block some
     // files carry for it (Engine::draft), and from the conversation: when the last tokens repeat an earlier stretch
     // of it, what followed there is the guess.  The policy learns from the windows so far, their hits and their
-    // time, which of the two pays.  It and the repeats are the other engine's (hyper/spec).
+    // time, which of the two pays (drafter/draft_policy.cpp, drafter/suffix_drafter.cpp).
     int most;                             // the tokens of a window at most; 1: no guesses
     bool look;                            // guess from repeats
     int mtp_guesses;                      // the block's own depth
@@ -944,7 +944,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         else if (key == "seed") s.seed = std::strtoull(v, nullptr, 10);
         else if (key == "image_pad") pad = (int32_t) std::atoi(v);
         else if (key == "turn_at") turn_at = std::strtoll(v, nullptr, 10);
-        // other keys belong to the other engine and are skipped
+        // keys this engine does not read are skipped
     }
     pictures.clear();
     if (geni) {
@@ -1096,7 +1096,7 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
         fs::path part = path;
         part += ".part";
         std::ofstream out(part, std::ios::binary | std::ios::trunc);
-        // a conversation is its owner's to read, as the other engine's session files are (mode 0600)
+        // a conversation is its owner's to read (mode 0600)
         fs::permissions(part, fs::perms::owner_read | fs::perms::owner_write, ec);
         const auto put = [&](const void* p, size_t n) {
             out.write((const char*) p, (std::streamsize) n);
@@ -1398,8 +1398,8 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
             std::fflush(stdout);
             continue;
         }
-        // BSTOP <slot>: the slot ends with its next token.  BYIELD: a long read gives way to a shorter one in the
-        // other engine only; this one reads it to its end.
+        // BSTOP <slot>: the slot ends with its next token.  BYIELD is accepted and ignored: this engine reads a long
+        // read to its end.
         if (line.rfind("BSTOP ", 0) == 0) {
             const int b = std::atoi(line.c_str() + 6);
             if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
@@ -1904,9 +1904,6 @@ void usage() {
                  "                         highest numbered ones down, or a list and ranges of logical processor\n"
                  "                         numbers, as 4,6,8,10,12,14 or 4-15 (default: absent = off; a bare 0\n"
                  "                         is logical processor 0; Windows and Linux)\n"
-                 "  --aux-cpus LIST|auto|off\n"
-                 "                         the CPUs for threads that are neither pool workers nor the host:\n"
-                 "                         off, auto or a list as 24,26 or 24-27 (Linux only; default: off)\n"
                  "  --vram-reserve-mib N   VRAM left free beside the expert cache, 128 at least (default: a\n"
                  "                         sixty-fourth of the card, 128 to 768, or a thirty-second, 128 to 1024,\n"
                  "                         when the PC's free RAM is within 5 GiB of the model's files, and then\n"
@@ -2559,18 +2556,12 @@ int main(int argc, char** argv) {
         const hyper::core::DeviceInfo dev = hyper::core::device_info(0);
         const char* built = hyper::core::compiled_gpu_archs();
         const int card = dev.cc_major * 10 + dev.cc_minor;
-#if defined(HYPER_USE_HIP)
-        std::fprintf(stderr, "hyper %s, built for %s; this card is %s (%s)\n", HYPER_VERSION,
-                     built[0] != '\0' ? built : "an unrecorded architecture", dev.arch.c_str(), dev.name.c_str());
-#else
         if (built[0] != '\0')
             std::fprintf(stderr, "hyper %s, built for sm_%s; this card is sm_%d (%s)\n", HYPER_VERSION, built, card,
                          dev.name.c_str());
         else
             std::fprintf(stderr, "hyper %s, built for an unrecorded architecture; this card is sm_%d (%s)\n",
                          HYPER_VERSION, card, dev.name.c_str());
-#endif
-#if !defined(HYPER_USE_HIP)
         // The driver must understand the CUDA version this binary was built against; below it, the first kernel
         // launch fails with a runtime error that names no version.  Say both numbers before loading a model.
         {
@@ -2584,7 +2575,6 @@ int main(int argc, char** argv) {
                     "; update the driver for this card");
             }
         }
-#endif
         if (const std::string why = hyper::core::gpu_arch_problem(0); !why.empty())
             throw std::runtime_error(why);
         // The lane says what this card can do, so a slow or a fallback run is explained before it starts

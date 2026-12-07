@@ -844,7 +844,7 @@ struct Session {
                         float p = 0.f;
                         const Clock::time_point asked_at = Clock::now();
                         d[n_d] = engine.draft(from, n_d, &p);
-                        // The guess's own PLE row, hashed with the guesses before it: the pool starts that read
+                        // The guess's own row, hashed with the guesses before it: the pool starts that read
                         // while the later guesses run, instead of at layer 1 of the verify window.
                         engine.prefetch_guess(d[n_d], n_d == 0 ? t : d[n_d - 1], n_d <= 1 ? t : d[n_d - 2]);
                         if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
@@ -1662,7 +1662,6 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
             dev_run.arch = d.arch;
             dev_run.kv_fmt = d.kv_fmt;
             dev_run.kv_rot = d.kv_rot;
-            dev_run.idx_fmt = d.idx_fmt;
             dev_run.mtp_depth = d.mtp_depth;
             dev_run.window = d.window;
             dev_run.batch = d.batch;

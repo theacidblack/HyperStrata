@@ -354,7 +354,7 @@ public:
         if (phase_shrunk_) end_prefill_phase();
         else grow_after_read();
     }
-    /// A layer that is one long step (a per-layer embedding pass) may say how far through it is: `part` of
+    /// A layer that is one long step may say how far through it is: `part` of
     /// `of_part` of the layer read() is on.  The fraction is handed to the read's turn callback on a finer scale
     /// of the same call, so a subscriber that reads done/of sees the layer advance instead of a frozen count.
     /// Outside a read it does nothing.  False means the caller asked to stop (the layer still finishes).
@@ -1373,7 +1373,7 @@ protected:
     int64_t hit_seen_gpu_ = 0, hit_seen_cpu_ = 0;   ///< stats() as the last request's hit rate left them
     bool workload_changed_ = false;  ///< a completed read folded its counts since trim(): adapt faster
     // A completed read's routed experts (fold_read()): one count per (layer, expert), added to recent_ once at the
-    // read's end, never inside its layer loop.  layers_.size() * n_expert_ uint32: 48 KiB for Flint's 12,032.
+    // read's end, never inside its layer loop.  layers_.size() * n_expert_ uint32: 48 KiB here.
     std::vector<uint32_t> read_use_;
     bool read_active_ = false;       ///< read()'s layer-major path is counting into read_use_
     // The rating's terms (expert_rating()).  hot is recent_, used is prior_ + use_; the totals normalize over all

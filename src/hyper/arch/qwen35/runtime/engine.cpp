@@ -1975,7 +1975,7 @@ void Engine::load_moe(int il, bool shared) {
                                      + std::to_string(L.gu_bytes) + " bytes, not a multiple of 8");
     }
     L.gu_step = L.gu2();
-    if (L.mixed()) {   // Flint NanoPlus: 335,872 + 270,336 bytes, whole blocks of neither IQ2_S (82) nor IQ2_XXS (66)
+    if (L.mixed()) {   // e.g. 335,872 + 270,336 bytes: whole blocks of neither IQ2_S (82) nor IQ2_XXS (66)
         const size_t unit = std::lcm(std::lcm(ggml_type_size((ggml_type) L.gu_type), ggml_type_size((ggml_type) L.u_type)),
                                      size_t(8));
         L.gu_step = (L.gu_step + unit - 1) / unit * unit;
@@ -2379,8 +2379,8 @@ int64_t Engine::vram_free_mib() const {
 // The line was 4 GiB while the two staging chunks held 1 GiB of pinned memory by now; they hold 128 MiB, and
 // the line moved with them, so that the same PC in the same state keeps the reserve it had.
 int Engine::cold_weight(int il) const {
-    // One call, one visit a layer unless the architecture loops a core: Inkling 2 runs its 12 core layers three
-    // times, so its core experts are worth three single-layer experts at a cold start.  The answer is the same
+    // One call, one visit a layer unless the architecture loops a core: a loop runs its core layers three
+    // times, so their core experts are worth three single-layer experts at a cold start.  The answer is the same
     // for the whole run, so it is computed once when the layer table is complete (load) and read here: the
     // rating asks it once per expert, and walking the visit chain there put an O(visits) loop inside the
     // per-token path.
@@ -2402,7 +2402,7 @@ void Engine::fill_cold_weight() {
 }
 
 // The profile term, unnormalized: prior + this run's use.  An expert with no count gets its layer's visit count as a
-// uniform base: Inkling 2's core layers are routed three times a token, so their cold-start share is three times a
+// uniform base: a core layer routed three times a token has a cold-start share three times a
 // single-run layer's.  A counted expert already carries that threefold weight in its own count (the counters are
 // bumped once per visit), so the base is the only place the visits are added.
 double Engine::used_raw(int il, size_t i) const {
@@ -3174,7 +3174,7 @@ bool Engine::mind_card_vram() {
     if (opt_.phase_prefill_mib > keep) keep = opt_.phase_prefill_mib;
     // A shrink costs a re-upload of what it cut and a lower hit rate until the cache refills, so it waits for a real
     // squeeze: free below a quarter of the reserve, as the one-allocation path above tests it.  At half, the KV an
-    // answer writes between requests is enough to trip it, and the cache then oscillates: Inkling 2 measured 818 ->
+    // answer writes between requests is enough to trip it, and the cache then oscillates: measured 818 ->
     // 434 experts on one request and 434 -> 781 on the next, with the answer on the small cache at 6.6 t/s against
     // 18.6.  The reserve is the read's headroom, not a level to sit at.
     if (free < keep / 4) {
@@ -4613,7 +4613,7 @@ void Engine::alloc() {
     }
     // HYPER_SPLIT_MOE: the lane's buffers, after the staging buffer and only when the lane is on.  They take their
     // VRAM from the free reserve, before fill_expert_cache() sizes the cache.  Not a copy of the model: about 15 MB
-    // of a 3.5 GiB cache on Flint.
+    // of a 3.5 GiB cache.
     if (split_moe_) {
         size_t step = 0, down = 0;
         for (const Layer& L : layers_)
@@ -4926,7 +4926,7 @@ void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside, const
 #endif
     // Sample free RAM once per 256 experts, never once per expert.  ram_available() is GlobalMemoryStatusEx on
     // Windows and /proc/meminfo on Linux; under memory pressure the former can take milliseconds, and this list
-    // holds every expert outside VRAM (10,496 on Qwen4).  One call per expert turned this loop into minutes of
+    // holds every expert outside VRAM.  One call per expert turned this loop into minutes of
     // one-thread stall after a read, with the GPU idle.  The floor is unchanged; only the sampling cadence is.
     size_t free_now = ram_available();
     size_t sampled = 0;

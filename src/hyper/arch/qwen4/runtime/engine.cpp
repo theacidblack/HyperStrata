@@ -3952,13 +3952,8 @@ void Engine::load(const Options& o) {
     if (!rope_scale.empty()) throw std::runtime_error(opt_.model + ": " + rope_scale);
     if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1) dg_ = std::make_unique<Shards>(opt_.draft_model);
     // q4_0 is the format this fork tests and ships, and no --kv means it for Qwen4.
-    if (!opt_.kv_given && opt_.kv_format == KvFmt::kQ4_0) {
-        const MetaValue* arch = gg_->get("general.architecture");
-        const std::string name = arch ? arch->s : std::string();
-        const ArchName* runner = find_arch(name);
-        if (runner)
-            std::fprintf(stderr, "hyper: --kv not given, using q4_0, the tested cache format\n");
-    }
+    if (!opt_.kv_given && opt_.kv_format == KvFmt::kQ4_0)
+        std::fprintf(stderr, "hyper: --kv not given, using q4_0, the tested cache format\n");
     if (opt_.kv_rotate)
         std::fprintf(stderr, "hyper: --kv-rotate: every KV head is held in the orthonormal Hadamard basis\n");
     load_geometry();
@@ -4098,8 +4093,7 @@ void Engine::load(const Options& o) {
     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
     // A model that guesses its own block runs every layer for it, so on one card.  Off unless HYPER_BLOCK_GUESS=1:
     // a call of a few tokens costs about as much more as it has tokens, each with experts of its own, and the block is
-    // one more such call a round.  With every expert on an RTX PRO 6000 Clover wrote 157 tokens/s after a 30K prompt
-    // with its blocks and 204 without, and the policy asked for few (docs/BACKENDS.md).
+    // one more such call a round, so the policy asks for few (docs/BACKENDS.md).
     const char* bg = std::getenv("HYPER_BLOCK_GUESS");
     block_guess_ = bg && std::atoi(bg) == 1 && !draft_ && opt_.draft && opt_.window > 1 && block_mask() >= 0 &&
                    !split_;

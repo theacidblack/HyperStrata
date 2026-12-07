@@ -54,8 +54,9 @@ struct WarmProgress {
 /// The attention caches' storing format, selected by --kv, which defaults to q4_0.  q8_0 is ggml's blocks (one
 /// fp16 scale a 32-value block of int8 codes) and reads them back element by element; int8 is the same rule with
 /// the codes and the deltas in two arrays, which a reader can take four codes to a load, and int8k keeps only the
-/// keys' side quantized.  q8_0 is the Inkling 2 opt-in; int8 and int8k are Gemma 4's - the two readers are not the same
-/// arithmetic, so a model has one or the other rather than a choice between them.  q4_0 is the default.
+/// keys' side quantized.  q8_0 is the Inkling 2 opt-in; int8 and int8k belong to no path here and are refused by
+/// name, since the two readers are not the same arithmetic and a model has one or the other rather than a choice
+/// between them.  q4_0 is the default.
 enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4 };
 
 /// The family names --kv's help prints for `fmt`, from the family table.
@@ -303,10 +304,6 @@ public:
     int kv_format() const { return (int) opt_.kv_format; }
     /// --kv-rotate as load() settled it: a session file is bound to it too, because a rotated K is not a plain K.
     bool kv_rotate() const { return opt_.kv_rotate; }
-    /// What --kv asked for, in the two short forms an architecture's code reads: the int8 codes/delta cache
-    /// (both sides, or the keys' side alone under int8k).
-    bool int8() const { return opt_.kv_format == KvFmt::kInt8 || opt_.kv_format == KvFmt::kInt8K; }
-    bool int8k() const { return opt_.kv_format == KvFmt::kInt8K; }
 
     /// Forget the sequence.
     void reset();
@@ -350,7 +347,7 @@ public:
         if (phase_shrunk_) end_prefill_phase();
         else grow_after_read();
     }
-    /// A layer that is one long step (a per-layer embedding pass) may say how far through it is: `part` of
+    /// A layer that is one long step may say how far through it is: `part` of
     /// `of_part` of the layer read() is on.  The fraction is handed to the read's turn callback on a finer scale
     /// of the same call, so a subscriber that reads done/of sees the layer advance instead of a frozen count.
     /// Outside a read it does nothing.  False means the caller asked to stop (the layer still finishes).
@@ -402,7 +399,7 @@ public:
     /// them itself (block_mask(), under HYPER_BLOCK_GUESS=1): draft(token, 0, &p) makes a window's guesses in one
     /// call, and the calls after it return them, whatever guess they are given.  It does so only while the card holds
     /// every expert: the block runs the whole model, and with experts on the CPU it cost more than its right guesses
-    /// saved (Clover on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
+    /// saved (a model on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
     bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && all_cached()); }
     /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
@@ -949,7 +946,7 @@ protected:
     float expert_situ_b_ = 0.f, expert_situ_lb_ = 0.f;   ///< SiTU's betas, on the gate and on the up values, when set
     std::vector<float> clamp_exp_, clamp_shexp_;   ///< a layer's SwiGLU limits: the routed experts', the shared one's
     /// a prompt batch's products go through guard_half_sums(): the model's activations can sum past a half's range
-    /// in a block.  Off for the models whose sums stay in range: it cost LFM2.5 4% of a 30K prompt's read on a 5090.
+    /// in a block.  Off for the models whose sums stay in range: it cost 4% of a 30K prompt's read on a 5090.
     bool half_sum_guard_ = false;
 
     std::vector<Layer> layers_;   ///< the model's, and after them the draft block
@@ -997,20 +994,11 @@ protected:
         std::vector<std::vector<void*>> heads;   ///< Layer::heads, by layer
         std::map<std::vector<int>, void*> passes;
         void* tail = nullptr;
-        // A sequence's own fp16 twin of its int8 caches (Gemma 4's --kv int8), and the halves of it that have
-        // VRAM behind them.  The twin is a sequence's: a batch gives every row its own sequence, and the twin is
-        // where that sequence's prompt batch reads, so the twin belongs with the sequence's other members.
-        Mapped twin_k, twin_v;
-        size_t twin_mapped = 0;
     };
     std::vector<Seq> seqs_;      ///< the bound one's place holds nothing while it is bound
     int bound_ = 0;
     std::vector<Buf> bufs_;      ///< the bound sequence's: what kv_alloc() and seq_alloc() gave it, in that order
     size_t again_ = SIZE_MAX;    ///< while alloc_caches() points at the bound sequence's buffers again: the next one
-    // The bound sequence's fp16 twin of its int8 caches (Gemma 4's --kv int8): the addresses for the whole and
-    // the VRAM behind them.  A sequence's own, since a batch gives every row its own sequence.
-    Mapped twin_k_, twin_v_;
-    size_t twin_mapped_ = 0;
     void park_bound();
     void take_bound(int s);
     void hold(int s);   ///< bind() on this card alone
@@ -1214,8 +1202,8 @@ protected:
     // on, so the working set stays where the load left it.
     std::unique_ptr<uint8_t[]> pool_;
     // The slots come in a size for each size of expert, side by side, each size with its share of the budget and a
-    // clock of its own.  Every slot the size of the largest one, Qwen3.6's 6 GiB held 3263 of its experts where
-    // their own sizes held 4625: one of its 41 layers has experts of 1.88 MiB, 37 of 1.30.
+    // clock of its own.  Every slot the size of the largest one, a 6 GiB cache held 3263 experts where
+    // their own sizes held 4625: one of 41 layers had experts of 1.88 MiB, 37 of 1.30.
     struct PoolSize {
         size_t bytes;   ///< a slot's, in whole cache lines
         size_t at;      ///< where the first one starts in pool_

@@ -3,7 +3,7 @@
 // An arch that says its halves path is not exact (window_halves() == false) never runs it.  The
 // environment arm HYPER_WINDOW_HALVES asks for the halves anyway, but its VALUE is read: "1" is
 // on, "0" is off, unset is off.  Reading presence alone made "=0" turn the arm on, which is the
-// repetition bug the Qwen4 mirror found (two halves write their gated delta state in enqueue
+// repetition bug a mirror of this engine found (two halves write their gated delta state in enqueue
 // order, so a greedy answer repeats).
 //
 // Header-only on purpose: one law, no engine, no card, and the test can call it directly.
@@ -29,7 +29,7 @@ inline bool env_flag_on(const char* name) {
 }
 
 /// The halves run only when the arch allows them and the arm asks with a true value.
-/// An arch that refuses (Qwen4) cannot be forced by HYPER_WINDOW_HALVES=1.
+/// An arch that refuses cannot be forced by HYPER_WINDOW_HALVES=1.
 inline bool halves_forced(bool arch_halves) {
     return arch_halves && env_flag_on("HYPER_WINDOW_HALVES");
 }

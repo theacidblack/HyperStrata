@@ -3,7 +3,7 @@
 Derived by listing this folder on 2026-12-07, after the wave 2 strip. Nothing
 here is inferred from names alone.
 
-111 files: 100 are code (24 compiled sources, 6 test copies, 70 headers), 10 are
+110 files: 99 are code (24 compiled sources, 6 test copies, 69 headers), 10 are
 markdown docs, and `BUILD.txt` makes the rest. `TODO.md` is local and not
 committed, but it is one of the 10 docs in this count. (`kernels/quant_roles.hpp`
 was added by wave 3 on 2026-12-07.)
@@ -19,7 +19,7 @@ name.
 | dir | code files | what |
 | --- | ---: | --- |
 | root | 1 | `qwen35.hpp`, the unit's public face |
-| `runtime/` | 16 | host frame: entry point, engine, policies, dev lines |
+| `runtime/` | 15 | host frame: entry point, engine, policies, dev lines |
 | `model/` | 4 | the Qwen35 unit, the scratch arena, the metadata gates, the GDN opt-in control |
 | `kernels/` | 28 | CUDA primitives, the MMQ path, the GDN MMA path |
 | `attention/` | 3 | flash attention: launcher, header, MMA kernel |
@@ -61,7 +61,6 @@ is no `CMakeLists.txt` in this folder; the parent builds the wrappers.
 | `runtime/engine.cpp` | what every architecture shares: files, weights, experts, state |
 | `runtime/engine.hpp` | the `Engine` interface |
 | `runtime/runtime.hpp` | what the engine's sources share and its users do not see |
-| `runtime/main_cli_env.hpp` | the CLI's environment-flag helper |
 | `runtime/cpu_pin_list.hpp` | the CPU pin list parser |
 | `runtime/env_policy.hpp` | switches that are on unless the user says off |
 | `runtime/halves_policy.hpp` | when the window's two halves may run |
@@ -153,7 +152,7 @@ elsewhere.
 `cache/conversations.hpp`, `drafter/guesses.hpp`, `experts/stage_copy.hpp`,
 `experts/stage_plan.hpp`, `runtime/runtime.hpp`, `cache/cache_policy.hpp`,
 `runtime/read_policy.hpp`, `runtime/env_policy.hpp`, `experts/expert_hint.hpp`,
-`runtime/main_cli_env.hpp`, `runtime/subsystem_log.hpp`,
+`runtime/subsystem_log.hpp`,
 `runtime/halves_policy.hpp`, `attention/fattn.cu`/`.hpp`,
 `attention/fattn_mma.cuh`, `kernels/mmq.cu`/`.hpp`, `kernels/mmq_nvfp4.cu`,
 `kernels/mmq_nvfp4_halves.cu`, `kernels/iq_kernels.cu`, `kernels/native_mmvq.cu`,

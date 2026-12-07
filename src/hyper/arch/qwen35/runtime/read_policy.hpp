@@ -3,7 +3,7 @@
 // A prompt read runs layer-major: every call's rows must stay alive until the next layer.  The card
 // holds two calls' parts in r_, so a read of more than two calls with one residual stream (the
 // usual family) copies every call out and back on every layer.  That is fine for one stream; it is
-// 32.2 GB of PCIe for a 12k prompt with four hyper-connection streams, against about 8 GB for one.
+// 32.2 GB of PCIe for a 12k prompt with four streams, against about 8 GB for one.
 //
 // A family with carry rows already runs a group of calls through every layer, with the group's
 // rows in one arena.  The same shape serves a multi-stream family: one copy in, no copy out until

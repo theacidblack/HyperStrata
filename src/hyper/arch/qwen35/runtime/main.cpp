@@ -13,7 +13,6 @@
 #include "dev_steps.hpp"
 #include "engine.hpp"
 #include "drafter/guesses.hpp"
-#include "main_cli_env.hpp"
 #include "model/metadata_gates.hpp"
 #include "subsystem_log.hpp"
 #include "vision/vision.hpp"
@@ -846,7 +845,7 @@ struct Session {
                         float p = 0.f;
                         const Clock::time_point asked_at = Clock::now();
                         d[n_d] = engine.draft(from, n_d, &p);
-                        // The guess's own PLE row, hashed with the guesses before it: the pool starts that read
+                        // The guess's own row, hashed with the guesses before it: the pool starts that read
                         // while the later guesses run, instead of at layer 1 of the verify window.
                         engine.prefetch_guess(d[n_d], n_d == 0 ? t : d[n_d - 1], n_d <= 1 ? t : d[n_d - 2]);
                         if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
@@ -1887,9 +1886,6 @@ void usage() {
                  "                         highest numbered ones down, or a list and ranges of logical processor\n"
                  "                         numbers, as 4,6,8,10,12,14 or 4-15 (default: absent = off; a bare 0\n"
                  "                         is logical processor 0; Windows and Linux)\n"
-                 "  --aux-cpus LIST|auto|off\n"
-                 "                         the CPUs for threads that are neither pool workers nor the host:\n"
-                 "                         off, auto or a list as 24,26 or 24-27 (Linux only; default: off)\n"
                  "  --vram-reserve-mib N   VRAM left free beside the expert cache, 128 at least (default: a\n"
                  "                         sixty-fourth of the card, 128 to 768, or a thirty-second, 128 to 1024,\n"
                  "                         when the PC's free RAM is within 5 GiB of the model's files, and then\n"

@@ -125,11 +125,6 @@ struct Options {
     int expert_stage_min_share = 0; ///< --expert-stage-min-share: percent of the stage budget always usable (0: 25)
     int expert_cache = 1;         ///< HYPER_EXPERT_CACHE: 1 (v1, default) today's cache; 2 (v2) the
                                   ///< second-generation counters and code paths.  v2 changes no placement yet.
-    // Not read by Qwen4: the two flags are accepted and ignored, as before they existed.
-    std::string attn_requant;     ///< --attn-requant: its attention's six matrices quantized again to this type at
-                                  ///< load, fewer bytes a token than the file's own; empty: the file's types
-    bool loop_bf16 = false;       ///< --loop-bf16: its loop controllers' (lo, ld) matrices in BF16, not the file's
-                                  ///< F32: half the bytes a token, and a lossy path (--loop-bf16)
     int64_t ram_experts_mib = -2; ///< the memory this process holds for the experts outside VRAM, answer or not:
                                   ///< the ones used most lately are read into it from the files; the others are left
                                   ///< to the file cache, which gives them to whatever needs the memory, and come back
@@ -406,7 +401,7 @@ public:
     /// them itself (block_mask(), under HYPER_BLOCK_GUESS=1): draft(token, 0, &p) makes a window's guesses in one
     /// call, and the calls after it return them, whatever guess they are given.  It does so only while the card holds
     /// every expert: the block runs the whole model, and with experts on the CPU it cost more than its right guesses
-    /// saved (Clover on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
+    /// saved.
     bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && all_cached()); }
     /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
@@ -701,10 +696,9 @@ protected:
     void hand_on(int64_t pos, int n, float* h);
     float* pass_rows(int n);
     /// kGuessMat: quantized again to guess_type_ (Q4_0, Q5_0 or IQ4_NL), for a matrix only guesses are made with: a
-    /// guess is checked, so a less exact one costs a wrong guess now and then and no token.  --attn-requant points
-    /// it at its type too: the attention's matrices are read every token, and the smaller ones leave the answers close.
+    /// guess is checked, so a less exact one costs a wrong guess now and then and no token.
     enum Want { kF32, kFloatMat, kAnyMat, kGuessMat };
-    uint32_t guess_type_ = 2;   ///< kGuessMat's type, GGML_TYPE_Q4_0 unless --attn-requant says Q5_0 (6) or IQ4_NL (20)
+    uint32_t guess_type_ = 2;   ///< kGuessMat's type, GGML_TYPE_Q4_0
     Dev upload(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                float (*fix)(float) = nullptr);
     Dev upload_as(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
@@ -719,7 +713,7 @@ protected:
     void load_shape();
     /// The tensor the final output norm is read from and its width.  The default is "output_norm.weight" at the
     /// model's own width; an arch whose output goes through a wider stream mix (Qwen4's four hyper-connection
-    /// streams) names its own.  No other family overrides either, so their load is unchanged.
+    /// streams) names its own.
     virtual const char* output_norm_name() const { return "output_norm.weight"; }
     virtual int output_norm_width() const { return n_embd_; }
     void load_moe(int il, bool shared = true);

@@ -4,9 +4,9 @@
 // routed experts goes to VRAM; as many routed experts as fit go there too, and the rest are computed on the CPU
 // from the mapped file while the GPU does its share.
 //
-// Engine is what every architecture shares.  An architecture is a class derived from it (qwen35.hpp, flint.hpp,
-// inkling2.hpp) that reads the model's shape, loads a layer's weights and composes a layer from the kernels;
-// Engine::open() picks it by the file's general.architecture.
+// Engine is what every architecture shares.  An architecture is a class derived from it (flint.hpp) that reads the
+// model's shape, loads a layer's weights and composes a layer from the kernels; Engine::open() picks it by the
+// file's general.architecture.
 //
 // On several cards (Options::layer_split) each card has an engine of its own for a run of the layers, with their
 // weights, caches, state and expert cache, and the last one has the output and the draft block.  The first one is
@@ -55,8 +55,8 @@ struct WarmProgress {
 /// The attention caches' storing format, selected by --kv, which defaults to q4_0.  q8_0 is ggml's blocks (one
 /// fp16 scale a 32-value block of int8 codes) and reads them back element by element; int8 is the same rule with
 /// the codes and the deltas in two arrays, which a reader can take four codes to a load, and int8k keeps only the
-/// keys' side quantized.  q8_0 is qwen35moe's; int8 and int8k are Gemma 4's - the two readers are not the same
-/// arithmetic, so a model has one or the other rather than a choice between them.  q4_0 is the default.
+/// keys' side quantized.  The two readers are not the same arithmetic, so a model has one or the other rather than
+/// a choice between them.  q4_0 is the default.
 enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4 };
 
 /// The family names --kv's help prints for `fmt`, from the family table.
@@ -124,11 +124,6 @@ struct Options {
     int expert_stage_min_share = 0; ///< --expert-stage-min-share: percent of the stage budget always usable (0: 25)
     int expert_cache = 1;         ///< HYPER_EXPERT_CACHE: 1 (v1, default) today's cache; 2 (v2) the
                                   ///< second-generation counters and code paths.  v2 changes no placement yet.
-    // Inkling 2 only: models of other families read neither, and ignore the two flags as they did before they existed.
-    std::string attn_requant;     ///< --attn-requant: its attention's six matrices quantized again to this type at
-                                  ///< load, fewer bytes a token than the file's own; empty: the file's types
-    bool loop_bf16 = false;       ///< --loop-bf16: its loop controllers' (lo, ld) matrices in BF16, not the file's
-                                  ///< F32: half the bytes a token, and a lossy path (--loop-bf16)
     int64_t ram_experts_mib = -2; ///< the memory this process holds for the experts outside VRAM, answer or not:
                                   ///< the ones used most lately are read into it from the files; the others are left
                                   ///< to the file cache, which gives them to whatever needs the memory, and come back
@@ -165,7 +160,7 @@ struct Options {
                                   ///< out (--skip-weight); 0: tail_skip decides
     float cache_bias = 0;         ///< a token's few-at-a-time routing adds this to the score of each expert in VRAM
                                   ///< before it picks its experts; their weights stay the softmax of the scores the
-                                  ///< router gave (--cache-bias, qwen35moe only); 0: the router's own picks
+                                  ///< router gave (--cache-bias); 0: the router's own picks
     std::string layer_split;      ///< the layers across the CUDA devices this process sees, in their order: "auto"
                                   ///< (by each card's free VRAM) or the first layer of each later card ("20,30");
                                   ///< empty, or one device: the current card alone
@@ -268,7 +263,7 @@ public:
     void load(const Options& o);
 
     int n_vocab() const { return n_vocab_; }
-    /// The GGUF architecture this engine runs ("qwen35moe", "clover_moe", "flint", "inkling2", "qwen4exp").
+    /// The GGUF architecture this engine runs ("flint").
     const char* arch_name() const { return arch_log_ ? arch_log_ : ""; }
     /// The rows of the output a guess is picked from.  A guess that is never right costs a window's place and no
     /// token, so the rare tokens may be left out, where the vocabulary has the common ones first.
@@ -354,7 +349,7 @@ public:
         if (phase_shrunk_) end_prefill_phase();
         else grow_after_read();
     }
-    /// A layer that is one long step (Qwen4's per-layer embedding pass) may say how far through it is: `part` of
+    /// A layer that is one long step may say how far through it is: `part` of
     /// `of_part` of the layer read() is on.  The fraction is handed to the read's turn callback on a finer scale
     /// of the same call, so a subscriber that reads done/of sees the layer advance instead of a frozen count.
     /// Outside a read it does nothing.  False means the caller asked to stop (the layer still finishes).
@@ -381,7 +376,7 @@ public:
     /// reads_picture_rows().  Called after cover() and before the first layer; a no-op otherwise.
     virtual void read_axes(int64_t pos, int n) { (void) pos, (void) n; }
     /// For a read of n tokens from `pos`, the ids before the first layer runs: a family whose table is streamed
-    /// from the file while the prompt computes (Qwen4's PLE) starts those reads here, once for the whole span,
+    /// from the file while the prompt computes starts those reads here, once for the whole span,
     /// so the first token does not wait on them and the later batches find their pages in flight.  Never a copy.
     virtual void read_ids(const int32_t* tokens, int n) { (void) tokens; (void) n; }
 
@@ -406,7 +401,7 @@ public:
     /// them itself (block_mask(), under HYPER_BLOCK_GUESS=1): draft(token, 0, &p) makes a window's guesses in one
     /// call, and the calls after it return them, whatever guess they are given.  It does so only while the card holds
     /// every expert: the block runs the whole model, and with experts on the CPU it cost more than its right guesses
-    /// saved (Clover on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
+    /// saved (on an 8 GB laptop it wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
     bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && all_cached()); }
     /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
@@ -591,7 +586,6 @@ protected:
     virtual int carry_rows() const { return 0; }
     virtual void carry_at(float* at) { (void) at; }
     /// What save_layer() writes of layer il that its run under way changes: all of it where a layer runs once a token.
-    virtual void save_run(int il, int64_t pos, uint8_t* dst) { save_layer(il, pos, dst); }
     /// A looped model's applications: the layer key whose staged experts a grouped read may keep resident between the
     /// applications of that layer.  -1 (the default): no key, so every application stages as it did.  With a key and
     /// stage_layers() > 1, read() keeps one staging slice a key until that layer's last application.
@@ -642,14 +636,6 @@ protected:
     virtual int next_layer(int il) const { return il + 1; }
     /// How many layer runs a call makes: the base's is a run a layer.
     virtual int visits() const { return hi_ - lo_; }
-    /// How many times one call runs physical layer il: one for the base, three where a looping family runs its core.
-    /// The routed counters are bumped once per visit, so a core layer's counts are already three times a single-run
-    /// layer's.  cold_weight is used only for the uncounted floor (used_raw()), so a cold start gives the core about
-    /// three times the slot share without weighting the counted traffic a second time.  A ratio, not a floor: no
-    /// layer is forced into the cache or into RAM.
-    int cold_weight(int il) const;
-    /// Fills cold_w_ once the layer table is complete: cold_weight() reads it from then on.
-    void fill_cold_weight();
     /// The rating of expert i of layer il (EXPERT-RATING.md): hot + kRatingUsed * used + kRatingPartner * partner.
     /// hot is the decayed routed count of the task window over every layer's total; used is the lifetime profile
     /// share over every layer's total; partner is the sum of the hot values of the experts most often routed beside
@@ -660,8 +646,7 @@ protected:
     /// hot(l,e), used(l,e) and B(l,e) of expert_rating(), for the load line and the ordering.
     double hot_share(int il, size_t i) const;
     double used_share(int il, size_t i) const;
-    /// prior_[i] + use_[i], or cold_weight(il) when both are zero: the profile term, unnormalized, and the only
-    /// place the layer's visits enter the rating.
+    /// prior_[i] + use_[i], or 1 when both are zero: the profile term, unnormalized.
     double used_raw(int il, size_t i) const;
     /// Recompute hot_all_ and used_all_ (expert_rating()'s all-layer normalizers).  O(experts), at an ordering and
     /// once per written follow(); never in the GPU stream.  full=false with a policy skips the O(experts) rebuild:
@@ -710,8 +695,8 @@ protected:
     float shape_f(const char* key) const;
     void load_shape();
     /// The tensor the final output norm is read from and its width.  The default is "output_norm.weight" at the
-    /// model's own width; an arch whose output goes through a wider stream mix (Qwen4's four hyper-connection
-    /// streams) names its own.  No other family overrides either, so their load is unchanged.
+    /// model's own width; an arch whose output goes through a wider stream mix names its own.  This family
+    /// overrides neither, so its load is unchanged.
     virtual const char* output_norm_name() const { return "output_norm.weight"; }
     virtual int output_norm_width() const { return n_embd_; }
     void load_moe(int il, bool shared = true);
@@ -719,7 +704,7 @@ protected:
     void shared_scratch();
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
     /// The rows the draft block keeps for tokens [first, n) of a call that has run.  Virtual because a family whose
-    /// block conditions on a wider residual (Qwen4's four streams) builds its own input.
+    /// block conditions on a wider residual builds its own input.
     virtual void draft_rows(const int32_t* tokens, int first, int n);
     void guess_block(int32_t token);
     const Image* image_at(int64_t row) const;
@@ -943,7 +928,7 @@ protected:
     void* ev_out_[2] = {};    ///< marks the card done with a call in each half
     float rms_eps_ = 0;
     const char* family_log_ = "";  ///< the resolved family's canonical arch name, for the stage log
-    const char* arch_log_ = "";    ///< the GGUF arch string (clover_moe is not qwen35moe here)
+    const char* arch_log_ = "";    ///< the GGUF arch string
     int family_reserve_mib_ = 0;   ///< that family's least free VRAM beside the expert cache (kFamilies)
     int family_swap_prefill_mib_ = 0;  ///< that family's --phase-swap P when none is named
     int family_swap_decode_mib_ = 0;   ///< that family's --phase-swap D when none is named
@@ -953,7 +938,7 @@ protected:
     float expert_situ_b_ = 0.f, expert_situ_lb_ = 0.f;   ///< SiTU's betas, on the gate and on the up values, when set
     std::vector<float> clamp_exp_, clamp_shexp_;   ///< a layer's SwiGLU limits: the routed experts', the shared one's
     /// a prompt batch's products go through guard_half_sums(): the model's activations can sum past a half's range
-    /// in a block.  Off for the models whose sums stay in range: it cost LFM2.5 4% of a 30K prompt's read on a 5090.
+    /// in a block.  Off for the models whose sums stay in range: it cost 4% of a 30K prompt's read on a 5090.
     bool half_sum_guard_ = false;
 
     std::vector<Layer> layers_;   ///< the model's, and after them the draft block
@@ -1001,7 +986,7 @@ protected:
         std::vector<std::vector<void*>> heads;   ///< Layer::heads, by layer
         std::map<std::vector<int>, void*> passes;
         void* tail = nullptr;
-        // A sequence's own fp16 twin of its int8 caches (Gemma 4's --kv int8), and the halves of it that have
+        // A sequence's own fp16 twin of its int8 caches, and the halves of it that have
         // VRAM behind them.  The twin is a sequence's: a batch gives every row its own sequence, and the twin is
         // where that sequence's prompt batch reads, so the twin belongs with the sequence's other members.
         Mapped twin_k, twin_v;
@@ -1011,7 +996,7 @@ protected:
     int bound_ = 0;
     std::vector<Buf> bufs_;      ///< the bound sequence's: what kv_alloc() and seq_alloc() gave it, in that order
     size_t again_ = SIZE_MAX;    ///< while alloc_caches() points at the bound sequence's buffers again: the next one
-    // The bound sequence's fp16 twin of its int8 caches (Gemma 4's --kv int8): the addresses for the whole and
+    // The bound sequence's fp16 twin of its int8 caches: the addresses for the whole and
     // the VRAM behind them.  A sequence's own, since a batch gives every row its own sequence.
     Mapped twin_k_, twin_v_;
     size_t twin_mapped_ = 0;
@@ -1218,8 +1203,8 @@ protected:
     // on, so the working set stays where the load left it.
     std::unique_ptr<uint8_t[]> pool_;
     // The slots come in a size for each size of expert, side by side, each size with its share of the budget and a
-    // clock of its own.  Every slot the size of the largest one, Qwen3.6's 6 GiB held 3263 of its experts where
-    // their own sizes held 4625: one of its 41 layers has experts of 1.88 MiB, 37 of 1.30.
+    // clock of its own.  Every slot the size of the largest one holds far fewer experts than slots sized to their
+    // own: a layer's experts differ in size, so one size for all wastes most of the budget.
     struct PoolSize {
         size_t bytes;   ///< a slot's, in whole cache lines
         size_t at;      ///< where the first one starts in pool_
@@ -1386,8 +1371,7 @@ protected:
     // The rating's terms (expert_rating()).  hot is recent_, used is prior_ + use_; the totals normalize over all
     // MoE layers together.  partner_ is refreshed from hint_ at a re-rank and at an ordering, never per token.
     ExpertHint hint_;                ///< partner memory, fed by observe() from the routing the engine computes
-    double hot_all_ = 0.0, used_all_ = 0.0;   ///< the sums over all MoE layers; used_raw() floors at cold_weight
-    std::vector<uint8_t> cold_w_;             ///< per physical layer: its visit count (cold_weight), filled at load
+    double hot_all_ = 0.0, used_all_ = 0.0;   ///< the sums over all MoE layers; used_raw() floors at 1
     std::vector<double> used_thresh_;              ///< per layer: the top-10% used_ threshold, the admission guard
     std::vector<double> partner_;                  ///< per (layer, expert): B(l,e), from hint_.partners()
     // The profile (format 2): how it loaded, for the one load line, and the checksum an unchanged session skips.

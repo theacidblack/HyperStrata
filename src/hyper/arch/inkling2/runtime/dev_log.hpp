@@ -44,11 +44,6 @@ struct DevRequest {
     double cache_gib = 0.0;
     double cpu_ms = 0.0;
     double route_ms = 0.0;
-    // The PLE table, from the same Stats counters ple_request_line divides.
-    long long ple_pages = 0;
-    double ple_mib = 0.0;
-    double ple_ms = 0.0;
-    double ple_hit = 0.0;
     // The prompt batch's experts, from Stats too.
     long long batch_cached = 0;
     long long batch_staged = 0;
@@ -57,7 +52,6 @@ struct DevRequest {
     std::string arch;
     std::string kv_fmt;
     int kv_rot = 0;
-    std::string idx_fmt;
     int mtp_depth = 0;
     int window = 0;
     int batch = 0;
@@ -100,16 +94,12 @@ struct DevRun {
     long long ngram_n = 0;
     long long gpu = 0;
     long long cpu = 0;
-    long long ple_pages = 0;
-    double ple_mib = 0.0;
-    double ple_ms = 0.0;
     long long max_pos = 0;
 
     // Config echo, copied from the last request.
     std::string arch;
     std::string kv_fmt;
     int kv_rot = 0;
-    std::string idx_fmt;
     int mtp_depth = 0;
     int window = 0;
     int batch = 0;

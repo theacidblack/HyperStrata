@@ -2179,13 +2179,11 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         throw std::runtime_error(o.model + " is a '" + name + "' model, which this engine does not run");
     };
     int cards = 1, devices = 1;
-    // A family whose unit runs on one card is refused before any chain is built: "auto" means "place it
-    // automatically", which here is one card, and an explicit split names a boundary the unit cannot place.
-    // The rule is one table, hyper/core/family_split.hpp.
     std::string split = o.layer_split;
-    if (!hyper::core::resolve_family_split(family.arch, split))
-        throw std::runtime_error(std::string(family.display) +
-                                 " runs on one card; --layer-split is not supported for it");
+    // The rule is one table, hyper/core/family_split.hpp, and both families this engine runs may split, so the
+    // answer is always true; the call stays so a family added here that cannot split lands in one place.  It does
+    // not change `split`: "auto" and a list both pass through untouched.
+    hyper::core::resolve_family_split(family.arch, split);
     if (!split.empty()) ck(cudaGetDeviceCount(&devices), "cudaGetDeviceCount");
     cards = devices;
     // HYPER_CARDS=N: a split's N parts on the devices there are, in turn, so that a split is tried on one card
@@ -3649,7 +3647,10 @@ void Engine::follow(int written) {
     // directly, so only a deep refresh (which feeds set_prediction/set_lifetime) needs the O(experts) rebuild.
     // Speed: PENDING.
     refresh_scores(deep || policy_ == nullptr);
-    if (deep && policy_) refresh_partners();   // the partner bonus, once a half-life, never per token
+    // The partner bonus and the guard threshold, once a half-life, never per token.  Not gated on policy_:
+    // the classic path reads partner_ in expert_rating() and used_thresh_ in the admission, so both must
+    // keep moving when --expert-policy classical leaves policy_ null.
+    if (deep) refresh_partners();
     live_at_ += (size_t) written;
     if (live_at_ >= (size_t) kLiveEvery) {
         live_at_ = 0;

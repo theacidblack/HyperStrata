@@ -377,7 +377,13 @@ fdec_kernel(const float* __restrict__ q, const void* __restrict__ kc, const uint
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 const long long k2 = tb + 16 * w + 8 * nt + 2 * t + j;
-                if (!F16 && k2 <= last) ksc[nt][j] = *reinterpret_cast<const uint4*>(ksg + k2 * swidth);
+                // A 256-wide head has 8 scale blocks (16 bytes); a 128-wide head owns 4 (8 bytes), and the
+                // uint4 load would read 8 bytes past the K-scale array on the last row.  The extra halves are
+                // never used: the S loop runs b < kD / 32.  widen zero-fills .z and .w so the 256 layout is
+                // byte-identical and the 128 load stops at the head's own scales.
+                if (!F16 && k2 <= last)
+                    ksc[nt][j] = kD == 256 ? *reinterpret_cast<const uint4*>(ksg + k2 * swidth)
+                                           : widen(*reinterpret_cast<const uint2*>(ksg + k2 * swidth));
             }
         }
 #pragma unroll

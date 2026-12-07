@@ -3641,7 +3641,10 @@ void Engine::follow(int written) {
     // directly, so only a deep refresh (which feeds set_prediction/set_lifetime) needs the O(experts) rebuild.
     // Speed: PENDING.
     refresh_scores(deep || policy_ == nullptr);
-    if (deep && policy_) refresh_partners();   // the partner bonus, once a half-life, never per token
+    // The partner table and the used guard feed expert_rating() and the classic admission whether or not a
+    // policy is in use: with --expert-policy classic policy_ is null and expert_rating() reads partner_ directly.
+    // Both are refreshed once a half-life, never per token.
+    if (deep) refresh_partners();
     live_at_ += (size_t) written;
     if (live_at_ >= (size_t) kLiveEvery) {
         live_at_ = 0;

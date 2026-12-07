@@ -652,7 +652,7 @@ protected:
     /// once per written follow(); never in the GPU stream.  full=false with a policy skips the O(experts) rebuild:
     /// expert_rating() then reads policy_->value() and only policy_->refresh() runs.  Speed: PENDING.
     void refresh_scores(bool full = true);
-    /// Recompute partner_ and used_thresh_ from the hint, at an ordering and once per re-rank, never per token.
+    /// Recompute partner_ and used_thresh_ from the hint, at an ordering and once per half-life, never per token.
     void refresh_partners();
     /// The load line: how many resident slots came from hot and how many from used, and the weights.
     void report_rating() const;
@@ -1369,7 +1369,7 @@ protected:
     std::vector<uint32_t> read_use_;
     bool read_active_ = false;       ///< read()'s layer-major path is counting into read_use_
     // The rating's terms (expert_rating()).  hot is recent_, used is prior_ + use_; the totals normalize over all
-    // MoE layers together.  partner_ is refreshed from hint_ at a re-rank and at an ordering, never per token.
+    // MoE layers together.  partner_ is refreshed from hint_ at a half-life and at an ordering, never per token.
     ExpertHint hint_;                ///< partner memory, fed by observe() from the routing the engine computes
     double hot_all_ = 0.0, used_all_ = 0.0;   ///< the sums over all MoE layers; used_raw() floors at 1
     std::vector<double> used_thresh_;              ///< per layer: the top-10% used_ threshold, the admission guard

@@ -457,6 +457,7 @@ if(HYPER_BUILD_TESTS)
   # Qwen4-35B-A3B's shape from a synthetic qwen4exp header: geometry and refusals (no GPU, no model)
   add_executable(qwen4_geometry_test tests/core/qwen4_geometry_test.cpp)
   target_include_directories(qwen4_geometry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)
+ target_compile_definitions(qwen4_geometry_test PRIVATE "GGUF_READER_HEADER=\"artifact/gguf_reader.hpp\"")
   target_link_libraries(qwen4_geometry_test PRIVATE hyper_artifact)
   add_test(NAME qwen4_geometry_test COMMAND qwen4_geometry_test)
 

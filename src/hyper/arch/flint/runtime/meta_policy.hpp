@@ -93,8 +93,12 @@ inline StopIds stop_ids_from(const MetaGet& get) {
     StopIds out;
     for (const char* key : kKeys) {
         const MetaValue* v = get(key);
-        if (!v || !v->is_num() || v->u > 0x7fffffffu) continue;
-        const int32_t id = (int32_t) v->u;
+        // is_num() admits F32/F64, whose payload read_value() fills in .f only (.u stays 0), so the value is read
+        // through num(); the integer path is the same cast of the same bits as before.
+        if (!v || !v->is_num()) continue;
+        const double n = v->num();
+        if (n < 0.0 || n > 2147483647.0) continue;   // out of int32 range (a negative id arrives as a huge .u)
+        const int32_t id = (int32_t) n;
         bool seen = false;
         for (int32_t have : out.ids) seen = seen || have == id;
         if (seen) continue;
@@ -122,7 +126,8 @@ inline int read_add_bos(const MetaGet& get) {
                              "stands, no BOS is added\n");
         return -1;
     }
-    if (v->u != 0)
+    // num(), not .u: a F32/F64 value fills .f only, so .u reads 0 and true would pass as false.
+    if (v->num() != 0.0)
         throw std::runtime_error("the GGUF sets tokenizer.ggml.add_bos_token true; this engine never adds a BOS "
                                  "(the tokenizer pack writes add_bos_token false), so it refuses rather than run "
                                  "a prompt without the model's BOS");

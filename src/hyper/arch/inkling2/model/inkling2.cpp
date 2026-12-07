@@ -234,7 +234,11 @@ void Inkling2::load_layer(int il) {
         tok_norm_ = upload(gg_->find("token_embd_norm.weight"), "token_embd_norm.weight", e, 1, kF32);
         out_query_ = upload(gg_->find("output_res_query.weight"), "output_res_query.weight", e, 1, kF32);
     }
-    B.swa = swa_[(size_t) il];
+    // swa_ holds exactly the n_layer_ physical layers the pattern describes (load_geometry, :175).  The
+    // base loader appends the model's own nextn block at il == n_layer_ (block_layer_), which the pattern
+    // does not cover; it is not read out of bounds and is treated as a full-attention block, the loader's
+    // value-initialized default.
+    B.swa = il < (int) swa_.size() && swa_[(size_t) il];
     // The launches read the position on the card (at_) when they are recorded: head_key()/tail_key() give each of
     // the 48 applications its own graph.  The q4 debug check syncs and prints, so it stays on the one-by-one path;
     // with a drafter the last layer's tail commits the drafter's caches from the host's position, so it is not

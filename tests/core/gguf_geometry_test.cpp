@@ -125,6 +125,7 @@ int main(int argc, char** argv) {
             const fs::path p = d.path / name;
             std::ofstream f(p, std::ios::binary | std::ios::trunc);
             f.write((const char*) bytes.data(), (std::streamsize) bytes.size());
+            f.close();   // the reader opens the file with FILE_SHARE_READ only
             std::string why;
             try { hyper::GgufFile g(p.string()); }
             catch (const std::exception& e) { why = e.what(); }

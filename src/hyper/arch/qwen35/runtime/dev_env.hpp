@@ -29,7 +29,6 @@ struct DevEnvInputs {
     int ctx = -1;
     std::string kv;
     int kv_rot = 0;
-    std::string idx_kv;
     int mtp_depth = -1;
     int window = -1;
     int batch = -1;
@@ -91,7 +90,6 @@ struct DevEnv {
     long long ctx = -1;
     std::string kv;
     long long kv_rot = -1;
-    std::string idx_kv;
     long long mtp_depth = -1;
     long long window = -1;
     long long batch = -1;

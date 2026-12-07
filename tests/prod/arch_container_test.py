@@ -23,9 +23,14 @@ SOURCE_SUFFIXES = (".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp")
 # Sources every engine must compile for itself.  Qwen3.6 adds fattn.cu.
 OWNED_SOURCES = (
     "kernels.cu", "fwht.cu", "mmq.cu", "mmq_nvfp4.cu", "mmq_nvfp4_halves.cu",
-    "native_mmvq.cu", "gdn_mma.cu", "device.cu", "gpu_lane.cpp", "memory.cpp",
+    "native_mmvq.cu", "device.cu", "gpu_lane.cpp", "memory.cpp",
     "draft_policy.cpp", "suffix_drafter.cpp",
 )
+
+# GDN is Qwen4's own mechanism.  Qwen3.6 and Flint still carry the group because their
+# kernels.cu includes it under HYPER_GDN_MMA; Inkling 2 never called gdn_mma_step and
+# dropped the five files on 2026-12-07.  This list keeps that fact checked both ways.
+GDN_OWNERS = ("qwen35", "flint", "qwen4")
 
 # The container skeleton.  Every engine uses these names; a module that means the
 # same thing is spelled the same way in all four, and a new arch copies the same
@@ -87,6 +92,10 @@ def main() -> int:
         # The engine owns the implementation it compiles, wherever its modules put it.
         for name in OWNED_SOURCES:
             s.check(any(folder.rglob(name)), f"{arch}: carries {name}")
+
+        # A group an engine does not call is absent, not carried for decoration.
+        s.check(any(folder.rglob("gdn_mma.cu")) == (arch in GDN_OWNERS),
+                f"{arch}: gdn_mma.cu is present exactly when this engine calls it")
 
         # The engine owns the implementation it compiles, and declares it in its own
         # BUILD.txt; the shared wrapper generator reads that file and nothing else.

@@ -4,9 +4,16 @@
 // in the data section, and the tensors' payloads, each filled with a pattern the test can recognise.
 #pragma once
 
-#include "hyper/artifact/gguf_reader.hpp"
-
 #include <cstdint>
+
+// The writer needs only TensorInfo and tensor_payload_bytes, but a test that compiles an
+// engine's own reader must see that reader's copy, not a second one with the same symbols
+// in the same translation unit.  Such a target defines GGUF_READER_HEADER to its path.
+#ifdef GGUF_READER_HEADER
+#include GGUF_READER_HEADER
+#else
+#include "hyper/artifact/gguf_reader.hpp"
+#endif
 #include <cstring>
 #include <filesystem>
 #include <fstream>

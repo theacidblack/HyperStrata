@@ -1,12 +1,15 @@
-// include/hyper/core/geometry.hpp - the model's geometry: one struct for the shape a model file declares and
-// the shape the kernels are compiled for.
+// src/hyper/arch/inkling2/core/geometry.hpp - the Inkling-2-Mini geometry: one struct for the shape the
+// model file declares, written once so a kernel that pins a number can name the same value.
 //
-// A model file's geometry is read from its own metadata (`hyper::core::geometry_from_gguf`, family_layout.hpp),
-// and the engine passes that struct everywhere it needs a dimension.  The CUDA kernels still fix most of these
-// numbers at compile time (`constexpr int N = 2560` and the like); `kCompiledGeometry` is that shape, written
-// once, and each kernel that pins a number `static_assert`s it against this struct.  So a kernel and this file
-// cannot drift apart without the build failing, and a model file of another shape is refused at load with the
-// metadata key that differs instead of mis-running.
+// The live shape is read from the GGUF by load_geometry() (model/inkling2.cpp:35) and held in Engine's
+// members; the numbers here restate the published Inkling-2-Mini values.  A model file of another shape
+// is refused at load by load_geometry()/load_shape(), not here.
+//
+// What this file asserts: exactly one field, ssm_state_size, is checked against a compiled constant, by
+// the inherited GDN reference kernel (kernels/verify_kernels.cu:28, compiled here per BUILD.txt:29).
+// Nothing else in this engine reads ModelGeometry or kCompiledGeometry: no other kernel static_asserts a
+// field, and no engine source names the struct.  The remaining values are documentation of the shipped
+// model, not a loader contract.
 //
 // Dependency-free on purpose: the kernels include it.
 #pragma once
@@ -15,61 +18,29 @@
 
 namespace hyper::core {
 
-/// Every field is a number a kernel depends on, so a change to the compiled values is a change to a kernel
-/// contract and not a tuning knob.  The defaults are the shape the kernels are compiled for; the GGUF key each
-/// field is read from is named beside it.
+/// Every field below is an Inkling-2-Mini number, cited at the line that reads or records it.  A change
+/// to ssm_state_size is a change to the verify kernel's contract; the rest change nothing at build time.
 struct ModelGeometry {
-    int64_t n_embd = 2560;          ///< embedding_length
-    int64_t n_layers = 48;          ///< block_count (the trunk)
-    int64_t qsa_interval = 4;       ///< full_attention_interval: every 4th layer is full attention, 3, 7, ... 47
-    int64_t n_vocab = 248320;       ///< the length of tokenizer.ggml.tokens
-    double rms_eps = 1e-6;          ///< attention.layer_norm_rms_epsilon
+    int64_t n_embd = 2304;          ///< embedding_length (runtime/engine.cpp:1851; docs/models/inkling2.md:50)
+    int64_t n_layers = 24;          ///< physical layers; block_count is 24 in the loop layout and 48 slots in
+                                    ///< the root layout (docs/models/inkling2.md:42; model/inkling2.cpp:66-73)
+    int64_t n_vocab = 201024;       ///< padded vocab_size (docs/models/inkling2.md:276; engine.cpp:1855-1857)
+    double rms_eps = 1e-6;          ///< attention.layer_norm_rms_epsilon (runtime/engine.cpp:1864; docs/models/inkling2.md:53)
 
-    // GDN (36 layers)
-    int64_t ssm_state_size = 128;        ///< ssm.state_size: the key head width, and the value head width
-    int64_t ssm_k_heads = 16;            ///< ssm.group_count
-    int64_t ssm_v_heads = 48;            ///< ssm.time_step_rank
-    int64_t ssm_d_conv = 4;              ///< ssm.conv_kernel
-    int64_t ssm_conv_channels = 10240;   ///< 2*128*16 + 128*48, derived
-    int64_t ssm_value_dim = 6144;        ///< ssm.inner_size, 128 * 48
+    int64_t n_head = 24;            ///< attention.head_count (model/inkling2.cpp:85; docs/models/inkling2.md:45)
+    int64_t n_head_kv = 8;          ///< attention.head_count_kv (model/inkling2.cpp:86; docs/models/inkling2.md:45)
+    int64_t head_dim = 128;         ///< attention.key_length (= attention.value_length) (inkling2.cpp:87; docs:45)
 
-    // QSA (12 layers)
-    int64_t n_head = 24;            ///< attention.head_count
-    int64_t n_head_kv = 2;          ///< attention.head_count_kv
-    int64_t head_dim = 256;         ///< attention.key_length (= attention.value_length)
-    int64_t n_rot = 64;             ///< rope.dimension_count: the rotated slice of head_dim and of idx_key_dim
-    int64_t idx_q_heads = 4;        ///< attention.indexer.head_count
-    int64_t idx_key_dim = 128;      ///< attention.indexer.key_length
-    int64_t idx_block = 4;          ///< the non-zero attention.compress_ratios entry: one pooled key per 4 cells
-    int64_t idx_top_k = 2048;       ///< attention.indexer.top_k: cells of selection budget
+    int64_t n_expert = 128;         ///< expert_count (runtime/engine.cpp:1865; docs/models/inkling2.md:51)
+    int64_t n_expert_used = 8;      ///< expert_used_count (runtime/engine.cpp:1866; docs/models/inkling2.md:51)
+    int64_t n_ff = 1152;            ///< expert_feed_forward_length (runtime/engine.cpp:1867; docs/models/inkling2.md:50)
 
-    // gated residual, on every layer
-    int64_t hc = 4;                 ///< hyper_connection.count
-    int64_t hc_lr = 320;            ///< hyper_connection.low_rank
-
-    // MoE, on every layer
-    int64_t n_expert = 512;         ///< expert_count; pruned variants (GSQ-RCO Coder) ship fewer
-    int64_t n_expert_used = 10;     ///< expert_used_count
-    int64_t n_ff = 640;             ///< expert_feed_forward_length (= expert_shared_feed_forward_length)
-
-    // appended after the compiled shape; the defaults keep the compiled values
-    int64_t n_ff_shexp = 640;       ///< the shared expert's FFN width (equal to n_ff in the compiled shape)
-
-    constexpr bool has_indexer() const { return idx_q_heads > 0; }              ///< false: dense attention only
-    constexpr bool has_hyper_connections() const { return hc > 0; }             ///< false: plain pre-norm residual
-    constexpr int64_t hc_dim() const { return hc * n_embd; }
-    /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.
-    constexpr int64_t n_qsa_layers() const { return n_layers / qsa_interval; }
-    constexpr int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
+    /// The one compiled constant this engine checks: the inherited GDN reference kernel pins its state
+    /// size here.  It is not an Inkling-2 dimension; it is kept because kernels/verify_kernels.cu:28 reads it.
+    int64_t ssm_state_size = 128;   ///< kernels/verify_kernels.cu:28 static_assert
 };
 
-/// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here.
+/// The shape the kernels are compiled for.  A kernel that pins a dimension at compile time asserts this field.
 inline constexpr ModelGeometry kCompiledGeometry{};
-
-/// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
-/// = 4` and an explicit `attention.compress_ratios` array - and the guard checks that the two agree.
-inline bool is_qsa_layer(const ModelGeometry& g, int64_t layer) {
-    return layer % g.qsa_interval == g.qsa_interval - 1;
-}
 
 }  // namespace hyper::core

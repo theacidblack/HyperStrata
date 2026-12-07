@@ -3633,7 +3633,10 @@ void Engine::follow(int written) {
     // directly, so only a deep refresh (which feeds set_prediction/set_lifetime) needs the O(experts) rebuild.
     // Speed: PENDING.
     refresh_scores(deep || policy_ == nullptr);
-    if (deep && policy_) refresh_partners();   // the partner bonus, once a half-life, never per token
+    // The partner bonus and the per-layer used guard: one O(experts) pass per half-life on every policy path, never
+    // per token.  expert_rating() and the classic admission read partner_ and used_thresh_ when there is no policy,
+    // so those two tables are rebuilt here too, not only on the adaptive path.
+    if (deep) refresh_partners();
     live_at_ += (size_t) written;
     if (live_at_ >= (size_t) kLiveEvery) {
         live_at_ = 0;

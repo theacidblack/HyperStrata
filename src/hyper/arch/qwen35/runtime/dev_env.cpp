@@ -386,7 +386,6 @@ DevEnv dev_env_gather(const DevEnvInputs& in) {
     out.ctx = in.ctx;
     out.kv = in.kv;
     out.kv_rot = in.kv_rot;
-    out.idx_kv = in.idx_kv;
     out.mtp_depth = in.mtp_depth;
     out.window = in.window;
     out.batch = in.batch;
@@ -449,7 +448,6 @@ std::vector<std::string> dev_env_lines(const DevEnv& env) {
     add_num(out, "ctx", env.ctx);
     add(out, "kv", env.kv);
     add_num(out, "kv_rot", env.kv_rot);
-    add(out, "idx_kv", env.idx_kv);
     add_num(out, "mtp_depth", env.mtp_depth);
     add_num(out, "window", env.window);
     add_num(out, "batch", env.batch);

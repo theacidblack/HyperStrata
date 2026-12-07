@@ -105,6 +105,8 @@ __global__ void attend_mask_kernel(const float* __restrict__ q, const void* __re
         const void* kb = mask_row<FMT>(kc, off);
         const void* vb = mask_row<FMT>(vc, off);
         const uint16_t* sb = FMT == kFmtF16 ? nullptr : ks + (size_t) p * srow + sstride;
+        // V has its own per-block scales: K's must never decode the value blend.
+        const uint16_t* sbv = FMT == kFmtF16 ? nullptr : vs + (size_t) p * srow + sstride;
         float dot = 0.f;
 #pragma unroll
         for (int i = 0; i < kPer; ++i) {
@@ -125,7 +127,7 @@ __global__ void attend_mask_kernel(const float* __restrict__ q, const void* __re
 #pragma unroll
         for (int i = 0; i < kPer; ++i) {
             const int j = lane + 32 * i;
-            acc[i] += w * mask_key<FMT>(vb, sb, j);
+            acc[i] += w * mask_key<FMT>(vb, sbv, j);
         }
     }
     const float inv = l > 0.f ? 1.f / l : 0.f;

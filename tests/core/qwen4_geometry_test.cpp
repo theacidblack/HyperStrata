@@ -150,8 +150,9 @@ int main() {
         for (auto it = kv.begin(); it != kv.end(); ++it)
             if (it->key == "qwen4exp.nextn_predict_layers") { it->u = 0; break; }
         const std::string err = shape_of(d.path, kv, s);
-        check(err.empty() && s.n_nextn == 0 && s.n_layer == 40,
-              "a file with nextn_predict_layers 0 loads as a trunk-only model");
+        // 41 blocks with no nextn block is not a 40-block trunk file: the pair is inconsistent.
+        check(has(err, "40 trunk blocks") && has(err, "block_count 40"),
+              "41 blocks with nextn_predict_layers 0 is refused as an inconsistent pair");
     }
     {
         hyper::Qwen4Shape s;
@@ -171,10 +172,11 @@ int main() {
             if (it->key == "qwen4exp.nextn_predict_layers") { it->u = 0; break; }
         // A 40-block file carries 40-entry per-block arrays, not 41: block 40 does not exist.
         for (auto it = kv.begin(); it != kv.end(); ++it)
-            if ((it->key == "qwen4exp.attention.recurrent_layers" || it->key == "qwen4exp.compress_ratios") &&
+            if ((it->key == "qwen4exp.attention.recurrent_layers" || it->key == "qwen4exp.attention.compress_ratios") &&
                 it->arr.size() == 41)
                 it->arr.pop_back();
         const std::string err = shape_of(d.path, kv, s);
+        if (!err.empty()) std::fprintf(stderr, "  trunk-only refusal: %s\n", err.c_str());
         check(err.empty() && s.block_count == 40 && s.n_layer == 40 && s.n_nextn == 0,
               "block_count 40 with no nextn layers loads as a trunk-only model");
         std::vector<fixture::Kv> bad = kv;

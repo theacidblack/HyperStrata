@@ -119,7 +119,9 @@ struct DevRun {
 /// True only for HYPER_DEV_LOG=1, =on or =true (any case).  Unset, empty, 0, false: off.
 bool dev_log_enabled();
 
-/// The short KV format name the dev line prints: q4_0, q8_0, f16, int8, int8k, auto.
+/// The short KV format name the dev line prints: q4_0, q8_0 or f16.  The engine refuses --kv int8 and
+/// --kv int8k by name at open, so those two arms can never reach this line; the switch keeps its mappings
+/// for completeness and returns "auto" for a value it does not know.
 const char* dev_kv_format_name(int kv_format);
 
 /// "DEV req=... pos=..." one line, key=value, single spaces, ASCII, stable order.  finish has

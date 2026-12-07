@@ -357,6 +357,10 @@ void Qwen4::load_layer(int il) {
 // Block 40's own weights (its attention, MoE, hyper-connections) and its nextn tensors are loaded by
 // load_layer() in both passes.  This hook only refuses a block that cannot draft with the math this unit has.
 void Qwen4::load_drafter() {
+    // The hook runs on every card of a layer split, but block 40 is loaded and run only on the card that ends
+    // the model: runs() gives block 40 to that card alone, the same condition load_layer() loads its nextn
+    // tensors and out_norm_ under.  A card below it has an empty block 40, so nothing here may inspect it.
+    if (!runs(n_layer_)) return;
     // The first load pass only counts bytes: no tensor has a place on the card yet, so its presence cannot be
     // checked there.  dense_ is the arena the second pass fills.
     if (dense_ == nullptr) return;

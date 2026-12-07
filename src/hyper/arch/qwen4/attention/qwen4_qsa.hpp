@@ -60,9 +60,9 @@ inline constexpr int kQsaSparseAbove = 2048;        ///< tokens above which the 
 
 /// The indexer cache's storage.  q4_0 is the engine default: 72 bytes a 128-key instead of f16's 256, so 11
 /// layers cost 3.5x less VRAM and the score reads 3.5x fewer bytes.  q8_0 and f16 stay selectable.
-/// Owner report 2026-12-06: q4_0 AND q8_0 both degrade Qwen4 - it gets stuck repeating tool calls - while
-/// f16 works.  Both packed formats share one code path, so this is a defect to find, not a precision limit;
-/// the launcher defaults to f16 until it is fixed.
+/// The 2026-12-06 report that q4_0 and q8_0 repeated tool calls was a packed-pool bug, not a precision limit:
+/// qsa_pool_packed_kernel() compared a chunk's block against the block count instead of first_block + count,
+/// so every packed pool after the first chunk was skipped.  Fixed there; q4_0 ships as the default again.
 enum class QsaCacheFmt : int { kF16 = 0, kQ8_0 = 1, kQ4_0 = 2 };
 inline constexpr QsaCacheFmt kQsaCacheDefault = QsaCacheFmt::kQ4_0;
 

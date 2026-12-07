@@ -139,6 +139,16 @@ public:
                 std::snprintf(tail, sizeof(tail), "-%05d-of-%05d.gguf", i, n);
                 files_.push_back(std::make_unique<GgufFile>(base + tail));
                 paths_.push_back(base + tail);
+                // GgufModel::validate_split (artifact/gguf_reader.hpp:612) is not reachable from here: it is a
+                // private member of a class this engine no longer uses.  Its split.count / split.no rule is
+                // applied to each later shard here, so another model's file renamed into the family is refused
+                // instead of being read as this one's.  It is pure metadata; no weights are touched.
+                const GgufFile& f = *files_.back();
+                const MetaValue* sc = f.get("split.count");
+                const MetaValue* sn = f.get("split.no");
+                if (!sc || !sn || !sc->is_num() || !sn->is_num() || (int) sc->u != n || (int) sn->u != i - 1)
+                    throw std::runtime_error(f.path() + " does not declare itself shard " + std::to_string(i) +
+                                             " of " + std::to_string(n) + " (split.count / split.no)");
             }
         }
         for (const auto& f : files_)

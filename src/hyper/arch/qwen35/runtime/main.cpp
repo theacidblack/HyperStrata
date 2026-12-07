@@ -2658,7 +2658,6 @@ int main(int argc, char** argv) {
         env_in.ctx = engine.max_context();
         env_in.kv = hyper::dev_kv_format_name(engine.kv_format());
         env_in.kv_rot = engine.kv_rotate() ? 1 : 0;
-        env_in.idx_kv = "q4_0";
         env_in.mtp_depth = ss.mtp_guesses;
         env_in.window = engine.max_window();
         env_in.batch = engine.max_rows();

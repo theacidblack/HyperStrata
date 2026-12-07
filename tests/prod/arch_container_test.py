@@ -8,6 +8,7 @@ an engine silently starts reading another engine's directory.
 """
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -43,7 +44,7 @@ ROOT_DOCS = (
 )
 
 # Shared libraries the engine binary must not link.
-RETIRED_LIBS = ("strata_poly_engine", "strata_kernels", "strata_spec")
+RETIRED_LIBS = ("hyper_engine", "hyper_kernels", "hyper_spec")
 
 
 def main() -> int:
@@ -121,11 +122,12 @@ def main() -> int:
     hyper_link = cmake.split("target_link_libraries(hyper PRIVATE", 1)[1].split(")", 1)[0]
     for lib in RETIRED_LIBS:
         s.check(lib not in hyper_link, f"hyper does not link {lib}")
-    s.check("strata_poly_engine" not in cmake, "strata_poly_engine is not defined")
+    s.check(not re.search(r"add_(?:library|executable)\(\s*hyper_engine\b", cmake),
+            "hyper_engine is not defined")
 
     # No engine header is global any more.
     prelude = (DEV / "src/hyper/shell/prelude.hpp").read_text(encoding="utf-8")
-    for header in ("strata/hyper/kernels.hpp", "strata/hyper/fwht.hpp", "../mmq.hpp"):
+    for header in ("hyper/hyper/kernels.hpp", "hyper/hyper/fwht.hpp", "../mmq.hpp"):
         s.check(header not in prelude, f"prelude does not pin {header}")
 
     return s.report()

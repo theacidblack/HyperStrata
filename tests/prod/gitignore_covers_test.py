@@ -41,7 +41,7 @@ REQUIRED = {
     "/scratch/": "local scratch",
     "/local/": "local output",
     "/tmp/": "local temporary output",
-    "*.warm-start": "a warm-start file outside the strata-* name",
+    "*.warm-start": "a warm-start file outside the hyper-* name",
     "*.warm-start-*.bin": "a split warm-start file",
 }
 

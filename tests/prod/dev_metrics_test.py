@@ -38,7 +38,7 @@ def main() -> int:
 
     s.eq(DM.parse_log("xDEV req=1\n")[0], [], "a prefixed line is not a dev line")
     s.check(DM.parse_log("xDEV_RUN requests=1\n")[1] is None, "a prefixed run line is ignored")
-    s.check(DM.parse_kv("strata serve: prompt 20000 tokens") is None, "an engine line is ignored")
+    s.check(DM.parse_kv("hyper serve: prompt 20000 tokens") is None, "an engine line is ignored")
     s.check(DM.parse_kv("") is None, "an empty line is ignored")
     s.eq(DM.parse_kv("DEV req=1 keepme noequals bad==x"),
          {"req": "1", "bad": "=x"}, "a malformed token is skipped, the rest survives")

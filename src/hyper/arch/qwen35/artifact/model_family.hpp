@@ -1,7 +1,7 @@
 // include/hyper/artifact/model_family.hpp - which model family a GGUF holds, from its general.architecture.
 //
 // The metadata reader, geometry and layout tables know Qwen3.6-35B-A3B (`qwen35moe`) here.  The live hyper engine
-// runs its three families through its own registry (src/hyper/engine.cpp); this header is the metadata parser and
+// runs its families through its own registry (src/hyper/engine.cpp); this header is the metadata parser and
 // guard only.  A family this engine path does not run is refused with `model_family_not_supported`, not mis-run.
 //
 // No dependencies: the GGUF reader (the architecture guard) and the core geometry both include this.

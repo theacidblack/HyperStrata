@@ -20,11 +20,13 @@ Scope: `src/hyper/arch/flint/`. Paths are relative to this folder.
 | `cuda_runtime.h`, `cuda_fp16.h`, `cuda.h`, `cublas_v2.h`, `mma.h` | CUDA toolkit | the toolkit |
 | standard library, Windows/POSIX | system | the system |
 
-Measured 2026-12-07: the only quoted includes that leave the folder are
-`hyper/host/conversation_file.hpp` and `hyper/host/conversation_memory.hpp`
-(both in `shell/prelude.hpp`). No include resolves under `arch/qwen35/`,
+Measured 2026-12-07 (P3): no include resolves under `arch/qwen35/`,
 `arch/inkling2/` or `arch/qwen4/`; those engines are named here because the
-exclusion is the point of the page.
+exclusion is the point of the page. The quoted includes that leave the folder are,
+in full: the pinned llama.cpp headers in the table above (including
+`common.cuh`, `mmq.cuh`, `mma.cuh`, `quantize.cuh` and `ggml-common.h` from its CUDA
+tree), `hyper_build_arch.h`, and `hyper/host/conversation_file.hpp` /
+`hyper/host/conversation_memory.hpp` (both in `shell/prelude.hpp`).
 
 Every generated wrapper starts with `shell/prelude.hpp`, so the prelude is live even
 though no engine source includes it.
@@ -43,29 +45,29 @@ names (`tests/engines/flint/host/meta_policy_test.cpp`, `tests/engines/flint/hos
 
 ## 4. Other-family names that remain
 
-Comments and one metadata enum row. They are defects under
-`src/hyper/AGENTS.md` rule 4 and are tracked in `TODO.md` W6; none of them changes
-this engine's behaviour today.
+Two files, fourteen lines, measured 2026-12-07 after the P3 sweep. Both are
+compatibility surfaces, not reachable shape; neither changes this engine's
+behaviour today. (The sweep's `LFM` token also matches `kHalfMin` / `kHalfMax` /
+`half_min_` in `core/expert_policy.hpp`, `kernels/q8_1_finite.hpp` and
+`runtime/engine.cpp`; those thirteen lines are a false positive, not a family.)
 
 | file | lines that name another family | kind |
 | --- | ---: | --- |
-| `runtime/engine.cpp` | 23 | comments |
-| `artifact/gguf_reader.hpp` | 17 | comments and a `qwen35moe` architecture check |
-| `runtime/engine.hpp` | 13 | comments |
-| `kernels/kernels.cu` | 8 | comments |
-| `artifact/model_family.hpp` | 7 | the `Qwen35Moe` enum row and its strings; the row is unreachable for a `flint` file |
-| `core/expert_policy.hpp` | 7 | comments |
-| `vision/vision.cpp` | 6 | comments |
-| `runtime/runtime.hpp` | 4 | comments |
-| `cache/conversations.hpp` | 3 | comments |
-| `kernels/kernels.hpp` | 3 | comments |
-| `core/family_split.hpp`, `core/geometry.hpp`, `kernels/iq_kernels.cu`, `runtime/halves_policy.hpp`, `kernels/q8_1_finite.hpp` | 2 each | comments |
-| `cache/spill.hpp`, `kernels/mmq_nvfp4_halves.cu`, `kernels/native_mmvq.cu`, `vision/vision_registry.hpp` | 1 each | comments |
+| `kernels/kernels.hpp` | 6 | declarations of the `dsv4_*` kernels. No definition and no caller in this engine; they belong to the Qwen4 indexer and are dead here. Recorded for the kernels owner, not edited from the support layer |
+| `vision/vision.cpp` | 8 | projector kinds from llama.cpp's own `clip.h` (`PROJECTOR_TYPE_GLM_EDGE`, `GLM4V`, `GEMMA3`, `GEMMA3NV`, `GEMMA4V`, `GEMMA4UV`, `LFM2` and its preprocessor). The switch maps the library's enum onto its preprocessors; the `flint` row has no projector, so it is never entered |
 
-What is gone: the other-unit `#include`s in `runtime/engine.cpp`, their enum members,
-registry rows, arch-string rows and factory cases; the Qwen4 PLE include and
-calls in `runtime/main.cpp`; the other families' rows in `vision/vision_registry.hpp`;
-and the Inkling 2V projector case in `vision/vision.cpp`.
+Removed 2026-12-07 (P3): `artifact/model_family.hpp` and `core/geometry.hpp`
+(the Qwen4 geometry struct and the unreachable `Qwen35Moe` family row), the
+`qwen35moe` architecture guard and the family helpers in
+`artifact/gguf_reader.hpp`, the `inkling2` arm in `core/family_split.hpp`, the
+HIP/ROCm arms in `platform/device.cu`, and the PLE and indexer fields in
+`runtime/dev_log.*`, `runtime/main.cpp` and `runtime/dev_env.cpp`.
+
+What is gone from earlier waves: the other-unit `#include`s in `runtime/engine.cpp`,
+their enum members, registry rows, arch-string rows and factory cases; the Qwen4
+PLE include and calls in `runtime/main.cpp`; the other families' rows in
+`vision/vision_registry.hpp`; and the Inkling 2V projector case in
+`vision/vision.cpp`.
 
 ## 5. Libraries a build links
 

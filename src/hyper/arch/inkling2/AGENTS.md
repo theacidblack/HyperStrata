@@ -74,15 +74,15 @@ by `general.architecture` (`root_layout_`, `model/inkling2.cpp` 62-73).
 ## 5. Tests
 
 - `hyper_ink_kv_fmt_test` (`tests/engines/inkling2/model/ink_kv_fmt_test.cu`, `add_test` in the parent
-  CMakeLists at 2279). Writes the same K and V into q4_0, q8_0 and fp16 caches
+  CMakeLists at 2282). Writes the same K and V into q4_0, q8_0 and fp16 caches
   and checks each lane against a host reference. Needs a card; exits 77 without
   one.
 - `inkling2_quant_rows_test` (`tests/engines/inkling2/kernels/quant_rows_test.cpp`),
   `inkling2_iq1_s_parity_test` (`tests/engines/inkling2/kernels/iq1_s_parity_test.cu`) and
   `inkling2_mmq_fallback_test` (`tests/engines/inkling2/kernels/mmq_fallback_test.cu`): the parent
-  registers all three from this folder's paths (`dev/CMakeLists.txt` 2286-2360).
+  registers all three from this folder's paths (`dev/CMakeLists.txt` 2289-2364).
 - `inkling2_meta_test` (`tests/engines/inkling2/host/meta_required_test.cpp`,
-  `dev/CMakeLists.txt:2369`): the required-metadata refusals.
+  `dev/CMakeLists.txt:2373`): the required-metadata refusals.
 - `tests/arch/inkling2_loop_layout_test.py`: the loop layout is accepted, both
   arch strings register, and the three refusals fire.
 - `tests/arch/vision_registry_test.cpp`: the `inkling2v` projector and the
@@ -167,13 +167,13 @@ The geometry a maintainer must not break:
   (`docs/models/inkling2.md:270`; section 6 above).
 - Vision is a separate `mmproj` file with the `inkling2v` projector,
   projection_dim 2304; a 640x640 picture makes 256 rows
-  (`docs/models/inkling2.md:15,263`; `vision/vision.cpp` 186-205). This is the
+  (`docs/models/inkling2.md:15,263`; `vision/vision.cpp` 132-154). This is the
   only arch that reads pictures.
 
 ## 10. Quant support
 
-- `SUPPORT.md` beside this file is the claim of record: the native table at 35-58
-  and the requantized/refused table at 69-77. A dispatch table alone is not
+- `SUPPORT.md` beside this file is the claim of record: the native table at 41-64
+  and the requantized/refused table at 79-87. A dispatch table alone is not
   support (`SUPPORT.md:7,16`).
 - Any type change updates `SUPPORT.md` in the same change: add or remove the row,
   and change its verdict only with a load record and a parity check.
@@ -188,8 +188,8 @@ The geometry a maintainer must not break:
 Update these in the same session as the change, not later:
 
 - `SUPPORT.md`: any quant, lane or published-file verdict.
-- `TODO.md`: W9 quant gaps (heading at `TODO.md:155`), W10 lanes (`:314`), W11
-  ecosystem (`:409`), W12 metadata (`:627`); add the task when accepted and mark
+- `TODO.md`: W9 quant gaps (heading at `TODO.md:151`), W10 lanes (`:315`), W11
+  ecosystem (`:411`), W12 metadata (`:631`); add the task when accepted and mark
   it done when it lands.
 - `BENCH.md`: every measured run, the best three and the append-only history
   (`BENCH.md:5,11,80`).
@@ -217,7 +217,7 @@ log does not hold.
   compiled SASS major stops at start (`dev/AGENTS.md`, Rules). Same for a wrong
   projector.
 - Pictures need the `inkling2v` llama.cpp patch applied and the vision stage
-  rebuilt (`tools/vision/Add-Inkling2v.ps1:3-7`); without it `vision.cpp:183-191`
+  rebuilt (`tools/vision/Add-Inkling2v.ps1:3-7`); without it `vision.cpp:129-137`
   throws rather than guessing.
 - No change here may make another engine's files, behaviour or lanes worse
   (`../AGENTS.md` rules 9 and 22).
@@ -250,7 +250,7 @@ log does not hold.
   (`BENCH.md:76-78`).
 - A number from another arch never transfers (section 4).
 - Optimize only after the engine is wired, stripped and a baseline is recorded
-  (`TODO.md:12-18`: wire W2 in progress, strip W6, optimize W8). Keep the old
+  (`TODO.md:16-20`: wire W2 in progress, strip W6, optimize W8). Keep the old
   path until the new one wins the median (section 4).
 
 ## Work list

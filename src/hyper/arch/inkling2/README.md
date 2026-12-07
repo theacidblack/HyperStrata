@@ -11,21 +11,23 @@ The parent build compiles this folder through the generated wrappers in
 target `hyper_inkling2` (`dev/CMakeLists.txt:2168-2208`). There is no
 `CMakeLists.txt` in this folder; `BUILD.txt` is the only source list.
 
-## Counts, from a listing on 2026-12-07, wave 2
+## Counts, from a listing on 2026-12-07, wave 3
 
 | item | count |
 | --- | ---: |
-| compiled sources (`BUILD.txt`) | 24 |
-| test/bench/tool copies | 12 |
-| headers | 65 |
+| compiled sources (`BUILD.txt`) | 23 |
+| test/bench/tool copies | 5 |
+| headers | 61 |
 | documents | 10 |
 | `BUILD.txt` | 1 |
-| files on disk | 112 |
-| files without `TODO.md` and `BUILD.txt` | 110 |
+| files on disk | 95 |
+| files without `TODO.md` and `BUILD.txt` | 93 |
 
-The 110 files outside the two local files are 2,483,016 bytes. Wave 2 deleted 19
-files and changed no source content; the byte figure was re-measured after the
-docs were updated.
+The 93 files outside the two local files are 2,307,956 bytes. Wave 2 deleted 19
+files and changed no source content; wave 3 deleted `artifact/model_family.hpp`
+and trimmed the copied GGUF reader, the vision switch and the HIP/Metal arms in
+`platform/device.cu`. The byte figure was re-measured after the docs were
+updated.
 
 ## Layout
 
@@ -34,7 +36,7 @@ docs were updated.
 | `inkling2.hpp` | 1 | the public face: `class Inkling2 final : public Engine` |
 | `runtime/` | 16 | `main.cpp`, `engine.cpp`, `engine.hpp`, `runtime.hpp`, CLI helpers, `dev_*` metrics, policy headers |
 | `model/` | 4 | `inkling2.cpp`, `inkling2.cu`, `inkling2_kernels.hpp`, `meta_defaults.hpp` |
-| `kernels/` | 26 | `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `iq_kernels.cu`, `verify_kernels.cu`, `gdn_mma*`, tile helpers |
+| `kernels/` | 22 | `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `iq_kernels.cu`, `verify_kernels.cu`, tile helpers |
 | `platform/` | 6 | `device.cu`, `gpu_lane.cpp`, `memory.cpp`, `utf8_path.hpp`, `cpu_relax.hpp` |
 | `experts/` | 5 | `cpu_experts.*`, `stage_copy.hpp`, `stage_plan.hpp`, `expert_hint.hpp` |
 | `cache/` | 4 | `conversations.hpp`, `spill.*`, `cache_policy.hpp` |
@@ -77,7 +79,7 @@ docs were updated.
 - The shared engine files, copied from the old flat tree: `runtime/engine.*`,
   `runtime/main.cpp`, `kernels/kernels.cu`, `kernels/fwht.cu`, `kernels/mmq*`,
   `kernels/native_mmvq.cu`, `kernels/iq_kernels.cu`, `kernels/verify_kernels.cu`,
-  `kernels/gdn_mma*`, `experts/cpu_experts*`, `cache/spill*`, `vision/*`,
+  `experts/cpu_experts*`, `cache/spill*`, `vision/*`,
   `runtime/dev_*`, the policy headers, `runtime/runtime.hpp`,
   `cache/conversations.hpp`, `experts/stage_*`, and the shared tests. There is no
   `fattn.hpp` and no `fattn.cu` here.
@@ -126,7 +128,7 @@ same as a failing test.
 ## Pending
 
 - `BUILD.txt` is the only source list. The parent builds the folder as
-  `hyper_inkling2` from the 24 generated wrappers; nothing in the folder is
+  `hyper_inkling2` from the 23 generated wrappers; nothing in the folder is
   compiled any other way.
 - `hyper/hyper/kernels.hpp` and the other `hyper/...` includes resolve from the live
   `include` tree today; the self-contained pass copies them into this folder.

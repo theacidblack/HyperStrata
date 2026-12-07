@@ -51,7 +51,7 @@ llama.cpp import and the CUDA toolkit; `ISOLATION.md` says exactly which.
 | `runtime/` | the host frame: `main.cpp`, `engine.cpp`/`.hpp`, `runtime.hpp`, the CLI and environment helpers, `dev_*` |
 | `model/` | `flint.cpp`, this unit's layers |
 | `kernels/` | the CUDA primitives: `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `iq_kernels.cu`, `verify_kernels.cu`, `gdn_mma.cu`, the `.cuh` helpers and the `gdn_mma*` headers |
-| `artifact/` | the GGUF reader, the split reader and the family table |
+| `artifact/` | the GGUF reader and the split reader |
 | `core/` | the host policy headers the frame reads |
 | `experts/`, `cache/`, `drafter/`, `platform/`, `vision/`, `spec/` | the expert, conversation-store, drafter, device/memory, vision and spec modules |
 | `shell/` | `prelude.hpp`, the one header every generated wrapper includes first |
@@ -99,8 +99,10 @@ no longer on disk.
 
 Cut 2026-12-07: 22 files no build and no test reached. Three headers, six
 host-test copies, and the thirteen kernel-test copies. Each one duplicated a file
-that a root target already compiles, or was included by nothing. The folder keeps
-107 files, 96 of them source or header, 93 of those reachable from the build.
+that a root target already compiles, or was included by nothing. The same wave
+removed two more dead headers, `artifact/model_family.hpp` and `core/geometry.hpp`
+(P3). The folder keeps 97 files, 86 of them source or header, all 86 reachable
+from `BUILD.txt` and `shell/prelude.hpp`.
 
 ## What remains shared
 

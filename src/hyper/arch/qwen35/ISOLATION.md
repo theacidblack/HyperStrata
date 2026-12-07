@@ -41,26 +41,28 @@ handler and stores one atomic flag.
 
 ## 4. Other-family names in shared files
 
-Comments and `--help` text only, except the four `std::getenv` calls in the
-shared staging code. The per-file line counts below are from the earlier audit
-and were not re-counted after wave 2; the deleted test copies are noted under
-the table.
+Comments only, except the four `std::getenv` calls in the shared staging code.
+The counts below were re-taken on 2026-12-07 (wave 3), after the Qwen4-only and
+backend residue was removed from this folder.
 
 | file | lines | kind |
 | --- | ---: | --- |
-| `runtime/engine.cpp` | 12 | comments, plus `getenv("HYPER_STAGE_INFO")` at 8057, `HYPER_STAGE_LOG` at 8105, `HYPER_STAGE_GROUP_MAX` at 8179 and 8183 |
-| `runtime/engine.hpp` | 9 | comments, including the five `stage_*` counters at 1110-1114 |
-| `kernels/kernels.cu` | 7 | comments |
-| `kernels/mmq_nvfp4_halves.cu` | 5 | comments and `HYPER_NVFP4_HALVES` |
-| `attention/fattn.cu` | 2 | comments |
-| `runtime/main.cpp` | 2 | `--help` text for two flags that belong to another engine (`--attn-requant`, `--loop-bf16`) |
-| `runtime/halves_policy.hpp`, `vision/vision.cpp` | 2 each | comments |
-| `kernels/mmq.cu`, `runtime/subsystem_log.hpp` | 1 each | comments |
+| `runtime/engine.cpp` | 22 | comments, plus `getenv("HYPER_STAGE_INFO")` at 8057, `HYPER_STAGE_LOG` at 8105, `HYPER_STAGE_GROUP_MAX` at 8179 and 8183 |
+| `runtime/engine.hpp` | 4 | comments, including the five `stage_*` counters at 1110-1114 |
+| `runtime/runtime.hpp` | 3 | comments (another model's prompt-read figures, quoted for scale) |
+| `kernels/q8_1_finite.hpp` | 2 | `kHalfMax` false matches for the LFM token; not a family name |
+
+Clean in this wave: `core/expert_policy.hpp`, `core/family_split.hpp`,
+`core/device.hpp`, `core/geometry.hpp`, `platform/device.cu`, `vision/vision.cpp`,
+`vision/vision_registry.hpp` (the two rows are this family), `artifact/*`,
+`cache/*`, `drafter/*`, `experts/*`, `spec/*` and `shell/prelude.hpp`. The HIP
+arms are gone from `platform/device.cu`; a HIP-only helper left with no includer
+would have gone with them, but every one was inline in that file.
 
 What is gone: the other-unit `#include`s in `engine.cpp`, their enum members,
 registry rows, arch-string rows and factory cases, and another engine's PLE
-include and calls in `main.cpp`. What remains is dead help text, dead comments
-and the family-neutral `HYPER_*` environment read.
+include and calls in `main.cpp`. What remains is dead comments and the
+family-neutral `HYPER_*` environment read.
 
 ## 5. Libraries a build links
 
@@ -74,7 +76,7 @@ from `BUILD.txt`; this folder has no `CMakeLists.txt`:
 | `ggml-cpu`, `ggml-base` | pinned llama.cpp |
 | `${_hyper_gpu_blas_target}` | cuBLAS |
 | `${_hyper_gpu_runtime_target}` | CUDA runtime |
-| `${_hyper_driver}` | CUDA driver; empty under HIP |
+| `${_hyper_driver}` | CUDA driver |
 | `Threads::Threads` | host threads |
 | `mtmd`, `llama` | only with `HYPER_ENABLE_VISION` |
 

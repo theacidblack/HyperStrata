@@ -31,9 +31,9 @@ changed; nothing was re-verified by a build.
 | P1-1 | `main.cpp` called a sibling engine's PLE table. | fixed in this copy | no include or call remains in `main.cpp`; the three flags are gone. | none | - |
 | P1-2 | `engine.cpp` included and constructed the other three units. | fixed in this copy | `engine.cpp:1989` is `enum class Family { kQwen36 }`; one registry row, one factory case; no other-unit include. | none | - |
 | P1-3 | Staging instrumentation remains in the shared engine; its switches are now family-neutral. | open, renamed | `engine.hpp:1110-1114` (`stage_*` counters); `engine.cpp:8057,8105,8179,8183` (`HYPER_STAGE_*`), plus comments. | Remove with the staging code when it is no longer wanted; it compiles. | L |
-| P1-4 | A sibling engine's CLI help stays in `main.cpp`. | open | `--attn-requant` and `--loop-bf16` help at `main.cpp:2018`, `2022`. | Delete the help and parse lines when the flags go. | S |
+| P1-4 | A sibling engine's CLI help stays in `main.cpp`. | partly fixed in this copy | the `--attn-requant` and `--loop-bf16` help and parse lines are gone from `main.cpp`. The two `Options` members remain unset in `engine.hpp:127,129`; they are dead fields, not a CLI surface. | Remove the two fields with the guess-type branch when the runtime is next edited. | S |
 | P1-5 | `vision_registry.hpp` carried a row for every family. | fixed in this copy | the table now holds `qwen35moe` and `clover_moe` only. | none | - |
-| P1-6 | `vision.cpp` dispatched a sibling engine's projector case. | fixed in this copy | no `PROJECTOR_TYPE_INKLING2V` case remains; the Qwen MLP/VL cases do. | none | - |
+| P1-6 | `vision.cpp` dispatched a sibling engine's projector case. | fixed in this copy | the constructor's projector check admits only `qwen3vl_merger`, and the preprocessor switch now names only `PROJECTOR_TYPE_QWEN3VL`; every other type falls to the `default` refusal. | none | - |
 | P1-7 | A relative include escaped the folder. | closed | deps/ snapshot deleted from the container | - | - |
 | P1-8 | A parent target was said to compile all four units' GDN state test. | closed 2026-12-07 (wave 2) | no `hyper_gdn_mma_state_test` target exists in `dev/CMakeLists.txt`; the copy here had no target and was deleted | none | - |
 | P1-9 | `engine.hpp` comments named the other families. | fixed in this copy | the stage counters use `HYPER_STAGE_INFO`; the flag, carry-rows and visits comments are family-neutral. | none | - |
@@ -69,7 +69,8 @@ is still read under family-neutral names); it compiles and is not a build block.
 - The parent builds this container as `hyper_qwen35` from the 24 generated wrappers
   in `src/hyper/shell/gen/qwen35/`, one per `BUILD.txt` source
   (`dev/CMakeLists.txt:2167-2208`). There is no local `CMakeLists.txt`.
-- The folder is 110 files / 2514975 bytes: 24 compiled sources, 6 wired tests,
+- The folder is 110 files / 2,462,129 bytes (this folder plus its six tests,
+  measured 2026-12-07 wave 3): 24 compiled sources, 6 wired tests,
   69 headers, 10 docs, `BUILD.txt`. No include leaves the folder except this
   folder, the pinned llama.cpp headers, the host conversation store and CUDA.
 - The six wired tests live under `tests/engines/qwen35/`.

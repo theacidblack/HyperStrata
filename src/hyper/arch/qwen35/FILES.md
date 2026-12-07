@@ -53,7 +53,7 @@ is no `CMakeLists.txt` in this folder; the parent builds the wrappers.
 | `kernels/gdn_mma.cu` | the GDN MMA kernel and its host adapter: this engine's own copy | `BUILD.txt` (cu group) |
 | `kernels/gdn_mma.cuh`, `kernels/gdn_mma_helpers.cuh` | the GDN MMA argument descriptor and the swizzled ldmatrix helpers: this engine's own copies | `kernels/gdn_mma.cu` |
 
-## 3. Runtime frame (16)
+## 3. Runtime frame (15)
 
 | file | class |
 | --- | --- |
@@ -112,7 +112,7 @@ is no `CMakeLists.txt` in this folder; the parent builds the wrappers.
 | `core/device.hpp` | card facts and the lane rule |
 | `core/gpu_lane.hpp`, `core/gpu_tier.hpp` | the host lane table and the tier rule |
 | `core/batch_finish.hpp`, `core/batch_rows.hpp` | batch completion and row layout |
-| `core/family_split.hpp` | the split-file gate |
+| `core/family_split.hpp` | the layer-split gate: every family this engine runs may split | 
 | `core/expert_policy.hpp`, `core/expert_prefetch.hpp` | expert choice and prefetch policy |
 | `core/hold_quota.hpp` | the cache hold quota |
 | `core/logit_guard.hpp` | logit sanity |
@@ -183,14 +183,14 @@ dependency).
 ## 8. Notes
 
 - Shared files still name other families in comments: `runtime/engine.cpp`,
-  `runtime/engine.hpp`, `kernels/kernels.cu`, `attention/fattn.cu`,
-  `runtime/main.cpp`. They are prose, not code paths.
+  `runtime/engine.hpp`, `runtime/runtime.hpp`. They are prose, not code paths;
+  `runtime/main.cpp` now names only this family.
 - The staging switches that still run are read by `runtime/engine.cpp` under the
   family-neutral names `HYPER_STAGE_INFO` at 8057, `HYPER_STAGE_LOG` at 8105
   and `HYPER_STAGE_GROUP_MAX` at 8179 and 8183. They are inert for a
   one-family build but still read the environment.
-- `vision/vision.cpp` no longer dispatches a projector type this engine does not
-  use; the Qwen MLP/VL cases remain.
+- `vision/vision.cpp` dispatches only the Qwen3.6 projector (`qwen3vl_merger`); the
+  registry and the constructor's projector check refuse every other file before
+  that switch.
 - `runtime/subsystem_log.hpp` is live: `runtime/main.cpp` uses it for the repeat
-  lookup counters. Only its header comment names a subsystem this engine does not
-  run.
+  lookup counters. Its header comment is family-neutral.

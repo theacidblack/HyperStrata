@@ -1,24 +1,10 @@
 // include/hyper/artifact/gguf_reader.hpp - generated from src/artifact/gguf_reader.cpp by
-// scripts/split_artifact.py.  Header-only on purpose: the reader is one translation unit's worth of
-// code with no state to hide, and a header-only split cannot introduce a duplicate-symbol or
-// missing-declaration bug in code that is already validated.
+// artifact/gguf_reader.hpp - the GGUF v3 reader: mmap, metadata keys of every value type (arrays included),
+// the tensor directory, and multi-shard awareness (`split.*` keys).  Header-only, with no ggml dependency.
+//
+// Header-only on purpose: the reader is one translation unit's worth of code with no state to hide, and a
+// header-only reader cannot introduce a duplicate-symbol or missing-declaration bug in code already validated.
 #pragma once
-// src/artifact/gguf_reader.cpp - P1.S2: GGUF v3 reader, mmap, no ggml dependency.
-//
-// The C++ counterpart of tools/gguf_reader.py, which has been the reference since P0.S6 (written
-// because gguf-py cannot represent type 42 / Q2_0). Per P1.S2 it must:
-//   * mmap the file and parse header, metadata KV (ALL value types incl. arrays), tensor directory
-//   * be multi-shard aware (split.* keys)
-//   * carry an architecture guard: the model's declared architecture and the compiled-in constants
-//     must match, refusing with a precise error otherwise
-//   * have no ggml dependency
-//
-// This file is the reader plus a `--check` mode that validates it the way the Python one is
-// validated: parse the tiny model AND both real shards, and report counts that other harnesses have
-// already established independently (1,223 / 1 tensors; 202 Q2_0 in shard 1). Agreement with those
-// numbers is the test.
-//
-// Build: scripts/build_artifact.bat        Run: gguf_reader.exe <file.gguf> [--check]
 
 #include <cmath>
 #include <cstdint>
@@ -216,7 +202,7 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 56;
         return true;
-    case 26:   // I32: DeepSeek V4's experts of each token (ffn_gate_tid2eid)
+    case 26:   // I32: one 4-byte integer a row
         elems = 1;
         bytes = 4;
         return true;

@@ -209,14 +209,14 @@ them (section 9 here).
 - Twelve GPU lanes: 60, 61, 70, 75, 80, 86, 89, 90, 100, 103, 120, 121
   (`docs/os/MATRIX.md`; the per-lane table is `TODO.md` W10). 60/61/70 need
   `-DHYPER_EXPERIMENTAL_SM60=ON` and are refused in a release build
-  (`dev/CMakeLists.txt:208-213`, `platform/device.cu:381-392`). A lane is upgraded
+  (`dev/CMakeLists.txt:208-213`, `platform/device.cu:185-198`). A lane is upgraded
   only by a recorded run on that lane; a dispatch table is not a run, and a skip
   without a printed reason is a defect.
 - CPU fallback: the experts can run on ggml-cpu (`experts/cpu_experts.cpp:198-213`)
   and the picture encoder always runs on the CPU in RAM (`vision/vision.hpp:4`).
   There is no CPU-only inference lane; this is a CUDA engine.
 - An unsupported lane or architecture is refused by name and exits, it never
-  crashes and never falls through to another path (`platform/device.cu:381-392`,
+  crashes and never falls through to another path (`platform/device.cu:185-198`,
   `vision/vision_registry.hpp:37-42`).
 - A change here must not cost another engine a lane or a number. A shared edit is
   measured on all four engines, one variable per run (workspace AGENTS,

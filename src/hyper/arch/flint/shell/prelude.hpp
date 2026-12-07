@@ -3,8 +3,8 @@
 // Every header here is external or shell-owned. The engine's own headers are included
 // inside `namespace hyper_<arch>` by the wrappers, so their declarations and bodies belong
 // to that engine. This prelude exists to fix the linkage of the few global surfaces an
-// engine still calls: the shell's conversation store, llama.cpp's GDN adapter, the CUDA
-// and ggml APIs, and the platform headers.
+// engine still calls: the shell's conversation store, the llama.cpp clip/mtmd surface,
+// the CUDA and ggml APIs, and the platform headers.
 //
 // Do not add an engine header here: it would be shared and reintroduce a blast radius.
 #pragma once
@@ -122,8 +122,7 @@
 // also compiles, or that engine's copy would bind to this declaration instead.
 //
 // The project surfaces that stay global on purpose:
-//  - the conversation store, which belongs to the shell, not to an engine;
-//  - llama.cpp's GDN adapter, third-party code linked once.
+//  - the conversation store, which belongs to the shell, not to an engine.
 #include "hyper/host/conversation_file.hpp"
 #include "hyper/host/conversation_memory.hpp"
 

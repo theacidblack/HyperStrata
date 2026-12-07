@@ -2515,18 +2515,12 @@ int main(int argc, char** argv) {
         const hyper::core::DeviceInfo dev = hyper::core::device_info(0);
         const char* built = hyper::core::compiled_gpu_archs();
         const int card = dev.cc_major * 10 + dev.cc_minor;
-#if defined(HYPER_USE_HIP)
-        std::fprintf(stderr, "hyper %s, built for %s; this card is %s (%s)\n", HYPER_VERSION,
-                     built[0] != '\0' ? built : "an unrecorded architecture", dev.arch.c_str(), dev.name.c_str());
-#else
         if (built[0] != '\0')
             std::fprintf(stderr, "hyper %s, built for sm_%s; this card is sm_%d (%s)\n", HYPER_VERSION, built, card,
                          dev.name.c_str());
         else
             std::fprintf(stderr, "hyper %s, built for an unrecorded architecture; this card is sm_%d (%s)\n",
                          HYPER_VERSION, card, dev.name.c_str());
-#endif
-#if !defined(HYPER_USE_HIP)
         // The driver must understand the CUDA version this binary was built against; below it, the first kernel
         // launch fails with a runtime error that names no version.  Say both numbers before loading a model.
         {
@@ -2540,7 +2534,6 @@ int main(int argc, char** argv) {
                     "; update the driver for this card");
             }
         }
-#endif
         if (const std::string why = hyper::core::gpu_arch_problem(0); !why.empty())
             throw std::runtime_error(why);
         // The lane says what this card can do, so a slow or a fallback run is explained before it starts

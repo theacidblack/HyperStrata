@@ -4,8 +4,8 @@
 // the request, a thread writes them to a temporary file and frees that memory; the system writes the file's pages to
 // the disk and counts them as available, and a read maps the file and finds them in the file cache, or on the disk if
 // another program needed the memory.  Later releases take the pages that read brought back out of the process.
-// Written to a file's mapping directly, every request read its prompt 14 ms slower on the laptop (Qwen3.6's 63 MB
-// state); private memory released in place stayed in use (Windows compresses it), and memory offered with
+// Written to a file's mapping directly, every request read its prompt 14 ms slower on the laptop (a 63 MB state in
+// the measurement behind this limit); private memory released in place stayed in use (Windows compresses it), and memory offered with
 // OfferVirtualMemory may be thrown away.  Without a temporary file (a full disk, a temporary directory in RAM) it
 // stays in heap memory, as before.
 #pragma once

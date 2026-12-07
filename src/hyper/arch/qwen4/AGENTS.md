@@ -277,7 +277,7 @@ Windows and Linux are both supported (`docs/os/MATRIX.md`). Twelve GPU lanes exi
   `platform/`, `kernels/`.
 - One responsibility per file. A file over 800 lines that is not a single table gets
   split (`../AGENTS.md:6`). The two god files are known and have no plan yet:
-  `runtime/engine.cpp` 8,605 lines and `runtime/main.cpp` 2,693 (`TODO.md` W5).
+  `runtime/engine.cpp` 8,892 lines and `runtime/main.cpp` 2,757 (`TODO.md` W5).
 - No cross-engine include or link. Gate 1 of the strip is PASS for all 35 compiled
   sources; a new escape is a defect (`TODO.md`, Gate 1).
 - Duplicate rather than share. Copying a proven module here and tailoring it is

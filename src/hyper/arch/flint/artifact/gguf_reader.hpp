@@ -9,8 +9,8 @@
 // because gguf-py cannot represent type 42 / Q2_0). Per P1.S2 it must:
 //   * mmap the file and parse header, metadata KV (ALL value types incl. arrays), tensor directory
 //   * be multi-shard aware (split.* keys)
-//   * carry an architecture guard: the model's declared architecture and the compiled-in constants
-//     must match, refusing with a precise error otherwise
+//   * be architecture-agnostic: it reads any GGUF; the engine's own registry row
+//     (runtime/engine.cpp, kArchNames/kFamilies) decides which architecture runs
 //   * have no ggml dependency
 //
 // This file is the reader plus a `--check` mode that validates it the way the Python one is
@@ -34,8 +34,6 @@
 #include <algorithm>
 
 #include "artifact/gguf_split.hpp"
-#include "core/geometry.hpp"
-#include "artifact/model_family.hpp"
 #include "platform/utf8_path.hpp"
 
 #ifdef _WIN32
@@ -217,11 +215,11 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 56;
         return true;
-    case 26:   // I32: DeepSeek V4's experts of each token (ffn_gate_tid2eid)
+    case 26:   // I32: one 32-bit id a value (a token's routed expert ids)
         elems = 1;
         bytes = 4;
         return true;
-    case 24:   // I8: raw bytes (the FP8 PLE table of tools/ple_fp8_pack.py)
+    case 24:   // I8: raw bytes (an 8-bit side table, read as bytes and never dequantized)
         elems = 1;
         bytes = 1;
         return true;
@@ -229,7 +227,7 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 64;
         bytes = 36;
         return true;
-    case 39:   // MXFP4: one E8M0 scale + 16 bytes of 4-bit values (Qwen3.6's MXFP4_MOE experts)
+    case 39:   // MXFP4: one E8M0 scale + 16 bytes of 4-bit values
         elems = 32;
         bytes = 17;
         return true;
@@ -566,7 +564,7 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
 // model rather than of one loader: a split GGUF carries the model's metadata (general.architecture and its
 // architecture's keys) in its FIRST shard only, and the later shards just declare split.count / split.no /
 // split.tensors.count.  Unsloth's UD-Q4_K_XL is the extreme case: shard 1 holds the metadata and no tensor at
-// all, and output.weight, token_embd.weight and the PLE table live in shard 2.  So the architecture is checked
+// all, and output.weight and token_embd.weight live in shard 2.  So the architecture is checked
 // on `meta()` and a tensor is read from the shard that holds it.
 //
 // Refused at construction: a later shard whose split keys disagree with shard 1's (another model's shard, or a
@@ -643,53 +641,5 @@ private:
     std::vector<std::unique_ptr<GgufFile>> shards_;
     std::map<std::string, std::pair<size_t, const TensorInfo*>> index_;
 };
-
-/// The family of the model whose metadata shard is `g` (Unknown when it has no or another architecture).
-inline ModelFamily model_family(const GgufFile& g) {
-    const MetaValue* arch = g.get("general.architecture");
-    return arch ? model_family_from_arch(arch->s) : ModelFamily::Unknown;
-}
-
-/// Qwen3.6-35B-A3B's guard: every key the geometry is read from must be present (core::geometry_from_gguf),
-/// and the few that the layer pattern depends on must have the values the model has.
-inline std::string check_architecture_qwen35moe(const GgufFile& g) {
-    static const char* const keys[] = {
-        "qwen35moe.block_count", "qwen35moe.embedding_length", "qwen35moe.attention.head_count",
-        "qwen35moe.attention.head_count_kv", "qwen35moe.attention.key_length", "qwen35moe.attention.value_length",
-        "qwen35moe.expert_count", "qwen35moe.expert_used_count", "qwen35moe.expert_feed_forward_length",
-        "qwen35moe.expert_shared_feed_forward_length", "qwen35moe.ssm.conv_kernel", "qwen35moe.ssm.state_size",
-        "qwen35moe.ssm.group_count", "qwen35moe.ssm.time_step_rank", "qwen35moe.ssm.inner_size",
-        "qwen35moe.full_attention_interval", "qwen35moe.nextn_predict_layers",
-    };
-    for (const char* k : keys) {
-        const MetaValue* v = g.get(k);
-        if (!v) return std::string("missing ") + k;
-        if (!v->is_num()) return std::string(k) + " is not a number";
-    }
-    const MetaValue* nl = g.get("qwen35moe.block_count");
-    const MetaValue* mtp = g.get("qwen35moe.nextn_predict_layers");
-    if (mtp->u >= nl->u) return "qwen35moe.nextn_predict_layers is not smaller than qwen35moe.block_count";
-    if (g.get("qwen35moe.full_attention_interval")->u < 2)
-        return "qwen35moe.full_attention_interval must be at least 2 (the GDN / attention pattern)";
-    return {};
-}
-
-/// The architecture guard: "" when this engine path can read the model whose metadata shard is `f`.
-/// Qwen3.6-35B-A3B (qwen35moe) must carry every key its geometry is read from (core::geometry_from_gguf); every
-/// other architecture is refused by name, before any of its keys are looked for.
-inline std::string check_architecture(const GgufFile& f) {
-    const MetaValue* arch = f.get("general.architecture");
-    if (!arch) return "missing general.architecture";
-    if (model_family_from_arch(arch->s) == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
-    return "architecture is '" + arch->s + "', this engine path does not read it";
-}
-
-/// The engine's guard: `check_architecture`, then a family this engine has a path for.  A recognised family
-/// it does not run yet (Qwen3.6 on SYCL) is refused with a message that says so.
-inline std::string check_engine_architecture(const GgufFile& g) {
-    std::string err = check_architecture(g);
-    if (!err.empty()) return err;
-    return model_family_not_supported(model_family(g));
-}
 
 } // namespace hyper

@@ -55,10 +55,11 @@ it at `dev/CMakeLists.txt:2061`.
 | P2-9 | closed | `deps/` is an inert snapshot, not compiled and not authoritative. | deps/ snapshot deleted from the container. | - | - |
 | P2-10 | done | `AGENTS.md` said the code was not here yet and undercounted it. | Rewritten 2026-12-07; the file references are symbol-based and the counts match a listing. | None left. | - |
 | P2-11 | done | `ARCHITECTURE.md` repeated the "not here yet" claim and had stale `engine.cpp` line refs. | Rewritten 2026-12-07 with module boundaries and symbol references. | None left. | - |
-| P2-12 | done | `FILES.md` counts had drifted. | Rewritten 2026-12-07 from a listing: 144 files, 35 compiled, 143 source and document files. | None left. | - |
+| P2-12 | done | `FILES.md` counts had drifted. | Rewritten 2026-12-07 from a listing; recounted in wave 3: 126 files, 35 compiled, 125 source and document files. | None left. | - |
 | P2-13 | closed | `FILES.md` said the conversation sources were not copied. | deps/ snapshot deleted from the container. | - | - |
 | P2-14 | open | `BENCH.md` cannot name a binary or a commit for this unit, because no per-arch run has been recorded. | `BENCH.md` carries `binary = PENDING`. | Fill from the first Qwen4-only run; keep PENDING until measured. | XS |
 | P2-15 | done | Two live headers carried another engine's family code: `artifact/model_family.hpp` held a family row for that arch string, and `artifact/gguf_reader.hpp` had a per-family key guard plus a `check_architecture()` that refused `qwen4exp` by name. | Removed 2026-12-07: the enum is `Unknown` only (kept because `core/geometry.hpp` carries the tag in `ModelGeometry` and `kernels/verify_kernels.cu` compiles that header); the guard, `model_family()` and `check_engine_architecture()` are deleted. Grep finds no caller in the folder. Gate on this engine's build and tests. | None left. | M |
+| P2-16 | done | `core/geometry.hpp` was a verbatim copy of the shared Qwen3.6/Flash-Next shape: 2560-wide, 48 blocks, 512 experts, 10 used, 48 V heads, 6144 value width, hc_lr 320. `AGENTS.md` section 6 forbids those constants here. | Rewritten 2026-12-07 (wave 3) to `model/qwen4_layout.hpp`'s shape: 2048, 40 trunk blocks, 256 experts / 8 used, n_ff 512, 32 V heads, 4096 value width, hc_lr 256. Only `verify_kernels.cu` reads a field (`ssm_state_size`, 128, unchanged). | Gate on this engine's build. | S |
 
 ## Keep when the folder goes Qwen4-only
 

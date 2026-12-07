@@ -1,12 +1,14 @@
 # FILES
 
-Inventory of `src/hyper/arch/inkling2` after the wave-2 cut of 2026-12-07.
+Inventory of `src/hyper/arch/inkling2` after the wave-3 support pass of 2026-12-07.
 Every row was derived by listing this folder; no file is invented and no count is
 carried over from an earlier tree.
 
-Totals: 105 files on disk. That is 24 compiled sources, 5 test sources, 65
-headers, 10 documents and `BUILD.txt`. Without `TODO.md` and `BUILD.txt` it is
-103 files. Wave 2 deleted 19 files and changed no source content.
+Totals: 95 files on disk. That is 23 compiled sources, 61 headers, 10
+documents and `BUILD.txt`; the 5 test sources live under
+`tests/engines/inkling2/`. Without `TODO.md` and `BUILD.txt` it is
+93 files. Wave 2 deleted 19 files and changed no source content; wave 3 deleted
+one more, `artifact/model_family.hpp`, which no source included.
 
 ## 1. The tree
 
@@ -15,14 +17,14 @@ headers, 10 documents and `BUILD.txt`. Without `TODO.md` and `BUILD.txt` it is
 | `.` | 12 | `inkling2.hpp`, `BUILD.txt`, 10 documents |
 | `runtime/` | 16 | host, CLI, startup storybook, developer log, policies |
 | `model/` | 4 | the Inkling 2 unit: loader, card kernels, kernel declarations, metadata defaults |
-| `kernels/` | 27 | kernel bodies, mmq facades, IQ and native weight paths, tile helpers |
+| `kernels/` | 22 | kernel bodies, mmq facades, IQ and native weight paths, tile helpers |
 | `platform/` | 6 | CUDA device, lane table, host memory, path and CPU-relax helpers |
 | `experts/` | 5 | CPU experts, staging, expert hint table |
 | `cache/` | 4 | conversation store, spill, cache policy |
 | `drafter/` | 3 | draft policy, suffix drafter, guesses |
 | `vision/` | 3 | in-engine image encoder and registry |
 | `core/` | 15 | shared policy headers: expert, geometry, quota, window, lane |
-| `artifact/` | 3 | GGUF reader and split, model-family string map |
+| `artifact/` | 2 | GGUF reader and split |
 | `spec/` | 2 | drafter interface headers |
 | `shell/` | 1 | `prelude.hpp`, included by every generated wrapper |
 | `tests/engines/inkling2/host/` | 1 | the metadata test |
@@ -35,52 +37,51 @@ headers, 10 documents and `BUILD.txt`. Without `TODO.md` and `BUILD.txt` it is
 | --- | ---: | --- |
 | `inkling2.hpp` | 14,320 | `class Inkling2 final : public Engine`, `Ctrl`, `Block`, `Slot`, `DsLayer` |
 | `model/inkling2.cpp` | 67,605 | loader, geometry, slots, route, layer head and tail, state save and load |
-| `model/inkling2.cu` | 103,281 | the unit's card kernels |
+| `model/inkling2.cu` | 103,272 | the unit's card kernels |
 | `model/inkling2_kernels.hpp` | 13,054 | kernel declarations and argument structs |
-| `tests/engines/inkling2/model/ink_kv_fmt_test.cu` | 20,133 | the unit's KV-format test, own `main()` |
+| `tests/engines/inkling2/model/ink_kv_fmt_test.cu` | 20,126 | the unit's KV-format test, own `main()` |
 
 The two arch strings, `inkling2` and `inkling2_loop`, both map to
 `Family::kInkling2`; the unit tells them apart by `general.architecture`.
 
-## 3. Compiled sources (24)
+## 3. Compiled sources (23)
 
 `BUILD.txt` is the authoritative list and the order the wrappers are generated
-in. `src/hyper/shell/gen/inkling2/` holds exactly 24 wrappers that match it name
+in. `src/hyper/shell/gen/inkling2/` holds exactly 23 wrappers that match it name
 for name; the parent builds them as `hyper_inkling2`
 (`dev/CMakeLists.txt:2168-2208`).
 
 | group | sources |
 | --- | --- |
 | `# cpp` (13) | `runtime/main.cpp`, `runtime/engine.cpp`, `model/inkling2.cpp`, `runtime/dev_log.cpp`, `runtime/dev_env.cpp`, `runtime/dev_steps.cpp`, `experts/cpu_experts.cpp`, `cache/spill.cpp`, `vision/vision.cpp`, `platform/gpu_lane.cpp`, `platform/memory.cpp`, `drafter/draft_policy.cpp`, `drafter/suffix_drafter.cpp` |
-| `# cu` (11) | `kernels/kernels.cu`, `kernels/fwht.cu`, `kernels/gdn_mma.cu`, `model/inkling2.cu`, `kernels/mmq.cu`, `kernels/mmq_nvfp4.cu`, `kernels/mmq_nvfp4_halves.cu`, `kernels/native_mmvq.cu`, `kernels/iq_kernels.cu`, `kernels/verify_kernels.cu`, `platform/device.cu` |
+| `# cu` (10) | `kernels/kernels.cu`, `kernels/fwht.cu`, `model/inkling2.cu`, `kernels/mmq.cu`, `kernels/mmq_nvfp4.cu`, `kernels/mmq_nvfp4_halves.cu`, `kernels/native_mmvq.cu`, `kernels/iq_kernels.cu`, `kernels/verify_kernels.cu`, `platform/device.cu` |
 
 Not in the folder and not in the unit: `src/hyper/host/conversation_memory.cpp` and
 `src/hyper/host/conversation_file.cpp`.
 
-## 4. Headers (65)
+## 4. Headers (61)
 
 | module | count | headers |
 | --- | ---: | --- |
 | `.` | 1 | `inkling2.hpp` |
 | `runtime/` | 11 | `engine.hpp`, `runtime.hpp`, `main_cli_env.hpp`, `cpu_pin_list.hpp`, `env_policy.hpp`, `halves_policy.hpp`, `read_policy.hpp`, `dev_env.hpp`, `dev_log.hpp`, `dev_steps.hpp`, `subsystem_log.hpp` |
 | `model/` | 2 | `inkling2_kernels.hpp`, `meta_defaults.hpp` |
-| `kernels/` | 18 | `kernels.hpp`, `mmq.hpp`, `native_mmvq.hpp`, `iq_kernels.hpp`, `quant_sets.hpp`, `verify_kernels.hpp`, `fwht.hpp`, `gdn_mma.hpp`, `gdn_mma.cuh`, `gdn_mma_helpers.cuh`, `gdn_mma_policy.hpp`, `dp4a.hpp`, `gfx_arch.hpp`, `pdl.hpp`, `q8_1_finite.hpp`, `q8_1_il.cuh`, `s26_tsum.cuh`, `slots.cuh` |
+| `kernels/` | 14 | `kernels.hpp`, `mmq.hpp`, `native_mmvq.hpp`, `iq_kernels.hpp`, `quant_sets.hpp`, `verify_kernels.hpp`, `fwht.hpp`, `dp4a.hpp`, `gfx_arch.hpp`, `pdl.hpp`, `q8_1_finite.hpp`, `q8_1_il.cuh`, `s26_tsum.cuh`, `slots.cuh` |
 | `platform/` | 3 | `memory.hpp`, `utf8_path.hpp`, `cpu_relax.hpp` |
 | `experts/` | 4 | `cpu_experts.hpp`, `stage_copy.hpp`, `stage_plan.hpp`, `expert_hint.hpp` |
 | `cache/` | 3 | `conversations.hpp`, `spill.hpp`, `cache_policy.hpp` |
 | `core/` | 15 | `batch_finish.hpp`, `batch_rows.hpp`, `device.hpp`, `emulate.hpp`, `expert_policy.hpp`, `expert_prefetch.hpp`, `family_split.hpp`, `geometry.hpp`, `gpu_lane.hpp`, `gpu_tier.hpp`, `hold_quota.hpp`, `logit_guard.hpp`, `sm75_series.hpp`, `tail_policy.hpp`, `window_budget.hpp` |
-| `artifact/` | 3 | `gguf_reader.hpp`, `gguf_split.hpp`, `model_family.hpp` |
+| `artifact/` | 2 | `gguf_reader.hpp`, `gguf_split.hpp` |
 | `spec/` | 2 | `draft_policy.hpp`, `suffix_drafter.hpp` |
 | `drafter/` | 1 | `guesses.hpp` |
 | `vision/` | 2 | `vision.hpp`, `vision_registry.hpp` |
 | `shell/` | 1 | `prelude.hpp` |
 
 - `mmq.hpp` is the full mmq facade, not a forwarding stub.
-- `gdn_mma.hpp` is a 575-byte facade over `hyper/kernels/gdn_mma.hpp`.
 - There is no `fattn.hpp` in this folder and no test here includes one.
 - `slots.cuh` describes `native_mmvq` matrix slots, not the 48 application slots.
 
-## 5. Tests, benches and tools (12)
+## 5. Tests, benches and tools (5)
 
 All are compiled by their own targets in the parent build, never into the unit.
 
@@ -125,9 +126,11 @@ Three orphan headers were deleted; each has a live root twin:
 
 ### 8b. Test-only GDN files (2)
 
-Two test-only GDN files were deleted; nothing here builds either copy.
-
-`kernels/gdn_mma.hpp` stays: it is included by `kernels/kernels.cu`.
+Two test-only GDN files were deleted; nothing here builds either copy. The kernel
+wave then removed the last GDN copy from this folder: `kernels/gdn_mma.cu`, its
+facade, its two `.cuh` helpers and `kernels/gdn_mma_policy.hpp`, none of which
+had a caller or an includer left. GDN is a delta-net state this model has no
+layer for.
 
 ### 8c. Unregistered draft test (1)
 

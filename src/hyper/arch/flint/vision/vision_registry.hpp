@@ -47,7 +47,7 @@ inline std::string vision_projector(const std::string& arch) {
     return v && v->reads_pictures && v->projector ? v->projector : std::string();
 }
 
-// The architectures that accept --mmproj, joined for --help: "qwen35moe and Inkling 2".
+// The architectures that accept --mmproj, joined for --help.  Empty here: the one row has no projector.
 inline std::string vision_help_names() {
     std::string out;
     int n = 0;

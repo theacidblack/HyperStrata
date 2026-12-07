@@ -31,7 +31,7 @@ are still the owner's step (`TODO.md` W0); a build is not blocked by this folder
 | P1-2 | `runtime/main.cpp` reached into another unit's tables. | fixed | no other-unit include or call remains. | none | - |
 | P1-3 | `runtime/engine.hpp` carried another unit's staging state. | fixed in this copy | the staging counters cite `HYPER_STAGE_INFO`; generic base comments still name an engine, tracked in P2-14. | finish the comment sweep | S |
 | P1-4 | `runtime/engine.cpp` kept another unit's env reads. | fixed in this copy | the stage switches read `HYPER_STAGE_INFO`, `HYPER_STAGE_LOG` and `HYPER_STAGE_GROUP_MAX`. | none | - |
-| P1-5 | The vision registry named other architectures. | open (one comment) | `vision/vision_registry.hpp` holds the `flint` row only; one comment still names two architectures. | reword that comment | S |
+| P1-5 | The vision registry named other architectures. | fixed 2026-12-07 (P3) | `vision/vision_registry.hpp` holds the `flint` row only; the help comment says the list is empty. | none | - |
 | P1-6 | One `..` include did not resolve in the folder. | closed | deps snapshot deleted. | none | - |
 | P1-7 | The deletes could not land before the registry trim. | fixed | both are in this copy. | none | - |
 | P1-8 | `--help` text hardcoded other families. | closed | `runtime/main.cpp` names no family; the two family-only flags are not in the CLI. | none | - |
@@ -46,25 +46,26 @@ are still the owner's step (`TODO.md` W0); a build is not blocked by this folder
 | P2-3 | `deps/src` carried test `main(` definitions. | closed | deps snapshot deleted. | none | - |
 | P2-4 | Two docs said the move had not happened. | fixed | `AGENTS.md` and `ARCHITECTURE.md` describe the trimmed folder. | none | - |
 | P2-5 | `ARCHITECTURE.md` paths were the flat tree's. | fixed | paths are relative to this folder. | none | - |
-| P2-6 | The root file count was wrong. | fixed 2026-12-07 | 107 files: 96 source and header, 10 Markdown, `BUILD.txt`. | none | - |
+| P2-6 | The root file count was wrong. | fixed 2026-12-07 (P3) | 97 files: 86 source and header, 10 Markdown, `BUILD.txt`; all 86 reachable. | none | - |
 | P2-7 | `deps/` was called byte-identical but was not. | closed | deleted. | none | - |
 | P2-8 | `--verify` overstated completeness. | fixed in wording | `FILES.md` states counts and evidence, not a tool's summary. | none | - |
 | P2-9 | CMake line references in `FILES.md` had drifted. | fixed | `FILES.md` cites target names, not line numbers. | none | - |
 | P2-10 | `README.md` described a build that did not exist. | fixed | it states the wrapper route and that no `CMakeLists.txt` exists here. | none | - |
 | P2-11 | `BENCH.md` is consistent, not stale. | no change | every number is PENDING; no run exists. | none | 0 |
-| P2-12 | `runtime/engine.hpp` still declares `attn_requant` and `loop_bf16`, and comments name a flag (`--attn-requant`) that no CLI parses. | open | the fields have no writer in this container. | delete the fields with the code they serve, or wire the flag | S |
-| P2-13 | `artifact/model_family.hpp` carries an unreachable `Qwen35Moe` enum row, and `artifact/gguf_reader.hpp` has a `qwen35moe` check beside it. | open | no compiled source calls `check_architecture` or `check_engine_architecture`; the load path uses the engine's own `kFamilies` row, so this guard is dead. | replace the row with the one family this engine runs, or delete the enum and the guard | S |
-| P2-14 | Live code names other families in comments. | open | the per-file list is in `ISOLATION.md` section 4. | reword as each file is next touched | M |
+| P2-12 | `runtime/engine.hpp` still comments a flag (`--attn-requant`) that no CLI parses; its `guess_type_` field takes the value from the guess-table path. `loop_bf16` and the looped-core weight table are already gone (P1). | open | `guess_type_` has no writer that a CLI reaches; the flag text is documentation only. | reword the comment to name what sets `guess_type_`, or delete the field with the code it serves | S |
+| P2-13 | `artifact/model_family.hpp` carried an unreachable `Qwen35Moe` enum row, and `artifact/gguf_reader.hpp` had a `qwen35moe` check beside it. | fixed 2026-12-07 (P3) | no compiled source called `check_architecture`, `check_engine_architecture` or `model_family`; the load path uses the engine's own `kFamilies` row. Both headers and the guard were deleted, with the `ModelFamily` field in `core/geometry.hpp`. | none | - |
+| P2-14 | Live code names other families in comments. | fixed 2026-12-07 (P3) | `ISOLATION.md` section 4 now lists two files: six dead `dsv4_*` declarations in `kernels/kernels.hpp` and eight `clip.h` projector kinds in `vision/vision.cpp`. Every comment hit was neutralised. | the `dsv4_*` declarations are the kernels wave's job | S |
 
-Counts: P0 5 (all closed), P1 9 (8 fixed or closed, 1 open), P2 14 (11 closed,
-fixed or no change; 3 open: P2-12, P2-13, P2-14).
+Counts: P0 5 (all closed), P1 9 (all fixed or closed), P2 14 (13 closed,
+fixed or no change; 1 open: P2-12).
 
 ## Single biggest blocker
 
-P2-13: the metadata guard recognises one other family and refuses the one this
-container runs, but no compiled source calls it. A `flint` GGUF is accepted by the
-engine's own registry row, so nothing is blocked today; the dead guard, the dead
-config behind it (P2-12) and the comments (P2-14) are the cleanup left.
+P2-12: `runtime/engine.hpp` still comments a flag `--attn-requant` that no CLI
+parses, beside a `guess_type_` field. It is the only open gap, it changes no
+behaviour, and it is a frame file, so it is not the support layer's to edit.
+Everything else the earlier audits found (the dead family row, the dead guard,
+the foreign comments) is closed.
 
 ## State 2026-12-07 (multi-arch milestone)
 
@@ -79,4 +80,4 @@ config behind it (P2-12) and the comments (P2-14) are the cleanup left.
   compiled here per engine from `BUILD.txt`.
 - A load test through the binary is recorded in `docs/MEMORY.md`; nothing here
   re-runs it.
-- Still open: P2-12, P2-13, P2-14 and the one comment in P1-5.
+- Still open: P2-12.

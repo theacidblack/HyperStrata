@@ -2,7 +2,7 @@
 // the shape the kernels are compiled for.
 //
 // A model file's geometry is read from its own metadata (`hyper::core::geometry_from_gguf`, family_layout.hpp),
-// and the engine passes that struct everywhere it needs a dimension.  The CUDA/HIP kernels still fix most of these
+// and the engine passes that struct everywhere it needs a dimension.  The CUDA kernels still fix most of these
 // numbers at compile time (`constexpr int N = 2560` and the like); `kCompiledGeometry` is that shape, written
 // once, and each kernel that pins a number `static_assert`s it against this struct.  So a kernel and this file
 // cannot drift apart without the build failing, and a model file of another shape is refused at load with the
@@ -39,11 +39,7 @@ struct ModelGeometry {
     int64_t n_head = 24;            ///< attention.head_count
     int64_t n_head_kv = 2;          ///< attention.head_count_kv
     int64_t head_dim = 256;         ///< attention.key_length (= attention.value_length)
-    int64_t n_rot = 64;             ///< rope.dimension_count: the rotated slice of head_dim and of idx_key_dim
-    int64_t idx_q_heads = 4;        ///< attention.indexer.head_count
-    int64_t idx_key_dim = 128;      ///< attention.indexer.key_length
-    int64_t idx_block = 4;          ///< the non-zero attention.compress_ratios entry: one pooled key per 4 cells
-    int64_t idx_top_k = 2048;       ///< attention.indexer.top_k: cells of selection budget
+    int64_t n_rot = 64;             ///< rope.dimension_count: the rotated slice of head_dim
 
     // gated residual, on every layer
     int64_t hc = 4;                 ///< hyper_connection.count
@@ -59,7 +55,6 @@ struct ModelGeometry {
     ModelFamily family = ModelFamily::Unknown;
     int64_t n_mtp_layers = 0;       ///< MTP blocks inside the model file, after the trunk (qwen35moe: blk.40)
 
-    constexpr bool has_indexer() const { return idx_q_heads > 0; }              ///< false: dense attention only
     constexpr bool has_hyper_connections() const { return hc > 0; }             ///< false: plain pre-norm residual
     constexpr int64_t hc_dim() const { return hc * n_embd; }
     /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.

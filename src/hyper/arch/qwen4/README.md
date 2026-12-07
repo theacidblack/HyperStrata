@@ -12,22 +12,21 @@ The parent build compiles this folder through the generated wrappers in
 `BUILD.txt` is the authoritative source list. This folder carries no
 `CMakeLists.txt` of its own, and one is not needed.
 
-## Counts, from a listing on 2026-12-07 after the wave-2 sweep
+## Counts, from a listing on 2026-12-07 after the wave-3 sweep
 
 | item | count |
 | --- | ---: |
-| files total | 144 |
-| source and document files (excluding `BUILD.txt`) | 143 |
+| files total | 126 |
+| source and document files (excluding `BUILD.txt`) | 125 |
 | compiled sources | 35 |
 | headers | 80 |
-| test and bench files | 18 |
 | Markdown documents | 10 |
 | `BUILD.txt` | 1 |
 
-The 35 compiled sources are 16 C++ and 19 CUDA. The 18 test and bench files are
-16 registered against this folder, one manual tool with no target and one
-hand-run harness with no target. `FILES.md` carries the per-file listing and the
-byte counts.
+The 35 compiled sources are 16 C++ and 19 CUDA. The 18 test and bench files,
+which live under `tests/engines/qwen4/`, are 16 registered against this folder,
+one manual tool with no target and one hand-run harness with no target.
+`FILES.md` carries the per-file listing and the byte counts.
 
 ## Layout
 
@@ -47,7 +46,7 @@ byte counts.
 | `platform/` | device, GPU lane, memory, UTF-8 paths, spin pause |
 | `vision/` | the image encoder and its registry |
 | `core/` | host policies and layout helpers: geometry, lanes, tiers, expert policy |
-| `artifact/` | the GGUF reader, split shards and the family row |
+| `artifact/` | the GGUF reader, split shards and the family tag |
 | `spec/` | the draft policy and the suffix drafter |
 | `shell/` | the shared prelude the generated wrappers include |
 | `tests/engines/qwen4/model/`, `tests/engines/qwen4/kernels/`, `tests/engines/qwen4/host/`, `tests/engines/qwen4/tools/` | the 18 test, bench and parity files |

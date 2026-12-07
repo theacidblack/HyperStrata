@@ -1,33 +1,34 @@
 # Flint file inventory
 
-Derived by listing this folder after the 2026-12-07 reachability cut. Nothing
-here is guessed.
+Derived by listing this folder after the 2026-12-07 reachability cut and the P3
+sweep. Nothing here is guessed.
 
-108 files: 97 source and header files (21 `.cpp`, 10 `.cu`, 5 `.cuh`, 61
-`.hpp`), 10 Markdown docs and `BUILD.txt`. 23 of the 97 are compiled
-(`BUILD.txt`); 5 more are test sources a root `CMakeLists.txt` target names
-directly. There is no `CMakeLists.txt`
-in this folder: the parent builds the generated wrappers under
+97 files: 86 source and header files (13 `.cpp`, 10 `.cu`, 5 `.cuh`, 58
+`.hpp`), 10 Markdown docs and `BUILD.txt`. 23 of the 86 are compiled
+(`BUILD.txt`); five test sources live under `tests/engines/flint/`, outside this
+folder, and a root `CMakeLists.txt` target names each one directly. There is no
+`CMakeLists.txt` in this folder: the parent builds the generated wrappers under
 `src/hyper/shell/gen/flint/`.
 
-94 of the 97 source and header files are reachable from `BUILD.txt` plus
-`shell/prelude.hpp` and the five named tests.
+All 86 source and header files are reachable from `BUILD.txt` and
+`shell/prelude.hpp`: the 23 compiled sources and the 63 headers they include,
+directly or through another header.
 
 ## Layout
 
 | path | files | what |
 | --- | ---: | --- |
 | `flint.hpp` | 1 | the unit's header, at the folder root |
-| `artifact/` | 3 | `gguf_reader.hpp`, `gguf_split.hpp`, `model_family.hpp` |
+| `artifact/` | 2 | `gguf_reader.hpp`, `gguf_split.hpp` |
 | `runtime/` | 19 | host frame: `main.cpp`, `engine.cpp`/`.hpp`, `runtime.hpp`, the CLI and environment helpers, `dev_*`, `meta_policy.hpp`, `subsystem_log.hpp`, `resident_gate.hpp` |
 | `model/` | 1 | `flint.cpp`, the unit's layers |
-| `kernels/` | 27 | the CUDA primitives: `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `iq_kernels.cu`, `verify_kernels.cu`, `gdn_mma.cu`, the quant role lists (`quant_roles.hpp`), the `.cuh` helpers and the `gdn_mma*` headers |
+| `kernels/` | 26 | the CUDA primitives: `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `iq_kernels.cu`, `verify_kernels.cu`, `gdn_mma.cu`, the quant role lists (`quant_roles.hpp`), the `.cuh` helpers and the `gdn_mma*` headers |
 | `experts/` | 5 | `cpu_experts.*`, `expert_hint.hpp`, `stage_copy.hpp`, `stage_plan.hpp` |
 | `cache/` | 3 | `conversations.hpp`, `spill.cpp`/`.hpp` |
 | `drafter/` | 3 | `draft_policy.cpp`, `suffix_drafter.cpp`, `guesses.hpp` |
 | `platform/` | 6 | `device.cu`, `memory.cpp`/`.hpp`, `gpu_lane.cpp`, `cpu_relax.hpp`, `utf8_path.hpp` |
 | `vision/` | 3 | `vision.cpp`/`.hpp`, `vision_registry.hpp` |
-| `core/` | 15 | the host policy headers the frame reads |
+| `core/` | 14 | the host policy headers the frame reads |
 | `spec/` | 2 | `draft_policy.hpp`, `suffix_drafter.hpp` |
 | `shell/` | 1 | `prelude.hpp`, included by every generated wrapper |
 | `tests/engines/flint/` | 5 | see section 4 |
@@ -68,6 +69,11 @@ of the shared GDN MMA kernel path compiled from `kernels/kernels.cu` under
 
 Cut 2026-12-07 (this wave), because nothing in the build or the tests reached them.
 
+Two more files went in the P3 sweep, also unreached: `artifact/model_family.hpp`
+(the `Qwen35Moe` family row nothing called) and `core/geometry.hpp` (the Qwen4
+geometry struct, included but never used). `artifact/gguf_reader.hpp` lost the
+`qwen35moe` architecture guard that `model_family.hpp` fed.
+
 ## 3. Shared engine sources present
 
 `runtime/main.cpp`, `runtime/engine.cpp`/`.hpp`, `runtime/dev_env.*`, `runtime/dev_log.*`,
@@ -83,8 +89,8 @@ Cut 2026-12-07 (this wave), because nothing in the build or the tests reached th
 
 ## 4. Tests and tools present
 
-Five files, all compiled by a root `CMakeLists.txt` target that names this
-folder's path directly:
+Five test sources under `tests/engines/flint/`, outside this folder, all
+compiled by a root `CMakeLists.txt` target that names the path directly:
 
 | file | target |
 | --- | --- |
@@ -108,11 +114,10 @@ folder's path directly:
 
 ## 6. Notes
 
-- Live code still names other families in comments, and `artifact/model_family.hpp`
-  carries an unreachable `Qwen35Moe` enum row. The per-file list is in
-  `ISOLATION.md` section 4; `TODO.md` W6 tracks the removal.
-- one comment in `vision/vision_registry.hpp` still says the help joins "qwen35moe
-  and Inkling 2", although the table now holds the `flint` row only.
+- No live code here names another family now: the two dead headers that did
+  (`artifact/model_family.hpp`, `core/geometry.hpp`) and the `qwen35moe` guard
+  in `artifact/gguf_reader.hpp` were removed 2026-12-07 (P3). The per-file
+  foreign-name remainder is listed in `ISOLATION.md` section 4.
 - The stage switches are family-neutral: `HYPER_STAGE_INFO`,
   `HYPER_STAGE_LOG`, `HYPER_STAGE_GROUP_MAX` in the shared staging code
   (`runtime/engine.cpp`) and `HYPER_NVFP4_HALVES` in

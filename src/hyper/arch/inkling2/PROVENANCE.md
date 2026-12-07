@@ -9,14 +9,14 @@ changed. Licence: MIT for every llama.cpp/ggml-derived file; the upstream text i
 | file | upstream | commit | our changes |
 | --- | --- | --- | --- |
 | `kernels/mmq.cu`, `kernels/mmq_nvfp4.cu`, `kernels/mmq_nvfp4_halves.cu` | llama.cpp `ggml-cuda/mmq.cuh`, `quantize.cuh`, `common.cuh` | `3cf03257f219afbe7334045ff7c6a06ac68c627d` | host facade; this folder keeps the original `INKLING2_NVFP4_HALVES` switch name. |
-| `kernels/kernels.cu` | arithmetic follows ggml graphs; the code is ours | `3cf03257...` | 8 comment lines differ from the root copy (Flint references removed); no functional change. |
+| `kernels/kernels.cu` | arithmetic follows ggml graphs; the code is ours | `3cf03257...` | 8 comment lines differ from the root copy (another family's references removed); no functional change. |
 | `fattn.cu` (not carried here) | our launcher | - | 2 comment lines differed; this engine does not call `fattn_*` or `fdec_*`, so the fork drops it. |
 | `model/inkling2.cu` | math reference is llama.cpp's inkling2 graph | `3cf03257...` | written here: `ink_*`, `situ_rows`, DSpark `ds_*`, the 48-slot caches. Not a copy. |
 
-`kernels/gdn_mma.cu` is carried and compiled, and `kernels/kernels.cu` includes its
-facade, but `gdn_mma_step`, its only caller-shaped user, is never called here; GDN
-is Qwen3.6's delta-net state, which this model does not have. It is inherited
-frame, recorded in `TODO.md` W6.
+No GDN file is carried any more: `kernels/gdn_mma*` and
+`kernels/gdn_mma_policy.hpp` were deleted and `kernels/kernels.cu` includes none
+of them. GDN is a delta-net state, which this model does not have; the deletion
+is recorded in `TODO.md` W6.
 
 ## Inherited engine frame
 
@@ -52,7 +52,7 @@ debt.
 
 ## Tests
 
-The engine target `hyper_inkling2` compiles the 24 sources in `BUILD.txt`. Five
+The engine target `hyper_inkling2` compiles the 23 sources in `BUILD.txt`. Five
 test targets compile one file from this folder and are registered with `add_test`:
 `hyper_ink_kv_fmt_test`, `inkling2_quant_rows_test`,
 `inkling2_iq1_s_parity_test`, `inkling2_mmq_fallback_test` and

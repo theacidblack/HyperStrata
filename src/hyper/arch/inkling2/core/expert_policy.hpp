@@ -1,6 +1,6 @@
 // include/hyper/core/expert_policy.hpp - the adaptive expert-cache policy.
 //
-// WHAT THIS IS.  One expert-cache policy for the three families.  It scores every routed expert from what the
+// WHAT THIS IS.  One expert-cache policy for this engine.  It scores every routed expert from what the
 // session has actually done and from what a miss actually costs, and answers three questions:
 //
 //   1. how much VRAM does this expert deserve now          (residency),
@@ -40,7 +40,7 @@
 //
 // DECAY IS IN PLACE.  advance() multiplies the three tables by one factor each, computed once per call.  A
 // per-token sweep therefore costs three multiplies per expert and one exp2 per track, not one exp2 per expert
-// per track.  That is the difference between about 0.6 ms and about 0.02 ms a token on a 12288-expert model.
+// per track.  That is the difference between about 0.6 ms and about 0.02 ms a token on a 12288-expert table.
 //
 // THE MISS PENALTY IS MEASURED, NOT ASSUMED.  The card's own compute time for one expert is paid on both the
 // resident and the copied path, so it cancels:
@@ -83,9 +83,9 @@
 //
 // The damper counts experts that came back shortly after they left and raises the margin while that happens.
 //
-// The policy is architecture-blind: it sees an expert index, a byte size, a clock and a cost.  Each family
-// supplies those through the engine's registry row, so one policy serves Qwen3.6, Flint and Inkling 2 and no
-// arch unit gains a branch.  Nothing allocates after resize() except the scratch vector reused by
+// The policy is architecture-blind: it sees an expert index, a byte size, a clock and a cost.  The engine
+// supplies those through its registry row, so one policy serves the unit and no arch branch is needed in it.
+// Nothing allocates after resize() except the scratch vector reused by
 // target_half_life().
 #pragma once
 

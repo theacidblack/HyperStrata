@@ -409,7 +409,6 @@ DevEnv dev_env_gather(const DevEnvInputs& in) {
     if (out.sm.empty()) out.notes.push_back("the build recorded no sm architecture");
     if (out.model_quant.empty()) out.notes.push_back("the GGUF metadata names no model quant");
     out.notes.push_back("the build carries no commit define");
-    out.notes.push_back("ple_bytes is not exposed by this model");
     if (std::getenv("HYPER_ALLOW_PTX_JIT") != nullptr)
         out.notes.push_back("HYPER_ALLOW_PTX_JIT is set: a card newer than the compiled SASS is allowed");
     return out;

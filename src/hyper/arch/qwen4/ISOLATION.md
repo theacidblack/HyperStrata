@@ -4,10 +4,11 @@ What this engine may include, and what proves it. Read-only audit of
 `src/hyper/arch/qwen4` after the wave-2 sweep, 2026-12-07. Every claim was
 checked against this folder; nothing was built or run.
 
-Scope: 144 files. That is 143 source and document files plus `BUILD.txt`: 35
-compiled sources, 80 headers (`.hpp`/`.cuh`), 18 test and bench files and 10
-Markdown documents. This folder carries no `CMakeLists.txt`; the parent builds
-it as `hyper_qwen4` from the generated wrappers.
+Scope: 126 files. That is 125 source and document files plus `BUILD.txt`: 35
+compiled sources, 80 headers (`.hpp`/`.cuh`) and 10 Markdown documents. The 18
+test and bench files live under `tests/engines/qwen4/`. This folder carries no
+`CMakeLists.txt`; the parent builds it as `hyper_qwen4` from the generated
+wrappers.
 
 ## 1. The three things this engine may include
 

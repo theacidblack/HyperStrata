@@ -46,7 +46,7 @@ Some of these are copied from the old flat `src/hyper` tree and still carry a
 `experts/stage_*`, the `*_policy.hpp` files, `runtime/cpu_pin_list.hpp`,
 `runtime/main_cli_env.hpp`, `runtime/runtime.hpp`, `runtime/subsystem_log.hpp`.
 
-`runtime/engine.cpp` is 8,605 lines and `runtime/main.cpp` 2,693; they are the
+`runtime/engine.cpp` is 8,892 lines and `runtime/main.cpp` 2,757; they are the
 largest inherited surface in the engine and the first P2 rewrite target. The
 banner stays until rewritten.
 

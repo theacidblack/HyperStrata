@@ -26,15 +26,13 @@ struct DeviceInfo {
     uint64_t free_bytes = 0;
     int driver_version = 0, runtime_version = 0;
     int multi_processor_count = 0;
-    std::string arch;              // HIP: gcnArchName without its feature suffix ("gfx1201"); empty on CUDA
+    std::string arch;              // empty on CUDA; kept for the shell's built-or-card line (runtime/main.cpp)
 };
 
-// HIP builds: whether GPU `ordinal` can run this binary - its architecture must be one the binary was COMPILED
-// for (HYPER_HIP_ARCHS, set by the HIP build) and it must run wave32.  "" when it can (or when there
-// is no such device: the caller's own device errors apply), else the reason in a sentence.  A binary carried to
-// another card would otherwise fail later with "invalid device function".  CUDA builds: the same question against
-// the SASS and PTX lists the build recorded (cuda_arch_problem()); "" when the card can run it or the build did
-// not record its architectures.
+// Whether GPU `ordinal` can run this binary: its architecture must be one the binary was COMPILED for, checked
+// against the SASS and PTX lists the build recorded (cuda_arch_problem()); "" when the card can run it or the
+// build did not record its architectures.  A binary carried to another card would otherwise fail later with
+// "invalid device function".
 std::string gpu_arch_problem(int ordinal);
 
 // CUDA: whether a card of capability `card` (86 = 8.6) can run code compiled for `sass` and/or `ptx` (both in the
@@ -50,21 +48,20 @@ inline bool cuda_arch_runs(int card, const std::vector<int>& sass, const std::ve
 }
 
 // CUDA: "" when GPU `ordinal` can run this binary, or when the build did not record its architectures (unknown),
-// else one sentence naming the built list, the card's capability and the value to rebuild with.  HIP: "".
+// else one sentence naming the built list, the card's capability and the value to rebuild with.
 std::string cuda_arch_problem(int ordinal);
 
-// The GPU architectures this binary was compiled for, SASS list first ("86" or "75, 89"; HIP: "gfx1100,gfx1201");
+// The GPU architectures this binary was compiled for, SASS list first ("86" or "75, 89");
 // "" when the build did not record them.
 const char* compiled_gpu_archs();
 
-// How many devices the runtime enumerates, numbered as HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES number them; 0 when
+// How many devices the runtime enumerates, numbered as CUDA_VISIBLE_DEVICES numbers them; 0 when
 // there is none (or no usable runtime).  `device_info` throws on a card this binary cannot run, so a caller that LISTS
 // every card - the ones it has no code for included (`hyper-device --list-devices`) - counts them with this first.
 int device_count();
 
 // One line per device for `hyper-device --list-devices`, without the arch check that `device_info` applies:
-// "arch gfx1201, 15.9 GiB" (HIP) or "compute capability 12.0, 11.9 GiB" (CUDA), plus the device's name.  false when
-// the runtime cannot describe it.
+// "compute capability 12.0, 11.9 GiB", plus the device's name.  false when the runtime cannot describe it.
 bool device_summary(int ordinal, std::string& name, std::string& detail);
 
 // The card's compute capability as an int (86 for 8.6), or -1 when there is no such device or the runtime
@@ -73,10 +70,9 @@ bool device_summary(int ordinal, std::string& name, std::string& detail);
 int device_cc(int ordinal);
 
 // HYPER_PRIMARY_DEVICE (generate.cpp): the ordinal the engine's own session runs on; 0 = the runtime's first
-// visible device (upstream's behavior).  The Windows HIP runtime enumerates the cards in a fixed order no
-// HIP_VISIBLE_DEVICES list can change (it only filters), so a PC whose faster card comes second could not run
-// the model on it while the first card served as a helper.  The helper expert caches and the peer tier must
-// live on another device.  Set once, before any context exists.
+// visible device (upstream's behavior).  A PC whose faster card comes second could not run the model on it while
+// the first card served as a helper otherwise.  The helper expert caches and the peer tier must live on another
+// device.  Set once, before any context exists.
 void set_primary_device(int ordinal);
 int primary_device();
 

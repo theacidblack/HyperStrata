@@ -238,7 +238,7 @@ done twice becomes a runbook (`docs/RUNBOOKS.md`).
   `kernels/`, `platform/`, plus `attention/`, `experts/`, `cache/`,
   `drafter/`, `vision/` when the model has them. No synonyms.
 - One responsibility a file. A file that gains a second one is split in the same
-  change. `runtime/engine.cpp` (about 471 KiB) is already the frame; do not grow
+  change. `runtime/engine.cpp` (about 469 KiB) is already the frame; do not grow
   it, and let W6 strip it rather than adding to it.
 - No unit includes or links another unit's header or internals; duplication is
   preferred to sharing (`src/hyper/README.md`).

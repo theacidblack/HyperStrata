@@ -12,7 +12,7 @@ to know which file is the parent of this one.
 
 | file | upstream | commit | our changes |
 | --- | --- | --- | --- |
-| `kernels/mmq.cu`, `kernels/mmq_nvfp4.cu`, `kernels/mmq_nvfp4_halves.cu` | llama.cpp `ggml-cuda/mmq.cuh`, `quantize.cuh`, `common.cuh` | `3cf03257f219afbe7334045ff7c6a06ac68c627d` | host facade and NVFP4 selection. The `kernels/mmq_nvfp4_halves.cu` copy renames `INKLING2_NVFP4_HALVES` to `HYPER_NVFP4_HALVES`; that rename is a real behaviour difference from the root copy. |
+| `kernels/mmq.cu`, `kernels/mmq_nvfp4.cu`, `kernels/mmq_nvfp4_halves.cu` | llama.cpp `ggml-cuda/mmq.cuh`, `quantize.cuh`, `common.cuh` | `3cf03257f219afbe7334045ff7c6a06ac68c627d` | host facade and NVFP4 selection. The `kernels/mmq_nvfp4_halves.cu` copy reads this engine's own `HYPER_NVFP4_HALVES` switch; the root copy's switch name is not used here. |
 | `kernels/kernels.cu`, `kernels/fwht.cu` | arithmetic follows ggml graphs; the code is ours | `3cf03257...` | forked from the root copy; the two have diverged since (file banner and local edits), so the root copy is not a reference for this one. |
 | `model/flint.cpp`, `flint.hpp` | math reference is llama.cpp's `src/models/flint.cpp` (`a37cc46104`) | - | written here: geometry, layer path, routing, KV ring. |
 
@@ -30,7 +30,8 @@ and the kernel library expects the symbols; nothing in `model/flint.cpp` reaches
 `experts/cpu_experts.*`, `runtime/dev_*`, `cache/spill.*`,
 `vision/vision.*` and the policy headers are copies of the old flat tree, trimmed to Flint (one
 `Family` row, one arch row, one factory case; the Qwen4 PLE path removed from `runtime/main.cpp`).
-`runtime/engine.cpp` differs from the Qwen4 copy by 16 inserted and 20 deleted lines. These are
+`runtime/engine.cpp` differs from the Qwen4 copy by 174 inserted and 162 deleted lines
+(measured 2026-12-07, P3; the number moves with each wave). These are
 the P2 rewrite targets and keep their `// src/hyper/<name>` banners until rewritten.
 
 ## Known boundary exception (until P2)
@@ -41,9 +42,9 @@ and `available_host_bytes` come from `src/hyper/host/conversation_file.cpp` and
 
 ## Tests
 
-Five test sources here are named by root `CMakeLists.txt` targets that compile them
-against this folder's own kernels; three manual tools are not compiled by any target.
-The tests prove the metadata rules, the resident gate, the quant rows, the MMQ tile
-fallback and IQ1_S parity. There is still no test that would fail if this unit's
-attention, routing or KV ring were reverted; that remains the first test job for this
-container.
+Five test sources under `tests/engines/flint/` are named by root `CMakeLists.txt`
+targets that compile them against this folder's own kernels; no manual tool exists
+for this engine. The tests prove the metadata rules, the resident gate, the quant
+rows, the MMQ tile fallback and IQ1_S parity. There is still no test that would
+fail if this unit's attention, routing or KV ring were reverted; that remains the
+first test job for this container.

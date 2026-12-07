@@ -19,7 +19,7 @@ include a lower module's header, never the reverse.
 | `model/` | the unit: shape, loader, trunk, output rows, metadata refusals, replay, profiler | every module below, `qwen4.hpp` |
 | `attention/`, `ple/`, `gdn/`, `hyper_connections/`, `experts/`, `drafter/` | one subsystem each: QSA and sparse/tiled attention, the PLE reader and block, the fused GDN step, the two hyper-connection passes, the CPU expert path and the shared expert, MTP and the drafters | `kernels/`, `core/`, `platform/`, `qwen4.hpp` |
 | `kernels/` | the device primitives and their host facades | `core/`, `platform/` |
-| `cache/`, `platform/`, `vision/`, `core/`, `artifact/`, `spec/` | the conversation store, device and memory facts, the image encoder, the host policies and shapes, the GGUF reader and the family row, the draft policy | each other; no model code |
+| `cache/`, `platform/`, `vision/`, `core/`, `artifact/`, `spec/` | the conversation store, device and memory facts, the image encoder, the host policies and shapes, the GGUF reader and the family tag, the draft policy | each other; no model code |
 | `runtime/` | the entry point, the engine host, and the developer metrics | every module above |
 | `shell/` | the shared prelude the generated wrappers include | nothing in this folder |
 

@@ -84,7 +84,7 @@ inline const LaneRules* lane_rules(int cc) {
 }
 
 /// The row a kernel's PTX version stands for: the highest lane not above it.  A PTX of 87 runs as lane 86;
-/// a PTX below every row (or 0, HIP's report) has none and takes the portable tier.
+/// a PTX below every row (or 0, a runtime that reports none) has none and takes the portable tier.
 inline const LaneRules* lane_rules_for_ptx(int ptx) {
     const LaneRules* best = nullptr;
     for (const LaneRules& r : kLaneRules)

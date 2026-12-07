@@ -217,11 +217,11 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 56;
         return true;
-    case 26:   // I32: DeepSeek V4's experts of each token (ffn_gate_tid2eid)
+    case 26:   // I32: one 32-bit integer an element (a per-token expert id list)
         elems = 1;
         bytes = 4;
         return true;
-    case 24:   // I8: raw bytes (the FP8 PLE table of tools/ple_fp8_pack.py)
+    case 24:   // I8: raw bytes, one byte an element
         elems = 1;
         bytes = 1;
         return true;
@@ -565,8 +565,8 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
 // From eddoursul/Hyper 8029fa9, with the split-key validation of #255 (gopinath87607) made a property of the
 // model rather than of one loader: a split GGUF carries the model's metadata (general.architecture and its
 // architecture's keys) in its FIRST shard only, and the later shards just declare split.count / split.no /
-// split.tensors.count.  Unsloth's UD-Q4_K_XL is the extreme case: shard 1 holds the metadata and no tensor at
-// all, and output.weight, token_embd.weight and the PLE table live in shard 2.  So the architecture is checked
+// split.tensors.count.  A split file can be the extreme case: shard 1 holds the metadata and no tensor at
+// all, and output.weight and token_embd.weight live in shard 2.  So the architecture is checked
 // on `meta()` and a tensor is read from the shard that holds it.
 //
 // Refused at construction: a later shard whose split keys disagree with shard 1's (another model's shard, or a
@@ -685,7 +685,7 @@ inline std::string check_architecture(const GgufFile& f) {
 }
 
 /// The engine's guard: `check_architecture`, then a family this engine has a path for.  A recognised family
-/// it does not run yet (Qwen3.6 on SYCL) is refused with a message that says so.
+/// it does not run is refused with a message that says so.
 inline std::string check_engine_architecture(const GgufFile& g) {
     std::string err = check_architecture(g);
     if (!err.empty()) return err;

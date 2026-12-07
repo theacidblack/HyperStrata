@@ -38,62 +38,8 @@ void quiet_log(ggml_log_level level, const char* text, void*) {
 }
 
 std::unique_ptr<mtmd_image_preprocessor> make_preprocessor(clip_ctx* ctx) {
-    const clip_hparams& hp = *clip_get_hparams(ctx);
+    // Only this engine's projector reaches here: VisionEncoder refuses any other file by name above.
     switch (clip_get_projector_type(ctx)) {
-        case PROJECTOR_TYPE_MLP:
-        case PROJECTOR_TYPE_MLP_NORM:
-        case PROJECTOR_TYPE_LDP:
-        case PROJECTOR_TYPE_LDPV2:
-        case PROJECTOR_TYPE_COGVLM:
-        case PROJECTOR_TYPE_JANUS_PRO:
-        case PROJECTOR_TYPE_GLM_EDGE:
-            if (!hp.image_res_candidates.empty())
-                return std::make_unique<mtmd_image_preprocessor_llava_uhd>(ctx);
-            return std::make_unique<mtmd_image_preprocessor_fixed_size>(ctx);
-        case PROJECTOR_TYPE_MINICPMV:
-            return std::make_unique<mtmd_image_preprocessor_llava_uhd>(ctx);
-        case PROJECTOR_TYPE_MINICPMV4_6:
-            return std::make_unique<mtmd_image_preprocessor_minicpmv>(ctx);
-        case PROJECTOR_TYPE_QWEN2VL:
-        case PROJECTOR_TYPE_QWEN25VL:
-        case PROJECTOR_TYPE_QWEN3VL:
-        case PROJECTOR_TYPE_MIMOVL:
-        case PROJECTOR_TYPE_MINIMAX_M3:
-        case PROJECTOR_TYPE_KIMIVL:
-        case PROJECTOR_TYPE_KIMIK25:
-        case PROJECTOR_TYPE_PIXTRAL:
-        case PROJECTOR_TYPE_PHI4:
-        case PROJECTOR_TYPE_DOTS_OCR:
-        case PROJECTOR_TYPE_DOTS3NOTE_V:
-        case PROJECTOR_TYPE_GLM4V:
-        case PROJECTOR_TYPE_PADDLEOCR:
-        case PROJECTOR_TYPE_GEMMA4V:
-        case PROJECTOR_TYPE_GEMMA4UV:
-        case PROJECTOR_TYPE_EXAONE4_5:
-            return std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx);
-        case PROJECTOR_TYPE_YOUTUVL:
-            return std::make_unique<mtmd_image_preprocessor_youtuvl>(ctx);
-        case PROJECTOR_TYPE_YASA2:
-        case PROJECTOR_TYPE_GEMMA3:
-        case PROJECTOR_TYPE_GEMMA3NV:
-        case PROJECTOR_TYPE_NEMOTRON_V2_VL:
-            return std::make_unique<mtmd_image_preprocessor_fixed_size>(ctx);
-        case PROJECTOR_TYPE_IDEFICS3:
-            return std::make_unique<mtmd_image_preprocessor_idefics3>(ctx);
-        case PROJECTOR_TYPE_INTERNVL:
-            return std::make_unique<mtmd_image_preprocessor_internvl>(ctx);
-        case PROJECTOR_TYPE_LLAMA4:
-            return std::make_unique<mtmd_image_preprocessor_llava_uhd>(ctx);
-        case PROJECTOR_TYPE_STEP3VL:
-            return std::make_unique<mtmd_image_preprocessor_step3vl>(ctx);
-        case PROJECTOR_TYPE_LIGHTONOCR:
-            return std::make_unique<mtmd_image_preprocessor_longest_edge>(ctx);
-        case PROJECTOR_TYPE_LFM2:
-            return std::make_unique<mtmd_image_preprocessor_lfm2>(ctx);
-        case PROJECTOR_TYPE_GRANITE4_VISION:
-            return std::make_unique<mtmd_image_preprocessor_granite>(ctx);
-        case PROJECTOR_TYPE_MUSE_GLIMMER:
-            return std::make_unique<mtmd_image_preprocessor_muse_glimmer>(ctx);
         case PROJECTOR_TYPE_INKLING2V:
             return std::make_unique<mtmd_image_preprocessor_inkling2v>(ctx);
         default:
@@ -208,7 +154,7 @@ VisionEncoder::VisionEncoder(const std::string& mmproj, const std::string& arch,
         throw std::runtime_error("the '" + impl_->projector + "' projector has no image layout in this engine");
 
     // Warm up before the first picture, so a broken encoder fails at load, not on a request.  512x512 is
-    // 256 image tokens on Qwen, enough to prove the graph without a 1,024-token picture's cost.
+    // 256 image tokens, enough to prove the graph without a 1,024-token picture's cost.
     const uint32_t side = 512;
     clip_image_u8 img;
     img.set_size({(int) side, (int) side}, false);

@@ -1,29 +1,27 @@
 // include/hyper/core/family_split.hpp - which families may place their layers on more than one card.
 //
 // A layer split is decided in Engine::open() from the GGUF's block_count, before the family unit exists, so a
-// family that runs on one card must be refused there.  Inkling 2 is that family: its loop applies a core
-// several times over 48 cache slots, and its unit keeps one card's state, so a split boundary would land
-// inside the loop (or past the 24 physical blocks of a root-layout file) and the second card would run layers
-// with no cache.  The rule lives here, as one table, so open() and the tests read the same answer.
+// family that runs on one card must be refused there.  This engine runs Flint only: its 49 blocks are plain
+// per-layer state with no loop across a card boundary, so a split is the caller's own choice.  The rule lives
+// here, in one place, so open() and the tests read the same answer.
 #pragma once
 
-#include <cstring>
 #include <string>
 
 namespace hyper::core {
 
-/// Whether the family's unit may run across several cards.
+/// Whether the family's unit may run across several cards.  Flint's does.
 inline bool family_splits(const char* canonical_arch) {
-    if (canonical_arch == nullptr) return true;      // unknown: the caller's own check decides
-    return std::strcmp(canonical_arch, "inkling2") != 0;
+    (void) canonical_arch;   // `flint` is the one family this engine runs; an unknown arch is the caller's check
+    return true;
 }
 
 /// What a `--layer-split` value becomes for this family: the empty string means no split.  `asked` is the
-/// caller's value ("auto" or a list).  Returns false when the caller asked for a split the family cannot run.
+/// caller's value ("auto" or a list), and it is left exactly as passed: every value is a split this engine can
+/// run, so there is nothing to refuse or rewrite.
 inline bool resolve_family_split(const char* canonical_arch, std::string& asked) {
-    if (family_splits(canonical_arch)) return true;
-    if (asked == "auto") asked.clear();               // "auto" means place it automatically: one card
-    return asked.empty();
+    (void) asked;
+    return family_splits(canonical_arch);
 }
 
 }  // namespace hyper::core

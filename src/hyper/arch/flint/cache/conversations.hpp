@@ -219,9 +219,9 @@ public:
     // then the rows in pieces of Saved::piece_rows rows, each as the engine's save_rows() writes it.
     //
     // Of the conversation's checkpoints a file has the last two: where its last turn began and the end of its
-    // prompt, which is where its next turn goes on from when not from its end.  A state is 63 MiB of Qwen3.6's,
-    // and with all of them the file of a 24K conversation was half states.  An edit before those two is read
-    // from the start after a restore.
+    // prompt, which is where its next turn goes on from when not from its end.  A state is 63 MiB, and with all
+    // of them the file of a 24K conversation was half states.  An edit before those two is read from the start
+    // after a restore.
     struct Saved {
         uint64_t row_bytes, state_bytes, tokens, prompt, marks, piece_rows;
     };
@@ -336,9 +336,9 @@ public:
     }
 
     /// Between requests: what the parked conversations hold leaves the process.  On the laptop four parked
-    /// conversations of Qwen3.6 held 1.1 to 1.7 GB, one of 29K tokens 1.05 GB.  The one in the engine keeps its
-    /// states in memory: every request saves one (63 MB of Qwen3.6's), and the next request most likely goes on
-    /// from it, so written to the disk it would mostly be read back at once.
+    /// conversations held 1.1 to 1.7 GB, one of 29K tokens 1.05 GB.  The one in the engine keeps its states in
+    /// memory: every request saves one (63 MB), and the next request most likely goes on from it, so written to
+    /// the disk it would mostly be read back at once.
     void release() const {
         for (size_t i = 0; i < slots_.size(); ++i) {
             if (i == cur_) continue;

@@ -10,14 +10,14 @@ Size: S = under 30 min, M = 1-4 h, L = a day or more.
 
 | id | state | gap | evidence | fix | size |
 | --- | --- | --- | --- | --- | --- |
-| P0-1 | done | No build entry named this folder. | `dev/CMakeLists.txt:2168-2208` builds `hyper_inkling2` from the 24 wrappers in `src/hyper/shell/gen/inkling2/`, and 2061 links it into `hyper`. There is no folder `CMakeLists.txt`; `BUILD.txt` is the source list. | None left. | - |
+| P0-1 | done | No build entry named this folder. | `dev/CMakeLists.txt:2168-2208` builds `hyper_inkling2` from the 23 wrappers in `src/hyper/shell/gen/inkling2/`, and 2064 links it into `hyper`. There is no folder `CMakeLists.txt`; `BUILD.txt` is the source list. | None left. | - |
 | P0-2 | done (recorded debt) | The conversation store is not compiled inside the container. | `runtime/main.cpp` includes `hyper/host/conversation_*.hpp`; the bodies are `src/hyper/host/conversation_memory.cpp` and `conversation_file.cpp`, compiled into the shell target `hyper` (`dev/CMakeLists.txt:2047-2048`) and re-exported by each wrapper. | Leave as the one shared surface; `PROVENANCE.md` records it as debt. | - |
 
 ## P1: blocks a serve, or the unit's own lane
 
 | id | state | gap | evidence | fix | size |
 | --- | --- | --- | --- | --- | --- |
-| P1-1 | open | `--mmproj` needs the patched llama.cpp checkout. Text serve is unaffected. | `vision/vision.cpp:183-208`; the parent links `mtmd llama` under vision; the patch step is named in `dev/AGENTS.md`. | Keep `HYPER_ENABLE_VISION` off for a text unit; for vision run `tools/vision/Add-Inkling2v.ps1` then rebuild. UNVERIFIED that the pinned commit lacks the projector. | M |
+| P1-1 | open | `--mmproj` needs the patched llama.cpp checkout. Text serve is unaffected. | `vision/vision.cpp:129-154`; the parent links `mtmd llama` under vision; the patch step is named in `dev/AGENTS.md`. | Keep `HYPER_ENABLE_VISION` off for a text unit; for vision run `tools/vision/Add-Inkling2v.ps1` then rebuild. UNVERIFIED that the pinned commit lacks the projector. | M |
 | P1-2 | open | No run has been recorded for this container. | `BENCH.md` is PENDING in every row; `TODO.md` W0 "One short model run stays open". | The owner starts a server; record the engine's own read and decode lines. | S |
 
 ## P2: cleanup and doc debt
@@ -36,12 +36,12 @@ Size: S = under 30 min, M = 1-4 h, L = a day or more.
 - **Old P0-6, compile definitions**: the wrapper target sets
   `HYPER_DEV_ENV_CUDA=1 HYPER_Q6K_EXPERTS=1 HYPER_GDN_MMA=1 HYPER_NVFP4=1`
   (`dev/CMakeLists.txt:2188-2189`).
-- **No inkling2 wrappers** (was P1-1): 24 wrappers exist and match `BUILD.txt`
+- **No inkling2 wrappers** (was P1-1): 23 wrappers exist and match `BUILD.txt`
   name for name.
 - **Old P1-5, help text named another family**: a grep for `qwen` over
   `runtime/main.cpp` returns 0 matches.
 - **Old P2-5, stale test-target line**: the KV test's `add_test` is at
-  `dev/CMakeLists.txt:2279`.
+  `dev/CMakeLists.txt:2282`.
 - **Old P2-8, the bench guard**: the guard is `dev/tools/arch_guard.py`; it
   resolves `rts-v1` from `<workspace>/livetesting/prompts/archive/`
   (`arch_guard.py:57-58`). `BENCH.md` now names it.

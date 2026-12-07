@@ -1627,13 +1627,11 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
             d.cache_gib = engine.cached_gib();
             d.cpu_ms = now.cpu_ms - before.cpu_ms;
             d.route_ms = now.route_wait_ms - before.route_wait_ms;
-            d.ple_ms = r.prompt_ms + r.decode_ms;
             d.batch_cached = now.batch_cached - before.batch_cached;
             d.batch_staged = now.batch_staged - before.batch_staged;
             d.arch = engine.arch_name();
             d.kv_fmt = hyper::dev_kv_format_name((int) engine.kv_format());
             d.kv_rot = engine.kv_rotate() ? 1 : 0;
-            d.idx_fmt = "q4_0";
             d.mtp_depth = ss.mtp_guesses;
             d.window = engine.max_window();
             d.batch = engine.max_rows();
@@ -1661,14 +1659,10 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
             dev_run.ngram_n += d.ngram_n;
             dev_run.gpu += d.gpu;
             dev_run.cpu += d.cpu;
-            dev_run.ple_pages += d.ple_pages;
-            dev_run.ple_mib += d.ple_mib;
-            dev_run.ple_ms += d.ple_ms;
             if (d.position > dev_run.max_pos) dev_run.max_pos = d.position;
             dev_run.arch = d.arch;
             dev_run.kv_fmt = d.kv_fmt;
             dev_run.kv_rot = d.kv_rot;
-            dev_run.idx_fmt = d.idx_fmt;
             dev_run.mtp_depth = d.mtp_depth;
             dev_run.window = d.window;
             dev_run.batch = d.batch;
@@ -2512,18 +2506,12 @@ int main(int argc, char** argv) {
         const hyper::core::DeviceInfo dev = hyper::core::device_info(0);
         const char* built = hyper::core::compiled_gpu_archs();
         const int card = dev.cc_major * 10 + dev.cc_minor;
-#if defined(HYPER_USE_HIP)
-        std::fprintf(stderr, "hyper %s, built for %s; this card is %s (%s)\n", HYPER_VERSION,
-                     built[0] != '\0' ? built : "an unrecorded architecture", dev.arch.c_str(), dev.name.c_str());
-#else
         if (built[0] != '\0')
             std::fprintf(stderr, "hyper %s, built for sm_%s; this card is sm_%d (%s)\n", HYPER_VERSION, built, card,
                          dev.name.c_str());
         else
             std::fprintf(stderr, "hyper %s, built for an unrecorded architecture; this card is sm_%d (%s)\n",
                          HYPER_VERSION, card, dev.name.c_str());
-#endif
-#if !defined(HYPER_USE_HIP)
         // The driver must understand the CUDA version this binary was built against; below it, the first kernel
         // launch fails with a runtime error that names no version.  Say both numbers before loading a model.
         {
@@ -2537,7 +2525,6 @@ int main(int argc, char** argv) {
                     "; update the driver for this card");
             }
         }
-#endif
         if (const std::string why = hyper::core::gpu_arch_problem(0); !why.empty())
             throw std::runtime_error(why);
         // The lane says what this card can do, so a slow or a fallback run is explained before it starts

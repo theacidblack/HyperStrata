@@ -54,7 +54,7 @@ struct WarmProgress {
 /// The attention caches' storing format, selected by --kv, which defaults to q4_0.  q8_0 is ggml's blocks (one
 /// fp16 scale a 32-value block of int8 codes) and reads them back element by element; int8 is the same rule with
 /// the codes and the deltas in two arrays, which a reader can take four codes to a load, and int8k keeps only the
-/// keys' side quantized.  q8_0 is qwen35moe's; int8 and int8k are Gemma 4's - the two readers are not the same
+/// keys' side quantized.  q8_0 is this family's; int8 and int8k are another family's - the two readers are not the same
 /// arithmetic, so a model has one or the other rather than a choice between them.  q4_0 is the default.
 enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4 };
 
@@ -123,11 +123,6 @@ struct Options {
     int expert_stage_min_share = 0; ///< --expert-stage-min-share: percent of the stage budget always usable (0: 25)
     int expert_cache = 1;         ///< HYPER_EXPERT_CACHE: 1 (v1, default) today's cache; 2 (v2) the
                                   ///< second-generation counters and code paths.  v2 changes no placement yet.
-    // Not read by this family: this model uses neither flag, and ignores both as it did before they existed.
-    std::string attn_requant;     ///< --attn-requant: its attention's six matrices quantized again to this type at
-                                  ///< load, fewer bytes a token than the file's own; empty: the file's types
-    bool loop_bf16 = false;       ///< --loop-bf16: its loop controllers' (lo, ld) matrices in BF16, not the file's
-                                  ///< F32: half the bytes a token, and a lossy path (--loop-bf16)
     int64_t ram_experts_mib = -2; ///< the memory this process holds for the experts outside VRAM, answer or not:
                                   ///< the ones used most lately are read into it from the files; the others are left
                                   ///< to the file cache, which gives them to whatever needs the memory, and come back
@@ -953,7 +948,7 @@ protected:
     float expert_situ_b_ = 0.f, expert_situ_lb_ = 0.f;   ///< SiTU's betas, on the gate and on the up values, when set
     std::vector<float> clamp_exp_, clamp_shexp_;   ///< a layer's SwiGLU limits: the routed experts', the shared one's
     /// a prompt batch's products go through guard_half_sums(): the model's activations can sum past a half's range
-    /// in a block.  Off for the models whose sums stay in range: it cost LFM2.5 4% of a 30K prompt's read on a 5090.
+    /// in a block.  Off for the models whose sums stay in range: it cost 4% of a 30K prompt's read on a 5090.
     bool half_sum_guard_ = false;
 
     std::vector<Layer> layers_;   ///< the model's, and after them the draft block
@@ -1001,7 +996,7 @@ protected:
         std::vector<std::vector<void*>> heads;   ///< Layer::heads, by layer
         std::map<std::vector<int>, void*> passes;
         void* tail = nullptr;
-        // A sequence's own fp16 twin of its int8 caches (Gemma 4's --kv int8), and the halves of it that have
+        // A sequence's own fp16 twin of its int8 caches, and the halves of it that have
         // VRAM behind them.  The twin is a sequence's: a batch gives every row its own sequence, and the twin is
         // where that sequence's prompt batch reads, so the twin belongs with the sequence's other members.
         Mapped twin_k, twin_v;
@@ -1011,7 +1006,7 @@ protected:
     int bound_ = 0;
     std::vector<Buf> bufs_;      ///< the bound sequence's: what kv_alloc() and seq_alloc() gave it, in that order
     size_t again_ = SIZE_MAX;    ///< while alloc_caches() points at the bound sequence's buffers again: the next one
-    // The bound sequence's fp16 twin of its int8 caches (Gemma 4's --kv int8): the addresses for the whole and
+    // The bound sequence's fp16 twin of its int8 caches: the addresses for the whole and
     // the VRAM behind them.  A sequence's own, since a batch gives every row its own sequence.
     Mapped twin_k_, twin_v_;
     size_t twin_mapped_ = 0;

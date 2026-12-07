@@ -1,7 +1,7 @@
 // src/hyper/fdec128_test.cu - the decode kernel at a 128-value head (Qwen3.6): fdec_q4(), fdec_q8() and
 // fdec_f16() against attend() on the same cache, and both against the arithmetic in doubles.
 //
-// The kernel was written for a 256-value head (Flint, Inkling 2): four warps, each a 64-value slice, and a
+// The kernel was written for a 256-value head (Inkling 2): four warps, each a 64-value slice, and a
 // 64-key tile.  A 128-value head takes two warps and a 32-key tile.  fdec_fits(128, ...) was false before the
 // port, so every Qwen3.6 step fell back to attend(); this test fails when the 128 lane falls back again.  The
 // data is drawn from mt19937's raw output, as in fattn_test.cu, so every platform tests the same numbers.

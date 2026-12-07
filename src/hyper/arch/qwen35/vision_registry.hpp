@@ -6,8 +6,7 @@
 //
 // The table is header-only and free of CUDA and llama.cpp, so a test can check it without a card or a
 // model.  Qwen3.6 (qwen35moe) expects the qwen3vl merger.  clover_moe is a Qwen3.6-family file with no
-// picture path.  Flint is text only.  Inkling 2 expects its own inkling2v projector.  Qwen4 expects
-// the qwen3vl merger in its mmproj-BF16 file.
+// picture path.
 #pragma once
 
 #include <string>
@@ -24,9 +23,6 @@ struct VisionArch {
 constexpr VisionArch kVisionArchs[] = {
     {"qwen35moe", true, "qwen3vl_merger", nullptr},
     {"clover_moe", false, nullptr, "this model reads text only; its architecture has no picture projector"},
-    {"flint", false, nullptr, "this model reads text only; its architecture has no picture projector"},
-    {"inkling2", true, "inkling2v", nullptr},
-    {"qwen4exp", true, "qwen3vl_merger", nullptr},
 };
 
 // The row for an architecture, or nullptr when the engine does not run it.
@@ -53,7 +49,7 @@ inline std::string vision_projector(const std::string& arch) {
     return v && v->reads_pictures && v->projector ? v->projector : std::string();
 }
 
-// The architectures that accept --mmproj, joined for --help: "qwen35moe and Inkling 2".
+// The architectures that accept --mmproj, joined for --help: "qwen35moe".
 inline std::string vision_help_names() {
     std::string out;
     int n = 0;

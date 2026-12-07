@@ -1,4 +1,4 @@
-// src/hyper/sink_attend_test.cu - attend_batch() against attend() for Flint's attention: heads of 128 values in
+// src/hyper/sink_attend_test.cu - attend_batch() against attend() for a 128-value head in
 // groups of 8, a learned sink a head, and a window layer's ring as well as a full layer's rows.  attend()'s plain
 // kernels are what was checked against llama.cpp; attend_batch() rounds the queries and the weights to halves on the
 // tensor cores, so the two differ in the third or fourth digit.  A full layer's rows are also read by attend()'s
@@ -47,7 +47,7 @@ struct Buffers {
     cublasHandle_t blas;
 };
 
-// Flint's caches stored as q4_0: the same rows, the split kernel's q4 read against attend()'s plain one.
+// caches stored as q4_0: the same rows, the split kernel's q4 read against attend()'s plain one.
 struct Q4 {
     uint8_t *kq, *vq;
     uint16_t *ks, *vs;

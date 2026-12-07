@@ -35,15 +35,11 @@
 #include <utility>
 #include <vector>
 
-namespace strata {
-struct TensorInfo;
-struct MetaValue;
-}
-
+// TensorInfo and MetaValue are declared in the shared gguf reader at global scope; a
+// forward declaration here would shadow that with an incomplete local type.
 namespace strata::poly {
 
 class Shards;
-struct Likeliest;
 
 /// One warm's byte count, printed a tenth at a time so the lab's load screen
 /// can show the engine's own progress instead of a guessed bar.
@@ -248,8 +244,6 @@ struct Stats {
 
 /// The most likely token of n logits: the first of the largest.
 int most_likely(const float* logits, int n);
-
-class Mmq;
 
 /// A picture in a sequence: n rows that stand where n tokens would, each the vision encoder's output for a patch,
 /// as wide as a token's embedding.  The patches come line after line, nx to a line.

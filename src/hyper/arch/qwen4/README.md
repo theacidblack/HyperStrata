@@ -1,57 +1,92 @@
-# Qwen4 engine container
+# Qwen4 engine unit
 
-This folder is the Qwen4 unit of the HyperStrata engine.
+This folder is a trimmed copy of the HyperStrata engine that carries one family:
+Qwen4, with the GGUF arch string `qwen4exp`. The full engine serves four families
+in one binary; this copy was cut to one so the unit can be read, audited and
+later built on its own.
 
-Qwen4-35B-A3B is the primary model of the project. It is one of four model
-families carried by a single binary, `hyper.exe`; the other three are Qwen3.6,
-Flint and Inkling 2. Each family owns a unit, and the host picks one unit at
-start-up from the GGUF architecture string. Qwen4's string is `qwen4exp`.
+Qwen4-35B-A3B is the primary model of the project (owner order, 2026-12-04).
 
-The unit is hold-out complete: it carries its engine sources, its own copy of
-the shared primitives, and its test and bench sources in one place, so an edit
-here has one blast radius.
+The cut is file-level only. The parent build still compiles the flat tree. The
+`CMakeLists.txt` here is inert: no `add_subdirectory` names this folder yet.
+
+## Counts, from a listing on 2026-12-07
+
+| item | count |
+| --- | ---: |
+| engine files, own unit | 35 |
+| engine files, shared | 62 |
+| of the 97 above, tests and benches (4 own, 22 shared) | 26 |
+| documents | 7 |
+| `CMakeLists.txt` | 1 |
+| files at the folder root | 105 |
+| files under `deps/` | 359 |
 
 ## Layout
 
 | path | what |
 | --- | --- |
-| `*.cpp`, `*.cu`, `*.hpp`, `*.cuh` at the folder root | the engine sources of this unit: `qwen4.cpp`/`qwen4.hpp` and the `qwen4_*` helper, kernel, profile and test files |
-| `deps/` | this unit's own copy of the shared layer: `deps/src/kernels`, `deps/src/platform`, `deps/src/core`, `deps/src/spec`, `deps/src/prefill`, and the matching headers under `deps/include/strata` |
-| `AGENTS.md` | the agent rules for engine work |
-| `ARCHITECTURE.md` | the design notes for this unit |
-| `BENCH.md` | the bench notes and the numbers on record |
-| `README.md` | this file |
-| `FILES.md` | the file inventory: own files, prune candidates, binary sources, tests, deps counts |
-| `ISOLATION.md` | the read-only isolation audit: every include, symbol, `main`, arch mention and link library |
+| `qwen4.cpp`, `qwen4.hpp` | the unit: loader, geometry, trunk, output rows |
+| `qwen4_layout.hpp`, `qwen4_math.hpp` | shape tables and the delta-net host rule |
+| `qwen4_hc*`, `qwen4_hc2*` | hyper-connection kernels |
+| `qwen4_ple*` | the PLE n-gram reader and its batched block |
+| `qwen4_qsa*` | the QSA indexer |
+| `qwen4_attend_mask*`, `qwen4_attend_flash*` | sparse and tiled attention |
+| `qwen4_gdn*` | the fused GDN step |
+| `qwen4_mtp*`, `qwen4_replay.hpp`, `qwen4_shexp*`, `qwen4_profile*` | block 40, replay, shared expert, profiler |
+| `qwen4_attn_chain*` | an unwired attention chain; only the inert CMakeLists names it |
+| root `*.cpp`, `*.hpp`, `*.cu`, `*.cuh` | the 62 shared engine files |
+| `deps/` | a snapshot of the shared layer, headers and sources; nothing here compiles it |
+| `CMakeLists.txt` | one static library, `hs_qwen4_unit`; not added by the parent |
+| `AGENTS.md`, `ARCHITECTURE.md`, `BENCH.md`, `FILES.md`, `GAP.md`, `ISOLATION.md`, `README.md` | the notes |
 
-## What stays external
+## What the unit owns
 
-| item | why it is not copied here |
-| --- | --- |
-| the CUDA toolkit | installed on the machine, found by CMake; `cuda_runtime.h`, `cuda_fp16.h`, `cublas_v2.h` and `nvcc` come from it |
-| the pinned llama.cpp checkout used by ggml | configured and downloaded once by the top-level CMake; `ggml.h`, `ggml-cpu.h`, `gguf.h`, `llama.h`, `mtmd-*.h` and the llama.cpp `.cuh` tile headers come from there |
-| the Python server in `serve/` | shared by all four families and outside the engine binary; it speaks the protocol to `hyper.exe` |
+- the loader, geometry, trunk loop and output rows (`qwen4.cpp`, `qwen4.hpp`);
+- shape refusals (`qwen4_layout.hpp`) and the GDN host rule (`qwen4_math.hpp`);
+- hyper-connections, PLE reader and block, QSA indexer, sparse and tiled
+  attention, the fused GDN step, MTP packaging, the shared-expert kernel and the
+  profiler;
+- block 40, the MTP block, which is not a trunk layer;
+- the four qwen4 tests (`qwen4_gdn_test.cu`, `qwen4_attend_mask_test.cu`,
+  `qwen4_attend_flash_test.cu`, `qwen4_kv_fmt_test.cu`).
 
-`deps/` is a copy of the shared primitives, not a copy of those three.
+## What was removed
 
-## Isolation rule
+11 other-arch files: `qwen35.cpp`, `qwen35.hpp`, `q35_scratch_arena.hpp`,
+`q35_scratch_arena_test.cpp`, `flint.cpp`, `flint.hpp`, `inkling2.cpp`,
+`inkling2.cu`, `inkling2.hpp`, `inkling2_kernels.hpp`, `ink_kv_fmt_test.cu`.
+Their registry rows, vision rows and CLI wiring went with them: `engine.cpp` now
+has one `Family` value (`kQwen4`) and one family row, `vision_registry.hpp` holds
+only the `qwen4exp` row, and `main.cpp` opens as a Qwen4 engine.
 
-- A file in this folder belongs to Qwen4. Editing it must not change how any
-  other arch runs or how fast it runs.
-- No file here may include another arch's folder, header or internals, and no
-  other arch may include this one. The families meet only at the engine
-  interface and the registry rows.
-- If a change here would move another arch, the change belongs in the shared
-  layer and must be measured on all four arches.
-- A file shared by more than one arch is copied into the arch that needs the
-  change; the copies are allowed to diverge.
+## What stays shared
 
-## Snapshot rule
+- 62 shared engine files, copied from `dev/src/hyper/`: `engine.cpp`,
+  `engine.hpp`, `main.cpp`, `kernels.cu`, `fwht.cu`, `mmq*`, `fattn*`,
+  `cpu_experts`, `spill`, `vision*`, `dev_*`, the policy headers, `runtime.hpp`,
+  `conversations.hpp`, `stage_*`, `gdn_mma*`, and the shared tests and benches.
+- `deps/`: 359 files (163 under `deps/include/strata`, 196 under `deps/src`).
+  A snapshot only; the tree is not compiled from here today.
+- The parent compiles the shared kernels once in this milestone: `kernels.cu`
+  and `fwht.cu` in `strata_poly_engine`; `mmq.cu`, `mmq_nvfp4*.cu` and
+  `fattn.cu` in `strata_poly_mmq`. This folder's `CMakeLists.txt` lists copies
+  of them, so one copy has to be dropped at wire-in time (GAP P2-4).
+- `fattn.hpp` and `mmq.hpp` here are forwarding stubs to the flat tree; they
+  carry no declarations.
 
-The 108 copied engine files at the folder root are a snapshot of the engine
-sources, taken byte for byte from `dev/src/hyper` and its shared layer, and
-proved identical by `python tools/scaffold_deps.py --arch qwen4 --verify`.
+## Pending
 
-Do not edit a copied file as a shortcut for a design change. A design change
-gets its own commit on the source of truth, then the snapshot is refreshed.
-Treat the copy as a container: read it, audit it, but do not fork it by hand.
+- The unit has no wired build: `hs_qwen4_unit` is not added by
+  `dev/CMakeLists.txt`, and a standalone configure must first define the
+  `strata_*` and ggml targets it links.
+- The include paths in `CMakeLists.txt` name a local `../hyper-lab` llama.cpp
+  checkout; they need replacing before any other machine can configure it.
+- `deps/src/core/conversation_*.cpp` are not compiled by the unit target.
+- `qwen4_attn_chain.cu` is named by the inert CMakeLists but by no working
+  target, and its test is still unregistered.
+- The family row grants q8_0 and fp16 KV while the workspace record says Qwen4
+  runs q4_0 only; unresolved without a run.
+- `vision.cpp` still carries the `inkling2v` projector branch, and `engine.hpp`
+  still names `INKLING2_STAGE_INFO`.
+- `BENCH.md` has no binary or commit for this unit yet.

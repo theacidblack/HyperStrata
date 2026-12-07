@@ -1,56 +1,86 @@
-# Inkling 2 container
+# Inkling 2 engine unit
 
-## What this is
+This folder is a trimmed copy of the HyperStrata engine that carries one family:
+Inkling 2, with the GGUF arch strings `inkling2` (root layout) and
+`inkling2_loop` (24-layer loop layout). The full engine serves four families in
+one binary; this copy was cut to one so the unit can be read, audited and later
+built on its own.
 
-This folder is the Inkling-2-Mini engine unit. It is one of four architectures
-(Qwen3.6, Flint, Inkling 2, Qwen4) that are linked into the single binary
-`hyper.exe`. The folder is a container: it holds its own arch sources, its own
-copy of the shared primitives it compiles against, and its own notes. It is not
-a separate repository and it does not produce a separate binary.
+The cut is file-level only. The parent build still compiles the flat tree. The
+`CMakeLists.txt` here is inert: no `add_subdirectory` names this folder yet.
 
-Status: scaffold. The 108 engine files here are a byte-identical snapshot copied
-from `dev/src/hyper/` and `dev/include`/`dev/src`. The build still reads the
-originals; nothing in this folder is wired into CMake yet.
+## Counts, from a listing on 2026-12-07
+
+| item | count |
+| --- | ---: |
+| engine files, own unit | 5 |
+| engine files, shared | 62 |
+| of the 67 above, tests and benches (1 own, 22 shared) | 23 |
+| documents | 7 |
+| `CMakeLists.txt` | 1 |
+| files at the folder root | 75 |
+| files under `deps/` | 359 |
 
 ## Layout
 
-| path | what it is |
+| path | what |
 | --- | --- |
-| `<root>/*.cpp, *.hpp, *.cu, *.cuh` | engine sources, 108 files, the snapshot |
-| `deps/include` | own copy of `dev/include` (strata headers) |
-| `deps/src` | own copy of the shared sources: `src/kernels`, `src/platform`, `src/core`, `src/spec`, `src/prefill` |
-| `AGENTS.md` | code, build and test rules for this unit |
-| `ARCHITECTURE.md` | how the engine is put together |
-| `BENCH.md` | how the unit is measured |
-| `README.md` | this file |
+| `inkling2.cpp`, `inkling2.hpp`, `inkling2.cu`, `inkling2_kernels.hpp` | the unit: loader, geometry, slots, route, layer head and tail, kernels |
+| `ink_kv_fmt_test.cu` | the unit's KV-format test |
+| root `*.cpp`, `*.hpp`, `*.cu`, `*.cuh` | the 62 shared engine files: host, registry, shared kernels, policy headers, shared tests |
+| `deps/` | a snapshot of the shared layer, headers and sources; nothing here compiles it |
+| `CMakeLists.txt` | one static library, `hs_inkling2_unit`; not added by the parent |
+| `AGENTS.md` | rules, traps, tests, definition of done |
+| `ARCHITECTURE.md` | engine internals |
+| `FILES.md` | the inventory of every file this folder holds |
+| `ISOLATION.md` | the include, symbol and registry audit |
+| `GAP.md` | what still blocks a build and a serve |
+| `BENCH.md` | the bench notes |
 
-`deps/` mirrors the shared layer exactly: `deps/include/strata/{artifact,core,
-hip_compat,hyper,kernels,kernels/cpu,ngram,plan,platform,platform/hip_compat,
-prefill,program,spec}` and `deps/src/{core,kernels,kernels/cpu,kernels/cuda,
-platform,prefill,spec}`. 357 files, 4,896,596 bytes. The copy is checked by
-`python tools/scaffold_deps.py --arch inkling2 --verify`.
+## What the unit owns
 
-## What stays external
+- the loader, geometry checks and refusals (`inkling2.cpp`, `inkling2.hpp`);
+- the card kernels: residual mix, loop controllers, short convolutions, clips,
+  attention, KV store, experts' SiTU (`inkling2.cu`, `inkling2_kernels.hpp`);
+- the loop layout: slot and pass arithmetic, `next_layer`, `visits`, graph keys;
+- the DSpark drafter: `ds_open`, `ds_commit`, `ds_block`, `draft_step`, `DsLayer`;
+- the KV rules: q4_0 by default, q8_0 and fp16 opt-in;
+- `ink_kv_fmt_test.cu`.
 
-- The CUDA toolkit: `nvcc`, `cuda_runtime.h`, `cuda.h`, cuBLAS. Installed on the
-  machine, not vendored here.
-- The pinned llama.cpp checkout used by ggml: `ggml.h`, `ggml-cpu.h`, `llama.h`,
-  and the mmq template instances. It lives outside this folder and is pinned by
-  the top-level build.
-- The shared Python server in `dev/serve/`. It talks to the binary over the
-  protocol; it is not part of this unit.
-- The mtmd/clip headers behind `STRATA_ENABLE_VISION` (`clip.h`, `llama.h`,
-  `mtmd-image.h`, `mtmd-helper.h`).
+## What was removed
 
-## Isolation rule
+- the Qwen3.6, Flint and Qwen4 unit files (46 files: `qwen35.*`, `q35_*`,
+  `flint.*`, `qwen4*`, `gdn_mma*`);
+- their tests and benches (8 files, such as `qwen4_gdn_test.cu` and
+  `q35_scratch_arena_test.cpp`);
+- their registry rows, vision rows and CLI wiring: `engine.cpp` now has one
+  `Family` value (`kInkling2`) and one family row, `vision_registry.hpp` holds
+  the two Inkling 2 arch strings, and `main.cpp` opens as an Inkling 2 engine.
 
-Editing a file in this folder must not change the behaviour of another arch.
-A file here may not `#include` another arch's folder, and no other arch may
-include this one. Shared behaviour is reached only through the copy under
-`deps/`, which is itself a copy of the shared layer and carries no arch branch
-outside the one registry per layer.
+## What stays shared
 
-The 108 copied engine files are a snapshot. Do not edit them as a shortcut for
-a design change: a change belongs in `dev/src/hyper/`, in the arch's own unit,
-and then the snapshot is refreshed. A local edit here is invisible to the build
-and will be overwritten by the next copy.
+- 62 shared engine files, copied from `dev/src/hyper/`: `engine.cpp`,
+  `engine.hpp`, `main.cpp`, `kernels.cu`, `fwht.cu`, `mmq*`, `fattn*`,
+  `cpu_experts`, `spill`, `vision*`, `dev_*`, the policy headers, `runtime.hpp`,
+  `conversations.hpp`, `stage_*`, and the shared tests and benches.
+- `deps/`: 359 files (163 under `deps/include/strata`, 196 under `deps/src`
+  across `core`, `kernels`, `ngram`, `platform`, `prefill`, `spec`). It is a
+  snapshot only; the tree is not compiled from here today.
+- The parent compiles the shared kernels once in this milestone: `kernels.cu`
+  and `fwht.cu` in `strata_poly_engine`; `mmq.cu`, `mmq_nvfp4*.cu` and
+  `fattn.cu` in `strata_poly_mmq`. This folder's `CMakeLists.txt` lists copies
+  of them, so one copy has to be dropped at wire-in time (GAP P2-4).
+
+## Pending
+
+- The unit has no wired build: `hs_inkling2_unit` is not added by
+  `dev/CMakeLists.txt`, and a standalone configure must first define the
+  `strata_*` and ggml targets it links.
+- `deps/src/core/conversation_memory.cpp` and `conversation_file.cpp` are not
+  compiled by the unit target; a linking executable needs them from its host.
+- `strata/hyper/kernels.hpp` and the other `strata/...` includes resolve into
+  `deps/include`, but the parent target still reads `dev/include`.
+- `main.cpp` help text still names Qwen3.6 in three lines (1917, 1975, 1994).
+- `BENCH.md` still lists a stale guard and an arch string that omits
+  `inkling2_loop`; it was not part of this rewrite.
+- No test pins `slot_of`, `next_layer` or `visits`.

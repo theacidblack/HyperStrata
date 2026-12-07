@@ -32,11 +32,6 @@ void Flint::begin_pass() { blocks_.assign(layers_.size(), Block{}); }
 
 void Flint::load_geometry() {
     load_shape();
-    // these two are Inkling 2's; this family reads neither, so name the one that was given and stop
-    if (!opt_.attn_requant.empty())
-        throw std::runtime_error("--attn-requant applies to Inkling 2 only; Flint does not read it");
-    if (opt_.loop_bf16)
-        throw std::runtime_error("--loop-bf16 applies to Inkling 2 only; Flint does not read it");
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
     auto need = [](bool ok, const char* what) {
         if (!ok) throw std::runtime_error(std::string("unsupported model: ") + what);

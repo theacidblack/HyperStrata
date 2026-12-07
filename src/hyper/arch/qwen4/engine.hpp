@@ -4,8 +4,8 @@
 // routed experts goes to VRAM; as many routed experts as fit go there too, and the rest are computed on the CPU
 // from the mapped file while the GPU does its share.
 //
-// Engine is what every architecture shares.  An architecture is a class derived from it (qwen35.hpp, flint.hpp,
-// inkling2.hpp) that reads the model's shape, loads a layer's weights and composes a layer from the kernels;
+// Engine is what the Qwen4 architecture shares.  Qwen4 is the class derived from it (qwen4.hpp) that reads the
+// model's shape, loads a layer's weights and composes a layer from the kernels;
 // Engine::open() picks it by the file's general.architecture.
 //
 // On several cards (Options::layer_split) each card has an engine of its own for a run of the layers, with their
@@ -35,15 +35,11 @@
 #include <utility>
 #include <vector>
 
-namespace strata {
-struct TensorInfo;
-struct MetaValue;
-}
-
+// TensorInfo and MetaValue are declared in the shared gguf reader at global scope; a
+// forward declaration here would shadow that with an incomplete local type.
 namespace strata::poly {
 
 class Shards;
-struct Likeliest;
 
 /// One warm's byte count, printed a tenth at a time so the lab's load screen
 /// can show the engine's own progress instead of a guessed bar.
@@ -57,8 +53,9 @@ struct WarmProgress {
 /// The attention caches' storing format, selected by --kv, which defaults to q4_0.  q8_0 is ggml's blocks (one
 /// fp16 scale a 32-value block of int8 codes) and reads them back element by element; int8 is the same rule with
 /// the codes and the deltas in two arrays, which a reader can take four codes to a load, and int8k keeps only the
-/// keys' side quantized.  q8_0 is qwen35moe's; int8 and int8k are Gemma 4's - the two readers are not the same
-/// arithmetic, so a model has one or the other rather than a choice between them.  q4_0 is the default.
+/// keys' side quantized.  q8_0 is the always-available opt-in; int8 and int8k are a Gemma 4 reader this engine does
+/// not run - the two readers are not the same arithmetic, so a model has one or the other rather than a choice
+/// between them.  q4_0 is the default.
 enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4 };
 
 /// The family names --kv's help prints for `fmt`, from the family table.
@@ -126,7 +123,7 @@ struct Options {
     int expert_stage_min_share = 0; ///< --expert-stage-min-share: percent of the stage budget always usable (0: 25)
     int expert_cache = 1;         ///< STRATA_EXPERT_CACHE: 1 (v1, default) today's cache; 2 (v2) the
                                   ///< second-generation counters and code paths.  v2 changes no placement yet.
-    // Inkling 2 only: models of other families read neither, and ignore the two flags as they did before they existed.
+    // Not read by Qwen4: the two flags are accepted and ignored, as before they existed.
     std::string attn_requant;     ///< --attn-requant: its attention's six matrices quantized again to this type at
                                   ///< load, fewer bytes a token than the file's own; empty: the file's types
     bool loop_bf16 = false;       ///< --loop-bf16: its loop controllers' (lo, ld) matrices in BF16, not the file's
@@ -167,7 +164,7 @@ struct Options {
                                   ///< out (--skip-weight); 0: tail_skip decides
     float cache_bias = 0;         ///< a token's few-at-a-time routing adds this to the score of each expert in VRAM
                                   ///< before it picks its experts; their weights stay the softmax of the scores the
-                                  ///< router gave (--cache-bias, qwen35moe only); 0: the router's own picks
+                                  ///< router gave (--cache-bias, not on for Qwen4); 0: the router's own picks
     std::string layer_split;      ///< the layers across the CUDA devices this process sees, in their order: "auto"
                                   ///< (by each card's free VRAM) or the first layer of each later card ("20,30");
                                   ///< empty, or one device: the current card alone
@@ -249,8 +246,6 @@ struct Stats {
 /// The most likely token of n logits: the first of the largest.
 int most_likely(const float* logits, int n);
 
-class Mmq;
-
 /// A picture in a sequence: n rows that stand where n tokens would, each the vision encoder's output for a patch,
 /// as wide as a token's embedding.  The patches come line after line, nx to a line.
 struct Image {
@@ -272,7 +267,7 @@ public:
     void load(const Options& o);
 
     int n_vocab() const { return n_vocab_; }
-    /// The GGUF architecture this engine runs ("qwen35moe", "clover_moe", "flint", "inkling2", "qwen4exp").
+    /// The GGUF architecture this engine runs ("qwen4exp").
     const char* arch_name() const { return arch_log_ ? arch_log_ : ""; }
     /// The rows of the output a guess is picked from.  A guess that is never right costs a window's place and no
     /// token, so the rare tokens may be left out, where the vocabulary has the common ones first.
@@ -584,7 +579,7 @@ protected:
     /// done with the layer when this is called.  save_state() is this for every layer; read() calls it for a
     /// layer when the layer gets to a checkpoint, which is before the layers after it do.
     virtual void save_layer(int il, int64_t pos, uint8_t* dst) = 0;
-    /// Rows a token keeps of its own from one layer run to the next beside its rows of r_ (Inkling 2's residual
+    /// Rows a token keeps of its own from one layer run to the next beside its rows of r_ (a looped core's residual
     /// streams).  Where there are any, read() takes a group of calls through each layer run, in the order next_layer()
     /// gives, with the group's rows and these on the card.  carry_at() points the architecture's buffers of them at a
     /// call's: carry_rows() blocks of rows_ rows each from `at`, or back at its own with null.  The default is none,
@@ -643,7 +638,7 @@ protected:
     virtual int next_layer(int il) const { return il + 1; }
     /// How many layer runs a call makes: the base's is a run a layer.
     virtual int visits() const { return hi_ - lo_; }
-    /// How many times one call runs physical layer il: one for the base, three for a run of Inkling 2's core.
+    /// How many times one call runs physical layer il: one for the base, three for a run of a looped core.
     /// The routed counters are bumped once per visit, so a core layer's counts are already three times a single-run
     /// layer's.  cold_weight is used only for the uncounted floor (used_raw()), so a cold start gives the core about
     /// three times the slot share without weighting the counted traffic a second time.  A ratio, not a floor: no
@@ -944,7 +939,7 @@ protected:
     void* ev_out_[2] = {};    ///< marks the card done with a call in each half
     float rms_eps_ = 0;
     const char* family_log_ = "";  ///< the resolved family's canonical arch name, for the stage log
-    const char* arch_log_ = "";    ///< the GGUF arch string (clover_moe is not qwen35moe here)
+    const char* arch_log_ = "";    ///< the GGUF arch string (the file's own general.architecture)
     int family_reserve_mib_ = 0;   ///< that family's least free VRAM beside the expert cache (kFamilies)
     int family_swap_prefill_mib_ = 0;  ///< that family's --phase-swap P when none is named
     int family_swap_decode_mib_ = 0;   ///< that family's --phase-swap D when none is named
@@ -1374,7 +1369,7 @@ protected:
     int64_t hit_seen_gpu_ = 0, hit_seen_cpu_ = 0;   ///< stats() as the last request's hit rate left them
     bool workload_changed_ = false;  ///< a completed read folded its counts since trim(): adapt faster
     // A completed read's routed experts (fold_read()): one count per (layer, expert), added to recent_ once at the
-    // read's end, never inside its layer loop.  layers_.size() * n_expert_ uint32: 48 KiB for Flint's 12,032.
+    // read's end, never inside its layer loop.  layers_.size() * n_expert_ uint32: a few tens of KiB.
     std::vector<uint32_t> read_use_;
     bool read_active_ = false;       ///< read()'s layer-major path is counting into read_use_
     // The rating's terms (expert_rating()).  hot is recent_, used is prior_ + use_; the totals normalize over all

@@ -2,63 +2,66 @@
 
 ## What this is
 
-This folder is the Flint engine container: Flint 40B-A2.5B, GGUF architecture string `flint`.
-Flint is one of four engine units compiled into the single binary `hyper.exe`:
+This folder is the Flint engine container, trimmed to one family. It owns Flint
+40B-A2.5B: the GGUF arch string `flint`. It is one unit of the one `hyper.exe`;
+the other families live in their own folders and their files are not here.
 
-| family   | unit                 |
-| -------- | -------------------- |
-| Qwen3.6  | `qwen35.*`           |
-| Flint    | `flint.*` (this)     |
-| Inkling 2| `inkling2.*`         |
-| Qwen4    | `qwen4*.*`           |
+The folder is self-contained on purpose: it carries its own copy of the shared
+headers and sources it includes, under `deps\`. It is not a separate repository
+and not a separate binary. The parent `dev\CMakeLists.txt` still builds the flat
+`src\hyper\` tree.
 
-The container holds the Flint unit plus its own copy of every shared primitive it links
-against, so it is close to a repository of its own. It still builds as one target inside
-`hyper.exe`; it is not a separate binary.
+Status: this is a trimmed copy, not a build entry. `CMakeLists.txt` here is new
+and inert; the parent does not call `add_subdirectory` on it yet.
 
 ## Layout
 
-| path            | what                                                                                  |
-| --------------- | ------------------------------------------------------------------------------------- |
-| folder root     | the engine sources themselves: `flint.cpp`, `flint.hpp`, `engine.cpp`, `main.cpp`, `kernels.cu`, the tests and benches |
-| `deps/`         | this container's own byte-identical copy of `src/kernels`, `src/platform`, `src/core`, `src/spec`, `src/prefill` and `include` |
-| `AGENTS.md`     | the container rules for this arch                                                      |
-| `ARCHITECTURE.md` | how the Flint unit is put together                                                   |
-| `BENCH.md`      | the pinned numbers for this container                                                  |
-| `FILES.md`      | inventory: own files, other-arch files, deps counts, uncertain cases                   |
-| `ISOLATION.md`  | read-only audit: what leaves this folder, blast radius, linked libraries               |
-| `README.md`     | this file                                                                              |
+| path | what |
+| --- | --- |
+| root `.cpp`, `.cu`, `.hpp`, `.cuh` | this unit's files, the shared engine frame, and the shared kernel copies |
+| `deps\include\strata\` | copied shared headers, 163 files |
+| `deps\src\` | copied shared sources: core, kernels, ngram, platform, prefill, spec, 196 files |
+| `CMakeLists.txt` | `hs_flint_unit`, not added by the parent |
+| `AGENTS.md` | container rules |
+| `ARCHITECTURE.md` | load order, buffers, layer path |
+| `BENCH.md` | bench pin; all PENDING |
+| `FILES.md` | what every file here is |
+| `ISOLATION.md` | what leaves the folder, and what still names another family |
+| `README.md` | this file |
 
-## What stays external
+The unit's own files are `flint.cpp` and `flint.hpp`. There is no dedicated Flint
+test; `sink_attend_test.cu` is the closest and needs a card.
 
-Three things are deliberately outside the container and stay outside it:
+## Removed
 
-1. The CUDA toolkit. `cuda_runtime.h`, `cuda_fp16.h`, `cuda.h`, `cublas_v2.h` and `mma.h`
-   come from the installed toolkit, not from `deps/`.
-2. The pinned llama.cpp checkout that ggml supplies. `ggml.h`, `ggml-cpu.h`, `gguf.h`,
-   `llama.h`, `mtmd-image.h`, `mtmd-helper.h`, `clip.h`, `clip-impl.h` and the CUDA kernels
-   `common.cuh`, `cp-async.cuh`, `fattn-common.cuh`, `fattn-swizzle.cuh`, `mma.cuh`,
-   `mmq.cuh`, `quantize.cuh` come from that checkout.
-3. The shared Python server in `serve/`. It is not C++ and is not part of `hyper.exe`.
+Every file for Qwen3.6, Inkling 2 and Qwen4 was deleted: `qwen35.*`,
+`q35_scratch_arena*`, `inkling2*`, `ink_kv_fmt_test.cu` and the 35 `qwen4*`
+files. In this copy the family table, factory, vision table and CLI are trimmed
+to Flint as well. Shared comments and the Inkling-only `--help` text remain; they
+are listed in `ISOLATION.md`.
 
-The C library, the C++ standard library and the Windows (or POSIX) headers are also external
-by definition.
+## What remains shared
+
+- `deps\`: the copied dependency snapshot, kept beside the sources and compiled
+  by nothing in this folder.
+- `kernels.cu`, `fwht.cu`, `mmq*.cu`, `fattn.cu` and the `gdn_mma*` kernels:
+  copies of the shared CUDA primitives. In the current milestone the parent
+  compiles each once, in `strata_poly_engine` and `strata_poly_mmq`. The local
+  `CMakeLists.txt` compiles no `.cu` file.
+- The engine frame: `engine.cpp`/`.hpp`, `main.cpp`, `dev_*`, `vision*`,
+  `spill`, `cpu_experts`, the conversation store and the policy headers.
+
+## Pending
+
+- The parent does not add `CMakeLists.txt` yet, so nothing builds from this
+  folder.
+- The local `CMakeLists.txt` does not add `deps\include`; the self-containment is
+  unused until it does.
+- Shared comments and the Inkling-only help text still name other families.
+- No bench number exists; `BENCH.md` is PENDING.
 
 ## Isolation rule
 
-Editing a file in this folder must not change how another arch runs. No file here may include
-another arch folder or call another arch's internals. The four arches meet only at the
-`Engine` virtual interface and the single registry row per layer.
-
-The copies of the other arches' sources that sit in this folder (see `FILES.md`) are the
-snapshot's other units, not Flint's. They are prune candidates for the container: removing
-them from this folder must not remove anything Flint needs. While they are present, edit them
-only as part of that arch's own work.
-
-## Snapshot rule
-
-The 108 copied engine files are a snapshot of the flat `src/hyper` tree, taken byte for byte.
-They are read-only here. Do not edit a copied source as a shortcut for a design change: make
-the design change in the owning container, then re-sync the snapshot. `deps/` is refreshed
-the same way with `tools/scaffold_deps.py --arch flint --apply`, and `--verify` must print
-`deps OK`.
+Editing a file here must not change another family. No file here may include
+another family's unit header. The only shared entries are `deps\include`,
+`deps\src`, the CUDA toolkit and the pinned llama.cpp tree.

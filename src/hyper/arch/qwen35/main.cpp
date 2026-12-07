@@ -1,4 +1,4 @@
-// src/hyper/main.cpp - hyper: Qwen3.6, Flint and Inkling 2 from their GGUF files.
+// src/hyper/main.cpp - hyper: Qwen3.6 from its GGUF file.
 //
 //   hyper --model M.gguf --tokens 1,2,3 [--max-new N]   one prompt; prints the generated ids
 //   hyper --model M.gguf --serve                        the line protocol serve/server.py speaks
@@ -14,7 +14,6 @@
 #include "engine.hpp"
 #include "guesses.hpp"
 #include "main_cli_env.hpp"
-#include "qwen4_ple.hpp"
 #include "subsystem_log.hpp"
 #include "vision.hpp"
 #include "vision_registry.hpp"
@@ -1526,9 +1525,6 @@ int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& 
         }
 
         const strata::poly::Stats before = engine.stats();
-        const strata::poly::qwen4::PleTable* ple = strata::poly::qwen4::ple_live_table();
-        const strata::poly::qwen4::PleTable::Stats ple_before =
-            ple != nullptr ? ple->stats() : strata::poly::qwen4::PleTable::Stats{};
         int64_t resume = 0;
         Session::Result r;
         int32_t first = -1;   // the token BGEN's read picks
@@ -1626,23 +1622,13 @@ int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& 
             d.cache_gib = engine.cached_gib();
             d.cpu_ms = now.cpu_ms - before.cpu_ms;
             d.route_ms = now.route_wait_ms - before.route_wait_ms;
-            if (ple != nullptr) {
-                // The same in-memory counters ple_request_line divides; no table read and no I/O.
-                const strata::poly::qwen4::PleTable::Stats& ps = ple->stats();
-                const uint64_t ph = ps.cache_hits - ple_before.cache_hits;
-                const uint64_t pm = ps.cache_misses - ple_before.cache_misses;
-                d.ple_pages = (long long) (ps.page_reads - ple_before.page_reads);
-                d.ple_mib = double(ps.bytes_read - ple_before.bytes_read) / (1024.0 * 1024.0);
-                d.ple_hit = (ph + pm) > 0 ? 100.0 * double(ph) / double(ph + pm) : 0.0;
-            }
             d.ple_ms = r.prompt_ms + r.decode_ms;
             d.batch_cached = now.batch_cached - before.batch_cached;
             d.batch_staged = now.batch_staged - before.batch_staged;
             d.arch = engine.arch_name();
             d.kv_fmt = strata::poly::dev_kv_format_name((int) engine.kv_format());
             d.kv_rot = engine.kv_rotate() ? 1 : 0;
-            const char* idx = std::getenv("STRATA_QWEN4_IDX_KV");
-            d.idx_fmt = (idx != nullptr && *idx != '\0') ? idx : "q4_0";
+            d.idx_fmt = "q4_0";
             d.mtp_depth = ss.mtp_guesses;
             d.window = engine.max_window();
             d.batch = engine.max_rows();
@@ -1695,13 +1681,8 @@ int serve(Session& ss, VisionEncoder* vision, const strata::poly::DevEnvInputs& 
             if (!steps.empty()) std::fprintf(stderr, "%s\n", steps.c_str());
         }
         // One line per subsystem that did work in THIS request, from its own counters, under the same silence
-        // switch: the PLE table (only when a row was read) and the repeat lookup (only when it proposed).
+        // switch: the repeat lookup (only when it proposed).
         if (strata::poly::subsystem_log_enabled()) {
-            if (ple != nullptr) {
-                const std::string line = strata::poly::qwen4::ple_request_line(
-                    *ple, ple_before, r.read + r.produced, r.prompt_ms + r.decode_ms);
-                if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
-            }
             const std::string looked = strata::poly::lookup_request_line(r.look_offered, r.look_accepted, r.look_steps);
             if (!looked.empty()) std::fprintf(stderr, "%s\n", looked.c_str());
         }
@@ -1938,7 +1919,7 @@ void usage() {
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for a file that carries its own draft block\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
-                 "                         131072 for the Qwen3.6 family, all of it for the others; 0 = all)\n"
+                 "                         131072; 0 = all)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
@@ -1948,12 +1929,6 @@ void usage() {
                  "                         q8_0 (ggml Q8_0 blocks: half the fp16 VRAM, slightly different\n"
                  "                         answers) or fp16.  q4_0 is the default; q8_0 and fp16 are\n"
                  "                         opt-in, and every supported family takes all three\n"
-                 "  --ple-cache-mb N       Qwen4: the PLE table cache budget in MiB (a count 0 or more; the unit\n"
-                 "                         clamps it; STRATA_QWEN4_PLE_CACHE_MB is the same knob)\n"
-                 "  --qsa-top N            Qwen4: the QSA mask's top-block override, in complete blocks (a count 0\n"
-                 "                         or more; the unit clamps it; STRATA_QWEN4_QSA_TOP is the same knob)\n"
-                 "  --idx-kv F             Qwen4: the QSA indexer cache's storage, q4_0 (the default), q8_0 or\n"
-                 "                         f16; the unit owns the default and the arithmetic\n"
                  "  --kv-rotate            transform every KV head (K, V and the query) by the orthonormal Hadamard\n"
                  "                         matrix before it is stored, and the attention output back.  The scores are\n"
                  "                         unchanged; a head's outliers spread over every dimension, so q4_0 and q8_0\n"
@@ -2040,12 +2015,6 @@ void usage() {
                  "                         little (default 0 = none is; setup gives 2)\n"
                  "  --tail-skip auto       drop only in a decode call, only place 3 or later, and only under 6%% of\n"
                  "                         a token's experts' weight; a prompt read is exact (the setup default)\n"
-                 "  --attn-requant TYPE    Inkling 2: its attention's matrices quantized again to TYPE (q5_0, q4_0\n"
-                 "                         or iq4_nl) at load: fewer bytes a token, and the answers move a little\n"
-                 "                         (default: the file's types; setup gives an 8 GB card q5_0).  Not a KV\n"
-                 "                         format: the caches stay q4_0\n"
-                 "  --loop-bf16            Inkling 2: its loop controllers' matrices in BF16, not F32: half the bytes\n"
-                 "                         a token, on a lossy path (default off)\n"
                  "  --skip-weight F        in place of --tail-skip: an expert outside VRAM that every token of a\n"
                  "                         window weighs under F of its experts' weight is left out (default 0 = off)\n"
                  "  --cache-bias F         %s: a token's router scores get F added for each expert in VRAM\n"
@@ -2303,27 +2272,6 @@ int main(int argc, char** argv) {
                 std::exit(2);
             }
         }
-        // Qwen4's two knobs.  The unit reads them from the environment when it loads; a flag writes the
-        // same variable before the engine is created, and the other units ignore it.  A repeat wins.
-        else if (a == "--ple-cache-mb" || a == "--qsa-top") {
-            const char* key = a == "--ple-cache-mb" ? "STRATA_QWEN4_PLE_CACHE_MB" : "STRATA_QWEN4_QSA_TOP";
-            std::string err;
-            if (const int rc = strata::hostcli::apply_count_env(a.c_str(), val(), key, &err); rc != 0) {
-                std::fprintf(stderr, "hyper: %s\n", err.c_str());
-                return rc;
-            }
-        }
-        // The indexer cache's storage.  A Qwen4 knob, so the flag writes the unit's own environment variable and
-        // the other units never read it.  q4_0 is the unit's default; q8_0 and f16 stay selectable.
-        else if (a == "--idx-kv") {
-            static const char* const kFmts[] = {"q4_0", "q8_0", "f16", nullptr};
-            std::string err;
-            if (const int rc = strata::hostcli::apply_text_env("--idx-kv", val(), "STRATA_QWEN4_IDX_KV", kFmts, &err);
-                rc != 0) {
-                std::fprintf(stderr, "hyper: %s\n", err.c_str());
-                return rc;
-            }
-        }
         else if (a == "--window") o.window = std::atoi(val());
         // Three separate drafters: --mtp is the model's block, --draft is a separate head (needs --draft-model),
         // --ngram is the suffix lookup.  A model runs one block at most, so the two block sources are exclusive.
@@ -2404,8 +2352,6 @@ int main(int argc, char** argv) {
                 o.tail_skip = std::atoi(v.c_str());
             }
         }
-        else if (a == "--attn-requant") o.attn_requant = val();
-        else if (a == "--loop-bf16") o.loop_bf16 = true;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
         else if (a == "--cache-bias") o.cache_bias = (float) std::atof(val());
         else if (a == "--layer-split") o.layer_split = val();
@@ -2718,8 +2664,7 @@ int main(int argc, char** argv) {
         env_in.ctx = engine.max_context();
         env_in.kv = strata::poly::dev_kv_format_name(engine.kv_format());
         env_in.kv_rot = engine.kv_rotate() ? 1 : 0;
-        const char* idx_fmt = std::getenv("STRATA_QWEN4_IDX_KV");
-        env_in.idx_kv = (idx_fmt != nullptr && *idx_fmt != '\0') ? idx_fmt : "q4_0";
+        env_in.idx_kv = "q4_0";
         env_in.mtp_depth = ss.mtp_guesses;
         env_in.window = engine.max_window();
         env_in.batch = engine.max_rows();

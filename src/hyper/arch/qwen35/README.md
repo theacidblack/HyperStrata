@@ -2,72 +2,67 @@
 
 ## What this is
 
-This folder is the Qwen3.6 engine container. It owns Qwen3.6-35B-A3B and its
-distills (Cyber-Tiel on preset `tiel36`, `clover_moe` as the text-only sibling).
-It is one of four engine units, and all four build into the one `hyper.exe`:
-flint, inkling2, qwen35, qwen4.
+This folder is the Qwen3.6 engine container, trimmed to one family. It owns
+Qwen3.6-35B-A3B and every model trained from it: the GGUF arch strings
+`qwen35moe` and `clover_moe`, with Cyber-Tiel a `qwen35moe` distill. It is one
+unit of the one `hyper.exe`; the other families live in their own folders.
 
-The container is self-contained on purpose: it carries its own copy of the
-headers and kernel sources it includes, under `deps\`, so a read or a build of
-this unit does not have to reach into a sibling folder. It is not a separate
-repository and it is not a separate binary; `dev\CMakeLists.txt` still owns the
-`hyper` target.
+The folder is self-contained on purpose: it carries its own copy of the shared
+headers and sources it includes, under `deps\`. It is not a separate repository
+and not a separate binary. The parent `dev\CMakeLists.txt` still builds the flat
+`src\hyper\` tree.
 
-Status: the 108 engine files at this folder's root are a verified byte-identical
-snapshot of `dev\src\hyper\` (plus this unit's own files). The build still reads
-the originals at `src\hyper\` and `src\kernels\`; wiring the `hyper` target to
-this folder is a later change.
+Status: this is a trimmed copy, not a build entry. The `CMakeLists.txt` here is
+new and inert; the parent does not call `add_subdirectory` on it yet.
 
 ## Layout
 
 | path | what |
 | --- | --- |
-| `*.cpp`, `*.hpp`, `*.cu`, `*.cuh` at the root | engine sources: this unit's files plus the shared primitives and the other three arches, as copied |
-| `deps\include\` | this container's copy of `src\include\` (the `strata\` headers), 163 files |
-| `deps\src\` | this container's copy of `src\kernels`, `src\platform`, `src\core`, `src\spec` and `src\prefill`, 194 files |
-| `AGENTS.md` | container rules, written before the move |
-| `ARCHITECTURE.md` | engine internals: load order, buffers, layer path |
-| `BENCH.md` | bench pin: best three, tolerance, seal state |
-| `FILES.md` | what every file here is, by class |
-| `ISOLATION.md` | read-only audit: what leaves the folder, and where other archs are named |
+| root `.cpp`, `.cu`, `.hpp`, `.cuh` | this unit's files, the shared engine frame, and the shared kernel copies |
+| `deps\include\strata\` | copied shared headers, 163 files |
+| `deps\src\` | copied shared sources: core, kernels, ngram, platform, prefill, spec, 196 files |
+| `CMakeLists.txt` | `hs_qwen35_unit`, not added by the parent |
+| `AGENTS.md` | container rules |
+| `ARCHITECTURE.md` | load order, buffers, layer path |
+| `BENCH.md` | bench pin; all PENDING |
+| `FILES.md` | what every file here is |
+| `ISOLATION.md` | what leaves the folder, and what still names another family |
 | `README.md` | this file |
 
-The unit's own sources are `qwen35.cpp`, `qwen35.hpp`, `q35_scratch_arena.hpp`,
-`gdn_mma.hpp`, `gdn_mma_control.hpp`, and their tests. Everything else at the
-root belongs to a shared primitive or to another arch; `FILES.md` splits them.
+The unit's own files are `qwen35.cpp`, `qwen35.hpp`, `q35_scratch_arena.hpp`,
+`q35_scratch_arena_test.cpp`, `gdn_mma_control.hpp` and `gdn_mma.hpp`.
 
-## What is external and stays external
+## Removed
 
-These are not copied into `deps\` and must not be:
+Every file for Flint, Inkling 2 and Qwen4 was deleted: `flint.*`, `inkling2*`,
+`ink_kv_fmt_test.cu` and the 35 `qwen4*` files. In this copy the family table,
+the factory and the CLI are trimmed to Qwen3.6 as well. Shared comments, the
+`INKLING2_*` environment read and the Inkling-only `--help` text remain; they are
+listed in `ISOLATION.md`.
 
-- The CUDA toolkit: `nvcc`, the runtime headers (`cuda_runtime.h`, `cuda_fp16.h`,
-  `cublas_v2.h`), cuBLAS and the driver library. Found by CMake, linked into
-  `hyper.exe`.
-- The pinned llama.cpp checkout that supplies ggml, llama and mtmd
-  (`3cf03257f219afbe7334045ff7c6a06ac68c627d`, or `STRATA_GGML_DIR` when set).
-  `ggml.h`, `ggml-cpu.h`, `gguf.h`, `llama.h`, the clip/mtmd headers and the
-  `common.cuh` / `mmq.cuh` / `mma.cuh` kernel headers all come from there.
-- The shared Python server in `dev\serve\`. It stays one file set for all four
-  arches, with one row per arch and no per-arch code.
+## What remains shared
+
+- `deps\`: the copied dependency snapshot, kept beside the sources and compiled
+  by nothing in this folder.
+- `kernels.cu`, `fwht.cu`, `mmq*.cu`, `fattn.cu`: copies of the shared CUDA
+  primitives. In the current milestone the parent compiles each once, in
+  `strata_poly_engine` and `strata_poly_mmq`. The local `CMakeLists.txt`
+  excludes them for that reason.
+- The engine frame: `engine.cpp`/`.hpp`, `main.cpp`, `dev_*`, `vision*`,
+  `spill`, `cpu_experts`, the conversation store and the policy headers.
+
+## Pending
+
+- The parent does not add `CMakeLists.txt` yet, so nothing builds from this
+  folder.
+- The parent's include root is `src\include`; this target uses `deps\include`.
+  The two are not proven equal here.
+- Shared comments and the Inkling-only help text still name other families.
+- No bench number exists; `BENCH.md` is PENDING.
 
 ## Isolation rule
 
-- Editing a file in this folder must not change the behaviour of another arch.
-  The other three units have their own folders and their own files; a change
-  that is measured here is measured here.
-- No file in this folder may include a file from another arch folder. The only
-  cross-folder includes allowed are `deps\include\strata\...` (shared
-  primitives), the CUDA toolkit and the pinned llama.cpp tree.
-- The shared engine files at this root (`engine.cpp`, `engine.hpp`, `main.cpp`,
-  `kernels.cu`, `fattn.cu`, ...) are shared by all four arches. They are where
-  the other arches are named; `ISOLATION.md` lists every such line, because any
-  edit there is a four-arch edit, not a Qwen edit.
-
-## The snapshot rule
-
-The 108 copied engine files are a snapshot. Do not edit them as a shortcut for
-a design change: an edit there changes a copy, not the build, and it hides the
-real change from review. A design change goes to the originals under
-`dev\src\hyper\` and `dev\src\kernels\`, and the snapshot is refreshed from
-them. Only this unit's own files and the three documents above are authored
-here.
+Editing a file here must not change another family. No file here may include
+another family's unit header. The only shared entries are `deps\include`,
+`deps\src`, the CUDA toolkit and the pinned llama.cpp tree.

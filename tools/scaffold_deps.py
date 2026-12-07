@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 ARCHES = ("qwen35", "flint", "inkling2", "qwen4")
-DEPS = ("src/kernels", "src/platform", "src/core", "src/spec", "src/prefill", "include")
+DEPS = ("src/kernels", "src/platform", "src/core", "src/spec", "src/prefill", "src/ngram", "include")
 
 
 def sha256(path: Path) -> str:

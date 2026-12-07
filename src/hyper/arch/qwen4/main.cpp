@@ -1,4 +1,4 @@
-// src/hyper/main.cpp - hyper: Qwen3.6, Flint and Inkling 2 from their GGUF files.
+// src/hyper/main.cpp - hyper: Qwen4 from its GGUF files.
 //
 //   hyper --model M.gguf --tokens 1,2,3 [--max-new N]   one prompt; prints the generated ids
 //   hyper --model M.gguf --serve                        the line protocol serve/server.py speaks
@@ -1938,7 +1938,7 @@ void usage() {
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for a file that carries its own draft block\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
-                 "                         131072 for the Qwen3.6 family, all of it for the others; 0 = all)\n"
+                 "                         all of it; 0 = all)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
@@ -2001,9 +2001,8 @@ void usage() {
                  "                         answer starts (default 2048 with the 128 MiB --stage-mib default; 0 = never)\n"
                  "  --cpu-share F          under that, the share of those experts the CPU computes meanwhile, the\n"
                  "                         ones the fewest tokens chose (default: as the times say; 0 = none)\n"
-                 "  --prompt-cache N       checkpoints kept of a conversation, about 63 MiB of RAM each for\n"
-                 "                         Qwen3.6 (default 6; 0 = a prompt is read from its start unless it\n"
-                 "                         goes on from the last token)\n"
+                 "  --prompt-cache N       checkpoints kept of a conversation (default 6; 0 = a prompt is\n"
+                 "                         read from its start unless it goes on from the last token)\n"
                  "  --prompt-cache-every N a checkpoint every N prompt tokens, besides the one at a prompt's end\n"
                  "                         (default 2048, 0 = none)\n"
                  "  --conversation-cache-mib N   RAM for parked conversations, so that several can take turns\n"
@@ -2021,7 +2020,7 @@ void usage() {
                  "                         --slots N is the same\n"
                  "  --batch-mtp            with --batch and a draft block: each answer written together guesses its\n"
                  "                         next token and the step checks it, a guess right gives two tokens\n"
-                 "                         (Qwen3.6's family; STRATA_BATCH_MTP=1 does the same)\n"
+                 "                         (STRATA_BATCH_MTP=1 does the same)\n"
                  "  --check-batch K        with --tokens and --batch K or more: K prompts answered on their own and\n"
                  "                         then together, compared token by token (takes --kv-whole, so the expert\n"
                  "                         cache stays as it is)\n"
@@ -2040,12 +2039,6 @@ void usage() {
                  "                         little (default 0 = none is; setup gives 2)\n"
                  "  --tail-skip auto       drop only in a decode call, only place 3 or later, and only under 6%% of\n"
                  "                         a token's experts' weight; a prompt read is exact (the setup default)\n"
-                 "  --attn-requant TYPE    Inkling 2: its attention's matrices quantized again to TYPE (q5_0, q4_0\n"
-                 "                         or iq4_nl) at load: fewer bytes a token, and the answers move a little\n"
-                 "                         (default: the file's types; setup gives an 8 GB card q5_0).  Not a KV\n"
-                 "                         format: the caches stay q4_0\n"
-                 "  --loop-bf16            Inkling 2: its loop controllers' matrices in BF16, not F32: half the bytes\n"
-                 "                         a token, on a lossy path (default off)\n"
                  "  --skip-weight F        in place of --tail-skip: an expert outside VRAM that every token of a\n"
                  "                         window weighs under F of its experts' weight is left out (default 0 = off)\n"
                  "  --cache-bias F         %s: a token's router scores get F added for each expert in VRAM\n"
@@ -2404,8 +2397,6 @@ int main(int argc, char** argv) {
                 o.tail_skip = std::atoi(v.c_str());
             }
         }
-        else if (a == "--attn-requant") o.attn_requant = val();
-        else if (a == "--loop-bf16") o.loop_bf16 = true;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
         else if (a == "--cache-bias") o.cache_bias = (float) std::atof(val());
         else if (a == "--layer-split") o.layer_split = val();

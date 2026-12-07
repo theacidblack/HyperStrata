@@ -7,11 +7,8 @@
 #include "stage_copy.hpp"
 #include "stage_plan.hpp"
 
-#include "flint.hpp"
-#include "inkling2.hpp"
 #include "vision_registry.hpp"
 #include "mmq.hpp"
-#include "qwen35.hpp"
 #include "qwen4.hpp"
 #include "runtime.hpp"
 #include "strata/hyper/kernels.hpp"
@@ -1939,7 +1936,7 @@ void Engine::load_moe(int il, bool shared) {
                                      + std::to_string(L.gu_bytes) + " bytes, not a multiple of 8");
     }
     L.gu_step = L.gu2();
-    if (L.mixed()) {   // Flint NanoPlus: 335,872 + 270,336 bytes, whole blocks of neither IQ2_S (82) nor IQ2_XXS (66)
+    if (L.mixed()) {   // a layer with two expert types: the step is a whole block of each, e.g. 335,872 + 270,336 bytes
         const size_t unit = std::lcm(std::lcm(ggml_type_size((ggml_type) L.gu_type), ggml_type_size((ggml_type) L.u_type)),
                                      size_t(8));
         L.gu_step = (L.gu_step + unit - 1) / unit * unit;
@@ -1989,7 +1986,7 @@ namespace {
 // The single registration point for a model family.  One row says which arch strings a family's files declare,
 // one descriptor says what that family's caches and router allow.  Engine::open() and Engine::load() read them:
 // a family is added here and nowhere else.
-enum class Family { kQwen36, kFlint, kInkling2, kQwen4 };
+enum class Family { kQwen4 };
 
 struct FamilyDesc {
     const char* arch;     ///< the canonical arch name: what the checks and logs call the family
@@ -2011,16 +2008,10 @@ struct FamilyDesc {
 };
 
 constexpr FamilyDesc kFamilies[] = {
-    // Every family swaps for a long prompt: if the card is short of room the expert cache gives back its least used
+    // Qwen4 swaps for a long prompt: if the card is short of room the expert cache gives back its least used
     // experts so the read's staging buffer and prompt rows fit, and end_read() fills the cache again for the answer.
     // P and D are a floor, not a target: nothing is given up when the card already has P MiB free.  PENDING: the
-    // exact P and D are unmeasured for these two families; 1024/512 is the 8 GB card's working point from 2026-11-28.
-    /* kQwen36   */ {"qwen35moe", "qwen35moe", true, true, true, true, 0, 1024, 512, false},
-    /* kFlint    */ {"flint", "flint", true, true, true, false, 0, 1024, 512, false},
-    // Inkling 2 also takes its staging buffer out of the cache as it needs it (stage_lend/narrow_stage), then the
-    // answer grows the cache back into what came free (mind_vram); the fixed floor sits under that and only bites
-    // when the card is tighter than the read's own lend.
-    /* kInkling2 */ {"inkling2", "Inkling 2", true, true, true, false, 0, 1024, 512, false},
+    // exact P and D are unmeasured; 1024/512 is the 8 GB card's working point from 2026-11-28.
     // Qwen4-35B-A3B: q4_0 is the default KV, q8_0 and fp16 are opt-in (owner order 2026-11-26).  No cache bias
     // until its router is measured.  The swap is on (owner order 2026-12-04): a 16k read must not page its own
     // rows while the PLE table streams from disk.  moe_pipeline: its decode routes misses to the CPU, and the
@@ -2034,16 +2025,8 @@ struct ArchName {
     const char* display;  ///< the name --help prints for this arch
 };
 
-// The arch strings the GGUF files declare.  Clover is a qwen35moe model trained to also guess a block of tokens
-// at once (Qwen35).  inkling2_loop is the same Inkling 2 architecture with the standard looped-core layout: its
-// block_count is the physical count (24) and the loop keys give the core, the passes and the gate rank.  The
-// inkling2 root file declares block_count as the cache-slot count instead; inkling2.cpp reads both layouts.
+// The arch strings the GGUF files declare.  Qwen4-35B-A3B declares "qwen4exp".
 constexpr ArchName kArchNames[] = {
-    {"qwen35moe", Family::kQwen36, "qwen35moe"},
-    {"clover_moe", Family::kQwen36, "clover_moe"},
-    {"flint", Family::kFlint, "flint"},
-    {"inkling2", Family::kInkling2, "Inkling 2"},
-    {"inkling2_loop", Family::kInkling2, "Inkling 2"},
     {"qwen4exp", Family::kQwen4, "Qwen4"},
 };
 
@@ -2154,9 +2137,6 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     const auto make = [&]() -> std::unique_ptr<Engine> {
         if (runner)
             switch (runner->family) {
-                case Family::kQwen36: return std::make_unique<Qwen35>();
-                case Family::kFlint: return std::make_unique<Flint>();
-                case Family::kInkling2: return std::make_unique<Inkling2>();
                 case Family::kQwen4: return std::make_unique<Qwen4>();
             }
         throw std::runtime_error(o.model + " is a '" + name + "' model, which this engine does not run");
@@ -2164,7 +2144,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     int cards = 1, devices = 1;
     // A family whose unit runs on one card is refused before any chain is built: "auto" means "place it
     // automatically", which here is one card, and an explicit split names a boundary the unit cannot place
-    // (Inkling 2's loop applies a core over 48 slots, so a split lands inside it and the second card would run
+    // (a unit that loops a core applies it over its slots, so a split lands inside it and the second card would run
     // layers with no cache).  The rule is one table, strata/core/family_split.hpp.
     std::string split = o.layer_split;
     if (!strata::core::resolve_family_split(family.arch, split))
@@ -2363,7 +2343,7 @@ int64_t Engine::vram_free_mib() const {
 // The line was 4 GiB while the two staging chunks held 1 GiB of pinned memory by now; they hold 128 MiB, and
 // the line moved with them, so that the same PC in the same state keeps the reserve it had.
 int Engine::cold_weight(int il) const {
-    // One call, one visit a layer unless the architecture loops a core: Inkling 2 runs its 12 core layers three
+    // One call, one visit a layer unless the architecture loops a core: a looped core's 12 layers are run three
     // times, so its core experts are worth three single-layer experts at a cold start.  The answer is the same
     // for the whole run, so it is computed once when the layer table is complete (load) and read here: the
     // rating asks it once per expert, and walking the visit chain there put an O(visits) loop inside the
@@ -2386,7 +2366,7 @@ void Engine::fill_cold_weight() {
 }
 
 // The profile term, unnormalized: prior + this run's use.  An expert with no count gets its layer's visit count as a
-// uniform base: Inkling 2's core layers are routed three times a token, so their cold-start share is three times a
+// uniform base: a looped core's layers are routed three times a token, so their cold-start share is three times a
 // single-run layer's.  A counted expert already carries that threefold weight in its own count (the counters are
 // bumped once per visit), so the base is the only place the visits are added.
 double Engine::used_raw(int il, size_t i) const {
@@ -3158,7 +3138,7 @@ bool Engine::mind_card_vram() {
     if (opt_.phase_prefill_mib > keep) keep = opt_.phase_prefill_mib;
     // A shrink costs a re-upload of what it cut and a lower hit rate until the cache refills, so it waits for a real
     // squeeze: free below a quarter of the reserve, as the one-allocation path above tests it.  At half, the KV an
-    // answer writes between requests is enough to trip it, and the cache then oscillates: Inkling 2 measured 818 ->
+    // answer writes between requests is enough to trip it, and the cache then oscillates (a measured run: 818 ->
     // 434 experts on one request and 434 -> 781 on the next, with the answer on the small cache at 6.6 t/s against
     // 18.6.  The reserve is the read's headroom, not a level to sit at.
     if (free < keep / 4) {
@@ -3942,13 +3922,12 @@ void Engine::load(const Options& o) {
         std::fprintf(stderr, "hyper: %s carries rope.scaling.type/factor/original_context_length; this engine ignores "
                              "rope scaling, so the model may degrade past its trained context\n", opt_.model.c_str());
     if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1) dg_ = std::make_unique<Shards>(opt_.draft_model);
-    // q4_0 is the format this fork tests and ships, and no --kv means it for the three families that run it.  Inkling 2
-    // sets its own default in load_geometry(), where its own refusal lives.
+    // q4_0 is the format this fork tests and ships, and no --kv means it for Qwen4.
     if (!opt_.kv_given && opt_.kv_format == KvFmt::kQ4_0) {
         const MetaValue* arch = gg_->get("general.architecture");
         const std::string name = arch ? arch->s : std::string();
         const ArchName* runner = find_arch(name);
-        if (runner && runner->family != Family::kInkling2)
+        if (runner)
             std::fprintf(stderr, "hyper: --kv not given, using q4_0, the tested cache format\n");
     }
     if (opt_.kv_rotate)
@@ -4588,8 +4567,8 @@ void Engine::alloc() {
         rs_ = rs;
     }
     // STRATA_SPLIT_MOE: the lane's buffers, after the staging buffer and only when the lane is on.  They take their
-    // VRAM from the free reserve, before fill_expert_cache() sizes the cache.  Not a copy of the model: about 15 MB
-    // of a 3.5 GiB cache on Flint.
+    // VRAM from the free reserve, before fill_expert_cache() sizes the cache.  Not a copy of the model: a few
+    // megabytes against the multicard split's cache.
     if (split_moe_) {
         size_t step = 0, down = 0;
         for (const Layer& L : layers_)

@@ -7,12 +7,9 @@
 #include "stage_copy.hpp"
 #include "stage_plan.hpp"
 
-#include "flint.hpp"
 #include "inkling2.hpp"
 #include "vision_registry.hpp"
 #include "mmq.hpp"
-#include "qwen35.hpp"
-#include "qwen4.hpp"
 #include "runtime.hpp"
 #include "strata/hyper/kernels.hpp"
 #include "strata/core/batch_rows.hpp"
@@ -1939,7 +1936,7 @@ void Engine::load_moe(int il, bool shared) {
                                      + std::to_string(L.gu_bytes) + " bytes, not a multiple of 8");
     }
     L.gu_step = L.gu2();
-    if (L.mixed()) {   // Flint NanoPlus: 335,872 + 270,336 bytes, whole blocks of neither IQ2_S (82) nor IQ2_XXS (66)
+    if (L.mixed()) {   // mixed gate/up types: 335,872 + 270,336 bytes, whole blocks of neither IQ2_S (82) nor IQ2_XXS (66)
         const size_t unit = std::lcm(std::lcm(ggml_type_size((ggml_type) L.gu_type), ggml_type_size((ggml_type) L.u_type)),
                                      size_t(8));
         L.gu_step = (L.gu_step + unit - 1) / unit * unit;
@@ -1989,7 +1986,7 @@ namespace {
 // The single registration point for a model family.  One row says which arch strings a family's files declare,
 // one descriptor says what that family's caches and router allow.  Engine::open() and Engine::load() read them:
 // a family is added here and nowhere else.
-enum class Family { kQwen36, kFlint, kInkling2, kQwen4 };
+enum class Family { kInkling2 };
 
 struct FamilyDesc {
     const char* arch;     ///< the canonical arch name: what the checks and logs call the family
@@ -2007,25 +2004,18 @@ struct FamilyDesc {
     int swap_decode_mib;  ///< --phase-swap's D when the caller names none: free VRAM left when the cache fills back
                           ///< for the answer.  0: the cache is not filled back.
     bool moe_pipeline;    ///< moe() posts the layer's CPU experts and moe_add() joins them, instead of moe() blocking on
-                          ///< them (the deferred path, Qwen4 only)
+                          ///< them (the deferred path)
 };
 
 constexpr FamilyDesc kFamilies[] = {
     // Every family swaps for a long prompt: if the card is short of room the expert cache gives back its least used
     // experts so the read's staging buffer and prompt rows fit, and end_read() fills the cache again for the answer.
     // P and D are a floor, not a target: nothing is given up when the card already has P MiB free.  PENDING: the
-    // exact P and D are unmeasured for these two families; 1024/512 is the 8 GB card's working point from 2026-11-28.
-    /* kQwen36   */ {"qwen35moe", "qwen35moe", true, true, true, true, 0, 1024, 512, false},
-    /* kFlint    */ {"flint", "flint", true, true, true, false, 0, 1024, 512, false},
+    // exact P and D are unmeasured for this family; 1024/512 is the 8 GB card's working point from 2026-11-28.
     // Inkling 2 also takes its staging buffer out of the cache as it needs it (stage_lend/narrow_stage), then the
     // answer grows the cache back into what came free (mind_vram); the fixed floor sits under that and only bites
     // when the card is tighter than the read's own lend.
     /* kInkling2 */ {"inkling2", "Inkling 2", true, true, true, false, 0, 1024, 512, false},
-    // Qwen4-35B-A3B: q4_0 is the default KV, q8_0 and fp16 are opt-in (owner order 2026-11-26).  No cache bias
-    // until its router is measured.  The swap is on (owner order 2026-12-04): a 16k read must not page its own
-    // rows while the PLE table streams from disk.  moe_pipeline: its decode routes misses to the CPU, and the
-    // join is deferred from moe() to moe_add() (see moe_add());
-    /* kQwen4    */ {"qwen4exp", "Qwen4", true, true, true, false, 0, 1024, 512, true},
 };
 
 struct ArchName {
@@ -2034,17 +2024,13 @@ struct ArchName {
     const char* display;  ///< the name --help prints for this arch
 };
 
-// The arch strings the GGUF files declare.  Clover is a qwen35moe model trained to also guess a block of tokens
-// at once (Qwen35).  inkling2_loop is the same Inkling 2 architecture with the standard looped-core layout: its
-// block_count is the physical count (24) and the loop keys give the core, the passes and the gate rank.  The
-// inkling2 root file declares block_count as the cache-slot count instead; inkling2.cpp reads both layouts.
+// The arch strings the GGUF files declare.  inkling2_loop is the same Inkling 2 architecture with the standard
+// looped-core layout: its block_count is the physical count (24) and the loop keys give the core, the passes and
+// the gate rank.  The inkling2 root file declares block_count as the cache-slot count instead; inkling2.cpp reads
+// both layouts.
 constexpr ArchName kArchNames[] = {
-    {"qwen35moe", Family::kQwen36, "qwen35moe"},
-    {"clover_moe", Family::kQwen36, "clover_moe"},
-    {"flint", Family::kFlint, "flint"},
     {"inkling2", Family::kInkling2, "Inkling 2"},
     {"inkling2_loop", Family::kInkling2, "Inkling 2"},
-    {"qwen4exp", Family::kQwen4, "Qwen4"},
 };
 
 constexpr const FamilyDesc& family_desc(Family f) { return kFamilies[(int) f]; }
@@ -2154,10 +2140,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     const auto make = [&]() -> std::unique_ptr<Engine> {
         if (runner)
             switch (runner->family) {
-                case Family::kQwen36: return std::make_unique<Qwen35>();
-                case Family::kFlint: return std::make_unique<Flint>();
                 case Family::kInkling2: return std::make_unique<Inkling2>();
-                case Family::kQwen4: return std::make_unique<Qwen4>();
             }
         throw std::runtime_error(o.model + " is a '" + name + "' model, which this engine does not run");
     };
@@ -2930,7 +2913,7 @@ void Engine::init_policy() {
     if (b) cudaEventDestroy(b);
     if (scratch) cudaFree(scratch);
     // The admission's copy term is the copy the follower actually makes, in ms a byte.  Set it whenever it was
-    // measured: v2 admission is ready only with a copy rate, a CPU serve cost and a sample, and Qwen4 runs the v1
+    // measured: v2 admission is ready only with a copy rate, a CPU serve cost and a sample, and this engine runs the v1
     // cache counters, so gating this on the v2 counters would leave v2 admission permanently unprepared.
     if (copy_ms_per_byte_ > 0.0) policy_->set_copy_rate((float) copy_ms_per_byte_);
 }
@@ -3942,15 +3925,6 @@ void Engine::load(const Options& o) {
         std::fprintf(stderr, "hyper: %s carries rope.scaling.type/factor/original_context_length; this engine ignores "
                              "rope scaling, so the model may degrade past its trained context\n", opt_.model.c_str());
     if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1) dg_ = std::make_unique<Shards>(opt_.draft_model);
-    // q4_0 is the format this fork tests and ships, and no --kv means it for the three families that run it.  Inkling 2
-    // sets its own default in load_geometry(), where its own refusal lives.
-    if (!opt_.kv_given && opt_.kv_format == KvFmt::kQ4_0) {
-        const MetaValue* arch = gg_->get("general.architecture");
-        const std::string name = arch ? arch->s : std::string();
-        const ArchName* runner = find_arch(name);
-        if (runner && runner->family != Family::kInkling2)
-            std::fprintf(stderr, "hyper: --kv not given, using q4_0, the tested cache format\n");
-    }
     if (opt_.kv_rotate)
         std::fprintf(stderr, "hyper: --kv-rotate: every KV head is held in the orthonormal Hadamard basis\n");
     load_geometry();
@@ -4589,7 +4563,7 @@ void Engine::alloc() {
     }
     // STRATA_SPLIT_MOE: the lane's buffers, after the staging buffer and only when the lane is on.  They take their
     // VRAM from the free reserve, before fill_expert_cache() sizes the cache.  Not a copy of the model: about 15 MB
-    // of a 3.5 GiB cache on Flint.
+    // of a 3.5 GiB cache.
     if (split_moe_) {
         size_t step = 0, down = 0;
         for (const Layer& L : layers_)
@@ -4902,7 +4876,7 @@ void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside, const
 #endif
     // Sample free RAM once per 256 experts, never once per expert.  ram_available() is GlobalMemoryStatusEx on
     // Windows and /proc/meminfo on Linux; under memory pressure the former can take milliseconds, and this list
-    // holds every expert outside VRAM (10,496 on Qwen4).  One call per expert turned this loop into minutes of
+    // holds every expert outside VRAM (10,496 experts).  One call per expert turned this loop into minutes of
     // one-thread stall after a read, with the GPU idle.  The floor is unchanged; only the sampling cadence is.
     size_t free_now = ram_available();
     size_t sampled = 0;

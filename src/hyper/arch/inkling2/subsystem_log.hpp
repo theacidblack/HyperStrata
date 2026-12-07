@@ -1,5 +1,5 @@
-// src/hyper/subsystem_log.hpp - the two subsystems that must never share a label: the repeat lookup
-// (main.cpp's suffix drafter, no weights) and Qwen4's PLE n-gram table (streamed rows).  Startup lines
+// src/hyper/subsystem_log.hpp - the subsystem that must never share a label: the repeat lookup
+// (main.cpp's suffix drafter, no weights).  Startup lines
 // print once when the subsystem is on; per-request lines come from the counters that did the work.
 // STRATA_SUBSYSTEM_LOG=0 silences both.  STRATA_SUBSYSTEM_DEBUG=1 adds a line for a subsystem that is off.
 #pragma once

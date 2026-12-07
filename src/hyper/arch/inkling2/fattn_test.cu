@@ -41,7 +41,7 @@ using namespace strata::poly;
 
 constexpr int kDim = 256, kKvHeads = 2, kWidth = kKvHeads * kDim, kMaxRows = 131072, kBatch = 1024;
 int kHeads = 16;   // gqa16 selects 32; the existing group-8 geometry remains the default
-constexpr size_t kScore = size_t(16) << 20;   // Qwen35's score_ (kScoreFloats)
+constexpr size_t kScore = size_t(16) << 20;   // the unit's score_ (kScoreFloats)
 constexpr float kRoomBatch = 2e-2f, kRoomDoubles = 7.5e-3f;   // the bounds, as shares of the largest result (at least 1)
 
 // the same numbers from the same seed on every standard library: uniform in (0, 1) from the raw 32 bits, and a
@@ -358,7 +358,7 @@ int main(int argc, char** argv) {
         std::printf("FAIL: unsupported shape or insufficient scratch accepted\n");
         return 1;
     }
-    // the decode kernel carries both built widths: 256 (Flint, Inkling 2) and 128 (Qwen3.6)
+    // the decode kernel carries both built widths: 256 (Inkling 2) and 128 (Qwen3.6)
     if (!fdec_fits(128, kHeads, kKvHeads, 1024, kScore) || fdec_fits(192, kHeads, kKvHeads, 1024, kScore)) {
         std::printf("FAIL: the decode kernel must take a 128-value head and refuse any other width\n");
         return 1;
@@ -374,7 +374,7 @@ int main(int argc, char** argv) {
         std::printf("no kernel for this card\n");
         return 1;
     }
-    // a batch whose results alone fill Qwen35's score_ (--prompt-batch 4096) is refused up front, not call by call
+    // a batch whose results alone fill the unit's score_ (--prompt-batch 4096) is refused up front, not call by call
     if (fattn_fits(kDim, kHeads, kKvHeads, 4096, kScore)) {
         std::printf("FAIL: fattn_fits() takes a batch of 4096 rows in a scratch that cannot hold its results\n");
         return 1;

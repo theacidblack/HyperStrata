@@ -4,9 +4,9 @@
 // routed experts goes to VRAM; as many routed experts as fit go there too, and the rest are computed on the CPU
 // from the mapped file while the GPU does its share.
 //
-// Engine is what every architecture shares.  An architecture is a class derived from it (qwen35.hpp, flint.hpp,
-// inkling2.hpp) that reads the model's shape, loads a layer's weights and composes a layer from the kernels;
-// Engine::open() picks it by the file's general.architecture.
+// Engine is what the unit shares with the host.  The unit is a class derived from it (qwen35.hpp) that reads the
+// model's shape, loads a layer's weights and composes a layer from the kernels; Engine::open() picks it by the
+// file's general.architecture.
 //
 // On several cards (Options::layer_split) each card has an engine of its own for a run of the layers, with their
 // weights, caches, state and expert cache, and the last one has the output and the draft block.  The first one is
@@ -35,15 +35,10 @@
 #include <utility>
 #include <vector>
 
-namespace strata {
-struct TensorInfo;
-struct MetaValue;
-}
 
 namespace strata::poly {
 
 class Shards;
-struct Likeliest;
 
 /// One warm's byte count, printed a tenth at a time so the lab's load screen
 /// can show the engine's own progress instead of a guessed bar.
@@ -249,8 +244,6 @@ struct Stats {
 /// The most likely token of n logits: the first of the largest.
 int most_likely(const float* logits, int n);
 
-class Mmq;
-
 /// A picture in a sequence: n rows that stand where n tokens would, each the vision encoder's output for a patch,
 /// as wide as a token's embedding.  The patches come line after line, nx to a line.
 struct Image {
@@ -272,7 +265,7 @@ public:
     void load(const Options& o);
 
     int n_vocab() const { return n_vocab_; }
-    /// The GGUF architecture this engine runs ("qwen35moe", "clover_moe", "flint", "inkling2", "qwen4exp").
+    /// The GGUF architecture this engine runs ("qwen35moe" or "clover_moe").
     const char* arch_name() const { return arch_log_ ? arch_log_ : ""; }
     /// The rows of the output a guess is picked from.  A guess that is never right costs a window's place and no
     /// token, so the rare tokens may be left out, where the vocabulary has the common ones first.
@@ -355,7 +348,7 @@ public:
         if (phase_shrunk_) end_prefill_phase();
         else grow_after_read();
     }
-    /// A layer that is one long step (Qwen4's per-layer embedding pass) may say how far through it is: `part` of
+    /// A layer that is one long step (a per-layer embedding pass) may say how far through it is: `part` of
     /// `of_part` of the layer read() is on.  The fraction is handed to the read's turn callback on a finer scale
     /// of the same call, so a subscriber that reads done/of sees the layer advance instead of a frozen count.
     /// Outside a read it does nothing.  False means the caller asked to stop (the layer still finishes).
@@ -382,7 +375,7 @@ public:
     /// reads_picture_rows().  Called after cover() and before the first layer; a no-op otherwise.
     virtual void read_axes(int64_t pos, int n) { (void) pos, (void) n; }
     /// For a read of n tokens from `pos`, the ids before the first layer runs: a family whose table is streamed
-    /// from the file while the prompt computes (Qwen4's PLE) starts those reads here, once for the whole span,
+    /// from the file while the prompt computes starts those reads here, once for the whole span,
     /// so the first token does not wait on them and the later batches find their pages in flight.  Never a copy.
     virtual void read_ids(const int32_t* tokens, int n) { (void) tokens; (void) n; }
 
@@ -711,8 +704,8 @@ protected:
     float shape_f(const char* key) const;
     void load_shape();
     /// The tensor the final output norm is read from and its width.  The default is "output_norm.weight" at the
-    /// model's own width; an arch whose output goes through a wider stream mix (Qwen4's four hyper-connection
-    /// streams) names its own.  No other family overrides either, so their load is unchanged.
+    /// model's own width; an arch whose output goes through a wider stream mix names its own.  Qwen3.6 overrides
+    /// neither, so its load is unchanged.
     virtual const char* output_norm_name() const { return "output_norm.weight"; }
     virtual int output_norm_width() const { return n_embd_; }
     void load_moe(int il, bool shared = true);
@@ -720,7 +713,7 @@ protected:
     void shared_scratch();
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
     /// The rows the draft block keeps for tokens [first, n) of a call that has run.  Virtual because a family whose
-    /// block conditions on a wider residual (Qwen4's four streams) builds its own input.
+    /// block conditions on a wider residual builds its own input.
     virtual void draft_rows(const int32_t* tokens, int first, int n);
     void guess_block(int32_t token);
     const Image* image_at(int64_t row) const;

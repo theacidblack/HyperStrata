@@ -724,6 +724,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata-device PRIVATE strata_core)
 
   # ---- strata_kernels (P2.S2) ----
+  # Test support only: `hyper` does not link this library.  Each engine compiles the
+  # kernels it uses (native_mmvq, fused_gr, ...) inside its own namespace; what remains
+  # here is the inherited primitive surface and the parity tests that guard it.
   # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
   # kernels link `strata_artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
   # reference is the whole point - a kernel checked against another copy of itself proves nothing.
@@ -1447,6 +1450,8 @@ endif()
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests, exactly as P2.S3 specifies.
 # Plan v0.3 P6: speculation components that need no GPU.
+# Test support only: `hyper` does not link this target.  Every engine compiles its own
+# draft_policy.cpp and suffix_drafter.cpp inside its namespace.
 add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
             src/spec/draft_source.cpp)
 target_include_directories(strata_spec PUBLIC include)
@@ -1997,6 +2002,9 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
     # for), and ggml's MMQ sources take its native HIP path (vendors/hip.h) instead of the hip_compat headers.
     set_source_files_properties(${_strata_mmq}/quantize.cu ${_strata_poly_mmq_instances} PROPERTIES LANGUAGE HIP)
   endif()
+  # llama.cpp's CUDA adapter: the prompt quantizer, the MMQ template instances and the
+  # host symbols both call.  This is third-party code with global symbols; our MMQ facade
+  # (`mmq.cu`, `mmq_nvfp4*.cu`) is compiled per engine, not here.
   add_library(strata_poly_mmq STATIC src/prefill/ggml_cuda_host.cu ${_strata_mmq}/quantize.cu
               ${_strata_poly_mmq_instances})
   target_include_directories(strata_poly_mmq PRIVATE ${_strata_gg}/include ${_strata_gg}/src ${_strata_mmq}

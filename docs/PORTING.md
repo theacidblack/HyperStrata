@@ -58,7 +58,7 @@ The engine sources are not compiled directly into `hyper`. They are compiled ins
    its prefix to `ARCH_PREFIXES`.
 2. Run `python tools/make_unity.py --arch <name>` (or `--all`). This writes
    `src/hyper/shell/gen/<name>/w_*.cpp` and `w_*.cu`.
-3. Add `<name>` to `_hs_arches` in the "one binary, four engines" block of `dev/CMakeLists.txt`.
+3. Add `<name>` to `_hs_arches` in the "one binary, four engines" block of `CMakeLists.txt`.
    That loop creates the `hs_<name>` static library and links it into the `hyper` target.
 4. Add the name to `src/hyper/shell/dispatch.hpp`, and its entry to `shell/entries.hpp` and the
    dispatch in `shell/main.cpp`.
@@ -66,12 +66,11 @@ The engine sources are not compiled directly into `hyper`. They are compiled ins
 Do not add an `add_executable(hyper ...)` line and do not list the container sources there; the
 wrapper is what keeps the four copies from colliding.
 
-Kernel fork caveat: the root `kernels.cu` and `fwht.cu` are compiled once in `strata_poly_engine`,
-and `mmq*` and `fattn*` once in `strata_poly_mmq`. `make_unity.py` leaves those files out of the
-containers (`SHARED_ENGINE_CU` and the ARCH source lists). If the new arch needs a different kernel,
-fork it into the container: remove it from the shared target and the shared list, add it to the
-container's list, and measure all four arches if the shared path changed. Listing a shared kernel
-in both places defines its symbols twice.
+Kernel ownership: every container compiles its own `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`,
+`fused_gr.cu`, `device.cu`, `gpu_lane.cpp`, `memory.cpp` and drafter sources; Qwen3.6 alone compiles
+`fattn.cu`. Add the new arch's copies to the lists in `tools/make_unity.py` (`ENGINE_CPP`,
+`ENGINE_CU`, `ARCH_ONLY_CU`) and regenerate. The root `kernels.cu` and friends are test inputs, not
+build inputs. Do not add a shared kernel target for a new arch.
 
 ## 3. The registries
 

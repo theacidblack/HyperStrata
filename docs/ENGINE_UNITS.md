@@ -31,7 +31,7 @@ No container includes another container's header or calls another's internals.
 
 ## How it is built
 
-`dev/CMakeLists.txt` creates one static library per family: `hs_qwen35`, `hs_flint`, `hs_inkling2`
+`CMakeLists.txt` creates one static library per family: `hs_qwen35`, `hs_flint`, `hs_inkling2`
 and `hs_qwen4`. The `hyper` target links those four and the shell.
 
 Each library compiles the generated wrappers in `src/hyper/shell/gen/<arch>/`, not the arch sources
@@ -40,6 +40,11 @@ deliberate: the CUDA sources keep anonymous-namespace helpers with the same name
 unity file would make those names collide. A wrapper includes `shell/prelude.hpp` at global scope,
 then includes `arch/<arch>/<file>` inside `namespace hs_<arch>`. The `main.cpp` wrapper renames
 `main` to `engine_main` and exports `hs_<arch>_entry`.
+
+Each `hs_<arch>` compiles that engine's whole implementation: host, model, `kernels.cu`, `fwht.cu`,
+`mmq*.cu`, `native_mmvq.cu`, `fused_gr.cu`, `device.cu`, `gpu_lane.cpp`, `memory.cpp` and the
+drafter policy. Qwen3.6 alone also builds `fattn.cu`. The kernel symbols therefore exist once per
+engine, in that engine's namespace.
 
 The shell maps a model or `--arch` to one container in `shell/dispatch.hpp` and calls its entry
 point from `shell/main.cpp`. The four names appear nowhere else in shared code.
@@ -61,18 +66,21 @@ and tuning constants are private to the container.
 
 ## Shared surface
 
-Only the kernel surface in the root of `src/hyper/` is shared by all four containers:
+What stays shared is third-party, or shell-owned:
 
-- `kernels.cu`, `fwht.cu`: compiled once into `strata_poly_engine`;
-- `mmq.cu`, `mmq.hpp`, `mmq_nvfp4.cu`, `mmq_nvfp4_halves.cu`, `fattn.cu`, `fattn.hpp`,
-  `fattn_mma.cuh`, `third_party/records/llama.cpp/patches/fattn-mma.patch`: compiled once into `strata_poly_mmq`;
-- `gdn_mma.hpp`, `gdn_mma_control.hpp`: declarations for the GDN MMA path;
-- the tests for those files.
+- llama.cpp's CUDA adapter, built once: `quantize.cu`, the 20 MMQ template instances,
+  `ggml_cuda_host.cu`; and the GDN MMA adapter (`src/kernels/cuda/gdn_mma.*`). These are
+  unmodified or minimally adapted upstream code with global symbols; an engine's `mmq.cu` calls
+  them through declarations that keep their upstream names.
+- the conversation store (`src/core/conversation_*.cpp`), compiled into the shell;
+- the GGUF reader, platform path helpers and the serve protocol.
 
-The upstream primitives remain shared in `src/kernels`, `src/core`, `src/spec`, `src/platform`,
-`include` and the serve protocol. A change in the root kernel surface or an upstream primitive is
-shared risk and is measured on all four arches. A change inside one container is measured on that
-container only.
+Nothing else in the root kernel surface is compiled into `hyper`. The root `kernels.cu`, `fwht.cu`,
+`mmq*`, `fattn*` and `gdn_mma*` files remain only as inputs to the kernel tests until those tests
+point at an engine copy; they are not part of the engine binary.
+
+A change to an adapter is shared risk and is measured on all four arches. A change inside one
+container is measured on that container only.
 
 ## Registries
 
@@ -89,4 +97,4 @@ Each container owns its rows:
 | presets | `launcher/presets.json` |
 
 Adding an arch touches its container, those rows, the shell dispatch, `tools/make_unity.py` and
-`dev/CMakeLists.txt`. It does not touch another container.
+`CMakeLists.txt`. It does not touch another container.

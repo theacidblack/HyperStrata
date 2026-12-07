@@ -1,7 +1,7 @@
 # The engine tree
 
-`src/hyper` holds the shell of `hyper.exe`, the four family containers it runs, and the small
-kernel surface that is still compiled once for all four. The rules an agent must follow are in
+`src/hyper` holds the shell of `hyper.exe` and the four family containers it runs. There is no
+shared engine code here: each container compiles its own. The rules an agent must follow are in
 `AGENTS.md` beside this file.
 
 ## The binary: one shell, four containers
@@ -17,9 +17,9 @@ container; the container then runs its own full copy of the engine, including it
       arch/flint/       Flint 40B-A2.5B
       arch/inkling2/    Inkling-2-Mini, including the loop layout
       arch/qwen4/       Qwen4 35B-A3B
-      kernels.cu, fwht.cu, mmq*, fattn*, gdn_mma*   shared kernel surface, compiled once
+      *.cu, *.cpp       kernel tests' input; not compiled into hyper.exe
 
-The build in `dev/CMakeLists.txt` makes one static library per family, `hs_qwen35`, `hs_flint`,
+The build in `CMakeLists.txt` makes one static library per family, `hs_qwen35`, `hs_flint`,
 `hs_inkling2` and `hs_qwen4`, and links them into the `hyper` target. Each library compiles the
 generated wrappers in `shell/gen/<arch>/`, not the arch sources directly. `tools/make_unity.py`
 emits the wrappers: one per source file, because the CUDA files keep anonymous-namespace helpers
@@ -34,23 +34,22 @@ no container internals. Everything after that call runs inside the container's o
 
 ## What remains in the root, and why
 
-Only files that are genuinely shared by all four containers, and their tests, stay in this folder.
-
 | file | why it is here |
 | --- | --- |
-| `kernels.cu`, `fwht.cu` | the shared engine kernels, compiled once into `strata_poly_engine` |
-| `mmq.cu`, `mmq.hpp` | the MMQ matrix path, compiled into `strata_poly_mmq` |
-| `mmq_nvfp4.cu`, `mmq_nvfp4_halves.cu` | the NVFP4 MMQ variants, same target |
-| `fattn.cu`, `fattn.hpp` | flash attention, same target |
-| `fattn_mma.cuh`, `third_party/records/llama.cpp/patches/fattn-mma.patch` | the MMA form of the same attention path and its patch |
+| `kernels.cu`, `fwht.cu`, `mmq*`, `fattn*` | test inputs only; each container has its own compiled copy |
 | `gdn_mma.hpp`, `gdn_mma_control.hpp` | the GDN MMA declarations and control |
 | `*_test.cu`, `*_test.cpp` | tests for the files above, registered by the parent build |
 | `README.md`, `AGENTS.md` | the documents for this folder |
 
-Each container carries its own copies of the files that were once flat here: `engine.cpp`,
+Every container carries its own copies of the files that were once flat here: `engine.cpp`,
 `engine.hpp`, `main.cpp`, `dev_*`, `cpu_experts`, `spill`, `vision`, the policy headers, its unit
-(`qwen35.cpp`, `flint.cpp`, `inkling2.cpp`, `qwen4.cpp` and their helpers) and its kernels. Those
-copies are compiled inside that container's namespace and are not shared.
+(`qwen35.cpp`, `flint.cpp`, `inkling2.cpp`, `qwen4.cpp` and their helpers), its kernels, its
+quantized products, its device and memory layer and its drafter policy. Those copies are compiled
+inside that container's namespace and are not shared.
+
+The only shared compiled code is third-party: llama.cpp's `quantize.cu`, its MMQ template
+instances and `ggml_cuda_host.cu`, and the GDN MMA adapter. The shell compiles the conversation
+store.
 
 ## Shared files are a blast radius
 
@@ -59,10 +58,10 @@ file, and they may diverge the moment their models need different shapes, tiles,
 precision. A shared file is a blast radius: a change there lands in four engines at once, including
 the one nobody was testing.
 
-So the shared layer is deliberately thin. The kernel surface above is shared because the first
-milestone compiles it once; forking it into each container is the next step, and until then it is
-shared risk. Upstream primitives stay shared in `src/kernels`, `src/core`, `src/spec`,
-`src/platform`, `include` and the serve protocol. Everything else belongs to one container.
+So the shared layer is deliberately thin. Each container compiles its own kernels, products,
+device layer and policy; the only shared compiled code is the upstream adapter, which is not ours
+to specialise. Third-party headers, the GGUF reader and the serve protocol stay common because
+they are not engine behaviour.
 
 The test is simple: if a change for one arch could slow another, the file is too shared.
 
@@ -106,7 +105,7 @@ up in its own one-row registry, constructs the unit, and calls the interface.
 1. A directory under `arch/`, a unit, a copy of the engine frame it needs, and its own tests.
 2. Add its sources to `ENGINE_CPP`, `ENGINE_CU` and `ARCH_PREFIXES` in `tools/make_unity.py`, then
    run `python tools/make_unity.py --all`.
-3. Add `hs_<arch>` to `_hs_arches` in `dev/CMakeLists.txt`.
+3. Add `hs_<arch>` to `_hs_arches` in `CMakeLists.txt`.
 4. Add the name to `shell/dispatch.hpp` and its entry to `shell/entries.hpp` and
    `shell/main.cpp`.
 5. One row in each registry: `arch/<arch>/engine.cpp`, `arch/<arch>/vision_registry.hpp`,

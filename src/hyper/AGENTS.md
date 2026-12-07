@@ -7,9 +7,10 @@ and the repo rules in `../AGENTS.md` still apply; this page is the local, specif
 ## Containers
 
 1. One arch, one directory: `arch/qwen35/`, `arch/flint/`, `arch/inkling2/`, `arch/qwen4/`. The
-   shell is `shell/`. This root holds only the shared kernel surface (`kernels.cu`, `fwht.cu`,
-   `mmq*`, `fattn*`, `gdn_mma*`) and its tests. There is no `core/` directory; each container
-   carries its own host and registry.
+   shell is `shell/`. This root holds no compiled engine code: the root `kernels.cu`, `fwht.cu`,
+   `mmq*`, `fattn*` and `gdn_mma*` files are the kernel tests' inputs only, because every container
+   compiles its own copies. There is no `core/` directory; each container carries its own host and
+   registry.
 2. An arch directory owns its unit, its kernels, its KV rules, its loader, its flags, its tuning
    constants and its tests. If a file is used by only one arch, it belongs to that arch.
 3. Two doors only: the `Engine` virtual interface, and the registry row. Anything else that lets
@@ -35,10 +36,11 @@ and the repo rules in `../AGENTS.md` still apply; this page is the local, specif
     platform shims, the conversation store and the serve protocol. The host and the registry are
     per container. If one arch needs to change even one shared file, fork it into the container and
     say so; the shared copy stays for the arches that did not need the change.
-19. Shared kernels are not sacred. The root `kernels.cu`, `fwht.cu`, `mmq*` and `fattn*` are
-    shared because the build compiles them once today, not because they must be. When an arch
-    needs a different shape, tile, quant path or precision, it gets its own copy and tunes it.
-    Never slow one arch to keep a shared kernel serving all.
+19. Kernels belong to the engine that runs them. Each container compiles its own `kernels.cu`,
+    `fwht.cu`, `mmq*`, `native_mmvq.cu`, `fused_gr.cu`, `device.cu`, `gpu_lane.cpp`, `memory.cpp`
+    and drafter sources; Qwen3.6 alone compiles `fattn.cu`. When an arch needs a different shape,
+    tile, quant path or precision, it changes its own copy. Never slow one arch to keep a shared
+    kernel serving all - there is no shared kernel any more.
 
 ## Freeze and guard
 

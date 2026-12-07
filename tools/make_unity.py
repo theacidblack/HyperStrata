@@ -77,7 +77,7 @@ ARCH_ONLY_CU = {
 # namespace they would be redeclared, so the wrapper includes them first.
 UPSTREAM_CU = {
     "mmq.cu": ("common.cuh", "quantize.cuh", "mmq.cuh"),
-    "fattn.cu": ("common.cuh", "cp-async.cuh", "mma.cuh", "fattn-common.cuh", "fattn-swizzle.cuh"),
+    "fattn.cu": ("common.cuh", "mma.cuh", "fattn-common.cuh", "fattn-swizzle.cuh"),
 }
 
 

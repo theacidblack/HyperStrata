@@ -2,7 +2,6 @@
 // qwen35: fattn.cu inside namespace hs_qwen35.
 #include "prelude.hpp"
 #include "common.cuh"
-#include "cp-async.cuh"
 #include "mma.cuh"
 #include "fattn-common.cuh"
 #include "fattn-swizzle.cuh"

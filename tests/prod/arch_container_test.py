@@ -19,6 +19,16 @@ ARCH_ROOT = DEV / "src/hyper/arch"
 ARCHES = ("qwen35", "flint", "inkling2", "qwen4")
 SOURCE_SUFFIXES = (".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp")
 
+# Sources every engine must compile for itself.  Qwen3.6 adds fattn.cu.
+OWNED_SOURCES = (
+    "kernels.cu", "fwht.cu", "mmq.cu", "mmq_nvfp4.cu", "mmq_nvfp4_halves.cu",
+    "native_mmvq.cu", "fused_gr.cu", "device.cu", "gpu_lane.cpp", "memory.cpp",
+    "draft_policy.cpp", "suffix_drafter.cpp",
+)
+
+# Shared libraries the engine binary must not link.
+RETIRED_LIBS = ("strata_poly_engine", "strata_kernels", "strata_spec")
+
 
 def main() -> int:
     s = Suite("arch_container")
@@ -31,6 +41,10 @@ def main() -> int:
         # The snapshot and its generator stay gone.
         s.check(not (folder / "deps").exists(), f"{arch}: no deps/ snapshot")
         s.check(not (DEV / "tools/scaffold_deps.py").exists(), "tools/scaffold_deps.py is gone")
+
+        # The engine owns the implementation it compiles.
+        for name in OWNED_SOURCES:
+            s.check((folder / name).is_file(), f"{arch}: carries {name}")
 
         # No engine includes a path into another engine's directory.
         for src in folder.rglob("*"):
@@ -45,6 +59,18 @@ def main() -> int:
                     continue
                 s.check(f"arch/{other}/" not in text,
                         f"{arch}/{src.name}: does not reach into arch/{other}/")
+
+    # The binary links the engines and third-party code, not a shared engine library.
+    cmake = (DEV / "CMakeLists.txt").read_text(encoding="utf-8")
+    hyper_link = cmake.split("target_link_libraries(hyper PRIVATE", 1)[1].split(")", 1)[0]
+    for lib in RETIRED_LIBS:
+        s.check(lib not in hyper_link, f"hyper does not link {lib}")
+    s.check("strata_poly_engine" not in cmake, "strata_poly_engine is not defined")
+
+    # No engine header is global any more.
+    prelude = (DEV / "src/hyper/shell/prelude.hpp").read_text(encoding="utf-8")
+    for header in ("strata/hyper/kernels.hpp", "strata/hyper/fwht.hpp", "../mmq.hpp"):
+        s.check(header not in prelude, f"prelude does not pin {header}")
 
     return s.report()
 

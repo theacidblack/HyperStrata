@@ -2395,9 +2395,9 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else {
-            if (a != "--help" && a != "-h") std::fprintf(stderr, "hyper: unknown option %s\n", a.c_str());
+            if (a != "--help" && a != "-h") { std::fprintf(stderr, "hyper: unknown option %s\n", a.c_str()); usage(); return 2; }
             usage();
-            return 2;
+            return 0;
         }
     }
     // Which block, if any, may guess.  A model runs its own MTP block or a separate draft head, never both; the

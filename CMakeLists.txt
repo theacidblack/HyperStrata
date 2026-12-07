@@ -2161,6 +2161,25 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
     endif()
   endif()
 
+  # The lab learns which flags it may send by running `<engine> --help` and reading every
+  # `--flag` in the output. A bare --help that refuses therefore costs the run its
+  # --max-context, and the engine starts on its own default of 8192. These pin the answering
+  # contract: exit 0, and the option list present with and without an engine chosen.
+  if(HYPER_BUILD_TESTS)
+    add_test(NAME hyper_help_test COMMAND hyper --help)
+    set_tests_properties(hyper_help_test PROPERTIES
+      PASS_REGULAR_EXPRESSION "--max-context[^\n]*default 8192"
+      LABELS suite)
+    add_test(NAME hyper_arch_help_test COMMAND hyper --arch qwen4 --help)
+    set_tests_properties(hyper_arch_help_test PROPERTIES
+      PASS_REGULAR_EXPRESSION "--max-context"
+      LABELS suite)
+    add_test(NAME hyper_version_test COMMAND hyper --version)
+    set_tests_properties(hyper_version_test PROPERTIES
+      PASS_REGULAR_EXPRESSION "hyper"
+      LABELS suite)
+  endif()
+
   # ---- one binary, four engines ----
   # Each arch folder is a self-contained engine: its host, its model code, its kernels,
   # its quantized products, its device and memory layer, and its drafter policy. The

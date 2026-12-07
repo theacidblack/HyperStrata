@@ -25,6 +25,19 @@ namespace {
 // family's string; an unknown string is refused at the door.
 using hyper::shell::family_for;
 
+// The four units, in the order a bare --help lists them. This table is the only
+// place the shell names an arch.
+struct Unit {
+    const char* name;
+    int (*entry)(int, char**);
+};
+const Unit kUnits[4] = {
+    {"qwen35", hyper_qwen35_entry},
+    {"flint", hyper_flint_entry},
+    {"inkling2", hyper_inkling2_entry},
+    {"qwen4", hyper_qwen4_entry},
+};
+
 std::string arch_from_model(const char* model) {
     hyper::GgufFile file(model);
     const hyper::MetaValue* v = file.get("general.architecture");
@@ -59,6 +72,30 @@ int main(int argc, char** argv) {
 
     if (arch.empty()) {
         if (!model) {
+            // A bare --help or --version is answered before an engine is chosen. The lab probes
+            // the binary with --help to learn which flags it may send; refusing here answered
+            // with nothing, so it dropped every flag, --max-context among them, and the engine
+            // then ran on its own defaults (context 8192).
+            bool help = false, version = false;
+            for (int i = 1; i < argc; ++i) {
+                if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) help = true;
+                else if (std::strcmp(argv[i], "--version") == 0) version = true;
+            }
+            if (help) {
+                char* one[3] = {argv[0], const_cast<char*>("--help"), nullptr};
+                std::fprintf(stderr,
+                             "hyper: one binary, four engines. Each lists its own options; a flag an\n"
+                             "hyper: engine does not list is refused by that engine.\n");
+                for (const Unit& u : kUnits) {
+                    std::fprintf(stderr, "\nhyper: %s\n", u.name);
+                    u.entry(2, one);
+                }
+                return 0;
+            }
+            if (version) {
+                char* one[3] = {argv[0], const_cast<char*>("--version"), nullptr};
+                return kUnits[3].entry(2, one);
+            }
             std::fprintf(stderr,
                          "hyper: give --arch <qwen35|flint|inkling2|qwen4> or --model FILE.gguf\n");
             return 2;
@@ -83,8 +120,7 @@ int main(int argc, char** argv) {
 
     const int n = (int)rest.size();
     char** data = rest.data();
-    if (std::strcmp(family, "qwen35") == 0) return hyper_qwen35_entry(n, data);
-    if (std::strcmp(family, "flint") == 0) return hyper_flint_entry(n, data);
-    if (std::strcmp(family, "inkling2") == 0) return hyper_inkling2_entry(n, data);
-    return hyper_qwen4_entry(n, data);
+    for (const Unit& u : kUnits)
+        if (std::strcmp(family, u.name) == 0) return u.entry(n, data);
+    return 2;
 }

@@ -22,7 +22,7 @@ Flint 40B-A2.5B, GGUF arch string `flint`.
   `save_layer()`, `load_extra()`, `save_card_rows()`, `load_card_rows()`.
 - Its flags, constants and defaults: `opt_.kv_format`, `opt_.kv_rotate`,
   `opt_.max_context`, and the file's constants.
-- Its tests: none are dedicated to this unit. `sink_attend_test.cu` is a manual
+- Its tests: none are dedicated to this unit. `tests/kernels/sink_attend_test.cu` is a manual
   hardware check.
 
 It does not own the shared primitives (kernels, platform, GGUF reader,
@@ -113,3 +113,8 @@ first test job for this container.
 
 Status lives in `docs/models/flint.md` (Status, Tuning, Benchmarks). What is not
 measured is written PENDING; what is not on disk does not exist.
+## Work list
+
+`TODO.md` beside this file is this engine's open work and is not committed. Read it
+before starting, and update it when a task is accepted or finished. This folder uses
+the container skeleton in `../README.md`: keep the module names.

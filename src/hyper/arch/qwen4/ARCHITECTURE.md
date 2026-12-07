@@ -1,6 +1,6 @@
 # Qwen4 engine internals
 
-The unit's code is in this folder. The host is `engine.cpp`/`engine.hpp`,
+The unit's code is in this folder. The host is `runtime/engine.cpp`/`runtime/engine.hpp`,
 trimmed here to the Qwen4 family. The model dossier - file layout, tensor
 inventory, per-block table, features - is `docs/models/qwen4.md`; it is not
 repeated here. This page is the engine side: what loads, in what order, what sits
@@ -13,18 +13,18 @@ or a measured record named inline.
 
 One family row and one constructor:
 
-- `engine.cpp:1989` `enum class Family { kQwen4 };`
-- `engine.cpp:2019` the family row, arch string `qwen4exp`, q4_0 default, q8_0
+- `runtime/engine.cpp:1989` `enum class Family { kQwen4 };`
+- `runtime/engine.cpp:2019` the family row, arch string `qwen4exp`, q4_0 default, q8_0
   and fp16 opt-in, expert cache on, no cache bias.
-- `engine.cpp:2030` the arch-name row.
-- `engine.cpp:2140` `std::make_unique<Qwen4>()`.
+- `runtime/engine.cpp:2030` the arch-name row.
+- `runtime/engine.cpp:2140` `std::make_unique<Qwen4>()`.
 
 From GGUF open to READY:
 
 1. `Engine::load` opens the file set through the split-GGUF reader. Both shards
    are opened; the 10.73 GiB table is located, not read.
-2. `Qwen4::load_geometry()` (`qwen4.cpp` 62) runs `load_shape()` and
-   `read_qwen4_shape()` from `qwen4_layout.hpp`. The first bad key throws with
+2. `Qwen4::load_geometry()` (`model/qwen4.cpp` 62) runs `load_shape()` and
+   `read_qwen4_shape()` from `model/qwen4_layout.hpp`. The first bad key throws with
    its name and value.
 3. Draft state resolves: block 40 is on when it carries its `nextn.*` tensors
    (`--no-draft` turns it off), then the three drafter states are logged.
@@ -43,11 +43,11 @@ From GGUF open to READY:
    is `output.weight`.
 8. `load_drafter()` runs after each pass; `check_draft_block()` refuses a block 40
    that cannot draft.
-9. `alloc_caches()` (`qwen4.cpp` 285) sizes the KV cache, the GDN state and the
+9. `alloc_caches()` (`model/qwen4.cpp` 285) sizes the KV cache, the GDN state and the
    indexer cache. The KV format refusal lives here.
-10. `assign_scratch()` (`qwen4.cpp` 344) lays the GDN and attention scratch over
+10. `assign_scratch()` (`model/qwen4.cpp` 344) lays the GDN and attention scratch over
     one arena, then the PLE block scratch and the indexer scratch.
-11. `main.cpp` prints `READY <context> stop` after the engine reports its profile
+11. `runtime/main.cpp` prints `READY <context> stop` after the engine reports its profile
     line.
 
 ## 2. Buffers and workspace
@@ -80,17 +80,18 @@ defect; see `AGENTS.md` section 3.
 
 | file | function | what it fuses | measured cost |
 | --- | --- | --- | --- |
-| `qwen4_attend_mask.cu` | `attend_mask_q4`, `attend_mask_q8` | dense attention restricted to the selected blocks plus the trailing block; the walk visits each selected block's 4 tokens as an ascending range | 2.0 ms a row at 131072, 13.5x at 32768 and 2.5x at 4096 versus the prefix scan, bit-identical; parity with dense `attend()` better than 1.2e-7 |
-| `qwen4_qsa.cu` | `qsa_store_raw_f16`, `qsa_query_f16`, `qsa_pool_f16`, `qsa_score_f16`, `qsa_select_device` | raw key store, query norm and RoPE, 4-token mean pool, rectified head score, top-512 MSD radix select | select 81 us at 32768 blocks (reported; no written log in this folder); an earlier 323 us is recorded |
-| `qwen4_ple_block.cu` | `ple_norm`, `ple_gate`, `ple_conv`, `ple_add`, `ple_postops_normgate` | grouped RMS, gate, 4-tap dilation-3 conv, the add and the ring write in two launches | PENDING; the page read is 197 us cold |
-| `qwen4_shexp.cu` | `shexp_fused` | the shared expert in one launch at a decode window | PENDING |
-| `qwen4_hc.cu` | `hc_norm`, `hc_pre`, `hc_mean`, `hc_combine`, `hc_read_fused`, `hc_combine_norm` | four-stream RMS, SiLU, inject, the mean, `X + b*h` | PENDING |
-| `qwen4_gdn.cu` | `gdn_fused` | conv4 and SiLU, delta rule, `sigmoid(z)` gate in one launch | 2.41 / 2.56 / 1.66 / 1.18 / 1.16 / 0.80 / 0.66x at n = 1, 2, 4, 8, 16, 32, 64; +3.0% decode at ctx 4096 |
-| `qwen4_mtp.cu` | `mtp_pack` | interleaves the normed token embedding and one normed HC stream into `eh_proj`'s rows | PENDING |
+| `attention/qwen4_attend_mask.cu` | `attend_mask_q4`, `attend_mask_q8` | dense attention restricted to the selected blocks plus the trailing block; the walk visits each selected block's 4 tokens as an ascending range | 2.0 ms a row at 131072, 13.5x at 32768 and 2.5x at 4096 versus the prefix scan, bit-identical; parity with dense `attend()` better than 1.2e-7 |
+| `attention/qwen4_qsa.cu` | `qsa_store_raw_f16`, `qsa_query_f16`, `qsa_pool_f16`, `qsa_score_f16`, `qsa_select_device` | raw key store, query norm and RoPE, 4-token mean pool, rectified head score, top-512 MSD radix select | select 81 us at 32768 blocks (reported; no written log in this folder); an earlier 323 us is recorded |
+| `ple/qwen4_ple_block.cu` | `ple_norm`, `ple_gate`, `ple_conv`, `ple_add`, `ple_postops_normgate` | grouped RMS, gate, 4-tap dilation-3 conv, the add and the ring write in two launches | PENDING; the page read is 197 us cold |
+| `experts/qwen4_shexp.cu` | `shexp_fused` | the shared expert in one launch at a decode window | PENDING |
+| `hyper_connections/qwen4_hc.cu` | `hc_norm`, `hc_pre`, `hc_mean`, `hc_combine`, `hc_read_fused`, `hc_combine_norm` | four-stream RMS, SiLU, inject, the mean, `X + b*h` | PENDING |
+| `gdn/qwen4_gdn.cu` | `gdn_fused` | conv4 and SiLU, delta rule, `sigmoid(z)` gate in one launch | 2.41 / 2.56 / 1.66 / 1.18 / 1.16 / 0.80 / 0.66x at n = 1, 2, 4, 8, 16, 32, 64; +3.0% decode at ctx 4096 |
+| `drafter/qwen4_mtp.cu` | `mtp_pack` | interleaves the normed token embedding and one normed HC stream into `eh_proj`'s rows | PENDING |
 
-`qwen4_gdn.cu` is live for n = 1..8; the chain runs above that
+`gdn/qwen4_gdn.cu` is live for n = 1..8; the chain runs above that
 (`gdn_use_fused(n) = n <= 8`). The indexer has a host oracle (`qsa_select` in
-`qwen4_qsa.cpp`) and a device path (`qsa_select_device` in `qwen4_qsa.cu`);
+`attention/qwen4_qsa.cpp`) and a device path (`qsa_select_device` in
+`attention/qwen4_qsa.cu`);
 `qwen4_qsa_gpu_test` asserts they return the same set in the same order. Scoring
 is batched; only selection is per row.
 
@@ -234,7 +235,8 @@ PENDING, with no number to quote:
 - A run at 131072 tokens: configured and sized, never run.
 - Prefill at 131072. The 12,270-token read is measured; the 131072 read is not.
 - True kernel-busy time inside the PLE per-token loop (CUPTI or Nsight).
-- Per-kernel cost for `qwen4_hc`, `qwen4_ple_block`, `qwen4_mtp`, and the
+- Per-kernel cost for `hyper_connections/qwen4_hc`, `ple/qwen4_ple_block`,
+  `drafter/qwen4_mtp`, and the
   indexer inside a verify window.
 - MTP identity: the drafter still changes the trunk answer when enabled.
 - PCIe upload, and the gap to the 23.4 ms DRAM floor.

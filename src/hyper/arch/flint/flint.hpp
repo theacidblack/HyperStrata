@@ -1,4 +1,4 @@
-// src/hyper/flint.hpp - RecursiveSI's Flint (llama.cpp architecture "flint"): 40B-A2.5B.
+// src/hyper/arch/flint/flint.hpp
 //
 // One residual stream and attention in every layer, with normed queries and keys and a learned sink a head: a
 // logit of its own in each softmax that weighs no value.  Three layers in four attend only the last tokens (a
@@ -7,7 +7,7 @@
 // sigmoid gates beside an ungated shared expert.  The output matrix is a tensor of its own.
 #pragma once
 
-#include "engine.hpp"
+#include "runtime/engine.hpp"
 
 namespace strata::poly {
 

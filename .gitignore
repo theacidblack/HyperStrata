@@ -26,6 +26,9 @@ __pycache__/
 *.occ1
 td.log
 
+# Per-engine local issue lists: working notes, never shipped.
+/src/hyper/arch/*/TODO.md
+
 # created by setup.py on the user's machine
 /.venv/
 venv/

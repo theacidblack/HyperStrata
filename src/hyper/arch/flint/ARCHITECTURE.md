@@ -5,15 +5,15 @@ benchmarks and its status belong to [the model page](../../../../docs/models/fli
 Options and memory placement belong to [ENGINE.md](../../../../docs/ENGINE.md).
 Container rules are in [AGENTS.md](AGENTS.md).
 
-Paths below without a directory are in this folder. `kernels.cu`, `fwht.cu`,
-`mmq*.cu`, `fattn.cu` and the `gdn_mma*` files are copies of shared primitives;
+Paths below are relative to this folder. `kernels/kernels.cu`, `kernels/fwht.cu`,
+`kernels/mmq*.cu` and the `kernels/gdn_mma*` files are copies of shared primitives;
 in the current milestone the parent compiles each once in `strata_poly_engine`
 and `strata_poly_mmq`, and this folder's `CMakeLists.txt` compiles no `.cu`.
 
 ## 1. Where it sits
 
 The unit is `strata::poly::Flint` (`flint.hpp`). The host selects it from the
-GGUF arch string `flint` through the one registry row (`engine.cpp`, the
+GGUF arch string `flint` through the one registry row (`runtime/engine.cpp`, the
 `Family`/`FamilyDesc` table; in this copy that table holds `kFlint` only).
 
 The virtual set this unit overrides:
@@ -89,16 +89,16 @@ Scratch holds `rows_` rows:
 
 | function | defined in | used for |
 | --- | --- | --- |
-| `head_norm_rope` | `kernels.cu` | per-head RMS norm, rope, optional Hadamard |
-| `store_f16_at` | `kernels.cu` | fp16 cache store, window ring, graph path |
-| `store_q8_at`, `store_q4_at` | `kernels.cu` | q8_0 / q4_0 store with scales |
-| `attend` | `kernels.cu` | attention for a few tokens, decode |
-| `attend_batch` | `kernels.cu` | attention for a prompt batch |
-| `fwht_rows` | `fwht.cu` | the output-side Hadamard under `--kv-rotate` |
-| `route_rows` | `kernels.cu` | the card-side router, with the layer bias |
+| `head_norm_rope` | `kernels/kernels.cu` | per-head RMS norm, rope, optional Hadamard |
+| `store_f16_at` | `kernels/kernels.cu` | fp16 cache store, window ring, graph path |
+| `store_q8_at`, `store_q4_at` | `kernels/kernels.cu` | q8_0 / q4_0 store with scales |
+| `attend` | `kernels/kernels.cu` | attention for a few tokens, decode |
+| `attend_batch` | `kernels/kernels.cu` | attention for a prompt batch |
+| `fwht_rows` | `kernels/fwht.cu` | the output-side Hadamard under `--kv-rotate` |
+| `route_rows` | `kernels/kernels.cu` | the card-side router, with the layer bias |
 | `native_add_rms_norm_q8_1` | `src/kernels/cuda/native_mmvq.cu` | fused residual add, norm and q8_1 |
-| `rms_norm`, `swiglu_clamp`, `axpy` | `kernels.cu` | output norm, SwiGLU, residual |
-| `Engine::lin` | `engine.cpp` | every weight-times-row product |
+| `rms_norm`, `swiglu_clamp`, `axpy` | `kernels/kernels.cu` | output norm, SwiGLU, residual |
+| `Engine::lin` | `runtime/engine.cpp` | every weight-times-row product |
 
 The routed-expert machinery (`moe_router`, `moe`, `moe_rows`, the CPU path,
 staging) is shared and reached through `route`, `route_card` and `moe_shared`.
@@ -152,7 +152,7 @@ Shipped host settings that shape a Flint run: `--window 1`, `--draft off`,
 `--vram-reserve-mib auto`, `--threads auto`, `--ram-experts-mib -1`, `--ngram on`
 with 7 guesses. Sampling lives in the config's `sampling` block.
 
-`flint.cpp` and `flint.hpp` read no environment variable. Shared code that can
+`model/flint.cpp` and `flint.hpp` read no environment variable. Shared code that can
 still affect a Flint run: the `STRATA_STAGE_INFO`, `STRATA_STAGE_LOG` and
 `STRATA_STAGE_GROUP_MAX` staging knobs, `STRATA_POLY_STAGED_TILES`,
 `STRATA_FREEZE_EXPERTS`, `STRATA_POLICY_STATS` and `STRATA_CARD_ROUTING`. All are

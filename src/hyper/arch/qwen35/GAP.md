@@ -1,7 +1,7 @@
 # qwen35 GAP audit
 
 Read-only audit of `dev\src\hyper\arch\qwen35\`. No build, no git, no server.
-Scope: the 66 root engine files, the six container docs.
+Scope: the 76 code files in the module tree, the docs beside them.
 
 Format: P0 blocks a build, P1 blocks a serve (or a one-family build), P2 cleanup.
 Size: S = under an hour, M = a day, L = multi-day. Status says what the trim
@@ -38,11 +38,11 @@ changed; nothing was re-verified by a build.
 | --- | --- | --- | --- | --- | --- |
 | P2-1 | `AGENTS.md` said the code had not moved. | fixed | rewritten for the trimmed folder. | none | - |
 | P2-2 | `ARCHITECTURE.md` repeated the move claim. | fixed | rewritten; paths are relative to this folder. | none | - |
-| P2-3 | `FILES.md` root count was stale. | fixed | now 74 files: 66 sources, 7 docs, `CMakeLists.txt`. | none | - |
+| P2-3 | `FILES.md` root count was stale. | fixed | now 86 files: 76 code, 8 docs, `BUILD.txt`, `CMakeLists.txt`, in the module tree. | none | - |
 | P2-4 | `FILES.md` deps inventory omitted `src\ngram`. | closed | deps/ snapshot deleted from the container | - | - |
 | P2-5 | `README.md` described a build that did not exist. | fixed | says the `CMakeLists.txt` is inert and the parent still builds the flat tree. | none | - |
 | P2-6 | 49 other-unit files sat at the root. | fixed | the Flint, Inkling 2 and Qwen4 files are deleted; the unit files remain. | none | - |
-| P2-7 | 28 tests and benches at the root, none Qwen-only. | open by design | 23 remain; the unit's four GDN/arena tests plus the shared checks. | Keep; the shared tests guard shared primitives. | - |
+| P2-7 | 28 tests and benches sat at the root, none Qwen-only. | open by design | 23 remain under `tests/`; the unit's four GDN/arena tests plus the shared checks. | Keep; the shared tests guard shared primitives. | - |
 | P2-8 | `deps\src` carries test `main(` definitions. | closed | deps/ snapshot deleted from the container | - | M |
 
 ## What the trim settled

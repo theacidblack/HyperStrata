@@ -8,46 +8,58 @@ later built on its own.
 Qwen4-35B-A3B is the primary model of the project (owner order, 2026-12-04).
 
 The parent build compiles this folder through the generated wrappers in
-`src/hyper/shell/gen/qwen4/`. The `CMakeLists.txt` here is not added by the
-parent; the wrapper route is the build entry.
+`src/hyper/shell/gen/qwen4/`. `BUILD.txt` is the authoritative source list; the
+`CMakeLists.txt` here is not added by the parent.
 
 ## Counts, from a listing on 2026-12-07
 
 | item | count |
 | --- | ---: |
-| engine files, own unit | 35 |
-| engine files, shared | 62 |
-| of the 97 above, tests and benches (4 own, 22 shared) | 26 |
-| documents | 7 |
-| `CMakeLists.txt` | 1 |
-| files at the folder root | 105 |
+| files total | 113 |
+| source and document files (excluding the two build files) | 111 |
+| compiled sources | 33 |
+| headers | 43 |
+| test/bench copies | 26 |
+| Markdown documents | 9 |
+| `BUILD.txt`, `CMakeLists.txt` | 2 |
+
+The 33 compiled sources are 16 C++ and 17 CUDA. The 26 test/bench copies are 10
+live, 14 dead copies of `src/hyper/*` tests, and 2 orphans with no target.
 
 ## Layout
 
 | path | what |
 | --- | --- |
-| `qwen4.cpp`, `qwen4.hpp` | the unit: loader, geometry, trunk, output rows |
-| `qwen4_layout.hpp`, `qwen4_math.hpp` | shape tables and the delta-net host rule |
-| `qwen4_hc*`, `qwen4_hc2*` | hyper-connection kernels |
-| `qwen4_ple*` | the PLE n-gram reader and its batched block |
-| `qwen4_qsa*` | the QSA indexer |
-| `qwen4_attend_mask*`, `qwen4_attend_flash*` | sparse and tiled attention |
-| `qwen4_gdn*` | the fused GDN step |
-| `qwen4_mtp*`, `qwen4_replay.hpp`, `qwen4_shexp*`, `qwen4_profile*` | block 40, replay, shared expert, profiler |
-| root `*.cpp`, `*.hpp`, `*.cu`, `*.cuh` | the 62 shared engine files |
-| `CMakeLists.txt` | one static library, `hs_qwen4_unit`; not added by the parent |
-| `AGENTS.md`, `ARCHITECTURE.md`, `BENCH.md`, `FILES.md`, `GAP.md`, `ISOLATION.md`, `README.md` | the notes |
+| `qwen4.hpp` | the unit's interface; stays at the engine root |
+| `runtime/` | host: entry point, engine, runtime state, dev metrics, CLI and policy headers |
+| `model/` | the unit: loader, geometry, trunk, layout, math, replay, profiler |
+| `hyper_connections/` | the two hyper-connection passes |
+| `ple/` | the PLE n-gram reader and its batched block |
+| `attention/` | the QSA indexer, the sparse mask and tiled attention |
+| `gdn/` | the fused GDN step |
+| `experts/` | the CPU expert path, staging, the shared expert |
+| `drafter/` | MTP packing, guesses, the draft and suffix drafter |
+| `kernels/` | kernels, FWHT, MMQ, native MMVQ, fused GR, GDN MMA headers |
+| `cache/` | the conversation store, spill and cache policy |
+| `platform/` | device, GPU lane and memory |
+| `vision/` | the image encoder and its registry |
+| `tests/model/`, `tests/kernels/`, `tests/host/`, `tests/tools/` | the 26 test, bench and parity files |
+| `BUILD.txt` | the 33 compiled sources, in wrapper order |
+| `CMakeLists.txt` | a partial manual target; not added by the parent |
 
 ## What the unit owns
 
-- the loader, geometry, trunk loop and output rows (`qwen4.cpp`, `qwen4.hpp`);
-- shape refusals (`qwen4_layout.hpp`) and the GDN host rule (`qwen4_math.hpp`);
+- the loader, geometry, trunk loop and output rows (`model/qwen4.cpp`, `qwen4.hpp`);
+- shape refusals (`model/qwen4_layout.hpp`) and the GDN host rule
+  (`model/qwen4_math.hpp`);
 - hyper-connections, PLE reader and block, QSA indexer, sparse and tiled
   attention, the fused GDN step, MTP packaging, the shared-expert kernel and the
   profiler;
 - block 40, the MTP block, which is not a trunk layer;
-- the four qwen4 tests (`qwen4_gdn_test.cu`, `qwen4_attend_mask_test.cu`,
-  `qwen4_attend_flash_test.cu`, `qwen4_kv_fmt_test.cu`).
+- the four Qwen4 tests (`tests/model/qwen4_gdn_test.cu`,
+  `tests/model/qwen4_attend_mask_test.cu`,
+  `tests/model/qwen4_attend_flash_test.cu`,
+  `tests/model/qwen4_kv_fmt_test.cu`).
 
 ## What was removed
 
@@ -60,20 +72,19 @@ only the `qwen4exp` row, and `main.cpp` opens as a Qwen4 engine.
 
 ## What stays shared
 
-- 62 shared engine files, copied from `src/hyper/`: `engine.cpp`,
-  `engine.hpp`, `main.cpp`, `kernels.cu`, `fwht.cu`, `mmq*`, `fattn*`,
-  `cpu_experts`, `spill`, `vision*`, `dev_*`, the policy headers, `runtime.hpp`,
-  `conversations.hpp`, `stage_*`, `gdn_mma*`, and the shared tests and benches.
-- The parent compiles the shared kernels once in this milestone: `kernels.cu`
-  and `fwht.cu` in `strata_poly_engine`; `mmq.cu`, `mmq_nvfp4*.cu` and
-  `fattn.cu` in `strata_poly_mmq`. This folder's `CMakeLists.txt` lists copies
-  of them, so one copy has to be dropped at wire-in time (GAP P2-4).
-- `fattn.hpp` and `mmq.hpp` here are forwarding stubs to the shared headers in `src/hyper/`; they
-  carry no declarations.
+The engine host and the shared helpers were copied from `src/hyper/` into this
+container, one responsibility per file: `runtime/engine.*`, `runtime/main.cpp`,
+`kernels/kernels.cu`, `kernels/fwht.cu`, the `kernels/mmq*` files,
+`experts/cpu_experts.*`, `cache/spill.*`, `vision/*`, `runtime/dev_*`, the policy
+headers, `runtime/runtime.hpp`, `cache/conversations.hpp`, `experts/stage_*`,
+`kernels/gdn_mma*`, and the shared test and bench copies.
+
+There is no `fattn*` file in this folder. `kernels/mmq.hpp` is the full MMQ
+facade, not a forwarding stub.
 
 ## Pending
 
-- The unit has no wired build: `hs_qwen4_unit` is not added by
+- The unit has no wired build: `hs_qwen4_unit` is not added by the parent's
   `CMakeLists.txt`, and a standalone configure must first define the
   `strata_*` and ggml targets it links.
 - The include paths in `CMakeLists.txt` take llama.cpp from
@@ -82,6 +93,6 @@ only the `qwen4exp` row, and `main.cpp` opens as a Qwen4 engine.
 - `src/core/conversation_*.cpp` are not compiled by the unit target.
 - The family row grants q8_0 and fp16 KV while the workspace record says Qwen4
   runs q4_0 only; unresolved without a run.
-- `vision.cpp` no longer carries the `inkling2v` projector branch, and
-  `engine.hpp` names `STRATA_STAGE_INFO`, not `INKLING2_STAGE_INFO`.
+- `vision/vision.cpp` no longer carries the `inkling2v` projector branch, and
+  `runtime/engine.hpp` names `STRATA_STAGE_INFO`, not `INKLING2_STAGE_INFO`.
 - `BENCH.md` has no binary or commit for this unit yet.

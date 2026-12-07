@@ -1,0 +1,351 @@
+// src/hyper/arch/qwen4/hyper_connections/qwen4_hc.hpp - Qwen4's four-stream hyper-connection ("gated residual"), inside the Qwen4 unit.
+//
+// The math is from RAW/plan/qwen4-2026-12-04/R-B-HC.md and llama.cpp src/models/qwen4exp.cpp
+// build_hc_mix/build_hc_combine.  This is the unit's own code; it does not call the inherited 2560-wide
+// gated-residual kernels (owner decision 2026-12-04).
+//
+//   Xh[s,:] = RMS_2048(X[s,:]) * gamma[s,:]       gamma is stored FOLDED (1 + w); use it as-is
+//   u       = W_down @ Xh                          rows 0..255 of hc_*_down_inject
+//   lo      = silu(u / hc)                         the /hc is INSIDE the silu
+//   G[s,:]  = sigmoid(W_up @ lo)
+//   h0      = (1/hc) * sum_s G[s,:] * Xh[s,:]       mean over streams, not a sum
+//   b[s]    = 2 * sigmoid(W_inj[s] @ Xh / hc)      rows 256..259 of hc_*_down_inject
+//   X'[s,:] = X[s,:] + b[s] * h                    h is the branch output
+//
+// The final mixer is the same read with no inject and no write-back; the model has no output_norm.
+//
+// At decode row counts the read above is five launches (norm, down lin, epilogues, up lin, mean) and the
+// write-back plus the next norm is two, about 480 launches a token over 40 blocks.  This file therefore also
+// declares a fused read, hc_read_fused (norm, down, epilogues and the up GEMV folded into the mean, one launch
+// a row), and hc_combine_norm (write-back and norm, one launch a (row, stream)).  The five-call path stays and
+// is still what prefill calls.
+//
+// Provenance: the fused shape follows the reference engines' hc_fused idea, reimplemented here.  No code was
+// copied; the arithmetic is the five-call sequence's, in its order.
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace strata::poly::qwen4 {
+
+#if defined(__CUDACC__)
+#define QWEN4_HC_HD __host__ __device__
+#else
+#define QWEN4_HC_HD
+#endif
+
+/// 1 / RMS over one stream of n values.  The sum of squares is fp32.
+QWEN4_HC_HD inline float hc_rms_inv(float sumsq, int n, float eps) {
+    return 1.f / sqrtf(sumsq / (float) n + eps);
+}
+
+/// silu(u / hc): the division is inside the activation.
+QWEN4_HC_HD inline float hc_silu_scaled(float u, int hc) {
+    const float z = u / (float) hc;
+    return z / (1.f + expf(-z));
+}
+
+/// 2 * sigmoid(z / hc), the per-stream scatter weight centred on 1.
+QWEN4_HC_HD inline float hc_inject_weight(float z, int hc) {
+    return 2.f / (1.f + expf(-z / (float) hc));
+}
+
+/// Add one stream's contribution (1/hc) * sigmoid(gate) * xh to the branch input.
+QWEN4_HC_HD inline float hc_gate_mean_add(float acc, float gate, float xh, int hc) {
+    return acc + (1.f / (float) hc) * (1.f / (1.f + expf(-gate))) * xh;
+}
+
+/// One channel of the write-back.
+QWEN4_HC_HD inline float hc_apply(float x, float h, float b) { return x + b * h; }
+
+void hc_norm(const float* x, const float* gamma, float* xh, int hc, int e, int rows, float eps, void* stream);
+/// u has `stride` values a row; the first lr are the down projection.  b (may be null) is the inject.
+void hc_pre(const float* u, float* lo, float* b, int hc, int lr, int stride, int rows, void* stream);
+void hc_mean(const float* gate, const float* xh, float* h0, int hc, int e, int rows, void* stream);
+void hc_combine(float* r, const float* h, const float* b, int hc, int e, int rows, void* stream);
+
+/// The whole read in one launch, for decode row counts.  Arithmetic identical to hc_norm, the down lin, hc_pre,
+/// the up lin and hc_mean, in that order; hc_norm's reduction order is kept, so xh is its result bit for bit.
+/// down_q8 is lr_stored x (hc*e) values, up_q8 is (hc*e) x lr values, both Q8_0 blocks (32 values: one fp16 scale
+/// then 32 int8 codes, 34 bytes).  lr = lr_stored - hc.  b may be null (the final mixer).  rows <= 0, or a shape
+/// whose d = hc*e or lr is not whole Q8_0 blocks, is a no-op.  One block a row, 256 threads, shared memory of
+/// (hc*e + lr_stored + lr) floats: rows 1..8, hc 4, e 2048, lr 256 is 34832 bytes, the shape this path is for.
+void hc_read_fused(const float* resid, const float* gamma, const void* down_q8, const void* up_q8, float* xh,
+                   float* b, float* h0, int hc, int e, int lr_stored, int rows, float eps, void* stream);
+
+/// The write-back and the next layer's read in one launch, one block a (row, stream).  Arithmetic identical to
+/// hc_combine followed by hc_norm, with the norm reading the written r and hc_norm_kernel's reduction order, so
+/// xh is the same answer and r is read and written once.  b may be null (a plain residual add, b = 1).
+void hc_combine_norm(float* r, const float* h, const float* b, const float* gamma, float* xh, int hc, int e,
+                     int rows, float eps, void* stream);
+
+/// hc_mean plus the Q8_1 image of h0, in one launch: hc_mean_kernel's gated mean (same grid of one block a (row,
+/// 256-channel group), same per-channel sum, so h0 is its answer bit for bit), then native_quantize_q8_1's flat
+/// rows*e block layout over h0.  Each 256-channel group is eight whole 32-blocks, so a warp writes one block with
+/// the same arithmetic hc_norm_q8 already uses.  e must be a whole 32-blocks and h0_q8 non-null; otherwise this is a
+/// no-op (nothing is written) and the caller keeps the two-launch path.
+void hc_mean_q8(const float* gate, const float* xh, float* h0, void* h0_q8, int hc, int e, int rows, void* stream);
+
+/// hc_combine_norm plus the Q8_1 image of xh, in one launch: hc_combine_norm_kernel's write-back and grouped RMS
+/// (same block a (row, stream), same tree, so xh and r are that kernel's bit for bit), then the flat rows*(hc*e)
+/// Q8_1 image that hc_norm_q8 writes.  Returns false without launching when e is not a whole 32-blocks or xh_q8 is
+/// null, so every output is untouched and the caller keeps the plain path.
+bool hc_combine_norm_q8(float* r, const float* h, const float* b, const float* gamma, float* xh, void* xh_q8,
+                        int hc, int e, int rows, float eps, void* stream);
+
+/// The Q8_1 block the engine's lin() quantizes an activation into: one fp16 scale, one fp16 sum, 32 int8 codes.
+constexpr int kHcQ8_1Bytes = 36;
+
+/// The decode fast path (n <= kHcFastRows).  The ordinary read hands the down lin() a float xh, so lin() runs
+/// native_quantize_q8_1 on it (a launch) before its GEMV; the up lin() does the same to lo.  These two kernels
+/// already hold xh and lo, so they also write that Q8_1 image, and lin() is then called with its xq pointed at
+/// it: a mix is six launches instead of eight, and the two products read exactly the bytes the ordinary path
+/// would have made.  The block is native_quantize_q8_1's arithmetic bit for bit (warp a 32-block, the same XOR
+/// max and sum, d = amax / 127 kept finite, the same roundf codes and fp16 scale/sum), so xh, b, lo and h0 are
+/// the old path's.  e and lr must be whole 32-blocks and lr <= 256; a shape that is not, or a null q8 buffer,
+/// returns false and leaves every output untouched, so the caller keeps the two-launch path.
+/// STRATA_QWEN4_HC_FAST=0 is the control arm (read once, in hc_fast_enabled()).
+constexpr int kHcFastRows = 8;
+bool hc_fast_enabled();
+bool hc_norm_q8(const float* x, const float* gamma, float* xh, void* xh_q8, int hc, int e, int rows, float eps,
+                void* stream);
+bool hc_pre_q8(const float* u, float* lo, float* b, void* lo_q8, int hc, int lr, int stride, int rows,
+               void* stream);
+
+#ifndef __CUDACC__
+/// A host reference of one module over explicit arrays, for the numeric test.  Not used by the engine.
+/// Layouts: x, gamma, xh are [hc, e]; down is [lr, hc*e]; up is [hc*e, lr]; inject is [hc, hc*e].
+inline void hc_mix_ref(const float* x, const float* gamma, const float* down, const float* up,
+                       const float* inject, int hc, int e, int lr, float eps, float* xh, float* h0,
+                       float* b) {
+    const int d = hc * e;
+    for (int s = 0; s < hc; ++s) {
+        float ss = 0.f;
+        for (int i = 0; i < e; ++i) ss += x[s * e + i] * x[s * e + i];
+        const float inv = hc_rms_inv(ss, e, eps);
+        for (int i = 0; i < e; ++i) xh[s * e + i] = x[s * e + i] * inv * gamma[s * e + i];
+    }
+    float lo[256];   // the test keeps lr <= 256
+    for (int k = 0; k < lr; ++k) {
+        float u = 0.f;
+        for (int i = 0; i < d; ++i) u += down[k * d + i] * xh[i];
+        lo[k] = hc_silu_scaled(u, hc);
+    }
+    for (int i = 0; i < e; ++i) {
+        float acc = 0.f;
+        for (int s = 0; s < hc; ++s) {
+            float g = 0.f;
+            for (int k = 0; k < lr; ++k) g += up[(s * e + i) * lr + k] * lo[k];
+            acc = hc_gate_mean_add(acc, g, xh[s * e + i], hc);
+        }
+        h0[i] = acc;
+    }
+    if (b) {
+        for (int s = 0; s < hc; ++s) {
+            float z = 0.f;
+            for (int i = 0; i < d; ++i) z += inject[s * d + i] * xh[i];
+            b[s] = hc_inject_weight(z, hc);
+        }
+    }
+}
+
+/// Exact fp16 bits -> f32, including the subnormals (a Q8_0 scale may land there).  Host twin of the device read.
+inline float hc_f16_to_f32(unsigned short h) {
+    const std::uint32_t sign = (std::uint32_t) (h & 0x8000u) << 16;
+    const std::uint32_t ex = (h >> 10) & 0x1Fu;
+    const std::uint32_t man = h & 0x3FFu;
+    std::uint32_t out;
+    if (ex == 0) {
+        if (man == 0) {
+            out = sign;
+        } else {
+            std::uint32_t m = man;
+            int s = 0;
+            while ((m & 0x400u) == 0) {
+                m <<= 1;
+                ++s;
+            }
+            out = sign | ((std::uint32_t) (113 - s) << 23) | ((m & 0x3FFu) << 13);
+        }
+    } else if (ex == 31) {
+        out = sign | 0x7F800000u | (man << 13);
+    } else {
+        out = sign | ((ex - 15 + 127) << 23) | (man << 13);
+    }
+    float f;
+    std::memcpy(&f, &out, 4);
+    return f;
+}
+
+/// One Q8_0 row of n values to floats: a block is one fp16 scale then 32 int8 codes, and value j is q[j] * d.
+/// This is the unit's Q8_0 reader's arithmetic (qwen4_ple.cpp, ple_dequant_row / kPleQ8_0), on the same 34-byte
+/// block; the test writes Q8_0 bytes and reads them back through it, so the fused reference is fed weights by
+/// the engine's own convention.
+inline void hc_q8_0_row_to_float(const void* row, int n, float* out) {
+    const unsigned char* p = (const unsigned char*) row;
+    for (int b = 0; b < n / 32; ++b) {
+        const unsigned char* blk = p + (std::size_t) b * 34;
+        const float d = hc_f16_to_f32((unsigned short) (blk[0] | ((unsigned short) blk[1] << 8)));
+        const signed char* q = (const signed char*) (blk + 2);
+        for (int j = 0; j < 32; ++j) out[b * 32 + j] = (float) q[j] * d;
+    }
+}
+
+/// The host reference of hc_read_fused, over dequantised weights.  down is lr_stored x (hc*e) rows of the merged
+/// down/inject matrix, up is (hc*e) x lr, both as hc_q8_0_row_to_float leaves them.  b may be null.  Same phase
+/// order and the same inline primitives as the kernel, so the two are twins.
+inline void hc_read_fused_ref(const float* resid, const float* gamma, const float* down, const float* up, int hc,
+                              int e, int lr_stored, int rows, float eps, float* xh, float* b, float* h0) {
+    const int d = hc * e;
+    const int lr = lr_stored - hc;
+    for (int t = 0; t < rows; ++t) {
+        const float* x = resid + (std::size_t) t * d;
+        float* xs = xh + (std::size_t) t * d;
+        for (int s = 0; s < hc; ++s) {
+            float ss = 0.f;
+            for (int i = 0; i < e; ++i) ss += x[s * e + i] * x[s * e + i];
+            const float inv = hc_rms_inv(ss, e, eps);
+            for (int i = 0; i < e; ++i) xs[s * e + i] = x[s * e + i] * inv * gamma[s * e + i];
+        }
+        float u[260];   // the test keeps lr_stored <= 260
+        float lo[256];  // and lr <= 256
+        for (int k = 0; k < lr_stored; ++k) {
+            float acc = 0.f;
+            for (int i = 0; i < d; ++i) acc += down[k * d + i] * xs[i];
+            u[k] = acc;
+        }
+        for (int k = 0; k < lr; ++k) lo[k] = hc_silu_scaled(u[k], hc);
+        if (b) {
+            for (int s = 0; s < hc; ++s) b[(std::size_t) t * hc + s] = hc_inject_weight(u[lr + s], hc);
+        }
+        for (int i = 0; i < e; ++i) {
+            float acc = 0.f;
+            for (int s = 0; s < hc; ++s) {
+                float g = 0.f;
+                for (int k = 0; k < lr; ++k) g += up[(s * e + i) * lr + k] * lo[k];
+                acc = hc_gate_mean_add(acc, g, xs[s * e + i], hc);
+            }
+            h0[(std::size_t) t * e + i] = acc;
+        }
+    }
+}
+
+/// The host reference of hc_combine_norm: r = hc_apply(r, h, b), then the grouped RMS into xh.  b may be null.
+inline void hc_combine_norm_ref(float* r, const float* h, const float* b, const float* gamma, int hc, int e,
+                                int rows, float eps, float* xh) {
+    for (int t = 0; t < rows; ++t) {
+        for (int s = 0; s < hc; ++s) {
+            float* rs = r + ((std::size_t) t * hc + s) * e;
+            const float* hs = h + (std::size_t) t * e;
+            const float bs = b ? b[t * hc + s] : 1.f;
+            float ss = 0.f;
+            for (int i = 0; i < e; ++i) {
+                rs[i] = hc_apply(rs[i], hs[i], bs);
+                ss += rs[i] * rs[i];
+            }
+            const float inv = hc_rms_inv(ss, e, eps);
+            float* out = xh + ((std::size_t) t * hc + s) * e;
+            for (int i = 0; i < e; ++i) out[i] = rs[i] * inv * gamma[s * e + i];
+        }
+    }
+}
+
+/// f32 -> fp16 bits, round to nearest even, the rule __float2half uses.  Host twin of the fast path's scale and
+/// sum store; only the test reads it.
+inline std::uint16_t hc_f32_to_f16_bits(float f) {
+    std::uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const std::uint32_t sign = (x >> 16) & 0x8000u;
+    const std::uint32_t exp32 = (x >> 23) & 0xFFu;
+    std::uint32_t mant = x & 0x7FFFFFu;
+    if (exp32 == 0xFFu) return (std::uint16_t) (sign | 0x7C00u | (mant ? 0x200u : 0u));
+    const int e = (int) exp32 - 127 + 15;
+    if (e >= 31) return (std::uint16_t) (sign | 0x7C00u);
+    if (e <= 0) {
+        if (e < -10) return (std::uint16_t) sign;
+        mant |= 0x800000u;
+        const int shift = 14 - e;
+        std::uint32_t h = mant >> shift;
+        const std::uint32_t rem = mant & ((1u << shift) - 1u);
+        const std::uint32_t halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (h & 1u))) ++h;
+        return (std::uint16_t) (sign | h);
+    }
+    std::uint32_t h = ((std::uint32_t) e << 10) | (mant >> 13);
+    const std::uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;   // a carry rolls into the exponent, as it should
+    return (std::uint16_t) (sign | h);
+}
+
+/// A row of n (a whole number of 32-blocks) to Q8_1: one fp16 scale, one fp16 sum, then 32 signed codes.  The
+/// canonical image the engine's native_quantize_q8_1 makes, so the fast path's bytes can be compared to it.
+inline void hc_q8_1_encode_ref(const float* x, int n, unsigned char* out) {
+    for (int b = 0; b < n / 32; ++b) {
+        const float* src = x + (std::size_t) b * 32;
+        float mx = 0.f, sum = 0.f;
+        for (int j = 0; j < 32; ++j) {
+            mx = std::max(mx, std::fabs(src[j]));
+            sum += src[j];
+        }
+        const float d = mx / 127.f;
+        const std::uint16_t dh = hc_f32_to_f16_bits(d);
+        const std::uint16_t sh = hc_f32_to_f16_bits(sum);
+        unsigned char* blk = out + (std::size_t) b * kHcQ8_1Bytes;
+        blk[0] = (unsigned char) (dh & 0xFFu);
+        blk[1] = (unsigned char) (dh >> 8);
+        blk[2] = (unsigned char) (sh & 0xFFu);
+        blk[3] = (unsigned char) (sh >> 8);
+        for (int j = 0; j < 32; ++j) {
+            int q = d > 0.f ? (int) std::lround(src[j] / d) : 0;
+            q = std::max(-127, std::min(127, q));
+            blk[4 + j] = (unsigned char) (signed char) q;
+        }
+    }
+}
+
+/// A Q8_1 row back to floats: code * (the block's stored fp16 scale).  What the GEMV's integer dot multiplies.
+inline void hc_q8_1_decode_ref(const unsigned char* row, int n, float* out) {
+    for (int b = 0; b < n / 32; ++b) {
+        const unsigned char* blk = row + (std::size_t) b * kHcQ8_1Bytes;
+        const float d = hc_f16_to_f32((unsigned short) (blk[0] | ((unsigned short) blk[1] << 8)));
+        const signed char* q = (const signed char*) (blk + 4);
+        for (int j = 0; j < 32; ++j) out[(std::size_t) b * 32 + j] = (float) q[j] * d;
+    }
+}
+
+/// Host twin of hc_norm_q8: the grouped RMS into xh, then the Q8_1 image of every (row, stream) slice.
+inline void hc_norm_q8_ref(const float* x, const float* gamma, int hc, int e, int rows, float eps, float* xh,
+                           unsigned char* xh_q8) {
+    for (int t = 0; t < rows; ++t) {
+        const float* xr = x + (std::size_t) t * hc * e;
+        float* out = xh + (std::size_t) t * hc * e;
+        for (int s = 0; s < hc; ++s) {
+            float ss = 0.f;
+            for (int i = 0; i < e; ++i) ss += xr[s * e + i] * xr[s * e + i];
+            const float inv = hc_rms_inv(ss, e, eps);
+            for (int i = 0; i < e; ++i) out[s * e + i] = xr[s * e + i] * inv * gamma[s * e + i];
+        }
+        hc_q8_1_encode_ref(out, hc * e, xh_q8 + (std::size_t) t * (hc * e / 32) * kHcQ8_1Bytes);
+    }
+}
+
+/// Host twin of hc_pre_q8: the SiLU and inject epilogues, then the Q8_1 image of lo.
+inline void hc_pre_q8_ref(const float* u, float* lo, float* b, unsigned char* lo_q8, int hc, int lr, int stride,
+                          int rows) {
+    for (int t = 0; t < rows; ++t) {
+        const float* row = u + (std::size_t) t * stride;
+        float* lr_row = lo + (std::size_t) t * lr;
+        for (int k = 0; k < lr; ++k) lr_row[k] = hc_silu_scaled(row[k], hc);
+        if (b) {
+            for (int s = 0; s < hc; ++s) b[(std::size_t) t * hc + s] = hc_inject_weight(row[lr + s], hc);
+        }
+        hc_q8_1_encode_ref(lr_row, lr, lo_q8 + (std::size_t) t * (lr / 32) * kHcQ8_1Bytes);
+    }
+}
+#endif
+
+}  // namespace strata::poly::qwen4

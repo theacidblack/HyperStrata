@@ -51,6 +51,40 @@ The only shared compiled code is third-party: llama.cpp's `quantize.cu`, its MMQ
 instances and `ggml_cuda_host.cu`, and the GDN MMA adapter. The shell compiles the conversation
 store.
 
+## The container skeleton
+
+Every container uses the same skeleton, so a new family is a copy of it with its own model
+files, not a new layout. A module that means the same thing is always spelled the same way.
+
+    arch/<arch>/
+      <arch>.hpp        the unit's public face; the only source at the folder root
+      AGENTS.md ARCHITECTURE.md BENCH.md FILES.md GAP.md ISOLATION.md
+      PROVENANCE.md README.md TODO.md
+      BUILD.txt         the sources this engine compiles
+      CMakeLists.txt    the folder's own build description (inert to the parent)
+      runtime/          process entry, Engine frame, CLI, policy headers, telemetry
+      model/            the family unit: loader, geometry, trunk, family rules
+      kernels/          the CUDA primitives this engine compiles
+      platform/         device, GPU lane, host/device memory
+      tests/            every test, bench and parity tool
+
+The modules a model actually has keep fixed names too:
+
+      attention/        its own attention kernel, when it has one
+      experts/          routed experts, hints and staging
+      cache/            conversation store, spill, cache policy
+      drafter/          draft policy, drafter, guess rule
+      vision/           image encoder and its registry row
+
+Anything else is an engine-specific subsystem and gets one directory named after that
+subsystem (`hyper_connections/`, `ple/`, `gdn/`). There are no synonyms: `host/`, `frame/`,
+`matmul/`, `devlog/`, `conversation/` and `speculation/` do not name a place in this tree.
+Something that means runtime lives in `runtime/`.
+
+A new arch copies the skeleton, fills `model/`, adds the optional modules its model needs, and
+lists its sources in `BUILD.txt`. The parent build needs no new structure.
+`tests/prod/arch_container_test.py` enforces the skeleton.
+
 ## Shared files are a blast radius
 
 Duplication is allowed and often preferred. Two containers may hold near-identical copies of a

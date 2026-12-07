@@ -7,44 +7,61 @@ one binary; this copy was cut to one so the unit can be read, audited and later
 built on its own.
 
 The parent build compiles this folder through the generated wrappers in
-`src/hyper/shell/gen/inkling2/`. The `CMakeLists.txt` here is not added by the
-parent; the wrapper route is the build entry.
+`src/hyper/shell/gen/inkling2/`, one wrapper per source in `BUILD.txt`. The
+`CMakeLists.txt` here is a note and is not added by the parent; the wrapper route
+is the build entry.
 
 ## Counts, from a listing on 2026-12-07
 
 | item | count |
 | --- | ---: |
-| engine files, own unit | 5 |
-| engine files, shared | 62 |
-| of the 67 above, tests and benches (1 own, 22 shared) | 23 |
-| documents | 7 |
-| `CMakeLists.txt` | 1 |
-| files at the folder root | 75 |
+| compiled sources | 22 |
+| test/bench copies | 23 |
+| headers | 29 |
+| documents | 9 |
+| `BUILD.txt`, `CMakeLists.txt` | 2 |
+| files on disk | 85 |
+| audit count without `TODO.md` and `BUILD.txt` | 83 |
+
+The audit figure is 83 files / 2,053,673 bytes, measured before the module move.
+Moving and rewiring include lines changes no source content.
 
 ## Layout
 
 | path | what |
 | --- | --- |
-| `inkling2.cpp`, `inkling2.hpp`, `inkling2.cu`, `inkling2_kernels.hpp` | the unit: loader, geometry, slots, route, layer head and tail, kernels |
-| `ink_kv_fmt_test.cu` | the unit's KV-format test |
-| root `*.cpp`, `*.hpp`, `*.cu`, `*.cuh` | the 62 shared engine files: host, registry, shared kernels, policy headers, shared tests |
-| `CMakeLists.txt` | one static library, `hs_inkling2_unit`; not added by the parent |
-| `AGENTS.md` | rules, traps, tests, definition of done |
-| `ARCHITECTURE.md` | engine internals |
-| `FILES.md` | the inventory of every file this folder holds |
-| `ISOLATION.md` | the include, symbol and registry audit |
-| `GAP.md` | what still blocks a build and a serve |
-| `BENCH.md` | the bench notes |
+| `inkling2.hpp` | the public face: `class Inkling2 final : public Engine` |
+| `runtime/` | `main.cpp`, `engine.cpp`, `engine.hpp`, `runtime.hpp`, CLI helpers, `dev_*` metrics, policy headers |
+| `model/` | `inkling2.cpp`, `inkling2.cu`, `inkling2_kernels.hpp` |
+| `kernels/` | `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `fused_gr.cu`, tile helpers, `gdn_mma.hpp` |
+| `platform/` | `device.cu`, `gpu_lane.cpp`, `memory.cpp` |
+| `experts/` | `cpu_experts.*`, `stage_copy.hpp`, `stage_plan.hpp`, `expert_hint.hpp` |
+| `cache/` | `conversations.hpp`, `spill.*`, `cache_policy.hpp` |
+| `drafter/` | `draft_policy.cpp`, `suffix_drafter.cpp`, `guesses.hpp` |
+| `vision/` | `vision.cpp`, `vision.hpp`, `vision_registry.hpp` |
+| `tests/model/` | `ink_kv_fmt_test.cu`, `gdn_mma_control.hpp` |
+| `tests/kernels/` | the 13 kernel tests |
+| `tests/host/` | the 6 host and store tests |
+| `tests/tools/` | `expert_parity.cpp`, `draft_cpu_bench.cpp`, `gdn_mma_state_test.cpp` |
+| `BUILD.txt` | the 22 compiled sources, relative to this folder |
+| `CMakeLists.txt` | a note; not added by the parent |
+
+Documents: `AGENTS.md` (rules, traps, tests, definition of done),
+`ARCHITECTURE.md` (internals), `FILES.md` (inventory), `ISOLATION.md` (include,
+symbol and registry audit), `GAP.md` (what still blocks a build and a serve),
+`BENCH.md` (bench notes), `PROVENANCE.md` (upstream origin), `README.md` (this
+page), `TODO.md` (open work).
 
 ## What the unit owns
 
-- the loader, geometry checks and refusals (`inkling2.cpp`, `inkling2.hpp`);
+- the loader, geometry checks and refusals (`model/inkling2.cpp`, `inkling2.hpp`);
 - the card kernels: residual mix, loop controllers, short convolutions, clips,
-  attention, KV store, experts' SiTU (`inkling2.cu`, `inkling2_kernels.hpp`);
+  attention, KV store, experts' SiTU (`model/inkling2.cu`,
+  `model/inkling2_kernels.hpp`);
 - the loop layout: slot and pass arithmetic, `next_layer`, `visits`, graph keys;
 - the DSpark drafter: `ds_open`, `ds_commit`, `ds_block`, `draft_step`, `DsLayer`;
 - the KV rules: q4_0 by default, q8_0 and fp16 opt-in;
-- `ink_kv_fmt_test.cu`.
+- `tests/model/ink_kv_fmt_test.cu`.
 
 ## What was removed
 
@@ -52,29 +69,33 @@ parent; the wrapper route is the build entry.
   `flint.*`, `qwen4*`, `gdn_mma*`);
 - their tests and benches (8 files, such as `qwen4_gdn_test.cu` and
   `q35_scratch_arena_test.cpp`);
-- their registry rows, vision rows and CLI wiring: `engine.cpp` now has one
-  `Family` value (`kInkling2`) and one family row, `vision_registry.hpp` holds
-  the two Inkling 2 arch strings, and `main.cpp` opens as an Inkling 2 engine.
+- their registry rows, vision rows and CLI wiring: `runtime/engine.cpp` now has
+  one `Family` value (`kInkling2`) and one family row,
+  `vision/vision_registry.hpp` holds the two Inkling 2 arch strings, and
+  `runtime/main.cpp` opens as an Inkling 2 engine.
 
 ## What stays shared
 
-- 62 shared engine files, copied from `src/hyper/`: `engine.cpp`,
-  `engine.hpp`, `main.cpp`, `kernels.cu`, `fwht.cu`, `mmq*`, `fattn*`,
-  `cpu_experts`, `spill`, `vision*`, `dev_*`, the policy headers, `runtime.hpp`,
-  `conversations.hpp`, `stage_*`, and the shared tests and benches.
-- The parent compiles the shared kernels once in this milestone: `kernels.cu`
-  and `fwht.cu` in `strata_poly_engine`; `mmq.cu`, `mmq_nvfp4*.cu` and
-  `fattn.cu` in `strata_poly_mmq`. This folder's `CMakeLists.txt` lists copies
-  of them, so one copy has to be dropped at wire-in time (GAP P2-4).
+- 62 shared engine files, copied from `src/hyper/`: `runtime/engine.*`,
+  `runtime/main.cpp`, `kernels/kernels.cu`, `kernels/fwht.cu`, `kernels/mmq*`,
+  `experts/cpu_experts*`, `cache/spill*`, `vision/*`, `runtime/dev_*`, the policy
+  headers, `runtime/runtime.hpp`, `cache/conversations.hpp`,
+  `experts/stage_*`, and the shared tests and benches. There is no `fattn.hpp`
+  and no `fattn.cu` here.
+- The parent compiles the shared kernels once in this milestone:
+  `kernels/kernels.cu` and `kernels/fwht.cu` in `strata_poly_engine`;
+  `kernels/mmq.cu`, `kernels/mmq_nvfp4*.cu` in `strata_poly_mmq`. This folder's
+  copies are listed in `BUILD.txt`, so one copy has to be dropped at wire-in time
+  (GAP P2-4).
 
 ## Pending
 
-- The unit has no wired build: `hs_inkling2_unit` is not added by
-  `CMakeLists.txt`, and a standalone configure must first define the
-  `strata_*` and ggml targets it links.
+- `BUILD.txt` is now the only source list; the folder `CMakeLists.txt` is a note.
+  The parent still does not add a target for this folder.
 - `strata/hyper/kernels.hpp` and the other `strata/...` includes resolve from the
   live `include` tree, which heads the include path.
-- `main.cpp` help text still names Qwen3.6 in three lines (1917, 1975, 1994).
+- `runtime/main.cpp` help text still names Qwen3.6 in three lines (1917, 1975,
+  1994).
 - `BENCH.md` still lists a stale guard and an arch string that omits
   `inkling2_loop`; it was not part of this rewrite.
 - No test pins `slot_of`, `next_layer` or `visits`.

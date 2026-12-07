@@ -1,35 +1,45 @@
 # arch/qwen35/CMakeLists.txt - the Qwen3.6 engine container as one static unit.
 #
-# NOT ADDED BY THE PARENT YET.  CMakeLists.txt still builds the flat src/hyper tree, so this
-# file is inert until the parent calls add_subdirectory(src/hyper/arch/qwen35).  It is written to
-# run from that parent scope: it reads the parent's strata_llamacpp_SOURCE_DIR (falling back to
-# _strata_llama_root), _strata_gpu_include_directories, _strata_gpu_blas_target,
-# _strata_gpu_runtime_target and _strata_poly_driver variables and adds no target that the parent
-# does not yet link.
+# NOT ADDED BY THE PARENT YET.  The parent builds this folder through the generated
+# per-file wrappers in src/hyper/shell/gen/qwen35/, which read BUILD.txt.  BUILD.txt is the
+# authoritative source list; this file repeats it so a manual configure of the module tree
+# stays possible, and is inert until the parent calls
+# add_subdirectory(src/hyper/arch/qwen35).  It is written to run from that parent scope: it
+# reads the parent's strata_llamacpp_SOURCE_DIR (falling back to _strata_llama_root),
+# _strata_gpu_include_directories, _strata_gpu_blas_target, _strata_gpu_runtime_target and
+# _strata_poly_driver variables and adds no target that the parent does not yet link.
 #
-# The target holds this folder's own engine translation units only: the root .cpp/.cu files,
-# without the tests, the benches and the parity harness.  The shared CUDA primitives this folder
-# carries (mmq.cu, mmq_nvfp4*.cu, fattn.cu, kernels.cu, fwht.cu) overlap with the parent's
-# strata_poly_mmq and strata_poly_engine libraries, so they are excluded from the unit below until
-# wave 2 resolves the duplication.
+# The target holds this folder's own engine translation units only, in the module tree:
+# runtime/ model/ kernels/ attention/ experts/ cache/ drafter/ platform/ vision/.  It takes
+# no test, bench or parity source.  The shared CUDA primitives this folder carries
+# (kernels.cu, mmq*.cu, fattn.cu, fwht.cu) overlap with the parent's strata_poly_mmq and
+# strata_poly_engine libraries; the parent compiles each once and that duplication is a
+# separate job.
 add_library(hs_qwen35_unit STATIC)
 
-file(GLOB _hs_qwen35_sources CONFIGURE_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/*.cu")
-list(FILTER _hs_qwen35_sources EXCLUDE REGEX "/[^/]+_test\\.(cpp|cu)$")
-list(FILTER _hs_qwen35_sources EXCLUDE REGEX "/[^/]+_bench\\.(cpp|cu)$")
-list(FILTER _hs_qwen35_sources EXCLUDE REGEX "/expert_parity\\.cpp$")
-# Shared primitives that also live in strata_poly_mmq / strata_poly_engine.
-list(FILTER _hs_qwen35_sources EXCLUDE REGEX "/mmq\\.cu$")
-list(FILTER _hs_qwen35_sources EXCLUDE REGEX "/mmq_nvfp4(_halves)?\\.cu$")
-list(FILTER _hs_qwen35_sources EXCLUDE REGEX "/fattn\\.cu$")
-list(FILTER _hs_qwen35_sources EXCLUDE REGEX "/kernels\\.cu$")
-list(FILTER _hs_qwen35_sources EXCLUDE REGEX "/fwht\\.cu$")
-if(NOT _hs_qwen35_sources)
-  message(FATAL_ERROR "Strata: arch/qwen35 holds no engine sources")
-endif()
-target_sources(hs_qwen35_unit PRIVATE ${_hs_qwen35_sources})
+target_sources(hs_qwen35_unit PRIVATE
+  runtime/main.cpp
+  runtime/engine.cpp
+  model/qwen35.cpp
+  runtime/dev_log.cpp
+  runtime/dev_env.cpp
+  runtime/dev_steps.cpp
+  experts/cpu_experts.cpp
+  cache/spill.cpp
+  vision/vision.cpp
+  platform/gpu_lane.cpp
+  platform/memory.cpp
+  drafter/draft_policy.cpp
+  drafter/suffix_drafter.cpp
+  kernels/kernels.cu
+  kernels/fwht.cu
+  kernels/mmq.cu
+  kernels/mmq_nvfp4.cu
+  kernels/mmq_nvfp4_halves.cu
+  kernels/native_mmvq.cu
+  kernels/fused_gr.cu
+  platform/device.cu
+  attention/fattn.cu)
 
 # The pinned llama.cpp tree supplies ggml.h and the CUDA kernel headers.  The parent must set it;
 # fail here with a clear message rather than configure against a missing tree.
@@ -41,7 +51,10 @@ else()
   message(FATAL_ERROR "Strata: arch/qwen35 needs the pinned llama.cpp tree.  The parent must set strata_llamacpp_SOURCE_DIR (or _strata_llama_root) before add_subdirectory(src/hyper/arch/qwen35).")
 endif()
 
+# Includes inside the container are engine-relative ("runtime/engine.hpp",
+# "kernels/mmq.hpp"), so the engine root is the only container include dir.
 target_include_directories(hs_qwen35_unit PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_SOURCE_DIR}/include
   ${CMAKE_SOURCE_DIR}/src
   ${_hs_qwen35_llama_root}/include

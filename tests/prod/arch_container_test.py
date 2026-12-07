@@ -26,6 +26,22 @@ OWNED_SOURCES = (
     "draft_policy.cpp", "suffix_drafter.cpp",
 )
 
+# The container skeleton.  Every engine uses these names; a module that means the
+# same thing is spelled the same way in all four, and a new arch copies the same
+# tree.  Engine-specific subsystems are named after themselves, never a synonym.
+CORE_MODULES = ("runtime", "model", "kernels", "platform", "tests")
+STANDARD_MODULES = ("attention", "experts", "cache", "drafter", "vision")
+EXTRA_MODULES = {
+    "qwen35": (),
+    "flint": (),
+    "inkling2": (),
+    "qwen4": ("hyper_connections", "ple", "gdn"),
+}
+ROOT_DOCS = (
+    "AGENTS.md", "ARCHITECTURE.md", "BENCH.md", "FILES.md", "GAP.md",
+    "ISOLATION.md", "PROVENANCE.md", "README.md",
+)
+
 # Shared libraries the engine binary must not link.
 RETIRED_LIBS = ("strata_poly_engine", "strata_kernels", "strata_spec")
 
@@ -37,6 +53,24 @@ def main() -> int:
         folder = ARCH_ROOT / arch
         s.check(folder.is_dir(), f"{arch}: container directory exists")
         s.check((folder / "PROVENANCE.md").is_file(), f"{arch}: has a provenance record")
+
+        # The skeleton: same module names in all four engines, one root source.
+        s.check((folder / f"{arch}.hpp").is_file(), f"{arch}: unit header at the root")
+        for doc in ROOT_DOCS:
+            s.check((folder / doc).is_file(), f"{arch}: has {doc}")
+        for module in CORE_MODULES:
+            s.check((folder / module).is_dir(), f"{arch}: has {module}/")
+            s.check(any(p.is_file() for p in (folder / module).rglob("*")),
+                    f"{arch}: {module}/ holds files")
+        s.check((folder / "runtime/engine.hpp").is_file(), f"{arch}: runtime/engine.hpp")
+        allowed = set(CORE_MODULES) | set(STANDARD_MODULES) | set(EXTRA_MODULES[arch])
+        for child in folder.iterdir():
+            if child.is_dir():
+                s.check(child.name in allowed, f"{arch}: {child.name}/ is a skeleton module")
+        for child in folder.iterdir():
+            if child.is_file() and child.suffix in SOURCE_SUFFIXES:
+                s.check(child.name == f"{arch}.hpp",
+                        f"{arch}: only the unit header is a root source ({child.name})")
 
         # The snapshot and its generator stay gone.
         s.check(not (folder / "deps").exists(), f"{arch}: no deps/ snapshot")

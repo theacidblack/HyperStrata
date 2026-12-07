@@ -9,10 +9,14 @@
 # carries (engine, cpu_experts, dev_*, main, spill, vision). No other arch's unit, kernel or
 # test is listed: qwen35*, q35_*, flint*, inkling2* and ink_* are absent.
 #
-# Sources are the root .cpp/.cu files minus the tests, benches and parity harnesses.
+# BUILD.txt is the authoritative list: 33 compiled sources (16 C++ and 17 CUDA). The parent
+# builds this engine through the generated wrappers in src/hyper/shell/gen/qwen4/. The source
+# list below is a partial manual target.
+#
+# Sources are the module .cpp/.cu files minus the tests, benches and parity harnesses.
 # Those harnesses build as their own executables (ctest), never into the unit.
 #
-# The shared CUDA primitives this folder carries (mmq.cu, mmq_nvfp4*.cu, fattn.cu, kernels.cu,
+# The shared CUDA primitives this folder carries (mmq.cu, mmq_nvfp4*.cu, kernels.cu,
 # fwht.cu) overlap with strata_poly_mmq and strata_poly_engine, so they are excluded from the
 # unit until wave 2 resolves the duplication; listing them here would define their symbols twice.
 #
@@ -22,28 +26,28 @@
 
 set(_hs_qwen4_sources
   # shared engine TUs this container carries
-  cpu_experts.cpp
-  dev_env.cpp
-  dev_log.cpp
-  dev_steps.cpp
-  engine.cpp
-  main.cpp
-  spill.cpp
-  vision.cpp
+  experts/cpu_experts.cpp
+  runtime/dev_env.cpp
+  runtime/dev_log.cpp
+  runtime/dev_steps.cpp
+  runtime/engine.cpp
+  runtime/main.cpp
+  cache/spill.cpp
+  vision/vision.cpp
   # the Qwen4 unit
-  qwen4.cpp
-  qwen4_ple.cpp
-  qwen4_profile.cpp
-  qwen4_qsa.cpp
-  qwen4_attend_flash.cu
-  qwen4_attend_mask.cu
-  qwen4_gdn.cu
-  qwen4_hc.cu
-  qwen4_hc2.cu
-  qwen4_mtp.cu
-  qwen4_ple_block.cu
-  qwen4_qsa.cu
-  qwen4_shexp.cu
+  model/qwen4.cpp
+  ple/qwen4_ple.cpp
+  model/qwen4_profile.cpp
+  attention/qwen4_qsa.cpp
+  attention/qwen4_attend_flash.cu
+  attention/qwen4_attend_mask.cu
+  gdn/qwen4_gdn.cu
+  hyper_connections/qwen4_hc.cu
+  hyper_connections/qwen4_hc2.cu
+  drafter/qwen4_mtp.cu
+  ple/qwen4_ple_block.cu
+  attention/qwen4_qsa.cu
+  experts/qwen4_shexp.cu
 )
 
 add_library(hs_qwen4_unit STATIC ${_hs_qwen4_sources})

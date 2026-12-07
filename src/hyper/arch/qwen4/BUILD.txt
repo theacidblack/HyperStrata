@@ -1,40 +1,43 @@
 # Sources the parent build compiles for this engine, in the order the
 # wrappers are generated. One path per line, relative to this folder.
 # Comments and blank lines are ignored. tools/make_unity.py reads this file.
+#
+# 33 compiled sources: 16 C++ and 17 CUDA. This is the authoritative list;
+# the parent builds through the generated wrappers in src/hyper/shell/gen/qwen4/.
 
 # cpp
-main.cpp
-engine.cpp
-qwen4.cpp
-qwen4_ple.cpp
-qwen4_profile.cpp
-qwen4_qsa.cpp
-dev_log.cpp
-dev_env.cpp
-dev_steps.cpp
-cpu_experts.cpp
-spill.cpp
-vision.cpp
-gpu_lane.cpp
-memory.cpp
-draft_policy.cpp
-suffix_drafter.cpp
+runtime/main.cpp
+runtime/engine.cpp
+model/qwen4.cpp
+ple/qwen4_ple.cpp
+model/qwen4_profile.cpp
+attention/qwen4_qsa.cpp
+runtime/dev_log.cpp
+runtime/dev_env.cpp
+runtime/dev_steps.cpp
+experts/cpu_experts.cpp
+cache/spill.cpp
+vision/vision.cpp
+platform/gpu_lane.cpp
+platform/memory.cpp
+drafter/draft_policy.cpp
+drafter/suffix_drafter.cpp
 
 # cu
-kernels.cu
-fwht.cu
-qwen4_hc.cu
-qwen4_hc2.cu
-qwen4_mtp.cu
-qwen4_shexp.cu
-qwen4_ple_block.cu
-qwen4_qsa.cu
-qwen4_attend_mask.cu
-qwen4_attend_flash.cu
-qwen4_gdn.cu
-mmq.cu
-mmq_nvfp4.cu
-mmq_nvfp4_halves.cu
-native_mmvq.cu
-fused_gr.cu
-device.cu
+kernels/kernels.cu
+kernels/fwht.cu
+hyper_connections/qwen4_hc.cu
+hyper_connections/qwen4_hc2.cu
+drafter/qwen4_mtp.cu
+experts/qwen4_shexp.cu
+ple/qwen4_ple_block.cu
+attention/qwen4_qsa.cu
+attention/qwen4_attend_mask.cu
+attention/qwen4_attend_flash.cu
+gdn/qwen4_gdn.cu
+kernels/mmq.cu
+kernels/mmq_nvfp4.cu
+kernels/mmq_nvfp4_halves.cu
+kernels/native_mmvq.cu
+kernels/fused_gr.cu
+platform/device.cu

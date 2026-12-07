@@ -1,7 +1,7 @@
 # qwen35 isolation audit
 
-Read-only audit of `src\hyper\arch\qwen35\`. Scope: the 66 engine sources at
-the root. Paths without
+Read-only audit of `src\hyper\arch\qwen35\`. Scope: the 76 code files in the
+module tree. Paths without
 a directory are relative to this folder.
 
 Summary: the family table, factory and CLI are trimmed to Qwen3.6. No include
@@ -18,7 +18,7 @@ prose, except the family-neutral `STRATA_*` environment read.
 | `<strata/platform/cpu_relax.hpp>` | the live include tree |
 | `ggml.h`, `ggml-cpu.h`, `gguf.h`, `llama.h`, `clip*.h`, `mtmd-*.h` | pinned llama.cpp checkout |
 | `common.cuh`, `mmq.cuh`, `mma.cuh`, `cp-async.cuh`, `fattn-*.cuh`, `quantize.cuh` | pinned llama.cpp checkout |
-| `src/kernels/cuda/gdn_mma.cuh` | `gdn_mma_test.cu:5` |
+| `src/kernels/cuda/gdn_mma.cuh` | `tests/model/gdn_mma_test.cu:5` |
 | `cuda_runtime.h`, `cuda_fp16.h`, `cuda.h`, `cublas_v2.h`, `mma.h` | CUDA toolkit |
 | standard library, Windows/POSIX | system |
 
@@ -26,12 +26,12 @@ No include resolves under `arch/flint`, `arch/inkling2` or `arch/qwen4`.
 
 ## 2. `extern "C"` symbols defined here
 
-One: `stop_signal_handler(int)` at `main.cpp:102`. It is the non-Windows signal
+One: `stop_signal_handler(int)` at `runtime/main.cpp:102`. It is the non-Windows signal
 handler and stores one atomic flag.
 
 ## 3. Definitions of `main(`
 
-24: the engine entry point at `main.cpp` and one per test or bench file.
+24: the engine entry point at `runtime/main.cpp` and one per test or bench file.
 
 ## 4. Other-family names in shared files
 
@@ -40,14 +40,14 @@ handler and stores one atomic flag.
 
 | file | lines | kind |
 | --- | ---: | --- |
-| `engine.cpp` | 12 | comments, plus `getenv("STRATA_STAGE_INFO")` at 8057, `STRATA_STAGE_LOG` at 8105, `STRATA_STAGE_GROUP_MAX` at 8179 and 8183 |
-| `engine.hpp` | 9 | comments, including the five `stage_*` counters at 1110-1114 |
-| `kernels.cu` | 7 | comments |
-| `mmq_nvfp4_halves.cu` | 5 | comments and `STRATA_NVFP4_HALVES` |
-| `fattn.cu` | 2 | comments |
-| `main.cpp` | 2 | `--help` text for the Inkling-only flags `--attn-requant` and `--loop-bf16` |
-| `halves_policy.hpp`, `sink_attend_test.cu`, `vision.cpp` | 2 each | comments |
-| `fattn_test.cu`, `fdec128_test.cu`, `mmq.cu`, `subsystem_log.hpp` | 1 each | comments |
+| `runtime/engine.cpp` | 12 | comments, plus `getenv("STRATA_STAGE_INFO")` at 8057, `STRATA_STAGE_LOG` at 8105, `STRATA_STAGE_GROUP_MAX` at 8179 and 8183 |
+| `runtime/engine.hpp` | 9 | comments, including the five `stage_*` counters at 1110-1114 |
+| `kernels/kernels.cu` | 7 | comments |
+| `kernels/mmq_nvfp4_halves.cu` | 5 | comments and `STRATA_NVFP4_HALVES` |
+| `attention/fattn.cu` | 2 | comments |
+| `runtime/main.cpp` | 2 | `--help` text for the Inkling-only flags `--attn-requant` and `--loop-bf16` |
+| `runtime/halves_policy.hpp`, `tests/attention/sink_attend_test.cu`, `vision/vision.cpp` | 2 each | comments |
+| `tests/attention/fattn_test.cu`, `tests/attention/fdec128_test.cu`, `kernels/mmq.cu`, `runtime/subsystem_log.hpp` | 1 each | comments |
 
 What is gone: the other-unit `#include`s in `engine.cpp`, their enum members,
 registry rows, arch-string rows and factory cases, and the Qwen4 PLE include and

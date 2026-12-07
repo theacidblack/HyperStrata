@@ -121,3 +121,8 @@ Measured numbers, dates and PENDING items live on
 [the model page](../../../../docs/models/qwen36.md#status). Options and memory
 rules live in [ENGINE.md](../../../../docs/ENGINE.md). Nothing here repeats a
 number those pages own.
+## Work list
+
+`TODO.md` beside this file is this engine's open work and is not committed. Read it
+before starting, and update it when a task is accepted or finished. This folder uses
+the container skeleton in `../README.md`: keep the module names.

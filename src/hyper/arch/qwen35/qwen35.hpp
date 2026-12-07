@@ -1,4 +1,4 @@
-// src/hyper/qwen35.hpp - Qwen3.5 and Qwen3.6 with routed experts (llama.cpp architecture "qwen35moe"), and the models
+// src/hyper/arch/qwen35/qwen35.hpp - Qwen3.5 and Qwen3.6 with routed experts (llama.cpp architecture "qwen35moe"), and the models
 // trained from them.
 //
 // One residual stream.  Three layers in four have a recurrent attention, the gated delta net; the fourth has
@@ -7,8 +7,8 @@
 // attention, guesses a token ahead.
 #pragma once
 
-#include "engine.hpp"
-#include "gdn_mma_control.hpp"
+#include "runtime/engine.hpp"
+#include "model/gdn_mma_control.hpp"
 
 namespace strata::poly {
 

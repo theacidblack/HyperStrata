@@ -5,9 +5,10 @@ benchmarks and its status belong to [the model page](../../../../docs/models/qwe
 Options and memory placement belong to [ENGINE.md](../../../../docs/ENGINE.md).
 Container rules are in [AGENTS.md](AGENTS.md).
 
-Paths below without a directory are in this folder. `kernels.cu`, `fwht.cu`,
-`mmq*.cu` and `fattn.cu` are copies of shared primitives; in the current
-milestone the parent compiles each once in `strata_poly_engine` and
+Paths below without a directory are in this container; the module each file lives
+in is the table in [FILES.md](FILES.md). `kernels/kernels.cu`, `kernels/fwht.cu`,
+`kernels/mmq*.cu` and `attention/fattn.cu` are copies of shared primitives; in the
+current milestone the parent compiles each once in `strata_poly_engine` and
 `strata_poly_mmq`.
 
 ## 1. Where it sits

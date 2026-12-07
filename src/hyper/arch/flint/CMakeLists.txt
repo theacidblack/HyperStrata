@@ -11,15 +11,15 @@
 # lives in its own folder and is not visible here.
 
 set(FLINT_CPP
-  cpu_experts.cpp
-  dev_env.cpp
-  dev_log.cpp
-  dev_steps.cpp
-  engine.cpp
-  flint.cpp
-  main.cpp
-  spill.cpp
-  vision.cpp)
+  experts/cpu_experts.cpp
+  runtime/dev_env.cpp
+  runtime/dev_log.cpp
+  runtime/dev_steps.cpp
+  runtime/engine.cpp
+  model/flint.cpp
+  runtime/main.cpp
+  cache/spill.cpp
+  vision/vision.cpp)
 
 if(NOT DEFINED strata_llamacpp_SOURCE_DIR)
   message(FATAL_ERROR "Strata: the parent must set strata_llamacpp_SOURCE_DIR to the pinned llama.cpp checkout before adding src/hyper/arch/flint")

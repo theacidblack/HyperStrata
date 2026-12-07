@@ -3,27 +3,27 @@
 # Comments and blank lines are ignored. tools/make_unity.py reads this file.
 
 # cpp
-main.cpp
-engine.cpp
-qwen35.cpp
-dev_log.cpp
-dev_env.cpp
-dev_steps.cpp
-cpu_experts.cpp
-spill.cpp
-vision.cpp
-gpu_lane.cpp
-memory.cpp
-draft_policy.cpp
-suffix_drafter.cpp
+runtime/main.cpp
+runtime/engine.cpp
+model/qwen35.cpp
+runtime/dev_log.cpp
+runtime/dev_env.cpp
+runtime/dev_steps.cpp
+experts/cpu_experts.cpp
+cache/spill.cpp
+vision/vision.cpp
+platform/gpu_lane.cpp
+platform/memory.cpp
+drafter/draft_policy.cpp
+drafter/suffix_drafter.cpp
 
 # cu
-kernels.cu
-fwht.cu
-mmq.cu
-mmq_nvfp4.cu
-mmq_nvfp4_halves.cu
-native_mmvq.cu
-fused_gr.cu
-device.cu
-fattn.cu
+kernels/kernels.cu
+kernels/fwht.cu
+kernels/mmq.cu
+kernels/mmq_nvfp4.cu
+kernels/mmq_nvfp4_halves.cu
+kernels/native_mmvq.cu
+kernels/fused_gr.cu
+platform/device.cu
+attention/fattn.cu

@@ -15,17 +15,17 @@ The unit owns:
 
 | piece | files |
 | --- | --- |
-| unit, geometry, loader, trunk | `qwen4.cpp`, `qwen4.hpp` |
-| layout and shape refusals | `qwen4_layout.hpp` |
-| delta-net host rule | `qwen4_math.hpp` |
-| hyper-connections | `qwen4_hc.cu`, `qwen4_hc.hpp`, `qwen4_hc2.cu`, `qwen4_hc2.hpp` |
-| PLE reader and block | `qwen4_ple.cpp`, `qwen4_ple.hpp`, `qwen4_ple_block.cu`, `qwen4_ple_block.hpp` |
-| QSA indexer | `qwen4_qsa.cpp`, `qwen4_qsa.cu`, `qwen4_qsa.hpp` |
-| attention | `qwen4_attend_mask.cu`, `qwen4_attend_mask.hpp`, `qwen4_attend_flash.cu`, `qwen4_attend_flash.cuh`, `qwen4_attend_flash.hpp` |
-| fused GDN step | `qwen4_gdn.cu`, `qwen4_gdn.hpp` |
-| MTP packaging | `qwen4_mtp.cu`, `qwen4_mtp.hpp` |
-| shared expert, profiler, replay | `qwen4_shexp.cu`, `qwen4_shexp.hpp`, `qwen4_profile.cpp`, `qwen4_profile.hpp`, `qwen4_replay.hpp` |
-| tests | the four `qwen4_*_test.cu` here, plus the host tests under `tests/core/` |
+| unit, geometry, loader, trunk | `model/qwen4.cpp`, `qwen4.hpp` |
+| layout and shape refusals | `model/qwen4_layout.hpp` |
+| delta-net host rule | `model/qwen4_math.hpp` |
+| hyper-connections | `hyper_connections/qwen4_hc.cu`, `hyper_connections/qwen4_hc.hpp`, `hyper_connections/qwen4_hc2.cu`, `hyper_connections/qwen4_hc2.hpp` |
+| PLE reader and block | `ple/qwen4_ple.cpp`, `ple/qwen4_ple.hpp`, `ple/qwen4_ple_block.cu`, `ple/qwen4_ple_block.hpp` |
+| QSA indexer | `attention/qwen4_qsa.cpp`, `attention/qwen4_qsa.cu`, `attention/qwen4_qsa.hpp` |
+| attention | `attention/qwen4_attend_mask.cu`, `attention/qwen4_attend_mask.hpp`, `attention/qwen4_attend_flash.cu`, `attention/qwen4_attend_flash.cuh`, `attention/qwen4_attend_flash.hpp` |
+| fused GDN step | `gdn/qwen4_gdn.cu`, `gdn/qwen4_gdn.hpp` |
+| MTP packaging | `drafter/qwen4_mtp.cu`, `drafter/qwen4_mtp.hpp` |
+| shared expert, profiler, replay | `experts/qwen4_shexp.cu`, `experts/qwen4_shexp.hpp`, `model/qwen4_profile.cpp`, `model/qwen4_profile.hpp`, `model/qwen4_replay.hpp` |
+| tests | the four `qwen4_*_test.cu` under `tests/model/`, plus the host tests under `tests/core/` |
 
 Rules:
 
@@ -44,21 +44,21 @@ still runs, and still answers, wrongly.
 
 | # | trait | exact fact | where it is pinned |
 | --- | --- | --- | --- |
-| 1 | GDN output gate | `sigmoid(z)`, never `z * sigmoid(z)` or SiLU. `z` is the last 4096 columns of `attn_qkv_gate`. The unit calls the shared `gdn_step` with a gate of 1, divides out `silu(1) = 0.7310585786300049`, then multiplies by `sigmoid(z)` | `qwen4.cpp` 206-208, 613-617; `qwen4_math.hpp` 4-23; `qwen4_gdn_math_test` |
-| 2 | state decay | `ssm_a` is already `-exp(A_log)` in the file. Multiply and exponentiate once; do not negate or exponentiate again | `qwen4.cpp` 209-210; `qwen4_gdn_math_test` |
-| 3 | attention query | `attn_q.weight` is `[q(256) \| gate(256)]` interleaved per head, 16 heads, 8192 wide. Head `h` is q at `h*512 + 0..255`, gate at `h*512 + 256..511`; the output gate is `sigmoid`, applied at stride 512 | `qwen4.cpp` 216-217, 671 |
-| 4 | hyper-connection gamma | stored folded as `1 + w`. The stored F32 value is the multiplier; do not add 1. `blk.0.hc_attn_norm` mean 0.9396, `output_hc_norm` mean 3.3672 | `qwen4_hc.hpp` 7; `qwen4_hc_math_test` |
-| 5 | hyper-connection collapse and re-attach | branch input is the mean over the 4 streams, `h0 = (1/4) * sum_s sigmoid(G[s]) * Xh[s]`; write-back is `X + b*h` with `b = 2*sigmoid(z/4)`, one `b` a stream. The mix is scaled by `1/4` on both paths; the carry is identity with no cross-stream matrix | `qwen4_hc.hpp` 8-13, 33-50; `qwen4_hc_math_test` |
-| 6 | QSA key pooling | a block key is the mean of its 4 raw keys taken BEFORE RMSNorm and BEFORE RoPE, then rotated at the block's first position `4b` | `qwen4_qsa.hpp` 8-12, 99-112; `qwen4_qsa_test` |
-| 7 | QSA score | unweighted rectified sum: `(1/sqrt(128)) * sum_h ReLU(q_idx[i,h] . kbar_b)`. No learned head weight, no softmax, no output projection | `qwen4_qsa.hpp` 114-120; `qwen4_qsa_test` |
-| 8 | QSA selection | top 512 complete blocks (2048 tokens at ratio 4) plus the trailing incomplete block, always. No sink block, no local window; below 2049 positions every block is selected | `qwen4_qsa.hpp` 12-13, 51-52; `qwen4.cpp` 653-660 |
-| 9 | compression ratio | `compress_ratios = 4` pools indexer keys only. The attention KV stays one K+V row a token | `qwen4_qsa.hpp` 13-14; `qwen4.cpp` 327-338 |
-| 10 | block 40 | the MTP block, not a trunk layer. `n_layer = block_count - nextn_predict_layers = 40`; block 40 has its own attention, MoE, hyper-connections and six `nextn.*` tensors, and must never enter the trunk loop | `qwen4.hpp` 35-38; `qwen4_layout.hpp` 328-329; `qwen4.cpp` 243-251, 1063-1066 |
-| 11 | indexer RoPE pairing | the indexer query and pooled block key rotate with qwen4's rope type, pairing value `p` with `p + rotary/2`. An interleaved `(2p, 2p+1)` rotation keeps the same angles, so the error hides below 2049 positions | `qwen4_qsa.hpp` 70-82; `qwen4_qsa_test` |
-| 12 | indexer cache lifetime | the indexer cache tracks the attention cache cell for cell: one raw 128-value key a token, one pooled key a block. It is part of a saved conversation | `qwen4_qsa.hpp`; the session save and load paths |
-| 13 | block 40 attention | the reference block 40 is a QSA layer with its own indexer, not a dense layer | `qwen4.cpp` 651-657 |
-| 14 | KV format and QSA | only q4_0 has the fused sparse attention path. q8_0 and fp16 have no sparse kernel, so above the QSA budget they must be refused by name | `qwen4.cpp` 655-657; `qwen4_attend_mask.cu` |
-| 15 | MTP input and kept rows | block 40's input copy takes the same event guard as the base draft path, and the drafter's row count never exceeds the rows actually kept | `qwen4.cpp` 1041-1066 |
+| 1 | GDN output gate | `sigmoid(z)`, never `z * sigmoid(z)` or SiLU. `z` is the last 4096 columns of `attn_qkv_gate`. The unit calls the shared `gdn_step` with a gate of 1, divides out `silu(1) = 0.7310585786300049`, then multiplies by `sigmoid(z)` | `model/qwen4.cpp` 206-208, 613-617; `model/qwen4_math.hpp` 4-23; `qwen4_gdn_math_test` |
+| 2 | state decay | `ssm_a` is already `-exp(A_log)` in the file. Multiply and exponentiate once; do not negate or exponentiate again | `model/qwen4.cpp` 209-210; `qwen4_gdn_math_test` |
+| 3 | attention query | `attn_q.weight` is `[q(256) \| gate(256)]` interleaved per head, 16 heads, 8192 wide. Head `h` is q at `h*512 + 0..255`, gate at `h*512 + 256..511`; the output gate is `sigmoid`, applied at stride 512 | `model/qwen4.cpp` 216-217, 671 |
+| 4 | hyper-connection gamma | stored folded as `1 + w`. The stored F32 value is the multiplier; do not add 1. `blk.0.hc_attn_norm` mean 0.9396, `output_hc_norm` mean 3.3672 | `hyper_connections/qwen4_hc.hpp` 7; `qwen4_hc_math_test` |
+| 5 | hyper-connection collapse and re-attach | branch input is the mean over the 4 streams, `h0 = (1/4) * sum_s sigmoid(G[s]) * Xh[s]`; write-back is `X + b*h` with `b = 2*sigmoid(z/4)`, one `b` a stream. The mix is scaled by `1/4` on both paths; the carry is identity with no cross-stream matrix | `hyper_connections/qwen4_hc.hpp` 8-13, 33-50; `qwen4_hc_math_test` |
+| 6 | QSA key pooling | a block key is the mean of its 4 raw keys taken BEFORE RMSNorm and BEFORE RoPE, then rotated at the block's first position `4b` | `attention/qwen4_qsa.hpp` 8-12, 99-112; `qwen4_qsa_test` |
+| 7 | QSA score | unweighted rectified sum: `(1/sqrt(128)) * sum_h ReLU(q_idx[i,h] . kbar_b)`. No learned head weight, no softmax, no output projection | `attention/qwen4_qsa.hpp` 114-120; `qwen4_qsa_test` |
+| 8 | QSA selection | top 512 complete blocks (2048 tokens at ratio 4) plus the trailing incomplete block, always. No sink block, no local window; below 2049 positions every block is selected | `attention/qwen4_qsa.hpp` 12-13, 51-52; `model/qwen4.cpp` 653-660 |
+| 9 | compression ratio | `compress_ratios = 4` pools indexer keys only. The attention KV stays one K+V row a token | `attention/qwen4_qsa.hpp` 13-14; `model/qwen4.cpp` 327-338 |
+| 10 | block 40 | the MTP block, not a trunk layer. `n_layer = block_count - nextn_predict_layers = 40`; block 40 has its own attention, MoE, hyper-connections and six `nextn.*` tensors, and must never enter the trunk loop | `qwen4.hpp` 35-38; `model/qwen4_layout.hpp` 328-329; `model/qwen4.cpp` 243-251, 1063-1066 |
+| 11 | indexer RoPE pairing | the indexer query and pooled block key rotate with qwen4's rope type, pairing value `p` with `p + rotary/2`. An interleaved `(2p, 2p+1)` rotation keeps the same angles, so the error hides below 2049 positions | `attention/qwen4_qsa.hpp` 70-82; `qwen4_qsa_test` |
+| 12 | indexer cache lifetime | the indexer cache tracks the attention cache cell for cell: one raw 128-value key a token, one pooled key a block. It is part of a saved conversation | `attention/qwen4_qsa.hpp`; the session save and load paths |
+| 13 | block 40 attention | the reference block 40 is a QSA layer with its own indexer, not a dense layer | `model/qwen4.cpp` 651-657 |
+| 14 | KV format and QSA | only q4_0 has the fused sparse attention path. q8_0 and fp16 have no sparse kernel, so above the QSA budget they must be refused by name | `model/qwen4.cpp` 655-657; `attention/qwen4_attend_mask.cu` |
+| 15 | MTP input and kept rows | block 40's input copy takes the same event guard as the base draft path, and the drafter's row count never exceeds the rows actually kept | `model/qwen4.cpp` 1041-1066 |
 
 Two more, easy to miss:
 
@@ -164,3 +164,8 @@ Status lives in the workspace status record; phases and the dispatcher contract
 in the roadmap; the file's numbers in the model fact table; measured speed in
 the host-budget and expert-ceiling records. Do not invent a number that is not
 in one of those.
+## Work list
+
+`TODO.md` beside this file is this engine's open work and is not committed. Read it
+before starting, and update it when a task is accepted or finished. This folder uses
+the container skeleton in `../README.md`: keep the module names.

@@ -1,4 +1,4 @@
-// src/hyper/inkling2.hpp - Thinking Machines' Inkling 2 with a looped core (llama.cpp architecture
+// src/hyper/arch/inkling2/inkling2.hpp - Thinking Machines' Inkling 2 with a looped core (llama.cpp architecture
 // "inkling2"): Inkling 2 Mini.
 //
 // 24 layers of weights make 48 layer applications: the layers before the core run once, the core's run loop.count
@@ -14,8 +14,8 @@
 // This header and its loader are the first step: the forward pass is not here yet.  Both layer runs throw.
 #pragma once
 
-#include "engine.hpp"
-#include "inkling2_kernels.hpp"
+#include "runtime/engine.hpp"
+#include "model/inkling2_kernels.hpp"
 
 namespace strata::poly {
 

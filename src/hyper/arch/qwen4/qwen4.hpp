@@ -1,4 +1,4 @@
-// src/hyper/qwen4.hpp - Qwen4-35B-A3B (llama.cpp architecture "qwen4exp").
+// src/hyper/arch/qwen4/qwen4.hpp - Qwen4-35B-A3B (llama.cpp architecture "qwen4exp").
 //
 // A hybrid: 30 gated-delta-net layers and 11 full-attention layers (3, 7, ..., 39 and block 40, the MTP
 // block).  Every layer routes to 256 experts (top 8) beside a gated shared expert, and every layer carries
@@ -44,11 +44,11 @@
 //   has no per-row recurrent snapshot for keep_step(), so --batch-mtp is accepted but batches no guess yet.
 #pragma once
 
-#include "engine.hpp"
-#include "qwen4_layout.hpp"
-#include "qwen4_ple.hpp"
-#include "qwen4_qsa.hpp"
-#include "qwen4_replay.hpp"
+#include "runtime/engine.hpp"
+#include "model/qwen4_layout.hpp"
+#include "ple/qwen4_ple.hpp"
+#include "attention/qwen4_qsa.hpp"
+#include "model/qwen4_replay.hpp"
 
 namespace strata::poly {
 

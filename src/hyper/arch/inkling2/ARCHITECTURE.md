@@ -1,8 +1,9 @@
 # Inkling 2: engine internals
 
-The unit's code is in this folder: `inkling2.hpp`, `inkling2.cpp`,
-`inkling2.cu`, `inkling2_kernels.hpp`. The host it plugs into is `engine.cpp`
-and `engine.hpp`, trimmed here to the Inkling 2 family.
+The unit's code is in this folder: `inkling2.hpp`, `model/inkling2.cpp`,
+`model/inkling2.cu`, `model/inkling2_kernels.hpp`. The host it plugs into is
+`runtime/engine.cpp` and `runtime/engine.hpp`, trimmed here to the Inkling 2
+family.
 
 Rules for the unit: `AGENTS.md` beside this file. Model facts and byte counts:
 `docs/models/inkling2.md`. Shared engine rules: `docs/ENGINE.md`. Split
@@ -13,7 +14,7 @@ plan and traps: `docs/ENGINE_UNITS.md`. Measured runs: the project run log.
 `Engine::open` selects the unit from the registry row and `Engine::load` drives
 it. The unit is `class Inkling2 final : public Engine` (`inkling2.hpp` 22).
 
-1. `load_geometry` (`inkling2.cpp` 34-211): batch and layer-split refusals, the
+1. `load_geometry` (`model/inkling2.cpp` 34-211): batch and layer-split refusals, the
    KV format check and the q4_0 default, the drafter-beside-non-q4_0 refusal,
    `load_shape()`, then `root_layout_` from `general.architecture == "inkling2"`.
    In the root layout `block_count` counts slots, so the physical count is the
@@ -81,7 +82,7 @@ Per-token buffers, all from `assign_scratch`: `bl_[4]`, `bank_`, `bank_out_`,
 
 ## 4. Kernel inventory
 
-All kernels are in `inkling2.cu`, declared in `inkling2_kernels.hpp`. One token
+All kernels are in `model/inkling2.cu`, declared in `model/inkling2_kernels.hpp`. One token
 is one block; sums keep a fixed order.
 
 | label | kernels | what it does |

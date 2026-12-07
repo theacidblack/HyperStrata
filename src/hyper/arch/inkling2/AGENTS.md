@@ -14,18 +14,18 @@ byte counts live in `docs/models/inkling2.md`.
 The unit owns, for the Inkling 2 family only:
 
 - the loader, geometry, layer head and tail, output rows, route, state save and
-  load (`inkling2.hpp`, `inkling2.cpp`);
+  load (`inkling2.hpp`, `model/inkling2.cpp`);
 - the kernels: residual-stream mix, loop controllers, short convolutions, clips,
-  attention, the KV store and the experts' SiTU (`inkling2.cu`,
-  `inkling2_kernels.hpp`);
+  attention, the KV store and the experts' SiTU (`model/inkling2.cu`,
+  `model/inkling2_kernels.hpp`);
 - the DSpark drafter: `ds_open`, `ds_commit`, `ds_block`, `draft_step`, `DsLayer`;
 - the loop layout: slot and pass arithmetic, `next_layer`, `visits`, graph keys;
 - the KV rules: q4_0 by default, q8_0 and fp16 opt-in;
-- `ink_kv_fmt_test.cu`.
+- `tests/model/ink_kv_fmt_test.cu`.
 
 Two arch strings map here: `inkling2`, the root layout, and `inkling2_loop`, the
 24-layer loop layout. `Family::kInkling2` covers both; the unit tells them apart
-by `general.architecture` (`root_layout_`, `inkling2.cpp` 62-73).
+by `general.architecture` (`root_layout_`, `model/inkling2.cpp` 62-73).
 
 ## 2. The loop is an Inkling-only feature
 
@@ -35,7 +35,7 @@ by `general.architecture` (`root_layout_`, `inkling2.cpp` 62-73).
 - The geometry comes from the GGUF loop keys: `loop.start`, `loop.end`,
   `loop.count` and `loop.gate_rank`, or `loop.core_start`, `loop.core_end`,
   `num_loops` and `loop.gate_rank`. `first_u_any` accepts either pair
-  (`inkling2.cpp` 116-125).
+  (`model/inkling2.cpp` 116-125).
 - The loader refuses a core wider than two blocks, a varying pass count, and a
   root `block_count` that disagrees with its layers, loop core and passes.
 - No other family has this. Do not generalise it into shared code. The read
@@ -58,9 +58,9 @@ by `general.architecture` (`root_layout_`, `inkling2.cpp` 62-73).
   1119-1149, `card_row_bytes` 1172-1176).
 - DSpark is a separate `dflash` file (`ds_open`), not a nextn layer. Its kernels
   read q4_0 rows in registers, so another `--kv` is refused, not turned off
-  (`inkling2.cpp` 55-59).
+  (`model/inkling2.cpp` 55-59).
 - One KV row is the format's bytes plus its scales: q4_0 half-width nibbles,
-  q8_0 one code a value, fp16 halves only. `ink_kv_fmt_test.cu` pins the three
+  q8_0 one code a value, fp16 halves only. `tests/model/ink_kv_fmt_test.cu` pins the three
   lanes.
 
 ## 4. Performance protocol
@@ -74,7 +74,7 @@ by `general.architecture` (`root_layout_`, `inkling2.cpp` 62-73).
 
 ## 5. Tests
 
-- `poly_ink_kv_fmt_test` (`ink_kv_fmt_test.cu`, `add_test` in the parent
+- `poly_ink_kv_fmt_test` (`tests/model/ink_kv_fmt_test.cu`, `add_test` in the parent
   CMakeLists at 2322). Writes the same K and V into q4_0, q8_0 and fp16 caches
   and checks each lane against a host reference. Needs a card; exits 77 without
   one.
@@ -100,8 +100,8 @@ by `general.architecture` (`root_layout_`, `inkling2.cpp` 62-73).
 - No generalising the loop into shared code.
 - No context reduction: 131072 is the shipped context.
 - No new KV default and no q8_0 or fp16 speed arm without an owner order.
-- No editing this folder's `CMakeLists.txt` as part of a code change; it is
-  inert until the parent wires it in.
+- No editing this folder's `CMakeLists.txt` as part of a code change; it is a
+  note, and `BUILD.txt` is the source list.
 
 ## 7. Definition of done
 
@@ -111,3 +111,8 @@ by `general.architecture` (`root_layout_`, `inkling2.cpp` 62-73).
 - Anything on the forward path is route-tested on a real file with the archived
   prompt.
 - Status is written back in the same session; unmeasured stays PENDING.
+## Work list
+
+`TODO.md` beside this file is this engine's open work and is not committed. Read it
+before starting, and update it when a task is accepted or finished. This folder uses
+the container skeleton in `../README.md`: keep the module names.

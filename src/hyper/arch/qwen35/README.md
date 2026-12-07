@@ -18,7 +18,18 @@ in `CMakeLists.txt` is the build entry.
 
 | path | what |
 | --- | --- |
-| root `.cpp`, `.cu`, `.hpp`, `.cuh` | this unit's files, the shared engine frame, and the shared kernel copies |
+| `qwen35.hpp` | the unit's public face, at the root |
+| `runtime/` | `main.cpp`, `engine.*`, the policy headers, `dev_*` |
+| `model/` | `qwen35.cpp`, `q35_scratch_arena.hpp`, `gdn_mma_control.hpp` |
+| `kernels/` | `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `fused_gr.cu`, `gdn_mma.hpp` and the kernel headers |
+| `attention/` | `fattn.cu`, `fattn.hpp`, `fattn_mma.cuh` |
+| `experts/` | `cpu_experts.*`, `expert_hint.hpp`, `stage_copy.hpp`, `stage_plan.hpp` |
+| `cache/` | `conversations.hpp`, `spill.*`, `cache_policy.hpp` |
+| `drafter/` | `draft_policy.cpp`, `suffix_drafter.cpp`, `guesses.hpp` |
+| `platform/` | `device.cu`, `memory.cpp`, `gpu_lane.cpp` |
+| `vision/` | `vision.cpp`, `vision.hpp`, `vision_registry.hpp` |
+| `tests/{model,kernels,attention,host}/` | the 23 test and bench copies |
+| `BUILD.txt` | the 22 compiled sources, the authoritative list |
 | `CMakeLists.txt` | `hs_qwen35_unit`, not added by the parent |
 | `AGENTS.md` | container rules |
 | `ARCHITECTURE.md` | load order, buffers, layer path |
@@ -27,8 +38,9 @@ in `CMakeLists.txt` is the build entry.
 | `ISOLATION.md` | what leaves the folder, and what still names another family |
 | `README.md` | this file |
 
-The unit's own files are `qwen35.cpp`, `qwen35.hpp`, `q35_scratch_arena.hpp`,
-`q35_scratch_arena_test.cpp`, `gdn_mma_control.hpp` and `gdn_mma.hpp`.
+The unit's own files are `model/qwen35.cpp`, `qwen35.hpp`,
+`model/q35_scratch_arena.hpp`, `tests/model/q35_scratch_arena_test.cpp`,
+`model/gdn_mma_control.hpp` and `kernels/gdn_mma.hpp`.
 
 ## Removed
 
@@ -40,12 +52,13 @@ listed in `ISOLATION.md`.
 
 ## What remains shared
 
-- `kernels.cu`, `fwht.cu`, `mmq*.cu`, `fattn.cu`: copies of the shared CUDA
-  primitives. In the current milestone the parent compiles each once, in
-  `strata_poly_engine` and `strata_poly_mmq`. The local `CMakeLists.txt`
-  excludes them for that reason.
-- The engine frame: `engine.cpp`/`.hpp`, `main.cpp`, `dev_*`, `vision*`,
-  `spill`, `cpu_experts`, the conversation store and the policy headers.
+- `kernels/kernels.cu`, `kernels/fwht.cu`, `kernels/mmq*.cu`, `attention/fattn.cu`:
+  copies of the shared CUDA primitives. In the current milestone the parent
+  compiles each once, in `strata_poly_engine` and `strata_poly_mmq`. The local
+  `CMakeLists.txt` is not added by the parent for that reason.
+- The engine frame: `runtime/engine.cpp`/`.hpp`, `runtime/main.cpp`,
+  `runtime/dev_*`, `vision/vision*`, `cache/spill`, `experts/cpu_experts`, the
+  conversation store and the policy headers.
 
 ## Pending
 

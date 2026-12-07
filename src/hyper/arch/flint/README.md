@@ -17,7 +17,13 @@ in `CMakeLists.txt` is the build entry.
 
 | path | what |
 | --- | --- |
-| root `.cpp`, `.cu`, `.hpp`, `.cuh` | this unit's files, the shared engine frame, and the shared kernel copies |
+| `runtime/` | the host frame: `main.cpp`, `engine.cpp`/`.hpp`, `runtime.hpp`, the CLI and environment helpers, `dev_*` |
+| `model/` | `flint.cpp`, this unit's layers |
+| `kernels/` | the CUDA primitives: `kernels.cu`, `fwht.cu`, `mmq*`, `native_mmvq.cu`, `fused_gr.cu`, the `.cuh` helpers and the `gdn_mma*` headers |
+| `experts/`, `cache/`, `drafter/`, `platform/`, `vision/` | the expert, conversation-store, drafter, device/memory and vision modules |
+| `tests/kernels/`, `tests/host/`, `tests/bench/`, `tests/manual/` | the tests, benches and parity tools |
+| `flint.hpp` | the unit's header, at the folder root |
+| `BUILD.txt` | the 21 sources the parent compiles |
 | `CMakeLists.txt` | `hs_flint_unit`, not added by the parent |
 | `AGENTS.md` | container rules |
 | `ARCHITECTURE.md` | load order, buffers, layer path |
@@ -26,8 +32,8 @@ in `CMakeLists.txt` is the build entry.
 | `ISOLATION.md` | what leaves the folder, and what still names another family |
 | `README.md` | this file |
 
-The unit's own files are `flint.cpp` and `flint.hpp`. There is no dedicated Flint
-test; `sink_attend_test.cu` is the closest and needs a card.
+The unit's own files are `model/flint.cpp` and `flint.hpp`. There is no dedicated Flint
+test; `tests/kernels/sink_attend_test.cu` is the closest and needs a card.
 
 ## Removed
 
@@ -39,12 +45,13 @@ are listed in `ISOLATION.md`.
 
 ## What remains shared
 
-- `kernels.cu`, `fwht.cu`, `mmq*.cu`, `fattn.cu` and the `gdn_mma*` kernels:
-  copies of the shared CUDA primitives. In the current milestone the parent
-  compiles each once, in `strata_poly_engine` and `strata_poly_mmq`. The local
-  `CMakeLists.txt` compiles no `.cu` file.
-- The engine frame: `engine.cpp`/`.hpp`, `main.cpp`, `dev_*`, `vision*`,
-  `spill`, `cpu_experts`, the conversation store and the policy headers.
+- `kernels/kernels.cu`, `kernels/fwht.cu`, `kernels/mmq*.cu` and the
+  `kernels/gdn_mma*` kernels: copies of the shared CUDA primitives. In the current
+  milestone the parent compiles each once, in `strata_poly_engine` and
+  `strata_poly_mmq`. The local `CMakeLists.txt` compiles no `.cu` file.
+- The engine frame: `runtime/engine.cpp`/`.hpp`, `runtime/main.cpp`, `runtime/dev_*`,
+  `vision/vision*`, `cache/spill.*`, `experts/cpu_experts.*`, the conversation store
+  and the policy headers.
 
 ## Pending
 

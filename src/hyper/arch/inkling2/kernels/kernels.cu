@@ -4,10 +4,6 @@
 #include "kernels/fwht.hpp"
 #include "core/gpu_tier.hpp"
 #include "kernels/dp4a.hpp"
-#ifdef HYPER_GDN_MMA
-#include "gdn_mma.hpp"
-#include "kernels/gdn_mma_policy.hpp"
-#endif
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -97,7 +93,7 @@ __global__ void gemv_kernel(const W* __restrict__ w, const float* __restrict__ x
 
 // The threads of a block that sums over n values.  A thread reads its values one after the other, and a kernel
 // this small takes as long as those reads in a row: four a thread at most, while a block has the threads.  With
-// 256 threads for 4096 values, GLM 5.3 Flash's layer norms, small products and stream mixing were 2.7 of the 11
+// 256 threads for 4096 values the layer norms, small products and stream mixing were 2.7 of the 11
 // ms a token its card worked before a layer's router had its scores.
 int sum_threads(int n) {
     int threads = 128;
@@ -115,7 +111,7 @@ void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_pe
 
 // A prompt batch's product with a matrix of few rows (a gate a head, the indexer's weights).  cuBLAS cuts such a
 // product into a few blocks that each walk all of n_in: 0.44 ms for 1,024 tokens of 2,048 values and 32 outputs on
-// an RTX 5090, a quarter of what Qwen3.6's recurrent layers took to read a prompt.  A block here has SMALL_TOK tokens
+// an RTX 5090, a quarter of what the recurrent layers took to read a prompt.  A block here has SMALL_TOK tokens
 // and SMALL_OUT outputs, a warp a token and a lane an output, and takes the inputs SMALL_K values at a time.
 constexpr int SMALL_TOK = 8, SMALL_OUT = 32, SMALL_K = 64;
 
@@ -1472,7 +1468,7 @@ __global__ void attn_value_kernel(const float* __restrict__ score, const half* _
     }
 }
 
-// attend() for a few tokens over the whole conversation, for heads of 64 values in groups of 4 (LFM2's) or of 128
+// attend() for a few tokens over the whole conversation, for heads of 64 values in groups of 4 or of 128
 // in groups of 8: the keys in blocks of `split` (SPLIT_KEYS unless HYPER_Q4_SPLIT_KEYS says otherwise), a
 // launch block each with a group and a token, which scores them (half a warp a row of 64 values, a warp one of 128),
 // takes the softmax's exponentials of its block for each head (a warp a head) and their values; attn_join_kernel adds
@@ -1980,7 +1976,7 @@ template <int ahead> __device__ __forceinline__ void flash_wait() {
 }
 #endif
 
-// attend_batch() for heads of 64 values in groups of 4 (LFM2's), the way FlashAttention-2 goes: a launch block takes
+// attend_batch() for heads of 64 values in groups of 4, the way FlashAttention-2 goes: a launch block takes
 // FLASH_TOKENS tokens of a group, 64 rows of queries with a token's 4 heads side by side, a warp 16 of them, and walks
 // the keys FLASH_KEYS at a time on the tensor cores, keeping each row's softmax as it goes, so no score leaves the
 // registers.  The queries and the weights are rounded to halves and the products sum floats, as with the cuBLAS
@@ -2395,7 +2391,7 @@ constexpr int CONV_ROWS = 16;
 
 // conv4_silu_kernel for a call that leaves no snapshots: a thread a channel of a token, the inputs before the call's
 // first token from the state, the same sum in the same order.  A thread that walked a channel's tokens waited for
-// each token's input in turn: most of the time Qwen3.6's recurrent layers took to read a prompt.
+// each token's input in turn: most of the time the recurrent layers took to read a prompt.
 __global__ void conv4_silu_rows_kernel(const float* __restrict__ x, const float* __restrict__ state,
                                        const float* __restrict__ w, float* __restrict__ out, int channels) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2409,7 +2405,7 @@ __global__ void conv4_silu_rows_kernel(const float* __restrict__ x, const float*
     out[size_t(row) * channels + c] = y * sigmoid(y);
 }
 
-// LFM2's short convolution.  A token's in_proj row is B, C and x, `channels` values each; the convolution runs over
+// The gated short convolution between two projections.  A token's in_proj row is B, C and x, `channels` values each; the convolution runs over
 // B * x with three taps, and C scales its output.  The state is the two B * x before the call, oldest first.  A
 // thread is a channel and walks the tokens; the state as it is after a token of `snaps` goes to snap.
 __global__ void shortconv_kernel(const float* __restrict__ bcx, float* __restrict__ state,
@@ -2508,19 +2504,6 @@ __global__ void gdn_gates_kernel(float* __restrict__ alpha, float* __restrict__ 
     alpha[at] = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * a[h]);
     beta[at] = sigmoid(beta[at]);
 }
-
-#ifdef HYPER_GDN_MMA
-__global__ void gdn_log_gates_kernel(float* __restrict__ alpha, float* __restrict__ beta, const float* __restrict__ dt,
-                                 const float* __restrict__ a, int n_head, int n) {
-    const int at = blockIdx.x * blockDim.x + threadIdx.x;
-    if (at >= n) return;
-    const int h = at % n_head;
-    const float g = alpha[at] + dt[h];
-    alpha[at] = (g > 20.0f ? g : logf(1.0f + expf(g))) * a[h];
-    beta[at] = sigmoid(beta[at]);
-}
-
-#endif
 
 // The state's update, a warp a column: the blocks of a head share its columns among their warps, and a lane holds
 // every 32nd value of its warp's column, so a column is read and written as whole lines and its two sums are a
@@ -2639,7 +2622,7 @@ __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict_
     out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * (gate * sigmoid(gate));
 }
 
-// conv4_silu_kernel for a block of tokens that see each other (Clover): a token's sum adds its next three inputs
+// conv4_silu_kernel for a block of tokens that see each other: a token's sum adds its next three inputs
 // in the block, input t + d times right[d - 1], to the causal one.  The state is read and left as it was.
 __global__ void conv4_block_silu_kernel(const float* __restrict__ x, const float* __restrict__ state,
                                         const float* __restrict__ w, const float* __restrict__ right,
@@ -2657,7 +2640,7 @@ __global__ void conv4_block_silu_kernel(const float* __restrict__ x, const float
     }
 }
 
-// A value head's weights in a block of tokens that see each other (Clover's gated delta net in a block): token
+// A value head's weights in a block of tokens that see each other (a gated delta net in a block): token
 // i's softmax over the block's tokens j, by the unscaled dot product of their normed query and key times the
 // head's logit scale, and over the head's recurrent state, by bias + c * log(rows / 32).  w gets rows + 1 a token
 // a head, the state's last.  qkv as gdn_norm_kernel left it: its queries are scaled by 1 / sqrt(dim).  A block a
@@ -3419,8 +3402,8 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
         attn_softmax_kernel<<<dim3(n_head, c), 256, 0, cs(stream)>>>(score, keys, (long long) pos, first, c, window,
                                                                     last, at, wt, per, sinks);
         // Two blocks of queries a launch block read the values half as often, where the launch still has
-        // blocks for most of the card's 36 multiprocessors: for Qwen3.6's two tokens they are half as many and
-        // slower, for three or four tokens and for Gemma 4's full layers faster.
+        // blocks for most of the card's 36 multiprocessors: for two tokens they are half as many and
+        // slower, for three or four tokens and for full layers faster.
         // The scores are dead after softmax. Reuse them for the partial sums,
         // leaving the transposed weights behind them intact. Off by default.
         const int dims = grid(dim, VALUE_DIMS);
@@ -3576,7 +3559,7 @@ __device__ __forceinline__ void attn_scores_by_q8(int n, const int8_t* __restric
 // lanes cover WARP / LANES of the group's heads at once and a call walks the queries a round of those at a time.
 // The form above cannot describe such a head, and this is why: a lane must own a whole dp4a step - four codes -
 // and no more than one 32-value block, so PER is 4, 8 or 16 and a head of 64 values needs 4, 8 or 16 lanes.
-// LFM2.5's 24B-A2B has 32 heads of 64 values, 8 of them holding keys, so PER = 8 over 8 lanes - the group's four
+// A 24B-A2B model has 32 heads of 64 values, 8 of them holding keys, so PER = 8 over 8 lanes - the group's four
 // queries are exactly one round of a warp.  The products, the deltas and the sums are the form above's, and so is
 // the order they are added in: a lane's run is one delta's, and the tree is the same with LANES for WARP (an XOR
 // by less than LANES never leaves a head's own lanes).
@@ -4384,40 +4367,6 @@ void shortconv(const float* bcx, float* state, const float* w, float* out, int c
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("shortconv: ") + cudaGetErrorString(e));
 }
-
-#ifdef HYPER_GDN_MMA
-bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
-                  const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
-                  float norm_eps, void* stream, bool snapshots) {
-    if (!kernels::gdn_mma_shape(dim, n_head, k_heads, rows, snapshots)) return false;
-    const size_t keys = size_t(k_heads) * dim, row = (2 * size_t(k_heads) + n_head) * dim;
-    kernels::GdnMmaArgs args{};
-    args.q = qkv;
-    args.k = qkv + keys;
-    args.v = qkv + 2 * keys;
-    args.log_decay = alpha;
-    args.beta = beta;
-    args.state = args.state_out = s;
-    args.output = out;
-    args.dim = dim;
-    args.heads = n_head;
-    args.key_heads = k_heads;
-    args.rows = rows;
-    args.qk_row_stride = args.v_row_stride = row;
-    args.gate_row_stride = n_head;
-    // Hyper's normalization already includes 1/sqrt(dim) in Q.
-    args.query_scale = 1.f;
-    if (!kernels::gdn_mma_supported(args) || !kernels::gdn_mma_available(dim, n_head, k_heads)) return false;
-    gdn_norm_kernel<<<rows * k_heads, dim, 0, cs(stream)>>>(qkv, dim, k_heads, row, norm_eps);
-    gdn_log_gates_kernel<<<grid(rows * n_head, 256), 256, 0, cs(stream)>>>(alpha, beta, dt, a, n_head, rows * n_head);
-    // Preparation mutates Q/K and gates. Never run stock on these modified inputs
-    // if device availability unexpectedly changes after the preflight above.
-    if (!kernels::gdn_mma_try(args, stream))
-        throw std::runtime_error("GDN MMA: prepared execution became unavailable");
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
-    return true;
-}
-#endif
 
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
               const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,

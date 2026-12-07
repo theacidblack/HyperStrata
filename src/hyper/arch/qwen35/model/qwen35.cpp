@@ -190,7 +190,7 @@ int Qwen35::widest() const { return std::max(d_inner_, n_head_ * head_dim_); }
 void Qwen35::alloc_caches() {
     // q4_0 is the default and the tested format; q8_0 and fp16 are opt-in.  A value the table does not know (kAuto,
     // int8) must not fall through to the fp16 allocation below at 3.6 times the bytes: refuse it and name the
-    // formats, as Flint does.
+    // formats.
     if (opt_.kv_format != KvFmt::kQ4_0 && opt_.kv_format != KvFmt::kQ8_0 && opt_.kv_format != KvFmt::kFp16)
         throw std::runtime_error("Qwen3.6's KV cache is q4_0 by default; --kv q8_0 or --kv fp16 are the only other "
                                  "formats, and this run asked for neither");
@@ -830,8 +830,8 @@ void Qwen35::attn_rows(Block& B, int n) {
 }
 
 // A layer from its input to its router's copy.  A prompt batch's MoE (moe_rows) does its own routing.  A norm and
-// its quantization are one launch, and so are the residual's sum and the next norm (Flint's layer_head has the
-// same pair; the kernel's test holds it to the three launches' bits).
+// its quantization are one launch, and so are the residual's sum and the next norm (the fused kernel is held to
+// the three launches' bits).
 void Qwen35::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
     const int threads = sum_threads(n_embd_);

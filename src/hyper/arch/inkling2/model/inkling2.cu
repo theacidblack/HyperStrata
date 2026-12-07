@@ -412,7 +412,7 @@ __global__ void ink_softcap_kernel(float* logits, int n_keep, int n_all, int row
 
 // ---- the q4_0 cache store, both sides in one launch ----
 
-// The per-block math is store_q4_kernel's (kernels.cu:474-508), which is quantize_row_q4_0_ref's: d = max / -8
+// The per-block math is store_q4_kernel's (kernels.cu:478-509), which is quantize_row_q4_0_ref's: d = max / -8
 // with the signed extreme (d may be negative, stored as is), truncation with an upper clamp only, and values j
 // and j + 16 in byte j's nibbles.  K and V go out in one grid: a block past the K half writes V, so a layer
 // costs one launch for both sides instead of two.
@@ -489,7 +489,7 @@ constexpr size_t kValueShared = size_t(36) << 10;
 static_assert(kMaxPer * kValueKeys <= 32, "a warp's weights are a lane each");
 
 // The fused read: a lane's `n` values of a q4_0 row's head g, straight from the nibbles.  dev's proven arithmetic
-// (kernels.cu:1756-1767, attn_split_kernel) and block order: ggml Q4_0, values j and j + 16 share byte j as its low
+// (kernels.cu's attn_split_kernel) and block order: ggml Q4_0, values j and j + 16 share byte j as its low
 // and high nibbles; g * dim is a multiple of 32, so the lane's values lie in one 32-value block, byte
 // (off >> 5) * 16 + ((off & 31) & 15), scale scales[(row * n_kv + g) * (dim / 32) + off / 32], and
 // value = (nibble - 8) * scale.  off is the lane's first value within the head.

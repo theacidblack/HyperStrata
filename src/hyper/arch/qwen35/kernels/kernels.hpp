@@ -1,8 +1,8 @@
 // include/hyper/hyper/kernels.hpp - the float kernels of the forward passes.
 //
 // Every call enqueues on the given CUDA stream and returns; nothing here but blas_create allocates or waits.
-// Pointers are device pointers.  The math follows llama.cpp's graphs (src/models/glm5-next.cpp, qwen35moe.cpp and
-// gemma4.cpp) and the ggml ops they build, which are the reference the engine is checked against.
+// Pointers are device pointers.  The math follows llama.cpp's graph (src/models/qwen35moe.cpp) and the ggml ops it
+// builds, which are the reference the engine is checked against.
 //
 // A call works on `rows` tokens at consecutive positions.  A buffer of per-token values holds them row after row,
 // each row as long as the one-token case describes.
@@ -28,7 +28,7 @@ void bf16_to_f32(const uint16_t* w, float* out, size_t n, void* stream);
 /// Before a Q8_1 quantization whose blocks keep their sums in halves (llama.cpp's MMQ for Q4_K, Q5_K, Q2_K, Q4_1,
 /// Q5_1 and IQ1_S rows; Mmq::half_sums()): each of the rows of x (ld floats apart, width values) whose sums or
 /// values would leave a half's range is divided by a power of two, and factor[r] holds it (1 for the others).  A
-/// SwiGLU's output can be that large: Flint's reaches 45,000, and a block of 32 summed past 65,504 is infinite.
+/// SwiGLU's output can be that large: 45,000 has been seen, and a block of 32 summed past 65,504 is infinite.
 /// The products of the divided rows are the true ones divided by the same power, to the bit: scale_rows() puts
 /// them back.
 void guard_half_sums(float* x, int64_t ld, int width, int rows, float* factor, void* stream);
@@ -43,19 +43,7 @@ void scale_rows(float* y, int64_t ld, int width, int rows, const int32_t* place,
 void rms_norm(const float* x, const float* w, float* y, int n, int rows, float eps, void* stream, int y_stride = 0);
 /// The threads of a block that sums over n values (rms_norm()'s among them).
 int sum_threads(int n);
-/// y = (x - mean) / sqrt(var + eps) * w + b.
-void layer_norm(const float* x, const float* w, const float* b, float* y, int n, int rows, float eps, void* stream);
 
-/// The delta-rule step of every head and the gated output, token after token.  qkv: the conv outputs.  g1:
-/// f_b(f_a(x)) + dt bias (d_inner); it gates the state's decay per key dimension, as in ggml's gated_delta_net op.
-/// a: per head.  beta: per head, before the sigmoid.  s: n_head * head_dim * head_dim, updated.  g2: g_b(g_a(x))
-/// (d_inner).  out = rms_norm(o) * o_norm * sigmoid(g2), d_inner values.  A call of 32 rows or more without snap
-/// takes three launches for the same bits, and leaves its work in qkv and g1.
-void kda_step(float* qkv, float* g1, const float* a, const float* beta, float* s, const float* g2,
-              const float* o_norm, float* out, int head_dim, int n_head, int rows, float gate_lower_bound,
-              float norm_eps, void* stream, float* snap = nullptr, size_t stride = 0, int n_snap = 0);
-
-/// Stores the tokens' MLA latents (n values each) as fp16 from row `pos` of the layer's cache.
 void store_f16(const float* x, uint16_t* cache, int n, int64_t pos, int rows, void* stream, int rotate_width = 0);
 /// The same from the row the card holds at `at` when the launch runs; with `ring`, a row is its number % ring.
 void store_f16_at(const float* x, uint16_t* cache, int n, const long long* at, int rows, int ring, void* stream,
@@ -92,9 +80,6 @@ bool probe_mma_layout();
 /// fp16 tensor-core kernels need only Turing.  False under HIP, before Ampere, and on an older card's PTX.
 bool int8_tensor_cores();
 
-/// A study, not part of the engine: the same 16x8x256 product through the tensor cores and through dp4a, in ms.
-void probe_mma_speed(double* mma_ms, double* dp4a_ms);
-
 /// Stores the tokens' latents (n_kv * head_dim values a row, every kQ8_0Values of them a block) as codes and their
 /// deltas from row `pos` of the layer's cache; `at` and `ring` as in store_f16_at.  Half the bytes a token takes.
 void store_int8(const float* x, int8_t* code, uint16_t* delta, int n_kv, int head_dim, int64_t pos, int rows,
@@ -116,48 +101,9 @@ void store_q4(const float* x, uint8_t* quants, uint16_t* scales, int n, int64_t 
 /// The same from the row the card holds at `at` when the launch runs; with `ring`, a row is its number % ring.
 void store_q4_at(const float* x, uint8_t* quants, uint16_t* scales, int n, const long long* at, int rows, int ring,
                  void* stream, int rotate_width = 0);
-/// Attention over cached latents for the tokens from position `pos`.  q: n_head * rank absorbed queries a token.
-/// The first dense_rows tokens attend to every cache row up to their own.  The others each have a list in sel
-/// (sel_stride apart): top_rows cache rows, then the rows of the pool their own position is still filling.
-/// out: n_head * rank a token, the attention-weighted latents per head.
-/// It takes `chunk` tokens at a time: their keys are copied to `keys` as floats (rank a key), and two cuBLAS
-/// products per chunk do the rest, with `score` (n_head a key) between them.  Both buffers hold a chunk of tokens
-/// with the most keys a token has: top_rows + kpool - 1, or the context if that is less.  Throws
-/// std::runtime_error.
-void dsa_attend(void* blas, const float* q, const uint16_t* cache, const int32_t* sel, int sel_stride, int top_rows,
-                int kpool, int64_t pos, int rows, int dense_rows, float* keys, float* score, int chunk, float* out,
-                int rank, int n_head, float scale, void* stream);
-/// A cuBLAS handle that enqueues on `stream`, for dsa_attend and gemm_f32.  Throws std::runtime_error.
+/// A cuBLAS handle that enqueues on `stream`, for gemm_f32.  Throws std::runtime_error.
 void* blas_create(void* stream);
 void blas_destroy(void* blas);
-
-/// The indexer's cache: a pool's key once its kpool rows are in, dim floats a pool in `pool`, and the latest rows'
-/// keys and gates in `ring`, key (dim) | gate (dim) a row, the row of position p at p % ring_rows.  fp32.
-/// Stores the tokens' keys and gates from position `pos`.
-void idx_store(const float* key, const float* gate, float* ring, int ring_rows, int dim, int64_t pos, int rows,
-               void* stream);
-/// For each of the positions from `pos` that ends a pool: the pool's key from its kpool rows.  ape: (dim, kpool).
-void idx_pool(const float* ring, int ring_rows, float* pool, const float* ape, int dim, int kpool, int64_t pos,
-              int rows, void* stream);
-/// For the tokens from position `pos`: score[p] = sum_h relu(q[h] . pool[p]) * w[h] for the pools p that are
-/// complete at the token's position.  A token's scores start score_stride apart.  w is the raw indexer_proj
-/// output; the 1/sqrt(dim * n_head) factor is applied here.  Throws std::invalid_argument unless dim is 128 and
-/// n_head 32 or less.
-void idx_score(const float* q, const float* w, const float* pool, float* score, int score_stride, int dim,
-               int n_head, int kpool, int64_t pos, int rows, void* stream);
-/// idx_score() for a prompt batch: the products of the queries and the pools' keys through cuBLAS, as many tokens
-/// at a time as have theirs in the work_floats floats of `work`, n_head for each pool of the call's last token.
-/// A score has other last bits than idx_score()'s.  Throws std::runtime_error, and std::invalid_argument when
-/// work has no room for a token.
-void idx_score_batch(void* blas, const float* q, const float* w, const float* pool, float* score, int score_stride,
-                     int dim, int n_head, int kpool, int64_t pos, int rows, float* work, size_t work_floats,
-                     void* stream);
-/// For each of the tokens from position `pos`, from its scores: the n_top pools with the highest, the lower pool
-/// first among equals, as their kpool rows each in that order, then the rows that are in no whole pool yet.  A
-/// token's list starts sel_stride apart and takes n_top * kpool + kpool - 1 at most.  Every token has n_top
-/// whole pools or more.
-void idx_select(const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, int kpool,
-                int64_t pos, int rows, void* stream);
 
 /// out = silu(min(gate, limit)) * clamp(up, -limit, limit).
 void swiglu_clamp(const float* gate, const float* up, float* out, int n, float limit, void* stream);
@@ -205,10 +151,8 @@ struct ScaledRows {
     float w[32];
 };
 void add_scaled(const ScaledRows& rows, int count, int n, void* stream);
-/// acc[row] += b for each of the rows of n values.
-void add_bias(const float* b, float* acc, int n, int rows, void* stream);
 
-// ---- attention over a key and value cache (qwen35moe, gemma4), and the gated delta net with one decay a head
+// ---- attention over a key and value cache (qwen35moe), and the gated delta net with one decay a head
 
 /// For `rows` tokens of `heads` heads each: a head's RMS norm with the weights w (dim values, the same for every
 /// head; null: none), then ggml's rotary embedding on its first n_rot values in the NeoX pairing: value i goes
@@ -263,7 +207,7 @@ struct Kvq4 {
 /// `(float)codes[..] * __half2float(scales[..])`.  The fp16 path is unchanged where they are left null.
 /// With `kq4` or `vq4` (quants not null) that cache is read as Q4_0 instead: a 32-value block's nibble
 /// dequantizes as `(nibble - 8) * __half2float(scales[..])`.  A cache is q8 or q4, never both.
-/// With `sinks` (n_head floats on the card, flint's), each head's softmax has one more logit, its sink, which
+/// With `sinks` (n_head floats on the card), each head's softmax has one more logit, its sink, which
 /// weighs no value: it only takes weight from the rows.
 void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows, float* score,
             int chunk, float* out, int dim, int n_head, int kv_heads, float scale, void* stream, int window = 0,
@@ -315,8 +259,6 @@ void attend_int8_mixed(const float* q, KvInt8 q8, KvInt8 k, const uint16_t* v_h,
                        float* score, int chunk, float* out, int dim, int n_head, int kv_heads, float scale,
                        void* stream, int window = 0, int ring = 0, bool whole = false,
                        const long long* at = nullptr, int room = 0);
-/// x = cap * tanh(x / cap).
-void softcap(float* x, size_t n, float cap, void* stream);
 /// The first of the largest of n logits and the softmax's probability of it, summed without the logits more than
 /// 20 below it.
 struct Likeliest {
@@ -335,12 +277,6 @@ void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool
 /// the tokens' order, `stride` floats apart.
 void conv4_silu(const float* x, float* state, const float* w, float* out, int channels, int rows, void* stream,
                 float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
-/// LFM2's gated short convolution (llama.cpp's shortconv block between its two projections).  bcx: B, C and x of a
-/// token, `channels` values each, as the in_proj writes them.  out = C * conv3(B * x), `channels` values a token,
-/// a causal convolution of three taps w (3, channels).  state: the 2 B * x before the call a channel, oldest
-/// first, advanced here by `rows` tokens.  snap, stride, snaps: as conv4_silu's.
-void shortconv(const float* bcx, float* state, const float* w, float* out, int channels, int rows, void* stream,
-               float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
 /// The delta-rule step of every value head and its gated output, token after token: ggml's gated_delta_net op
 /// with one decay a head.  qkv: a token's conv outputs, the k_heads key heads' q, their k, then the n_head value
 /// heads' v, dim values each; value head h reads key head h % k_heads.  alpha and beta: n_head a token, as their
@@ -368,59 +304,5 @@ void gdn_block(float* qkv, float* alpha, float* beta, const float* dt, const flo
 /// of that sum while the ones before them hold less than `share` of it.  The others' scores become -inf in every
 /// row.  Ties go to the lower expert.  n_expert is a multiple of 32, up to 1024.
 void coreset_mask(float* logits, int n_expert, int n_used, int rows, float share, void* stream);
-
-// ---- DeepSeek V4 (deepseek4): one key head that is its value too, a window of raw rows, rows compressed 4 or 128
-// to one, and an indexer that picks among the 4-to-1 rows
-
-/// ggml_rope_ext's turn in the normal pairing (value i with i + 1), with YaRN.  corr0 and corr1 are what
-/// ggml_rope_yarn_corr_dims() gives; attn_factor is the magnitude the turn starts from.
-struct Rope {
-    float theta_scale = 1.f;   ///< freq_base^(-2 / n_rot)
-    float freq_scale = 1.f, ext_factor = 0.f, attn_factor = 1.f;
-    float corr0 = 0.f, corr1 = 0.f;
-};
-/// For `rows` tokens of `heads` heads of dim values: with norm, each head RMS-normed without weights; then the
-/// n_rot values from `off` turned by the position and the others kept.  Token t's position is pos + t * step.
-/// back: the turn the other way (ggml_rope_ext_back).  y may be x.  With `at` (step 1), token t's position is what
-/// the card holds at at[2 * t] when the launch runs: a launch recorded once is replayed for every position.  The
-/// kernels below take `at` the same way.
-void dsv4_rope(const float* x, float* y, int dim, int heads, int off, int n_rot, const Rope& r, int64_t pos,
-               int step, int rows, bool norm, float eps, bool back, void* stream, const long long* at = nullptr);
-/// A compressor's rows into its rings, position p at ring row p % ring: kv as it is, and score plus
-/// ape[p % ratio].  width values a row.
-void dsv4_state(const float* kv, const float* score, const float* ape, float* ring_kv, float* ring_score, int ring,
-                int width, int ratio, int64_t pos, int rows, void* stream, const long long* at = nullptr);
-/// For each of the `rows` tokens from position pos that ends a block of ratio positions, the block's compressed row
-/// into `cache` (fp16, dim values a block, at the block's index): value d is the sum over the block's rows of
-/// softmax(score) * kv, RMS-normed with `norm` (dim weights), its last n_rot values turned by the block's first
-/// position.  Block b's rows are the ratio from position b * ratio, with their first dim values.  With overlap a
-/// row is 2 * dim values: the block's rows give their second dim, and the ratio rows before the block their first
-/// dim (a row before the sequence is left out).  dim is a multiple of 32 up to 1024.
-void dsv4_squeeze(const float* ring_kv, const float* ring_score, int ring, int dim, int ratio, bool overlap,
-                  const float* norm, float eps, const Rope& r, int n_rot, int64_t pos, int rows, uint16_t* cache,
-                  void* stream, const long long* at = nullptr);
-/// The indexer's scores of the tokens from position pos: score[b] = scale * sum_h w[h] * relu(q[h] . key[b]) for
-/// the compressed rows b < (pos + t + 1) / ratio.  q: n_head * dim a token; w: n_head; keys: fp16, dim a row.  A
-/// token's scores start score_stride apart.  dim must be 128.  Throws std::invalid_argument, and
-/// std::runtime_error when the card's shared memory has no room for a token's queries.
-/// With `at`, the launch is sized for the tokens of positions below `room`.
-void dsv4_idx_score(const float* q, const float* w, const uint16_t* keys, float* score, int score_stride, int dim,
-                    int n_head, int ratio, int64_t pos, int rows, float scale, void* stream,
-                    const long long* at = nullptr, int room = 0);
-/// For each token from position pos, its compressed rows to attend, in their order: the n_top with the highest
-/// scores, the lower row first among equals, or all of them when it sees n_top or fewer.  sel_stride apart.
-void dsv4_select(const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, int ratio,
-                 int64_t pos, int rows, void* stream, const long long* at = nullptr);
-/// The attention of the tokens from position pos.  Token t (position p) attends the raw rows of the `window`
-/// positions up to p (row p at p % ring of `raw`), then compressed rows of `comp`: with sel, the
-/// min((p + 1) / ratio, top) of its list; without, every one below (p + 1) / ratio; with comp null, none.  The
-/// keys are fp16, dim values a row, and each key is its value too.  q: n_head * dim a token; sinks: a logit a
-/// head that takes part in the softmax with no value.  out: n_head * dim a token.  Throws std::runtime_error when
-/// a token's keys do not fit the card's shared memory.  With `at`, the launch is sized for positions below `room`.
-void dsv4_attend(const float* q, const uint16_t* raw, int ring, int window, const uint16_t* comp, int ratio,
-                 const int32_t* sel, int sel_stride, int top, const float* sinks, float* out, int dim, int n_head,
-                 float scale, int64_t pos, int rows, void* stream, const long long* at = nullptr, int room = 0);
-/// y[g][t] = x[t][g] for `rows` tokens of `groups` groups of n values; with back, y[t][g] = x[g][t].
-void permute_groups(const float* x, float* y, int n, int groups, int rows, bool back, void* stream);
 
 }  // namespace hyper

@@ -1748,8 +1748,8 @@ __global__ void native_mmvq_slots_kernel(S slots, int n_in, int n_out) {
 // native_mmvq_slots_kernel when a row's blocks all fall to the first warp's lanes (blocks_per_row * T <= WARP, e.g. an
 // expert's IQ4_XS down projection of 512 values: 2 blocks, 16 lanes): there the other warps only add zeros, so each
 // warp takes rows of its own instead - the same lanes' terms, the same three zero partials and the same warp_sum,
-// bit for bit, with a quarter of the blocks and no shared memory or barrier.  Qwen3.6 UD-Q3_K_M on an RX 7800 XT:
-// the down products were 32% of a decode's GPU time at ~75 GB/s.  Taken where native_mmvq_slots_wide() says so.
+// bit for bit, with a quarter of the blocks and no shared memory or barrier.  On an RX 7800 XT a Q3_K_M file's
+// down products were 32% of a decode's GPU time at ~75 GB/s.  Taken where native_mmvq_slots_wide() says so.
 template<typename F, int ROWS, typename S, int G = 1>
 __launch_bounds__(WARPS * WARP)
 __global__ void native_mmvq_slots_warp_kernel(S slots, int n_in, int n_out) {

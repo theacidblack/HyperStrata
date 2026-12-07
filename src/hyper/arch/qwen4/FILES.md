@@ -4,7 +4,7 @@ Inventory of `src/hyper/arch/qwen4`, wave 2 (2026-12-07). Every row and every
 count below was derived by listing this folder after the wave-2 deletions; no
 number here is carried over from an earlier page.
 
-Totals: **144 files, 3,123,047 bytes**. That is 143 source and document files
+Totals: **144 files, 3,017,800 bytes**. That is 143 source and document files
 plus `BUILD.txt`. The 143 are 35 compiled sources, 80 headers (`.hpp`/`.cuh`),
 18 test and bench files and 10 Markdown documents.
 
@@ -116,8 +116,8 @@ forwarding stub.
 
 | file | bytes | role |
 | --- | ---: | --- |
-| `kernels.cu` | 258,648 | the engine's general kernels |
-| `kernels.hpp` | 36,357 | its declarations |
+| `kernels.cu` | 170,033 | the engine's general kernels |
+| `kernels.hpp` | 19,725 | its declarations |
 | `fwht.cu` | 1,987 | the KV head's Hadamard transform |
 | `fwht.hpp` | 3,385 | its declarations |
 | `native_mmvq.cu` | 174,441 | the native quantized matrix-vector product |

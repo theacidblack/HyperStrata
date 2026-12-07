@@ -20,7 +20,6 @@ drafter/suffix_drafter.cpp
 # cu
 kernels/kernels.cu
 kernels/fwht.cu
-kernels/gdn_mma.cu
 model/inkling2.cu
 kernels/mmq.cu
 kernels/mmq_nvfp4.cu

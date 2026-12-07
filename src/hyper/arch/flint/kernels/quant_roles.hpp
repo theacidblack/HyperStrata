@@ -57,8 +57,8 @@
     X(2) X(3) X(6) X(8) X(12) X(13) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(40) X(42)
 #endif
 
-// The grouped-expert down set. Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per
-// row); Flash-Next's FF 640 never selects them. Q6_K (14) is opt-in, as above.
+// The grouped-expert down set. Q5_K / Q6_K downs need a row of whole 256-blocks (FF 512 does); an FF of 640
+// never selects them. Q6_K (14) is opt-in, as above.
 #ifdef HYPER_Q6K_EXPERTS
 #define HYPER_D_FMTS(X) X(2) X(3) X(6) X(7) X(8) X(13) X(14) X(19) X(20) X(23) X(40) X(42)
 #else

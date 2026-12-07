@@ -26,7 +26,6 @@ namespace hyper {
 namespace {
 
 constexpr int WARP = 32;
-constexpr int KEY_BLOCK = 16;   // cache rows one block of dsa_keys_kernel copies
 // attn_score_kernel: a block's warps, a row and a group each; the values of a key a thread reads at a step; the
 // queries a key's values are kept for; attn_score_reg_kernel's rows a warp
 constexpr int SCORE_WARPS = 8, SCORE_VALUES = 4, SCORE_QUERIES = 4, SCORE_KEYS = 8;
@@ -35,9 +34,6 @@ constexpr int SCORE_WARPS = 8, SCORE_VALUES = 4, SCORE_QUERIES = 4, SCORE_KEYS =
 constexpr size_t kAttendResults = size_t(8) << 20;
 // attn_value_kernel: a block's value dimensions, a sum's shares, a block's queries
 constexpr int VALUE_DIMS = 32, VALUE_SHARES = 32, VALUE_QUERIES = 8;
-constexpr int KDA_TERMS = 16, KDA_COLUMNS = 16;   // kda_state_kernel: a thread's values, a block's columns
-// the indexer: a key's values; idx_score_kernel's keys a tile and tokens a block; idx_select_kernel's threads
-constexpr int IDX_DIM = 128, IDX_TILE = 32, IDX_WARPS = 8, IDX_SELECT = 1024;
 
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
@@ -97,7 +93,7 @@ __global__ void gemv_kernel(const W* __restrict__ w, const float* __restrict__ x
 
 // The threads of a block that sums over n values.  A thread reads its values one after the other, and a kernel
 // this small takes as long as those reads in a row: four a thread at most, while a block has the threads.  With
-// 256 threads for 4096 values, GLM 5.3 Flash's layer norms, small products and stream mixing were 2.7 of the 11
+// 256 threads for 4096 values, the small norms, products and stream mixing were 2.7 of the 11
 // ms a token its card worked before a layer's router had its scores.
 int sum_threads(int n) {
     int threads = 128;
@@ -113,7 +109,7 @@ void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_pe
     gemv_kernel<W><<<dim3(n_out, rows), threads, 0, (cudaStream_t) stream>>>(w, x, y, n_in, n_out, rows_per_x);
 }
 
-// A prompt batch's product with a matrix of few rows (a gate a head, the indexer's weights).  cuBLAS cuts such a
+// A prompt batch's product with a matrix of few rows (a gate a head, a router's weights).  cuBLAS cuts such a
 // product into a few blocks that each walk all of n_in: 0.44 ms for 1,024 tokens of 2,048 values and 32 outputs on
 // an RTX 5090, a quarter of what Qwen3.6's recurrent layers took to read a prompt.  A block here has SMALL_TOK tokens
 // and SMALL_OUT outputs, a warp a token and a lane an output, and takes the inputs SMALL_K values at a time.
@@ -161,7 +157,7 @@ gemm_small_kernel(const float* __restrict__ w, const float* __restrict__ x, floa
 
 // gemm_small_kernel for more outputs (a router's 128 or 256): a block TILE_TOK tokens and TILE_OUT outputs, a thread
 // 4 of each, so a value read from shared memory serves 4 products where it served one.  For 2,048 tokens of 2,048
-// values and 256 outputs gemm_small_kernel took 0.34 ms on an RTX 5090, 241 ms of the 3.7 s Flint read a prompt of
+// values and 256 outputs gemm_small_kernel took 0.34 ms on an RTX 5090, 241 ms of a 3.7 s prompt read of
 // 29,816 tokens in.  Each output is still one fmaf after the other in the inputs' order: the same bits.
 constexpr int TILE_TOK = 32, TILE_OUT = 64, TILE_K = 32;
 
@@ -259,159 +255,6 @@ __global__ void rms_norm_kernel(const float* __restrict__ x, const float* __rest
     ss = block_sum(ss, part);
     const float scale = 1.0f / sqrtf(ss / float(n) + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = w ? xr[i] * scale * w[i] : xr[i] * scale;
-}
-
-__global__ void layer_norm_kernel(const float* __restrict__ x, const float* __restrict__ w,
-                                  const float* __restrict__ b, float* y, int n, float eps) {
-    __shared__ float part[8];
-    const float* xr = x + size_t(blockIdx.x) * n;
-    float* yr = y + size_t(blockIdx.x) * n;
-    float s = 0.0f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i];
-    const float mean = block_sum(s, part) / float(n);
-    float v = 0.0f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float d = xr[i] - mean;
-        v += d * d;
-    }
-    const float scale = 1.0f / sqrtf(block_sum(v, part) / float(n) + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = (xr[i] - mean) * scale * w[i] + b[i];
-}
-
-// One block per head, and a column of the state to every `lanes` threads of it: a thread holds every lanes-th
-// value of its column, so a column's two sums are a few terms a thread and a sum over its threads.  A thread a
-// column read the column's 128 values one after the other, twice, and that was 25 microseconds a token.  The
-// block walks the tokens.  s[i + hd * j] holds key dimension i of column j.  blockDim.x is hd * lanes, up to 1024,
-// so the bound: without it sm_70 gave the kernel 72 registers a thread and its launch failed.
-__global__ void __launch_bounds__(1024)
-kda_step_kernel(const float* __restrict__ qkv, const float* __restrict__ g1, const float* __restrict__ a,
-                const float* __restrict__ beta, float* __restrict__ s, const float* __restrict__ g2,
-                const float* __restrict__ o_norm, float* __restrict__ out, int hd, int n_head, int rows,
-                float lower_bound, float norm_eps, float* __restrict__ snap, size_t stride, int n_snap) {
-    __shared__ float part[32];
-    __shared__ float qn[256], kn[256], decay[256];
-    const int lanes = int(blockDim.x) / hd;
-    const int h = blockIdx.x, j = threadIdx.x / lanes, lane = threadIdx.x % lanes;
-    const bool first = lane == 0;   // the thread that stands for its column in the sums over the head
-    const size_t d_inner = size_t(hd) * n_head, plane = d_inner * rows;
-    float* col = s + (size_t(h) * hd + j) * hd;
-    for (int row = 0; row < rows; ++row) {
-        const size_t at = size_t(row) * d_inner + size_t(h) * hd + j;
-        const float q = qkv[at], k = qkv[plane + at], v = qkv[2 * plane + at];
-        const float qs = block_sum(first ? q * q : 0.0f, part);
-        const float ks = block_sum(first ? k * k : 0.0f, part);
-        if (first) {
-            qn[j] = q / sqrtf(qs + 1e-6f) * (1.0f / sqrtf(float(hd)));
-            kn[j] = k / sqrtf(ks + 1e-6f);
-            // the decay gate of key dimension j: exp(lower_bound * sigmoid(-(g1 * a)))
-            decay[j] = expf(lower_bound / (1.0f + expf(g1[at] * a[h])));
-        }
-        __syncthreads();
-        // Which product is fused into which sum is spelled out, here and in kda_state_kernel: left to the
-        // compiler, the two came out with other last bits.
-        float sk = 0.0f;
-        for (int i = lane; i < hd; i += lanes) sk = fmaf(__fmul_rn(col[i], decay[i]), kn[i], sk);
-        sk = lanes_sum(sk, lanes);
-        const float d = (v - sk) * sigmoid(beta[size_t(row) * n_head + h]);
-        float o = 0.0f;
-        float* m = row < n_snap ? snap + size_t(row) * stride + (size_t(h) * hd + j) * hd : nullptr;
-        for (int i = lane; i < hd; i += lanes) {
-            const float n = fmaf(col[i], decay[i], __fmul_rn(kn[i], d));
-            col[i] = n;
-            if (m) m[i] = n;
-            o = fmaf(n, qn[i], o);
-        }
-        o = lanes_sum(o, lanes);
-        // the sum's last barrier also ends this token's reads of qn, kn and decay
-        const float os = block_sum(first ? o * o : 0.0f, part);
-        if (first) out[at] = o / sqrtf(os / float(hd) + norm_eps) * o_norm[j] * sigmoid(g2[at]);
-    }
-}
-
-// kda_step_kernel in three for a prompt batch.  There a head's block walks the tokens with every column's values
-// in the card's memory, and waits for its warps three times a token, for sums that need no token before them.
-// Here the norms of q and k come first for every token at once, the state's columns walk the tokens in registers,
-// a few columns a block so that the blocks spread over the card, and the output's norm comes last.  The sums add
-// in kda_step_kernel's order, so a token comes out with the same bits.
-
-// The sum over a head's values that kda_step_kernel's block_sum makes of them, a thread a value here.  There they
-// lie `lanes` threads apart, so a warp sums WARP / lanes of them (`group`) and the block adds the warps' sums in
-// turn.  part has a float a group.
-__device__ __forceinline__ float kda_head_sum(float x, float* part, int group) {
-    x = lanes_sum(x, group);
-    if (threadIdx.x % group == 0) part[threadIdx.x / group] = x;
-    __syncthreads();
-    float s = 0.0f;
-    for (int k = 0; k < int(blockDim.x) / group; ++k) s += part[k];
-    __syncthreads();   // part is free again
-    return s;
-}
-
-// One block a token and head, a thread a value: q and k normed in place, and g1 made the decay of its key
-// dimension.
-__global__ void kda_gates_kernel(float* __restrict__ qkv, float* __restrict__ g1, const float* __restrict__ a,
-                                 int n_head, int rows, float lower_bound, int group) {
-    __shared__ float part[32];
-    const int hd = blockDim.x;
-    const size_t at = size_t(blockIdx.x) * hd + threadIdx.x, plane = size_t(hd) * n_head * rows;
-    const float q = qkv[at], k = qkv[plane + at];
-    // the squares are rounded before they are added, as there
-    const float qs = kda_head_sum(__fmul_rn(q, q), part, group);
-    const float ks = kda_head_sum(__fmul_rn(k, k), part, group);
-    qkv[at] = q / sqrtf(qs + 1e-6f) * (1.0f / sqrtf(float(hd)));
-    qkv[plane + at] = k / sqrtf(ks + 1e-6f);
-    g1[at] = expf(lower_bound / (1.0f + expf(g1[at] * a[blockIdx.x % n_head])));
-}
-
-// The state's update with what kda_gates_kernel left.  A column has `lanes` threads as in kda_step_kernel, each
-// with KDA_TERMS of its values, and a block has KDA_COLUMNS of a head's columns.  out gets the output before its
-// norm.
-__global__ void kda_state_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
-                                 const float* __restrict__ beta, float* __restrict__ s, float* __restrict__ out,
-                                 int n_head, int rows) {
-    const int lanes = int(blockDim.x) / KDA_COLUMNS, hd = lanes * KDA_TERMS;
-    const int per_head = hd / KDA_COLUMNS;   // blocks a head
-    const int h = blockIdx.x / per_head, j = (blockIdx.x % per_head) * KDA_COLUMNS + threadIdx.x / lanes;
-    const int lane = threadIdx.x % lanes;
-    const size_t d_inner = size_t(hd) * n_head, plane = d_inner * rows;
-    float* col = s + (size_t(h) * hd + j) * hd + lane;
-    float c[KDA_TERMS];
-#pragma unroll
-    for (int t = 0; t < KDA_TERMS; ++t) c[t] = col[t * lanes];
-    for (int row = 0; row < rows; ++row) {
-        const size_t head = size_t(row) * d_inner + size_t(h) * hd;
-        const float* qn = qkv + head + lane;
-        const float* kn = qkv + plane + head + lane;
-        const float* dc = decay + head + lane;
-        const float v = qkv[2 * plane + head + j];
-        float sk = 0.0f;   // kda_step_kernel's fused products
-#pragma unroll
-        for (int t = 0; t < KDA_TERMS; ++t) sk = fmaf(__fmul_rn(c[t], dc[t * lanes]), kn[t * lanes], sk);
-        sk = lanes_sum(sk, lanes);
-        const float d = (v - sk) * sigmoid(beta[size_t(row) * n_head + h]);
-        float o = 0.0f;
-#pragma unroll
-        for (int t = 0; t < KDA_TERMS; ++t) {
-            const float n = fmaf(c[t], dc[t * lanes], __fmul_rn(kn[t * lanes], d));
-            c[t] = n;
-            o = fmaf(n, qn[t * lanes], o);
-        }
-        o = lanes_sum(o, lanes);
-        if (lane == 0) out[head + j] = o;
-    }
-#pragma unroll
-    for (int t = 0; t < KDA_TERMS; ++t) col[t * lanes] = c[t];
-}
-
-// One block a token and head, a thread a value: the output's norm, its weights and the gate.
-__global__ void kda_out_kernel(float* __restrict__ out, const float* __restrict__ g2,
-                               const float* __restrict__ o_norm, float norm_eps, int group) {
-    __shared__ float part[32];
-    const int hd = blockDim.x;
-    const size_t at = size_t(blockIdx.x) * hd + threadIdx.x;
-    const float o = out[at];
-    const float os = kda_head_sum(__fmul_rn(o, o), part, group);
-    out[at] = o / sqrtf(os / float(hd) + norm_eps) * o_norm[threadIdx.x] * sigmoid(g2[at]);
 }
 
 __global__ void store_f16_kernel(const float* __restrict__ x, half* __restrict__ dst, int n) {
@@ -544,274 +387,6 @@ __global__ void store_q4_at_kernel(const float* __restrict__ x, uint8_t* __restr
         qr[j] = xi0;
         qr[j] |= xi1 << 4;
     }
-}
-
-// How many cache rows token `tok` of a call from position pos attends to: every row up to its own while it is
-// dense, then its list.
-__host__ __device__ inline int dsa_keys(int tok, long long pos, int dense_rows, int top_rows, int kpool) {
-    const long long n = pos + tok + 1;
-    return tok >= dense_rows ? top_rows + int(n % kpool) : int(n);
-}
-
-// The keys of token first + blockIdx.y as float rows, n_keys of them; the rows past its last key are zero.  A
-// block copies KEY_BLOCK rows.
-__global__ void dsa_keys_kernel(const half* __restrict__ cache, const int32_t* __restrict__ sel_all, int sel_stride,
-                                int top_rows, int kpool, long long pos, int first, int dense_rows,
-                                float* __restrict__ keys, int rank, int n_keys) {
-    const int tok = first + blockIdx.y;
-    const int n_sel = dsa_keys(tok, pos, dense_rows, top_rows, kpool);
-    const int32_t* sel = tok >= dense_rows ? sel_all + size_t(tok - dense_rows) * sel_stride : nullptr;
-    float* dst = keys + size_t(blockIdx.y) * n_keys * rank;
-    const int j0 = blockIdx.x * KEY_BLOCK;
-    for (int i = threadIdx.x; i < KEY_BLOCK * rank; i += blockDim.x) {
-        const int j = j0 + i / rank, r = i % rank;
-        if (j >= n_keys) return;
-        dst[size_t(j) * rank + r] = j < n_sel ? __half2float(cache[size_t(sel ? sel[j] : j) * rank + r]) : 0.0f;
-    }
-}
-
-// Softmax in place over a head's scores of its token's keys; the entries past the last key become zero.  One
-// block per head and token.
-__global__ void dsa_softmax_kernel(float* score, int n_keys, int top_rows, int kpool, long long pos, int first,
-                                   int dense_rows) {
-    __shared__ float part[8];
-    const int n_sel = dsa_keys(first + blockIdx.y, pos, dense_rows, top_rows, kpool);
-    float* row = score + (size_t(blockIdx.y) * gridDim.x + blockIdx.x) * n_keys;
-    float mx = -INFINITY;
-    for (int j = threadIdx.x; j < n_sel; j += blockDim.x) mx = fmaxf(mx, row[j]);
-    mx = block_max(mx, part);
-    float sum = 0.0f;
-    for (int j = threadIdx.x; j < n_sel; j += blockDim.x) {
-        row[j] = expf(row[j] - mx);
-        sum += row[j];
-    }
-    const float inv = 1.0f / block_sum(sum, part);
-    for (int j = threadIdx.x; j < n_keys; j += blockDim.x) row[j] = j < n_sel ? row[j] * inv : 0.0f;
-}
-
-// One block per token from position pos.
-__global__ void idx_store_kernel(const float* __restrict__ key, const float* __restrict__ gate,
-                                 float* __restrict__ ring, int ring_rows, int dim, long long pos) {
-    const int d = threadIdx.x;
-    if (d >= dim) return;
-    float* row = ring + size_t((pos + blockIdx.x) % ring_rows) * 2 * dim;
-    row[d] = key[size_t(blockIdx.x) * dim + d];
-    row[dim + d] = gate[size_t(blockIdx.x) * dim + d];
-}
-
-// One block per token from position pos; the ones that do not end a pool have nothing to do.
-__global__ void idx_pool_kernel(const float* __restrict__ ring, int ring_rows, float* __restrict__ pool,
-                                const float* __restrict__ ape, int dim, int kpool, long long pos) {
-    const int d = threadIdx.x;
-    const long long last = pos + blockIdx.x;
-    if (d >= dim || (last + 1) % kpool != 0) return;
-    const auto row = [&](int k) { return ring + size_t((last - kpool + 1 + k) % ring_rows) * 2 * dim; };
-    float mx = -INFINITY;
-    for (int k = 0; k < kpool; ++k) mx = fmaxf(mx, row(k)[dim + d] + ape[d + dim * k]);
-    float sum = 0.0f, acc = 0.0f;
-    for (int k = 0; k < kpool; ++k) {
-        const float e = expf(row(k)[dim + d] + ape[d + dim * k] - mx);
-        sum += e;
-        acc += e * row(k)[d];
-    }
-    pool[size_t(last / kpool) * dim + d] = acc / sum;
-}
-
-// A block's warps are tokens, one each, that score a run of pools together, IDX_TILE keys at a time through shared
-// memory; lane h holds head h's query.  A score is summed in one order in any company: a head's product along the
-// key, then the heads by warp_sum().
-template <int DIM>
-__global__ void __launch_bounds__(IDX_WARPS * WARP)
-    idx_score_kernel(const float* __restrict__ q, const float* __restrict__ w, const float* __restrict__ pool,
-                     float* __restrict__ score, int score_stride, int n_head, int kpool, long long pos, float wscale,
-                     int run, int rows) {
-    __shared__ float4 tile[IDX_TILE * DIM / 4];
-    const int warps = blockDim.x / WARP, h = threadIdx.x % WARP;
-    const int tok = blockIdx.y * warps + threadIdx.x / WARP;
-    const int first = blockIdx.x * run;
-    const int last = min(first + run, int((pos + min(rows, int(blockIdx.y + 1) * warps)) / kpool));
-    if (first >= last) return;   // not a whole pool at the block's last token yet
-    const bool live = tok < rows;
-    const int n_pool = live ? int((pos + tok + 1) / kpool) : 0;
-    float qh[DIM];
-    float wh = 0.0f;
-    if (live && h < n_head) {
-        const float4* src = reinterpret_cast<const float4*>(q + (size_t(tok) * n_head + h) * DIM);
-#pragma unroll
-        for (int d = 0; d < DIM / 4; ++d) {
-            const float4 v = src[d];
-            qh[4 * d] = v.x;
-            qh[4 * d + 1] = v.y;
-            qh[4 * d + 2] = v.z;
-            qh[4 * d + 3] = v.w;
-        }
-        wh = w[size_t(tok) * n_head + h] * wscale;
-    } else {
-#pragma unroll
-        for (int d = 0; d < DIM; ++d) qh[d] = 0.0f;
-    }
-    float* out = score + size_t(tok) * score_stride;
-    const float4* keys = reinterpret_cast<const float4*>(pool);
-    for (int p0 = first; p0 < last; p0 += IDX_TILE) {
-        const int n = min(IDX_TILE, last - p0);
-#pragma unroll 4
-        for (int i = threadIdx.x; i < n * DIM / 4; i += blockDim.x) tile[i] = keys[size_t(p0) * (DIM / 4) + i];
-        __syncthreads();
-        const int m = min(n, n_pool - p0);   // the token's own pools in the tile
-        for (int j = 0; j < m; j += 2) {   // two at a time
-            const int j1 = min(j + 1, m - 1);
-            const float4 *k0 = tile + j * (DIM / 4), *k1 = tile + j1 * (DIM / 4);
-            float d0 = 0.0f, d1 = 0.0f;
-#pragma unroll
-            for (int d = 0; d < DIM / 4; ++d) {
-                const float4 a = k0[d], b = k1[d];
-                d0 += qh[4 * d] * a.x;
-                d1 += qh[4 * d] * b.x;
-                d0 += qh[4 * d + 1] * a.y;
-                d1 += qh[4 * d + 1] * b.y;
-                d0 += qh[4 * d + 2] * a.z;
-                d1 += qh[4 * d + 2] * b.z;
-                d0 += qh[4 * d + 3] * a.w;
-                d1 += qh[4 * d + 3] * b.w;
-            }
-            float s0 = 0.0f, s1 = 0.0f;
-            if (h < n_head) {
-                s0 += fmaxf(d0, 0.0f) * wh;
-                s1 += fmaxf(d1, 0.0f) * wh;
-            }
-            s0 = warp_sum(s0);
-            s1 = warp_sum(s1);
-            if (h == 0) {
-                out[p0 + j] = s0;
-                if (j1 > j) out[p0 + j1] = s1;
-            }
-        }
-        __syncthreads();
-    }
-}
-
-// idx_score_kernel's sum over the heads for a prompt batch, whose products cuBLAS made: dot holds q[h] . pooled(p)
-// for a token and head's n_pool pools together.  A thread a pool, blockIdx.y the token.
-__global__ void idx_weigh_kernel(const float* __restrict__ dot, const float* __restrict__ w,
-                                 float* __restrict__ score, int score_stride, int n_pool, int n_head, int kpool,
-                                 long long pos, float wscale) {
-    const int p = blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t tok = blockIdx.y;
-    if (p >= (pos + tok + 1) / kpool) return;   // not a whole pool at this token yet
-    dot += tok * n_head * n_pool + p;
-    w += tok * n_head;
-    float acc = 0.0f;
-    for (int h = 0; h < n_head; ++h) acc += fmaxf(dot[size_t(h) * n_pool], 0.0f) * (w[h] * wscale);
-    score[tok * score_stride + p] = acc;
-}
-
-// A score as an integer: a higher score is a larger one, and -0 is +0, as float comparisons have them.
-__device__ __forceinline__ uint32_t idx_key(float s) {
-    const uint32_t b = __float_as_uint(s + 0.0f);
-    return b & 0x80000000u ? ~b : b | 0x80000000u;
-}
-
-// x summed over the threads before this one, and over all of them in *all.  part has a slot a warp.
-__device__ __forceinline__ int block_before(int x, int* part, int* all) {
-    const int lane = threadIdx.x % WARP, wid = threadIdx.x / WARP, warps = blockDim.x / WARP;
-    int in = x;
-#pragma unroll
-    for (int o = 1; o < WARP; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffff, in, o, WARP);
-        if (lane >= o) in += y;
-    }
-    if (lane == WARP - 1) part[wid] = in;
-    __syncthreads();
-    if (wid == 0) {
-        int v = lane < warps ? part[lane] : 0;
-#pragma unroll
-        for (int o = 1; o < WARP; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffff, v, o, WARP);
-            if (lane >= o) v += y;
-        }
-        if (lane < warps) part[lane] = v;
-    }
-    __syncthreads();
-    const int before = (wid ? part[wid - 1] : 0) + in - x;
-    *all = part[warps - 1];
-    __syncthreads();   // part is free again
-    return before;
-}
-
-// A token's n_top pools with the highest scores, the lower pool first among equals, as rows of its list in that
-// order, then the rows no pool has yet.  One block of IDX_SELECT a token.  The cut, the n_top-th highest key, comes
-// a byte at a time: each warp counts the next byte of the keys that agree with it so far.  Then a thread has a run
-// of the token's pools.  The block's shared memory holds the chosen pools and then their keys, n_top each.
-__global__ void __launch_bounds__(IDX_SELECT)
-    idx_select_kernel(const float* __restrict__ score, int score_stride, int32_t* __restrict__ sel, int sel_stride,
-                      int n_top, int kpool, long long pos) {
-    extern __shared__ uint32_t chosen[];
-    __shared__ int hist[IDX_SELECT / WARP][256], part[IDX_SELECT / WARP], pick[2];
-    const long long at = pos + blockIdx.x;
-    const int n_pool = int((at + 1) / kpool);
-    const float* s = score + size_t(blockIdx.x) * score_stride;
-    const int lane = threadIdx.x % WARP, wid = threadIdx.x / WARP;
-    uint32_t cut = 0, mask = 0;
-    int want = n_top;   // the cut's place among the keys that agree with it on mask
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int d = lane; d < 256; d += WARP) hist[wid][d] = 0;
-        __syncwarp();
-        for (int i = threadIdx.x; i < n_pool; i += blockDim.x) {
-            const uint32_t k = idx_key(s[i]);
-            if ((k & mask) == cut) atomicAdd(&hist[wid][(k >> shift) & 255], 1);
-        }
-        __syncthreads();
-        if (threadIdx.x < 256) {
-            int t = 0;
-            for (int k = 0; k < IDX_SELECT / WARP; ++k) t += hist[k][threadIdx.x];
-            hist[0][threadIdx.x] = t;   // a thread reads and writes its own column only
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            int d = 255, above = 0;
-            for (; d > 0 && above + hist[0][d] < want; --d) above += hist[0][d];
-            pick[0] = d;
-            pick[1] = above;
-        }
-        __syncthreads();
-        cut |= uint32_t(pick[0]) << shift;
-        mask |= 255u << shift;
-        want -= pick[1];
-        __syncthreads();
-    }
-    // the pools above the cut, and of those on it the lowest, in the order of the pools
-    const int per = (n_pool + int(blockDim.x) - 1) / int(blockDim.x);
-    const int lo = threadIdx.x * per, hi = min(lo + per, n_pool);
-    int g = 0, e = 0;
-    for (int i = lo; i < hi; ++i) {
-        const uint32_t k = idx_key(s[i]);
-        g += k > cut;
-        e += k == cut;
-    }
-    int g_all, e_all;   // above and on the cut in all the threads
-    const int g0 = block_before(g, part, &g_all);   // in the threads before this one
-    int e0 = block_before(e, part, &e_all);
-    const int need = n_top - g_all;
-    int out = g0 + min(e0, need);
-    for (int i = lo; i < hi; ++i) {
-        const uint32_t k = idx_key(s[i]);
-        if (k > cut || (k == cut && e0++ < need)) {
-            chosen[out] = i;
-            chosen[n_top + out++] = k;
-        }
-    }
-    __syncthreads();
-    // a chosen pool's place: behind those with a higher score and the lower pools with its own
-    for (int c = threadIdx.x; c < n_top; c += blockDim.x) {
-        const uint32_t mine = chosen[n_top + c];
-        int rank = 0;
-        for (int k = 0; k < n_top; ++k) rank += chosen[n_top + k] > mine || (chosen[n_top + k] == mine && k < c);
-        int32_t* row = sel + size_t(blockIdx.x) * sel_stride + size_t(rank) * kpool;
-        for (int j = 0; j < kpool; ++j) row[j] = int32_t(chosen[c]) * kpool + j;
-    }
-    if (threadIdx.x != 0) return;
-    int32_t* tail = sel + size_t(blockIdx.x) * sel_stride + size_t(n_top) * kpool;
-    for (long long p = (long long) n_pool * kpool; p <= at; ++p) *tail++ = int32_t(p);
 }
 
 __global__ void swiglu_clamp_kernel(const float* __restrict__ gate, const float* __restrict__ up,
@@ -979,11 +554,6 @@ __global__ void moe_sum_kernel(const float* __restrict__ x, const float* __restr
     float s = 0.0f;
     for (int k = 0; k < n_used; ++k) s += w[first + k] * x[(first + k) * n + i];
     acc[size_t(blockIdx.y) * n + i] += s;
-}
-
-__global__ void add_bias_kernel(const float* __restrict__ b, float* __restrict__ acc, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) acc[size_t(blockIdx.y) * n + i] += b[i];
 }
 
 // One block per head and token.  The pairs of the rotation are i and i + n_rot / 2 for i below n_rot / 2.  With
@@ -1472,8 +1042,8 @@ __global__ void attn_value_kernel(const float* __restrict__ score, const half* _
     }
 }
 
-// attend() for a few tokens over the whole conversation, for heads of 64 values in groups of 4 (LFM2's) or of 128
-// in groups of 8 (Flint's): the keys in blocks of `split` (SPLIT_KEYS unless HYPER_Q4_SPLIT_KEYS says otherwise), a
+// attend() for a few tokens over the whole conversation, for heads of 64 values in groups of 4 or of 128
+// in groups of 8: the keys in blocks of `split` (SPLIT_KEYS unless HYPER_Q4_SPLIT_KEYS says otherwise), a
 // launch block each with a group and a token, which scores them (half a warp a row of 64 values, a warp one of 128),
 // takes the softmax's exponentials of its block for each head (a warp a head) and their values; attn_join_kernel adds
 // the blocks up.  For a token of these shapes the score, softmax and value kernels launch 16 to 32 blocks, each walking
@@ -1505,7 +1075,7 @@ bool split_keys_given() {
     return given;
 }
 
-// Heads of 128 values in groups of 8 (Flint's full layers) take more keys a block as the call grows.  Every block
+// Heads of 128 values in groups of 8 take more keys a block as the call grows.  Every block
 // writes its rows of DIM + 2 floats and pays its own launch and both reductions, so a long call's blocks cost
 // bandwidth and scheduling that the keys already spent; a short call keeps 64 so its launch still fills the card.
 // 512 keys leaves 48 KiB of static shared a block, the most a block may take without opting in, and still puts
@@ -1527,7 +1097,7 @@ attn_split_kernel(const float* __restrict__ q, const half* __restrict__ kcache, 
     constexpr int ROW = DIM / SCORE_VALUES, ROWS = WARP / ROW, WARPS = G, VALS = DIM / WARP;
     constexpr int MAXKEYS = DIM == 128 ? 512 : SPLIT_KEYS_MAX;
     static_assert(ROW * ROWS == WARP && ROW % G == 0 && VALS % 2 == 0, "a row is half a warp or a warp, a warp a head");
-    // A block's scores of a head and its values' sums are never live together, so a head of 128 values (Flint's)
+    // A block's scores of a head and its values' sums are never live together, so a head of 128 values
     // keeps them in one buffer, its larger.  That is 32 KiB a block, one more block a multiprocessor.  The scores
     // are a row MAXKEYS + 1 wide there: eight lanes store eight heads of one key, and 512 floats a head would put
     // all eight in the same bank.  A head of 64 values keeps the two buffers side by side, as it always has.
@@ -1980,7 +1550,7 @@ template <int ahead> __device__ __forceinline__ void flash_wait() {
 }
 #endif
 
-// attend_batch() for heads of 64 values in groups of 4 (LFM2's), the way FlashAttention-2 goes: a launch block takes
+// attend_batch() for heads of 64 values in groups of 4, the way FlashAttention-2 goes: a launch block takes
 // FLASH_TOKENS tokens of a group, 64 rows of queries with a token's 4 heads side by side, a warp 16 of them, and walks
 // the keys FLASH_KEYS at a time on the tensor cores, keeping each row's softmax as it goes, so no score leaves the
 // registers.  The queries and the weights are rounded to halves and the products sum floats, as with the cuBLAS
@@ -2131,7 +1701,7 @@ __device__ __forceinline__ uint4 q8_line(const uint8_t* __restrict__ codes, cons
     return make_uint4(r[0], r[1], r[2], r[3]);
 }
 
-// attend_batch() for heads of 128 values in groups of 8 (Flint's), the way attn_flash64_kernel goes, with a window
+// attend_batch() for heads of 128 values in groups of 8, the way attn_flash64_kernel goes, with a window
 // over a ring of rows and a sink a head: a launch block takes FLASH128_TOKENS tokens of a group, 64 rows of queries
 // with a token's 8 heads side by side, a warp two tokens, and walks the keys KEYS at a time.  The walk starts at a
 // multiple of KEYS, so a token's keys go in the same blocks whatever tokens the call has beside it: a block it
@@ -2294,11 +1864,6 @@ attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcach
 #endif
 }
 
-__global__ void softcap_kernel(float* x, size_t n, float cap) {
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = tanhf(x[i] * (1.0f / cap)) * cap;
-}
-
 // One block of 1024; a thread has every 1024th value.
 __global__ void likeliest_kernel(const float* __restrict__ x, int n, Likeliest* __restrict__ out) {
     __shared__ float part[32];
@@ -2407,65 +1972,6 @@ __global__ void conv4_silu_rows_kernel(const float* __restrict__ x, const float*
     const float s0 = in(row - 3), s1 = in(row - 2), s2 = in(row - 1), v = x[size_t(row) * channels + c];
     const float y = s0 * wc[0] + s1 * wc[1] + s2 * wc[2] + v * wc[3];
     out[size_t(row) * channels + c] = y * sigmoid(y);
-}
-
-// LFM2's short convolution.  A token's in_proj row is B, C and x, `channels` values each; the convolution runs over
-// B * x with three taps, and C scales its output.  The state is the two B * x before the call, oldest first.  A
-// thread is a channel and walks the tokens; the state as it is after a token of `snaps` goes to snap.
-__global__ void shortconv_kernel(const float* __restrict__ bcx, float* __restrict__ state,
-                                 const float* __restrict__ w, float* __restrict__ out, int channels, int rows,
-                                 float* __restrict__ snap, size_t stride, unsigned snaps) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) return;
-    const float* wc = w + 3 * size_t(c);
-    float* st = state + size_t(c) * 2;
-    float s0 = st[0], s1 = st[1];
-    for (int row = 0; row < rows; ++row) {
-        const float* in = bcx + size_t(row) * 3 * channels;
-        const float bx = in[c] * in[2 * channels + c];
-        const float y = s0 * wc[0] + s1 * wc[1] + bx * wc[2];
-        s0 = s1;
-        s1 = bx;
-        out[size_t(row) * channels + c] = in[channels + c] * y;
-        if (float* m = snap_of(snap, stride, snaps, row)) {
-            m[size_t(c) * 2] = s0;
-            m[size_t(c) * 2 + 1] = s1;
-        }
-    }
-    st[0] = s0;
-    st[1] = s1;
-}
-
-// shortconv_kernel for a call that leaves no snapshots: a thread a channel of a token, as conv4_silu_rows_kernel.
-__global__ void shortconv_rows_kernel(const float* __restrict__ bcx, const float* __restrict__ state,
-                                      const float* __restrict__ w, float* __restrict__ out, int channels) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) return;
-    const int row = blockIdx.y;
-    const float* wc = w + 3 * size_t(c);
-    auto bx = [&](int r) {
-        if (r < 0) return state[size_t(c) * 2 + 2 + r];
-        const float* in = bcx + size_t(r) * 3 * channels;
-        return in[c] * in[2 * channels + c];
-    };
-    const float y = bx(row - 2) * wc[0] + bx(row - 1) * wc[1] + bx(row) * wc[2];
-    out[size_t(row) * channels + c] = bcx[size_t(row) * 3 * channels + channels + c] * y;
-}
-
-// The short convolution's state after the call: its last two B * x, the state's own where the call has fewer.
-__global__ void shortconv_state_kernel(const float* __restrict__ bcx, float* __restrict__ state, int channels,
-                                       int rows) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) return;
-    float* st = state + size_t(c) * 2;
-    auto bx = [&](int r) {
-        if (r < 0) return st[2 + r];
-        const float* in = bcx + size_t(r) * 3 * channels;
-        return in[c] * in[2 * channels + c];
-    };
-    const float a = bx(rows - 2), b = bx(rows - 1);
-    st[0] = a;
-    st[1] = b;
 }
 
 // The state after the call: its last three inputs, the state's own where the call has fewer.
@@ -2899,31 +2405,6 @@ void rms_norm(const float* x, const float* w, float* y, int n, int rows, float e
         throw std::runtime_error(std::string("rms_norm: ") + cudaGetErrorString(e));
 }
 
-void layer_norm(const float* x, const float* w, const float* b, float* y, int n, int rows, float eps, void* stream) {
-    layer_norm_kernel<<<rows, 128, 0, cs(stream)>>>(x, w, b, y, n, eps);
-}
-
-void kda_step(float* qkv, float* g1, const float* a, const float* beta, float* s, const float* g2,
-              const float* o_norm, float* out, int head_dim, int n_head, int rows, float gate_lower_bound,
-              float norm_eps, void* stream, float* snap, size_t stride, int n_snap) {
-    if (head_dim % WARP != 0 || head_dim > 256)
-        throw std::invalid_argument("kda_step: a head of 32 to 256 values, in 32s");
-    int lanes = WARP;   // threads a column, while a block has them
-    while (head_dim * lanes > 1024) lanes /= 2;
-    // a few tokens, or a head that is not kda_state_kernel's size: one launch
-    if (rows < 32 || snap || head_dim != KDA_TERMS * lanes) {
-        kda_step_kernel<<<n_head, head_dim * lanes, 0, cs(stream)>>>(qkv, g1, a, beta, s, g2, o_norm, out, head_dim,
-                                                                    n_head, rows, gate_lower_bound, norm_eps, snap,
-                                                                    stride, snap ? n_snap : 0);
-        return;
-    }
-    const int group = WARP / lanes;
-    kda_gates_kernel<<<rows * n_head, head_dim, 0, cs(stream)>>>(qkv, g1, a, n_head, rows, gate_lower_bound, group);
-    kda_state_kernel<<<n_head * (head_dim / KDA_COLUMNS), KDA_COLUMNS * lanes, 0, cs(stream)>>>(qkv, g1, beta, s, out,
-                                                                                               n_head, rows);
-    kda_out_kernel<<<rows * n_head, head_dim, 0, cs(stream)>>>(out, g2, o_norm, norm_eps, group);
-}
-
 // --kv-rotate, fused into the store: a warp a head, the rotation in that warp's registers (fwht_head_warp), the
 // quantise from the same registers, and four warps to a block.  Nothing reads x twice, no separate transform launch
 // exists, and no barrier is taken: a one-warp block would cap the card at 16 warps, so four heads share a block.
@@ -3161,83 +2642,6 @@ void store_q4_at(const float* x, uint8_t* quants, uint16_t* scales, int n, const
     store_q4_at_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(x, quants, (half*) scales, n, rows, nb, at, ring);
 }
 
-void dsa_attend(void* blas, const float* q, const uint16_t* cache, const int32_t* sel, int sel_stride, int top_rows,
-                int kpool, int64_t pos, int rows, int dense_rows, float* keys, float* score, int chunk, float* out,
-                int rank, int n_head, float scale, void* stream) {
-    const cublasHandle_t h = (cublasHandle_t) blas;
-    const float one = 1.0f, zero = 0.0f;
-    const long long head = (long long) n_head * rank;
-    for (int first = 0; first < rows; first += chunk) {
-        const int c = std::min(chunk, rows - first);
-        int n_keys = 0;
-        for (int t = first; t < first + c; ++t)
-            n_keys = std::max(n_keys, dsa_keys(t, (long long) pos, dense_rows, top_rows, kpool));
-        const long long key_n = (long long) n_keys * rank, score_n = (long long) n_head * n_keys;
-        dsa_keys_kernel<<<dim3(grid(n_keys, KEY_BLOCK), c), 256, 0, cs(stream)>>>(
-            (const half*) cache, sel, sel_stride, top_rows, kpool, (long long) pos, first, dense_rows, keys, rank,
-            n_keys);
-        // score[head][key] = scale * (q[head] . keys[key]).  cuBLAS reads a buffer of rows as the transpose.
-        blas_ck(cublasSgemmStridedBatched(h, CUBLAS_OP_T, CUBLAS_OP_N, n_keys, n_head, rank, &scale, keys, rank,
-                                          key_n, q + size_t(first) * head, rank, head, &zero, score, n_keys,
-                                          score_n, c),
-                "attention scores");
-        dsa_softmax_kernel<<<dim3(n_head, c), 256, 0, cs(stream)>>>(score, n_keys, top_rows, kpool, (long long) pos,
-                                                                   first, dense_rows);
-        // out[head] = sum over the keys of score[head][key] * keys[key]
-        blas_ck(cublasSgemmStridedBatched(h, CUBLAS_OP_N, CUBLAS_OP_N, rank, n_head, n_keys, &one, keys, rank, key_n,
-                                          score, n_keys, score_n, &zero, out + size_t(first) * head, rank, head, c),
-                "attention values");
-    }
-}
-
-void idx_store(const float* key, const float* gate, float* ring, int ring_rows, int dim, int64_t pos, int rows,
-               void* stream) {
-    idx_store_kernel<<<rows, 256, 0, cs(stream)>>>(key, gate, ring, ring_rows, dim, (long long) pos);
-}
-
-void idx_pool(const float* ring, int ring_rows, float* pool, const float* ape, int dim, int kpool, int64_t pos,
-              int rows, void* stream) {
-    idx_pool_kernel<<<rows, 256, 0, cs(stream)>>>(ring, ring_rows, pool, ape, dim, kpool, (long long) pos);
-}
-
-void idx_score(const float* q, const float* w, const float* pool, float* score, int score_stride, int dim,
-               int n_head, int kpool, int64_t pos, int rows, void* stream) {
-    if (dim != IDX_DIM || n_head > WARP) throw std::invalid_argument("idx_score: 128 values a key, 32 heads at most");
-    const int n_pool = int((pos + rows) / kpool);   // the last token sees the most
-    if (n_pool == 0) return;
-    // whole tiles, and some 500 blocks at a long context
-    const int run = std::max(IDX_TILE, std::min(1024, n_pool / 512 / IDX_TILE * IDX_TILE));
-    const int warps = std::min(rows, IDX_WARPS);
-    idx_score_kernel<IDX_DIM><<<dim3((n_pool + run - 1) / run, (rows + warps - 1) / warps), warps * WARP, 0,
-                                cs(stream)>>>(q, w, pool, score, score_stride, n_head, kpool, (long long) pos,
-                                              1.0f / std::sqrt(float(dim) * float(n_head)), run, rows);
-}
-
-void idx_select(const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, int kpool,
-                int64_t pos, int rows, void* stream) {
-    idx_select_kernel<<<rows, IDX_SELECT, 2 * size_t(n_top) * sizeof(uint32_t), cs(stream)>>>(
-        score, score_stride, sel, sel_stride, n_top, kpool, (long long) pos);
-}
-
-void idx_score_batch(void* blas, const float* q, const float* w, const float* pool, float* score, int score_stride,
-                     int dim, int n_head, int kpool, int64_t pos, int rows, float* work, size_t work_floats,
-                     void* stream) {
-    const float one = 1.0f, zero = 0.0f;
-    const int n_pool = int((pos + rows) / kpool);   // the last token sees the most
-    if (n_pool == 0) return;
-    const int chunk = (int) std::min<size_t>(65535, work_floats / (size_t(n_pool) * n_head));
-    if (chunk < 1) throw std::invalid_argument("idx_score_batch: no room for a token's products");
-    for (int first = 0; first < rows; first += chunk) {
-        const int c = std::min(chunk, rows - first);
-        blas_ck(cublasSgemm((cublasHandle_t) blas, CUBLAS_OP_T, CUBLAS_OP_N, n_pool, c * n_head, dim, &one, pool,
-                            dim, q + size_t(first) * n_head * dim, dim, &zero, work, n_pool),
-                "indexer scores");
-        idx_weigh_kernel<<<dim3(grid(n_pool, 256), c), 256, 0, cs(stream)>>>(
-            work, w + size_t(first) * n_head, score + size_t(first) * score_stride, score_stride, n_pool, n_head,
-            kpool, (long long) pos + first, 1.0f / std::sqrt(float(dim) * float(n_head)));
-    }
-}
-
 void swiglu_clamp(const float* gate, const float* up, float* out, int n, float limit, void* stream) {
     swiglu_clamp_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(gate, up, out, n, limit);
 }
@@ -3296,10 +2700,6 @@ void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int 
     moe_sum_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(x, w, acc, n, n_used);
 }
 
-void add_bias(const float* b, float* acc, int n, int rows, void* stream) {
-    add_bias_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(b, acc, n);
-}
-
 void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
                     float theta_scale, int64_t pos, int rows, float eps, void* stream, const float* freq,
                     const int32_t* axes, int sections, const long long* at, bool rotate) {
@@ -3339,7 +2739,7 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     const int sk = split128 && !split_keys_given() ? split_keys_128(span) : split_keys();
     const int most = grid(size_t(span), sk);
     const int fit = (int) std::min<size_t>(chunk, score_floats / (size_t(n_head) * most * (dim + 2)));
-    // a q4 cache takes the blocks of rows where heads are 128 values in groups of 8 (Flint's full layers).
+    // a q4 cache takes the blocks of rows where heads are 128 values in groups of 8.
     // HYPER_Q4_SPLIT=0 keeps the plain kernel, the control arm of a same-binary measurement.
     static const bool q4_split = [] {
         const char* e = std::getenv("HYPER_Q4_SPLIT");
@@ -3420,7 +2820,7 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
                                                                     last, at, wt, per, sinks);
         // Two blocks of queries a launch block read the values half as often, where the launch still has
         // blocks for most of the card's 36 multiprocessors: for Qwen3.6's two tokens they are half as many and
-        // slower, for three or four tokens and for Gemma 4's full layers faster.
+        // slower, for three or four tokens and for wider heads faster.
         // The scores are dead after softmax. Reuse them for the partial sums,
         // leaving the transposed weights behind them intact. Off by default.
         const int dims = grid(dim, VALUE_DIMS);
@@ -3576,7 +2976,7 @@ __device__ __forceinline__ void attn_scores_by_q8(int n, const int8_t* __restric
 // lanes cover WARP / LANES of the group's heads at once and a call walks the queries a round of those at a time.
 // The form above cannot describe such a head, and this is why: a lane must own a whole dp4a step - four codes -
 // and no more than one 32-value block, so PER is 4, 8 or 16 and a head of 64 values needs 4, 8 or 16 lanes.
-// LFM2.5's 24B-A2B has 32 heads of 64 values, 8 of them holding keys, so PER = 8 over 8 lanes - the group's four
+// A 24B-A2B model has 32 heads of 64 values, 8 of them holding keys, so PER = 8 over 8 lanes - the group's four
 // queries are exactly one round of a warp.  The products, the deltas and the sums are the form above's, and so is
 // the order they are added in: a lane's run is one delta's, and the tree is the same with LANES for WARP (an XOR
 // by less than LANES never leaves a head's own lanes).
@@ -3706,7 +3106,7 @@ attn_score_reg_int8_kernel(const KvInt8 q8, const KvInt8 kq, float* __restrict__
 
 // The int8 tensor-core path.  A warp takes 8 keys of a group against 16 of that group's queries, one m16n8k32 a
 // block of 32 channels, so a 256-wide head is 8 instructions where dp4a needs 256 - 3.4x on the arithmetic
-// (measured by probe_mma_speed).  A lane loads the B fragment for key g and the A fragments for query rows g and
+// (measured on the card).  A lane loads the B fragment for key g and the A fragments for query rows g and
 // g+8; the C block comes back as (query g, key 2*tig), (query g, key 2*tig+1), (query g+8, key 2*tig), (query g+8,
 // key 2*tig+1), which is why the deltas of the columns - not of the loaded key - are the ones that scale it.
 // The last key block and the last query block can reach past the end: those lanes read the last valid row instead
@@ -4067,80 +3467,6 @@ bool probe_mma_layout() {
     return bad == 0;
 }
 
-// The same 16x8x256 product twice over: eight m16n8k32 on the tensor cores, against the 256 dp4a it takes to do
-// the same number of multiply-accumulates on the CUDA cores.
-__global__ void mma_speed_kernel(const int8_t* __restrict__ A, const int8_t* __restrict__ B, int* __restrict__ C,
-                                 int iters) {
-    const int lane = threadIdx.x % 32, g = lane >> 2, tig = lane & 3;
-    const unsigned a0 = *reinterpret_cast<const unsigned*>(A + g * 32 + tig * 4);
-    const unsigned a1 = *reinterpret_cast<const unsigned*>(A + (g + 8) * 32 + tig * 4);
-    const unsigned a2 = *reinterpret_cast<const unsigned*>(A + g * 32 + 16 + tig * 4);
-    const unsigned a3 = *reinterpret_cast<const unsigned*>(A + (g + 8) * 32 + 16 + tig * 4);
-    const unsigned b0 = *reinterpret_cast<const unsigned*>(B + g * 32 + tig * 4);
-    const unsigned b1 = *reinterpret_cast<const unsigned*>(B + g * 32 + 16 + tig * 4);
-    int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
-    for (int i = 0; i < iters; ++i) {
-#pragma unroll
-        for (int j = 0; j < 8; ++j) mma_s8(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
-    }
-    C[g * 8 + tig * 2] = c0 + c1 + c2 + c3;
-}
-
-__global__ void dp4a_speed_kernel(const int8_t* __restrict__ A, const int8_t* __restrict__ B, int* __restrict__ C,
-                                  int iters) {
-    const int lane = threadIdx.x % 32;
-    const int xa = *reinterpret_cast<const int*>(A + (lane % 16) * 32 + (lane % 8) * 4);
-    const int xb = *reinterpret_cast<const int*>(B + (lane % 8) * 32 + (lane % 8) * 4);
-    int a0 = 0, a1 = 0, a2 = 0, a3 = 0;   // four chains, so the result is not one long dependency
-    for (int i = 0; i < iters; ++i) {
-#pragma unroll
-        for (int j = 0; j < 64; ++j) {
-            a0 = HYPER_DP4A(xa, xb, a0);
-            a1 = HYPER_DP4A(xa, xb, a1);
-            a2 = HYPER_DP4A(xa, xb, a2);
-            a3 = HYPER_DP4A(xa, xb, a3);
-        }
-    }
-    C[lane] = (a0 + a1) + (a2 + a3);
-}
-
-void probe_mma_speed(double* mma_ms, double* dp4a_ms) {
-    int8_t A[16 * 32], B[8 * 32];
-    for (int i = 0; i < 16 * 32; ++i) A[i] = (int8_t) ((i % 17) - 8);
-    for (int i = 0; i < 8 * 32; ++i) B[i] = (int8_t) ((i % 13) - 6);
-    int8_t *dA = nullptr, *dB = nullptr;
-    int* dC = nullptr;
-    cudaMalloc(&dA, sizeof A);
-    cudaMalloc(&dB, sizeof B);
-    cudaMalloc(&dC, 32 * sizeof(int));
-    cudaMemcpy(dA, A, sizeof A, cudaMemcpyHostToDevice);
-    cudaMemcpy(dB, B, sizeof B, cudaMemcpyHostToDevice);
-    const int iters = 20000, blocks = 384;   // 384 warps: enough to fill the card
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
-    mma_speed_kernel<<<blocks, 32>>>(dA, dB, dC, 10);
-    dp4a_speed_kernel<<<blocks, 32>>>(dA, dB, dC, 10);
-    float tm = 0.0f, td = 0.0f;
-    cudaEventRecord(e0, nullptr);
-    mma_speed_kernel<<<blocks, 32>>>(dA, dB, dC, iters);
-    cudaEventRecord(e1, nullptr);
-    cudaEventSynchronize(e1);
-    cudaEventElapsedTime(&tm, e0, e1);
-    cudaEventRecord(e0, nullptr);
-    dp4a_speed_kernel<<<blocks, 32>>>(dA, dB, dC, iters);
-    cudaEventRecord(e1, nullptr);
-    cudaEventSynchronize(e1);
-    cudaEventElapsedTime(&td, e0, e1);
-    *mma_ms = tm;
-    *dp4a_ms = td;
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
-    cudaFree(dA);
-    cudaFree(dB);
-    cudaFree(dC);
-}
-
 void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows,
                   float* score, size_t score_floats, float* work, float* out, int dim, int n_head, int kv_heads,
                   float scale, void* stream, int window, int ring, bool whole, Kvq8 kq8, Kvq8 vq8, uint16_t* kwork,
@@ -4160,7 +3486,7 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
     }
     // The dim==128 fast path reads an fp16 cache's halves where they lie, and a q4_0 or q8_0 row dequantized in
     // registers by dequant_q4_kernel()/dequant_q8_kernel()'s arithmetic, so a quantized prompt batch skips the
-    // workspace and the cuBLAS products.  Flint is the family this is for: 32 heads, 4 KV heads, a 513-row window,
+    // workspace and the cuBLAS products.  The 128-value shape is 32 heads, 4 KV heads, a 513-row window,
     // a sink a head.  HYPER_FATTN_Q4=0 keeps a quantized batch on the dequant + cuBLAS path for an A/B and a
     // rollback without a rebuild; read once here.  It is safe to default on: the kernel's blocks, window, ring, sink
     // and mask are one code for every format, and q4_line()/q8_line() follow dequant_q4_kernel()/dequant_q8_kernel()
@@ -4329,10 +3655,6 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
     }
 }
 
-void softcap(float* x, size_t n, float cap, void* stream) {
-    softcap_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(x, n, cap);
-}
-
 void likeliest(const float* logits, int n, Likeliest* out, void* stream) {
     likeliest_kernel<<<1, 1024, 0, cs(stream)>>>(logits, n, out);
 }
@@ -4369,20 +3691,6 @@ void conv4_silu(const float* x, float* state, const float* w, float* out, int ch
     }
     conv4_silu_kernel<<<grid(channels, 256), 256, 0, cs(stream)>>>(x, state, w, out, channels, rows, snap, stride,
                                                                   snaps);
-}
-
-void shortconv(const float* bcx, float* state, const float* w, float* out, int channels, int rows, void* stream,
-               float* snap, size_t stride, unsigned snaps) {
-    if (rows <= 0) return;
-    if (rows >= CONV_ROWS && (!snap || !snaps)) {
-        shortconv_rows_kernel<<<dim3(grid(channels, 256), rows), 256, 0, cs(stream)>>>(bcx, state, w, out, channels);
-        shortconv_state_kernel<<<grid(channels, 256), 256, 0, cs(stream)>>>(bcx, state, channels, rows);
-    } else {
-        shortconv_kernel<<<grid(channels, 256), 256, 0, cs(stream)>>>(bcx, state, w, out, channels, rows, snap,
-                                                                     stride, snaps);
-    }
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("shortconv: ") + cudaGetErrorString(e));
 }
 
 #ifdef HYPER_GDN_MMA

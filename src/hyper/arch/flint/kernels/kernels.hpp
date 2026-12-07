@@ -1,8 +1,8 @@
 // include/hyper/hyper/kernels.hpp - the float kernels of the forward passes.
 //
 // Every call enqueues on the given CUDA stream and returns; nothing here but blas_create allocates or waits.
-// Pointers are device pointers.  The math follows llama.cpp's graphs (src/models/glm5-next.cpp, qwen35moe.cpp and
-// gemma4.cpp) and the ggml ops they build, which are the reference the engine is checked against.
+// Pointers are device pointers.  The math follows the ggml ops llama.cpp's model graphs build, which are the
+// reference the engine is checked against.
 //
 // A call works on `rows` tokens at consecutive positions.  A buffer of per-token values holds them row after row,
 // each row as long as the one-token case describes.
@@ -208,7 +208,7 @@ void add_scaled(const ScaledRows& rows, int count, int n, void* stream);
 /// acc[row] += b for each of the rows of n values.
 void add_bias(const float* b, float* acc, int n, int rows, void* stream);
 
-// ---- attention over a key and value cache (qwen35moe, gemma4), and the gated delta net with one decay a head
+// ---- attention over a key and value cache, and the gated delta net with one decay a head
 
 /// For `rows` tokens of `heads` heads each: a head's RMS norm with the weights w (dim values, the same for every
 /// head; null: none), then ggml's rotary embedding on its first n_rot values in the NeoX pairing: value i goes
@@ -335,7 +335,7 @@ void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool
 /// the tokens' order, `stride` floats apart.
 void conv4_silu(const float* x, float* state, const float* w, float* out, int channels, int rows, void* stream,
                 float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
-/// LFM2's gated short convolution (llama.cpp's shortconv block between its two projections).  bcx: B, C and x of a
+/// The gated short convolution (llama.cpp's shortconv block between its two projections).  bcx: B, C and x of a
 /// token, `channels` values each, as the in_proj writes them.  out = C * conv3(B * x), `channels` values a token,
 /// a causal convolution of three taps w (3, channels).  state: the 2 B * x before the call a channel, oldest
 /// first, advanced here by `rows` tokens.  snap, stride, snaps: as conv4_silu's.
@@ -350,11 +350,11 @@ void shortconv(const float* bcx, float* state, const float* w, float* out, int c
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
               const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
               float norm_eps, void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
-/// conv4_silu() for a block of `rows` tokens that see each other (Clover's block guesses): a token's sum adds
+/// conv4_silu() for a block of `rows` tokens that see each other (block guesses): a token's sum adds
 /// input t + d of the block times right[d - 1] for d = 1 to 3, right (3, channels).  The state is only read.
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,
                       int channels, int rows, void* stream);
-/// gdn_step() for a block of up to 32 tokens that see each other (Clover's block guesses), which leaves the state
+/// gdn_step() for a block of up to 32 tokens that see each other (block guesses), which leaves the state
 /// as it was.  Token i's output before the norm is a softmax's weights on the block's values and on the state's
 /// read S q_i times the token's decay: by the dot product of the normed query and key times logit_scale[h] for
 /// token j, by hist_b[h] + hist_c[h] * log(rows / 32) for the state.  The share beta is not used.  w: scratch of
@@ -363,13 +363,13 @@ void gdn_block(float* qkv, float* alpha, float* beta, const float* dt, const flo
                const float* z, const float* o_norm, const float* logit_scale, const float* hist_b,
                const float* hist_c, float* out, float* w, int dim, int n_head, int k_heads, int rows,
                float norm_eps, void* stream);
-/// The router scores of `rows` tokens that guess a block together (Clover), kept to few experts: each token's n_used
+/// The router scores of `rows` tokens that guess a block together (block guesses), kept to few experts: each token's n_used
 /// likeliest by softmax probability, those probabilities added up per expert over the rows, and the experts in order
 /// of that sum while the ones before them hold less than `share` of it.  The others' scores become -inf in every
 /// row.  Ties go to the lower expert.  n_expert is a multiple of 32, up to 1024.
 void coreset_mask(float* logits, int n_expert, int n_used, int rows, float share, void* stream);
 
-// ---- DeepSeek V4 (deepseek4): one key head that is its value too, a window of raw rows, rows compressed 4 or 128
+// ---- compressed attention: one key head that is its value too, a window of raw rows, rows compressed 4 or 128
 // to one, and an indexer that picks among the 4-to-1 rows
 
 /// ggml_rope_ext's turn in the normal pairing (value i with i + 1), with YaRN.  corr0 and corr1 are what

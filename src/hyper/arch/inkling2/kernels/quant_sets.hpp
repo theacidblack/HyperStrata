@@ -61,7 +61,7 @@
 #else
 #define HYPER_GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40)
 #endif
-// Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
+// Q5_K / Q6_K downs: a row that is a whole number of 256-value blocks; a row that is half a block never selects them
 #ifdef HYPER_Q6K_EXPERTS
 #define HYPER_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40)
 #else

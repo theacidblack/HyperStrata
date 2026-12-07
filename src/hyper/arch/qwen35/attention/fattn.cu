@@ -252,8 +252,8 @@ bool run(const float* q, Kvq8 kq8, Kvq8 vq8, Kvq4 kq4, Kvq4 vq4, const half* key
 
 constexpr int kSplit = 1024;   // keys a CUDA block takes, counted from the cache's first row
 constexpr int kDecRows = 32;   // 4 tokens x 8 heads, or 2 x 16; the scratch has the same size
-// A decode launch gives one warp a 64-value slice of the head: a 256-value head (Flint, Inkling 2) takes four
-// warps and a 64-key tile, a 128-value head (Qwen3.6) two warps and a 32-key tile.  D is the head's width.
+// A decode launch gives one warp a 64-value slice of the head: a 256-value head takes four
+// warps and a 64-key tile, a 128-value head two warps and a 32-key tile.  D is the head's width.
 
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -697,7 +697,7 @@ bool run_dec(const float* q, const void* kc, const uint16_t* ks, const void* vc,
     return true;
 }
 
-// The head width is a kernel parameter now: 256 for Flint and Inkling 2, 128 for Qwen3.6.
+// The head width is a kernel parameter now: 256 for this model's full-attention layers, 128 for the narrower shape.
 template <bool F16, bool Q4, int Group>
 bool run_dec_dim(int dim, const float* q, const void* kc, const uint16_t* ks, const void* vc, const uint16_t* vs,
                  int64_t pos, int n, const long long* at, int room, float* out, int n_head, int kv_heads, float scale,

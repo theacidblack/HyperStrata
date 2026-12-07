@@ -490,7 +490,7 @@ __device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq,
 // (q - 8 as signed bytes) before the dot, the exact integer form ggml-cpu's q4_0 x q8_0 dot uses, rather than
 // llama.cpp's CUDA chain (uncentred codes minus 8 x the q8_1 block's float sum `ds.y`).  On a real Q4_0 expert
 // (2560 x 640) the CUDA chain measured 1.4e-2 relative error against the float product, the centred form 5.3e-3;
-// with the CUDA chain native_expert_parity failed its 3e-2 limit on two layers of a Q4_0 Flash-Next file.  The
+// with the CUDA chain native_expert_parity failed its 3e-2 limit on two layers of a Q4_0 MoE file.  The
 // centring is the same idea as the Q5_1 min term above: the offset is applied to the activations' own int8 codes.
 __device__ __forceinline__ int q4_0_centred(const int v) {
     // Unsigned: (b & 0x08080808) * 0x1E reaches 0xF0F0F0F0, which overflows a signed int - undefined behaviour the
@@ -678,8 +678,8 @@ template<> struct Fmt<8> { static constexpr int qk = 32, ipb = QI8_0 / VDR_Q8_0,
 
 // The formats of each role are one list each in kernels/quant_roles.hpp: HYPER_GU_FMTS, HYPER_D_FMTS,
 // HYPER_MMVQ_FMTS.  Every entry is a kernel template for each CUDA architecture of the build, and the list is the
-// only place a type is added or removed.  Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row);
-// Flash-Next's FF 640 never selects them.  IQ1_S (19) is in every role list because Unsloth's
+// only place a type is added or removed.  Q5_K / Q6_K downs need a row of whole 256-blocks (FF 512 does);
+// an FF of 640 never selects them.  IQ1_S (19) is in every role list because Unsloth's
 // UD-IQ1_M/IQ2_XXS/Q2_K_XL put it in the routed experts.
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
@@ -1452,8 +1452,8 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
 }
 
 // native_gu_kernel with the group's entries taken GRP_NC at a time, each weight part decoded once per pass.
-// A group has at most one entry per token of the window (kVerifyMaxT = 8; setup writes --spec 4, and a split window
-// has halves of <= 4), so 4 takes such windows in one pass; 8 would take ~64-80 registers against ~48 (ptxas -v).
+// A group has at most one entry per token of a call (at most 8), so 4 takes such groups in one pass; 8 would take
+// ~64-80 registers against ~48 (ptxas -v).
 constexpr int GRP_NC = 4;
 
 template<int TG, bool STAGE_GRID = kStageIqGrid<TG>, bool SUB16 = true>
@@ -4269,7 +4269,7 @@ int exp_mode() {
         // IQ4_XS 328 -> 261 us, bitwise equal); HYPER_SM61_TABLE=0 keeps the CUDA layout
         const char* sm61 = std::getenv("HYPER_SM61_TABLE");
         const bool p40 = major == 6 && minor == 1 && (sm61 == nullptr || std::atoi(sm61) != 0);
-        // Turing (sm_75): mode 4 (native_expert_bench, real Q2_0 rows of Flash-Next, bitwise equal to mode 0 on an RTX
+        // Turing (sm_75): mode 4 (native_expert_bench, real Q2_0 expert rows, bitwise equal to mode 0 on an RTX
         // 2080 Ti: 10 experts x 1 entry 47.3 -> 41.4 us, 30 x 1 120.2 -> 100.2 us); the down projection keeps the CUDA
         // layout in windows of 4+ tokens (sm75_down_em below).  HYPER_SM75_EXP=0 keeps the CUDA layout.
         // (off unless HYPER_SM75_PERF=1; HYPER_SM75_EXP=0 / 1 forces it off / on)
@@ -4385,7 +4385,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return false;
 #endif
     }();
-    // Qwen3.6-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): the same kernels, the geometry only sizes the grid
+    // A 2048-wide, FF-512 file with Q4_K / Q5_K gate+up and Q5_K down: the same kernels, the geometry only sizes the grid
     const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13;
     if (v2k && (L.gu_type == 12 || L.gu_type == 13) &&
         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == 2560 && L.n_ff == 640) || q36geo)) {

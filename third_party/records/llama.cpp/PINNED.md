@@ -13,9 +13,9 @@ The GDN MMA code was adapted from a second commit:
 
 ## How the build gets it
 
-`CMakeLists.txt` declares it with `FetchContent` (search for `strata_llamacpp`).
+`CMakeLists.txt` declares it with `FetchContent` (search for `hyper_llamacpp`).
 With nothing set, the configure downloads the archive above into
-`build-hyper/_deps/strata_llamacpp-src/`. To use a local checkout instead, pass
+`build-hyper/_deps/hyper_llamacpp-src/`. To use a local checkout instead, pass
 `-DFETCHCONTENT_SOURCE_DIR_STRATA_LLAMACPP=<path>`. The lab keeps its checkout under
 `hyper-lab/src/llama.cpp/`.
 
@@ -25,7 +25,7 @@ Nothing in this folder is compiled. It records what the build uses.
 
 - `ggml` headers and `ggml-base`: tensor types, block layouts, row sizes.
 - `ggml-cpu`: the CPU expert dot products and `ggml_quantize_chunk`.
-- `mtmd`, `llama`, `clip`: the in-process image encoder (`STRATA_ENABLE_VISION`).
+- `mtmd`, `llama`, `clip`: the in-process image encoder (`HYPER_ENABLE_VISION`).
 - `ggml/src/ggml-cuda/quantize.cu` and the `mmq-instance-*.cu` template
   instantiations: the prompt matrix-product kernels.
 - `ggml/src/ggml-cuda/fattn-mma-f16.cuh`: the base of our flash-attention kernel,

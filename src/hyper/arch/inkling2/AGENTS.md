@@ -111,6 +111,134 @@ by `general.architecture` (`root_layout_`, `model/inkling2.cpp` 62-73).
 - Anything on the forward path is route-tested on a real file with the archived
   prompt.
 - Status is written back in the same session; unmeasured stays PENDING.
+## 8. Ecosystem coverage (owner order 2026-12-07)
+
+This engine is the engine for Inkling-2-Mini, https://huggingface.co/unsloth/Inkling-2-Mini-GGUF.
+Users download that model's published files, not our reference quant, so the
+engine must run every GGUF published for it, on every supported lane.
+
+- Quant types are never removed and never narrowed. A type another arch keeps is
+  compiled here too; NVFP4 stays on every arch.
+- Before claiming coverage, list the model's published files (the Unsloth repo plus
+  the third-party authors users actually pick) and mark each NATIVE, CONVERTED or
+  REFUSED. A file converted at load may not fit the rig, so say so rather than
+  calling it supported.
+- The same survey covers the non-weight assets: chat template, tokenizer, mmproj
+  (this is the arch that reads pictures), draft/MTP head, generation config. Each
+  one is read correctly or refused by name. Silently ignoring one is a defect.
+- A gap goes into `TODO.md` under W11, ranked by how many published files hit it.
+- Coverage is not claimed from a dispatch table. It needs a load record per type on
+  a real lane, and a parity check before the type is called working.
+
+## 9. Model profile
+
+The geometry a maintainer must not break:
+
+- 24 physical layers, 12 of them run three times, 48 applications and 48 cache
+  slots; `slot_of` maps layer and pass (`inkling2.hpp` 113-115,
+  `docs/models/inkling2.md:42`). A 24-slot copy halves the cache.
+- Hidden 2304; 24 query heads, 8 KV heads, key/value length 128
+  (`docs/models/inkling2.md:45`); 128 experts, 8 routed a token
+  (`docs/models/inkling2.md:23,51`).
+- Attention has no rotary embedding: a learned relative bias of 16 bins over
+  1024 positions plus a sink, and a 1024 sliding window with a five-true,
+  one-false pattern (`docs/models/inkling2.md:46,48`).
+- Activation is SiTU, not SiLU; the output is softcapped at 30.0
+  (`docs/models/inkling2.md:52-54`).
+- KV is per slot, never per layer (`model/inkling2.cpp` 333-361). q4_0 is the
+  default; q8_0 and fp16 are opt-in (`AGENTS.md:23`; pinned by
+  `tests/model/ink_kv_fmt_test.cu`). DSpark reads q4_0 rows in registers, so another
+  `--kv` is refused (`model/inkling2.cpp` 55-59).
+- Context in the file is 1,048,576; the engine ships 131072 and never lowers it
+  (`docs/models/inkling2.md:270`, `AGENTS.md:101`).
+- Vision is a separate `mmproj` file with the `inkling2v` projector,
+  projection_dim 2304; a 640x640 picture makes 256 rows
+  (`docs/models/inkling2.md:15,259`; `vision/vision.cpp` 186-205). This is the
+  only arch that reads pictures.
+
+## 10. Quant support
+
+- `SUPPORT.md` beside this file is the claim of record: the native table at 21-43
+  and the requantized/refused table at 50-59. A dispatch table alone is not
+  support (`SUPPORT.md:7,14`).
+- Any type change updates `SUPPORT.md` in the same change: add or remove the row,
+  and change its verdict only with a load record and a parity check.
+- Never narrow: a type another arch keeps is compiled here too. NVFP4 stays on
+  every arch because the RTX 50 / lane 120 user has no other path
+  (`SUPPORT.md:19-20`; `docs/os/MATRIX.md:26`).
+- Known drift to reconcile: `SUPPORT.md:55` still calls IQ1_S (19) REFUSED, while
+  the W11 survey records it CONVERTED (dense to BF16, experts on the CPU lane,
+  `TODO.md` W9 and W11). Fix the row when the type is next touched.
+
+## 11. Docs duty
+
+Update these in the same session as the change, not later:
+
+- `SUPPORT.md`: any quant, lane or published-file verdict.
+- `TODO.md`: W9 quant gaps, W10 lanes, W11 ecosystem; add the task when accepted
+  and mark it done when it lands (`TODO.md:155,205` and W11). `SUPPORT.md:78`
+  points at W10 but no W10 heading exists yet; create it there rather than
+  inventing a second list.
+- `BENCH.md`: every measured run, the best three and the append-only history
+  (`BENCH.md:5,11,80`).
+- `ARCHITECTURE.md`: internals, structure and any module move.
+- `docs/models/inkling2.md`: geometry, tensor, template or byte-count facts.
+
+A doc promise the code does not keep is a defect, the same as a failing test
+(`docs/os/MATRIX.md` rule 4). Unmeasured stays PENDING; never write a number a
+log does not hold.
+
+## 12. Compatibility
+
+- Windows x64 and Linux x64, on the twelve GPU lanes of `docs/os/MATRIX.md:12-27`.
+  Lane 121 is Linux aarch64 and is REFUSED there (`docs/os/MATRIX.md:38`).
+- A lane is upgraded only by a run record: build, `READY`, one served prompt
+  (`docs/os/MATRIX.md:49-58`). Compile-only stays PENDING even when CI is green
+  (`docs/os/MATRIX.md:45`). One run on 86 never upgrades 89
+  (`docs/os/MATRIX.md:44`).
+- CPU fallback is real, not silent success: an expert type with no native slot
+  goes to `cpu_experts` (`runtime/engine.cpp:6508`), and a non-native dense type
+  is converted to BF16 (`runtime/engine.cpp:2297`). Say which lane a file takes.
+- An unsupported card is refused by name, never crashed into: a major above every
+  compiled SASS major stops at start (`dev/AGENTS.md`, Rules). Same for a wrong
+  projector.
+- Pictures need the `inkling2v` llama.cpp patch applied and the vision stage
+  rebuilt (`tools/vision/Add-Inkling2v.ps1:3-7`); without it `vision.cpp:189-191`
+  throws rather than guessing.
+- No change here may make another engine's files, behaviour or lanes worse
+  (`../AGENTS.md` rules 9 and 22).
+
+## 13. Code quality and structure
+
+- Keep the container skeleton and its fixed names: `runtime/`, `model/`,
+  `kernels/`, `platform/`, `tests/`, plus `attention/`, `experts/`, `cache/`,
+  `drafter/`, `vision/` when the model has them (`../README.md:59-81`). No
+  synonyms.
+- One responsibility per file. A file that gains a second one is split in the
+  same change. No god file without a recorded plan; the current ones and their
+  sizes are listed in `TODO.md` W5.
+- No cross-engine include or link. This unit's only doors are the `Engine`
+  interface and the registry row (`AGENTS.md` 6; `../AGENTS.md` 15,18).
+- Comments explain why, not what. Source stays pure ASCII with CRLF
+  (`dev/AGENTS.md`).
+- A fix ships a test that fails on reversion (`AGENTS.md` 7). Two known holes:
+  `slot_of`, `next_layer` and `visits` are unpinned (`AGENTS.md` 94-95).
+
+## 14. Performance protocol, this engine's own clock
+
+- Bar for this family: 900-1200 t/s prefill and 40 t/s decode at 128k
+  (workspace `AGENTS.md` bar table; `tests/speed/perf_model_test.py` carries the
+  40.0 target). A target is not a measurement.
+- A speed claim is same-binary A/B, one variable per run, on `rts-v1` with the
+  config in `BENCH.md:46-53` (context 131072, batch 1024, kv q4_0, seed 1234).
+- The clock is `sum(dec_tok)/sum(dec_ms)` from `TEL reqend`, else the engine's
+  own line (`BENCH.md:15`). Record it in `BENCH.md`; unmeasured is PENDING
+  (`BENCH.md:74-76`).
+- A number from another arch never transfers (`AGENTS.md` 72).
+- Optimize only after the engine is wired, stripped and a baseline is recorded
+  (`TODO.md:12-18`: wire W2 in progress, strip W6, optimize W8). Keep the old
+  path until the new one wins the median (`AGENTS.md` 73).
+
 ## Work list
 
 `TODO.md` beside this file is this engine's open work and is not committed. Read it

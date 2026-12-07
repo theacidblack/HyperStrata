@@ -113,8 +113,139 @@ first test job for this container.
 
 Status lives in `docs/models/flint.md` (Status, Tuning, Benchmarks). What is not
 measured is written PENDING; what is not on disk does not exist.
+## 8. Ecosystem coverage (owner order 2026-12-07)
+
+This engine is the engine for Flint, https://huggingface.co/unsloth/flint-GGUF.
+Users download that model's published files, not our reference quant, so the
+engine must run every GGUF published for it, on every supported lane.
+
+- Quant types are never removed and never narrowed. A type another arch keeps is
+  compiled here too; NVFP4 stays on every arch.
+- Before claiming coverage, list the model's published files (the Unsloth repo plus
+  the third-party authors users actually pick) and mark each NATIVE, CONVERTED or
+  REFUSED. A file converted at load may not fit the rig, so say so rather than
+  calling it supported.
+- The same survey covers the non-weight assets: chat template, tokenizer, mmproj,
+  draft/MTP head, generation config. Each one is read correctly or refused by name.
+  Silently ignoring one is a defect.
+- A gap goes into `TODO.md` under W11, ranked by how many published files hit it.
+- Coverage is not claimed from a dispatch table. It needs a load record per type on
+  a real lane, and a parity check before the type is called working.
+
 ## Work list
 
 `TODO.md` beside this file is this engine's open work and is not committed. Read it
 before starting, and update it when a task is accepted or finished. This folder uses
 the container skeleton in `../README.md`: keep the module names.
+
+## 9. Model profile (do not break these)
+
+- 49 blocks, 2 dense then 47 MoE; 256 experts, 6 routed, plus 2 shared (width
+  512 routed, 1024 shared); 39.8B total, about 2.5B active. Facts:
+  `dev/docs/models/flint.md:23,38-42`.
+- 32 query heads, 4 KV heads, head width 128; one KV row is 512 values
+  (`dev/docs/models/flint.md:45`; `model/flint.cpp:44-48`;
+  `ARCHITECTURE.md:58`).
+- 35 window layers, window 513, each a ring; 14 full layers with no rope
+  (`model/flint.cpp:57-64,131-132`; `dev/docs/models/flint.md:46-47`).
+  The two flag lists are read apart; never reuse one for the other.
+- A learned sink logit a head, entering both attention calls
+  (`model/flint.cpp:104`; `dev/docs/models/flint.md:59`).
+- Gate must be sigmoid (`expert_gating_func == 2`, `model/flint.cpp:65`);
+  picks are renormalised then scaled.
+- KV is q4_0 by default; q8_0 and fp16 are opt-in (family row,
+  `runtime/engine.cpp:2015`). q4_0 costs 576 B a layer-token, 8,064 B a token
+  over the 14 full layers, about 1,008 MiB at 131072 (`ARCHITECTURE.md:63-69`).
+- 262144 is declared in the file; 131072 is shipped and is not lowered
+  (`dev/docs/models/flint.md:202`; `BENCH.md` config). `engine.hpp:70` defaults
+  to 8192, so the lab must pass 131072; never "fix" that by lowering.
+- The output head is its own tensor, never tied to `token_embd`; block 46's
+  down experts need `half_sum_guard_` (`AGENTS.md` traits 8-9).
+
+## 10. Quant support
+
+- `SUPPORT.md` is the claim of record: the native table, the requantized/refused
+  table, then the per-file survey. A change to a type, a dispatch row or a file
+  verdict updates it in the same change. A row needs a native row, a parity
+  check and a load record on a lane; a dispatch table alone is not support.
+- Quant types are never removed and never narrowed. A type another engine keeps
+  is compiled here too, so NVFP4 40 stays on every arch, including the lanes that
+  will only ever convert it (`AGENTS.md` section 8; `SUPPORT.md` Rule).
+- A tensor outside the native table is converted to BF16 at load
+  (`runtime/engine.cpp:2290-2292`), not silently run. Name the tensors and the
+  file when that happens: UD-IQ1_M, UD-IQ2_XXS and UD-Q2_K_XL are CONVERTED, not
+  supported (`TODO.md` W11).
+- `SUPPORT.md` and the code must agree; today the IQ1_S 19 row says REFUSED
+  while the load converts it. That is a docs defect, tracked in W11.
+
+## 11. Docs duty
+
+| file | update when |
+| --- | --- |
+| `SUPPORT.md` | any type, dispatch, file verdict, asset or lane claim changes |
+| `TODO.md` W9 / W10 / W11 | a quant gap, lane gap or ecosystem gap is accepted, changed or closed |
+| `BENCH.md` | every speed run, the best three, a seal or unseal; append only |
+| `ARCHITECTURE.md` | a load, geometry, buffer or cache layout changes |
+| `dev/docs/models/flint.md` | Status, Tuning or Benchmarks change |
+| `docs/os/MATRIX.md` | a lane tier changes; the orchestrator edits it, with the run record |
+
+A doc promise the code does not keep is a defect, fixed in the same change, not
+a later note. A new document over 8k tokens opens with a 10-line digest; a job
+done twice becomes a runbook (`docs/RUNBOOKS.md`).
+
+## 12. Compatibility
+
+- Windows x64 and Linux x64. aarch64 only on lanes 100/103; 121 cannot build and
+  macOS is refused (`docs/os/MATRIX.md`, "The 12 lanes" and Evidence; `TODO.md`
+  W10). Lanes 60/61/70 refuse the default configure and need the experimental
+  flag (`TODO.md` W10).
+- The twelve lanes are 60, 61, 70, 75, 80, 86, 89, 90, 100, 103, 120, 121. A
+  lane is upgraded only by a run on that card: build, `READY`, one prompt, one
+  answer, then the row (`docs/os/MATRIX.md` rules 1-6). Compile-verified stays
+  PENDING, and one run never upgrades another lane.
+- `TODO.md` W10 is the per-lane code path and tier; read it before claiming a
+  lane. A tier here may never be better than W10 and MATRIX.md say.
+- CPU fallback exists: `experts/cpu_experts.cpp`, the host BF16 gemv path
+  (`runtime/engine.cpp:5492-5506`) and the no-CUDA build branch
+  (`runtime/engine.cpp:3908`). It is a fallback, never a speed claim.
+- An unsupported lane or asset is refused by name, never a crash: the `flint`
+  row has no projector, so `--mmproj` is refused before allocation
+  (`runtime/engine.cpp:2109-2112`); aarch64 lane 121 is refused for missing
+  NEON kernels (`docs/os/MATRIX.md`).
+- A change here never makes another engine's lanes worse. No cross-engine
+  include, link or default; a shared-primitive change is measured on all four
+  families.
+
+## 13. Code quality and structure
+
+- Module names are fixed by `src/hyper/README.md`: `runtime/`, `model/`,
+  `kernels/`, `platform/`, `tests/`, plus `attention/`, `experts/`, `cache/`,
+  `drafter/`, `vision/` when the model has them. No synonyms.
+- One responsibility a file. A file that gains a second one is split in the same
+  change. `runtime/engine.cpp` (about 479 KB) is already the frame; do not grow
+  it, and let W6 strip it rather than adding to it.
+- No unit includes or links another unit's header or internals; duplication is
+  preferred to sharing (`src/hyper/README.md`).
+- Comments explain why, in plain words; line numbers move, so cite the symbol and
+  the file together.
+- A fix ships a test that fails when reverted. This container has no dedicated
+  unit test yet (`AGENTS.md` Tests); adding the first one is still open, and W4
+  tracks the rest.
+
+## 14. Performance protocol, this engine's own clock
+
+- The bar for this family is 1000-1200 t/s prefill and 60-80 t/s decode at 128k
+  (workspace `AGENTS.md`, Bars). Both are PENDING here: `BENCH.md` has no record.
+- The only clock is `sum(dec_tok)/sum(dec_ms)` from `TEL reqend`, else the
+  engine's per-request line (`BENCH.md`; `AGENTS.md` Performance protocol).
+  Another family's number never transfers.
+- Same-binary A/B, one variable per run, same prompt and config: `rts-v1` from
+  `livetesting/prompts/archive/PROMPTS-2026-10-18-rts-v1.md`, context 131072,
+  batch 1024, kv q4_0, max_new 256, seed 1234 (`BENCH.md`).
+- Record the window in `BENCH.md` (history, best three) before calling it a win.
+  A tag marks a speed record or its control arm, never an instrument commit.
+- Order is the program order: wired (W2), stripped (W6), baseline recorded
+  (`BENCH.md`), then optimize (W8). No optimization while a phase before it is
+  open. Unmeasured stays PENDING; an instrument needs an off-by-default env flag
+  proven free by two runs of the same binary.
+

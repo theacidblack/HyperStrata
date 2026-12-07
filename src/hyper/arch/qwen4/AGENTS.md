@@ -164,6 +164,130 @@ Status lives in the workspace status record; phases and the dispatcher contract
 in the roadmap; the file's numbers in the model fact table; measured speed in
 the host-budget and expert-ceiling records. Do not invent a number that is not
 in one of those.
+## 8. Ecosystem coverage (owner order 2026-12-07)
+
+This engine is the engine for Qwen4-35B-A3B, https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF.
+Users download that model's published files, not our reference quant, so the
+engine must run every GGUF published for it, on every supported lane.
+
+- Quant types are never removed and never narrowed. A type another arch keeps is
+  compiled here too; NVFP4 stays on every arch.
+- Before claiming coverage, list the model's published files (the Unsloth repo plus
+  the third-party authors users actually pick) and mark each NATIVE, CONVERTED or
+  REFUSED. A 35B file converted at load does not fit the rig, so for the user it is
+  REFUSED; say so rather than calling it supported.
+- The same survey covers the non-weight assets: chat template, tokenizer, mmproj,
+  draft/MTP head, generation config. Each one is read correctly or refused by name.
+  Silently ignoring one is a defect.
+- A gap goes into `TODO.md` under W11, ranked by how many published files hit it.
+- Coverage is not claimed from a dispatch table. It needs a load record per type on
+  a real lane, and a parity check before the type is called working.
+
+## 9. Model profile
+
+This engine runs one model shape. It is not generic, and a shape change is a new
+port, not a flag.
+
+| fact | value | source |
+| --- | --- | --- |
+| trunk blocks / MTP | 40 trunk + block 40 (MTP), never in the trunk loop | `model/qwen4_layout.hpp:22,61`; `model/qwen4.cpp:117` |
+| hidden width | 2048 | `model/qwen4_layout.hpp:24,173` |
+| attention | 16 Q heads, head/value 256, rot 64, rope base 1e7, sections 11/11/10/0 | `model/qwen4_layout.hpp:25-30,180-200` |
+| QSA indexer | MQA, 128-wide, top-k 2048 tokens (512 blocks at ratio 4) | `model/qwen4_layout.hpp:50,278`; `attention/qwen4_qsa.hpp:8-13` |
+| MoE | 256 experts, 8 routed + 1 shared | `model/qwen4_layout.hpp:33,34,209-211` |
+| GDN | 32 V heads, 16 QK, head 128; gate is `sigmoid(z)` | `model/qwen4.cpp:206-210`; `model/qwen4_math.hpp:4-23` |
+| hyper-connections | 4 streams, low rank 256 | `model/qwen4_layout.hpp:47,272` |
+| PLE table | 160,003,584 rows x 128, 11,520,258,048 bytes | `model/qwen4.cpp:1366`; `qwen4.hpp:226` |
+| KV default | q4_0; q8_0 and fp16 opt-in only | `model/qwen4.cpp:382` |
+| context | 1,048,576 in the file; 131072 is the shipped run | `model/qwen4_layout.hpp:23`; `ARCHITECTURE.md:55` |
+| MTP count | exactly 1 nextn block required | `model/qwen4_layout.hpp:218` |
+
+Do not break: the GDN gate, the folded hyper-connection gamma, QSA pool-before-norm,
+block 40 outside the trunk, and the PLE streaming rule. They are section 2 and
+section 3.
+
+## 10. Quant support
+
+`SUPPORT.md` is the claim of record. Its native table, its requant/refusal table and
+its published-file survey are the only places a type is declared supported.
+
+- A type change edits `SUPPORT.md` in the same change. Code without the row is not
+  support; a row without a lane load record is a claim, not support (`SUPPORT.md:6`).
+- Types are never narrowed (`SUPPORT.md:11`). Every type another arch keeps is
+  compiled here, and NVFP4 stays on every arch for RTX 50 users (`SUPPORT.md:19,42`).
+- A 35B file that must be requantized to BF16 at load is REFUSED for the user, not
+  "converted" (`SUPPORT.md:12-13`). Say so; do not count it as coverage.
+- Dispatch rows and byte sizes are proven by `tests/kernels/quant_rows_test.cpp`;
+  arithmetic parity is PENDING (`SUPPORT.md:45`).
+
+## 11. Docs duty
+
+Update these in the same session as the change:
+
+| change | file |
+| --- | --- |
+| a supported or refused type, an asset, a lane claim | `SUPPORT.md` |
+| a quant dispatch gap | `TODO.md` W9 |
+| a lane state or matrix change | `TODO.md` W10 |
+| an ecosystem gap or published-file finding | `TODO.md` W11 |
+| a measured number, or its loss | `BENCH.md` |
+| structure, a moved file, a new module | `ARCHITECTURE.md`, `docs/models/qwen4.md` |
+| a rule in this page | `AGENTS.md` section 8, 9 or 11 |
+
+A promise in a doc that the code does not keep is a defect, not a doc bug. `SUPPORT.md`
+already names one: the vision row in `vision/vision_registry.hpp:23` accepts
+`--mmproj` while `GAP.md:32` says the build is not wired.
+
+## 12. Compatibility
+
+Windows and Linux are both supported (`docs/os/MATRIX.md`). Twelve GPU lanes exist:
+60, 61, 70, 75, 80, 86, 89, 90, 100, 103, 120, 121 (`docs/os/MATRIX.md:12-27`).
+
+- A lane is upgraded only by a run record on that card and that OS. Compile-only and
+  PENDING stay PENDING (`docs/os/MATRIX.md:29-38`). Lane 86 Windows is the owner rig.
+- Linux aarch64 (121) and macOS are REFUSED today (`docs/os/MATRIX.md:38-39`).
+- CPU fallback is a first-class path, not a crash: expert misses run on the host
+  (`experts/cpu_experts.cpp`), and a dense type with no GPU row is requantized to
+  BF16 and read by the host gemv (`TODO.md` W9, `runtime/engine.cpp:2294-2296`).
+- An unsupported architecture or a type with no path is refused by name, never
+  `exit(1)` or a silent wrong answer (`AGENTS.md:146-147`).
+- A change here must not move another engine's behaviour or speed
+  (`../AGENTS.md:8`); if it does, it is a shared change and the shared measurement
+  applies.
+
+## 13. Code quality and structure
+
+- Keep the module names in `../README.md`: `model/`, `attention/`, `cache/`,
+  `experts/`, `drafter/`, `ple/`, `gdn/`, `hyper_connections/`, `vision/`, `runtime/`,
+  `platform/`, `kernels/`.
+- One responsibility per file. A file over 800 lines that is not a single table gets
+  split (`../AGENTS.md:6`). The two god files are known and have no plan yet:
+  `runtime/engine.cpp` 8,574 lines and `runtime/main.cpp` 2,684 (`TODO.md:85`).
+- No cross-engine include or link. Gate 1 of the strip is PASS for all 35 compiled
+  sources; a new escape is a defect (`TODO.md:103-115`).
+- Duplicate rather than share. Copying a proven module here and tailoring it is
+  allowed; linking another engine in is not (`AGENTS.md:21-23`).
+- Comments say why, not what. A fix ships a test that fails when reverted
+  (`AGENTS.md:157`; `../AGENTS.md:13`).
+
+## 14. Performance protocol, this engine's own clock
+
+- Bars: prefill 2000 t/s or better (mandatory, owner order 2026-12-04) and decode
+  100 t/s now, 200 next (`AGENTS.md:101`; `TODO.md:260`; workspace bars table).
+- The clock is `sum(dec_tok)/sum(dec_ms)` from `TEL reqend`, else the engine's own
+  per-request line (`AGENTS.md:90`). Never quote another arch's number.
+- One variable per run, same binary, same prompt, same config. A claim needs a
+  same-binary A/B with median, p10 and p90 (`AGENTS.md:91-95`).
+- Prompt: `livetesting/prompts/archive/PROMPTS-2026-10-18-rts-v1.md`. Config: a lab
+  config from `hyper-lab/run/`. Set `STRATA_SPEC_FIXED=1` and
+  `STRATA_FREEZE_EXPERTS=1` for any identity or A/B run (`AGENTS.md:96`).
+- Numbers live in `BENCH.md`. Everything unmeasured is PENDING. Current recorded
+  state is prefill 1,056 t/s against a 2,000 bar and decode 48.6 t/s against 100,
+  both pre-refactor (`TODO.md:91-92`).
+- Optimization starts only after the engine is wired, stripped and baseline-recorded
+  (`TODO.md:11-19`). Prefill is first: 2,000 t/s means 0.5 ms a token
+  (`AGENTS.md:102`).
+
 ## Work list
 
 `TODO.md` beside this file is this engine's open work and is not committed. Read it

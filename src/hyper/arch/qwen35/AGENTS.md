@@ -121,6 +121,144 @@ Measured numbers, dates and PENDING items live on
 [the model page](../../../../docs/models/qwen36.md#status). Options and memory
 rules live in [ENGINE.md](../../../../docs/ENGINE.md). Nothing here repeats a
 number those pages own.
+## 8. Ecosystem coverage (owner order 2026-12-07)
+
+This engine is the engine for Qwen3.6-35B-A3B-MTP, https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF.
+Users download that model's published files, not our reference quant, so the
+engine must run every GGUF published for it, on every supported lane.
+
+- Quant types are never removed and never narrowed. A type another arch keeps is
+  compiled here too; NVFP4 stays on every arch.
+- Before claiming coverage, list the model's published files (the Unsloth repo plus
+  the third-party authors users actually pick) and mark each NATIVE, CONVERTED or
+  REFUSED. A 35B file converted at load does not fit the rig, so for the user it is
+  REFUSED; say so rather than calling it supported.
+- The same survey covers the non-weight assets: chat template, tokenizer, mmproj,
+  draft/MTP head, generation config. Each one is read correctly or refused by name.
+  Silently ignoring one is a defect.
+- A gap goes into `TODO.md` under W11, ranked by how many published files hit it.
+- Coverage is not claimed from a dispatch table. It needs a load record per type on
+  a real lane, and a parity check before the type is called working.
+
+## 9. Model profile
+
+The geometry this engine is cut for. One source per fact; do not restate a number a
+source already owns.
+
+| fact | value | source |
+| --- | --- | --- |
+| blocks in the file | 41, index 0-40 | `docs/models/qwen36.md:43-48`; header `block_count`, read at `engine.cpp:1845` |
+| trunk layers | 40 | `docs/models/qwen36.md:49`; `engine.cpp:1845` |
+| nextn block | 40, the MTP head, full attention | `docs/models/qwen36.md:50`; probe `engine.cpp:1847`, `draft_` at `:1854` |
+| block kinds | 30 GDN, 11 attention (3, 7, ..., 39, 40) | `docs/models/qwen36.md:51-52` |
+| hidden | 2048 | `docs/models/qwen36.md:54` |
+| experts | 256 routed, top 8, plus 1 shared | `docs/models/qwen36.md:53`; `engine.cpp:1864`, checked `:1874` |
+| expert FFN | 512, shared 512 | `docs/models/qwen36.md:55-56` |
+| attention | 16 Q heads, 2 KV heads, width 256 | `docs/models/qwen36.md:57-58` |
+| GDN | 32 V heads, 16 QK heads, width 128, state 128, conv 4 | `docs/models/qwen36.md:59-63` |
+| rope | 64 of 256 dims, sections 11/11/10/0, base 1e7 | `docs/models/qwen36.md:67` |
+| context | file 262144; shipped 131072, never lower | `docs/models/qwen36.md:70`; workspace AGENTS, "KV and context" |
+| KV | q4_0 default, q8_0 and fp16 opt-in | `engine.hpp:53-58`, `engine.hpp:144` |
+| vocabulary | 248320 slots, guess vocab 131072 | `engine.cpp:1860`; section 2.7 here |
+
+Do not break, in one line each: partial rotary and its sections (2.1), the `ssm_a`
+sign (2.2), the two different gates (2.3), the nextn block being layer `n_layer_`
+and a full attention block (2.4), head width 128 or 256 only (2.5), `guess_vocab`
+131072 (2.7), `--mtp` on by default where the file carries a block
+(`ARCHITECTURE.md:139`).
+
+## 10. Quant support
+
+`SUPPORT.md` in this folder is the claim of record: which types are native, which
+are requantized and which are refused, with the evidence for each (`SUPPORT.md:6-14`).
+A change that adds, removes or narrows a type updates that file in the same change;
+a type is supported only when the row and its evidence exist there. Never narrow a
+type to make a strip job easier: every type another arch keeps is compiled here
+(`SUPPORT.md:11`, `SUPPORT.md:19`), and NVFP4 stays on every arch because RTX 50
+users run it. The dispatch surfaces that must agree are listed in `TODO.md` W9;
+a type that reaches them without a row is a defect, not a strip item. A type that
+can only reach the model by converting to BF16 is REFUSED for a 35B file, because
+the result does not fit the rig (`SUPPORT.md:12-13`). Current count from the last
+survey: 24 native files, 0 converted, 0 refused in the model repository
+(`TODO.md` W11 A).
+
+## 11. Docs duty
+
+Update these in the same change, never later:
+
+| file | when |
+| --- | --- |
+| `SUPPORT.md` | a type, a published-file verdict, a lane or a gap moves |
+| `TODO.md` W9 / W10 / W11 | a quant-surface, lane or ecosystem task is accepted, changed or finished. A task not written there is lost |
+| `BENCH.md` | a number is measured: commit, binary, date, prompt, config, and the best three at the top |
+| `ARCHITECTURE.md` | a load stage, a flag default or the block layout changes |
+| `docs/models/qwen36.md` | geometry, presets, status or a measured number changes |
+
+A promise a document makes and the code does not keep is a defect: fix the code or
+the document in the same change. Unmeasured stays PENDING. Numbers live on the
+model page and `BENCH.md`; this folder's pages point at them rather than repeating
+them (`AGENTS.md:116-122`).
+
+## 12. Compatibility
+
+- Windows and Linux from one source. Entry points are `dev/hyper_lab.bat` and
+  `dev/hyper_lab.sh`; build steps are in `dev/docs/BUILD-WAYS.md`. A platform
+  difference is fixed in `platform/`, never with an `#ifdef _WIN32` in the model or
+  kernel path, and an OS fact gets a line in `docs/os/EVIDENCE.md`.
+- Twelve GPU lanes: 60, 61, 70, 75, 80, 86, 89, 90, 100, 103, 120, 121
+  (`docs/os/MATRIX.md`; the per-lane table is `TODO.md` W10). 60/61/70 need
+  `-DSTRATA_EXPERIMENTAL_SM60=ON` and are refused in a release build
+  (`dev/CMakeLists.txt:208-213`, `platform/device.cu:381-392`). A lane is upgraded
+  only by a recorded run on that lane; a dispatch table is not a run, and a skip
+  without a printed reason is a defect.
+- CPU fallback: the experts can run on ggml-cpu (`experts/cpu_experts.cpp:198-213`)
+  and the picture encoder always runs on the CPU in RAM (`vision/vision.hpp:4`).
+  There is no CPU-only inference lane; this is a CUDA engine.
+- An unsupported lane or architecture is refused by name and exits, it never
+  crashes and never falls through to another path (`platform/device.cu:381-392`,
+  `vision/vision_registry.hpp:37-42`).
+- A change here must not cost another engine a lane or a number. A shared edit is
+  measured on all four engines, one variable per run (workspace AGENTS,
+  "Isolation").
+
+## 13. Code quality and structure
+
+- Module names are fixed by `../README.md`: `attention/`, `cache/`, `drafter/`,
+  `experts/`, `kernels/`, `model/`, `platform/`, `runtime/`, `tests/`, `vision/`.
+  A new file goes in one of them; an engine-specific subsystem gets its own
+  directory named after it, never a synonym.
+- One responsibility per file. The three god files are a recorded exception with a
+  plan, not a licence: `runtime/engine.cpp`, `runtime/engine.hpp` and
+  `runtime/main.cpp` shrink, they never grow (`TODO.md` W4). A file that gains a
+  second responsibility is split in the change that adds it.
+- No include, no link and no call from this folder into another engine. The only
+  doors are the `Engine` interface and this engine's registry row.
+- Duplication over sharing: if a shared file needs a change for this model, copy it
+  into this folder and let the copies diverge (`../AGENTS.md` 17-19).
+- A comment explains why, not what. The trap that costs a day is written into this
+  page or the file header, in the same change that found it.
+- Every fix ships a test that fails on revert, inside `tests/`, wired into a lane.
+  A test no lane runs is a defect.
+- Dead code is deleted in the change that makes it dead, never left behind a flag.
+
+## 14. Performance protocol, this engine's own clock
+
+- The bar for this family: 1500-2000 t/s prefill and 100 t/s decode at 131072
+  (workspace AGENTS, "Bars"; restated as a gate in `TODO.md` W3). A number below a
+  bar is reported as a failure to reach it, not as a result.
+- Same binary, same prompt, same config, one variable per run. Judge decode on
+  `sum(dec_tok)/sum(dec_ms)` from `TEL reqend`, else the engine's own per-request
+  line (section 3 here).
+- Order is fixed: wired (W2, W3), stripped (W6), baseline recorded in `BENCH.md`,
+  then optimize (W8). No tuning before a baseline exists.
+- Where a number is recorded: `BENCH.md`, with commit, binary against newest source
+  mtime, date, prompt, config. The best three are pinned as tags by the
+  orchestrator; the history is append-only (`../AGENTS.md` 23a-23b).
+- An instrument lands behind an environment flag, off by default, proven free by
+  two runs of the same binary. A timing that is always on is not free.
+- Unmeasured is PENDING. A number from another engine, another family or another
+  binary is never quoted for this one.
+
 ## Work list
 
 `TODO.md` beside this file is this engine's open work and is not committed. Read it

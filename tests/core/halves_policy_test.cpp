@@ -4,7 +4,7 @@
 // halves write their gated delta state in enqueue order, so on Qwen4 a greedy answer repeated.
 // The law now: the value decides, and an arch that refuses (window_halves() == false) is never
 // forced into the halves.  A revert to getenv() != nullptr fails here.
-#include "halves_policy.hpp"
+#include "runtime/halves_policy.hpp"
 
 #include "../lib/check.hpp"
 
@@ -78,7 +78,7 @@ int main() {
     check(!halves_forced(true), "unset leaves an allowing arch whole");
 
     // 3. The engine asks this policy.  A return to the presence check is the bug, not a style change.
-    const std::string engine = read_file(STRATA_SOURCE_DIR "/src/hyper/arch/qwen4/engine.cpp");
+    const std::string engine = read_file(STRATA_SOURCE_DIR "/src/hyper/arch/qwen4/runtime/engine.cpp");
     check(!engine.empty(), "engine.cpp is readable");
     check(engine.find("halves_forced(window_halves())") != std::string::npos,
           "engine.cpp asks halves_forced(window_halves())");

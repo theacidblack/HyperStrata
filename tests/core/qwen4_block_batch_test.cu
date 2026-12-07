@@ -8,8 +8,8 @@
 // below the QSA budget), and the sparse mask with the indexer's selected blocks plus its trailing block (the path
 // above it).  A batched attention that mixes rows, reads them at the wrong position or drops a row's selection
 // fails here before it can silently lower the drafter's acceptance.
-#include "qwen4_attend_mask.hpp"
-#include "qwen4_qsa.hpp"
+#include "attention/qwen4_attend_mask.hpp"
+#include "attention/qwen4_qsa.hpp"
 #include "strata/hyper/kernels.hpp"
 
 #include <cuda_runtime.h>

@@ -59,10 +59,10 @@ second one. The server and the lab hold one row per arch and no per-arch logic.
 
 | family | GGUF arch | alias | unit files |
 | --- | --- | --- | --- |
-| Qwen3.6 | `qwen35moe` | `clover_moe`; family names `qwen36`, `tiel36` | `src/hyper/arch/qwen35/qwen35.cpp`, `qwen35.hpp` |
-| Flint | `flint` | - | `src/hyper/arch/flint/flint.cpp`, `flint.hpp` |
-| Inkling 2 | `inkling2` | `inkling2_loop` (the same family's 24-layer loop layout) | `src/hyper/arch/inkling2/inkling2.cpp`, `inkling2.hpp`, `inkling2.cu`, `inkling2_kernels.hpp` |
-| Qwen4 | `qwen4exp` | family name `qwen4` | `src/hyper/arch/qwen4/qwen4.cpp`, `qwen4.hpp`, `qwen4_hc.cu`, `qwen4_ple.cpp`, `qwen4_qsa.cpp` |
+| Qwen3.6 | `qwen35moe` | `clover_moe`; family names `qwen36`, `tiel36` | `src/hyper/arch/qwen35/model/qwen35.cpp`, `qwen35.hpp` |
+| Flint | `flint` | - | `src/hyper/arch/flint/model/flint.cpp`, `flint.hpp` |
+| Inkling 2 | `inkling2` | `inkling2_loop` (the same family's 24-layer loop layout) | `src/hyper/arch/inkling2/model/inkling2.cpp`, `inkling2.hpp`, `inkling2.cu`, `inkling2_kernels.hpp` |
+| Qwen4 | `qwen4exp` | family name `qwen4` | `src/hyper/arch/qwen4/model/qwen4.cpp`, `qwen4.hpp`, `qwen4_hc.cu`, `qwen4_ple.cpp`, `qwen4_qsa.cpp` |
 
 Each container also holds its host: `main.cpp` (CLI, config, serve loop) and `engine.cpp` /
 `engine.hpp` (load, expert cache, KV, staging, decode). The host picks its unit and calls it.
@@ -71,8 +71,8 @@ Each container also holds its host: `main.cpp` (CLI, config, serve loop) and `en
 `inkling2` and `inkling2_loop` are one family in two layouts. The loop layout is an Inkling 2
 feature: no other family has a repeated core, and the engine has no general loop mechanism - the
 knowledge lives inside the Inkling 2 unit. The engine registers both strings
-and maps both to the Inkling 2 unit (`src/hyper/arch/inkling2/engine.cpp`), the server maps both to
-the `inkling2` family (`serve/archs.py`), and `src/hyper/arch/inkling2/inkling2.cpp` reads both
+and maps both to the Inkling 2 unit (`src/hyper/arch/inkling2/runtime/engine.cpp`), the server maps both to
+the `inkling2` family (`serve/archs.py`), and `src/hyper/arch/inkling2/model/inkling2.cpp` reads both
 layouts (`root_layout_`). The loop file declares `block_count` as its physical layer count and
 carries `loop.start`, `loop.end`, `loop.count` and `loop.gate_rank`; the root file declares
 `block_count` as the cache-slot count. A loop core wider than two blocks, a varying pass count or a

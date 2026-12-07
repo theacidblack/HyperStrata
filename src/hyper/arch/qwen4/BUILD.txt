@@ -2,7 +2,7 @@
 # wrappers are generated. One path per line, relative to this folder.
 # Comments and blank lines are ignored. tools/make_unity.py reads this file.
 #
-# 33 compiled sources: 16 C++ and 17 CUDA. This is the authoritative list;
+# 35 compiled sources: 16 C++ and 19 CUDA. This is the authoritative list;
 # the parent builds through the generated wrappers in src/hyper/shell/gen/qwen4/.
 
 # cpp
@@ -40,4 +40,6 @@ kernels/mmq_nvfp4.cu
 kernels/mmq_nvfp4_halves.cu
 kernels/native_mmvq.cu
 kernels/fused_gr.cu
+kernels/iq_kernels.cu
+kernels/verify_kernels.cu
 platform/device.cu

@@ -4,7 +4,7 @@
 // asserts the geometry read_qwen4_shape() returns and that a wrong or missing key is refused by name.
 #include "gguf_fixture.hpp"
 
-#include "qwen4_layout.hpp"
+#include "model/qwen4_layout.hpp"
 
 #include <chrono>
 #include <cstdio>

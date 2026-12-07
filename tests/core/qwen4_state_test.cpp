@@ -9,7 +9,7 @@
 //
 // H1: Engine::shift_rows() moves pos_ itself; the unit must not add the shift again.  The whole window and each
 // half give row r the same absolute position.
-#include "qwen4_layout.hpp"
+#include "model/qwen4_layout.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -127,7 +127,7 @@ int main() {
         check(double_differs, "H1: adding the shift twice would move a half's rows past their places");
 
         const std::string hpp = read_source("qwen4.hpp");
-        const std::string cpp = read_source("qwen4.cpp");
+        const std::string cpp = read_source("model/qwen4.cpp");
         check(!has(hpp, "row_shift_") && !has(hpp, "call_pos("),
               "H1: qwen4.hpp carries no second position shift");
         check(!has(cpp, "Qwen4::shift_rows") && !has(cpp, "call_pos("),
@@ -140,7 +140,7 @@ int main() {
                   qwen4::final_mixer_needed(false, true),
               "H3: the final mixer is needed until both handles are present");
         check(!qwen4::final_mixer_needed(true, true), "H3: both handles present means no second upload");
-        const std::string cpp = read_source("qwen4.cpp");
+        const std::string cpp = read_source("model/qwen4.cpp");
         check(!has(cpp, "il == 0"), "H3: no global tensor hangs off block 0's visit");
         check(has(cpp, "qwen4::final_mixer_needed(") && has(cpp, "hi_ == n_layer_"),
               "H3: the final mixer loads on the first visited block, under out_norm_'s condition");
@@ -211,7 +211,7 @@ int main() {
         const int64_t layered = qwen4::indexer_state_row_bytes(kv_row, 2, g);
         check(layered == kv_row + 2 * 32, "C2: the saved row stride counts both layers' indexer rows");
         check(layered != kv_row, "C2: an older KV-only row stride cannot equal this build's; it is refused");
-        check(has(read_source("qwen4.cpp"), "qwen4::indexer_state_row_bytes("),
+        check(has(read_source("model/qwen4.cpp"), "qwen4::indexer_state_row_bytes("),
               "C2: card_row_bytes() reports the indexer rows in the arithmetic");
     }
 
@@ -235,7 +235,7 @@ int main() {
               "C4: block 40's pool is not reserved or copied when the drafter's QSA is off");
         check(!qwen4::indexer_layer_saved(41, 40, true, true, true),
               "C4: a block past the drafter is never saved");
-        const std::string cpp = read_source("qwen4.cpp");
+        const std::string cpp = read_source("model/qwen4.cpp");
         int uses = 0;
         for (size_t at = cpp.find("qwen4::indexer_layer_saved("); at != std::string::npos;
              at = cpp.find("qwen4::indexer_layer_saved(", at + 1))

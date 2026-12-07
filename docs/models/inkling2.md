@@ -515,7 +515,7 @@ The rule for a retry is the same as the workspace one: new hardware, a new upstr
 
 ## Engine development notes
 
-- Unit files: `src/hyper/arch/inkling2/inkling2.cpp` (1112 lines), `inkling2.hpp` (199), `inkling2.cu` (1447), `inkling2_kernels.hpp` (138). The `.cpp` is the loader, geometry, slots, state and route; the `.cu` is the forward kernels.
+- Unit files: `src/hyper/arch/inkling2/model/inkling2.cpp` (1112 lines), `inkling2.hpp` (199), `inkling2.cu` (1447), `inkling2_kernels.hpp` (138). The `.cpp` is the loader, geometry, slots, state and route; the `.cu` is the forward kernels.
 - Do not trust `inkling2.hpp` line 14, which says the forward pass is not here yet; the comment is stale and the path is in `inkling2.cu` (`docs/ENGINE_UNITS.md`, trap 5).
 - Loop and slot machinery: `slot_of`, `pass_of`, `visit_of`, `next_layer()` (after slot 17's last pass it returns 6, after the last pass it resets to 0), `visits()` (48), `carry_rows()` (4 streams plus 2 banks), `stage_layer()`, `stage_layers()`. `head_key()` and `tail_key()` give each of the 48 applications its own graph.
 - The base engine advances the loop in a const call, so `pass_` is mutable (`inkling2.hpp` 228-230). A copy that makes it a plain member breaks the recorder's keys.
@@ -533,7 +533,7 @@ The rule for a retry is the same as the workspace one: new hardware, a new upstr
   11. `stage_layer()` returns a slice key, not a layer index, and `stage_layers()` also sizes the staging buffer (`docs/ENGINE_UNITS.md`, trap 11).
   12. The 48 slots are not ordered by pass: slots 0-23 are pass 0, 24-35 pass 1, 36-47 pass 2. A copy that iterates `il` and `pass` in the wrong order writes a later pass into an earlier slot.
 - Tests that pin the unit:
-  - `poly_ink_kv_fmt_test` (`src/hyper/arch/inkling2/ink_kv_fmt_test.cu`) writes the same K/V into q4_0, q8_0 and fp16 caches and checks each lane against a host reference; it needs a card and exits 77 without one. It pins the three formats and the attention read, not the slot arithmetic.
+  - `poly_ink_kv_fmt_test` (`src/hyper/arch/inkling2/tests/model/ink_kv_fmt_test.cu`) writes the same K/V into q4_0, q8_0 and fp16 caches and checks each lane against a host reference; it needs a card and exits 77 without one. It pins the three formats and the attention read, not the slot arithmetic.
   - `tests/arch/vision_registry_test.cpp` pins the `inkling2v` projector, the `--mmproj` refusal for other arches, and the help text naming `inkling2`.
   - `tests/arch/registry_parity_test.py` pins the six accepted arch strings, the legacy lab's `inkling2_loop` refusal, and the server projector.
   - `tests/speed/perf_model_test.py` carries the 40.0 t/s family target; it is a target, not a measurement.

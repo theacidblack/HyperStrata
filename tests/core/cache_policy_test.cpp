@@ -3,7 +3,7 @@
 // The checkpoint is what lets the next turn resume from the answer it just received.  Off, every
 // turn re-reads the previous answer: 0.6 s per 500 tokens at 835 t/s.  The default is on, and only
 // an explicit false value turns it off for a same-binary A/B.
-#include "cache_policy.hpp"
+#include "cache/cache_policy.hpp"
 
 #include "../lib/check.hpp"
 

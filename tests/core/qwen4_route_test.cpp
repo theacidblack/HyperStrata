@@ -1,6 +1,6 @@
 // tests/core/qwen4_route_test.cpp - Qwen4's MoE route: the one-pass form must equal the repeated search it
 // replaces, on random logits with ties, and keep the same 6.103515625e-5 floor under the gate sum.  Host only.
-#include "qwen4_layout.hpp"
+#include "model/qwen4_layout.hpp"
 
 #include <algorithm>
 #include <cmath>

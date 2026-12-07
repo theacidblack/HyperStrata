@@ -4,7 +4,7 @@
 // a stable key order, one space between pairs, ASCII, and no value that can carry a space.
 // The switch itself is a promise too: presence is not enough, so =0 and =false must stay off.
 // A revert to getenv() != nullptr, or to an unsanitised finish, fails here.
-#include "dev_log.hpp"
+#include "runtime/dev_log.hpp"
 
 #include "../lib/check.hpp"
 

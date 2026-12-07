@@ -23,10 +23,10 @@ ARCH = DEV / "src/hyper/arch"
 
 def main() -> int:
     s = Suite("qwen4_ple_prefetch")
-    engine_hpp = (SRC / "engine.hpp").read_text(encoding="utf-8")
+    engine_hpp = (SRC / "runtime/engine.hpp").read_text(encoding="utf-8")
     qwen4_hpp = (SRC / "qwen4.hpp").read_text(encoding="utf-8")
-    qwen4_cpp = (SRC / "qwen4.cpp").read_text(encoding="utf-8")
-    main_cpp = (SRC / "main.cpp").read_text(encoding="utf-8")
+    qwen4_cpp = (SRC / "model/qwen4.cpp").read_text(encoding="utf-8")
+    main_cpp = (SRC / "runtime/main.cpp").read_text(encoding="utf-8")
 
     # The interface: an advisory hook, a no-op by default, so the other three arches are unchanged.
     s.check("virtual void prefetch_token(int32_t token) { (void) token; }" in engine_hpp,

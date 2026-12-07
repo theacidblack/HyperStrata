@@ -33,6 +33,12 @@ SOURCE_SUFFIXES = (".cpp", ".cu")
 # Keyed by basename, so a facade may move to any module directory.
 UPSTREAM_CU = {
     "mmq.cu": ("common.cuh", "quantize.cuh", "mmq.cuh"),
+    # The W4A8 unit defines nvfp4_w4a8() over llama.cpp's context type.  Parsed
+    # only inside the namespace it would be hs_<arch>::ggml_backend_cuda_context,
+    # a different type from the one mmq.cu passes, and the host symbols
+    # (ggml_cuda_info, ggml_cuda_error, ...) would look for namespaced copies.
+    # Parse common.cuh first so both units share the global type and symbols.
+    "mmq_nvfp4.cu": ("common.cuh",),
     "fattn.cu": ("common.cuh", "mma.cuh", "fattn-common.cuh", "fattn-swizzle.cuh"),
 }
 

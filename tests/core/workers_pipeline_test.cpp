@@ -5,7 +5,7 @@
 // after every task has run, and a chain of stages runs exactly one stage after another.  They drive a real
 // Workers pool and synchronise through it, never by sleeping for a time.  A revert to a blocking-only pool cannot
 // compile this file, and a post() that waited for its batch would fail the first check.
-#include "cpu_experts.hpp"
+#include "experts/cpu_experts.hpp"
 #include "ggml.h"
 
 #include <strata/platform/cpu_relax.hpp>

@@ -3154,8 +3154,8 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
-    return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 10 || ggml_type == 11 ||
-           ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
+    return ggml_type == 2 || ggml_type == 3 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 10 ||
+           ggml_type == 11 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
            ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 39 || ggml_type == 40;
 }
@@ -3164,6 +3164,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     int block_elems, block_bytes;
     switch (ggml_type) {
     case 2: block_elems = 32; block_bytes = 18; break;
+    case 3: block_elems = 32; block_bytes = 20; break;   // Q4_1: d + m halves + 16 nibble bytes
     case 6: block_elems = 32; block_bytes = 22; break;
     case 7: block_elems = 32; block_bytes = 24; break;
     case 8: block_elems = 32; block_bytes = 34; break;
@@ -3194,8 +3195,8 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                  int n_in, int n_out, int ncols, void* stream) {
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 3: case 7: case 40: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 7: case 40: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 8: native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 20: native_iq4_nl_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 39: small_mmvq<MXFP4Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -3214,6 +3215,13 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 
 namespace {
 
+// A type a slots launch is sent with no kernel for.  The old default launched the Q2_0 traits for
+// anything, which read a future type's bytes with the wrong block layout; name it and stop instead.
+[[noreturn]] void slots_format_unknown(int ggml_type) {
+    std::fprintf(stderr, "native_mmvq_slots: type %d has no slots kernel\n", ggml_type);
+    std::abort();
+}
+
 // The formats a slots launch has a kernel for: 1 this file's, 2 iq_kernels.cu's, 0 none.
 int slots_kind(int ggml_type) {
 #if defined(STRATA_HIP_GFX906)
@@ -3222,7 +3230,7 @@ int slots_kind(int ggml_type) {
 #else
     switch (ggml_type) {
     case 2: case 6: case 8: case 20: case 39: case 10: case 11: case 12: case 13: case 14: case 23: case 42: return 1;
-    case 7: case 16: case 17: case 18: case 21: case 22: case 29: case 40: return 2;   // the ones native_mmvq() hands to iq_mmvq()
+    case 3: case 7: case 16: case 17: case 18: case 21: case 22: case 29: case 40: return 2;   // the ones native_mmvq() hands to iq_mmvq()
     default: return 0;
     }
 #endif
@@ -3230,7 +3238,7 @@ int slots_kind(int ggml_type) {
 
 template<typename S>
 void launch_slots_of(int ggml_type, const S& slots, int count, int n_in, int n_out, void* stream) {
-    const bool small = ggml_type == 2 || ggml_type == 6 || ggml_type == 8 || ggml_type == 20 || ggml_type == 39;
+    const bool small = ggml_type == 2 || ggml_type == 3 || ggml_type == 6 || ggml_type == 8 || ggml_type == 20 || ggml_type == 39;
     validate_shape(n_in, 1, small || ggml_type == 7 ? 32 : ggml_type == 42 || ggml_type == 40 ? 64 : 256);
     validate_stream(stream);
     if (slots_kind(ggml_type) == 2) {
@@ -3251,7 +3259,8 @@ void launch_slots_of(int ggml_type, const S& slots, int count, int n_in, int n_o
     case 13: launch_slots<Q5KTraits>(slots, count, n_in, n_out, s); break;
     case 14: launch_slots<Q6KTraits>(slots, count, n_in, n_out, s); break;
     case 23: launch_slots<IQ4XSTraits>(slots, count, n_in, n_out, s); break;
-    default: launch_slots<Q20Traits>(slots, count, n_in, n_out, s); break;
+    case 42: launch_slots<Q20Traits>(slots, count, n_in, n_out, s); break;   // Q2_0: the traits this default used to fall through to
+    default: slots_format_unknown(ggml_type);
     }
     launch_check();
 }

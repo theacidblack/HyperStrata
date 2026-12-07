@@ -24,8 +24,8 @@ ARCH = DEV / "src/hyper/arch"
 
 def main() -> int:
     s = Suite("qwen4_window_halves")
-    engine_hpp = (SRC / "engine.hpp").read_text(encoding="utf-8")
-    engine_cpp = (SRC / "engine.cpp").read_text(encoding="utf-8")
+    engine_hpp = (SRC / "runtime/engine.hpp").read_text(encoding="utf-8")
+    engine_cpp = (SRC / "runtime/engine.cpp").read_text(encoding="utf-8")
     qwen4_hpp = (SRC / "qwen4.hpp").read_text(encoding="utf-8")
 
     # The interface: a unit may refuse the halves, and the default leaves the other three arches as they were.

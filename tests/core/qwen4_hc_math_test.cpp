@@ -4,7 +4,7 @@
 // build_hc_combine.  The engine's kernels call the same inline primitives in qwen4_hc.hpp, so this pins the
 // gamma fold, the /hc inside the silu, the mean over streams (not a sum), the 2*sigmoid inject, and the
 // identity carry.  It also shows the old "stream 0 only" shortcut is nowhere near the correct branch input.
-#include "qwen4_hc.hpp"
+#include "hyper_connections/qwen4_hc.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -494,7 +494,7 @@ int main() {
     // The law is only real if the kernels exist and the flag is read where the fast path is chosen.  A revert of
     // qwen4_hc.cu would leave the header's twins above passing, so pin the device side by name.
     {
-        const std::string cu = read_source("qwen4_hc.cu");
+        const std::string cu = read_source("hyper_connections/qwen4_hc.cu");
         check_has(cu, "hc_norm_q8_kernel", "the fast path's norm emits the Q8_1 image (hc_norm_q8_kernel)");
         check_has(cu, "hc_pre_q8_kernel", "the fast path's epilogues emit the Q8_1 image (hc_pre_q8_kernel)");
         check_has(cu, "STRATA_QWEN4_HC_FAST", "the fast path is behind STRATA_QWEN4_HC_FAST");

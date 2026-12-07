@@ -11,7 +11,7 @@
 // random scale bytes would put inf and NaN in the outputs, and every NaN comes out as the same bits.
 //
 // usage: qwen4_gdn_pair_test   (exit 0: every case matched; exit 77: no card)
-#include "qwen4_gdn.hpp"
+#include "gdn/qwen4_gdn.hpp"
 
 #include "strata/kernels/native_mmvq.hpp"
 

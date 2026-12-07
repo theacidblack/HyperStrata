@@ -10,7 +10,7 @@
 //      runs one row at a time.  A revert to the per-token composition fails here.
 //
 // Needs a card; skips (77) without one.
-#include "qwen4_ple_block.hpp"
+#include "ple/qwen4_ple_block.hpp"
 
 #include <cuda_runtime.h>
 

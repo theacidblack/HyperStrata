@@ -11,7 +11,7 @@
 //       engine reads them (gate|up rows for the whole chunk, then the down rows).
 //
 // Needs a card; skips (77) with a printed reason without one.  No model, no driver beyond the CUDA runtime.
-#include "stage_plan.hpp"
+#include "experts/stage_plan.hpp"
 
 #include <cuda_runtime.h>
 

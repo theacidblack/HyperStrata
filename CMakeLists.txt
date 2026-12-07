@@ -115,9 +115,9 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(conversation_memory_test src/core/conversation_memory_test.cpp src/core/conversation_memory.cpp)
   target_include_directories(conversation_memory_test PRIVATE include)
   add_test(NAME conversation_memory_test COMMAND conversation_memory_test)
-  add_executable(glm_conversations_test src/hyper/arch/qwen4/conversations_test.cpp src/hyper/arch/qwen4/spill.cpp)
+  add_executable(glm_conversations_test src/hyper/arch/qwen4/tests/host/conversations_test.cpp src/hyper/arch/qwen4/cache/spill.cpp)
   add_test(NAME glm_conversations_test COMMAND glm_conversations_test)
-  add_executable(poly_guesses_test src/hyper/arch/qwen4/guesses_test.cpp src/spec/draft_policy.cpp)
+  add_executable(poly_guesses_test src/hyper/arch/qwen4/tests/host/guesses_test.cpp src/spec/draft_policy.cpp)
   target_include_directories(poly_guesses_test PRIVATE include)
   add_test(NAME poly_guesses_test COMMAND poly_guesses_test)
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
@@ -487,7 +487,7 @@ if(STRATA_BUILD_TESTS)
 
   # the developer metrics line (STRATA_DEV_LOG): exact key order, rounding, no space in a value,
   # and the switch itself off for unset/0/false, on for 1/on/true (host only, no GPU, no model)
-  strata_add_suite_test(dev_log_test tests/core/dev_log_test.cpp src/hyper/arch/qwen4/dev_log.cpp)
+  strata_add_suite_test(dev_log_test tests/core/dev_log_test.cpp src/hyper/arch/qwen4/runtime/dev_log.cpp)
   target_include_directories(dev_log_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)
 
   # STRATA_WINDOW_HALVES: the value decides, and an arch's refusal is final (the halves bug)
@@ -497,7 +497,7 @@ if(STRATA_BUILD_TESTS)
                              STRATA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
   # the decode step histogram (STRATA_DEV_LOG): percentiles, the worst step, and the tail count
-  strata_add_suite_test(dev_steps_test tests/core/dev_steps_test.cpp src/hyper/arch/qwen4/dev_steps.cpp)
+  strata_add_suite_test(dev_steps_test tests/core/dev_steps_test.cpp src/hyper/arch/qwen4/runtime/dev_steps.cpp)
   target_include_directories(dev_steps_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)
 
   # the dense attention row chunk and the QSA scored-block band: the two per-call prefill sizing rules
@@ -524,13 +524,13 @@ if(STRATA_BUILD_TESTS)
   # the startup storybook (STRATA_DEV_LOG's DEV_ENV header): fixed key order, spaces folded,
   # unknown for a failed read, STRATA_* sorted, and the same switch as the request line
   # (host only, no GPU, no model; the CUDA half stays out of this target)
-  strata_add_suite_test(dev_env_test tests/core/dev_env_test.cpp src/hyper/arch/qwen4/dev_env.cpp src/hyper/arch/qwen4/dev_log.cpp)
+  strata_add_suite_test(dev_env_test tests/core/dev_env_test.cpp src/hyper/arch/qwen4/runtime/dev_env.cpp src/hyper/arch/qwen4/runtime/dev_log.cpp)
   target_include_directories(dev_env_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)
 
   # Qwen4's hyper-connection fusions: the gated mean with h0's Q8_1 image, and the write-back with the next
 # read's norm and its image, each against the calls it replaces, byte for byte.  Needs a card; skips (77).
 if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
-  add_executable(qwen4_hc_fused_test tests/core/qwen4_hc_fused_test.cu src/hyper/arch/qwen4/qwen4_hc.cu src/hyper/kernels.cu)
+  add_executable(qwen4_hc_fused_test tests/core/qwen4_hc_fused_test.cu src/hyper/arch/qwen4/hyper_connections/qwen4_hc.cu src/hyper/kernels.cu)
   target_include_directories(qwen4_hc_fused_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                          ${_strata_gpu_include_directories})
@@ -542,7 +542,7 @@ endif()
 # Qwen4's two-launch hyper-connection read (norm, down, inject, up, gated mean, optional write-back), the
 # whole read against the five calls it replaces, byte for byte, at rows 1, 2, 3 and 8.  Needs a card; skips (77).
 if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
-  add_executable(qwen4_hc2_test tests/core/qwen4_hc2_test.cu src/hyper/arch/qwen4/qwen4_hc2.cu src/hyper/arch/qwen4/qwen4_hc.cu)
+  add_executable(qwen4_hc2_test tests/core/qwen4_hc2_test.cu src/hyper/arch/qwen4/hyper_connections/qwen4_hc2.cu src/hyper/arch/qwen4/hyper_connections/qwen4_hc.cu)
   target_include_directories(qwen4_hc2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                      ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                      ${_strata_gpu_include_directories})
@@ -1895,9 +1895,9 @@ endif()
 if(STRATA_BUILD_TESTS)
   add_executable(poly_gdn_mma_control_test src/hyper/gdn_mma_control_test.cpp)
   add_test(NAME poly_gdn_mma_control_test COMMAND poly_gdn_mma_control_test)
-  add_executable(poly_q35_scratch_arena_test src/hyper/arch/qwen35/q35_scratch_arena_test.cpp)
+  add_executable(poly_q35_scratch_arena_test src/hyper/arch/qwen35/tests/model/q35_scratch_arena_test.cpp)
   add_test(NAME poly_q35_scratch_arena_test COMMAND poly_q35_scratch_arena_test)
-  add_executable(poly_stream_stage_test src/hyper/arch/qwen4/stage_copy_test.cpp)
+  add_executable(poly_stream_stage_test src/hyper/arch/qwen4/tests/host/stage_copy_test.cpp)
   target_include_directories(poly_stream_stage_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
   add_test(NAME poly_stream_stage_test COMMAND poly_stream_stage_test)
 endif()
@@ -2200,7 +2200,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   endforeach()
 
   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
-  add_executable(poly_expert_parity src/hyper/arch/qwen4/expert_parity.cpp src/hyper/arch/qwen4/cpu_experts.cpp src/hyper/kernels.cu)
+  add_executable(poly_expert_parity src/hyper/arch/qwen4/tests/tools/expert_parity.cpp src/hyper/arch/qwen4/experts/cpu_experts.cpp src/hyper/kernels.cu)
   target_include_directories(poly_expert_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                        ${_strata_gpu_include_directories})
   target_link_libraries(poly_expert_parity PRIVATE strata_poly_mmq strata_kernels ggml-cpu ggml-base
@@ -2208,15 +2208,15 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                                   Threads::Threads)
   # what a CPU drafter would cost a window: the block's products and its attention, on this CPU's kernels.
   # Needs the drafter file, so it is run by hand: poly_draft_cpu_bench DRAFTER.gguf [THREADS] [POS]
-  add_executable(poly_draft_cpu_bench src/hyper/arch/qwen4/draft_cpu_bench.cpp src/hyper/arch/qwen4/cpu_experts.cpp)
+  add_executable(poly_draft_cpu_bench src/hyper/arch/qwen4/tests/tools/draft_cpu_bench.cpp src/hyper/arch/qwen4/experts/cpu_experts.cpp)
   target_include_directories(poly_draft_cpu_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(poly_draft_cpu_bench PRIVATE ggml-cpu ggml-base Threads::Threads)
   # its attention is plain C++ loops: fast math lets the compiler vectorize them, as a hand-written kernel would be.
   # A bench, not the engine (the engine's CPU kernels are intrinsics, see src/kernels/cpu/).
   if(MSVC)
-    set_source_files_properties(src/hyper/arch/qwen4/draft_cpu_bench.cpp PROPERTIES COMPILE_OPTIONS "/fp:fast;/arch:AVX2")
+    set_source_files_properties(src/hyper/arch/qwen4/tests/tools/draft_cpu_bench.cpp PROPERTIES COMPILE_OPTIONS "/fp:fast;/arch:AVX2")
   else()
-    set_source_files_properties(src/hyper/arch/qwen4/draft_cpu_bench.cpp PROPERTIES COMPILE_OPTIONS "-ffast-math")
+    set_source_files_properties(src/hyper/arch/qwen4/tests/tools/draft_cpu_bench.cpp PROPERTIES COMPILE_OPTIONS "-ffast-math")
   endif()
   # a prompt batch's routing on the card against the hosts' routing; needs a card, so it is run by hand
   add_executable(poly_route_test src/hyper/route_test.cu src/hyper/kernels.cu)
@@ -2257,7 +2257,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   set_tests_properties(poly_store_rot_test PROPERTIES SKIP_RETURN_CODE 77)
   # Inkling 2's attention over the same K/V in q4_0, q8_0 and fp16: each lane against a host reference of its own
   # cache bytes, then the quantized lanes against the fp16 lane; needs a card, so it is run by hand
-  add_executable(poly_ink_kv_fmt_test src/hyper/arch/inkling2/ink_kv_fmt_test.cu src/hyper/arch/inkling2/inkling2.cu src/hyper/kernels.cu
+  add_executable(poly_ink_kv_fmt_test src/hyper/arch/inkling2/tests/model/ink_kv_fmt_test.cu src/hyper/arch/inkling2/model/inkling2.cu src/hyper/kernels.cu
                                     src/hyper/fwht.cu)
   target_include_directories(poly_ink_kv_fmt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                           ${_strata_gpu_include_directories})
@@ -2265,6 +2265,28 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                                     ${_strata_gpu_runtime_target})
   add_test(NAME poly_ink_kv_fmt_test COMMAND poly_ink_kv_fmt_test)
   set_tests_properties(poly_ink_kv_fmt_test PROPERTIES SKIP_RETURN_CODE 77)
+  # The quant tables of each engine must agree on which types have a row.  Each test compiles the
+  # engine's own iq_kernels.cu and native_mmvq.cu, not the shared copies, so it proves the engine
+  # rather than its twin.  Host only: no card, no CUDA context, fast lane.  STRATA_Q6K_EXPERTS
+  # matches the engine build, because type 14 is present in both modes in some engines and
+  # flag-gated in others.
+  foreach(_qeng qwen35 flint inkling2 qwen4)
+    add_executable(${_qeng}_quant_rows_test
+      src/hyper/arch/${_qeng}/tests/kernels/quant_rows_test.cpp
+      src/hyper/arch/${_qeng}/kernels/iq_kernels.cu
+      src/hyper/arch/${_qeng}/kernels/native_mmvq.cu
+      src/hyper/arch/${_qeng}/kernels/verify_kernels.cu)
+    target_include_directories(${_qeng}_quant_rows_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_qeng}
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_qeng}/kernels
+      ${_strata_gg}/include ${_strata_gg}/src
+      ${_strata_gpu_include_directories})
+    target_compile_definitions(${_qeng}_quant_rows_test PRIVATE STRATA_Q6K_EXPERTS=1)
+    target_link_libraries(${_qeng}_quant_rows_test PRIVATE
+      ${_strata_gpu_runtime_target} ggml-base Threads::Threads)
+    add_test(NAME ${_qeng}_quant_rows_test COMMAND ${_qeng}_quant_rows_test)
+  endforeach()
   # attend_batch() against attend() with Flint's heads, sinks and window ring; needs a card
   add_executable(poly_sink_attend_test src/hyper/sink_attend_test.cu src/hyper/kernels.cu)
   target_include_directories(poly_sink_attend_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -2295,13 +2317,13 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   add_test(NAME poly_mmq_tiles_test COMMAND poly_mmq_tiles_test)
   set_tests_properties(poly_mmq_tiles_test PROPERTIES SKIP_RETURN_CODE 77)
   # the pool of the CPU experts, without a model
-  add_executable(poly_workers_test src/hyper/arch/qwen4/workers_test.cpp src/hyper/arch/qwen4/cpu_experts.cpp)
+  add_executable(poly_workers_test src/hyper/arch/qwen4/tests/host/workers_test.cpp src/hyper/arch/qwen4/experts/cpu_experts.cpp)
   target_include_directories(poly_workers_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                         ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gg}/include)
   target_link_libraries(poly_workers_test PRIVATE ggml-cpu ggml-base Threads::Threads)
   add_test(NAME poly_workers_test COMMAND poly_workers_test)
   # post()/join(): a posted batch returns unfinished, join() waits, and a chain runs its stages in order (host only)
-  add_executable(workers_pipeline_test tests/core/workers_pipeline_test.cpp src/hyper/arch/qwen4/cpu_experts.cpp)
+  add_executable(workers_pipeline_test tests/core/workers_pipeline_test.cpp src/hyper/arch/qwen4/experts/cpu_experts.cpp)
   target_include_directories(workers_pipeline_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                            ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gg}/include)
   target_link_libraries(workers_pipeline_test PRIVATE ggml-cpu ggml-base Threads::Threads)
@@ -2336,7 +2358,7 @@ endif()
 # default, the unbuffered positioned path with STRATA_PLE_MMAP=0) with a bounded
 # row cache.  A synthetic 72-byte-row table in a temp folder: no GPU, no model, no 10.7 GiB download.
 if(STRATA_BUILD_TESTS)
-  add_executable(qwen4_ple_test tests/core/qwen4_ple_test.cpp src/hyper/arch/qwen4/qwen4_ple.cpp)
+  add_executable(qwen4_ple_test tests/core/qwen4_ple_test.cpp src/hyper/arch/qwen4/ple/qwen4_ple.cpp)
   target_include_directories(qwen4_ple_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)
   add_test(NAME qwen4_ple_test COMMAND qwen4_ple_test)
 endif()
@@ -2346,7 +2368,7 @@ endif()
 if(STRATA_BUILD_TESTS)
   # Qwen4's sparse attention (attend_mask_q4) against attend() with an empty selection, and against doubles;
   # needs a card
-  add_executable(qwen4_attend_mask_test src/hyper/arch/qwen4/qwen4_attend_mask_test.cu src/hyper/arch/qwen4/qwen4_attend_mask.cu
+  add_executable(qwen4_attend_mask_test src/hyper/arch/qwen4/tests/model/qwen4_attend_mask_test.cu src/hyper/arch/qwen4/attention/qwen4_attend_mask.cu
                                        src/hyper/kernels.cu)
   target_include_directories(qwen4_attend_mask_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                             ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
@@ -2356,14 +2378,14 @@ if(STRATA_BUILD_TESTS)
   set_tests_properties(qwen4_attend_mask_test PROPERTIES SKIP_RETURN_CODE 77)
   # Qwen4's tiled tensor-core QSA attention against attend_mask_q4 on the same cache and selection, the tile cut
   # against the walk it is cut from, and the gather's time at 131072; needs a card
-  add_executable(qwen4_attend_flash_test src/hyper/arch/qwen4/qwen4_attend_flash_test.cu src/hyper/arch/qwen4/qwen4_attend_mask.cu)
+  add_executable(qwen4_attend_flash_test src/hyper/arch/qwen4/tests/model/qwen4_attend_flash_test.cu src/hyper/arch/qwen4/attention/qwen4_attend_mask.cu)
   target_include_directories(qwen4_attend_flash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                              ${_strata_gpu_include_directories})
   target_link_libraries(qwen4_attend_flash_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   add_test(NAME qwen4_attend_flash_test COMMAND qwen4_attend_flash_test)
   set_tests_properties(qwen4_attend_flash_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
-  add_executable(qwen4_qsa_test tests/core/qwen4_qsa_test.cpp src/hyper/arch/qwen4/qwen4_qsa.cpp)
+  add_executable(qwen4_qsa_test tests/core/qwen4_qsa_test.cpp src/hyper/arch/qwen4/attention/qwen4_qsa.cpp)
   target_include_directories(qwen4_qsa_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)
   add_test(NAME qwen4_qsa_test COMMAND qwen4_qsa_test)
   # Qwen4's sparse-mask visibility walk against the pre-walk per-position scan, on randomised selections.
@@ -2375,7 +2397,7 @@ endif()
 # Qwen4 QSA device selection against the host oracle: identical set and ascending order at 1, 4, 63, 64,
 # 1023, 4096 and 32768 blocks, and kernel time at 4096, 16384 and 32768.  Needs a card; skips (77) without one.
 if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
-  add_executable(qwen4_qsa_gpu_test tests/core/qwen4_qsa_test.cpp src/hyper/arch/qwen4/qwen4_qsa.cpp src/hyper/arch/qwen4/qwen4_qsa.cu)
+  add_executable(qwen4_qsa_gpu_test tests/core/qwen4_qsa_test.cpp src/hyper/arch/qwen4/attention/qwen4_qsa.cpp src/hyper/arch/qwen4/attention/qwen4_qsa.cu)
   target_compile_definitions(qwen4_qsa_gpu_test PRIVATE QSA_GPU_TEST)
   target_include_directories(qwen4_qsa_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                        ${_strata_gpu_include_directories})
@@ -2384,8 +2406,8 @@ if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
   set_tests_properties(qwen4_qsa_gpu_test PROPERTIES SKIP_RETURN_CODE 77)
   # P1's packing: qsa_select_device's QsaSelection into the mask's idx_sel_ rows and idx_tail_ (the strided
   # copies and -1 padding qwen4.cpp uses), against the host selection.  Needs a card; skips (77).
-  add_executable(qwen4_select_pack_test tests/core/qwen4_select_pack_test.cpp src/hyper/arch/qwen4/qwen4_qsa.cpp
-                                     src/hyper/arch/qwen4/qwen4_qsa.cu)
+  add_executable(qwen4_select_pack_test tests/core/qwen4_select_pack_test.cpp src/hyper/arch/qwen4/attention/qwen4_qsa.cpp
+                                     src/hyper/arch/qwen4/attention/qwen4_qsa.cu)
   target_include_directories(qwen4_select_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                            ${_strata_gpu_include_directories})
   target_link_libraries(qwen4_select_pack_test PRIVATE ${_strata_gpu_runtime_target})
@@ -2394,7 +2416,7 @@ if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
   # Qwen4's PLE block over a chunk: the batch calls equal the one-row-per-call chain bit for bit, and the
   # block issues 6 launches a chunk, not 6 a row.  Needs a card; skips (77).
   add_executable(qwen4_ple_block_batch_test tests/core/qwen4_ple_block_batch_test.cpp
-                                            src/hyper/arch/qwen4/qwen4_ple_block.cu)
+                                            src/hyper/arch/qwen4/ple/qwen4_ple_block.cu)
   target_include_directories(qwen4_ple_block_batch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                                ${_strata_gpu_include_directories})
   target_link_libraries(qwen4_ple_block_batch_test PRIVATE ${_strata_gpu_runtime_target})
@@ -2402,8 +2424,8 @@ if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
   set_tests_properties(qwen4_ple_block_batch_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
   # Qwen4's indexer score kernel against the rule's exact 128-thread tree sum, and the -INFINITY padding.
   # Needs a card; skips (77).
-  add_executable(qwen4_qsa_score_test tests/core/qwen4_qsa_score_test.cpp src/hyper/arch/qwen4/qwen4_qsa.cu
-                                     src/hyper/arch/qwen4/qwen4_qsa.cpp)
+  add_executable(qwen4_qsa_score_test tests/core/qwen4_qsa_score_test.cpp src/hyper/arch/qwen4/attention/qwen4_qsa.cu
+                                     src/hyper/arch/qwen4/attention/qwen4_qsa.cpp)
   target_include_directories(qwen4_qsa_score_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                           ${_strata_gpu_include_directories})
   target_link_libraries(qwen4_qsa_score_test PRIVATE ${_strata_gpu_runtime_target})
@@ -2411,9 +2433,9 @@ if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
   set_tests_properties(qwen4_qsa_score_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
   # A recorded launch reads the position on the card: every Qwen4 step that reads a position gives the same
   # bytes from `at` as from the host's own, so a replayed graph is never at a stale one.  Needs a card; skips (77).
-  add_executable(qwen4_replay_at_test tests/core/qwen4_replay_at_test.cu src/hyper/arch/qwen4/qwen4_qsa.cu
-                 src/hyper/arch/qwen4/qwen4_qsa.cpp
-                                     src/hyper/arch/qwen4/qwen4_attend_mask.cu src/hyper/arch/qwen4/qwen4_attend_flash.cu)
+  add_executable(qwen4_replay_at_test tests/core/qwen4_replay_at_test.cu src/hyper/arch/qwen4/attention/qwen4_qsa.cu
+                 src/hyper/arch/qwen4/attention/qwen4_qsa.cpp
+                                     src/hyper/arch/qwen4/attention/qwen4_attend_mask.cu src/hyper/arch/qwen4/attention/qwen4_attend_flash.cu)
   target_include_directories(qwen4_replay_at_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                          ${_strata_gpu_include_directories})
@@ -2433,7 +2455,7 @@ endif()
 # unit runs today: conv4_silu, gdn_step, axpy and mul_sigmoid, at 1, 4, 64 and 256 tokens, plus the time of each
 # path at 1 and 64, and the chunked MMA prefill the unit takes at 64 rows or more.  Needs a card; skips (77).
 if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
-  add_executable(qwen4_gdn_test src/hyper/arch/qwen4/qwen4_gdn_test.cu src/hyper/arch/qwen4/qwen4_gdn.cu src/hyper/kernels.cu)
+  add_executable(qwen4_gdn_test src/hyper/arch/qwen4/tests/model/qwen4_gdn_test.cu src/hyper/arch/qwen4/gdn/qwen4_gdn.cu src/hyper/kernels.cu)
   target_include_directories(qwen4_gdn_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                     ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                     ${_strata_gpu_include_directories})
@@ -2446,7 +2468,7 @@ endif()
 # native_mmvq launches give, for the formats and row counts a GDN block uses, and refuse a row count past the
 # slot list.  Needs a card; skips (77).
 if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
-  add_executable(qwen4_gdn_pair_test tests/core/qwen4_gdn_pair_test.cu src/hyper/arch/qwen4/qwen4_gdn.cu
+  add_executable(qwen4_gdn_pair_test tests/core/qwen4_gdn_pair_test.cu src/hyper/arch/qwen4/gdn/qwen4_gdn.cu
                                       src/hyper/kernels.cu)
   target_include_directories(qwen4_gdn_pair_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                           ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
@@ -2469,7 +2491,7 @@ endif()
 # dequantized on the host, the lane against its own reference, and the last token's top-1 over a 2048-token
 # context.  Needs a card; skips (77) without one and is marked hardware so the fast lane leaves it out.
 if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
-  add_executable(qwen4_kv_fmt_test src/hyper/arch/qwen4/qwen4_kv_fmt_test.cu src/hyper/kernels.cu)
+  add_executable(qwen4_kv_fmt_test src/hyper/arch/qwen4/tests/model/qwen4_kv_fmt_test.cu src/hyper/kernels.cu)
   target_include_directories(qwen4_kv_fmt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                        ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                        ${_strata_gpu_include_directories})
@@ -2483,7 +2505,7 @@ endif()
 # Needs a card; skips (77) without one and is marked hardware so the fast lane leaves it out.
 if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
   add_executable(qwen4_block_batch_test_gpu tests/core/qwen4_block_batch_test.cu src/hyper/kernels.cu
-                                                                src/hyper/arch/qwen4/qwen4_attend_mask.cu)
+                                                                src/hyper/arch/qwen4/attention/qwen4_attend_mask.cu)
   target_include_directories(qwen4_block_batch_test_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                                ${_strata_gpu_include_directories})

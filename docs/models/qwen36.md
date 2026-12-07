@@ -356,11 +356,11 @@ counts only numbers after the fix.
 
 ### Unit
 
-- Loader and route: `src/hyper/arch/qwen35/qwen35.cpp`. The unit's headers and helpers are in the
+- Loader and route: `src/hyper/arch/qwen35/model/qwen35.cpp`. The unit's headers and helpers are in the
   same folder (`qwen35.hpp`, `q35_scratch_arena.hpp`); it calls the shared attention and GDN
   kernels.
-- One registry row per layer: `src/hyper/arch/qwen35/engine.cpp`,
-  `src/hyper/arch/qwen35/vision_registry.hpp`, `serve/archs.py`, the lab arch tables.
+- One registry row per layer: `src/hyper/arch/qwen35/runtime/engine.cpp`,
+  `src/hyper/arch/qwen35/vision/vision_registry.hpp`, `serve/archs.py`, the lab arch tables.
 - `clover_moe` and `tiel36` share the unit. A change for one must leave the others unchanged.
 - Drafter policy, KV format and tuning constants belong to this unit, not to shared code.
 

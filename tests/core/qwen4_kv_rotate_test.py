@@ -25,7 +25,7 @@ ARCH = DEV / "src/hyper/arch"
 def main() -> int:
     s = Suite("qwen4_kv_rotate")
     kernels_cu = (KERNELS / "kernels.cu").read_text(encoding="utf-8")
-    qwen4_cpp = (SRC / "qwen4.cpp").read_text(encoding="utf-8")
+    qwen4_cpp = (SRC / "model/qwen4.cpp").read_text(encoding="utf-8")
 
     # The shared primitives already carry the switch.
     s.check("bool rotate)" in kernels_cu, "head_norm_rope() takes the fused rotate flag")

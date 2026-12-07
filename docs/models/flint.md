@@ -310,7 +310,7 @@ room costs KV, 2,515 to 2,205 slots on the 2026-11-27 run.
 
 ## Engine development notes
 
-Files: `dev/src/hyper/arch/flint/flint.hpp` and `dev/src/hyper/arch/flint/flint.cpp`. One `Block` per layer holds the
+Files: `dev/src/hyper/arch/flint/flint.hpp` and `dev/src/hyper/arch/flint/model/flint.cpp`. One `Block` per layer holds the
 weight handles, the sink logits and the caches; `blocks_` is indexed by layer number.
 
 What would silently break a copy of another arch:

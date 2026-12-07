@@ -3,7 +3,7 @@
 // The router fence polls its event by default (a blocking wait that is not ready costs a scheduler
 // quantum on Windows, once a layer).  The control arm is an explicit false value.  The same rule
 // serves every default-on switch, so it is pinned here once.
-#include "env_policy.hpp"
+#include "runtime/env_policy.hpp"
 
 #include "../lib/check.hpp"
 
@@ -36,7 +36,7 @@ int main() {
     check(!flag_on_by_default("no"), "=no is off");
 
     // The fence asks this rule.  A revert to getenv() != nullptr would make =0 turn the spin on.
-    const std::string engine = read_file(STRATA_SOURCE_DIR "/src/hyper/arch/qwen4/engine.cpp");
+    const std::string engine = read_file(STRATA_SOURCE_DIR "/src/hyper/arch/qwen4/runtime/engine.cpp");
     check(!engine.empty(), "engine.cpp is readable");
     check(engine.find("static const bool router_spin = strata::poly::flag_on_by_default(std::getenv(\"STRATA_ROUTER_SPIN\"));") !=
               std::string::npos,

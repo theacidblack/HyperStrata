@@ -3,7 +3,7 @@
 // A four-stream family (Qwen4's hyper-connections) used to take the two-call host path for any read
 // longer than two calls: 32.2 GB of PCIe for a 12k prompt against about 8 GB for one stream.  The
 // grouped path keeps a group's rows on the card.  This pins the rule, including the control arm.
-#include "read_policy.hpp"
+#include "runtime/read_policy.hpp"
 
 #include "../lib/check.hpp"
 
@@ -43,7 +43,7 @@ int main() {
     check(!prefill_uses_groups(1, 1, 12, true), "the control arm forces it even with carry rows");
 
     // 5. The engine asks this rule, and the arm's name is the one the log documents.
-    const std::string engine = read_file(STRATA_SOURCE_DIR "/src/hyper/arch/qwen4/engine.cpp");
+    const std::string engine = read_file(STRATA_SOURCE_DIR "/src/hyper/arch/qwen4/runtime/engine.cpp");
     check(!engine.empty(), "engine.cpp is readable");
     check(engine.find("prefill_uses_groups(carry_rows(), streams(), n_calls, forced_host)") != std::string::npos,
           "engine.cpp asks prefill_uses_groups");

@@ -14,7 +14,7 @@ namespace strata::poly {
 
 #if STRATA_POLY_NVFP4
 // mmq_nvfp4.cu
-void nvfp4_w4a8(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s);
+void nvfp4_w4a8(ggml_backend_cuda_context& ctx, const void* a, cudaStream_t s);
 bool nvfp4_w4a8_fits(int64_t w_rows, int cc, size_t smpbo);
 bool nvfp4_w4a8_stream_k(int64_t w_rows, int cc);
 // mmq_nvfp4_halves.cu: the weights as halves on the FP16 tensor cores (INKLING2_NVFP4_HALVES, on for type 40 on
@@ -188,7 +188,7 @@ void Mmq::mul(const void* w, int type, int64_t w_rows, int64_t w_cols, size_t st
                 // the halves tile writes dst's rows itself, so the launch checks nothing of the LUT tiles
                 nvfp4_halves_mul(w, w_rows, w_cols, stride, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst, s);
             } else {
-                nvfp4_w4a8(ctx, a, s);
+                nvfp4_w4a8(ctx, &a, s);
             }
             break;
         }

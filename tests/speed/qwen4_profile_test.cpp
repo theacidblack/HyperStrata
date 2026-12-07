@@ -4,7 +4,7 @@
 // each top-level stage so that one batch can rank the stages.  This suite is host-only: no card, no model.
 // The last section reads qwen4.cpp and qwen4_profile.cpp, so the wiring cannot silently disappear while the
 // arithmetic here still passes.
-#include "qwen4_profile.hpp"
+#include "model/qwen4_profile.hpp"
 
 #include "../lib/check.hpp"
 
@@ -103,8 +103,8 @@ int main() {
     check(b.stages[stage_index(Stage::Gdn)].dev_ms == 0.0 && b.ple_bytes == 0, "reset clears the counters");
 
     // 6. The wiring.  Removing the scopes, the frame or the gate must fail here as well as at the link.
-    const std::string unit = read_source("qwen4.cpp");
-    const std::string impl = read_source("qwen4_profile.cpp");
+    const std::string unit = read_source("model/qwen4.cpp");
+    const std::string impl = read_source("model/qwen4_profile.cpp");
     check(!unit.empty() && !impl.empty(), "the profile sources are readable");
     check(has(unit, "prof.add_call_rows(") && has(unit, "prof.end_call("), "the unit opens and extends a frame");
     check(has(unit, "Stage::Gdn") && has(unit, "Stage::Attn") && has(unit, "prof.head_done(") &&

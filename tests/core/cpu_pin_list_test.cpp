@@ -5,7 +5,7 @@
 // logical processor down, a list and ranges of processor numbers, spaces around them, duplicates
 // folded to one, a bare 0 as logical processor 0, and a refusal for an empty value or a processor
 // the process may not use.  A revert to the old physical-core mapping cannot answer them.
-#include "cpu_pin_list.hpp"
+#include "runtime/cpu_pin_list.hpp"
 
 #include <cstdio>
 #include <string>

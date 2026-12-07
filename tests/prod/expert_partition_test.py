@@ -33,7 +33,7 @@ def body(text: str, start: str, stop: str) -> str:
 
 def main() -> int:
     s = Suite("expert_partition")
-    engine = (DEV / "src/hyper/arch/qwen4/engine.cpp").read_text(encoding="utf-8")
+    engine = (DEV / "src/hyper/arch/qwen4/runtime/engine.cpp").read_text(encoding="utf-8")
 
     # The RAM warm's candidate loop skips the experts a slot holds.
     warm = body(engine, "void Engine::start_warm(bool sync)", "void Engine::fill_expert_cache()")

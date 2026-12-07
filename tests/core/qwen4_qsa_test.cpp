@@ -5,7 +5,7 @@
 // unweighted rectified sum over four heads, and the mask is the top 512 complete blocks plus the trailing
 // partial block.  Every expected number below is worked out by hand, so a reverted order or a dropped ReLU
 // fails the test rather than passing a self-comparison.
-#include "qwen4_qsa.hpp"
+#include "attention/qwen4_qsa.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -16,7 +16,7 @@
 #include <cuda_runtime.h>
 #include <vector>
 
-#include "qwen4_attend_mask.hpp"
+#include "attention/qwen4_attend_mask.hpp"
 #endif
 
 namespace q4 = strata::poly::qwen4;

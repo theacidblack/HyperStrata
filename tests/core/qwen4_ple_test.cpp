@@ -4,8 +4,8 @@
 //
 // The optional real-file check takes the shard-2 path as argv[1] (or QWEN4_PLE_SHARD2): it opens the real
 // table through the production checks, reads three rows and asserts the byte count is three 4 KiB pages.
-#include "qwen4_ple.hpp"
-#include "qwen4_ple_block.hpp"
+#include "ple/qwen4_ple.hpp"
+#include "ple/qwen4_ple_block.hpp"
 
 #include <chrono>
 #include <cmath>

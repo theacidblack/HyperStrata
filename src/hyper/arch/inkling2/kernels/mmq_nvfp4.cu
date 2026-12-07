@@ -18,7 +18,8 @@ DECL_MMQ_CASE(GGML_TYPE_NVFP4);
 
 namespace strata::poly {
 
-void nvfp4_w4a8(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s) {
+void nvfp4_w4a8(ggml_backend_cuda_context& ctx, const void* av, cudaStream_t s) {
+    const mmq_args& a = *static_cast<const mmq_args*>(av);
     strata_poly_w4a8_mul_mat_q_case<GGML_TYPE_NVFP4>(ctx, a, s);
 }
 

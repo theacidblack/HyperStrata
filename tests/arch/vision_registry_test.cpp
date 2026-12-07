@@ -5,7 +5,7 @@
 // container's table as that engine and the server read it. The other containers carry their own
 // rows in the same shape.
 
-#include "vision_registry.hpp"
+#include "vision/vision_registry.hpp"
 #include "lib/check.hpp"
 
 #include <string>

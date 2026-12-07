@@ -19,8 +19,8 @@ DEV = Path(__file__).resolve().parents[2]
 
 def main() -> int:
     s = Suite("inkling2_loop_layout")
-    engine = (DEV / "src/hyper/arch/inkling2/engine.cpp").read_text(encoding="utf-8")
-    unit = (DEV / "src/hyper/arch/inkling2/inkling2.cpp").read_text(encoding="utf-8")
+    engine = (DEV / "src/hyper/arch/inkling2/runtime/engine.cpp").read_text(encoding="utf-8")
+    unit = (DEV / "src/hyper/arch/inkling2/model/inkling2.cpp").read_text(encoding="utf-8")
     serve = (DEV / "serve/archs.py").read_text(encoding="utf-8")
     arch_md = (DEV / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
 

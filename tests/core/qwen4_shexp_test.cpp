@@ -6,7 +6,7 @@
 // holds the fused reference to two independent answers: a double-precision oracle written from the model's
 // formulas, and the straight six-step chain (shexp_split) over the same bytes.  Rows 1, 2, 4 and 8, limits 0
 // and 7, at the 1e-4 relative bar.  It also pins the block layouts, the guard, and that fo is overwritten.
-#include "qwen4_shexp.hpp"
+#include "experts/qwen4_shexp.hpp"
 
 #include <algorithm>
 #include <cmath>

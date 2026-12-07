@@ -89,6 +89,14 @@
 #undef small
 #include <psapi.h>
 #include <winternl.h>
+// Every SDK header above still uses the SAL annotation macros `IN`/`OUT` as empty
+// markers, so they must be undefined only after the last one is included: doing it
+// earlier makes nvcc's cudafe++ abort on winternl.h.  An engine kernel declares
+// `template<bool OUT>` and tests `if (!OUT)`, which the macro turns into `if (!)` -
+// "expected an expression" with no mention of OUT.  The flat build never sees
+// windows.h first, so only the wrappers broke.
+#undef OUT
+#undef IN
 #else
 #include <cpuid.h>
 #include <emmintrin.h>

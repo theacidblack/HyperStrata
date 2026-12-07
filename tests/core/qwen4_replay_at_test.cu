@@ -11,9 +11,9 @@
 //
 // A stale host position would make the two runs differ, which is exactly the defect a replay would produce.
 // Needs a card; skips (77) with a printed reason without one.
-#include "qwen4_attend_flash.hpp"
-#include "qwen4_attend_mask.hpp"
-#include "qwen4_qsa.hpp"
+#include "attention/qwen4_attend_flash.hpp"
+#include "attention/qwen4_attend_mask.hpp"
+#include "attention/qwen4_qsa.hpp"
 
 #include <cuda_runtime.h>
 

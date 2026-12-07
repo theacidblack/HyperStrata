@@ -6,7 +6,7 @@
 // to enqueue a memset and three 2-D copies after the selector, and the selector now writes the mask's bytes
 // itself.  Every case compares against the host oracle, so a wrong id, a lost tie-break, a missing -1 or a wrong
 // tail fails here.  The packed call's absence is a link error, which is the revert.
-#include "qwen4_qsa.hpp"
+#include "attention/qwen4_qsa.hpp"
 
 #include <cuda_runtime.h>
 

@@ -88,7 +88,7 @@ int main() {
           "q8_0's excess over q4_0 is exactly the wider code plane (n_kv * head_dim)");
 
     // Every format is a real branch in alloc_caches(): a distinct cache allocation per format.
-    const std::string qwen4 = read_source("qwen4.cpp");
+    const std::string qwen4 = read_source("model/qwen4.cpp");
     check(has(qwen4, "B.k_codes = (int8_t*) kv_alloc(codes_row, 1)"),
           "allocation has a q8_0 branch with its own code planes");
     check(has(qwen4, "B.k_quants = (uint8_t*) kv_alloc(quants_row, 1)"),
@@ -113,13 +113,13 @@ int main() {
     check(has(qwen4, "this run asked for neither"), "the refusal says the run asked for an unlisted format");
 
     // The command line refuses an unknown name by name too, instead of selecting a default.
-    const std::string main_cpp = read_source("main.cpp");
+    const std::string main_cpp = read_source("runtime/main.cpp");
     check(has(main_cpp, "unknown format (use fp16, q8_0, q4_0, int8 or int8k)"),
           "an unknown --kv name is refused with the list of formats");
     check(has(main_cpp, "std::exit(2);"), "the unknown --kv name stops the parse instead of falling through");
 
     // int8/int8k parse to a format the engine then refuses by name; they never become q4_0.
-    const std::string engine_cpp = read_source("engine.cpp");
+    const std::string engine_cpp = read_source("runtime/engine.cpp");
     check(has(engine_cpp, "--kv int8 and --kv int8k are not supported by this engine; use q4_0 or q8_0"),
           "int8/int8k is refused by name, pointing at q4_0/q8_0 rather than mapping to one");
 

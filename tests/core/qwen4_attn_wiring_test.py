@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from suite import Suite  # noqa: E402
 
 DEV = Path(__file__).resolve().parents[2]
-SOURCE = DEV / "src/hyper/arch/qwen4/qwen4.cpp"
+SOURCE = DEV / "src/hyper/arch/qwen4/model/qwen4.cpp"
 
 
 def function_body(text: str, signature: str) -> str:

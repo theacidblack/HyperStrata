@@ -12,7 +12,7 @@
 // sum past 65504, so the q8_1_finite clamp is exercised on both sides, not just the ordinary path.
 //
 // Needs a card; prints SKIP and returns 0 without one.  No model file, no driver beyond the CUDA runtime.
-#include "qwen4_hc.hpp"
+#include "hyper_connections/qwen4_hc.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>

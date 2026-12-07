@@ -23,12 +23,12 @@ ARCH = DEV / "src/hyper/arch"
 
 def main() -> int:
     s = Suite("qwen4_idx_fmt")
-    qsa_hpp = (SRC / "qwen4_qsa.hpp").read_text(encoding="utf-8")
-    qsa_cpp = (SRC / "qwen4_qsa.cpp").read_text(encoding="utf-8")
-    qsa_cu = (SRC / "qwen4_qsa.cu").read_text(encoding="utf-8")
+    qsa_hpp = (SRC / "attention/qwen4_qsa.hpp").read_text(encoding="utf-8")
+    qsa_cpp = (SRC / "attention/qwen4_qsa.cpp").read_text(encoding="utf-8")
+    qsa_cu = (SRC / "attention/qwen4_qsa.cu").read_text(encoding="utf-8")
     qwen4_hpp = (SRC / "qwen4.hpp").read_text(encoding="utf-8")
-    qwen4_cpp = (SRC / "qwen4.cpp").read_text(encoding="utf-8")
-    main_cpp = (SRC / "main.cpp").read_text(encoding="utf-8")
+    qwen4_cpp = (SRC / "model/qwen4.cpp").read_text(encoding="utf-8")
+    main_cpp = (SRC / "runtime/main.cpp").read_text(encoding="utf-8")
 
     # The format enum, the key widths and the default.
     s.check("enum class QsaCacheFmt : int { kF16 = 0, kQ8_0 = 1, kQ4_0 = 2 };" in qsa_hpp,

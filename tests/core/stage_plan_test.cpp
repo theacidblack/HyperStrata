@@ -12,7 +12,7 @@
 // It also pins when a round the buffer already holds is not copied again, and how wide the fill is.
 //
 // The hardware half - the same plan run through real cudaMemcpyAsync calls - is tests/cuda/stage_dma_test.cu.
-#include "stage_plan.hpp"
+#include "experts/stage_plan.hpp"
 
 #include "../lib/check.hpp"
 

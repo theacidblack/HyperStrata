@@ -5,7 +5,7 @@
 // qwen3next one extended to hc streams, as qwen4.cpp:mtp_input calls rms_norm then hc_norm then this pack.
 // The engine's kernel and mtp_pack_ref call the same inline mtp_pack_value/mtp_pack_total, so this pins the
 // value mapping and the exact write count against an independent nested-loop oracle.
-#include "qwen4_mtp.hpp"
+#include "drafter/qwen4_mtp.hpp"
 
 #include <cstddef>
 #include <cstdio>

@@ -4,7 +4,7 @@
 // STRATA_QWEN4_QSA_TOP.  The parser helper is host-only and carries no GPU, no model and no engine.
 // These checks pin the meaning: a count 0 or more, the exact variable, last one wins, and an absent
 // flag touches nothing.  A revert to plain atoi() would accept "-1" and "abc" and fail here.
-#include "main_cli_env.hpp"
+#include "runtime/main_cli_env.hpp"
 
 #include <cstdio>
 #include <cstdlib>

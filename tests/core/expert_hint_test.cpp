@@ -1,7 +1,7 @@
 // tests/core/expert_hint_test.cpp - checks the expert hint table: self test, a realistic stream, bounds, decay.
 //
 // Header-only, no GPU, no framework, no allocation.  Every case prints one line; any failure sets the exit code.
-#include "expert_hint.hpp"
+#include "experts/expert_hint.hpp"
 
 #include <cstdint>
 #include <cstdio>

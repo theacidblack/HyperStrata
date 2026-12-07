@@ -4,7 +4,7 @@
 // shape is a promise: one key=value line per fact in a fixed order, no value that can carry a
 // space, and "unknown" rather than a blank or a garbage number when a read failed.  The gate is
 // the developer log's own switch, so an unset or =0 variable produces nothing.
-#include "dev_env.hpp"
+#include "runtime/dev_env.hpp"
 
 #include "../lib/check.hpp"
 

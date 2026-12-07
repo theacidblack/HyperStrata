@@ -6,7 +6,7 @@
 // host only: no card, no model.
 //
 // usage: qwen4_attend_mask_walk_test   (exit 0: every case identical)
-#include "qwen4_attend_mask.hpp"
+#include "attention/qwen4_attend_mask.hpp"
 
 #include <algorithm>
 #include <cstdint>

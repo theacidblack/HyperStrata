@@ -6,9 +6,9 @@
 // M4: below one complete block (n = 0..3) mode 2 still picks the mask path, so the dense selection must be
 // written on the early return rather than left stale.
 // M6: --batch-mtp is accepted and block_attend runs block 40 for n rows (the refusal is gone).
-#include "qwen4_attend_mask.hpp"
-#include "qwen4_layout.hpp"
-#include "qwen4_qsa.hpp"
+#include "attention/qwen4_attend_mask.hpp"
+#include "model/qwen4_layout.hpp"
+#include "attention/qwen4_qsa.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -94,7 +94,7 @@ int main() {
             walk(sel.data() + kTop, kTop, here, (int32_t) (here + 1), (int32_t) (here + 4));
         check(wrong != want1, "H2: the override as the stride reads a different selection");
 
-        const std::string cpp = read_source("qwen4.cpp");
+        const std::string cpp = read_source("model/qwen4.cpp");
         check(has(cpp, "idx_sel_, qwen4::kQsaTopBlocks, idx_tail_") &&
                   !has(cpp, "idx_sel_, qopt_.qsa_top_blocks, idx_tail_"),
               "H2: the mask is launched with the written width, never the override");
@@ -126,7 +126,7 @@ int main() {
         }
         check(ok, "M4: n = 0..3 writes the dense selection (no blocks, tail 0..-1)");
 
-        const std::string cpp = read_source("qwen4.cpp");
+        const std::string cpp = read_source("model/qwen4.cpp");
         check(has(cpp, "if (nblk <= 0) {") && has(cpp, "qwen4::dense_selection(n, idx_hsel_.data()"),
               "M4: the early return in idx_run writes the dense selection");
     }
@@ -136,7 +136,7 @@ int main() {
         check(qwen4::batch_mtp_problem(false).empty(), "M6: no refusal without --batch-mtp");
         check(qwen4::batch_mtp_problem(true).empty(),
               "M6: --batch-mtp is no longer refused; block 40 attends a batch");
-        const std::string cpp = read_source("qwen4.cpp");
+        const std::string cpp = read_source("model/qwen4.cpp");
         check(has(cpp, "qwen4::batch_mtp_problem(opt_.batch_mtp)"),
               "M6: load_geometry() keeps one gate for a later batched guess hook");
         check(!has(cpp, "throw std::runtime_error(qwen4::batch_mtp_problem(true))") &&
@@ -149,7 +149,7 @@ int main() {
 
     // --------------------------------------------------------------------------------------------- P1/P2
     {
-        const std::string cpp = read_source("qwen4.cpp");
+        const std::string cpp = read_source("model/qwen4.cpp");
         check(has(cpp, "qwen4::qsa_select_device("), "P1: idx_run() calls the device selector");
         check(has(cpp, "cudaMemcpy2DAsync(") && has(cpp, "offsetof(qwen4::QsaSelection, block)"),
               "P1: the selection rows are packed on the card, not copied to the host");

@@ -9,7 +9,7 @@
 //   2. The padding: a block past the row's complete count is -INFINITY, as the mask kernel expects.
 //
 // Needs a card; skips (77) without one.
-#include "qwen4_qsa.hpp"
+#include "attention/qwen4_qsa.hpp"
 
 #include <cuda_runtime.h>
 

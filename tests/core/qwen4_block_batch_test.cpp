@@ -9,7 +9,7 @@
 //   3. guesses_at_once() still comes from the engine's block-guess path only: the unit does not advertise a
 //      batched guess before the engine's batch draft hook (draft_rows_of) can feed block 40's four-stream input.
 // The card half (n = 1 and n = 3 at the same positions, row for row) is qwen4_block_batch_test.cu.
-#include "qwen4_layout.hpp"
+#include "model/qwen4_layout.hpp"
 
 #include <cstddef>
 #include <cstdio>
@@ -62,9 +62,9 @@ int main() {
     check(strata::poly::qwen4::batch_mtp_problem(false).empty(), "no refusal without --batch-mtp");
     check(strata::poly::qwen4::batch_mtp_problem(true).empty(),
           "--batch-mtp is accepted: block 40's attention takes n rows");
-    const std::string cpp = read_source("qwen4.cpp");
+    const std::string cpp = read_source("model/qwen4.cpp");
     const std::string hpp = read_source("qwen4.hpp");
-    const std::string engine = read_source("engine.hpp");
+    const std::string engine = read_source("runtime/engine.hpp");
     check(has(cpp, "qwen4::batch_mtp_problem(opt_.batch_mtp)"),
           "load_geometry() keeps the one gate a later batched-guess hook fills in");
     check(has(cpp, "--batch-mtp accepted; block 40 attends a batch"),

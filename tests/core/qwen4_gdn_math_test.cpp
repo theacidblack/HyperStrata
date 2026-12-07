@@ -5,7 +5,7 @@
 // silu(z)) by handing it a gate of 1 and undoing silu(1) before multiplying by sigmoid(z).  This test runs a
 // two-head block with a hand value for every input, then checks that the engine's composition and the spec
 // agree, and that the other family's silu gate is far away, so a revert to Qwen3.6's rule cannot pass.
-#include "qwen4_math.hpp"
+#include "model/qwen4_math.hpp"
 
 #include <cmath>
 #include <cstdio>

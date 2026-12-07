@@ -576,7 +576,7 @@ against 84% off. The drafter still changes the answer above window 1, so a no-dr
     above 2048 tokens. `=2` forces the mask at any length, the short-context equivalence A/B. `=3` runs
     the mask kernel with an empty selection, the numeric A/B of the mask against dense attention. Values
     outside 0..3 fall back to 1 (`qwen4.cpp` 102-111).
-- Unit files: `src/hyper/arch/qwen4/qwen4.cpp` (887 lines, geometry, loader, caches, trunk), `qwen4.hpp`, `qwen4_hc.cu`
+- Unit files: `src/hyper/arch/qwen4/model/qwen4.cpp` (887 lines, geometry, loader, caches, trunk), `qwen4.hpp`, `qwen4_hc.cu`
   (4-stream read/write), `qwen4_ple.cpp` and `qwen4_ple_block.cu` (the NVMe reader and the block),
   `qwen4_qsa.cpp` and `qwen4_qsa.cu` (the indexer), `qwen4_attend_mask.*` (sparse attention over the
   selected blocks), `qwen4_layout.hpp` (the shape check), `qwen4_math.hpp` (delta net and gate helpers)

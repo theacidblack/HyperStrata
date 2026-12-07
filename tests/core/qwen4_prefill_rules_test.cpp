@@ -11,7 +11,7 @@
 // Host only: no card, no model, no GPU.
 #include "../lib/check.hpp"
 
-#include "qwen4_math.hpp"
+#include "model/qwen4_math.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -80,7 +80,7 @@ int main() {
 
     // The wiring the helpers alone cannot see: the PLE flag reaches the replay rule, the dead GDN
     // scratch is gone, and all three dense attention arms pass the per-call row chunk.
-    const std::string qwen4 = read_source("qwen4.cpp");
+    const std::string qwen4 = read_source("model/qwen4.cpp");
     check_has(qwen4, "layer_replays(B.gdn, il, qsa_mode_, ple_on_)",
               "load_layer hands the PLE flag to the replay rule");
     check_lacks(qwen4, "gdn_scratch_", "the dead GDN scratch is deleted");

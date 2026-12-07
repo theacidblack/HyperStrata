@@ -103,7 +103,7 @@ int main() {
 
     // engine.cpp must use this rule; the old free-RAM clamp must not come back.
     {
-        const std::string cpp = read_source("engine.cpp");
+        const std::string cpp = read_source("runtime/engine.cpp");
         check(has(cpp, "strata::core::hold_working_set_min("), "engine.cpp raises the minimum by the shared rule");
         check(has(cpp, "total_physical_memory()"), "engine.cpp hands the rule the PC's physical RAM");
         check(!has(cpp, "const size_t free0 = ram_available();"), "engine.cpp no longer clamps the raise by free RAM");

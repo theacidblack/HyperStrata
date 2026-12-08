@@ -479,6 +479,11 @@ public:
     /// whether the expert is in VRAM now, written beside the profile while an answer is written.  Never throws; a
     /// card of a split writes nothing (the map is the single-card view).
     void write_live_heat() const;
+    /// The heat map, format "hyper-expert-heat": read once at load, before the cache is filled, so its hot rows seed
+    /// the policy the fill orders by; written at unload and on HYPER_HEATMAP_EVERY.  Never throws: a file that is not
+    /// this model is ignored with one line, and a write that fails is one line, never a failed run.
+    void load_heat_map(const std::string& path, uint64_t bytes, const std::string& arch, const std::string& sample);
+    void write_heat_map() const;
 
     /// Options::batch + 1 sequences, each with its own position, recurrent state, attention rows and pictures.  One
     /// is bound at a time, and every call above but step() is the bound one's.  bind(s) leaves the bound one as it
@@ -1477,6 +1482,15 @@ protected:
     int profile_state_ = 0;          ///< the load line's case: 0 no file, 1 used, 2 another build, 3 unreadable
     int64_t profile_saved_ = 0;      ///< version 2's wall-clock stamp, unix seconds
     uint64_t profile_hash_ = 0;      ///< profile_sum() at load: save_profile() skips an unchanged one
+    // The heat map (format "hyper-expert-heat"): the tiered brain's decayed heat, keyed by the same identity the
+    // profile carries.  On by default; HYPER_HEATMAP=0 is the control arm and changes no byte or number.
+    bool heat_on_ = false;               ///< read once at load: unset or 1 on, 0 off, any other value a path
+    std::string heat_path_;              ///< --expert-profile + ".heat", or HYPER_HEATMAP's path
+    std::string model_sample_;           ///< the 12 MiB sample hash, taken once at load: the identity of both files
+    size_t heat_every_ = 0;              ///< HYPER_HEATMAP_EVERY: written tokens between two in-run writes, 0: unload only
+    size_t heat_at_ = 0;                 ///< written tokens counted at the live tick since the in-run write
+    unsigned long long heat_runs_ = 0;   ///< the runs the file counted, so this launch writes runs + 1
+    std::vector<float> heat_prior_;      ///< per (layer, expert): the file's decayed heat, 0 where none; load-only
     std::vector<Pick> in_, out_;     ///< per trade number: the experts to bring in, and the ones to give up
     std::vector<size_t> trade_at_;   ///< per trade number: how many of its pairs follow() has taken
 

@@ -12,6 +12,7 @@
 #include "experts/stage_plan.hpp"
 #include "experts/moe_group.hpp"
 #include "experts/qwen4_row_table.hpp"
+#include "experts/brain/heat_map.hpp"
 
 #include "vision/vision_registry.hpp"
 #include "kernels/mmq.hpp"
@@ -766,6 +767,23 @@ std::string model_sample(const std::vector<std::pair<const uint8_t*, size_t>>& v
         if (bytes > kWin) feed(bytes - kWin, (size_t) std::min<uint64_t>(kWin, bytes));
     }
     return sha.hex();
+}
+
+// The heat map's file is the profile's, with this suffix, in the lab's pack folder beside it (never the repo).  A
+// full map is about 650 KiB; a file past this is not one, and the read refuses it rather than grow a string.
+constexpr size_t kHeatTextCap = size_t(4) << 20;
+
+// The policy's four resident states, as the heat file's five: a staged resident is a prediction (P), a warm one the
+// buffer (B), a hot one working (W), and a cold one is out (0).  Corpus (4) is sustained use across re-ranks and is
+// never claimed from one snapshot, so this writer never emits it; a brain that earns it writes it later.
+unsigned char heat_tier(hyper::core::Residency r) {
+    switch (r) {
+        case hyper::core::Residency::cold: return 0;
+        case hyper::core::Residency::stage: return 1;
+        case hyper::core::Residency::warm: return 2;
+        case hyper::core::Residency::hot: return 3;
+    }
+    return 0;
 }
 
 // A format 2 profile's identity and its records.  get/read are separate: the identity is checked before any record is
@@ -2920,8 +2938,15 @@ void Engine::init_policy() {
     std::fprintf(stderr, "hyper: expert admission: %s\n",
                  admit_v2 ? "v2 (expected value, a copy is paid back by its measured uses)"
                           : "v1 (one CPU miss against one copy)");
-    for (size_t i = 0; i < ne_all; ++i)
-        if (i < recent_.size() && recent_[i] > 0.f) policy_->seed(i, recent_[i]);
+    // The load prior: the profile's hot as read, and, when the heat map was read, its decayed heat.  The profile's hot
+    // is a uint16 scaled by kHotScale and the heat is a raw decayed count, so the heat is divided by that same scale
+    // before the two are compared; the larger wins, expert by expert.  With the heat map off, heat_prior_ is empty and
+    // this is exactly the loop it replaced - the control arm is bit-identical.
+    for (size_t i = 0; i < ne_all; ++i) {
+        float hot = i < recent_.size() ? recent_[i] : 0.f;
+        if (i < heat_prior_.size()) hot = std::max(hot, heat_prior_[i] / (float) kHotScale);
+        if (hot > 0.f) policy_->seed(i, hot);
+    }
     policy_->refresh();
     for (size_t il = 0; il < layers_.size(); ++il) {
         if (!layers_[il].moe) continue;
@@ -3694,6 +3719,16 @@ void Engine::follow(int written) {
     if (live_at_ >= (size_t) kLiveEvery) {
         live_at_ = 0;
         write_live_heat();   // the lab's Heat Map: the cache as it is now
+        // The brain's file on its own, coarser cadence (HYPER_HEATMAP_EVERY written tokens), counted at this tick so
+        // the default (0) costs one compare every kLiveEvery tokens and nothing a token.  write_heat_map() never
+        // throws; a failure is one line, not a lost answer.
+        if (heat_every_) {
+            heat_at_ += (size_t) kLiveEvery;
+            if (heat_at_ >= heat_every_) {
+                heat_at_ = 0;
+                write_heat_map();
+            }
+        }
     }
     const auto from_pool = [&](Swap& s) {   // the slot follow_loop() copies s from, held until s arrives
         s.from = -1;
@@ -4185,6 +4220,27 @@ void Engine::load(const Options& o) {
     profile_saved_ = 0;
     prior_.clear();
     recent_.clear();
+    // The heat map, on by default (owner order 2026-12-08): the tiered brain's decayed heat, persisted beside the
+    // profile under the same identity.  HYPER_HEATMAP=0 is the control arm and changes no byte and no number;
+    // HYPER_HEATMAP=<path> keeps it on at another file; HYPER_HEATMAP_EVERY=<written tokens> writes it during a long
+    // run too (unset or 0: at unload only).  Read once, here, so every branch below sees one setting.
+    heat_prior_.clear();
+    heat_runs_ = 0;
+    heat_at_ = 0;
+    {
+        const char* arm = std::getenv("HYPER_HEATMAP");
+        heat_on_ = !(arm && arm[0] == '0' && arm[1] == '\0');
+        heat_path_ = opt_.profile.empty() ? std::string() : opt_.profile + ".heat";
+        if (heat_on_ && arm && arm[0] != '\0' && !(arm[0] == '1' && arm[1] == '\0')) heat_path_ = arm;
+        heat_on_ = heat_on_ && !heat_path_.empty() && gg_ != nullptr;
+        const char* every = std::getenv("HYPER_HEATMAP_EVERY");
+        const long long n = every ? std::atoll(every) : 0;
+        heat_every_ = n > 0 ? (size_t) n : 0;
+    }
+    // The one identity both expert files are keyed by: bytes, arch, shape and the 12 MiB sample.  Taken once, so the
+    // profile and the heat map can never disagree about which GGUF they belong to.
+    const bool have_id = gg_ != nullptr && (!opt_.profile.empty() || heat_on_);
+    model_sample_ = have_id ? model_sample(gg_->views(), gg_->bytes()) : std::string();
     if (!opt_.profile.empty()) {
         std::error_code ec;
         if (!std::filesystem::exists(opt_.profile, ec)) {
@@ -4196,7 +4252,7 @@ void Engine::load(const Options& o) {
             want.layer = n_moe_;
             want.expert = n_expert_;
             want.routed = n_used_;
-            want.sample = model_sample(gg_->views(), want.bytes);
+            want.sample = model_sample_;
             bool match = false, records_ok = false;
             int64_t saved = 0;
             ProfileId seen;
@@ -4226,6 +4282,10 @@ void Engine::load(const Options& o) {
             }
         }
     }
+    // The heat map, read before the cache is filled so its hot rows seed the policy the fill orders by (init_policy(),
+    // reached from fill_expert_cache() below).  A file for another model is one line and nothing else; a missing one
+    // is silent, because the first unload writes it.  The identity is the profile's, so the two files cannot drift.
+    if (heat_on_ && have_id) load_heat_map(heat_path_, gg_->bytes(), family_log_ ? family_log_ : "", model_sample_);
     // Seed recent_ (hot) from the profile so the load order, the warm and the hold follow the last task; start_swaps()
     // keeps a sized recent_ instead of zeroing it.
     std::fprintf(stderr, "hyper: load: profile read in %.1f s\n", since());
@@ -4778,6 +4838,9 @@ void Engine::alloc() {
 // and one fixed record a (layer, expert): used (the lifetime rating, uint32 saturating) and hot (the task rating,
 // uint16 scaled by kHotScale).  An unchanged session writes nothing.  Temp file, flush, one atomic replace.
 void Engine::save_profile() const {
+    // The heat map first, so a profile write that throws cannot keep the brain's file from being saved.  It has its
+    // own path and identity and never throws; a split writes nothing (there is no single-card view).
+    write_heat_map();
     if (opt_.profile.empty()) return;
     // every card's engine counts its own layers' experts; the file has all of them together
     const Engine* last = this;
@@ -4909,6 +4972,142 @@ void Engine::write_live_heat() const {
 #else
     if (closed) std::rename(tmp.c_str(), path.c_str());
 #endif
+}
+
+// Read the heat map once, at load, into heat_prior_.  The identity is checked before any row is used, exactly as the
+// profile does, so a file for another GGUF never seeds the cache.  One line says what happened; a missing file says
+// nothing, because the first unload writes it.
+void Engine::load_heat_map(const std::string& path, uint64_t bytes, const std::string& arch,
+                           const std::string& sample) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) return;
+    std::string text;
+    FILE* f = hyper::platform::fopen_utf8(path.c_str(), "rb");
+    if (!f) {
+        std::fprintf(stderr, "hyper: heat map: unreadable, ignored (%s)\n", path.c_str());
+        return;
+    }
+    char buf[1 << 16];
+    size_t got = 0;
+    while ((got = std::fread(buf, 1, sizeof buf, f)) > 0) {
+        text.append(buf, got);
+        if (text.size() > kHeatTextCap) break;
+    }
+    const bool clean = std::ferror(f) == 0;
+    std::fclose(f);
+    if (!clean || text.size() > kHeatTextCap) {
+        std::fprintf(stderr, "hyper: heat map: unreadable, ignored (%s)\n", path.c_str());
+        return;
+    }
+    hyper::expert_brain::Map m;
+    if (!hyper::expert_brain::decode(text, m)) {
+        std::fprintf(stderr, "hyper: heat map: not a heat map, ignored (%s)\n", path.c_str());
+        return;
+    }
+    if (!hyper::expert_brain::same_model(m, bytes, arch, sample)) {
+        std::fprintf(stderr, "hyper: heat map: another model, ignored (%s)\n", path.c_str());
+        return;
+    }
+    heat_runs_ = m.runs;
+    const size_t ne_all = layers_.size() * (size_t) n_expert_;
+    if (ne_all == 0) return;
+    heat_prior_.assign(ne_all, 0.f);
+    size_t kept = 0;
+    for (const hyper::expert_brain::Entry& e : m.entries) {
+        if (e.layer < 0 || (size_t) e.layer >= layers_.size()) continue;
+        if (e.expert < 0 || e.expert >= n_expert_) continue;
+        if (!layers_[(size_t) e.layer].moe) continue;   // a dense layer has no routed expert
+        if (!(e.heat > 0.f)) continue;
+        const size_t i = (size_t) e.layer * (size_t) n_expert_ + (size_t) e.expert;
+        heat_prior_[i] = std::max(heat_prior_[i], e.heat);
+        ++kept;
+    }
+    if (kept == 0) {
+        heat_prior_.clear();
+        std::fprintf(stderr, "hyper: heat map: read, no row for this shape, ignored (%s)\n", path.c_str());
+        return;
+    }
+    std::fprintf(stderr, "hyper: heat map: read %zu rows, %zu seed the cache (%s)\n", m.entries.size(), kept,
+                 path.c_str());
+}
+
+// Write the heat map, format "hyper-expert-heat", atomically: a temp file of this process alone, then one replace.
+// The heat is the policy's own decayed count (the brain's heat is one per routed hit, decayed in place), tier is the
+// policy's state mapped by heat_tier(), and the identity is the profile's.  Never throws: two fprintf rows of bad news
+// at worst, because a view of the cache is never a reason to fail an unload.
+void Engine::write_heat_map() const {
+    if (!heat_on_ || heat_path_.empty() || next_ || split_ || !gg_ || recent_.empty()) return;
+    if (n_moe_ == 0 || n_expert_ <= 0 || layers_.empty()) return;
+    hyper::expert_brain::Map m;
+    m.model_bytes = gg_->bytes();
+    m.model_arch = family_log_ ? family_log_ : "";
+    m.n_layer = n_moe_;
+    m.n_expert = n_expert_;
+    m.n_routed = n_used_;
+    m.model_sample = model_sample_.empty() ? model_sample(gg_->views(), m.model_bytes) : model_sample_;
+    m.runs = heat_runs_ + 1;
+    m.updated = (unsigned long long) std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::seconds>(
+                                                             std::chrono::system_clock::now().time_since_epoch())
+                                                             .count());
+    const size_t nl = layers_.size();
+    std::vector<float> best(nl, 0.f);
+    if (policy_)
+        for (size_t il = 0; il < nl; ++il)
+            if (layers_[il].moe)
+                for (int e = 0; e < n_expert_; ++e)
+                    best[il] = std::max(best[il], policy_->value(il * (size_t) n_expert_ + (size_t) e));
+    const long long clock = policy_ ? policy_->clock() : 0;
+    for (size_t il = 0; il < nl; ++il) {
+        if (!layers_[il].moe) continue;
+        for (int e = 0; e < n_expert_; ++e) {
+            const size_t i = il * (size_t) n_expert_ + (size_t) e;
+            // With --expert-policy classic there is no policy and the profile's own hot stands in; the file is then a
+            // view of the last task only.  The default run is adaptive and writes the policy's own numbers.
+            const float heat = policy_ ? policy_->frequency(i) : (i < recent_.size() ? recent_[i] : 0.f);
+            if (!(heat > 0.f)) continue;
+            hyper::expert_brain::Entry row;
+            row.layer = (int) il;
+            row.expert = e;
+            row.heat = heat;
+            const float ago = policy_ ? policy_->age(i) : -1.f;   // tokens since its last use, -1 when never routed
+            row.last_seen = ago >= 0.f && clock > (long long) ago ? (unsigned long long) (clock - (long long) ago) : 0;
+            const int64_t life = (i < prior_.size() ? std::max<int64_t>(0, prior_[i]) : 0) +
+                                 (i < use_.size() ? std::max<int64_t>(0, use_[i]) : 0);
+            row.visits = (unsigned int) std::min<int64_t>(life, 4294967295ll);
+            row.tier = policy_ ? heat_tier(policy_->tier(i, best[il])) : 0;
+            m.entries.push_back(row);
+        }
+    }
+    hyper::expert_brain::trim(m);   // the schema's cap, highest heat kept, then (layer, expert) order
+    std::string text;
+    if (!hyper::expert_brain::encode(m, text)) {
+        std::fprintf(stderr, "hyper: heat map: not written, the map did not encode\n");
+        return;
+    }
+#ifdef _WIN32
+    const std::string tmp = heat_path_ + "." + std::to_string((unsigned long) GetCurrentProcessId()) + ".tmp";
+#else
+    const std::string tmp = heat_path_ + "." + std::to_string((unsigned long) getpid()) + ".tmp";
+#endif
+    FILE* f = hyper::platform::fopen_utf8(tmp.c_str(), "wb");
+    if (!f) {
+        std::fprintf(stderr, "hyper: heat map: cannot write %s\n", tmp.c_str());
+        return;
+    }
+    const bool wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    std::fflush(f);
+    const bool closed = std::fclose(f) == 0;
+#ifdef _WIN32
+    std::wstring wtmp, wfinal;
+    const bool wide = hyper::platform::widen_utf8(tmp, wtmp) && hyper::platform::widen_utf8(heat_path_, wfinal);
+    const bool moved = wide && wrote && closed &&
+                       MoveFileExW(wtmp.c_str(), wfinal.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!moved && wide) (void) DeleteFileW(wtmp.c_str());
+#else
+    const bool moved = wrote && closed && std::rename(tmp.c_str(), heat_path_.c_str()) == 0;
+    if (!moved) std::remove(tmp.c_str());
+#endif
+    if (!moved) std::fprintf(stderr, "hyper: heat map: not written (%s)\n", heat_path_.c_str());
 }
 
 void Engine::reset() {

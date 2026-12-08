@@ -24,13 +24,13 @@ namespace hyper::net_load {
 
 /// What a late copy costs.  Mandatory stalls the token, Warm turns a hit into a
 /// miss, Guess is free to drop.
-enum class Class : unsigned char { Mandatory = 0, Warm = 1, Guess = 2 };
+enum class TransferClass : unsigned char { Mandatory = 0, Warm = 1, Guess = 2 };
 
 /// One copy the caller wants placed in the window.  id is the caller's handle (a
 /// block id, an expert id); the scheduler never interprets it.
 struct Transfer {
     int id = 0;
-    Class cls = Class::Guess;
+    TransferClass cls = TransferClass::Guess;
     unsigned long long size = 0;   // bytes
     double deadline_ms = 0.0;      // when the consuming launch starts
     double ready_ms = 0.0;         // when the address was known; may be after now
@@ -43,7 +43,7 @@ struct Transfer {
 
 /// What one planning window did.  late counts issued Warm and Guess copies that
 /// finished past their deadline; exposed_ms is the Mandatory overrun only.
-struct Stats {
+struct SchedulerStats {
     int issued = 0, dropped = 0, late = 0;
     double exposed_ms = 0.0;
     double idle_ms = 0.0;
@@ -76,7 +76,7 @@ public:
     void set_safety_fraction(double f);
     void set_bandwidth(double bytes_per_ms);
 
-    const Stats& stats() const;
+    const SchedulerStats& stats() const;
     const Transfer& at(int index) const;
     int size() const;
     void reset();
@@ -88,7 +88,7 @@ private:
     std::vector<int> order_;  // the class/deadline permutation, reserved once
     double bytes_per_ms_ = kDefaultBytesPerMs;
     double safety_fraction_ = 0.10;
-    Stats stats_{};
+    SchedulerStats stats_{};
 };
 
 }  // namespace hyper::net_load

@@ -27,11 +27,11 @@ namespace {
 using hyper::test::check;
 using hyper::test::check_eq;
 using hyper::test::check_near;
-using hyper::net_load::Class;
+using hyper::net_load::TransferClass;
 using hyper::net_load::Scheduler;
 using hyper::net_load::Transfer;
 
-Transfer make(int id, Class cls, unsigned long long size, double deadline) {
+Transfer make(int id, TransferClass cls, unsigned long long size, double deadline) {
     Transfer t;
     t.id = id;
     t.cls = cls;
@@ -51,11 +51,11 @@ int main() {
     // 1. Three mandatory and two guesses: every mandatory starts before any guess.
     {
         Scheduler s(kBandwidth);
-        const int m0 = s.add(make(0, Class::Mandatory, 1000, 100.0));
-        const int g0 = s.add(make(1, Class::Guess, 1000, 5.0));   // earlier deadline
-        const int m1 = s.add(make(2, Class::Mandatory, 1000, 200.0));
-        const int g1 = s.add(make(3, Class::Guess, 1000, 6.0));
-        const int m2 = s.add(make(4, Class::Mandatory, 1000, 300.0));
+        const int m0 = s.add(make(0, TransferClass::Mandatory, 1000, 100.0));
+        const int g0 = s.add(make(1, TransferClass::Guess, 1000, 5.0));   // earlier deadline
+        const int m1 = s.add(make(2, TransferClass::Mandatory, 1000, 200.0));
+        const int g1 = s.add(make(3, TransferClass::Guess, 1000, 6.0));
+        const int m2 = s.add(make(4, TransferClass::Mandatory, 1000, 300.0));
         check_eq(s.size(), 5, "five transfers added");
         s.plan(0.0);
         check(s.at(m0).issued && s.at(m1).issued && s.at(m2).issued, "every mandatory is issued");
@@ -70,17 +70,17 @@ int main() {
     // 2. Within mandatory, earliest deadline first.
     {
         Scheduler s(kBandwidth);
-        const int late = s.add(make(0, Class::Mandatory, 1000, 50.0));
-        const int early = s.add(make(1, Class::Mandatory, 1000, 10.0));
+        const int late = s.add(make(0, TransferClass::Mandatory, 1000, 50.0));
+        const int early = s.add(make(1, TransferClass::Mandatory, 1000, 10.0));
         s.plan(0.0);
         check(s.at(early).start_ms < s.at(late).start_ms, "the nearer deadline starts first");
         check_near(s.at(early).start_ms, 0.0, 1e-12, "the first mandatory starts at now");
 
         // And a warm after two mandatory, before any guess.
         Scheduler w(kBandwidth);
-        const int wm = w.add(make(0, Class::Mandatory, 1000, 100.0));
-        const int ww = w.add(make(1, Class::Warm, 1000, 0.5));  // far earlier deadline
-        const int wg = w.add(make(2, Class::Guess, 100, 0.25));
+        const int wm = w.add(make(0, TransferClass::Mandatory, 1000, 100.0));
+        const int ww = w.add(make(1, TransferClass::Warm, 1000, 0.5));  // far earlier deadline
+        const int wg = w.add(make(2, TransferClass::Guess, 100, 0.25));
         w.plan(0.0);
         check(w.at(wm).start_ms < w.at(ww).start_ms, "mandatory runs before an earlier warm");
         check(w.at(ww).start_ms < w.at(wg).start_ms, "warm runs before an earlier guess");
@@ -90,9 +90,9 @@ int main() {
     {
         Scheduler s(kBandwidth);  // 1 byte a microsecond
         // 9000 bytes: 9 ms of copy, deadline 5 ms.  Safe reserve only makes it worse.
-        const int doomed = s.add(make(0, Class::Guess, 9000, 5.0));
-        const int fit = s.add(make(1, Class::Guess, 1000, 50.0));
-        const int keep = s.add(make(2, Class::Mandatory, 1000, 100.0));
+        const int doomed = s.add(make(0, TransferClass::Guess, 9000, 5.0));
+        const int fit = s.add(make(1, TransferClass::Guess, 1000, 50.0));
+        const int keep = s.add(make(2, TransferClass::Mandatory, 1000, 100.0));
         s.plan(0.0);
         check(!s.at(doomed).issued && s.at(doomed).dropped, "an impossible guess is dropped, not issued");
         check(s.at(fit).issued && !s.at(fit).dropped, "a guess that fits is issued");
@@ -105,7 +105,7 @@ int main() {
     {
         Scheduler s(kBandwidth);
         // 5000 bytes -> 5 ms, deadline 2 ms, so it finishes at 5 and is 3 ms late.
-        const int w = s.add(make(0, Class::Warm, 5000, 2.0));
+        const int w = s.add(make(0, TransferClass::Warm, 5000, 2.0));
         s.plan(0.0);
         check(s.at(w).issued, "a late warm is still issued");
         check(!s.at(w).dropped, "a late warm is not dropped");
@@ -119,7 +119,7 @@ int main() {
         Scheduler s(kBandwidth);
         // 2000 bytes at 1000 B/ms is 2 ms; deadline 1 ms at now 0 -> done 2.0,
         // exposed 1.0.
-        const int m = s.add(make(0, Class::Mandatory, 2000, 1.0));
+        const int m = s.add(make(0, TransferClass::Mandatory, 2000, 1.0));
         s.plan(0.0);
         check_near(s.at(m).done_ms, 2.0, 1e-12, "the mandatory finishes at 2 ms");
         check_near(s.stats().exposed_ms, 1.0, 1e-12, "the overrun is the exposed ms");
@@ -130,11 +130,11 @@ int main() {
     // one's done.
     {
         Scheduler s(kBandwidth);
-        s.add(make(0, Class::Guess, 500, 1000.0));
-        s.add(make(1, Class::Mandatory, 1500, 100.0));
-        s.add(make(2, Class::Warm, 800, 500.0));
-        s.add(make(3, Class::Mandatory, 200, 300.0));
-        s.add(make(4, Class::Guess, 300, 800.0));
+        s.add(make(0, TransferClass::Guess, 500, 1000.0));
+        s.add(make(1, TransferClass::Mandatory, 1500, 100.0));
+        s.add(make(2, TransferClass::Warm, 800, 500.0));
+        s.add(make(3, TransferClass::Mandatory, 200, 300.0));
+        s.add(make(4, TransferClass::Guess, 300, 800.0));
         s.plan(0.0);
 
         int idx[5];
@@ -167,9 +167,9 @@ int main() {
     // 7. plan() returns the window-clear time, the last done_ms.
     {
         Scheduler s(kBandwidth);
-        s.add(make(0, Class::Mandatory, 1000, 100.0));
-        s.add(make(1, Class::Mandatory, 2000, 200.0));
-        s.add(make(2, Class::Guess, 4000, 400.0));
+        s.add(make(0, TransferClass::Mandatory, 1000, 100.0));
+        s.add(make(1, TransferClass::Mandatory, 2000, 200.0));
+        s.add(make(2, TransferClass::Guess, 4000, 400.0));
         const double cleared = s.plan(0.0);
         double last = 0.0;
         for (int i = 0; i < s.size(); ++i) {
@@ -188,7 +188,7 @@ int main() {
         Scheduler a(kBandwidth);
         Scheduler b(kBandwidth);
         for (int i = 0; i < 24; ++i) {
-            Class c = static_cast<Class>(i % 3);
+            TransferClass c = static_cast<TransferClass>(i % 3);
             Transfer t = make(i, c, 200ull * static_cast<unsigned long long>(i + 1),
                               20.0 + static_cast<double>((i * 7) % 11));
             a.add(t);
@@ -213,8 +213,8 @@ int main() {
 
         // Ties break by insertion order: two identical mandatory copies keep order.
         Scheduler t(kBandwidth);
-        const int first = t.add(make(10, Class::Mandatory, 1000, 5.0));
-        const int second = t.add(make(20, Class::Mandatory, 1000, 5.0));
+        const int first = t.add(make(10, TransferClass::Mandatory, 1000, 5.0));
+        const int second = t.add(make(20, TransferClass::Mandatory, 1000, 5.0));
         t.plan(0.0);
         check(t.at(first).start_ms < t.at(second).start_ms, "a deadline tie keeps insertion order");
     }
@@ -223,8 +223,8 @@ int main() {
     {
         Scheduler slow(1000.0);
         Scheduler fast(2000.0);
-        const int sm = slow.add(make(0, Class::Mandatory, 4000, 100.0));
-        const int fm = fast.add(make(0, Class::Mandatory, 4000, 100.0));
+        const int sm = slow.add(make(0, TransferClass::Mandatory, 4000, 100.0));
+        const int fm = fast.add(make(0, TransferClass::Mandatory, 4000, 100.0));
         slow.plan(0.0);
         fast.plan(0.0);
         check_near(slow.at(sm).done_ms, 4.0, 1e-12, "4 ms at 1000 B/ms");
@@ -233,7 +233,7 @@ int main() {
 
         // set_bandwidth moves the same law at runtime.
         Scheduler s(1000.0);
-        const int i = s.add(make(0, Class::Mandatory, 4000, 100.0));
+        const int i = s.add(make(0, TransferClass::Mandatory, 4000, 100.0));
         s.plan(0.0);
         check_near(s.at(i).done_ms, 4.0, 1e-12, "the first plan uses 1000 B/ms");
         s.set_bandwidth(4000.0);
@@ -244,9 +244,9 @@ int main() {
     // stats().bytes sums the issued transfers only, and reset() clears the window.
     {
         Scheduler s(kBandwidth);
-        s.add(make(0, Class::Mandatory, 500, 100.0));
-        const int doomed = s.add(make(1, Class::Guess, 9000, 5.0));
-        s.add(make(2, Class::Warm, 300, 100.0));
+        s.add(make(0, TransferClass::Mandatory, 500, 100.0));
+        const int doomed = s.add(make(1, TransferClass::Guess, 9000, 5.0));
+        s.add(make(2, TransferClass::Warm, 300, 100.0));
         s.plan(0.0);
         check_eq((long long) s.stats().bytes, 800, "bytes sums only the issued copies");
         check(s.at(doomed).dropped, "the doomed guess is the one dropped");

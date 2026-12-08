@@ -47,14 +47,14 @@ const Transfer& Scheduler::at(int index) const {
     return transfers_[static_cast<std::size_t>(index)];
 }
 
-const Stats& Scheduler::stats() const {
+const SchedulerStats& Scheduler::stats() const {
     return stats_;
 }
 
 void Scheduler::reset() {
     transfers_.clear();
     order_.clear();
-    stats_ = Stats{};
+    stats_ = SchedulerStats{};
 }
 
 void Scheduler::set_safety_fraction(double f) {
@@ -78,13 +78,13 @@ double Scheduler::duration_of(const Transfer& t) const {
 }
 
 double Scheduler::plan(double now_ms) {
-    stats_ = Stats{};
+    stats_ = SchedulerStats{};
     order_.clear();
 
     const int n = size();
     for (int i = 0; i < n; ++i) order_.push_back(i);
 
-    // Class first, then earliest deadline, then insertion order.  Insertion order
+    // TransferClass first, then earliest deadline, then insertion order.  Insertion order
     // as the final key is what makes the plan a total order and therefore
     // reproducible bit for bit.
     std::sort(order_.begin(), order_.end(), [this](int a, int b) {
@@ -104,7 +104,7 @@ double Scheduler::plan(double now_ms) {
         Transfer& t = transfers_[static_cast<std::size_t>(order_[k])];
         const double duration = duration_of(t);
 
-        if (t.cls == Class::Guess) {
+        if (t.cls == TransferClass::Guess) {
             // Earliest possible done is now plus its own copy time (the guess is
             // last in class order, but its own transfer is what it is judged on).
             // It must then keep the safety reserve before the deadline.  A guess
@@ -136,7 +136,7 @@ double Scheduler::plan(double now_ms) {
         stats_.bytes += t.size;
 
         if (done > t.deadline_ms) {
-            if (t.cls == Class::Mandatory) {
+            if (t.cls == TransferClass::Mandatory) {
                 stats_.exposed_ms += done - t.deadline_ms;
             } else {
                 // Warm and Guess: issued anyway, but the deadline was missed.

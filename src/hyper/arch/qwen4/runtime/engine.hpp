@@ -23,6 +23,8 @@
 #include "kernels/mmq.hpp"
 #include "kernels/kernels.hpp"
 #include "runtime/net_load/classes.hpp"
+#include "runtime/net_load/schedule.hpp"
+#include "runtime/net_load/schedule_glue.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -1261,6 +1263,23 @@ protected:
     int prefetch_w_next_ = 0;
     bool prefetch_trace_ = false;    ///< HYPER_EXPERT_TRACE=1: measure the wait; off adds no event
     hyper::core::PrefetchBook prefetch_book_;
+    // HYPER_SCHEDULE=1: the net-load transfer scheduler (runtime/net_load/schedule).  It orders the copies a
+    // window offers and drops a guess that cannot arrive before its layer; it holds no residency and no CUDA
+    // state, so swap_ and prefetch_book_ stay the single truth for what is in flight.  Off by default: the
+    // bool is false, every site below takes the old path, and no Transfer is ever built.
+    bool schedule_on_ = false;
+    hyper::net_load::Scheduler sched_{hyper::net_load::Scheduler::kDefaultBytesPerMs};
+    double sched_layer_ms_ = 0.250;      ///< HYPER_SCHEDULE_LAYER_MS: one layer's time, ESTIMATE until measured
+    int sched_layer_ = 0;                ///< the MoE layer a preload is issued for; the deadline's origin
+    std::chrono::steady_clock::time_point sched_t0_{};   ///< set when the arm is read; no clock read while it is off
+    // Run totals folded out of each planning window (schedule::Stats is per window).  late is a count, not a
+    // sum of milliseconds: schedule::Stats counts the copies that missed, and this patch reports what it has.
+    long long sched_issued_ = 0, sched_dropped_ = 0, sched_late_ = 0;
+    double sched_exposed_ms_ = 0.0, sched_idle_ms_ = 0.0;
+    double sched_now_ms() const;   ///< the planner's clock: milliseconds since the arm was read
+    int sched_add(int id, hyper::net_load::TransferClass cls, unsigned long long bytes, double deadline, double now);
+    void sched_close();            ///< fold this window's Stats into the run totals
+    void sched_plan_swaps();       ///< one window over the swaps follow() just asked for
     struct Refill {
         int il, e;
         uint8_t* slot;
@@ -1377,6 +1396,9 @@ protected:
     std::condition_variable pool_cv_;
     bool pool_quit_ = false;
     std::vector<std::thread> pool_threads_;
+    // HYPER_SCHEDULE=1: the two preload channels ask the scheduler before they claim anything. pool_ahead() is
+    // one window of predicted experts for layer j (Warm: a miss if late); prefetch_ahead() is one window of
+    // file-page warms (Guess: free to drop). Neither changes what is resident on its own.
     void pool_ahead(int j, int n, size_t part, int k);
     /// One (layer, expert) through pool_ahead()'s own claim path.  A card slot, a kept RAM expert or a slot already
     /// claimed is Skipped; a size whose slots are all held is NoSlot; otherwise the expert is queued into a slot.

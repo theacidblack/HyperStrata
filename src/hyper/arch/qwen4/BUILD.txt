@@ -18,6 +18,7 @@ runtime/dev_steps.cpp
 runtime/net_load/classes.cpp
 runtime/net_load/report.cpp
 runtime/net_load/policy.cpp
+runtime/net_load/schedule.cpp
 experts/cpu_experts.cpp
 experts/brain/heat_map.cpp
 experts/brain/tiers.cpp

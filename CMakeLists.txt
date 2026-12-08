@@ -527,6 +527,10 @@ if(HYPER_BUILD_TESTS)
   hyper_add_suite_test(net_load_schedule_test tests/core/net_load_schedule_test.cpp src/hyper/arch/qwen4/runtime/net_load/schedule.cpp)
   target_include_directories(net_load_schedule_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
 
+  # the scheduler glue: the engine's channel->class mapping and deadline arithmetic (no GPU)
+  hyper_add_suite_test(net_load_schedule_glue_test tests/core/net_load_schedule_glue_test.cpp)
+  target_include_directories(net_load_schedule_glue_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+
   # the multi-layer expert preload planner: value by distance, resident skip, depth, stability (no GPU)
   hyper_add_suite_test(expert_preload_test tests/core/expert_preload_test.cpp src/hyper/arch/qwen4/experts/brain/preload.cpp)
   target_include_directories(expert_preload_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)

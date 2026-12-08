@@ -1149,6 +1149,7 @@ struct Engine::Swap {
     int64_t gets = -1;             // the expert given `from` once it has arrived, or -1
     int pin = -1;                  // R04: its entry in prefetch_pin_/prefetch_st_, or -1 for the old path
     bool ahead = false;            // R04: a predicted expert, so its copy may take a pool entry
+    double sched_start = -1.0;     // HYPER_SCHEDULE=1: the planner's start for it; -1 when the arm is off
 };
 
 Engine::Engine() = default;
@@ -3459,6 +3460,72 @@ void Engine::prefetch_moe_layer(int il, int n) {
     });
 }
 
+// HYPER_SCHEDULE=1: the planner's clock, its add() with the fields this engine sets, and the two seams that
+// frame a window.  steady_clock because a deadline is a duration from now; the absolute value never enters a
+// decision, only differences do.  All four run on the engine's thread - follow(), pool_ahead() and
+// prefetch_ahead() are called there and never nest - so one Scheduler is reused window after window with no
+// lock, and its per-window Stats are folded into the run totals at the close of each.
+double Engine::sched_now_ms() const {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sched_t0_).count();
+}
+
+int Engine::sched_add(int id, hyper::net_load::TransferClass cls, unsigned long long bytes, double deadline, double now) {
+    hyper::net_load::Transfer t;
+    t.id = id;
+    t.cls = cls;
+    t.size = bytes;
+    t.deadline_ms = deadline;
+    t.ready_ms = now;   // the address is known now: nothing here waits on a later release
+    return sched_.add(t);
+}
+
+void Engine::sched_close() {
+    if (!schedule_on_) return;
+    const hyper::net_load::SchedulerStats& st = sched_.stats();
+    sched_issued_ += st.issued;
+    sched_dropped_ += st.dropped;
+    sched_late_ += st.late;
+    sched_exposed_ms_ += st.exposed_ms;
+    sched_idle_ms_ += st.idle_ms;
+}
+
+// One planning window over the swaps follow() just asked for.  A swap for an expert the token routed to is
+// Mandatory - it stalls the token - and one on the prediction channel (s->ahead) is Warm: late turns a hit
+// into a miss, never a stall, so it is still issued.  No swap is a Guess, so this window never drops; it only
+// orders.  The deadline's origin is the nearest layer any asked swap belongs to, so the current layer's
+// copies carry a deadline of now and a later layer's carries one layer-time for each layer of distance.
+void Engine::sched_plan_swaps() {
+    if (!schedule_on_) return;
+    int base = -1;
+    for (int j = 0; j < n_swap_; ++j) {
+        const Swap& s = swap_[(size_t) j];
+        if (s.at.load() != Swap::kAsked) continue;
+        if (base < 0 || s.il < base) base = s.il;
+    }
+    if (base < 0) return;
+    sched_.reset();
+    const double now = sched_now_ms();
+    const auto size_of = [this](int il) {
+        const Layer& L = layers_[(size_t) il];
+        return (unsigned long long) (L.gu2() + L.d_bytes);
+    };
+    for (int j = 0; j < n_swap_; ++j) {
+        const Swap& s = swap_[(size_t) j];
+        if (s.at.load() != Swap::kAsked) continue;
+        const hyper::net_load::TransferClass cls = hyper::net_load::class_of(false, s.ahead);
+        const double deadline = hyper::net_load::deadline_of(now, s.il - base, sched_layer_ms_);
+        sched_add(j, cls, size_of(s.il), deadline, now);
+    }
+    sched_.plan(now);
+    for (int k = 0; k < sched_.size(); ++k) {
+        const hyper::net_load::Transfer& t = sched_.at(k);
+        Swap& s = swap_[(size_t) t.id];
+        // A Mandatory and a Warm are always issued; a hypothetical unissued swap sorts last rather than first.
+        s.sched_start = t.issued ? t.start_ms : 1e30;
+    }
+    sched_close();
+}
+
 // The follower: an asked-for expert goes from the mapped file to a pinned buffer, and from there to its slot.
 // The file may have to be read for it, which is why this is not the engine's thread.  Two buffers take turns: an
 // expert is copied into one while the other uploads, and the upload is the quicker of the two.  (A buffer for
@@ -3479,6 +3546,18 @@ void Engine::follow_loop() {
             return swap_quit_ || s;
         });
         if (swap_quit_) return;
+        // HYPER_SCHEDULE=1: of the copies asked for, start the one the plan placed earliest; equals keep their
+        // ask order, so the pick is still a total order.  Arm off: sched_start is -1 on every swap and s is the
+        // first asked entry the wait above found, exactly as before.
+        if (schedule_on_) {
+            Swap* first = nullptr;
+            for (int j = 0; j < n_swap_; ++j) {
+                Swap& c = swap_[(size_t) j];
+                if (c.at.load() != Swap::kAsked) continue;
+                if (!first || c.sched_start < first->sched_start) first = &c;
+            }
+            if (first) s = first;
+        }
         // R04: try the pool first.  acquire() dedupes a key already in flight; the engine's coming_ flag means
         // that cannot happen, and the fallback below keeps it safe if it ever does.
         int pin = hyper::core::kPrefetchNone;
@@ -3759,6 +3838,7 @@ void Engine::follow(int written) {
     }
     if (n_free == 0) {
         if (asked) {
+            sched_plan_swaps();   // HYPER_SCHEDULE=1: one window, before the notify that publishes the asks
             { std::lock_guard<std::mutex> l(swap_m_); }
             swap_cv_.notify_one();
         }
@@ -3906,6 +3986,7 @@ void Engine::follow(int written) {
         asked = true;
     }
     if (asked) {
+        sched_plan_swaps();   // HYPER_SCHEDULE=1: one window over every ask this call made
         { std::lock_guard<std::mutex> l(swap_m_); }
         swap_cv_.notify_one();
     }
@@ -4534,6 +4615,29 @@ void Engine::load(const Options& o) {
     net_detail_ = std::getenv("HYPER_NETLOAD_DETAIL") != nullptr;
     census_classes();
     std::fprintf(stderr, "%s\n", net_load::Report().line(net_load_).c_str());
+    // HYPER_SCHEDULE=1: the transfer scheduler, read once, here, with the rest of the load-time arms.  Off,
+    // schedule_on_ stays false and every site below takes the path it already had.  The three sub-knobs are
+    // tuning values with the module's own defaults behind them, never a claim: the lane is bytes a
+    // millisecond measured by nobody yet (ESTIMATE), and a layer's time is the conductor's ESTIMATE.
+    schedule_on_ = [] {
+        const char* v = std::getenv("HYPER_SCHEDULE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    if (schedule_on_) {
+        sched_t0_ = std::chrono::steady_clock::now();   // the arm's clock origin; read only when it is on
+        if (const char* b = std::getenv("HYPER_SCHEDULE_BW")) {
+            const double bw = std::atof(b);
+            if (bw > 0.0) sched_.set_bandwidth(bw);
+        }
+        if (const char* m = std::getenv("HYPER_SCHEDULE_LAYER_MS")) {
+            const double ms = std::atof(m);
+            if (ms > 0.0) sched_layer_ms_ = ms;
+        }
+        if (const char* f = std::getenv("HYPER_SCHEDULE_SAFETY")) {
+            const double safety = std::atof(f);
+            if (safety >= 0.0) sched_.set_safety_fraction(safety);
+        }
+    }
 }
 
 // The census: one row a memory class, from the member each class maps to (CENSUS-MAP.md).  A class
@@ -5653,6 +5757,12 @@ void Engine::adapt_half() {
                          (double) policy_->copy_rate() * 1048576.0, (double) policy_->copy_rate(),
                          pf_issued, pf_peak, pf_dedup, pf_stall,
                          (double) hf.min, (double) hf.median, (double) hf.max);
+            // HYPER_SCHEDULE=1: its own line, so the trace's format string and its arguments keep one shape
+            // whether the arm is on or off.
+            if (schedule_on_)
+                std::fprintf(stderr,
+                             "hyper: schedule: in %lld, drop %lld, late %lld, exposed %.3f ms, idle %.3f ms\n",
+                             sched_issued_, sched_dropped_, sched_late_, sched_exposed_ms_, sched_idle_ms_);
         }
         if (prefetch_on_) {
             std::lock_guard<std::mutex> l(swap_m_);
@@ -5692,6 +5802,14 @@ void Engine::trim() {
     // one bool a request and no string is built unless the arm is set.
     census_classes();
     if (net_detail_) std::fprintf(stderr, "%s\n", net_load::Report().detail(net_load_).c_str());
+    // HYPER_SCHEDULE=1: the run's planning totals.  exposed is the one that costs the owner a token's time: a
+    // Mandatory copy that finished past its deadline, which is the GPU waiting.  late is a count of copies
+    // that missed (a hit turned into a miss), dropped a count of predictions the planner refused to spend a
+    // byte on.  Arm off: no line, no string built.
+    if (schedule_on_)
+        std::fprintf(stderr,
+                     "hyper: schedule run: issued %lld, dropped %lld, late %lld, exposed %.3f ms, idle %.3f ms\n",
+                     sched_issued_, sched_dropped_, sched_late_, sched_exposed_ms_, sched_idle_ms_);
     adapt_half();                 // every card, with its own stats: a split's cards each tune their own policy
     hint_.reset();                // a request boundary: the partner ring does not cross requests
     relock();   // first: under Linux the pages dropped below must not be locked
@@ -5947,6 +6065,9 @@ bool Engine::prefetch_wanted() {
 
 // The router's scores, and the copies of them and of the experts' input to the host.
 void Engine::moe_router(const Layer& L, int n) {
+    // HYPER_SCHEDULE=1: the layer a preload is issued for, so pool_ahead()/prefetch_ahead() can turn "layer j,
+    // d layers from here" into a deadline.  Arm off: not written, because nothing reads it.
+    if (schedule_on_) sched_layer_ = (int) (&L - layers_.data());
     router_scores(L, n);
     copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
     if (prefetch_k_ <= 0 || block_pass_ || n > 16) return;
@@ -6114,12 +6235,37 @@ void Engine::pool_ahead(int j, int n, size_t part, int k) {
             t[at] = e;
         }
     }
+    if (!schedule_on_) {   // arm off: the loop this function always ran
+        for (int q = 0; q < k; ++q)
+            for (int r = 0; r < n; ++r) {
+                if (q >= m[r]) continue;
+                // no slot to spare: what was queued is still read
+                if (pool_claim(j, (size_t) top[r][q]) == Claim::NoSlot) return;
+            }
+        return;
+    }
+    // HYPER_SCHEDULE=1: this call's candidates are one window.  They are predictions for layer j, so Warm: a
+    // copy that misses its layer is still issued (the CPU reads it then), and only the ones the plan places
+    // are claimed.  Nothing is claimed before the plan, so a transfer the plan leaves out moves no pool state.
+    sched_.reset();
+    const Layer& L = layers_[(size_t) j];
+    const double now = sched_now_ms();
+    const double deadline = hyper::net_load::deadline_of(now, j - sched_layer_, sched_layer_ms_);
+    const unsigned long long bytes = (unsigned long long) (L.gu_bytes + L.u_bytes + L.d_bytes);
     for (int q = 0; q < k; ++q)
         for (int r = 0; r < n; ++r) {
             if (q >= m[r]) continue;
-            // no slot to spare: what was queued is still read
-            if (pool_claim(j, (size_t) top[r][q]) == Claim::NoSlot) return;
+            const size_t e = (size_t) top[r][q], x = (size_t) j * ne + e;
+            if (L.slot[e] || kept_[x] || pool_of_[x] >= 0) continue;   // resident or held: no byte to plan
+            // kCapacity is 4096 and this window is at most 16 * 16, so add() cannot refuse one here.
+            sched_add((int) e, hyper::net_load::TransferClass::Warm, bytes, deadline, now);
         }
+    sched_.plan(now);
+    for (int a = 0; a < sched_.size(); ++a) {
+        if (!sched_.at(a).issued) continue;   // dropped is impossible for Warm; kept for the invariant's sake
+        if (pool_claim(j, (size_t) sched_.at(a).id) == Claim::NoSlot) break;
+    }
+    sched_close();
 }
 
 // One (layer, expert) through the same claim path pool_ahead() takes, so the conductor's Preload actions and the
@@ -6201,6 +6347,33 @@ void Engine::prefetch_ahead(int j, int n, size_t part, int k) {
             job.emplace_back(L.exp_up + e * L.u_stride, L.u_bytes);
             job.emplace_back(L.exp_down + e * L.d_bytes, L.d_bytes);
         }
+    if (job.empty()) return;
+    // HYPER_SCHEDULE=1: these are file-page warms, the cheapest class there is - a page that arrives late was
+    // never going to stall the token, and the CPU's own read takes the file.  One window over this job: the
+    // planner drops any read whose bytes cannot arrive before its layer, and the job it hands the thread holds
+    // only the ones it placed.  The three spans an expert was pushed as are rebuilt in the same order.
+    if (schedule_on_ && !warm.empty()) {
+        sched_.reset();
+        const double now = sched_now_ms();
+        const double deadline = hyper::net_load::deadline_of(now, j - sched_layer_, sched_layer_ms_);
+        const unsigned long long bytes = (unsigned long long) (L.gu_bytes + L.u_bytes + L.d_bytes);
+        for (size_t i = 0; i < warm.size(); ++i)
+            sched_add((int) i, hyper::net_load::TransferClass::Guess, bytes, deadline, now);
+        sched_.plan(now);
+        std::vector<std::pair<const uint8_t*, size_t>> kept_job;
+        std::vector<size_t> kept_warm;
+        for (size_t i = 0; i < warm.size(); ++i) {
+            if (!sched_.at((int) i).issued) continue;   // dropped: the pages stay cold and that is free
+            const size_t e = warm[i] % ne;
+            kept_warm.push_back(warm[i]);
+            kept_job.emplace_back(L.exp_gate + e * L.gu_stride, L.gu_bytes);
+            kept_job.emplace_back(L.exp_up + e * L.u_stride, L.u_bytes);
+            kept_job.emplace_back(L.exp_down + e * L.d_bytes, L.d_bytes);
+        }
+        job.swap(kept_job);
+        warm.swap(kept_warm);
+        sched_close();
+    }
     if (job.empty()) return;
     {
         std::lock_guard<std::mutex> l(pre_m_);

@@ -221,6 +221,36 @@ int main() {
         check(has(err, "attention.compress_ratios[4]"),
               "compress_ratios 4 on a GDN block is refused, naming the entry");
     }
+    // The shape bakes in model/qwen4.cpp (C5/C6) rely on these three refusals; pin them so a
+    // removal lets a sibling-geometry file load and answer wrongly: a 2560-wide file, a
+    // single-KV-head file, and a 128-wide key file must each be refused by name.
+    {
+        hyper::Qwen4Shape s;
+        std::vector<fixture::Kv> kv = qwen4_keys();
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if (it->key == "qwen4exp.embedding_length") { it->u = 2560; break; }
+        const std::string err = shape_of(d.path, kv, s);
+        check(has(err, "embedding_length") && has(err, "2560"),
+              "embedding_length 2560 (the sibling width) is refused, naming key and value");
+    }
+    {
+        hyper::Qwen4Shape s;
+        std::vector<fixture::Kv> kv = qwen4_keys();
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if (it->key == "qwen4exp.attention.head_count_kv") { it->u = 1; break; }
+        const std::string err = shape_of(d.path, kv, s);
+        check(has(err, "attention.head_count_kv") && has(err, "1"),
+              "head_count_kv 1 is refused, naming key and value");
+    }
+    {
+        hyper::Qwen4Shape s;
+        std::vector<fixture::Kv> kv = qwen4_keys();
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if (it->key == "qwen4exp.attention.key_length") { it->u = 128; break; }
+        const std::string err = shape_of(d.path, kv, s);
+        check(has(err, "attention.key_length") && has(err, "128"),
+              "key_length 128 is refused, naming key and value");
+    }
     std::printf(g_fail ? "qwen4_geometry_test: %d FAILED\n" : "qwen4_geometry_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

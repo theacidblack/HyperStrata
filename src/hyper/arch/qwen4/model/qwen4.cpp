@@ -10,6 +10,7 @@
 // trunk and the draft is off until phase 8.
 #include "qwen4.hpp"
 
+#include "core/geometry.hpp"
 #include "kernels/gdn_mma.hpp"
 #include "gdn/qwen4_gdn.hpp"
 #include "hyper_connections/qwen4_hc.hpp"
@@ -68,6 +69,13 @@ Dev rows_of(const Dev& d, int64_t row0, int64_t rows) {
 // a launch asks dense_row_chunk() how many of those rows it needs for this call's positions.
 constexpr size_t kScoreFloats = size_t(16) << 20;
 
+// The GDN convolution width this engine is compiled for: 2 * 16 key heads * 128 state + 32 value heads * 128.
+// core/geometry.hpp already holds it; the static_assert proves the two spellings are one number, and the
+// loader's compare below still refuses a file whose own ssm keys sum to any other width (the refusal, not the
+// number, is what protects a non-conforming file).
+constexpr int kConvDim = (int) hyper::core::kCompiledGeometry.ssm_conv_channels;
+static_assert(kConvDim == 2 * 16 * 128 + 4096, "core/geometry.hpp's GDN convolution width is not this port's");
+
 }  // namespace
 
 Qwen4::~Qwen4() { qwen4::qsa_select_workspace_destroy(&idx_ws_); }
@@ -118,7 +126,7 @@ void Qwen4::load_geometry() {
     v_heads_ = shape_.ssm_rank;
     d_inner_ = shape_.ssm_inner;
     conv_dim_ = 2 * k_heads_ * s_dim_ + d_inner_;
-    if (conv_dim_ != 2 * 16 * 128 + 4096 || conv_dim_ != 8192)
+    if (conv_dim_ != kConvDim)
         throw std::runtime_error("qwen4exp: ssm.conv_kernel shape is not the 8192-wide GDN convolution this port "
                                  "expects");
     if (n_embd_ != shape_.n_embd || n_layer_ != shape_.n_layer)
@@ -953,7 +961,12 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
         idx_run(B, pos, n);
     }
     const size_t part = (size_t) chunk_ * n_head_ * opt_.max_context;
-    const bool use_mask = sparse && n_head_ % n_kv_ == 0 && head_dim_ == 256;
+    // The mask kernel's two shape guards are pinned at load, so they are not re-tested here: read_qwen4_shape
+    // refuses attention.head_count != 16 and attention.head_count_kv != 2 (model/qwen4_layout.hpp, the two
+    // expect() calls right before "attention.key_length"), hence 16 % 2 == 0, and it refuses
+    // attention.key_length != 256, hence head_dim == 256.  Those refusals are the guarantee; this comparison
+    // only needs to know whether the sparse selection ran.
+    const bool use_mask = sparse;
     if (use_mask) {
         Profile::Dev dev(Stage::Sparse, st_, n);
         // The tiled tensor-core kernel is the default.  HYPER_QWEN4_FLASH=0 selects the older

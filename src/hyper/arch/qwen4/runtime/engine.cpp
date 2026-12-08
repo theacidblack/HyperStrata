@@ -6871,7 +6871,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
 // card idle behind it).  This is the same arithmetic, lifted out so a host test pins it and a later change can
 // spread the increments over the workers without changing the answer: one add of 1 per occurrence, same order.
 void count_routed_ids(const int32_t* ids, int rr, int n_expert,
-                      int32_t* count, int32_t* use, float* prompt_use) {
+                      int32_t* count, int64_t* use, float* prompt_use) {
     (void) n_expert;
     for (int i = 0; i < rr; ++i) {
         ++count[(size_t) ids[(size_t) i]];

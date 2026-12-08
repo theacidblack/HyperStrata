@@ -297,10 +297,10 @@ void ple_postops(const float* key, const float* query, const float* value, const
         key, query, value, gamma_key, gamma_query, gamma_conv, keyn, qn, gated, normbuf, ring, ring_rows,
         pos0, hc, e, rows, hist_rows, eps);
     ++g_ple_launches;
-    const size_t total = (size_t) rows * (size_t) hc * (size_t) e;
-    const int threads = 256;
-    const int blocks = (int) ((total + threads - 1) / threads);
-    ple_postops_convadd_kernel<<<blocks, threads, 0, (cudaStream_t) stream>>>(
+    // One thread an output value.  128 threads a block, not 256, so a one-row decode's 8192 values fill 64
+    // blocks on the 46-SM rig instead of 32; every value is independent, so the finer split reorders nothing.
+    const int blocks = ple_postops_conv_blocks(rows, hc, e);
+    ple_postops_convadd_kernel<<<blocks, kPlePostopsThreads, 0, (cudaStream_t) stream>>>(
         r, gated, normbuf, w, ring, ring_rows, pos0, hc, e, taps, dil, rows, hist_rows);
 }
 

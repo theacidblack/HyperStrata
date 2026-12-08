@@ -158,6 +158,17 @@ void ple_postops_normgate(const float* key, const float* query, const float* val
                           const float* gamma_query, float* keyn, float* qn, float* gated, int hc, int e,
                           int rows, float eps, void* stream);
 
+/// The conv+add pass's launch shape, a host constant the kernel and its test share.  One thread an
+/// output value and 128 threads a block, so a one-row decode (hc * e = 8192 values) fills 64 blocks
+/// on the 46-SM rig instead of 32.  Each value is its own (row, stream, channel): the four taps read
+/// the same channel of older rows, so a finer block changes no sum and no order.  The norm+gate half
+/// stays one block a (row, stream) because its RMS sum spans the whole e-wide stream.
+inline constexpr int kPlePostopsThreads = 128;
+inline constexpr int ple_postops_conv_blocks(int rows, int hc, int e) {
+    const long long total = (long long) rows * (long long) hc * (long long) e;
+    return total <= 0 ? 0 : (int) ((total + kPlePostopsThreads - 1) / kPlePostopsThreads);
+}
+
 /// The whole post-GEMM chain for `rows` rows in two launches: the norm+gate half, the norm of `gated`
 /// with gamma_conv, the history gather from `ring`, the dilated conv, silu, the add into `r` and the
 /// ring write.  The ring is read and written by position inside the kernels (slot = p % ring_rows), so

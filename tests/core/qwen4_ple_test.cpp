@@ -417,6 +417,12 @@ void test_block_math() {
 /// prefill chunk width.
 void test_fused_postops() {
     std::printf("PLE fused post-op: two-launch path against the split sequence\n");
+    // The conv+add launch shape.  One row is hc * e = 8192 independent values; the old 256-thread grid
+    // covered them with 32 blocks, so this pins the 128-thread grid that fills the 46-SM rig with 64.
+    check(ple_postops_conv_blocks(1, 4, 2048) == 64, "a one-row conv+add is 64 blocks, not the old 32");
+    check(ple_postops_conv_blocks(1, 4, 2048) > 46, "a one-row conv+add covers the rig's 46 SMs with blocks");
+    check(ple_postops_conv_blocks(8, 4, 2048) == 512, "an eight-row conv+add grows with the rows, one thread a value");
+    check(ple_postops_conv_blocks(0, 4, 2048) == 0, "no rows, no conv+add block");
     const int hc = 4, e = 16, taps = 4, dil = 3, hist = (taps - 1) * dil, ring_rows = 32;
     const size_t hce = (size_t) hc * (size_t) e;
     const int64_t pos0 = 40;  // not a ring multiple: the history gather has to wrap

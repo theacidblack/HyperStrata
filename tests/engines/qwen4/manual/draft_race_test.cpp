@@ -50,6 +50,18 @@ Seen run_once(const Options& o, const std::vector<int32_t>& text, int n) {
     return s;
 }
 
+// The draft guard's arm (HYPER_QWEN4_DRAFT_SYNC=1): a guess skips the drain before its step where that guess's
+// cover() mapped or shrank nothing (runtime/draft_sync.hpp).  The armed arm must give the unarmed run's guesses,
+// probabilities and state.  The environment is read at Engine::open(), so it is set before the run that uses it.
+static void set_draft_guard(bool on) {
+#ifdef _WIN32
+    _putenv_s("HYPER_QWEN4_DRAFT_SYNC", on ? "1" : "");
+#else
+    if (on) setenv("HYPER_QWEN4_DRAFT_SYNC", "1", 1);
+    else unsetenv("HYPER_QWEN4_DRAFT_SYNC");
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -99,9 +111,22 @@ int main(int argc, char** argv) {
                          p ? "same" : "DIFFER", st ? "same" : "DIFFER");
             differ += !(g && p && st);
         }
-        std::fprintf(stderr, "%s: %d of %d runs differ from the first (split '%s')\n", differ ? "FAIL" : "PASS", differ,
-                     runs - 1, o.layer_split.c_str());
-        return differ ? 1 : 0;
+        // The same read and guesses with the guard armed: skipping a drain may not move a guess, a probability or
+        // the state.  A source without the arm (reverted) simply runs the unarmed path again, so it still matches.
+        set_draft_guard(true);
+        const Seen armed = run_once(o, text, n);
+        set_draft_guard(false);
+        const bool ag = armed.guesses == first.guesses;
+        const bool ap = std::memcmp(armed.probs.data(), first.probs.data(), armed.probs.size() * sizeof(float)) == 0;
+        const bool ast = armed.state == first.state;
+        if (armed.draft_calls != first.draft_calls) throw std::runtime_error("the armed run took another read path");
+        std::fprintf(stderr, "armed run (HYPER_QWEN4_DRAFT_SYNC=1): guesses %s, probabilities %s, state %s\n",
+                     ag ? "same" : "DIFFER", ap ? "same" : "DIFFER", ast ? "same" : "DIFFER");
+        const int armed_differ = !(ag && ap && ast);
+        std::fprintf(stderr, "%s: %d of %d runs differ from the first, armed arm %s (split '%s')\n",
+                     (differ || armed_differ) ? "FAIL" : "PASS", differ, runs - 1,
+                     armed_differ ? "DIFFERS" : "same", o.layer_split.c_str());
+        return (differ || armed_differ) ? 1 : 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "ERROR: %s\n", ex.what());
         return 2;

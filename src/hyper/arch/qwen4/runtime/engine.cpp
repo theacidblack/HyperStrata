@@ -1,6 +1,7 @@
 // src/hyper/arch/qwen4/runtime/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
+#include "draft_sync.hpp"
 #include "env_policy.hpp"
 #include "halves_policy.hpp"
 #include "read_policy.hpp"
@@ -1648,8 +1649,10 @@ void Engine::copy_seq(int from, int to) {
 // reserve stays for what is recorded later.  A quarter of the reserve stays free whatever else took VRAM since
 // (mind_vram()).
 void Engine::cover(int64_t end) {
+    cover_moved_ = false;
     kv_reach_ = std::max(kv_reach_, end);
     if (kv_.empty() || end <= kv_rows_) return;
+    cover_moved_ = true;   // past here cover() shrinks the expert cache and/or maps the attention caches
     const int64_t rows = kv_rows_for(end);
     const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
     size_t more = 0, held = arena_.mapped + other_rows();
@@ -4018,6 +4021,10 @@ void Engine::load(const Options& o) {
     // CPU instead (the cache holds it, but the split is the first token's).  What it buys: greedy answers that
     // repeat bit for bit, which is what a test, a benchmark of quality or a comparison with another engine needs.
     freeze_experts_ = freeze_experts_asked_ = std::getenv("HYPER_FREEZE_EXPERTS") != nullptr;
+    // HYPER_QWEN4_DRAFT_SYNC=1 arms the draft guard (runtime/draft_sync.hpp): a guess skips the drain before
+    // draft_step() when that guess's cover() mapped or shrank nothing.  Unset or any other value is the path that
+    // shipped: one drain a guess, before the step, whatever cover() did.
+    if (const char* v = std::getenv("HYPER_QWEN4_DRAFT_SYNC")) draft_sync_guard_ = v[0] == '1' && v[1] == '\0';
     if (freeze_experts_)
         std::fprintf(stderr, "hyper: the experts' split is frozen for the engine's whole run "
                              "(HYPER_FREEZE_EXPERTS): greedy answers are a function of the request alone, "
@@ -9062,7 +9069,14 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
         return i < block_n_ ? h_block_[i].token : 0;
     }
     cover(pos_ + i + 1);
-    ck(cudaStreamSynchronize(cs(st_)), "draft");
+    // Two full drains a guess: this one, and the one after likeliest() that puts the guess on the host.  This one
+    // is cover()'s: cover() maps the attention caches' rows at a kKvGrow boundary and may shrink the expert cache
+    // for the VRAM, and a cache may not map or shrink under work in flight.  The verify pass that built the window
+    // already called cover(pos + n), so during the draft chain cover() usually has nothing to map and nothing to
+    // shrink; then the drain orders nothing and may be skipped.  HYPER_QWEN4_DRAFT_SYNC=1 arms that skip; a cover()
+    // that moved something, or any read in flight, still drains.  Unset is the one-drain-a-guess path.
+    if (!draft_pre_drain_skippable(draft_sync_guard_, cover_moved_, read_active_))
+        ck(cudaStreamSynchronize(cs(st_)), "draft");
     draft_step(token, i);
     // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
     // where the block is unsure, four times what the block takes.

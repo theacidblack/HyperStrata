@@ -2214,6 +2214,15 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
       ${_hyper_gpu_include_directories})
     target_compile_definitions(hyper_${_arch} PRIVATE
       HYPER_DEV_ENV_CUDA=1 HYPER_Q6K_EXPERTS=1 HYPER_GDN_MMA=1 HYPER_NVFP4=1)
+    # The Qwen4 unit's chunked GDN prefill (kernels/gdn_mma.cu) sits behind this
+    # compile guard, and ARCHITECTURE.md documents the prefill as using it by
+    # default with HYPER_GDN_MMA=0 as the control arm.  Without the guard the call
+    # sites in kernels.cu compile out, so the documented path never existed in
+    # this build and a prompt read ran the row-at-a-time chain instead.  Scoped to
+    # this arch: the other three do not define it and their behaviour is unchanged.
+    if(_arch STREQUAL "qwen4")
+      target_compile_definitions(hyper_qwen4 PRIVATE HYPER_GDN_MMA_KERNELS=1)
+    endif()
     if(MSVC)
       # /bigobj is an MSVC object flag. Passed bare to nvcc it is read as a second
       # input file, which fails the compile phase. Route it per language.

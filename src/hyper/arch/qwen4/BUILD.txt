@@ -15,7 +15,10 @@ attention/qwen4_qsa.cpp
 runtime/dev_log.cpp
 runtime/dev_env.cpp
 runtime/dev_steps.cpp
+runtime/net_load/classes.cpp
+runtime/net_load/report.cpp
 experts/cpu_experts.cpp
+experts/brain/heat_map.cpp
 cache/spill.cpp
 vision/vision.cpp
 platform/gpu_lane.cpp

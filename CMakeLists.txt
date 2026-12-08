@@ -495,6 +495,14 @@ if(HYPER_BUILD_TESTS)
   hyper_add_suite_test(dev_log_test tests/core/dev_log_test.cpp src/hyper/arch/qwen4/runtime/dev_log.cpp)
   target_include_directories(dev_log_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)
 
+  # the net-load class table: one row a memory class, tier sums, floors, names (no GPU, no model)
+  hyper_add_suite_test(net_load_classes_test tests/core/net_load_classes_test.cpp src/hyper/arch/qwen4/runtime/net_load/classes.cpp)
+  target_include_directories(net_load_classes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+
+  # the net-load report: exact line and detail text, MiB flooring, (tier, name) order (no GPU, no model)
+  hyper_add_suite_test(net_load_report_test tests/core/net_load_report_test.cpp src/hyper/arch/qwen4/runtime/net_load/classes.cpp src/hyper/arch/qwen4/runtime/net_load/report.cpp)
+  target_include_directories(net_load_report_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+
   # HYPER_WINDOW_HALVES: the value decides, and an arch's refusal is final (the halves bug)
   hyper_add_suite_test(halves_policy_test tests/core/halves_policy_test.cpp)
   target_include_directories(halves_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)

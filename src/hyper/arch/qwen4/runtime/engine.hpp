@@ -768,9 +768,25 @@ protected:
     template <class F>
     void* record(F&& work);
     void moe_rows(Layer& L, int il, int n);
-    void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false);
+    /// `dst`/`own`: the read's lookahead copies into an explicit staging slice and leaves the single-buffer
+    /// bookkeeping alone (own = false); every other caller keeps the buffer stage_base() names.
+    void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false,
+               uint8_t* dst = nullptr, bool own = true);
     /// Waits for the thread the ahead staging runs on, so its fill, its copies and its bookkeeping are done.
     void stage_join();
+    /// The prompt read's lookahead: while a layer runs, the next layer's uncached experts are copied into the
+    /// slice that layer will use.  stage_read_start() queues the first layer, stage_read_next() joins the copy
+    /// the layer about to run was given and queues the one after it.  Both are no-ops unless the read found a
+    /// second slice, so a card with one slice keeps the single-buffer path exactly as it was.
+    void stage_read_start(int il, int n);
+    void stage_read_next(int il, int next_il, int n);
+    void stage_read_queue(int il, int slot, int n);
+    void stage_read_join();
+    /// The base of staging slice `slot`: 0 is the widened buffer, 1.. the read's extra slices (stage_more_).
+    uint8_t* stage_slot_base(int slot) const;
+    /// The upload-done and last-read events of the read's slices; created when the slices are, freed after them.
+    void stage_events_make(int slots);
+    void stage_events_free();
     void mind_memory();
     void follow(int written);
     void follow_loop();
@@ -1132,6 +1148,17 @@ protected:
     bool phase_shrunk_ = false;                   ///< a prompt read's shrink_cache() (--phase-swap) is out
     size_t stage_cut_ = 0;                        ///< what the cache gave up for it, which it takes back
     int stage_turn_ = 0;
+    // The prompt read's lookahead.  `read_lookahead_` is true only when the read found a second free slice, so
+    // the copy is pipelined; with one slice every hook below is inert and the read stages as it always did.
+    bool read_lookahead_ = false;
+    std::thread read_stage_th_;                   ///< the copy of the layer the read is about to run
+    int read_stage_il_ = -1;                      ///< that layer, and the slice it is copied into
+    int read_stage_slot_ = -1;
+    std::vector<void*> ev_slot_;                  ///< per slice: its upload out of the pinned buffers is done
+    std::vector<void*> ev_slot_free_;             ///< per slice: its last staged round has been read
+    // stage() fills one pair of pinned buffers; the read's copy and a re-staged round may run at once, so the
+    // fill is serialized here.  It is held only on this engine's thread(s), never across a join.
+    std::mutex stage_io_m_;
     // HYPER_SPLIT_MOE=1: of the experts outside VRAM that a decode call routes to, this share is copied to VRAM
     // and computed there beside the CPU's.  Off: the call is what it was (moe()).
     bool split_moe_ = false;          // set in load() from the env, read once

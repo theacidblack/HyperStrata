@@ -1160,6 +1160,8 @@ Engine::~Engine() {
     }
     if (swap_st_) cudaStreamSynchronize(cs(swap_st_));
     stage_join();
+    stage_read_join();
+    stage_events_free();
     if (up_) cudaStreamSynchronize(cs(up_));
     if (rs_) cudaStreamSynchronize(cs(rs_));
     if (st_) cudaStreamSynchronize(cs(st_));
@@ -3369,6 +3371,9 @@ void Engine::plan_ahead(Layer& L, int il) {
 // it because the copy ran on up_.  This moves no bytes between families; it moves when they travel.
 void Engine::prefetch_moe_layer(int il, int n) {
     if (il < 0 || il >= (int) layers_.size() || !mmq_) return;
+    // The grouped read drives its own lookahead (stage_read_*); a second copy here would overwrite the layer's
+    // own slice before moe_rows() reads it.  Outside that read, this is the single-buffer prefetch it always was.
+    if (read_lookahead_) return;
     Layer& L = layers_[(size_t) il];
     if (!L.moe || !batched(L, n)) return;
     if (!(opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_))) return;
@@ -3380,12 +3385,16 @@ void Engine::prefetch_moe_layer(int il, int n) {
         stagers_ = std::make_unique<Workers>(stage_ab_ ? stage_fill_threads(workers_ ? workers_->threads() : 8) : 4);
     stage_ids_.assign(L.ahead.begin(), L.ahead.end());
     const int il_now = il;
-    stage_th_ = std::thread([this, il_now] {
+    const int slot_now = stage_set_;
+    stage_th_ = std::thread([this, il_now, slot_now] {
         cudaSetDevice(device_);
         const Layer& L2 = layers_[(size_t) il_now];
         ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "expert staging");
         stage(L2, stage_ids_.data(), (int) stage_ids_.size(), up_, true);
         ck(cudaEventRecord((cudaEvent_t) ev_ahead_, cs(up_)), "expert staging");
+        // a slice's own event, so moe_rows() can order its read without looking at which path staged it
+        if (slot_now >= 0 && slot_now < (int) ev_slot_.size())
+            ck(cudaEventRecord((cudaEvent_t) ev_slot_[(size_t) slot_now], cs(up_)), "expert staging");
         staged_ = stage_ids_;
         staged_il_ = il_now;
     });
@@ -6668,13 +6677,95 @@ void Engine::stage_join() {
     if (stage_th_.joinable()) stage_th_.join();
 }
 
+// The read's slices, in order: 0 is the buffer widen_stage() grew; 1.. are the extra slices read() mapped.
+uint8_t* Engine::stage_slot_base(int slot) const {
+    if (slot <= 0) return stage_;
+    return stage_more_[(size_t) slot - 1];
+}
+
+void Engine::stage_read_join() {
+    if (read_stage_th_.joinable()) read_stage_th_.join();
+    read_stage_il_ = -1;
+    read_stage_slot_ = -1;
+}
+
+// Queue the copy of `il` into its slice.  The caller has written the slice's il and expert list, so the call
+// that runs before the copy lands finds them; the copy itself waits only on the slice's last reader, so it
+// overlaps whatever the card is already doing on st_ and completes before the layer's own launch needs it.
+void Engine::stage_read_queue(int il, int slot, int n) {
+    if (slot < 0 || slot >= (int) ev_slot_free_.size()) return;
+    Layer& L = layers_[(size_t) il];
+    if (!L.moe || !batched(L, n) || all_cached()) return;
+    plan_ahead(L, il);
+    if (L.ahead.empty()) return;
+    if (slot >= 0 && slot < (int) stage_set_il_.size()) {
+        if (stage_set_il_[(size_t) slot] == il && stage_set_ahead_[(size_t) slot] == L.ahead) return;  // there already
+        stage_set_ahead_[(size_t) slot] = L.ahead;
+        stage_set_il_[(size_t) slot] = il;
+    }
+    std::vector<int32_t> ids(L.ahead.begin(), L.ahead.end());
+    read_stage_il_ = il;
+    read_stage_slot_ = slot;
+    read_stage_th_ = std::thread([this, il, slot, ids] {
+        cudaSetDevice(device_);   // a thread starts on card 0
+        ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_slot_free_[(size_t) slot]), "expert staging");
+        stage(layers_[(size_t) il], ids.data(), (int) ids.size(), up_, true, stage_slot_base(slot), false);
+        ck(cudaEventRecord((cudaEvent_t) ev_slot_[(size_t) slot], cs(up_)), "expert staging");
+    });
+}
+
+// The read's first layer, before the turn loop: its copy runs now and is joined at the first stage_read_next().
+void Engine::stage_read_start(int il, int n) {
+    if (!read_lookahead_ || il < 0 || il >= (int) layers_.size()) return;
+    stage_read_queue(il, stage_layer(il), n);
+}
+
+// The layer about to run has its copy in flight from the layer before; join it so its host bookkeeping is
+// visible, then queue the layer after so its copy runs under this one.  A copy still short of the layer's
+// launch is waited for by moe_rows() on its slice's event, never here.
+void Engine::stage_read_next(int il, int next_il, int n) {
+    if (!read_lookahead_) return;
+    stage_read_join();
+    if (next_il < 0 || next_il >= (int) layers_.size()) return;
+    stage_read_queue(next_il, stage_layer(next_il), n);
+}
+
+void Engine::stage_events_make(int slots) {
+    stage_events_free();
+    if (slots < 2) return;
+    ev_slot_.assign((size_t) slots, nullptr);
+    ev_slot_free_.assign((size_t) slots, nullptr);
+    for (int s = 0; s < slots; ++s) {
+        ck(cudaEventCreateWithFlags((cudaEvent_t*) &ev_slot_[(size_t) s], cudaEventDisableTiming), "expert staging");
+        ck(cudaEventCreateWithFlags((cudaEvent_t*) &ev_slot_free_[(size_t) s], cudaEventDisableTiming),
+           "expert staging");
+        // a slice never used yet is free, and waiting on a recorded event costs nothing
+        ck(cudaEventRecord((cudaEvent_t) ev_slot_[(size_t) s], cs(st_)), "expert staging");
+        ck(cudaEventRecord((cudaEvent_t) ev_slot_free_[(size_t) s], cs(st_)), "expert staging");
+    }
+}
+
+void Engine::stage_events_free() {
+    for (void* e : ev_slot_) if (e) cudaEventDestroy((cudaEvent_t) e);
+    for (void* e : ev_slot_free_) if (e) cudaEventDestroy((cudaEvent_t) e);
+    ev_slot_.clear();
+    ev_slot_free_.clear();
+}
+
 // m experts from the mapped file into the staging buffer: gate and up of each back to back from the start, the
 // downs after them.  The two pinned buffers take turns, so the workers fill one while the other uploads.  `alone`:
 // stagers_ fill them, while the workers compute experts.
-void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone) {
-    // whatever the buffer (or the read's slice of it) held, it holds other experts now
-    if (stage_set_ >= 0 && stage_set_ < (int) stage_set_il_.size()) stage_set_il_[(size_t) stage_set_] = -1;
-    staged_il_ = -1;
+void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone, uint8_t* dst,
+                   bool own) {
+    // one pair of pinned buffers: the read's lookahead and a round re-staged by a call must not fill them at once
+    std::lock_guard<std::mutex> io(stage_io_m_);
+    uint8_t* const base = dst ? dst : stage_base();
+    // whatever the buffer (or the read's slice of it) held, it holds other experts now.  A lookahead copy into
+    // its own slice leaves the single-buffer bookkeeping to the thread that owns that slice.
+    if (own) {
+        if (stage_set_ >= 0 && stage_set_ < (int) stage_set_il_.size()) stage_set_il_[(size_t) stage_set_] = -1;
+        staged_il_ = -1;
+    }
     const int il = (int) (&L - layers_.data());
     const size_t step = L.gu_step, down_at = pad((size_t) m * step);
     const int per = std::max(1, (int) (chunk_bytes_ / (step + L.d_bytes)));
@@ -6721,14 +6812,14 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
             }
         };
         (alone ? *stagers_ : *workers_).run((int) c, copy);
-        ck(cudaMemcpyAsync(stage_base() + (size_t) j0 * step, h, c * step, cudaMemcpyHostToDevice, cs(stream)),
+        ck(cudaMemcpyAsync(base + (size_t) j0 * step, h, c * step, cudaMemcpyHostToDevice, cs(stream)),
            "expert staging");
-        ck(cudaMemcpyAsync(stage_base() + down_at + (size_t) j0 * L.d_bytes, h + c * step, c * L.d_bytes,
+        ck(cudaMemcpyAsync(base + down_at + (size_t) j0 * L.d_bytes, h + c * step, c * L.d_bytes,
                            cudaMemcpyHostToDevice, cs(stream)),
            "expert staging");
         ck(cudaEventRecord(left, cs(stream)), "expert staging");
     }
-    ck(cudaMemsetAsync(stage_base() + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
+    ck(cudaMemsetAsync(base + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
 }
 
 // A MoE layer for a prompt batch: the experts on the GPU, by llama.cpp's MMQ.  A row is a token and one
@@ -6795,7 +6886,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // A slice of the staging area a grouped read keeps for this physical layer holds its experts from its earlier
     // application; the single buffer holds them from the call before.  A later round is this call's only if it
     // routes to the same experts, and waiting to see means nothing is copied ahead meanwhile.
-    const bool set_ok = stage_set_ >= 0 && stage_set_ < (int) stage_set_il_.size();
+    const bool set_ok = read_lookahead_ && stage_set_ >= 0 && stage_set_ < (int) stage_set_il_.size();
     stage_join();   // the layer before's fill is done before its experts are compared or the buffer is reused
     const int held_il = set_ok ? stage_set_il_[(size_t) stage_set_] : staged_il_;
     const std::vector<int32_t>& held = set_ok ? stage_set_ahead_[(size_t) stage_set_] : staged_;
@@ -6808,12 +6899,15 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         // while ~3 GB is copied out of the mapping.
         stage_ids_.assign(L.ahead.begin(), L.ahead.begin() + n_ahead);
         const int il_now = il;
-        stage_th_ = std::thread([this, il_now] {
+        const int slot_now = stage_set_;
+        stage_th_ = std::thread([this, il_now, slot_now] {
             cudaSetDevice(device_);
             const Layer& L2 = layers_[(size_t) il_now];
             ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "expert staging");
             stage(L2, stage_ids_.data(), (int) stage_ids_.size(), up_);
             ck(cudaEventRecord((cudaEvent_t) ev_ahead_, cs(up_)), "expert staging");
+            if (slot_now >= 0 && slot_now < (int) ev_slot_.size())
+                ck(cudaEventRecord((cudaEvent_t) ev_slot_[(size_t) slot_now], cs(up_)), "expert staging");
         });
     }
     const Clock::time_point t0 = Clock::now();
@@ -7099,16 +7193,22 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 
         // The round the buffer holds goes first and is not copied.  If it holds none of this call's, the experts
         // that go ahead are copied last, so the next call finds them.  The order does not change a round's launches.
+        // A lookahead slice's list is its own (held); the single buffer's is staged_.
+        const std::vector<int32_t>& keep_set = set_ok ? held : staged_;
         int kept = -1;
         for (int r = 0; r < n_round && mine && kept < 0; ++r) {
             const auto first = group_.begin() + round_[(size_t) r], last = group_.begin() + round_[(size_t) r + 1];
-            if ((size_t) (last - first) == staged_.size() && std::equal(first, last, staged_.begin())) kept = r;
+            if ((size_t) (last - first) == keep_set.size() && std::equal(first, last, keep_set.begin())) kept = r;
         }
         const int from = mine && kept < 0 ? 1 : 0;
         holds = early ? 0 : kept;
-        // The set prefetch_moe_layer() put here was copied on up_, not st_: order it before the launch that reads
-        // it.  A set the call before left is already ordered, and a completed event costs nothing.
-        if (mine) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ahead_, 0), "expert staging");
+        // The set staged ahead was copied on up_, not st_: order it before the launch that reads it.  A lookahead
+        // copy is ordered by its slice's own event; the single buffer's by ev_ahead_.  A set the call before left
+        // is already ordered, and a completed event costs nothing.
+        if (mine && set_ok && stage_set_ >= 0 && stage_set_ < (int) ev_slot_.size())
+            ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_slot_[(size_t) stage_set_], 0), "expert staging");
+        else if (mine)
+            ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ahead_, 0), "expert staging");
         // the cached experts above are launched; the staged rounds need this thread's buffer and copies now
         stage_join();
         for (int turn = 0; turn < n_round; ++turn) {
@@ -7156,6 +7256,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             if (guard) scale_rows(dx_, n_embd_, n_embd_, rows, d_place + r0, hf_ + r0, false, st_);
         }
         ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
+        // the slice's last staged round is read: the read may copy the next layer into it
+        if (set_ok && stage_set_ >= 0 && stage_set_ < (int) ev_slot_free_.size())
+            ck(cudaEventRecord((cudaEvent_t) ev_slot_free_[(size_t) stage_set_], cs(st_)), "expert staging");
     };
     if (n_cpu == 0) {
         card();
@@ -8099,7 +8202,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     stage_moved_ = 0;
     stage_seen_.assign(layers_.size(), 0);
     stage_calls_ = stage_groups_ = 0;
-    if (stage_layers() > 1 && slice > 0) {
+    // the groups path is the only one that sets up (and restores) the staging slices, so decide before them
+    const char* const host_residual = std::getenv("HYPER_PREFILL_HOST_RESIDUAL");
+    const bool forced_host = host_residual != nullptr && host_residual[0] != '0';
+    const bool grouped_read = prefill_uses_groups(carry_rows(), streams(), n_calls, forced_host);
+    if (grouped_read && stage_layers() > 1 && slice > 0) {
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
         const size_t keep = size_t(std::max(reserve_mib_, 0)) << 20;
@@ -8116,26 +8223,19 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         };
         take(free_b);
-        if ((int) stage_more_.size() < want && arena_.mapped > 0) {
-            // the expert cache lends the rest, as widen_stage() lends the buffer: its least-used experts go, and at
-            // least a quarter of the cache as it was at the read's start (and 256 MiB) stays resident.
-            const size_t floor = std::max(arena_.mapped / 4, (size_t) 256 << 20);
-            if (arena_.mapped > floor) {
-                const size_t missing = (size_t) (want - (int) stage_more_.size()) * slice;
-                const size_t lend = std::min(missing, arena_.mapped - floor);
-                const size_t had = arena_.mapped;
-                shrink_cache(lend);
-                stage_lent = had - arena_.mapped;
-                if (stage_lent > 0) {
-                    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-                    take(free_b);
-                }
-            }
-        }
+        // The lookahead is bounded by the free VRAM the card already has: the extra slice is never borrowed from
+        // the expert cache, so making room for it can evict no more of the cache than the single widened buffer
+        // already did.  A card with no free slice keeps one slice and the read's sequential staging.
         if (!stage_more_.empty()) {
             stage_set_il_.assign(stage_more_.size() + 1, -1);
             stage_set_ahead_.assign(stage_more_.size() + 1, {});
             staged_il_ = -1;
+            stage_events_make((int) stage_more_.size() + 1);
+            read_lookahead_ = true;
+            if (const char* v = std::getenv("HYPER_STAGE_LOOKAHEAD")) {
+                // the same-binary control arm: 0 keeps today's sequential staging on a card that has the slices
+                if (std::atoi(v) == 0) read_lookahead_ = false;
+            }
         }
     }
     const auto stage_restore = [&] {
@@ -8143,6 +8243,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             const char* v = std::getenv("HYPER_STAGE_INFO");
             return v && v[0] == '1';
         }();
+        // the read's copy, then its slice events, before the slices themselves go
+        stage_read_join();
+        if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
+        stage_events_free();
+        read_lookahead_ = false;
         stage_set_ = -1;
         stage_at_ = nullptr;
         if (!stage_more_.empty()) {
@@ -8202,8 +8307,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         stage_set_ahead_.clear();
     };
     turn = share_to(hi_);
-    if (pos_ + n > opt_.max_context)
+    if (pos_ + n > opt_.max_context) {
+        stage_restore();   // nothing ran: give back the slices and their events
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+    }
 
     // ---- a family that carries rows between layer runs: any number of calls in a group ----
     // A group is as many calls as its parts fit in VRAM, each call a part of r_'s size (its token rows then its
@@ -8214,9 +8321,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // four-stream residual would otherwise cross PCIe twice every layer (32.2 GB for a 12k read).  The control arm
     // HYPER_PREFILL_HOST_RESIDUAL keeps the old host path for a same-binary A/B.  Families with one stream and
     // carry_rows() == 0 keep the read they had.
-    const char* const host_residual = std::getenv("HYPER_PREFILL_HOST_RESIDUAL");
-    const bool forced_host = host_residual != nullptr && host_residual[0] != '0';
-    if (prefill_uses_groups(carry_rows(), streams(), n_calls, forced_host)) {
+    if (grouped_read) {
         ck(cudaStreamSynchronize(cs(st_)), "read");
         if (n_swap_ > 0) follow(0);
         const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
@@ -8312,6 +8417,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             int step = 0;
             for (int c0 = 0; c0 < n_calls; c0 += g) {
                 const int c1 = std::min(n_calls, c0 + g);
+                // the group restarts the layers: queue the first layer's copy now, and join it at the first turn
+                if (read_lookahead_) stage_read_start(lo_, calls_[(size_t) c0].m);
                 for (int c = c0; c < c1; ++c) {   // the group's rows, token rows only
                     const Call& call = calls_[(size_t) c];
                     float* dst = stage_arena ? stage_arena + (size_t) (c - c0) * part : r0;
@@ -8348,6 +8455,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         stage_set_ = key >= 0 && key < (int) stage_set_il_.size() ? key : -1;
                         stage_at_ = stage_set_ > 0 ? stage_more_[(size_t) stage_set_ - 1] : nullptr;
                     }
+                    // Join this layer's copy (it ran under the layer before) and ask for the next layer's now,
+                    // so its copy runs under this one.  A draft turn runs no layer of its own, so it is not queued.
+                    if (read_lookahead_)
+                        stage_read_next(il, k + 1 < runs ? next_layer(il) : -1, calls_[(size_t) c0].m);
                     for (int c = c0; c < c1; ++c) {
                         const Call& call = calls_[(size_t) c];
                         float* rows = stage_arena ? stage_arena + (size_t) (c - c0) * part : r0;

@@ -84,6 +84,11 @@ protected:
     void assign_scratch() override;
     int widest() const override;
     int streams() const override { return 4; }
+    /// A prompt read may keep a second staging slice, so the layer after the one running can be copied while it
+    /// computes (stage_read_*).  The read takes the extra slice from free VRAM only; if the card has none, the
+    /// ring stays one slice and the read stages exactly as it did.
+    int stage_layers() const override { return 2; }
+    int stage_layer(int il) const override { return il % 2; }
     /// The halves path is not exact for this arch.  A window's two halves go through the layers from two host threads
     /// at once, and the order the launches reach the stream decides when each half's gated delta state is written; the
     /// state a guess window keeps then depends on timing, and the token after it repeats a word ("one one short

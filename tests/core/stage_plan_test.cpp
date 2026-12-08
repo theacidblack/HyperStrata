@@ -23,6 +23,9 @@ namespace {
 using hyper::test::check;
 using hyper::test::check_eq;
 using hyper::StagePiece;
+using hyper::StageLookaheadStep;
+using hyper::stage_lookahead_depth;
+using hyper::stage_lookahead_step;
 using hyper::stage_fill_threads;
 using hyper::stage_keeps;
 using hyper::stage_pieces;
@@ -117,6 +120,34 @@ int main() {
     check(stage_keeps(true, 5, 5, false, false, 1.0, 100.0), "a router inside half the copy's time keeps it");
     check(!stage_keeps(true, 5, 5, false, false, 60.0, 100.0), "a router slower than half the copy's time does not");
     check(stage_keeps(true, 5, 5, false, true, 60.0, 100.0), "a frozen answer keeps what the first token saw");
+
+    // 5. The read's lookahead: one layer for each free slice beyond the running layer's, never more.
+    check_eq(stage_lookahead_depth(1, 3), 0, "one slice stages no layer ahead");
+    check_eq(stage_lookahead_depth(2, 3), 1, "two slices stage one layer ahead");
+    check_eq(stage_lookahead_depth(3, 3), 2, "three slices stage two layers ahead");
+    check_eq(stage_lookahead_depth(4, 1), 1, "the requested depth caps the slices'");
+    check_eq(stage_lookahead_depth(3, 0), 0, "a depth of zero never looks ahead");
+
+    // ...and the step schedule: layer k queues k+1 into (k+1)%slots, and waits for the read of the layer that
+    // last used that slice (k+1-slots), whose event the read recorded at an earlier step.  No slice is queued
+    // twice inside one ring of slots, so a copy never lands on a slice still being read.
+    for (int slots : {2, 3, 4}) {
+        bool cycles = true, ordered = true, distinct = true;
+        for (int step = 0; step < 8; ++step) {
+            const StageLookaheadStep s = stage_lookahead_step(step, 8, slots);
+            if (s.next < 0 || s.slot < 0) continue;
+            cycles = cycles && s.layer == step && s.next == step + 1 && s.slot == (step + 1) % slots;
+            const int last_reader = s.next - slots;
+            ordered = ordered && s.wait_step == (last_reader >= 0 ? last_reader : -1) && s.wait_step < step;
+            for (int back = 1; back < slots; ++back) {
+                const StageLookaheadStep p = stage_lookahead_step(step - back, 8, slots);
+                distinct = distinct && (p.slot < 0 || p.slot != s.slot);
+            }
+        }
+        check(cycles, "a step queues the next layer into the next slice");
+        check(ordered, "a copy waits only on a read the earlier steps already recorded");
+        check(distinct, "no two copies inside one ring of slices share a slice");
+    }
 
     return hyper::test::report("stage_plan_test");
 }

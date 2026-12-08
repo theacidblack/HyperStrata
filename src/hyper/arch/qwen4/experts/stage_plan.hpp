@@ -61,4 +61,29 @@ inline bool stage_keeps(bool ahead, int held_il, int il, bool same_set, bool fre
     return ahead && held_il == il && (same_set || (freeze ? true : 2 * route_ms < ahead_ms));
 }
 
+/// How many layers ahead a read may stage: one for each free staging slice beyond the buffer the layer under
+/// way holds.  A card that found no second slice keeps 0, and the read stages as it always did.  The lookahead
+/// never asks for more slices than `want`; the read's own slice budget is the ceiling.
+inline int stage_lookahead_depth(int slices, int want) {
+    if (slices < 2 || want < 1) return 0;
+    return want <= slices - 1 ? want : slices - 1;
+}
+
+/// One step of the read's lookahead: the layer the step runs, the layer whose copy it queues (`next`), the
+/// slice that copy uses (`slot`), and the last step whose read of that slice must have recorded its free event
+/// before the copy starts (`wait_step`; -1 when the slice has never been used, so there is nothing to wait on).
+/// Slots cycle `next % slots`, so a slice is reused only after the step that read it `slots` steps back.
+struct StageLookaheadStep {
+    int layer, next, slot, wait_step;
+};
+
+inline StageLookaheadStep stage_lookahead_step(int step, int layers, int slots) {
+    StageLookaheadStep s{step, -1, -1, -1};
+    if (step < 0 || slots < 2 || step + 1 >= layers) return s;
+    s.next = step + 1;
+    s.slot = s.next % slots;
+    s.wait_step = s.next - slots >= 0 ? s.next - slots : -1;
+    return s;
+}
+
 }  // namespace hyper

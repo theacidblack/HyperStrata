@@ -242,6 +242,11 @@ def repeated_cycle(ids, period=LOOP_CYCLE_PERIOD, repeats=LOOP_CYCLE_REPEATS, le
         if span > n:
             continue                                # a longer period needs an even longer tail
         start = n - span
+        # A cycle of period p lines the tail up with itself: the last ids equal the ids p back, which is
+        # the last term of the final check below (k = n-1 and k = n-2).  Reading those two pairs first
+        # skips almost every period on a tail that does not cycle and cannot change what is returned.
+        if n >= p + 2 and (ids[n - 1] != ids[n - 1 - p] or ids[n - 2] != ids[n - 2 - p]):
+            continue
         if all(ids[start + i] == ids[start] for i in range(1, p)):
             continue                                # one token repeated: repeat_stop_tokens' job
         short = next((q for q in range(2, int(p ** 0.5) + 1) if p % q == 0

@@ -1,0 +1,130 @@
+// src/hyper/arch/qwen4/cache/kv_host/page_table.hpp - the host KV tier's residency bookkeeping.
+//
+// The KV has three physical tiers: VRAM (a small hot slab of slots), host RAM (authoritative for a
+// block that is not in the slab) and NVMe (last resort, only for blocks that will not be used soon).
+// A block that has never been seen is Missing.  This class tracks where each block lives and owns
+// the VRAM slot pool.  It answers the two questions a later copy stage acts on, and nothing else:
+// which selected blocks are already hot, and which slot an absent one may claim.  It never copies,
+// never touches a device and never allocates after construction.
+//
+// The block -> Res state is the authority.  A slot pool entry is the VRAM detail of that state: a
+// block is a VRAM hit only when its Res is Vram AND a slot holds it.  A block in Ram is a host hit;
+// one in Nvme is a cold hit; a Missing block is a miss.
+//
+// The dangerous answers are these, so the rules below are the whole point of the type:
+//   - a block this call has touched is never handed out as a victim;
+//   - an eviction is deterministic, so the same state always picks the same slot;
+//   - a selection larger than the slab still reports every block, counting the ones it could not
+//     place as overflow, so the caller reads them from host directly and never gets a wrong answer.
+//
+// The replacement policy is CLOCK with a recorded epoch: a slot's ref bit buys exactly one pass
+// (end_call clears it), and among evictable slots the oldest epoch wins, ties by slot index.
+#ifndef KV_HOST_PAGE_TABLE_HPP
+#define KV_HOST_PAGE_TABLE_HPP
+
+#include <vector>
+
+namespace hyper {
+namespace kv_host {
+
+// Where a block's authoritative bytes live.
+enum class Res { Vram = 0, Ram = 1, Nvme = 2, Missing = 3 };
+
+// One VRAM hot-slab slot and the logical block it currently holds.
+struct Slot {
+    int block = -1;                // logical block id, -1 = empty slot
+    unsigned long long epoch = 0;  // the call number it was last touched
+    bool ref = false;              // CLOCK reference bit: set on use, cleared when given a second chance
+};
+
+// Per-block residency state, indexed by dense block id.
+struct BlockState {
+    Res res = Res::Missing;
+    int slot = -1;                 // VRAM slot index while resident in the slab, else -1
+    unsigned long long epoch = 0;  // the call number it was last touched
+    unsigned int visits = 0;       // how many calls have touched it
+};
+
+class PageTable {
+public:
+    // slots: how many blocks the VRAM hot slab holds (>= 1).  max_blocks: the dense block id space
+    // (ids in [0, max_blocks)).  All memory is taken here and never again.
+    PageTable(int slots, int max_blocks);
+
+    void reset();
+
+    // The blocks this call selected (from QSA).  Scores each distinct block by where it lives and
+    // records its epoch.  Returns the VRAM hits (Res::Vram and held in a slot).  A block in Ram is a
+    // host hit, one in Nvme a cold hit, a Missing one a miss.  Absent blocks are NOT loaded here; a
+    // later stage copies them.  Duplicate ids count once, and a second call with the same epoch does
+    // not recount.
+    int begin_call(const int* blocks, int n, unsigned long long epoch);
+
+    // For a miss, claim a VRAM slot for this block: returns the slot index, or -1 when the slab is
+    // full AND every slot is in use this call (caller then counts an overflow and reads from host
+    // directly, never a wrong answer).  Never evicts a block marked in use this call.  This does NOT
+    // change the block's Res: the caller copies the bytes and then calls set_residence(Vram).  An
+    // evicted block loses its slab copy, so its Res falls back to Ram (host bytes still exist).
+    int claim(int block, unsigned long long epoch);
+
+    // Mark a block's resident slot as in use this call (so CLOCK cannot evict it).
+    void mark_in_use(int block);
+
+    // End of call: clear in-use marks, apply the CLOCK second chance (a slot whose ref bit is set has
+    // it cleared; a slot whose ref bit is clear becomes evictable, oldest epoch first).
+    void end_call();
+
+    // Host-side residency, independent of the VRAM slot pool.
+    Res residence(int block) const;       // Res::Missing when the id is out of range
+    void set_residence(int block, Res r); // the caller moves a block after a copy; out of range is a no-op
+
+    bool resident(int block) const;  // holds a VRAM slot (any Res); the caller sets Res::Vram after the copy
+    int slot_of(int block) const;    // -1 when it holds no slot
+    int block_at(int slot) const;    // -1 when empty or out of range
+
+    int hits() const;       // Res::Vram in a slot
+    int host_hits() const;  // Res::Ram
+    int cold_hits() const;  // Res::Nvme
+    int misses() const;     // Res::Missing
+    int evictions() const;
+    int overflow() const;
+    int slots() const;
+    int max_blocks() const;
+    int occupied() const;   // slots currently holding a block
+
+    // Deterministic victim choice for the next eviction: lowest (epoch, then slot index).
+    // Never returns an in-use slot; returns -1 when none is evictable.
+    int victim() const;
+
+private:
+    int slots_;
+    int max_blocks_;
+    int occupied_;
+    std::vector<BlockState> block_;
+    std::vector<Slot> slot_;
+    std::vector<unsigned char> in_use_;  // this call's pins, kept out of Slot to keep Slot as declared
+    int hits_;
+    int host_hits_;
+    int cold_hits_;
+    int misses_;
+    int evictions_;
+    int overflow_;
+    unsigned long long began_epoch_;
+    bool begun_;
+};
+
+// Pure policy, no state change: what a block becomes when it is pushed down a tier.
+// Vram -> Ram, Ram -> Nvme, Nvme -> Nvme (idempotent).  Missing has nothing to demote and stays.
+inline Res next_demotion(Res r) {
+    switch (r) {
+        case Res::Vram: return Res::Ram;
+        case Res::Ram: return Res::Nvme;
+        case Res::Nvme: return Res::Nvme;
+        default: return Res::Missing;
+    }
+}
+
+}  // namespace kv_host
+}  // namespace hyper
+
+#endif  // KV_HOST_PAGE_TABLE_HPP

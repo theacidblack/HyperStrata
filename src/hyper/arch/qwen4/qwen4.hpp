@@ -132,6 +132,8 @@ protected:
 
     const char* output_norm_name() const override { return "output_hc_norm.weight"; }
     int output_norm_width() const override { return n_embd_ * 4; }
+    /// The census's PLE row: the bounded row cache only, 0 when no table is open.  Never the mapping.
+    size_t net_ple_cache_bytes() const override { return ple_on_ ? ple_.cache_bytes() : 0; }
 
 private:
     using Engine::draft_rows;   ///< the base's no-argument vocabulary width beside this unit's row writer

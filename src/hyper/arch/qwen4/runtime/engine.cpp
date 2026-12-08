@@ -3,6 +3,7 @@
 #include "engine.hpp"
 #include "draft_sync.hpp"
 #include "env_policy.hpp"
+#include "runtime/net_load/report.hpp"
 #include "halves_policy.hpp"
 #include "read_policy.hpp"
 #include "router_ahead.hpp"
@@ -4448,6 +4449,43 @@ void Engine::load(const Options& o) {
         pre_thread_ = std::thread([this] { prefetch_loop(); });
         pre_ready_ = true;
     }
+    // The census, once, after every class is sized: this is the one-shot site (CENSUS-MAP.md (a)).
+    // One std::string, no card, no clock; the detail flag is read here and never again.
+    net_detail_ = std::getenv("HYPER_NETLOAD_DETAIL") != nullptr;
+    census_classes();
+    std::fprintf(stderr, "%s\n", net_load::Report().line(net_load_).c_str());
+}
+
+// The census: one row a memory class, from the member each class maps to (CENSUS-MAP.md).  A class
+// with no owner member yet keeps its row at 0 - a zero row is honest, an absent row is not.  O(classes):
+// twenty add() calls, no allocation, no card, no clock; it runs at load and once an answer, never a token.
+// Tier and reclaimable follow the census: Dense/GlobalDense/SharedExpert/MtpWeights are must-residencies,
+// the routed experts, KV, indexer halves, staging and PLE row cache are reclaimable, and every class with
+// no engine owner (Vision, Tokenizer, Process, PageCache, CudaContext, PinnedHost) is reported, not guessed.
+void Engine::census_classes() {
+    net_load_.n = 0;
+    net_load_.add(net_load::ClassId::Dense, net_load::Tier::Vram, dense_bytes_, false);
+    net_load_.add(net_load::ClassId::GlobalDense, net_load::Tier::Vram, 0, false);        // no owner field yet (census): inside dense_bytes_
+    net_load_.add(net_load::ClassId::RoutedExpert, net_load::Tier::Vram, exp_at_, true);  // the resident arena
+    net_load_.add(net_load::ClassId::SharedExpert, net_load::Tier::Vram, 0, false);       // no owner field yet (census): inside dense_bytes_
+    net_load_.add(net_load::ClassId::Ple, net_load::Tier::Nvme, net_ple_cache_bytes(), true);  // row cache only, never the mapping
+    unsigned long long kv_mapped = 0;
+    for (const Kv& k : kv_) kv_mapped += k.mapped;   // what cover() has mapped now, not the reservation
+    net_load_.add(net_load::ClassId::KvMain, net_load::Tier::Vram, kv_mapped, true);
+    net_load_.add(net_load::ClassId::KvIndexerRaw, net_load::Tier::Vram, 0, true);        // no owner field yet (census)
+    net_load_.add(net_load::ClassId::KvIndexerPooled, net_load::Tier::Vram, 0, true);     // no owner field yet (census)
+    net_load_.add(net_load::ClassId::KvDraft, net_load::Tier::Vram, 0, true);             // no owner field yet (census): in kv_
+    net_load_.add(net_load::ClassId::MtpWeights, net_load::Tier::Vram, 0, false);         // no owner field yet (census): inside dense_bytes_
+    net_load_.add(net_load::ClassId::Vision, net_load::Tier::Ram, 0, true);               // no owner field yet (census): main.cpp owns it
+    net_load_.add(net_load::ClassId::GdnState, net_load::Tier::Vram, state_n_ * sizeof(float), false);
+    net_load_.add(net_load::ClassId::Scratch, net_load::Tier::Vram, scratch_at_ * sizeof(float), false);
+    net_load_.add(net_load::ClassId::Staging, net_load::Tier::Vram, stage_bytes_, true);
+    net_load_.add(net_load::ClassId::ExpertStaging, net_load::Tier::Vram, 0, true);       // same buffer as Staging (census)
+    net_load_.add(net_load::ClassId::CudaContext, net_load::Tier::Vram, 0, false);        // no owner field yet (census): the driver owns it
+    net_load_.add(net_load::ClassId::PinnedHost, net_load::Tier::Ram, 0, false);          // no owner field yet (census): host_allocs_ keeps pointers, not bytes
+    net_load_.add(net_load::ClassId::PageCache, net_load::Tier::Ram, 0, true);            // no owner field yet (census): the OS owns it
+    net_load_.add(net_load::ClassId::Process, net_load::Tier::Ram, 0, false);             // no owner field yet (census): no RSS query
+    net_load_.add(net_load::ClassId::Tokenizer, net_load::Tier::Ram, 0, true);            // no owner field yet (census): the server owns it
 }
 
 void Engine::load_drafter() {
@@ -5430,6 +5468,11 @@ void Engine::adapt_half() {
 }
 
 void Engine::trim() {
+    // The answer-end census (CENSUS-MAP.md (b)): taken at the top, before the per-request buffers
+    // are freed, so it reflects what the answer held.  The detail block is opt-in; the branch is
+    // one bool a request and no string is built unless the arm is set.
+    census_classes();
+    if (net_detail_) std::fprintf(stderr, "%s\n", net_load::Report().detail(net_load_).c_str());
     adapt_half();                 // every card, with its own stats: a split's cards each tune their own policy
     hint_.reset();                // a request boundary: the partner ring does not cross requests
     relock();   // first: under Linux the pages dropped below must not be locked

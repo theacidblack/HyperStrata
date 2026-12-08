@@ -21,6 +21,7 @@
 #include "core/expert_prefetch.hpp"
 #include "kernels/mmq.hpp"
 #include "kernels/kernels.hpp"
+#include "runtime/net_load/classes.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -676,6 +677,13 @@ protected:
     void refresh_partners();
     /// The load line: how many resident slots came from hot and how many from used, and the weights.
     void report_rating() const;
+    /// Fill net_load_ with one row a memory class, from the member the census maps.  O(classes):
+    /// twenty add() calls, no allocation, no card, no clock.  A class with no owner keeps a 0 row.
+    void census_classes();
+    /// The PLE row cache's held bytes.  The 10.73 GiB table is a read-only mapping, never
+    /// residency (AGENTS.md section 3): only cache_bytes() may be counted, and it is Nvme/evictable.
+    /// The base engine has no table, so 0; Qwen4 overrides it (Hunk 4).
+    virtual size_t net_ple_cache_bytes() const { return 0; }
     /// A 64-bit FNV-1a of what save_profile() would write, so an unchanged session writes nothing.
     uint64_t profile_sum() const;
     /// The buffers that hold a row a token, and pos(), moved `by` rows on (back, when negative): a call for one
@@ -1059,6 +1067,10 @@ protected:
     size_t live_at_ = 0;         ///< written tokens since write_live_heat() last wrote the map's feed
     int full_cached_ = 0;        ///< the cache as load() filled it: its experts and their bytes
     size_t full_bytes_ = 0;
+    /// The census: one row a memory class the engine holds, filled at load and once an answer.
+    hyper::net_load::Table net_load_;
+    /// HYPER_NETLOAD_DETAIL set at load: the answer-end report prints the detail block too.
+    bool net_detail_ = false;
     // The plan fill_expert_cache() gets from net_load::plan_memory(): the RAM expert pool load() builds when the
     // operator named no --ram-experts-mib (-1: none, the mapping path), and the lookahead depth it turns on.
     int64_t policy_ram_pool_mib_ = -1;

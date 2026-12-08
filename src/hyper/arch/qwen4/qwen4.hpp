@@ -28,6 +28,8 @@
 //   save_card_rows()       a session's KV rows and each attention layer's raw and pooled indexer rows.
 //   load_card_rows()       the same in reverse; a state saved before the indexer rows existed is refused by
 //                          its row stride.
+//   sees()/reads_picture_rows()/read_axes()  --images answers: a prompt's picture rows are read by read(), and
+//                          their three-axis rotary positions are built once for the whole read.
 //   output_norm_name()     "output_hc_norm.weight": the final norm is four streams wide, not n_embd.
 //   output_norm_width()    4 * n_embd; output_rows() reads its first n_embd lanes.
 //   layer_head()/layer_tail()/output_rows()  the trunk's read, write and final norm.
@@ -50,6 +52,7 @@
 #include "ple/qwen4_ple.hpp"
 #include "attention/qwen4_qsa.hpp"
 #include "model/qwen4_replay.hpp"
+#include "vision/qwen4_mrope.hpp"
 
 namespace hyper {
 
@@ -72,6 +75,14 @@ public:
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
+    /// This architecture reads pictures: --mmproj loads the qwen3vl_merger encoder that vision_registry.hpp
+    /// names, and a prompt's picture rows are read by read() like text.  Qwen3.6's contract (qwen35.hpp:20-22)
+    /// for the same kind of row set the same encoder writes.
+    bool sees() const override { return true; }
+    bool reads_picture_rows() const override { return true; }
+    /// Every row's position on the three rotary axes, once for the whole read, from the grid the encoder
+    /// reported (t on the first axis, the line on the second, the column on the third: llama.cpp's mtmd rule).
+    void read_axes(int64_t pos, int n) override;
 
 protected:
     void load_geometry() override;
@@ -143,6 +154,9 @@ private:
     void gdn(Block& B, int n);
     void attn(Block& B, int64_t pos, int n);
     void attn_store(Block& B, int64_t pos, int n);
+    /// The same store with the call's rotary positions already built (turns()): `first` is the position the
+    /// call's first row turns at, `axes` its rows' three axis values on the card, or null for text alone.
+    void attn_store(Block& B, int64_t pos, int n, const int32_t* axes, int64_t first);
     /// Queues the PLE pages of a whole prompt read before its first batch: the pool faults them while the
     /// earlier batches compute, so the first token does not wait on the table.  No copy, advisory only.
     void read_ids(const int32_t* tokens, int n) override;
@@ -157,6 +171,18 @@ private:
     /// The per-layer embedding for `n` rows from pos_: gather rows (head-slowest), key/value, the grouped
     /// norm, the gate, the conv and the add into r_ (block 1 only).
     void ple_apply(int n);
+    /// A row's rotary position on the three axes, from llama.cpp's mtmd rule (qwen4::mrope_axes).
+    void turn_of(int64_t row, int32_t* thw) const;
+    /// The sequence's pictures as the host rule's spans; rebuilt when images() changes the list.
+    void mrope_rebuild() const;
+    /// A call's positions from row `pos`: null for text alone, else the map on the card that covers the call.
+    const int32_t* turns(int64_t pos, int n, int64_t* first);
+    /// The position a recorded launch turns a row at (Engine::turn): the first axis.
+    int64_t turn(int64_t row) const override;
+    /// The id the PLE n-gram hashes at a row: a picture's row hashes as the image token the prompt stood it in
+    /// for, because main's take_pictures() writes those ids below zero and a negative id hashes a row the model
+    /// never saw.
+    int32_t ple_id(int64_t row, int32_t tok) const;
     /// The QSA indexer for an attention layer: store the raw keys, pool the blocks that complete in this call,
     /// score every complete block and select per row.  Fills the mask used by attn() above 2048 tokens.
     void idx_run(Block& B, int64_t pos, int n);
@@ -277,6 +303,21 @@ private:
     int ple_hist_owner_ = -1;       ///< the bound sequence whose history is on the card
     uint64_t ple_bytes_before_ = 0;
     uint64_t ple_tokens_ = 0;
+
+    // The rotary positions of a read's rows, three axis values each: built once for the whole read (read_axes())
+    // and pointed into by every call and every layer.  Text alone builds nothing and uploads nothing.
+    int sections_ = 32;            ///< 11+11+10+0: the sum ggml's IMROPE takes, not the first section
+    int32_t* axes_ = nullptr;      ///< read_rows_ * 3 int32 on the card
+    size_t axes_rows_ = 0;         ///< the rows axes_ was sized for
+    std::vector<int32_t> h_axes_;  ///< the same rows on the host, filled once a read
+    int64_t axes_pos_ = -1;        ///< the call axes_ holds: its first row, its rows, the list it was made for
+    int axes_n_ = 0;
+    uint64_t axes_set_ = 0;
+    int64_t axes_read_pos_ = -1;   ///< the read-wide map in axes_: its first row
+    int axes_read_n_ = 0;          ///< its rows; 0: none
+    uint64_t axes_read_set_ = 0;   ///< the pictures it was made for (images_set_)
+    mutable std::vector<qwen4::MropeSpan> mrope_im_;  ///< images_ as the host rule's spans
+    mutable uint64_t mrope_set_ = ~0ull;              ///< the images_set_ mrope_im_ was built for
 
     // The profile's read snapshot: the engine's counters at the read's first layer, so the last layer can hand
     // the whole read's delta in.  Written only while the profile is armed.

@@ -134,6 +134,12 @@ void Qwen4::load_geometry() {
                                  "trunk blocks");
     theta_scale_ = std::pow(shape_.freq_base, -2.f / (float) n_rot_);
     attn_scale_ = 1.f / std::sqrt((float) head_dim_);
+    // ggml's IMROPE gives rotary pair j the axis (j % sections) % 3, and `sections` is the SUM of
+    // rope.dimension_sections, 11+11+10+0 = 32, not the first one.  Qwen3.6 sets the same sum (qwen35.cpp,
+    // "covered").  With 11 the axis would cycle every 11 pairs and a picture's line and column would turn at
+    // the wrong angles.
+    sections_ = 0;
+    for (int sec : shape_.rope_sections) sections_ += sec;
     // the architecture puts no limit on a SwiGLU's inputs
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
     clamp_shexp_ = clamp_exp_;
@@ -453,6 +459,14 @@ void Qwen4::alloc_caches() {
         std::fprintf(stderr, "hyper: qwen4exp: indexer cache layer %d: %.1f MiB (%lld raw + %lld pooled), %s\n",
                      il, (double) lay.total_bytes / (1024.0 * 1024.0), (long long) lay.raw_bytes,
                      (long long) lay.pooled_bytes, qwen4::qsa_cache_fmt_name(qopt_.idx_fmt));
+    }
+    // A picture's rows turn at the grid's positions: three axis values a row on the card, and the host twin.
+    // Text alone never uploads one.  The buffer is 12 bytes a read row, 1.5 MiB at the shipped context.  The
+    // guard keeps a later alloc_caches() (a second sequence's, or a re-bound one) from allocating it twice.
+    if (h_axes_.size() < (size_t) read_rows_ * 3) h_axes_.resize((size_t) read_rows_ * 3);
+    if (axes_rows_ < (size_t) read_rows_) {
+        axes_ = (int32_t*) dmalloc((size_t) read_rows_ * 3 * sizeof(int32_t), "a read's rotary positions");
+        axes_rows_ = (size_t) read_rows_;
     }
 }
 
@@ -893,10 +907,105 @@ void Qwen4::gdn(Block& B, int n) {
     lin(B.wo, gated_, ao_, n);
 }
 
+// A row's rotary position on the three axes, as llama.cpp's mtmd counts a picture: text has the same value on
+// all three and counts up past the positions the pictures before it did not take; a picture's rows share the
+// position the picture starts at on the first axis and add their line and column on the other two.
+void Qwen4::mrope_rebuild() const {
+    if (mrope_set_ == images_set_) return;
+    mrope_im_.clear();
+    mrope_im_.reserve(images_.size());
+    for (const Image& im : images_) mrope_im_.push_back({im.at, im.n, std::max(1, im.nx)});
+    mrope_set_ = images_set_;
+}
+
+void Qwen4::turn_of(int64_t row, int32_t* thw) const {
+    mrope_rebuild();
+    qwen4::mrope_axes(mrope_im_.data(), (int) mrope_im_.size(), row, thw);
+}
+
+int64_t Qwen4::turn(int64_t row) const {
+    int32_t thw[3];
+    turn_of(row, thw);
+    return thw[0];
+}
+
+// A read's rows, pictures among them: every row's position on the three axes, built once and uploaded once, so
+// each call of each layer only points into it.  A read without a picture's row uploads nothing and leaves the
+// call path exactly as it was.
+void Qwen4::read_axes(int64_t pos, int n) {
+    const bool pictures = std::any_of(images_.begin(), images_.end(), [&](const Image& im) {
+        return im.at < pos + n && im.at + im.n > pos;
+    });
+    if (!pictures) return;
+    if (n > read_rows_) throw std::logic_error("read_axes: a read's rotary positions overflow their buffer");
+    if (h_axes_.size() < (size_t) n * 3) h_axes_.resize((size_t) n * 3);
+    for (int t = 0; t < n; ++t) turn_of(pos + t, h_axes_.data() + (size_t) t * 3);
+    // the launches that read the positions of the call before this one have to be through
+    ck(cudaStreamSynchronize(cs(st_)), "rotary positions");
+    // a plain copy: the source is pageable and rewritten by the next call, so no staged async copy of it
+    ck(cudaMemcpy(axes_, h_axes_.data(), (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice),
+       "rotary positions");
+    // the map is also the call cache, so turns() finds the window whole; any rebuild elsewhere moves
+    // axes_pos_/axes_n_ off the window, and a stale axes_ is never taken for it
+    axes_pos_ = pos;
+    axes_n_ = n;
+    axes_set_ = images_set_;
+    axes_read_pos_ = pos;
+    axes_read_n_ = n;
+    axes_read_set_ = images_set_;
+}
+
+// The rotary positions of n rows from row `pos`.  Rows of text alone count up from *first, and the result is
+// null.  With a picture's rows among them the result is the positions of each row on the three axes, on the card.
+const int32_t* Qwen4::turns(int64_t pos, int n, int64_t* first) {
+    // A read primed the whole window (read_axes()): every call of every layer only points into it, with no
+    // rebuild and no synchronise.  The call cache must still hold that map; a later eval() that rebuilt it
+    // leaves axes_pos_ or axes_n_ off the window.
+    if (axes_read_n_ > 0 && axes_read_set_ == images_set_ && axes_pos_ == axes_read_pos_ &&
+        axes_n_ == axes_read_n_ && pos >= axes_read_pos_ && pos + n <= axes_read_pos_ + axes_read_n_) {
+        const int32_t* a = axes_ + (size_t) (pos - axes_read_pos_) * 3;
+        *first = h_axes_[(size_t) (pos - axes_read_pos_) * 3];
+        return a;
+    }
+    int32_t thw[3];
+    turn_of(pos, thw);
+    *first = thw[0];
+    const bool pictures = std::any_of(images_.begin(), images_.end(), [&](const Image& im) {
+        return im.at < pos + n && im.at + im.n > pos;
+    });
+    if (!pictures) return nullptr;
+    if (axes_pos_ != pos || axes_n_ != n || axes_set_ != images_set_) {
+        if (h_axes_.size() < (size_t) n * 3) h_axes_.resize((size_t) n * 3);
+        for (int t = 0; t < n; ++t) turn_of(pos + t, h_axes_.data() + (size_t) t * 3);
+        // the launches that read the positions of the call before this one have to be through
+        ck(cudaStreamSynchronize(cs(st_)), "rotary positions");
+        ck(cudaMemcpy(axes_, h_axes_.data(), (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice),
+           "rotary positions");
+        axes_pos_ = pos;
+        axes_n_ = n;
+        axes_set_ = images_set_;
+    }
+    return axes_;
+}
+
+// The id the PLE n-gram hashes at a row.  A picture's rows carry negative ids (main's take_pictures()), and the
+// hash must see the image token they stand in for: that is also what makes a picture cheap here, because every
+// interior row of one picture then names the same 16 table rows.
+int32_t Qwen4::ple_id(int64_t row, int32_t tok) const {
+    if (tok >= 0 || images_.empty()) return tok;
+    return qwen4::ple_token_for(tok, image_at(row) != nullptr, shape_.ple_image);
+}
+
 // The full attention block: per-head RMS norm of width 256, partial RoPE on 64, GQA 16/2, scale 1/16, and the
 // sigmoid of the interleaved per-head gate on the output.  Below 2051 positions QSA selects the whole causal
 // prefix, so this dense path is exact there (R-A-ARCH.md 3.4).
 void Qwen4::attn_store(Block& B, int64_t pos, int n) {
+    int64_t first;
+    const int32_t* axes = turns(pos, n, &first);
+    attn_store(B, pos, n, axes, first);
+}
+
+void Qwen4::attn_store(Block& B, int64_t pos, int n, const int32_t* axes, int64_t first) {
     // A recorded launch reads the rows' place from the card (at_), so a replayed graph stores at the token it is
     // replayed for and not at the one it was recorded at.
     const long long* at = recording_ ? at_ : nullptr;
@@ -906,8 +1015,8 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n) {
     // into the cache, once, with no pass over v_ of its own.  The stores see the same floats either way, so
     // q4_0, q8_0 and fp16 all keep their own layout.
     const int vrot = opt_.kv_rotate ? head_dim_ : 0;
-    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, pos, n, rms_eps_, st_,
-                   nullptr, nullptr, 0, at, opt_.kv_rotate);
+    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
+                   nullptr, axes, sections_, at, opt_.kv_rotate);
     lin(B.wv, xn_, v_, n, xq_);
     const int kv = n_kv_ * head_dim_;
     if (opt_.kv_format == KvFmt::kQ8_0) {
@@ -939,12 +1048,16 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
     // A recorded launch reads every position from the card (at_), never from the host's pos: the graph is replayed
     // for the tokens that follow and a baked-in position would store and attend at the wrong row.
     const long long* at = recording_ ? at_ : nullptr;
+    // A picture's rows turn at the positions of its grid (turns()).  Text alone counts up from pos, so first ==
+    // pos and axes is null, and every launch below reads exactly the numbers it read before.
+    int64_t first = pos;
+    const int32_t* axes = turns(pos, n, &first);
     {
         Profile::Dev dev(Stage::AttnStore, st_, n);
         lin(B.wq, xn_, qg_, n, xq_);
-        head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, pos, n,
-                       rms_eps_, st_, nullptr, nullptr, 0, at, opt_.kv_rotate);
-        attn_store(B, pos, n);
+        head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n,
+                       rms_eps_, st_, nullptr, axes, sections_, at, opt_.kv_rotate);
+        attn_store(B, pos, n, axes, first);
     }
     // The indexer runs after the rows are stored: its raw keys are the same input's projection, and a block
     // pools four rows that this call may have just written.  Below 2048 tokens the selection is the whole
@@ -1454,6 +1567,18 @@ void Qwen4::read_ids(const int32_t* tokens, int n) {
     // gather still reads itself and never changes an answer.
     const bool timing = qwen4::profile_gate(std::getenv("HYPER_QWEN4_PROFILE"));
     const auto t0 = std::chrono::steady_clock::now();
+    // A picture's rows carry negative ids (main's take_pictures()); the PLE hashes the image token they stand in
+    // for, so the pages queued here are the pages ple_apply() will ask for at layer 1.  The copy is made only when
+    // a picture meets this read, and it is ids, never rows: one int a token.
+    std::vector<int32_t> ids;
+    const int32_t* src = tokens;
+    if (std::any_of(images_.begin(), images_.end(), [&](const Image& im) {
+            return im.at < pos_ + n && im.at + im.n > pos_;
+        })) {
+        ids.assign(tokens, tokens + n);
+        for (int r = 0; r < n; ++r) ids[(size_t) r] = ple_id(pos_ + r, ids[(size_t) r]);
+        src = ids.data();
+    }
     // The control arm for a same-binary A/B: 1 hashes every row and builds the page list here, before the
     // first layer, exactly as the prefetch did before the pool took the token ids.  Unset runs the pool.
     const char* inline_env = std::getenv("HYPER_QWEN4_PLE_PREFAULT_INLINE");
@@ -1461,11 +1586,11 @@ void Qwen4::read_ids(const int32_t* tokens, int n) {
         const int nhead = ple_.meta().n_head;
         std::vector<uint32_t> rows((size_t) n * (size_t) nhead);
         for (int r = 0; r < n; ++r)
-            ple_.rows_for_context(tokens[r], r >= 1 ? tokens[r - 1] : -1, r >= 2 ? tokens[r - 2] : -1,
+            ple_.rows_for_context(src[r], r >= 1 ? src[r - 1] : -1, r >= 2 ? src[r - 2] : -1,
                                   rows.data() + (size_t) r * (size_t) nhead);
         ple_.prefault_async(rows.data(), (size_t) n * (size_t) nhead);
     } else {
-        ple_.prefault_tokens_async(tokens, (size_t) n);
+        ple_.prefault_tokens_async(src, (size_t) n);
     }
     if (timing) {
         const double ms =
@@ -1592,7 +1717,7 @@ void Qwen4::ple_apply(int n) {
     int m = std::min(kChunk, n);
     rows.resize((size_t) m * (size_t) nhead);
     for (int r = 0; r < m; ++r) {
-        const int32_t tok = tok_[t0 + r];
+        const int32_t tok = ple_id(p0 + t0 + r, tok_[t0 + r]);
         ple_.rows_for_context(tok, p1, p2, rows.data() + (size_t) r * (size_t) nhead);
         p2 = p1;
         p1 = tok;
@@ -1622,7 +1747,7 @@ void Qwen4::ple_apply(int n) {
             Profile::Cpu g(Stage::PleGather, n);
             next_rows.resize((size_t) m2 * (size_t) nhead);
             for (int r = 0; r < m2; ++r) {
-                const int32_t tok = tok_[t1 + r];
+                const int32_t tok = ple_id(p0 + t1 + r, tok_[t1 + r]);
                 ple_.rows_for_context(tok, p1, p2, next_rows.data() + (size_t) r * (size_t) nhead);
                 p2 = p1;
                 p1 = tok;
@@ -1660,7 +1785,7 @@ void Qwen4::ple_apply(int n) {
                                    cudaMemcpyDeviceToDevice, cs(st_)),
                    "ple ring out");
                 R.tag[slot_r] = p0 + t;
-                R.tok[slot_r] = tok_[t];
+                R.tok[slot_r] = ple_id(p0 + t, tok_[t]);
             }
         } else {
             lin(B.ple_key, emb_dev, ple_key_, m);
@@ -1679,7 +1804,7 @@ void Qwen4::ple_apply(int n) {
                 const int64_t p = p0 + t0 + i;
                 const size_t sl = (size_t) (p % kPleRingRows);
                 R.tag[sl] = p;
-                R.tok[sl] = tok_[t0 + i];
+                R.tok[sl] = ple_id(p0 + t0 + i, tok_[t0 + i]);
             }
         }
         if (m2 == 0) break;

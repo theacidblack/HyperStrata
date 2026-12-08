@@ -3,6 +3,7 @@
 #include "kernels/kernels.hpp"
 #include "kernels/fwht.hpp"
 #include "core/gpu_tier.hpp"
+#include "experts/qwen4_row_table.hpp"
 #include "kernels/dp4a.hpp"
 #ifdef HYPER_GDN_MMA_KERNELS
 #include "gdn_mma.hpp"
@@ -2491,6 +2492,50 @@ void geglu(const float* gate, const float* up, float* out, int n, void* stream) 
 void geglu_rows(const float* gate_up, float* out, int n, int rows, void* stream, const ExpertScales* scales) {
     geglu_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(gate_up, out, n,
                                                                         scales ? *scales : ExpertScales{});
+}
+
+// A prompt batch's row table on the card: one block an expert, its places split over the block in increasing
+// order.  A thread's first row is the sum of the counts of the threads before it, so the rows come out in the
+// host builder's order (experts/qwen4_row_table.hpp) without a host pass and without a copy back.
+__global__ void moe_rows_table_kernel(const int32_t* __restrict__ ids, const float* __restrict__ wts, int rr, int n_used,
+                                     const int32_t* __restrict__ first, const float* __restrict__ down,
+                                     int32_t* __restrict__ tok, int32_t* __restrict__ place, int32_t* __restrict__ ex) {
+    const int e = (int) blockIdx.x;
+    const int chunk = (rr + (int) blockDim.x - 1) / (int) blockDim.x;
+    const int i0 = (int) threadIdx.x * chunk, i1 = i0 + chunk < rr ? i0 + chunk : rr;
+    const float sc = down ? down[e] : 1.f;
+    __shared__ int hits[256];
+    int n = 0;
+    for (int i = i0; i < i1; ++i) n += ids[i] == e;
+    hits[threadIdx.x] = n;
+    __syncthreads();
+    int row = first[e];
+    for (int t = 0; t < (int) threadIdx.x; ++t) row += hits[t];
+    for (int i = i0; i < i1; ++i) {
+        if (ids[i] != e) continue;
+        const hyper::qwen4::RowEntry r = hyper::qwen4::row_entry(ids, wts, i, n_used, sc);
+        tok[row] = r.tok;
+        place[row] = r.place;
+        ex[row] = r.e;
+        ++row;
+    }
+}
+
+// The weights stay in place order: the down GEMM scatters its rows by place and the down sum reads w by place.
+__global__ void moe_rows_weights_kernel(const int32_t* __restrict__ ids, const float* __restrict__ wts, int rr,
+                                       int n_used, const float* __restrict__ down, float* __restrict__ w) {
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= rr) return;
+    const int e = ids[i];
+    w[i] = hyper::qwen4::row_entry(ids, wts, i, n_used, down ? down[e] : 1.f).w;
+}
+
+void moe_rows_table(const int32_t* ids, const float* wts, int rr, int n_used, int n_expert, const int32_t* first,
+                    const float* down, int32_t* tok, int32_t* place, float* w, int32_t* ex, void* stream) {
+    if (rr <= 0 || n_expert <= 0) return;
+    if (n_expert > 1024) throw std::invalid_argument("moe_rows_table: more than 1024 experts");
+    moe_rows_table_kernel<<<n_expert, 256, 0, cs(stream)>>>(ids, wts, rr, n_used, first, down, tok, place, ex);
+    moe_rows_weights_kernel<<<grid(rr, 256), 256, 0, cs(stream)>>>(ids, wts, rr, n_used, down, w);
 }
 
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,

@@ -1093,6 +1093,8 @@ protected:
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...
     int32_t *d_ex_ = nullptr, *h_ex_ = nullptr;   ///< a prompt batch's rows' experts (ExpertScales), in VRAM and pinned
+    int32_t* d_first_ = nullptr;                  ///< the card's row table: each expert's first row (moe_rows_table())
+    int32_t* h_first_ = nullptr;                  ///< pinned: that table, so its copy does not stage through the driver
     int32_t* d_ids_ = nullptr;                    ///< a batch's experts and weights when it routes on the card
     float* d_wts_ = nullptr;
     int32_t* h_ids_ = nullptr;                    ///< pinned: the experts, back from the card

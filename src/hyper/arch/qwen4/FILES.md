@@ -90,13 +90,14 @@ forwarding stub.
 | `qwen4_gdn.cu` | 21,820 | the fused GDN step |
 | `qwen4_gdn.hpp` | 5,504 | its declarations |
 
-## experts/ (7)
+## experts/ (8)
 
 | file | bytes | role |
 | --- | ---: | --- |
 | `cpu_experts.cpp` | 25,072 | routed experts on the CPU from GGUF bytes |
 | `cpu_experts.hpp` | 6,861 | its declarations |
 | `expert_hint.hpp` | 18,869 | which experts are used together, and which follow which |
+| `qwen4_row_table.hpp` | 2,304 | one rule for a prompt batch's MoE row table, host builder and card builder alike |
 | `stage_copy.hpp` | 4,114 | non-overlapping copies into upload-only buffers |
 | `stage_plan.hpp` | 3,681 | the staging path's host decisions, apart from its DMA |
 | `qwen4_shexp.cu` | 9,577 | the shared-expert kernel |
@@ -238,7 +239,7 @@ forwarding stub.
 | `vision/` | 1 | 0 |
 | total | 16 | 19 |
 
-## Tests, benches and tools (18)
+## Tests, benches and tools (19)
 
 | path | bytes | role |
 | --- | ---: | --- |
@@ -248,6 +249,7 @@ forwarding stub.
 | `tests/engines/qwen4/model/qwen4_kv_fmt_test.cu` | 18,966 | live: `qwen4_kv_fmt_test` |
 | `tests/engines/qwen4/model/qwen4_metadata_test.cpp` | 9,238 | live: `qwen4_meta_test` |
 | `tests/engines/qwen4/model/qwen4_route_card_test.cpp` | 8,491 | live: `qwen4_qwen4_route_card_test` |
+| `tests/engines/qwen4/model/qwen4_row_table_test.cpp` | 13,151 | live: `qwen4_qwen4_row_table_test` |
 | `tests/engines/qwen4/kernels/quant_rows_test.cpp` | 10,738 | live: `qwen4_quant_rows_test` |
 | `tests/engines/qwen4/kernels/mmq_tile_test.cpp` | 2,915 | live: `qwen4_mmq_tile_test` |
 | `tests/engines/qwen4/kernels/iq1s_parity_test.cu` | 7,259 | live: `qwen4_iq1s_parity_test` |

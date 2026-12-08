@@ -6,6 +6,7 @@
 #include "read_policy.hpp"
 #include "experts/stage_copy.hpp"
 #include "experts/stage_plan.hpp"
+#include "experts/qwen4_row_table.hpp"
 
 #include "vision/vision_registry.hpp"
 #include "kernels/mmq.hpp"
@@ -4546,6 +4547,9 @@ void Engine::alloc() {
         iota_ = (int32_t*) dmalloc(rr * sizeof(int32_t), "scratch");
         d_ex_ = (int32_t*) dmalloc(rr * sizeof(int32_t), "scratch");
         h_ex_ = (int32_t*) hmalloc(rr * sizeof(int32_t), "pinned memory");
+        // The card's row table (moe_rows_table()) needs each expert's first row, which the host's plan fixes.
+        d_first_ = (int32_t*) dmalloc((size_t) n_expert_ * sizeof(int32_t), "scratch");
+        h_first_ = (int32_t*) hmalloc((size_t) n_expert_ * sizeof(int32_t), "pinned memory");
         std::vector<int32_t> ramp(rr);
         std::iota(ramp.begin(), ramp.end(), 0);
         ck(cudaMemcpy(iota_, ramp.data(), rr * sizeof(int32_t), cudaMemcpyHostToDevice), "scratch");
@@ -6754,8 +6758,16 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // Routed on the card, a batch hands the host its picks: the host took longer to route a batch of 1,024 tokens
     // than the card took for its experts.
     const bool on_card = route_card(il, n, d_ids_, d_wts_);
+    // A prompt read whose router already ran on the card builds its row table there (moe_rows_table()).
+    // Then the weights never leave d_wts_ and no row comes back: the host keeps the ids alone, because the
+    // partner table learns from every token's picked set and the cache counters count them, and it keeps the
+    // plan (which experts are cached and in which order).  A layer the CPU also serves (spare, so n_cpu > 0) or a
+    // window's few tokens (n <= 16) keeps the whole host table: the CPU's entries carry a place and a weight only
+    // the host loop knows, and moe()/moe_card() already own the small-call routing.
+    const bool tab_card = on_card && n > 16 && !spare;
     if (on_card) {
-        copy2(d_ids_, h_ids_, rr, d_wts_, w, rr, st_);
+        copy2(d_ids_, h_ids_, rr, nullptr, nullptr, 0, st_);
+        if (!tab_card) copy2(d_wts_, w, rr, nullptr, nullptr, 0, st_);
         if (spare) copy2(xn_, h_x_, n * n_embd_, nullptr, nullptr, 0, st_);
     } else if (spare) {
         copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
@@ -6951,23 +6963,42 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const int rg = at;   // the card's rows
     host_.clear();
     const ExpertScales es = expert_scales(L, d_ex_);
-    for (int i = 0; i < rr; ++i) {
-        const size_t e = (size_t) ids_[(size_t) i];
-        if (!L.h_s_down.empty()) w[i] *= L.h_s_down[e];   // NVFP4's down scale goes on the weight (ExpertScales)
-        if (on_cpu_[e]) {   // by token, as cpu_experts() takes them, and nothing of it in the card's sum
-            const float gs = es.gate ? L.h_s_gate[e] : 1.f, us = es.up ? L.h_s_up[e] : 1.f;
-            if (const uint8_t* p = pool_has(il, (int) e))
-                host_.push_back({p, p + L.gu_bytes, p + L.gu2(), w[i], i / n_used_, gs, us});
-            else
-                host_.push_back({L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes,
-                                 w[i], i / n_used_, gs, us});
-            w[i] = 0.f;
-            continue;
+    // The card path's rows are already here: expert e's rows start at first_[e] and are its places in increasing
+    // order, which moe_rows_table() writes from d_ids_/d_wts_ under experts/qwen4_row_table.hpp's rule.
+    // The host loop below is that same rule for the shapes the card cannot serve, and qwen4_row_table_test holds
+    // the two to one another.  first_ is not advanced on the card path: the kernel reads it as the expert's start.
+    if (tab_card) {
+        // first_ is a plain vector, and an async copy from pageable memory stages through the driver and can stop
+        // this thread: the pinned copy rides the stream instead.
+        std::copy(first_.begin(), first_.end(), h_first_);
+        ck(cudaMemcpyAsync(d_first_, h_first_, (size_t) n_expert_ * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+           "expert rows");
+        int32_t* const dtok = tab_;
+        int32_t* const dplace = dtok + cap;
+        float* const dweight = (float*) (dtok + 2 * cap + 3 * (size_t) (n_expert_ + 1));
+        moe_rows_table(d_ids_, d_wts_, rr, n_used_, n_expert_, d_first_,
+                       L.h_s_down.empty() ? nullptr : fp(L.s_down), dtok, dplace, dweight, d_ex_, st_);
+    } else {
+        for (int i = 0; i < rr; ++i) {
+            const size_t e = (size_t) ids_[(size_t) i];
+            if (!L.h_s_down.empty()) w[i] *= L.h_s_down[e];   // NVFP4's down scale goes on the weight (ExpertScales)
+            if (on_cpu_[e]) {   // by token, as cpu_experts() takes them, and nothing of it in the card's sum
+                const float gs = es.gate ? L.h_s_gate[e] : 1.f, us = es.up ? L.h_s_up[e] : 1.f;
+                if (const uint8_t* p = pool_has(il, (int) e))
+                    host_.push_back({p, p + L.gu_bytes, p + L.gu2(), w[i], i / n_used_, gs, us});
+                else
+                    host_.push_back({L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes,
+                                     w[i], i / n_used_, gs, us});
+                w[i] = 0.f;
+                continue;
+            }
+            const int row = first_[e]++;
+            // The same rule the card builder calls: only the row's arrival at first_[e] + its rank is the host's.
+            const qwen4::RowEntry re = qwen4::row_entry(ids_.data(), w, i, n_used_, 1.f);
+            tok[row] = re.tok;
+            place[row] = re.place;
+            h_ex_[row] = re.e;
         }
-        const int row = first_[e]++;
-        tok[row] = i / n_used_;
-        place[row] = i;
-        h_ex_[row] = (int32_t) e;
     }
     for (int r = 0; n_tile == 1 && r < n_round; ++r)
         for (int g = round_[(size_t) r]; g <= round_[(size_t) r + 1]; ++g)
@@ -6983,13 +7014,27 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
         b[n_chan] = at;
     }
-    ck(cudaMemcpyAsync(tab_, h_tab_,
-                       (3 * cap + 3 * (size_t) n_expert_ + 3 + kClasses * cb_row + 2 * n_tile * tile_row * (n_tile > 1)) *
-                           sizeof(int32_t),
-                       cudaMemcpyHostToDevice, cs(st_)),
-       "expert rows");
-    if ((es.gate || es.up) && rg > 0)
-        ck(cudaMemcpyAsync(d_ex_, h_ex_, (size_t) rg * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)), "expert rows");
+    // On the card path only the plan crosses: bounds and rel, then cb and tb.  tok, place, w and the experts were
+    // written by the kernel and are not overwritten with a host copy of them.
+    if (tab_card) {
+        const size_t plan = 2 * (size_t) cap, plan_len = 3 * (size_t) (n_expert_ + 1);
+        const size_t tail = plan + plan_len + (size_t) cap;   // past w: cb and tb
+        const size_t tail_len = (size_t) kClasses * cb_row + 2 * (size_t) n_tile * tile_row * (n_tile > 1);
+        ck(cudaMemcpyAsync(tab_ + plan, h_tab_ + plan, plan_len * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+           "expert rows");
+        if (tail_len > 0)
+            ck(cudaMemcpyAsync(tab_ + tail, h_tab_ + tail, tail_len * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+               "expert rows");
+    } else {
+        ck(cudaMemcpyAsync(tab_, h_tab_,
+                           (3 * cap + 3 * (size_t) n_expert_ + 3 + kClasses * cb_row + 2 * n_tile * tile_row * (n_tile > 1)) *
+                               sizeof(int32_t),
+                           cudaMemcpyHostToDevice, cs(st_)),
+           "expert rows");
+        if ((es.gate || es.up) && rg > 0)
+            ck(cudaMemcpyAsync(d_ex_, h_ex_, (size_t) rg * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+               "expert rows");
+    }
 
     const int rc = bounds[n_cached];   // the rows of the cached experts
     stats_.batch_cached += rc;

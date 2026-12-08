@@ -101,6 +101,13 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
 /// weighted experts added to its row.
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
+/// A prompt batch's MoE row table on the card, from the routing that already ran there: for each expert e, the
+/// places whose id is e are its rows, consecutive from first[e] and in place order; tok/place/ex hold the row's
+/// token, place and expert, and w holds the weight of each place, times the layer's down scale when `down` is not
+/// null.  This is the row layout experts/qwen4_row_table.hpp states, which the host builder of the shapes the card
+/// cannot serve uses too; the two must agree row for row.
+void moe_rows_table(const int32_t* ids, const float* wts, int rr, int n_used, int n_expert, const int32_t* first,
+                    const float* down, int32_t* tok, int32_t* place, float* w, int32_t* ex, void* stream);
 /// acc = x * a, or acc += x * a when `add`.
 void axpy(const float* x, float a, float* acc, int n, bool add, void* stream);
 /// y = x for two runs of 4-byte words, n0 and n1 of them, in one launch.  Pinned host memory is the card's to read

@@ -14,7 +14,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tests_root="$(dirname "$here")"
 dev_root="$(dirname "$tests_root")"
 folders=(core gpu isa arch quality speed overload edge prod)
-compiled=(gpu_lane_test cuda_arch_test lane_occupancy_test kv_footprint_test quant_roundtrip_test numerics_test capacity_guard_test tdr_budget_test hold_quota_test qwen4_profile_test vision_registry_test qwen4_geometry_test qwen4_gdn_math_test qwen4_shexp_test cpu_pin_list_test workers_pipeline_test qwen4_replay_test qwen4_block_batch_test stage_plan_test dev_log_test dev_env_test halves_policy_test dev_steps_test qwen4_prefill_rules_test read_policy_test cache_policy_test env_policy_test net_load_classes_test net_load_report_test)
+compiled=(gpu_lane_test cuda_arch_test lane_occupancy_test kv_footprint_test quant_roundtrip_test numerics_test capacity_guard_test tdr_budget_test hold_quota_test qwen4_profile_test vision_registry_test qwen4_geometry_test qwen4_gdn_math_test qwen4_shexp_test cpu_pin_list_test workers_pipeline_test qwen4_replay_test qwen4_block_batch_test stage_plan_test dev_log_test dev_env_test halves_policy_test dev_steps_test qwen4_prefill_rules_test read_policy_test cache_policy_test env_policy_test net_load_classes_test net_load_report_test heat_map_test expert_tiers_test kv_page_table_test kv_arena_test net_load_schedule_test qwen4_moe_count_parity_test)
 search=(build-check build-check/Release build/Release build build-hyper/Release build-hyper)
 
 list=0

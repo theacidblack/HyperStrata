@@ -37,6 +37,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -6864,6 +6865,21 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
     ck(cudaMemsetAsync(base + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
 }
 
+// Counts the routed expert ids of one call into three per-expert counters.
+// ids: n*n_used_ expert ids. count_/use_/prompt_use_ views start at the layer's first expert.
+// The counts used to be a serial loop on the host behind the router fence (a 17k read runs it 640 times, the
+// card idle behind it).  This is the same arithmetic, lifted out so a host test pins it and a later change can
+// spread the increments over the workers without changing the answer: one add of 1 per occurrence, same order.
+void count_routed_ids(const int32_t* ids, int rr, int n_expert,
+                      int32_t* count, int32_t* use, float* prompt_use) {
+    (void) n_expert;
+    for (int i = 0; i < rr; ++i) {
+        ++count[(size_t) ids[(size_t) i]];
+        ++use[(size_t) ids[(size_t) i]];
+        if (prompt_use != nullptr) prompt_use[(size_t) ids[(size_t) i]] += 1.f;
+    }
+}
+
 // A MoE layer for a prompt batch: the experts on the GPU, by llama.cpp's MMQ.  A row is a token and one
 // of the experts it routes to.  The rows are sorted by expert, the experts of the VRAM cache first; the other
 // experts pass through the staging buffer, as many at a time as it holds.  A full batch starts the copy of
@@ -6979,11 +6995,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                   w + (size_t) t * n_used_, tmp);
     });
     count_.assign((size_t) n_expert_, 0);
-    for (int i = 0; i < rr; ++i) {
-        ++count_[(size_t) ids_[(size_t) i]];
-        ++use_[(size_t) il * n_expert_ + (size_t) ids_[(size_t) i]];
-        if (pool_) prompt_use_[(size_t) il * n_expert_ + (size_t) ids_[(size_t) i]] += 1.f;
-    }
+    count_routed_ids(ids_.data(), rr, n_expert_, count_.data(),
+                     use_.data() + (size_t) il * n_expert_,
+                     pool_ ? prompt_use_.data() + (size_t) il * n_expert_ : nullptr);
     // Phase 2: a read's routed experts per layer, added to recent_ once at the read's end (fold_read()), never here.
     if (read_active_ && read_use_.size() >= (size_t) (il + 1) * n_expert_) {
         uint32_t* r = read_use_.data() + (size_t) il * n_expert_;

@@ -216,6 +216,29 @@ engine must run every GGUF published for it, on every supported lane.
 - Coverage is not claimed from a dispatch table. It needs a load record per type on
   a real lane, and a parity check before the type is called working.
 
+### Wide-compatibility order (2026-12-08, binding)
+
+The engine is a wide-compatibility engine for `qwen4exp`, not a single-file runner.
+It must serve every published quant, every finetune, and a frankenstein (per-tensor
+mixed types) if the loader can run each type; the quant dispatch is never narrowed.
+It must also run custom draft/MTP heads (separate file), and an mmproj vision
+encoder loaded in host RAM and run on CPU, fast enough to be usable. It serves on
+port 8080 as an OpenAI-compatible endpoint for any agentic harness, at any context
+up to what the file declares (131072 shipped, up to 1M). The default preset must
+already be the fast point on the target hardware; flags exist to adjust, never to
+make it fast in the first place.
+
+- A frankenstein is supported when every tensor's type is in the native table; the
+  loader reads per-tensor types, not one trunk type. A type it cannot run is named
+  and refused, never silently converted except the documented BF16 host fallback.
+- Do not bake a value a finetune or frankenstein may legally vary: keep `n_expert`,
+  `n_used`, MTP present/absent, and the per-tensor types read from the GGUF. Bake
+  only the shape this family pins (hidden 2048, 16/2 heads, head_dim 256, conv 8192).
+- Vision is a real feature, not a refusal: the mmproj encoder runs on CPU in RAM,
+  and the picture-row path must be wired so `--images` answers, at speed.
+- The default lab preset carries no memory flags: the auto plan is the fast point.
+
+
 ## 9. Model profile
 
 This engine runs one model shape. It is not generic, and a shape change is a new

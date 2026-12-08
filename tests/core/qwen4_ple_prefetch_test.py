@@ -53,6 +53,13 @@ def main() -> int:
     s.check(draft >= 0, "the loose guess loop is still there")
     s.check(0 <= call < draft, "the prefetch is issued before the block's guesses")
 
+    # The rest of the verify window is queued by the same interface and the same pool; the order and the
+    # bounds are pinned in qwen4_ple_guess_prefetch_test.py.
+    s.check("virtual void prefetch_window(const int32_t* tokens, int t)" in engine_hpp,
+            "the interface covers the whole verify window, a no-op by default")
+    s.check("engine.prefetch_window(w, use.t)" in main_cpp,
+            "the decode loop queues the window before window() feeds it")
+
     # No other unit learns the name: their behaviour is the one they had.
     for unit in ("qwen35.hpp", "flint.hpp", "inkling2.hpp"):
         text = (ARCH / unit.split(".")[0] / unit).read_text(encoding="utf-8")

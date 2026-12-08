@@ -1379,6 +1379,44 @@ void Qwen4::ple_prefetch(int32_t tok, int32_t prev1, int32_t prev2) {
     ple_.prefault_async(rows, (size_t) nhead);
 }
 
+// The window's other rows.  A verify pass hashes every row at layer 1, each with the two tokens before it
+// inside the window (ple_apply()'s shift), and only row 0 was queued at the sample: rows 1..t-1 of a drafted
+// window were queued a guess at a time, and a lookup window, which never calls draft(), was queued nowhere.
+// This walks the window in ple_apply()'s own order, starting from the position ring's pair, and hands the
+// whole set to the pool in one submission.  Bounded by the window the caller already built (at most 8 rows,
+// so at most 7 queues); the caller only calls it for a window it is about to verify.  Advisory: a wrong window
+// only reads pages the gather will not need, the switch and the off path are prefetch_token()'s, and nothing
+// here waits on the pool.
+void Qwen4::prefetch_window(const int32_t* tokens, int t) {
+    if (!ple_on_ || tokens == nullptr) return;
+    const char* arm = std::getenv("HYPER_PLE_PREFETCH_DECODE");
+    if (arm != nullptr && arm[0] == '0') return;
+    const int nhead = ple_.meta().n_head;
+    if (nhead <= 0 || nhead > 64) return;   // the file declares 16; 64 is only a guard on a corrupt header
+    const int rows_n = std::min(t, 8);       // a window is at most DraftPolicy::kMaxT rows; the buffer is that wide
+    if (rows_n <= 1) return;                 // row 0 alone is prefetch_token()'s, queued at the sample
+    const int s = bound();
+    if (s < 0 || (size_t) s >= ple_ring_seq_.size()) return;
+    const PleRing& R = ple_ring_seq_[(size_t) s];
+    if (R.tag.size() != (size_t) kPleRingRows) return;
+    const auto ring_tok = [&](int64_t p) -> int32_t {
+        if (p < 0) return -1;
+        const size_t slot = (size_t) (p % kPleRingRows);
+        return R.tag[slot] == p ? R.tok[slot] : -1;
+    };
+    uint32_t rows[8 * 64];
+    const int64_t p0 = pos_;
+    int32_t p1 = ring_tok(p0 - 1), p2 = ring_tok(p0 - 2);
+    for (int r = 0; r < rows_n; ++r) {
+        // Row 0 is hashed only to carry its token into row 1's pair; it is already queued, so queueing it
+        // again would only re-read pages the sample's call put in flight.
+        if (r > 0) ple_.rows_for_context(tokens[r], p1, p2, rows + (size_t) (r - 1) * (size_t) nhead);
+        p2 = p1;
+        p1 = tokens[r];
+    }
+    ple_.prefault_async(rows, (size_t) (rows_n - 1) * (size_t) nhead);
+}
+
 // The per-layer embedding, block 1 only.  16 n-gram rows a token are streamed from the shard, decoded on the
 // host, projected by ple_key/ple_value, gated per stream, convolved over the last 9 positions and added to all
 // four residual streams.  The history and the two predecessors are kept by absolute position in a small ring:

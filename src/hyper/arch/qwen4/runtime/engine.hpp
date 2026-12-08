@@ -292,6 +292,16 @@ public:
         (void) prev1;
         (void) prev2;
     }
+    /// Called with the verify window the caller has just built, before window() feeds it: t tokens from pos(),
+    /// of which only the sampled token's row is known a step early.  A unit that reads a table row per token,
+    /// and hashes each row with its own predecessors, can queue the whole window here so layer 1 does not fault
+    /// it in one row at a time.  This also covers a lookup-proposed window, which never calls draft().  Advisory,
+    /// same as prefetch_token(); a wrong window only reads pages the gather will not need.  The default does
+    /// nothing.
+    virtual void prefetch_window(const int32_t* tokens, int t) {
+        (void) tokens;
+        (void) t;
+    }
     int64_t meta_u(const char* key, int64_t fallback) const;
     /// A raw metadata value of the model file, by its full key (no architecture prefix).  Null when absent.
     const MetaValue* meta(const char* key) const;
@@ -925,6 +935,8 @@ protected:
     void* st_ = nullptr;   ///< the stream everything but the staging ahead runs on
     bool freeze_experts_ = false;            ///< HYPER_FREEZE_EXPERTS: the experts' split is frozen
                                              ///< for the engine's whole run (see Engine::load())
+    bool draft_sync_guard_ = false;          ///< HYPER_QWEN4_DRAFT_SYNC=1: a guess may skip cover()'s drain
+                                             ///< when cover() moved no cache memory (runtime/draft_sync.hpp)
     bool freeze_experts_asked_ = false;      ///< the env was set: refreeze_experts() puts it back after the
                                              ///< serve VRAM resize lifted it (unfreeze_experts())
     void* blas_ = nullptr; ///< cuBLAS on st_
@@ -1002,6 +1014,8 @@ protected:
     std::vector<Kv> kv_;         ///< the attention caches that grow with the sequence
     int64_t kv_rows_ = 0;        ///< the rows they have VRAM for
     int64_t kv_reach_ = 0;       ///< the furthest row cover() was asked for since the last trim_kv()
+    bool cover_moved_ = false;   ///< the last cover() mapped or shrank something (draft()'s drain guard reads it on
+                                 ///< the caller's thread; every cover() is on the sequence's own thread)
     // The sequences (bind()).  The bound one's are the members above and below (pos_, kv_, state_ ...); the
     // others wait in seqs_, with what alloc_caches() gave them and the launches recorded with their buffers.
     struct Buf {

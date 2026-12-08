@@ -7,6 +7,10 @@ one as it lands.  The row hash takes the guesses' own predecessors, which the po
 until the window is verified; a wrong pair only wastes a read.  The arm is advisory and the same
 `HYPER_PLE_PREFETCH_DECODE=0` control turns both calls off.
 
+The rest of the verify window is queued by `Engine::prefetch_window()` once the caller has built it: layer 1
+hashes every row of the window with its own predecessors, so rows past the sampled token would otherwise
+fault in serially, and a lookup-proposed window never calls `draft()` at all.
+
 Source-shape test, no card and no model.  It fails when the call is removed, when the Qwen4 reply is
 reverted to the committed ring, or when another arch starts overriding the hook.
 """
@@ -58,6 +62,40 @@ def main() -> int:
     draft_at = loop.find("engine.draft(from, n_d, &p)")
     call_at = loop.find("engine.prefetch_guess(d[n_d]")
     s.check(0 <= draft_at < call_at, "the queue is issued after the guess is drawn, before the next one")
+
+    # The window's other rows.  Layer 1 hashes every row of the verify window, each with its own two
+    # predecessors, and only the sampled token's row was queued at the sample; a lookup window never calls
+    # draft() at all.  The caller queues the window it is about to verify, and the unit answers with one
+    # pool submission in ple_apply()'s order: row 0 is carried in as the pair for row 1, not queued again,
+    # so for a t-row window the queued set is rows 1..t-1 and, with the sample's row, the whole hashed set.
+    s.check("virtual void prefetch_window(const int32_t* tokens, int t)" in engine_hpp,
+            "the Engine interface offers prefetch_window(), a no-op by default")
+    s.check("void prefetch_window(const int32_t* tokens, int t) override;" in qwen4_hpp,
+            "Qwen4 overrides prefetch_window()")
+    win_at = qwen4_cpp.index("void Qwen4::prefetch_window(")
+    win = qwen4_cpp[win_at : qwen4_cpp.index("\n}\n", win_at)]
+    s.check("HYPER_PLE_PREFETCH_DECODE" in win,
+            "the window queue sits behind the same arm and the same off path")
+    s.check("rows_for_context(tokens[r], p1, p2" in win,
+            "each queued row is hashed with the window's own predecessors")
+    s.check("if (r > 0)" in win and "p2 = p1;" in win and "p1 = tokens[r];" in win,
+            "the window is walked in ple_apply()'s order, row 0 carried in without being queued twice")
+    s.check("prefault_async(rows, (size_t) (rows_n - 1) * (size_t) nhead)" in win,
+            "a 3-row window queues the 2 rows the sample did not; sampled plus queued is the whole hashed set")
+    s.check("std::min(t, 8)" in win and "rows_n <= 1" in win,
+            "the queue is bounded by the window a caller can build, and does nothing for a one-row window")
+    s.check("prefault_wait" not in win, "the queue never waits on the pool")
+
+    # The caller builds the window, then queues it before window() feeds it.  The call is outside the
+    # draft-only branch, so a lookup-proposed window gets the same coverage.
+    site_at = main_cpp.index("w[0] = t;")
+    site = main_cpp[site_at : main_cpp.index("engine.window(w, use.t)", site_at)]
+    s.check("engine.prefetch_window(w, use.t)" in site,
+            "the decode loop queues the window it is about to verify")
+    lookup_at = site.find("if (!use.lookup)")
+    window_at = site.find("engine.prefetch_window(w, use.t)")
+    s.check(0 <= lookup_at < window_at,
+            "the queue is not inside the draft-only branch, so the lookup path queues its window too")
 
     # No other unit learns the name: their behaviour is the one they had.
     for unit in ("qwen35.hpp", "flint.hpp", "inkling2.hpp"):

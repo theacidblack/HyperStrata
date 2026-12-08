@@ -124,6 +124,11 @@ protected:
     /// Queue a draft guess's PLE rows (Engine::prefetch_guess).  Its row hash takes the guess window's own two
     /// predecessors, which the position ring does not hold yet; the same advisory arm as prefetch_token().
     void prefetch_guess(int32_t token, int32_t prev1, int32_t prev2) override;
+    /// Queue every row of the verify window about to be fed (Engine::prefetch_window).  Row 0 is the sampled
+    /// token, already queued at the sample; rows 1..t-1 follow it, each hashed with the window's own two
+    /// predecessors in the order ple_apply() will hash them.  A lookup window never calls draft(), so this is
+    /// the only queue it gets.  Same advisory arm as prefetch_token().
+    void prefetch_window(const int32_t* tokens, int t) override;
 
     const char* output_norm_name() const override { return "output_hc_norm.weight"; }
     int output_norm_width() const override { return n_embd_ * 4; }

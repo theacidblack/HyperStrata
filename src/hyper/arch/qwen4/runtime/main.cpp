@@ -863,6 +863,11 @@ struct Session {
                 }
                 w[0] = t;
                 if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
+                // Every row of the window is hashed at layer 1, each with the window's own predecessors.  The
+                // sampled token's row was queued at the sample, but a lookup window never calls draft() and no
+                // window's rows past the guesses were queued: queue the rest now, before the pass, so layer 1
+                // does not fault them serially.  Advisory, and the same arm as prefetch_token().
+                engine.prefetch_window(w, use.t);
                 engine.window(w, use.t);
                 if (dev_log) r.verify_rows += use.t;
                 // logits_of(i) is what follows w[i].  A guess that is what was picked has been through the model

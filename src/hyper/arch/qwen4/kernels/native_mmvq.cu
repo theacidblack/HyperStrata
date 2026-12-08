@@ -3223,6 +3223,152 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     }
 }
 
+// ============================ HYPER_QWEN4_SPLITK: split-K for a 1..3-row decode GEMV (opt-in) ============================
+//
+// A 1-row product launches one block a row and each block walks its row's blocks serially: with the card's 46 SMs and
+// a row of a few dozen blocks, the GEMV finishes in one wave and is latency-bound, not bandwidth-bound (the layer head
+// reads ~36 MiB in 0.40 ms, ~90 GB/s against 448).  Splitting the dot product across `split` blocks gives the card
+// `split` times the work in flight; the n=1 path is untouched, so an unset arm changes nothing.
+//
+// Determinism: split s sums the fixed, disjoint block range [s*bpr/split, (s+1)*bpr/split) with the same thread mapping,
+// the same per-block expression and the same cross-warp/warp reduction as the format's traits give, and writes its own
+// partial.  The reduce kernel adds the `split` partials in a pairwise tree over fixed indices.  No atomics, no
+// scheduling-dependent order: the same input on the same binary gives the same bits every run.
+//
+// Error: a partial sums fewer terms than the n=1 kernel did (at most ceil(bpr/split) instead of bpr), and the tree adds
+// depth log2(split) <= 3 levels, so the bound is (ceil(bpr/split) + log2(split)) rounding steps against the n=1
+// kernel's (bpr - 1).  With fp32 unit roundoff u = 2^-24 that is below (bpr + 3) * u in the standard model: at most
+// ~4e-6 for a 64-block row (2048 values of Q8_0), which the parity test holds to 1e-5.  Bit identity with n=1 is not
+// claimed and is not true.
+constexpr int kSplitkMax = 8;   // the reduce kernel's local partial array, and the widest arm
+
+namespace {
+template<typename F, int NCOLS>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_mmvq_splitk_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                          float* __restrict__ part, int n_in, int n_out, int split) {
+    const int row = int(blockIdx.x);
+    const int sp = int(blockIdx.y);
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int bpr = n_in / F::DIV;
+    // The range is a function of (bpr, split, sp) alone: no atomic rounding or occupancy enters it.
+    const int b0 = int((long long) sp * bpr / split);
+    const int b1 = int((long long) (sp + 1) * bpr / split);
+    const int x_stride = n_in / Q8K;
+    const int kqs = F::kqs(tid);
+    float tmp[NCOLS] = {};
+    for (int kbx = b0 + tid / F::T; kbx < b1; kbx += F::BPI) {
+        const int kby = kbx * F::KBY;
+        const typename F::W wv = F::load(w + std::size_t(row) * bpr + kbx, kqs);
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) tmp[j] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+    }
+    __shared__ float partial[WARPS - 1][NCOLS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) partial[threadIdx.y - 1][j][threadIdx.x] = tmp[j];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+        for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[l][j][threadIdx.x];
+        tmp[j] = warp_sum(tmp[j]);
+        if (threadIdx.x == 0) part[((std::size_t) j * n_out + row) * split + sp] = tmp[j];
+    }
+}
+
+// One thread an output value: reads its `split` partials and adds them pairwise, halving the width each round.  Fixed
+// indices and a fixed tree for a given split, so the result does not depend on timing.
+__global__ void native_mmvq_splitk_reduce_kernel(const float* __restrict__ part, float* __restrict__ y,
+                                                 int n_out, int ncols, int split) {
+    const int i = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (i >= ncols * n_out) return;
+    const float* p = part + (std::size_t) i * split;
+    float v[kSplitkMax];
+    for (int k = 0; k < split; ++k) v[k] = p[k];
+    for (int w = split / 2; w >= 1; w >>= 1)
+        for (int k = 0; k < w; ++k) v[k] = v[2 * k] + v[2 * k + 1];
+    y[i] = v[0];
+}
+
+int g_splitk_tune = 0;   // native_mmvq_splitk_tune (tests): 0 = the environment, else the forced arm
+int splitk_mode() {
+    if (g_splitk_tune != 0) return g_splitk_tune;
+    static const int n = [] {
+        const char* v = std::getenv("HYPER_QWEN4_SPLITK");
+        const int x = v ? std::atoi(v) : 1;
+        // Only the powers of two the reduce tree and the arm are defined for; any other value is the unset arm.
+        return (x == 2 || x == 4 || x == kSplitkMax) ? x : 1;
+    }();
+    return n;
+}
+
+template<typename F>
+void splitk_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, float* part,
+                     int split, cudaStream_t s) {
+    const auto* w = static_cast<const typename F::Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const dim3 grid((unsigned) n_out, (unsigned) split);
+    const dim3 threads(WARP, WARPS);
+    switch (ncols) {
+    case 1: native_mmvq_splitk_kernel<F, 1><<<grid, threads, 0, s>>>(w, x, part, n_in, n_out, split); break;
+    case 2: native_mmvq_splitk_kernel<F, 2><<<grid, threads, 0, s>>>(w, x, part, n_in, n_out, split); break;
+    default: native_mmvq_splitk_kernel<F, 3><<<grid, threads, 0, s>>>(w, x, part, n_in, n_out, split); break;
+    }
+    const int total = ncols * n_out;
+    native_mmvq_splitk_reduce_kernel<<<unsigned((total + 255) / 256), 256, 0, s>>>(part, y, n_out, ncols, split);
+}
+}  // namespace
+
+int native_mmvq_splitk() { return splitk_mode(); }
+
+// Tests: force the arm for every following call (1 = off, 2 / 4 / 8 = that split, 0 = back to the environment).
+void native_mmvq_splitk_tune(int n) { g_splitk_tune = (n > 1 && n <= kSplitkMax) ? n : (n == 1 ? 1 : 0); }
+
+bool native_mmvq_splitk_run(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                            int n_in, int n_out, int ncols, float* partials, std::size_t partials_floats,
+                            void* stream) {
+    const int split = splitk_mode();
+    if (split <= 1 || ncols < 1 || ncols > 3 || n_in <= 0 || n_out < split || !weights || !x_q8_1 || !y ||
+        !partials || !stream)
+        return false;
+    // The formats with a traits dot whose block width this file knows.  Anything else (NVFP4, the IQ codebooks) has no
+    // traits entry here and keeps the n=1 kernel, silently.
+    int div = 0;
+    switch (ggml_type) {
+    case 2: case 6: case 8: case 20: case 39: div = 32; break;
+    case 42: div = 64; break;
+    case 10: case 11: case 12: case 13: case 14: case 23: div = 256; break;
+    default: return false;
+    }
+    if (n_in % div != 0) return false;
+    const int bpr = n_in / div;
+    // A matrix whose rows are shorter than the split width has no block to give some split: refuse it, silently.
+    if (bpr < split) return false;
+    const std::size_t need = std::size_t(ncols) * std::size_t(n_out) * std::size_t(split);
+    if (need > partials_floats) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ggml_type) {
+    case 2: splitk_launch_n<SmallTraits<Q40Block, 4>>(weights, x_q8_1, y, n_in, n_out, ncols, partials, split, s); break;
+    case 6: splitk_launch_n<SmallTraits<Q50Block, 4>>(weights, x_q8_1, y, n_in, n_out, ncols, partials, split, s); break;
+    case 8: splitk_launch_n<SmallTraits<Q80Block, 8>>(weights, x_q8_1, y, n_in, n_out, ncols, partials, split, s); break;
+    case 20: splitk_launch_n<SmallTraits<IQ4NLBlock, 4>>(weights, x_q8_1, y, n_in, n_out, ncols, partials, split, s); break;
+    case 39: splitk_launch_n<SmallTraits<MXFP4Block, 4>>(weights, x_q8_1, y, n_in, n_out, ncols, partials, split, s); break;
+    case 10: splitk_launch_n<Q2KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, partials, split, s); break;
+    case 11: splitk_launch_n<Q3KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, partials, split, s); break;
+    case 12: splitk_launch_n<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, partials, split, s); break;
+    case 13: splitk_launch_n<Q5KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, partials, split, s); break;
+    case 14: splitk_launch_n<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, partials, split, s); break;
+    case 23: splitk_launch_n<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, partials, split, s); break;
+    case 42: splitk_launch_n<Q20Traits>(weights, x_q8_1, y, n_in, n_out, ncols, partials, split, s); break;
+    default: return false;
+    }
+    launch_check();
+    return true;
+}
+
 namespace {
 
 // A type a slots launch is sent with no kernel for.  The old default launched the Q2_0 traits for

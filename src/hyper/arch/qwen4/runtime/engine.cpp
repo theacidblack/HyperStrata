@@ -4429,6 +4429,13 @@ void Engine::shared_scratch() {
     rl_ = fbuf(n * n_expert_);
     logits_ = fbuf((size_t) n_vocab_);
     if (rows_ >= kStageRows && bf16_max_ > 0) wf_ = fbuf(bf16_max_);   // a BF16 matrix as floats, for lin()
+    // HYPER_QWEN4_SPLITK: a persistent buffer for the split-K partials, never a per-call cudaMalloc (a decode launch
+    // can run inside a recorded graph, where an allocation is illegal).  8 partials a row for up to three tokens
+    // covers the head at one column (n_vocab rows) and every dense matrix at three, whose widest is 12288 rows.
+    if (kernels::native_mmvq_splitk() > 1) {
+        splitk_floats_ = (size_t) 8 * (size_t) std::max<size_t>((size_t) n_vocab_, 3 * 32768);
+        splitk_ = fbuf(splitk_floats_);
+    }
     if (mmq_) {
         const size_t rr = n * n_used_;
         gu_ = fbuf(rr * 2 * n_ff_exp_);
@@ -5570,6 +5577,12 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         kernels::native_quantize_q8_1(x, q8_, w.n_in * n, 1, st_);
         xq = q8_;
     }
+    // HYPER_QWEN4_SPLITK=<n> (opt-in; unset = 1 = the kernels below): a 1..3-row decode product splits each output
+    // row's dot across n blocks.  A false return is a refused shape or format and falls through untouched, so the
+    // unset arm runs byte for byte the code it ran before.
+    if (kernels::native_mmvq_splitk() > 1 && n <= 3 &&
+        kernels::native_mmvq_splitk_run((int) w.type, w.p, xq, y, w.n_in, w.n_out, n, splitk_, splitk_floats_, st_))
+        return;
     // a launch takes up to 8 tokens, and each comes out as it would alone
     const size_t token = kernels::native_q8_1_bytes(w.n_in);
     for (int at = 0; at < n; at += 8)

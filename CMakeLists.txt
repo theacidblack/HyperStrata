@@ -2351,7 +2351,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
         add_test(NAME ${_qeng}_${_t} COMMAND ${_qeng}_${_t})
       endif()
     endforeach()
-    foreach(_t iq1s_parity_test iq1_s_test iq1_s_parity_test mmq_fallback_test)
+    foreach(_t iq1s_parity_test iq1_s_test iq1_s_parity_test mmq_fallback_test mmvq_splitk_parity_test)
       if(EXISTS ${_qts}/kernels/${_t}.cu)
         add_executable(${_qeng}_${_t}
           ${_qts}/kernels/${_t}.cu

@@ -203,6 +203,21 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
 // The table's rows a warp (0, 1, 2, 4; 0 = native_mmvq's kernels) for a card of compute capability `cc` (major * 10 + minor).
 // Per-architecture tables plus HYPER_MMVQ_IL_ROWS; see native_mmvq.cu and docs/internals/MMVQ_IL_TABLE.md.
 int native_mmvq_il_rows_for(int cc, int ggml_type, int ncols, int n_out);
+
+// HYPER_QWEN4_SPLITK=2|4|8 (opt-in; unset or 1 = off): split each output row's dot product of a 1..3-row decode
+// product across that many blocks and join the partials in one fixed tree.  The split only changes which block sums
+// which terms and the order the final tree adds them, so the same input gives the same bits run to run; it is not
+// bitwise the single-kernel result.  native_mmvq_splitk() is the arm the environment selects (1 when off).
+int native_mmvq_splitk();
+// Tests and benchmarks: force the arm (1 = off, 2 / 4 / 8 = that split, 0 = the environment).  Not read by the engine.
+void native_mmvq_splitk_tune(int n);
+// The arm's launch: false with nothing enqueued where the shape or format is refused (the caller then runs
+// native_mmvq() exactly as before).  `partials` is caller-owned, at least ncols * n_out * native_mmvq_splitk() floats
+// (a persistent engine buffer, never a per-call allocation).  Supported: ncols 1..3, n_in a positive multiple of the
+// format's block width, n_in / block width >= split (every split gets at least one block) and n_out >= split.
+bool native_mmvq_splitk_run(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                            int n_in, int n_out, int ncols, float* partials, std::size_t partials_floats,
+                            void* stream);
 // Tests and benchmarks: every native_mmvq_il call takes `rows` a warp (0: the table).
 void native_mmvq_il_tune(int rows);
 

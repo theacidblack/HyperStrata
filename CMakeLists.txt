@@ -531,6 +531,14 @@ if(HYPER_BUILD_TESTS)
   hyper_add_suite_test(expert_preload_test tests/core/expert_preload_test.cpp src/hyper/arch/qwen4/experts/brain/preload.cpp)
   target_include_directories(expert_preload_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
 
+  # the auto memory policy: every share from measured hardware, the graceful ladder, no refusal while dense fits
+  hyper_add_suite_test(net_load_policy_test tests/core/net_load_policy_test.cpp src/hyper/arch/qwen4/runtime/net_load/policy.cpp)
+  target_include_directories(net_load_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+
+  # the conductor: observe -> depth -> preloads -> evicts, one authority, deterministic (no GPU)
+  hyper_add_suite_test(expert_conductor_test tests/core/expert_conductor_test.cpp src/hyper/arch/qwen4/experts/brain/conductor.cpp src/hyper/arch/qwen4/experts/brain/preload.cpp src/hyper/arch/qwen4/experts/brain/tiers.cpp src/hyper/arch/qwen4/runtime/net_load/schedule.cpp)
+  target_include_directories(expert_conductor_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+
   # HYPER_WINDOW_HALVES: the value decides, and an arch's refusal is final (the halves bug)
   hyper_add_suite_test(halves_policy_test tests/core/halves_policy_test.cpp)
   target_include_directories(halves_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)

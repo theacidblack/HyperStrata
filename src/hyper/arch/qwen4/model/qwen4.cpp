@@ -954,6 +954,20 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
     // Block 40 is a QSA layer like the trunk's: above kQsaSparseAbove it selects the indexer's top blocks, which
     // is the layer it was trained as.  HYPER_QWEN4_MTP_QSA=0 keeps the drafter dense over the whole prefix, the
     // arm it ran before 2026-12-05.  Every other layer sees mtp_dense_ false and is unaffected.
+    // Store and pool the indexer keys on every call that runs the indexer, not only once the selection is
+    // sparse.  These used to live inside idx_run(), which itself only runs above kQsaSparseAbove, so a prompt
+    // shorter than 2048 never wrote pooled blocks 0..511; at the crossing the first sparse score read the
+    // uninitialised pool.  Pooling a partial block is a no-op (b0 == b1).
+    if (qsa_mode_ != 0 && n > 0 && B.idx_pool != nullptr) {
+        {
+            Profile::Dev dev(Stage::IdxStore, st_, n);
+            idx_store_keys(B, pos, n);
+        }
+        {
+            Profile::Dev dev(Stage::IdxPool, st_, n);
+            idx_pool(B, pos, n);
+        }
+    }
     const bool sparse = qwen4::qsa_selection_runs(mtp_dense_, end, qsa_mode_, B.idx_pool != nullptr,
                                                   qwen4::mtp_qsa_enabled());
     if (sparse) {
@@ -1232,14 +1246,6 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
                                                         qwen4::kQsaRatio);
     const float scale = 1.f / std::sqrt((float) dim);
 
-    {
-        Profile::Dev dev(Stage::IdxStore, st_, n);
-        idx_store_keys(B, pos, n);
-    }
-    {
-        Profile::Dev dev(Stage::IdxPool, st_, n);
-        idx_pool(B, pos, n);
-    }
     {
         Profile::Dev dev(Stage::IdxQuery, st_, n);
         const float theta = qwen4::qsa_theta_scale(qwen4::kQsaRopeBase, qwen4::kQsaRotary);

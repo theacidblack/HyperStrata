@@ -4,6 +4,7 @@
 #include "env_policy.hpp"
 #include "halves_policy.hpp"
 #include "read_policy.hpp"
+#include "router_ahead.hpp"
 #include "experts/stage_copy.hpp"
 #include "experts/stage_plan.hpp"
 #include "experts/qwen4_row_table.hpp"
@@ -44,6 +45,7 @@
 #include <new>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <unordered_map>
 
@@ -3945,6 +3947,15 @@ void Engine::load(const Options& o) {
     if (!(opt_.cache_bias >= 0.f && opt_.cache_bias <= 16.f))
         throw std::runtime_error("--cache-bias is added to a router score: 0 (off) up to 16");
     if (opt_.dump || std::min(opt_.prompt_batch, opt_.max_context) == 1) opt_.window = 1;
+    // HYPER_QWEN4_ROUTER_AHEAD names an arm that would score layer L's router during layer L-1.
+    // Its input is not there yet: layer_head() builds the router's xn_ from the residual after
+    // L's own attention, so the only router L-1 could score is L-1's own.  Refuse the arm by
+    // name rather than route every layer from the layer below's input (runtime/router_ahead.hpp).
+    if (const char* va = std::getenv("HYPER_QWEN4_ROUTER_AHEAD"); va && va[0] == '1' && va[1] == '\0') {
+        if (qwen4::router_ahead_step(0).next < 0)
+            throw std::runtime_error(std::string("HYPER_QWEN4_ROUTER_AHEAD is refused: ") +
+                                     qwen4::router_ahead_refusal());
+    }
     stage_ab_ = stage_ab_enabled();   // the staging path's control arm, read once here and not on the hot path
     const char* stream_stage = std::getenv("HYPER_STREAM_STAGE_KINDS");
     const bool requested_stream_stage = stream_stage && std::atoi(stream_stage) == 1;

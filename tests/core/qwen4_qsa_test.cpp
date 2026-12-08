@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <string>
 
 #if defined(QSA_GPU_TEST)
@@ -657,6 +659,83 @@ int main() {
         check(!sel.has_tail() && sel.tail_len() == 0,
               "selection: a block-boundary position has no trailing partial block");
     }
+
+    // ------------------------------------------------- the eager call's own block bound, one stride for both sites
+    // An eager prompt call sizes its score stride to the blocks its own positions finish.  room() doubles only
+    // when pos + n passes a power of two, so a call ending just past one would score up to 1.33x the blocks it
+    // can complete.  The recorded path keeps room()'s count: its grid was baked for the whole band.
+    {
+        // The two arms are one function's result, so the score kernel and the selector can never take two
+        // strides.  A 16k band is 4096 blocks; the call that ends at 12290 can complete only 3072.
+        static_assert(q4::qsa_score_stride(false, 12289, 1, 16384, 4) == 3072,
+                      "an eager call's stride is its own complete-block count");
+        static_assert(q4::qsa_score_stride(true, 12289, 1, 16384, 4) == 4096,
+                      "a recorded call keeps room()'s block count");
+        check(q4::qsa_call_blocks(0, 16384, 4) == 4096, "call: a 16384-token call from 0 is 4096 complete blocks");
+        check(q4::qsa_call_blocks(12289, 1, 4) == 3072,
+              "call: a call ending at 12290 is 3072 complete blocks");
+        // The band's count is room()'s: 16384 tokens, 4096 blocks.  3072 / 4096 is the 0.75 of the worst band,
+        // i.e. 1.33x the work the call can use.  Over a 16k read the bands average nearer 1.30x.
+        check(q4::qsa_call_blocks(12289, 1, 4) < 16384 / 4,
+              "call: a band inside 16384 tokens is narrower than room()'s count");
+        check(q4::qsa_score_stride(true, 12289, 1, 16384, 4) * 3 ==
+                  4 * q4::qsa_call_blocks(12289, 1, 4),
+              "call: the recorded stride is the band's, 4/3 of the eager stride at this point");
+        bool bounded = true;
+        for (int64_t r = 0; r < 1024; ++r)
+            if (q4::qsa_complete_blocks(12289 + r, 4) > q4::qsa_call_blocks(12289, 1024, 4)) bounded = false;
+        check(bounded, "call: every row of a call completes at most the call's block count");
+    }
+
+    // The narrower field selects the same blocks and the same tail.  Blocks past a row's complete count are
+    // -INFINITY, so they rank below every real score and 512 real blocks always beat them; the tail comes from
+    // the position, never from the field's length.
+    {
+        const int64_t pos = 12289;
+        const int nc = (int) q4::qsa_call_blocks(0, pos + 1, 4);   // 3072: the eager stride at this row
+        static float narrow[3072];
+        static float wide[4096];
+        for (int b = 0; b < 4096; ++b) {
+            const float v = (b == 10) ? 9.f : ((b % 7 == 0) ? 0.5f : 0.01f * (float) (b % 13));
+            wide[b] = b < nc ? v : -INFINITY;   // what the score kernel writes past the row's count
+            if (b < nc) narrow[b] = v;
+        }
+        q4::QsaSelection nsel, wsel;
+        check(q4::qsa_select(narrow, nc, pos, &nsel), "call: the eager field selects");
+        check(q4::qsa_select(wide, nc, pos, &wsel), "call: the recorded field's prefix selects");
+        check(nsel.n_block == q4::kQsaTopBlocks && wsel.n_block == nsel.n_block &&
+                  std::memcmp(nsel.block, wsel.block, sizeof(nsel.block)) == 0 &&
+                  nsel.tail_first == wsel.tail_first && nsel.tail_last == wsel.tail_last,
+              "call: the narrower field keeps the same 512 ids and the same tail");
+        check(nsel.tail_first == 12288 && nsel.tail_last == pos,
+              "call: the trailing partial block is unchanged by the narrower stride");
+        bool no_sentinel = true;
+        for (int b = 0; b < nsel.n_block; ++b)
+            if (nsel.block[b] < 0 || nsel.block[b] >= nc) no_sentinel = false;
+        check(no_sentinel, "call: no block past the call's own count is ever selected");
+
+    }
+
+#if defined(HYPER_SOURCE_DIR)
+    // Both call sites read the one stride qsa_score_stride() returns.  The old bug was two strides: a narrow
+    // score kernel and a room()-wide selector, so every row but the first was read from the wrong place.  A
+    // revert to that split fails here.
+    {
+        std::ifstream in(HYPER_SOURCE_DIR "/src/hyper/arch/qwen4/model/qwen4.cpp", std::ios::binary);
+        const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        check(!src.empty(), "stride: model/qwen4.cpp is readable");
+        check(src.find("qwen4::qsa_score_stride(recording_,") != std::string::npos,
+              "stride: the one block stride comes from qsa_score_stride()");
+        check(src.find("room(n) / (int64_t) qwen4::kQsaRatio") == std::string::npos,
+              "stride: no second, room()-only stride is computed for the call");
+        size_t uses = 0;
+        for (size_t at = src.find("blocks_room"); at != std::string::npos; at = src.find("blocks_room", at + 1))
+            ++uses;
+        // The declaration, the score group's sizing, the host mirror, the score kernel's stride and bound, and
+        // the selector's stride: one variable, read everywhere.
+        check(uses >= 8, "stride: the score kernel and the selector both read blocks_room");
+    }
+#endif
 
     // Bad arguments are refused, not guessed.
     {

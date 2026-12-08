@@ -1203,13 +1203,17 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
     // recording serves a whole band of positions and a replayed graph has the grid its later tokens need.  The
     // blocks past a row's complete count are the -INFINITY sentinel the score kernels already write, and the
     // selector ranks that below every real score, so the selection is the one the call's own count gives.
+    // An eager call has no baked grid, so it sizes to the blocks its own positions finish: room()'s band is up to
+    // 1.33x the blocks a call ending just past a power of two can complete (a 16k read's last chunks), and the
+    // score kernel would do that extra work for nothing.  qsa_score_stride() returns both rules from one call.
     const long long* pos_at = recording_ ? at_ : nullptr;
-    const int64_t blocks_room = (int64_t) room(n) / (int64_t) qwen4::kQsaRatio;
-    // One stride for the whole call: the score rows are written at blocks_room and the selector reads them at
-    // blocks_room.  A narrower eager stride (the call's own block count) used to be passed to the score kernel
-    // while the selector kept the room() stride, so every row but the first was read from the wrong place -
-    // wrong block selection in the middle of a prompt, not a decode step, and only in some position bands.
-    // The -INFINITY sentinel past a row's complete count is what the recorded path already relies on.
+    // One stride for the whole call: the score kernel's stride and its block bound are both blocks_room, and the
+    // selector reads every row at blocks_room.  An earlier fix passed the call's own narrow count to the score
+    // kernel while the selector kept the room() stride, so every row but the first was read from the wrong place -
+    // wrong block selection in the middle of a prompt, not a decode step, and only in some position bands.  The
+    // -INFINITY sentinel past a row's complete count is what makes the recorded path's wider field safe.
+    const int64_t blocks_room = qwen4::qsa_score_stride(recording_, pos, n, (int64_t) room(n),
+                                                        qwen4::kQsaRatio);
     const float scale = 1.f / std::sqrt((float) dim);
 
     {
@@ -1228,8 +1232,8 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n) {
     }
 
     const bool device_select = !idx_host_select_ && idx_ws_.ready() && idx_dsel_ != nullptr;
-    // The score group for this call: the whole 16 MiB score buffer over the room()'s block count, so a short
-    // prompt scores many rows a launch instead of the 128 that the 131k worst case allows.  Every use below
+    // The score group for this call: the whole 16 MiB score buffer over this call's block stride (blocks_room), so
+    // a short prompt scores many rows a launch instead of the 128 that the 131k worst case allows.  Every use below
     // (the host mirror's resize, the loop's group) reads this member, so it is set here and not at allocation.
     idx_score_rows_ = std::clamp<int64_t>(kIdxScoreCap / std::max<int64_t>(1, blocks_room), 1, (int64_t) rows_);
     if (!device_select) {

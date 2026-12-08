@@ -226,6 +226,26 @@ struct QsaSelection {
 /// Complete blocks with 4b+3 <= pos, i.e. fully in the past.
 int64_t qsa_complete_blocks(int64_t pos, int ratio = kQsaRatio);
 
+/// The complete blocks a whole call can finish: `rows` queries starting at `pos0` end at pos0 + rows, so every
+/// block whose last token is inside the call is complete, (pos0 + rows) / ratio.  This is the eager prompt
+/// path's stride: no row of the call can complete a later block, so scoring past it is wasted work.  It also
+/// bounds every row: qsa_complete_blocks(pos0 + r) <= qsa_call_blocks(pos0, rows) for 0 <= r < rows.
+inline constexpr int64_t qsa_call_blocks(int64_t pos0, int64_t rows, int ratio = kQsaRatio) {
+    if (pos0 < 0 || rows <= 0 || ratio < 1) return 0;
+    return (pos0 + rows) / ratio;
+}
+
+/// The one block stride a call's score kernel and its selector both use, in blocks.  A recorded launch keeps
+/// the room() band's count (`room_tokens` / ratio): its grid was baked for a whole power-of-two position band
+/// and a replayed graph must not change it.  An eager call has no baked grid, so it uses its own complete-block
+/// count and scores no block it cannot finish.  Both call sites read this single result, so the two strides
+/// can never disagree - a narrower score stride against a wider selector stride once mis-selected mid-prompt.
+inline constexpr int64_t qsa_score_stride(bool recorded, int64_t pos0, int64_t rows, int64_t room_tokens,
+                                          int ratio = kQsaRatio) {
+    if (ratio < 1) return 0;
+    return recorded ? (room_tokens > 0 ? room_tokens / ratio : 0) : qsa_call_blocks(pos0, rows, ratio);
+}
+
 /// Choose the top `n_top` (default 512) of `n_complete` scored blocks, plus the tail.
 /// score[b] belongs to block b; only complete, already-scored blocks are passed.  Ties break by the lower
 /// block index.  False on a bad argument: n_complete < 0, n_complete beyond the complete blocks at pos,

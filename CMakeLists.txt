@@ -2566,6 +2566,8 @@ if(HYPER_BUILD_TESTS)
   add_test(NAME qwen4_attend_flash_test COMMAND qwen4_attend_flash_test)
   set_tests_properties(qwen4_attend_flash_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
   add_executable(qwen4_qsa_test tests/core/qwen4_qsa_test.cpp src/hyper/arch/qwen4/attention/qwen4_qsa.cpp)
+  target_compile_definitions(qwen4_qsa_test PRIVATE
+                             HYPER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   target_include_directories(qwen4_qsa_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)
   add_test(NAME qwen4_qsa_test COMMAND qwen4_qsa_test)
   # Qwen4's sparse-mask visibility walk against the pre-walk per-position scan, on randomised selections.

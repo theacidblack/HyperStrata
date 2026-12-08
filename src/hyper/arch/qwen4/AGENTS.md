@@ -111,6 +111,14 @@ rows 0.69 ms a token cold; PLE per-token kernels 0.358 ms; expert staging
 0.346 ms; GDN 0.162 ms a token. The cold first read after a load is 8.3 s of
 serial page faults, a prefetch problem, not steady state.
 
+The QSA score stride is the call's own complete-block count on the eager prompt
+path (`qsa_score_stride`), so a short call scores no block it cannot finish; a
+recorded graph keeps `room()`'s count because its grid was baked for the whole
+position band. `room()` doubles only at a power of two, so a call ending just
+past one used to score up to 1.33x the blocks it can complete, about 1.30x over
+a 16k read. One variable feeds the score kernel's stride, its block bound and
+the selector, never two. Pinned by `qwen4_qsa_test`.
+
 Host budget: CPU expert path 24.1 / 24.8 / 26.9 GFLOP/s at 4 / 11 / 16 threads
 (IQ4_XS/Q5_K band); 267 expert misses 63-70 ms a step, about 16 t/s with
 everything else free. A six-thread expert-path measurement is PENDING.

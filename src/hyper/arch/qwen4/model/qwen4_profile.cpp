@@ -1,11 +1,12 @@
-// src/hyper/arch/qwen4/model/qwen4_profile.cpp - the event half of the Qwen4 prefill profile.
+// src/hyper/arch/qwen4/model/qwen4_profile.cpp - the event half of the Qwen4 profile.
 //
 // Every scope is a pair of events on the call's stream.  The pair is created once and reused, so a profiled
 // batch pays two records a scope and no allocation.  end_call() synchronises one event and reads the whole
 // frame, then prints it.  With HYPER_QWEN4_PROFILE unset the whole file is two reads of a bool per scope.
 //
 // Nothing here is on the default path: on_ is false unless the variable is set, and wants(n) is false for a
-// decode window, so no event is ever recorded inside a graph capture.
+// decode window in prompt mode.  Decode mode samples a bounded window of those calls and prints once, and the
+// engine turns graph capture off while the window is armed, because an event inside a capture is illegal.
 #include "qwen4_profile.hpp"
 
 #include "runtime/runtime.hpp"
@@ -32,9 +33,25 @@ Profile::Profile() {
     const char* v = std::getenv("HYPER_QWEN4_PROFILE");
     on_ = profile_gate(v);
     all_ = on_ && v != nullptr && (std::strcmp(v, "all") == 0 || std::strcmp(v, "2") == 0);
-    if (on_)
+    decode_ = on_ && v != nullptr && std::strcmp(v, "decode") == 0;
+    if (decode_) {
+        // The window is bounded so an answer of any length costs a fixed number of samples; a mistyped value
+        // falls back to the default, never to an unbounded one.
+        decode_steps_ = decode_step_limit(std::getenv("HYPER_QWEN4_PROFILE_STEPS"));
+        for (auto& samples : decode_samples_) samples.reserve(static_cast<std::size_t>(decode_steps_));
+        decode_busy_.reserve(static_cast<std::size_t>(decode_steps_));
+        decode_wall_.reserve(static_cast<std::size_t>(decode_steps_));
+        std::fprintf(stderr, "hyper: qwen4exp: decode profile armed (%d calls)\n", decode_steps_);
+    } else if (on_) {
         std::fprintf(stderr, "hyper: qwen4exp: prefill profile armed (%s)\n",
                      all_ ? "every call" : "prompt calls only");
+    }
+}
+
+Profile::~Profile() {
+    // A run can stop before the window fills; its samples are still the measurement that was taken.  The
+    // once flag keeps this from printing a second time after a full window.
+    flush_decode();
 }
 
 Profile& Profile::get() {
@@ -139,6 +156,59 @@ void Profile::add_ple_launches(int64_t launches) {
     frame_.ple_launches += launches;
 }
 
+void Profile::emit(const std::string& text) {
+    std::fputs(text.c_str(), stderr);
+    if (const char* out = std::getenv("HYPER_QWEN4_PROFILE_OUT"); out != nullptr && out[0] != '\0') {
+        if (std::FILE* f = std::fopen(out, "ab"); f != nullptr) {
+            std::fputs(text.c_str(), f);
+            std::fclose(f);
+        }
+    }
+}
+
+// One decode call into the window.  A stage that this call did not measure adds no sample, so its median is made
+// of the calls that did and its count says so.  The window prints at its bound, never a line a call.
+void Profile::decode_close_frame() {
+    for (int s = 0; s < kStageCount; ++s) {
+        const StageTally& t = frame_.stages[s];
+        if (t.dev_scopes == 0 && t.cpu_scopes == 0) continue;
+        // Ple and PleGather are host walls by design; every other bucket is device time.  One number a stage
+        // keeps the report readable and the same shape as the prompt report, which prints both.
+        decode_samples_[s].push_back(t.dev_scopes > 0 ? t.dev_ms : t.cpu_ms);
+    }
+    decode_busy_.push_back(frame_.dev_busy_ms());
+    decode_wall_.push_back(frame_.wall_ms);
+    decode_rows_ = frame_.rows;
+    ++decode_calls_;
+    open_ = false;
+    used_ = 0;
+    head_pair_ = -1;
+    span_pair_ = -1;
+    if (decode_calls_ >= decode_steps_) flush_decode();
+}
+
+// The one print of a decode window.  top is the sum of the top-level buckets per call, taken from the frame's own
+// dev_busy_ms(), and wall is the host wall per call: the two numbers a decode number is read against.
+void Profile::flush_decode() {
+    if (!decode_ || decode_done_ || decode_calls_ == 0) return;
+    DecodeTally tally;
+    tally.calls = decode_calls_;
+    tally.steps = decode_steps_;
+    tally.rows = decode_rows_;
+    for (int s = 0; s < kStageCount; ++s) decode_summarize(decode_samples_[s], tally.stages[s]);
+    std::vector<double> busy = decode_busy_;
+    std::sort(busy.begin(), busy.end());
+    tally.top_med_ms = decode_percentile(busy, 0.5);
+    std::vector<double> wall = decode_wall_;
+    std::sort(wall.begin(), wall.end());
+    tally.wall_med_ms = decode_percentile(wall, 0.5);
+    emit(format_decode_report(tally));
+    decode_done_ = true;   // the window is spent: every scope is off from here, so the run pays a bool a call
+    for (auto& samples : decode_samples_) samples.clear();
+    decode_busy_.clear();
+    decode_wall_.clear();
+}
+
 void Profile::resolve_and_report() {
     if (!open_) return;
     if (span_pair_ >= 0 && pair_done_[static_cast<size_t>(span_pair_)]) {
@@ -165,14 +235,14 @@ void Profile::resolve_and_report() {
     const double busy = frame_.dev_busy_ms();
     frame_.idle_ms = frame_.dev_span_ms > busy ? frame_.dev_span_ms - busy : 0.0;
 
-    const std::string text = format_report(frame_);
-    std::fputs(text.c_str(), stderr);
-    if (const char* out = std::getenv("HYPER_QWEN4_PROFILE_OUT"); out != nullptr && out[0] != '\0') {
-        if (std::FILE* f = std::fopen(out, "ab"); f != nullptr) {
-            std::fputs(text.c_str(), f);
-            std::fclose(f);
-        }
+    if (decode_) {
+        // Decode mode prints one window, not a line a call: the frame goes into the samples and the window
+        // prints itself once its bound is reached (or at exit, when a run stops short of it).
+        decode_close_frame();
+        return;
     }
+
+    emit(format_report(frame_));
     open_ = false;
     used_ = 0;
     head_pair_ = -1;

@@ -426,6 +426,10 @@ if(HYPER_BUILD_TESTS)
   hyper_add_suite_test(hold_quota_test tests/speed/hold_quota_test.cpp)
   hyper_add_suite_test(qwen4_profile_test tests/speed/qwen4_profile_test.cpp)
   target_include_directories(qwen4_profile_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)
+  # the decode profile's arming rule, its bounded window, the report line, and the capture bypass: host-only,
+  # no card and no model, so the reason a per-step clock exists is checked in the fast lane
+  hyper_add_suite_test(qwen4_profile_decode_test tests/engines/qwen4/model/qwen4_profile_decode_test.cpp)
+  target_include_directories(qwen4_profile_decode_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)
   # the reader refuses a duplicate tensor name at open, naming it (a synthetic GGUF: no model, no GPU)
   add_executable(gguf_reader_test tests/artifact/gguf_reader_test.cpp)
   target_link_libraries(gguf_reader_test PRIVATE hyper_artifact)

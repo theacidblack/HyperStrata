@@ -10,6 +10,7 @@
 #include "vision/vision_registry.hpp"
 #include "kernels/mmq.hpp"
 #include "qwen4.hpp"
+#include "model/qwen4_profile.hpp"
 #include "runtime.hpp"
 #include "kernels/kernels.hpp"
 #include "core/batch_rows.hpp"
@@ -7244,7 +7245,11 @@ void Engine::run(const int32_t* tokens, int n) {
     // What a launch needs of the position it reads at at_; an attention over the rows so far is recorded again
     // when the rows outgrow what it was sized for (head_key()).  A prompt's few tokens are not a window: they
     // leave no snapshots of the recurrent state, so their launches are others.
-    bool replay = opt_.graphs && n <= opt_.window && (windowed_ || block_pass_ || n == 1) && !opt_.dump;
+    // A decode profile records events on this stream, and an event inside a capture is illegal, so while its
+    // window is armed the groups run straight instead of being recorded.  Off, this is one bool read a call and
+    // the capture decision is the one it always was.
+    const bool prof_decode = qwen4::Profile::get().decode_armed();
+    bool replay = opt_.graphs && !prof_decode && n <= opt_.window && (windowed_ || block_pass_ || n == 1) && !opt_.dump;
     for (int t = 0; t < n && replay; ++t) replay = !image_at(pos_ + t);
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) {
         if (made.size() <= key) made.resize(key + 1, nullptr);
@@ -7527,7 +7532,9 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
     const size_t wn = (size_t) opt_.window, recs = hyper::core::window_replay_slots(opt_.window, opt_.batch), rec = (size_t) R - 1;
-    const bool replay = opt_.graphs && !opt_.dump;
+    // A decode profile's events cannot be recorded inside a capture: step()'s groups run straight while the
+    // profile's window is armed.  Off, this is the same bool the engine always read.
+    const bool replay = opt_.graphs && !qwen4::Profile::get().decode_armed() && !opt_.dump;
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) {
         if (made.size() <= key) made.resize(key + 1, nullptr);
         if (!made[key]) made[key] = record(work);
@@ -7871,7 +7878,9 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     }
     // The model's output: the last token's for the logits, and every token's for the draft block.
     if (want_logits || draft_) {
-        const bool replay = opt_.graphs && n == 1 && want_logits && !opt_.dump;
+        // The tail group is recorded as a graph; an armed decode profile keeps every capture off this stream so
+        // the window's events are legal.  Off, the decision is unchanged.
+        const bool replay = opt_.graphs && !qwen4::Profile::get().decode_armed() && n == 1 && want_logits && !opt_.dump;
         const int m = draft_ ? n : 1;
         float* h = draft_ ? hn_ + n_embd_ : xn_;
         const auto tail = [&] {

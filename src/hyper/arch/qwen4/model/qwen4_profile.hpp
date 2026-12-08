@@ -1,15 +1,20 @@
-// src/hyper/arch/qwen4/model/qwen4_profile.hpp - the Qwen4 prefill profile: the stage buckets, the counters and the report.
+// src/hyper/arch/qwen4/model/qwen4_profile.hpp - the Qwen4 profile: the stage buckets, the counters and the report.
 //
 // This header is host-only and includes no CUDA type, so the host test links it alone.  The event half (the
 // stream scopes and the flush) lives in qwen4_profile.cpp.  The profile is off unless HYPER_QWEN4_PROFILE is
-// set to a non-zero value, and it measures a prompt call only (n >= kProfileRows); a decode window is never
-// touched, so the graph replay path can never see an event recorded inside a capture.
+// set to a non-zero value.  Its prompt mode measures a prompt call only (n >= kProfileRows); its decode mode
+// (HYPER_QWEN4_PROFILE=decode) measures a bounded window of 1..8-row calls and prints one report for the
+// window.  Neither mode records an event inside a graph capture: the engine drops the capture while the
+// decode window is armed, because an event inside a capture is illegal.
 //
 // One scope is one pair of events on the stream.  A scope's device time is the time the card spent inside it,
 // so an idle gap between two scopes is not charged to either one.  A CPU scope is the host wall inside it, so a
 // blocking copy, a stream sync or the PLE gather shows up as host time even when the card waits.
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -19,6 +24,15 @@ namespace hyper::qwen4 {
 
 // The rows a call needs for the profile to arm.  Prompts are 1024-row calls; a decode window is at most 8.
 inline constexpr int kProfileRows = 32;
+
+// A decode call is 1 to 8 rows; a prompt is not.  Decode mode arms exactly those calls, so a decode's stage
+// cost gets a clock without a prompt row ever being mixed into a decode window.
+inline constexpr int kDecodeRows = 8;
+
+// A decode window is bounded: this many calls, then one report.  Bounded because an answer is not: a run
+// would otherwise accumulate samples for as long as the model keeps writing.
+inline constexpr int kDecodeSteps = 24;
+inline constexpr int kDecodeStepsMax = 4096;
 
 // Stage buckets, in the report's order.  The first seven are top-level: they do not overlap each other, so
 // their sum is the card's busy time.  The indexer and sparse-attention buckets nest inside Attn.
@@ -96,6 +110,29 @@ inline const char* stage_name(Stage s) {
 // other HYPER_ switches.  Kept pure so the test can pin it with no environment.
 inline bool profile_gate(const char* value) {
     return value != nullptr && value[0] != '\0' && !(value[0] == '0' && value[1] == '\0');
+}
+
+// The one arming rule, pure so the host test can pin it with no environment and no card.  Off and done are the
+// first reads because they end the process's question; after them the mode is fixed for the run.  Prompt mode
+// is byte for byte the old rule (n >= kProfileRows); decode mode adds the 1..8-row call and nothing else.
+inline bool profile_wants(bool on, bool all, bool decode, bool done, int n) {
+    if (!on || done) return false;
+    if (all) return true;
+    if (decode) return n <= kDecodeRows;
+    return n >= kProfileRows;
+}
+
+// HYPER_QWEN4_PROFILE_STEPS: how many decode calls one window samples.  A missing, empty or non-numeric value
+// keeps the default; the cap keeps a mistyped value from holding an unbounded sample count.
+inline int decode_step_limit(const char* value) {
+    if (value == nullptr || value[0] == '\0') return kDecodeSteps;
+    long v = 0;
+    for (const char* p = value; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return kDecodeSteps;
+        v = v * 10 + (*p - '0');
+        if (v > kDecodeStepsMax) return kDecodeStepsMax;
+    }
+    return v < 1 ? kDecodeSteps : static_cast<int>(v);
 }
 
 struct StageTally {
@@ -190,16 +227,88 @@ inline std::string format_report(const BatchTally& b) {
     return out;
 }
 
+// One stage inside a decode window: a count, a middle, a tail and a sum, all from the calls that measured it.
+struct DecodeStage {
+    std::int64_t n = 0;
+    double median_ms = 0.0;
+    double p90_ms = 0.0;
+    double total_ms = 0.0;
+};
+
+// Nearest rank, not an interpolated middle: a window is a handful of calls, and a rank is a value the card
+// actually took.  The caller passes a sorted vector.
+inline double decode_percentile(const std::vector<double>& sorted, double p) {
+    if (sorted.empty()) return 0.0;
+    std::size_t i = static_cast<std::size_t>(std::ceil(p * static_cast<double>(sorted.size())));
+    if (i == 0) i = 1;
+    if (i > sorted.size()) i = sorted.size();
+    return sorted[i - 1];
+}
+
+// Fill one stage from its per-call samples.  A call that did not measure the stage adds no sample, so n is the
+// number of calls the number is made of, not the window's size.
+inline void decode_summarize(std::vector<double> ms, DecodeStage& out) {
+    out = DecodeStage{};
+    out.n = static_cast<std::int64_t>(ms.size());
+    if (ms.empty()) return;
+    std::sort(ms.begin(), ms.end());
+    for (double v : ms) out.total_ms += v;
+    out.median_ms = decode_percentile(ms, 0.5);
+    out.p90_ms = decode_percentile(ms, 0.9);
+}
+
+// One decode window's measurements.  Same PROFILE prefix and one line a stage as the prompt report, so a log
+// reader sees one format; the numbers are per call, the way a decode is read.
+struct DecodeTally {
+    std::int64_t calls = 0;   // the calls this window sampled
+    std::int64_t steps = 0;   // the window's bound, so a short run reads as short and not as the whole
+    std::int64_t rows = 0;    // the last call's rows
+    double wall_med_ms = 0.0; // the observed host wall of one call, the window's median
+    double top_med_ms = 0.0;  // the top-level buckets' device time in one call, the window's median
+    DecodeStage stages[kStageCount];
+};
+
+inline std::string format_decode_report(const DecodeTally& d) {
+    char line[512];
+    std::string out;
+    std::snprintf(line, sizeof line, "hyper: qwen4exp: PROFILE decode calls=%lld steps=%lld rows=%lld\n",
+                  static_cast<long long>(d.calls), static_cast<long long>(d.steps),
+                  static_cast<long long>(d.rows));
+    out += line;
+    for (int s = 0; s < kStageCount; ++s) {
+        const DecodeStage& t = d.stages[s];
+        if (t.n == 0) continue;
+        std::snprintf(line, sizeof line,
+                      "hyper: qwen4exp: PROFILE   %-10s n=%lld median=%.3fms p90=%.3fms total=%.2fms\n",
+                      stage_name(static_cast<Stage>(s)), static_cast<long long>(t.n), t.median_ms, t.p90_ms,
+                      t.total_ms);
+        out += line;
+    }
+    std::snprintf(line, sizeof line,
+                  "hyper: qwen4exp: PROFILE   %-10s top=%.3fms/call wall=%.3fms/call n=%lld\n", "sum",
+                  d.top_med_ms, d.wall_med_ms, static_cast<long long>(d.calls));
+    out += line;
+    out += "hyper: qwen4exp: PROFILE end\n";
+    return out;
+}
+
 // The event half.  Declared here so qwen4.cpp can scope a call; every member is a void* or a number, so this
 // header stays free of cuda_runtime.h.  get() is defined in qwen4_profile.cpp.
 class Profile {
 public:
     Profile();
+    ~Profile();
     static Profile& get();
 
     bool on() const { return on_; }
-    // The profile arms for a prompt call only, or for every call under HYPER_QWEN4_PROFILE=all.
-    bool wants(int n) const { return on_ && (all_ || n >= kProfileRows); }
+    // The profile arms for a prompt call only, for every call under HYPER_QWEN4_PROFILE=all, or for a decode
+    // call in decode mode until its window is full.
+    bool wants(int n) const { return profile_wants(on_, all_, decode_, decode_done_, n); }
+    bool decode() const { return decode_; }
+    // The graph guard: true while a decode window is being sampled.  The engine reads this once per call,
+    // before it decides to record a graph, and never inside the layer loop; that is why the default path pays
+    // one bool read a call and nothing a stage.
+    bool decode_armed() const { return on_ && decode_ && !decode_done_; }
 
     // The per-read frame.  begin_call() runs at the first layer of a read, add_call_rows() adds each later
     // call's rows at the same layer, and end_call() runs at the read's last layer.  A prompt read is layer-major:
@@ -220,7 +329,7 @@ public:
     void add_ple(int64_t bytes, int64_t pages, int64_t hits, int64_t misses);
     void add_ple_launches(int64_t launches);
 
-    // A device-time scope.  Off, or a decode call, it records no event and takes no pool slot.
+    // A device-time scope.  Off, or a call the mode does not arm, it records no event and takes no pool slot.
     class Dev {
     public:
         Dev(Stage s, void* stream, int n);
@@ -257,9 +366,21 @@ public:
 private:
     friend class Dev;
     friend class Cpu;
+    // A decode frame closes into the window, not into a print.  flush_decode() prints the one report, once.
+    void decode_close_frame();
+    void flush_decode();
+    void emit(const std::string& text);
     bool on_ = false;
     bool all_ = false;
     bool open_ = false;
+    bool decode_ = false;       // HYPER_QWEN4_PROFILE=decode: a decode call is sampled, a prompt is not
+    bool decode_done_ = false;  // the window has printed; every scope is off again
+    int decode_steps_ = kDecodeSteps;
+    int decode_calls_ = 0;
+    std::int64_t decode_rows_ = 0;
+    std::vector<double> decode_samples_[kStageCount];  // per-call milliseconds, one number a stage
+    std::vector<double> decode_busy_;                   // per-call top-level device sum
+    std::vector<double> decode_wall_;                   // per-call host wall
     void* stream_ = nullptr;
     std::int64_t wall0_ = 0;
     int span_pair_ = -1;

@@ -97,6 +97,12 @@ decode steps.
   for any identity test or A/B. Without both, a repeat diverges.
 - `HYPER_QWEN4_PROFILE=1` (`all` arms every call) is off by default and free in
   a same-binary A/B (on 716.4, off 711.4 t/s, warm).
+- `HYPER_QWEN4_PROFILE=decode` samples a bounded window of 1..8-row calls
+  (`HYPER_QWEN4_PROFILE_STEPS`, default 24) and prints one per-stage report with
+  count, median, p90 and total, then the top-level sum against the wall per call.
+  While the window is armed the engine runs its groups without graph capture,
+  because an event inside a capture is illegal. Off by default; the default path
+  reads one bool a call and nothing a stage.
 
 Prefill is a separate bar: 2000 t/s or better (owner order, 2026-12-04). Measured
 warm prefill is 1,056 t/s at 12,252 tokens, up from 763. At 2000 t/s a token

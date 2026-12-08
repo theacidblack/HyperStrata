@@ -2680,6 +2680,16 @@ if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
   target_link_libraries(qwen4_qsa_score_test PRIVATE ${_hyper_gpu_runtime_target})
   add_test(NAME qwen4_qsa_score_test COMMAND qwen4_qsa_score_test)
   set_tests_properties(qwen4_qsa_score_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+  # The packed indexer cache (q4_0, q8_0) against f16 end to end: store -> pool -> score on a fixed
+  # seed, the cache pre-filled so a skipped pool block cannot pass.  Also pins the recorded (at) arm
+  # to the host-position arm byte for byte.  Needs a card; skips (77).
+  add_executable(qwen4_qsa_packed_test tests/core/qwen4_qsa_packed_test.cpp src/hyper/arch/qwen4/attention/qwen4_qsa.cu
+                                     src/hyper/arch/qwen4/attention/qwen4_qsa.cpp)
+  target_include_directories(qwen4_qsa_packed_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
+                                                          ${_hyper_gpu_include_directories})
+  target_link_libraries(qwen4_qsa_packed_test PRIVATE ${_hyper_gpu_runtime_target})
+  add_test(NAME qwen4_qsa_packed_test COMMAND qwen4_qsa_packed_test)
+  set_tests_properties(qwen4_qsa_packed_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
   # A recorded launch reads the position on the card: every Qwen4 step that reads a position gives the same
   # bytes from `at` as from the host's own, so a replayed graph is never at a stale one.  Needs a card; skips (77).
   add_executable(qwen4_replay_at_test tests/core/qwen4_replay_at_test.cu src/hyper/arch/qwen4/attention/qwen4_qsa.cu

@@ -1,5 +1,12 @@
 # EXPDEC: the verify window's routed experts with the group's activations in shared memory (`HYPER_EXPDEC=1`, opt-in)
 
+> **REMOVED 2026-12-08 (record only).** The EXPERTDEC family was deleted from the Qwen4
+> kernel unit as unreachable: it required a 2560-wide / 640-FFN shape, and the Qwen4 loader
+> refuses any width but 2048 / 512. The API (`native_expert_expdec_*`), its kernels and the
+> `HYPER_EXPDEC*` env knobs no longer exist in `arch/qwen4/kernels/`. This page is kept as the
+> record of what was removed; do not treat it as live behaviour.
+
+
 Opt-in: `HYPER_EXPDEC=1`. Unset (or `0`) the engine launches exactly the kernels it launched before. CUDA only; the
 output is bitwise the default kernels' (see "Bit for bit" below; `expdec_bench` checks it).
 

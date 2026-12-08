@@ -8,6 +8,7 @@
 #include "router_ahead.hpp"
 #include "experts/stage_copy.hpp"
 #include "experts/stage_plan.hpp"
+#include "experts/moe_group.hpp"
 #include "experts/qwen4_row_table.hpp"
 
 #include "vision/vision_registry.hpp"
@@ -77,8 +78,7 @@ namespace {
 // computes whole tiles.  So a prompt batch's cached experts go by how many rows they have (moe_rows()): a launch
 // for the experts of up to 32 rows, one for those of up to 128, and one for the experts with more.  Narrower
 // widths saved less work than their launches cost.
-constexpr int kTile[] = {32, 128};
-constexpr int kClasses = (int) (sizeof(kTile) / sizeof(kTile[0])) + 1;
+constexpr int kClasses = qwen4::kGroupClasses;   // the tile classes of experts/moe_group.hpp
 constexpr int kMaxStagedTiles = 8;   // the most size classes HYPER_STAGED_TILE_KINDS makes of the staged experts
 // HYPER_SPLIT_MOE=1: the experts outside VRAM that one decode group stages to VRAM and computes on the card, beside
 // the CPU's (moe()).  Bounded by the lane's buffers and by one add_scaled()'s rows.
@@ -135,11 +135,7 @@ bool split_moe_env() {
     return on;
 }
 
-int tile_class(int rows) {
-    int c = 0;
-    while (c < kClasses - 1 && rows > kTile[c]) ++c;
-    return c;
-}
+int tile_class(int rows) { return qwen4::group_class(rows); }
 
 // A container's CPU quota is not in the affinity mask: a 25-CPU pod on a 208-thread host shows 208.
 // `quota` is set when there is one.
@@ -4538,6 +4534,21 @@ void Engine::alloc() {
         mixed_tiles = mixed_tiles || (L.mmq && L.mixed());
         one_expert = std::max(one_expert, L.gu_step + L.d_bytes);
     }
+    // The staged experts default to the cached experts' size classes where a split by group is bit-identical
+    // (experts/moe_group.hpp's staged_tiles_default()).  On a stream-k card the extra launches reorder a row's
+    // partial sums, so the default stays one class and HYPER_STAGED_TILE_KINDS is the arm.  This is read after the
+    // env parse so an explicit arm always wins.
+    if (tiles && staged_tiles_.empty()) {
+        bool exact = true;
+        for (int il = 0; il < n_layer_ && exact; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (!L.moe || !L.mmq) continue;
+            const int64_t gu_rows = L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_;
+            exact = Mmq::split_exact((int) L.gu_type, gu_rows) && Mmq::split_exact((int) L.d_type, n_embd_);
+            if (L.mixed()) exact = exact && Mmq::split_exact((int) L.u_type, n_ff_exp_);
+        }
+        staged_tiles_ = qwen4::staged_tiles_default(exact);
+    }
     if (tiles) mmq_ = std::make_unique<Mmq>();
 
     shared_scratch();   // the first pass only counts
@@ -7015,17 +7026,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     std::sort(chan_.begin(), chan_.end(),
               [&](int32_t a, int32_t b) { return L.slot[(size_t) a] < L.slot[(size_t) b]; });
     const int n_chan = (int) chan_.size();
-    group_.clear();
-    for (int c = 0; c < kClasses; ++c)
-        for (const int32_t e : chan_)
-            if (count_[(size_t) e] > 0 && tile_class(count_[(size_t) e]) == c) group_.push_back(e);
-    const int n_cached = (int) group_.size();
-    group_.insert(group_.end(), L.ahead.begin(), L.ahead.begin() + n_ahead);
     sent_.assign((size_t) n_expert_, 0);
     for (int j = 0; j < n_ahead; ++j) sent_[(size_t) L.ahead[(size_t) j]] = 1;
-    for (int e = 0; e < n_expert_; ++e)
-        if (count_[(size_t) e] > 0 && !L.slot[(size_t) e] && !sent_[(size_t) e] && !on_cpu_[(size_t) e])
-            group_.push_back(e);
+    int n_cached = 0;
+    qwen4::build_groups(group_, n_cached, n_expert_, count_.data(), chan_.data(), n_chan, L.ahead.data(), n_ahead,
+                        sent_.data(), on_cpu_.data(), L.slot.data());
     const int n_group = (int) group_.size();
     auto rows_of = [&](int g) { return count_[(size_t) group_[(size_t) g]]; };
 
@@ -7039,24 +7044,13 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const int n_tile = (int) staged_tiles_.size() + 1;   // the size classes of a round's experts
     const size_t tile_row = (size_t) 2 * n_expert_ + 2;
     const auto tile_of = [&](int rows) {
-        int t = 0;
-        while (t < n_tile - 1 && rows > staged_tiles_[(size_t) t]) ++t;
-        return t;
+        return qwen4::staged_class(staged_tiles_.data(), (int) staged_tiles_.size(), rows);
     };
-    int at = 0;
-    for (int g = 0; g < n_cached; ++g) {
-        bounds[g] = at;
-        first_[(size_t) group_[(size_t) g]] = at;
-        at += rows_of(g);
-    }
+    int at = qwen4::assign_group_rows(group_.data(), 0, n_cached, count_.data(), bounds, first_.data(), 0);
     bounds[n_cached] = at;
     round_row_.assign((size_t) n_round + 1, 0);
     if (n_tile == 1) {
-        for (int g = n_cached; g < n_group; ++g) {
-            bounds[g] = at;
-            first_[(size_t) group_[(size_t) g]] = at;
-            at += rows_of(g);
-        }
+        at = qwen4::assign_group_rows(group_.data(), n_cached, n_group, count_.data(), bounds, first_.data(), at);
         bounds[n_group] = at;
         for (int r = 0; r <= n_round; ++r) round_row_[(size_t) r] = bounds[round_[(size_t) r]];
     } else {

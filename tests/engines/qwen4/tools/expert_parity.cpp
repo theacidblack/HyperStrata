@@ -296,11 +296,43 @@ int main(int argc, char** argv) {
                 mmq.mul(d_w, (int) t->type, n_out, n_in, 0, 1, d_mq, nullptr, nullptr, kBatch, kBatch, d_y, n_out, st);
                 e_mat = error();
             }
-            const bool pass = e_vec < 0.05 && e_mat < 0.05;
+            // The staged size-class arm splits a group's rows over more launches, which changes the launch's
+            // channel count and so a stream-k card's sum partition.  One launch over two expert bounds against
+            // two launches of one expert each must give the same bits where Mmq::split_exact() holds; where it
+            // does not, the arm is opt-in and the check reports rather than fails.
+            bool split_same = true;
+            if (tile) {
+                const int half = kBatch / 2;
+                int32_t *d_ids = nullptr, *d_b = nullptr;
+                ck(cudaMalloc(&d_ids, (size_t) kBatch * 4));
+                ck(cudaMalloc(&d_b, (size_t) 3 * 4));
+                std::vector<int32_t> ids((size_t) kBatch);
+                for (int b = 0; b < kBatch; ++b) ids[(size_t) b] = b;
+                const int32_t bounds[3] = {0, half, kBatch};
+                ck(cudaMemcpy(d_ids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
+                ck(cudaMemcpy(d_b, bounds, sizeof(bounds), cudaMemcpyHostToDevice));
+                std::vector<float> one((size_t) kBatch * n_out), two((size_t) kBatch * n_out);
+                mmq.mul(d_w, (int) t->type, n_out, n_in, 0, 2, d_mq, d_b, d_ids, kBatch, half, d_y, n_out, st);
+                ck(cudaMemcpyAsync(one.data(), d_y, one.size() * 4, cudaMemcpyDeviceToHost, st));
+                ck(cudaMemsetAsync(d_y, 0, two.size() * 4, st));
+                mmq.mul(d_w, (int) t->type, n_out, n_in, 0, 1, d_mq, d_b, d_ids, kBatch, half, d_y, n_out, st);
+                mmq.mul(d_w, (int) t->type, n_out, n_in, 0, 1, d_mq, d_b + 1, d_ids, kBatch, half, d_y, n_out, st);
+                ck(cudaMemcpyAsync(two.data(), d_y, two.size() * 4, cudaMemcpyDeviceToHost, st));
+                ck(cudaStreamSynchronize(st));
+                split_same = std::memcmp(one.data(), two.data(), one.size() * 4) == 0;
+                for (void* p : {(void*) d_ids, (void*) d_b}) ck(cudaFree(p));
+            }
+            const bool exact = hyper::Mmq::split_exact((int) t->type, n_out);
+            const bool split_ok = !exact || split_same;
+            const char* split_text = !tile              ? "split: no tile"
+                                     : exact            ? (split_same ? "split: same bits" : "split: OTHER BITS")
+                                                        : (split_same ? "split: same bits (stream-k)"
+                                                                      : "split: differs (stream-k, arm only)");
+            const bool pass = e_vec < 0.05 && e_mat < 0.05 && split_ok;
             ok = ok && pass;
-            std::printf("%-8s [%5d -> %6d]  relative error: vector %.4f, batch %s%s  (%s)\n", t->type_name(), n_in,
-                        n_out, e_vec, tile ? std::to_string(e_mat).c_str() : "(no tile)", pass ? "" : "  FAIL",
-                        t->name.c_str());
+            std::printf("%-8s [%5d -> %6d]  relative error: vector %.4f, batch %s, %s%s  (%s)\n", t->type_name(), n_in,
+                        n_out, e_vec, tile ? std::to_string(e_mat).c_str() : "(no tile)", split_text,
+                        pass ? "" : "  FAIL", t->name.c_str());
             for (void* p : {(void*) d_w, (void*) d_xb, (void*) d_y, d_q, d_mq}) ck(cudaFree(p));
         }
         return ok ? 0 : 1;

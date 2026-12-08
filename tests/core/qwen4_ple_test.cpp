@@ -1371,6 +1371,15 @@ void test_subsystem_lines(const fs::path& dir) {
     const PleTable::Stats quiet = t.stats();
     check(ple_request_line(t, quiet, 1, 1.0).empty(), "a request that read no row gets no PLE line");
 
+    // The per-window "PLE io" line: one per prompt call, one per 64 decode tokens.  It used to fire on every
+    // call with n > 1, which under MTP is every verify pass; that wrote a line a token into the log from the
+    // hot loop.  The rule is inline and host-only, so this pins it without a card.
+    check(ple_io_line_due(0, 1024), "a prompt call prints its window line");
+    check(!ple_io_line_due(0, 1) && !ple_io_line_due(0, 2) && !ple_io_line_due(0, 4),
+          "a 1-4 row MTP pass prints nothing until the token count reaches 64");
+    check(ple_io_line_due(64, 1), "a decode step still prints at the 64-token mark");
+    check(!ple_io_line_due(63, 31) && ple_io_line_due(0, 32), "the prompt threshold is 32 rows");
+
     // The repeat lookup's labels: its own lines, distinct from the table's.
     const std::string start = hyper::lookup_start_line(true, 2, 8, 7);
     check(start == "lookup: repeat match 2, window 8, guesses 7, no weights",

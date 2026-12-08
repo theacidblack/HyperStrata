@@ -18,6 +18,7 @@
 #include "qwen4_meta.hpp"
 #include "drafter/qwen4_mtp.hpp"
 #include "experts/qwen4_shexp.hpp"
+#include "ple/qwen4_ple.hpp"
 #include "ple/qwen4_ple_block.hpp"
 #include "attention/qwen4_attend_mask.hpp"
 #include "attention/qwen4_attend_flash.hpp"
@@ -1673,7 +1674,7 @@ void Qwen4::ple_apply(int n) {
     // The streaming proof the owner can read: bytes the device gave per token over this window.
     ple_tokens_ += (uint64_t) n;
     const uint64_t read = ple_.stats().bytes_read;
-    if (ple_tokens_ >= 64 || n > 1) {
+    if (qwen4::ple_io_line_due(ple_tokens_, n)) {
         const uint64_t got = read - ple_bytes_before_;
         std::fprintf(stderr,
                      "hyper: qwen4exp: PLE io: %llu tokens, %llu bytes read, %.0f B/token, %llu page reads, "

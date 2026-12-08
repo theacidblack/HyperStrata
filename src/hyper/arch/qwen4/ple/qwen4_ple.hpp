@@ -318,4 +318,10 @@ const PleTable* ple_live_table();
 /// the cache hit share.  Empty when the request read no row, so a family without a table says nothing.
 std::string ple_request_line(const PleTable& table, const PleTable::Stats& before, int64_t tokens, double ms);
 
+/// Whether the per-window "PLE io" line is due.  A prompt read prints one line a call (n >= 32 rows); a decode
+/// step prints one line each 64 tokens.  The old form fired on every call with n > 1, which under MTP is every
+/// verify pass (n = 2..4), so an answer wrote a line a token into the log from inside the hot loop.  Host-only
+/// and inline so the test pins the rule without a card.
+inline bool ple_io_line_due(uint64_t tokens, int n) { return tokens >= 64 || n >= 32; }
+
 }  // namespace hyper::qwen4

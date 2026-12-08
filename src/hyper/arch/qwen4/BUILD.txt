@@ -19,6 +19,7 @@ runtime/net_load/classes.cpp
 runtime/net_load/report.cpp
 experts/cpu_experts.cpp
 experts/brain/heat_map.cpp
+experts/brain/tiers.cpp
 cache/spill.cpp
 vision/vision.cpp
 platform/gpu_lane.cpp

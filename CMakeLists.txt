@@ -507,6 +507,10 @@ if(HYPER_BUILD_TESTS)
   hyper_add_suite_test(heat_map_test tests/core/heat_map_test.cpp src/hyper/arch/qwen4/experts/brain/heat_map.cpp)
   target_include_directories(heat_map_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
 
+  # the expert C/W/B/P state machine: promotion, demotion, exploration, deterministic replay (no GPU)
+  hyper_add_suite_test(expert_tiers_test tests/core/expert_tiers_test.cpp src/hyper/arch/qwen4/experts/brain/tiers.cpp)
+  target_include_directories(expert_tiers_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+
   # HYPER_WINDOW_HALVES: the value decides, and an arch's refusal is final (the halves bug)
   hyper_add_suite_test(halves_policy_test tests/core/halves_policy_test.cpp)
   target_include_directories(halves_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)

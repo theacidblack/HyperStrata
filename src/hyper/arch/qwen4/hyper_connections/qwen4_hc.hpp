@@ -126,6 +126,31 @@ constexpr int kHcQ8_1Bytes = 36;
 /// returns false and leaves every output untouched, so the caller keeps the two-launch path.
 /// HYPER_QWEN4_HC_FAST=0 is the control arm (read once, in hc_fast_enabled()).
 constexpr int kHcFastRows = 8;
+
+/// A prompt chunk's floor: the row count at which a product stops being a GEMV and becomes an MMQ tile
+/// (kStageRows, runtime/runtime.hpp).  From here up, lin() quantizes the activation into the MMQ image and
+/// never reads the Q8_1 image this unit's kernels write (runtime/engine.cpp: the mmq branch at 5577-5588
+/// returns before the `if (!xq)` path at 5589).  So a prompt chunk cannot take the decode read's fused
+/// norm/epilogue image: that image would be a dead write, and the product's own quantize launch stays.
+constexpr int kHcPromptRows = 32;
+
+/// True for the read whose norm and epilogue hand their Q8_1 image straight to the product: a decode window
+/// (kHcFastRows rows or fewer).  A prompt chunk keeps the five-call chain, and so does the band between.
+constexpr bool hc_read_fused_q8(int rows) { return rows > 0 && rows <= kHcFastRows; }
+
+/// The launches one mix's read issues at `rows`, each lin()'s own quantize counted.  The fused read is five
+/// (norm+image, down, pre+image, up, mean+image); the chain is seven (norm, quantize, down, pre, quantize, up,
+/// mean).  With hc_fast_enabled() off the decode window also takes the chain; this names the default arm.  A
+/// prompt with no MMQ (gpu experts off) is not this plan: its products fall to native_mmvq, a launch an 8 rows.
+constexpr int hc_read_launches(int rows) { return rows <= 0 ? 0 : (hc_read_fused_q8(rows) ? 5 : 7); }
+
+/// The launches one block's hyper-connection path issues: the attention read, the MoE read, and the write-back
+/// plus the next norm (hc_combine_norm_q8, one launch both ways).  The MoE read's norm is already computed and
+/// its image already written by that write-back, so it is one launch shorter than the attention read.
+constexpr int hc_block_launches(int rows) {
+    return rows <= 0 ? 0 : hc_read_launches(rows) + (hc_read_fused_q8(rows) ? 4 : 6) + 1;
+}
+
 bool hc_fast_enabled();
 bool hc_norm_q8(const float* x, const float* gamma, float* xh, void* xh_q8, int hc, int e, int rows, float eps,
                 void* stream);

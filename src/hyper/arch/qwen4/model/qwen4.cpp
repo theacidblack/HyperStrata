@@ -1125,9 +1125,12 @@ void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, 
     }
     // The fast read: the grouped norm and the SiLU/inject epilogue each write the Q8_1 activation image too, so
     // the two products lose their separate quantize launch.  Same bytes, same kernels' outputs; a window's rows
-    // only (a prompt batch keeps the five calls).  HYPER_QWEN4_HC_FAST=0 is the control arm.
-    if (n <= qwen4::kHcFastRows && qwen4::hc_fast_enabled() && qwen4::hc_norm_q8(resid, fp(norm), hc_xh_, q8_, hc,
-                                                                              e, n, rms_eps_, st_)) {
+    // only.  A prompt chunk (n >= kHcPromptRows) must not take it: its product quantizes into the MMQ image and
+    // never reads the Q8_1 one (engine.cpp, lin_raw's mmq branch), so the fusion would be a dead write and save
+    // no launch.  HYPER_QWEN4_HC_FAST=0 is the control arm.  The bound lives in hc_read_fused_q8() so the host
+    // launch plan and this branch cannot drift.
+    if (qwen4::hc_read_fused_q8(n) && qwen4::hc_fast_enabled() && qwen4::hc_norm_q8(resid, fp(norm), hc_xh_, q8_,
+                                                                                  hc, e, n, rms_eps_, st_)) {
         lin(down_inject, hc_xh_, hc_u_, n, q8_);
         if (qwen4::hc_pre_q8(hc_u_, hc_lo_, b, q8_, hc, lr, stride, n, st_)) {
             lin(up, hc_lo_, hc_gate_, n, q8_);

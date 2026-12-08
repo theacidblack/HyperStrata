@@ -11,6 +11,7 @@
 // Host only: no card, no model, no GPU.
 #include "../lib/check.hpp"
 
+#include "hyper_connections/qwen4_hc.hpp"
 #include "model/qwen4_math.hpp"
 
 #include <filesystem>
@@ -78,9 +79,35 @@ int main() {
     check_eq(qsa_score_blocks(0, 12270, 4, 1000), 1000, "the block count is clamped to the room band");
     check_eq(qsa_score_blocks(-10, 1, 4, 32768), 1, "a negative position still scores one block");
 
+    // The hyper-connection read's launch plan, a prompt chunk against a decode row.  A decode window fuses the
+    // grouped norm and the epilogue with their Q8_1 images and its products are native GEMVs, one launch each:
+    // five a read.  A prompt chunk's products are MMQ tiles that quantize their own image (runtime/engine.cpp,
+    // lin_raw's mmq branch returns before the `if (!xq)` path), so the caller's image would be a dead write and
+    // the prompt read stays seven.  That difference is the law: a change that claims to fuse the prompt norm
+    // has to make the MMQ product read the image first.
+    check_eq(hyper::qwen4::hc_read_launches(1), 5, "one row: the fused read is five launches");
+    check_eq(hyper::qwen4::hc_read_launches(8), 5, "eight rows: the fused read is five launches");
+    check_eq(hyper::qwen4::hc_read_launches(9), 7, "nine rows: the chain is seven launches");
+    check_eq(hyper::qwen4::hc_read_launches(31), 7, "31 rows: the chain is seven launches");
+    check_eq(hyper::qwen4::hc_read_launches(32), 7, "32 rows: the prompt chunk keeps the chain");
+    check_eq(hyper::qwen4::hc_read_launches(1024), 7, "1024 rows: the prompt read is seven launches");
+    check_eq(hyper::qwen4::hc_block_launches(1), 10, "one row: a block is ten launches");
+    check_eq(hyper::qwen4::hc_block_launches(1024), 14, "1024 rows: a block is fourteen launches");
+    check(hyper::qwen4::hc_read_launches(1024) > hyper::qwen4::hc_read_launches(1),
+          "the prompt read is not the decode read: its products own the quantize");
+
     // The wiring the helpers alone cannot see: the PLE flag reaches the replay rule, the dead GDN
     // scratch is gone, and all three dense attention arms pass the per-call row chunk.
     const std::string qwen4 = read_source("model/qwen4.cpp");
+    check_has(qwen4, "qwen4::hc_read_fused_q8(n)", "the read's fused arm asks the header's row rule");
+    check_lacks(qwen4, "n <= qwen4::kHcFastRows", "the fused arm takes no hardcoded row bound");
+    // The blocker, pinned where it lives: a prompt product's MMQ branch quantizes its own activation and
+    // returns before the caller's Q8_1 image is consulted, so that image is unread at 1024 rows.
+    const std::string engine = read_source("runtime/engine.cpp");
+    const std::string::size_type mmq_at = engine.find("if (mmq_ && n >= kStageRows");
+    const std::string::size_type xq_at = engine.find("if (!xq)");
+    check(mmq_at != std::string::npos && xq_at != std::string::npos && mmq_at < xq_at,
+          "lin(): the MMQ branch precedes the caller's Q8_1 image, so a prompt chunk never reads it");
     check_has(qwen4, "layer_replays(B.gdn, il, qsa_mode_, ple_on_)",
               "load_layer hands the PLE flag to the replay rule");
     check_lacks(qwen4, "gdn_scratch_", "the dead GDN scratch is deleted");

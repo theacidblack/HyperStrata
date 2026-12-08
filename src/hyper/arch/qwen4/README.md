@@ -125,6 +125,7 @@ and the host conversation store, both named in `ISOLATION.md`.
 | file | what it answers |
 | --- | --- |
 | `README.md` | what this engine is, what it owns, how it loads and runs, why the design is this way |
+| `MODEL.md` | the model: every shape, tensor, quant, graph, and byte total this engine runs |
 | `ARCHITECTURE.md` | module boundaries and the load, decode and prefill data flow |
 | `FILES.md` | the inventory: every file, its size and its role |
 | `ISOLATION.md` | exactly what this engine may include, and what proves it |

@@ -9,6 +9,14 @@ Qwen4 is the primary model from 2026-12-04 (owner order). Read this page before
 touching the unit. Every number below came from a recorded run; none is invented
 and none is copied from another arch.
 
+**The model itself is `MODEL.md` beside this page.** It is the architecture of
+Qwen4-35B-A3B as its GGUF declares it: every shape key, every tensor and its
+bytes, the graph of one block, the GDN, QSA, MoE, hyper-connection and PLE
+maths, the KV and indexer arithmetic, and the per-token byte and FLOP totals.
+Read it before any optimization: the byte totals, not the FLOP totals, decide
+what is fast on this rig. `AGENTS.md` (this page) is the rule sheet for the code;
+`MODEL.md` is the specification of the model the code must not misread.
+
 ## 1. Scope
 
 The unit owns:
@@ -259,7 +267,8 @@ Update these in the same session as the change:
 | a lane state or matrix change | `TODO.md` W10 |
 | an ecosystem gap or published-file finding | `TODO.md` W11 |
 | a measured number, or its loss | `BENCH.md` |
-| structure, a moved file, a new module | `ARCHITECTURE.md`, `docs/models/qwen4.md` |
+| a model shape, a tensor, a quant map, a per-token byte or FLOP total | `MODEL.md` |
+| structure, a moved file, a new module | `ARCHITECTURE.md`, `MODEL.md`, `docs/models/qwen4.md` |
 | a rule in this page | `AGENTS.md` section 8, 9 or 11 |
 
 A promise in a doc that the code does not keep is a defect, not a doc bug. `SUPPORT.md`

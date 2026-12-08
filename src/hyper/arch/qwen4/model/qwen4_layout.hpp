@@ -16,6 +16,13 @@
 
 namespace hyper {
 
+// The safe ceilings the relaxed keys are held to.  One owner each, so the shape reader, the engine's fixed
+// stack arrays and the card router cannot drift (runtime.hpp's kMaxUsed is this kQwen4MaxUsed).
+inline constexpr int kQwen4MaxExperts = 512;      // kernels.cu route_kernel: ROUTE_PER (16) * WARP (32)
+inline constexpr int kQwen4MaxUsed = 32;          // runtime.hpp kMaxUsed; int ids[kMaxUsed] in engine.cpp
+inline constexpr int kQwen4FfBlock = 32;          // finest native quant block: a whole row is a multiple of it
+inline constexpr int kQwen4MaxContext = 1 << 24;  // sanity ceiling; the run is bounded by context_refusal()
+
 /// Qwen4-35B-A3B's shape, as its GGUF declares it.  The values are the file's; nothing here is used as a
 /// run setting (context_length is read, never applied).
 struct Qwen4Shape {
@@ -232,7 +239,13 @@ bool read_qwen4_shape(Get get, Qwen4Shape& s, std::string& err) {
         return fail("block_count is " + std::to_string(v) +
                     ", this port runs 40 trunk blocks (block_count 40 with no nextn block, or 41 with one)");
     s.block_count = (int) v;
-    if (!num("context_length", v) || !expect("context_length", v, 1048576)) return false;
+    // context_length is the file's declared maximum, and a finetune may declare another (131072, 262144, ...).
+    // It is read, never applied: the run is bounded by qwen4_meta::context_refusal() against --max-context. The
+    // only floors are the engine's 16-token minimum and an int-safe ceiling; anything else is refused by name.
+    if (!num("context_length", v)) return false;
+    if (v < 16 || v > kQwen4MaxContext)
+        return fail("context_length is " + std::to_string(v) + ", this port runs 16 to " +
+                    std::to_string(kQwen4MaxContext) + " tokens of context");
     s.context_length = (int) v;
     if (!num("embedding_length", v) || !expect("embedding_length", v, 2048)) return false;
     s.n_embd = (int) v;
@@ -270,15 +283,46 @@ bool read_qwen4_shape(Get get, Qwen4Shape& s, std::string& err) {
     }
     s.rms_eps = (float) d;
 
-    if (!num("expert_count", v) || !expect("expert_count", v, 256)) return false;
+    // expert_count is the finetune's to choose: a pruned or widened MoE (128, 512) is legal. Every slot array
+    // and buffer is sized from the value; the only hard ceiling is the card router, which orders ROUTE_PER*WARP
+    // (512) experts. Above it the router has no lane, so the file is refused by name, never run wrongly.
+    if (!num("expert_count", v)) return false;
+    if (v < 1 || v > kQwen4MaxExperts)
+        return fail("expert_count is " + std::to_string(v) + ", this port runs 1 to " +
+                    std::to_string(kQwen4MaxExperts) + " routed experts");
     s.n_expert = (int) v;
-    if (!num("expert_used_count", v) || !expect("expert_used_count", v, 8)) return false;
+    // expert_used_count is the finetune's to choose up to kMaxUsed: the engine's fixed stack arrays
+    // (int ids[kMaxUsed], CpuExpert host[kCpuRows*kMaxUsed], ...) and route_rows()'s one-warp-a-token kernel
+    // hold exactly that many, and route_rows throws above 32. A value above it is refused by name.
+    if (!num("expert_used_count", v)) return false;
+    if (v < 1 || v > kQwen4MaxUsed)
+        return fail("expert_used_count is " + std::to_string(v) + ", this port routes 1 to " +
+                    std::to_string(kQwen4MaxUsed) + " experts a token");
     s.n_used = (int) v;
-    if (!num("expert_feed_forward_length", v) || !expect("expert_feed_forward_length", v, 512)) return false;
+    if (s.n_used > s.n_expert)
+        return fail("expert_used_count is " + std::to_string(s.n_used) + ", more than the " +
+                    std::to_string(s.n_expert) + " experts the file has");
+    // expert_feed_forward_length is the finetune's to choose; it must be whole native quant blocks so every
+    // product can walk a row. 32 is the finest block (q4_0/q5_0/q8_0/IQ4_NL); a coarser type the file ships is
+    // held to its own block at load by cpu_expert_types_ok(), which refuses by tensor name. The buffers that
+    // hold a width (g_split_, q8_split_, ff) are sized from the value, so only divisibility is required here.
+    if (!num("expert_feed_forward_length", v)) return false;
+    if (v < kQwen4FfBlock || v % kQwen4FfBlock != 0)
+        return fail("expert_feed_forward_length is " + std::to_string(v) +
+                    ", this port needs a positive multiple of " + std::to_string(kQwen4FfBlock));
     s.n_ff = (int) v;
-    if (!num("expert_shared_feed_forward_length", v) ||
-        !expect("expert_shared_feed_forward_length", v, 512)) return false;
-    s.n_ff_shexp = (int) v;
+    // expert_shared_feed_forward_length is optional: absent, the shared expert is as wide as a routed one (the
+    // qwen4_meta::shared_feed_forward rule, now reachable). When present it is held to the same whole-block rule.
+    if (const hyper::MetaValue* sv = find("expert_shared_feed_forward_length")) {
+        if (!sv->is_num()) return fail("expert_shared_feed_forward_length is not a number");
+        const int64_t want = (int64_t) sv->u;
+        if (want < kQwen4FfBlock || want % kQwen4FfBlock != 0)
+            return fail("expert_shared_feed_forward_length is " + std::to_string(want) +
+                        ", this port needs a positive multiple of " + std::to_string(kQwen4FfBlock));
+        s.n_ff_shexp = (int) want;
+    } else {
+        s.n_ff_shexp = s.n_ff;   // equal-width default; load_shape() prints the one line that names it
+    }
     // The nextn/MTP block is optional.  A file published without it (ggml-org, OpenUncensored, synthetic0x) is a
     // 40-block trunk and loads with the drafter off; the key absent means 0.  A value above 1 is still refused by
     // name, because this engine guesses with one block at most.

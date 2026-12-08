@@ -187,12 +187,74 @@ int main() {
               "block_count 40 with a nextn block is refused, naming both shapes");
     }
     {
+        // A finetune may legally change the expert count, the routed count and the FF widths. This is the order's
+        // example (128 experts, top 4, width 256) with the shared width key erased, so the equal-width fallback
+        // runs. It must load, not be refused.
+        hyper::Qwen4Shape s;
+        std::vector<fixture::Kv> kv = qwen4_keys();
+        for (auto& e : kv) {
+            if (e.key == "qwen4exp.expert_count") e.u = 128;
+            else if (e.key == "qwen4exp.expert_used_count") e.u = 4;
+            else if (e.key == "qwen4exp.expert_feed_forward_length") e.u = 256;
+        }
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if (it->key == "qwen4exp.expert_shared_feed_forward_length") { kv.erase(it); break; }
+        const std::string err = shape_of(d.path, kv, s);
+        check(err.empty() && s.n_expert == 128 && s.n_used == 4 && s.n_ff == 256 && s.n_ff_shexp == 256,
+              "a 128-expert, top-4, ff-256 finetune with no shared width loads (fallback 256)" +
+                  (err.empty() ? "" : ": " + err));
+    }
+    {
         hyper::Qwen4Shape s;
         std::vector<fixture::Kv> kv = qwen4_keys();
         for (auto it = kv.begin(); it != kv.end(); ++it)
-            if (it->key == "qwen4exp.expert_count") { it->u = 255; break; }
+            if (it->key == "qwen4exp.expert_count") { it->u = 0; break; }
         const std::string err = shape_of(d.path, kv, s);
-        check(has(err, "expert_count") && has(err, "255"), "expert_count 255 is refused, naming the key and value");
+        check(has(err, "expert_count") && has(err, "0"), "expert_count 0 is refused, naming the key and value");
+    }
+    {
+        hyper::Qwen4Shape s;
+        std::vector<fixture::Kv> kv = qwen4_keys();
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if (it->key == "qwen4exp.expert_count") { it->u = 513; break; }
+        const std::string err = shape_of(d.path, kv, s);
+        check(has(err, "expert_count") && has(err, "513"), "expert_count 513 is refused, naming the key and value");
+    }
+    {
+        hyper::Qwen4Shape s;
+        std::vector<fixture::Kv> kv = qwen4_keys();
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if (it->key == "qwen4exp.expert_used_count") { it->u = 33; break; }
+        const std::string err = shape_of(d.path, kv, s);
+        check(has(err, "expert_used_count") && has(err, "33"),
+              "expert_used_count 33 is refused, naming the key and value");
+    }
+    {
+        hyper::Qwen4Shape s;
+        std::vector<fixture::Kv> kv = qwen4_keys();
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if (it->key == "qwen4exp.expert_feed_forward_length") { it->u = 250; break; }
+        const std::string err = shape_of(d.path, kv, s);
+        check(has(err, "expert_feed_forward_length") && has(err, "250"),
+              "expert_feed_forward_length 250 (not a multiple of 32) is refused, naming key and value");
+    }
+    {
+        hyper::Qwen4Shape s;
+        std::vector<fixture::Kv> kv = qwen4_keys();
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if (it->key == "qwen4exp.context_length") { it->u = 131072; break; }
+        const std::string err = shape_of(d.path, kv, s);
+        check(err.empty() && s.context_length == 131072,
+              "context_length 131072 (a finetune's own maximum) loads" + (err.empty() ? "" : ": " + err));
+    }
+    {
+        hyper::Qwen4Shape s;
+        std::vector<fixture::Kv> kv = qwen4_keys();
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if (it->key == "qwen4exp.context_length") { it->u = 8; break; }
+        const std::string err = shape_of(d.path, kv, s);
+        check(has(err, "context_length") && has(err, "8"),
+              "context_length 8 (below the engine's 16-token floor) is refused, naming key and value");
     }
     {
         hyper::Qwen4Shape s;

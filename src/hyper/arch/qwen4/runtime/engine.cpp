@@ -76,6 +76,11 @@
 
 namespace hyper {
 
+// One owner for the routed-expert count: the shape reader's ceiling (model/qwen4_layout.hpp) and the engine's
+// fixed stack arrays are the same number.  H6 would make runtime.hpp's kMaxUsed that constant; that header is
+// outside this change's file scope, so the tie is enforced here instead of raising either number silently.
+static_assert(kMaxUsed == kQwen4MaxUsed, "runtime.hpp kMaxUsed must equal the shape reader's kQwen4MaxUsed");
+
 namespace {
 
 // A launch's tiles are as wide as the most rows one of its matrices has, up to 128, and every matrix in it
@@ -1943,6 +1948,16 @@ void Engine::load_moe(int il, bool shared) {
     L.moe = true;
     L.gate_inp = mat("ffn_gate_inp.weight", n_embd_, n_expert_);
     if (shared) {
+        // The shared expert has no cpu_expert_types_ok() gate of its own, and a finetune may now change
+        // n_ff_shexp_. Check its down row is whole blocks of its own type here, by tensor name, instead of
+        // letting native_mmvq throw in the middle of an answer.
+        if (const TensorInfo* td = tensor(il, "ffn_down_shexp.weight")) {
+            const int block = (int) ggml_blck_size((ggml_type) td->type);
+            if (block <= 0 || n_ff_shexp_ % block != 0)
+                throw std::runtime_error(td->name + " is " + shape_of(*td) + ", and its " +
+                                         std::to_string(n_ff_shexp_) + "-value rows are not whole blocks of type " +
+                                         std::to_string((int) td->type));
+        }
         L.sh_gate = mat("ffn_gate_shexp.weight", n_embd_, n_ff_shexp_);
         L.sh_up = mat("ffn_up_shexp.weight", n_embd_, n_ff_shexp_);
         L.sh_down = mat("ffn_down_shexp.weight", n_ff_shexp_, n_embd_);
@@ -2344,6 +2359,14 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
     const bool as_is = !fix && (t->type == kTypeF32 || (want != kF32 && t->type == kTypeBF16) ||
                                 (want == kAnyMat && kernels::native_mmvq_supported((int) t->type)));
     const uint32_t type = as_is ? t->type : want == kF32 ? kTypeF32 : kTypeBF16;
+    // A matrix whose type no kernel here reads is REFUSED, not requantized. A silent BF16 conversion changes the
+    // shipped precision (and doubles an F16/F32 file's bytes) with no line saying so. Only an explicit request
+    // converts - kF32 (a float matrix), kGuessMat (the drafter's guess matrix) or `fix` (a value transform) - and
+    // each of those is named at its call site. Everything else names the tensor and its type id.
+    if (!as_is && !fix && want != kF32 && want != kGuessMat)
+        throw std::runtime_error(t->name + " is " + shape_of(*t) + " (ggml type " + std::to_string((int) t->type) +
+                                 "), a quant this engine has no kernel for; convert the file to a native type "
+                                 "(SUPPORT.md) rather than run it at another precision");
     const size_t out = as_is ? bytes : count * (type == kTypeF32 ? sizeof(float) : sizeof(uint16_t));
     if (type == kTypeBF16) bf16_max_ = std::max(bf16_max_, count);
     const Dev d{dense_ ? dense_ + dense_at_ : nullptr, type, (int) n_in, (int) n_out};

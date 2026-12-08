@@ -5,6 +5,11 @@
 // plan_preloads().  Its only laws are the order of the output (preloads first, by descending value, then evicts
 // by ascending value) and the single-expert rule (a key is never both kinds in one tick).
 //
+// It also owns the one cadence the brain cannot own: how many layer observations make a token.  Every step
+// records its layer's hits; the clock, the heat decay and the adaptation pass run once per token group, so a
+// caller that steps once per routed layer pays one decay and one pass a token, not forty.  One step is one token
+// by default, which keeps the one-call form bit for bit as it was.
+//
 // Every buffer is sized in the constructor to the largest tick the brain can name: n_layer * n_expert distinct
 // (layer, expert) keys, which bounds both the planner's picks and the brain's decisions.  Nothing allocates on
 // the hot path.
@@ -38,7 +43,13 @@ bool same_key(const Action& a, const Action& b) {
 
 }  // namespace
 
-Conductor::Conductor(int n_layer, int n_expert) : brain_(n_layer, n_expert) {
+Conductor::Conductor(int n_layer, int n_expert) : Conductor(n_layer, n_expert, Weights{}) {}
+
+Conductor::Conductor(int n_layer, int n_expert, const Weights& w) : brain_(n_layer, n_expert, w) {
+    init_buffers(n_layer, n_expert);
+}
+
+void Conductor::init_buffers(int n_layer, int n_expert) {
     const int nl = n_layer > 0 ? n_layer : 0;
     const int ne = n_expert > 0 ? n_expert : 0;
     max_actions_ = nl * ne;
@@ -49,11 +60,32 @@ Conductor::Conductor(int n_layer, int n_expert) : brain_(n_layer, n_expert) {
     decs_.assign(n, Decision{});
 }
 
+void Conductor::set_layer_cadence(int layers_per_token, int adapt_every_tokens) {
+    layers_per_token_ = layers_per_token > 0 ? layers_per_token : 1;
+    obs_in_group_ = 0;
+    if (adapt_every_tokens > 0) {
+        adapt_every_tokens_ = adapt_every_tokens;
+    } else {
+        // 0 means "the policy's own cadence": Weights::adapt_every is the recorded 256 tokens between passes.
+        const int w = brain_.weights().adapt_every;
+        adapt_every_tokens_ = w > 0 ? w : 1;
+    }
+    tokens_since_pass_ = 0;
+}
+
 int Conductor::step(const Tick& t, Action* out, int cap) {
-    // 1. This call's routing first, so the tier state reflects it before any decision this tick makes.
+    // 1. This call's routing.  Only the first observation of a token group advances the clock and decays heat,
+    //    so a per-layer caller pays one decay a token, not one a layer.  Every observation records its hits.
     const int rows = t.rows > 0 ? t.rows : 0;
     const int per_row = t.per_row > 0 ? t.per_row : 0;
-    brain_.observe(t.layer, t.ids, rows * per_row, rows);
+    const bool group_start = obs_in_group_ == 0;
+    if (group_start) {
+        brain_.advance(rows);
+        tokens_since_pass_ += (long long) rows;
+    }
+    brain_.observe_layer(t.layer, t.ids, rows * per_row, rows);
+    if (++obs_in_group_ >= layers_per_token_) obs_in_group_ = 0;
+    const bool group_done = obs_in_group_ == 0;
 
     // 2. Depth from the hardware plan, clamped to the views the caller actually gave us.
     const int n_views = t.n_views > 0 ? t.n_views : 0;
@@ -89,9 +121,14 @@ int Conductor::step(const Tick& t, Action* out, int cap) {
         }
     }
 
-    // 4. Evicts: the brain's intent, gathered then sorted ascending by score.  adapt() runs even when the
-    //    preloads already fill the cap, so the tier machine keeps its cadence regardless of the caller's room.
-    const int n_dec = brain_.adapt(decs_.data(), room);
+    // 4. Evicts: the brain's intent, gathered then sorted ascending by score.  The pass runs once a token group
+    //    that the pass cadence allows, not on every layer of the group, and it runs even when the preloads
+    //    already fill the cap, so the tier machine keeps its cadence regardless of the caller's room.
+    int n_dec = 0;
+    if (group_done && (adapt_every_tokens_ <= 1 || tokens_since_pass_ >= (long long) adapt_every_tokens_)) {
+        n_dec = brain_.adapt(decs_.data(), room);
+        tokens_since_pass_ = 0;
+    }
     int n_evi_buf = 0;
     for (int i = 0; i < n_dec; ++i) {
         const Decision& d = decs_[(std::size_t) i];

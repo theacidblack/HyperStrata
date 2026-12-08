@@ -64,9 +64,21 @@ class Brain {
 public:
     Brain(int n_layer, int n_expert, Weights w = {});
 
-    /// One call's routing.  `ids` holds this layer's routed experts (the router's choice for the call).
-    /// Advances the written-token clock by `rows` and applies the decay before adding this call's hits.
+    /// One call's full observation: advance(rows) then observe_layer(layer, ids, n, rows).  Identical to the
+    /// pre-split behaviour, kept for callers that observe once per token.  A per-layer caller must use the two
+    /// halves instead, so the clock and the decay run once a token rather than once a layer.
     void observe(int layer, const int* ids, int n, int rows);
+
+    /// The cheap half: this layer's routed experts for this observation.  Records hits, visits, last_hit and
+    /// heat, and advances the reuse-gap EWMA.  It does NOT advance the clock, decay heat, move the half-life or
+    /// adapt, so calling it once per routed layer (40 a token) costs O(routed) a call, not O(seen) a call.
+    /// `rows` is the token count this layer carried, used only for the layer's routed-token count.
+    void observe_layer(int layer, const int* ids, int n, int rows);
+
+    /// The expensive half: advance the written-token clock by `rows`, decay every tracked expert's heat once
+    /// by that many rows, and move the half-life once toward the gaps the cheap half recorded since the last
+    /// advance.  Call it once per token (or per call that is a token), never once per layer.
+    void advance(int rows);
 
     /// Set a prediction set for a layer: experts to try next, moved to Predict.  A new set replaces the old one
     /// as a whole only when the old one has had its probation with no hits; until then the call is ignored.
@@ -74,12 +86,20 @@ public:
 
     /// One adaptation pass: scoring, promotions, demotions, eviction intent and exploration.  Writes at most
     /// `out_cap` decisions into `out` and returns how many.  No allocation.
+    ///
+    /// This call is immediate by contract: it always runs the pass.  The cadence belongs to the caller - the
+    /// Conductor owns it, and honours Weights::adapt_every (tokens between passes) in its per-layer mode - so a
+    /// caller that wants a token cadence gates this call, it does not rely on adapt() to gate itself.  That
+    /// keeps the existing replay/tests exact, where one adapt() per observation is the pinned behaviour.
     int adapt(Decision* out, int out_cap);
 
     Sub tier_of(int layer, int expert) const;
     float score_of(int layer, int expert) const;
     long long clock() const { return clock_; }
     const char* name() const { return "brain"; }
+
+    /// The policy numbers this brain was built with (read-only).  The Conductor reads adapt_every from here.
+    const Weights& weights() const { return w_; }
 
     /// The UCB arm's tie-break seed.  Same stream + same seed => same decisions, bit for bit.  The seed is
     /// advanced by a fixed LCG inside adapt().
@@ -119,6 +139,7 @@ private:
     long long total_visits_ = 0;
     float half_ = 256.f;
     float ewma_gap_ = -1.f;
+    bool gap_dirty_ = false;   // a reuse gap was recorded since the last advance(), so half_ owes a move
     unsigned long long seed_ = 0x9E3779B97F4A7C15ull;
 };
 

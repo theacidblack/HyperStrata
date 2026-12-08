@@ -1,8 +1,9 @@
 // src/hyper/arch/qwen4/experts/brain/tiers.cpp - the expert residency state machine.
 //
-// See tiers.hpp for the model.  This file is the state machine itself: observe() decays heat and records the
-// hits, predict() installs a probation set, adapt() runs one pass of scoring, promotion, demotion, eviction
-// intent and exploration.  Nothing here allocates after the constructor, touches a card or reads a wall clock.
+// See tiers.hpp for the model.  This file is the state machine itself: advance() decays heat and moves the
+// clock and half-life, observe_layer() records one layer's hits, predict() installs a probation set, adapt()
+// runs one pass of scoring, promotion, demotion, eviction intent and exploration.  Nothing here allocates after
+// the constructor, touches a card or reads a wall clock.
 #include "tiers.hpp"
 
 #include <algorithm>
@@ -74,16 +75,33 @@ float Brain::score_of(int layer, int expert) const {
 
 void Brain::observe(int layer, const int* ids, int n, int rows) {
     if (layer < 0 || layer >= n_layer_) return;
+    advance(rows);
+    observe_layer(layer, ids, n, rows);
+}
+
+void Brain::advance(int rows) {
     // 1. decay every tracked expert's heat by this call's written tokens: one factor, one sweep.
     if (rows > 0) {
         const float factor = std::exp2(-(float) rows / std::max(half_, 1.f));
         for (int idx : seen_) slot_[(std::size_t) idx].heat *= factor;
+        // 2. advance the written-token clock.
+        clock_ += (long long) rows;
     }
-    // 2. advance the written-token clock and the layer's routed-token count.
-    if (rows > 0) clock_ += (long long) rows;
+    // 3. Half-life follows the session, one move per advance rather than one per hit: the gap EWMA the cheap
+    //    half recorded since the last advance names four typical gaps, and H steps at most a quarter of the way.
+    if (gap_dirty_ && ewma_gap_ > 0.f) {
+        const float target = clamp_half(kGapPerHalf * ewma_gap_, w_);
+        half_ = clamp_half(half_ + kHalfStep * (target - half_), w_);
+        gap_dirty_ = false;
+    }
+}
+
+void Brain::observe_layer(int layer, const int* ids, int n, int rows) {
+    if (layer < 0 || layer >= n_layer_) return;
+    // The layer's routed-token count and the total visit count move per layer; they cost no sweep.
     if (rows > 0) layer_visits_[(std::size_t) layer] += (long long) rows;
     if (n > 0) total_visits_ += (long long) n;
-    // 3. this call's hits.
+    // This observation's hits.
     for (int k = 0; k < n; ++k) {
         const int e = ids ? ids[k] : -1;
         if (e < 0 || e >= n_expert_) continue;
@@ -93,14 +111,15 @@ void Brain::observe(int layer, const int* ids, int n, int rows) {
             s.seen = 1;
             seen_.push_back(idx);
         }
-        // Half-life follows the session: advance the reuse-gap EWMA and move H toward four typical gaps.
+        // The reuse gap is measured against the clock the last advance left, so two hits inside one token
+        // group see a zero gap and do not feed the EWMA; a real gap is at least one token, which is the unit
+        // the half-life speaks.
         if (s.last_hit >= 0) {
             const long long d = clock_ - s.last_hit;
             if (d > 0) {
                 const float fd = (float) d;
                 ewma_gap_ = ewma_gap_ > 0.f ? ewma_gap_ * (1.f - kGapAlpha) + fd * kGapAlpha : fd;
-                const float target = clamp_half(kGapPerHalf * ewma_gap_, w_);
-                half_ = clamp_half(half_ + kHalfStep * (target - half_), w_);
+                gap_dirty_ = true;
             }
         }
         s.heat += 1.f;

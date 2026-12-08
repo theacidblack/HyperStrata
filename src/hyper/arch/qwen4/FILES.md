@@ -4,22 +4,22 @@ Inventory of `src/hyper/arch/qwen4`, wave 2 (2026-12-07), byte counts refreshed
 after the wave-3 return. Every row and every count below was derived by listing
 this folder; no number here is carried over from an earlier page.
 
-Totals: **126 files, 2,793,602 bytes**. That is 125 source and document files
-plus `BUILD.txt`. The 125 are 35 compiled sources, 80 headers (`.hpp`/`.cuh`)
-and 10 Markdown documents.
+Totals: **130 files, 2,873,141 bytes**. That is 129 source and document files
+plus `BUILD.txt`. The 129 are 35 compiled sources, 83 headers (`.hpp`/`.cuh`)
+and 11 Markdown documents.
 
 There is no `CMakeLists.txt` in this folder: the parent builds the engine as the
 `hyper_qwen4` library from the generated wrappers in
 `src/hyper/shell/gen/qwen4/`, and `BUILD.txt` is the authoritative source list.
 
-The 18 test and bench files are 16 registered against this folder, one manual
+The 21 test and bench files are 19 registered against this folder, one manual
 tool with no target (`tests/engines/qwen4/tools/gdn_mma_state_test.cpp`) and one hand-run
 harness with no target (`tests/engines/qwen4/manual/draft_race_test.cpp`).
 
 There is no `fattn*` file here. `kernels/mmq.hpp` is the full MMQ facade, not a
 forwarding stub.
 
-## runtime/ (16)
+## runtime/ (18)
 
 | file | bytes | role |
 | --- | ---: | --- |
@@ -32,6 +32,8 @@ forwarding stub.
 | `env_policy.hpp` | 1,036 | switches that are on unless the user says off |
 | `halves_policy.hpp` | 1,520 | when the window's two halves may run |
 | `read_policy.hpp` | 1,368 | how a prompt read keeps its residual rows |
+| `draft_sync.hpp` | 1,779 | when a guess may skip cover()'s drain (arm, off by default) |
+| `router_ahead.hpp` | 2,176 | the router lookahead's refusal, with the reason |
 | `dev_env.cpp` | 17,100 | the startup storybook gather and formatter |
 | `dev_env.hpp` | 4,914 | the startup storybook |
 | `dev_log.cpp` | 6,412 | the developer metrics line, formatting half |
@@ -249,10 +251,12 @@ forwarding stub.
 | `tests/engines/qwen4/model/qwen4_kv_fmt_test.cu` | 18,966 | live: `qwen4_kv_fmt_test` |
 | `tests/engines/qwen4/model/qwen4_metadata_test.cpp` | 9,238 | live: `qwen4_meta_test` |
 | `tests/engines/qwen4/model/qwen4_route_card_test.cpp` | 8,491 | live: `qwen4_qwen4_route_card_test` |
+| `tests/engines/qwen4/model/qwen4_profile_decode_test.cpp` | 7,112 | live: `qwen4_profile_decode_test` |
 | `tests/engines/qwen4/model/qwen4_row_table_test.cpp` | 13,151 | live: `qwen4_qwen4_row_table_test` |
 | `tests/engines/qwen4/kernels/quant_rows_test.cpp` | 10,738 | live: `qwen4_quant_rows_test` |
 | `tests/engines/qwen4/kernels/mmq_tile_test.cpp` | 2,915 | live: `qwen4_mmq_tile_test` |
 | `tests/engines/qwen4/kernels/iq1s_parity_test.cu` | 7,259 | live: `qwen4_iq1s_parity_test` |
+| `tests/engines/qwen4/kernels/mmvq_splitk_parity_test.cu` | 9,821 | live: `qwen4_mmvq_splitk_parity_test` |
 | `tests/engines/qwen4/host/conversations_test.cpp` | 25,972 | live: `glm_conversations_test` |
 | `tests/engines/qwen4/host/guesses_test.cpp` | 10,212 | live: `hyper_guesses_test` |
 | `tests/engines/qwen4/host/stage_copy_test.cpp` | 7,311 | live: `hyper_stream_stage_test` |
@@ -263,15 +267,15 @@ forwarding stub.
 | `tests/engines/qwen4/tools/gdn_mma_state_test.cpp` | 4,791 | manual tool: takes a model and a prompt, no target |
 | `tests/engines/qwen4/manual/draft_race_test.cpp` | 4,852 | hand-run harness: needs a model and a card, no target |
 
-16 live, 1 manual tool, 1 hand-run harness (18 total).
+19 live, 1 manual tool, 1 hand-run harness (21 total).
 
 `tests/engines/qwen4/host/guesses_test.cpp` links `src/spec/draft_policy.cpp`, which is outside
 this folder.
 
-## Documents (10)
+## Documents (11)
 
 `AGENTS.md`, `ARCHITECTURE.md`, `BENCH.md`, `FILES.md`, `GAP.md`, `ISOLATION.md`,
-`PROVENANCE.md`, `README.md`, `SUPPORT.md`, `TODO.md`.
+`MODEL.md`, `PROVENANCE.md`, `README.md`, `SUPPORT.md`, `TODO.md`.
 
 ## Build metadata
 

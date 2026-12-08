@@ -547,6 +547,10 @@ if(HYPER_BUILD_TESTS)
   hyper_add_suite_test(expert_brain_wiring_test tests/core/expert_brain_wiring_test.cpp src/hyper/arch/qwen4/experts/brain/conductor.cpp src/hyper/arch/qwen4/experts/brain/preload.cpp src/hyper/arch/qwen4/experts/brain/tiers.cpp src/hyper/arch/qwen4/runtime/net_load/schedule.cpp)
   target_include_directories(expert_brain_wiring_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
 
+  # the policy wiring contract: the -2 default yields a pool and a nonzero prefetch depth (no GPU)
+  hyper_add_suite_test(net_load_wiring_test tests/core/net_load_wiring_test.cpp src/hyper/arch/qwen4/runtime/net_load/policy.cpp)
+  target_include_directories(net_load_wiring_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+
   # HYPER_WINDOW_HALVES: the value decides, and an arch's refusal is final (the halves bug)
   hyper_add_suite_test(halves_policy_test tests/core/halves_policy_test.cpp)
   target_include_directories(halves_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)

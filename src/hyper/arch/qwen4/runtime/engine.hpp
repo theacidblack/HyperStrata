@@ -1059,6 +1059,10 @@ protected:
     size_t live_at_ = 0;         ///< written tokens since write_live_heat() last wrote the map's feed
     int full_cached_ = 0;        ///< the cache as load() filled it: its experts and their bytes
     size_t full_bytes_ = 0;
+    // The plan fill_expert_cache() gets from net_load::plan_memory(): the RAM expert pool load() builds when the
+    // operator named no --ram-experts-mib (-1: none, the mapping path), and the lookahead depth it turns on.
+    int64_t policy_ram_pool_mib_ = -1;
+    int policy_prefetch_depth_ = 0;
     float* scratch_ = nullptr;
     size_t scratch_at_ = 0;
     float* state_ = nullptr;     ///< every recurrent layer's state; with a draft block, hn_'s first row

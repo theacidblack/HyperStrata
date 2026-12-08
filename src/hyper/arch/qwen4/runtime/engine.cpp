@@ -6,6 +6,7 @@
 #include "halves_policy.hpp"
 #include "read_policy.hpp"
 #include "router_ahead.hpp"
+#include "net_load/policy.hpp"
 #include "experts/stage_copy.hpp"
 #include "experts/stage_plan.hpp"
 #include "experts/moe_group.hpp"
@@ -2636,10 +2637,40 @@ void Engine::fill_expert_cache() {
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     const size_t ram = ram_available(), files = gg_->bytes() + (dg_ ? dg_->bytes() : 0);
     ram_tight_ = ram > 0 && files + (5ULL << 30) > ram;
+    // The engine sizes itself (owner order 2026-12-08): an explicit flag wins, else plan_memory() decides from the
+    // card and the host.  This is what turns the router-lookahead predictor on by default.
+    net_load::Hardware hw;
+    hw.vram_total = total_b;
+    hw.vram_free = free_b;
+    hw.ram_total = hyper::platform::total_physical_memory();
+    hw.ram_avail = ram;
+    net_load::ModelNeeds needs;
+    needs.dense_bytes = dense_bytes_;
+    // full_bytes_ is only set at the end of this function, so the experts' bytes come from the geometry the loader
+    // just mapped: every routed expert's gate|up and down, over the MoE layers.
+    for (const Layer& L : layers_)
+        if (L.moe) needs.expert_bytes += (unsigned long long) n_expert_ * (unsigned long long) (L.gu2() + L.d_bytes);
+    // The whole context's KV as alloc_caches() (engine.cpp:4499) sized it: every kv_alloc() buffer, per > 0, the bound
+    // sequence's and the batch's.  A run with --kv-grow off keeps its caches in bufs_ too, so this covers both paths.
+    for (const Buf& b : bufs_)
+        if (b.per > 0) needs.kv_bytes += (unsigned long long) ((opt_.max_context + b.per - 1) / b.per) * b.bytes;
+    for (const Seq& q : seqs_)
+        for (const Buf& b : q.bufs)
+            if (b.per > 0) needs.kv_bytes += (unsigned long long) ((opt_.max_context + b.per - 1) / b.per) * b.bytes;
+    // TODO: the PLE row cache is Qwen4Options::ple_cache_bytes (qwen4.hpp:60), which this Engine base cannot reach;
+    // it is a host-RAM share the plan's margin already covers, so it stays 0 until an accessor exists.
+    needs.ple_cache_bytes = 0;
+    const net_load::Plan plan = net_load::plan_memory(hw, needs);
+    // What load() builds from it: the pool (-1: none, the mapping path) and the lookahead depth.  An explicit
+    // --ram-experts-mib is not the plan's to size; -2 is the default "adaptive hold" the plan replaces.
+    policy_ram_pool_mib_ = opt_.ram_experts_mib == -2 && plan.ram_experts > 0
+                               ? (int64_t) (plan.ram_experts >> 20) : -1;
+    policy_prefetch_depth_ = plan.expert_prefetch_depth;
     // 128 MiB at least, whatever was asked: that is the safe margin the system keeps on the card, and the expert
-    // cache takes every other byte the card can spare.  A bigger card reserves more (default_reserve_mib), so it
-    // swaps less; an explicit value is never allowed below the margin.
+    // cache takes every other byte the card can spare.  An explicit --vram-reserve-mib wins; else the plan's reserve
+    // is the default, and the card-size rule (default_reserve_mib) only stands behind it.
     reserve_mib_ = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 128) :
+                   plan.vram_reserve_mib > 0 ? plan.vram_reserve_mib :
                    default_reserve_mib(total_b, ram_tight_);
     // The family's own floor (kFamilies): a run config that names less than its card work needs still leaves it, so
     // a stale one cannot take a read's speed away without saying so.
@@ -4265,11 +4296,17 @@ void Engine::load(const Options& o) {
     // mapping, experts that do not fit are read back a fault at a time: on the lab's machine held to 12 GB, a
     // UD-Q3_K_M wrote 51, 73 and 99 tokens/s (a chat, after a 24,000-token prompt, a chat again) with every expert
     // mapped and 61, 88 and 120 with a budget of 6 GiB.
-    // The default is the whole file mapped: VRAM takes the experts that fit,
-    // and the CPU reads the rest through the mapping. No second buffer, no
-    // copy of the experts in RAM. --ram-experts-mib still asks for a pool when
-    // the user wants one explicitly.
-    if (opt_.ram_experts_mib >= 0) {
+    // The pool the engine builds: an explicit --ram-experts-mib wins, -1 stays the mapping path the operator's A/B
+    // uses, and -2 (the default adaptive hold) takes the pool plan_memory() sized in fill_expert_cache(); when the
+    // plan finds no pool, the file stays mapped as it always was: VRAM takes the experts that fit and the CPU reads
+    // the rest through the mapping, with no second copy in RAM.
+    const bool policy_pool = opt_.ram_experts_mib == -2 && policy_ram_pool_mib_ > 0;
+    const int64_t ram_pool_mib = opt_.ram_experts_mib >= 0 ? opt_.ram_experts_mib
+                                : policy_pool ? policy_ram_pool_mib_ : opt_.ram_experts_mib;
+    // ram_keep() and hold_experts() read Options::ram_experts_mib, so the plan's pool is settled into it here - what
+    // ram_experts_mib() documents as "as load() settled it" - and the RAM outside the slots splits the same budget.
+    if (ram_pool_mib >= 0) opt_.ram_experts_mib = ram_pool_mib;
+    if (ram_pool_mib >= 0) {
         // each size of slot takes the share of the budget its experts outside VRAM have of all of those
         pool_size_of_.assign(layers_.size(), 0);
         std::vector<size_t> outside;   // by size
@@ -4286,7 +4323,7 @@ void Engine::load(const Options& o) {
             pool_size_of_[il] = (uint8_t) c;
             for (int e = 0; e < n_expert_; ++e) outside[c] += L.slot[(size_t) e] ? 0 : b;
         }
-        const size_t want = ((size_t) opt_.ram_experts_mib << 20) / 4;   // a quarter of the budget; kept_ has the rest
+        const size_t want = ((size_t) ram_pool_mib << 20) / 4;   // a quarter of the budget; kept_ has the rest
         size_t all = 0, slots = 0;
         for (size_t b : outside) all += b;
         for (size_t c = 0; c < pool_sizes_.size(); ++c) {
@@ -4317,14 +4354,17 @@ void Engine::load(const Options& o) {
         for (int t = 0; t < 8; ++t) pool_threads_.emplace_back([this] { pool_loop(); });
         pool_state_.reset(new std::atomic<uint8_t>[slots]);
         for (size_t s = 0; s < slots; ++s) pool_state_[s].store(0);
-        // the next layer's top 8: the best of 0, 8, 12 and 16, and of 8 with the layer after's top 8 as well
-        prefetch_k_ = 8;
+        // The next layer's top 8: the best of 0, 8, 12 and 16, and of 8 with the layer after's top 8 as well.  When
+        // the pool is the plan's (the operator named no budget), the plan's own depth applies, clamped to the 1..4
+        // the lookahead was measured for; the buffers below stay sized for 8 parts, as they always were.
+        prefetch_k_ = policy_pool && policy_prefetch_depth_ > 0
+                          ? std::clamp(policy_prefetch_depth_, 1, 4) : 8;
         const size_t part = 16 * (size_t) n_expert_;   // a part's rows: up to 16
         ahead_dev_ = (float*) dmalloc(8 * part * sizeof(float), "scratch");
         h_ahead_ = (float*) hmalloc(8 * part * sizeof(float), "pinned memory");
     }
     const std::vector<uint8_t> keep = ram_keep();
-    if (opt_.ram_experts_mib >= 0) {
+    if (ram_pool_mib >= 0) {
         kept_ = keep;
         for (const Shards* sh : {gg_.get(), dg_.get()}) {
             if (!sh) continue;

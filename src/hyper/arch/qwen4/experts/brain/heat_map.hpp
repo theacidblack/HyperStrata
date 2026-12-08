@@ -1,0 +1,76 @@
+// src/hyper/arch/qwen4/experts/brain/heat_map.hpp - the tiered brain's persisted expert heat map.
+//
+// The engine's expert profile (format "hyper-expert-profile 2") is a cache order: a count and a hot share a
+// row.  The tiered brain needs more than an order - a decayed heat, the token clock it was last seen at, the
+// visits behind it and the tier it earned - and the two files are separate on purpose, so a profile reader
+// never has to understand a tier and this reader never edits the profile.
+//
+// The file is a versioned text form, one record a line, so a person can read it and a diff shows what moved.
+// This module is pure logic: encode a Map to a string and decode a string to a Map.  The caller owns every
+// path and every byte on disk; nothing here opens a file, asks the card or knows the model.
+#ifndef HYPER_QWEN4_EXPERTS_BRAIN_HEAT_MAP_HPP
+#define HYPER_QWEN4_EXPERTS_BRAIN_HEAT_MAP_HPP
+
+#include <string>
+#include <vector>
+
+namespace hyper::expert_brain {
+
+/// One expert's persisted record.  `heat` is a decayed score, finite and >= 0; `last_seen` is the engine's
+/// written-token clock, not a wall time; `tier` is a Tier value stored as its small integer.
+struct Entry {
+    int layer = 0;
+    int expert = 0;
+    float heat = 0.f;                 // decayed score, finite, >= 0
+    unsigned long long last_seen = 0; // written-token clock
+    unsigned int visits = 0;
+    unsigned char tier = 0;           // 0=out,1=P,2=B,3=W,4=C
+};
+
+enum class Tier : unsigned char { Out = 0, Predict = 1, Buffer = 2, Working = 3, Corpus = 4 };
+
+struct Map {
+    static constexpr int kSchema = 1;
+    static constexpr int kMaxEntries = 10240;
+    // identity, so a file for another GGUF is ignored rather than trusted
+    unsigned long long model_bytes = 0;
+    int n_layer = 0, n_expert = 0, n_routed = 0;
+    std::string model_sample;  // the engine's 12 MiB sample hash, text
+    std::string model_arch;    // e.g. "qwen4exp"
+    unsigned long long runs = 0;     // how many launches wrote this file
+    unsigned long long updated = 0;  // unix seconds
+    std::vector<Entry> entries;      // at most kMaxEntries, sorted by (layer, expert)
+};
+
+/// Serialise to the versioned text form.  False when the map cannot be written: more than kMaxEntries rows,
+/// a negative shape number, a negative layer or expert, a tier outside 0-4, a heat that is not finite or is
+/// negative, or a model arch or sample carrying a space, a newline or other byte the line cannot hold.
+/// `out` is untouched on false.
+bool encode(const Map& m, std::string& out);
+
+/// Parse the text form.  False on any line it cannot parse, on an unknown schema, on a missing identity key,
+/// on a bad identity number, on a tier outside 0-4, and on a file naming more than kMaxEntries records (a
+/// refusal, never a silent truncation).  Blank lines are skipped.  A decoded map is sanitized.
+bool decode(const std::string& text, Map& out);
+
+/// True when the map was written for this GGUF: bytes, arch and sample all match.
+bool same_model(const Map& m, unsigned long long model_bytes, const std::string& arch,
+                const std::string& sample);
+
+/// Sanitize, sort by (layer, expert) and drop the lowest-heat rows beyond kMaxEntries.  Ties in heat keep the
+/// lower (layer, expert).  Returns how many rows were dropped.
+int trim(Map& m);
+
+/// The same trim against an explicit cap, for a caller that keeps fewer rows than the format allows (the file
+/// still accepts up to kMaxEntries; a cap above kMaxEntries is clamped to it, below zero to zero).
+int trim(Map& m, int max_entries);
+
+/// Drop a non-finite or negative heat, clamp tier to 0-4, and drop duplicate (layer, expert) rows keeping the
+/// higher heat (a tie keeps the first seen).  Returns how many rows were dropped.  Called by decode() and
+/// trim().  Visits are unsigned, so a text claiming more than that range is clamped by decode()'s parse, not
+/// here.
+int sanitize(Map& m);
+
+}  // namespace hyper::expert_brain
+
+#endif  // HYPER_QWEN4_EXPERTS_BRAIN_HEAT_MAP_HPP

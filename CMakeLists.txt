@@ -503,6 +503,10 @@ if(HYPER_BUILD_TESTS)
   hyper_add_suite_test(net_load_report_test tests/core/net_load_report_test.cpp src/hyper/arch/qwen4/runtime/net_load/classes.cpp src/hyper/arch/qwen4/runtime/net_load/report.cpp)
   target_include_directories(net_load_report_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
 
+  # the persisted expert heat map: round trip, hash identity, trim/sanitize, refusals (no GPU, no model)
+  hyper_add_suite_test(heat_map_test tests/core/heat_map_test.cpp src/hyper/arch/qwen4/experts/brain/heat_map.cpp)
+  target_include_directories(heat_map_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+
   # HYPER_WINDOW_HALVES: the value decides, and an arch's refusal is final (the halves bug)
   hyper_add_suite_test(halves_policy_test tests/core/halves_policy_test.cpp)
   target_include_directories(halves_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)

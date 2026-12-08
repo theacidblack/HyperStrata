@@ -523,6 +523,10 @@ if(HYPER_BUILD_TESTS)
   hyper_add_suite_test(kv_arena_test tests/core/kv_arena_test.cpp src/hyper/arch/qwen4/cache/kv_host/arena.cpp)
   target_include_directories(kv_arena_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
 
+  # the net-load transfer scheduler: EDF within class, mandatory before warm before guess, drop/late (no GPU)
+  hyper_add_suite_test(net_load_schedule_test tests/core/net_load_schedule_test.cpp src/hyper/arch/qwen4/runtime/net_load/schedule.cpp)
+  target_include_directories(net_load_schedule_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+
   # HYPER_WINDOW_HALVES: the value decides, and an arch's refusal is final (the halves bug)
   hyper_add_suite_test(halves_policy_test tests/core/halves_policy_test.cpp)
   target_include_directories(halves_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)

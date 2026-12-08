@@ -15,6 +15,7 @@
 #pragma once
 
 #include "experts/cpu_experts.hpp"
+#include "experts/brain/conductor.hpp"
 #include "experts/expert_hint.hpp"
 #include "artifact/gguf_reader.hpp"
 #include "core/expert_policy.hpp"
@@ -1341,6 +1342,16 @@ protected:
     int prefetch_k_ = 0;   ///< the next MoE layer's guessed top k
     float* ahead_dev_ = nullptr;
     float* h_ahead_ = nullptr;
+    // HYPER_BRAIN=1: the conductor that turns the lookahead into the pool's preload/evict set.  Off by default:
+    // brain_on_ is false, conductor_ is null, and no line in moe(), moe_router() or pool_ahead() changes.
+    bool brain_on_ = false;
+    std::unique_ptr<hyper::expert_brain::Conductor> conductor_;
+    /// Per (layer, expert), 1 when the engine holds it (card slot, kept_ or a pool slot).  Rewritten from those
+    /// arrays at each decision point; it is a view of the engine's truth, never a second copy of it.
+    std::vector<unsigned char> brain_resident_;
+    std::vector<int> brain_cand_;     ///< one view's candidate ids: 16 rows * n_used
+    std::vector<float> brain_score_;  ///< the same candidates' weights
+    int brain_every_ = 256;           ///< written tokens between adapt() passes (the tier machine's own window)
     std::unique_ptr<std::atomic<uint8_t>[]> pool_state_;
     struct PoolJob {   ///< a piece of an expert's read into its slot, or with s = kTouch / kDrop pages of the mapping
         uint8_t* dst;
@@ -1362,6 +1373,21 @@ protected:
     bool pool_quit_ = false;
     std::vector<std::thread> pool_threads_;
     void pool_ahead(int j, int n, size_t part, int k);
+    /// One (layer, expert) through pool_ahead()'s own claim path.  A card slot, a kept RAM expert or a slot already
+    /// claimed is Skipped; a size whose slots are all held is NoSlot; otherwise the expert is queued into a slot.
+    /// The conductor's Preload actions enter here, so there is one loader for the stock top-k and the brain.
+    enum class Claim { Claimed, Skipped, NoSlot };
+    Claim pool_claim(int j, size_t e);
+    // HYPER_BRAIN=1: one conductor decision point, from the lookahead moe_router() left in h_ahead_ and this
+    // layer's routing already on the host in h_rl_.  Off, its first line returns.
+    void brain_prefetch(int il, int n, size_t part);
+    /// layers_[].slot, kept_ and pool_of_ for one layer, as the brain's resident map: 1 = the engine holds it.
+    /// Rewritten from the engine's own arrays at every tick; never stored back.
+    void brain_fill_resident(int layer);
+    /// One Evict action, on the one tier this engine can shrink a single expert: a pool slot is released and the
+    /// mapping's pages of that expert are dropped, as trim() drops them.  A card slot has no standalone evict
+    /// (it changes hands only through the follower's trade), so it is left alone, not poked into a hole.
+    void brain_evict(int layer, int expert);
     // HYPER_PREFETCH=1, with no RAM pool: prefetch_ahead() hands the next MoE layer's likeliest experts to a
     // thread that reads their bytes through the file cache, so the CPU's read of them finds the pages warm. One
     // job at a time, and a newer one replaces the one not started. Nothing goes into RAM but that thread's one

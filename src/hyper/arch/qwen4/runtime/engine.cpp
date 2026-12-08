@@ -4449,6 +4449,26 @@ void Engine::load(const Options& o) {
         pre_thread_ = std::thread([this] { prefetch_loop(); });
         pre_ready_ = true;
     }
+    // HYPER_BRAIN=1: the conductor, built only where its actions can land - a pool with slots, and the lookahead
+    // buffers that carry the prediction.  Off, or without either, brain_on_ stays false and every branch in this
+    // file is one bool test.  The cadence is the tier machine's own: moe() steps the conductor once per routed
+    // layer, the conductor advances its clock and decays heat once per token group (layers_per_token), and it runs
+    // adapt() once every brain_every_ written tokens.
+    {
+        const char* v = std::getenv("HYPER_BRAIN");
+        const bool arm = v && v[0] == '1' && v[1] == '\0';
+        if (arm && pool_ && prefetch_k_ > 0 && h_ahead_ && ahead_dev_ && n_used_ <= kMaxUsed) {
+            conductor_ = std::make_unique<hyper::expert_brain::Conductor>(n_layer_, n_expert_);
+            brain_resident_.assign((size_t) n_layer_ * (size_t) n_expert_, 0);
+            brain_cand_.assign((size_t) 16 * (size_t) kMaxUsed, 0);
+            brain_score_.assign((size_t) 16 * (size_t) kMaxUsed, 0.f);
+            const char* e = std::getenv("HYPER_BRAIN_EVERY");
+            const int every = e ? std::atoi(e) : 0;
+            brain_every_ = every > 0 ? every : 256;
+            conductor_->set_layer_cadence(n_moe_ > 0 ? n_moe_ : 1, brain_every_);
+            brain_on_ = true;
+        }
+    }
     // The census, once, after every class is sized: this is the one-shot site (CENSUS-MAP.md (a)).
     // One std::string, no card, no clock; the detail flag is read here and never again.
     net_detail_ = std::getenv("HYPER_NETLOAD_DETAIL") != nullptr;
@@ -5745,13 +5765,136 @@ void Engine::moe_router(const Layer& L, int n) {
        "read ahead");
 }
 
+// HYPER_BRAIN=1: one conductor decision point.  Called from moe() after the router event is waited on, when h_rl_
+// (this layer's scores) and h_ahead_ (the next MoE layer's scores) are both valid host data.  The tick is the
+// engine's real state: this layer's routed ids, the one lookahead view this engine predicts, the engine's own
+// residency, and the timing the engine measured (one slot's H2D at copy_ms_per_byte_, route_ms_ for a layer).  The
+// conductor's actions run in its fixed order - Preloads value-descending through pool_claim(), then Evicts
+// value-ascending through brain_evict() - and in no other order.
+void Engine::brain_prefetch(int il, int n, size_t part) {
+    if (!brain_on_ || !conductor_ || !pool_ || block_pass_ || n <= 0 || n > 16) return;
+    if (n_used_ <= 0 || n_used_ > kMaxUsed) return;
+    const size_t ne = (size_t) n_expert_;
+    const int per_row = n_used_;
+    float* const tmp = route_tmp_.data();
+    int ids[16 * kMaxUsed];
+    float wtmp[16 * kMaxUsed];
+    // This layer's routed ids, by the rule the row loop below spells out, from the scores already on the host.  The
+    // same call the row loop makes, so the brain observes exactly the routing the layer is about to compute.
+    for (int r = 0; r < n; ++r)
+        route(il, h_rl_ + (size_t) r * ne, tok_ ? tok_[r] : -1, ids + (size_t) r * per_row,
+              wtmp + (size_t) r * per_row, tmp);
+    // The view: the next MoE layer's router, scored on this layer's input by moe_router(), with the weights route()
+    // gives as the planner's score (non-negative, summed per row and capped there, which is what plan_preloads()
+    // expects).  part is the ev stream moe() is on, the same one moe_router() wrote.
+    hyper::expert_brain::LayerView view;
+    int n_views = 0;
+    int j = il + 1;
+    while (j < n_layer_ && !layers_[(size_t) j].moe) ++j;
+    if (j < n_layer_) {
+        int* const cand = brain_cand_.data();
+        float* const score = brain_score_.data();
+        for (int r = 0; r < n; ++r)
+            route(j, h_ahead_ + part * 16 * ne + (size_t) r * ne, -1, cand + (size_t) r * per_row,
+                  score + (size_t) r * per_row, tmp);
+        view.layer = j;
+        view.distance = 1;
+        view.cand = cand;
+        view.score = score;
+        view.rows = n;
+        view.per_row = per_row;
+        view.experts = n_expert_;
+        ++n_views;
+    }
+    brain_fill_resident(il);
+    if (n_views > 0) {
+        brain_fill_resident(j);
+        view.resident = brain_resident_.data() + (size_t) j * ne;
+    }
+    hyper::expert_brain::Tick t;
+    t.layer = il;
+    t.rows = n;
+    t.ids = ids;
+    t.per_row = per_row;
+    t.views = n_views > 0 ? &view : nullptr;
+    t.n_views = n_views;
+    t.resident = brain_resident_.data();
+    // One expert's H2D at the rate load() measured, else the conductor's documented estimate; one layer's compute
+    // from the staging path's own clock, else its estimate.  Both are engine numbers or named estimates, never a
+    // second source, and the arm-off path never reads either.
+    size_t slot_bytes = 0;
+    for (const Layer& M : layers_) if (M.moe) { slot_bytes = M.gu2() + M.d_bytes; break; }
+    t.copy_ms = (slot_bytes && copy_ms_per_byte_ > 0.0) ? (double) slot_bytes * copy_ms_per_byte_ : 0.146;
+    t.layer_ms = route_ms_ > 0.0 ? route_ms_ : 0.250;
+    t.n_expert = n_expert_;
+    t.n_layer = n_layer_;
+    constexpr int kActs = 64;
+    hyper::expert_brain::Action acts[kActs];
+    int cap = prefetch_k_ * n;   // the work the stock top-k did: k experts of each row
+    if (cap > kActs) cap = kActs;
+    const int na = conductor_->step(t, acts, cap);
+    for (int i = 0; i < na; ++i) {
+        const hyper::expert_brain::Action& a = acts[i];
+        if (a.layer < 0 || a.layer >= n_layer_ || a.expert < 0 || a.expert >= n_expert_) continue;
+        if (a.kind == hyper::expert_brain::ActKind::Preload) (void) pool_claim(a.layer, (size_t) a.expert);
+        else brain_evict(a.layer, a.expert);
+    }
+    // HYPER_BRAIN_TRACE=1: one line a decision point, never a token.  Unset (the default) the branch is one bool.
+    static const bool trace = [] {
+        const char* v = std::getenv("HYPER_BRAIN_TRACE");
+        return v && v[0] != '0';
+    }();
+    if (trace)
+        std::fprintf(stderr, "brain: tick L%d rows %d views %d depth %d pre %d ev %d\n", il, n, n_views,
+                     conductor_->last_depth(), conductor_->last_preloads(), conductor_->last_evicts());
+}
+
+// The engine's own residency as the brain reads it, one byte an expert.  layers_[].slot is the card, kept_ the RAM
+// working set, pool_of_ the pool's slots: exactly the three facts pool_claim() tests, so a Preload the planner
+// believes is missing is one the loader agrees is missing, and a hint can never disagree with the loader.  It is
+// rewritten from those arrays at each decision point and never stored back: one residency truth, viewed here.
+void Engine::brain_fill_resident(int layer) {
+    const Layer& L = layers_[(size_t) layer];
+    const size_t base = (size_t) layer * (size_t) n_expert_;
+    unsigned char* const row = brain_resident_.data() + base;
+    for (int e = 0; e < n_expert_; ++e) {
+        const size_t x = base + (size_t) e;
+        row[e] = (L.slot[(size_t) e] || (!kept_.empty() && kept_[x]) || (pool_ && pool_of_[x] >= 0)) ? 1u : 0u;
+    }
+}
+
+// One Evict action, on the tier this engine can shrink one expert at a time: a pool slot is released for another
+// expert, a kept RAM expert leaves the working set, and the expert's pages go as trim()'s go.  A card slot is left
+// alone: this engine has no standalone evict of a VRAM slot - it changes hands only when the follower's trade gives
+// it to another expert - so evicting a resident card expert is a no-op here, never a hole written into d_slots_.
+void Engine::brain_evict(int layer, int expert) {
+    const Layer& L = layers_[(size_t) layer];
+    if (L.slot[(size_t) expert]) return;   // the card's: the follower's trade owns it, not this path
+    const size_t x = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (pool_) {
+        const int32_t v = pool_of_[x];
+        if (v >= 0) {
+            // A slot being read or copied cannot be handed on; the brain's intent waits for the next tick.
+            if (pool_state_[(size_t) v].load(std::memory_order_acquire) != 0 || pool_pin_[(size_t) v]) return;
+            if (pool_prot_[(size_t) v]) {
+                pool_prot_[(size_t) v] = 0;
+                --pool_sizes_[pool_size_of_[(size_t) layer]].nprot;
+            }
+            pool_of_[x] = -1;
+            pool_who_[(size_t) v] = -1;
+            pool_ref_[(size_t) v] = 0;
+        }
+    }
+    if (!kept_.empty()) kept_[x] = 0;
+    expert_bytes(L, expert, expert + 1, drop_pages);
+}
+
 // Layer j's likeliest prefetch_k_ experts of each of n tokens, as moe_router() guessed them before ev_: those the CPU
 // would read from the files get a slot now, and pool_threads_ read them while this layer is computed, every token's
 // best guess first, then every token's second, and so on.  A slot read ahead is held through the calls up to its
 // layer's (a window's halves are a call each): held for the next call alone, it could go to the other half's misses
 // before its own half came to it.  It is on trial: one its layer does not use goes when the clock comes to it.
 void Engine::pool_ahead(int j, int n, size_t part, int k) {
-    const Layer& L = layers_[(size_t) j];
     const size_t ne = (size_t) n_expert_;
     k = std::min(k, 16);
     n = std::min(n, 16);
@@ -5775,16 +5918,28 @@ void Engine::pool_ahead(int j, int n, size_t part, int k) {
     for (int q = 0; q < k; ++q)
         for (int r = 0; r < n; ++r) {
             if (q >= m[r]) continue;
-            const size_t e = (size_t) top[r][q], x = (size_t) j * ne + e;
-            if (L.slot[e] || kept_[x] || pool_of_[x] >= 0) continue;
-            const size_t v = pool_victim(j);
-            if (v == SIZE_MAX) return;   // no slot to spare; what was queued is still read
-            if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
-            pool_who_[v] = (int64_t) x;
-            pool_of_[x] = (int32_t) v;
-            pool_tick_[v] = pool_now_ + 4;
-            pool_queue(L, e, (int32_t) v, false);
+            // no slot to spare: what was queued is still read
+            if (pool_claim(j, (size_t) top[r][q]) == Claim::NoSlot) return;
         }
+}
+
+// One (layer, expert) through the same claim path pool_ahead() takes, so the conductor's Preload actions and the
+// stock top-k share one loader and the swap machinery never learns of a second one.  A resident, kept or already
+// claimed expert is a no-op; a size whose slots are all held is reported.  pool_ahead() stops on it; the conductor
+// goes on to its next action, because a different layer is a different size class with slots of its own.
+Engine::Claim Engine::pool_claim(int j, size_t e) {
+    const Layer& L = layers_[(size_t) j];
+    const size_t ne = (size_t) n_expert_;
+    const size_t x = (size_t) j * ne + e;
+    if (L.slot[e] || kept_[x] || pool_of_[x] >= 0) return Claim::Skipped;
+    const size_t v = pool_victim(j);
+    if (v == SIZE_MAX) return Claim::NoSlot;
+    if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
+    pool_who_[v] = (int64_t) x;
+    pool_of_[x] = (int32_t) v;
+    pool_tick_[v] = pool_now_ + 4;
+    pool_queue(L, e, (int32_t) v, false);
+    return Claim::Claimed;
 }
 
 // Layer j's likeliest experts of each of n tokens, read through the file cache while this layer is computed, so
@@ -6298,15 +6453,23 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         rekeep();
         pool_reseed();
     }
+    // HYPER_BRAIN=1: with the arm on, the conductor decides the pool's preload/evict set at every routed layer and
+    // replaces the stock top-k.  It is cheap per layer because its own cadence (set_layer_cadence, set at load)
+    // records this layer's hits only; the clock, the heat decay and adapt() run once per token group.  Off, the
+    // stock pool_ahead()/prefetch_ahead() block below is the old block unchanged - one bool test is the whole cost.
     if (prefetch_k_ > 0 && !block_pass_ && n <= 16) {   // as moe_router() asked for it
         size_t part = 0;
         for (size_t q = 0; q < 8; ++q)
             if (ev_ == ev_row_[q]) part = q;
-        int j = il + 1;
-        while (j < n_layer_ && !layers_[(size_t) j].moe) ++j;
-        if (j < n_layer_) {   // into slots, or with no pool into the file cache (HYPER_PREFETCH=1).
-            if (pool_) pool_ahead(j, n, part, prefetch_k_);
-            else prefetch_ahead(j, n, part, prefetch_k_);
+        if (brain_on_) {
+            brain_prefetch(il, n, part);   // the conductor's set, in its own order
+        } else {
+            int j = il + 1;
+            while (j < n_layer_ && !layers_[(size_t) j].moe) ++j;
+            if (j < n_layer_) {   // into slots, or with no pool into the file cache (HYPER_PREFETCH=1).
+                if (pool_) pool_ahead(j, n, part, prefetch_k_);
+                else prefetch_ahead(j, n, part, prefetch_k_);
+            }
         }
     }
 

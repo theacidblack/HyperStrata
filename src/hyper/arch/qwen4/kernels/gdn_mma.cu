@@ -394,6 +394,13 @@ template<int C, int V, int B = 1> bool prepare_kernel(size_t available) {
     if (error != cudaSuccess) { (void) cudaGetLastError(); return false; }
     return true;
 }
+// The whole-head image is the widest chunk the schedule can ask for, so it is the one that bounds
+// kGdnChunkTokens.  At C=32 it is 147456 B, over the 101376 B floor of the listed lanes; this fires
+// before a widened chunk can ship with no occupancy left to run it.
+static_assert(sizeof(shared<hyper::kernels::kGdnChunkTokens, 128>) <=
+                  hyper::kernels::kGdnOptinSharedBytesFloor,
+              "the whole-head GDN chunk must fit the smallest shared-memory opt-in the listed lanes "
+              "have; C=32 needs 147456 B and cannot run at 1 CTA/SM, so widen the budget first");
 } // namespace
 namespace hyper::kernels {
 GdnMmaPath gdn_mma_device_path(int device, int heads) {
@@ -413,9 +420,12 @@ bool gdn_mma_prepare(int device, GdnMmaPath path) {
     std::call_once(once[device][index], [=] {
         const size_t bytes = device_info(device).shared_bytes;
         switch (path) {
-            case GdnMmaPath::whole_head: available[device][index] = prepare_kernel<16,128>(bytes); break;
-            case GdnMmaPath::slice32_one_block: available[device][index] = prepare_kernel<16,32,1>(bytes); break;
-            case GdnMmaPath::slice32_two_blocks: available[device][index] = prepare_kernel<16,32,2>(bytes); break;
+            case GdnMmaPath::whole_head:
+                available[device][index] = prepare_kernel<kGdnChunkTokens, 128>(bytes); break;
+            case GdnMmaPath::slice32_one_block:
+                available[device][index] = prepare_kernel<kGdnChunkTokens, 32, 1>(bytes); break;
+            case GdnMmaPath::slice32_two_blocks:
+                available[device][index] = prepare_kernel<kGdnChunkTokens, 32, 2>(bytes); break;
             default: break;
         }
     });
@@ -460,11 +470,11 @@ bool gdn_mma_try(const GdnMmaArgs& a, void* stream) {
 void gdn_mma_launch(const ggml_cuda_gdn_mma_args& a, GdnMmaPath path, cudaStream_t stream) {
     switch (path) {
         case GdnMmaPath::slice32_one_block:
-            gdn_single<16,32,1><<<a.H*a.n_seqs*4,dim3(32,8),sizeof(shared<16,32>),stream>>>(a); break;
+            gdn_single<kGdnChunkTokens,32,1><<<a.H*a.n_seqs*4,dim3(32,8),sizeof(shared<kGdnChunkTokens,32>),stream>>>(a); break;
         case GdnMmaPath::slice32_two_blocks:
-            gdn_single<16,32,2><<<a.H*a.n_seqs*4,dim3(32,8),sizeof(shared<16,32>),stream>>>(a); break;
+            gdn_single<kGdnChunkTokens,32,2><<<a.H*a.n_seqs*4,dim3(32,8),sizeof(shared<kGdnChunkTokens,32>),stream>>>(a); break;
         case GdnMmaPath::whole_head:
-            gdn_single<16,128><<<a.H*a.n_seqs,dim3(32,8),sizeof(shared<16,128>),stream>>>(a); break;
+            gdn_single<kGdnChunkTokens,128><<<a.H*a.n_seqs,dim3(32,8),sizeof(shared<kGdnChunkTokens,128>),stream>>>(a); break;
         default: throw std::invalid_argument("GDN MMA: launch without a prepared schedule");
     }
     const auto error = cudaGetLastError();

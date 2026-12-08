@@ -504,6 +504,22 @@ bool check_mma(const cudaDeviceProp& prop) {
     }
     return ok;
 }
+
+// The prompt chunk width is a decision, not a knob.  C=32 halves the serial chain (64 -> 32 steps a
+// 1024-row call) but the whole-head image the 32-head/46-SM schedule picks needs 147456 B, over the
+// 101376 B floor of the listed lanes, so it cannot launch at that schedule's 1-CTA/SM occupancy.  This
+// pins the width and the step count; a bare bump to 32 fails here (and at the kernel's static_assert)
+// before it can ship a chain half as long with no occupancy left to run it.
+bool check_chunk_width() {
+    constexpr int want = 16;
+    const bool ok = hyper::kernels::kGdnChunkTokens == want;
+    const int steps = 1024 / hyper::kernels::kGdnChunkTokens;
+    std::printf("%s chunk: %d tokens a serial step, %d steps a 1024-row call (C=32 would be %d; the "
+                "whole-head image grows to 147456 B over the %d B opt-in floor)\n",
+                ok ? "ok  " : "FAIL", hyper::kernels::kGdnChunkTokens, steps, 1024 / 32,
+                hyper::kernels::kGdnOptinSharedBytesFloor);
+    return ok;
+}
 #endif
 
 int run() {
@@ -525,6 +541,7 @@ int run() {
     ok = check_steps(12) && ok;
 #ifdef HYPER_GDN_MMA_KERNELS
     ok = check_mma(prop) && ok;
+    ok = check_chunk_width() && ok;
 #endif
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         std::printf("FAIL: CUDA %s\n", cudaGetErrorString(e));

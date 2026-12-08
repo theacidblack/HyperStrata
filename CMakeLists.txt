@@ -519,6 +519,10 @@ if(HYPER_BUILD_TESTS)
   hyper_add_suite_test(qwen4_moe_count_parity_test tests/core/qwen4_moe_count_parity_test.cpp)
   target_include_directories(qwen4_moe_count_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
 
+  # the KV host arena: the pinned authoritative bytes, block copies, bounds, page alignment (no GPU)
+  hyper_add_suite_test(kv_arena_test tests/core/kv_arena_test.cpp src/hyper/arch/qwen4/cache/kv_host/arena.cpp)
+  target_include_directories(kv_arena_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+
   # HYPER_WINDOW_HALVES: the value decides, and an arch's refusal is final (the halves bug)
   hyper_add_suite_test(halves_policy_test tests/core/halves_policy_test.cpp)
   target_include_directories(halves_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)

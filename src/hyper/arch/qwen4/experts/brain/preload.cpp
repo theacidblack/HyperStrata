@@ -1,16 +1,25 @@
 // src/hyper/arch/qwen4/experts/brain/preload.cpp - plan which experts to preload over several MoE layers.
 //
 // The planner reads the predicted routing of a handful of upcoming layers and picks the experts worth having
-// resident, discounted by how far ahead the layer is.  It never allocates: `out` is the caller's array, and
+// resident, weighted by how near the layer's deadline is.  It never allocates: `out` is the caller's array, and
 // each selection rescans the views so no scratch table is needed.  The cost is trivial at this size (a few
 // hundred candidates, cap is at most a handful), and it keeps the module free of any hidden storage.
 //
-// value(layer, expert) = sum over that layer's rows of the row's summed score for the expert, capped at 1.0
-// per row, then divided by the layer's distance (1 = next layer).  A duplicate (layer, expert) across rows is
-// one candidate whose value already carries the sum, so it appears once in the plan.
+// raw(layer, expert) = sum over that layer's rows of the row's summed score for the expert, capped at 1.0 per
+// row, summed over every view of the layer.  A duplicate (layer, expert) across rows is one candidate whose
+// value already carries the sum, so it appears once in the plan.
+//
+// value(layer, expert) = raw * proximity_weight(distance), distance = the nearest distance the key was
+// predicted at.  Pricing the whole mass at the nearest deadline is what keeps a near layer ahead of a deeper
+// one of equal raw value even when both are seen in several views; the old per-view division could pay the
+// same key twice and let a deeper key's second, farther view outvote a near key.
+//
+// A resident key is skipped by default (a copy it does not need), or discounted by kResidentDiscount under
+// ResidentPolicy::Discount so a held expert that is still wanted keeps its place without a copy.
 #include "preload.hpp"
 
 #include <cmath>
+#include <cstddef>
 
 namespace hyper::expert_brain {
 namespace {
@@ -29,6 +38,17 @@ bool is_resident(const LayerView& v, int expert) {
     return v.resident[expert] != 0;
 }
 
+// Whether the caller's own resident map holds (layer, expert).  A map without geometry is read as empty,
+// because the index cannot be formed without both dimensions.
+bool map_resident(const ResidentMap& m, int layer, int expert) {
+    if (!m.bits || layer < 0 || expert < 0) return false;
+    if (m.n_layer <= 0 || m.n_expert <= 0) return false;
+    if (layer >= m.n_layer) return false;
+    if (expert >= m.n_expert) return false;
+    const std::size_t idx = (std::size_t) layer * (std::size_t) m.n_expert + (std::size_t) expert;
+    return m.bits[idx] != 0;
+}
+
 // Whether (layer, expert) is a candidate in this view at all, for retain_stable.
 bool view_candidates(const LayerView& v, int layer, int expert) {
     if (v.layer != layer || !v.cand || v.rows <= 0 || v.per_row <= 0) return false;
@@ -38,13 +58,18 @@ bool view_candidates(const LayerView& v, int layer, int expert) {
     return false;
 }
 
-// value(layer, expert) and, through out_distance, the closest distance the key appears at.
-float key_value(const LayerView* views, int n_views, int layer, int expert, int* out_distance) {
-    float total = 0.f;
+// raw(layer, expert), the nearest distance the key appears at (through out_distance), and whether any view of
+// the layer or the caller's map already holds it (through out_held).  The value stays a pure function of what
+// was predicted; residency is reported, not applied, so the caller's policy decides what happens to it.
+float key_value(const LayerView* views, int n_views, int layer, int expert, const ResidentMap& map,
+                int* out_distance, bool* out_held) {
+    float raw = 0.f;
     int best_dist = -1;
+    bool held = false;
     for (int vi = 0; vi < n_views; ++vi) {
         const LayerView& v = views[vi];
         if (v.layer != layer) continue;
+        if (is_resident(v, expert)) held = true;
         if (!v.cand || !v.score || v.rows <= 0 || v.per_row <= 0) continue;
         bool found = false;
         float layer_sum = 0.f;
@@ -61,11 +86,14 @@ float key_value(const LayerView* views, int n_views, int layer, int expert, int*
         }
         if (!found) continue;
         const int d = view_distance(v);
-        total += layer_sum / (float) d;
+        raw += layer_sum;
         if (best_dist < 0 || d < best_dist) best_dist = d;
     }
-    if (out_distance) *out_distance = best_dist < 0 ? 1 : best_dist;
-    return total;
+    if (map_resident(map, layer, expert)) held = true;
+    const int d = best_dist < 0 ? 1 : best_dist;
+    if (out_distance) *out_distance = d;
+    if (out_held) *out_held = held;
+    return raw * proximity_weight(d);
 }
 
 // Strict ordering: higher value, then nearer, then lower layer, then lower expert.
@@ -77,15 +105,15 @@ bool outranks(float val, int dist, int layer, int expert,
     return expert < best_expert;
 }
 
-}  // namespace
-
-int plan_preloads(const LayerView* views, int n_views, int cap, Pick* out) {
+int plan_core(const LayerView* views, int n_views, int cap, Pick* out, const PlanParams& params) {
     if (!views || n_views <= 0 || !out || cap <= 0) return 0;
+    const bool discount = params.resident_policy == ResidentPolicy::Discount;
     int written = 0;
     for (int slot = 0; slot < cap; ++slot) {
         bool have = false;
         float best_val = 0.f;
         int best_dist = 1, best_layer = 0, best_expert = 0;
+        bool best_held = false;
         for (int vi = 0; vi < n_views; ++vi) {
             const LayerView& v = views[vi];
             if (!v.cand || !v.score || v.rows <= 0 || v.per_row <= 0) continue;
@@ -94,7 +122,8 @@ int plan_preloads(const LayerView* views, int n_views, int cap, Pick* out) {
                 const int e = v.cand[i];
                 if (e < 0) continue;
                 if (v.experts > 0 && e >= v.experts) continue;
-                if (is_resident(v, e)) continue;
+                // Default path's cheap gate: this view says the slot already holds it, so there is no copy.
+                if (!discount && is_resident(v, e)) continue;
                 bool chosen = false;
                 for (int k = 0; k < written; ++k)
                     if (out[k].layer == v.layer && out[k].expert == e) {
@@ -103,13 +132,18 @@ int plan_preloads(const LayerView* views, int n_views, int cap, Pick* out) {
                     }
                 if (chosen) continue;
                 int dist = 1;
-                const float val = key_value(views, n_views, v.layer, e, &dist);
+                bool held = false;
+                float val = key_value(views, n_views, v.layer, e, params.resident, &dist, &held);
+                // The map may know what the view did not: a resident key is still not a copy by default.
+                if (!discount && held) continue;
+                if (discount && held) val *= kResidentDiscount;
                 if (!have || outranks(val, dist, v.layer, e, best_val, best_dist, best_layer, best_expert)) {
                     have = true;
                     best_val = val;
                     best_dist = dist;
                     best_layer = v.layer;
                     best_expert = e;
+                    best_held = held;
                 }
             }
         }
@@ -119,8 +153,19 @@ int plan_preloads(const LayerView* views, int n_views, int cap, Pick* out) {
         p.expert = best_expert;
         p.value = best_val;
         p.distance = best_dist;
+        p.resident = best_held;
     }
     return written;
+}
+
+}  // namespace
+
+int plan_preloads(const LayerView* views, int n_views, int cap, Pick* out) {
+    return plan_core(views, n_views, cap, out, PlanParams{});
+}
+
+int plan_preloads(const LayerView* views, int n_views, int cap, Pick* out, const PlanParams& params) {
+    return plan_core(views, n_views, cap, out, params);
 }
 
 int preload_depth(double copy_ms, double layer_ms) {

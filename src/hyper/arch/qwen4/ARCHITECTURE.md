@@ -104,8 +104,8 @@ defect; see `AGENTS.md` section 3.
 | `attention/qwen4_attend_mask.cu` | `attend_mask_q4`, `attend_mask_q8` | dense attention restricted to the selected blocks plus the trailing block; the walk visits each selected block's 4 tokens as an ascending range | 2.0 ms a row at 131072, 13.5x at 32768 and 2.5x at 4096 versus the prefix scan, bit-identical; parity with dense `attend()` better than 1.2e-7 |
 | `attention/qwen4_qsa.cu` | `qsa_store_raw_f16`, `qsa_query_f16`, `qsa_pool_f16`, `qsa_score_f16`, `qsa_select_device` | raw key store, query norm and RoPE, 4-token mean pool, rectified head score, top-512 MSD radix select | select 81 us at 32768 blocks (reported; no written log in this folder); an earlier 323 us is recorded |
 | `ple/qwen4_ple_block.cu` | `ple_norm`, `ple_gate`, `ple_conv`, `ple_add`, `ple_postops_normgate` | grouped RMS, gate, 4-tap dilation-3 conv, the add and the ring write in two launches | PENDING; the page read is 197 us cold |
-| `experts/qwen4_shexp.cu` | `shexp_fused` | the shared expert in one launch at a decode window | PENDING |
-| `hyper_connections/qwen4_hc.cu` | `hc_norm`, `hc_pre`, `hc_mean`, `hc_combine`, `hc_read_fused`, `hc_combine_norm` | four-stream RMS, SiLU, inject, the mean, `X + b*h` | PENDING |
+| `experts/qwen4_shexp.cu` | `shexp_fused` | the shared expert in three launches at a decode window, tiled 32 output rows a block | PENDING |
+| `hyper_connections/qwen4_hc.cu` | `hc_norm`, `hc_pre`, `hc_mean`, `hc_combine`, `hc_read_fused`, `hc_combine_norm` | four-stream RMS, SiLU, inject, the mean, `X + b*h`; `hc_read_fused` runs as hc_norm plus two launches tiled over their output rows | PENDING |
 | `gdn/qwen4_gdn.cu` | `gdn_fused` | conv4 and SiLU, delta rule, `sigmoid(z)` gate in one launch | 2.41 / 2.56 / 1.66 / 1.18 / 1.16 / 0.80 / 0.66x at n = 1, 2, 4, 8, 16, 32, 64; +3.0% decode at ctx 4096 |
 | `drafter/qwen4_mtp.cu` | `mtp_pack` | interleaves the normed token embedding and one normed HC stream into `eh_proj`'s rows | PENDING |
 

@@ -1,11 +1,12 @@
 // tests/core/qwen4_shexp_test.cpp - Qwen4's shared expert, fused for decode.
 //
 // No GPU and no model.  The shared expert is six launches a block in qwen4.cpp's moe_shared (gate lin, up lin,
-// swiglu_clamp, down lin, gate_inp lin, mul_sigmoid); qwen4_shexp.cu puts the six in one launch.  This test
-// builds synthetic Q8_0 weights and a synthetic Q8_1 input through the header's own readers and writers, then
-// holds the fused reference to two independent answers: a double-precision oracle written from the model's
+// swiglu_clamp, down lin, gate_inp lin, mul_sigmoid); qwen4_shexp.cu runs them as three tiled launches.  This
+// test builds synthetic Q8_0 weights and a synthetic Q8_1 input through the header's own readers and writers,
+// then holds the fused reference to two independent answers: a double-precision oracle written from the model's
 // formulas, and the straight six-step chain (shexp_split) over the same bytes.  Rows 1, 2, 4 and 8, limits 0
-// and 7, at the 1e-4 relative bar.  It also pins the block layouts, the guard, and that fo is overwritten.
+// and 7, at the 1e-4 relative bar.  It also pins the block layouts, the guard, that fo is overwritten, and the
+// launch geometry that spreads one row over 81 blocks.
 #include "experts/qwen4_shexp.hpp"
 
 #include <algorithm>
@@ -283,6 +284,22 @@ int main() {
                             fused.data(), e, hid, rows);
         oracle(xd, xn, gdq, udq, ddq, zero, 7.f, e, hid, rows, half);
         check(within(fused, half, 1e-4f), "a zero gate_inp is sigmoid(0) = 0.5, and the oracle agrees");
+    }
+
+    // The decode launch geometry: one row of the real shape must spread over more than one block, and the tiles
+    // are whole 32-row slices of the output, so every output row is covered exactly once.  A revert to one block
+    // a row fails these without a card.
+    {
+        const int E = 2048, HID = 512;
+        check(q4::shexp_gate_up_blocks(1, HID) == 16, "1 row: the gate/up launch is 16 blocks, not one");
+        check(q4::shexp_down_blocks(1, E) == 64, "1 row: the down launch is 64 blocks, not one");
+        check(q4::shexp_gate_inp_blocks(1) == 1, "1 row: the 2048-multiply gate dot stays one block");
+        check(q4::shexp_gate_up_blocks(1, HID) + q4::shexp_gate_inp_blocks(1) + q4::shexp_down_blocks(1, E) > 46,
+              "1 row: the fused expert spreads over more blocks than the card has SMs");
+        check(HID % q4::kShexpTileRows == 0 && E % q4::kShexpTileRows == 0,
+              "the tiled widths are whole 32-row tiles, so no output row is missed or done twice");
+        check(q4::shexp_gate_up_blocks(8, HID) == 8 * q4::shexp_gate_up_blocks(1, HID),
+              "8 rows: the gate/up block count scales with the rows");
     }
 
     std::printf("qwen4_shexp_test: %d checks, %d failed\n", g_checks, g_fail);

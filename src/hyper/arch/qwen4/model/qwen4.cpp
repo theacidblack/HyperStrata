@@ -1106,21 +1106,21 @@ void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, 
         mean(xh_in);
         return;
     }
-    // A decode window's rows: both products are GEMVs, so the norm, the two epilogues and the gated mean fold
-    // into the read's own launch (qwen4_hc.cu hc_read_fused).  Five calls become one, and at a window a token
-    // that is the difference between the port and an engine.  The five-call path stays for a prompt batch,
-    // where the products are GEMMs and the card's tiles win.
-    // The five-call path is the default: its two products are the decode MMVQ kernel.  The fused kernel keeps one
-    // block a row; measured at 1.25 ms a call for three rows it was the window's largest cost, 10x the five calls.
-    // HYPER_HC_FUSED=1 is the control arm that measures the old fused read.
+    // A decode window's rows: both products are GEMVs, so the norm, the down product with its epilogues and the
+    // up product folded into the gated mean run as hc_read_fused (qwen4_hc.cu): three launches, each tiled over
+    // its output rows, against the five calls.  The five-call path stays for a prompt batch, where the products
+    // are GEMMs and the card's tiles win.
+    // The five-call path is the default: its two products are the decode MMVQ kernel.  The fused read was measured
+    // at 1.25 ms a call for three rows as a single block a row, the window's largest cost, 10x the five calls; it
+    // now tiles its output rows across the SMs, and HYPER_HC_FUSED=1 is still the control arm that measures it.
     static const bool hc_fused = [] {
         const char* v = std::getenv("HYPER_HC_FUSED");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     if (hc_fused && !q8_h0 && n <= kHcFusedRows && down_inject.type == kGgmlQ8_0 && up.type == kGgmlQ8_0 &&
         down_inject.n_in == hc * e && down_inject.n_out == lr + hc && up.n_in == lr && up.n_out == hc * e) {
-        qwen4::hc_read_fused(resid, fp(norm), down_inject.p, up.p, hc_xh_, b, h0, hc, e, lr + hc, n, rms_eps_,
-                             st_);
+        qwen4::hc_read_fused(resid, fp(norm), down_inject.p, up.p, hc_xh_, hc_lo_, b, h0, hc, e, lr + hc, n,
+                             rms_eps_, st_);
         return;
     }
     // The fast read: the grouped norm and the SiLU/inject epilogue each write the Q8_1 activation image too, so
@@ -1814,12 +1814,13 @@ bool Qwen4::route_card(int, int n, int32_t* ids, float* w) {
 // The shared expert, times the sigmoid of its own gate.
 void Qwen4::moe_shared(const Layer& L, int il, int n) {
     // Six launches a layer, forty layers a token: gate and up, the swiglu, down, the scalar shexp gate dot and its
-    // sigmoid.  At a decode window that is one launch (qwen4_shexp.cu), with the same block readers the gate/up
-    // lin already used (Q8_1 input, Q8_0 weights, f32 gate row) and the layer's own clamp.
+    // sigmoid.  At a decode window that is three launches (qwen4_shexp.cu), tiled over the output rows, with the
+    // same block readers the gate/up lin already used (Q8_1 input, Q8_0 weights, f32 gate row) and the layer's
+    // own clamp.
     constexpr uint32_t kGgmlQ8_0 = 8;
-    // The fused launch runs one block a row.  At a decode row that is one SM on 3.1 MB of weights, which is a
-    // latency, not a bandwidth, measurement: measured 2026-12-06, mode A, 11.4 t/s fused against **39.0 t/s** on
-    // the six calls, so the six calls are the default and the fused launch is the control arm
+    // The fused launch ran one block a row, which at a decode row is one SM on 3.1 MB of weights: measured
+    // 2026-12-06, mode A, 11.4 t/s fused against **39.0 t/s** on the six calls.  It now runs three tiled launches
+    // (hid/32 + 1 + e/32 blocks a row), so the six calls stay the default and the fused path is the control arm
     // (HYPER_SHEXP_FUSED=1).  Do not flip this back without a same-binary A/B.
     static const bool shexp_fused_on = [] {
         const char* v = std::getenv("HYPER_SHEXP_FUSED");
@@ -1829,9 +1830,11 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
         L.sh_up.type == kGgmlQ8_0 && L.sh_down.type == kGgmlQ8_0 && L.sh_gate.n_in == n_embd_ &&
         L.sh_gate.n_out == n_ff_shexp_ && L.sh_up.n_in == n_embd_ && L.sh_up.n_out == n_ff_shexp_ &&
         L.sh_down.n_in == n_ff_shexp_ && L.sh_down.n_out == n_embd_ && xn_ != nullptr && xq_ != nullptr &&
-        blocks_[(size_t) il].sh_gate_inp.p != nullptr) {
+        h_ != nullptr && sg_ != nullptr && blocks_[(size_t) il].sh_gate_inp.p != nullptr) {
+        // h_ is the swiglu output's buffer and sg_ the gate's, both unused by the fused path: the first carries
+        // the Q8_1 image of h and the second the sigmoid, so the three launches have no scratch of their own.
         qwen4::shexp_fused(xq_, xn_, L.sh_gate.p, L.sh_up.p, L.sh_down.p, fp(blocks_[(size_t) il].sh_gate_inp),
-                           clamp_shexp_[(size_t) il], fo_, n_embd_, n_ff_shexp_, n, st_);
+                           clamp_shexp_[(size_t) il], fo_, h_, sg_, n_embd_, n_ff_shexp_, n, st_);
         return;
     }
     lin(L.sh_gate, xn_, g_, n, xq_);

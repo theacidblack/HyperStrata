@@ -16,9 +16,9 @@
 //
 // At decode row counts the read above is five launches (norm, down lin, epilogues, up lin, mean) and the
 // write-back plus the next norm is two, about 480 launches a token over 40 blocks.  This file therefore also
-// declares a fused read, hc_read_fused (norm, down, epilogues and the up GEMV folded into the mean, one launch
-// a row), and hc_combine_norm (write-back and norm, one launch a (row, stream)).  The five-call path stays and
-// is still what prefill calls.
+// declares a fused read, hc_read_fused (norm, down and epilogues, then the up GEMV folded into the mean: three
+// launches a row, each tiled over its output rows so one row spreads over the card's SMs), and hc_combine_norm
+// (write-back and norm, one launch a (row, stream)).  The five-call path stays and is still what prefill calls.
 //
 // Provenance: the fused shape follows the reference engines' hc_fused idea, reimplemented here.  No code was
 // copied; the arithmetic is the five-call sequence's, in its order.
@@ -68,14 +68,30 @@ void hc_pre(const float* u, float* lo, float* b, int hc, int lr, int stride, int
 void hc_mean(const float* gate, const float* xh, float* h0, int hc, int e, int rows, void* stream);
 void hc_combine(float* r, const float* h, const float* b, int hc, int e, int rows, void* stream);
 
-/// The whole read in one launch, for decode row counts.  Arithmetic identical to hc_norm, the down lin, hc_pre,
-/// the up lin and hc_mean, in that order; hc_norm's reduction order is kept, so xh is its result bit for bit.
-/// down_q8 is lr_stored x (hc*e) values, up_q8 is (hc*e) x lr values, both Q8_0 blocks (32 values: one fp16 scale
-/// then 32 int8 codes, 34 bytes).  lr = lr_stored - hc.  b may be null (the final mixer).  rows <= 0, or a shape
-/// whose d = hc*e or lr is not whole Q8_0 blocks, is a no-op.  One block a row, 256 threads, shared memory of
-/// (hc*e + lr_stored + lr) floats: rows 1..8, hc 4, e 2048, lr 256 is 34832 bytes, the shape this path is for.
+/// The read in three launches for decode row counts: hc_norm, then the down GEMV with the SiLU/inject epilogues,
+/// then the up GEMV folded into the gated mean.  Arithmetic identical to hc_norm, the down lin, hc_pre, the up
+/// lin and hc_mean, in that order; hc_norm's reduction order is kept, so xh is its result bit for bit, and each
+/// product's output element keeps its own walk, so lo, b and h0 are the one-block read's answers too.  down_q8 is
+/// lr_stored x (hc*e) values, up_q8 is (hc*e) x lr values, both Q8_0 blocks (32 values: one fp16 scale then 32
+/// int8 codes, 34 bytes).  lr = lr_stored - hc.  lo is scratch of lr floats a row (the SiLU of the rank rows, the
+/// up GEMV's input) and must be non-null.  b may be null (the final mixer).  rows <= 0, a shape whose d = hc*e or
+/// lr is not whole Q8_0 blocks, or a null lo is a no-op.  The launches tile their output rows instead of putting
+/// the whole read on one block: the down product is one warp an output row and eight rows a block, the folded
+/// mean one thread an output channel and 128 channels a block.
 void hc_read_fused(const float* resid, const float* gamma, const void* down_q8, const void* up_q8, float* xh,
-                   float* b, float* h0, int hc, int e, int lr_stored, int rows, float eps, void* stream);
+                   float* lo, float* b, float* h0, int hc, int e, int lr_stored, int rows, float eps,
+                   void* stream);
+
+/// The tiling hc_read_fused launches with, exposed so a host test can hold the geometry without a card: warps
+/// (output rows) a down block serves and output channels a folded-mean block serves, and the block counts.
+constexpr int kHcReadDownWarps = 8;
+constexpr int kHcReadUpThreads = 128;
+constexpr int hc_read_down_blocks(int rows, int lr_stored) {
+    return rows > 0 && lr_stored > 0 ? rows * ((lr_stored + kHcReadDownWarps - 1) / kHcReadDownWarps) : 0;
+}
+constexpr int hc_read_up_blocks(int rows, int e) {
+    return rows > 0 && e > 0 ? rows * ((e + kHcReadUpThreads - 1) / kHcReadUpThreads) : 0;
+}
 
 /// The write-back and the next layer's read in one launch, one block a (row, stream).  Arithmetic identical to
 /// hc_combine followed by hc_norm, with the norm reading the written r and hc_norm_kernel's reduction order, so

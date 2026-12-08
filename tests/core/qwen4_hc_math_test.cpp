@@ -501,6 +501,22 @@ int main() {
         check_has(cu, "bool hc_fast_enabled()", "the flag is read once, in hc_fast_enabled()");
     }
 
+    // The tiled read's launch geometry: a decode row's two products must spread over more than one block, and the
+    // source must still launch the tiled kernels rather than a single block holding the whole row.  A revert to
+    // one block a row fails both without a card.
+    {
+        const int E = 2048, LRS = 260;
+        check(q4::hc_read_down_blocks(1, LRS) > 1, "hc_read_fused: 1 row's down product is more than one block");
+        check(q4::hc_read_up_blocks(1, E) > 1, "hc_read_fused: 1 row's folded mean is more than one block");
+        check(q4::hc_read_down_blocks(1, LRS) == (LRS + q4::kHcReadDownWarps - 1) / q4::kHcReadDownWarps,
+              "hc_read_fused: the down grid is one block an 8-row tile");
+        check(q4::hc_read_up_blocks(1, E) == E / q4::kHcReadUpThreads,
+              "hc_read_fused: the mean grid is one block a 128-channel tile");
+        const std::string cu = read_source("hyper_connections/qwen4_hc.cu");
+        check_has(cu, "hc_read_down_kernel", "the read's down product is its own tiled launch");
+        check_has(cu, "hc_read_up_kernel", "the read's folded mean is its own tiled launch");
+    }
+
     std::printf("qwen4_hc_math_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

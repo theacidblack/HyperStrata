@@ -10,7 +10,8 @@
 //   fo *= sigmoid(sg)      mul_sigmoid(fo_, sg_, n_embd_, n, 1, true)
 //
 // That is six launches a block, forty blocks a token, and at decode each product is a GEMV: 240 launches a
-// token for about 3.1 M multiply-adds a layer.  This file offers the whole shared expert in one launch a row.
+// token for about 3.1 M multiply-adds a layer.  This file offers the whole shared expert in three launches a
+// row, each one tiled over its output rows so a decode row spreads over the card's SMs instead of running on one.
 //
 // Shapes (dev/docs/models/qwen4.md): ffn_gate_shexp [2048, 512] Q8_0, ffn_up_shexp [2048, 512] Q8_0,
 // ffn_down_shexp [512, 2048] Q8_0, ffn_gate_inp_shexp [2048] F32.  So e = 2048 values in and hid = 512 wide.
@@ -38,9 +39,9 @@ namespace hyper::qwen4 {
 constexpr int kShexpQ8BlockValues = 32;    ///< values in one Q8_0 or Q8_1 block
 constexpr int kShexpQ8_0BlockBytes = 34;   ///< one fp16 scale then 32 int8 codes
 constexpr int kShexpQ8_1BlockBytes = 36;   ///< one fp16 scale, one fp16 sum, then 32 int8 codes
-/// The decode window this path is claimed for.  One block a row, so the kernel itself takes more.
+/// The decode window this path is claimed for.  The gate/up, gate_inp and down launches scale with the rows.
 constexpr int kShexpFusedRows = 8;
-/// What the launched kernel accepts; above it a caller keeps the six-call chain (a prompt batch).
+/// What the launched kernels accept; above it a caller keeps the six-call chain (a prompt batch).
 constexpr int kShexpFusedMaxRows = 16;
 
 /// The shape contract of shexp_fused(): whole quant blocks, a positive row count, the fused window.  The CUDA
@@ -50,15 +51,38 @@ inline bool shexp_fused_fits(int e, int hid, int rows) {
            e % kShexpQ8BlockValues == 0 && hid % kShexpQ8BlockValues == 0;
 }
 
-/// The shared expert in one launch for decode row counts (claimed for rows <= 8; the kernel takes up to 16).
+/// One Qwen4 output tile: 32 rows, one warp, and exactly one Q8_1 block of h.  A block owns this slice of the
+/// output rows and each of its threads walks a whole dot product in the input's block order, so an output
+/// element's summation order is the one it had when a single block did the whole expert; only the number of SMs
+/// the launch touches changed.  The reduction is never split across blocks, and the dot's terms are never
+/// reordered, so the arithmetic is bit for bit the old launch's.
+constexpr int kShexpTileRows = 32;
+
+/// The blocks a fused call launches.  The gate/up and down kernels are tiled over their output rows (hid/32 and
+/// e/32 tiles a row).  The gate_inp dot is 2048 multiplies and stays one block a row: its sum is a 256-thread
+/// tree whose order a wider grid would change, and the work is below any tile's break-even.
+constexpr int shexp_gate_up_blocks(int rows, int hid) {
+    return rows > 0 && hid >= kShexpTileRows ? rows * (hid / kShexpTileRows) : 0;
+}
+constexpr int shexp_gate_inp_blocks(int rows) { return rows > 0 ? rows : 0; }
+constexpr int shexp_down_blocks(int rows, int e) {
+    return rows > 0 && e >= kShexpTileRows ? rows * (e / kShexpTileRows) : 0;
+}
+
+/// The shared expert in three launches for decode row counts (claimed for rows <= 8; the kernels take up to 16).
 /// xq_q8_1 is `rows` rows of e values already in Q8_1 (e/32 blocks of 36 bytes a row); xn is the same rows in
 /// f32 and is what the gate_inp dot reads, because that weight is F32 and lin(..., xn_, ...) takes gemv_f32's
 /// path over f32, not over the Q8_1 codes.  gate_q8 and up_q8 are hid rows of e values, down_q8 is e rows of
 /// hid values, all Q8_0.  gate_inp is e f32 values.  fo is `rows` rows of e f32 values and is overwritten, not
-/// accumulated, exactly as lin(B.sh_down, h_, fo_, n) overwrites it.  clamp is clamp_shexp_[il].
-/// rows <= 0, e <= 0, hid <= 0, rows > 16, or a width that is not whole 32-value blocks is a no-op.
+/// accumulated, exactly as lin(B.sh_down, h_, fo_, n) overwrites it.  clamp is clamp_shexp_[il].  hq is scratch
+/// of rows*(hid/32)*36 bytes for the Q8_1 image of h and sig is rows floats for the gate's sigmoid; both must be
+/// non-null, because the gate/up launch writes h's image and the gate_inp launch writes the sigmoid for the down
+/// launch to read.
+/// rows <= 0, e <= 0, hid <= 0, rows > 16, a width that is not whole 32-value blocks, or a null scratch is a
+/// no-op.
 void shexp_fused(const void* xq_q8_1, const float* xn, const void* gate_q8, const void* up_q8, const void* down_q8,
-                 const float* gate_inp, float clamp, float* fo, int e, int hid, int rows, void* stream);
+                 const float* gate_inp, float clamp, float* fo, void* hq, float* sig, int e, int hid, int rows,
+                 void* stream);
 
 #ifndef __CUDACC__
 // --------------------------------------------------------------------------------------------- host section

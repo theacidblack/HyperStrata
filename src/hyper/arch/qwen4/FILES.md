@@ -4,7 +4,7 @@ Inventory of `src/hyper/arch/qwen4`, wave 2 (2026-12-07), byte counts refreshed
 after the wave-3 return. Every row and every count below was derived by listing
 this folder; no number here is carried over from an earlier page.
 
-Totals: **126 files, 2,790,876 bytes**. That is 125 source and document files
+Totals: **126 files, 2,793,602 bytes**. That is 125 source and document files
 plus `BUILD.txt`. The 125 are 35 compiled sources, 80 headers (`.hpp`/`.cuh`)
 and 10 Markdown documents.
 
@@ -56,8 +56,8 @@ forwarding stub.
 
 | file | bytes | role |
 | --- | ---: | --- |
-| `qwen4_hc.cu` | 23,657 | hyper-connection kernels |
-| `qwen4_hc.hpp` | 18,356 | hyper-connection declarations |
+| `qwen4_hc.cu` | 23,177 | hyper-connection kernels |
+| `qwen4_hc.hpp` | 19,500 | hyper-connection declarations |
 | `qwen4_hc2.cu` | 15,624 | the second hyper-connection pass |
 | `qwen4_hc2.hpp` | 3,680 | its declarations |
 
@@ -99,8 +99,8 @@ forwarding stub.
 | `expert_hint.hpp` | 18,869 | which experts are used together, and which follow which |
 | `stage_copy.hpp` | 4,114 | non-overlapping copies into upload-only buffers |
 | `stage_plan.hpp` | 3,681 | the staging path's host decisions, apart from its DMA |
-| `qwen4_shexp.cu` | 9,197 | the shared-expert kernel |
-| `qwen4_shexp.hpp` | 16,681 | its declarations |
+| `qwen4_shexp.cu` | 9,577 | the shared-expert kernel |
+| `qwen4_shexp.hpp` | 18,363 | its declarations |
 
 ## drafter/ (5)
 

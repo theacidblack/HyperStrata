@@ -4,11 +4,11 @@
 // four launches here: grouped RMSNorm, the down/inject epilogues, the gated mean, and the write-back.  The two
 // matrix products go through the unit's existing lin() (Q8_0 weights).  See qwen4_hc.hpp for the formulas.
 //
-// At decode row counts that chain is launch-bound, so two fused kernels sit beside it: hc_read_fused_kernel
-// (the norm, the down GEMV over Q8_0, the epilogues and the up GEMV folded into the gated mean, one launch a
-// row) and hc_combine_norm_kernel (the write-back and the next norm, one launch a (row, stream)).  Two more pair
-// the Q8_1 images into those launches: hc_mean_q8_kernel (the gated mean and h0's image) and
-// hc_combine_norm_q8_kernel (the write-back, the next norm and xh's image), which delete the separate
+// At decode row counts that chain is launch-bound, so a smaller read sits beside it: hc_read_fused (hc_norm, the
+// down GEMV over Q8_0 with its epilogues, then the up GEMV folded into the gated mean, three launches a row, each
+// tiled over its output rows) and hc_combine_norm_kernel (the write-back and the next norm, one launch a (row,
+// stream)).  Two more pair the Q8_1 images into those launches: hc_mean_q8_kernel (the gated mean and h0's image)
+// and hc_combine_norm_q8_kernel (the write-back, the next norm and xh's image), which delete the separate
 // native_quantize_q8_1 launches per read.  The chain stays and is still what prefill calls.  Provenance: the fused
 // shape follows the reference engines' hc_fused idea, reimplemented here; no code was copied.
 #include "qwen4_hc.hpp"
@@ -101,75 +101,46 @@ __device__ inline float hc_q8_dot(const unsigned char* __restrict__ row, const f
     return acc;
 }
 
-/// One row of the whole read.  Phase A is hc_norm_kernel's arithmetic exactly (256 threads, the same thread
-/// stride, the same pairwise tree), one stream after another, so xh is that kernel's result bit for bit.
-__global__ void hc_read_fused_kernel(const float* __restrict__ resid, const float* __restrict__ gamma,
-                                     const unsigned char* __restrict__ down_q8,
-                                     const unsigned char* __restrict__ up_q8, float* __restrict__ xh,
-                                     float* __restrict__ b, float* __restrict__ h0, int hc, int e,
-                                     int lr_stored, float eps) {
-    const int t = blockIdx.x;
+/// The down product and the SiLU/inject epilogues: one warp an output row, kHcReadDownWarps rows a block.  The
+/// row's Q8_0 blocks land on the warp's lanes and the shuffle tree adds them, exactly as the one-block read's
+/// phase B did, so u and lo are its values; the epilogue is the same expression on the warp's own result.
+__global__ void hc_read_down_kernel(const float* __restrict__ xh, const unsigned char* __restrict__ down_q8,
+                                    float* __restrict__ lo, float* __restrict__ b, int hc, int e, int lr_stored,
+                                    int lr) {
+    const int t = blockIdx.y;
+    const int row = (int) (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5));
+    if (row >= lr_stored) return;
+    const int lane = (int) (threadIdx.x & 31);
     const int d = hc * e;
-    const int lr = lr_stored - hc;
-    extern __shared__ float smem[];
-    float* xs = smem;                // hc*e floats: the normed streams, kept here so phases B and D stay local
-    float* u = xs + d;               // lr_stored floats: the down projection, lr rank rows then hc inject rows
-    float* lo = u + lr_stored;       // lr floats: the SiLU of the rank rows, the up GEMV's input
-    __shared__ float red[256];       // one partial a thread; the launch is 256 threads, as hc_norm_kernel is
+    const float* xs = xh + (std::size_t) t * d;
+    const std::size_t down_row = (std::size_t) (d / kHcQ8BlockValues) * kHcQ8BlockBytes;
+    float s = hc_q8_dot(down_q8 + (std::size_t) row * down_row, xs, d, lane, 32);
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+    if (lane != 0) return;   // no sync follows, so a warp may leave here while the rest of the block runs on
+    if (row < lr) {
+        lo[(std::size_t) t * lr + row] = hc_silu_scaled(s, hc);
+    } else if (b != nullptr) {
+        b[(std::size_t) t * hc + (row - lr)] = hc_inject_weight(s, hc);
+    }
+}
 
-    const float* x = resid + (size_t) t * d;
-    float* xout = xh + (size_t) t * d;
-
+/// The up GEMV folded into the gated mean: one thread an output channel, kHcReadUpThreads channels a block.  The
+/// channel's four stream contributions are still added in stream order, and each gate is still the whole row's
+/// dot walked block by block (one lane), so h0 is the one-block read's value.
+__global__ void hc_read_up_kernel(const unsigned char* __restrict__ up_q8, const float* __restrict__ xh,
+                                  const float* __restrict__ lo, float* __restrict__ h0, int hc, int e, int lr) {
+    const int t = blockIdx.y;
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= e) return;
+    const std::size_t up_row = (std::size_t) (lr / kHcQ8BlockValues) * kHcQ8BlockBytes;
+    const float* x = xh + (std::size_t) t * hc * e;
+    const float* l = lo + (std::size_t) t * lr;
+    float acc = 0.f;
     for (int s = 0; s < hc; ++s) {
-        const float* xs_in = x + (size_t) s * e;
-        float* xs_out = xs + (size_t) s * e;
-        float ss = 0.f;
-        for (int i = threadIdx.x; i < e; i += blockDim.x) ss += xs_in[i] * xs_in[i];
-        red[threadIdx.x] = ss;
-        __syncthreads();
-        for (int step = blockDim.x / 2; step > 0; step >>= 1) {
-            if (threadIdx.x < step) red[threadIdx.x] += red[threadIdx.x + step];
-            __syncthreads();
-        }
-        const float inv = hc_rms_inv(red[0], e, eps);
-        const float* g = gamma + (size_t) s * e;
-        for (int i = threadIdx.x; i < e; i += blockDim.x) {
-            const float v = xs_in[i] * inv * g[i];
-            xs_out[i] = v;
-            xout[(size_t) s * e + i] = v;
-        }
-        __syncthreads();
+        const float gate = hc_q8_dot(up_q8 + (std::size_t) (s * e + i) * up_row, l, lr, 0, 1);
+        acc = hc_gate_mean_add(acc, gate, x[(std::size_t) s * e + i], hc);
     }
-
-    // Phase B: the down GEMV, lr_stored outputs, a warp a row, the row's blocks split across the warp's lanes.
-    const int lane = threadIdx.x & 31, warp = (int) (threadIdx.x >> 5), warps = (int) (blockDim.x >> 5);
-    const size_t down_row = (size_t) (d / kHcQ8BlockValues) * kHcQ8BlockBytes;
-    for (int k = warp; k < lr_stored; k += warps) {
-        float s = hc_q8_dot(down_q8 + (size_t) k * down_row, xs, d, lane, 32);
-        for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
-        if (lane == 0) u[k] = s;
-    }
-    __syncthreads();
-
-    // Phase C: the epilogues, straight from the down vector, nothing written beside xh/b/h0.
-    for (int k = threadIdx.x; k < lr; k += blockDim.x) lo[k] = hc_silu_scaled(u[k], hc);
-    if (b != nullptr) {
-        for (int s = threadIdx.x; s < hc; s += blockDim.x)
-            b[(size_t) t * hc + s] = hc_inject_weight(u[lr + s], hc);
-    }
-    __syncthreads();
-
-    // Phase D: the up GEMV folded into the gated mean.  One thread an output channel i, the hc stream rows
-    // s*e+i in order, so the 8192-value gate is never materialised.
-    const size_t up_row = (size_t) (lr / kHcQ8BlockValues) * kHcQ8BlockBytes;
-    for (int i = threadIdx.x; i < e; i += blockDim.x) {
-        float acc = 0.f;
-        for (int s = 0; s < hc; ++s) {
-            const float gate = hc_q8_dot(up_q8 + (size_t) (s * e + i) * up_row, lo, lr, 0, 1);
-            acc = hc_gate_mean_add(acc, gate, xs[(size_t) s * e + i], hc);
-        }
-        h0[(size_t) t * e + i] = acc;
-    }
+    h0[(std::size_t) t * e + i] = acc;
 }
 
 /// One (row, stream): r = hc_apply(r, h, b) in place, then the same grouped RMS into xh, in hc_norm_kernel's
@@ -387,14 +358,21 @@ void hc_combine(float* r, const float* h, const float* b, int hc, int e, int row
 }
 
 void hc_read_fused(const float* resid, const float* gamma, const void* down_q8, const void* up_q8, float* xh,
-                   float* b, float* h0, int hc, int e, int lr_stored, int rows, float eps, void* stream) {
-    if (rows <= 0 || hc <= 0 || e <= 0 || lr_stored <= hc) return;
+                   float* lo, float* b, float* h0, int hc, int e, int lr_stored, int rows, float eps,
+                   void* stream) {
+    if (rows <= 0 || hc <= 0 || e <= 0 || lr_stored <= hc || lo == nullptr) return;
     const int d = hc * e, lr = lr_stored - hc;
     if (d % kHcQ8BlockValues != 0 || lr % kHcQ8BlockValues != 0) return;   // both rows must be whole Q8_0 blocks
-    const size_t smem = (size_t) (d + lr_stored + lr) * sizeof(float);
-    hc_read_fused_kernel<<<rows, 256, smem, (cudaStream_t) stream>>>(
-        resid, gamma, (const unsigned char*) down_q8, (const unsigned char*) up_q8, xh, b, h0, hc, e, lr_stored,
-        eps);
+    cudaStream_t s = (cudaStream_t) stream;
+    // The grouped RMS first, which is hc_norm_kernel: one block a stream because a split of its sum would reorder
+    // the reduction.  Then the two products, tiled over their output rows so a decode row's read lands on many
+    // SMs instead of one block holding a 34832-byte shared image on a single SM.
+    hc_norm(resid, gamma, xh, hc, e, rows, eps, stream);
+    hc_read_down_kernel<<<dim3((lr_stored + kHcReadDownWarps - 1) / kHcReadDownWarps, rows),
+                          32 * kHcReadDownWarps, 0, s>>>(xh, (const unsigned char*) down_q8, lo, b, hc, e,
+                                                         lr_stored, lr);
+    hc_read_up_kernel<<<dim3((e + kHcReadUpThreads - 1) / kHcReadUpThreads, rows), kHcReadUpThreads, 0, s>>>(
+        (const unsigned char*) up_q8, xh, lo, h0, hc, e, lr);
 }
 
 void hc_combine_norm(float* r, const float* h, const float* b, const float* gamma, float* xh, int hc, int e,

@@ -18,7 +18,7 @@ namespace {
 // The engine's helper, body for body: counts the routed expert ids of one call into three per-expert counters.
 // ids: n*n_used_ expert ids.  count/use/prompt_use are views that start at the layer's first expert.
 void count_routed_ids(const int32_t* ids, int rr, int n_expert,
-                      int32_t* count, int32_t* use, float* prompt_use) {
+                      int32_t* count, int64_t* use, float* prompt_use) {
     (void) n_expert;
     for (int i = 0; i < rr; ++i) {
         ++count[(size_t) ids[(size_t) i]];
@@ -38,7 +38,8 @@ int main() {
     {
         constexpr int n_expert = 3;
         const int32_t ids[] = {0, 1, 1, 1, 2, 0, 1, 2};
-        std::vector<int32_t> count((size_t) n_expert, 0), use((size_t) n_expert, 0);
+        std::vector<int32_t> count((size_t) n_expert, 0);
+        std::vector<int64_t> use((size_t) n_expert, 0);
         std::vector<float> prompt_use((size_t) n_expert, 0.f);
         count_routed_ids(ids, 8, n_expert, count.data(), use.data(), prompt_use.data());
         check_eq(count[0], 2, "known ids: count[0] = 2");
@@ -57,7 +58,8 @@ int main() {
     {
         constexpr int n_expert = 3;
         const int32_t ids[] = {0, 1, 1, 1, 2, 0, 1, 2};
-        std::vector<int32_t> count((size_t) n_expert, 7), use((size_t) n_expert, 5);
+        std::vector<int32_t> count((size_t) n_expert, 7);
+        std::vector<int64_t> use((size_t) n_expert, 5);
         std::vector<float> prompt_use((size_t) n_expert, 1.5f);
         count_routed_ids(ids, 8, n_expert, count.data(), use.data(), prompt_use.data());
         check_eq(count[0], 9, "second call adds: count[0] = 7 + 2");
@@ -75,7 +77,8 @@ int main() {
     {
         constexpr int n_expert = 3;
         const int32_t ids[] = {0, 1, 1, 1, 2, 0, 1, 2};
-        std::vector<int32_t> count((size_t) n_expert, 0), use((size_t) n_expert, 0);
+        std::vector<int32_t> count((size_t) n_expert, 0);
+        std::vector<int64_t> use((size_t) n_expert, 0);
         count_routed_ids(ids, 8, n_expert, count.data(), use.data(), nullptr);
         check_eq(count[0], 2, "null prompt_use: count[0] = 2");
         check_eq(count[1], 4, "null prompt_use: count[1] = 4");
@@ -89,7 +92,8 @@ int main() {
     {
         constexpr int n_expert = 256;
         const int32_t ids[] = {5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5};
-        std::vector<int32_t> count((size_t) n_expert, 0), use((size_t) n_expert, 0);
+        std::vector<int32_t> count((size_t) n_expert, 0);
+        std::vector<int64_t> use((size_t) n_expert, 0);
         std::vector<float> prompt_use((size_t) n_expert, 0.f);
         count_routed_ids(ids, 24, n_expert, count.data(), use.data(), prompt_use.data());
         check_eq(count[5], 24, "one expert 24 times: count[5] = 24");
@@ -105,7 +109,8 @@ int main() {
     {
         constexpr int n_expert = 3;
         const int32_t ids[] = {0, 1, 1, 1, 2, 0, 1, 2};
-        std::vector<int32_t> count((size_t) n_expert, 4), use((size_t) n_expert, 6);
+        std::vector<int32_t> count((size_t) n_expert, 4);
+        std::vector<int64_t> use((size_t) n_expert, 6);
         std::vector<float> prompt_use((size_t) n_expert, 2.5f);
         count_routed_ids(ids, 0, n_expert, count.data(), use.data(), prompt_use.data());
         check_eq(count[0], 4, "zero tokens: count[0] unchanged");

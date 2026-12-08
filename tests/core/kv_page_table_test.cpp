@@ -123,8 +123,7 @@ void test_clock() {
 void test_oversubscribed() {
     PageTable t(4, 32);
     int blocks[10];
-    for (int i = 0; i < 10; ++i) blocks[i] = 100 + i;  // dense ids are 0..31; use in-range ids
-    for (int i = 0; i < 10; ++i) blocks[i] = i;
+    for (int i = 0; i < 10; ++i) blocks[i] = i;  // dense in-range ids; the slab holds only 4
 
     const int hits = t.begin_call(blocks, 10, 1);
     check_eq(hits, 0, "oversubscribed: 0 vram hits");

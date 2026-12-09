@@ -188,6 +188,11 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
     if (host_arm && (qsa_mode_ == 0 || qsa_mode_ == 3 || B.idx_pool == nullptr))
         throw std::runtime_error("the host KV tier needs the QSA indexer's block selection; "
                                  "HYPER_QWEN4_QSA=0 (dense) and =3 (dense selection) leave none");
+    // A batched head's rows may belong to different sequences (Engine::rows_of_): one row's QSA selection and
+    // sparse read must run against that row's own indexer cache and KV at that row's own position, never the
+    // bound sequence's.  Only a call whose published rows are exactly its own takes the route below; the host
+    // tier keys everything by the bound sequence (its store refuses a crossing run), so it keeps the bound path.
+    const bool per_row = rows_of_ != nullptr && n > 0 && n_rows_of_ == n && !host_arm;
     // The host arm always takes the sparse path: the slab is block-addressed and only QSA's selection names
     // the blocks to resolve.  A short context selects the whole prefix, the documented equivalence.
     const bool sparse = host_arm || qwen4::qsa_selection_runs(mtp_dense_, end, qsa_mode_, B.idx_pool != nullptr,
@@ -196,7 +201,8 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
         Profile::Dev dev(Stage::Idx, st_, n);
         // The host tier reads idx_hsel_ below: the card selector runs here and idx_run() copies its rows to
         // the host before this call returns (the CPU selector is the HYPER_QWEN4_QSA_SELECT=0 control arm).
-        idx_run(B, pos, n, host_arm);
+        // A per-row call selects each row on its own sequence in the sparse block below, one row a launch.
+        if (!per_row) idx_run(B, pos, n, host_arm);
     }
     const size_t part = (size_t) chunk_ * n_head_ * (size_t) dense_ctx_;
     // The mask kernel's two shape guards are pinned at load, so they are not re-tested here: read_qwen4_shape
@@ -338,45 +344,95 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                                                csel, qwen4::kQsaTopBlocks, ctail, cout, st_, cat, rs);
                 }
             }
-        } else if (opt_.kv_format == KvFmt::kQ4_0) {
-            if (mma && split) {
-                qwen4::attend_flash_q4_split(q_, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, pos, n,
-                                             head_dim_, n_head_, n_kv_, attn_scale_, idx_sel_,
-                                             qwen4::kQsaTopBlocks, idx_tail_, att_, flash_scratch_, st_, at);
-            } else if (mma) {
-                qwen4::attend_flash_q4(q_, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, pos, n, head_dim_,
-                                       n_head_, n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_,
-                                       st_, at);
-            } else {
-                // The selection rows are written kQsaTopBlocks wide (idx_run), so the mask reads the same stride.
-                // qopt_ only limits how many blocks the selector keeps; it never changes the row width.
-                qwen4::attend_mask_q4(q_, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, pos, n, head_dim_,
-                                      n_head_, n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_,
-                                      st_, at);
-            }
-        } else if (opt_.kv_format == KvFmt::kQ8_0) {
-            if (mma && split) {
-                qwen4::attend_flash_q8_split(q_, B.k_codes, B.k_scales, B.v_codes, B.v_scales, pos, n, head_dim_,
-                                             n_head_, n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_,
-                                             att_, flash_scratch_, st_, at);
-            } else if (mma) {
-                qwen4::attend_flash_q8(q_, B.k_codes, B.k_scales, B.v_codes, B.v_scales, pos, n, head_dim_, n_head_,
-                                       n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_, st_, at);
-            } else {
-                qwen4::attend_mask_q8(q_, B.k_codes, B.k_scales, B.v_codes, B.v_scales, pos, n, head_dim_, n_head_,
-                                      n_kv_, attn_scale_, idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_, st_, at);
-            }
         } else {
-            if (mma && split) {
-                qwen4::attend_flash_f16_split(q_, B.keys, B.vals, pos, n, head_dim_, n_head_, n_kv_, attn_scale_,
-                                              idx_sel_, qwen4::kQsaTopBlocks, idx_tail_, att_, flash_scratch_, st_,
-                                              at);
-            } else if (mma) {
-                qwen4::attend_flash_f16(q_, B.keys, B.vals, pos, n, head_dim_, n_head_, n_kv_, attn_scale_, idx_sel_,
-                                        qwen4::kQsaTopBlocks, idx_tail_, att_, st_, at);
+            // One row's sparse read from a cache pointer set and a position.  The bound path hands it this
+            // call's own cache at pos; a batched head's row hands it that row's sequence cache at that row's
+            // position, so the row runs the launches and the bytes the bound call's own row would have run.
+            const auto sparse_read = [&](const Block& Bx, int64_t p, int rows, const float* qp, float* outp,
+                                         const int32_t* sel, const int32_t* tail, const long long* atp) {
+                if (opt_.kv_format == KvFmt::kQ4_0) {
+                    if (mma && split)
+                        qwen4::attend_flash_q4_split(qp, Bx.k_quants, Bx.k_qscales, Bx.v_quants, Bx.v_qscales, p,
+                                                     rows, head_dim_, n_head_, n_kv_, attn_scale_, sel,
+                                                     qwen4::kQsaTopBlocks, tail, outp, flash_scratch_, st_, atp);
+                    else if (mma)
+                        qwen4::attend_flash_q4(qp, Bx.k_quants, Bx.k_qscales, Bx.v_quants, Bx.v_qscales, p, rows,
+                                               head_dim_, n_head_, n_kv_, attn_scale_, sel, qwen4::kQsaTopBlocks,
+                                               tail, outp, st_, atp);
+                    else
+                        qwen4::attend_mask_q4(qp, Bx.k_quants, Bx.k_qscales, Bx.v_quants, Bx.v_qscales, p, rows,
+                                              head_dim_, n_head_, n_kv_, attn_scale_, sel, qwen4::kQsaTopBlocks,
+                                              tail, outp, st_, atp);
+                } else if (opt_.kv_format == KvFmt::kQ8_0) {
+                    if (mma && split)
+                        qwen4::attend_flash_q8_split(qp, Bx.k_codes, Bx.k_scales, Bx.v_codes, Bx.v_scales, p, rows,
+                                                     head_dim_, n_head_, n_kv_, attn_scale_, sel,
+                                                     qwen4::kQsaTopBlocks, tail, outp, flash_scratch_, st_, atp);
+                    else if (mma)
+                        qwen4::attend_flash_q8(qp, Bx.k_codes, Bx.k_scales, Bx.v_codes, Bx.v_scales, p, rows,
+                                               head_dim_, n_head_, n_kv_, attn_scale_, sel, qwen4::kQsaTopBlocks,
+                                               tail, outp, st_, atp);
+                    else
+                        qwen4::attend_mask_q8(qp, Bx.k_codes, Bx.k_scales, Bx.v_codes, Bx.v_scales, p, rows,
+                                              head_dim_, n_head_, n_kv_, attn_scale_, sel, qwen4::kQsaTopBlocks,
+                                              tail, outp, st_, atp);
+                } else {
+                    if (mma && split)
+                        qwen4::attend_flash_f16_split(qp, Bx.keys, Bx.vals, p, rows, head_dim_, n_head_, n_kv_,
+                                                      attn_scale_, sel, qwen4::kQsaTopBlocks, tail, outp,
+                                                      flash_scratch_, st_, atp);
+                    else if (mma)
+                        qwen4::attend_flash_f16(qp, Bx.keys, Bx.vals, p, rows, head_dim_, n_head_, n_kv_,
+                                                attn_scale_, sel, qwen4::kQsaTopBlocks, tail, outp, st_, atp);
+                    else
+                        qwen4::attend_mask_f16(qp, Bx.keys, Bx.vals, p, rows, head_dim_, n_head_, n_kv_,
+                                               attn_scale_, sel, qwen4::kQsaTopBlocks, tail, outp, st_, atp);
+                }
+            };
+            if (!per_row) {
+                sparse_read(B, pos, n, q_, att_, idx_sel_, idx_tail_, at);
             } else {
-                qwen4::attend_mask_f16(q_, B.keys, B.vals, pos, n, head_dim_, n_head_, n_kv_, attn_scale_, idx_sel_,
-                                       qwen4::kQsaTopBlocks, idx_tail_, att_, st_, at);
+                // Each row takes its own sequence's indexer cache and KV (seq_buf) and its own position, and
+                // writes only its own output row; the selection lands in row 0 of the shared buffer and is
+                // consumed before the next row, so two rows' selections are never merged across sequences.
+                for (int r = 0; r < n; ++r) {
+                    Block Bb = B;
+                    const int s = rows_of_[r].seq;
+                    const int64_t rp = rows_of_[r].pos;
+                    Bb.idx_pool = (uint8_t*) seq_buf(s, B.idx_pool);
+                    if (opt_.kv_format == KvFmt::kQ4_0) {
+                        Bb.k_quants = (uint8_t*) seq_buf(s, B.k_quants);
+                        Bb.k_qscales = (uint16_t*) seq_buf(s, B.k_qscales);
+                        Bb.v_quants = (uint8_t*) seq_buf(s, B.v_quants);
+                        Bb.v_qscales = (uint16_t*) seq_buf(s, B.v_qscales);
+                    } else if (opt_.kv_format == KvFmt::kQ8_0) {
+                        Bb.k_codes = (int8_t*) seq_buf(s, B.k_codes);
+                        Bb.k_scales = (uint16_t*) seq_buf(s, B.k_scales);
+                        Bb.v_codes = (int8_t*) seq_buf(s, B.v_codes);
+                        Bb.v_scales = (uint16_t*) seq_buf(s, B.v_scales);
+                    } else {
+                        Bb.keys = (uint16_t*) seq_buf(s, B.keys);
+                        Bb.vals = (uint16_t*) seq_buf(s, B.vals);
+                    }
+                    // idx_run() reads row 0 of xn_/xq_ and its own pos, so point both at row r for this row's
+                    // selection and come back: the row then selects exactly as it would have on its own.
+                    float* const save_xn = xn_;
+                    void* const save_xq = xq_;
+                    long long* const save_at = at_;
+                    xn_ = xn_ + (size_t) r * (size_t) n_embd_;
+                    if (xq_ != nullptr) xq_ = (uint8_t*) xq_ + (size_t) r * kernels::native_q8_1_bytes(n_embd_);
+                    if (at_ != nullptr) at_ = at_ + 2 * (size_t) r;
+                    {
+                        Profile::Dev idev(Stage::Idx, st_, 1);
+                        idx_run(Bb, rp, 1, false);
+                    }
+                    xn_ = save_xn;
+                    xq_ = save_xq;
+                    at_ = save_at;
+                    const size_t rowoff = (size_t) r * (size_t) n_head_ * (size_t) head_dim_;
+                    sparse_read(Bb, rp, 1, q_ + rowoff, att_ + rowoff, idx_sel_, idx_tail_,
+                                at ? at + 2 * (size_t) r : nullptr);
+                }
             }
         }
     } else if (opt_.kv_format == KvFmt::kQ4_0) {
